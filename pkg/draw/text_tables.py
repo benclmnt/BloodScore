@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import unicodedata
-from fontTools.unicodedata import mirrored, script
+from fontTools.unicodedata import mirrored, script, script_horizontal_direction
 from fontTools.ttLib import TTFont
 from PySide6.QtGui import QRawFont
 
@@ -194,7 +194,9 @@ def script_runs(codes, pack):
     for c in sorted(codes):
         name = script(c)
         ident = 0 if name in ('Zyyy', 'Zinh', 'Zzzz') else scripts.setdefault(name, len(scripts) + 1)
-        assert ident < 256
+        assert ident < 128
+        if ident and script_horizontal_direction(name) == 'RTL':
+            ident |= 128
         if ident and unicodedata.category(chr(c)).startswith('M'):
             ident |= 256
         if ident != last:
@@ -319,7 +321,10 @@ def generate(module, fonts, pack, signed):
         idx = {g: i for i, (_, g) in enumerate(entries)}
         extra = set(liga.values())
         rtl = rtl_features(font)
-        if any(rtl):
+        # A direction override or RLM can reorder even a purely Latin
+        # text face. Campania shapes its figured bass as one contextual run.
+        bidi = any(rtl) or (name != 'Campania' and all(c in cmap for c in range(65, 91)))
+        if bidi:
             bidi_codes.update(cmap)
             forms, split, ligs = rtl
             for g, alts in forms.items():
@@ -389,7 +394,7 @@ def generate(module, fonts, pack, signed):
                 offset = f'if text.len() > 3 {{ {offset} }} else {{ 0 }}'
             context = f', context: {offset}'
             blob += contextual(font, idx, pack)
-        if any(rtl):
+        if bidi:
             assert not context
             context = f', rtl: {len(blob)}'
             blob += rtl_tables(rtl, idx, pack)
