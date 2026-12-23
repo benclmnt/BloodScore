@@ -1,0 +1,269 @@
+namespace ms_draw
+
+// QPdfWriter's QFontSubset converts both CFF and TrueType outlines into
+// unhinted simple glyf contours at 2048 units/em. The PDF CID is the new gid;
+// the PDF ToUnicode map replaces a standalone TrueType cmap.
+priv const SUBSET_EM: f64 = 2048.0
+
+priv struct Subset {
+    bytes: Vec<u8>, widths: Vec<u16>, bounds: ms_geom.Rect
+}
+
+priv struct Contours {
+    points: Vec<TTPoint> = [], ends: Vec<u64> = [],
+    xs: std.bytes.Bytes = std.bytes.Bytes.new(), ys: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn tt_point(p: ms_geom.Point, scale: f64) -> ms_geom.Point fails { FontError } {
+    let x = (p.x * scale).round()
+    let y = (-p.y * scale).round()
+    if x < -32768.0 || x > 32767.0 || y < -32768.0 || y > 32767.0 { fail .Limit }
+    ms_geom.Point.new(x, y)
+}
+
+// Arithmetic right shift (round down), including negative coordinates.
+priv fn half(a: ms_geom.Point, b: ms_geom.Point) -> ms_geom.Point {
+    ms_geom.Point.new(((a.x + b.x) * 0.5).floor(), ((a.y + b.y) * 0.5).floor())
+}
+
+priv fn near(a: ms_geom.Point, b: ms_geom.Point) -> bool {
+    (a.x - b.x).abs() <= 3.0 && (a.y - b.y).abs() <= 3.0
+}
+
+// Invert degree elevation at both ends. Split until the two estimates for
+// the same quadratic control agree to within three design units.
+priv fn Contours.reduce(mut c: Contours, a: ms_geom.Point, b: ms_geom.Point, d: ms_geom.Point, e: ms_geom.Point, depth: u64) fails { FontError } {
+    if depth > 16 || c.points.len() >= 65534 { fail .Limit }
+    let left = b.add(half(b, a.neg()))
+    let right = d.add(half(d, e.neg()))
+    if near(left, right) {
+        let n = c.points.len()
+        if n >= 2 && c.points[n-1].flags == 1 && c.points[n-2].flags == 0 && near(half(c.points[n-2].pt, b), a) {
+            let _ = c.points.pop() ?? fail .Invalid
+        }
+        c.points.push(TTPoint { pt: half(left, right), flags: 0 })
+        c.points.push(TTPoint { pt: e, flags: 1 })
+        return
+    }
+    let ab = half(a, b)
+    let bd = half(b, d)
+    let de = half(d, e)
+    let abd = half(ab, bd)
+    let bde = half(bd, de)
+    let mid = half(abd, bde)
+    c.reduce(a, ab, abd, mid, depth + 1)?
+    c.reduce(mid, bde, de, e, depth + 1)?
+}
+
+priv fn Contours.close(mut c: Contours) {
+    let start: u64 = if c.ends.is_empty() { 0 } else { c.ends[c.ends.len() - 1] + 1 }
+    let n = c.points.len()
+    if n <= start { return }
+    if n > start + 1 && c.points[n - 1].flags == 1 && c.points[n - 1].pt.same(c.points[start].pt) {
+        let _ = c.points.pop() ?? return
+    }
+    c.ends.push(c.points.len() - 1)
+}
+
+priv fn Contours.convert(mut c: Contours, path: Path, scale: f64) fails { FontError } {
+    c.points.clear()
+    c.ends.clear()
+    if path.elements.len() < 2 { return }
+    let i: u64 = 0
+    while i < path.elements.len() {
+        let el = path.elements[i]
+        let pt = tt_point(el.pt, scale)?
+        if el.kind == 2 {
+            if i + 2 >= path.elements.len() || c.points.is_empty() { fail .Invalid }
+            let a = c.points[c.points.len() - 1].pt
+            let d = tt_point(path.elements[i + 1].pt, scale)?
+            let e = tt_point(path.elements[i + 2].pt, scale)?
+            c.reduce(a, pt, d, e, 0)?
+            i += 3
+        } else {
+            if el.kind == 0 { c.close() }
+            c.points.push(TTPoint { pt, flags: 1 })
+            i += 1
+        }
+    }
+    c.close()
+    if c.points.len() > 65535 || c.ends.len() > 32767 { fail .Limit }
+}
+
+priv fn short_bits(x: f64) -> u16 { (x.to_i64() & 0xffff).to_u16() }
+
+priv fn write_delta(mut coords: std.bytes.Bytes, d: f64, short: u8, same: u8) -> u8 {
+    if d == 0.0 { return same }
+    if d.abs() < 256.0 {
+        coords.push_byte(d.abs().to_u8())
+        return if d > 0.0 { short | same } else { short }
+    }
+    coords.push_u16_be(short_bits(d))
+    0
+}
+
+priv fn write_bounds(mut out: std.bytes.Bytes, b: ms_geom.Rect) {
+    out.push_u16_be(short_bits(b.x))
+    out.push_u16_be(short_bits(b.y))
+    out.push_u16_be(short_bits(b.right()))
+    out.push_u16_be(short_bits(b.bottom()))
+}
+
+priv fn Contours.encode(mut c: Contours, mut out: std.bytes.Bytes) -> ms_geom.Rect {
+    if c.points.is_empty() { return ms_geom.Rect {} }
+    let low = c.points[0].pt
+    let high = low
+    for p in c.points {
+        low.x = std.num.min(low.x, p.pt.x)
+        low.y = std.num.min(low.y, p.pt.y)
+        high.x = std.num.max(high.x, p.pt.x)
+        high.y = std.num.max(high.y, p.pt.y)
+    }
+    let bounds = ms_geom.Rect.from_points(low, high)
+    out.push_u16_be(c.ends.len().to_u16())
+    write_bounds(mut out, bounds)
+    for end in c.ends { out.push_u16_be(end.to_u16()) }
+    out.push_u16_be(0)
+    c.xs.clear()
+    c.ys.clear()
+    let prev = ms_geom.Point {}
+    for p in c.points {
+        let xf = write_delta(mut c.xs, p.pt.x - prev.x, 2, 16)
+        let yf = write_delta(mut c.ys, p.pt.y - prev.y, 4, 32)
+        out.push_byte(p.flags | xf | yf)
+        prev = p.pt
+    }
+    out.push_bytes(c.xs)
+    out.push_bytes(c.ys)
+    if out.len() % 2 != 0 { out.push_byte(0) }
+    bounds
+}
+
+// sfnt table checksums are unsigned sums modulo 2^32, padded with zeroes.
+priv fn checksum(bytes: [u8]) -> u32 {
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= bytes.len() {
+        sum += dword(bytes, i)
+        i += 4
+    }
+    while i < bytes.len() {
+        sum += bytes[i].to_u64() << (24 - 8 * (i % 4))
+        i += 1
+    }
+    (sum & 0xffffffff).to_u32()
+}
+
+priv fn add_table(mut font: std.bytes.Bytes, i: u64, tag: str, bytes: [u8]) {
+    let at = 12 + 16 * i
+    let offset = font.len()
+    font.put_u32_be(at, std.bytes.load_u32_be(std.bytes.of_str(tag), 0))
+    font.put_u32_be(at + 4, checksum(bytes))
+    font.put_u32_be(at + 8, offset.to_u32())
+    font.put_u32_be(at + 12, bytes.len().to_u32())
+    font.push_bytes(bytes)
+    while font.len() % 4 != 0 { font.push_byte(0) }
+}
+
+priv fn make_head(bounds: ms_geom.Rect, long_loca: bool) -> std.bytes.Bytes {
+    let head = std.bytes.Bytes.zeroed(36)
+    head.put_u32_be(0, 0x00010000)
+    head.put_u32_be(4, 0x00010000)
+    head.put_u32_be(12, 0x5f0f3cf5)
+    head.put_u16_be(18, SUBSET_EM.to_u16())
+    write_bounds(mut head, bounds)
+    head.push_u16_be(1)
+    head.push_u16_be(6)
+    head.push_u16_be(0)
+    head.push_u16_be(if long_loca { 1 } else { 0 })
+    head.push_u16_be(0)
+    head
+}
+
+priv fn make_subset(face: FontFace, ids: [u16]) -> Subset fails { FontError } {
+    if ids.is_empty() || ids.len() > 65535 || ids[0] != 0 { fail .Invalid }
+    let scale = SUBSET_EM / face.units.to_f64()
+    let contours = Contours {}
+    let glyf = std.bytes.Bytes.new()
+    let hmtx = std.bytes.Bytes.with_capacity(ids.len() * 4)
+    let offsets = Vec.with_capacity<u64>(ids.len() + 1)
+    let widths = Vec.with_capacity<u16>(ids.len())
+    let bounds = ms_geom.Rect {}
+    let max_width: u16 = 0
+    let max_points: u64 = 0
+    let max_contours: u64 = 0
+    for id in ids {
+        let path = face.outline(id)?
+        contours.convert(path, scale)?
+        offsets.push(glyf.len())
+        bounds.unite(contours.encode(mut glyf))
+        max_points = std.num.max(max_points, contours.points.len())
+        max_contours = std.num.max(max_contours, contours.ends.len())
+        let advance = (face.advance(id) * scale).round()
+        if advance > 65535.0 { fail .Limit }
+        max_width = std.num.max(max_width, advance.to_u16())
+        hmtx.push_u16_be(advance.to_u16())
+        hmtx.push_u16_be(short_bits((left_bearing(face, id) * scale).round()))
+        widths.push((advance * 1000.0 / SUBSET_EM).round().to_u16())
+    }
+    offsets.push(glyf.len())
+    let long_loca = glyf.len() >= 131072
+    let loca = std.bytes.Bytes.new()
+    for offset in offsets {
+        if long_loca { loca.push_u32_be(offset.to_u32()) }
+        else { loca.push_u16_be((offset / 2).to_u16()) }
+    }
+    let hhea = std.bytes.Bytes.zeroed(36)
+    hhea.put_u32_be(0, 0x00010000)
+    hhea.put_u16_be(4, short_bits(bounds.bottom()))
+    hhea.put_u16_be(6, short_bits(bounds.y))
+    hhea.put_u16_be(10, max_width)
+    hhea.put_u16_be(12, short_bits(bounds.x))
+    hhea.put_u16_be(16, short_bits(bounds.right()))
+    hhea.put_u16_be(18, 1)
+    hhea.put_u16_be(34, ids.len().to_u16())
+    let maxp = std.bytes.Bytes.zeroed(32)
+    maxp.put_u32_be(0, 0x00010000)
+    maxp.put_u16_be(4, ids.len().to_u16())
+    maxp.put_u16_be(6, max_points.to_u16())
+    maxp.put_u16_be(8, max_contours.to_u16())
+    maxp.put_u16_be(14, 1)
+    let out = std.bytes.Bytes.zeroed(12 + 8 * 16)
+    out.put_u32_be(0, 0x00010000)
+    out.put_u16_be(4, 8)
+    out.put_u16_be(6, 128)
+    out.put_u16_be(8, 3)
+    add_table(mut out, 0, "OS/2", face_table(face, 0x4f532f32)?)
+    add_table(mut out, 1, "glyf", glyf)
+    let adjustment = out.len() + 8
+    add_table(mut out, 2, "head", make_head(bounds, long_loca))
+    add_table(mut out, 3, "hhea", hhea)
+    add_table(mut out, 4, "hmtx", hmtx)
+    add_table(mut out, 5, "loca", loca)
+    add_table(mut out, 6, "maxp", maxp)
+    add_table(mut out, 7, "name", face_table(face, 0x6e616d65)?)
+    let sum = checksum(out).to_u64()
+    out.put_u32_be(adjustment, ((0x1b1b0afba - sum) & 0xffffffff).to_u32())
+    Subset { bytes: std.bytes.Bytes.into_vec(move out), widths, bounds }
+}
+
+test "QFontSubset MScore notehead from accidental-1 PDF" {
+    provide { std.sys.Host } {
+        let face = FontFace.parse(std.sys.Fs.read("pkg/draw/fonts/MScore.otf")?)?
+        let ids: Vec<u16> = [0, face.glyph_index(0xe0a4)]
+        let subset = make_subset(face, ids)?
+        assert subset.widths[1] == 328
+        assert checksum(subset.bytes) == 0xb1b0afba
+        let glyf = table_bytes(subset.bytes, 0x676c7966)?
+        let loca = table_bytes(subset.bytes, 0x6c6f6361)?
+        let hmtx = table_bytes(subset.bytes, 0x686d7478)?
+        let g = TTGlyph {}
+        read_tt(mut g, glyf, loca, false, 1, 0, hmtx, 2)?
+        assert g.points.len() == 16 && g.ends.len() == 1
+        // The reference glyf's xmin is -1 while the left bearing is 0;
+        // the TrueType reader therefore moves all raw coordinates right by 1.
+        assert g.points[0].pt.same(ms_geom.Point.new(452.0, -283.0))
+        assert g.points[1].pt.same(ms_geom.Point.new(285.0, -283.0))
+        assert g.points[15].pt.same(ms_geom.Point.new(548.0, -283.0))
+    }
+}
