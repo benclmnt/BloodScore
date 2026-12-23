@@ -123,7 +123,7 @@ def generate(module, fonts, pack, signed):
             heights = (raw.ascent(), raw.descent(), raw.leading())
         metrics = (*heights, raw.xHeight(), raw.capHeight())
         args = ', '.join(str(float(x)) for x in metrics)
-        faces.append((file.relative_to(fonts), units, args, len(cmap), len(entries), len(pairs), len(groups)))
+        faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups)))
         blob = ''.join(data) + pairs + ''.join(prefixes) + ''.join(tails)
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
@@ -139,8 +139,8 @@ def generate(module, fonts, pack, signed):
         ('pub fn Font.file_name(font: Font) -> str', 'face_index(font)', '"{path}"'),
         ('priv fn font_metrics(index: u8, pixels: f64) -> FontMetrics', 'index',
          'scaled_metrics(index, pixels, {units}.0, {args})'),
-        ('priv fn measure_text(fm: FontMetrics, text: str, code: u32) -> TextMeasure', 'fm.index',
-         'measure_face(fm, text, code, FACE_{i}, FaceIndex {{ chars: {chars}, glyphs: {glyphs}, pairs: {pairs}, prefixes: {prefixes} }})')]:
+        ('priv fn measure_text(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>) -> TextMeasure', 'fm.index',
+         'measure_face(fm, text, code, emit, mut run, FACE_{i}, FaceIndex {{ chars: {chars}, glyphs: {glyphs}, pairs: {pairs}, prefixes: {prefixes} }})')]:
         lines += [decl + ' {', f'    match {switch} {{']
         for i, (path, units, args, chars, glyphs, pairs, prefixes) in enumerate(faces):
             key = i if i != len(faces) - 1 else '_'
