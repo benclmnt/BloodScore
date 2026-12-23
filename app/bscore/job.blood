@@ -1,0 +1,154 @@
+namespace bscore
+
+// The JSON a command line or a job file carries: transpose options, regions and batches of conversions.
+// Members of the wrong type read as absent, as `QJsonValue::toString` and friends do.
+
+priv fn json_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn json_bool(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+/// A whole number, or `fallback` for anything else (`QJsonValue::toInt`).
+priv fn json_int(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    if v.get_view(key) is .Some(x) { x.as_i64() ?? fallback } else { fallback }
+}
+
+priv fn parse_object(text: str, bad: Failure) -> std.json.Value fails { Failure } {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail bad }
+    if !v.is_object() { fail bad }
+    v
+}
+
+pub fn parse_transpose_options(text: str) -> ms_edit.TransposeOptions fails { Failure } {
+    transpose_options(parse_object(text, .InvalidTransposeOptions)?)?
+}
+
+/// The number of entries in MuseScore's interval list.
+priv const INTERVAL_COUNT: i64 = 26
+
+priv fn transpose_options(v: std.json.Value) -> ms_edit.TransposeOptions fails { Failure } {
+    let mode: ms_edit.TransposeMode = match json_str(v, "mode") {
+        "by_key" | "to_key" => .ToKey
+        "by_interval" => .ByInterval
+        "diatonically" => .Diatonically
+        _ => fail Failure.InvalidTransposeOptions
+    }
+    let direction: ms_edit.TransposeDirection = match json_str(v, "direction") {
+        "up" => .Up
+        "down" => .Down
+        "closest" => .Closest
+        _ => fail Failure.InvalidTransposeOptions
+    }
+    let key = json_int(v, "targetKey", std.i64.MIN)
+    let interval = json_int(v, "transposeInterval", -1)
+    if mode is .ToKey {
+        if key < -7 || key > 7 { fail Failure.InvalidTransposeOptions }
+        interval = 0
+    } else {
+        if interval < 0 || interval >= INTERVAL_COUNT { fail Failure.InvalidTransposeOptions }
+        key = 0
+    }
+    ms_edit.TransposeOptions {
+        mode
+        direction
+        key: key.to_i32()
+        interval: interval.to_u32()
+        keys: json_bool(v, "transposeKeySignatures")
+        chord_names: json_bool(v, "transposeChordNames")
+        double_accidentals: json_bool(v, "useDoubleSharpsFlats")
+    }
+}
+
+/// A 1-based index as a 0-based one; absent, or below 1, is `.None`.
+priv fn index_from_one(v: std.json.Value, key: str) -> Option<u64> {
+    let n = json_int(v, key, 0)
+    if n >= 1 { .Some((n - 1).to_u64()) } else { .None }
+}
+
+priv fn region_end(v: std.json.Value, key: str) -> RegionEnd {
+    if v.get_view(key) is .Some(x) {
+        RegionEnd { staff: index_from_one(x, "staff"), measure: index_from_one(x, "measure") }
+    } else {
+        RegionEnd {}
+    }
+}
+
+/// Whether a region may run from `a` to `b`: an absent end reaches as far as it can.
+priv fn in_order(a: Option<u64>, b: Option<u64>) -> bool {
+    if a is .Some(x) && b is .Some(y) { x <= y } else { true }
+}
+
+pub fn parse_region(text: str) -> Region fails { Failure } {
+    let v = parse_object(text, .InvalidScoreRegion)?
+    let start = region_end(v, "start")
+    let end = region_end(v, "end")
+    if !in_order(start.staff, end.staff) || !in_order(start.measure, end.measure) { fail Failure.InvalidScoreRegion }
+    let voices: Vec<u64> = []
+    if v.get_view("voices") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) && x.as_i64() is .Some(n) && n >= 1 { voices.push((n - 1).to_u64()) }
+        }
+    }
+    Region { start, end, voices: move voices }
+}
+
+/// The conversions a job file lists, in order: one for each output of each entry.
+pub fn parse_batch(text: str) -> Vec<Conversion> fails { Failure } {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => fail Failure.BatchJobParse }
+    if !v.is_array() { fail Failure.BatchJobParse }
+    let out: Vec<Conversion> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(entry) { push_conversions(mut out, entry)? }
+    }
+    out
+}
+
+priv fn push_conversions(mut out: Vec<Conversion>, entry: std.json.Value) fails { Failure } {
+    let transpose: Option<ms_edit.TransposeOptions> = .None
+    if entry.get_view("transpose") is .Some(t) && t.is_object() && t.len() > 0 {
+        transpose = .Some(transpose_options(t)?)
+    }
+    let page: Option<u64> = .None
+    if entry.get_view("page") is .Some(_) { page = .Some(index_from_one(entry, "page") ?? std.u64.MAX) }
+    let parts: Vec<u64> = []
+    if entry.get_view("visibleParts") is .Some(list) {
+        if !list.is_array() { fail Failure.BatchJobParse }
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) && x.as_u64() is .Some(n) { parts.push(n) }
+        }
+    }
+    let copyright = ""
+    if entry.get_view("copyright") is .Some(c) {
+        if !c.is_object() || c.get_view("text").is_none() { fail Failure.BatchJobParse }
+        copyright = json_str(c, "text")
+    }
+    let base = Conversion { input: json_str(entry, "in"), output: "", transpose, visible_parts: move parts, copyright: move copyright }
+    let .Some(dest) = entry.get_view("out") else { return }
+    if dest.as_str() is .Some(path) {
+        out.push(with_output(base, path, page))
+    } else if dest.is_array() {
+        for i in 0..dest.len() {
+            if dest.at_view(i) is .Some(item) { out.push(with_output(base, output_name(item), page)) }
+        }
+    }
+}
+
+/// An output is a path, or a prefix and suffix that go around each part's name.
+priv fn output_name(item: std.json.Value) -> str {
+    if item.as_str() is .Some(path) { return path.clone() }
+    if item.is_array() && item.len() == 2 {
+        if item.at_view(0) is .Some(a) && item.at_view(1) is .Some(b) {
+            let prefix = a.as_str() ?? ""
+            let suffix = b.as_str() ?? ""
+            return "${prefix}*${suffix}"
+        }
+    }
+    ""
+}
+
+priv fn with_output(base: Conversion, output: str, page: Option<u64>) -> Conversion {
+    Conversion { output: output.clone(), target: if page is .Some(index) { .Page(index) } else { .Whole }, ..base.clone() }
+}
