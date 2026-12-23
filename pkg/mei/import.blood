@@ -1,0 +1,1030 @@
+namespace ms_mei
+
+// A score from MEI Basic (meiimporter.cpp): the staves from the first `<scoreDef>`, the notes by measure, staff and layer,
+// and what stands over them by the ids it starts and ends at.
+
+/// A time signature as it is shown.
+@derive(Copy)
+struct Meter {
+    sig: ms_score.Fraction
+    ty: ms_score.TimeSigType = .Normal
+}
+
+@derive(Copy)
+enum GraceReading {
+    None
+    /// In a `<graceGrp>`.
+    Group
+    /// By the `@grace` of a note or chord.
+    Alone
+}
+
+/// A lyric that is held on, and the last chord it has reached.
+@derive(Copy)
+struct Held {
+    lyric: ms_score.ItemId
+    track: u64
+    verse: i32
+    to: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+struct Importer {
+    d: Document
+    s: ms_score.Score
+    /// The numbers staves have, in order, and those of the layers of each.
+    staff_numbers: Vec<i32> = []
+    layer_numbers: Vec<Vec<i32>> = []
+    /// Signatures and clefs to come, for all staves (first) and for each.
+    meters: Vec<Option<Meter>> = []
+    keys: Vec<Option<i32>> = []
+    clefs: Vec<Option<ms_score.ClefType>> = []
+    meter: ms_score.Fraction = ms_score.Fraction { num: 4, den: 4 }
+    tick: ms_score.Fraction = ms_score.FRACTION_ZERO
+    /// The number of the last measure, and that measure.
+    number: i32 = 0
+    measure: ms_score.ItemId = ms_score.NO_ITEM
+    /// The first and last measure of the ending being read.
+    in_ending: bool = false
+    ending: Option<(ms_score.ItemId, ms_score.ItemId)> = .None
+    /// The ids are those the score's elements had in MuseScore.
+    own_ids: bool = false
+    /// Chords and rests, and notes, by id.
+    chords: Map<str, ms_score.ItemId> = Map.new()
+    notes: Map<str, ms_score.ItemId> = Map.new()
+    /// Grace notes waiting for their chord.
+    graces: Vec<ms_score.ItemId> = []
+    reading: GraceReading = .None
+    slashed: bool = false
+    last_chord: ms_score.ItemId = ms_score.NO_ITEM
+    /// The element of the tremolo or tuplet being read, and its first chord.
+    tremolo: u64 = 0
+    first: ms_score.ItemId = ms_score.NO_ITEM
+    tuplet: ms_score.ItemId = ms_score.NO_ITEM
+    /// How the next chord goes on a beam broken by `@breaksec`, also among grace notes.
+    beam: [ms_score.BeamMode; 2] = [.Auto, .Auto]
+    held: Vec<Held> = []
+    /// Lines whose ends come later, and their elements.
+    lines: Vec<(ms_score.ItemId, u64)> = []
+    arpeggios: Vec<(ms_score.ItemId, u64)> = []
+}
+
+/// Longer scores than this are a damaged file. Times aren't reduced, as the lengths of lyrics show.
+fn place(tick: ms_score.Fraction) -> ms_score.Fraction fails { ms_score.ImportError } {
+    let f = tick.reduced()
+    if f.den > 100000 || f.num > 16000000 || f.num < 0 { fail .Invalid }
+    if tick.den > 100000 || tick.num > 16000000 { f } else { tick }
+}
+
+pub fn decode(data: [u8]) -> ms_score.Score fails { ms_score.ImportError } {
+    let x = Importer { d: Document.parse(data)?, s: ms_score.Score.new() }
+    x.s.style.apply_page_size(ms_score.A4)
+    let id = x.d.attr(1, "xml:id")
+    x.read_head()?
+    if id.starts_with("mscore-") {
+        x.own_ids = true
+        if musescore_id(id) is .Some(eid) { ms_mscx.set_eid(mut x.s, ms_score.NO_ITEM, eid) }
+    } else if !id.is_empty() { x.s.set_meta("xml:id", id) }
+    let score = x.d.inside(x.d.child(1, "music"), "score")
+    if score == 0 { fail .BadFormat }
+    x.number_staves(score)?
+    x.read_score_def(x.d.child(score, "scoreDef"), true)?
+    let c = x.d.first(score)
+    while c != 0 {
+        if x.d.named(c, "section") { x.read_section(c, 0)? }
+        c = x.d.next(c)
+    }
+    x.s.retime()
+    x.end_lines()
+    for h in x.held { x.end_lyric(h) }
+    // Ids are made anew from the id of the score, if it has one.
+    if !id.is_empty() { x.s.names = Map.new() }
+    let s = std.mem.replace(mut x.s, ms_score.Score.new())
+    s.rebuild_timeline()
+    s
+}
+
+// ---------------------------------------------------------------- ids
+
+/// The identity MuseScore gave an element, of its id "mscore-...".
+fn musescore_id(id: str) -> Option<ms_score.Eid> {
+    if !id.starts_with("mscore-") { return .None }
+    let eid = ms_mscx.parse_eid(id[7..].clone().replace(".", "/").replace("-", "+"))
+    if eid == ms_score.NO_EID { .None } else { .Some(eid) }
+}
+
+/// Keeps the id of the element an item was made from. One without an id is written without one again.
+fn Importer.keep_id(mut x: Importer, item: ms_score.ItemId, node: u64) {
+    let id = x.d.attr(node, "xml:id")
+    if x.own_ids && id.starts_with("mscore-") {
+        if musescore_id(id) is .Some(eid) { ms_mscx.set_eid(mut x.s, item, eid) }
+    } else { x.s.names.insert(item, id) }
+}
+
+/// The id a reference like "#n1" is to.
+fn target(uri: str) -> str { if uri.starts_with("#") { uri[1..].clone() } else { "" } }
+
+// ---------------------------------------------------------------- attributes
+
+/// The number a text starts with, as `atoi` finds it.
+fn leading_int(text: str) -> i32 {
+    let i: u64 = 0
+    while i < text.len() && text.byte(i) <= ' ' { i += 1 }
+    let negative = i < text.len() && text.byte(i) == '-'
+    if i < text.len() && text.byte(i) is '-' | '+' { i += 1 }
+    let n: i32 = 0
+    while i < text.len() && text.byte(i) >= '0' && text.byte(i) <= '9' {
+        if n < 100000000 { n = n * 10 + (text.byte(i) - '0').to_i32() }
+        i += 1
+    }
+    if negative { -n } else { n }
+}
+
+/// The same for a real number.
+fn leading_real(text: str) -> f64 {
+    let t = text.trim()
+    let end: u64 = 0
+    while end < t.len() && (t.byte(end) >= '0' && t.byte(end) <= '9' || t.byte(end) is '-' | '+' | '.') { end += 1 }
+    let digits = if t.starts_with("+") { t[1..end].clone() } else { t[..end].clone() }
+    let x = std.num.parse_f64(digits) ?? 0.0
+    if x.abs() < 1.0e9 { x } else { 0.0 }
+}
+
+fn Importer.int(x: Importer, node: u64, name: str) -> Option<i32> {
+    let text = x.d.attr(node, name)
+    if text.is_empty() { .None } else { .Some(leading_int(text)) }
+}
+
+fn has_word(text: str, word: str) -> bool {
+    for w in text.split(" ") { if w == word { return true } }
+    false
+}
+
+/// What follows `prefix` in the words that start with it.
+fn after_prefix(text: str, prefix: str) -> Vec<str> { [w[prefix.len()..].clone() for w in text.split(" ") if w.starts_with(prefix) && w.len() > prefix.len()] }
+
+fn Importer.has_type(x: Importer, node: u64, word: str) -> bool { has_word(x.d.attr(node, "type"), word) }
+
+/// `@color`, which is black if it isn't given.
+fn Importer.read_color(mut x: Importer, item: ms_score.ItemId, node: u64) {
+    if ms_score.Color.from_hex(x.d.attr(node, "color")) is .Some(c) { x.s.put(item, .Color, .Color(c)) }
+}
+
+/// `@place`, where it is a setting.
+fn Importer.read_place(mut x: Importer, item: ms_score.ItemId, node: u64) {
+    let place = x.d.attr(node, "place")
+    if !(place is "above" | "below" | "between" | "within") { return }
+    let side: ms_score.PlacementV = if place == "above" { .Above } else { .Below }
+    x.s.put(item, .Placement, .Int(side.to_int()))
+}
+
+fn direction_of(word: str) -> ms_score.DirectionV { match word { "above" | "up" => .Up, "below" | "down" => .Down, _ => .Auto } }
+
+fn Importer.read_line_form(mut x: Importer, item: ms_score.ItemId, node: u64) {
+    let form = x.d.attr(node, "lform")
+    if form is "solid" | "dashed" | "dotted" | "wavy" { x.s.put(item, .LineStyle, .Int((meaning(LINES, form) ?? .Solid).to_int())) }
+}
+
+/// The sign of `@glyph.name` or `@glyph.num`, if there is one.
+fn Importer.glyph(x: Importer, node: u64) -> Option<ms_score.SymId> {
+    if x.d.attr(node, "glyph.auth") != "smufl" { return .None }
+    let name = x.d.attr(node, "glyph.name")
+    if !name.is_empty() { return .Some(ms_score.SymId.from_name(name) ?? .NoSym) }
+    let num = x.d.attr(node, "glyph.num")
+    if num.starts_with("U+") || num.starts_with("#x") {
+        let code: u32 = 0
+        for i in 2..std.num.min(num.len(), 8) { code = code * 16 + (hex_digit(num.byte(i)) ?? break).to_u32() }
+        return .Some(ms_score.SymId.from_name(ms_draw.symbol_of_code(code).name()) ?? .NoSym)
+    }
+    .None
+}
+
+fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    let low = c | 32
+    if low >= 'a' && low <= 'f' { .Some(low - 'a' + 10) } else { .None }
+}
+
+/// The index of the staff with a number; 0 if there is none.
+fn Importer.staff_index(x: Importer, number: str) -> u64 {
+    if number.is_empty() { return 0 }
+    let n = leading_int(number)
+    for i in 0..x.staff_numbers.len() { if x.staff_numbers[i] == n { return std.num.min(i, std.num.max(x.s.staves.len(), 1) - 1) } }
+    0
+}
+
+fn Importer.voice_index(x: Importer, staff: u64, number: str) -> u64 {
+    if staff >= x.layer_numbers.len() { return 0 }
+    let n = leading_int(number)
+    for i in 0..std.num.min(x.layer_numbers[staff].len(), ms_score.VOICES) { if x.layer_numbers[staff][i] == n { return i } }
+    0
+}
+
+/// Finds which numbers staves and layers have.
+fn Importer.number_staves(mut x: Importer, score: u64) fails { ms_score.ImportError } {
+    let staves = x.d.within(score, "staff")
+    if staves.is_empty() { fail .BadFormat }
+    for i in staves {
+        let n = x.int(i, "n") ?? 1
+        if !x.staff_numbers.contains(n) { x.staff_numbers.push(n) }
+    }
+    x.staff_numbers.sort()
+    x.layer_numbers = [[] for _ in 0..x.staff_numbers.len()]
+    let layers = x.d.within(score, "layer")
+    if layers.is_empty() { fail .BadFormat }
+    for i in layers {
+        let staff = x.d.nodes[i].parent.to_u64()
+        let n = x.int(staff, "n") ?? 1
+        let layer = x.int(i, "n") ?? 1
+        for k in 0..x.staff_numbers.len() { if x.staff_numbers[k] == n && !x.layer_numbers[k].contains(layer) { x.layer_numbers[k].push(layer) } }
+    }
+    for numbers in mut x.layer_numbers { numbers.sort() }
+}
+
+// ---------------------------------------------------------------- texts
+
+/// The lines of an element with `<lb>` between them.
+fn Importer.push_lines(x: Importer, node: u64, mut lines: Vec<str>, mut line: u64) {
+    let c = x.d.first(node)
+    while c != 0 {
+        if x.d.nodes[c].kind is .Text {
+            // Only here are lines begun, so empty ones are left out.
+            if lines.len() <= line { lines.push(x.d.text(c)) } else { lines[line].push(x.d.text(c)) }
+        } else if x.d.named(c, "lb") { line += 1 } else { x.push_lines(c, mut lines, mut line) }
+        c = x.d.next(c)
+    }
+}
+
+fn Importer.lines(x: Importer, node: u64) -> str {
+    let out: Vec<str> = []
+    let line: u64 = 0
+    x.push_lines(node, mut out, mut line)
+    std.text.join(out, "\n")
+}
+
+/// Text with the symbols in it as markup.
+fn push_symbols(mut out: str, text: str) {
+    for c in text.chars() {
+        if c < 0xE000 || c > 0xF8FF { continue }
+        let sym = ms_draw.symbol_of_code(c)
+        if sym.valid() { out.push("<sym>${sym.name()}</sym>") }
+    }
+}
+
+/// The same with `<rend>` for symbols, as marked up text.
+fn Importer.symbol_lines(x: Importer, node: u64) -> str {
+    let out = ""
+    let c = x.d.first(node)
+    while c != 0 {
+        if x.d.nodes[c].kind is .Text { out.push(ms_score.plain_markup(x.d.text(c))) }
+        else if x.d.named(c, "lb") { out.push("\n") }
+        else if x.d.named(c, "rend") {
+            if x.d.attr(c, "glyph.auth") == "smufl" { push_symbols(mut out, x.d.text(c)) } else { out.push(ms_score.plain_markup(x.d.text(c))) }
+        }
+        c = x.d.next(c)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- head
+
+fn Importer.read_head(mut x: Importer) fails { ms_score.ImportError } {
+    let head = x.d.inside(1, "meiHead")
+    if head == 0 { fail .BadFormat }
+    let out = std.bytes.Bytes.new()
+    x.d.write(mut out, head)
+    x.s.set_meta("meiHead", out.to_str() ?? "")
+    let file = x.d.child(head, "fileDesc")
+    let titles = x.d.child(file, "titleStmt")
+    let t = x.d.child(titles, "title")
+    if t != 0 { x.s.set_meta("workTitle", x.d.text(t)) }
+    while t != 0 {
+        let ty = x.d.attr(t, "type")
+        if ty == "main" { if (x.s.meta_tag("workTitle") ?? "").is_empty() { x.s.set_meta("workTitle", x.d.text(t)) } }
+        else if ty == "subordinate" { x.s.set_meta("subtitle", x.d.text(t)) }
+        else if !ty.is_empty() { x.s.set_meta("${ty}Title", x.d.text(t)) }
+        t = x.d.sibling(t, "title")
+    }
+    for role in ["composer", "lyricist", "arranger"] {
+        let c = x.d.child(titles, role)
+        if c != 0 { x.s.set_meta(role, x.d.text(c)) }
+    }
+    for role in ["arranger", "composer", "lyricist", "translator"] {
+        let found: u64 = 0
+        let c = x.d.child(titles, "respStmt")
+        while c != 0 && found == 0 {
+            let p = x.d.child(c, "persName")
+            while p != 0 && x.d.attr(p, "role") != role { p = x.d.sibling(p, "persName") }
+            found = p
+            c = x.d.sibling(c, "respStmt")
+        }
+        if found != 0 { x.s.set_meta(role, x.d.text(found)) }
+    }
+    let rights = x.d.child(x.d.child(file, "pubStmt"), "availability")
+    if rights != 0 { x.s.set_meta("copyright", x.d.text(rights)) }
+}
+
+fn Importer.put_title(mut x: Importer, mut frame: ms_score.ItemId, text: str, style: ms_score.TextStyleType) {
+    if !frame.ok() { frame = x.s.append_measure(.Vbox) }
+    let id = x.s.put_text(frame, .Text, 0, text)
+    if text.is_empty() { x.s.put(id, .Text, .Str("")) }
+    x.s.set(id, .TextStyle, .Int(style.to_int()))
+}
+
+/// The title frame, from the head of the first page or else from what the score is said to be.
+fn Importer.read_titles(mut x: Importer, node: u64) {
+    let frame = ms_score.NO_ITEM
+    if node != 0 {
+        let c = x.d.child(node, "rend")
+        while c != 0 {
+            let r = x.d.child(c, "rend")
+            while r != 0 {
+                x.put_title(mut frame, x.lines(r), ms_score.TextStyleType.from_name(x.d.attr(r, "type")) ?? .Title)
+                r = x.d.sibling(r, "rend")
+            }
+            c = x.d.sibling(c, "rend")
+        }
+        return
+    }
+    let kinds: [(str, str, ms_score.TextStyleType); 3] = [("workTitle", "", .Title), ("composer", "arranger", .Composer), ("lyricist", "translator", .Lyricist)]
+    for (a, b, style) in kinds {
+        let names: Vec<str> = []
+        for tag in [a.clone(), b.clone()] {
+            let name = x.s.meta_tag(tag) ?? ""
+            if !name.is_empty() { names.push(name) }
+        }
+        if !names.is_empty() { x.put_title(mut frame, std.text.join(names, "\n"), style) }
+    }
+}
+
+// ---------------------------------------------------------------- staves
+
+fn Importer.read_score_def(mut x: Importer, node: u64, first: bool) fails { ms_score.ImportError } {
+    if node == 0 { fail .BadFormat }
+    if first { x.build_parts(node)? }
+    if x.meter_of(node) is .Some(m) { x.meters[0] = .Some(m) }
+    if key_of(x.d.attr(node, "keysig")) is .Some(k) { x.keys[0] = .Some(k) }
+    for i in x.d.within(node, "staffDef") {
+        let at = x.staff_index(x.d.attr(i, "n")) + 1
+        let clef = x.d.inside(i, "clef")
+        if clef != 0 { x.clefs[at] = .Some(x.clef_of(clef, "")) }
+        else if !x.d.attr(i, "clef.shape").is_empty() && !x.d.attr(i, "clef.line").is_empty() { x.clefs[at] = .Some(x.clef_of(i, "clef.")) }
+        let sign = x.d.inside(i, "meterSig")
+        let meter = if sign != 0 { x.meter_by(x.d.attr(sign, "sym"), x.d.attr(sign, "count"), x.d.attr(sign, "unit")) } else { x.meter_of(i) }
+        if meter is .Some(m) { x.meters[at] = .Some(m) }
+        let key = x.d.attr(i, "keysig")
+        if key.is_empty() {
+            let k = x.d.inside(i, "keySig")
+            if k != 0 { x.keys[at] = .Some(key_of(x.d.attr(k, "sig")) ?? 0) }
+        } else if key_of(key) is .Some(k) { x.keys[at] = .Some(k) }
+    }
+    for m in x.meters { if m is .Some(m) { x.meter = m.sig; break } }
+}
+
+/// The key of "3f" or "0".
+fn key_of(text: str) -> Option<i32> {
+    if text.is_empty() { return .None }
+    let n = leading_int(text)
+    if n < 0 || n > 12 { return .None }
+    let k = if text.ends_with("s") { n } else if text.ends_with("f") { -n } else if text == "0" { 0 } else { return .None }
+    .Some(std.num.clamp(k, -7, 7))
+}
+
+fn Importer.meter_of(x: Importer, node: u64) -> Option<Meter> { x.meter_by(x.d.attr(node, "meter.sym"), x.d.attr(node, "meter.count"), x.d.attr(node, "meter.unit")) }
+
+fn Importer.meter_by(x: Importer, sym: str, count: str, unit: str) -> Option<Meter> {
+    if sym == "common" { return .Some(Meter { sig: ms_score.Fraction { num: 4, den: 4 }, ty: .FourFour }) }
+    if sym is "cut" | "open" { return .Some(Meter { sig: ms_score.Fraction { num: 2, den: 2 }, ty: .AllaBreve }) }
+    if count.is_empty() { return .None }
+    let (num, den) = (leading_int(count), leading_int(unit))
+    // Only what fits the lengths notes have.
+    if num < 1 || num > 1000 || den < 1 || den > 1024 || den & (den - 1) != 0 {
+        num = 4
+        den = 4
+    }
+    .Some(Meter { sig: ms_score.Fraction { num, den } })
+}
+
+/// The clef of an element whose attributes start with `prefix`.
+fn Importer.clef_of(x: Importer, node: u64, prefix: str) -> ms_score.ClefType {
+    let line = x.int(node, "${prefix}line") ?? 0
+    if prefix.is_empty() && x.d.attr(node, "glyph.auth") == "smufl" {
+        let glyph = x.d.attr(node, "glyph.name")
+        for c in SPECIAL_CLEFS { if !glyph.is_empty() && ms_score.CLEFS[c.index()].sym.name() == glyph && ms_score.CLEFS[c.index()].line == line { return c } }
+    }
+    let shape = x.d.attr(node, "${prefix}shape")
+    let octaves = x.int(node, "${prefix}dis") ?? 0
+    let place = x.d.attr(node, "${prefix}dis.place")
+    octaves = if place == "below" { -octaves } else if place == "above" { octaves } else { 0 }
+    if octaves.abs() is 8 | 15 && shape is "G" | "F" | "C" {
+        for (c, s, by) in CLEFS { if s == shape && by == octaves && (shape != "C" || line == 4) { return c } }
+    }
+    for (c, s, by) in CLEFS { if s == shape && by == 0 && (s == "perc" || ms_score.CLEFS[c.index()].line == line) { return c } }
+    .G
+}
+
+fn part_name(text: str) -> Vec<ms_score.StaffName> { if text.is_empty() { [] } else { [ms_score.StaffName { text: ms_score.plain_markup(text) }] } }
+
+/// The instrument that a label names.
+fn Importer.read_instrument(x: Importer, label: u64) -> ms_score.Instrument {
+    let i = ms_score.Instrument { channels: [ms_score.Channel {}] }
+    if label != 0 {
+        i.long_names = part_name(x.lines(label))
+        let short = x.d.sibling(label, "labelAbbr")
+        if short != 0 { i.short_names = part_name(x.lines(short)) }
+        if x.int(x.d.sibling(label, "instrDef"), "midi.instrnum") is .Some(program) { i.channels[0].program = std.num.clamp(program, -1, 127) }
+    }
+    i
+}
+
+/// Makes the parts and staves. Each label names the part of the staves in its group, or of its own.
+fn Importer.build_parts(mut x: Importer, node: u64) fails { ms_score.ImportError } {
+    let defs = x.d.within(node, "staffDef")
+    if defs.is_empty() || defs.len() * ms_score.VOICES >= ms_score.NO_TRACK.to_u64() { fail .BadFormat }
+    let labels = [0u64 for _ in defs]
+    for label in x.d.within(node, "label") {
+        let group = x.d.nodes[label].parent.to_u64()
+        if !x.d.named(group, "staffGrp") && !x.d.named(group, "staffDef") { continue }
+        for i in 0..defs.len() { if defs[i] >= group && defs[i] < x.d.nodes[group].after.to_u64() { labels[i] = label } }
+    }
+    let i: u64 = 0
+    while i < defs.len() {
+        let count: u64 = 1
+        while labels[i] != 0 && i + count < defs.len() && labels[i + count] == labels[i] { count += 1 }
+        let instrument = x.read_instrument(labels[i])
+        for def in defs[i..i + count] {
+            let (diatonic, chromatic) = (x.int(def, "trans.diat"), x.int(def, "trans.semi"))
+            instrument.transpose = ms_score.Interval {}
+            if diatonic is .Some(d) && chromatic is .Some(c) { instrument.transpose = ms_score.Interval { diatonic: std.num.clamp(d, -100, 100), chromatic: std.num.clamp(c, -100, 100) } }
+        }
+        instrument.identify()
+        x.s.add_part(ms_score.Part { instruments: [ms_score.At { tick: ms_score.Fraction { num: -1, den: 1 }, value: instrument }] }, count)
+        i += count
+    }
+    for i in 0..defs.len() {
+        let ty = ms_score.StaffType {}
+        ty.lines = std.num.clamp(x.int(defs[i], "lines") ?? 5, 0, 100)
+        ty.invisible = x.d.attr(defs[i], "lines.visible") == "false"
+        if ms_score.Color.from_hex(x.d.attr(defs[i], "lines.color")) is .Some(c) { ty.color = c }
+        let scale = x.d.attr(defs[i], "scale")
+        if !scale.is_empty() { ty.mag = std.num.clamp(leading_real(scale) / 100.0, 0.1, 10.0) }
+        x.s.staves[i].types = [ms_score.At { tick: ms_score.FRACTION_ZERO, value: ty }]
+    }
+    x.meters = [.None for _ in 0..=defs.len()]
+    x.keys = [.None for _ in 0..=defs.len()]
+    x.clefs = [.None for _ in 0..=defs.len()]
+    x.read_titles(x.d.child(node, "pgHead"))
+    let at: u64 = 0
+    let brackets: Vec<Group> = []
+    x.read_group(x.d.child(node, "staffGrp"), 0, mut at, mut brackets)?
+    for b in brackets { if !(b.ty is .NoBracket) && b.span > 0 { x.s.add_bracket(b.first, b.column, b.ty, b.span) } }
+}
+
+/// The bracket of a group of staves.
+@derive(Copy)
+struct Group {
+    first: u64
+    column: u64
+    ty: ms_score.BracketType
+    span: u64 = 0
+}
+
+/// The brackets of the groups in a group.
+fn Importer.read_group(mut x: Importer, node: u64, column: u64, mut at: u64, mut brackets: Vec<Group>) fails { ms_score.ImportError } {
+    if column > 100 { fail .Invalid }
+    let c = x.d.first(node)
+    while c != 0 {
+        if x.d.named(c, "staffDef") { at += 1 }
+        if x.d.named(c, "staffGrp") {
+            let first = at
+            let symbol = x.d.attr(c, "symbol")
+            if symbol.is_empty() { symbol = x.d.attr(x.d.child(c, "grpSym"), "symbol") }
+            let own = brackets.len()
+            brackets.push(Group { first, column, ty: meaning(BRACKETS, symbol) ?? .NoBracket })
+            x.read_group(c, column + 1, mut at, mut brackets)?
+            brackets[own].span = at - first
+            if x.d.attr(c, "bar.thru") == "true" { for i in first + 1..at { x.s.staves[i - 1].bar_line_span = true } }
+        }
+        c = x.d.next(c)
+    }
+}
+
+// ---------------------------------------------------------------- measures
+
+fn Importer.read_section(mut x: Importer, node: u64, depth: u64) fails { ms_score.ImportError } {
+    if depth > 200 { fail .Invalid }
+    if x.d.attr(node, "restart") == "true" && !x.s.measures.is_empty() {
+        x.s.insert_measure(.Hbox, x.s.measures.len() - 1)
+    }
+    let c = x.d.first(node)
+    while c != 0 {
+        match x.d.name(c) {
+            "section" => x.read_section(c, depth + 1)?
+            "ending" => x.read_ending(c, depth + 1)?
+            "measure" => x.read_measure(c)?
+            "pb" => x.read_break(c, .Page)
+            "sb" => x.read_break(c, .Line)
+            "scoreDef" => x.read_score_def(c, false)?
+            _ => {}
+        }
+        c = x.d.next(c)
+    }
+    // A repeat shows its own.
+    if x.measure.ok() && x.s.measures[x.s.measures.len() - 1] == x.measure && !x.s.measure(x.measure).repeat_end { x.put_bar_lines(x.measure, .Normal) }
+}
+
+/// Breaks the user made; others are the layout's.
+fn Importer.read_break(mut x: Importer, node: u64, ty: ms_score.LayoutBreakType) {
+    if !x.measure.ok() || !x.has_type(node, "mscore-manual") { return }
+    let id = x.s.create(.LayoutBreak, 0)
+    x.s.items[id.index()].sub = ty.index().to_u16()
+    x.s.add(x.measure, id)
+}
+
+fn Importer.read_ending(mut x: Importer, node: u64, depth: u64) fails { ms_score.ImportError } {
+    x.in_ending = true
+    x.read_section(node, depth)?
+    let (first, last) = x.ending ?? fail .BadFormat
+    x.in_ending = false
+    x.ending = .None
+    let id = x.s.put_volta(first, [leading_int(n) for n in after_prefix(x.d.attr(node, "type"), "mscore-ending-")], "")
+    let row = x.s.at(id)
+    let end = x.s.measure(last)
+    x.s.spans[row].ticks = end.tick.add(end.ticks).sub(x.s.spans[row].tick).reduced()
+    x.s.put(id, .BeginText, .Str(ms_score.plain_markup(x.d.attr(node, "label"))))
+    if x.d.attr(node, "lform") is "dashed" | "dotted" { x.read_line_form(id, node) }
+    if x.d.attr(node, "lendsym") != "none" { x.s.set(id, .EndHookType, .Int(ms_score.HookType.Hook90.to_int())) }
+    x.keep_id(id, node)
+}
+
+/// Puts a bar line at the end of a measure on every staff, if there isn't one.
+fn Importer.put_bar_lines(mut x: Importer, m: ms_score.ItemId, ty: ms_score.BarLineType) {
+    let end = x.s.measure(m).ticks
+    let seg = x.s.get_segment(m, ms_score.SEG_END_BAR_LINE, end)
+    for staff in 0..x.s.staves.len() {
+        let track = staff * ms_score.VOICES
+        if x.s.el(seg, track).ok() { return }
+        let id = x.s.create(.BarLine, track)
+        let row = x.s.at(id)
+        x.s.bar_lines[row] = ms_score.BarLine { ty, span: x.s.staves[staff].bar_line_span }
+        x.s.add(seg, id)
+    }
+}
+
+fn Importer.read_measure(mut x: Importer, node: u64) fails { ms_score.ImportError } {
+    let m = x.s.append_measure(.Measure)
+    let row = x.s.at(m)
+    x.keep_id(m, node)
+    x.s.bars[row].tick = x.tick
+    x.s.bars[row].timesig = x.meter
+    x.s.bars[row].ticks = x.meter
+    if x.in_ending { x.ending = .Some(((x.ending ?? (m, m)).0, m)) }
+    let number = x.d.attr(node, "n")
+    x.s.bars[row].irregular = number.is_empty()
+    if !number.is_empty() && number.byte(0) >= '1' && number.byte(0) <= '9' {
+        // Measures that count on differently, such as 9a and 9b.
+        let n = leading_int(number)
+        x.number += 1
+        x.s.bars[row].no_offset = n - x.number
+        x.number = n
+    }
+    let ticks = ms_score.FRACTION_ZERO
+    let staves: u64 = 0
+    let c = x.d.child(node, "staff")
+    while c != 0 {
+        staves += 1
+        x.read_staff(c, m, mut ticks)?
+        c = x.d.sibling(c, "staff")
+    }
+    if staves == 0 { fail .BadFormat }
+    x.meters[0] = .None
+    x.keys[0] = .None
+    if ticks.is_zero() { ticks = x.meter }
+    x.s.bars[row].ticks = ticks
+    x.tick = place(x.tick.add(ticks))?
+    c = x.d.first(node)
+    while c != 0 {
+        x.read_event(c, m)
+        c = x.d.next(c)
+    }
+    x.s.bars[row].repeat_start = x.d.attr(node, "left") == "rptstart"
+    let right = x.d.attr(node, "right")
+    match right {
+        "" | "single" => {}
+        "rptend" | "rptboth" => x.s.bars[row].repeat_end = true
+        "dbldashed" | "dbldotted" | "dblsegno" => x.put_bar_lines(m, .Double)
+        _ => if meaning(BAR_LINES, right) is .Some(ty) { x.put_bar_lines(m, ty) }
+    }
+    let counts = after_prefix(x.d.attr(node, "type"), "mscore-repeat-")
+    if !counts.is_empty() && leading_int(counts[0]) > 0 { x.s.bars[row].repeat_count = leading_int(counts[0]) }
+    x.measure = m
+}
+
+fn Importer.read_staff(mut x: Importer, node: u64, m: ms_score.ItemId, mut ticks: ms_score.Fraction) fails { ms_score.ImportError } {
+    let staff = x.staff_index(x.d.attr(node, "n"))
+    let track = staff * ms_score.VOICES
+    if (if x.meters[staff + 1].is_some() { x.meters[staff + 1] } else { x.meters[0] }) is .Some(meter) {
+        let id = x.s.put_time_sig(m, staff, meter.sig)
+        let row = x.s.at(id)
+        x.s.time_sigs[row].ty = meter.ty
+        x.meters[staff + 1] = .None
+    }
+    if (if x.keys[staff + 1].is_some() { x.keys[staff + 1] } else { x.keys[0] }) is .Some(k) {
+        x.s.put_key_sig(m, staff, ms_score.KeySig { concert: k, key: k })
+        x.keys[staff + 1] = .None
+    }
+    if x.clefs[staff + 1] is .Some(ty) {
+        let id = x.put_clef(m, ms_score.SEG_HEADER_CLEF, ms_score.FRACTION_ZERO, track, ty)
+        if id.ok() { x.s.set(id, .IsHeader, .Bool(true)) }
+        x.clefs[staff + 1] = .None
+    }
+    let voice: u64 = 0
+    let c = x.d.child(node, "layer")
+    if c == 0 { fail .BadFormat }
+    while c != 0 && voice < ms_score.VOICES {
+        x.last_chord = ms_score.NO_ITEM
+        let at = ms_score.FRACTION_ZERO
+        x.read_elements(c, m, track + voice, mut at, 0)?
+        ticks = ticks.max(at)
+        x.drop_graces()
+        voice += 1
+        c = x.d.sibling(c, "layer")
+    }
+}
+
+/// Puts a clef on a staff, unless there is one.
+fn Importer.put_clef(mut x: Importer, m: ms_score.ItemId, segment: ms_score.SegType, at: ms_score.Fraction, track: u64, ty: ms_score.ClefType) -> ms_score.ItemId {
+    let seg = x.s.get_segment(m, segment, at)
+    if x.s.el(seg, track).ok() { return ms_score.NO_ITEM }
+    let id = x.s.create(.Clef, track)
+    let row = x.s.at(id)
+    x.s.clefs[row] = ms_score.Clef { concert: ty, transposing: ty }
+    x.s.add(seg, id)
+    id
+}
+
+// ---------------------------------------------------------------- notes
+
+fn Importer.read_elements(mut x: Importer, node: u64, m: ms_score.ItemId, track: u64, mut at: ms_score.Fraction, depth: u64) fails { ms_score.ImportError } {
+    if depth > 200 { fail .Invalid }
+    let c = x.d.first(node)
+    while c != 0 {
+        let name = x.d.name(c)
+        let graces = !(x.reading is .None)
+        match name {
+            "" => {}
+            "beam" => {
+                x.read_elements(c, m, track, mut at, depth + 1)?
+                x.beam[if x.reading is .None { 0u64 } else { 1 }] = .Auto
+            }
+            "bTrem" | "fTrem" => {
+                x.tremolo = c
+                x.first = ms_score.NO_ITEM
+                x.read_elements(c, m, track, mut at, depth + 1)?
+                x.tremolo = 0
+            }
+            "chord" => {
+                x.read_grace(c)
+                let chord = x.put_beat(c, m, track, mut at, false)?
+                x.read_chord(c, chord)
+                for n in x.d.within(c, "note") { x.read_note(n, chord) }
+            }
+            "note" => {
+                x.read_grace(c)
+                let chord = x.put_beat(c, m, track, mut at, false)?
+                x.read_chord(c, chord)
+                x.read_verses(c, chord)
+                x.read_note(c, chord)
+            }
+            "clef" if !graces => {
+                let id = x.put_clef(m, ms_score.SEG_CLEF, at, track / ms_score.VOICES * ms_score.VOICES, x.clef_of(c, ""))
+                if id.ok() {
+                    x.keep_id(id, c)
+                    x.read_color(id, c)
+                }
+            }
+            "graceGrp" if !graces => {
+                x.reading = .Group
+                x.slashed = x.d.attr(c, "grace") == "unacc"
+                x.read_elements(c, m, track, mut at, depth + 1)?
+                if x.d.attr(c, "attach") == "pre" { if x.last_chord.ok() { x.put_graces(x.last_chord, true) } else { x.drop_graces() } }
+                x.reading = .None
+            }
+            "mRest" if !graces => {
+                if x.s.el(x.s.get_segment(m, ms_score.SEG_CHORD_REST, at), track).ok() { fail .Invalid }
+                let id = x.s.put_rest(m, track, at, ms_score.Duration.new(.VMeasure, 0), x.meter)
+                x.keep_id(id, c)
+                x.read_color(id, c)
+                x.know(c, id)
+                at = place(at.add(x.meter))?
+            }
+            "mRpt" => {
+                let seg = x.s.get_segment(m, ms_score.SEG_CHORD_REST, at)
+                if x.s.el(seg, track).ok() { fail .Invalid }
+                let id = x.s.create(.MeasureRepeat, track)
+                x.s.set_duration(id, ms_score.Duration.new(.VMeasure, 0), x.meter)
+                let row = x.s.at(id)
+                x.s.chord_rests[row].measures = 1
+                x.s.measure_staves[x.s.measure(m).row.to_u64() + track / ms_score.VOICES].repeat_count = 1
+                x.s.add(seg, id)
+                x.keep_id(id, c)
+                x.read_color(id, c)
+            }
+            "rest" if !graces => {
+                let id = x.put_beat(c, m, track, mut at, true)?
+                x.read_color(id, c)
+            }
+            "space" if !graces => {
+                let id = x.put_beat(c, m, track, mut at, true)?
+                x.s.put(id, .Visible, .Bool(false))
+            }
+            "tuplet" if !graces => x.read_tuplet(c, m, track, mut at, depth)?
+            _ => x.read_elements(c, m, track, mut at, depth + 1)?
+        }
+        c = x.d.next(c)
+    }
+}
+
+/// Remembers a chord or rest by its id.
+fn Importer.know(mut x: Importer, node: u64, id: ms_score.ItemId) {
+    let name = x.d.attr(node, "xml:id")
+    if !name.is_empty() { x.chords.insert(name, id) }
+}
+
+/// Whether a note or chord is a grace note without a `<graceGrp>`.
+fn Importer.read_grace(mut x: Importer, node: u64) {
+    if x.reading is .Group { return }
+    let grace = x.d.attr(node, "grace")
+    if grace is "acc" | "unacc" | "unknown" {
+        x.reading = .Alone
+        x.slashed = grace == "unacc"
+    } else { x.reading = .None }
+}
+
+/// Puts a chord or rest at `at` and steps over it.
+fn Importer.put_beat(mut x: Importer, node: u64, m: ms_score.ItemId, track: u64, mut at: ms_score.Fraction, rest: bool) -> ms_score.ItemId fails { ms_score.ImportError } {
+    let d = ms_score.Duration.new(meaning(DURATIONS, x.d.attr(node, "dur")) ?? .VQuarter, std.num.clamp(x.int(node, "dots") ?? 0, 0, 4))
+    let ticks = d.fraction()
+    // The two chords of a tremolo share the time of one.
+    if x.d.named(x.tremolo, "fTrem") { ticks = ticks.div_int(2).reduced() }
+    let id = x.s.create(if rest { .Rest } else { .Chord }, track)
+    x.s.set_duration(id, d, ticks)
+    let row = x.s.at(id)
+    if !x.d.named(node, "note") { x.keep_id(id, node) }
+    x.know(node, id)
+    let staff = x.d.attr(node, "staff")
+    if !staff.is_empty() {
+        let by = x.staff_index(staff).to_i32() - (track / ms_score.VOICES).to_i32()
+        if by.abs() == 1 { x.s.chord_rests[row].staff_move = by }
+    }
+    let graces = !(x.reading is .None)
+    if graces { x.graces.push(id) } else {
+        let seg = x.s.get_segment(m, ms_score.SEG_CHORD_REST, at)
+        if x.s.el(seg, track).ok() { fail .Invalid }
+        x.s.add(seg, id)
+        if rest { x.drop_graces() } else {
+            x.put_graces(id, false)
+            x.last_chord = id
+        }
+    }
+    let set: ms_score.BeamMode = if x.has_type(node, "mscore-beam-begin") { .Begin } else if x.has_type(node, "mscore-beam-mid") { .Mid }
+        else if x.has_type(node, "mscore-beam-none") { .None } else { .Auto }
+    let k: u64 = if graces { 1 } else { 0 }
+    if set is .Auto {
+        set = x.beam[k]
+        x.beam[k] = .Auto
+    }
+    x.s.chord_rests[row].beam_mode = set
+    if !graces {
+        if x.tuplet.ok() {
+            x.s.add_to_tuplet(x.tuplet, id)
+            ticks = ticks.div(x.s.tuplet(x.tuplet).ratio)
+        }
+        at = place(at.add(ticks))?
+    }
+    if !x.d.named(node, "space") { x.beam[k] = match x.d.attr(node, "breaksec") { "1" => .Begin16, "2" => .Begin32, _ => .Auto } }
+    id
+}
+
+/// Gives the grace notes read last to a chord.
+fn Importer.put_graces(mut x: Importer, chord: ms_score.ItemId, after: bool) {
+    for g in x.graces {
+        let row = x.s.at(g)
+        let ty = x.s.chord_rests[row].ty
+        x.s.chord_rests[row].grace = if after { match ty { .V16th => .Grace16After, .V32nd => .Grace32After, _ => .Grace8After } }
+            else if x.slashed { .Acciaccatura }
+            else { match ty { .VQuarter => .Grace4, .V16th => .Grace16, .V32nd => .Grace32, _ => .Appoggiatura } }
+        // Those after the chord are listed from the last to the first.
+        x.s.add_grace(chord, g, after)
+    }
+    x.graces.clear()
+}
+
+/// Forgets the grace notes that no chord follows.
+fn Importer.drop_graces(mut x: Importer) {
+    x.graces.clear()
+    x.reading = .None
+}
+
+/// Stem, articulations and tremolo of a chord, which may be a single note.
+fn Importer.read_chord(mut x: Importer, node: u64, chord: ms_score.ItemId) {
+    let row = x.s.at(chord)
+    x.s.chord_rests[row].stem_dir = match x.d.attr(node, "stem.dir") { "up" => .Up, "down" => .Down, _ => .Auto }
+    let length = x.d.attr(node, "stem.len")
+    if !length.is_empty() && leading_real(length) == 0.0 { x.s.put(chord, .NoStem, .Bool(true)) }
+    let c = x.d.child(node, "artic")
+    while c != 0 {
+        let sym = meaning(ARTICULATIONS, x.d.attr(c, "artic")) ?? .NoSym
+        if !(sym is .NoSym) {
+            let id = x.s.create(.Articulation, x.s.track(chord))
+            x.s.set_sym(id, sym)
+            x.s.add(chord, id)
+            x.keep_id(id, c)
+            x.read_anchor(id, c)
+            x.read_color(id, c)
+        }
+        c = x.d.sibling(c, "artic")
+    }
+    if x.tremolo == 0 { return }
+    if x.d.named(x.tremolo, "bTrem") {
+        let id = x.s.create(.TremoloSinglechord, x.s.track(chord))
+        let ty = meaning(STROKES, x.d.attr(node, "stem.mod")) ?? .InvalidTremolo
+        x.s.items[id.index()].sub = ty.index().to_u16()
+        x.s.add(chord, id)
+        x.keep_id(id, x.tremolo)
+        return
+    }
+    if !x.first.ok() {
+        x.first = chord
+        return
+    }
+    if x.s.kind(x.first) != .Chord || x.s.child(x.first, .TremoloTwochord).ok() { return }
+    let ty: ms_score.TremoloType = match x.d.attr(x.tremolo, "unitdur") { "8" => .C8, "16" => .C16, "32" => .C32, "64" => .C64, _ => return }
+    let id = x.s.create(.TremoloTwochord, x.s.track(chord))
+    x.s.items[id.index()].sub = ty.index().to_u16()
+    let start = x.s.tick(x.first)
+    let at = x.s.at(id)
+    x.s.spans[at] = ms_score.Spanner {
+        start: x.first, end: chord, tick: start, ticks: x.s.tick(chord).sub(start).reduced(), anchor: .Chord, track2: x.s.track(chord).to_u16()
+    }
+    x.s.add(x.first, id)
+    x.keep_id(id, x.tremolo)
+}
+
+/// Which side of its chord an articulation is on.
+fn Importer.read_anchor(mut x: Importer, id: ms_score.ItemId, node: u64) {
+    let place = x.d.attr(node, "place")
+    if !(place is "above" | "below" | "between" | "within") { return }
+    let anchor: ms_score.ArticulationAnchor = match place { "above" => .Top, "below" => .Bottom, _ => .Auto }
+    x.s.put(id, .ArticulationAnchor, .Int(anchor.to_int()))
+}
+
+fn Importer.read_note(mut x: Importer, node: u64, chord: ms_score.ItemId) {
+    let track = x.s.track(chord)
+    // The accidental may be given with the note as well.
+    let sign = x.d.inside(node, "accid")
+    let from = if sign != 0 { sign } else { node }
+    let written = x.d.attr(from, "accid")
+    let played = x.d.attr(from, "accid.ges")
+    if played.is_empty() { played = match written { "x" => "ss", "ts" | "xs" | "sx" => "ss", "tf" => "ff", "nf" => "f", "ns" => "s", _ => written.clone() } }
+    let alter: i32 = 0
+    for i in 0..ALTERATIONS.len() { if ALTERATIONS[i] == played { alter = i.to_i32() - 3 } }
+    let step: i32 = match x.d.attr(node, "pname") { "d" => 1, "e" => 2, "f" => 3, "g" => 4, "a" => 5, "b" => 6, _ => 0 }
+    let octave = std.num.clamp(x.int(node, "oct") ?? 3, -1, 10)
+    let by = x.s.instrument(track / ms_score.VOICES, ms_score.FRACTION_ZERO).transpose
+    let note = x.s.create(.Note, track)
+    let row = x.s.at(note)
+    let tpc = ms_score.tpc_of_step(step, alter)
+    x.s.notes[row].pitch = std.num.clamp([0i32, 2, 4, 5, 7, 9, 11][step.to_u64()] + alter + (octave + 1) * 12 + by.chromatic, 0, 127)
+    x.s.notes[row].tpc1 = ms_score.transpose_tpc(tpc, by, true)
+    x.s.notes[row].tpc2 = tpc
+    x.keep_id(note, node)
+    x.read_color(note, node)
+    let id = x.d.attr(node, "xml:id")
+    if !id.is_empty() { x.notes.insert(id, note) }
+    if x.int(node, "vel") is .Some(v) { x.s.set(note, .UserVelocity, .Int(std.num.clamp(v, 0, 127))) }
+    x.s.add(chord, note)
+    if !written.is_empty() {
+        let a = x.s.create(.Accidental, track)
+        x.s.items[a.index()].sub = (meaning(ACCIDENTALS, written) ?? .Natural).index().to_u16()
+        x.s.set(a, .AccidentalRole, .Int(ms_score.AccidentalRole.User.to_int()))
+        let bracket: ms_score.AccidentalBracket = match x.d.attr(from, "enclose") { "brack" => .Bracket, "paren" => .Parenthesis, _ => .None }
+        x.s.set(a, .AccidentalBracket, .Int(bracket.to_int()))
+        x.s.add(note, a)
+        x.s.notes[row].accidental = a
+        x.keep_id(a, sign)
+        x.read_color(a, from)
+    }
+    let c = x.d.child(node, "artic")
+    while c != 0 {
+        let word = x.d.attr(c, "artic")
+        if meaning(CHORD_LINES, word) is .Some(ty) {
+            let line = x.s.create(.Chordline, track)
+            x.s.items[line.index()].sub = ty.index().to_u16()
+            if x.has_type(c, "mscore-straight") { x.s.put(line, .ChordLineStraight, .Bool(true)) }
+            else if x.has_type(c, "mscore-wavy") { x.s.put(line, .ChordLineWavy, .Bool(true)) }
+            x.keep_id(line, c)
+            x.read_color(line, c)
+            x.s.add(note, line)
+        }
+        c = x.d.sibling(c, "artic")
+    }
+}
+
+fn Importer.read_tuplet(mut x: Importer, node: u64, m: ms_score.ItemId, track: u64, mut at: ms_score.Fraction, depth: u64) fails { ms_score.ImportError } {
+    // One in another isn't supported by the reference, which refuses the file.
+    if x.tuplet.ok() { fail .Invalid }
+    let id = x.s.create(.Tuplet, track)
+    let row = x.s.at(id)
+    let (num, base) = (x.int(node, "num") ?? 0, x.int(node, "numbase") ?? 0)
+    if num > 0 && base > 0 && num < 1000 && base < 1000 { x.s.tuplets[row].ratio = ms_score.Fraction { num, den: base } }
+    else { x.s.tuplets[row].ratio = ms_score.Fraction { num: 1, den: 1 } }
+    let start = x.s.measure(m).tick.add(at)
+    x.s.tuplets[row].tick = start
+    x.s.add(m, id)
+    x.keep_id(id, node)
+    if x.d.attr(node, "num.format") == "ratio" { x.s.put(id, .NumberType, .Int(ms_score.TupletNumberType.ShowRelation.to_int())) }
+    else if x.d.attr(node, "num.visible") == "false" { x.s.put(id, .NumberType, .Int(ms_score.TupletNumberType.NoText.to_int())) }
+    match x.d.attr(node, "bracket.visible") {
+        "true" => x.s.put(id, .BracketType, .Int(ms_score.TupletBracketType.ShowBracket.to_int()))
+        "false" => x.s.put(id, .BracketType, .Int(ms_score.TupletBracketType.ShowNoBracket.to_int()))
+        _ => {}
+    }
+    let side = direction_of(x.d.attr(node, "bracket.place"))
+    if !(side is .Up) {
+        let number = direction_of(x.d.attr(node, "num.place"))
+        if number is .Up || side is .Auto { side = number }
+    }
+    if !(side is .Auto) { x.s.put(id, .Direction, .Int(side.to_int())) }
+    x.read_color(id, node)
+    x.tuplet = id
+    let from = at
+    x.read_elements(node, m, track, mut at, depth + 1)?
+    x.tuplet = ms_score.NO_ITEM
+    let ticks = at.sub(from).reduced()
+    if ticks.is_zero() {
+        x.s.remove(id)
+        return
+    }
+    let one = ms_score.Duration.fit(ticks.div_int(x.s.tuplets[row].ratio.den).reduced(), 4, .VLong)
+    x.s.tuplets[row].ticks = ticks
+    x.s.tuplets[row].base = one.ty
+    x.s.tuplets[row].base_dots = one.dots.to_u8()
+}
+
+// ---------------------------------------------------------------- lyrics
+
+fn Importer.read_verses(mut x: Importer, node: u64, chord: ms_score.ItemId) {
+    let c = x.d.child(node, "verse")
+    while c != 0 {
+        x.read_verse(c, chord)
+        c = x.d.sibling(c, "verse")
+    }
+    // Lyrics that are held on reach at least here.
+    for i in 0..x.held.len() { if x.held[i].track == x.s.track(chord) { x.held[i].to = chord } }
+}
+
+fn Importer.end_lyric(mut x: Importer, h: Held) {
+    if h.to.ok() { x.s.set(h.lyric, .LyricTicks, .Fraction(x.s.tick(h.to).sub(x.s.tick(h.lyric)))) }
+}
+
+fn Importer.read_verse(mut x: Importer, node: u64, chord: ms_score.ItemId) {
+    let track = x.s.track(chord)
+    let verse = std.num.clamp(leading_int(x.d.attr(node, "n")) - 1, 0, 1000)
+    let i: u64 = 0
+    while i < x.held.len() {
+        if x.held[i].track == track && x.held[i].verse == verse {
+            let h = x.held[i]
+            x.end_lyric(h)
+            x.held.remove(i) ?? h
+        } else { i += 1 }
+    }
+    let id = x.s.create(.Lyrics, track)
+    x.s.add(chord, id)
+    x.keep_id(id, node)
+    x.read_color(id, node)
+    if verse != 0 { x.s.put(id, .Verse, .Int(verse)) }
+    x.read_place(id, node)
+    let syllables: u64 = 0
+    let last: u64 = 0
+    let held = false
+    let first = ""
+    let text = ""
+    let c = x.d.first(node)
+    while c != 0 {
+        if x.d.named(c, "label") { text.push("${ms_score.plain_markup(x.d.text(c))}\u{a0}") }
+        if x.d.named(c, "syl") {
+            if syllables > 0 { text.push("<sym>lyricsElision</sym>") } else { first = x.d.attr(c, "wordpos") }
+            text.push(ms_score.plain_markup(x.d.text(c)))
+            if x.d.attr(c, "con") == "u" { held = true }
+            syllables += 1
+            last = c
+        }
+        c = x.d.next(c)
+    }
+    if held { x.held.push(Held { lyric: id, track, verse }) }
+    let place: ms_score.LyricsSyllabic = match first { "i" => .Begin, "m" => .Middle, "t" => .End, _ => .Single }
+    // Of several syllables on a note the last tells whether the word goes on.
+    if syllables > 1 && x.d.attr(last, "wordpos") == "i" { place = if place is .End { .Middle } else { .Begin } }
+    if !(place is .Single) { x.s.put(id, .Syllabic, .Int(place.to_int())) }
+    x.s.put(id, .Text, .Str(text))
+}

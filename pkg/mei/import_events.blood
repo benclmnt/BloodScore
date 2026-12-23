@@ -1,0 +1,581 @@
+namespace ms_mei
+
+// What stands over the notes: each names the chord or note it starts at by its id, or a time in its measure
+// (MeiImporter::readControlEvents and what it calls).
+
+/// Where something starts or ends. Without a measure it is nowhere.
+@derive(Copy)
+struct Place {
+    m: ms_score.ItemId = ms_score.NO_ITEM
+    /// Time in the measure.
+    at: ms_score.Fraction = ms_score.FRACTION_ZERO
+    track: u64 = 0
+    /// The chord or rest there.
+    cr: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+fn Importer.read_event(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    match x.d.name(node) {
+        "arpeg" => x.read_arpeggio(node, m)
+        "breath" => x.read_breath(node, m, .BreathMarkComma)
+        "caesura" => x.read_breath(node, m, .Caesura)
+        "dir" => x.read_direction(node, m)
+        "dynam" => x.read_dynamic(node, m)
+        "fermata" => x.read_fermata(node, m)
+        "fing" => x.read_fingering(node)
+        "gliss" => x.read_glissando(node)
+        "hairpin" => x.read_hairpin(node, m)
+        "harm" => if x.d.child(node, "fb") != 0 { x.read_figures(node, m) } else { x.read_harmony(node, m) }
+        "harpPedal" => x.read_harp_pedals(node, m)
+        "lv" => x.read_ringing(node)
+        "mordent" | "ornam" | "trill" | "turn" => x.read_ornament(node, m)
+        "octave" => x.read_ottava(node, m)
+        "pedal" => x.read_pedal(node, m)
+        "phrase" | "slur" => x.read_slur(node, m)
+        "reh" => {
+            let id = x.annotate(node, m, .RehearsalMark)
+            if id.ok() { x.s.put(id, .Text, .Str(x.symbol_lines(node))) }
+        }
+        "repeatMark" => x.read_repeat_mark(node, m)
+        "tempo" => x.read_tempo(node, m)
+        "tie" => x.read_tie(node)
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------- places
+
+/// Finds a chord or rest by the id a reference is to. Grace notes that were dropped aren't found.
+fn Importer.chord_by(x: Importer, uri: str) -> ms_score.ItemId {
+    let id = x.chords.lookup(target(uri)) ?? return ms_score.NO_ITEM
+    if x.s.parent(id).ok() { id } else { ms_score.NO_ITEM }
+}
+
+fn Importer.note_by(x: Importer, uri: str) -> ms_score.ItemId {
+    let id = x.notes.lookup(target(uri)) ?? return ms_score.NO_ITEM
+    if x.s.parent(x.s.parent(id)).ok() { id } else { ms_score.NO_ITEM }
+}
+
+fn Importer.place_of(x: Importer, cr: ms_score.ItemId) -> Place {
+    if !cr.ok() { return Place {} }
+    let m = x.s.measure_of(cr)
+    Place { m, at: x.s.tick(cr).sub(x.s.measure(m).tick).reduced(), track: x.s.track(cr), cr }
+}
+
+/// The time in a measure of a time stamp, which counts beats from 1 (`Convert::tstampToFraction`).
+fn beat_time(beat: f64, meter: ms_score.Fraction) -> ms_score.Fraction {
+    let x = std.num.clamp(beat - 1.0, 0.0, 100000.0)
+    let rest = x - x.floor()
+    let a: (f64, f64) = (x.floor(), 1.0)
+    let b: (f64, f64) = (1.0, 0.0)
+    for _ in 0..10 {
+        if rest <= 0.01 { break }
+        let whole = (1.0 / rest).floor()
+        rest = 1.0 / rest - whole
+        let next = (whole * a.0 + b.0, whole * a.1 + b.1)
+        b = a
+        a = next
+    }
+    if a.0 > 1.0e6 || a.1 > 1.0e6 { return ms_score.FRACTION_ZERO }
+    ms_score.Fraction.new(a.0.to_i32(), a.1.to_i32()).div_int(meter.den).reduced()
+}
+
+/// The place at a time stamp in a measure, on the staff and layer named, else on `track`.
+fn Importer.place_at(x: Importer, node: u64, m: ms_score.ItemId, stamp: f64, track: u64) -> Place {
+    let at = beat_time(stamp, x.s.measure(m).timesig)
+    let staff = track / ms_score.VOICES
+    let voice = track % ms_score.VOICES
+    if !x.d.attr(node, "staff").is_empty() { staff = x.staff_index(x.d.attr(node, "staff")) }
+    if !x.d.attr(node, "layer").is_empty() { voice = x.voice_index(staff, x.d.attr(node, "layer")) }
+    if at > x.s.measure(m).ticks { return Place {} }
+    let seg = x.s.find_segment(m, ms_score.SEG_CHORD_REST, at)
+    let own = staff * ms_score.VOICES + voice
+    Place { m, at, track: own, cr: if seg.ok() { x.s.el(seg, own) } else { ms_score.NO_ITEM } }
+}
+
+fn Importer.start_of(x: Importer, node: u64, m: ms_score.ItemId) -> Place {
+    let start = x.d.attr(node, "startid")
+    if !start.is_empty() { return x.place_of(x.chord_by(start)) }
+    let stamp = x.d.attr(node, "tstamp")
+    x.place_at(node, m, if stamp.is_empty() { 1.0 } else { leading_real(stamp) }, 0)
+}
+
+/// Where a line from `start` ends: at a chord, or at "Nm+B", beat B of the Nth measure on.
+fn Importer.end_of(x: Importer, node: u64, start: Place) -> Place {
+    let end = x.d.attr(node, "endid")
+    if !end.is_empty() { return x.place_of(x.chord_by(end)) }
+    let stamp = x.d.attr(node, "tstamp2")
+    if stamp.is_empty() || !start.m.ok() { return Place {} }
+    let m = start.m
+    let split = stamp.find("m") ?? stamp.len()
+    if split < stamp.len() {
+        for _ in 0..std.num.max(leading_int(stamp), 0) {
+            m = x.s.next_measure(m)
+            if !m.ok() { return Place {} }
+        }
+        stamp = stamp[split + 1..].clone()
+    }
+    x.place_at(node, m, leading_real(stamp), start.track)
+}
+
+// ---------------------------------------------------------------- what stands at a time
+
+/// Puts an element at the start of `node`, with its id and color.
+fn Importer.annotate(mut x: Importer, node: u64, m: ms_score.ItemId, kind: ms_score.ElementType) -> ms_score.ItemId {
+    let p = x.start_of(node, m)
+    if !p.m.ok() || p.cr.ok() && x.is_grace(p.cr) { return ms_score.NO_ITEM }
+    let seg = x.s.get_segment(p.m, ms_score.SEG_CHORD_REST, p.at)
+    let id = x.s.create(kind, p.track)
+    x.s.add(seg, id)
+    x.keep_id(id, node)
+    x.read_color(id, node)
+    id
+}
+
+fn Importer.is_grace(x: Importer, cr: ms_score.ItemId) -> bool { !(x.s.chord_rest(cr).grace is .Normal) }
+
+/// A breath or caesura, at the end of its chord.
+fn Importer.read_breath(mut x: Importer, node: u64, m: ms_score.ItemId, usual: ms_score.SymId) {
+    let p = x.start_of(node, m)
+    if !p.m.ok() || p.cr.ok() && x.is_grace(p.cr) { return }
+    if p.cr.ok() { p.at = p.at.add(x.s.actual_ticks(p.cr)).reduced() }
+    let seg = x.s.get_segment(p.m, ms_score.SEG_BREATH, p.at)
+    if x.s.el(seg, p.track).ok() { return }
+    let id = x.s.create(.Breath, p.track)
+    x.s.set_sym(id, x.glyph(node) ?? usual)
+    let side: ms_score.PlacementV = if p.track & 1 != 0 { .Below } else { .Above }
+    x.s.set(id, .Placement, .Int(side.to_int()))
+    x.s.add(seg, id)
+    x.keep_id(id, node)
+    x.read_color(id, node)
+}
+
+/// A text, or a line with a text.
+fn Importer.read_direction(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let text = ms_score.plain_markup(x.lines(node))
+    if x.d.attr(node, "extender") == "true" {
+        let hairpin = x.has_type(node, "mscore-hairpin")
+        let id = x.start_line(node, m, if hairpin { .Hairpin } else { .Textline })
+        if !id.ok() { return }
+        x.read_place(id, node)
+        if hairpin {
+            let ty: ms_score.HairpinType = if x.has_type(node, "mscore-cresc") { .CrescLine } else { .DimLine }
+            x.s.items[id.index()].sub = ty.index().to_u16()
+        }
+        x.read_line_form(id, node)
+        x.s.put(id, .BeginText, .Str(text))
+        return
+    }
+    let id = x.annotate(node, m, if x.has_type(node, "mscore-playtech-annotation") { .PlaytechAnnotation }
+        else if x.has_type(node, "mscore-staff-text") { .StaffText }
+        else if x.has_type(node, "mscore-system-text") { .SystemText } else { .Expression })
+    if !id.ok() { return }
+    if x.s.kind(id) == .PlaytechAnnotation { x.s.items[id.index()].sub = ms_score.PlayingTechniqueType.Natural.index().to_u16() }
+    x.read_place(id, node)
+    x.s.put(id, .Text, .Str(text))
+}
+
+fn in_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// The first dynamic among the words of a text, as in "pp sempre" or "(mf)" (`Dynamic::parseDynamicText`).
+fn dynamic_of(text: str) -> ms_score.DynamicType {
+    let start: u64 = 0
+    while start < text.len() {
+        let end = start
+        while end < text.len() && in_word(text.byte(end)) { end += 1 }
+        if end > start && !(end < text.len() && text.byte(end) == '>') {
+            let word = text[start..end].clone()
+            let letters = for k in 0..word.len() { if dynamic_sign(word.byte(k)).is_empty() { break false } } else { true }
+            if letters && ms_score.DynamicType.from_name(word) is .Some(ty) { return ty }
+        }
+        start = end + 1
+    }
+    .Other
+}
+
+/// The sign of a letter that dynamics are made of.
+fn dynamic_sign(c: u8) -> str {
+    match c {
+        'p' => "dynamicPiano", 'm' => "dynamicMezzo", 'f' => "dynamicForte", 'r' => "dynamicRinforzando", 's' => "dynamicSforzando"
+        , 'z' => "dynamicZ", 'n' => "dynamicNiente", _ => ""
+    }
+}
+
+/// Text with the words that are dynamics in signs.
+fn dynamic_markup(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && !(text.byte(i) is ' ' | '\n') { continue }
+        let word = text[start..i].clone()
+        let signs = for k in 0..word.len() { if dynamic_sign(word.byte(k)).is_empty() { break false } } else { true }
+        if signs { for k in 0..word.len() { out.push("<sym>${dynamic_sign(word.byte(k))}</sym>") } } else { out.push(ms_score.plain_markup(word)) }
+        if i < text.len() { out.push(text[i..i + 1]) }
+        start = i + 1
+    }
+    out
+}
+
+fn Importer.read_dynamic(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.annotate(node, m, .Dynamic)
+    if !id.ok() { return }
+    let text = x.lines(node)
+    let label = x.d.attr(node, "label")
+    if label.is_empty() {
+        let first = text.split("\n")
+        if !first.is_empty() && !first[0].contains(" ") { label = first[0].clone() }
+    }
+    x.s.items[id.index()].sub = dynamic_of(label).index().to_u16()
+    x.s.set(id, .Direction, .Int(direction_of(x.d.attr(node, "place")).to_int()))
+    x.read_layer(id, node)
+    let shown = dynamic_markup(text)
+    if shown != ms_score.DYNAMICS[x.s.items[id.index()].sub.to_u64()].markup() { x.s.put(id, .Text, .Str(shown)) }
+}
+
+/// What names a layer is for that voice alone.
+fn Importer.read_layer(mut x: Importer, id: ms_score.ItemId, node: u64) {
+    if !x.d.attr(node, "layer").is_empty() { x.s.set(id, .VoiceAssignment, .Int(ms_score.VoiceAssignment.CurrentVoiceOnly.to_int())) }
+}
+
+fn Importer.read_fermata(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = ms_score.NO_ITEM
+    let stamp = x.d.attr(node, "tstamp")
+    let ticks = x.s.measure(m).ticks
+    if !stamp.is_empty() && beat_time(leading_real(stamp), x.s.measure(m).timesig) == ticks {
+        // Over the bar line.
+        let seg = x.s.get_segment(m, ms_score.SEG_END_BAR_LINE, ticks)
+        id = x.s.create(.Fermata, x.staff_index(x.d.attr(node, "staff")) * ms_score.VOICES)
+        x.s.add(seg, id)
+        x.keep_id(id, node)
+        x.read_color(id, node)
+    } else { id = x.annotate(node, m, .Fermata) }
+    if !id.ok() { return }
+    let below = x.d.attr(node, "place") == "below"
+    let shape = x.d.attr(node, "shape")
+    // The form counts before the number of a glyph.
+    let named = !x.d.attr(node, "glyph.name").is_empty() || !(shape is "square" | "angular" | "curved")
+    let glyph: Option<ms_score.SymId> = if named { x.glyph(node) } else { .None }
+    let sym = glyph ?? match shape {
+        "square" => if below { ms_score.SymId.FermataLongBelow } else { ms_score.SymId.FermataLongAbove }
+        "angular" => if below { ms_score.SymId.FermataShortBelow } else { ms_score.SymId.FermataShortAbove }
+        _ => if below { ms_score.SymId.FermataBelow } else { ms_score.SymId.FermataAbove }
+    }
+    x.s.set_sym(id, sym)
+    // Which says that nobody set it.
+    x.s.put(id, .TimeStretch, .Real(-1.0))
+    if below { x.s.set(id, .Placement, .Int(ms_score.PlacementV.Below.to_int())) }
+}
+
+fn Importer.read_harmony(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.annotate(node, m, .Harmony)
+    if !id.ok() { return }
+    let row = x.s.at(id)
+    if x.has_type(node, "mscore-roman") { x.s.harmonies[row].ty = .Roman }
+    let how = x.s.chord_typing(id)
+    x.s.harmonies[row] = ms_score.Harmony.parse(x.lines(node), how, mut x.s.chord_list)
+    x.read_place(id, node)
+    let part = x.s.staves[x.s.staff_of(id)].part
+    x.s.parts[part].ensure_harmony_channel()
+}
+
+fn Importer.read_figures(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.annotate(node, m, .FiguredBass)
+    if !id.ok() { return }
+    let fb = x.d.child(node, "fb")
+    x.keep_id(id, fb)
+    let c = x.d.child(fb, "f")
+    while c != 0 {
+        let item = x.s.create(.FiguredBassItem, x.s.track(id))
+        let row = x.s.at(item)
+        x.s.figured_bass_items[row] = ms_score.FiguredBassItem.parse(x.lines(c))
+        x.s.add(id, item)
+        x.keep_id(item, c)
+        c = x.d.sibling(c, "f")
+    }
+}
+
+fn Importer.read_harp_pedals(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.annotate(node, m, .HarpDiagram)
+    if !id.ok() { return }
+    let pedals: [ms_score.PedalPosition; 7] = [.Unset, .Unset, .Unset, .Unset, .Unset, .Unset, .Unset]
+    let strings = ["d", "c", "b", "e", "f", "g", "a"]
+    for i in 0..7 { pedals[i] = meaning(PEDALS, x.d.attr(node, strings[i])) ?? .Unset }
+    x.s.set_harp_pedals(id, pedals)
+    x.read_place(id, node)
+}
+
+fn Importer.read_tempo(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.annotate(node, m, .TempoText)
+    if !id.ok() { return }
+    x.read_place(id, node)
+    let bpm = leading_real(x.d.attr(node, "midi.bpm"))
+    if bpm > 0.0 { x.s.put(id, .Tempo, .Real(bpm / 60.0)) }
+    if x.has_type(node, "mscore-infer-from-text") { x.s.put(id, .TempoFollowText, .Bool(true)) }
+    x.s.put(id, .Text, .Str(x.symbol_lines(node)))
+}
+
+/// A jump or the sign of one.
+fn Importer.read_repeat_mark(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let does = x.d.attr(node, "func")
+    let ty = x.d.attr(node, "type")
+    let jump = does is "daCapo" | "dalSegno"
+    let id = x.s.create(if jump { .Jump } else { .Marker }, 0)
+    let words = after_prefix(ty, if jump { "mscore-jump-" } else { "mscore-marker-" })
+    let word = if words.is_empty() { "" } else { words[0].clone() }
+    if jump { x.s.set_jump(id, meaning(JUMPS, word) ?? if does == "daCapo" { ms_score.JumpType.Dc } else { ms_score.JumpType.Ds }) }
+    else { x.s.set_marker(id, meaning(MARKERS, word) ?? match does { "coda" => ms_score.MarkerType.Coda, "fine" => ms_score.MarkerType.Fine, _ => ms_score.MarkerType.Segno }) }
+    x.s.add(m, id)
+    x.keep_id(id, node)
+    x.read_color(id, node)
+}
+
+// ---------------------------------------------------------------- what stands at a chord or note
+
+fn Importer.read_arpeggio(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let cr = x.start_of(node, m).cr
+    if !cr.ok() || x.s.kind(cr) != .Chord || x.s.child(cr, .Arpeggio).ok() { return }
+    let id = x.s.create(.Arpeggio, x.s.track(cr))
+    let ty: ms_score.ArpeggioType = match x.d.attr(node, "order") { "down" => .Down, "nonarp" => .Bracket, "up" => .Up, _ => .Normal }
+    x.s.items[id.index()].sub = ty.index().to_u16()
+    x.s.add(cr, id)
+    x.keep_id(id, node)
+    x.read_color(id, node)
+    if !x.d.attr(node, "plist").is_empty() { x.arpeggios.push((id, node)) }
+}
+
+fn Importer.read_ornament(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let p = x.start_of(node, m)
+    if !p.cr.ok() { return }
+    let kind = x.d.name(node)
+    let id = x.s.create(.Ornament, p.track)
+    let glyph = x.glyph(node)
+    let sym: ms_score.SymId = match kind {
+        "mordent" => {
+            let (form, long) = (x.d.attr(node, "form"), x.d.attr(node, "long") == "true")
+            let name = x.d.attr(node, "glyph.name")
+            let found = glyph
+            for o in MORDENTS {
+                // Compound signs are named by the glyph they look like.
+                if glyph.is_some() && !name.is_empty() && o.glyph == name { found = .Some(o.sym) }
+                if found.is_none() && o.glyph.is_empty() && (o.form == "lower") == (form == "lower") && o.long == long { found = .Some(o.sym) }
+            }
+            found ?? .OrnamentShortTrill
+        }
+        "trill" => glyph ?? .OrnamentTrill
+        "turn" => glyph ?? if x.d.attr(node, "form") == "lower" { ms_score.SymId.OrnamentTurnInverted } else { ms_score.SymId.OrnamentTurn }
+        _ => glyph ?? .NoSym
+    }
+    x.s.set_sym(id, sym)
+    // With an end it is part of a line.
+    if kind == "trill" && !x.d.attr(node, "endid").is_empty() {
+        let line = x.start_line(node, m, .Trill)
+        x.s.add(line, id)
+    } else { x.s.add(p.cr, id) }
+    x.keep_id(id, node)
+    x.read_anchor(id, node)
+    if kind != "turn" || !x.d.attr(node, "color").is_empty() { x.read_color(id, node) }
+    let ty = x.d.attr(node, "type")
+    for above in [true, false] {
+        let found = after_prefix(ty, if above { "mscore-above-" } else { "mscore-below-" })
+        if !found.is_empty() {
+            let parts = found[0].replace(":", ",").split(",")
+            let step: ms_score.IntervalStep = .Second
+            let quality: ms_score.IntervalType = .Auto
+            if parts.len() == 2 {
+                step = ms_score.IntervalStep.from_name(parts[0]) ?? .Second
+                quality = ms_score.IntervalType.from_name(parts[1]) ?? .Auto
+            }
+            x.s.set(id, if above { .IntervalAbove } else { .IntervalBelow }, .Interval { step, ty: quality })
+        }
+        let word = x.d.attr(node, if above { "accidupper" } else { "accidlower" })
+        if word.is_empty() || !sym.has_ornament_note(above) { continue }
+        let a = x.s.create(.Accidental, p.track)
+        x.s.items[a.index()].sub = (meaning(ACCIDENTALS, word) ?? .Natural).index().to_u16()
+        if above { x.s.put(a, .Placement, .Int(ms_score.PlacementV.Above.to_int())) }
+        x.s.add(id, a)
+    }
+}
+
+fn Importer.read_fingering(mut x: Importer, node: u64) {
+    let note = x.note_by(x.d.attr(node, "startid"))
+    if !note.ok() { return }
+    let id = x.s.put_text(note, .Fingering, x.s.track(note), x.lines(node))
+    x.keep_id(id, node)
+    x.read_place(id, node)
+    x.read_color(id, node)
+}
+
+/// Side, form and color of a slur or tie.
+fn Importer.read_arc(mut x: Importer, id: ms_score.ItemId, node: u64) {
+    let side = x.d.attr(node, "curvedir")
+    if side is "above" | "below" { x.s.put(id, .SlurDirection, .Int(direction_of(side).to_int())) }
+    if meaning(SLUR_LINES, x.d.attr(node, "lform")) is .Some(form) { x.s.set(id, .SlurStyleType, .Int(form.to_int())) }
+    x.keep_id(id, node)
+    x.read_color(id, node)
+}
+
+fn Importer.read_ringing(mut x: Importer, node: u64) {
+    let note = x.note_by(x.d.attr(node, "startid"))
+    if !note.ok() { return }
+    let id = x.s.create(.LaissezVib, x.s.track(note))
+    x.s.add(note, id)
+    x.read_arc(id, node)
+}
+
+// ---------------------------------------------------------------- lines
+
+/// Starts a line, whose end is found when everything has been read.
+fn Importer.start_line(mut x: Importer, node: u64, m: ms_score.ItemId, kind: ms_score.ElementType) -> ms_score.ItemId {
+    let p = x.start_of(node, m)
+    // A slur goes from chord to chord.
+    if !p.m.ok() || kind == .Slur && !p.cr.ok() { return ms_score.NO_ITEM }
+    let id = x.s.create(kind, p.track)
+    let row = x.s.at(id)
+    x.s.spans[row].tick = x.s.measure(p.m).tick.add(p.at).reduced()
+    x.s.spans[row].track2 = p.track.to_u16()
+    if kind == .Slur {
+        x.s.spans[row].anchor = .Chord
+        x.s.spans[row].start = p.cr
+        x.s.spans[row].end = p.cr
+    }
+    x.keep_id(id, node)
+    x.read_color(id, node)
+    x.lines.push((id, node))
+    id
+}
+
+/// Ends the lines, and lets arpeggios reach down to other voices and staves.
+fn Importer.end_lines(mut x: Importer) {
+    for (id, node) in std.mem.take(mut x.lines) {
+        let row = x.s.at(id)
+        let kind = x.s.kind(id)
+        if kind is .Tie | .Glissando {
+            let start = x.s.spans[row].start
+            let end = x.note_by(x.d.attr(node, "endid"))
+            let ticks = if end.ok() { x.s.tick(end).sub(x.s.tick(start)).reduced() } else { ms_score.FRACTION_ZERO }
+            if !end.ok() || end == start || ticks < ms_score.FRACTION_ZERO || kind is .Tie && x.s.note(end).tie_back.ok() { continue }
+            x.s.spans[row].tick = x.s.tick(start)
+            x.s.spans[row].ticks = ticks
+            x.s.spans[row].end = end
+            x.s.spans[row].track2 = x.s.track(end).to_u16()
+            let at = x.s.at(end)
+            if kind is .Tie { x.s.notes[at].tie_back = id } else {
+                x.s.spans[row].next_back = x.s.notes[at].spanners_back
+                x.s.notes[at].spanners_back = id
+            }
+            x.s.add(start, id)
+            continue
+        }
+        let start = Place { m: x.s.measure_at(x.s.spans[row].tick), track: x.s.track(id) }
+        let end = x.end_of(node, start)
+        if end.m.ok() && (kind != .Slur || end.cr.ok()) {
+            let tick = x.s.measure(end.m).tick.add(end.at)
+            if kind is .Ottava | .Trill && end.cr.ok() { tick = tick.add(x.s.actual_ticks(end.cr)) }
+            let ticks = tick.sub(x.s.spans[row].tick).reduced()
+            if ticks >= ms_score.FRACTION_ZERO {
+                x.s.spans[row].ticks = ticks
+                x.s.spans[row].track2 = end.track.to_u16()
+                if kind == .Slur { x.s.spans[row].end = end.cr }
+            }
+        }
+        x.s.add_spanner(id)
+    }
+    for (id, node) in std.mem.take(mut x.arpeggios) {
+        let span: u64 = 1
+        for uri in x.d.attr(node, "plist").split(" ") {
+            let cr = x.chord_by(uri)
+            if cr.ok() && x.s.track(cr) >= x.s.track(id) { span = std.num.max(span, x.s.track(cr) - x.s.track(id) + 1) }
+        }
+        if span > 1 { x.s.set(id, .ArpeggioSpan, .Int(span.to_i32())) }
+    }
+}
+
+fn Importer.read_slur(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.start_line(node, m, .Slur)
+    if id.ok() { x.read_arc(id, node) }
+}
+
+/// A line between two notes.
+fn Importer.start_note_line(mut x: Importer, node: u64, kind: ms_score.ElementType) -> ms_score.ItemId {
+    let note = x.note_by(x.d.attr(node, "startid"))
+    if !note.ok() { return note }
+    let id = x.s.create(kind, x.s.track(note))
+    let row = x.s.at(id)
+    x.s.spans[row].anchor = .Note
+    x.s.spans[row].start = note
+    x.lines.push((id, node))
+    id
+}
+
+fn Importer.read_tie(mut x: Importer, node: u64) {
+    let id = x.start_note_line(node, .Tie)
+    if id.ok() { x.read_arc(id, node) }
+}
+
+/// Sets what isn't so by default or style.
+fn Importer.fit(mut x: Importer, id: ms_score.ItemId, pid: ms_score.Pid, value: i32) { if x.s.get_int(id, pid) != value { x.s.put(id, pid, .Int(value)) } }
+
+fn Importer.read_glissando(mut x: Importer, node: u64) {
+    let id = x.start_note_line(node, .Glissando)
+    if !id.ok() { return }
+    let form = x.d.attr(node, "lform")
+    let straight = form is "solid" | "dashed" | "dotted"
+    let ty: ms_score.GlissandoType = if straight { .Straight } else { .Wavy }
+    x.fit(id, .GlissType, ty.to_int())
+    if straight { x.s.set(id, .LineStyle, .Int((meaning(LINES, form) ?? .Solid).to_int())) }
+    let played = x.s.instrument(x.s.staff_of(id), ms_score.FRACTION_ZERO).glissando
+    x.fit(id, .GlissStyle, played.to_int())
+    x.s.put_gliss_text(id, x.d.text(node))
+    x.keep_id(id, node)
+    x.read_color(id, node)
+}
+
+fn Importer.read_hairpin(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.start_line(node, m, .Hairpin)
+    if !id.ok() { return }
+    x.s.set(id, .Direction, .Int(direction_of(x.d.attr(node, "place")).to_int()))
+    let ty: ms_score.HairpinType = if x.d.attr(node, "form") == "cres" { .CrescHairpin } else { .DimHairpin }
+    x.s.items[id.index()].sub = ty.index().to_u16()
+    x.read_line_form(id, node)
+    if x.d.attr(node, "niente") == "true" { x.s.put(id, .HairpinCircledtip, .Bool(true)) }
+    x.read_layer(id, node)
+}
+
+fn Importer.read_ottava(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.start_line(node, m, .Ottava)
+    if !id.ok() { return }
+    let below = x.d.attr(node, "dis.place") == "below"
+    let ty: ms_score.OttavaType = match x.d.attr(node, "dis") {
+        "22" => if below { .Ottava22mb } else { .Ottava22ma }
+        "15" => if below { .Ottava15mb } else { .Ottava15ma }
+        _ => if below { .Ottava8vb } else { .Ottava8va }
+    }
+    x.s.items[id.index()].sub = ty.index().to_u16()
+    if x.d.attr(node, "extender") == "false" { x.s.set(id, .LineVisible, .Bool(false)) }
+    x.read_line_form(id, node)
+    if x.d.attr(node, "lendsym") == "none" { x.s.set(id, .EndHookType, .Int(ms_score.HookType.None.to_int())) }
+}
+
+fn Importer.read_pedal(mut x: Importer, node: u64, m: ms_score.ItemId) {
+    let id = x.start_line(node, m, .Pedal)
+    if !id.ok() { return }
+    for pid in [ms_score.Pid.ContinueTextPlace, .EndTextPlace] { x.s.put(id, pid, .Int(ms_score.TextPlace.Auto.to_int())) }
+    let form = x.d.attr(node, "form")
+    let hook = ms_score.HookType.Hook90.to_int()
+    if form is "pedstar" | "pedline" { x.s.put(id, .BeginText, .Str("<sym>keyboardPedalPed</sym>")) } else {
+        x.s.set(id, .BeginHookType, .Int(hook))
+        x.s.set(id, .BeginText, .Str(""))
+        x.s.set(id, .ContinueText, .Str(""))
+    }
+    if form == "pedstar" {
+        x.s.put(id, .EndText, .Str("<sym>keyboardPedalUp</sym>"))
+        x.s.set(id, .LineVisible, .Bool(false))
+        x.s.set(id, .EndHookType, .Int(ms_score.HookType.None.to_int()))
+    } else { x.s.set(id, .EndHookType, .Int(hook)) }
+    if !(form is "pedstar" | "pedline") { return }
+    match x.d.attr(node, "func") {
+        "soft" => x.s.put(id, .BeginText, .Str("una corda"))
+        "sostenuto" => x.s.put(id, .BeginText, .Str("<sym>keyboardPedalSost</sym>"))
+        _ => {}
+    }
+}
