@@ -1,0 +1,122 @@
+namespace ms_musicxml
+
+// Each midi-unpitched definition is one pitch of the same instrument.
+// Keep just the last occurrence of each pitch until clefs are indexed.
+priv struct DrumImport {
+    pitches: Map<str, i32> = Map.new()
+    kit: ms_score.Drumset = ms_score.Drumset {}
+    last: Vec<(ms_score.ItemId, i32)> = []
+}
+
+priv fn define_drum(mut drums: DrumImport, d: Document, source: InstrumentSource, name: str) {
+    let number = d.number(source.midi, "midi-unpitched", 0)
+    if number < 1 || number > 128 { return }
+    if drums.last.is_empty() {
+        drums.kit = ms_score.Drumset.empty()
+        drums.last = Vec.filled(128, (ms_score.NO_ITEM, 0))
+    }
+    let pitch = number.to_i32() - 1
+    drums.pitches.insert(d.attr(source.info, "id"), pitch)
+    drums.kit.drums[pitch.to_u64()] = ms_score.Drum { name: name.clone(), head: .HeadNormal }
+}
+
+priv fn assign_drum(mut drums: DrumImport, d: Document, node: u64, id: ms_score.ItemId, mut note: ms_score.Note) {
+    let unpitched = d.child(node, "unpitched")
+    if unpitched == 0 { return }
+    let pitch = drums.pitches.lookup(d.attr(d.child(node, "instrument"), "id")) ?? return
+    note.pitch = pitch
+    note.tpc1 = ms_score.pitch_to_tpc(pitch, 0, ms_score.SPELL_NEAREST)
+    note.tpc2 = note.tpc1
+    if display_step(d, unpitched) is .Some(step) { drums.last[pitch.to_u64()] = (id, step) }
+}
+
+priv fn finish_drums(mut drums: DrumImport, mut s: ms_score.Score, part: u64) {
+    if drums.last.is_empty() { return }
+    for pitch in 0..drums.last.len() {
+        let (id, step) = drums.last[pitch]
+        if !id.ok() { continue }
+        let lines = s.staff_type(s.staff_of(id), ms_score.FRACTION_ZERO).lines
+        let line = display_clef(s, id).step_at(0) - 7 - step - drum_offset(lines)
+        let dir = s.chord_rest(s.parent(id)).stem_dir
+        drums.kit.drums[pitch].head = s.note(id).head
+        drums.kit.drums[pitch].line = line
+        drums.kit.drums[pitch].stem = if !(dir is .Auto) { dir } else if line > 4 { .Down } else { .Up }
+    }
+    s.parts[part].instruments[0].value.drumset = .Some(std.mem.replace(mut drums.kit, ms_score.Drumset {}))
+}
+
+test "testDrumset2: a named drum carries playback pitch, not the display pitch on a three-line staff" {
+    let part = "<score-part id='p'><part-name>Drumset</part-name><score-instrument id='conga'><instrument-name>open high conga</instrument-name></score-instrument><midi-device port='2'/><midi-instrument id='conga'><midi-channel>10</midi-channel><midi-program>1</midi-program><midi-unpitched>64</midi-unpitched></midi-instrument></score-part>"
+    let attributes = "<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef><staff-details><staff-lines>3</staff-lines></staff-details></attributes>"
+    let note = "<note><unpitched><display-step>B</display-step><display-octave>4</display-octave></unpitched><duration>4</duration><instrument id='conga'/><type>whole</type><notehead>x</notehead></note>"
+    let s = decode("<score-partwise><part-list>$part</part-list><part id='p'><measure>$attributes$note</measure></part></score-partwise>")?
+    let inst = s.instrument(0, ms_score.FRACTION_ZERO)
+    assert inst.use_drumset && s.notes[0].pitch == 63 && inst.channels[0].bank == 128
+    assert inst.drum_line(63) == 2 && inst.drum_line(79) == 0
+    let .Some(kit) = inst.drumset else { fail Error.BadPart }
+    assert kit.drums[63].head is .HeadCross && kit.drums[63].stem is .Up
+    let out = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert out.contains("<midi-device port=\"2\">") && out.contains("<midi-unpitched>64</midi-unpitched>")
+    assert out.contains("<display-step>B</display-step>") && out.contains("<instrument id=\"P1-I64\"/>")
+}
+
+// unpitch2xml and setDrumset: display pitches use E4 for the bottom line
+// even on one- and three-line percussion staves.
+priv fn drum_offset(lines: i32) -> i32 { match lines { 1 => 8, 3 => 2, _ => 0 } }
+
+priv fn write_unpitched(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument) {
+    let pitch = s.note(id).pitch
+    let line = if s.get_bool(id, .Fixed) { s.get_int(id, .FixedLine) } else { inst.drum_line(pitch) }
+    let lines = s.staff_type(s.staff_of(id), ms_score.FRACTION_ZERO).lines
+    let step = display_clef(s, id).step_at(line + drum_offset(lines))
+    begin(mut w, "unpitched")
+    leaf(mut w, "display-step", ms_score.tpc_letter(ms_score.tpc_of_step(ms_score.floor_mod(step, 7), 0)))
+    integer(mut w, "display-octave", ms_score.floor_div(step, 7).to_i64() - 1)
+    end(mut w, "unpitched")
+}
+
+priv fn add_pitches(mut used: [bool; 128], s: ms_score.Score, chord: ms_score.ItemId) {
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        let pitch = s.note(n).pitch
+        if ms_score.pitch_valid(pitch) { used[pitch.to_u64()] = true }
+        n = s.next(n)
+    }
+}
+
+// findPitchesUsed: an unlisted pitch still needs an instrument ID, even
+// when it appears only on a grace note. Kit entries precede MIDI mappings.
+priv fn write_drum_part(mut w: Writer, s: ms_score.Score, number: u64, inst: ms_score.Instrument, slot: i32) {
+    let p = s.parts[number - 1]
+    let used = [false; 128]
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) { continue }
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            for t in p.staff * ms_score.VOICES..(p.staff + p.staves) * ms_score.VOICES {
+                let chord = s.el(seg, t)
+                if !chord.ok() || !(s.kind(chord) is .Chord) { continue }
+                add_pitches(mut used, s, chord)
+                let g = s.after_notes(chord)
+                while g.ok() && s.kind(g) is .Chord {
+                    add_pitches(mut used, s, g)
+                    g = s.next(g)
+                }
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    for pitch in 0..128 {
+        if inst.drumset is .Some(kit) && pitch < kit.drums.len() && !(kit.drums[pitch].head is .HeadInvalid) {
+            used[pitch] = true
+            write_instrument(mut w, "P$number-I${pitch + 1}", kit.drums[pitch].name)
+        } else if used[pitch] { write_instrument(mut w, "P$number-I${pitch + 1}", "Instrument ${pitch + 1}") }
+    }
+    if slot / 16 < 16 { write_device(mut w, "", (slot / 16).to_i64()) }
+    let .Some(c) = inst.channels.get_view(0) else { return }
+    for pitch in 0..128 {
+        if used[pitch] {
+            write_midi(mut w, "P$number-I${pitch + 1}", (slot % 16).to_i64(), c.program.to_i64(), pitch.to_i64(), c.volume.to_i64(), c.pan.to_i64())
+        }
+    }
+}
