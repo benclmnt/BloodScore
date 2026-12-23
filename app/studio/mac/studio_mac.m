@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 // Message kinds; mirrored by `HostMsg.decode` in host.blood.
-enum { MSG_ACTION = 1, MSG_OPEN = 2, MSG_SAVE = 3, MSG_ALERT = 4, MSG_ZOOM = 5, MSG_RECENT = 6 };
+enum { MSG_ACTION = 1, MSG_OPEN = 2, MSG_SAVE = 3, MSG_ALERT = 4, MSG_ZOOM = 5, MSG_RECENT = 6, MSG_PICK = 7 };
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSData *> *g_queue;
@@ -42,6 +42,10 @@ static NSString *str(const uint8_t *p, uint64_t n) {
 - (void)pick:(NSMenuItem *)item {
     uint16_t action = (uint16_t)item.tag;
     post(MSG_ACTION, &action, 2);
+}
+- (void)popped:(NSMenuItem *)item {
+    uint16_t action = (uint16_t)item.tag;
+    post(MSG_PICK, &action, 2);
 }
 - (void)recent:(NSMenuItem *)item { post_str(MSG_RECENT, item.representedObject); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
@@ -104,15 +108,11 @@ uint64_t studio_host_next(uint8_t *out, uint64_t cap) {
 
 void studio_host_text_focus(uint64_t on) { g_text_focus = on != 0; }
 
-// Builds the app menu from tab-separated rows: depth, kind (m/i/s/r), action, key, modifier bits, title.
-// The system App and Window menus installed by `pkg/ui` stay; everything between them is replaced.
-void studio_menu_build(const uint8_t *p, uint64_t len) {
-    NSMenu *bar = NSApp.mainMenu;
-    if (!bar || !g_target) return;
-    while (bar.numberOfItems > 2) [bar removeItemAtIndex:1];
-    g_items = [NSMutableDictionary dictionary];
-    NSMutableArray<NSMenu *> *stack = [NSMutableArray arrayWithObject:bar];
-    for (NSString *line in [str(p, len) componentsSeparatedByString:@"\n"]) {
+// Puts the entries of tab-separated rows into `root`: depth, kind (menu, item, grayed or ticked item, separator,
+// recent files), action, key, modifier bits, title. Those of the menu bar go before its last one.
+static void fill_menu(NSMenu *root, NSString *rows, BOOL bar) {
+    NSMutableArray<NSMenu *> *stack = [NSMutableArray arrayWithObject:root];
+    for (NSString *line in [rows componentsSeparatedByString:@"\n"]) {
         NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
         if (f.count != 6) continue;
         NSUInteger depth = (NSUInteger)f[0].integerValue;
@@ -131,14 +131,41 @@ void studio_menu_build(const uint8_t *p, uint64_t len) {
                                            (mods & 4 ? NSEventModifierFlagOption : 0) | (mods & 8 ? NSEventModifierFlagControl : 0);
             it.tag = f[2].integerValue;
             it.target = g_target;
-            it.action = @selector(pick:);
-            NSNumber *key = @(it.tag);
-            if (!g_items[key]) g_items[key] = [NSMutableArray array];
-            [g_items[key] addObject:it];
+            it.action = bar ? @selector(pick:) : @selector(popped:);
+            if (kind == 'g') it.representedObject = @NO;
+            if (kind == 't') it.state = NSControlStateValueOn;
+            if (bar) {
+                NSNumber *key = @(it.tag);
+                if (!g_items[key]) g_items[key] = [NSMutableArray array];
+                [g_items[key] addObject:it];
+            }
         }
-        if (depth == 0) [bar insertItem:it atIndex:bar.numberOfItems - 1];
+        if (bar && depth == 0) [root insertItem:it atIndex:root.numberOfItems - 1];
         else [menu addItem:it];
     }
+}
+
+// Builds the app menu.
+// The system App and Window menus installed by `pkg/ui` stay; everything between them is replaced.
+void studio_menu_build(const uint8_t *p, uint64_t len) {
+    NSMenu *bar = NSApp.mainMenu;
+    if (!bar || !g_target) return;
+    while (bar.numberOfItems > 2) [bar removeItemAtIndex:1];
+    g_items = [NSMutableDictionary dictionary];
+    fill_menu(bar, str(p, len), YES);
+}
+
+// Shows a menu at a point of the window's contents, from the top left. It has the mouse until it closes, so it
+// opens once the event that asked for it is dealt with.
+void studio_menu_pop(const uint8_t *p, uint64_t len, double x, double y) {
+    NSString *rows = str(p, len);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSView *v = (NSApp.keyWindow ?: NSApp.mainWindow).contentView;
+        if (!v) return;
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+        fill_menu(menu, rows, NO);
+        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x, v.isFlipped ? y : v.bounds.size.height - y) inView:v];
+    });
 }
 
 void studio_menu_state(uint64_t action, uint64_t enabled, uint64_t checked) {
