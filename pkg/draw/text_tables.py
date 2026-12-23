@@ -180,7 +180,7 @@ def decompositions(cmap):
         yield c, a, b
 
 
-BIDI_KINDS = ('L', 'R', 'EN', 'AN', 'AL', 'NSM', 'CS', 'ES', 'ET', 'ON')
+BIDI_KINDS = ('L', 'R', 'EN', 'AN', 'AL', 'NSM', 'CS', 'ES', 'ET', 'ON', 'OPEN', 'CLOSE')
 
 
 def bidi_data(codes, pack):
@@ -198,9 +198,14 @@ def bidi_data(codes, pack):
         # Joining capabilities: preceding, following, or transparent.
         joining = {'R': 1, 'L': 2, 'D': 3, 'C': 3, 'T': 4}.get(kind, 0)
         direction = unicodedata.bidirectional(chr(c))
+        mirror = mirrored(c) or 0
+        # QBidiAlgorithm::resolveN0 pairs mirrored open/close punctuation,
+        # not arbitrary mirrored operators such as less-than/greater-than.
+        if direction == 'ON' and mirror:
+            direction = {'Ps': 'OPEN', 'Pe': 'CLOSE'}.get(unicodedata.category(chr(c)), direction)
         bidi = BIDI_KINDS.index(direction if direction in BIDI_KINDS else 'ON')
         if bidi or joining:
-            result.append(pack(c, 3) + pack(bidi, 1) + pack(joining, 1) + pack(mirrored(c) or 0, 3))
+            result.append(pack(c, 3) + pack(bidi, 1) + pack(joining, 1) + pack(mirror, 3))
     return ''.join(result)
 
 
