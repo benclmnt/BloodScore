@@ -1,0 +1,218 @@
+namespace ms_score
+
+// Whether the measures of a score add up (Score::sanityCheckLocal), and the rests that make them
+// (Measure::checkMeasure).
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The first voice isn't as long as the measure.
+    Incomplete
+    /// Another voice, by its number from 0, is longer.
+    TooLong(u64)
+    /// Something is before the start or after the end.
+    Outside
+    /// Part of a repeated group without its repeat sign.
+    NoRepeatSign
+}
+
+@derive(Copy, Eq, Show)
+pub struct BadMeasure {
+    pub measure: ItemId
+    pub staff: u64
+    pub fault: Fault
+}
+
+/// Finds what is wrong with the measures, in their order and by staff. Rests that should fill an incomplete measure
+/// get its length.
+pub fn Score.check(mut s: Score) -> Vec<BadMeasure> {
+    let bad: Vec<BadMeasure> = []
+    let sums: Vec<Fraction> = Vec.filled(s.ntracks(), FRACTION_ZERO)
+    // By staff, its measure rest.
+    let rests: Vec<ItemId> = Vec.filled(s.staves.len(), NO_ITEM)
+    let m = s.first_measure()
+    while m.ok() {
+        let ticks = s.measure(m).ticks
+        let tick = s.measure(m).tick
+        for i in 0..sums.len() { sums[i] = FRACTION_ZERO }
+        for i in 0..rests.len() { rests[i] = NO_ITEM }
+        let outside = false
+        let seg = s.measure(m).first_seg
+        while seg.ok() {
+            let x = s.segment(seg)
+            if x.rtick.num < 0 || x.rtick > ticks { outside = true }
+            if x.ty == SEG_CHORD_REST {
+                for track in 0..sums.len() {
+                    let cr = s.el(seg, track)
+                    if !cr.ok() { continue }
+                    // Reduced, since many kinds of tuplets have a large common denominator.
+                    let sum = sums[track].add(s.global_ticks(cr))
+                    sums[track] = if sum.den > 4096 { sum.reduced() } else { sum }
+                    if track % VOICES == 0 && s.kind(cr) == .Rest && s.chord_rest(cr).ty == .VMeasure { rests[track / VOICES] = cr }
+                }
+            }
+            seg = x.next
+        }
+        for staff in 0..rests.len() {
+            // A local time signature holds for whole measures.
+            let whole = ticks.mul(s.time_stretch(staff, tick))
+            let at = s.measure(m).row.to_u64() + staff
+            if s.measure_staves[at].repeat_count > 0 && !s.has_repeat_sign(m, staff) { bad.push(BadMeasure { measure: m, staff, fault: .NoRepeatSign }) }
+            if sums[staff * VOICES] != whole {
+                bad.push(BadMeasure { measure: m, staff, fault: .Incomplete })
+                if rests[staff].ok() {
+                    let row = s.at(rests[staff])
+                    s.chord_rests[row].ticks = ticks
+                }
+            }
+            for voice in 1..VOICES {
+                if sums[staff * VOICES + voice] > whole { bad.push(BadMeasure { measure: m, staff, fault: .TooLong(voice) }) }
+            }
+            if outside && s.has_outside(m, staff) { bad.push(BadMeasure { measure: m, staff, fault: .Outside }) }
+        }
+        m = s.next_measure(m)
+    }
+    bad
+}
+
+/// The group of repeated measures around `m` has its sign, in any of them.
+fn Score.has_repeat_sign(s: Score, m: ItemId, staff: u64) -> bool {
+    let at = m
+    for _ in 1..s.measure_staves[s.measure(m).row.to_u64() + staff].repeat_count { if at.ok() { at = s.prev_measure(at) } }
+    while at.ok() {
+        let n = s.measure_staves[s.measure(at).row.to_u64() + staff].repeat_count
+        if n == 0 { return false }
+        let seg = s.first_segment(at, SEG_CHORD_REST)
+        while seg.ok() {
+            for voice in 0..VOICES {
+                let e = s.el(seg, staff * VOICES + voice)
+                if e.ok() && s.kind(e) == .MeasureRepeat { return true }
+            }
+            seg = s.next_segment(seg, SEG_CHORD_REST)
+        }
+        at = s.next_measure(at)
+        if at.ok() && s.measure_staves[s.measure(at).row.to_u64() + staff].repeat_count != n + 1 { return false }
+    }
+    false
+}
+
+fn Score.has_outside(s: Score, m: ItemId, staff: u64) -> bool {
+    let ticks = s.measure(m).ticks
+    let seg = s.measure(m).first_seg
+    while seg.ok() {
+        let x = s.segment(seg)
+        if x.rtick.num < 0 || x.rtick > ticks {
+            for voice in 0..VOICES { if s.el(seg, staff * VOICES + voice).ok() { return true } }
+            let c = s.first_child(seg)
+            while c.ok() {
+                if s.staff_of(c) == staff { return true }
+                c = s.next(c)
+            }
+        }
+        seg = x.next
+    }
+    false
+}
+
+/// Puts gap rests where a voice of a staff goes on later than its last note ended, and up to the end of the measure in
+/// voices that have anything, and in the first.
+pub fn Score.fill_gaps(mut s: Score, m: ItemId, staff: u64) {
+    let stretch = s.time_stretch(staff, s.measure(m).tick)
+    let plain = stretch.num == stretch.den
+    let whole = s.measure(m).ticks
+    if !plain { whole = whole.mul(stretch) }
+    // By voice, where the next element should be, the outermost tuplet of the last one, and whether to go on.
+    let next: [Fraction; 4] = [FRACTION_ZERO; 4]
+    let tuplets: [ItemId; 4] = [NO_ITEM; 4]
+    let open: [bool; 4] = [true; 4]
+    let gaps: Vec<(u64, Fraction, Fraction)> = []
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() {
+        for v in 0..VOICES {
+            let cr = s.el(seg, staff * VOICES + v)
+            if !cr.ok() || !open[v] { continue }
+            let c = s.chord_rest(cr)
+            let ticks = c.ticks
+            if c.tuplet.ok() {
+                let top = c.tuplet
+                while s.tuplet(top).tuplet.ok() { top = s.tuplet(top).tuplet }
+                if top == tuplets[v] { continue }
+                tuplets[v] = top
+                ticks = s.tuplet(top).ticks
+            }
+            let at = s.segment(seg).rtick
+            if !plain { at = at.mul(stretch) }
+            if at < next[v] {
+                open[v] = false
+                continue
+            }
+            if at > next[v] {
+                gaps.push((v, next[v], at.sub(next[v]).reduced()))
+                if at >= whole {
+                    next[v] = at
+                    open[v] = false
+                    continue
+                }
+            }
+            next[v] = at.add(ticks)
+        }
+        seg = s.next_segment(seg, SEG_CHORD_REST)
+    }
+    for v in 0..VOICES { if whole > next[v] && (v == 0 || next[v].num > 0) { gaps.push((v, next[v], whole.sub(next[v]).reduced())) } }
+    for (v, from, len) in gaps {
+        let at = if plain { from } else { from.div(stretch) }
+        let sig = s.measure(m).timesig
+        for d in s.rhythmic_durations(m, len, true, from, sig, 0, stretch) {
+            let id = s.create(.Rest, staff * VOICES + v)
+            let row = s.at(id)
+            let ticks = if d.ty == .VMeasure { whole } else { d.fraction() }
+            s.chord_rests[row].ty = d.ty
+            s.chord_rests[row].dots = d.dots.to_u8()
+            s.chord_rests[row].ticks = ticks
+            s.set(id, .Gap, .Bool(true))
+            let to = s.get_segment(m, SEG_CHORD_REST, at.reduced())
+            s.add(to, id)
+            at = at.add(if plain { ticks } else { ticks.div(stretch) })
+        }
+    }
+}
+
+test "gaps get rests" {
+    let s = test_score(2)
+    let (a, b) = (s.measures[0], s.measures[1])
+    let _ = put_chord(mut s, a, Fraction.new(1, 4), 0, .VQuarter, [60])
+    let _ = put_chord(mut s, a, FRACTION_ZERO, 5, .VHalf, [60])
+    s.fill_gaps(a, 0)
+    s.fill_gaps(a, 1)
+    s.fill_gaps(b, 0)
+    let found: Vec<(u64, i32, i32)> = []
+    for i in 1..s.items.len() {
+        let id = ItemId { raw: i.to_u32() }
+        if s.kind(id) == .Rest && s.get_bool(id, .Gap) { found.push((s.track(id), s.tick(id).ticks(), s.actual_ticks(id).ticks())) }
+    }
+    let expected: Vec<(u64, i32, i32)> = [(0, 0, 480), (0, 960, 960), (4, 0, 1920), (5, 960, 960), (0, 1920, 1920)]
+    assert found == expected
+    s.fill_gaps(b, 1)
+    assert s.check().is_empty()
+}
+
+test "measures that don't add up are found, and their rests are set right" {
+    let s = test_score(3)
+    let quarter = Fraction.new(1, 4)
+    for m in s.measures.clone() {
+        for staff in 0..2 {
+            let r = put_chord(mut s, m, FRACTION_ZERO, staff * VOICES, .VWhole, [60])
+            assert s.kind(r) == .Chord
+        }
+    }
+    assert s.check().is_empty()
+    let (a, b) = (s.measures[0], s.measures[1])
+    // A second voice may be short, but not long.
+    let _ = put_chord(mut s, a, quarter, 1, .VQuarter, [50])
+    assert s.check().is_empty()
+    let _ = put_chord(mut s, a, FRACTION_ZERO, 1, .VWhole, [50])
+    let _ = put_chord(mut s, b, Fraction.new(5, 4), 4, .VQuarter, [50])
+    assert s.check() == [
+        BadMeasure { measure: a, staff: 0, fault: .TooLong(1) }, BadMeasure { measure: b, staff: 1, fault: .Incomplete },
+        BadMeasure { measure: b, staff: 1, fault: .Outside },
+    ]
+}
