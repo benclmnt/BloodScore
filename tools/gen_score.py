@@ -7,7 +7,8 @@ Naming: C++ SCREAMING_SNAKE and lowerCamel enumerators become UpperCamel (HEAD_A
 noteheadBlack -> NoteheadBlack). `@std.Name(text:)` holds the XML tag from types/typesconv.cpp, so
 `.name()` writes a value and `T.from_name(tag)` reads it.
 """
-import os, re, subprocess, sys
+import copy, json, os, re, subprocess, sys
+import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 common = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()
@@ -237,7 +238,7 @@ def num(x):
 
 
 def blood_str(s):
-    return '"' + s.replace("$", "$$") + '"'
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"').replace("\t", "\\t").replace("$", "$$") + '"'
 
 
 def enum_ref(cls, val):
@@ -570,6 +571,173 @@ def gen_dynamics():
     write("gen_dynamics.blood", f"/// Playback and glyphs by `DynamicType` index (Dynamic::DYN_LIST).\npub const DYNAMICS: [DynamicInfo; {len(rows)}] = [\n" + "".join(rows) + "]\n")
 
 
+def share_xml(name):
+    return ET.parse(os.path.join(REF, "src/share/instruments", name)).getroot()
+
+
+def text_of(e, tag, default=""):
+    found = e.findall(tag)
+    return (found[-1].text or "").strip() if found else default
+
+
+def gm_stems():
+    """Stem direction (0 auto, 1 up, 2 down) of the General MIDI drums, which custom drums without one keep."""
+    text = src("dom/drumset.cpp")
+    out = {}
+    for m in re.finditer(r"drum\((\d+)\) = DrumInstrument\(", text):
+        out[int(m.group(1))] = {"AUTO": 0, "UP": 1, "DOWN": 2}[call_args(text, m.end() - 1)[3].split("::")[1]]
+    return out
+
+
+def gen_instruments():
+    """instruments.xml as one line of text per instrument, decoded by templates.blood when asked for."""
+    root = share_xml("instruments.xml")
+    stems = gm_stems()
+    lines_of = {m[0]: m[1] for m in re.findall(r'xml_name: "(\w+)".*?lines: (\d+)', open(os.path.join(OUT, "gen_staff_types.blood")).read())}
+    fields = ["id", "group", "seq", "family", "genres", "track", "long", "short", "trait", "xml", "descr", "ranges", "transpose",
+              "staves", "stafftype", "flags", "strings", "channels", "articulations", "drums"]
+    done, rows, groups = {}, [], []
+    for g in root.iter("InstrumentGroup"):
+        groups.append((g.get("id"), text_of(g, "name")))
+        for seq, e in enumerate(g.findall("Instrument")):
+            staves = {}
+            d = {f: "" for f in fields}
+            d.update(ranges=["0-127", "0-127"], transpose=["0", "0"], count=1, preset="", kind="standard", drumset="0", dyn="1", glis="chromatic",
+                     genre=[], drum={}, chans=[], arts=[], staff=staves)
+            for c in e:
+                tag, v = c.tag, (c.text or "").strip()
+                i = int(c.get("staff", 1)) - 1
+                s = d["staff"].setdefault(i, {})
+                if tag == "init":
+                    # A template can only build on an earlier one; the reference ignores the others.
+                    d = copy.deepcopy(done.get(v, d))
+                elif tag in ("family", ):
+                    d["family"] = v
+                elif tag in ("trackName", "longName", "shortName", "description", "musicXMLid"):
+                    if c.get("pos", "0") != "0":
+                        sys.exit(f"instrument {e.get('id')}: name position")
+                    d[{"trackName": "track", "longName": "long", "shortName": "short", "description": "descr", "musicXMLid": "xml"}[tag]] = v
+                elif tag == "genre":
+                    d["genre"].append(v)
+                elif tag == "traitName":
+                    name = re.sub(r"[*()]", "", v)
+                    d["trait"] = f"{c.get('type')}|{name}|{'*' if '*' in v else ''}{'h' if '(' in v and ')' in v else ''}"
+                elif tag == "staves":
+                    d["count"] = int(v)
+                    d["staff"].setdefault(0, {})["span"] = v
+                elif tag == "clef":
+                    s["concert"] = s["written"] = v
+                elif tag in ("concertClef", "transposingClef"):
+                    s["concert" if tag == "concertClef" else "written"] = v
+                elif tag == "bracket":
+                    s["bracket"] = v
+                elif tag == "bracketSpan":
+                    s["span"] = v
+                elif tag == "barlineSpan":
+                    for k in range(int(v) - 1):
+                        d["staff"].setdefault(i + k, {})["bar"] = "1"
+                elif tag in ("aPitchRange", "pPitchRange"):
+                    d["ranges"][tag == "pPitchRange"] = v
+                elif tag in ("transposeDiatonic", "transposeChromatic"):
+                    d["transpose"][tag == "transposeChromatic"] = v
+                elif tag == "stafftype":
+                    d["kind"], d["preset"] = v, c.get("staffTypePreset", "")
+                    s["lines"] = lines_of[d["preset"]]
+                elif tag == "drumset":
+                    d["drumset"] = v
+                elif tag == "singleNoteDynamics":
+                    d["dyn"] = v
+                elif tag == "glissandoStyle":
+                    d["glis"] = v
+                elif tag == "StringData":
+                    d["strings"] = " ".join([text_of(c, "frets")] + [(x.text or "").strip() + ("*" if x.get("open") == "1" else "") for x in c.findall("string")])
+                elif tag == "Drum":
+                    heads = c.find("noteheads")
+                    four = "|" + " ".join(text_of(heads, k) for k in ("whole", "half", "quarter", "breve")) if heads is not None else ""
+                    pitch = int(c.get("pitch"))
+                    d["drum"][pitch] = "|".join([str(pitch), "custom" if four else text_of(c, "head"), text_of(c, "line"),
+                                                 text_of(c, "stem", str(stems.get(pitch, 0))), text_of(c, "voice"), text_of(c, "shortcut"),
+                                                 text_of(c, "panelRow", "-1"), text_of(c, "panelColumn", "-1"), text_of(c, "name")]) + four
+                elif tag == "Channel":
+                    ctrl = {int(x.get("ctrl")): int(x.get("value")) for x in c.findall("controller")}
+                    if set(ctrl) - {0, 32, 7, 10, 91, 93}:
+                        sys.exit(f"instrument {e.get('id')}: controllers {ctrl}")
+                    bank = (ctrl.get(0, 0) << 7) + ctrl.get(32, 0)
+                    d["chans"].append("|".join([c.get("name", "normal"), str(bank) + ("*" if 0 in ctrl or 32 in ctrl else ""),
+                                                c.find("program").get("value"), str(ctrl.get(7, 100)), str(ctrl.get(10, 64)),
+                                                str(ctrl.get(93, 0)), str(ctrl.get(91, 0))]))
+                elif tag == "Articulation":
+                    d["arts"].append(f"{c.get('name', '')}|{text_of(c, 'velocity', '100').rstrip('%')}|{text_of(c, 'gateTime', '100').rstrip('%')}")
+                else:
+                    sys.exit(f"instruments.xml: {tag}")
+            d["id"] = e.get("id")
+            done[d["id"]] = d
+            r = dict(d, group=g.get("id"), seq=str(seq), genres=" ".join(d["genre"]), ranges=" ".join(d["ranges"]).replace("-", " "),
+                     transpose=" ".join(d["transpose"]), stafftype=f"{d['kind']} {d['preset']}".strip(), channels=";".join(d["chans"] or ["normal|0|0|90|0|0|0"]),
+                     articulations=";".join(d["arts"]), drums=";".join(d["drum"][k] for k in sorted(d["drum"])))
+            r["track"] = d["track"] or d["long"]
+            r["descr"] = d["descr"] or d["long"]
+            r["flags"] = f"{d['drumset']} {int(d['dyn'] not in ('0', 'false'))} {d['glis']}"
+            r["staves"] = ";".join(" ".join([s.get("concert", "G"), s.get("written", "G"), s.get("lines", "5"), s.get("bracket", "0"),
+                                             s.get("span", "0"), s.get("bar", "0")]) for s in (d["staff"].get(k, {}) for k in range(d["count"])))
+            rows.append("\t".join(r[f] for f in fields))
+    names = lambda tag: [(x.get("id"), text_of(x, "name")) for x in root.findall(tag)]
+    out = [f"/// One instrument template per line, in the order of instruments.xml: tab-separated {', '.join(fields)}.\n"
+           f"const INSTRUMENT_ROWS: [str; {len(rows)}] = [\n"]
+    out += [f"    {blood_str(r)},\n" for r in rows]
+    arts = [f"{a.get('name', '')}|{text_of(a, 'velocity', '100').rstrip('%')}|{text_of(a, 'gateTime', '100').rstrip('%')}" for a in root.findall("Articulation")]
+    out.append(f"]\n\n/// Articulations every instrument starts with.\nconst GLOBAL_ARTICULATIONS: str = {blood_str(';'.join(arts))}\n")
+    for const, what, list_ in (("INSTRUMENT_GROUPS", "Groups", groups), ("INSTRUMENT_FAMILIES", "Families", names("Family")), ("INSTRUMENT_GENRES", "Genres", names("Genre"))):
+        out.append(f"\n/// {what} of instruments: id and name.\npub const {const}: [(str, str); {len(list_)}] = [\n")
+        out += [f"    ({blood_str(a)}, {blood_str(b)}),\n" for a, b in list_]
+        out.append("]\n")
+    out.append(gen_orders(set(done)))
+    presets = json.load(open(os.path.join(REF, "src/share/instruments/string_tunings_presets.json"), encoding="utf-8"))
+    # The banjos' key is misspelt there ("familytId"), which hides their tunings in the reference.
+    tunings = [(f.get("familyId") or f.get("familytId") or f["instrumentId"], s["number"], p) for f in presets for s in f["strings"] for p in s["presets"]]
+    out.append(f"\n/// String tunings by instrument family (or instrument id) and number of strings.\npub const TUNINGS: [Tuning; {len(tunings)}] = [\n")
+    out += [f"    Tuning {{ of: {blood_str(f)}, strings: {n}, name: {blood_str(p['name'])}, pitches: {blood_str(' '.join(map(str, p['value'])))}, "
+            f"use_flats: {str(p.get('useFlats', False)).lower()} }},\n" for f, n, p in tunings]
+    out.append("]\n")
+    write("gen_instruments.blood", "".join(out))
+
+
+def gen_orders(known):
+    """orders.xml: id, name, overrides, and family|section|unsorted|flags (u unsorted, k bracket, b bar lines, t thin bracket)."""
+    rows = []
+    for o in share_xml("orders.xml").findall("Order"):
+        moves, groups, seen = [], [], set()
+
+        def add(family, section, unsorted="", flags=""):
+            if family.startswith("<") and (family, unsorted) in seen:
+                return False
+            seen.add((family, unsorted))
+            groups.append(f"{family}|{section}|{unsorted}|{flags}")
+            return True
+
+        yes = lambda e, k: e.get(k, "true").lower() != "false"
+        for e in o:
+            if e.tag == "instrument" and e.get("id") in known:
+                f = e.find("family")
+                moves.append(f"{e.get('id')}|{f.get('id')}|{f.text}")
+            elif e.tag == "family":
+                add(e.text, "")
+            elif e.tag == "soloists":
+                add("<soloists>", "", "", "bt")
+            elif e.tag == "unsorted":
+                add("<unsorted>", "", e.get("group", ""), "u")
+            elif e.tag == "section":
+                for f in e:
+                    if f.tag == "family":
+                        add(f.text, e.get("id"), "", "k" + "b" * yes(e, "barLineSpan") + "t" * yes(e, "thinBrackets"))
+                    elif not add("<unsorted>", e.get("id"), f.get("group", ""), "uk" + "b" * yes(f, "barLineSpan") + "t" * yes(f, "thinBrackets")):
+                        break
+        add("<unsorted>", o.get("id"), "", "u")
+        rows.append("\t".join([o.get("id"), text_of(o, "name"), ";".join(moves), ";".join(groups)]))
+    return (f"\n/// Score orders, decoded by `ScoreOrder.find`.\nconst ORDER_ROWS: [str; {len(rows)}] = [\n" +
+            "".join(f"    {blood_str(r)},\n" for r in rows) + "]\n")
+
+
 CLASS_OF_KIND = {"MMREST": "MMRest", "SYMBOL": "Symbol", "HARP_DIAGRAM": "HarpPedalDiagram", "TEXTLINE_BASE": "TextLineBase",
                  "GRACE_NOTES_GROUP": "GraceNotesGroup"}
 # C++ constants used as defaults.
@@ -705,4 +873,5 @@ gen_clefs()
 gen_staff_types()
 gen_drumset()
 gen_dynamics()
+gen_instruments()
 gen_defaults()
