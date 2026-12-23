@@ -1,0 +1,288 @@
+namespace ms_midi
+
+@derive(Copy)
+pub struct Options {
+    expand_repeats: bool = true
+    export_rpns: bool = true
+    snd_controller: i16 = 2
+}
+
+// MasterScore::getNextFreeMidiMapping. Reserve explicit assignments before
+// allocating automatic channels. Drum channels use a separate port cursor.
+priv struct Routing {
+    used: Set<i64> = Set.new()
+    next: i64 = 0
+    drum: i64 = 9
+    lanes: Vec<Lane> = []
+    ports: Vec<i64> = []
+    first: Vec<u64> = []
+}
+
+priv fn Routing.assign(mut r: Routing, patch: ms_score.Channel, drums: bool) {
+    let port = patch.midi_port.to_i64()
+    let channel = patch.midi_channel.to_i64()
+    let slot: i64 = -1
+    if channel >= 0 && channel < 16 {
+        slot = std.num.max(port, 0) * 16 + channel
+        if port < 0 { while r.used.contains(slot) { slot += 16 } }
+    } else if drums {
+        while r.used.contains(r.drum) { r.drum += 16 }
+        slot = r.drum
+    } else if port >= 0 {
+        for i in 0..16 {
+            let candidate = port * 16 + i.to_i64()
+            if i != 9 && !r.used.contains(candidate) { slot = candidate; break }
+        }
+    }
+    if slot < 0 {
+        while r.next % 16 == 9 || r.used.contains(r.next) { r.next += 1 }
+        slot = r.next
+    }
+    r.used.insert(slot)
+    r.ports.push(slot / 16)
+    r.lanes.push(Lane.new((slot % 16).to_u8()))
+}
+
+priv fn mapping(s: ms_score.Score) -> Routing {
+    let r = Routing {}
+    for part in s.parts {
+        for entry in part.instruments {
+            for patch in entry.value.channels {
+                if patch.midi_port >= 0 && patch.midi_channel >= 0 && patch.midi_channel < 16 {
+                    r.used.insert(patch.midi_port.to_i64() * 16 + patch.midi_channel.to_i64())
+                }
+            }
+        }
+    }
+    for part in s.parts {
+        r.first.push(r.lanes.len())
+        if part.instruments.is_empty() { r.assign(ms_score.Channel {}, false) }
+        for entry in part.instruments {
+            let inst = entry.value
+            if inst.channels.is_empty() { r.assign(ms_score.Channel {}, inst.use_drumset) }
+            for patch in inst.channels { r.assign(patch, inst.use_drumset) }
+        }
+    }
+    r
+}
+
+priv fn Routing.write_channel(mut r: Routing, mut f: File, part: ms_score.Part, i: u64, patch: ms_score.Channel, rpns: bool) {
+    f.tracks[part.staff].setup(r.lanes[i].channel, patch, rpns)
+    for staff in part.staff..(part.staff + part.staves) { f.tracks[staff].port(r.ports[i]) }
+    r.lanes[i].flush(mut f)
+}
+
+priv fn Routing.write(mut r: Routing, s: ms_score.Score, mut f: File, rpns: bool) {
+    let i: u64 = 0
+    for part in s.parts {
+        if part.instruments.is_empty() {
+            r.write_channel(mut f, part, i, ms_score.Channel {}, rpns)
+            i += 1
+        }
+        for entry in part.instruments {
+            if entry.value.channels.is_empty() {
+                r.write_channel(mut f, part, i, ms_score.Channel {}, rpns)
+                i += 1
+            }
+            for patch in entry.value.channels {
+                r.write_channel(mut f, part, i, patch, rpns)
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn enabled(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    !s.is_set(id, .Play) || s.get_bool(id, .Play)
+}
+
+priv fn affected(s: ms_score.Score, id: ms_score.ItemId) -> (u64,u64) {
+    let staff = s.staff_of(id)
+    if staff >= s.staves.len() { return (0,0) }
+    let scope = ms_score.VoiceAssignment.from_int(s.get_int(id, .VoiceAssignment)) ?? .AllVoiceInInstrument
+    match scope {
+        .CurrentVoiceOnly => (s.track(id), s.track(id) + 1)
+        .AllVoiceInStaff => (staff * ms_score.VOICES, (staff + 1) * ms_score.VOICES)
+        .AllVoiceInInstrument => {
+            let part = s.part_of(staff)
+            (part.staff * ms_score.VOICES, (part.staff + part.staves) * ms_score.VOICES)
+        }
+    }
+}
+
+priv fn velocities(s: ms_score.Score) -> Vec<VelocityMap> {
+    let x = Vec.filled(s.ntracks(), Expression.new())
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) { continue }
+        let seg = s.measure(m).first_seg
+        while seg.ok() {
+            let id = s.first_child(seg)
+            while id.ok() {
+                if s.kind(id) is .Dynamic && enabled(s, id) {
+                    let value = s.get_int(id, .Velocity)
+                    if value <= 0 {
+                        let ty = ms_score.DynamicType.from_int(s.get_int(id, .DynamicType)) ?? .Other
+                        value = ms_score.DYNAMICS[ty.index()].velocity
+                    }
+                    if value > 0 {
+                        let range = affected(s, id)
+                        let tick = s.tick(seg).ticks().to_i64()
+                        for tr in range.0..range.1 { x[tr].dynamic(tick, value.to_i64()) }
+                    }
+                }
+                id = s.next(id)
+            }
+            seg = s.segment(seg).next
+        }
+    }
+    for id in s.spanners {
+        if !(s.kind(id) is .Hairpin) || !enabled(s, id) { continue }
+        let span = s.spanner(id)
+        let ty = ms_score.HairpinType.from_int(s.get_int(id, .HairpinType)) ?? .CrescHairpin
+        let rising = ty is .CrescHairpin | .CrescLine
+        let change = s.get_int(id, .VeloChange).to_i64()
+        let curve = ms_score.ChangeMethod.from_int(s.get_int(id, .VeloChangeMethod)) ?? .Normal
+        let range = affected(s, id)
+        for tr in range.0..range.1 {
+            x[tr].hairpin(span.tick.ticks().to_i64(), span.tick2().ticks().to_i64(), rising, change, curve)
+        }
+    }
+    let maps = Vec.with_capacity<VelocityMap>(x.len())
+    for v in mut x { maps.push(v.resolve()) }
+    maps
+}
+
+priv fn tie_ticks(s: ms_score.Score, note: ms_score.ItemId) -> i64 {
+    let next = s.note(note).tie_for
+    let duration: i64 = 0
+    let last = s.tick(note)
+    while next.ok() && s.kind(next) is .Tie {
+        let end = s.spanner(next).end
+        if !end.ok() || !(s.kind(end) is .Note) || s.tick(end) <= last { break }
+        last = s.tick(end)
+        duration += s.actual_ticks(s.parent(end)).ticks().to_i64()
+        next = s.note(end).tie_for
+    }
+    duration
+}
+
+priv fn neighbor_ticks(s: ms_score.Score, id: ms_score.ItemId) -> i64 {
+    if id.ok() { s.actual_ticks(id).ticks().to_i64() } else { 0 }
+}
+
+priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, map: VelocityMap, mut lane: Lane, options: Options) {
+    let staff = s.staff_of(id)
+    let cr = s.chord_rest(id)
+    let ticks = s.actual_ticks(id).ticks().to_i64()
+    if ticks <= 0 || cr.notes == 0 { return }
+    let g = Gesture { staff, tick: tick.ticks().to_i64(), ticks, offset }
+    if inst.single_note_dynamics { g.snd = options.snd_controller }
+    for a in inst.articulations {
+        if a.name.is_empty() { g.gate = a.gate_time.to_i64(); break }
+    }
+    let stroke = Stroke {}
+    if !cr.tuplet.ok() && ms_score.at_index(s.staves[staff].swings, tick) is .Some(i) {
+        let swing = s.staves[staff].swings[i].value
+        let m = s.measure_of(id)
+        let pos = s.segment(s.segment_of(id)).rtick.ticks().to_i64()
+        if s.is_anacrusis(m) { pos += s.measure(m).timesig.sub(s.measure(m).ticks).ticks().to_i64() }
+        stroke = g.swing(pos, swing.unit.to_i64(), swing.ratio.to_i64(), neighbor_ticks(s, s.prev_chord_rest(id)), neighbor_ticks(s, s.next_chord_rest(id)))
+    }
+    let arp = ms_score.NO_ITEM
+    let interval: i64 = 0
+    let child = s.after_notes(id)
+    while child.ok() {
+        if s.kind(child) is .Arpeggio && enabled(s, child) { arp = child }
+        if s.kind(child) is .TremoloSinglechord && enabled(s, child) {
+            let ty = ms_score.TremoloType.from_int(s.get_int(child, .TremoloType)) ?? .InvalidTremolo
+            let lines: i32 = match ty { .R8 => 1, .R16 => 2, .R32 => 3, .R64 => 4, _ => 0 }
+            if lines > 0 { interval = std.num.max(1, ms_score.DIVISION.to_i64() >> (lines + cr.ty.hooks()).to_i64()) }
+        }
+        child = s.next(child)
+    }
+    let note = s.first_child(id)
+    for i in 0..cr.notes.to_u64() {
+        let n = s.note(note)
+        if !(n.tie_back.ok() && s.kind(n.tie_back) is .Tie) && enabled(s, note) {
+            let play = g
+            if s.item(note).props != 0 {
+                if s.get_bool(note, .Ghost) { play.gain *= 0.6 }
+                play.user_velocity = s.get_int(note, .UserVelocity)
+                play.velo_type = ms_score.VeloType.from_int(s.get_int(note, .VeloType)) ?? .OffsetVal
+            }
+            let pitch = std.num.clamp(n.pitch, 0, 127).to_u8()
+            let tie = if n.tie_for.ok() { tie_ticks(s, note) } else { 0 }
+            if arp.ok() {
+                let ty = ms_score.ArpeggioType.from_int(s.get_int(arp, .ArpeggioType)) ?? .Normal
+                let rank = if ty is .Down | .DownStraight { cr.notes.to_u64() - 1 - i } else { i }
+                let ratio = s.tempo.tempo(tick.ticks()) * s.tempo.speed / ms_score.DEFAULT_TEMPO
+                let shift = arpeggio_stroke(rank.to_i64(), cr.notes.to_i64(), ticks, ratio, s.get_real(arp, .TimeStretch), stroke.start)
+                play.gate = 100
+                play.play(mut lane, map, pitch, shift, tie)
+            } else if interval > 0 {
+                play.tremolo(mut lane, map, pitch, cr.ticks.ticks().to_i64(), interval)
+            } else { play.play(mut lane, map, pitch, stroke, tie) }
+        }
+        note = s.next(note)
+    }
+}
+
+priv fn play_track(s: ms_score.Score, tr: u64, timeline: [Run], map: VelocityMap, mut r: Routing, options: Options) {
+    let staff = tr / ms_score.VOICES
+    if !s.staves[staff].playback_voices[tr % ms_score.VOICES] { return }
+    let part = s.part_of(staff)
+    let base = r.first[s.staves[staff].part]
+    let fallback = ms_score.Instrument {}
+    for run in timeline {
+        for i in run.first..run.limit {
+            let m = s.measures[i]
+            if !(s.kind(m) is .Measure) { continue }
+            let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+            while seg.ok() {
+                let id = s.el(seg, tr)
+                if id.ok() && s.kind(id) is .Chord {
+                    let tick = s.tick(seg)
+                    if part.instruments.is_empty() {
+                        chord(s, id, fallback, tick, run.offset, map, mut r.lanes[base], options)
+                    } else {
+                        let index = ms_score.at_index(part.instruments, tick) ?? 0
+                        let lane = base
+                        for j in 0..index { lane += std.num.max(1, part.instruments[j].value.channels.len()) }
+                        let inst = part.instruments[index].value
+                        if inst.channels.is_empty() || !inst.channels[0].mute {
+                            chord(s, id, inst, tick, run.offset, map, mut r.lanes[lane], options)
+                        }
+                    }
+                }
+                seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+            }
+        }
+    }
+}
+
+/// Render once for MIDI export or a synth event stream. Staff/key and
+/// tempo indexes must reflect the current score (Score.index_staves).
+pub fn render(s: ms_score.Score, options: Options) -> File fails { Error } {
+    let file = File { division: ms_score.DIVISION.to_u16() }
+    let timeline = runs(s, options.expand_repeats)?
+    let pauses = header(s, timeline, mut file)?
+    let r = mapping(s)
+    let maps = velocities(s)
+    let linked: Set<u32> = Set.new()
+    for staff in 0..s.staves.len() {
+        let link = s.staves[staff].link
+        if link != 0 && !linked.insert(link) { continue }
+        for voice in 0..ms_score.VOICES {
+            let tr = staff * ms_score.VOICES + voice
+            play_track(s, tr, timeline, maps[tr], mut r, options)
+        }
+    }
+    r.write(s, mut file, options.export_rpns)
+    file.finish()
+    insert_pauses(mut file, pauses)?
+    file
+}
+
+pub fn export_midi(s: ms_score.Score) -> Vec<u8> fails { Error } {
+    encode(render(s, Options {})?)?
+}

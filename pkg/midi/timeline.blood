@@ -1,0 +1,155 @@
+namespace ms_midi
+
+// RepeatList::unwind groups consecutive written measures. The offset is
+// added after looking up notation (dynamics, swing, etc.) at written time.
+@derive(Copy)
+pub struct Run {
+    first: u64
+    limit: u64
+    start: i64
+    end: i64
+    offset: i64
+}
+
+pub fn runs(s: ms_score.Score, expand: bool) -> Vec<Run> fails { Error } {
+    let result: Vec<Run> = []
+    let first: u64 = 0
+    let repeat: u64 = 0
+    let played: i64 = 0
+    let visited: u64 = 0
+    for i in 0..s.measures.len() {
+        let id = s.measures[i]
+        let bar = s.measure(id)
+        if bar.repeat_start { repeat = i }
+        if i + 1 < s.measures.len() && !(expand && bar.repeat_end) { continue }
+        let count: i64 = if expand && bar.repeat_end { std.num.max(1, bar.repeat_count.to_i64()) } else { 1 }
+        let end = bar.tick.add(bar.ticks).ticks().to_i64()
+        for _ in 0..count {
+            visited += i + 1 - first
+            if visited > 1000000 { fail .TooLarge }
+            let start = s.measure(s.measures[first]).tick.ticks().to_i64()
+            if end > start {
+                result.push(Run { first, limit: i + 1, start, end, offset: played - start })
+                played += end - start
+            }
+            first = repeat
+        }
+        first = i + 1
+        repeat = first
+    }
+    result
+}
+
+@derive(Copy)
+pub struct Pause { tick: i64, duration: i64, tempo: f64 }
+
+/// ExportMidi::writeHeader: signatures/keys in each played range, tempo
+/// on the first track only. The default key is emitted even for drums.
+pub fn header(s: ms_score.Score, timeline: [Run], mut file: File) -> Vec<Pause> fails { Error } {
+    for staff in 0..s.staves.len() {
+        let t = Track {}
+        let part = s.part_of(staff)
+        if part.name.is_empty() && !part.instruments.is_empty() {
+            t.name(part.instruments[0].value.track_name)
+        } else { t.name(part.name) }
+        if staff == 0 {
+            let previous = ms_score.FRACTION_ZERO
+            for run in timeline {
+                for i in run.first..run.limit {
+                    let id = s.measures[i]
+                    if !(s.kind(id) is .Measure) { continue }
+                    let bar = s.measure(id)
+                    let tick = bar.tick.ticks()
+                    let sig = if s.sigs.events.is_empty() { bar.timesig } else { s.sigs.sig(tick).nominal }
+                    if !previous.identical(sig) {
+                        t.meter(tick.to_i64() + run.offset, (sig.num & 255).to_u8(), sig.den.to_i64())
+                        previous = sig
+                    }
+                }
+            }
+        }
+        let initial = false
+        for run in timeline {
+            for key in s.staves[staff].keys {
+                let tick = key.tick.ticks().to_i64()
+                if tick < run.start { continue }
+                if tick >= run.end { break }
+                let fifths = s.key_sigs[s.at(key.value)].concert
+                t.key(tick + run.offset, fifths.to_i64())
+                if tick + run.offset == 0 { initial = true }
+            }
+        }
+        if !initial { t.key(0, 0) }
+        file.tracks.push(move t)
+    }
+    if file.tracks.is_empty() { fail .Header }
+    let pauses: Vec<Pause> = []
+    if !s.tempo.has(0) { file.tracks[0].tempo(0, ms_score.DEFAULT_TEMPO / s.tempo.speed)? }
+    for run in timeline {
+        for change in s.tempo.events {
+            let tick = change.tick.to_i64()
+            if tick < run.start { continue }
+            if tick > run.end { break }
+            if change.pause > 0.0 && tick > run.start {
+                // PauseMap: insert a whole nominal measure at pause tempo
+                // to preserve bar lines, then restore tempo at its end.
+                let sig = s.sigs.sig(change.tick).nominal
+                let tempo = 4.0 * sig.to_real() / change.pause / s.tempo.speed
+                pauses.push(Pause { tick: tick + run.offset, duration: sig.ticks().to_i64(), tempo })
+            } else if tick == run.end || (tick == run.start && tick > 0 && change.pause > 0.0) { continue }
+            file.tracks[0].tempo(tick + run.offset, change.tempo / s.tempo.speed)?
+        }
+    }
+    pauses
+}
+
+/// Shift all events (including releases and text) at and after each pause.
+/// Input tracks must already be in stable tick order.
+pub fn insert_pauses(mut file: File, pauses: [Pause]) fails { Error } {
+    if pauses.is_empty() { return }
+    for t in mut file.tracks {
+        let p: u64 = 0
+        let offset: i64 = 0
+        for e in mut t.events {
+            while p < pauses.len() && pauses[p].tick <= e.tick {
+                offset += pauses[p].duration
+                p += 1
+            }
+            e.tick += offset
+        }
+    }
+    let offset: i64 = 0
+    for pause in pauses {
+        file.tracks[0].tempo(pause.tick + offset, pause.tempo)?
+        offset += pause.duration
+    }
+    file.tracks[0].events.sort_by { a, b => a.tick.cmp(b.tick) }
+}
+
+test "RepeatList implicit start, explicit start, frames and pause at repeat end" {
+    let s = ms_score.Score.new()
+    s.add_part(ms_score.Part {}, 1)
+    s.append_measure(.Vbox)
+    for i in 0..4 {
+        let id = s.append_measure(.Measure)
+        let at = s.at(id)
+        s.bars[at].ticks = ms_score.Fraction.new(4, 4)
+        s.bars[at].repeat_start = i == 2
+        s.bars[at].repeat_end = i == 0 || i == 2
+    }
+    s.retime()
+    s.tempo.set_tempo(0, 2.0)
+    s.tempo.set_pause(1920, 1.0)
+    s.tempo.retime()
+    assert runs(s, false)?.len() == 1
+    let seq = runs(s, true)?
+    assert seq.len() == 5 && seq[3].offset == 3840
+    let f = File { division: ms_score.DIVISION.to_u16() }
+    let pauses = header(s, seq, mut f)?
+    assert pauses.len() == 2 && pauses[1].tick == 3840
+    f.tracks[0].message(3840, 144, 60, 80)
+    f.finish()
+    insert_pauses(mut f, pauses)?
+    let last = f.tracks[0].events.len() - 1
+    assert f.tracks[0].events[last].tick == 7680
+}
