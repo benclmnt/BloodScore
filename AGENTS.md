@@ -79,7 +79,8 @@ tools/land.sh                    # rebase on main, gate on check+test, fast-forw
 Each worker has its own git worktree under `../muse-wt/<name>` on branch `w/<name>`; `tools/worker.sh`
 starts one session after another with a fresh context, so `TASKS.md` is your memory.
 1. Read your section: open items, your last `Next:` note, items added for you (`(from Wn)`, `(review)`).
-2. Work the most valuable open items, porting from `reference/src` (the C++ and its tests).
+2. Fix your open `(review)` items first, before new work, so mistakes don't spread into later code. Then work the
+   most valuable open items, porting from `reference/src` (the C++ and its tests).
 3. Commit liberally; land at every milestone so others build on your work (`git rebase main` picks up theirs).
 4. Keep going as long as you can. Before you stop: commit, tick what passes, leave a short `Next:` note, land.
 
