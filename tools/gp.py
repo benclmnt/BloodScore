@@ -37,11 +37,13 @@ def lines(el, depth, out):
         return
     out.append("  " * depth + "<%s%s>" % (el.tag, attrs))
     last = None
-    if el.tag == "Staff":
-        # The layout takes away the plain bar lines before repeats, where the two are in one system.
-        for m, following in zip(el, list(el)[1:]):
+    if el.tag == "Score":
+        # The layout takes away the plain bar lines before repeats, where the two are in one system. The first staff says
+        # where those are.
+        staves = [[m for m in staff if m.tag == "Measure"] for staff in el.findall("Staff")]
+        for i, following in enumerate(staves[0][1:]):
             if following.find("startRepeat") is not None:
-                for v in m.findall("voice"):
+                for v in (v for staff in staves for v in staff[i].findall("voice")):
                     for b in v.findall("BarLine"):
                         if b.find("subtype") is None:
                             v.remove(b)

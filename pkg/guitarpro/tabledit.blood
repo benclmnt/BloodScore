@@ -1,0 +1,646 @@
+namespace ms_guitarpro
+
+// TablEdit 3 files (`.tef`, importexport/tabledit): tables at places the header names. Every instrument has its strings
+// on one grid of positions, in 64th notes from the start.
+
+/// Which half of the staff a note was put in.
+@derive(Copy, Eq)
+enum TefVoice {
+    Any
+    Upper
+    Lower
+}
+
+@derive(Copy)
+struct TefNote {
+    /// In 64ths, as `length`.
+    position: i32
+    /// From the highest one of the first instrument, 0.
+    string: u64
+    fret: i32 = 0
+    rest: bool = false
+    tied: bool = false
+    /// The code of the duration, and what it says.
+    code: i32 = 0
+    voice: TefVoice = .Any
+    grace: Option<i32> = .None
+    /// Fingers count from 1; 0 for none.
+    left: i32 = 0
+    right: i32 = 0
+}
+
+@derive(Copy)
+struct TefText {
+    position: i32
+    string: u64
+    index: u64
+}
+
+@derive(Copy)
+struct TefBar {
+    pickup: bool
+    key: i32
+    num: i32
+    den: i32
+    /// Where it starts as written, and what a pickup leaves out before and after its notes. In 64ths.
+    start: i32 = 0
+    left: i32 = 0
+    right: i32 = 0
+}
+
+struct TefInstrument {
+    /// The first of its strings.
+    first: u64
+    /// What to take from 96 for the pitch, from the highest string down.
+    strings: Vec<i32>
+    program: i32
+    channel: i32
+    name: str
+}
+
+struct TefFile {
+    c: Cursor
+    texts: Vec<str> = []
+    bars: Vec<TefBar> = []
+    instruments: Vec<TefInstrument> = []
+    /// Measures played in a row, the first and the last, from 0.
+    playing: Vec<(i32, i32)> = []
+    notes: Vec<TefNote> = []
+    marks: Vec<TefText> = []
+}
+
+const MAX_TEF_STRINGS: u64 = 12
+
+/// Undotted length in 64ths, dots, and whether it is one of a triplet (duration2length, duration2dots, duration2triplet).
+fn tef_duration(code: i32) -> (i32, i32, bool) {
+    match code {
+        19 => (32, 2, false)
+        22 => (16, 2, false)
+        25 => (8, 2, false)
+        28 => (4, 2, false)
+        _ if code > 18 => (0, 0, false)
+        _ => if code % 3 == 2 { (64i32 >> (code / 3), 0, true) } else { (64i32 >> ((code + 2) / 3), code % 3, false) }
+    }
+}
+
+/// How long a note takes in the file's own grid, in 64ths (durationToInt).
+fn tef_span(code: i32) -> i32 {
+    // The reference doesn't know dotted 64ths.
+    if code == 16 { return 0 }
+    let (length, dots, triplet) = tef_duration(code)
+    if triplet { length / 2 } else if dots == 2 { length * 7 / 4 } else if dots == 1 { length * 3 / 2 } else { length }
+}
+
+// ---------------------------------------------------------------- reading
+
+/// Goes to the table whose place is at `at`; false if there is none, or it is past the end.
+fn Cursor.follow(mut c: Cursor, at: u64) -> bool fails { Error } {
+    c.pos = at
+    c.pos = c.u32()?
+    c.pos != 0 && c.pos < c.data.len()
+}
+
+/// Text after its length in two bytes, which counts the zero at the end.
+fn Cursor.tef_text(mut c: Cursor) -> str fails { Error } {
+    let n = c.u16()?.to_u64()
+    if n == 0 { "" } else { c.text(n, true)? }
+}
+
+fn Cursor.tef_text_at(mut c: Cursor, at: u64) -> str fails { Error } { if c.follow(at)? { c.tef_text()? } else { "" } }
+
+fn read_tabledit(move data: Vec<u8>) -> TefFile fails { Error } {
+    let f = TefFile { c: Cursor { data } }
+    f.c.pos = 0xcc
+    // The version, and a code if the file is protected.
+    if f.c.u16()? >> 8 != 10 { fail .BadFormat }
+    f.c.pos = 16
+    if f.c.u32()? != 0 { fail .BadFormat }
+    if f.c.follow(0x54)? { for _ in 0..f.c.u16()? { f.texts.push(f.c.tef_text()?) } }
+    f.read_bars()?
+    f.read_instruments()?
+    if f.c.follow(0x80)? {
+        let size = f.c.u16()?.to_u64()
+        for _ in 0..f.c.u16()? {
+            f.playing.push((f.c.u16()? - 1, f.c.u16()? - 1))
+            f.c.skip(size.saturating_sub(4))
+        }
+    }
+    f.read_notes()?
+    f
+}
+
+fn TefFile.read_bars(mut f: TefFile) fails { Error } {
+    if !f.c.follow(0x5c)? { fail .Invalid }
+    f.c.skip(2)
+    let n = f.c.u16()?
+    f.c.skip(4)
+    let start: i32 = 0
+    for _ in 0..n {
+        let flags = f.c.u8()?
+        f.c.skip(1)
+        let key = f.c.i8()?
+        f.c.skip(1)
+        let den = f.c.u8()?
+        let num = f.c.u8()?
+        f.c.skip(2)
+        if den == 0 { continue }
+        if num == 0 || den.to_u64().popcount() != 1 || den > 64 { fail .Invalid }
+        let bar = TefBar { pickup: (flags & 8) != 0, key: std.num.clamp(key, -7, 7), num, den, start }
+        if bar.pickup {
+            // Up to the first note, and from the last one, once those are known.
+            bar.left = bar.size()
+            bar.right = bar.size()
+        }
+        start += bar.size()
+        f.bars.push(bar)
+    }
+}
+
+/// The length its time signature gives it.
+fn TefBar.size(b: TefBar) -> i32 { 64 * b.num / b.den }
+
+fn TefFile.read_instruments(mut f: TefFile) fails { Error } {
+    if !f.c.follow(0x60)? { fail .Invalid }
+    f.c.skip(2)
+    let first: u64 = 0
+    for _ in 0..f.c.u16()? {
+        let n = f.c.u16()?.to_u64()
+        if n == 0 || n > MAX_TEF_STRINGS || f.instruments.len() == 128 { fail .Invalid }
+        f.c.skip(6)
+        let program = f.c.u8()?
+        let channel = f.c.u8()?
+        // Capo, clef, output and options, which aren't imported.
+        f.c.skip(10)
+        let strings: Vec<i32> = []
+        for i in 0..MAX_TEF_STRINGS {
+            let low = f.c.u8()?
+            if i < n { strings.push(low) }
+        }
+        let name = ""
+        for ch in f.c.text(36, false)?.chars() { if ch >= 0x20 && ch <= 0x7e { std.text.push_char(mut name, std.text.Char(ch)) } }
+        f.instruments.push(TefInstrument { first, strings, program, channel, name })
+        first += n
+    }
+}
+
+fn TefFile.read_notes(mut f: TefFile) fails { Error } {
+    let strings: u64 = 0
+    for i in f.instruments { strings += i.strings.len() }
+    if strings == 0 { fail .Invalid }
+    if !f.c.follow(0x3c)? { fail .Invalid }
+    loop {
+        let at = f.c.u32()?
+        if at == 0xffffffff { return }
+        let position = (at / 8 / strings).to_i32()
+        let string = at / 8 % strings
+        let what = f.c.u8()?
+        let a = f.c.u8()?
+        let b = f.c.u8()?
+        let c = f.c.u8()?
+        f.c.skip(2)
+        let fingers = f.c.u8()? & 0x1f
+        f.c.skip(1)
+        let kind = what & 0x3f
+        if kind == 0x39 { f.marks.push(TefText { position, string, index: (b * 256 + a).to_u64() }) }
+        if kind > 0x33 { continue }
+        f.notes.push(TefNote {
+            position, string, fret: std.num.max(kind - 1, 0), rest: kind == 0x33, tied: a >> 5 == 7, code: a & 0x1f,
+            voice: match b >> 4 & 3 { 2 => .Upper, 3 => .Lower, _ => .Any },
+            grace: if (what & 0x40) != 0 { .Some(c & 0x1f) } else { .None }, left: fingers % 6, right: fingers / 6,
+        })
+    }
+}
+
+/// Finds what the pickups leave out (MeasureHandler::updateGaps).
+fn TefFile.find_gaps(mut f: TefFile) {
+    for n in f.notes {
+        let i = f.bar_at(n.position) ?? continue
+        if !f.bars[i].pickup { continue }
+        let at = n.position - f.bars[i].start
+        f.bars[i].left = std.num.min(f.bars[i].left, at)
+        f.bars[i].right = std.num.min(f.bars[i].right, f.bars[i].size() - at - tef_span(n.code))
+    }
+}
+
+fn TefFile.bar_at(f: TefFile, position: i32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = f.bars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if f.bars[mid].start <= position { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || position >= f.bars[lo - 1].start + f.bars[lo - 1].size() { .None } else { .Some(lo - 1) }
+}
+
+fn TefFile.part_of(f: TefFile, string: u64) -> u64 {
+    let p = f.instruments.len() - 1
+    while f.instruments[p].first > string { p -= 1 }
+    p
+}
+
+// ---------------------------------------------------------------- voices (VoiceAllocator)
+
+/// The chords and rests of an instrument by voice, as notes of the file.
+struct TefVoices {
+    chords: [Vec<Vec<u64>>; 4] = [[], [], [], []]
+}
+
+fn TefVoices.fits(v: TefVoices, notes: [TefNote], note: TefNote, voice: u64) -> bool {
+    let n = v.chords[voice].len()
+    if n == 0 { return true }
+    let chord = v.chords[voice][n - 1]
+    let last = notes[chord[chord.len() - 1]]
+    last.position + tef_span(last.code) <= note.position
+        || !last.rest && !note.rest && last.position == note.position && last.code == note.code
+}
+
+fn TefVoices.add(mut v: TefVoices, notes: [TefNote], i: u64, high: bool) {
+    let note = notes[i]
+    let order: [u64; 3] = match note.voice {
+        .Upper => [0, 2, 3]
+        .Lower => [1, 2, 3]
+        .Any => if high { [0, 1, 2] } else { [1, 0, 2] }
+    }
+    for voice in order {
+        if !v.fits(notes, note, voice) { continue }
+        let n = v.chords[voice].len()
+        if n > 0 && notes[v.chords[voice][n - 1][0]].position == note.position { v.chords[voice][n - 1].push(i) } else { v.chords[voice].push([i]) }
+        return
+    }
+}
+
+/// The highest note goes to the first voice, the lowest to the second, and then the others where there is room.
+fn TefVoices.add_column(mut v: TefVoices, notes: [TefNote], from: u64, to: u64) {
+    if from == to { return }
+    v.add(notes, from, true)
+    if to - from < 2 { return }
+    v.add(notes, to - 1, false)
+    for i in from + 1..to - 1 { v.add(notes, i, true) }
+}
+
+fn TefFile.voices(f: TefFile) -> Vec<TefVoices> {
+    let out: Vec<TefVoices> = [TefVoices {} for _ in 0..f.instruments.len()]
+    let from: u64 = 0
+    for i in 0..=f.notes.len() {
+        if from == i { continue }
+        let part = f.part_of(f.notes[from].string)
+        if i < f.notes.len() && f.notes[i].position == f.notes[from].position && f.part_of(f.notes[i].string) == part { continue }
+        out[part].add_column(f.notes, from, i)
+        from = i
+    }
+    out
+}
+
+// ---------------------------------------------------------------- order of playing (ReadingList)
+
+@derive(Copy)
+struct TefRepeat {
+    start: bool = false
+    end: bool = false
+    times: i32 = 0
+    /// The number of the ending that starts here, and its measures.
+    ending: i32 = 0
+    length: i32 = 1
+}
+
+/// Repeats and endings that play measures in the order of the list, as far as the reference finds any.
+fn tef_repeats(playing: [(i32, i32)], bars: u64) -> Vec<TefRepeat> {
+    let out: Vec<TefRepeat> = Vec.filled(bars, TefRepeat {})
+    let list: Vec<(i32, i32)> = []
+    for (first, last) in playing {
+        if first < 0 || last < first || last.to_u64() >= bars { continue }
+        let n = list.len()
+        if n > 0 && list[n - 1].1 + 1 == first { list[n - 1].1 = last } else { list.push((first, last)) }
+    }
+    let at: u64 = 0
+    while at < list.len() {
+        let (first, last) = list[at]
+        let same: u64 = 1
+        while at + same < list.len() && list[at + same] == list[at] { same += 1 }
+        if same > 1 {
+            out[first.to_u64()].start = true
+            out[last.to_u64()].end = true
+            if same > 2 { out[last.to_u64()].times = same.to_i32() }
+            at += same
+            continue
+        }
+        at += 1
+        if at == list.len() { break }
+        let (from, to) = list[at]
+        if to < first || from > last { continue }
+        out[from.to_u64()].start = true
+        if last <= to {
+            out[last.to_u64()].end = true
+            if last == to { at += 1 }
+            continue
+        }
+        // The second time stops early and goes on after the first: two endings.
+        if at + 1 < list.len() && last + 1 == list[at + 1].0 {
+            out[last.to_u64()].end = true
+            out[list[at + 1].0.to_u64()].ending = 2
+            out[to.to_u64() + 1].ending = 1
+            out[to.to_u64() + 1].length = last - to
+        }
+        at += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the score (importtef.cpp)
+
+/// Reads a TablEdit file. Its parts have a staff of notes and one of tablature.
+pub fn decode_tabledit(move data: Vec<u8>) -> ms_score.Score fails { Error } {
+    let f = read_tabledit(data)?
+    if f.bars.is_empty() { fail .Invalid }
+    f.find_gaps()
+    let s = ms_score.Score.new()
+    for (at, name) in [(0x40u64, "workTitle"), (0x44, "subtitle"), (0x48, "comment"), (0x84, "source"), (0x8c, "copyright")] {
+        let text = f.c.tef_text_at(at)?
+        if !text.is_empty() { s.set_meta(name, text) }
+    }
+    for i in f.instruments { put_tef_part(mut s, i) }
+    f.put_bars(mut s)?
+    put_title(mut s, f.c.tef_text_at(0x40)?, [f.c.tef_text_at(0x44)?], "", "")
+    let notes = f.c.tef_text_at(0x4c)?
+    if !notes.is_empty() {
+        let frame = s.append_measure(.Tbox)
+        let id = put_text(mut s, frame, .Text, 0, notes)
+        s.set(id, .TextStyle, .Int(ms_score.TextStyleType.Frame.to_int()))
+        s.retime()
+    }
+    s.index_staves()
+    let voices = f.voices()
+    for part in 0..voices.len() {
+        let tied: Vec<ms_score.ItemId> = []
+        for voice in 0..ms_score.VOICES { f.put_voice(mut s, voices[part].chords[voice], part * ms_score.VOICES + voice, mut tied) }
+        for note in tied { tie_to_string(mut s, note) }
+        fill_first_voice(mut s, part * ms_score.VOICES)
+    }
+    f.put_repeats(mut s)
+    for t in f.marks {
+        let m = bar_with(s, ms_score.Fraction.new(t.position, 64)) ?? continue
+        if t.index >= f.texts.len() { continue }
+        let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, ms_score.Fraction.new(t.position, 64).sub(s.measure(m).tick).reduced())
+        let id = put_text(mut s, seg, .StaffText, f.part_of(t.string) * ms_score.VOICES, f.texts[t.index])
+        if f.texts[t.index].is_empty() { s.put(id, .Text, .Str("")) }
+    }
+    identify(mut s)
+    s.rebuild_timeline()
+    s.style.apply_page_size(ms_score.A4)
+    with_linked_tabs(s, false)
+}
+
+fn put_tef_part(mut s: ms_score.Score, i: TefInstrument) {
+    let strings: Vec<ms_score.InstrString> = []
+    for k in 0..i.strings.len() { strings.push(ms_score.InstrString { pitch: 96 - i.strings[i.strings.len() - 1 - k] }) }
+    let inst = ms_score.Instrument {
+        long_names: [ms_score.StaffName { text: ms_score.plain_markup(i.name) }], strings: ms_score.StringData { frets: 25, strings },
+        channels: [ms_score.Channel { name: "normal", program: i.program, midi_channel: i.channel }],
+    }
+    let p = s.add_part(ms_score.Part { name: i.name.clone(), instruments: [ms_score.At { tick: ms_score.Fraction.new(-1, 1), value: move inst }] }, 1)
+    s.staves[s.parts[p].staff].default_clef = ms_score.ClefPair { concert: .G8Vb, transposing: .G8Vb }
+}
+
+fn TefFile.put_bars(mut f: TefFile, mut s: ms_score.Score) fails { Error } {
+    f.c.pos = 6
+    let tempo = f.c.u16()?
+    for i in 0..f.bars.len() {
+        let b = f.bars[i]
+        let sig = ms_score.Fraction { num: b.num, den: b.den }
+        // In the terms of the time signature, where that is possible.
+        let ticks = ms_score.Fraction { num: b.size() - b.left - b.right, den: 64 }
+        if ticks.num <= 0 { ticks = ms_score.Fraction { num: b.size(), den: 64 } }
+        while ticks.den >= 2 * b.den && ticks.num % 2 == 0 { ticks = ms_score.Fraction { num: ticks.num / 2, den: ticks.den / 2 } }
+        let m = s.append_measure(.Measure)
+        let row = s.at(m)
+        s.bars[row].timesig = sig
+        s.bars[row].ticks = ticks
+        let start = ms_score.FRACTION_ZERO
+        for part in 0..f.instruments.len() {
+            let track = part * ms_score.VOICES
+            if i == 0 || f.bars[i - 1].key != b.key {
+                let id = s.create(.Keysig, track)
+                let at = s.at(id)
+                s.key_sigs[at] = ms_score.KeySig { concert: b.key, key: b.key }
+                let seg = s.get_segment(m, ms_score.SEG_KEY_SIG, start)
+                s.add(seg, id)
+            }
+            if i == 0 || f.bars[i - 1].num != b.num || f.bars[i - 1].den != b.den {
+                let id = s.create(.Timesig, track)
+                let at = s.at(id)
+                s.time_sigs[at].sig = sig
+                let seg = s.get_segment(m, ms_score.SEG_TIME_SIG, start)
+                s.add(seg, id)
+            }
+        }
+        if i == 0 {
+            let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, start)
+            let id = put_tempo(mut s, seg, tempo.to_f64(), "")
+            s.set(id, .TempoFollowText, .Bool(true))
+        }
+        let id = s.create(.BarLine, 0)
+        let end = s.get_segment(m, ms_score.SEG_END_BAR_LINE, ticks)
+        s.add(end, id)
+    }
+    s.retime()
+}
+
+/// The measure sounding at `tick`, which may be past the end.
+fn bar_with(s: ms_score.Score, tick: ms_score.Fraction) -> Option<ms_score.ItemId> {
+    let m = s.measure_at(tick)
+    if m.ok() && tick < s.measure(m).tick.add(s.measure(m).ticks) { .Some(m) } else { .None }
+}
+
+/// Triplets as TupletHandler has them: they end once their length is one of three equal notes, or with the first other
+/// note, which still goes in.
+struct TefTriplet {
+    id: ms_score.ItemId = ms_score.NO_ITEM
+    open: bool = false
+    length: i32 = 0
+}
+
+/// How much later the note is than the file has it, where a triplet has its notes in the time of shorter ones.
+fn TefTriplet.next(mut t: TefTriplet, mut s: ms_score.Score, note: TefNote) -> ms_score.Fraction {
+    let late = ms_score.FRACTION_ZERO
+    let (length, _, triplet) = tef_duration(note.code)
+    if triplet {
+        t.open = true
+        late = ms_score.Fraction.new(t.length, 384)
+        t.length += length
+    }
+    if !triplet || t.length % 3 == 0 {
+        if t.open && t.id.ok() {
+            let base = ms_score.Fraction.new(t.length, 192)
+            let d = ms_score.Duration.exact(base) ?? ms_score.Duration.fit(base, 0, .VLong)
+            let row = s.at(t.id)
+            s.tuplets[row].base = d.ty
+            s.tuplets[row].base_dots = d.dots.to_u8()
+            s.tuplets[row].ticks = d.fraction().mul_int(2).reduced()
+        }
+        t.open = false
+        t.length = 0
+    }
+    late
+}
+
+fn TefTriplet.add(mut t: TefTriplet, mut s: ms_score.Score, m: ms_score.ItemId, chord: ms_score.ItemId) {
+    if t.open && !t.id.ok() {
+        t.id = s.create(.Tuplet, s.track(chord))
+        let row = s.at(t.id)
+        s.tuplets[row].tick = s.tick(chord)
+        s.add(m, t.id)
+    }
+    if t.id.ok() { s.add_to_tuplet(t.id, chord) }
+    if !t.open { t.id = ms_score.NO_ITEM }
+}
+
+fn TefFile.put_voice(f: TefFile, mut s: ms_score.Score, chords: [Vec<u64>], track: u64, mut tied: Vec<ms_score.ItemId>) {
+    let triplet = TefTriplet {}
+    // What the pickups before `bar` leave out.
+    let bar: u64 = 0
+    let gaps: i32 = 0
+    for chord in chords {
+        let first = f.notes[chord[0]]
+        let i = f.bar_at(first.position) ?? continue
+        while bar < i { gaps += f.bars[bar].left + f.bars[bar].right; bar += 1 }
+        let (length, dots, _) = tef_duration(first.code)
+        if length == 0 { continue }
+        let d = ms_score.Duration.new(ms_score.Duration.fit(ms_score.Fraction.new(length, 64), 0, .VWhole).ty, dots)
+        let late = triplet.next(mut s, first)
+        let tick = ms_score.Fraction.new(first.position - gaps - f.bars[i].left, 64).add(late).reduced()
+        let m = bar_with(s, tick) ?? continue
+        let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tick.sub(s.measure(m).tick).reduced())
+        if s.el(seg, track).ok() { continue }
+        let cr = s.create(if first.rest { .Rest } else { .Chord }, track)
+        set_duration(mut s, cr, d, d.fraction())
+        s.add(seg, cr)
+        if first.rest { continue }
+        for n in chord { f.put_note(mut s, cr, f.notes[n], mut tied) }
+        triplet.add(mut s, m, cr)
+    }
+}
+
+fn TefFile.put_note(f: TefFile, mut s: ms_score.Score, chord: ms_score.ItemId, n: TefNote, mut tied: Vec<ms_score.ItemId>) {
+    let inst = f.instruments[f.part_of(n.string)]
+    let string = n.string - inst.first
+    let open = 96 - inst.strings[string]
+    let note = put_fretted(mut s, chord, string.to_i32(), n.fret, open)
+    if n.tied { tied.push(note) }
+    let hands: [(i32, [str; 5], ms_score.TextStyleType); 2] = [
+        (n.left, ["0", "1", "2", "3", "4"], .LhGuitarFingering), (n.right, ["p", "i", "m", "a", "c"], .RhGuitarFingering),
+    ]
+    for (finger, names, style) in hands {
+        if finger == 0 { continue }
+        let id = put_text(mut s, note, .Fingering, s.track(chord), if finger <= 5 { names[finger.to_u64() - 1] } else { "invalid" })
+        s.set(id, .TextStyle, .Int(style.to_int()))
+    }
+    if n.grace is .Some(fret) {
+        let grace = s.create(.Chord, s.track(chord))
+        set_duration(mut s, grace, ms_score.Duration.new(.VEighth, 0), ms_score.Fraction.new(1, 8))
+        let row = s.at(grace)
+        s.chord_rests[row].grace = .Appoggiatura
+        s.add_grace(chord, grace)
+        let _ = put_fretted(mut s, grace, string.to_i32(), fret, open)
+    }
+}
+
+fn put_fretted(mut s: ms_score.Score, chord: ms_score.ItemId, string: i32, fret: i32, open: i32) -> ms_score.ItemId {
+    let id = s.create(.Note, s.track(chord))
+    let row = s.at(id)
+    s.notes[row].string = string
+    s.notes[row].fret = fret
+    s.notes[row].pitch = std.num.clamp(open + fret, 0, 127)
+    spell_as(mut s, id, s.concert_key(s.staff_of(chord), s.tick(chord)), ms_score.SPELL_NEAREST)
+    put_first(mut s, chord, id)
+    id
+}
+
+/// Ties a note to the last one on its string (connectTie).
+fn tie_to_string(mut s: ms_score.Score, note: ms_score.ItemId) {
+    let string = s.note(note).string
+    let first = s.staff_of(note) * ms_score.VOICES
+    let seg = s.prev_segment_across(s.segment_of(note), ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        for track in first..first + ms_score.VOICES {
+            let chord = s.el(seg, track)
+            if !chord.ok() || s.kind(chord) != .Chord { continue }
+            for from in chord_notes(s, chord) { if s.note(from).string == string { return put_tie(mut s, from, note) } }
+        }
+        seg = s.prev_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+}
+
+/// Puts hidden rests where the first voice of a staff has nothing (fillGapsInFirstVoices).
+fn fill_first_voice(mut s: ms_score.Score, track: u64) {
+    let m = s.first_measure()
+    while m.ok() {
+        let done = ms_score.FRACTION_ZERO
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let cr = s.el(seg, track)
+            if cr.ok() {
+                let at = s.segment(seg).rtick
+                if at > done { put_gap(mut s, m, track, done, at) }
+                done = at.add(s.actual_ticks(cr)).reduced()
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        let end = s.measure(m).ticks
+        if end > done { put_gap(mut s, m, track, done, end) }
+        m = s.next_measure(m)
+    }
+}
+
+fn put_gap(mut s: ms_score.Score, m: ms_score.ItemId, track: u64, from: ms_score.Fraction, to: ms_score.Fraction) {
+    let at = from
+    for d in ms_score.split_duration(to.sub(from).reduced(), 4) {
+        let id = put_rest(mut s, m, track, at, d, d.fraction())
+        s.set(id, .Visible, .Bool(false))
+        for _ in 0..d.dots {
+            let dot = s.create(.Notedot, track)
+            s.set(dot, .Visible, .Bool(false))
+            s.add(id, dot)
+        }
+        at = at.add(d.fraction()).reduced()
+    }
+}
+
+fn TefFile.put_repeats(f: TefFile, mut s: ms_score.Score) {
+    let repeats = tef_repeats(f.playing, f.bars.len())
+    let m = s.first_measure()
+    let last = s.last_measure()
+    for r in repeats {
+        let row = s.at(m)
+        s.bars[row].repeat_start = r.start
+        s.bars[row].repeat_end = r.end
+        if r.end {
+            // The repeat takes the place of the bar line.
+            let end = s.measure(m).ticks
+            let seg = s.get_segment(m, ms_score.SEG_END_BAR_LINE, end)
+            let line = s.el(seg, 0)
+            s.remove(line)
+        }
+        if r.times > 2 {
+            s.bars[row].repeat_count = r.times
+            let end = s.measure(m).ticks
+            let seg = s.get_segment(m, ms_score.SEG_END_BAR_LINE, end)
+            let id = put_text(mut s, seg, .PlayCountText, 0, "${r.times}x")
+            s.set(id, .TextStyle, .Int(ms_score.TextStyleType.RepeatPlayCount.to_int()))
+        }
+        if r.ending != 0 {
+            let id = put_volta(mut s, m, [r.ending], ",")
+            let end = m
+            for _ in 1..r.length { end = s.next_measure(end) }
+            let at = s.at(id)
+            s.spans[at].ticks = s.measure(end).tick.add(s.measure(end).ticks).sub(s.measure(m).tick).reduced()
+        }
+        m = s.next_measure(m)
+    }
+    let r = repeats[repeats.len() - 1]
+    if f.playing.is_empty() || r.start || r.end { return }
+    let end = s.measure(last).ticks
+    let seg = s.get_segment(last, ms_score.SEG_END_BAR_LINE, end)
+    let line = s.el(seg, 0)
+    let row = s.at(line)
+    s.bar_lines[row].ty = .End
+}
