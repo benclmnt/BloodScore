@@ -151,9 +151,15 @@ def read_actions(icons):
     return list(seen.values()), alias
 
 
+# QKeySequence::StandardKey numbers the shortcut file uses, as Qt binds them on the Mac.
+STANDARD_KEYS = {3: "Ctrl+O", 4: "Ctrl+W", 5: "Ctrl+S", 11: "Ctrl+Z", 12: "Ctrl+Shift+Z", 22: "Ctrl+F"}
+
+
 def read_shortcuts():
     out = []
     for sc in ET.parse(SRC / "app/configs/data/shortcuts_mac.xml").getroot().iter("SC"):
+        for std in sc.findall("std"):
+            out.append((sc.find("key").text.strip(), STANDARD_KEYS[int(std.text)]))
         for seq in sc.findall("seq"):
             if seq.text and seq.text.strip():
                 out.append((sc.find("key").text.strip(), seq.text.strip()))

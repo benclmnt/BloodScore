@@ -1,0 +1,219 @@
+// macOS services `pkg/ui` has no portable API for: the app menu, open/save panels, alerts, files opened
+// from Finder, and pinch zoom. Results come back as messages: a queue plus a pipe that wakes the UI loop.
+#import <AppKit/AppKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <unistd.h>
+
+// Message kinds; mirrored by `HostMsg.decode` in host.blood.
+enum { MSG_ACTION = 1, MSG_OPEN = 2, MSG_SAVE = 3, MSG_ALERT = 4, MSG_ZOOM = 5, MSG_RECENT = 6 };
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableArray<NSData *> *g_queue;
+static int g_pipe[2] = { -1, -1 };
+static bool g_text_focus = false;
+static id g_magnify_monitor;
+
+static void post(uint8_t kind, const void *bytes, size_t len) {
+    NSMutableData *d = [NSMutableData dataWithBytes:&kind length:1];
+    [d appendBytes:bytes length:len];
+    pthread_mutex_lock(&g_mu);
+    [g_queue addObject:d];
+    pthread_mutex_unlock(&g_mu);
+    (void)write(g_pipe[1], "!", 1);
+}
+
+static void post_str(uint8_t kind, NSString *s) {
+    NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
+    post(kind, d.bytes, d.length);
+}
+
+static NSString *str(const uint8_t *p, uint64_t n) {
+    return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
+}
+
+@interface StudioTarget : NSObject <NSMenuItemValidation>
+@end
+
+@implementation StudioTarget
+- (void)pick:(NSMenuItem *)item {
+    uint16_t action = (uint16_t)item.tag;
+    post(MSG_ACTION, &action, 2);
+}
+- (void)recent:(NSMenuItem *)item { post_str(MSG_RECENT, item.representedObject); }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    // While a text field has focus, Cmd+Z/X/C/V/A belong to it.
+    if (g_text_focus && item.keyEquivalentModifierMask == NSEventModifierFlagCommand && item.keyEquivalent.length == 1 &&
+        [@"zxcva" containsString:item.keyEquivalent]) return NO;
+    return ![item.representedObject isEqual:@NO];
+}
+- (void)openDocuments:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSAppleEventDescriptor *list = [event paramDescriptorForKeyword:keyDirectObject];
+    for (NSInteger i = 1; i <= list.numberOfItems; i++) {
+        NSString *path = [list descriptorAtIndex:i].fileURLValue.path;
+        if (path) post_str(MSG_OPEN, path);
+    }
+}
+@end
+
+static StudioTarget *g_target;
+static NSMutableDictionary<NSNumber *, NSMutableArray<NSMenuItem *> *> *g_items;
+static NSMenu *g_recent;
+
+// Starts the message queue; returns the descriptor to watch, or -1.
+int32_t studio_host_start(void) {
+    if (g_pipe[0] >= 0) return g_pipe[0];
+    if (pipe(g_pipe) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        fcntl(g_pipe[i], F_SETFL, O_NONBLOCK);
+        fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC);
+    }
+    g_queue = [NSMutableArray array];
+    g_target = [StudioTarget new];
+    [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_target andSelector:@selector(openDocuments:reply:)
+                                                   forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+    g_magnify_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify handler:^NSEvent *(NSEvent *e) {
+        NSView *v = e.window.contentView;
+        NSPoint p = [v convertPoint:e.locationInWindow fromView:nil];
+        float m[3] = { (float)e.magnification, (float)p.x, (float)(v.isFlipped ? p.y : v.bounds.size.height - p.y) };
+        post(MSG_ZOOM, m, sizeof m);
+        return nil;
+    }];
+    return g_pipe[0];
+}
+
+// Copies the next message into `out`; returns its length, 0 when none is waiting.
+uint64_t studio_host_next(uint8_t *out, uint64_t cap) {
+    char drain[64];
+    while (read(g_pipe[0], drain, sizeof drain) > 0) {}
+    pthread_mutex_lock(&g_mu);
+    NSData *d = g_queue.firstObject;
+    uint64_t n = 0;
+    if (d) {
+        [g_queue removeObjectAtIndex:0];
+        n = d.length <= cap ? d.length : 0;
+        memcpy(out, d.bytes, n);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
+void studio_host_text_focus(uint64_t on) { g_text_focus = on != 0; }
+
+// Builds the app menu from tab-separated rows: depth, kind (m/i/s/r), action, key, modifier bits, title.
+// The system App and Window menus installed by `pkg/ui` stay; everything between them is replaced.
+void studio_menu_build(const uint8_t *p, uint64_t len) {
+    NSMenu *bar = NSApp.mainMenu;
+    if (!bar || !g_target) return;
+    while (bar.numberOfItems > 2) [bar removeItemAtIndex:1];
+    g_items = [NSMutableDictionary dictionary];
+    NSMutableArray<NSMenu *> *stack = [NSMutableArray arrayWithObject:bar];
+    for (NSString *line in [str(p, len) componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *f = [line componentsSeparatedByString:@"\t"];
+        if (f.count != 6) continue;
+        NSUInteger depth = (NSUInteger)f[0].integerValue;
+        [stack removeObjectsInRange:NSMakeRange(depth + 1, stack.count - depth - 1)];
+        NSMenu *menu = stack.lastObject;
+        unichar kind = [f[1] characterAtIndex:0];
+        if (kind == 's') { [menu addItem:NSMenuItem.separatorItem]; continue; }
+        if (kind == 'r') { g_recent = menu; continue; }
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:f[5] action:nil keyEquivalent:f[3]];
+        if (kind == 'm') {
+            it.submenu = [[NSMenu alloc] initWithTitle:f[5]];
+            [stack addObject:it.submenu];
+        } else {
+            NSInteger mods = f[4].integerValue;
+            it.keyEquivalentModifierMask = (mods & 1 ? NSEventModifierFlagCommand : 0) | (mods & 2 ? NSEventModifierFlagShift : 0) |
+                                           (mods & 4 ? NSEventModifierFlagOption : 0) | (mods & 8 ? NSEventModifierFlagControl : 0);
+            it.tag = f[2].integerValue;
+            it.target = g_target;
+            it.action = @selector(pick:);
+            NSNumber *key = @(it.tag);
+            if (!g_items[key]) g_items[key] = [NSMutableArray array];
+            [g_items[key] addObject:it];
+        }
+        if (depth == 0) [bar insertItem:it atIndex:bar.numberOfItems - 1];
+        else [menu addItem:it];
+    }
+}
+
+void studio_menu_state(uint64_t action, uint64_t enabled, uint64_t checked) {
+    for (NSMenuItem *it in g_items[@((NSInteger)action)]) {
+        it.representedObject = enabled ? nil : @NO;
+        it.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
+
+// Replaces the "Open recent" entries with newline-separated paths, keeping the rows below them.
+void studio_menu_recent(const uint8_t *p, uint64_t len) {
+    while (g_recent.numberOfItems && [g_recent itemAtIndex:0].action == @selector(recent:)) [g_recent removeItemAtIndex:0];
+    NSInteger at = 0;
+    for (NSString *path in [str(p, len) componentsSeparatedByString:@"\n"]) {
+        if (!path.length) continue;
+        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:path.lastPathComponent action:@selector(recent:) keyEquivalent:@""];
+        it.representedObject = path;
+        it.target = g_target;
+        [g_recent insertItem:it atIndex:at++];
+    }
+}
+
+static NSArray<UTType *> *types(NSString *exts) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *x in [exts componentsSeparatedByString:@" "]) {
+        UTType *t = [UTType typeWithFilenameExtension:x];
+        if (t) [out addObject:t];
+    }
+    return out;
+}
+
+static void present_panel(NSSavePanel *panel, void (^done)(NSModalResponse)) {
+    if (NSApp.keyWindow) [panel beginSheetModalForWindow:NSApp.keyWindow completionHandler:done];
+    else [panel beginWithCompletionHandler:done];
+}
+
+// Asks for scores to open (space-separated extensions); every pick posts MSG_OPEN.
+void studio_open_panel(const uint8_t *exts, uint64_t exts_len, const uint8_t *dir, uint64_t dir_len) {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowsMultipleSelection = YES;
+    panel.allowedContentTypes = types(str(exts, exts_len));
+    if (dir_len) panel.directoryURL = [NSURL fileURLWithPath:str(dir, dir_len)];
+    present_panel(panel, ^(NSModalResponse r) {
+        if (r != NSModalResponseOK) return;
+        for (NSURL *u in panel.URLs) post_str(MSG_OPEN, u.path);
+    });
+}
+
+// Asks where to save; posts MSG_SAVE with `tag` (one byte) and the path.
+void studio_save_panel(const uint8_t *path, uint64_t path_len, const uint8_t *exts, uint64_t exts_len, uint64_t tag) {
+    NSString *initial = str(path, path_len);
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.allowedContentTypes = types(str(exts, exts_len));
+    panel.nameFieldStringValue = initial.lastPathComponent;
+    if (initial.isAbsolutePath) panel.directoryURL = [NSURL fileURLWithPath:initial.stringByDeletingLastPathComponent];
+    present_panel(panel, ^(NSModalResponse r) {
+        if (r != NSModalResponseOK) return;
+        NSMutableData *d = [NSMutableData dataWithBytes:&(uint8_t){ (uint8_t)tag } length:1];
+        [d appendData:[panel.URL.path dataUsingEncoding:NSUTF8StringEncoding]];
+        post(MSG_SAVE, d.bytes, d.length);
+    });
+}
+
+// Shows a sheet with newline-separated buttons; posts MSG_ALERT with `tag` and the button index.
+void studio_alert(const uint8_t *title, uint64_t title_len, const uint8_t *text, uint64_t text_len,
+                  const uint8_t *buttons, uint64_t buttons_len, uint64_t tag) {
+    NSAlert *a = [NSAlert new];
+    a.messageText = str(title, title_len);
+    a.informativeText = str(text, text_len);
+    for (NSString *b in [str(buttons, buttons_len) componentsSeparatedByString:@"\n"]) [a addButtonWithTitle:b];
+    void (^done)(NSModalResponse) = ^(NSModalResponse r) {
+        uint8_t m[2] = { (uint8_t)tag, (uint8_t)(r - NSAlertFirstButtonReturn) };
+        post(MSG_ALERT, m, 2);
+    };
+    if (NSApp.keyWindow) [a beginSheetModalForWindow:NSApp.keyWindow completionHandler:done];
+    else done([a runModal]);
+}
+
+void studio_open_url(const uint8_t *url, uint64_t len) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:str(url, len)]]; }

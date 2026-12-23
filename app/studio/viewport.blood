@@ -1,0 +1,333 @@
+/// The score view's camera, ported from `AbstractNotationPaintView` and `NotationViewInputController`.
+/// Logical units are the engraving's (1200 per inch); view units are window points.
+namespace studio
+
+pub const DPI: f64 = 1200.0
+pub const DPMM: f64 = 47.24409448818898
+pub const VERTICAL_PAGE_GAP: f64 = 16.535433070866144
+pub const PAGE_GAP_EVEN: f64 = 3.3070866141732287
+pub const PAGE_GAP_ODD: f64 = 165.35433070866142
+priv const OVERSCROLL: f64 = 0.75
+priv const SCREEN_PADDING: f64 = 25.0
+priv const SCROLL_STEP: f64 = 0.8
+priv const MOUSE_ZOOM_PRECISION: f64 = 6.0
+priv const PIXELS_PER_STEP: f64 = 5.0
+pub const ZOOM_LEVELS: [u64; 12] = [5, 10, 15, 25, 50, 75, 100, 150, 200, 400, 800, 1600]
+
+@derive(Copy, Eq)
+pub enum ZoomType {
+    Percentage
+    PageWidth
+    WholePage
+    TwoPages
+}
+
+@derive(Copy, Eq)
+pub enum ViewMode {
+    Page
+    Line
+    System
+}
+
+/// Where the pages sit on the canvas: every page has the same size.
+@derive(Copy)
+pub struct Canvas {
+    pub pages: u64 = 0
+    pub page_w: f64 = 0.0
+    pub page_h: f64 = 0.0
+    pub vertical: bool = false
+}
+
+/// Top-left corner of page `i` (`PageLayout::getNextPage`).
+pub fn Canvas.page_at(c: Canvas, i: u64) -> ms_geom.Point {
+    let n = i.to_f64()
+    if c.vertical {
+        ms_geom.Point { x: 0.0, y: n * (c.page_h + VERTICAL_PAGE_GAP) }
+    } else {
+        let odd = ((i + 1) / 2).to_f64()
+        ms_geom.Point { x: n * c.page_w + odd * PAGE_GAP_ODD + (n - odd) * PAGE_GAP_EVEN, y: 0.0 }
+    }
+}
+
+pub fn Canvas.page_rect(c: Canvas, i: u64) -> ms_geom.Rect {
+    let p = c.page_at(i)
+    ms_geom.Rect { x: p.x, y: p.y, w: c.page_w, h: c.page_h }
+}
+
+pub fn Canvas.content(c: Canvas) -> ms_geom.Rect {
+    if c.pages == 0 { return ms_geom.Rect {} }
+    let last = c.page_at(c.pages - 1)
+    ms_geom.Rect { x: 0.0, y: 0.0, w: last.x + c.page_w, h: last.y + c.page_h }
+}
+
+/// First and one-past-last page touching `r`.
+pub fn Canvas.pages_in(c: Canvas, r: ms_geom.Rect) -> (u64, u64) {
+    if c.pages == 0 || c.page_w <= 0.0 || c.page_h <= 0.0 { return (0, 0) }
+    let (pitch, from, to) = if c.vertical {
+        (c.page_h + VERTICAL_PAGE_GAP, r.y, r.y + r.h)
+    } else {
+        (c.page_w + (PAGE_GAP_ODD + PAGE_GAP_EVEN) / 2.0, r.x, r.x + r.w)
+    }
+    // The gaps alternate, so widen the estimate by a page and trim.
+    let lo = std.num.min((from / pitch).to_u64(), c.pages)
+    lo = if lo > 0 { lo - 1 } else { 0 }
+    let hi = std.num.min(if to < 0.0 { 0 } else { (to / pitch).to_u64() + 2 }, c.pages)
+    while lo < hi && c.page_ends_before(lo, from) { lo += 1 }
+    while hi > lo && c.page_starts_after(hi - 1, to) { hi -= 1 }
+    (lo, hi)
+}
+
+priv fn Canvas.page_ends_before(c: Canvas, i: u64, at: f64) -> bool {
+    let p = c.page_at(i)
+    if c.vertical { p.y + c.page_h <= at } else { p.x + c.page_w <= at }
+}
+
+priv fn Canvas.page_starts_after(c: Canvas, i: u64, at: f64) -> bool {
+    let p = c.page_at(i)
+    if c.vertical { p.y >= at } else { p.x >= at }
+}
+
+/// Page under logical point `p`.
+pub fn Canvas.page_under(c: Canvas, p: ms_geom.Point) -> Option<u64> {
+    let (lo, hi) = c.pages_in(ms_geom.Rect { x: p.x, y: p.y, w: 1.0, h: 1.0 })
+    if lo >= hi { return .None }
+    let r = c.page_rect(lo)
+    if p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h { .Some(lo) } else { .None }
+}
+
+/// `view = (logical - (x, y)) * scale`.
+@derive(Copy)
+pub struct Viewport {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub scale: f64 = 0.0
+    pub w: f64 = 0.0
+    pub h: f64 = 0.0
+    /// View points per inch at 100% zoom.
+    pub dpi: f64 = 110.0
+    pub zoom: ZoomType = .Percentage
+    pub canvas: Canvas = Canvas {}
+}
+
+pub fn Viewport.to_logical(v: Viewport, x: f64, y: f64) -> ms_geom.Point {
+    ms_geom.Point { x: v.x + x / v.scale, y: v.y + y / v.scale }
+}
+
+pub fn Viewport.from_logical(v: Viewport, p: ms_geom.Point) -> ms_geom.Point {
+    ms_geom.Point { x: (p.x - v.x) * v.scale, y: (p.y - v.y) * v.scale }
+}
+
+/// The logical rect on screen.
+pub fn Viewport.visible(v: Viewport) -> ms_geom.Rect {
+    ms_geom.Rect { x: v.x, y: v.y, w: v.w / v.scale, h: v.h / v.scale }
+}
+
+pub fn Viewport.is_ready(v: Viewport) -> bool {
+    v.scale > 0.0 && v.w > 0.0 && v.h > 0.0 && v.canvas.pages > 0
+}
+
+pub fn Viewport.percent(v: Viewport) -> u64 {
+    (v.scale * 100.0 * DPI / v.dpi + 0.5).to_u64()
+}
+
+priv fn Viewport.scale_of(v: Viewport, percent: u64) -> f64 {
+    percent.to_f64() / 100.0 * v.dpi / DPI
+}
+
+/// `constraintCanvas`, one axis: the viewport start nearest `at` that keeps the content within reach.
+priv fn constrain(at: f64, span: f64, len: f64) -> f64 {
+    let lo = 0.0 - span * OVERSCROLL
+    let hi = len + span * OVERSCROLL
+    if span > hi - lo { (lo + hi) / 2.0 - span / 2.0 } else { std.num.clamp(at, lo, hi - span) }
+}
+
+/// Moves the content by a logical distance, within the scroll limits.
+pub fn Viewport.pan(mut v: Viewport, dx: f64, dy: f64) {
+    if !v.is_ready() { return }
+    let content = v.canvas.content()
+    v.x = constrain(v.x - dx, v.w / v.scale, content.w)
+    v.y = constrain(v.y - dy, v.h / v.scale, content.h)
+}
+
+pub fn Viewport.move_to(mut v: Viewport, p: ms_geom.Point) {
+    v.pan(v.x - p.x, v.y - p.y)
+}
+
+/// Rescales about view point `(px, py)`.
+priv fn Viewport.rescale(mut v: Viewport, scale: f64, px: f64, py: f64) {
+    if !v.is_ready() { return }
+    let to = std.num.clamp(scale, v.scale_of(ZOOM_LEVELS[0]), v.scale_of(ZOOM_LEVELS[ZOOM_LEVELS.len() - 1]))
+    let at = v.to_logical(px, py)
+    v.scale = to
+    v.move_to(ms_geom.Point { x: at.x - px / to, y: at.y - py / to })
+}
+
+pub fn Viewport.set_percent(mut v: Viewport, percent: u64, px: f64, py: f64) {
+    v.zoom = .Percentage
+    v.rescale(v.scale_of(percent), px, py)
+}
+
+pub fn Viewport.zoom_by(mut v: Viewport, factor: f64, px: f64, py: f64) {
+    v.zoom = .Percentage
+    v.rescale(v.scale * factor, px, py)
+}
+
+/// Steps through `ZOOM_LEVELS`.
+pub fn Viewport.zoom_step(mut v: Viewport, up: bool, px: f64, py: f64) {
+    let now = v.percent()
+    let ix: u64 = for i in 0..ZOOM_LEVELS.len() {
+        if ZOOM_LEVELS[i] >= now { break i }
+    } else { ZOOM_LEVELS.len() - 1 }
+    let to = if up { std.num.min(ix + 1, ZOOM_LEVELS.len() - 1) } else if ix > 0 { ix - 1 } else { 0 }
+    v.set_percent(ZOOM_LEVELS[to], px, py)
+}
+
+/// Applies a fitting zoom type to the current view size.
+pub fn Viewport.zoom_fit(mut v: Viewport, zoom: ZoomType) {
+    v.zoom = zoom
+    let pw = v.canvas.page_w + 2.0 * PAGE_GAP_ODD
+    let ph = v.canvas.page_h + 2.0 * PAGE_GAP_ODD
+    let scale = match zoom {
+        .Percentage => return
+        .PageWidth => v.w / pw
+        .WholePage => std.num.min(v.w / pw, v.h / ph)
+        .TwoPages => if v.canvas.vertical {
+            std.num.min(v.h / (ph * 2.0 + 5.0), v.w / pw)
+        } else {
+            std.num.min(v.h / ph, v.w / (pw * 2.0 + 50.0))
+        }
+    }
+    v.rescale(scale, 0.0, 0.0)
+}
+
+/// `initZoom` + `initCanvasPos`: centers a small score, otherwise shows its top-left corner.
+pub fn Viewport.reset(mut v: Viewport, percent: u64) {
+    v.scale = v.scale_of(percent)
+    if !v.is_ready() { return }
+    let content = v.canvas.content()
+    let vw = v.w / v.scale
+    let vh = v.h / v.scale
+    let x = if content.w < vw - 2.0 * PAGE_GAP_ODD { 0.5 * (vw - content.w) } else { PAGE_GAP_ODD }
+    let y = if content.h < vh - 2.0 * PAGE_GAP_ODD { 0.5 * (vh - content.h) } else { PAGE_GAP_ODD }
+    v.move_to(ms_geom.Point { x: 0.0 - x, y: 0.0 - y })
+}
+
+/// Follows a window resize; the first one places the score.
+pub fn Viewport.resize(mut v: Viewport, w: f64, h: f64, percent: u64) {
+    if v.w == w && v.h == h { return }
+    v.w = w
+    v.h = h
+    if v.scale == 0.0 {
+        v.reset(percent)
+    } else {
+        let zoom = v.zoom
+        v.zoom_fit(zoom)
+        v.pan(0.0, 0.0)
+    }
+}
+
+/// A wheel or trackpad scroll in view points (`+dy` scrolls down).
+pub fn Viewport.wheel(mut v: Viewport, dx: f64, dy: f64, precise: bool, mods: ui.Mods, px: f64, py: f64) {
+    if !v.is_ready() { return }
+    let cx = 0.0 - dx
+    let cy = 0.0 - dy
+    let dist = (cx * cx + cy * cy).sqrt() * (if cy > dx { 1.0 } else { -1.0 })
+    if mods.cmd {
+        let steps = if precise { dist / PIXELS_PER_STEP } else { dist / 10.0 }
+        v.zoom_by((steps / MOUSE_ZOOM_PRECISION * 0.6931471805599453).exp(), px, py)
+    } else if mods.shift {
+        v.pan(dist / v.scale, 0.0)
+    } else {
+        v.pan(cx / v.scale, cy / v.scale)
+    }
+}
+
+/// `moveScreen`: `forward` shows what follows, wrapping from the foot of the page to its head.
+pub fn Viewport.screen(mut v: Viewport, forward: bool, line: bool) {
+    if !v.is_ready() { return }
+    let dir = if forward { -1.0 } else { 1.0 }
+    let dx = v.w * dir * SCROLL_STEP / v.scale
+    if line {
+        v.pan(dx, 0.0)
+        return
+    }
+    let below = v.canvas.content().h - v.h / v.scale
+    if !forward && v.y <= 0.0 {
+        if v.x > 0.0 - SCREEN_PADDING { v.pan(dx, v.y - SCREEN_PADDING - below) }
+    } else if forward && v.y >= below {
+        if v.x < v.canvas.content().w + SCREEN_PADDING + dx { v.pan(dx, v.y + SCREEN_PADDING) }
+    } else {
+        v.pan(0.0, v.h * dir * SCROLL_STEP / v.scale)
+    }
+}
+
+/// `movePage`.
+pub fn Viewport.page(mut v: Viewport, forward: bool) {
+    let dir = if forward { -1.0 } else { 1.0 }
+    if v.canvas.vertical {
+        v.pan(0.0, std.num.min((v.canvas.page_h + SCREEN_PADDING) * dir, v.y + SCREEN_PADDING))
+    } else {
+        v.pan(std.num.min((v.canvas.page_w + SCREEN_PADDING) * dir, v.x + SCREEN_PADDING), 0.0)
+    }
+}
+
+pub fn Viewport.score_start(mut v: Viewport) {
+    v.move_to(ms_geom.Point { x: 0.0 - SCREEN_PADDING, y: 0.0 - SCREEN_PADDING })
+}
+
+/// Brings the last measure (`end`, with `below` of room under it) into view.
+pub fn Viewport.score_end(mut v: Viewport, end: ms_geom.Rect, below: f64) {
+    if !v.is_ready() { return }
+    v.move_to(ms_geom.Point {
+        x: std.num.max(0.0 - SCREEN_PADDING, end.x + end.w + SCREEN_PADDING - v.w / v.scale)
+        y: std.num.max(0.0 - SCREEN_PADDING, end.y + end.h + below - v.h / v.scale)
+    })
+}
+
+/// `adjustCanvasPosition`: scrolls the least that shows `r`, aligned to its page. True when it moved.
+pub fn Viewport.reveal(mut v: Viewport, r: ms_geom.Rect, spatium: f64) -> bool {
+    if !v.is_ready() { return false }
+    let view = v.visible()
+    if view.w * view.h < r.w * r.h { return false }
+    let right = r.x + r.w
+    let bottom = r.y + r.h
+    let view_right = view.x + view.w
+    let view_bottom = view.y + view.h
+    if r.x >= view.x && right <= view_right && r.y >= view.y && bottom <= view_bottom { return false }
+    let border = spatium * 3.0
+    let x = view.x
+    let y = view.y
+    if r.x < view.x {
+        x = r.x - border
+    } else if r.x > view_right {
+        x = right - view.w + border
+    } else if view.w >= r.w && right > view_right {
+        x = r.x - border
+    }
+    if r.y < view.y && bottom < view_bottom {
+        y = r.y - border
+    } else if r.y > view_bottom {
+        y = bottom - view.h + border
+    } else if view.h >= r.h && bottom > view_bottom {
+        y = r.y - border
+    }
+    if v.canvas.page_under(ms_geom.Point { x: r.x, y: r.y }) is .Some(i) {
+        let page = v.canvas.page_rect(i)
+        x = align_to_page(x, view.w, page.x, page.w)
+        y = align_to_page(y, view.h, page.y, page.h)
+    }
+    let was = (v.x, v.y)
+    v.move_to(ms_geom.Point { x, y })
+    v.x != was.0 || v.y != was.1
+}
+
+/// `alignToCurrentPageBorder`, one axis.
+priv fn align_to_page(at: f64, view: f64, page: f64, len: f64) -> f64 {
+    if at < page || view >= len {
+        page
+    } else if view + at > len + page {
+        len + page - view
+    } else {
+        at
+    }
+}
