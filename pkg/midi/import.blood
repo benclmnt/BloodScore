@@ -1,0 +1,156 @@
+namespace ms_midi
+
+// Intermediate performance data, before notation, voices and ties. Source
+// track indexes retain access to the original meta events without copying.
+@derive(Copy)
+pub struct Attack {
+    on: i64
+    off: i64
+    pitch: u8
+    velocity: u8
+}
+
+@derive(Copy)
+pub struct Volume { tick: i64, value: u8 }
+
+pub struct Performance {
+    source: u64
+    channel: u8
+    drums: bool
+    program: u8 = 0
+    volumes: Vec<Volume> = []
+    notes: Vec<Attack> = []
+}
+
+// importmidi_fraction.cpp: round onset and length independently. SMPTE
+// ticks are kept as-is; beat detection supplies the tempo for those files.
+priv fn rescale(tick: i64, division: i64, ppq: i64) -> i64 fails { Error } {
+    if tick < 0 || division <= 0 || ppq <= 0 { fail .InvalidTime }
+    let whole = tick / division
+    let part = (tick % division * ppq + division / 2) / division
+    if whole > (std.i64.MAX - part) / ppq { fail .InvalidTime }
+    whole * ppq + part
+}
+
+// One-based pending indexes; FIFOs match the first unconsumed note-off
+// (MidiTrack::mergeNoteOnOff) without scanning ahead on each note-on.
+@derive(Copy)
+priv struct Pending { head: u64 = 0, tail: u64 = 0 }
+
+priv struct Collector {
+    track: Performance
+    queues: Vec<Pending> = []
+    next: Vec<u64> = []
+}
+
+priv fn Collector.add(mut c: Collector, e: Event, division: i64, ppq: i64) fails { Error } {
+    if e.a >= 128 || e.b >= 128 { fail .InvalidEvent }
+    let p = e.a.to_u64()
+    if e.note_on() {
+        if c.queues.is_empty() { c.queues = Vec.filled(128, Pending {}) }
+        let id = c.track.notes.len() + 1
+        let prev = c.queues[p].tail
+        if prev == 0 { c.queues[p].head = id } else { c.next[prev - 1] = id }
+        c.queues[p].tail = id
+        c.next.push(0)
+        // Off holds the raw duration until the final rescaling pass. A
+        // missing or simultaneous release gets one input tick.
+        c.track.notes.push(Attack { on: e.tick, off: 1, pitch: e.a, velocity: e.b })
+    } else if e.note_off() {
+        if c.queues.is_empty() || c.queues[p].head == 0 { return }
+        let idx = c.queues[p].head - 1
+        let next = c.next[idx]
+        c.queues[p].head = next
+        if next == 0 { c.queues[p].tail = 0 }
+        let start = c.track.notes[idx].on
+        if e.tick > start { c.track.notes[idx].off = e.tick - start }
+    } else if e.kind() == 0xc0 {
+        c.track.program = e.a
+    } else if e.kind() == 0xb0 && e.a == 7 {
+        c.track.volumes.push(Volume { tick: rescale(e.tick, division, ppq)?, value: e.b })
+    }
+}
+
+/// Split by (track, channel), pair notes, and convert to the target PPQ.
+/// Tracks containing metadata only stay in `file`, not the instrument list.
+pub fn performances(file: File, target_ppq: u16) -> Vec<Performance> fails { Error } {
+    let ppq = target_ppq.to_i64()
+    let division = if file.is_smpte() { ppq } else { file.resolution() }
+    let result: Vec<Performance> = []
+    for source in 0..file.tracks.len() {
+        let channels: Vec<Collector> = []
+        let indexes: Vec<u64> = Vec.filled(16, 0)
+        let drum_modes: u64 = 0
+        for e in file.tracks[source].events {
+            if e.tick < 0 { fail .InvalidTime }
+            if e.status == 0xf0 {
+                // Yamaha XG part mode: 0 = normal, 1..5 = drum sets.
+                let data = file.tracks[source].payload(e)
+                if (data.len() == 7 || (data.len() == 8 && data[7] == 0xf7))
+                    && data[0] == 0x43 && (data[1] & 0xf0) == 0x10 && data[2] == 0x4c
+                    && data[3] == 8 && data[4] < 16 && data[5] == 7 && data[6] != 0 {
+                    drum_modes |= 1 << data[4].to_u64()
+                }
+            }
+            if e.kind() == 0xf0 { continue }
+            let channel = e.channel()
+            let i = channel.to_u64()
+            if indexes[i] == 0 {
+                channels.push(Collector { track: Performance { source, channel, drums: channel == 9 } })
+                indexes[i] = channels.len()
+            }
+            channels[indexes[i] - 1].add(e, division, ppq)?
+        }
+        channels.sort_by { a, b => a.track.channel.cmp(b.track.channel) }
+        for c in move channels {
+            let track = c.track
+            if track.notes.is_empty() { continue }
+            if (drum_modes & (1 << track.channel.to_u64())) != 0 { track.drums = true }
+            for n in mut track.notes {
+                let start = rescale(n.on, division, ppq)?
+                let duration = rescale(n.off, division, ppq)?
+                if duration > std.i64.MAX - start { fail .InvalidTime }
+                n.on = start
+                n.off = start + duration
+            }
+            result.push(move track)
+        }
+    }
+    result
+}
+
+test "MidiTrack split by channel, FIFO restrikes, percussion and unmatched releases" {
+    let t = Track {}
+    t.message(0, 0x99, 61, 100)
+    t.message(0, 0xc2, 33, 0)
+    t.message(0, 0x82, 61, 1)
+    t.message(1, 0x92, 61, 80)
+    t.message(2, 0x92, 61, 70)
+    t.message(3, 0xb2, 7, 99)
+    t.message(4, 0x92, 61, 0)
+    t.message(5, 0x82, 61, 32)
+    t.message(5, 0x92, 62, 90)
+    t.message(5, 0x82, 62, 64)
+    let tracks = performances(File { format: 0, division: 96, tracks: [move t] }, 480)?
+    assert tracks.len() == 2
+    assert tracks[0].channel == 2 && tracks[0].program == 33 && !tracks[0].drums
+    assert tracks[0].volumes[0].tick == 15 && tracks[0].volumes[0].value == 99
+    assert tracks[0].notes.len() == 3
+    assert tracks[0].notes[0].on == 5 && tracks[0].notes[0].off == 20
+    assert tracks[0].notes[1].off == 25 && tracks[0].notes[1].velocity == 70
+    assert tracks[0].notes[2].off == 30
+    assert tracks[1].drums && tracks[1].notes[0].off == 5
+}
+
+test "createMTrackList rounds duration separately, preserves SMPTE and XG part mode" {
+    let t = Track {}
+    t.sysex(0, [0x43,0x10,0x4c,8,3,7,2])
+    t.message(1, 0x93, 40, 97)
+    t.message(2, 0x93, 40, 0)
+    let file = File { division: 960, tracks: [move t] }
+    let p = performances(file, 480)?
+    assert p[0].drums && p[0].notes[0].on == 1 && p[0].notes[0].off == 2
+    file.division = 0xe728
+    let raw = performances(file, 960)?
+    assert raw[0].notes[0].off == 2
+}
