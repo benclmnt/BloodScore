@@ -40,7 +40,7 @@ pub fn FontMetrics.measure(fm: FontMetrics, text: str) -> TextMeasure {
 }
 
 @derive(Copy)
-pub struct PositionedGlyph { pub id: u16, pub x: f64, pub start: u64, pub end: u64 }
+pub struct PositionedGlyph { pub id: u16, priv adjust: i32 = 0, pub x: f64, pub start: u64, pub end: u64 }
 
 pub fn FontMetrics.shape(fm: FontMetrics, text: str, mut run: Vec<PositionedGlyph>) -> TextMeasure {
     run.clear()
@@ -59,7 +59,7 @@ pub fn FontMetrics.in_font(fm: FontMetrics, code: u32) -> bool {
 }
 
 @derive(Copy)
-priv struct FaceIndex { chars: u64, glyphs: u64, pairs: u64, prefixes: u64 }
+priv struct FaceIndex { chars: u64, glyphs: u64, pairs: u64, prefixes: u64, context: u64 = 0 }
 
 priv const GLYPH_BYTES: u64 = 24
 
@@ -113,12 +113,16 @@ priv fn next_glyph(data: str, face: FaceIndex, text: str, pos: u64) -> (u64, u64
     (cmap(data, face, first.c), after)
 }
 
+// HarfBuzz scales OpenType adjustments with floor(v + .5), including
+// negative ties (Campania's -150 pair at 200 pixels/em is -937/64).
+priv fn adjustment(units: f64, scale: f64) -> f64 { (units * scale * 64.0 + 0.5).floor() / 64.0 }
+
 priv fn kern(data: str, face: FaceIndex, row: u64, right: u64, scale: f64) -> f64 {
     if row == 0 { return 0.0 }
     let start = face.glyphs * GLYPH_BYTES + row
     let at = record_at(data, start + 2, unpack(data, start, 2), 6, 3, right)
     if at == data.len() { return 0.0 }
-    (signed_metric(data, at + 3) * scale * 64.0).round() / 64.0
+    adjustment(signed_metric(data, at + 3), scale)
 }
 
 priv fn glyph_box(data: str, at: u64, scale: f64) -> ms_geom.Rect {
@@ -140,6 +144,9 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         return TextMeasure { bbox: glyph_box(data, at, 1.0) }
     }
     if text.is_empty() { return TextMeasure {} }
+    // Only faces with contextual substitutions need a mutable glyph buffer.
+    // Reuse the caller's run: before measurement each id is a metric row.
+    if face.context != 0 { substitute(data, face, text, mut run) }
     let pos: u64 = 0
     let row: u64 = 0
     let advance: f64 = 0.0
@@ -151,17 +158,36 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
     let y1: f64 = 0.0
     let x2: f64 = 0.0
     let y2: f64 = 0.0
-    while pos < text.len() {
-        let start = pos
-        let (at, end) = next_glyph(data, face, text, pos)
-        pos = end
-        if at == data.len() {
+    let limit = if face.context == 0 { text.len() } else { run.len() }
+    let used: u64 = 0
+    while pos < limit {
+        let (at, start, end) = if face.context == 0 {
+            let start = pos
+            let (at, end) = next_glyph(data, face, text, pos)
+            pos = end
+            (at, start, end)
+        } else {
+            let g = run[pos]
+            pos += 1
+            (g.id.to_u64() * GLYPH_BYTES, g.start, g.end)
+        }
+        if at >= data.len() {
             row = 0
             continue
         }
         let gid = unpack(data, at + 3, 3)
         advance += kern(data, face, row, gid, fm.scale)
-        if emit { run.push(PositionedGlyph { id: gid.to_u16(), x: advance, start, end }) }
+        let origin = advance
+        let adjust: f64 = 0.0
+        if face.context != 0 {
+            origin += adjustment(run[pos - 1].x, fm.scale)
+            adjust = adjustment(run[pos - 1].adjust.to_f64(), fm.scale)
+        }
+        if emit {
+            let g = PositionedGlyph { id: gid.to_u16(), x: origin, start, end }
+            if face.context == 0 { run.push(g) } else { run[used] = g }
+            used += 1
+        }
         row = unpack(data, at + 21, 3)
         let width = fixed(signed_metric(data, at + 6) * fm.scale)
         let box = glyph_box(data, at, fm.scale)
@@ -171,15 +197,16 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         }
         right = width - box.x - box.w
         if width != 0.0 {
-            let x = advance + box.x
+            let x = origin + box.x
             x1 = if ink { std.num.min(x1, x) } else { x }
             y1 = if ink { std.num.min(y1, box.y) } else { box.y }
             x2 = std.num.max(x2, x.ceil() + box.w)
             y2 = std.num.max(y2, box.y.ceil() + box.h)
             ink = true
         }
-        advance += width
+        advance += width + adjust
     }
+    if emit && face.context != 0 { run.truncate(used) }
     TextMeasure {
         advance, bbox: ms_geom.Rect.new(left, -fm.ascent, advance - left - right, fm.height()),
         tight: ms_geom.Rect.new(x1, y1, x2 - x1, y2 - y1)

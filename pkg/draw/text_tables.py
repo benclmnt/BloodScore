@@ -8,7 +8,7 @@ from fontTools.ttLib import TTFont
 from PySide6.QtGui import QRawFont
 
 
-def subtables(font, table, feature):
+def lookups(font, table, features):
     if table not in font:
         return
     top = font[table].table
@@ -21,10 +21,15 @@ def subtables(font, table, feature):
             continue
         for i in lang.FeatureIndex:
             item = top.FeatureList.FeatureRecord[i]
-            if item.FeatureTag == feature:
+            if item.FeatureTag in features:
                 indices.update(item.Feature.LookupListIndex)
     for i in sorted(indices):
-        for sub in top.LookupList.Lookup[i].SubTable:
+        yield top.LookupList.Lookup[i]
+
+
+def subtables(font, table, feature):
+    for lookup in lookups(font, table, {feature}):
+        for sub in lookup.SubTable:
             yield getattr(sub, 'ExtSubTable', sub)
 
 
@@ -61,6 +66,90 @@ def ligatures(font, cmap):
                 if len(seq) >= 2 and all(name in codes for name in seq):
                     key = tuple(codes[name] for name in seq)
                     result.setdefault(key, lig.LigGlyph)
+    return result
+
+
+def chain_rules(sub):
+    """GSUB 6. Backtrack arrays start at the glyph immediately to the left."""
+    if sub.Format == 3:
+        groups = [[c.glyphs for c in seq] for seq in
+                  (sub.BacktrackCoverage, sub.InputCoverage, sub.LookAheadCoverage)]
+        yield *groups, sub.SubstLookupRecord
+    else:
+        assert sub.Format == 1
+        for first, group in zip(sub.Coverage.glyphs, sub.ChainSubRuleSet):
+            for rule in group.ChainSubRule:
+                yield ([[g] for g in rule.Backtrack], [[first]] + [[g] for g in rule.Input],
+                       [[g] for g in rule.LookAhead], rule.SubstLookupRecord)
+
+
+def contextual(font, idx, pack):
+    """Compile the chained liga/calt lookups used for Roman numerals.
+
+    Keep the original lookup order and subtable priority, including ignore
+    rules. Specialize each nested lookup on the first glyph at build time.
+    """
+    all_lookups = font['GSUB'].table.LookupList.Lookup
+    result = ''
+    def serialize(rules):
+        table, data = '', ''
+        for first, row in sorted(rules.items()):
+            table += pack(first, 2) + pack(len(data), 3) + pack(len(row), 1)
+            data += ''.join(row)
+        return pack(len(table) + len(data) + 5, 3) + pack(len(rules), 2) + table + data
+
+    def add(first, back, inputs, ahead, count, payload):
+        groups = back + inputs[1:] + ahead
+        header = ''.join(pack(n, 1) for n in (len(back), len(groups), len(inputs), count))
+        coverage = ''.join(pack(len(g), 2) + ''.join(pack(i, 2) for i in sorted(idx[x] for x in g)) for g in groups)
+        body = header + coverage + payload
+        rules[idx[first]].append(pack(len(body) + 2, 2) + body)
+
+    for lookup in lookups(font, 'GSUB', {'liga', 'calt'}):
+        assert lookup.LookupType == 6 and lookup.LookupFlag == 0
+        rules = defaultdict(list)
+        for sub in lookup.SubTable:
+            for back, inputs, ahead, records in chain_rules(sub):
+                assert len(records) <= 1
+                for first in inputs[0]:
+                    replacement = [first]
+                    if records:
+                        record, = records
+                        assert record.SequenceIndex == 0
+                        child = all_lookups[record.LookupListIndex]
+                        nested, = child.SubTable
+                        if child.LookupType == 4:
+                            lig, = nested.ligatures[first]
+                            assert [[g] for g in lig.Component] == inputs[1:]
+                            replacement = [lig.LigGlyph]
+                        else:
+                            assert child.LookupType in (1, 2) and len(inputs) == 1
+                            mapped = nested.mapping.get(first, first)
+                            replacement = [mapped] if isinstance(mapped, str) else mapped
+                    add(first, back, inputs, ahead, len(replacement), ''.join(pack(idx[x], 2) for x in replacement))
+        result += serialize(rules)
+    # GPOS 1/8: accidentals have extra spacing, and stacked two-digit
+    # figures reposition their lower glyphs. Pairs already use kern_pairs.
+    for lookup in lookups(font, 'GPOS', {'kern'}):
+        if lookup.LookupType == 2:
+            continue
+        rules = defaultdict(list)
+        for sub in lookup.SubTable:
+            if lookup.LookupType == 1:
+                back, inputs, ahead, nested = [], [sub.Coverage.glyphs], [], sub
+            else:
+                assert lookup.LookupType == 8 and sub.Format == 3
+                back, inputs, ahead = [[c.glyphs for c in seq] for seq in
+                                       (sub.BacktrackCoverage, sub.InputCoverage, sub.LookAheadCoverage)]
+                record, = sub.PosLookupRecord
+                assert record.SequenceIndex == 0
+                nested, = font['GPOS'].table.LookupList.Lookup[record.LookupListIndex].SubTable
+            assert nested.Format == 1 and len(inputs) == 1 and not nested.ValueFormat & ~5
+            for first in inputs[0]:
+                if first in nested.Coverage.glyphs:
+                    payload = ''.join(pack(getattr(nested.Value, k, 0) + 2048, 2) for k in ('XPlacement', 'XAdvance'))
+                    add(first, back, inputs, ahead, 0, payload)
+        result += serialize(rules)
     return result
 
 
@@ -123,8 +212,12 @@ def generate(module, fonts, pack, signed):
             heights = (raw.ascent(), raw.descent(), raw.leading())
         metrics = (*heights, raw.xHeight(), raw.capHeight())
         args = ', '.join(str(float(x)) for x in metrics)
-        faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups)))
         blob = ''.join(data) + pairs + ''.join(prefixes) + ''.join(tails)
+        context = ''
+        if name == 'Campania':
+            context = f', context: {len(blob)}'
+            blob += contextual(font, idx, pack)
+        faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
     lines += ['', 'priv fn face_index(font: Font) -> u8 {', '    match std.text.ascii_lower_str(font.family) {']
@@ -140,9 +233,9 @@ def generate(module, fonts, pack, signed):
         ('priv fn font_metrics(index: u8, pixels: f64) -> FontMetrics', 'index',
          'scaled_metrics(index, pixels, {units}.0, {args})'),
         ('priv fn measure_text(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>) -> TextMeasure', 'fm.index',
-         'measure_face(fm, text, code, emit, mut run, FACE_{i}, FaceIndex {{ chars: {chars}, glyphs: {glyphs}, pairs: {pairs}, prefixes: {prefixes} }})')]:
+         'measure_face(fm, text, code, emit, mut run, FACE_{i}, FaceIndex {{ chars: {chars}, glyphs: {glyphs}, pairs: {pairs}, prefixes: {prefixes}{context} }})')]:
         lines += [decl + ' {', f'    match {switch} {{']
-        for i, (path, units, args, chars, glyphs, pairs, prefixes) in enumerate(faces):
+        for i, (path, units, args, chars, glyphs, pairs, prefixes, context) in enumerate(faces):
             key = i if i != len(faces) - 1 else '_'
             lines.append(f'        {key} => ' + fmt.format(**locals()) + ',')
         lines += ['    }', '}', '']
