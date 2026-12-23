@@ -37,10 +37,17 @@ priv fn TupletSpan.boundary(t: TupletSpan, slot: i64) -> i64 {
     t.start + (slot * t.length + n / 2) / n
 }
 
+priv fn subdivision(t: TupletSpan, index: i64) -> i64 { t.boundary(index * t.units()) }
+
 priv struct Notation {
     notes: Vec<Written> = []
     tuplets: Vec<TupletSpan> = []
+    parallel: bool = false
     end: i64 = 0
+}
+
+priv fn normal_notes(number: i64) -> i32 {
+    match number { 3 => 2, 4 => 3, 5 => 4, _ => 8 }
 }
 
 priv const GRID: Quantization = Quantization { basic: 120, minimum: 15 }
@@ -84,7 +91,7 @@ priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i
     let range = groups[0..count]
     for fit in tuplet_candidates(range, notes, start, length, compound, GRID) {
         if !drums && fit.chords.len() != count { continue }
-        let normal: i32 = match fit.number { 3 => 2, 4 => 3, 5 => 4, _ => 8 }
+        let normal = normal_notes(fit.number)
         if length % normal.to_i64() != 0 { continue }
         let t = TupletSpan { start, length, number: fit.number, normal }
         if !fits_span(t, range, notes, drums) { continue }
@@ -119,13 +126,20 @@ priv fn grouped_notes(mut notes: Vec<Attack>) -> Vec<Group> fails { Error } {
 }
 
 priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, options: ImportOptions) -> Notation {
-    let result = quantized(notes, groups, sigs, .None, options.simplify)
+    let limit = std.num.min(options.max_voices, ms_score.VOICES)
+    let result = quantized(notes, groups, sigs, .None, options.simplify, limit)
     result.notes.sort_by { a, b =>
         if a.attack.on == b.attack.on { b.attack.pitch.cmp(a.attack.pitch) } else { a.attack.on.cmp(b.attack.on) }
     }
+    if result.parallel {
+        assign_parallel(mut result, sigs, limit)
+        sort_voices(mut result.notes, mut result.tuplets)
+        if options.simplify { simplify_pitched(mut result, sigs) }
+        return result
+    }
     if options.simplify { simplify_pitched(mut result, sigs) }
-    if options.max_voices > 1 {
-        separate(mut result.notes, mut result.tuplets, std.num.min(options.max_voices, ms_score.VOICES))
+    if limit > 1 {
+        separate(mut result.notes, mut result.tuplets, limit)
         if options.simplify && !result.notes.is_empty() && result.notes[result.notes.len() - 1].voice > 0 {
             simplify_pitched(mut result, sigs)
         }
@@ -133,13 +147,17 @@ priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, option
     result
 }
 
-priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_voice: Option<u64>, simplify: bool) -> Notation {
+priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_voice: Option<u64>, simplify: bool, voices: u64) -> Notation {
     let drums = drum_voice.is_some() && simplify
     let result = Notation { notes: Vec.with_capacity(groups.len()) }
     let i: u64 = 0
     while i < groups.len() {
         let g = groups[i]
         let sig = sigs.sig(g.on.to_i32())
+        if voices > 1 && g.end - g.first > 1 && g.shortest != g.longest {
+            let used = parallel_division(mut result, groups[i..groups.len()], notes, sigs, voices)
+            if used > 0 { i += used; continue }
+        }
         if isolated_tuplet(groups[i..groups.len()], notes, sig, result, drums) is .Some(t)
             && sigs.sig((t.start + t.length - 1).to_i32()).tick == sig.tick {
             t.voice = drum_voice ?? 0
@@ -215,16 +233,16 @@ priv fn neighbour_distance(pitch: i64, before: i64, after: i64) -> i64 {
     if distance <= 12 { distance } else { 1000 }
 }
 
-priv fn split_releases(mut notes: Vec<Written>, limit: u64) {
+priv fn split_releases(mut notes: Vec<Written>, limit: u64, first: u64, last: u64) {
     let occupied = Vec.filled(ms_score.VOICES, 0i64)
     let before: i64 = -1000
-    let i: u64 = 0
-    while i < notes.len() {
+    let i = first
+    while i < last {
         let on = notes[i].attack.on
         let shortest = notes[i].attack.off
         let longest = shortest
         let end = i + 1
-        while end < notes.len() && notes[end].attack.on == on {
+        while end < last && notes[end].attack.on == on {
             shortest = std.num.min(shortest, notes[end].attack.off)
             longest = std.num.max(longest, notes[end].attack.off)
             end += 1
@@ -232,7 +250,7 @@ priv fn split_releases(mut notes: Vec<Written>, limit: u64) {
         if shortest == longest {
             // findOptimalSplitPoint returns zero: move the whole chord
             // if a later attack interrupts it in the original voice.
-            if end < notes.len() && notes[end].attack.on < shortest {
+            if end < last && notes[end].attack.on < shortest {
                 for v in 1..limit {
                     if occupied[v] > on { continue }
                     for k in i..end { notes[k].voice = v }
@@ -250,7 +268,7 @@ priv fn split_releases(mut notes: Vec<Written>, limit: u64) {
         }
         let next = end
         let after: i64 = 0
-        while next < notes.len() && notes[next].attack.on == notes[end].attack.on {
+        while next < last && notes[next].attack.on == notes[end].attack.on {
             after += notes[next].attack.pitch.to_i64()
             next += 1
         }
@@ -297,8 +315,13 @@ priv fn separate_tuplets(mut notes: Vec<Written>, limit: u64) {
 }
 
 priv fn separate(mut notes: Vec<Written>, mut tuplets: Vec<TupletSpan>, limit: u64) {
-    if tuplets.is_empty() { split_releases(mut notes, limit) }
+    let end = notes.len()
+    if tuplets.is_empty() { split_releases(mut notes, limit, 0, end) }
     else { separate_tuplets(mut notes, limit) }
+    sort_voices(mut notes, mut tuplets)
+}
+
+priv fn sort_voices(mut notes: Vec<Written>, mut tuplets: Vec<TupletSpan>) {
     let sum = Vec.filled(ms_score.VOICES, 0i64)
     let count = Vec.filled(ms_score.VOICES, 0i64)
     let total: u64 = 0

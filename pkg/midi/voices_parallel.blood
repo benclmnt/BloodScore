@@ -1,0 +1,140 @@
+namespace ms_midi
+
+// MidiTuplet::splitFirstTupletChords/minimizeOffTimeError. A shared
+// downbeat is admissible if every division can take a distinct first
+// note. Beyond the downbeat a chord can belong to only one clock.
+priv fn parallel_division(mut plan: Notation, groups: [Group], notes: [Attack], sigs: ms_score.SigMap, limit: u64) -> u64 {
+    let first = groups[0]
+    let sig = sigs.sig(first.on.to_i32())
+    let meter = ms_score.Meter.new(sig.nominal)
+    if meter.compound { return 0 }
+    let length = meter.beat().to_i64()
+    let origin = sig.tick.to_i64()
+    let start = origin + quantize(first.on - origin, length)
+    let stop = start + length
+    if plan.end > start || (first.on - start).abs() > GRID.minimum || sigs.sig((stop - 1).to_i32()).tick != sig.tick { return 0 }
+    let count: u64 = 1
+    while count < groups.len() && count <= 9 * limit && groups[count].on < stop - GRID.minimum { count += 1 }
+    if count < 3 || count > 9 * limit { return 0 }
+    let range = groups[0..count]
+    let fits = tuplet_candidates(range, notes, start, length, false, GRID)
+    if fits.is_empty() { return 0 }
+    let used = Vec.filled(count, false)
+    let shared = Vec.filled(first.end - first.first, false)
+    let spans: Vec<TupletSpan> = []
+    let written: Vec<Written> = []
+    for fit in fits {
+        let n = fit.number
+        if fit.chords.len() != n.to_u64() || fit.chords[0] != 0 || length % normal_notes(n).to_i64() != 0 { continue }
+        let t = TupletSpan { start, length, number: n, normal: normal_notes(n), voice: spans.len() }
+        let valid = for k in 1..fit.chords.len() {
+            let index = fit.chords[k]
+            let g = range[index]
+            let tick = subdivision(t, k.to_i64())
+            let end = subdivision(t, k.to_i64() + 1)
+            if used[index] || (g.on - tick).abs() * 6 * n > length
+                || (g.on + g.longest - end).abs() * 4 * n > length
+                || (g.on + g.shortest - end).abs() * 4 * n > length { break false }
+        } else { true }
+        if !valid { continue }
+        let selected = first.end
+        let error = length + 1
+        for j in first.first..first.end {
+            if shared[j - first.first] { continue }
+            let delta = (notes[j].off - subdivision(t, 1)).abs()
+            if delta < error { selected = j; error = delta }
+        }
+        if selected == first.end || error * 4 * n > length { continue }
+        shared[selected - first.first] = true
+        spans.push(t)
+        for k in 0..fit.chords.len() {
+            let index = fit.chords[k]
+            used[index] = true
+            let g = range[index]
+            for j in g.first..g.end {
+                if k == 0 && j != selected { continue }
+                let attack = notes[j]
+                attack.on = subdivision(t, k.to_i64())
+                attack.off = subdivision(t, k.to_i64() + 1)
+                written.push(Written { attack, original_on: notes[j].on.to_i32(), voice: t.voice })
+            }
+        }
+    }
+    // tupletVoiceLimit reserves one voice for non-tuplet chords.
+    if spans.is_empty() || spans.len() >= limit { return 0 }
+    // Keep the remaining regular-grid notes outside the tuplet. Reject
+    // the whole proposal rather than drop notes or force a voice overlap.
+    let voice = spans.len()
+    for k in 0..count {
+        if k != 0 && used[k] { continue }
+        let g = range[k]
+        for j in g.first..g.end {
+            if k == 0 && shared[j - g.first] { continue }
+            let attack = notes[j]
+            let grid = quant_for_length(attack.off - g.on, GRID.basic, GRID.minimum)
+            let on = start + quantize(g.on - start, grid)
+            let off = start + quantize_release(on - start, attack.off - start, GRID.basic, GRID.minimum)
+            if (on - g.on).abs() > grid / 4 || off > stop || (off - attack.off).abs() > grid / 4 { return 0 }
+            attack.on = on
+            attack.off = off
+            written.push(Written { attack, original_on: notes[j].on.to_i32(), voice, release_step: grid })
+        }
+    }
+    for t in spans { plan.tuplets.push(t) }
+    for n in written { plan.notes.push(n) }
+    plan.parallel = true
+    plan.end = stop
+    count
+}
+
+// MidiTuplet::setNonTupletVoices chooses the closest mean tuplet pitch
+// for ordinary chords outside the occupied intervals of the same bar.
+priv fn assign_parallel(mut plan: Notation, sigs: ms_score.SigMap, limit: u64) {
+    let i: u64 = 0
+    let ti: u64 = 0
+    let sums = Vec.filled(ms_score.VOICES, 0i64)
+    let counts = Vec.filled(ms_score.VOICES, 0i64)
+    while i < plan.notes.len() {
+        let tick = plan.notes[i].attack.on
+        let sig = sigs.sig(tick.to_i32())
+        let length = sig.sig.ticks().to_i64()
+        let start = tick - (tick - sig.tick.to_i64()) % length
+        let stop = start + length
+        let end = i
+        for v in 0..ms_score.VOICES { sums[v] = 0; counts[v] = 0 }
+        let has_tuplet = false
+        while end < plan.notes.len() && plan.notes[end].attack.on < stop && sigs.sig(plan.notes[end].attack.on.to_i32()).tick == sig.tick {
+            let n = plan.notes[end]
+            if n.release_step == 0 {
+                has_tuplet = true
+                sums[n.voice] += n.attack.pitch.to_i64()
+                counts[n.voice] += 1
+            }
+            end += 1
+        }
+        if !has_tuplet {
+            split_releases(mut plan.notes, limit, i, end)
+            i = end
+            continue
+        }
+        while i < end {
+            let on = plan.notes[i].attack.on
+            while ti < plan.tuplets.len() && plan.tuplets[ti].start + plan.tuplets[ti].length <= on { ti += 1 }
+            let j = i
+            let sum: i64 = 0
+            while j < end && plan.notes[j].attack.on == on { sum += plan.notes[j].attack.pitch.to_i64(); j += 1 }
+            if ti >= plan.tuplets.len() || plan.tuplets[ti].start > on {
+                let pitch = (sum + (j - i).to_i64() / 2) / (j - i).to_i64()
+                let best: i64 = 128
+                let voice: u64 = 0
+                for v in 0..counts.len() {
+                    if counts[v] == 0 { continue }
+                    let dist = ((sums[v] + counts[v] / 2) / counts[v] - pitch).abs()
+                    if dist < best { best = dist; voice = v }
+                }
+                for k in i..j { plan.notes[k].voice = voice }
+            }
+            i = j
+        }
+    }
+}
