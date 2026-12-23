@@ -1,0 +1,175 @@
+namespace ms_draw
+
+// framework/draw/{fontmetrics,internal/qfontprovider}.cpp. Like Qt, measure
+// at the 1200 dpi engraving device, independently of the output resolution.
+@derive(Copy)
+pub struct FontMetrics {
+    priv index: u8, priv scale: f64,
+    pub ascent: f64, pub descent: f64, pub line_spacing: f64,
+    pub x_height: f64, pub cap_height: f64
+}
+
+pub struct TextMeasure {
+    pub advance: f64 = 0.0, pub bbox: ms_geom.Rect = ms_geom.Rect {},
+    pub tight: ms_geom.Rect = ms_geom.Rect {}
+}
+
+// Signed QFixed::fromReal truncates to 26.6, including for negative bearings.
+@inline
+priv fn fixed(value: f64) -> f64 { (value * 64.0).trunc() / 64.0 }
+
+priv fn scaled_metrics(index: u8, pixels: f64, units: f64, asc: f64, desc: f64, gap: f64, x: f64, cap: f64) -> FontMetrics {
+    let scale = pixels / units
+    let ascent = fixed(asc * scale)
+    let descent = fixed(desc * scale)
+    FontMetrics {
+        index, scale, ascent, descent, line_spacing: ascent + descent + fixed(gap * scale),
+        x_height: fixed(x * scale), cap_height: fixed(cap * scale).round()
+    }
+}
+
+pub fn Font.metrics(font: Font) -> FontMetrics {
+    let pixels = std.num.max(1.0, (font.point_size * 1200.0 / 72.0).round())
+    font_metrics(face_index(font), pixels)
+}
+
+pub fn FontMetrics.height(fm: FontMetrics) -> f64 { fm.ascent + fm.descent }
+
+pub fn FontMetrics.measure(fm: FontMetrics, text: str) -> TextMeasure {
+    measure_text(fm, text, std.u32.MAX)
+}
+
+pub fn FontMetrics.horizontal_advance(fm: FontMetrics, text: str) -> f64 { fm.measure(text).advance }
+pub fn FontMetrics.bounding_rect(fm: FontMetrics, text: str) -> ms_geom.Rect { fm.measure(text).bbox }
+pub fn FontMetrics.tight_bounding_rect(fm: FontMetrics, text: str) -> ms_geom.Rect { fm.measure(text).tight }
+
+// inFont is deliberately *not* a fallback query: TextFragment resolves missing
+// symbols by switching family. Even a mapped code must have a drawable outline.
+pub fn FontMetrics.in_font(fm: FontMetrics, code: u32) -> bool {
+    code <= 0x10ffff && !measure_text(fm, "", code).bbox.is_empty()
+}
+
+@derive(Copy)
+priv struct FaceIndex { chars: u64, glyphs: u64, pairs: u64, prefixes: u64 }
+
+priv const GLYPH_BYTES: u64 = 24
+
+// Binary search constant records by a one- or two-code key. Return byte offset.
+priv fn record_at(data: str, start: u64, count: u64, stride: u64, key_len: u64, key: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = start + stride * mid
+        let value = unpack(data, at, key_len)
+        if value == key { return at }
+        if value < key { lo = mid + 1 } else { hi = mid }
+    }
+    data.len()
+}
+
+priv fn signed_metric(data: str, at: u64) -> f64 { unpack(data, at, 3).to_f64() - 131072.0 }
+
+priv fn cmap(data: str, face: FaceIndex, code: u32) -> u64 {
+    record_at(data, 0, face.chars, GLYPH_BYTES, 3, code.to_u64())
+}
+
+// Lookup standard GSUB ligatures by prefix. Each continuation list is longest
+// first. Offsets in the returned pair address the next glyph and next UTF-8 byte.
+priv fn next_glyph(data: str, face: FaceIndex, text: str, pos: u64) -> (u64, u64) {
+    let first = std.text.decode_char(text, pos)
+    let after = pos + first.len
+    if face.prefixes > 0 && after < text.len() {
+        let second = std.text.decode_char(text, after)
+        let key = (first.c.to_u64() << 18) | second.c.to_u64()
+        let start = face.glyphs * GLYPH_BYTES + face.pairs
+        let p = record_at(data, start, face.prefixes, 12, 6, key)
+        if p < data.len() {
+            let tail = start + face.prefixes * 12 + unpack(data, p + 6, 4)
+            for _ in 0..unpack(data, p + 10, 2) {
+                let n = unpack(data, tail + 3, 1)
+                let i: u64 = 0
+                let end = after + second.len
+                while i < n && end < text.len() {
+                    let c = std.text.decode_char(text, end)
+                    if c.c.to_u64() != unpack(data, tail + 4 + i * 3, 3) { break }
+                    end += c.len
+                    i += 1
+                }
+                if i == n { return (unpack(data, tail, 3) * GLYPH_BYTES, end) }
+                tail += 4 + n * 3
+            }
+        }
+    }
+    (cmap(data, face, first.c), after)
+}
+
+priv fn kern(data: str, face: FaceIndex, row: u64, right: u64, scale: f64) -> f64 {
+    if row == 0 { return 0.0 }
+    let start = face.glyphs * GLYPH_BYTES + row
+    let at = record_at(data, start + 2, unpack(data, start, 2), 6, 3, right)
+    if at == data.len() { return 0.0 }
+    (signed_metric(data, at + 3) * scale * 64.0).round() / 64.0
+}
+
+priv fn glyph_box(data: str, at: u64, scale: f64) -> ms_geom.Rect {
+    let h = fixed(signed_metric(data, at + 18) * scale)
+    ms_geom.Rect {
+        x: fixed(signed_metric(data, at + 9) * scale),
+        y: -fixed(signed_metric(data, at + 12) * scale) - h,
+        w: fixed(signed_metric(data, at + 15) * scale), h
+    }
+}
+
+// The regular box uses the first and last bearings plus the typographic
+// ascent/descent. The tight box spans actual ink; Qt rounds glyph origins up
+// for the far edges, and includes the baseline in the bottom of the box.
+priv fn measure_face(fm: FontMetrics, text: str, code: u32, data: str, face: FaceIndex) -> TextMeasure {
+    if code != std.u32.MAX {
+        let at = cmap(data, face, code)
+        if at == data.len() { return TextMeasure {} }
+        return TextMeasure { bbox: glyph_box(data, at, 1.0) }
+    }
+    if text.is_empty() { return TextMeasure {} }
+    let pos: u64 = 0
+    let row: u64 = 0
+    let advance: f64 = 0.0
+    let left: f64 = 0.0
+    let right: f64 = 0.0
+    let have_left = false
+    let ink = false
+    let x1: f64 = 0.0
+    let y1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y2: f64 = 0.0
+    while pos < text.len() {
+        let (at, end) = next_glyph(data, face, text, pos)
+        pos = end
+        if at == data.len() {
+            row = 0
+            continue
+        }
+        advance += kern(data, face, row, unpack(data, at + 3, 3), fm.scale)
+        row = unpack(data, at + 21, 3)
+        let width = fixed(signed_metric(data, at + 6) * fm.scale)
+        let box = glyph_box(data, at, fm.scale)
+        if !have_left && box.w > 0.0 {
+            left = box.x
+            have_left = true
+        }
+        right = width - box.x - box.w
+        if width != 0.0 {
+            let x = advance + box.x
+            x1 = if ink { std.num.min(x1, x) } else { x }
+            y1 = if ink { std.num.min(y1, box.y) } else { box.y }
+            x2 = std.num.max(x2, x.ceil() + box.w)
+            y2 = std.num.max(y2, box.y.ceil() + box.h)
+            ink = true
+        }
+        advance += width
+    }
+    TextMeasure {
+        advance, bbox: ms_geom.Rect.new(left, -fm.ascent, advance - left - right, fm.height()),
+        tight: ms_geom.Rect.new(x1, y1, x2 - x1, y2 - y1)
+    }
+}

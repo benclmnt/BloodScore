@@ -153,3 +153,7 @@ for family, props in defaults.items():
     lines += ['            _ => .None', '        },']
 lines += ['    }', '}', '']
 Path(__file__).with_name('smufl_data.blood').write_text('\n'.join(lines))
+
+sys.dont_write_bytecode = True
+import text_tables
+text_tables.generate(module, fonts, pack, signed)
