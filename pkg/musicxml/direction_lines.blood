@@ -171,11 +171,31 @@ priv fn direction_anchor(s: ms_score.Score, tick: ms_score.Fraction, staff: u64,
         }
     }
     let time = s.find_segment(m, ms_score.SEG_TIME_TICK, at)
-    if time.ok() { s.el(time, first) } else { ms_score.NO_ITEM }
+    if time.ok() && s.el(time, first).ok() { return s.el(time, first) }
+    // Native files need not serialize the generated TimeTickAnchor. Use
+    // the measure as the key for its implicit, non-advancing endpoints.
+    if at > ms_score.FRACTION_ZERO && at < s.measure(m).ticks { m } else { ms_score.NO_ITEM }
+}
+
+test "native hairpin stops inside a whole note with or without a serialized TimeTick" {
+    let note = "<Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>"
+    for fraction in ["1/2", "1/8"] {
+        let start = "<Spanner type='HairPin'><HairPin><subtype>0</subtype></HairPin><next><location><fractions>$fraction</fractions></location></next></Spanner>"
+        let stop = "<Spanner type='HairPin'><prev><location><fractions>-$fraction</fractions></location></prev></Spanner>"
+        let delta = if fraction == "1/2" { "-1/2" } else { "-7/8" }
+        for flag in ["", "<timeTick>1</timeTick>"] {
+            let body = "$start$note<location><fractions>$delta</fractions>$flag</location>$stop"
+            let s = ms_mscx.read_mscx(std.bytes.of_str("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>$body</voice></Measure></Staff></Score></museScore>"))?
+            let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+            assert xml.find("<wedge type=\"crescendo\"")? < xml.find("<note>")? && xml.find("</note>")? < xml.find("<wedge type=\"stop\"")?
+            if fraction == "1/2" { assert xml.contains("<offset sound=\"yes\">-2</offset>") }
+            else { assert xml.contains("<divisions>2</divisions>") && xml.contains("<offset sound=\"yes\">-7</offset>") }
+        }
+    }
 }
 
 // Spanner starts follow the annotations at the onset, stops follow the
-// chord or rest which just finished. Index only chords bearing endpoints.
+// chord or rest which just finished. The measure keys hold virtual ticks.
 @derive(Copy)
 priv struct DirectionLine {
     id: ms_score.ItemId
@@ -183,15 +203,35 @@ priv struct DirectionLine {
     next: u32
 }
 
-priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId) {
+priv fn line_tick(s: ms_score.Score, line: DirectionLine) -> ms_score.Fraction {
+    if line.start { s.spanner(line.id).tick } else { s.spanner(line.id).tick2() }
+}
+
+priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId, mut divisions: i32) fails { Error } {
     let span = s.spanner(id)
     let from = direction_anchor(s, span.tick, s.staff_of(id), true)
     let to = direction_anchor(s, span.tick2(), s.staff_of(id), false)
     if !from.ok() || !to.ok() { return }
     for start in [true, false] {
         let cr = if start { from } else { to }
-        g.lines.push(DirectionLine { id, start, next: g.line_heads.lookup(cr) ?? 0 })
-        g.line_heads.insert(cr, g.lines.len().to_u32())
+        let line = DirectionLine { id, start, next: g.line_heads.lookup(cr) ?? 0 }
+        let prev: u32 = 0
+        if s.kind(cr) is .Measure {
+            let tick = line_tick(s, line)
+            divisions = include_length(divisions, tick.sub(s.measure(cr).tick))?
+            // Merge virtual anchors into segment order; at one tick
+            // MusicXML writes starts before stops, then annotations.
+            while line.next != 0 {
+                let other = g.lines[line.next - 1]
+                let at = line_tick(s, other)
+                if at > tick || (at == tick && (start || !other.start)) { break }
+                prev = line.next
+                line.next = other.next
+            }
+        }
+        g.lines.push(line)
+        if prev != 0 { g.lines[prev - 1].next = g.lines.len().to_u32() }
+        else { g.line_heads.insert(cr, g.lines.len().to_u32()) }
     }
 }
 
@@ -201,10 +241,24 @@ priv fn write_direction_lines(mut w: Writer, s: ms_score.Score, cr: ms_score.Ite
     while at != 0 {
         let line = w.geo.lines[at - 1]
         at = line.next
-        if line.start != start || (!w.invisible && !s.is_visible(line.id)) { continue }
-        if s.kind(line.id) is .Ottava { write_ottava(mut w, s, line.id, staff, start) }
-        else if s.kind(line.id) is .Pedal { write_pedal(mut w, s, line.id, staff, start, offset) }
-        else if s.kind(line.id) is .Hairpin && !s.is_line_hairpin(line.id) { write_wedge(mut w, s, line.id, staff, start, offset) }
-        else { write_text_line(mut w, s, line.id, staff, start, offset) }
+        if line.start == start { write_line_endpoint(mut w, s, line, staff, offset) }
+    }
+}
+
+priv fn write_line_endpoint(mut w: Writer, s: ms_score.Score, line: DirectionLine, staff: u64, offset: i64) {
+    if !w.invisible && !s.is_visible(line.id) { return }
+    if s.kind(line.id) is .Ottava { write_ottava(mut w, s, line.id, staff, line.start) }
+    else if s.kind(line.id) is .Pedal { write_pedal(mut w, s, line.id, staff, line.start, offset) }
+    else if s.kind(line.id) is .Hairpin && !s.is_line_hairpin(line.id) { write_wedge(mut w, s, line.id, staff, line.start, offset) }
+    else { write_text_line(mut w, s, line.id, staff, line.start, offset) }
+}
+
+priv fn implicit_lines(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, track: u64, staff: u64, mut head: u32, cursor: ms_score.Fraction, until: ms_score.Fraction, divisions: i32) {
+    while head != 0 {
+        let line = w.geo.lines[head - 1]
+        let at = line_tick(s, line).sub(s.measure(m).tick)
+        if at > until { break }
+        head = line.next
+        if s.staff_of(line.id) == track / ms_score.VOICES { write_line_endpoint(mut w, s, line, staff, units(at.sub(cursor), divisions)) }
     }
 }
