@@ -1,0 +1,732 @@
+namespace ms_guitarpro
+
+// The notes of a beat in the binary formats, and what they are played with.
+
+/// A slide whose two notes are known, to be written once the bends are.
+@derive(Copy)
+struct Slide {
+    from: ms_score.ItemId
+    to: ms_score.ItemId
+}
+
+/// How a note was read.
+@derive(Copy)
+struct Read {
+    fret: i32 = -1
+    tied: bool = false
+}
+
+fn Import.read_notes(mut g: Import, cr: ms_score.ItemId, b: Beat, mut fx: Effects) fails { Error } {
+    if b.strings == 0 { return }
+    let gen = g.gen()
+    let staff = b.track / ms_score.VOICES
+    let strings = g.s.instrument(staff, b.tick).strings.strings.len()
+    let vibrato = gen == 3 && (b.effect & 0x3) != 0
+    for string in 0..MAX_STRINGS {
+        if (b.strings >> (6 - string.to_i32()) & 1) == 0 || string >= strings { continue }
+        let note = g.s.create(.Note, b.track)
+        let row = g.s.at(note)
+        // Notes come from the highest string down, and each goes before the others until its pitch is known.
+        g.s.notes[row].pitch = 0
+        g.s.add_note(cr, note)
+        if vibrato { fx.vibrato = true }
+        g.read_note(note, string.to_i32(), mut fx)?
+        g.spell(note)
+    }
+    if g.s.chord_rest(cr).notes == 0 { become(mut g.s, cr, .Rest) }
+}
+
+/// Makes a rest of a chord without notes, or a chord of a rest; it keeps its place and length.
+fn become(mut s: ms_score.Score, cr: ms_score.ItemId, kind: ms_score.ElementType) {
+    s.items[cr.index()].kind = kind
+    let row = s.at(cr)
+    s.chord_rests[row].beam_mode = if kind == .Chord { .Auto } else { .None }
+}
+
+fn Import.spell(mut g: Import, note: ms_score.ItemId) {
+    let key = g.s.concert_key(g.s.staff_of(note), g.s.tick(note))
+    spell_as(mut g.s, note, key, if g.gen() == 5 { ms_score.SPELL_SHARPS } else { ms_score.SPELL_NEAREST })
+}
+
+fn spell_as(mut s: ms_score.Score, note: ms_score.ItemId, key: i32, prefer: i32) {
+    let row = s.at(note)
+    let tpc = ms_score.pitch_to_tpc(s.notes[row].pitch, key, prefer)
+    s.notes[row].tpc1 = tpc
+    s.notes[row].tpc2 = tpc
+}
+
+/// The pitch of a fret, within what MIDI has.
+fn Import.pitch(g: Import, note: ms_score.ItemId, string: i32, fret: i32) -> i32 {
+    let staff = g.s.staff_of(note)
+    std.num.clamp(g.s.instrument(staff, ms_score.FRACTION_ZERO).strings.pitch(string, fret) ?? 0, 0, 127)
+}
+
+fn Import.read_note(mut g: Import, note: ms_score.ItemId, string: i32, mut fx: Effects) fails { Error } {
+    let gen = g.gen()
+    let row = g.s.at(note)
+    let chord = g.s.parent(note)
+    let bits = g.c.u8()?
+    if (bits & 0x4) != 0 {
+        if gen < 3 { g.s.notes[row].head = .HeadCross }
+        g.s.set(note, .Ghost, .Bool(true))
+    }
+    let tied = false
+    if (bits & 0x20) != 0 {
+        let kind = g.c.u8()?
+        tied = kind == 2
+        if kind == 3 {
+            g.s.notes[row].head = .HeadCross
+            g.s.set(note, .Dead, .Bool(true))
+        }
+    }
+    // A length of its own.
+    if gen < 5 && (bits & 0x1) != 0 { g.c.skip(2) }
+    // A dynamic is said once, until it changes.
+    let loud = if (bits & 0x10) != 0 { g.c.i8()? } else { 0 }
+    let track = g.s.track(note)
+    if loud != g.dynamics[track] {
+        g.dynamics[track] = loud
+        g.put_dynamic(g.s.segment_of(chord), track, loud)
+    }
+    let fret: i32 = if gen == 5 { 0 } else { -1 }
+    if (bits & 0x20) != 0 { fret = if gen == 5 { g.c.i8()? } else { g.c.u8()? } }
+    if gen == 4 && (bits & 0x40) != 0 { g.toggle(chord, .ArticAccentAbove) }
+    if (bits & 0x80) != 0 {
+        let left = g.c.u8()?
+        let right = g.c.u8()?
+        if gen >= 4 {
+            let name = if left < 5 { "T1234"[left.to_u64()..left.to_u64() + 1] } else if right < 5 { "TIMAO"[right.to_u64()..right.to_u64() + 1] } else { "" }
+            put_text(mut g.s, note, .Fingering, track, name)
+        }
+    }
+    if gen == 5 {
+        if (bits & 0x1) != 0 { g.c.skip(8) }
+        if (bits & 0x2) != 0 { g.toggle(chord, .ArticMarcatoAbove) }
+        else if (bits & 0x40) != 0 { g.toggle(chord, .ArticAccentAbove) }
+        g.c.byte()?
+        if fret < 0 {
+            fret = 0
+            g.s.notes[row].head = .HeadCross
+            g.s.set(note, .Dead, .Bool(true))
+        }
+        g.place(note, string, fret, g.capo[g.s.staff_of(note)])
+        let own = Effects {}
+        if (bits & 0x8) != 0 { g.read_effects5(note, mut own)? }
+        let dead = track / ms_score.VOICES * MAX_STRINGS + string.to_u64()
+        if tied && (g.dead_end[dead] || !g.tie_back(note, string, mut own)) {
+            g.dead_end[dead] = true
+            g.s.notes[row].fret = -1
+            own.slur = false
+        } else { g.dead_end[dead] = false }
+        return fx.join(own)
+    }
+    let own = Effects {}
+    let harmonic = if (bits & 0x8) != 0 { g.read_effects(note, string, mut own)? } else { false }
+    if fret == 255 {
+        g.s.notes[row].head = .HeadCross
+        g.s.set(note, .Ghost, .Bool(true))
+    }
+    // Dead notes have high numbers.
+    if fret > 99 || fret == -1 { fret = 0 }
+    // So do notes from TuxGuitar that no fret has.
+    if gen < 4 && g.s.instrument(track / ms_score.VOICES, ms_score.FRACTION_ZERO).strings.pitch(string, fret) is .Some(p) && p > 127 {
+        g.place(note, string, 0, 0)
+        g.s.notes[row].pitch = 127
+    } else { g.place(note, string, fret, 0) }
+    if harmonic { g.read_harmonic4(note, string, mut own)? }
+    if tied {
+        if gen == 4 { g.tied = true }
+        if !g.tie_back(note, string, mut own) && gen == 4 { own.slur = false }
+    }
+    fx.join(own)
+}
+
+fn Effects.join(mut a: Effects, b: Effects) {
+    a = Effects {
+        slur: a.slur || b.slur, hammer: a.hammer || b.hammer, let_ring: a.let_ring || b.let_ring,
+        palm_mute: a.palm_mute || b.palm_mute, trill: a.trill || b.trill, rasgueado: a.rasgueado || b.rasgueado,
+        vibrato: a.vibrato || b.vibrato, vibrato_bar: a.vibrato_bar || b.vibrato_bar,
+        artificial: a.artificial || b.artificial, pinch: a.pinch || b.pinch, tap: a.tap || b.tap, semi: a.semi || b.semi,
+    }
+}
+
+fn Import.place(mut g: Import, note: ms_score.ItemId, string: i32, fret: i32, capo: i32) {
+    let row = g.s.at(note)
+    g.s.notes[row].string = string
+    g.s.notes[row].fret = fret
+    g.s.notes[row].pitch = g.pitch(note, string, fret + capo)
+}
+
+/// Effects of a note before version 5. Returns whether the kind of a harmonic follows.
+fn Import.read_effects(mut g: Import, note: ms_score.ItemId, string: i32, mut fx: Effects) -> bool fails { Error } {
+    let gen = g.gen()
+    let chord = g.s.parent(note)
+    let bits = g.c.u8()?
+    let more = if gen >= 4 { g.c.u8()? } else { 0 }
+    if (bits & 0x1) != 0 { g.bends.collect(g.s, note, g.read_bend()?) }
+    if (bits & 0x2) != 0 { if gen == 4 { fx.hammer = true } else { fx.slur = true } }
+    if (bits & 0x8) != 0 { fx.let_ring = true }
+    if (more & 0x40) != 0 { fx.vibrato = true }
+    if (bits & 0x10) != 0 { g.read_grace(note, string)? }
+    if gen < 4 {
+        if (bits & 0x4) != 0 { g.slides.push(note) }
+        return false
+    }
+    if (more & 0x1) != 0 { put_mark(mut g.s, chord, .ArticStaccatoAbove) }
+    if (more & 0x2) != 0 { fx.palm_mute = true }
+    if (more & 0x4) != 0 { g.put_tremolo(chord, g.c.u8()?) }
+    if (more & 0x8) != 0 {
+        let kind = g.c.u8()?
+        if kind >= 3 { g.slide = kind } else { g.slides.push(note) }
+        if kind == 2 { fx.slur = true }
+    }
+    if (more & 0x20) != 0 {
+        // Fret and speed.
+        g.c.skip(2)
+        fx.trill = true
+    }
+    (more & 0x10) != 0
+}
+
+fn Import.read_grace(mut g: Import, note: ms_score.ItemId, string: i32) fails { Error } {
+    let gen = g.gen()
+    let chord = g.s.parent(note)
+    let track = g.s.track(note)
+    let fret = g.c.u8()?
+    let loud = g.c.u8()?
+    // From here to the note: 1 for a slide, 2 for a bend, 3 for a hammer-on.
+    let how = g.c.u8()?
+    let length = g.c.u8()?
+    let bits = if gen == 5 { g.c.u8()? } else { 0 }
+    let grace = if gen < 4 { g.s.child(chord, .Chord) } else { ms_score.NO_ITEM }
+    if !grace.ok() {
+        grace = g.s.create(.Chord, track)
+        let ty: ms_score.DurationType = if length == 3 { .V16th } else { .V32nd }
+        // 24th notes are written as dotted 32nds; version 5 shows eighths alone.
+        let d = if gen == 5 { ms_score.Duration.new(.VEighth, 0) } else { ms_score.Duration.new(ty, if length == 2 { 1 } else { 0 }) }
+        set_duration(mut g.s, grace, d, ms_score.Duration.new(ty, d.dots).fraction())
+        let row = g.s.at(grace)
+        g.s.chord_rests[row].grace = if (bits & 0x2) != 0 { .Appoggiatura } else { .Acciaccatura }
+        g.s.insert_after(chord, last_note(g.s, chord), grace)
+        if gen == 4 { g.put_dynamic(g.s.segment_of(chord), track, loud) }
+    }
+    let n = g.s.create(.Note, track)
+    let row = g.s.at(n)
+    if fret == 255 && gen < 5 {
+        fret = 0
+        g.s.notes[row].head = .HeadCross
+        g.s.set(n, .Ghost, .Bool(true))
+    }
+    g.place(n, string, fret, 0)
+    if gen == 5 {
+        let key = g.s.concert_key(track / ms_score.VOICES, g.s.tick(chord))
+        spell_as(mut g.s, n, key, ms_score.SPELL_NEAREST)
+    } else { spell_as(mut g.s, n, 0, ms_score.SPELL_NEAREST) }
+    g.s.add_note(grace, n)
+    if gen < 4 && how == 1 { glissando(mut g.s, n, note) }
+    if how == 3 || gen < 4 && how == 1 { let _ = put_slur(mut g.s, grace, chord) }
+}
+
+/// The last note of a chord, or none.
+fn last_note(s: ms_score.Score, chord: ms_score.ItemId) -> ms_score.ItemId {
+    if s.chord_rest(chord).notes > 0 { s.top_note(chord) } else { ms_score.NO_ITEM }
+}
+
+/// The kinds of harmonics of version 4: 1 for a natural one, 3 tapped, 4 pinched, 5 half; the others are
+/// artificial, and tell the fret of a further note.
+fn Import.read_harmonic4(mut g: Import, note: ms_score.ItemId, string: i32, mut fx: Effects) fails { Error } {
+    match g.c.u8()? {
+        1 => {}
+        3 => fx.tap = true
+        4 => fx.pinch = true
+        5 => fx.semi = true
+        kind => {
+            fx.artificial = true
+            let n = g.s.create(.Note, g.s.track(note))
+            let row = g.s.at(n)
+            g.s.notes[row].pitch = 0
+            g.s.add_note(g.s.parent(note), n)
+            g.place(n, string, g.s.note(note).fret + kind - 10, 0)
+            g.spell(n)
+        }
+    }
+}
+
+fn Import.read_bend(mut g: Import) -> Vec<BendPoint> fails { Error } {
+    // Kind and size, as shown.
+    g.c.skip(5)
+    let points: Vec<BendPoint> = []
+    for _ in 0..g.c.count()? {
+        points.push(BendPoint { time: g.c.i32()?, pitch: g.c.i32()? })
+        // Vibrato.
+        g.c.byte()?
+    }
+    points
+}
+
+/// Effects of a note in version 5.
+fn Import.read_effects5(mut g: Import, note: ms_score.ItemId, mut fx: Effects) fails { Error } {
+    let chord = g.s.parent(note)
+    let string = g.s.note(note).string
+    let bits = g.c.u8()?
+    let more = g.c.u8()?
+    let bend: Vec<BendPoint> = if (bits & 0x1) != 0 { g.read_bend()? } else { [] }
+    fx.hammer = (bits & 0x2) != 0
+    fx.let_ring = (bits & 0x8) != 0
+    if (bits & 0x10) != 0 { g.read_grace(note, string)? }
+    if (more & 0x1) != 0 && !find_mark(g.s, chord, .ArticStaccatoAbove).ok() { put_mark(mut g.s, chord, .ArticStaccatoAbove) }
+    fx.palm_mute = (more & 0x2) != 0
+    if (more & 0x4) != 0 { g.put_tremolo(chord, g.c.u8()?) }
+    if (more & 0x8) != 0 {
+        let kind = g.c.u8()?
+        let line = slide_shape(kind)
+        if line != .Notype {
+            let id = put_shape(mut g.s, note, line)
+            g.s.set(id, .ChordLineStraight, .Bool(true))
+        }
+        if (kind & 0x3) != 0 { g.slides.push(note) }
+        fx.slur = (kind & 0x2) != 0
+    }
+    if (more & 0x10) != 0 { g.read_harmonic5(note, mut fx)? }
+    g.bends.collect(g.s, note, bend)
+    fx.vibrato = (more & 0x40) != 0
+    if (more & 0x20) != 0 {
+        g.c.skip(2)
+        fx.trill = true
+    }
+}
+
+/// The curve for a slide to or from nowhere: of several the last in this order.
+fn slide_shape(kind: i32) -> ms_score.ChordLineType {
+    if (kind & 0x10) != 0 { .Scoop } else if (kind & 0x20) != 0 { .Plop } else if (kind & 0x8) != 0 { .Doit }
+    else if (kind & 0x4) != 0 { .Fall } else { .Notype }
+}
+
+fn put_shape(mut s: ms_score.Score, parent: ms_score.ItemId, ty: ms_score.ChordLineType) -> ms_score.ItemId {
+    let id = s.create(.Chordline, s.track(parent))
+    s.items[id.index()].sub = ty.index().to_u16()
+    s.add(parent, id)
+    id
+}
+
+/// The frets natural harmonics are at, in tenths of a fret, by the fret that is written.
+fn harmonic_place(fret: i32) -> i32 {
+    match fret {
+        2 => 24
+        3 => 32
+        4 | 5 | 7 | 9 | 12 | 16 | 17 | 19 | 24 => fret * 10
+        8 => 82
+        10 => 96
+        14 | 15 => 147
+        21 | 22 => 217
+        _ => 120
+    }
+}
+
+/// Semitones from the string to its harmonic at a place in tenths of a fret (utils::harmonicOvertone).
+fn overtone(place: i32) -> i32 {
+    match place {
+        120 => 12
+        70 | 190 => 19
+        50 | 240 => 24
+        39 | 40 | 90 | 160 => 28
+        32 => 31
+        27 | 58 | 96 | 147 | 217 => 34
+        23 | 24 | 82 | 170 => 36
+        20 => 38
+        18 => 40
+        _ => 0
+    }
+}
+
+fn Import.read_harmonic5(mut g: Import, note: ms_score.ItemId, mut fx: Effects) fails { Error } {
+    let kind = g.c.i8()?
+    let row = g.s.at(note)
+    let n = g.s.note(note).to_owned()
+    if kind == 1 {
+        g.s.notes[row].pitch = g.pitch(note, n.string, overtone(harmonic_place(n.fret)))
+        return
+    }
+    if kind < 2 || kind > 5 { return }
+    let fret = if kind == 3 { g.c.i8()? - n.fret } else { n.fret }
+    let from = n.pitch + fret
+    // Only artificial harmonics say which note they sound, and in which octave.
+    let to = from - (from % 12 + 12) % 12
+    if kind == 2 {
+        to += g.c.i8()?
+        g.c.byte()?
+        to += g.c.i8()? * 12
+    }
+    let place: i32 = match to - from { 11 => 70, 16 => 50, 20 => 40, 23 => 32, 25 => 27, 28 => 24, _ => 120 }
+    let capo = g.capo[g.s.staff_of(note)]
+    let id = g.s.create(.Note, g.s.track(note))
+    g.place(id, n.string, overtone(place) + n.fret, capo)
+    let at = g.s.at(id)
+    g.s.notes[at].fret = n.fret
+    g.s.set(id, .Play, .Bool(false))
+    g.s.add_note(g.s.parent(note), id)
+    g.spell(id)
+    g.harmonics.insert(note, id)
+    match kind {
+        2 => fx.artificial = true
+        3 => fx.tap = true
+        4 => fx.pinch = true
+        _ => fx.semi = true
+    }
+}
+
+// ---------------------------------------------------------------- ties
+
+fn put_tie(mut s: ms_score.Score, from: ms_score.ItemId, to: ms_score.ItemId) {
+    let id = s.create(.Tie, s.track(from))
+    let row = s.at(id)
+    let tick = s.tick(from)
+    s.spans[row] = ms_score.Spanner { start: from, end: to, anchor: .Note, track2: s.track(to).to_u16(), tick, ticks: s.tick(to).sub(tick) }
+    s.add(from, id)
+    let at = s.at(to)
+    s.notes[at].tie_back = id
+}
+
+/// Ties a note to the last one on its string; the beats between get that note as well. False if there is none.
+fn Import.tie_back(mut g: Import, note: ms_score.ItemId, string: i32, mut fx: Effects) -> bool {
+    let gen = g.gen()
+    let track = g.s.track(note)
+    let chord = g.s.parent(note)
+    if gen >= 4 {
+        let staff = track / ms_score.VOICES
+        if g.slurs[staff].ok() { g.s.remove_spanner(g.slurs[staff]) }
+        g.slurs[staff] = ms_score.NO_ITEM
+    }
+    let between: Vec<ms_score.ItemId> = []
+    let from = ms_score.NO_ITEM
+    let seg = g.s.prev_segment_across(g.s.parent(chord), ms_score.SEG_CHORD_REST)
+    while seg.ok() && !from.ok() {
+        let cr = g.s.el(seg, track)
+        seg = g.s.prev_segment_across(seg, ms_score.SEG_CHORD_REST)
+        if !cr.ok() { continue }
+        if g.s.kind(cr) == .Chord { from = note_on(g.s, cr, string) }
+        if !from.ok() && (gen == 4 || g.s.kind(cr) == .Chord) { between.push(cr) }
+    }
+    if !from.ok() { return false }
+    let old = g.s.note(from).to_owned()
+    let row = g.s.at(note)
+    g.s.notes[row].fret = old.fret
+    g.s.notes[row].pitch = old.pitch
+    let before = g.s.parent(from)
+    if gen == 5 {
+        // The file doesn't say again that a tied note rings, or that it is a tremolo.
+        if g.ringing.remove(before) { fx.let_ring = true }
+        if g.harmonics.lookup(note) is .Some(b) && g.harmonics.lookup(from) is .Some(a) { put_tie(mut g.s, a, b) }
+        if g.tremolos.remove(before) is .Some(ty) { g.add_tremolo(chord, ty) }
+    }
+    let end = note
+    for cr in between {
+        if g.s.kind(cr) != .Chord { become(mut g.s, cr, .Chord) }
+        let id = g.s.create(.Note, track)
+        let at = g.s.at(id)
+        g.s.notes[at].string = old.string
+        g.s.notes[at].fret = old.fret
+        g.s.notes[at].pitch = old.pitch
+        g.s.add_note(cr, id)
+        g.spell(id)
+        put_tie(mut g.s, id, end)
+        end = id
+    }
+    put_tie(mut g.s, from, end)
+    true
+}
+
+/// The first note of a chord on a string.
+fn note_on(s: ms_score.Score, chord: ms_score.ItemId, string: i32) -> ms_score.ItemId {
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        if s.note(n).string == string { return n }
+        n = s.next(n)
+    }
+    ms_score.NO_ITEM
+}
+
+// ---------------------------------------------------------------- marks
+
+/// Guitar Pro knows ppp to fff; 0 is what notes have that don't say.
+fn Import.put_dynamic(mut g: Import, seg: ms_score.ItemId, track: u64, d: i32) {
+    let types: [ms_score.DynamicType; 9] = [.F, .Ppp, .Pp, .P, .Mp, .Mf, .F, .Ff, .Fff]
+    if d < 0 || d > 8 { return }
+    let c = g.s.first_child(seg)
+    while c.ok() {
+        if g.s.kind(c) == .Dynamic && g.s.staff_of(c) == track / ms_score.VOICES { return }
+        c = g.s.next(c)
+    }
+    let id = g.s.create(.Dynamic, track)
+    g.s.items[id.index()].sub = types[d.to_u64()].index().to_u16()
+    g.s.add(seg, id)
+}
+
+fn find_mark(s: ms_score.Score, chord: ms_score.ItemId, sym: ms_score.SymId) -> ms_score.ItemId {
+    let c = s.after_notes(chord)
+    while c.ok() {
+        if s.kind(c) == .Articulation && s.sym(c) == sym { return c }
+        c = s.next(c)
+    }
+    ms_score.NO_ITEM
+}
+
+/// Adds an articulation; staccato dots go before the others.
+fn put_mark(mut s: ms_score.Score, chord: ms_score.ItemId, sym: ms_score.SymId) -> ms_score.ItemId {
+    let id = s.create(.Articulation, s.track(chord))
+    s.set_sym(id, sym)
+    if sym == .ArticStaccatoAbove {
+        let prev = last_note(s, chord)
+        let c = s.after_notes(chord)
+        while c.ok() && s.kind(c) == .Chord {
+            prev = c
+            c = s.next(c)
+        }
+        s.insert_after(chord, prev, id)
+    } else { s.add(chord, id) }
+    id
+}
+
+/// Adds an articulation, or takes it off a chord that has it: two notes with an accent cancel each other out.
+fn Import.toggle(mut g: Import, chord: ms_score.ItemId, sym: ms_score.SymId) {
+    let old = find_mark(g.s, chord, sym)
+    if old.ok() { return g.s.remove(old) }
+    let id = put_mark(mut g.s, chord, sym)
+    if sym == .GuitarFadeOut { g.s.put(id, .ArticulationAnchor, .Int(ms_score.ArticulationAnchor.Top.to_int())) }
+}
+
+fn Import.put_tremolo(mut g: Import, chord: ms_score.ItemId, n: i32) {
+    if n < 1 || n > 3 { return }
+    g.add_tremolo(chord, if n == 1 { .R8 } else if n == 2 { .R16 } else { .R32 })
+}
+
+fn Import.add_tremolo(mut g: Import, chord: ms_score.ItemId, ty: ms_score.TremoloType) {
+    let id = g.s.child(chord, .TremoloSinglechord)
+    if !id.ok() {
+        id = g.s.create(.TremoloSinglechord, g.s.track(chord))
+        g.s.add(chord, id)
+    }
+    g.s.items[id.index()].sub = ty.index().to_u16()
+    if g.gen() == 5 { g.tremolos.insert(chord, ty) }
+}
+
+fn Import.apply_effect(mut g: Import, chord: ms_score.ItemId, effect: i32, mut fx: Effects) {
+    match effect {
+        1 => if g.version > 300 {
+            let id = g.s.create(.Tapping, g.s.track(chord))
+            g.s.items[id.index()].sub = ms_score.TappingHand.Right.index().to_u16()
+            g.s.add(chord, id)
+        } else { fx.vibrato = true }
+        2 | 3 => {
+            let id = put_mark(mut g.s, chord, .NoSym)
+            let ty: ms_score.ArticulationTextType = if effect == 2 { .Slap } else { .Pop }
+            g.s.set(id, .Text, .Str(ty.name()))
+        }
+        4 => if g.gen() >= 4 {
+            let id = put_mark(mut g.s, chord, .GuitarFadeIn)
+            g.s.put(id, .ArticulationAnchor, .Int(ms_score.ArticulationAnchor.Top.to_int()))
+        }
+        5 => { let _ = put_mark(mut g.s, chord, .StringsUpBow) }
+        6 => { let _ = put_mark(mut g.s, chord, .StringsDownBow) }
+        7 => fx.vibrato_bar = true
+        _ => {}
+    }
+}
+
+fn Import.put_lines(mut g: Import, cr: ms_score.ItemId, fx: Effects) {
+    if fx.let_ring && g.gen() == 5 { g.ringing.insert(cr) }
+    let on: [(LineKind, bool); 11] = [
+        (.LetRing, fx.let_ring), (.PalmMute, fx.palm_mute), (.Trill, fx.trill), (.HammerOn, fx.hammer),
+        (.Rasgueado, fx.rasgueado), (.VibratoLeft, fx.vibrato), (.VibratoBar, fx.vibrato_bar),
+        (.HarmonicArtificial, fx.artificial), (.HarmonicPinch, fx.pinch), (.HarmonicTap, fx.tap), (.HarmonicSemi, fx.semi),
+    ]
+    for (kind, now) in on { g.lines.beat(mut g.s, cr, kind, now) }
+}
+
+// ---------------------------------------------------------------- slurs and slides
+
+fn put_slur(mut s: ms_score.Score, from: ms_score.ItemId, to: ms_score.ItemId) -> ms_score.ItemId {
+    let id = s.create(.Slur, s.track(from))
+    let row = s.at(id)
+    s.spans[row] = ms_score.Spanner { start: from, anchor: .Chord, tick: s.tick(from) }
+    end_slur(mut s, id, to)
+    s.add_spanner(id)
+    id
+}
+
+fn end_slur(mut s: ms_score.Score, id: ms_score.ItemId, to: ms_score.ItemId) {
+    let row = s.at(id)
+    s.spans[row].end = to
+    s.spans[row].track2 = s.track(to).to_u16()
+    s.spans[row].ticks = s.tick(to).sub(s.spans[row].tick)
+}
+
+/// Starts a slur on a staff, or ends the one there is on the first beat that has none.
+fn Import.slur(mut g: Import, on: bool, staff: u64, cr: ms_score.ItemId) {
+    let id = g.slurs[staff]
+    if on && !id.ok() { g.slurs[staff] = put_slur(mut g.s, cr, cr) }
+    if !on && id.ok() {
+        g.slurs[staff] = ms_score.NO_ITEM
+        end_slur(mut g.s, id, cr)
+    }
+}
+
+/// The slur and the slide of a beat in version 4.
+fn Import.put_slide(mut g: Import, cr: ms_score.ItemId, on: bool) {
+    let staff = g.s.staff_of(cr)
+    let chord = g.s.kind(cr) == .Chord
+    let ends = !on && g.slurs[staff].ok() && chord
+    if ends { g.slurred = true }
+    g.slur(on, staff, cr)
+    // Ties are stored as slides.
+    let slide = if g.tied { 0 } else { g.slide }
+    if chord && slide > 0 {
+        let bits: i32 = match slide { 3 => 0x4, 4 => 0x8, 254 => 0x10, 255 => 0x20, _ => slide }
+        if (bits & 0x4) != 0 { put_shape(mut g.s, cr, .Fall) }
+        if (bits & 0x8) != 0 { put_shape(mut g.s, cr, .Doit) }
+        if (bits & 0x20) != 0 { put_shape(mut g.s, cr, .Plop) }
+        if (bits & 0x10) != 0 { put_shape(mut g.s, cr, .Scoop) }
+        if bits == 0x8 { g.slide_up_to(cr, staff) }
+    }
+    if !ends { g.slurred = false }
+    g.slur(on, staff, cr)
+}
+
+/// A slide out upwards also makes one from the last chord of the measure with a note on that string.
+fn Import.slide_up_to(mut g: Import, chord: ms_score.ItemId, staff: u64) {
+    let to = g.s.top_note(chord)
+    let seg = g.s.prev_segment(g.s.parent(chord), ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        let cr = g.s.el(seg, g.s.track(chord))
+        seg = g.s.prev_segment(seg, ms_score.SEG_CHORD_REST)
+        if !cr.ok() || g.s.kind(cr) != .Chord { continue }
+        let from = note_on(g.s, cr, g.s.note(to).string)
+        if !from.ok() { continue }
+        glissando(mut g.s, from, to)
+        if !g.slurred {
+            g.slur(true, staff, cr)
+            g.slur(false, staff, chord)
+        }
+        return
+    }
+}
+
+fn glissando(mut s: ms_score.Score, from: ms_score.ItemId, to: ms_score.ItemId) -> ms_score.ItemId {
+    let id = s.create(.Glissando, s.track(from))
+    note_line(mut s, id, from, to)
+    id
+}
+
+/// Puts a line from note to note.
+fn note_line(mut s: ms_score.Score, id: ms_score.ItemId, from: ms_score.ItemId, to: ms_score.ItemId) {
+    let row = s.at(id)
+    let tick = s.tick(from)
+    let at = s.at(to)
+    s.spans[row] = ms_score.Spanner {
+        start: from, end: to, anchor: .Note, track2: s.track(to).to_u16(), tick, ticks: s.tick(to).sub(tick), next_back: s.notes[at].spanners_back,
+    }
+    s.add(from, id)
+    s.notes[at].spanners_back = id
+}
+
+/// The slides before version 5, to the next chord if that has a note on the string.
+fn Import.slide_notes(mut g: Import) {
+    let gen = g.gen()
+    for from in std.mem.take(mut g.slides) {
+        let string = g.s.note(from).string
+        let cr = g.s.parent(from)
+        // Version 4 looks at two chords, and over rests.
+        let tries: u64 = if gen == 4 { 2 } else { 1 }
+        while tries > 0 {
+            cr = g.s.next_chord_rest(cr)
+            if !cr.ok() { break }
+            if g.s.kind(cr) != .Chord {
+                if gen == 4 { continue }
+                break
+            }
+            tries -= 1
+            let grace = if gen < 4 { g.s.child(cr, .Chord) } else { ms_score.NO_ITEM }
+            let to = note_on(g.s, if grace.ok() { grace } else { cr }, string)
+            if !to.ok() { continue }
+            glissando(mut g.s, from, to)
+            break
+        }
+    }
+}
+
+/// The slides of version 5, to the next note on the string wherever it is.
+fn Import.slide_pairs(mut g: Import) -> Vec<Slide> {
+    let out: Vec<Slide> = []
+    for from in std.mem.take(mut g.slides) {
+        let cr = g.s.next_chord_rest(g.s.parent(from))
+        while cr.ok() {
+            let to = if g.s.kind(cr) == .Chord { note_on(g.s, cr, g.s.note(from).string) } else { ms_score.NO_ITEM }
+            if to.ok() {
+                // One that is slid into from nowhere gets no line.
+                let shape = g.s.child(to, .Chordline)
+                let ty = if shape.ok() { g.s.item(shape).sub.to_u64() } else { 0 }
+                if ty != ms_score.ChordLineType.Plop.index() && ty != ms_score.ChordLineType.Scoop.index() { out.push(Slide { from, to }) }
+                break
+            }
+            cr = g.s.next_chord_rest(cr)
+        }
+    }
+    out
+}
+
+/// GuitarPro5::addGlissandos: a slide starts where the bends of its note end, and so does a slur along with it.
+fn Import.slide_after_bends(mut g: Import, p: Slide) {
+    let from = p.from
+    loop {
+        let bend = g.s.child(from, .GuitarBend)
+        if !bend.ok() { break }
+        let next = g.s.spanner(bend).end
+        if !next.ok() || !g.s.chord_rest(g.s.parent(next)).grace.is_after() { break }
+        from = next
+    }
+    let line = glissando(mut g.s, from, p.to)
+    let chord = g.s.parent(p.from)
+    for id in g.s.spanners {
+        if g.s.kind(id) != .Slur { continue }
+        let row = g.s.at(id)
+        if g.s.spans[row].start != chord || g.s.spans[row].end != g.s.parent(p.to) { continue }
+        g.s.spans[row].start = g.s.parent(from)
+        return
+    }
+    g.s.set(line, .GlissShift, .Bool(true))
+}
+
+/// Puts the notes of every chord in the order of their pitches, which weren't known when they were added.
+fn sort_notes(mut s: ms_score.Score) {
+    let notes: Vec<ms_score.ItemId> = []
+    for i in 1..s.items.len() {
+        let chord = ms_score.ItemId { raw: i.to_u32() }
+        if s.items[i].kind != .Chord || (s.items[i].flags & ms_score.REMOVED) != 0 { continue }
+        notes.clear()
+        let n = s.first_child(chord)
+        let sorted = true
+        for _ in 0..s.chord_rest(chord).notes {
+            if !notes.is_empty() && s.note(notes[notes.len() - 1]).pitch > s.note(n).pitch { sorted = false }
+            notes.push(n)
+            n = s.next(n)
+        }
+        if sorted { continue }
+        // Insertion keeps equal pitches in order.
+        for k in 1..notes.len() {
+            let j = k
+            while j > 0 && s.note(notes[j - 1]).pitch > s.note(notes[j]).pitch {
+                notes.swap(j - 1, j)
+                j -= 1
+            }
+        }
+        let count = s.chord_rest(chord).notes
+        for id in notes { s.detach(id) }
+        let prev = ms_score.NO_ITEM
+        for id in notes {
+            s.insert_after(chord, prev, id)
+            prev = id
+        }
+        let row = s.at(chord)
+        s.chord_rests[row].notes = count
+    }
+}

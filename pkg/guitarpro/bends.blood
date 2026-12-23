@@ -1,0 +1,595 @@
+namespace ms_guitarpro
+
+// Bends (guitarbendimport/): the file has a graph of the pitch over the length of a note. Where it moves, a
+// guitar bend goes to the next note tied to this one, or to a grace note after it if there is none.
+
+/// The end of a note in the time of its graph.
+const GRAPH_END: i32 = 60
+
+/// Pitches are in hundredths of a tone and a half: 25 is a quarter tone.
+@derive(Copy)
+struct BendPoint {
+    time: i32
+    pitch: i32
+}
+
+/// A move from one pitch to another and how long that is held.
+@derive(Copy)
+struct Move {
+    start: i32
+    middle: i32
+    end: i32
+    from: i32
+    to: i32
+}
+
+@derive(Copy, Eq)
+enum BendKind {
+    Normal
+    /// The note starts bent.
+    Prebend
+    /// It is a tied note that goes on bent.
+    Hold
+    Slight
+}
+
+@derive(Copy, Eq)
+enum Joint {
+    /// The bends end on grace notes.
+    None
+    /// The bend of the note goes to the note it is tied to.
+    Main
+    /// The last bend does.
+    LastGrace
+}
+
+struct Graph {
+    note: ms_score.ItemId = ms_score.NO_ITEM
+    moves: Vec<Move> = []
+    kind: BendKind = .Normal
+    /// Where it starts.
+    time: i32 = 0
+    pitch: i32 = 0
+    joint: Joint = .None
+}
+
+/// A chord of a chain of ties, with what is known of its notes.
+struct Link {
+    chord: ms_score.ItemId
+    graphs: Vec<(ms_score.ItemId, Graph)> = []
+}
+
+/// A bend to write. `from` and `to` say when it moves, as parts of the note's length.
+@derive(Copy)
+struct Bend {
+    note: ms_score.ItemId
+    quarters: i32
+    from: f64
+    to: f64
+}
+
+/// The bends of a note over grace notes, and the end of one more to the note it is tied to.
+struct Chain {
+    note: ms_score.ItemId
+    bends: Vec<Bend> = []
+    last: Option<f64> = .None
+}
+
+struct Bends {
+    graphs: Vec<Graph> = []
+}
+
+@derive(Copy, Eq)
+enum Step {
+    None
+    Same
+    Hold
+    Jump
+    Up
+    Down
+}
+
+fn step(a: BendPoint, b: BendPoint) -> Step {
+    if a.pitch == b.pitch { return if a.time == b.time { .Same } else { .Hold } }
+    if a.time == b.time { .Jump } else if a.pitch < b.pitch { .Up } else { .Down }
+}
+
+/// Splits a graph into moves (BendInfoConverter::fillBendInfo).
+fn graph(points: [BendPoint]) -> Graph {
+    let g = Graph {}
+    let prev: Step = .None
+    for i in 0..points.len() - 1 {
+        let a = points[i]
+        let b = points[i + 1]
+        let now = step(a, b)
+        if now == .Same { continue }
+        let n = g.moves.len()
+        if n > 0 && now == prev {
+            g.moves[n - 1].middle = b.time
+            g.moves[n - 1].end = b.time
+            g.moves[n - 1].to = b.pitch
+            continue
+        }
+        if n == 0 {
+            g.time = a.time
+            g.pitch = a.pitch
+            if a.pitch > 0 { g.kind = .Prebend }
+        }
+        if now is .Up | .Down {
+            g.moves.push(Move { start: a.time, middle: b.time, end: b.time, from: a.pitch, to: b.pitch })
+        } else if n > 0 {
+            g.moves[n - 1].middle = g.moves[n - 1].end
+            g.moves[n - 1].end = b.time
+            g.moves[n - 1].to = b.pitch
+        }
+        prev = now
+    }
+    let n = g.moves.len()
+    if n > 0 { g.moves[n - 1].end = GRAPH_END }
+    for i in 0..n { if g.moves[i].end - g.moves[i].middle == 1 { g.moves[i].middle = g.moves[i].end } }
+    if n == 1 && g.kind == .Normal && g.moves[0].to - g.moves[0].from == 25 { g.kind = .Slight }
+    g
+}
+
+/// Keeps the bend of a note until all notes and ties are known.
+fn Bends.collect(mut b: Bends, s: ms_score.Score, note: ms_score.ItemId, points: [BendPoint]) {
+    if points.len() < 2 { return }
+    let top = std.i32.MIN
+    for p in points { top = std.num.max(top, p.pitch) }
+    if top == 0 { return }
+    let g = graph(points)
+    g.note = note
+    b.graphs.push(move g)
+}
+
+fn chord_notes(s: ms_score.Score, chord: ms_score.ItemId) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        out.push(n)
+        n = s.next(n)
+    }
+    out
+}
+
+fn index_in(notes: [ms_score.ItemId], note: ms_score.ItemId) -> u64 {
+    for i in 0..notes.len() { if notes[i] == note { return i } }
+    notes.len()
+}
+
+fn Link.find(l: Link, note: ms_score.ItemId) -> Option<u64> {
+    for i in 0..l.graphs.len() { if l.graphs[i].0 == note { return .Some(i) } }
+    .None
+}
+
+/// The entry of a note, made if there is none.
+fn Link.entry(mut l: Link, note: ms_score.ItemId) -> u64 {
+    if l.find(note) is .Some(i) { return i }
+    l.graphs.push((note, Graph {}))
+    l.graphs.len() - 1
+}
+
+fn tied_to(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let tie = s.note(note).tie_for
+    if tie.ok() { s.spanner(tie).end } else { ms_score.NO_ITEM }
+}
+
+/// Where a note is in the score, to go through bends in order.
+fn place_of(s: ms_score.Score, note: ms_score.ItemId) -> (u64, ms_score.Fraction, u64) {
+    (s.track(note), s.tick(note), index_in(chord_notes(s, s.parent(note)), note))
+}
+
+fn sort_by_place<T>(s: ms_score.Score, move list: Vec<T>, note: (T) -> ms_score.ItemId) -> Vec<T> {
+    let keyed: Vec<((u64, ms_score.Fraction, u64), T)> = []
+    for x in move list { keyed.push((place_of(s, note(x)), move x)) }
+    keyed.sort_by { a, b =>
+        let (x, y) = (a.0, b.0)
+        if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { x.2.cmp(y.2) }
+    }
+    let out: Vec<T> = []
+    for (_, x) in move keyed { out.push(move x) }
+    out
+}
+
+/// What there is to write: notes that start bent, quarter tones, chains of grace notes, and bends between
+/// tied notes.
+struct Plan {
+    pre: Vec<Bend> = []
+    slight: Vec<Bend> = []
+    chains: Vec<Chain> = []
+    tied: Vec<Bend> = []
+}
+
+/// Adds the bends to the score.
+fn Bends.apply(mut b: Bends, mut s: ms_score.Score) {
+    if b.graphs.is_empty() { return }
+    let plan = b.plan(s)
+    for x in plan.pre { put_prebend(mut s, x) }
+    for x in plan.slight { if put_bend(mut s, .SlightBend, x.note, x.note) is .Some(id) { set_times(mut s, id, x.from, x.to) } }
+    let i: u64 = 0
+    while i < plan.chains.len() {
+        // The chains of a chord share its grace notes.
+        let chord = s.parent(plan.chains[i].note)
+        let end = i
+        let most: u64 = 0
+        while end < plan.chains.len() && s.parent(plan.chains[end].note) == chord {
+            most = std.num.max(most, plan.chains[end].bends.len())
+            end += 1
+        }
+        let graces: Vec<ms_score.ItemId> = []
+        for _ in 0..most { graces.push(put_grace(mut s, chord, .Grace8After)) }
+        for k in i..end { put_chain(mut s, plan.chains[k], graces) }
+        i = end
+    }
+    for x in plan.tied { put_tied(mut s, x) }
+}
+
+/// BendDataCollector: which bends go to which notes.
+fn Bends.plan(mut b: Bends, s: ms_score.Score) -> Plan {
+    let plan = Plan {}
+    let graphs = sort_by_place(s, std.mem.take(mut b.graphs)) { g => g.note }
+    // By note, those of tied notes that change on the way.
+    let row: Map<ms_score.ItemId, u64> = Map.new()
+    for i in 0..graphs.len() { row.insert(graphs[i].note, i) }
+    let chunks: Vec<Vec<Link>> = []
+    let i: u64 = 0
+    while i < graphs.len() {
+        let chord = s.parent(graphs[i].note)
+        let end = i
+        let links: Vec<Link> = [Link { chord }]
+        while end < graphs.len() && s.parent(graphs[end].note) == chord {
+            links[0].graphs.push((graphs[end].note, graphs[end].clone()))
+            end += 1
+        }
+        let first = chord_notes(s, chord)
+        for k in i..end {
+            let note = tied_to(s, graphs[k].note)
+            while note.ok() {
+                if row.lookup(note) is .Some(at) {
+                    if graphs[at].kind != .Prebend { break }
+                    graphs[at].kind = .Hold
+                    let same = std.num.min(index_in(chord_notes(s, s.parent(note)), note), first.len() - 1)
+                    let e = links[0].entry(first[same])
+                    links[0].graphs[e].1.joint = .Main
+                }
+                let l = link_of(s, mut links, s.parent(note))
+                let e = links[l].entry(note)
+                links[l].graphs[e].1 = Graph {}
+                note = tied_to(s, note)
+            }
+        }
+        chunks.push(move links)
+        i = end
+    }
+    for links in mut chunks { plan.add(s, mut links) }
+    plan.slight = sort_by_place(s, std.mem.take(mut plan.slight)) { x => x.note }
+    plan.pre = sort_by_place(s, std.mem.take(mut plan.pre)) { x => x.note }
+    plan.chains = sort_by_place(s, std.mem.take(mut plan.chains)) { x => x.note }
+    plan.tied = sort_by_place(s, std.mem.take(mut plan.tied)) { x => x.note }
+    plan
+}
+
+/// The link of a chord, in the order of time.
+fn link_of(s: ms_score.Score, mut links: Vec<Link>, chord: ms_score.ItemId) -> u64 {
+    let at = links.len()
+    while at > 0 && s.tick(links[at - 1].chord) > s.tick(chord) { at -= 1 }
+    if at > 0 && links[at - 1].chord == chord { return at - 1 }
+    links.push(Link { chord })
+    let k = links.len() - 1
+    while k > at {
+        links.swap(k - 1, k)
+        k -= 1
+    }
+    at
+}
+
+fn Plan.add(mut plan: Plan, s: ms_score.Score, mut links: Vec<Link>) {
+    let n = links.len()
+    let first = chord_notes(s, links[0].chord)
+    for at in 0..first.len() {
+        let e = links[0].find(first[at]) ?? continue
+        let moves = links[0].graphs[e].1.moves.len()
+        if n >= moves && n > 1 { spread(s, mut links, e, at) }
+        else if s.note(first[at]).tie_for.ok() {
+            // The last grace note goes to the next tied note.
+            let notes = chord_notes(s, links[n - 1].chord)
+            let last = links[n - 1].entry(notes[std.num.min(at, notes.len() - 1)])
+            links[n - 1].graphs[last].1.joint = if moves > 1 { .LastGrace } else { .Main }
+        }
+    }
+    for l in 0..n {
+        for note in chord_notes(s, links[l].chord) {
+            if links[l].find(note) is .Some(e) { plan.add_note(links[l].graphs[e].1, n == 1) }
+        }
+    }
+}
+
+/// Gives the moves after the first to the tied notes (moveSegmentsToTiedNotes).
+fn spread(s: ms_score.Score, mut links: Vec<Link>, e: u64, at: u64) {
+    links[0].graphs[e].1.joint = .Main
+    let moves = links[0].graphs[e].1.moves.clone()
+    for i in 1..moves.len() {
+        let notes = chord_notes(s, links[i].chord)
+        if at >= notes.len() { return }
+        let to = links[i].find(notes[at]) ?? return
+        links[i].graphs[to].1.moves.push(moves[i])
+        links[i].graphs[to].1.joint = .Main
+        links[i].graphs[to].1.note = notes[at]
+    }
+    links[0].graphs[e].1.moves.truncate(1)
+    if links.len() != moves.len() { return }
+    // The last note has no other to go to.
+    let last = links.len() - 1
+    for k in 0..links[last].graphs.len() { links[last].graphs[k].1.joint = .None }
+}
+
+fn Plan.add_note(mut plan: Plan, g: Graph, alone: bool) {
+    if !g.note.ok() { return }
+    if g.kind == .Slight && alone { return plan.slight.push(bend_of(g, 0)) }
+    if g.kind == .Prebend { plan.pre.push(Bend { note: g.note, quarters: g.pitch / 25, from: 0.0, to: 1.0 }) }
+    for i in 0..g.moves.len() {
+        let b = bend_of(g, i)
+        if g.joint == .Main {
+            // The last word on a note counts.
+            let same = for k in 0..plan.tied.len() { if plan.tied[k].note == g.note { break k } } else { plan.tied.len() }
+            if same < plan.tied.len() { plan.tied[same] = b } else { plan.tied.push(b) }
+            continue
+        }
+        let c = for k in 0..plan.chains.len() { if plan.chains[k].note == g.note { break k } } else { plan.chains.len() }
+        if c == plan.chains.len() { plan.chains.push(Chain { note: g.note }) }
+        if g.joint == .LastGrace && i + 1 == g.moves.len() { plan.chains[c].last = .Some(b.to) } else { plan.chains[c].bends.push(b) }
+    }
+}
+
+fn bend_of(g: Graph, i: u64) -> Bend {
+    let m = g.moves[i]
+    let before = if i == 0 { g.time } else { 0 }
+    let whole = (m.end - m.start + before).to_f64()
+    Bend { note: g.note, quarters: m.to / 25, from: before.to_f64() / whole, to: (before + m.middle - m.start).to_f64() / whole }
+}
+
+// ---------------------------------------------------------------- writing (BendDataProcessor)
+
+/// A grace chord without a stem. Each goes before the others.
+fn put_grace(mut s: ms_score.Score, chord: ms_score.ItemId, kind: ms_score.GraceType) -> ms_score.ItemId {
+    let id = s.create(.Chord, s.track(chord))
+    set_duration(mut s, id, ms_score.Duration.new(.VEighth, 0), ms_score.Fraction.new(1, 8))
+    let row = s.at(id)
+    s.chord_rests[row].grace = kind
+    without_stem(mut s, id)
+    s.insert_after(chord, last_note(s, chord), id)
+    id
+}
+
+fn without_stem(mut s: ms_score.Score, chord: ms_score.ItemId) {
+    s.set(chord, .NoStem, .Bool(true))
+    let row = s.at(chord)
+    s.chord_rests[row].beam_mode = .None
+}
+
+fn set_times(mut s: ms_score.Score, bend: ms_score.ItemId, from: f64, to: f64) {
+    s.set(bend, .BendStartTimeFactor, .Real(from))
+    s.set(bend, .BendEndTimeFactor, .Real(to))
+}
+
+/// The bend that ends on a note.
+fn bend_back(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let id = s.note(note).spanners_back
+    while id.ok() && s.kind(id) != .GuitarBend { id = s.spanner(id).next_back }
+    id
+}
+
+fn bend_type(s: ms_score.Score, bend: ms_score.ItemId) -> ms_score.GuitarBendType {
+    ms_score.GuitarBendType.at(s.item(bend).sub.to_u64()) ?? .Bend
+}
+
+/// Score::addGuitarBend, for bends whose notes are there. A note has one bend, and no slide besides it.
+fn put_bend(mut s: ms_score.Score, ty: ms_score.GuitarBendType, from: ms_score.ItemId, to: ms_score.ItemId) -> Option<ms_score.ItemId> {
+    let grace = s.chord_rest(s.parent(from)).grace != .Normal
+    if ty != .PreBend {
+        if s.child(from, .GuitarBend).ok() || ty == .Bend && s.child(from, .Glissando).ok() { return .None }
+    }
+    if ty == .Bend {
+        let back = s.note(to).spanners_back
+        while back.ok() {
+            if s.kind(back) is .Glissando | .GuitarBend { return .None }
+            back = s.spanner(back).next_back
+        }
+    }
+    let id = s.create(.GuitarBend, s.track(from))
+    let shown: ms_score.GuitarBendType = if ty == .Bend && grace { .GraceNoteBend } else { ty }
+    s.items[id.index()].sub = shown.index().to_u16()
+    note_line(mut s, id, from, to)
+    if ty == .Bend { refret_bend(mut s, from, to) }
+    .Some(id)
+}
+
+fn fret_on(s: ms_score.Score, note: ms_score.ItemId, string: i32) -> i32 {
+    s.instrument(s.staff_of(note), s.tick(note)).strings.fret(s.note(note).pitch, string) ?? -1
+}
+
+/// An open string can't be bent, so its note goes to the next one; the bend ends on the string it starts on.
+fn refret_bend(mut s: ms_score.Score, from: ms_score.ItemId, to: ms_score.ItemId) {
+    let row = s.at(from)
+    if s.notes[row].fret == 0 { refret(mut s, from, s.notes[row].string + 1) }
+    if s.note(to).string != s.notes[row].string { refret(mut s, to, s.notes[row].string) }
+}
+
+fn refret(mut s: ms_score.Score, note: ms_score.ItemId, string: i32) {
+    let fret = fret_on(s, note, string)
+    let row = s.at(note)
+    s.notes[row].string = string
+    s.notes[row].fret = fret
+}
+
+/// Moves a note by a step of the key, as far from the scale as it was (Note::transposeDiatonic).
+fn move_step(mut s: ms_score.Score, note: ms_score.ItemId, by: i32) {
+    let key = s.key(s.staff_of(note), s.tick(note))
+    let n = s.note(note)
+    let (step, alter) = ms_score.note_step(n.pitch, n.tpc1, key)
+    let row = s.at(note)
+    s.notes[row].pitch = std.num.clamp(ms_score.step_pitch(step + by, key) + alter, 0, 127)
+    let tpc = ms_score.tpc_of_step_in_key((step + by + 7) % 7, key) + alter * 7
+    s.notes[row].tpc1 = tpc
+    s.notes[row].tpc2 = tpc
+}
+
+fn set_pitch(mut s: ms_score.Score, note: ms_score.ItemId, pitch: i32) {
+    let row = s.at(note)
+    s.notes[row].pitch = std.num.clamp(pitch, 0, 127)
+    spell_as(mut s, note, s.concert_key(s.staff_of(note), s.tick(note)), ms_score.SPELL_NEAREST)
+}
+
+/// GuitarBend::setEndNotePitch: the pitch a bend ends on, and a quarter tone more or not.
+fn end_on(mut s: ms_score.Score, bend: ms_score.ItemId, pitch: i32, quarter: bool) {
+    let note = s.spanner(bend).end
+    let staff = s.staff_of(note)
+    let tpc = ms_score.pitch_to_tpc(pitch, s.concert_key(staff, s.tick(note)), ms_score.SPELL_NEAREST)
+    let alter = ms_score.tpc_alter(tpc)
+    let sign: ms_score.AccidentalType = match alter {
+        0 => if quarter { .SharpArrowDown } else { .Natural }
+        -1 => if quarter { .FlatArrowUp } else { .Flat }
+        1 => if quarter { .SharpArrowUp } else { .Sharp }
+        -2 => if quarter { .Flat2ArrowUp } else { .Flat2 }
+        2 => if quarter { .Sharp2ArrowUp } else { .Sharp2 }
+        _ => .None
+    }
+    if quarter {
+        set_pitch_tied(mut s, note, pitch)
+        // The note is then where its sign says, which counts in whole semitones.
+        let row = s.at(note)
+        let step = ms_score.staff_step(s.notes[row].pitch, s.notes[row].tpc1)
+        put_sign(mut s, note, sign)
+        s.notes[row].pitch = ms_score.step_pitch(step, 0)
+        s.notes[row].tpc1 = ms_score.tpc_of_step(step % 7, 0)
+        s.notes[row].tpc2 = s.notes[row].tpc1
+        return
+    }
+    // A sign that says what holds already stays as a reminder; the others are up to the layout.
+    let n = s.note(note)
+    let step = ms_score.staff_step(n.pitch, n.tpc1)
+    let now = if n.tie_back.ok() && !n.accidental.ok() { 0 } else { s.accidentals_at(s.segment_of(note), staff, note).at(step) }
+    if alter == now || ms_score.step_pitch(step, 0) + alter == n.pitch { put_sign(mut s, note, sign) }
+    set_pitch_tied(mut s, note, pitch)
+}
+
+fn put_sign(mut s: ms_score.Score, note: ms_score.ItemId, sign: ms_score.AccidentalType) {
+    if sign == .None { return }
+    let old = s.note(note).accidental
+    if old.ok() { s.remove(old) }
+    let id = s.create(.Accidental, s.track(note))
+    s.items[id.index()].sub = sign.index().to_u16()
+    s.set(id, .AccidentalRole, .Int(ms_score.AccidentalRole.User.to_int()))
+    s.add(note, id)
+}
+
+fn set_pitch_tied(mut s: ms_score.Score, note: ms_score.ItemId, pitch: i32) {
+    let n = note
+    while n.ok() {
+        set_pitch(mut s, n, pitch)
+        n = tied_to(s, n)
+    }
+}
+
+/// A note that starts bent: a grace note has the pitch it is fingered at.
+fn put_prebend(mut s: ms_score.Score, b: Bend) {
+    let note = b.note
+    let chord = s.parent(note)
+    // The pitches only matter for the frets, until they are set below.
+    move_step(mut s, note, 1)
+    if bend_back(s, note).ok() { return }
+    let grace = ms_score.NO_ITEM
+    let c = s.after_notes(chord)
+    while c.ok() && s.kind(c) == .Chord {
+        if !s.chord_rest(c).grace.is_after() { grace = c }
+        c = s.next(c)
+    }
+    if grace.ok() { without_stem(mut s, grace) } else { grace = put_grace(mut s, chord, .Appoggiatura) }
+    let id = s.create(.Note, s.track(note))
+    let row = s.at(id)
+    let n = s.note(note)
+    s.notes[row] = ms_score.Note { pitch: n.pitch, tpc1: n.tpc1, tpc2: n.tpc2, fret: n.fret, string: n.string, head: n.head }
+    s.add_note(grace, id)
+    move_step(mut s, id, -1)
+    let string = s.note(note).string
+    if fret_on(s, id, string) <= 0 {
+        string += 1
+        refret(mut s, note, string)
+    }
+    refret(mut s, id, string)
+    let bend = put_bend(mut s, .PreBend, id, note) ?? return
+    move_step(mut s, note, -1)
+    set_times(mut s, bend, b.from, b.to)
+    set_pitch(mut s, note, s.note(note).pitch + b.quarters / 2)
+    end_on(mut s, bend, s.note(note).pitch, b.quarters % 2 != 0)
+    set_pitch(mut s, id, s.note(note).pitch - b.quarters / 2)
+}
+
+/// The note a run of bends starts from (GuitarBend::startNoteOfChain).
+fn chain_start(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let start = note
+    loop {
+        let n = start
+        while s.note(n).tie_back.ok() { n = s.spanner(s.note(n).tie_back).start }
+        let back = bend_back(s, n)
+        if !back.ok() || bend_type(s, back) == .SlightBend { return start }
+        start = s.spanner(back).start
+    }
+}
+
+fn put_chain(mut s: ms_score.Score, c: Chain, graces: [ms_score.ItemId]) {
+    let note = c.note
+    for i in 0..c.bends.len() {
+        let b = c.bends[i]
+        let next = s.create(.Note, s.track(note))
+        let row = s.at(next)
+        s.notes[row].pitch = std.num.clamp(s.note(note).pitch + b.quarters / 2, 0, 127)
+        s.add_note(graces[i], next)
+        set_pitch(mut s, next, s.note(next).pitch)
+        let bend = put_bend(mut s, .Bend, note, next) ?? break
+        end_on(mut s, bend, s.note(chain_start(s, note)).pitch + b.quarters / 2, b.quarters % 2 != 0)
+        set_times(mut s, bend, b.from, b.to)
+        note = next
+    }
+    let to = tied_to(s, c.note)
+    if c.last is .Some(end) && to.ok() {
+        drop_tie(mut s, c.note)
+        if put_bend(mut s, .Bend, note, to) is .Some(bend) { s.set(bend, .BendEndTimeFactor, .Real(end)) }
+    }
+}
+
+fn drop_tie(mut s: ms_score.Score, from: ms_score.ItemId) {
+    let tie = s.note(from).tie_for
+    if !tie.ok() { return }
+    let to = s.at(s.spanner(tie).end)
+    s.notes[to].tie_back = ms_score.NO_ITEM
+    s.remove(tie)
+}
+
+/// A bend in place of a tie. The notes it leads to are in parentheses, as they aren't struck.
+fn put_tied(mut s: ms_score.Score, b: Bend) {
+    let end = tied_to(s, b.note)
+    if !end.ok() { return }
+    let bend = put_bend(mut s, .Bend, b.note, end) ?? return
+    end_on(mut s, bend, s.note(chain_start(s, b.note)).pitch + b.quarters / 2, b.quarters % 2 != 0)
+    set_times(mut s, bend, b.from, b.to)
+    drop_tie(mut s, b.note)
+    let both = ms_score.ParenthesesMode.Both.to_int()
+    s.set(end, .HasParentheses, .Int(both))
+    let next = tied_to(s, end)
+    while next.ok() {
+        set_pitch(mut s, next, s.note(end).pitch)
+        s.set(next, .HasParentheses, .Int(both))
+        next = tied_to(s, next)
+    }
+}
+
+test "a graph is split where the pitch turns" {
+    let g = graph([BendPoint { time: 0, pitch: 0 }, BendPoint { time: 15, pitch: 100 }, BendPoint { time: 30, pitch: 100 },
+        BendPoint { time: 45, pitch: 0 }, BendPoint { time: 60, pitch: 0 }])
+    assert g.kind == .Normal && g.moves.len() == 2
+    assert g.moves[0].middle == 15 && g.moves[0].end == 30 && g.moves[0].to == 100
+    assert g.moves[1].start == 30 && g.moves[1].middle == 45 && g.moves[1].end == 60 && g.moves[1].to == 0
+    assert graph([BendPoint { time: 0, pitch: 0 }, BendPoint { time: 60, pitch: 25 }]).kind == .Slight
+    assert graph([BendPoint { time: 0, pitch: 100 }, BendPoint { time: 60, pitch: 100 }]).kind == .Prebend
+}

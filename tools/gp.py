@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Compares Guitar Pro imports with the reference's, but for what only a layout adds.
+
+usage: tools/gp.py [-v] FILE...    (references: tools/compare.sh mscx FILE...)
+"""
+import collections, difflib, glob, hashlib, os, subprocess, sys, tempfile
+import xml.etree.ElementTree as ET
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CACHE = "reference/cache/mscx"
+# What the reference's layout puts into the file, and identities.
+DROP = {"eid", "velocity", "Beam", "programVersion", "programRevision", "LastEID", "Division", "NoteDot", "Stem", "StemSlash", "Hook"}
+
+
+def lines(el, depth, out):
+    if el.tag in DROP or el.tag == "metaTag" and el.get("name") in ("creationDate", "platform"):
+        return
+    if el.tag == "Accidental" and el.find("role") is None:
+        return
+    if el.tag == "text":
+        s = ET.tostring(el, encoding="unicode").strip()
+        out.append("  " * depth + s.replace('<font face="Edwin"/>', "").replace('<font face="FreeSerif"/>', ""))
+        return
+    attrs = "".join(' %s="%s"' % kv for kv in el.attrib.items())
+    if len(el) == 0:
+        out.append("  " * depth + "<%s%s>%s" % (el.tag, attrs, (el.text or "").strip()))
+        return
+    out.append("  " * depth + "<%s%s>" % (el.tag, attrs))
+    for c in el:
+        lines(c, depth + 1, out)
+
+
+def normal(path):
+    out = []
+    lines(ET.parse(path).getroot(), 0, out)
+    return out
+
+
+def reference(path):
+    stem, ext = os.path.splitext(os.path.basename(path))
+    found = glob.glob("%s/%s_%s_*.mscx" % (glob.escape(CACHE), glob.escape(stem), ext[1:]))
+    return found[0] if found else None
+
+
+def main():
+    verbose = "-v" in sys.argv
+    files = [a for a in sys.argv[1:] if a != "-v"]
+    same, tags = 0, collections.Counter()
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, f in enumerate(files):
+            ref = reference(f)
+            out = "%s/%d.mscx" % (tmp, i)
+            r = subprocess.run([ROOT + "/app/bscore/bscore", "-F", "-t", "-o", out, f], capture_output=True, text=True, timeout=60)
+            if ref is None or not os.path.exists(out):
+                ok = ref is None and not os.path.exists(out)
+                same += ok
+                if not ok:
+                    print("%-46s %s" % (os.path.basename(f), "only we read it" if ref is None else "failed: " + r.stderr.strip()[-160:]))
+                continue
+            d = [x for x in difflib.unified_diff(normal(ref), normal(out), lineterm="", n=2 if verbose else 0) if not x.startswith(("---", "+++", "@@")) or verbose and x.startswith("@@")]
+            changes = [x for x in d if x[0] in "+-"]
+            if not changes:
+                same += 1
+                continue
+            print("%-46s %d" % (os.path.basename(f), len(changes)))
+            if verbose:
+                print("\n".join(d[:400]))
+            for t in {x[0] + x[1:].strip().split(">")[0].split(" ")[0] + ">" for x in changes}:
+                tags[t] += 1
+    print("%d of %d the same" % (same, len(files)))
+    for t, n in tags.most_common(25):
+        print("%5d %s" % (n, t))
+
+
+main()
