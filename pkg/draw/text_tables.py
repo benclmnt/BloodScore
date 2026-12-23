@@ -173,24 +173,30 @@ def compositions(cmap):
 
 
 def mark_tables(font, pack, signed):
-    """GPOS mark-to-base. Keep shared base classes rather than materializing
-    thousands of mark/base pairs.
+    """GPOS mark-to-base and mark-to-mark. Preserve lookup order: FreeSerif's
+    Cyrillic mark-to-base can override an earlier mark-to-mark attachment.
+    Keep shared anchor classes rather than materializing all pairs.
     """
     def anchor(a):
         return signed(a.XCoordinate, 2, 1) + signed(a.YCoordinate, 2, 1)
 
     tables = []
-    for lookup in lookups(font, 'GPOS', {'mark'}, {'latn', 'grek', 'cyrl'}):
-        assert lookup.LookupType == 4 and lookup.LookupFlag == 0
+    for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, {'latn', 'grek', 'cyrl', 'musc'}):
+        assert lookup.LookupType in (4, 6) and lookup.LookupFlag == 0
+        stacked = lookup.LookupType == 6
         for sub in lookup.SubTable:
+            if stacked:
+                children = list(zip(sub.Mark1Coverage.glyphs, sub.Mark1Array.MarkRecord))
+                parents = list(zip(sub.Mark2Coverage.glyphs, (r.Mark2Anchor for r in sub.Mark2Array.Mark2Record)))
+            else:
+                children = list(zip(sub.MarkCoverage.glyphs, sub.MarkArray.MarkRecord))
+                parents = list(zip(sub.BaseCoverage.glyphs, (r.BaseAnchor for r in sub.BaseArray.BaseRecord)))
             for cls in range(sub.ClassCount):
-                marks = [(g, r.MarkAnchor) for g, r in zip(sub.MarkCoverage.glyphs, sub.MarkArray.MarkRecord)
-                         if r.Class == cls and font['hmtx'][g][0] == 0]
-                bases = [(g, r.BaseAnchor[cls]) for g, r in zip(sub.BaseCoverage.glyphs, sub.BaseArray.BaseRecord)
-                         if r.BaseAnchor[cls]]
+                marks = [(g, r.MarkAnchor) for g, r in children if r.Class == cls]
+                bases = [(g, anchors[cls]) for g, anchors in parents if anchors[cls]]
                 if not marks or not bases:
                     continue
-                tables.append(pack(len(marks), 2) + pack(len(bases), 2))
+                tables.append(pack(stacked, 1) + pack(len(marks), 2) + pack(len(bases), 2))
                 for group in (marks, bases):
                     items = sorted((font.getGlyphID(g), a) for g, a in group)
                     tables.append(''.join(pack(g, 3) + anchor(a) for g, a in items))
@@ -235,10 +241,16 @@ def generate(module, fonts, pack, signed):
         offsets = {'': 0}
         pairs = pack(0, 2)
         data = []
+        classes = font['GDEF'].table.GlyphClassDef if 'GDEF' in font else None
         for code, g in entries:
             gid = font.getGlyphID(g)
             box = raw.boundingRect(gid)
-            values = (font['hmtx'][g][0], box.x(), -box.bottom(), box.width(), box.height())
+            # Negative widths retain the nominal hmtx for Qt bearings but
+            # encode a zero shaped advance for GDEF marks (e.g. note stems).
+            width = font['hmtx'][g][0]
+            if classes and classes.classDefs.get(g) == 3:
+                width = -width
+            values = (width, box.x(), -box.bottom(), box.width(), box.height())
             row = ''.join(rows[gid])
             if row not in offsets:
                 offsets[row] = len(pairs)
