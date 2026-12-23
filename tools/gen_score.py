@@ -510,7 +510,7 @@ def gen_legacy_styles():
         blank = full_style(work, '<museScore version="4.70"><Style></Style></museScore>')
         for version, name in LEGACY:
             text = open(os.path.join(SRC, f"data/styles/legacy-style-defaults-{name}.mss"), encoding="utf-8").read()
-            named = {e.tag for e in ET.fromstring(text)[0]}
+            named = {e.tag: e.text for e in ET.fromstring(text)[0]}
             # Kept out of the run: it would make MuseScore leave out every setting we ask for.
             full = full_style(work, re.sub(r"<defaultsVersion>.*?</defaultsVersion>", "", text))
             start = len(rows)
@@ -524,7 +524,11 @@ def gen_legacy_styles():
                 if sid not in named and ET.tostring(e).strip() == ET.tostring(blank[sid]).strip():
                     continue
                 v = f".Real({num(e.text)} * DPMM)" if sid == "spatium" else style_literal(e, STYLE_TYPES[sid])
-                if not same_value(v, STYLE_VALUES[sid]):
+                # A real explicitly present in the source has that exact value, not
+                # the more precise modern default that prints the same at six digits.
+                # This matters when converting page margins to MusicXML tenths.
+                explicit = STYLE_TYPES[sid] == "REAL" and named.get(sid) == e.text
+                if v != STYLE_VALUES[sid] and (explicit or not same_value(v, STYLE_VALUES[sid])):
                     rows.append((i, v))
             ranges.append((version, start, len(rows)))
     out = [f"/// File version and rows of LEGACY_ROWS.\nconst LEGACY_STYLES: [(i32, u64, u64); {len(ranges)}] = [\n"]
