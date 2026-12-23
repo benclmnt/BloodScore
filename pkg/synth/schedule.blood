@@ -34,14 +34,30 @@ priv fn FrameClock.advance(mut clock: FrameClock, tick: i64) fails { Error } {
     clock.tick = tick
 }
 
+// The fractional end of a gate (e.g. 99% of 480 = 475.2) can move
+// release into the next FluidSynth block. Include the carried fraction
+// of the current tick without moving the underlying whole-tick clock.
+priv fn FrameClock.score_frame(c: FrameClock, subtick: u16) -> u64 fails { Error } {
+    if subtick >= 1000 { fail .InvalidTime }
+    let u = subtick.to_u64()
+    let offset = (c.numerator / 1000) * u + ((c.numerator % 1000) * u) / 1000
+    let frames = (c.phase + offset) / c.denominator
+    // fluid_synth_write_float renders whole blocks and drains any
+    // buffered frames before processing new events. Round the absolute
+    // position, never the individual tempo intervals.
+    if c.frame > std.u64.MAX - (BLOCK - 1) - frames { fail .TooLarge }
+    ((c.frame + frames + BLOCK - 1) / BLOCK) * BLOCK
+}
+
 @derive(Copy)
 priv struct Point {
     tick: i64
+    subtick: u16 = 0
     tempo: u32 = 0
     channel: u8 = 0
     kind: u8 = 0
     percussion: bool = false
-    send: f32 = 0.0
+    lane: u16 = 0
     a: u8 = 0
     b: u8 = 0
 }
@@ -58,11 +74,10 @@ priv fn Point.priority(e: Point) -> u8 {
 
 // Stable track/event order at equal priority, including program changes.
 // Compact sparse port/channel pairs into the player's 256 voice buses.
-priv fn points(file: ms_midi.File, source: Source = .Midi, options: AudioOptions = AudioOptions {}) -> Vec<Point> fails { Error } {
+priv fn points(file: ms_midi.File, source: Source = .Midi) -> Vec<Point> fails { Error } {
     let out: Vec<Point> = []
     let channels: Map<u16,u8> = Map.new()
-    for staff in 0..file.tracks.len() {
-        let track: view ms_midi.Track = file.tracks[staff]
+    for track in file.tracks {
         let port: u16 = 0
         // ExportMidi emits the initial port *after* the setup controllers.
         for e in track.events {
@@ -90,19 +105,21 @@ priv fn points(file: ms_midi.File, source: Source = .Midi, options: AudioOptions
             if kind == 0xe0 && e.tick < 0 { continue }
             if kind != 0x80 && kind != 0x90 && kind != 0xb0 && kind != 0xc0 && kind != 0xd0 && kind != 0xe0 { continue }
             if e.a > 127 || e.b > 127 { fail .InvalidTime }
-            let key = port * 16 + e.channel().to_u16()
+            // A score can put several patches on the same channel number
+            // on different ports. SMF setup repeats the primary port, but
+            // the original lane is still available before serialization.
+            let key = if source is .Score { e.lane } else { port * 16 + e.channel().to_u16() }
             let channel = if channels.lookup(key) is .Some(id) { id } else {
                 if channels.len() >= 256 { fail .TooManyChannels }
                 let id = channels.len().to_u8()
                 channels.insert(key, id)
                 id
             }
-            let send = if source is .Score && e.note_on() { options.send(staff, e.channel()) } else { 0.0 }
-            out.push(Point { tick: e.tick, channel, kind, percussion: e.channel() == 9, a: e.a, b: e.b, send })
+            out.push(Point { tick: e.tick, subtick: e.subtick, channel, kind, percussion: e.channel() == 9, a: e.a, b: e.b, lane: e.lane })
         }
     }
     if source is .Score {
-        out.sort_by { a, b => a.tick.cmp(b.tick).then(a.priority().cmp(b.priority())) }
+        out.sort_by { a, b => a.tick.cmp(b.tick).then(a.subtick.cmp(b.subtick)).then(a.priority().cmp(b.priority())) }
     } else {
         out.sort_by { a, b => a.tick.cmp(b.tick) }
     }
@@ -235,19 +252,12 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
     let patches: Map<u64,u64> = Map.new()
     let expression = if source is .Score { NATURAL_EXPRESSION } else { 127 }
     let states = Vec.filled(256, Setup { expression })
-    for e in points(file, source, options)? {
+    for e in points(file, source)? {
         clock.advance(e.tick)?
         if e.tempo != 0 { clock.numerator = rate.to_u64() * e.tempo.to_u64(); continue }
         let ch = e.channel
         let i = ch.to_u64()
-        // fluid_synth_write_float renders whole blocks and drains any
-        // buffered frames before processing new score events. Round the
-        // absolute position, never the individual tempo intervals.
-        let frame = clock.frame
-        if source is .Score {
-            if frame > std.u64.MAX - (BLOCK - 1) { fail .TooLarge }
-            frame = ((frame + BLOCK - 1) / BLOCK) * BLOCK
-        }
+        let frame = if source is .Score { clock.score_frame(e.subtick)? } else { clock.frame }
         let state = states[i]
         if e.percussion { state.bank = 128 }
         match e.kind {
@@ -256,7 +266,7 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
                 let patch = if state.patch is .Some(index) { index } else {
                     let index = select_patch(bank, mut p, mut patches, state)?
                     state.patch = .Some(index)
-                    p.player.levels[i].send = e.send
+                    if source is .Score { p.player.levels[i].send = options.send(e.lane) }
                     p.push(frame, ch, state.level())
                     index
                 }
