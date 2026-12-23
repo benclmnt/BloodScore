@@ -17,6 +17,7 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 | `pkg/guitarpro` | `ms_guitarpro` | Guitar Pro 1-8 (`.gp3`-`.gp5`, `.gpx`, `.gp`) and PowerTab import |
 | `pkg/capella` | `ms_capella` | Capella (`.cap`) and CapXML (`.capx`) import |
 | `pkg/bww` | `ms_bww` | Bagpipe music (`.bww`) import |
+| `pkg/mei` | `ms_mei` | MEI Basic (`.mei`) export |
 | `pkg/bb` | `ms_bb` | Band-in-a-Box (`.sgu`, `.mgu`) import |
 | `pkg/midi` | `ms_midi` | SMF import/export, playback event rendering (repeats, dynamics, articulations) |
 | `pkg/synth` | `ms_synth` | SF2/SF3 synth, audio export (wav/flac/ogg/mp3), CoreAudio output |

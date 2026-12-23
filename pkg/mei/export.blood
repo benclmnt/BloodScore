@@ -1,0 +1,1216 @@
+namespace ms_mei
+
+// The score as MEI Basic (meiexporter.cpp): the notes by measure, staff and voice, and after them what stands over them.
+
+const HEADER: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-model href="https://music-encoding.org/schema/5.1/mei-basic.rng" type="application/xml" schematypens="http://relaxng.org/ns/structure/1.0"?>
+<?xml-model href="https://music-encoding.org/schema/5.1/mei-basic.rng" type="application/xml" schematypens="http://purl.oclc.org/dsdl/schematron"?>
+"""
+
+pub struct ExportOptions {
+    /// When it is written, as 2026-01-31T12:00:00.
+    pub date: str = ""
+}
+
+/// Something over the notes, and the id of the element it starts at.
+struct Event {
+    item: ms_score.ItemId
+    at: str
+}
+
+/// The beam a chord or rest is under, and whether it is its first or last.
+@derive(Copy)
+struct Beamed {
+    size: u32 = 0
+    first: bool = false
+    last: bool = false
+}
+
+struct Exporter {
+    w: Writer = Writer {}
+    /// Counts the ids made up.
+    ids: u32 = 0
+    sections: u64 = 0
+    measures: u64 = 0
+    staves: u64 = 0
+    layers: u64 = 0
+    /// Segments with key and time signatures in this measure.
+    keys: ms_score.ItemId = ms_score.NO_ITEM
+    times: ms_score.ItemId = ms_score.NO_ITEM
+    events: Vec<Event> = []
+    /// Fermatas over the bar line, and their staves.
+    fermatas: Vec<ms_score.ItemId> = []
+    /// Lines that go on, and where their elements take the id of their end.
+    lines: Vec<(ms_score.ItemId, u64)> = []
+    /// Ids of the elements where lines end, and of the lowest chords of arpeggios across staves.
+    ends: Map<ms_score.ItemId, str> = Map.new()
+    lowest: Map<ms_score.ItemId, str> = Map.new()
+    arpeggios: Map<ms_score.ItemId, ms_score.ItemId> = Map.new()
+    /// Lines by the row of the chord or rest they start or end at.
+    starting: Vec<(u64, ms_score.ItemId)> = []
+    ending: Vec<(u64, ms_score.ItemId)> = []
+    /// Lines that start and end at the same chord or rest.
+    single: Set<ms_score.ItemId> = Set.new()
+    /// From the layout, by row of the chord or note, and of ornaments (above, below).
+    beams: Vec<Beamed> = []
+    accidentals: Vec<ms_score.AccidentalType> = []
+    /// Notes of the chords that aren't in the order they are laid out in.
+    orders: Map<ms_score.ItemId, Vec<ms_score.ItemId>> = Map.new()
+    signs: Map<ms_score.ItemId, (ms_score.AccidentalType, ms_score.AccidentalType)> = Map.new()
+    /// Second chords of tremolos.
+    trembled: Set<ms_score.ItemId> = Set.new()
+}
+
+pub fn encode(s: ms_score.Score, o: ExportOptions) -> Vec<u8> {
+    let layout = ms_layout.lay_out(s)
+    let x = Exporter {}
+    x.index_lines(s)
+    x.index_layout(s, layout)
+    let id = s.meta_tag("xml:id") ?? ""
+    x.ids = seed(id)
+    x.w.buf.push_str(HEADER)
+    x.w.line = true
+    x.w.start("mei")
+    x.w.attr("xmlns", "http://www.music-encoding.org/ns/mei")
+    x.w.attr("xml:id", id)
+    x.w.attr("meiversion", "5.1+basic")
+    x.write_head(s, o)
+    for tag in ["music", "body", "mdiv", "score"] { x.w.start(tag) }
+    x.write_score_def(s, layout)
+    x.sections += 1
+    x.w.start("section")
+    x.w.attr("xml:id", "s${x.sections}")
+    let first = true
+    let (line, page) = (false, false)
+    for p in layout.pages {
+        x.write_break("pb", page)
+        let top = true
+        for i in p.first..p.last {
+            if !top { x.write_break("sb", line) }
+            for k in layout.systems[i].first..layout.systems[i].last {
+                let f = layout.flow[k]
+                if !f.frame {
+                    x.write_measure(s, f, layout.bars[k], first)
+                    first = false
+                    top = false
+                }
+                // Text frames count as line breaks.
+                line = f.line || s.kind(f.item) is .Tbox
+                page = f.page
+            }
+        }
+    }
+    while !x.w.levels.is_empty() { x.w.end() }
+    Writer.finish(std.mem.replace(mut x.w, Writer {}))
+}
+
+fn Exporter.write_break(mut x: Exporter, tag: str, manual: bool) {
+    x.w.start(tag)
+    if manual { x.w.attr("type", "mscore-manual") }
+    x.w.end()
+}
+
+// ---------------------------------------------------------------- what is where
+
+/// The order in which `SpannerMap::findOverlapping` finds lines: those over the middle of the score, then those
+/// before, then those after, and so on in each half.
+fn push_as_tree(mut out: Vec<ms_score.ItemId>, spans: [(i32, i32, ms_score.ItemId)], depth: u64) {
+    if spans.is_empty() { return }
+    if depth == 0 || spans.len() < 64 {
+        for x in spans { out.push(x.2) }
+        return
+    }
+    let (from, to) = (spans[0].0, spans[0].1)
+    for x in spans {
+        from = std.num.min(from, x.0)
+        to = std.num.max(to, x.1)
+    }
+    let middle = (from + to) / 2
+    let left: Vec<(i32, i32, ms_score.ItemId)> = []
+    let right: Vec<(i32, i32, ms_score.ItemId)> = []
+    for x in spans {
+        if x.1 < middle { left.push(x) } else if x.0 > middle { right.push(x) } else { out.push(x.2) }
+    }
+    push_as_tree(mut out, left, depth - 1)
+    push_as_tree(mut out, right, depth - 1)
+}
+
+/// The chord or rest a line along a staff starts or ends at (`Spanner::computeStartElement` and its counterpart).
+fn end_of(s: ms_score.Score, line: ms_score.ItemId, tick: ms_score.Fraction, track: u64) -> ms_score.ItemId {
+    let m = s.measure_at(tick)
+    if !m.ok() { return ms_score.NO_ITEM }
+    let seg = s.find_segment(m, ms_score.SEG_CHORD_REST, tick.sub(s.measure(m).tick))
+    if !seg.ok() { return ms_score.NO_ITEM }
+    let cr = s.el(seg, track)
+    if cr.ok() || s.kind(line) is .Trill | .Hairpin { return cr }
+    let top = track / ms_score.VOICES * ms_score.VOICES
+    for v in 0..ms_score.VOICES {
+        cr = s.el(seg, top + v)
+        if cr.ok() { return cr }
+    }
+    ms_score.NO_ITEM
+}
+
+/// The last chord or rest of a staff, or of one of its voices, that ends by `tick`
+/// (`findChordRestEndingBeforeTickInStaffAndVoice`): where ottavas and trills end.
+fn ending_by(s: ms_score.Score, tick: ms_score.Fraction, from: u64, to: u64) -> ms_score.ItemId {
+    let found = ms_score.NO_ITEM
+    let m = s.measure_at(tick.sub(ms_score.FRACTION_EPS))
+    if !m.ok() { return found }
+    let last = ms_score.FRACTION_ZERO
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() && s.tick(seg) < tick {
+        for t in from..to {
+            let cr = s.el(seg, t)
+            if !cr.ok() { continue }
+            let end = s.tick(cr).add(s.actual_ticks(cr))
+            if end < last || end > tick { continue }
+            found = cr
+            last = end
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    found
+}
+
+/// The chord or rest a line ends at.
+fn line_end(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
+    let line = s.spanner(id)
+    let track = if line.track2 != ms_score.NO_TRACK && s.kind(id).crosses_staves() { line.track2.to_u64() } else { s.track(id) }
+    let top = track / ms_score.VOICES * ms_score.VOICES
+    match s.kind(id) {
+        .Ottava => ending_by(s, line.tick2(), top, top + ms_score.VOICES)
+        .Trill => ending_by(s, line.tick2(), track, track + 1)
+        _ => if line.end.ok() { line.end } else { end_of(s, id, line.tick2(), track) }
+    }
+}
+
+/// The chord or rest a line starts at.
+fn line_start(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
+    if s.spanner(id).start.ok() { s.spanner(id).start } else { end_of(s, id, s.spanner(id).tick, s.track(id)) }
+}
+
+fn Exporter.index_lines(mut x: Exporter, s: ms_score.Score) {
+    let spans: Vec<(i32, i32, ms_score.ItemId)> = []
+    for id in s.spanners { spans.push((s.spanner(id).tick.ticks(), s.spanner(id).tick2().ticks(), id)) }
+    let order: Vec<ms_score.ItemId> = []
+    push_as_tree(mut order, spans, 15)
+    for id in order {
+        if !(s.kind(id) is .Hairpin | .Ottava | .Pedal | .Slur | .HammerOnPullOff | .TappingHalfSlur | .Trill) { continue }
+        let (start, end) = (line_start(s, id), line_end(s, id))
+        // A slur without an end stays where it is (`SlurTieLayout::slurPos`).
+        if !end.ok() && s.kind(id) is .Slur | .HammerOnPullOff { end = start }
+        if start.ok() { x.starting.push((s.at(start), id)) }
+        if start.ok() && start == end { x.single.insert(id) }
+        if end.ok() && end != start { x.ending.push((s.at(end), id)) }
+    }
+    x.starting.sort_by { a, b => a.0.cmp(b.0) }
+    x.ending.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+fn Exporter.index_layout(mut x: Exporter, s: ms_score.Score, layout: ms_layout.Layout) {
+    x.beams = [Beamed {} for _ in 0..s.chord_rests.len()]
+    x.accidentals = [.None for _ in 0..s.notes.len()]
+    for bar in layout.bars {
+        for beam in bar.beams {
+            if beam.strokes != 0 || !bar.has_beam(s, beam) { continue }
+            for i in 0..beam.count {
+                let cr = bar.crs[bar.links[beam.first + i].cr].item
+                if cr.ok() { x.beams[s.at(cr)] = Beamed { size: beam.count, first: i == 0, last: i + 1 == beam.count } }
+            }
+        }
+        for cr in bar.crs {
+            if cr.count < 2 || !cr.item.ok() || !(s.kind(cr.item) is .Chord) { continue }
+            let note = s.first_child(cr.item)
+            for i in cr.notes..cr.notes + cr.count {
+                if bar.els[i].item != note {
+                    x.orders.insert(cr.item, [bar.els[k].item for k in cr.notes..cr.notes + cr.count])
+                    break
+                }
+                note = s.next(note)
+            }
+        }
+        for sign in bar.signs {
+            let pair = x.signs.lookup(sign.ornament) ?? (.None, .None)
+            if sign.above { pair.0 = sign.kind } else { pair.1 = sign.kind }
+            x.signs.insert(sign.ornament, pair)
+        }
+        for e in bar.els {
+            if e.kind is .Accidental && !e.item.ok() && e.of != ms_layout.NONE {
+                let note = bar.els[e.of].item
+                if note.ok() && s.kind(note) is .Note { x.accidentals[s.at(note)] = ms_score.AccidentalType.from_int(e.sub) ?? .None }
+            }
+        }
+    }
+    for i in 1..s.items.len() {
+        let id = ms_score.ItemId { raw: i.to_u32() }
+        if s.kind(id) is .TremoloTwochord && s.spanner(id).end.ok() { x.trembled.insert(s.spanner(id).end) }
+    }
+}
+
+// ---------------------------------------------------------------- ids
+
+/// Where the numbers of ids start, by the id of the score.
+@overflow(wrap)
+fn seed(id: str) -> u32 {
+    let n: u32 = 0
+    let bytes: [u8] = id
+    for b in bytes { n = n * 31 + b.to_u32() }
+    n
+}
+
+/// `MeiExporter::hash`: different for each number.
+@overflow(wrap)
+fn scramble(n: u32) -> u32 {
+    let x = ((n >> 16) ^ n) * 0x45d9f3b
+    x = ((x >> 16) ^ x) * 0x45d9f3b
+    (x >> 16) ^ x
+}
+
+/// A new id for an element, by what it is and a number in base 36.
+@overflow(wrap)
+fn Exporter.new_id(mut x: Exporter, kind: str) -> str {
+    x.ids += 1
+    let n = scramble(x.ids).to_u64()
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let place: u64 = 1
+    while n / place >= 36 { place *= 36 }
+    let out = kind.clone()
+    while place > 0 {
+        let d = n / place % 36
+        out.push(digits[d..d + 1])
+        place /= 36
+    }
+    out
+}
+
+fn Exporter.id(mut x: Exporter, s: ms_score.Score, item: ms_score.ItemId, kind: str) -> str {
+    if s.names.lookup(item) is .Some(name) { return name }
+    x.new_id(kind)
+}
+
+/// Starts an element with the id of `item`.
+fn Exporter.start(mut x: Exporter, s: ms_score.Score, tag: str, item: ms_score.ItemId, kind: str) -> str {
+    let id = x.id(s, item, kind)
+    x.w.start(tag)
+    x.w.attr("xml:id", id)
+    id
+}
+
+// ---------------------------------------------------------------- head
+
+fn Exporter.write_head(mut x: Exporter, s: ms_score.Score, o: ExportOptions) {
+    let head = s.meta_tag("meiHead") ?? ""
+    if !head.is_empty() {
+        x.w.copy_xml(head)
+        return
+    }
+    for t in ["meiHead", "fileDesc", "titleStmt"] { x.w.start(t) }
+    x.w.start("title")
+    let title = s.meta_tag("workTitle") ?? ""
+    if !title.is_empty() {
+        x.w.attr("type", "main")
+        x.w.text(title)
+    }
+    x.w.end()
+    let subtitle = s.meta_tag("subtitle") ?? ""
+    if !subtitle.is_empty() {
+        x.w.start("title")
+        x.w.attr("type", "subordinate")
+        x.w.text(subtitle)
+        x.w.end()
+    }
+    let named = false
+    for role in ["arranger", "composer", "lyricist", "translator"] {
+        let name = s.meta_tag(role) ?? ""
+        if name.is_empty() { continue }
+        if !named { x.w.start("respStmt") }
+        named = true
+        x.w.start("persName")
+        x.w.attr("role", role)
+        x.w.text(name)
+        x.w.end()
+    }
+    if named { x.w.end() }
+    x.w.end()
+    x.w.start("pubStmt")
+    x.w.start("date")
+    x.w.attr("isodate", o.date)
+    x.w.end()
+    let rights = s.meta_tag("copyright") ?? ""
+    if !rights.is_empty() {
+        x.w.start("availability")
+        x.w.text(rights)
+        x.w.end()
+    }
+    for _ in 0..3 { x.w.end() }
+}
+
+fn Exporter.write_score_def(mut x: Exporter, s: ms_score.Score, layout: ms_layout.Layout) {
+    x.w.start("scoreDef")
+    if !s.measures.is_empty() && s.kind(s.measures[0]) is .Vbox { x.write_page_head(s, s.measures[0]) }
+    let m = s.first_measure()
+    if m.ok() {
+        let clefs = header_clefs(s, layout)
+        x.w.start("staffGrp")
+        // How many groups end with each staff.
+        let ends = [0 for _ in 0..s.staves.len()]
+        for part in s.parts {
+            for i in part.staff..part.staff + part.staves {
+                x.write_groups(s, i, mut ends, if part.staves > 1 && i == part.staff { .Some(part.clone()) } else { .None })
+                x.write_staff_def(s, i, m, clefs[i])
+                for _ in 0..ends[i] { x.w.end() }
+            }
+        }
+        x.w.end()
+    }
+    x.w.end()
+}
+
+/// The texts of the frame at the top by where they stand.
+fn Exporter.write_page_head(mut x: Exporter, s: ms_score.Score, frame: ms_score.ItemId) {
+    x.w.start("pgHead")
+    x.w.attr("func", "first")
+    let cells: [Vec<ms_score.ItemId>; 9] = [[], [], [], [], [], [], [], [], []]
+    let c = s.first_child(frame)
+    while c.ok() {
+        if s.kind(c) is .Text {
+            let cell = match s.text_style(c) {
+                .Title | .Subtitle => 1
+                .Composer => 8
+                .Lyricist => 6
+                .InstrumentExcerpt => 0
+                _ => 4
+            }
+            cells[cell].push(c)
+        }
+        c = s.next(c)
+    }
+    for i in 0..9 {
+        if cells[i].is_empty() { continue }
+        x.w.start("rend")
+        x.w.attr("halign", ["left", "center", "right"][i % 3])
+        x.w.attr("valign", ["top", "middle", "bottom"][i / 3])
+        for k in 0..cells[i].len() {
+            let c = cells[i][k]
+            if k > 0 { x.w.empty("lb") }
+            x.w.start("rend")
+            let style = s.text_style(c)
+            x.w.attr("type", style.name())
+            x.w.attr("fontsize", match style { .Title => "x-large", .Subtitle => "large", _ => "" })
+            x.write_lines(s.plain_text(c))
+            x.w.end()
+        }
+        x.w.end()
+    }
+    x.w.end()
+}
+
+/// A text with a `<lb>` between its lines.
+fn Exporter.write_lines(mut x: Exporter, text: str) {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 { x.w.empty("lb") }
+        x.w.text(lines[i])
+    }
+}
+
+/// A text with its lines apart and its symbols in `<rend>`.
+fn Exporter.write_symbols(mut x: Exporter, text: str) {
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 { x.w.empty("lb") }
+        for (symbols, run) in runs_of(lines[i]) {
+            if symbols {
+                x.w.start("rend")
+                x.w.attr("glyph.auth", "smufl")
+            }
+            x.w.text(run)
+            if symbols { x.w.end() }
+        }
+    }
+}
+
+/// The parts of a text that are SMuFL symbols, and those that aren't.
+fn runs_of(text: str) -> Vec<(bool, str)> {
+    let out: Vec<(bool, str)> = []
+    for c in text.chars() {
+        let symbol = c >= 0xE000 && c <= 0xF8FF
+        if out.is_empty() || out[out.len() - 1].0 != symbol { out.push((symbol, "")) }
+        let k = out.len() - 1
+        std.text.push_char(mut out[k].1, c)
+    }
+    out
+}
+
+fn Exporter.write_groups(mut x: Exporter, s: ms_score.Score, staff: u64, mut ends: Vec<i32>, part: Option<ms_score.Part>) {
+    let last: u32 = 0
+    for id in s.staves[staff].brackets { if id.ok() { last = std.num.max(last, s.brackets[s.at(id)].column) } }
+    for column in 0..=last {
+        for id in s.staves[staff].brackets {
+            if !id.ok() || s.brackets[s.at(id)].column != column { continue }
+            let b = s.brackets[s.at(id)]
+            if b.ty is .NoBracket { break }
+            let end = staff.to_i64() + b.span.to_i64() - 1
+            if end >= ends.len().to_i64() || end < 0 { break }
+            ends[end.to_u64()] += 1
+            x.w.start("staffGrp")
+            if s.staves[staff].bar_line_span { x.w.attr("bar.thru", "true") }
+            x.w.attr("symbol", word(BRACKETS, b.ty))
+            if part is .Some(p) && column == last { x.write_part(p) }
+            break
+        }
+    }
+}
+
+/// The names of a part and its sound.
+fn Exporter.write_part(mut x: Exporter, p: ms_score.Part) {
+    if p.instruments.is_empty() { return }
+    let i = p.instrument_at(ms_score.FRACTION_ZERO)
+    if !i.long_names.is_empty() { x.write_name("label", i.long_names[0]) }
+    if !i.short_names.is_empty() { x.write_name("labelAbbr", i.short_names[0]) }
+    let program = if i.channels.is_empty() { -1 } else { i.channels[0].program }
+    if program < 0 { return }
+    x.w.start("instrDef")
+    if program < 128 { x.w.int("midi.instrnum", program.to_i64()) }
+    x.w.end()
+}
+
+fn Exporter.write_name(mut x: Exporter, tag: str, name: ms_score.StaffName) {
+    x.w.start(tag)
+    x.write_lines(ms_score.unescape(name.text))
+    x.w.end()
+}
+
+fn key_word(key: i32) -> str {
+    let n = std.num.min(key.abs(), 7)
+    if key > 0 { "${n}s" } else if key < 0 { "${n}f" } else { "0" }
+}
+
+fn Exporter.write_meter(mut x: Exporter, t: ms_score.TimeSig) {
+    match t.ty {
+        .FourFour => x.w.attr("meter.sym", "common")
+        .AllaBreve => x.w.attr("meter.sym", "cut")
+        _ => {
+            x.w.int("meter.count", t.sig.num.to_i64())
+            x.w.int("meter.unit", t.sig.den.to_i64())
+        }
+    }
+}
+
+/// The first item of a staff in the segment of a kind at the start of a measure.
+fn at_start(s: ms_score.Score, m: ms_score.ItemId, ty: ms_score.SegType, staff: u64) -> ms_score.ItemId {
+    let seg = s.find_segment(m, ty, ms_score.FRACTION_ZERO)
+    if seg.ok() {
+        for v in 0..ms_score.VOICES {
+            let id = s.el(seg, staff * ms_score.VOICES + v)
+            if id.ok() { return id }
+        }
+    }
+    ms_score.NO_ITEM
+}
+
+/// The clefs of the first system by staff. A multimeasure rest there shows none that is in its measures.
+fn header_clefs(s: ms_score.Score, layout: ms_layout.Layout) -> Vec<Option<ms_score.ClefType>> {
+    let out: Vec<Option<ms_score.ClefType>> = [.None for _ in 0..s.staves.len()]
+    for bar in layout.bars {
+        if bar.frame { continue }
+        if bar.mmrest == 0 {
+            for i in 0..out.len() {
+                let pair = s.clef(i, bar.tick)
+                if s.staff_type(i, bar.tick).gen_clef { out[i] = .Some(if s.concert_pitch { pair.concert } else { pair.transposing }) }
+            }
+            for e in bar.els {
+                if e.kind is .Clef && e.seg != ms_layout.NONE && bar.segs[e.seg].ty == ms_score.SEG_HEADER_CLEF { out[e.staff.to_u64()] = ms_score.ClefType.from_int(e.sub) }
+            }
+        }
+        break
+    }
+    out
+}
+
+fn Exporter.write_staff_def(mut x: Exporter, s: ms_score.Score, staff: u64, m: ms_score.ItemId, header: Option<ms_score.ClefType>) {
+    let ty = s.staff_type(staff, ms_score.FRACTION_ZERO)
+    x.w.start("staffDef")
+    x.w.int("n", staff.to_i64() + 1)
+    x.w.int("lines", ty.lines.to_i64())
+    let key = at_start(s, m, ms_score.SEG_KEY_SIG, staff)
+    if key.ok() && s.key_sigs[s.at(key)].key != 0 { x.w.attr("keysig", key_word(s.key_sigs[s.at(key)].key)) }
+    let time = at_start(s, m, ms_score.SEG_TIME_SIG, staff)
+    if time.ok() { x.write_meter(s.time_sigs[s.at(time)]) }
+    let part = s.part_of(staff)
+    if !part.instruments.is_empty() {
+        let by = part.instrument_at(ms_score.FRACTION_ZERO).transpose
+        if !by.is_zero() {
+            x.w.int("trans.diat", by.diatonic.to_i64())
+            x.w.int("trans.semi", by.chromatic.to_i64())
+        }
+    }
+    x.write_color("lines.color", ty.color)
+    if ty.invisible { x.w.attr("lines.visible", "false") }
+    let scale = s.staff_mag(staff, ms_score.FRACTION_ZERO)
+    if (scale - 1.0).abs() > 0.000001 { x.w.attr("scale", "${real(scale * 100.0)}%") }
+    if part.staves == 1 { x.write_part(part) }
+    let clef = at_start(s, m, ms_score.SEG_HEADER_CLEF, staff)
+    if header is .Some(kind) {
+        x.start_clef(kind, "")
+        if clef.ok() { x.color(s, clef) }
+        x.w.end()
+    } else if clef.ok() { x.write_clef(s, clef) }
+    x.w.end()
+}
+
+/// `Att::DblToStr`.
+fn real(v: f64) -> str { ms_mscx.real_text((v * 10000.0).round() / 10000.0) }
+
+fn Exporter.write_color(mut x: Exporter, name: str, color: ms_score.Color) {
+    if color != ms_score.BLACK { x.w.attr(name, color.to_hex()) }
+}
+
+fn Exporter.color(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) { x.write_color("color", s.color(id)) }
+
+// ---------------------------------------------------------------- measures
+
+fn volta_from(s: ms_score.Score, volta: ms_score.ItemId) -> ms_score.ItemId { s.measure_at(s.spanner(volta).tick) }
+
+fn volta_to(s: ms_score.Score, volta: ms_score.ItemId) -> ms_score.ItemId { s.measure_at(s.spanner(volta).tick2().sub(ms_score.FRACTION_EPS)) }
+
+fn Exporter.write_measure(mut x: Exporter, s: ms_score.Score, f: ms_layout.Flow, bar: ms_layout.Bar, first: bool) {
+    let voltas = [id for id in s.spanners if s.kind(id) is .Volta]
+    let m = f.item
+    if f.mmrest == 0 {
+        for v in voltas {
+            if volta_from(s, v) != m { continue }
+            x.start_ending(s, v)
+            break
+        }
+    }
+    x.w.close_tag()
+    let before = x.w.here()
+    let info = s.measure(m)
+    x.measures += 1
+    x.staves = 0
+    let _ = x.start(s, "measure", m, "m")
+    let last = s.measure(f.last)
+    if (info.repeat_end || last.repeat_end) && last.repeat_count != 0 { x.w.attr("type", "mscore-repeat-${last.repeat_count}") }
+    if info.repeat_start || last.repeat_start { x.w.attr("left", "rptstart") }
+    let right: ms_score.BarLineType = .Normal
+    for e in bar.els {
+        if !(e.kind is .BarLine) || e.seg == ms_layout.NONE || bar.segs[e.seg].ty != ms_score.SEG_END_BAR_LINE { continue }
+        right = ms_score.BarLineType.from_int(e.sub) ?? .Normal
+        break
+    }
+    x.w.attr("right", word(BAR_LINES, right))
+    if f.ticks != info.timesig { x.w.attr("metcon", "false") }
+    if !info.irregular { x.w.int("n", info.no.to_i64() + 1) }
+    x.keys = ms_score.NO_ITEM
+    x.times = ms_score.NO_ITEM
+    for staff in 0..s.staves.len() { x.write_staff(s, f, staff) }
+    x.write_repeat_marks(s, f.last, true)
+    if f.last != m { x.write_repeat_marks(s, m, false) }
+    let events = std.mem.take(mut x.events)
+    for e in events { x.write_event(s, e) }
+    events.clear()
+    x.events = move events
+    for id in std.mem.take(mut x.fermatas) {
+        x.write_fermata(s, id, .None, f.ticks.to_real() * info.timesig.den.to_f64() + 1.0)
+    }
+    x.end_lines()
+    if !first { x.write_change(s, before) }
+    x.w.end()
+    if f.mmrest == 0 {
+        for v in voltas {
+            if volta_to(s, v) != m { continue }
+            if x.w.levels.len() > 6 { x.w.end() }
+            break
+        }
+    }
+}
+
+fn Exporter.write_repeat_marks(mut x: Exporter, s: ms_score.Score, m: ms_score.ItemId, jumps: bool) {
+    let c = s.first_child(m)
+    while c.ok() {
+        if s.kind(c) is .Jump && jumps { x.write_jump(s, c) } else if s.kind(c) is .Marker { x.write_marker(s, c) }
+        c = s.next(c)
+    }
+}
+
+/// Gives lines whose end has been written its id.
+fn Exporter.end_lines(mut x: Exporter) {
+    let kept: u64 = 0
+    for i in 0..x.lines.len() {
+        let (id, at) = x.lines[i]
+        let open = true
+        if x.ends.lookup(id) is .Some(end) {
+            x.w.late_attr(at, "endid", end)
+            open = false
+        }
+        if x.lowest.lookup(id) is .Some(chord) {
+            x.w.late_attr(at, "plist", chord)
+            open = false
+        }
+        if open {
+            x.lines[kept] = (id, at)
+            kept += 1
+        }
+    }
+    x.lines.truncate(kept)
+}
+
+fn Exporter.start_ending(mut x: Exporter, s: ms_score.Score, volta: ms_score.ItemId) {
+    let _ = x.start(s, "ending", volta, "e")
+    x.w.attr("label", s.get_str(volta, .BeginText))
+    let types = ""
+    if s.get(volta, .VoltaEnding) is .Ints(endings) {
+        for n in endings {
+            if !types.is_empty() { types.push(" ") }
+            types.push("mscore-ending-$n")
+        }
+    }
+    x.w.attr("type", types)
+    if s.get_int(volta, .EndHookType) == ms_score.HookType.None.to_int() { x.w.attr("lendsym", "none") }
+    let line = line_style(s, volta)
+    if !(line is .Solid) { x.w.attr("lform", word(LINES, line)) }
+}
+
+fn line_style(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.LineType { ms_score.LineType.from_int(s.get_int(id, .LineStyle)) ?? .Solid }
+
+/// A new key or time signature, before the measure started at `before`: for all staves together if they agree.
+fn Exporter.write_change(mut x: Exporter, s: ms_score.Score, before: u64) {
+    if !x.keys.ok() && !x.times.ok() { return }
+    let same_time = x.times.ok()
+    let same_key = x.keys.ok()
+    let (time, key) = (if x.times.ok() { s.el(x.times, 0) } else { ms_score.NO_ITEM }, if x.keys.ok() { s.el(x.keys, 0) } else { ms_score.NO_ITEM })
+    for staff in 0..s.staves.len() {
+        if same_time {
+            let t = s.el(x.times, staff * ms_score.VOICES)
+            same_time = t.ok() && time.ok() && s.time_sigs[s.at(t)] == s.time_sigs[s.at(time)] && s.time_sigs[s.at(t)].sig.identical(s.time_sigs[s.at(time)].sig)
+                && s.get_str(t, .NumeratorString) == s.get_str(time, .NumeratorString) && s.get_str(t, .DenominatorString) == s.get_str(time, .DenominatorString)
+        }
+        if same_key {
+            let k = s.el(x.keys, staff * ms_score.VOICES)
+            same_key = k.ok() && key.ok() && s.key_sigs[s.at(k)].key == s.key_sigs[s.at(key)].key
+        }
+    }
+    // Written on its own, to go in front of the measure.
+    let whole = std.mem.replace(mut x.w, Writer { base: x.w.levels.len() - 1 })
+    x.w.line = true
+    x.w.start("scoreDef")
+    if same_key { x.w.attr("keysig", key_word(s.key_sigs[s.at(key)].key)) }
+    if same_time { x.write_meter(s.time_sigs[s.at(time)]) }
+    if x.times.ok() && !same_time || x.keys.ok() && !same_key {
+        x.w.start("staffGrp")
+        for staff in 0..s.staves.len() {
+            x.w.start("staffDef")
+            x.w.int("n", staff.to_i64() + 1)
+            if x.keys.ok() && !same_key {
+                let k = s.el(x.keys, staff * ms_score.VOICES)
+                if k.ok() { x.w.attr("keysig", key_word(s.key_sigs[s.at(k)].key)) }
+            }
+            if x.times.ok() && !same_time {
+                let t = s.el(x.times, staff * ms_score.VOICES)
+                if t.ok() { x.write_meter(s.time_sigs[s.at(t)]) }
+            }
+            x.w.end()
+        }
+        x.w.end()
+    }
+    x.w.end()
+    let change = std.mem.replace(mut x.w, whole)
+    x.w.late.push((before, std.text.from_utf8_lossy(change.buf)))
+}
+
+fn Exporter.write_staff(mut x: Exporter, s: ms_score.Score, f: ms_layout.Flow, staff: u64) {
+    x.staves += 1
+    x.w.start("staff")
+    x.w.attr("xml:id", "m${x.measures}s${x.staves}")
+    x.w.int("n", staff.to_i64() + 1)
+    for v in 0..ms_score.VOICES {
+        let track = staff * ms_score.VOICES + v
+        if f.mmrest > 0 { if v == 0 { x.write_long_rest(s, f, track) } }
+        else if has_voice(s, f.item, track) { x.write_layer(s, f, track) }
+    }
+    x.w.end()
+}
+
+fn has_voice(s: ms_score.Score, m: ms_score.ItemId, track: u64) -> bool {
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        if s.el(seg, track).ok() { return true }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    false
+}
+
+fn Exporter.start_layer(mut x: Exporter, track: u64) {
+    let n = track % ms_score.VOICES + 1
+    x.w.start("layer")
+    x.w.attr("xml:id", "m${x.measures}s${x.staves}l$n")
+    x.w.int("n", n.to_i64())
+}
+
+/// Several measures of rest have the signatures of the first and the clef and fermatas at the end of the last.
+fn Exporter.write_long_rest(mut x: Exporter, s: ms_score.Score, f: ms_layout.Flow, track: u64) {
+    x.start_layer(track)
+    let (keys, times) = (s.find_segment(f.item, ms_score.SEG_KEY_SIG, ms_score.FRACTION_ZERO), s.find_segment(f.item, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO))
+    if has_own(s, keys, track) { x.keys = keys }
+    if has_own(s, times, track) { x.times = times }
+    let end = s.measure(f.last).ticks
+    let clefs = s.find_segment(f.last, ms_score.SEG_CLEF, end)
+    if has_own(s, clefs, track) { x.write_clef(s, s.el(clefs, track)) }
+    let bars = s.find_segment(f.last, ms_score.SEG_END_BAR_LINE, end)
+    if bars.ok() { x.collect_fermatas(s, bars, track) }
+    x.w.end()
+}
+
+fn has_own(s: ms_score.Score, seg: ms_score.ItemId, track: u64) -> bool { seg.ok() && s.el(seg, track).ok() && !s.is_generated(s.el(seg, track)) }
+
+fn Exporter.collect_fermatas(mut x: Exporter, s: ms_score.Score, seg: ms_score.ItemId, track: u64) {
+    let c = s.first_child(seg)
+    while c.ok() {
+        if s.kind(c) is .Fermata && s.track(c) == track { x.fermatas.push(c) }
+        c = s.next(c)
+    }
+}
+
+fn Exporter.write_layer(mut x: Exporter, s: ms_score.Score, f: ms_layout.Flow, track: u64) {
+    x.start_layer(track)
+    let first = s.first_segment(f.item, ms_score.SEG_CHORD_REST)
+    if first.ok() {
+        let sign = s.el(first, track / ms_score.VOICES * ms_score.VOICES)
+        if sign.ok() && s.kind(sign) is .MeasureRepeat && s.chord_rest(sign).measures <= 1 {
+            let _ = x.start(s, "mRpt", sign, "m")
+            x.color(s, sign)
+            x.w.attr("expand", "false")
+            x.w.end()
+            x.w.end()
+            return
+        }
+    }
+    let seg = s.measure(f.item).first_seg
+    while seg.ok() {
+        let ty = s.segment(seg).ty
+        if ty == ms_score.SEG_END_BAR_LINE { x.collect_fermatas(s, seg, track) }
+        let id = s.el(seg, track)
+        let here = seg
+        seg = s.next_segment(seg, ms_score.SEGS_ALL)
+        if !id.ok() || s.is_generated(id) { continue }
+        match s.kind(id) {
+            .Clef => if ty != ms_score.SEG_HEADER_CLEF { x.write_clef(s, id) }
+            .Keysig => x.keys = here
+            .Timesig => x.times = here
+            .Chord => x.write_chord(s, id)
+            .Rest => x.write_rest(s, id)
+            _ => {}
+        }
+    }
+    x.w.end()
+}
+
+// ---------------------------------------------------------------- notes and rests
+
+fn Exporter.write_clef(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let c = s.clefs[s.at(id)]
+    let ty = if s.style.bool(.ConcertPitch) || c.transposing is .Invalid { c.concert } else { c.transposing }
+    let name = if s.segment(s.parent(id)).ty == ms_score.SEG_HEADER_CLEF { "" } else { x.id(s, id, "c") }
+    x.start_clef(ty, name)
+    x.color(s, id)
+    x.w.end()
+}
+
+fn Exporter.start_clef(mut x: Exporter, ty: ms_score.ClefType, name: str) {
+    x.w.start("clef")
+    x.w.attr("xml:id", name)
+    let info = ms_score.CLEFS[ty.index()]
+    let glyph = info.sym.name()
+    let (shape, shift, plain): (str, i32, bool) = match ty {
+        .Perc2 => ("perc", 0, true)
+        .G8VbC => ("G", 0, false)
+        _ => for (clef, shape, shift) in CLEFS { if clef == ty { break (shape.clone(), shift, true) } }
+            else { (match glyph.byte(0) { 'c' => "C", 'f' => "F", 'g' => "G", _ => "" }, 0, false) }
+    }
+    x.w.attr("shape", shape)
+    if shape != "perc" { x.w.int("line", info.line.to_i64()) }
+    if ty is .G8VbC { x.w.attr("dis", "8") }
+    if shift != 0 {
+        x.w.int("dis", shift.abs().to_i64())
+        x.w.attr("dis.place", if shift > 0 { "above" } else { "below" })
+    }
+    if !plain {
+        x.w.attr("glyph.auth", "smufl")
+        x.w.attr("glyph.name", glyph)
+    }
+}
+
+/// Opens the beam and the tuplet that start with a chord or rest. Returns how many of them it closes.
+fn Exporter.open_groups(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) -> u64 {
+    let beam = x.beams[s.at(id)]
+    let tuplet = s.chord_rest(id).tuplet
+    let (starts, ends, size) = if tuplet.ok() {
+        let n: u64 = 0
+        let e = s.tuplet(tuplet).first_el
+        while e.ok() {
+            n += 1
+            e = s.tuplet_next(e)
+        }
+        (s.tuplet(tuplet).first_el == id, s.tuplet(tuplet).last_el == id, n)
+    } else { (false, false, 0u64) }
+    let inside = beam.first && starts && beam.size.to_u64() < size
+    if !inside { x.open_beam(s, id, beam) }
+    if starts { x.open_tuplet(s, tuplet) }
+    if inside { x.open_beam(s, id, beam) }
+    (if beam.last { 1 } else { 0 }) + (if ends { 1 } else { 0 })
+}
+
+fn Exporter.open_beam(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId, beam: Beamed) {
+    if beam.first {
+        x.w.start("beam")
+        return
+    }
+    if beam.size == 0 { return }
+    let level = x.w.levels[x.w.levels.len() - 1]
+    let beams = match s.chord_rest(id).beam_mode { .Begin16 => "1", .Begin32 => "2", _ => return }
+    if level.last is .Some(at) { x.w.late_attr(at, "breaksec", beams) }
+}
+
+fn Exporter.open_tuplet(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let t = s.tuplet(id)
+    let _ = x.start(s, "tuplet", id, "t")
+    x.w.int("num", t.ratio.num.to_i64())
+    x.w.int("numbase", t.ratio.den.to_i64())
+    let place = match ms_score.DirectionV.from_int(s.get_int(id, .Direction)) ?? .Auto { .Up => "above", .Down => "below", _ => "" }
+    x.w.attr("bracket.place", place)
+    x.w.attr("bracket.visible", match ms_score.TupletBracketType.from_int(s.get_int(id, .BracketType)) ?? .AutoBracket {
+        .ShowBracket => "true"
+        .ShowNoBracket => "false"
+        _ => ""
+    })
+    let number = ms_score.TupletNumberType.from_int(s.get_int(id, .NumberType)) ?? .ShowNumber
+    if number is .ShowRelation { x.w.attr("num.format", "ratio") }
+    x.color(s, id)
+    x.w.attr("num.place", place)
+    if number is .NoText { x.w.attr("num.visible", "false") }
+}
+
+/// How the user beams a chord or rest, before its other attributes.
+fn Exporter.write_beam_mode(mut x: Exporter, cr: ms_score.ChordRest) {
+    if cr.ty.hooks() == 0 { return }
+    x.w.attr("type", match cr.beam_mode { .Begin => "mscore-beam-begin", .Mid => "mscore-beam-mid", .None => "mscore-beam-none", _ => "" })
+}
+
+/// Lengths without a word are written as quarters.
+fn length_word(ty: ms_score.DurationType) -> str {
+    let out = word(DURATIONS, ty)
+    if out.is_empty() { "4" } else { out }
+}
+
+/// The length a chord looks to have: with the next measure's it is tied to if the style says so
+/// (`ChordLayout::crossMeasureSetup`).
+fn written_length(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Duration {
+    let cr = s.chord_rest(id)
+    let own = ms_score.Duration.new(cr.ty, cr.dots.to_i32())
+    if !s.style.bool(.CrossMeasureValues) || cr.notes != 1 || !(s.kind(id) is .Chord) { return own }
+    let tie = s.note(s.first_child(id)).tie_for
+    let to = if tie.ok() && s.spanner(tie).end.ok() { s.parent(s.spanner(tie).end) } else { return own }
+    if s.measure_of(to) == s.measure_of(id) || s.chord_rest(to).notes != 1 { return own }
+    ms_score.Duration.exact(own.fraction().add(ms_score.Duration.new(s.chord_rest(to).ty, s.chord_rest(to).dots.to_i32()).fraction())) ?? own
+}
+
+fn Exporter.write_length(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let cr = s.chord_rest(id)
+    let length = written_length(s, id)
+    if length.dots > 0 { x.w.int("dots", length.dots.to_i64()) }
+    x.w.attr("dur", length_word(length.ty))
+    if cr.staff_move != 0 { x.w.int("staff", s.staff_of(id).to_i64() + cr.staff_move.to_i64() + 1) }
+}
+
+fn Exporter.write_stem(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    if s.get_bool(id, .NoStem) { x.w.attr("stem.len", "0") }
+    else { x.w.attr("stem.dir", match s.chord_rest(id).stem_dir { .Up => "up", .Down => "down", _ => "" }) }
+    let strokes = s.child(id, .TremoloSinglechord)
+    if strokes.ok() { x.w.attr("stem.mod", word(STROKES, tremolo_type(s, strokes))) }
+}
+
+fn tremolo_type(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.TremoloType { ms_score.TremoloType.at(s.items[id.index()].sub.to_u64()) ?? .InvalidTremolo }
+
+/// Remembers the end of the attributes of a chord, note or rest for what comes after it.
+fn Exporter.mark(mut x: Exporter) {
+    let k = x.w.levels.len()
+    if k > 1 { x.w.levels[k - 2].last = .Some(x.w.here()) }
+}
+
+fn Exporter.write_chord(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    x.write_graces(s, id, false)
+    let closes = x.open_groups(s, id)
+    let pair = s.child(id, .TremoloTwochord)
+    if pair.ok() {
+        let _ = x.start(s, "fTrem", pair, "f")
+        x.w.attr("unitdur", unit_word(s.chord_rest(id).ty, tremolo_type(s, pair)))
+    }
+    let strokes = s.child(id, .TremoloSinglechord)
+    if strokes.ok() { let _ = x.start(s, "bTrem", strokes, "b") }
+    let n = s.chord_rest(id).notes.to_u64()
+    if n > 1 {
+        let name = x.start(s, "chord", id, "c")
+        x.write_beam_mode(s.chord_rest(id))
+        x.write_length(s, id)
+        x.write_stem(s, id)
+        x.mark()
+        x.write_marks(s, id)
+        x.collect(s, id, name)
+    }
+    if x.orders.lookup(id) is .Some(notes) {
+        for note in notes { x.write_note(s, id, note, false) }
+    } else {
+        let note = s.first_child(id)
+        for _ in 0..n {
+            x.write_note(s, id, note, n == 1)
+            note = s.next(note)
+        }
+    }
+    if n > 1 { x.w.end() }
+    if strokes.ok() { x.w.end() }
+    if x.trembled.contains(id) { x.w.end() }
+    for _ in 0..closes { x.w.end() }
+    x.write_graces(s, id, true)
+}
+
+/// The length of the notes a tremolo between two chords stands for.
+fn unit_word(ty: ms_score.DurationType, strokes: ms_score.TremoloType) -> str {
+    let n: u64 = match strokes { .C8 => 8, .C16 => 16, .C32 => 32, .C64 => 64, _ => return "" }
+    "${n << ty.hooks().to_u64()}"
+}
+
+fn Exporter.write_graces(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId, after: bool) {
+    let graces = s.graces(id, after)
+    if graces.is_empty() { return }
+    x.w.start("graceGrp")
+    if after { x.w.attr("attach", "pre") }
+    x.w.attr("grace", if after { "unknown" } else if s.chord_rest(graces[0]).grace is .Acciaccatura { "unacc" } else { "acc" })
+    for g in graces { x.write_chord(s, g) }
+    x.w.end()
+}
+
+/// The articulations and lyrics of a chord.
+fn Exporter.write_marks(mut x: Exporter, s: ms_score.Score, chord: ms_score.ItemId) {
+    let c = s.first_child(chord)
+    while c.ok() {
+        if s.kind(c) is .Articulation && !(s.sym(c) is .ArticLaissezVibrerAbove | .ArticLaissezVibrerBelow) { x.write_articulation(s, c) }
+        c = s.next(c)
+    }
+    c = s.first_child(chord)
+    while c.ok() {
+        if s.kind(c) is .Lyrics { x.write_verse(s, c) }
+        c = s.next(c)
+    }
+}
+
+fn Exporter.write_articulation(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let _ = x.start(s, "artic", id, "a")
+    let sym = s.sym(id)
+    let up = sym.facing(true)
+    for i in 0..WRITTEN_ARTICULATIONS {
+        if ARTICULATIONS[i].0 != sym && ARTICULATIONS[i].0 != up { continue }
+        x.w.attr("artic", ARTICULATIONS[i].1)
+        break
+    }
+    x.color(s, id)
+    x.write_anchor(s, id)
+    x.w.end()
+}
+
+fn Exporter.write_anchor(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    if !s.is_set(id, .ArticulationAnchor) { return }
+    x.w.attr("place", match ms_score.ArticulationAnchor.from_int(s.get_int(id, .ArticulationAnchor)) ?? .Auto { .Top => "above", .Bottom => "below", _ => "" })
+}
+
+fn Exporter.write_note(mut x: Exporter, s: ms_score.Score, chord: ms_score.ItemId, id: ms_score.ItemId, alone: bool) {
+    let n = s.note(id)
+    let staff = s.staff_of(chord)
+    let name = x.start(s, "note", id, "n")
+    if alone { x.write_beam_mode(s.chord_rest(chord)) }
+    let part = s.part_of(staff)
+    let by = if part.instruments.is_empty() { 0 } else { part.instrument_at(ms_score.FRACTION_ZERO).transpose.chromatic }
+    let alter = ms_score.tpc_alter(n.tpc2)
+    let octave = (n.pitch - by - alter) / 12 - 1
+    let sounding = (s.playing_pitch(id) - by - alter) / 12 - 1
+    if sounding != octave { x.w.int("oct.ges", sounding.to_i64()) }
+    let velocity = s.get_int(id, .UserVelocity)
+    if velocity != 0 { x.w.int("vel", velocity.to_i64()) }
+    if alone { x.write_length(s, chord) }
+    x.w.attr("pname", std.text.ascii_lower_str(ms_score.tpc_letter(n.tpc2)))
+    x.w.int("oct", octave.to_i64())
+    x.color(s, id)
+    if alone { x.write_stem(s, chord) }
+    x.mark()
+    if alone { x.write_marks(s, chord) }
+    let c = s.first_child(id)
+    while c.ok() {
+        if s.kind(c) is .Chordline { x.write_chord_line(s, c) }
+        c = s.next(c)
+    }
+    if alone { x.collect(s, chord, name) }
+    let at = "#$name"
+    if n.tie_for.ok() { x.events.push(Event { item: n.tie_for, at: at.clone() }) }
+    if n.tie_back.ok() { x.ends.insert(n.tie_back, at.clone()) }
+    for kind in [ms_score.ElementType.Glissando, .Fingering] {
+        c = s.first_child(id)
+        while c.ok() {
+            if s.kind(c) == kind { x.events.push(Event { item: c, at: at.clone() }) }
+            c = s.next(c)
+        }
+    }
+    let back = n.spanners_back
+    while back.ok() {
+        if s.kind(back) is .Glissando { x.ends.insert(back, at.clone()) }
+        back = s.spanner(back).next_back
+    }
+    x.write_accidental(s, id)
+    x.w.end()
+}
+
+fn Exporter.write_accidental(mut x: Exporter, s: ms_score.Score, note: ms_score.ItemId) {
+    let n = s.note(note)
+    let ty = if n.accidental.ok() { ms_score.AccidentalType.at(s.items[n.accidental.index()].sub.to_u64()) ?? .None } else { x.accidentals[s.at(note)] }
+    let alter = ms_score.tpc_alter(n.tpc2)
+    let shown = accidental_word(ty)
+    let hidden = alter != 0 && alter != ty.semitones()
+    if shown.is_empty() && !hidden { return }
+    x.w.start("accid")
+    if !(ty is .None) { x.w.attr("xml:id", if n.accidental.ok() { x.id(s, n.accidental, "a") } else { x.new_id("a") }) }
+    if hidden { x.w.attr("accid.ges", if alter.abs() <= 3 { ALTERATIONS[(alter + 3).to_u64()] } else { "n" }) }
+    x.w.attr("accid", shown)
+    if n.accidental.ok() {
+        x.color(s, n.accidental)
+        x.w.attr("enclose", match ms_score.AccidentalBracket.from_int(s.get_int(n.accidental, .AccidentalBracket)) ?? .None {
+            .Bracket => "brack"
+            .Parenthesis => "paren"
+            _ => ""
+        })
+    }
+    x.w.end()
+}
+
+/// Microtonal accidentals are written as naturals.
+fn accidental_word(ty: ms_score.AccidentalType) -> str {
+    if ty is .None { return "" }
+    let out = word(ACCIDENTALS, ty)
+    if out.is_empty() { "n" } else { out }
+}
+
+fn Exporter.write_chord_line(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let _ = x.start(s, "artic", id, "a")
+    x.w.attr("type", if s.get_bool(id, .ChordLineWavy) { "mscore-wavy" } else if s.get_bool(id, .ChordLineStraight) { "mscore-straight" } else { "" })
+    x.w.attr("artic", word(CHORD_LINES, ms_score.ChordLineType.at(s.items[id.index()].sub.to_u64()) ?? .Notype))
+    x.color(s, id)
+    x.w.end()
+}
+
+fn Exporter.write_rest(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let cr = s.chord_rest(id)
+    if cr.ty is .VMeasure {
+        let name = x.start(s, "mRest", id, "m")
+        x.color(s, id)
+        x.w.end()
+        x.collect(s, id, name)
+        return
+    }
+    let closes = x.open_groups(s, id)
+    let visible = s.is_visible(id)
+    let space = !visible || s.get_bool(id, .Gap)
+    let name = x.start(s, if space { "space" } else { "rest" }, id, if visible { "r" } else { "s" })
+    x.write_beam_mode(cr)
+    x.write_length(s, id)
+    if visible { x.color(s, id) }
+    if !space { x.mark() }
+    x.w.end()
+    x.collect(s, id, name)
+    for _ in 0..closes { x.w.end() }
+}
+
+fn Exporter.write_verse(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let _ = x.start(s, "verse", id, "v")
+    x.color(s, id)
+    x.write_place(s, id)
+    x.w.int("n", s.get_int(id, .Verse).to_i64() + 1)
+    let runs = runs_of(s.plain_text(id))
+    let syllabic = ms_score.LyricsSyllabic.from_int(s.get_int(id, .Syllabic)) ?? .Single
+    let held = !(if s.get(id, .LyricTicks) is .Fraction(t) { t.is_zero() } else { true })
+    // Symbols join the syllables of an elision.
+    let first = true
+    for i in 0..runs.len() {
+        if runs[i].0 { continue }
+        let (con, position) = match syllabic { .Begin => ("d", "i"), .Middle => ("d", "m"), .End => ("", "t"), .Single => ("", "") }
+        if runs.len() > 1 {
+            if first {
+                con = "b"
+                position = match position { "m" => "t", "i" => "", p => p.clone() }
+            } else if i + 1 == runs.len() {
+                position = match position { "m" => "i", "t" => "", p => p.clone() }
+            } else {
+                con = "b"
+                position = ""
+            }
+        }
+        if con.is_empty() && held && (runs.len() == 1 || !first && i + 1 == runs.len()) { con = "u" }
+        x.w.start("syl")
+        x.w.attr("con", con)
+        x.w.attr("wordpos", position)
+        x.w.text(runs[i].1)
+        x.w.end()
+        first = false
+    }
+    x.w.end()
+}
+
+/// Where the user put something.
+fn Exporter.write_place(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    if s.is_set(id, .Placement) { x.w.attr("place", if s.is_above(id) { "above" } else { "below" }) }
+}
+
+/// Remembers what stands over a chord or rest written as `name`, or starts and ends there.
+fn Exporter.collect(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId, name: str) {
+    let at = "#$name"
+    let cr = s.chord_rest(id)
+    let track = s.track(id)
+    if cr.grace is .Normal {
+        let seg = s.parent(id)
+        let c = s.first_child(seg)
+        while c.ok() {
+            if s.track(c) == track { x.events.push(Event { item: c, at: at.clone() }) }
+            c = s.next(c)
+        }
+        let m = s.measure_of(id)
+        let breath = s.find_segment(m, ms_score.SEG_BREATH, s.segment(seg).rtick.add(s.actual_ticks(id)))
+        if breath.ok() && s.el(breath, track).ok() { x.events.push(Event { item: s.el(breath, track), at: at.clone() }) }
+    }
+    let row = s.at(id)
+    let i = std.slice.partition_point(x.starting) { e => e.0 < row }
+    while i < x.starting.len() && x.starting[i].0 == row {
+        x.events.push(Event { item: x.starting[i].1, at: at.clone() })
+        i += 1
+    }
+    i = std.slice.partition_point(x.ending) { e => e.0 < row }
+    while i < x.ending.len() && x.ending[i].0 == row {
+        x.ends.insert(x.ending[i].1, at.clone())
+        i += 1
+    }
+    if !(s.kind(id) is .Chord) { return }
+    let c = s.first_child(id)
+    while c.ok() {
+        let vibrates = s.kind(c) is .Articulation && s.sym(c) is .ArticLaissezVibrerAbove | .ArticLaissezVibrerBelow
+        if vibrates || s.kind(c) is .Ornament { x.events.push(Event { item: c, at: at.clone() }) }
+        c = s.next(c)
+    }
+    let arpeggio = s.child(id, .Arpeggio)
+    if arpeggio.ok() {
+        x.events.push(Event { item: arpeggio, at: at.clone() })
+        let span = s.get_int(arpeggio, .ArpeggioSpan)
+        if span > 1 && track + span.to_u64() - 1 < s.ntracks() {
+            let low = s.el(s.segment_of(id), track + span.to_u64() - 1)
+            if low.ok() && s.kind(low) is .Chord { x.arpeggios.insert(low, arpeggio) }
+        }
+    }
+    if x.arpeggios.lookup(id) is .Some(from) { x.lowest.insert(from, at) }
+}

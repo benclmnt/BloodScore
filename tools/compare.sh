@@ -3,7 +3,7 @@
 #
 #   tools/compare.sh FORMAT [SCORE|DIR ...]
 #
-# FORMAT: drawdata | mscx | musicxml | mid | svg | png | pdf | meta | elements
+# FORMAT: drawdata | mscx | musicxml | mei | mid | svg | png | pdf | meta | elements
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
 # Exit 0 only if every score matches. Report: out/report-FORMAT.txt. Scores run in parallel (JOBS, default: all cores).
@@ -31,8 +31,8 @@ run() {
 # or two different files with one name, never share a reference.
 key() { local b; b="$(basename "$1")"; echo "${b%.*}_${b##*.}_$(shasum "$1" | cut -c1-10)"; }
 
-# PDFs carry dates, UUIDs and /ID: drop those before comparing.
-norm() { case "$1" in *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
+# PDFs carry dates, UUIDs and /ID, MEI dates and random ids: drop those before comparing.
+norm() { case "$1" in *.mei) python3 -I "$ROOT/tools/mei_ids.py" "$1" ;; *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
 same() { cmp -s "$1" "$2" || cmp -s <(norm "$1") <(norm "$2"); }
 
 # outputs DIR NAME: the nonempty files a score produced, and no other's ("x-1.svg" is page 1 of "x").
@@ -81,7 +81,7 @@ one() {
     *)
       while IFS= read -r r; do
         c="$CUR/$(basename "$r")"
-        [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && diff "$r" "$c" > "$DIFF/$(basename "$r").diff" 2>/dev/null; }
+        [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && diff <(norm "$r") <(norm "$c") > "$DIFF/$(basename "$r").diff" 2>/dev/null; }
       done < <(outputs "$REF" "$name") ;;
   esac
   if [ $ok = 1 ]; then echo "PASS $name"; else echo "FAIL $name"; fi
