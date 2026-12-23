@@ -138,6 +138,8 @@ function main() {
             curScore.startCmd(); OPS[op](args); curScore.endCmd()
         } catch (e) {
             api.log.info("BENCH_ERROR " + name + " " + e); curScore.endCmd()
+            // Seen in the saved score too, so that a failed edit is never taken for one that changes nothing.
+            curScore.startCmd(); curScore.addText("title", "BENCH_ERROR " + name + " " + e); curScore.endCmd()
         }
         api.log.info("BENCH " + name + " " + (Date.now() - t0) + " selected=" + curScore.selection.elements.length)
         curScore.selection.clear()

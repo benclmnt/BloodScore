@@ -124,6 +124,114 @@ priv fn sync_mm_annotations(mut s: ms_score.Score, from: ms_score.ItemId, to: ms
     }
 }
 
+/// Makes the multimeasure rests of an edited score as MuseScore's layout leaves them in the files it saves
+/// (`MeasureLayout::createMMRest`): one for each of `runs`, the first and last measures of what is shown as one rest.
+/// `last` is the highest link of the document. Those the score has are kept where a run still starts. Nothing changes when the score doesn't show such rests.
+pub fn update_mmrests(mut s: ms_score.Score, runs: [(ms_score.ItemId, ms_score.ItemId)], mut last: u32) {
+    if !s.style.bool(.CreateMultiMeasureRests) { return }
+    let k: u64 = 0
+    for m in s.measures.clone() {
+        let starts = k < runs.len() && runs[k].0 == m
+        if starts { k += 1 } else if s.measure(m).mmrest.ok() { s.bars[s.at(m)].mmrest = ms_score.NO_ITEM }
+    }
+    for (first, end) in runs { shape_mmrest(mut s, first, end, mut last) }
+    restore_mmrest_links(mut s, mut last)
+}
+
+priv fn shape_mmrest(mut s: ms_score.Score, first: ms_score.ItemId, end: ms_score.ItemId, mut last: u32) {
+    let a = s.bars[s.at(first)]
+    let z = s.bars[s.at(end)]
+    let length = z.tick.add(z.ticks).sub(a.tick).reduced()
+    let mm = a.mmrest
+    if !mm.ok() {
+        // Not on the time line, as those a file has.
+        mm = s.append_measure(.Measure)
+        s.measures.truncate(s.measures.len() - 1)
+        s.bars[s.at(first)].mmrest = mm
+    }
+    let bar = s.at(mm)
+    let old = s.bars[bar].ticks
+    let seg = s.bars[bar].first_seg
+    while seg.ok() {
+        if s.segment(seg).rtick == old && !old.is_zero() { s.segments[s.at(seg)].rtick = length }
+        seg = s.segment(seg).next
+    }
+    s.bars[bar].ticks = if length == a.timesig { a.timesig } else { ms_score.Fraction { num: a.timesig.num * (z.index - a.index + 1).to_i32(), den: a.timesig.den } }
+    s.bars[bar].tick = a.tick
+    s.bars[bar].timesig = a.timesig
+    s.bars[bar].no = a.no
+    s.bars[bar].index = a.index
+    s.bars[bar].mmrest_count = (z.index - a.index + 1).to_i32()
+    s.bars[bar].repeat_count = z.repeat_count
+    s.bars[bar].repeat_start = a.repeat_start || z.repeat_start
+    s.bars[bar].repeat_end = a.repeat_end || z.repeat_end
+    sync_mm_signs(mut s, first, end, mm, mut last)
+    let rests = s.get_segment(mm, ms_score.SEG_CHORD_REST, ms_score.FRACTION_ZERO)
+    for staff in 0..s.staves.len() {
+        let track = staff * ms_score.VOICES
+        if s.el(rests, track).ok() { continue }
+        let rest = s.create(.Mmrest, track)
+        let row = s.at(rest)
+        s.chord_rests[row].ty = .VMeasure
+        s.chord_rests[row].ticks = s.bars[bar].ticks
+        s.set(rest, .Placement, .Int(ms_score.PlacementV.Above.to_int()))
+        s.add(rests, rest)
+    }
+    sync_mm_segment(mut s, first, mm, ms_score.SEG_TIME_SIG, false, mut last)
+    sync_mm_segment(mut s, end, mm, ms_score.SEG_TIME_SIG, true, mut last)
+    sync_mm_segment(mut s, first, mm, ms_score.SEG_AMBITUS, false, mut last)
+    sync_mm_segment(mut s, first, mm, ms_score.SEG_KEY_SIG, false, mut last)
+}
+
+/// The breaks, markers and jumps of the last measure, and the markers of the first.
+priv fn sync_mm_signs(mut s: ms_score.Score, first: ms_score.ItemId, end: ms_score.ItemId, mm: ms_score.ItemId, mut last: u32) {
+    let old: Vec<ms_score.ItemId> = []
+    let c = s.first_child(mm)
+    while c.ok() {
+        if s.kind(c) is .Marker | .Jump | .LayoutBreak { old.push(c) }
+        c = s.next(c)
+    }
+    for m in [end, first] {
+        c = s.first_child(m)
+        while c.ok() {
+            let kind = s.kind(c)
+            if kind is .Marker || m == end && kind is .Jump | .LayoutBreak {
+                let same = old.find_index() { x => x.ok() && s.kind(x) == kind && s.item(x).sub == s.item(c).sub }
+                if same is .Some(i) { old[i] = ms_score.NO_ITEM }
+                else if kind is .LayoutBreak {
+                    let lifted = s.lift(c)
+                    let copy = s.place(move lifted)
+                    s.add(mm, copy)
+                } else { clone_for_mmrest(mut s, c, mm, mut last) }
+            }
+            c = s.next(c)
+        }
+        if first == end { break }
+    }
+    for x in old { if x.ok() { s.remove(x) } }
+}
+
+/// Signatures and the like of one type, at the start or the end of the measures the rest stands for.
+priv fn sync_mm_segment(mut s: ms_score.Score, from: ms_score.ItemId, mm: ms_score.ItemId, ty: ms_score.SegType, at_end: bool, mut last: u32) {
+    let source = s.find_segment(from, ty, if at_end { s.measure(from).ticks } else { ms_score.FRACTION_ZERO })
+    let at = if at_end { s.measure(mm).ticks } else { ms_score.FRACTION_ZERO }
+    let shown = s.find_segment(mm, ty, at)
+    if !source.ok() {
+        if !shown.ok() { return }
+        for staff in 0..s.staves.len() {
+            let id = s.el(shown, staff * ms_score.VOICES)
+            if id.ok() { s.remove(id) }
+        }
+        return s.unlink_segment(shown)
+    }
+    if !shown.ok() { shown = s.add_segment(mm, ty, at) }
+    for staff in 0..s.staves.len() {
+        let track = staff * ms_score.VOICES
+        let original = s.el(source, track)
+        if original.ok() && !s.el(shown, track).ok() { clone_for_mmrest(mut s, original, shown, mut last) }
+    }
+}
+
 test "Engraving_ReadWriteUndoResetTests mmrestBarlineTextLinks: existing annotation and end links survive a save" {
     provide { std.sys.Host } {
         let data = if std.sys.Env.var("MSCX_ENGRAVING_TESTS") is .Some(root) {
