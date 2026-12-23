@@ -524,6 +524,13 @@ def gen_legacy_styles():
                 if sid not in named and ET.tostring(e).strip() == ET.tostring(blank[sid]).strip():
                     continue
                 v = f".Real({num(e.text)} * DPMM)" if sid == "spatium" else style_literal(e, STYLE_TYPES[sid])
+                # CompatUtils::convertPre470FrameRadius: the six-digit export is
+                # too coarse for MStyle::isDefault against an unrounded radius.
+                if sid.endswith("FrameRound") and sid in named and float(named[sid]):
+                    spatium = float(STYLE_VALUES["spatium"].removeprefix(".Real(").removesuffix(")"))
+                    radius = float(named[sid]) * (CONSTS["DPI"] / 360) / spatium / 2
+                    assert same_value(v, f".Sp({radius})")
+                    v = f".Sp({radius})"
                 # A real explicitly present in the source has that exact value, not
                 # the more precise modern default that prints the same at six digits.
                 # This matters when converting page margins to MusicXML tenths.
