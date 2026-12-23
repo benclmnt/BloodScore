@@ -1,0 +1,620 @@
+namespace ms_guitarpro
+
+// From the tables of Guitar Pro 6 and later to a score (gtp/gpconverter.cpp): tracks, bars and beats.
+
+/// Where a note goes from: to the next one.
+@derive(Copy, Eq)
+enum Leap {
+    Slide
+    LegatoSlide
+    Hammer
+}
+
+/// What the notes of a beat say of the beat. A beat used twice keeps it, along with that of its grace notes.
+@derive(Copy)
+struct Played {
+    let_ring: bool = false
+    palm_mute: bool = false
+    trill: bool = false
+    scrape: bool = false
+    vibrato: Shake = .None
+    tapped: Option<ms_score.TappingHand> = .None
+    artificial: bool = false
+    pinch: bool = false
+    tap: bool = false
+    semi: bool = false
+    feedback: bool = false
+}
+
+/// A tuplet that may take more beats.
+@derive(Copy)
+struct Group {
+    id: ms_score.ItemId = ms_score.NO_ITEM
+    measure: ms_score.ItemId = ms_score.NO_ITEM
+    track: u64 = 0
+    ratio: ms_score.Fraction = ms_score.FRACTION_ZERO
+    /// The shortest note in it, its length so far, and how many beats.
+    base: i32 = 1024
+    has: ms_score.Fraction = ms_score.FRACTION_ZERO
+    count: u64 = 0
+}
+
+struct Convert {
+    s: ms_score.Score
+    lines: Lines = Lines {}
+    bends: Bends = Bends {}
+    /// By beat.
+    played: Vec<Played> = []
+    /// By track: notes tied to what comes, and the same for the notes that harmonics sound.
+    ties: Vec<Vec<ms_score.ItemId>> = []
+    harmonic_ties: Vec<Vec<ms_score.ItemId>> = []
+    slurs: Vec<ms_score.ItemId> = []
+    dynamics: Vec<Option<ms_score.DynamicType>> = []
+    /// By staff.
+    clefs: Vec<ms_score.ClefType> = []
+    /// Pitches before ottavas moved them, which ties go by.
+    shifted: Map<ms_score.ItemId, i32> = Map.new()
+    tremolos: Map<ms_score.ItemId, ms_score.TremoloType> = Map.new()
+    leaps: Vec<(ms_score.ItemId, Leap)> = []
+    diagram: i32 = -1
+    /// The way the last chord goes on, which the next one is told.
+    beam: ms_score.BeamMode = .Auto
+    group: Group = Group {}
+    feel: ms_score.TripletFeelType = .None
+    volta: ms_score.ItemId = ms_score.NO_ITEM
+    /// Which voices of the bar have chords.
+    chords: [bool; 4] = [false, false, false, false]
+}
+
+fn convert(d: Gpif) -> ms_score.Score fails { Error } {
+    if d.masters.is_empty() || d.tracks.is_empty() { fail .Invalid }
+    let k = Convert { s: ms_score.Score.new() }
+    for t in d.tracks { k.put_track(t) }
+    if k.s.staves.len() > 256 { fail .Invalid }
+    let tracks = k.s.ntracks()
+    k.played = Vec.filled(d.beats.len(), Played {})
+    k.ties = [[] for _ in 0..tracks]
+    k.harmonic_ties = [[] for _ in 0..tracks]
+    k.slurs = Vec.filled(tracks, ms_score.NO_ITEM)
+    k.dynamics = Vec.filled(tracks, .None)
+    k.clefs = Vec.filled(k.s.staves.len(), .Invalid)
+    k.put_measures(d)
+    k.s.index_staves()
+    for i in 0..d.masters.len() { k.put_bar(d, d.masters[i], k.s.measures[i], i)? }
+    k.lines.finish(mut k.s)
+    k.put_tempos(d)
+    k.put_sounds(d)
+    k.bends.apply(mut k.s)
+    k.put_fermatas(d)
+    k.put_leaps()
+    k.put_capos(d)
+    // A single drum has its pitch for a program until here.
+    for p in 0..d.tracks.len() {
+        if d.tracks[p].channel != DRUM_CHANNEL { continue }
+        k.s.parts[p].instruments[0].value.channels[0].program = 0
+        k.s.parts[p].instruments[0].value.channels[0].bank = 128
+    }
+    if !(d.title.is_empty() && d.subtitle.is_empty() && d.artist.is_empty() && d.album.is_empty() && d.words.is_empty() && d.music.is_empty()) {
+        let music = if d.music.is_empty() { "" } else { "Music by ${d.music}" }
+        put_title(mut k.s, d.title, [d.subtitle.clone(), d.artist.clone(), d.album.clone()], music, d.words)
+    }
+    std.mem.replace(mut k.s, ms_score.Score.new())
+}
+
+// ---------------------------------------------------------------- tracks
+
+/// Strings of a guitar.
+const STANDARD_TUNING: [i32; 6] = [40, 45, 50, 55, 59, 64]
+
+fn Convert.put_track(mut k: Convert, t: GpTrack) {
+    let drums = t.channel == DRUM_CHANNEL
+    let inst = ms_score.Instrument { single_note_dynamics: false, transpose: ms_score.Interval.from_semitones(t.transpose) }
+    inst.long_names = [ms_score.StaffName { text: ms_score.plain_markup(t.name) }]
+    let short = if drums && !t.instrument.is_empty() { t.instrument.clone() } else { ms_score.plain_markup(t.short_name) }
+    if !short.is_empty() { inst.short_names = [ms_score.StaffName { text: short }] }
+    inst.channels = [ms_score.Channel {
+        name: "normal", program: t.program, volume: level(t.volume), pan: level(t.pan), midi_port: 0, midi_channel: t.channel,
+    }]
+    let staff_type: ms_score.StaffTypes = .Standard
+    if drums {
+        let (set, lines) = percussion(t.name)
+        inst.drumset = .Some(set)
+        inst.use_drumset = true
+        staff_type = lines
+    }
+    if t.described || !drums {
+        let tuning: Vec<i32> = if t.tuning.is_empty() { [x for x in STANDARD_TUNING] } else { t.tuning.clone() }
+        let own = if t.described { t.transpose } else { 0 }
+        let strings: Vec<ms_score.InstrString> = [ms_score.InstrString { pitch: p - own, use_flat: t.flats } for p in tuning]
+        inst.strings = ms_score.StringData { frets: t.frets, strings }
+    }
+    let first = k.s.staves.len()
+    let at = k.s.add_part(ms_score.Part { name: t.name.clone(), instruments: [ms_score.At { tick: ms_score.Fraction.new(-1, 1), value: move inst }] }, t.staves)
+    k.s.parts[at].id = (t.id + 1).to_u64()
+    if drums { k.s.staves[first].types = [ms_score.At { tick: ms_score.FRACTION_ZERO, value: ms_score.StaffType.preset(staff_type) }] }
+    if t.staves > 1 {
+        k.s.add_bracket(first, 0, .Brace, 2)
+        k.s.staves[first].bar_line_span = true
+    }
+}
+
+fn level(x: f64) -> i32 { std.num.clamp((x * 127.0).round(), 0.0, 127.0).to_i32() }
+
+// ---------------------------------------------------------------- measures
+
+/// Every measure with what all staves have at once: signatures, bar lines and repeats.
+fn Convert.put_measures(mut k: Convert, d: Gpif) {
+    let sig = ms_score.FRACTION_ZERO
+    let last = d.masters.len() - 1
+    let free = false
+    let staves = k.s.staves.len()
+    for i in 0..d.masters.len() {
+        let b = d.masters[i]
+        let m = k.s.append_measure(.Measure)
+        let row = k.s.at(m)
+        k.s.bars[row].timesig = b.sig
+        k.s.bars[row].ticks = b.sig
+        let enters = b.free && !free
+        free = b.free
+        if !b.sig.identical(sig) || enters {
+            sig = b.sig
+            let seg = k.s.get_segment(m, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+            for staff in 0..staves {
+                let id = k.s.create(.Timesig, staff * ms_score.VOICES)
+                let at = k.s.at(id)
+                k.s.time_sigs[at].sig = sig
+                k.s.add(seg, id)
+                if enters { put_text(mut k.s, seg, .StaffText, staff * ms_score.VOICES, "Free time") }
+            }
+        }
+        if i == 0 || b.key != d.masters[i - 1].key {
+            let count = if b.key >= -7 && b.key <= 7 { b.key } else { 0 }
+            let key = if b.flats && count >= 5 { count - 12 } else { count }
+            let seg = k.s.get_segment(m, ms_score.SEG_KEY_SIG, ms_score.FRACTION_ZERO)
+            for staff in 0..staves {
+                let id = k.s.create(.Keysig, staff * ms_score.VOICES)
+                let at = k.s.at(id)
+                k.s.key_sigs[at] = ms_score.KeySig { concert: key, key, mode: if b.minor { .Minor } else { .Major } }
+                k.s.add(seg, id)
+            }
+        }
+        if i < last {
+            let seg = k.s.get_segment(m, ms_score.SEG_END_BAR_LINE, b.sig)
+            for staff in 0..staves {
+                let id = k.s.create(.BarLine, staff * ms_score.VOICES)
+                let at = k.s.at(id)
+                k.s.bar_lines[at].ty = if b.double { .Double } else if b.free { .Broken } else { .Normal }
+                k.s.bar_lines[at].span = k.s.part_of(staff).staves > 1
+                k.s.add(seg, id)
+            }
+        }
+        k.s.bars[row].repeat_start = b.start
+        k.s.bars[row].repeat_end = b.end
+        if b.start || b.end { k.s.bars[row].repeat_count = b.times }
+    }
+    k.s.retime()
+}
+
+fn Convert.put_bar(mut k: Convert, d: Gpif, b: MasterBar, m: ms_score.ItemId, index: u64) fails { Error } {
+    k.put_endings(b.endings, m)
+    for i in 0..std.num.min(b.bars.count, k.s.staves.len()) {
+        let row = d.bar_ids.lookup(d.refs[b.bars.first + i]) ?? fail .Invalid
+        k.put_staff(d, d.bars[row], m, i)?
+    }
+    let start = ms_score.FRACTION_ZERO
+    if b.feel != k.feel {
+        k.feel = b.feel
+        let seg = k.s.get_segment(m, ms_score.SEG_CHORD_REST, start)
+        let id = k.s.create(.TripletFeel, 0)
+        k.s.set_triplet_feel(id, b.feel)
+        k.s.add(seg, id)
+    }
+    if !b.letter.is_empty() || !b.section.is_empty() {
+        let seg = k.s.get_segment(m, ms_score.SEG_CHORD_REST, start)
+        if !b.letter.is_empty() { put_text(mut k.s, seg, .RehearsalMark, 0, b.letter) }
+        if !b.section.is_empty() { put_section(mut k.s, seg, b.section) }
+    }
+    for name in b.directions { k.put_direction(m, name) }
+    for staff in 0..k.s.staves.len() { k.merge_empty(m, staff) }
+}
+
+/// A volta goes on while the bars have the same endings.
+fn Convert.put_endings(mut k: Convert, endings: [i32], m: ms_score.ItemId) {
+    if endings.is_empty() {
+        k.volta = ms_score.NO_ITEM
+        return
+    }
+    if k.volta.ok() && k.s.get(k.volta, .VoltaEnding) is .Ints(old) {
+        let same = old.len() == endings.len()
+        for e in endings { if !old.contains(e) { same = false } }
+        if same {
+            let row = k.s.at(k.volta)
+            k.s.spans[row].ticks = k.s.measure(m).tick.add(k.s.measure(m).ticks).sub(k.s.spans[row].tick)
+            return
+        }
+    }
+    k.volta = put_volta(mut k.s, m, [e for e in endings], "-")
+}
+
+fn Convert.put_direction(mut k: Convert, m: ms_score.ItemId, name: str) {
+    let marker: Option<ms_score.MarkerType> = match name {
+        "Segno" => .Some(.Segno)
+        "SegnoSegno" => .Some(.Varsegno)
+        "Coda" => .Some(.Coda)
+        "DoubleCoda" => .Some(.Varcoda)
+        "Fine" => .Some(.Fine)
+        "DaCoda" => .Some(.DaCoda)
+        "DaDoubleCoda" => .Some(.DaDblcoda)
+        _ => .None
+    }
+    if marker is .Some(ty) {
+        let id = k.s.create(.Marker, 0)
+        k.s.set_marker(id, ty)
+        return k.s.add(m, id)
+    }
+    let jump: ms_score.JumpType = match name {
+        "DaCapo" => .Dc
+        "DaSegno" => .Ds
+        "DaCapoAlFine" => .DcAlFine
+        "DaCapoAlCoda" => .DcAlCoda
+        "DaCapoAlDoubleCoda" => .DcAlDblcoda
+        "DaSegnoAlCoda" => .DsAlCoda
+        "DaSegnoAlDoubleCoda" => .DsAlDblcoda
+        "DaSegnoAlFine" => .DsAlFine
+        "DaSegnoSegno" => .Dss
+        "DaSegnoSegnoAlCoda" => .DssAlCoda
+        "DaSegnoSegnoAlDoubleCoda" => .DssAlDblcoda
+        "DaSegnoSegnoAlFine" => .DssAlFine
+        _ => return
+    }
+    let id = k.s.create(.Jump, 0)
+    k.s.set_jump(id, jump)
+    k.s.add(m, id)
+}
+
+/// A staff with only rests in a measure gets one rest for it, so that it can go into a multimeasure rest.
+fn Convert.merge_empty(mut k: Convert, m: ms_score.ItemId, staff: u64) {
+    let rests: Vec<ms_score.ItemId> = []
+    let seg = k.s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        for voice in 0..ms_score.VOICES {
+            let cr = k.s.el(seg, staff * ms_score.VOICES + voice)
+            if !cr.ok() { continue }
+            if k.s.kind(cr) != .Rest { return }
+            rests.push(cr)
+        }
+        seg = k.s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    if rests.is_empty() { return }
+    for i in 1..rests.len() { k.s.remove(rests[i]) }
+    let ticks = k.s.measure(m).ticks
+    set_duration(mut k.s, rests[0], ms_score.Duration.new(.VMeasure, 0), ticks)
+    let row = k.s.at(rests[0])
+    k.s.chord_rests[row].tuplet = ms_score.NO_ITEM
+    k.s.chord_rests[row].tuplet_next = ms_score.NO_ITEM
+    let c = k.s.first_child(m)
+    while c.ok() {
+        let next = k.s.next(c)
+        if k.s.kind(c) == .Tuplet && k.s.staff_of(c) == staff { k.s.remove(c) }
+        c = next
+    }
+}
+
+// ---------------------------------------------------------------- bars of a staff
+
+fn Convert.put_staff(mut k: Convert, d: Gpif, b: GpBar, m: ms_score.ItemId, staff: u64) fails { Error } {
+    let track = staff * ms_score.VOICES
+    let start = ms_score.FRACTION_ZERO
+    if m == k.s.first_measure() { k.s.staves[staff].default_clef = ms_score.ClefPair { concert: b.clef, transposing: b.clef } }
+    else if b.clef != k.clefs[staff] {
+        let seg = k.s.get_segment(m, ms_score.SEG_HEADER_CLEF, start)
+        let id = k.s.create(.Clef, track)
+        let row = k.s.at(id)
+        k.s.clefs[row] = ms_score.Clef { concert: b.clef, transposing: b.clef }
+        k.s.add(seg, id)
+    }
+    k.clefs[staff] = b.clef
+    let ticks = k.s.measure(m).ticks
+    let whole = ms_score.Duration.new(.VMeasure, 0)
+    if b.simile != 0 {
+        let at = k.s.measure(m).row.to_u64() + staff
+        k.s.measure_staves[at].repeat_count = if b.simile == 3 { 2 } else { 1 }
+        if b.simile == 3 {
+            put_rest(mut k.s, m, track, start, whole, ticks)
+            return
+        }
+        let seg = k.s.get_segment(m, ms_score.SEG_CHORD_REST, start)
+        let id = k.s.create(.MeasureRepeat, track)
+        set_duration(mut k.s, id, whole, ticks)
+        let row = k.s.at(id)
+        k.s.chord_rests[row].measures = b.simile.to_u16()
+        k.s.add(seg, id)
+        return
+    }
+    k.chords = [false, false, false, false]
+    let first = false
+    for voice in 0..std.num.min(b.voices.count, ms_score.VOICES) {
+        let id = d.refs[b.voices.first + voice]
+        if id == -1 { continue }
+        let row = d.voice_ids.lookup(id) ?? fail .Invalid
+        k.put_voice(d, d.voices[row], m, track + voice)?
+        if voice == 0 { first = true }
+    }
+    if !first {
+        fill(mut k.s, m, track, start, 1)
+        if b.voices.count == 0 { k.lines.interrupt() }
+    }
+    k.hide_rests(m, track)
+}
+
+/// Rests of further voices are only seen among chords.
+fn Convert.hide_rests(mut k: Convert, m: ms_score.ItemId, track: u64) {
+    let any = false
+    for x in k.chords { if x { any = true } }
+    let seg = k.s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        for voice in 0..ms_score.VOICES {
+            let cr = k.s.el(seg, track + voice)
+            if cr.ok() && k.s.kind(cr) == .Rest && !k.chords[voice] && (any || voice > 0) { k.s.set(cr, .Visible, .Bool(false)) }
+        }
+        seg = k.s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+}
+
+fn Convert.put_voice(mut k: Convert, d: Gpif, beats: Refs, m: ms_score.ItemId, track: u64) fails { Error } {
+    let at = ms_score.FRACTION_ZERO
+    let graces: Vec<(ms_score.ItemId, u64)> = []
+    for i in beats.first..beats.first + beats.count {
+        let row = d.beat_ids.lookup(d.refs[i]) ?? fail .Invalid
+        at = k.put_beat(d, row, m, track, at, mut graces)?
+    }
+    if k.group.id.ok() { k.end_group() }
+    if k.s.measure(m).ticks.sub(at).ticks() > 0 {
+        fill(mut k.s, m, track, at, 1)
+        k.lines.interrupt()
+    }
+}
+
+// ---------------------------------------------------------------- beats
+
+fn length(h: Rhythm) -> ms_score.Fraction {
+    let l = ms_score.Fraction.new(1, h.value)
+    for dot in 1..=h.dots { l = l.add(ms_score.Fraction.new(1, h.value * 2 * dot)).reduced() }
+    l
+}
+
+/// Puts a beat at `at` in the measure and returns where it ends. Grace notes wait for the chord they go to.
+fn Convert.put_beat(mut k: Convert, d: Gpif, row: u64, m: ms_score.ItemId, track: u64, at: ms_score.Fraction, mut graces: Vec<(ms_score.ItemId, u64)>) -> ms_score.Fraction fails { Error } {
+    if at >= k.s.measure(m).ticks { return at }
+    let b = d.beats[row]
+    let h = d.rhythms[d.rhythm_ids.lookup(b.rhythm) ?? fail .Invalid]
+    let l = length(h)
+    let dur = ms_score.Duration.exact(l) ?? ms_score.Duration.fit(l, 0, .VLong)
+    let chord = b.notes.count > 0
+    if b.grace != .Normal && !chord { return at }
+    let cr = k.s.create(if chord { .Chord } else { .Rest }, track)
+    set_duration(mut k.s, cr, dur, l)
+    if b.grace != .Normal {
+        graces.push((cr, row))
+        return at
+    }
+    let seg = k.s.get_segment(m, ms_score.SEG_CHORD_REST, at)
+    k.s.add(seg, cr)
+    if chord {
+        k.chords[track % ms_score.VOICES] = true
+        let i = k.s.at(cr)
+        if b.stem_chosen { k.s.chord_rests[i].stem_dir = if b.stem_up { .Up } else { .Down } }
+        k.s.chord_rests[i].beam_mode = k.beam
+        k.beam = next_beam(b, l, k.s.tick(cr), k.s.measure(m).ticks.den)
+        let ty: ms_score.DurationType = if graces.len() == 1 { .VEighth } else { .V16th }
+        for (grace, from) in std.mem.take(mut graces) {
+            let g = k.s.at(grace)
+            k.s.chord_rests[g].grace = d.beats[from].grace
+            k.s.chord_rests[g].ty = ty
+            k.s.chord_rests[g].dots = 0
+            k.s.add(cr, grace)
+            k.put_notes(d, d.beats[from], grace, row)?
+            if b.ottava is .Some(line) { k.shift(grace, line, false) }
+            k.slur(grace, d.beats[from].slur)
+        }
+        k.put_notes(d, b, cr, row)?
+    }
+    k.put_tuplet(h, m, cr)
+    k.mark_beat(d, b, seg, cr, k.played[row])
+    if !b.lyrics.is_empty() { k.put_words(cr, b.lyrics) }
+    k.slur(cr, b.slur)
+    k.put_beat_lines(b, cr, k.played[row])
+    at.add(k.s.actual_ticks(cr)).reduced()
+}
+
+/// How the next chord is beamed to this one.
+fn next_beam(b: GpBeat, l: ms_score.Fraction, tick: ms_score.Fraction, beat: i32) -> ms_score.BeamMode {
+    if b.beam_broken { return .None }
+    if !b.beam_broken2 { return if b.beam_joined { .Mid } else { .Auto } }
+    let on_beat = tick.num * beat % tick.den == 0
+    if on_beat && !b.beam_joined { .Auto } else if l > ms_score.Fraction.new(1, 32) { .Begin16 } else { .Begin32 }
+}
+
+fn Convert.put_notes(mut k: Convert, d: Gpif, b: GpBeat, chord: ms_score.ItemId, row: u64) fails { Error } {
+    let rows: Vec<u64> = []
+    for i in b.notes.first..b.notes.first + b.notes.count {
+        let note = d.note_ids.lookup(d.refs[i]) ?? fail .Invalid
+        // From the highest down.
+        let height = d.notes[note].octave * 12 + d.notes[note].tone
+        let j = rows.len()
+        rows.push(note)
+        while j > 0 && d.notes[rows[j - 1]].octave * 12 + d.notes[rows[j - 1]].tone < height {
+            rows.swap(j - 1, j)
+            j -= 1
+        }
+    }
+    for note in rows { k.put_note(d, d.notes[note], chord, row) }
+}
+
+// ---------------------------------------------------------------- tuplets
+
+fn Convert.put_tuplet(mut k: Convert, h: Rhythm, m: ms_score.ItemId, cr: ms_score.ItemId) {
+    let track = k.s.track(cr)
+    let ratio = ms_score.Fraction { num: h.num, den: h.den }
+    let g = k.group
+    if g.id.ok() && (h.num == 0 || ratio != g.ratio || track != g.track || m != g.measure
+        || g.count > 1 && g.has == ms_score.Fraction.new(g.ratio.den, g.base)) { k.end_group() }
+    if h.num == 0 { return }
+    if !k.group.id.ok() {
+        let id = k.s.create(.Tuplet, track)
+        let row = k.s.at(id)
+        k.s.tuplets[row].ratio = ratio
+        k.s.tuplets[row].tick = k.s.tick(cr)
+        k.s.add(m, id)
+        k.group = Group { id, measure: m, track, ratio }
+    }
+    k.s.add_to_tuplet(k.group.id, cr)
+    k.group.base = std.num.min(k.group.base, k.s.chord_rest(cr).ticks.den)
+    k.group.has = k.group.has.add(k.s.actual_ticks(cr)).reduced()
+    k.group.count += 1
+}
+
+fn Convert.end_group(mut k: Convert) {
+    let g = std.mem.replace(mut k.group, Group {})
+    let row = k.s.at(g.id)
+    let base = ms_score.Fraction.new(1, g.base)
+    let dur = ms_score.Duration.exact(base) ?? ms_score.Duration.fit(base, 0, .VLong)
+    k.s.tuplets[row].base = dur.ty
+    k.s.tuplets[row].base_dots = dur.dots.to_u8()
+    k.s.tuplets[row].ticks = g.has
+    let (num, den) = (g.ratio.num, g.ratio.den)
+    let usual = match num {
+        2 => den == 3
+        3 | 4 => den == 2 || den == 6
+        5 | 6 | 7 => den == 4
+        9 | 10 | 11 | 12 | 13 => den == 8
+        _ => false
+    }
+    if !usual { k.s.put(g.id, .NumberType, .Int(ms_score.TupletNumberType.ShowRelation.to_int())) }
+    if g.count == 1 { k.s.set(g.id, .BracketType, .Int(ms_score.TupletBracketType.ShowNoBracket.to_int())) }
+}
+
+// ---------------------------------------------------------------- over the whole score
+
+/// The segment a tempo at `at` in measure `m` goes to: the one there, else the nearer of its neighbors.
+fn near_segment(s: ms_score.Score, m: ms_score.ItemId, at: ms_score.Fraction) -> ms_score.ItemId {
+    let there = s.find_segment(m, ms_score.SEG_CHORD_REST, at)
+    if there.ok() { return there }
+    let prev = ms_score.NO_ITEM
+    let next = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while next.ok() && s.segment(next).measure == m && s.segment(next).rtick < at {
+        prev = next
+        next = s.next_segment_across(next, ms_score.SEG_CHORD_REST)
+    }
+    if !prev.ok() || !next.ok() { return if prev.ok() { prev } else { next } }
+    let tick = s.measure(m).tick.add(at)
+    if s.tick(next).sub(tick) < tick.sub(s.tick(prev)) { next } else { prev }
+}
+
+fn Convert.put_tempos(mut k: Convert, d: Gpif) {
+    let line = ms_score.NO_ITEM
+    let last = -1.0
+    for bar in 0..k.s.measures.len() {
+        for t in d.tempos {
+            if t.bar < 0 || t.bar.to_u64() != bar { continue }
+            let m = k.s.measures[bar]
+            let ticks = k.s.measure(m).ticks
+            // In single precision, like the reference.
+            let at = t.position.to_f32() * (ms_score.DIVISION * 4 * ticks.num).to_f32() / ticks.den.to_f32()
+            let rtick = ms_score.Fraction.from_ticks(at.to_i32())
+            let seg = near_segment(k.s, m, rtick)
+            if !seg.ok() { continue }
+            let bpm = t.bpm
+            put_tempo(mut k.s, seg, bpm, t.text)
+            let tick = k.s.measure(m).tick.add(rtick).reduced()
+            if line.ok() {
+                let faster = bpm > last
+                let ty: ms_score.GradualTempoChangeType = if faster { .Accelerando } else { .Rallentando }
+                let word = if faster { "accel." } else { "rall." }
+                let row = k.s.at(line)
+                k.s.items[line.index()].sub = ty.index().to_u16()
+                k.s.spans[row].ticks = tick.sub(k.s.spans[row].tick).reduced()
+                k.s.set(line, .BeginText, .Str(word.clone()))
+                k.s.set(line, .ContinueText, .Str("($word)"))
+                k.s.add_spanner(line)
+                line = ms_score.NO_ITEM
+            }
+            if t.linear {
+                line = k.s.create(.GradualTempoChange, 0)
+                let row = k.s.at(line)
+                k.s.spans[row] = ms_score.Spanner { tick, track2: 0 }
+            }
+            last = bpm.trunc()
+        }
+    }
+}
+
+/// Changes of sound within a track, but for the one it starts with.
+fn Convert.put_sounds(mut k: Convert, d: Gpif) {
+    for t in d.tracks {
+        // The reference takes the number of a track for that of its part and its staff.
+        if t.id < 0 || t.id.to_u64() >= k.s.parts.len() { continue }
+        let part = t.id.to_u64()
+        for c in t.changes {
+            if c.bar < 0 || c.bar.to_u64() >= k.s.measures.len() { continue }
+            let program = t.program
+            let name = c.sound.clone()
+            for x in t.sounds {
+                if x.key != c.sound { continue }
+                program = x.program
+                name = x.label.clone()
+            }
+            if c.bar == 0 && c.position == 0.0 && program == t.program { continue }
+            let m = k.s.measures[c.bar.to_u64()]
+            let seg = k.s.first_segment(m, ms_score.SEG_CHORD_REST)
+            if c.position != 0.0 {
+                let at = ms_score.Fraction.from_ticks((c.position * ms_score.DIVISION.to_f64()).to_i32())
+                let there = k.s.find_segment(m, ms_score.SEG_CHORD_REST, at)
+                if there.ok() { seg = there }
+            }
+            if !seg.ok() { continue }
+            let inst = ms_score.Instrument {
+                transpose: ms_score.Interval.from_semitones(t.transpose), strings: k.s.parts[part].instruments[0].value.strings.clone(),
+                channels: [ms_score.Channel { name: "normal", program }],
+            }
+            if t.channel == DRUM_CHANNEL {
+                inst.drumset = k.s.parts[part].instruments[0].value.drumset.clone()
+                inst.use_drumset = true
+            }
+            let id = k.s.create(.InstrumentChange, part * ms_score.VOICES)
+            k.s.set(id, .Text, .Str(name))
+            k.s.add(seg, id)
+            let tick = k.s.tick(seg)
+            let to = k.s.staves[part].part
+            ms_score.at_set(mut k.s.parts[to].instruments, tick, move inst)
+        }
+    }
+}
+
+fn Convert.put_fermatas(mut k: Convert, d: Gpif) {
+    for i in 0..d.masters.len() {
+        for f in d.masters[i].fermatas {
+            let at = ms_score.Fraction.from_ticks(ms_score.DIVISION * f.at.num / f.at.den)
+            let seg = k.s.get_segment(k.s.measures[i], ms_score.SEG_CHORD_REST, at)
+            for staff in 0..k.s.staves.len() {
+                let id = k.s.create(.Fermata, staff * ms_score.VOICES)
+                k.s.set_sym(id, f.sym)
+                k.s.set(id, .TimeStretch, .Real(1.5 - f.length * 0.5 + f.length * f.length * 3.0))
+                k.s.add(seg, id)
+            }
+        }
+    }
+}
+
+fn Convert.put_capos(mut k: Convert, d: Gpif) {
+    let seg = k.s.first_segment(k.s.first_measure(), ms_score.SEG_CHORD_REST)
+    if !seg.ok() { return }
+    for staff in 0..k.s.staves.len() {
+        let capo = d.tracks[k.s.staves[staff].part].capo
+        if capo == 0 { continue }
+        let id = k.s.create(.Capo, staff * ms_score.VOICES)
+        k.s.set(id, .CapoFretPosition, .Int(capo))
+        k.s.set(id, .CapoTransposeMode, .Int(ms_score.TransposeMode.TabOnly.to_int()))
+        k.s.add(seg, id)
+    }
+}

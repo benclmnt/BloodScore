@@ -1,0 +1,376 @@
+namespace ms_guitarpro
+
+// The notes and marks of Guitar Pro 6 and later (the second half of gtp/gpconverter.cpp).
+
+/// Pitch, string and fret of a note that is to go into `chord` (GPConverter::setPitch).
+fn Convert.place(k: Convert, d: Gpif, n: GpNote, chord: ms_score.ItemId) -> (i32, i32, i32) {
+    let staff = k.s.staff_of(chord)
+    let p = k.s.staves[staff].part
+    let t = d.tracks[p]
+    let inst = k.s.parts[p].instruments[0].value
+    let drums = inst.use_drumset
+    let string = if n.string == -1 { -1 } else { inst.strings.strings.len().to_i32() - 1 - n.string }
+    let fret = n.fret
+    let pitch = if n.midi != -1 { n.midi }
+        else if n.octave != -1 || n.tone != 0 { n.octave * 12 + n.tone }
+        else if n.variation != -1 { kit_pitch(if inst.short_names.is_empty() { "" } else { inst.short_names[0].text }, n.element, n.variation) }
+        else if drums { t.program }
+        else { (inst.strings.pitch(string, fret + t.capo) ?? -1) + inst.transpose.chromatic }
+    pitch = std.num.clamp(pitch, 0, 127)
+    if string == -1 {
+        string = free_string(k.s, inst.strings, chord, pitch)
+        fret = inst.strings.fret(pitch, string) ?? -1
+    }
+    // Only the first staff is one for drums.
+    if k.s.staves[k.s.parts[p].staff].types[0].value.group == .Percussion { pitch = midi_drum(pitch) }
+    (pitch, if drums { 0 } else { string }, fret)
+}
+
+/// The highest string that has a pitch and isn't taken.
+fn free_string(s: ms_score.Score, strings: ms_score.StringData, chord: ms_score.ItemId, pitch: i32) -> i32 {
+    let i = strings.strings.len()
+    while i > 0 {
+        i -= 1
+        let string = (strings.strings.len() - 1 - i).to_i32()
+        if pitch >= strings.strings[i].pitch && !note_on(s, chord, string).ok() { return string }
+    }
+    -1
+}
+
+fn Convert.spell(mut k: Convert, note: ms_score.ItemId, tick: ms_score.Fraction) {
+    let row = k.s.at(note)
+    let staff = k.s.staff_of(note)
+    let tpc = ms_score.pitch_to_tpc(k.s.notes[row].pitch, k.s.concert_key(staff, tick), ms_score.SPELL_NEAREST)
+    k.s.notes[row].tpc1 = tpc
+    k.s.notes[row].tpc2 = ms_score.transpose_tpc(tpc, k.s.transposition(staff, tick).flipped(), true)
+}
+
+fn Convert.put_note(mut k: Convert, d: Gpif, n: GpNote, chord: ms_score.ItemId, beat: u64) {
+    let (pitch, string, fret) = k.place(d, n, chord)
+    let track = k.s.track(chord)
+    let tick = k.s.tick(chord)
+    let note = k.s.create(.Note, track)
+    let row = k.s.at(note)
+    k.s.notes[row].string = string
+    k.s.notes[row].fret = fret
+    k.s.notes[row].pitch = pitch
+    if n.accidental is .Some(a) {
+        let tone = ((pitch - a) % 12 + 12) % 12
+        let tpc = ms_score.pitch_to_tpc(tone, 0, ms_score.SPELL_NEAREST)
+        // The step below the sign, all of them naturals but for wrong files.
+        if ms_score.tpc_alter(tpc) != 0 { tpc = NATURALS[tone.to_u64()] }
+        k.s.notes[row].tpc1 = tpc + a * 7
+        k.s.notes[row].tpc2 = tpc + a * 7
+    } else { k.spell(note, tick) }
+    let sounding = ms_score.NO_ITEM
+    if n.harmonic != .None {
+        let tenths = n.harmonic_fret * 10.0
+        let place = if (tenths - tenths.round()).abs() < 0.001 { overtone(tenths.round().to_i32()) } else { 0 }
+        let natural = n.harmonic == .Natural
+        let part = k.s.staves[k.s.staff_of(chord)].part
+        let at = place + d.tracks[part].capo + if natural { 0 } else { fret }
+        let high = std.num.clamp(k.s.parts[part].instruments[0].value.strings.pitch(string, at) ?? 0, 0, 127)
+        let to = note
+        if !natural {
+            to = k.s.create(.Note, track)
+            sounding = to
+        }
+        let i = k.s.at(to)
+        k.s.notes[i].string = string
+        k.s.notes[i].fret = fret
+        k.s.notes[i].pitch = high
+        k.s.notes[i].head = .HeadDiamond
+        k.spell(to, tick)
+    }
+    k.s.add_note(chord, note)
+    if sounding.ok() {
+        k.s.set(sounding, .Play, .Bool(false))
+        k.s.add_note(chord, sounding)
+    }
+    if n.bend is .Some(c) && c != (Curve {}) { k.bends.collect(k.s, note, bend_points(c)) }
+    if n.ghost { k.s.set(note, .Ghost, .Bool(true)) }
+    if n.dead {
+        k.s.set(note, .Dead, .Bool(true))
+        k.s.notes[row].head = .HeadCross
+    }
+    k.put_accents(chord, n.accents)
+    for bit in 2i32..6 {
+        if (n.slides >> bit & 1) == 0 { continue }
+        let shape = put_shape(mut k.s, note, slide_shape(1i32 << bit))
+        k.s.set(shape, .ChordLineStraight, .Bool(true))
+    }
+    if (n.slides & 1) != 0 { k.leaps.push((note, .Slide)) }
+    if (n.slides & 2) != 0 { k.leaps.push((note, .LegatoSlide)) }
+    if n.hammer { k.leaps.push((note, .Hammer)) }
+    if n.show_string {
+        let f = put_text(mut k.s, note, .Fingering, track, "${string + 1}")
+        k.s.set(f, .TextStyle, .Int(ms_score.TextStyleType.StringNumber.to_int()))
+        k.s.set(f, .FrameType, .Int(ms_score.FrameType.Circle.to_int()))
+    }
+    if n.ornament != .NoSym { toggle(mut k.s, chord, n.ornament) }
+    if !n.left.is_empty() { put_text(mut k.s, note, .Fingering, track, n.left) }
+    if !n.right.is_empty() { put_text(mut k.s, note, .Fingering, track, n.right) }
+    k.played[beat].add(n)
+    k.tie(note, n.tie, false)
+    if sounding.ok() { k.tie(sounding, n.tie, true) }
+}
+
+/// Pitch classes without a sign, or the sharp of the step below.
+const NATURALS: [i32; 12] = [14, 21, 16, 11, 18, 13, 20, 15, 22, 17, 24, 19]
+
+fn Played.add(mut p: Played, n: GpNote) {
+    if n.let_ring { p.let_ring = true }
+    if n.palm_mute { p.palm_mute = true }
+    if n.trill { p.trill = true }
+    if n.scrape { p.scrape = true }
+    if n.vibrato != .None { p.vibrato = n.vibrato }
+    if n.tapped { p.tapped = .Some(.Right) }
+    if n.tapped_left { p.tapped = .Some(.Left) }
+    match n.harmonic {
+        .Artificial => p.artificial = true
+        .Pinch => p.pinch = true
+        .Tap => p.tap = true
+        .Semi => p.semi = true
+        .Feedback => p.feedback = true
+        .None | .Natural => {}
+    }
+}
+
+/// The points of a bend; the middle ones are often left out or make no sense (GPConverter::addBend).
+fn bend_points(c: Curve) -> Vec<BendPoint> {
+    let first = point(c.start, c.from)
+    let out = [first]
+    if c.middle1 != 12.0 || c.middle2 != 12.0 {
+        let a = point(c.middle1, c.middle)
+        if c.middle1 >= 0.0 && c.middle1 < c.end && a != first { out.push(a) }
+        let b = point(c.middle2, c.middle)
+        if c.middle2 >= 0.0 && c.middle2 != c.middle1 && c.middle2 < c.end && b != first { out.push(b) }
+        // One right in the middle has no place of its own.
+        if c.middle1 == -1.0 && c.middle2 == -1.0 && c.middle != -1.0 && c.end > 50.0 { out.push(point(50.0, c.middle)) }
+    }
+    if c.end <= 0.0 {
+        let half = point(50.0, c.middle)
+        if c.middle > c.to && out[out.len() - 1] != half { out.push(half) }
+        out.push(point(100.0, c.to))
+    } else {
+        let last = point(c.end, c.to)
+        if last != first { out.push(last) }
+    }
+    out
+}
+
+fn point(time: f64, pitch: f64) -> BendPoint {
+    BendPoint { time: (time * GRAPH_END.to_f64() / 100.0).to_i32(), pitch: pitch.to_i32() }
+}
+
+fn Convert.put_accents(mut k: Convert, chord: ms_score.ItemId, bits: i32) {
+    let marks: [ms_score.SymId; 4] = [.ArticStaccatoAbove, .DynamicSforzando, .ArticMarcatoAbove, .ArticAccentAbove]
+    for i in 0..4 {
+        if (bits >> i.to_i32() & 1) != 0 && !find_mark(k.s, chord, marks[i]).ok() { put_mark(mut k.s, chord, marks[i]) }
+    }
+}
+
+/// Ties a note back to the last one of its pitch and string that waits for it, and has it wait itself.
+fn Convert.tie(mut k: Convert, note: ms_score.ItemId, how: Joined, harmonic: bool) {
+    if how == .None { return }
+    let track = k.s.track(note)
+    let open = std.mem.take(mut k.ties[track])
+    if harmonic { std.mem.swap(mut open, mut k.harmonic_ties[track]) }
+    if how != .Start {
+        let i = open.len()
+        while i > 0 {
+            i -= 1
+            let from = open[i]
+            let pitch = k.shifted.remove(from) ?? k.s.note(from).pitch
+            if pitch != k.s.note(note).pitch || k.s.note(from).string != k.s.note(note).string { continue }
+            put_tie(mut k.s, from, note)
+            let _ = open.try_remove(i)
+            // The file doesn't say again that a tied note is a tremolo.
+            if k.tremolos.remove(k.s.parent(from)) is .Some(ty) {
+                let chord = k.s.parent(note)
+                put_tremolo(mut k.s, chord, ty)
+                k.tremolos.insert(chord, ty)
+            }
+            break
+        }
+    }
+    if how != .End { open.push(note) }
+    if harmonic { std.mem.swap(mut open, mut k.harmonic_ties[track]) }
+    k.ties[track] = open
+}
+
+/// Moves notes to where they are written under an ottava.
+fn Convert.shift(mut k: Convert, chord: ms_score.ItemId, line: LineKind, keep: bool) {
+    let by = (ms_score.OttavaType.at(line.info().sub) ?? .Ottava8va).shift()
+    for n in chord_notes(k.s, chord) {
+        let row = k.s.at(n)
+        let old = k.s.notes[row].pitch
+        let new = old - by
+        while new < 0 { new += 12 }
+        while new > 127 { new -= 12 }
+        k.s.notes[row].pitch = new
+        if keep { k.shifted.insert(n, old) }
+    }
+}
+
+fn Convert.slur(mut k: Convert, cr: ms_score.ItemId, how: Joined) {
+    let track = k.s.track(cr)
+    match how {
+        .None => {}
+        .Start => k.slurs[track] = put_slur(mut k.s, cr, cr)
+        .Middle | .End => if k.slurs[track].ok() { end_slur(mut k.s, k.slurs[track], cr) }
+    }
+}
+
+// ---------------------------------------------------------------- marks of a beat
+
+fn Convert.mark_beat(mut k: Convert, d: Gpif, b: GpBeat, seg: ms_score.ItemId, cr: ms_score.ItemId, p: Played) {
+    let track = k.s.track(cr)
+    let chord = k.s.kind(cr) == .Chord
+    if b.timer != -1 {
+        let seconds = b.timer / 1000
+        let rest = seconds % 60
+        put_text(mut k.s, seg, .StaffText, track, "${seconds / 60}:${if rest < 10 { "0" } else { "" }}$rest")
+    }
+    if !b.text.is_empty() { put_text(mut k.s, seg, .StaffText, track, b.text) }
+    if chord && b.fade != .NoSym { toggle(mut k.s, cr, b.fade) }
+    let hairpin = b.hairpin ?? .Crescendo
+    k.lines.beat(mut k.s, cr, hairpin, b.hairpin.is_some())
+    if chord {
+        if b.tremolo is .Some(ty) {
+            put_tremolo(mut k.s, cr, ty)
+            k.tremolos.insert(cr, ty)
+        }
+        if b.pick != .NoSym { toggle(mut k.s, cr, b.pick) }
+        if k.dynamics[track] != .Some(b.dynamic) {
+            k.dynamics[track] = .Some(b.dynamic)
+            let id = k.s.create(.Dynamic, track)
+            k.s.items[id.index()].sub = b.dynamic.index().to_u16()
+            k.s.add(seg, id)
+        }
+        if b.wah != .NoSym { toggle(mut k.s, cr, b.wah) }
+        if b.golpe {
+            toggle(mut k.s, cr, .GuitarGolpe)
+            let id = find_mark(k.s, cr, .GuitarGolpe)
+            if b.golpe_thumb && id.ok() { k.s.put(id, .ArticulationAnchor, .Int(ms_score.ArticulationAnchor.Bottom.to_int())) }
+        }
+    }
+    k.put_chord_name(d, b.diagram, seg, track)
+    if !chord { return }
+    if b.barre_fret != -1 {
+        put_text(mut k.s, seg, .StaffText, track, "${if b.barre_string == 1 { "1/2B" } else { "B" }} ${roman(b.barre_fret)}")
+    }
+    if p.tapped is .Some(hand) { put_tapping(mut k.s, cr, hand) }
+    if b.slapped { put_mark_text(mut k.s, cr, .Slap) }
+    if b.popped { put_mark_text(mut k.s, cr, .Pop) }
+    if (if b.arpeggio.is_some() { b.arpeggio } else { b.brush }) is .Some(ty) {
+        let id = k.s.create(.Arpeggio, track)
+        k.s.items[id.index()].sub = ty.index().to_u16()
+        k.s.set(id, .TimeStretch, .Real(b.stretch))
+        k.s.add(cr, id)
+    }
+}
+
+fn roman(fret: i32) -> str {
+    let units = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX"]
+    let out = ""
+    if fret <= 0 { return out }
+    for _ in 0..std.num.min(fret / 10, 100) { out.push("X") }
+    out.push(units[(fret % 10).to_u64()])
+    out
+}
+
+/// The name of a chord where another one than the last begins; the diagrams themselves aren't imported.
+fn Convert.put_chord_name(mut k: Convert, d: Gpif, diagram: i32, seg: ms_score.ItemId, track: u64) {
+    if diagram == k.diagram { return }
+    k.diagram = diagram
+    let part = k.s.staves[track / ms_score.VOICES].part
+    for t in d.tracks {
+        // The reference takes the number of the part for that of the track.
+        if t.id != part.to_i32() { continue }
+        for (id, name) in t.chords { if id == diagram { put_harmony(mut k.s, seg, track, name) } }
+    }
+}
+
+fn Convert.put_words(mut k: Convert, cr: ms_score.ItemId, words: str) {
+    let more = words.ends_with("-")
+    let id = put_text(mut k.s, cr, .Lyrics, k.s.track(cr), if more { words[0..words.len() - 1] } else { words })
+    if more { k.s.set(id, .Syllabic, .Int(ms_score.LyricsSyllabic.Middle.to_int())) }
+}
+
+fn Convert.put_beat_lines(mut k: Convert, b: GpBeat, cr: ms_score.ItemId, p: Played) {
+    k.lines.beat(mut k.s, cr, b.ottava ?? .Ottava8va, b.ottava.is_some())
+    if b.ottava is .Some(line) && k.s.kind(cr) == .Chord { k.shift(cr, line, true) }
+    let on: [(LineKind, bool); 15] = [
+        (.LetRing, p.let_ring), (.PalmMute, p.palm_mute), (.Trill, p.trill), (.Rasgueado, b.rasgueado), (.WhammyBar, b.dive),
+        (.PickScrape, p.scrape), (.HarmonicArtificial, p.artificial), (.HarmonicPinch, p.pinch), (.HarmonicTap, p.tap),
+        (.HarmonicSemi, p.semi), (.HarmonicFeedback, p.feedback), (.VibratoLeft, p.vibrato == .Slight),
+        (.VibratoLeftWide, p.vibrato == .Wide), (.VibratoBar, b.vibrato_bar == .Slight), (.VibratoBarWide, b.vibrato_bar == .Wide),
+    ]
+    for (kind, now) in on { k.lines.beat(mut k.s, cr, kind, now) }
+}
+
+// ---------------------------------------------------------------- slides and hammer-ons
+
+/// The note a slide or hammer-on goes to: on the same string, else the highest.
+fn leap_end(s: ms_score.Score, from: ms_score.ItemId) -> ms_score.ItemId {
+    let chord = chord_after(s, s.parent(from))
+    if !chord.ok() { return chord }
+    let a = s.note(from)
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        if s.note(n).string == a.string && (s.note(n).head == .HeadDiamond) == (a.head == .HeadDiamond) { return n }
+        n = s.next(n)
+    }
+    s.top_note(chord)
+}
+
+/// The note where the bends of a note end, if those are its grace notes.
+fn after_bends(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let from = note
+    loop {
+        let bend = s.child(from, .GuitarBend)
+        if !bend.ok() { return from }
+        let next = s.spanner(bend).end
+        if !next.ok() || !s.chord_rest(s.parent(next)).grace.is_after() { return from }
+        from = next
+    }
+}
+
+/// Slides and hammer-ons, which are known when all notes are; runs of them share a slur
+/// (GPConverter::addContinuousSlideHammerOn).
+fn Convert.put_leaps(mut k: Convert) {
+    // By the note where they end so far.
+    let slurs: Map<ms_score.ItemId, ms_score.ItemId> = Map.new()
+    let hammers: Map<ms_score.ItemId, ms_score.ItemId> = Map.new()
+    let hammered: Set<ms_score.ItemId> = Set.new()
+    for (note, leap) in std.mem.take(mut k.leaps) {
+        let to = leap_end(k.s, note)
+        if !to.ok() || k.s.note(note).string == -1 || k.s.note(note).fret == k.s.note(to).fret { continue }
+        let from = after_bends(k.s, note)
+        let chord = k.s.parent(from)
+        let end = k.s.parent(to)
+        if leap != .Hammer {
+            let line = glissando(mut k.s, from, to)
+            if leap == .Slide { k.s.set(line, .GlissShift, .Bool(true)) }
+        }
+        if leap == .LegatoSlide {
+            let slur = slurs.remove(from) ?? put_slur(mut k.s, chord, end)
+            end_slur(mut k.s, slur, end)
+            slurs.insert(to, slur)
+        }
+        if leap == .Hammer && !hammered.contains(chord) {
+            let line = hammers.remove(from) ?? ms_score.NO_ITEM
+            if !line.ok() {
+                line = k.s.create(.HammerOnPullOff, k.s.track(from))
+                let row = k.s.at(line)
+                k.s.spans[row] = ms_score.Spanner { start: chord, anchor: .Chord, tick: k.s.tick(chord) }
+                end_slur(mut k.s, line, end)
+                k.s.add_spanner(line)
+                hammered.insert(chord)
+            }
+            end_slur(mut k.s, line, end)
+            hammers.insert(to, line)
+        }
+    }
+}
