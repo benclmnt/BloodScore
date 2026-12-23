@@ -59,7 +59,7 @@ for tech, mark in techniques:
         mark = 'Tremolo8th'
     value = f'MPE_{mark.upper()}' if mark in patterns else '0'
     lines.append(f'        .{tech} => {value}')
-lines.extend(['    }', '}', '', '@derive(Copy)', 'priv struct Profile {', '    standard: Pattern',
+lines.extend(['    }', '}', '', 'priv struct Profile {', '    standard: Pattern',
               '    supported: u32', f'    patterns: [Pattern; {len(patterns)}]', '}'])
 lines.extend(['', 'priv const PROFILES: [Profile; 5] = ['])
 for index, category in enumerate(profiles):
