@@ -1,0 +1,176 @@
+namespace ms_draw
+
+// Qt qgrayraster: accumulate signed coverage from directed edges, then
+// collapse the winding or even-odd rule once per pixel. Bucket each edge
+// by scanline; only the touched interval of one row needs a coverage buffer.
+@derive(Copy)
+priv struct Fragment { left: f64, right: f64, dy: f64, next: u64 }
+
+priv struct Raster {
+    width: u64, height: u64, stride: u64, pixels: std.bytes.Bytes,
+    heads: Vec<u64>, edges: Vec<Fragment> = [], delta: Vec<f64>,
+    top: u64, bottom: u64 = 0, left: u64, right: u64 = 0
+}
+
+priv fn Raster.new(width: u64, height: u64, transparent: bool) -> Raster {
+    let stride = 4 * width + 1
+    let pixels = std.bytes.Bytes.with_capacity(stride * height)
+    pixels.resize(stride * height, if transparent { 0 } else { 255 })
+    if !transparent { for y in 0..height { pixels.set(y * stride, 0) } }
+    Raster { width, height, stride, pixels, top: height, left: width,
+             heads: Vec.filled<u64>(height, 0), delta: Vec.filled<f64>(width + 1, 0.0) }
+}
+
+priv fn div255(n: u32) -> u32 { (n + (n >> 8) + 128) >> 8 }
+
+// Source over a premultiplied destination (QImage::Format_ARGB32_Premultiplied).
+priv fn Raster.blend(mut r: Raster, at: u64, color: u32, coverage: u32) {
+    let a = div255((color >> 24) * coverage)
+    if a == 0 { return }
+    if a == 255 {
+        r.pixels.put_u32_be(at, ((color & 0xffffff) << 8) | 255)
+        return
+    }
+    let inv = 255 - a
+    let dst = std.bytes.load_u32_be(r.pixels, at)
+    let red = div255(((color >> 16) & 255) * a) + div255((dst >> 24) * inv)
+    let green = div255(((color >> 8) & 255) * a) + div255(((dst >> 16) & 255) * inv)
+    let blue = div255((color & 255) * a) + div255(((dst >> 8) & 255) * inv)
+    let alpha = a + div255((dst & 255) * inv)
+    r.pixels.put_u32_be(at, (red << 24) | (green << 16) | (blue << 8) | alpha)
+}
+
+priv fn Raster.straight_alpha(mut r: Raster) {
+    for y in 0..r.height {
+        let start = y * r.stride + 1
+        for x in 0..r.width {
+            let at = start + 4 * x
+            let a = r.pixels.view_of()[at + 3].to_u32()
+            if a == 0 || a == 255 { continue }
+            for i in at..(at + 3) {
+                let straight = (r.pixels.view_of()[i].to_u32() * 255 + a / 2) / a
+                r.pixels.set(i, std.num.min(straight, 255).to_u8())
+            }
+        }
+    }
+}
+
+priv fn grid(p: ms_geom.Point) -> ms_geom.Point {
+    ms_geom.Point.new((p.x * 64.0).round() / 64.0, (p.y * 64.0).round() / 64.0)
+}
+
+priv fn Raster.edge(mut r: Raster, p: ms_geom.Point, q: ms_geom.Point) {
+    let a = grid(p)
+    let b = grid(q)
+    if a.y == b.y { return }
+    let lo = std.num.max(0.0f64, std.num.min(a.y, b.y))
+    let hi = std.num.min(r.height.to_f64(), std.num.max(a.y, b.y))
+    if !(lo < hi) { return }
+    let top = lo.floor().to_u64()
+    let bottom = hi.ceil().to_u64()
+    r.top = std.num.min(r.top, top)
+    r.bottom = std.num.max(r.bottom, bottom)
+    let slope = (b.x - a.x) / (b.y - a.y)
+    let y0 = lo
+    let x0 = a.x + slope * (lo - a.y)
+    for y in top..bottom {
+        let y1 = std.num.min(hi, (y + 1).to_f64())
+        let x1 = a.x + slope * (y1 - a.y)
+        let dy = if a.y < b.y { y1 - y0 } else { y0 - y1 }
+        r.edges.push(Fragment { left: std.num.min(x0, x1), right: std.num.max(x0, x1), dy, next: r.heads[y] })
+        r.heads[y] = r.edges.len()
+        x0 = x1
+        y0 = y1
+    }
+}
+
+// A fragment contributes its entire signed height to pixels on its right.
+// In each crossed column, split that height between adjacent deltas using
+// the exact area of the trapezoid. Keep off-page winding at x = 0.
+priv fn Raster.fragment(mut r: Raster, e: Fragment) {
+    let w = r.width.to_f64()
+    if e.left >= w {
+        r.right = r.width
+        return
+    }
+    let lo = std.num.max(e.left, 0.0)
+    let hi = std.num.max(std.num.min(w, e.right), 0.0)
+    let x0 = lo.floor().to_u64()
+    let x1 = std.num.min(r.width, hi.floor().to_u64() + 1)
+    r.left = std.num.min(r.left, x0)
+    r.right = std.num.max(r.right, x1)
+    if e.right <= 0.0 {
+        r.delta[0] += e.dy
+    } else if x1 == x0 + 1 && e.left >= 0.0 && e.right <= w {
+        let part = e.dy * ((lo + hi) * 0.5 - x0.to_f64())
+        r.delta[x0] += e.dy - part
+        r.delta[x0 + 1] += part
+    } else {
+        let slope = e.dy / (e.right - e.left)
+        if e.left < 0.0 { r.delta[0] -= slope * e.left }
+        for x in x0..x1 {
+            let a = std.num.max(x.to_f64(), lo)
+            let b = std.num.min((x + 1).to_f64(), hi)
+            let d = (b - a) * slope
+            let part = d * ((a + b) * 0.5 - x.to_f64())
+            r.delta[x] += d - part
+            r.delta[x + 1] += part
+        }
+    }
+}
+
+priv fn Raster.paint(mut r: Raster, color: u32, winding: bool) {
+    if r.top >= r.bottom { return }
+    for y in r.top..r.bottom {
+        let i = r.heads[y]
+        r.heads[y] = 0
+        while i > 0 {
+            let e = r.edges[i - 1]
+            r.fragment(e)
+            i = e.next
+        }
+        let area: f64 = 0.0
+        let start = y * r.stride + 1
+        if r.left < r.right {
+            for x in r.left..r.right {
+                area += r.delta[x]
+                r.delta[x] = 0.0
+                let coverage = (area * 256.0).floor().abs().to_u32()
+                if !winding {
+                    coverage &= 511
+                    if coverage > 256 { coverage = 512 - coverage }
+                }
+                if coverage != 0 { r.blend(start + 4 * x, color, std.num.min(coverage, 255)) }
+            }
+            r.delta[r.right] = 0.0
+        }
+        r.left = r.width
+        r.right = 0
+    }
+    r.top = r.height
+    r.bottom = 0
+    r.edges.clear()
+}
+
+test "gray raster: winding, parity, fractional edges and clipped winding" {
+    let r = Raster.new(4, 3, true)
+    for winding in [false, true] {
+        for x in [-3.0f64, 0.5] {
+            r.edge(ms_geom.Point.new(x, 2.5), ms_geom.Point.new(x, -2.0))
+            r.edge(ms_geom.Point.new(2.5, -2.0), ms_geom.Point.new(2.5, 2.5))
+        }
+        r.paint(BLACK, winding)
+        let px = r.pixels.view_of()
+        assert px[4] == if winding { 255 } else { 128 }
+        assert px[8] == if winding { 255 } else { 0 }
+        assert px[12] == 255 && px[16] == 0
+        r.pixels = std.bytes.Bytes.zeroed(51)
+    }
+    r.edge(ms_geom.Point.new(-1.0, -1.0), ms_geom.Point.new(3.0, 3.0))
+    r.edge(ms_geom.Point.new(3.0, 3.0), ms_geom.Point.new(3.0, -1.0))
+    r.paint(0x80ff0000, true)
+    r.straight_alpha()
+    let px = r.pixels.view_of()
+    assert px[1] == 255 && px[4] == 64 && px[8] == 128
+    assert px[21] == 0 && px[25] == 64
+}
