@@ -498,8 +498,34 @@ priv fn DrumOrder.arrange(mut order: DrumOrder, s: ms_score.Score, id: ms_score.
     }
 }
 
+// CompatMidiRender::renderTremolo. Each first-chord note alternates
+// with its counterpart. Any extra pitches of the second chord go into
+// note zero's list *before* renderChord sorts that list by onset.
+priv fn alternating_events(s: ms_score.Score, note: ms_score.ItemId, other: ms_score.ItemId, extra_from: u64, written: i64, interval: i64, mut events: Vec<ms_score.NoteEvent>) {
+    events.clear()
+    // Count pairs in written time; truncate the step in thousandths
+    // before scaling each onset by the actual (tuplet) duration.
+    let step = (1000 * interval / written).to_i32()
+    let pairs = (written / interval).to_i32()
+    let shift = if other.ok() { s.note(other).pitch - s.note(note).pitch } else { 0 }
+    for j in 0..pairs {
+        let start = 2 * j * step
+        events.push(ms_score.NoteEvent { ontime: start, len: step })
+        if other.ok() { events.push(ms_score.NoteEvent { pitch: shift, ontime: start + step, len: step }) }
+    }
+    if extra_from == 0 { return }
+    let extra = other
+    for i in 1..s.chord_rest(s.parent(other)).notes.to_u64() {
+        extra = s.next(extra)
+        if i < extra_from { continue }
+        let delta = s.note(extra).pitch - s.note(note).pitch
+        for j in 0..pairs { events.push(ms_score.NoteEvent { pitch: delta, ontime: (2 * j + 1) * step, len: step }) }
+    }
+    ms_score.sort_like_libcxx(mut events) { e => e.ontime.to_u64() }
+}
+
 // Return the second chord if its notes were already rendered by a tremolo.
-priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing, ordered: [ms_score.ItemId]) -> ms_score.ItemId {
+priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing, ordered: [ms_score.ItemId], mut events: Vec<ms_score.NoteEvent>) -> ms_score.ItemId {
     let map = track.velocity
     let staff = s.staff_of(id)
     let cr = s.chord_rest(id)
@@ -536,17 +562,14 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
     let other_count = if second.ok() && !user { s.chord_rest(second).notes.to_u64() } else { 0 }
     let other = if second.ok() { s.first_child(second) } else { ms_score.NO_ITEM }
     let note = s.first_child(id)
-    for i in 0..std.num.max(count, other_count) {
-        // CompatMidiRender::renderTremolo attaches any extra pitches of
-        // the second chord to the first note's event list.
-        if !ordered.is_empty() { note = ordered[if i < count { i } else { 0 }] }
-        else if i >= count { note = s.first_child(id) }
+    for i in 0..count {
+        if !ordered.is_empty() { note = ordered[i] }
         let n = s.note(note)
         let gliss = s.child(note, .Glissando)
         let guitar = s.bend_from(note)
-        if i < count && enabled(s, note) && guitar.ok() {
+        if enabled(s, note) && guitar.ok() {
             collect_guitar_bend(mut lane.wheel, s, guitar, g, 0)
-        } else if i < count && enabled(s, note) {
+        } else if enabled(s, note) {
             let bend = s.child(note, .Bend)
             if bend.ok() && enabled(s, bend) && s.get(bend, .BendCurve) is .Pitches(points) {
                 collect_bend(mut lane.wheel, staff, g.tick + offset, bend_duration(s, note), points)
@@ -562,7 +585,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
             continue
         }
         let slide = slides(s, note)
-        let repeated = slide.out != 0 || slide.into != 0 || gliss.ok() || ornament.body > 1 || interval > 0 && (written / interval > 1 || (i < count && i < other_count))
+        let repeated = slide.out != 0 || slide.into != 0 || gliss.ok() || ornament.body > 1 || interval > 0 && (written / interval > 1 || i < other_count)
         // A partial incoming tie has no start note but still suppresses
         // the single tied-back attack (CompatMidiRender::collectNote).
         let bent = bent_into(s, note)
@@ -577,8 +600,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
             // uses the ghost multiplier even when the tremolo supplied the body.
             let note_gain = if !arp.ok() && s.item(note).props != 0 && s.get_bool(note, .Ghost) { play.gain * GHOST_GAIN } else { play.gain }
             if interval == 0 { play.gain = note_gain }
-            let last = if other_count > count && (i == 0 || i >= count) { i + 1 == other_count } else { true }
-            let tied = if last && play.dead_limit < 0 && (n.tie_for.ok() || guitar.ok()) { tie_ticks(s, note, track, default_swing, ornament.body > 0) } else { TieTime {} }
+            let tied = if play.dead_limit < 0 && (n.tie_for.ok() || guitar.ok()) { tie_ticks(s, note, track, default_swing, ornament.body > 0) } else { TieTime {} }
             let tie = tied.played
             if arp.ok() {
                 let ty = ms_score.ArpeggioType.from_int(s.get_int(arp, .ArpeggioType)) ?? .Normal
@@ -600,22 +622,14 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                     play.play(mut lane, map, pitch, stroke, tie)
                 }
             } else if second.ok() {
-                // Count pairs in written time; truncate the step in thousandths
-                // before scaling each onset by the actual (tuplet) duration.
-                let step = 1000 * interval / written
-                let pairs = written / interval
-                let alternate = if i < other_count {
-                    std.num.clamp(s.playing_pitch(note) + s.note(other).pitch - n.pitch, 0, 127).to_u8()
-                } else { pitch }
-                for j in 0..pairs {
-                    let start = 2 * j * step
-                    let extension = if j + 1 == pairs { tie } else { 0 }
-                    if i < count {
-                        play.play(mut lane, map, pitch, Stroke { start, length: step }, if i >= other_count { extension } else { 0 })
-                    }
-                    if i < other_count {
-                        play.play(mut lane, map, alternate, Stroke { start: start + step, length: step }, extension)
-                    }
+                let extra_from = if i == 0 && other_count > count { count } else { 0 }
+                alternating_events(s, note, if i < other_count { other } else { ms_score.NO_ITEM }, extra_from, written, interval, mut events)
+                let base = s.playing_pitch(note)
+                for j in 0..events.len() {
+                    let e = events[j]
+                    let key = std.num.clamp(base + e.pitch, 0, 127).to_u8()
+                    let hit = Stroke { start: e.ontime.to_i64(), length: e.len.to_i64() }
+                    play.play(mut lane, map, key, hit, if j + 1 == events.len() { tie } else { 0 })
                 }
             } else if interval > 0 {
                 play.tremolo(mut lane, map, pitch, written, interval, if slide.out != 0 { 0 } else { tie }, plan.portion)
@@ -706,6 +720,7 @@ priv fn play_staff(s: ms_score.Score, staff: u64, timeline: ms_score.RepeatList,
     let harmony = harmony_lane(part, base)
     let fallback = ms_score.Instrument {}
     let order = DrumOrder {}
+    let events: Vec<ms_score.NoteEvent> = []
     let last = ms_score.NO_ITEM
     for run in timeline.segments {
         for i in run.first..run.limit {
@@ -730,13 +745,13 @@ priv fn play_staff(s: ms_score.Score, staff: u64, timeline: ms_score.RepeatList,
                     if !id.ok() || id == consumed[voice] || s.kind(id) != .Chord { continue }
                     let tick = s.tick(seg)
                     if part.instruments.is_empty() {
-                        consumed[voice] = chord(s, id, fallback, tick, offset, maps[tr], mut r.lanes[base], options, default_swing, [])
+                        consumed[voice] = chord(s, id, fallback, tick, offset, maps[tr], mut r.lanes[base], options, default_swing, [], mut events)
                     } else {
                         let index = ms_score.at_index(part.instruments, tick) ?? 0
                         let lane = instrument_lane(part, base, index)
                         let inst: view ms_score.Instrument = part.instruments[index].value
                         order.arrange(s, id, inst, index)
-                        consumed[voice] = chord(s, id, inst, tick, offset, maps[tr], mut r.lanes[lane], options, default_swing, order.notes)
+                        consumed[voice] = chord(s, id, inst, tick, offset, maps[tr], mut r.lanes[lane], options, default_swing, order.notes, mut events)
                     }
                 }
                 seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
