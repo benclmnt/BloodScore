@@ -62,12 +62,12 @@ def readable(text):
 
 
 def told(text):
-    """What to compare: neither ids, nor the paper of this computer, nor MIDI ports, which only masters save,
+    """What to compare: neither ids (a part names elements of the master, which isn't read along with it), nor the paper of this computer, nor MIDI ports, which only masters save,
     nor what the reader for old files sets outside test mode,
     nor the fallback font copied texts name after a symbol."""
     text = re.sub(r"<eid>.*?</eid>", "<eid/>", text)
     text = text.replace('<font face="FreeSerif"/>', "")
-    return re.sub(r" *<(page(?!TwoSided)\w+|midiPort|midiChannel|tiePlacementChord)>.*\n", "", text)
+    return re.sub(r" *<(page(?!TwoSided)\w+|midiPort|midiChannel|tiePlacementChord|linkedTo)>.*\n", "", text)
 
 
 def main():
