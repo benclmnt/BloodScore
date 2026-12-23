@@ -33,8 +33,7 @@ def font_codes(pdf):
                 codes = range(codes[0], codes[0] + n)
             assert len(codes) == n
             for c in codes:
-                if any(c in block for block in BLOCKS):
-                    yield c, name
+                yield c, name
 
 
 def probe(mscore, primary):
@@ -69,7 +68,8 @@ def probe(mscore, primary):
 
 def system_faces(root):
     for filename in ('Menlo.ttc', 'LucidaGrande.ttc', 'Helvetica.ttc', 'ヒラギノ角ゴシック W3.ttc',
-                     'ヒラギノ角ゴシック W6.ttc', 'ヒラギノ明朝 ProN.ttc', 'Supplemental/Apple Chancery.ttf'):
+                     'ヒラギノ角ゴシック W6.ttc', 'ヒラギノ明朝 ProN.ttc', 'Supplemental/Apple Chancery.ttf',
+                     'Supplemental/Arial Unicode.ttf'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -92,12 +92,18 @@ def cascade(mscore, paths, fallbacks):
         if cmap and is_text_face(name, cmap):
             primary[i] = face
     choices = dict(probe(mscore, primary))
+    # A bundled face can itself be a fallback (Finale Broadway Text uses
+    # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
+    known = {TTFont(path)['name'].getDebugName(6): i for i, (_, _, _, path) in primary.items()}
+    borrowed = set()
     selected = defaultdict(set)
-    for row in choices.values():
+    for i, row in choices.items():
         for code, name in row.items():
+            if name in known and known[name] != i and any(code in block for block in BLOCKS):
+                borrowed.add(name)
             selected[name].add(code)
     members = {}
-    index = {}
+    index = {name: known[name] for name in sorted(borrowed)}
     for file, blocks in fallbacks.items():
         font = TTFont(file)
         name = font['name'].getDebugName(6)
@@ -108,6 +114,16 @@ def cascade(mscore, paths, fallbacks):
         name = font['name'].getDebugName(6)
         if name not in selected:
             continue
+        # Qt ToUnicode uses one canonical scalar per glyph. Recover aliases
+        # like Kaiti's U+22EF (same glyph as U+2026) from the actual cmap.
+        cmap = font.getBestCmap()
+        for row in choices.values():
+            glyphs = {cmap[c] for c, ps in row.items() if ps == name and c in cmap}
+            for block in BLOCKS:
+                for c in block:
+                    if c not in row and cmap.get(c) in glyphs:
+                        row[c] = name
+                        selected[name].add(c)
         index[name] = len(paths)
         members[len(paths)] = (member, selected[name])
         bold = font['head'].macStyle & 1 or font['OS/2'].usWeightClass >= 600
@@ -117,7 +133,7 @@ def cascade(mscore, paths, fallbacks):
     for i, choices_for_face in choices.items():
         # Printable ASCII: one byte per BMP symbol. A zero means primary
         # coverage or an engine whose outlines we don't support yet.
-        row = ''.join(chr(63 + index.get(choices_for_face.get(c), 0)) for block in BLOCKS for c in block)
+        row = ''.join(chr(64 + index.get(choices_for_face.get(c), -1)) for block in BLOCKS for c in block)
         assert row.isascii() and max(row) <= '~'
         rows[row].append(i)
     lines = [f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
@@ -131,4 +147,4 @@ def cascade(mscore, paths, fallbacks):
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    row.byte(pos.to_u64()) - 63', '}']
-    return members, lines
+    return members, lines, sorted(index.values())
