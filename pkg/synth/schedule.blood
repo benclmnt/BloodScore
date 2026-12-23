@@ -34,19 +34,48 @@ priv fn FrameClock.advance(mut clock: FrameClock, tick: i64) fails { Error } {
     clock.tick = tick
 }
 
-// The fractional end of a gate (e.g. 99% of 480 = 475.2) can move
-// release into the next FluidSynth block. Include the carried fraction
-// of the current tick without moving the underlying whole-tick clock.
-priv fn FrameClock.score_frame(c: FrameClock, subtick: u16) -> u64 fails { Error } {
+// Score timestamps are in microseconds. Include the fractional end of
+// the gate without moving the clock for the next whole tick.
+priv fn FrameClock.timestamp(c: FrameClock, subtick: u16) -> u64 fails { Error } {
     if subtick >= 1000 { fail .InvalidTime }
-    let u = subtick.to_u64()
-    let offset = (c.numerator / 1000) * u + ((c.numerator % 1000) * u) / 1000
-    let frames = (c.phase + offset) / c.denominator
-    // fluid_synth_write_float renders whole blocks and drains any
-    // buffered frames before processing new events. Round the absolute
-    // position, never the individual tempo intervals.
-    if c.frame > std.u64.MAX - (BLOCK - 1) - frames { fail .TooLarge }
-    ((c.frame + frames + BLOCK - 1) / BLOCK) * BLOCK
+    let offset = (c.phase + c.numerator * subtick.to_u64() / 1000) / c.denominator
+    if c.frame > std.u64.MAX - offset { fail .TooLarge }
+    c.frame + offset
+}
+
+// AbstractEventSequencer starts each export buffer at the sum of the
+// preceding buffers' *truncated* microsecond lengths. FluidSynth::process
+// converts each interval within it to frames separately, in single precision.
+@derive(Copy)
+priv struct SequenceClock { timestamp: u64 = 0, offset: u64 = 0 }
+
+priv fn SequenceClock.schedule(mut seq: SequenceClock, timestamp: u64, rate: u32) -> u64 fails { Error } {
+    let span = MIX_FRAMES * 1000000 / rate.to_u64()
+    if span == 0 || timestamp < seq.timestamp { fail .InvalidTime }
+    let block = timestamp / span
+    if block > (std.u64.MAX - MIX_FRAMES) / MIX_FRAMES { fail .TooLarge }
+    let start = block * span
+    if seq.timestamp < start { seq.timestamp = start; seq.offset = 0 }
+    seq.offset += ((timestamp - seq.timestamp).to_f32() / 1000000.0 * rate.to_f32()).to_u64()
+    seq.timestamp = timestamp
+    // fluid_synth_write_float drains its buffered quantum first.
+    block * MIX_FRAMES + ((seq.offset + BLOCK - 1) / BLOCK) * BLOCK
+}
+
+test "FluidSynth process: the 15 second attack in harmony-35 crosses a buffered quantum" {
+    let seq = SequenceClock {}
+    // The last two events are in export buffer 161, starting at
+    // 161 * 92879 us. 947 + 1102 frames of that block have elapsed.
+    let _ = seq.schedule(14975000, 44100)?
+    assert seq.schedule(15000000, 44100)? == 661568
+    assert seq.offset == 2049
+    // Repeated 150 us intervals truncate to six samples apiece, not
+    // the 66 frames of a single 1500 us interval on a separate track.
+    let dense = SequenceClock {}
+    let sparse = SequenceClock {}
+    for i in 1..10u64 { let _ = dense.schedule(150 * i, 44100)? }
+    assert dense.schedule(1500, 44100)? == 64
+    assert sparse.schedule(1500, 44100)? == 128
 }
 
 @derive(Copy)
@@ -250,7 +279,11 @@ pub fn Bank.schedule(bank: Bank, file: ms_midi.File, rate: u32, polyphony: u64) 
 fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, source: Source) -> Playback fails { Error } {
     let rate = options.rate
     let polyphony = options.polyphony
-    let clock = frame_clock(file, rate)?
+    if rate == 0 { fail .InvalidTime }
+    let resolution = if source is .Score { 1000000u32 } else { rate }
+    let clock = frame_clock(file, resolution)?
+    let sequences = Vec.filled(if source is .Score { 256u64 } else { 0 }, SequenceClock {})
+    let reorder = false
     if polyphony == 0 { fail .TooManyChannels }
     let p = Playback { player: Player.new(rate, polyphony), rate }
     let patches: Map<u64,u64> = Map.new()
@@ -258,10 +291,15 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
     let states = Vec.filled(256, Setup { expression })
     for e in points(file, source)? {
         clock.advance(e.tick)?
-        if e.tempo != 0 { clock.numerator = rate.to_u64() * e.tempo.to_u64(); continue }
+        if e.tempo != 0 { clock.numerator = resolution.to_u64() * e.tempo.to_u64(); continue }
         let ch = e.channel
         let i = ch.to_u64()
-        let frame = if source is .Score { clock.score_frame(e.subtick)? } else { clock.frame }
+        let frame = if source is .Score {
+            let at = sequences[i].schedule(clock.timestamp(e.subtick)?, rate)?
+            // Independent tracks can land on opposite sides of a quantum.
+            if !p.commands.is_empty() && at < p.commands[p.commands.len() - 1].frame { reorder = true }
+            at
+        } else { clock.frame }
         let state = states[i]
         if e.percussion { state.bank = 128 }
         match e.kind {
@@ -302,6 +340,7 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
         }
         states[i] = state
     }
+    if reorder { p.commands.sort_by { a, b => a.frame.cmp(b.frame) } }
     p
 }
 
