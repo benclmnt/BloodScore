@@ -33,7 +33,7 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 - **Fix forward.** No backward-compatibility shims, deprecated aliases or compat flags in our code. Change the callers. (Reading old *file* versions is a feature where MuseScore supports it; port it as plain code paths, not layers of compat.)
 - **Fast and small by design.** Flat arrays and indices over pointer graphs, no per-element heap churn, arena per layout pass, parallel where it pays (`PoolTasks`). Everything is fair game, including the GPU (Metal via `pkg/gpu`/`pkg/shader`, WebGPU) and SIMD. Measure with `tools/bench.sh` and `blood profile`.
 - **Faithful.** The oracle is the reference binary. "Done" means `tools/compare.sh FORMAT` passes on the relevant corpus, plus ported MuseScore unit tests passing as Blood `test` blocks next to the code.
-- **Quiet.** Work from `TASKS.md`. Don't message other agents. If you need something from another workstream, add a `- [ ]` item under its section in `TASKS.md` with `(from W?)`, and work around it meanwhile.
+- **Quiet, alone.** Work from `TASKS.md`. Don't message other agents and don't spawn subagents. If you need something from another workstream, add a `- [ ]` item under its section in `TASKS.md` with `(from W?)`, and work around it meanwhile.
 - **Stay in your lane.** Edit only your own packages, plus `TASKS.md` lines in your section. Small, obvious fixes elsewhere are fine if they unblock you; say so in the commit message.
 
 ## Workflow
@@ -51,7 +51,7 @@ tools/land.sh                    # rebase on main, gate on check+test, fast-forw
 
 Each worker has its own git worktree under `../muse-wt/<name>` on branch `w/<name>`.
 Land often (at least at every milestone) so others build on your work; `git rebase main` to pick up theirs.
-Read `REVIEW.md` after each rebase and fix what is addressed to you.
+Review findings reach you as items in your `TASKS.md` section (tagged `(review)`); treat them like any other task.
 
 Machine: Apple M5 Pro, 15 CPU cores, 16-core GPU (Metal 4), 64 GB.
 
