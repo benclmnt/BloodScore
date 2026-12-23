@@ -3,14 +3,15 @@
 
     tools/drawdiff.py [-v N] [-t TOL] [NAME ...]
 
-Runs bscore once over the vtest corpus (or only the named scores) and compares with reference/cache/drawdata.
+Runs bscore once over the vtest corpus (or only the named scores) and compares with reference/cache/drawdata,
+which `tools/compare.sh drawdata` fills.
 The reference comparator ignores transforms and fonts, so an element in the wrong place still passes it. Here each primitive
 is compared with its absolute position, font, pen and brush:
   official  what `tools/compare.sh drawdata` would say
   exact     every primitive has a counterpart within TOL (default 0.02 units; a page is about 3000 wide)
 -v N prints the first N unmatched primitives of each score. --dump FILE.json lists what a drawdata file draws, in order.
 """
-import argparse, collections, json, multiprocessing, os, subprocess, sys, tempfile
+import argparse, collections, hashlib, json, multiprocessing, os, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 COMMON = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True).strip()
@@ -18,6 +19,12 @@ REFERENCE = os.environ.get("REFERENCE", os.path.join(os.path.dirname(COMMON), "r
 BSCORE = os.environ.get("BSCORE", os.path.join(ROOT, "app/bscore/bscore"))
 CUR = os.path.join(ROOT, "out/cur/drawdata-all")
 REF = os.path.join(REFERENCE, "cache/drawdata")
+
+
+def key(score):
+    """What compare.sh names a score's outputs and cached reference by (its `key`)."""
+    name, ext = os.path.splitext(os.path.basename(score))
+    return "%s_%s_%s" % (name, ext[1:], hashlib.sha1(open(score, "rb").read()).hexdigest()[:10])
 
 
 def walk(item, page=""):
@@ -125,16 +132,16 @@ def main():
             print("%4d %s" % (p[2], show(p, None)))
         return
     corpus = os.path.join(REFERENCE, "src/vtest/scores")
-    names = args.names or sorted(f[:-5] for f in os.listdir(REF))
+    scores = {key(os.path.join(corpus, f)): os.path.join(corpus, f) for f in sorted(os.listdir(corpus))
+              if f.endswith((".mscx", ".mscz")) and (not args.names or f in args.names or f[:-5] in args.names)}
+    names = list(scores)
     if not args.reuse:
         os.makedirs(CUR, exist_ok=True)
         with tempfile.TemporaryDirectory() as stage:
-            for n in names:
+            for n, src in scores.items():
                 if os.path.exists(os.path.join(CUR, n + ".json")):
                     os.remove(os.path.join(CUR, n + ".json"))
-                src = next((os.path.join(corpus, n + e) for e in (".mscx", ".mscz") if os.path.exists(os.path.join(corpus, n + e))), None)
-                if src:
-                    os.symlink(src, os.path.join(stage, os.path.basename(src)))
+                os.symlink(src, os.path.join(stage, n + src[-5:]))
             subprocess.run([BSCORE, "-F", "-t", "--diagnostic-gen-drawdata", stage, "--diagnostic-output", CUR],
                            stdout=subprocess.DEVNULL)
     with multiprocessing.Pool() as pool:
@@ -142,7 +149,7 @@ def main():
     for name, official, exact, score, notes in sorted(results, key=lambda r: r[3]):
         if not args.names and official and exact:
             continue
-        print("%-36s %s %s %6.2f%%" % (name, "official" if official else "-       ", "exact" if exact else "-    ", 100 * score))
+        print("%-48s %s %s %6.2f%%" % (name, "official" if official else "-       ", "exact" if exact else "-    ", 100 * score))
         for n in notes:
             print("    " + n)
     print("official %d, exact %d, both %d of %d, mean match %.2f%%" % (
