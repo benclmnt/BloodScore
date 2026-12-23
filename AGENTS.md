@@ -32,7 +32,18 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 
 - **DRY.** One definition per fact. Model types live in `ms_score`; shared helpers move down to the lowest package that needs them. Generate tables (style defaults, SMuFL glyph names, instruments) from the reference data files rather than retyping switches.
 - **Fix forward.** No backward-compatibility shims, deprecated aliases or compat flags in our code. Change the callers. (Reading old *file* versions is a feature where MuseScore supports it; port it as plain code paths, not layers of compat.)
-- **Fast and small by design.** Flat arrays and indices over pointer graphs, no per-element heap churn, arena per layout pass, parallel where it pays (`PoolTasks`). Everything is fair game, including the GPU (Metal via `pkg/gpu`/`pkg/shader`, WebGPU) and SIMD. Measure with `tools/bench.sh` and `blood profile`.
+- **Fast and small: data-oriented, profile first.** Goal: >= 100x faster than MuseScore and a fraction of its memory.
+  - **Profile before optimizing.** Don't guess: find the hot spot with `blood profile ENTRY --lines` (`--callers`,
+    `--fn F --asm`), allocations with `--alloc` / `--heap-live`, then change one thing and measure again
+    (`blood profile --save TAG` / `--compare TAG`, `blood bench`, `tools/bench.sh`, `tools/bench-edits.sh`).
+    A perf commit says what the profile showed and the before/after numbers.
+  - **Data-oriented design.** Model the score as tables, not object graphs: elements in flat `Vec`s indexed by small
+    integer ids, struct-of-arrays (`@derive(std.SoA)`) for hot fields, `Copy` structs, contiguous arrays over maps,
+    trees and linked structures. Iterate in memory order, keep hot data apart from cold data, keep structs small.
+  - **No churn.** Reuse buffers (`clear`/`truncate` keep capacity), arenas per layout pass, no per-element heap
+    allocations or hidden clones on hot paths (check with `std.perf.heap_allocs()`/`buffer_copies()` deltas).
+  - **Then go wide.** Incremental relayout (only what an edit touches), `PoolTasks` parallelism, SIMD, and the GPU
+    (Metal via `pkg/gpu`/`pkg/shader`, WebGPU) are all fair game once the profile says so.
 - **Faithful.** The oracle is the reference binary. "Done" means `tools/compare.sh FORMAT` passes on the relevant corpus, plus ported MuseScore unit tests passing as Blood `test` blocks next to the code.
 - **Quiet, alone.** Work from `TASKS.md`. Don't message other agents and don't spawn subagents. If you need something from another workstream, add a `- [ ]` item under its section in `TASKS.md` with `(from W?)`, and work around it meanwhile.
 - **Stay in your lane.** Edit only your own packages, plus `TASKS.md` lines in your section. Small, obvious fixes elsewhere are fine if they unblock you; say so in the commit message.
