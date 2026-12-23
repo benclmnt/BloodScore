@@ -191,16 +191,37 @@ priv fn playback_maps(s: ms_score.Score) -> Vec<TrackPlayback> {
     maps
 }
 
-priv fn tie_ticks(s: ms_score.Score, note: ms_score.ItemId) -> i64 {
+// totalTiedNoteTicks sizes an ornament by the full chain, while
+// calculateTieLength adds the first gated event of each continuation.
+@derive(Copy)
+priv struct TieTime { full: i64 = 0, played: i64 = 0 }
+
+priv fn tie_ticks(s: ms_score.Score, note: ms_score.ItemId, track: TrackPlayback, default_swing: ms_score.Swing, absorbed: bool) -> TieTime {
     let next = s.note(note).tie_for
-    let duration: i64 = 0
+    let duration = TieTime {}
+    let fallback = ms_score.Instrument {}
     let last = s.tick(note)
     while next.ok() && s.kind(next) is .Tie {
         let end = s.spanner(next).end
         if !end.ok() || !(s.kind(end) is .Note) || s.tick(end) <= last { break }
         last = s.tick(end)
-        duration += s.actual_ticks(s.parent(end)).ticks().to_i64()
+        let chord = s.parent(end)
+        let staff = s.staff_of(chord)
+        let ticks = s.actual_ticks(chord).ticks().to_i64()
+        if ticks <= 0 { break }
+        duration.full += ticks
         next = s.note(end).tie_for
+        // notesIndexesToRender excludes continuations of an ornament:
+        // the first note's event list already spans the entire chain.
+        if absorbed { continue }
+        let plan = if s.part_of(staff).instruments.is_empty() {
+            plan_chord(s, chord, fallback, last, ticks, track, default_swing)
+        } else { plan_chord(s, chord, s.instrument(staff, last), last, ticks, track, default_swing) }
+        let written = plan.g.control_ticks
+        let length = if plan.second.ok() { 1000 * plan.interval / written }
+            else if plan.interval > 0 { 1000 / std.num.max(1, written / plan.interval) }
+            else { plan.stroke.length }
+        duration.played += gated_ticks(plan.g, length)
     }
     duration
 }
@@ -222,16 +243,22 @@ priv fn note_gesture(s: ms_score.Score, note: ms_score.ItemId, g: Gesture) -> Ge
     play
 }
 
-// Return the second chord if its notes were already rendered by a tremolo.
-priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing) -> ms_score.ItemId {
-    let map = track.velocity
+priv struct ChordPlan {
+    g: Gesture
+    stroke: Stroke
+    arp: ms_score.ItemId
+    next: ms_score.ItemId
+    second: ms_score.ItemId
+    interval: i64
+    ornament: Excursion
+    grace_count: u64
+}
+
+priv fn plan_chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, ticks: i64, track: TrackPlayback, default_swing: ms_score.Swing) -> ChordPlan {
     let staff = s.staff_of(id)
     let cr = s.chord_rest(id)
-    let ticks = s.actual_ticks(id).ticks().to_i64()
-    if ticks <= 0 || cr.notes == 0 { return ms_score.NO_ITEM }
     let written = cr.ticks.ticks().to_i64()
-    let g = Gesture { staff, tick: tick.ticks().to_i64(), ticks, offset, control_ticks: written }
-    if inst.single_note_dynamics { g.snd = options.snd_controller }
+    let g = Gesture { staff, tick: tick.ticks().to_i64(), ticks, control_ticks: written }
     if !overlapping(track.slurs, g.tick, g.tick + 1).ok() {
         for a in inst.articulations {
             if a.name.is_empty() { g.gate = std.num.min(g.gate, a.gate_time.to_i64()); break }
@@ -260,8 +287,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
     let arp = ms_score.NO_ITEM
     let interval: i64 = 0
     let second = ms_score.NO_ITEM
-    let first = s.after_notes(id)
-    let child = first
+    let child = s.after_notes(id)
     while child.ok() {
         if s.kind(child) is .Chord { grace_count += 1 }
         if (s.kind(child) is .Articulation | .Ornament) && enabled(s, child) {
@@ -294,6 +320,31 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         child = s.next(child)
     }
     if arp.ok() { second = ms_score.NO_ITEM; interval = 0 }
+    if next.ok() && s.kind(next) is .Chord && written > 0 {
+        stroke.length -= grace_trail(s, next, written)
+    }
+    ChordPlan { g: move g, stroke, arp, next, second, interval, ornament, grace_count }
+}
+
+// Return the second chord if its notes were already rendered by a tremolo.
+priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing) -> ms_score.ItemId {
+    let map = track.velocity
+    let staff = s.staff_of(id)
+    let cr = s.chord_rest(id)
+    let ticks = s.actual_ticks(id).ticks().to_i64()
+    if ticks <= 0 || cr.notes == 0 { return ms_score.NO_ITEM }
+    let plan = plan_chord(s, id, inst, tick, ticks, track, default_swing)
+    let written = plan.g.control_ticks
+    let next = plan.next
+    let arp = plan.arp
+    let ornament = plan.ornament
+    let interval = plan.interval
+    let second = plan.second
+    let grace_count = plan.grace_count
+    let stroke = plan.stroke
+    let g = move plan.g
+    g.offset = offset
+    if inst.single_note_dynamics { g.snd = options.snd_controller }
     if g.emphasis != 1.0 && g.snd >= 0 {
         g.accent_ticks = accent_duration(s, id, ticks)
         if next.ok() && s.kind(next) is .Chord && s.tick(next).ticks().to_i64() == g.tick + g.accent_ticks {
@@ -307,12 +358,9 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         }
     }
     if grace_count > 0 && ornament.body == 0 {
-        let main = grace_notes(s, id, first, inst.use_drumset, g, map, mut lane)
+        let main = grace_notes(s, id, s.after_notes(id), inst.use_drumset, g, map, mut lane)
         stroke.start += main.start
-        stroke.length = main.length
-    }
-    if next.ok() && s.kind(next) is .Chord && written > 0 {
-        stroke.length -= grace_trail(s, next, written)
+        stroke.length -= 1000 - main.length
     }
     let count = cr.notes.to_u64()
     let other_count = if second.ok() { s.chord_rest(second).notes.to_u64() } else { 0 }
@@ -329,7 +377,8 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
             if interval == 0 && !arp.ok() && s.item(note).props != 0 && s.get_bool(note, .Ghost) { play.gain *= 0.6 }
             let pitch = std.num.clamp(s.playing_pitch(note), 0, 127).to_u8()
             let last = if other_count > count && (i == 0 || i >= count) { i + 1 == other_count } else { true }
-            let tie = if last && play.dead_limit < 0 && n.tie_for.ok() { tie_ticks(s, note) } else { 0 }
+            let tied = if last && play.dead_limit < 0 && n.tie_for.ok() { tie_ticks(s, note, track, default_swing, ornament.body > 0) } else { TieTime {} }
+            let tie = tied.played
             if arp.ok() {
                 let ty = ms_score.ArpeggioType.from_int(s.get_int(arp, .ArpeggioType)) ?? .Normal
                 let rank = if ty is .Down | .DownStraight { cr.notes.to_u64() - 1 - i } else { i }
@@ -338,7 +387,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                 play.gate = 100
                 play.play(mut lane, map, pitch, shift, tie)
             } else if ornament.body > 0 {
-                if !play_ornament(s, note, ornament, grace_count, play, map, mut lane, tie) {
+                if !play_ornament(s, note, ornament, grace_count, play, map, mut lane, tied.full) {
                     play.play(mut lane, map, pitch, stroke, tie)
                 }
             } else if second.ok() {
