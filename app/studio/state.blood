@@ -37,12 +37,18 @@ pub struct Doc {
     pub title: str
     pub view: Viewport = Viewport {}
     pub mode: ViewMode = .Page
-    pub score: ms_score.Score = ms_score.Score.new()
+    pub editor: ms_edit.Editor = editor_of(ms_score.Score.new())
     pub strips: Vec<Strip> = []
     /// Instruments unfolded in the Layout panel.
     pub open_parts: Vec<u64> = []
-    pub dirty: bool = false
+    /// Changed in ways the undo history doesn't know.
+    pub touched: bool = false
 }
+
+/// Whether there is anything to save.
+pub fn Doc.dirty(d: Doc) -> bool { d.touched || !d.editor.is_clean() }
+
+fn editor_of(move score: ms_score.Score) -> ms_edit.Editor { ms_edit.Editor.new(ms_score.Doc { scores: [move score] }) }
 
 /// Where playback is.
 pub struct Transport {
@@ -56,6 +62,8 @@ pub struct Transport {
     pub metronome: bool = false
     /// The score the playing task holds.
     pub doc: Option<u64> = .None
+    /// The score has changed since.
+    pub stale: bool = false
     pub time: Timeline = Timeline {}
 }
 
@@ -113,7 +121,6 @@ pub struct App {
     pub win: ui.WindowInfo = ui.WindowInfo {}
     pub focus_text: bool = false
     pub text_editing: bool = false
-    pub note_input: bool = false
     pub recent: Vec<str> = []
     pub bindings: Vec<Binding> = []
     pub jobs: Vec<Job> = []
@@ -177,8 +184,9 @@ pub fn App.score_rect(s: App) -> ui.Rect {
 priv fn App.start_playing(mut s: App) {
     if s.active >= s.docs.len() { return }
     let id = s.docs[s.active].id
-    if s.play.doc != .Some(id) {
-        let (plan, time) = plan_of(s.docs[s.active].score) catch {
+    let same = s.play.doc == .Some(id)
+    if !same || s.play.stale {
+        let (plan, time) = plan_of(s.docs[s.active].editor.s()) catch {
             _ => {
                 s.jobs.push(.Error { title: "Playback", text: "This score cannot be played." })
                 return
@@ -186,7 +194,8 @@ priv fn App.start_playing(mut s: App) {
         }
         s.play.doc = .Some(id)
         s.play.time = time
-        s.play.at = 0.0
+        s.play.stale = false
+        if !same { s.play.at = 0.0 }
         s.sounds.push(.Load { plan })
         s.send_levels()
     }
@@ -240,12 +249,14 @@ priv fn App.settle_playback(mut s: App) {
     }
 }
 
+pub fn App.inputting(s: App) -> bool { s.active < s.docs.len() && s.docs[s.active].editor.view.input.active }
+
 pub fn App.focus(s: App) -> Focus {
     Focus {
         opened: s.docs.len() > 0
         notation: s.page is .Score && s.docs.len() > 0
         text_editing: s.text_editing
-        note_input: s.note_input
+        note_input: s.inputting()
     }
 }
 
@@ -271,7 +282,33 @@ pub fn App.add_doc(mut s: App, path: str, title: str, canvas: Canvas) -> u64 {
 pub fn App.set_score(mut s: App, id: u64, move score: ms_score.Score) {
     if s.find_doc(id) is .Some(ix) {
         s.docs[ix].strips = strips_of(score)
-        s.docs[ix].score = score
+        s.docs[ix].editor = editor_of(move score)
+    }
+}
+
+/// Saves a score where it came from, or asks where if that isn't a MuseScore file.
+priv fn App.save_doc(mut s: App, ix: u64) {
+    let path = s.docs[ix].path.clone()
+    let kind = std.text.ascii_lower_str(path)
+    if kind.ends_with(".mscz") || kind.ends_with(".mscx") {
+        s.jobs.push(.Write { doc: s.docs[ix].id, path, purpose: .SaveAs })
+    } else {
+        s.jobs.push(.AskSave { path: "${std.path.join(std.path.parent(path) ?? "", s.docs[ix].title)}.mscz", purpose: .SaveAs })
+    }
+}
+
+/// Takes note that a score was written.
+pub fn App.saved(mut s: App, ix: u64, path: str, purpose: SaveFor) {
+    if purpose is .SaveAs {
+        s.docs[ix].path = path.clone()
+        s.docs[ix].title = file_title(path)
+        s.docs[ix].touched = false
+        s.docs[ix].editor.mark_clean()
+        s.remember(path)
+        if s.closing == .Some(s.docs[ix].id) {
+            s.closing = .None
+            s.drop_doc(ix)
+        }
     }
 }
 
@@ -308,7 +345,7 @@ pub fn App.drop_doc(mut s: App, ix: u64) {
 
 priv fn App.close_doc(mut s: App, ix: u64) {
     if ix >= s.docs.len() { return }
-    if s.docs[ix].dirty {
+    if s.docs[ix].dirty() {
         s.closing = .Some(s.docs[ix].id)
         s.jobs.push(.AskClose { title: s.docs[ix].title.clone() })
     } else {
@@ -333,6 +370,8 @@ pub fn App.enabled(s: App, action: u16) -> bool {
     let a = studio.tables.ACTIONS[action.to_u64()].code
     match a {
         "file-save" | "file-save-as" | "file-save-a-copy" | "file-close" | "file-export" | "print" => s.docs.len() > 0
+        "action://notation/undo" => s.active < s.docs.len() && s.docs[s.active].editor.can_undo()
+        "action://notation/redo" => s.active < s.docs.len() && s.docs[s.active].editor.can_redo()
         _ => !studio.tables.ACTIONS[action.to_u64()].opened || s.docs.len() > 0
     }
 }
@@ -348,7 +387,7 @@ pub fn App.checked(s: App, action: u16) -> bool {
         "toggle-transport" => s.panels.transport
         "toggle-noteinput" => s.panels.note_input
         "toggle-statusbar" => s.panels.status
-        "note-input" | "note-input-by-note-name" => s.note_input
+        "note-input" => s.inputting()
         "metronome" => s.play.metronome
         _ => false
     }
@@ -393,7 +432,10 @@ pub fn App.act(mut s: App, action: u16) {
             let ix = s.active
             s.close_doc(ix)
         }
-        "file-save" => s.jobs.push(.Write { doc: s.docs[s.active].id, path: s.docs[s.active].path.clone(), purpose: .SaveAs })
+        "file-save" => {
+            let ix = s.active
+            s.save_doc(ix)
+        }
         "file-save-as" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .SaveAs })
         "file-save-a-copy" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .Copy })
         "file-export" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .Export })
@@ -419,9 +461,7 @@ pub fn App.act(mut s: App, action: u16) {
         "toggle-statusbar" => s.panels.status = !s.panels.status
         "dock-restore-default-layout" => s.panels = Panels {}
         "online-handbook" => s.jobs.push(.Url { url: "https://musescore.org/redirect/help?tag=handbook" })
-        _ => {
-            let _ = s.view_action(code)
-        }
+        _ => if !s.view_action(code) { let _ = s.edit_action(code) }
     }
     s.refit()
 }
@@ -440,7 +480,7 @@ pub fn App.host(mut s: App, move msg: HostMsg) {
             // Save, Cancel, Don't Save
             if s.closing is .Some(id) && s.find_doc(id) is .Some(ix) {
                 if button == 0 {
-                    s.jobs.push(.Write { doc: id, path: s.docs[ix].path.clone(), purpose: .SaveAs })
+                    s.save_doc(ix)
                 } else if button == 2 {
                     s.closing = .None
                     s.drop_doc(ix)
@@ -504,13 +544,15 @@ pub fn App.on(mut s: App, move msg: Msg) {
         .PartOpen { part } => if s.active < s.docs.len() {
             toggle_member(mut s.docs[s.active].open_parts, part)
         }
-        .PartShow { part } => if s.active < s.docs.len() && part < s.docs[s.active].score.parts.len() {
-            s.docs[s.active].score.parts[part].show = !s.docs[s.active].score.parts[part].show
-            s.docs[s.active].dirty = true
+        .PartShow { part } => if s.active < s.docs.len() && part < s.docs[s.active].editor.s().parts.len() {
+            let now = s.docs[s.active].editor.s().parts[part].show
+            s.docs[s.active].editor.doc.scores[0].parts[part].show = !now
+            s.docs[s.active].touched = true
         }
-        .StaffShow { staff } => if s.active < s.docs.len() && staff < s.docs[s.active].score.staves.len() {
-            s.docs[s.active].score.staves[staff].visible = !s.docs[s.active].score.staves[staff].visible
-            s.docs[s.active].dirty = true
+        .StaffShow { staff } => if s.active < s.docs.len() && staff < s.docs[s.active].editor.s().staves.len() {
+            let now = s.docs[s.active].editor.s().staves[staff].visible
+            s.docs[s.active].editor.doc.scores[0].staves[staff].visible = !now
+            s.docs[s.active].touched = true
         }
         .Playing => {}
         .Fader { strip, to } => s.change_strip(strip) { mut t => t.volume = std.num.clamp(to, MIN_DB, MAX_DB) }
