@@ -18,7 +18,7 @@ pub fn encode(s: ms_score.Score, options: ExportOptions) -> Vec<u8> fails { Erro
         w.geo = geometry(s, layout)
         write_defaults(mut w, s.style)
         write_credits(mut w, s, layout, meta.get("copyright") ?? "")
-    }
+    } else { w.geo = notation_only(s) }
     write_part_list(mut w, s)
     let chords = ms_score.ChordList.new(ms_score.ChordListStyle {})
     for i in 0..s.parts.len() {
@@ -149,8 +149,7 @@ priv fn write_attributes(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p
     end(mut w, "attributes")
 }
 
-// ChordLayout::computeUp for ungrouped notes, before layout is available.
-// Compare outer notes in pairs and move inward on symmetric chords.
+// Fallback for chords omitted by layout, e.g. a hidden staff.
 priv fn auto_stem(s: ms_score.Score, id: ms_score.ItemId, trans: ms_score.Interval) -> ms_score.DirectionV {
     let staff = s.staff_of(id)
     let tick = s.tick(id)
@@ -162,15 +161,14 @@ priv fn auto_stem(s: ms_score.Score, id: ms_score.ItemId, trans: ms_score.Interv
     if offset != 0 { return if offset > 0 { .Up } else { .Down } }
     let clef = s.clef(staff, tick).transposing
     let count = s.chord_rest(id).notes.to_u64()
-    let low = s.first_child(id)
-    for i in 0..(count + 1) / 2 {
-        let high = low
-        for _ in 1..count - i * 2 { high = s.next(high) }
-        let sum = written_line(s.note(low), trans, clef) + written_line(s.note(high), trans, clef) - 2 * (ty.lines - 1)
-        if sum != 0 { return if sum > 0 { .Up } else { .Down } }
-        low = s.next(low)
+    let n = s.first_child(id)
+    let distances: Vec<i32> = []
+    for _ in 0..count {
+        let line = if ty.is_tab() { s.note(n).string } else { written_line(s.note(n), trans, clef) }
+        distances.push(line - ty.middle_line())
+        n = s.next(n)
     }
-    .Down
+    if ms_layout.auto_stem_direction(distances) > 0 { .Up } else { .Down }
 }
 
 priv fn written_line(n: ms_score.Note, trans: ms_score.Interval, clef: ms_score.ClefType) -> i32 {
@@ -188,16 +186,35 @@ priv fn note_color(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Color {
     if s.is_set(id, .Color) { s.color(id) } else { ms_score.BLACK }
 }
 
+priv fn beam_context(mut ctx: NoteContext, geo: Geometry, s: ms_score.Score, id: ms_score.ItemId) {
+    let chord = geo.chords[s.at(id)]
+    ctx.previous = chord.previous.to_i32()
+    ctx.following = chord.following.to_i32()
+    ctx.next_mode = chord.next_mode
+    if chord.beam.ok() {
+        ctx.growth = s.get_real(chord.beam, .GrowRight) - s.get_real(chord.beam, .GrowLeft)
+        ctx.beam_color = s.color(chord.beam)
+    }
+}
+
+priv fn write_grace(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, base: NoteContext) {
+    let ctx = NoteContext { duration: 0, voice: base.voice, staff: base.staff, transpose: base.transpose, hidden: hidden_note(s, id) }
+    beam_context(mut ctx, w.geo, s, id)
+    write_chord(mut w, s, id, mut ctx)
+}
+
 priv fn write_chord(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, mut context: NoteContext) {
     let n = s.first_child(id)
     let stem = s.child(id, .Stem)
     context.stemless = (s.is_set(id, .NoStem) && s.get_bool(id, .NoStem)) || (stem.ok() && !s.is_visible(stem))
     if !context.stemless && s.chord_rest(id).ty.has_stem() && s.chord_rest(id).stem_dir is .Auto {
-        context.direction = auto_stem(s, id, context.transpose)
+        let dir = w.geo.chords[s.at(id)].stem
+        context.direction = if dir is .Auto { auto_stem(s, id, context.transpose) } else { dir }
     }
     for i in 0..s.chord_rest(id).notes.to_u64() {
         if !w.geo.notes.is_empty() { context.pos = w.geo.notes[s.at(n)] }
         context.accidental = accidental_attrs(s, n)
+        if context.accidental.ty is .None { context.accidental.ty = w.geo.accidentals[s.at(n)] }
         context.color = note_color(s, n)
         context.parentheses = s.is_set(n, .HasParentheses) && s.get_int(n, .HasParentheses) != ms_score.ParenthesesMode.None.to_int()
         context.hidden_head = hidden_note(s, n) && !s.staff_type(s.staff_of(n), s.tick(id)).is_tab()
@@ -250,29 +267,18 @@ priv fn write_track(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_
             ctx.start_tuplet = s.tuplet(tuplet).first_el == id
             ctx.end_tuplet = s.tuplet(tuplet).last_el == id
         }
-        let mode = s.chord_rest(id).beam_mode
-        if mode is .Mid | .End | .Begin16 | .Begin32 {
-            let previous = s.prev_chord_rest(id)
-            if previous.ok() { ctx.previous = s.chord_rest(previous).ty.hooks() }
-        }
-        if mode is .Mid | .Begin | .Begin16 | .Begin32 {
-            let next = s.next_chord_rest(id)
-            if next.ok() {
-                ctx.following = s.chord_rest(next).ty.hooks()
-                ctx.next_mode = s.chord_rest(next).beam_mode
-            }
-        }
         if !p.instruments.is_empty() { ctx.transpose = p.instrument_at(s.tick(id)).transpose }
+        beam_context(mut ctx, w.geo, s, id)
         if s.kind(id) is .Chord {
             let grace = s.after_notes(id)
             while grace.ok() && s.kind(grace) is .Chord {
-                if !s.chord_rest(grace).grace.is_after() { write_chord(mut w, s, grace, mut ctx) }
+                if !s.chord_rest(grace).grace.is_after() { write_grace(mut w, s, grace, ctx) }
                 grace = s.next(grace)
             }
             write_chord(mut w, s, id, mut ctx)
             grace = s.after_notes(id)
             while grace.ok() && s.kind(grace) is .Chord {
-                if s.chord_rest(grace).grace.is_after() { write_chord(mut w, s, grace, mut ctx) }
+                if s.chord_rest(grace).grace.is_after() { write_grace(mut w, s, grace, ctx) }
                 grace = s.next(grace)
             }
         } else {
