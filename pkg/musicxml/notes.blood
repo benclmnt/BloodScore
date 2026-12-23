@@ -1,0 +1,124 @@
+namespace ms_musicxml
+
+// MusicXmlParserPass2::xmlSetPitch: MusicXML always gives the written
+// spelling. Keep both TPCs, with sounding MIDI pitch in the score.
+priv fn read_note(d: Document, node: u64, trans: ms_score.Interval) -> ms_score.Note {
+    let pitch = d.child(node, "pitch")
+    let display = d.child(node, "unpitched")
+    let step = if pitch != 0 { d.value(pitch, "step") } else { d.value(display, "display-step") }
+    let oct = if pitch != 0 { d.number(pitch, "octave", 4) } else { d.number(display, "display-octave", 4) }
+    let alter = std.num.parse_f64(d.value(pitch, "alter")) ?? 0.0
+    let delta = if alter >= -2.0 && alter <= 2.0 && alter == alter.round() { alter.to_i32() } else { 0 }
+    let pos = if step.len() == 1 { "CDEFGAB".find(step) ?? 0 } else { 0 }
+    let tpc2 = ms_score.tpc_of_step(pos.to_i32(), delta)
+    let tpc1 = ms_score.transpose_tpc(tpc2, trans, true)
+    let midi = (std.num.clamp(oct, -1, 9).to_i32() + 1) * 12 + ms_score.tpc_pitch(tpc2) + trans.chromatic
+    let note = ms_score.Note { pitch: std.num.clamp(midi, 0, 127), tpc1, tpc2 }
+    let technical = d.child(d.child(node, "notations"), "technical")
+    if technical != 0 {
+        note.fret = std.num.clamp(d.number(technical, "fret", -1), -1, 127).to_i32()
+        note.string = std.num.clamp(d.number(technical, "string", 0), 0, 128).to_i32() - 1
+    }
+    note
+}
+
+priv fn write_pitch(mut w: Writer, note: ms_score.Note, trans: ms_score.Interval) {
+    let written = note.pitch - trans.chromatic
+    let tpc = if ms_score.tpc_valid(note.tpc2) { note.tpc2 }
+        else if ms_score.tpc_valid(note.tpc1) { ms_score.transpose_tpc(note.tpc1, trans.flipped(), true) }
+        else { ms_score.pitch_to_tpc(written, 0, ms_score.SPELL_NEAREST) }
+    begin(mut w, "pitch")
+    leaf(mut w, "step", ms_score.tpc_letter(tpc))
+    let alter = ms_score.tpc_alter(tpc)
+    if alter != 0 { integer(mut w, "alter", alter.to_i64()) }
+    integer(mut w, "octave", ms_score.playing_octave(written, tpc).to_i64())
+    end(mut w, "pitch")
+}
+
+priv fn read_chord_rest(d: Document, tag: TimedTag, measure: ms_score.Fraction, move_by: i32) -> ms_score.ChordRest {
+    let r = tag.rhythm
+    let node = tag.node
+    let rest = d.child(node, "rest")
+    let written = r.written
+    if rest != 0 && (d.attr(rest, "measure") == "yes" || (r.length == measure && (written.ty is .VInvalid | .VWhole))) {
+        written = ms_score.Duration.new(.VMeasure, 0)
+    } else if !written.is_valid() {
+        written = ms_score.Duration.exact(r.length) ?? ms_score.NO_DURATION
+    }
+    let length = if written.ty is .VMeasure { measure } else if written.is_valid() { written.fraction() } else { r.length }
+    let cr = ms_score.ChordRest { ticks: length, ty: written.ty, dots: written.dots.to_u8(), staff_move: move_by }
+    if tag.grace {
+        cr.grace = if d.attr(d.child(node, "grace"), "slash") == "yes" { .Acciaccatura }
+            else { match written.ty { .VQuarter => .Grace4, .V16th => .Grace16, .V32nd => .Grace32, _ => .Appoggiatura } }
+    }
+    cr.stem_dir = ms_score.DirectionV.from_name(d.value(node, "stem")) ?? .Auto
+    cr.beam_mode = match d.value(node, "beam") { "begin" => .Begin, "continue" => .Mid, "end" => .End, _ => .Auto }
+    cr
+}
+
+// Accumulate ExportMusicXml::calcDivisions without materializing the C++
+// fraction set. For a current resolution R units/whole, multiply by the
+// denominator left after reducing R / d. R always includes the quarter.
+priv fn include_length(divisions: i32, len: ms_score.Fraction) -> i32 fails { Error } {
+    let den = len.reduced().den
+    if den <= 0 || divisions <= 0 || divisions > std.i32.MAX / 4 { fail .TooLarge }
+    let factor = ms_score.Fraction.new(divisions * 4, den).reduced().den
+    if divisions > std.i32.MAX / 4 / factor { fail .TooLarge }
+    divisions * factor
+}
+
+priv fn units(len: ms_score.Fraction, divisions: i32) -> i64 {
+    len.num.to_i64() * divisions.to_i64() * 4 / len.den.to_i64()
+}
+
+priv fn write_move(mut w: Writer, from_tick: ms_score.Fraction, to_tick: ms_score.Fraction, divisions: i32) {
+    if from_tick == to_tick { return }
+    let name = if from_tick < to_tick { "forward" } else { "backup" }
+    begin(mut w, name)
+    integer(mut w, "duration", units(to_tick.sub(from_tick).abs(), divisions))
+    end(mut w, name)
+}
+
+priv fn write_ties(mut w: Writer, n: ms_score.Note, notation: bool) {
+    if !n.tie_for.ok() && !n.tie_back.ok() { return }
+    if notation { begin(mut w, "notations") }
+    if n.tie_back.ok() { empty(mut w, if notation { "tied type=\"stop\"" } else { "tie type=\"stop\"" }) }
+    if n.tie_for.ok() { empty(mut w, if notation { "tied type=\"start\"" } else { "tie type=\"start\"" }) }
+    if notation { end(mut w, "notations") }
+}
+
+priv fn write_rhythm(mut w: Writer, cr: ms_score.ChordRest, voice: u64, staff: u64, ratio: ms_score.Fraction, rest: bool) {
+    integer(mut w, "voice", voice.to_i64())
+    if !(cr.ty is .VMeasure | .VInvalid | .VZero) { leaf(mut w, "type", cr.ty.name()) }
+    for _ in 0..cr.dots.to_u64() { empty(mut w, "dot") }
+    if ratio.num != ratio.den {
+        begin(mut w, "time-modification")
+        integer(mut w, "actual-notes", ratio.num.to_i64())
+        integer(mut w, "normal-notes", ratio.den.to_i64())
+        end(mut w, "time-modification")
+    }
+    if !rest && cr.ty.has_stem() && !(cr.stem_dir is .Auto) { leaf(mut w, "stem", cr.stem_dir.name()) }
+    if staff != 0 { integer(mut w, "staff", staff.to_i64() + cr.staff_move.to_i64()) }
+}
+
+test "pitch spelling at octave boundaries and transposed double accidentals" {
+    let trans = ms_score.Interval.new(-1, -2)
+    let d = parse_document("<note><pitch><step>B</step><alter>1.0</alter><octave>3</octave></pitch></note>")?
+    let note = read_note(d, 1, trans)
+    assert note.pitch == 58 && note.tpc2 == ms_score.tpc_of_step(6, 1)
+    assert note.tpc1 == ms_score.tpc_of_step(5, 1)
+    let w = Writer {}
+    write_pitch(mut w, note, trans)
+    let p = parse_document(w.buf)?
+    assert p.value(1, "step") == "B" && p.value(1, "alter") == "1" && p.value(1, "octave") == "3"
+}
+
+test "testDivisionsDuration: minimal integral units for mixed denominators" {
+    let div = include_length(1, ms_score.Fraction.new(2, 24))?
+    assert div == 3
+    div = include_length(div, ms_score.Fraction.new(3, 16))?
+    assert div == 12 && units(ms_score.Fraction.new(3, 16), div) == 9
+    let w = Writer {}
+    write_move(mut w, ms_score.Fraction.new(1, 4), ms_score.Fraction.new(1, 12), div)
+    assert w.buf.to_str()? == "<backup>\n  <duration>8</duration>\n  </backup>\n"
+}
