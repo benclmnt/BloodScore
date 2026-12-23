@@ -324,7 +324,8 @@ def style_value(e):
         return "ALIGN", f".Align(.{{ h: .{camel(m.group(1))}, v: .{camel(m.group(2))} }})"
     m = re.fullmatch(r"(?:\w+::)*Color::(\w+)", e)
     if m:
-        c = {"BLACK": "255", "black": "255", "transparent": "0", "WHITE": "4294967295", "white": "4294967295", "RED": "4278190335"}[m.group(1)]
+        # framework/global/types/color.h: transparent is white with zero alpha.
+        c = {"BLACK": "255", "black": "255", "transparent": "4294967040", "WHITE": "4294967295", "white": "4294967295", "RED": "4278190335"}[m.group(1)]
         return "COLOR", f".Color(.{{ rgba: {c} }})"
     m = re.fullmatch(r"Color\((\d+),\s*(\d+),\s*(\d+)(?:,\s*(\d+))?\)", e)
     if m:
