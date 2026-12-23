@@ -11,6 +11,7 @@ priv struct Region {
     loop_start: u64
     loop_end: u64
     mode: i64
+    exclusive: i64
     root: f64
     tune: f64
     scale: f64
@@ -54,6 +55,7 @@ priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64) -> Regi
     Region {
         layer, wave, rate: s.rate, start: start.to_u64(), end: end.to_u64()
         loop_start: lo.to_u64(), loop_end: hi.to_u64(), mode
+        exclusive: bank.generator(layer, 57, 0)
         root: key.to_f64() - s.correction.to_f64() / 100.0
         tune: tuning.to_f64(), scale: bank.generator(layer, 56, 100).to_f64()
         left: (gain * angle.cos()).to_f32(), right: (gain * angle.sin()).to_f32()
@@ -90,11 +92,16 @@ priv fn blocks(cents: i64, rate: u32, low: i64, high: i64) -> f64 {
     rate.to_f64() * std.f64.exp2(std.num.clamp(cents, low, high).to_f64() / 1200.0) / BLOCK.to_f64()
 }
 
+@derive(Copy)
+priv enum Gate { Key, Sustain, Sostenuto, Release }
+
 priv struct Voice {
     patch: u64
     slot: u64
     channel: u8
     key: u8
+    order: u64
+    exclusive: i64
     phase: f64
     step: f64
     level: f32
@@ -109,8 +116,7 @@ priv struct Voice {
     amp: f32 = 0.0
     delta: f32 = 0.0
     looping: bool = false
-    sustained: bool = false
-    released: bool = false
+    gate: Gate = .Key
     done: bool = false
 }
 
@@ -121,13 +127,13 @@ fn attenuation_gain(value: u8) -> f32 {
     v * v
 }
 
-priv fn voice(r: Region, patch: u64, slot: u64, channel: u8, key: u8, velocity: u8, rate: u32) -> Voice {
+priv fn voice(r: Region, patch: u64, slot: u64, channel: u8, key: u8, velocity: u8, rate: u32, order: u64) -> Voice {
     let cents = (key.to_f64() - r.root) * r.scale + r.tune
     let step = r.rate.to_f64() / rate.to_f64() * std.f64.exp2(std.num.clamp(cents, -18000.0, 18000.0) / 1200.0)
     let diff = 60 - key.to_i64()
     let hold = r.hold + diff * r.hold_key
     Voice {
-        patch, slot, channel, key, phase: r.start.to_f64(), step, level: attenuation_gain(velocity)
+        patch, slot, channel, key, order, exclusive: r.exclusive, phase: r.start.to_f64(), step, level: attenuation_gain(velocity)
         delay: blocks(r.delay, rate, -12000, 5000).to_u64()
         attack: 1 + blocks(r.attack, rate, -12000, 8000).to_u64()
         hold: if hold <= -32768 { 0 } else { blocks(hold, rate, -12000, 5000).round().to_u64() }
@@ -138,7 +144,7 @@ priv fn voice(r: Region, patch: u64, slot: u64, channel: u8, key: u8, velocity: 
 
 priv fn Voice.advance(mut v: Voice, r: Region) {
     let target: f64 = 0.0
-    if v.released {
+    if v.gate is .Release {
         v.envelope -= 1.0 / v.release.to_f64()
         if v.envelope <= 0.0 { v.done = true; return }
     } else if v.elapsed < v.attack {
@@ -172,11 +178,12 @@ priv struct ChannelMix {
     right: f32 = 1.0
     bend: f64 = 1.0
     pedal: bool = false
+    sostenuto: u64 = 0
 }
 
 priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f32]) {
     let r: view Region = patch.regions[v.slot]
-    let wrap = r.mode == 1 || (r.mode == 3 && !v.released)
+    let wrap = r.mode == 1 || (r.mode == 3 && !(v.gate is .Release))
     let hi = if wrap { r.loop_end } else { r.end }
     let lo = if wrap { r.loop_start } else { r.start }
     let (left, right) = (r.left * level.left, r.right * level.right)
@@ -214,6 +221,7 @@ pub struct Player {
     priv limit: u64
     priv voices: Vec<Voice>
     priv patches: Vec<Patch> = []
+    priv next_order: u64 = 0
     /// Gain of the left and right side, by channel.
     priv levels: Vec<ChannelMix>
 }
@@ -238,17 +246,34 @@ pub fn Player.pedal(mut player: Player, channel: u8, down: bool) {
     player.levels[channel.to_u64()].pedal = down
     if !down {
         for v in mut player.voices {
-            if v.channel == channel && v.sustained { v.released = true; v.sustained = false }
+            if v.channel == channel && v.gate is .Sustain { v.gate = .Release }
         }
     }
+}
+
+/// CC66 captures only note groups already sounding at pedal-down. Its
+/// release damps those voices independently of the damper pedal (CC64).
+pub fn Player.sostenuto(mut player: Player, channel: u8, down: bool) {
+    player.levels[channel.to_u64()].sostenuto = if down { player.next_order } else { 0 }
+    if !down {
+        for v in mut player.voices {
+            if v.channel == channel && v.gate is .Sostenuto { v.gate = .Release }
+        }
+    }
+}
+
+// fluid_voice_noteoff checks the sostenuto capture before sustain.
+priv fn Voice.note_off(mut v: Voice, level: ChannelMix) {
+    if v.gate is .Release { return }
+    v.gate = if v.order < level.sostenuto { .Sostenuto } else if level.pedal { .Sustain } else { .Release }
 }
 
 /// CC120 kills sound immediately, CC123 releases keys through the pedal.
 pub fn Player.stop_channel(mut player: Player, channel: u8, immediate: bool) {
     if immediate { player.voices.retain { v => v.channel != channel }; return }
-    let pedal = player.levels[channel.to_u64()].pedal
+    let level = player.levels[channel.to_u64()]
     for v in mut player.voices {
-        if v.channel == channel && !v.released { v.sustained = pedal; v.released = !pedal }
+        if v.channel == channel { v.note_off(level) }
     }
 }
 
@@ -265,27 +290,43 @@ pub fn Player.active(player: Player) -> u64 { player.voices.len() }
 
 pub fn Player.release(mut player: Player, channel: u8, key: u8) {
     for v in mut player.voices {
-        if v.channel == channel && v.key == key && !v.released {
-            v.sustained = player.levels[channel.to_u64()].pedal
-            v.released = !v.sustained
-        }
+        if v.channel == channel && v.key == key && v.gate is .Key { v.note_off(player.levels[channel.to_u64()]) }
     }
 }
 
 pub fn Player.attack(mut player: Player, patch: u64, channel: u8, key: u8, velocity: u8) {
-    player.release(channel, key)
-    if velocity == 0 || patch >= player.patches.len() { return }
+    if velocity == 0 { player.release(channel, key); return }
+    if patch >= player.patches.len() { return }
+    // fluid_synth_release_voice_on_same_note_LOCAL: a restrike of a
+    // sostenuto-held key inherits the captured voice group's order id.
+    let order = player.next_order
+    player.next_order += 1
+    for v in mut player.voices {
+        if v.channel != channel || v.key != key { continue }
+        if v.gate is .Sostenuto { order = v.order }
+        v.note_off(player.levels[channel.to_u64()])
+    }
     for i in 0..player.patches[patch].regions.len() {
         let r: view Region = player.patches[patch].regions[i]
         if !r.layer.matches(key, velocity) { continue }
         if player.voices.len() == player.limit {
             // Prefer a voice already in release; otherwise steal the oldest.
             let victim = for j in 0..player.voices.len() {
-                if player.voices[j].released { break j }
+                if player.voices[j].gate is .Release { break j }
             } else { 0 }
             let .Some(_) = player.voices.try_remove(victim) else { return }
         }
-        player.voices.push(voice(r, patch, i, channel, key, velocity, player.rate))
+        // fluid_synth_kill_by_exclusive_class_LOCAL: a closed hi-hat
+        // chokes an earlier open one, never another layer of this hit.
+        if r.exclusive != 0 {
+            for old in mut player.voices {
+                if old.channel != channel || old.order == order || old.exclusive != r.exclusive { continue }
+                old.exclusive = 0
+                old.release = 1 + blocks(-200, player.rate, -7200, 8000).to_u64()
+                old.gate = .Release
+            }
+        }
+        player.voices.push(voice(r, patch, i, channel, key, velocity, player.rate, order))
     }
 }
 
