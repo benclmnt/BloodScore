@@ -102,12 +102,21 @@ priv fn cmap(data: str, face: FaceIndex, code: u32) -> u64 {
     record_at(data, 0, face.chars, GLYPH_BYTES, 3, code.to_u64())
 }
 
+priv fn liga_component(text: str, scalars: [Scalar], pos: u64, limit: u64) -> (u32, u64) {
+    let i = pos
+    if !scalars.is_empty() {
+        while i < limit && scalars[i].skip_liga { i += 1 }
+        if i == limit { return (std.u32.MAX, limit) }
+    }
+    scalar_at(text, scalars, i)
+}
+
 // Lookup standard GSUB ligatures by prefix. Each continuation list is longest
 // first. Return a metric offset and the next UTF-8 byte (or scalar index).
 priv fn next_glyph(data: str, face: FaceIndex, text: str, scalars: [Scalar], pos: u64, limit: u64) -> (u64, u64) {
     let (first, after) = scalar_at(text, scalars, pos)
     if face.prefixes > 0 && after < limit {
-        let (second, next) = scalar_at(text, scalars, after)
+        let (second, next) = liga_component(text, scalars, after, limit)
         if second >= 262144 { return (cmap(data, face, first), after) }
         let key = (first.to_u64() << 18) | second.to_u64()
         let start = face.glyphs * GLYPH_BYTES + face.pairs
@@ -119,7 +128,7 @@ priv fn next_glyph(data: str, face: FaceIndex, text: str, scalars: [Scalar], pos
                 let i: u64 = 0
                 let end = next
                 while i < n && end < limit {
-                    let (c, past) = scalar_at(text, scalars, end)
+                    let (c, past) = liga_component(text, scalars, end, limit)
                     if c.to_u64() != unpack(data, tail + 4 + i * 3, 3) { break }
                     end = past
                     i += 1
@@ -253,6 +262,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
     let scalars = normalized(data, face, text)
     let items = itemize(data, face, text, mut scalars, mut run)
     let level: u8 = 0
+    let fallback = false
     let buffered = face.context != 0 || items
     let limit = if buffered { run.len() } else if scalars.is_empty() { text.len() } else { scalars.len() }
     let cluster: u64 = 0
@@ -270,11 +280,13 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             }
         } else {
             let g = run[pos]
-            if items && (pos == 0 || g.level != level || g.flags & SCRIPT_BREAK != 0) {
-                if pos != 0 {
+            let new_item = pos == 0 || g.level != level || g.flags & SCRIPT_BREAK != 0
+            if items && (new_item || fallback != (g.flags & FALLBACK != 0)) {
+                if new_item && pos != 0 {
                     measured.append(fm, bounds, advance - measured.advance)
                     bounds = GlyphBounds {}
                 }
+                fallback = g.flags & FALLBACK != 0
                 level = g.level
                 if emit { spans.push(DirectionSpan { first: used, x: advance, level }) }
                 row = 0
@@ -291,17 +303,36 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             continue
         }
         let gid = unpack(data, at + 3, 3)
+        // QTextEngine::applyVisibilityRules gives SHY a hyphen's bearings
+        // but suppresses its advance and ink on an unbroken line.
+        let flags: u8 = if items { run[pos - 1].flags } else { 0 }
+        if flags & SOFT_HYPHEN != 0 {
+            let hyphens: [u32; 3] = [45, 0x2010, 0xad]
+            for cp in hyphens {
+                let hyphen = cmap(data, face, cp)
+                if hyphen < data.len() { at = hyphen; break }
+            }
+        }
         let units = signed_metric(data, at + 6)
         let mark = units < 0.0
         let nominal = fixed((if mark { -units - 1.0 } else { units }) * fm.scale)
-        let invisible = items && run[pos - 1].flags & INVISIBLE != 0
+        let invisible = flags & INVISIBLE != 0
         let width = if mark || invisible { 0.0 } else { nominal }
         let rtl = level & 1 != 0
         let next_row = unpack(data, at + 21, 3)
         let adjust = if invisible { 0.0 }
-            else if rtl && run[pos - 1].flags & REVERSE_PAIR != 0 { kern(data, face, next_row, previous_gid, fm.scale) }
+            else if rtl && flags & REVERSE_PAIR != 0 { kern(data, face, next_row, previous_gid, fm.scale) }
             else { kern(data, face, row, gid, fm.scale) }
-        if !rtl { advance += adjust; adjust = 0.0 }
+        if !rtl {
+            advance += adjust
+            // GPOS modifies the previous base's advance. Intervening
+            // default ignorables follow it to the new pen position.
+            if emit && items && adjust != 0.0 {
+                let i = used
+                while i > 0 && run[i - 1].flags & INVISIBLE != 0 { i -= 1; run[i].x += adjust }
+            }
+            adjust = 0.0
+        }
         else if mark { adjust = 0.0 }
         let origin = advance
         if face.context != 0 {
@@ -310,7 +341,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         }
         if emit {
             let x = if rtl { -origin - width - adjust } else { origin }
-            let g = PositionedGlyph { id: gid.to_u16(), x, start, end, level }
+            let g = PositionedGlyph { id: gid.to_u16(), x, start, end, level, flags }
             if !mark { base = used }
             else if face.marks != 0 && used > 0 && run[used - 1].end >= start {
                 attach_mark(data, face, fm.scale, run[0..used], base, mut g)
