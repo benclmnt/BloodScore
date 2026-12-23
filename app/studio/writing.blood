@@ -1,0 +1,569 @@
+/// Typing into a text of the score (`TextBase::edit`, `NotationInteraction::startEditText`). A text field
+/// that isn't seen takes keys, input methods and the clipboard. Until typing ends only this text is laid out
+/// and drawn anew, in the place it had, so a key costs the same in a short score and a long one.
+namespace studio
+
+pub struct Writing {
+    pub item: ms_score.ItemId
+    pub field: ui.TextField = ui.TextField {}
+    priv doc: u64
+    /// Was added for this, so it goes again when nothing is typed.
+    priv made: bool = false
+    priv runs: Vec<ms_score.TextFragment> = []
+    /// What typing starts with, to tell whether there is a change.
+    priv was: Vec<ms_score.TextFragment> = []
+    priv style: ms_layout.TextStyle
+    /// Format chosen for what is typed next.
+    priv next: Option<ms_score.CharFormat> = .None
+    /// Page, place on it and what is shown there, once known.
+    priv page: Option<u64> = .None
+    priv at: ms_geom.Point = ms_geom.Point {}
+    priv box: ms_layout.TextBox = ms_layout.TextBox { lines: [] }
+    /// The box is not what the GPU has.
+    priv fresh: bool = true
+    /// Where a click put the caret, in canvas units, before the text had its place.
+    priv click: Option<ms_geom.Point> = .None
+}
+
+@derive(Copy)
+pub enum Go { Left, Right, Up, Down, LineStart, LineEnd }
+
+pub enum WriteMsg {
+    Type { change: ui.FieldChange }
+    Go { to: Go, extend: bool }
+    Insert { text: str }
+    /// A sign of the music font, by its SMuFL name.
+    Sign { name: str }
+    Done
+    /// The field is there and can have the keyboard.
+    Begun
+}
+
+/// The page number that stands for the text being edited (`page_id`).
+priv const TEXT_PAGE: u64 = 0xffffffff
+/// What a new text is laid out with, to find its place.
+priv const STAND_IN: str = "x"
+
+/// Texts the user can type in.
+fn is_writable(kind: ms_score.ElementType) -> bool {
+    kind.is_text() && !(kind is .MeasureNumber | .MmrestRange | .InstrumentName | .FiguredBass | .HarpDiagram | .PlayCountText)
+}
+
+// ---------------------------------------------------------------- beginning
+
+/// Starts typing in a text that is there; `click` puts the caret, otherwise all is selected.
+fn App.write_in(mut s: App, item: ms_score.ItemId, click: Option<ms_geom.Point>) {
+    s.docs[s.active].editor.begin("Edit text")
+    s.start_writing(item, false, click)
+}
+
+/// Goes on in a text within an action that has begun. One just `made` begins empty, or with the text it has.
+fn App.start_writing(mut s: App, item: ms_score.ItemId, made: bool, click: Option<ms_geom.Point>) {
+    let ix = s.active
+    s.docs[ix].editor.select(item)
+    let style = ms_layout.TextStyle.from_item(s.docs[ix].editor.s(), item)
+    let is_chord = s.docs[ix].editor.s().kind(item) is .Harmony
+    let text = if is_chord { s.docs[ix].editor.s().harmonies[s.docs[ix].editor.s().at(item)].text(s.docs[ix].editor.s().chord_typing(item)) } else { s.docs[ix].editor.s().get_str(item, .Text) }
+    let runs = if is_chord { replaced([], 0, 0, text, style.base) } else { runs_of(ms_score.parse_rich_text(text, style.base)) }
+    let w = Writing { item, doc: s.docs[ix].id, made, style: move style, click }
+    if made {
+        s.changed()
+        if text.is_empty() { put_text(mut s.docs[ix].editor, item, [ms_score.TextFragment { format: w.style.base.clone(), text: STAND_IN }], w.style.base) }
+    }
+    w.field.set(text_of(runs))
+    if click.is_none() { w.field.select_all() }
+    w.was = if made { [] } else { runs.clone() }
+    w.runs = move runs
+    s.docs[ix].pages.hidden = item
+    s.docs[ix].pages.picks += 1
+    s.docs[ix].reveal = true
+    s.writing = .Some(move w)
+}
+
+/// Adds a text where the selection is and starts typing in it; false when `code` doesn't add one
+/// (`NotationInteraction::addText`).
+fn App.add_text(mut s: App, code: str) -> bool {
+    let title: Option<ms_score.TextStyleType> = match code {
+        "title-text" => .Some(.Title)
+        "subtitle-text" => .Some(.Subtitle)
+        "composer-text" => .Some(.Composer)
+        "poet-text" => .Some(.Lyricist)
+        "part-text" => .Some(.InstrumentExcerpt)
+        _ => .None
+    }
+    let kind: ms_score.ElementType = match code {
+        "staff-text" => .StaffText
+        "system-text" => .SystemText
+        "expression-text" => .Expression
+        "rehearsalmark-text" => .RehearsalMark
+        "sticking-text" => .Sticking
+        "fingering-text" => .Fingering
+        "chord-text" | "roman-numeral-text" | "nashville-number-text" => .Harmony
+        "lyrics" => .Lyrics
+        _ => if title.is_some() { .Text } else { return false }
+    }
+    let ix = s.active
+    if ix >= s.docs.len() { return true }
+    if s.docs[ix].editor.view.input.active { s.docs[ix].editor.stop_input() }
+    if title is .Some(style) {
+        s.docs[ix].editor.begin("Add text")
+        let id = s.docs[ix].editor.add_title_text(style, "")
+        s.start_writing(id, true, .None)
+        return true
+    }
+    let places = text_places(s.docs[ix].editor, kind is .SystemText | .RehearsalMark)
+    let note = s.docs[ix].editor.selected_notes().get_cloned(0)
+    if places.is_empty() || kind is .Fingering && note.is_none() {
+        s.jobs.push(.Error { title: "No note or rest selected", text: "Please select a note or rest and retry." })
+        return true
+    }
+    let p = places[0]
+    if kind is .Lyrics { return s.add_syllable(p.cr) }
+    s.docs[ix].editor.begin("Add text")
+    if kind is .Fingering {
+        s.add_fingering(note ?? ms_score.NO_ITEM, .Fingering)
+        return true
+    }
+    let track = if kind is .StaffText | .SystemText | .RehearsalMark { p.track / ms_score.VOICES * ms_score.VOICES } else { p.track }
+    let words = if kind is .RehearsalMark { next_rehearsal(s.docs[ix].editor.s(), p.tick) } else { "" }
+    let id = annotate(mut s.docs[ix].editor, kind, Place { track, ..p }, words)
+    if kind is .Harmony {
+        let ty: ms_score.HarmonyType = if code == "chord-text" { .Standard } else if code == "nashville-number-text" { .Nashville } else { .Roman }
+        s.docs[ix].editor.edit_harmony(id) { mut h => h.ty = ty }
+    }
+    s.start_writing(id, true, .None)
+    true
+}
+
+/// Within an action that has begun.
+priv fn App.add_fingering(mut s: App, note: ms_score.ItemId, style: ms_score.TextStyleType) {
+    let ix = s.active
+    let track = s.docs[ix].editor.s().track(note)
+    let id = s.docs[ix].editor.create(.Fingering, track)
+    s.docs[ix].editor.set(id, .TextStyle, .Int(style.to_int()))
+    s.docs[ix].editor.add(note, id)
+    s.start_writing(id, true, .None)
+}
+
+// ---------------------------------------------------------------- ending
+
+/// Puts what was typed into the score. An empty text goes (`TextBase::endEdit`).
+fn App.finish_writing(mut s: App) {
+    let .Some(w) = std.mem.replace(mut s.writing, .None) else { return }
+    s.dropped.push(page_id(w.doc, TEXT_PAGE))
+    let .Some(ix) = s.find_doc(w.doc) else { return }
+    s.docs[ix].pages.hidden = ms_score.NO_ITEM
+    s.docs[ix].pages.picks += 1
+    s.play.stale = true
+    let was = s.docs[ix].editor.revision()
+    if w.runs.is_empty() && w.made {
+        s.docs[ix].editor.rollback()
+    } else {
+        if w.runs.is_empty() {
+            s.docs[ix].editor.deselect()
+            s.docs[ix].editor.remove(w.item)
+        } else if w.made || !same_runs(w.runs, w.was) {
+            put_text(mut s.docs[ix].editor, w.item, w.runs, w.style.base)
+        }
+        s.docs[ix].editor.end()
+    }
+    if w.made || s.docs[ix].editor.revision() != was { s.docs[ix].pages.stale = true }
+}
+
+priv fn same_runs(a: [ms_score.TextFragment], b: [ms_score.TextFragment]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].text != b[i].text || !a[i].format.same(b[i].format) { return false } }
+    true
+}
+
+/// Sets a text and what follows from it: a chord's notes, the kind of a dynamic, a tempo.
+fn put_text(mut e: ms_edit.Editor, item: ms_score.ItemId, runs: [ms_score.TextFragment], base: ms_score.CharFormat) {
+    let kind = e.s().kind(item)
+    if kind is .Harmony {
+        let how = e.s().chord_typing(item)
+        let cur = e.view.cur
+        let parsed = ms_score.Harmony.parse(text_of(runs), how, mut e.doc.scores[cur].chord_list)
+        return e.edit_harmony(item) { mut h => h = parsed.clone() }
+    }
+    let xml = ms_score.rich_text_xml(lines_of(runs, base), base)
+    if kind is .Dynamic {
+        let ty: ms_score.DynamicType = .Other
+        for i in 1..ms_score.DYNAMICS.len() { if ms_score.DYNAMICS[i].markup() == xml { ty = ms_score.DynamicType.at(i) ?? .Other } }
+        e.set(item, .DynamicType, .Int(ty.to_int()))
+    }
+    e.set(item, .Text, .Str(xml))
+    if kind is .TempoText && e.s().get_bool(item, .TempoFollowText) && e.s().written_tempo(item) is .Some(rate) { e.set(item, .Tempo, .Real(rate)) }
+}
+
+// ---------------------------------------------------------------- typing
+
+fn App.on_write(mut s: App, move m: WriteMsg) {
+    if m is .Done { return s.finish_writing() }
+    let .Some(w) = std.mem.replace(mut s.writing, .None) else { return }
+    match move m {
+        .Type { change } => w.type_in(move change)
+        .Go { to, extend } => w.go(to, extend)
+        .Insert { text } => w.insert(text, .None)
+        .Sign { name } => w.insert(std.text.from_scalar(ms_draw.symbol(name).code()), .Some(ms_score.CharFormat { family: ms_score.SYMBOL_FAMILY, ..w.typing_format() }))
+        .Done | .Begun => {}
+    }
+    s.writing = .Some(move w)
+}
+
+priv fn Writing.type_in(mut w: Writing, move change: ui.FieldChange) {
+    let old = w.field.value.clone()
+    let before = change.selection.start()
+    // Quotes curl by what stands before them, and the reader would drop a space after a sign.
+    let closes = before > 0 && before <= old.len() && !old[..before].ends_with(" ") && !old[..before].ends_with(BREAK)
+    let sign = !w.runs.is_empty() && before > 0 && format_before(w.runs, before, w.style.base).family == ms_score.SYMBOL_FAMILY
+    if change.text == "\"" { change.text = if closes { "”" } else { "“" } }
+    else if change.text == "'" { change.text = if closes { "’" } else { "‘" } }
+    else if change.text == " " && sign { change.text = "\u{A0}" }
+    let format = w.typing_format()
+    let _ = w.field.apply_change(change)
+    w.take(old, format)
+}
+
+priv fn Writing.insert(mut w: Writing, text: str, format: Option<ms_score.CharFormat>) {
+    let old = w.field.value.clone()
+    let _ = w.field.paste(text)
+    w.take(old, format ?? w.typing_format())
+}
+
+/// Follows the field after it changed.
+priv fn Writing.take(mut w: Writing, old: str, format: ms_score.CharFormat) {
+    if w.field.value == old { return }
+    w.runs = retyped(w.runs, old, w.field.value, format)
+    w.next = .None
+    w.fresh = true
+}
+
+/// What typed characters look like: as the one before, though never signs of the music font.
+priv fn Writing.typing_format(w: Writing) -> ms_score.CharFormat {
+    if w.next is .Some(f) { return f.clone() }
+    let f = format_before(w.runs, w.field.selection.start(), w.style.base)
+    if f.family == ms_score.SYMBOL_FAMILY || f.family.is_empty() { f.family = w.style.base.family.clone() }
+    if f.size == 0.0 { f.size = w.style.base.size }
+    f
+}
+
+priv fn Writing.go(mut w: Writing, to: Go, extend: bool) {
+    let text = w.field.value.clone()
+    let sel = w.field.selection
+    let (line, column) = line_and_column(text, sel.caret)
+    let at = match to {
+        .Left => 0
+        .Right => text.len()
+        .LineStart => byte_at(text, line, 0)
+        .LineEnd => byte_at(text, line, std.u64.MAX)
+        .Up => if line == 0 { 0 } else { w.nearest(line - 1, w.box.x_at(line, column)) }
+        .Down => if line + 1 >= w.box.lines.len() { text.len() } else { w.nearest(line + 1, w.box.x_at(line, column)) }
+    }
+    w.field.select(if extend { sel.anchor } else { at }, at)
+    w.next = .None
+}
+
+/// The byte in a line that lies closest to `x`.
+priv fn Writing.nearest(w: Writing, line: u64, x: f64) -> u64 {
+    let first = byte_at(w.field.value, line, 0)
+    let last = line_and_column(w.field.value, byte_at(w.field.value, line, std.u64.MAX)).1
+    let best = (std.f64.MAX, 0u64)
+    for k in 0..=last {
+        let far = (w.box.x_at(line, k) - x).abs()
+        if far < best.0 { best = (far, k) }
+    }
+    if best.1 == 0 { first } else { byte_at(w.field.value, line, best.1) }
+}
+
+/// Bold, italics and the like, for what is selected or what is typed next; false for other actions.
+priv fn Writing.format(mut w: Writing, code: str) -> bool {
+    let bit: i32 = match code {
+        "text-b" => ms_score.FONT_BOLD
+        "text-i" => ms_score.FONT_ITALIC
+        "text-u" => ms_score.FONT_UNDERLINE
+        "text-s" => ms_score.FONT_STRIKE
+        _ => 0
+    }
+    let script: Option<ms_score.VerticalAlignment> = if code == "text-sub" { .Some(.AlignSubScript) } else if code == "text-sup" { .Some(.AlignSuperScript) } else { .None }
+    if bit == 0 && script.is_none() { return false }
+    let sel = w.field.selection
+    let now = if sel.empty() { w.typing_format() } else { format_before(w.runs, sel.end(), w.style.base) }
+    let on = if script is .Some(v) { now.valign != v } else { now.style & bit == 0 }
+    if sel.empty() {
+        set_format(mut now, bit, script, on)
+        w.next = .Some(move now)
+    } else {
+        w.runs = restyled(w.runs, sel.start(), sel.end()) { mut f => set_format(mut f, bit, script, on) }
+        w.fresh = true
+    }
+    true
+}
+
+priv fn set_format(mut f: ms_score.CharFormat, bit: i32, script: Option<ms_score.VerticalAlignment>, on: bool) {
+    if script is .Some(v) { f.valign = if on { v } else { .AlignNormal } }
+    else if on { f.style |= bit } else { f.style &= ~bit }
+}
+
+/// Runs an action on the text being edited; false when it is not one of those.
+fn App.write_action(mut s: App, code: str) -> bool {
+    let .Some(w) = std.mem.replace(mut s.writing, .None) else { return false }
+    let done = w.format(code)
+    let item = w.item
+    s.writing = .Some(move w)
+    if done { return true }
+    match s.docs[s.active].editor.s().kind(item) {
+        .Lyrics => s.syllable_action(item, code)
+        .Harmony | .Sticking | .Fingering => match code {
+            "next-word" | "next-text-element" => s.near_text(item, false)
+            "prev-text-element" => s.near_text(item, true)
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Goes on in the text of the same kind at the next or previous chord (`navigateToNearText`).
+priv fn App.near_text(mut s: App, item: ms_score.ItemId, back: bool) -> bool {
+    let ix = s.active
+    let kind = s.docs[ix].editor.s().kind(item)
+    let style = s.docs[ix].editor.s().get(item, .TextStyle)
+    let up = s.docs[ix].editor.s().parent(item)
+    let track = s.docs[ix].editor.s().track(item)
+    let to = if kind is .Fingering { near_note(s.docs[ix].editor.s(), up, back) } else { near_chord(s.docs[ix].editor.s(), up, track, kind, back) }
+    if !to.ok() { return true }
+    let ty: Option<ms_score.HarmonyType> = if kind is .Harmony { .Some(s.docs[ix].editor.s().harmonies[s.docs[ix].editor.s().at(item)].ty) } else { .None }
+    s.finish_writing()
+    let old = ms_score.NO_ITEM
+    let x = s.docs[ix].editor.s().first_child(to)
+    while x.ok() {
+        if s.docs[ix].editor.s().kind(x) == kind && s.docs[ix].editor.s().staff_of(x) == track / ms_score.VOICES && s.docs[ix].editor.s().get(x, .TextStyle) == style { old = x }
+        x = s.docs[ix].editor.s().next(x)
+    }
+    if old.ok() {
+        s.write_in(old, .None)
+        return true
+    }
+    s.docs[ix].editor.begin("Add text")
+    if kind is .Fingering {
+        s.add_fingering(to, if style is .Int(n) { ms_score.TextStyleType.from_int(n) ?? .Fingering } else { .Fingering })
+        return true
+    }
+    let id = s.docs[ix].editor.create(kind, track)
+    s.docs[ix].editor.add(to, id)
+    if ty is .Some(t) { s.docs[ix].editor.edit_harmony(id) { mut h => h.ty = t } }
+    s.start_writing(id, true, .None)
+    true
+}
+
+/// The next segment where the staff has a chord, or a text of this kind.
+priv fn near_chord(s: ms_score.Score, from: ms_score.ItemId, track: u64, kind: ms_score.ElementType, back: bool) -> ms_score.ItemId {
+    let row = track / ms_score.VOICES * ms_score.VOICES
+    let seg = from
+    loop {
+        seg = if back { s.prev_segment_across(seg, ms_score.SEG_CHORD_REST) } else { s.next_segment_across(seg, ms_score.SEG_CHORD_REST) }
+        if !seg.ok() { return seg }
+        for t in row..row + ms_score.VOICES {
+            let x = s.el(seg, t)
+            if x.ok() && s.kind(x) is .Chord { return seg }
+        }
+        let x = s.first_child(seg)
+        while x.ok() {
+            if s.kind(x) == kind && s.staff_of(x) == row / ms_score.VOICES { return seg }
+            x = s.next(x)
+        }
+    }
+}
+
+/// Down the notes of a chord, then on to the top of the next one.
+priv fn near_note(s: ms_score.Score, note: ms_score.ItemId, back: bool) -> ms_score.ItemId {
+    let notes = ms_edit.notes_of(s, s.parent(note))
+    for i in 0..notes.len() {
+        if notes[i] != note { continue }
+        if back && i + 1 < notes.len() { return notes[i + 1] }
+        if !back && i > 0 { return notes[i - 1] }
+    }
+    let cr = ms_edit.main_cr(s, s.parent(note))
+    loop {
+        cr = if back { s.prev_chord_rest(cr) } else { s.next_chord_rest(cr) }
+        if !cr.ok() { return cr }
+        let near = ms_edit.notes_of(s, cr)
+        if !near.is_empty() { return if back { near[0] } else { near[near.len() - 1] } }
+    }
+}
+
+/// Signs typed with Command and Shift.
+priv const SIGNS: [(u32, str); 6] = [('f', "dynamicForte"), ('m', "dynamicMezzo"), ('n', "dynamicNiente"), ('p', "dynamicPiano"), ('s', "dynamicSforzando"), ('r', "dynamicRinforzando")]
+priv const ACCIDENTALS: [(u32, str); 3] = [('b', "♭"), ('3', "♯"), ('h', "♮")]
+
+/// Keys the field doesn't know, and those that lead on to another text.
+fn writing_keys(kind: ms_score.ElementType, w: Writing) -> Vec<(Chord, Msg)> {
+    let out: Vec<(Chord, Msg)> = []
+    let (plain, shift, cmd) = (ui.Mods {}, ui.Mods { shift: true }, ui.Mods { cmd: true })
+    let both = ui.Mods { cmd: true, shift: true }
+    out.push((Chord { key: .Escape, mods: plain }, .Write { msg: .Done }))
+    let lyrics = kind is .Lyrics
+    if lyrics {
+        for (seq, code) in [("Return", "add-lyric-verse"), ("Up", "prev-lyric-verse"), ("Down", "next-lyric-verse"), ("-", "next-syllable"), ("Shift+-", "add-melisma")] {
+            if parse_chord(seq) is .Some(c) { out.push((c, .Do { action: studio.tables.action_ix(code) })) }
+        }
+    } else {
+        out.push((Chord { key: .Enter, mods: plain }, .Write { msg: .Insert { text: BREAK } }))
+        out.push((Chord { key: .Up, mods: plain }, .Write { msg: .Go { to: .Up, extend: false } }))
+        out.push((Chord { key: .Down, mods: plain }, .Write { msg: .Go { to: .Down, extend: false } }))
+    }
+    out.push((Chord { key: .Enter, mods: shift }, .Write { msg: .Insert { text: BREAK } }))
+    out.push((Chord { key: .Up, mods: shift }, .Write { msg: .Go { to: .Up, extend: true } }))
+    out.push((Chord { key: .Down, mods: shift }, .Write { msg: .Go { to: .Down, extend: true } }))
+    for (key, to) in [(ui.KeyIn.Left, Go.LineStart), (.Right, .LineEnd), (.Up, .Left), (.Down, .Right)] {
+        out.push((Chord { key, mods: cmd }, .Write { msg: .Go { to, extend: false } }))
+        out.push((Chord { key, mods: both }, .Write { msg: .Go { to, extend: true } }))
+    }
+    for (key, to) in [(ui.KeyIn.Home, Go.LineStart), (.End, .LineEnd)] {
+        out.push((Chord { key, mods: plain }, .Write { msg: .Go { to, extend: false } }))
+        out.push((Chord { key, mods: shift }, .Write { msg: .Go { to, extend: true } }))
+    }
+    for (ch, name) in SIGNS { out.push((Chord { key: .Char { ch }, mods: both }, .Write { msg: .Sign { name: name.clone() } })) }
+    for (ch, text) in ACCIDENTALS { out.push((Chord { key: .Char { ch }, mods: both }, .Write { msg: .Insert { text: text.clone() } })) }
+    if lyrics || kind is .Harmony | .Fingering | .Sticking {
+        let (on, back) = (studio.tables.action_ix("next-text-element"), studio.tables.action_ix("prev-text-element"))
+        out.push((Chord { key: .Space, mods: plain }, .Do { action: studio.tables.action_ix("next-word") }))
+        out.push((Chord { key: .Space, mods: shift }, .Do { action: back }))
+        if w.at_edge(true) { out.push((Chord { key: .Right, mods: plain }, .Do { action: on })) }
+        if w.at_edge(false) {
+            out.push((Chord { key: .Left, mods: plain }, .Do { action: back }))
+            out.push((Chord { key: .Backspace, mods: plain }, .Do { action: back }))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the pointer
+
+/// Puts the caret where the text was pressed; false when that was elsewhere.
+fn App.press_text(mut s: App, at: ms_geom.Point, clicks: u32, extend: bool) -> bool {
+    let canvas = s.docs[s.active].view.canvas
+    let sp = s.docs[s.active].editor.s().style.spatium()
+    let .Some(w) = std.mem.replace(mut s.writing, .None) else { return false }
+    let inside = if w.outline(canvas, sp) is .Some(r) { r.contains(at) } else { false }
+    if inside {
+        let byte = w.byte_under(canvas, at)
+        let (a, b) = if clicks >= 3 { (0u64, w.field.value.len()) } else if clicks == 2 { ui.edit_run(w.field.value, 0, w.field.value.len(), byte) } else { (if extend { w.field.selection.anchor } else { byte }, byte) }
+        w.field.select(a, b)
+        w.next = .None
+    }
+    s.writing = .Some(move w)
+    inside
+}
+
+fn App.drag_text(mut s: App, at: ms_geom.Point) {
+    let canvas = s.docs[s.active].view.canvas
+    let .Some(w) = std.mem.replace(mut s.writing, .None) else { return }
+    let byte = w.byte_under(canvas, at)
+    let anchor = w.field.selection.anchor
+    w.field.select(anchor, byte)
+    s.writing = .Some(move w)
+}
+
+priv fn Writing.byte_under(w: Writing, c: Canvas, at: ms_geom.Point) -> u64 {
+    let .Some(page) = w.page else { return 0 }
+    let p = at.sub(c.page_at(page)).sub(w.at)
+    let depth = w.style.font().metrics().descent
+    let line: u64 = 0
+    while line + 1 < w.box.lines.len() && p.y > w.box.lines[line].y + depth { line += 1 }
+    w.nearest(line, p.x)
+}
+
+// ---------------------------------------------------------------- showing it
+
+/// Finds the text's place once the score is laid out, and draws it if it changed; true when it did.
+fn App.show_writing(mut s: App, mut glyphs: Glyphs) -> bool needs { InkHost } {
+    let .Some(w) = std.mem.replace(mut s.writing, .None) else { return false }
+    let ix = s.active
+    if w.page.is_none() {
+        let placed = w.place(s.docs[ix].editor.s(), s.docs[ix].pages.layout)
+        if !placed {
+            // Not on any page: there is nothing to type into.
+            w.runs = w.was.clone()
+            s.writing = .Some(move w)
+            s.finish_writing()
+            return true
+        }
+        w.fresh = true
+        w.box = ms_layout.TextBox.lay_out(w.style, lines_of(w.runs, w.style.base))
+        if w.click is .Some(p) {
+            let byte = w.byte_under(s.docs[ix].view.canvas, p)
+            w.field.select(byte, byte)
+        }
+    }
+    let worked = w.fresh
+    if worked {
+        w.box = ms_layout.TextBox.lay_out(w.style, lines_of(w.runs, w.style.base))
+        let p = ms_draw.Painter.new("text")
+        p.translate(w.at.x, w.at.y)
+        let color = 0xff000000 | VOICE_COLORS[s.docs[ix].editor.s().track(w.item) % ms_score.VOICES]
+        w.box.draw(mut p, w.style.frame, color, color)
+        let _ = show_page(mut glyphs, page_id(w.doc, TEXT_PAGE), p, [])
+        w.fresh = false
+    }
+    s.writing = .Some(move w)
+    worked
+}
+
+/// Takes the place the layout gave the text. A side or the middle of it stays where it is while the text grows.
+priv fn Writing.place(mut w: Writing, s: ms_score.Score, l: ms_layout.Layout) -> bool {
+    let .Some((page, x)) = find_thing(s, l, w.item) else { return false }
+    let shown = if s.kind(w.item) is .Harmony { runs_of([]) } else { runs_of(ms_score.parse_rich_text(s.get_str(w.item, .Text), w.style.base)) }
+    let own = ms_layout.TextBox.lay_out(w.style, lines_of(shown, w.style.base)).bbox().translated(x.at)
+    let dx = match w.style.position {
+        .Hcenter => x.box.center().x - own.center().x
+        .Right => x.box.right() - own.right()
+        _ => x.box.x - own.x
+    }
+    let dy = match w.style.align.v {
+        .Top => x.box.y - own.y
+        .Bottom => x.box.bottom() - own.bottom()
+        .Vcenter => x.box.center().y - own.center().y
+        .Baseline => 0.0
+    }
+    // Lyrics are laid out without a height, and chord symbols by their own rules.
+    if s.kind(w.item) is .Harmony { dx = 0.0 }
+    if s.kind(w.item) is .Harmony | .Lyrics { dy = 0.0 }
+    w.page = .Some(page)
+    w.at = x.at.add(ms_geom.Point { x: dx, y: dy })
+    true
+}
+
+/// The page the text is on and the id of what is drawn there, once it is placed.
+fn Writing.sheet(w: Writing) -> Option<(u64, u64)> { if w.page is .Some(p) { .Some((p, page_id(w.doc, TEXT_PAGE))) } else { .None } }
+
+/// The box around the text, in canvas units.
+fn Writing.outline(w: Writing, c: Canvas, sp: f64) -> Option<ms_geom.Rect> {
+    let .Some(page) = w.page else { return .None }
+    .Some(w.box.bbox().translated(w.at).translated(c.page_at(page)).padded(0.5 * sp))
+}
+
+/// The caret, and a box for each line of the selection, in canvas units.
+fn Writing.marks(w: Writing, c: Canvas) -> (ms_geom.Rect, Vec<ms_geom.Rect>) {
+    let boxes: Vec<ms_geom.Rect> = []
+    let .Some(page) = w.page else { return (ms_geom.Rect {}, boxes) }
+    let fm = w.style.font().metrics()
+    let (up, tall) = (fm.ascent, fm.ascent + fm.descent)
+    let at = w.at.add(c.page_at(page))
+    let sel = w.field.selection
+    let (line, column) = line_and_column(w.field.value, sel.caret)
+    let caret = ms_geom.Rect { x: at.x + w.box.x_at(line, column), y: at.y + w.box.lines[line].y - up, w: 0.0, h: tall }
+    if !sel.empty() {
+        let (a, from) = line_and_column(w.field.value, sel.start())
+        let (b, to) = line_and_column(w.field.value, sel.end())
+        for i in a..=b {
+            let last = line_and_column(w.field.value, byte_at(w.field.value, i, std.u64.MAX)).1
+            let x0 = w.box.x_at(i, if i == a { from } else { 0 })
+            let x1 = w.box.x_at(i, if i == b { to } else { last })
+            boxes.push(ms_geom.Rect { x: at.x + x0, y: at.y + w.box.lines[i].y - up, w: x1 - x0, h: tall })
+        }
+    }
+    (caret, boxes)
+}
+
+/// Whether the caret stands at the start or the end, with nothing selected.
+fn Writing.at_edge(w: Writing, end: bool) -> bool { w.field.selection.empty() && w.field.selection.caret == if end { w.field.value.len() } else { 0 } }
