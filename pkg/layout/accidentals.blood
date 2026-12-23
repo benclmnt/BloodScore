@@ -1,0 +1,686 @@
+namespace ms_layout
+
+// Placing the accidentals of a chord, or of all chords a staff has at one time (`accidentalslayout.cpp`).
+// x is relative to the segment throughout.
+
+const SMALL_GROUP: u64 = 3
+const LARGE_GROUP: u64 = 6
+const MAX_COLLISION_PASSES: u64 = 50
+
+/// An accidental to place. `place_accidentals` sets `x`; `column` and what follows it are scratch.
+pub struct Acc {
+    /// The accidental's id in the score.
+    pub item: u32
+    pub kind: ms_score.AccidentalType
+    pub bracket: ms_score.AccidentalBracket
+    pub line: i32
+    pub mag: f64
+    /// User offset in the stacking order.
+    pub order_offset: i32 = 0
+    /// The note's position in its chord, and in the segment.
+    pub note_in_chord: f64
+    pub note_x: f64
+    pub note_y: f64
+    /// Box and shape at the accidental's own origin.
+    pub bbox: ms_geom.Rect
+    pub shape: ms_geom.Shape
+    /// Box and advance width of the glyph alone, without brackets.
+    pub glyph: ms_geom.Rect
+    pub advance: f64
+    pub x: f64 = 0.0
+    column: u64 = 0
+    subgroup: u64 = 0
+    order: i32 = 0
+}
+
+/// A part of the chords to stay clear of: notehead, ledger line or stem.
+@derive(Copy)
+pub struct ChordPart {
+    pub rect: ms_geom.Rect
+    pub kind: ms_score.ElementType
+    /// The y position of the element the rect belongs to.
+    pub y: f64
+    pub mag: f64
+    /// The table's padding from an accidental to this kind.
+    pub padding: f64
+}
+
+@derive(Copy)
+pub struct AccStyle {
+    pub spatium: f64
+    pub distance: f64
+    pub follow_notes: bool
+    pub align_octaves: bool
+    pub keep_seconds: bool
+    pub align_offset_octaves: bool
+}
+
+struct AccLayout {
+    style: AccStyle
+    accs: Vec<Acc>
+    parts: Vec<ChordPart>
+    stacked: ms_geom.Shape
+    placed: Vec<u64>
+    /// More than one subchord remained before octaves joined them.
+    split: bool
+}
+
+/// Sets the `x` of every accidental, sorting them from the top line down.
+pub fn place_accidentals(mut accs: Vec<Acc>, move parts: Vec<ChordPart>, style: AccStyle) {
+    if accs.is_empty() { return }
+    sort_accidentals(mut accs)
+    let l = AccLayout {
+        style, accs: std.mem.take(mut accs), parts, stacked: ms_geom.Shape { elements: [] }, placed: [], split: false
+    }
+    if l.accs.len() == 1 {
+        l.stack(0)
+    } else {
+        let chords = l.subchords()
+        for group in mut chords {
+            l.order(mut group)
+            for i in group { l.stack(i) }
+        }
+        l.align(chords)
+    }
+    accs = l.accs
+}
+
+priv fn sort_accidentals(mut accs: Vec<Acc>) {
+    accs.sort_by { a, b =>
+        if a.line != b.line { return if a.line < b.line { .Less } else { .Greater } }
+        if a.note_x > b.note_x { .Less } else if a.note_x < b.note_x { .Greater } else { .Equal }
+    }
+}
+
+@inline
+priv fn is_flat(k: ms_score.AccidentalType) -> bool { k == .Flat || k == .Flat2 }
+
+@inline
+priv fn overlap(a: f64, b: f64, c: f64, d: f64, clearance: f64) -> bool {
+    a != b && c != d && b + clearance > c && a < d + clearance
+}
+
+priv fn index_of(v: Vec<u64>, x: u64) -> Option<u64> {
+    for i in 0..v.len() {
+        if v[i] == x { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_out(mut v: Vec<u64>, x: u64) -> bool {
+    let .Some(i) = index_of(v, x) else { return false }
+    v.try_remove(i)
+    true
+}
+
+priv fn put_at(mut v: Vec<u64>, i: u64, x: u64) {
+    v.insert(i, x) catch { std.NotFound {} => {} }
+}
+
+priv fn append(mut to: Vec<u64>, from: Vec<u64>) { to.append_copy(from) }
+
+/// Takes the first or last of a group that isn't empty.
+priv fn take_end(mut v: Vec<u64>, front: bool) -> u64 {
+    let at = if front { 0 } else { v.len() - 1 }
+    let x = v[at]
+    v.try_remove(at)
+    x
+}
+
+/// Adds group `j` to the end of group `i`.
+priv fn join_into(mut groups: Vec<Vec<u64>>, i: u64, j: u64) {
+    if groups.try_remove(j) is .Some(next) { groups[i].append_copy(next) }
+}
+
+priv fn AccLayout.is_octave(l: AccLayout, i: u64, j: u64) -> bool {
+    i != j && l.accs[i].kind == l.accs[j].kind && (l.accs[i].line - l.accs[j].line) % 7 == 0
+}
+
+priv fn AccLayout.is_second(l: AccLayout, i: u64, j: u64) -> bool {
+    !l.is_octave(i, j) && (l.accs[i].line - l.accs[j].line).abs() == 1
+}
+
+// Grouping
+
+/// Splits at gaps of a seventh or more, then joins groups that are small or share an octave.
+priv fn AccLayout.subchords(mut l: AccLayout) -> Vec<Vec<u64>> {
+    let groups: Vec<Vec<u64>> = [[0]]
+    for i in 1..l.accs.len() {
+        if l.accs[i].line - l.accs[i - 1].line >= 6 {
+            groups.push([i])
+        } else {
+            let last = groups.len() - 1
+            groups[last].push(i)
+        }
+    }
+
+    let offset_note = 0.5 * l.style.spatium
+    let changed = true
+    while changed {
+        changed = false
+        let i: u64 = 0
+        while i + 1 < groups.len() {
+            let small = groups[i].len() + groups[i + 1].len() <= SMALL_GROUP
+            if small && l.accs[groups[i + 1][0]].note_in_chord <= offset_note {
+                join_into(mut groups, i, i + 1)
+                changed = true
+            }
+            i += 1
+        }
+    }
+
+    l.split = groups.len() > 1
+    if l.style.align_octaves {
+        while l.join_octaves(mut groups) {}
+    }
+    groups
+}
+
+priv fn AccLayout.join_octaves(l: AccLayout, mut groups: Vec<Vec<u64>>) -> bool {
+    for i in 0..groups.len() {
+        for j in i + 1..groups.len() {
+            for a in groups[i] {
+                for b in groups[j] {
+                    if l.is_octave(a, b) {
+                        join_into(mut groups, i, j)
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Puts a group in stacking order: the first is closest to the notes.
+priv fn AccLayout.order(mut l: AccLayout, mut group: Vec<u64>) {
+    let ordered: Vec<u64> = []
+    if l.style.follow_notes {
+        for by_note in l.split_by_note(group) {
+            for g in l.split_by_reach(by_note) { l.push_ordered(mut ordered, g) }
+        }
+    } else {
+        for g in l.split_by_reach(group) { l.push_ordered(mut ordered, g) }
+    }
+    group = ordered
+
+    let count = group.len().to_i32()
+    for n in 0..group.len() {
+        let i = group[n]
+        let wanted = n.to_i32() + l.accs[i].order_offset
+        let order = std.num.clamp(wanted, 0, count - 1)
+        l.accs[i].order = order
+        l.accs[i].order_offset += order - wanted
+    }
+    group.sort_by { i, j =>
+        let a = l.accs[i]
+        let b = l.accs[j]
+        if a.order != b.order { return if a.order < b.order { .Less } else { .Greater } }
+        if a.order_offset < b.order_offset { .Less } else if a.order_offset > b.order_offset { .Greater } else { .Equal }
+    }
+}
+
+priv fn AccLayout.push_ordered(l: AccLayout, mut out: Vec<u64>, group: Vec<u64>) {
+    let n = group.len()
+    if n <= SMALL_GROUP {
+        append(mut out, l.standard_order(group))
+    } else if n > LARGE_GROUP || (l.style.align_octaves && l.split) {
+        append(mut out, l.compact_order(group))
+    } else {
+        let standard = l.standard_order(group)
+        let compact = l.compact_order(group)
+        append(mut out, if l.columns(compact) < l.columns(standard) { compact } else { standard })
+    }
+}
+
+/// Buckets `group` by a rounded key, in ascending order of the key.
+priv fn bucket(group: Vec<u64>, keys: Vec<f64>) -> Vec<(f64, Vec<u64>)> {
+    let out: Vec<(f64, Vec<u64>)> = []
+    for n in 0..group.len() {
+        let at: u64 = 0
+        while at < out.len() && out[at].0 < keys[n] { at += 1 }
+        if at == out.len() || out[at].0 != keys[n] {
+            out.insert(at, (keys[n], [])) catch { std.NotFound {} => {} }
+        }
+        out[at].1.push(group[n])
+    }
+    out
+}
+
+/// Accidentals of displaced notes come before those of the notes further left.
+priv fn AccLayout.split_by_note(mut l: AccLayout, group: Vec<u64>) -> Vec<Vec<u64>> {
+    let keys: Vec<f64> = [l.accs[i].note_x.round() for i in group]
+    let buckets = bucket(group, keys)
+    let groups: Vec<Vec<u64>> = []
+    for n in 0..buckets.len() { groups.push(buckets[buckets.len() - 1 - n].1.clone()) }
+    if l.style.keep_seconds {
+        while l.join_seconds(mut groups) {}
+    }
+    for n in 0..groups.len() {
+        for i in groups[n] { l.accs[i].subgroup = n }
+    }
+    groups
+}
+
+/// Moves one accidental next to its second in the group before.
+priv fn AccLayout.join_seconds(l: AccLayout, mut groups: Vec<Vec<u64>>) -> bool {
+    let i: u64 = 0
+    while i + 1 < groups.len() {
+        let moved = false
+        for j in 0..groups[i].len() {
+            let a = groups[i][j]
+            for b in 0..l.accs.len() {
+                if !l.is_second(a, b) || !take_out(mut groups[i + 1], b) { continue }
+                put_at(mut groups[i], if l.accs[b].line < l.accs[a].line { j } else { j + 1 }, b)
+                moved = true
+                break
+            }
+            if moved { break }
+        }
+        if groups[i + 1].is_empty() { groups.try_remove(i + 1) }
+        if moved { return true }
+        i += 1
+    }
+    false
+}
+
+/// Accidentals that can tuck in closer to the notes come first, unless an octave ties them to the others.
+priv fn AccLayout.split_by_reach(mut l: AccLayout, group: Vec<u64>) -> Vec<Vec<u64>> {
+    let keys: Vec<f64> = []
+    for i in group {
+        let a = l.accs[i]
+        let glyph = ms_geom.Shape.from_rect(a.glyph.translated(.{ x: 0.0, y: a.note_y }))
+        keys.push((a.advance - l.chord_distance(i, glyph)).round())
+    }
+    let buckets = bucket(group, keys)
+    let near: Vec<u64> = []
+    let far: Vec<u64> = []
+    let split = false
+    for n in 0..buckets.len() {
+        if n > 0 && buckets[n].0 - buckets[n - 1].0 > 0.5 * l.style.spatium { split = true }
+        if split { append(mut near, buckets[n].1) } else { append(mut far, buckets[n].1) }
+    }
+    for i in near { l.accs[i].subgroup = 0 }
+    for i in far { l.accs[i].subgroup = 1 }
+
+    if near.len() > 1 {
+        let n: u64 = 0
+        while n < near.len() {
+            let tied = false
+            for j in far {
+                if l.is_octave(near[n], j) { tied = true }
+            }
+            if tied {
+                let i = near[n]
+                near.try_remove(n)
+                far.push(i)
+                l.accs[i].subgroup = 1
+            } else {
+                n += 1
+            }
+        }
+    }
+
+    // The accidentals are numbered from the top down.
+    near.sort()
+    far.sort()
+    let out: Vec<Vec<u64>> = []
+    if !near.is_empty() { out.push(near) }
+    if !far.is_empty() { out.push(far) }
+    out
+}
+
+// Stacking order
+
+/// Alternates between the top and the bottom, with octaves and seconds following each other.
+priv fn AccLayout.standard_order(l: AccLayout, group: Vec<u64>) -> Vec<u64> {
+    let left = group.clone()
+    let out: Vec<u64> = []
+    let top = true
+    while !left.is_empty() {
+        let i = take_end(mut left, top)
+        out.push(i)
+        if l.style.keep_seconds { l.take_seconds(i, mut out, mut left) }
+        top = l.take_octaves(i, mut out, mut left, true, true) || !top
+    }
+    out
+}
+
+/// Fills each column with every accidental that fits, to need as few columns as possible.
+priv fn AccLayout.compact_order(l: AccLayout, group: Vec<u64>) -> Vec<u64> {
+    let left = group.clone()
+    let out: Vec<u64> = []
+    let bottom = group[group.len() - 1]
+    let top = true
+    while !left.is_empty() {
+        let last = take_end(mut left, top)
+        out.push(last)
+        let fits = false
+        let hit_bottom = false
+        if l.take_octaves(last, mut out, mut left, !top, top) {
+            fits = true
+            last = out[out.len() - 1]
+            hit_bottom = last == bottom
+        }
+
+        let keep: Vec<u64> = []
+        for n in 0..left.len() {
+            let j = left[if top { n } else { left.len() - 1 - n }]
+            let ahead = if top { l.accs[j].line >= l.accs[last].line } else { l.accs[j].line <= l.accs[last].line }
+            if ahead && l.share_column(last, j) && !l.has_octave(j) {
+                fits = true
+                out.push(j)
+                last = j
+                if j == bottom { hit_bottom = true }
+            } else {
+                keep.push(j)
+            }
+        }
+        if !top { keep.reverse() }
+        left = keep
+
+        if l.style.keep_seconds {
+            for n in 0..out.len() { l.take_seconds(out[n], mut out, mut left) }
+        }
+        top = hit_bottom || (fits && group.len() <= LARGE_GROUP) || !top
+    }
+    out
+}
+
+priv fn AccLayout.has_octave(l: AccLayout, i: u64) -> bool {
+    for j in 0..l.accs.len() {
+        if l.is_octave(i, j) { return true }
+    }
+    false
+}
+
+priv fn AccLayout.take_seconds(l: AccLayout, i: u64, mut out: Vec<u64>, mut left: Vec<u64>) {
+    for j in 0..l.accs.len() {
+        if !l.is_second(i, j) || !take_out(mut left, j) { continue }
+        if l.style.follow_notes && l.accs[j].note_in_chord > l.accs[i].note_in_chord {
+            put_at(mut out, index_of(out, i) ?? out.len(), j)
+        } else {
+            out.push(j)
+        }
+    }
+}
+
+priv fn AccLayout.take_octaves(l: AccLayout, i: u64, mut out: Vec<u64>, mut left: Vec<u64>, above: bool, below: bool) -> bool {
+    let found = false
+    for j in 0..l.accs.len() {
+        if !l.is_octave(i, j) { continue }
+        let wanted = (above && l.accs[j].line < l.accs[i].line) || (below && l.accs[j].line > l.accs[i].line)
+        if !wanted || !take_out(mut left, j) { continue }
+        found = true
+        out.push(j)
+        if l.style.keep_seconds { l.take_seconds(j, mut out, mut left) }
+    }
+    found
+}
+
+/// How many columns an order needs, less one.
+priv fn AccLayout.columns(l: AccLayout, order: Vec<u64>) -> u64 {
+    let column: Vec<u64> = [0]
+    let most: u64 = 0
+    for i in 1..order.len() {
+        column.push(most)
+        for n in 0..i {
+            let j = i - 1 - n
+            if column[j] >= most && !l.share_column(order[i], order[j]) {
+                most += 1
+                column[i] = most
+            }
+        }
+    }
+    most
+}
+
+priv fn AccLayout.naturals_a_sixth_apart(l: AccLayout, i: u64, j: u64) -> bool {
+    l.accs[i].kind == .Natural && l.accs[j].kind == .Natural && (l.accs[i].line - l.accs[j].line).abs() == 5
+}
+
+priv fn AccLayout.share_column(l: AccLayout, i: u64, j: u64) -> bool {
+    if l.naturals_a_sixth_apart(i, j) { return true }
+    let a = l.accs[i]
+    let b = l.accs[j]
+    !overlap(a.bbox.top() + a.note_y, a.bbox.bottom() + a.note_y
+        , b.bbox.top() + b.note_y, b.bbox.bottom() + b.note_y, l.vertical_padding(i, j))
+}
+
+// Distances
+
+priv fn AccLayout.vertical_padding(l: AccLayout, i: u64, j: u64) -> f64 {
+    let sharps = l.accs[i].kind == .Sharp && l.accs[j].kind == .Sharp
+    let clearance = (if sharps { 0.05 } else { 0.15 }) * l.style.spatium
+    clearance * (0.5 * (l.accs[i].mag + l.accs[j].mag))
+}
+
+/// Naturals get more room beside a vertical line: a stem, or a flat or natural nearby.
+priv fn AccLayout.beside_vertical(l: AccLayout, i: u64, j: u64) -> f64 {
+    let a = l.accs[i]
+    let b = l.accs[j]
+    let vertical = a.kind == .Natural && a.bracket == .None && (b.kind == .Natural || is_flat(b.kind))
+    let d = b.line - a.line
+    if vertical && d >= -2 && d <= 5 { 0.1 * l.style.spatium } else { 0.0 }
+}
+
+priv fn AccLayout.chord_padding(l: AccLayout, i: u64, p: ChordPart) -> f64 {
+    let a = l.accs[i]
+    if is_flat(a.kind) && p.y > a.note_y {
+        if p.kind == .LedgerLine { return 0.0 }
+        if p.kind == .Note { return 0.15 * l.style.spatium }
+    }
+    if a.kind == .Sharp && p.kind == .LedgerLine && p.y > a.note_y + 1.1 * l.style.spatium { return 0.0 }
+    let pad = p.padding * 0.5 * (a.mag + p.mag)
+    if p.kind == .Stem && a.kind == .Natural && a.bracket == .None { pad + 0.1 * l.style.spatium } else { pad }
+}
+
+/// How far `shape`, standing at the segment's origin, must move left to clear the chords.
+priv fn AccLayout.chord_distance(l: AccLayout, i: u64, shape: ms_geom.Shape) -> f64 {
+    let kind = l.accs[i].kind
+    let on_ledger = kind == .Natural || kind == .Sharp
+    let top = shape.top()
+    let bottom = shape.bottom()
+    let right = shape.right()
+    let dist = -std.f64.MAX
+    for p in l.parts {
+        let pad = l.chord_padding(i, p)
+        for e in shape.elements {
+            if overlap(e.rect.top(), e.rect.bottom(), p.rect.top(), p.rect.bottom(), 0.1 * l.style.spatium) {
+                dist = dist.max(e.rect.right() - p.rect.left() + pad)
+            }
+        }
+        let crossed = on_ledger && p.kind == .LedgerLine && p.y > top && p.y < bottom
+        dist = dist.max(if crossed { right - p.rect.left() + 0.1 * l.style.spatium } else { 0.0 })
+    }
+    dist
+}
+
+/// A flat may tuck into a flat or natural a fourth above it.
+priv fn AccLayout.kerns_fourth(l: AccLayout, i: u64, j: u64) -> bool {
+    let a = l.accs[i]
+    let b = l.accs[j]
+    if (a.bracket == .Bracket || b.bracket == .Bracket) && a.mag == 1.0 && b.mag == 1.0 { return false }
+    is_flat(a.kind) && (is_flat(b.kind) || b.kind == .Natural) && a.line - b.line == 3
+}
+
+/// How far `shape` must move left to clear the accidentals in `group`, whose elements carry their index.
+priv fn AccLayout.group_distance(mut l: AccLayout, i: u64, mut shape: ms_geom.Shape, group: ms_geom.Shape) -> f64 {
+    let dist = 0.0
+    let column = l.accs[i].column
+    for pass in 0..MAX_COLLISION_PASSES {
+        let step = 0.0
+        let hit = false
+        for g in group.elements {
+            let j = g.item.to_u64()
+            if l.kerns_fourth(i, j) {
+                let kern = if l.accs[j].kind == .Natural { 0.05 } else { 0.15 }
+                let d = shape.right() - g.rect.left() - kern * l.style.spatium
+                if !ms_geom.real_null(d) && d > step {
+                    hit = true
+                    step = d
+                }
+                column = std.num.max(column, l.accs[j].column + 1)
+                continue
+            }
+            let v = l.vertical_padding(i, j)
+            let h = l.style.distance * (0.5 * (l.accs[i].mag + l.accs[j].mag))
+            // Slightly less than the padding, so that rounding can't bring back a collision just resolved.
+            let slack = 0.999 * h
+            if !shape.intersects_rect(g.rect.adjusted(-slack, -v, slack, v)) { continue }
+            hit = true
+            if !l.naturals_a_sixth_apart(i, j) { column = std.num.max(column, l.accs[j].column + 1) }
+            for e in shape.elements {
+                if overlap(e.rect.top(), e.rect.bottom(), g.rect.top(), g.rect.bottom(), v) {
+                    step = step.max(e.rect.right() - g.rect.left() + h + l.beside_vertical(i, j))
+                }
+            }
+        }
+        shape.translate(.{ x: -step, y: 0.0 })
+        dist += step
+        if !hit { break }
+    }
+    l.accs[i].column = column
+    dist
+}
+
+priv fn tag_shape(mut shape: ms_geom.Shape, i: u64) {
+    for e in mut shape.elements { e.item = i.to_u32() }
+}
+
+priv fn AccLayout.stack(mut l: AccLayout, i: u64) {
+    let shape = l.accs[i].shape.translated(.{ x: 0.0, y: l.accs[i].note_y })
+    let x = l.chord_distance(i, shape)
+    shape.translate(.{ x: -x, y: 0.0 })
+    x += l.group_distance(i, mut shape, l.stacked.clone())
+    l.accs[i].x = -x
+
+    if l.accs[i].column == 0 {
+        let right = l.accs[i].bbox.right() - x
+        let column: u64 = 0
+        for j in l.placed {
+            if right < l.accs[j].bbox.left() + l.accs[j].x { column = std.num.max(column, l.accs[j].column + 1) }
+        }
+        l.accs[i].column = column
+    }
+    tag_shape(mut shape, i)
+    l.stacked.add_translated(shape, .{ x: 0.0, y: 0.0 })
+    l.placed.push(i)
+}
+
+// Vertical alignment
+
+/// Lines up equal accidentals of one column, then moves whatever they now touch.
+priv fn AccLayout.align(mut l: AccLayout, chords: Vec<Vec<u64>>) {
+    let grouped: Vec<bool> = [false for i in 0..l.accs.len()]
+    let sets: Vec<Vec<u64>> = []
+    if l.style.align_offset_octaves {
+        for chord in chords {
+            for n in 0..chord.len() {
+                let i = chord[n]
+                if grouped[i] { continue }
+                let set: Vec<u64> = [i]
+                for m in n + 1..chord.len() {
+                    let j = chord[m]
+                    if !l.is_octave(i, j) || grouped[j] || (l.accs[i].x - l.accs[j].x).abs() >= 2.0 * l.style.spatium { continue }
+                    set.push(j)
+                    grouped[i] = true
+                    grouped[j] = true
+                }
+                if set.len() == 1 { continue }
+                let column: u64 = 0
+                for j in set { column = std.num.max(column, l.accs[j].column) }
+                for j in set { l.accs[j].column = column }
+                sets.push(set)
+            }
+        }
+    }
+    for i in 0..l.accs.len() {
+        if grouped[i] { continue }
+        let set: Vec<u64> = [i]
+        for j in i + 1..l.accs.len() {
+            let a = l.accs[i]
+            let b = l.accs[j]
+            if b.kind != a.kind || grouped[j] || !ms_geom.real_eq(a.mag, b.mag) { continue }
+            if a.column != b.column || a.subgroup != b.subgroup || (a.x - b.x).abs() >= 0.75 * l.style.spatium { continue }
+            set.push(j)
+            grouped[i] = true
+            grouped[j] = true
+        }
+        if set.len() > 1 { sets.push(set) }
+    }
+    if sets.is_empty() { return }
+    sets.sort_by { a, b =>
+        let p = l.accs[a[0]].column
+        let q = l.accs[b[0]].column
+        if p < q { .Less } else if p > q { .Greater } else { .Equal }
+    }
+
+    let columns: Vec<Vec<u64>> = []
+    for chord in chords {
+        for i in chord {
+            while columns.len() <= l.accs[i].column { columns.push([]) }
+            columns[l.accs[i].column].push(i)
+        }
+    }
+    for set in sets {
+        let edge = std.f64.MAX
+        for i in set { edge = edge.min(l.accs[i].bbox.right() + l.accs[i].x) }
+        for i in set { l.accs[i].x = edge - l.accs[i].bbox.right() }
+
+        let group = ms_geom.Shape { elements: [] }
+        for c in l.accs[set[0]].column..columns.len() {
+            for i in columns[c] {
+                let shape = l.accs[i].shape.translated(.{ x: l.accs[i].x, y: l.accs[i].note_y })
+                if index_of(set, i).is_none() { l.accs[i].x -= l.group_distance(i, mut shape, group) }
+                tag_shape(mut shape, i)
+                group.add_translated(shape, .{ x: 0.0, y: 0.0 })
+            }
+        }
+    }
+}
+
+priv fn test_acc(item: u32, kind: ms_score.AccidentalType, line: i32) -> Acc {
+    let bbox = ms_geom.Rect.new(0.0, -14.0, 10.0, 28.0)
+    Acc {
+        item, kind, bracket: .None, line, mag: 1.0, note_in_chord: 0.0, note_x: 0.0, note_y: line.to_f64() * 5.0
+        bbox, shape: ms_geom.Shape.from_rect(bbox), glyph: bbox, advance: 10.0
+    }
+}
+
+priv fn test_place(lines: [i32], kind: ms_score.AccidentalType) -> Vec<Acc> {
+    let accs: Vec<Acc> = []
+    let parts: Vec<ChordPart> = []
+    for i in 0..lines.len() {
+        accs.push(test_acc(i.to_u32(), kind, lines[i]))
+        let y = lines[i].to_f64() * 5.0
+        parts.push(.{ rect: ms_geom.Rect.new(0.0, y - 5.0, 12.0, 10.0), kind: .Note, y, mag: 1.0, padding: 2.0 })
+    }
+    let style = AccStyle {
+        spatium: 10.0, distance: 2.0, follow_notes: false, align_octaves: true, keep_seconds: false, align_offset_octaves: false
+    }
+    place_accidentals(mut accs, parts, style)
+    accs
+}
+
+test "one accidental stands a padding away from its note" {
+    let accs = test_place([4], .Sharp)
+    assert ms_geom.real_eq(accs[0].x, -12.0)
+}
+
+test "a third needs two columns and an octave one" {
+    let third = test_place([2, 0], .Sharp)
+    assert third[0].item == 1
+    assert ms_geom.real_eq(third[0].x, -12.0)
+    assert ms_geom.real_eq(third[1].x, -24.0)
+    let octave = test_place([7, 0], .Sharp)
+    assert ms_geom.real_eq(octave[0].x, -12.0)
+    assert ms_geom.real_eq(octave[1].x, -12.0)
+}
+
+test "the top and bottom of a chord come before its middle" {
+    let accs = test_place([0, 2, 6], .Sharp)
+    assert ms_geom.real_eq(accs[0].x, -12.0)
+    assert ms_geom.real_eq(accs[2].x, -12.0)
+    assert ms_geom.real_eq(accs[1].x, -24.0)
+}
