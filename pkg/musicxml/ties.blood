@@ -1,0 +1,113 @@
+namespace ms_musicxml
+
+// Resolve within one part. MusicXML has no tie number: the primary key is
+// sounding pitch and track, not adjacency (arpeggiated ties can skip notes).
+@derive(Copy)
+priv struct TiePoint {
+    id: ms_score.ItemId
+    track: u16
+    pitch: i32
+    measure: u64
+    tick: ms_score.Fraction
+    length: ms_score.Fraction
+    bar_length: ms_score.Fraction
+}
+
+priv struct TieState {
+    open: Map<u64, TiePoint> = Map.new()
+    starts: Vec<TiePoint> = []
+    stops: Vec<TiePoint> = []
+    matched: Vec<ms_score.Spanner> = []
+}
+
+priv fn tie_flags(d: Document, note: u64) -> (bool, bool) {
+    let start = false
+    let stop = false
+    // Written notation wins; fall back to the playback tags only when
+    // there was no tied notation. A middle note closes before reopening.
+    for parent in [d.child(note, "notations"), note] {
+        let children = d.children(parent)
+        while children.next(d) is .Some(i) {
+            if !d.named(i, if parent == note { "tie" } else { "tied" }) { continue }
+            let kind = d.attr(i, "type")
+            if kind == "start" { start = true }
+            if kind == "stop" { stop = true }
+        }
+        if start || stop { break }
+    }
+    (start, stop)
+}
+
+priv fn join_tie(mut state: TieState, a: TiePoint, b: TiePoint) {
+    state.matched.push(ms_score.Spanner { tick: a.tick, ticks: b.tick.sub(a.tick).reduced(), track2: b.track,
+        anchor: .Note, start: a.id, end: b.id })
+}
+
+priv fn record_tie(mut state: TieState, d: Document, node: u64, point: TiePoint) {
+    let (start, stop) = tie_flags(d, node)
+    if !start && !stop { return }
+    let key = point.track.to_u64() * 128 + point.pitch.to_u64()
+    if stop {
+        if state.open.remove(key) is .Some(a) {
+            if a.measure == point.measure || point.tick.sub(a.tick) <= a.bar_length {
+                join_tie(mut state, a, point)
+            } else {
+                state.starts.push(a)
+                state.stops.push(point)
+            }
+        } else { state.stops.push(point) }
+    }
+    if start {
+        if state.open.remove(key) is .Some(previous) { state.starts.push(previous) }
+        state.open.insert(key, point)
+    }
+}
+
+// Only try cross-voice matches after all same-track pairs have had a chance.
+priv fn finish_ties(mut state: TieState) {
+    for key in state.open.keys_view() {
+        if state.open.lookup(key) is .Some(point) { state.starts.push(point) }
+    }
+    for i in 0..state.starts.len() {
+        let a = state.starts[i]
+        for j in 0..state.stops.len() {
+            let b = state.stops[j]
+            if !b.id.ok() || a.pitch != b.pitch || a.tick >= b.tick { continue }
+            if a.measure == b.measure || b.tick.sub(a.tick) == a.length {
+                join_tie(mut state, a, b)
+                state.stops[j].id = ms_score.NO_ITEM
+                break
+            }
+        }
+    }
+}
+
+test "cross-voice tie stops may precede their starts in document order" {
+    let a = TiePoint { id: ms_score.ItemId { raw: 1 }, track: 1, pitch: 60, measure: 0,
+        tick: ms_score.FRACTION_ZERO, length: ms_score.Fraction.new(1, 4), bar_length: ms_score.Fraction.new(1, 1) }
+    let b = TiePoint { id: ms_score.ItemId { raw: 2 }, track: 0, tick: a.length, ..a }
+    let state = TieState {}
+    record_tie(mut state, parse_document("<note><tie type='stop'/></note>")?, 1, b)
+    record_tie(mut state, parse_document("<note><tie type='start'/></note>")?, 1, a)
+    finish_ties(mut state)
+    assert state.matched.len() == 1 && state.matched[0].end == b.id
+}
+
+test "importTie5: arpeggio ties over intervening notes, limited to one bar" {
+    let d = parse_document("<note><tie type='start'/><notations><tied type='start'/></notations></note>")?
+    let e = parse_document("<note><tie type='stop'/></note>")?
+    let state = TieState {}
+    for i in 0..4 {
+        let point = TiePoint { id: ms_score.ItemId { raw: i.to_u32() + 1 }, track: 0, pitch: 60 + i.to_i32(), measure: 0,
+            tick: ms_score.Fraction.new(i.to_i32(), 4), length: ms_score.Fraction.new(1, 4), bar_length: ms_score.Fraction.new(1, 1) }
+        record_tie(mut state, d, 1, point)
+    }
+    for i in 0..4 {
+        let point = TiePoint { id: ms_score.ItemId { raw: i.to_u32() + 5 }, track: 0, pitch: 60 + i.to_i32(), measure: 1,
+            tick: ms_score.Fraction.new(4 + i.to_i32(), 4), length: ms_score.Fraction.new(1, 4), bar_length: ms_score.Fraction.new(1, 1) }
+        record_tie(mut state, e, 1, point)
+    }
+    finish_ties(mut state)
+    assert state.matched.len() == 4
+    for s in state.matched { assert s.end.raw == s.start.raw + 4 && s.ticks == ms_score.Fraction.new(1, 1) }
+}
