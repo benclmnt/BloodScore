@@ -10,7 +10,15 @@ priv struct Written {
 }
 
 @derive(Copy)
-priv struct TupletSpan { start: i64, length: i64, number: u64, normal: i32 }
+priv struct TupletSpan {
+    start: i64
+    length: i64
+    number: u64
+    normal: i32
+    voice: Option<u64> = .None
+    // A two-attack triplet has a doubled first or second slot.
+    skip: u64 = 0
+}
 
 // Use absolute rounded boundaries only for ordering events. In particular,
 // seven rounded steps need not add to a beat; the DOM uses exact fractions.
@@ -27,14 +35,20 @@ priv struct Notation {
 
 priv const GRID: Quantization = Quantization { basic: 120, minimum: 15 }
 
-// Complete isolated divisions only. The last chord may sustain beyond the
+// Isolated divisions. The last pitched chord may sustain beyond the
 // division, but no other voice can overlap it. MidiTuplet::tupletLimits
 // uses seven in the time of eight, not the usual four.
-priv fn complete_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i64, compound: bool, previous_end: i64) -> Option<TupletSpan> {
+priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i64, compound: bool, previous_end: i64, drums: bool) -> Option<TupletSpan> {
     let start = origin + quantize(groups[0].on - origin, length)
     if previous_end > start || (groups[0].on - start).abs() > length / 12 { return .None }
     let number: u64 = 0
     while number < groups.len() && number <= 9 && groups[number].on < start + length - GRID.minimum { number += 1 }
+    let count = number
+    let skip: u64 = 0
+    if count == 2 && drums && !compound {
+        number = 3
+        skip = if groups[1].on - start < length / 2 { 2 } else { 1 }
+    }
     let normal: i32 = match number {
         3 if !compound => 2
         4 if compound => 3
@@ -43,25 +57,26 @@ priv fn complete_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i
         _ => return .None
     }
     if length < GRID.minimum * number.to_i64() || length % normal.to_i64() != 0 { return .None }
-    let span = TupletSpan { start, length, number, normal }
+    let span = TupletSpan { start, length, number, normal, skip }
     let step = length / number.to_i64()
-    for i in 0..number {
+    for i in 0..count {
         let g = groups[i]
-        if (g.on - span.boundary(i)).abs() > step / 4 { return .None }
-        if g.longest > step + step / 4 && (i + 1 != number || g.shortest != g.longest) { return .None }
+        let slot = if skip == 1 && i == 1 { 2 } else { i }
+        if (g.on - span.boundary(slot)).abs() > step / 4 { return .None }
+        if !drums && g.longest > step + step / 4 && (i + 1 != number || g.shortest != g.longest) { return .None }
     }
-    for fit in tuplet_candidates(groups[0..number], notes, start, length, compound, GRID) {
-        if fit.number == number.to_i64() && fit.chords.len() == number { return .Some(span) }
+    for fit in tuplet_candidates(groups[0..count], notes, start, length, compound, GRID) {
+        if fit.number == number.to_i64() && fit.chords.len() == count { return .Some(span) }
     }
     .None
 }
 
-priv fn isolated_tuplet(groups: [Group], notes: [Attack], sig: ms_score.SigEvent, previous_end: i64) -> Option<TupletSpan> {
-    if groups.len() < 3 { return .None }
+priv fn isolated_tuplet(groups: [Group], notes: [Attack], sig: ms_score.SigEvent, previous_end: i64, drums: bool) -> Option<TupletSpan> {
+    if groups.len() < 2 || (!drums && groups.len() == 2) { return .None }
     let meter = ms_score.Meter.new(sig.nominal)
     let length = meter.beat().to_i64()
     while length >= 3 * GRID.minimum {
-        if complete_tuplet(groups, notes, sig.tick.to_i64(), length, meter.compound, previous_end) is .Some(t) { return .Some(t) }
+        if division_tuplet(groups, notes, sig.tick.to_i64(), length, meter.compound, previous_end, drums) is .Some(t) { return .Some(t) }
         if meter.compound || length % 2 != 0 { break }
         length /= 2
     }
@@ -76,25 +91,35 @@ priv fn grouped_notes(mut notes: Vec<Attack>) -> Vec<Group> fails { Error } {
 }
 
 priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap) -> Notation {
+    let result = quantized(notes, groups, sigs, .None)
+    separate(mut result.notes)
+    result
+}
+
+priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_voice: Option<u64>) -> Notation {
+    let drums = drum_voice.is_some()
     let result = Notation { notes: Vec.with_capacity(groups.len()) }
     let i: u64 = 0
     while i < groups.len() {
         let g = groups[i]
         let sig = sigs.sig(g.on.to_i32())
-        if isolated_tuplet(groups[i..groups.len()], notes, sig, result.end) is .Some(t)
+        if isolated_tuplet(groups[i..groups.len()], notes, sig, result.end, drums) is .Some(t)
             && sigs.sig((t.start + t.length - 1).to_i32()).tick == sig.tick {
+            t.voice = drum_voice
             result.tuplets.push(t)
             result.end = t.start + t.length
             for slot in 0..t.number {
-                let group = groups[i + slot]
+                if slot > 0 && slot == t.skip { continue }
+                let group = groups[i]
+                i += 1
                 let on = t.boundary(slot)
+                let stop = t.boundary(if slot + 1 == t.skip { slot + 2 } else { slot + 1 })
                 for j in group.first..group.end {
                     let n = notes[j]
                     n.on = on
-                    let stop = t.boundary(slot + 1)
                     // Quantize::quantizeOffTimeForNonTuplet: keep a release
                     // outside the tuplet on the regular grid, tied across it.
-                    if slot + 1 == t.number && n.off > stop {
+                    if !drums && slot + 1 == t.number && n.off > stop {
                         let origin = sig.tick.to_i64()
                         n.off = std.num.max(stop, origin + quantize_release(on - origin, n.off - origin, GRID.basic, GRID.minimum))
                         result.end = std.num.max(result.end, n.off)
@@ -102,12 +127,15 @@ priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap) -> Not
                     result.notes.push(Written { attack: n })
                 }
             }
-            i += t.number
             continue
         }
         let grid = g.grid(notes, GRID.basic, GRID.minimum)
         let origin = sig.tick.to_i64()
         let on = origin + quantize(g.on - origin, grid)
+        if !result.tuplets.is_empty() {
+            let t = result.tuplets[result.tuplets.len() - 1]
+            on = std.num.max(on, t.start + t.length)
+        }
         for j in g.first..g.end {
             let n = notes[j]
             n.on = on
@@ -117,7 +145,6 @@ priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap) -> Not
         }
         i += 1
     }
-    separate(mut result.notes)
     result
 }
 

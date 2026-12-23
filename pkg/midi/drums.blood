@@ -1,0 +1,123 @@
+namespace ms_midi
+
+priv fn drum_staff(mut s: ms_score.Score, move part: ms_score.Part) fails { Error } {
+    let staff = s.staves.len()
+    if (staff + 1) * ms_score.VOICES >= ms_score.NO_TRACK.to_u64() { fail .TooLarge }
+    s.add_part(move part, 1)
+    s.staves[staff].types[0].value = ms_score.StaffType.preset(.Perc5line)
+    s.staves[staff].default_clef = ms_score.ClefPair { concert: .Perc, transposing: .Perc }
+}
+
+// MidiDrum::splitDrumTracks orders the parts from highest pitch to
+// lowest. One normal bracket spans the parts of each split source track.
+priv fn add_drums(mut s: ms_score.Score, move part: ms_score.Part, notes: [Attack], groups: [Group], split: bool,
+                  mut plans: Vec<Notation>) fails { Error } {
+    let kit = ms_score.Drumset.gm()
+    if !split {
+        plans.push(drum_notation(notes, groups, s.sigs, kit))
+        drum_staff(mut s, move part)?
+        return
+    }
+    let first = plans.len()
+    let pitches: Vec<Vec<Attack>> = Vec.filled(128, [])
+    for g in groups {
+        for j in g.first..g.end {
+            let hit = notes[j]
+            hit.on = g.on
+            pitches[hit.pitch.to_u64()].push(hit)
+        }
+    }
+    for i in 0..128 {
+        let pitch = 127 - i
+        if pitches[pitch].is_empty() { continue }
+        let chords = grouped_notes(mut pitches[pitch])?
+        plans.push(drum_notation(pitches[pitch], chords, s.sigs, kit))
+        let drum = part.clone()
+        drum.name = kit.drums[pitch].name.clone()
+        drum_staff(mut s, move drum)?
+    }
+    if plans.len() > first + 1 { s.add_bracket(first, 0, .Normal, plans.len() - first) }
+}
+
+// MidiDrum::splitDrumVoices uses the GM mapping, not pitch order or
+// duration. Separate before quantization: each voice has its own tuplets.
+priv fn drum_notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, kit: ms_score.Drumset) -> Notation {
+    let result = Notation {}
+    let hits: Vec<Attack> = []
+    let chords: Vec<Group> = []
+    for voice in 0..2 {
+        hits.clear()
+        chords.clear()
+        for g in groups {
+            let chord = Group { on: g.on, first: hits.len(), end: hits.len(), shortest: std.i64.MAX, longest: 0 }
+            for j in g.first..g.end {
+                let hit = notes[j]
+                let lower = kit.has(hit.pitch.to_i32()) && kit.drums[hit.pitch.to_u64()].voice == 1
+                if lower != (voice == 1) { continue }
+                hit.on = g.on
+                hits.push(hit)
+                chord.shortest = std.num.min(chord.shortest, hit.off - g.on)
+                chord.longest = std.num.max(chord.longest, hit.off - g.on)
+            }
+            chord.end = hits.len()
+            if chord.end > chord.first { chords.push(chord) }
+        }
+        let plan = quantized(hits, chords, sigs, .Some(voice))
+        // Neighbouring groups can use different grids, rounding a later
+        // onset back onto (or before) the previous one.
+        plan.notes.sort_by { a, b => a.attack.on.cmp(b.attack.on) }
+        simplify_drums(mut plan, sigs)
+        for n in move plan.notes {
+            n.voice = voice
+            result.end = std.num.max(result.end, n.attack.off)
+            result.notes.push(n)
+        }
+        for t in plan.tuplets { result.tuplets.push(t) }
+    }
+    result
+}
+
+// MidiDuration::durationCount in half units (one dot costs half a symbol).
+priv fn rhythm_cost(on: i64, off: i64, rest: bool, sig: ms_score.Fraction) -> i64 {
+    if on == off { return 0 }
+    let start = ms_score.Fraction.from_ticks((on % sig.ticks().to_i64()).to_i32())
+    let length = ms_score.Fraction.from_ticks((off - on).to_i32())
+    let cost: i64 = 0
+    for d in ms_score.rhythmic_durations(length, rest, start, sig, 1) { cost += 2 + d.dots.to_i64() }
+    cost
+}
+
+// Simplify::shortenDrumNote / minimizeNumberOfRests: a hit can fill
+// the rest of its beat but not overlap the next hit or enter a tuplet.
+priv fn simplify_drums(mut plan: Notation, sigs: ms_score.SigMap) {
+    let i: u64 = 0
+    let tuplet: u64 = 0
+    while i < plan.notes.len() {
+        let on = plan.notes[i].attack.on
+        let j = i + 1
+        while j < plan.notes.len() && plan.notes[j].attack.on == on { j += 1 }
+        while tuplet < plan.tuplets.len() && plan.tuplets[tuplet].start + plan.tuplets[tuplet].length <= on { tuplet += 1 }
+        if tuplet < plan.tuplets.len() && on >= plan.tuplets[tuplet].start { i = j; continue }
+        let meter = sigs.sig(on.to_i32())
+        let origin = meter.tick.to_i64()
+        let beat = ms_score.Meter.new(meter.nominal).beat().to_i64()
+        let stop = on + beat - (on - origin) % beat
+        if j < plan.notes.len() { stop = std.num.min(stop, plan.notes[j].attack.on) }
+        let step = ms_score.DIVISION.to_i64() / 8
+        let off = std.num.min(stop, on + step)
+        let length = ms_score.Fraction.from_ticks((stop - on).to_i32())
+        if ms_score.Duration.exact(length) is .Some(d) && d.dots <= 1 { off = stop }
+        else {
+            let best = std.i64.MAX
+            let candidate = off
+            while candidate <= stop {
+                let cost = rhythm_cost(on - origin, candidate - origin, false, meter.nominal)
+                    + rhythm_cost(candidate - origin, stop - origin, true, meter.nominal)
+                if cost < best { best = cost; off = candidate }
+                candidate += step
+            }
+        }
+        for k in i..j { plan.notes[k].attack.off = off }
+        i = j
+    }
+}
