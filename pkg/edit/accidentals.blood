@@ -1,0 +1,145 @@
+namespace ms_edit
+
+// Accidentals follow from pitches, keys and what stands before them in the measure. An action marks the
+// measures it touches, and its end puts their accidentals right (Chord::cmdUpdateNotes, Note::updateAccidental).
+
+/// The accidentals of the measure an item is in need another look.
+fn Editor.mark(mut e: Editor, id: ms_score.ItemId) {
+    let i = id
+    while i.ok() && !(e.s().kind(i) is .Measure | .Segment) { i = e.s().parent(i) }
+    if !i.ok() { return }
+    e.mark_bar(if e.s().kind(i) is .Segment { e.s().segment(i).measure } else { i })
+}
+
+fn Editor.mark_bar(mut e: Editor, m: ms_score.ItemId) {
+    if e.marked.is_empty() || e.marked[e.marked.len() - 1] != m { e.marked.push(m) }
+}
+
+/// Marks every measure a key signature holds for.
+fn Editor.mark_key(mut e: Editor, id: ms_score.ItemId) {
+    let seg = e.s().parent(id)
+    if !seg.ok() || !(e.s().kind(seg) is .Segment) { return }
+    let staff = e.s().staff_of(id)
+    let m = e.s().segment(seg).measure
+    while m.ok() {
+        e.mark_bar(m)
+        m = e.s().next_measure(m)
+        if m.ok() && start_item(e.s(), m, ms_score.SEG_KEY_SIG, staff).ok() { break }
+    }
+}
+
+/// Puts the accidentals of the marked measures right.
+fn Editor.refresh_accidentals(mut e: Editor) {
+    if e.marked.is_empty() { return }
+    let list = std.mem.take(mut e.marked)
+    let done: Vec<bool> = [false for _ in 0..e.s().bars.len()]
+    for m in list {
+        let at = e.s().at(m)
+        if done[at] || (e.s().item(m).flags & ms_score.REMOVED) != 0 { continue }
+        done[at] = true
+        e.refresh_measure(m)
+    }
+    e.marked.clear()
+}
+
+fn Editor.refresh_measure(mut e: Editor, m: ms_score.ItemId) {
+    let types = ms_score.SegType { bits: ms_score.SEG_CHORD_REST.bits | ms_score.SEG_KEY_SIG.bits }
+    let tick = e.s().measure(m).tick
+    for p in 0..e.s().parts.len() {
+        let first = e.s().parts[p].staff
+        let staves = e.s().parts[p].staves
+        let drums = e.s().instrument(first, tick).use_drumset
+        let states: Vec<ms_score.AccidentalState> = []
+        // Staves without chords need no state.
+        let any = false
+        let seg = e.s().first_segment(m, types)
+        while seg.ok() {
+            let ty = e.s().segment(seg).ty
+            for t in first * ms_score.VOICES..(first + staves) * ms_score.VOICES {
+                let c = e.s().el(seg, t)
+                if !c.ok() { continue }
+                if ty == ms_score.SEG_KEY_SIG {
+                    let staff = t / ms_score.VOICES
+                    if any { states[staff - first] = ms_score.AccidentalState.at_key(e.s(), staff, e.s().tick(seg)) }
+                    continue
+                }
+                if !(e.s().kind(c) is .Chord) || drums { continue }
+                if !any {
+                    let now = e.s().tick(seg)
+                    for i in first..first + staves { states.push(ms_score.AccidentalState.at_key(e.s(), i, now)) }
+                    any = true
+                }
+                e.refresh_chord(c, first, mut states)
+            }
+            seg = e.s().next_segment(seg, types)
+        }
+    }
+}
+
+/// A chord on the time line, between its grace notes before and after.
+fn Editor.refresh_chord(mut e: Editor, chord: ms_score.ItemId, first: u64, mut states: Vec<ms_score.AccidentalState>) {
+    for after in [false, true] {
+        if after { e.refresh_notes(chord, first, mut states) }
+        let g = e.s().after_notes(chord)
+        while g.ok() && e.s().kind(g) is .Chord {
+            let next = e.s().next(g)
+            if e.s().chord_rest(g).grace.is_after() == after { e.refresh_notes(g, first, mut states) }
+            g = next
+        }
+    }
+}
+
+fn Editor.refresh_notes(mut e: Editor, chord: ms_score.ItemId, first: u64, mut states: Vec<ms_score.AccidentalState>) {
+    let staff = drawn_staff(e.s(), chord)
+    if staff < first || staff >= first + states.len() || e.s().staff_type(staff, e.s().tick(chord)).is_tab() { return }
+    let count = e.s().chord_rest(chord).notes
+    let shift = if e.s().concert_pitch { 0 } else { e.s().instrument(e.s().staff_of(chord), e.s().tick(chord)).transpose.chromatic }
+    let n = e.s().first_child(chord)
+    for _ in 0..count {
+        let next = e.s().next(n)
+        let tpc = shown_tpc(e.s(), n)
+        let step = ms_score.staff_step(e.s().note(n).pitch - shift, tpc)
+        let unison = count > 1 && altered_unison(e.s(), chord, n, step, tpc, shift)
+        // One left over on a tied note of the same pitch goes, so that it counts as tied.
+        let back = e.s().note(n).tie_back
+        let old = e.s().note(n).accidental
+        if old.ok() && back.ok() && e.s().spanner(back).start.ok() && shown_tpc(e.s(), e.s().spanner(back).start) == tpc && !is_users(e.s(), old) {
+            e.remove(old)
+        }
+        let ty = states[staff - first].show(e.s(), n, step, unison)
+        e.put_accidental(n, ty)
+        n = next
+    }
+}
+
+fn is_users(s: ms_score.Score, accidental: ms_score.ItemId) -> bool {
+    s.get_int(accidental, .AccidentalRole) == ms_score.AccidentalRole.User.to_int()
+}
+
+/// Another note of the chord is on the same step with a different alteration.
+fn altered_unison(s: ms_score.Score, chord: ms_score.ItemId, note: ms_score.ItemId, step: i32, tpc: i32, shift: i32) -> bool {
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        if n != note {
+            let other = shown_tpc(s, n)
+            if ms_score.tpc_alter(other) != ms_score.tpc_alter(tpc) && ms_score.staff_step(s.note(n).pitch - shift, other) == step { return true }
+        }
+        n = s.next(n)
+    }
+    false
+}
+
+/// Shows an accidental on a note, or none.
+fn Editor.put_accidental(mut e: Editor, note: ms_score.ItemId, ty: ms_score.AccidentalType) {
+    let old = e.s().note(note).accidental
+    if ty is .None { return if old.ok() { e.remove(old) } }
+    let sub = ty.index().to_u16()
+    if old.ok() {
+        if e.s().item(old).sub != sub { e.edit_item(old) { mut x => x.sub = sub } }
+        return
+    }
+    let a = e.create(.Accidental, e.s().track(note))
+    e.edit_item(a) { mut x => x.sub = sub }
+    if !e.s().is_visible(note) { e.set(a, .Visible, .Bool(false)) }
+    e.add(note, a)
+}
