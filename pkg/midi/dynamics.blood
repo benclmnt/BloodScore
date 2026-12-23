@@ -4,9 +4,9 @@ namespace ms_midi
 // interpolate between these samples: even the attack velocity uses the
 // last sample, unlike the continuous compatibility VelocityMap.
 @derive(Copy, Eq)
-priv struct Level { tick: i64, value: i32, priority: i32 }
+priv struct Change<T: std.Copy> { tick: i64, value: T, priority: i32 }
 
-priv fn level_upper(points: [Level], tick: i64) -> u64 {
+priv fn change_upper<T: std.Copy>(points: [Change<T>], tick: i64) -> u64 {
     let lo: u64 = 0
     let hi = points.len()
     if hi == 0 || points[hi - 1].tick <= tick { return hi }
@@ -17,22 +17,20 @@ priv fn level_upper(points: [Level], tick: i64) -> u64 {
     lo
 }
 
-priv fn level_at(points: [Level], tick: i64, exact: bool = false) -> i64 {
-    let i = level_upper(points, tick)
+priv fn level_at(points: [Change<i32>], tick: i64, exact: bool = false) -> i64 {
+    let i = change_upper(points, tick)
     if i == 0 || (exact && points[i - 1].tick != tick) { MPE_NATURAL } else { points[i - 1].value.to_i64() }
 }
 
-priv fn put_level(mut points: Vec<Level>, point: Level, replace: bool = true) {
-    let i = level_upper(points, point.tick)
+priv fn put_change<T: std.Copy>(mut points: Vec<Change<T>>, point: Change<T>, replace: bool = true) {
+    let i = change_upper(points, point.tick)
     if i > 0 && points[i - 1].tick == point.tick {
         if replace && points[i - 1].priority <= point.priority { points[i - 1] = point }
         return
     }
     let j = points.len()
-    points.push(point)
-    if i == j { return }
-    while j > i { points[j] = points[j - 1]; j -= 1 }
-    points[i] = point
+    points.push(point.clone())
+    while j > i { points.swap(j, j - 1); j -= 1 }
 }
 
 // TConv::buildEasedValueCurve uses float products truncated to integer
@@ -47,8 +45,8 @@ priv fn level_curve(s: ms_score.Score, id: ms_score.ItemId, mut maps: Vec<TrackP
         if at == previous { continue }
         previous = at
         let change = if steps > 0 { curve.ease((i.to_f32() / steps.to_f32()).to_f64()).to_f32() * (to - from).to_f32() } else { 0.0f32 }
-        let point = Level { tick: at, value: from.to_i32() + change.to_i32(), priority }
-        for tr in range.0..range.1 { put_level(mut maps[tr].velocity.levels, point) }
+        let point = Change { tick: at, value: from.to_i32() + change.to_i32(), priority }
+        for tr in range.0..range.1 { put_change(mut maps[tr].velocity.levels, point) }
     }
 }
 
@@ -151,9 +149,19 @@ priv fn hairpin_levels(s: ms_score.Score, id: ms_score.ItemId, offset: i64, mut 
     }
 }
 
-// PlaybackContext::copyItemsInRange copies the original measure's
-// changes, not a snapshot of its incoming dynamic. Existing marks win.
-priv fn repeated_levels(s: ms_score.Score, run: ms_score.RepeatSegment, measures: [ms_score.ItemId], mut maps: Vec<TrackPlayback>) {
+// PlaybackContext::copyItemsInRange copies changes, not a snapshot
+// of the incoming dynamic or technique. Existing marks win.
+priv fn repeat_changes<T: std.Copy>(mut points: Vec<Change<T>>, start: i64, limit: i64, delta: i64) {
+    let begin = change_upper(points, start - 1)
+    let end = change_upper(points, limit - 1)
+    for j in begin..end {
+        let copy = points[j].clone()
+        copy.tick += delta
+        put_change(mut points, copy, false)
+    }
+}
+
+priv fn repeated_changes(s: ms_score.Score, run: ms_score.RepeatSegment, measures: [ms_score.ItemId], mut maps: Vec<TrackPlayback>) {
     let offset = played_offset(run)
     for staff in 0..s.staves.len() {
         let last = ms_score.NO_ITEM
@@ -168,20 +176,40 @@ priv fn repeated_levels(s: ms_score.Score, run: ms_score.RepeatSegment, measures
             if delta <= 0 { continue }
             let part = s.part_of(staff)
             for tr in part.staff * ms_score.VOICES..(part.staff + part.staves) * ms_score.VOICES {
-                let begin = level_upper(maps[tr].velocity.levels, start - 1)
-                let end = level_upper(maps[tr].velocity.levels, limit - 1)
-                for j in begin..end {
-                    let copy = maps[tr].velocity.levels[j]
-                    copy.tick += delta
-                    put_level(mut maps[tr].velocity.levels, copy, false)
-                }
+                repeat_changes(mut maps[tr].velocity.levels, start, limit, delta)
+                repeat_changes(mut maps[tr].techniques, start, limit, delta)
             }
         }
     }
 }
 
+// PlaybackContext::updatePlayTechMap is part-wide. Sound flags are
+// processed after annotations, so ordinary_technique wins at a shared tick.
+priv fn mark_technique(s: ms_score.Score, id: ms_score.ItemId, offset: i64, mut maps: Vec<TrackPlayback>) {
+    let flag = s.kind(id) is .StaffText
+    let value = if flag {
+        let child = s.child(id, .SoundFlag)
+        if !child.ok() || !enabled(s, child) || s.text_actions[s.at(child)].technique != "ordinary_technique" { return }
+        ms_score.PlayingTechniqueType.Natural
+    } else {
+        if !enabled(s, id) { return }
+        ms_score.PlayingTechniqueType.from_int(s.get_int(id, .PlayTechType)) ?? .Undefined
+    }
+    if value is .Undefined { return }
+    let point = Change { tick: s.tick(id).ticks().to_i64() + offset, value, priority: if flag { 1i32 } else { 0 } }
+    let part = s.part_of(s.staff_of(id))
+    for tr in part.staff * ms_score.VOICES..(part.staff + part.staves) * ms_score.VOICES {
+        put_change(mut maps[tr].techniques, point)
+    }
+}
+
+priv fn technique_at(track: TrackPlayback, tick: i64) -> ms_score.PlayingTechniqueType {
+    let i = change_upper(track.techniques, tick)
+    if i == 0 { .Natural } else { track.techniques[i - 1].value }
+}
+
 priv fn mpe_maps(s: ms_score.Score, timeline: ms_score.RepeatList) -> Vec<TrackPlayback> {
-    let maps = spanner_maps(s)
+    let maps = spanner_maps(s, true)
     for run in timeline.segments {
         let offset = played_offset(run)
         for i in run.first..run.limit {
@@ -189,7 +217,10 @@ priv fn mpe_maps(s: ms_score.Score, timeline: ms_score.RepeatList) -> Vec<TrackP
             while seg.ok() {
                 let id = s.first_child(seg)
                 while id.ok() {
-                    if s.kind(id) is .Dynamic && s.track(id) < maps.len() && enabled(s, id) { mark_levels(s, id, seg, offset, mut maps) }
+                    if s.track(id) < maps.len() {
+                        if s.kind(id) is .Dynamic && enabled(s, id) { mark_levels(s, id, seg, offset, mut maps) }
+                        if s.kind(id) is .PlaytechAnnotation | .StaffText { mark_technique(s, id, offset, mut maps) }
+                    }
                     id = s.next(id)
                 }
                 seg = s.segment(seg).next
@@ -200,10 +231,10 @@ priv fn mpe_maps(s: ms_score.Score, timeline: ms_score.RepeatList) -> Vec<TrackP
             if s.spanner(id).tick.ticks() >= run.end_tick { break }
             if s.spanner(id).tick2().ticks() > run.tick { hairpin_levels(s, id, offset, mut maps) }
         }
-        repeated_levels(s, run, timeline.measures, mut maps)
+        repeated_changes(s, run, timeline.measures, mut maps)
     }
     for map in mut maps {
-        put_level(mut map.velocity.levels, Level { tick: 0, value: MPE_NATURAL.to_i32(), priority: 0 }, false)
+        put_change(mut map.velocity.levels, Change { tick: 0, value: MPE_NATURAL.to_i32(), priority: 0 }, false)
     }
     maps
 }
