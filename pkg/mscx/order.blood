@@ -1,0 +1,146 @@
+namespace ms_mscx
+
+// ScoreOrder::read. Sections are flattened into groups; the first member
+// supplies the section's attributes when the order is written back.
+priv fn order_flag(r: Reader, key: str) -> bool {
+    std.text.ascii_lower_str(r.attr(key)) != "false"
+}
+
+priv fn add_unsorted(mut order: ms_score.ScoreOrder, move group: ms_score.OrderGroup) {
+    for g in order.groups {
+        if g.is_unsorted && g.unsorted == group.unsorted { return }
+    }
+    group.family = "<unsorted>"
+    group.is_unsorted = true
+    order.groups.push(move group)
+}
+
+priv fn read_section(mut r: Reader, mut order: ms_score.ScoreOrder) fails { Error } {
+    let section = r.attr("id")
+    let span = order_flag(r, "barLineSpan")
+    let thin = order_flag(r, "thinBrackets")
+    while r.child()? {
+        match r.name() {
+            "family" => order.groups.push(ms_score.OrderGroup {
+                family: r.text()?, section: section.clone(), bracket: true, bar_line_span: span, thin_bracket: thin,
+            }),
+            "unsorted" => {
+                add_unsorted(mut order, ms_score.OrderGroup {
+                    section: section.clone(), unsorted: r.attr("group"), bracket: true,
+                    bar_line_span: order_flag(r, "barLineSpan"), thin_bracket: order_flag(r, "thinBrackets"),
+                })
+                r.skip()?
+            },
+            _ => r.skip()?,
+        }
+    }
+}
+
+priv fn has_override(rows: [(str, str, str)], id: str) -> bool {
+    for row in rows { if row.0 == id { return true } }
+    false
+}
+
+priv fn read_order(mut r: Reader) -> ms_score.ScoreOrder fails { Error } {
+    let order = ms_score.ScoreOrder { id: r.attr("id") }
+    let soloists = false
+    while r.child()? {
+        match r.name() {
+            "name" => order.name = r.text()?,
+            "instrument" => {
+                let id = r.attr("id")
+                if ms_score.find_template(id).is_none() || has_override(order.overrides, id) {
+                    r.skip()?
+                    continue
+                }
+                let found = false
+                while r.child()? {
+                    if !found && r.name() == "family" {
+                        order.overrides.push((id.clone(), r.attr("id"), r.text()?))
+                        found = true
+                    } else { r.skip()? }
+                }
+            },
+            "section" => read_section(mut r, mut order)?,
+            "family" => order.groups.push(ms_score.OrderGroup { family: r.text()?, bar_line_span: false, thin_bracket: false }),
+            "soloists" => {
+                if !soloists { order.groups.push(ms_score.OrderGroup { family: "<soloists>" }) }
+                soloists = true
+                r.skip()?
+            },
+            "unsorted" => {
+                add_unsorted(mut order, ms_score.OrderGroup { unsorted: r.attr("group"), bar_line_span: false, thin_bracket: false })
+                r.skip()?
+            },
+            _ => r.skip()?,
+        }
+    }
+    let section = order.id.clone()
+    add_unsorted(mut order, ms_score.OrderGroup { section, bar_line_span: false, thin_bracket: false })
+    order
+}
+
+// ScoreOrder::updateInstruments uses emplace: never replace an explicit
+// family. Save in instrument id order, not part or file order.
+priv fn write_order(mut w: Writer, order: ms_score.ScoreOrder, parts: [ms_score.Part]) {
+    if order.id.is_empty() { return }
+    w.start_attr("Order", "id", order.id)
+    w.tag("name", order.name)
+    let rows = order.overrides.clone()
+    for part in parts {
+        if part.instruments.is_empty() { continue }
+        let id = part.instruments[0].value.id
+        if id.is_empty() || has_override(rows, id) { continue }
+        let .Some(t) = ms_score.InstrumentTemplate.find(id) else { continue }
+        for (family, name) in ms_score.INSTRUMENT_FAMILIES {
+            if family == t.family {
+                rows.push((id.clone(), family.clone(), name.clone()))
+                break
+            }
+        }
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    for (id, family, name) in rows {
+        w.start_attr("instrument", "id", id)
+        w.begin("family")
+        w.attr("id", family)
+        w.text_body("family", name)
+        w.end()
+    }
+    let section = ""
+    for g in order.groups {
+        if g.section != section {
+            if !section.is_empty() { w.end() }
+            section = g.section.clone()
+            if !section.is_empty() {
+                w.begin("section")
+                w.attr("id", section)
+                w.attr("brackets", "${g.bracket}")
+                w.attr("barLineSpan", "${g.bar_line_span}")
+                w.attr("thinBrackets", "${g.thin_bracket}")
+                w.opened("section")
+            }
+        }
+        if g.family == "<soloists>" { w.empty("soloists") }
+        else if !g.is_unsorted { w.tag("family", g.family) }
+        else if g.unsorted.is_empty() { w.empty("unsorted") }
+        else { w.empty_attr("unsorted", "group", g.unsorted) }
+    }
+    if !section.is_empty() { w.end() }
+    w.end()
+}
+
+test "ScoreOrder reads sections, standalone groups and only the first instrument override" {
+    let s = read_mscx(b"<museScore version='4.60'><Score><Order id='test'><name>My band</name><instrument id='flute'><family id='custom'>Solo &amp; Co</family><family id='ignored'/></instrument><instrument id='missing'><family id='unknown'/></instrument><soloists/><soloists/><section id='winds' barLineSpan='FALSE'><family>flutes</family><unsorted group='woodwinds'/></section><family>pianos</family><unsorted group='woodwinds'/></Order><Part><Staff/><Instrument id='violin'/></Part><Part><Staff/><Instrument id='flute'/></Part></Score></museScore>")?
+    let data = write_mscx(s)
+    let copy = read_mscx(data)?
+    let .Some(order) = copy.order else { assert false; return }
+    assert order.groups.len() == 5 && order.groups[0].family == "<soloists>"
+    assert order.groups[1].bracket && !order.groups[1].bar_line_span && order.groups[1].thin_bracket
+    assert order.groups[2].is_unsorted && order.groups[2].unsorted == "woodwinds"
+    assert order.groups[4].section == "test" && order.groups[4].is_unsorted
+    assert order.overrides.len() == 2 && order.overrides[0].2 == "Solo & Co" && order.overrides[1].0 == "violin"
+    // An implicit catch-all is added as a separate, unbracketed section.
+    // Reading an explicit section always sets bracket=true, even for this one.
+    assert std.text.from_utf8(data)?.contains("<section id=\"test\" brackets=\"false\" barLineSpan=\"false\" thinBrackets=\"false\">")
+}
