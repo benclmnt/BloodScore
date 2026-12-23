@@ -4,6 +4,7 @@ namespace ms_layout
 
 @derive(Copy)
 enum What {
+    Nothing
     El
     StaffLines
     Bracket
@@ -14,12 +15,16 @@ enum What {
 struct Job {
     /// Kinds are drawn one after the other, hidden things first, then by track.
     key: u64
-    seq: u32
     what: What
     sys: u32
     bar: u32 = 0
     at: u32
+    /// Top left corner of its box on the page.
+    corner: ms_geom.Point = ms_geom.Point {}
 }
+
+/// Items without a track come last.
+const NO_TRACK: u64 = 0x7fffffff
 
 fn job_key(kind: ms_score.ElementType, visible: bool, track: u64) -> u64 {
     (kind.to_int().to_u64() << 32) | (if visible { 1 << 31 } else { 0 }) | track
@@ -32,14 +37,16 @@ pub struct PagePainter {
     size: ms_geom.Size
 }
 
-pub fn PagePainter.new(s: ms_score.Score) -> PagePainter { PagePainter { en: Engraver.new(s.style), size: page_size(s.style) } }
+pub fn PagePainter.new(s: ms_score.Score) -> PagePainter { PagePainter { en: Engraver.new(s.style, s.style), size: page_size(s.style) } }
 
 /// Gaps between the pages of a spread and between spreads, for painters that hold several pages.
 const GAP_EVEN: f64 = 0.07 * 1200.0 / 25.4
 const GAP_ODD: f64 = 3.5 * 1200.0 / 25.4
 
-/// Draws all pages side by side as the reference's drawing test does.
-pub fn draw_data(s: ms_score.Score, l: Layout) -> Vec<u8> {
+/// Lays out a score and draws all pages side by side as the reference's drawing test does. That one takes the distances
+/// between elements from the default style, whatever the score's says.
+pub fn draw_data(s: ms_score.Score) -> Vec<u8> {
+    let l = lay_out_padded(s, ms_score.Style.new())
     let pp = PagePainter.new(s)
     let p = ms_draw.Painter.drawdata(pp.size.w, pp.size.h)
     let x: f64 = 0.0
@@ -59,12 +66,12 @@ pub fn draw_data(s: ms_score.Score, l: Layout) -> Vec<u8> {
 pub fn PagePainter.draw_page(pp: PagePainter, s: ms_score.Score, l: Layout, page: u64, mut p: ms_draw.Painter) {
     let jobs: Vec<Job> = []
     for i in l.pages[page].first..l.pages[page].last {
-        if !l.systems[i].frame { collect_jobs(s, l, i, mut jobs) }
+        if !l.systems[i].frame { pp.collect(s, l, i, mut jobs) }
     }
-    jobs.sort_by { a, b => if a.key < b.key || a.key == b.key && a.seq < b.seq { .Less } else { .Greater } }
-    for j in jobs {
+    for j in in_drawing_order(jobs, pp.size) {
         let sys = l.systems[j.sys]
         match j.what {
+            .Nothing => {}
             .StaffLines => pp.draw_staff(s, sys, l.bars[j.bar], j.at.to_u64(), mut p)
             .Bracket => pp.draw_bracket(s, sys, sys.brackets[j.at], mut p)
             .El => pp.draw_el(s, l, sys, j.bar.to_u64(), l.bars[j.bar].els[j.at], mut p)
@@ -72,34 +79,55 @@ pub fn PagePainter.draw_page(pp: PagePainter, s: ms_score.Score, l: Layout, page
     }
 }
 
-fn collect_jobs(s: ms_score.Score, l: Layout, i: u64, mut jobs: Vec<Job>) {
+/// What a system draws, in document order.
+fn PagePainter.collect(pp: PagePainter, s: ms_score.Score, l: Layout, i: u64, mut jobs: Vec<Job>) {
     let sys = l.systems[i]
     for n in sys.first..sys.last {
         let bar = l.bars[n]
         if bar.frame { continue }
         for staff in 0..bar.staves {
             if !sys.staves[staff].show || s.staff_type(staff, bar.tick).invisible { continue }
+            let f = bar.faces[staff]
             jobs.push(Job {
-                key: job_key(.StaffLines, true, staff * ms_score.VOICES), seq: jobs.len().to_u32(), what: .StaffLines
-                , sys: i.to_u32(), bar: n.to_u32(), at: staff.to_u32()
+                key: job_key(.StaffLines, true, staff * ms_score.VOICES), what: .StaffLines, sys: i.to_u32(), bar: n.to_u32(), at: staff.to_u32()
+                , corner: .{ x: sys.x + bar.x, y: sys.y + sys.staves[staff].y + f.y_offset * f.spatium - s.style.mm(.StaffLineWidth) * f.mag * 0.5 }
             })
         }
-        for k in 0..bar.els.len() {
+        for k in scan(bar) {
             let e = bar.els[k]
             if !e.is(EL_VISIBLE) || !sys.staves[e.staff].show || e.seg != NONE && !bar.segs[e.seg].enabled { continue }
-            if e.ink is .None { continue }
+            let at = el_origin(sys, bar, e)
+            let top = e.bbox.y
+            if e.ink is .BarLine { from, to, span } { top = bar_line_reach(s, l, sys, n, e, from, to, span).0 }
             jobs.push(Job {
-                key: job_key(e.kind, true, e.track.to_u64()), seq: jobs.len().to_u32(), what: .El, sys: i.to_u32(), bar: n.to_u32(), at: k.to_u32()
+                key: job_key(e.kind, true, e.track.to_u64()), what: .El, sys: i.to_u32(), bar: n.to_u32(), at: k
+                , corner: .{ x: at.x + e.bbox.x, y: at.y + top }
             })
         }
     }
     for k in 0..sys.brackets.len() {
         let b = sys.brackets[k]
         if !b.visible { continue }
+        let half = s.style.mm(.BracketWidth) * 0.5
+        let out: ms_geom.Point = match b.ty {
+            .Normal => {
+                let beyond = s.style.spatium() * b.mag * if pp.en.glyphs.font == .Leland { 0.5 } else { 0.25 }
+                .{ x: -half, y: -beyond + pp.en.glyphs.bbox(.BracketTop, b.mag * pp.en.scale).y.min(0.0) }
+            }
+            .Square => .{ x: -s.style.mm(.StaffLineWidth) * 0.5, y: -s.style.mm(.StaffLineWidth) * 0.5 }
+            .Line => .{ x: -0.67 * half, y: -s.style.mm(.StaffLineWidth) * 0.5 }
+            _ => ms_geom.Point {}
+        }
         jobs.push(Job {
-            key: job_key(.Bracket, true, b.staff * ms_score.VOICES), seq: jobs.len().to_u32(), what: .Bracket, sys: i.to_u32(), at: k.to_u32()
+            key: job_key(.Bracket, true, b.staff * ms_score.VOICES), what: .Bracket, sys: i.to_u32(), at: k.to_u32()
+            , corner: .{ x: sys.x + b.x + out.x, y: sys.y + b.y + out.y }
         })
     }
+}
+
+/// Where an element's origin is on the page.
+fn el_origin(sys: System, bar: Bar, e: El) -> ms_geom.Point {
+    .{ x: sys.x + bar.x + e.pos.x + if e.seg == NONE { 0.0 } else { bar.segs[e.seg].x }, y: sys.y + sys.staves[e.staff].y + e.pos.y }
 }
 
 fn line_pen(color: u32, width: f64) -> ms_draw.Pen { ms_draw.Pen { color, width, cap: 0 } }
@@ -121,11 +149,10 @@ fn PagePainter.draw_staff(pp: PagePainter, s: ms_score.Score, sys: System, bar: 
 
 fn PagePainter.draw_el(pp: PagePainter, s: ms_score.Score, l: Layout, sys: System, n: u64, e: El, mut p: ms_draw.Painter) {
     let bar = l.bars[n]
-    let x = sys.x + bar.x + e.pos.x + if e.seg == NONE { 0.0 } else { bar.segs[e.seg].x }
-    let y = sys.y + sys.staves[e.staff].y + e.pos.y
+    let at = el_origin(sys, bar, e)
     let color = if e.item.ok() && s.item(e.item).props != 0 { argb(s.color(e.item)) } else { ms_draw.BLACK }
     let mag = e.mag * pp.en.scale
-    p.translate(x, y)
+    p.translate(at.x, at.y)
     match e.ink {
         .None => {}
         .Sym(sym) => {
@@ -149,7 +176,7 @@ fn PagePainter.draw_el(pp: PagePainter, s: ms_score.Score, l: Layout, sys: Syste
             pp.draw_bar_line(s, bar, e, y1, y2, color, mut p)
         }
     }
-    p.translate(-x, -y)
+    p.translate(-at.x, -at.y)
 }
 
 fn PagePainter.draw_key_ledgers(pp: PagePainter, s: ms_score.Score, f: Face, g: PlacedSym, mag: f64, color: u32, mut p: ms_draw.Painter) {
