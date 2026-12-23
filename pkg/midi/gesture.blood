@@ -1,0 +1,185 @@
+namespace ms_midi
+
+// CompatMidiRender builds events in thousandths of the actual chord length.
+// Start and length are truncated separately. Converting directly to absolute
+// end ticks instead changes the bytes of arpeggios, swing and ornaments.
+@derive(Copy)
+pub struct Stroke {
+    start: i64 = 0
+    length: i64 = 1000
+}
+
+@derive(Copy)
+pub struct Gesture {
+    staff: u64
+    tick: i64
+    ticks: i64
+    offset: i64 = 0
+    gain: f64 = 1.0
+    gate: i64 = 100
+    // -1 disables single-note dynamics, otherwise use this controller.
+    snd: i64 = -1
+}
+
+pub fn Gesture.play(g: Gesture, mut lane: Lane, map: VelocityMap, pitch: u8, stroke: Stroke, tie_ticks: i64) {
+    let start = g.tick + g.ticks * stroke.start / 1000
+    let length = g.ticks * (stroke.length * g.gate / 100) / 1000 + tie_ticks
+    let velocity = (map.at(start).to_f64() * g.gain).to_i64()
+    lane.note(g.staff, start + g.offset, length, pitch, std.num.clamp(velocity, 1, 127).to_u8())
+    if g.snd >= 0 && g.snd < 128 {
+        map.controls(mut lane, g.staff, g.tick, g.tick + g.ticks, g.offset, g.snd.to_u8())
+    }
+}
+
+/// Swing::swingAdjustParams. Relative position includes the pickup offset;
+/// pass zero for an absent neighbor. A subdivided pair stays straight.
+pub fn Gesture.swing(mut g: Gesture, relative: i64, unit: i64, ratio: i64, previous: i64, following: i64) -> Stroke {
+    let stroke = Stroke {}
+    if unit <= 0 || g.ticks <= 0 { return stroke }
+    let beat = 2 * unit
+    let delay = beat.to_f64() * ((ratio - 50).to_f64() / 100.0)
+    let adjustment = delay / g.ticks.to_f64() * 1000.0
+    if relative % beat == unit && g.ticks >= unit && (previous == 0 || previous >= unit) {
+        stroke.start = adjustment.to_i64()
+        g.gate = (200.0 - (g.gate.to_f64() + adjustment / 10.0)).to_i64()
+    }
+    if (relative + g.ticks) % beat == unit && (following == 0 || (following >= unit && g.ticks >= unit)) {
+        g.gate = (g.gate.to_f64() + adjustment / 10.0).to_i64()
+    }
+    stroke
+}
+
+/// `rank` is measured from the first sounding pitch (highest for down).
+/// Arpeggios bypass articulation gates and shorten to a common release.
+pub fn arpeggio_stroke(rank: i64, count: i64, play_ticks: i64, tempo_ratio: f64, stretch: f64, delay: i64) -> Stroke {
+    if play_ticks <= 0 { return Stroke {} }
+    let step: i64 = 64
+    while step > 0 && step * count > play_ticks { step = 2 * step / 3 }
+    let onset = ((step * rank * 1000 / play_ticks).to_f64() * tempo_ratio * stretch).to_i64()
+    let start = std.num.min(1000, onset + std.num.max(0, delay))
+    Stroke { start, length: 1000 - start }
+}
+
+/// Render a single-chord tremolo. `interval` is division shifted right by
+/// the sum of tremolo lines and duration hooks, before tuplet scaling.
+pub fn Gesture.tremolo(g: Gesture, mut lane: Lane, map: VelocityMap, pitch: u8, written: i64, interval: i64) {
+    let count = std.num.max(1, written / std.num.max(1, interval))
+    let step: i64 = 1000 / count
+    if step <= 0 { return }
+    for i in 0..count {
+        g.play(mut lane, map, pitch, Stroke { start: i * step, length: step }, 0)
+    }
+}
+
+/// Appoggiaturas take at most half the main note. After-grace groups
+/// occupy 1/2, 2/3, or 4/7 of the written duration according to dot count.
+pub fn grace_on_beat(grace_ticks: i64, ticks: i64) -> i64 {
+    if ticks <= 0 { return 0 }
+    std.num.min(500, grace_ticks * 1000 / ticks)
+}
+
+pub fn grace_after(dots: i64) -> i64 {
+    match dots { 1 => 667, 2 => 571, _ => 500 }
+}
+
+pub fn grace_stroke(start: i64, total: i64, index: i64, count: i64) -> Stroke {
+    let length = total / count
+    Stroke { start: start + length * index, length }
+}
+
+/// Acciaccaturas divide absolute ticks stolen from the preceding chord,
+/// not a fraction of the main chord as for on-beat grace groups.
+pub fn grace_before_beat(grace_ticks: i64, previous_ticks: i64) -> i64 {
+    if previous_ticks > 0 { std.num.min(grace_ticks, previous_ticks / 2) } else { grace_ticks }
+}
+
+test "MidiRenderer simpleTremolo and ghostNote" {
+    let x = Expression.new()
+    x.dynamic(0, 96)
+    let map = x.resolve()
+    let lane = Lane.new(0)
+    let g = Gesture { tick: 0, ticks: 960, staff: 0 }
+    g.tremolo(mut lane, map, 59, 960, 240)
+    let file = File { division: 480, tracks: [Track {}] }
+    lane.flush(mut file)
+    assert file.tracks[0].events.len() == 8
+    for i in 0..4 {
+        let e = file.tracks[0].events[i * 2]
+        assert e.tick == i.to_i64() * 240 && e.a == 59 && e.b == 96
+        assert file.tracks[0].events[i * 2 + 1].tick == e.tick + 239
+    }
+    g.tick = 480
+    g.ticks = 480
+    g.gain = 0.6
+    g.play(mut lane, map, 57, Stroke {}, 0)
+    lane.flush(mut file)
+    assert file.tracks[0].events[8].b == 57
+}
+
+test "MidiRenderer graceOnBeatGroup, graceAfter and graceBeforeBeatShortNote" {
+    let x = Expression.new()
+    let map = x.resolve()
+    let lane = Lane.new(0)
+    let g = Gesture { tick: 480, ticks: 480, staff: 0 }
+    let taken = grace_on_beat(120, 480)
+    g.play(mut lane, map, 62, grace_stroke(0, taken, 0, 2), 0)
+    g.play(mut lane, map, 63, grace_stroke(0, taken, 1, 2), 0)
+    g.play(mut lane, map, 64, Stroke { start: taken, length: 1000 - taken }, 0)
+    let file = File { division: 480, tracks: [Track {}] }
+    lane.flush(mut file)
+    let ticks: [i64; 6] = [480,539,540,599,600,959]
+    for i in 0..6 { assert file.tracks[0].events[i].tick == ticks[i] }
+    assert grace_after(0) == 500 && grace_after(1) == 667 && grace_after(2) == 571
+    assert grace_before_beat(240, 120) == 60
+    assert grace_before_beat(120, 480) == 120
+}
+
+test "Swing eighths and sixteenths: pickup alignment and subdivision veto" {
+    let units: [i64; 2] = [240,120]
+    for unit in units {
+        let first = Gesture { staff: 0, tick: 0, ticks: unit, gate: 95 }
+        let second = Gesture { staff: 0, tick: unit, ticks: unit, gate: 95 }
+        let a = first.swing(0, unit, 70, 0, unit)
+        let b = second.swing(unit, unit, 70, unit, 0)
+        assert a.start == 0 && first.gate == 135
+        assert b.start == 400 && second.gate == 65
+        let straight = Gesture { staff: 0, tick: unit, ticks: unit }
+        assert straight.swing(unit, unit, 70, unit / 2, unit).start == 0
+        assert straight.gate == 100
+    }
+}
+
+test "MidiExportTests midiArpeggio: down, stretched, and tempo changes" {
+    let t = Track {}
+    t.name("Piano")
+    t.meter(0, 4, 4)
+    t.key(0, 0)
+    t.tempo(0, 2.0)?
+    t.tempo(1920, 1.0)?
+    t.setup(0, 0, 100, 64, 0, 0, true)
+    t.port(0)
+    let file = File { division: 480, tracks: [move t] }
+    let lane = Lane.new(0)
+    let x = Expression.new()
+    let map = x.resolve()
+    let pitches: [u8; 3] = [65,69,74]
+    let stretches: [f64; 5] = [1.0,1.0,2.0,3.0,2.0]
+    for i in 0..5 {
+        let g = Gesture { staff: 0, tick: 480 * (i.to_i64() + 1), ticks: 480 }
+        let ratio = if i < 3 { 1.0 } else { 0.5 }
+        for j in 0..3 {
+            let rank = if i == 1 || i == 4 { 2 - j } else { j }
+            g.play(mut lane, map, pitches[j], arpeggio_stroke(rank.to_i64(), 3, 480, ratio, stretches[i], 0), 0)
+        }
+    }
+    lane.flush(mut file)
+    file.finish()
+    let bytes = encode(file)?
+    assert bytes.len() == 202
+    assert file.tracks[0].events[17].tick == 543
+    provide { std.sys.Host } {
+        if std.sys.Env.var("MIDI_TEST_DATA") is .Some(root) {
+            assert bytes == std.sys.Fs.read("$root/midiexport_data/testArpeggio-ref.mid")?
+        }
+    }
+}
