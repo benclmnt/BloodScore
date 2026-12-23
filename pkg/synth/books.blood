@@ -1,0 +1,157 @@
+namespace ms_synth
+
+// Vorbis I §2 and §3. Packet bytes are packed least significant bit first;
+// codewords are walked in packet order without reversing a whole integer.
+@derive(Copy)
+struct Bits { pos: u64 = 0 }
+
+fn Bits.read(mut b: Bits, data: [u8], n: u64) -> u64 fails { Error } {
+    if n > 32 || b.pos + n > data.len() * 8 { fail .Sample }
+    let pos = b.pos
+    b.pos += n
+    let start = pos >> 3
+    let word: u64 = 0
+    for i in start..((b.pos + 7) >> 3) { word |= data[i].to_u64() << ((i - start) * 8) }
+    (word >> (pos & 7)) & ((1 << n) - 1)
+}
+
+priv fn ilog(n: u64) -> u64 {
+    let x = n
+    let len: u64 = 0
+    while x != 0 { len += 1; x >>= 1 }
+    len
+}
+
+priv fn unpack_float(v: u64) -> f64 {
+    let mantissa = (v & 0x1fffff).to_f64()
+    let scale = std.f64.pow(2.0, ((v >> 21) & 1023).to_f64() - 788.0)
+    if (v >> 31) == 0 { mantissa * scale } else { -mantissa * scale }
+}
+
+struct Book {
+    dim: u64
+    // Child pairs: positive = another pair offset, negative = -1-symbol.
+    tree: Vec<i32> = []
+    values: Vec<f32> = []
+}
+
+fn Book.symbol(book: Book, mut bits: Bits, data: [u8]) -> u64 fails { Error } {
+    let at: u64 = 0
+    while bits.pos < data.len() * 8 {
+        let bit = (data[bits.pos >> 3].to_u64() >> (bits.pos & 7)) & 1
+        bits.pos += 1
+        let node = book.tree[at + bit]
+        if node < 0 { return (-1 - node).to_u64() }
+        if node == 0 { fail .Sample }
+        at = node.to_u64()
+    }
+    fail .Sample
+}
+
+// Keep the nearest free sibling at each depth. Splitting a free leaf
+// creates an available right branch at each level down to the symbol.
+priv fn tree(lengths: [u8], mut remaining: u64) -> Vec<i32> fails { Error } {
+    let nodes: Vec<i32> = [0,0]
+    let free: [i32; 33] = [-1; 33]
+    free[1] = 0
+    let first = true
+    for i in 0..lengths.len() {
+        let length = lengths[i].to_u64()
+        if length == 0 { continue }
+        let level = length
+        while level > 0 && free[level] < 0 { level -= 1 }
+        if level == 0 { fail .Sample }
+        let slot = free[level].to_u64()
+        free[level] = if first { 1 } else { -1 }
+        first = false
+        while level < length {
+            if remaining < 2 { fail .Sample }
+            remaining -= 2
+            let child = nodes.len()
+            nodes[slot] = child.to_i32()
+            nodes.push(0)
+            nodes.push(0)
+            slot = child
+            level += 1
+            free[level] = (child + 1).to_i32()
+        }
+        nodes[slot] = -1 - i.to_i32()
+    }
+    if first { fail .Sample }
+    nodes
+}
+
+priv fn lookup_count(entries: u64, dim: u64) -> u64 {
+    let low: u64 = 1
+    let high = entries + 1
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        let n: u64 = 1
+        for _ in 0..dim { n *= mid; if n > entries { break } }
+        if n > entries { high = mid } else { low = mid }
+    }
+    low
+}
+
+priv fn read_book(mut b: Bits, data: [u8], mut remaining: u64) -> Book fails { Error } {
+    if b.read(data, 24)? != 0x564342 { fail .Sample }
+    let dim = b.read(data, 16)?
+    let entries = b.read(data, 24)?
+    if dim == 0 || entries == 0 || entries > remaining { fail .Sample }
+    remaining -= entries
+    let lengths = Vec.with_capacity<u8>(entries)
+    if b.read(data, 1)? != 0 {
+        let length = b.read(data, 5)? + 1
+        while lengths.len() < entries {
+            let left = entries - lengths.len()
+            let count = b.read(data, ilog(left))?
+            if count > left || length > 32 { fail .Sample }
+            for _ in 0..count { lengths.push(length.to_u8()) }
+            length += 1
+        }
+    } else {
+        let sparse = b.read(data, 1)? != 0
+        for _ in 0..entries {
+            if sparse && b.read(data, 1)? == 0 { lengths.push(0) }
+            else { lengths.push((b.read(data, 5)? + 1).to_u8()) }
+        }
+    }
+    let book = Book { dim, tree: tree(lengths, mut remaining)? }
+    let kind = b.read(data, 4)?
+    if kind == 0 { return book }
+    if kind > 2 || dim * entries > remaining { fail .Sample }
+    remaining -= dim * entries
+    let minimum = unpack_float(b.read(data, 32)?)
+    let delta = unpack_float(b.read(data, 32)?)
+    let width = b.read(data, 4)? + 1
+    let sequence = b.read(data, 1)? != 0
+    let count = if kind == 1 { lookup_count(entries, dim) } else { entries * dim }
+    let raw = Vec.with_capacity<f64>(count)
+    for _ in 0..count { raw.push(b.read(data, width)?.to_f64() * delta + minimum) }
+    book.values = Vec.with_capacity<f32>(entries * dim)
+    for i in 0..entries {
+        let number = i
+        let last: f64 = 0.0
+        for j in 0..dim {
+            let index = if kind == 1 { number % count } else { i * dim + j }
+            let value = raw[index] + last
+            if value.abs() > 1.0e30 { fail .Sample }
+            book.values.push(value.to_f32())
+            if sequence { last = value }
+            number /= count
+        }
+    }
+    book
+}
+
+test "Vorbis unordered codeword assignment and truncated symbols" {
+    let budget: u64 = 100
+    let book = Book { dim: 1, tree: tree([2,4,4,4,4,2,3,3], mut budget)? }
+    let b = Bits {}
+    // 00, 10, 110 in packet order.
+    assert book.symbol(mut b, [0x34])? == 0
+    assert book.symbol(mut b, [0x34])? == 5
+    assert book.symbol(mut b, [0x34])? == 6
+    assert (try book.symbol(mut b, [0x34])).is_err()
+    assert lookup_count(125, 3) == 5 && lookup_count(124, 3) == 4
+}

@@ -1,0 +1,164 @@
+namespace ms_synth
+
+// SF3 waves are independent, single-channel Vorbis streams. Mapping 0
+// therefore has no channel coupling and only the mux-selected submap
+// contributes to the signal. Floor 0 (pre-1.0 encoders) is unsupported.
+@derive(Copy)
+priv struct Mode { block: u64 = 0, floor: u64 = 0, residue: u64 = 0 }
+
+priv struct Decoder {
+    books: Vec<Book> = []
+    floors: Vec<Floor> = []
+    residues: Vec<Residue> = []
+    modes: Vec<Mode> = []
+    transforms: Vec<Transform> = []
+    gain: Vec<f32> = []
+}
+
+priv fn setup(data: [u8], small: u64, large: u64) -> Decoder fails { Error } {
+    if data.len() < 8 || !std.bytes.eq(data[0..7], b"\x05vorbis") { fail .Sample }
+    let d = Decoder {}
+    let b = Bits { pos: 56 }
+    let books = b.read(data, 8)? + 1
+    let budget: u64 = 4194304
+    for _ in 0..books { d.books.push(read_book(mut b, data, mut budget)?) }
+    let times = b.read(data, 6)? + 1
+    for _ in 0..times { if b.read(data, 16)? != 0 { fail .Sample } }
+    let floors = b.read(data, 6)? + 1
+    for _ in 0..floors { d.floors.push(read_floor(mut b, data, books)?) }
+    let residues = b.read(data, 6)? + 1
+    for _ in 0..residues { d.residues.push(read_residue(mut b, data, d.books)?) }
+    let mappings = b.read(data, 6)? + 1
+    let maps: [Mode; 64] = [Mode {}; 64]
+    for i in 0..mappings {
+        if b.read(data, 16)? != 0 { fail .Sample }
+        let count: u64 = if b.read(data, 1)? != 0 { b.read(data, 4)? + 1 } else { 1 }
+        if b.read(data, 3)? != 0 { fail .Sample }
+        let mux: u64 = if count > 1 { b.read(data, 4)? } else { 0 }
+        if mux >= count { fail .Sample }
+        for j in 0..count {
+            b.read(data, 8)?
+            let floor = b.read(data, 8)?
+            let residue = b.read(data, 8)?
+            if floor >= floors || residue >= residues { fail .Sample }
+            if j == mux { maps[i] = Mode { floor, residue } }
+        }
+    }
+    let modes = b.read(data, 6)? + 1
+    for _ in 0..modes {
+        let block = b.read(data, 1)?
+        if b.read(data, 32)? != 0 { fail .Sample }
+        let mapping = b.read(data, 8)?
+        if mapping >= mappings { fail .Sample }
+        let mode = maps[mapping]
+        mode.block = block
+        d.modes.push(mode)
+    }
+    if b.read(data, 1)? == 0 { fail .Sample }
+    d.transforms.push(Transform.new(small))
+    d.transforms.push(Transform.new(large))
+    for i in 0..256 { d.gain.push(std.f64.pow(10.0, (i.to_f64() - 255.0) * 7.0 / 256.0).to_f32()) }
+    d
+}
+
+priv struct Work {
+    bins: Vec<f32>
+    classes: Vec<u64>
+    wave: Vec<f32>
+    tmp: Vec<Pair>
+    previous: Vec<f32>
+    last: u64 = 0
+    y: [i32; 256] = [0; 256]
+    used: [bool; 256] = [false; 256]
+}
+
+priv fn Decoder.packet(d: Decoder, data: [u8], mut w: Work) -> u64 fails { Error } {
+    let b = Bits {}
+    if b.read(data, 1)? != 0 { fail .Sample }
+    let index = b.read(data, ilog(d.modes.len() - 1))?
+    if index >= d.modes.len() { fail .Sample }
+    let mode = d.modes[index]
+    let t = d.transforms[mode.block]
+    if mode.block == 1 { b.read(data, 2)? }
+    if b.read(data, 1)? == 0 {
+        for i in 0..(t.half * 2) { w.wave[i] = 0.0 }
+        return mode.block
+    }
+    let floor = d.floors[mode.floor]
+    floor.decode(d.books, mut b, data, mut w.y, mut w.used)?
+    for i in 0..t.half { w.bins[i] = 0.0 }
+    let bins = w.bins.items.slice_mut(0, t.half)
+    d.residues[mode.residue].decode(d.books, mut b, data, mut bins, mut w.classes.items.slice_mut(0, t.half))?
+    floor.apply(w.y, w.used, d.gain, mut bins)?
+    t.inverse(bins, mut w.tmp.items.slice_mut(0, t.half / 2), mut w.wave.items.slice_mut(0, t.half * 2))
+    mode.block
+}
+
+priv fn sample16(x: f32) -> i16 {
+    let value = std.num.clamp(x * 32768.0, -32768.0, 32767.0)
+    value.round().to_i16()
+}
+
+// Overlap-add between consecutive block centers. A short block following
+// a long one leaves an unwindowed prefix, the reverse leaves a suffix.
+priv fn Decoder.overlap(d: Decoder, block: u64, mut w: Work, mut out: Vec<i16>, limit: u64) {
+    let half = d.transforms[block].half
+    if w.last != 0 {
+        let size = std.num.min(half, w.last)
+        let window = d.transforms[if size == d.transforms[0].half { 0 } else { 1 }].window
+        let left = (w.last - size) / 2
+        let right = (half - size) / 2
+        for i in 0..std.num.min(left, limit - out.len()) { out.push(sample16(w.previous[i])) }
+        for i in 0..std.num.min(size, limit - out.len()) {
+            let x = w.previous[left+i] * window[size-1-i] + w.wave[right+i] * window[i]
+            out.push(sample16(x))
+        }
+        for i in 0..std.num.min(right, limit - out.len()) { out.push(sample16(w.wave[right+size+i])) }
+    }
+    for i in 0..half { w.previous[i] = w.wave[half+i] }
+    w.last = half
+}
+
+fn vorbis(data: [u8], count: u64) -> Vec<i16> fails { Error } {
+    let packet = std.bytes.Bytes.new()
+    let output = Vec.with_capacity<i16>(count)
+    let decoder = Decoder {}
+    let work = Work { bins: [], classes: [], wave: [], tmp: [], previous: [] }
+    let small: u64 = 0
+    let large: u64 = 0
+    let number: u64 = 0
+    let page: u64 = 0
+    // frame_count has already validated page boundaries through EOS.
+    while page < data.len() {
+        let stop = page + 27 + data[page+26].to_u64()
+        let at = stop
+        for i in (page+27)..stop {
+            let size = data[i].to_u64()
+            packet.push_bytes(data[at..at+size])
+            at += size
+            if size == 255 { continue }
+            let bytes = packet.view_of()
+            if number == 0 {
+                if bytes.len() < 30 || std.bytes.load_u32_le(bytes, 7) != 0 || (bytes[29] & 1) == 0 { fail .Sample }
+                small = 1 << (bytes[28].to_u64() & 15)
+                large = 1 << (bytes[28].to_u64() >> 4)
+                if small < 64 || large < small || large > 8192 { fail .Sample }
+            } else if number == 1 {
+                if bytes.len() < 7 || !std.bytes.eq(bytes[0..7], b"\x03vorbis") { fail .Sample }
+            } else if number == 2 {
+                decoder = setup(bytes, small, large)?
+                work = Work { bins: Vec.filled(large/2, 0.0), classes: Vec.filled(large/2, 0), wave: Vec.filled(large, 0.0),
+                    tmp: Vec.filled(large/4, Pair {}), previous: Vec.filled(large/2, 0.0) }
+            } else {
+                let block = decoder.packet(bytes, mut work)?
+                decoder.overlap(block, mut work, mut output, count)
+                if output.len() == count { return output }
+            }
+            number += 1
+            packet.clear()
+        }
+        if (data[page+5] & 4) != 0 { break }
+        page = at
+    }
+    fail .Sample
+}
