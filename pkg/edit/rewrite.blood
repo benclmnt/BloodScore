@@ -379,6 +379,16 @@ fn ending_at(s: ms_score.Score, list: [ms_score.ItemId], tick: ms_score.Fraction
 /// Replaces the measures at positions `[from, to)` by ones of `sig` with the same music. Returns whether it
 /// could; the score is half done if not.
 fn Editor.rewrite_range(mut e: Editor, from: u64, to: u64, sig: ms_score.Fraction) -> bool {
+    let last = e.s().measure(e.s().measures[to - 1])
+    let k = last.tick.add(last.ticks).sub(e.s().measure(e.s().measures[from]).tick).div(sig).reduced()
+    let lens: Vec<ms_score.Fraction> = []
+    for _ in 0..(k.num + k.den - 1) / k.den { lens.push(sig) }
+    e.rebar(from, to, lens, sig)
+}
+
+/// Replaces the measures at positions `[from, to)` by ones as long as `lens`, which hold no less, with the nominal
+/// meter `sig` and the same music. Returns whether it could; the score is half done if not.
+fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], sig: ms_score.Fraction) -> bool {
     let old = e.s().measures.slice(from, to)
     let blank = true
     for m in old { if !is_empty_measure(e.s(), m) { blank = false } }
@@ -392,9 +402,8 @@ fn Editor.rewrite_range(mut e: Editor, from: u64, to: u64, sig: ms_score.Fractio
     let start = e.s().measure(old[0]).tick
     let last_bar = e.s().measure(old[old.len() - 1]).to_owned()
     let end = last_bar.tick.add(last_bar.ticks)
-    let k = end.sub(start).div(sig).reduced()
-    let count = (k.num + k.den - 1) / k.den
-    let fill = sig.mul_int(count).sub(end.sub(start))
+    let fill = start.sub(end)
+    for l in lens { fill = fill.add(l) }
     let voices: Vec<Vec<Piece>> = []
     let moved: Vec<ms_score.ItemId> = []
     for t in 0..e.s().ntracks() { voices.push(e.read_voice(from, to, t, mut moved)) }
@@ -436,7 +445,7 @@ fn Editor.rewrite_range(mut e: Editor, from: u64, to: u64, sig: ms_score.Fractio
     for x in marks { e.take_out(x.id) }
     e.unlist_measures(from, to)
     let new: Vec<ms_score.ItemId> = []
-    for i in 0..count { new.push(e.new_measure(.Measure, from + i.to_u64(), sig, sig)) }
+    for i in 0..lens.len() { new.push(e.new_measure(.Measure, from + i, lens[i], sig)) }
     e.insert_time(end, fill, from + new.len())
     e.settle()
     for t in 0..voices.len() {
@@ -646,4 +655,74 @@ pub fn Editor.remove_time_sig(mut e: Editor, id: ms_score.ItemId) -> bool {
         let _ = e.stretch_rests(x, i, stretched_len(e.s(), x, i))
     }
     true
+}
+
+// ---------------------------------------------------------------- splitting and joining measures
+
+/// The length `l` over the denominator of `like` where it can be, as in 2/4 of 4/4.
+priv fn as_part_of(l: ms_score.Fraction, like: ms_score.Fraction, sig: ms_score.Fraction) -> ms_score.Fraction {
+    let r = l.reduced()
+    if r.den >= like.den || like.den % sig.den != 0 { return r }
+    let k = like.den / r.den
+    ms_score.Fraction { num: r.num * k, den: r.den * k }
+}
+
+/// Splits a measure in two at `tick` (SplitJoinMeasure::splitMeasure). False where that can't be: at the start of a
+/// measure, in a tuplet or in a repeated measure. Take the action back then.
+pub fn Editor.split_measure(mut e: Editor, tick: ms_score.Fraction) -> bool {
+    e.settle()
+    let m = e.s().measure_at(tick)
+    if !m.ok() { return false }
+    let bar = e.s().measure(m).to_owned()
+    let first = tick.sub(bar.tick)
+    if first.num <= 0 || first >= bar.ticks { return false }
+    for i in 0..e.s().staves.len() { if e.repeat_place(m, i) > 0 { return false } }
+    for t in 0..e.s().ntracks() {
+        for cr in voice_crs(e.s(), m, t) {
+            let tuplet = e.s().chord_rest(cr).tuplet
+            if !tuplet.ok() { continue }
+            let o = outermost(e.s(), tuplet)
+            let from = e.s().tuplet(o).tick
+            if from < tick && from.add(e.s().tuplet(o).ticks) > tick { return false }
+        }
+    }
+    let a = as_part_of(first, bar.ticks, bar.timesig)
+    let b = as_part_of(bar.ticks.sub(first), bar.ticks, bar.timesig)
+    if a.den > 128 || b.den > 128 { return false }
+    let at = bar.index.to_u64()
+    e.rebar(at, at + 1, [a, b], bar.timesig)
+}
+
+/// Makes one measure of those from `first` to `last` (SplitJoinMeasure::joinMeasures). False if frames or repeated
+/// measures are in the way. Take the action back then.
+pub fn Editor.join_measures(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) -> bool {
+    e.settle()
+    let from = e.s().measure(first).index.to_u64()
+    let to = e.s().measure(last).index.to_u64() + 1
+    if to < from + 2 { return false }
+    for k in from..to { if !(e.s().kind(e.s().measures[k]) is .Measure) { return false } }
+    let start = e.s().measure(first).tick
+    for i in 0..e.s().staves.len() {
+        if e.repeat_place(first, i) > 1 || (e.repeat_place(last, i) > 0 && to < e.s().measures.len() && e.repeat_place(e.s().measures[to], i) > 1) { return false }
+        for x in e.s().staves[i].types { if x.tick > start && x.tick <= e.s().measure(last).tick { return false } }
+    }
+    // The meter of the last measure goes on after them.
+    let next = e.s().next_measure(last)
+    for k in 0..to - from - 1 {
+        let m = e.s().measures[to - 1 - k]
+        for i in 0..e.s().staves.len() {
+            let sig = start_item(e.s(), m, ms_score.SEG_TIME_SIG, i)
+            if !sig.ok() { continue }
+            let seg = e.s().parent(sig)
+            e.take_out(sig)
+            e.drop_if_empty(seg)
+            if !next.ok() || start_item(e.s(), next, ms_score.SEG_TIME_SIG, i).ok() { continue }
+            let to = e.get_segment(next, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+            e.add(to, sig)
+        }
+    }
+    let sig = e.s().measure(first).timesig
+    let len = e.s().measure(first).ticks
+    for k in from + 1..to { len = len.add(e.s().measure(e.s().measures[k]).ticks) }
+    e.rebar(from, to, [as_part_of(len, sig, sig)], sig)
 }
