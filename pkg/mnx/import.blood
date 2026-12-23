@@ -1,0 +1,673 @@
+namespace ms_mnx
+
+// A score from MNX (mnximporter.cpp): the parts, then what holds for all of them by measure, then the notes in two
+// passes, since slurs, ties and beams name what may come later.
+
+@derive(Copy, Eq)
+enum Named { Measure, Part, Event, Note, Layout }
+
+/// What an id is of, and which one of these it is.
+@derive(Copy)
+struct Entity {
+    kind: Named
+    at: u64
+}
+
+/// Staves whose bar lines are joined, through the staves or only between them.
+@derive(Copy)
+struct Joined {
+    first: u64
+    last: u64
+    lines: GroupBarLines
+}
+
+/// The octaves an ottava moves, and where on its staff.
+@derive(Copy)
+struct Shift {
+    staff: i32
+    start: u64
+    from: ms_score.Fraction
+    end: u64
+    to: ms_score.Fraction
+    octaves: i32
+}
+
+/// The stretch of a staff that a line of lyrics is used in.
+struct LineUse {
+    line: str
+    from: ms_score.Fraction
+    to: ms_score.Fraction
+    verse: i32 = 0
+}
+
+/// A grace note and what tells its kind, waiting for its neighbors.
+@derive(Copy)
+struct Waiting {
+    chord: ms_score.ItemId
+    before: ms_score.ItemId
+    slash: bool
+    alone: bool
+}
+
+struct Importer {
+    s: ms_score.Score
+    /// The document says which notes are beamed, and which have accidentals.
+    use_beams: bool
+    use_accidentals: bool
+    ids: Map<str, Entity> = Map.new()
+    /// The outermost level of beams that starts at an event; 0 inside a beam.
+    beams: Map<str, i32> = Map.new()
+    /// The events and notes of the document, in its order, as far as they are in the score.
+    events: Vec<ms_score.ItemId> = []
+    notes: Vec<ms_score.ItemId> = []
+    next_event: u64 = 0
+    next_note: u64 = 0
+    /// The key at concert pitch by measure.
+    keys: Vec<i32> = []
+    joined: Vec<Joined> = []
+    /// The lines of lyrics in order, and where they are used, by staff.
+    lines: Vec<str> = []
+    uses: Vec<Vec<LineUse>> = []
+    // The part being read.
+    by: Option<Transposition> = .None
+    pitches: Map<str, i32> = Map.new()
+    first: u64 = 0
+    staves: u64 = 0
+    shifts: Vec<Shift> = []
+    // The sequence being read.
+    graces: Vec<Waiting> = []
+    last: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+/// Reads an MNX document.
+pub fn decode(data: [u8]) -> ms_score.Score fails { ms_score.ImportError } {
+    let d = Document.parse(data)?
+    let x = Importer { s: ms_score.Score.new(), use_beams: d.mnx.support.use_beams, use_accidentals: d.mnx.support.use_accidental_display }
+    x.s.style.apply_page_size(ms_score.A4)
+    x.index_ids(d)?
+    for i in 0..d.parts.len() { x.build_part(d, d.parts[i], i)? }
+    x.build_brackets(d)
+    x.read_measures(d)?
+    x.s.index_staves()
+    x.uses = [[] for _ in x.s.staves]
+    x.read_music(d)?
+    let s = std.mem.replace(mut x.s, ms_score.Score.new())
+    s.rebuild_timeline()
+    s
+}
+
+/// A length or time of the file. Longer ones are a damaged file.
+fn checked(f: ms_score.Fraction) -> ms_score.Fraction fails { ms_score.ImportError } {
+    if f.den > 40000 || f.num > 16000000 || f.num < 0 { fail .Invalid }
+    f
+}
+
+// ---------------------------------------------------------------- ids
+
+fn Importer.name(mut x: Importer, id: Option<str>, kind: Named, at: u64) fails { ms_score.ImportError } {
+    let .Some(name) = id else { return }
+    if x.ids.contains(name) { fail .Invalid }
+    x.ids.insert(name.clone(), Entity { kind, at })
+}
+
+/// What a reference is to. One to something of another kind is an error.
+fn Importer.find(x: Importer, id: str, kind: Named) -> Option<u64> fails { ms_score.ImportError } {
+    let e = x.ids.lookup(id) ?? return .None
+    if e.kind != kind { fail .Invalid }
+    .Some(e.at)
+}
+
+/// Finds what the ids name, the lines of lyrics and where beams start (`Document::buildEntityMap`).
+fn Importer.index_ids(mut x: Importer, d: Document) fails { ms_score.ImportError } {
+    for i in 0..d.global.measures.len() { x.name(d.global.measures[i].id, .Measure, i)? }
+    x.lines = d.global.lyrics.line_order.clone()
+    let given = !x.lines.is_empty()
+    let found: Set<str> = Set.new()
+    let (events, notes) = (0u64, 0u64)
+    for i in 0..d.parts.len() {
+        x.name(d.parts[i].id, .Part, i)?
+        for m in d.parts[i].measures {
+            for q in m.sequences { x.index_content(q.content, mut events, mut notes, mut found)? }
+            for b in m.beams {
+                for id in b.events {
+                    if x.beams.contains(id) { fail .Invalid }
+                    x.beams.insert(id.clone(), 0)
+                }
+                x.index_beam(b, 1)?
+            }
+        }
+    }
+    for i in 0..d.layouts.len() { x.name(d.layouts[i].id, .Layout, i)? }
+    if !given {
+        for line in found.items_view() { x.lines.push(line.clone()) }
+        x.lines.sort()
+    }
+}
+
+fn Importer.index_content(mut x: Importer, list: [Content], mut events: u64, mut notes: u64, mut found: Set<str>) fails { ms_score.ImportError } {
+    for i in 0..list.len {
+        let c: view Content = list[i]
+        if c.content is .Some(more) && !(c.kind is .Event | .Space) { x.index_content(more, mut events, mut notes, mut found)? }
+        if !(c.kind is .Event) { continue }
+        x.name(c.id, .Event, events)?
+        events += 1
+        for n in c.notes {
+            x.name(n.id, .Note, notes)?
+            notes += 1
+        }
+        for n in c.kit_notes {
+            x.name(n.id, .Note, notes)?
+            notes += 1
+        }
+        if c.lyrics is .Some(l) { for line in l.lines.keys_view() { found.insert(line.clone()) } }
+    }
+}
+
+fn Importer.index_beam(mut x: Importer, b: Beam, level: i32) fails { ms_score.ImportError } {
+    if !b.events.is_empty() {
+        // Beams within a beam are of its events.
+        let old = x.beams.lookup(b.events[0]) ?? fail .Invalid
+        if old == 0 { x.beams.insert(b.events[0].clone(), level) }
+    }
+    for c in b.beams { x.index_beam(c, level + 1)? }
+}
+
+// ---------------------------------------------------------------- parts
+
+/// The staff of the score for a staff of the part being read, from 1.
+fn Importer.staff_of(x: Importer, number: i32) -> Option<u64> {
+    if number < 1 || number.to_u64() > x.staves { .None } else { .Some(x.first + number.to_u64() - 1) }
+}
+
+/// The name of a part. MuseScore writes its markup there, so what looks like markup is some.
+fn part_name(text: str) -> Vec<ms_score.StaffName> { if text.is_empty() { [] } else { [ms_score.StaffName { text: loose_markup(text) }] } }
+
+const TAGS: [str; 8] = ["b", "i", "u", "s", "sub", "sup", "sym", "font"]
+
+/// Markup for text that may have some: the tags and entities we know stay, any other sign stands for itself.
+fn loose_markup(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let bytes: [u8] = text
+    for i in 0..bytes.len {
+        if bytes[i] == '&' {
+            let known = for e in ["&lt;", "&gt;", "&amp;", "&quot;"] { if text[i..].starts_with(e) { break true } } else { false }
+            if known { continue }
+        } else if bytes[i] == '<' {
+            let start = if i + 1 < bytes.len && bytes[i + 1] == '/' { i + 2 } else { i + 1 }
+            let end = start
+            while end < bytes.len && bytes[end] >= 'a' && bytes[end] <= 'z' { end += 1 }
+            let known = for tag in TAGS { if text[start..end] == tag { break true } } else { false }
+            if known && end < bytes.len && (bytes[end] is '>' | ' ' | '/') && text[end..].contains(">") { continue }
+        } else { continue }
+        out.push(text[from..i])
+        out.push(if bytes[i] == '&' { "&amp;" } else { "&lt;" })
+        from = i + 1
+    }
+    out.push(text[from..])
+    out
+}
+
+test "names keep their markup, and signs that aren't any" {
+    assert loose_markup("A & B < C") == "A &amp; B &lt; C"
+    assert loose_markup("<b>x</b>&amp;<x>") == "<b>x</b>&amp;&lt;x>"
+    assert loose_markup("<font face=\"Edwin\"/>Pno.") == "<font face=\"Edwin\"/>Pno."
+    assert loose_markup("<b") == "&lt;b" && loose_markup("<") == "&lt;" && loose_markup("é&") == "é&amp;"
+}
+
+/// Puts a part with its staves, whose instrument is a piano or a drum kit.
+fn Importer.build_part(mut x: Importer, d: Document, p: Part, at: u64) fails { ms_score.ImportError } {
+    // The reference takes a part without staves, but can hardly do anything with it.
+    if p.staves < 1 || (x.s.staves.len() + p.staves.to_u64()) * ms_score.VOICES >= ms_score.NO_TRACK.to_u64() { fail .Invalid }
+    let t = ms_score.InstrumentTemplate.find(if p.kit.is_some() { "drumset" } else { "piano" }) ?? fail .Invalid
+    let i = t.instrument.clone()
+    let name = if p.name is .Some(n) { n.clone() } else if p.id is .Some(id) { "Part $id" } else { "Part ${at + 1}" }
+    i.track_name = name.clone()
+    i.long_names = part_name(if p.name is .Some(n) { n.clone() } else { "" })
+    i.short_names = part_name(p.short_name)
+    if p.kit is .Some(kit) {
+        i.use_drumset = true
+        i.drumset = .Some(drumset_of(kit, d.global.sounds, mut Map.new()))
+        if !i.channels.is_empty() { i.channels[0].bank = 128 }
+    } else { i.use_drumset = false }
+    let part = ms_score.Part { name }
+    if p.transposition is .Some(by) {
+        i.transpose = ms_score.Interval { diatonic: -small(by.interval.staff_distance)?, chromatic: -small(by.interval.half_steps)? }
+        part.prefer_sharp_flat = prefer_of(by)
+    }
+    part.instruments = [ms_score.At { tick: ms_score.Fraction { num: -1, den: 1 }, value: i }]
+    let _ = x.s.add_part(part, p.staves.to_u64())
+}
+
+/// An interval that can be one.
+fn small(n: i32) -> i32 fails { ms_score.ImportError } { if within(n, 200) { n } else { fail .Invalid } }
+
+fn prefer_of(by: Transposition) -> ms_score.PreferSharpFlat {
+    match by.key_fifths_flip_at ?? 0 { -5 => .Sharps, 5 => .Flats, -6 | 6 | -7 | 7 => .Auto, _ => .None }
+}
+
+/// The drums of a kit. `pitches` gets the pitch of each piece.
+fn drumset_of(kit: Map<str, KitPiece>, sounds: Map<str, Sound>, mut pitches: Map<str, i32>) -> ms_score.Drumset {
+    let usual = ms_score.Drumset.gm()
+    let out = ms_score.Drumset.empty()
+    let middle = ms_score.StaffType.preset(.Perc5line).middle_line()
+    let names: Vec<str> = [n.clone() for n in kit.keys_view()]
+    names.sort()
+    let used = [false; 128]
+    let pitch: Vec<i32> = []
+    for n in names {
+        let .Some(piece) = kit.get_view(n) else { continue }
+        let p: i32 = if sounds.get_view(piece.sound) is .Some(sound) { sound.midi_number ?? -1 } else { -1 }
+        if p < 0 || p > 127 { p = -1 } else { used[p.to_u64()] = true }
+        pitch.push(p)
+    }
+    for i in 0..names.len() {
+        let .Some(piece) = kit.get_view(names[i]) else { continue }
+        // A piece far from the staff has no line, but is there.
+        let line = middle - std.num.clamp(piece.staff_position, -1000, 1000)
+        if pitch[i] < 0 {
+            pitch[i] = usual_pitch(usual, line)
+            if pitch[i] < 0 || used[pitch[i].to_u64()] { pitch[i] = for p in 0..128 { if !used[p] { break p.to_i32() } } else { -1 } }
+            if pitch[i] < 0 { continue }
+            used[pitch[i].to_u64()] = true
+        }
+        pitches.insert(names[i].clone(), pitch[i])
+        let at = pitch[i].to_u64()
+        let drum = if usual.has(pitch[i]) { usual.drums[at].clone() } else { ms_score.Drum { head: .HeadNormal } }
+        drum.variants = []
+        drum.panel_row = -1
+        drum.panel_column = -1
+        drum.line = line
+        drum.name = piece.name.clone()
+        if drum.name.is_empty() && sounds.get_view(piece.sound) is .Some(sound) { drum.name = sound.name.clone() }
+        if drum.name.is_empty() { drum.name = "Percussion note" }
+        out.drums[at] = drum
+    }
+    out
+}
+
+/// The pitch of the usual drum on a line, one with a normal head if there is one (`Drumset::defaultPitchForLine`).
+fn usual_pitch(d: ms_score.Drumset, line: i32) -> i32 {
+    let first: i32 = -1
+    for p in 0..128 {
+        let pitch = p.to_i32()
+        if !d.has(pitch) || d.drums[p].line != line { continue }
+        if d.drums[p].head is .HeadNormal { return pitch }
+        if first < 0 { first = pitch }
+    }
+    first
+}
+
+// ---------------------------------------------------------------- brackets
+
+@derive(Copy)
+struct Span {
+    first: u64
+    last: u64
+    depth: u64
+    symbol: GroupSymbol
+    lines: GroupBarLines
+    /// In the order of the file.
+    order: u64
+}
+
+/// The layout that shows each staff of each part once and in order (`Document::findFullScoreLayout`).
+fn full_layout(d: Document) -> Option<u64> {
+    let want: Vec<(str, i32)> = []
+    for p in d.parts {
+        let .Some(id) = p.id else { return .None }
+        if id.is_empty() { return .None }
+        for k in 1..=p.staves { want.push((id.clone(), k)) }
+    }
+    for i in 0..d.layouts.len() {
+        let at: u64 = 0
+        if shows(d.layouts[i].content, want, mut at) && at == want.len() { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether the staves of a group are those from `want[at]` on.
+fn shows(list: [LayoutItem], want: [(str, i32)], mut at: u64) -> bool {
+    for i in 0..list.len {
+        if list[i].content is .Some(more) && list[i].kind is .Group {
+            if !shows(more, want, mut at) { return false }
+            continue
+        }
+        let .Some(sources) = list[i].sources else { return false }
+        if at >= want.len || sources.is_empty() { return false }
+        for k in 0..sources.len() {
+            if sources[k].part != want[at].0 || sources[k].staff != want[at].1 { return false }
+            // Several voices of a staff each have a name.
+            let voice = if sources[k].voice is .Some(v) { v.clone() } else { "" }
+            if voice.is_empty() && (sources.len() > 1 || sources[k].voice.is_some()) { return false }
+            for n in 0..k { if sources[n].voice is .Some(v) && v == voice { return false } }
+        }
+        at += 1
+    }
+    true
+}
+
+/// Whether all sources in a group are of one part (`Group::calcIsPartGroup`).
+fn part_of_all(list: [LayoutItem], mut part: str) -> bool {
+    for i in 0..list.len {
+        if list[i].kind is .Group {
+            if list[i].content is .Some(more) && !part_of_all(more, mut part) { return false }
+            continue
+        }
+        if list[i].sources is .Some(sources) {
+            for source in sources {
+                if source.part.is_empty() || !part.is_empty() && source.part != part { return false }
+                part = source.part.clone()
+            }
+        }
+    }
+    true
+}
+
+/// The staves and groups of a layout, giving how many staves there are up to here.
+fn push_spans(list: [LayoutItem], depth: u64, mut staff: u64, mut out: Vec<Span>) {
+    for i in 0..list.len {
+        let c: view LayoutItem = list[i]
+        if c.kind is .Staff {
+            out.push(Span { first: staff, last: staff, depth: depth + 1, symbol: c.symbol, lines: .Individual, order: out.len() })
+            staff += 1
+            continue
+        }
+        let first = staff
+        let .Some(more) = c.content else { continue }
+        push_spans(more, depth + 1, mut staff, mut out)
+        if staff == first { continue }
+        let lines = c.barline_style
+        if lines is .Instrument {
+            let part = ""
+            lines = if part_of_all(more, mut part) && !part.is_empty() { .Unified } else { .Individual }
+        }
+        out.push(Span { first, last: staff - 1, depth, symbol: c.symbol, lines, order: out.len() })
+    }
+}
+
+fn Importer.build_brackets(mut x: Importer, d: Document) {
+    let spans: Vec<Span> = []
+    if full_layout(d) is .Some(i) {
+        let staff: u64 = 0
+        push_spans(d.layouts[i].content, 0, mut staff, mut spans)
+    } else {
+        for p in x.s.parts {
+            if p.staves > 1 { spans.push(Span { first: p.staff, last: p.staff + p.staves - 1, depth: 0, symbol: .Brace, lines: .Unified, order: 0 }) }
+        }
+    }
+    spans.sort_by { a, b => a.first.cmp(b.first).then(a.depth.cmp(b.depth)).then(a.order.cmp(b.order)) }
+    for p in spans {
+        if p.symbol is .NoSymbol && p.first == p.last { continue }
+        let ty: ms_score.BracketType = match p.symbol { .Brace => .Brace, .Bracket => .Normal, .NoSymbol => .NoBracket }
+        x.s.add_bracket(p.first, p.depth, ty, p.last - p.first + 1)
+        if p.last > p.first && !(p.lines is .Individual) { x.joined.push(Joined { first: p.first, last: p.last, lines: p.lines }) }
+    }
+    for i in 0..x.s.staves.len() {
+        let lines = x.s.staves[i].types[0].value.lines - 1
+        let how = if i + 1 < x.s.staves.len() { x.lines_after(i) } else { GroupBarLines.Individual }
+        x.s.staves[i].bar_line_span = !(how is .Individual)
+        x.s.staves[i].bar_line_from = if how is .Mensurstrich { between_from(lines) } else { 0 }
+        x.s.staves[i].bar_line_to = 0
+    }
+    // Nothing is drawn on the last staff of those.
+    for j in x.joined {
+        if !(j.lines is .Mensurstrich) || x.s.staves[j.last].bar_line_span { continue }
+        let lines = x.s.staves[j.last].types[0].value.lines - 1
+        x.s.staves[j.last].bar_line_from = between_from(lines)
+        x.s.staves[j.last].bar_line_to = if lines == 0 { ONE_LINE_TO } else { 0 }
+    }
+}
+
+/// How bar lines go on from a staff to the next: through a unified group, else as the smallest group says.
+fn Importer.lines_after(x: Importer, staff: u64) -> GroupBarLines {
+    let how: GroupBarLines = .Individual
+    let size = std.u64.MAX
+    for j in x.joined {
+        if staff < j.first || staff >= j.last { continue }
+        if j.lines is .Unified { return .Unified }
+        if j.last - j.first < size {
+            how = j.lines
+            size = j.last - j.first
+        }
+    }
+    how
+}
+
+// ---------------------------------------------------------------- bar lines
+
+const ONE_LINE_FROM: i32 = -4
+const ONE_LINE_TO: i32 = 4
+
+/// Where a bar line that stands only between staves starts below a staff.
+fn between_from(lines: i32) -> i32 { if lines == 0 { ONE_LINE_TO } else { 2 * lines } }
+
+fn Importer.put_bar_lines(mut x: Importer, m: ms_score.ItemId, kind: BarLineKind) {
+    let ty: ms_score.BarLineType = match kind {
+        .Dashed => .Broken, .Dotted => .Dotted, .Double => .Double, .Final => .End, .Heavy => .Heavy, .HeavyHeavy => .DoubleHeavy
+        , .HeavyLight => .ReverseEnd, _ => .Normal
+    }
+    let end = x.s.measure(m).ticks
+    let seg = x.s.get_segment(m, ms_score.SEG_END_BAR_LINE, end)
+    for staff in 0..x.s.staves.len() {
+        let (unified, between, last, size) = (false, false, false, std.u64.MAX)
+        for j in x.joined {
+            if staff < j.first || staff > j.last { continue }
+            if j.lines is .Unified { unified = true }
+            if j.last - j.first < size {
+                between = j.lines is .Mensurstrich
+                last = between && staff == j.last
+                size = j.last - j.first
+            }
+        }
+        let part = kind is .Tick | .Short
+        between = between && !unified && !part
+        let lines = x.s.staves[staff].types[0].value.lines - 1
+        let b = ms_score.BarLine { ty, span: !part && (unified || between) }
+        if kind is .Tick {
+            b.span_from = -1 + if lines == 0 { ONE_LINE_FROM } else { 0 }
+            b.span_to = 1 + if lines == 0 { ONE_LINE_FROM } else { -2 * lines }
+        } else if kind is .Short {
+            b.span_from = 2
+            b.span_to = -2
+        } else if between { b.span_from = between_from(lines) }
+        let id = x.s.create(.BarLine, staff * ms_score.VOICES)
+        let row = x.s.at(id)
+        x.s.bar_lines[row] = b
+        if kind is .NoBarline || between && last { x.s.put(id, .Visible, .Bool(false)) }
+        x.s.add(seg, id)
+    }
+}
+
+// ---------------------------------------------------------------- measures
+
+fn Importer.read_measures(mut x: Importer, d: Document) fails { ms_score.ImportError } {
+    let sig = ms_score.Fraction { num: 4, den: 4 }
+    let tick = ms_score.FRACTION_ZERO
+    let number: i32 = 0
+    let fifths: i32 = 0
+    for i in 0..d.global.measures.len() {
+        let g: view GlobalMeasure = d.global.measures[i]
+        let m = x.s.append_measure(.Measure)
+        let row = x.s.at(m)
+        if g.time is .Some(t) { sig = checked(ms_score.Fraction { num: t.count, den: t.unit })? }
+        x.s.bars[row].tick = tick
+        x.s.bars[row].timesig = sig
+        x.s.bars[row].ticks = sig
+        if g.time.is_some() { for staff in 0..x.s.staves.len() { x.s.put_time_sig(m, staff, sig) } }
+        if g.key is .Some(k) { fifths = k.fifths }
+        x.keys.push(fifths)
+        if g.key.is_some() || i == 0 { x.put_keys(d, m, fifths) }
+        // The bar line of a repeat is its own, unless it is hidden.
+        if g.barline is .Some(b) && (g.repeat_end.is_none() || b.kind is .NoBarline) { x.put_bar_lines(m, b.kind) }
+        x.s.bars[row].repeat_start = g.repeat_start.is_some()
+        if g.repeat_end is .Some(r) {
+            x.s.bars[row].repeat_end = true
+            if r.times is .Some(n) { x.s.bars[row].repeat_count = n }
+        }
+        if g.fine.is_some() { x.put_marker(m, .Fine, "") }
+        if g.jump is .Some(j) {
+            let id = x.s.create(.Jump, 0)
+            x.s.set_jump(id, match j.kind { .DsAlFine => .DsAlFine, .Segno => .Dss })
+            x.s.add(m, id)
+        }
+        if g.segno is .Some(at) { x.put_marker(m, .Segno, at.glyph) }
+        for t in g.tempos { x.put_tempo(m, t)? }
+        let shown = g.number ?? i.to_i32() + 1
+        if !within(shown, 1000000) { fail .Invalid }
+        x.s.bars[row].no_offset = shown - number - 1
+        number = shown
+        tick = checked(tick.add(sig).reduced())?
+    }
+    for i in 0..d.global.measures.len() {
+        let .Some(e) = d.global.measures[i].ending else { continue }
+        let last = std.num.min(i + std.num.max(e.duration, 1).to_u64(), x.s.measures.len()) - 1
+        let numbers: Vec<i32> = if e.numbers is .Some(n) { n.clone() } else { [] }
+        let some = e.numbers.is_some()
+        let id = x.s.put_volta(x.s.measures[i], numbers, ", ")
+        if some { x.s.set(id, .BeginText, .Str("${x.s.get_str(id, .BeginText)}.")) }
+        let at = x.s.at(id)
+        let end = x.s.measure(x.s.measures[last])
+        x.s.spans[at].ticks = end.tick.add(end.ticks).sub(x.s.spans[at].tick).reduced()
+        if !e.open { x.s.set(id, .EndHookType, .Int(ms_score.HookType.Hook90.to_int())) }
+    }
+}
+
+/// Gives all staves a key, as each part writes it.
+fn Importer.put_keys(mut x: Importer, d: Document, m: ms_score.ItemId, fifths: i32) {
+    if fifths < ms_score.KEY_MIN || fifths > ms_score.KEY_MAX { return }
+    for staff in 0..x.s.staves.len() {
+        let key = fifths
+        if !x.s.concert_pitch && d.parts[x.s.staves[staff].part].transposition is .Some(by) {
+            key = written_key(fifths, by)
+            if key < ms_score.KEY_MIN || key > ms_score.KEY_MAX {
+                key = fifths
+                x.s.style.set(.ConcertPitch, .Bool(true))
+                x.s.concert_pitch = true
+            }
+        }
+        x.s.put_key_sig(m, staff, ms_score.KeySig { concert: fifths, key })
+    }
+}
+
+fn Importer.put_marker(mut x: Importer, m: ms_score.ItemId, ty: ms_score.MarkerType, glyph: str) {
+    let id = x.s.create(.Marker, 0)
+    x.s.set_marker(id, ty)
+    if ms_score.SymId.from_name(glyph) is .Some(sym) { x.s.put(id, .Text, .Str("<sym>${sym.name()}</sym>")) }
+    x.s.add(m, id)
+}
+
+fn Importer.put_tempo(mut x: Importer, m: ms_score.ItemId, t: Tempo) fails { ms_score.ImportError } {
+    let at = if t.location is .Some(p) { checked(p.fraction.f)? } else { ms_score.FRACTION_ZERO }
+    let id = x.s.create(.TempoText, 0)
+    let one = value_of(t.value)?
+    x.s.set(id, .Tempo, .Real(one.to_real() * 4.0 * t.bpm.to_f64() / 60.0))
+    x.s.set(id, .Text, .Str("${duration_of(t.value).beat_text()} = ${t.bpm}"))
+    let seg = x.segment_at(m, at)
+    x.s.add(seg, id)
+}
+
+/// The segment for what stands at a time (`Measure::getChordRestOrTimeTickSegment`).
+fn Importer.segment_at(mut x: Importer, m: ms_score.ItemId, at: ms_score.Fraction) -> ms_score.ItemId {
+    let seg = x.s.find_segment(m, ms_score.SEG_CHORD_REST, at)
+    if !seg.ok() { seg = x.s.find_segment(m, ms_score.SEG_TIME_TICK, at) }
+    if seg.ok() { return seg }
+    x.s.get_segment(m, if at == x.s.measure(m).ticks { ms_score.SEG_TIME_TICK } else { ms_score.SEG_CHORD_REST }, at)
+}
+
+// ---------------------------------------------------------------- lengths
+
+fn type_of(b: Base) -> ms_score.DurationType {
+    match b {
+        .Longa => .VLong, .Breve => .VBreve, .Whole => .VWhole, .Half => .VHalf, .Quarter => .VQuarter, .Eighth => .VEighth, .N16 => .V16th
+        , .N32 => .V32nd, .N64 => .V64th, .N128 => .V128th, .N256 => .V256th, .N512 => .V512th, .N1024 => .V1024th
+        , .DuplexMaxima | .Maxima | .N2048 | .N4096 => .VInvalid
+    }
+}
+
+/// The length we have for a note value; not all can be written.
+fn duration_of(n: NoteValue) -> ms_score.Duration {
+    let ty = type_of(n.base)
+    if n.dots < 0 || n.dots > ms_score.MAX_DOTS || ty is .VInvalid { ms_score.Duration.new(.VInvalid, 0) } else { ms_score.Duration.new(ty, n.dots) }
+}
+
+/// How long a note value is, also one we can't write.
+fn value_of(n: NoteValue) -> ms_score.Fraction fails { ms_score.ImportError } {
+    if n.dots < 0 || n.dots > 8 { fail .Invalid }
+    let step = n.base.index().to_i32()
+    let whole = Base.Whole.index().to_i32()
+    let f = if step <= whole { ms_score.Fraction { num: 1i32 << (whole - step), den: 1 } } else { ms_score.Fraction { num: 1, den: 1i32 << (step - whole) } }
+    checked(f.mul(ms_score.Fraction { num: (2i32 << n.dots) - 1, den: 1i32 << n.dots }).reduced())?
+}
+
+fn length_of(q: Quantity) -> ms_score.Fraction fails { ms_score.ImportError } {
+    if q.multiple < 0 || q.multiple > 10000 { fail .Invalid }
+    checked(value_of(q.duration)?.mul_int(q.multiple).reduced())?
+}
+
+// ---------------------------------------------------------------- transposition
+
+const MAJOR: [i32; 7] = [0, 2, 4, 5, 7, 9, 11]
+/// Fifths up, and octaves up, that make an interval of a major key.
+const FIFTHS: [(i32, i32); 7] = [(0, 0), (2, -1), (4, -2), (-1, 1), (1, 0), (3, -1), (5, -2)]
+
+fn floor_mod7(n: i32) -> i32 { (n % 7 + 7) % 7 }
+
+/// By how much an interval is wider than the major or perfect one.
+fn widening(i: Interval) -> i32 {
+    let step = floor_mod7(i.staff_distance)
+    i.half_steps - MAJOR[step.to_u64()] - (i.staff_distance - step) / 7 * 12
+}
+
+/// The fifths a key moves by an interval (`calcKeySigChangeFromInterval`).
+fn key_change(i: Interval) -> i32 {
+    let by = FIFTHS[floor_mod7(i.staff_distance).to_u64()].0
+    if i.staff_distance < 0 && by > 1 { by -= 7 }
+    by + widening(i) * 7
+}
+
+/// The key a transposing part writes (`PartTransposition::calcTransposedKey`).
+fn written_key(fifths: i32, by: Transposition) -> i32 {
+    let key = fifths + key_change(by.interval)
+    let flip = flips_at(prefer_of(by), ms_score.Interval { diatonic: by.interval.staff_distance, chromatic: by.interval.half_steps }).to_i32()
+    if flip >= 0 && key >= flip { key - 12 } else if flip < 0 && key <= flip { key + 12 } else { key }
+}
+
+/// A note by its step from middle C, and its alteration.
+@derive(Copy)
+struct Spelled {
+    step: i32
+    alter: i32
+}
+
+/// The semitones from a step to one above or below it, up to an octave, both ways up (`calcStepsBetweenScaleDegrees`).
+fn steps_between(a: i32, b: i32) -> i32 {
+    let sign: i32 = if b < a { -1 } else { 1 }
+    let n = sign * (MAJOR[floor_mod7(b).to_u64()] - MAJOR[floor_mod7(a).to_u64()])
+    if n < 0 { n + 12 } else { n }
+}
+
+/// Goes to the note a step up that sounds the same, or down if `by` is negative.
+fn Spelled.enharmonic(mut n: Spelled, by: i32) {
+    let sign: i32 = if by < 0 { -1 } else { 1 }
+    let steps = steps_between(n.step, n.step + sign)
+    n.step += sign
+    n.alter -= sign * steps
+}
+
+/// The note as a transposing part writes it (`Pitch::calcTransposed`).
+fn written_note(p: Pitch, written: Option<Written>, by: Transposition, fifths: i32) -> Spelled {
+    let n = Spelled { step: p.step.index().to_i32() + (p.octave - 4) * 7, alter: p.alter }
+    let i = by.interval
+    let sign: i32 = if i.staff_distance < 0 { -1 } else { 1 }
+    let step = i.staff_distance % 7
+    let (up, octaves) = FIFTHS[step.abs().to_u64()]
+    let whole = (if step < 0 { -1i32 } else { 1 }) * (up * 7 + octaves * 12)
+    let effective = widening(i) + whole - sign * steps_between(n.step, n.step + step)
+    n.step += i.staff_distance
+    n.alter += effective
+    let wraps = (key_change(i) + fifths - written_key(fifths, by)) / 12
+    if wraps != 0 { n.enharmonic(wraps) }
+    if written is .Some(w) { n.enharmonic(w.diatonic_delta) }
+    n
+}
