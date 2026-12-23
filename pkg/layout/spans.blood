@@ -1,0 +1,950 @@
+namespace ms_layout
+
+// Lines along the music: where each kind starts and ends in a system (`linePos`), and giving them their places around
+// the staves (`TLayout::layoutSystemSLine`, `SystemLayout::processLines`). `line.blood`, `hairpin.blood` and
+// `symbol_line.blood` shape them.
+
+/// The part of a line in one system.
+pub struct SpanPart {
+    /// The line's part in the score, if the user changed it.
+    pub part: ms_score.ItemId = ms_score.NO_ITEM
+    pub ends: SpanEnds = SpanEnds {}
+    /// From the mark's position.
+    pub to: ms_geom.Point = ms_geom.Point {}
+    pub style: LineStyle
+    pub begin: LineEnd = LineEnd {}
+    pub end: LineEnd = LineEnd {}
+    /// Texts at both ends, or the one a line goes on with.
+    pub text: Option<TextBox> = .None
+    pub end_text: Option<TextBox> = .None
+    pub line: LineSegment = LineSegment {}
+    pub wedge: Option<Wedge> = .None
+    pub row: Option<SymbolRow> = .None
+    pub shape: ms_geom.Shape = ms_geom.Shape {}
+}
+
+/// Lines that are placed together, in the order of `SystemLayout::layoutSystemElements`.
+@derive(Copy, Eq)
+enum LineGroup {
+    Trills
+    Hairpins
+    Others
+    Ottavas
+    Pedals
+    Voltas
+    Tempo
+}
+
+priv fn line_group(k: ms_score.ElementType) -> Option<LineGroup> {
+    match k {
+        .Trill => .Some(.Trills)
+        .Hairpin => .Some(.Hairpins)
+        .Ottava => .Some(.Ottavas)
+        .Pedal => .Some(.Pedals)
+        .Volta => .Some(.Voltas)
+        .GradualTempoChange => .Some(.Tempo)
+        .Vibrato | .Textline | .LetRing | .PalmMute | .WhammyBar | .Rasgueado | .HarmonicMark | .PickScrape => .Some(.Others)
+        _ => .None
+    }
+}
+
+priv fn segment_kind(k: ms_score.ElementType) -> ms_score.ElementType {
+    match k {
+        .Trill => .TrillSegment
+        .Hairpin => .HairpinSegment
+        .Ottava => .OttavaSegment
+        .Pedal => .PedalSegment
+        .Volta => .VoltaSegment
+        .GradualTempoChange => .GradualTempoChangeSegment
+        .Vibrato => .VibratoSegment
+        .LetRing => .LetRingSegment
+        .PalmMute => .PalmMuteSegment
+        .WhammyBar => .WhammyBarSegment
+        .Rasgueado => .RasgueadoSegment
+        .HarmonicMark => .HarmonicMarkSegment
+        .PickScrape => .PickScrapeSegment
+        _ => .TextlineSegment
+    }
+}
+
+priv fn min_distance_style(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Sid {
+    match s.kind(id) {
+        .Trill => .TrillMinDistance
+        .Hairpin => .HairpinMinDistance
+        .Ottava => .OttavaMinDistance
+        .Pedal => .PedalMinDistance
+        .Volta => .VoltaMinDistance
+        .GradualTempoChange => .TempoChangeMinDistance
+        .Vibrato => .VibratoMinDistance
+        .PalmMute | .PickScrape => .PalmMuteMinDistance
+        .Textline => if s.is_system_object(id) { .SystemTextLineMinDistance } else { .TextLineMinDistance }
+        _ => .LetRingMinDistance
+    }
+}
+
+/// Score lines that are placed along the staves, by start, and how long the longest one is.
+fn collect_lines(s: ms_score.Score) -> (Vec<ms_score.ItemId>, ms_score.Fraction) {
+    let out: Vec<ms_score.ItemId> = []
+    let longest = ms_score.FRACTION_ZERO
+    for id in s.spanners {
+        if line_group(s.kind(id)).is_none() { continue }
+        out.push(id)
+        if s.spanner(id).ticks > longest { longest = s.spanner(id).ticks }
+    }
+    (out, longest)
+}
+
+// Times
+
+/// The measure a time falls in; the end of the score is in the last one.
+fn Layout.bar_of(l: Layout, tick: ms_score.Fraction) -> u64 {
+    let lo: u64 = 0
+    let hi = l.bars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.bars[mid].tick > tick { hi = mid } else { lo = mid + 1 }
+    }
+    let n = std.num.max(lo, 1) - 1
+    while n > 0 && l.bars[n].frame { n -= 1 }
+    n
+}
+
+/// The measure before, whatever frames are between.
+priv fn Layout.bar_before(l: Layout, n: u64) -> Option<u64> {
+    let k = n
+    while k > 0 {
+        k -= 1
+        if !l.bars[k].frame { return .Some(k) }
+    }
+    .None
+}
+
+/// Where a time is in a measure, in proportion if nothing starts then (`MeasureLayout::layoutTimeTickAnchors`).
+fn Bar.time_x(bar: Bar, rtick: ms_score.Fraction) -> f64 {
+    let from: Option<u32> = .None
+    let at = if bar.mmrest > 0 && rtick != bar.ticks { ms_score.FRACTION_ZERO } else { rtick }
+    for i in bar.order {
+        let g = bar.segs[i]
+        if !g.enabled || !g.is_chord_rest() { continue }
+        if g.rtick > at { break }
+        from = .Some(i)
+        if g.rtick == at { return bar.x + g.x }
+    }
+    let .Some(i) = from else { return bar.x }
+    let g = bar.segs[i]
+    let end = g.rtick.add(g.ticks)
+    let width = g.width
+    for k in bar.order {
+        let n = bar.segs[k]
+        if n.enabled && n.rtick == end && (n.is_chord_rest() || n.is(BAR_LINE_SEGS)) {
+            width = n.x - g.x
+            break
+        }
+    }
+    if g.ticks.is_zero() { return bar.x + g.x }
+    bar.x + g.x + width * at.sub(g.rtick).to_real() / g.ticks.to_real()
+}
+
+/// The first segment at a time, going back over the bar line: its measure and index.
+priv fn Layout.first_at(l: Layout, tick: ms_score.Fraction) -> Option<(u64, u32)> {
+    let n = l.bar_of(tick)
+    let rtick = tick.sub(l.bars[n].tick)
+    if rtick.is_zero() && l.bar_before(n) is .Some(k) {
+        n = k
+        rtick = l.bars[k].ticks
+    }
+    for i in l.bars[n].order {
+        let g = l.bars[n].segs[i]
+        if g.enabled && g.rtick == rtick && !g.is(ms_score.SEG_TIME_TICK) { return .Some((n, i)) }
+    }
+    .None
+}
+
+/// The bar line that ends the measure before a time, if the time is the start of a measure.
+priv fn Layout.line_before(l: Layout, tick: ms_score.Fraction) -> Option<(u64, u32)> {
+    let n = l.bar_of(tick)
+    let end = tick.sub(l.bars[n].tick) == l.bars[n].ticks
+    if !end && l.bars[n].tick != tick { return .None }
+    let k = if end { n } else { l.bar_before(n) ?? return .None }
+    for i in l.bars[k].order { if l.bars[k].segs[i].enabled && l.bars[k].segs[i].is(ms_score.SEG_END_BAR_LINE) { return .Some((k, i)) } }
+    .None
+}
+
+priv fn Layout.seg_x(l: Layout, at: (u64, u32)) -> f64 { l.bars[at.0].x + l.bars[at.0].segs[at.1].x }
+
+/// The chord or rest of a track at a time, or else the first one of its staff.
+priv fn Layout.cr_at(l: Layout, tick: ms_score.Fraction, track: u32) -> Option<(u64, u32)> {
+    let n = l.bar_of(tick)
+    let bar = l.bars[n]
+    let rtick = if bar.mmrest > 0 { ms_score.FRACTION_ZERO } else { tick.sub(bar.tick) }
+    let other: Option<(u64, u32)> = .None
+    for k in 0..bar.crs.len() {
+        let c = bar.crs[k]
+        if c.grace || c.track.to_u32() / 4 != track / 4 || bar.segs[c.seg].rtick != rtick { continue }
+        if c.track.to_u32() == track { return .Some((n, k.to_u32())) }
+        if other.is_none() { other = .Some((n, k.to_u32())) }
+    }
+    other
+}
+
+// Ends
+
+priv fn line_width(s: ms_score.Score, id: ms_score.ItemId) -> f64 { s.get_real(id, .LineWidth) * s.spatium(id) }
+
+priv fn hook(s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid) -> ms_score.HookType { ms_score.HookType.from_int(s.get_int(id, pid)) ?? .None }
+
+/// The pedal that starts where this one ends on the same staff (`Pedal::findNextInStaff`).
+priv fn next_pedal(s: ms_score.Score, l: Layout, id: ms_score.ItemId) -> ms_score.ItemId {
+    let end = s.spanner(id).tick2()
+    for k in l.lines_from(end)..l.lines.len() {
+        let o = l.lines[k]
+        if s.spanner(o).tick > end { break }
+        if o != id && s.kind(o) is .Pedal && s.spanner(o).tick == end && s.staff_of(o) == s.staff_of(id) { return o }
+    }
+    ms_score.NO_ITEM
+}
+
+/// Whether a pedal's slanted hook meets that of the next one.
+priv fn meets_next(s: ms_score.Score, l: Layout, id: ms_score.ItemId) -> bool {
+    if !(hook(s, id, .EndHookType) is .Hook45) { return false }
+    let next = next_pedal(s, l, id)
+    next.ok() && hook(s, next, .BeginHookType) is .Hook45
+}
+
+/// The middle of a chord's lowest note or of a rest, from its segment.
+priv fn Layout.middle(l: Layout, at: (u64, u32)) -> f64 {
+    let c = l.bars[at.0].crs[at.1]
+    let e = l.bars[at.0].els[c.notes]
+    if c.rest { e.pos.x + e.bbox.x + 0.5 * e.bbox.w } else { 0.5 * e.bbox.w }
+}
+
+/// Where a line starts, from the left of its system.
+priv fn Engraver.span_start(en: Engraver, s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> f64 {
+    let tick = s.spanner(id).tick
+    let n = l.bar_of(tick)
+    let x = l.bars[n].time_x(tick.sub(l.bars[n].tick))
+    match s.kind(id) {
+        .Pedal => {
+            if s.get_str(id, .BeginText) == "<sym>keyboardPedalPed</sym>" { return x - 0.5 * s.spatium(id) }
+            match hook(s, id, .BeginHookType) {
+                .Hook90 | .Hook90t => x + 0.5 * line_width(s, id)
+                .Hook45 => x + if l.cr_at(tick, s.track(id).to_u32()) is .Some(c) { l.middle(c) } else { 0.0 }
+                _ => x
+            }
+        }
+        .Volta => en.volta_start(s, l, sys, id)
+        .GradualTempoChange => {
+            let box = beside_rehearsal(s, l, sys, id, tick, true) ?? return x
+            x.max(box.right() + 0.5 * s.spatium(id) * s.get_real(id, .BeginFontSize) / 10.0)
+        }
+        _ => x
+    }
+}
+
+/// Where a line ends, from the left of its system.
+priv fn Engraver.span_end(en: Engraver, s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> f64 {
+    let q = s.spanner(id)
+    let tick = q.tick2()
+    let sp = s.spatium(id)
+    let n = l.bar_of(tick)
+    let x = l.bars[n].time_x(tick.sub(l.bars[n].tick))
+    match s.kind(id) {
+        .Hairpin => (if l.line_before(tick) is .Some(g) { l.seg_x(g) } else { x }) - sp
+        .Ottava => ottava_end(s, l, sys, id)
+        .Pedal => {
+            let next = next_pedal(s, l, id)
+            if next.ok() && hook(s, id, .EndHookType) is .Hook45 {
+                return x + if l.cr_at(tick, s.track(id).to_u32()) is .Some(c) { l.middle(c) } else { 0.0 }
+            }
+            if l.line_before(tick) is .Some(g) { return l.seg_x(g) - 0.75 * sp }
+            x - (if next.ok() { 1.25 } else { 0.75 }) * sp
+        }
+        .Volta => en.volta_end(s, l, sys, id)
+        .Trill | .Vibrato => en.trill_end(s, l, id)
+        _ => {
+            if s.kind(id) is .GradualTempoChange && beside_rehearsal(s, l, sys, id, tick, false) is .Some(box) {
+                return box.left() - 0.5 * sp * s.get_real(id, .EndFontSize) / 10.0
+            }
+            (if l.first_at(tick) is .Some(g) { l.seg_x(g).min(x) } else { x }) - sp
+        }
+    }
+}
+
+/// `Ottava::linePos`: a space beyond the last chord, but not into what follows.
+priv fn ottava_end(s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> f64 {
+    let tick = s.spanner(id).tick2()
+    let n = l.bar_of(tick)
+    if l.bars[n].tick == tick && l.bar_before(n) is .Some(k) { n = k }
+    let bar = l.bars[n]
+    let best: Option<u64> = .None
+    let last = ms_score.Fraction { num: -1, den: 1 }
+    for i in bar.order {
+        if !bar.segs[i].is_chord_rest() || bar.mmrest == 0 && bar.tick.add(bar.segs[i].rtick) >= tick { continue }
+        for k in 0..bar.crs.len() {
+            let c = bar.crs[k]
+            if c.seg != i || c.grace || c.track.to_u64() / ms_score.VOICES != s.staff_of(id) { continue }
+            let end = bar.tick.add(bar.segs[i].rtick).add(c.ticks)
+            if end >= last && end <= tick {
+                best = .Some(k)
+                last = end
+            }
+        }
+    }
+    let .Some(k) = best else { return 0.0 }
+    let c = bar.crs[k]
+    let right: f64 = -std.f64.MAX
+    for r in bar.shape(c.seg, c.staff.to_u64()) { if r.rect.h != 0.0 { right = right.max(r.rect.right()) } }
+    let x = bar.x + bar.segs[c.seg].x + right + s.spatium(id)
+    let next = l.bar_of(last)
+    if next < sys.last && l.bars[next].find_seg(ms_score.SEG_CHORD_REST, last.sub(l.bars[next].tick)) is .Some(g) {
+        x = x.min(l.seg_x((next, g)))
+    }
+    x - 0.5 * line_width(s, id)
+}
+
+/// `Trill::trillLinePos`: stops before clefs and grace notes.
+priv fn Engraver.trill_end(en: Engraver, s: ms_score.Score, l: Layout, id: ms_score.ItemId) -> f64 {
+    let q = s.spanner(id)
+    let tick = q.tick2()
+    let track = (if q.track2 == ms_score.NO_TRACK { s.track(id) } else { q.track2.to_u64() }).to_u32()
+    let n = l.bar_of(tick)
+    let x = l.bars[n].time_x(tick.sub(l.bars[n].tick))
+    let offset: f64 = 0.0
+    if l.first_at(tick) is .Some(g) {
+        x = l.seg_x(g)
+        let bar = l.bars[g.0]
+        for i in bar.order {
+            let c = bar.segs[i]
+            if !c.enabled || c.rtick != bar.segs[g.1].rtick || !c.is(ms_score.SEG_CLEF) { continue }
+            for e in bar.els {
+                if e.seg != i || !(e.kind is .Clef) || e.track.to_u32() != track { continue }
+                if e.ink is .Sym(sym) {
+                    let rects: Vec<ms_geom.Rect> = []
+                    en.glyphs.outline(sym, e.mag * en.scale, mut rects)
+                    let top: f64 = std.f64.MAX
+                    let edge: f64 = std.f64.MAX
+                    for r in rects { top = top.min(r.top()) }
+                    for r in rects { if ms_geom.real_eq(r.top(), top) { edge = edge.min(r.left()) } }
+                    offset = offset.max(x - (bar.x + c.x + e.pos.x) + e.pos.x + edge)
+                }
+            }
+            break
+        }
+    }
+    let bar = l.bars[n]
+    for c in bar.crs {
+        if !c.grace || c.grace_after || c.track.to_u32() != track || bar.tick.add(bar.segs[c.seg].rtick) != tick { continue }
+        offset = offset.max(x - (bar.x + bar.segs[c.seg].x + c.pos.x))
+    }
+    x - s.spatium(id) - offset
+}
+
+/// Box of a rehearsal mark that a tempo change stands beside, from the left of the system.
+priv fn beside_rehearsal(s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId, tick: ms_score.Fraction, start: bool) -> Option<ms_geom.Rect> {
+    if !s.get_bool(id, .TempoAlignRightOfRehearsalMark) { return .None }
+    for i in 0..sys.marks.list.len() {
+        let m = sys.marks.list[i]
+        if !(m.kind is .RehearsalMark) || m.track.to_u64() != s.track(id) || l.mark_tick(m) != tick || m.is(EL_ABOVE) != s.is_above(id) { continue }
+        let box = sys.marks.bbox(i).translated(m.pos)
+        let meets = if m.is(EL_ABOVE) { ms_geom.real_ge(box.bottom(), 0.0) } else { ms_geom.real_le(box.top(), 0.0) }
+        return if meets { .Some(box.translated(.{ x: m.origin.x, y: 0.0 })) } else { .None }
+    }
+    .None
+}
+
+/// When a mark of a segment is.
+fn Layout.mark_tick(l: Layout, m: Mark) -> ms_score.Fraction { l.bars[m.bar].tick.add(l.bars[m.bar].segs[m.seg].rtick) }
+
+// Voltas
+
+/// Left edge of a key signature as its cut-out leaves it, from the left of the system.
+priv fn Engraver.key_edge(en: Engraver, bar: Bar, seg: u32, staff: u64) -> Option<f64> {
+    for e in bar.els {
+        if e.seg != seg || e.staff.to_u64() != staff || !(e.kind is .Keysig) { continue }
+        if e.ink is .Syms { first, count, scale } && count > 0 {
+            let k = bar.syms[first]
+            return .Some(bar.x + bar.segs[seg].x + e.pos.x + k.pos.x + en.glyphs.anchor(k.sym, "cutOutNW", 1.0).x)
+        }
+    }
+    .None
+}
+
+/// The first enabled segment of a type in a measure.
+priv fn Bar.first_of(b: Bar, ty: ms_score.SegType) -> Option<u32> {
+    for i in b.order { if b.segs[i].enabled && b.segs[i].is(ty) { return .Some(i) } }
+    .None
+}
+
+priv fn Engraver.volta_start(en: Engraver, s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> f64 {
+    let tick = s.spanner(id).tick
+    let n = l.bar_of(tick)
+    let bar = l.bars[n]
+    let opens = n == sys.first_measure(l) && bar.tick == tick
+    let half = 0.5 * line_width(s, id)
+    let edge = if opens { half } else { -half }
+    if bar.tick == tick {
+        let line: Option<(u64, u32)> = .None
+        if bar.first_of(ms_score.SEG_START_REPEAT_BAR_LINE) is .Some(i) { line = .Some((n, i)) } else if !opens { line = l.line_before(tick) }
+        if line is .Some(g) {
+            if opens { return l.seg_x(g) + edge }
+            let x = l.seg_x(g) + l.bars[g.0].segs[g.1].width
+            if s.style.bool(.VoltaAlignEndLeftOfBarline) && l.bars[g.0].line_at(g.1, s.staff_of(id)) is .Some(e) && e.sub == ms_score.BarLineType.EndRepeat.to_int() {
+                return x - s.style.mm(.EndBarWidth) + half
+            }
+            return x + edge
+        }
+        if s.style.bool(.VoltaAlignStartBeforeKeySig) && bar.first_of(ms_score.SEG_KEY_SIG) is .Some(i) {
+            return (en.key_edge(bar, i, s.staff_of(id)) ?? (bar.x + bar.segs[i].x)) + edge
+        }
+    }
+    bar.time_x(tick.sub(bar.tick)) - s.style.mm(.BarNoteDistance) + edge
+}
+
+/// Where a volta goes on in a later system (`voltaMidEndSegmentStartX`).
+priv fn Engraver.volta_resume(en: Engraver, s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> f64 {
+    let n = sys.first_measure(l)
+    let bar = l.bars[n]
+    if s.measure(bar.item).repeat_start && bar.first_of(ms_score.SEG_START_REPEAT_BAR_LINE) is .Some(i) { return l.seg_x((n, i)) }
+    if !s.measure(bar.item).repeat_start && s.style.bool(.VoltaAlignStartBeforeKeySig) && bar.first_of(ms_score.SEG_KEY_SIG) is .Some(i) {
+        return en.key_edge(bar, i, s.staff_of(id)) ?? 0.0
+    }
+    first_note_x(s, l, sys, n)
+}
+
+priv fn Engraver.volta_end(en: Engraver, s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> f64 {
+    let tick = s.spanner(id).tick2()
+    let half = 0.5 * line_width(s, id)
+    let n = l.bar_of(tick)
+    let g = l.line_before(tick) ?? return l.bars[n].time_x(tick.sub(l.bars[n].tick))
+    let x = l.seg_x(g)
+    let bar = l.bars[g.0]
+    if g.0 + 1 == sys.last || g.0 == sys.last_measure(l) {
+        let staff = sys.staff_for(s, id) ?? return x
+        let right: f64 = -std.f64.MAX
+        for r in bar.shape(g.1, staff) { right = right.max(r.rect.right()) }
+        return x + (if right == -std.f64.MAX { 0.0 } else { right }) - half
+    }
+    if bar.line_at(g.1, s.staff_of(id)) is .Some(e) && (e.sub == ms_score.BarLineType.EndRepeat.to_int() || e.sub == ms_score.BarLineType.EndStartRepeat.to_int()) {
+        x += en.glyphs.width(.RepeatDot, en.scale) + s.style.mm(.RepeatBarlineDotSeparation)
+    }
+    x + half
+}
+
+fn System.last_measure(sys: System, l: Layout) -> u64 {
+    let n = sys.last - 1
+    while n > sys.first && l.bars[n].frame { n -= 1 }
+    n
+}
+
+// Shaping
+
+/// Properties of the text at one of a line's places.
+@derive(Copy)
+struct TextPids {
+    text: ms_score.Pid
+    face: ms_score.Pid
+    size: ms_score.Pid
+    style: ms_score.Pid
+    align: ms_score.Pid
+    position: ms_score.Pid
+    place: ms_score.Pid
+    offset: ms_score.Pid
+    scale: ms_score.Pid
+    symbols: ms_score.Pid
+}
+
+const BEGIN_TEXT: TextPids = TextPids {
+    text: .BeginText, face: .BeginFontFace, size: .BeginFontSize, style: .BeginFontStyle, align: .BeginTextAlign, position: .BeginTextPosition
+    , place: .BeginTextPlace, offset: .BeginTextOffset, scale: .BeginTextMusicalSymbolsScale, symbols: .BeginTextMusicSymbolsSize
+}
+const CONTINUE_TEXT: TextPids = TextPids {
+    text: .ContinueText, face: .ContinueFontFace, size: .ContinueFontSize, style: .ContinueFontStyle, align: .ContinueTextAlign
+    , position: .ContinueTextPosition, place: .ContinueTextPlace, offset: .ContinueTextOffset, scale: .ContinueTextMusicalSymbolsScale
+    , symbols: .ContinueTextMusicSymbolsSize
+}
+const END_TEXT: TextPids = TextPids {
+    text: .EndText, face: .EndFontFace, size: .EndFontSize, style: .EndFontStyle, align: .EndTextAlign, position: .EndTextPosition
+    , place: .EndTextPlace, offset: .EndTextOffset, scale: .EndTextMusicalSymbolsScale, symbols: .EndTextMusicSymbolsSize
+}
+
+/// Lays out one text of a line and says where it goes; nothing if it's empty.
+priv fn line_text(s: ms_score.Score, id: ms_score.ItemId, pids: TextPids, mut end: LineEnd) -> Option<TextBox> {
+    let place = ms_score.TextPlace.from_int(s.get_int(id, pids.place)) ?? .Auto
+    end.beside = place is .Auto | .Left
+    let text = s.get_str(id, pids.text)
+    if text.is_empty() { return .None }
+    let sp = s.spatium(id)
+    let t = TextStyle.from_line(s, id, pids)
+    let box = TextBox.lay_out(t, ms_score.parse_rich_text(text, t.base))
+    let mag = if s.is_system_object(id) { 1.0 } else { s.staff_mag(s.staff_of(id), s.spanner(id).tick) }
+    let pos = s.get_point(id, pids.offset).mul(sp * mag)
+    if s.kind(id) is .Volta && !s.is_above(id) { pos.y = box.bbox().h - pos.y }
+    end.label = .Some(LineLabel { bbox: box.bbox(), pos, position: t.position, valign: t.align.v })
+    .Some(box)
+}
+
+/// The style of one of a line's texts.
+fn TextStyle.from_line(s: ms_score.Score, id: ms_score.ItemId, pids: TextPids) -> TextStyle {
+    let base = ms_score.CharFormat { family: s.get_str(id, pids.face), size: s.get_real(id, pids.size), style: s.get_int(id, pids.style) }
+    let symbols: SymbolFont = if s.kind(id) is .Ottava | .Pedal {
+        .Music { family: dynamics_family(s.style), scale: s.get_real(id, pids.scale) }
+    } else {
+        .Text { family: s.style.str(.MusicalTextFont), size: s.get_real(id, pids.symbols) }
+    }
+    let t = TextStyle { base: move base, symbols: move symbols, scale: s.spatium(id) / DEFAULT_SPATIUM }
+    let wedge = s.kind(id) is .Hairpin && !s.is_line_hairpin(id)
+    if wedge {
+        let side: ms_score.AlignH = if pids.text == ms_score.Pid.EndText { .Right } else { .Left }
+        t.align = ms_score.Align { h: side, v: .Vcenter }
+        t.position = side
+    } else {
+        if s.get(id, pids.align) is .Align(a) { t.align = a }
+        t.position = ms_score.AlignH.from_int(s.get_int(id, pids.position)) ?? .Left
+    }
+    t
+}
+
+/// Shapes the part again after its end moved.
+priv fn Engraver.shape_span(en: Engraver, s: ms_score.Score, id: ms_score.ItemId, mut p: SpanPart) {
+    let sp = s.spatium(id)
+    if s.kind(id) is .Trill | .Vibrato {
+        let mag = s.staff_mag(s.staff_of(id), s.spanner(id).tick) * en.scale
+        let row = if s.kind(id) is .Trill {
+            trill_row(en.glyphs.font, ms_score.TrillType.from_int(s.get_int(id, .TrillType)) ?? .TrillLine, p.ends.first, p.to.x, mag)
+        } else {
+            vibrato_row(en.glyphs.font, ms_score.VibratoType.from_int(s.get_int(id, .VibratoType)) ?? .GuitarVibrato, p.to.x, mag)
+        }
+        p.shape = if s.kind(id) is .Trill { row.shape() } else { ms_geom.Shape.from_rect(row.bbox()) }
+        p.row = .Some(row)
+        return
+    }
+    if s.kind(id) is .Hairpin && !s.is_line_hairpin(id) {
+        let style = WedgeStyle {
+            cresc: s.hairpin_type(id) is .CrescHairpin, height: s.get_real(id, .HairpinHeight) * sp, cont_height: s.get_real(id, .HairpinContHeight) * sp
+            , width: s.style.sp(.HairpinLineWidth) * sp, spatium: sp, circled_tip: s.get_bool(id, .HairpinCircledtip)
+        }
+        let box = label_box(p.begin.label)
+        let end = label_box(p.end.label)
+        let w = Wedge.lay_out(style, p.ends, box, end, p.to)
+        p.line = LineSegment.lay_out(p.style, p.begin, p.end, p.to, true)
+        p.shape = ms_geom.Shape.from_rect(w.bbox)
+        p.wedge = .Some(w)
+        return
+    }
+    p.line = LineSegment.lay_out(p.style, p.begin, p.end, p.to, true)
+    if s.kind(id) is .Pedal && p.end.label is .Some(e) && p.line.count > 0 {
+        let x = p.to.x - e.bbox.w
+        if p.begin.label is .Some(b) { x = x.max(b.bbox.w) } else { x = x.max(0.0) }
+        p.line.end_at(x, p.style, p.begin, p.end)
+    }
+    p.shape = p.line.shape.clone()
+}
+
+priv fn label_box(l: Option<LineLabel>) -> ms_geom.Rect { if l is .Some(b) { b.bbox } else { ms_geom.Rect {} } }
+
+/// Builds the part of a line in a system, but for its place.
+priv fn Engraver.span_part(en: Engraver, s: ms_score.Score, id: ms_score.ItemId, part: ms_score.ItemId, ends: SpanEnds, to: ms_geom.Point) -> SpanPart {
+    let sp = s.spatium(id)
+    let p = SpanPart { part, ends, to, style: LineStyle { width: line_width(s, id) } }
+    if s.kind(id).is_text_line() {
+        p.style.kind = ms_score.LineType.from_int(s.get_int(id, .LineStyle)) ?? .Solid
+        p.style.dash = s.get_real(id, .DashLineLen)
+        p.style.gap = s.get_real(id, .DashGapLen)
+        p.style.below = !s.is_above(id)
+        p.style.diagonal = s.get_bool(id, .Diagonal)
+        p.style.visible = s.get_bool(id, .LineVisible)
+        p.style.text_gap = s.get_real(id, .GapBetweenTextAndLine) * sp
+        p.begin.hook = hook(s, id, .BeginHookType)
+        p.begin.here = ends.first
+        p.begin.hook_height = s.get_real(id, .BeginHookHeight) * sp
+        p.end.hook = hook(s, id, .EndHookType)
+        p.end.here = ends.last
+        p.end.hook_height = s.get_real(id, .EndHookHeight) * sp
+        p.begin.arrow = if p.begin.hook is .ArrowFilled {
+            .{ w: s.get_real(id, .BeginFilledArrowWidth) * sp, h: s.get_real(id, .BeginFilledArrowHeight) * sp }
+        } else {
+            .{ w: s.get_real(id, .BeginLineArrowWidth) * sp, h: s.get_real(id, .BeginLineArrowHeight) * sp }
+        }
+        p.end.arrow = if p.end.hook is .ArrowFilled {
+            .{ w: s.get_real(id, .EndFilledArrowWidth) * sp, h: s.get_real(id, .EndFilledArrowHeight) * sp }
+        } else {
+            .{ w: s.get_real(id, .EndLineArrowWidth) * sp, h: s.get_real(id, .EndLineArrowHeight) * sp }
+        }
+        p.text = line_text(s, id, if ends.first { BEGIN_TEXT } else { CONTINUE_TEXT }, mut p.begin)
+        if ends.last { p.end_text = line_text(s, id, END_TEXT, mut p.end) }
+    }
+    en.shape_span(s, id, mut p)
+    p
+}
+
+// In a system
+
+/// The first line that may reach a time.
+fn Layout.lines_from(l: Layout, tick: ms_score.Fraction) -> u64 {
+    let lo: u64 = 0
+    let hi = l.lines.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.line_ticks[mid].add(l.line_reach) < tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// A line's own settings in the system that is number `no` among those it runs through, if the user made any.
+priv fn part_item(s: ms_score.Score, l: Layout, id: ms_score.ItemId, sys: System) -> ms_score.ItemId {
+    let no: u64 = 0
+    let start = l.bar_of(s.spanner(id).tick)
+    let k = l.systems.len()
+    while k > 0 && sys.first > start {
+        k -= 1
+        if !l.systems[k].frame { no += 1 }
+        if l.systems[k].first <= start { break }
+    }
+    let kind = segment_kind(s.kind(id))
+    let c = s.first_child(id)
+    while c.ok() {
+        if s.kind(c) == kind {
+            if no == 0 { return c }
+            no -= 1
+        }
+        c = s.next(c)
+    }
+    ms_score.NO_ITEM
+}
+
+/// The side a trill is on, which its ornament decides (`TLayout::layoutTrillSegment`).
+priv fn trill_above(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let c = s.first_child(id)
+    while c.ok() {
+        if s.kind(c) is .Ornament {
+            match ms_score.ArticulationAnchor.from_int(s.get_int(c, .ArticulationAnchor)) ?? .Auto {
+                .Auto => {}
+                .Top => return true
+                _ => return false
+            }
+        }
+        c = s.next(c)
+    }
+    s.track(id) % 2 == 0
+}
+
+/// Adds the part of a line that is in the system to its marks, not yet clear of what is there.
+priv fn Engraver.add_span(en: Engraver, s: ms_score.Score, l: Layout, mut sys: System, id: ms_score.ItemId) -> Option<u64> {
+    let q = s.spanner(id)
+    let kind = s.kind(id)
+    let from = l.bars[sys.first_measure(l)].tick
+    let until = l.bars[sys.last_measure(l)].end_tick()
+    let tick = q.tick
+    let tick2 = q.tick2()
+    let on = kind is .Pedal && tick2 <= until && meets_next(s, l, id)
+    if tick >= until || tick2 < from || tick2 == from && !on { return .None }
+    let staff = sys.staff_for(s, id) ?? return .None
+    let own = s.staff_of(id)
+    let st = s.staff_type(own, tick)
+    match kind {
+        .Ottava => if st.is_tab() { return .None }
+        .Hairpin => if hidden_on_tab(s, st, (.HairpinShowTabCommon, .HairpinShowTabSimple)) { return .None }
+        .LetRing => if hidden_on_tab(s, st, (.LetRingShowTabCommon, .LetRingShowTabSimple)) { return .None }
+        .PalmMute => if hidden_on_tab(s, st, (.PalmMuteShowTabCommon, .PalmMuteShowTabSimple)) { return .None }
+        .Trill => { if l.cr_at(tick, s.track(id).to_u32()) is .Some(c) { staff = l.bars[c.0].crs[c.1].staff.to_u64() } }
+        _ => {}
+    }
+    let ends = SpanEnds { first: tick >= from, last: tick2 < until || tick2 == until && !on }
+    let x1 = if ends.first { en.span_start(s, l, sys, id) } else if kind is .Volta { en.volta_resume(s, l, sys, id) } else { first_note_x(s, l, sys, sys.first_measure(l)) }
+    let x2 = if ends.last { en.span_end(s, l, sys, id) } else { open_end_x(s, sys, l.bars[sys.last_measure(l)]) }
+
+    let part = part_item(s, l, id, sys)
+    let above = if kind is .Trill { trill_above(s, id) } else { s.is_above(id) }
+    let system = s.is_system_object(id)
+    let sp = s.spatium(id)
+    let f = l.bars[l.bar_of(if ends.first { tick } else { from })].faces[own]
+    let off = ms_geom.Point {}
+    if part.ok() && s.is_set(part, .Offset) {
+        off = s.get_point(part, .Offset).mul(s.offset_unit(id))
+    } else if kind is .Trill {
+        off = s.style.point(if above { .TrillPosAbove } else { .TrillPosBelow }).mul(sp)
+    } else if s.default(id, .Offset) is .Point(p) {
+        off = p.mul(s.offset_unit(id))
+    }
+    let to = ms_geom.Point.new(x2 - x1, 0.0)
+    if part.ok() {
+        let more = s.get_point(part, .Offset2).mul(s.style.spatium())
+        to = to.add(if s.get_bool(id, .Diagonal) { more } else { .{ x: more.x, y: 0.0 } })
+    }
+    let min = if part.ok() && s.is_set(part, .MinDistance) { s.get_real(part, .MinDistance) } else { s.style.sp(min_distance_style(s, id)) }
+    let gap = min * sp * if kind is .Hairpin && !system { f.mag } else { 1.0 }
+    let flags = item_flags(s, id)
+    if part.ok() && !s.get_bool(part, .Autoplace) { flags = flags & ~EL_SKYLINE }
+    sys.marks.list.push(Mark {
+        item: id, kind: segment_kind(kind), track: s.track(id).to_u32(), staff: staff.to_u32(), bar: NONE
+        , flags: flags | if above { EL_ABOVE } else { 0 }
+        , origin: .{ x: x1, y: f.y_offset * f.spatium }, pos: off.add(.{ x: 0.0, y: if above { 0.0 } else { f.height() } })
+        , ink: .Span(sys.marks.spans.len().to_u32()), gap
+    })
+    let own_part = en.span_part(s, id, part, ends, to)
+    sys.marks.spans.push(own_part)
+    .Some(sys.marks.list.len() - 1)
+}
+
+/// Whether lines of a kind keep out of the way of others; hidden ones do too, but nothing keeps out of theirs.
+priv fn moves_out(s: ms_score.Score, marks: Marks, i: u64) -> bool {
+    let part = marks.span_at(i).part
+    s.get_bool(marks.list[i].item, .Autoplace) && (!part.ok() || s.get_bool(part, .Autoplace)) && s.style.bool(.AutoplaceEnabled)
+}
+
+fn Marks.span_at(m: Marks, i: u64) -> view SpanPart { m.spans[if m.list[i].ink is .Span(k) { k.to_u64() } else { 0 }] }
+
+/// Places all lines of a group (`SystemLayout::processLines`).
+fn Engraver.place_lines(en: Engraver, s: ms_score.Score, l: Layout, mut sys: System, group: LineGroup) {
+    if l.lines.is_empty() { return }
+    let first = sys.marks.list.len()
+    let from = l.bars[sys.first_measure(l)].tick
+    let until = l.bars[sys.last_measure(l)].end_tick()
+    for k in l.lines_from(from)..l.lines.len() {
+        if l.line_ticks[k] >= until { break }
+        let id = l.lines[k]
+        if line_group(s.kind(id)) != .Some(group) { continue }
+        let i = en.add_span(s, l, mut sys, id) ?? continue
+        if group is .Hairpins { snap_hairpin(s, l, mut sys, i) }
+        if group is .Tempo { en.snap_tempo(s, l, mut sys, i, first) }
+        if group is .Hairpins | .Tempo { en.reshape(s, mut sys, i) }
+        if moves_out(s, sys.marks, i) { let _ = clear_way(mut sys, i, 0.0) }
+    }
+    let last = sys.marks.list.len()
+    if group is .Pedals { level_lines(s, mut sys, first) }
+    if group is .Others { part_vibrato(s, mut sys, first) }
+    for i in first..last { if sys.marks.list[i].is(EL_SKYLINE) { sys.show_span(i) } }
+    if group is .Voltas { align_voltas(s, l, mut sys, first) }
+}
+
+priv fn Engraver.reshape(en: Engraver, s: ms_score.Score, mut sys: System, i: u64) {
+    if sys.marks.list[i].ink is .Span(k) { en.shape_span(s, sys.marks.list[i].item, mut sys.marks.spans[k]) }
+}
+
+/// Lines count on both sides of the staff.
+priv fn System.show_span(mut sys: System, i: u64) {
+    let m = sys.marks.list[i]
+    let shape = sys.marks.shape(i)
+    shape.translate(m.at())
+    for e in shape.elements { sys.staves[m.staff].skyline.add(ms_geom.ShapeElement { flags: e.flags, ..sys.marks.part(i, e.rect) }) }
+}
+
+/// Pedals of a staff share their height.
+priv fn level_lines(s: ms_score.Score, mut sys: System, first: u64) {
+    let last = sys.marks.list.len()
+    let count: u64 = 0
+    for i in first..last { if moves_out(s, sys.marks, i) { count += 1 } }
+    if count < 2 { return }
+    let default: Option<f64> = .None
+    for i in first..last {
+        if !moves_out(s, sys.marks, i) { continue }
+        let m = sys.marks.list[i]
+        if default.is_none() { default = .Some(m.origin.y + m.pos.y - line_offset(s, sys.marks, i)) }
+    }
+    let ys: Vec<(u64, f64)> = []
+    for i in first..last {
+        let m = sys.marks.list[i]
+        if !moves_out(s, sys.marks, i) || is_moved(s, sys.marks, i) { continue }
+        let y: f64 = -std.f64.MAX
+        for k in first..last {
+            let o = sys.marks.list[k]
+            if o.staff != m.staff || o.is(EL_ABOVE) != m.is(EL_ABOVE) || !o.is(EL_VISIBLE) || !moves_out(s, sys.marks, k) { continue }
+            y = y.max(o.origin.y + o.pos.y - line_offset(s, sys.marks, k))
+        }
+        if y == -std.f64.MAX { y = default ?? y }
+        ys.push((i, y + line_offset(s, sys.marks, i) - m.origin.y))
+    }
+    for (i, y) in ys { sys.marks.list[i].pos.y = y }
+}
+
+/// Whether the user moved the part of a line.
+fn is_moved(s: ms_score.Score, marks: Marks, i: u64) -> bool {
+    let part = marks.span_at(i).part
+    part.ok() && s.is_set(part, .Offset)
+}
+
+/// The part of a line's height that is its offset.
+priv fn line_offset(s: ms_score.Score, marks: Marks, i: u64) -> f64 {
+    let id = marks.list[i].item
+    let part = marks.span_at(i).part
+    if is_moved(s, marks, i) { return s.get_point(part, .Offset).y * s.offset_unit(id) }
+    if s.default(id, .Offset) is .Point(p) { p.y * s.offset_unit(id) } else { 0.0 }
+}
+
+/// Harmonic marks go outside of the vibrato that starts with them.
+priv fn part_vibrato(s: ms_score.Score, mut sys: System, first: u64) {
+    let i = first + 1
+    while i < sys.marks.list.len() {
+        let a = sys.marks.list[i - 1]
+        let b = sys.marks.list[i]
+        let both = a.is(EL_VISIBLE) && b.is(EL_VISIBLE) && ms_geom.real_eq(a.at().x, b.at().x)
+        if both && (a.kind is .HarmonicMarkSegment && b.kind is .VibratoSegment || a.kind is .VibratoSegment && b.kind is .HarmonicMarkSegment) {
+            let (mark, vibrato) = if a.kind is .HarmonicMarkSegment { (i - 1, i) } else { (i, i - 1) }
+            sys.marks.list[mark].pos.y += sys.marks.bbox(vibrato).bottom() - sys.marks.bbox(mark).bottom() + sys.marks.bbox(mark).top()
+            i += 1
+        }
+        i += 1
+    }
+}
+
+/// Voltas in a row share their height.
+priv fn align_voltas(s: ms_score.Score, l: Layout, mut sys: System, first: u64) {
+    let last = sys.marks.list.len()
+    let done: Vec<u64> = []
+    for i in first..last {
+        if done.contains(i) { continue }
+        let row: Vec<u64> = [i]
+        let end = s.spanner(sys.marks.list[i].item).tick2()
+        for k in i + 1..last {
+            let q = s.spanner(sys.marks.list[k].item)
+            if sys.marks.list[k].staff == sys.marks.list[i].staff && q.tick == end {
+                row.push(k)
+                end = q.tick2()
+            }
+        }
+        if row.len() < 2 { continue }
+        align_group(s, mut sys, row)
+        for k in row { done.push(k) }
+    }
+}
+
+// Chains
+
+fn Marks.link(mut m: Marks, before: u64, after: u64) {
+    m.list[after].before = before.to_u32()
+    m.list[before].after = after.to_u32()
+}
+
+/// The dynamic or expression that a hairpin starts or ends with.
+priv fn loud_mark(s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId, tick: ms_score.Fraction, start: bool) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..sys.marks.list.len() {
+        let m = sys.marks.list[i]
+        if !(m.kind is .Dynamic | .Expression) || !m.is(EL_SKYLINE) || m.track.to_u64() != s.track(id) || l.mark_tick(m) != tick { continue }
+        if m.is(EL_ABOVE) != s.is_above(id) || s.voice_assignment(m.item) != s.voice_assignment(id) { continue }
+        if best is .Some(b) {
+            // Dynamics come before expressions, and those at the end of what is before first.
+            let first = comes_first(s, sys.marks.list[b], m)
+            if first == start { best = .Some(i) }
+        } else {
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+priv fn comes_first(s: ms_score.Score, a: Mark, b: Mark) -> bool {
+    if !(a.kind == b.kind) { return a.kind is .Dynamic }
+    if !(a.kind is .Dynamic) { return true }
+    s.get_bool(a.item, .AnchorToEndOfPrevious) || !s.get_bool(b.item, .AnchorToEndOfPrevious)
+}
+
+/// Links a hairpin to the dynamics at its ends and makes room for them (`TLayout::manageHairpinSnapping`).
+priv fn snap_hairpin(s: ms_score.Score, l: Layout, mut sys: System, i: u64) {
+    let id = sys.marks.list[i].item
+    let q = s.spanner(id)
+    let .Span(k) = sys.marks.list[i].ink else { return }
+    let ends = sys.marks.spans[k].ends
+    let f = l.bars[l.bar_of(q.tick)].faces[s.staff_of(id)]
+    let room = s.style.mm(.AutoplaceHairpinDynamicsDistance) * f.mag
+    if ends.first {
+        let snap = s.get_bool(id, .SnapBefore)
+        if loud_mark(s, l, sys, id, q.tick, true) is .Some(d) {
+            if snap { sys.marks.link(d, i) }
+            if snap || sys.marks.list[d].kind is .Dynamic {
+                let m = sys.marks.list[i]
+                let least = sys.marks.list[d].at().x + sys.marks.bbox(d).right() + room
+                // The place without the user's offset is what moves.
+                let own = m.at().x - span_offset_x(s, sys.marks, i)
+                if own < least {
+                    sys.marks.list[i].pos.x += least - own
+                    sys.marks.spans[k].to.x -= least - own
+                }
+            }
+        } else if snap {
+            for o in 0..i {
+                let m = sys.marks.list[o]
+                if !(m.kind is .HairpinSegment) || !m.is(EL_SKYLINE) || m.track != sys.marks.list[i].track || m.is(EL_ABOVE) != sys.marks.list[i].is(EL_ABOVE) { continue }
+                if s.spanner(m.item).tick2() != q.tick || s.voice_assignment(m.item) != s.voice_assignment(id) || !s.get_bool(m.item, .SnapAfter) { continue }
+                sys.marks.link(o, i)
+                break
+            }
+        }
+    }
+    if !ends.last || q.ticks.is_zero() { return }
+    let d = loud_mark(s, l, sys, id, q.tick2(), false) ?? return
+    let snap = s.get_bool(id, .SnapAfter)
+    if snap { sys.marks.link(i, d) }
+    if !snap && !(sys.marks.list[d].kind is .Dynamic) { return }
+    let most = sys.marks.list[d].at().x + sys.marks.bbox(d).left() - room
+    let more = most - (sys.marks.list[i].at().x + sys.marks.spans[k].to.x)
+    if more < 0.0 || snap && more > 3.0 * s.spatium(id) { sys.marks.spans[k].to.x += more }
+}
+
+priv fn span_offset_x(s: ms_score.Score, marks: Marks, i: u64) -> f64 {
+    let id = marks.list[i].item
+    if is_moved(s, marks, i) { return s.get_point(marks.span_at(i).part, .Offset).x * s.offset_unit(id) }
+    if s.default(id, .Offset) is .Point(p) { p.x * s.offset_unit(id) } else { 0.0 }
+}
+
+/// Runs a tempo change up to the next one, or the tempo that follows (`manageTempoChangeSnapping`).
+priv fn Engraver.snap_tempo(en: Engraver, s: ms_score.Score, l: Layout, mut sys: System, i: u64, first: u64) {
+    let m = sys.marks.list[i]
+    let q = s.spanner(m.item)
+    if q.tick != l.bars[sys.first_measure(l)].tick {
+        for o in first..i {
+            let b = sys.marks.list[o]
+            if !b.is(EL_VISIBLE) || b.track != m.track || b.is(EL_ABOVE) != m.is(EL_ABOVE) || s.spanner(b.item).tick2() != q.tick || !s.get_bool(b.item, .SnapAfter) { continue }
+            sys.marks.link(o, i)
+            let size = s.get_real(m.item, .BeginFontSize)
+            en.shape_span(s, m.item, mut sys.marks.spans[m.ink.span()])
+            run_to(s, l, mut sys, o, i, size)
+            en.reshape(s, mut sys, o)
+            if moves_out(s, sys.marks, o) { let _ = clear_way(mut sys, o, 0.0) }
+            break
+        }
+    }
+    if !s.get_bool(m.item, .SnapAfter) { return }
+    for o in 0..first {
+        let t = sys.marks.list[o]
+        if !(t.kind is .TempoText) || !t.is(EL_VISIBLE) || t.track != m.track || t.is(EL_ABOVE) != m.is(EL_ABOVE) || l.mark_tick(t) != q.tick2() { continue }
+        sys.marks.link(i, o)
+        run_to(s, l, mut sys, i, o, s.get_real(t.item, .FontSize))
+        break
+    }
+}
+
+priv fn run_to(s: ms_score.Score, l: Layout, mut sys: System, i: u64, next: u64, size: f64) {
+    let m = sys.marks.list[i]
+    if beside_rehearsal(s, l, sys, m.item, s.spanner(m.item).tick2(), false).is_some() { return }
+    let most = sys.marks.list[next].at().x + sys.marks.bbox(next).left() - s.spatium(m.item) * size / 10.0
+    sys.marks.spans[m.ink.span()].to.x = most - m.at().x
+}
+
+priv fn MarkInk.span(k: MarkInk) -> u64 { if k is .Span(i) { i.to_u64() } else { 0 } }
+
+// Drawing
+
+fn draw_span(s: ms_score.Score, id: ms_score.ItemId, t: SpanPart, mut p: ms_draw.Painter) {
+    let color = s.color(id).argb()
+    if t.row is .Some(row) {
+        p.set_pen(ms_draw.Pen { color })
+        row.draw(mut p, ms_geom.Point {})
+        return
+    }
+    if t.text is .Some(box) && t.begin.label is .Some(at) { draw_label(box, at.pos, color, mut p) }
+    if t.end_text is .Some(box) && t.end.label is .Some(at) { draw_label(box, .{ x: t.line.end_text_x + at.pos.x, y: at.pos.y }, color, mut p) }
+    if !t.style.visible { return }
+    if t.wedge is .Some(w) {
+        let mag = if s.is_system_object(id) { 1.0 } else { s.staff_mag(s.staff_of(id), s.spanner(id).tick) }
+        w.draw(mut p, s.hairpin_type(id) is .CrescHairpin, t.style, t.style.width * mag, color)
+    } else {
+        t.line.draw(mut p, t.style, t.begin, t.end, color)
+    }
+}
+
+priv fn draw_label(t: TextBox, at: ms_geom.Point, color: u32, mut p: ms_draw.Painter) {
+    p.translate(at.x, at.y)
+    t.draw(mut p, TextFrame {}, color, color)
+    p.translate(-at.x, -at.y)
+}
