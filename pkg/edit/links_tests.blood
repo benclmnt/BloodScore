@@ -1,0 +1,197 @@
+namespace ms_edit
+
+/// Items on notes and chords, and measure repeats, which `music` leaves out.
+fn hangings(s: ms_score.Score) -> str {
+    let out = ""
+    let m = s.first_measure()
+    while m.ok() {
+        for i in 0..s.staves.len() { out.push("${s.measure_staves[s.measure(m).row.to_u64() + i].repeat_count} ") }
+        out.push("\n")
+        m = s.next_measure(m)
+    }
+    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        for t in 0..s.ntracks() {
+            let cr = s.el(seg, t)
+            if !cr.ok() { continue }
+            out.push("${s.tick(seg)} $t ${s.kind(cr).index()}:")
+            hangs_on(s, cr, mut out)
+            out.push("\n")
+        }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    out
+}
+
+fn hangs_on(s: ms_score.Score, id: ms_score.ItemId, mut out: str) {
+    let c = s.first_child(id)
+    while c.ok() {
+        let k = s.kind(c)
+        if !is_derived(k) && !s.is_generated(c) {
+            out.push(" ${k.index()}/${s.item(c).sub}${s.get_str(c, .Text)}")
+            hangs_on(s, c, mut out)
+        }
+        c = s.next(c)
+    }
+}
+
+/// The score and the parts inside it, as files up to version 4 had them.
+fn nested(path: str) -> Vec<ms_score.Score> needs { std.sys.Fs } fails { std.sys.IoError, ms_mscx.Error, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let out: Vec<ms_score.Score> = [ms_mscx.load(path, std.bytes.of_str(text), true)?]
+    let chunks = text.split("\n    <Score>")
+    for i in 1..chunks.len() {
+        let body = chunks[i].split("\n      </Score>")[0]
+        out.push(ms_mscx.load(path, std.bytes.of_str("<museScore version=\"4.70\"><Score>$body</Score></museScore>"), true)?)
+    }
+    for s in mut out { s.rebuild_timeline() }
+    out
+}
+
+/// Edits file `from` with its parts, and compares all scores with file `to`.
+fn compare_parts(root: str, from: str, to: str, mut failed: Vec<str>, edit: (mut Editor) -> ()) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, ms_mscx.Error, std.Malformed } {
+    let e = open("$root/$from.mscx")?
+    e.doc.add_missing_excerpts()
+    for s in mut e.doc.scores { s.rebuild_timeline() }
+    let before = dump_doc(e.doc)
+    e.run("edit", edit)
+    let want = nested("$root/$to.mscx")?
+    let ok = want.len() == e.doc.scores.len()
+    for i in 0..std.num.min(want.len(), e.doc.scores.len()) {
+        let (a, b) = ("${music(e.doc.scores[i])}${hangings(e.doc.scores[i])}", "${music(want[i])}${hangings(want[i])}")
+        if a == b { continue }
+        ok = false
+        std.sys.Stdio.write_out("$to, score $i\n${differences(a, b)}")?
+    }
+    if !ok { failed.push(to.clone()) }
+    check_undo(mut e, before)
+}
+
+/// The highest note of the chord at `tick` in the first voice.
+fn top_note(e: Editor, tick: ms_score.Fraction) -> ms_score.ItemId {
+    let notes = notes_of(e.s(), cr_at(e.s(), tick, 0))
+    notes[notes.len() - 1]
+}
+
+/// Adds an item to that note, or to its chord.
+fn put_on_note(mut e: Editor, kind: ms_score.ElementType, sub: u16) -> ms_score.ItemId {
+    let note = top_note(e, ms_score.Fraction { num: 1, den: 4 })
+    let x = e.create(kind, 0)
+    e.edit_item(x) { mut i => i.sub = sub }
+    let on = if kind is .Chordline { e.s().parent(note) } else { note }
+    e.add(on, x)
+    x
+}
+
+/// The first item of a kind on the first note or chord that has one.
+fn first_of(s: ms_score.Score, kind: ms_score.ElementType) -> ms_score.ItemId {
+    for i in 1..s.items.len() {
+        let id: ms_score.ItemId = std.arena.Ordinal.of(i)
+        if s.kind(id) == kind && alive_in(s, id) { return id }
+    }
+    ms_score.NO_ITEM
+}
+
+test "reference: edits reach the parts" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("EDIT_TEST_DATA") is .Some(data) {
+            let root = "$data/parts_data"
+            let bad: Vec<str> = []
+            compare_parts(root, "part-all", "part-all-appendmeasures", mut bad) { mut e => e.append_measures(1) }?
+            compare_parts(root, "part-all", "part-all-insertmeasures", mut bad) { mut e => { let _ = e.insert_measure(e.s().first_measure(), InsertOptions {}) } }?
+            compare_parts(root, "part-empty", "part-breath-add", mut bad) { mut e =>
+                let b = e.create(.Breath, 0)
+                e.edit_item(b) { mut i => i.sub = ms_score.SymId.BreathMarkComma.index().to_u16() }
+                let seg = e.get_segment(e.s().first_measure(), ms_score.SEG_BREATH, ms_score.Fraction { num: 2, den: 4 })
+                e.add(seg, b)
+            }?
+            compare_parts(root, "part-empty", "part-fingering-add", mut bad) { mut e =>
+                let f = put_on_note(mut e, .Fingering, 0)
+                e.set(f, .Text, .Str("3"))
+            }?
+            compare_parts(root, "part-empty", "part-symbol-add", mut bad) { mut e => { let _ = put_on_note(mut e, .Symbol, ms_score.SymId.GClef.index().to_u16()) } }?
+            compare_parts(root, "part-empty", "part-chordline-add", mut bad) { mut e => { let _ = put_on_note(mut e, .Chordline, 1) } }?
+            compare_parts(root, "part-breath-add", "part-breath-del", mut bad) { mut e => e.delete(first_of(e.s(), .Breath)) }?
+            compare_parts(root, "part-fingering", "part-fingering-del", mut bad) { mut e => e.delete(first_of(e.s(), .Fingering)) }?
+            compare_parts(root, "part-symbol", "part-symbol-del", mut bad) { mut e => e.delete(first_of(e.s(), .Symbol)) }?
+            compare_parts(root, "part-chordline", "part-chordline-del", mut bad) { mut e => e.delete(first_of(e.s(), .Chordline)) }?
+            compare_parts(root, "part-measure-repeat", "part-measure-repeat-del", mut bad) { mut e =>
+                let m = nth(e, 2)
+                e.delete(cr_at(e.s(), e.s().measure(m).tick, 0))
+            }?
+            assert bad.is_empty()
+        }
+    }
+}
+
+/// A bar of quarters and two of rests, with nothing to undo.
+fn tune() -> Editor { Editor.new(ms_score.Doc.new(melody([60, 64, 67, 72]).doc.scores[0].clone())) }
+
+/// What an edit does on one of two staves with the same music: enters, ties, slurs, marks, and takes things away.
+fn work_on(mut e: Editor, track: u64) {
+    let staff = track / ms_score.VOICES
+    e.run("pitch") { mut e =>
+        e.select(face_of(e.s(), cr_at(e.s(), quarter(1), track)))
+        e.up_down(true, .Octave)
+    }
+    e.run("silence") { mut e => e.delete(cr_at(e.s(), quarter(2), track)) }
+    e.run("slur") { mut e => { let _ = e.add_slur(cr_at(e.s(), quarter(0), track), cr_at(e.s(), quarter(1), track)) } }
+    e.run("mark") { mut e => { let _ = e.add_mark(cr_at(e.s(), quarter(0), track), .Articulation, .ArticStaccatoAbove) } }
+    e.run("words") { mut e => { let _ = e.add_lyrics(cr_at(e.s(), quarter(0), track), 0, "la") } }
+    e.run("measure") { mut e => { let _ = e.insert_measure(e.s().first_measure(), InsertOptions {}) } }
+    e.run("again") { mut e => e.append_measures(1) }
+    e.run("meter") { mut e => { let _ = e.add_time_sig(e.s().first_measure(), staff, time_sig(3, 4), false) } }
+    e.run("less") { mut e => e.remove_measures(e.s().first_measure(), e.s().first_measure()) }
+}
+
+test "an edit of one linked staff shows on the other" {
+    for staff in [0u64, 1] {
+        let e = tune()
+        let _ = e.doc.add_linked_staff(0, 0, ms_score.StaffType {})
+        e.doc.scores[0].rebuild_timeline()
+        assert e.s().staves[0].link != 0 && e.s().staves[0].link == e.s().staves[1].link
+        assert voice_text(e.s(), 4) == voice_text(e.s(), 0)
+        let before = dump_doc(e.doc)
+        let was = voice_text(e.s(), 0)
+        work_on(mut e, staff * ms_score.VOICES)
+        assert voice_text(e.s(), 0) != was
+        assert voice_text(e.s(), 4) == voice_text(e.s(), 0)
+        let slurs: u64 = 0
+        for id in e.s().spanners { if e.s().kind(id) is .Slur { slurs += 1 } }
+        assert slurs == 2
+        check_undo(mut e, before)
+    }
+}
+
+test "an edit of a part reaches the score and its other parts" {
+    let e = tune()
+    let _ = e.doc.add_excerpt("One", [0])
+    let _ = e.doc.add_excerpt("Two", [0])
+    for s in mut e.doc.scores { s.rebuild_timeline() }
+    let before = dump_doc(e.doc)
+    e.view.cur = 1
+    work_on(mut e, 0)
+    assert music(e.doc.scores[0]) == music(e.doc.scores[1])
+    assert music(e.doc.scores[2]) == music(e.doc.scores[1]) && voice_text(e.s(), 0) != "60:4 64:4 67:4 72:4"
+    while e.can_undo() { e.undo() }
+    assert dump_doc(e.doc) == before
+}
+
+test "place and appearance follow the score until the part has its own" {
+    let e = tune()
+    let _ = e.doc.add_excerpt("One", [0])
+    for s in mut e.doc.scores { s.rebuild_timeline() }
+    let mark = ms_score.NO_ITEM
+    e.begin("mark")
+    mark = e.add_mark(cr_at(e.s(), ms_score.FRACTION_ZERO, 0), .Articulation, .ArticStaccatoAbove)
+    e.end()
+    let twin = first_of(e.doc.scores[1], .Articulation)
+    e.run("hide") { mut e => e.set(mark, .Visible, .Bool(false)) }
+    assert twin.ok() && !e.doc.scores[1].is_visible(twin)
+    e.view.cur = 1
+    e.run("show") { mut e => e.set(twin, .Visible, .Bool(true)) }
+    assert !e.doc.scores[0].is_visible(mark)
+    e.view.cur = 0
+    e.run("color") { mut e => e.set(mark, .Color, .Color(ms_score.Color { rgba: 0xff0000ff })) }
+    assert e.doc.scores[1].color(twin) == ms_score.BLACK && e.doc.scores[1].is_visible(twin)
+}

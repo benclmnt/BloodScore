@@ -1,0 +1,948 @@
+namespace ms_edit
+
+// Staves that show the same music: linked staves of a score, and a score and its parts. An action edits one
+// score; its end takes the changes in the journal over to the items linked to those that changed, as part
+// of the same action (Score::undoAddElement, undoAddCR, undoRemoveElement, EngravingItem::propertyPropagation).
+
+/// Time put into the score at `tick`, or taken out if `len` is negative. `first` is the measure after it.
+@derive(Copy)
+struct Inserted {
+    tick: ms_score.Fraction
+    len: ms_score.Fraction
+    first: ms_score.ItemId
+}
+
+/// An item the action touched, with what it was like before.
+struct Touched {
+    id: ms_score.ItemId
+    /// It was in the score before the action.
+    was: bool
+    old_track: u16
+    old_sub: u16
+    /// Its place in the score may have changed.
+    placed: bool = false
+    /// Its payload changed, other than through a property.
+    row: bool = false
+    pids: Vec<ms_score.Pid> = []
+}
+
+/// What an action did to the score it edited.
+struct Journal {
+    items: Vec<Touched> = []
+    /// Item -> position in `items`.
+    index: Map<u32, u64>
+    /// The measures and frames as they were, if some were added or removed.
+    measures: Option<Vec<ms_score.ItemId>> = .None
+    measure_staves: Vec<(ms_score.ItemId, u64)> = []
+    /// Parts whose instruments changed.
+    parts: Vec<u64> = []
+    /// Keys and chord names changed for the score is now shown at another pitch, which is its own affair.
+    renamed: bool = false
+}
+
+/// A staff that shows the music of staff `from` of the edited score.
+struct Twin {
+    from: u64
+    staff: u64
+    /// Track for each voice, or `NO_TRACK` if it isn't shown.
+    tracks: Vec<u16>
+    /// It isn't the same staff of its part, so it goes without what players read once.
+    other: bool
+}
+
+/// Changes on their way from the edited score to score `to`, which may be the same one.
+struct Follow {
+    from: u64
+    to: u64
+    twins: Vec<Twin>
+    /// Measure or frame -> the one of `to` for the same bar.
+    bars: Map<u32, ms_score.ItemId>
+    /// Link -> items of `to` that have it.
+    mates: Map<u32, Vec<ms_score.ItemId>>
+}
+
+/// Where a counterpart belongs.
+@derive(Copy)
+struct Place {
+    /// A segment's type and offset for what stands in one of `measure`, else the parent itself.
+    measure: ms_score.ItemId = ms_score.NO_ITEM
+    ty: ms_score.SegType = ms_score.SEG_CHORD_REST
+    rtick: ms_score.Fraction = ms_score.FRACTION_ZERO
+    parent: ms_score.ItemId = ms_score.NO_ITEM
+    track: u64 = 0
+}
+
+fn gone(s: ms_score.Score, id: ms_score.ItemId) -> bool { (s.item(id).flags & ms_score.REMOVED) != 0 }
+
+/// Lines and two-chord tremolos, which join items that must be there first.
+fn joins(k: ms_score.ElementType) -> bool { (k.is_spanner() && !(k is .LaissezVib | .PartialTie)) || k is .TremoloTwochord }
+
+/// Made anew by layout, or by `refresh_accidentals`.
+fn is_derived(k: ms_score.ElementType) -> bool { k is .Accidental | .Stem | .Hook | .StemSlash | .Notedot | .Beam | .Segment }
+
+// ---------------------------------------------------------------- what happened
+
+fn Journal.touch(mut j: Journal, id: ms_score.ItemId, item: ms_score.Item, was: bool) -> u64 {
+    if j.index.lookup(id.raw) is .Some(at) { return at }
+    j.items.push(Touched { id, was, old_track: item.track, old_sub: item.sub })
+    j.index.insert(id.raw, j.items.len() - 1)
+    j.items.len() - 1
+}
+
+/// Whether the action made this item.
+fn Journal.is_new(j: Journal, id: ms_score.ItemId) -> bool {
+    if j.index.lookup(id.raw) is .Some(at) { !j.items[at].was } else { false }
+}
+
+/// The changes of the open action to the edited score. None if there are none to follow: an action that edits
+/// several scores, or arranges the staves of one, sees to all of them itself.
+fn Editor.journal(e: Editor) -> Option<Journal> {
+    let .Some(m) = e.history.pending() else { return .None }
+    let j = Journal { index: Map.new<u32, u64>() }
+    let n = m.ops.len()
+    if n == 0 { return .None }
+    for i in 0..n {
+        if m.ops[i].score.to_u64() != e.view.cur { return .None }
+        match m.ops[i].what {
+            .Item { id, item } => {
+                let at = j.touch(id, item, (item.flags & ms_score.REMOVED) == 0)
+                // The record that goes with a property.
+                if i + 1 < n && m.ops[i + 1].what is .Prop { id: other, .. } && other == id { continue }
+                j.items[at].placed = true
+            }
+            .Row { id, .. } => {
+                let at = j.touch(id, e.s().item(id), true)
+                if i + 2 < n && m.ops[i + 2].what is .Prop { id: other, .. } && other == id && m.ops[i + 1].what is .Item { .. } { continue }
+                j.items[at].row = true
+            }
+            .Prop { id, pid, .. } => {
+                let at = j.touch(id, e.s().item(id), true)
+                if !j.items[at].pids.contains(pid) { j.items[at].pids.push(pid) }
+            }
+            .MeasureStaff { measure, staff, .. } => if !j.measure_staves.contains((measure, staff)) { j.measure_staves.push((measure, staff)) }
+            .Measures(list) => if j.measures.is_none() { j.measures = .Some(list.clone()) }
+            .Part { at, .. } => if !j.parts.contains(at) { j.parts.push(at) }
+            .Staves(_) => return .None
+            .ConcertPitch(_) => j.renamed = true
+            _ => {}
+        }
+    }
+    if j.renamed {
+        for t in mut j.items {
+            if !(e.s().kind(t.id) is .Keysig | .Harmony) { continue }
+            t.placed = false
+            t.row = false
+        }
+    }
+    .Some(move j)
+}
+
+/// Whether any staff of the edited score is shown elsewhere too.
+fn Editor.has_links(e: Editor) -> bool {
+    if e.doc.scores.len() > 1 { return true }
+    let staves = e.s().staves.len()
+    for i in 0..staves {
+        let link = e.s().staves[i].link
+        if link == 0 { continue }
+        for k in i + 1..staves { if e.s().staves[k].link == link { return true } }
+    }
+    false
+}
+
+/// Takes what the open action changed over to everything linked to it.
+fn Editor.follow_links(mut e: Editor) {
+    let inserted = std.mem.take(mut e.inserted)
+    if !e.has_links() { return }
+    let .Some(j) = e.journal() else { return }
+    let from = e.view.cur
+    if from != 0 { e.part_goes_alone(j) }
+    let top: u32 = e.doc.last_link
+    for s in e.doc.scores {
+        for i in s.items { top = std.num.max(top, i.link) }
+        for staff in s.staves { top = std.num.max(top, staff.link) }
+    }
+    e.doc.last_link = top
+    for to in 0..e.doc.scores.len() {
+        let twins = twins_of(e.doc, from, to)
+        if to == from && twins.is_empty() { continue }
+        let f = Follow { from, to, twins, bars: Map.new<u32, ms_score.ItemId>(), mates: Map.new<u32, Vec<ms_score.ItemId>>() }
+        f.find_mates(e.doc, j)
+        e.view.cur = to
+        e.follow_into(mut f, j, inserted)
+        e.settle()
+        e.refresh_accidentals()
+        e.rebind_spanners()
+        e.view.cur = from
+    }
+    // What the calls above inserted elsewhere is no news.
+    e.inserted.clear()
+}
+
+/// Appearance and place of what a part shows are its own once they change there.
+fn Editor.part_goes_alone(mut e: Editor, j: Journal) {
+    for t in j.items {
+        if !t.was || e.s().item(t.id).link == 0 { continue }
+        for pid in t.pids {
+            if ms_score.PROPS[pid.index()].link { continue }
+            match ms_score.PROPS[pid.index()].group {
+                .Position => e.set(t.id, .PositionLinkedToMaster, .Bool(false))
+                .Appearance => e.set(t.id, .AppearanceLinkedToMaster, .Bool(false))
+                _ => {}
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- counterparts
+
+/// The track of score `to` for voice `v` of staff `i` of score `from` on staff `k` (Staff::getLinkedTrackInStaff).
+fn linked_track(d: ms_score.Doc, from: u64, i: u64, v: u64, to: u64, k: u64) -> u16 {
+    if from == to { return (k * ms_score.VOICES + v).to_u16() }
+    // Through the voice of the master.
+    let voice = v
+    if tracks_of(d, from) is .Some(list) {
+        voice = ms_score.VOICES
+        for x in list { if x.1.to_u64() == i * ms_score.VOICES + v { voice = x.0.to_u64() % ms_score.VOICES } }
+        if voice == ms_score.VOICES { return ms_score.NO_TRACK }
+    }
+    let .Some(list) = tracks_of(d, to) else { return (k * ms_score.VOICES + voice).to_u16() }
+    for x in list { if x.1.to_u64() / ms_score.VOICES == k && x.0.to_u64() % ms_score.VOICES == voice { return x.1 } }
+    ms_score.NO_TRACK
+}
+
+/// Master tracks and those of a part, unless the score is the master.
+fn tracks_of(d: ms_score.Doc, score: u64) -> Option<Vec<(u16, u16)>> {
+    for x in d.excerpts { if score != 0 && x.score == score && !x.tracks.is_empty() { return .Some(x.tracks.clone()) } }
+    .None
+}
+
+fn twins_of(d: ms_score.Doc, from: u64, to: u64) -> Vec<Twin> {
+    let out: Vec<Twin> = []
+    for i in 0..d.scores[from].staves.len() {
+        let link = d.scores[from].staves[i].link
+        if link == 0 { continue }
+        for k in 0..d.scores[to].staves.len() {
+            if d.scores[to].staves[k].link != link || (from == to && i == k) { continue }
+            let a = i - d.scores[from].part_of(i).staff
+            let b = k - d.scores[to].part_of(k).staff
+            out.push(Twin { from: i, staff: k, tracks: [linked_track(d, from, i, v, to, k) for v in 0..ms_score.VOICES], other: a != b })
+        }
+    }
+    out
+}
+
+/// Pairs the bars, and finds the items that have the links the action touched.
+fn Follow.find_mates(mut f: Follow, d: ms_score.Doc, j: Journal) {
+    let s = d.scores[f.from]
+    let wanted: Vec<bool> = [false for _ in 0..d.last_link.to_u64() + 1]
+    for t in j.items {
+        let id = t.id
+        while id.ok() {
+            wanted[s.item(id).link.to_u64()] = true
+            let k = s.kind(id)
+            if joins(k) {
+                for end in [s.spanner(id).start, s.spanner(id).end] { if end.ok() { wanted[s.item(end).link.to_u64()] = true } }
+            }
+            if k is .Tuplet { for x in tuplet_elements(s, id) { wanted[s.item(x).link.to_u64()] = true } }
+            id = s.parent(id)
+        }
+    }
+    let old = if j.measures is .Some(list) { list.clone() } else { s.measures.clone() }
+    for m in old { wanted[s.item(m).link.to_u64()] = true }
+    wanted[0] = false
+    for i in 1..d.scores[f.to].items.len() {
+        let x = d.scores[f.to].items[i]
+        if x.link == 0 || !wanted[x.link.to_u64()] || (x.flags & ms_score.REMOVED) != 0 { continue }
+        f.pair(x.link, ms_score.ItemId { raw: i.to_u32() })
+    }
+    if f.to == f.from {
+        for m in s.measures { f.bars.insert(m.raw, m) }
+        return
+    }
+    // Measures go in step; frames go by their links.
+    let theirs = [m for m in d.scores[f.to].measures if d.scores[f.to].kind(m) is .Measure]
+    let n: u64 = 0
+    for m in old {
+        if s.kind(m) is .Measure {
+            if n < theirs.len() { f.bars.insert(m.raw, theirs[n]) }
+            n += 1
+        } else if s.item(m).link != 0 {
+            let same = f.of(d, m)
+            if !same.is_empty() { f.bars.insert(m.raw, same[0]) }
+        }
+    }
+}
+
+fn Follow.pair(mut f: Follow, link: u32, id: ms_score.ItemId) {
+    let list = f.mates.remove(link) ?? []
+    if !list.contains(id) { list.push(id) }
+    f.mates.insert(link, list)
+}
+
+/// The counterparts of an item in the score that follows, itself left out Tuplets count even if they lost all
+/// they held on the way: they come back with what goes into them.
+fn Follow.of(f: Follow, d: ms_score.Doc, id: ms_score.ItemId) -> Vec<ms_score.ItemId> {
+    let link = d.scores[f.from].item(id).link
+    if link == 0 { return [] }
+    let list = f.mates.lookup(link) ?? []
+    let tuplet = d.scores[f.from].kind(id) is .Tuplet
+    list.filter { x => !(f.to == f.from && x == id) && (tuplet || !gone(d.scores[f.to], x)) }
+}
+
+/// The counterpart on a staff, or none.
+fn Follow.on(f: Follow, d: ms_score.Doc, id: ms_score.ItemId, staff: u64) -> ms_score.ItemId {
+    for x in f.of(d, id) { if d.scores[f.to].staff_of(x) == staff { return x } }
+    ms_score.NO_ITEM
+}
+
+/// Where counterparts of an item belong.
+fn Follow.places(f: Follow, d: ms_score.Doc, id: ms_score.ItemId) -> Vec<Place> {
+    let s = d.scores[f.from]
+    let out: Vec<Place> = []
+    let kind = s.kind(id)
+    let parent = s.parent(id)
+    let same = f.from == f.to
+    if !parent.ok() || (!same && s.get_bool(id, .ExcludeFromOtherParts)) { return out }
+    let above = s.kind(parent)
+    if !(above is .Segment | .Measure) {
+        if above.is_box() {
+            if same || s.text_style(id) is .InstrumentExcerpt { return out }
+            if f.bars.lookup(parent.raw) is .Some(box) { out.push(Place { parent: box }) }
+            return out
+        }
+        let from = s.staff_of(id)
+        for p in f.of(d, parent) {
+            let track = d.scores[f.to].track(p)
+            if kind is .Lyrics && f.is_other(from, track / ms_score.VOICES) { continue }
+            if kind is .Fingering {
+                let ty = d.scores[f.to].staff_type(track / ms_score.VOICES, d.scores[f.to].tick(p))
+                if ty.is_tab() && !ty.fingering { continue }
+            }
+            out.push(Place { parent: p, track })
+        }
+        return out
+    }
+    let place = Place {}
+    let m = if above is .Segment { s.segment(parent).measure } else { parent }
+    let .Some(bar) = f.bars.lookup(m.raw) else { return out }
+    if above is .Segment {
+        place.measure = bar
+        place.ty = s.segment(parent).ty
+        place.rtick = s.segment(parent).rtick
+    } else { place.parent = bar }
+    if s.is_system_object(id) {
+        // Each score has them at the top. Only sections break in all of them alike.
+        if same || s.track(id) != 0 { return out }
+        if kind is .LayoutBreak && s.item(id).sub != ms_score.LayoutBreakType.Section.index().to_u16() { return out }
+        out.push(place)
+        return out
+    }
+    if kind is .Spacer | .MeasureNumber | .MmrestRange | .StafftypeChange { return out }
+    for t in f.twins {
+        if t.from != s.staff_of(id) || (t.other && is_once(kind)) { continue }
+        let v = s.track(id) % ms_score.VOICES
+        let track = t.tracks[v].to_u64()
+        if t.tracks[v] == ms_score.NO_TRACK {
+            if v != 0 || kind.is_chord_rest() || kind is .Tuplet { continue }
+            track = t.staff * ms_score.VOICES
+        }
+        if kind is .Clef && d.scores[f.to].staff_type(t.staff, s.tick(id)).group != ms_score.CLEFS[s.clefs[s.at(id)].concert.index()].group { continue }
+        place.track = track
+        out.push(place)
+    }
+    out
+}
+
+fn is_once(k: ms_score.ElementType) -> bool { k.is_read_once() || k is .Expression | .PartialLyricsline | .WhammyBar }
+
+/// Whether `staff` of the score that follows is another staff of its part than `from` is of its.
+fn Follow.is_other(f: Follow, from: u64, staff: u64) -> bool {
+    for t in f.twins { if t.from == from && t.staff == staff { return t.other } }
+    false
+}
+
+// ---------------------------------------------------------------- following
+
+/// Brings the current score, `f.to`, up to date with the changes in the journal of `f.from`.
+fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inserted]) {
+    if f.to != f.from { e.follow_measures(mut f, j, inserted) }
+    for t in j.items {
+        if !t.was || !gone(e.doc.scores[f.from], t.id) || e.doc.scores[f.from].kind(t.id).is_box() { continue }
+        for x in f.of(e.doc, t.id) { if e.alive(x) { e.remove(x) } }
+    }
+    e.follow_places(mut f, j)
+    for t in j.items {
+        if !t.was || !alive_in(e.doc.scores[f.from], t.id) { continue }
+        for x in f.of(e.doc, t.id) {
+            if !e.alive(x) { continue }
+            let sub = e.doc.scores[f.from].item(t.id).sub
+            let own = ms_score.sub_pid(e.s().kind(x)) ?? ms_score.Pid.Subtype
+            if sub != t.old_sub && !t.pids.contains(own) && e.s().item(x).sub != sub { e.edit_item(x) { mut i => i.sub = sub } }
+            if t.row { e.follow_row(f, t.id, x) }
+            for pid in t.pids { e.follow_prop(f, t.id, x, pid) }
+        }
+    }
+    e.follow_tuplets(f, j)
+    e.follow_lines(mut f, j)
+    e.follow_accidentals(f, j)
+    for (m, staff) in j.measure_staves {
+        let .Some(bar) = f.bars.lookup(m.raw) else { continue }
+        if gone(e.s(), bar) { continue }
+        let row = e.doc.scores[f.from].measure(m).row.to_u64()
+        let place = e.doc.scores[f.from].measure_staves[row + staff].repeat_count
+        for t in f.twins { if t.from == staff && e.repeat_place(bar, t.staff) != place { e.set_repeat_place(bar, t.staff, place) } }
+    }
+    e.fill_first_voices(f, j)
+}
+
+fn alive_in(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let i = id
+    while i.ok() {
+        if gone(s, i) { return false }
+        i = s.parent(i)
+    }
+    id.ok()
+}
+
+/// Adds and removes measures where the edited score has, and gives those that stay their lengths and repeats.
+fn Editor.follow_measures(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inserted]) {
+    for at in j.parts {
+        let part = e.doc.scores[f.from].parts[at].clone()
+        for i in 0..e.s().parts.len() {
+            if e.s().parts[i].id != part.id { continue }
+            let new = e.s().parts[i].clone()
+            new.instruments = part.instruments.clone()
+            e.flip(.Part { at: i, part: move new })
+            e.stale = true
+        }
+    }
+    if j.measures is .Some(old) {
+        let now = e.doc.scores[f.from].measures.clone()
+        for m in old {
+            if !gone(e.doc.scores[f.from], m) { continue }
+            let .Some(bar) = f.bars.lookup(m.raw) else { continue }
+            let list = e.s().measures.clone()
+            for i in 0..list.len() { if list[i] == bar { e.unlist_measures(i, i + 1) } }
+        }
+        let at: u64 = 0
+        for m in now {
+            if f.bars.lookup(m.raw) is .Some(bar) {
+                for i in at..e.s().measures.len() { if e.s().measures[i] == bar { at = i + 1 } }
+                continue
+            }
+            // Frames are the score's own.
+            if !(e.doc.scores[f.from].kind(m) is .Measure) || !j.is_new(m) { continue }
+            let b = e.doc.scores[f.from].measure(m).to_owned()
+            let new = e.new_measure(.Measure, at, b.ticks, b.timesig)
+            let link = e.share_link(f, m)
+            e.doc.scores[f.to].items[new.index()].link = link
+            e.follow_bar(b, new)
+            f.bars.insert(m.raw, new)
+            at += 1
+        }
+        for x in inserted {
+            let first = e.s().measures.len()
+            if x.first.ok() {
+                // From that measure on, or the next that is still there.
+                let past = false
+                for m in now {
+                    if m == x.first { past = true }
+                    if !past { continue }
+                    let .Some(bar) = f.bars.lookup(m.raw) else { continue }
+                    for i in 0..first { if e.s().measures[i] == bar { first = i } }
+                    break
+                }
+            }
+            e.insert_time(x.tick, x.len, first)
+        }
+        e.stale = true
+    }
+    for t in j.items {
+        if !t.was || !t.row || !(e.doc.scores[f.from].kind(t.id) is .Measure) || gone(e.doc.scores[f.from], t.id) { continue }
+        if f.bars.lookup(t.id.raw) is .Some(bar) {
+            let b = e.doc.scores[f.from].measure(t.id).to_owned()
+            e.follow_bar(b, bar)
+        }
+    }
+    e.settle()
+}
+
+fn Editor.follow_bar(mut e: Editor, b: ms_score.Measure, bar: ms_score.ItemId) {
+    e.edit_bar(bar) { mut x =>
+        x.ticks = b.ticks
+        x.timesig = b.timesig
+        x.irregular = b.irregular
+        x.no_offset = b.no_offset
+        x.repeat_start = b.repeat_start
+        x.repeat_end = b.repeat_end
+        x.repeat_jump = b.repeat_jump
+        x.repeat_count = b.repeat_count
+    }
+}
+
+/// The link of an item of the edited score, given one if it has none.
+fn Editor.share_link(mut e: Editor, f: Follow, id: ms_score.ItemId) -> u32 {
+    let link = e.doc.scores[f.from].item(id).link
+    if link != 0 { return link }
+    e.doc.last_link += 1
+    e.doc.scores[f.from].items[id.index()].link = e.doc.last_link
+    e.doc.last_link
+}
+
+/// Moves what moved and adds what is new, but for lines.
+fn Editor.follow_places(mut e: Editor, mut f: Follow, j: Journal) {
+    let moves: Vec<(ms_score.ItemId, Place)> = []
+    let copies: Vec<(ms_score.ItemId, Place)> = []
+    let left: Vec<ms_score.ItemId> = []
+    for t in j.items {
+        let kind = e.doc.scores[f.from].kind(t.id)
+        if !t.placed || is_derived(kind) || joins(kind) || kind is .Measure || kind.is_box() { continue }
+        if !alive_in(e.doc.scores[f.from], t.id) || e.doc.scores[f.from].is_generated(t.id) { continue }
+        let parent = e.doc.scores[f.from].parent(t.id)
+        if !parent.ok() { continue }
+        // It comes with its parent.
+        if !t.was && !(e.doc.scores[f.from].kind(parent) is .Measure) && j.is_new(parent) { continue }
+        let mates = f.of(e.doc, t.id)
+        let places = f.places(e.doc, t.id)
+        for p in places {
+            let there = ms_score.NO_ITEM
+            for x in mates { if e.s().staff_of(x) == p.track / ms_score.VOICES { there = x } }
+            if !there.ok() {
+                // What had no counterpart before gets one only if it is new, or comes from a voice that isn't shown.
+                if !t.was || t.old_track != e.doc.scores[f.from].item(t.id).track { copies.push((t.id, p)) }
+                continue
+            }
+            if e.is_at(there, p) { continue }
+            let seg = e.s().parent(there)
+            if seg.ok() { e.take_out(there) }
+            if seg.ok() && !left.contains(seg) { left.push(seg) }
+            moves.push((there, p))
+        }
+        // It went to a voice that isn't shown there.
+        if t.was && t.old_track != e.doc.scores[f.from].item(t.id).track {
+            for x in mates {
+                let shown = false
+                for p in places { if p.track / ms_score.VOICES == e.s().staff_of(x) { shown = true } }
+                if !shown && e.alive(x) { e.remove(x) }
+            }
+        }
+    }
+    for (x, p) in moves {
+        e.retrack(x, p.track.to_u16())
+        let _ = e.put_at(x, p)
+    }
+    for (id, p) in copies { e.copy_over(mut f, j, id, p) }
+    for seg in left { if in_measure(e.s(), seg) { e.drop_if_empty(seg) } }
+}
+
+/// Whether a segment is still in its measure: the last element taken out may have taken it along.
+fn in_measure(s: ms_score.Score, seg: ms_score.ItemId) -> bool {
+    if !(s.kind(seg) is .Segment) { return false }
+    let x = s.measure(s.segment(seg).measure).first_seg
+    while x.ok() && x != seg { x = s.segment(x).next }
+    x.ok()
+}
+
+fn Editor.is_at(e: Editor, x: ms_score.ItemId, p: Place) -> bool {
+    let parent = e.s().parent(x)
+    if e.s().track(x) != p.track || !parent.ok() { return false }
+    if p.parent.ok() { return parent == p.parent }
+    if !(e.s().kind(parent) is .Segment) { return false }
+    let seg = e.s().segment(parent)
+    seg.measure == p.measure && seg.ty == p.ty && seg.rtick == p.rtick
+}
+
+fn Editor.retrack(mut e: Editor, x: ms_score.ItemId, track: u16) {
+    if e.s().item(x).track == track { return }
+    e.edit_item(x) { mut i => i.track = track }
+    let c = e.s().first_child(x)
+    while c.ok() {
+        e.retrack(c, track)
+        c = e.s().next(c)
+    }
+}
+
+/// Puts an item where it belongs, in place of what has its slot.
+fn Editor.put_at(mut e: Editor, x: ms_score.ItemId, p: Place) {
+    if p.parent.ok() { return e.add(p.parent, x) }
+    let seg = e.get_segment(p.measure, p.ty, p.rtick)
+    if e.s().kind(x).has_slot() {
+        let old = e.s().el(seg, p.track)
+        if old.ok() && old != x {
+            e.remove(old)
+            seg = e.get_segment(p.measure, p.ty, p.rtick)
+        }
+    }
+    e.add(seg, x)
+}
+
+/// Copies an item with what hangs on it, linked. If the action itself put the like on a linked staff of the score,
+/// that is the counterpart.
+fn Editor.copy_over(mut e: Editor, mut f: Follow, j: Journal, id: ms_score.ItemId, p: Place) {
+    let kind = e.doc.scores[f.from].kind(id)
+    if f.to == f.from {
+        if p.measure.ok() && kind.has_slot() {
+            let seg = e.s().find_segment(p.measure, p.ty, p.rtick)
+            let there = if seg.ok() { e.s().el(seg, p.track) } else { ms_score.NO_ITEM }
+            if there.ok() && j.is_new(there) && e.s().kind(there) == kind { return e.join_links(mut f, id, there) }
+        }
+    }
+    // Copies made for one twin serve as the counterpart for the next.
+    if f.on(e.doc, id, p.track / ms_score.VOICES).ok() { return }
+    let first = e.s().items.len()
+    let c = e.doc.copying(f.from, f.to, [], false)
+    c.beside = f.is_other(e.doc.scores[f.from].staff_of(id), p.track / ms_score.VOICES)
+    let x = e.doc.copy_tree(mut c, id, p.track, true)
+    e.note_new(x)
+    for i in first..e.s().items.len() {
+        let made: ms_score.ItemId = std.arena.Ordinal.of(i)
+        if e.s().item(made).link != 0 { f.pair(e.s().item(made).link, made) }
+    }
+    e.show_names(f, id, x)
+    if kind is .Rest && p.track % ms_score.VOICES == 0 { e.doc.scores[f.to].unset(x, .Gap) }
+    if kind is .BarLine && f.to != f.from {
+        let at = e.s().at(x)
+        e.doc.scores[f.to].bar_lines[at].span = e.s().staves[p.track / ms_score.VOICES].bar_line_span
+    }
+    e.put_at(x, p)
+    if kind is .Keysig { e.show_key(f, x) }
+    if kind.is_chord_rest() { e.doc.scores[f.to].check_staff_move(x) }
+}
+
+/// Links two new items, and their children one by one.
+fn Editor.join_links(mut e: Editor, mut f: Follow, a: ms_score.ItemId, b: ms_score.ItemId) {
+    let link = e.share_link(f, a)
+    if e.s().item(b).link == 0 { e.doc.scores[f.to].items[b.index()].link = link }
+    f.pair(link, b)
+    f.pair(link, a)
+    let x = e.s().first_child(a)
+    let y = e.s().first_child(b)
+    while x.ok() && y.ok() && e.s().kind(x) == e.s().kind(y) {
+        if !is_derived(e.s().kind(x)) { e.join_links(mut f, x, y) }
+        x = e.s().next(x)
+        y = e.s().next(y)
+    }
+}
+
+/// Chord symbols that were just copied show the names their score has them under, at concert pitch or as written.
+fn Editor.show_names(mut e: Editor, f: Follow, id: ms_score.ItemId, x: ms_score.ItemId) {
+    let by = f.between(e.doc, id, x)
+    if by.is_zero() { return }
+    if e.s().kind(x) is .Harmony {
+        let at = e.s().at(x)
+        shift_names(mut e.doc.scores[f.to].harmonies[at], by)
+    }
+    let c = e.s().first_child(x)
+    while c.ok() {
+        if e.s().kind(c) is .Harmony {
+            let at = e.s().at(c)
+            shift_names(mut e.doc.scores[f.to].harmonies[at], by)
+        }
+        c = e.s().next(c)
+    }
+}
+
+/// The same for a key signature.
+fn Editor.show_key(mut e: Editor, f: Follow, x: ms_score.ItemId) {
+    let k = e.s().key_sigs[e.s().at(x)].clone()
+    if e.doc.scores[f.from].concert_pitch != e.s().concert_pitch && !k.is_atonal() { e.put_key(x, e.s().staff_of(x), k.concert) }
+}
+
+/// From the chord names one score shows to those of the other.
+fn Follow.between(f: Follow, d: ms_score.Doc, id: ms_score.ItemId, x: ms_score.ItemId) -> ms_score.Interval {
+    let none = ms_score.Interval.new(0, 0)
+    if d.scores[f.from].concert_pitch == d.scores[f.to].concert_pitch { return none }
+    let staff = d.scores[f.from].staff_of(id)
+    if staff >= d.scores[f.from].staves.len() { return none }
+    let by = d.scores[f.from].transposition(staff, d.scores[f.from].tick(id))
+    if d.scores[f.from].concert_pitch { by.flipped() } else { by }
+}
+
+// ---------------------------------------------------------------- settings
+
+fn Editor.follow_row(mut e: Editor, f: Follow, id: ms_score.ItemId, x: ms_score.ItemId) {
+    if e.s().kind(x) != e.doc.scores[f.from].kind(id) { return }
+    let .Some(row) = copy_row(e.doc.scores[f.from], id) else { return }
+    match move row {
+        .ChordRest(c) => {
+            e.edit_cr(x) { mut y =>
+                y.ticks = c.ticks
+                y.ty = c.ty
+                y.dots = c.dots
+                y.grace = c.grace
+                y.measures = c.measures
+                y.staff_move = c.staff_move
+            }
+            e.doc.scores[f.to].check_staff_move(x)
+        }
+        .Note(n) => {
+            let same = e.tab_like(f, id, x)
+            e.edit_note(x) { mut y =>
+                y.pitch = n.pitch
+                y.tpc1 = n.tpc1
+                y.tpc2 = n.tpc2
+                y.head = n.head
+                y.head_type = n.head_type
+                if same {
+                    y.fret = n.fret
+                    y.string = n.string
+                }
+            }
+        }
+        .Tuplet(t) => e.edit_tuplet(x) { mut y =>
+            y.ratio = t.ratio
+            y.base = t.base
+            y.base_dots = t.base_dots
+            y.tick = t.tick
+            y.ticks = t.ticks
+        }
+        .BarLine(b) => {
+            let staff = e.s().bar_lines[e.s().at(x)].clone()
+            b.span = staff.span
+            b.span_from = staff.span_from
+            b.span_to = staff.span_to
+            e.put_row(x, .BarLine(b))
+        }
+        .Clef(c) => if e.tab_like(f, id, x) { e.put_row(x, .Clef(c)) }
+        .Harmony(h) => {
+            shift_names(mut h, f.between(e.doc, id, x))
+            e.put_row(x, .Harmony(move h))
+        }
+        .Spanner(_) | .Bar(_) | .Segment(_) | .Bracket(_) | .StaffType(_) => {}
+        .KeySig(k) => {
+            e.mark_key(x)
+            e.put_row(x, .KeySig(move k))
+            e.show_key(f, x)
+        }
+        r => e.put_row(x, move r)
+    }
+}
+
+fn Editor.put_row(mut e: Editor, x: ms_score.ItemId, move row: Row) { e.flip(.Row { id: x, row: move row }) }
+
+/// Whether two items are on staves of the same kind.
+fn Editor.tab_like(e: Editor, f: Follow, id: ms_score.ItemId, x: ms_score.ItemId) -> bool {
+    let a = e.doc.scores[f.from].staff_type(e.doc.scores[f.from].staff_of(id), e.doc.scores[f.from].tick(id)).group
+    a == e.s().staff_type(e.s().staff_of(x), e.s().tick(x)).group
+}
+
+/// Whether a property that changed on `id` changes on its counterpart too.
+fn Follow.spreads(f: Follow, d: ms_score.Doc, id: ms_score.ItemId, x: ms_score.ItemId, pid: ms_score.Pid) -> bool {
+    let info = ms_score.PROPS[pid.index()]
+    if info.link { return true }
+    if info.group is .None { return false }
+    if f.from == f.to {
+        return !(pid == ms_score.Pid.Visible || pid == ms_score.Pid.Color || info.group is .Position)
+            && !(pid is .StaffBarlineSpan | .StaffBarlineSpanFrom | .StaffBarlineSpanTo)
+    }
+    if info.group is .Text { return true }
+    if f.from != 0 { return false }
+    if d.scores[f.from].is_system_object(id) && d.scores[f.from].track(id) != 0 { return false }
+    d.scores[f.to].get_bool(x, if info.group is .Position { .PositionLinkedToMaster } else { .AppearanceLinkedToMaster })
+}
+
+fn Editor.follow_prop(mut e: Editor, f: Follow, id: ms_score.ItemId, x: ms_score.ItemId, pid: ms_score.Pid) {
+    if !f.spreads(e.doc, id, x, pid) { return }
+    let from = own_prop(e.doc.scores[f.from], id, pid)
+    if from is .None && own_prop(e.s(), x, pid).is_some() { return e.reset(x, pid) }
+    let value = e.doc.scores[f.from].get(id, pid)
+    // A default that depends on the style or place isn't the counterpart's.
+    if from is .Some(_) || e.doc.scores[f.from].keeps(id, pid) { e.set(x, pid, value) }
+}
+
+// ---------------------------------------------------------------- tuplets, lines, accidentals, rests
+
+fn Editor.follow_tuplets(mut e: Editor, f: Follow, j: Journal) {
+    let done: Vec<ms_score.ItemId> = []
+    for t in j.items {
+        let kind = e.doc.scores[f.from].kind(t.id)
+        let tuplet = ms_score.NO_ITEM
+        if kind is .Tuplet { tuplet = t.id } else if kind.is_chord_rest() && !t.was { tuplet = e.doc.scores[f.from].chord_rest(t.id).tuplet }
+        while tuplet.ok() && !done.contains(tuplet) {
+            done.push(tuplet)
+            let outer = e.doc.scores[f.from].tuplet(tuplet).tuplet
+            if alive_in(e.doc.scores[f.from], tuplet) { e.follow_tuplet(f, tuplet) }
+            tuplet = outer
+        }
+    }
+}
+
+fn Editor.follow_tuplet(mut e: Editor, f: Follow, tuplet: ms_score.ItemId) {
+    let parts = tuplet_elements(e.doc.scores[f.from], tuplet)
+    for x in f.of(e.doc, tuplet) {
+        let staff = e.s().staff_of(x)
+        let list: Vec<ms_score.ItemId> = []
+        for p in parts {
+            let y = f.on(e.doc, p, staff)
+            if y.ok() { list.push(y) }
+        }
+        if list.is_empty() { continue }
+        // Emptying it on the way took it out.
+        if !e.alive(x) {
+            if f.bars.lookup(e.doc.scores[f.from].parent(tuplet).raw) is .Some(bar) { e.add(bar, x) }
+        }
+        if tuplet_elements(e.s(), x) != list { e.put_tuplet_elements(x, list) }
+    }
+}
+
+fn Editor.follow_lines(mut e: Editor, mut f: Follow, j: Journal) {
+    for t in j.items {
+        let kind = e.doc.scores[f.from].kind(t.id)
+        if !joins(kind) || !alive_in(e.doc.scores[f.from], t.id) || e.doc.scores[f.from].is_generated(t.id) { continue }
+        let x = e.doc.scores[f.from].spanner(t.id).to_owned()
+        for y in f.of(e.doc, t.id) {
+            if !e.alive(y) { continue }
+            let .Some(track) = f.line_track(e.doc, t.id, e.s().staff_of(y)) else {
+                e.remove(y)
+                continue
+            }
+            e.retrack(y, track.to_u16())
+            if e.line_fits(f, t.id, y) { continue }
+            // Lines between notes are in lists at both ends, so one with a new end is made anew.
+            if e.s().parent(y).ok() && kind.is_spanner() {
+                e.remove_span(y)
+                e.copy_line(mut f, j, t.id, e.s().staff_of(y))
+                continue
+            }
+            let staff = e.s().staff_of(y)
+            let start = if x.start.ok() { f.on(e.doc, x.start, staff) } else { x.start }
+            let end = f.line_end(e.doc, t.id, staff)
+            let track2 = f.track2(e.doc, t.id, e.s().track(y))
+            if e.s().parent(y).ok() { e.edit_span(y) { mut s => s.tick = x.tick } } else { e.set_span(y, x.tick, x.ticks) }
+            e.edit_span(y) { mut s =>
+                s.ticks = x.ticks
+                s.start = start
+                s.end = end
+                s.track2 = track2
+            }
+        }
+        if t.was { continue }
+        for staff in f.line_staves(e.doc, t.id) { if !f.on(e.doc, t.id, staff).ok() { e.copy_line(mut f, j, t.id, staff) } }
+    }
+}
+
+/// The counterpart of the item a line ends at, for the line on `staff`.
+fn Follow.line_end(f: Follow, d: ms_score.Doc, line: ms_score.ItemId, staff: u64) -> ms_score.ItemId {
+    let end = d.scores[f.from].spanner(line).end
+    if !end.ok() { return end }
+    let down = d.scores[f.from].staff_of(end).to_i64() - d.scores[f.from].staff_of(line).to_i64()
+    let to = staff.to_i64() + down
+    if to < 0 { ms_score.NO_ITEM } else { f.on(d, end, to.to_u64()) }
+}
+
+fn Follow.track2(f: Follow, d: ms_score.Doc, line: ms_score.ItemId, track: u64) -> u16 {
+    let old = d.scores[f.from].spanner(line).track2
+    if old == ms_score.NO_TRACK { return old }
+    (track.to_i64() + old.to_i64() - d.scores[f.from].track(line).to_i64()).to_u16()
+}
+
+/// Whether a line joins the counterparts of what its own counterpart joins, over the same time.
+fn Editor.line_fits(e: Editor, f: Follow, line: ms_score.ItemId, y: ms_score.ItemId) -> bool {
+    let a = e.doc.scores[f.from].spanner(line)
+    let b = e.s().spanner(y)
+    let staff = e.s().staff_of(y)
+    let start = if a.start.ok() { f.on(e.doc, a.start, staff) } else { a.start }
+    a.tick == b.tick && a.ticks == b.ticks && b.start == start && b.end == f.line_end(e.doc, line, staff)
+        && b.track2 == f.track2(e.doc, line, e.s().track(y))
+}
+
+/// The staves a line is to appear on.
+fn Follow.line_staves(f: Follow, d: ms_score.Doc, line: ms_score.ItemId) -> Vec<u64> {
+    let s = d.scores[f.from]
+    let out: Vec<u64> = []
+    if f.from != f.to && s.get_bool(line, .ExcludeFromOtherParts) { return out }
+    if s.is_system_object(line) { return if f.from == f.to || s.track(line) != 0 { out } else { [0] } }
+    let kind = s.kind(line)
+    for t in f.twins {
+        if t.from == s.staff_of(line) && !(t.other && is_once(kind)) && f.line_track(d, line, t.staff).is_some() { out.push(t.staff) }
+    }
+    out
+}
+
+fn Follow.line_track(f: Follow, d: ms_score.Doc, line: ms_score.ItemId, staff: u64) -> Option<u64> {
+    let s = d.scores[f.from]
+    if s.is_system_object(line) { return .Some(0) }
+    let v = s.track(line) % ms_score.VOICES
+    for t in f.twins {
+        if t.from != s.staff_of(line) || t.staff != staff { continue }
+        if t.tracks[v] != ms_score.NO_TRACK { return .Some(t.tracks[v].to_u64()) }
+        if v == 0 && !s.parent(line).ok() { return .Some(staff * ms_score.VOICES) }
+    }
+    .None
+}
+
+/// Copies a line to a staff, if what it joins is there.
+fn Editor.copy_line(mut e: Editor, mut f: Follow, j: Journal, line: ms_score.ItemId, staff: u64) {
+    let .Some(track) = f.line_track(e.doc, line, staff) else { return }
+    let kind = e.doc.scores[f.from].kind(line)
+    let x = e.doc.scores[f.from].spanner(line).to_owned()
+    let start = if x.start.ok() { f.on(e.doc, x.start, staff) } else { x.start }
+    let end = f.line_end(e.doc, line, staff)
+    if x.start.ok() && !start.ok() || x.end.ok() && !end.ok() && !(kind is .Tie) { return }
+    if f.to == f.from {
+        // The action may have drawn it on both staves itself.
+        for t in j.items {
+            if t.was || t.id == line || e.s().kind(t.id) != kind || e.s().item(t.id).link != 0 || !e.alive(t.id) { continue }
+            let y = e.s().spanner(t.id)
+            if e.s().staff_of(t.id) == staff && y.tick == x.tick && y.ticks == x.ticks && y.start == start { return e.join_links(mut f, line, t.id) }
+        }
+    }
+    let track2 = f.track2(e.doc, line, track)
+    let c = e.doc.copying(f.from, f.to, [], false)
+    let y = e.doc.copy_tree(mut c, line, track, true)
+    e.note_new(y)
+    f.pair(e.s().item(y).link, y)
+    e.edit_span(y) { mut s => s.track2 = track2 }
+    if kind is .TremoloTwochord {
+        e.edit_span(y) { mut s =>
+            s.start = start
+            s.end = end
+        }
+        return e.add(start, y)
+    }
+    if e.doc.scores[f.from].parent(line).ok() { return e.hook_line(y, start, end) }
+    e.edit_span(y) { mut s =>
+        s.start = start
+        s.end = end
+    }
+    e.list_new(y)
+}
+
+/// Accidentals the user asked for show on the counterparts of a note, and those taken off go.
+fn Editor.follow_accidentals(mut e: Editor, f: Follow, j: Journal) {
+    for t in j.items {
+        if !(e.doc.scores[f.from].kind(t.id) is .Accidental) { continue }
+        let note = e.doc.scores[f.from].parent(t.id)
+        if !note.ok() || !(e.doc.scores[f.from].kind(note) is .Note) || !alive_in(e.doc.scores[f.from], note) { continue }
+        let a = e.doc.scores[f.from].note(note).accidental
+        let users = a.ok() && is_users(e.doc.scores[f.from], a)
+        for x in f.of(e.doc, note) {
+            if !e.alive(x) || e.s().staff_type(e.s().staff_of(x), e.s().tick(x)).is_tab() { continue }
+            let old = e.s().note(x).accidental
+            if !users {
+                if old.ok() && is_users(e.s(), old) { e.remove(old) }
+                continue
+            }
+            let sub = e.doc.scores[f.from].item(a).sub.to_u64()
+            e.put_accidental(x, ms_score.AccidentalType.at(sub) ?? .None)
+            let now = e.s().note(x).accidental
+            if now.ok() { e.set(now, .AccidentalRole, .Int(ms_score.AccidentalRole.User.to_int())) }
+        }
+    }
+}
+
+/// A new measure needs a rest in the first voice of every staff, also of one that shows another voice of the music.
+fn Editor.fill_first_voices(mut e: Editor, f: Follow, j: Journal) {
+    if f.to == f.from { return }
+    e.settle()
+    for t in j.items {
+        if t.was || !(e.doc.scores[f.from].kind(t.id) is .Measure) { continue }
+        let bar = f.bars.lookup(t.id.raw) ?? continue
+        if gone(e.s(), bar) { continue }
+        for i in 0..e.s().staves.len() {
+            if has_voice(e.s(), bar, i * ms_score.VOICES) { continue }
+            let tick = e.s().measure(bar).tick
+            let _ = e.add_rest(tick, i * ms_score.VOICES, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM)
+        }
+    }
+}
