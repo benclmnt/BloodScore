@@ -242,6 +242,13 @@ void studio_alert(const uint8_t *title, uint64_t title_len, const uint8_t *text,
 
 void studio_open_url(const uint8_t *url, uint64_t len) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:str(url, len)]]; }
 
+void studio_copy_text(const uint8_t *text, uint64_t len) {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:str(text, len) forType:NSPasteboardTypeString];
+}
+
+void studio_full_screen(void) { [(NSApp.keyWindow ?: NSApp.mainWindow) toggleFullScreen:nil]; }
+
 // Writes the folder holding the app's resources (the bundle's, or the binary's own); returns its length.
 uint64_t studio_resources(uint8_t *out, uint64_t cap) {
     NSData *d = [NSBundle.mainBundle.resourcePath dataUsingEncoding:NSUTF8StringEncoding];
