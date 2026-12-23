@@ -1,0 +1,106 @@
+namespace ms_synth
+
+// fluid_defpreset_noteon_add_mod_to_voice: local modulators supersede
+// identical global ones. Instrument amounts replace defaults (even zero
+// disables one), then preset amounts are added. Resolve this once per
+// layer, outside the audio callback. Key and velocity are note-on sources.
+@derive(Copy)
+priv struct Modulator {
+    source: u16
+    secondary: u16 = 0
+    dest: u16
+    amount: i32
+}
+
+priv fn merge_mod(mut list: Vec<Modulator>, first: u64, m: Modulator, add: bool) {
+    for i in first..list.len() {
+        let old = list[i]
+        if m.source == old.source && m.dest == old.dest && m.secondary == old.secondary {
+            list[i].amount = if add { old.amount + m.amount } else { m.amount }
+            return
+        }
+    }
+    if list.len() - first < 64 { list.push(m) }
+}
+
+priv fn zone_mods(data: [u8], table: Table, zone: Zone, mut scratch: Vec<Modulator>) {
+    scratch.clear()
+    for range in [zone.global_mods, zone.local_mods] {
+        let end = std.num.min(range.end.to_u64(), range.first.to_u64() + 64)
+        for j in range.first.to_u64()..end {
+            let at = table.at + j * table.stride
+            let source = std.bytes.load_u16_le(data, at)
+            let dest = std.bytes.load_u16_le(data, at + 2)
+            let secondary = std.bytes.load_u16_le(data, at + 6)
+            if !((source & 255) is 2 | 3) || secondary != 0 && !((secondary & 255) is 2 | 3) { continue }
+            if source >= 4096 || secondary >= 4096 || dest >= 59 || word(data, at + 8) != 0 { continue }
+            // MuseScore's FluidSynth ignores the default velocity/filter
+            // identity even when the bank supplies its own amount.
+            if source == 258 && secondary == 3330 && dest == 8 { continue }
+            let amount = std.bytes.load_i16_le(data, at + 4).to_i32()
+            merge_mod(mut scratch, 0, Modulator { source, secondary, dest, amount }, false)
+        }
+    }
+}
+
+priv fn layer_mods(bank: Bank, layer: Layer, mut list: Vec<Modulator>, mut scratch: Vec<Modulator>) {
+    let first = list.len()
+    list.push(Modulator { source: 1282, dest: 48, amount: 960 })
+    zone_mods(bank.data, bank.instruments.mods, layer.instrument, mut scratch)
+    for m in scratch { merge_mod(mut list, first, m, false) }
+    zone_mods(bank.data, bank.presets.mods, layer.preset, mut scratch)
+    for m in scratch { merge_mod(mut list, first, m, true) }
+}
+
+// gen_conv.c: SF2 Figure 9.5, interpolated between the 128 tabulated
+// points. The logarithm never runs on the saturated endpoint.
+priv fn concave_entry(i: u64) -> f64 {
+    if i >= 127 { return 1.0 }
+    (-400.0 / 960.0) * ((127 - i).to_f64() / 127.0).ln() / 10.0f64.ln()
+}
+
+priv fn concave(x: f64) -> f64 {
+    let index = x * 127.0
+    let i = index.to_u64()
+    let a = concave_entry(i)
+    a + (concave_entry(i + 1) - a) * (index - i.to_f64())
+}
+
+priv fn source_value(source: u16, key: u8, velocity: u8) -> f64 {
+    if source == 0 { return 1.0 }
+    let value = if (source & 255) == 2 { velocity } else { key }
+    let x = std.num.min(value, 127).to_f64() / 128.0
+    let bipolar = (source & 512) != 0
+    if source >> 10 == 3 { x = if x >= 0.5 { 1.0 } else { 0.0 } }
+    if (source & 256) != 0 { x = 1.0 - x }
+    if bipolar { x = 2.0 * x - 1.0 }
+    let magnitude = match source >> 10 {
+        1 => concave(x.abs())
+        2 => 1.0 - concave(1.0 - x.abs())
+        _ => x.abs()
+    }
+    if x < 0.0 { -magnitude } else { magnitude }
+}
+
+priv fn note_mods(mods: [Modulator], key: u8, velocity: u8) -> [f64; 59] {
+    let values: [f64; 59] = [0.0; 59]
+    for m in mods {
+        if m.amount == 0 { continue }
+        values[m.dest.to_u64()] += m.amount.to_f64() * source_value(m.source, key, velocity) * source_value(m.secondary, key, velocity)
+    }
+    values
+}
+
+test "fluid_mod: key and velocity source curves, local replacement and preset addition" {
+    let mods: Vec<Modulator> = []
+    for amount in [960i32,800,0] { merge_mod(mut mods, 0, Modulator { source: 1282, dest: 48, amount }, false) }
+    assert mods.len() == 1 && note_mods(mods, 64, 64)[48] == 0.0
+    merge_mod(mut mods, 0, Modulator { source: 1282, dest: 48, amount: 700 }, true)
+    merge_mod(mut mods, 0, Modulator { source: 259, secondary: 2, dest: 38, amount: 2500 }, true)
+    merge_mod(mut mods, 0, Modulator { source: 515, dest: 8, amount: 1929 }, true)
+    let values = note_mods(mods, 64, 64)
+    assert values[8] == 0.0 && values[38] == 625.0
+    assert (values[48] - 700.0 * concave(0.5)).abs() < 0.000001
+    assert source_value(3074, 0, 63) == 0.0 && source_value(3074, 0, 64) == 1.0
+    assert (source_value(2050, 0, 80) + source_value(1282, 0, 80) - 1.0).abs() < 0.000001
+}
