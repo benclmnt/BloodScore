@@ -177,13 +177,24 @@ def decompositions(cmap):
         if len(parts) != 2 or parts[0].startswith('<'):
             continue
         a, b = (int(x, 16) for x in parts)
-        if a not in cmap or b not in cmap or not unicodedata.combining(chr(b)):
+        if not unicodedata.combining(chr(b)):
+            continue
+        # Qt 6.10 qharfbuzzng.cpp::_hb_qt_unicode_decompose. If the
+        # starter itself expands to a different, non-recomposing starter,
+        # Qt hands HarfBuzz that single scalar, not the recursive pair.
+        first = ord(unicodedata.normalize('NFC', chr(a) + chr(b))[0])
+        if first not in (a, c):
+            a, b = first, 0
+        if a not in cmap or (b and b not in cmap):
             continue
         yield c, a, b
 
 
 BIDI_KINDS = ('L', 'R', 'EN', 'AN', 'AL', 'NSM', 'CS', 'ES', 'ET', 'ON', 'OPEN', 'CLOSE',
               'WS', 'B', 'S', 'BN', 'LRE', 'RLE', 'LRO', 'RLO', 'PDF', 'LRI', 'RLI', 'FSI', 'PDI')
+
+
+MARK_SCRIPTS = ('DFLT', 'latn', 'cyrl', 'grek', 'hebr', 'arab')
 
 
 def script_runs(codes, pack):
@@ -206,7 +217,11 @@ def script_runs(codes, pack):
         if ident != last:
             result.append(pack(c, 3) + pack(ident, 2))
             last = ident
-    return ''.join(result)
+    lines = [f'priv const SCRIPT_RUNS: str = r"{"".join(result)}"',
+             'priv fn mark_script(script: u8) -> u64 {', '    match script & 127 {']
+    for i, tag in enumerate(MARK_SCRIPTS[1:], 1):
+        lines.append(f'        {scripts[tag.title()]} => {1 << i},')
+    return lines + ['        _ => 1', '    }', '}']
 
 
 def bidi_data(codes, pack):
@@ -274,8 +289,14 @@ def mark_tables(font, pack, signed):
     def anchor(a):
         return signed(a.XCoordinate, 2, 1) + signed(a.YCoordinate, 2, 1)
 
+    # A Common-only run uses DFLT, not the script of an adjacent text
+    # item. In FreeSerif, DFLT enables musical mkmk but latn does not.
+    masks = defaultdict(int)
+    for i, tag in enumerate(MARK_SCRIPTS):
+        for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, {tag}):
+            masks[id(lookup)] |= 1 << i
     tables = []
-    for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, {'latn', 'grek', 'cyrl', 'musc', 'hebr', 'arab'}):
+    for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, set(MARK_SCRIPTS)):
         assert lookup.LookupType in (4, 6) and lookup.LookupFlag in (0, 1, 257)
         stacked = lookup.LookupType == 6
         for sub in lookup.SubTable:
@@ -290,7 +311,7 @@ def mark_tables(font, pack, signed):
                 bases = [(g, anchors[cls]) for g, anchors in parents if anchors[cls]]
                 if not marks or not bases:
                     continue
-                tables.append(pack(stacked, 1) + pack(len(marks), 2) + pack(len(bases), 2))
+                tables.append(pack(stacked, 1) + pack(masks[id(lookup)], 1) + pack(len(marks), 2) + pack(len(bases), 2))
                 for group in (marks, bases):
                     items = sorted((font.getGlyphID(g), a) for g, a in group)
                     tables.append(''.join(pack(g, 3) + anchor(a) for g, a in items))
@@ -705,12 +726,12 @@ def generate(module, fonts, pack, signed):
     lines += fallback_metrics(pack)
     lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
-    lines.append(f'priv const SCRIPT_RUNS: str = r"{script_runs(bidi_codes, pack)}"')
+    lines += script_runs(bidi_codes, pack)
     classes = ''.join(pack(c, 3) + pack(v, 2) for c, v in sorted(combining.items()))
     lines.append(f'priv const COMBINING_CLASSES: str = r"{classes}"')
     parts = ''.join(pack(c, 3) + pack(a, 3) + pack(b, 3) for c, a, b in sorted(decompose))
     lines.append(f'priv const DECOMPOSITIONS: str = r"{parts}"')
-    compose = [(a, b, c) for c, a, b in decompose if unicodedata.normalize('NFC', chr(a) + chr(b)) == chr(c)]
+    compose = [(a, b, c) for c, a, b in decompose if b and unicodedata.normalize('NFC', chr(a) + chr(b)) == chr(c)]
     pairs = ''.join(pack(a, 3) + pack(b, 3) + pack(c, 3) for a, b, c in sorted(compose))
     lines.append(f'priv const COMPOSITIONS: str = r"{pairs}"')
     lines += ['', 'priv fn face_index(font: Font) -> u8 {', '    match std.text.ascii_lower_str(font.family) {']
