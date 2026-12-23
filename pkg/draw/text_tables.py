@@ -279,7 +279,8 @@ def generate(module, fonts, pack, signed):
             assert not context
             context = f', marks: {len(blob)}'
             blob += marks
-        faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context))
+        decoration = f'({raw.underlinePosition()}, {raw.lineThickness()})'
+        faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
     pairs = ''.join(pack(a, 3) + pack(b, 3) + pack(c, 3) for a, b, c in sorted(compose))
@@ -294,12 +295,13 @@ def generate(module, fonts, pack, signed):
     lines += ['        _ => 0', '    }', '}', '']
     for decl, switch, fmt in [
         ('pub fn Font.file_name(font: Font) -> str', 'face_index(font)', '"{path}"'),
+        ('priv fn decoration_units(index: u8) -> (f64, f64)', 'index', '{decoration}'),
         ('priv fn font_metrics(index: u8, pixels: f64) -> FontMetrics', 'index',
          'scaled_metrics(index, pixels, {units}.0, {args})'),
         ('priv fn measure_text(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>) -> TextMeasure', 'fm.index',
          'measure_face(fm, text, code, emit, mut run, FACE_{i}, FaceIndex {{ chars: {chars}, glyphs: {glyphs}, pairs: {pairs}, prefixes: {prefixes}{context} }})')]:
         lines += [decl + ' {', f'    match {switch} {{']
-        for i, (path, units, args, chars, glyphs, pairs, prefixes, context) in enumerate(faces):
+        for i, (path, units, args, chars, glyphs, pairs, prefixes, context, decoration) in enumerate(faces):
             key = i if i != len(faces) - 1 else '_'
             lines.append(f'        {key} => ' + fmt.format(**locals()) + ',')
         lines += ['    }', '}', '']
