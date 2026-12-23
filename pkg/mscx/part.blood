@@ -4,7 +4,7 @@ priv fn auto_on_off(mut r: Reader) -> ms_score.AutoOnOff fails { Error } {
     ms_score.AutoOnOff.from_name(r.text()?) ?? .Auto
 }
 
-priv fn read_staff(mut r: Reader, part: u64, mut s: ms_score.Score) -> ms_score.Staff fails { Error } {
+priv fn read_staff(mut r: Reader, part: u64, mut s: ms_score.Score, mut by_instrument: bool) -> ms_score.Staff fails { Error } {
     let index = s.staves.len()
     let staff = ms_score.Staff { id: std.num.parse_u64(r.attr("id")) ?? (index + 1), part }
     let t = ms_score.StaffType {}
@@ -29,6 +29,13 @@ priv fn read_staff(mut r: Reader, part: u64, mut s: ms_score.Score) -> ms_score.
             "small" => t.small = r.int()? != 0,
             "invisible" => t.invisible = r.int()? != 0,
             "color" => t.color = read_color(mut r)?,
+            "hideWhenEmpty" if s.version > 207 && s.version < 460 => {
+                // StaffHideMode::INSTRUMENT means Auto on the staff, but
+                // prevents hiding individual empty staves of this part.
+                let mode = r.number()?
+                by_instrument = by_instrument || mode == 3
+                staff.hide_when_empty = ms_score.AutoOnOff.from_int(mode) ?? .Auto
+            },
             "hideWhenEmpty" => staff.hide_when_empty = auto_on_off(mut r)?,
             "cutaway" => staff.cutaway = r.int()? != 0,
             "showIfSystemEmpty" => staff.show_if_system_empty = r.int()? != 0,
@@ -66,12 +73,13 @@ priv fn read_staff(mut r: Reader, part: u64, mut s: ms_score.Score) -> ms_score.
 priv fn read_part(mut r: Reader, index: u64, mut s: ms_score.Score) -> ms_score.Part fails { Error } {
     let part = ms_score.Part { id: std.num.parse_u64(r.attr("id")) ?? (index + 1), staff: s.staves.len() }
     let inst = ms_score.Instrument {}
+    let by_instrument = false
     while r.child()? {
         match r.name() {
             "id" => part.id = std.num.parse_u64(r.text()?) ?? part.id,
             "Staff" => {
                 if s.staves.len() >= ms_score.NO_TRACK.to_u64() / ms_score.VOICES { fail r.invalid() }
-                let staff = read_staff(mut r, index, mut s)?
+                let staff = read_staff(mut r, index, mut s, mut by_instrument)?
                 s.staves.push(move staff)
             },
             "Instrument" => inst = read_instrument(mut r, s.version)?,
@@ -88,10 +96,31 @@ priv fn read_part(mut r: Reader, index: u64, mut s: ms_score.Score) -> ms_score.
         }
     }
     part.staves = s.staves.len() - part.staff
+    if s.version > 207 && s.version < 460 && part.staves > 0 { migrate_staff_hiding(mut s, mut part, by_instrument) }
     if part.name.is_empty() { part.name = inst.track_name.clone() }
     if inst.channels.is_empty() { identify_instrument(mut inst) }
     ms_score.at_set(mut part.instruments, ms_score.Fraction.new(-1, 1), move inst)
     part
+}
+
+// Read400::TRead::read(Part*, StaffHideModes&, bool). A unanimous
+// Always or Never becomes a part setting; mixed overrides stay on staves.
+priv fn migrate_staff_hiding(mut s: ms_score.Score, mut part: ms_score.Part, by_instrument: bool) {
+    let mode = s.staves[part.staff].hide_when_empty
+    let same = true
+    let auto = false
+    for i in part.staff..part.staff + part.staves {
+        let value = s.staves[i].hide_when_empty
+        same = same && value == mode
+        auto = auto || value == .Auto
+    }
+    if same && mode != .Auto {
+        part.hide_when_empty = mode
+        part.hide_staves_individually = part.staves > 1 && mode == .On
+        for i in part.staff..part.staff + part.staves { s.staves[i].hide_when_empty = .Auto }
+    } else {
+        part.hide_staves_individually = part.staves > 1 && !by_instrument && auto && s.style.bool(.HideEmptyStaves)
+    }
 }
 
 priv fn write_staff(mut w: Writer, s: ms_score.Score, index: u64) {
@@ -150,6 +179,40 @@ priv fn write_part(mut w: Writer, s: ms_score.Score, part: ms_score.Part, slot: 
     }
     if !part.instruments.is_empty() { write_instrument(mut w, part.instruments[0].value, .Some(slot)) }
     w.end()
+}
+
+test "Engraving_HideEmptyStavesTests.Compat450" {
+    provide { std.sys.Host } {
+        let s = if std.sys.Env.var("MSCX_ENGRAVING_TESTS") is .Some(root) {
+            let path = "$root/hideemptystaves_data/compat450"
+            let file = Container.new("compat450.mscz")
+            file.put(STYLE, std.sys.Fs.read("$path/score_style.mss")?)?
+            file.put_score(std.sys.Fs.read("$path/compat450.mscx")?)?
+            load("compat450.mscz", Container.finish(move file)?, false)?
+        } else {
+            let xml = "<museScore version='4.50'><Score><Style><hideEmptyStaves>1</hideEmptyStaves></Style>"
+            for modes in ["0", "1", "2", "3", "00", "01", "02", "03", "11", "12", "13", "22", "23", "33"] {
+                xml.push("<Part>")
+                for i in 0..modes.len() { xml.push("<Staff><hideWhenEmpty>${modes[i..i + 1]}</hideWhenEmpty></Staff>") }
+                xml.push("</Part>")
+            }
+            xml.push("</Score></museScore>")
+            read_mscx(std.bytes.of_str(xml))?
+        }
+        let copy = read_mscx(write_mscx(s))?
+        assert copy.parts.len() == 14 && copy.staves.len() == 24 && copy.style.bool(.HideEmptyStaves)
+        for i in 0..copy.parts.len() {
+            let p = copy.parts[i]
+            let mode: ms_score.AutoOnOff = match i { 1 | 8 => .On, 2 | 11 => .Off, _ => .Auto }
+            assert p.hide_when_empty == mode && p.hide_staves_individually == (i == 4 || i == 5 || i == 6 || i == 8)
+            let first: ms_score.AutoOnOff = match i { 9 | 10 => .On, 12 => .Off, _ => .Auto }
+            assert copy.staves[p.staff].hide_when_empty == first
+            if i >= 4 {
+                let second: ms_score.AutoOnOff = match i { 5 => .On, 6 | 9 => .Off, _ => .Auto }
+                assert copy.staves[p.staff + 1].hide_when_empty == second
+            }
+        }
+    }
 }
 
 test "grand staff retains clefs, per-voice playback and instrument name fallback" {
