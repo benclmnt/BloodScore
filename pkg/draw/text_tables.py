@@ -2,6 +2,7 @@
 Called by generate_smufl.py; all font files come from EngravingModule.
 """
 from collections import defaultdict
+from itertools import groupby
 from pathlib import Path
 import re
 import subprocess
@@ -295,11 +296,18 @@ def mark_tables(font, pack, signed):
     return ''.join(tables)
 
 
-def control_metrics(pack):
+def fallback_metrics(pack):
     """CoreText substitutes invisible controls too. Capture only the line
     metrics and bearings needed by QFontEngineMulti, never system outlines.
     Probe Edwin's four real faces; for SHY use MuseJazz Text, which lacks it.
     """
+    def metrics(raw, glyph):
+        raw.setPixelSize(raw.unitsPerEm())
+        box = raw.boundingRect(glyph)
+        width = raw.advancesForGlyphIndexes([glyph])[0].x()
+        return ''.join(pack(int(n), 2) for n in (raw.unitsPerEm(), raw.ascent(), raw.descent(),
+                                                  width, box.x(), box.width()))
+
     groups = defaultdict(list)
     for c in [0xad, 0x34f, 0x61c, *range(0x200b, 0x2010), *range(0x202a, 0x202f),
               *range(0x2060, 0x2070), *range(0xfe00, 0xfe10), 0xfeff]:
@@ -320,11 +328,7 @@ def control_metrics(pack):
                 if raw.familyName() == f.family():
                     continue
                 glyph, = run.glyphIndexes()
-                raw.setPixelSize(raw.unitsPerEm())
-                box = raw.boundingRect(glyph)
-                width = raw.advancesForGlyphIndexes([glyph])[0].x()
-                rows += ''.join(pack(int(n), 2) for n in (raw.unitsPerEm(), raw.ascent(), raw.descent(),
-                                                           width, box.x(), box.width()))
+                rows += metrics(raw, glyph)
         assert len(rows) in (0, 48), (c, rows)
         groups[rows].append(c)
     # 0: not a control; 1: always use the primary engine; 2+: metric rows.
@@ -335,11 +339,68 @@ def control_metrics(pack):
         assert key < 16
         lines.append('        ' + ' | '.join(hex(c) for c in codes) + f' => {key},')
         data += row
-    return lines + ['        _ => 0', '    }', '}', f'priv const CONTROL_METRICS: str = r"{data}"', '']
+    lines += ['        _ => 0', '    }', '}']
+
+    # Studio 4.7.8's PDF subsets identify the actual fallback families.
+    # Standalone PySide selects the variable system UI face instead.
+    def family(name):
+        for style in range(4):
+            f = QFont(name)
+            f.setBold(bool(style & 1))
+            f.setItalic(bool(style & 2))
+            f.setStyleStrategy(QFont.StyleStrategy.PreferTypoLineMetrics)
+            raw = QRawFont.fromFont(f)
+            assert raw.familyName() == name
+            yield raw
+
+    def blank(faces, code):
+        row = ''
+        for raw in faces:
+            glyph, = raw.glyphIndexesForString(chr(code))
+            assert glyph and raw.boundingRect(glyph).isNull()
+            row += metrics(raw, glyph)
+        return row
+
+    helvetica = list(family('Helvetica'))
+    groups = defaultdict(list)
+    for code in [*range(0x2000, 0x200b), 0x202f, 0x205f]:
+        groups[blank(helvetica, code)].append(code)
+    first = 2 + len(data) // 48
+    lines += [f'priv const FIRST_SPACE: u8 = {first}',
+              'priv fn spacing_index(code: u32, songti: u8) -> u8 {', '    match code {']
+    for row, codes in groups.items():
+        key = 2 + len(data) // 48
+        lines.append('        ' + ' | '.join(hex(c) for c in codes) + f' => {key},')
+        data += row
+
+    # FreeSerif uses Songti SC, whose cmap also covers parts of the SMuFL
+    # block with *empty* full-width glyphs. Never suppress a mapped sign.
+    songti = list(family('Songti SC'))
+    ideographic = blank(list(family('PingFang SC')), 0x3000)
+    assert blank(songti, 0x3000) == ideographic
+    def empty_styles(c):
+        return sum(1 << i for i, raw in enumerate(songti)
+                   if raw.supportsCharacter(c) and raw.boundingRect(raw.glyphIndexesForString(chr(c))[0]).isNull())
+    key = 2 + len(data) // 48
+    assert key < 16
+    data += ideographic
+    lines.append(f'        0x3000 => {key},')
+    for mask, codes in groupby(range(0xe000, 0xf900), empty_styles):
+        if mask:
+            codes = list(codes)
+            for i, raw in enumerate(songti):
+                if mask & (1 << i):
+                    assert all(blank([raw], c) == ideographic[i*12:i*12+12] for c in codes)
+            lines.append(f'        c if songti & {mask} != 0 && c >= {hex(codes[0])} && c <= {hex(codes[-1])} => {key},')
+    return lines + ['        _ => 0', '    }', '}', f'priv const IDEOGRAPHIC_SPACE: u8 = {key}',
+                    f'priv const FALLBACK_METRICS: str = r"{data}"', '']
 
 
 def generate(module, fonts, pack, signed):
     faces = []
+    # QRawFont supplies a few aliases even without a cmap entry. Infer
+    # their ASCII equivalents, checking consistency across all faces.
+    aliases = defaultdict(list)
     decompose = set()
     combining = {}
     # Isolates and embeddings affect itemization even without cmap entries.
@@ -358,6 +419,10 @@ def generate(module, fonts, pack, signed):
         raw = QRawFont(str(file), units)
         assert raw.isValid(), file
         cmap = font.getBestCmap()
+        for c in (0xa0, 0x2010, 0x2011, 0xa789):
+            if c not in cmap:
+                glyph, = raw.glyphIndexesForString(chr(c))
+                aliases[c].append((cmap, font.getGlyphName(glyph) if glyph else None))
         decompose.update(decompositions(cmap))
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         combining.update(classes_for_face)
@@ -372,6 +437,8 @@ def generate(module, fonts, pack, signed):
         # text face. Campania shapes its figured bass as one contextual run.
         bidi = any(rtl) or (name != 'Campania' and all(c in cmap for c in range(65, 91)))
         if bidi:
+            # Fallback runs emit this face's space, never a system outline.
+            assert raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
             bidi_codes.update(cmap)
             forms, split, ligs = rtl
             for g, alts in forms.items():
@@ -447,6 +514,9 @@ def generate(module, fonts, pack, signed):
         if bidi:
             assert not context
             context = f', rtl: {len(blob)}'
+            if name == 'FreeSerif':
+                style = (bold == 'true') + 2 * (italic == 'true')
+                context += f', songti: {1 << style}'
             blob += rtl_tables(rtl, idx, pack)
         marks = mark_tables(font, pack, signed)
         if marks:
@@ -460,7 +530,12 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
-    lines += control_metrics(pack)
+    lines += ['priv fn coretext_alias(code: u32) -> u32 {', '    match code {']
+    for code, mappings in sorted(aliases.items()):
+        target, = [a for a in range(32, 127) if all(cmap.get(a) == g for cmap, g in mappings)]
+        lines.append(f'        {hex(code)} => {target},')
+    lines += ['        _ => 0', '    }', '}']
+    lines += fallback_metrics(pack)
     lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     lines.append(f'priv const SCRIPT_RUNS: str = r"{script_runs(bidi_codes, pack)}"')

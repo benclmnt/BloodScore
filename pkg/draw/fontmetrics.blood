@@ -76,8 +76,8 @@ pub fn FontMetrics.in_font(fm: FontMetrics, code: u32) -> bool {
 
 @derive(Copy)
 priv struct FaceIndex {
-    chars: u64, glyphs: u64, pairs: u64, prefixes: u64, context: u64 = 0, marks: u64 = 0,
-    first_mark: u32 = 0, last_mark: u32 = 0, rtl: u64 = 0
+    chars: u64, glyphs: u64, pairs: u64, context: u64 = 0, marks: u64 = 0, rtl: u64 = 0,
+    first_mark: u32 = 0, last_mark: u32 = 0, prefixes: u32, songti: u8 = 0
 }
 
 priv const GLYPH_BYTES: u64 = 24
@@ -99,7 +99,12 @@ priv fn record_at(data: str, start: u64, count: u64, stride: u64, key_len: u64, 
 priv fn signed_metric(data: str, at: u64) -> f64 { unpack(data, at, 3).to_f64() - 131072.0 }
 
 priv fn cmap(data: str, face: FaceIndex, code: u32) -> u64 {
-    record_at(data, 0, face.chars, GLYPH_BYTES, 3, code.to_u64())
+    let at = record_at(data, 0, face.chars, GLYPH_BYTES, 3, code.to_u64())
+    if at == data.len() {
+        let alias = coretext_alias(code)
+        if alias != 0 { return record_at(data, 0, face.chars, GLYPH_BYTES, 3, alias.to_u64()) }
+    }
+    at
 }
 
 priv fn liga_component(text: str, scalars: [Scalar], pos: u64, limit: u64) -> (u32, u64) {
@@ -120,9 +125,10 @@ priv fn next_glyph(data: str, face: FaceIndex, text: str, scalars: [Scalar], pos
         if second >= 262144 { return (cmap(data, face, first), after) }
         let key = (first.to_u64() << 18) | second.to_u64()
         let start = face.glyphs * GLYPH_BYTES + face.pairs
-        let p = record_at(data, start, face.prefixes, 12, 6, key)
+        let prefixes = face.prefixes.to_u64()
+        let p = record_at(data, start, prefixes, 12, 6, key)
         if p < data.len() {
-            let tail = start + face.prefixes * 12 + unpack(data, p + 6, 4)
+            let tail = start + prefixes * 12 + unpack(data, p + 6, 4)
             for _ in 0..unpack(data, p + 10, 2) {
                 let n = unpack(data, tail + 3, 1)
                 let i: u64 = 0
@@ -230,21 +236,29 @@ priv fn GlyphBounds.engine(mut b: GlyphBounds, ascent: f64, descent: f64) {
     b.height = b.height.max(b.ascent + descent)
 }
 
-// A fallback control paints no ink, but its engine contributes line
-// metrics and a space's (or soft hyphen's) nominal bearings. Each row
-// holds six two-byte design metrics for one style.
-priv fn GlyphBounds.control(mut b: GlyphBounds, fm: FontMetrics, index: u8) {
+// Helvetica's spaces have different advances but share one engine run.
+priv fn fallback_engine(index: u8) -> u8 {
+    if index >= FIRST_SPACE && index < IDEOGRAPHIC_SPACE { FIRST_SPACE } else { index }
+}
+
+// Each fallback row has six two-byte design metrics per style. Default
+// ignorables contribute nominal bearings but only spaces advance the pen.
+priv fn GlyphBounds.fallback(mut b: GlyphBounds, fm: FontMetrics, index: u8, new_engine: bool, origin: f64) -> f64 {
     let style: u64 = if bold_face(fm.index) { 1 } else { 0 }
     if italic_face(fm.index) { style += 2 }
     let p = ((index.to_u64() - 2) * 4 + style) * 12
-    let scale = fm.pixels / unpack(CONTROL_METRICS, p, 2).to_f64()
-    let asc = fixed(unpack(CONTROL_METRICS, p + 2, 2).to_f64() * scale)
-    let desc = fixed(unpack(CONTROL_METRICS, p + 4, 2).to_f64() * scale)
-    b.engine(asc, desc)
-    let nominal = fixed(unpack(CONTROL_METRICS, p + 6, 2).to_f64() * scale)
-    let x = fixed(unpack(CONTROL_METRICS, p + 8, 2).to_f64() * scale)
-    let w = fixed(unpack(CONTROL_METRICS, p + 10, 2).to_f64() * scale)
-    b.add(ms_geom.Rect { x, w }, 0.0, nominal, 0.0)
+    let scale = fm.pixels / unpack(FALLBACK_METRICS, p, 2).to_f64()
+    if new_engine {
+        let asc = fixed(unpack(FALLBACK_METRICS, p + 2, 2).to_f64() * scale)
+        let desc = fixed(unpack(FALLBACK_METRICS, p + 4, 2).to_f64() * scale)
+        b.engine(asc, desc)
+    }
+    let nominal = fixed(unpack(FALLBACK_METRICS, p + 6, 2).to_f64() * scale)
+    let x = fixed(unpack(FALLBACK_METRICS, p + 8, 2).to_f64() * scale)
+    let w = fixed(unpack(FALLBACK_METRICS, p + 10, 2).to_f64() * scale)
+    let width = if index >= FIRST_SPACE { nominal } else { 0.0 }
+    b.add(ms_geom.Rect { x, w }, origin, nominal, width)
+    width
 }
 
 priv fn GlyphBounds.add(mut b: GlyphBounds, box: ms_geom.Rect, origin: f64, nominal: f64, width: f64) {
@@ -332,20 +346,36 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         } else {
             let g = run[pos]
             let new_item = pos == 0 || g.level != level || g.flags & SCRIPT_BREAK != 0
-            if items && (new_item || engine != g.flags >> ENGINE_SHIFT) {
+            let fallback = g.flags >> ENGINE_SHIFT
+            let next_engine = fallback_engine(fallback)
+            let new_engine = items && (new_item || engine != next_engine)
+            if new_engine {
                 if new_item && pos != 0 {
                     measured.append(fm, bounds, advance - measured.advance)
                     bounds = GlyphBounds {}
                 }
-                engine = g.flags >> ENGINE_SHIFT
-                if engine == 0 { bounds.engine(fm.ascent, fm.descent) } else { bounds.control(fm, engine) }
+                engine = next_engine
+                if engine == 0 { bounds.engine(fm.ascent, fm.descent) }
                 level = g.level
-                if emit { spans.push(DirectionSpan { first: used, x: advance, level }) }
+                if emit { spans.push(DirectionSpan { first: used, x: advance, level, continuation: !new_item }) }
                 row = 0
                 previous_gid = std.u64.MAX
                 base = std.u64.MAX
             }
             pos += 1
+            if engine != 0 {
+                // Emit the primary's blank space at an explicit origin. PDF
+                // retains the source bytes; no system outline is needed.
+                let width = bounds.fallback(fm, fallback, new_engine, advance - measured.advance)
+                if emit {
+                    let id = unpack(data, g.id.to_u64() * GLYPH_BYTES + 3, 3).to_u16()
+                    let x = if level & 1 != 0 { -advance - width } else { advance }
+                    run[used] = PositionedGlyph { id, x, start: g.start, end: g.end, level, flags: g.flags }
+                    used += 1
+                }
+                advance += width
+                continue
+            }
             (g.id.to_u64() * GLYPH_BYTES, g.start, g.end)
         }
         if at >= face.glyphs * GLYPH_BYTES {
@@ -365,7 +395,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         // QTextEngine::applyVisibilityRules gives SHY a hyphen's bearings
         // but suppresses its advance and ink on an unbroken line.
         let flags: u8 = if items { run[pos - 1].flags } else { 0 }
-        if flags & SOFT_HYPHEN != 0 && engine == 0 {
+        if flags & SOFT_HYPHEN != 0 {
             let hyphens: [u32; 3] = [45, 0x2010, 0xad]
             for cp in hyphens {
                 let hyphen = cmap(data, face, cp)
@@ -411,16 +441,14 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             used += 1
         }
         if !invisible && (!rtl || !mark) { row = next_row; previous_gid = gid }
-        if engine == 0 {
-            let box = glyph_box(data, at, fm.scale, fm.synthetic_italic)
-            // Qt computes bearings after reversing the glyph buffer. The
-            // last accent is first in its cluster; the base remains last.
-            if flags & REVERSE_PAIR != 0 && pos > 1 && run[pos - 2].start == start && width == 0.0 {
-                if leading_cluster && box.w > 0.0 { bounds.left = box.x; bounds.have_left = true }
-            } else {
-                leading_cluster = !bounds.have_left
-                bounds.add(box, origin - measured.advance, nominal, width)
-            }
+        let box = glyph_box(data, at, fm.scale, fm.synthetic_italic)
+        // Qt computes bearings after reversing the glyph buffer. The
+        // last accent is first in its cluster; the base remains last.
+        if flags & REVERSE_PAIR != 0 && pos > 1 && run[pos - 2].start == start && width == 0.0 {
+            if leading_cluster && box.w > 0.0 { bounds.left = box.x; bounds.have_left = true }
+        } else {
+            leading_cluster = !bounds.have_left
+            bounds.add(box, origin - measured.advance, nominal, width)
         }
         advance += width + adjust
     }
