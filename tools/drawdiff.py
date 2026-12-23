@@ -7,9 +7,10 @@ Runs bscore once over the vtest corpus (or only the named scores) and compares w
 which `tools/compare.sh drawdata` fills.
 The reference comparator ignores transforms and fonts, so an element in the wrong place still passes it. Here each primitive
 is compared with its absolute position, font, pen and brush:
-  official  what `tools/compare.sh drawdata` would say
+  official  estimate of Studio's local-coordinate comparison, ignoring state contents
   exact     every primitive has a counterpart within TOL (default 0.02 units; a page is about 3000 wide)
 -v N prints the first N unmatched primitives of each score. --dump FILE.json lists what a drawdata file draws, in order.
+--check REF.json CUR.json is compare.sh's additional page-coordinate gate (no tolerance).
 """
 import argparse, collections, hashlib, json, multiprocessing, os, subprocess, sys, tempfile
 
@@ -51,29 +52,36 @@ def primitives(doc):
     out = []
     for page, name, data in walk(doc["item"]):
         st = doc["states"][str(data["state"])]
-        m = [v / 1000 for v in st["transform"]]
-        place = lambda x, y: (m[0] * x + m[3] * y + m[6], m[1] * x + m[4] * y + m[7])
+        # DrawDataJSON stores both points and affine matrices in thousandths.
+        # Do the multiply-add in integers before converting back to page units.
+        m = st["transform"]
+        def place(x, y):
+            return tuple((m[i] * x + m[i+3] * y + 1000 * m[i+6]) / 1_000_000 for i in (0, 1))
+
+        def box(p):
+            x, y, *size = p.get("point") or p["rect"]
+            # Text and bitmap ink transform with the axes even when the origin stays fixed.
+            return [*place(x, y), *(v / 1000 for v in size), *(m[i] / 1000 for i in (0, 1, 3, 4))]
+
         font = st["font"]
         for t in data.get("texts", []):
-            at = t.get("point") or t["rect"]
-            ucs = " ".join("%04X" % ord(c) for c in t["text"]) if any(ord(c) >= 0xE000 for c in t["text"]) else t["text"]
-            key = (page, "text", ucs, font["family"], font["weight"], font["italic"], st["pen"]["color"])
-            local = [v / 1000 for v in at]
-            out.append((key, [*place(local[0], local[1]), *local[2:], round(font["pointSize"], 3), m[0], m[1]], data["state"],
+            key = (page, "text", t["text"], font["family"], font["weight"], font["italic"], st["pen"]["color"], "rect" in t, t["flags"])
+            out.append((key, [*box(t), font["pointSize"]], data["state"],
                         ("t", name, json.dumps(t, sort_keys=True))))
         for p in data.get("polygons", []):
-            pts = [v / 1000 for q in p["polygon"] for v in q]
+            pts = p["polygon"]
             pen = st["pen"]
-            key = (page, "poly", p["mode"], len(pts) // 2, pen["style"], pen["color"], st["brush"]["color"], st["brush"]["style"])
-            xy = [v for i in range(0, len(pts), 2) for v in place(pts[i], pts[i + 1])]
+            key = (page, "poly", p["mode"], len(pts), pen["style"], pen["color"], st["brush"]["color"], st["brush"]["style"])
+            xy = [v for pt in pts for v in place(*pt)]
             out.append((key, xy + [pen["width"]], data["state"], ("g", name, json.dumps(p, sort_keys=True))))
         for p in data.get("paths", []):
             els = p["path"]["elements"]
             key = (page, "path", p["mode"], tuple(e[0] for e in els), p["pen"]["style"], p["pen"]["color"], p["brush"]["color"], p["brush"]["style"])
-            xy = [v for e in els for v in place(e[1] / 1000, e[2] / 1000)]
+            xy = [v for e in els for v in place(e[1], e[2])]
             out.append((key, xy + [p["pen"]["width"]], data["state"], ("p", name, json.dumps(p, sort_keys=True))))
         for p in data.get("pixmaps", []):
-            out.append(((page, "pixmap"), [], data["state"], ("x", name, json.dumps(p, sort_keys=True)[:200])))
+            key = (page, "pixmap", tuple(p["pmSize"]), tuple(p.get("offset", ())), "rect" in p)
+            out.append((key, box(p), data["state"], ("x", name, json.dumps(p, sort_keys=True))))
     return out
 
 
@@ -99,9 +107,29 @@ def unmatched(a, b, tol):
 
 
 def show(p, q):
-    fmt = lambda c: "[" + " ".join("%.3f" % v for v in c[:8]) + (" ..." if len(c) > 8 else "") + "]"
-    head = " ".join(str(k) for k in p[0][:3] if k != "") + (" %s" % (p[0][3],) if p[0][1] == "text" else " %d els" % len(p[0][3]) if p[0][1] == "path" else "")
+    fmt = lambda c: "[" + " ".join("%.6f" % v for v in c[:8]) + (" ..." if len(c) > 8 else "") + "]"
+    page, kind, label = p[0][:3]
+    if kind == "text" and any(ord(c) >= 0xE000 for c in label):
+        label = " ".join("%04X" % ord(c) for c in label)
+    head = " ".join(str(k) for k in (page, kind, label) if k != "")
+    if kind == "text":
+        head += " " + p[0][3]
+    elif kind == "path":
+        head += " %d els" % len(p[0][3])
     return "%s %s%s" % (head, fmt(p[1]), "" if q is None else "  nearest " + fmt(q[1]))
+
+
+def check(ref, cur):
+    # As in DrawDataComp, order doesn't matter. Unlike contains(), count duplicates.
+    def counts(path):
+        with open(path) as f:
+            return collections.Counter((key, tuple(xy)) for key, xy, _, _ in primitives(json.load(f)))
+
+    a, b = counts(ref), counts(cur)
+    for sign, diff in (("-", a - b), ("+", b - a)):
+        for p, n in diff.items():
+            print(sign, n, "x", show(p, None))
+    return a == b
 
 
 def compare(job):
@@ -125,8 +153,11 @@ def main():
     ap.add_argument("-v", type=int, default=0)
     ap.add_argument("-t", type=float, default=0.02)
     ap.add_argument("--dump", metavar="JSON")
+    ap.add_argument("--check", nargs=2, metavar=("REF", "CUR"))
     ap.add_argument("--reuse", action="store_true", help="compare the output of the last run")
     args = ap.parse_args()
+    if args.check:
+        sys.exit(0 if check(*args.check) else 1)
     if args.dump:
         for p in primitives(json.load(open(args.dump))):
             print("%4d %s" % (p[2], show(p, None)))

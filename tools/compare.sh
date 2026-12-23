@@ -7,8 +7,8 @@
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
 # Exit 0 only if every score matches. Report: out/report-FORMAT.txt. Scores run in parallel (JOBS, default: all cores).
-# Byte-identical outputs pass without launching MuseScore's comparator; any difference goes to the comparator
-# (drawdata) or a diff (other formats), so the fast path never changes a verdict.
+# Byte-identical outputs pass directly. Otherwise DrawData must pass both MuseScore's comparator
+# and a comparison in page coordinates (DrawDataComp ignores the state transforms).
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 export FLAGS="${FLAGS:-}"
@@ -77,6 +77,13 @@ one() {
       if ! cmp -s "$REF/$name.json" "$CUR/$name.json"; then
         "$MSCORE" -F --diagnostic-com-drawdata "$REF/$name.json" "$CUR/$name.json" \
           --diagnostic-output "$DIFF/$name.json" >/dev/null 2>&1 || ok=0
+        if [ $ok = 1 ]; then
+          if python3 -I "$ROOT/tools/drawdiff.py" --check "$REF/$name.json" "$CUR/$name.json" > "$DIFF/$name.diff"; then
+            rm -f "$DIFF/$name.diff"
+          else
+            ok=0
+          fi
+        fi
       fi ;;
     *)
       while IFS= read -r r; do
