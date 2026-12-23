@@ -1,0 +1,119 @@
+namespace ms_mscx
+
+// Resolve only referenced Pictures/ entries, once per document. Never follow
+// an old linkPath to a file on the host. Missing images still have geometry.
+priv fn load_pictures(c: Container, mut images: Vec<ms_score.Image>, mut pictures: Vec<(str, Vec<u8>)>) fails { Error } {
+    for image in mut images {
+        if image.path.is_empty() || image.path.contains("/") || image.path.contains("\\") { continue }
+        let row: u64 = 0
+        while row < pictures.len() && pictures[row].0 != image.path { row += 1 }
+        if row == pictures.len() {
+            let bytes = c.read(image_path(image.path))?
+            if bytes.is_empty() { continue }
+            pictures.push((image.path.clone(), move bytes))
+        }
+        image.image = row.to_u32()
+    }
+}
+
+priv fn read_symbol(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fails { Error } {
+    let kind = s.kind(id)
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "name" if kind == .Symbol => s.set_sym(id, ms_score.SymId.from_name(r.text()?) ?? .NoSym),
+            "font" | "scoreFont" if kind == .Symbol => s.put(id, .ScoreFont, .Str(r.text()?)),
+            "symbolsSize" if kind == .Symbol => s.put(id, .SymbolsSize, .Real(r.real()?)),
+            "symbolAngle" if kind == .Symbol => s.put(id, .SymbolAngle, .Real(r.real()?)),
+            "font" if kind == .Fsymbol => s.put(id, .FontFace, .Str(r.text()?)),
+            "fontsize" if kind == .Fsymbol => s.put(id, .FontSize, .Real(r.real()?)),
+            // FSymbol holds a Unicode scalar, not a 16-bit SMuFL ordinal.
+            "code" if kind == .Fsymbol => s.put(id, .Subtype, .Int(r.number()?)),
+            "path" if kind == .Image => {
+                let at = s.at(id)
+                s.images[at].path = r.text()?
+            },
+            "autoScale" | "size" | "lockAspectRatio" | "sizeIsSpatium" if kind == .Image => {
+                let pid = if tag == "size" { ms_score.Pid.Size } else { ms_score.Pid.from_name(tag) ?? fail r.invalid() }
+                s.put(id, pid, read_prop(mut r, pid.ty())?)
+            },
+            "systemFlag" => s.put(id, .SystemFlag, .Bool(r.int()? != 0)),
+            _ => item_property(mut r, mut s, id, tag)?,
+        }
+    }
+}
+
+// TWrite writes a BSymbol's leafs before its own properties. Only a symbol
+// with an explicit score font carries the associated scale and rotation.
+priv fn write_symbol(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    let kind = s.kind(id)
+    w.start(kind.name())
+    if kind == .Symbol {
+        w.tag("name", s.sym(id).name())
+        let font = s.get_str(id, .ScoreFont)
+        if !font.is_empty() {
+            w.tag("font", font)
+            write_override(mut w, s, id, .SymbolsSize)
+            write_override(mut w, s, id, .SymbolAngle)
+        }
+    } else if kind == .Fsymbol {
+        w.tag("font", s.get_str(id, .FontFace))
+        w.real("fontsize", s.get_real(id, .FontSize))
+        w.number("code", s.get_int(id, .Subtype))
+    }
+    write_children(mut w, s, id)
+    write_common(mut w, s, id)
+    if kind == .Image {
+        let row = s.at(id)
+        w.tag("path", if s.images[row].image == ms_score.NO_DATA { "" } else { s.images[row].path })
+        write_override(mut w, s, id, .Autoscale)
+        if s.is_set(id, .Size) { write_value(mut w, "size", .Size, s.get(id, .Size)) }
+        write_override(mut w, s, id, .LockAspectRatio)
+        write_override(mut w, s, id, .SizeIsSpatium)
+    }
+    w.end()
+}
+
+test "Read410 promotes rest symbols but keeps attached leafs and full Unicode character codes" {
+    let s = read_mscx(b"<museScore version='4.10'><Score><Part><Staff/></Part><Staff><Measure><voice><Rest><Symbol><name>miscEyeglasses</name><font>Bravura</font><symbolsSize>1.5</symbolsSize><symbolAngle>-20</symbolAngle><FSymbol><font>FreeSerif</font><fontsize>12</fontsize><code>119070</code></FSymbol></Symbol></Rest></voice></Measure></Staff></Score></museScore>")?
+    let copy = read_mscx(write_mscx(s))?
+    let seg = copy.first_segment(copy.first_measure(), ms_score.SEG_CHORD_REST)
+    let id = copy.child(seg, .Symbol)
+    assert id.ok() && copy.sym(id).name() == "miscEyeglasses" && copy.get_str(id, .ScoreFont) == "Bravura"
+    assert copy.get_real(id, .SymbolsSize) == 1.5 && copy.get_real(id, .SymbolAngle) == -20.0
+    let leaf = copy.child(id, .Fsymbol)
+    assert copy.get_int(leaf, .Subtype) == 119070 && copy.get_str(leaf, .FontFace) == "FreeSerif"
+}
+
+test "Read410 promotes a lone notehead parenthesis to a pair; Read460 keeps it as a symbol" {
+    for version in ["4.50", "4.60"] {
+        let xml = "<museScore version='$version'><Score><Part><Staff/></Part><Staff><Measure><voice><Chord><durationType>whole</durationType><Note><Symbol><name>noteheadParenthesisRight</name></Symbol><pitch>60</pitch><tpc>14</tpc></Note></Chord></voice></Measure></Staff></Score></museScore>"
+        let s = read_mscx(std.bytes.of_str(xml))?
+        let copy = read_mscx(write_mscx(s))?
+        let seg = copy.first_segment(copy.first_measure(), ms_score.SEG_CHORD_REST)
+        let note = copy.first_child(copy.el(seg, 0))
+        assert in_parens(copy, note) == (version == "4.50") && copy.child(note, .Symbol).ok() == (version == "4.60")
+    }
+}
+
+test "Images retain size and share one embedded picture across an MSCZ round trip" {
+    let c = Container.new("test.mscz")
+    c.put_score(b"<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Image><path>pic.svg</path><size w='2' h='3'/><sizeIsSpatium>0</sizeIsSpatium></Image><Chord><durationType>whole</durationType><Note><Image><path>pic.svg</path></Image><pitch>60</pitch><tpc>14</tpc></Note></Chord></voice></Measure></Staff></Score></museScore>")?
+    c.put(image_path("pic.svg"), b"<svg/>")?
+    c.put(image_path("unused.svg"), b"unused")?
+    let s = load("test.mscz", Container.finish(move c)?, false)?
+    let copy = load("new.mscz", write_mscz("new.mscz", s)?, false)?
+    assert copy.images.len() == 2 && copy.images[0].image == 0 && copy.images[1].image == 0
+    assert copy.pictures.len() == 1 && copy.pictures[0].0 == "pic.svg" && std.text.from_utf8(copy.pictures[0].1)? == "<svg/>"
+    let id = copy.child(copy.first_segment(copy.first_measure(), ms_score.SEG_CHORD_REST), .Image)
+    assert copy.get_point(id, .Size) == ms_geom.Point { x: 2.0, y: 3.0 } && !copy.get_bool(id, .SizeIsSpatium)
+}
+
+test "StaffState preserves its subtype and instrument at the segment tick" {
+    let s = read_mscx(b"<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><StaffState><subtype>3</subtype></StaffState><Rest><durationType>half</durationType></Rest><StaffState><subtype>0</subtype><Instrument id='flute'><trackName>Flute</trackName></Instrument></StaffState><Rest><durationType>half</durationType></Rest></voice></Measure></Staff></Score></museScore>")?
+    let copy = read_mscx(write_mscx(s))?
+    let seg = copy.first_segment(copy.first_measure(), ms_score.SEG_CHORD_REST)
+    let id = copy.child(seg, .StaffState)
+    assert copy.item(id).sub == ms_score.StaffStateType.Invisible.index().to_u16()
+    assert copy.instrument(0, ms_score.FRACTION_ZERO).id != "flute" && copy.instrument(0, ms_score.Fraction.new(1, 2)).id == "flute"
+}
