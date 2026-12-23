@@ -10,6 +10,8 @@ pub enum MarkInk {
     Text(u32)
     /// Index in `Marks.syms`.
     Sym(u32)
+    /// Index of its box in `Marks.boxes`, and of the chord symbol in the bar's `harmonies`.
+    Harmony { box: u32, at: u32 }
 }
 
 /// A symbol, scaled by `mag` times `Engraver.scale`.
@@ -57,6 +59,7 @@ pub struct Marks {
     pub list: Vec<Mark> = []
     pub texts: Vec<TextBox> = []
     pub syms: Vec<MarkSym> = []
+    pub boxes: Vec<ms_geom.Rect> = []
 }
 
 /// Texts of a frame, from its top left corner.
@@ -77,6 +80,7 @@ pub fn Marks.shape(m: Marks, i: u64) -> ms_geom.Shape {
     match m.list[i].ink {
         .Text(k) => m.texts[k].shape.clone()
         .Sym(k) => articulation_shape(articulation_class(m.syms[k].sym), m.list[i].is(EL_ABOVE), m.syms[k].bbox)
+        .Harmony { box, at } => ms_geom.Shape.from_rect(m.boxes[box])
         .None => ms_geom.Shape {}
     }
 }
@@ -85,6 +89,7 @@ pub fn Marks.bbox(m: Marks, i: u64) -> ms_geom.Rect {
     match m.list[i].ink {
         .Text(k) => m.texts[k].bbox()
         .Sym(k) => m.syms[k].bbox
+        .Harmony { box, at } => m.boxes[box]
         .None => ms_geom.Rect {}
     }
 }
@@ -148,7 +153,7 @@ fn collect_marks(s: ms_score.Score, l: Layout, mut sys: System) {
         if bar.frame { continue }
         let c = s.first_child(bar.item)
         while c.ok() {
-            if s.kind(c) is .Marker | .Jump { add_mark(s, bar, n, NONE, c, mut sys) }
+            if s.kind(c) is .Marker | .Jump { let _ = add_mark(s, bar, n, NONE, c, mut sys) }
             c = s.next(c)
         }
         collect_numbers(s, l, mut sys, n)
@@ -158,7 +163,7 @@ fn collect_marks(s: ms_score.Score, l: Layout, mut sys: System) {
             if !g.item.ok() || !g.enabled { continue }
             let a = s.first_child(g.item)
             while a.ok() {
-                if is_mark(s.kind(a)) { add_mark(s, bar, n, i, a, mut sys) }
+                if is_mark(s.kind(a)) && add_mark(s, bar, n, i, a, mut sys) && s.kind(a) is .Harmony { sys.marks.link_harmony(bar) }
                 a = s.next(a)
             }
         }
@@ -168,13 +173,14 @@ fn collect_marks(s: ms_score.Score, l: Layout, mut sys: System) {
 fn is_mark(k: ms_score.ElementType) -> bool {
     match k {
         .Sticking | .Fermata | .Dynamic | .Expression | .StaffText | .InstrumentChange | .PlaytechAnnotation | .Capo | .StringTunings
-            | .TripletFeel | .SystemText | .RehearsalMark | .TempoText => true
+            | .TripletFeel | .Harmony | .SystemText | .RehearsalMark | .TempoText => true
         _ => false
     }
 }
 
-fn add_mark(s: ms_score.Score, bar: Bar, n: u64, seg: u32, id: ms_score.ItemId, mut sys: System) {
-    let staff = sys.staff_for(s, id) ?? return
+/// Returns whether the item has a place in this system.
+fn add_mark(s: ms_score.Score, bar: Bar, n: u64, seg: u32, id: ms_score.ItemId, mut sys: System) -> bool {
+    let staff = sys.staff_for(s, id) ?? return false
     let above = s.is_above(id) && !(s.is_system_object(id) && below_bottom_staff(s, s.staff_of(id)))
     let f = bar.faces[staff]
     sys.marks.list.push(Mark {
@@ -184,6 +190,7 @@ fn add_mark(s: ms_score.Score, bar: Bar, n: u64, seg: u32, id: ms_score.ItemId, 
         , pos: s.offset(id).add(.{ x: 0.0, y: if s.is_above(id) { 0.0 } else { f.height() } })
         , gap: s.get_real(id, .MinDistance) * s.spatium(id)
     })
+    true
 }
 
 // Placing
@@ -424,16 +431,9 @@ fn Composer.place_marks(co: Composer, s: ms_score.Score, l: Layout, mut sys: Sys
         first = last
     }
     co.place_kind(s, l, mut sys, clearance, .Sticking)
-    for above in [true, false] {
-        for staff in 0..sys.staves.len() {
-            let row: Vec<u64> = []
-            for i in 0..n {
-                let m = sys.marks.list[i]
-                if m.kind is .Sticking && m.staff.to_u64() == staff && m.is(EL_ABOVE) == above { row.push(i) }
-            }
-            align_group(s, mut sys, row)
-        }
-    }
+    let hands: Vec<u64> = []
+    for i in 0..n { if sys.marks.list[i].kind is .Sticking { hands.push(i) } }
+    align_by_staff(s, mut sys, hands)
     for i in 0..n { if sys.marks.list[i].kind is .Fermata { co.place_fermata(s, l, mut sys, i) } }
     co.place_kind(s, l, mut sys, clearance, .Dynamic)
     co.place_kind(s, l, mut sys, clearance, .Expression)
@@ -446,6 +446,7 @@ fn Composer.place_marks(co: Composer, s: ms_score.Score, l: Layout, mut sys: Sys
         sys.marks.list[i].pos.x += number_x(s, l, sys, m, sys.marks.bbox(i))
         autoplace(s, mut sys, i, 0.0)
     }
+    place_harmonies(s, l, mut sys, clearance)
     co.place_kind(s, l, mut sys, clearance, .StaffText)
     co.place_kind(s, l, mut sys, clearance, .InstrumentChange)
     for i in 0..n {
@@ -778,13 +779,17 @@ fn jump_x(s: ms_score.Score, l: Layout, sys: System, m: Mark, style: TextStyle) 
 
 // Drawing
 
-fn Engraver.draw_mark(en: Engraver, s: ms_score.Score, marks: Marks, i: u64, at: ms_geom.Point, mut p: ms_draw.Painter) {
+fn Engraver.draw_mark(en: Engraver, s: ms_score.Score, bars: [Bar], marks: Marks, i: u64, at: ms_geom.Point, mut p: ms_draw.Painter) {
     let m = marks.list[i]
     p.translate(at.x, at.y)
     match m.ink {
         .None => {}
         .Text(k) if m.item.ok() => draw_text_item(s, m.item, marks.texts[k], mut p)
         .Text(k) => draw_styled_text(s.style, number_style(s, m.kind), marks.texts[k], mut p)
+        .Harmony { box, at } => {
+            let line = if s.get(m.item, .FrameFgColor) is .Color(c) { c.argb() } else { ms_draw.BLACK }
+            bars[m.bar].harmonies[at].draw(mut p, en.harmony_style(s, m.item), en.glyphs.font, line, s.color(m.item).argb())
+        }
         .Sym(k) => {
             p.set_pen(ms_draw.Pen { color: s.color(m.item).argb() })
             p.draw_glyph(en.glyphs.get(marks.syms[k].sym), ms_geom.Point {}, marks.syms[k].mag * en.scale)
