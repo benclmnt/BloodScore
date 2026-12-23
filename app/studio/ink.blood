@@ -1,0 +1,406 @@
+/// A page's display list turned into what the GPU draws: one instance per line, glyph or shape, in paint
+/// order, in page units. Scrolling and zooming never touch it; an edit replaces the pages it changed.
+namespace studio
+
+/// Fonts and drawing by CoreText and Metal (`mac/ink_mac.m`).
+pub extern service InkHost {
+    /// Makes every font file in `dir` available by family name.
+    fn fonts(dir: [u8]) -> u64 = "studio_ink_fonts"
+    fn font(family: [u8], bold: u64, italic: u64) -> u32 = "studio_ink_font"
+    /// Glyphs of a line of text as (font, glyph, x, y) words, positions in ems; returns the number of glyphs.
+    fn shape(font: u32, text: [u8], mut out: [u32]) -> u64 = "studio_ink_shape"
+    /// Outline in ems, y down, as (kind, coordinates...) with kind 0 move, 1 line, 2 quad, 3 cubic, 4 close.
+    /// Returns the number of floats, or how many are needed when `out` is too small.
+    fn outline(font: u32, glyph: u32, mut out: [f32]) -> u64 = "studio_ink_outline"
+    fn glyphs(words: [u32]) = "studio_ink_glyphs"
+    fn page(id: u64, marks: [Mark], words: [u32]) = "studio_ink_page"
+    fn drop_page(id: u64) = "studio_ink_drop"
+    /// Sizes the textures pages are drawn into; 0 on failure. Then bind each `target`.
+    fn resize(w: u32, h: u32) -> u32 = "studio_ink_resize"
+    fn target(slot: u32) -> u64 = "studio_ink_target"
+    /// Draws `ids` at `places` (x, y, width, height in pixels); returns the slot that shows the result.
+    fn render(scale: f32, colors: [u32], ids: [u64], places: [f32]) -> u32 = "studio_ink_render"
+    fn gpu_us() -> u32 = "studio_ink_gpu_us"
+}
+
+pub const LINE_FLAT: u32 = 0
+pub const LINE_SQUARE: u32 = 1
+pub const LINE_ROUND: u32 = 2
+/// A shape in the shared glyph words, or in the page's own words; the latter may be filled odd-even.
+pub const GLYPH: u32 = 3
+pub const SHAPE: u32 = 4
+pub const SHAPE_ODD: u32 = 5
+
+/// One GPU instance; `Mark` in `mac/ink.metal` mirrors it. A line runs from (`x`, `y`) to (`u`, `v`), `b` wide.
+/// A shape's x axis maps to (`u`, `v`) and its y axis to (-`v`, `u`) times `b`.
+@repr(C)
+@derive(Copy)
+pub struct Mark {
+    pub x: f32
+    pub y: f32
+    pub u: f32
+    pub v: f32
+    pub b: f32
+    pub kind: u32
+    pub shape: u32
+    pub color: u32
+}
+
+/// Glyph outlines shared by all pages.
+pub struct Glyphs {
+    pub words: Vec<u32> = []
+    /// How many of `words` the GPU has.
+    pub sent: u64 = 0
+    priv fonts: Map<str, u32> = Map.new()
+    /// Offset in `words` by font and glyph; `NO_INK` for blanks.
+    priv at: Map<u64, u32> = Map.new()
+    /// Shaped one-character strings, which nearly all music is, by font and character.
+    priv chars: Map<u64, Sign> = Map.new()
+    priv outline: Outline = Outline { tol: 0.0003 }
+    priv floats: Vec<f32> = []
+    priv run: Vec<u32> = []
+}
+
+@derive(Copy)
+priv struct Sign { at: u32, x: f32 = 0.0, y: f32 = 0.0 }
+
+priv const NO_INK: u32 = 0xffffffff
+priv const MAX_RUN: u64 = 4096
+
+/// Weights from here on are bold (`Font::Weight` DemiBold).
+priv const BOLD: u8 = 63
+
+priv fn Glyphs.font(mut g: Glyphs, f: ms_draw.Font) -> u32 needs { InkHost } {
+    let key = "${f.family}/${f.weight >= BOLD}/${f.italic}"
+    if g.fonts.lookup(key) is .Some(id) { return id }
+    let id = InkHost.font(f.family, if f.weight >= BOLD { 1 } else { 0 }, if f.italic { 1 } else { 0 })
+    g.fonts.insert(key, id)
+    id
+}
+
+/// Where a glyph's outline is, reading it on first use.
+priv fn Glyphs.outline_at(mut g: Glyphs, font: u32, glyph: u32) -> u32 needs { InkHost } {
+    let key = (font.to_u64() << 32) | glyph.to_u64()
+    if g.at.lookup(key) is .Some(at) { return at }
+    if g.floats.is_empty() { g.floats = std.Vec.filled(16384, 0.0) }
+    let n = InkHost.outline(font, glyph, mut g.floats)
+    if n > g.floats.len() {
+        g.floats = std.Vec.filled(n, 0.0)
+        let _ = InkHost.outline(font, glyph, mut g.floats)
+    }
+    g.outline.clear()
+    let i: u64 = 0
+    while i < n {
+        let kind = g.floats[i].to_u32()
+        let p = floats_point(g.floats, i + 1)
+        let q = floats_point(g.floats, i + 3)
+        let r = floats_point(g.floats, i + 5)
+        match kind {
+            0 => g.outline.move_to(p)
+            1 => g.outline.line_to(p)
+            2 => g.outline.quad_to(p, q)
+            3 => g.outline.cubic_to(p, q, r)
+            _ => g.outline.close()
+        }
+        i += match kind { 0 | 1 => 3, 2 => 5, 3 => 7, _ => 1 }
+    }
+    g.outline.close()
+    let at = if g.outline.edges.is_empty() { NO_INK } else { g.outline.pack(ms_geom.Point {}, mut g.words) }
+    g.at.insert(key, at)
+    at
+}
+
+priv fn floats_point(f: [f32], i: u64) -> ms_geom.Point {
+    if i + 1 < f.len() { ms_geom.Point { x: f[i].to_f64(), y: f[i + 1].to_f64() } } else { ms_geom.Point {} }
+}
+
+/// One page ready for the GPU.
+pub struct Ink {
+    pub marks: Vec<Mark> = []
+    pub words: Vec<u32> = []
+    priv outline: Outline = Outline {}
+    priv pts: Vec<ms_geom.Point> = []
+}
+
+/// Qt colour (0xAARRGGBB) as the shader unpacks it (RGBA bytes).
+priv fn rgba(c: u32) -> u32 { ((c >> 16) & 0xff) | (c & 0xff00) | ((c & 0xff) << 16) | (c & 0xff000000) }
+
+/// Records object `object` of `p` (a page) with `to_page` applied after each command's own transform.
+/// `dpi` is the resolution the painter's text sizes are meant for.
+pub fn Ink.record(mut ink: Ink, mut g: Glyphs, p: ms_draw.Painter, object: u64, to_page: ms_geom.Transform, dpi: f64) needs { InkHost } {
+    let state: u64 = std.u64.MAX
+    let t = to_page
+    let scale: f64 = 1.0
+    for i in p.objects[object].first..p.objects[object].end {
+        let c = p.commands[i]
+        if c.state != state {
+            state = c.state
+            t = p.states[state].transform.then(to_page)
+            scale = (t.m11 * t.m22 - t.m12 * t.m21).abs().sqrt()
+        }
+        match c.op {
+            .Text { index } => ink.text(mut g, p.states[state], p.texts[index], t, dpi)
+            .Polygon { first, count, mode } => ink.polygon(p.states[state], p.points.view_of()[first..first + count], mode, t, scale)
+            .Path { first, count, winding } => ink.path(p.states[state], p.elements.view_of()[first..first + count], winding, t, scale)
+            .Pixmap { .. } => {}
+        }
+    }
+}
+
+priv fn Ink.text(mut ink: Ink, mut g: Glyphs, st: view ms_draw.State, text: view ms_draw.Text, t: ms_geom.Transform, dpi: f64) needs { InkHost } {
+    let em = st.font.point_size * dpi / 72.0
+    if em <= 0.0 || text.text.is_empty() { return }
+    let font = g.font(st.font)
+    let first = std.text.decode_char(text.text, 0)
+    let color = rgba(st.pen.color)
+    let from = ms_geom.Point { x: text.rect.x, y: text.rect.y }
+    if first.len == text.text.len() {
+        let key = (font.to_u64() << 32) | first.c.to_u64()
+        let sign = g.chars.lookup(key) ?? {
+            let n = g.shape(font, text.text)
+            let s = if n == 1 { Sign { at: g.outline_at(g.run[0], g.run[1]), x: std.f32.from_bits(g.run[2]), y: std.f32.from_bits(g.run[3]) } } else { Sign { at: NO_INK } }
+            g.chars.insert(key, s)
+            s
+        }
+        ink.glyph(sign.at, sign.x, sign.y, from, em, t, color)
+        return
+    }
+    let n = g.shape(font, text.text)
+    for i in 0..n {
+        let at = g.outline_at(g.run[i * 4], g.run[i * 4 + 1])
+        ink.glyph(at, std.f32.from_bits(g.run[i * 4 + 2]), std.f32.from_bits(g.run[i * 4 + 3]), from, em, t, color)
+    }
+}
+
+priv fn Glyphs.shape(mut g: Glyphs, font: u32, text: str) -> u64 needs { InkHost } {
+    if g.run.is_empty() { g.run = std.Vec.filled(MAX_RUN * 4, 0) }
+    std.num.min(InkHost.shape(font, text, mut g.run), MAX_RUN)
+}
+
+priv fn Ink.glyph(mut ink: Ink, at: u32, x: f32, y: f32, from: ms_geom.Point, em: f64, t: ms_geom.Transform, color: u32) {
+    if at == NO_INK { return }
+    let p = t.map(ms_geom.Point { x: from.x + x.to_f64() * em, y: from.y + y.to_f64() * em })
+    let len2 = t.m11 * t.m11 + t.m12 * t.m12
+    ink.marks.push(Mark {
+        x: p.x.to_f32()
+        y: p.y.to_f32()
+        u: (t.m11 * em).to_f32()
+        v: (t.m12 * em).to_f32()
+        b: (if len2 > 0.0 { (t.m11 * t.m22 - t.m12 * t.m21) / len2 } else { 1.0 }).to_f32()
+        kind: GLYPH
+        shape: at
+        color
+    })
+}
+
+priv fn line_kind(cap: u8) -> u32 {
+    if cap == CAP_ROUND { LINE_ROUND } else if cap == CAP_SQUARE { LINE_SQUARE } else { LINE_FLAT }
+}
+
+priv fn Ink.line(mut ink: Ink, a: ms_geom.Point, b: ms_geom.Point, width: f64, kind: u32, color: u32) {
+    ink.marks.push(Mark { x: a.x.to_f32(), y: a.y.to_f32(), u: b.x.to_f32(), v: b.y.to_f32(), b: width.to_f32(), kind, shape: 0, color })
+}
+
+priv fn Ink.polygon(mut ink: Ink, st: view ms_draw.State, pts: [ms_geom.Point], mode: u8, t: ms_geom.Transform, scale: f64) {
+    ink.pts.clear()
+    for p in pts { ink.pts.push(t.map(p)) }
+    if mode == 3 {
+        ink.stroke_line(st.pen, scale)
+        return
+    }
+    if pts.len() < 3 { return }
+    ink.outline.clear()
+    ink.outline.move_to(ink.pts[0])
+    for p in ink.pts.view_of()[1..] { ink.outline.line_to(p) }
+    ink.outline.close()
+    ink.finish(st, true, mode == 0, scale)
+}
+
+/// The open polyline in `pts`: one mark per straight piece where that looks the same.
+priv fn Ink.stroke_line(mut ink: Ink, pen: view ms_draw.Pen, scale: f64) {
+    if pen.style == 0 { return }
+    let width = pen.width * scale
+    let color = rgba(pen.color)
+    let pattern = pen.pattern()
+    if !pattern.is_empty() {
+        ink.dashes(pattern, width, line_kind(pen.cap), color)
+    } else if ink.pts.len() == 2 {
+        let (a, b) = (ink.pts[0], ink.pts[1])
+        ink.line(a, b, width, line_kind(pen.cap), color)
+    } else {
+        ink.outline.clear()
+        ink.outline.stroke(ink.pts, false, Stroke { half: width / 2.0, cap: pen.cap, join: pen.join })
+        ink.shape(SHAPE, color)
+    }
+}
+
+/// Dash lengths are in pen widths, as in Qt.
+priv fn Ink.dashes(mut ink: Ink, pattern: [f64], width: f64, kind: u32, color: u32) {
+    let unit = if width > 0.0 { width } else { 1.0 }
+    let total: f64 = 0.0
+    for d in pattern { total += d * unit }
+    if total <= 0.0 { return }
+    let ix: u64 = 0
+    let left = pattern[0] * unit
+    for i in 1..ink.pts.len() {
+        let a = ink.pts[i - 1]
+        let d = ink.pts[i].sub(a)
+        let len = d.dot(d).sqrt()
+        if len <= 0.0 { continue }
+        let at: f64 = 0.0
+        while at < len {
+            let to = std.num.min(at + left, len)
+            if ix % 2 == 0 { ink.line(a.add(d.mul(at / len)), a.add(d.mul(to / len)), width, kind, color) }
+            left -= to - at
+            at = to
+            // Zero-length gaps and dashes are skipped over; `total` above rules out an endless loop.
+            while left <= 0.0 {
+                ix = (ix + 1) % pattern.len()
+                left += pattern[ix] * unit
+            }
+        }
+    }
+}
+
+priv fn Ink.path(mut ink: Ink, st: view ms_draw.State, els: [ms_draw.Element], winding: bool, t: ms_geom.Transform, scale: f64) {
+    if els.is_empty() { return }
+    // A brushless path is only stroked, and each contour stays open unless it returns to its start.
+    let fills = st.brush.style != 0
+    let contours: u64 = 0
+    for e in els { if e.kind == 0 { contours += 1 } }
+    ink.outline.clear()
+    let i: u64 = 0
+    while i < els.len() {
+        let p = t.map(els[i].pt)
+        match els[i].kind {
+            0 => ink.outline.move_to(p)
+            2 if i + 2 < els.len() => {
+                ink.outline.cubic_to(p, t.map(els[i + 1].pt), t.map(els[i + 2].pt))
+                i += 2
+            }
+            _ => ink.outline.line_to(p)
+        }
+        i += 1
+    }
+    if fills { ink.outline.close() }
+    // One contour cannot cancel itself out in practice, and filling by winding joins it with its stroke.
+    ink.finish(st, contours == 1, !winding && contours > 1, scale)
+}
+
+/// Emits the fill in `outline` and the pen around it: as one shape when they share a colour and the contour
+/// is simple, so no seam shows between them.
+priv fn Ink.finish(mut ink: Ink, st: view ms_draw.State, simple: bool, odd: bool, scale: f64) {
+    let fills = st.brush.style != 0
+    let strokes = st.pen.style != 0
+    let edges = ink.outline.edges.clone()
+    let joined = fills && strokes && simple && st.pen.color == st.brush.color
+    if fills && !joined { ink.shape(if odd { SHAPE_ODD } else { SHAPE }, rgba(st.brush.color)) }
+    if !strokes { return }
+    if joined { ink.outline.face() } else { ink.outline.clear() }
+    // Contours are runs of edges that touch end to start.
+    let from: u64 = 0
+    for i in 0..edges.len() {
+        if i + 1 < edges.len() && edges[i].b.x == edges[i + 1].a.x && edges[i].b.y == edges[i + 1].a.y { continue }
+        ink.pts.clear()
+        for e in edges.view_of()[from..=i] { ink.pts.push(e.a) }
+        let closed = edges[i].b.x == edges[from].a.x && edges[i].b.y == edges[from].a.y
+        if !closed { ink.pts.push(edges[i].b) }
+        from = i + 1
+        if st.pen.pattern().is_empty() {
+            ink.outline.stroke(ink.pts, closed, Stroke { half: st.pen.width * scale / 2.0, cap: st.pen.cap, join: st.pen.join })
+        } else {
+            if closed { ink.pts.push(ink.pts[0]) }
+            ink.stroke_line(st.pen, scale)
+        }
+    }
+    ink.shape(SHAPE, rgba(st.pen.color))
+}
+
+/// Emits `outline` as a mark of its own.
+priv fn Ink.shape(mut ink: Ink, kind: u32, color: u32) {
+    if ink.outline.edges.is_empty() { return }
+    let b = ink.outline.bounds()
+    let origin = ms_geom.Point { x: b.x0, y: b.y0 }
+    let at = ink.outline.pack(origin, mut ink.words)
+    ink.marks.push(Mark { x: b.x0.to_f32(), y: b.y0.to_f32(), u: 1.0, v: 0.0, b: 1.0, kind, shape: at, color })
+}
+
+/// Compiles every page of `p` for score `doc` and hands them to the GPU; returns where the pages go.
+pub fn show_pages(mut g: Glyphs, doc: u64, p: ms_draw.Painter) -> Canvas needs { InkHost } {
+    let ink = Ink {}
+    let pages: u64 = 0
+    for i in 0..p.objects.len() {
+        if !p.objects[i].name.starts_with("page_") { continue }
+        ink.marks.clear()
+        ink.words.clear()
+        if p.objects[i].first < p.objects[i].end {
+            // A page starts with its background, painted at its corner in the device's scale.
+            let corner = p.states[p.commands[p.objects[i].first].state].transform
+            ink.record(mut g, p, i, corner.inverted(), DRAWDATA_DPI)
+        }
+        InkHost.page(page_id(doc, pages), ink.marks, ink.words)
+        pages += 1
+    }
+    if g.sent < g.words.len() {
+        InkHost.glyphs(g.words)
+        g.sent = g.words.len()
+    }
+    let size = p.viewport()
+    Canvas { pages, page_w: size.w / DRAWDATA_DPI * DPI, page_h: size.h / DRAWDATA_DPI * DPI }
+}
+
+priv const DRAWDATA_DPI: f64 = 360.0
+
+priv fn page_id(doc: u64, page: u64) -> u64 { (doc << 32) | page }
+
+/// The texture that shows the score, in points. It is at least as large as the score view, whose edges cut it.
+@derive(Copy)
+pub struct Sheet { pub slot: u32 = 0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// Textures grow in steps this big, so dragging the window's edge seldom makes new ones.
+priv const SHEET_STEP: u32 = 512
+/// How many textures take turns (`TARGETS` in `mac/ink_mac.m`).
+priv const SHEETS: u32 = 3
+
+/// Pixels the score view needs, rounded up to whole steps.
+pub fn sheet_size(s: App) -> (u32, u32) {
+    let r = s.score_rect()
+    let up = SHEET_STEP.to_f32()
+    ((r.w * s.win.scale / up).ceil().to_u32() * SHEET_STEP, (r.h * s.win.scale / up).ceil().to_u32() * SHEET_STEP)
+}
+
+/// Draws the shown score's visible pages; the slot is 0 when there is nothing to show.
+pub fn draw_ink(s: App, sheet: Sheet) -> Sheet needs { InkHost } {
+    if sheet.w <= 0.0 || s.page != .Score || s.active >= s.docs.len() || !s.docs[s.active].view.is_ready() { return Sheet {} }
+    let view = s.docs[s.active].view
+    let k = s.win.scale.to_f64()
+    let ids: Vec<u64> = []
+    let places: Vec<f32> = []
+    let (lo, hi) = view.canvas.pages_in(view.visible())
+    for i in lo..hi {
+        let r = view.canvas.page_rect(i)
+        let at = view.from_logical(ms_geom.Point { x: r.x, y: r.y })
+        ids.push(page_id(s.docs[s.active].id, i))
+        // Whole pixels keep a page looking the same while it scrolls.
+        for v in [(at.x * k).round(), (at.y * k).round(), r.w * view.scale * k, r.h * view.scale * k] { places.push(v.to_f32()) }
+    }
+    let slot = InkHost.render((view.scale * k).to_f32(), [rgba(0xff000000 | canvas_color(s.dark)), PAPER], ids, places)
+    Sheet { slot, ..sheet }
+}
+
+/// Makes and binds textures when the score view outgrew them; true when they changed.
+pub fn fit_sheet(mut w: ui.Window, s: App, mut sheet: Sheet) -> bool needs { InkHost, ui.WindowHost, ui.MacUnsafeHost } {
+    let (pw, ph) = sheet_size(s)
+    let (tw, th) = (pw.to_f32() / s.win.scale, ph.to_f32() / s.win.scale)
+    if pw == 0 || ph == 0 || tw == sheet.w && th == sheet.h || InkHost.resize(pw, ph) == 0 { return false }
+    for slot in 1..=SHEETS {
+        if ui.ExternalSlot.new(slot) is .Some(at) {
+            if !w.bind_external(at, .MetalTexture, InkHost.target(slot), true) { return false }
+        }
+    }
+    sheet = Sheet { w: tw, h: th }
+    true
+}
+
+/// RGBA bytes.
+priv const PAPER: u32 = 0xffF9F9F9

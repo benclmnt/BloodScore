@@ -1,0 +1,261 @@
+/// Outlines as the score shader reads them: directed edges sorted into horizontal bands. The shader sums
+/// each edge's exact area over a pixel, so a shape is one small block of numbers that is sharp at every zoom.
+namespace studio
+
+/// Pen joins and caps, with Qt's values.
+priv const JOIN_MITER: u8 = 0
+priv const JOIN_ROUND: u8 = 128
+priv const CAP_SQUARE: u8 = 16
+priv const CAP_ROUND: u8 = 32
+/// Qt's default: a miter longer than this many pen widths is cut off as a bevel.
+priv const MITER_LIMIT: f64 = 2.0
+
+@derive(Copy)
+pub struct Edge { a: ms_geom.Point, b: ms_geom.Point }
+
+/// Collects closed contours. `tol` is how far a flattened curve may stray.
+pub struct Outline {
+    pub edges: Vec<Edge> = []
+    pub tol: f64 = 0.1
+    priv start: ms_geom.Point = ms_geom.Point {}
+    priv at: ms_geom.Point = ms_geom.Point {}
+}
+
+pub fn Outline.clear(mut o: Outline) {
+    o.edges.clear()
+    o.start = ms_geom.Point {}
+    o.at = o.start
+}
+
+pub fn Outline.move_to(mut o: Outline, p: ms_geom.Point) {
+    o.close()
+    o.start = p
+    o.at = p
+}
+
+pub fn Outline.line_to(mut o: Outline, p: ms_geom.Point) {
+    if p.x != o.at.x || p.y != o.at.y { o.edges.push(Edge { a: o.at, b: p }) }
+    o.at = p
+}
+
+/// How many chords keep a cubic within `tol`.
+priv fn cubic_steps(b: ms_geom.Bezier, tol: f64) -> u64 {
+    let d1 = b.p1.sub(b.p2.mul(2.0)).add(b.p3)
+    let d2 = b.p2.sub(b.p3.mul(2.0)).add(b.p4)
+    let bend = std.num.max(d1.dot(d1), d2.dot(d2)).sqrt()
+    std.num.clamp((0.75 * bend / tol).sqrt().ceil(), 1.0, 256.0).to_u64()
+}
+
+pub fn Outline.cubic_to(mut o: Outline, c1: ms_geom.Point, c2: ms_geom.Point, p: ms_geom.Point) {
+    let b = ms_geom.Bezier.new(o.at, c1, c2, p)
+    let n = cubic_steps(b, o.tol)
+    for i in 1..n { o.line_to(b.point_at(i.to_f64() / n.to_f64())) }
+    o.line_to(p)
+}
+
+pub fn Outline.quad_to(mut o: Outline, c: ms_geom.Point, p: ms_geom.Point) {
+    let c1 = o.at.add(c.sub(o.at).mul(2.0 / 3.0))
+    let c2 = p.add(c.sub(p).mul(2.0 / 3.0))
+    o.cubic_to(c1, c2, p)
+}
+
+pub fn Outline.close(mut o: Outline) {
+    let s = o.start
+    o.line_to(s)
+}
+
+/// Twice the signed area.
+priv fn area2(edges: [Edge]) -> f64 {
+    let sum: f64 = 0.0
+    for e in edges { sum += e.a.x * e.b.y - e.b.x * e.a.y }
+    sum
+}
+
+/// Turns the outline so its area is positive, the way strokes run: shapes that overlap then add up instead
+/// of cancelling out.
+pub fn Outline.face(mut o: Outline) {
+    if area2(o.edges) >= 0.0 { return }
+    for i in 0..o.edges.len() {
+        let e = o.edges[i]
+        o.edges[i] = Edge { a: e.b, b: e.a }
+    }
+}
+
+/// Adds a polygon, turned to positive area.
+priv fn Outline.convex(mut o: Outline, pts: [ms_geom.Point]) {
+    let sum: f64 = 0.0
+    let n = pts.len()
+    for i in 0..n {
+        let q = pts[if i + 1 == n { 0 } else { i + 1 }]
+        sum += pts[i].x * q.y - q.x * pts[i].y
+    }
+    for i in 0..n {
+        let q = pts[if i + 1 == n { 0 } else { i + 1 }]
+        o.edges.push(if sum >= 0.0 { Edge { a: pts[i], b: q } } else { Edge { a: q, b: pts[i] } })
+    }
+}
+
+/// A round join or cap: the wedge at `c` from `c + from` to `c + to`, the short way.
+priv fn Outline.wedge(mut o: Outline, c: ms_geom.Point, from: ms_geom.Point, to: ms_geom.Point) {
+    let r = from.dot(from).sqrt()
+    if r <= 0.0 { return }
+    let turn = (from.x * to.y - from.y * to.x).atan2(from.dot(to))
+    let step = 2.0 * std.num.clamp(1.0 - o.tol / r, -1.0, 1.0).acos()
+    let n = std.num.clamp((turn.abs() / std.num.max(step, 0.05)).ceil(), 1.0, 64.0).to_u64()
+    let last = c.add(from)
+    for i in 1..=n {
+        let a = turn * i.to_f64() / n.to_f64()
+        let q = c.add(ms_geom.Point { x: from.x * a.cos() - from.y * a.sin(), y: from.x * a.sin() + from.y * a.cos() })
+        o.convex([c, last, q])
+        last = q
+    }
+}
+
+@derive(Copy)
+pub struct Stroke { half: f64, cap: u8 = 0, join: u8 = 64 }
+
+/// The outline of a pen `2 * half` wide along `pts`.
+pub fn Outline.stroke(mut o: Outline, pts: [ms_geom.Point], closed: bool, k: Stroke) {
+    let n = pts.len()
+    if n < 2 { return }
+    let prev: Option<ms_geom.Point> = .None
+    let first: Option<ms_geom.Point> = .None
+    let segs = if closed { n } else { n - 1 }
+    for i in 0..segs {
+        let a = pts[i]
+        let b = pts[if i + 1 == n { 0 } else { i + 1 }]
+        let d = b.sub(a)
+        let len = d.dot(d).sqrt()
+        if len <= 0.0 { continue }
+        let side = ms_geom.Point { x: -d.y * k.half / len, y: d.x * k.half / len }
+        if prev is .Some(p) { o.join(a, p, side, k) } else { first = .Some(side) }
+        prev = .Some(side)
+        o.convex([a.add(side), a.sub(side), b.sub(side), b.add(side)])
+    }
+    let .Some(head) = first else { return }
+    let .Some(tail) = prev else { return }
+    if closed {
+        o.join(pts[0], tail, head, k)
+    } else {
+        o.cap(pts[0], head, k)
+        o.cap(pts[n - 1], tail.neg(), k)
+    }
+}
+
+/// `side` points left of the line looking out of the stroke's end backwards.
+priv fn Outline.cap(mut o: Outline, p: ms_geom.Point, side: ms_geom.Point, k: Stroke) {
+    let out = ms_geom.Point { x: -side.y, y: side.x }
+    if k.cap == CAP_SQUARE {
+        o.convex([p.add(side), p.add(side).add(out), p.sub(side).add(out), p.sub(side)])
+    } else if k.cap == CAP_ROUND {
+        o.wedge(p, side, out)
+        o.wedge(p, out, side.neg())
+    }
+}
+
+priv fn Outline.join(mut o: Outline, p: ms_geom.Point, from: ms_geom.Point, to: ms_geom.Point, k: Stroke) {
+    let cross = from.x * to.y - from.y * to.x
+    if cross == 0.0 && from.dot(to) > 0.0 { return }
+    let s = if cross > 0.0 { -1.0 } else { 1.0 }
+    let a = from.mul(s)
+    let b = to.mul(s)
+    if k.join == JOIN_ROUND {
+        o.wedge(p, a, b)
+        return
+    }
+    let mid = a.add(b)
+    let len2 = mid.dot(mid)
+    // The miter's tip is at 2·half²/|a+b| from the corner.
+    if k.join == JOIN_MITER && len2 > 0.0 && 2.0 * k.half / len2.sqrt() <= 2.0 * MITER_LIMIT {
+        let tip = p.add(mid.mul(2.0 * k.half * k.half / len2))
+        o.convex([p, p.add(a), tip, p.add(b)])
+    } else {
+        o.convex([p, p.add(a), p.add(b)])
+    }
+}
+
+@derive(Copy)
+pub struct Bounds { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+pub fn Outline.bounds(o: Outline) -> Bounds {
+    let b = Bounds { x0: std.f64.INFINITY, y0: std.f64.INFINITY, x1: -std.f64.INFINITY, y1: -std.f64.INFINITY }
+    for e in o.edges {
+        b.x0 = std.num.min(b.x0, e.a.x)
+        b.x1 = std.num.max(b.x1, e.a.x)
+        b.y0 = std.num.min(b.y0, e.a.y)
+        b.y1 = std.num.max(b.y1, e.a.y)
+    }
+    b
+}
+
+priv const MAX_BANDS: u64 = 32
+/// Words before the band table: bounds and band count.
+priv const HEAD: u64 = 5
+
+priv fn band_of(y: f64, per: f64, bands: u64) -> u64 { std.num.clamp((y * per).floor(), 0.0, (bands - 1).to_f64()).to_u64() }
+
+/// Appends the outline to `words` relative to `origin` and returns where it starts. Layout: bounds (4 floats),
+/// band count n, n + 1 edge numbers where the bands start, then the edges as 4 floats each. An edge is
+/// listed in every band it crosses.
+pub fn Outline.pack(o: Outline, origin: ms_geom.Point, mut words: Vec<u32>) -> u32 {
+    let at = words.len()
+    let b = o.bounds()
+    let bands = std.num.clamp(o.edges.len() / 4, 1, MAX_BANDS)
+    let height = std.num.max(b.y1 - b.y0, 1.0e-12)
+    let per = bands.to_f64() / height
+    for v in [b.x0 - origin.x, b.y0 - origin.y, b.x1 - origin.x, b.y1 - origin.y] { words.push(v.to_f32().to_bits()) }
+    words.push(bands.to_u32())
+    let table = words.len()
+    for i in 0..=bands { words.push(0) }
+    let total: u32 = 0
+    for band in 0..bands {
+        for e in o.edges {
+            if e.a.y == e.b.y { continue }
+            let lo = band_of(std.num.min(e.a.y, e.b.y) - b.y0, per, bands)
+            let hi = band_of(std.num.max(e.a.y, e.b.y) - b.y0, per, bands)
+            if band < lo || band > hi { continue }
+            for v in [e.a.x - origin.x, e.a.y - origin.y, e.b.x - origin.x, e.b.y - origin.y] { words.push(v.to_f32().to_bits()) }
+            total += 1
+        }
+        words[table + band + 1] = total
+    }
+    at.to_u32()
+}
+
+@inline
+priv fn real_at(words: [u32], i: u64) -> f32 { std.f32.from_bits(words[i]) }
+
+/// What the shader computes: how much of the pixel box `w` by `h` centred on (`x`, `y`) the shape covers.
+pub fn coverage(words: [u32], at: u64, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let bands = words[at + 4].to_u64()
+    let top = real_at(words, at + 1)
+    let step = std.num.max(real_at(words, at + 3) - top, 1.0e-12) / bands.to_f32()
+    let edges = at + HEAD + bands + 1
+    let sum: f32 = 0.0
+    for band in 0..bands {
+        let lo = std.num.max(y - h / 2.0, top + step * band.to_f32())
+        let hi = std.num.min(y + h / 2.0, top + step * (band + 1).to_f32())
+        if hi <= lo { continue }
+        for i in words[at + HEAD + band].to_u64()..words[at + HEAD + band + 1].to_u64() {
+            let e = edges + i * 4
+            sum += edge_area(real_at(words, e), real_at(words, e + 1), real_at(words, e + 2), real_at(words, e + 3), lo, hi, x + w / 2.0, w)
+        }
+    }
+    std.num.min(sum.abs() / h, 1.0)
+}
+
+/// Integral of t clamped to 0..1, from minus infinity to t.
+priv fn ramp(t: f32) -> f32 {
+    if t <= 0.0 { 0.0 } else if t < 1.0 { t * t / 2.0 } else { t - 0.5 }
+}
+
+priv fn edge_area(ax: f32, ay: f32, bx: f32, by: f32, lo: f32, hi: f32, right: f32, w: f32) -> f32 {
+    let y0 = std.num.max(std.num.min(ay, by), lo)
+    let y1 = std.num.min(std.num.max(ay, by), hi)
+    if y1 <= y0 { return 0.0 }
+    let slope = (bx - ax) / (by - ay)
+    let t0 = (right - ax - (y0 - ay) * slope) / w
+    let t1 = (right - ax - (y1 - ay) * slope) / w
+    let share = if (t1 - t0).abs() < 1.0e-3 { std.num.clamp((t0 + t1) / 2.0, 0.0, 1.0) } else { (ramp(t1) - ramp(t0)) / (t1 - t0) }
+    if by > ay { share * (y1 - y0) } else { -share * (y1 - y0) }
+}

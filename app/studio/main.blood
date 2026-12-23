@@ -5,15 +5,16 @@ namespace studio
 pub enum Win { Main }
 
 pub fn main() -> u8 {
-    provide { ui.WindowHost, StudioHost, std.sys.Host } { run() }
+    provide { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, std.sys.Host } { run() }
 }
 
 /// Command line: scores to open, and for checking the interface without a display `--shot FILE.png`,
-/// which runs the comma-separated actions of `--do` offscreen and saves the last frame.
+/// which runs the comma-separated actions of `--do` offscreen and saves the last frame. `--trace` prints timings.
 struct Args {
     paths: Vec<str> = []
     shot: str = ""
     actions: Vec<str> = []
+    trace: bool = false
 }
 
 priv fn read_args(argv: [str]) -> Args {
@@ -27,6 +28,8 @@ priv fn read_args(argv: [str]) -> Args {
         } else if argv[i] == "--do" && has_value {
             for code in argv[i + 1].split(",") { a.actions.push(code.clone()) }
             i += 1
+        } else if argv[i] == "--trace" {
+            a.trace = true
         } else {
             a.paths.push(argv[i].clone())
         }
@@ -36,17 +39,20 @@ priv fn read_args(argv: [str]) -> Args {
 }
 
 /// Turns drawn before a `--shot`, so sizes measured in one frame settle in the next.
-priv const SHOT_TURNS: u64 = 8
+priv const SHOT_TURNS: u64 = 60
 
-priv fn run() -> u8 needs { ui.WindowHost, StudioHost, std.sys.Fs, std.sys.Env } {
+priv fn run() -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = read_args(std.os.args())
-    let s = App { bindings: default_bindings() }
+    let s = App { bindings: default_bindings(), trace: args.trace }
     for path in args.paths { s.jobs.push(.Load { path: path.clone() }) }
     let shooting = !args.shot.is_empty()
     let r = if shooting { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
     defer r.close()
     let turns: u64 = 0
-    r.font(FACE_ICONS, asset("MusescoreIcon.ttf"))
+    let sheet = Sheet {}
+    let glyphs = Glyphs {}
+    InkHost.fonts(font_dir())
+    r.font(FACE_ICONS, resource("assets/MusescoreIcon.ttf"))
     let started = false
     while r.next(
         mut s,
@@ -60,7 +66,7 @@ priv fn run() -> u8 needs { ui.WindowHost, StudioHost, std.sys.Fs, std.sys.Env }
             sh.on_change { info => .Resized { info } }
             if s.host_fd >= 0 { sh.fd(s.host_fd, .HostWake) }
         },
-        { _, s, mut v => draw(s, mut v) },
+        { _, s, mut v => draw(s, draw_ink(s, sheet), mut v) },
         { mut s, move m, mut cmds =>
             if m is .HostWake { drain_host(mut s) }
             s.on(move m)
@@ -73,7 +79,14 @@ priv fn run() -> u8 needs { ui.WindowHost, StudioHost, std.sys.Fs, std.sys.Env }
             StudioHost.menu_build(menu_rows(s.bindings))
             r.wake_now()
         }
-        if run_jobs(mut s) { r.invalidate(.Main) }
+        if run_jobs(mut s, mut glyphs) { r.invalidate(.Main) }
+        let fitted = false
+        r.with_window(.Main) { mut w => fitted = fit_sheet(mut w, s, mut sheet) }
+        if fitted { r.invalidate(.Main) }
+        if s.trace {
+            let us = InkHost.gpu_us()
+            if us > 0 { std.sys.Stdio.eprintln("draw: $us µs on the GPU") }
+        }
         if shooting && r.is_open(.Main) {
             turns += 1
             if turns == 2 { for code in args.actions { s.act(studio.tables.action_ix(code)) } }
@@ -99,13 +112,23 @@ priv fn drain_host(mut s: App) needs { StudioHost } {
 }
 
 /// Carries out queued jobs; true when any ran.
-priv fn run_jobs(mut s: App) -> bool needs { StudioHost } {
+priv fn run_jobs(mut s: App, mut glyphs: Glyphs) -> bool needs { StudioHost, InkHost, std.sys.Fs, std.sys.Stdio } {
     if s.jobs.is_empty() { return false }
     let jobs = std.mem.take(mut s.jobs)
     for job in move jobs {
         match move job {
             .Load { path } => {
-                let _ = s.add_doc(path, file_title(path), Canvas { pages: 3, page_w: 9921.0, page_h: 14031.0 })
+                let t0 = std.perf.now_ns()
+                let loaded = try load(path)
+                let t1 = std.perf.now_ns()
+                match move loaded {
+                    .Ok(p) => {
+                        let id = s.add_doc(path, file_title(path), Canvas {})
+                        s.set_canvas(id, show_pages(mut glyphs, id, p))
+                        if s.trace { std.sys.Stdio.eprintln("load ${(t1 - t0) / 1000} µs, ink ${(std.perf.now_ns() - t1) / 1000} µs, ${p.commands.len()} commands") }
+                    }
+                    .Err(e) => s.jobs.push(.Error { title: "Cannot read file “${file_title(path)}”", text: e.text })
+                }
             }
             .AskOpen => StudioHost.open_panel(OPEN_TYPES, "")
             .AskSave { path, purpose } => {
@@ -125,13 +148,31 @@ priv fn run_jobs(mut s: App) -> bool needs { StudioHost } {
     true
 }
 
+@derive(Show)
+struct LoadError { text: str }
+
+/// Reads a score and lays it out.
+priv fn load(path: str) -> ms_draw.Painter needs { std.sys.Fs } fails { LoadError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail LoadError { text: "The file could not be opened." } }
+    if path.ends_with(".json") {
+        return read_drawdata(bytes) catch { std.json.Bad { .. } => fail LoadError { text: "This is not DrawData." } }
+    }
+    fail LoadError { text: "This kind of score cannot be laid out yet." }
+}
+
+/// The engraving fonts: inside the app bundle, or in the checkout when run from it.
+priv fn font_dir() -> str needs { StudioHost, std.sys.Fs } {
+    let bundled = resource("fonts")
+    if std.sys.Fs.exists(bundled) ?? false { bundled } else { resource("../../pkg/draw/fonts") }
+}
+
 priv const OPEN_TYPES: str = "mscz mscx musicxml mxl xml mid midi kar"
 priv const SAVE_TYPES: str = "mscz mscx"
 priv const EXPORT_TYPES: str = "pdf png svg musicxml mxl mid wav mp3 flac ogg"
 
-/// Path of a file shipped in `assets`.
-priv fn asset(name: str) -> str needs { StudioHost } {
+/// Path of a file shipped with the app.
+priv fn resource(name: str) -> str needs { StudioHost } {
     let buf: Vec<u8> = std.Vec.filled(4096, 0)
     let n = StudioHost.resources(mut buf)
-    std.path.join(std.text.from_utf8_lossy(buf.view_of()[..n]), "assets/$name")
+    std.path.join(std.text.from_utf8_lossy(buf.view_of()[..n]), name)
 }
