@@ -117,6 +117,13 @@ priv fn first_on_staff(s: ms_score.Score, m: ms_score.ItemId, at: ms_score.Fract
     ms_score.NO_ITEM
 }
 
+// Ottava::doComputeEndElement finds the last chord/rest ending before
+// tick2. It does not create a time anchor at a fractional stop. A time
+// tick that already exists there can still carry the stop.
+priv fn needs_line_anchor(s: ms_score.Score, id: ms_score.ItemId, start: bool) -> bool {
+    if start { !(s.kind(id) is .Trill) } else { !(s.kind(id) is .Ottava) }
+}
+
 // Spanner::startSegment/endSegment: create a time anchor where no voice
 // starts a note, without splitting a sounding note. Trills can also end
 // off the grid when a grace-after stop contributes its written duration.
@@ -127,7 +134,7 @@ priv fn anchor_lines(mut s: ms_score.Score) {
         if !trill && !direction_line(s, id) { continue }
         let staff = s.staff_of(id)
         for start in [true, false] {
-            if start && trill { continue }
+            if !needs_line_anchor(s, id, start) { continue }
             let tick = if start { s.spanner(id).tick } else { s.spanner(id).tick2() }
             let m = s.measure_at(tick)
             if !m.ok() { continue }
@@ -177,7 +184,7 @@ priv fn direction_anchor(s: ms_score.Score, tick: ms_score.Fraction, staff: u64,
     if at > ms_score.FRACTION_ZERO && at < s.measure(m).ticks { m } else { ms_score.NO_ITEM }
 }
 
-test "native hairpin stops inside a whole note with or without a serialized TimeTick" {
+test "only a real TimeTick can stop a native ottava inside a whole note, unlike a hairpin" {
     let note = "<Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>"
     for fraction in ["1/2", "1/8"] {
         let start = "<Spanner type='HairPin'><HairPin><subtype>0</subtype></HairPin><next><location><fractions>$fraction</fractions></location></next></Spanner>"
@@ -185,11 +192,18 @@ test "native hairpin stops inside a whole note with or without a serialized Time
         let delta = if fraction == "1/2" { "-1/2" } else { "-7/8" }
         for flag in ["", "<timeTick>1</timeTick>"] {
             let body = "$start$note<location><fractions>$delta</fractions>$flag</location>$stop"
-            let s = ms_mscx.read_mscx(std.bytes.of_str("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>$body</voice></Measure></Staff></Score></museScore>"))?
+            let native = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>$body</voice></Measure></Staff></Score></museScore>"
+            let s = ms_mscx.read_mscx(std.bytes.of_str(native))?
             let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
             assert xml.find("<wedge type=\"crescendo\"")? < xml.find("<note>")? && xml.find("</note>")? < xml.find("<wedge type=\"stop\"")?
             if fraction == "1/2" { assert xml.contains("<offset sound=\"yes\">-2</offset>") }
             else { assert xml.contains("<divisions>2</divisions>") && xml.contains("<offset sound=\"yes\">-7</offset>") }
+            let ot = ms_mscx.read_mscx(std.bytes.of_str(native.replace("HairPin", "Ottava")))?
+            let out = std.text.from_utf8(encode(ot, ExportOptions { debug: true })?)?
+            assert out.contains("<octave-shift type=\"down\"")
+            assert out.contains("<octave-shift type=\"stop\"") == !flag.is_empty()
+            if flag.is_empty() { assert out.contains("<divisions>1</divisions>") && !out.contains("<backup>") }
+            else { assert out.find("<backup>")? < out.find("<octave-shift type=\"stop\"")? && out.contains("<forward>") }
         }
     }
 }
@@ -209,11 +223,9 @@ priv fn line_tick(s: ms_score.Score, line: DirectionLine) -> ms_score.Fraction {
 
 priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId, mut divisions: i32) fails { Error } {
     let span = s.spanner(id)
-    let from = direction_anchor(s, span.tick, s.staff_of(id), true)
-    let to = direction_anchor(s, span.tick2(), s.staff_of(id), false)
-    if !from.ok() || !to.ok() { return }
     for start in [true, false] {
-        let cr = if start { from } else { to }
+        let cr = direction_anchor(s, if start { span.tick } else { span.tick2() }, s.staff_of(id), start)
+        if !cr.ok() || (s.kind(cr) is .Measure && !needs_line_anchor(s, id, start)) { continue }
         let line = DirectionLine { id, start, next: g.line_heads.lookup(cr) ?? 0 }
         let prev: u32 = 0
         if s.kind(cr) is .Measure {
@@ -235,13 +247,13 @@ priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.It
     }
 }
 
-priv fn write_direction_lines(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, staff: u64, start: bool, offset: i64 = 0) {
+priv fn write_direction_lines(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, staff: u64, start: bool) {
     if w.geo.lines.is_empty() { return }
     let at = w.geo.line_heads.lookup(cr) ?? return
     while at != 0 {
         let line = w.geo.lines[at - 1]
         at = line.next
-        if line.start == start { write_line_endpoint(mut w, s, line, staff, offset) }
+        if line.start == start { write_line_endpoint(mut w, s, line, staff, 0) }
     }
 }
 
@@ -253,12 +265,34 @@ priv fn write_line_endpoint(mut w: Writer, s: ms_score.Score, line: DirectionLin
     else { write_text_line(mut w, s, line.id, staff, line.start, offset) }
 }
 
-priv fn implicit_lines(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, track: u64, staff: u64, mut head: u32, cursor: ms_score.Fraction, until: ms_score.Fraction, divisions: i32) {
+// ExportMusicXml::ottava moves the cursor even for TimeTicks; the other
+// directions use offsets relative to the cursor left by earlier events.
+priv fn timed_endpoint(mut w: Writer, s: ms_score.Score, line: DirectionLine, staff: u64, mut cursor: ms_score.Fraction, target: ms_score.Fraction, divisions: i32, stretch: ms_score.Fraction) {
+    if s.kind(line.id) is .Ottava && (w.invisible || s.is_visible(line.id)) {
+        write_move(mut w, cursor.mul(stretch), target.mul(stretch), divisions)
+        cursor = target
+    }
+    write_line_endpoint(mut w, s, line, staff, units(target.sub(cursor), divisions))
+}
+
+priv fn time_tick_lines(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, staff: u64, mut cursor: ms_score.Fraction, target: ms_score.Fraction, divisions: i32, stretch: ms_score.Fraction) {
+    let head = w.geo.line_heads.lookup(id) ?? return
+    for start in [true, false] {
+        let i = head
+        while i != 0 {
+            let line = w.geo.lines[i - 1]
+            if line.start == start { timed_endpoint(mut w, s, line, staff, mut cursor, target, divisions, stretch) }
+            i = line.next
+        }
+    }
+}
+
+priv fn implicit_lines(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, track: u64, staff: u64, mut head: u32, mut cursor: ms_score.Fraction, until: ms_score.Fraction, divisions: i32, stretch: ms_score.Fraction) {
     while head != 0 {
         let line = w.geo.lines[head - 1]
         let at = line_tick(s, line).sub(s.measure(m).tick)
         if at > until { break }
         head = line.next
-        if s.staff_of(line.id) == track / ms_score.VOICES { write_line_endpoint(mut w, s, line, staff, units(at.sub(cursor), divisions)) }
+        if s.staff_of(line.id) == track / ms_score.VOICES { timed_endpoint(mut w, s, line, staff, mut cursor, at, divisions, stretch) }
     }
 }
