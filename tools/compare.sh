@@ -5,11 +5,13 @@
 #
 # FORMAT: drawdata | mscx | musicxml | mid | svg | png | pdf | meta | elements
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
+# FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
 # Exit 0 only if every score matches. Report: out/report-FORMAT.txt. Scores run in parallel (JOBS, default: all cores).
 # Byte-identical outputs pass without launching MuseScore's comparator; any difference goes to the comparator
 # (drawdata) or a diff (other formats), so the fast path never changes a verdict.
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+export FLAGS="${FLAGS:-}"
 
 # run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format; the tool's exit status is the result.
 run() {
@@ -21,7 +23,7 @@ run() {
       rm -rf "$stage"; return $rc ;;
     meta) "$tool" -F -t --score-meta "$score" > "$dir/$name.json" 2>/dev/null ;;
     elements) "$tool" -F --score-elements "$score" > "$dir/$name.json" 2>/dev/null ;;
-    *) "$tool" -F -t -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
+    *) "$tool" -F -t $FLAGS -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
   esac
 }
 
@@ -51,7 +53,7 @@ outputs() {
 # into DEST. A failed or timed-out run publishes nothing, so it is never cached and never compared.
 produce() {
   local tmp f rc; tmp="$(mktemp -d "$3/.run.XXXXXX")"
-  timeout 300 bash -c "$(declare -f run); FMT=$FMT; run '$1' '$2' '$tmp' '$4'"; rc=$?
+  timeout 300 bash -c "$(declare -f run); FMT=$FMT; FLAGS='$FLAGS'; run '$1' '$2' '$tmp' '$4'"; rc=$?
   [ $rc = 0 ] && while IFS= read -r f; do mv -f "$f" "$3/"; done < <(outputs "$tmp" "$2")
   rm -rf "$tmp"; return $rc
 }
@@ -61,7 +63,9 @@ one() {
   local s="$1" name rc; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
   name="$(key "$s")"
   [ -n "$(outputs "$REF" "$name")" ] || produce "$MSCORE" "$name" "$REF" "$s"   # warm the shared cache
-  [ -n "$(outputs "$REF" "$name")" ] || { echo "FAIL $name (MuseScore produced no reference)"; return; }
+  [ -n "$(outputs "$REF" "$name")" ] || {
+    produce "$BSCORE" "$name" "$CUR" "$s" && [ -n "$(outputs "$CUR" "$name")" ] && { echo "FAIL $name (only bscore gives output)"; return; }
+    echo "FAIL $name (neither gives output)"; return; }
   produce "$BSCORE" "$name" "$CUR" "$s"; rc=$?
   [ $rc = 0 ] || { echo "FAIL $name (bscore exit $rc)"; return; }
   [ -n "$(outputs "$CUR" "$name")" ] || { echo "FAIL $name (no output)"; return; }
@@ -88,7 +92,7 @@ main() {
   FMT="${1:?usage: compare.sh FORMAT [SCORE|DIR ...]}"; shift
   [ $# -gt 0 ] || set -- "$REFERENCE/src/vtest/scores"
   set_dirs; mkdir -p "$REF" "$CUR" "$DIFF"; rm -rf "${CUR:?}"/* "${DIFF:?}"/*
-  local report="$ROOT/out/report-$FMT.txt" a
+  local report="$ROOT/out/report-$FMT${FLAGS// /}.txt" a
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
   done | sort | tr '\n' '\0' |
@@ -97,5 +101,5 @@ main() {
   echo "$FMT: $pass passed, $fail failed of $((pass + fail)) (report: ${report#$ROOT/})"
   [ "$fail" = 0 ]
 }
-set_dirs() { REF="$REFERENCE/cache/$FMT"; CUR="$ROOT/out/cur/$FMT"; DIFF="$ROOT/out/diff/$FMT"; }
+set_dirs() { local d="$FMT${FLAGS// /}"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$d"; DIFF="$ROOT/out/diff/$d"; }
 main "$@"; exit
