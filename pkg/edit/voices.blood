@@ -1,0 +1,518 @@
+namespace ms_edit
+
+// Moving music between voices and staves (Score::cmdExchangeVoice, changeSelectedElementsVoice, cmdExplode, cmdImplode).
+
+/// Puts an item that is out of the score, and all that hangs on it, on another track.
+priv fn Editor.set_track(mut e: Editor, id: ms_score.ItemId, track: u64) {
+    e.edit_item(id) { mut x => x.track = track.to_u16() }
+    if e.s().kind(id) is .Note {
+        let back = e.s().note(id).tie_back
+        if back.ok() { e.edit_span(back) { mut x => x.track2 = track.to_u16() } }
+    }
+    let c = e.s().first_child(id)
+    while c.ok() {
+        let next = e.s().next(c)
+        e.set_track(c, track)
+        c = next
+    }
+}
+
+/// The chords and rests of a voice in a measure, in order.
+priv fn voice_crs(s: ms_score.Score, m: ms_score.ItemId, track: u64) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        if s.el(seg, track).ok() { out.push(s.el(seg, track)) }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    out
+}
+
+/// Swaps two voices in the selected measures; false without a range.
+pub fn Editor.exchange_voices(mut e: Editor, a: u64, b: u64) -> bool {
+    let r = e.view.sel.clone()
+    if !r.is_range() { return false }
+    let m = e.s().measure_at(r.from)
+    while m.ok() && e.s().measure(m).tick < r.to {
+        for staff in r.staff..r.staff_end { e.exchange_in(m, staff * ms_score.VOICES + a, staff * ms_score.VOICES + b) }
+        m = e.s().next_measure(m)
+    }
+    e.update_range()
+    true
+}
+
+priv fn Editor.exchange_in(mut e: Editor, m: ms_score.ItemId, a: u64, b: u64) {
+    let bar = e.s().measure(m).to_owned()
+    let end = bar.tick.add(bar.ticks)
+    // Taken out first, so that neither is in the way of the other.
+    let moves: Vec<(ms_score.ItemId, ms_score.ItemId, u64)> = []
+    let tuplets: Vec<(ms_score.ItemId, u64)> = []
+    for (from, to) in [(a, b), (b, a)] {
+        for cr in voice_crs(e.s(), m, from) {
+            moves.push((cr, e.s().parent(cr), to))
+            let t = e.s().chord_rest(cr).tuplet
+            while t.ok() {
+                if !tuplets.contains((t, to)) { tuplets.push((t, to)) }
+                t = e.s().tuplet(t).tuplet
+            }
+        }
+    }
+    for x in moves { e.take_out(x.0) }
+    for x in tuplets { e.edit_item(x.0) { mut i => i.track = x.1.to_u16() } }
+    for x in moves {
+        e.set_track(x.0, x.2)
+        e.add(x.1, x.0)
+    }
+    for id in e.s().spanners.clone() {
+        if !(e.s().kind(id) is .Slur) { continue }
+        let x = e.s().spanner(id).to_owned()
+        let track = e.s().track(id)
+        if x.tick >= bar.tick && x.tick < end && (track == a || track == b) {
+            e.edit_item(id) { mut i => i.track = (a + b - track).to_u16() }
+        }
+        let track2 = x.track2.to_u64()
+        if x.tick2() >= bar.tick && x.tick2() < end && (track2 == a || track2 == b) {
+            e.edit_span(id) { mut y => y.track2 = (a + b - track2).to_u16() }
+        }
+    }
+    if a % ms_score.VOICES == 0 { e.complete_voice(m, a) } else if b % ms_score.VOICES == 0 { e.complete_voice(m, b) }
+}
+
+/// Fills the holes of a first voice with rests.
+priv fn Editor.complete_voice(mut e: Editor, m: ms_score.ItemId, track: u64) {
+    let at = e.s().measure(m).tick
+    let end = at.add(e.s().measure(m).ticks)
+    let stretch = e.stretch(track, at)
+    for cr in voice_crs(e.s(), m, track) {
+        if e.s().kind(cr) is .Rest && e.s().get_bool(cr, .Gap) { e.set(cr, .Gap, .Bool(false)) }
+        let tick = e.s().tick(cr)
+        if at < tick { let _ = e.set_rests(at, track, tick.sub(at).mul(stretch), false, ms_score.NO_ITEM, true) }
+        at = end_tick(e.s(), cr)
+    }
+    if at < end { let _ = e.set_rests(at, track, end.sub(at).mul(stretch), false, ms_score.NO_ITEM, true) }
+}
+
+// ---------------------------------------------------------------- one note to another voice
+
+/// Moves the selected notes, dynamics and hairpins to a voice, where it has room, and selects them there.
+pub fn Editor.change_voice(mut e: Editor, voice: u64) {
+    let made: Vec<ms_score.ItemId> = []
+    let items = e.view.sel.items.clone()
+    for id in items {
+        if !e.alive(id) { continue }
+        let k = e.s().kind(id)
+        if k is .Note {
+            e.note_to_voice(id, voice, mut made)
+        } else if k.has_voice_assignment() {
+            let track = e.s().staff_of(id) * ms_score.VOICES + voice
+            e.edit_item(id) { mut x => x.track = track.to_u16() }
+            if k.is_spanner() { e.edit_span(id) { mut x => x.track2 = track.to_u16() } }
+            e.set(id, .VoiceAssignment, .Int(ms_score.VoiceAssignment.CurrentVoiceOnly.to_int()))
+            made.push(id)
+        }
+    }
+    if !made.is_empty() { e.select_list(move made) }
+}
+
+/// Whether a chord fits into a voice: only rests in its way, and no tuplet that it would cut.
+priv fn has_room(s: ms_score.Score, chord: ms_score.ItemId, track: u64) -> bool {
+    let start = s.tick(chord)
+    let end = end_tick(s, chord)
+    for x in voice_crs(s, s.measure_of(chord), track) {
+        let t = s.chord_rest(x).tuplet
+        if t.ok() {
+            let o = outermost(s, t)
+            let (from, to) = (s.tuplet(o).tick, end_tick(s, last_in(s, o)))
+            if from < start && to > start || from < end && to > end { return false }
+        }
+        if s.kind(x) is .Chord && s.tick(x) < end && end_tick(s, x) > start { return false }
+    }
+    true
+}
+
+priv fn Editor.note_to_voice(mut e: Editor, note: ms_score.ItemId, voice: u64, mut made: Vec<ms_score.ItemId>) {
+    let chord = e.s().parent(note)
+    let from = e.s().track(chord)
+    if is_grace(e.s(), chord) || from % ms_score.VOICES == voice { return }
+    let track = from - from % ms_score.VOICES + voice
+    let old = e.s().chord_rest(chord).to_owned()
+    // Holes in the voice are gaps, so what is left of them is not made to show.
+    e.fill_gaps(e.s().measure_of(chord), e.s().staff_of(chord))
+    let seg = e.s().segment_of(chord)
+    let tick = e.s().tick(chord)
+    let there = e.s().el(seg, track)
+    let to = ms_score.NO_ITEM
+    if there.ok() && end_tick(e.s(), there) == end_tick(e.s(), chord) {
+        to = there
+        if !(e.s().kind(there) is .Chord) {
+            let tuplet = e.s().chord_rest(there).tuplet
+            e.remove(there)
+            to = e.new_cr(.Chord, track, ms_score.Duration.new(old.ty, old.dots.to_i32()), old.ticks)
+            e.place(to, tick, tuplet)
+        }
+    } else if !old.tuplet.ok() && has_room(e.s(), chord, track) {
+        let at = e.open_at(tick, track)
+        let _ = e.make_gap(at, track, old.ticks, ms_score.NO_ITEM, false)
+        to = e.new_cr(.Chord, track, ms_score.Duration.new(old.ty, old.dots.to_i32()), old.ticks)
+        e.place(to, tick, ms_score.NO_ITEM)
+    }
+    if !to.ok() { return }
+    let new = e.copy_item(note, track)
+    e.add(to, new)
+    made.push(new)
+    e.move_lines(note, new)
+    // The chord's lyrics go along.
+    let c = e.s().first_child(chord)
+    while c.ok() {
+        let next = e.s().next(c)
+        if e.s().kind(c) is .Lyrics && !has_verse(e.s(), to, c) {
+            e.take_out(c)
+            e.set_track(c, track)
+            e.add(to, c)
+            made.push(c)
+        }
+        c = next
+    }
+    if old.notes > 1 { return e.remove(note) }
+    // The last note takes the rest of the chord with it.
+    for id in e.s().spanners.clone() {
+        let x = e.s().spanner(id).to_owned()
+        if !(e.s().kind(id) is .Slur) || x.start != chord && x.end != chord { continue }
+        if x.start == chord { e.edit_item(id) { mut i => i.track = track.to_u16() } }
+        e.edit_span(id) { mut y =>
+            if x.start == chord { y.start = to }
+            if x.end == chord {
+                y.end = to
+                y.track2 = track.to_u16()
+            }
+        }
+    }
+    let kids: Vec<ms_score.ItemId> = []
+    c = e.s().after_notes(chord)
+    while c.ok() {
+        if e.s().kind(c) is .Chord { kids.push(c) }
+        if e.s().kind(c) is .Articulation && !mark_on(e.s(), to, split_mark(e.s().sym(c)).0).ok() { kids.push(c) }
+        c = e.s().next(c)
+    }
+    for x in kids {
+        e.take_out(x)
+        e.set_track(x, track)
+        e.add(to, x)
+    }
+    let _ = e.silence(chord)
+}
+
+/// Whether a chord has lyrics where `lyrics` would go.
+priv fn has_verse(s: ms_score.Score, chord: ms_score.ItemId, lyrics: ms_score.ItemId) -> bool {
+    let c = s.first_child(chord)
+    while c.ok() {
+        if s.kind(c) is .Lyrics && s.get_int(c, .Verse) == s.get_int(lyrics, .Verse) && s.get_int(c, .Placement) == s.get_int(lyrics, .Placement) { return true }
+        c = s.next(c)
+    }
+    false
+}
+
+/// Gives the ties and lines of a note to another one.
+priv fn Editor.move_lines(mut e: Editor, from: ms_score.ItemId, to: ms_score.ItemId) {
+    let lines: Vec<ms_score.ItemId> = []
+    let c = e.s().first_child(from)
+    while c.ok() {
+        if e.s().kind(c).is_spanner() { lines.push(c) }
+        c = e.s().next(c)
+    }
+    let starting = lines.len()
+    if e.s().note(from).tie_back.ok() { lines.push(e.s().note(from).tie_back) }
+    let b = e.s().note(from).spanners_back
+    while b.ok() {
+        lines.push(b)
+        b = e.s().spanner(b).next_back
+    }
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let x = e.s().spanner(line).to_owned()
+        let start = if i < starting { to } else { x.start }
+        let end = if i < starting { x.end } else { to }
+        let new = e.copy_item(line, if start.ok() { e.s().track(start) } else { e.s().track(line) })
+        e.remove_span(line)
+        e.hook_line(new, start, end)
+    }
+}
+
+// ---------------------------------------------------------------- explode and implode
+
+/// Copies voice `src` of `[from, to)` to track `dst`, in place of what is there (Score::cloneVoice).
+priv fn Editor.clone_voice(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, src: u64, dst: u64) -> bool {
+    let view = e.view.clone()
+    let filter = e.filter
+    e.filter = EVERYTHING
+    e.filter.voices = [false, false, false, false]
+    e.filter.voices[src % ms_score.VOICES] = true
+    e.filter.shared_marks = true
+    let staff = src / ms_score.VOICES
+    e.select_range(from, to, staff, staff + 1)
+    let clip = e.copy_range()
+    e.filter = filter
+    let done = false
+    if move clip is .Some(c) {
+        c.to_voice(src % ms_score.VOICES, dst % ms_score.VOICES)
+        done = e.paste_clip(c, from, dst / ms_score.VOICES)
+    }
+    e.view = move view
+    if !done { return false }
+    // Voices other than the first need no measure rests.
+    if dst % ms_score.VOICES != 0 {
+        let m = e.s().measure_at(from)
+        while m.ok() && e.s().measure(m).tick < to {
+            let crs = voice_crs(e.s(), m, dst)
+            if crs.len() == 1 && e.s().kind(crs[0]) is .Rest && e.s().chord_rest(crs[0]).ty is .VMeasure { e.remove(crs[0]) }
+            m = e.s().next_measure(m)
+        }
+    }
+    true
+}
+
+/// Whether a voice has more than rests in the measures over `[from, to)`.
+priv fn has_music(s: ms_score.Score, from: ms_score.Fraction, to: ms_score.Fraction, track: u64) -> bool {
+    let m = s.measure_at(from)
+    while m.ok() && s.measure(m).tick < to {
+        for cr in voice_crs(s, m, track) { if !(s.kind(cr) is .Rest) { return true } }
+        m = s.next_measure(m)
+    }
+    false
+}
+
+/// Whether anything visible is in voices other than the first (Measure::hasVoices).
+priv fn has_voices(s: ms_score.Score, m: ms_score.ItemId, staff: u64) -> bool {
+    for v in 1..ms_score.VOICES {
+        for cr in voice_crs(s, m, staff * ms_score.VOICES + v) {
+            if s.kind(cr) is .Chord || (s.is_visible(cr) && !s.get_bool(cr, .Gap)) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the staves `[first, end)` have one time stretch in `[from, to)`.
+priv fn same_stretch(s: ms_score.Score, first: u64, end: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> bool {
+    let one = even_stretch(s, first, from, to)
+    if one.is_none() { return false }
+    for i in first..end { if even_stretch(s, i, from, to) != one { return false } }
+    true
+}
+
+/// Spreads the notes of the top selected staff over the staves below it, a note or voice to each. False if it can't.
+pub fn Editor.explode(mut e: Editor) -> bool {
+    let r = e.view.sel.clone()
+    if !r.is_range() { return false }
+    let first = r.staff
+    let end = r.staff_end
+    // Whole measures.
+    let from = e.s().measure(e.s().measure_at(r.from)).tick
+    let m = e.s().measure_at(r.from)
+    let voices = false
+    let to = from
+    while m.ok() && e.s().measure(m).tick < r.to {
+        if has_voices(e.s(), m, first) { voices = true }
+        to = e.s().measure(m).tick.add(e.s().measure(m).ticks)
+        m = e.s().next_measure(m)
+    }
+    let staves = e.s().staves.len()
+    if voices {
+        if end == first + 1 { end = std.num.min(staves, first + ms_score.VOICES) }
+        end = e.explode_voices(first, end, from, to) ?? return false
+    } else { end = e.explode_chords(first, end, from, to) ?? return false }
+    e.select_range(from, to, first, end)
+    true
+}
+
+/// The chords and grace chords of a voice in a range.
+priv fn chords_in(s: ms_score.Score, from: ms_score.Fraction, to: ms_score.Fraction, track: u64) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let m = s.measure_at(from)
+    while m.ok() && s.measure(m).tick < to {
+        for cr in voice_crs(s, m, track) {
+            if !(s.kind(cr) is .Chord) || s.tick(cr) < from || s.tick(cr) >= to { continue }
+            out.push(cr)
+            for g in graces_of(s, cr) { out.push(g) }
+        }
+        m = s.next_measure(m)
+    }
+    out
+}
+
+priv fn Editor.explode_chords(mut e: Editor, first: u64, last: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> Option<u64> {
+    let end = last
+    if end == first + 1 {
+        let most: u64 = 0
+        for c in chords_in(e.s(), from, to, first * ms_score.VOICES) { most = std.num.max(most, e.s().chord_rest(c).notes.to_u64()) }
+        end = std.num.min(e.s().staves.len(), first + std.num.max(most, 1))
+    }
+    if !same_stretch(e.s(), first, end, from, to) { return .None }
+    e.select_range(from, to, first, first + 1)
+    let .Some(clip) = e.copy_range() else { return .None }
+    for i in first + 1..end { if !e.paste_clip(clip, from, i) { return .None } }
+    for i in first..end {
+        for c in chords_in(e.s(), from, to, i * ms_score.VOICES) {
+            let notes = notes_of(e.s(), c)
+            // From the top down; with fewer notes than staves, some share one.
+            let each = std.num.max((end - first) / notes.len(), 1)
+            let down = std.num.min((i - first) / each, notes.len() - 1)
+            let keep = notes[notes.len() - 1 - down]
+            for n in notes { if n != keep { e.remove(n) } }
+        }
+    }
+    .Some(end)
+}
+
+priv fn Editor.explode_voices(mut e: Editor, first: u64, last: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> Option<u64> {
+    let moves: Vec<(u64, u64)> = []
+    let top = first * ms_score.VOICES
+    // Voices in the order they come in, each to the first place that is free and not above its own staff.
+    let order: Vec<u64> = []
+    let m = e.s().measure_at(from)
+    while m.ok() && e.s().measure(m).tick < to {
+        let end = e.s().measure(m).tick.add(e.s().measure(m).ticks)
+        for t in top..top + ms_score.VOICES {
+            if !order.contains(t) && has_music(e.s(), e.s().measure(m).tick, end, t) {
+                let free: Option<u64> = .None
+                for j in top + order.len() * ms_score.VOICES..last * ms_score.VOICES {
+                    if j == t || !has_music(e.s(), e.s().measure(m).tick, to, j) {
+                        free = .Some(j)
+                        break
+                    }
+                }
+                order.push(t)
+                if free is .Some(j) { moves.push((t, j)) }
+            }
+        }
+        m = e.s().next_measure(m)
+    }
+    if moves.is_empty() { return .None }
+    let end = moves[moves.len() - 1].1 / ms_score.VOICES + 1
+    if !same_stretch(e.s(), first, end, from, to) { return .None }
+    for (src, dst) in moves {
+        if src == dst { continue }
+        if !e.clone_voice(from, to, src, dst) { return .None }
+        e.clear_voice(from, to, src)
+    }
+    .Some(end)
+}
+
+/// Takes everything of a voice out of `[from, to)`; a first voice gets rests.
+priv fn Editor.clear_voice(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, track: u64) {
+    for id in e.s().spanners.clone() {
+        let x = e.s().spanner(id).to_owned()
+        if e.s().kind(id) is .Slur && x.tick < to && x.tick2() > from && (e.s().track(id) == track || x.track2.to_u64() == track) { e.remove_span(id) }
+    }
+    let m = e.s().measure_at(from)
+    while m.ok() && e.s().measure(m).tick < to {
+        let bar = e.s().measure(m).to_owned()
+        for cr in voice_crs(e.s(), m, track) { e.remove(cr) }
+        let gone: Vec<ms_score.ItemId> = []
+        let seg = e.s().first_segment(m, ms_score.SEGS_ALL)
+        while seg.ok() {
+            let a = e.s().first_child(seg)
+            while a.ok() {
+                let all = e.s().kind(a).has_voice_assignment() && !(e.s().voice_assignment(a) is .CurrentVoiceOnly)
+                if e.s().track(a) == track && !all { gone.push(a) }
+                a = e.s().next(a)
+            }
+            seg = e.s().next_segment(seg, ms_score.SEGS_ALL)
+        }
+        for a in gone { e.remove(a) }
+        if track % ms_score.VOICES == 0 { let _ = e.set_rests(bar.tick, track, bar.ticks.mul(e.stretch(track, bar.tick)), false, ms_score.NO_ITEM, true) }
+        m = e.s().next_measure(m)
+    }
+}
+
+/// Puts the selected staves on the first of them, a voice each, or merges the voices of a single staff into chords.
+/// False if it can't.
+pub fn Editor.implode(mut e: Editor) -> bool {
+    let r = e.view.sel.clone()
+    if !r.is_range() || !same_stretch(e.s(), r.staff, r.staff_end, r.from, r.to) { return false }
+    if r.staff_end == r.staff + 1 { e.merge_voices(r.from, r.to, r.staff) } else {
+        let sources: Vec<u64> = []
+        for t in r.first_track()..r.end_track() {
+            if sources.len() < ms_score.VOICES && has_music(e.s(), r.from, r.to, t) { sources.push(t) }
+        }
+        for i in 0..sources.len() {
+            let to = r.first_track() + i
+            if sources[i] != to && !e.clone_voice(r.from, r.to, sources[i], to) { return false }
+        }
+    }
+    let from = e.s().measure(e.s().measure_at(r.from)).tick
+    let last = e.s().measure_at(r.to)
+    let to = r.to
+    if last.ok() && e.s().measure(last).tick < to { to = e.s().measure(last).tick.add(e.s().measure(last).ticks) }
+    e.select_range(from, to, r.staff, r.staff + 1)
+    true
+}
+
+priv fn Editor.merge_voices(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, staff: u64) {
+    let top = staff * ms_score.VOICES
+    let segs: Vec<ms_score.ItemId> = []
+    let seg = e.s().first_segment(e.s().measure_at(from), ms_score.SEG_CHORD_REST)
+    while seg.ok() && e.s().tick(seg) < to {
+        if e.s().tick(seg) >= from { segs.push(seg) }
+        seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    for seg in segs {
+        let main = e.s().el(seg, top)
+        if !main.ok() { continue }
+        if !(e.s().kind(main) is .Chord) {
+            for t in top + 1..top + ms_score.VOICES {
+                let x = e.s().el(seg, t)
+                if x.ok() && e.s().kind(x) is .Rest { e.remove(x) }
+            }
+            continue
+        }
+        // The chord tied to this one.
+        let tied = ms_score.NO_ITEM
+        for n in notes_of(e.s(), main) {
+            let tie = e.s().note(n).tie_back
+            if tie.ok() && e.s().spanner(tie).start.ok() {
+                tied = e.s().parent(e.s().spanner(tie).start)
+                break
+            }
+        }
+        for t in top + 1..top + ms_score.VOICES {
+            let x = e.s().el(seg, t)
+            if !x.ok() { continue }
+            if e.s().kind(x) is .Chord {
+                if e.s().chord_rest(x).ticks != e.s().chord_rest(main).ticks { continue }
+                for n in notes_of(e.s(), x) { e.merge_note(n, main, tied) }
+            }
+            e.remove(x)
+        }
+    }
+    // Slurs that lost their notes go.
+    for id in e.s().spanners.clone() {
+        let x = e.s().spanner(id).to_owned()
+        if e.s().kind(id) is .Slur && (!cr_at(e.s(), x.tick, e.s().track(id)).ok() || !cr_at(e.s(), x.tick2(), x.track2.to_u64()).ok()) { e.remove_span(id) }
+    }
+}
+
+/// Adds a note of another voice to a chord, with the marks of its own chord, unless its pitch is there.
+priv fn Editor.merge_note(mut e: Editor, note: ms_score.ItemId, to: ms_score.ItemId, tied: ms_score.ItemId) {
+    let old = e.s().note(note).to_owned()
+    if has_pitch(e.s(), to, old.pitch) { return }
+    let track = e.s().track(to)
+    let users = old.accidental.ok() && is_users(e.s(), old.accidental)
+    let n = e.new_note(to, NoteVal { pitch: old.pitch, tpc1: old.tpc1, tpc2: old.tpc2 })
+    if users { e.show_accidental(n) }
+    let marks: Vec<ms_score.ItemId> = []
+    let c = e.s().after_notes(e.s().parent(note))
+    while c.ok() {
+        if e.s().kind(c) is .Articulation && !mark_on(e.s(), to, split_mark(e.s().sym(c)).0).ok() { marks.push(c) }
+        c = e.s().next(c)
+    }
+    for x in marks {
+        e.take_out(x)
+        e.set_track(x, track)
+        e.add(to, x)
+    }
+    if !tied.ok() { return }
+    for x in notes_of(e.s(), tied) {
+        let y = e.s().note(x)
+        if y.pitch == old.pitch && shown_tpc(e.s(), x) == shown_tpc(e.s(), n) && !y.tie_for.ok() { let _ = e.tie(x, n) }
+    }
+}
