@@ -179,7 +179,14 @@ priv fn run_jobs(mut s: App) -> bool needs { StudioHost, std.sys.Host } {
             .Write { doc, path, purpose } => if s.find_doc(doc) is .Some(ix) {
                 let written = try save(s.docs[ix], path)
                 match written {
-                    .Ok(_) => s.saved(ix, path, purpose)
+                    .Ok(.Written { lost }) => {
+                        s.saved(ix, path, purpose)
+                        if !lost.is_empty() { s.jobs.push(.Error { title: "“${file_title(path)}” is not complete", text: "This version cannot save all that is in the score. Left out: $lost." }) }
+                    }
+                    .Ok(.Kept { lost }) => {
+                        s.stay()
+                        s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "This version cannot save all that is in the file: $lost. To keep the original, save the score under another name." })
+                    }
                     .Err(e) => {
                         s.stay()
                         s.jobs.push(.Error { title: "Cannot save file “${file_title(path)}”", text: e.message() })
@@ -203,18 +210,44 @@ priv fn load(path: str) -> ms_score.Score needs { std.sys.Host } fails { LoadErr
     move project.score
 }
 
-/// Writes a score in the format its new name asks for. A project file replaced this way is kept next to
-/// it as a backup, as MuseScore does.
-priv fn save(d: Doc, path: str) needs { std.sys.Host } fails { bscore.Failure } {
+/// How saving went.
+enum Saved {
+    /// Written, but for `lost`.
+    Written { lost: str }
+    /// Left alone, as it holds `lost`, which would be gone.
+    Kept { lost: str }
+}
+
+/// Writes a score in the format its new name asks for. The file a score came from is not replaced with
+/// less than it holds, and is kept next to the new one as a backup, as MuseScore does.
+priv fn save(d: Doc, path: str) -> Saved needs { std.sys.Host } fails { bscore.Failure } {
     let format = bscore.Format.of_path(path)?
-    let data = bscore.encode_score(path, d.editor.s(), format)?
-    if format is .Mscz | .Mscx && (std.sys.Fs.exists(path) ?? false) {
-        let backup = backup_path(path)
-        try {
-            std.sys.Fs.make_dir_all(std.path.parent(backup) ?? ".")?
-            std.sys.Fs.write_atomic(backup, std.sys.Fs.read(path)?)?
-        } catch { std.sys.IoError { .. } => fail .OutFileWrite }
+    if !(format is .Mscz | .Mscx) {
+        write(path, bscore.encode_score(path, d.editor.s(), format)?)?
+        return .Written { lost: "" }
     }
+    let was: Vec<u8> = if is_project(d.path) && (std.sys.Fs.exists(d.path) ?? false) { read(d.path)? } else { [] }
+    let lost = lost_in_saving(d.editor.s(), d.path, was)
+    if path == d.path && !was.is_empty() && !lost.is_empty() { return .Kept { lost } }
+    let data = if format is .Mscz && ms_mscx.is_archive(was) {
+        try { ms_mscx.write_into(ms_mscx.Container.open(d.path, was)?, d.editor.s())? } catch { _ => fail bscore.Failure.InFileLoad }
+    } else { bscore.encode_score(path, d.editor.s(), format)? }
+    if std.sys.Fs.exists(path) ?? false {
+        let backup = backup_path(path)
+        std.sys.Fs.make_dir_all(std.path.parent(backup) ?? ".") catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
+        write(backup, read(path)?)?
+    }
+    write(path, data)?
+    .Written { lost }
+}
+
+fn is_project(path: str) -> bool { (try bscore.Format.of_path(path)).ok() is .Some(.Mscz | .Mscx) }
+
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bscore.Failure } {
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail .InFileLoad }
+}
+
+priv fn write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bscore.Failure } {
     std.sys.Fs.write_atomic(path, data) catch { std.sys.IoError { .. } => fail .OutFileWrite }
 }
 
@@ -252,4 +285,31 @@ priv fn resource(name: str) -> str needs { StudioHost } {
     let buf: Vec<u8> = std.Vec.filled(4096, 0)
     let n = StudioHost.resources(mut buf)
     std.path.join(std.text.from_utf8_lossy(buf.view_of()[..n]), name)
+}
+
+test "a save keeps a project's other files, and does not replace a file with less" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("studio-save")?
+        let done: Option<()> = try saves_in(dir.path())
+        dir.close_quiet()
+        assert done.is_some()
+    }
+}
+
+priv fn saves_in(dir: str) needs { std.sys.Host } fails { bscore.Failure, ms_mscx.Error, std.sys.IoError, std.Malformed } {
+    let path = std.path.join(dir, "a.mscz")
+    let d = Doc { id: 1, path: path.clone(), title: "a", editor: editor_of(NewScore { instruments: ["flute"], measures: 2 }.build()) }
+    let c = ms_mscx.Container.new(path)
+    c.put("Pictures/x.png", b"png")?
+    std.sys.Fs.write(path, ms_mscx.write_into(move c, d.editor.s())?)?
+    assert save(d, path)? is .Written { .. }
+    assert std.text.from_utf8(ms_mscx.Container.open(path, std.sys.Fs.read(path)?)?.read("Pictures/x.png")?)? == "png"
+    assert std.sys.Fs.exists(backup_path(path))?
+    // A file with something we can't read stays as it is.
+    let bare = std.path.join(dir, "b.mscx")
+    let xml = std.text.from_utf8(ms_mscx.write_mscx(d.editor.s()))?.replace("</voice>", "<Capo></Capo></voice>")
+    std.sys.write_text(bare, xml)?
+    d.path = bare.clone()
+    assert save(d, bare)? is .Kept { .. }
+    assert std.sys.Fs.read_text(bare)? == xml
 }
