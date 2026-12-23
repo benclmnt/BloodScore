@@ -1,0 +1,149 @@
+namespace ms_musicxml
+
+// MusicXmlNoteDuration::checkTiming keeps written and sounding duration separate.
+@derive(Copy)
+priv struct Rhythm {
+    written: ms_score.Duration = ms_score.NO_DURATION
+    ratio: ms_score.Fraction = ms_score.Fraction { num: 1 }
+    length: ms_score.Fraction = ms_score.FRACTION_ZERO
+}
+
+priv struct Clock {
+    divisions: i32 = 0
+    meter: ms_score.Fraction = ms_score.Fraction { num: 4, den: 4 }
+    seen: Vec<i32> = []
+}
+
+priv fn time_signature(d: Document, time: u64) -> Option<ms_score.Fraction> {
+    let den = d.number(time, "beat-type", 0)
+    if den <= 0 || den > 65536 { return .None }
+    let num: i64 = 0
+    for term in d.value(time, "beats").split("+") {
+        let n = std.num.parse_i64(term.trim()) ?? return .None
+        if n < 1 || n > 65536 - num { return .None }
+        num += n
+    }
+    if num == 0 { return .None }
+    .Some(ms_score.Fraction.new(num.to_i32(), den.to_i32()))
+}
+
+priv fn update_clock(mut clock: Clock, d: Document, attrs: u64) fails { Error } {
+    let divs = d.number(attrs, "divisions", clock.divisions.to_i64())
+    if divs > 0x1fff_ffff { fail .TooLarge }
+    if divs > 0 { clock.divisions = divs.to_i32() }
+    if time_signature(d, d.child(attrs, "time")) is .Some(meter) { clock.meter = meter }
+}
+
+// calcTicks: some writers round a tuplet to whole divisions, including
+// the subsequent backup. Snap such movements to an already observed grid.
+priv fn specified(clock: Clock, value: i64) -> ms_score.Fraction fails { Error } {
+    if value <= 0 || clock.divisions == 0 { return ms_score.FRACTION_ZERO }
+    if value > std.i32.MAX.to_i64() || value > clock.divisions.to_i64() * 65536 { fail .TooLarge }
+    let len = ms_score.Fraction.new(value.to_i32(), 4 * clock.divisions).reduced()
+    if len.den > 64 {
+        let ticks = len.ticks()
+        for den in clock.seen {
+            let grid = ms_score.Fraction.new(1, den).ticks()
+            if grid > 0 && ticks % grid <= 5 {
+                return ms_score.Fraction.new((ticks + grid / 2) / grid, den).reduced()
+            }
+        }
+    }
+    len
+}
+
+priv fn rhythm(mut clock: Clock, d: Document, node: u64) -> Rhythm fails { Error } {
+    let r = Rhythm {}
+    let name = d.value(node, "type")
+    r.written.ty = ms_score.DurationType.from_name(name) ?? .VInvalid
+    if r.written.ty is .VZero | .VMeasure { r.written.ty = .VInvalid }
+    let it = d.children(node)
+    while it.next(d) is .Some(i) {
+        if d.named(i, "dot") && r.written.dots < ms_score.MAX_DOTS { r.written.dots += 1 }
+    }
+    let mod = d.child(node, "time-modification")
+    if mod != 0 {
+        let actual = d.number(mod, "actual-notes", 0)
+        let normal = d.number(mod, "normal-notes", 0)
+        if actual > 65535 || normal > 65535 { fail .TooLarge }
+        if actual > 0 && normal > 0 { r.ratio = ms_score.Fraction.new(normal.to_i32(), actual.to_i32()) }
+    }
+    let spec = specified(clock, d.number(node, "duration", 0))?
+    let nominal = if name == "maxima" { ms_score.Duration.new(.VLong, r.written.dots).fraction().mul_int(2) }
+        else if r.written.is_valid() { r.written.fraction() } else { ms_score.FRACTION_ZERO }
+    let calc = nominal.mul(r.ratio).reduced()
+    let rest = d.child(node, "rest") != 0
+    r.length = calc
+    if calc.is_zero() {
+        r.length = if spec.is_zero() { ms_score.Fraction.new(1, 1) } else { spec }
+    } else if rest && !spec.is_zero() && spec != calc {
+        // Sibelius writes whole for measure rests of any length; Encore
+        // omits time-modification on rests within triplets.
+        if r.written.ty is .VWhole { r.length = spec }
+        if 2 * calc.ticks().to_i64() == 3 * spec.ticks().to_i64() {
+            r.ratio = ms_score.Fraction.new(2, 3)
+            r.length = spec
+        }
+    }
+    if !clock.seen.contains(r.length.den) {
+        clock.seen.push(r.length.den)
+        clock.seen.sort()
+    }
+    r
+}
+
+// Reject a time line too complex for Score's exact, signed 32-bit fractions
+// rather than wrapping or trapping on malicious, pairwise coprime divisions.
+priv fn advance(a: ms_score.Fraction, b: ms_score.Fraction) -> ms_score.Fraction fails { Error } {
+    if a.den == b.den && b.num >= 0 && a.num <= std.i32.MAX - b.num {
+        let sum = a.add(b)
+        if sum.num.to_i64() > sum.den.to_i64() * 65536 { fail .TooLarge }
+        return sum.reduced()
+    }
+    let factors = ms_score.Fraction.new(a.den, b.den).reduced()
+    let num = a.num.to_i64() * factors.den.to_i64() + b.num.to_i64() * factors.num.to_i64()
+    let den = a.den.to_i64() * factors.den.to_i64()
+    if den > std.i32.MAX.to_i64() || num > std.i32.MAX.to_i64() || num < 0 || num > den * 65536 { fail .TooLarge }
+    ms_score.Fraction.new(num.to_i32(), den.to_i32()).reduced()
+}
+
+priv fn measure_length(clock: Clock, extent: ms_score.Fraction) -> ms_score.Fraction {
+    if extent.is_zero() { return clock.meter }
+    let scaled = extent.num.to_i64() * 128
+    let den = extent.den.to_i64()
+    let units = scaled / den
+    let rem = scaled % den
+    if rem != 0 && (clock.divisions == 0 || rem * 4 * clock.divisions.to_i64() >= 128 * den) { units += 1 }
+    let result = ms_score.Fraction.new(std.num.max(1, units.to_i32()), 128).reduced()
+    while result.den < clock.meter.den && result.num <= std.i32.MAX / 2 {
+        result = ms_score.Fraction.new(result.num * 2, result.den * 2)
+    }
+    result
+}
+
+test "testDurationRoundingError: 85/85/86 division triplet remains exact" {
+    let clock = Clock { divisions: 256 }
+    let total = ms_score.FRACTION_ZERO
+    let values: [i32; 3] = [85, 85, 86]
+    for v in values {
+        let d = parse_document("<note><duration>$v</duration><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>")?
+        let r = rhythm(mut clock, d, 1)?
+        assert r.length == ms_score.Fraction.new(1, 12)
+        total = advance(total, r.length)?
+    }
+    assert total == ms_score.Fraction.new(1, 4)
+    assert measure_length(clock, total).identical(ms_score.Fraction.new(1, 4))
+}
+
+test "additive meter, Sibelius measure rest, omitted rest time modification, dots" {
+    let d = parse_document("<attributes><divisions>6</divisions><time><beats>3+2</beats><beat-type>8</beat-type></time></attributes>")?
+    let clock = Clock {}
+    update_clock(mut clock, d, 1)?
+    assert measure_length(clock, ms_score.FRACTION_ZERO) == ms_score.Fraction.new(5, 8)
+    let whole = parse_document("<note><rest/><duration>15</duration><type>whole</type></note>")?
+    assert rhythm(mut clock, whole, 1)?.length == clock.meter
+    let rest = parse_document("<note><rest/><duration>2</duration><type>eighth</type></note>")?
+    assert rhythm(mut clock, rest, 1)?.ratio == ms_score.Fraction.new(2, 3)
+    let dotted = parse_document("<note><type>half</type><dot/><dot/></note>")?
+    assert rhythm(mut clock, dotted, 1)?.length == ms_score.Fraction.new(7, 8)
+}

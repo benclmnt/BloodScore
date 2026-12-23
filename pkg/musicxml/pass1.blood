@@ -1,0 +1,171 @@
+namespace ms_musicxml
+
+// Resolve cursors once in document order. Pass 2 can then create score
+// segments at exact measure-relative offsets, with the staff/voice map known.
+@derive(Copy)
+priv struct TimedTag {
+    node: u64
+    at: ms_score.Fraction
+    rhythm: Rhythm = Rhythm {}
+    voice: i64 = 1
+    staff: u32 = 0
+    chord: bool = false
+    grace: bool = false
+}
+
+priv struct PartPlan {
+    staves: u64 = 1
+    // Nonempty only when the source has more than MAX_STAVES.
+    visible_numbers: Vec<i64> = []
+    voices: Vec<Assignment> = []
+    tags: Vec<TimedTag> = []
+    // One range in tags per entry of PartSource.bars, plus the end sentinel.
+    offsets: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct BarTiming {
+    length: ms_score.Fraction = ms_score.FRACTION_ZERO
+    meter: ms_score.Fraction = ms_score.FRACTION_ZERO
+    implicit: bool = false
+}
+
+// engraving/dom/mscore.h: maximum staves per MusicXML part.
+priv const MAX_STAVES: i64 = 4
+
+priv fn map_staves(mut plan: PartPlan, d: Document, attrs: u64) {
+    let n = d.number(attrs, "staves", 1)
+    if n <= 0 || !plan.visible_numbers.is_empty() { return }
+    if n <= MAX_STAVES {
+        plan.staves = std.num.max(plan.staves, n.to_u64())
+        return
+    }
+    let hidden = Set.new<i64>()
+    let it = d.children(attrs)
+    while it.next(d) is .Some(i) {
+        if d.named(i, "staff-details") && d.attr(i, "print-object") == "no" {
+            let number = std.num.parse_i64(d.attr(i, "number")) ?? 0
+            if number > 0 && number <= n { let _ = hidden.insert(number) }
+        }
+    }
+    // Too many even after discarding hidden staves: as in pass 1, ignore
+    // this declaration and let in-range note staff numbers grow the part.
+    if n - hidden.len().to_i64() > MAX_STAVES { return }
+    for i in 1..=n {
+        if !hidden.contains(i) { plan.visible_numbers.push(i) }
+    }
+    plan.staves = std.num.max(plan.staves, plan.visible_numbers.len())
+}
+
+priv fn staff_index(plan: PartPlan, number: i64) -> Option<u64> {
+    if plan.visible_numbers.is_empty() {
+        if number < 1 || number > MAX_STAVES { return .None }
+        return .Some((number - 1).to_u64())
+    }
+    for i in 0..plan.visible_numbers.len() {
+        if number == plan.visible_numbers[i] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn plan_part(d: Document, part: PartSource, mut bars: Vec<BarTiming>) -> PartPlan fails { Error } {
+    let plan = PartPlan {}
+    let stats: Vec<VoiceStats> = []
+    let clock = Clock {}
+    for bar in part.bars {
+        plan.offsets.push(plan.tags.len())
+        let cursor = ms_score.FRACTION_ZERO
+        let extent = cursor
+        let onset = cursor
+        let voice: i64 = 1
+        let staff: u64 = 0
+        let hidden = false
+        let it = d.children(bar.body)
+        while it.next(d) is .Some(i) {
+            if d.named(i, "attributes") {
+                update_clock(mut clock, d, i)?
+                map_staves(mut plan, d, i)
+                if d.child(i, "time") != 0 && bars[bar.ordinal].meter.is_zero() { bars[bar.ordinal].meter = clock.meter }
+            } else if d.named(i, "backup") || d.named(i, "forward") {
+                let delta = specified(clock, d.number(i, "duration", 0))?
+                if d.named(i, "backup") {
+                    cursor = if cursor <= delta { ms_score.FRACTION_ZERO } else { advance(cursor, delta.neg())? }
+                } else {
+                    cursor = advance(cursor, delta)?
+                    extent = extent.max(cursor)
+                }
+                continue
+            } else if d.named(i, "note") {
+                let chord = d.child(i, "chord") != 0
+                let grace = d.child(i, "grace") != 0
+                if d.attr(i, "print-spacing") == "no" {
+                    if !chord && !grace {
+                        cursor = advance(cursor, specified(clock, d.number(i, "duration", 0))?)?
+                        extent = extent.max(cursor)
+                    }
+                    continue
+                }
+                let r = rhythm(mut clock, d, i)?
+                // Some writers omit voice on subsequent notes of a chord.
+                if !chord {
+                    onset = cursor
+                    voice = voice_id(d.value(i, "voice"))
+                    let mapped = staff_index(plan, d.number(i, "staff", 1))
+                    hidden = mapped.is_none()
+                    staff = mapped ?? 0
+                    plan.staves = std.num.max(plan.staves, staff + 1)
+                    if !grace {
+                        cursor = advance(cursor, r.length)?
+                        extent = extent.max(cursor)
+                        if !hidden { count_voice(mut stats, voice, staff, bar.ordinal, onset.ticks().to_i64(), cursor.ticks().to_i64()) }
+                    }
+                }
+                if hidden { continue }
+                plan.tags.push(TimedTag { node: i, at: onset, rhythm: r, voice, staff: staff.to_u32(), chord, grace })
+                continue
+            }
+            plan.tags.push(TimedTag { node: i, at: cursor })
+        }
+        let length = measure_length(clock, extent)
+        if length > bars[bar.ordinal].length { bars[bar.ordinal].length = length }
+        if d.attr(bar.header, "implicit") == "yes" { bars[bar.ordinal].implicit = true }
+    }
+    plan.offsets.push(plan.tags.len())
+    plan.voices = allocate_voices(stats, ms_score.VOICES)
+    plan
+}
+
+priv fn plan_score(d: Document, sources: Vec<PartSource>) -> (Vec<PartPlan>, Vec<BarTiming>) fails { Error } {
+    let count: u64 = 0
+    for part in sources {
+        if !part.bars.is_empty() { count = std.num.max(count, part.bars[part.bars.len() - 1].ordinal + 1) }
+    }
+    let bars = Vec.with_capacity<BarTiming>(count)
+    for _ in 0..count { bars.push(BarTiming {}) }
+    let plans = Vec.with_capacity<PartPlan>(sources.len())
+    for part in sources { plans.push(plan_part(d, part, mut bars)?) }
+    let meter = ms_score.Fraction.new(4, 4)
+    for bar in mut bars {
+        if bar.meter.is_zero() { bar.meter = meter } else { meter = bar.meter }
+        if bar.length.is_zero() { bar.length = meter }
+    }
+    (move plans, move bars)
+}
+
+test "testChordNoVoice: grace, chord, forward and backup share one exact cursor" {
+    let d = parse_document("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure implicit='yes'><attributes><divisions>2</divisions></attributes><note><grace/><type>eighth</type></note><note><voice>2</voice><duration>2</duration></note><note><chord/><duration>2</duration></note><forward><duration>1</duration></forward><backup><duration>4</duration></backup><note><voice>1</voice><duration>1</duration></note></measure></part></score-partwise>")?
+    let (plans, bars) = plan_score(d, parts(d)?)?
+    assert bars.len() == 1 && bars[0].implicit && bars[0].length == ms_score.Fraction.new(3, 8)
+    let p = plans[0]
+    assert p.tags.len() == 5 && p.tags[1].grace && p.tags[3].chord
+    assert p.tags[3].voice == 2 && p.tags[3].at.is_zero() && p.tags[4].at.is_zero()
+    assert p.voices.len() == 2
+}
+
+test "measure length is the maximum across parts and meter carries forward" {
+    let d = parse_document("<score-timewise><part-list><score-part id='a'/><score-part id='b'/></part-list><measure><part id='a'><attributes><time><beats>3</beats><beat-type>4</beat-type></time></attributes><note><type>quarter</type></note></part><part id='b'><note><type>half</type></note></part></measure><measure><part id='a'/></measure></score-timewise>")?
+    let (plans, bars) = plan_score(d, parts(d)?)?
+    assert plans.len() == 2 && bars.len() == 2
+    assert bars[0].length == ms_score.Fraction.new(1, 2)
+    assert bars[1].meter == ms_score.Fraction.new(3, 4) && bars[1].length == bars[1].meter
+}
