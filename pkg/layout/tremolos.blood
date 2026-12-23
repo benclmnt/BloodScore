@@ -1,0 +1,240 @@
+namespace ms_layout
+
+// Tremolos (`tremololayout.cpp`): strokes through the stem of one chord, and strokes between two chords, which are laid
+// out like a beam or take their place inside the beam that joins the chords.
+
+fn tremolo_type(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.TremoloType {
+    ms_score.TremoloType.at(s.item(id).sub.to_u64()) ?? .InvalidTremolo
+}
+
+/// Number of strokes; 0 for a buzz roll.
+fn stroke_count(ty: ms_score.TremoloType) -> u32 {
+    match ty {
+        .BuzzRoll => 0
+        .R16 | .C16 => 2
+        .R32 | .C32 => 3
+        .R64 | .C64 => 4
+        _ => 1
+    }
+}
+
+/// Gives a new chord its tremolo.
+fn Engraver.add_tremolo(en: Engraver, s: ms_score.Score, mut bar: Bar, cr: u32) {
+    let c = bar.crs[cr].clone()
+    let id = s.after_notes(c.item)
+    while id.ok() {
+        if s.kind(id) is .TremoloTwochord {
+            // Those of grace notes never find their second chord.
+            if !c.grace { bar.crs[cr].strokes = stroke_count(tremolo_type(s, id)).to_i32() }
+        } else if s.kind(id) is .TremoloSinglechord {
+            let count = stroke_count(tremolo_type(s, id))
+            let unit = bar.faces[c.track.to_u64() / ms_score.VOICES].spatium * c.own_mag
+            let marks = TremoloStrokes {
+                count, width: s.style.sp(.TremoloWidth) * unit, thickness: s.style.sp(.TremoloLineWidth) * unit
+                , distance: s.style.sp(.TremoloDistance) * unit
+            }
+            bar.crs[cr].tremolo = bar.add_el(El {
+                kind: .TremoloSinglechord, item: id, track: c.track, staff: c.staff, seg: c.seg, cr
+                , flags: item_flags(s, id) | if c.grace { EL_GRACE } else { 0 }
+                , bbox: if count == 0 { en.glyphs.bbox(.BuzzRoll, en.scale) } else { marks.bbox() }
+                , ink: if count == 0 { .Sym(.BuzzRoll) } else { .Strokes(marks) }
+            })
+        }
+        id = s.next(id)
+    }
+}
+
+/// Size of the strokes through one stem, also where a buzz roll stands for them.
+fn Engraver.tremolo_strokes(en: Engraver, s: ms_score.Score, bar: Bar, c: Cr) -> TremoloStrokes {
+    if bar.els[c.tremolo].ink is .Strokes(marks) { return marks }
+    let unit = bar.faces[c.track.to_u64() / ms_score.VOICES].spatium * c.own_mag
+    TremoloStrokes { count: 0, width: 0.0, thickness: s.style.sp(.TremoloLineWidth) * unit, distance: 0.0 }
+}
+
+/// Puts the strokes on the stem as it stands, or by the note without one.
+fn Engraver.place_tremolo(en: Engraver, s: ms_score.Score, mut bar: Bar, cr: u32) {
+    let c = bar.crs[cr].clone()
+    if c.tremolo == NONE { return }
+    let face = bar.faces[c.track.to_u64() / ms_score.VOICES]
+    let marks = en.tremolo_strokes(s, bar, c)
+    let box = bar.els[c.tremolo].bbox
+    let note = bar.els[if c.up { c.notes + c.count - 1 } else { c.notes }]
+    let x = note.pos.x + note.bbox.x + 0.5 * note.bbox.w
+    let y = note.pos.y
+    let length = (s.style.mm(.TremoloNoteSidePadding) + box.h) * c.own_mag
+    if c.stem != NONE {
+        let half = 0.5 * en.stem_width(s, c, face)
+        x = bar.els[c.stem].pos.x + if c.up { -half } else { half }
+        y = bar.els[c.stem].pos.y
+        length = c.stem_full()
+    } else {
+        for i in c.notes..c.notes + c.count {
+            if (bar.els[i].pos.x - c.pos.x).abs() > 0.5 * bar.els[i].bbox.w { x = c.pos.x + c.stem_at.x }
+        }
+    }
+    let tab = face.group is .Tab
+    if tab { x = c.pos.x + en.center_x(bar, c) }
+    let end: StemEnd = .Bare
+    if c.hook != NONE && !(bar.els[c.hook].ink is .None) {
+        end = if s.style.bool(.UseStraightNoteFlags) { .StraightFlags } else { .Flags }
+    } else if c.hooks() > 0 && !tab {
+        end = .Beams
+    }
+    let on = TremoloStem {
+        up: c.up, y, length, end, beams: std.num.max(c.hooks(), 0).to_u32(), mag: c.own_mag
+        , beam_step: if s.style.bool(.UseWideBeams) { 1.0 } else { 0.75 }
+    }
+    let height = (face.lines - 1).to_f64() * face.spatium
+    let at = ms_geom.Point { x, y: on.place(marks, face.spatium, s.style.mm(.TremoloOutSidePadding), height) }
+    bar.els[c.tremolo].pos = at.add(user_offset(s, bar.els[c.tremolo].item))
+}
+
+// Between two chords
+
+/// Joins chords by their tremolos and turns their stems. The bar's beams are known by now.
+fn Engraver.make_tremolos(en: Engraver, s: ms_score.Score, mut bar: Bar) {
+    for i in 0..bar.crs.len() {
+        let c = bar.crs[i].clone()
+        if c.strokes == 0 || c.pair != NONE { continue }
+        let other = NONE
+        for k in i + 1..bar.crs.len() {
+            let d = bar.crs[k].clone()
+            if d.track == c.track && !d.rest && !d.grace {
+                other = k.to_u32()
+                break
+            }
+        }
+        if other == NONE {
+            bar.crs[i].strokes = 0
+            continue
+        }
+        let id = bar.beams.len().to_u32()
+        let item = chord_part(s, c.item, .TremoloTwochord)
+        let b = Beam { item, track: c.track, staff: c.staff, grace: false, first: bar.links.len().to_u32(), count: 2, strokes: c.strokes }
+        bar.links.push(Link { cr: i.to_u32() })
+        bar.links.push(Link { cr: other })
+        for k in [i.to_u32(), other] {
+            bar.crs[k].pair = id
+            bar.crs[k].strokes = c.strokes
+        }
+        bar.beams.push(b)
+        en.aim_tremolo(s, mut bar, id)
+        bar.beams[id].el = bar.add_el(El {
+            kind: .TremoloTwochord, item, track: c.track, staff: bar.beams[id].staff, flags: item_flags(s, item), ink: .Beam(id)
+        })
+    }
+}
+
+/// Decides the side of the stems (`TremoloLayout::calcIsUp`), if no beam did.
+fn Engraver.aim_tremolo(en: Engraver, s: ms_score.Score, mut bar: Bar, i: u32) {
+    let b = bar.beams[i]
+    let c1 = bar.crs[bar.links[b.first].cr].clone()
+    let c2 = bar.crs[bar.links[b.first + 1].cr].clone()
+    let staff = b.track.to_u64() / ms_score.VOICES
+    b.mag = if c1.small && c2.small { s.style.real(.SmallNoteMag) } else { 1.0 }
+    b.min_move = std.num.min(c1.staff_move, c2.staff_move)
+    b.max_move = std.num.max(c1.staff_move, c2.staff_move)
+    b.cross_move = (b.min_move + b.max_move + 1001) / 2 - 500
+    if s.item(b.item).props != 0 {
+        b.cross_move += s.get_int(b.item, .BeamCrossStaffMove)
+        if s.get_bool(b.item, .UserModified) { b.by_hand = .Some(s.get_point(b.item, .BeamPos)) }
+    }
+    let tab = bar.faces[staff].group is .Tab
+    if c1.ty == .VHalf && !tab { b.style = ms_score.TremoloStyle.from_int(s.get_int(b.item, .TremoloStyle)) ?? .Default }
+    b.width = s.style.sp(.BeamWidth) * bar.faces[staff].spatium * b.mag
+    b.step = (if s.style.bool(.UseWideBeams) { 1.0 } else { 0.75 }) * bar.faces[staff].spatium * b.mag
+    if c1.beam != NONE && c1.beam == c2.beam {
+        let outer = bar.beams[c1.beam]
+        b.within = c1.beam
+        b.staff = outer.staff
+        b.up = if outer.cross() && !b.cross() { b.max_move == outer.max_move } else { outer.up }
+        if !b.up { b.step = -b.step }
+        bar.beams[i] = b
+        return
+    }
+
+    let from = bar.tick.add(bar.segs[c1.seg].rtick)
+    let voices = s.has_voices(bar.item, staff, from, bar.segs[c2.seg].rtick.sub(bar.segs[c1.seg].rtick))
+    let dir1 = s.chord_rest(c1.item).stem_dir
+    let dir2 = s.chord_rest(c2.item).stem_dir
+    if dir1 is .Auto && dir2 is .Auto && !b.cross() && !voices {
+        let middle = s.staff_type(staff, from).middle_line()
+        let distances: Vec<i32> = []
+        for c in [c1.clone(), c2.clone()] {
+            for n in c.notes..c.notes + c.count { distances.push(bar.els[n].sub - middle) }
+        }
+        distances.sort()
+        b.up = auto_stem_direction(distances) > 0
+    } else if !(dir1 is .Auto) {
+        b.up = dir1 is .Up
+    } else if !(dir2 is .Auto) {
+        b.up = dir2 is .Up
+    } else if b.max_move > 0 {
+        b.up = false
+    } else if b.min_move < 0 {
+        b.up = true
+    } else {
+        b.up = b.track % 2 == 0
+    }
+    if !b.up { b.step = -b.step }
+    bar.beams[i] = b
+    for k in b.first..b.first + 2 {
+        let cr = bar.links[k].cr
+        en.turn_chord(s, mut bar, cr, if bar.crs[cr].staff_move != 0 { !b.up } else { b.up })
+    }
+}
+
+/// Whether a tremolo or beam waits for the distances of the staves.
+@inline
+fn Bar.crosses(bar: Bar, b: Beam) -> bool { if b.within == NONE { b.cross() } else { bar.beams[b.within].cross() } }
+
+/// Puts the strokes next to the lines of the beam around them (`BeamLayout::setTremAnchors`).
+fn BeamWork.run_inside(mut w: BeamWork, outer: Beam) {
+    let step = w.els[0].lines.to_f64() * w.b.step
+    let x1 = w.anchor_x(w.els[0], .Middle)
+    let x2 = w.anchor_x(w.els[1], .Middle)
+    w.b.from = .{ x: x1, y: outer.at(x1) + step }
+    w.b.to = .{ x: x2, y: outer.at(x2) + step }
+}
+
+/// `TremoloLayout::createBeamSegments`: strokes that leave a gap at the stems, unless their style has them touch.
+fn BeamWork.make_strokes(w: BeamWork, mut bar: Bar, mut segs: Vec<BeamSeg>) {
+    let from = w.b.from
+    let to = w.b.to
+    let sp = w.spatium
+    let touching = w.b.style is .Traditional
+    let gap: f64 = 0.0
+    if !touching {
+        // Close chords leave less of a gap.
+        let len = (to.x - from.x) / sp - 2.0
+        gap = if ms_geom.real_ge(len, 0.6) { 1.0 } else { (1.0 - (0.6 - len) * 0.5).max(0.4) }
+    }
+    let slope = if to.x == from.x { 0.0 } else { (to.y - from.y) / (to.x - from.x) }
+    let inset = ms_geom.Point { x: gap * sp, y: gap * sp * slope }
+    let step = w.b.step
+    for level in 0..w.b.strokes {
+        let by = ms_geom.Point { x: 0.0, y: step * level.to_f64() }
+        let full = level == 0 && w.b.style is .TraditionalAlternate
+        let a = if full { from } else { from.add(inset).add(by) }
+        let z = if full { to } else { to.sub(inset).add(by) }
+        segs.push(BeamSeg { from: a, to: z, level, above: false, start: w.els[0].tick, end: w.els[1].tick })
+    }
+    if w.b.within != NONE || !w.els[0].has_stem || !w.els[1].has_stem { return }
+    for e in w.els {
+        let more = if e.up != w.b.up { (w.b.strokes - 1).to_f64() * step.abs() } else { 0.0 }
+        bar.crs[e.link.cr].stem_ext = w.extension(e) + more
+    }
+}
+
+/// The box of all strokes. The original lets it grow by more than one step with each.
+fn Bar.stroke_box(bar: Bar, b: Beam) -> ms_geom.Rect {
+    if b.nsegs == 0 { return ms_geom.Rect {} }
+    let q = bar.beam_segs[b.segs]
+    let top = q.from.y.min(q.to.y) - b.width / 2.0
+    let bottom = q.from.y.max(q.to.y) + b.width / 2.0
+    if b.nsegs > 1 {
+        let by = b.step * (b.nsegs * (b.nsegs - 1) / 2).to_f64()
+        if by < 0.0 { top += by } else { bottom += by }
+    }
+    ms_geom.Rect.new(q.from.x, top, q.to.x - q.from.x, bottom - top)
+}
