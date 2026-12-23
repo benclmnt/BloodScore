@@ -1,0 +1,141 @@
+namespace ms_mscx
+
+// Ambitus::setTrack estimates an incomplete range at attachment time, not
+// after the rest of the file has loaded. Often the music hasn't arrived yet.
+priv fn estimate_range(s: ms_score.Score, seg: ms_score.ItemId, track: u64, mut a: ms_score.Ambitus) {
+    a.top_pitch = -1
+    a.bottom_pitch = 128
+    a.top_tpc = ms_score.TPC_INVALID
+    a.bottom_tpc = ms_score.TPC_INVALID
+    let cr = s.find_segment(s.segment(seg).measure, ms_score.SEG_CHORD_REST, s.segment(seg).rtick)
+    while cr.ok() && !s.ends_section(s.segment(cr).measure) {
+        for t in track..track + ms_score.VOICES {
+            let chord = s.el(cr, t)
+            if !chord.ok() || s.kind(chord) != .Chord { continue }
+            let note = s.first_child(chord)
+            for _ in 0..s.chord_rest(chord).notes {
+                if s.get_bool(note, .Play) {
+                    // epitch() + ottaveCapoFret(): include the octave/capo
+                    // shift but not an artificial harmonic's sounding interval.
+                    let n = s.note(note)
+                    let shift = s.playing_pitch(note) - n.pitch - n.harmonic.to_i32()
+                    let pitch = s.written_pitch(note) + shift
+                    let tpc = s.written_tpc(n)
+                    if pitch > a.top_pitch { a.top_pitch = pitch; a.top_tpc = tpc }
+                    if pitch < a.bottom_pitch { a.bottom_pitch = pitch; a.bottom_tpc = tpc }
+                }
+                note = s.next(note)
+            }
+        }
+        cr = s.next_segment_across(cr, ms_score.SEG_CHORD_REST)
+    }
+}
+
+// TLayout::layoutAmbitus updates the spelling, retaining any formatting
+// and identity read from the nested Accidental.
+priv fn range_sign(mut s: ms_score.Score, id: ms_score.ItemId, sign: ms_score.ItemId, tpc: i32, key: i32) -> ms_score.ItemId {
+    if !ms_score.tpc_valid(tpc) { return sign }
+    let ty = ms_score.AccidentalType.None
+    if ms_score.tpc_alter_in_key(tpc, key) != 0 {
+        ty = ms_score.AccidentalType.from_semitones(ms_score.tpc_alter(tpc))
+        if ty == .None { ty = .Natural }
+    }
+    let acc = sign
+    if !acc.ok() {
+        if ty == .None { return acc }
+        acc = s.create(.Accidental, s.track(id))
+        s.add(id, acc)
+    }
+    s.items[acc.index()].sub = ty.index().to_u16()
+    acc
+}
+
+priv fn read_ambitus(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fails { Error } {
+    let a = ms_score.Ambitus {}
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "head" => s.set(id, .HeadGroup, .Int(read_head_group(mut r, s.version)?.to_int())),
+            "headType" => s.set(id, .HeadType, .Int(read_head_type(mut r, s.version)?.to_int())),
+            // Ambitus reuses the GHOST property for the connecting line.
+            "hasLine" => s.set(id, .Ghost, .Bool(r.int()? != 0)),
+            "topPitch" => a.top_pitch = r.number()?,
+            "topTpc" => a.top_tpc = r.number()?,
+            "bottomPitch" => a.bottom_pitch = r.number()?,
+            "bottomTpc" => a.bottom_tpc = r.number()?,
+            "topAccidental" | "bottomAccidental" => {
+                let top = tag == "topAccidental"
+                let sign = if top { a.top_accidental } else { a.bottom_accidental }
+                while r.child()? {
+                    if r.name() != "Accidental" { r.skip()?; continue }
+                    if !sign.ok() { sign = s.create(.Accidental, s.track(id)); s.add(id, sign) }
+                    read_item(mut r, mut s, sign)?
+                }
+                if top { a.top_accidental = sign } else { a.bottom_accidental = sign }
+            },
+            _ => item_property(mut r, mut s, id, tag)?,
+        }
+    }
+    if !ms_score.pitch_valid(a.top_pitch) || !ms_score.pitch_valid(a.bottom_pitch) || !ms_score.tpc_valid(a.top_tpc) || !ms_score.tpc_valid(a.bottom_tpc) {
+        estimate_range(s, s.parent(id), s.track(id), mut a)
+    }
+    let key = s.key(s.staff_of(id), s.tick(id))
+    a.top_accidental = range_sign(mut s, id, a.top_accidental, a.top_tpc, key)
+    a.bottom_accidental = range_sign(mut s, id, a.bottom_accidental, a.bottom_tpc, key)
+    s.ambituses[s.at(id)] = a
+}
+
+priv fn write_ambitus(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    let a = s.ambituses[s.at(id)]
+    w.start("Ambitus")
+    for pid in [ms_score.Pid.HeadGroup, .HeadType, .MirrorHead] { write_override(mut w, s, id, pid) }
+    if !s.get_bool(id, .Ghost) { w.int("hasLine", 0) }
+    write_override(mut w, s, id, .LineWidth)
+    w.number("topPitch", a.top_pitch)
+    w.number("topTpc", a.top_tpc)
+    w.number("bottomPitch", a.bottom_pitch)
+    w.number("bottomTpc", a.bottom_tpc)
+    for (tag, sign) in [("topAccidental", a.top_accidental), ("bottomAccidental", a.bottom_accidental)] {
+        if !sign.ok() || s.accidental_type(sign) == .None { continue }
+        w.start(tag)
+        write_item(mut w, s, sign)
+        w.end()
+    }
+    write_common(mut w, s, id)
+    w.end()
+}
+
+test "Engraving_Compat206Tests.ambitus: numeric heads, mirror and nested accidental" {
+    let s = read_mscx(b"<museScore version='2.06'><Score><Part><Staff/></Part><Staff><Measure><Ambitus><head>1</head><headType>1</headType><mirror>right</mirror><topPitch>60</topPitch><topTpc>14</topTpc><bottomPitch>46</bottomPitch><bottomTpc>12</bottomTpc><bottomAccidental><Accidental><subtype>flat</subtype></Accidental></bottomAccidental></Ambitus></Measure></Staff></Score></museScore>")?
+    let bytes = write_mscx(s)
+    let xml = std.text.from_utf8(bytes)?
+    assert xml.contains("<head>cross</head>") && xml.contains("<headType>half</headType>") && xml.contains("<mirror>right</mirror>")
+    let copy = read_mscx(bytes)?
+    let id = copy.el(copy.first_segment(copy.first_measure(), ms_score.SEG_AMBITUS), 0)
+    let a = copy.ambituses[copy.at(id)]
+    assert a.bottom_pitch == 46 && a.top_tpc == 14 && !a.top_accidental.ok()
+    assert copy.accidental_type(a.bottom_accidental) == .Flat && copy.parent(a.bottom_accidental) == id
+    assert write_mscx(copy) == bytes
+    provide { std.sys.Host } {
+        if std.sys.Env.var("MSCX_ENGRAVING_TESTS") is .Some(root) {
+            let legacy = read_mscx(std.sys.Fs.read("$root/compat206_data/ambitus.mscx")?)?
+            assert write_mscx(legacy, SaveMode {}, false) == std.sys.Fs.read("$root/compat206_data/ambitus-ref.mscx")?
+        }
+    }
+}
+
+test "Ambitus setTrack estimates only from playable notes already present in the measure" {
+    let s = read_mscx(b"<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note><Note><pitch>65</pitch><tpc>13</tpc></Note><Note><pitch>72</pitch><tpc>14</tpc><play>0</play></Note></Chord></voice><voice><Ambitus/></voice></Measure><Measure><voice><Ambitus/><Rest><durationType>whole</durationType></Rest></voice></Measure></Staff></Score></museScore>")?
+    assert s.ambituses[0].bottom_pitch == 60 && s.ambituses[0].top_pitch == 65 && s.ambituses[0].top_tpc == 13
+    assert s.ambituses[1].bottom_pitch == 128 && s.ambituses[1].top_pitch == -1
+}
+
+test "Read460 Ambitus belongs to voice zero and spells both ends in the staff key" {
+    let s = read_mscx(b"<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><KeySig><concertKey>1</concertKey></KeySig><Rest><durationType>whole</durationType></Rest></voice><voice><Ambitus><hasLine>0</hasLine><lineWidth>0.25</lineWidth><topPitch>77</topPitch><topTpc>13</topTpc><bottomPitch>54</bottomPitch><bottomTpc>20</bottomTpc><topAccidental><Accidental><subtype>accidentalNatural</subtype><small>1</small></Accidental></topAccidental></Ambitus></voice></Measure></Staff></Score></museScore>")?
+    let copy = read_mscx(write_mscx(s))?
+    let seg = copy.first_segment(copy.first_measure(), ms_score.SEG_AMBITUS)
+    let id = copy.el(seg, 0)
+    assert id.ok() && !copy.el(seg, 1).ok() && !copy.get_bool(id, .Ghost) && copy.get_real(id, .LineWidth) == 0.25
+    let a = copy.ambituses[copy.at(id)]
+    assert !a.bottom_accidental.ok() && copy.accidental_type(a.top_accidental) == .Natural && copy.get_bool(a.top_accidental, .Small)
+}
