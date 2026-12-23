@@ -19,6 +19,10 @@ priv fn conductor(file: File) -> Conductor fails { Error } {
     let marks: Vec<Mark> = []
     let ppq = ms_score.DIVISION.to_i64()
     let division = if file.is_smpte() { ppq } else { file.resolution() }
+    if file.is_smpte() {
+        let bpm = (file.resolution() * 60 + ppq / 2) / ppq
+        if bpm > 0 { marks.push(Mark { tick: 0, tag: 0x51, value: bpm.to_i32() }) }
+    }
     for source in 0..file.tracks.len() {
         let track = file.tracks[source]
         let keys: Vec<KeyChange> = []
@@ -39,9 +43,9 @@ priv fn conductor(file: File) -> Conductor fails { Error } {
                     if n > 0 && keys[n - 1].tick == tick { keys[n - 1].fifths = key }
                     else { keys.push(KeyChange { tick, fifths: key, source }) }
                 }
-            } else if e.a == 0x51 && p.len() == 3 {
+            } else if e.a == 0x51 && p.len() == 3 && !file.is_smpte() {
                 let micros = (p[0].to_i32() * 256 + p[1].to_i32()) * 256 + p[2].to_i32()
-                if micros > 0 { marks.push(Mark { tick, tag: e.a, value: micros }) }
+                if micros > 0 { marks.push(Mark { tick, tag: e.a, value: (60000000 + micros / 2) / micros }) }
             }
         }
         for k in keys { result.shared.push(k) }
@@ -87,23 +91,29 @@ priv fn create_measures(mut s: ms_score.Score, end: i64, marks: [Mark]) fails { 
         previous = sig
         tick += length
     }
+    // MidiTempo::setTempoToScore: first tempo at a tick wins. Do not
+    // repeat the current rounded BPM, except for the initial marking.
+    let previous_bpm: i32 = 120
     for i in 0..marks.len() {
         if s.tracks.len() > 32000000 || s.items.len() > 8000000 { fail .TooLarge }
         let mark = marks[i]
         if mark.tick >= tick || mark.tag == 0x58 { continue }
-        if i + 1 < marks.len() && marks[i + 1].tick == mark.tick && marks[i + 1].tag == mark.tag { continue }
+        if i > 0 && marks[i - 1].tick == mark.tick && marks[i - 1].tag == mark.tag { continue }
+        if mark.tick > 0 && previous_bpm == mark.value { continue }
+        previous_bpm = mark.value
         let at = ms_score.Fraction.from_ticks(mark.tick)
         let m = s.measure_at(at)
         let pos = at.sub(s.measure(m).tick)
         let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, pos)
         let text = s.create(.TempoText, 0)
-        s.put(text, .Tempo, .Real(1000000.0 / mark.value.to_f64()))
+        s.put(text, .Tempo, .Real(mark.value.to_f64() / 60.0))
+        s.put(text, .Text, .Str("<sym>metNoteQuarterUp</sym> = ${mark.value}"))
         s.add(seg, text)
     }
 }
 
 // MTrack::createKeys selects a whole list, not a per-tick fallback.
-priv fn assign_keys(mut s: ms_score.Score, staff: u64, keys: [KeyChange]) fails { Error } {
+priv fn assign_keys(mut s: ms_score.Score, staff: u64, keys: [KeyChange], inferred: bool) fails { Error } {
     let end = s.end_tick().ticks()
     let previous: i32 = 0
     for i in 0..keys.len() {
@@ -111,8 +121,12 @@ priv fn assign_keys(mut s: ms_score.Score, staff: u64, keys: [KeyChange]) fails 
         if change.tick >= end { break }
         if i + 1 < keys.len() && keys[i + 1].tick == change.tick { continue }
         let at = ms_score.Fraction.from_ticks(change.tick)
-        let key = ms_score.transpose_key(change.fifths, s.instrument(staff, at).transpose.flipped(), .Auto)
-        if key == 0 && previous == 0 { continue }
+        // META_KEY_SIGNATURE is the written key. A detected key, in
+        // contrast, comes from the sounding pitches of the whole score.
+        let by = s.instrument(staff, at).transpose
+        let key = if inferred { ms_score.transpose_key(change.fifths, by.flipped(), .Auto) } else { change.fifths }
+        let concert = if inferred { change.fifths } else { ms_score.transpose_key(key, by, .Auto) }
+        if key == 0 && previous == 0 && concert == 0 { continue }
         previous = key
         if s.tracks.len() > 32000000 || s.items.len() > 8000000 { fail .TooLarge }
         let m = s.measure_at(at)
@@ -120,7 +134,7 @@ priv fn assign_keys(mut s: ms_score.Score, staff: u64, keys: [KeyChange]) fails 
         let seg = s.get_segment(m, ms_score.SEG_KEY_SIG, pos)
         let id = s.create(.Keysig, staff * ms_score.VOICES)
         let row = s.at(id)
-        s.key_sigs[row] = ms_score.KeySig { concert: change.fifths, key }
+        s.key_sigs[row] = ms_score.KeySig { concert, key }
         s.add(seg, id)
     }
 }
@@ -330,11 +344,13 @@ pub fn import_with_options(bytes: [u8], options: ImportOptions) -> ms_score.Scor
         i += count
     }
     create_measures(mut s, end, meta.marks)?
+    let inferred = meta.shared.is_empty()
+    if inferred { meta.shared.push(KeyChange { tick: 0, fifths: detected_key(s, plans), source: 0 }) }
     for staff in 0..sources.len() {
         if s.instrument(staff, ms_score.FRACTION_ZERO).use_drumset { continue }
         let source = sources[staff]
-        if meta.keys[source].is_empty() { assign_keys(mut s, staff, meta.shared)? }
-        else { assign_keys(mut s, staff, meta.keys[source])? }
+        if meta.keys[source].is_empty() { assign_keys(mut s, staff, meta.shared, inferred)? }
+        else { assign_keys(mut s, staff, meta.keys[source], false)? }
     }
     s.rebuild_timeline()
     for staff in 0..plans.len() {
