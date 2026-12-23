@@ -44,4 +44,20 @@ for label, key in tags:
     variant = ''.join(word.title() for word in key.split('_'))
     out.append(f'        "{label}" => .{variant},')
 out += ['        _ => .Default,', '    }', '}']
+# Read206 has a smaller, case-sensitive table for inline definitions. Other
+# names allocate a user style, even if TConv recognizes them today.
+read206 = (src / 'rw/read206/read206.cpp').read_text()
+block = read206.split('} styleTable[] = {')[1].split('};')[0]
+tags = re.findall(r'\{ "([^"]*)",\s*TextStyleType::(\w+)', block)
+assert len(tags) == 40
+out += ['', 'priv fn style_name206(name: str) -> Option<ms_score.TextStyleType> {', '    match name {']
+for label, key in tags:
+    variant = ''.join(word.title() for word in key.split('_'))
+    value = '.None' if key == 'IGNORED_TYPES' else f'.Some(.{variant})'
+    out.append(f'        "{label}" => {value},')
+out += ['        _ => .Some(.User1),', '    }', '}']
+users = re.findall(r'Sid::(user\d+Name)', read206)
+assert len(users) == 12
+out += ['', 'priv const USER_STYLE_NAMES: [ms_score.Sid; 12] = [',
+        '    ' + ', '.join('.' + names[key.lower()] for key in users) + ',', ']']
 (here / 'gen_style_migrations.blood').write_text('\n'.join(out) + '\n')
