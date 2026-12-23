@@ -46,6 +46,7 @@ blood check && blood lint        # before landing
 blood build bscore.main -o app/bscore/bscore
 tools/compare.sh drawdata reference/src/vtest/scores   # or mscx | musicxml | mid | svg | png | pdf | meta
 tools/bench.sh load reference/big/*.mscz
+tools/bench-edits.sh reference/big/Beethoven_Op.125_4.mscz   # edits (spec: tools/edits/standard.edit)
 git commit -am "layout: beams and stems for simple chords"   # commit liberally, clear messages, not too granular
 tools/land.sh                    # rebase on main, gate on check+test, fast-forward main
 ```
