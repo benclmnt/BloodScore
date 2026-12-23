@@ -10,6 +10,7 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 |---|---|---|
 | `pkg/geom` | `ms_geom` | Points, rects, transforms, Beziers, `Shape` (collision outlines), and MuseScore's tolerant float comparisons. Leaf package: everything else uses these types. |
 | `pkg/score` | `ms_score` | Score model: dom, types, pitch/duration math, style defaults, instruments. The single source of truth: no other package redefines a model type. |
+| `pkg/geom` | `ms_geom` | Shared geometry (points, rects, transforms, fuzzy real compare) used by layout and drawing (W5) |
 | `pkg/mscx` | `ms_mscx` | `.mscx`/`.mscz`/`.mss` read and write |
 | `pkg/draw` | `ms_draw` | Painter API, fonts (OTF/TTF/CFF, SMuFL metadata), DrawData JSON, SVG, PDF, PNG |
 | `pkg/layout` | `ms_layout` | Engraving: horizontal spacing, systems, pages, every element's layout, painting into `ms_draw` |
