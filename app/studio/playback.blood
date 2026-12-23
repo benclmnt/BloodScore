@@ -149,8 +149,33 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
         }
     }
     time.end = time.seconds(time.repeats.ticks().to_i64())
-    plan.cues.sort_by { a, b => a.at.cmp(b.at) }
+    // A note starts with the expression set at the same time.
+    plan.cues.sort_by { a, b => a.at.cmp(b.at).then((!(a.kind is .Expression)).cmp(!(b.kind is .Expression))) }
+    plan.level()
     (move plan, move time)
+}
+
+/// Where expression says how loud a lane is, notes are struck evenly: their velocity has the same dynamics in it.
+priv fn Plan.level(mut p: Plan) {
+    let now = Vec.filled(256, ms_synth.NATURAL_EXPRESSION)
+    for c in mut p.cues {
+        let e = now[c.lane.to_u64()]
+        match c.kind {
+            .Attack => if e > 0 { c.velocity = std.num.clamp((c.velocity.to_u64() * ms_synth.NATURAL_EXPRESSION.to_u64() + e.to_u64() / 2) / e.to_u64(), 1, 127).to_u8() }
+            .Expression => now[c.lane.to_u64()] = c.velocity
+            .Release => {}
+        }
+    }
+}
+
+test "dynamics count once on lanes with expression" {
+    let p = Plan { cues: [
+        Cue { at: 0, kind: .Expression, lane: 0, key: 0, velocity: 32 }
+        Cue { at: 0, kind: .Attack, lane: 0, key: 60, velocity: 32 }
+        Cue { at: 0, kind: .Attack, lane: 1, key: 60, velocity: 96 }
+    ] }
+    p.level()
+    assert p.cues[1].velocity == 64 && p.cues[2].velocity == 96
 }
 
 /// Gain of each side of a strip through the master strip; the metronome strip sounds when `clicks`.
@@ -200,8 +225,8 @@ pub enum Sound {
 priv const POLYPHONY: u64 = 512
 /// The channel of single strikes; a plan has 255 lanes at most.
 priv const STRIKE_LANE: u8 = 255
-/// The MIDI volume every channel gets (`DEFAULT_MIDI_VOLUME`); its square is the gain.
-priv const CHANNEL_VOLUME: f32 = 100.0 / 127.0
+/// The MIDI volume every channel gets (`DEFAULT_MIDI_VOLUME`).
+priv const CHANNEL_VOLUME: u8 = 100
 /// Frames a second (`studio_sound_open`).
 pub const SOUND_RATE: f64 = 48000.0
 /// Frames mixed at a time.
@@ -217,7 +242,7 @@ struct Band {
     /// Patches installed so far, by bank and program.
     installed: Map<u32, u64> = Map.new()
     levels: Vec<(f32, f32)> = []
-    expression: Vec<u8> = Vec.filled(256, 127)
+    expression: Vec<u8> = Vec.filled(256, ms_synth.NATURAL_EXPRESSION)
     next: u64 = 0
     /// Frames from the start of the score.
     frame: u64 = 0
@@ -247,8 +272,8 @@ priv fn Band.apply_level(mut b: Band, lane: u64) {
 }
 
 priv fn Band.express(mut b: Band, lane: u8, gain: (f32, f32), expression: u8) {
-    let e = expression.to_f32() / 127.0 * CHANNEL_VOLUME
-    b.player.set_level(lane, gain.0 * e * e, gain.1 * e * e)
+    let g = ms_synth.attenuation_gain(CHANNEL_VOLUME) * ms_synth.attenuation_gain(expression)
+    b.player.set_level(lane, gain.0 * g, gain.1 * g)
 }
 
 fn Band.set_levels(mut b: Band, move levels: Vec<(f32, f32)>) {
@@ -262,7 +287,7 @@ fn Band.seek(mut b: Band, from: f64) {
     b.held.clear()
     b.frame = micros(from) * b.rate / 1000000
     b.next = 0
-    for e in mut b.expression { e = 127 }
+    for e in mut b.expression { e = ms_synth.NATURAL_EXPRESSION }
     while b.next < b.plan.cues.len() && b.plan.cues[b.next].at < micros(from) {
         let c = b.plan.cues[b.next]
         if c.kind is .Expression { b.expression[c.lane.to_u64()] = c.velocity }
@@ -327,7 +352,7 @@ priv fn Band.let_go(mut b: Band) {
 /// Strikes on `patch`, letting go of what was struck before.
 fn Band.strike(mut b: Band, patch: u64, strike: ms_midi.Strike, level: (f32, f32), ms: u64) {
     b.let_go()
-    b.express(STRIKE_LANE, level, strike.expression)
+    b.express(STRIKE_LANE, level, ms_synth.NATURAL_EXPRESSION)
     for t in strike.tones {
         b.player.attack(patch, STRIKE_LANE, t.key, t.velocity)
         b.held.push(t.key)
@@ -447,7 +472,7 @@ test "seeking restores the expression set earlier and skips past notes" {
     b.seek(1.2)
     assert b.next == 2 && b.expression[0] == 64 && b.frame == 1200
     b.seek(0.0)
-    assert b.next == 0 && b.expression[0] == 127
+    assert b.next == 0 && b.expression[0] == ms_synth.NATURAL_EXPRESSION
 }
 
 test "mixing strikes cues on their frame, whatever the chunk size" {
@@ -514,6 +539,36 @@ test "strips turn into gains through the master" {
     assert levels_of(strips, true)[2].0 > 0.09
 }
 
+/// Playing is as loud as the exported file: `MS_BASIC_SF3=... STUDIO_PLAY=score.mscz blood test studio --show-output`.
+test "a score sounds as loud as its export" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("MS_BASIC_SF3") is .Some(bank_path) {
+            if std.sys.Env.var("STUDIO_PLAY") is .Some(path) {
+                let score = ms_mscx.load(path, std.sys.Fs.read(path)?, false)?
+                let bank = ms_synth.load(std.sys.Fs.read(bank_path)?)?
+                let (file, _) = bank.play_score(score, ms_synth.AudioOptions { rate: 48000 })?
+                let (plan, _) = plan_of(score, true)?
+                let b = Band.new(48000)
+                b.load(bank, move plan)
+                b.rolling = true
+                b.levels = [if i < score.parts.len() { (1.0f32, 1.0f32) } else { (0.0f32, 0.0f32) } for i in 0..score.parts.len() + 1]
+                b.seek(0.0)
+                let (ours, theirs): (f64, f64) = (0.0, 0.0)
+                let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
+                for _ in 0..48000 * 60 / CHUNK {
+                    b.mix(mut chunk)
+                    for x in chunk { ours += x.to_f64() * x.to_f64() }
+                    for x in mut chunk { x = 0.0 }
+                    file.mix(mut chunk)
+                    for x in chunk { theirs += x.to_f64() * x.to_f64() }
+                }
+                std.sys.Stdio.eprintln("loudness against the export: ${(ours / theirs).sqrt()}")
+                assert (ours / theirs).sqrt() > 0.8 && (ours / theirs).sqrt() < 1.25
+            }
+        }
+    }
+}
+
 /// Plays a score offline: `MS_BASIC_SF3=... STUDIO_PLAY=score.mscz blood test studio --show-output`.
 test "a score mixes faster than it plays" {
     provide { std.sys.Host } {
@@ -533,7 +588,7 @@ test "a score mixes faster than it plays" {
                 let t4 = std.perf.now_ns()
                 let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
                 let (peak, voices, frames): (f32, u64, u64) = (0.0, 0, 0)
-                while !b.over() && frames < 48000 * 3600 {
+                while !b.over() && frames < 48000 * 4 * 3600 {
                     b.mix(mut chunk)
                     frames += CHUNK
                     voices = std.num.max(voices, b.player.active())
