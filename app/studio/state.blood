@@ -1,0 +1,324 @@
+/// The app's state and how messages change it. Anything that needs the outside world is queued in
+/// `App.jobs` and carried out by the main loop.
+namespace studio
+
+@derive(Copy, Eq)
+pub enum Page {
+    Home
+    Score
+    Publish
+}
+
+/// Why a path was asked for (`save_panel` tag).
+@derive(Copy, Eq)
+pub enum SaveFor {
+    SaveAs
+    Copy
+    Export
+}
+
+pub enum Job {
+    /// Read and lay out a score.
+    Load { path: str }
+    /// Ask for scores to open.
+    AskOpen
+    AskSave { path: str, purpose: SaveFor }
+    Write { doc: u64, path: str, purpose: SaveFor }
+    AskClose { title: str }
+    Error { title: str, text: str }
+    Url { url: str }
+}
+
+/// One open score.
+pub struct Doc {
+    /// Stable across tab moves.
+    pub id: u64
+    pub path: str
+    pub title: str
+    pub view: Viewport = Viewport {}
+    pub mode: ViewMode = .Page
+    pub dirty: bool = false
+}
+
+@derive(Copy)
+pub struct Panels {
+    pub palettes: bool = true
+    pub instruments: bool = false
+    pub inspector: bool = true
+    pub mixer: bool = false
+    pub transport: bool = true
+    pub note_input: bool = true
+    pub status: bool = true
+}
+
+pub struct App {
+    pub page: Page = .Home
+    pub docs: Vec<Doc> = []
+    /// Index of the shown score in `docs`.
+    pub active: u64 = 0
+    pub panels: Panels = Panels {}
+    pub dark: bool = true
+    pub win: ui.WindowInfo = ui.WindowInfo {}
+    pub focus_text: bool = false
+    pub text_editing: bool = false
+    pub note_input: bool = false
+    pub recent: Vec<str> = []
+    pub bindings: Vec<Binding> = []
+    pub jobs: Vec<Job> = []
+    /// The score to close once the "save changes?" alert answers.
+    pub closing: Option<u64> = .None
+    pub host_fd: i32 = -1
+    pub quit: bool = false
+    /// Position and pointer of a canvas drag.
+    pub drag: Option<ms_geom.Point> = .None
+    priv next_id: u64 = 1
+}
+
+pub enum Msg {
+    Do { action: u16 }
+    /// The native side has messages.
+    HostWake
+    Page { page: Page }
+    Tab { ix: u64 }
+    CloseTab { ix: u64 }
+    Open { path: str }
+    Resized { info: ui.WindowInfo }
+    Wheel { dx: f32, dy: f32, precise: bool, mods: ui.Mods, x: f32, y: f32 }
+    DragFrom { x: f32, y: f32 }
+    DragTo { x: f32, y: f32 }
+    DragEnd
+}
+
+pub const BAR_H: f32 = 44.0
+pub const TOOLS_H: f32 = 40.0
+pub const TABS_H: f32 = 32.0
+pub const STATUS_H: f32 = 36.0
+pub const PANEL_W: f32 = 300.0
+
+/// Where the score view sits in the window; `view.blood` lays the same frame out.
+pub fn App.score_rect(s: App) -> ui.Rect {
+    let left = if s.panels.palettes || s.panels.instruments { PANEL_W } else { 0.0 }
+    let right = if s.panels.inspector { PANEL_W } else { 0.0 }
+    let top = BAR_H + TABS_H + (if s.panels.note_input { TOOLS_H } else { 0.0 })
+    let bottom = if s.panels.status { STATUS_H } else { 0.0 }
+    ui.Rect { x: left, y: top, w: ui.nonneg_f32(s.win.w - left - right), h: ui.nonneg_f32(s.win.h - top - bottom) }
+}
+
+pub fn App.focus(s: App) -> Focus {
+    Focus {
+        opened: s.docs.len() > 0
+        notation: s.page is .Score && s.docs.len() > 0
+        text_editing: s.text_editing
+        note_input: s.note_input
+    }
+}
+
+/// Fits every score's view to the window.
+priv fn App.refit(mut s: App) {
+    let r = s.score_rect()
+    for d in mut s.docs { d.view.resize(r.w.to_f64(), r.h.to_f64(), 100) }
+}
+
+/// Adds a loaded score in a new tab and shows it.
+pub fn App.add_doc(mut s: App, path: str, title: str, canvas: Canvas) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    s.docs.push(Doc { id, path: path.clone(), title: title.clone(), view: Viewport { canvas } })
+    s.active = s.docs.len() - 1
+    s.page = .Score
+    s.remember(path)
+    s.refit()
+    id
+}
+
+/// Moves `path` to the head of the recent scores.
+priv fn App.remember(mut s: App, path: str) {
+    s.recent.retain { p => p != path }
+    let _ = try s.recent.insert(0, path.clone())
+    s.recent.truncate(20)
+}
+
+pub fn App.find_doc(s: App, id: u64) -> Option<u64> {
+    for i in 0..s.docs.len() {
+        if s.docs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Drops tab `ix`, showing its neighbour, or the home page after the last one.
+pub fn App.drop_doc(mut s: App, ix: u64) {
+    if ix >= s.docs.len() { return }
+    let _ = try s.docs.remove(ix)
+    if s.active > ix || s.active == s.docs.len() && s.active > 0 { s.active -= 1 }
+    if s.docs.is_empty() { s.page = .Home }
+}
+
+priv fn App.close_doc(mut s: App, ix: u64) {
+    if ix >= s.docs.len() { return }
+    if s.docs[ix].dirty {
+        s.closing = .Some(s.docs[ix].id)
+        s.jobs.push(.AskClose { title: s.docs[ix].title.clone() })
+    } else {
+        s.drop_doc(ix)
+    }
+}
+
+priv fn App.open(mut s: App, path: str) {
+    for i in 0..s.docs.len() {
+        if s.docs[i].path == path {
+            s.active = i
+            s.page = .Score
+            return
+        }
+    }
+    s.jobs.push(.Load { path: path.clone() })
+}
+
+/// Whether `action` can run now.
+pub fn App.enabled(s: App, action: u16) -> bool {
+    if action == studio.tables.NO_ACTION { return false }
+    let a = studio.tables.ACTIONS[action.to_u64()].code
+    match a {
+        "file-save" | "file-save-as" | "file-save-a-copy" | "file-close" | "file-export" | "print" => s.docs.len() > 0
+        _ => !studio.tables.ACTIONS[action.to_u64()].opened || s.docs.len() > 0
+    }
+}
+
+/// Whether a checkable `action` shows as on.
+pub fn App.checked(s: App, action: u16) -> bool {
+    if action == studio.tables.NO_ACTION { return false }
+    match studio.tables.ACTIONS[action.to_u64()].code {
+        "toggle-palettes" => s.panels.palettes
+        "toggle-instruments" => s.panels.instruments
+        "inspector" => s.panels.inspector
+        "toggle-mixer" => s.panels.mixer
+        "toggle-transport" => s.panels.transport
+        "toggle-noteinput" => s.panels.note_input
+        "toggle-statusbar" => s.panels.status
+        "note-input" | "note-input-by-note-name" => s.note_input
+        _ => false
+    }
+}
+
+/// Runs a view action on the shown score; false when `code` is not one.
+priv fn App.view_action(mut s: App, code: str) -> bool {
+    if s.active >= s.docs.len() { return false }
+    let cx = s.docs[s.active].view.w / 2.0
+    let cy = s.docs[s.active].view.h / 2.0
+    let line = !(s.docs[s.active].mode is .Page)
+    match code {
+        "zoomin" => s.docs[s.active].view.zoom_step(true, cx, cy)
+        "zoomout" => s.docs[s.active].view.zoom_step(false, cx, cy)
+        "zoom100" => s.docs[s.active].view.set_percent(100, cx, cy)
+        "zoom-page-width" => s.docs[s.active].view.zoom_fit(.PageWidth)
+        "zoom-whole-page" => s.docs[s.active].view.zoom_fit(.WholePage)
+        "zoom-two-pages" => s.docs[s.active].view.zoom_fit(.TwoPages)
+        "scr-next" => s.docs[s.active].view.screen(true, line)
+        "scr-prev" => s.docs[s.active].view.screen(false, line)
+        "page-next" => if line { s.docs[s.active].view.screen(true, true) } else { s.docs[s.active].view.page(true) }
+        "page-prev" => if line { s.docs[s.active].view.screen(false, true) } else { s.docs[s.active].view.page(false) }
+        "page-top" => s.docs[s.active].view.score_start()
+        "page-end" => {
+            let c = s.docs[s.active].view.canvas
+            if c.pages > 0 {
+                let last = c.page_rect(c.pages - 1)
+                s.docs[s.active].view.score_end(last, 0.0)
+            }
+        }
+        _ => return false
+    }
+    true
+}
+
+pub fn App.act(mut s: App, action: u16) {
+    if !s.enabled(action) { return }
+    let code = studio.tables.ACTIONS[action.to_u64()].code.clone()
+    match code {
+        "file-open" => s.jobs.push(.AskOpen)
+        "file-close" => {
+            let ix = s.active
+            s.close_doc(ix)
+        }
+        "file-save" => s.jobs.push(.Write { doc: s.docs[s.active].id, path: s.docs[s.active].path.clone(), purpose: .SaveAs })
+        "file-save-as" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .SaveAs })
+        "file-save-a-copy" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .Copy })
+        "file-export" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .Export })
+        "clear-recent" => s.recent.clear()
+        "quit" => s.quit = true
+        "toggle-palettes" => s.panels.palettes = !s.panels.palettes
+        "toggle-instruments" => s.panels.instruments = !s.panels.instruments
+        "inspector" => s.panels.inspector = !s.panels.inspector
+        "toggle-mixer" => s.panels.mixer = !s.panels.mixer
+        "toggle-transport" => s.panels.transport = !s.panels.transport
+        "toggle-noteinput" => s.panels.note_input = !s.panels.note_input
+        "toggle-statusbar" => s.panels.status = !s.panels.status
+        "dock-restore-default-layout" => s.panels = Panels {}
+        "online-handbook" => s.jobs.push(.Url { url: "https://musescore.org/redirect/help?tag=handbook" })
+        _ => {
+            let _ = s.view_action(code)
+        }
+    }
+    s.refit()
+}
+
+pub fn App.host(mut s: App, move msg: HostMsg) {
+    match move msg {
+        .Action { action } => s.act(action)
+        .Open { path } => s.open(path)
+        .Save { tag, path } => {
+            if s.active < s.docs.len() {
+                let purpose: SaveFor = if tag == 1 { .Copy } else if tag == 2 { .Export } else { .SaveAs }
+                s.jobs.push(.Write { doc: s.docs[s.active].id, path, purpose })
+            }
+        }
+        .Alert { button, .. } => {
+            // Save, Cancel, Don't Save
+            if s.closing is .Some(id) && s.find_doc(id) is .Some(ix) {
+                if button == 0 {
+                    s.jobs.push(.Write { doc: id, path: s.docs[ix].path.clone(), purpose: .SaveAs })
+                } else if button == 2 {
+                    s.closing = .None
+                    s.drop_doc(ix)
+                } else {
+                    s.closing = .None
+                }
+            }
+        }
+        .Zoom { factor, x, y } => {
+            let r = s.score_rect()
+            if s.page is .Score && s.active < s.docs.len() && r.contains(x, y) {
+                s.docs[s.active].view.zoom_by(factor.to_f64(), (x - r.x).to_f64(), (y - r.y).to_f64())
+            }
+        }
+        .Unknown => {}
+    }
+}
+
+pub fn App.on(mut s: App, move msg: Msg) {
+    match move msg {
+        .Do { action } => s.act(action)
+        .HostWake => {}
+        .Page { page } => if !(page is .Score) || s.docs.len() > 0 { s.page = page }
+        .Tab { ix } => if ix < s.docs.len() { s.active = ix }
+        .CloseTab { ix } => s.close_doc(ix)
+        .Open { path } => s.open(path)
+        .Resized { info } => {
+            s.win = info
+            s.refit()
+        }
+        .Wheel { dx, dy, precise, mods, x, y } => {
+            if s.active < s.docs.len() {
+                s.docs[s.active].view.wheel(dx.to_f64(), dy.to_f64(), precise, mods, x.to_f64(), y.to_f64())
+            }
+        }
+        .DragFrom { x, y } => s.drag = .Some(ms_geom.Point { x: x.to_f64(), y: y.to_f64() })
+        .DragTo { x, y } => {
+            if s.drag is .Some(from) && s.active < s.docs.len() {
+                let scale = s.docs[s.active].view.scale
+                s.docs[s.active].view.pan((x.to_f64() - from.x) / scale, (y.to_f64() - from.y) / scale)
+                s.drag = .Some(ms_geom.Point { x: x.to_f64(), y: y.to_f64() })
+            }
+        }
+        .DragEnd => s.drag = .None
+    }
+}

@@ -217,3 +217,11 @@ void studio_alert(const uint8_t *title, uint64_t title_len, const uint8_t *text,
 }
 
 void studio_open_url(const uint8_t *url, uint64_t len) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:str(url, len)]]; }
+
+// Writes the folder holding the app's resources (the bundle's, or the binary's own); returns its length.
+uint64_t studio_resources(uint8_t *out, uint64_t cap) {
+    NSData *d = [NSBundle.mainBundle.resourcePath dataUsingEncoding:NSUTF8StringEncoding];
+    if (d.length > cap) return 0;
+    memcpy(out, d.bytes, d.length);
+    return d.length;
+}
