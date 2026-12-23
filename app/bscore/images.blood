@@ -9,7 +9,7 @@ pub struct ImageOptions {
 }
 
 /// A score laid out for export, and the fonts its pages need.
-priv struct Press {
+struct Press {
     layout: ms_layout.Layout
     painter: ms_layout.PagePainter
     size: ms_geom.Size
@@ -28,7 +28,7 @@ priv fn font_dir() -> str needs { std.sys.Host } fails { Failure } {
     fail Failure.Internal
 }
 
-priv fn Press.new(s: ms_score.Score) -> Press needs { std.sys.Host } fails { Failure } {
+fn Press.new(s: ms_score.Score) -> Press needs { std.sys.Host } fails { Failure } {
     Press { layout: ms_layout.lay_out(s), painter: ms_layout.PagePainter.new(s), size: ms_layout.page_size(s.style),
         fonts: font_dir()?, book: ms_draw.FontBook.new() }
 }
@@ -45,7 +45,7 @@ priv fn Press.draw(mut x: Press, s: ms_score.Score, i: u64, name: str, sheet: bo
 
 /// What a score is called: its file's name, without the extension if that is `mscz`
 /// (NotationProject::displayName).
-fn score_name(path: str) -> str {
+pub fn score_name(path: str) -> str {
     let name = std.path.file_name(path) ?? ""
     if name.ends_with(".mscz") { name[..name.len() - 5].clone() } else { name.clone() }
 }
@@ -54,47 +54,107 @@ test "only project files lose their extension" {
     assert score_name("a/Song.mscz") == "Song" && score_name("Song.mscx") == "Song.mscx" && score_name("a.b.mid") == "a.b.mid"
 }
 
-fn encode_pdf(name: str, s: ms_score.Score) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
-    let x = Press.new(s)?
-    let title = meta_tag(s, "workTitle")
-    let pdf = ms_draw.Pdf.new(if title.is_empty() { name } else { title })
-    for i in 0..x.layout.pages.len() {
-        let p = x.draw(s, i, "pdfwriter", true)?
-        pdf.add_page(p, x.size.w, x.size.h) catch { _ => fail Failure.Internal }
-    }
-    ms_draw.Pdf.finish(move pdf, x.book) catch { _ => fail Failure.Internal }
+/// A PDF in the making. The scores in it share their fonts.
+struct Folio {
+    pdf: ms_draw.Pdf
+    book: ms_draw.FontBook
 }
 
-priv fn Press.page(mut x: Press, name: str, s: ms_score.Score, i: u64, format: Format, o: ImageOptions) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
-    if format is .Svg {
-        let p = x.draw(s, i, "svgwriter", true)?
-        let opt = ms_draw.SvgOptions { width: x.size.w, height: x.size.h, title: name.clone(), page: i, pages: x.layout.pages.len() }
-        return p.svg(opt, mut x.book) catch { _ => fail Failure.Internal }
+fn Folio.new(title: str) -> Folio { Folio { pdf: ms_draw.Pdf.new(title), book: ms_draw.FontBook.new() } }
+
+/// Adds a score's pages.
+fn Folio.add(mut f: Folio, s: ms_score.Score) needs { std.sys.Host } fails { Failure } {
+    let x = Press.new(s)?
+    x.book = std.mem.replace(mut f.book, ms_draw.FontBook.new())
+    for i in 0..x.layout.pages.len() {
+        let p = x.draw(s, i, "pdfwriter", true)?
+        f.pdf.add_page(p, x.size.w, x.size.h) catch { _ => fail Failure.Internal }
     }
-    let p = x.draw(s, i, "pngwriter", false)?
-    p.png(ms_draw.PngOptions { width: x.size.w, height: x.size.h, dpi: o.dpi }, mut x.book) catch { _ => fail Failure.Internal }
+    f.book = std.mem.replace(mut x.book, ms_draw.FontBook.new())
+}
+
+fn Folio.finish(move f: Folio) -> Vec<u8> fails { Failure } {
+    let Folio { pdf, book } = move f
+    ms_draw.Pdf.finish(move pdf, book) catch { _ => fail Failure.Internal }
+}
+
+fn encode_pdf(title: str, s: ms_score.Score) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
+    let f = Folio.new(title)
+    f.add(s)?
+    Folio.finish(move f)?
+}
+
+/// The title of a score in a file called `name` (Notation::projectWorkTitle).
+fn work_title(name: str, s: ms_score.Score) -> str { or_else(meta_tag(s, "workTitle"), name) }
+
+/// Memory that pages being painted at once may take together.
+priv const RASTER_BUDGET: f64 = 3.0e9
+
+/// How many PNG pages to paint at once: a page needs about four bytes for each of its pixels.
+priv fn Press.pages_at_once(x: Press, dpi: f64) -> u64 needs { std.tasks.Tasks } {
+    let inch = dpi / ms_score.DPI
+    let page = std.num.max(1.0, x.size.w * inch * x.size.h * inch * 4.0)
+    std.num.clamp((RASTER_BUDGET / page).to_u64(), 1, std.tasks.Tasks.width())
+}
+
+/// The next pages from `from` as files of a format that holds one page each: as many as are made at once.
+fn Press.next_pages(mut x: Press, name: str, s: ms_score.Score, from: u64, format: Format, o: ImageOptions) -> Vec<Vec<u8>> needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
+    let step = if format is .Svg { std.tasks.Tasks.width() } else { x.pages_at_once(o.dpi) }
+    x.pages(name, s, from, std.num.min(from + step, x.layout.pages.len()), format, o)?
+}
+
+/// The pages `from..to` as files.
+priv fn Press.pages(mut x: Press, name: str, s: ms_score.Score, from: u64, to: u64, format: Format, o: ImageOptions) -> Vec<Vec<u8>> needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
+    let svg = format is .Svg
+    let drawn: Vec<(u64, ms_draw.Painter)> = []
+    for i in from..to { drawn.push((i, x.draw(s, i, if svg { "svgwriter" } else { "pngwriter" }, svg)?)) }
+    let size = x.size
+    let pages = x.layout.pages.len()
+    let made = std.tasks.par_map_dynamic(drawn, 1) { page =>
+        // Each has outlines of its own to fill in.
+        let book = x.book.clone()
+        if svg {
+            let opt = ms_draw.SvgOptions { width: size.w, height: size.h, title: name.clone(), page: page.0, pages }
+            (try page.1.svg(opt, mut book)).ok()
+        } else {
+            (try page.1.png(ms_draw.PngOptions { width: size.w, height: size.h, dpi: o.dpi }, mut book)).ok()
+        }
+    }
+    let out: Vec<Vec<u8>> = []
+    for data in move made { out.push(data ?? fail Failure.Internal) }
+    out
 }
 
 /// Writes a score to `path`, or to a file per page (`name-1.png`, ...) where the format holds only one. `name` is
 /// what the score is called.
-pub fn write_score(name: str, path: str, s: ms_score.Score, format: Format, o: ImageOptions) needs { std.sys.Host } fails { Failure } {
-    if format is .Pdf { return write_file(path, encode_pdf(name, s)?)? }
-    if !(format is .Svg | .Png) { return write_file(path, encode_score(path, s, format)?)? }
-    let x = Press.new(s)?
-    for i in 0..x.layout.pages.len() {
-        let data = x.page(name, s, i, format, o)?
-        write_file(page_path(path, i), data)?
+pub fn write_score(name: str, path: str, s: ms_score.Score, format: Format, o: ImageOptions) needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
+    if format.by_page() {
+        let x = Press.new(s)?
+        let i: u64 = 0
+        while i < x.layout.pages.len() {
+            for data in x.next_pages(name, s, i, format, o)? {
+                write_file(page_path(path, i), data)?
+                i += 1
+            }
+        }
+        return
     }
+    write_file(path, encode_score(path, name, s, format, o.dpi)?)?
 }
 
 /// Writes one page, counting from 0, to `path`.
-fn write_page(name: str, path: str, s: ms_score.Score, format: Format, i: u64, o: ImageOptions) needs { std.sys.Host } fails { Failure } {
-    if !(format is .Svg | .Png) { fail Failure.NotSupported }
+fn write_page(name: str, path: str, s: ms_score.Score, format: Format, i: u64, o: ImageOptions) needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
+    if !format.by_page() { fail Failure.NotSupported }
     let x = Press.new(s)?
     if i >= x.layout.pages.len() { fail Failure.OutFileWrite }
-    write_file(path, x.page(name, s, i, format, o)?)?
+    write_file(path, x.pages(name, s, i, i + 1, format, o)?[0])?
 }
 
-priv fn write_file(path: str, data: Vec<u8>) needs { std.sys.Host } fails { Failure } {
-    std.sys.Fs.write(path, data) catch { std.sys.IoError { .. } => fail Failure.OutFileOpen }
+/// Writes to a file, or to standard output without a path.
+fn write_file(path: str, data: [u8]) needs { std.sys.Host } fails { Failure } {
+    if path.is_empty() {
+        std.sys.Stdio.write_out(data) catch { std.sys.IoError { .. } => fail Failure.OutFileWrite }
+        return
+    }
+    std.sys.Fs.write(path, data.to_vec()) catch { std.sys.IoError { .. } => fail Failure.OutFileOpen }
 }

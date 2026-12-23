@@ -1,0 +1,192 @@
+namespace bscore
+
+// Part scores, and the JSON other programs read exports from (converter/internal/compat/backendapi.cpp).
+
+/// A document with the parts stored in its file, and with `all` also one for every instrument that has none.
+priv fn open_parts(path: str, params: OpenParams, all: bool) -> ms_score.Doc needs { std.sys.Host } fails { Failure } {
+    let p = open_project(path, params)?
+    let d = ms_score.Doc.new(move p.score)
+    if std.text.ascii_lower_str(std.path.extension(path) ?? "") == "mscz" {
+        let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail Failure.InFileLoad }
+        ms_mscx.load_excerpts(path, data, params.force, mut d) catch { _ => fail Failure.InFileLoad }
+    }
+    if all {
+        d.add_missing_excerpts()
+        sort_parts(mut d)
+    }
+    d
+}
+
+/// Where a part's instrument is in the master, or their number if it was made for none.
+priv fn place_of(ids: [u64], part: u64) -> u64 { for i in 0..ids.len() { if ids[i] == part { break i } } else { ids.len() } }
+
+/// Orders the parts as the master's instruments; those put together by the user follow by name
+/// (MasterNotation::sortExcerpts).
+priv fn sort_parts(mut d: ms_score.Doc) {
+    let ids = [p.id for p in d.scores[0].parts]
+    d.excerpts.sort_by() { a, b =>
+        let x = place_of(ids, a.initial_part)
+        let y = place_of(ids, b.initial_part)
+        if x == ids.len() && y == ids.len() { a.name.cmp(b.name) } else { x.cmp(y) }
+    }
+}
+
+/// Exports the parts stored in a file, each to `output` with its name in the place of the `*`.
+pub fn convert_parts(input: str, output: str, params: OpenParams, images: ImageOptions) needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
+    let format = Format.of_path(output)?
+    if !(format is .Pdf | .Png) { fail Failure.NotSupported }
+    let d = open_parts(input, params, false)?
+    let title = work_title(score_name(input), d.scores[0])
+    for e in d.excerpts {
+        let path = part_path(output, e.name)
+        if format is .Pdf { write_file(path, encode_pdf("$title - ${e.name}", d.scores[e.score])?)? }
+        else { write_score(score_name(input), path, d.scores[e.score], format, images)? }
+    }
+}
+
+priv fn base64(data: [u8]) -> str { std.enc.base64_str(data, .Standard) }
+
+/// `--score-parts`: every part as a project file.
+fn parts_json(input: str, params: OpenParams) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
+    let d = open_parts(input, params, true)?
+    let w = qt_json.Writer.compact()
+    w.open('{')
+    w.key("parts")
+    w.open('[')
+    for e in d.excerpts { w.string(e.name) }
+    w.close(']')
+    w.key("partsBin")
+    w.open('[')
+    for e in d.excerpts {
+        if ms_mscx.eid_of(d.scores[e.score], ms_score.NO_ITEM) == ms_score.NO_EID { ms_mscx.set_eid(mut d.scores[e.score], ms_score.NO_ITEM, new_eid()?) }
+        let file = ms_mscx.write_mscz("${escape_file_name(e.name)}.mscz", d.scores[e.score]) catch { _ => fail Failure.Internal }
+        w.string(base64(file))
+    }
+    w.close(']')
+    w.key("partsMeta")
+    w.open('[')
+    for e in d.excerpts {
+        let s = d.scores[e.score]
+        let tags = [(k.clone(), v.clone()) for (k, v) in s.meta if k != "open" && k != "id"]
+        tags.push(("id", ms_mscx.eid_text(ms_mscx.eid_of(s, ms_score.NO_ITEM))))
+        tags.push(("open", ""))
+        tags.sort_by() { a, b => a.0.cmp(b.0) }
+        w.open('{')
+        for (k, v) in tags {
+            // No part is open in a window.
+            if k == "open" { w.field_bool(k, false) } else { w.field(k, v) }
+        }
+        w.close('}')
+    }
+    w.close(']')
+    w.close('}')
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+priv fn new_eid() -> ms_score.Eid needs { std.sys.Host } fails { Failure } {
+    let b = std.sys.Random.bytes(16) catch { _ => fail Failure.Internal }
+    ms_score.Eid { first: std.bytes.load_u64_le(b, 0), second: std.bytes.load_u64_le(b, 8) }
+}
+
+/// `--score-parts-pdf`: the score, every part, and all of them together as PDF.
+fn parts_pdf_json(input: str, params: OpenParams) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
+    let d = open_parts(input, params, true)?
+    let title = work_title(score_name(input), d.scores[0])
+    let w = qt_json.Writer.compact()
+    w.open('{')
+    w.key("parts")
+    w.open('[')
+    for e in d.excerpts { w.string(e.name) }
+    w.close(']')
+    w.key("partsBin")
+    w.open('[')
+    let all = Folio.new(title)
+    all.add(d.scores[0])?
+    for e in d.excerpts {
+        w.string(base64(encode_pdf("$title - ${e.name}", d.scores[e.score])?))
+        all.add(d.scores[e.score])?
+    }
+    w.close(']')
+    let base = std.path.file_name(input) ?? ""
+    let stem = base[..base.rfind(".") ?? base.len()].clone()
+    w.field("score", "${std.path.parent(input) ?? "."}/$stem.pdf")
+    w.field("scoreBin", base64(encode_pdf(title, d.scores[0])?))
+    w.field("scoreFullBin", base64(Folio.finish(move all)?))
+    w.field("scoreFullPostfix", "-Score_and_parts.pdf")
+    w.close('}')
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+/// `BackendJsonWriter`: an object laid out by hand, a member to a line.
+priv struct Members { out: std.bytes.Bytes }
+
+priv fn Members.new() -> Members {
+    let m = Members { out: std.bytes.Bytes.new() }
+    m.out.push_str("{\n")
+    m
+}
+
+/// Adds `"key": "base64"`.
+priv fn Members.data(mut m: Members, key: str, data: [u8], last: bool) { m.raw(key, "\"${base64(data)}\"", last) }
+
+priv fn Members.raw(mut m: Members, key: str, text: [u8], last: bool) {
+    m.out.push_str("\"$key\": ")
+    m.out.push_bytes(text)
+    if !last { m.out.push_str(",\n") }
+}
+
+priv fn Members.finish(move m: Members) -> Vec<u8> {
+    m.out.push_str("\n}\n")
+    std.bytes.Bytes.into_vec(move m.out)
+}
+
+priv fn metadata(p: Project) -> Vec<u8> { score_meta(p, ms_layout.lay_out(p.score).pages.len()) }
+
+/// `--score-meta`.
+fn meta_json(input: str, params: OpenParams) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
+    let m = Members.new()
+    m.raw("metadata", metadata(open_project(input, params)?), true)
+    Members.finish(move m)
+}
+
+/// `--score-transpose`: the transposed score as a project file and as PDF.
+fn transpose_json(input: str, options: str, params: OpenParams) -> Vec<u8> needs { std.sys.Host } fails { Failure } {
+    let p = open_project(input, params)?
+    transpose(mut p.score, parse_transpose_options(options)?)?
+    let name = score_name(input)
+    let m = Members.new()
+    let serial = std.bytes.load_u32_le(std.sys.Random.bytes(4) catch { _ => fail Failure.Internal }, 0) % 1000000
+    m.data("mscz", encode_score("${name}_transposed.$serial.mscz", name, p.score, .Mscz, ms_score.DPI)?, false)
+    m.data("pdf", encode_score("", name, p.score, .Pdf, ms_score.DPI)?, true)
+    Members.finish(move m)
+}
+
+/// `--score-media`: the score in every format at once.
+fn media_json(input: str, params: OpenParams, version: str) -> Vec<u8> needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
+    let p = open_project(input, params)?
+    let name = score_name(input)
+    let m = Members.new()
+    for (key, format) in [("pngs", Format.Png), ("svgs", Format.Svg)] {
+        m.out.push_str("\"$key\":  [")
+        let x = Press.new(p.score)?
+        let i: u64 = 0
+        while i < x.layout.pages.len() {
+            for data in x.next_pages(name, p.score, i, format, ImageOptions {})? {
+                if i > 0 { m.out.push_str(",\n") }
+                m.out.push_str("\"${base64(data)}\"")
+                i += 1
+            }
+        }
+        m.out.push_str("],\n")
+    }
+    for (key, format) in [("sposXML", Format.SegmentPositions), ("mposXML", Format.MeasurePositions), ("pdf", Format.Pdf), ("midi", Format.Midi), ("mxml", Format.Mxl)] {
+        m.data(key, encode_score("", name, p.score, format, ms_score.DPI)?, false)
+    }
+    m.raw("metadata", metadata(p), false)
+    let w = qt_json.Writer.indented()
+    w.open('{')
+    w.field("version", version)
+    w.close('}')
+    m.raw("devinfo", w.out, true)
+    Members.finish(move m)
+}
