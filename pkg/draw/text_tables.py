@@ -127,13 +127,13 @@ def generate(module, fonts, pack, signed):
         blob = ''.join(data) + pairs + ''.join(prefixes) + ''.join(tails)
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
-    lines += ['', 'priv fn face_index(font: Font) -> u8 {', '    match font.family {']
+    lines += ['', 'priv fn face_index(font: Font) -> u8 {', '    match std.text.ascii_lower_str(font.family) {']
     for name, styles in by_family.items():
         expr = styles[False, False]
         if len(styles) == 4:
             expr = (f'if font.bold {{ if font.italic {{ {styles[True, True]} }} else {{ {styles[True, False]} }} }} '
                     f'else if font.italic {{ {styles[False, True]} }} else {{ {expr} }}')
-        lines.append(f'        "{name}" => {expr},')
+        lines.append(f'        "{name.lower()}" => {expr},')
     lines += ['        _ => 0', '    }', '}', '']
     for decl, switch, fmt in [
         ('pub fn Font.file_name(font: Font) -> str', 'face_index(font)', '"{path}"'),
