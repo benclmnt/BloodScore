@@ -1,0 +1,187 @@
+namespace ms_edit
+
+// Clefs, key signatures and concert pitch (Score::undoChangeClef, undoChangeKeySig, cmdConcertPitchChanged).
+
+/// Changes the clef of a staff from `at` on: a measure, a clef, or something in a measure. One for the start of a
+/// measure stands at the end of the measure before.
+pub fn Editor.change_clef(mut e: Editor, staff: u64, at: ms_score.ItemId, ty: ms_score.ClefType) {
+    let s: view ms_score.Score = e.s()
+    let tick = s.tick(at)
+    if s.staff_type(staff, tick).group != ms_score.CLEFS[ty.index()].group { return }
+    let m = s.measure_at(tick)
+    let rtick = tick.sub(s.measure(m).tick)
+    let kind = ms_score.SEG_CLEF
+    if rtick.is_zero() {
+        let prev = s.prev_measure(m)
+        let whole = s.kind(at) is .Measure || (s.kind(at) is .Clef && s.segment(s.parent(at)).ty == ms_score.SEG_HEADER_CLEF)
+        if prev.ok() && (s.kind(at) is .Measure | .Clef || !s.section_break(prev).ok()) {
+            m = prev
+            rtick = s.measure(prev).ticks
+        } else if whole { kind = ms_score.SEG_HEADER_CLEF }
+    }
+    let plain = s.instrument(staff, tick).transpose.is_zero()
+    let concert = s.concert_pitch
+    let seg = e.get_segment(m, kind, rtick)
+    let id = e.s().el(seg, staff * ms_score.VOICES)
+    let fresh = !id.ok()
+    if fresh { id = e.create(.Clef, staff * ms_score.VOICES) }
+    if fresh || plain || concert { e.set(id, .ClefTypeConcert, .Int(ty.to_int())) }
+    if fresh || plain || !concert { e.set(id, .ClefTypeTransposing, .Int(ty.to_int())) }
+    if fresh { e.add(seg, id) } else { e.set(id, .Generated, .Bool(false)) }
+}
+
+/// The clef shown on a staff at `tick`.
+pub fn shown_clef(s: ms_score.Score, staff: u64, tick: ms_score.Fraction) -> ms_score.ClefType {
+    let c = s.clef(staff, tick)
+    if s.concert_pitch { c.concert } else { c.transposing }
+}
+
+/// Changes the key of a staff from `tick` on. `key` is the one at concert pitch, or `KEY_INVALID` for none.
+pub fn Editor.change_key(mut e: Editor, staff: u64, tick: ms_score.Fraction, key: i32) {
+    if is_drums(e.s(), staff, tick) { return }
+    let was = e.s().transposition(staff, tick)
+    let atonal = key == ms_score.KEY_INVALID
+    let m = e.s().measure_at(tick)
+    let seg = e.get_segment(m, ms_score.SEG_KEY_SIG, tick.sub(e.s().measure(m).tick))
+    let id = e.s().el(seg, staff * ms_score.VOICES)
+    let fresh = !id.ok()
+    if fresh { id = e.create(.Keysig, staff * ms_score.VOICES) } else { e.set(id, .Generated, .Bool(false)) }
+    e.edit_key(id) { mut k =>
+        k.custom = atonal
+        k.mode = if atonal { .None } else { .Unknown }
+        k.syms = []
+        if atonal {
+            k.concert = 0
+            k.key = 0
+        }
+    }
+    if fresh { e.add(seg, id) }
+    if !atonal { e.put_key(id, staff, key) }
+    e.stale = true
+    e.settle()
+    e.follow_key(staff, id)
+    // Where the written key was simplified, or is now, the written notes are spelled anew.
+    if e.s().transposition(staff, tick) != was || e.s().transposition(staff, tick) != e.s().instrument(staff, tick).transpose {
+        e.respell_part(e.s().staves[staff].part, tick, e.next_key(staff, tick))
+    }
+}
+
+/// Where the next key signature of a staff is, or the end.
+fn Editor.next_key(e: Editor, staff: u64, tick: ms_score.Fraction) -> ms_score.Fraction {
+    let at = ms_score.at_index(e.s().staves[staff].keys, tick) ?? return e.s().end_tick()
+    if at + 1 < e.s().staves[staff].keys.len() { e.s().staves[staff].keys[at + 1].tick } else { e.s().end_tick() }
+}
+
+/// Changes of instrument write the key of the signature `id` before them their own way.
+fn Editor.follow_key(mut e: Editor, staff: u64, id: ms_score.ItemId) {
+    let k = e.s().key_sigs[e.s().at(id)].clone()
+    if k.for_instrument_change { return }
+    let at = ms_score.at_index(e.s().staves[staff].keys, e.s().tick(id)) ?? return
+    for i in at + 1..e.s().staves[staff].keys.len() {
+        let next = e.s().staves[staff].keys[i].value
+        let old = e.s().key_sigs[e.s().at(next)].clone()
+        if !old.for_instrument_change { break }
+        if k.is_atonal() && !old.is_atonal() {
+            e.edit_key(next) { mut x =>
+                x.mode = .None
+                x.concert = 0
+            }
+        } else {
+            e.edit_key(next) { mut x => x.mode = k.mode }
+            e.put_key(next, staff, k.concert)
+        }
+    }
+}
+
+/// Spells the written notes of a part in `[from, to)` by those at concert pitch (Transpose::transpositionChanged).
+fn Editor.respell_part(mut e: Editor, part: u64, from: ms_score.Fraction, to: ms_score.Fraction) {
+    let first = e.s().parts[part].staff
+    let end = first + e.s().parts[part].staves
+    let seg = e.s().first_segment(e.s().measure_at(from), ms_score.SEG_CHORD_REST)
+    while seg.ok() && e.s().tick(seg) < to {
+        let tick = e.s().tick(seg)
+        let by = e.s().transposition(first, tick).flipped()
+        for t in first * ms_score.VOICES..end * ms_score.VOICES {
+            let c = e.s().el(seg, t)
+            if tick < from || !c.ok() || !(e.s().kind(c) is .Chord) || is_drums(e.s(), t / ms_score.VOICES, from) { continue }
+            e.respell_chord(c, by)
+            for g in graces_of(e.s(), c) { e.respell_chord(g, by) }
+        }
+        seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+}
+
+fn Editor.respell_chord(mut e: Editor, chord: ms_score.ItemId, by: ms_score.Interval) {
+    for n in notes_of(e.s(), chord) {
+        let tpc = ms_score.transpose_tpc(e.s().note(n).tpc1, by, true)
+        if tpc != e.s().note(n).tpc2 { e.edit_note(n) { mut x => x.tpc2 = tpc } }
+    }
+}
+
+/// Shows the score as it sounds, or as the players read it.
+pub fn Editor.set_concert_pitch(mut e: Editor, on: bool) {
+    if e.s().concert_pitch == on { return }
+    e.set_style(.ConcertPitch, .Bool(on))
+    e.note_change(.ConcertPitch(!on))
+    e.doc.scores[e.view.cur].concert_pitch = on
+    for staff in 0..e.s().staves.len() {
+        let part = e.s().staves[staff].part
+        let plain = e.s().instrument(staff, ms_score.FRACTION_ZERO).transpose.is_zero()
+        if is_drums(e.s(), staff, ms_score.FRACTION_ZERO) || (plain && e.s().parts[part].instruments.len() <= 1) { continue }
+        for i in 0..e.s().staves[staff].keys.len() {
+            let id = e.s().staves[staff].keys[i].value
+            if !id.ok() || e.s().is_generated(id) { continue }
+            let k = e.s().key_sigs[e.s().at(id)].clone()
+            if !k.is_atonal() { e.put_key(id, staff, k.concert) }
+        }
+        e.need_first_key(staff)
+        let end = (staff + 1) * ms_score.VOICES
+        for id in annotations(e.s(), .Harmony) {
+            let t = e.s().track(id)
+            if t < staff * ms_score.VOICES || t >= end { continue }
+            let by = e.s().transposition(staff, e.s().tick(id))
+            if !on { by = by.flipped() }
+            e.edit_harmony(id) { mut h =>
+                for c in mut h.chords {
+                    c.root = ms_score.transpose_tpc(c.root, by, true)
+                    c.bass = ms_score.transpose_tpc(c.bass, by, true)
+                }
+            }
+        }
+    }
+    let m = e.s().first_measure()
+    while m.ok() {
+        e.mark_bar(m)
+        m = e.s().next_measure(m)
+    }
+    e.stale = true
+}
+
+/// A transposing staff needs a key signature at the start, be it C major's.
+fn Editor.need_first_key(mut e: Editor, staff: u64) {
+    let m = e.s().first_measure()
+    if !m.ok() || start_item(e.s(), m, ms_score.SEG_KEY_SIG, staff).ok() { return }
+    let seg = e.get_segment(m, ms_score.SEG_KEY_SIG, ms_score.FRACTION_ZERO)
+    let id = e.create(.Keysig, staff * ms_score.VOICES)
+    let by = e.s().instrument(staff, ms_score.FRACTION_ZERO).transpose
+    let concert = if e.s().concert_pitch { ms_score.transpose_key(0, by, .None) } else { 0 }
+    e.add(seg, id)
+    e.put_key(id, staff, concert)
+}
+
+/// The items of a kind that stand at a segment, in order.
+fn annotations(s: ms_score.Score, kind: ms_score.ElementType) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let m = s.first_measure()
+    if !m.ok() { return out }
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        let x = s.first_child(seg)
+        while x.ok() {
+            if s.kind(x) == kind { out.push(x) }
+            x = s.next(x)
+        }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    out
+}
