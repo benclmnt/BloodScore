@@ -1,0 +1,219 @@
+namespace ms_musicxml
+
+// MusicXmlParserDirection::handleRepeats. A sound selects the playback
+// operation even when the displayed words describe a different one.
+priv struct Navigation {
+    marker: ms_score.MarkerType = .User
+    jump: ms_score.JumpType = .User
+    segno: str = ""
+    coda: str = ""
+}
+
+priv struct MeasureSigns {
+    coda: bool = false
+    segnos: Vec<(ms_score.Fraction, ms_score.ItemId)> = []
+}
+
+priv fn sign_words(text: str) -> str {
+    let raw = if text.contains("<") {
+        let names = text.replace("<sym>", " ").replace("</sym>", " ")
+        ms_score.plain_text(ms_score.parse_rich_text(names, ms_score.CharFormat { family: "", size: 0.0 }))
+    } else { text.clone() }
+    let out = ""
+    let space = false
+    for c in std.text.ascii_lower_str(raw).chars() {
+        if c is ' ' | '\n' | '\t' | '\r' { space = !out.is_empty(); continue }
+        if space { out.push(" "); space = false }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+// I is the unnumbered target. Recognize the suffix on both sides of
+// "al Coda" independently, e.g. D.S. II al Coda III.
+priv fn numbered_sign(words: str) -> (str, str) {
+    let end = words.len()
+    while end > 0 && words.byte(end - 1) == 'i' && end + 3 > words.len() { end -= 1 }
+    (words[0..end].trim(), if end + 1 < words.len() { words[end..].clone() } else { "" })
+}
+
+priv fn match_navigation(d: Document, sound: u64, words: str) -> Navigation {
+    let (stem, number) = numbered_sign(words)
+    if sound != 0 {
+        if !d.attr(sound, "coda").is_empty() { return Navigation { marker: .Coda, coda: number } }
+        if !d.attr(sound, "dacapo").is_empty() { return Navigation { jump: .Dc } }
+        if !d.attr(sound, "dalsegno").is_empty() { return Navigation { jump: .Ds, segno: number } }
+        if !d.attr(sound, "fine").is_empty() { return Navigation { marker: .Fine } }
+        if !d.attr(sound, "segno").is_empty() { return Navigation { marker: .Segno, segno: number } }
+        if !d.attr(sound, "tocoda").is_empty() { return Navigation { marker: .Tocoda, coda: number } }
+    }
+    if words == "fine" { return Navigation { marker: .Fine } }
+    if stem is "segno" | "segno segno" { return Navigation { marker: .Segno, segno: number } }
+    if stem is "coda" | "coda coda" { return Navigation { marker: .Coda, coda: number } }
+    if stem is "to coda" | "to coda coda" { return Navigation { marker: .Tocoda, coda: number } }
+    if !stem.starts_with("d") { return Navigation {} }
+    let fine = words.ends_with(" al fine")
+    let coda = stem.ends_with(" al coda")
+    let command = if coda || fine { stem[0..stem.len() - 8].trim() } else { stem.clone() }
+    if command.ends_with(")") && (fine || coda) {
+        let i = command.find("(") ?? return Navigation {}
+        command = command[0..i].trim()
+    }
+    let (head, index) = numbered_sign(command)
+    let short = head.replace(".", "").replace(" ", "")
+    if short is "dc" | "dacapo" | "dcapo" | "dac" {
+        return Navigation { jump: if fine { .DcAlFine } else if coda { .DcAlCoda } else { .Dc }, coda: number }
+    }
+    if short is "ds" | "dss" | "dsegno" | "dalsegno" | "delsegno" | "dals" | "dels" {
+        let segno = if !fine && !coda { number.clone() } else if coda && index.is_empty() && short == "dss" { "ii" } else { index }
+        return Navigation { jump: if fine { .DsAlFine } else if coda { .DsAlCoda } else { .Ds }, segno, coda: number }
+    }
+    Navigation {}
+}
+
+priv fn detached_number(mut s: ms_score.Score, m: ms_score.ItemId, at: ms_score.Fraction, track: u64, above: bool) -> str {
+    let seg = s.find_segment(m, ms_score.SEG_CHORD_REST, at)
+    if !seg.ok() { return "" }
+    let id = s.first_child(seg)
+    while id.ok() {
+        if s.track(id) == track && s.kind(id) is .StaffText && s.is_above(id) == above {
+            let text = s.plain_text(id)
+            if std.text.ascii_lower_str(text) is "i" | "ii" | "iii" { s.remove(id); return " $text" }
+        }
+        id = s.next(id)
+    }
+    ""
+}
+
+priv fn append_label(mut s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid, number: str) {
+    if number.is_empty() { return }
+    let base = s.get_str(id, pid)
+    s.put(id, pid, .Str("$base$number"))
+}
+
+priv fn import_navigation(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, staff: u64, sound: u64, last: u64, words: str, mut signs: MeasureSigns, mut codas: Vec<u64>) -> bool {
+    let nav = match_navigation(d, sound, sign_words(words))
+    if nav.marker is .User && nav.jump is .User { return false }
+    let track = staff * ms_score.VOICES
+    let text = words.clone()
+    let left = nav.marker is .Segno | .Coda
+    if left { text.push(detached_number(mut s, m, tag.at, track, d.attr(tag.node, "placement") == "above")) }
+    if nav.marker is .Coda | .Tocoda {
+        if signs.coda { return true }
+        signs.coda = true
+        if !text.contains("<sym>coda</sym>") {
+            text.push("\n")
+            for _ in 0..std.num.max(nav.coda.len(), 1) { text.push("<sym>coda</sym>") }
+        }
+    }
+    if nav.marker is .Segno && text.contains("<sym>segno</sym>") {
+        for (at, prev) in signs.segnos {
+            if at != tag.at { continue }
+            let old = s.get_str(prev, .Text)
+            if !old.contains("<sym>segno</sym>") { continue }
+            let joined = "$old $text"
+            let suffix = ""
+            for _ in 1..joined.split("<sym>segno</sym>").len() { suffix.push("i") }
+            append_label(mut s, prev, .Label, suffix)
+            s.put(prev, .Text, .Str(move joined))
+            return true
+        }
+    }
+    let id = s.create(if nav.jump is .User { .Marker } else { .Jump }, track)
+    if nav.jump is .User {
+        s.set_marker(id, nav.marker)
+        if nav.marker is .Segno { signs.segnos.push((tag.at, id)) }
+        append_label(mut s, id, .Label, if nav.marker is .Segno { nav.segno } else { nav.coda })
+    } else {
+        s.set_jump(id, nav.jump)
+        append_label(mut s, id, .JumpTo, nav.segno)
+        if nav.jump is .DsAlCoda | .DcAlCoda {
+            append_label(mut s, id, .PlayUntil, nav.coda)
+            append_label(mut s, id, .ContinueAt, nav.coda)
+        }
+    }
+    if !text.is_empty() { s.put(id, .Text, .Str(move text)) }
+    if d.attr(last, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
+    // A right-aligned sign at beat one belongs to the preceding bar;
+    // conversely a segno or coda at the end belongs to the next bar.
+    let near_start = tag.at.to_real() < 0.5 * s.measure(m).ticks.to_real()
+    let target = m
+    if left != near_start {
+        let other = if left { s.next_measure(m) } else { s.prev_measure(m) }
+        if other.ok() { target = other }
+    }
+    if nav.marker is .Coda { codas.push(s.measure(target).index.to_u64()) }
+    s.add(target, id)
+    true
+}
+
+// Adding a frame shifts measure indices. Wait until every part has been
+// read and insert from right to left, sharing existing measure-layout gaps.
+priv fn insert_coda_frames(mut s: ms_score.Score, mut indices: Vec<u64>) {
+    indices.sort()
+    while !indices.is_empty() {
+        let index = indices.pop() ?? break
+        if s.kind(s.measures[index]) is .Hbox || (index > 0 && s.kind(s.measures[index - 1]) is .Hbox) { continue }
+        let box = s.insert_measure(.Hbox, index)
+        s.put(box, .BoxWidth, .Sp(10.0))
+    }
+}
+
+test "testDCalFine: a misplaced Fine and an inferred Da Capo stop playback on the second pass" {
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    let fine = "<direction><direction-type><words>Fine</words></direction-type></direction>"
+    let jump = "<direction><direction-type><words>Da Capo al Fine</words></direction-type></direction>"
+    let xml = "<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$rest</measure><measure>$rest</measure><measure>$fine$rest$jump</measure></part></score-partwise>"
+    let s = ImportOptions { infer_text_type: true }.decode(xml)?
+    assert s.get_str(s.child(s.prev_measure(s.last_measure()), .Marker), .Label) == "fine"
+    let id = s.child(s.last_measure(), .Jump)
+    assert s.get_str(id, .JumpTo) == "start" && s.get_str(id, .PlayUntil) == "fine"
+    assert s.repeat_list(true).ticks() == 5 * 4 * ms_score.DIVISION
+    s.put(id, .Visible, .Bool(false))
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("<sound dacapo=\"yes\"/>") && !text.contains("Da Capo")
+}
+
+test "testInferSegnoII: double segno symbols share a target; To Coda uses the jump's continuation" {
+    let sign = "<direction><direction-type><segno/></direction-type></direction>"
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    let to = "<direction><direction-type><words>To Coda III</words></direction-type></direction>"
+    let jump = "<direction><direction-type><words>D.S. II al Coda III</words></direction-type></direction>"
+    let xml = "<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$sign$sign$rest$to</measure><measure>$rest$jump</measure></part></score-partwise>"
+    let s = ImportOptions { infer_text_type: true }.decode(xml)?
+    let segno = s.child(s.first_measure(), .Marker)
+    assert s.get_str(segno, .Text) == "<sym>segno</sym> <sym>segno</sym>"
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("<sound segno=\"segnoii\"/>") && text.contains("<sound dalsegno=\"segnoii\"/>")
+    assert text.contains("<sound tocoda=\"codabiii\"/>") && text.split("<symbol>coda</symbol>").len() == 4
+}
+
+test "barline markers keep explicit labels and colors without text inference" {
+    let bar = "<barline location='right' segno='S2'><segno color='#FF0000'/></barline>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$bar</measure><measure>$bar</measure></part></score-partwise>")?
+    let mark = s.child(s.last_measure(), .Marker)
+    assert !s.child(s.first_measure(), .Marker).ok() && s.get_str(mark, .Label) == "S2"
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("<segno color=\"#FF0000\"/>") && text.split("<sound segno=\"S2\"/>").len() == 2
+}
+
+// Unlike direction-type, barline signs are explicit markers even with
+// text inference off. Right-barline signs cannot follow the last measure.
+priv fn barline_markers(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, node: u64, staff: u64) {
+    let it = d.children(node)
+    while it.next(d) is .Some(i) {
+        let segno = d.named(i, "segno")
+        if !segno && !d.named(i, "coda") { continue }
+        let location = d.attr(node, "location")
+        let target = if location.is_empty() || location == "right" { s.next_measure(m) } else { m }
+        if !target.ok() { continue }
+        let id = s.create(.Marker, staff * ms_score.VOICES)
+        s.set_marker(id, if segno { .Segno } else { .Coda })
+        let label = d.attr(node, if segno { "segno" } else { "coda" })
+        if !label.is_empty() { s.put(id, .Label, .Str(move label)) }
+        let sym = d.attr(i, "smufl")
+        if !sym.is_empty() { s.put(id, .Text, .Str("<sym>${rich_literal(sym)}</sym>")) }
+        read_color(mut s, id, d.attr(i, "color"))
+        s.add(target, id)
+    }
+}
