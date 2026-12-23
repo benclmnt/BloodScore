@@ -74,7 +74,93 @@ priv fn fits_span(t: TupletSpan, groups: [Group], notes: [Attack], drums: bool) 
     true
 }
 
-priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i64, compound: bool, plan: Notation, drums: bool) -> Option<TupletSpan> {
+@derive(Copy)
+priv struct Division {
+    span: TupletSpan
+    regular: u64 = 0
+    interleaved: bool = false
+}
+
+// Quantize::applyDynamicProgramming: a half subdivision is one metric
+// level weaker and costs twice the timing error. Accept the independent
+// minima only when they preserve the ordering of all the attacks.
+priv fn Division.on_slot(d: Division, tick: i64) -> i64 {
+    let t = d.span
+    let slot = t.slot(tick)
+    if !d.interleaved || slot % t.units() == 0 { return slot }
+    let delta = (tick - t.start) * t.number * t.units() - slot * t.length
+    if 3 * delta.abs() < t.length { return slot }
+    if delta < 0 { slot - 1 } else { slot + 1 }
+}
+
+// MidiTuplet::addChordsBetweenTupletNotes compares both attack and
+// release. An attack near a half subdivision alone isn't sufficient.
+priv fn TupletSpan.better_grid(t: TupletSpan, g: Group, notes: [Attack]) -> bool {
+    let scale = t.number * t.units()
+    let error = ((g.on - t.start) * scale - t.slot(g.on) * t.length).abs()
+    let regular = g.on_error(notes, GRID.basic, GRID.minimum)
+    let off = g.on + g.longest
+    if off < t.start + t.length {
+        error += ((off - t.start) * scale - t.slot(off) * t.length).abs()
+        regular += (off - quantize_release(g.on, off, GRID.basic, GRID.minimum)).abs()
+    }
+    error < regular * scale
+}
+
+// A mixed division either has a complete clock alongside regular notes,
+// or its unclaimed attacks fill half steps of a single dense clock. A
+// sustained downbeat that simplifies to the entire span doesn't require
+// a duplicate tuplet when split out (MidiVoice::splitTuplet).
+priv fn mixed_division(t: TupletSpan, fit: TupletFit, groups: [Group], notes: [Attack]) -> Option<Division> {
+    if fit.chords.len() < 2 || fit.first_slot != 0 || fit.chords[0] != 0 || t.units() != 2 { return .None }
+    // Leave an intact regular first half alone: the next search can
+    // represent the same off-grid attacks with a smaller tuplet.
+    let mid = t.start + t.length / 2
+    if groups[1].on >= mid && quantize(groups[0].on + groups[0].longest, GRID.minimum) == mid { return .None }
+    let d = Division { span: t, interleaved: true }
+    let last: i64 = -1
+    let extra = false
+    let end = t.number * t.units()
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if g.on + g.longest > t.start + t.length + GRID.minimum { return .None }
+        let slot = d.on_slot(g.on)
+        if !fit.chords.contains(i) {
+            if !t.better_grid(g, notes) {
+                if fit.chords.len() != t.number.to_u64() { return .None }
+                d.regular |= 1 << i
+                continue
+            }
+            extra = true
+        }
+        if slot <= last || slot >= end { return .None }
+        last = slot
+    }
+    if d.regular != 0 {
+        if fit.error * 6 > t.length || extra { return .None }
+    } else if !extra {
+        let first = groups[0]
+        let next = d.on_slot(groups[1].on)
+        if next == 0 || t.slot(first.on + first.shortest) < end - 1 || next + t.units() >= end
+            || (first.on - t.start).abs() * 6 * t.number > t.length { return .None }
+        d.regular = 1
+    }
+    .Some(d)
+}
+
+// Quantize::preserveLegato trims only overlaps shorter than one full
+// subdivision. Longer ones are written with ties inside the same tuplet.
+priv fn TupletSpan.mixed_release(t: TupletSpan, slot: i64, next: i64, tick: i64) -> (i64, bool) {
+    let release = std.num.clamp(t.slot(tick), slot + 1, t.number * t.units())
+    if release > next && release - next < t.units() { release = next }
+    if release % t.units() != 0 && release != next {
+        let length = release + 1 - slot
+        if length <= 4 { return (t.boundary(release + 1), length <= 3) }
+    }
+    (t.boundary(release), false)
+}
+
+priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i64, compound: bool, plan: Notation, drums: bool, multiple: bool) -> Option<Division> {
     let tolerance = std.num.min(GRID.basic / 2, length / 12)
     let start = origin + (groups[0].on - origin + tolerance) / length * length
     if !plan.tuplets.is_empty() {
@@ -89,29 +175,34 @@ priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i
     // An on-grid attack already has zero regular quantization error.
     if count == 1 && (compound || groups[0].on == start || groups[0].on_error(notes, GRID.basic, GRID.minimum) == 0) { return .None }
     let range = groups[0..count]
+    let mixed: Option<Division> = .None
     for fit in tuplet_candidates(range, notes, start, length, compound, GRID) {
-        if !drums && fit.chords.len() != count { continue }
         let normal = normal_notes(fit.number)
         if length % normal.to_i64() != 0 { continue }
         let t = TupletSpan { start, length, number: fit.number, normal }
-        if !fits_span(t, range, notes, drums) { continue }
+        if (!drums && fit.chords.len() != count) || !fits_span(t, range, notes, drums) {
+            // A later candidate covering every attack without a split wins.
+            if multiple && plan.end <= start && mixed.is_none() { mixed = mixed_division(t, fit, range, notes) }
+            continue
+        }
         if !drums && plan.end > start {
             let first = t.boundary(t.slot(groups[0].on))
             if first == start || (plan.end - first).abs() > GRID.basic / 2 { continue }
             let previous = plan.notes[plan.notes.len() - 1].attack
             if previous.off != plan.end { continue }
         }
-        return .Some(t)
+        return .Some(Division { span: t })
     }
-    .None
+    mixed
 }
 
-priv fn isolated_tuplet(groups: [Group], notes: [Attack], sig: ms_score.SigEvent, plan: Notation, drums: bool) -> Option<TupletSpan> {
+priv fn find_division(groups: [Group], notes: [Attack], sig: ms_score.SigEvent, plan: Notation, drums: bool, multiple: bool) -> Option<Division> {
     let meter = ms_score.Meter.new(sig.nominal)
-    let length = meter.beat().to_i64()
+    let beat = meter.beat().to_i64()
+    let length = beat
     if !meter.compound && (meter.num == 2 || meter.num == 4) { length *= meter.num.to_i64() }
     while length >= 3 * GRID.minimum {
-        if division_tuplet(groups, notes, sig.tick.to_i64(), length, meter.compound, plan, drums) is .Some(t) { return .Some(t) }
+        if division_tuplet(groups, notes, sig.tick.to_i64(), length, meter.compound, plan, drums, multiple && length <= beat) is .Some(d) { return .Some(d) }
         if meter.compound || length % 2 != 0 { break }
         length /= 2
     }
@@ -158,8 +249,9 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
             let used = parallel_division(mut result, groups[i..groups.len()], notes, sigs, voices)
             if used > 0 { i += used; continue }
         }
-        if isolated_tuplet(groups[i..groups.len()], notes, sig, result, drums) is .Some(t)
-            && sigs.sig((t.start + t.length - 1).to_i32()).tick == sig.tick {
+        if find_division(groups[i..groups.len()], notes, sig, result, drums, voices > 1 && simplify) is .Some(d)
+            && sigs.sig((d.span.start + d.span.length - 1).to_i32()).tick == sig.tick {
+            let t = d.span
             t.voice = drum_voice ?? 0
             if !drums && result.end > t.start {
                 let first = t.boundary(t.slot(g.on))
@@ -172,12 +264,21 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
             result.tuplets.push(t)
             result.end = t.start + t.length
             let limit = t.start + t.length
+            let first_group = i
+            if d.interleaved { result.parallel = true }
             while i < groups.len() && groups[i].on < limit - GRID.minimum {
                 let group = groups[i]
+                if (d.regular & (1 << (i - first_group))) != 0 {
+                    write_regular(mut result, group, notes, sig.tick.to_i64(), 1)
+                    i += 1
+                    continue
+                }
                 i += 1
-                let slot = t.slot(group.on)
+                let slot = d.on_slot(group.on)
                 let on = t.boundary(slot)
-                let next = if i < groups.len() && groups[i].on < limit - GRID.minimum { t.slot(groups[i].on) } else { t.number * t.units() }
+                let next_group = i
+                while next_group < groups.len() && groups[next_group].on < limit - GRID.minimum && (d.regular & (1 << (next_group - first_group))) != 0 { next_group += 1 }
+                let next = if next_group < groups.len() && groups[next_group].on < limit - GRID.minimum { d.on_slot(groups[next_group].on) } else { t.number * t.units() }
                 for j in group.first..group.end {
                     let n = notes[j]
                     n.on = on
@@ -186,6 +287,10 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
                         // shortenDrumNote, then fill whole subdivisions only.
                         let steps = std.num.max(1, (next - slot) / t.units())
                         n.off = t.boundary(std.num.min(next, slot + steps * t.units()))
+                    } else if d.interleaved {
+                        let (off, short) = t.mixed_release(slot, next, n.off)
+                        n.off = off
+                        staccato = short
                     } else if next == t.number * t.units() && n.off > limit {
                         let origin = sig.tick.to_i64()
                         n.off = std.num.max(limit, origin + quantize_release(on - origin, n.off - origin, GRID.basic, GRID.minimum))
@@ -205,24 +310,27 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
             }
             continue
         }
-        let grid = g.grid(notes, GRID.basic, GRID.minimum)
-        let origin = sig.tick.to_i64()
-        let on = origin + quantize(g.on - origin, grid)
-        if !result.tuplets.is_empty() {
-            let t = result.tuplets[result.tuplets.len() - 1]
-            on = std.num.max(on, t.start + t.length)
-        }
-        for j in g.first..g.end {
-            let n = notes[j]
-            n.on = on
-            let (off, release_step) = release_grid(on - origin, n.off - origin, GRID.basic, GRID.minimum)
-            n.off = origin + off
-            result.end = std.num.max(result.end, n.off)
-            result.notes.push(Written { attack: n, original_on: notes[j].on.to_i32(), release_step })
-        }
+        write_regular(mut result, g, notes, sig.tick.to_i64(), 0)
         i += 1
     }
     result
+}
+
+priv fn write_regular(mut result: Notation, g: Group, notes: [Attack], origin: i64, voice: u64) {
+    let grid = g.grid(notes, GRID.basic, GRID.minimum)
+    let on = origin + quantize(g.on - origin, grid)
+    if voice == 0 && !result.tuplets.is_empty() {
+        let t = result.tuplets[result.tuplets.len() - 1]
+        on = std.num.max(on, t.start + t.length)
+    }
+    for j in g.first..g.end {
+        let n = notes[j]
+        n.on = on
+        let (off, release_step) = release_grid(on - origin, n.off - origin, GRID.basic, GRID.minimum)
+        n.off = origin + off
+        result.end = std.num.max(result.end, n.off)
+        result.notes.push(Written { attack: n, original_on: notes[j].on.to_i32(), release_step, voice })
+    }
 }
 
 // MidiVoice::findBestSplit: keep the release group closest to the
