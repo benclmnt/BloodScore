@@ -1,0 +1,489 @@
+namespace ms_layout
+
+// Clefs, key and time signatures and bar lines (`tlayout.cpp`).
+
+/// What every layout step reads besides the score.
+pub struct Engraver {
+    pub glyphs: Glyphs
+    pub space: SpaceStyle
+    /// Size of the symbols relative to the font's own staff space.
+    pub scale: f64
+}
+
+pub fn Engraver.new(style: ms_score.Style) -> Engraver {
+    let glyphs = Glyphs.load(ms_draw.MusicFont.from_name(style.str(.MusicalSymbolFont)))
+    let scale = style.spatium() / ms_draw.MUSIC_SPATIUM
+    let head = glyphs.width(.NoteheadBlack, scale)
+    Engraver { space: SpaceStyle.new(style, head), glyphs, scale }
+}
+
+/// Whether the user (or nobody) left `id` visible. Most items have no properties at all.
+@inline
+pub fn shown(s: ms_score.Score, id: ms_score.ItemId) -> bool { s.item(id).props == 0 || s.is_visible(id) }
+
+/// `flags` for a score item: visible, and in the skyline unless it is hidden or placed by hand.
+pub fn item_flags(s: ms_score.Score, id: ms_score.ItemId) -> u32 {
+    if s.item(id).props == 0 { return EL_VISIBLE | EL_SKYLINE }
+    if !s.is_visible(id) { return 0 }
+    if s.get_bool(id, .Autoplace) { EL_VISIBLE | EL_SKYLINE } else { EL_VISIBLE }
+}
+
+/// Position the user moved an item by.
+@inline
+pub fn user_offset(s: ms_score.Score, id: ms_score.ItemId) -> ms_geom.Point {
+    if s.item(id).props == 0 { ms_geom.Point {} } else { s.offset(id) }
+}
+
+// Clefs
+
+/// A clef to lay out. Courtesy clefs and those of a system's header have no item of their own.
+pub struct ClefSpec {
+    pub ty: ms_score.ClefType
+    pub item: ms_score.ItemId = ms_score.NO_ITEM
+    pub small: bool = false
+    pub header: bool = false
+    /// Stands at the end of a system.
+    pub trailer: bool = false
+}
+
+pub fn Engraver.add_clef(en: Engraver, s: ms_score.Score, mut bar: Bar, seg: u32, staff: u64, clef: ClefSpec) {
+    let rtick = bar.segs[seg].rtick
+    let tick = bar.tick.add(rtick)
+    let at_end = rtick == bar.ticks
+    let look = if at_end && !clef.trailer { tick } else { bar.tick }
+    let st = s.staff_type(staff, look)
+    let face = if at_end { Face.new(s, staff, look) } else { bar.faces[staff] }
+    let ty = clef.ty
+    let show = s.staff_type(staff, tick).gen_clef
+
+    // A clef of the wrong kind for the staff is left out, or replaced by the staff's first.
+    let group: ms_score.StaffGroup = if st.is_tab() {
+        .Tab
+    } else if s.instrument(staff, tick).use_drumset {
+        .Percussion
+    } else {
+        .Standard
+    }
+    if ty.info().group != group {
+        let hide = if st.is_tab() { s.style.bool(.HideTabClefAfterFirst) } else { !s.style.bool(.GenClef) }
+        if look > ms_score.FRACTION_ZERO && (clef.item.ok() || hide) {
+            show = false
+        } else {
+            let first = s.clef(staff, ms_score.FRACTION_ZERO)
+            ty = if s.concert_pitch { first.concert } else { first.transposing }
+        }
+    }
+    if !show || ty is .Invalid { return }
+
+    let info = ty.info()
+    let y = match ty {
+        .C19c => 1.5 * face.line_distance
+        .Tab | .Tab4 | .TabSerif | .Tab4Serif | .Perc | .Perc2 => (face.lines - 1).to_f64() * 0.5 * face.line_distance
+        _ => (5 - info.line).to_f64() * face.line_distance + face.step_offset.to_f64() * 0.5
+    }
+    if !clef.header {
+        // On a staff that moves with this change, the clef already stands where the staff goes.
+        let before = if look > ms_score.FRACTION_ZERO && !rtick.is_zero() {
+            s.staff_type(staff, look.sub(ms_score.FRACTION_EPS)).y_offset
+        } else {
+            0.0
+        }
+        y += face.y_offset - before
+    }
+
+    let mag = face.mag * if clef.small { s.style.real(.SmallClefMag) } else { 1.0 }
+    let flags = if clef.item.ok() { item_flags(s, clef.item) } else { EL_VISIBLE | EL_SKYLINE | EL_GENERATED }
+    let mid = !rtick.is_zero()
+    let pos = ms_geom.Point { x: 0.0, y: y * face.spatium }
+    let bbox = en.glyphs.bbox(info.sym, mag * en.scale)
+    let e = El {
+        kind: .Clef, item: clef.item, track: staff.to_u16() * 4, staff: staff.to_u16(), seg, mag, pos, bbox
+        , flags: flags | if mid { EL_MID_CLEF } else { 0 }, ink: .Sym(info.sym), sub: ty.to_int()
+    }
+    if !mid {
+        bar.add_el(e)
+        return
+    }
+    // Changes end where the music goes on, and what follows may move into their cut-outs.
+    let rects: Vec<ms_geom.Rect> = []
+    en.glyphs.outline(info.sym, mag * en.scale, mut rects)
+    let right = -std.f64.MAX
+    for r in rects { right = right.max(r.right()) }
+    e.pos.x = -right
+    let id = bar.add_el(e)
+    bar.set_outline(id, rects)
+}
+
+// Key signatures
+
+pub struct KeySpec {
+    pub item: ms_score.ItemId = ms_score.NO_ITEM
+    /// The signature with its custom symbols.
+    pub sig: ms_score.KeySig
+    pub key: i32
+    /// The key before this one, which naturals cancel, and whether they may be shown here.
+    pub before: i32 = 0
+    pub naturals: bool = true
+    pub clef: ms_score.ClefType
+}
+
+/// Builds the row of accidentals; x is in staff spaces.
+struct KeyRow {
+    syms: Vec<ms_score.SymId> = []
+    lines: Vec<i32> = []
+    x: Vec<f64> = []
+}
+
+fn Engraver.push_key_sym(en: Engraver, s: ms_score.Score, mut row: KeyRow, sym: ms_score.SymId, line: i32, face: Face) {
+    let mag = face.mag * en.scale
+    let x: f64 = 0.0
+    let n = row.syms.len()
+    if n > 0 {
+        let prev = row.syms[n - 1]
+        let gap = s.style.sp(.KeysigAccidentalDistance)
+        if prev != sym {
+            gap *= 2.0
+        } else if sym == ms_score.SymId.AccidentalNatural {
+            gap = s.style.sp(.KeysigNaturalDistance)
+        }
+        x = row.x[n - 1] + en.glyphs.width(prev, mag) / face.spatium + gap
+        let up = line < row.lines[n - 1]
+        let cut = en.glyphs.anchor(sym, if up { "cutOutSW" } else { "cutOutNW" }, mag)
+        let prev_cut = en.glyphs.anchor(prev, if up { "cutOutNE" } else { "cutOutSE" }, mag)
+        let y = line.to_f64() * face.step() + cut.y
+        let prev_y = row.lines[n - 1].to_f64() * face.step() + prev_cut.y
+        if up && y < prev_y || !up && y > prev_y { x -= cut.x / face.spatium }
+    }
+    row.syms.push(sym)
+    row.lines.push(line)
+    row.x.push(x)
+}
+
+pub fn Engraver.add_key_sig(en: Engraver, s: ms_score.Score, mut bar: Bar, seg: u32, staff: u64, key: KeySpec) {
+    let tick = bar.tick.add(bar.segs[seg].rtick)
+    let st = s.staff_type(staff, tick)
+    if !st.gen_keysig { return }
+    let face = bar.faces[staff]
+    let lines = key.clef.info().key_lines
+    let row = KeyRow {}
+    let t = key.key
+    let sign: ms_score.SymId = if t > 0 { .AccidentalSharp } else { .AccidentalFlat }
+    if key.sig.custom && !key.sig.is_atonal() {
+        en.custom_key(s, mut row, key, face)
+    } else {
+        let naturals = 0
+        let before = key.before
+        let same = t * before >= 0
+        let mode = s.style.int(.KeySigNaturals)
+        let wanted = key.naturals && (mode != ms_score.KeySigNatural.None.to_int() || t == 0)
+        if wanted && before != 0 && (same || s.style.bool(.KeySigShowNaturalsChangingSharpsFlats)) {
+            naturals = (1 << before.abs().to_u32()) - 1
+            if (t > 0) == (before > 0) { naturals = naturals & ~((1 << t.abs().to_u32()) - 1) }
+        }
+        let first = mode == ms_score.KeySigNatural.Before.to_int() || !same
+        if first { en.push_naturals(s, mut row, naturals, before, lines, face) }
+        for i in 0..std.num.min(t.abs(), 7) { en.push_key_sym(s, mut row, sign, lines[i + if t > 0 { 0 } else { 7 }].to_i32(), face) }
+        if !first { en.push_naturals(s, mut row, naturals, before, lines, face) }
+    }
+    if row.syms.len() == 0 { return }
+
+    let y = face.step() * face.step_offset.to_f64() + face.y_offset * face.spatium
+    let first = bar.syms.len().to_u32()
+    let bbox = ms_geom.Rect {}
+    let rects: Vec<ms_geom.Rect> = []
+    for i in 0..row.syms.len() {
+        let pos = ms_geom.Point { x: row.x[i] * face.spatium, y: row.lines[i].to_f64() * face.step() }
+        bar.syms.push(PlacedSym { sym: row.syms[i], pos })
+        let r = en.glyphs.bbox(row.syms[i], face.mag * en.scale).translated(pos)
+        rects.push(r)
+        bbox.unite(r)
+    }
+    let flags = if key.item.ok() { item_flags(s, key.item) } else { EL_VISIBLE | EL_SKYLINE | EL_GENERATED }
+    let id = bar.add_el(El {
+        kind: .Keysig, item: key.item, track: staff.to_u16() * 4, staff: staff.to_u16(), seg, mag: face.mag, flags
+        , pos: .{ x: 0.0, y }, bbox, sub: t
+        , ink: .Syms { first, count: row.syms.len().to_u32(), scale: .{ w: 1.0, h: 1.0 } }
+    })
+    bar.set_outline(id, rects)
+}
+
+fn Engraver.push_naturals(
+    en: Engraver, s: ms_score.Score, mut row: KeyRow, naturals: i32, before: i32, lines: [i8; 14], face: Face
+) {
+    for i in 0..7 {
+        if naturals & (1 << i.to_u32()) == 0 { continue }
+        en.push_key_sym(s, mut row, .AccidentalNatural, lines[i + if before > 0 { 0 } else { 7 }].to_i32(), face)
+    }
+}
+
+/// Accidentals from flattest to sharpest, to move along by a key's own alterations.
+const ALTERATIONS: [ms_score.SymId; 7] = [
+    .AccidentalTripleFlat, .AccidentalDoubleFlat, .AccidentalFlat, .AccidentalNatural, .AccidentalSharp
+    , .AccidentalDoubleSharp, .AccidentalTripleSharp
+]
+
+/// Scale degree in the key as a degree from C.
+fn degree_in_key(degree: i32, key: i32) -> i32 { (degree + (key + 7) * 4) % 7 }
+
+/// The symbol that alters `degree` by `sym` on top of the key; `.NoSym` if that takes two.
+fn sym_in_key(sym: ms_score.SymId, degree: i32, key: i32) -> ms_score.SymId {
+    if key == 0 || key.abs() > 7 { return sym }
+    let at: i32 = -1
+    for i in 0..ALTERATIONS.len() {
+        if ALTERATIONS[i] == sym { at = i.to_i32() }
+    }
+    if at < 0 { return .NoSym }
+    let d = degree_in_key(degree, key)
+    for i in 1..=key.abs() {
+        if (d * 2 + 2) % 7 == (if key < 0 { 8 - i } else { i }) % 7 { at += if key < 0 { -1 } else { 1 } }
+    }
+    if at < 0 || at > 6 { .NoSym } else { ALTERATIONS[at] }
+}
+
+/// A custom signature: the key's own accidentals that aren't replaced, then the user's symbols.
+fn Engraver.custom_key(en: Engraver, s: ms_score.Score, mut row: KeyRow, key: KeySpec, face: Face) {
+    let gap = s.style.sp(.KeysigAccidentalDistance)
+    let mag = face.mag * en.scale
+    let lines = key.clef.info().key_lines
+    let t = key.key
+    let sign: ms_score.SymId = if t > 0 { .AccidentalSharp } else { .AccidentalFlat }
+    if t.abs() <= 7 {
+        for i in 1..=t.abs() {
+            let replaced = false
+            for c in key.sig.syms {
+                let d = degree_in_key(c.degree, t)
+                if (d * 2 + 2) % 7 == (if t < 0 { 8 - i } else { i }) % 7 { replaced = true }
+            }
+            if replaced { continue }
+            let x = en.after_last(row, gap, mag, face)
+            row.push(sign, lines[i + if t > 0 { -1 } else { 6 }].to_i32(), x)
+        }
+    }
+    for c in key.sig.syms {
+        let sym = sym_in_key(c.sym, c.degree, t)
+        let order = (degree_in_key(c.degree, t) * 2 + 1) % 7
+        let flat = sym.name().contains("Flat")
+        let line = lines[if flat { 13 - order } else { order }].to_i32() + c.oct_alt * 7
+        let x = c.x_alt + en.after_last(row, gap, mag, face)
+        if sym == ms_score.SymId.NoSym {
+            let double = c.sym == ms_score.SymId.AccidentalTripleSharp
+            row.push(if double { .AccidentalDoubleSharp } else { sign }, line, x)
+            sym = if double { .AccidentalDoubleSharp } else { c.sym }
+            x += if t < 0 { 0.7 } else { 1.0 }
+        }
+        if sym != ms_score.SymId.AccidentalNatural || sym == c.sym { row.push(sym, line, x) }
+    }
+}
+
+fn KeyRow.push(mut row: KeyRow, sym: ms_score.SymId, line: i32, x: f64) {
+    row.syms.push(sym)
+    row.lines.push(line)
+    row.x.push(x)
+}
+
+fn Engraver.after_last(en: Engraver, row: KeyRow, gap: f64, mag: f64, face: Face) -> f64 {
+    let n = row.syms.len()
+    if n == 0 { return 0.0 }
+    row.x[n - 1] + en.glyphs.width(row.syms[n - 1], mag) / face.spatium + gap
+}
+
+// Time signatures
+
+pub struct TimeSpec {
+    pub item: ms_score.ItemId = ms_score.NO_ITEM
+    /// The item of the signature a courtesy one announces, or `item`.
+    pub of: ms_score.ItemId
+}
+
+/// Symbols for the digits and signs of a time signature.
+fn time_syms(text: str, style: ms_score.TimeSigStyle) -> Vec<ms_score.SymId> {
+    let out: Vec<ms_score.SymId> = []
+    let suffix = match style {
+        .Normal => ""
+        .Narrow => "Narrow"
+        .Large => "Large"
+    }
+    for c in text.chars() {
+        let name = match c {
+            '+' => "PlusSmall"
+            'C' => "Common"
+            '(' => "ParensLeftSmall"
+            ')' => "ParensRightSmall"
+            '[' => "BracketLeftSmall"
+            ']' => "BracketRightSmall"
+            // ¢, ½, ¼ and ×
+            162 => "CutCommon"
+            189 => "FractionHalf"
+            188 => "FractionQuarter"
+            '*' | 'X' | 'x' | 215 => "Multiply"
+            _ => ""
+        }
+        if c >= '0' && c <= '9' { name = "${c - '0'}" }
+        let full = "timeSig$name$suffix"
+        if name.len() == 0 {
+            if style != .Normal { continue }
+            let n: u32 = if c == 'O' { 2 } else if c == 216 { 3 } else if c >= 59664 && c <= 59674 { c - 59663 } else { 0 }
+            if n == 0 { continue }
+            full = "mensuralProlation$n"
+        }
+        if ms_score.SymId.from_name(full) is .Some(sym) { out.push(sym) }
+    }
+    out
+}
+
+pub fn Engraver.add_time_sig(en: Engraver, s: ms_score.Score, mut bar: Bar, seg: u32, staff: u64, time: TimeSpec) {
+    let tick = bar.tick.add(bar.segs[seg].rtick)
+    if !s.staff_type(staff, tick).gen_timesig { return }
+    let face = bar.faces[staff]
+    let placement = ms_score.TimeSigPlacement.from_int(s.style.int(.TimeSigPlacement)) ?? .Normal
+    let sids: (ms_score.Sid, ms_score.Sid, ms_score.Sid) = match placement {
+        .Normal => (.TimeSigNormalStyle, .TimeSigNormalNumDist, .TimeSigNormalY)
+        .AboveStaves => (.TimeSigAboveStyle, .TimeSigAboveNumDist, .TimeSigAboveY)
+        .AcrossStaves => (.TimeSigAcrossStyle, .TimeSigAcrossNumDist, .TimeSigAcrossY)
+    }
+    let style = ms_score.TimeSigStyle.from_int(s.style.int(sids.0)) ?? .Normal
+    // Signatures over the staves belong to the system, so the staff's size doesn't count.
+    let on_system = placement != .Normal
+    let spatium = if on_system { s.style.spatium() } else { face.spatium }
+    let scale = s.get_point(time.of, .Scale)
+    let mag = ms_geom.Size { w: face.mag * en.scale * scale.x, h: face.mag * en.scale * scale.y }
+    let middle = spatium * (face.lines - 1).to_f64() * 0.5 * face.line_distance
+    let sig = s.time_sigs[s.at(time.of)].sig
+    let ty = s.time_sigs[s.at(time.of)].ty
+
+    let first = bar.syms.len().to_u32()
+    let rects: Vec<ms_geom.Rect> = []
+    if ty != .Normal {
+        let base = match ty {
+            .AllaBreve => "timeSigCutCommon"
+            .CutBach => "timeSigCut2"
+            .CutTriple => "timeSigCut3"
+            _ => "timeSigCommon"
+        }
+        let suffix = match style {
+            .Normal => ""
+            .Narrow => "Narrow"
+            .Large => "Large"
+        }
+        let sym = ms_score.SymId.from_name("$base$suffix") ?? .TimeSigCommon
+        en.push_time_row(mut bar, mut rects, [sym], .{ x: 0.0, y: middle }, mag, scale)
+    } else {
+        let num = s.get_str(time.of, .NumeratorString)
+        let den = s.get_str(time.of, .DenominatorString)
+        if num.len() == 0 {
+            num = "${sig.num}"
+            if den.len() == 0 { den = "${sig.den}" }
+        }
+        let ns = time_syms(num, style)
+        let ds = time_syms(den, style)
+        let nr = en.glyphs.bbox_run(ns, mag)
+        let dr = en.glyphs.bbox_run(ds, mag)
+        let dist = s.style.mm(sids.1) * scale.y
+        let ny = middle - if dr.w < 0.01 { 0.0 } else { 0.5 * (nr.h + dist) }
+        let dy = middle + 0.5 * (dr.h + dist)
+        en.push_time_row(mut bar, mut rects, ns, .{ x: ((dr.w - nr.w) * 0.5).max(0.0), y: ny }, mag, scale)
+        en.push_time_row(mut bar, mut rects, ds, .{ x: ((nr.w - dr.w) * 0.5).max(0.0), y: dy }, mag, scale)
+        if s.get_bool(time.of, .ShowLargeParentheses) {
+            // MuseScore keeps these positions as whole numbers.
+            let y = (middle / 2.0 + spatium).to_i64().to_f64()
+            let widest = nr.w.max(dr.w).to_i64().to_f64()
+            let left = ms_geom.Point { x: -spatium, y }
+            let right = ms_geom.Point { x: widest + spatium, y }
+            for p in [left, right] {
+                rects.push(ms_geom.Rect.new(p.x, p.y - dr.h, spatium / 2.0, nr.h + dr.h))
+            }
+            bar.syms.push(PlacedSym { sym: .TimeSigParensLeft, pos: left })
+            bar.syms.push(PlacedSym { sym: .TimeSigParensRight, pos: right })
+        }
+    }
+
+    let bbox = ms_geom.Rect {}
+    for r in rects { bbox.unite(r) }
+    let y = s.style.mm(sids.2)
+    let below = s.style.bool(.SystemObjectsBelowBottomStaff) && staff + 1 == s.staves.len() && s.system_object_staves.contains(staff)
+    if placement == .AboveStaves {
+        y = if below { 2.0 * middle - bbox.top() - y } else { y - bbox.bottom() }
+    } else if placement == .AcrossStaves {
+        y -= bbox.top()
+    }
+    let flags = if time.item.ok() { item_flags(s, time.item) } else { EL_VISIBLE | EL_SKYLINE | EL_GENERATED }
+    if on_system && staff != 0 && !s.system_object_staves.contains(staff) { flags = flags & ~(EL_VISIBLE | EL_SKYLINE) }
+    if placement == .AboveStaves {
+        flags = flags | EL_ABOVE_STAVES
+        bar.segs[seg].above_staves = true
+    }
+    let id = bar.add_el(El {
+        kind: .Timesig, item: time.item, track: staff.to_u16() * 4, staff: staff.to_u16(), seg, mag: face.mag, flags
+        , pos: .{ x: -bbox.left(), y }, bbox
+        , ink: .Syms { first, count: bar.syms.len().to_u32() - first, scale: .{ w: scale.x, h: scale.y } }
+    })
+    bar.set_outline(id, rects)
+}
+
+fn Engraver.push_time_row(
+    en: Engraver, mut bar: Bar, mut rects: Vec<ms_geom.Rect>, syms: Vec<ms_score.SymId>, at: ms_geom.Point
+    , mag: ms_geom.Size, scale: ms_geom.Point
+) {
+    rects.push(en.glyphs.bbox_run(syms, mag).translated(at))
+    let x = at.x
+    for sym in syms {
+        bar.syms.push(PlacedSym { sym, pos: .{ x, y: at.y } })
+        x += en.glyphs.advance(sym, mag.w)
+    }
+}
+
+// Bar lines
+
+pub struct BarLineSpec {
+    pub ty: ms_score.BarLineType
+    pub item: ms_score.ItemId = ms_score.NO_ITEM
+    /// Runs on to the next staff.
+    pub span: bool
+    /// Extent beyond the outer staff lines, in half spaces.
+    pub from: i32 = 0
+    pub to: i32 = 0
+}
+
+/// Width of a bar line at magnification 1.
+pub fn Engraver.bar_line_width(en: Engraver, s: ms_score.Score, ty: ms_score.BarLineType, mag: f64) -> f64 {
+    let thin = s.style.mm(.BarWidth)
+    let thick = s.style.mm(.EndBarWidth)
+    let gap = s.style.mm(.EndBarDistance)
+    let dots = s.style.mm(.RepeatBarlineDotSeparation) + en.glyphs.width(.RepeatDot, mag * en.scale)
+    match ty {
+        .Double => s.style.mm(.DoubleBarWidth) * 2.0 + s.style.mm(.DoubleBarDistance)
+        .DoubleHeavy => thick * 2.0 + gap
+        .EndStartRepeat => thick + thin * 2.0 + gap * 2.0 + dots * 2.0
+        .StartRepeat | .EndRepeat => thick + thin + gap + dots
+        .End | .ReverseEnd => thick + thin + gap
+        .Broken | .Normal | .Dotted => thin
+        .Heavy => thick
+    }
+}
+
+/// `x` is the shift that right-aligns bar lines of different widths.
+pub fn Engraver.add_bar_line(en: Engraver, s: ms_score.Score, mut bar: Bar, seg: u32, staff: u64, line: BarLineSpec) -> u32 {
+    let tick = bar.tick.add(bar.segs[seg].rtick)
+    let ty = s.staff_type(staff, tick)
+    let hidden = bar.segs[seg].is(ms_score.SEG_END_BAR_LINE) && !ty.barlines
+        || bar.segs[seg].is(ms_score.SEG_BEGIN_BAR_LINE) && s.staves[staff].hide_system_bar_line
+    if hidden { return NONE }
+    let face = bar.faces[staff]
+    let mag = if s.style.bool(.ScaleBarlines) { face.mag } else { 1.0 }
+    let w = en.bar_line_width(s, line.ty, mag) * mag
+
+    // Until the staves have their places it covers its own staff only.
+    let from = line.from
+    let to = if line.span { 0 } else { line.to }
+    if face.lines == 1 && line.to == 0 {
+        from = -4
+        to = if line.span { 0 } else { 4 }
+    }
+    let top = face.spatium * from.to_f64() * 0.5
+    let height = face.spatium * ((face.lines - 1).to_f64() + (to - from).to_f64() * 0.5)
+    let flags = if line.item.ok() { item_flags(s, line.item) } else { EL_VISIBLE | EL_SKYLINE | EL_GENERATED }
+    bar.add_el(El {
+        kind: .BarLine, item: line.item, track: staff.to_u16() * 4, staff: staff.to_u16(), seg, mag, flags
+        , bbox: ms_geom.Rect.new(0.0, top, w, height), sub: line.ty.to_int(), ink: .BarLine { from: top, to: top + height }
+    })
+}
