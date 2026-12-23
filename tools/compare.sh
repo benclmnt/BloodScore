@@ -11,24 +11,28 @@
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
-# run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format.
+# run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format; the tool's exit status is the result.
 run() {
-  local tool="$1" name="$2" dir="$3" score="$4"
+  local tool="$1" name="$2" dir="$3" score="$4" rc
   case "$FMT" in
     drawdata)
-      local stage; stage="$(mktemp -d)"; ln -s "$score" "$stage/$(basename "$score")"
-      "$tool" -F -t --diagnostic-gen-drawdata "$stage" --diagnostic-output "$dir" >/dev/null 2>&1
-      rm -rf "$stage" ;;
+      local stage; stage="$(mktemp -d)"; ln -s "$score" "$stage/$name.${score##*.}"
+      "$tool" -F -t --diagnostic-gen-drawdata "$stage" --diagnostic-output "$dir" >/dev/null 2>&1; rc=$?
+      rm -rf "$stage"; return $rc ;;
     meta) "$tool" -F -t --score-meta "$score" > "$dir/$name.json" 2>/dev/null ;;
     *) "$tool" -F -t -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
   esac
 }
 
+# key SCORE: what outputs and the cache are named by: file name, extension and a content hash, so x.mscx and x.mscz,
+# or two different files with one name, never share a reference.
+key() { local b; b="$(basename "$1")"; echo "${b%.*}_${b##*.}_$(shasum "$1" | cut -c1-10)"; }
+
 # PDFs carry dates, UUIDs and /ID: drop those before comparing.
 norm() { case "$1" in *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
 same() { cmp -s "$1" "$2" || cmp -s <(norm "$1") <(norm "$2"); }
 
-# outputs DIR NAME: the files a score produced, and no other's ("beam-1.svg" is page 1 of "beam"; "beam-1-1.svg" is not).
+# outputs DIR NAME: the nonempty files a score produced, and no other's ("x-1.svg" is page 1 of "x").
 outputs() {
   local f rest
   for f in "$1/$2".* "$1/$2"-*; do
@@ -37,25 +41,28 @@ outputs() {
       svg|png) [[ "$rest" =~ ^-[0-9]+\.$FMT$ ]] || continue ;;
       *) [[ "$rest" =~ ^\.[a-z]+$ ]] || continue ;;
     esac
-    [ -e "$f" ] && echo "$f"
+    [ -s "$f" ] && echo "$f"
   done
 }
 
 # produce TOOL NAME DEST SCORE: run TOOL in a private dir (exports also write sidecar files such as audiosettings.json
-# and META-INF/ next to the output, which parallel runs would clobber), then move only NAME's outputs into DEST.
+# and META-INF/ next to the output, which parallel runs would clobber); only if it succeeds, move NAME's outputs
+# into DEST. A failed or timed-out run publishes nothing, so it is never cached and never compared.
 produce() {
-  local tmp f; tmp="$(mktemp -d "$3/.run.XXXXXX")"
-  timeout 300 bash -c "$(declare -f run); FMT=$FMT; run '$1' '$2' '$tmp' '$4'"
-  while IFS= read -r f; do mv -f "$f" "$3/"; done < <(outputs "$tmp" "$2")
-  rm -rf "$tmp"
+  local tmp f rc; tmp="$(mktemp -d "$3/.run.XXXXXX")"
+  timeout 300 bash -c "$(declare -f run); FMT=$FMT; run '$1' '$2' '$tmp' '$4'"; rc=$?
+  [ $rc = 0 ] && while IFS= read -r f; do mv -f "$f" "$3/"; done < <(outputs "$tmp" "$2")
+  rm -rf "$tmp"; return $rc
 }
 
 # one SCORE: print "PASS name", or "FAIL name (why)"
 one() {
-  local s="$1" name; name="$(basename "${s%.*}")"
+  local s="$1" name rc; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
+  name="$(key "$s")"
   [ -n "$(outputs "$REF" "$name")" ] || produce "$MSCORE" "$name" "$REF" "$s"   # warm the shared cache
-  [ -n "$(outputs "$REF" "$name")" ] || { echo "FAIL $name (no reference output)"; return; }
-  produce "$BSCORE" "$name" "$CUR" "$s"
+  [ -n "$(outputs "$REF" "$name")" ] || { echo "FAIL $name (MuseScore produced no reference)"; return; }
+  produce "$BSCORE" "$name" "$CUR" "$s"; rc=$?
+  [ $rc = 0 ] || { echo "FAIL $name (bscore exit $rc)"; return; }
   [ -n "$(outputs "$CUR" "$name")" ] || { echo "FAIL $name (no output)"; return; }
   [ "$(outputs "$REF" "$name" | xargs -n1 basename)" = "$(outputs "$CUR" "$name" | xargs -n1 basename)" ] ||
     { echo "FAIL $name (different output files, e.g. page count)"; return; }

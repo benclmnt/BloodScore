@@ -22,10 +22,13 @@ EOF
 js() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 { printf 'var SPEC = %s;\n' "$(js "$(cat "$SPEC")")"; cat "$ROOT/tools/edits/runner.js"; } > "$EXT/main.js"
 
-# timed TOOL OUT ARGS... -> prints "seconds peak_mb" for one run, output BENCH lines to $TMP/bench
+# timed TOOL OUT ARGS... -> prints "seconds peak_mb" for one run, or "FAILED <exit>"; OUT is removed first, so a
+# failed run can never leave an earlier run's file behind to be compared
 timed() {
-  local tool="$1" out="$2"; shift 2
-  /usr/bin/time -l "$tool" -F -t "$@" -o "$out" > "$TMP/stdout" 2> "$TMP/time"
+  local tool="$1" out="$2" rc; shift 2
+  rm -f "$out"
+  /usr/bin/time -l "$tool" -F -t "$@" -o "$out" > "$TMP/stdout" 2> "$TMP/time"; rc=$?
+  [ $rc = 0 ] && [ -s "$out" ] || { echo "FAILED $rc"; return; }
   awk '/ real /{t=$1} /maximum resident set size/{r=$1} END{printf "%.3f %.1f\n", t, r/1048576}' "$TMP/time"
 }
 
@@ -38,7 +41,8 @@ for s in "$@"; do
   grep -ah 'BENCH ' "$log" 2>/dev/null | sed -E 's/.*"BENCH ([^ ]+) ([0-9]+|n\/a).*/\1 \2/' > "$TMP/ref"
   read -r bt br <<<"$(timed "$BSCORE" "$OUT/$name.cur.mscx" --edit-script "$SPEC" "$s")"
   grep -ah '^BENCH ' "$TMP/time" "$TMP/stdout" | awk '{print $2, $3}' > "$TMP/cur"
-  if cmp -s "$OUT/$name.ref.mscx" "$OUT/$name.cur.mscx"; then same=identical; else same=DIFFERENT; fi
+  if [ "$mt" = FAILED ] || [ "$bt" = FAILED ]; then same="not compared (a run failed)"
+  elif cmp -s "$OUT/$name.ref.mscx" "$OUT/$name.cur.mscx"; then same=identical; else same=DIFFERENT; fi
   echo "== $name  mscore ${mt}s ${mr}MB | bscore ${bt}s ${br}MB | edited score: $same"
   awk 'FILENAME==ARGV[1]{c[$1]=$2; next} {printf "  %-18s %8s ms %8s ms %8s\n", $1, $2, (($1 in c)?c[$1]:"-"), (($1 in c) && c[$1]>0 ? sprintf("%.0fx", $2/c[$1]) : "")}' \
     "$TMP/cur" "$TMP/ref" | sed '1i\
