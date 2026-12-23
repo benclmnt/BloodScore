@@ -65,6 +65,30 @@ priv struct MeasureDirections {
     coda: bool = false
     segnos: Vec<(ms_score.Fraction, ms_score.ItemId)> = []
     fingers: Vec<FingerDirection> = []
+    delayed: Vec<DelayedDirection> = []
+}
+
+@derive(Copy)
+priv struct DelayedDirection {
+    id: ms_score.ItemId
+    y: f64
+    system: bool
+}
+
+// MusicXmlParserPass2::measure adds positioned directions after the others,
+// closest to the staff first. System marks are already attached for duplicate
+// detection; finish_directions moves them in the resulting order.
+priv fn finish_delayed(mut s: ms_score.Score, mut delayed: Vec<DelayedDirection>, mut systems: Vec<ms_score.ItemId>) {
+    delayed.sort_by { a, b => if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { a.id.raw.cmp(b.id.raw) } }
+    for mark in delayed {
+        let id = mark.id
+        if mark.system { systems.push(id) }
+        else if s.next(id).ok() {
+            let seg = s.parent(id)
+            s.detach(id)
+            s.add(seg, id)
+        }
+    }
 }
 
 // ExportMusicXml's TimeTick branch calls annotations() for each TextBase
@@ -76,14 +100,37 @@ priv fn time_tick_annotations(mut w: Writer, s: ms_score.Score, seg: ms_score.It
         let text = trigger
         trigger = s.next(trigger)
         if !s.kind(text).is_text() || s.track(text) != track { continue }
+        staff_annotations(mut w, s, seg, track / ms_score.VOICES, staff, offset)
+    }
+}
+
+priv fn staff_annotations(mut w: Writer, s: ms_score.Score, seg: ms_score.ItemId, source: u64, staff: u64, offset: i64) {
+    let a = s.first_child(seg)
+    while a.ok() {
+        let item = a
+        a = s.next(a)
+        if !text_direction(s.kind(item)) || s.staff_of(item) != source { continue }
+        if !w.invisible && !s.is_visible(item) && !has_hidden_sound(s, item) { continue }
+        write_direction(mut w, s, item, staff, offset)
+    }
+}
+
+// annotationsWithoutNote runs after the last voice, before the final move.
+// Studio directs unanchored annotations to staff 1 of a multistaff part.
+priv fn annotations_without_note(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_score.Part, cursor: ms_score.Fraction, divisions: i32, stretch: ms_score.Fraction) {
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
         let a = s.first_child(seg)
         while a.ok() {
             let item = a
             a = s.next(a)
-            if !text_direction(s.kind(item)) || s.staff_of(item) != track / ms_score.VOICES { continue }
-            if !w.invisible && !s.is_visible(item) && !has_hidden_sound(s, item) { continue }
-            write_direction(mut w, s, item, staff, offset)
+            if !text_direction(s.kind(item)) || (!w.invisible && !s.is_visible(item)) { continue }
+            let source = s.staff_of(item)
+            if source < p.staff || source >= p.staff + p.staves || first_voice_at(s, seg, source).ok() { continue }
+            let offset = units(s.segment(seg).rtick.sub(cursor).mul(stretch), divisions)
+            write_direction(mut w, s, item, if p.staves > 1 { 1 } else { 0 }, offset)
         }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
     }
 }
 
@@ -190,6 +237,40 @@ test "testWords2: style spans, literal entities and top alignment" {
     let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
     assert xml.contains("<words font-weight=\"bold\">Bold</words>") && xml.contains("<words font-weight=\"normal\"> and </words>")
     assert xml.contains("<words underline=\"1\" font-family=\"Arial\">A &amp; B</words>")
+}
+
+test "testSystemObjectStaves: clamp late rehearsal, write it once after both staves" {
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    let mark = "<direction><direction-type><rehearsal>m</rehearsal></direction-type><offset>10</offset></direction>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions><staves>2</staves></attributes>$rest$mark</measure></part></score-partwise>")?
+    assert s.faults().is_empty()
+    let seg = s.find_segment(s.first_measure(), ms_score.SEG_CHORD_REST, s.end_tick())
+    assert seg.ok() && s.child(seg, .RehearsalMark).ok()
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert xml.split("<rehearsal").len() == 2 && !xml.contains("<offset")
+    assert xml.find("<staff>2</staff>")? < xml.find("<rehearsal")?
+}
+
+test "testFinaleSystemObjects: duplicate rehearsal doesn't create system staves" {
+    let mark = "<direction><direction-type><rehearsal default-y='40'>A</rehearsal></direction-type></direction>"
+    let tempo = "<direction><direction-type><words>Adagio</words></direction-type><sound tempo='40'/></direction>"
+    let s = decode("<score-partwise><identification><encoding><software>Finale v27.2</software></encoding></identification><part-list><score-part id='a'/><score-part id='b'/></part-list><part id='a'><measure>$mark$tempo$mark</measure></part><part id='b'><measure>$mark$tempo</measure></part></score-partwise>")?
+    assert s.system_object_staves.is_empty()
+    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+    let first = s.first_child(seg)
+    assert s.kind(first) is .TempoText && s.kind(s.next(first)) is .RehearsalMark && !s.next(s.next(first)).ok()
+}
+
+test "testTextOrder: unpositioned words precede positioned text, then unpositioned dynamics" {
+    let directions = "<direction><direction-type><words default-y='-104'>Cantabile</words></direction-type></direction><direction><direction-type><dynamics><p/></dynamics></direction-type><direction-type><words>-</words></direction-type></direction><direction><direction-type><words default-y='36'>Straight</words></direction-type></direction>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$directions</measure></part></score-partwise>")?
+    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+    let id = s.first_child(seg)
+    for word in ["-", "Straight", "Cantabile"] {
+        assert s.plain_text(id) == word
+        id = s.next(id)
+    }
+    assert s.kind(id) is .Dynamic
 }
 
 test "testTempo4: a later part's metronome has a linked system copy, after staff directions" {
