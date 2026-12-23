@@ -1,0 +1,246 @@
+namespace ms_layout
+
+// Figured bass: rows of digits, signs and lines under the staff (`layoutFiguredBass` in `tlayout.cpp`, `tdraw.cpp`).
+
+/// One row of a figured bass.
+pub struct Figure {
+    pub text: str
+    pub color: u32
+    /// From the figured bass.
+    pub pos: ms_geom.Point
+    /// Its room, at least as wide as its line.
+    pub size: ms_geom.Size
+    pub text_width: f64
+    pub cont: ms_score.FiguredBassContLine
+    /// Where its line ends, from the figured bass; 0 without one.
+    pub line_end: f64 = 0.0
+    /// The bracket after the line.
+    pub close: str
+}
+
+/// A line on its own, which one of the figures before can go on in.
+priv fn Figure.goes_on(f: Figure) -> bool { f.text.is_empty() && !(f.cont is .None) }
+
+pub struct FigureBox {
+    pub rows: Vec<Figure> = []
+    pub font: ms_draw.Font
+    pub spatium: f64
+    /// How far it lasts, in whole units.
+    pub room: f64 = 0.0
+}
+
+fn FigureBox.shape(b: FigureBox) -> ms_geom.Shape {
+    ms_geom.Shape { elements: [ms_geom.ShapeElement { rect: .{ x: f.pos.x, y: f.pos.y, w: f.size.w, h: f.size.h } } for f in b.rows] }
+}
+
+// Text (`fonts_figuredbass.xml`)
+
+priv const BRACKETS: [str; 5] = ["", "(", ")", "[", "]"]
+priv const SIGNS: [str; 9] = ["", "\u{e11a}", "\u{e114}", "\u{e113}", "\u{e10e}", "\u{e11c}", "+", "\\", "/"]
+/// Digits with a cross or a backslash, in the modern style. Those of the historic style start at U+E200.
+priv const CROSSED: [u32; 10] = [0xe20b, 0xe20c, 0xe20d, 0xe20e, 0xe20f, 0xe211, 0xe212, 0xe213, 0xe214, 0xe215]
+priv const HISTORIC: u32 = 11
+
+/// Whether the sign after the digit is drawn through it.
+priv fn is_struck(f: ms_score.FiguredBassItem) -> bool {
+    f.digit >= 0 && f.digit < 10 && f.parens[2] is .None && f.suffix is .Cross | .Backslash | .Slash
+}
+
+priv fn struck_digit(f: ms_score.FiguredBassItem, historic: bool) -> str {
+    let shift = if historic { HISTORIC } else { 0 }
+    if f.suffix is .Slash { return if f.digit == 5 { std.text.from_scalar(0xe210 - shift) } else { "?" } }
+    std.text.from_scalar(CROSSED[f.digit.to_u64()] - shift)
+}
+
+/// The text of a row, and where the part that stands under the note starts and ends in it.
+priv fn figure_text(f: ms_score.FiguredBassItem, historic: bool, fm: ms_draw.FontMetrics) -> (str, f64, f64) {
+    let text = BRACKETS[f.parens[0].index()].clone()
+    let from: f64 = 0.0
+    let to: f64 = 0.0
+    if !(f.prefix is .None) {
+        if f.digit < 0 { from = fm.horizontal_advance(text) }
+        text.push(SIGNS[f.prefix.index()])
+        if f.digit < 0 { to = fm.horizontal_advance(text) }
+    }
+    text.push(BRACKETS[f.parens[1].index()])
+    if f.digit >= 0 {
+        from = fm.horizontal_advance(text)
+        if is_struck(f) { text.push(struck_digit(f, historic)) } else { std.text.push_i64(mut text, f.digit.to_i64()) }
+        to = fm.horizontal_advance(text)
+    }
+    text.push(BRACKETS[f.parens[2].index()])
+    if !is_struck(f) { text.push(SIGNS[f.suffix.index()]) }
+    text.push(BRACKETS[f.parens[3].index()])
+    (text, from, to)
+}
+
+// Placing
+
+/// Where the figures of a mark end: the next segment at the end of its time, and the last chord or rest before
+/// (`layoutLines`). Both from the left of the system; `.None` if it doesn't last.
+priv fn figure_ends(s: ms_score.Score, l: Layout, sys: System, m: Mark) -> Option<(f64, Option<f64>)> {
+    let ticks = s.figured_basses[s.at(m.item)].ticks
+    if ticks <= ms_score.FRACTION_ZERO { return .None }
+    let end = s.tick(m.item).add(ticks)
+    let n = l.bar_of(end)
+    if l.bars[n].tick == end { n = l.bar_before(n) ?? return .None }
+    let k: u64 = 0
+    let next: Option<f64> = .None
+    if n < sys.last {
+        let bar = l.bars[n]
+        while k < bar.order.len() {
+            let g = bar.segs[bar.order[k]]
+            if g.enabled && bar.tick.add(g.rtick) >= end {
+                next = .Some(bar.x + g.x)
+                break
+            }
+            k += 1
+        }
+        if next.is_none() { return .None }
+    } else {
+        // It goes on in the next system: up to the next segment, like the reference.
+        n = sys.last - 1
+        k = l.bars[n].order.len()
+        next = .Some(next_segment_x(l, sys, m) ?? return .None)
+    }
+    loop (n: u64 = n, k: u64 = k) {
+        let bar = l.bars[n]
+        let i = k
+        while i > 0 {
+            i -= 1
+            for c in bar.crs {
+                if c.grace || c.seg != bar.order[i] || c.track.to_u32() / ms_score.VOICES.to_u32() != m.track / ms_score.VOICES.to_u32() { continue }
+                return .Some((next ?? 0.0, .Some(bar.x + bar.segs[c.seg].x + c.pos.x)))
+            }
+        }
+        let .Some(before) = l.bar_before(n) else { return .Some((next ?? 0.0, .None)) }
+        if before < sys.first { return .Some((next ?? 0.0, .None)) }
+        continue(before, l.bars[before].order.len())
+    }
+}
+
+/// The segment after a mark's.
+priv fn next_segment_x(l: Layout, sys: System, m: Mark) -> Option<f64> {
+    let bar = l.bars[m.bar]
+    let passed = false
+    for i in bar.order {
+        if passed && bar.segs[i].enabled { return .Some(bar.x + bar.segs[i].x) }
+        if i == m.seg { passed = true }
+    }
+    for n in m.bar.to_u64() + 1..sys.last {
+        if !l.bars[n].frame && !l.bars[n].order.is_empty() { return .Some(l.bars[n].x + l.bars[n].segs[l.bars[n].order[0]].x) }
+    }
+    .None
+}
+
+fn Composer.place_figures(co: Composer, s: ms_score.Score, l: Layout, mut sys: System, clearance: f64) {
+    let placed: Vec<u64> = []
+    for i in 0..sys.marks.list.len() {
+        let m = sys.marks.list[i]
+        if !(m.kind is .FiguredBass) { continue }
+        let y = s.style.real(.FiguredBassYOffset) * s.spatium(m.item)
+        sys.marks.list[i].pos = s.offset(m.item).add(.{ x: 0.0, y })
+        if co.lay_out_figures(s, l, sys, sys.marks.list[i]) is .Some(box) {
+            sys.marks.list[i].ink = .Figures(sys.marks.figures.len().to_u32())
+            sys.marks.figures.push(box)
+            placed.push(i)
+        } else {
+            // Not understood: a text like any other.
+            sys.marks.list[i].ink = .Text(sys.marks.texts.len().to_u32())
+            sys.marks.texts.push(TextBox.from_item(s, m.item, TextStyle.from_item(s, m.item)))
+        }
+        autoplace(s, mut sys, i, clearance)
+    }
+    for i in placed { sys.marks.extend_lines(s, i, placed) }
+}
+
+priv fn Composer.lay_out_figures(co: Composer, s: ms_score.Score, l: Layout, sys: System, m: Mark) -> Option<FigureBox> {
+    let rows: Vec<ms_score.ItemId> = []
+    let c = s.first_child(m.item)
+    while c.ok() {
+        if s.kind(c) is .FiguredBassItem { rows.push(c) }
+        c = s.next(c)
+    }
+    if rows.is_empty() { return .None }
+    let sp = s.spatium(m.item)
+    let scale = sp / DEFAULT_SPATIUM
+    let font = ms_draw.Font { family: "MScoreBC", kind: KIND_TABLATURE, point_size: s.style.real(.FiguredBassFontSize) * scale }
+    let fm = font.metrics()
+    let h = fm.line_spacing * s.style.real(.FiguredBassLineHeight)
+    let head = co.en.glyphs.font.glyph("noteheadBlack").bounds(scale).w
+    let box = FigureBox { font: move font, spatium: sp }
+    let printed: f64 = 0.0
+    if figure_ends(s, l, sys, m) is .Some(ends) {
+        let x = m.origin.x + m.pos.x
+        box.room = (ends.0 - x - 4.0).trunc()
+        printed = if ends.1 is .Some(last) { last - x + 1.5 * sp } else { 3.0 * sp }
+    }
+    for i in 0..rows.len() {
+        let f = s.figured_bass_items[s.at(rows[i])]
+        let (text, from, to) = figure_text(f, s.style.int(.FiguredBassStyle) == 1, fm)
+        let w = fm.horizontal_advance(text)
+        let row = if s.style.int(.FiguredBassAlignment) == 0 { i.to_f64() } else { i.to_f64() - rows.len().to_f64() }
+        let pos = ms_geom.Point.new(if text.is_empty() { 0.0 } else { head * 0.5 - (from + to) * 0.5 }, h * row)
+        let out = Figure {
+            text: move text, color: s.color(m.item).argb(), pos, size: .{ w, h }, text_width: w, cont: f.cont_line, close: BRACKETS[f.parens[4].index()].clone()
+        }
+        if !(f.cont_line is .None) {
+            out.size.w = w.max(box.room)
+            if printed - out.line_start(sp) >= 1.0 { out.line_end = printed }
+        }
+        box.rows.push(move out)
+    }
+    .Some(box)
+}
+
+/// Where the line of a row starts, from its text.
+priv fn Figure.line_start(f: Figure, sp: f64) -> f64 { if f.text_width > 0.0 { f.text_width + sp * 0.1875 } else { 0.0 } }
+
+/// Lines that go on do so up to that of the next figures, if these follow at once and have one at the same height.
+priv fn Marks.extend_lines(mut marks: Marks, s: ms_score.Score, i: u64, all: [u64]) {
+    let m = marks.list[i]
+    let .Figures(k) = m.ink else { return }
+    let end = s.tick(m.item).add(s.figured_basses[s.at(m.item)].ticks)
+    let next: Option<u64> = .None
+    if end > s.tick(m.item) {
+        for j in all { if next.is_none() && marks.list[j].track == m.track && s.tick(marks.list[j].item) == end { next = .Some(j) } }
+    }
+    let .Some(j) = next else { return }
+    let .Figures(other) = marks.list[j].ink else { return }
+    for r in 0..marks.figures[k].rows.len() {
+        let f = marks.figures[k].rows[r]
+        if !(f.cont is .Extended) || !f.close.is_empty() { continue }
+        let at = m.at().add(f.pos)
+        let to = marks.figures[k].room
+        for g in marks.figures[other].rows {
+            let q = marks.list[j].at().add(g.pos)
+            if g.goes_on() && (q.y - at.y).abs() < 0.05 {
+                to = q.x - at.x + marks.figures[k].spatium * 0.125
+                break
+            }
+        }
+        marks.figures[k].rows[r].line_end = to
+    }
+}
+
+// Drawing
+
+fn FigureBox.draw(b: FigureBox, mut p: ms_draw.Painter) {
+    for f in b.rows {
+        p.translate(f.pos.x, f.pos.y)
+        p.set_font(b.font)
+        p.set_brush(ms_draw.Brush { style: 0 })
+        p.set_pen(ms_draw.Pen { color: f.color, width: 0.09375 * b.spatium, cap: 32 })
+        // Left and top aligned, not clipped.
+        p.draw_text_rect(.{ x: 0.0, y: 0.0, w: f.size.w, h: f.size.h }, 545, f.text)
+        if f.line_end > 0.0 {
+            let y = f.size.h * 0.875
+            p.draw_line(.{ x: f.line_start(b.spatium), y }, .{ x: f.line_end - f.pos.x, y })
+        }
+        if !f.close.is_empty() {
+            let x = (if f.line_end > 0.0 { f.line_end } else { f.text_width }).trunc()
+            p.draw_text_rect(.{ x, y: 0.0, w: f.size.w, h: f.size.h }, 33, f.close)
+        }
+        p.translate(-f.pos.x, -f.pos.y)
+    }
+}
