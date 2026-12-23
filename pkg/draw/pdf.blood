@@ -1,0 +1,358 @@
+namespace ms_draw
+
+// imagesexport/PdfWriter and QPdfEngine. Pages are written as they arrive,
+// sharing one subset per face across the document. The offsets, page ids and
+// used glyphs survive add_page; the caller can discard the display list.
+priv struct PdfFile { out: std.bytes.Bytes = std.bytes.Bytes.new(), offsets: Vec<u64> = [0] }
+priv struct PdfFont {
+    index: u8, obj: u64, name: str,
+    ids: Vec<u16> = [0], unicode: Vec<str> = [""], cids: Map<u16, u16> = Map.new()
+}
+
+pub struct Pdf {
+    priv file: PdfFile, priv info: u64, priv root: u64, priv tree: u64,
+    priv pages: Vec<u64> = [], priv fonts: Vec<PdfFont> = [],
+    priv run: Vec<PositionedGlyph> = [], priv content: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn PdfFile.reserve(mut f: PdfFile) -> u64 {
+    let id = f.offsets.len()
+    f.offsets.push(0)
+    id
+}
+
+priv fn PdfFile.begin(mut f: PdfFile, id: u64) {
+    assert id > 0 && f.offsets[id] == 0
+    f.offsets[id] = f.out.len()
+    f.out.push_u64(id)
+    f.out.push_str(" 0 obj\n")
+}
+
+priv fn PdfFile.end(mut f: PdfFile) { f.out.push_str("\nendobj\n") }
+
+priv fn utf16_hex(mut out: std.bytes.Bytes, text: str) {
+    for unit in std.utf16.utf8_to_utf16(text) { out.push_hex(unit.to_u64(), 4, .Upper) }
+}
+
+pub fn Pdf.new(title: str) -> Pdf {
+    let file = PdfFile {}
+    file.out.push_str("%PDF-1.4\n%")
+    file.out.push_u32_be(0xc3a2c3a3)
+    file.out.push_byte(10)
+    let info = file.reserve()
+    let root = file.reserve()
+    let tree = file.reserve()
+    file.begin(info)
+    file.out.push_str("<< /Title <FEFF")
+    utf16_hex(mut file.out, title)
+    file.out.push_str(">\n/Creator (MuseScore Studio Version: 4.7.8)\n/Producer (Blood)\n/Trapped /False >>")
+    file.end()
+    file.begin(root)
+    file.out.push_str("<< /Type /Catalog /Pages $tree 0 R >>")
+    file.end()
+    Pdf { file, info, root, tree }
+}
+
+priv fn PdfFile.stream(mut f: PdfFile, id: u64, data: [u8], is_font: bool) {
+    let bytes = std.compress.deflate.deflate_zlib_level(data, 1)
+    f.begin(id)
+    f.out.push_str("<< /Length ")
+    f.out.push_u64(bytes.len())
+    if is_font {
+        f.out.push_str(" /Length1 ")
+        f.out.push_u64(data.len())
+    }
+    f.out.push_str(" /Filter /FlateDecode >>\nstream\n")
+    f.out.push_bytes(bytes)
+    f.out.push_str("\nendstream")
+    f.end()
+}
+
+priv fn pdf_real(mut out: std.bytes.Bytes, v: f64) {
+    if v == v.trunc() && v.abs() < 1.0e15 { out.push_i64(v.to_i64()) }
+    else {
+        let text = ""
+        std.text.push_f64_trimmed(mut text, v, 9)
+        out.push_str(text)
+    }
+    out.push_byte(' ')
+}
+
+priv fn pdf_point(mut out: std.bytes.Bytes, pt: ms_geom.Point) {
+    pdf_real(mut out, pt.x)
+    pdf_real(mut out, pt.y)
+}
+
+priv fn pdf_color(mut out: std.bytes.Bytes, color: u32, stroke: bool) {
+    pdf_real(mut out, ((color >> 16) & 255).to_f64() / 255.0)
+    pdf_real(mut out, ((color >> 8) & 255).to_f64() / 255.0)
+    pdf_real(mut out, (color & 255).to_f64() / 255.0)
+    out.push_str(if stroke { "RG\n" } else { "rg\n" })
+}
+
+priv fn pdf_pen(mut out: std.bytes.Bytes, pen: Pen) {
+    pdf_color(mut out, pen.color, true)
+    pdf_real(mut out, pen.width)
+    out.push_str("w ")
+    out.push_u64(match pen.cap { 32 => 1, 16 => 2, _ => 0 })
+    out.push_str(" J ")
+    out.push_u64(match pen.join { 128 => 1, 64 => 2, _ => 0 })
+    out.push_str(" j ")
+    if pen.join == 0 { out.push_str("2 M ") }
+    out.push_byte('[')
+    for dash in pen.pattern() { pdf_real(mut out, dash * pen.width) }
+    out.push_str("] 0 d\n")
+}
+
+priv fn pdf_matrix(mut out: std.bytes.Bytes, t: ms_geom.Transform) {
+    if t.m11 == 1.0 && t.m22 == 1.0 && t.m12 == 0.0 && t.m21 == 0.0 && t.dx == 0.0 && t.dy == 0.0 { return }
+    pdf_real(mut out, t.m11)
+    pdf_real(mut out, t.m12)
+    pdf_real(mut out, t.m21)
+    pdf_real(mut out, t.m22)
+    pdf_real(mut out, t.dx)
+    pdf_real(mut out, t.dy)
+    out.push_str("cm\n")
+}
+
+priv fn pdf_paint(mut out: std.bytes.Bytes, s: State, winding: bool, closed: bool) {
+    let stroke = s.pen.style != 0
+    let fill = closed && s.brush.style != 0
+    if stroke && fill { out.push_str(if winding { "B\n" } else { "B*\n" }) }
+    else if fill { out.push_str(if winding { "f\n" } else { "f*\n" }) }
+    else { out.push_str(if stroke { "S\n" } else { "n\n" }) }
+}
+
+priv fn pdf_path(mut out: std.bytes.Bytes, els: [Element]) {
+    let start = ms_geom.Point {}
+    let i: u64 = 0
+    while i < els.len() {
+        let el = els[i]
+        pdf_point(mut out, el.pt)
+        if el.kind == 0 {
+            start = el.pt
+            out.push_str("m\n")
+        } else {
+            if el.kind == 2 && i + 2 < els.len() {
+                pdf_point(mut out, els[i + 1].pt)
+                pdf_point(mut out, els[i + 2].pt)
+                out.push_str("c\n")
+                i += 2
+            } else { out.push_str("l\n") }
+            if (i + 1 == els.len() || els[i + 1].kind == 0) && els[i].pt.same(start) { out.push_str("h\n") }
+        }
+        i += 1
+    }
+}
+
+priv fn Pdf.font_index(mut doc: Pdf, font: Font) -> u64 {
+    let index = face_index(font)
+    for i in 0..doc.fonts.len() {
+        if doc.fonts[i].index == index { return i }
+    }
+    let i = doc.fonts.len()
+    let file = font.file_name()
+    doc.fonts.push(PdfFont { index, name: file[0..(file.len() - 4)].clone(), obj: doc.file.reserve() })
+    i
+}
+
+priv fn PdfFont.cid(mut f: PdfFont, glyph: PositionedGlyph, text: str) -> u16 fails { FontError } {
+    if f.cids.lookup(glyph.id) is .Some(cid) { return cid }
+    if f.ids.len() >= 65535 { fail .Limit }
+    let cid = f.ids.len().to_u16()
+    f.cids.insert(glyph.id, cid)
+    f.ids.push(glyph.id)
+    f.unicode.push(text[glyph.start..glyph.end].clone())
+    cid
+}
+
+priv fn Pdf.text(mut doc: Pdf, font: Font, text: Text) fails { FontError } {
+    let fm = font.metrics()
+    let measured = fm.shape(text.text, mut doc.run)
+    if doc.run.is_empty() { return }
+    let i = doc.font_index(font)
+    let pos = text_origin(text, fm, measured)
+    doc.content.push_str("BT\n/F")
+    doc.content.push_u64(doc.fonts[i].obj)
+    doc.content.push_byte(' ')
+    pdf_real(mut doc.content, font.pixel_size())
+    doc.content.push_str("Tf 1 0 0 -1 ")
+    pdf_point(mut doc.content, pos)
+    doc.content.push_str("Tm\n")
+    let prev: f64 = 0.0
+    for glyph in doc.run {
+        let cid = doc.fonts[i].cid(glyph, text.text)?
+        pdf_real(mut doc.content, glyph.x - prev)
+        doc.content.push_str("0 Td <")
+        doc.content.push_hex(cid.to_u64(), 4, .Upper)
+        doc.content.push_str("> Tj\n")
+        prev = glyph.x
+    }
+    doc.content.push_str("ET\n")
+}
+
+priv fn Pdf.page_content(mut doc: Pdf, p: Painter, width: f64, height: f64, mut alpha: Set<u32>) fails { FontError } {
+    doc.content.clear()
+    doc.content.push_str("0.06 0 0 -0.06 0 ")
+    pdf_real(mut doc.content, (height * 0.06).round())
+    doc.content.push_str("cm\n0 0 ")
+    pdf_real(mut doc.content, width)
+    pdf_real(mut doc.content, height)
+    doc.content.push_str("re W* n\n")
+    for cmd in p.commands {
+        let i = cmd.state
+        doc.content.push_str("q\n")
+        pdf_matrix(mut doc.content, p.states[i].transform)
+        let pen = p.states[i].pen.color
+        let brush = if cmd.op is .Text(_) { pen } else { p.states[i].brush.color }
+        let opacity = ((pen >> 24) << 8) | (brush >> 24)
+        if opacity != 65535 {
+            let _ = alpha.insert(opacity)
+            doc.content.push_str("/A$opacity gs\n")
+        }
+        if cmd.op is .Text(index) {
+            pdf_color(mut doc.content, pen, false)
+            doc.text(p.states[i].font, p.texts[index])?
+        } else {
+            if p.states[i].pen.style != 0 { pdf_pen(mut doc.content, p.states[i].pen) }
+            if p.states[i].brush.style != 0 { pdf_color(mut doc.content, brush, false) }
+            match cmd.op {
+                .Path { first, count, winding } => {
+                    pdf_path(mut doc.content, p.elements.view_of()[first..(first + count)])
+                    pdf_paint(mut doc.content, p.states[i], winding, true)
+                },
+                .Polygon { first, count, mode } => {
+                    for j in first..(first + count) {
+                        pdf_point(mut doc.content, p.points[j])
+                        doc.content.push_str(if j == first { "m\n" } else { "l\n" })
+                    }
+                    if mode != 3 { doc.content.push_str("h\n") }
+                    pdf_paint(mut doc.content, p.states[i], mode != 0, mode != 3)
+                },
+                .Pixmap(_) => fail .Unsupported,
+                .Text(_) => ()
+            }
+        }
+        doc.content.push_str("Q\n")
+    }
+}
+
+// Logical page dimensions in engraving units (1200/in), not PDF points.
+pub fn Pdf.add_page(mut doc: Pdf, p: Painter, width: f64, height: f64) fails { FontError } {
+    let w = (width * 0.06).round()
+    let h = (height * 0.06).round()
+    if !(w > 0.0 && h > 0.0) { fail .Invalid }
+    let alpha = Set.new<u32>()
+    doc.page_content(p, width, height, mut alpha)?
+    let page = doc.file.reserve()
+    let content = doc.file.reserve()
+    doc.pages.push(page)
+    doc.file.begin(page)
+    doc.file.out.push_str("<< /Type /Page /Parent ${doc.tree} 0 R\n/Contents $content 0 R\n/MediaBox [0 0 ")
+    pdf_real(mut doc.file.out, w)
+    pdf_real(mut doc.file.out, h)
+    doc.file.out.push_str("]\n/TrimBox [0 0 ")
+    pdf_real(mut doc.file.out, w)
+    pdf_real(mut doc.file.out, h)
+    doc.file.out.push_str("]\n/Resources << /Font <<\n")
+    for f in doc.fonts { doc.file.out.push_str("/F${f.obj} ${f.obj} 0 R\n") }
+    doc.file.out.push_str(">> /ExtGState <<\n")
+    for a in alpha.items_view() {
+        doc.file.out.push_str("/A$a << /Type /ExtGState /CA ")
+        pdf_real(mut doc.file.out, (a >> 8).to_f64() / 255.0)
+        doc.file.out.push_str("/ca ")
+        pdf_real(mut doc.file.out, (a & 255).to_f64() / 255.0)
+        doc.file.out.push_str(">>\n")
+    }
+    doc.file.out.push_str(">> >> >>")
+    doc.file.end()
+    doc.file.stream(content, doc.content, false)
+}
+
+priv fn to_unicode(font: PdfFont) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n")
+    let i: u64 = 1
+    while i < font.unicode.len() {
+        let end = std.num.min(i + 100, font.unicode.len())
+        out.push_u64(end - i)
+        out.push_str(" beginbfchar\n")
+        while i < end {
+            out.push_byte('<')
+            out.push_hex(i, 4, .Upper)
+            out.push_str("> <")
+            utf16_hex(mut out, font.unicode[i])
+            out.push_str(">\n")
+            i += 1
+        }
+        out.push_str("endbfchar\n")
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n")
+    out
+}
+
+priv fn PdfFile.embed(mut file: PdfFile, font: PdfFont, book: FontBook) fails { FontError } {
+    let .Some(face) = book.faces.get_view(font.index) else { fail .Invalid }
+    let subset = make_subset(face, font.ids)?
+    let descriptor = file.reserve()
+    let font_file = file.reserve()
+    let descendant = file.reserve()
+    let unicode = file.reserve()
+    let i = font.index.to_u32()
+    let tag = "QQAA${std.text.from_scalar(65 + i / 26)}${std.text.from_scalar(65 + i % 26)}+${font.name}"
+    file.begin(font.obj)
+    file.out.push_str("<< /Type /Font /Subtype /Type0 /BaseFont /$tag /Encoding /Identity-H\n/DescendantFonts [$descendant 0 R] /ToUnicode $unicode 0 R >>")
+    file.end()
+    file.begin(descendant)
+    file.out.push_str("<< /Type /Font /Subtype /CIDFontType2 /BaseFont /$tag\n/CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>\n/FontDescriptor $descriptor 0 R /CIDToGIDMap /Identity\n/W [0 [")
+    for w in subset.widths {
+        file.out.push_u64(w.to_u64())
+        file.out.push_byte(' ')
+    }
+    file.out.push_str("]] >>")
+    file.end()
+    let scale = 1000.0 / SUBSET_EM
+    let b = subset.bounds
+    let fm = font_metrics(font.index, 1000.0)
+    file.begin(descriptor)
+    file.out.push_str("<< /Type /FontDescriptor /FontName /$tag /Flags 4 /FontBBox [")
+    pdf_real(mut file.out, (b.x * scale).floor())
+    pdf_real(mut file.out, (b.y * scale).floor())
+    pdf_real(mut file.out, (b.right() * scale).ceil())
+    pdf_real(mut file.out, (b.bottom() * scale).ceil())
+    file.out.push_str("] /ItalicAngle 0 /Ascent ")
+    pdf_real(mut file.out, fm.ascent)
+    file.out.push_str("/Descent ")
+    pdf_real(mut file.out, -fm.descent)
+    file.out.push_str("/CapHeight ")
+    pdf_real(mut file.out, fm.cap_height)
+    file.out.push_str("/StemV 50 /FontFile2 $font_file 0 R >>")
+    file.end()
+    file.stream(font_file, subset.bytes, true)
+    file.stream(unicode, to_unicode(font), false)
+}
+
+pub fn Pdf.finish(move doc: Pdf, book: FontBook) -> Vec<u8> fails { FontError } {
+    if doc.pages.is_empty() { fail .Invalid }
+    for font in doc.fonts { doc.file.embed(font, book)? }
+    let f = move doc.file
+    f.begin(doc.tree)
+    f.out.push_str("<< /Type /Pages /Count ${doc.pages.len()} /Kids [")
+    for page in doc.pages { f.out.push_str("$page 0 R ") }
+    f.out.push_str("] >>")
+    f.end()
+    let start = f.out.len()
+    let n = f.offsets.len()
+    f.out.push_str("xref\n0 $n\n0000000000 65535 f \n")
+    for i in 1..n {
+        let offset = f.offsets[i]
+        if offset == 0 || offset >= 10000000000 { fail .Limit }
+        let digits = "$offset"
+        let zeros = "0000000000"
+        f.out.push_str(zeros[digits.len()..10])
+        f.out.push_str(digits)
+        f.out.push_str(" 00000 n \n")
+    }
+    f.out.push_str("trailer\n<< /Size $n /Root ${doc.root} 0 R /Info ${doc.info} 0 R >>\nstartxref\n$start\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move f.out)
+}
