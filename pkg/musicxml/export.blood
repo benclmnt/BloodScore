@@ -1,0 +1,164 @@
+namespace ms_musicxml
+
+/// MusicXML 4.0 partwise. For a compressed file wrap the result with pack().
+pub fn encode(s: ms_score.Score, options: ExportOptions) -> Vec<u8> fails { Error } {
+    if s.parts.is_empty() || !s.first_measure().ok() { fail .NotScore }
+    let divisions = calc_divisions(s)?
+    let w = Writer {}
+    start_score(mut w)
+    let meta = Map.new<str, str>()
+    for pair in s.meta { meta.insert(pair.0.clone(), pair.1.clone()) }
+    write_metadata(mut w, meta, options)
+    begin(mut w, "part-list")
+    for i in 0..s.parts.len() { write_score_part(mut w, s.parts[i], i + 1) }
+    end(mut w, "part-list")
+    for i in 0..s.parts.len() {
+        begin(mut w, "part id=\"P${i + 1}\"")
+        write_measures(mut w, s, s.parts[i], divisions)?
+        end(mut w, "part")
+    }
+    finish_score(mut w)
+}
+
+// Segment onsets and ends span all differences traversed by backup/forward.
+// Their LCM, together with the actual note lengths, works across every part.
+priv fn calc_divisions(s: ms_score.Score) -> i32 fails { Error } {
+    let div: i32 = 1
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) { continue }
+        div = include_length(div, s.measure(m).ticks)?
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            div = include_length(div, s.segment(seg).rtick)?
+            for track in 0..s.ntracks() {
+                let id = s.el(seg, track)
+                if id.ok() && s.kind(id).is_chord_rest() { div = include_length(div, s.actual_ticks(id))? }
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    div
+}
+
+priv fn at_start(s: ms_score.Score, m: ms_score.ItemId, ty: ms_score.SegType, track: u64) -> ms_score.ItemId {
+    let seg = s.find_segment(m, ty, ms_score.FRACTION_ZERO)
+    if seg.ok() { s.el(seg, track) } else { ms_score.NO_ITEM }
+}
+
+priv fn write_attributes(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_score.Part, first: bool, div: i32) {
+    let track = p.staff * ms_score.VOICES
+    let key = at_start(s, m, ms_score.SEG_KEY_SIG, track)
+    let time = at_start(s, m, ms_score.SEG_TIME_SIG, track)
+    let header = s.find_segment(m, ms_score.SEG_HEADER_CLEF, ms_score.FRACTION_ZERO)
+    let clefs = if header.ok() { header } else { s.find_segment(m, ms_score.SEG_CLEF, ms_score.FRACTION_ZERO) }
+    if !first && !key.ok() && !time.ok() && !clefs.ok() { return }
+    begin(mut w, "attributes")
+    if first { integer(mut w, "divisions", div.to_i64()) }
+    if key.ok() { write_key(mut w, s.key_sigs[s.at(key)]) }
+    else if first { write_key(mut w, ms_score.KeySig { key: 0, concert: 0 }) }
+    if time.ok() { write_time(mut w, s.time_sigs[s.at(time)]) }
+    if first && p.staves > 1 { integer(mut w, "staves", p.staves.to_i64()) }
+    for i in 0..p.staves {
+        let id = if clefs.ok() { s.el(clefs, track + i * ms_score.VOICES) } else { ms_score.NO_ITEM }
+        let number = if p.staves > 1 { i + 1 } else { 0 }
+        if id.ok() && (first || !s.is_generated(id)) {
+            let c = s.clefs[s.at(id)]
+            write_clef(mut w, if c.transposing is .Invalid { c.concert } else { c.transposing }, number, s.is_visible(id))
+        } else if first && !p.instruments.is_empty() {
+            write_clef(mut w, s.clef(p.staff + i, s.measure(m).tick).transposing, number, false)
+        }
+    }
+    if first && !p.instruments.is_empty() { write_transpose(mut w, p.instrument_at(s.measure(m).tick).transpose) }
+    end(mut w, "attributes")
+}
+
+priv fn write_chord(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, ctx: NoteContext) {
+    let n = s.first_child(id)
+    for i in 0..s.chord_rest(id).notes.to_u64() {
+        write_note(mut w, s.chord_rest(id), s.note(n), ctx, i > 0)
+        n = s.next(n)
+    }
+}
+
+priv fn write_track(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_score.Part, local: u64, divisions: i32, mut cursor: ms_score.Fraction) fails { Error } {
+    let track = p.staff * ms_score.VOICES + local
+    let staff = if p.staves == 1 { 0 } else { local / ms_score.VOICES + 1 }
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        let id = s.el(seg, track)
+        let target = s.segment(seg).rtick
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        if !id.ok() || !s.kind(id).is_chord_rest() { continue }
+        write_move(mut w, cursor, target, divisions)
+        let len = s.actual_ticks(id)
+        let tuplet = s.chord_rest(id).tuplet
+        let ctx = NoteContext { duration: units(len, divisions), voice: local + 1, staff }
+        if tuplet.ok() {
+            ctx.ratio = s.tuplet(tuplet).ratio
+            ctx.start_tuplet = s.tuplet(tuplet).first_el == id
+            ctx.end_tuplet = s.tuplet(tuplet).last_el == id
+        }
+        let mode = s.chord_rest(id).beam_mode
+        if mode is .Mid | .End | .Begin16 | .Begin32 {
+            let previous = s.prev_chord_rest(id)
+            if previous.ok() { ctx.previous = s.chord_rest(previous).ty.hooks() }
+        }
+        if mode is .Mid | .Begin | .Begin16 | .Begin32 {
+            let next = s.next_chord_rest(id)
+            if next.ok() {
+                ctx.following = s.chord_rest(next).ty.hooks()
+                ctx.next_mode = s.chord_rest(next).beam_mode
+            }
+        }
+        if !p.instruments.is_empty() { ctx.transpose = p.instrument_at(s.tick(id)).transpose }
+        if s.kind(id) is .Chord {
+            let grace = s.after_notes(id)
+            while grace.ok() && s.kind(grace) is .Chord {
+                if !s.chord_rest(grace).grace.is_after() { write_chord(mut w, s, grace, ctx) }
+                grace = s.next(grace)
+            }
+            write_chord(mut w, s, id, ctx)
+            grace = s.after_notes(id)
+            while grace.ok() && s.kind(grace) is .Chord {
+                if s.chord_rest(grace).grace.is_after() { write_chord(mut w, s, grace, ctx) }
+                grace = s.next(grace)
+            }
+        } else { write_rest(mut w, s.chord_rest(id), ctx) }
+        cursor = advance(target, len)?
+    }
+}
+
+priv fn write_measures(mut w: Writer, s: ms_score.Score, p: ms_score.Part, divisions: i32) fails { Error } {
+    let first = true
+    let number: i32 = 1
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) { continue }
+        let bar = s.measure(m)
+        opening(mut w, "measure")
+        attribute(mut w, "number", if first && bar.irregular { "0" } else { "$number" })
+        if bar.irregular { attribute(mut w, "implicit", "yes") }
+        if !bar.irregular { number += 1 }
+        enter(mut w)
+        if bar.repeat_start { write_barline(mut w, ms_score.BarLine { ty: .StartRepeat }, "left", true, 2) }
+        write_attributes(mut w, s, m, p, first, divisions)
+        let cursor = ms_score.FRACTION_ZERO
+        for local in 0..p.staves * ms_score.VOICES {
+            write_track(mut w, s, m, p, local, divisions, mut cursor)?
+        }
+        write_move(mut w, cursor, bar.ticks, divisions)
+        let end_seg = s.find_segment(m, ms_score.SEG_END_BAR_LINE, bar.ticks)
+        let line = if end_seg.ok() { s.el(end_seg, p.staff * ms_score.VOICES) } else { ms_score.NO_ITEM }
+        if bar.repeat_end { write_barline(mut w, ms_score.BarLine { ty: .EndRepeat }, "right", true, bar.repeat_count) }
+        else if line.ok() { write_barline(mut w, s.bar_lines[s.at(line)], "right", s.is_visible(line), 2) }
+        end(mut w, "measure")
+        first = false
+    }
+}
+
+test "musicXmlIoTest: decode, export, reimport and export a whole note" {
+    let xml_data = "<score-partwise><part-list><score-part id='a'><part-name>Music</part-name></score-part></part-list><part id='a'><measure><attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>G</sign></clef></attributes><note><pitch><step>C</step><octave>4</octave></pitch><type>whole</type></note></measure></part></score-partwise>"
+    let opts = ExportOptions { debug: true }
+    let a = encode(decode(xml_data)?, opts)?
+    assert std.text.from_utf8(a)?.contains("<duration>4</duration>\n        <voice>1</voice>\n        <type>whole</type>")
+    assert encode(decode(a)?, opts)? == a
+}
