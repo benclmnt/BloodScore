@@ -1,0 +1,179 @@
+namespace ms_musicxml
+
+// Slurs and ties share a line style, carried only on the start notation.
+priv fn read_arc_style(mut s: ms_score.Score, id: ms_score.ItemId, d: Document, node: u64, hidden: bool) {
+    let line: ms_score.SlurStyleType = match d.attr(node, "line-type") {
+        "dotted" => .Dotted, "dashed" => .Dashed, _ => .Solid
+    }
+    if !(line is .Solid) { s.put(id, .SlurStyleType, .Int(line.to_int())) }
+    let orientation = d.attr(node, "orientation")
+    let placement = d.attr(node, "placement")
+    if orientation == "over" || placement == "above" { s.put(id, .SlurDirection, .Int(ms_score.DirectionV.Up.to_int())) }
+    else if orientation == "under" || placement == "below" { s.put(id, .SlurDirection, .Int(ms_score.DirectionV.Down.to_int())) }
+    if hidden { s.put(id, .Visible, .Bool(false)) }
+    read_color(mut s, id, d.attr(node, "color"))
+}
+
+priv fn write_arc_style(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    let line = ms_score.SlurStyleType.from_int(s.get_int(id, .SlurStyleType)) ?? .Solid
+    if line is .Dotted { attribute(mut w, "line-type", "dotted") }
+    else if line is .Dashed | .WideDashed { attribute(mut w, "line-type", "dashed") }
+    let direction = ms_score.DirectionV.from_int(s.get_int(id, .SlurDirection)) ?? .Auto
+    if !(direction is .Auto) {
+        attribute(mut w, "orientation", if direction is .Up { "over" } else { "under" })
+        attribute(mut w, "placement", if direction is .Up { "above" } else { "below" })
+    }
+    write_color(mut w, s.color(id))
+}
+
+@derive(Copy)
+priv struct SlurPoint {
+    chord: ms_score.ItemId = ms_score.NO_ITEM
+    node: u64 = 0
+    tick: ms_score.Fraction = ms_score.FRACTION_ZERO
+    start: bool = false
+    hidden: bool = false
+}
+
+// MusicXmlParserNotations::addSlur. Either endpoint can arrive first when
+// voices cross. Allocate a spanner only after both endpoints are known.
+priv fn read_slurs(mut s: ms_score.Score, mut slots: [SlurPoint; 16], d: Document, tag: TimedTag, m: ms_score.ItemId, chord: ms_score.ItemId) fails { Error } {
+    let notes = d.children(tag.node)
+    while notes.next(d) is .Some(group) {
+        if !d.named(group, "notations") { continue }
+        let it = d.children(group)
+        while it.next(d) is .Some(i) {
+            if !d.named(i, "slur") { continue }
+            let kind = d.attr(i, "type")
+            if !(kind is "start" | "stop") { continue }
+            let number = std.num.parse_i64(d.attr(i, "number")) ?? 1
+            if number < 0 || number > slots.len().to_i64() { continue }
+            let index = if number == 0 { 0 } else { number.to_u64() - 1 }
+            let prev = slots[index]
+            let point = SlurPoint { chord, node: i, tick: advance(s.measure(m).tick, tag.at)?, start: kind == "start", hidden: d.attr(group, "print-object") == "no" }
+            if !prev.chord.ok() { slots[index] = point; continue }
+            if point.start == prev.start { continue }
+            slots[index] = SlurPoint {}
+            let (a, b) = if prev.start { (prev, point) } else { (point, prev) }
+            if a.tick > b.tick || a.chord == b.chord { continue }
+            let id = s.create(.Slur, s.track(a.chord))
+            let row = s.at(id)
+            let second = s.track(b.chord).to_u16()
+            s.spans[row] = ms_score.Spanner { tick: a.tick, ticks: b.tick.sub(a.tick).reduced(), track2: second,
+                start: a.chord, end: b.chord, anchor: .Chord }
+            if prev.start { read_arc_style(mut s, id, d, a.node, a.hidden) }
+            s.add_spanner(id)
+        }
+    }
+}
+
+// Reconstruct the grips from the center of the engraved slur outline.
+// slurTieBezier truncates the spatium to an integer before scaling.
+@derive(Copy)
+priv struct SlurGrips {
+    start: ms_geom.Point
+    end: ms_geom.Point
+}
+
+priv fn store_slur(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId, arc: ms_layout.Arc) {
+    let sp = s.spatium(id).to_i32()
+    if sp <= 0 { return }
+    let scale = 10.0 / sp.to_f64()
+    let a = arc.outer.p2.add(arc.inner.p3).mul(0.5).sub(arc.outer.p1).mul(scale)
+    let b = arc.outer.p3.add(arc.inner.p2).mul(0.5).sub(arc.outer.p4).mul(scale)
+    let first = if g.grips.lookup(id) is .Some(old) { old.start } else { a }
+    g.grips.insert(id, SlurGrips { start: first, end: b })
+}
+
+@derive(Copy)
+priv struct SlurEnd {
+    id: ms_score.ItemId
+    start: bool
+    next: u32
+}
+
+// findFirstChordRest: simultaneous notes only have an ordering for grace
+// groups. Grace chords are linked in the order in which they are played.
+priv fn slur_order(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> Option<bool> {
+    if !a.ok() || !b.ok() || !s.kind(a).is_chord_rest() || !s.kind(b).is_chord_rest() { return .None }
+    let ta = s.tick(a)
+    let tb = s.tick(b)
+    if ta != tb { return .Some(ta < tb) }
+    if s.kind(a) is .Rest || s.kind(b) is .Rest || a == b { return .None }
+    let ga = s.chord_rest(a).grace
+    let gb = s.chord_rest(b).grace
+    if ga is .Normal && gb is .Normal { return .None }
+    if ga.is_after() != gb.is_after() { return .Some(gb.is_after()) }
+    if ga is .Normal || gb is .Normal { return .Some(gb is .Normal) }
+    let next = s.next(a)
+    while next.ok() && next != b { next = s.next(next) }
+    .Some(next.ok())
+}
+
+// Index just the two endpoints, rather than scanning every spanner at
+// every chord. Prepend in reverse to keep equal-tick score order.
+priv fn index_slurs(mut g: Geometry, s: ms_score.Score) {
+    let i = s.spanners.len()
+    while i > 0 {
+        i -= 1
+        let id = s.spanners[i]
+        if !(s.kind(id) is .Slur) || s.is_generated(id) { continue }
+        let span = s.spanner(id)
+        let first = slur_order(s, span.start, span.end) ?? continue
+        for chord in [span.start, span.end] {
+            let row = s.at(chord)
+            g.ends.push(SlurEnd { id, start: (chord == span.start) == first, next: g.chords[row].slur })
+            g.chords[row].slur = g.ends.len().to_u32()
+        }
+    }
+}
+
+// SlurHandler reserves the first free number on first encounter, including
+// a stop in an earlier voice, and releases it on the matching endpoint.
+priv fn write_slurs(mut w: Writer, s: ms_score.Score, head: u32) {
+    for start in [false, true] {
+        let at = head
+        while at != 0 {
+            let e = w.geo.ends[at - 1]
+            at = e.next
+            if start != e.start { continue }
+            let slot = w.slurs.len()
+            for i in 0..w.slurs.len() {
+                if w.slurs[i] == e.id { slot = i; break }
+                if !w.slurs[i].ok() && slot == w.slurs.len() { slot = i }
+            }
+            if slot == w.slurs.len() { continue }
+            w.slurs[slot] = if w.slurs[slot].ok() { ms_score.NO_ITEM } else { e.id }
+            opening(mut w, if start { "slur type=\"start\"" } else { "slur type=\"stop\"" })
+            if start { write_arc_style(mut w, s, e.id) }
+            else { attribute(mut w, "number", "${slot + 1}") }
+            if w.geo.grips.lookup(e.id) is .Some(grips) {
+                let point = if start { grips.start } else { grips.end }
+                attribute(mut w, "bezier-x", ms_mscx.number_text(point.x))
+                attribute(mut w, "bezier-y", ms_mscx.number_text(-point.y))
+            }
+            if start { attribute(mut w, "number", "${slot + 1}") }
+            w.buf.push_str("/>\n")
+        }
+    }
+}
+
+test "testSlurs: a stop in an earlier voice reserves a number until its start" {
+    let pitch = "<pitch><step>C</step><octave>4</octave></pitch><duration>1</duration>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes><note>$pitch<voice>1</voice></note><note>$pitch<voice>1</voice><notations><slur type='stop' number='5'/></notations></note><backup><duration>2</duration></backup><note>$pitch<voice>2</voice><notations><slur type='start' number='5'/></notations></note><note>$pitch<voice>2</voice></note></measure></part></score-partwise>")?
+    assert s.spanners.len() == 1
+    let span = s.spanner(s.spanners[0])
+    assert span.ticks == ms_score.Fraction.new(1, 4) && s.track(span.start) == 1 && span.track2 == 0
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.find("<slur type=\"stop\" number=\"1\"/>")? < text.find("<slur type=\"start\" number=\"1\"/>")?
+}
+
+test "testSlurTieLineStyle: duplicate starts are ignored and stops free their slots before starts" {
+    let note = "<note><pitch><step>C</step><octave>4</octave></pitch><type>quarter</type><notations>"
+    let end = "</notations></note>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$note<slur type='start' line-type='dotted' placement='below'/><slur type='start'/><slur type='start' number='3'/>$end$note<slur type='stop'/><slur type='start' line-type='dashed'/>$end$note<slur type='stop' number='3'/><slur type='stop'/>$end</measure></part></score-partwise>")?
+    assert s.spanners.len() == 3
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("line-type=\"dotted\" orientation=\"under\" placement=\"below\" number=\"1\"")
+    assert text.contains("<slur type=\"start\" number=\"2\"/>") && text.contains("line-type=\"dashed\" number=\"1\"")
+}
