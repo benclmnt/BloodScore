@@ -31,18 +31,20 @@ priv fn near(a: ms_geom.Point, b: ms_geom.Point) -> bool {
 }
 
 // Invert degree elevation at both ends. Split until the two estimates for
-// the same quadratic control agree to within three design units.
+// the same quadratic control agree to within three design units. Qt emits
+// only the controls for the split pieces: TrueType implies a midpoint
+// between consecutive off-curve points. Keep just the cubic's final end.
 priv fn Contours.reduce(mut c: Contours, a: ms_geom.Point, b: ms_geom.Point, d: ms_geom.Point, e: ms_geom.Point, depth: u64) fails { FontError } {
     if depth > 16 || c.points.len() >= 65534 { fail .Limit }
     let left = b.add(half(b, a.neg()))
     let right = d.add(half(d, e.neg()))
     if near(left, right) {
         let n = c.points.len()
-        if n >= 2 && c.points[n-1].flags == 1 && c.points[n-2].flags == 0 && near(half(c.points[n-2].pt, b), a) {
+        let start = c.contour_start()
+        if n >= start + 2 && c.points[n-1].flags == 1 && c.points[n-2].flags == 0 && near(half(c.points[n-2].pt, b), a) {
             let _ = c.points.pop() ?? fail .Invalid
         }
         c.points.push(TTPoint { pt: half(left, right), flags: 0 })
-        c.points.push(TTPoint { pt: e, flags: 1 })
         return
     }
     let ab = half(a, b)
@@ -55,11 +57,16 @@ priv fn Contours.reduce(mut c: Contours, a: ms_geom.Point, b: ms_geom.Point, d: 
     c.reduce(mid, bde, de, e, depth + 1)?
 }
 
-priv fn Contours.close(mut c: Contours) {
-    let start: u64 = if c.ends.is_empty() { 0 } else { c.ends[c.ends.len() - 1] + 1 }
+priv fn Contours.contour_start(c: Contours) -> u64 {
+    if c.ends.is_empty() { 0 } else { c.ends[c.ends.len() - 1] + 1 }
+}
+
+priv fn Contours.close(mut c: Contours, last: bool) {
+    let start = c.contour_start()
     let n = c.points.len()
     if n <= start { return }
-    if n > start + 1 && c.points[n - 1].flags == 1 && c.points[n - 1].pt.same(c.points[start].pt) {
+    // QFontSubset::convertPath keeps explicit closures of inner contours.
+    if (start == 0 || last) && n > start + 1 && c.points[n - 1].flags == 1 && c.points[n - 1].pt.same(c.points[start].pt) {
         let _ = c.points.pop() ?? return
     }
     c.ends.push(c.points.len() - 1)
@@ -79,14 +86,15 @@ priv fn Contours.convert(mut c: Contours, path: Path, scale: f64) fails { FontEr
             let d = tt_point(path.elements[i + 1].pt, scale)?
             let e = tt_point(path.elements[i + 2].pt, scale)?
             c.reduce(a, pt, d, e, 0)?
+            c.points.push(TTPoint { pt: e, flags: 1 })
             i += 3
         } else {
-            if el.kind == 0 { c.close() }
+            if el.kind == 0 { c.close(false) }
             c.points.push(TTPoint { pt, flags: 1 })
             i += 1
         }
     }
-    c.close()
+    c.close(true)
     if c.points.len() > 65535 || c.ends.len() > 32767 { fail .Limit }
 }
 
@@ -180,7 +188,14 @@ priv fn make_head(bounds: ms_geom.Rect, long_loca: bool) -> std.bytes.Bytes {
     head
 }
 
-priv fn make_subset(face: FontFace, ids: [u16]) -> Subset fails { FontError } {
+// QCoreTextFontEngine::getUnscaledGlyph converts the first size used by
+// the PDF subset to QFixed pixels, then back to QFixed design units.
+priv fn subset_metric(value: f64, units: f64, pixels: f64) -> f64 {
+    let raw = fixed(value * pixels / units)
+    (fixed(raw * (units / pixels)) * SUBSET_EM / units).round()
+}
+
+priv fn make_subset(face: FontFace, ids: [u16], pixels: f64) -> Subset fails { FontError } {
     if ids.is_empty() || ids.len() > 65535 || ids[0] != 0 { fail .Invalid }
     let scale = SUBSET_EM / face.units.to_f64()
     let contours = Contours {}
@@ -199,11 +214,11 @@ priv fn make_subset(face: FontFace, ids: [u16]) -> Subset fails { FontError } {
         bounds.unite(contours.encode(mut glyf))
         max_points = std.num.max(max_points, contours.points.len())
         max_contours = std.num.max(max_contours, contours.ends.len())
-        let advance = (face.advance(id) * scale).round()
+        let advance = subset_metric(face.advance(id), face.units.to_f64(), pixels)
         if advance > 65535.0 { fail .Limit }
         max_width = std.num.max(max_width, advance.to_u16())
         hmtx.push_u16_be(advance.to_u16())
-        hmtx.push_u16_be(short_bits((left_bearing(face, id) * scale).round()))
+        hmtx.push_u16_be(short_bits(subset_metric(left_bearing(face, id), face.units.to_f64(), pixels)))
         widths.push((advance * 1000.0 / SUBSET_EM).round().to_u16())
     }
     offsets.push(glyf.len())
@@ -247,11 +262,31 @@ priv fn make_subset(face: FontFace, ids: [u16]) -> Subset fails { FontError } {
     Subset { bytes: std.bytes.Bytes.into_vec(move out), widths, bounds }
 }
 
+// Extracted from the Bravura subset in MuseScore 4.7.8's accidental-4 PDF.
+test "QFontSubset Bravura cubic splits have implicit midpoints and size-dependent widths" {
+    provide { std.sys.Host } {
+        let face = FontFace.parse(std.sys.Fs.read("pkg/draw/fonts/Bravura.otf")?)?
+        let ids: Vec<u16> = [0, face.glyph_index(0xe050), face.glyph_index(0xe084)]
+        let subset = make_subset(face, ids, 331.0)?
+        let glyf = table_bytes(subset.bytes, 0x676c7966)?
+        let loca = table_bytes(subset.bytes, 0x6c6f6361)?
+        let hmtx = table_bytes(subset.bytes, 0x686d7478)?
+        assert word(hmtx, 4) == 1374 && word(hmtx, 8) == 962
+        let g = TTGlyph {}
+        read_tt(mut g, glyf, loca, false, 1, 0, hmtx, 3)?
+        assert g.points.len() == 202 && g.ends.len() == 4
+        assert g.ends[0] == 114 && g.ends[1] == 133 && g.ends[2] == 188
+        for i in 4..8 { assert g.points[i].flags & 1 == 0 }
+        assert g.points[5].pt.same(ms_geom.Point.new(1005.0, -1141.0))
+        assert g.points[6].pt.same(ms_geom.Point.new(1111.0, -1336.0))
+    }
+}
+
 test "QFontSubset MScore notehead from accidental-1 PDF" {
     provide { std.sys.Host } {
         let face = FontFace.parse(std.sys.Fs.read("pkg/draw/fonts/MScore.otf")?)?
         let ids: Vec<u16> = [0, face.glyph_index(0xe0a4)]
-        let subset = make_subset(face, ids)?
+        let subset = make_subset(face, ids, 331.0)?
         assert subset.widths[1] == 328
         assert checksum(subset.bytes) == 0xb1b0afba
         let glyf = table_bytes(subset.bytes, 0x676c7966)?
