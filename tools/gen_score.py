@@ -468,6 +468,24 @@ def gen_accidentals():
     write("gen_accidentals.blood", "".join(out))
 
 
+def gen_clefs():
+    rows = re.findall(r"\{ ClefType::(\w+),\s*(\d+),\s*(\d+),\s*\{([^}]*)\},\s*SymId::(\w+),\s*StaffGroup::(\w+)", src("dom/clef.cpp"))
+    types = [k for k, _ in parse_enum("types/types.h", "ClefType") if k not in ("INVALID", "MAX")]
+    if [r[0] for r in rows] != types:
+        sys.exit("clefs: the table is not in the order of the enum")
+    out = [f"/// By `ClefType` index (dom/clef.cpp); an invalid clef counts as a treble clef.\npub const CLEFS: [ClefInfo; {len(rows) + 1}] = [\n"]
+    for _, line, offset, keys, sym, group in [rows[0]] + rows:
+        k = [x.strip() for x in keys.split(",")]
+        out.append(f"    ClefInfo {{ line: {line}, top: {offset}, sharps: [{', '.join(k[:7])}], flats: [{', '.join(k[7:])}], "
+                   f"sym: .{camel(sym)}, group: .{camel(group)} }},\n")
+    out.append("]\n")
+    table = re.search(r"accTable\[\] = \{(.*?)\};", src("dom/key.cpp"), re.S).group(1)
+    syms = re.findall(r"SymId::(\w+)", table)
+    out.append("\n/// Neighbours are a sharp apart; `NoSym` ends each row (dom/key.cpp). For custom key signatures.\n"
+               f"const KEY_SYMS: [SymId; {len(syms)}] = [\n" + "".join(f"    .{camel(x)},\n" for x in syms) + "]\n")
+    write("gen_clefs.blood", "".join(out))
+
+
 def call_args(text, start):
     """Arguments of the call whose "(" is at `start`, split at top-level commas."""
     args, depth, cur, quoted = [], 0, "", False
@@ -683,6 +701,7 @@ gen_props()
 gen_style()
 gen_element_styles()
 gen_accidentals()
+gen_clefs()
 gen_staff_types()
 gen_drumset()
 gen_dynamics()
