@@ -49,7 +49,27 @@ pub fn FontMetrics.measure(fm: FontMetrics, text: str) -> TextMeasure {
 }
 
 @derive(Copy)
-pub struct PositionedGlyph { pub id: u16, priv level: u8 = 0, priv flags: u8 = 0, priv adjust: i32 = 0, pub x: f64, pub y: f64 = 0.0, pub start: u64, pub end: u64 }
+pub struct PositionedGlyph { pub id: u16, priv level: u8 = 0, priv flags: u8 = 0, priv fallback: u8 = 0, pub x: f64, pub y: f64 = 0.0, pub start: u64, pub end: u64 }
+
+// Invisible engines borrow a space from the primary face. A visible
+// fallback owns its glyph ids, scale and outline cache entries.
+priv fn PositionedGlyph.face(g: PositionedGlyph, primary: u8) -> u8 {
+    if g.fallback >= FIRST_OUTLINE { g.fallback } else { primary }
+}
+
+priv fn FontMetrics.for_face(fm: FontMetrics, index: u8) -> FontMetrics {
+    if index == fm.index { return fm }
+    let other = font_metrics(index, fm.pixels)
+    other.synthetic_italic = (fm.synthetic_italic || italic_face(fm.index)) && !italic_face(index)
+    other
+}
+
+fn face_run(run: [PositionedGlyph], fm: FontMetrics, at: u64, end: u64) -> (FontMetrics, u64) {
+    let index = run[at].face(fm.index)
+    let next = at + 1
+    while next < end && run[next].face(fm.index) == index { next += 1 }
+    (fm.for_face(index), next)
+}
 
 pub fn FontMetrics.shape(fm: FontMetrics, text: str, mut run: Vec<PositionedGlyph>) -> TextMeasure {
     let spans: Vec<DirectionSpan> = []
@@ -236,8 +256,15 @@ priv fn GlyphBounds.engine(mut b: GlyphBounds, ascent: f64, descent: f64) {
     b.height = b.height.max(b.ascent + descent)
 }
 
+priv fn fallback_row(code: u32, index: u8, data: str, chars: u64) -> (u8, u16) {
+    let at = record_at(data, 0, chars, GLYPH_BYTES, 3, code.to_u64())
+    if at == data.len() { return (0, 0) }
+    (index, (at / GLYPH_BYTES).to_u16())
+}
+
 // Different widths within Helvetica or Hiragino share one engine run.
 priv fn fallback_engine(index: u8) -> u8 {
+    if index >= FIRST_OUTLINE { return index }
     if index > IDEOGRAPHIC_SPACE { return IDEOGRAPHIC_SPACE + 1 }
     if index >= FIRST_SPACE && index < IDEOGRAPHIC_SPACE { FIRST_SPACE } else { index }
 }
@@ -347,7 +374,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         } else {
             let g = run[pos]
             let new_item = pos == 0 || g.level != level || g.flags & SCRIPT_BREAK != 0
-            let fallback = g.flags >> ENGINE_SHIFT
+            let fallback = g.fallback
             let next_engine = fallback_engine(fallback)
             let new_engine = items && (new_item || engine != next_engine)
             if new_engine {
@@ -365,13 +392,20 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             }
             pos += 1
             if engine != 0 {
-                // Emit the primary's blank space at an explicit origin. PDF
-                // retains the source bytes; no system outline is needed.
-                let width = bounds.fallback(fm, fallback, new_engine, advance - measured.advance)
+                let at = g.id.to_u64() * GLYPH_BYTES
+                let (id, width) = if engine >= FIRST_OUTLINE {
+                    let other = fm.for_face(engine)
+                    if new_engine { bounds.engine(other.ascent, other.descent) }
+                    let table = outline_data(engine)
+                    let w = fixed(signed_metric(table, at + 6) * other.scale)
+                    bounds.add(glyph_box(table, at, other.scale, other.synthetic_italic), advance - measured.advance, w, w)
+                    (unpack(table, at + 3, 3).to_u16(), w)
+                } else {
+                    (unpack(data, at + 3, 3).to_u16(), bounds.fallback(fm, fallback, new_engine, advance - measured.advance))
+                }
                 if emit {
-                    let id = unpack(data, g.id.to_u64() * GLYPH_BYTES + 3, 3).to_u16()
                     let x = if level & 1 != 0 { -advance - width } else { advance }
-                    run[used] = PositionedGlyph { id, x, start: g.start, end: g.end, level, flags: g.flags }
+                    run[used] = PositionedGlyph { id, x, start: g.start, end: g.end, level, flags: g.flags, fallback }
                     used += 1
                 }
                 advance += width
@@ -426,7 +460,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         let origin = advance
         if face.context != 0 {
             origin += adjustment(run[pos - 1].x, fm.scale)
-            adjust = adjustment(run[pos - 1].adjust.to_f64(), fm.scale)
+            adjust = adjustment(run[pos - 1].y, fm.scale)
         }
         if emit {
             let x = if rtl { -origin - width - adjust } else { origin }
