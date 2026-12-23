@@ -86,8 +86,13 @@ tools/land.sh                    # rebase on main, gate on check+test, fast-forw
 Each worker has its own git worktree under `../muse-wt/<name>` on branch `w/<name>`; `tools/worker.sh`
 starts one session after another with a fresh context, so `TASKS.md` is your memory.
 1. Read your section: open items, your last `Next:` note, items added for you (`(from Wn)`, `(review)`).
-2. Fix your open `(review)` items first, before new work, so mistakes don't spread into later code. Then work the
-   most valuable open items, porting from `reference/src` (the C++ and its tests).
+2. Priorities, in order:
+   1. Your open `(review)` items, so mistakes don't spread into later code.
+   2. **Parity**: make `tools/compare.sh` pass for the formats you own, on the vtest corpus and the
+      `src/src/**/tests/data` fixtures. Pick the failures that affect the most scores first; port from
+      `reference/src` (the C++ and its tests).
+   3. Everything else: new formats and features ("Later"), then performance. Don't start a new importer or a speed-up
+      while your formats still fail `compare.sh`; perf work is for when a format already matches.
 3. Commit liberally; land at every milestone so others build on your work (`git rebase main` picks up theirs).
 4. Keep going as long as you can. Before you stop: commit, tick what passes, leave a short `Next:` note, land.
 
