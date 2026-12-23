@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 
@@ -101,6 +102,9 @@ app = QGuiApplication([])
 dev = QImage(1, 1, QImage.Format.Format_RGB32)
 dev.setDotsPerMeterY(round(1200 / .0254))
 defaults = {}
+dimensions = {}
+record_size = 3 + 4 + 4 * 3 + 3 + 1
+lines.append(f'priv const GLYPH_RECORD_SIZE: u64 = {record_size}')
 for _, family, path in faces:
     file = fonts / path
     meta, = [p for p in file.parent.glob('*.json') if 'Text' not in p.name]
@@ -137,21 +141,25 @@ for _, family, path in faces:
         if not code or not box.isValid():
             index += pack(0, 2)
             continue
-        assert len(records) % 35 == 0
-        index += pack(1 + len(records) // 35, 2)
+        assert len(records) % record_size == 0
+        index += pack(1 + len(records) // record_size, 2)
         records += pack(code, 3) + pack(round(metrics.horizontalAdvance(chr(code)) * 64), 4)
         for x in (box.x(), box.y(), box.width(), box.height()):
-            records += signed(x / 4, 6, 1_000_000)
+            # Preserve Qt's rounded *size* as well as the origin. Fractional
+            # curve extrema affect both spring spacing and 26.6 snapping.
+            bits, = struct.unpack('>Q', struct.pack('>d', x / 4))
+            records += pack(dimensions.setdefault(bits, len(dimensions)), 3)
         start = len(points) // 11
         for i, key in enumerate(anchors):
             if key in anchor_data.get(name, {}):
                 x, y = anchor_data[name][key]
                 points += pack(i, 1) + signed(x, 5, 10_000_000) + signed(-y, 5, 10_000_000)
         records += pack(start, 3) + pack(len(points) // 11 - start, 1)
-    print(f'{family}: {len(records)//35} glyphs, {len(points)//11} anchors')
+    print(f'{family}: {len(records)//record_size} glyphs, {len(points)//11} anchors')
     table(tag(family).upper(), index + records + points)
     lines.append(f'priv const {tag(family).upper()}_ANCHORS: u64 = {len(index)+len(records)}')
 
+table('GLYPH_DIMENSIONS', ''.join(pack(bits, 11) for bits in dimensions))
 lines += ['', 'priv fn lookup(f: MusicFont, id: u64) -> Glyph {', '    match f {']
 for _, family, _ in faces:
     ident = tag(family).upper()
