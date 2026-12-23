@@ -1,0 +1,168 @@
+namespace ms_midi
+
+// MidiBeat::findBeatLocations tests both salience functions and ranks
+// the resulting beat grids against the metric accents in complete bars.
+priv struct BeatGrid {
+    beats: Vec<i64> = []
+    meter: ms_score.Fraction = ms_score.FRACTION_ZERO
+    rank: f64 = -1.0
+    rate: f64 = 0.0
+}
+
+priv fn performance_rate(file: File, tracks: [Performance]) -> f64 {
+    // MidiTempo::findBasicTempo ignores the conductor-only track here.
+    for t in tracks {
+        let source: view Track = file.tracks[t.source]
+        for e in source.events {
+            if e.status == 0xff && e.a == 0x51 && e.size == 3 {
+                let micros = tempo_micros(source.payload(e))
+                if micros > 0 { return 1000000.0 / micros.to_f64() * ms_score.DIVISION.to_f64() }
+            }
+        }
+    }
+    ms_score.DEFAULT_TEMPO * ms_score.DIVISION.to_f64()
+}
+
+priv fn chord_pulses(notes: [Attack], groups: [Group], rate: f64, velocity_only: bool, mut pulses: Vec<Pulse>) {
+    pulses.clear()
+    for g in groups {
+        let velocity: i64 = 0
+        let pitch: i64 = 72
+        for j in g.first..g.end {
+            velocity += notes[j].velocity.to_i64()
+            pitch = std.num.min(pitch, notes[j].pitch.to_i64())
+        }
+        let salience = std.num.max(1, velocity).to_f64()
+        if !velocity_only { salience = g.longest.to_f64() / rate * (84i64 - std.num.max(48, pitch)).to_f64() * salience.ln() }
+        pulses.push(Pulse { time: g.on.to_f64() / rate, salience })
+    }
+}
+
+// Extrapolate whole bars at either end, preserving the phase of the
+// first detected beat. Keep the extrapolated beats in the tempo average.
+priv fn extend_beats(ticks: [i64], first: i64, last: i64, count: i64) -> Vec<i64> fails { Error } {
+    let end = ticks.len() - 1
+    let head = (ticks[1] - ticks[0]) * count
+    let tail = (ticks[end] - ticks[end - 1]) * count
+    let before = (std.num.max(0, ticks[0] - first) + head - 1) / head * count
+    let after = (std.num.max(0, last - ticks[end]) + tail - 1) / tail * count
+    if (before + after).to_u64() + ticks.len() > 4000000 { fail .TooLarge }
+    let result: Vec<i64> = Vec.with_capacity((before + after).to_u64() + ticks.len())
+    for j in 0..before { result.push(ticks[0] - (before - j) * (ticks[1] - ticks[0])) }
+    for tick in ticks { result.push(tick) }
+    for j in 0..after { result.push(ticks[end] + (j + 1) * (ticks[end] - ticks[end - 1])) }
+    result
+}
+
+priv fn match_rank(beats: [i64], events: [Pulse], rate: f64, sig: ms_score.Fraction, count: u64) -> f64 {
+    let metric = metric_for(sig)
+    let step = import_beat(sig)
+    let levels: Vec<i64> = []
+    for i in 0..count { levels.push(metric_level(metric, i.to_i64() * step)) }
+    let values: Vec<f64> = Vec.filled(count, -1.0)
+    let cursor: u64 = 0
+    let sum = 0.0
+    let bars = beats.len() / count
+    for bar in 0..bars {
+        let matched: i64 = 0
+        for i in 0..count {
+            let tick = beats[bar * count + i]
+            while cursor < events.len() && (events[cursor].time * rate).to_i64() < tick { cursor += 1 }
+            values[i] = -1.0
+            if cursor >= events.len() || (events[cursor].time * rate).to_i64() != tick { continue }
+            values[i] = events[cursor].salience
+            for j in 0..i {
+                if values[j] >= 0.0 && (values[j] < values[i]) == (levels[j] < levels[i]) { matched += 1 }
+            }
+        }
+        sum += matched.to_f64() / (count * (count - 1) / 2).to_f64()
+    }
+    sum / bars.to_f64()
+}
+
+priv fn beat_grid(notes: [Attack], groups: [Group], rate: f64, sig: ms_score.Fraction) -> BeatGrid fails { Error } {
+    let best = BeatGrid {}
+    if groups.len() < 2 { return best }
+    let last: i64 = 0
+    for g in groups { last = std.num.max(last, g.on + g.longest) }
+    let pulses: Vec<Pulse> = []
+    let periods: Vec<f64> = []
+    let ticks: Vec<i64> = []
+    let meters: Vec<ms_score.Fraction> = if sig.den == 4 && (sig.num == 4 || sig.num == 3) { [ms_score.Fraction.new(4,4),ms_score.Fraction.new(3,4)] } else { [sig] }
+    for velocity_only in [false,true] {
+        chord_pulses(notes, groups, rate, velocity_only, mut pulses)
+        if !velocity_only { periods = beat_periods(pulses)? }
+        if periods.is_empty() { break }
+        let times = track_beats(pulses, periods)?
+        if times.len() <= 8 { continue }
+        ticks.clear()
+        for time in times {
+            let tick = (time * rate).to_i64()
+            if ticks.is_empty() || tick > ticks[ticks.len() - 1] { ticks.push(tick) }
+        }
+        if ticks.len() < 2 { continue }
+        for meter in meters {
+            let count = meter.ticks().to_i64() / import_beat(meter)
+            if count < 2 || count.to_u64() > ticks.len() { continue }
+            let beats = extend_beats(ticks, groups[0].on, last, count)?
+            let rank = match_rank(beats, pulses, rate, meter, count.to_u64())
+            if rank > best.rank { best = BeatGrid { beats: move beats, meter, rank, rate } }
+        }
+    }
+    best
+}
+
+priv fn apply_beats(grid: BeatGrid, mut sigs: ms_score.SigMap, mut marks: Vec<Mark>) {
+    if grid.beats.is_empty() { return }
+    sigs.events.clear()
+    sigs.push(0, grid.meter, grid.meter)
+    let sum = 0.0
+    for i in 1..grid.beats.len() { sum += ms_score.DIVISION.to_f64() / (grid.beats[i] - grid.beats[i - 1]).to_f64() }
+    let bpm = (grid.rate / ms_score.DIVISION.to_f64() * (sum / (grid.beats.len() - 1).to_f64()) * 60.0).round().to_i32()
+    marks.clear()
+    marks.push(Mark { tick: 0, tag: 0x51, value: bpm })
+}
+
+// MidiBeat::adjustChordsToBeats / scaleOffTimes. Locate each release
+// independently; sustained notes may cross many beats of changing length.
+priv fn scaled_time(beats: [i64], tick: i64) -> i64 {
+    let lo: u64 = 0
+    let hi = beats.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if beats[mid] <= tick { lo = mid } else { hi = mid }
+    }
+    let length = beats[hi] - beats[lo]
+    let unit = GRID.minimum
+    let ppq = ms_score.DIVISION.to_i64()
+    lo.to_i64() * ppq + ((tick - beats[lo]) * (ppq / unit) + length / 2) / length * unit
+}
+
+priv fn align_beats(mut notes: Vec<Attack>, mut groups: Vec<Group>, beats: [i64]) {
+    if beats.is_empty() { return }
+    let count: u64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        g.on = scaled_time(beats, g.on)
+        g.shortest = std.i64.MAX
+        g.longest = 0
+        for j in g.first..g.end {
+            let length = std.num.max(GRID.minimum, scaled_time(beats, notes[j].off) - g.on)
+            notes[j].original = notes[j].on.to_i32()
+            notes[j].on = g.on
+            notes[j].off = g.on + length
+            g.shortest = std.num.min(g.shortest, length)
+            g.longest = std.num.max(g.longest, length)
+        }
+        if count > 0 && g.on == groups[count - 1].on {
+            let prev = groups[count - 1]
+            g.first = prev.first
+            g.shortest = std.num.min(g.shortest, prev.shortest)
+            g.longest = std.num.max(g.longest, prev.longest)
+            count -= 1
+        }
+        groups[count] = g
+        count += 1
+    }
+    groups.truncate(count)
+}

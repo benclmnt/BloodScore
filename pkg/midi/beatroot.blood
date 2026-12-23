@@ -1,0 +1,230 @@
+namespace ms_midi
+
+// BeatRoot (Induction, Agent, AgentList, BeatTracker), ported from
+// MuseScore's MIDI importer. Copyright 2011 Simon Dixon, Chris Cannam
+// and QMUL. GPL-2.0-or-later. Use indices into a shared history of
+// accepted attacks, so branching a phase hypothesis never copies a song.
+@derive(Copy)
+priv struct Pulse { time: f64, salience: f64 }
+
+@derive(Copy)
+priv struct Cluster { mean: f64, count: i64 = 1, score: i64 = 0 }
+
+priv const CLUSTER_WIDTH: f64 = 0.025
+
+priv fn add_interval(mut clusters: Vec<Cluster>, seconds: f64) {
+    let i: u64 = 0
+    while i < clusters.len() {
+        let delta = (clusters[i].mean - seconds).abs()
+        if delta < CLUSTER_WIDTH {
+            if i + 1 < clusters.len() && (clusters[i + 1].mean - seconds).abs() < delta { i += 1 }
+            let c = clusters[i]
+            clusters[i].mean = (c.mean * c.count.to_f64() + seconds) / (c.count + 1).to_f64()
+            clusters[i].count += 1
+            return
+        }
+        if clusters[i].mean > seconds { break }
+        i += 1
+    }
+    if clusters.len() >= 98 { return }
+    let j = clusters.len()
+    clusters.push(Cluster { mean: seconds })
+    while j > i { clusters[j] = clusters[j - 1]; j -= 1 }
+    clusters[i] = Cluster { mean: seconds }
+}
+
+// An integer multiple at a nearby tempo reinforces both hypotheses.
+priv fn multiple(a: f64, b: f64) -> i64 {
+    let ratio = a / b
+    let degree = (if ratio < 1.0 { 1.0 / ratio } else { ratio }).round_ties_even().to_i64()
+    if degree < 2 || degree > 8 { return 0 }
+    let d = degree.to_f64()
+    if ratio < 1.0 {
+        if (a * d - b).abs() < CLUSTER_WIDTH { return degree }
+    } else if (a - b * d).abs() < CLUSTER_WIDTH * d { return degree }
+    0
+}
+
+priv fn beat_periods(events: [Pulse]) -> Vec<f64> fails { Error } {
+    let clusters: Vec<Cluster> = []
+    let work: u64 = 0
+    for i in 0..events.len() {
+        for j in i+1..events.len() {
+            let delta = events[j].time - events[i].time
+            if delta > 2.5 { break }
+            work += 1
+            if work > 32000000 { fail .TooLarge }
+            if delta >= 0.07 { add_interval(mut clusters, delta) }
+        }
+    }
+    if clusters.is_empty() { return [] }
+    let i: u64 = 0
+    while i < clusters.len() {
+        let j = i + 1
+        while j < clusters.len() {
+            let a = clusters[i]
+            let b = clusters[j]
+            if b.mean - a.mean >= CLUSTER_WIDTH { break }
+            clusters[i].mean = (a.mean * a.count.to_f64() + b.mean * b.count.to_f64()) / (a.count + b.count).to_f64()
+            clusters[i].count += b.count
+            for k in j+1..clusters.len() { clusters[k - 1] = clusters[k] }
+            clusters.truncate(clusters.len() - 1)
+            j += 1
+        }
+        clusters[i].score = 10 * clusters[i].count
+        i += 1
+    }
+    // Induction seeds bestn with cluster zero before ranking all clusters.
+    let best: Vec<u64> = [0]
+    for k in 0..clusters.len() { best.push(k) }
+    best.sort_by { a, b => clusters[b].count.cmp(clusters[a].count) }
+    for a in 0..clusters.len() {
+        for b in a+1..clusters.len() {
+            let degree = multiple(clusters[a].mean, clusters[b].mean)
+            if degree == 0 { continue }
+            let weight = std.num.max(1, 6 - degree)
+            clusters[a].score += weight * clusters[b].count
+            clusters[b].score += weight * clusters[a].count
+        }
+    }
+    let periods: Vec<f64> = []
+    for k in 0..std.num.min(best.len(), 10) {
+        let c = clusters[best[k]]
+        let sum = c.mean * c.score.to_f64()
+        let weight = c.score
+        for other in clusters {
+            let d = multiple(c.mean, other.mean)
+            if d == 0 { continue }
+            let adjusted = if c.mean < other.mean { other.mean / d.to_f64() } else { other.mean * d.to_f64() }
+            sum += adjusted * other.score.to_f64()
+            weight += other.score
+        }
+        let period = sum / weight.to_f64()
+        while period < 0.3 { period *= 2.0 }
+        while period > 1.0 { period /= 2.0 }
+        periods.push(period)
+    }
+    periods
+}
+
+@derive(Copy)
+priv struct Phase {
+    id: u64
+    initial: f64
+    period: f64
+    time: f64 = -1.0
+    score: f64 = 0.0
+    last: u64 = std.u64.MAX
+}
+
+@derive(Copy)
+priv struct Accepted { time: f64, previous: u64 }
+
+priv fn Phase.accept(mut p: Phase, event: Pulse, error: f64, mut history: Vec<Accepted>) {
+    history.push(Accepted { time: event.time, previous: p.last })
+    p.last = history.len() - 1
+    p.time = event.time
+    if (p.initial - p.period - error / 50.0).abs() < 0.2 * p.initial { p.period += error / 50.0 }
+    let margin = p.initial * (if error > 0.0 { 0.3 } else { -0.15 })
+    p.score += (1.0 - 0.5 * error / margin) * event.salience
+}
+
+priv fn prune_phases(mut phases: Vec<Phase>) {
+    phases.sort_by { a, b =>
+        if a.period < b.period { .Less } else if a.period > b.period { .Greater } else { a.id.cmp(b.id) }
+    }
+    let keep: u64 = 0
+    for i in 0..phases.len() {
+        let p = phases[i]
+        if p.score < 0.0 { continue }
+        for j in i+1..phases.len() {
+            if phases[j].period - p.period > 0.02 { break }
+            if (p.time - phases[j].time).abs() > 0.04 { continue }
+            if p.score < phases[j].score { p.score = -1.0; break }
+            phases[j].score = -1.0
+        }
+        if p.score >= 0.0 { phases[keep] = p; keep += 1 }
+    }
+    phases.truncate(keep)
+}
+
+priv fn track_beats(events: [Pulse], periods: [f64]) -> Vec<f64> fails { Error } {
+    let phases: Vec<Phase> = []
+    let next: Vec<Phase> = []
+    let history: Vec<Accepted> = []
+    for period in periods { phases.push(Phase { id: phases.len(), initial: period, period }) }
+    let id = phases.len()
+    for e in events {
+        if phases.is_empty() { return [] }
+        if history.len() > 8000000 || phases.len() > 8192 { fail .TooLarge }
+        let created = false
+        let prior = -1.0
+        next.clear()
+        for phase in phases {
+            let p = phase
+            if p.period != prior {
+                if prior >= 0.0 && !created && e.time < 5.0 {
+                    let fresh = Phase { id, initial: prior, period: prior }
+                    id += 1
+                    fresh.accept(e, 0.0, mut history)
+                    next.push(fresh)
+                }
+                prior = p.period
+                created = false
+            }
+            if p.time < 0.0 {
+                p.accept(e, 0.0, mut history)
+                created = true
+            } else {
+                let elapsed = e.time - p.time
+                if elapsed > 10.0 { continue }
+                let beats = (elapsed / p.period).round_ties_even()
+                let error = elapsed - beats * p.period
+                if beats > 0.0 && error >= -0.15 * p.initial && error <= 0.3 * p.initial {
+                    if error.abs() > 0.04 {
+                        let copy = p
+                        copy.id = id
+                        id += 1
+                        next.push(copy)
+                    }
+                    p.accept(e, error, mut history)
+                    created = true
+                }
+            }
+            next.push(p)
+        }
+        prune_phases(mut next)
+        std.mem.swap(mut phases, mut next)
+    }
+    if phases.is_empty() { return [] }
+    let best = phases[0]
+    for p in phases { if p.score > best.score { best = p } }
+    let times: Vec<f64> = []
+    let index = best.last
+    while index != std.u64.MAX {
+        times.push(history[index].time)
+        index = history[index].previous
+    }
+    let result: Vec<f64> = []
+    for k in 0..times.len() {
+        let i = times.len() - k - 1
+        if k > 0 {
+            let delta = times[i] - times[i + 1]
+            let steps = (delta / best.period - 0.01).round_ties_even().to_u64()
+            let time = times[i + 1]
+            for _ in 1..steps { time += delta / steps.to_f64(); result.push(time) }
+        }
+        result.push(times[i])
+    }
+    result
+}
+
+test "BeatRoot induction follows a steady pulse through missing beats" {
+    let events: Vec<Pulse> = []
+    for i in 0..20 {
+        if i != 6 && i != 7 { events.push(Pulse { time: i.to_f64() / 2.0, salience: 1.0 }) }
+    }
+    let beats = track_beats(events, beat_periods(events)?)?
+    assert beats.len() == 20
+    for i in 0..20 { assert beats[i] == i.to_f64() / 2.0 }
+}
