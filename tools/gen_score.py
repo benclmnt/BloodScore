@@ -204,6 +204,27 @@ def gen_symbols():
     write("gen_symbols.blood", "".join(out))
 
 
+def gen_symbol_codes():
+    import json
+    names = re.findall(r'^    "([^"]*)",$', open(os.path.join(OUT, "gen_symbols.blood"), encoding="utf-8").read(), re.M)
+    fonts = os.path.join(REF, "src/fonts")
+    table = {k: v["codepoint"] for k, v in json.load(open(os.path.join(fonts, "smufl/glyphnames.json"))).items()}
+    # Glyphs outside the standard set, as the fallback font has them.
+    for k, v in json.load(open(os.path.join(fonts, "bravura/bravura_metadata.json")))["optionalGlyphs"].items():
+        table.setdefault(k, v["codepoint"])
+    codes = [int(table[n][2:], 16) if n in table else 0 for n in names]
+    out = [f"/// SMuFL code points by `SymId` index, 0 where neither SMuFL nor Bravura has the glyph.\nconst SYM_CODES: [u32; {len(codes)}] = [\n"]
+    for i in range(0, len(codes), 16):
+        out.append("    " + ", ".join(map(str, codes[i:i + 16])) + ",\n")
+    order = sorted((i for i in range(len(codes)) if codes[i]), key=lambda i: (codes[i], i))
+    order = [i for n, i in enumerate(order) if n == 0 or codes[i] != codes[order[n - 1]]]
+    out.append(f"]\n\n/// `SymId` indices sorted by code point; the first id wins where several share one.\nconst SYM_BY_CODE: [u16; {len(order)}] = [\n")
+    for i in range(0, len(order), 16):
+        out.append("    " + ", ".join(map(str, order[i:i + 16])) + ",\n")
+    out.append("]\n")
+    write("gen_symbol_codes.blood", "".join(out))
+
+
 PIDS = []
 
 
@@ -679,6 +700,7 @@ def gen_defaults():
 
 gen_enums()
 gen_symbols()
+gen_symbol_codes()
 gen_props()
 gen_style()
 gen_element_styles()
