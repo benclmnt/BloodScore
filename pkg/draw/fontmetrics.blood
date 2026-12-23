@@ -44,15 +44,22 @@ pub fn FontMetrics.height(fm: FontMetrics) -> f64 { fm.ascent + fm.descent }
 
 pub fn FontMetrics.measure(fm: FontMetrics, text: str) -> TextMeasure {
     let unused = Vec.new<PositionedGlyph>()
-    measure_text(fm, text, std.u32.MAX, false, mut unused)
+    let spans: Vec<DirectionSpan> = []
+    measure_text(fm, text, std.u32.MAX, false, mut unused, mut spans)
 }
 
 @derive(Copy)
-pub struct PositionedGlyph { pub id: u16, priv level: u8 = 0, priv adjust: i32 = 0, pub x: f64, pub y: f64 = 0.0, pub start: u64, pub end: u64 }
+pub struct PositionedGlyph { pub id: u16, priv level: u8 = 0, priv flags: u8 = 0, priv adjust: i32 = 0, pub x: f64, pub y: f64 = 0.0, pub start: u64, pub end: u64 }
 
 pub fn FontMetrics.shape(fm: FontMetrics, text: str, mut run: Vec<PositionedGlyph>) -> TextMeasure {
+    let spans: Vec<DirectionSpan> = []
+    fm.shape_items(text, mut run, mut spans)
+}
+
+fn FontMetrics.shape_items(fm: FontMetrics, text: str, mut run: Vec<PositionedGlyph>, mut spans: Vec<DirectionSpan>) -> TextMeasure {
     run.clear()
-    measure_text(fm, text, std.u32.MAX, true, mut run)
+    spans.clear()
+    measure_text(fm, text, std.u32.MAX, true, mut run, mut spans)
 }
 
 pub fn FontMetrics.horizontal_advance(fm: FontMetrics, text: str) -> f64 { fm.measure(text).advance }
@@ -63,7 +70,8 @@ pub fn FontMetrics.tight_bounding_rect(fm: FontMetrics, text: str) -> ms_geom.Re
 // symbols by switching family. Even a mapped code must have a drawable outline.
 pub fn FontMetrics.in_font(fm: FontMetrics, code: u32) -> bool {
     let unused = Vec.new<PositionedGlyph>()
-    code <= 0x10ffff && !measure_text(fm, "", code, false, mut unused).bbox.is_empty()
+    let spans: Vec<DirectionSpan> = []
+    code <= 0x10ffff && !measure_text(fm, "", code, false, mut unused, mut spans).bbox.is_empty()
 }
 
 @derive(Copy)
@@ -205,26 +213,28 @@ priv fn GlyphBounds.add(mut b: GlyphBounds, box: ms_geom.Rect, origin: f64, nomi
 // logical advances, not right edges. It takes the tallest item rather than
 // spanning the top of one item and the bottom of another.
 priv fn TextMeasure.append(mut m: TextMeasure, fm: FontMetrics, b: GlyphBounds, advance: f64) {
-    let width = std.num.max(0.0, advance - b.left - b.right)
+    // A control-only item has negative width (zero advance minus the
+    // space glyph's bearing). Clamp the accumulated width, not each item.
+    let width = advance - b.left - b.right
     // QFontEngine::tightBoundingBox ignores zero advances. An item of
     // only controls retains glyph_metrics_t's initial minima, not (0,0).
     let tight = if b.ink { ms_geom.Rect.new(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1) }
         else { ms_geom.Rect.new(100000.0, 100000.0, 0.0, 0.0) }
     if m.bbox.h == 0.0 {
-        m.bbox = ms_geom.Rect.new(b.left, -fm.ascent, width, fm.height())
+        m.bbox = ms_geom.Rect.new(b.left, -fm.ascent, width.max(0.0), fm.height())
         m.tight = tight
     } else {
         m.bbox.x = m.bbox.x.min(m.advance + b.left)
         m.bbox.w = m.bbox.w.max(m.advance + width)
         m.tight.x = m.tight.x.min(m.advance + tight.x)
         m.tight.y = m.tight.y.min(tight.y)
-        m.tight.w = m.tight.w.max(m.advance + tight.w)
+        if b.ink { m.tight.w = m.tight.w.max(m.advance + tight.w) }
         m.tight.h = m.tight.h.max(tight.h)
     }
     m.advance += advance
 }
 
-priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>, data: str, face: FaceIndex) -> TextMeasure {
+priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>, mut spans: Vec<DirectionSpan>, data: str, face: FaceIndex) -> TextMeasure {
     if code != std.u32.MAX {
         let at = cmap(data, face, code)
         if at == data.len() { return TextMeasure {} }
@@ -241,7 +251,6 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
     let bounds = GlyphBounds {}
     let scalars = normalized(data, face, text)
     let bidi = bidi_substitute(data, face, text, mut scalars, mut run)
-    let spans: Vec<DirectionSpan> = []
     let level: u8 = 0
     let buffered = face.context != 0 || bidi
     let limit = if buffered { run.len() } else if scalars.is_empty() { text.len() } else { scalars.len() }
@@ -260,7 +269,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             }
         } else {
             let g = run[pos]
-            if bidi && (pos == 0 || g.level != level) {
+            if bidi && (pos == 0 || g.level != level || g.flags & SCRIPT_BREAK != 0) {
                 if pos != 0 {
                     measured.append(fm, bounds, advance - measured.advance)
                     bounds = GlyphBounds {}
@@ -282,9 +291,10 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         let units = signed_metric(data, at + 6)
         let mark = units < 0.0
         let nominal = fixed((if mark { -units - 1.0 } else { units }) * fm.scale)
-        let width = if mark { 0.0 } else { nominal }
-        let rtl = level == 1
-        let adjust = kern(data, face, row, gid, fm.scale)
+        let invisible = bidi && run[pos - 1].flags & INVISIBLE != 0
+        let width = if mark || invisible { 0.0 } else { nominal }
+        let rtl = level & 1 != 0
+        let adjust = if invisible { 0.0 } else { kern(data, face, row, gid, fm.scale) }
         if !rtl { advance += adjust; adjust = 0.0 }
         else if mark { adjust = 0.0 }
         let origin = advance
@@ -302,13 +312,13 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             if buffered { run[used] = g } else { run.push(g) }
             used += 1
         }
-        if !rtl || !mark { row = unpack(data, at + 21, 3) }
+        if !invisible && (!rtl || !mark) { row = unpack(data, at + 21, 3) }
         bounds.add(glyph_box(data, at, fm.scale, fm.synthetic_italic), origin - measured.advance, nominal, width)
         advance += width + adjust
     }
     if emit && buffered {
         run.truncate(used)
-        if bidi { place_spans(spans, advance, mut run) }
+        if bidi { place_spans(mut spans, advance, mut run) }
     }
     measured.append(fm, bounds, advance - measured.advance)
     measured

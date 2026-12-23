@@ -4,8 +4,9 @@ namespace ms_draw
 // ranges in logical order (including in the PDF); QFontEngine::getGlyphPositions
 // walks backwards from the right edge for odd embedding levels.
 priv fn rtl_code(c: u32) -> bool {
-    // RLM alone can select an RTL paragraph even in a Latin label.
-    (c >= 0x590 && c <= 0x8ff) || c == 0x200f || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc)
+    // RLM, overrides and isolates can reorder a purely Latin label.
+    (c >= 0x590 && c <= 0x8ff) || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+        || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc)
 }
 
 priv fn bidi_entry(code: u32) -> u64 {
@@ -63,7 +64,7 @@ priv fn closing_bracket(code: u32) -> u32 { if code == 0x232a { 0x3009 } else { 
 // QBidiAlgorithm::resolveN0, after weak types but before neutral runs.
 // Process pairs in opening order: an outer opening can provide the strong
 // context for a nested pair. Matching a closer pops intervening openers.
-priv fn resolve_brackets(mut chars: Vec<Scalar>, paragraph: u8) {
+priv fn resolve_brackets(mut chars: Vec<Scalar>, direction: u8, sos: u8) {
     let stack: [u64; 63] = [0; 63]
     let depth: u64 = 0
     let pairs: Vec<BracketPair> = []
@@ -91,7 +92,7 @@ priv fn resolve_brackets(mut chars: Vec<Scalar>, paragraph: u8) {
             }
         }
     }
-    let before = paragraph
+    let before = sos
     let cursor: u64 = 0
     for pair in pairs {
         if pair.close == 0 { continue }
@@ -100,35 +101,51 @@ priv fn resolve_brackets(mut chars: Vec<Scalar>, paragraph: u8) {
             if kind != BIDI_ON { before = neutral_context(kind) }
             cursor += 1
         }
-        let direction = BIDI_ON
+        let resolved = BIDI_ON
         for i in pair.open + 1..pair.close {
             let kind = chars[i].level
             if kind == BIDI_ON { continue }
             // A strong type matching the embedding wins; otherwise use context.
-            if neutral_context(kind) == paragraph { direction = paragraph; break }
-            direction = before
+            if neutral_context(kind) == direction { resolved = direction; break }
+            resolved = before
         }
-        if direction == BIDI_ON { continue }
-        chars[pair.open].level = direction
-        chars[pair.close].level = direction
+        if resolved == BIDI_ON { continue }
+        chars[pair.open].level = resolved
+        chars[pair.close].level = resolved
         for i in pair.close + 1..chars.len() {
-            let at = bidi_entry(chars[i].code)
-            if at == BIDI_DATA.len() || unpack(BIDI_DATA, at + 3, 1).to_u8() != BIDI_NSM { break }
-            chars[i].level = direction
+            if chars[i].kind != BIDI_NSM { break }
+            chars[i].level = resolved
         }
     }
 }
 
-// Implicit levels for ordinary score fragments, without explicit bidi
-// embeddings. A number in an RTL run is internally LTR; neutral punctuation
-// between unlike directions uses the paragraph direction. The two join bits
-// refer to logical neighbours.
+// X10 through I2, once per isolated run sequence. At an embedding
+// boundary, sos/eos can differ from the direction used for N0 and N2.
+priv fn implicit_levels(mut chars: Vec<Scalar>, level: u8, sos: u8, eos: u8, brackets: bool) {
+    let direction = level & 1
+    resolve_weak(mut chars, sos)
+    if brackets { resolve_brackets(mut chars, direction, sos) }
+    let before = sos
+    let start: u64 = 0
+    for i in 0..=chars.len() {
+        let kind = if i == chars.len() { eos } else { chars[i].level }
+        if kind == BIDI_ON { continue }
+        let after = neutral_context(kind)
+        for j in start..i { chars[j].level = if before == after { before } else { direction } }
+        before = after
+        start = i + 1
+    }
+    for c in mut chars {
+        c.level = if c.level == BIDI_R { level | 1 } else if c.level == BIDI_L { (level + 1) & 254 } else { (level + 2) & 254 }
+    }
+}
+
+// The two join bits refer to logical neighbours, before visual reordering.
 priv fn resolve_levels(mut chars: Vec<Scalar>) {
-    let paragraph: u8 = 0
-    let strong = false
     let previous = std.u64.MAX
     let joins = false
     let brackets = false
+    let explicit = false
     for i in 0..chars.len() {
         let at = bidi_entry(chars[i].code)
         let kind: u8 = 0
@@ -137,12 +154,11 @@ priv fn resolve_levels(mut chars: Vec<Scalar>) {
             kind = unpack(BIDI_DATA, at + 3, 1).to_u8()
             caps = unpack(BIDI_DATA, at + 4, 1).to_u8()
         }
-        if !strong && (kind == BIDI_L || kind == BIDI_R || kind == BIDI_AL) {
-            paragraph = if kind == BIDI_L { BIDI_L } else { BIDI_R }
-            strong = true
-        }
+        if kind >= BIDI_B { explicit = true }
         if kind == BIDI_OPEN { brackets = true }
+        chars[i].kind = kind
         chars[i].level = kind
+        if kind >= BIDI_LRE { joins = false; continue }
         if caps != 4 {
             if joins && caps & 1 != 0 {
                 chars[previous].join |= 2
@@ -152,22 +168,11 @@ priv fn resolve_levels(mut chars: Vec<Scalar>) {
             previous = i
         }
     }
-    resolve_weak(mut chars, paragraph)
-    if brackets { resolve_brackets(mut chars, paragraph) }
-    let before = paragraph
-    let start: u64 = 0
-    for i in 0..=chars.len() {
-        let kind = if i == chars.len() { paragraph } else { chars[i].level }
-        if kind == BIDI_ON { continue }
-        let after = neutral_context(kind)
-        for j in start..i { chars[j].level = if before == after { before } else { paragraph } }
-        if i < chars.len() { chars[i].level = kind }
-        before = after
-        start = i + 1
-    }
+    let paragraph = first_strong(chars, 0)
+    if explicit { explicit_levels(mut chars, paragraph, brackets) }
+    else { implicit_levels(mut chars, paragraph, paragraph, paragraph, brackets) }
     for c in mut chars {
-        if c.level == 0 && paragraph == 1 { c.level = 2 }
-        if c.level == 1 {
+        if c.level & 1 != 0 {
             let at = bidi_entry(c.code)
             if at < BIDI_DATA.len() {
                 let mirror = unpack(BIDI_DATA, at + 5, 3)
@@ -197,10 +202,10 @@ priv fn rtl_ligatures(data: str, pairs: u64, mut run: Vec<PositionedGlyph>) {
     while pos < run.len() {
         let g = run[pos]
         pos += 1
-        if g.level == 1 && pos < run.len() && run[pos].level == 1 {
+        if g.level & 1 != 0 && pos < run.len() && run[pos].level == g.level {
             let key = (g.id.to_u64() << 18) | run[pos].id.to_u64()
             let entry = data.len()
-            if m != 0 && pos + 1 < run.len() && run[pos + 1].level == 1 {
+            if m != 0 && pos + 1 < run.len() && run[pos + 1].level == g.level {
                 entry = record_at(data, triples + 2, m, 12, 9, (key << 18) | run[pos + 1].id.to_u64())
                 if entry < data.len() { pos += 1; entry += 9 }
             }
@@ -220,6 +225,29 @@ priv fn rtl_ligatures(data: str, pairs: u64, mut run: Vec<PositionedGlyph>) {
     run.truncate(used)
 }
 
+priv const INVISIBLE: u8 = 1
+priv const SCRIPT_BREAK: u8 = 2
+
+// QUnicodeTools::initScripts. Common and Inherited extend the preceding
+// script, or the first real script for leading punctuation. A mark never
+// causes a break from its base even if it has its own script property.
+priv fn script_change(code: u32, mut script: u8) -> bool {
+    let lo: u64 = 0
+    let hi = SCRIPT_RUNS.len() / 5
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if unpack(SCRIPT_RUNS, mid * 5, 3) <= code.to_u64() { lo = mid + 1 }
+        else { hi = mid }
+    }
+    if lo == 0 { return false }
+    let prop = unpack(SCRIPT_RUNS, lo * 5 - 2, 2)
+    if prop == 0 || (script != 0 && prop >= 256) { return false }
+    let next = (prop & 255).to_u8()
+    let changed = script != 0 && next != script
+    script = next
+    changed
+}
+
 priv fn bidi_substitute(data: str, face: FaceIndex, text: str, mut chars: Vec<Scalar>, mut run: Vec<PositionedGlyph>) -> bool {
     if face.rtl == 0 || !(chars.any { c => rtl_code(c.code) }) { return false }
     resolve_levels(mut chars)
@@ -227,10 +255,15 @@ priv fn bidi_substitute(data: str, face: FaceIndex, text: str, mut chars: Vec<Sc
     let count = unpack(data, split, 2)
     let pos: u64 = 0
     let start: u64 = 0
+    let script: u8 = 0
     while pos < chars.len() {
         let c = chars[pos]
         if pos == 0 || chars[pos - 1].end <= c.start { start = c.start }
-        let (at, end) = if c.level == 1 { (cmap(data, face, c.code), pos + 1) } else {
+        // Qt's shaper retains directional controls as a space glyph with
+        // zero advance, including isolates absent from the font's cmap.
+        let invisible = c.kind >= BIDI_LRE || c.code == 0x200e || c.code == 0x200f || c.code == 0x061c
+        let (at, end) = if invisible { (cmap(data, face, 32), pos + 1) }
+        else if c.level & 1 != 0 { (cmap(data, face, c.code), pos + 1) } else {
             next_glyph(data, face, text, chars, pos, chars.len())
         }
         pos = end
@@ -239,9 +272,12 @@ priv fn bidi_substitute(data: str, face: FaceIndex, text: str, mut chars: Vec<Sc
         let row = if at == data.len() { 65535 } else { at / GLYPH_BYTES }
         let sub = record_at(data, split + 2, count, 9, 3, row)
         if sub < data.len() { row = unpack(data, sub + 3, 3) }
-        let g = PositionedGlyph { id: joined(data, face.rtl, row, c.join), level: c.level, x: 0.0, start, end: chars[end - 1].end }
+        let flags: u8 = if invisible { INVISIBLE } else { 0 }
+        if script_change(c.code, mut script) { flags |= SCRIPT_BREAK }
+        let g = PositionedGlyph { id: joined(data, face.rtl, row, c.join), level: c.level, flags, x: 0.0, start, end: chars[end - 1].end }
         run.push(g)
         if sub < data.len() {
+            g.flags = 0
             g.id = unpack(data, sub + 6, 3).to_u16()
             run.push(g)
         }
@@ -251,23 +287,35 @@ priv fn bidi_substitute(data: str, face: FaceIndex, text: str, mut chars: Vec<Sc
 }
 
 @derive(Copy)
-priv struct DirectionSpan { first: u64, x: f64, level: u8 }
+priv struct DirectionSpan { first: u64, end: u64 = 0, x: f64, width: f64 = 0.0, level: u8 }
 
-// Level 1 spans were measured right-to-left from zero. Level 2 spans
-// (numbers and embedded LTR text) move with their group but don't reverse.
-priv fn place_spans(spans: [DirectionSpan], width: f64, mut run: Vec<PositionedGlyph>) {
-    let i: u64 = 0
-    while i < spans.len() {
-        if spans[i].level == 0 { i += 1; continue }
-        let next = i + 1
-        while next < spans.len() && spans[next].level != 0 { next += 1 }
-        let sum = spans[i].x + if next < spans.len() { spans[next].x } else { width }
-        while i < next {
-            let end = if i + 1 < spans.len() { spans[i + 1].first } else { run.len() }
-            let right = if i + 1 < spans.len() { spans[i + 1].x } else { width }
-            let shift = if spans[i].level == 1 { sum } else { sum - right - spans[i].x }
-            for j in spans[i].first..end { run[j].x += shift }
-            i += 1
+// QTextEngine::bidiReorder (L2). Reverse groups of spans, never glyphs
+// within a span: odd spans were already measured backwards from zero.
+priv fn place_spans(mut spans: Vec<DirectionSpan>, width: f64, mut run: Vec<PositionedGlyph>) {
+    let high: u8 = 0
+    let low: u8 = 127
+    for i in 0..spans.len() {
+        let last = i + 1 == spans.len()
+        let right = if last { width } else { spans[i + 1].x }
+        spans[i].end = if last { run.len() } else { spans[i + 1].first }
+        spans[i].width = right - spans[i].x
+        high = std.num.max(high, spans[i].level)
+        low = std.num.min(low, spans[i].level | 1)
+    }
+    while high >= low {
+        let i: u64 = 0
+        while i < spans.len() {
+            if spans[i].level < high { i += 1; continue }
+            let start = i
+            while i < spans.len() && spans[i].level >= high { i += 1 }
+            for j in 0..((i - start) / 2) { spans.swap(start + j, i - 1 - j) }
         }
+        high -= 1
+    }
+    let x = 0.0
+    for s in spans {
+        let shift = if s.level & 1 != 0 { x + s.width + s.x } else { x - s.x }
+        for j in s.first..s.end { run[j].x += shift }
+        x += s.width
     }
 }

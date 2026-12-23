@@ -1,0 +1,155 @@
+namespace ms_draw
+
+// P2/P3 and FSI: an isolate's contents never decide its parent's base
+// direction. A missing PDI extends to the end of the paragraph.
+priv fn first_strong(chars: [Scalar], start: u64) -> u8 {
+    let depth: u64 = 0
+    for i in start..chars.len() {
+        let k = chars[i].kind
+        if k == BIDI_B { break }
+        if k == BIDI_PDI {
+            if depth == 0 {
+                if start != 0 { break }
+            } else { depth -= 1 }
+        } else if k >= BIDI_LRI { depth += 1 }
+        else if depth == 0 {
+            if k == BIDI_L { return BIDI_L }
+            if k == BIDI_R || k == BIDI_AL { return BIDI_R }
+        }
+    }
+    BIDI_L
+}
+
+@derive(Copy)
+priv struct Embedding {
+    level: u8 = 0, force: bool = false,
+    // Only isolates reconnect the surrounding sequence at their PDI.
+    resume: u64 = std.u64.MAX
+}
+
+@derive(Copy)
+priv struct BidiSequence { first: u64, last: u64, level: u8, sos: u8, eos: u8 }
+
+priv fn boundary_neutral(kind: u8) -> bool { kind >= BIDI_BN && kind <= BIDI_PDF }
+
+// QBidiAlgorithm::generateDirectionalRuns, X1–X9. Link the scalar indices
+// of each isolating run sequence in source order. This lets W1–I2 use one
+// contiguous scratch buffer, even with embeddings inside nested isolates.
+priv fn explicit_levels(mut chars: Vec<Scalar>, paragraph: u8, brackets: bool) {
+    let stack: [Embedding; 126] = [Embedding {}; 126]
+    stack[0].level = paragraph
+    let depth: u64 = 0
+    let overflow_isolates: u64 = 0
+    let overflow_embeddings: u64 = 0
+    let isolates: u64 = 0
+    let sequences: Vec<BidiSequence> = []
+    let next = Vec.with_capacity<u64>(chars.len())
+    let current = std.u64.MAX
+    for i in 0..chars.len() {
+        let k = chars[i].kind
+        next.push(chars.len())
+        if k == BIDI_BN { continue }
+        if k == BIDI_PDF {
+            if overflow_isolates == 0 {
+                if overflow_embeddings != 0 { overflow_embeddings -= 1 }
+                else if depth > 0 && stack[depth].resume == std.u64.MAX { depth -= 1 }
+            }
+            continue
+        }
+        let resume = std.u64.MAX
+        if k == BIDI_PDI {
+            if overflow_isolates != 0 { overflow_isolates -= 1 }
+            else if isolates != 0 {
+                overflow_embeddings = 0
+                while stack[depth].resume == std.u64.MAX { depth -= 1 }
+                resume = stack[depth].resume
+                depth -= 1
+                isolates -= 1
+            }
+        } else if chars[i].code == 0x2029 {
+            overflow_isolates = 0
+            overflow_embeddings = 0
+            isolates = 0
+            depth = 0
+            current = std.u64.MAX
+        }
+        let top = stack[depth]
+        let isolate = k == BIDI_LRI || k == BIDI_RLI || k == BIDI_FSI
+        // Initiators and PDIs belong to the outer sequence. Explicit
+        // embedding controls themselves are omitted until the L1 pass.
+        if !boundary_neutral(k) {
+            if top.force { chars[i].level = top.level & 1 }
+            let before = if current == std.u64.MAX { paragraph } else { sequences[current].level }
+            if current == std.u64.MAX || before != top.level || resume != std.u64.MAX {
+                let boundary = std.num.max(before, top.level) & 1
+                if current != std.u64.MAX {
+                    let last = chars[sequences[current].last].kind
+                    // An unmatched isolate's eos is the paragraph, not
+                    // the level of its first enclosed character.
+                    if last < BIDI_LRI || last == BIDI_PDI { sequences[current].eos = boundary }
+                }
+                current = resume
+                if current == std.u64.MAX {
+                    current = sequences.len()
+                    sequences.push(BidiSequence { first: i, last: i, level: top.level, sos: boundary, eos: top.level & 1 })
+                }
+            }
+            let last = sequences[current].last
+            if last != i { next[last] = i }
+            sequences[current].last = i
+        }
+        if isolate || (k >= BIDI_LRE && k <= BIDI_RLO) {
+            if overflow_isolates == 0 && overflow_embeddings == 0 && top.level < 125 {
+                let rtl = k == BIDI_RLE || k == BIDI_RLO || k == BIDI_RLI || (k == BIDI_FSI && first_strong(chars, i + 1) == BIDI_R)
+                let level = if rtl { (top.level + 1) | 1 } else { (top.level + 2) & 254 }
+                if level <= 125 {
+                    depth += 1
+                    stack[depth] = Embedding { level, force: k == BIDI_LRO || k == BIDI_RLO }
+                    if isolate { stack[depth].resume = current; isolates += 1 }
+                    continue
+                }
+            }
+            if isolate { overflow_isolates += 1 }
+            else if overflow_isolates == 0 { overflow_embeddings += 1 }
+        }
+    }
+    let scratch: Vec<Scalar> = []
+    for seq in sequences {
+        scratch.clear()
+        let i = seq.first
+        while i < chars.len() {
+            scratch.push(chars[i])
+            i = next[i]
+        }
+        implicit_levels(mut scratch, seq.level, seq.sos, seq.eos, brackets)
+        i = seq.first
+        for c in scratch {
+            chars[i].level = c.level
+            i = next[i]
+        }
+    }
+    reset_levels(mut chars, paragraph)
+}
+
+// L1: reset separators and preceding/trailing whitespace. Qt retains the
+// X9 controls for cluster mapping at the lower of the neighbouring levels.
+priv fn reset_levels(mut chars: Vec<Scalar>, paragraph: u8) {
+    let reset = true
+    let i = chars.len()
+    while i > 0 {
+        i -= 1
+        let k = chars[i].kind
+        if k == BIDI_B || k == BIDI_S { reset = true }
+        else if k < BIDI_WS { reset = false }
+        if reset { chars[i].level = paragraph }
+    }
+    let previous = paragraph
+    let start: u64 = 0
+    for pos in 0..=chars.len() {
+        if pos < chars.len() && boundary_neutral(chars[pos].kind) { continue }
+        let level = if pos < chars.len() { chars[pos].level } else { paragraph }
+        for j in start..pos { chars[j].level = std.num.min(previous, level) }
+        previous = level
+        start = pos + 1
+    }
+}
