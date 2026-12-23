@@ -138,7 +138,7 @@ priv struct TrackPlayback {
 
 // Dynamic::velocityChangeLength. A marking such as fp is a dynamic
 // followed by a short linear hairpin whose real duration is tempo-independent.
-priv fn dynamic_event(s: ms_score.Score, id: ms_score.ItemId, tick: i64, mut x: Vec<Expression>) {
+priv fn dynamic_event(s: ms_score.Score, id: ms_score.ItemId, tick: i64, mut x: Vec<Expression>, mpe: bool) {
     let value = s.dynamic_velocity(id)
     if value <= 0 { return }
     let change = s.dynamic_change(id)
@@ -150,13 +150,15 @@ priv fn dynamic_event(s: ms_score.Score, id: ms_score.ItemId, tick: i64, mut x: 
         length = (ratio * (factor * ms_score.DIVISION.to_f64())).to_i64()
     }
     let range = affected(s, id)
+    let level = if mpe { nominal_dynamic(s, id, value) } else { std.num.min(127, value.to_i64()) }
+    let delta = if mpe { change.to_i64() * MPE_STEP / 16 } else { change.to_i64() }
     for tr in range.0..range.1 {
-        x[tr].dynamic(tick, std.num.min(127, value.to_i64()))
-        if length > 0 { x[tr].hairpin(tick, tick + length, change > 0, change.to_i64(), .Normal) }
+        x[tr].dynamic(tick, level)
+        if length > 0 { x[tr].hairpin(tick, tick + length, change > 0, delta, .Normal) }
     }
 }
 
-priv fn playback_maps(s: ms_score.Score, initial: u8 = SMF_INITIAL_VELOCITY) -> Vec<TrackPlayback> {
+priv fn playback_maps(s: ms_score.Score, initial: u8 = SMF_INITIAL_VELOCITY, mpe: bool = false) -> Vec<TrackPlayback> {
     let maps = Vec.filled(s.ntracks(), TrackPlayback {})
     let x = Vec.filled(s.ntracks(), Expression.new())
     for m in s.measures {
@@ -166,7 +168,7 @@ priv fn playback_maps(s: ms_score.Score, initial: u8 = SMF_INITIAL_VELOCITY) -> 
             let id = s.first_child(seg)
             while id.ok() {
                 if s.kind(id) is .Dynamic && enabled(s, id) {
-                    dynamic_event(s, id, s.tick(seg).ticks().to_i64(), mut x)
+                    dynamic_event(s, id, s.tick(seg).ticks().to_i64(), mut x, mpe)
                 }
                 id = s.next(id)
             }
@@ -196,13 +198,14 @@ priv fn playback_maps(s: ms_score.Score, initial: u8 = SMF_INITIAL_VELOCITY) -> 
         let ty = ms_score.HairpinType.from_int(s.get_int(id, .HairpinType)) ?? .CrescHairpin
         let rising = ty is .CrescHairpin | .CrescLine
         let change = s.get_int(id, .VeloChange).to_i64()
+        if mpe { change = change * MPE_STEP / 16 }
         let curve = ms_score.ChangeMethod.from_int(s.get_int(id, .VeloChangeMethod)) ?? .Normal
         let range = affected(s, id)
         for tr in range.0..range.1 {
             x[tr].hairpin(line.start, line.end, rising, change, curve)
         }
     }
-    for tr in 0..x.len() { maps[tr].velocity = x[tr].resolve(initial) }
+    for tr in 0..x.len() { maps[tr].velocity = x[tr].resolve(initial, mpe) }
     for id in s.spanners {
         if s.volta_restore(id) is .Some(ticks) && s.track(id) < maps.len() {
             let first = s.staff_of(id) * ms_score.VOICES
@@ -385,7 +388,7 @@ priv fn plan_chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instru
     let written = cr.ticks.ticks().to_i64()
     let g = Gesture { staff, tick: tick.ticks().to_i64(), ticks, control_ticks: written }
     let slurred = overlapping(track.slurs, g.tick, g.tick + 1).ok()
-    if profile is .Some(p) { g.gate = if slurred { p.legato } else { p.standard } }
+    if profile is .Some(p) { g.apply_pattern(if slurred { p.legato } else { p.standard }) }
     else if !slurred {
         for a in inst.articulations {
             if a.name.is_empty() { g.gate = std.num.min(g.gate, a.gate_time.to_i64()); break }
@@ -428,8 +431,8 @@ priv fn plan_chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instru
                 g.gate = gate
             } else if pattern.body > 0 && !inst.use_drumset && !tab_staff(s.staves[staff]) { ornament = pattern }
             else {
-                articulate(mut g, inst, sym)
-                if profile is .Some(p) && profile_duration(p, sym) is .Some(gate) { g.gate = gate }
+                if profile is .Some(p) && profile_pattern(p, sym) is .Some(pattern) { g.apply_pattern(pattern) }
+                else { articulate(mut g, inst, sym) }
             }
         }
         if s.kind(child) is .Arpeggio && enabled(s, child) { arp = child }
@@ -615,8 +618,12 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
             }
             // renderTremolo keeps the original gain; createSlideOutNotePlayEvents
             // uses the ghost multiplier even when the tremolo supplied the body.
-            let note_gain = if !arp.ok() && s.item(note).props != 0 && s.get_bool(note, .Ghost) { play.gain * GHOST_GAIN } else { play.gain }
-            if interval == 0 { play.gain = note_gain }
+            let ghost = !arp.ok() && s.item(note).props != 0 && s.get_bool(note, .Ghost)
+            let note_gain = if ghost { play.gain * GHOST_GAIN } else { play.gain }
+            if interval == 0 {
+                if lane.profile is .Some(p) && ghost { play.apply_pattern(p.ghostnote) }
+                else { play.gain = note_gain }
+            }
             let tied = if play.dead_limit < 0 && (n.tie_for.ok() || guitar.ok()) { tie_ticks(s, note, track, default_swing, ornament.body > 0) } else { TieTime {} }
             let tie = tied.played
             if arp.ok() {
@@ -807,7 +814,7 @@ pub fn render_timed(s: ms_score.Score, options: Options) -> (File, f64) fails { 
     }
     let pauses = header(s, timeline, mut file)?
     let r = mapping(s, options.soundfont)
-    let maps = playback_maps(s, if options.soundfont { NATURAL_VELOCITY } else { options.natural_velocity })
+    let maps = playback_maps(s, options.natural_velocity, options.soundfont)
     // Staff::swing uses the score style before the first explicit change.
     let default_swing = ms_score.Swing {}
     let ty = ms_score.DurationType.from_name(s.style.str(.SwingUnit)) ?? .VInvalid
