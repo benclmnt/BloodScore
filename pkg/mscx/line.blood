@@ -220,14 +220,13 @@ priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
     }
     if s.is_set(id, .SlurStyleType) && !(s.get(id, .SlurStyleType) == s.default(id, .SlurStyleType)) { w.number("lineType", s.get_int(id, .SlurStyleType)) }
     if kind is .GuitarBend | .GuitarBendHold { w.number("anchor", ms_score.SpannerAnchor.Note.to_int()) }
-    if kind == .Textline && !s.is_visible(id) && line_segments(s, id) == 0 {
+    if kind == .Textline && !s.is_visible(id) {
         write_hidden_line(mut w, s, id)
     } else if !own && modified_line(s, id) { write_line_segments(mut w, s, id, false) }
 }
 
-// Layout creates a segment per system even when none was stored. Hidden
-// segments count as user-modified. Allocate their EIDs in output order,
-// without attaching transient layout objects to the editable score.
+// TLayout::layoutSystemSLine reuses segments in order. Recompute their
+// types, keeping identities and edits. Without layout, keep the saved run.
 priv fn write_hidden_line(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     let span = s.spanner(id)
     let count: u64 = 1
@@ -235,13 +234,34 @@ priv fn write_hidden_line(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId)
         let tick = s.measure(m).tick
         if tick > span.tick && tick < span.tick2() { count += 1 }
     }
+    if w.save.plan.system_starts.len() == 0 { count = std.num.max(1, line_segments(s, id)) }
     let offset = s.get_point(id, .Offset)
+    let c = s.first_child(id)
     for i in 0..count {
         let ty: ms_score.SpannerSegmentType = if count == 1 { .Single } else if i == 0 { .Begin } else if i + 1 == count { .End } else { .Middle }
-        start_line_segment(mut w, ty.to_int(), offset, ms_geom.Point {})
-        let _ = w.eid(ms_score.NO_EID)
-        w.int("visible", 0)
-        w.end()
+        while c.ok() && !is_line_segment(s, c) { c = s.next(c) }
+        if c.ok() {
+            let off2 = s.get_point(c, .Offset2)
+            if !s.get_bool(id, .Diagonal) { off2.y = 0.0 }
+            let from = if s.is_set(c, .Offset) { s.get_point(c, .Offset) } else { offset }
+            start_line_segment(mut w, ty.to_int(), from, off2)
+            finish_line_segment(mut w, s, c)
+            c = s.next(c)
+        } else {
+            start_line_segment(mut w, ty.to_int(), offset, ms_geom.Point {})
+            let _ = w.eid(ms_score.NO_EID)
+            w.int("visible", 0)
+            w.end()
+        }
+    }
+    // On initial import unused fragments still have the reader's dummy
+    // system, so layoutSystemsDone keeps them. After editor reflow the
+    // unassigned tail is detached and must not appear in the live save.
+    if !w.save.live {
+        while c.ok() {
+            if is_line_segment(s, c) { write_saved_segment(mut w, s, c) }
+            c = s.next(c)
+        }
     }
 }
 
@@ -299,6 +319,22 @@ priv fn write_hopo_texts(mut w: Writer, s: ms_score.Score, segment: ms_score.Ite
     }
 }
 
+priv fn finish_line_segment(mut w: Writer, s: ms_score.Score, c: ms_score.ItemId) {
+    if s.is_set(c, .MinDistance) { w.real("minDistance", s.get_real(c, .MinDistance)) }
+    if s.kind(c) == .GuitarBendSegment {
+        write_override(mut w, s, c, .BendVertexOff)
+        let text = modified_bend_text(s, c)
+        if text.ok() { write_item(mut w, s, text) }
+    }
+    write_item_props(mut w, s, c, false)
+    w.end()
+}
+
+priv fn write_saved_segment(mut w: Writer, s: ms_score.Score, c: ms_score.ItemId) {
+    start_line_segment(mut w, s.item(c).sub.to_i32(), s.get_point(c, .Offset), s.get_point(c, .Offset2))
+    finish_line_segment(mut w, s, c)
+}
+
 priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, numbered: bool) {
     let no: u64 = 0
     let c = s.first_child(id)
@@ -317,17 +353,7 @@ priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
                 write_common(mut w, s, c)
                 w.end()
             }
-        } else {
-            start_line_segment(mut w, s.item(c).sub.to_i32(), s.get_point(c, .Offset), s.get_point(c, .Offset2))
-            if s.is_set(c, .MinDistance) { w.real("minDistance", s.get_real(c, .MinDistance)) }
-            if s.kind(c) == .GuitarBendSegment {
-                write_override(mut w, s, c, .BendVertexOff)
-                let text = modified_bend_text(s, c)
-                if text.ok() { write_item(mut w, s, text) }
-            }
-            write_item_props(mut w, s, c, false)
-            w.end()
-        }
+        } else { write_saved_segment(mut w, s, c) }
         no += 1
         c = s.next(c)
     }
@@ -346,6 +372,27 @@ test "TWrite mmrest-invisible-elements: system line defaults and hidden segments
     assert xml.split("<offset x=\"0\" y=\"-1\"/>").len() == 3
     let copy = read_mscx(bytes)?
     assert write_mscx(copy) == bytes
+    assert needs_system_starts(copy)
+    let segment = copy.child(copy.spanners[0], .TextlineSegment)
+    let eid = eid_text(eid_of(copy, segment))
+    copy.put(segment, .Offset, .Point(.{ x: 1.0, y: -3.0 }))
+    copy.put(segment, .Offset2, .Point(.{ x: 4.0, y: 5.0 }))
+    copy.put(segment, .MinDistance, .Sp(-1.0))
+    let joined = EngravingPlan {}
+    joined.system_starts.insert(copy.first_measure())
+    let single = save_score(mut copy, SaveMode {}, .None, move joined)?
+    let one = std.text.from_utf8(single)?
+    assert one.split("<Segment>").len() == 2 && one.contains("<subtype>0</subtype>")
+    assert one.contains("<eid>$eid</eid>") && one.contains("<off2 x=\"4\" y=\"0\"/>")
+    let again = read_mscx(single)?
+    assert needs_system_starts(again)
+    let split = EngravingPlan {}
+    for m in again.measures { split.system_starts.insert(m) }
+    let two = std.text.from_utf8(save_score(mut again, SaveMode {}, .None, move split)?)?
+    assert two.split("<Segment>").len() == 3 && two.split("<visible>0</visible>").len() == 4
+    assert two.contains("<subtype>1</subtype>") && two.contains("<subtype>3</subtype>")
+    assert two.contains("<eid>$eid</eid>") && two.contains("<minDistance>-1</minDistance>")
+    assert two.contains("<offset x=\"1\" y=\"-3\"/>") && two.contains("<offset x=\"0\" y=\"-1\"/>")
 }
 
 test "Read410 layout-sequence-3: direction changes after hook height conversion" {
