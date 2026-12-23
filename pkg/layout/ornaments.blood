@@ -10,6 +10,14 @@ pub struct OrnamentSign {
     pub kind: ms_score.AccidentalType
 }
 
+/// The upper note of an ornament, shown after its chord as a small one in parentheses.
+@derive(Copy)
+pub struct CueNote {
+    pub chord: ms_score.ItemId
+    pub line: i32
+    pub sign: ms_score.AccidentalType
+}
+
 /// `ornamentAccidentalMag`
 const ORNAMENT_SIGN_MAG: f64 = 0.6
 
@@ -29,13 +37,7 @@ fn trill_starts(s: ms_score.Score) -> Vec<TrillStart> {
         if !(s.kind(id) is .Trill) { continue }
         let q = s.spanner(id)
         let ornament = s.child(id, .Ornament)
-        let bar = s.measure_at(q.tick)
-        if !ornament.ok() || !bar.ok() { continue }
-        let g = s.find_segment(bar, ms_score.SEG_CHORD_REST, q.tick.sub(s.measure(bar).tick))
-        if !g.ok() { continue }
-        let c = s.el(g, s.track(id))
-        let first = s.track(id) / ms_score.VOICES * ms_score.VOICES
-        for v in 0..ms_score.VOICES { if !c.ok() { c = s.el(g, first + v) } }
+        let c = if ornament.ok() { s.trill_chord(id) } else { ms_score.NO_ITEM }
         if c.ok() { out.push(TrillStart { ornament, chord: c, tick: q.tick, tick2: q.tick2() }) }
     }
     out
@@ -54,31 +56,87 @@ fn Engraver.carry_trills(en: Engraver, s: ms_score.Score, bar: Bar, mut states: 
     }
 }
 
-/// Works out the accidentals of a chord's ornaments and trills. `notes` are its own, from the lowest up.
+/// Works out the notes of a chord's ornaments and trills. `notes` are its own, from the lowest up.
 fn read_ornaments(
     s: ms_score.Score, chord: ms_score.ItemId, notes: Vec<RawNote>, trills: [TrillStart], tick: ms_score.Fraction
-    , mut states: Vec<ms_score.AccidentalState>, mut out: Vec<OrnamentSign>
+    , mut states: Vec<ms_score.AccidentalState>, mut signs: Vec<OrnamentSign>, mut cues: Vec<CueNote>
 ) {
     if notes.is_empty() { return }
     let main = notes[notes.len() - 1].item
+    // Only the first can show its note (`Chord::findOrnament`).
+    let first = true
     let c = s.after_notes(chord)
     while c.ok() {
-        if s.kind(c) is .Ornament { read_ornament(s, chord, c, main, tick, mut states, mut out) }
+        if s.kind(c) is .Ornament {
+            let cue = read_ornament(s, chord, c, main, tick, mut states, mut signs)
+            if first && cue is .Some(x) { cues.push(x) }
+            first = false
+        }
         c = s.next(c)
     }
-    for t in trills { if t.chord == chord { read_ornament(s, chord, t.ornament, main, tick, mut states, mut out) } }
+    for t in trills {
+        if t.chord != chord { continue }
+        let cue = read_ornament(s, chord, t.ornament, main, tick, mut states, mut signs)
+        if first && cue is .Some(x) { cues.push(x) }
+        first = false
+    }
 }
 
 priv fn read_ornament(
     s: ms_score.Score, chord: ms_score.ItemId, id: ms_score.ItemId, main: ms_score.ItemId, tick: ms_score.Fraction
-    , mut states: Vec<ms_score.AccidentalState>, mut out: Vec<OrnamentSign>
-) {
+    , mut states: Vec<ms_score.AccidentalState>, mut signs: Vec<OrnamentSign>
+) -> Option<CueNote> {
     let (on, _) = chord_staff(s, chord)
-    if s.staff_type(on, tick).is_tab() || s.instrument(s.staff_of(chord), tick).use_drumset { return }
-    let cue = s.shows_cue_note(id)
+    if s.staff_type(on, tick).is_tab() || s.instrument(s.staff_of(chord), tick).use_drumset { return .None }
+    let shown = s.shows_cue_note(id)
+    let cue: Option<CueNote> = .None
     for above in [true, false] {
         let note = s.ornament_note(id, main, above, mut states[on]) ?? continue
-        if !cue && note.sign != ms_score.AccidentalType.None { out.push(OrnamentSign { ornament: id, above, kind: note.sign }) }
+        if shown {
+            if above { cue = .Some(CueNote { chord, line: top_step(s, on, tick) - note.step, sign: note.sign }) }
+        } else if note.sign != ms_score.AccidentalType.None {
+            signs.push(OrnamentSign { ornament: id, above, kind: note.sign })
+        }
+    }
+    cue
+}
+
+/// Adds the small notes of ornaments right of their chords (`TLayout::layoutOrnamentCueNote`).
+fn Engraver.add_cue_notes(en: Engraver, s: ms_score.Score, mut bar: Bar) {
+    let own_mag = s.style.real(.SmallNoteMag)
+    for q in bar.cues.clone() {
+        let main = bar.cr_of(q.chord) ?? continue
+        let c = bar.crs[main].clone()
+        let face = bar.faces[c.staff]
+        let mag = bar.faces[c.track.to_u64() / ms_score.VOICES].mag * own_mag
+        let k = bar.crs.len().to_u32()
+        let first = bar.els.len()
+        let note = bar.add_el(El {
+            kind: .Note, track: c.track, staff: c.staff, seg: c.seg, cr: k, mag, flags: bar.els[c.top_note()].flags & (EL_VISIBLE | EL_SKYLINE)
+            , pos: .{ x: 0.0, y: (q.line + face.step_offset).to_f64() * face.step() }
+            , bbox: en.glyphs.bbox(.NoteheadBlack, mag * en.scale), ink: .Sym(.NoteheadBlack), sub: q.line
+        })
+        bar.crs.push(Cr {
+            item: ms_score.NO_ITEM, seg: c.seg, track: c.track, staff: c.staff, staff_move: c.staff_move, grace: true, grace_after: true, cue: true
+            , small: true, mag, own_mag, notes: note, count: 1, up_line: q.line, down_line: q.line, main
+        })
+        en.add_ledger_lines(s, mut bar, k, face)
+        if q.sign != ms_score.AccidentalType.None {
+            let kinds: Vec<ms_score.AccidentalType> = [.None for _ in 0..bar.els.len()]
+            kinds[note] = q.sign
+            en.add_accidentals(s, mut bar, [k], c.staff.to_u64(), kinds)
+        }
+        en.enclose_notes(s, mut bar, k, [note], ms_score.NO_ITEM, ms_score.NO_ITEM)
+        for i in first..bar.els.len() { bar.els[i].flags = bar.els[i].flags & ~EL_GRACE | EL_CUE }
+
+        let own = bar.grace_shape(k)
+        let x = -std.f64.MAX
+        for j in 0..k {
+            let d = bar.crs[j].clone()
+            if d.seg != c.seg || d.grace || d.track.to_u64() / ms_score.VOICES != c.track.to_u64() / ms_score.VOICES { continue }
+            x = x.max(en.space.shape_distance(bar, bar.grace_shape(j), bar, own, face.spatium, 1.0))
+        }
+        if x > -std.f64.MAX { bar.move_cr(k, .{ x, y: 0.0 }) }
     }
 }
 
@@ -102,21 +160,25 @@ fn Engraver.add_signs(en: Engraver, s: ms_score.Score, bar: Bar, mut sys: System
         if g.ornament != own || m.kind is .TrillSegment && g.above == below { continue }
         let item = sign_item(s, own, g.above)
         let size = mag * ORNAMENT_SIGN_MAG
-        let sym = ms_score.ACCIDENTALS[g.kind.index()].sym
-        let shape = ms_geom.Shape {}
-        let rects: Vec<ms_geom.Rect> = []
-        en.glyphs.outline(sym, size * en.scale, mut rects)
-        for r in rects { shape.add_rect(r) }
-        let bbox = shape.bbox()
+        let bracket = ms_score.AccidentalBracket.None
+        if item.ok() {
+            bracket = ms_score.AccidentalBracket.from_int(s.get_int(item, .AccidentalBracket)) ?? .None
+            if s.get_bool(item, .Small) { size *= s.style.real(.SmallNoteMag) }
+        }
+        let acc = en.accidental_shape(s, g.kind, bracket, size, s.spatium(m.item))
+        let shape = ms_geom.Shape { elements: [ms_geom.ShapeElement { rect: r } for r in acc.rects] }
+        let bbox = acc.bbox
         let around = ms_geom.Shape.from_rect(box)
         let y = if g.above { -shape.min_vertical_distance(around, 0.0) - gap } else { around.min_vertical_distance(shape, 0.0) + gap }
         let at = sys.marks.list.len().to_u32()
         sys.marks.list.push(Mark {
             item, kind: .Accidental, track: m.track, staff: m.staff, bar: NONE, of: i.to_u32()
             , flags: if item.ok() { item_flags(s, item) & EL_VISIBLE } else { m.flags & EL_VISIBLE }
-            , origin: ms_geom.Point {}, pos: .{ x: 0.5 * (box.w - bbox.w), y }
+            , origin: ms_geom.Point {}
+            , pos: ms_geom.Point.new(0.5 * (box.w - bbox.w), y).add(if item.ok() { user_offset(s, item) } else { ms_geom.Point {} })
         })
-        sys.marks.set_sym(at.to_u64(), MarkSym { sym, mag: size, bbox })
+        sys.marks.list[at].ink = .Accidental(sys.marks.accs.len().to_u32())
+        sys.marks.accs.push(MarkAcc { mag: size, shape: acc })
         sys.marks.signs.push(at)
     }
 }
