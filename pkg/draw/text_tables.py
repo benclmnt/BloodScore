@@ -131,7 +131,7 @@ def generate(module, fonts, pack, signed):
     for name, styles in by_family.items():
         expr = styles[False, False]
         if len(styles) == 4:
-            expr = (f'if font.weight >= 75 {{ if font.italic {{ {styles[True, True]} }} else {{ {styles[True, False]} }} }} '
+            expr = (f'if font.bold {{ if font.italic {{ {styles[True, True]} }} else {{ {styles[True, False]} }} }} '
                     f'else if font.italic {{ {styles[False, True]} }} else {{ {expr} }}')
         lines.append(f'        "{name}" => {expr},')
     lines += ['        _ => 0', '    }', '}', '']
