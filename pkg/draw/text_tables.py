@@ -4,7 +4,9 @@ Called by generate_smufl.py; all font files come from EngravingModule.
 from collections import defaultdict
 from pathlib import Path
 import re
+import subprocess
 import unicodedata
+from fontTools.unicodedata import mirrored
 from fontTools.ttLib import TTFont
 from PySide6.QtGui import QRawFont
 
@@ -39,7 +41,13 @@ def subtables(font, table, feature):
 def kern_pairs(font):
     pairs = {}
     for sub in subtables(font, 'GPOS', 'kern'):
-        if not hasattr(sub, 'ValueFormat1') or not sub.ValueFormat1 & 4:
+        if not hasattr(sub, 'ValueFormat1'):
+            continue
+        # FreeSerif Arabic adjusts the second advance, not the first.
+        second = bool(sub.ValueFormat2 & 4)
+        if second:
+            assert sub.Format == 2 and not sub.ValueFormat1
+        elif not sub.ValueFormat1 & 4:
             continue
         if sub.Format == 1:
             for left, row in zip(sub.Coverage.glyphs, sub.PairSet):
@@ -52,9 +60,10 @@ def kern_pairs(font):
             for left in sub.Coverage.glyphs:
                 row = sub.Class1Record[sub.ClassDef1.classDefs.get(left, 0)]
                 for i, cell in enumerate(row.Class2Record):
-                    if cell.Value1.XAdvance:
+                    value = cell.Value2 if second else cell.Value1
+                    if value.XAdvance:
                         for right in classes[i]:
-                            pairs.setdefault((left, right), cell.Value1.XAdvance)
+                            pairs.setdefault((left, right), value.XAdvance)
     gid = font.getGlyphID
     return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k)
 
@@ -171,6 +180,57 @@ def decompositions(cmap):
         yield c, a, b
 
 
+def bidi_data(codes, pack):
+    # Joining_Type isn't exposed by Python unicodedata. Use the system UCD
+    # on the CoreText build host. Only emit entries covered by our fonts.
+    ranges = subprocess.check_output(['/usr/bin/perl', '-MUnicode::UCD=prop_invmap', '-e',
+        'my ($a,$b) = prop_invmap("Joining_Type"); for my $i (0..$#$a) { print "$$a[$i] $$b[$i]\\n"; }'], text=True)
+    jt = {int(c): k for c, k in (r.split() for r in ranges.splitlines())}
+    kind = 'Non_Joining'
+    result = []
+    for c in sorted(codes | jt.keys() | {0x200c, 0x200d}):
+        kind = jt.get(c, kind)
+        if c not in codes and c not in (0x200c, 0x200d):
+            continue
+        # Joining capabilities: preceding, following, or transparent.
+        joining = {'R': 1, 'L': 2, 'D': 3, 'C': 3, 'T': 4}.get(kind, 0)
+        bidi = {'L': 0, 'R': 1, 'AL': 1, 'EN': 2, 'AN': 2, 'NSM': 3}.get(unicodedata.bidirectional(chr(c)), 4)
+        if bidi or joining:
+            result.append(pack(c, 3) + pack(bidi, 1) + pack(joining, 1) + pack(mirrored(c) or 0, 3))
+    return ''.join(result)
+
+
+def rtl_features(font):
+    forms = defaultdict(dict)
+    split, ligs = {}, {}
+    for i, feature in enumerate(['fina', 'init', 'medi'], 1):
+        for lookup in lookups(font, 'GSUB', {feature}, {'arab'}):
+            for sub in lookup.SubTable:
+                for g, alt in sub.mapping.items():
+                    forms[g][i] = alt
+    for lookup in lookups(font, 'GSUB', {'ccmp', 'rlig', 'liga'}, {'hebr', 'arab'}):
+        for sub in lookup.SubTable:
+            for g, pair in getattr(sub, 'mapping', {}).items():
+                assert len(pair) == 2
+                split[g] = pair
+            for g, values in getattr(sub, 'ligatures', {}).items():
+                for lig in values:
+                    assert 1 <= len(lig.Component) <= 2
+                    ligs[g, *lig.Component] = lig.LigGlyph
+    return forms, split, ligs
+
+
+def rtl_tables(features, idx, pack):
+    forms, split, ligs = features
+    def table(rows):
+        records = sorted(tuple(idx[g] for g in seq) for seq in rows)
+        return pack(len(records), 2) + ''.join(pack(i, 3) for row in records for i in row)
+    return (table((g, *(alts.get(i, g) for i in (1, 2, 3))) for g, alts in forms.items())
+            + table((g, *pair) for g, pair in split.items())
+            + table((*key, g) for key, g in ligs.items() if len(key) == 2)
+            + table((*key, g) for key, g in ligs.items() if len(key) == 3))
+
+
 def mark_tables(font, pack, signed):
     """GPOS mark-to-base and mark-to-mark. Preserve lookup order: FreeSerif's
     Cyrillic mark-to-base can override an earlier mark-to-mark attachment.
@@ -180,8 +240,8 @@ def mark_tables(font, pack, signed):
         return signed(a.XCoordinate, 2, 1) + signed(a.YCoordinate, 2, 1)
 
     tables = []
-    for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, {'latn', 'grek', 'cyrl', 'musc'}):
-        assert lookup.LookupType in (4, 6) and lookup.LookupFlag == 0
+    for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, {'latn', 'grek', 'cyrl', 'musc', 'hebr', 'arab'}):
+        assert lookup.LookupType in (4, 6) and lookup.LookupFlag in (0, 1, 257)
         stacked = lookup.LookupType == 6
         for sub in lookup.SubTable:
             if stacked:
@@ -206,6 +266,7 @@ def generate(module, fonts, pack, signed):
     faces = []
     decompose = set()
     combining = {}
+    bidi_codes = set()
     paths = re.findall(r'FontDataKey\(u"([^"]+)"(?:, (true|false), (true|false))?\),\s*":/fonts/([^"]+)"', module)
     lines = ['namespace ms_draw', '', '// Generated by generate_smufl.py. Do not edit by hand.']
     by_family = defaultdict(dict)
@@ -227,6 +288,16 @@ def generate(module, fonts, pack, signed):
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
         idx = {g: i for i, (_, g) in enumerate(entries)}
         extra = set(liga.values())
+        rtl = rtl_features(font)
+        if any(rtl):
+            bidi_codes.update(cmap)
+            forms, split, ligs = rtl
+            for g, alts in forms.items():
+                extra.update([g, *alts.values()])
+            for g, pair in split.items():
+                extra.update([g, *pair])
+            for key, g in ligs.items():
+                extra.update([*key, g])
         if name == 'Leland Text':
             # Contextual beam starts, continuations and ends are unencoded.
             for lookup in font['GSUB'].table.LookupList.Lookup:
@@ -247,11 +318,11 @@ def generate(module, fonts, pack, signed):
         for code, g in entries:
             gid = font.getGlyphID(g)
             box = raw.boundingRect(gid)
-            # Negative widths retain the nominal hmtx for Qt bearings but
-            # encode a zero shaped advance for GDEF marks (e.g. note stems).
+            # Preserve both nominal hmtx (Qt bearings) and GDEF mark status.
+            # Even a zero-width glyph may be a base, e.g. Hebrew shin dot.
             width = font['hmtx'][g][0]
             if classes and classes.classDefs.get(g) == 3:
-                width = -width
+                width = -width - 1
             values = (width, box.x(), -box.bottom(), box.width(), box.height())
             row = ''.join(rows[gid])
             if row not in offsets:
@@ -288,10 +359,14 @@ def generate(module, fonts, pack, signed):
                 offset = f'if text.len() > 3 {{ {offset} }} else {{ 0 }}'
             context = f', context: {offset}'
             blob += contextual(font, idx, pack)
+        if any(rtl):
+            assert not context
+            context = f', rtl: {len(blob)}'
+            blob += rtl_tables(rtl, idx, pack)
         marks = mark_tables(font, pack, signed)
         if marks:
-            assert not context
-            context = f', marks: {len(blob)}'
+            assert name not in ('Campania', 'Leland Text')
+            context += f', marks: {len(blob)}'
             blob += marks
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
@@ -300,6 +375,7 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
+    lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     classes = ''.join(pack(c, 3) + pack(v, 2) for c, v in sorted(combining.items()))
     lines.append(f'priv const COMBINING_CLASSES: str = r"{classes}"')
     parts = ''.join(pack(c, 3) + pack(a, 3) + pack(b, 3) for c, a, b in sorted(decompose))

@@ -1,0 +1,161 @@
+namespace ms_draw
+
+// QTextEngine itemizes by direction before shaping. Keep glyphs and source
+// ranges in logical order (including in the PDF); QFontEngine::getGlyphPositions
+// walks backwards from the right edge for odd embedding levels.
+priv fn rtl_code(c: u32) -> bool {
+    (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefc)
+}
+
+priv fn bidi_entry(code: u32) -> u64 {
+    record_at(BIDI_DATA, 0, BIDI_DATA.len() / 8, 8, 3, code.to_u64())
+}
+
+// Implicit levels for ordinary score fragments, without explicit bidi
+// embeddings. L=0, R/AL=1, numbers=2, NSM=3, neutral=4. A number in an RTL
+// run is internally LTR; neutral punctuation between unlike directions uses
+// the paragraph direction. The two join bits refer to logical neighbours.
+priv fn resolve_levels(mut chars: Vec<Scalar>) {
+    let paragraph: u8 = 0
+    let strong = false
+    let previous = std.u64.MAX
+    let joins = false
+    for i in 0..chars.len() {
+        let at = bidi_entry(chars[i].code)
+        let kind: u8 = 0
+        let caps: u8 = 0
+        if at < BIDI_DATA.len() {
+            kind = unpack(BIDI_DATA, at + 3, 1).to_u8()
+            caps = unpack(BIDI_DATA, at + 4, 1).to_u8()
+        }
+        if kind < 2 && !strong { paragraph = kind; strong = true }
+        chars[i].level = kind
+        if caps != 4 {
+            if joins && caps & 1 != 0 {
+                chars[previous].join |= 2
+                chars[i].join = 1
+            }
+            joins = caps & 2 != 0
+            previous = i
+        }
+    }
+    let last = paragraph
+    let before = paragraph
+    let start: u64 = 0
+    for i in 0..=chars.len() {
+        let kind = if i == chars.len() { paragraph } else { chars[i].level }
+        if kind == 3 { kind = if i > 0 { chars[i - 1].level } else { paragraph } }
+        if kind == 4 { continue }
+        if kind == 2 && last == 0 { kind = 0 }
+        if kind < 2 { last = kind }
+        let after: u8 = if kind == 0 { 0 } else { 1 }
+        for j in start..i { chars[j].level = if before == after { before } else { paragraph } }
+        if i < chars.len() { chars[i].level = kind }
+        before = after
+        start = i + 1
+    }
+    for c in mut chars {
+        if c.level == 0 && paragraph == 1 { c.level = 2 }
+        if c.level == 1 {
+            let at = bidi_entry(c.code)
+            if at < BIDI_DATA.len() {
+                let mirror = unpack(BIDI_DATA, at + 5, 3)
+                if mirror != 0 { c.code = mirror.to_u32() }
+            }
+        }
+    }
+}
+
+// The FreeSerif/FreeSans ccmp, Arabic joining forms and required ligatures
+// are indexed by metric row. Do not infer joining from the existence of
+// alternate glyphs: some right-joining letters have unused initial forms.
+priv fn joined(data: str, forms: u64, row: u64, join: u8) -> u16 {
+    if join != 0 {
+        let entry = record_at(data, forms + 2, unpack(data, forms, 2), 12, 3, row)
+        if entry < data.len() { return unpack(data, entry + 3 * join.to_u64(), 3).to_u16() }
+    }
+    row.to_u16()
+}
+
+priv fn rtl_ligatures(data: str, pairs: u64, mut run: Vec<PositionedGlyph>) {
+    let n = unpack(data, pairs, 2)
+    let triples = pairs + 2 + n * 9
+    let m = unpack(data, triples, 2)
+    let used: u64 = 0
+    let pos: u64 = 0
+    while pos < run.len() {
+        let g = run[pos]
+        pos += 1
+        if g.level == 1 && pos < run.len() && run[pos].level == 1 {
+            let key = (g.id.to_u64() << 18) | run[pos].id.to_u64()
+            let entry = data.len()
+            if m != 0 && pos + 1 < run.len() && run[pos + 1].level == 1 {
+                entry = record_at(data, triples + 2, m, 12, 9, (key << 18) | run[pos + 1].id.to_u64())
+                if entry < data.len() { pos += 1; entry += 9 }
+            }
+            if entry == data.len() {
+                entry = record_at(data, pairs + 2, n, 9, 6, key)
+                if entry < data.len() { entry += 6 }
+            }
+            if entry < data.len() {
+                g.id = unpack(data, entry, 3).to_u16()
+                g.end = run[pos].end
+                pos += 1
+            }
+        }
+        run[used] = g
+        used += 1
+    }
+    run.truncate(used)
+}
+
+priv fn bidi_substitute(data: str, face: FaceIndex, text: str, mut chars: Vec<Scalar>, mut run: Vec<PositionedGlyph>) -> bool {
+    if face.rtl == 0 || !(chars.any { c => rtl_code(c.code) }) { return false }
+    resolve_levels(mut chars)
+    let split = face.rtl + 2 + 12 * unpack(data, face.rtl, 2)
+    let count = unpack(data, split, 2)
+    let pos: u64 = 0
+    let start: u64 = 0
+    while pos < chars.len() {
+        let c = chars[pos]
+        if pos == 0 || chars[pos - 1].end <= c.start { start = c.start }
+        let (at, end) = if c.level == 1 { (cmap(data, face, c.code), pos + 1) } else {
+            next_glyph(data, face, text, chars, pos, chars.len())
+        }
+        pos = end
+        if c.code == 0x200c || c.code == 0x200d { continue }
+        let row = if at == data.len() { 65535 } else { at / GLYPH_BYTES }
+        let sub = record_at(data, split + 2, count, 9, 3, row)
+        if sub < data.len() { row = unpack(data, sub + 3, 3) }
+        let g = PositionedGlyph { id: joined(data, face.rtl, row, c.join), level: c.level, x: 0.0, start, end: chars[end - 1].end }
+        run.push(g)
+        if sub < data.len() {
+            g.id = unpack(data, sub + 6, 3).to_u16()
+            run.push(g)
+        }
+    }
+    rtl_ligatures(data, split + 2 + 9 * count, mut run)
+    true
+}
+
+@derive(Copy)
+priv struct DirectionSpan { first: u64, x: f64, level: u8 }
+
+// Level 1 spans were measured right-to-left from zero. Level 2 spans
+// (numbers and embedded LTR text) move with their group but don't reverse.
+priv fn place_spans(spans: [DirectionSpan], width: f64, mut run: Vec<PositionedGlyph>) {
+    let i: u64 = 0
+    while i < spans.len() {
+        if spans[i].level == 0 { i += 1; continue }
+        let next = i + 1
+        while next < spans.len() && spans[next].level != 0 { next += 1 }
+        let sum = spans[i].x + if next < spans.len() { spans[next].x } else { width }
+        while i < next {
+            let end = if i + 1 < spans.len() { spans[i + 1].first } else { run.len() }
+            let right = if i + 1 < spans.len() { spans[i + 1].x } else { width }
+            let shift = if spans[i].level == 1 { sum } else { sum - right - spans[i].x }
+            for j in spans[i].first..end { run[j].x += shift }
+            i += 1
+        }
+    }
+}
