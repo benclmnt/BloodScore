@@ -1,0 +1,113 @@
+namespace ms_mscx
+
+// MscLoader::readMasterScore checks the list *before* reading a 4.x
+// score's inline style. Snapshot the inputs then, but only parse the built-in
+// description files if we actually encounter harmony symbols.
+priv struct ChordSource {
+    priv file: str
+    priv base: bool
+    priv style: ms_score.ChordListStyle
+}
+
+priv fn chord_source(style: ms_score.Style) -> ChordSource {
+    ChordSource {
+        file: style.str(.ChordDescriptionFile), base: style.bool(.ChordsXmlFile),
+        style: ms_score.ChordListStyle {
+            preset: ms_score.ChordStylePreset.from_int(style.int(.ChordStyle)) ?? .Standard,
+            extension_mag: style.real(.ChordExtensionMag), extension_adjust: style.real(.ChordExtensionAdjust),
+            modifier_mag: style.real(.ChordModifierMag), modifier_adjust: style.real(.ChordModifierAdjust),
+            stacked_modifier_mag: style.real(.ChordStackedModifierMag), exclude_modifiers: style.bool(.ChordAlignmentExcludeModifiers),
+        },
+    }
+}
+
+// Supply the parent file version to ChordList::read for legacy glyph codes.
+priv fn inline_chords(mut r: Reader, version: i64) -> Vec<u8> fails { Error } {
+    let start = r.stack[r.stack.len() - 1].start
+    r.skip()?
+    let out = std.bytes.Bytes.new()
+    let minor = version % 100
+    let zero = if minor < 10 { "0" } else { "" }
+    out.push_str("<museScore version=\"${version / 100}.$zero$minor\">")
+    out.push_bytes(r.scan.buffer()[start..r.scan.offset()])
+    out.push_str("</museScore>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ReadChordListHook::validate. An inline list wins even when the file
+// setting changes; changing just the magnifications won't unload a list.
+priv fn validate_chords(mut s: ms_score.Score, mut source: ChordSource, move inline: Vec<u8>) {
+    if !inline.is_empty() {
+        s.custom_chords = move inline
+        return
+    }
+    let file = s.style.str(.ChordDescriptionFile)
+    if file != source.file {
+        s.custom_chords.clear()
+        if !file.starts_with("chords_") && s.style.int(.ChordStyle) == ms_score.ChordStylePreset.Standard.to_int() {
+            s.style.set(.ChordStyle, .Int(ms_score.ChordStylePreset.Custom.to_int()))
+            s.style.set(.ChordsXmlFile, .Bool(true))
+        }
+    } else if s.version >= 400 { return }
+    source = chord_source(s.style)
+}
+
+priv fn load_chords(mut s: ms_score.Score, move source: ChordSource) fails { Error } {
+    if !s.custom_chords.is_empty() {
+        let custom = ms_score.ChordList.new(ms_score.ChordListStyle {})
+        if (try custom.read(s.custom_chords)).is_ok() && custom.is_loaded() {
+            s.chord_list = move custom
+        }
+    }
+    if !s.chord_list.is_loaded() {
+        if s.harmonies.is_empty() {
+            s.chord_list.style = move source.style
+            return
+        }
+        s.chord_list = ms_score.ChordList.from_style(move source.style, source.file, source.base) catch { _ => fail .InvalidXml { at: 0 } }
+    }
+    // Harmony::afterRead resolves the old positive extension numbers first.
+    // Names not in the list get a private description shared by later chords.
+    for h in mut s.harmonies {
+        for chord in mut h.chords {
+            if !ms_score.tpc_valid(chord.root) { continue }
+            if chord.id > 0 {
+                if s.chord_list.find_id(chord.id) is .Some(index) && !s.chord_list.chords[index].names.is_empty() {
+                    chord.name = s.chord_list.chords[index].names[0].clone()
+                    continue
+                }
+                if chord.name.is_empty() { continue }
+            }
+            let index = s.chord_list.describe(chord.name)
+            chord.id = s.chord_list.chords[index].id
+        }
+    }
+}
+
+test "MscLoader checks 4.x harmony settings before inline style unless the description file changes" {
+    let xml = b"<museScore version='4.60'><Score><Style><chordExtensionMag>0.65</chordExtensionMag><chordModifierAdjust>0.3</chordModifierAdjust></Style><Part><Staff/></Part><Staff><Measure><voice><Harmony><harmonyInfo><root>14</root></harmonyInfo></Harmony></voice></Measure></Staff></Score></museScore>"
+    let plain = read_mscx(xml)?
+    assert plain.chord_list.is_loaded() && plain.style.real(.ChordExtensionMag) == 0.65
+    assert plain.chord_list.style.extension_mag == 1.0 && plain.chord_list.style.modifier_adjust == 0.0
+    let c = Container.new("chords.mscz")
+    c.put_score(xml)?
+    c.put(STYLE, b"<museScore version='4.60'><Style><chordModifierAdjust>0.5</chordModifierAdjust></Style></museScore>")?
+    let zipped = load("chords.mscz", Container.finish(move c)?, false)?
+    assert zipped.chord_list.style.modifier_adjust == 0.5 && zipped.style.real(.ChordModifierAdjust) == 0.3
+    let jazz = read_mscx(b"<museScore version='4.60'><Score><Style><chordDescriptionFile>chords_jazz.xml</chordDescriptionFile><chordStyle>jazz</chordStyle><chordExtensionMag>0.8</chordExtensionMag></Style></Score></museScore>")?
+    assert jazz.style.bool(.HarmonyParenUseSmuflSym) && jazz.chord_list.style.preset == .Jazz
+    assert jazz.chord_list.style.extension_mag == 0.8 && !jazz.chord_list.is_loaded()
+}
+
+test "CompatUtils converts pre-4.6 extension and modifier shifts to Edwin cap heights" {
+    let s = read_mscx(b"<museScore version='3.02'><Score><Style><chordExtensionAdjust>-4</chordExtensionAdjust><chordModifierAdjust>-5</chordModifierAdjust></Style></Score></museScore>")?
+    assert real_text(s.chord_list.style.extension_adjust) == "-0.546626"
+    assert real_text(s.chord_list.style.modifier_adjust) == "-0.683282"
+}
+
+test "ReadChordListHook embedded lists override file changes and survive MSCZ saves" {
+    let s = read_mscx(b"<museScore version='3.02'><Score><Style><chordDescriptionFile>custom.xml</chordDescriptionFile><ChordList><renderRoot>:n</renderRoot><chord id='789'><name>test</name></chord></ChordList></Style></Score></museScore>")?
+    assert s.chord_list.is_loaded() && s.chord_list.find_id(789).is_some()
+    let copy = load("own.mscz", write_mscz("own.mscz", s)?, false)?
+    assert copy.chord_list.find("test", .None).is_some()
+}
