@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares Guitar Pro imports with the reference's, but for what only a layout adds.
+"""Compares imports (Guitar Pro, Capella, bagpipe music) with the reference's, but for what only a layout adds.
 
 usage: tools/gp.py [-v] [-f] [--gp-linked] [--gp-experimental] FILE...
 
@@ -41,7 +41,7 @@ def lines(el, depth, out):
         # The layout takes away the plain bar lines before repeats, where the two are in one system. The first staff says
         # where those are.
         staves = [[m for m in staff if m.tag == "Measure"] for staff in el.findall("Staff")]
-        for i, following in enumerate(staves[0][1:]):
+        for i, following in enumerate(staves[0][1:] if staves else []):
             if following.find("startRepeat") is not None:
                 for v in (v for staff in staves for v in staff[i].findall("voice")):
                     for b in v.findall("BarLine"):
@@ -56,9 +56,29 @@ def lines(el, depth, out):
         lines(c, depth + 1, out)
 
 
+def mend_bww(root):
+    """What the reference's import of .bww files leaves broken: notes without a spelling at concert pitch, and tuplets
+    without a note value that are written a second time, outside of the voice."""
+    for m in root.iter("Measure"):
+        for t in m.findall("Tuplet"):
+            m.remove(t)
+    for t in root.iter("Tuplet"):
+        for tag in ("baseNote", "baseDots"):
+            for b in t.findall(tag):
+                t.remove(b)
+    for n in root.iter("Note"):
+        tpc, tpc2 = n.find("tpc"), n.find("tpc2")
+        if tpc is not None and tpc.text == "-9" and tpc2 is not None:
+            tpc.text = tpc2.text
+            n.remove(tpc2)
+
+
 def normal(path):
+    root = ET.parse(path).getroot()
+    if any(t.get("name") == "originalFormat" and t.text == "bww" for t in root.iter("metaTag")):
+        mend_bww(root)
     out = []
-    lines(ET.parse(path).getroot(), 0, out)
+    lines(root, 0, out)
     return out
 
 
