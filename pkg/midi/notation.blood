@@ -1,0 +1,248 @@
+namespace ms_midi
+
+// Materialize the quantized timeline only after the staff count is known.
+// All segments use Score's fixed track rows, including empty measures.
+priv fn part_for(track: Performance, source: Track) -> ms_score.Part {
+    let program = track.program.to_i32()
+    let bank: i32 = if track.drums { 128 } else { 0 }
+    let template = ms_score.template_for_program(bank, program, track.drums)
+    let inst = if template is .Some(t) { t.instrument } else { ms_score.Instrument {} }
+    inst.use_drumset = track.drums
+    if inst.channels.is_empty() { inst.channels.push(ms_score.Channel { name: "normal" }) }
+    inst.channels[0].program = program
+    inst.channels[0].bank = bank
+    inst.channels[0].midi_channel = track.channel.to_i32()
+    if !track.volumes.is_empty() { inst.channels[0].volume = track.volumes[0].value.to_i32() }
+    let name = inst.track_name.clone()
+    for e in source.events {
+        if e.status == 0xff && e.a == 3 && e.size > 0 {
+            name = std.text.from_utf8_slice(source.payload(e)) ?? name
+            break
+        }
+    }
+    ms_score.Part { name, instruments: [ms_score.At { tick: ms_score.Fraction.new(-1, 1), value: move inst }] }
+}
+
+@derive(Copy)
+priv struct Mark { tick: i32, tag: u8, value: i32, den: i32 = 1 }
+
+priv fn conductor(file: File) -> Vec<Mark> fails { Error } {
+    let marks: Vec<Mark> = []
+    let ppq = ms_score.DIVISION.to_i64()
+    let division = if file.is_smpte() { ppq } else { file.resolution() }
+    for track in file.tracks {
+        for e in track.events {
+            if e.status != 0xff || !(e.a is 0x51 | 0x58 | 0x59) { continue }
+            let time = rescale(e.tick, division, ppq)?
+            if time > std.i32.MAX.to_i64() { fail .TooLarge }
+            let tick = time.to_i32()
+            let p = track.payload(e)
+            if e.a == 0x58 && p.len() >= 2 && p[0] > 0 && p[1] <= 7 {
+                marks.push(Mark { tick, tag: e.a, value: p[0].to_i32(), den: 1i32 << p[1].to_i32() })
+            } else if e.a == 0x59 && p.len() >= 2 {
+                let key = p[0].to_i32() - (if p[0] >= 128 { 256 } else { 0 })
+                if key.abs() <= 7 { marks.push(Mark { tick, tag: e.a, value: key }) }
+            } else if e.a == 0x51 && p.len() == 3 {
+                let micros = (p[0].to_i32() * 256 + p[1].to_i32()) * 256 + p[2].to_i32()
+                if micros > 0 { marks.push(Mark { tick, tag: e.a, value: micros }) }
+            }
+        }
+    }
+    marks.sort_by { a, b => if a.tick == b.tick { a.tag.cmp(b.tag) } else { a.tick.cmp(b.tick) } }
+    marks
+}
+
+priv fn create_measures(mut s: ms_score.Score, end: i64, marks: [Mark]) fails { Error } {
+    let tick: i32 = 0
+    let previous = ms_score.FRACTION_ZERO
+    let next: u64 = 0
+    let max_bars = 1000000 / s.staves.len()
+    while tick.to_i64() < end {
+        // Bound expansion of a long silent VLQ before allocating rows.
+        let sig = s.sigs.sig(tick).nominal
+        while next < s.sigs.events.len() && s.sigs.events[next].tick <= tick { next += 1 }
+        let range_end = if next < s.sigs.events.len() { std.num.min(end.to_i32(), s.sigs.events[next].tick) } else { end.to_i32() }
+        let length = sig.ticks()
+        let count = (range_end - tick - 1) / length + 1
+        if s.measures.len() + count.to_u64() > max_bars { fail .TooLarge }
+        if next < s.sigs.events.len() { length = std.num.min(length, s.sigs.events[next].tick - tick) }
+        let m = s.append_measure(.Measure)
+        let row = s.at(m)
+        s.bars[row].tick = ms_score.Fraction.from_ticks(tick)
+        s.bars[row].no = row.to_i32()
+        s.bars[row].timesig = sig
+        s.bars[row].ticks = if length == sig.ticks() { sig } else { ms_score.Fraction.from_ticks(length) }
+        s.bars[row].irregular = length != sig.ticks()
+        if !sig.identical(previous) {
+            let seg = s.add_segment(m, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+            for staff in 0..s.staves.len() {
+                let id = s.create(.Timesig, staff * ms_score.VOICES)
+                let at = s.at(id)
+                s.time_sigs[at].sig = sig
+                s.add(seg, id)
+            }
+        }
+        previous = sig
+        tick += length
+    }
+    for i in 0..marks.len() {
+        if s.tracks.len() > 32000000 || s.items.len() > 8000000 { fail .TooLarge }
+        let mark = marks[i]
+        if mark.tick >= tick || mark.tag == 0x58 { continue }
+        if i + 1 < marks.len() && marks[i + 1].tick == mark.tick && marks[i + 1].tag == mark.tag { continue }
+        let at = ms_score.Fraction.from_ticks(mark.tick)
+        let m = s.measure_at(at)
+        let pos = at.sub(s.measure(m).tick)
+        if mark.tag == 0x51 {
+            let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, pos)
+            let text = s.create(.TempoText, 0)
+            s.put(text, .Tempo, .Real(1000000.0 / mark.value.to_f64()))
+            s.add(seg, text)
+        } else {
+            let seg = s.get_segment(m, ms_score.SEG_KEY_SIG, pos)
+            for staff in 0..s.staves.len() {
+                if s.instrument(staff, at).use_drumset { continue }
+                let id = s.create(.Keysig, staff * ms_score.VOICES)
+                let row = s.at(id)
+                let key = ms_score.transpose_key(mark.value, s.instrument(staff, at).transpose.flipped(), .Auto)
+                s.key_sigs[row] = ms_score.KeySig { concert: mark.value, key }
+                s.add(seg, id)
+            }
+        }
+    }
+    s.rebuild_timeline()
+}
+
+priv fn put_note(mut s: ms_score.Score, chord: ms_score.ItemId, mut n: Written, tick: ms_score.Fraction) {
+    let track = s.track(chord)
+    let staff = track / ms_score.VOICES
+    let note = s.create(.Note, track)
+    let row = s.at(note)
+    let pitch = n.attack.pitch.to_i32()
+    let tpc1 = ms_score.pitch_to_tpc(pitch, s.concert_key(staff, tick), ms_score.SPELL_NEAREST)
+    let tpc2 = ms_score.transpose_tpc(tpc1, s.instrument(staff, tick).transpose.flipped(), true)
+    s.notes[row] = ms_score.Note { pitch, tpc1, tpc2 }
+    s.put(note, .VeloType, .Int(ms_score.VeloType.UserVal.to_int()))
+    s.put(note, .UserVelocity, .Int(n.attack.velocity.to_i32()))
+    s.add(chord, note)
+    if n.previous.ok() {
+        let tie = s.create(.Tie, track)
+        let at = s.at(tie)
+        let start = s.tick(n.previous)
+        s.spans[at] = ms_score.Spanner { start: n.previous, end: note, anchor: .Note, track2: track.to_u16(), tick: start, ticks: tick.sub(start) }
+        s.add(n.previous, tie)
+        s.notes[row].tie_back = tie
+    }
+    n.previous = note
+}
+
+priv fn write_interval(mut s: ms_score.Score, m: ms_score.ItemId, track: u64, start: i64, end: i64,
+                       mut notes: Vec<Written>, active: [u64], tuplet: ms_score.ItemId) fails { Error } {
+    let tick = ms_score.Fraction.from_ticks(start.to_i32())
+    let length = ms_score.Fraction.from_ticks((end - start).to_i32())
+    let origin = s.measure(m).tick
+    let rest = active.is_empty()
+    let durations = if tuplet.ok() { ms_score.split_duration(length.mul(s.tuplet(tuplet).ratio), 1) }
+        else { s.rhythmic_durations(m, length, rest, tick.sub(origin), s.measure(m).timesig, 1, ms_score.Fraction.new(1, 1)) }
+    for d in durations {
+        if s.tracks.len() > 32000000 || s.items.len() > 8000000 { fail .TooLarge }
+        let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tick.sub(origin))
+        let id = s.create(if rest { .Rest } else { .Chord }, track)
+        let row = s.at(id)
+        let ticks = if d.ty is .VMeasure { length } else { d.fraction() }
+        s.chord_rests[row] = ms_score.ChordRest { ticks, ty: d.ty, dots: d.dots.to_u8() }
+        s.add(seg, id)
+        if tuplet.ok() { s.add_to_tuplet(tuplet, id) }
+        for j in active { put_note(mut s, id, mut notes[j], tick) }
+        tick = tick.add(s.actual_ticks(id))
+    }
+    if tick != ms_score.Fraction.from_ticks(end.to_i32()) { fail .InvalidTime }
+}
+
+priv fn write_voice(mut s: ms_score.Score, track: u64, mut notes: Vec<Written>, first: u64, limit: u64, triplets: [Triplet]) fails { Error } {
+    let active: Vec<u64> = []
+    let cursor = first
+    let group: u64 = 0
+    for i in 0..s.measures.len() {
+        let m = s.measures[i]
+        let pos = s.measure(m).tick.ticks().to_i64()
+        let end = pos + s.measure(m).ticks.ticks().to_i64()
+        if track % ms_score.VOICES != 0 && active.is_empty() && (cursor >= limit || notes[cursor].attack.on >= end) { continue }
+        let tuplet = ms_score.NO_ITEM
+        while pos < end {
+            while cursor < limit && notes[cursor].attack.on <= pos {
+                let pitch = notes[cursor].attack.pitch
+                let same = for j in 0..active.len() {
+                    if notes[active[j]].attack.pitch == pitch { break j }
+                } else { active.len() }
+                if same < active.len() { active[same] = cursor } else { active.push(cursor) }
+                cursor += 1
+            }
+            let stop = end
+            if cursor < limit { stop = std.num.min(stop, notes[cursor].attack.on) }
+            for j in active { stop = std.num.min(stop, notes[j].attack.off) }
+            while group < triplets.len() && triplets[group].start + triplets[group].step * 3 <= pos {
+                group += 1
+                tuplet = ms_score.NO_ITEM
+            }
+            if group < triplets.len() && !active.is_empty() {
+                let t = triplets[group]
+                if t.start == pos {
+                    tuplet = s.create(.Tuplet, track)
+                    let row = s.at(tuplet)
+                    let ticks = ms_score.Fraction.from_ticks((t.step * 3).to_i32())
+                    let base = ms_score.Duration.exact(ticks.div(ms_score.Fraction.new(2, 1))) ?? ms_score.Duration.new(.VEighth, 0)
+                    s.tuplets[row] = ms_score.Tuplet { tick: ms_score.Fraction.from_ticks(pos.to_i32()), ticks, base: base.ty }
+                    s.add(m, tuplet)
+                }
+            }
+            if stop <= pos { fail .InvalidTime }
+            write_interval(mut s, m, track, pos, stop, mut notes, active, tuplet)?
+            let keep: u64 = 0
+            for j in 0..active.len() {
+                if notes[active[j]].attack.off > stop { active[keep] = active[j]; keep += 1 }
+            }
+            active.truncate(keep)
+            pos = stop
+        }
+    }
+}
+
+/// Import an SMF into the score arena. Quantization currently targets the
+/// default sixteenth-note grid with complete beat triplets.
+pub fn import_midi(bytes: [u8]) -> ms_score.Score fails { Error } {
+    let file = decode(bytes)?
+    let tracks = performances(file, ms_score.DIVISION.to_u16())?
+    if tracks.is_empty() { fail .InvalidEvent }
+    if tracks.len() * ms_score.VOICES >= ms_score.NO_TRACK.to_u64() { fail .TooLarge }
+    let s = ms_score.Score.new()
+    let marks = conductor(file)?
+    for mark in marks {
+        if mark.tag == 0x58 {
+            let sig = ms_score.Fraction.new(mark.value, mark.den)
+            let tick = quantize(mark.tick.to_i64(), GRID.minimum)
+            if tick > std.i32.MAX.to_i64() { fail .TooLarge }
+            s.sigs.push(tick.to_i32(), sig, sig)
+        }
+    }
+    let plans: Vec<Notation> = []
+    let end: i64 = 0
+    for track in move tracks {
+        s.add_part(part_for(track, file.tracks[track.source]), 1)
+        let plan = notation(mut track.notes, s.sigs)?
+        end = std.num.max(end, plan.end)
+        plans.push(move plan)
+    }
+    create_measures(mut s, end, marks)?
+    for staff in 0..plans.len() {
+        let first: u64 = 0
+        for voice in 0..ms_score.VOICES {
+            let limit = first
+            while limit < plans[staff].notes.len() && plans[staff].notes[limit].voice == voice { limit += 1 }
+            if first == limit { break }
+            write_voice(mut s, staff * ms_score.VOICES + voice, mut plans[staff].notes, first, limit, plans[staff].triplets)?
+            first = limit
+        }
+    }
+    s
+}

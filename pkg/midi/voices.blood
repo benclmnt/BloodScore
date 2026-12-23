@@ -1,0 +1,128 @@
+namespace ms_midi
+
+// A quantized performance sorted into non-overlapping runs of chords.
+// The track owns the attacks; equal (on, off, voice) shares a chord.
+@derive(Copy)
+priv struct Written {
+    attack: Attack
+    voice: u64 = 0
+    previous: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+@derive(Copy)
+priv struct Triplet { start: i64, step: i64 }
+
+priv struct Notation {
+    notes: Vec<Written> = []
+    triplets: Vec<Triplet> = []
+    end: i64 = 0
+}
+
+priv const GRID: Quantization = Quantization { basic: 120, minimum: 15 }
+
+// Resolve complete, isolated beat triplets before the regular-grid pass.
+// No attack or release may cross a boundary into another time grid.
+priv fn triplet(groups: [Group], notes: [Attack], sig: ms_score.SigEvent, previous_end: i64) -> Option<Triplet> {
+    if groups.len() < 3 { return .None }
+    let meter = ms_score.Meter.new(sig.nominal)
+    let beat = meter.beat().to_i64()
+    if meter.compound || beat % 3 != 0 || beat < GRID.minimum * 3 { return .None }
+    let start = sig.tick.to_i64() + quantize(groups[0].on - sig.tick.to_i64(), beat)
+    if previous_end > start || groups[2].on >= start + beat || (groups.len() > 3 && groups[3].on < start + beat - GRID.minimum) { return .None }
+    let step = beat / 3
+    for i in 0..3 {
+        let g = groups[i]
+        if (g.on - start - i.to_i64() * step).abs() > step / 4 || g.longest > step + step / 4 { return .None }
+    }
+    for fit in tuplet_candidates(groups[0..3], notes, start, beat, false, GRID) {
+        if fit.number == 3 && fit.chords.len() == 3 { return .Some(Triplet { start, step }) }
+    }
+    .None
+}
+
+priv fn notation(mut notes: Vec<Attack>, sigs: ms_score.SigMap) -> Notation fails { Error } {
+    for n in notes {
+        if n.off > std.i32.MAX.to_i64() - 1000000 { fail .TooLarge }
+    }
+    let groups = collect_chords(mut notes, GRID.minimum, .Initial)
+    let result = Notation { notes: Vec.with_capacity(notes.len()) }
+    let i: u64 = 0
+    while i < groups.len() {
+        let g = groups[i]
+        let sig = sigs.sig(g.on.to_i32())
+        if triplet(groups[i..groups.len()], notes, sig, result.end) is .Some(t) {
+            result.triplets.push(t)
+            for slot in 0..3 {
+                let group = groups[i + slot]
+                let on = t.start + slot.to_i64() * t.step
+                for j in group.first..group.end {
+                    let n = notes[j]
+                    n.on = on
+                    n.off = on + t.step
+                    result.notes.push(Written { attack: n })
+                }
+            }
+            result.end = t.start + 3 * t.step
+            i += 3
+            continue
+        }
+        let grid = g.grid(notes, GRID.basic, GRID.minimum)
+        let origin = sig.tick.to_i64()
+        let on = origin + quantize(g.on - origin, grid)
+        for j in g.first..g.end {
+            let n = notes[j]
+            n.on = on
+            n.off = origin + quantize_release(on - origin, n.off - origin, GRID.basic, GRID.minimum)
+            result.end = std.num.max(result.end, n.off)
+            result.notes.push(Written { attack: n })
+        }
+        i += 1
+    }
+    separate(mut result.notes)
+    result
+}
+
+// Reuse an occupied voice for simultaneous notes of equal duration. When
+// all voices are occupied, the last voice carries the overlap as tied notes.
+priv fn separate(mut notes: Vec<Written>) {
+    notes.sort_by { a, b =>
+        if a.attack.on == b.attack.on { b.attack.pitch.cmp(a.attack.pitch) } else { a.attack.on.cmp(b.attack.on) }
+    }
+    let from = Vec.filled(ms_score.VOICES, -1i64)
+    let until = Vec.filled(ms_score.VOICES, 0i64)
+    let sum = Vec.filled(ms_score.VOICES, 0i64)
+    let count = Vec.filled(ms_score.VOICES, 0i64)
+    let total: u64 = 0
+    for n in mut notes {
+        let voice = ms_score.VOICES
+        for v in 0..ms_score.VOICES {
+            if from[v] == n.attack.on && until[v] == n.attack.off { voice = v; break }
+            if voice == ms_score.VOICES && until[v] <= n.attack.on { voice = v }
+        }
+        if voice == ms_score.VOICES { voice -= 1 }
+        n.voice = voice
+        total = std.num.max(total, voice + 1)
+        from[voice] = n.attack.on
+        until[voice] = std.num.max(until[voice], n.attack.off)
+        sum[voice] += n.attack.pitch.to_i64()
+        count[voice] += 1
+    }
+    if total < 2 { return }
+    // MidiVoice::sortVoicesByPitch: highest mean pitch first, original
+    // order breaks ties. Keep the track number across barline ties.
+    let order: Vec<u64> = []
+    for v in 0..total { order.push(v) }
+    order.sort_by { a, b => (sum[b] / count[b]).cmp(sum[a] / count[a]) }
+    let rank = Vec.filled(total, 0u64)
+    for j in 0..total { rank[order[j]] = j }
+    for n in mut notes { n.voice = rank[n.voice] }
+    notes.sort_by { a, b => a.voice.cmp(b.voice) }
+}
+
+test "MidiVoice: simultaneous releases stay together and upper voices sort first" {
+    let notes = attacks([0,0,0,480], [960,480,480,960])
+    notes[0].pitch = 36
+    let plan = notation(mut notes, ms_score.SigMap {})?
+    assert plan.notes.len() == 4 && plan.notes[2].voice == 0 && plan.notes[2].attack.on == 480
+    assert plan.notes[3].voice == 1 && plan.notes[3].attack.pitch == 36
+}
