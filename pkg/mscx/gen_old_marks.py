@@ -24,4 +24,17 @@ for name, up, sym in aliases:
         direction = 'Up' if up == 'true' else 'Down'
         out.append(f'        "{name}" => (.{sym[0].upper() + sym[1:]}, .{direction}),')
 out += ['        _ => (ms_score.SymId.from_name(name) ?? .NoSym, .Auto),', '    }', '}']
+compat = (Path(sys.argv[1]) / 'rw/compat/compatutils.cpp').read_text()
+ornaments = re.findall(r'SymId::(\w+)', compat.split('CompatUtils::ORNAMENT_IDS {')[1].split('};')[0])
+techniques = re.findall(r'u"(\w+)", PlayingTechniqueType::(\w+)', compat.split('textToPlayTechniqueType {')[1].split('};')[0])
+assert len(ornaments) == 21 and len(techniques) == 11
+out += ['', 'priv fn old_ornament(sym: ms_score.SymId) -> bool {', '    match sym {']
+for sym in ornaments:
+    out.append(f'        .{sym[0].upper() + sym[1:]} => true,')
+out += ['        _ => false,', '    }', '}', '',
+        'priv fn old_technique(name: str) -> ms_score.PlayingTechniqueType {',
+        '    match std.text.ascii_lower_str(name) {']
+for name, technique in techniques:
+    out.append(f'        "{name}" => .{technique},')
+out += ['        _ => .Undefined,', '    }', '}']
 Path(__file__).with_suffix('.blood').write_text('\n'.join(out) + '\n')
