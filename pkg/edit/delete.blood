@@ -1,0 +1,312 @@
+namespace ms_edit
+
+// Deleting (Score::deleteItem, deleteRange and cmdDeleteSelection).
+
+/// Turns a measure repeat over `tick` back into rests, before something is entered there.
+fn Editor.clear_measure_repeat(mut e: Editor, tick: ms_score.Fraction, staff: u64) {
+    let m = e.s().measure_at(tick)
+    if e.s().measure_staves[e.s().measure(m).row.to_u64() + staff].repeat_count == 0 { return }
+    // The sign may be in a later measure of the group.
+    while m.ok() {
+        let seg = e.s().first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let x = e.s().el(seg, staff * ms_score.VOICES)
+            if x.ok() && e.s().kind(x) is .MeasureRepeat { return e.delete(x) }
+            seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        m = e.s().next_measure(m)
+    }
+}
+
+/// Replaces a chord or rest by a rest of the same length in the same tuplet.
+fn Editor.silence(mut e: Editor, cr: ms_score.ItemId) -> ms_score.ItemId {
+    let old = e.s().chord_rest(cr).to_owned()
+    let tick = e.s().tick(cr)
+    let track = e.s().track(cr)
+    e.remove_cr(cr)
+    let r = e.new_cr(.Rest, track, ms_score.Duration.new(old.ty, old.dots.to_i32()), old.ticks)
+    e.place(r, tick, old.tuplet)
+    r
+}
+
+/// Deletes one item the way the Delete key does: notes leave rests, rests of other voices leave gaps.
+pub fn Editor.delete(mut e: Editor, id: ms_score.ItemId) {
+    if !e.alive(id) { return }
+    let kind = e.s().kind(id)
+    match kind {
+        .Note => {
+            let chord = e.s().parent(id)
+            if e.s().chord_rest(chord).notes > 1 { e.remove(id) } else { e.delete(chord) }
+        }
+        .Chord => if is_grace(e.s(), id) { e.remove(id) } else { let _ = e.silence(id) }
+        .Rest | .Mmrest => e.hide_rest(id)
+        .MeasureRepeat => {
+            let n = e.s().chord_rest(id).measures.to_u64()
+            let staff = e.s().staff_of(id)
+            let m = e.s().measure_of(id)
+            let tick = e.s().tick(id)
+            let track = e.s().track(id)
+            e.remove(id)
+            let _ = e.add_rest(tick, track, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM)
+            // Back to the first measure of the group.
+            while e.repeat_place(m, staff) > 1 && e.s().prev_measure(m).ok() { m = e.s().prev_measure(m) }
+            for _ in 0..n {
+                if !m.ok() { break }
+                e.set_repeat_place(m, staff, 0)
+                m = e.s().next_measure(m)
+            }
+        }
+        .Tuplet => e.delete_tuplet(id, true)
+        .BarLine => e.delete_bar_line(id)
+        .Measure => e.remove_measures(id, id)
+        .Timesig => e.remove_time_sig(id)
+        .Text => if e.s().parent(id).ok() && e.s().kind(e.s().parent(id)) is .Tbox { e.set(id, .Text, .Str("")) } else { e.remove(id) }
+        .StemSlash | .Hook | .GuitarBendText | .GuitarBendHold | .Stem | .Beam => {}
+        .Hbox | .Vbox | .Tbox | .Fbox => e.remove_measures(id, id)
+        _ => e.remove(id)
+    }
+}
+
+fn Editor.repeat_place(e: Editor, m: ms_score.ItemId, staff: u64) -> u8 {
+    e.s().measure_staves[e.s().measure(m).row.to_u64() + staff].repeat_count
+}
+
+pub fn Editor.set_repeat_place(mut e: Editor, m: ms_score.ItemId, staff: u64, place: u8) {
+    e.edit_measure_staff(m, staff) { mut r => r.repeat_count = place }
+}
+
+fn Editor.delete_bar_line(mut e: Editor, id: ms_score.ItemId) {
+    let seg = e.s().parent(id)
+    let ty = e.s().segment(seg).ty
+    let m = e.s().segment(seg).measure
+    if ty == ms_score.SEG_BEGIN_BAR_LINE || ty == ms_score.SEG_BAR_LINE { return e.remove(id) }
+    match e.s().bar_lines[e.s().at(id)].ty {
+        .StartRepeat => {
+            e.edit_bar(m) { mut b =>
+                b.repeat_start = false
+                b.repeat_count = 2
+            }
+            if !e.s().is_generated(id) { e.remove(id) }
+        }
+        .EndRepeat => {
+            e.edit_bar(m) { mut b =>
+                b.repeat_end = false
+                b.repeat_count = 2
+            }
+            if !e.s().is_generated(id) { e.remove(id) }
+        }
+        _ => e.set(id, .BarlineType, .Int(ms_score.BarLineType.Normal.to_int()))
+    }
+}
+
+/// Makes a rest of a further voice a gap, joins it with the gaps next to it, and drops the voice from the
+/// measure when nothing else is left in it.
+fn Editor.hide_rest(mut e: Editor, rest: ms_score.ItemId) {
+    let track = e.s().track(rest)
+    if track % ms_score.VOICES == 0 || e.s().chord_rest(rest).tuplet.ok() { return }
+    e.set(rest, .Gap, .Bool(true))
+    e.edit_cr(rest) { mut c => c.beam_mode = .Auto }
+    let m = e.s().measure_of(rest)
+    let gaps: Vec<ms_score.ItemId> = []
+    let only = true
+    let seg = e.s().first_segment(m, ms_score.SEG_CHORD_REST)
+    // The run of gaps around the rest: it ends at the next chord or visible rest.
+    let run: Vec<ms_score.ItemId> = []
+    let run_open = true
+    let next = ms_score.NO_ITEM
+    while seg.ok() {
+        let x = e.s().el(seg, track)
+        seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+        if !x.ok() { continue }
+        if is_gap(e.s(), x) {
+            gaps.push(x)
+            if run_open { run.push(x) }
+        } else {
+            only = false
+            if run.contains(rest) {
+                if run_open { next = x }
+                run_open = false
+            } else { run.clear() }
+        }
+    }
+    if only {
+        for x in gaps { e.remove(x) }
+        return
+    }
+    let from = e.s().tick(run[0])
+    let to = if next.ok() { e.s().tick(next) } else { e.s().measure(m).tick.add(e.s().measure(m).ticks) }
+    if run.len() == 1 && to == end_tick(e.s(), rest) { return }
+    for x in run { e.remove(x) }
+    let at = from
+    for d in ms_score.split_duration(to.sub(from).mul(e.stretch(track, from)), ms_score.MAX_DOTS) {
+        let r = e.add_rest(at, track, d, ms_score.NO_ITEM)
+        e.set(r, .Gap, .Bool(true))
+        at = end_tick(e.s(), r)
+    }
+}
+
+/// Deletes, or cuts short, the lines in `[from, to)` on the tracks `[t1, t2)`.
+fn Editor.delete_spanners(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, t1: u64, t2: u64, f: Filter) {
+    let list = e.s().spanners.clone()
+    for id in list {
+        let x = e.s().spanner(id).to_owned()
+        let start = x.tick
+        let end = x.tick2()
+        let t = e.s().track(id)
+        let kind = e.s().kind(id)
+        if start >= to || end < from || t < t1 || t >= t2 || is_system_wide(e.s(), id) { continue }
+        if !f.has_voice(t) || !f.takes(e.s(), id) { continue }
+        let starts = start >= from && start < to
+        let ends = end > from && end <= to
+        if (starts && ends) || (kind is .Slur && (starts || (end >= from && end < to))) {
+            e.remove_span(id)
+        } else if kind is .Hairpin | .Ottava | .Trill | .Vibrato {
+            if starts { e.set_span(id, to, end.sub(to)) }
+            else if ends { e.set_span(id, start, from.sub(start)) }
+        }
+    }
+}
+
+fn Editor.delete_annotations(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, t1: u64, t2: u64, f: Filter) {
+    let gone: Vec<ms_score.ItemId> = []
+    let m = e.s().measure_at(from)
+    let seg = e.s().first_segment(m, ms_score.SEGS_ALL)
+    while seg.ok() && e.s().tick(seg) < to {
+        if e.s().tick(seg) >= from {
+            let a = e.s().first_child(seg)
+            while a.ok() {
+                let t = e.s().track(a)
+                if t >= t1 && t < t2 && !is_system_wide(e.s(), a) && f.has_voice(t) && f.takes(e.s(), a) { gone.push(a) }
+                a = e.s().next(a)
+            }
+        }
+        seg = e.s().next_segment_across(seg, ms_score.SEGS_ALL)
+    }
+    for a in gone { e.delete(a) }
+}
+
+/// Deletes what the filter takes in `[from, to)` on the tracks `[t1, t2)`. Returns chords and rests to
+/// select afterwards.
+pub fn Editor.delete_range(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, t1: u64, t2: u64, f: Filter, chords: bool) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    e.delete_spanners(from, to, t1, t2, f)
+    e.delete_annotations(from, to, t1, t2, f)
+    for t in t1..t2 { if f.has_voice(t) { e.delete_track(from, to, t, ms_score.NO_ITEM, f, chords, mut out) } }
+    out
+}
+
+/// Rests in place of a run of deleted notes.
+struct Hole {
+    from: ms_score.Fraction
+    /// Written length.
+    len: ms_score.Fraction = ms_score.FRACTION_ZERO
+}
+
+fn Editor.fill_hole(mut e: Editor, h: Hole, track: u64, tuplet: ms_score.ItemId, mut out: Vec<ms_score.ItemId>) {
+    if h.len.num > 0 { out.append_move(e.set_rests(h.from, track, h.len, !tuplet.ok(), tuplet, true)) }
+}
+
+fn Editor.delete_track(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, track: u64, inside: ms_score.ItemId, f: Filter,
+        chords: bool, mut out: Vec<ms_score.ItemId>) {
+    // The notes as they were; deleting changes the segments under way.
+    let crs: Vec<ms_score.ItemId> = []
+    let others: Vec<ms_score.ItemId> = []
+    let seg = e.s().first_segment(e.s().measure_at(from), ms_score.SEGS_ALL)
+    while seg.ok() && e.s().tick(seg) < to {
+        let x = e.s().el(seg, track)
+        if x.ok() && e.s().tick(seg) >= from {
+            if e.s().kind(x).is_chord_rest() { crs.push(x) }
+            else if !(e.s().kind(x) is .Timesig | .Keysig | .BarLine | .TimeTickAnchor) && !e.s().is_generated(x) { others.push(x) }
+        }
+        seg = e.s().next_segment_across(seg, ms_score.SEGS_ALL)
+    }
+    if crs.is_empty() { return }
+    if !inside.ok() { for x in others { if e.s().tick(x) >= e.s().tick(crs[0]) { e.remove(x) } } }
+    let hole = Hole { from: e.s().tick(crs[0]) }
+    let i: u64 = 0
+    while i < crs.len() {
+        let cr = crs[i]
+        i += 1
+        if !e.alive(cr) { continue }
+        // The outermost tuplet below `inside`, if any.
+        let tuplet = e.s().chord_rest(cr).tuplet
+        if tuplet == inside { tuplet = ms_score.NO_ITEM }
+        while tuplet.ok() && e.s().tuplet(tuplet).tuplet.ok() && e.s().tuplet(tuplet).tuplet != inside { tuplet = e.s().tuplet(tuplet).tuplet }
+        if tuplet.ok() {
+            let last = last_in(e.s(), tuplet)
+            let end = end_tick(e.s(), last)
+            if f.takes_tuplet(e.s(), tuplet, e.s().tick(cr), to, chords) {
+                hole.len = hole.len.add(e.s().tuplet(tuplet).ticks)
+                e.delete_tuplet(tuplet, false)
+            } else {
+                let stop = if end < to { end } else { to }
+                let start = e.s().tick(cr)
+                e.fill_hole(hole, track, inside, mut out)
+                e.delete_track(start, stop, track, tuplet, f, chords, mut out)
+                hole = Hole { from: end }
+            }
+            while i < crs.len() && (!e.alive(crs[i]) || e.s().tick(crs[i]) < end) { i += 1 }
+            continue
+        }
+        let end = end_tick(e.s(), cr)
+        let length = e.s().chord_rest(cr).ticks
+        if e.s().kind(cr) is .MeasureRepeat {
+            e.fill_hole(hole, track, inside, mut out)
+            e.delete(cr)
+            hole = Hole { from: end }
+            continue
+        }
+        let notes = notes_of(e.s(), cr)
+        let gone: Vec<ms_score.ItemId> = []
+        for k in 0..notes.len() { if f.takes_note(k, notes.len(), chords) { gone.push(notes[k]) } }
+        if gone.len() == notes.len() {
+            hole.len = hole.len.add(length)
+            e.remove_cr(cr)
+            continue
+        }
+        // Part of the chord stays, without what the filter takes.
+        let marks: Vec<ms_score.ItemId> = []
+        let c = e.s().after_notes(cr)
+        while c.ok() {
+            if f.takes(e.s(), c) && !(e.s().kind(c) is .Stem | .Hook) { marks.push(c) }
+            c = e.s().next(c)
+        }
+        for x in marks { e.remove(x) }
+        for n in gone { e.remove(n) }
+        e.fill_hole(hole, track, inside, mut out)
+        hole = Hole { from: end }
+    }
+    e.fill_hole(hole, track, inside, mut out)
+}
+
+/// Deletes the selection and selects what is left in its place.
+pub fn Editor.delete_selection(mut e: Editor) {
+    let after: Vec<ms_score.ItemId> = []
+    if e.view.sel.is_range() {
+        let r = e.view.sel.clone()
+        let f = e.filter
+        after = e.delete_range(r.from, r.to, r.first_track(), r.end_track(), f, r.chords)
+    } else {
+        let items = e.view.sel.items.clone()
+        let places: Vec<(ms_score.Fraction, u64)> = []
+        for id in items {
+            if !e.alive(id) { continue }
+            let k = e.s().kind(id)
+            let tick = e.s().tick(id)
+            let track = e.s().item(id).track.to_u64()
+            // The first key signature and those of an instrument change have to stay.
+            let fixed = k is .Keysig && (tick.is_zero() || e.s().key_sigs[e.s().at(id)].for_instrument_change)
+            if !fixed { e.delete(id) }
+            if track < e.s().ntracks() { places.push((tick, track)) }
+        }
+        e.settle()
+        for p in places {
+            let cr = cr_at(e.s(), p.0, p.1)
+            if cr.ok() && !after.contains(cr) { after.push(cr) }
+        }
+    }
+    e.deselect()
+    let faces: Vec<ms_score.ItemId> = []
+    for cr in after { if e.alive(cr) { faces.push(face_of(e.s(), cr)) } }
+    if !faces.is_empty() { e.select_list(move faces) }
+}
