@@ -1,0 +1,180 @@
+namespace ms_draw
+
+// QImage::save PNGs are compared byte-for-byte. RFC 1951 permits many
+// valid encodings; reproduce the frequency ties and length limits used
+// by zlib's trees.c, sharing the wire-format tables with Blood's codec.
+priv struct PngBits {
+    out: std.bytes.Bytes = std.bytes.Bytes.new(), pending: u32 = 0, count: u32 = 0
+}
+
+priv fn put_bits(mut w: PngBits, value: u32, bits: u32) {
+    w.pending |= value << w.count
+    w.count += bits
+    while w.count >= 8 {
+        w.out.push_byte((w.pending & 255).to_u8())
+        w.count -= 8
+        w.pending >>= 8
+    }
+}
+
+priv fn align_bits(mut w: PngBits) {
+    let n = w.count
+    if n != 0 { put_bits(mut w, 0, 8 - n) }
+}
+
+@derive(Copy)
+priv struct PngCode { freq: u32 = 0, bits: u32 = 0, value: u32 = 0 }
+
+priv struct PngTree { codes: [PngCode; 288] = [PngCode {}; 288], count: u64 = 0 }
+
+priv fn put_symbol(mut w: PngBits, t: PngTree, sym: u64) {
+    put_bits(mut w, t.codes[sym].value, t.codes[sym].bits)
+}
+
+priv fn assign_codes(mut t: PngTree) {
+    let next: [u32; 16] = [0; 16]
+    for i in 0..t.count { next[t.codes[i].bits] += 1 }
+    let code: u32 = 0
+    for i in 1..16 {
+        let n = next[i]
+        next[i] = code
+        code = (code + n) << 1
+    }
+    for i in 0..t.count {
+        let n = t.codes[i].bits
+        if n == 0 { continue }
+        t.codes[i].value = std.compress.deflate.reverse_bits(next[n], n.to_u64())
+        next[n] += 1
+    }
+}
+
+// Heap compares frequency first, then subtree depth, choosing the right
+// child on a tie. Keep extraction order to repair overlong codes later.
+@derive(Copy)
+priv struct PngNode { weight: u32 = 0, parent: u32 = 0, bits: u32 = 0 }
+
+priv struct PngHeap {
+    nodes: [PngNode; 573] = [PngNode {}; 573], ids: [u32; 287] = [0; 287], len: u64 = 0
+}
+
+priv fn PngHeap.sift(mut h: PngHeap, pos: u64) {
+    let key = h.ids[pos]
+    let i = pos
+    while 2 * i <= h.len {
+        let child = 2 * i
+        if child < h.len && h.nodes[h.ids[child + 1]].weight <= h.nodes[h.ids[child]].weight { child += 1 }
+        if h.nodes[key].weight <= h.nodes[h.ids[child]].weight { break }
+        h.ids[i] = h.ids[child]
+        i = child
+    }
+    h.ids[i] = key
+}
+
+priv fn PngHeap.add(mut h: PngHeap, id: u64, freq: u32) {
+    h.len += 1
+    h.ids[h.len] = id.to_u32()
+    h.nodes[id].weight = freq << 8
+}
+
+priv fn build_tree(mut t: PngTree, leaves: u64, limit: u32) {
+    let h = PngHeap {}
+    for i in 0..leaves {
+        if t.codes[i].freq != 0 {
+            h.add(i, t.codes[i].freq)
+            t.count = i + 1
+        }
+    }
+    // Every tree has at least two leaves, even an unused distance tree.
+    while h.len < 2 {
+        let id = if t.count < 3 { t.count } else { 0 }
+        h.add(id, 1)
+        t.count = std.num.max(t.count, id + 1)
+    }
+    let i = h.len / 2
+    while i > 0 { h.sift(i); i -= 1 }
+    let order: [u32; 572] = [0; 572]
+    let used: u64 = 0
+    let parent = leaves.to_u32()
+    while h.len > 1 {
+        let a = h.ids[1]
+        h.ids[1] = h.ids[h.len]
+        h.len -= 1
+        h.sift(1)
+        let b = h.ids[1]
+        order[used] = a
+        order[used + 1] = b
+        used += 2
+        let x = h.nodes[a].weight
+        let y = h.nodes[b].weight
+        h.nodes[parent].weight = (x & 0xffffff00) + (y & 0xffffff00) + std.num.max(x & 255, y & 255) + 1
+        h.nodes[a].parent = parent
+        h.nodes[b].parent = parent
+        h.ids[1] = parent
+        h.sift(1)
+        parent += 1
+    }
+    let overflow: i32 = 0
+    let counts: [u32; 16] = [0; 16]
+    while used > 0 {
+        used -= 1
+        let node = order[used]
+        let bits = h.nodes[h.nodes[node].parent].bits + 1
+        if bits > limit { bits = limit; overflow += 1 }
+        h.nodes[node].bits = bits
+        if node.to_u64() < leaves {
+            counts[bits] += 1
+            t.codes[node].bits = bits
+        }
+    }
+    if overflow > 0 {
+        // Split a shorter leaf and remove one capped leaf, restoring the
+        // Kraft sum. Give longest codes to the least frequent leaves.
+        while overflow > 0 {
+            let n = limit - 1
+            while counts[n] == 0 { n -= 1 }
+            counts[n] -= 1
+            counts[n + 1] += 2
+            counts[limit] -= 1
+            overflow -= 2
+        }
+        let n = limit
+        while n > 0 {
+            while counts[n] != 0 {
+                let node = order[used]
+                used += 1
+                if node.to_u64() < leaves {
+                    t.codes[node].bits = n
+                    counts[n] -= 1
+                }
+            }
+            n -= 1
+        }
+    }
+    assign_codes(mut t)
+}
+
+@derive(Copy)
+priv struct PngRepeat { sym: u32, extra: u32 = 0, n: u32 = 0 }
+
+// Run-length encode the literal and distance alphabets independently.
+priv fn tree_runs(t: PngTree, mut runs: Vec<PngRepeat>) {
+    let i: u64 = 0
+    while i < t.count {
+        let bits = t.codes[i].bits
+        let start = i
+        while i < t.count && t.codes[i].bits == bits { i += 1 }
+        let n = i - start
+        if bits != 0 {
+            runs.push(PngRepeat { sym: bits })
+            n -= 1
+        }
+        while n >= 3 {
+            let repeat = std.num.min(n, if bits == 0 { 138 } else { 6 })
+            if bits != 0 { runs.push(PngRepeat { sym: 16, extra: repeat.to_u32() - 3, n: 2 }) }
+            else if repeat <= 10 { runs.push(PngRepeat { sym: 17, extra: repeat.to_u32() - 3, n: 3 }) }
+            else { runs.push(PngRepeat { sym: 18, extra: repeat.to_u32() - 11, n: 7 }) }
+            n -= repeat
+        }
+        for _ in 0..n { runs.push(PngRepeat { sym: bits }) }
+    }
+}
