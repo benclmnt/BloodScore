@@ -1,0 +1,183 @@
+namespace ms_midi
+
+// ExportMidi::writeHeader. Preserve insertion order at equal ticks: name,
+// meter, concert key, tempo, setup, playing events, then text. Only track 0
+// carries meter and tempo. Text payloads contain no trailing NUL.
+pub fn Track.name(mut t: Track, text: str) { t.meta(0, 3, text) }
+
+pub fn Track.meter(mut t: Track, tick: i64, numerator: u8, denominator: i64) {
+    let power: u8 = match denominator { 1 => 0, 2 => 1, 8 => 3, 16 => 4, 32 => 5, _ => 2 }
+    t.meta(tick, 0x58, [numerator, power, 24, 8])
+}
+
+pub fn Track.key(mut t: Track, tick: i64, fifths: i64) {
+    t.meta(tick, 0x59, [(fifths & 255).to_u8(), 0])
+}
+
+pub fn Track.tempo(mut t: Track, tick: i64, beats_per_second: f64) fails { Error } {
+    let micros = ((1.0 / beats_per_second) * 1000000.0).round_ties_even()
+    if !(micros > 0.0 && micros <= 16777215.0) { fail .InvalidTime }
+    let n = micros.to_u64()
+    t.meta(tick, 0x51, [(n >> 16).to_u8(), ((n >> 8) & 255).to_u8(), (n & 255).to_u8()])
+}
+
+pub fn Track.lyric(mut t: Track, tick: i64, text: str, ends_word: bool) {
+    if ends_word && !text.ends_with(" ") { t.meta(tick, 5, "$text ") } else { t.meta(tick, 5, text) }
+}
+
+pub fn Track.marker(mut t: Track, tick: i64, text: str) { t.meta(tick, 6, text) }
+
+/// On multi-staff instruments only the top staff sends channel setup;
+/// every staff receives the port meta event, once per instrument channel.
+pub fn Track.setup(mut t: Track, channel: u8, program: i64, volume: u8, pan: u8, reverb: u8, chorus: u8, export_rpns: bool) {
+    let cc: u8 = 0xb0 | channel
+    t.message(0, cc, 121, 0)
+    if channel != 9 && export_rpns {
+        // Set pitch bend sensitivity to twelve semitones, then deselect.
+        t.message(0, cc, 100, 0)
+        t.message(0, cc, 101, 0)
+        t.message(0, cc, 6, 12)
+        t.message(0, cc, 100, 127)
+        t.message(0, cc, 101, 127)
+    }
+    if program >= 0 && program <= 127 { t.message(0, 0xc0 | channel, program.to_u8(), 0) }
+    t.message(0, cc, 7, volume)
+    t.message(0, cc, 10, pan)
+    t.message(0, cc, 91, reverb)
+    t.message(0, cc, 93, chorus)
+}
+
+pub fn Track.port(mut t: Track, port: i64) {
+    if port >= 0 && port < 128 { t.meta(0, 0x21, [port.to_u8()]) }
+}
+
+pub fn File.finish(mut file: File) {
+    for track in mut file.tracks {
+        track.events.sort_by { a, b => a.tick.cmp(b.tick) }
+    }
+}
+
+// EventsHolder::fixupMIDI works across staves sharing the same channel.
+// Store each channel once, independently of how many staves use it.
+@derive(Copy)
+priv struct Played { tick: i64, staff: u64, kind: u8, a: u8, b: u8 }
+
+pub struct Lane {
+    channel: u8
+    priv played: Vec<Played> = []
+}
+
+pub fn Lane.new(channel: u8) -> Lane { Lane { channel } }
+
+pub fn Lane.control(mut lane: Lane, staff: u64, tick: i64, controller: u8, value: u8) {
+    lane.played.push(Played { tick, staff, kind: 0xb0, a: controller, b: value })
+}
+
+/// Duration includes the last sounding tick; MuseScore uses NoteOn with
+/// velocity zero for release one tick before the next written beat.
+pub fn Lane.note(mut lane: Lane, staff: u64, tick: i64, duration: i64, pitch: u8, velocity: u8) {
+    if duration <= 0 || velocity == 0 || pitch > 127 { return }
+    lane.played.push(Played { tick, staff, kind: 0x90, a: pitch, b: velocity })
+    lane.played.push(Played { tick: tick + duration - 1, staff, kind: 0x90, a: pitch, b: 0 })
+}
+
+@derive(Copy)
+priv struct Active { staff: u64 = 0, count: u64 = 0 }
+
+/// A restrike cuts off the previous attack on its own staff. Ignore
+/// intermediate releases; route the last release to the newest attack.
+pub fn Lane.flush(mut lane: Lane, mut file: File) {
+    if lane.played.is_empty() { return }
+    lane.played.sort_by { a, b => a.tick.cmp(b.tick) }
+    let active = Vec.filled(128, Active {})
+    for e in lane.played {
+        let staff = e.staff
+        let status = lane.channel | e.kind
+        if e.kind == 0x90 {
+            let p = e.a.to_u64()
+            if e.b != 0 {
+                if active[p].count != 0 {
+                    file.tracks[active[p].staff].message(e.tick, status, e.a, 0)
+                }
+                active[p].staff = staff
+                active[p].count += 1
+            } else {
+                if active[p].count == 0 { continue }
+                active[p].count -= 1
+                if active[p].count != 0 { continue }
+                staff = active[p].staff
+            }
+        }
+        file.tracks[staff].message(e.tick, status, e.a, e.b)
+    }
+    lane.played.clear()
+}
+
+// MidiExportTests::midi01..03, rendered inputs from the Voice staff.
+priv fn voice_example(beats: u8, key: i64) -> Vec<u8> fails { Error } {
+    let t = Track {}
+    t.name("Voice")
+    t.meter(0, beats, 4)
+    t.key(0, key)
+    t.tempo(0, 2.0)?
+    t.setup(0, 52, 100, 64, 0, 0, true)
+    t.port(0)
+    let f = File { division: 480, tracks: [move t] }
+    let lane = Lane.new(0)
+    for i in 0..beats.to_u64() {
+        let tick = i.to_i64() * 480
+        lane.note(0, tick, 480, 60 + i.to_u8(), 80)
+        lane.control(0, tick, 2, 80)
+    }
+    lane.flush(mut f)
+    f.finish()
+    encode(f)?
+}
+
+test "MidiExportTests midi01 midi02 midi03 header and rendered event bytes" {
+    let four = voice_example(4, 1)?
+    let three = voice_example(3, 2)?
+    assert four.len() == 145 && three.len() == 133
+    let f = decode(four)?
+    assert f.tracks[0].events[16].a == 60
+    assert f.tracks[0].events[18].tick == 479
+    provide { std.sys.Host } {
+        if std.sys.Env.var("MIDI_TEST_DATA") is .Some(root) {
+            let dir = "$root/midiexport_data"
+            assert four == std.sys.Fs.read("$dir/midi01-ref.mid")?
+            assert three == std.sys.Fs.read("$dir/midi02-ref.mid")?
+            assert four == std.sys.Fs.read("$dir/midi03-ref.mid")?
+        }
+    }
+}
+
+test "EventsHolder fixupMIDI cross-staff restrike and final release" {
+    let lane = Lane.new(3)
+    let file = File { division: 480, tracks: [Track {}, Track {}] }
+    lane.note(0, 0, 960, 62, 96)
+    lane.note(1, 240, 240, 62, 48)
+    lane.flush(mut file)
+    assert file.tracks[0].events.len() == 2 && file.tracks[1].events.len() == 2
+    assert file.tracks[0].events[1].note_off() && file.tracks[0].events[1].tick == 240
+    assert file.tracks[1].events[0].b == 48 && file.tracks[1].events[1].tick == 959
+}
+
+test "ExportMidi no drum RPN, port limits, signed key and syllable spacing" {
+    let t = Track {}
+    t.setup(9, -1, 100, 64, 12, 0, true)
+    t.port(128)
+    assert t.events.len() == 5 && t.events[0].status == 0xb9
+    t.key(0, -3)
+    t.lyric(480, "nuit", true)
+    t.lyric(960, "jour ", true)
+    t.lyric(1440, "é", false)
+    t.marker(0, "A")
+    let file = File { division: 480, tracks: [move t] }
+    file.finish()
+    let f = decode(encode(file)?)?
+    assert f.tracks[0].payload(f.tracks[0].events[5])[0] == 253
+    assert f.tracks[0].events[6].a == 6
+    assert std.text.from_utf8_slice(f.tracks[0].payload(f.tracks[0].events[7]))? == "nuit "
+    assert std.text.from_utf8_slice(f.tracks[0].payload(f.tracks[0].events[8]))? == "jour "
+    assert std.text.from_utf8_slice(f.tracks[0].payload(f.tracks[0].events[9]))? == "é"
+}
