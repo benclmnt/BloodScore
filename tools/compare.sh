@@ -5,21 +5,11 @@
 #
 # FORMAT: drawdata | mscx | musicxml | mid | svg | png | pdf | meta
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
-# Exit 0 only if every score matches. Report: out/report-FORMAT.txt
+# Exit 0 only if every score matches. Report: out/report-FORMAT.txt. Scores run in parallel (JOBS, default: all cores).
+# Byte-identical outputs pass without launching MuseScore's comparator; any difference goes to the comparator
+# (drawdata) or a diff (other formats), so the fast path never changes a verdict.
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-FMT="${1:?usage: compare.sh FORMAT [SCORE|DIR ...]}"; shift
-[ $# -gt 0 ] || set -- "$REFERENCE/src/vtest/scores"
-
-scores=()
-for a in "$@"; do
-  if [ -d "$a" ]; then while IFS= read -r f; do scores+=("$f"); done < <(find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \) | sort)
-  else scores+=("$a"); fi
-done
-
-REF="$REFERENCE/cache/$FMT"; CUR="$ROOT/out/cur/$FMT"; DIFF="$ROOT/out/diff/$FMT"
-mkdir -p "$REF" "$CUR" "$DIFF"; rm -f "$CUR"/* "$DIFF"/*
-REPORT="$ROOT/out/report-$FMT.txt"; : > "$REPORT"
 
 # run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format.
 run() {
@@ -30,14 +20,13 @@ run() {
       "$tool" -F -t --diagnostic-gen-drawdata "$stage" --diagnostic-output "$dir" >/dev/null 2>&1
       rm -rf "$stage" ;;
     meta) "$tool" -F -t --score-meta "$score" > "$dir/$name.json" 2>/dev/null ;;
-    svg|png) "$tool" -F -t -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # writes NAME-<page>.FMT
-    *) "$tool" -F -t -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;
+    *) "$tool" -F -t -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
   esac
 }
 
 # PDFs carry dates, UUIDs and /ID: drop those before comparing.
 norm() { case "$1" in *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
-same() { cmp -s <(norm "$1") <(norm "$2"); }
+same() { cmp -s "$1" "$2" || cmp -s <(norm "$1") <(norm "$2"); }
 
 # outputs DIR NAME: the files a score produced, and no other's ("beam-1.svg" is page 1 of "beam"; "beam-1-1.svg" is not).
 outputs() {
@@ -52,25 +41,51 @@ outputs() {
   done
 }
 
-pass=0; fail=0
-for s in "${scores[@]}"; do
-  name="$(basename "${s%.*}")"
-  if [ -z "$(outputs "$REF" "$name")" ]; then run "$MSCORE" "$name" "$REF" "$s"; fi
-  timeout 120 bash -c "$(declare -f run); FMT=$FMT; run '$BSCORE' '$name' '$CUR' '$s'" || true
-  ok=1
+# produce TOOL NAME DEST SCORE: run TOOL in a private dir (exports also write sidecar files such as audiosettings.json
+# and META-INF/ next to the output, which parallel runs would clobber), then move only NAME's outputs into DEST.
+produce() {
+  local tmp f; tmp="$(mktemp -d "$3/.run.XXXXXX")"
+  timeout 300 bash -c "$(declare -f run); FMT=$FMT; run '$1' '$2' '$tmp' '$4'"
+  while IFS= read -r f; do mv -f "$f" "$3/"; done < <(outputs "$tmp" "$2")
+  rm -rf "$tmp"
+}
+
+# one SCORE: print "PASS name", or "FAIL name (why)"
+one() {
+  local s="$1" name; name="$(basename "${s%.*}")"
+  [ -n "$(outputs "$REF" "$name")" ] || produce "$MSCORE" "$name" "$REF" "$s"   # warm the shared cache
+  [ -n "$(outputs "$REF" "$name")" ] || { echo "FAIL $name (no reference output)"; return; }
+  produce "$BSCORE" "$name" "$CUR" "$s"
+  [ -n "$(outputs "$CUR" "$name")" ] || { echo "FAIL $name (no output)"; return; }
+  local ok=1 r c
   case "$FMT" in
     drawdata)
-      if [ -f "$CUR/$name.json" ]; then
+      if ! cmp -s "$REF/$name.json" "$CUR/$name.json"; then
         "$MSCORE" -F --diagnostic-com-drawdata "$REF/$name.json" "$CUR/$name.json" \
           --diagnostic-output "$DIFF/$name.json" >/dev/null 2>&1 || ok=0
-      else ok=0; fi ;;
+      fi ;;
     *)
       while IFS= read -r r; do
         c="$CUR/$(basename "$r")"
         [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && diff "$r" "$c" > "$DIFF/$(basename "$r").diff" 2>/dev/null; }
       done < <(outputs "$REF" "$name") ;;
   esac
-  if [ $ok = 1 ]; then pass=$((pass+1)); echo "PASS $name" >> "$REPORT"; else fail=$((fail+1)); echo "FAIL $name" >> "$REPORT"; fi
-done
-echo "$FMT: $pass passed, $fail failed of ${#scores[@]} (report: ${REPORT#$ROOT/})"
-[ $fail = 0 ]
+  if [ $ok = 1 ]; then echo "PASS $name"; else echo "FAIL $name"; fi
+}
+
+main() {
+  if [ "${1:-}" = --one ]; then FMT="$2"; shift 2; set_dirs; one "$1"; return; fi
+  FMT="${1:?usage: compare.sh FORMAT [SCORE|DIR ...]}"; shift
+  [ $# -gt 0 ] || set -- "$REFERENCE/src/vtest/scores"
+  set_dirs; mkdir -p "$REF" "$CUR" "$DIFF"; rm -rf "${CUR:?}"/* "${DIFF:?}"/*
+  local report="$ROOT/out/report-$FMT.txt" a
+  for a in "$@"; do
+    if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
+  done | sort | tr '\n' '\0' |
+    xargs -0 -n 1 -P "${JOBS:-$(sysctl -n hw.ncpu)}" "$ROOT/tools/compare.sh" --one "$FMT" | sort -k2 > "$report"
+  local pass fail; pass=$(grep -c '^PASS' "$report"); fail=$(grep -c '^FAIL' "$report")
+  echo "$FMT: $pass passed, $fail failed of $((pass + fail)) (report: ${report#$ROOT/})"
+  [ "$fail" = 0 ]
+}
+set_dirs() { REF="$REFERENCE/cache/$FMT"; CUR="$ROOT/out/cur/$FMT"; DIFF="$ROOT/out/diff/$FMT"; }
+main "$@"; exit

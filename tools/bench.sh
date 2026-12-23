@@ -26,10 +26,13 @@ measure() {
   awk -v t="$best" -v r="$rss" 'BEGIN{printf "%.3f %.1f\n", t, r/1048576}'
 }
 
-printf '%-28s %10s %10s %10s %10s %8s %8s\n' score ms_s ms_MB ours_s ours_MB speedup memx
+# A time only counts if the output is right: each row also says whether bscore's output matches MuseScore's.
+printf '%-28s %10s %10s %10s %10s %8s %8s  %s\n' score ms_s ms_MB ours_s ours_MB speedup memx output
 for s in "$@"; do
   read -r mt mr <<<"$(measure "$MSCORE" "$s")"
   read -r bt br <<<"$(measure "$BSCORE" "$s")"
   awk -v n="$(basename "$s")" -v mt="$mt" -v mr="$mr" -v bt="$bt" -v br="$br" 'BEGIN{
-    printf "%-28s %10.3f %10.1f %10.3f %10.1f %7.0fx %7.0fx\n", n, mt, mr, bt, br, (bt>0?mt/bt:0), (br>0?mr/br:0) }'
+    printf "%-28s %10.3f %10.1f %10.3f %10.1f %7.0fx %7.0fx  ", n, mt, mr, bt, br, (bt>0?mt/bt:0), (br>0?mr/br:0) }'
+  fmt="$EXT"; [ "$fmt" = load ] && fmt=meta
+  "$ROOT/tools/compare.sh" "$fmt" "$s" >/dev/null 2>&1 && echo matches || echo "WRONG (see out/report-$fmt.txt)"
 done

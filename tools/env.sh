@@ -6,3 +6,4 @@ MSCORE="${MSCORE:-$REFERENCE/MuseScore 4.app/Contents/MacOS/mscore}"
 BSCORE="${BSCORE:-$ROOT/app/bscore/bscore}"
 WT_ROOT="$(dirname "$MAIN")/muse-wt"         # worker worktrees and logs
 export PATH="$HOME/.blood/bin:$PATH"
+export QT_HASH_SEED=0                        # MuseScore (Qt) is otherwise nondeterministic, e.g. font order in PDFs
