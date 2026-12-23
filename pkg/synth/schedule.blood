@@ -41,6 +41,7 @@ priv struct Point {
     channel: u8 = 0
     kind: u8 = 0
     percussion: bool = false
+    send: f32 = 0.0
     a: u8 = 0
     b: u8 = 0
 }
@@ -57,10 +58,11 @@ priv fn Point.priority(e: Point) -> u8 {
 
 // Stable track/event order at equal priority, including program changes.
 // Compact sparse port/channel pairs into the player's 256 voice buses.
-priv fn points(file: ms_midi.File, source: Source = .Midi) -> Vec<Point> fails { Error } {
+priv fn points(file: ms_midi.File, source: Source = .Midi, options: AudioOptions = AudioOptions {}) -> Vec<Point> fails { Error } {
     let out: Vec<Point> = []
     let channels: Map<u16,u8> = Map.new()
-    for track in file.tracks {
+    for staff in 0..file.tracks.len() {
+        let track: view ms_midi.Track = file.tracks[staff]
         let port: u16 = 0
         // ExportMidi emits the initial port *after* the setup controllers.
         for e in track.events {
@@ -95,7 +97,8 @@ priv fn points(file: ms_midi.File, source: Source = .Midi) -> Vec<Point> fails {
                 channels.insert(key, id)
                 id
             }
-            out.push(Point { tick: e.tick, channel, kind, percussion: e.channel() == 9, a: e.a, b: e.b })
+            let send = if source is .Score && e.note_on() { options.send(staff, e.channel()) } else { 0.0 }
+            out.push(Point { tick: e.tick, channel, kind, percussion: e.channel() == 9, a: e.a, b: e.b, send })
         }
     }
     if source is .Score {
@@ -221,17 +224,19 @@ priv fn select_patch(bank: Bank, mut p: Playback, mut patches: Map<u64,u64>, s: 
 }
 
 pub fn Bank.schedule(bank: Bank, file: ms_midi.File, rate: u32, polyphony: u64) -> Playback fails { Error } {
-    bank.schedule_events(file, rate, polyphony, .Midi)?
+    bank.schedule_events(file, AudioOptions { rate, polyphony }, .Midi)?
 }
 
-fn Bank.schedule_events(bank: Bank, file: ms_midi.File, rate: u32, polyphony: u64, source: Source) -> Playback fails { Error } {
+fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, source: Source) -> Playback fails { Error } {
+    let rate = options.rate
+    let polyphony = options.polyphony
     let clock = frame_clock(file, rate)?
     if polyphony == 0 { fail .TooManyChannels }
     let p = Playback { player: Player.new(rate, polyphony), rate }
     let patches: Map<u64,u64> = Map.new()
     let expression = if source is .Score { NATURAL_EXPRESSION } else { 127 }
     let states = Vec.filled(256, Setup { expression })
-    for e in points(file, source)? {
+    for e in points(file, source, options)? {
         clock.advance(e.tick)?
         if e.tempo != 0 { clock.numerator = rate.to_u64() * e.tempo.to_u64(); continue }
         let ch = e.channel
@@ -252,6 +257,7 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, rate: u32, polyphony: u6
                 let patch = if state.patch is .Some(index) { index } else {
                     let index = select_patch(bank, mut p, mut patches, state)?
                     state.patch = .Some(index)
+                    p.player.levels[i].send = e.send
                     p.push(frame, ch, state.level())
                     index
                 }
@@ -307,21 +313,21 @@ priv fn dispatch(mut player: Player, command: Command) {
 /// before mixing the interval up to the next event. Stereo is additive.
 pub fn Playback.mix(mut p: Playback, mut stereo: [f32]) {
     assert stereo.len() % 2 == 0
-    if p.aux.is_empty() { p.mix_dry(mut stereo); return }
-    // Send only this playback's contribution, never samples that were
-    // already in the caller's additive buffer.
     let scratch: [f32; 1024] = [0.0; 1024]
+    if p.aux.is_empty() { p.mix_buses(mut stereo, mut scratch[0..0]); return }
+    // Mixer::writeTrackToAuxBuffers: sum post-fader sends into one
+    // shared room, never sending the caller's incoming dry samples.
     let offset: u64 = 0
     while offset < stereo.len() {
         let size = std.num.min(stereo.len() - offset, scratch.len())
-        p.mix_dry(mut scratch[0..size])
-        reverberate(mut p.aux[0], mut scratch[0..size])
+        p.mix_buses(mut stereo[offset..offset+size], mut scratch[0..size])
+        process_room(mut p.aux[0], mut scratch[0..size], false)
         for j in 0..size { stereo[offset + j] += scratch[j]; scratch[j] = 0.0 }
         offset += size
     }
 }
 
-priv fn Playback.mix_dry(mut p: Playback, mut stereo: [f32]) {
+priv fn Playback.mix_buses(mut p: Playback, mut stereo: [f32], mut aux: [f32]) {
     let end = p.cursor + stereo.len() / 2
     let offset: u64 = 0
     while p.cursor < end {
@@ -331,7 +337,8 @@ priv fn Playback.mix_dry(mut p: Playback, mut stereo: [f32]) {
         }
         let stop = if p.next < p.commands.len() { std.num.min(end, p.commands[p.next].frame) } else { end }
         let limit = offset + 2 * (stop - p.cursor)
-        p.player.mix(mut stereo[offset..limit])
+        if aux.is_empty() { p.player.mix(mut stereo[offset..limit]) }
+        else { p.player.mix_buses(mut stereo[offset..limit], mut aux[offset..limit]) }
         offset = limit
         p.cursor = stop
     }

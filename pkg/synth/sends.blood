@@ -1,0 +1,78 @@
+namespace ms_synth
+
+// ProjectAudioSettings::read identifies each track by (partId,
+// instrumentId), not by its position in the mixer or in the score.
+priv struct SavedSend { part: u64, instrument: str, amount: f32 }
+
+priv fn saved_send(track: std.json.Cursor) -> SavedSend fails { std.json.Bad } {
+    let part = std.num.parse_u64(track.field("partId")?.as_str()?) ?? std.u64.MAX
+    let instrument = track.field("instrumentId")?.as_str()?
+    let send = track.field("out")?.field("auxSends")?.index(0)?
+    let amount = if send.bool_or("active", false)? { std.num.clamp(send.f64_or("signalAmount", 0.0)?, 0.0, 1.0).to_f32() } else { 0.0 }
+    SavedSend { part, instrument: move instrument, amount }
+}
+
+priv fn project_sends(data: [u8]) -> Vec<SavedSend> fails { std.json.Bad } {
+    let tracks = std.json.Cursor.new(data).field("tracks")?
+    let sends: Vec<SavedSend> = []
+    while tracks.next_elem()? is .Some(track) {
+        if (try saved_send(track)) is .Ok(send) { sends.push(move send) }
+    }
+    sends
+}
+
+/// Apply the project's first (Muse Reverb) aux sends to the SoundFont
+/// fallback as well. Empty or absent sends use the instrument default.
+pub fn AudioOptions.project(score: ms_score.Score, rate: u32, data: [u8]) -> AudioOptions {
+    let options = AudioOptions { rate }
+    if data.is_empty() { return options }
+    let sends = project_sends(data) ?? []
+    if sends.is_empty() { return options }
+    let slots = score.midi_slots()
+    options.sends = Vec.filled(score.staves.len(), [REVERB_SEND; 16])
+    let first: u64 = 0
+    for part in score.parts {
+        let index = first
+        first += part.midi_channels()
+        for entry in part.instruments {
+            let end = index + std.num.max(1, entry.value.channels.len())
+            for send in sends {
+                if send.part != part.id || send.instrument != entry.value.id { continue }
+                for staff in part.staff..part.staff + part.staves {
+                    for j in index..end { options.sends[staff][(slots[j] & 15).to_u64()] = send.amount }
+                }
+                break
+            }
+            index = end
+        }
+    }
+    options
+}
+
+fn AudioOptions.send(o: AudioOptions, staff: u64, channel: u8) -> f32 {
+    if staff < o.sends.len() { o.sends[staff][channel.to_u64()] } else { std.num.clamp(o.reverb_send, 0.0, 1.0) }
+}
+
+test "ProjectAudioSettings: the reverb bus sums independent instrument sends, not mixer order" {
+    let xml = "<museScore version='4.70'><Score><Part id='17'><Staff/><Instrument id='piano'><Channel><program value='10'/></Channel></Instrument></Part><Part id='8'><Staff/><Instrument id='oboe'><Channel><program value='10'/></Channel></Instrument></Part><Staff id='1'><Measure><voice><Chord><durationType>quarter</durationType><Note><pitch>64</pitch></Note></Chord></voice></Measure></Staff><Staff id='2'><Measure><voice><Chord><durationType>quarter</durationType><Note><pitch>64</pitch></Note></Chord></voice></Measure></Staff></Score></museScore>"
+    let s = ms_mscx.read_mscx(xml)?
+    let json = """
+    {"tracks":[
+      {"partId":"8","instrumentId":"oboe","out":{"auxSends":[{"active":false,"signalAmount":0.6}]}},
+      {"partId":"17","instrumentId":"violin","out":{"auxSends":[{"active":true,"signalAmount":0.9}]}},
+      {"partId":"17","instrumentId":"piano","out":{"auxSends":[{"active":true,"signalAmount":0.15},{"active":true,"signalAmount":0.9}]}}
+    ]}
+    """
+    let options = AudioOptions.project(s, 44100, json)
+    let bank = load(fixture(false))?
+    let (p, _) = bank.play_score(s, options)?
+    let buf: [f32; 16] = [0.0; 16]
+    p.mix(mut buf)
+    assert p.player.active() == 2 && p.player.levels[0].send == 0.15 && p.player.levels[1].send == 0.0
+    let dry: [f32; 16] = [0.0; 16]
+    let wet: [f32; 16] = [0.0; 16]
+    p.player.mix_buses(mut dry, mut wet)
+    assert dry[0] > 0.0 && (wet[0] / dry[0] - 0.075).abs() < 0.00001
+    assert AudioOptions.project(s, 44100, b"{}").send(0, 0) == REVERB_SEND
+    assert AudioOptions.project(s, 44100, b"{broken").send(0, 0) == REVERB_SEND
+}
