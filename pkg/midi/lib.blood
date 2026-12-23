@@ -1,9 +1,207 @@
 namespace ms_midi
 
-pub fn greet() -> str {
-    "hello from ms_midi\n"
+// importexport/midi/internal/midishared/midifile.cpp. Keep channel events
+// inline; meta and SysEx bytes (including any F7 terminator) share one buffer
+// per track. Equal ticks retain insertion order, as in MidiTrack's multimap.
+@derive(Copy)
+pub struct Event {
+    tick: i64
+    status: u8
+    a: u8 = 0
+    b: u8 = 0
+    priv offset: u32 = 0
+    priv size: u32 = 0
 }
 
-test "greets" {
-    assert greet() == "hello from ms_midi\n"
+pub fn Event.channel(e: Event) -> u8 { e.status & 15 }
+pub fn Event.kind(e: Event) -> u8 { e.status & 0xf0 }
+pub fn Event.note_on(e: Event) -> bool { e.kind() == 0x90 && e.b != 0 }
+pub fn Event.note_off(e: Event) -> bool { e.kind() == 0x80 || (e.kind() == 0x90 && e.b == 0) }
+
+pub struct Track {
+    events: Vec<Event> = []
+    end_delta: u32 = 1
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Track.payload(track: Track, event: Event) -> [u8] {
+    let start = event.offset.to_u64()
+    track.data.view_range(start, start + event.size.to_u64())
+}
+
+pub fn Track.message(mut track: Track, tick: i64, status: u8, a: u8, b: u8) {
+    track.events.push(Event { tick, status, a, b })
+}
+
+priv fn Track.packet(mut track: Track, tick: i64, status: u8, a: u8, bytes: [u8]) {
+    let offset = track.data.len().to_u32()
+    track.data.push_bytes(bytes)
+    track.events.push(Event { tick, status, a, offset, size: bytes.len().to_u32() })
+}
+
+pub fn Track.meta(mut track: Track, tick: i64, tag: u8, bytes: [u8]) {
+    track.packet(tick, 0xff, tag, bytes)
+}
+
+pub struct File {
+    format: u16 = 1
+    // Raw SMF division field so SMPTE (including drop frame) round-trips.
+    division: u16
+    tracks: Vec<Track> = []
+    truncated: bool = false
+}
+
+pub fn File.is_smpte(file: File) -> bool { file.division >= 0x8000 }
+
+/// Ticks per quarter for PPQ files; ticks per second for SMPTE files.
+pub fn File.resolution(file: File) -> i64 {
+    let d = file.division.to_i64()
+    if !file.is_smpte() { return d }
+    let fps = 256 - (d >> 8)
+    let subframes = d & 255
+    if fps == 29 { (2997 * subframes + 50) / 100 } else { fps * subframes }
+}
+
+@derive(Copy)
+pub enum Error { Header, TrackChunk, UnexpectedEnd, InvalidEvent, InvalidTime, TooLarge }
+
+priv fn byte(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    r.u8().ok_or(Error.UnexpectedEnd)?
+}
+
+// At most 28 bits, before converting lengths to offsets or allocating.
+priv fn get_vl(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    let n: u32 = 0
+    for _ in 0..4 {
+        let b = byte(mut r)?
+        n = (n << 7) | (b & 127).to_u32()
+        if b < 128 { return n }
+    }
+    fail .InvalidEvent
+}
+
+priv fn put_vl(mut out: std.bytes.Bytes, n: u32) fails { Error } {
+    if n > 0x0fffffff { fail .TooLarge }
+    if n >= 0x200000 { out.push_byte(((n >> 21) | 128).to_u8()) }
+    if n >= 0x4000 { out.push_byte((((n >> 14) & 127) | 128).to_u8()) }
+    if n >= 128 { out.push_byte((((n >> 7) & 127) | 128).to_u8()) }
+    out.push_byte((n & 127).to_u8())
+}
+
+priv fn single_byte(status: u8) -> bool { status >= 0xc0 && status < 0xe0 }
+
+// False means the importer stops here, keeping the prefix (MuseScore's
+// sysexZeroLength and sysexNegativeLength). Chunk boundary errors still fail.
+priv fn parse_track(mut track: Track, bytes: [u8]) -> bool fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    let tick: i64 = 0
+    let running: u8 = 0
+    while !r.is_empty() {
+        let delta = get_vl(mut r)?
+        tick += delta.to_i64()
+        let status = byte(mut r)?
+        while status > 0xf0 && status < 0xff && status != 0xf7 {
+            status = byte(mut r)?
+        }
+        if status == 0xff || status == 0xf0 || status == 0xf7 {
+            let tag: u8 = if status == 0xff { byte(mut r)? } else { 0 }
+            let size = get_vl(mut r) catch {
+                Error.InvalidEvent if status != 0xff => 0
+                _ => ?
+            }
+            if status != 0xff && size == 0 { return false }
+            let data = r.take(size.to_u64()).ok_or(Error.UnexpectedEnd)?
+            if status == 0xff && tag == 0x2f {
+                track.end_delta = delta
+                return true
+            }
+            track.packet(tick, status, tag, data)
+            // MidiFile::sstatus tolerates running status across a meta/SysEx.
+            continue
+        }
+        let a = status
+        if status >= 128 {
+            running = status
+            a = byte(mut r)?
+        } else if running == 0 { fail .InvalidEvent }
+        let b: u8 = if single_byte(running) { 0 } else { byte(mut r)? }
+        if a >= 128 || b >= 128 { fail .InvalidEvent }
+        track.message(tick, running, a, b)
+    }
+    fail .UnexpectedEnd
+}
+
+pub fn decode(bytes: [u8]) -> File fails { Error } {
+    let r = std.bytes.Reader.new(bytes)
+    if r.u32_be() != .Some(0x4d546864) || r.u32_be() != .Some(6) { fail .Header }
+    let format = r.u16_be().ok_or(Error.Header)?
+    let count = r.u16_be().ok_or(Error.Header)?
+    let division = r.u16_be().ok_or(Error.Header)?
+    let file = File { format, division }
+    if format > 1 || count == 0 || file.resolution() == 0 { fail .Header }
+    let tracks: u64 = if format == 0 { 1 } else { count.to_u64() }
+    for _ in 0..tracks {
+        if r.u32_be() != .Some(0x4d54726b) { fail .TrackChunk }
+        let len = r.u32_be().ok_or(Error.TrackChunk)?
+        let chunk = r.take(len.to_u64()).ok_or(Error.UnexpectedEnd)?
+        let track = Track {}
+        let complete = parse_track(mut track, chunk)?
+        file.tracks.push(move track)
+        if !complete {
+            file.truncated = true
+            break
+        }
+    }
+    file
+}
+
+priv fn write_track(mut out: std.bytes.Bytes, track: Track) fails { Error } {
+    out.push_str("MTrk")
+    let pos = out.len()
+    out.push_u32_be(0)
+    let tick: i64 = 0
+    let running: u8 = 0
+    for e in track.events {
+        if e.tick < tick || e.tick - tick > 0x0fffffff { fail .InvalidTime }
+        put_vl(mut out, (e.tick - tick).to_u32())?
+        tick = e.tick
+        if e.status >= 0xf0 {
+            if e.status != 0xff && e.status != 0xf0 && e.status != 0xf7 { fail .InvalidEvent }
+            if e.offset.to_u64() + e.size.to_u64() > track.data.len() { fail .InvalidEvent }
+            out.push_byte(e.status)
+            if e.status == 0xff { out.push_byte(e.a) }
+            put_vl(mut out, e.size)?
+            out.push_bytes(track.payload(e))
+            running = 0
+        } else {
+            if e.status < 128 || e.a >= 128 || e.b >= 128 { fail .InvalidEvent }
+            if running != e.status {
+                out.push_byte(e.status)
+                running = e.status
+            }
+            out.push_byte(e.a)
+            if !single_byte(e.status) { out.push_byte(e.b) }
+        }
+    }
+    put_vl(mut out, track.end_delta)?
+    out.push_byte(0xff)
+    out.push_byte(0x2f)
+    out.push_byte(0)
+    let len = out.len() - pos - 4
+    if len > std.u32.MAX.to_u64() { fail .TooLarge }
+    out.put_u32_be(pos, len.to_u32())
+}
+
+pub fn encode(file: File) -> Vec<u8> fails { Error } {
+    if file.format > 1 || file.resolution() == 0 || file.tracks.is_empty()
+        || (file.format == 0 && file.tracks.len() != 1) { fail .Header }
+    if file.tracks.len() > 65535 { fail .TooLarge }
+    let out = std.bytes.Bytes.new()
+    out.push_str("MThd")
+    out.push_u32_be(6)
+    out.push_u16_be(file.format)
+    out.push_u16_be(file.tracks.len().to_u16())
+    out.push_u16_be(file.division)
+    for track in file.tracks { write_track(mut out, track)? }
+    std.bytes.Bytes.into_vec(move out)
 }
