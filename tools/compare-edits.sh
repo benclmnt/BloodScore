@@ -33,7 +33,7 @@ plain() {
 # refs CASE: make the references of a case that the cache doesn't have, all in one run of MuseScore. If it crashes, the
 # first score without a result is the one to blame, and the next run goes on after it.
 refs() {
-  local case="$1" id tmp left s n; id="$(cat "$SPECS/$1.id")"; tmp="$(mktemp -d "$CACHE/$id/.run.XXXXXX")"
+  local case="$1" id tmp left s n rc; id="$(cat "$SPECS/$1.id")"; tmp="$(mktemp -d "$CACHE/$id/.run.XXXXXX")"
   while IFS= read -r s; do n="$(key "$s")"; [ -s "$CACHE/$id/$n.mscx" ] || [ -e "$CACHE/$id/$n.fails" ] || printf '%s\t%s\n' "$n" "$s"; done < "$SPECS/scores" > "$tmp/todo"
   while [ -s "$tmp/todo" ]; do
     # An export writes files next to its own, so each has a folder.
@@ -46,16 +46,22 @@ for line in open(tmp + "/todo"):
     jobs.append({"in": s, "out": f"{tmp}/{n}/x.mscx"})
 json.dump(jobs, open(tmp + "/jobs.json", "w"))
 PY
-    timeout 1800 "$MSCORE" -F -t --extension "musescore://extensions/$EXT?action=$case" -j "$tmp/jobs.json" >/dev/null 2>&1 || true
+    timeout 1800 "$MSCORE" -F -t --extension "musescore://extensions/$EXT?action=$case" -j "$tmp/jobs.json" >/dev/null 2>&1; rc=$?
     : > "$tmp/left"
     while IFS=$'\t' read -r n s; do
       # What was being written in a crash is not to be trusted, so only whole files count.
       if tail -c 20 "$tmp/$n/x.mscx" 2>/dev/null | grep -q '</museScore>'; then mv -f "$tmp/$n/x.mscx" "$CACHE/$id/$n.mscx"
       else printf '%s\t%s\n' "$n" "$s" >> "$tmp/left"; fi
     done < "$tmp/todo"
-    left="$(wc -l < "$tmp/left")"
+    left="$(($(wc -l < "$tmp/left")))"
     tail -n +2 "$tmp/left" > "$tmp/todo"
-    [ "$left" -gt 0 ] && : > "$CACHE/$id/$(head -1 "$tmp/left" | cut -f1).fails"
+    [ "$left" -gt 0 ] || continue
+    # Only a score that MuseScore saves unedited, now, can be to blame: otherwise MuseScore doesn't run at all.
+    IFS=$'\t' read -r n s < "$tmp/left"
+    if [ $rc = 124 ] || ! save "$MSCORE" "$tmp/alive.mscx" "$s"; then
+      echo "$case: MuseScore $([ $rc = 124 ] && echo "timed out" || echo "doesn't run (exit $rc)"), so $left references are missing" >&2; break
+    fi
+    : > "$CACHE/$id/$n.fails"
   done
   rm -rf "$tmp"
 }
@@ -63,7 +69,8 @@ PY
 one() {
   local case="$1" s="$2" n rc; n="$(key "$s")"
   local ref="$CACHE/$(cat "$SPECS/$case.id")/$n.mscx" cur="$CUR/$case/$n.mscx"
-  [ -s "$ref" ] || { echo "SKIP $case $n (MuseScore fails)"; return; }
+  [ ! -e "${ref%.mscx}.fails" ] || { echo "SKIP $case $n (MuseScore fails)"; return; }
+  [ -s "$ref" ] || { echo "FAIL $case $n (no reference)"; return; }
   if grep -q 'BENCH_ERROR' "$ref"; then echo "FAIL $case $n (error in runner.js: $(grep -o 'BENCH_ERROR[^<]*' "$ref" | head -1))"; return; fi
   save "$BSCORE" "$cur" --edit-script "$SPECS/$case.edit" "$s"; rc=$?
   [ $rc = 0 ] || { echo "FAIL $case $n (bscore exit $rc)"; return; }
@@ -109,8 +116,8 @@ main() {
   for a in "$SPECS"/*.edit; do while IFS= read -r c; do printf '%s\0%s\0' "$(basename "$a" .edit)" "$c"; done < "$SPECS/scores"; done |
     xargs -0 -n 2 -P "$jobs" "$0" --one | sort -k2,3 > "$report"
   awk '{t[$2]++; if ($1 == "PASS") p[$2]++} END {for (c in t) printf "%-22s %4d of %4d\n", c, p[c], t[c]}' <(grep -v ^SKIP "$report") | sort
-  local fail; fail="$(grep -c ^FAIL "$report")"
-  echo "edits: $(grep -c ^PASS "$report") passed, $fail failed; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs, and $(grep -c ^SKIP "$report") pairs MuseScore fails on (report: ${report#"$ROOT/"})"
-  [ -s "$report" ] && [ "$fail" = 0 ]
+  local fail pass; fail="$(grep -c ^FAIL "$report")"; pass="$(grep -c ^PASS "$report")"
+  echo "edits: $pass passed, $fail failed; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs, and $(grep -c ^SKIP "$report") pairs MuseScore fails on (report: ${report#"$ROOT/"})"
+  [ "$pass" -gt 0 ] && [ "$fail" = 0 ]
 }
 main "$@"
