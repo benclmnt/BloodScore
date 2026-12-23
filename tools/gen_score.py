@@ -315,9 +315,9 @@ def style_value(e):
     if m:
         kind = {"PointF": "POINT", "SizeF": "SIZE", "ScaleF": "SCALE", "PairF": "PAIR_REAL"}[m.group(1)]
         a, b = (eval(m.group(i).replace("mu::engraving::", ""), {}, CONSTS) for i in (2, 3))
-        return kind, f".Pair {{ x: {num(a)}, y: {num(b)} }}"
+        return kind, f".Point(ms_geom.Point {{ x: {num(a)}, y: {num(b)} }})"
     if e == "PointF()":
-        return "POINT", ".Pair { x: 0.0, y: 0.0 }"
+        return "POINT", ".Point(ms_geom.Point { x: 0.0, y: 0.0 })"
     m = re.fullmatch(r"Align\s*\(\s*AlignH::(\w+),\s*AlignV::(\w+)\s*\)", e)
     if m:
         return "ALIGN", f".Align(.{{ h: .{camel(m.group(1))}, v: .{camel(m.group(2))} }})"
@@ -347,8 +347,7 @@ def style_value(e):
         r = enum_ref(cls, val)
         if r is None:
             sys.exit(f"style: cannot resolve {e}")
-        if cls not in PTYPE_OF_ENUM:   # converts to int in PropertyValue's constructor
-            print(f"note: style enum {cls} stored as INT", file=sys.stderr)
+        # An enum without its own P_TYPE converts to int in PropertyValue's constructor.
         return PTYPE_OF_ENUM.get(cls, "INT"), f".Int({r})"
     if re.fullmatch(r"-?\d+", e):
         return "INT", f".Int({e})"
@@ -541,6 +540,142 @@ def gen_drumset():
     write("gen_drumset.blood", f"/// The General MIDI drums (dom/drumset.cpp), in pitch order.\nconst GM_DRUMS: [(u64, Drum); {len(rows)}] = [\n" + "".join(rows) + "]\n")
 
 
+def gen_dynamics():
+    text = src("dom/dynamic.cpp")
+    text = text[text.index("Dynamic::DYN_LIST"):]
+    text = text[:text.index("\n};")]
+    letters = {"Piano": "p", "Mezzo": "m", "Forte": "f", "Rinforzando": "r", "Sforzando": "s", "Z": "z", "Niente": "n"}
+    rows = []
+    for name, vel, change, changes, glyphs in re.findall(r'\{ DynamicType::(\w+),\s*(-?\d+), (-?\d+),\s*(\w+),\s*"([^"]*)"', text):
+        word = "".join(letters[g] for g in re.findall(r"<sym>dynamic(\w+)</sym>", glyphs))
+        rows.append(f'    DynamicInfo {{ velocity: {vel}, change: {change}, changes: {changes}, glyphs: "{word}" }},\n')
+    write("gen_dynamics.blood", f"/// Playback and glyphs by `DynamicType` index (Dynamic::DYN_LIST).\npub const DYNAMICS: [DynamicInfo; {len(rows)}] = [\n" + "".join(rows) + "]\n")
+
+
+CLASS_OF_KIND = {"MMREST": "MMRest", "SYMBOL": "Symbol", "HARP_DIAGRAM": "HarpPedalDiagram", "TEXTLINE_BASE": "TextLineBase",
+                 "GRACE_NOTES_GROUP": "GraceNotesGroup"}
+# C++ constants used as defaults.
+DEFAULT_CONSTS = {
+    "NOTEHEADGROUP_DEFAULT": "NoteHeadGroup::HEAD_NORMAL", "NOTEHEADTYPE_DEFAULT": "NoteHeadType::HEAD_AUTO",
+    "DIRECTION_DEFAULT": "DirectionH::AUTO", "HASLINE_DEFAULT": "true", "LINEWIDTH_DEFAULT": "0.12_sp",
+    "defaultAutoScale": "false", "defaultLockAspectRatio": "true", "defaultSizeIsSpatium": "true", "FBIDigitNone": "-1",
+    "Spanner::Anchor::": "SpannerAnchor::", "Anchor::SEGMENT": "SpannerAnchor::SEGMENT", "VOLTA_ANCHOR": "SpannerAnchor::MEASURE",
+    "CapoParams::TransposeMode::PLAYBACK_ONLY": "0", "size_t(0)": "0", "int(Key::INVALID)": "-8", "Modifier::": "FiguredBassModifier::", "ContLine::": "FiguredBassContLine::",
+}
+
+
+def switch_cases(body):
+    """[(labels, code)] of the first switch over property ids in a function body."""
+    m = re.search(r"switch \((?:propertyId|pid|id)\)\s*\{", body)
+    if not m:
+        return []
+    depth, i = 1, m.end()
+    while depth:
+        depth += {"{": 1, "}": -1}.get(body[i], 0)
+        i += 1
+    code, out, labels, at, depth = body[m.end():i - 1], [], [], 0, 0
+    tokens = list(re.finditer(r"[{}]|case\s+Pid::\s*(\w+)\s*:|default\s*:", code))
+    marks = []
+    for t in tokens:
+        if t.group(0) == "{":
+            depth += 1
+        elif t.group(0) == "}":
+            depth -= 1
+        elif depth == 0:
+            marks.append(t)
+    for t, nxt in zip(marks, marks[1:] + [None]):
+        if not t.group(1):
+            labels = []
+            continue
+        labels.append(t.group(1))
+        text = code[t.end():nxt.start() if nxt else len(code)].strip()
+        if text:
+            out.append((labels, text))
+            labels = []
+    return out
+
+
+def default_value(e):
+    """A constant default as Blood source, a style lookup as ("style", sid), or None if it depends on the element."""
+    e = e.strip()
+    m = re.fullmatch(r"style\(\)\.style\w+\(Sid::(\w+)\)(?:\.value<\w+>\(\)|\.toDouble\(\))?", e)
+    if m:
+        return f".Style(.{camel(m.group(1))})"
+    for k, v in DEFAULT_CONSTS.items():
+        e = re.sub(r"(?<![\w:])" + re.escape(k), v, e)
+    if "defaultColor()" in e:
+        return ".Value(.Color(BLACK))"
+    e = re.sub(r"^PropertyValue::fromValue(?:<\w+>)?\((.*)\)$", r"\1", e)
+    e = e.replace("String(u\"\")", "String()").replace("PointF(0, 0)", "PointF()")
+    if e in ("PropertyValue()", "{}"):
+        return ".Value(.None)"
+    if e in ("std::vector<int>()",):
+        return ".Value(.Ints([]))"
+    if e == "Fraction(0, 1)" or e == "Fraction(4, 4)":
+        return f".Value(.Fraction(.{{ num: {e[9]}, den: {e[12]} }}))"
+    if e == "DEFAULT_ORNAMENT_INTERVAL":
+        return ".Value(.Interval { step: .Second, ty: .Auto })"
+    if e == "BeatsPerSecond(2.0)":
+        return ".Value(.Real(2.0))"
+    e = re.sub(r"(?<=[\d.])f$", "", e)
+    if re.search(r"[?()]", re.sub(r"^(int|static_cast<int>|PointF|Align|String)\(.*\)$", "", e)) or re.fullmatch(r"\w+", e) and not re.fullmatch(r"true|false|\d+(_sp)?", e):
+        return None
+    return f".Value({style_value(e)[1]})"
+
+
+def gen_defaults():
+    base, own, sids = {}, {}, {}
+    dom = os.path.join(SRC, "dom")
+    for f in sorted(os.listdir(dom)):
+        text = src("dom/" + f) if f.endswith((".h", ".cpp")) else ""
+        if f.endswith(".h"):
+            for c, b in re.findall(r"^class (\w+)(?: final)? : (?:public std::[^,{]*, )?public (\w+)", text, re.M):
+                base[c] = b
+        for m in re.finditer(r"^(?:\w+::)*(PropertyValue|Sid) (\w+)::(propertyDefault|getPropertyStyle)\(.*?^\}", text, re.S | re.M):
+            table = (own if m.group(3) == "propertyDefault" else sids).setdefault(m.group(2), {})
+            for labels, code in switch_cases(m.group(0)):
+                if code in ("break;", "return EngravingItem::getPropertyStyle(id);"):
+                    continue
+                r = re.fullmatch(r"return (.*?);", code, re.S)
+                if m.group(1) == "Sid":
+                    r = r and re.fullmatch(r"Sid::\s*(\w+)", r.group(1))
+                    v = r and f".{camel(r.group(1))}"
+                else:
+                    v = r and ";" not in r.group(1) and default_value(r.group(1))
+                for l in labels:
+                    table[l] = v or None
+    classes = {c.lower(): c for c in base}
+    kinds, rows, sid_rows, special = [], [], [], {}
+    for k in VALUES["ElementType"]:
+        c = CLASS_OF_KIND.get(k) or classes.get(k.replace("_", "").lower())
+        chain = []
+        while c and c not in ("EngravingItem", "TextBase", "EngravingObject"):
+            chain.append(c)
+            c = base.get(c)
+        flat, flat_sid = {}, {}
+        for c in chain:
+            for table, to in ((own, flat), (sids, flat_sid)):
+                for pid, v in table.get(c, {}).items():
+                    if pid not in to:
+                        to[pid] = v
+                        if v is None:
+                            special.setdefault((c, "default" if table is own else "style"), set()).add(camel(pid))
+        kinds.append((len(rows), len(rows) + len(flat), len(sid_rows), len(sid_rows) + len(flat_sid)))
+        rows += flat.items()
+        sid_rows += flat_sid.items()
+    out = [f"// Per `ElementType` index: rows of PROP_DEFAULTS and of PROP_STYLES.\nconst PROP_RANGES: [(u16, u16, u16, u16); {len(kinds)}] = [\n"]
+    out += [f"    {k},\n" for k in kinds]
+    out.append(f"]\n\n/// The constant cases of every `propertyDefault` in dom/*.cpp. `.Special` ones are in props.blood.\nconst PROP_DEFAULTS: [PropDefault; {len(rows)}] = [\n")
+    out += [f"    PropDefault {{ pid: .{camel(p)}, value: {v or '.Special'} }},\n" for p, v in rows]
+    out.append(f"]\n\n/// The constant cases of every `getPropertyStyle`; no `sid` for the ones in props.blood.\nconst PROP_STYLES: [(Pid, Option<Sid>); {len(sid_rows)}] = [\n")
+    out += [f"    (.{camel(p)}, {'.Some(' + v + ')' if v and v != '.Nostyle' else '.None'}),\n" for p, v in sid_rows]
+    out.append("]\n")
+    write("gen_defaults.blood", "".join(out))
+    if "-v" in sys.argv:
+        for (c, what), pids in sorted(special.items()):
+            print(c, what, " ".join(sorted(pids)))
+
+
 
 gen_enums()
 gen_symbols()
@@ -550,3 +685,5 @@ gen_element_styles()
 gen_accidentals()
 gen_staff_types()
 gen_drumset()
+gen_dynamics()
+gen_defaults()
