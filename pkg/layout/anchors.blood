@@ -1,0 +1,116 @@
+namespace ms_layout
+
+// Anchors between the beats. Lines get one where their staff has nothing at their start or end, and files name others.
+// They draw nothing, but they are on the page, so they count in the drawing order.
+
+@derive(Copy)
+struct TimeAnchor {
+    bar: u32
+    staff: u32
+    rtick: ms_score.Fraction
+}
+
+/// Whether a line's end has something of its staff to hold on to.
+priv fn Bar.holds_line(bar: Bar, s: ms_score.Score, id: ms_score.ItemId, rtick: ms_score.Fraction, track: u64) -> bool {
+    if bar.find_seg(ms_score.SEG_TIME_TICK, rtick).is_some() { return true }
+    let seg = bar.find_seg(ms_score.SEG_CHORD_REST, rtick) ?? return false
+    let g = bar.segs[seg].item
+    if !g.ok() || bar.mmrest > 0 { return true }
+    if s.kind(id) is .Trill | .Hairpin | .LetRing { return s.el(g, track).ok() }
+    let first = track - track % ms_score.VOICES
+    for t in first..first + ms_score.VOICES { if s.el(g, t).ok() { return true } }
+    false
+}
+
+/// Anchors at a time, unless there are any: staves that show the same music share them.
+priv fn add_anchors(s: ms_score.Score, n: u64, rtick: ms_score.Fraction, staff: u64, mut out: Vec<TimeAnchor>) {
+    if (out.any { a => a.bar.to_u64() == n && a.rtick == rtick }) { return }
+    let link = s.staves[staff].link
+    for i in 0..s.staves.len() {
+        if i == staff || link != 0 && s.staves[i].link == link { out.push(TimeAnchor { bar: n.to_u32(), staff: i.to_u32(), rtick }) }
+    }
+}
+
+/// Files of 2.x name a line before the chord it starts at, so that reading them leaves an anchor there. On the first
+/// staff not even the measure is known then, only the end of the one before.
+priv fn old_line_anchors(s: ms_score.Score, l: Layout, sys: System, lines: [ms_score.ItemId], mut out: Vec<TimeAnchor>) {
+    for staff in 0..s.staves.len() {
+        for id in lines {
+            if s.staff_of(id) != staff { continue }
+            let tick = s.spanner(id).tick
+            let n = l.bar_of(tick)
+            let rtick = tick.sub(l.bars[n].tick)
+            if staff == 0 {
+                if !rtick.is_zero() { continue }
+                n = l.bar_before(n) ?? continue
+                rtick = l.bars[n].ticks
+            }
+            if n < sys.first || n >= sys.last || l.bars[n].mmrest > 0 { continue }
+            if l.bars[n].find_seg(ms_score.SEG_TIME_TICK, rtick).is_none() { add_anchors(s, n, rtick, staff, mut out) }
+        }
+    }
+}
+
+/// The anchors that lines make in a system (`Spanner::startSegment`, `endSegment`).
+fn line_anchors(s: ms_score.Score, l: Layout, sys: System) -> Vec<TimeAnchor> {
+    let out: Vec<TimeAnchor> = []
+    if l.lines.is_empty() || l.bars[sys.first_measure(l)].frame { return out }
+    let until = l.bars[sys.last_measure(l)].end_tick()
+    let lines: Vec<ms_score.ItemId> = []
+    for k in l.lines_from(l.bars[sys.first_measure(l)].tick)..l.lines.len() {
+        if l.line_ticks[k] > until { break }
+        if s.kind(l.lines[k]) != .Volta { lines.push(l.lines[k]) }
+    }
+    if s.version <= 207 { old_line_anchors(s, l, sys, lines, mut out) }
+    let last = l.bars[l.bar_of(l.bars[l.bars.len() - 1].tick)].end_tick()
+    for id in lines {
+        let sp = s.spanner(id)
+        for end in [false, true] {
+            let tick = if end { sp.tick2() } else { sp.tick }
+            if !end && tick >= last { continue }
+            let n = l.bar_of(tick)
+            if n < sys.first || n >= sys.last { continue }
+            let track = if end && sp.track2 != ms_score.NO_TRACK { sp.track2.to_u64() } else { s.track(id) }
+            let bar = l.bars[n]
+            let rtick = tick.sub(bar.tick)
+            if bar.mmrest > 0 && rtick != bar.ticks { rtick = ms_score.FRACTION_ZERO }
+            if !bar.holds_line(s, id, rtick, track) { add_anchors(s, n, rtick, track / ms_score.VOICES, mut out) }
+        }
+    }
+    out
+}
+
+/// Those of one bar in document order, with the ones the file names.
+fn Bar.anchors(bar: Bar, s: ms_score.Score, n: u64, made: Vec<TimeAnchor>) -> Vec<TimeAnchor> {
+    let out = made.filter { a => a.bar.to_u64() == n }
+    for g in bar.segs {
+        if !g.is(ms_score.SEG_TIME_TICK) || !g.item.ok() { continue }
+        for staff in 0..bar.staves {
+            if s.el(g.item, staff * ms_score.VOICES).ok() { out.push(TimeAnchor { bar: n.to_u32(), staff: staff.to_u32(), rtick: g.rtick }) }
+        }
+    }
+    out
+}
+
+/// How many of the bar's segments come before one for time ticks.
+fn Bar.before_tick(bar: Bar, rtick: ms_score.Fraction) -> u64 {
+    let n: u64 = 0
+    for i in bar.order {
+        let g = bar.segs[i]
+        if g.rtick < rtick || g.rtick == rtick && g.ty.bits < ms_score.SEG_TIME_TICK.bits { n += 1 }
+    }
+    n
+}
+
+/// An anchor takes the time to the next segment and the height of its staff (`TLayout::layoutTimeTickAnchor`).
+fn anchor_job(l: Layout, i: u64, a: TimeAnchor) -> Job {
+    let sys = l.systems[i]
+    let bar = l.bars[a.bar]
+    let f = bar.faces[a.staff]
+    Job {
+        // Behind everything, even spacers.
+        key: job_key(.Invalid, false, a.staff.to_u64() * ms_score.VOICES), what: if a.rtick == bar.ticks { .Empty } else { .Nothing }
+        , sys: i.to_u32(), bar: a.bar, at: 0
+        , corner: .{ x: sys.x + bar.time_x(a.rtick), y: sys.y + sys.staves[a.staff].y - if f.lines == 1 { f.line_distance * f.spatium } else { 0.0 } }
+    }
+}
