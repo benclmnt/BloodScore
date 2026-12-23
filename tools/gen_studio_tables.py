@@ -239,13 +239,6 @@ def read_bar(path, fn):
     return [(consts.eval(a), b == "true") for a, b in rows]
 
 
-def read_names(table):
-    """(xml name, user name) pairs of a table in typesconv.cpp."""
-    text = (SRC / "engraving/types/typesconv.cpp").read_text()
-    body = re.search(rf"{table} = {{(.*?)\n}};", text, re.S)[1]
-    return re.findall(r'{\s*\w+::\w+,\s*"([^"]*)",\s*muse::TranslatableString\("[^"]*", "([^"]*)"\)', body)
-
-
 def q(s):
     return json.dumps(s, ensure_ascii=False).replace("$", "$$")
 
@@ -302,11 +295,7 @@ def main():
     for name in ["EYE_OPEN", "EYE_CLOSED", "SMALL_ARROW_RIGHT", "SMALL_ARROW_DOWN", "ARROW_UP", "ARROW_DOWN", "DELETE_TANK", "PLUS",
                  "SEARCH", "SETTINGS_COG", "CLOSE_X_ROUNDED", "MUTE", "SOLO", "TICK_RIGHT_ANGLE"]:
         o.append(f"pub const ICON_{name}: u32 = 0x{icons[name]:X}u32")
-    clefs = read_names("CLEF_TYPES")
-    o.append("\n/// What `ClefType` xml names are called.")
-    o.append(f"pub const CLEF_NAMES: [(str, str); {len(clefs)}] = [")
-    o += [f"    ({q(x)}, {q(n)})," for x, n in clefs]
-    o.append("]\n")
+    o.append("")
     o += [theme("light"), theme("dark")]
     (ROOT / "app/studio/tables_gen.blood").write_text("\n".join(o))
     print(f"{len(actions)} actions, {len(shortcuts)} shortcuts, {len(menu)} menu rows, {len(note_bar)}+{len(play_bar)} bar items")

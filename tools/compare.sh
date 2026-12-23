@@ -3,7 +3,7 @@
 #
 #   tools/compare.sh FORMAT [SCORE|DIR ...]
 #
-# FORMAT: drawdata | mscx | musicxml | mid | svg | png | pdf | meta
+# FORMAT: drawdata | mscx | musicxml | mid | svg | png | pdf | meta | elements
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # Exit 0 only if every score matches. Report: out/report-FORMAT.txt. Scores run in parallel (JOBS, default: all cores).
 # Byte-identical outputs pass without launching MuseScore's comparator; any difference goes to the comparator
@@ -20,6 +20,7 @@ run() {
       "$tool" -F -t --diagnostic-gen-drawdata "$stage" --diagnostic-output "$dir" >/dev/null 2>&1; rc=$?
       rm -rf "$stage"; return $rc ;;
     meta) "$tool" -F -t --score-meta "$score" > "$dir/$name.json" 2>/dev/null ;;
+    elements) "$tool" -F --score-elements "$score" > "$dir/$name.json" 2>/dev/null ;;
     *) "$tool" -F -t -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
   esac
 }

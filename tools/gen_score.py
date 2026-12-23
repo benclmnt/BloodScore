@@ -205,6 +205,53 @@ def gen_symbols():
     write("gen_symbols.blood", "".join(out))
 
 
+# ---------------------------------------------------------------- user names
+
+# Enums whose user names stand in an Item table of typesconv.cpp.
+NAMED = ["DurationType", "ClefType", "PlayingTechniqueType", "GradualTempoChangeType", "LayoutBreakType", "TremoloType", "BracketType",
+         "ArpeggioType", "GlissandoType", "JumpType", "MarkerType", "TrillType", "VibratoType"]
+TR = r'TranslatableString(?:::untranslatable)?\(\s*(?:"[^"]*"\s*,\s*)?"((?:[^"\\]|\\.)*)"'
+
+
+def gen_user_names():
+    """What the reference calls things in English, by enum value."""
+    conv = src("types/typesconv.cpp")
+    symbols = [k for k, _ in parse_enum("types/symid_p.h", "SymId") if k != "lastSym"]
+    text = src("types/symnames.cpp")
+    text = text[text.index("SymNames::s_symUserNames {"):]
+    called = re.findall(TR, text)[:len(symbols)]
+    assert len(called) == len(symbols)
+    by_symbol = dict(zip(symbols, called))
+    names = {t: {} for t in NAMED}
+    for t, v, name in re.findall(r"\{\s*(\w+)::(\w+),\s*\"[^\"]*\",\s*(?:String\([^)]*\),\s*)?(?:muse::)?" + TR, conv):
+        names.setdefault(t, {}).setdefault(v, name)
+    for v, sym in re.findall(r"\{ BarLineType::(\w+),\s*SymNames::userNameForSymId\(SymId::(\w+)\)", src("dom/barline.cpp")):
+        names.setdefault("BarLineType", {})[v] = by_symbol[sym]
+    for v, name in re.findall(r"\{ OttavaType::(\w+),[^{}]*?" + TR, src("dom/ottava.h")):
+        names.setdefault("OttavaType", {})[v] = name
+    for path, t in [("dom/hairpin.cpp", "HairpinType"), ("dom/slurtie.cpp", "SlurStyleType"), ("dom/spacer.cpp", "SpacerType")]:
+        for v, name in re.findall(r"case " + t + r"::(\w+):\s*return " + TR, src(path)):
+            names.setdefault(t, {})[v] = name
+    out = []
+    for t in NAMED + ["ArticulationTextType", "BarLineType", "OttavaType", "HairpinType", "SlurStyleType", "SpacerType"]:
+        unknown = [k for k in names[t] if k not in VALUES[t]]
+        if unknown or not names[t]:
+            sys.exit(f"user names of {t}: {unknown or 'none found'}")
+        out.append(f"/// What the user knows this value as, or \"\".\npub fn {t}.user_name(x: {t}) -> str {{\n    match x {{\n")
+        out += [f"        .{VALUES[t][k][0]} => {blood_str(n)}\n" for k, n in names[t].items()]
+        out.append(("        _ => \"\"\n" if len(names[t]) < len(VALUES[t]) else "") + "    }\n}\n\n")
+    lines = re.findall(r"\{ \{ ChordLineType::(\w+), (\w+), (\w+) \},\s*\"\d\",\s*(?:muse::)?" + TR, conv)
+    out.append("/// What a chord line of this kind and shape is called.\n"
+               "pub fn ChordLineType.user_name(x: ChordLineType, straight: bool, wavy: bool) -> str {\n    match (x, straight, wavy) {\n")
+    out += [f"        (.{VALUES['ChordLineType'][v][0]}, {a}, {b}) => {blood_str(n)}\n" for v, a, b, n in lines]
+    out.append("        _ => \"\"\n    }\n}\n\n")
+    keys = re.findall(TR, re.search(r"KEY_NAMES = \{(.*?)\};", conv, re.S).group(1))
+    out.append("/// Keys from seven flats to seven sharps; then no key, and one with signs of its own.\n"
+               f"const KEY_USER_NAMES: [str; {len(keys)}] = [\n" + "".join(f"    {blood_str(k)},\n" for k in keys) + "]\n\n")
+    out.append(f"/// By `SymId` index.\nconst SYM_USER_NAMES: [str; {len(called)}] = [\n" + "".join(f"    {blood_str(n)},\n" for n in called) + "]\n")
+    write("gen_user_names.blood", "".join(out))
+
+
 PIDS = []
 
 
@@ -962,6 +1009,7 @@ def gen_defaults():
 
 gen_enums()
 gen_symbols()
+gen_user_names()
 gen_props()
 gen_style()
 gen_legacy_styles()

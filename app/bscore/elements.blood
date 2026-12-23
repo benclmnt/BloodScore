@@ -1,0 +1,628 @@
+namespace bscore
+
+// `--score-elements` (converter/internal/compat/scoreelementsscanner.cpp): what a user can select, part by part, in
+// the order of staves, measures, beats and voices.
+
+/// Where something is, from 0; what it doesn't have is negative.
+@derive(Copy, Eq)
+priv struct Spot {
+    staff: i64 = -1
+    voice: i64 = -1
+    measure: i64 = -1
+    beat: f64 = -1.0
+}
+
+priv struct Found {
+    kind: ms_score.ElementType
+    name: str = ""
+    /// `text` and `bpm`.
+    text: Option<str> = .None
+    bpm: Option<str> = .None
+    tied: bool = false
+    notes: Vec<(str, bool)> = []
+    duration: str = ""
+    dots: i32 = 0
+    from: Spot = Spot {}
+    to: Spot = Spot {}
+}
+
+/// The elements of one instrument of a part.
+priv struct Section {
+    part: u64
+    instrument: str
+    found: Vec<Found> = []
+}
+
+priv struct Scan {
+    out: Vec<Section> = []
+    /// Chords told as a whole, and lines seen in an earlier system.
+    chords: Set<ms_score.ItemId> = Set.new()
+    lines: Set<ms_score.ItemId> = Set.new()
+    /// Lines between notes, which come after those of the systems.
+    between: Vec<ms_score.ItemId> = []
+    /// How the bar at hand shows the staves, and the next one of its system.
+    views: Vec<ms_layout.StaffView> = []
+    next: Vec<ms_layout.StaffView> = []
+    /// Chords of the bar with a stroke through the stem, and the glyphs of its articulations.
+    slashed: Set<ms_score.ItemId> = Set.new()
+    glyphs: Map<ms_score.ItemId, ms_score.SymId> = Map.new()
+}
+
+priv fn spot_at(track: u64, measure: i64, beat: f64) -> Spot {
+    .{ staff: (track / ms_score.VOICES).to_i64(), voice: (track % ms_score.VOICES).to_i64(), measure, beat }
+}
+
+/// The measure of a tick by the meters, and the beat with a fraction, in the reference's single precision.
+priv fn meter_at(s: ms_score.Score, tick: ms_score.Fraction) -> (i64, f64) {
+    let (bar, beat, rest) = s.sigs.position(tick.ticks())
+    let unit = ms_score.beat_ticks(s.sigs.sig(tick.ticks()).sig.den)
+    let at = (beat + 1).to_f32() + rest.to_f32() / unit.to_f32()
+    (bar.to_i64(), (at.to_f64() - 1.0).to_f32().to_f64())
+}
+
+/// EngravingItem::barbeat; no staff for what isn't in a measure, as in a frame.
+priv fn spot_of(s: ms_score.Score, id: ms_score.ItemId) -> Spot {
+    let track = s.track(id)
+    let i = id
+    while i.ok() && !(s.kind(i) is .Segment | .Measure) { i = s.parent(i) }
+    if !i.ok() { return Spot {} }
+    if s.kind(i) is .Measure { return spot_at(track, s.measure(i).no.to_i64(), -1.0) }
+    spot_at(track, s.measure(s.segment(i).measure).no.to_i64(), meter_at(s, s.tick(i)).1)
+}
+
+priv fn Scan.put(mut v: Scan, s: ms_score.Score, tick: ms_score.Fraction, move f: Found) {
+    if f.from.staff < 0 { return }
+    let staff = f.from.staff.to_u64()
+    let instrument = s.instrument(staff, tick).id.clone()
+    let part = s.part_of(staff).id
+    for i in 0..v.out.len() {
+        if v.out[i].part == part && v.out[i].instrument == instrument { return v.out[i].found.push(f) }
+    }
+    v.out.push(Section { part, instrument: move instrument, found: [move f] })
+}
+
+/// Something in one place.
+priv fn Scan.at(mut v: Scan, s: ms_score.Score, tick: ms_score.Fraction, spot: Spot, move f: Found) {
+    f.from = spot
+    f.to = spot
+    if f.kind is .BarLine {
+        f.from.beat = -1.0
+        f.to.beat = -1.0
+    }
+    v.put(s, tick, move f)
+}
+
+priv fn note_name(s: ms_score.Score, n: ms_score.ItemId) -> str {
+    let x = s.note(n)
+    let tpc = if s.concert_pitch { x.tpc1 } else { x.tpc2 }
+    // The octave as written, but as it sounds under an ottava or with a capo that shows only in playback (Note::octave).
+    let (staff, tick) = (s.staff_of(n), s.tick(n))
+    let pitch = x.pitch + s.ottava_shift(staff, tick)
+    if !s.concert_pitch { pitch -= s.transposition(staff, tick).chromatic }
+    if s.capo(staff, tick) is .Some(c) { if c.mode is .PlaybackOnly && c.holds(x.string) { pitch += c.fret } }
+    ms_score.tpc_user_name(tpc, pitch).replace("♯", "#").replace("♭", "b").replace("𝄪", "##").replace("𝄫", "bb")
+}
+
+priv fn is_tied(s: ms_score.Score, n: ms_score.ItemId) -> bool {
+    let t = s.note(n).tie_for
+    t.ok() && s.spanner(t).end.ok()
+}
+
+priv fn notes_told(s: ms_score.Score, chord: ms_score.ItemId) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for n in ms_edit.notes_of(s, chord) { out.push((note_name(s, n), is_tied(s, n))) }
+    out
+}
+
+/// Tells of an element of the score as it is, without what hangs on it.
+priv fn Scan.tell(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId) {
+    let kind = s.kind(id)
+    if !s.show_invisible && !s.get_bool(id, .Visible) { return }
+    let f = Found { kind }
+    let parent = s.parent(id)
+    match kind {
+        .Accidental | .Stem | .Hook | .Beam | .Notedot | .Tie | .LayoutBreak => return
+        .Note => {
+            f.duration = s.chord_rest(parent).ty.user_name()
+            f.dots = s.chord_rest(parent).dots.to_i32()
+            if s.chord_rest(parent).notes > 1 {
+                if !v.chords.insert(parent) { return }
+                f.kind = .Chord
+                f.notes = notes_told(s, parent)
+            } else {
+                f.name = note_name(s, id)
+                f.tied = is_tied(s, id)
+            }
+        }
+        .Arpeggio | .TremoloSinglechord | .Ornament if parent.ok() && s.kind(parent) is .Chord => {
+            let _ = v.chords.insert(parent)
+            f.name = s.subtype_name(id)
+            f.notes = notes_told(s, parent)
+            f.duration = s.chord_rest(parent).ty.user_name()
+            f.dots = s.chord_rest(parent).dots.to_i32()
+        }
+        .Rest => {
+            f.duration = s.chord_rest(id).ty.user_name()
+            f.dots = s.chord_rest(id).dots.to_i32()
+        }
+        .Harmony => f.name = harmony_name(s, id)
+        .TempoText => {
+            let words = s.plain_text(id)
+            f.bpm = .Some(number_after_equals(s.get_str(id, .Text)))
+            let d = ms_score.Duration.in_tempo(words) ?? ms_score.Duration.new(.VInvalid, 0)
+            f.duration = d.ty.user_name()
+            f.dots = d.dots
+        }
+        .PlaytechAnnotation => f.name = s.subtype_name(id)
+        .Dynamic => f.name = (ms_score.DynamicType.from_int(s.get_int(id, .DynamicType)) ?? .Other).name()
+        .Articulation if v.glyphs.contains(id) => f.name = (v.glyphs.lookup(id) ?? s.sym(id)).user_name()
+        _ => if kind.is_text() { f.text = .Some(s.plain_text(id)) } else { f.name = s.subtype_name(id) }
+    }
+    v.at(s, s.tick(id), spot_of(s, id), move f)
+}
+
+/// The number in " = 180" (TempoText::tempoBpm).
+priv fn number_after_equals(text: str) -> str {
+    let bytes: [u8] = text
+    for eq in 0..bytes.len() {
+        if bytes[eq] != '=' { continue }
+        let from = eq + 1
+        while from < bytes.len() && (bytes[from] == ' ' || bytes[from] == '\t') { from += 1 }
+        let to = digits_from(bytes, from)
+        if to == from { continue }
+        if to + 1 < bytes.len() && bytes[to] == '.' { to = digits_from(bytes, to + 1) }
+        return ms_mscx.real_text(std.num.parse_f64(text[from..to]) catch { std.Malformed { .. } => 0.0 })
+    }
+    "0"
+}
+
+priv fn digits_from(bytes: [u8], from: u64) -> u64 {
+    let i = from
+    while i < bytes.len() && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
+    i
+}
+
+/// Harmony::harmonyName.
+priv fn harmony_name(s: ms_score.Score, id: ms_score.ItemId) -> str {
+    let h = s.harmonies[s.at(id)].clone()
+    let out = if h.left_paren { "(" } else { "" }
+    let how = ms_score.NoteSpellingType.from_int(s.style.int(.ChordSymbolSpelling)) ?? .Standard
+    for i in 0..h.chords.len() {
+        let c = h.chords[i].clone()
+        if i > 0 { out.push("|") }
+        if h.ty is .Nashville && c.root != ms_score.TPC_INVALID {
+            let (accidental, degree) = ms_score.tpc_function(c.root, s.key(s.staff_of(id), s.tick(id)))
+            out.push(accidental)
+            out.push(degree)
+        }
+        if h.ty is .Standard && c.root != ms_score.TPC_INVALID { out.push(ms_score.tpc_name(c.root, how, ms_score.NoteCase.from_int(std.num.max(c.root_case, 0)))) }
+        out.push(if h.ty is .Roman { c.name.clone() } else { c.name.replace("=", "") })
+        if c.bass != ms_score.TPC_INVALID {
+            out.push("/")
+            out.push(ms_score.tpc_name(c.bass, how, ms_score.NoteCase.from_int(std.num.max(c.bass_case, 0))))
+        }
+    }
+    if h.right_paren { out.push(")") }
+    out
+}
+
+/// How many parentheses an element has.
+priv fn paren_count(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
+    if s.kind(id) is .Harmony {
+        let h = s.harmonies[s.at(id)]
+        return (if h.left_paren { 1u64 } else { 0u64 }) + if h.right_paren { 1u64 } else { 0u64 }
+    }
+    if s.item(id).props == 0 { return 0 }
+    match ms_score.ParenthesesMode.from_int(s.get_int(id, .HasParentheses)) ?? .None { .None => 0, .Both => 2, _ => 1 }
+}
+
+priv fn Scan.parens(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId, count: u64) {
+    for _ in 0..count { v.at(s, s.tick(id), spot_of(s, id), Found { kind: .Parenthesis }) }
+}
+
+/// Parentheses come before what they enclose, but after a rest.
+priv fn Scan.item(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId) {
+    let count = paren_count(s, id)
+    let after = s.kind(id) is .Rest
+    if !after { v.parens(s, id, count) }
+    v.tell(s, id)
+    if after { v.parens(s, id, count) }
+    let h = if s.kind(id) is .FretDiagram { s.child(id, .Harmony) } else { ms_score.NO_ITEM }
+    if h.ok() { v.item(s, h) }
+}
+
+priv fn Scan.note(mut v: Scan, s: ms_score.Score, n: ms_score.ItemId) {
+    v.tell(s, n)
+    let c = s.first_child(n)
+    while c.ok() {
+        if !s.kind(c).is_spanner() || s.kind(c) is .LaissezVib | .PartialTie { v.item(s, c) } else if !(s.kind(c) is .Tie) { v.between.push(c) }
+        c = s.next(c)
+    }
+}
+
+/// Chord::scanElements.
+priv fn Scan.chord(mut v: Scan, s: ms_score.Score, c: ms_score.ItemId) {
+    let rest: Vec<ms_score.ItemId> = []
+    let late: Vec<ms_score.ItemId> = []
+    let x = s.after_notes(c)
+    while x.ok() {
+        match s.kind(x) {
+            .Articulation | .Ornament | .Tapping => v.item(s, x)
+            .Arpeggio | .ChordBracket | .TremoloTwochord | .TremoloSinglechord => rest.push(x)
+            .Lyrics | .Chord => {}
+            _ => late.push(x)
+        }
+        x = s.next(x)
+    }
+    if v.slashed.contains(c) { v.at(s, s.tick(c), spot_of(s, c), Found { kind: .StemSlash }) }
+    for kind in [ms_score.ElementType.Arpeggio, .ChordBracket, .TremoloTwochord, .TremoloSinglechord] {
+        for y in rest { if s.kind(y) == kind { v.item(s, y) } }
+    }
+    for n in ms_edit.notes_of(s, c) { v.note(s, n) }
+    for g in ms_edit.graces_of(s, c) { v.chord(s, g) }
+    for y in late { v.item(s, y) }
+    // Notes of a chord share a pair.
+    let count: u64 = 0
+    for n in ms_edit.notes_of(s, c) { count = std.num.max(count, paren_count(s, n)) }
+    v.parens(s, c, count)
+    v.chord_rest(s, c)
+}
+
+/// ChordRest::scanElements: lyrics, and the tuplets that start here.
+priv fn Scan.chord_rest(mut v: Scan, s: ms_score.Score, cr: ms_score.ItemId) {
+    let x = s.first_child(cr)
+    while x.ok() {
+        if s.kind(x) is .Lyrics { v.item(s, x) }
+        x = s.next(x)
+    }
+    let e = cr
+    let at = spot_at(s.track(cr), spot_of(s, cr).measure, -1.0)
+    let t = s.chord_rest(cr).tuplet
+    while t.ok() && s.tuplet(t).first_el == e {
+        let number = tuplet_number(s, t)
+        if number is .Some(words) { v.at(s, s.tick(cr), at, Found { kind: .Text, text: .Some(words) }) }
+        v.at(s, s.tick(cr), at, Found { kind: .Tuplet })
+        e = t
+        t = s.tuplet(t).tuplet
+    }
+}
+
+priv fn tuplet_number(s: ms_score.Score, t: ms_score.ItemId) -> Option<str> {
+    let r = s.tuplet(t).ratio
+    match ms_score.TupletNumberType.from_int(s.get_int(t, .NumberType)) ?? .ShowNumber {
+        .ShowNumber => .Some("${r.num}")
+        .ShowRelation => .Some("${r.num}:${r.den}")
+        _ => .None
+    }
+}
+
+/// The notes, rests and texts of a segment.
+priv fn Scan.segment(mut v: Scan, s: ms_score.Score, seg: ms_score.ItemId, signs: bool) {
+    for t in 0..s.ntracks() {
+        let x = s.el(seg, t)
+        if !x.ok() || !v.shows(t / ms_score.VOICES) { continue }
+        match s.kind(x) {
+            .Chord => v.chord(s, x)
+            .Rest => {
+                if s.get_bool(x, .Gap) { continue }
+                v.chord_rest(s, x)
+                let c = s.first_child(x)
+                while c.ok() {
+                    if !(s.kind(c) is .Lyrics) { v.item(s, c) }
+                    c = s.next(c)
+                }
+                v.item(s, x)
+            }
+            .MeasureRepeat | .Ambitus | .Breath => v.item(s, x)
+            .Clef | .Keysig | .Timesig | .BarLine => if signs && !(s.kind(x) is .BarLine && s.tick(x).is_zero()) || s.segment(seg).ty == ms_score.SEG_BAR_LINE { v.item(s, x) }
+            _ => {}
+        }
+    }
+    let a = s.first_child(seg)
+    while a.ok() {
+        if s.is_system_object(a) || v.shows(s.staff_of(a)) { v.item(s, a) }
+        a = s.next(a)
+    }
+}
+
+/// Whether the bar at hand shows a staff (Measure::visible).
+priv fn Scan.shows(v: Scan, staff: u64) -> bool { staff < v.views.len() && v.views[staff] is .All }
+
+/// Clefs, keys, meters and bar lines as laid out: those of `seg`.
+priv fn Scan.signs(mut v: Scan, s: ms_score.Score, bar: ms_layout.Bar, seg: u32, first: bool) {
+    let g = bar.segs[seg]
+    let tick = bar.tick.add(g.rtick)
+    let no = s.measure(bar.item).no.to_i64()
+    let beat = meter_at(s, tick).1
+    let drawn: Vec<bool> = Vec.filled(bar.staves, false)
+    // Parentheses come before what they enclose.
+    for e in bar.els {
+        if e.kind is .Parenthesis && e.seg == seg && v.shows(e.staff.to_u64()) && e.of != ms_layout.NONE && bar.els[e.of].kind is .Clef | .Keysig | .Timesig {
+            v.at(s, tick, spot_at(e.track.to_u64(), no, beat), Found { kind: .Parenthesis })
+        }
+    }
+    for e in bar.els {
+        let staff = e.staff.to_u64()
+        if e.seg != seg || staff >= v.views.len() || !v.views[staff].draws(s, bar, e, staff < v.next.len() && v.next[staff] is .All) { continue }
+        let f = Found { kind: e.kind }
+        match e.kind {
+            .Clef => f.name = (ms_score.ClefType.from_int(e.sub) ?? .G).user_name()
+            .BarLine => {
+                if tick.is_zero() { continue }
+                f.name = (ms_score.BarLineType.from_int(e.sub) ?? .Normal).user_name()
+            }
+            .Keysig => {
+                f.name = if e.item.ok() { s.subtype_name(e.item) } else { ms_score.KeySig { key: e.sub, concert: e.sub }.user_name(false) }
+            }
+            .Timesig => f.name = s.subtype_name(ms_score.ItemId { raw: e.sub.to_u32() })
+            _ => continue
+        }
+        drawn[staff] = true
+        v.at(s, tick, spot_at(e.track.to_u64(), no, beat), move f)
+    }
+    // Signatures without a sign of their own are there all the same.
+    let line = g.is(ms_score.SEG_END_BAR_LINE)
+    if !g.is(ms_score.SEG_KEY_SIG) && !g.is(ms_score.SEG_TIME_SIG) && !line { return }
+    for staff in 0..bar.staves {
+        if drawn[staff] || !v.shows(staff) { continue }
+        let kind: ms_score.ElementType = if line { .BarLine } else if g.is(ms_score.SEG_KEY_SIG) { .Keysig } else { .Timesig }
+        let of = if g.item.ok() { s.el(g.item, staff * ms_score.VOICES) } else { ms_score.NO_ITEM }
+        let name = if of.ok() { s.subtype_name(of) } else if line {
+            (if s.measure(bar.last).repeat_end { ms_score.BarLineType.EndRepeat } else if s.next_measure(bar.last).ok() { ms_score.BarLineType.Normal } else { ms_score.BarLineType.End }).user_name()
+        } else {
+            if !(kind is .Keysig) || !g.header || !first && !s.style.bool(.GenKeysig) { continue }
+            if s.staff_type(staff, tick).is_tab() || s.instrument(staff, tick).use_drumset { continue }
+            if ms_score.at_index(s.staves[staff].keys, tick) is .Some(k) { s.subtype_name(s.staves[staff].keys[k].value) } else {
+                ms_score.KeySig { key: 0, concert: 0 }.user_name(false)
+            }
+        }
+        v.at(s, tick, spot_at(staff * ms_score.VOICES, no, beat), Found { kind, name })
+    }
+}
+
+/// What a measure holds besides its segments.
+priv fn Scan.measure_items(mut v: Scan, s: ms_score.Score, m: ms_score.ItemId) {
+    let c = s.first_child(m)
+    while c.ok() {
+        if !(s.kind(c) is .Tuplet | .MeasureNumber | .MmrestRange | .Spacer) { v.item(s, c) }
+        c = s.next(c)
+    }
+    for staff in 0..s.staves.len() {
+        if !v.shows(staff) { continue }
+        let row = s.measure_staves[s.measure(m).row.to_u64() + staff]
+        for x in [row.spacer_up, row.spacer_down] {
+            if !x.ok() { continue }
+            let name = if x == row.spacer_up { "Staff spacer up" } else { s.subtype_name(x) }
+            v.at(s, s.measure(m).tick, spot_at(staff * ms_score.VOICES, s.measure(m).no.to_i64(), -1.0), Found { kind: .Spacer, name })
+        }
+    }
+}
+
+/// `signs` for the measures under a multimeasure rest, which aren't laid out but have their signs, too.
+priv fn Scan.measure_music(mut v: Scan, s: ms_score.Score, m: ms_score.ItemId, signs: bool) {
+    let seg = s.first_segment(m, ms_score.SEGS_ALL)
+    while seg.ok() {
+        v.segment(s, seg, signs)
+        seg = s.next_segment(seg, ms_score.SEGS_ALL)
+    }
+}
+
+/// The numbers of a measure, as laid out.
+priv fn Scan.numbers(mut v: Scan, s: ms_score.Score, l: ms_layout.Layout, sys: ms_layout.System, n: u64) {
+    for m in sys.marks.list {
+        if m.bar.to_u64() != n || !(m.kind is .MeasureNumber | .MmrestRange) { continue }
+        let at = s.measure(l.bars[n].item)
+        let count = l.bars[n].mmrest
+        let text = if m.kind is .MeasureNumber { "${at.no + 1}" } else if count > 1 { "[${at.no + 1}–${at.no + count}]" } else { "[${at.no + 1}]" }
+        v.at(s, at.tick, spot_at(m.track.to_u64(), at.no.to_i64(), -1.0), Found { kind: m.kind, text: .Some(text) })
+    }
+}
+
+/// What only the layout knows of the chords of a bar.
+priv fn Scan.note_glyphs(mut v: Scan, s: ms_score.Score, sys: ms_layout.System, bar: ms_layout.Bar, n: u64) {
+    v.slashed.clear()
+    v.glyphs.clear()
+    for m in sys.marks.list {
+        if m.bar.to_u64() == n && m.kind is .Articulation && m.ink is .Sym(k) { v.glyphs.insert(m.item, sys.marks.syms[k].sym) }
+    }
+    let inner: Set<u32> = Set.new()
+    for b in bar.beams { for k in 1..b.count.to_u64() { let _ = inner.insert(bar.links[b.first.to_u64() + k].cr) } }
+    for e in bar.els {
+        if !(e.kind is .Stem) || e.cr == ms_layout.NONE || inner.contains(e.cr) { continue }
+        let c = bar.crs[e.cr].item
+        if s.get_bool(c, .ShowStemSlash) { let _ = v.slashed.insert(c) }
+    }
+}
+
+priv fn Scan.bar(mut v: Scan, s: ms_score.Score, l: ms_layout.Layout, sys: ms_layout.System, n: u64) {
+    let bar = l.bars[n]
+    // Frames belong to no part.
+    if bar.frame { return }
+    v.views = [ms_layout.staff_view(s, l, sys, n, staff) for staff in 0..sys.staves.len()]
+    v.next = if n + 1 < sys.last { [ms_layout.staff_view(s, l, sys, n + 1, staff) for staff in 0..sys.staves.len()] } else { [] }
+    v.note_glyphs(s, sys, bar, n)
+    let first = n == sys.first && (n == 0 || sys.section.ok())
+    v.measure_items(s, bar.item)
+    if bar.mmrest > 0 { v.measure_music(s, bar.item, true) }
+    v.numbers(s, l, sys, n)
+    // Signs before and between the notes, then those at the end.
+    for g in bar.order { if bar.segs[g].rtick < bar.ticks { v.signs(s, bar, g, first) } }
+    if bar.mmrest > 0 {
+        for staff in 0..bar.staves {
+            if v.shows(staff) { v.at(s, bar.tick, spot_at(staff * ms_score.VOICES, s.measure(bar.item).no.to_i64(), 0.0), Found { kind: .Mmrest }) }
+        }
+    } else { v.measure_music(s, bar.item, false) }
+    for g in bar.order { if bar.segs[g].rtick >= bar.ticks { v.signs(s, bar, g, first) } }
+    if bar.mmrest == 0 { return }
+    let m = bar.item
+    while m != bar.last {
+        m = s.next_measure(m)
+        v.measure_items(s, m)
+        v.measure_music(s, m, true)
+    }
+}
+
+/// Brackets, names and lines of a system.
+priv fn Scan.system(mut v: Scan, s: ms_score.Score, l: ms_layout.Layout, sys: ms_layout.System) {
+    let tick = l.bars[sys.first].tick
+    for b in sys.brackets { v.at(s, tick, spot_at(b.staff * ms_score.VOICES, -1, -1.0), Found { kind: .Bracket, name: b.ty.user_name() }) }
+    for n in sys.names {
+        if n.staff == ms_layout.NONE { continue }
+        v.at(s, tick, spot_at(n.staff.to_u64() * ms_score.VOICES, -1, -1.0), Found { kind: .InstrumentName, text: .Some(words_of(n.text)) })
+    }
+    for m in sys.marks.list {
+        if !m.item.ok() || !s.kind(m.item).is_spanner() || s.kind(m.item) is .Tie { continue }
+        v.line(s, m.item)
+    }
+}
+
+/// Lines the marks of a system leave out: those between notes, and the lines of lyrics.
+priv fn Scan.other_lines(mut v: Scan, s: ms_score.Score, l: ms_layout.Layout) {
+    for id in s.spanners {
+        if s.kind(id) is .Tie | .LaissezVib | .PartialTie { continue }
+        let staff = s.staff_of(id)
+        if s.staves[staff].visible && s.part_of(staff).show { v.line(s, id) }
+    }
+    for id in std.mem.take(mut v.between) {
+        let x = s.spanner(id).to_owned()
+        if !x.start.ok() || !s.show_invisible && !s.get_bool(id, .Visible) { continue }
+        // A slight bend ends where it starts.
+        let last = if x.end.ok() { x.end } else { x.start }
+        // A text line between notes; the reference leaves its end without a staff.
+        let kind = if s.kind(id) is .Textline { ms_score.ElementType.Noteline } else { s.kind(id) }
+        let end = if kind is .Noteline { s.ntracks() } else { s.track(last) }
+        v.put(s, s.tick(x.start), Found {
+            kind, name: s.subtype_name(id), from: end_spot(s, s.tick(x.start), s.track(x.start)), to: end_spot(s, s.tick(last), end)
+        })
+    }
+    for y in l.lyrics {
+        let b = l.bars[y.bar.to_u64()]
+        let track = b.els[b.syllables[y.at.to_u64()].el].track.to_u64()
+        v.put(s, y.from, Found { kind: .Lyricsline, from: end_spot(s, y.from, track), to: end_spot(s, y.to, track) })
+    }
+}
+
+priv fn words_of(t: ms_layout.TextBox) -> str {
+    let lines: Vec<str> = []
+    for l in t.lines {
+        let line = ""
+        for p in l.parts { line.push(p.text) }
+        lines.push(line)
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn Scan.line(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId) {
+    if !v.lines.insert(id) || !s.show_invisible && !s.get_bool(id, .Visible) { return }
+    let x = s.spanner(id).to_owned()
+    v.put(s, x.tick, Found {
+        kind: s.kind(id), name: s.subtype_name(id), from: end_spot(s, x.tick, s.track(id)), to: end_spot(s, x.tick2(), x.track2.to_u64())
+    })
+}
+
+/// Lines count measures by the meters. A line that stays on its track has no other.
+priv fn end_spot(s: ms_score.Score, tick: ms_score.Fraction, track: u64) -> Spot {
+    let (measure, beat) = meter_at(s, tick)
+    let p = spot_at(track, measure, beat)
+    if track >= s.ntracks() {
+        p.staff = -1
+        p.voice = -1
+    }
+    p
+}
+
+priv fn last(n: i64) -> i64 { if n < 0 { std.i64.MAX } else { n } }
+
+priv fn late_beat(x: f64) -> f64 { if x < 0.0 { 1e30 } else { x } }
+
+/// Staff, measure, beat and voice; what has none of one comes last.
+priv fn before(a: Spot, b: Spot) -> std.Ordering {
+    if a.staff != b.staff { return last(a.staff).cmp(last(b.staff)) }
+    if a.measure != b.measure { return last(a.measure).cmp(last(b.measure)) }
+    if late_beat(a.beat) != late_beat(b.beat) { return if late_beat(a.beat) < late_beat(b.beat) { .Less } else { .Greater } }
+    last(a.voice).cmp(last(b.voice))
+}
+
+/// Elements of a score as JSON.
+pub fn elements_json(path: str, params: OpenParams) -> Vec<u8> needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
+    let p = open_project(path, params)?
+    encode_elements(p.score)
+}
+
+fn encode_elements(s: ms_score.Score) -> Vec<u8> {
+    let l = ms_layout.lay_out(s)
+    let v = Scan {}
+    for sys in l.systems { for n in sys.first..sys.last { v.bar(s, l, sys, n) } }
+    for sys in l.systems { if !sys.frame { v.system(s, l, sys) } }
+    v.other_lines(s, l)
+    v.out.sort_by { a, b => if a.part != b.part { a.part.cmp(b.part) } else { a.instrument.cmp(b.instrument) } }
+    let w = bscore.qt_json.Writer.compact()
+    w.open('[')
+    for i in 0..v.out.len() {
+        v.out[i].found.sort_by { a, b => before(a.from, b.from) }
+        w.open('{')
+        w.key("elements")
+        w.open('[')
+        for f in v.out[i].found { f.write(mut w) }
+        w.close(']')
+        w.field("instrumentId", v.out[i].instrument)
+        w.field("partId", "${v.out[i].part}")
+        w.close('}')
+    }
+    w.close(']')
+    std.bytes.Bytes.into_vec(move w.out)
+}
+
+/// The keys of a place, in two halves: `staffIdx` and `voiceIdx` come after others.
+priv fn Spot.write(p: Spot, mut w: bscore.qt_json.Writer) {
+    if p.beat >= 0.0 { w.field_real("beat", p.beat) }
+    if p.measure >= 0 { w.field_int("measureIdx", p.measure) }
+    if p.staff >= 0 { w.field_int("staffIdx", p.staff) }
+    if p.voice >= 0 { w.field_int("voiceIdx", p.voice) }
+}
+
+priv fn Found.write(f: Found, mut w: bscore.qt_json.Writer) {
+    let one = f.from == f.to
+    let p = if one { f.from } else { Spot {} }
+    w.open('{')
+    if p.beat >= 0.0 { w.field_real("beat", p.beat) }
+    if f.bpm is .Some(x) { w.field("bpm", x) }
+    if !f.duration.is_empty() {
+        w.key("duration")
+        w.open('{')
+        if f.dots > 0 { w.field_int("dots", f.dots.to_i64()) }
+        w.field("name", f.duration)
+        w.close('}')
+    }
+    if !one {
+        w.key("end")
+        w.open('{')
+        f.to.write(mut w)
+        w.close('}')
+    }
+    if p.measure >= 0 { w.field_int("measureIdx", p.measure) }
+    if !f.name.is_empty() { w.field("name", f.name) }
+    if !f.notes.is_empty() {
+        w.key("notes")
+        w.open('[')
+        for n in f.notes {
+            w.open('{')
+            w.field("name", n.0)
+            if n.1 { w.field_bool_text("tied", true) }
+            w.close('}')
+        }
+        w.close(']')
+    }
+    if p.staff >= 0 { w.field_int("staffIdx", p.staff) }
+    if !one {
+        w.key("start")
+        w.open('{')
+        f.from.write(mut w)
+        w.close('}')
+    }
+    if f.text is .Some(x) { w.field("text", x) }
+    if f.tied { w.field_bool_text("tied", true) }
+    w.field("type", f.kind.name())
+    if p.voice >= 0 { w.field_int("voiceIdx", p.voice) }
+    w.close('}')
+}
