@@ -1,0 +1,209 @@
+namespace ms_musicxml
+
+/// Read plain UTF-8/UTF-16 MusicXML or a compressed MXL document. Allocate
+/// all staves before creating any segment, so its track row never moves.
+pub fn decode(data: [u8]) -> ms_score.Score fails { Error } {
+    if data.len() >= 4 && std.bytes.eq(data[0..4], "PK\x03\x04") { return import_xml(unpack(data)?)? }
+    import_xml(data)?
+}
+
+priv fn import_xml(data: [u8]) -> ms_score.Score fails { Error } {
+    let doc = parse_document(data)?
+    let sources = parts(doc)?
+    let (plans, bars) = plan_score(doc, sources)?
+    let s = ms_score.Score.new()
+    let meta = Map.new<str, str>()
+    read_metadata(doc, mut meta)
+    for k in meta.keys_view() { s.meta.push((k.clone(), meta.get(k) ?? "")) }
+    for i in 0..plans.len() {
+        let part = read_part(doc, sources[i].info, plans[i], i)
+        if (s.staves.len() + plans[i].staves) * ms_score.VOICES >= ms_score.NO_TRACK.to_u64() { fail .TooLarge }
+        let _ = s.add_part(move part, plans[i].staves)
+    }
+    let tick = ms_score.FRACTION_ZERO
+    let no: i32 = 0
+    let last = ms_score.FRACTION_ZERO
+    for bar in bars {
+        let id = s.append_measure(.Measure)
+        let row = s.at(id)
+        s.bars[row].tick = tick
+        s.bars[row].ticks = bar.length
+        s.bars[row].timesig = bar.meter
+        s.bars[row].no = no
+        s.bars[row].irregular = bar.implicit || bar.meter != bar.length
+        if !s.bars[row].irregular { no += 1 }
+        if !bar.meter.identical(last) || bar.length != bar.meter || last.is_zero() {
+            s.sigs.push(tick.ticks(), bar.length, bar.meter)
+        }
+        last = if bar.length == bar.meter { bar.meter } else { ms_score.FRACTION_ZERO }
+        tick = advance(tick, bar.length)?
+    }
+    for i in 0..plans.len() { import_part(mut s, doc, sources[i], plans[i], i)? }
+    s.index_staves()
+    s
+}
+
+priv fn import_attributes(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, plan: PartPlan, base: u64, trans: ms_score.Interval) {
+    let it = d.children(tag.node)
+    while it.next(d) is .Some(i) {
+        let clef = d.named(i, "clef")
+        let key = d.named(i, "key")
+        if !clef && !key && !d.named(i, "time") { continue }
+        let number = std.num.parse_i64(d.attr(i, "number")) ?? 0
+        let staff = staff_index(plan, number) ?? 0
+        if staff >= plan.staves { staff = 0 }
+        let count = if number == 0 && !clef { plan.staves } else { 1 }
+        let ty = if key { ms_score.SEG_KEY_SIG } else if !clef { ms_score.SEG_TIME_SIG }
+            else if tag.at.is_zero() && s.measure(m).tick.is_zero() { ms_score.SEG_HEADER_CLEF } else { ms_score.SEG_CLEF }
+        let seg = s.get_segment(m, ty, tag.at)
+        for j in 0..count {
+            let track = (base + staff + j) * ms_score.VOICES
+            if s.el(seg, track).ok() { continue }
+            let id = s.create(if clef { .Clef } else if key { .Keysig } else { .Timesig }, track)
+            let row = s.at(id)
+            if clef {
+                let kind = read_clef(d, i)
+                s.clefs[row] = ms_score.Clef { concert: kind, transposing: kind }
+            } else if key { s.key_sigs[row] = read_key(d, i, trans) }
+            else { s.time_sigs[row] = read_time(d, i) }
+            if d.attr(i, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
+            s.add(seg, id)
+        }
+    }
+}
+
+priv fn import_barline(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, base: u64) {
+    let (line, visible, times) = read_barline(d, tag.node)
+    let bar = s.at(m)
+    if line.ty is .StartRepeat {
+        s.bars[bar].repeat_start = true
+        return
+    }
+    if line.ty is .EndRepeat {
+        s.bars[bar].repeat_end = true
+        s.bars[bar].repeat_count = times
+        return
+    }
+    let loc = d.attr(tag.node, "location")
+    let at = if loc == "left" { ms_score.FRACTION_ZERO } else if loc == "middle" { tag.at } else { s.bars[bar].ticks }
+    if visible && line.ty is .Normal && line.span_from == 0 && loc != "middle" { return }
+    let seg_type = if loc == "middle" { ms_score.SEG_BAR_LINE } else if loc == "left" { ms_score.SEG_BEGIN_BAR_LINE } else { ms_score.SEG_END_BAR_LINE }
+    let seg = s.get_segment(m, seg_type, at)
+    let id = s.create(.BarLine, base * ms_score.VOICES)
+    let row = s.at(id)
+    s.bar_lines[row] = move line
+    if !visible { s.put(id, .Visible, .Bool(false)) }
+    s.add(seg, id)
+}
+
+@derive(Copy)
+priv struct TupletRun {
+    group: ms_score.ItemId = ms_score.NO_ITEM
+    count: i32 = 0
+}
+
+priv fn import_tuplet(mut s: ms_score.Score, mut run: TupletRun, id: ms_score.ItemId, tag: TimedTag, d: Document) fails { Error } {
+    let ratio = tag.rhythm.ratio.inverse()
+    if ratio.num == ratio.den {
+        run.group = ms_score.NO_ITEM
+        return
+    }
+    let mark = d.attr(d.child(d.child(tag.node, "notations"), "tuplet"), "type")
+    if !run.group.ok() || mark == "start" || !ratio.identical(s.tuplet(run.group).ratio) {
+        let track = s.track(id)
+        run.group = s.create(.Tuplet, track)
+        run.count = 0
+        let row = s.at(run.group)
+        let tick = s.tick(id)
+        s.tuplets[row] = ms_score.Tuplet { ratio, tick, base: tag.rhythm.written.ty }
+        let measure = s.measure_of(id)
+        s.add(measure, run.group)
+    }
+    s.add_to_tuplet(run.group, id)
+    let row = s.at(run.group)
+    s.tuplets[row].ticks = advance(s.tuplets[row].ticks, tag.rhythm.length)?
+    run.count += 1
+    if mark == "stop" || run.count >= ratio.num { run.group = ms_score.NO_ITEM }
+}
+
+priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan: PartPlan, part: u64) fails { Error } {
+    let base = s.parts[part].staff
+    let trans = s.parts[part].instruments[0].value.transpose
+    let ties = TieState {}
+    let graces: Vec<ms_score.ItemId> = []
+    let runs = Vec.with_capacity<TupletRun>(plan.staves * ms_score.VOICES)
+    for _ in 0..plan.staves * ms_score.VOICES { runs.push(TupletRun {}) }
+    for i in 0..source.bars.len() {
+        let ordinal = source.bars[i].ordinal
+        let m = s.measures[ordinal]
+        let length = s.measure(m).ticks
+        let chord = ms_score.NO_ITEM
+        for run in mut runs { run = TupletRun {} }
+        for j in plan.offsets[i]..plan.offsets[i + 1] {
+            let tag = plan.tags[j]
+            if d.named(tag.node, "attributes") { import_attributes(mut s, d, m, tag, plan, base, trans) }
+            else if d.named(tag.node, "barline") { import_barline(mut s, d, m, tag, base) }
+            if !d.named(tag.node, "note") { continue }
+            let staff = tag.staff.to_u64()
+            let .Some(a) = assignment(plan.voices, tag.voice, staff) else {
+                chord = ms_score.NO_ITEM
+                continue
+            }
+            let local = a.staff * ms_score.VOICES + a.voice
+            let track = base * ms_score.VOICES + local
+            if !tag.chord {
+                let rest = d.child(tag.node, "rest") != 0
+                let seg = if tag.grace { ms_score.NO_ITEM } else { s.get_segment(m, ms_score.SEG_CHORD_REST, tag.at) }
+                if (seg.ok() && s.el(seg, track).ok()) || (tag.grace && rest) {
+                    chord = ms_score.NO_ITEM
+                    continue
+                }
+                chord = s.create(if rest { .Rest } else { .Chord }, track)
+                let row = s.at(chord)
+                s.chord_rests[row] = read_chord_rest(d, tag, length, staff.to_i32() - a.staff.to_i32())
+                if d.attr(tag.node, "print-object") == "no" { s.put(chord, .Visible, .Bool(false)) }
+                if tag.grace { graces.push(chord) }
+                else {
+                    s.add(seg, chord)
+                    import_tuplet(mut s, mut runs[local], chord, tag, d)?
+                    if !rest && !graces.is_empty() {
+                        for grace in graces { s.add_grace(chord, grace) }
+                        graces.clear()
+                    }
+                }
+            }
+            if !chord.ok() || !(s.kind(chord) is .Chord) { continue }
+            let id = s.create(.Note, track)
+            let row = s.at(id)
+            s.notes[row] = read_note(d, tag.node, trans)
+            s.add_note(chord, id)
+            if !tag.grace {
+                let tick = advance(s.measure(m).tick, tag.at)?
+                record_tie(mut ties, d, tag.node, TiePoint { id, track: track.to_u16(), pitch: s.notes[row].pitch,
+                    measure: ordinal, tick, length: tag.rhythm.length, bar_length: length })
+            }
+        }
+    }
+    finish_ties(mut ties)
+    for span in move ties.matched {
+        let start = span.start
+        let stop = span.end
+        let track = s.track(start)
+        let tie = s.create(.Tie, track)
+        let row = s.at(tie)
+        s.spans[row] = move span
+        s.add(start, tie)
+        let at = s.at(stop)
+        s.notes[at].tie_back = tie
+    }
+}
+
+test "MusicXML imports a timewise piano, two voices and a tied chord" {
+    let src = "<score-timewise><part-list><score-part id='p'><part-name>Piano</part-name></score-part></part-list><measure><part id='p'><attributes><staves>2</staves><divisions>1</divisions><clef number='2'><sign>F</sign></clef></attributes><note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><tie type='start'/></note><note><chord/><pitch><step>E</step><octave>4</octave></pitch></note><note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><tie type='stop'/></note><backup><duration>2</duration></backup><note><rest/><duration>2</duration><staff>2</staff></note></part></measure></score-timewise>"
+    let s = decode(pack(src)?)?
+    assert s.parts.len() == 1 && s.staves.len() == 2 && s.measures.len() == 1
+    assert s.notes.len() == 3 && s.notes[0].pitch == 60 && s.notes[1].pitch == 64
+    assert s.chord_rests.len() == 3 && s.chord_rests[0].notes == 2
+    assert s.notes[0].tie_for.ok() && s.notes[0].tie_for == s.notes[2].tie_back
+    assert s.clefs[0].concert is .F
+}
