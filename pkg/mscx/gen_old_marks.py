@@ -37,4 +37,10 @@ out += ['        _ => false,', '    }', '}', '',
 for name, technique in techniques:
     out.append(f'        "{name}" => .{technique},')
 out += ['        _ => .Undefined,', '    }', '}']
+html = (Path(sys.argv[1]) / 'infrastructure/htmlparser.cpp').read_text()
+symbols = re.findall(r'replaceSym\(text, 0x\w+ /\*(0x\w+)\*/,\s*"([^"]+)"\)', html)
+assert len(symbols) == 14
+out += ['', f'priv const OLD_HTML_SYMBOLS: [(str, str); {len(symbols)}] = [']
+out += [f'    ("{chr(int(code, 16))}", "{text}"), // {code}' for code, text in symbols]
+out += [']']
 Path(__file__).with_suffix('.blood').write_text('\n'.join(out) + '\n')
