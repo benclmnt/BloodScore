@@ -25,6 +25,12 @@ pub enum Job {
     AskSave { path: str, purpose: SaveFor }
     Write { doc: u64, path: str, purpose: SaveFor }
     AskClose { title: str }
+    /// Write the changed scores next to their files, to have them after a crash.
+    Autosave
+    /// Take the automatically saved version of a score.
+    Recover { doc: u64 }
+    /// Delete the automatic save of the score at `path`.
+    Forget { path: str }
     /// Work out the parts of a score, to choose from for exporting.
     AskExport { doc: u64 }
     /// Write what the export dialog chose, over files that are there only if told to `replace` them.
@@ -47,6 +53,10 @@ pub struct Doc {
     pub open_parts: Vec<u64> = []
     /// Changed in ways the undo history doesn't know.
     pub touched: bool = false
+    /// Changed since it was last saved automatically.
+    pub unkept: bool = false
+    /// There is an automatic save of it.
+    pub autosaved: bool = false
     pub pages: Engraving = Engraving {}
     /// The box being drawn to select what is in it, in canvas units.
     pub lasso: Option<ms_geom.Rect> = .None
@@ -115,6 +125,11 @@ priv fn Panels.toggle(mut p: Panels, side: Side) {
         .Properties => p.inspector = !p.inspector
     }
     if p.shows(side) { p.side = side }
+    p.settle()
+}
+
+/// Brings a shown tab to the front if the one there is hidden.
+fn Panels.settle(mut p: Panels) {
     for other in [Side.Palettes, Side.Layout, Side.Properties] {
         if !p.shows(p.side) && p.shows(other) { p.side = other }
     }
@@ -128,11 +143,16 @@ pub struct App {
     /// Index of the shown score in `docs`.
     pub active: u64 = 0
     pub panels: Panels = Panels {}
-    pub dark: bool = true
+    pub prefs: Prefs = Prefs {}
+    pub settings: Option<PrefsForm> = .None
     pub win: ui.WindowInfo = ui.WindowInfo {}
     /// The text of the score being typed in.
     pub writing: Option<Writing> = .None
     pub recent: Vec<str> = []
+    /// The settings file may be out of date.
+    pub unstored: bool = false
+    /// Scores asked about whether to take their automatic saves, in the order of the alerts.
+    pub recovering: Vec<u64> = []
     pub bindings: Vec<Binding> = []
     pub jobs: Vec<Job> = []
     /// The score to close once the "save changes?" alert answers.
@@ -187,6 +207,8 @@ pub enum Msg {
     StaffShow { staff: u64 }
     Fader { strip: u64, to: f32 }
     Balance { strip: u64, to: f32 }
+    /// Time for an automatic save.
+    Autosave
     /// Time to look at how far playback is.
     Playing
     Mute { strip: u64 }
@@ -196,6 +218,7 @@ pub enum Msg {
     Popup { key: str }
     Wizard { msg: WizardMsg }
     Export { msg: ExportMsg }
+    Prefs { msg: PrefMsg }
     Property { msg: PropertyMsg }
     Write { msg: WriteMsg }
     /// Opens or closes a palette.
@@ -306,14 +329,14 @@ pub fn App.focus(s: App) -> Focus {
 /// Fits every score's view to the window.
 priv fn App.refit(mut s: App) {
     let r = s.score_rect()
-    for d in mut s.docs { d.view.resize(r.w.to_f64(), r.h.to_f64(), 100) }
+    for d in mut s.docs { d.view.resize(r.w.to_f64(), r.h.to_f64()) }
 }
 
 /// Adds a loaded score in a new tab and shows it.
 pub fn App.add_doc(mut s: App, path: str, title: str, move score: ms_score.Score) -> u64 {
     let id = s.next_id
     s.next_id += 1
-    s.docs.push(Doc { id, path: path.clone(), title: title.clone(), strips: strips_of(score), editor: editor_of(move score) })
+    s.docs.push(Doc { id, path: path.clone(), title: title.clone(), view: Viewport { optics: s.prefs.optics, canvas: Canvas { vertical: s.prefs.optics.vertical } }, strips: strips_of(score), editor: editor_of(move score) })
     s.active = s.docs.len() - 1
     s.page = .Score
     if path.is_empty() { s.docs[s.active].touched = true } else { s.remember(path) }
@@ -335,6 +358,7 @@ priv fn App.save_doc(mut s: App, ix: u64) {
 /// Takes note that a score was written.
 pub fn App.saved(mut s: App, ix: u64, path: str, purpose: SaveFor) {
     if purpose is .SaveAs {
+        s.forget(ix)
         s.docs[ix].path = path.clone()
         s.docs[ix].title = file_title(path)
         s.docs[ix].touched = false
@@ -346,6 +370,21 @@ pub fn App.saved(mut s: App, ix: u64, path: str, purpose: SaveFor) {
             s.go_on_quitting()
         }
     }
+}
+
+/// Puts the automatically saved version in the place of the one in the file.
+fn App.put_recovered(mut s: App, ix: u64, move score: ms_score.Score) {
+    s.docs[ix].strips = strips_of(score)
+    s.docs[ix].editor = editor_of(move score)
+    s.docs[ix].touched = true
+    s.docs[ix].pages.stale = true
+}
+
+/// Drops a score's automatic save, now that it is saved or given up.
+fn App.forget(mut s: App, ix: u64) {
+    s.docs[ix].unkept = false
+    if !std.mem.replace(mut s.docs[ix].autosaved, false) { return }
+    s.jobs.push(.Forget { path: s.docs[ix].path.clone() })
 }
 
 /// The user called a close or save off, or saving failed: nothing is closed.
@@ -378,6 +417,7 @@ priv fn App.remember(mut s: App, path: str) {
     s.recent.retain { p => p != path }
     let _ = try s.recent.insert(0, path.clone())
     s.recent.truncate(20)
+    s.unstored = true
 }
 
 pub fn App.find_doc(s: App, id: u64) -> Option<u64> {
@@ -391,6 +431,7 @@ pub fn App.find_doc(s: App, id: u64) -> Option<u64> {
 pub fn App.drop_doc(mut s: App, ix: u64) {
     if ix >= s.docs.len() { return }
     s.drop_pages(ix, 0)
+    s.forget(ix)
     let _ = try s.docs.remove(ix)
     if s.active > ix || s.active == s.docs.len() && s.active > 0 { s.active -= 1 }
     if s.docs.is_empty() { s.page = .Home }
@@ -478,6 +519,11 @@ priv fn App.view_action(mut s: App, code: str) -> bool {
 }
 
 pub fn App.act(mut s: App, action: u16) {
+    // The menu takes Cmd shortcuts before the window hears them.
+    if s.settings is .Some(f) {
+        if f.hearing && shortcut_of(s.bindings, action) is .Some(chord) { s.on_prefs(.Heard { chord }) }
+        return
+    }
     if !s.enabled(action) { return }
     let code = studio.tables.ACTIONS[action.to_u64()].code.clone()
     // Zooming and formatting go on with typing; anything else ends it.
@@ -486,6 +532,7 @@ pub fn App.act(mut s: App, action: u16) {
     s.finish_writing()
     match code {
         "file-new" => s.wizard_on(.Open)
+        "preference-dialog" => s.settings = .Some(PrefsForm { draft: s.prefs.clone() })
         "file-open" => s.jobs.push(.AskOpen)
         "file-close" => {
             let ix = s.active
@@ -528,6 +575,8 @@ pub fn App.act(mut s: App, action: u16) {
         "online-handbook" => s.jobs.push(.Url { url: "https://musescore.org/redirect/help?tag=handbook" })
         _ => if !s.add_text(code) { let _ = s.edit_action(code) }
     }
+    // A panel may have come or gone.
+    s.unstored = true
     s.refit()
 }
 
@@ -551,6 +600,10 @@ pub fn App.host(mut s: App, move msg: HostMsg) {
             }
         }
         .Alert { tag: 2, button } => if button == 0 { s.jobs.push(.Export { replace: true }) }
+        .Alert { tag: 3, button } => if !s.recovering.is_empty() {
+            let doc = s.recovering.remove(0) catch { _ => return }
+            if s.find_doc(doc) is .Some(ix) { if button == 0 { s.jobs.push(.Recover { doc }) } else { s.forget(ix) } }
+        }
         .Alert { button, .. } => {
             // Save, Cancel, Don't Save
             if s.closing is .Some(id) && s.find_doc(id) is .Some(ix) {
@@ -590,7 +643,7 @@ priv fn App.change_strip(mut s: App, strip: u64, change: |mut Strip| -> ()) {
 pub fn App.on(mut s: App, move msg: Msg) {
     // Doing anything else ends typing.
     if msg is .Do { .. } | .Page { .. } | .Tab { .. } | .CloseTab { .. } | .Press { .. } | .Side { .. } | .Popup { .. } | .Palette { .. } | .DropCell { .. } { s.finish_typing(true) }
-    if s.writing.is_some() && !(msg is .Do { .. } | .HostWake | .Write { .. } | .Press { .. } | .PointTo { .. } | .Release { .. } | .Wheel { .. } | .Resized { .. } | .Playing | .MixerScroll { .. }) { s.finish_writing() }
+    if s.writing.is_some() && !(msg is .Do { .. } | .HostWake | .Write { .. } | .Press { .. } | .PointTo { .. } | .Release { .. } | .Wheel { .. } | .Resized { .. } | .Playing | .Autosave | .MixerScroll { .. }) { s.finish_writing() }
     match move msg {
         .Do { action } => s.act(action)
         .HostWake => {}
@@ -630,9 +683,11 @@ pub fn App.on(mut s: App, move msg: Msg) {
             s.docs[s.active].touched = true
         }
         .Playing => {}
+        .Autosave => for d in s.docs { if d.unkept { return s.jobs.push(.Autosave) } }
         .Popup { key } => s.popup = if s.popup == key { "" } else { key }
         .Wizard { msg } => s.wizard_on(move msg)
         .Export { msg } => s.on_export(move msg)
+        .Prefs { msg } => s.on_prefs(move msg)
         .Property { msg } => if s.active < s.docs.len() { s.on_property(move msg) }
         .Write { msg } => s.on_write(move msg)
         .Palette { ix } => s.palettes[ix].open = !s.palettes[ix].open

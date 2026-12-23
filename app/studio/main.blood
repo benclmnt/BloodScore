@@ -69,6 +69,11 @@ priv fn run(sounds: std.sync.Channel<Sound>) -> u8 needs { ui.WindowHost, ui.Mac
     for path in args.paths { s.jobs.push(.Load { path: path.clone() }) }
     let shooting = !args.shot.is_empty()
     let hidden = shooting || args.latency
+    let kept = ""
+    if !hidden {
+        kept = std.sys.Fs.read_text(settings_path()) catch { _ => "" }
+        if !kept.is_empty() { s.restore(kept) }
+    }
     let latency: Option<Latency> = .None
     let r = if hidden { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
     defer r.close()
@@ -88,13 +93,14 @@ priv fn run(sounds: std.sync.Channel<Sound>) -> u8 needs { ui.WindowHost, ui.Mac
             let title = if s.page is .Score && s.active < s.docs.len() { s.docs[s.active].title.clone() } else { "MuseScore Studio" }
             sh.window_with(.Main, title, ui.app.WindowSpec {
                 kind: .Standard { initial_size: ui.app.Size { w: 1440.0, h: 900.0 }, min: .Some(ui.app.Size { w: 800.0, h: 500.0 }), tabbed: true }
-                theme: if s.dark { .Dark } else { .Light }
+                theme: if s.prefs.dark { .Dark } else { .Light }
                 capacity: 1024
             })
             sh.on_change { info => .Resized { info } }
             sh.on_close(.Do { action: studio.tables.action_ix("quit") })
             sh.on_quit(.Do { action: studio.tables.action_ix("quit") })
             if s.play.playing { sh.every("playing", std.time.millis(33), .Playing) }
+            if s.prefs.autosave { sh.every("autosave", std.time.seconds((s.prefs.interval * 60).to_i64()), .Autosave) }
             if s.host_fd >= 0 { sh.fd(s.host_fd, .HostWake) }
         },
         { _, s, mut v => draw(s, draw_ink(s, sheet), mut v) },
@@ -113,10 +119,15 @@ priv fn run(sounds: std.sync.Channel<Sound>) -> u8 needs { ui.WindowHost, ui.Mac
         if !started && !hidden && r.is_open(.Main) {
             started = true
             s.host_fd = StudioHost.start()
-            StudioHost.menu_build(menu_rows(s.bindings))
+            show_menu(s)
             r.wake_now()
         }
         let ran = run_jobs(mut s, hidden)
+        if !hidden && std.mem.replace(mut s.unstored, false) && s.stored() != kept {
+            kept = s.stored()
+            keep_settings(kept)
+            show_menu(s)
+        }
         if engrave(mut s, mut glyphs) || ran { r.invalidate(.Main) }
         let sent = std.mem.take(mut s.sounds)
         for sound in move sent { let _ = sounds.send(move sound) }
@@ -172,6 +183,26 @@ priv fn run(sounds: std.sync.Channel<Sound>) -> u8 needs { ui.WindowHost, ui.Mac
     0
 }
 
+/// The app menu with its shortcuts and recent scores.
+priv fn show_menu(s: App) needs { StudioHost } {
+    StudioHost.menu_build(menu_rows(s.bindings))
+    StudioHost.menu_recent(std.text.join(s.recent, "\n"))
+}
+
+priv fn settings_path() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? ".", "Library/Application Support/Muse/studio.json")
+}
+
+/// Without the file the app starts with the defaults; nothing to bother anyone with.
+priv fn keep_settings(text: str) needs { std.sys.Host } {
+    let path = settings_path()
+    let done: Option<()> = try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    }
+    if done is .None { std.sys.Stdio.eprintln("cannot write $path") }
+}
+
 priv fn drain_host(mut s: App) needs { StudioHost } {
     let buf: Vec<u8> = std.Vec.filled(65536, 0)
     loop {
@@ -193,7 +224,12 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
                 let t1 = std.perf.now_ns()
                 match move loaded {
                     .Ok(score) => {
-                        let _ = s.add_doc(path, file_title(path), move score)
+                        let id = s.add_doc(path, file_title(path), move score)
+                        if !hidden && is_project(path) && (std.sys.Fs.exists(autosave_path(path)) ?? false) {
+                            s.docs[s.active].autosaved = true
+                            s.recovering.push(id)
+                            StudioHost.alert("“${file_title(path)}” has changes that were not saved. Do you want to restore them?", "They were kept automatically before the app closed unexpectedly.", "Restore\nDiscard them", 3)
+                        }
                         if s.trace { std.sys.Stdio.eprintln("load: ${(t1 - t0) / 1000} µs") }
                     }
                     .Err(e) => s.jobs.push(.Error { title: "Cannot read file “${file_title(path)}”", text: e.text })
@@ -225,6 +261,26 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
                     }
                 }
             }
+            .Autosave => for ix in 0..s.docs.len() {
+                if !s.docs[ix].unkept || !is_project(s.docs[ix].path) { continue }
+                let done = try autosave(s.docs[ix])
+                match done {
+                    .Ok(_) => {
+                        s.docs[ix].unkept = false
+                        s.docs[ix].autosaved = true
+                    }
+                    .Err(e) => std.sys.Stdio.eprintln("cannot save “${s.docs[ix].title}” automatically: ${e.message()}")
+                }
+            }
+            .Recover { doc } => if s.find_doc(doc) is .Some(ix) {
+                let path = s.docs[ix].path.clone()
+                let found = try recover(path)
+                match move found {
+                    .Ok(score) => s.put_recovered(ix, move score)
+                    .Err(e) => s.jobs.push(.Error { title: "Cannot restore the changes to “${file_title(path)}”", text: e.message() })
+                }
+            }
+            .Forget { path } => { let _ = try std.sys.Fs.remove(autosave_path(path)) }
             .AskExport { doc } => if s.find_doc(doc) is .Some(ix) {
                 let t0 = std.perf.now_ns()
                 let found = try parts_of(s.docs[ix])
@@ -281,9 +337,7 @@ priv fn save(d: Doc, path: str) -> Saved needs { std.sys.Host } fails { bscore.F
     let was: Vec<u8> = if is_project(d.path) && (std.sys.Fs.exists(d.path) ?? false) { read(d.path)? } else { [] }
     let lost = lost_in_saving(d.editor.s(), d.path, was)
     if path == d.path && !was.is_empty() && !lost.is_empty() { return .Kept { lost } }
-    let data = if format is .Mscz && ms_mscx.is_archive(was) {
-        try { ms_mscx.write_into(ms_mscx.Container.open(d.path, was)?, d.editor.s())? } catch { _ => fail bscore.Failure.InFileLoad }
-    } else { bscore.encode_score(path, bscore.score_name(path), d.editor.s(), format)? }
+    let data = encoded(d, path, format, was)?
     if std.sys.Fs.exists(path) ?? false {
         let backup = backup_path(path)
         std.sys.Fs.make_dir_all(std.path.parent(backup) ?? ".") catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
@@ -291,6 +345,25 @@ priv fn save(d: Doc, path: str) -> Saved needs { std.sys.Host } fails { bscore.F
     }
     write(path, data)?
     .Written { lost }
+}
+
+/// A score as the project file `path`, with what else the file it came from (`was`) holds.
+priv fn encoded(d: Doc, path: str, format: bscore.Format, was: [u8]) -> Vec<u8> needs { std.sys.Host } fails { bscore.Failure } {
+    if !(format is .Mscz) || !ms_mscx.is_archive(was) { return bscore.encode_score(path, bscore.score_name(path), d.editor.s(), format)? }
+    try { ms_mscx.write_into(ms_mscx.Container.open(d.path, was)?, d.editor.s())? } catch { _ => fail bscore.Failure.InFileLoad }
+}
+
+/// `Song.mscz.autosave` (ProjectAutoSaver::projectAutoSavePath)
+fn autosave_path(path: str) -> str { "$path.autosave" }
+
+priv fn autosave(d: Doc) needs { std.sys.Host } fails { bscore.Failure } {
+    let was: Vec<u8> = if std.sys.Fs.exists(d.path) ?? false { read(d.path)? } else { [] }
+    write(autosave_path(d.path), encoded(d, d.path, bscore.Format.of_path(d.path)?, was)?)?
+}
+
+priv fn recover(path: str) -> ms_score.Score needs { std.sys.Host } fails { bscore.Failure } {
+    let project = bscore.read_project(path, read(autosave_path(path))?, bscore.OpenParams {})?
+    move project.score
 }
 
 fn is_project(path: str) -> bool { (try bscore.Format.of_path(path)).ok() is .Some(.Mscz | .Mscx) }
@@ -301,6 +374,43 @@ priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bscore.Failure }
 
 priv fn write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bscore.Failure } {
     std.sys.Fs.write_atomic(path, data) catch { std.sys.IoError { .. } => fail .OutFileWrite }
+}
+
+test "an automatic save holds the changes and leaves the file alone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("studio-autosave")?
+        let done: Option<bool> = try autosaves_in(dir.path())
+        dir.close_quiet()
+        assert done == .Some(true)
+    }
+}
+
+priv fn autosaves_in(dir: str) -> bool needs { std.sys.Host } fails { bscore.Failure, std.sys.IoError } {
+    let path = std.path.join(dir, "a.mscz")
+    let s = App {}
+    let _ = s.add_doc(path, "a", NewScore { instruments: ["flute"], measures: 2 }.build())
+    std.sys.Fs.write(path, bscore.encode_score(path, "a", s.docs[0].editor.s(), .Mscz)?)?
+    let was = std.sys.Fs.read(path)?
+    s.on(.Autosave)
+    assert s.jobs.is_empty()
+    s.docs[0].editor.begin("Measures")
+    s.docs[0].editor.append_measures(3)
+    s.docs[0].editor.end()
+    autosave(s.docs[0])?
+    assert std.sys.Fs.read(path)? == was
+    let t = App {}
+    let project = bscore.open_project(path, bscore.OpenParams {})?
+    let id = t.add_doc(path, "a", move project.score)
+    t.docs[0].autosaved = true
+    t.recovering.push(id)
+    t.host(.Alert { tag: 3, button: 0 })
+    assert t.jobs[0] is .Recover { .. }
+    t.put_recovered(0, recover(path)?)
+    assert t.docs[0].dirty() && t.docs[0].editor.s().measures.len() == 5
+    t.jobs.clear()
+    t.saved(0, path, .SaveAs)
+    assert t.jobs[0] is .Forget { .. }
+    true
 }
 
 /// `dir/.mscbackup/.name.mscz~`
