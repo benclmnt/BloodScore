@@ -1,0 +1,355 @@
+// Import of Band-in-a-Box songs (`.sgu`, `.mgu`), ported from importexport/bb: chord symbols, melody and repeats.
+//
+// The reference loses the length of every melody note (`Event::setLen` isn't what `Event::duration` reads), and
+// crashes where a melody leaves a measure out. Here they have the lengths that its code means to give them.
+namespace ms_bb
+
+pub fn decode(data: [u8]) -> ms_score.Score fails { ms_score.ImportError } { convert(read(data)?)? }
+
+// ---------------------------------------------------------------- the file
+
+/// Beats that a song has room for.
+const MOST_BEATS: u64 = 255 * 4
+/// Ticks of a quarter in a file, and here.
+const FILE_QUARTER: i32 = 120
+const QUARTER: i32 = 480
+/// Songs are written in 4/4 whatever their style, as in the reference.
+const BAR: i32 = 4 * QUARTER
+
+@derive(Copy)
+struct BoxChord {
+    /// In quarters.
+    beat: i32
+    /// Number in the chord list.
+    ty: i32
+    /// Index into `ROOTS` from 1, or 0.
+    root: u64 = 0
+    bass: u64 = 0
+}
+
+@derive(Copy)
+struct Event {
+    on: i32
+    len: i32
+    pitch: i32
+}
+
+struct Track {
+    channel: u8
+    notes: Vec<Event> = []
+}
+
+struct Song {
+    title: str = ""
+    key: i32 = 0
+    bars: i32 = 0
+    /// The bars that are repeated, from 0, and how often they are played.
+    start: i32 = -1
+    end: i32 = -1
+    times: i32 = 1
+    chords: Vec<BoxChord> = []
+    tracks: Vec<Track> = []
+}
+
+/// C, Db, D ... as spellings.
+const ROOTS: [i32; 17] = [14, 9, 16, 11, 18, 13, 8, 15, 10, 17, 12, 19, 21, 23, 20, 22, 24]
+
+/// Major keys from C, then minor ones; the first is no key.
+const KEYS: [i32; 35] = [
+    0, 0, -5, 2, -3, 4, -1, -6, 1, -4, 3, -2, 5, 7, -3, 6, -4, -2, -3, 4, -1, -6, 1, -4, 3, -2, 5, 0, -5, 2, 4, 6, 3, 5, 7,
+]
+
+/// Beats of a bar, and the quarters each lasts. The reference divides 3 by 4 for that in a waltz, and so puts all of its
+/// chords at the start; so do we, as no file at hand says where they belong.
+fn meter_of(style: u8) -> Option<(i32, i32)> {
+    match style {
+        2 | 22 | 23 => .Some((12, 1))
+        8 | 17 => .Some((3, 0))
+        x if x >= 1 && x <= 24 => .Some((4, 1))
+        _ => .None
+    }
+}
+
+fn read(data: [u8]) -> Song fails { ms_score.ImportError } {
+    let c = ms_score.Cursor { data: data.to_vec(), pos: 0 }
+    let version = c.byte()?
+    if version < 0x43 || version > 0x49 { fail .BadFormat }
+    let song = Song {}
+    let title = c.byte()?.to_u64()
+    // It ends early at a zero.
+    song.title = c.text(title, true)?.split("\0")[0].clone()
+    c.skip(2)
+    let (beats, step) = meter_of(c.byte()?) ?? fail .Invalid
+    let key = c.byte()?.to_u64()
+    if key >= KEYS.len() { fail .Invalid }
+    song.key = KEYS[key]
+    // The tempo isn't imported, nor are the kinds of bars.
+    c.skip(2)
+    let bar = c.byte()?.to_u64()
+    while bar < 255 { bar += if c.byte()? == 0 { c.byte()?.to_u64() } else { 1 } }
+
+    // Chords by beat: their types, then their roots.
+    let at: u64 = 0
+    while at < MOST_BEATS {
+        let b = c.byte()?.to_i32()
+        if b == 0 {
+            at += c.byte()?.to_u64()
+            continue
+        }
+        song.chords.push(BoxChord { beat: at.to_i32() * step, ty: b })
+        at += 1
+    }
+    let (i, last) = (0u64, 0i32)
+    at = 0
+    while at < MOST_BEATS {
+        let b = c.byte()?.to_u64()
+        if b == 0 {
+            at += c.byte()?.to_u64()
+            continue
+        }
+        if i >= song.chords.len() || song.chords[i].beat != at.to_i32() * step { fail .Invalid }
+        let root = b % 18
+        let bass = (root + 17 + b / 18) % 18 + 1
+        song.chords[i].root = root
+        song.chords[i].bass = if bass == root { 0 } else { bass }
+        last = at.to_i32()
+        i += 1
+        at += 1
+    }
+    if i != song.chords.len() { fail .Invalid }
+    song.bars = (last + beats - 1) / beats + 1
+
+    let start = c.byte()?.to_i32()
+    if start == 1 { start = c.byte()?.to_i32() }
+    let end = c.byte()?.to_i32()
+    let times = c.byte()?.to_i32()
+    if start < end {
+        song.start = start - 1
+        song.end = end - 1
+        song.times = times
+    }
+    // Of what follows, only the melody is of interest. Where there's no name of a style, this isn't a song.
+    if !has_style(data, c.pos) { fail .BadFormat }
+    c.pos = data.len() - 4
+    let first = c.u16()?.to_u64()
+    let count = c.u16()?.to_u64()
+    c.pos = first
+    song.read_melody(mut c, count, data.len() - 4)?
+    song
+}
+
+/// Looks for the name of a style file: its length after a `B`, and `.STY` soon after.
+fn has_style(data: [u8], from: u64) -> bool {
+    for i in from..data.len() {
+        if data[i] != 0x42 || i + 2 > data.len() || data[i + 1] >= 16 { continue }
+        for k in i + 2..i + 18 {
+            if k + 4 > data.len() { break }
+            if data[k] == '.' && data[k + 1] == 'S' && data[k + 2] == 'T' && data[k + 3] == 'Y' {
+                return i + 2 + data[i + 1].to_u64() <= data.len()
+            }
+        }
+    }
+    false
+}
+
+/// Reads MIDI events into a track for each channel.
+fn Song.read_melody(mut song: Song, mut c: ms_score.Cursor, count: u64, end: u64) fails { ms_score.ImportError } {
+    let last: i64 = 0
+    let length = song.bars.to_i64() * (BAR / QUARTER * FILE_QUARTER).to_i64()
+    for _ in 0..count {
+        if c.pos + 12 > end { fail .Truncated }
+        // Songs start after a bar to count in.
+        let on = c.u32()?.to_i64() - (4 * FILE_QUARTER).to_i64()
+        let kind = c.byte()? >> 4
+        let pitch = c.byte()?.to_i32()
+        c.skip(1)
+        let channel = c.byte()?
+        let len = c.u32()?.to_i64()
+        if kind is 0xb | 0xc { continue }
+        if kind != 9 { break }
+        let track: u64 = 0
+        while track < song.tracks.len() && song.tracks[track].channel != channel { track += 1 }
+        if track == song.tracks.len() { song.tracks.push(Track { channel }) }
+        if on >= length || len > std.i32.MAX.to_i64() { continue }
+        // Without a length it has that of the one before.
+        if len == 0 { len = last }
+        if len == 0 { continue }
+        last = len
+        if on < 0 || !ms_score.pitch_valid(pitch) { continue }
+        let scale = (QUARTER / FILE_QUARTER).to_i64()
+        song.tracks[track].notes.push(Event { on: (on * scale).to_i32(), len: (std.num.min(len, length) * scale).to_i32(), pitch })
+    }
+}
+
+// ---------------------------------------------------------------- the melody
+
+/// The note value that the notes of a bar are rounded to, from the shortest of them: from a 64th to a quarter.
+fn raster_of(shortest: i32) -> i32 {
+    let raster = QUARTER / 16
+    while raster < QUARTER && raster < shortest { raster *= 2 }
+    raster
+}
+
+/// Rounds starts and lengths, and ends notes where the next of the same pitch starts (BBTrack::cleanup).
+fn tidy(mut notes: Vec<Event>) {
+    notes.sort_by() { a, b => if a.on == b.on { a.pitch.cmp(b.pitch) } else { a.on.cmp(b.on) } }
+    let rasters: Vec<i32> = []
+    let i: u64 = 0
+    while i < notes.len() {
+        let bar = notes[i].on / BAR
+        let j = i
+        let shortest = std.i32.MAX
+        while j < notes.len() && notes[j].on / BAR == bar {
+            shortest = std.num.min(shortest, notes[j].len)
+            j += 1
+        }
+        let raster = raster_of(shortest)
+        for k in i..j {
+            let on = (notes[k].on + raster / 2) / raster * raster
+            notes[k].len -= on - notes[k].on
+            notes[k].on = on
+            rasters.push(raster)
+        }
+        i = j
+    }
+    // They are still in order: none is moved past the end of its bar.
+    let next: Option<i32> = .None
+    let same: [i32; 128] = [std.i32.MAX; 128]
+    let k = notes.len()
+    while k > 0 {
+        k -= 1
+        if k + 1 < notes.len() && notes[k + 1].on != notes[k].on { next = .Some(notes[k + 1].on) }
+        let n = notes[k]
+        let raster = rasters[k]
+        let gap = if next is .Some(on) { on - (n.on + n.len) } else { std.i32.MAX }
+        n.len = if gap <= raster && gap > -raster { n.len + gap } else { std.num.max((n.len + raster / 2) / raster, 1) * raster }
+        let pitch = n.pitch.to_u64()
+        // Of two that start together one is left.
+        n.len = std.num.min(n.len, same[pitch] - n.on)
+        same[pitch] = n.on
+        notes[k] = n
+    }
+    notes.retain { n => n.len > 0 }
+}
+
+/// A note that sounds.
+@derive(Copy)
+struct Sounding {
+    pitch: i32
+    end: i32
+    tpc: i32
+    /// What it is tied to, once it's written.
+    from: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+/// Writes a track into the first voice of a staff: wherever a note starts or ends, all others are tied on
+/// (BBFile::convertTrack).
+fn put_melody(mut s: ms_score.Score, notes: [Event], staff: u64) {
+    let list: Vec<ms_score.SpellNote> = [ms_score.SpellNote { pitch: n.pitch, key: 0 } for n in notes]
+    let tpcs = ms_score.spell_notes(list)
+    let track = staff * ms_score.VOICES
+    let now: Vec<Sounding> = []
+    let i: u64 = 0
+    let m = s.first_measure()
+    let at: i32 = 0
+    while m.ok() {
+        let start = s.measure(m).tick.ticks()
+        let end = start + s.measure(m).ticks.ticks()
+        let empty = now.is_empty() && (i == notes.len() || notes[i].on >= end)
+        if empty {
+            let ticks = s.measure(m).ticks
+            let _ = s.put_rest(m, track, ms_score.FRACTION_ZERO, ms_score.Duration.new(.VMeasure, 0), ticks)
+        }
+        at = start
+        while !empty && at < end {
+            while i < notes.len() && notes[i].on <= at {
+                let n = notes[i]
+                let tpc = if tpcs[i] == ms_score.TPC_INVALID { ms_score.pitch_to_tpc(n.pitch, 0, ms_score.SPELL_NEAREST) } else { tpcs[i] }
+                now.push(Sounding { pitch: n.pitch, end: n.on + n.len, tpc })
+                i += 1
+            }
+            let to = if i < notes.len() { std.num.min(end, notes[i].on) } else { end }
+            for n in now { to = std.num.min(to, n.end) }
+            for d in ms_score.split_duration(ms_score.Fraction.from_ticks(to - at), 4) {
+                let rtick = ms_score.Fraction.from_ticks(at - start)
+                at += d.fraction().ticks()
+                if now.is_empty() { s.put_rest(m, track, rtick, d, d.fraction()) } else { put_chord(mut s, m, track, rtick, d, mut now) }
+            }
+            now.retain { n => n.end > at }
+        }
+        m = s.next_measure(m)
+    }
+}
+
+fn put_chord(mut s: ms_score.Score, m: ms_score.ItemId, track: u64, rtick: ms_score.Fraction, d: ms_score.Duration, mut notes: Vec<Sounding>) {
+    let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, rtick)
+    let chord = s.create(.Chord, track)
+    s.set_duration(chord, d, d.fraction())
+    s.add(seg, chord)
+    for n in mut notes {
+        let id = s.create(.Note, track)
+        let row = s.at(id)
+        s.notes[row].pitch = n.pitch
+        s.notes[row].tpc1 = n.tpc
+        s.notes[row].tpc2 = n.tpc
+        s.add(chord, id)
+        if n.from.ok() { s.put_tie(n.from, id) }
+        n.from = id
+    }
+}
+
+// ---------------------------------------------------------------- the score
+
+fn convert(move song: Song) -> ms_score.Score fails { ms_score.ImportError } {
+    let s = ms_score.Score.new()
+    s.style.apply_page_size(ms_score.A4)
+    s.style.set(.ChordsXmlFile, .Bool(true))
+    s.chord_list = ms_score.ChordList.from_style(ms_score.ChordListStyle.from_style(s.style), s.style.str(.ChordDescriptionFile), true) catch { _ => fail .Invalid }
+    let staves = std.num.max(song.tracks.len(), 1)
+    for _ in 0..staves { let _ = s.add_part(ms_score.Part { instruments: [ms_score.At { tick: ms_score.Fraction.new(-1, 1), value: ms_score.Instrument { channels: [ms_score.Channel {}] } }] }, 1) }
+    let frame = s.append_measure(.Vbox)
+    let title = s.put_text(frame, .Text, 0, song.title)
+    s.set(title, .TextStyle, .Int(ms_score.TextStyleType.Title.to_int()))
+
+    let sig = ms_score.Fraction { num: 4, den: 4 }
+    for i in 0..song.bars {
+        let m = s.append_measure(.Measure)
+        let row = s.at(m)
+        s.bars[row].tick = ms_score.Fraction { num: i, den: 1 }
+        s.bars[row].timesig = sig
+        s.bars[row].ticks = sig
+        if i > 0 && i % 4 == 0 { s.put_line_break(m) }
+        if i == song.start {
+            s.bars[row].repeat_start = true
+        } else if i == song.end {
+            s.bars[row].repeat_end = true
+            s.bars[row].repeat_count = song.times
+        }
+    }
+    let first = s.first_measure()
+    for staff in 0..staves {
+        let _ = s.put_key_sig(first, staff, ms_score.KeySig { concert: song.key, key: song.key })
+        let notes: Vec<Event> = if staff < song.tracks.len() { std.mem.replace(mut song.tracks[staff].notes, []) } else { [] }
+        tidy(mut notes)
+        put_melody(mut s, notes, staff)
+    }
+    for c in song.chords {
+        let tick = ms_score.Fraction { num: c.beat, den: 4 }.reduced()
+        if c.root == 0 || c.root > ROOTS.len() || c.beat >= 4 * song.bars { continue }
+        let m = s.measure_at(tick)
+        let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tick.sub(s.measure(m).tick).reduced())
+        let id = s.create(.Harmony, 0)
+        s.add(seg, id)
+        let row = s.at(id)
+        s.harmonies[row].chords = [ms_score.Chordal {
+            root: ROOTS[c.root - 1]
+            bass: if c.bass > 0 && c.bass <= ROOTS.len() { ROOTS[c.bass - 1] } else { ms_score.TPC_INVALID }
+            id: c.ty
+            name: s.chord_list.name_of(c.ty) ?? ""
+        }]
+        s.parts[0].ensure_harmony_channel()
+    }
+    s.retime()
+    s.rebuild_timeline()
+    s
+}
