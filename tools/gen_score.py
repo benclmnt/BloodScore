@@ -7,7 +7,7 @@ Naming: C++ SCREAMING_SNAKE and lowerCamel enumerators become UpperCamel (HEAD_A
 noteheadBlack -> NoteheadBlack). `@std.Name(text:)` holds the XML tag from types/typesconv.cpp, so
 `.name()` writes a value and `T.from_name(tag)` reads it.
 """
-import copy, json, os, re, subprocess, sys, tempfile
+import copy, json, os, re, subprocess, sys, tempfile, textwrap
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -732,7 +732,7 @@ def gm_stems():
 
 
 def gen_instruments():
-    """instruments.xml as one line of text per instrument, decoded by templates.blood when asked for."""
+    """instruments.xml as one table of text per field, decoded by templates.blood when asked for."""
     root = share_xml("instruments.xml")
     stems = gm_stems()
     lines_of = {m[0]: m[1] for m in re.findall(r'xml_name: "(\w+)".*?lines: (\d+)', open(os.path.join(OUT, "gen_staff_types.blood")).read())}
@@ -822,13 +822,18 @@ def gen_instruments():
             r["flags"] = f"{d['drumset']} {int(d['dyn'] not in ('0', 'false'))} {d['glis']}"
             r["staves"] = ";".join(" ".join([s.get("concert", "G"), s.get("written", "G"), s.get("lines", "5"), s.get("bracket", "0"),
                                              s.get("span", "0"), s.get("bar", "0")]) for s in (d["staff"].get(k, {}) for k in range(d["count"])))
-            rows.append("\t".join(r[f] for f in fields))
+            rows.append(r)
     names = lambda tag: [(x.get("id"), text_of(x, "name")) for x in root.findall(tag)]
-    out = [f"/// One instrument template per line, in the order of instruments.xml: tab-separated {', '.join(fields)}.\n"
-           f"const INSTRUMENT_ROWS: [str; {len(rows)}] = [\n"]
-    out += [f"    {blood_str(r)},\n" for r in rows]
+    # One table per field, so that a search reads only the fields it compares.
+    out = ["// The instrument templates, in the order of instruments.xml.\n"]
+    for f in fields:
+        out.append(f"\nconst TEMPLATE_{f.upper()}: [str; {len(rows)}] = [\n")
+        out += [f"    {line}\n" for line in textwrap.wrap(" ".join(blood_str(r[f]).replace(" ", "\0") + "," for r in rows), 140,
+                                                          break_long_words=False, break_on_hyphens=False)]
+        out.append("]\n")
+    out = [x.replace("\0", " ") for x in out]
     arts = [f"{a.get('name', '')}|{text_of(a, 'velocity', '100').rstrip('%')}|{text_of(a, 'gateTime', '100').rstrip('%')}" for a in root.findall("Articulation")]
-    out.append(f"]\n\n/// Articulations every instrument starts with.\nconst GLOBAL_ARTICULATIONS: str = {blood_str(';'.join(arts))}\n")
+    out.append(f"\n/// Articulations every instrument starts with.\nconst GLOBAL_ARTICULATIONS: str = {blood_str(';'.join(arts))}\n")
     for const, what, list_ in (("INSTRUMENT_GROUPS", "Groups", groups), ("INSTRUMENT_FAMILIES", "Families", names("Family")), ("INSTRUMENT_GENRES", "Genres", names("Genre"))):
         out.append(f"\n/// {what} of instruments: id and name.\npub const {const}: [(str, str); {len(list_)}] = [\n")
         out += [f"    ({blood_str(a)}, {blood_str(b)}),\n" for a, b in list_]
