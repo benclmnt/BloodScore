@@ -1,0 +1,120 @@
+namespace ms_synth
+
+@derive(Copy)
+pub enum SampleFormat { Int16, Int24, Float32 }
+
+@derive(Copy)
+pub struct AudioOptions {
+    pub rate: u32 = 44100
+    pub polyphony: u64 = 256
+    pub expand_repeats: bool = true
+}
+
+/// NotationPlayback::updateTotalPlayTime includes three seconds for the
+/// release and effects tail. SoundTrackWriter truncates to us, then frames.
+pub fn Bank.play_score(bank: Bank, score: ms_score.Score, options: AudioOptions) -> (Playback,u64) fails { Error, ms_midi.Error } {
+    let (file, seconds) = ms_midi.render_timed(score, ms_midi.Options { expand_repeats: options.expand_repeats })?
+    let us = (seconds + 3.0) * 1000000.0
+    if options.rate == 0 || !(us >= 0.0 && us < (std.u64.MAX / options.rate.to_u64()).to_f64()) { fail Error.InvalidTime }
+    let frames = us.to_u64() * options.rate.to_u64() / 1000000
+    let player = bank.schedule(file, options.rate, options.polyphony)?
+    (move player, frames)
+}
+
+priv fn sample_bytes(format: SampleFormat) -> u64 {
+    match format { .Int16 => 2, .Int24 => 3, .Float32 => 4 }
+}
+
+// WavEncoder::writePlaceholderHeader always includes the 2-byte cbSize
+// extension, including for integer PCM. The frame count is known up front.
+priv fn wave_size(rate: u32, frames: u64, format: SampleFormat) -> u64 fails { Error } {
+    let stride = 2 * sample_bytes(format)
+    if frames > (std.u32.MAX.to_u64() - 38) / stride || rate.to_u64() * stride > std.u32.MAX.to_u64() { fail .TooLarge }
+    46 + frames * stride
+}
+
+priv fn wave_header(mut out: std.bytes.Bytes, rate: u32, size: u64, format: SampleFormat) {
+    let bytes = sample_bytes(format)
+    out.push_str("RIFF")
+    out.push_u32_le((size - 8).to_u32())
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(18)
+    out.push_u16_le(if format is .Float32 { 3 } else { 1 })
+    out.push_u16_le(2)
+    out.push_u32_le(rate)
+    out.push_u32_le(rate * 2 * bytes.to_u32())
+    out.push_u16_le(2 * bytes.to_u16())
+    out.push_u16_le(8 * bytes.to_u16())
+    out.push_u16_le(0)
+    out.push_str("data")
+    out.push_u32_le((size - 46).to_u32())
+}
+
+// dsp::convertFloatSamples scales by the positive full-scale value for
+// both signs, then rounds to nearest away from zero. Float WAV is unclipped.
+priv fn wave_samples(mut out: std.bytes.Bytes, samples: [f32], format: SampleFormat) {
+    match format {
+        .Float32 => for value in samples { out.push_u32_le(value.to_bits()) }
+        .Int16 => for value in samples {
+            let v = (std.num.clamp(value, -1.0, 1.0) * 32767.0).round().to_i32()
+            out.push_u16_le((v & 65535).to_u16())
+        }
+        .Int24 => for value in samples {
+            let v = (std.num.clamp(value, -1.0, 1.0) * 8388607.0).round().to_i32()
+            out.push_u24_le((v & 16777215).to_u32())
+        }
+    }
+}
+
+/// A streaming export with one reusable block. The caller can flush `out`
+/// to a sink between blocks instead of retaining an entire orchestral work.
+pub struct WaveStream {
+    priv playback: Playback
+    priv format: SampleFormat
+    priv remaining: u64
+    priv samples: Vec<f32>
+    priv size: u64
+    priv header: bool = true
+}
+
+pub fn WaveStream.new(move playback: Playback, frames: u64, format: SampleFormat) -> WaveStream fails { Error } {
+    let size = wave_size(playback.sample_rate(), frames, format)?
+    WaveStream { playback: move playback, format, remaining: frames, samples: Vec.filled(8192, 0.0), size }
+}
+
+pub fn WaveStream.append(mut w: WaveStream, mut out: std.bytes.Bytes) -> bool {
+    if w.header {
+        wave_header(mut out, w.playback.sample_rate(), w.size, w.format)
+        w.header = false
+    } else if w.remaining == 0 { return false }
+    let frames = std.num.min(w.remaining, w.samples.len() / 2)
+    for i in 0..(frames * 2) { w.samples[i] = 0.0 }
+    w.playback.mix(mut w.samples.items.slice_mut(0, frames * 2))
+    wave_samples(mut out, w.samples[0..(frames * 2)], w.format)
+    w.remaining -= frames
+    true
+}
+
+pub fn Bank.export_wav(bank: Bank, score: ms_score.Score, options: AudioOptions, format: SampleFormat) -> Vec<u8> fails { Error, ms_midi.Error } {
+    let (playback, frames) = bank.play_score(score, options)?
+    let stream = WaveStream.new(move playback, frames, format)?
+    let out = std.bytes.Bytes.with_capacity(stream.size)
+    while stream.append(mut out) {}
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "WavEncoder extended fmt chunk, signed PCM rounding and unbounded float" {
+    let samples: [f32; 4] = [-1.5,1.5,-0.5,0.5]
+    let out = std.bytes.Bytes.new()
+    wave_samples(mut out, samples, .Int16)
+    assert out.view_of() == [1,128,255,127,0,192,0,64]
+    out.clear()
+    wave_samples(mut out, samples, .Int24)
+    assert out.view_of() == [1,0,128,255,255,127,0,0,192,0,0,64]
+    out.clear()
+    wave_header(mut out, 44100, wave_size(44100, 2, .Float32)?, .Float32)
+    wave_samples(mut out, samples, .Float32)
+    assert out.len() == 62 && std.bytes.load_u32_le(out, 4) == 54 && std.bytes.load_u32_le(out, 42) == 16
+    assert std.bytes.load_u32_le(out, 46) == samples[0].to_bits()
+    assert (try wave_size(44100, 536870912, .Float32)).is_err()
+}
