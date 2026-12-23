@@ -1,0 +1,139 @@
+namespace ms_musicxml
+
+// Both importer passes walk the same opening tags. Keep just byte offsets and
+// a skip link per element, never owned names, text, attributes or child lists.
+// Index 0 is a missing element, 1 the document element.
+@derive(Copy)
+priv struct Tag {
+    name: u32 = 0
+    local: u32 = 0
+    name_end: u32 = 0
+    end: u32 = 0
+    close: u32 = 0
+    after: u32 = 0
+}
+
+pub struct Document {
+    priv source: xml.Scanner
+    priv tags: Vec<Tag>
+}
+
+priv fn parse_document(data: [u8]) -> Document fails { Error } {
+    if data.len() > std.u32.MAX.to_u64() { fail .TooLarge }
+    let scan = xml.Scanner.new()
+    scan.push(data)
+    scan.finish()
+    let tags = Vec.with_capacity<Tag>(data.len() / 40 + 2)
+    tags.push(Tag {})
+    let stack: Vec<u64> = []
+    loop {
+        let pos = scan.offset()
+        let step = scan.next() ?? fail .BadXml { at: pos }
+        let .Token(t) = step else { break }
+        if t.kind is .StartTag | .EmptyTag {
+            if stack.is_empty() && tags.len() > 1 { fail .BadXml { at: pos } }
+            if t.kind is .StartTag { stack.push(tags.len()) }
+            let after = (tags.len() + 1).to_u32()
+            tags.push(Tag { name: t.name_start.to_u32(), local: t.local_start.to_u32(),
+                name_end: t.name_end.to_u32(), end: t.end.to_u32(), close: t.end.to_u32(), after })
+        } else if t.kind is .EndTag {
+            let i = stack.pop() ?? fail .BadXml { at: pos }
+            let tag = tags[i]
+            let open = scan.buffer()[tag.name.to_u64()..tag.name_end.to_u64()]
+            if !std.bytes.eq(open, t.qualified(scan.buffer())) { fail .BadXml { at: pos } }
+            tags[i].close = t.start.to_u32()
+            tags[i].after = tags.len().to_u32()
+        } else if stack.is_empty() && t.kind is .Text | .Cdata {
+            let text = t.content(scan.buffer())
+            let start: u64 = if pos == 0 && text.len() >= 3 && std.bytes.eq(text[0..3], "\u{feff}") { 3 } else { 0 }
+            for b in text[start..text.len()] {
+                if b > 32 { fail .BadXml { at: pos } }
+            }
+        }
+    }
+    if tags.len() == 1 || !stack.is_empty() { fail .BadXml { at: data.len() } }
+    Document { source: move scan, tags: move tags }
+}
+
+pub fn Document.named(d: Document, i: u64, name: str) -> bool {
+    let t = d.tags[i]
+    std.bytes.eq(d.source.buffer()[t.local.to_u64()..t.name_end.to_u64()], name)
+}
+
+pub fn Document.attr(d: Document, i: u64, name: str) -> str {
+    let t = d.tags[i]
+    if t.end <= t.name_end + 1 { return "" }
+    let end = t.end.to_u64()
+    let buf = d.source.buffer()
+    let kind: xml.TokenKind = if buf[end - 2] == 47 { .EmptyTag } else { .StartTag }
+    let token = xml.Token { kind, start: t.name.to_u64() - 1, end, name_start: t.name.to_u64(),
+        name_end: t.name_end.to_u64(), prefix_end: t.name.to_u64(), local_start: t.local.to_u64(),
+        body_start: t.name_end.to_u64(), body_end: end, attr_count: 1 }
+    let .Some(a) = token.attr(buf, name) else { return "" }
+    a.value(buf)
+}
+
+pub fn Document.text(d: Document, i: u64) -> str {
+    let t = d.tags[i]
+    let raw = d.source.buffer()[t.end.to_u64()..t.close.to_u64()]
+    for b in raw {
+        if b == 60 { return mixed_text(raw) }
+    }
+    xml.decode(raw)
+}
+
+priv fn mixed_text(raw: [u8]) -> str {
+    let s = xml.Scanner.new()
+    s.push(raw)
+    s.finish()
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Token(t) = (s.next() ?? xml.Step.Eof) else { break }
+        if t.kind is .Text { xml.decode_into(t.content(s.buffer()), mut out) }
+        if t.kind is .Cdata { out.push_bytes(t.content(s.buffer())) }
+    }
+    out.to_str() ?? ""
+}
+
+pub struct Children {
+    priv at: u64
+    priv limit: u64
+}
+
+pub fn Document.children(d: Document, parent: u64) -> Children {
+    Children { at: parent + 1, limit: d.tags[parent].after.to_u64() }
+}
+
+pub fn Children.next(mut c: Children, d: Document) -> Option<u64> {
+    if c.at >= c.limit { return .None }
+    let i = c.at
+    c.at = d.tags[i].after.to_u64()
+    .Some(i)
+}
+
+pub fn Document.child(d: Document, parent: u64, name: str) -> u64 {
+    let children = d.children(parent)
+    while children.next(d) is .Some(i) {
+        if d.named(i, name) { return i }
+    }
+    0
+}
+
+pub fn Document.value(d: Document, parent: u64, name: str) -> str {
+    d.text(d.child(parent, name))
+}
+
+pub fn Document.number(d: Document, parent: u64, name: str, fallback: i64) -> i64 {
+    std.num.parse_i64(d.value(parent, name).trim()) ?? fallback
+}
+
+test "prefixes, entity references, CDATA and skipped extensions" {
+    let d = parse_document("<p:part id='A&amp;B'><ignore><name>no</name></ignore><name>A<![CDATA[<B>]]>&amp;C</name><empty/></p:part>")?
+    assert d.named(1, "part")
+    assert d.attr(1, "id") == "A&B"
+    assert d.value(1, "name") == "A<B>&C"
+    assert d.value(1, "empty") == ""
+    assert d.number(1, "missing", 42) == 42
+    assert (try parse_document("<part><note></part>")).is_err()
+    assert (try parse_document("<part/><part/>")).is_err()
+}
