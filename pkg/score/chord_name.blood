@@ -1,0 +1,711 @@
+namespace ms_score
+
+// Takes chord names apart: "m7(#11)" is a minor chord with extension 7 and modifier #11 (`ParsedChord` in
+// `dom/chordlist.cpp`). The rules follow MuseScore's one by one, odd corners included, because the result decides
+// how a chord is drawn, played and exported.
+
+pub struct NameToken {
+    pub class: ChordTokenClass
+    pub text: str
+}
+
+pub struct ChordName {
+    pub name: str = ""
+    /// Quality, extension and sorted modifiers. Two names with the same handle are the same chord.
+    pub handle: str = ""
+    /// "major", "minor", "dominant", "augmented", "diminished" or "half-diminished".
+    pub quality: str = ""
+    pub extension: str = ""
+    pub modifiers: Vec<str> = []
+    pub tokens: Vec<NameToken> = []
+    pub xml_kind: str = ""
+    pub xml_text: str = ""
+    pub xml_symbols: bool = false
+    pub xml_parens: bool = false
+    pub xml_degrees: Vec<str> = []
+    /// Notes above C, a bit each.
+    pub notes: u32 = 0
+    /// Every part of the name was known.
+    pub understandable: bool = true
+}
+
+/// A degree added to, altered in or removed from a chord, as in MusicXML.
+@derive(Copy, Eq)
+pub struct ChordDegree {
+    pub value: i32
+    pub alter: i32 = 0
+    pub change: DegreeChange
+}
+
+@derive(Copy, Eq)
+pub enum DegreeChange { Add, Alter, Subtract }
+
+/// "add#9"
+pub fn ChordDegree.text(d: ChordDegree) -> str {
+    let change = match d.change {
+        .Add => "add"
+        .Alter => "alt"
+        .Subtract => "sub"
+    }
+    let sign = if d.alter == -1 { "b" } else if d.alter == 1 { "#" } else { "" }
+    "$change$sign${d.value}"
+}
+
+/// Semitones of the major scale's degrees; index 0 is unused.
+const DEGREES: [i32; 15] = [0, 0, 2, 4, 5, 7, 9, 11, 0, 2, 4, 5, 7, 9, 11]
+
+fn is_major(s: str) -> bool { s == "ma" || s == "maj" || s == "major" || s == "t" || s == "^" }
+fn is_minor(s: str) -> bool { s == "mi" || s == "min" || s == "minor" || s == "-" || s == "=" }
+fn is_diminished(s: str) -> bool { s == "dim" || s == "o" }
+fn is_augmented(s: str) -> bool { s == "aug" || s == "+" }
+fn is_lower(s: str) -> bool { s == "b" || s == "-" || s == "dim" }
+fn is_raise(s: str) -> bool { s == "#" || s == "+" || s == "aug" }
+fn is_modifier(s: str) -> bool { s == "sus" || s == "add" || s == "no" || s == "omit" || s == "^" || s == "type" }
+fn is_symbol(s: str) -> bool { s == "t" || s == "^" || s == "-" || s == "+" || s == "o" || s == "0" }
+
+priv fn one_of(c: u32, set: str) -> bool {
+    for x in set.chars() { if x == c { return true } }
+    false
+}
+priv fn digit(c: u32) -> bool { c >= 48 && c <= 57 }
+
+/// The number that is all of `s`, or 0.
+priv fn whole_number(s: str) -> i32 {
+    if s.is_empty() || s.len() > 6 { return 0 }
+    let n = 0
+    for c in s.chars() {
+        if !digit(c) { return 0 }
+        n = n * 10 + (c.to_i32() - 48)
+    }
+    n
+}
+
+priv fn without_digits(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if !digit(c) { std.text.push_char(mut out, std.text.Char(c)) } }
+    out
+}
+
+/// The notes of "C Eb G".
+pub fn notes_from_names(s: str) -> u32 {
+    let sharps: [str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let flats: [str; 12] = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+    let notes: u32 = 0
+    for w in s.split(" ") {
+        for i in 0..12 { if w == sharps[i] || w == flats[i] { notes = notes | (1 << i.to_u32()) } }
+    }
+    notes
+}
+
+priv fn note_bit(key: i32) -> u32 { 1 << (((key % 12) + 12) % 12).to_u32() }
+
+/// Applies degrees to the notes of a chord (`HChord::add`).
+pub fn add_degrees(notes: u32, degrees: [ChordDegree]) -> u32 {
+    let n = notes
+    for d in degrees {
+        if d.value < 1 { continue }
+        let natural = DEGREES[((d.value - 1) % 7 + 1).to_u64()]
+        let key = natural + d.alter - if d.value == 7 && d.alter == 0 { 1 } else { 0 }
+        match d.change {
+            .Add => { n = n | note_bit(key) }
+            .Alter => { n = (n & ~note_bit(natural)) | note_bit(key) }
+            .Subtract => { n = n & ~note_bit(natural) }
+        }
+    }
+    n
+}
+
+/// Reads a chord name character by character.
+struct NameReader {
+    chars: Vec<std.text.Char>
+    at: u64 = 0
+}
+
+fn NameReader.more(r: NameReader) -> bool { r.at < r.chars.len() }
+fn NameReader.peek(r: NameReader) -> u32 { r.chars[r.at] }
+
+/// The characters from `from` up to the current one.
+fn NameReader.since(r: NameReader, from: u64) -> str { r.text(from, r.at) }
+
+fn NameReader.text(r: NameReader, from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to { std.text.push_char(mut s, r.chars[i]) }
+    s
+}
+
+const TRAILING: str = ")],/\\ "
+const LEADING: str = "([ "
+const SPECIAL: str = "()[],/\\ "
+
+fn ChordName.add_token(mut p: ChordName, text: str, class: ChordTokenClass) {
+    if !text.is_empty() { p.tokens.push(NameToken { class, text: text.clone() }) }
+}
+
+fn ChordName.skip_trailing(mut p: ChordName, mut r: NameReader, class: ChordTokenClass) {
+    while r.more() && one_of(r.peek(), TRAILING) {
+        r.at += 1
+        p.add_token(r.since(r.at - 1), class)
+    }
+}
+
+fn ChordName.take(mut p: ChordName, key: i32) { p.notes = p.notes | note_bit(key) }
+fn ChordName.drop_note(mut p: ChordName, key: i32) { p.notes = p.notes & ~note_bit(key) }
+
+/// Takes the digits out of `xml_text` and puts `s` before its last ")", or at the end.
+fn ChordName.correct_xml_text(mut p: ChordName, s: str) {
+    let text = without_digits(p.xml_text)
+    let at = std.text.rfind(text, ")") catch { NotFound { .. } => text.len() }
+    p.xml_text = "${text[0..at]}$s${text[at..text.len()]}"
+}
+
+/// `prefer_minor` makes a chord without quality minor, for styles that write minor chords in lower case.
+pub fn ChordName.parse(s: str, prefer_minor: bool) -> ChordName {
+    let p = ChordName { name: s.clone() }
+    let chars: Vec<std.text.Char> = []
+    for c in s.chars() { chars.push(c) }
+    let r = NameReader { chars: move chars }
+    p.read_quality(mut r, prefer_minor)
+    p.read_type(mut r)
+    p.read_extension(mut r, prefer_minor)
+    p.read_modifiers(mut r, s)
+
+    if !p.modifiers.is_empty() {
+        let sorted = p.modifiers.clone()
+        sorted.sort()
+        p.handle = "<${p.quality}><${p.extension}><${std.text.join(sorted, "><")}>"
+    } else {
+        p.handle = "<${p.quality}><${p.extension}>"
+    }
+    if p.handle == "<minor><7><b5>" {
+        p.xml_kind = "half-diminished"
+        p.xml_text = s.clone()
+        p.xml_degrees.clear()
+    }
+    p
+}
+
+fn ChordName.read_quality(mut p: ChordName, mut r: NameReader, prefer_minor: bool) {
+    // Up to the first digit but 0, parenthesis or comma. The longest quality in it wins.
+    let word = ""
+    let lower = ""
+    let initial: u64 = 0
+    while r.more() && !one_of(r.peek(), "123456789") && !one_of(r.peek(), SPECIAL) {
+        r.at += 1
+        word = r.text(0, r.at)
+        lower = std.text.lower(word)
+        if lower == "m" || is_major(lower) || is_minor(lower) || is_diminished(lower) || is_augmented(lower) { initial = r.at }
+    }
+    // "madd" is m, add and not ma, dd.
+    if lower.starts_with("madd") { initial = 1 }
+    // Quality and modifier run together, as in "mima7" or "augadd".
+    if initial != 0 && initial != r.at && lower != "tristan" && lower != "omit" && lower != "type" {
+        r.at = initial
+        word = r.text(0, r.at)
+        lower = std.text.lower(word)
+    }
+    if word == "M" || is_major(lower) {
+        p.quality = "major"
+        p.notes = notes_from_names("C E G")
+    } else if word == "m" || is_minor(lower) {
+        p.quality = "minor"
+        p.notes = notes_from_names("C Eb G")
+    } else if is_diminished(lower) {
+        p.quality = "diminished"
+        p.notes = notes_from_names("C Eb Gb")
+    } else if is_augmented(lower) {
+        p.quality = "augmented"
+        p.notes = notes_from_names("C E G#")
+    } else if lower == "0" {
+        p.quality = "half-diminished"
+        p.notes = notes_from_names("C Eb Gb Bb")
+    } else if lower.is_empty() {
+        // Major or dominant, as the extension will tell.
+        p.notes = notes_from_names(if prefer_minor { "C Eb G" } else { "C E G" })
+        if prefer_minor { p.name = "=${p.name}" }
+    } else {
+        // A modifier, then.
+        word = ""
+        lower = ""
+        r.at = 0
+        p.notes = notes_from_names("C E G")
+    }
+    if lower == "=" { word = "" }
+    p.add_token(word, .Quality)
+    p.xml_kind = p.quality.clone()
+    let symbol = is_symbol(word)
+    p.xml_symbols = symbol
+    p.xml_text = if symbol { "" } else { move word }
+    p.skip_trailing(mut r, .Quality)
+}
+
+/// "type7", or roman numerals.
+fn ChordName.read_type(mut p: ChordName, mut r: NameReader) {
+    let start = r.at
+    while r.more() && !digit(r.peek()) { r.at += 1 }
+    let word = r.since(start)
+    if word == "type" {
+        p.add_token(word, .Type)
+        while r.more() && digit(r.peek()) {
+            r.at += 1
+            p.add_token(r.since(r.at - 1), .Type)
+        }
+        return
+    }
+    let length = r.at - start
+    r.at = start
+    if word.contains("I") || word.contains("V") || word.contains("X") {
+        for i in start..start + length { p.add_token(r.text(i, i + 1), .Type) }
+        // MuseScore goes on from as many characters, counted from the start of the name.
+        r.at = length
+    }
+}
+
+fn ChordName.read_extension(mut p: ChordName, mut r: NameReader, prefer_minor: bool) {
+    let start = r.at
+    while r.more() && (digit(r.peek()) || one_of(r.peek(), ",/")) { r.at += 1 }
+    let ext = r.since(start)
+    p.extension = ext.clone()
+
+    // Which extensions are part of the MusicXML kind.
+    let any = p.quality == "major" || p.quality == "minor"
+    let seventh = any || p.quality == "diminished" || p.quality == "augmented"
+    let sixth = any
+    if p.quality.is_empty() {
+        any = true
+        seventh = true
+        let dominant = ext == "7" || ext == "9" || ext == "11" || ext == "13"
+        sixth = !dominant
+        p.quality = if prefer_minor { "minor" } else if dominant { "dominant" } else { "major" }
+        p.xml_kind = p.quality.clone()
+    }
+    p.add_token(ext, .Extension)
+
+    let seventh_key = p.seventh_key()
+    p.xml_text.push(ext)
+    let half = p.xml_kind == "half-diminished"
+    // Degrees that the kind doesn't imply.
+    let added: Vec<str> = []
+    match ext {
+        "2" | "4" => {
+            added.push(ext.clone())
+            p.xml_text = p.xml_text.replace(ext, "")
+            p.take(if ext == "2" { 2 } else { 5 })
+        }
+        "5" => {
+            p.xml_kind = "power"
+            p.drop_note(p.third_key())
+        }
+        "6" => {
+            if sixth { p.xml_kind.push("-sixth") } else { added.push("6") }
+            p.take(9)
+        }
+        "7" => {
+            if seventh { p.xml_kind.push("-seventh") } else if !half { added.push("7") }
+            p.take(seventh_key)
+        }
+        "9" | "11" | "13" => {
+            let degrees: [str; 3] = ["9", "11", "13"]
+            let count: u64 = if ext == "9" { 1 } else if ext == "11" { 2 } else { 3 }
+            let keys: [i32; 3] = [2, 5, 9]
+            p.take(seventh_key)
+            for i in 0..count { p.take(keys[i]) }
+            if any {
+                p.xml_kind.push(if ext == "9" { "-ninth" } else if ext == "11" { "-11th" } else { "-13th" })
+            } else {
+                if seventh { p.xml_kind.push("-seventh") } else if !half { added.push("7") }
+                for i in 0..count { added.push(degrees[i].clone()) }
+                p.correct_xml_text(if seventh { "7" } else { "" })
+            }
+        }
+        "69" | "6,9" | "6/9" => {
+            if sixth { p.xml_kind.push("-sixth") } else { added.push("6") }
+            added.push("9")
+            p.correct_xml_text(if sixth { "6" } else { "" })
+            p.extension = "69"
+            p.take(9)
+            p.take(2)
+        }
+        _ => {}
+    }
+    for d in added { p.xml_degrees.push("add$d") }
+    if p.xml_kind == "dominant-seventh" { p.xml_kind = "dominant" }
+    p.skip_trailing(mut r, .Extension)
+}
+
+fn ChordName.third_key(p: ChordName) -> i32 { if p.quality == "minor" { 3 } else { 4 } }
+
+fn ChordName.seventh_key(p: ChordName) -> i32 {
+    if p.quality == "major" { 11 } else if p.quality == "diminished" { 9 } else { 10 }
+}
+
+/// "#" and "b" for the many ways to write them, "major" likewise.
+priv fn plain_sign(word: str, lower: str) -> str {
+    if is_raise(lower) { return "#" }
+    if is_lower(lower) { return "b" }
+    if word == "M" || is_major(lower) { return "major" }
+    lower.clone()
+}
+
+/// What `read_modifiers` keeps between modifiers.
+struct ModifierState {
+    /// Of the chord before any modifier changed its quality.
+    third: i32
+    seventh: i32
+    degrees: Vec<ChordDegree> = []
+    suspended: bool = false
+}
+
+fn ChordName.read_modifiers(mut p: ChordName, mut r: NameReader, name: str) {
+    let state = ModifierState { third: p.third_key(), seventh: p.seventh_key() }
+    // "add" or "sus" has been read, and what follows is its argument.
+    let adding = false
+    let suspending = false
+    while r.more() {
+        while r.more() && one_of(r.peek(), LEADING) {
+            r.at += 1
+            p.add_token(r.since(r.at - 1), .Modifier)
+            p.xml_parens = true
+        }
+        let start = r.at
+        let initial: u64 = 0
+        while r.more() && !digit(r.peek()) && !one_of(r.peek(), SPECIAL) {
+            r.at += 1
+            if is_modifier(std.text.lower(r.since(start))) { initial = r.at }
+        }
+        if !r.more() && r.at == start { break }
+        // Two modifiers run together, as in "susb9".
+        if initial != 0 { r.at = initial }
+        let word = r.since(start)
+        let lower = std.text.lower(word)
+        // Their argument may have two parts, as in "addb9".
+        if lower == "add" {
+            p.add_token(word, .Modifier)
+            adding = true
+            continue
+        }
+        if lower == "sus" && r.more() {
+            p.add_token(word, .Modifier)
+            suspending = true
+            continue
+        }
+        while r.more() && r.peek() == 32 { r.at += 1 }
+        // A number up to 13; from the third digit on MuseScore no longer checks.
+        let from = r.at
+        while r.more() && digit(r.peek()) {
+            if r.at - from == 1 && (r.chars[from] != 49 || r.peek() > 51) { break }
+            r.at += 1
+        }
+        let number = r.since(from)
+        let suffix = r.text(r.at, std.num.min(r.at + 2, r.chars.len()))
+        if suffix == "st" || suffix == "nd" || suffix == "rd" || suffix == "th" { r.at += 2 } else { suffix = "" }
+
+        let sign = move lower
+        let value = number.clone()
+        if adding || suspending {
+            value = "${plain_sign(word, sign)}$value"
+            sign = if suspending { "sus" } else { "add" }
+        }
+        p.standardize(word, mut sign, mut value, state)
+        let m = "$sign$value$suffix"
+        if !m.is_empty() { p.modifiers.push(move m) }
+        p.add_token(word, .Modifier)
+        p.add_token(number, .Modifier)
+        p.add_token(suffix, .Modifier)
+        p.apply_modifier(mut state, name, word, number, sign, value)
+        p.skip_trailing(mut r, .Modifier)
+        adding = false
+        suspending = false
+    }
+    p.notes = add_degrees(p.notes, state.degrees)
+    // Something both added and altered, as in add9,altb9, is just added altered.
+    let altered: Vec<str> = []
+    for d in p.xml_degrees { if d.contains("alt") { altered.push(d.clone()) } }
+    for d in altered {
+        let plain = d.replace("altb", "add").replace("alt#", "add")
+        let kept: Vec<str> = []
+        for x in p.xml_degrees { if x != plain { kept.push(x.clone()) } }
+        if kept.len() == p.xml_degrees.len() { continue }
+        p.xml_degrees = move kept
+        for i in 0..p.xml_degrees.len() {
+            if p.xml_degrees[i] == d {
+                p.xml_degrees[i] = d.replace("alt", "add")
+                break
+            }
+        }
+    }
+}
+
+/// Brings a modifier to one spelling. Some turn out to be about the quality or extension of the chord.
+fn ChordName.standardize(mut p: ChordName, word: str, mut sign: str, mut value: str, state: ModifierState) {
+    if word == "M" || is_major(sign) {
+        sign = "major"
+    } else if sign == "omit" {
+        sign = "no"
+    } else if sign == "sus" && value.is_empty() {
+        value = "4"
+    } else if is_augmented(sign) && value.is_empty() {
+        if p.quality == "dominant" && p.extension == "7" {
+            p.quality = "augmented"
+            p.xml_kind = "augmented-seventh"
+            p.xml_text = "${p.extension}$word"
+            p.drop_note(7)
+            p.take(8)
+            sign = ""
+        } else {
+            sign = "#"
+            value = "5"
+        }
+    } else if is_diminished(word) {
+        p.quality = "diminished"
+        p.xml_kind = "diminished"
+        p.xml_text = "${p.extension}$word"
+        p.drop_note(4)
+        p.take(3)
+        p.drop_note(7)
+        p.take(6)
+        sign = ""
+    } else if (is_lower(sign) || is_raise(sign)) && value.is_empty() {
+        // Applies to the extension, as in "5b" or "9#".
+        value = p.extension.clone()
+        p.xml_kind = if p.quality == "dominant" { "major" } else { p.quality.clone() }
+        p.xml_text = p.xml_text.replace(p.extension, "")
+        if p.extension == "5" { p.take(state.third) } else { p.drop_note(state.seventh) }
+        if p.quality == "dominant" { p.quality = "major" }
+        p.extension = ""
+        sign = if is_lower(sign) { "b" } else { "#" }
+    } else if is_lower(sign) {
+        sign = "b"
+    } else if is_raise(sign) {
+        sign = "#"
+    }
+}
+
+fn ChordName.add_xml_degrees(mut p: ChordName, degrees: [str]) { for d in degrees { p.xml_degrees.push(d.clone()) } }
+
+/// Adds up what a modifier means.
+fn ChordName.apply_modifier(mut p: ChordName, mut state: ModifierState, name: str, word: str, number: str, sign: str, value: str) {
+    let d = std.num.min(whole_number(value), 13)
+    let high = p.extension == "11" || p.extension == "13"
+    match sign {
+        "add" => {
+            if d != 0 {
+                state.degrees.push(ChordDegree { value: d, change: .Add })
+            } else if !value.is_empty() {
+                let shown = value.clone()
+                let n = whole_number(number)
+                if is_raise(word) || word == "M" || is_major(std.text.lower(word)) {
+                    if n == 7 {
+                        p.take(11)
+                        shown = "#7"
+                    } else if is_raise(word) {
+                        state.degrees.push(ChordDegree { value: n, alter: 1, change: .Add })
+                    }
+                } else if is_lower(word) {
+                    if n == 7 { p.take(10) } else { state.degrees.push(ChordDegree { value: n, alter: -1, change: .Add }) }
+                } else if n != 0 {
+                    state.degrees.push(ChordDegree { value: n, change: .Add })
+                }
+                p.xml_degrees.push("add$shown")
+                return
+            }
+            p.xml_degrees.push("add$value")
+        }
+        "no" => {
+            p.xml_degrees.push("sub$value")
+            if d != 0 { state.degrees.push(ChordDegree { value: d, change: .Subtract }) }
+        }
+        "sus" => {
+            // The kind is suspended, and the extension turns into added degrees.
+            if value == "4" { p.xml_kind = "suspended-fourth" }
+            if value == "2" { p.xml_kind = "suspended-second" }
+            p.xml_text = "$word$number"
+            let seventh = p.extension == "7" || p.extension == "9" || high
+            if seventh {
+                p.xml_degrees.push(if p.quality == "major" { "add#7" } else { "add7" })
+                // For programs that don't put names together well.
+                p.xml_text = "${p.extension}${p.xml_text}"
+            }
+            if p.extension == "9" || high { p.xml_degrees.push("add9") }
+            if high { p.xml_degrees.push("add11") }
+            if p.extension == "13" { p.xml_degrees.push("add13") }
+            state.suspended = true
+            p.drop_note(state.third)
+            if d != 0 { p.take(DEGREES[d.to_u64()]) }
+            if !seventh && !p.extension.is_empty() { p.xml_degrees.push("add${p.extension}") }
+        }
+        "major" => {
+            if p.xml_kind.starts_with("minor") {
+                p.xml_kind = "major-minor"
+                if p.extension == "9" || value == "9" { p.add_xml_degrees(["add9"]) }
+                if p.extension == "11" || value == "11" { p.add_xml_degrees(["add9", "add11"]) }
+                if p.extension == "13" || value == "13" { p.add_xml_degrees(["add9", "add11", "add13"]) }
+                p.xml_text = "${p.xml_text}$word$number"
+                p.correct_xml_text("7")
+            }
+            p.drop_note(10)
+            p.take(11)
+            if d != 0 && d != 7 { state.degrees.push(ChordDegree { value: d, change: .Add }) }
+        }
+        "alt" => {
+            p.add_xml_degrees(["altb5", "add#5", "addb9", "add#9"])
+            p.drop_note(7)
+            let altered: [i32; 4] = [6, 8, 1, 3]
+            for k in 0..4 { p.take(altered[k]) }
+        }
+        "blues" => {
+            p.xml_degrees.push(if high { "alt#9" } else { "add#9" })
+            p.take(3)
+        }
+        "lyd" => {
+            p.xml_degrees.push(if p.extension == "13" { "alt#11" } else { "add#11" })
+            p.take(6)
+        }
+        "phryg" => {
+            if !p.xml_kind.starts_with("minor") { p.xml_kind = "minor-seventh" }
+            p.xml_degrees.push(if high { "altb9" } else { "addb9" })
+            p.xml_text.push(word)
+            p.notes = notes_from_names("C Db Eb G Bb")
+        }
+        "tristan" => {
+            p.xml_kind = "Tristan"
+            p.xml_text = word.clone()
+            p.notes = notes_from_names("C F# A# D#")
+        }
+        "" => {
+            if !value.is_empty() {
+                p.xml_degrees.push("add$value")
+                state.degrees.push(ChordDegree { value: d, change: .Add })
+            }
+        }
+        "b" | "#" => {
+            let in_kind = (value == "4" && p.xml_kind == "suspended-fourth") || value == "5" || (value == "9" && high) || (value == "11" && p.extension == "13")
+            p.xml_degrees.push("${if in_kind { "alt" } else { "add" }}$sign$value")
+            if p.notes & note_bit(DEGREES[d.to_u64()]) != 0 && !(state.suspended && d == 11) {
+                state.degrees.push(ChordDegree { value: d, change: .Subtract })
+            }
+            let up = sign == "#"
+            if d == 7 { p.take(if up { 11 } else { 10 }) } else { state.degrees.push(ChordDegree { value: d, alter: if up { 1 } else { -1 }, change: .Add }) }
+        }
+        _ => {
+            p.understandable = false
+            if name.starts_with(word) {
+                // Unknown from the very start.
+                p.xml_kind = "other"
+                p.xml_text = word.clone()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// Height of a part of a name over the root, in cap heights (`ChordList::position`). `stack` tells the place of a
+/// modifier in a column of several: how many are under it, and how many there are.
+fn ChordListStyle.shift(s: ChordListStyle, class: ChordTokenClass, superscript: bool, stack: Option<(u64, u64)>) -> f64 {
+    match class {
+        .Extension => s.extension_adjust
+        .Modifier => {
+            let y = s.modifier_adjust
+            if superscript { return y + 0.15 }
+            let .Some(at) = stack else { return y }
+            let spacing = 0.4
+            let height = s.modifier_mag * s.stacked_modifier_mag
+            let n = at.1.to_f64()
+            y + (n * height + (n - 1.0) * height * spacing) / 2.0 - at.0.to_f64() * height * (1.0 + spacing)
+        }
+        _ => 0.0
+    }
+}
+
+priv fn starts_with_sign(s: str) -> bool { s.starts_with("b") || s.starts_with("#") }
+
+/// How to draw this chord (`ParsedChord::renderList`), with several modifiers on top of each other if `stacked`.
+pub fn ChordName.ops(p: ChordName, l: ChordList, stacked: bool) -> Vec<ChordOp> {
+    let ops: Vec<ChordOp> = []
+    let count = p.modifiers.len()
+    let stack = count > 1 && stacked
+    let superscript = !stack && l.style.preset is .Jazz
+    // A single "sus" or "add" stays beside its degrees.
+    let holders: u64 = 0
+    for m in p.modifiers { if m.contains("sus") || m.contains("add") { holders += 1 } }
+    let hold = (stack || superscript) && holders == 1
+
+    let mod_index: u64 = 0
+    let adjust = l.auto_adjust
+    let first = true
+    let closing = false
+    for i in 0..p.tokens.len() {
+        let tok = p.tokens[i]
+        let n = tok.text.clone()
+        if hold && (n == "/" || n == "," || n == "\\") { continue }
+        let held = hold && (n == "sus" || n == "add")
+        let in_stack = stack && !held
+        let is_super = superscript && !held
+        let current = if count > 1 && mod_index < count { p.modifiers[mod_index].clone() } else { "" }
+        if hold && in_stack && mod_index == 0 { current = current.replace("sus", "").replace("add", "") }
+        let ends = mod_index + 1 != count && current.ends_with(n)
+
+        // The definition for this class of token, or the last one for all.
+        let found: Option<u64> = .None
+        let exact = false
+        for k in 0..l.tokens.len() {
+            if !l.tokens[k].names.contains(n) { continue }
+            if l.tokens[k].class == tok.class {
+                found = .Some(k)
+                exact = true
+                break
+            }
+            if l.tokens[k].class is .All { found = .Some(k) }
+        }
+        let y = if adjust { l.style.shift(if exact { tok.class } else { .All }, is_super, if in_stack { .Some((count - 1 - std.num.min(mod_index, count - 1), count)) } else { .None }) } else { 0.0 }
+        let shifted = !ms_geom.real_null(y)
+        let is_mod = tok.class is .Modifier
+        if is_mod {
+            // MuseScore stops adjusting at the first modifier that needs none.
+            if !shifted && !held { adjust = false }
+            if l.style.exclude_modifiers && mod_index == 0 { ops.push(.StopAlign) }
+            if in_stack {
+                if first {
+                    ops.push(.Move { x: 0.15, y: 0.0, scaled: false })
+                    first = false
+                }
+                // Closing parentheses aren't in `modifiers`; the next line starts after them.
+                if ends && i + 1 < p.tokens.len() && p.tokens[i + 1].text == ")" { closing = true }
+                // Lines remember where they start, so that their degrees are aligned whatever accidentals they have.
+                let next = if mod_index + 1 < count { p.modifiers[mod_index + 1].clone() } else { "" }
+                let next_sign = starts_with_sign(next)
+                if current.starts_with("sus") || current.starts_with("add") {
+                    if n.starts_with("sus") || n.starts_with("add") { ops.push(.Push) }
+                } else if starts_with_sign(n) && next_sign {
+                    ops.push(.Push)
+                } else if !starts_with_sign(current) {
+                    ops.push(.Push)
+                    if next_sign { ops.push(.Skip { name: without_digits(next) }) }
+                } else if !next_sign && !starts_with_sign(n) {
+                    ops.push(.Push)
+                }
+            }
+            if in_stack || is_super {
+                ops.push(.Scale { by: l.style.stacked_modifier_mag })
+                ops.push(.Push)
+                ops.push(.XHeight { up: true, scaled: false })
+            }
+        }
+        if shifted { ops.push(.Move { x: 0.0, y, scaled: false }) }
+        match found {
+            .Some(k) => { for o in l.tokens[k].ops { ops.push(o.clone()) } }
+            .None => { ops.push(.Text { name: n.clone() }) }
+        }
+        if shifted { ops.push(.Move { x: 0.0, y: -y, scaled: false }) }
+        if is_mod && (in_stack || is_super) {
+            ops.push(.Pop { x: false, y: true })
+            ops.push(.Scale { by: 1.0 / l.style.stacked_modifier_mag })
+            if in_stack && ends != closing {
+                mod_index += 1
+                closing = false
+                ops.push(.Pop { x: true, y: false })
+            }
+        }
+    }
+    ops
+}
