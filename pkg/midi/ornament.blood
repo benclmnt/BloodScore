@@ -1,0 +1,154 @@
+namespace ms_midi
+
+// compatmidirenderinternal.h, excursions. A prefix or suffix can tie
+// adjacent equal degrees. Only the body repeats and its final stroke
+// sustains any spare time. The longest excursion has eight degrees.
+@derive(Copy)
+priv struct Excursion {
+    steps: [i8; 8] = [0; 8]
+    prefix: u64 = 0
+    body: u64 = 0
+    suffix: u64 = 0
+    repeat: bool = false
+    unit: i64 = 0
+}
+
+priv fn pattern(unit: i64, prefix: [i8], body: [i8], repeat: bool, suffix: [i8]) -> Excursion {
+    let e = Excursion { prefix: prefix.len(), body: body.len(), suffix: suffix.len(), repeat, unit }
+    for i in 0..prefix.len() { e.steps[i] = prefix[i] }
+    for i in 0..body.len() { e.steps[e.prefix + i] = body[i] }
+    for i in 0..suffix.len() { e.steps[e.prefix + e.body + i] = suffix[i] }
+    e
+}
+
+priv fn excursion(sym: ms_score.SymId, baroque: bool) -> Excursion {
+    let slow = ms_score.DIVISION.to_i64() / 4
+    let fast = slow / 2
+    match sym {
+        .OrnamentTurn | .OrnamentPrallMordent => pattern(fast, [], [1,0,-1,0], false, [])
+        .OrnamentTurnInverted | .OrnamentTurnSlash => pattern(fast, [], [-1,0,1,0], false, [])
+        .OrnamentTrill if baroque => pattern(fast, [1,0], [1,0], true, [])
+        .OrnamentTrill => pattern(fast, [0,1], [0,1], true, [])
+        .BrassMuteClosed if baroque => pattern(fast, [0,-1], [0,-1], true, [])
+        .OrnamentMordent => pattern(fast, [], [0,-1,0], false, [])
+        .OrnamentShortTrill if baroque => pattern(fast, [1,0,1], [0], false, [])
+        .OrnamentShortTrill => pattern(fast, [], [0,1,0], false, [])
+        .OrnamentTremblement => pattern(fast, [1,0], [1,0], false, [])
+        .BrassMuteClosed | .OrnamentPrecompSlide => pattern(fast, [], [0], false, [])
+        .OrnamentLinePrall => pattern(fast, [2,2,2], [1,0], true, [])
+        .OrnamentUpPrall => pattern(slow, [-1,0], [1,0], true, [1,0])
+        .OrnamentUpMordent => pattern(slow, [-1,0], [1,0], true, [-1,0])
+        .OrnamentPrecompMordentUpperPrefix => pattern(slow, [1,1,1,0], [1,0], true, [])
+        .OrnamentDownMordent => pattern(slow, [1,1,1,0], [1,0], true, [-1,0])
+        .OrnamentPrallUp => pattern(slow, [1,0], [1,0], true, [-1,0])
+        .OrnamentPrallDown => pattern(slow, [1,0], [1,0], true, [-1,0,0,0])
+        _ => Excursion {}
+    }
+}
+
+priv fn visible_staff(s: ms_score.Score, chord: ms_score.ItemId) -> u64 {
+    let staff = s.staff_of(chord)
+    let moved = staff.to_i64() + s.chord_rest(chord).staff_move.to_i64()
+    if moved >= 0 && moved.to_u64() < s.staves.len() { moved.to_u64() } else { staff }
+}
+
+priv fn display_step(s: ms_score.Score, note: ms_score.ItemId) -> (i32,i32,i32) {
+    let n = s.note(note)
+    let pitch = n.pitch
+    let tpc = n.tpc1
+    let staff = s.staff_of(note)
+    if !s.concert_pitch && !s.part_of(staff).instruments.is_empty() {
+        pitch -= s.instrument(staff, s.tick(note)).transpose.chromatic
+        tpc = n.tpc2
+    }
+    if !ms_score.tpc_valid(tpc) { tpc = ms_score.pitch_to_tpc(pitch, s.key(staff, s.tick(note)), ms_score.SPELL_NEAREST) }
+    (ms_score.staff_step(pitch, tpc), pitch, ms_score.tpc_alter(tpc))
+}
+
+priv fn remember_accidentals(s: ms_score.Score, id: ms_score.ItemId, staff: u64, mut state: ms_score.AccidentalState) {
+    if visible_staff(s, id) != staff { return }
+    let note = s.first_child(id)
+    for _ in 0..s.chord_rest(id).notes {
+        let n = s.note(note)
+        if !n.tie_back.ok() || n.accidental.ok() {
+            let pos = display_step(s, note)
+            state.set(pos.0, pos.2, false)
+        }
+        note = s.next(note)
+    }
+}
+
+// Measure::findAccidental stops *before* the ornament's segment. Include
+// every voice in the part and respect cross-staff moves and grace chords.
+priv fn ornament_state(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.AccidentalState {
+    let staff = visible_staff(s, id)
+    let part = s.part_of(staff)
+    let bar = s.measure_of(id)
+    let tick = s.measure(bar).tick
+    let key = s.key(staff, tick)
+    let state = if ms_score.at_index(s.staves[staff].keys, tick) is .Some(i) {
+        ms_score.AccidentalState.new(s.key_sigs[s.at(s.staves[staff].keys[i].value)], key)
+    } else { ms_score.AccidentalState.new(ms_score.KeySig {}, key) }
+    let stop = s.segment_of(id)
+    let seg = s.first_segment(bar, ms_score.SEG_CHORD_REST)
+    while seg.ok() && seg != stop {
+        for tr in (part.staff * ms_score.VOICES)..((part.staff + part.staves) * ms_score.VOICES) {
+            let c = s.el(seg, tr)
+            if !c.ok() || !(s.kind(c) is .Chord) { continue }
+            let grace = s.after_notes(c)
+            while grace.ok() && s.kind(grace) is .Chord {
+                remember_accidentals(s, grace, staff, mut state)
+                grace = s.next(grace)
+            }
+            remember_accidentals(s, c, staff, mut state)
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    state
+}
+
+// CompatMidiRender::renderNoteArticulation: preserve the two separate
+// truncations (ticks -> thousandths -> ticks), even for a short trill.
+priv fn play_ornament(s: ms_score.Score, note: ms_score.ItemId, e: Excursion, grace_count: u64, g: Gesture, map: VelocityMap, mut lane: Lane, tie: i64) -> bool {
+    let total = g.ticks + tie
+    let required = (e.prefix + e.body + e.suffix + grace_count).to_i64()
+    let rate = (s.tempo.tempo(g.tick.to_i32()) * s.tempo.speed * ms_score.DIVISION.to_f64()).to_i64()
+    let minimum = std.num.max(1, rate / 64)
+    let unit = e.unit
+    while unit > rate / 8 { unit /= 2 }
+    unit = std.num.min(std.num.max(unit, minimum), total / required)
+    if unit < minimum { return false }
+    let repeats = if e.repeat { 1 + (total / unit - required) / e.body.to_i64() } else { 1 }
+    let body = repeats * e.body.to_i64()
+    let end = e.prefix.to_i64() + body
+    let count = end + e.suffix.to_i64()
+    let sustain = total - (count + grace_count.to_i64()) * unit
+    let pitch = s.playing_pitch(note)
+    let pos = display_step(s, note)
+    let state = ornament_state(s, s.parent(note))
+    let start: i64 = 0
+    let i: i64 = 0
+    while i < count {
+        let at = if i < e.prefix.to_i64() { i.to_u64() }
+            else if i < end { e.prefix + (i.to_u64() - e.prefix) % e.body }
+            else { e.prefix + e.body + (i - end).to_u64() }
+        let degree = e.steps[at].to_i32()
+        let duration = unit
+        // Collapse runs in the prefix and suffix, never across a boundary.
+        let limit = if i < e.prefix.to_i64() { e.prefix } else if i >= end { e.prefix + e.body + e.suffix } else { 0 }
+        let k = at + 1
+        while k < limit && e.steps[k] == e.steps[at] {
+            duration += unit
+            i += 1
+            k += 1
+        }
+        if i + 1 == end { duration += sustain }
+        let step = pos.0 + degree
+        let shift = if degree == 0 { 0 } else { ms_score.step_pitch(step, 0) + state.at(step) - pos.1 }
+        let stroke = Stroke { start: start * 1000 / g.ticks, length: duration * 1000 / g.ticks }
+        g.play(mut lane, map, std.num.clamp(pitch + shift, 0, 127).to_u8(), stroke, if i + 1 == count { tie } else { 0 })
+        start += duration
+        i += 1
+    }
+    true
+}
