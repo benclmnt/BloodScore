@@ -22,7 +22,11 @@ priv fn mapping(s: ms_score.Score) -> Routing {
     let at: u64 = 0
     for part in s.parts {
         r.first.push(at)
-        at += part.midi_channels()
+        let end = at + part.midi_channels()
+        // ExportMidi writes track.outPort (the part's primary channel)
+        // again for each patch, not the patch's own playback port.
+        for j in at + 1..end { r.ports[j] = r.ports[at] }
+        at = end
     }
     r
 }
@@ -328,8 +332,41 @@ priv fn plan_chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instru
     ChordPlan { g: move g, stroke, arp, next, second, interval, ornament, grace_count }
 }
 
+// Chord::sortNotes orders percussion by descending staff line, then pitch.
+// Playback can precede layout, so derive this order from the kit without
+// rearranging the score. Cache lines and reuse scratch per staff.
+priv struct DrumOrder {
+    instrument: u64 = std.u64.MAX
+    lines: [i32; 128] = [0; 128]
+    notes: Vec<ms_score.ItemId> = []
+}
+
+priv fn DrumOrder.arrange(mut order: DrumOrder, s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, index: u64) {
+    order.notes.clear()
+    let count = s.chord_rest(id).notes.to_u64()
+    if !inst.use_drumset || count < 2 { return }
+    if order.instrument != index {
+        order.instrument = index
+        order.lines = [0; 128]
+        if inst.drumset is .Some(kit) {
+            for p in 0..128 { if kit.has(p.to_i32()) { order.lines[p] = kit.drums[p].line } }
+        }
+    }
+    let note = s.first_child(id)
+    let lines = order.lines
+    for _ in 0..count {
+        order.notes.push(note)
+        note = s.next(note)
+    }
+    order.notes.sort_by { a, b =>
+        let pa = std.num.clamp(s.note(a).pitch, 0, 127).to_u64()
+        let pb = std.num.clamp(s.note(b).pitch, 0, 127).to_u64()
+        lines[pb].cmp(lines[pa])
+    }
+}
+
 // Return the second chord if its notes were already rendered by a tremolo.
-priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing) -> ms_score.ItemId {
+priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing, ordered: [ms_score.ItemId]) -> ms_score.ItemId {
     let map = track.velocity
     let staff = s.staff_of(id)
     let cr = s.chord_rest(id)
@@ -371,7 +408,8 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
     for i in 0..std.num.max(count, other_count) {
         // CompatMidiRender::renderTremolo attaches any extra pitches of
         // the second chord to the first note's event list.
-        if i >= count { note = s.first_child(id) }
+        if !ordered.is_empty() { note = ordered[if i < count { i } else { 0 }] }
+        else if i >= count { note = s.first_child(id) }
         let n = s.note(note)
         let gliss = s.child(note, .Glissando)
         if i < count && enabled(s, note) {
@@ -495,14 +533,15 @@ priv fn render_harmonies(s: ms_score.Score, seg: ms_score.ItemId, tr: u64, timel
     }
 }
 
-priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, map: TrackPlayback, mut r: Routing, options: Options, default_swing: ms_score.Swing) {
-    let staff = tr / ms_score.VOICES
+priv fn play_staff(s: ms_score.Score, staff: u64, timeline: ms_score.RepeatList, maps: [TrackPlayback], mut r: Routing, options: Options, default_swing: ms_score.Swing) {
+    let first = staff * ms_score.VOICES
     // NPlayEvent::isMuted returns false for SMF export in Studio 4.7.8.
     // playbackVoice and mixer mute flags must not remove a unison restrike.
     let part = s.part_of(staff)
     let base = r.first[s.staves[staff].part]
     let harmony = harmony_lane(part, base)
     let fallback = ms_score.Instrument {}
+    let order = DrumOrder {}
     let last = ms_score.NO_ITEM
     for run in timeline.segments {
         for i in run.first..run.limit {
@@ -513,19 +552,27 @@ priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, ma
             if m == written { last = m }
             else { offset += s.measure(written).tick.sub(s.measure(m).tick).ticks().to_i64() }
             let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
-            let consumed = ms_score.NO_ITEM
+            let consumed = [ms_score.NO_ITEM; 4]
             while seg.ok() {
-                if harmony is .Some(index) { render_harmonies(s, seg, tr, timeline, offset, map.velocity, mut r.lanes[index]) }
-                let id = s.el(seg, tr)
-                if id.ok() && id != consumed && s.kind(id) is .Chord {
+                // doCollectMeasureEvents visits segments before voices.
+                // This also determines the order of simultaneous note-offs
+                // whose attacks were on different beats and voices.
+                if harmony is .Some(index) {
+                    for tr in first..first + ms_score.VOICES { render_harmonies(s, seg, tr, timeline, offset, maps[tr].velocity, mut r.lanes[index]) }
+                }
+                for voice in 0..ms_score.VOICES {
+                    let tr = first + voice
+                    let id = s.el(seg, tr)
+                    if !id.ok() || id == consumed[voice] || s.kind(id) != .Chord { continue }
                     let tick = s.tick(seg)
                     if part.instruments.is_empty() {
-                        consumed = chord(s, id, fallback, tick, offset, map, mut r.lanes[base], options, default_swing)
+                        consumed[voice] = chord(s, id, fallback, tick, offset, maps[tr], mut r.lanes[base], options, default_swing, [])
                     } else {
                         let index = ms_score.at_index(part.instruments, tick) ?? 0
                         let lane = instrument_lane(part, base, index)
-                        let inst = part.instruments[index].value
-                        consumed = chord(s, id, inst, tick, offset, map, mut r.lanes[lane], options, default_swing)
+                        let inst: view ms_score.Instrument = part.instruments[index].value
+                        order.arrange(s, id, inst, index)
+                        consumed[voice] = chord(s, id, inst, tick, offset, maps[tr], mut r.lanes[lane], options, default_swing, order.notes)
                     }
                 }
                 seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
@@ -585,10 +632,7 @@ pub fn render_timed(s: ms_score.Score, options: Options) -> (File, f64) fails { 
     for staff in 0..s.staves.len() {
         let link = s.staves[staff].link
         if link != 0 && (primary.lookup(link) ?? staff) != staff { continue }
-        for voice in 0..ms_score.VOICES {
-            let tr = staff * ms_score.VOICES + voice
-            play_track(s, tr, timeline, maps[tr], mut r, options, default_swing)
-        }
+        play_staff(s, staff, timeline, maps, mut r, options, default_swing)
     }
     // CompatMidiRendererInternal::renderSpanners uses written ticks and
     // the staff's primary instrument channel, unlike note-attached bends.
