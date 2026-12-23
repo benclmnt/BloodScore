@@ -19,14 +19,20 @@ def lines(el, depth, out):
         return
     if el.tag == "text":
         s = ET.tostring(el, encoding="unicode").strip()
-        out.append("  " * depth + s.replace('<font face="Edwin"/>', "").replace('<font face="FreeSerif"/>', ""))
+        out.append("  " * depth + s.replace('<font face="Edwin" />', "").replace('<font face="FreeSerif" />', ""))
         return
     attrs = "".join(' %s="%s"' % kv for kv in el.attrib.items())
     if len(el) == 0:
         out.append("  " * depth + "<%s%s>%s" % (el.tag, attrs, (el.text or "").strip()))
         return
     out.append("  " * depth + "<%s%s>" % (el.tag, attrs))
+    last = None
     for c in el:
+        # The reference writes the end of a line twice where the layout made another segment at the last tick.
+        text = ET.tostring(c).strip()
+        if c.tag == "Spanner" and len(c) == 1 and c[0].tag == "prev" and text == last:
+            continue
+        last = text
         lines(c, depth + 1, out)
 
 
