@@ -170,6 +170,19 @@ priv fn neighbor_ticks(s: ms_score.Score, id: ms_score.ItemId) -> i64 {
     if id.ok() { s.actual_ticks(id).ticks().to_i64() } else { 0 }
 }
 
+priv fn note_gesture(s: ms_score.Score, note: ms_score.ItemId, g: Gesture) -> Gesture {
+    let play = g
+    if s.item(note).props != 0 {
+        if s.get_bool(note, .Dead) {
+            let speed = s.tempo.tempo(g.tick.to_i32()) * s.tempo.speed
+            play.dead_limit = (speed * ms_score.DIVISION.to_f64() * 0.05).to_i64()
+        }
+        play.user_velocity = s.get_int(note, .UserVelocity)
+        play.velo_type = ms_score.VeloType.from_int(s.get_int(note, .VeloType)) ?? .OffsetVal
+    }
+    play
+}
+
 // Return the second chord if its notes were already rendered by a tremolo.
 priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, map: VelocityMap, mut lane: Lane, options: Options, default_swing: ms_score.Swing) -> ms_score.ItemId {
     let staff = s.staff_of(id)
@@ -182,11 +195,12 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         if a.name.is_empty() { g.gate = a.gate_time.to_i64(); break }
     }
     let stroke = Stroke {}
+    let next = s.next_chord_rest(id)
     let swing = if ms_score.at_index(s.staves[staff].swings, tick) is .Some(i) { s.staves[staff].swings[i].value } else { default_swing }
     if !cr.tuplet.ok() && swing.unit > 0 {
         let m = s.measure_of(id)
         let pos = s.segment(s.segment_of(id)).rtick.add(s.anacrusis_offset(m)).ticks().to_i64()
-        stroke = g.swing(pos, swing.unit.to_i64(), swing.ratio.to_i64(), neighbor_ticks(s, s.prev_chord_rest(id)), neighbor_ticks(s, s.next_chord_rest(id)))
+        stroke = g.swing(pos, swing.unit.to_i64(), swing.ratio.to_i64(), neighbor_ticks(s, s.prev_chord_rest(id)), neighbor_ticks(s, next))
     }
     let arp = ms_score.NO_ITEM
     let interval: i64 = 0
@@ -202,7 +216,6 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                 let step = std.num.max(1, ms_score.DIVISION.to_i64() >> (lines + cr.ty.hooks()).to_i64())
                 if s.kind(child) is .TremoloSinglechord { interval = step }
                 else if written >= step && written <= 1000 * step {
-                    let next = s.next_chord_rest(id)
                     if next.ok() && s.kind(next) is .Chord && s.measure_of(next) == s.measure_of(id) && s.chord_rest(next).notes > 0 {
                         second = next
                         interval = step
@@ -213,6 +226,15 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         child = s.next(child)
     }
     if arp.ok() { second = ms_score.NO_ITEM; interval = 0 }
+    let first = s.after_notes(id)
+    if first.ok() && s.kind(first) is .Chord {
+        let main = grace_notes(s, id, first, inst.use_drumset, g, map, mut lane)
+        stroke.start += main.start
+        stroke.length = main.length
+    }
+    if next.ok() && s.kind(next) is .Chord && written > 0 {
+        stroke.length -= grace_trail(s, next, written)
+    }
     let count = cr.notes.to_u64()
     let other_count = if second.ok() { s.chord_rest(second).notes.to_u64() } else { 0 }
     let other = if second.ok() { s.first_child(second) } else { ms_score.NO_ITEM }
@@ -224,16 +246,8 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         let n = s.note(note)
         let repeated = interval > 0 && (written / interval > 1 || (i < count && i < other_count))
         if enabled(s, note) && (repeated || !(n.tie_back.ok() && s.kind(n.tie_back) is .Tie)) {
-            let play = g
-            if s.item(note).props != 0 {
-                if s.get_bool(note, .Ghost) { play.gain *= 0.6 }
-                if s.get_bool(note, .Dead) {
-                    let speed = s.tempo.tempo(tick.ticks()) * s.tempo.speed
-                    play.dead_limit = (speed * ms_score.DIVISION.to_f64() * 0.05).to_i64()
-                }
-                play.user_velocity = s.get_int(note, .UserVelocity)
-                play.velo_type = ms_score.VeloType.from_int(s.get_int(note, .VeloType)) ?? .OffsetVal
-            }
+            let play = note_gesture(s, note, g)
+            if interval == 0 && !arp.ok() && s.item(note).props != 0 && s.get_bool(note, .Ghost) { play.gain *= 0.6 }
             let pitch = std.num.clamp(s.playing_pitch(note), 0, 127).to_u8()
             let last = if other_count > count && (i == 0 || i >= count) { i + 1 == other_count } else { true }
             let tie = if last && play.dead_limit < 0 && n.tie_for.ok() { tie_ticks(s, note) } else { 0 }
@@ -330,6 +344,10 @@ priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, ma
     }
 }
 
+priv fn tab_staff(staff: ms_score.Staff) -> bool {
+    !staff.types.is_empty() && staff.type_at(ms_score.FRACTION_ZERO).is_tab()
+}
+
 /// Render once for MIDI export or a synth event stream. Staff/key and
 /// tempo indexes must reflect the current score (Score.rebuild_timeline).
 pub fn render(s: ms_score.Score, options: Options) -> File fails { Error } {
@@ -356,10 +374,20 @@ pub fn render(s: ms_score.Score, options: Options) -> File fails { Error } {
     if ty is .VEighth | .V16th {
         default_swing = ms_score.Swing { unit: ty.fraction().ticks(), ratio: s.style.int(.SwingRatio) }
     }
-    let linked: Set<u32> = Set.new()
+    // Staff::isPrimaryStaff prefers the first non-tablature staff even
+    // if the tab came first. All linked staves still get track headers.
+    let primary: Map<u32, u64> = Map.new()
+    for i in 0..s.staves.len() {
+        let link = s.staves[i].link
+        if link == 0 { continue }
+        if primary.lookup(link) is .Some(first) {
+            if !tab_staff(s.staves[first]) || tab_staff(s.staves[i]) { continue }
+        }
+        primary.insert(link, i)
+    }
     for staff in 0..s.staves.len() {
         let link = s.staves[staff].link
-        if link != 0 && !linked.insert(link) { continue }
+        if link != 0 && (primary.lookup(link) ?? staff) != staff { continue }
         for voice in 0..ms_score.VOICES {
             let tr = staff * ms_score.VOICES + voice
             play_track(s, tr, timeline, maps[tr], mut r, options, default_swing)
