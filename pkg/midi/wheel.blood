@@ -1,0 +1,191 @@
+namespace ms_midi
+
+// PitchWheelSpecs in engraving/compat/midi/midicoreevent.h. Studio sets
+// a twelve-semitone RPN, but scales these effects by the *full* range.
+priv const WHEEL_RANGE: u8 = 12
+priv const WHEEL_CENTER: i32 = 8192
+priv const WHEEL_STEP: i64 = 10
+priv const BEND_TIME: i64 = 60
+
+@derive(Copy)
+priv struct WheelCurve {
+    start: i64
+    end: i64
+    // Parabola a*x*x + b (period 0), or vibrato amplitude a, offset b.
+    a: f32
+    b: f32
+    period: i32 = 0
+}
+
+priv struct Wheel {
+    staff: u64 = 0
+    curves: Vec<WheelCurve> = []
+}
+
+priv fn wheel_value(c: WheelCurve, tick: i64) -> i32 {
+    let scale = 2.0 * WHEEL_CENTER.to_f32() / WHEEL_RANGE.to_f32() / 100.0
+    let x = (tick - c.start).to_f32()
+    if c.period == 0 {
+        // Studio contracts the second multiply and add. Keep their joint
+        // result at full precision until rounding once to float.
+        let y = ((c.a * x).to_f64() * x.to_f64() + c.b.to_f64()).to_f32()
+        return (y * scale).to_i32()
+    }
+    let phase = (x / c.period.to_f32()).to_f64()
+    let wave = std.f64.asin(std.f64.sin(2.0 * std.f64.PI * phase))
+    ((c.a.to_f64() * 2.0 / std.f64.PI * wave + c.b.to_f64()) * scale.to_f64()).to_i32()
+}
+
+// getPlayTicksForBend stops before the first tied note carrying its own
+// bend. Otherwise it uses the end of the chain, irrespective of the gate.
+priv fn bend_duration(s: ms_score.Score, note: ms_score.ItemId) -> i64 {
+    let start = s.tick(note)
+    let last = note
+    let tie = s.note(note).tie_for
+    while tie.ok() && s.kind(tie) is .Tie {
+        let end = s.spanner(tie).end
+        if !end.ok() || !(s.kind(end) is .Note) || s.tick(end) <= s.tick(last) { break }
+        if s.child(end, .Bend).ok() { return s.tick(end).sub(start).ticks().to_i64() }
+        last = end
+        tie = s.note(end).tie_for
+    }
+    s.tick(last).add(s.actual_ticks(s.parent(last))).sub(start).ticks().to_i64()
+}
+
+priv fn collect_bend(mut wheel: Wheel, staff: u64, on: i64, duration: i64, points: [ms_score.PitchValue]) {
+    if duration <= 0 { return }
+    for i in 0..points.len() {
+        let p = points[i]
+        let from = std.num.clamp(p.time.to_i64(), 0, BEND_TIME)
+        let to = if i + 1 < points.len() { std.num.clamp(points[i + 1].time.to_i64(), 0, BEND_TIME) } else { BEND_TIME }
+        let start = on + from * duration / BEND_TIME
+        let end = on + to * duration / BEND_TIME
+        if end <= start { continue }
+        let a: f32 = 0.0
+        if i + 1 < points.len() {
+            // Keep sub-tick precision when computing the coefficient.
+            let x = from.to_f32() * duration.to_f32() / BEND_TIME.to_f32() - to.to_f32() * duration.to_f32() / BEND_TIME.to_f32()
+            a = (points[i + 1].pitch.to_f32() - p.pitch.to_f32()) / (x * x)
+        }
+        wheel.staff = staff
+        wheel.curves.push(WheelCurve { start, end, a, b: p.pitch.to_f32() })
+    }
+}
+
+priv fn collect_vibrato(mut wheel: Wheel, staff: u64, start: i64, stop: i64, ty: ms_score.VibratoType) {
+    let params: (i32, i32, i32) = match ty {
+        .GuitarVibrato => (0, 10, ms_score.DIVISION / 3)
+        .GuitarVibratoWide => (0, 20, ms_score.DIVISION * 2 / 5)
+        .VibratoSawtooth => (-12, 12, ms_score.DIVISION / 2)
+        .VibratoSawtoothWide => (-25, 25, ms_score.DIVISION / 2)
+        .None => return
+    }
+    // collectTicksForEffect supplies the inclusive last tick. Only whole
+    // periods are kept, so a vibrato doesn't finish midway through a wave.
+    let duration = stop - 1 - start
+    let period = params.2
+    if duration < period.to_i64() { return }
+    let end = start + duration - duration % period.to_i64()
+    wheel.staff = staff
+    wheel.curves.push(WheelCurve { start, end, a: (params.1 - params.0).to_f32(), b: params.0.to_f32(), period })
+}
+
+priv fn wheel_message(staff: u64, tick: i64, value: i32) -> Played {
+    Played { staff, tick, kind: 0xe0, a: (value & 127).to_u8(), b: (value >> 7).to_u8() }
+}
+
+// PitchWheelRenderer merges touching ranges and adds overlapping curves.
+// Once any function has ended, the reference forces an event every step
+// (including flat portions of later curves). Keep only live functions.
+priv fn wheel_events(mut wheel: Wheel) -> Vec<Played> fails { Error } {
+    let out: Vec<Played> = []
+    wheel.curves.sort_by { a, b => a.start.cmp(b.start) }
+    let active: Vec<u64> = []
+    let next: u64 = 0
+    let force = false
+    let remaining: i64 = 8000000
+    while next < wheel.curves.len() {
+        let start = wheel.curves[next].start
+        let end = wheel.curves[next].end
+        let limit = next + 1
+        while limit < wheel.curves.len() && wheel.curves[limit].start <= end {
+            end = std.num.max(end, wheel.curves[limit].end)
+            limit += 1
+        }
+        remaining -= (end - start + WHEEL_STEP - 1) / WHEEL_STEP
+        if remaining < 0 { fail .TooLarge }
+        let tick = start
+        let previous: i32 = -1
+        active.clear()
+        while tick < end {
+            while next < limit && wheel.curves[next].start <= tick { active.push(next); next += 1 }
+            let value = WHEEL_CENTER
+            let n: u64 = 0
+            for i in 0..active.len() {
+                let index = active[i]
+                let curve = wheel.curves[index]
+                if tick >= curve.end { force = true; continue }
+                active[n] = index
+                n += 1
+                value += wheel_value(curve, tick)
+            }
+            active.truncate(n)
+            value = std.num.clamp(value, 0, 2 * WHEEL_CENTER - 1)
+            if force || value != previous { out.push(wheel_message(wheel.staff, tick, value)) }
+            previous = value
+            tick += WHEEL_STEP
+        }
+        next = limit
+        force = true
+    }
+    out
+}
+
+// EventsHolder::mergePitchWheelEvents resets before each later attack,
+// even in a gap. At equal ticks ordinary note events precede the wheel.
+priv fn merge_wheel(mut lane: Lane) fails { Error } {
+    if lane.wheel.curves.is_empty() { return }
+    let events = wheel_events(mut lane.wheel)?
+    let next: u64 = 0
+    lane.played.sort_by { a, b => a.tick.cmp(b.tick) }
+    let count = lane.played.len()
+    for i in 0..count {
+        let e = lane.played[i]
+        if e.kind != 0x90 || e.b == 0 { continue }
+        while next < events.len() && events[next].tick < e.tick { next += 1 }
+        if next == 0 { continue }
+        let before = events[next - 1]
+        let tick = if e.tick - WHEEL_STEP > before.tick { e.tick - WHEEL_STEP } else { (e.tick + before.tick) / 2 }
+        lane.played.push(wheel_message(before.staff, tick, WHEEL_CENTER))
+    }
+    for e in events { lane.played.push(e) }
+}
+
+test "MidiExportEventsTests testBends1 quadratic attack, hold and reset before restrike" {
+    let xml = "<museScore version='3.01'><Score><Part><Staff/><Instrument><trackName>Electric Guitar</trackName><Channel><program value='27'/></Channel></Instrument></Part><Staff><Measure><voice><Chord><durationType>whole</durationType><Note><Bend><point time='0' pitch='0'/><point time='15' pitch='100'/><point time='60' pitch='100'/></Bend><pitch>62</pitch></Note></Chord></voice></Measure><Measure><voice><Chord><durationType>whole</durationType><Note><pitch>64</pitch></Note></Chord></voice></Measure></Staff></Score></museScore>"
+    let s = ms_mscx.read_mscx(ms_mscx.write_mscx(ms_mscx.read_mscx(xml)?))?
+    let f = render(s, Options {})?
+    let count: u64 = 0
+    for e in f.tracks[0].events {
+        if e.kind() != 0xe0 { continue }
+        let value = e.b.to_i32() * 128 + e.a.to_i32()
+        if count == 0 { assert e.tick == 0 && value == 8192 }
+        if count == 1 { assert e.tick == 20 && value == 8194 }
+        if e.tick >= 480 && e.tick < 1915 { assert value == 9557 }
+        if count == 191 { assert e.tick == 1915 && value == 8192 }
+        count += 1
+    }
+    assert count == 192
+}
+
+test "PitchWheelRenderer sums overlapping functions, stops vibrato at a whole period and clips" {
+    let wheel = Wheel {}
+    collect_vibrato(mut wheel, 0, 0, 480, .GuitarVibrato)
+    let waves = wheel_events(mut wheel)?
+    assert waves.len() == 32 && waves[4].tick == 40 && waves[4].a == 8 && waves[4].b == 65
+    assert waves[12].a == 120 && waves[12].b == 62
+    collect_bend(mut wheel, 0, 10, 50, [ms_score.PitchValue { time: 0, pitch: 600 }])
+    let overlap = wheel_events(mut wheel)?
+    assert overlap[1].tick == 10 && overlap[1].a == 127 && overlap[1].b == 127
+    assert overlap[2].tick == 60 && overlap[2].a == 68
+}
