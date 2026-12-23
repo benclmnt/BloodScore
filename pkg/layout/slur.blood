@@ -1,0 +1,321 @@
+namespace ms_layout
+
+// Slur geometry (`slurtielayout.cpp`): the default arc, and bending it until it clears the music under it.
+
+/// What the arc depends on besides its ends.
+@derive(Copy)
+pub struct SlurPlace {
+    pub autoplace: bool = true
+    /// Every chord under the slur is beamed on the slur's side: a flatter arc.
+    pub over_beams: bool = false
+    /// The half slur of a tapping symbol: fixed height in spaces, no collision checks.
+    pub tapping_height_sp: Option<f64> = .None
+    /// How collisions are resolved at each end: 0 keeps the end and bends the arc, 1 moves the end.
+    pub left_balance: f64 = 0.4
+    pub right_balance: f64 = 0.4
+}
+
+pub struct Slur {
+    pub curve: Curve = Curve {}
+    /// How far layout moved the ends. Kept while the user edits them, so they don't jump.
+    pub moved_start: ms_geom.Point = ms_geom.Point {}
+    pub moved_end: ms_geom.Point = ms_geom.Point {}
+}
+
+pub fn Slur.ends_edited(s: Slur) -> bool {
+    !(s.curve.start.off.is_null() && s.curve.end.off.is_null())
+}
+
+/// Moves an end that would sit on a staff line. In and out are in line distances.
+priv fn off_line(y: f64, style: CurveStyle, margin: f64) -> f64 {
+    if y <= -margin || y >= style.staff_lines.to_f64() - 1.0 + margin {
+        return 0.0
+    }
+    let into = y - y.floor()
+    let near_above = into < margin
+    let near_below = into > 1.0 - margin
+    if style.up {
+        if near_above {
+            -(into + margin)
+        } else if near_below {
+            -(into - (1.0 - margin))
+        } else {
+            0.0
+        }
+    } else if near_below {
+        1.0 - into + margin
+    } else if near_above {
+        margin - into
+    } else {
+        0.0
+    }
+}
+
+priv fn clear_staff_lines(mut c: Curve, style: CurveStyle) {
+    let dist = style.line_distance_sp * style.spatium
+    let margin = 0.175 + 0.5 * style.staff_line_width_sp * (style.spatium / dist)
+    c.start.at.y += off_line(c.start.at.y / dist, style, margin) * dist
+    c.end.at.y += off_line(c.end.at.y / dist, style, margin) * dist
+}
+
+/// The curve while it is being bent. `p2`, `p3` and `p4` (end and control points) are relative to `p1` and turned so
+/// that the original end lies on the x axis.
+struct Bend {
+    p1: ms_geom.Point
+    p2: ms_geom.Point
+    p3: ms_geom.Point
+    p4: ms_geom.Point
+    angle: f64
+    to_system: ms_geom.Transform
+}
+
+@derive(Copy)
+struct Hits {
+    left: bool = false
+    mid: bool = false
+    right: bool = false
+}
+
+/// The transform from curve to system coordinates.
+priv fn turned(p1: ms_geom.Point, angle: f64) -> ms_geom.Transform {
+    let t = ms_geom.Transform {}
+    t.translate(p1.x, p1.y)
+    t.rotate_radians(angle)
+    t
+}
+
+const BEND_STEPS: u64 = 30
+const BEND_POINTS: u64 = 20
+
+/// Which thirds of the curve touch the music, keeping `clearance` in the middle.
+priv fn find_hits(b: Bend, up: bool, clearance: f64, music: [ms_geom.ShapeElement]) -> Hits {
+    let hits = Hits {}
+    let shift = ms_geom.Point.new(0.0, clearance)
+    let line = ms_geom.Bezier.new(ms_geom.Point {}, b.p3.add(shift), b.p4.add(shift), b.p2)
+    let count = BEND_POINTS - 1
+    let from = b.to_system.map(line.p1)
+    for i in 0..count {
+        let to = b.to_system.map(line.point_at((i + 1).to_f64() / BEND_POINTS.to_f64()))
+        let part = if i < count / 3 { 0u64 } else if i < 2 * count / 3 { 1 } else { 2 }
+        let known = match part {
+            0 => hits.left,
+            1 => hits.mid,
+            _ => hits.right
+        }
+        if !known && touches(from, to, up, music) {
+            match part {
+                0 => { hits.left = true }
+                1 => { hits.mid = true }
+                _ => { hits.right = true }
+            }
+        }
+        from = to
+    }
+    hits
+}
+
+/// Whether the music reaches the piece of slur from `a` to `b`, from below for an upward slur and from above otherwise.
+@inline
+priv fn touches(a: ms_geom.Point, b: ms_geom.Point, up: bool, music: [ms_geom.ShapeElement]) -> bool {
+    if a.x == b.x {
+        return false
+    }
+    let top = std.f64.min(a.y, b.y)
+    let bottom = std.f64.max(a.y, b.y)
+    for e in music {
+        let r = e.rect
+        if r.w != 0.0 && r.right() > a.x && r.left() < b.x {
+            if up {
+                if std.f64.min(r.top(), r.bottom()) <= bottom {
+                    return true
+                }
+            } else if std.f64.max(r.top(), r.bottom()) >= top {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Bends the arc: an upward `step` is negative.
+priv fn bend_shape(mut b: Bend, hits: Hits, step: f64, place: SlurPlace) {
+    if hits.left {
+        let by = (1.0 - place.left_balance) * step / 2.0
+        b.p3 = b.p3.add(ms_geom.Point.new(-by.abs(), by))
+        b.p4 = b.p4.add(ms_geom.Point.new(by.abs(), by).div(2.0))
+    }
+    if hits.mid {
+        let by = ((1.0 - place.left_balance) * step + (1.0 - place.right_balance) * step) / 2.0
+        b.p3.y += by
+        b.p4.y += by
+    }
+    if hits.right {
+        let by = (1.0 - place.right_balance) * step / 2.0
+        b.p4 = b.p4.add(ms_geom.Point.new(by.abs(), by))
+        b.p3 = b.p3.add(ms_geom.Point.new(-by.abs(), by).div(2.0))
+    }
+}
+
+/// Moves the ends, which tilts the slur. Slurs steeper than 45 degrees are always pulled towards level.
+priv fn bend_ends(mut b: Bend, hits: Hits, step: f64, place: SlurPlace, up: bool, length_sp: f64) {
+    let steep = std.f64.PI / 4.0
+    let slant_limit = 5.0 * std.f64.PI / 180.0
+    let end = b.to_system.map(b.p2)
+    let slant = (end.y - b.p1.y) / (end.x - b.p1.x)
+    // A collision in the middle moves the end that makes the slur more level.
+    let level = hits.mid && slant.abs() > slant_limit && length_sp > 8.0
+    let ratio = slant.abs() / slant_limit
+    let left_is_outer = if up { slant > 0.0 } else { slant < 0.0 }
+    let right_is_outer = if up { slant < 0.0 } else { slant > 0.0 }
+    let turn = ms_geom.Point.new(b.angle.sin(), b.angle.cos())
+    if hits.left || hits.mid || b.angle < -steep {
+        let by = place.left_balance * step
+        if !hits.left && level {
+            by *= if left_is_outer { 1.0 / ratio } else { ratio }
+        }
+        let delta = turn.mul(by)
+        b.p1.y += by
+        b.p3 = b.p3.add(delta.mul(b.p2.x - b.p3.x).div(b.p2.x)).sub(delta)
+        b.p4 = b.p4.add(delta.mul(b.p2.x - b.p4.x).div(b.p2.x)).sub(delta)
+        b.p2 = b.p2.sub(delta)
+    }
+    if hits.right || hits.mid || b.angle > steep {
+        let by = place.right_balance * step
+        if !hits.right && level {
+            by *= if right_is_outer { 1.0 / ratio } else { ratio }
+        }
+        let delta = turn.mul(by)
+        b.p2 = b.p2.add(delta)
+        b.p3 = b.p3.add(delta.mul(b.p3.x).div(b.p2.x))
+        b.p4 = b.p4.add(delta.mul(b.p4.x).div(b.p2.x))
+    }
+}
+
+/// No slur is taller than it is wide, and its control points stay between its ends.
+priv fn keep_pretty(mut b: Bend, up: bool) {
+    let most = b.p2.x.abs()
+    let end_x = b.to_system.map(b.p2).x
+    let back = b.to_system.inverted()
+    b.p3 = back.map(held(b.to_system.map(limited(b.p3, most, up)), b.p1.x, end_x))
+    b.p4 = back.map(held(b.to_system.map(limited(b.p4, most, up)), b.p1.x, end_x))
+}
+
+priv fn limited(p: ms_geom.Point, most: f64, up: bool) -> ms_geom.Point {
+    ms_geom.Point.new(p.x, if up { std.f64.max(p.y, -most) } else { std.f64.min(p.y, most) })
+}
+
+priv fn held(p: ms_geom.Point, from: f64, to: f64) -> ms_geom.Point {
+    ms_geom.Point.new(std.f64.min(to, std.f64.max(from, p.x)), p.y)
+}
+
+/// Bends the arc and moves the ends in turn until nothing under the slur touches it.
+priv fn avoid_collisions(mut b: Bend, style: CurveStyle, place: SlurPlace, ends_edited: bool, music: [ms_geom.ShapeElement]) {
+    if music.len() == 0 {
+        return
+    }
+    let sign = if style.up { -1.0 } else { 1.0 }
+    let length_sp = (b.p2.x / style.spatium).abs()
+    let cos = b.angle.cos()
+    let clearance = -sign * std.f64.min(std.f64.max(0.04 * length_sp * (cos * cos), 0.1), 0.5) * style.spatium
+    let step = sign * 0.30 * style.spatium
+    if length_sp > 16.0 {
+        step = std.f64.min(step * (length_sp / 16.0), 1.5 * style.spatium)
+    }
+    for iter in 0..BEND_STEPS {
+        b.to_system = turned(b.p1, b.angle)
+        let hits = find_hits(b, style.up, clearance, music)
+        if iter % 2 == 0 {
+            bend_shape(mut b, hits, step, place)
+        } else if !ends_edited {
+            bend_ends(mut b, hits, step, place, style.up, length_sp)
+        }
+        keep_pretty(mut b, style.up)
+        if !(hits.left || hits.mid || hits.right) {
+            break
+        }
+    }
+}
+
+/// How wide the shoulder is, as a part of the length.
+priv fn shoulder_width(length_sp: f64) -> f64 {
+    if length_sp < 2.0 {
+        0.6
+    } else if length_sp < 10.0 {
+        0.5
+    } else if length_sp < 18.0 {
+        0.6
+    } else {
+        0.7
+    }
+}
+
+/// Shapes the slur between the ends in `s.curve`. `lift` is how far the user is dragging the shoulder, `music` what the
+/// slur has to clear, with its clearances added.
+pub fn Slur.compute_bezier(mut s: Slur, style: CurveStyle, place: SlurPlace, lift: ms_geom.Point, music: [ms_geom.ShapeElement]) {
+    if place.autoplace {
+        clear_staff_lines(mut s.curve, style)
+    }
+    let edited = s.ends_edited()
+    if edited {
+        s.curve.start.off = s.curve.start.off.add(s.moved_start)
+        s.curve.end.off = s.curve.end.off.add(s.moved_end)
+    }
+    let old1 = s.curve.start.pos()
+    let old2 = s.curve.end.pos()
+    let span = old2.sub(old1)
+    let angle = (span.y / span.x).atan()
+    let level = ms_geom.Transform {}
+    level.rotate_radians(-angle)
+    let to_system = turned(old1, angle)
+    let p2 = level.map(span)
+    let offset = level.map(lift)
+    let length_sp = p2.x / style.spatium
+    // The end can come before the start while the spacing isn't known yet.
+    if length_sp < 0.0 {
+        return
+    }
+
+    let height = if place.tapping_height_sp is .Some(h) {
+        h * style.spatium
+    } else {
+        (length_sp / 4.0).sqrt() * style.spatium * (if place.over_beams { 0.75 } else { 1.0 }) - offset.y
+    }
+    let y = if style.up { -height } else { height }
+    let width = shoulder_width(length_sp)
+    let x1 = (p2.x - p2.x * width) * 0.5 + offset.x
+    let p3 = ms_geom.Point.new(x1, y)
+    let p4 = ms_geom.Point.new(x1 + p2.x * width + offset.x, y)
+    let b = Bend {
+        p1: old1
+        p2
+        p3: p3.add(offset).add(level.map(s.curve.bezier1.off))
+        p4: p4.add(offset).add(level.map(s.curve.bezier2.off))
+        angle
+        to_system
+    }
+    s.curve.bezier1.off = s.curve.bezier1.off.add(lift)
+    s.curve.bezier2.off = s.curve.bezier2.off.add(lift)
+    if place.autoplace && place.tapping_height_sp.is_none() {
+        avoid_collisions(mut b, style, place, edited, music)
+    }
+
+    // The ends may have moved onto a staff line.
+    s.curve.start.at = b.p1.sub(s.curve.start.off)
+    s.curve.end.at = b.to_system.map(b.p2).sub(s.curve.end.off)
+    clear_staff_lines(mut s.curve, style)
+    let new1 = s.curve.start.pos()
+    let new2 = s.curve.end.pos()
+    let moved = level.map(new1.sub(b.p1))
+    let c1 = b.p3.sub(moved)
+    let c2 = b.p4.sub(moved)
+    s.moved_start = if edited { ms_geom.Point {} } else { new1.sub(old1) }
+    s.moved_end = if edited { ms_geom.Point {} } else { new2.sub(old2) }
+
+    let system = turned(new1, angle)
+    let end = level.map(new2.sub(new1))
+    s.curve.bezier1.at = system.map(c1).sub(s.curve.bezier1.off)
+    s.curve.bezier2.at = system.map(c2).sub(s.curve.bezier2.off)
+    s.curve.drag.at = system.map(end.mul(0.5))
+    s.curve.shoulder.at = system.map(c1.add(c2).mul(0.5))
+    s.curve.trace(c1, c2, end, system, style)
+}
