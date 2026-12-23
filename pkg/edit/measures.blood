@@ -1,0 +1,298 @@
+namespace ms_edit
+
+// Adding, removing and rewriting measures (MasterScore::insertMeasure, Score::deleteMeasures,
+// undoInsertTime, rewriteMeasures, cmdAddTimeSig and cmdRemoveTimeSig).
+
+/// A new, empty measure or frame at position `at` of the score. `settle` afterwards.
+fn Editor.new_measure(mut e: Editor, kind: ms_score.ElementType, at: u64, ticks: ms_score.Fraction, sig: ms_score.Fraction) -> ms_score.ItemId {
+    let list = e.s().measures.clone()
+    let m = e.doc.scores[e.view.cur].insert_measure(kind, at)
+    let gone = e.s().item(m).to_owned()
+    gone.flags |= ms_score.REMOVED
+    e.note_change(.Item { id: m, item: move gone })
+    e.note_change(.Measures(move list))
+    e.edit_bar(m) { mut b =>
+        b.ticks = ticks
+        b.timesig = sig
+    }
+    m
+}
+
+/// Takes the measures and frames at positions `[from, to)` out of the score.
+fn Editor.unlist_measures(mut e: Editor, from: u64, to: u64) {
+    let left: Vec<ms_score.ItemId> = []
+    for i in 0..e.s().measures.len() { if i < from || i >= to { left.push(e.s().measures[i]) } }
+    for i in from..to {
+        let m = e.s().measures[i]
+        e.edit_item(m) { mut x => x.flags |= ms_score.REMOVED }
+    }
+    e.flip(.Measures(move left))
+}
+
+/// Moves what is tied to time when `len` is added at `tick`, or taken out from there if negative. The
+/// measures from position `at` on are those that moved.
+fn Editor.insert_time(mut e: Editor, tick: ms_score.Fraction, len: ms_score.Fraction, at: u64) {
+    if len.is_zero() { return }
+    e.flip(.Shift { at, by: len })
+    let end = tick.sub(len)
+    let list = e.s().spanners.clone()
+    for id in list {
+        if e.s().spanner(id).tick2() < tick { continue }
+        let from = e.s().spanner(id).tick
+        let ticks = e.s().spanner(id).ticks
+        let to = from.add(ticks)
+        if len.num > 0 {
+            if (tick == from && e.s().kind(id) is .Volta) || (tick > from && tick < to) { e.set_span(id, from, ticks.add(len)) }
+            else if tick <= from { e.set_span(id, from.add(len), ticks) }
+        } else if from >= end { e.set_span(id, from.add(len), ticks) }
+        else if from >= tick && to <= end { e.remove_span(id) }
+        else if from <= tick && to >= end { if to.add(len) > from { e.set_span(id, from, ticks.add(len)) } }
+        else if from > tick { e.set_span(id, tick, to.sub(end)) }
+        else if from < tick {
+            if tick == from { e.remove_span(id) } else { e.set_span(id, from, tick.sub(from)) }
+        }
+    }
+    for i in 0..e.s().parts.len() {
+        if e.s().parts[i].instruments.len() < 2 { continue }
+        let part = e.s().parts[i].clone()
+        if shift_list(mut part.instruments, tick, len) { e.flip(.Part { at: i, part: move part }) }
+    }
+    for i in 0..e.s().staves.len() {
+        if e.s().staves[i].types.len() < 2 && e.s().staves[i].swings.len() == 0 { continue }
+        let staff = e.s().staves[i].clone()
+        let types = shift_list(mut staff.types, tick, len)
+        let swings = shift_list(mut staff.swings, tick, len)
+        if types || swings { e.flip(.Staff { at: i, staff: move staff }) }
+    }
+}
+
+/// Moves the entries from `tick` on; those in time taken out go. What holds from the start stays.
+fn shift_list<T>(mut list: Vec<ms_score.At<T>>, tick: ms_score.Fraction, len: ms_score.Fraction) -> bool {
+    let moved = false
+    let i: u64 = 0
+    while i < list.len() {
+        let at = list[i].tick
+        if at < tick || at.num <= 0 {
+            i += 1
+            continue
+        }
+        moved = true
+        if len.num < 0 && at < tick.sub(len) {
+            let _ = list.try_remove(i)
+            continue
+        }
+        list[i].tick = at.add(len)
+        i += 1
+    }
+    moved
+}
+
+/// How to insert a measure.
+@derive(Copy)
+pub struct InsertOptions {
+    /// Signatures and clefs at the insertion point move back to the new measure.
+    pub move_signatures: bool = true
+    /// Leave out the rests.
+    pub empty: bool = false
+}
+
+/// Moves the elements of a segment, one per staff, to a segment of `m`.
+fn Editor.move_elements(mut e: Editor, seg: ms_score.ItemId, m: ms_score.ItemId, ty: ms_score.SegType, rtick: ms_score.Fraction) {
+    for t in 0..e.s().ntracks() {
+        let x = e.s().el(seg, t)
+        if !x.ok() { continue }
+        e.take_out(x)
+        let to = e.get_segment(m, ty, rtick)
+        e.add(to, x)
+    }
+    e.drop_if_empty(seg)
+}
+
+/// Inserts a measure before the measure or frame `before`, or at the end of the score for none.
+pub fn Editor.insert_measure(mut e: Editor, before: ms_score.ItemId, o: InsertOptions) -> ms_score.ItemId {
+    e.settle()
+    let at = if before.ok() { e.s().measure(before).index.to_u64() } else { e.s().measures.len() }
+    if before.ok() && e.s().kind(before) is .Measure {
+        for i in 0..e.s().staves.len() { if e.repeat_place(before, i) > 1 { return ms_score.NO_ITEM } }
+    }
+    let tick = if before.ok() { e.s().measure(before).tick } else { e.s().end_tick() }
+    let beginning = tick.is_zero()
+    let next = if before.ok() { e.s().near_measure(at.to_i64(), 1) } else { ms_score.NO_ITEM }
+    let prev = e.s().near_measure(at.to_i64() - 1, -1)
+    // The meter is that of the measure whose signature the new one ends up under.
+    let like = if (o.move_signatures || beginning || !prev.ok()) && next.ok() { next } else { prev }
+    let sig = if like.ok() { e.s().measure(like).timesig } else { ms_score.Fraction { num: 4, den: 4 } }
+    let m = e.new_measure(.Measure, at, sig, sig)
+    e.settle()
+    if next.ok() && (o.move_signatures || beginning) {
+        // Signatures and clefs that start the piece or section stay in front.
+        let seg = e.s().first_segment(next, ms_score.SEGS_ALL)
+        while seg.ok() && e.s().segment(seg).rtick.is_zero() {
+            let after = e.s().next_segment(seg, ms_score.SEGS_ALL)
+            let ty = e.s().segment(seg).ty
+            if ty == ms_score.SEG_CLEF && beginning { e.move_elements(seg, m, ty, sig) }
+            else if ty.within(ms_score.SEG_KEY_SIG) || ty.within(ms_score.SEG_TIME_SIG) || (ty.within(ms_score.SEG_HEADER_CLEF) && beginning)
+                || (ty == ms_score.SEG_CLEF && e.s().clef_after_bar_line(seg)) { e.move_elements(seg, m, ty, ms_score.FRACTION_ZERO) }
+            seg = after
+        }
+        if e.s().measure(next).repeat_start {
+            e.edit_bar(m) { mut b => b.repeat_start = true }
+            e.edit_bar(next) { mut b => b.repeat_start = false }
+        }
+    }
+    if prev.ok() && !o.move_signatures && !beginning {
+        // What ends the measure before ends the new one: a change of clef and the bar line.
+        let end = e.s().measure(prev).ticks
+        if next.ok() {
+            let clefs = e.s().find_segment(prev, ms_score.SEG_CLEF, end)
+            if clefs.ok() { e.move_elements(clefs, m, ms_score.SEG_CLEF, sig) }
+        }
+        let bars = e.s().find_segment(prev, ms_score.SEG_END_BAR_LINE, end)
+        if bars.ok() { e.move_elements(bars, m, ms_score.SEG_END_BAR_LINE, sig) }
+        if e.s().measure(prev).repeat_end {
+            let count = e.s().measure(prev).repeat_count
+            e.edit_bar(m) { mut b =>
+                b.repeat_end = true
+                b.repeat_count = count
+            }
+            e.edit_bar(prev) { mut b => b.repeat_end = false }
+        }
+    }
+    e.insert_time(tick, sig, at + 1)
+    e.settle()
+    if !o.empty {
+        for i in 0..e.s().staves.len() {
+            let _ = e.add_rest(tick, i * ms_score.VOICES, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM)
+        }
+    }
+    m
+}
+
+/// Inserts a frame before a measure or frame, or at the end of the score.
+pub fn Editor.insert_box(mut e: Editor, kind: ms_score.ElementType, before: ms_score.ItemId) -> ms_score.ItemId {
+    e.settle()
+    let at = if before.ok() { e.s().measure(before).index.to_u64() } else { e.s().measures.len() }
+    let m = e.new_measure(kind, at, ms_score.FRACTION_ZERO, ms_score.Fraction { num: 4, den: 4 })
+    e.settle()
+    m
+}
+
+/// The signature a staff has at the start of `m`, on that measure itself, or none.
+fn start_item(s: ms_score.Score, m: ms_score.ItemId, ty: ms_score.SegType, staff: u64) -> ms_score.ItemId {
+    let seg = s.find_segment(m, ty, ms_score.FRACTION_ZERO)
+    if seg.ok() { s.el(seg, staff * ms_score.VOICES) } else { seg }
+}
+
+/// Removes the measures and frames from `first` to `last` with their time. Meters and keys that applied
+/// at the end of them apply after them still.
+pub fn Editor.remove_measures(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) {
+    e.settle()
+    let from = e.s().measure(first).index.to_u64()
+    let to = e.s().measure(last).index.to_u64() + 1
+    let tick = e.s().measure(first).tick
+    let end = e.s().measure(last).tick.add(e.s().measure(last).ticks)
+    let staves = e.s().staves.len()
+    // Slurs that end or start here go on to what is left of them.
+    let slurs = e.s().spanners.clone()
+    for id in slurs {
+        if !(e.s().kind(id) is .Slur) || e.s().spanner(id).tick >= end || e.s().spanner(id).tick2() < tick { continue }
+        e.reconnect_slur(id, tick, end)
+    }
+    let sigs: Vec<ms_score.ItemId> = []
+    let keys: Vec<ms_score.ItemId> = []
+    for i in 0..staves {
+        let sig = ms_score.NO_ITEM
+        let k = to
+        while k > from && !sig.ok() {
+            k -= 1
+            let m = e.s().measures[k]
+            if e.s().kind(m) is .Measure { sig = start_item(e.s(), m, ms_score.SEG_TIME_SIG, i) }
+        }
+        sigs.push(sig)
+        let at = ms_score.at_index(e.s().staves[i].keys, e.s().measure(last).tick)
+        keys.push(if at is .Some(n) { e.s().staves[i].keys[n].value } else { ms_score.NO_ITEM })
+    }
+    // Ties and note lines over the edges.
+    for k in from..to {
+        let seg = e.s().first_segment(e.s().measures[k], ms_score.SEG_CHORD_REST)
+        if !(e.s().kind(e.s().measures[k]) is .Measure) { continue }
+        while seg.ok() {
+            for t in 0..e.s().ntracks() {
+                let cr = e.s().el(seg, t)
+                if !cr.ok() || !(e.s().kind(cr) is .Chord) { continue }
+                for n in notes_of(e.s(), cr) { e.cut_edges(n, tick, end) }
+            }
+            seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    e.unlist_measures(from, to)
+    e.insert_time(tick, tick.sub(end), from)
+    e.settle()
+    let after = e.s().near_measure(from.to_i64(), 1)
+    let before = e.s().near_measure(from.to_i64() - 1, -1)
+    if !after.ok() { return }
+    for i in 0..staves {
+        if sigs[i].ok() && !start_item(e.s(), after, ms_score.SEG_TIME_SIG, i).ok() {
+            let now = if before.ok() { e.s().time_sig(i, e.s().measure(before).tick) } else { ms_score.NO_ITEM }
+            let sig = e.s().time_sigs[e.s().at(sigs[i])].sig
+            let same = before.ok() && (!now.ok() || e.s().time_sigs[e.s().at(now)].sig == sig)
+            if !same {
+                let seg = e.get_segment(after, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+                e.take_out(sigs[i])
+                e.add(seg, sigs[i])
+            }
+        }
+        if !before.ok() && !start_item(e.s(), after, ms_score.SEG_KEY_SIG, i).ok() {
+            let seg = e.get_segment(after, ms_score.SEG_KEY_SIG, ms_score.FRACTION_ZERO)
+            let key = keys[i]
+            if key.ok() { e.take_out(key) } else {
+                key = e.create(.Keysig, i * ms_score.VOICES)
+                let drums = e.s().instrument(i, tick).use_drumset
+                let written = ms_score.transpose_key(0, e.s().instrument(i, tick).transpose.flipped(), e.s().part_of(i).prefer_sharp_flat)
+                e.edit_key(key) { mut k =>
+                    k.concert = 0
+                    k.key = if drums { 0 } else { written }
+                    if drums { k.mode = .None }
+                }
+            }
+            e.add(seg, key)
+        }
+    }
+    e.settle()
+}
+
+/// Removes the ties and lines of a note in `[from, to)` whose other end is outside.
+fn Editor.cut_edges(mut e: Editor, note: ms_score.ItemId, from: ms_score.Fraction, to: ms_score.Fraction) {
+    let gone: Vec<ms_score.ItemId> = []
+    let c = e.s().first_child(note)
+    while c.ok() {
+        if e.s().kind(c).is_spanner() && e.s().spanner(c).end.ok() && e.s().tick(e.s().spanner(c).end) >= to { gone.push(c) }
+        c = e.s().next(c)
+    }
+    let b = e.s().note(note).tie_back
+    if b.ok() && e.s().tick(e.s().spanner(b).start) < from { gone.push(b) }
+    b = e.s().note(note).spanners_back
+    while b.ok() {
+        if e.s().tick(e.s().spanner(b).start) < from { gone.push(b) }
+        b = e.s().spanner(b).next_back
+    }
+    for x in gone { e.remove_span(x) }
+}
+
+/// Moves the end of a slur that is in `[from, to)` out to the nearest chord or rest, or removes the slur.
+fn Editor.reconnect_slur(mut e: Editor, id: ms_score.ItemId, from: ms_score.Fraction, to: ms_score.Fraction) {
+    let x = e.s().spanner(id).to_owned()
+    if !x.start.ok() || !x.end.ok() { return }
+    let starts = x.tick >= from
+    let ends = x.tick2() < to
+    if !starts && !ends { return }
+    if starts && ends { return e.remove_span(id) }
+    let cr = if starts { x.start } else { x.end }
+    while cr.ok() && e.s().tick(cr) >= from && e.s().tick(cr) < to {
+        cr = if starts { e.s().next_chord_rest(cr) } else { e.s().prev_chord_rest(cr) }
+    }
+    if !cr.ok() || cr == x.start || cr == x.end { return e.remove_span(id) }
+    let tick = e.s().tick(cr)
+    if starts { e.set_span(id, tick, x.tick2().sub(tick)) } else { e.set_span(id, x.tick, tick.sub(x.tick)) }
+    e.edit_span(id) { mut y => if starts { y.start = cr } else { y.end = cr } }
+}

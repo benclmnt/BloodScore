@@ -1,0 +1,647 @@
+namespace ms_edit
+
+// Putting music into bars of another length (Score::rewriteMeasures with ScoreRange and TrackList). The
+// chords move to the new measures; only what is cut by a bar line gets tied copies.
+
+/// Something in a voice, end to end: a chord, a tuplet, or a run of rests.
+priv struct Piece {
+    /// None for time without a rest of its own.
+    id: ms_score.ItemId
+    len: ms_score.Fraction
+    rest: bool = false
+}
+
+/// An element with the place it goes back to.
+priv struct Loose {
+    id: ms_score.ItemId
+    tick: ms_score.Fraction
+    ty: ms_score.SegType = ms_score.SEG_CHORD_REST
+}
+
+/// Whether the measure holds nothing but measure rests.
+pub fn is_empty_measure(s: ms_score.Score, m: ms_score.ItemId) -> bool {
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        for t in 0..s.ntracks() {
+            let cr = s.el(seg, t)
+            if cr.ok() && !(s.kind(cr) is .Rest && s.chord_rest(cr).ty is .VMeasure) { return false }
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    true
+}
+
+/// Hands the ties and lines that start at `from`'s notes on to those of `to`, whose place in time may not
+/// be known yet: `moved` collects them for `retime_lines`.
+fn Editor.pass_ties(mut e: Editor, from: ms_score.ItemId, to: ms_score.ItemId, mut moved: Vec<ms_score.ItemId>) {
+    let a = notes_of(e.s(), from)
+    let b = notes_of(e.s(), to)
+    if a.len() != b.len() { return }
+    for i in 0..a.len() {
+        let lines: Vec<ms_score.ItemId> = []
+        let c = e.s().first_child(a[i])
+        while c.ok() {
+            if e.s().kind(c).is_spanner() { lines.push(c) }
+            c = e.s().next(c)
+        }
+        let note = b[i]
+        for x in lines {
+            e.take_out(x)
+            e.add(note, x)
+            e.edit_span(x) { mut y => y.start = note }
+            moved.push(x)
+        }
+    }
+}
+
+/// Ties the notes of a chord to those of the one that goes on from it.
+fn Editor.tie_on(mut e: Editor, from: ms_score.ItemId, to: ms_score.ItemId, mut moved: Vec<ms_score.ItemId>) {
+    e.pass_ties(from, to, mut moved)
+    let a = notes_of(e.s(), from)
+    let b = notes_of(e.s(), to)
+    for i in 0..a.len() {
+        let tie = e.tie(a[i], b[i])
+        e.edit_item(tie) { mut x => x.flags |= ms_score.GENERATED }
+        moved.push(tie)
+    }
+}
+
+/// Gives ties and note lines the ticks of the notes they start and end at.
+fn Editor.retime_lines(mut e: Editor, lines: [ms_score.ItemId]) {
+    for x in lines {
+        if !e.alive(x) { continue }
+        let span = e.s().spanner(x).to_owned()
+        let tick = e.s().tick(span.start)
+        let end = if span.end.ok() { e.s().tick(span.end) } else { span.tick2() }
+        e.edit_span(x) { mut y =>
+            y.tick = tick
+            y.ticks = end.sub(tick)
+        }
+    }
+}
+
+/// Whether all notes of a chord only go on from what a bar line had cut.
+fn goes_on(s: ms_score.Score, chord: ms_score.ItemId) -> bool {
+    for n in notes_of(s, chord) {
+        let tie = s.note(n).tie_back
+        if !tie.ok() || !s.is_generated(tie) { return false }
+    }
+    s.kind(chord) is .Chord
+}
+
+/// What a voice plays in the measures at positions `[from, to)`. Chords that an earlier rewrite had cut are
+/// joined again.
+fn Editor.read_voice(mut e: Editor, from: u64, to: u64, track: u64, mut moved: Vec<ms_score.ItemId>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let crs: Vec<ms_score.ItemId> = []
+    for k in from..to {
+        let seg = e.s().first_segment(e.s().measures[k], ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let cr = e.s().el(seg, track)
+            if cr.ok() { crs.push(cr) }
+            seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    let start = e.s().measure(e.s().measures[from]).tick
+    let last = e.s().measure(e.s().measures[to - 1])
+    let end = last.tick.add(last.ticks)
+    let at = start
+    let i: u64 = 0
+    while i <= crs.len() {
+        let tick = if i < crs.len() { e.s().tick(crs[i]) } else { end }
+        if tick > at { push_rest(mut out, ms_score.NO_ITEM, tick.sub(at)) }
+        if i == crs.len() { break }
+        let cr = crs[i]
+        i += 1
+        let tuplet = e.s().chord_rest(cr).tuplet
+        if tuplet.ok() {
+            let t = outermost(e.s(), tuplet)
+            let len = e.s().tuplet(t).ticks
+            out.push(Piece { id: t, len })
+            at = tick.add(len)
+            while i < crs.len() && e.s().tick(crs[i]) < at { i += 1 }
+            continue
+        }
+        let len = e.s().actual_ticks(cr)
+        at = tick.add(len)
+        if !(e.s().kind(cr) is .Chord) {
+            if out.len() > 0 && !(e.s().kind(e.s().parent(cr)) is .Segment && e.s().first_child(e.s().parent(cr)).ok()) {
+                push_rest(mut out, cr, len)
+            } else { out.push(Piece { id: cr, len, rest: true }) }
+            continue
+        }
+        if out.len() > 0 && goes_on(e.s(), cr) {
+            let before = out[out.len() - 1]
+            if before.id.ok() && e.s().kind(before.id) is .Chord && e.s().chord_rest(before.id).notes == e.s().chord_rest(cr).notes {
+                for n in notes_of(e.s(), cr) {
+                    let tie = e.s().note(n).tie_back
+                    e.remove_span(tie)
+                }
+                e.pass_ties(cr, before.id, mut moved)
+                e.remove(cr)
+                out[out.len() - 1].len = before.len.add(len)
+                continue
+            }
+        }
+        out.push(Piece { id: cr, len })
+    }
+    out
+}
+
+fn push_rest(mut out: Vec<Piece>, id: ms_score.ItemId, len: ms_score.Fraction) {
+    if out.len() > 0 && out[out.len() - 1].rest {
+        out[out.len() - 1].len = out[out.len() - 1].len.add(len)
+    } else { out.push(Piece { id, len, rest: true }) }
+}
+
+/// The place to go on writing a voice.
+priv struct Pen {
+    track: u64
+    at: ms_score.Fraction
+    m: ms_score.ItemId
+    /// Time left in the measure.
+    room: ms_score.Fraction
+    /// Ties and lines that got other notes.
+    moved: Vec<ms_score.ItemId> = []
+}
+
+fn Editor.turn(e: Editor, mut p: Pen) {
+    if !p.room.is_zero() { return }
+    let next = e.s().next_measure(p.m)
+    if !next.ok() { return }
+    p.m = next
+    p.room = e.s().measure(next).ticks
+}
+
+/// Puts a chord or rest of length `len` where the pen is, cut and tied where a measure or written value ends.
+fn Editor.write_cr(mut e: Editor, cr: ms_score.ItemId, len: ms_score.Fraction, mut p: Pen) {
+    let left = len
+    let last = ms_score.NO_ITEM
+    let chord = e.s().kind(cr) is .Chord
+    let gap = !chord && e.s().get_bool(cr, .Gap)
+    while left.num > 0 {
+        e.turn(mut p)
+        if p.room.is_zero() { return }
+        let l = left.min(p.room)
+        for d in ms_score.split_duration(l, if chord { ms_score.MAX_DOTS } else { 0 }) {
+            let took = d.fraction()
+            if !last.ok() {
+                last = cr
+                // The written value differs from the length between the chords of a tremolo.
+                if took != len || e.s().chord_rest(cr).ticks != len { e.shorten(cr, d) }
+                e.place(cr, p.at, ms_score.NO_ITEM)
+            } else if chord {
+                let c = e.repeat_chord(last, p.at, d, false, ms_score.NO_ITEM)
+                e.tie_on(last, c, mut p.moved)
+                last = c
+            } else {
+                last = e.add_rest(p.at, p.track, d, ms_score.NO_ITEM)
+                if gap { e.set(last, .Gap, .Bool(true)) }
+            }
+            p.at = p.at.add(took)
+            p.room = p.room.sub(took)
+            left = left.sub(took)
+        }
+    }
+}
+
+/// Takes away a tremolo whose chords came to be in different measures, and writes them by their lengths.
+fn Editor.part_tremolo(mut e: Editor, cr: ms_score.ItemId) {
+    if !(e.s().kind(cr) is .Chord) || !e.alive(cr) { return }
+    let tremolo = e.s().child(cr, .TremoloTwochord)
+    if !tremolo.ok() { return }
+    let other = e.s().spanner(tremolo).end
+    if other.ok() && e.s().measure_of(other) == e.s().measure_of(cr) { return }
+    e.remove(tremolo)
+    for x in [cr, other] {
+        if x.ok() && ms_score.Duration.exact(e.s().chord_rest(x).ticks) is .Some(d) { e.shorten(x, d) }
+    }
+}
+
+/// Gives a chord or rest another written value; it loses its two-chord tremolo.
+fn Editor.shorten(mut e: Editor, cr: ms_score.ItemId, d: ms_score.Duration) {
+    if e.s().kind(cr) is .Chord && e.s().parent(cr).ok() {
+        let tremolo = tremolo_of(e.s(), cr)
+        if tremolo.ok() { e.remove(tremolo) }
+    }
+    e.edit_cr(cr) { mut c =>
+        c.ty = d.ty
+        c.dots = d.dots.to_u8()
+        c.ticks = d.fraction()
+    }
+}
+
+/// Moves a tuplet to the pen. One that lies half and half over a bar line becomes two of half the size.
+/// Returns whether it could.
+fn Editor.write_tuplet(mut e: Editor, tuplet: ms_score.ItemId, len: ms_score.Fraction, mut p: Pen) -> bool {
+    e.turn(mut p)
+    if len <= p.room {
+        e.write_nested(tuplet, mut p)
+        return true
+    }
+    if len != p.room.mul_int(2) { return false }
+    let second = e.halve_tuplet(tuplet, mut p.moved)
+    if !second.ok() { return false }
+    e.write_nested(tuplet, mut p)
+    e.turn(mut p)
+    e.write_nested(second, mut p)
+    true
+}
+
+/// Cuts a tuplet in the middle and returns the second half, not placed yet, or none if a tuplet in it can't
+/// be cut there.
+fn Editor.halve_tuplet(mut e: Editor, tuplet: ms_score.ItemId, mut moved: Vec<ms_score.ItemId>) -> ms_score.ItemId {
+    let old = e.s().tuplet(tuplet).to_owned()
+    let .Some(base) = ms_score.Duration.exact(ms_score.Duration.new(old.base, old.base_dots.to_i32()).fraction().div_int(2)) else { return ms_score.NO_ITEM }
+    let half = tuplet_length(e.s(), tuplet).div_int(2)
+    let list = tuplet_elements(e.s(), tuplet)
+    let first: Vec<ms_score.ItemId> = []
+    let rest: Vec<ms_score.ItemId> = []
+    let at = ms_score.FRACTION_ZERO
+    for x in list {
+        let l = written(e.s(), x)
+        let from = at
+        at = at.add(l)
+        if at <= half { first.push(x) }
+        else if from >= half { rest.push(x) }
+        else if e.s().kind(x) is .Tuplet {
+            if from.add(l.div_int(2)) != half { return ms_score.NO_ITEM }
+            let y = e.halve_tuplet(x, mut moved)
+            if !y.ok() { return y }
+            first.push(x)
+            rest.push(y)
+        } else {
+            let last = x
+            let chord = e.s().kind(x) is .Chord
+            let cuts = [half.sub(from), at.sub(half)]
+            for i in 0u64..2 {
+                for d in ms_score.split_duration(cuts[i], 0) {
+                    if i == 0 && last == x && !first.contains(x) { e.shorten(x, d) } else {
+                        let next = e.new_cr(e.s().kind(x), e.s().track(x), d, d.fraction())
+                        if chord {
+                            for n in notes_of(e.s(), last) { let _ = e.copy_note(n, next) }
+                            e.tie_on(last, next, mut moved)
+                        }
+                        last = next
+                    }
+                    if i == 0 { first.push(last) } else { rest.push(last) }
+                }
+            }
+        }
+    }
+    let second = e.copy_item(e.view.cur, tuplet, e.s().track(tuplet))
+    let halves = [tuplet, second]
+    for t in halves {
+        e.edit_tuplet(t) { mut y =>
+            y.base = base.ty
+            y.base_dots = base.dots.to_u8()
+            y.ticks = old.ticks.div_int(2)
+        }
+    }
+    e.put_tuplet_elements(tuplet, first)
+    e.put_tuplet_elements(second, rest)
+    second
+}
+
+/// Moves a tuplet that fits in the measure to the pen.
+fn Editor.write_nested(mut e: Editor, tuplet: ms_score.ItemId, mut p: Pen) {
+    if e.s().parent(tuplet) != p.m {
+        if e.s().parent(tuplet).ok() { e.take_out(tuplet) }
+        e.add(p.m, tuplet)
+    }
+    let at = p.at
+    e.edit_tuplet(tuplet) { mut t => t.tick = at }
+    for x in tuplet_elements(e.s(), tuplet) {
+        if e.s().kind(x) is .Tuplet {
+            e.write_nested(x, mut p)
+            continue
+        }
+        e.place(x, p.at, ms_score.NO_ITEM)
+        let took = actual(e.s(), e.s().chord_rest(x).ticks, tuplet, ONE)
+        p.at = p.at.add(took)
+        p.room = p.room.sub(took)
+    }
+}
+
+fn Editor.write_voice(mut e: Editor, pieces: [Piece], track: u64, first: ms_score.ItemId, mut moved: Vec<ms_score.ItemId>) -> bool {
+    if track % ms_score.VOICES != 0 && pieces.len() == 1 && pieces[0].rest { return true }
+    let bar = e.s().measure(first).to_owned()
+    let p = Pen { track, at: bar.tick, m: first, room: bar.ticks }
+    for i in 0..pieces.len() {
+        let x = pieces[i]
+        if !x.rest {
+            if e.s().kind(x.id) is .Tuplet { if !e.write_tuplet(x.id, x.len, mut p) { return false } }
+            else { e.write_cr(x.id, x.len, mut p) }
+            continue
+        }
+        let left = x.len
+        let id = x.id
+        while left.num > 0 {
+            e.turn(mut p)
+            if p.room.is_zero() { break }
+            let whole = e.s().measure(p.m).ticks
+            if p.room == whole && (left >= whole || i + 1 == pieces.len()) {
+                if track % ms_score.VOICES == 0 { let _ = e.add_rest(p.at, track, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM) }
+                p.at = p.at.add(whole)
+                p.room = ms_score.FRACTION_ZERO
+                left = left.sub(whole)
+                continue
+            }
+            let l = left.min(p.room)
+            let r = id
+            if !r.ok() {
+                r = e.create(.Rest, track)
+                // Time that had no rest of its own.
+                if track % ms_score.VOICES != 0 { e.set(r, .Gap, .Bool(true)) }
+            }
+            let gap = e.s().get_bool(r, .Gap)
+            e.write_cr(r, l, mut p)
+            left = left.sub(l)
+            id = ms_score.NO_ITEM
+            if gap && left.num > 0 && track % ms_score.VOICES == 0 {
+                id = e.create(.Rest, track)
+                e.set(id, .Gap, .Bool(true))
+            }
+        }
+    }
+    moved.append_move(move p.moved)
+    true
+}
+
+/// The measure of `list` that has `tick` after its start and up to its end.
+fn ending_at(s: ms_score.Score, list: [ms_score.ItemId], tick: ms_score.Fraction) -> ms_score.ItemId {
+    for m in list { if tick > s.measure(m).tick && tick <= s.measure(m).tick.add(s.measure(m).ticks) { return m } }
+    list[list.len() - 1]
+}
+
+/// Replaces the measures at positions `[from, to)` by ones of `sig` with the same music. Returns whether it
+/// could; the score is half done if not.
+fn Editor.rewrite_range(mut e: Editor, from: u64, to: u64, sig: ms_score.Fraction) -> bool {
+    let old = e.s().measures.slice(from, to)
+    let blank = true
+    for m in old { if !is_empty_measure(e.s(), m) { blank = false } }
+    if !blank {
+        for m in old {
+            for i in 0..e.s().staves.len() {
+                if e.s().time_stretch(i, e.s().measure(m).tick) != ONE { return false }
+            }
+        }
+    }
+    let start = e.s().measure(old[0]).tick
+    let last_bar = e.s().measure(old[old.len() - 1]).to_owned()
+    let end = last_bar.tick.add(last_bar.ticks)
+    let k = end.sub(start).div(sig).reduced()
+    let count = (k.num + k.den - 1) / k.den
+    let fill = sig.mul_int(count).sub(end.sub(start))
+    let voices: Vec<Vec<Piece>> = []
+    let moved: Vec<ms_score.ItemId> = []
+    for t in 0..e.s().ntracks() { voices.push(e.read_voice(from, to, t, mut moved)) }
+    // Take everything out that goes on into the new measures.
+    let loose: Vec<Loose> = []
+    let marks: Vec<Loose> = []
+    let starts: Vec<ms_score.Fraction> = []
+    let ends: Vec<(ms_score.Fraction, i32)> = []
+    for m in old {
+        let bar = e.s().measure(m).to_owned()
+        let seg = e.s().first_segment(m, ms_score.SEGS_ALL)
+        while seg.ok() {
+            let tick = e.s().tick(seg)
+            let ty = e.s().segment(seg).ty
+            let next = e.s().next_segment(seg, ms_score.SEGS_ALL)
+            let a = e.s().first_child(seg)
+            while a.ok() {
+                loose.push(Loose { id: a, tick, ty: ms_score.SEG_CHORD_REST })
+                a = e.s().next(a)
+            }
+            for t in 0..e.s().ntracks() {
+                let x = e.s().el(seg, t)
+                if !x.ok() { continue }
+                if !e.s().kind(x).is_chord_rest() && !e.s().is_generated(x) { loose.push(Loose { id: x, tick, ty }) }
+                e.take_out(x)
+            }
+            seg = next
+        }
+        let c = e.s().first_child(m)
+        while c.ok() {
+            let at = if e.s().kind(c) is .Spacer | .Marker { bar.tick.add(bar.ticks.div_int(2)) } else { bar.tick.add(bar.ticks) }
+            if !(e.s().kind(c) is .Tuplet) { marks.push(Loose { id: c, tick: at }) }
+            c = e.s().next(c)
+        }
+        if bar.repeat_start { starts.push(bar.tick) }
+        if bar.repeat_end { ends.push((bar.tick.add(bar.ticks), bar.repeat_count)) }
+    }
+    for x in loose { if e.s().parent(x.id).ok() && (e.s().item(x.id).flags & ms_score.REMOVED) == 0 { e.take_out(x.id) } }
+    for x in marks { e.take_out(x.id) }
+    e.unlist_measures(from, to)
+    let new: Vec<ms_score.ItemId> = []
+    for i in 0..count { new.push(e.new_measure(.Measure, from + i.to_u64(), sig, sig)) }
+    e.insert_time(end, fill, from + new.len())
+    e.settle()
+    for t in 0..voices.len() {
+        if fill.num > 0 { push_rest(mut voices[t], ms_score.NO_ITEM, fill) }
+        if !e.write_voice(voices[t], t, new[0], mut moved) { return false }
+    }
+    e.retime_lines(moved)
+    for v in voices { for x in v { if x.id.ok() { e.part_tremolo(x.id) } } }
+    for x in loose {
+        let m = ms_score.NO_ITEM
+        let ty = x.ty
+        let bar_line = ty.within(ms_score.SEG_BAR_LINE) || ty.within(ms_score.SEG_END_BAR_LINE) || ty.within(ms_score.SEG_START_REPEAT_BAR_LINE)
+        // Clefs and bar lines at a boundary stand at the end of the measure before it.
+        if (bar_line && ty != ms_score.SEG_START_REPEAT_BAR_LINE) || (ty == ms_score.SEG_CLEF && x.tick > start) { m = ending_at(e.s(), new, x.tick) }
+        else { m = e.s().measure_at(x.tick) }
+        if x.tick >= end && !(new.contains(m)) { m = new[new.len() - 1] }
+        let bar = e.s().measure(m).to_owned()
+        let rtick = x.tick.sub(bar.tick)
+        if ty.within(ms_score.SEG_KEY_SIG) || e.s().kind(x.id) is .RehearsalMark { rtick = ms_score.FRACTION_ZERO }
+        // A bar line inside a measure has nothing to end any more.
+        if bar_line && !(rtick.is_zero() || rtick == bar.ticks) { continue }
+        let seg = e.get_segment(m, ty, rtick)
+        if e.s().kind(x.id).has_slot() && e.s().el(seg, e.s().track(x.id)).ok() { continue }
+        e.add(seg, x.id)
+    }
+    for x in marks {
+        let m = ending_at(e.s(), new, if x.tick == end { end.add(fill) } else { x.tick })
+        if e.s().kind(x.id) is .LayoutBreak && e.has_break(m, e.s().item(x.id).sub) { continue }
+        e.add(m, x.id)
+    }
+    for m in new {
+        let bar = e.s().measure(m).to_owned()
+        for tick in starts { if tick == bar.tick { e.edit_bar(m) { mut b => b.repeat_start = true } } }
+        for x in ends {
+            if x.0 != bar.tick.add(bar.ticks) { continue }
+            let n = x.1
+            e.edit_bar(m) { mut b =>
+                b.repeat_end = true
+                b.repeat_count = n
+            }
+        }
+    }
+    true
+}
+
+fn Editor.has_break(e: Editor, m: ms_score.ItemId, sub: u16) -> bool {
+    let c = e.s().first_child(m)
+    while c.ok() {
+        if e.s().kind(c) is .LayoutBreak && e.s().item(c).sub == sub { return true }
+        c = e.s().next(c)
+    }
+    false
+}
+
+/// Whether any staff has a time signature at the start of a measure.
+fn has_time_sig(s: ms_score.Score, m: ms_score.ItemId) -> bool {
+    let seg = s.find_segment(m, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+    seg.ok() && !is_empty(s, seg)
+}
+
+/// Rewrites the music from measure `m` on in bars of `sig`, up to the next time signature or section
+/// break, where the meter there was goes on.
+fn Editor.rewrite_from(mut e: Editor, m: ms_score.ItemId, sig: ms_score.Fraction) -> bool {
+    e.settle()
+    let staves = e.s().staves.len()
+    let before: Vec<ms_score.ItemId> = []
+    for i in 0..staves { before.push(e.s().time_sig(i, e.s().measure(m).tick)) }
+    let from = e.s().measure(m).index.to_u64()
+    let section = false
+    let stop = ms_score.NO_ITEM
+    loop {
+        let to = from
+        while to < e.s().measures.len() && e.s().kind(e.s().measures[to]) is .Measure {
+            let x = e.s().measures[to]
+            if x != m && has_time_sig(e.s(), x) { break }
+            to += 1
+            if e.s().ends_section(x) {
+                section = true
+                break
+            }
+        }
+        stop = if to < e.s().measures.len() { e.s().measures[to] } else { ms_score.NO_ITEM }
+        if !e.rewrite_range(from, to, sig) { return false }
+        if section || !stop.ok() || e.s().kind(stop) is .Measure { break }
+        // Past the frames the next measures follow, unless one ends the section.
+        let i = e.s().measure(stop).index.to_u64()
+        while i < e.s().measures.len() && !(e.s().kind(e.s().measures[i]) is .Measure) {
+            stop = e.s().measures[i]
+            if e.s().ends_section(stop) { section = true }
+            i += 1
+        }
+        if section || i == e.s().measures.len() || has_time_sig(e.s(), e.s().measures[i]) { break }
+        from = i
+    }
+    let next = if stop.ok() { e.s().near_measure(e.s().measure(stop).index.to_i64(), 1) } else { ms_score.NO_ITEM }
+    if !next.ok() { return true }
+    for i in 0..staves {
+        if start_item(e.s(), next, ms_score.SEG_TIME_SIG, i).ok() || !before[i].ok() { continue }
+        let sig = e.copy_item(e.view.cur, before[i], i * ms_score.VOICES)
+        if section { e.set(sig, .ShowCourtesy, .Bool(false)) }
+        let seg = e.get_segment(next, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+        e.add(seg, sig)
+    }
+    true
+}
+
+/// Gives the measure rests of a staff the length of its own meter; fails if it holds anything else.
+fn Editor.stretch_rests(mut e: Editor, m: ms_score.ItemId, staff: u64, sig: ms_score.Fraction) -> bool {
+    let x = m
+    while x.ok() && (x == m || !start_item(e.s(), x, ms_score.SEG_TIME_SIG, staff).ok()) {
+        let seg = e.s().first_segment(x, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            for v in 0..ms_score.VOICES {
+                let cr = e.s().el(seg, staff * ms_score.VOICES + v)
+                if !cr.ok() { continue }
+                if !(e.s().kind(cr) is .Rest && e.s().chord_rest(cr).ty is .VMeasure) { return false }
+                e.edit_cr(cr) { mut c => c.ticks = sig }
+            }
+            seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        if e.s().ends_section(x) { break }
+        x = e.s().next_measure(x)
+    }
+    true
+}
+
+/// Puts a time signature at the start of a measure for all staves, or with `local` for one that then keeps
+/// its own meter, and rewrites the music up to the next one. Returns whether it could: measures with a
+/// local signature must be empty, and tuplets can't be cut. Take the action back if not.
+pub fn Editor.add_time_sig(mut e: Editor, m: ms_score.ItemId, staff: u64, ts: ms_score.TimeSig, local: bool) -> bool {
+    e.settle()
+    e.deselect()
+    let sig = ts.clone()
+    if local { sig.stretch = ts.sig.div(e.s().measure(m).timesig).reduced() }
+    let first = if local { staff } else { 0 }
+    let end = if local { staff + 1 } else { e.s().staves.len() }
+    let old = start_item(e.s(), m, ms_score.SEG_TIME_SIG, staff)
+    let tick = e.s().measure(m).tick
+    if old.ok() && e.s().time_sigs[e.s().at(old)] == sig { return true }
+    let same = old.ok() && e.s().time_sigs[e.s().at(old)].sig.identical(sig.sig) && e.s().time_sigs[e.s().at(old)].stretch == sig.stretch
+    if !same {
+        if local { if !e.stretch_rests(m, staff, sig.sig) { return false } } else {
+            let bar = e.s().measure(m).to_owned()
+            let from = m
+            if m == e.s().first_measure() && e.s().next_measure(m).ok() && bar.ticks != bar.timesig {
+                // An upbeat keeps its length.
+                let nominal = sig.sig
+                e.edit_bar(m) { mut b => b.timesig = nominal }
+                from = e.s().next_measure(m)
+                if has_time_sig(e.s(), from) { from = ms_score.NO_ITEM }
+            } else if bar.timesig.identical(sig.sig) {
+                from = ms_score.NO_ITEM
+                for i in 0..e.s().staves.len() {
+                    if e.s().time_stretch(i, tick) != ONE && !e.stretch_rests(m, i, sig.sig) { return false }
+                }
+            }
+            if from.ok() && !e.rewrite_from(from, sig.sig) { return false }
+        }
+    }
+    let now = e.s().measure_at(tick)
+    for i in first..end {
+        let id = start_item(e.s(), now, ms_score.SEG_TIME_SIG, i)
+        if !id.ok() {
+            id = e.create(.Timesig, i * ms_score.VOICES)
+            let seg = e.get_segment(now, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+            e.add(seg, id)
+        }
+        let new = sig.clone()
+        e.edit_time_sig(id) { mut x =>
+            x.sig = new.sig
+            x.stretch = new.stretch
+            x.ty = new.ty
+            x.groups = new.groups.clone()
+        }
+    }
+    e.settle()
+    true
+}
+
+pub fn Editor.edit_time_sig(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.TimeSig) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].time_sigs[at])
+}
+
+/// Removes the time signatures at the place of `id` from all staves; the meter before goes on.
+pub fn Editor.remove_time_sig(mut e: Editor, id: ms_score.ItemId) -> bool {
+    e.settle()
+    let seg = e.s().parent(id)
+    let m = e.s().segment(seg).measure
+    if e.s().segment(seg).rtick.num > 0 { return false }
+    let tick = e.s().measure(m).tick
+    for i in 0..e.s().staves.len() {
+        let x = start_item(e.s(), m, ms_score.SEG_TIME_SIG, i)
+        if x.ok() { e.take_out(x) }
+    }
+    e.drop_if_empty(seg)
+    e.settle()
+    let prev = e.s().prev_measure(m)
+    let sig = if prev.ok() { e.s().measure(prev).timesig } else { ms_score.Fraction { num: 4, den: 4 } }
+    if !e.rewrite_from(m, sig) { return false }
+    e.settle()
+    // Staves whose own meter shows again.
+    for i in 0..e.s().staves.len() {
+        if e.s().time_stretch(i, tick) == ONE { continue }
+        let x = e.s().measure_at(tick)
+        let _ = e.stretch_rests(x, i, stretched_len(e.s(), x, i))
+    }
+    true
+}
