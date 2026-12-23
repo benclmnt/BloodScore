@@ -57,6 +57,8 @@ one() {
   [ -n "$(outputs "$REF" "$name")" ] || { echo "FAIL $name (no reference output)"; return; }
   produce "$BSCORE" "$name" "$CUR" "$s"
   [ -n "$(outputs "$CUR" "$name")" ] || { echo "FAIL $name (no output)"; return; }
+  [ "$(outputs "$REF" "$name" | xargs -n1 basename)" = "$(outputs "$CUR" "$name" | xargs -n1 basename)" ] ||
+    { echo "FAIL $name (different output files, e.g. page count)"; return; }
   local ok=1 r c
   case "$FMT" in
     drawdata)
