@@ -32,4 +32,16 @@ for key, pairs in [('ALIGN_TO_POSITION', positions), ('FONT_TO_SYMBOL_SIZE', siz
     for a, b in pairs:
         out.append(f'    (.{names[a.lower()]}, .{names[b.lower()]}),')
     out.append(']')
+# TConv::fromXml(TextStyleType) also accepts pre-4.x labels and numeric ids.
+conv = (src / 'types/typesconv.cpp').read_text()
+old = conv.split('OLD_TST_TAGS = {')[1].split('};')[0]
+tags = re.findall(r'\{ "([^"]+)", TextStyleType::(\w+) \}', old)
+assert len(tags) > 50
+out += ['', 'priv fn text_style_type(name: str) -> ms_score.TextStyleType {',
+        '    if ms_score.TextStyleType.from_name(name) is .Some(ty) { return ty }',
+        '    match name {']
+for label, key in tags:
+    variant = ''.join(word.title() for word in key.split('_'))
+    out.append(f'        "{label}" => .{variant},')
+out += ['        _ => .Default,', '    }', '}']
 (here / 'gen_style_migrations.blood').write_text('\n'.join(out) + '\n')
