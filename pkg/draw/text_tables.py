@@ -12,7 +12,7 @@ from fontTools.unicodedata import Scripts, mirrored, script, script_horizontal_d
 from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTFont
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont, QTextLayout
-from symbol_cascade import cascade, is_text_face
+from symbol_cascade import ASSETS, cascade, is_text_face
 
 
 def lookups(font, table, features, scripts=None):
@@ -706,8 +706,11 @@ def generate(module, fonts, pack, signed):
               f'priv const FIRST_OUTLINE: u8 = {first_fallback}',
               'priv fn system_font_path(index: u8) -> str {', '    match index {']
     for i in range(bundled, len(paths)):
-        lines.append(f'        {i} => "{paths[i][3]}",')
+        file = paths[i][3]
+        if not file.is_relative_to(ASSETS):
+            lines.append(f'        {i} => "{file}",')
     lines += ['        _ => ""', '    }', '}']
+    lines.append(f'priv const FONT_ASSETS: str = "{ASSETS}"')
     lines += ['priv fn collection_member(index: u8) -> u32 {', '    match index {']
     for i, (member, _) in members.items():
         if member:
@@ -720,7 +723,8 @@ def generate(module, fonts, pack, signed):
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
         condition = ' || '.join(f'(code >= {hex(a)} && code <= {hex(b)})' for a, b in blocks)
         lines.append(f'    if {condition} {{ return fallback_row(code, {i}, FACE_{i}, {faces[i][3]}) }}')
-    lines += ['    let index = symbol_engine(primary, code)', '    match index {']
+    lines += ['    outline_row(symbol_engine(primary, code), code)', '}',
+              'priv fn outline_row(index: u8, code: u32) -> (u8, u16) {', '    match index {']
     for i in range(first_fallback, len(paths)):
         lines.append(f'        {i} => fallback_row(code, index, FACE_{i}, {faces[i][3]}),')
     lines += ['        _ => (0, 0)', '    }', '}', 'priv fn outline_data(index: u8) -> str {', '    match index {']

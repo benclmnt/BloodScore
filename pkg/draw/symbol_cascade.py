@@ -14,7 +14,8 @@ import tempfile
 import unicodedata
 from fontTools.ttLib import TTCollection, TTFont
 
-FIRST, END = 0x2100, 0x2800
+BLOCKS = (range(0xa1, 0x100), range(0x2100, 0x2800))
+ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
 
 
 def font_codes(pdf):
@@ -32,12 +33,12 @@ def font_codes(pdf):
                 codes = range(codes[0], codes[0] + n)
             assert len(codes) == n
             for c in codes:
-                if FIRST <= c < END:
+                if any(c in block for block in BLOCKS):
                     yield c, name
 
 
 def probe(mscore, primary):
-    symbols = ''.join(chr(c) for c in range(FIRST, END)
+    symbols = ''.join(chr(c) for block in BLOCKS for c in block
                       if unicodedata.category(chr(c)) in ('So', 'Sm', 'Ps', 'Pe'))
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
@@ -72,6 +73,10 @@ def system_faces(root):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
+            yield path, member, font
+    for filename in ['Kaiti.ttc', 'PingFang.ttc']:
+        path, = ASSETS.glob('*/AssetData/' + filename)
+        for member, font in enumerate(TTCollection(path, lazy=True).fonts):
             yield path, member, font
 
 
@@ -112,12 +117,18 @@ def cascade(mscore, paths, fallbacks):
     for i, choices_for_face in choices.items():
         # Printable ASCII: one byte per BMP symbol. A zero means primary
         # coverage or an engine whose outlines we don't support yet.
-        row = ''.join(chr(63 + index.get(choices_for_face.get(c), 0)) for c in range(FIRST, END))
+        row = ''.join(chr(63 + index.get(choices_for_face.get(c), 0)) for block in BLOCKS for c in block)
         assert row.isascii() and max(row) <= '~'
         rows[row].append(i)
-    lines = ['priv fn symbol_engine(primary: u8, code: u32) -> u8 {',
-             f'    if code < {hex(FIRST)} || code >= {hex(END)} {{ return 0 }}', '    let row = match primary {']
+    lines = [f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
+             'priv fn symbol_engine(primary: u8, code: u32) -> u8 {']
+    offset = 0
+    for block in BLOCKS:
+        prefix = 'let pos = ' if offset == 0 else 'else '
+        lines.append(f'    {prefix}if code >= {hex(block.start)} && code < {hex(block.stop)} {{ code - {hex(block.start-offset)} }}')
+        offset += len(block)
+    lines += ['    else { return 0 }', '    let row = match primary {']
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
-    lines += ['        _ => return 0', '    }', f'    row.byte(code.to_u64() - {hex(FIRST)}) - 63', '}']
+    lines += ['        _ => return 0', '    }', '    row.byte(pos.to_u64()) - 63', '}']
     return members, lines
