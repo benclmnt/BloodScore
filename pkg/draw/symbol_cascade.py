@@ -17,8 +17,10 @@ from fontTools.ttLib import TTCollection, TTFont
 LATIN = range(0xa1, 0x250)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
-BLOCKS = (*ALPHABETS, SYMBOLS[1])
+PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
+BLOCKS = (*ALPHABETS, PUNCTUATION[1], SYMBOLS[1])
 LETTERS = ('Lu', 'Ll', 'Lt')
+SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
 
 
@@ -71,7 +73,7 @@ def probe(mscore, primary, blocks, categories):
             for code, name in font_codes(Path(job['out']).read_bytes()):
                 if code:
                     choices[code].add(name)
-            assert len(choices) > 1000, (i, len(choices))
+            assert len(choices) > min(1000, len(symbols) * 3 // 4), (i, len(choices))
             yield i, choices
 
 
@@ -132,10 +134,12 @@ def cascade(mscore, paths, fallbacks):
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
-    for i, letters in probe(mscore, primary, ALPHABETS, LETTERS):
-        for code, names in letters.items():
-            if unicodedata.category(chr(code)) in LETTERS:
-                choices[i][code].update(names)
+    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS)]:
+        for i, row in probe(mscore, primary, blocks, categories):
+            # Keep destinations outside the input block for recover_aliases:
+            # Hiragino's figure dash, for example, comes back as ASCII '-'.
+            for code, names in row.items():
+                choices[i].setdefault(code, names)
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
     known = {TTFont(path)['name'].getDebugName(6): key // 4 for key, (_, _, _, path) in primary.items()}
