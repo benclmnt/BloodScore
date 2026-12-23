@@ -1,0 +1,486 @@
+/// How things look and where they stand: flipping, stretching, moving to another staff and taking the
+/// user's changes back (`Score::cmdFlip`, `cmdAddStretch`, `cmdResetBeamMode`, ...).
+namespace studio
+
+/// Turns what is selected over, from the side it is drawn on now.
+fn flip(mut e: ms_edit.Editor, l: ms_layout.Layout) {
+    let done: Set<ms_score.ItemId> = Set.new()
+    let range = e.view.sel.is_range()
+    for id in e.view.sel.items.clone() {
+        let kind = e.s().kind(id)
+        if kind is .Note {
+            let chord = e.s().parent(id)
+            let .Some((bar, k)) = drawn_cr(e.s(), l, chord) else { continue }
+            let c: view ms_layout.Cr = l.bars[bar].crs[k]
+            let to = opposite(c.up)
+            let group = with_beam(e.s(), l.bars[bar], k.to_u32())
+            // Beams of a range are left alone.
+            if range && group.len() > 1 { continue }
+            for x in group { if done.insert(x) { e.set(x, .StemDirection, to) } }
+            continue
+        }
+        if !done.insert(id) { continue }
+        match kind {
+            .Slur | .Tie | .LaissezVib | .PartialTie | .HammerOnPullOff => if curve_up(l, id) is .Some(up) { e.set(id, .SlurDirection, opposite(up)) }
+            .Tuplet => if mark_up(e.s(), l, id) is .Some(up) { e.set(id, .Direction, opposite(up)) }
+            .Articulation | .Ornament | .Tapping => flip_anchor(mut e, id, mark_up(e.s(), l, id) ?? true)
+            .Trill => {
+                let sign = e.s().child(id, .Ornament)
+                if sign.ok() { flip_anchor(mut e, sign, mark_up(e.s(), l, id) ?? true) }
+            }
+            .Dynamic | .Expression | .Hairpin => e.set(id, .Direction, opposite(e.s().is_above(id)))
+            _ => if has_sides(kind) { change_side(mut e, id) }
+        }
+    }
+}
+
+priv fn opposite(up: bool) -> ms_score.PropVal { .Int((if up { ms_score.DirectionV.Down } else { ms_score.DirectionV.Up }).to_int()) }
+
+/// Where a chord or rest is in the layout: its bar, and its place in the bar's `crs`.
+priv fn drawn_cr(s: ms_score.Score, l: ms_layout.Layout, cr: ms_score.ItemId) -> Option<(u64, u64)> {
+    let .Some(bar) = bar_at(l, s.tick(cr)) else { return .None }
+    let k = l.bars[bar].crs.find_index() { c => c.item == cr }
+    if k is .Some(i) { .Some((bar, i)) } else { .None }
+}
+
+/// The chords whose stems turn with that of chord `k`: those under its beam or tremolo, or it alone.
+priv fn with_beam(s: ms_score.Score, b: ms_layout.Bar, k: u32) -> Vec<ms_score.ItemId> {
+    for m in b.beams {
+        let out: Vec<ms_score.ItemId> = []
+        let here = false
+        for i in m.first..m.first + m.count {
+            let c = b.links[i].cr
+            here = here || c == k
+            if !b.crs[c].rest { out.push(b.crs[c].item) }
+        }
+        if here { return out }
+    }
+    // So do those of two chords joined by a tremolo.
+    let t = ms_edit.tremolo_of(s, b.crs[k].item)
+    if t.ok() { [s.parent(t), s.spanner(t).end] } else { [b.crs[k].item] }
+}
+
+priv fn curve_up(l: ms_layout.Layout, id: ms_score.ItemId) -> Option<bool> {
+    for t in l.ties { if t.item == id { return .Some(t.up) } }
+    for t in l.slurs { if t.item == id { return .Some(t.up) } }
+    .None
+}
+
+/// Whether a mark is drawn above its staff.
+priv fn mark_up(s: ms_score.Score, l: ms_layout.Layout, id: ms_score.ItemId) -> Option<bool> {
+    let tick = match s.kind(id) {
+        .Tuplet => s.tuplet(id).tick
+        k => if k.is_spanner() { s.spanner(id).tick } else { s.tick(id) }
+    }
+    let .Some(bar) = bar_at(l, tick) else { return .None }
+    let .Some((_, sys)) = system_of(l, bar) else { return .None }
+    for i in 0..l.systems[sys].marks.list.len() {
+        let m = l.systems[sys].marks.list[i]
+        if m.item != id { continue }
+        return .Some(if m.kind is .Tuplet && m.ink is .Tuplet(k) { l.systems[sys].marks.tuplets[k].up } else { m.is(ms_layout.EL_ABOVE) })
+    }
+    .None
+}
+
+priv fn flip_anchor(mut e: ms_edit.Editor, id: ms_score.ItemId, up: bool) {
+    let to: ms_score.ArticulationAnchor = match ms_score.ArticulationAnchor.from_int(e.s().get_int(id, .ArticulationAnchor)) ?? .Auto {
+        .Top => .Bottom
+        .Bottom => .Top
+        .Auto => if up { .Bottom } else { .Top }
+    }
+    e.set(id, .ArticulationAnchor, .Int(to.to_int()))
+}
+
+/// What stands above or below its staff.
+priv fn has_sides(k: ms_score.ElementType) -> bool {
+    k is .StaffText | .SystemText | .TempoText | .TripletFeel | .Jump | .Marker | .RehearsalMark | .MeasureNumber | .InstrumentChange
+        | .PlaytechAnnotation | .Capo | .StringTunings | .Sticking | .Fingering | .Harmony | .FretDiagram | .HarpDiagram | .Ottava | .Textline
+        | .LetRing | .Vibrato | .PalmMute | .WhammyBar | .Rasgueado | .HarmonicMark | .GradualTempoChange | .Pedal | .Lyrics | .Breath | .Fermata
+}
+
+/// Puts an item on the other side of the staff, as far from where it belongs as it was.
+priv fn change_side(mut e: ms_edit.Editor, id: ms_score.ItemId) {
+    e.set(id, .Autoplace, .Bool(true))
+    let old = default_y(e.s(), id)
+    let to: ms_score.PlacementV = if e.s().is_above(id) { .Below } else { .Above }
+    e.set(id, .Placement, .Int(to.to_int()))
+    if !e.s().is_set(id, .Offset) { return }
+    let off = e.s().get_point(id, .Offset)
+    e.set(id, .Offset, .Point(ms_geom.Point { x: off.x, y: default_y(e.s(), id) - (off.y - old) }))
+}
+
+priv fn default_y(s: ms_score.Score, id: ms_score.ItemId) -> f64 {
+    if s.default(id, .Offset) is .Point(p) { p.y } else { 0.0 }
+}
+
+/// Turns hairpins around.
+fn flip_across(mut e: ms_edit.Editor) {
+    for id in e.view.sel.items.clone() {
+        if !(e.s().kind(id) is .Hairpin) { continue }
+        let to: ms_score.HairpinType = match e.s().hairpin_type(id) {
+            .CrescHairpin => .DimHairpin
+            .DimHairpin => .CrescHairpin
+            .CrescLine => .DimLine
+            .DimLine => .CrescLine
+            _ => continue
+        }
+        e.set(id, .HairpinType, .Int(to.to_int()))
+    }
+}
+
+/// Makes the measures of a range wider or narrower.
+fn stretch(mut e: ms_edit.Editor, by: f64) {
+    if !e.view.sel.is_range() { return }
+    let to = e.view.sel.to
+    let m = e.s().measure_at(e.view.sel.from)
+    if m.ok() && e.s().measure(m).tick < e.view.sel.from { m = e.s().next_measure(m) }
+    while m.ok() && e.s().measure(m).tick < to {
+        e.set(m, .UserStretch, .Real((e.s().get_real(m, .UserStretch) + by).max(0.0)))
+        m = e.s().next_measure(m)
+    }
+}
+
+/// Gives the measures of the selection, or all of them, their own width again.
+fn reset_stretch(mut e: ms_edit.Editor) {
+    let (m, last) = if e.view.sel.is_range() { selected_measures(e) } else { (e.s().first_measure(), e.s().last_measure()) }
+    while m.ok() {
+        e.set(m, .UserStretch, .Real(1.0))
+        if m == last { break }
+        m = e.s().next_measure(m)
+    }
+}
+
+/// Lets the time signature say how the notes of the range, or all, are beamed.
+fn reset_beams(mut e: ms_edit.Editor) {
+    let whole = e.view.sel.is_none()
+    if whole { e.select_all() } else if !e.view.sel.is_range() { return }
+    let r = e.view.sel.clone()
+    let seg = ms_edit.segment_at(e.s(), r.from)
+    while seg.ok() && e.s().tick(seg) < r.to {
+        for t in r.first_track()..r.end_track() {
+            let cr = e.s().el(seg, t)
+            if !cr.ok() { continue }
+            let to: ms_score.BeamMode = if e.s().kind(cr) is .Chord { .Auto } else if e.s().kind(cr) is .Rest { .None } else { continue }
+            e.set(cr, .BeamMode, .Int(to.to_int()))
+        }
+        seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    if whole { e.deselect() }
+}
+
+/// Takes back what the user did to the look and place of an item (`EngravingItem::reset`).
+fn reset_look(mut e: ms_edit.Editor, id: ms_score.ItemId) {
+    let kind = e.s().kind(id)
+    match kind {
+        .Note => {
+            let chord = e.s().parent(id)
+            reset_set(mut e, id, [.Offset, .LeadingSpace])
+            reset_set(mut e, chord, [.Offset, .StemDirection])
+            return
+        }
+        .Beam => return reset_set(mut e, id, [.GrowLeft, .GrowRight, .BeamPos, .UserModified, .StemDirection, .BeamNoSlope, .BeamCrossStaffMove])
+        .Slur | .Tie | .LaissezVib | .PartialTie => reset_set(mut e, id, [.SlurDirection, .SlurStyleType])
+        .Tuplet => reset_set(mut e, id, [.Direction, .P1, .P2])
+        _ => {}
+    }
+    reset_set(mut e, id, [.Autoplace, .Placement, .MinDistance, .Offset, .LeadingSpace, .Offset2, .SlurUoff1, .SlurUoff2, .SlurUoff3, .SlurUoff4])
+    // Whatever has a style goes back to it.
+    let own: Vec<ms_score.Pid> = []
+    let p = e.s().item(id).props.to_u64()
+    while p != 0 {
+        own.push(e.s().props[p].pid)
+        p = e.s().props[p].next.to_u64()
+    }
+    for pid in own { if e.s().style_of(id, pid).is_some() { e.reset(id, pid) } }
+    if !kind.is_spanner() { return }
+    // The parts of a line, one a system, keep their own changes.
+    let c = e.s().first_child(id)
+    while c.ok() {
+        reset_look(mut e, c)
+        c = e.s().next(c)
+    }
+}
+
+/// Takes back those of an item's properties that are set.
+priv fn reset_set(mut e: ms_edit.Editor, id: ms_score.ItemId, pids: [ms_score.Pid]) {
+    for pid in pids { if e.s().get(id, pid) != e.s().default(id, pid) || e.s().is_set(id, pid) { e.reset(id, pid) } }
+}
+
+/// What `Reset style and position` leaves as it is: what the music needs, the page and the headers
+/// (`Score::cmdResetToDefaultLayout`).
+priv const KEPT_STYLES: [ms_score.Sid; 115] = [
+    .LyricsPlacement, .RepeatBarTips, .StartBarlineSingle, .StartBarlineMultiple, .DividerLeft, .DividerRightY,
+    .UseStraightNoteFlags, .MrNumberSeries, .MrNumberEveryXMeasures, .MrNumberSeriesWithParentheses, .OneMeasureRepeatShow1,
+    .FourMeasureRepeatShowExtenders, .UseWideBeams, .HairpinPlacement, .PedalPlacement, .TrillPlacement, .VibratoPlacement,
+    .HarmonyPlacement, .RomanNumeralPlacement, .NashvilleNumberPlacement, .HarmonyVoiceLiteral, .HarmonyVoicing, .HarmonyDuration,
+    .CapoPosition, .FretNumPos, .FretPlacement, .FretStrings, .FretFrets, .FretNut, .FretOrientation, .ShowPageNumber,
+    .ShowPageNumberOne, .PageNumberOddEven, .ShowMeasureNumber, .ShowMeasureNumberOne, .MeasureNumberInterval, .MeasureNumberSystem,
+    .MeasureNumberPlacementMode, .GenClef, .HideTabClefAfterFirst, .GenKeysig, .GenCourtesyTimesig, .GenCourtesyKeysig,
+    .GenCourtesyClef, .SwingRatio, .SwingUnit, .ChordSymbolSpelling, .AutomaticCapitalization, .LowerCaseMinorChords,
+    .LowerCaseBassNotes, .AllCapsNoteNames, .ChordStyle, .ChordsXmlFile, .ChordDescriptionFile, .ConcertPitch,
+    .CreateMultiMeasureRests, .MinEmptyMeasures, .HideEmptyStaves, .DontHideStavesInFirstSystem, .EnableIndentationOnFirstSystem,
+    .FirstSystemIndentationValue, .HideInstrumentNameIfOneInstrument, .GateTime, .TenutoGateTime, .StaccatoGateTime, .SlurGateTime,
+    .SectionPause, .ShowHeader, .HeaderFirstPage, .HeaderOddEven, .EvenHeaderL, .EvenHeaderC, .EvenHeaderR, .OddHeaderL,
+    .OddHeaderC, .OddHeaderR, .ShowFooter, .FooterFirstPage, .FooterOddEven, .EvenFooterL, .EvenFooterC, .EvenFooterR, .OddFooterL,
+    .OddFooterC, .OddFooterR, .TupletOutOfStaff, .TupletDirection, .TupletBracketType, .DynamicsPlacement, .TextLinePlacement,
+    .HarpPedalDiagramPlacement, .HarpPedalTextDiagramPlacement, .ExpressionPlacement, .TupletNumberType,
+    .MmRestShowMeasureNumberRange, .MmRestRangeBracketType, .MmRestRangeVPlacement, .StaffTextPlacement, .RepeatLeftPlacement,
+    .RepeatRightPlacement, .InstrumentChangePlacement, .StickingPlacement, .LetRingPlacement, .PalmMutePlacement, .PageWidth,
+    .PageHeight, .PagePrintableWidth, .PageEvenTopMargin, .PageEvenBottomMargin, .PageEvenLeftMargin, .PageOddTopMargin,
+    .PageOddBottomMargin, .PageOddLeftMargin, .PageTwosided, .Spatium
+]
+
+/// How texts look, which goes back to their styles.
+priv const TEXT_LOOKS: [ms_score.Pid; 12] = [
+    .FontFace, .FontSize, .FontStyle, .SizeSpatiumDependent, .FrameType, .TextLineSpacing, .FrameFgColor, .FrameBgColor, .FrameWidth
+    , .FramePadding, .FrameRound, .Align
+]
+
+/// Gives all texts the look of their styles.
+fn reset_texts(mut e: ms_edit.Editor) {
+    for id in all_items(e) { if e.s().kind(id).is_text() { reset_set(mut e, id, TEXT_LOOKS) } }
+}
+
+/// Lays the score out as if nobody had moved, broken or restyled anything.
+fn reset_layout(mut e: ms_edit.Editor) {
+    e.deselect()
+    for id in all_items(e) {
+        let kind = e.s().kind(id)
+        let ty: Option<ms_score.LayoutBreakType> = if kind is .LayoutBreak { ms_score.LayoutBreakType.from_int(e.s().get_int(id, .LayoutBreak)) } else { .None }
+        if kind is .Spacer || ty is .Some(.Line | .Page) {
+            e.remove(id)
+            continue
+        }
+        if kind is .Measure { reset_set(mut e, id, [.UserStretch]) }
+        reset_set(mut e, id, [.Autoplace, .Offset, .LeadingSpace, .Offset2])
+        if kind.is_text() { reset_set(mut e, id, TEXT_LOOKS) }
+    }
+    for i in 0..ms_score.STYLES.len() {
+        let sid: ms_score.Sid = std.arena.Ordinal.of(i)
+        if KEPT_STYLES.find_index({ k => k.index() == i }).is_none() && !e.s().style.is_default(sid) { e.set_style(sid, sid.default()) }
+    }
+    if !e.s().locks.is_empty() { e.set_locks([]) }
+}
+
+/// Everything of the score that a file would keep.
+priv fn all_items(e: ms_edit.Editor) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    for i in 1..e.s().items.len() {
+        let id = ms_score.ItemId { raw: i.to_u32() }
+        if !e.s().is_generated(id) && e.alive(id) { out.push(id) }
+    }
+    out
+}
+
+/// Moves the selected chords and rests to the staff above or below within their instrument.
+fn move_to_staff(mut e: ms_edit.Editor, up: bool) {
+    for cr in e.selected_crs() {
+        let staff = e.s().staff_of(cr).to_i64()
+        let now = e.s().chord_rest(cr).staff_move
+        let by: i32 = if up { -1 } else { 1 }
+        let to = staff + (now + by).to_i64()
+        if now == by || to < 0 || to >= e.s().staves.len().to_i64() || e.s().staves[to.to_u64()].part != e.s().staves[staff.to_u64()].part { continue }
+        let tick = e.s().tick(cr)
+        if !(e.s().staff_type(staff.to_u64(), tick).group is .Standard) || !(e.s().staff_type(to.to_u64(), tick).group is .Standard) { continue }
+        e.set(cr, .StaffMove, .Int(now + by))
+    }
+}
+
+/// Puts noteheads on the other side of their stems; on tablature, makes the notes dead or not.
+fn mirror_heads(mut e: ms_edit.Editor, l: ms_layout.Layout) {
+    for n in e.selected_notes() {
+        let chord = e.s().parent(n)
+        if e.s().staff_type(e.s().staff_of(n), e.s().tick(n)).is_tab() {
+            e.set(n, .Dead, .Bool(!e.s().get_bool(n, .Dead)))
+            continue
+        }
+        let up = if drawn_cr(e.s(), l, chord) is .Some((bar, k)) { l.bars[bar].crs[k].up } else { true }
+        let to: ms_score.DirectionH = match ms_score.DirectionH.from_int(e.s().get_int(n, .MirrorHead)) ?? .Auto {
+            .Auto => if up { .Right } else { .Left }
+            .Left => .Right
+            .Right => .Left
+        }
+        e.set(n, .MirrorHead, .Int(to.to_int()))
+    }
+}
+
+/// Selects from one section break to the next, on all staves.
+fn select_section(mut e: ms_edit.Editor) {
+    let m = selected_measures(e).0
+    if !m.ok() { return }
+    let list = e.s().measures.clone()
+    let first = e.s().measure(m).index.to_u64()
+    let last = first
+    while first > 0 && !find_break(e.s(), list[first - 1], .Section).ok() { first -= 1 }
+    while last + 1 < list.len() && !find_break(e.s(), list[last], .Section).ok() { last += 1 }
+    let from = e.s().measure(list[first]).tick
+    let end = e.s().measure(list[last])
+    let to = end.tick.add(end.ticks)
+    let staves = e.s().staves.len()
+    e.select_range(from, to, 0, staves)
+}
+
+/// Selects everything of the kind of what is selected: in the score, on its staff, or within the range
+/// (`Score::selectSimilar`).
+fn select_similar(mut e: ms_edit.Editor, staff: bool, range: bool) {
+    if e.view.sel.items.is_empty() { return }
+    let like = e.view.sel.items[0]
+    let r = e.view.sel.clone()
+    let on = e.s().staff_of(like)
+    let out: Vec<ms_score.ItemId> = []
+    if range {
+        for id in r.items { if is_similar(e.s(), like, id) { out.push(id) } }
+    } else {
+        for id in all_items(e) { if is_similar(e.s(), like, id) && (!staff || e.s().staff_of(id) == on) { out.push(id) } }
+    }
+    e.select_list(move out)
+}
+
+priv fn is_similar(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> bool {
+    let kind = s.kind(a)
+    if s.kind(b) != kind { return false }
+    match kind {
+        .Note => {
+            let grace = ms_edit.is_grace(s, s.parent(a))
+            ms_edit.is_grace(s, s.parent(b)) == grace && (grace || s.note(a).head == s.note(b).head)
+        }
+        .Hairpin => s.hairpin_type(a) == s.hairpin_type(b)
+        .Harmony => s.harmonies[s.at(a)].ty == s.harmonies[s.at(b)].ty
+        _ => true
+    }
+}
+
+/// The frame an action of the Add menu adds.
+fn frame_of(kind: str) -> Option<ms_score.ElementType> {
+    match kind { "hbox" => .Some(.Hbox), "vbox" => .Some(.Vbox), "textframe" => .Some(.Tbox), "fretframe" => .Some(.Fbox), _ => .None }
+}
+
+/// Runs an action that goes by how the score is drawn; false when `code` is not one.
+fn look_action(mut e: ms_edit.Editor, l: ms_layout.Layout, code: str) -> bool {
+    match code {
+        "flip" => e.run("Flip direction") { mut e => flip(mut e, l) }
+        "mirror-note" => e.run("Mirror notehead") { mut e => mirror_heads(mut e, l) }
+        "select-begin-line" => extend_to_edge(mut e, l, false)
+        "select-end-line" => extend_to_edge(mut e, l, true)
+        "next-system" => go_system(mut e, l, true)
+        "prev-system" => go_system(mut e, l, false)
+        _ => return lock_action(mut e, l, code)
+    }
+    true
+}
+
+/// The first or last chord or rest of the track in the measures of a system.
+priv fn edge_of(s: ms_score.Score, l: ms_layout.Layout, sys: u64, track: u64, end: bool) -> ms_score.ItemId {
+    let v = l.systems[sys]
+    let found = ms_score.NO_ITEM
+    for i in v.first..v.last {
+        if l.flow[i].frame { continue }
+        let seg = s.first_segment(l.flow[i].item, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let x = s.el(seg, track)
+            if x.ok() {
+                if !end { return x }
+                found = x
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    found
+}
+
+priv fn extend_to_edge(mut e: ms_edit.Editor, l: ms_layout.Layout, end: bool) {
+    let cr = ms_edit.main_cr(e.s(), e.active_cr())
+    if !cr.ok() { return }
+    let .Some(bar) = bar_at(l, e.s().tick(cr)) else { return }
+    let .Some((_, sys)) = system_of(l, bar) else { return }
+    let to = edge_of(e.s(), l, sys, e.s().track(cr), end)
+    let staff = e.s().staff_of(cr)
+    if to.ok() { e.select_to(to, staff) }
+}
+
+/// Selects the start of the next system, of this one or, from there, of the previous one.
+priv fn go_system(mut e: ms_edit.Editor, l: ms_layout.Layout, next: bool) {
+    let cr = ms_edit.main_cr(e.s(), e.active_cr())
+    if !cr.ok() { return }
+    let .Some(bar) = bar_at(l, e.s().tick(cr)) else { return }
+    let .Some((_, sys)) = system_of(l, bar) else { return }
+    let track = e.s().staff_of(cr) * ms_score.VOICES
+    let own = edge_of(e.s(), l, sys, track, false)
+    let to = if !next && own != cr { own } else { ms_score.NO_ITEM }
+    while !to.ok() {
+        if next && sys + 1 >= l.systems.len() || !next && sys == 0 { return }
+        sys = if next { sys + 1 } else { sys - 1 }
+        to = edge_of(e.s(), l, sys, track, false)
+    }
+    let face = ms_edit.face_of(e.s(), to)
+    e.select(face)
+}
+
+/// Extends the range to the staff above or below.
+fn extend_staff(mut e: ms_edit.Editor, down: bool) {
+    let cr = ms_edit.main_cr(e.s(), e.active_cr())
+    if !cr.ok() { return }
+    let staff = e.s().staff_of(cr)
+    if !down && staff == 0 || down && staff + 1 >= e.s().staves.len() { return }
+    let to = if down { staff + 1 } else { staff - 1 }
+    let seg = e.s().parent(cr)
+    // Other staves may have nothing that starts here.
+    let x = ms_score.NO_ITEM
+    while seg.ok() && !x.ok() {
+        for t in to * ms_score.VOICES..(to + 1) * ms_score.VOICES { if !x.ok() { x = e.s().el(seg, t) } }
+        seg = e.s().prev_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    if x.ok() { e.select_to(x, to) }
+}
+
+/// The user's own brackets around the selected accidentals, or parentheses around anything.
+fn add_brackets(mut e: ms_edit.Editor, how: ms_score.AccidentalBracket) {
+    let items = e.view.sel.items.clone()
+    let bare = false
+    for id in items { if e.s().kind(id) is .Note && e.s().get_int(id, .HasParentheses) == 0 { bare = true } }
+    for id in items {
+        let kind = e.s().kind(id)
+        if kind is .Accidental {
+            e.set(id, .AccidentalBracket, .Int(how.to_int()))
+            continue
+        }
+        if !(how is .Parenthesis) || kind is .Timesig { continue }
+        let on = if kind is .Note { bare } else { e.s().get_int(id, .HasParentheses) == 0 }
+        let to: ms_score.ParenthesesMode = if on { .Both } else { .None }
+        e.set(id, .HasParentheses, .Int(to.to_int()))
+    }
+}
+
+/// Which voices the selected dynamics and hairpins are for.
+fn assign_voices(mut e: ms_edit.Editor, to: ms_score.VoiceAssignment) {
+    for id in e.view.sel.items.clone() { if e.s().kind(id).has_voice_assignment() { e.set(id, .VoiceAssignment, .Int(to.to_int())) } }
+}
+
+/// The string input is on and how many there are, from the outermost the tablature shows on top.
+priv fn strings_here(e: ms_edit.Editor) -> Option<(ms_score.StringData, bool)> {
+    let staff = e.view.input.track / ms_score.VOICES
+    let t = e.s().staff_type(staff, e.view.input.tick)
+    if !t.is_tab() { return .None }
+    .Some((e.s().string_data(staff, e.view.input.tick), t.upside_down))
+}
+
+/// Puts a note at a fret of the string input is on (`Score::cmdAddFret`).
+fn enter_fret(mut e: ms_edit.Editor, fret: i32) {
+    if !e.view.input.active { return }
+    let .Some((d, _)) = strings_here(e) else { return }
+    let string = e.view.input.string
+    let .Some(pitch) = d.pitch(string, fret) else { return }
+    let staff = e.view.input.track / ms_score.VOICES
+    let v = ms_edit.note_val(e.s(), staff, e.view.input.tick, pitch, ms_score.pitch_to_tpc(pitch, e.s().key(staff, e.view.input.tick), ms_score.SPELL_NEAREST))
+    v.fret = fret
+    v.string = string
+    e.run("Enter note") { mut e => { let _ = e.enter(v, false, true) } }
+}
+
+/// Moves input to the string above or below (`NotationInteraction::moveStringSelection`).
+fn move_string(mut e: ms_edit.Editor, up: bool) {
+    let .Some((d, upside_down)) = strings_here(e) else { return }
+    let to = e.view.input.string + (if up == upside_down { 1 } else { -1 })
+    if to < 0 || to >= d.strings.len().to_i32() { return }
+    e.view.input.string = to
+}
