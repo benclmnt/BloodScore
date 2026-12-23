@@ -63,27 +63,72 @@ priv fn FontBook.decode_bitmaps(mut book: FontBook, bytes: [u8], keys: [u64]) fa
 }
 
 // Quartz's default magnification filter has sixteen fractional phases.
-// At either end of an axis the nearest source sample is repeated.
+// Store the nearest sample first: even at 50%, which sample was nearer
+// matters for the shift-and-add kernel used on a fractional baseline.
 @derive(Copy)
 priv struct Sample { a: u64, b: u64, weight: u32 }
 
-priv fn sample_axis(i: u64, src: u64, size: u64, shift: f64) -> Sample {
-    let center = ((i.to_f64() + shift + 0.5) * 16.0).to_u64() * src
-    if center <= size * 8 { return Sample { a: 0, b: 0, weight: 0 } }
-    let phase = center / size - 8
-    let a = phase / 16
-    let weight: u32 = match phase % 16 {
-        0 => 0, 1 | 2 => 1, 3 | 4 => 2, 5 | 6 => 4, 7 | 8 => 8,
-        9 | 10 => 12, 11 | 12 => 14, 13 | 14 => 15, _ => 16
+priv fn sample_axis(center: u64, side: u64) -> Sample {
+    if center <= 8 { return Sample { a: 0, b: 0, weight: 0 } }
+    let phase = center - 8
+    let a = std.num.min(phase / 16, side - 1)
+    let b = std.num.min(a + 1, side - 1)
+    let right = phase % 16 >= 8
+    let weight: u32 = match (if right { 15 - phase % 16 } else { phase % 16 }) {
+        0 => 0, 1 | 2 => 1, 3 | 4 => 2, 5 | 6 => 4, _ => 8
     }
-    Sample { a, b: std.num.min(a + 1, src - 1), weight }
+    if right { Sample { a: b, b: a, weight } } else { Sample { a, b, weight } }
+}
+
+// The translated draw uses the inverse of a single-precision image scale
+// with a fixed-point step, visiting pixel centers. The aligned draw uses
+// the exact ratio. Rounding the inverse to float instead can move samples
+// on a phase boundary to the other side (e.g. 160 -> 166).
+priv fn samples(side: u64, size: u64, shift: f64, translated: bool) -> Vec<Sample> {
+    // A fractional top spills into the padding. Begin at the first
+    // *covered* row: its signed 32.32 coordinate truncates toward zero,
+    // then each following row advances by the truncated step.
+    let count = if shift == 0.0 { size } else { size + 1 }
+    let axis: Vec<Sample> = Vec.with_capacity(count)
+    let scale = (size.to_f64() / side.to_f64()).to_f32().to_f64()
+    let step = (4294967296.0 / scale).to_i64()
+    let start = if shift > 0.0 { shift - 0.5 } else { shift + 0.5 }
+    let first = (start * 4294967296.0 / scale).to_i64()
+    for i in 0..count {
+        let center = if translated { std.num.max(0, first + i.to_i64() * step).to_u64() >> 28 }
+                     else { (16 * i + 8) * side / size }
+        axis.push(sample_axis(center, side))
+    }
+    axis
+}
+
+priv fn shifted(a: u32, b: u32, weight: u32) -> u32 {
+    a - ((a * weight) >> 4) + ((b * weight) >> 4)
+}
+
+priv fn filtered(src: [u8], u: Sample, v: Sample, side: u64, j: u64, translated: bool) -> u32 {
+    let a = src[4 * (v.a * side + u.a) + j].to_u32()
+    let b = src[4 * (v.a * side + u.b) + j].to_u32()
+    let c = src[4 * (v.b * side + u.a) + j].to_u32()
+    let d = src[4 * (v.b * side + u.b) + j].to_u32()
+    if translated {
+        // Vertical first. Truncate each term of each pass independently.
+        return shifted(shifted(a, c, v.weight), shifted(b, d, v.weight), u.weight)
+    }
+    // Aligned one-dimensional interpolation rounds; in two dimensions
+    // truncate after summing all four taps with one low bit of bias.
+    let bias: u32 = if u.weight == 0 || v.weight == 0 { 128 } else { 1 }
+    let top = a * (16 - u.weight) + b * u.weight
+    let bot = c * (16 - u.weight) + d * u.weight
+    (top * (16 - v.weight) + bot * v.weight + bias) >> 8
 }
 
 priv fn color_bitmap(move src: image.Image, size: u64, phase: f64) -> Pixmap fails { FontError } {
     if src.w == 0 || src.w != src.h { fail .Unsupported }
     let side = src.w.to_u64()
-    let axis: Vec<Sample> = Vec.with_capacity(size)
-    for i in 0..size { axis.push(sample_axis(i, side, size, 0.0)) }
+    let translated = phase != 0.0
+    let cols = samples(side, size, 0.0, translated)
+    let rows = samples(side, size, phase, translated)
     // Interpolate premultiplied channels. Transparent PNG pixels can
     // contain arbitrary RGB, including white just outside dark edges.
     for i in 0..(side * side) {
@@ -98,20 +143,16 @@ priv fn color_bitmap(move src: image.Image, size: u64, phase: f64) -> Pixmap fai
     let w = size + 3
     let h = size + 2
     let rgba = Vec.filled<u8>(w * h * 4, 0)
-    for y in 0..size {
-        let v = sample_axis(y, side, size, phase)
+    let top: u64 = if phase > 0.0 { 0 } else { 1 }
+    for y in 0..rows.len() {
+        let coverage: u32 = if y + top == 0 || y + top == h - 1 { (phase.abs() * 255.0).to_u32() }
+            else if (y == 0 || y + 1 == rows.len()) && translated { ((1.0 - phase.abs()) * 255.0).to_u32() }
+            else { 255 }
         for x in 0..size {
-            let u = axis[x]
-            let at = 4 * ((y + 1) * w + x + 1)
-            // One-dimensional interpolation uses rounded weights; the
-            // two-dimensional kernel truncates after summing all four taps.
-            let bias: u32 = if u.weight % 16 == 0 || v.weight % 16 == 0 { 128 } else { 1 }
+            let at = 4 * ((y + top) * w + x + 1)
             for j in 0..4 {
-                let top = src.pixels[4 * (v.a * side + u.a) + j].to_u32() * (16 - u.weight)
-                        + src.pixels[4 * (v.a * side + u.b) + j].to_u32() * u.weight
-                let bot = src.pixels[4 * (v.b * side + u.a) + j].to_u32() * (16 - u.weight)
-                        + src.pixels[4 * (v.b * side + u.b) + j].to_u32() * u.weight
-                rgba[at + j] = ((top * (16 - v.weight) + bot * v.weight + bias) >> 8).to_u8()
+                let value = filtered(src.pixels, cols[x], rows[y], side, j, translated)
+                rgba[at + j] = div255(value * coverage).to_u8()
             }
             let a = rgba[at + 3].to_u32()
             if a > 0 && a < 255 {
