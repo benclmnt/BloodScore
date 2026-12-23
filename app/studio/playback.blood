@@ -191,11 +191,15 @@ pub enum Sound {
     /// Goes round from the end of `span` to its start, both in seconds.
     Play { from: f64, turn: u64, span: Option<(f64, f64)> }
     Stop { turn: u64 }
+    /// Something to hear by itself, `level` being the gain of each side; it cuts the one before short.
+    Strike { strike: ms_midi.Strike, level: (f32, f32), ms: u64 }
     Levels { levels: Vec<(f32, f32)> }
     Quit
 }
 
 priv const POLYPHONY: u64 = 512
+/// The channel of single strikes; a plan has 255 lanes at most.
+priv const STRIKE_LANE: u8 = 255
 /// The MIDI volume every channel gets (`DEFAULT_MIDI_VOLUME`); its square is the gain.
 priv const CHANNEL_VOLUME: f32 = 100.0 / 127.0
 /// Frames a second (`studio_sound_open`).
@@ -219,7 +223,19 @@ struct Band {
     frame: u64 = 0
     span: Option<(f64, f64)> = .None
     rate: u64
+    /// The score is playing, rather than single strikes.
+    rolling: bool = false
+    /// Keys held on `STRIKE_LANE`, and the frames until they are let go.
+    held: Vec<u8> = []
+    hold: u64 = 0
     quit: bool = false
+}
+
+/// Silences everything, the score standing still.
+priv fn Band.rest(mut b: Band) {
+    b.player.silence()
+    b.held.clear()
+    b.rolling = false
 }
 
 fn Band.new(rate: u32) -> Band { Band { player: ms_synth.Player.new(rate, POLYPHONY), rate: rate.to_u64() } }
@@ -227,8 +243,12 @@ fn Band.new(rate: u32) -> Band { Band { player: ms_synth.Player.new(rate, POLYPH
 priv fn Band.apply_level(mut b: Band, lane: u64) {
     let strip = b.plan.lanes[lane].strip
     let (l, r) = if strip < b.levels.len() { b.levels[strip] } else { (1.0f32, 1.0f32) }
-    let e = b.expression[lane].to_f32() / 127.0 * CHANNEL_VOLUME
-    b.player.set_level(lane.to_u8(), l * e * e, r * e * e)
+    b.express(lane.to_u8(), (l, r), b.expression[lane])
+}
+
+priv fn Band.express(mut b: Band, lane: u8, gain: (f32, f32), expression: u8) {
+    let e = expression.to_f32() / 127.0 * CHANNEL_VOLUME
+    b.player.set_level(lane, gain.0 * e * e, gain.1 * e * e)
 }
 
 fn Band.set_levels(mut b: Band, move levels: Vec<(f32, f32)>) {
@@ -239,6 +259,7 @@ fn Band.set_levels(mut b: Band, move levels: Vec<(f32, f32)>) {
 /// Moves to `from` seconds; expression set before it holds.
 fn Band.seek(mut b: Band, from: f64) {
     b.player.silence()
+    b.held.clear()
     b.frame = micros(from) * b.rate / 1000000
     b.next = 0
     for e in mut b.expression { e = 127 }
@@ -253,12 +274,13 @@ fn Band.seek(mut b: Band, from: f64) {
 priv fn Band.frame_of(b: Band, c: Cue) -> u64 { c.at * b.rate / 1000000 }
 
 /// Whether anything is left to hear.
-fn Band.over(b: Band) -> bool { b.span.is_none() && b.next >= b.plan.cues.len() && b.player.active() == 0 }
+fn Band.over(b: Band) -> bool { b.held.is_empty() && b.player.active() == 0 && (!b.rolling || b.span.is_none() && b.next >= b.plan.cues.len()) }
 
 /// Mixes the next frames, striking each cue on its frame.
 fn Band.mix(mut b: Band, mut stereo: [f32]) {
-    let frames = stereo.len() / 2
     for x in mut stereo { x = 0.0 }
+    if !b.rolling { return b.mix_strike(mut stereo) }
+    let frames = stereo.len() / 2
     let done: u64 = 0
     while done < frames {
         let left = frames - done
@@ -289,20 +311,48 @@ fn Band.mix(mut b: Band, mut stereo: [f32]) {
     }
 }
 
+priv fn Band.mix_strike(mut b: Band, mut stereo: [f32]) {
+    let n = std.num.min(b.hold, stereo.len() / 2)
+    b.player.mix(mut stereo[..n * 2])
+    b.hold -= n
+    if b.hold == 0 { b.let_go() }
+    b.player.mix(mut stereo[n * 2..])
+}
+
+priv fn Band.let_go(mut b: Band) {
+    for key in b.held { b.player.release(STRIKE_LANE, key) }
+    b.held.clear()
+}
+
+/// Strikes on `patch`, letting go of what was struck before.
+fn Band.strike(mut b: Band, patch: u64, strike: ms_midi.Strike, level: (f32, f32), ms: u64) {
+    b.let_go()
+    b.express(STRIKE_LANE, level, strike.expression)
+    for t in strike.tones {
+        b.player.attack(patch, STRIKE_LANE, t.key, t.velocity)
+        b.held.push(t.key)
+    }
+    b.hold = ms * b.rate / 1000
+}
+
+/// The patch of an instrument, decoded the first time.
+priv fn Band.patch(mut b: Band, bank: ms_synth.Bank, number: u16, program: u16) -> u64 {
+    let key = (number.to_u32() << 16) | program.to_u32()
+    if b.installed.lookup(key) is .Some(p) { return p }
+    // A sound the bank lacks stays silent.
+    let at = try { b.player.install(bank.prepare(bank.preset(number, program)?)?) } catch { _ => std.u64.MAX }
+    b.installed.insert(key, at)
+    at
+}
+
 /// Takes a new score's plan and decodes the instruments it adds.
 fn Band.load(mut b: Band, bank: ms_synth.Bank, move plan: Plan) {
-    b.player.silence()
+    b.rest()
     b.plan = plan
     b.patches.clear()
-    for lane in b.plan.lanes {
-        let key = (lane.bank.to_u32() << 16) | lane.program.to_u32()
-        if b.installed.lookup(key) is .Some(p) {
-            b.patches.push(p)
-            continue
-        }
-        // A sound the bank lacks stays silent.
-        let at = try { b.player.install(bank.prepare(bank.preset(lane.bank, lane.program)?)?) } catch { _ => std.u64.MAX }
-        b.installed.insert(key, at)
+    for i in 0..b.plan.lanes.len() {
+        let lane = b.plan.lanes[i]
+        let at = b.patch(bank, lane.bank, lane.program)
         b.patches.push(at)
     }
     b.seek(0.0)
@@ -355,13 +405,24 @@ priv fn Band.take(mut b: Band, move sound: Sound, bank: ms_synth.Bank, mut playi
             turn = t
             b.span = span
             b.seek(from)
+            b.rolling = true
             SoundHost.cut(turn, 1)
             playing = true
         }
         .Stop { turn: t } => {
             turn = t
+            b.rest()
             SoundHost.cut(turn, 0)
             playing = false
+        }
+        .Strike { strike, level, ms } => {
+            if b.rolling && playing { return }
+            b.rolling = false
+            let patch = b.patch(bank, if strike.drums { DRUM_BANK } else { 0 }, strike.program.to_u16())
+            b.strike(patch, strike, level, ms)
+            // Drops what is queued of the last one, so this one is heard at once.
+            SoundHost.cut(turn, 1)
+            playing = true
         }
         .Levels { levels } => b.set_levels(move levels)
         .Quit => b.quit = true
@@ -381,7 +442,7 @@ priv fn small_plan() -> Plan {
 }
 
 test "seeking restores the expression set earlier and skips past notes" {
-    let b = Band.new(1000)
+    let b = Band { rolling: true, ..Band.new(1000) }
     b.plan = small_plan()
     b.seek(1.2)
     assert b.next == 2 && b.expression[0] == 64 && b.frame == 1200
@@ -390,7 +451,7 @@ test "seeking restores the expression set earlier and skips past notes" {
 }
 
 test "mixing strikes cues on their frame, whatever the chunk size" {
-    let b = Band.new(1000)
+    let b = Band { rolling: true, ..Band.new(1000) }
     b.plan = small_plan()
     let chunk: Vec<f32> = Vec.filled(2 * 333, 0.0)
     b.mix(mut chunk)
@@ -405,7 +466,7 @@ test "mixing strikes cues on their frame, whatever the chunk size" {
 }
 
 test "a loop goes round on its frame" {
-    let b = Band.new(1000)
+    let b = Band { rolling: true, ..Band.new(1000) }
     b.plan = small_plan()
     b.span = .Some((0.25, 1.25))
     b.seek(0.25)
@@ -468,6 +529,7 @@ test "a score mixes faster than it plays" {
                 let t3 = std.perf.now_ns()
                 let b = Band.new(48000)
                 b.load(bank, move plan)
+                b.rolling = true
                 let t4 = std.perf.now_ns()
                 let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
                 let (peak, voices, frames): (f32, u64, u64) = (0.0, 0, 0)
@@ -484,4 +546,18 @@ test "a score mixes faster than it plays" {
             }
         }
     }
+}
+
+test "a strike is held for its time and cuts the one before short" {
+    let b = Band.new(1000)
+    let one = ms_midi.Strike { tones: [ms_midi.Tone { key: 60, velocity: 80 }] }
+    b.strike(std.u64.MAX, one, (1.0, 1.0), 300)
+    let chunk: Vec<f32> = Vec.filled(2 * 200, 0.0)
+    b.mix(mut chunk)
+    assert b.hold == 100 && b.held.len() == 1 && !b.over()
+    b.strike(std.u64.MAX, one, (1.0, 1.0), 300)
+    assert b.hold == 300 && b.held.len() == 1
+    b.mix(mut chunk)
+    b.mix(mut chunk)
+    assert b.held.is_empty() && b.over()
 }
