@@ -211,8 +211,45 @@ test "FluidSynth processSequence: tempo change, frame carry, RPN pitch bend and 
     assert x[1765] == 0.0 && x[1767] > 0.0 && x[1893] > 0.0 && x[1895] == 0.0
 }
 
-test "CC64 holds released keys until pedal up; CC120 silences even sustained voices" {
+test "fluid_rvoice_noteoff: short strokes sustain through the first ten milliseconds, even across callback splits" {
+    let bank = load(fixture(false, 0, [(54,3)]))?
+    for (rate, frames) in [(44100u32,448u64), (48000,512), (96000,960)] {
+        let player = Player.new(rate, 2)
+        player.install(bank.prepare(0)?)
+        player.attack(0, 0, 64, 60)
+        let buf: [f32; 2048] = [0.0; 2048]
+        player.mix(mut buf[0..10])
+        player.release(0, 64)
+        player.mix(mut buf[10..(frames * 2)])
+        assert player.active() == 1 && !player.voices[0].releasing && buf[frames * 2 - 2] != 0.0
+        player.mix(mut buf[0..2])
+        assert player.voices[0].releasing
+        // Mode 3 leaves the loop at release instead of waiting for silence.
+        player.mix(mut buf[0..512])
+        assert player.active() == 0
+        player.attack(0, 0, 64, 60)
+        player.stop_channel(0, true)
+        assert player.active() == 0
+    }
+}
+
+test "FluidSynth score clock drains the buffered block before the next attack" {
     let bank = load(fixture(false))?
+    let track = ms_midi.Track.new()
+    track.message(0, 0xc0, 10, 0)
+    for t in 1..=4 { track.message(t.to_i64(), 0x90, 64, 60) }
+    let p = bank.schedule_events(ms_midi.File { division: 480, tracks: [move track] }, 44100, 4, .Score)?
+    // 45.9375 frames/tick: attacks at 45, 91, 137 and 183.
+    assert p.commands.len() == 5 && p.commands[1].frame == 64 && p.commands[2].frame == 128
+    assert p.commands[3].frame == 192 && p.commands[4].frame == 192
+    let buf: [f32; 256] = [0.0; 256]
+    p.mix(mut buf[0..122])
+    p.mix(mut buf[122..])
+    assert buf[126] == 0.0 && buf[128] == 0.0 && buf[130] > 0.0
+}
+
+test "CC64 holds released keys until pedal up; CC120 silences even sustained voices" {
+    let bank = load(fixture(false, 0, [(54,1)]))?
     let p = Player.new(44100, 8)
     p.install(bank.prepare(0)?)
     p.pedal(1, true)
@@ -220,7 +257,7 @@ test "CC64 holds released keys until pedal up; CC120 silences even sustained voi
     p.attack(0, 2, 64, 60)
     p.release(1, 64)
     p.release(2, 64)
-    let buf: [f32; 16] = [0.0; 16]
+    let buf: [f32; 3072] = [0.0; 3072]
     p.mix(mut buf[0..])
     assert p.active() == 1 && buf[2] > 0.0
     p.stop_channel(1, true)
@@ -246,10 +283,10 @@ priv fn sostenuto_chord(mut player: Player, mut buf: [f32]) {
 }
 
 test "FluidSynth CC66: capture before note-off, inherit on restrike and release independently of CC64" {
-    let bank = load(fixture(false))?
+    let bank = load(fixture(false, 0, [(54,1)]))?
     let player = Player.new(44100, 8)
     player.install(bank.prepare(0)?)
-    let buf: [f32; 16] = [0.0; 16]
+    let buf: [f32; 3072] = [0.0; 3072]
     sostenuto_chord(mut player, mut buf[0..])
     assert player.active() == 2 && buf[2] > 0.0
     player.silence()
@@ -275,17 +312,17 @@ test "FluidSynth CC66: capture before note-off, inherit on restrike and release 
 }
 
 test "SoundFont exclusive class chokes previous hits only on the same channel, even under sustain" {
-    let bank = load(fixture(false, 7))?
+    let bank = load(fixture(false, 7, [(54,3)]))?
     let player = Player.new(44100, 8)
     player.install(bank.prepare(0)?)
-    player.install(load(fixture(false, 8))?.prepare(0)?)
+    player.install(load(fixture(false, 8, [(54,3)]))?.prepare(0)?)
     player.attack(0, 0, 60, 60)
     player.attack(0, 1, 60, 60)
     player.attack(1, 0, 61, 60)
     player.pedal(0, true)
     player.release(0, 60)
     player.attack(0, 0, 62, 60)
-    let buf: [f32; 16] = [0.0; 16]
+    let buf: [f32; 1536] = [0.0; 1536]
     player.mix(mut buf[0..])
     assert player.active() == 3
     player.stop_channel(0, true)
@@ -386,20 +423,22 @@ test "SoundTrackWriter renders a score through trailing rests and the playback t
     assert tail > 0.0
 }
 
-priv fn wave_rms(wav: [u8]) -> f64 {
-    let samples = (wav.len() - 46) / 4
-    let energy: f64 = 0.0
-    for i in 0..samples {
-        let sample = std.f32.from_bits(std.bytes.load_u32_le(wav, 46 + 4 * i)).to_f64()
-        energy += sample * sample
-    }
-    (energy / samples.to_f64()).sqrt()
-}
-
-priv fn compare_wave_level(wav: [u8], reference: [u8]) {
+priv fn compare_wave(wav: [u8], reference: [u8]) {
     assert wav.len() == reference.len() && wav[0..46] == reference[0..46]
-    // MPE timing still differs; check loudness, not sample equality.
-    assert (wave_rms(wav) / wave_rms(reference) - 1.0).abs() < 0.02
+    // Check both stereo RMS and normalized correlation. A misplaced
+    // attack can have the right energy but completely different phase.
+    let energy: f64 = 0.0
+    let expected: f64 = 0.0
+    let cross: f64 = 0.0
+    for i in 0..((wav.len() - 46) / 4) {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(wav, 46 + 4 * i)).to_f64()
+        let oracle = std.f32.from_bits(std.bytes.load_u32_le(reference, 46 + 4 * i)).to_f64()
+        energy += sample * sample
+        expected += oracle * oracle
+        cross += sample * oracle
+    }
+    assert ((energy / expected).sqrt() - 1.0).abs() < 0.02
+    assert cross / (energy * expected).sqrt() > 0.85
 }
 
 test "FlacEncoder decodes to exactly the rendered WAV PCM in both integer formats" {
@@ -430,11 +469,11 @@ test "FlacEncoder decodes to exactly the rendered WAV PCM in both integer format
             assert wave.len() == 1764046
             if std.sys.Env.var("WAV_ORACLE") is .Some(oracle) {
                 let expected = std.sys.Fs.read("$oracle/midi01.wav")?
-                compare_wave_level(wave, expected)
+                compare_wave(wave, expected)
                 if std.sys.Fs.exists("$oracle/lyrics-15.wav")? {
                     let path = "$root/../../../../vtest/scores/lyrics-15.mscz"
                     let piano = ms_mscx.load(path, std.sys.Fs.read(path)?, false)?
-                    compare_wave_level(bank.export_wav(piano, AudioOptions {}, .Float32)?, std.sys.Fs.read("$oracle/lyrics-15.wav")?)
+                    compare_wave(bank.export_wav(piano, AudioOptions {}, .Float32)?, std.sys.Fs.read("$oracle/lyrics-15.wav")?)
                 }
                 let encoded = bank.export_flac(s, AudioOptions {}, .Int16)?
                 let expected_flac = std.sys.Fs.read("$oracle/midi01.flac")?
