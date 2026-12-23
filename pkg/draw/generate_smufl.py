@@ -117,13 +117,16 @@ for _, family, path in faces:
     big = QFont(f, dev)
     big.setPointSizeF(f.pointSizeF() * 4)
     entries = glyphs.copy()
-    anchor_data = data.get('glyphsWithAnchors', {}).copy()
+    # The anchors of an alternate go to its symbol, whether or not the font lists the alternate.
+    anchor_data = {}
+    for name, points in sorted(data.get('glyphsWithAnchors', {}).items()):
+        if name not in names:
+            name = next((symbol(target) for _, alt, target in alternates if alt == name), name)
+        anchor_data[name] = anchor_data.get(name, {}) | points
     for base, alt, target in alternates:
         for item in data.get('glyphsWithAlternates', {}).get(base, {}).get('alternates', []):
             if item['name'] == alt:
                 entries[symbol(target)] = item
-                if alt in anchor_data:
-                    anchor_data[symbol(target)] = anchor_data[alt]
     index, records, points = '', '', ''
     for name in names:
         code = next((c for c in codepoints(entries.get(name, {})) if c in cmap), 0)
