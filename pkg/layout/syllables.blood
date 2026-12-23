@@ -1,0 +1,455 @@
+namespace ms_layout
+
+// Lyrics on the page (`LyricsLayout`, `SystemLayout::layoutLyrics`): syllables take room with their bar, get their
+// height with the system, and are joined by dashes and melisma lines.
+
+/// Length of a melisma that covers no more than its own chord (`Lyrics::TEMP_MELISMA_TICKS`).
+const OWN_CHORD: ms_score.Fraction = ms_score.Fraction { num: 1, den: 1920 }
+
+/// What a syllable needs besides its element. Its words are at the same index in `Bar.texts`.
+@derive(Copy)
+pub struct Syllable {
+    pub el: u32
+    pub verse: u32
+    /// Of its verse to the next, and of its dashes from its baseline.
+    pub spacing: f64
+    pub dash_y: f64
+    /// The last chord of its melisma, if it has one.
+    pub melisma: ms_score.ItemId = ms_score.NO_ITEM
+    /// When that ends.
+    pub until: ms_score.Fraction = ms_score.FRACTION_ZERO
+}
+
+/// A row of dashes or a melisma line from one syllable on, over as many systems as it takes.
+@derive(Copy)
+pub struct LyricsSpan {
+    /// The syllable, as an index in the `syllables` of its bar in `Layout.bars`.
+    pub bar: u32
+    pub at: u32
+    pub melisma: bool
+    pub from: ms_score.Fraction
+    pub to: ms_score.Fraction
+    /// The chord or rest it leads to, or the last one of the melisma.
+    pub end: ms_score.ItemId = ms_score.NO_ITEM
+    /// The syllable it leads to. Without one, dashes lead to a jump.
+    pub next: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+// In a bar
+
+fn verse_of(s: ms_score.Score, lyrics: ms_score.ItemId) -> i32 { s.get_int(lyrics, .Verse) }
+
+/// The syllable of a verse at a chord or rest; `above` tells which side, if it matters.
+fn syllable_at(s: ms_score.Score, cr: ms_score.ItemId, verse: i32, above: Option<bool>) -> ms_score.ItemId {
+    let c = s.first_child(cr)
+    while c.ok() {
+        if s.kind(c) is .Lyrics && verse_of(s, c) == verse {
+            let .Some(side) = above else { return c }
+            if s.is_above(c) == side { return c }
+        }
+        c = s.next(c)
+    }
+    ms_score.NO_ITEM
+}
+
+/// Whether the word goes on, but not at the next note (`Lyrics::isMelisma` of a hyphenated syllable).
+fn sustained(s: ms_score.Score, lyrics: ms_score.ItemId) -> bool {
+    let cr = s.parent(lyrics)
+    let own = s.track(cr) % ms_score.VOICES
+    let row = s.track(cr) - own
+    let verse = verse_of(s, lyrics)
+    let above = s.is_above(lyrics)
+    let start = s.segment_of(cr)
+    let found: [bool; 4] = [false, false, false, false]
+    let seg = s.next_segment_across(start, ms_score.SEG_CHORD_REST)
+    let left = s.measure(s.segment(start).measure).tick
+    while seg.ok() {
+        for v in 0..ms_score.VOICES {
+            let c = s.el(seg, row + v)
+            if found[v] || !c.ok() { continue }
+            found[v] = true
+            if syllable_at(s, c, verse, .Some(above)).ok() { return false }
+        }
+        // The first voice never pauses: when it is a measure ahead, the syllable's own voice has ended.
+        if found[own] || found[0] && s.measure(s.segment(seg).measure).tick != left { return true }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    true
+}
+
+/// The last chord of a syllable's melisma, if that is valid (`createOrRemoveLyricsLine`).
+fn melisma_end(s: ms_score.Score, lyrics: ms_score.ItemId) -> ms_score.ItemId {
+    let .Fraction(ticks) = s.get(lyrics, .LyricTicks) else { return ms_score.NO_ITEM }
+    if ticks.num <= 0 { return ms_score.NO_ITEM }
+    let cr = s.parent(lyrics)
+    if ticks == OWN_CHORD { return cr }
+    let track = s.track(cr)
+    let start = s.segment_of(cr)
+    let left = ticks.add(s.segment(start).rtick)
+    let end = ms_score.NO_ITEM
+    let m = s.segment(start).measure
+    let seg = s.next_segment(start, ms_score.SEG_CHORD_REST)
+    loop {
+        while seg.ok() && s.segment(seg).rtick <= left {
+            let c = s.el(seg, track)
+            if c.ok() && s.kind(c) is .Chord { end = c }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        left = left.sub(s.measure(m).ticks)
+        if left.num < 0 { return end }
+        m = s.next_measure(m)
+        if !m.ok() { return end }
+        seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    }
+}
+
+/// Lays out the lyrics of the bar, before it gets its spacing.
+fn Engraver.add_lyrics(en: Engraver, s: ms_score.Score, mut bar: Bar) {
+    for i in 0..bar.crs.len() {
+        if bar.crs[i].grace { continue }
+        let c = s.first_child(bar.crs[i].item)
+        while c.ok() {
+            if s.kind(c) is .Lyrics { en.add_syllable(s, mut bar, i.to_u32(), c) }
+            c = s.next(c)
+        }
+    }
+}
+
+fn Engraver.add_syllable(en: Engraver, s: ms_score.Score, mut bar: Bar, cr: u32, id: ms_score.ItemId) {
+    let style = TextStyle.from_item(s, id)
+    let lines = ms_score.parse_rich_text(s.get_str(id, .Text), style.base)
+    let end = melisma_end(s, id)
+    let syllable = ms_score.LyricsSyllabic.from_int(s.get_int(id, .Syllabic)) ?? .Single
+    let dash = !end.ok() && syllable is .Begin | .Middle
+    let words = ""
+    let margins = SyllableMargins {}
+    if s.style.bool(.LyricsAlignVerseNumber) {
+        words = ms_score.plain_text(lines)
+        margins = SyllableMargins.from_text(words)
+    }
+    if !s.is_set(id, .Position) && (margins.numbered || end.ok() || dash && sustained(s, id)) {
+        style.position = if s.style.bool(.LyricsCenterDashedSyllables) && !end.ok() { .Hcenter } else { s.style.align(.LyricsMelismaAlign).h }
+    }
+    let text = TextBox.lay_out(style, lines)
+    let box = text.bbox()
+    let x = s.offset(id).x + if s.default(id, .Offset) is .Point(o) { o.x } else { 0.0 }
+    if !words.is_empty() { x += margins.shift(text, words, style.position) }
+    let flags = item_flags(s, id) | (if s.is_above(id) { EL_ABOVE } else { 0 }) | (if dash { EL_DASH } else { 0 }) | if end.ok() { EL_MELISMA } else { 0 }
+    if box.w == 0.0 { flags &= ~EL_SKYLINE }
+    let verse = std.num.max(verse_of(s, id), 0)
+    let metrics = style.font().metrics()
+    let k = bar.texts.len().to_u32()
+    bar.syllables.push(Syllable {
+        el: bar.els.len().to_u32(), verse: verse.to_u32()
+        , melisma: end, until: if end.ok() { s.tick(end).add(s.actual_ticks(end)) } else { ms_score.FRACTION_ZERO }
+        , spacing: metrics.line_spacing * s.style.real(.LyricsLineHeight), dash_y: -s.style.real(.LyricsDashYposRatio) * metrics.x_height
+    })
+    bar.els.push(El {
+        kind: .Lyrics, item: id, track: bar.crs[cr].track, staff: bar.crs[cr].staff, seg: bar.crs[cr].seg, cr, flags, sub: verse
+        , pos: .{ x, y: 0.0 }, bbox: ms_geom.Rect.new(box.x, 0.0, box.w, 0.0), ink: .Text(k)
+    })
+    bar.texts.push(text)
+}
+
+// Across bars
+
+/// Measures played one after the other, for lines that end or go on at repeats.
+struct PlayOrder { segments: Vec<ms_score.RepeatSegment> }
+
+/// Whether `b` can follow `a` when the score is played (`segmentsAreAdjacent`). Both are starts of measures.
+fn PlayOrder.adjacent(p: PlayOrder, a: i32, b: i32, a_end: i32) -> bool {
+    if a == b { return true }
+    let known = false
+    for i in 0..p.segments.len() {
+        let r = p.segments[i]
+        let first = a >= r.tick && a < r.end_tick
+        let second = b >= r.tick && b < r.end_tick
+        if first && second { return true }
+        known = known || first || second
+        if r.end_tick == a_end && i + 1 < p.segments.len() && p.segments[i + 1].tick == b { return true }
+    }
+    !known && a_end == b
+}
+
+/// Whether something else than the next measure may follow the one that ends here (`hasFollowingJumpItem`).
+fn PlayOrder.jumps(p: PlayOrder, end: i32) -> bool {
+    for i in 1..p.segments.len() { if p.segments[i - 1].end_tick == end { return true } }
+    false
+}
+
+/// Finds where every dash and melisma line leads, once all bars are composed.
+fn lyrics_spans(s: ms_score.Score, mut bars: Vec<Bar>) -> Vec<LyricsSpan> {
+    let out: Vec<LyricsSpan> = []
+    let order: Option<PlayOrder> = .None
+    for n in 0..bars.len() {
+        for at in 0..bars[n].syllables.len() {
+            let y = bars[n].syllables[at]
+            let e = bars[n].els[y.el]
+            let seg = bars[n].segs[e.seg]
+            let from = bars[n].tick.add(seg.rtick)
+            let span = LyricsSpan { bar: n.to_u32(), at: at.to_u32(), melisma: y.melisma.ok(), from, to: from, end: y.melisma }
+            if y.melisma.ok() {
+                let tick = s.tick(y.melisma)
+                span.to = y.until
+                let k = n
+                while k < bars.len() && bars[k].tick.add(bars[k].ticks) <= tick { k += 1 }
+                if k < bars.len() { for c in mut bars[k].crs { if c.item == y.melisma { c.melisma_end = true } } }
+                out.push(span)
+                continue
+            }
+            if !e.is(EL_DASH) { continue }
+            if order is .None { order = .Some(PlayOrder { segments: s.repeat_list(true).segments }) }
+            if order is .Some(p) && span.lead(s, p, bars[n], e, seg.item) { out.push(span) }
+        }
+    }
+    out
+}
+
+/// Finds the end of a row of dashes; false if there is none.
+fn LyricsSpan.lead(mut span: LyricsSpan, s: ms_score.Score, order: PlayOrder, bar: Bar, e: El, from: ms_score.ItemId) -> bool {
+    let row = e.track.to_u64() / ms_score.VOICES * ms_score.VOICES
+    let start = bar.tick.ticks()
+    let end = bar.tick.add(bar.ticks).ticks()
+    let seg = s.next_segment_across(from, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        let m = s.segment(seg).measure
+        if !order.adjacent(start, s.measure(m).tick.ticks(), end) { break }
+        for v in 0..ms_score.VOICES {
+            let c = s.el(seg, row + v)
+            if !c.ok() { continue }
+            let next = syllable_at(s, c, e.sub, .Some(e.is(EL_ABOVE)))
+            if !next.ok() { continue }
+            span.next = next
+            span.end = c
+            span.to = s.tick(c)
+            return true
+        }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    if !order.jumps(end) { return false }
+    let k = bar.crs.len()
+    let last = ms_score.FRACTION_ZERO
+    for c in bar.crs { if !c.grace && bar.segs[c.seg].rtick > last { last = bar.segs[c.seg].rtick } }
+    while k > 0 {
+        k -= 1
+        let c = bar.crs[k]
+        if c.grace || bar.segs[c.seg].rtick != last || c.track.to_u64() / ms_score.VOICES * ms_score.VOICES != row { continue }
+        span.end = c.item
+        if c.track == e.track { break }
+    }
+    span.to = bar.tick.add(last)
+    span.end.ok()
+}
+
+// In a system
+
+/// Right edge of the note at the foot of a chord or of a rest, from the left of the system.
+fn right_of(l: Layout, sys: System, id: ms_score.ItemId) -> Option<f64> {
+    for n in sys.first..sys.last {
+        let bar = l.bars[n]
+        for c in bar.crs {
+            if c.item != id { continue }
+            let e = bar.els[if c.up || c.rest { c.notes } else { c.notes + c.count - 1 }]
+            return .Some(bar.x + bar.segs[c.seg].x + e.pos.x + e.bbox.right())
+        }
+    }
+    .None
+}
+
+/// Left edge of a syllable's box, from the left of the system.
+fn left_of(l: Layout, sys: System, id: ms_score.ItemId) -> Option<f64> {
+    for n in sys.first..sys.last {
+        let bar = l.bars[n]
+        for y in bar.syllables {
+            let e = bar.els[y.el]
+            if e.item == id { return .Some(bar.x + bar.segs[e.seg].x + e.pos.x + e.bbox.x) }
+        }
+    }
+    .None
+}
+
+/// Where lines end that go on beyond a measure (`Measure::endingXForOpenEndedLines`).
+fn open_end_x(s: ms_score.Score, sys: System, bar: Bar) -> f64 {
+    let margin = s.style.mm(.LineEndToBarlineDistance)
+    let k = bar.order.len()
+    while k > 0 {
+        k -= 1
+        let g = bar.segs[bar.order[k]]
+        if g.enabled && g.is(BAR_LINE_SEGS) { return bar.x + g.x - margin }
+    }
+    sys.width - margin
+}
+
+/// Lays out the part of a line that is in this system, at its verse's baseline. None if it has no part in it.
+fn LyricsSpan.line_in(span: LyricsSpan, s: ms_score.Score, l: Layout, sys: System) -> Option<LyricsLine> {
+    let style = s.style
+    let first = sys.first
+    while l.bars[first].frame { first += 1 }
+    let last = sys.last - 1
+    while l.bars[last].frame { last -= 1 }
+    let left = l.bars[first].tick
+    let right = l.bars[last].tick.add(l.bars[last].ticks)
+    let shown = style.bool(.LyricsShowDashIfSyllableOnFirstNote) && !span.melisma
+    if span.from >= right || span.to < left || span.to == left && !shown { return .None }
+
+    let begins = span.from >= left
+    let open = open_end_x(s, sys, l.bars[last])
+    let start_at = ms_score.LyricsDashSystemStart.from_int(style.int(.LyricsDashPosAtStartOfSystem)) ?? .Standard
+    let bar = l.bars[span.bar]
+    let y = bar.syllables[span.at]
+    let e = bar.els[y.el]
+    let from = if begins {
+        bar.x + bar.segs[e.seg].x + e.pos.x + e.bbox.right() + style.mm(if span.melisma { .LyricsMelismaPad } else { .LyricsDashPad })
+    } else {
+        let n = first
+        if span.melisma || !(start_at is .UnderFirstNote) { first_note_x(s, l, sys, n) } else { l.bars[n].first_music_x() }
+    }
+    let to = open
+    if span.to <= right && !(span.to == right && !span.melisma) {
+        if span.melisma {
+            to = right_of(l, sys, span.end) ?? open
+        } else if span.next.ok() {
+            to = (left_of(l, sys, span.next) ?? open) - style.mm(.LyricsDashPad)
+        } else {
+            to = if span.end == s.parent(e.item) { open_end_x(s, sys, bar) } else { right_of(l, sys, span.end) ?? open }
+        }
+    }
+    if span.melisma {
+        let force = style.bool(.LyricsMelismaForce) || span.end == s.parent(e.item)
+        return .Some(LyricsLine.melisma(from, to, style.mm(.LyricsMelismaMinLength), s.spatium(e.item), force))
+    }
+    let on_first = span.to == left
+    let dashes = DashStyle {
+        min_length: style.mm(.LyricsDashMinLength), max_length: style.mm(.LyricsDashMaxLength), max_distance: style.mm(.LyricsDashMaxDistance)
+        , half_ends: style.bool(.LyricsDashFirstAndLastGapAreHalf), force: style.bool(.LyricsDashForce) || shown && on_first
+        , limit: if style.bool(.LyricsLimitDashCount) { .Some(style.int(.LyricsMaxDashCount).to_u32()) } else { .None }
+        , from_start: !(start_at is .Standard) && !begins
+    }
+    .Some(LyricsLine.dashes(dashes, DashSpan { from, to, at_system_start: on_first }))
+}
+
+/// Where the first note or rest is, from the left of the system.
+fn Bar.first_music_x(b: Bar) -> f64 {
+    for i in b.order { if b.segs[i].is_chord_rest() { return b.x + b.segs[i].x } }
+    b.x
+}
+
+/// A dash or melisma line of a verse, by its index in `Marks.list`.
+@derive(Copy)
+struct VerseLine {
+    mark: u64
+    verse: u32
+    spacing: f64
+}
+
+/// Places the lyrics of a system, with their lines.
+fn place_lyrics(s: ms_score.Score, mut l: Layout, mut sys: System) {
+    for n in sys.first..sys.last {
+        // The rest of a whole measure has moved to the middle since the bar was composed.
+        for y in l.bars[n].syllables {
+            let c = l.bars[n].crs[l.bars[n].els[y.el].cr]
+            if c.full_measure { l.bars[n].els[y.el].pos.x += l.bars[n].els[c.notes].pos.x - c.pos.x }
+        }
+    }
+    let lines: Vec<VerseLine> = []
+    for span in l.lyrics {
+        let e = l.bars[span.bar].els[l.bars[span.bar].syllables[span.at].el]
+        if !sys.staves[e.staff].show { continue }
+        let line = span.line_in(s, l, sys) ?? continue
+        if line.length == 0.0 { continue }
+        let y = l.bars[span.bar].syllables[span.at]
+        // Later parts of a line take after the next syllable.
+        let like = e.item
+        if span.from < l.bars[sys.first].tick && span.next.ok() { like = span.next }
+        let width = s.style.sp(if span.melisma { .LyricsLineThickness } else { .LyricsDashLineThickness }) * s.spatium(e.item)
+        sys.marks.list.push(Mark {
+            item: e.item, kind: .LyricslineSegment, track: e.track.to_u32(), staff: e.staff.to_u32(), bar: NONE, flags: e.flags
+            , origin: ms_geom.Point {}, pos: .{ x: line.x, y: s.offset(like).y + if span.melisma { -0.5 * width } else { y.dash_y } }, ink: .Line(sys.marks.lines.len().to_u32())
+        })
+        lines.push(VerseLine { mark: sys.marks.list.len() - 1, verse: y.verse, spacing: y.spacing })
+        sys.marks.lines.push(line)
+        sys.marks.widths.push(width)
+    }
+    for staff in 0..sys.staves.len() {
+        if !sys.staves[staff].show { continue }
+        place_verses(s, mut l, mut sys, staff, lines, true)
+        place_verses(s, mut l, mut sys, staff, lines, false)
+    }
+}
+
+/// Adds a verse in its place if it isn't there yet.
+fn note_verse(mut verses: Vec<Verse>, number: u32) {
+    for v in verses { if v.number == number { return } }
+    verses.push(Verse { number })
+    let i = verses.len() - 1
+    while i > 0 && verses[i - 1].number > number {
+        verses[i].number = verses[i - 1].number
+        i -= 1
+    }
+    verses[i].number = number
+}
+
+fn add_lyrics(mut to: ms_geom.Shape, from: ms_geom.Shape) {
+    for e in from.elements { to.add_element(ms_geom.ShapeElement { rect: e.rect, kind: ms_score.ElementType.Lyrics.to_int().to_u16() }) }
+}
+
+/// Gives the verses above or below a staff their heights (`computeVerticalPositions`).
+fn place_verses(s: ms_score.Score, mut l: Layout, mut sys: System, staff: u64, lines: [VerseLine], above: bool) {
+    let verses: Vec<Verse> = []
+    for n in sys.first..sys.last {
+        for y in l.bars[n].syllables {
+            let e = l.bars[n].els[y.el]
+            if e.staff.to_u64() == staff && e.is(EL_ABOVE) == above { note_verse(mut verses, y.verse) }
+        }
+    }
+    for v in lines {
+        let m = sys.marks.list[v.mark]
+        if m.staff.to_u64() == staff && m.is(EL_ABOVE) == above { note_verse(mut verses, v.verse) }
+    }
+    if verses.is_empty() { return }
+    let last = verses[verses.len() - 1].number
+    for n in sys.first..sys.last {
+        for k in 0..l.bars[n].syllables.len() {
+            let y = l.bars[n].syllables[k]
+            let e = l.bars[n].els[y.el]
+            if e.staff.to_u64() != staff || e.is(EL_ABOVE) != above { continue }
+            let f = l.bars[n].faces[staff]
+            let at = f.y_offset * f.spatium + verse_y(above, y.verse, last, y.spacing, f.height()) + s.offset(e.item).y
+            l.bars[n].els[y.el].pos.y = at
+            if !e.is(EL_SKYLINE) { continue }
+            let shape = l.bars[n].texts[k].char_shape()
+            shape.translate(.{ x: l.bars[n].x + l.bars[n].segs[e.seg].x + e.pos.x, y: at })
+            for v in mut verses { if v.number == y.verse { add_lyrics(mut v.shape, shape) } }
+        }
+    }
+    let height = staff_height(s, staff, l.flow[sys.first].tick)
+    for v in lines {
+        let m = sys.marks.list[v.mark]
+        if m.staff.to_u64() != staff || m.is(EL_ABOVE) != above { continue }
+        sys.marks.list[v.mark].pos.y += verse_y(above, v.verse, last, v.spacing, height)
+        if !m.is(EL_SKYLINE) { continue }
+        let shape = sys.marks.shape(v.mark)
+        shape.translate(sys.marks.list[v.mark].at())
+        for w in mut verses { if w.number == v.verse { add_lyrics(mut w.shape, shape) } }
+    }
+    let padding = s.style.mm(.LyricsMinBottomDistance) - s.style.mm(.MinVerticalDistance)
+    let gap = s.style.mm(.LyricsMinTopDistance)
+    if above {
+        settle_verses(mut verses, mut sys.staves[staff].skyline.north, true, gap, padding)
+    } else {
+        settle_verses(mut verses, mut sys.staves[staff].skyline.south, false, gap, padding)
+    }
+    for v in verses {
+        if v.shift == 0.0 { continue }
+        for n in sys.first..sys.last {
+            for y in l.bars[n].syllables {
+                let e = l.bars[n].els[y.el]
+                if y.verse == v.number && e.staff.to_u64() == staff && e.is(EL_ABOVE) == above { l.bars[n].els[y.el].pos.y += v.shift }
+            }
+        }
+        for w in lines {
+            let m = sys.marks.list[w.mark]
+            if m.staff.to_u64() == staff && m.is(EL_ABOVE) == above && w.verse == v.number { sys.marks.list[w.mark].pos.y += v.shift }
+        }
+    }
+}
