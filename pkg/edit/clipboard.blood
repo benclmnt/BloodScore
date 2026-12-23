@@ -1,0 +1,663 @@
+namespace ms_edit
+
+// Copying and pasting music (Selection::staffMimeData, Read460::pasteStaff, dom/paste.cpp). A clip holds
+// snapshots, not references: the score it came from may change or close.
+
+/// A chord, rest or thing at a segment in a clip.
+priv struct Event {
+    /// From the start of the clip, in score time.
+    at: ms_score.Fraction
+    /// From the first track of the clip.
+    track: u64
+    snap: Snap
+    /// The innermost tuplet around it, in `Clip.tuplets`.
+    tuplet: Option<u64> = .None
+}
+
+priv struct ClipTuplet {
+    at: ms_score.Fraction
+    /// Written length.
+    len: ms_score.Fraction
+    snap: Snap
+    outer: Option<u64> = .None
+}
+
+/// The end of a line in a clip: event `event`, or its grace chord `grace`, and there note `note`.
+@derive(Copy)
+priv struct Spot {
+    event: u64
+    grace: Option<u64> = .None
+    note: Option<u64> = .None
+}
+
+/// A tie, slur, hairpin or other line, or a two-chord tremolo, with both ends in the clip.
+priv struct Strand {
+    snap: Snap
+    from: Option<Spot>
+    to: Option<Spot>
+    at: ms_score.Fraction
+    ticks: ms_score.Fraction
+    track: u64
+    track2: u64
+}
+
+/// What was copied from a range: `len` of time on `staves` staves.
+pub struct Clip {
+    len: ms_score.Fraction
+    staves: u64
+    /// Of the staff's own time to score time, the same all over a clip.
+    stretch: ms_score.Fraction
+    /// Where each track starts; none for tracks with nothing in them.
+    starts: Vec<Option<ms_score.Fraction>> = []
+    events: Vec<Event> = []
+    tuplets: Vec<ClipTuplet> = []
+    strands: Vec<Strand> = []
+}
+
+/// What the clipboard holds.
+pub enum Clipboard {
+    Empty
+    Range(Clip)
+    /// A single note and its written length.
+    Note { val: NoteVal, len: ms_score.Fraction }
+}
+
+// ---------------------------------------------------------------- copying
+
+/// The time stretch all bars of a staff in `[from, to)` share, if they do.
+fn even_stretch(s: ms_score.Score, staff: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> Option<ms_score.Fraction> {
+    let m = s.measure_at(from)
+    let first = s.time_stretch(staff, s.measure(m).tick)
+    while m.ok() && s.measure(m).tick < to {
+        if s.time_stretch(staff, s.measure(m).tick) != first { return .None }
+        m = s.next_measure(m)
+    }
+    .Some(first)
+}
+
+/// Whether the range cuts neither a tuplet, a two-chord tremolo nor a group of repeated measures, and has one
+/// time stretch (Selection::canCopy).
+pub fn Editor.can_copy(e: Editor) -> bool {
+    let r = e.view.sel
+    if !r.is_range() { return e.view.sel.single().ok() }
+    let s = e.s()
+    let stretch = even_stretch(s, r.staff, r.from, r.to)
+    if stretch.is_none() { return false }
+    for i in r.staff..r.staff_end { if even_stretch(s, i, r.from, r.to) != stretch { return false } }
+    let seg = segment_at(s, r.from)
+    if !seg.ok() { return false }
+    while seg.ok() && s.tick(seg) < r.to {
+        for t in r.first_track()..r.end_track() {
+            let cr = s.el(seg, t)
+            if !cr.ok() || !e.filter.has_voice(t) { continue }
+            let tuplet = s.chord_rest(cr).tuplet
+            if tuplet.ok() {
+                let o = outermost(s, tuplet)
+                let first = s.tuplet(o).tick
+                if first < r.from || end_tick(s, last_in(s, o)) > r.to { return false }
+            }
+            if s.kind(cr) is .Chord {
+                let tremolo = tremolo_of(s, cr)
+                if tremolo.ok() {
+                    let other = s.spanner(tremolo).end
+                    if s.tick(s.parent(tremolo)) < r.from || (other.ok() && s.tick(other) >= r.to) { return false }
+                }
+            }
+            if s.kind(cr) is .MeasureRepeat {
+                let n = s.chord_rest(cr).measures.to_i32()
+                if n > 1 {
+                    let place = e.repeat_place(s.measure_of(cr), s.staff_of(cr)).to_i32()
+                    let first = s.measure_of(cr)
+                    for _ in 1..place { first = s.near_measure(s.measure(first).index.to_i64() - 1, -1) }
+                    let end = s.measure(first).tick.add(s.measure(first).ticks.mul_int(n))
+                    if s.measure(first).tick < r.from || end > r.to { return false }
+                }
+            }
+        }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    true
+}
+
+/// Finds the end of a line among the copied events, if it is there.
+fn spot_of(s: ms_score.Score, id: ms_score.ItemId, places: Map<ms_score.ItemId, u64>, f: Filter, chords: bool) -> Option<Spot> {
+    if !id.ok() { return .None }
+    let cr = if s.kind(id) is .Note { s.parent(id) } else { id }
+    let main = main_cr(s, cr)
+    let .Some(event) = places.lookup(main) else { return .None }
+    let spot = Spot { event }
+    if main != cr {
+        let n: u64 = 0
+        let c = s.first_child(main)
+        while c.ok() && c != cr {
+            if s.kind(c) is .Chord { n += 1 }
+            c = s.next(c)
+        }
+        spot.grace = .Some(n)
+    }
+    if cr != id {
+        let notes = taken_notes(s, cr, f, chords)
+        for i in 0..notes.len() { if notes[i] == id { spot.note = .Some(i) } }
+        if spot.note.is_none() { return .None }
+    }
+    .Some(spot)
+}
+
+/// What a range paste takes over from a segment besides chords and rests.
+fn pasteable(kind: ms_score.ElementType) -> bool {
+    kind is .Dynamic | .Expression | .Symbol | .FretDiagram | .Image | .StaffText | .PlaytechAnnotation | .Capo | .StringTunings
+        | .TempoText | .FiguredBass | .Sticking | .Fermata | .HarpDiagram | .Harmony
+}
+
+/// The selected range as a clip; none if there is no range or it can't be copied.
+pub fn Editor.copy_range(e: Editor) -> Option<Clip> {
+    if !e.view.sel.is_range() || !e.can_copy() { return .None }
+    let s = e.s()
+    let r = e.view.sel
+    let f = e.filter
+    let first = r.first_track()
+    let out = Clip { len: r.to.sub(r.from), staves: r.staff_end - r.staff, stretch: s.time_stretch(r.staff, r.from) }
+    let places: Map<ms_score.ItemId, u64> = Map.new()
+    let tuplets: Map<ms_score.ItemId, u64> = Map.new()
+    let hanging: Vec<ms_score.ItemId> = []
+    let start = s.measure_at(r.from)
+    for t in first..r.end_track() {
+        out.starts.push(.None)
+        if !f.has_voice(t) { continue }
+        let seg = s.first_segment(start, ms_score.SEGS_ALL)
+        while seg.ok() && s.tick(seg) <= r.to {
+            let here = seg
+            seg = s.next_segment_across(seg, ms_score.SEGS_ALL)
+            let at = s.tick(here).sub(r.from)
+            let ty = s.segment(here).ty
+            let timed = ty == ms_score.SEG_CHORD_REST || ty == ms_score.SEG_TIME_TICK
+            // Breaths and clef changes at the end belong to the range, those at its start don't.
+            let closes = ty == ms_score.SEG_BREATH || (ty == ms_score.SEG_CLEF && !s.segment(here).rtick.is_zero())
+            if if timed { at.num < 0 || at >= out.len } else { !closes || at.num <= 0 || at > out.len } { continue }
+            if timed {
+                let a = s.first_child(here)
+                while a.ok() {
+                    if s.track(a) == t && !s.is_generated(a) && pasteable(s.kind(a)) && f.takes(s, a) {
+                        out.events.push(Event { at, track: t - first, snap: lift(s, a, f, r.chords) })
+                    }
+                    a = s.next(a)
+                }
+            }
+            let x = s.el(here, t)
+            if !x.ok() || s.is_generated(x) || !f.takes(s, x) { continue }
+            if !s.kind(x).is_chord_rest() {
+                out.events.push(Event { at, track: t - first, snap: lift(s, x, f, r.chords) })
+                continue
+            }
+            if out.starts[t - first].is_none() { out.starts[t - first] = .Some(at) }
+            let snap = lift(s, x, f, r.chords)
+            // A chord none of whose notes are taken leaves a rest.
+            if s.kind(x) is .Chord && taken_notes(s, x, f, r.chords).is_empty() {
+                snap.kind = .Rest
+                snap.kids.clear()
+                snap.props.clear()
+            }
+            // Tuplets from the outermost in, each before what is in it.
+            let around: Vec<ms_score.ItemId> = []
+            let tup = s.chord_rest(x).tuplet
+            while tup.ok() {
+                around.push(tup)
+                tup = s.tuplet(tup).tuplet
+            }
+            let inner: Option<u64> = .None
+            for i in 0..around.len() {
+                let y = around[around.len() - 1 - i]
+                if tuplets.lookup(y) is .Some(k) { inner = .Some(k) } else {
+                    out.tuplets.push(ClipTuplet { at: s.tuplet(y).tick.sub(r.from), len: s.tuplet(y).ticks, snap: lift(s, y, f, r.chords), outer: inner })
+                    tuplets.insert(y, out.tuplets.len() - 1)
+                    inner = .Some(out.tuplets.len() - 1)
+                }
+            }
+            places.insert(x, out.events.len())
+            out.events.push(Event { at, track: t - first, snap: move snap, tuplet: inner })
+            hang(s, x, mut hanging)
+        }
+    }
+    for i in 0..s.spanners.len() {
+        let id = s.spanners[i]
+        let x = s.spanner(id)
+        let t = s.track(id)
+        if x.tick >= r.to { break }
+        if x.tick < r.from || t < first || t >= r.end_track() || !f.has_voice(t) || s.kind(id) is .Volta { continue }
+        if x.track2.to_u64() >= first && x.track2.to_u64() < r.end_track() { hanging.push(id) }
+    }
+    for id in hanging {
+        let x = s.spanner(id)
+        if s.is_generated(id) && !(s.kind(id) is .Tie) || !f.takes(s, id) { continue }
+        let on_notes = x.anchor is .Note | .Chord || s.kind(id) is .TremoloTwochord
+        let start = if s.kind(id) is .TremoloTwochord { s.parent(id) } else { x.start }
+        let from = spot_of(s, start, places, f, r.chords)
+        let to = spot_of(s, x.end, places, f, r.chords)
+        if if on_notes { from.is_none() || to.is_none() } else { x.tick2() > r.to } { continue }
+        out.strands.push(Strand { snap: lift(s, id, f, r.chords), from, to, at: x.tick.sub(r.from), ticks: x.ticks,
+            track: s.track(id) - first, track2: x.track2.to_u64() - std.num.min(first, x.track2.to_u64()) })
+    }
+    .Some(move out)
+}
+
+/// Collects the ties, note lines and tremolos that start on a chord, its notes and its grace notes.
+fn hang(s: ms_score.Score, id: ms_score.ItemId, mut out: Vec<ms_score.ItemId>) {
+    let c = s.first_child(id)
+    while c.ok() {
+        let kind = s.kind(c)
+        if kind is .Note | .Chord { hang(s, c, mut out) }
+        else if kind is .TremoloTwochord || (kind.is_spanner() && s.kind(id) is .Note) { out.push(c) }
+        c = s.next(c)
+    }
+}
+
+/// Copies what is selected: a range, or a single note.
+pub fn Editor.copy_selection(e: Editor) -> Clipboard {
+    if e.view.sel.is_range() {
+        let clip = e.copy_range()
+        return if move clip is .Some(c) { .Range(move c) } else { .Empty }
+    }
+    let id = e.view.sel.single()
+    if !id.ok() || !(e.s().kind(id) is .Note) { return .Empty }
+    let n = e.s().note(id)
+    .Note { val: NoteVal { pitch: n.pitch, tpc1: n.tpc1, tpc2: n.tpc2, fret: n.fret, string: n.string, head: n.head },
+        len: e.s().chord_rest(e.s().parent(id)).ticks }
+}
+
+// ---------------------------------------------------------------- pasting
+
+/// The chords and rests an event became; several where bar lines cut it.
+@derive(Copy)
+priv struct Pasted {
+    first: ms_score.ItemId = ms_score.NO_ITEM
+    last: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+/// Frees `len` of score time from `tick` on in a track (Score::makeGapVoice), adding measures at the end if
+/// the score is too short.
+fn Editor.make_room(mut e: Editor, tick: ms_score.Fraction, track: u64, len: ms_score.Fraction) {
+    let end = tick.add(len)
+    let _ = e.open_at(tick, track)
+    let at = tick
+    while at < end {
+        let m = e.s().measure_at(at)
+        let stop = end.min(e.s().measure(m).tick.add(e.s().measure(m).ticks))
+        let seg = e.get_segment(m, ms_score.SEG_CHORD_REST, at.sub(e.s().measure(m).tick))
+        // What the gap leaves of a further measure is rests, in an empty voice too.
+        if at > tick && !e.s().el(seg, track).ok() {
+            let _ = e.add_rest(at, track, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM)
+        }
+        let _ = e.make_gap(seg, track, stop.sub(at).mul(e.stretch(track, at)), ms_score.NO_ITEM, false)
+        at = stop
+    }
+}
+
+/// Spells the notes of a chord and its grace notes for the staff they are on now (Transpose::transposeChord).
+fn Editor.respell(mut e: Editor, chord: ms_score.ItemId, tick: ms_score.Fraction) {
+    let staff = e.s().staff_of(chord).to_i64() + e.s().chord_rest(chord).staff_move.to_i64()
+    if staff < 0 || staff >= e.s().staves.len().to_i64() { e.edit_cr(chord) { mut c => c.staff_move = 0 } }
+    let v = e.s().instrument(e.s().staff_of(chord), tick).transpose.flipped()
+    let c = e.s().first_child(chord)
+    while c.ok() {
+        let next = e.s().next(c)
+        if e.s().kind(c) is .Chord { e.respell(c, tick) }
+        if e.s().kind(c) is .Note {
+            let tpc = e.s().note(c).tpc1
+            let written = if v.is_zero() { tpc } else { ms_score.transpose_tpc(tpc, v, true) }
+            if written != e.s().note(c).tpc2 { e.edit_note(c) { mut n => n.tpc2 = written } }
+        }
+        c = next
+    }
+}
+
+/// Puts a new chord or rest at `tick`, cut where a bar line or its written value ends, and at `end`
+/// (Score::pasteChordRest).
+fn Editor.paste_cr(mut e: Editor, cr: ms_score.ItemId, tick: ms_score.Fraction, tuplet: ms_score.ItemId, end: ms_score.Fraction, paired: bool) -> Pasted {
+    let track = e.s().track(cr)
+    let staff = track / ms_score.VOICES
+    let kind = e.s().kind(cr)
+    if kind is .Chord { e.respell(cr, tick) }
+    let one = Pasted { first: cr, last: cr }
+    if tuplet.ok() {
+        e.place(cr, tick, tuplet)
+        return one
+    }
+    let old = e.s().chord_rest(cr).to_owned()
+    let stretch = e.stretch(track, tick)
+    let left = old.ticks.min(end.sub(tick).mul(stretch))
+    let bar = e.s().measure(e.s().measure_at(tick)).to_owned()
+    let whole = tick == bar.tick && left == bar.ticks.mul(stretch)
+    if kind is .MeasureRepeat {
+        if whole {
+            e.place(cr, tick, tuplet)
+            let n = old.measures.to_i64()
+            let m = e.s().near_measure(bar.index.to_i64() - (n - 1) / 2, -1)
+            for i in 0..n {
+                e.set_repeat_place(m, staff, (i + 1).to_u8())
+                m = e.s().next_measure(m)
+            }
+            return one
+        }
+        let rests = e.set_rests(tick, track, left, true, ms_score.NO_ITEM, false)
+        return if rests.is_empty() { Pasted {} } else { Pasted { first: rests[0], last: rests[rests.len() - 1] } }
+    }
+    let exact = if old.ty is .VMeasure { whole } else {
+        let d = ms_score.Duration.new(old.ty, old.dots.to_i32()).fraction()
+        d == left || (paired && d == left.mul_int(2))
+    }
+    if exact && tick.add(left.div(stretch)) <= bar.tick.add(bar.ticks) {
+        e.place(cr, tick, tuplet)
+        return one
+    }
+    let at = tick
+    let last = ms_score.NO_ITEM
+    while left.num > 0 {
+        let m = e.s().measure_at(at)
+        let b = e.s().measure(m).to_owned()
+        let l = left.min(b.tick.add(b.ticks).sub(at).mul(stretch))
+        let rtick = at.sub(b.tick).mul(stretch)
+        let list = e.s().rhythmic_durations(m, l, kind is .Rest, rtick, b.timesig, ms_score.MAX_DOTS, stretch)
+        if list.is_empty() || l.num <= 0 { break }
+        let d = list[0]
+        if last.ok() {
+            last = if kind is .Chord { e.repeat_chord(last, at, d, true, tuplet) } else { e.add_rest(at, track, d, tuplet) }
+        } else {
+            let len = if d.ty is .VMeasure { stretched_len(e.s(), m, staff) } else { d.fraction() }
+            e.edit_cr(cr) { mut c =>
+                c.ty = d.ty
+                c.dots = d.dots.to_u8()
+                c.ticks = len
+            }
+            e.place(cr, at, tuplet)
+            last = cr
+        }
+        left = left.sub(e.s().chord_rest(last).ticks)
+        at = end_tick(e.s(), last)
+    }
+    Pasted { first: cr, last }
+}
+
+/// Fills the holes of a measure's voices with hidden rests (Measure::checkMeasure).
+fn Editor.fill_gaps(mut e: Editor, m: ms_score.ItemId, staff: u64) {
+    let from = e.s().measure(m).tick
+    let end = from.add(e.s().measure(m).ticks)
+    for t in staff * ms_score.VOICES..(staff + 1) * ms_score.VOICES {
+        if !has_voice(e.s(), m, t) { continue }
+        let holes: Vec<(ms_score.Fraction, ms_score.Fraction)> = []
+        let at = from
+        let seg = e.s().first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let cr = e.s().el(seg, t)
+            if cr.ok() {
+                if e.s().tick(cr) > at { holes.push((at, e.s().tick(cr))) }
+                at = end_tick(e.s(), cr)
+            }
+            seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        if at < end { holes.push((at, end)) }
+        for h in holes {
+            let tick = h.0
+            for d in ms_score.split_duration(h.1.sub(h.0).mul(e.stretch(t, h.0)), 0) {
+                let r = e.add_rest(tick, t, d, ms_score.NO_ITEM)
+                e.set(r, .Gap, .Bool(true))
+                tick = end_tick(e.s(), r)
+            }
+        }
+    }
+}
+
+/// The item a line ends at, now that its event is in the score.
+fn landed(s: ms_score.Score, spot: Option<Spot>, pasted: [Pasted], end: bool) -> ms_score.ItemId {
+    let .Some(p) = spot else { return ms_score.NO_ITEM }
+    let id = if end { pasted[p.event].first } else { pasted[p.event].last }
+    if !id.ok() { return id }
+    if p.grace is .Some(n) {
+        let k: u64 = 0
+        let c = s.first_child(pasted[p.event].first)
+        id = ms_score.NO_ITEM
+        while c.ok() {
+            if s.kind(c) is .Chord {
+                if k == n { id = c }
+                k += 1
+            }
+            c = s.next(c)
+        }
+    }
+    if p.note is .Some(i) {
+        let notes = notes_of(s, id)
+        return if i < notes.len() { notes[i] } else { ms_score.NO_ITEM }
+    }
+    id
+}
+
+/// Pastes a clip at `dst` with its top staff on `staff`, replacing what is there, and selects it. False, with
+/// nothing changed, if it doesn't fit: a tuplet would cross a bar line, or the time stretches differ.
+pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staff: u64) -> bool {
+    let end = dst.add(clip.len)
+    let staves = std.num.min(clip.staves, e.s().staves.len() - std.num.min(staff, e.s().staves.len()))
+    if staves == 0 || !e.s().measure_at(dst).ok() { return false }
+    for i in staff..staff + staves {
+        if even_stretch(e.s(), i, dst, end) != Option.Some(clip.stretch) { return false }
+        // Not into the middle of a tuplet.
+        for v in 0..ms_score.VOICES {
+            let cr = e.sounding(dst, i * ms_score.VOICES + v)
+            if !cr.ok() || !e.s().chord_rest(cr).tuplet.ok() { continue }
+            if e.s().tuplet(outermost(e.s(), e.s().chord_rest(cr).tuplet)).tick != dst { return false }
+        }
+    }
+    while e.s().end_tick() < end {
+        e.append_measures(1)
+        e.settle()
+    }
+    for i in 0..clip.tuplets.len() {
+        let at = dst.add(clip.tuplets[i].at)
+        let m = e.s().measure(e.s().measure_at(at))
+        if clip.tuplets[i].outer.is_none() && at.add(clip.tuplets[i].len.div(clip.stretch)) > m.tick.add(m.ticks) { return false }
+    }
+    let base = staff * ms_score.VOICES
+    // Chord symbols can stand alone, so they stay.
+    let gone = EVERYTHING.with(.ChordSymbol, false)
+    for t in 0..staves * ms_score.VOICES {
+        let .Some(from) = clip.starts[t] else { continue }
+        let tick = dst.add(from)
+        e.clear_measure_repeat(tick, staff + t / ms_score.VOICES)
+        if t % ms_score.VOICES != 0 && !e.has_more_voices(tick, staff + t / ms_score.VOICES) { continue }
+        e.delete_annotations(tick, end, base + t, base + t + 1, gone)
+        e.delete_spanners(tick, end, base + t, base + t + 1, gone)
+        e.make_room(tick, base + t, end.sub(tick))
+    }
+    let tuplets: Vec<ms_score.ItemId> = []
+    for i in 0..clip.tuplets.len() { tuplets.push(ms_score.NO_ITEM) }
+    let paired: Set<u64> = Set.new()
+    for i in 0..clip.strands.len() {
+        if !(clip.strands[i].snap.kind is .TremoloTwochord) { continue }
+        if clip.strands[i].from is .Some(p) { let _ = paired.insert(p.event) }
+        if clip.strands[i].to is .Some(p) { let _ = paired.insert(p.event) }
+    }
+    let pasted: Vec<Pasted> = []
+    let harmonies: Vec<ms_score.ItemId> = []
+    for i in 0..clip.events.len() {
+        pasted.push(Pasted {})
+        let track = base + clip.events[i].track
+        if track >= (staff + staves) * ms_score.VOICES { continue }
+        let at = clip.events[i].at
+        let tick = dst.add(at)
+        let id = e.put_down(clip.events[i].snap, track)
+        let kind = clip.events[i].snap.kind
+        if kind.is_chord_rest() {
+            let tuplet = if clip.events[i].tuplet is .Some(k) { e.paste_tuplet(clip, k, dst, track, mut tuplets) } else { ms_score.NO_ITEM }
+            pasted[i] = e.paste_cr(id, tick, tuplet, end, paired.contains(i))
+        } else if kind is .Clef | .Breath {
+            e.replace_at(if kind is .Clef { ms_score.SEG_CLEF } else { ms_score.SEG_BREATH }, tick, id)
+        } else {
+            let m = e.s().measure_at(tick)
+            let rtick = tick.sub(e.s().measure(m).tick)
+            let seg = e.s().find_segment(m, ms_score.SEG_CHORD_REST, rtick)
+            if !seg.ok() { seg = e.get_segment(m, if kind is .Harmony | .FretDiagram { ms_score.SEG_CHORD_REST } else { ms_score.SEG_TIME_TICK }, rtick) }
+            e.add(seg, id)
+            if !(kind is .Harmony) { continue }
+            harmonies.push(id)
+            let a = e.s().first_child(seg)
+            while a.ok() {
+                let next = e.s().next(a)
+                if e.s().kind(a) is .Harmony && e.s().track(a) == track && !harmonies.contains(a) { e.remove(a) }
+                a = next
+            }
+        }
+    }
+    for i in 0..clip.strands.len() {
+        let track = base + clip.strands[i].track
+        if track >= (staff + staves) * ms_score.VOICES { continue }
+        let from = landed(e.s(), clip.strands[i].from, pasted, false)
+        let to = landed(e.s(), clip.strands[i].to, pasted, true)
+        if (clip.strands[i].from.is_some() && !from.ok()) || (clip.strands[i].to.is_some() && !to.ok()) { continue }
+        e.paste_strand(clip.strands[i], from, to, dst, base)
+    }
+    for i in staff..staff + staves {
+        let m = e.s().measure_at(dst)
+        while m.ok() && e.s().measure(m).tick < end {
+            e.fill_gaps(m, i)
+            m = e.s().next_measure(m)
+        }
+    }
+    e.select_range(dst, end, staff, staff + staves)
+    true
+}
+
+/// The chord or rest of a track that starts at `tick` or sounds there.
+fn Editor.sounding(e: Editor, tick: ms_score.Fraction, track: u64) -> ms_score.ItemId {
+    let found = ms_score.NO_ITEM
+    let seg = e.s().first_segment(e.s().measure_at(tick), ms_score.SEG_CHORD_REST)
+    while seg.ok() && e.s().tick(seg) <= tick {
+        if e.s().el(seg, track).ok() { found = e.s().el(seg, track) }
+        seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    if found.ok() && end_tick(e.s(), found) > tick { found } else { ms_score.NO_ITEM }
+}
+
+/// Whether a staff uses voices other than the first in the measure over `tick`.
+fn Editor.has_more_voices(e: Editor, tick: ms_score.Fraction, staff: u64) -> bool {
+    let m = e.s().measure_at(tick)
+    for v in 1..ms_score.VOICES { if has_voice(e.s(), m, staff * ms_score.VOICES + v) { return true } }
+    false
+}
+
+/// Tuplet `k` of the clip in the score, made with those around it when first asked for.
+fn Editor.paste_tuplet(mut e: Editor, clip: Clip, k: u64, dst: ms_score.Fraction, track: u64, mut made: Vec<ms_score.ItemId>) -> ms_score.ItemId {
+    if made[k].ok() { return made[k] }
+    let outer = if clip.tuplets[k].outer is .Some(o) { e.paste_tuplet(clip, o, dst, track, mut made) } else { ms_score.NO_ITEM }
+    let id = e.put_down(clip.tuplets[k].snap, track)
+    let tick = dst.add(clip.tuplets[k].at)
+    e.edit_tuplet(id) { mut t =>
+        t.tick = tick
+        t.tuplet = outer
+    }
+    made[k] = id
+    id
+}
+
+/// Puts a clef or breath at `tick`, before the bar line if that is where a measure ends, in place of the one there.
+fn Editor.replace_at(mut e: Editor, ty: ms_score.SegType, tick: ms_score.Fraction, id: ms_score.ItemId) {
+    let m = e.s().measure_at(tick)
+    if tick == e.s().measure(m).tick {
+        let prev = e.s().near_measure(e.s().measure(m).index.to_i64() - 1, -1)
+        if prev.ok() { m = prev }
+    }
+    let seg = e.get_segment(m, ty, tick.sub(e.s().measure(m).tick))
+    let old = e.s().el(seg, e.s().track(id))
+    if old.ok() { e.take_out(old) }
+    e.add(seg, id)
+}
+
+/// Adds a tie, line or tremolo between the pasted items it had its ends on.
+fn Editor.paste_strand(mut e: Editor, x: Strand, from: ms_score.ItemId, to: ms_score.ItemId, dst: ms_score.Fraction, base: u64) {
+    let id = e.put_down(x.snap, base + x.track)
+    let tick = if from.ok() { e.s().tick(from) } else { dst.add(x.at) }
+    let ticks = if to.ok() { e.s().tick(to).sub(tick) } else { x.ticks }
+    let track2 = (base + x.track2).to_u16()
+    let paired = x.snap.kind is .TremoloTwochord
+    e.edit_span(id) { mut y =>
+        y.tick = tick
+        y.ticks = ticks
+        y.track2 = track2
+        y.start = from
+        y.end = to
+    }
+    if paired { return e.add(from, id) }
+    if !from.ok() || !(e.s().kind(from) is .Note) { return e.list_new(id) }
+    e.add(from, id)
+    if x.snap.kind is .Tie { return e.edit_note(to) { mut n => n.tie_back = id } }
+    let head = e.s().note(to).spanners_back
+    e.edit_span(id) { mut y => y.next_back = head }
+    e.edit_note(to) { mut n => n.spanners_back = id }
+}
+
+fn Editor.list_new(mut e: Editor, id: ms_score.ItemId) {
+    e.edit_item(id) { mut i => i.flags &= ~ms_score.REMOVED }
+    e.list_spanner(id)
+}
+
+/// Puts a copied note on a note, chord or rest: over it if their lengths agree, or else as a new note of the
+/// copied length (Score::cmdPasteSymbol).
+fn Editor.paste_note(mut e: Editor, target: ms_score.ItemId, val: NoteVal, len: ms_score.Fraction) -> bool {
+    let cr = cr_of(e.s(), target)
+    if !cr.ok() || is_grace(e.s(), cr) { return false }
+    let track = e.s().track(cr)
+    let tick = e.s().tick(cr)
+    let v = val
+    let shift = e.s().instrument(e.s().staff_of(cr), tick).transpose.flipped()
+    v.tpc2 = if shift.is_zero() { v.tpc1 } else { ms_score.transpose_tpc(v.tpc1, shift, true) }
+    if e.s().kind(target) is .Note && e.s().chord_rest(cr).ticks == len {
+        // Notes are in order of pitch, so the new one may go elsewhere in the chord.
+        let tie = e.s().note(target).tie_back
+        if tie.ok() { e.edit_note(target) { mut n => n.tie_back = ms_score.NO_ITEM } }
+        e.cut_note(target)
+        e.take_out(target)
+        let n = e.new_note(cr, v)
+        if tie.ok() {
+            e.edit_span(tie) { mut x => x.end = n }
+            e.edit_note(n) { mut x => x.tie_back = tie }
+        }
+        e.select(n)
+        return true
+    }
+    if e.s().kind(cr) is .Chord && e.s().chord_rest(cr).ticks > len { cr = e.silence(cr) }
+    let seg = e.s().parent(cr)
+    if !e.set_note(seg, track, v, len).ok() { return false }
+    let first = cr_at(e.s(), tick, track)
+    if first.ok() { e.select(face_of(e.s(), first)) }
+    true
+}
+
+/// Pastes onto the selection, lengths multiplied by `scale`. False if there is nowhere to paste to, or no way
+/// (Score::cmdPaste). Undo what it did by then with `rollback`.
+pub fn Editor.paste(mut e: Editor, c: Clipboard, scale: ms_score.Fraction) -> bool {
+    let r = e.view.sel.is_range()
+    let target = if r { ms_score.NO_ITEM } else { e.view.sel.single() }
+    match c {
+        .Empty => false
+        .Note { val, len } => {
+            if r {
+                target = ms_score.NO_ITEM
+                for t in e.view.sel.first_track()..e.view.sel.end_track() {
+                    if !target.ok() { target = cr_at(e.s(), e.view.sel.from, t) }
+                }
+            }
+            let l = len.mul(scale)
+            if !target.ok() || ms_score.Duration.exact(l).is_none() { return false }
+            e.paste_note(target, val, l)
+        }
+        .Range(clip) => {
+            // Scaled range pastes aren't there yet.
+            if scale != ONE { return false }
+            if r {
+                let (from, staff) = (e.view.sel.from, e.view.sel.staff)
+                return e.paste_clip(clip, from, staff)
+            }
+            let cr = main_cr(e.s(), cr_of(e.s(), target))
+            if !cr.ok() { return false }
+            let (tick, staff) = (e.s().tick(cr), e.s().staff_of(cr))
+            e.paste_clip(clip, tick, staff)
+        }
+    }
+}
