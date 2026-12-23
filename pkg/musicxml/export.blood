@@ -57,7 +57,7 @@ priv fn at_start(s: ms_score.Score, m: ms_score.ItemId, ty: ms_score.SegType, tr
 priv fn write_attributes(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_score.Part, first: bool, div: i32) {
     let track = p.staff * ms_score.VOICES
     let key = at_start(s, m, ms_score.SEG_KEY_SIG, track)
-    let time = at_start(s, m, ms_score.SEG_TIME_SIG, track)
+    let time = s.find_segment(m, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
     let header = s.find_segment(m, ms_score.SEG_HEADER_CLEF, ms_score.FRACTION_ZERO)
     let clefs = if header.ok() { header } else { s.find_segment(m, ms_score.SEG_CLEF, ms_score.FRACTION_ZERO) }
     if !first && !key.ok() && !time.ok() && !clefs.ok() { return }
@@ -65,7 +65,21 @@ priv fn write_attributes(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p
     if first { integer(mut w, "divisions", div.to_i64()) }
     if key.ok() { write_key(mut w, s.key_sigs[s.at(key)]) }
     else if first { write_key(mut w, ms_score.KeySig { key: 0, concert: 0 }) }
-    if time.ok() { write_time(mut w, s.time_sigs[s.at(time)]) }
+    if time.ok() {
+        let top = s.el(time, track)
+        let shared = top.ok()
+        for i in 1..p.staves {
+            let id = s.el(time, track + i * ms_score.VOICES)
+            if !id.ok() || !top.ok() || !s.time_sigs[s.at(id)].sig.identical(s.time_sigs[s.at(top)].sig) { shared = false }
+        }
+        for i in 0..p.staves {
+            let id = s.el(time, track + i * ms_score.VOICES)
+            if !id.ok() { continue }
+            write_time(mut w, s.time_sigs[s.at(id)], if shared { 0 } else { i + 1 },
+                s.get_str(id, .NumeratorString), s.get_str(id, .DenominatorString))
+            if shared { break }
+        }
+    }
     if first && p.staves > 1 { integer(mut w, "staves", p.staves.to_i64()) }
     for i in 0..p.staves {
         let id = if clefs.ok() { s.el(clefs, track + i * ms_score.VOICES) } else { ms_score.NO_ITEM }
@@ -82,10 +96,46 @@ priv fn write_attributes(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p
     end(mut w, "attributes")
 }
 
+// ChordLayout::computeUp for ungrouped notes, before layout is available.
+// Compare outer notes in pairs and move inward on symmetric chords.
+priv fn auto_stem(s: ms_score.Score, id: ms_score.ItemId, trans: ms_score.Interval) -> ms_score.DirectionV {
+    let staff = s.staff_of(id)
+    let tick = s.tick(id)
+    let ty = s.staff_type(staff, tick)
+    if s.has_voices(s.measure_of(id), staff, tick, s.actual_ticks(id)) { return if s.voice(id) % 2 == 0 { .Up } else { .Down } }
+    if ty.is_tab() && !ty.stems_through { return if ty.stems_down { .Down } else { .Up } }
+    if !(s.chord_rest(id).grace is .Normal) { return .Up }
+    let offset = s.chord_rest(id).staff_move
+    if offset != 0 { return if offset > 0 { .Up } else { .Down } }
+    let clef = s.clef(staff, tick).transposing
+    let count = s.chord_rest(id).notes.to_u64()
+    let low = s.first_child(id)
+    for i in 0..(count + 1) / 2 {
+        let high = low
+        for _ in 1..count - i * 2 { high = s.next(high) }
+        let sum = written_line(s.note(low), trans, clef) + written_line(s.note(high), trans, clef) - 2 * (ty.lines - 1)
+        if sum != 0 { return if sum > 0 { .Up } else { .Down } }
+        low = s.next(low)
+    }
+    .Down
+}
+
+priv fn written_line(n: ms_score.Note, trans: ms_score.Interval, clef: ms_score.ClefType) -> i32 {
+    let tpc = if ms_score.tpc_valid(n.tpc2) { n.tpc2 } else { ms_score.pitch_to_tpc(n.pitch - trans.chromatic, 0, ms_score.SPELL_NEAREST) }
+    clef.line_of(n.pitch - trans.chromatic, tpc)
+}
+
 priv fn write_chord(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, ctx: NoteContext) {
     let n = s.first_child(id)
+    let context = ctx
+    let stem = s.child(id, .Stem)
+    context.stemless = s.get_bool(id, .NoStem) || (stem.ok() && !s.is_visible(stem))
+    if !context.stemless && s.chord_rest(id).ty.has_stem() && s.chord_rest(id).stem_dir is .Auto {
+        context.direction = auto_stem(s, id, ctx.transpose)
+    }
     for i in 0..s.chord_rest(id).notes.to_u64() {
-        write_note(mut w, s.chord_rest(id), s.note(n), ctx, i > 0)
+        context.hidden_head = !s.is_visible(n) && !s.staff_type(s.staff_of(n), s.tick(id)).is_tab()
+        write_note(mut w, s.chord_rest(id), s.note(n), context, i > 0)
         n = s.next(n)
     }
 }
@@ -154,8 +204,16 @@ priv fn write_measures(mut w: Writer, s: ms_score.Score, p: ms_score.Part, divis
         if bar.repeat_start { write_barline(mut w, ms_score.BarLine { ty: .StartRepeat }, "left", true, 2) }
         write_attributes(mut w, s, m, p, first, divisions)
         let cursor = ms_score.FRACTION_ZERO
-        for local in 0..p.staves * ms_score.VOICES {
-            write_track(mut w, s, m, p, local, divisions, mut cursor)?
+        for staff in 0..p.staves {
+            for voice in 0..ms_score.VOICES {
+                write_track(mut w, s, m, p, staff * ms_score.VOICES + voice, divisions, mut cursor)?
+            }
+            // Rewind in the previous staff's local time, not the next one's.
+            if staff + 1 < p.staves {
+                let stretch = s.time_stretch(p.staff + staff, bar.tick)
+                write_move(mut w, cursor.mul(stretch), ms_score.FRACTION_ZERO, divisions)
+                cursor = ms_score.FRACTION_ZERO
+            }
         }
         let stretch = s.time_stretch(p.staff + p.staves - 1, bar.tick)
         write_move(mut w, cursor.mul(stretch), bar.ticks.mul(stretch), divisions)
