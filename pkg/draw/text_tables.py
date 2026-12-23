@@ -527,6 +527,7 @@ def generate(module, fonts, pack, signed):
     conics = []
     postscript = []
     slanted = []
+    size_decorations = {}
     # QRawFont supplies a few aliases even without a cmap entry. Infer
     # their ASCII equivalents, checking consistency across all faces.
     aliases = defaultdict(list)
@@ -705,6 +706,15 @@ def generate(module, fonts, pack, signed):
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
         decoration = f'({raw.underlinePosition()}, {raw.lineThickness()})'
+        # With no post underline metrics CoreText synthesizes them from a
+        # pixel-rounded height. Scaling a single design measurement misses
+        # steps in both the underline and QPdfEngine's bold overprint.
+        if not font['post'].underlineThickness:
+            sizes = []
+            for pixels in range(1, 4097):
+                raw.setPixelSize(pixels)
+                sizes.append(signed(raw.underlinePosition(), 3, 64) + pack(round(raw.lineThickness() * 64), 3))
+            size_decorations[ident] = ''.join(sizes)
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     lines += [f'priv const BUNDLED_FACES: u8 = {bundled}',
@@ -778,6 +788,13 @@ def generate(module, fonts, pack, signed):
     for column, style in [(1, 'bold'), (2, 'italic')]:
         test = ' || '.join(f'index == {i}' for i, face in enumerate(paths) if face[column] == 'true')
         lines += [f'priv fn {style}_face(index: u8) -> bool {{ {test} }}', '']
+    lines += ['priv fn decoration(fm: FontMetrics) -> (f64, f64) {']
+    for i, data in size_decorations.items():
+        lines += [f'    if fm.index == {i} && fm.pixels >= 1.0 && fm.pixels <= {len(data) // 6}.0 {{',
+                  f'        let data = r"{data}"', '        let at = (fm.pixels.to_u64() - 1) * 6',
+                  '        return ((unpack(data, at, 3).to_f64() - 131072.0) / 64.0, unpack(data, at + 3, 3).to_f64() / 64.0)', '    }']
+    lines += ['    let (pos, width) = decoration_units(fm.index)',
+              '    (fixed(pos * fm.scale), fixed(width * fm.scale))', '}', '']
     for decl, switch, fmt in [
         ('priv fn face_file(index: u8) -> str', 'index', '"{path}"'),
         ('priv fn postscript_name(index: u8) -> str', 'index', '"{ps_name}"'),
