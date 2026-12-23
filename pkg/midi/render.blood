@@ -110,7 +110,34 @@ priv fn affected(s: ms_score.Score, id: ms_score.ItemId) -> (u64,u64) {
     }
 }
 
-priv fn velocities(s: ms_score.Score) -> Vec<VelocityMap> {
+// Score.spanners is sorted by start tick. For first-overlap lookup a
+// contained span can never win, so keep the ends strictly increasing too.
+@derive(Copy)
+priv struct Line { id: ms_score.ItemId, start: i64, end: i64 }
+
+priv fn add_line(mut lines: Vec<Line>, line: Line) {
+    if line.end <= line.start { return }
+    if lines.is_empty() || lines[lines.len() - 1].end < line.end { lines.push(line) }
+}
+
+priv fn overlapping(lines: [Line], start: i64, end: i64) -> ms_score.ItemId {
+    let lo: u64 = 0
+    let hi = lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if lines[mid].end <= start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < lines.len() && lines[lo].start < end { lines[lo].id } else { ms_score.NO_ITEM }
+}
+
+priv struct TrackPlayback {
+    velocity: VelocityMap = VelocityMap {}
+    slurs: Vec<Line> = []
+    trills: Vec<Line> = []
+}
+
+priv fn playback_maps(s: ms_score.Score) -> Vec<TrackPlayback> {
+    let maps = Vec.filled(s.ntracks(), TrackPlayback {})
     let x = Vec.filled(s.ntracks(), Expression.new())
     for m in s.measures {
         if !(s.kind(m) is .Measure) { continue }
@@ -136,19 +163,31 @@ priv fn velocities(s: ms_score.Score) -> Vec<VelocityMap> {
         }
     }
     for id in s.spanners {
-        if !(s.kind(id) is .Hairpin) || !enabled(s, id) { continue }
+        let kind = s.kind(id)
+        if !(kind is .Hairpin | .Slur | .Trill) || s.track(id) >= maps.len() { continue }
         let span = s.spanner(id)
+        let line = Line { id, start: span.tick.ticks().to_i64(), end: span.tick2().ticks().to_i64() }
+        if kind is .Slur {
+            // createPlayEvents applies the slur to every voice on this staff.
+            let first = s.staff_of(id) * ms_score.VOICES
+            for tr in first..(first + ms_score.VOICES) { add_line(mut maps[tr].slurs, line) }
+            continue
+        }
+        if !enabled(s, id) { continue }
+        if kind is .Trill {
+            add_line(mut maps[s.track(id)].trills, line)
+            continue
+        }
         let ty = ms_score.HairpinType.from_int(s.get_int(id, .HairpinType)) ?? .CrescHairpin
         let rising = ty is .CrescHairpin | .CrescLine
         let change = s.get_int(id, .VeloChange).to_i64()
         let curve = ms_score.ChangeMethod.from_int(s.get_int(id, .VeloChangeMethod)) ?? .Normal
         let range = affected(s, id)
         for tr in range.0..range.1 {
-            x[tr].hairpin(span.tick.ticks().to_i64(), span.tick2().ticks().to_i64(), rising, change, curve)
+            x[tr].hairpin(line.start, line.end, rising, change, curve)
         }
     }
-    let maps = Vec.with_capacity<VelocityMap>(x.len())
-    for v in mut x { maps.push(v.resolve()) }
+    for tr in 0..x.len() { maps[tr].velocity = x[tr].resolve() }
     maps
 }
 
@@ -184,7 +223,8 @@ priv fn note_gesture(s: ms_score.Score, note: ms_score.ItemId, g: Gesture) -> Ge
 }
 
 // Return the second chord if its notes were already rendered by a tremolo.
-priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, map: VelocityMap, mut lane: Lane, options: Options, default_swing: ms_score.Swing) -> ms_score.ItemId {
+priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing) -> ms_score.ItemId {
+    let map = track.velocity
     let staff = s.staff_of(id)
     let cr = s.chord_rest(id)
     let ticks = s.actual_ticks(id).ticks().to_i64()
@@ -192,8 +232,10 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
     let written = cr.ticks.ticks().to_i64()
     let g = Gesture { staff, tick: tick.ticks().to_i64(), ticks, offset, control_ticks: written }
     if inst.single_note_dynamics { g.snd = options.snd_controller }
-    for a in inst.articulations {
-        if a.name.is_empty() { g.gate = std.num.min(g.gate, a.gate_time.to_i64()); break }
+    if !overlapping(track.slurs, g.tick, g.tick + 1).ok() {
+        for a in inst.articulations {
+            if a.name.is_empty() { g.gate = std.num.min(g.gate, a.gate_time.to_i64()); break }
+        }
     }
     let stroke = Stroke {}
     let next = s.next_chord_rest(id)
@@ -203,7 +245,17 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         let pos = s.segment(s.segment_of(id)).rtick.add(s.anacrusis_offset(m)).ticks().to_i64()
         stroke = g.swing(pos, swing.unit.to_i64(), swing.ratio.to_i64(), neighbor_ticks(s, s.prev_chord_rest(id)), neighbor_ticks(s, next))
     }
+    let trill = overlapping(track.trills, g.tick, g.tick + ticks)
     let ornament = Excursion {}
+    if trill.ok() && !inst.use_drumset && !tab_staff(s.staves[staff]) {
+        let ty = ms_score.TrillType.from_int(s.get_int(trill, .TrillType)) ?? .TrillLine
+        let sym: ms_score.SymId = match ty {
+            .UpprallLine => .OrnamentUpPrall
+            .DownprallLine => .OrnamentPrecompMordentUpperPrefix
+            .PrallprallLine | .TrillLine => .OrnamentTrill
+        }
+        ornament = excursion(sym, s.get_int(trill, .OrnamentStyle) == ms_score.OrnamentStyle.Baroque.to_int())
+    }
     let grace_count: u64 = 0
     let arp = ms_score.NO_ITEM
     let interval: i64 = 0
@@ -216,7 +268,12 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
             let sym = s.sym(child)
             let baroque = s.get_int(child, .OrnamentStyle) == ms_score.OrnamentStyle.Baroque.to_int()
             let pattern = excursion(sym, baroque)
-            if pattern.body > 0 && !inst.use_drumset && !tab_staff(s.staves[staff]) { ornament = pattern }
+            if trill.ok() && ornament.body > 0 {
+                // A trill line overrides the gate but not the velocity accent.
+                let gate = g.gate
+                articulate(mut g, inst, sym)
+                g.gate = gate
+            } else if pattern.body > 0 && !inst.use_drumset && !tab_staff(s.staves[staff]) { ornament = pattern }
             else { articulate(mut g, inst, sym) }
         }
         if s.kind(child) is .Arpeggio && enabled(s, child) { arp = child }
@@ -332,7 +389,7 @@ priv fn repeated_bar(s: ms_score.Score, m: ms_score.ItemId, staff: u64, last: ms
     target
 }
 
-priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, map: VelocityMap, mut r: Routing, options: Options, default_swing: ms_score.Swing) {
+priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, map: TrackPlayback, mut r: Routing, options: Options, default_swing: ms_score.Swing) {
     let staff = tr / ms_score.VOICES
     // NPlayEvent::isMuted returns false for SMF export in Studio 4.7.8.
     // playbackVoice and mixer mute flags must not remove a unison restrike.
@@ -393,7 +450,7 @@ pub fn render(s: ms_score.Score, options: Options) -> File fails { Error } {
     }
     let pauses = header(s, timeline, mut file)?
     let r = mapping(s)
-    let maps = velocities(s)
+    let maps = playback_maps(s)
     // Staff::swing uses the score style before the first explicit change.
     let default_swing = ms_score.Swing {}
     let ty = ms_score.DurationType.from_name(s.style.str(.SwingUnit)) ?? .VInvalid
