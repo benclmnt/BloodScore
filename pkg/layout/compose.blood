@@ -1,0 +1,556 @@
+namespace ms_layout
+
+// Putting a bar together (`measurelayout.cpp`). What doesn't depend on the system a bar is in is made once
+// (`compose_bar`); its header, bar lines and courtesies are made anew whenever its place changes (`dress`).
+
+/// A measure or frame in reading order, with what decides where lines break.
+pub struct Flow {
+    pub item: ms_score.ItemId
+    /// Measures a multimeasure rest stands for, 0 for an ordinary measure.
+    pub mmrest: i32 = 0
+    pub frame: bool = false
+    /// A frame across the page, which is a system of its own.
+    pub vertical: bool = false
+    pub tick: ms_score.Fraction
+    pub ticks: ms_score.Fraction = ms_score.FRACTION_ZERO
+    /// Break after it.
+    pub line: bool = false
+    pub page: bool = false
+    pub section: ms_score.ItemId = ms_score.NO_ITEM
+    pub no_break: bool = false
+    /// Starts or ends a stretch the user keeps on one system.
+    pub lock_start: bool = false
+    pub lock_end: bool = false
+}
+
+/// All measures and frames of the score, with their breaks.
+pub fn flow_of(s: ms_score.Score) -> Vec<Flow> {
+    let out: Vec<Flow> = Vec.with_capacity(s.measures.len())
+    for id in s.measures {
+        let m = s.measure(id)
+        let kind = s.kind(id)
+        let f = Flow { item: id, frame: kind.is_box(), vertical: kind is .Vbox | .Tbox | .Fbox, tick: m.tick, ticks: m.ticks }
+        let c = s.first_child(id)
+        while c.ok() {
+            if s.kind(c) is .LayoutBreak {
+                match ms_score.LayoutBreakType.from_int(s.get_int(c, .LayoutBreak)) ?? .Line {
+                    .Page => f.page = true
+                    .Line => f.line = true
+                    .Section => f.section = c
+                    .Nobreak => f.no_break = true
+                }
+            }
+            c = s.next(c)
+        }
+        for l in s.locks {
+            if l.first == id { f.lock_start = true }
+            if l.last == id { f.lock_end = true }
+        }
+        out.push(f)
+    }
+    out
+}
+
+/// How a bar stands in its system.
+@derive(Copy)
+pub struct Dress {
+    /// Starts with clefs and keys.
+    pub header: bool = false
+    /// The first system of the score or a section shows them whatever the style says.
+    pub first_system: bool = false
+    /// Last of its system.
+    pub last: bool = false
+    /// Announces what the next system changes.
+    pub trailer: bool = false
+    /// Starts with a line across the staves.
+    pub begin_line: bool = false
+    /// The bar before announced the key of this one.
+    pub key_announced: bool = false
+}
+
+pub struct Composer {
+    pub en: Engraver
+    stems: StemStyle
+}
+
+pub fn Composer.new(style: ms_score.Style) -> Composer {
+    Composer { en: Engraver.new(style), stems: StemStyle.new(style) }
+}
+
+fn plain_seg(ty: ms_score.SegType, rtick: ms_score.Fraction, item: ms_score.ItemId) -> Seg {
+    Seg { item, ty, rtick, right_aligned: ty.within(CLEF_SEGS) || ty.within(ms_score.SEG_BREATH) }
+}
+
+const CLEF_SEGS: ms_score.SegType = ms_score.SegType { bits: 0x4482 }
+
+/// Whether a clef, key or meter change between two measures stands before the bar line.
+/// `own` says that the file has it in the earlier measure.
+fn before_bar_line(s: ms_score.Score, m: ms_score.ItemId, seg: ms_score.ItemId, own: bool) -> bool {
+    let measure = s.measure(m)
+    let sigs = measure.repeat_end && s.style.bool(.ChangesBeforeBarlineRepeats)
+        || measure.repeat_jump && s.style.bool(.ChangesBeforeBarlineOtherJumps)
+    if s.segment(seg).ty != ms_score.SEG_CLEF { return sigs && applies_to_repeat(s, m, seg) }
+    for staff in 0..s.staves.len() {
+        let e = s.el(seg, staff * ms_score.VOICES)
+        if !e.ok() || s.item(e).props == 0 { continue }
+        match ms_score.ClefToBarlinePosition.from_int(s.get_int(e, .ClefToBarlinePos)) ?? .Auto {
+            .Before => return true
+            .After => return false
+            .Auto => {}
+        }
+    }
+    if !measure.repeat_end { return true }
+    let place = s.style.bool(.PlaceClefsBeforeRepeats)
+    let both = applies_to_repeat(s, m, seg)
+    if own { (sigs || both) && place } else { sigs && both || place }
+}
+
+/// Whether the change at the end of `m` leads to what was in effect where the repeat starts, too.
+fn applies_to_repeat(s: ms_score.Score, m: ms_score.ItemId, seg: ms_score.ItemId) -> bool {
+    let start = repeat_start(s, m)
+    if !start.ok() { return false }
+    let from = s.measure(start).tick
+    let at = s.measure(m).tick.add(s.measure(m).ticks)
+    let before = at.sub(ms_score.FRACTION_EPS)
+    let ty = s.segment(seg).ty
+    for staff in 0..s.staves.len() {
+        if ty == ms_score.SEG_KEY_SIG {
+            return s.key(staff, before) != s.key(staff, at) && s.key(staff, at) == s.key(staff, from)
+        } else if ty == ms_score.SEG_TIME_SIG {
+            let old = s.time_sig(staff, before)
+            let new = s.time_sig(staff, at)
+            let then = s.time_sig(staff, from)
+            if !old.ok() || !new.ok() || !then.ok() { return false }
+            let sig = s.time_sigs[s.at(new)].sig
+            return s.time_sigs[s.at(old)].sig != sig && s.time_sigs[s.at(then)].sig == sig
+        } else if s.clef(staff, before) != s.clef(staff, at) && s.clef(staff, at) == s.clef(staff, from) {
+            return true
+        }
+    }
+    false
+}
+
+/// The measure a repeat ending with `m` goes back to.
+fn repeat_start(s: ms_score.Score, m: ms_score.ItemId) -> ms_score.ItemId {
+    if !s.measure(m).repeat_end { return ms_score.NO_ITEM }
+    let at = m
+    while !s.measure(at).repeat_start {
+        let prev = s.prev_measure(at)
+        if !prev.ok() || s.measure(prev).repeat_end { break }
+        at = prev
+    }
+    at
+}
+
+/// The segments of clefs, keys and meters that change between `m` and the measure right after it, on the
+/// wanted side of the bar line.
+fn changes_between(
+    s: ms_score.Score, m: ms_score.ItemId, next: ms_score.ItemId, before: bool
+) -> Vec<ms_score.ItemId> {
+    let types = ms_score.SegType { bits: ms_score.SEG_CLEF.bits | ms_score.SEG_KEY_SIG.bits | ms_score.SEG_TIME_SIG.bits }
+    let out: Vec<ms_score.ItemId> = []
+    let seen: u32 = 0
+    if m.ok() {
+        let end = s.measure(m).ticks
+        let g = s.first_segment(m, types)
+        while g.ok() {
+            if s.segment(g).rtick == end && (!next.ok() || before_bar_line(s, m, g, true)) == before {
+                out.push(g)
+                seen = seen | s.segment(g).ty.bits
+            }
+            g = s.next_segment(g, types)
+        }
+    }
+    if next.ok() {
+        let g = s.first_segment(next, types)
+        while g.ok() {
+            let ty = s.segment(g).ty
+            let here = !m.ok() || before_bar_line(s, m, g, false) == false
+            if s.segment(g).rtick.is_zero() && here != before && seen & ty.bits == 0 { out.push(g) }
+            g = s.next_segment(g, types)
+        }
+    }
+    out
+}
+
+/// Everything in the bar but its header, bar lines and courtesies. `prev` and `next` are the measures right
+/// beside it, without a frame between.
+pub fn Composer.compose_bar(
+    co: Composer, s: ms_score.Score, flow: Flow, prev: ms_score.ItemId, next: ms_score.ItemId
+) -> Bar {
+    let m = s.measure(flow.item)
+    let staves = s.staves.len()
+    let user_stretch = if s.item(flow.item).props == 0 { 1.0 } else { s.get_real(flow.item, .UserStretch) }
+    let bar = Bar {
+        item: flow.item, mmrest: flow.mmrest, tick: m.tick, ticks: flow.ticks, timesig: m.timesig, staves, prev, next
+        , user_stretch, faces: [Face.new(s, i, m.tick) for i in 0..staves]
+    }
+    let inner = ms_score.SEG_CLEF.bits | ms_score.SEG_KEY_SIG.bits | ms_score.SEG_TIME_SIG.bits
+    let kept = ms_score.SEG_CHORD_REST.bits | ms_score.SEG_BREATH.bits | ms_score.SEG_AMBITUS.bits | ms_score.SEG_BAR_LINE.bits
+    let g = s.first_segment(flow.item, ms_score.SEGS_ALL)
+    while g.ok() {
+        let q = s.segment(g)
+        let mid = !q.rtick.is_zero() && q.rtick != bar.ticks
+        if q.ty.bits & kept != 0 || q.ty.bits & inner != 0 && mid {
+            let leading = if s.item(g).props == 0 { 0.0 } else { s.get_real(g, .LeadingSpace) * co.en.space.spatium }
+            bar.add_seg(Seg { leading, ..plain_seg(q.ty, q.rtick, g) })
+        }
+        g = s.next_segment(g, ms_score.SEGS_ALL)
+    }
+    for i in bar.order.clone() {
+        if bar.segs[i].ty.bits & inner != 0 { co.add_change(s, mut bar, i, false) }
+    }
+    for g in changes_between(s, prev, flow.item, false) {
+        if s.segment(g).ty == ms_score.SEG_KEY_SIG { continue }
+        let i = bar.add_seg(plain_seg(s.segment(g).ty, ms_score.FRACTION_ZERO, g))
+        co.add_change(s, mut bar, i, false)
+    }
+    co.add_music(s, mut bar)
+    if m.repeat_start {
+        let i = bar.add_seg(plain_seg(ms_score.SEG_START_REPEAT_BAR_LINE, ms_score.FRACTION_ZERO, ms_score.NO_ITEM))
+        co.add_bar_lines(s, mut bar, i, .StartRepeat, true)
+    }
+    bar.keep_core()
+    bar
+}
+
+/// The signs of a change of clef, key or meter.
+fn Composer.add_change(co: Composer, s: ms_score.Score, mut bar: Bar, i: u32, trailer: bool) {
+    let g = bar.segs[i].item
+    let tick = bar.tick.add(bar.segs[i].rtick)
+    let ty = bar.segs[i].ty
+    for staff in 0..bar.staves {
+        let e = s.el(g, staff * ms_score.VOICES)
+        if !e.ok() || !bar.faces[staff].shown && ty != ms_score.SEG_TIME_SIG { continue }
+        match s.kind(e) {
+            .Clef => {
+                let c = s.clefs[s.at(e)]
+                let small = trailer || s.item(e).props != 0 && s.get_bool(e, .Small)
+                let spec = ClefSpec { ty: if s.concert_pitch { c.concert } else { c.transposing }, item: e, small, trailer }
+                co.en.add_clef(s, mut bar, i, staff, spec)
+            }
+            .Timesig => co.en.add_time_sig(s, mut bar, i, staff, .{ item: e, of: e })
+            .Keysig => co.add_key(s, mut bar, i, staff, e, tick, true)
+            _ => {}
+        }
+    }
+}
+
+/// The key signature of a staff at `tick`, as item `e` or a made one.
+fn Composer.add_key(
+    co: Composer, s: ms_score.Score, mut bar: Bar, seg: u32, staff: u64, e: ms_score.ItemId, tick: ms_score.Fraction, naturals: bool
+) {
+    let before = tick.sub(ms_score.FRACTION_EPS)
+    // A clef at the same place counts.
+    let clef = s.clef(staff, before)
+    let clef_ty = if s.concert_pitch { clef.concert } else { clef.transposing }
+    for k in bar.els {
+        if k.kind is .Clef && k.staff.to_u64() == staff && k.seg != seg && bar.segs[k.seg].rtick == bar.segs[seg].rtick {
+            clef_ty = ms_score.ClefType.from_int(k.sub) ?? clef_ty
+        }
+    }
+    let sig = ms_score.KeySig { key: 0, concert: 0 }
+    if ms_score.at_index(s.staves[staff].keys, tick) is .Some(k) { sig = s.key_sigs[s.at(s.staves[staff].keys[k].value)].clone() }
+    co.en.add_key_sig(s, mut bar, seg, staff, .{
+        item: e, key: s.key(staff, tick), sig, before: s.key(staff, before), naturals, clef: clef_ty
+    })
+}
+
+/// Chords, rests and all that goes with their notes.
+fn Composer.add_music(co: Composer, s: ms_score.Score, mut bar: Bar) {
+    let en = co.en
+    let accs: Vec<ms_score.AccidentalType> = [.None for i in 0..bar.els.len()]
+    en.gather_chords(s, mut bar, mut accs)
+    for i in 0..bar.crs.len() {
+        if bar.crs[i].rest { en.place_rest(s, mut bar, i.to_u32()) } else { en.size_stem(s, mut bar, i.to_u32(), co.stems) }
+    }
+    for i in bar.order.clone() {
+        if !bar.segs[i].is_chord_rest() { continue }
+        for staff in 0..bar.staves {
+            en.place_chords(s, mut bar, i, staff, accs)
+            en.separate_rests(s, mut bar, i, staff)
+        }
+    }
+    bar.move_by_user(s)
+    bar.time_lengths(s)
+}
+
+/// Applies the offsets users gave to chords, notes and what hangs on them.
+fn Bar.move_by_user(mut b: Bar, s: ms_score.Score) {
+    for i in 0..b.crs.len() {
+        let by = user_offset(s, b.crs[i].item)
+        if by.x != 0.0 || by.y != 0.0 { b.move_cr(i.to_u32(), by) }
+    }
+    for i in 0..b.els.len() {
+        let e = b.els[i]
+        if !e.item.ok() || e.cr == NONE || e.kind is .Rest { continue }
+        let by = user_offset(s, e.item)
+        if by.x == 0.0 && by.y == 0.0 { continue }
+        b.els[i].pos = e.pos.add(by)
+        if !(e.kind is .Note) { continue }
+        for k in 0..b.els.len() {
+            if b.els[k].of == i.to_u32() { b.els[k].pos = b.els[k].pos.add(by) }
+        }
+    }
+}
+
+/// The shortest chord or rest at each segment, for spacing by duration.
+fn Bar.time_lengths(mut b: Bar, s: ms_score.Score) {
+    for i in 0..b.segs.len() {
+        b.segs[i].shortest = b.ticks
+        b.segs[i].cue = b.segs[i].is_chord_rest()
+    }
+    for c in b.crs {
+        if c.grace || c.gap { continue }
+        let hidden = !c.visible && s.has_voices(b.item, c.track.to_u64() / ms_score.VOICES, b.tick, b.ticks)
+        if !hidden && c.ticks < b.segs[c.seg].shortest { b.segs[c.seg].shortest = c.ticks }
+        if !c.small { b.segs[c.seg].cue = false }
+    }
+}
+
+/// Time from each segment to the next that shows something.
+pub fn Bar.time_segs(mut b: Bar) {
+    let end = b.ticks
+    let k = b.order.len()
+    while k > 0 {
+        k -= 1
+        let i = b.order[k]
+        if b.segs[i].ignored() { continue }
+        b.segs[i].ticks = end.sub(b.segs[i].rtick)
+        end = b.segs[i].rtick
+    }
+}
+
+/// Marks everything so far as independent of the system.
+fn Bar.keep_core(mut b: Bar) {
+    b.core = Core {
+        segs: b.segs.len(), els: b.els.len(), syms: b.syms.len(), rects: b.rects.len(), order: b.order.clone()
+    }
+}
+
+fn cut<T>(mut v: Vec<T>, len: u64) { while v.len() > len { v.pop() catch { std.NotFound { .. } => return } } }
+
+/// Takes off what `dress` put on.
+fn Bar.undress(mut b: Bar) {
+    cut(mut b.segs, b.core.segs)
+    cut(mut b.els, b.core.els)
+    cut(mut b.syms, b.core.syms)
+    cut(mut b.rects, b.core.rects)
+    b.order = b.core.order.clone()
+    b.key_announced = false
+}
+
+/// Gives the bar its header, bar lines and courtesies. `staff_shown` says which staves its system shows.
+pub fn Composer.dress(co: Composer, s: ms_score.Score, mut bar: Bar, d: Dress, flow: [Flow], at: u64, staff_shown: Vec<bool>) {
+    bar.undress()
+    bar.header = d.header
+    co.add_header(s, mut bar, d)
+    co.add_end(s, mut bar, d, flow, at)
+    bar.create_shapes(staff_shown)
+    bar.time_segs()
+}
+
+fn Composer.add_header(co: Composer, s: ms_score.Score, mut bar: Bar, d: Dress) {
+    let zero = ms_score.FRACTION_ZERO
+    let start = s.measure(bar.item)
+    if d.begin_line {
+        let i = bar.add_seg(Seg { header: true, ..plain_seg(ms_score.SEG_BEGIN_BAR_LINE, zero, ms_score.NO_ITEM) })
+        for staff in 0..bar.staves {
+            if bar.faces[staff].shown { co.en.add_bar_line(s, mut bar, i, staff, .{ ty: .Normal, span: true }) }
+        }
+    }
+    if d.header {
+        let seg = NONE
+        let own = s.find_segment(bar.item, ms_score.SEG_HEADER_CLEF, zero)
+        let changed = if bar.prev.ok() { changes_between(s, bar.prev, bar.item, true) } else { [] }
+        for staff in 0..bar.staves {
+            let st = s.staff_type(staff, bar.tick)
+            let hide = if st.is_tab() { s.style.bool(.HideTabClefAfterFirst) } else { !s.style.bool(.GenClef) }
+            if !bar.faces[staff].shown || !st.gen_clef || hide && !d.first_system { continue }
+            if seg == NONE { seg = bar.add_seg(Seg { header: true, ..plain_seg(ms_score.SEG_HEADER_CLEF, zero, own) }) }
+            let clef = s.clef(staff, bar.tick.sub(ms_score.FRACTION_EPS))
+            for g in changed {
+                let e = s.el(g, staff * ms_score.VOICES)
+                if e.ok() && s.kind(e) is .Clef { clef = .{ concert: s.clefs[s.at(e)].concert, transposing: s.clefs[s.at(e)].transposing } }
+            }
+            let item = if own.ok() { s.el(own, staff * ms_score.VOICES) } else { ms_score.NO_ITEM }
+            if item.ok() { clef = .{ concert: s.clefs[s.at(item)].concert, transposing: s.clefs[s.at(item)].transposing } }
+            co.en.add_clef(s, mut bar, seg, staff, .{ ty: if s.concert_pitch { clef.concert } else { clef.transposing }, item, header: true })
+        }
+    }
+
+    let own = ms_score.NO_ITEM
+    for g in changes_between(s, bar.prev, bar.item, false) {
+        if s.segment(g).ty == ms_score.SEG_KEY_SIG { own = g }
+    }
+    if !own.ok() && !d.header { return }
+    let seg = NONE
+    for staff in 0..bar.staves {
+        if !bar.faces[staff].shown { continue }
+        let item = if own.ok() { s.el(own, staff * ms_score.VOICES) } else { ms_score.NO_ITEM }
+        let pitched = !s.staff_type(staff, start.tick).is_tab() && !s.instrument(staff, start.tick).use_drumset
+        let wanted = d.header && pitched && (d.first_system || s.style.bool(.GenKeysig))
+        if !item.ok() && !wanted { continue }
+        if seg == NONE { seg = bar.add_seg(Seg { header: d.header, ..plain_seg(ms_score.SEG_KEY_SIG, zero, own) }) }
+        co.add_key(s, mut bar, seg, staff, item, bar.tick, bar.prev.ok() && !d.key_announced)
+    }
+}
+
+/// Bar lines of all staves in one segment. `forced` lines have this type whatever the score says.
+fn Composer.add_bar_lines(co: Composer, s: ms_score.Score, mut bar: Bar, seg: u32, ty: ms_score.BarLineType, forced: bool) {
+    let types = bar.segs[seg].ty
+    let own = s.find_segment(bar.item, types, bar.segs[seg].rtick)
+    let first = bar.els.len()
+    let widest: f64 = 0.0
+    for staff in 0..bar.staves {
+        if !bar.faces[staff].shown { continue }
+        let e = if own.ok() { s.el(own, staff * ms_score.VOICES) } else { ms_score.NO_ITEM }
+        let of = s.staves[staff]
+        let spec = BarLineSpec { ty, item: e, span: of.bar_line_span, from: of.bar_line_from, to: of.bar_line_to }
+        if e.ok() {
+            let b = s.bar_lines[s.at(e)]
+            if !forced || b.ty == ty { spec = BarLineSpec { ty: b.ty, item: e, span: b.span, from: b.span_from, to: b.span_to } }
+        }
+        let id = co.en.add_bar_line(s, mut bar, seg, staff, spec)
+        if id != NONE { widest = widest.max(bar.els[id].bbox.w) }
+    }
+    if !types.within(ms_score.SEG_END_BAR_LINE) { return }
+    for i in first..bar.els.len() { bar.els[i].pos.x += widest - bar.els[i].bbox.w }
+}
+
+/// The item of the key in effect on a staff.
+fn key_item(s: ms_score.Score, staff: u64, tick: ms_score.Fraction) -> ms_score.ItemId {
+    if ms_score.at_index(s.staves[staff].keys, tick) is .Some(i) { s.staves[staff].keys[i].value } else { ms_score.NO_ITEM }
+}
+
+/// Whether two keys look the same (`KeySigEvent::operator==`).
+fn same_key(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> bool {
+    if a == b { return true }
+    let none = ms_score.KeySig { key: 0, concert: 0 }
+    let x = if a.ok() { s.key_sigs[s.at(a)].clone() } else { none.clone() }
+    let y = if b.ok() { s.key_sigs[s.at(b)].clone() } else { none }
+    if x.custom != y.custom || x.mode != y.mode && (x.mode is .None || y.mode is .None) { return false }
+    if x.custom { return x.key == y.key && x.syms.len() == y.syms.len() && x == y }
+    if s.concert_pitch { x.concert == y.concert } else { x.key == y.key }
+}
+
+@inline
+fn shows_courtesy(s: ms_score.Score, id: ms_score.ItemId) -> bool { s.item(id).props == 0 || s.get_bool(id, .ShowCourtesy) }
+
+/// The end bar line with the clefs before it and the courtesies after.
+fn Composer.add_end(co: Composer, s: ms_score.Score, mut bar: Bar, d: Dress, flow: [Flow], at: u64) {
+    let m = s.measure(bar.item)
+    let end = bar.end_tick()
+    let after = at + 1
+    while after < flow.len() && flow[after].frame { after += 1 }
+    let next = if after < flow.len() { flow[after].item } else { ms_score.NO_ITEM }
+    let beside = after == at + 1
+    let hush = flow[at].section.ok() && !s.get_bool(flow[at].section, .ShowCourtesy)
+    let jump = m.repeat_jump && s.style.bool(.ShowCourtesiesOtherJumps)
+
+    let key_change = false
+    let time_change = false
+    let key_courtesy = false
+    let time_courtesy = false
+    let sigs: Vec<ms_score.ItemId> = if next.ok() { changes_between(s, if beside { bar.item } else { ms_score.NO_ITEM }, next, false) } else { [] }
+    if next.ok() && !hush {
+        let key_seg = ms_score.NO_ITEM
+        let time_seg = ms_score.NO_ITEM
+        for g in sigs {
+            if s.segment(g).ty == ms_score.SEG_KEY_SIG { key_seg = g }
+            if s.segment(g).ty == ms_score.SEG_TIME_SIG { time_seg = g }
+        }
+        for staff in 0..bar.staves {
+            if same_key(s, key_item(s, staff, end.sub(ms_score.FRACTION_EPS)), key_item(s, staff, end)) { continue }
+            if key_seg.ok() {
+                key_change = true
+                let e = s.el(key_seg, staff * ms_score.VOICES)
+                if e.ok() && !shows_courtesy(s, e) { continue }
+            }
+            key_courtesy = d.last && s.style.bool(.GenCourtesyKeysig) || jump
+            break
+        }
+        if time_seg.ok() {
+            for staff in 0..bar.staves {
+                let e = s.el(time_seg, staff * ms_score.VOICES)
+                if !e.ok() { continue }
+                time_change = true
+                time_courtesy = shows_courtesy(s, e) && (d.last && s.style.bool(.GenCourtesyTimesig) || jump)
+                break
+            }
+        }
+    }
+
+    // Clefs and signatures that stand before the bar line.
+    for g in changes_between(s, bar.item, if beside { next } else { ms_score.NO_ITEM }, true) {
+        let ty = s.segment(g).ty
+        if ty == ms_score.SEG_CLEF {
+            let last = d.last || !beside
+            let show = next.ok() && !hush
+            if show && last {
+                let any = false
+                for staff in 0..bar.staves {
+                    let e = s.el(g, staff * ms_score.VOICES)
+                    if e.ok() && bar.faces[staff].shown && s.style.bool(.GenCourtesyClef) && shows_courtesy(s, e) { any = true }
+                }
+                show = any
+            }
+            if !show { continue }
+        }
+        let i = bar.add_seg(plain_seg(ty, bar.ticks, g))
+        co.add_change(s, mut bar, i, ty == ms_score.SEG_CLEF && d.trailer)
+    }
+
+    let into_repeat = next.ok() && s.measure(next).repeat_start && !m.repeat_end && !d.last && beside
+    let before_sigs = s.style.bool(.BarlineBeforeSigChange) && (time_change || key_change)
+    if !into_repeat || before_sigs {
+        let ty: ms_score.BarLineType = if next.ok() { .Normal } else { .End }
+        let double = ms_score.CourtesyBarlineMode.DoubleBeforeCourtesy.to_int()
+        let always = ms_score.CourtesyBarlineMode.AlwaysDouble.to_int()
+        let key_mode = s.style.int(.KeySigCourtesyBarlineMode)
+        let time_mode = s.style.int(.TimeSigCourtesyBarlineMode)
+        if key_mode == double && key_courtesy || key_mode == always && key_change
+            || into_repeat && key_change && s.style.bool(.DoubleBarlineBeforeKeySig) { ty = .Double }
+        if time_mode == double && time_courtesy || time_mode == always && time_change
+            || into_repeat && time_change && s.style.bool(.DoubleBarlineBeforeTimeSig) { ty = .Double }
+        if m.repeat_end { ty = .EndRepeat }
+        let i = bar.add_seg(plain_seg(ms_score.SEG_END_BAR_LINE, bar.ticks, ms_score.NO_ITEM))
+        co.add_bar_lines(s, mut bar, i, ty, m.repeat_end)
+    }
+    if d.trailer && next.ok() && !hush { co.add_trailer(s, mut bar, s.measure(next).tick) }
+}
+
+/// Key and time signatures of the next system, announced at the end of this one.
+fn Composer.add_trailer(co: Composer, s: ms_score.Score, mut bar: Bar, next: ms_score.Fraction) {
+    let end = bar.end_tick()
+    let before = end.sub(ms_score.FRACTION_EPS)
+    if s.style.bool(.GenCourtesyTimesig) {
+        let seg = NONE
+        for staff in 0..bar.staves {
+            let new = s.time_sig(staff, next)
+            let old = s.time_sig(staff, before)
+            if !new.ok() || !old.ok() || new == old || !shows_courtesy(s, new) || bar.has_change(s, new, staff) { continue }
+            if ms_score.at_index(s.staves[staff].timesigs, next) is .Some(k) && s.staves[staff].timesigs[k].tick != end { continue }
+            if seg == NONE { seg = bar.add_seg(Seg { trailer: true, ..plain_seg(ms_score.SEG_TIME_SIG_ANNOUNCE, bar.ticks, ms_score.NO_ITEM) }) }
+            co.en.add_time_sig(s, mut bar, seg, staff, .{ of: new })
+        }
+    }
+    if s.style.bool(.GenCourtesyKeysig) {
+        let seg = NONE
+        for staff in 0..bar.staves {
+            let item = key_item(s, staff, next)
+            let pitched = !s.staff_type(staff, next).is_tab() && !s.instrument(staff, next).use_drumset
+            if s.key(staff, before) == s.key(staff, next) || !pitched { continue }
+            if item.ok() && (!shows_courtesy(s, item) || bar.has_change(s, item, staff)) { continue }
+            if seg == NONE { seg = bar.add_seg(Seg { trailer: true, ..plain_seg(ms_score.SEG_KEY_SIG_ANNOUNCE, bar.ticks, ms_score.NO_ITEM) }) }
+            if bar.faces[staff].shown { co.add_key(s, mut bar, seg, staff, ms_score.NO_ITEM, next, true) }
+            bar.key_announced = true
+        }
+    }
+}
+
+/// Whether the item itself already stands in the bar.
+fn Bar.has_change(b: Bar, s: ms_score.Score, id: ms_score.ItemId, staff: u64) -> bool {
+    for e in b.els { if e.item == id && e.staff.to_u64() == staff { return true } }
+    false
+}
