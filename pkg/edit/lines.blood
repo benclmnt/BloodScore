@@ -1,0 +1,379 @@
+/// Moving the ends of slurs and lines, and the marks that hang on time (`SlurSegment::edit`, `LineSegment::edit`,
+/// dom/anchors.cpp).
+namespace ms_edit
+
+/// Where one end of a line goes.
+@derive(Copy, Eq, Show)
+pub enum Hop {
+    /// To the time, chord or measure before or after.
+    Back
+    On
+    /// By measures.
+    BarBack
+    BarOn
+    /// To the start or end of the system.
+    SystemStart
+    SystemEnd
+    /// To the voice, staff or note above or below.
+    Up
+    Down
+}
+
+/// Runs a key that would extend the selection on a line or mark that is selected instead; false when there is none.
+pub fn line_action(mut e: Editor, l: ms_layout.Layout, code: str) -> bool {
+    let hop: Hop = match code {
+        "select-prev-chord" => .Back
+        "select-next-chord" => .On
+        "select-prev-measure" => .BarBack
+        "select-next-measure" => .BarOn
+        "select-begin-line" => .SystemStart
+        "select-end-line" => .SystemEnd
+        "select-staff-above" => .Up
+        "select-staff-below" => .Down
+        _ => return false
+    }
+    let id = e.view.sel.single()
+    if !id.ok() || e.view.input.active { return false }
+    if can_reach(e.s(), id) {
+        e.run("Keystroke edit") { mut e => e.hop(l, id, e.view.sel.at_start, hop) }
+        return true
+    }
+    if !hangs_on_time(e.s(), id) || !(hop is .Back | .On) { return false }
+    e.run("Move element anchors") { mut e => e.move_anchor(id, hop is .On) }
+    true
+}
+
+/// Lines with ends to move.
+pub fn can_reach(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let k = s.kind(id)
+    k.is_spanner() && !(k is .Tie | .LaissezVib | .PartialTie | .GuitarBend | .GuitarBendHold | .Lyricsline | .PartialLyricsline)
+}
+
+/// Marks that can be at any time (`allowTimeAnchor`).
+fn hangs_on_time(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let parent = s.parent(id)
+    parent.ok() && s.kind(parent) is .Segment && (s.kind(id) is .FretDiagram || s.kind(id).is_text()) && !(s.kind(id) is .RehearsalMark | .PlayCountText)
+}
+
+/// Moves one end of a line.
+pub fn Editor.hop(mut e: Editor, l: ms_layout.Layout, id: ms_score.ItemId, start: bool, to: Hop) {
+    let q = e.s().spanner(id).to_owned()
+    match q.anchor {
+        .Chord => {
+            let near = chord_beside(e.s(), id, if start { q.start } else { q.end }, to)
+            if near.ok() && near != (if start { q.end } else { q.start }) { e.reach_chord(id, start, near) }
+        }
+        .Note => {
+            let near = note_beside(e.s(), if start { q.start } else { q.end }, to)
+            if near.ok() { e.reach_note(id, start, near) }
+        }
+        .Measure => {
+            // The measure the line starts or ends with.
+            let m = e.s().measure_at(if start { q.tick } else { q.tick2() })
+            if !start && (e.s().measure(m).tick == q.tick2()) { m = e.s().prev_measure(m) }
+            let next = bar_beside(e.s(), l, m, to)
+            if !next.ok() { return }
+            let (from, len) = (e.s().measure(next).tick, e.s().measure(next).ticks)
+            if start { if from < q.tick2() { e.set_span(id, from, q.tick2().sub(from)) } }
+            else if from >= q.tick { e.set_span(id, q.tick, from.add(len).sub(q.tick)) }
+        }
+        .Segment => {
+            let from = if start { q.tick } else { q.tick2() }
+            let tick = time_beside(e.s(), l, id, from, to) ?? return
+            if (if start { tick < q.tick2() } else { tick > q.tick }) { e.reach_time(id, start, tick) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- where to
+
+/// The chord or rest a slur can go on to from the one it has.
+priv fn chord_beside(s: ms_score.Score, slur: ms_score.ItemId, cr: ms_score.ItemId, to: Hop) -> ms_score.ItemId {
+    if !cr.ok() { return cr }
+    let found = match to {
+        .Back => {
+            let p = prev_cr(s, cr)
+            if p.ok() && !ms_layout.PlayOrder.of(s).joins(s, p, cr) { ms_score.NO_ITEM } else { p }
+        }
+        .On => {
+            let n = next_cr(s, cr)
+            if n.ok() && !ms_layout.PlayOrder.of(s).joins(s, cr, n) { ms_score.NO_ITEM } else { n }
+        }
+        .Up | .Down => {
+            // From here to the end of the measure, in the voices and staves of the instrument on that side.
+            let part = s.staves[s.staff_of(cr)].part
+            let seg = s.segment_of(cr)
+            let step: i64 = if to is .Up { -1 } else { 1 }
+            let x = ms_score.NO_ITEM
+            while seg.ok() && !x.ok() {
+                let t = s.track(cr).to_i64() + step
+                while !x.ok() && t >= 0 && t < s.ntracks().to_i64() && s.staves[t.to_u64() / ms_score.VOICES].part == part {
+                    x = s.el(seg, t.to_u64())
+                    t += step
+                }
+                seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+            }
+            x
+        }
+        _ => ms_score.NO_ITEM
+    }
+    // Slurs between a tablature and another staff make no sense.
+    if !found.ok() { return found }
+    let tab = s.staff_type(s.staff_of(cr), s.tick(cr)).is_tab() || s.staff_type(s.staff_of(found), s.tick(cr)).is_tab()
+    if tab && s.staff_of(found) != s.staff_of(cr) { ms_score.NO_ITEM } else { found }
+}
+
+/// The note in the same place of the chord before or after, or the next one up or down in the chord.
+priv fn note_beside(s: ms_score.Score, note: ms_score.ItemId, to: Hop) -> ms_score.ItemId {
+    if !note.ok() { return note }
+    let chord = s.parent(note)
+    let own = notes_of(s, chord)
+    let at: u64 = 0
+    for i in 0..own.len() { if own[i] == note { at = i } }
+    if to is .Up { return if at + 1 < own.len() { own[at + 1] } else { ms_score.NO_ITEM } }
+    if to is .Down { return if at > 0 { own[at - 1] } else { ms_score.NO_ITEM } }
+    if !(to is .Back | .On) { return ms_score.NO_ITEM }
+    let cr = if to is .On { next_cr(s, chord) } else { prev_cr(s, chord) }
+    while cr.ok() && !(s.kind(cr) is .Chord) { cr = if to is .On { next_cr(s, cr) } else { prev_cr(s, cr) } }
+    if !cr.ok() { return cr }
+    let notes = notes_of(s, cr)
+    notes[std.num.min(at, notes.len() - 1)]
+}
+
+priv fn bar_beside(s: ms_score.Score, l: ms_layout.Layout, m: ms_score.ItemId, to: Hop) -> ms_score.ItemId {
+    match to {
+        .Back => s.prev_measure(m)
+        .On => s.next_measure(m)
+        .SystemStart | .SystemEnd => {
+            let .Some((first, last)) = system_ends(s, l, s.measure(m).tick) else { return ms_score.NO_ITEM }
+            if to is .SystemStart { first } else { last }
+        }
+        _ => ms_score.NO_ITEM
+    }
+}
+
+/// The first and last measure of the system that has a time.
+priv fn system_ends(s: ms_score.Score, l: ms_layout.Layout, tick: ms_score.Fraction) -> Option<(ms_score.ItemId, ms_score.ItemId)> {
+    let .Some(n) = l.bar_at(tick) else { return .None }
+    let .Some((_, i)) = l.place_of(n) else { return .None }
+    let first = s.measure_at(l.bars[l.systems[i].first_measure(l)].tick)
+    let end = l.bars[l.systems[i].last_measure(l)].end_tick()
+    let last = s.measure_at(end)
+    .Some((first, if s.measure(last).tick == end { s.prev_measure(last) } else { last }))
+}
+
+/// Where a line on a staff can end next (`MoveElementAnchors::findNewAnchorSegmentForLine`).
+priv fn time_beside(s: ms_score.Score, l: ms_layout.Layout, line: ms_score.ItemId, tick: ms_score.Fraction, to: Hop) -> Option<ms_score.Fraction> {
+    let staff = s.staff_of(line)
+    let m = s.measure_at(tick)
+    let b = s.measure(m)
+    match to {
+        // Ottavas go by what is on the staff.
+        .Back => if s.kind(line) is .Ottava { near_music(s, staff, tick, false) } else { near_time(s, staff, tick, false) }
+        .On => if s.kind(line) is .Ottava { near_music(s, staff, tick, true) } else { near_time(s, staff, tick, true) }
+        .BarBack => {
+            if tick > b.tick { return .Some(b.tick) }
+            let p = s.prev_measure(m)
+            if p.ok() { .Some(s.measure(p).tick) } else { .None }
+        }
+        .BarOn => .Some(b.tick.add(b.ticks))
+        .SystemStart | .SystemEnd => {
+            let .Some((first, last)) = system_ends(s, l, tick) else { return .None }
+            if to is .SystemEnd { return .Some(s.measure(last).tick.add(s.measure(last).ticks)) }
+            let p = s.prev_measure(first)
+            if tick != s.measure(first).tick || !p.ok() { return .Some(s.measure(first).tick) }
+            let .Some((before, _)) = system_ends(s, l, s.measure(p).tick) else { return .None }
+            .Some(s.measure(before).tick)
+        }
+        _ => .None
+    }
+}
+
+/// The next time something can hang on: where chords, rests and marks are, and twice as often as the time signature
+/// beats (`EditTimeTickAnchors::updateAnchors`).
+fn near_time(s: ms_score.Score, staff: u64, tick: ms_score.Fraction, forward: bool) -> Option<ms_score.Fraction> {
+    let m = s.measure_at(tick)
+    if !m.ok() { return .None }
+    if !forward && tick <= s.measure(m).tick {
+        m = s.prev_measure(m)
+        if !m.ok() { return .None }
+    }
+    let b = s.measure(m)
+    let at = tick.sub(b.tick)
+    if forward && at >= b.ticks { return .None }
+    let best = if forward { b.ticks } else { ms_score.FRACTION_ZERO }
+    for t in times_in(s, staff, m) { if if forward { t > at && t < best } else { t < at && t > best } { best = t } }
+    .Some(b.tick.add(best))
+}
+
+/// Where the chord or rest before or after a time starts on a staff; after the last one, the end of the score.
+priv fn near_music(s: ms_score.Score, staff: u64, tick: ms_score.Fraction, forward: bool) -> Option<ms_score.Fraction> {
+    let m = s.measure_at(tick)
+    while m.ok() {
+        let best: Option<ms_score.Fraction> = .None
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let t = s.tick(seg)
+            let sounds = false
+            for v in 0..ms_score.VOICES { sounds = sounds || s.el(seg, staff * ms_score.VOICES + v).ok() }
+            if sounds && if forward { t > tick && best.is_none() } else { t < tick } { best = .Some(t) }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        if best.is_some() { return best }
+        m = if forward { s.next_measure(m) } else { s.prev_measure(m) }
+    }
+    if forward && tick < s.end_tick() { .Some(s.end_tick()) } else { .None }
+}
+
+/// The times in a measure that something can hang on, unordered.
+pub fn times_in(s: ms_score.Score, staff: u64, m: ms_score.ItemId) -> Vec<ms_score.Fraction> {
+    let b = s.measure(m)
+    let ts = s.time_sig(staff, b.tick)
+    let sig = if ts.ok() { s.time_sigs[s.at(ts)].sig } else { b.timesig }
+    let step = ms_score.Fraction { num: 1, den: 2 * sig.den }.div(s.time_stretch(staff, b.tick))
+    let out: Vec<ms_score.Fraction> = []
+    let t = ms_score.FRACTION_ZERO
+    while t <= b.ticks {
+        out.push(t)
+        t = t.add(step)
+    }
+    let seg = s.first_segment(m, ms_score.SEGS_TIMED)
+    while seg.ok() {
+        out.push(s.segment(seg).rtick)
+        seg = s.next_segment(seg, ms_score.SEGS_TIMED)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- moving
+
+/// Moves an end of a line that hangs on time, and what is lined up with it there
+/// (`LineSegment::undoMoveStartEndAndSnappedItems`).
+pub fn Editor.reach_time(mut e: Editor, id: ms_score.ItemId, start: bool, tick: ms_score.Fraction) {
+    let q = e.s().spanner(id).to_owned()
+    let by = tick.sub(if start { q.tick } else { q.tick2() })
+    if by.is_zero() { return }
+    if e.s().kind(id) is .Hairpin && e.s().get_bool(id, if start { .SnapBefore } else { .SnapAfter }) {
+        let mark = e.s().hairpin_end(id, start)
+        if mark.ok() { return e.move_mark(mark, tick) }
+        let other = e.hairpin_beside(id, start)
+        if other.ok() { e.move_end(other, !start, by) }
+    }
+    e.move_end(id, start, by)
+}
+
+/// The hairpin that goes on where this one starts or ends.
+priv fn Editor.hairpin_beside(e: Editor, id: ms_score.ItemId, start: bool) -> ms_score.ItemId {
+    let s = e.s()
+    let q = s.spanner(id)
+    for x in s.spanners {
+        if x == id || !(s.kind(x) is .Hairpin) || s.track(x) != s.track(id) || s.is_above(x) != s.is_above(id) || s.voice_assignment(x) != s.voice_assignment(id) { continue }
+        let r = s.spanner(x)
+        if if start { r.tick2() == q.tick && s.get_bool(x, .SnapAfter) } else { r.tick == q.tick2() && s.get_bool(x, .SnapBefore) } { return x }
+    }
+    ms_score.NO_ITEM
+}
+
+/// `SLine::undoMoveStart`, `undoMoveEnd`: a line that would have no length left keeps the one it has.
+priv fn Editor.move_end(mut e: Editor, id: ms_score.ItemId, start: bool, by: ms_score.Fraction) {
+    let q = e.s().spanner(id).to_owned()
+    let zero = ms_score.FRACTION_ZERO
+    let ticks = if start { q.ticks.sub(by) } else { q.ticks.add(by) }
+    let tick = q.tick
+    if start || ticks <= zero { if q.tick.add(by) >= zero { tick = q.tick.add(by) } }
+    e.set_span(id, tick, if ticks > zero { ticks } else { q.ticks })
+}
+
+/// Hangs a dynamic or expression on another time, and with it what is lined up with it: the expression or dynamic
+/// beside it and the ends of hairpins there (`MoveElementAnchors::moveSnappedItems`).
+pub fn Editor.move_mark(mut e: Editor, mark: ms_score.ItemId, tick: ms_score.Fraction) {
+    let old = e.s().tick(mark)
+    if old == tick { return }
+    let marks: Vec<ms_score.ItemId> = [mark]
+    let ends: Vec<(ms_score.ItemId, bool)> = []
+    if e.s().kind(mark) is .Dynamic | .Expression {
+        let s = e.s()
+        let x = s.first_child(s.parent(mark))
+        while x.ok() {
+            let other = s.kind(x) is .Dynamic | .Expression && s.kind(x) != s.kind(mark)
+            let text = if s.kind(x) is .Expression { x } else { mark }
+            if other && s.track(x) == s.track(mark) && s.is_above(x) == s.is_above(mark) && s.voice_assignment(x) == s.voice_assignment(mark) && s.get_bool(text, .SnapToDynamics) { marks.push(x) }
+            x = s.next(x)
+        }
+        for id in s.spanners {
+            if !(s.kind(id) is .Hairpin) || s.track(id) != s.track(mark) { continue }
+            let q = s.spanner(id)
+            if q.tick == old && s.get_bool(id, .SnapBefore) && marks.contains(s.hairpin_end(id, true)) { ends.push((id, true)) }
+            if q.tick2() == old && s.get_bool(id, .SnapAfter) && marks.contains(s.hairpin_end(id, false)) { ends.push((id, false)) }
+        }
+    }
+    let by = tick.sub(old)
+    for x in marks {
+        let from = e.s().parent(x)
+        e.take_out(x)
+        let seg = e.timed_segment(tick, if e.s().kind(x) is .Harmony | .FretDiagram { ms_score.SEG_CHORD_REST } else { ms_score.SEG_TIME_TICK })
+        e.add(seg, x)
+        e.drop_if_empty(from)
+    }
+    for (id, start) in ends { e.move_end(id, start, by) }
+}
+
+/// Moves what hangs on time to the time before or after (`MoveElementAnchors::moveElementAnchors`).
+priv fn Editor.move_anchor(mut e: Editor, id: ms_score.ItemId, forward: bool) {
+    if e.s().get_bool(id, .AnchorToEndOfPrevious) {
+        e.set(id, .AnchorToEndOfPrevious, .Bool(false))
+        if forward { return }
+    }
+    let tick = near_time(e.s(), e.s().staff_of(id), e.s().tick(id), forward) ?? return
+    if tick < e.s().end_tick() { e.move_mark(id, tick) }
+}
+
+/// Puts an end of a slur on another chord or rest (`SlurSegment::changeAnchor`).
+pub fn Editor.reach_chord(mut e: Editor, id: ms_score.ItemId, start: bool, cr: ms_score.ItemId) {
+    let q = e.s().spanner(id).to_owned()
+    let (from, to) = if start { (cr, q.end) } else { (q.start, cr) }
+    if !from.ok() || !to.ok() { return }
+    let tick = e.s().tick(from)
+    e.set_span(id, tick, e.s().tick(to).sub(tick))
+    let track = e.s().item(cr).track
+    if start { e.edit_item(id) { mut i => i.track = track } }
+    e.edit_span(id) { mut x =>
+        x.start = from
+        x.end = to
+        if !start { x.track2 = track }
+    }
+    let part = line_part(e.s(), id, start)
+    if part.ok() { e.reset(part, if start { .SlurUoff1 } else { .SlurUoff4 }) }
+}
+
+/// The first or last part of a line that has its own settings.
+priv fn line_part(s: ms_score.Score, id: ms_score.ItemId, first: bool) -> ms_score.ItemId {
+    let kind = ms_layout.segment_kind(s.kind(id))
+    let found = ms_score.NO_ITEM
+    let c = s.first_child(id)
+    while c.ok() {
+        if s.kind(c) == kind && !(first && found.ok()) { found = c }
+        c = s.next(c)
+    }
+    found
+}
+
+/// Hangs an end of a line between notes on another note, which has to be later than its start and of its instrument.
+pub fn Editor.reach_note(mut e: Editor, id: ms_score.ItemId, start: bool, note: ms_score.ItemId) {
+    let q = e.s().spanner(id).to_owned()
+    let (from, to) = if start { (note, q.end) } else { (q.start, note) }
+    if !from.ok() || !to.ok() || e.s().tick(from) >= e.s().tick(to) { return }
+    if e.s().staves[e.s().staff_of(from)].part != e.s().staves[e.s().staff_of(to)].part { return }
+    e.unhook_back(q.end, id)
+    e.take_out(id)
+    let (tick, track, track2) = (e.s().tick(from), e.s().item(from).track, e.s().item(to).track)
+    let ticks = e.s().tick(to).sub(tick)
+    e.edit_item(id) { mut i => i.track = track }
+    e.edit_span(id) { mut x =>
+        x.tick = tick
+        x.ticks = ticks
+        x.track2 = track2
+        x.next_back = ms_score.NO_ITEM
+    }
+    e.hook_line(id, from, to)
+}
