@@ -1,0 +1,215 @@
+namespace ms_musicxml
+
+priv struct Credit {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    size: f64 = 0.0
+    kind: str = ""
+    text: str = ""
+}
+
+// MusicXmlParserPass1::credit: concatenate formatted runs but position
+// the block at the first run. Multiple types have no defined meaning.
+priv fn read_credit(d: Document, node: u64) -> Credit {
+    let word = Credit {}
+    let types: u64 = 0
+    let rights = false
+    let first = true
+    let it = d.children(node)
+    while it.next(d) is .Some(i) {
+        if d.named(i, "credit-type") {
+            word.kind = d.text(i)
+            rights = rights || word.kind == "rights"
+            types += 1
+        } else if d.named(i, "credit-words") {
+            if first {
+                word.x = std.num.parse_f64(d.attr(i, "default-x")) ?? 0.0
+                word.y = std.num.parse_f64(d.attr(i, "default-y")) ?? 0.0
+                word.size = std.num.parse_f64(d.attr(i, "font-size")) ?? 0.0
+                first = false
+            }
+            word.text.push(formatted_text(d, i, d.text(i)))
+        }
+    }
+    if !rights && (word.text.contains("©") || std.text.ascii_lower_str(word.text).contains("all rights reserved")) {
+        types += 1
+        word.kind = "rights"
+    }
+    if types != 1 { word.kind = "" }
+    word
+}
+
+priv fn credit_style(word: Credit, left: f64, right: f64, largest: f64) -> ms_score.TextStyleType {
+    match word.kind {
+        "composer" => .Composer
+        "lyricist" => .Lyricist
+        "title" => .Title
+        "subtitle" => .Subtitle
+        _ => if word.x > right { .Composer } else if word.x < left { .Lyricist }
+            else if word.size < largest { .Subtitle } else { .Title }
+    }
+}
+
+priv fn credit_frame(mut s: ms_score.Score, words: [Credit], width: f64, top: bool, at: u64) -> ms_score.ItemId {
+    let left = (width / 3.0).floor()
+    let right = (2.0 * width / 3.0).floor()
+    let largest: f64 = 0.0
+    for word in words {
+        if word.x >= left && word.x <= right { largest = largest.max(word.size) }
+    }
+    let frame = ms_score.NO_ITEM
+    for word in words {
+        if word.kind == "page number" { continue }
+        if word.kind == "rights" {
+            if (s.meta_tag("copyright") ?? "").is_empty() {
+                let blocks = ms_score.parse_rich_text(word.text, ms_score.CharFormat { family: "", size: 0.0 })
+                s.set_meta("copyright", ms_score.plain_text(blocks))
+            }
+            continue
+        }
+        if !frame.ok() {
+            frame = s.insert_measure(.Vbox, at)
+            // Factory::createTitleVBox also creates the first-page footer.
+            if !top { s.put(frame, .SizeSpatiumDependent, .Bool(false)) }
+        }
+        let style = if top { credit_style(word, left, right, largest) } else { ms_score.TextStyleType.Default }
+        let h: ms_score.AlignH = if word.x <= left { .Left } else if word.x < right { .Hcenter } else { .Right }
+        let id = s.create(.Text, 0)
+        s.put(id, .TextStyle, .Int(style.to_int()))
+        s.put(id, .Text, .Str(word.text.trim()))
+        s.put(id, .Align, .Align(ms_score.Align { h, v: if style is .Composer { .Bottom } else { .Top } }))
+        s.add(frame, id)
+    }
+    frame
+}
+
+// addCreditWords uses only page one. Direct Sibelius/Dolet exports can
+// place the entire title in the lower half. Count even filtered rights
+// and page numbers before deciding whether to swap the two blocks.
+priv fn create_credits(mut s: ms_score.Score, d: Document, meta: Map<str, str>, inferred: [(ms_score.TextStyleType, str)]) {
+    let layout = d.child(d.child(1, "defaults"), "page-layout")
+    let width = decimal(d, layout, "page-width").round()
+    let middle = (decimal(d, layout, "page-height").round() * 0.5).floor()
+    let top: Vec<Credit> = []
+    let bottom: Vec<Credit> = []
+    let any = false
+    let it = d.children(1)
+    while it.next(d) is .Some(i) {
+        if !d.named(i, "credit") { continue }
+        let word = read_credit(d, i)
+        if word.text.is_empty() { continue }
+        any = true
+        if (std.num.parse_i64(d.attr(i, "page")) ?? 0) != 1 { continue }
+        if word.y > middle { top.push(move word) } else { bottom.push(move word) }
+    }
+    let frame = ms_score.NO_ITEM
+    if !any {
+        frame = s.insert_measure(.Vbox, 0)
+        create_header(mut s, frame, meta)
+    } else {
+        let swap = (d.sibelius || d.dolet) && bottom.len() > top.len()
+        if swap { std.mem.swap(mut top, mut bottom) }
+        frame = credit_frame(mut s, top, width, true, 0)
+        if !bottom.is_empty() {
+            let end = s.measures.len()
+            for i in 0..s.measures.len() {
+                let lb = s.child(s.measures[i], .LayoutBreak)
+                if lb.ok() && s.get_int(lb, .LayoutBreak) == ms_score.LayoutBreakType.Page.to_int() { end = i + 1; break }
+            }
+            let _ = credit_frame(mut s, bottom, width, false, end)
+        }
+    }
+    for (kind, words) in inferred {
+        if !frame.ok() { frame = s.insert_measure(.Vbox, 0) }
+        let id = s.create(.Text, 0)
+        s.put(id, .TextStyle, .Int(kind.to_int()))
+        s.put(id, .Text, .Str(words.clone()))
+        if kind is .Subtitle && (s.meta_tag("source") ?? "").is_empty() { s.set_meta("source", s.plain_text(id)) }
+        let keys: Vec<str> = if kind is .Composer { ["lyricist", "composer", "poet"] } else { ["source"] }
+        let other = s.first_child(frame)
+        while other.ok() {
+            if s.kind(other) is .Text {
+                let value = s.plain_text(other)
+                for key in keys {
+                    if s.meta_tag(key) is .Some(v) && v == value { s.put(other, .Visible, .Bool(false)); break }
+                }
+            }
+            other = s.next(other)
+        }
+        s.add(frame, id)
+    }
+}
+
+// isLikelyCreditText / isLikelySubtitleText. Title lines are matched
+// case-insensitively; standalone early directions use conventional caps.
+priv fn credit_line(value: str, fold: bool) -> ms_score.TextStyleType {
+    let line = if fold { std.text.ascii_lower_str(value.trim()) } else { value.trim() }
+    if line.starts_with("from ") || line.starts_with("From ") || line.starts_with(if fold { "theme from " } else { "Theme from " })
+        || (line.contains("(") && (line.contains("from ") || line.contains("From ")) && line.contains(")")) { return .Subtitle }
+    for prefix in (if fold { ["op", "no"] } else { ["Op", "No"] }) {
+        let pos: u64 = 0
+        loop {
+            let at = line.find_from(prefix, pos) ?? break
+            pos = at + prefix.len()
+            if pos < line.len() && line.byte(pos) == '.' { pos += 1 }
+            if pos < line.len() && line.byte(pos) == ' ' { pos += 1 }
+            if pos < line.len() && line.byte(pos) >= '0' && line.byte(pos) <= '9' { return .Subtitle }
+        }
+    }
+    if line.starts_with(if fold { "traditional" } else { "Traditional" }) || line.starts_with(if fold { "trad." } else { "Trad." }) { return .Composer }
+    if line.starts_with("by ") || line.starts_with("By ") { return .Composer }
+    if line.contains(" by ") || line.contains(" By ") {
+        let tokens = line.split(" ")
+        let role = false
+        for token in tokens {
+            if token is "by" | "By" { if role { return .Composer }; break }
+            if token.is_empty() || token is "and" | "&" | "&amp;" { continue }
+            let name = token.replace(",", "")
+            if !(name is "Words" | "Music" | "Lyrics" | "Composed") && !(fold && name is "words" | "music" | "lyrics" | "composed") { break }
+            role = true
+        }
+    }
+    .Default
+}
+
+priv fn split_title(mut title: str, mut subtitle: str, mut composer: str) {
+    let titles: Vec<str> = []
+    let subs: Vec<str> = []
+    let credits: Vec<str> = []
+    for line in title.split("\n") {
+        match credit_line(line, true) {
+            .Composer => credits.push(line.clone())
+            .Subtitle => subs.push(line.clone())
+            _ => titles.push(line.clone())
+        }
+    }
+    title = std.text.join(titles, "\n")
+    if !subs.is_empty() { subtitle = std.text.join(subs, "\n") }
+    if !credits.is_empty() { composer = std.text.join(credits, "\n") }
+}
+
+test "testCueGraceNotes: explicit credits supersede metadata; the largest center text is the title" {
+    let page = "<defaults><page-layout><page-height>1600</page-height><page-width>1200</page-width></page-layout><word-font font-family='Times New Roman' font-size='12'/></defaults>"
+    let title = "<credit page='1'><credit-words default-x='600' default-y='1500' font-size='22'>Cue </credit-words><credit-words font-style='italic'>Notes</credit-words></credit>"
+    let sub = "<credit page='1'><credit-words default-x='600' default-y='1460' font-size='16'>MuseScore Testcase</credit-words></credit>"
+    let rights = "<credit page='1'><credit-words default-y='30' font-size='9'>© A &amp; B</credit-words></credit>"
+    let s = decode("<score-partwise><work><work-title>Metadata</work-title></work>$page$title$sub$rights<part-list><score-part id='p'/></part-list><part id='p'><measure/></part></score-partwise>")?
+    assert s.measures.len() == 2 && s.kind(s.measures[0]) is .Vbox
+    let first = s.first_child(s.measures[0])
+    assert s.text_style(first) is .Title && s.plain_text(first) == "Cue Notes"
+    assert s.get_str(first, .FontFace) == "Times New Roman" && s.get_real(first, .FontSize) == 22.0
+    assert s.text_style(s.next(first)) is .Subtitle && s.plain_text(s.next(first)) == "MuseScore Testcase"
+    assert s.meta_tag("workTitle") == .Some("Metadata") && s.meta_tag("copyright") == .Some("© A & B")
+}
+
+priv fn infer_header(mut header: Vec<(ms_score.TextStyleType, str)>, words: str) -> bool {
+    let ty = credit_line(words, false)
+    if ty is .Default {
+        // isLikelyLegallyDownloaded ignores the publisher's two-line
+        // notice only in the same early inference window as credits.
+        if !words.contains("This music has been legally downloaded.") { return false }
+        return words.replace("\n", " ").replace("\t", " ").replace("\u{a0}", " ").contains("This music has been legally downloaded. Do not photocopy.")
+    }
+    header.push((ty, words.trim()))
+    true
+}
