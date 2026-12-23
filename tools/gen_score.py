@@ -363,7 +363,7 @@ SIDS = []
 STYLE_TYPES = {}
 
 
-def split_args(text, start):
+def group_text(text, start):
     """Text of a balanced (...) group beginning at `start`."""
     depth, i = 0, start
     while True:
@@ -383,7 +383,7 @@ def gen_style():
     text = text[text.index("StyleDef::styleValues"):]
     rows = {}
     for m in re.finditer(r"\bstyleDef\(", text):
-        name, _, expr = split_args(text, m.end() - 1).partition(",")
+        name, _, expr = group_text(text, m.end() - 1).partition(",")
         rows[name.strip()] = style_value(expr)
     missing = [s for s in order if s not in rows]
     if missing:
@@ -469,9 +469,84 @@ def gen_accidentals():
     write("gen_accidentals.blood", "".join(out))
 
 
+def call_args(text, start):
+    """Arguments of the call whose "(" is at `start`, split at top-level commas."""
+    args, depth, cur, quoted = [], 0, "", False
+    for c in group_text(text, start):
+        quoted ^= c == '"'
+        depth += 0 if quoted else (c in "({[") - (c in ")}]")
+        if c == "," and depth == 0 and not quoted:
+            args.append(cur.strip())
+            cur = ""
+        else:
+            cur += c
+    return args + [cur.strip()]
+
+
+def gen_staff_types():
+    text = src("dom/stafftype.cpp")
+    text = text[text.index("m_presets = {"):]
+    common = ["group", "xml_name", "name", "lines", "step_offset", "line_distance", "gen_clef", "barlines", "stemless", "gen_timesig"]
+    plain = common + ["gen_keysig", "ledger_lines", "invisible", None]
+    tab = common + [None, None, "duration_font", "duration_size", "duration_y", "gen_durations", "fret_text_style",
+                    "fret_font", "fret_size", "fret_y", "symbol_repeat", "lines_through", "minim", "on_lines", "rests",
+                    "stems_down", "stems_through", "upside_down", "fingering", "numbers", "back_tied"]
+    rows, at = [], 0
+    while (at := text.find(" StaffType(", at) + 1) > 0:
+        args = call_args(text, at + len("StaffType"))
+        is_tab = "TAB" in args[0]
+        fields = tab if is_tab else plain
+        if len(fields) != len(args):
+            sys.exit(f"staff type: {args}")
+        row = []
+        text_style = is_tab and args[tab.index("fret_text_style")] == "true"
+        for f, a in zip(fields, args):
+            if f is None or text_style and f in ("fret_font", "fret_size", "fret_y"):
+                continue
+            quoted = re.search(r'"([^"]*)"\)?$', a)
+            if "::" in a and not quoted:
+                v = "." + camel(a.split("::")[1])
+            elif quoted:
+                v = blood_str(quoted.group(1))
+            elif f in ("line_distance", "duration_size", "duration_y", "fret_size", "fret_y"):
+                v = num(a)
+            else:
+                v = a
+            row.append(f"{f}: {v}")
+        if is_tab:
+            row.append("gen_keysig: false")
+        rows.append("    StaffType { " + ", ".join(row) + " },\n")
+    n = len(VALUES["StaffTypes"])
+    if len(rows) != n:
+        sys.exit(f"staff types: {len(rows)} rows, {n} names")
+    write("gen_staff_types.blood", f"/// Presets by `StaffTypes` index (dom/stafftype.cpp).\nconst STAFF_TYPES: [StaffType; {n}] = [\n" + "".join(rows) + "]\n")
+
+
+def gen_drumset():
+    names = dict(re.findall(r'DrumNum\((\d+)\),\s*QT_TRANSLATE_NOOP_U16\("engraving/drumset",\s*"([^"]*)"', src("types/typesconv.cpp")))
+    text = src("dom/drumset.cpp")
+    rows = []
+    for m in re.finditer(r"drum\((\d+)\) = DrumInstrument\(", text):
+        args = call_args(text, m.end() - 1)
+        pitch = m.group(1)
+        heads = re.findall(r"drum\(%s\)\.noteheads\[[^\]]*NoteHeadType::(\w+)\)\] = SymNames::symIdByName\(\"(\w+)\"\)" % pitch, text)
+        order = ["HEAD_WHOLE", "HEAD_HALF", "HEAD_QUARTER", "HEAD_BREVIS"]
+        extra = ", heads: [" + ", ".join("." + camel(dict(heads)[k]) for k in order) + "]" if heads else ""
+        shortcut = re.search(r'"(\w)"', args[7])
+        if shortcut:
+            extra += f', shortcut: "{shortcut.group(1)}"'
+        rows.append(f"    ({pitch}, Drum {{ name: {blood_str(names[pitch])}, head: .{camel(args[1].split('::')[1])}, "
+                    f"line: {args[2]}, stem: .{camel(args[3].split('::')[1])}, panel_row: {args[4]}, panel_column: {args[5]}, "
+                    f"voice: {args[6]}{extra} }}),\n")
+    write("gen_drumset.blood", f"/// The General MIDI drums (dom/drumset.cpp), in pitch order.\nconst GM_DRUMS: [(u64, Drum); {len(rows)}] = [\n" + "".join(rows) + "]\n")
+
+
+
 gen_enums()
 gen_symbols()
 gen_props()
 gen_style()
 gen_element_styles()
 gen_accidentals()
+gen_staff_types()
+gen_drumset()
