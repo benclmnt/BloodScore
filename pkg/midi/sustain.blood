@@ -41,21 +41,27 @@ priv fn played_tremolo(s: ms_score.Score, chord: ms_score.ItemId) -> bool {
     enabled(s, mark) && s.get_int(mark, .TremoloType) != ms_score.TremoloType.InvalidTremolo.to_int()
 }
 
+// NoteRenderer::shouldRender: a played arpeggio is a new multi-note
+// attack, except when the previous chord was itself arpeggiated.
+priv fn breaks_tie(s: ms_score.Score, start: ms_score.ItemId, end: ms_score.ItemId) -> bool {
+    played_tremolo(s, start) || played_tremolo(s, end) ||
+        (!s.child(start, .Arpeggio).ok() && played_arpeggio(s, s.child(end, .Arpeggio)))
+}
+
 // NoteRenderer::shouldRender: the first pass attacks a partially tied
 // note if a later pass connects it, but a dangling tie has no start note.
 priv fn tied_attack(s: ms_score.Score, note: ms_score.ItemId, timeline: ms_score.RepeatList, pass: u64) -> bool {
     let back = s.note(note).tie_back
     if !enabled(s, back) { return true }
-    if played_tremolo(s, s.parent(note)) { return true }
     if !(s.kind(back) is .PartialTie) {
         let start = s.spanner(back).start
-        return start.ok() && played_tremolo(s, s.parent(start))
+        return start.ok() && breaks_tie(s, s.parent(start), s.parent(note))
     }
     let tick = s.tick(note).ticks()
     if pass > 0 && timeline.segments[pass].tick == tick {
         let m = timeline.measures[timeline.segments[pass - 1].limit - 1]
         let start = jump_note(s, m, note, false)
-        if start.ok() { return played_tremolo(s, s.parent(start)) }
+        if start.ok() { return breaks_tie(s, s.parent(start), s.parent(note)) }
     }
     for i in 1..timeline.segments.len() {
         if i == pass || timeline.segments[i].tick != tick { continue }
@@ -72,16 +78,48 @@ priv fn chord_seconds(s: ms_score.Score, tick: i32, ticks: i64) -> f64 {
     s.tempo.seconds(end) - s.tempo.pause(end) - s.tempo.seconds(tick)
 }
 
-// Locate a gated release in unrolled time. RepeatList.tick_at rounds to
+// GraceChordCtx and ArpeggioRenderer subdivide elapsed time, not score
+// ticks. Keep the original chord tick for dynamics, spanners and ties.
+@derive(Copy)
+priv struct NoteWindow { start: f64, duration: f64 }
+
+priv fn play_window(s: ms_score.Score, note: ms_score.ItemId, g: Gesture, window: NoteWindow, track: TrackPlayback, timeline: ms_score.RepeatList, pass: u64, family: u64, mut lane: Lane) {
+    if window.duration <= 0.0 || !enabled(s, note) { return }
+    let n = s.note(note)
+    if n.tie_back.ok() && !tied_attack(s, note, timeline, pass) { return }
+    let play = note_gesture(s, note, g, .Some(family))
+    play.window = .Some(window)
+    if n.tie_for.ok() { sustain(s, note, track, family, timeline, pass, Stroke {}, mut play) }
+    else if play.pattern is .Some(p) { gate_elapsed(s, timeline, mut play, Stroke {}, g.ticks, window.duration, p.factor) }
+    play.play(mut lane, track.velocity, std.num.clamp(s.playing_pitch(note), 0, 127).to_u8(), Stroke {}, 0)
+}
+
+priv fn stroke_seconds(s: ms_score.Score, play: Gesture, stroke: Stroke) -> f64 {
+    let duration = if play.window is .Some(w) { w.duration } else { chord_seconds(s, play.tick.to_i32(), play.ticks) }
+    duration * stroke.length.to_f64() / 1000.0
+}
+
+// Locate an attack or gated release in unrolled time. RepeatList.tick_at rounds to
 // whole ticks, so instead bracket the last fraction and interpolate it
 // at the tempo actually in force there (including across repeat jumps).
 priv fn gate_elapsed(s: ms_score.Score, timeline: ms_score.RepeatList, mut play: Gesture, stroke: Stroke, ticks: i64, seconds: f64, factor: i64) {
     let start = (play.tick + play.offset + play.ticks * stroke.start / 1000).to_i32()
-    let target = timeline.seconds(s.tempo, start) + seconds * factor.to_f64() / 10000.0
+    let origin = timeline.seconds(s.tempo, start)
+    let delay = if play.window is .Some(w) { w.start } else { 0.0 }
+    if play.pattern is .Some(p) && p.offset != 0 { delay += seconds * p.offset.to_f64() / 10000.0 }
+    let target = origin + delay + seconds * factor.to_f64() / 10000.0
+    if delay != 0.0 { play.timed_start = elapsed_milliticks(s, timeline, start, ticks, origin + delay, false) }
+    play.timed_length = elapsed_milliticks(s, timeline, start, ticks, target, stroke.length > 1000 || factor > 10000)
+}
+
+priv fn elapsed_milliticks(s: ms_score.Score, timeline: ms_score.RepeatList, start: i32, ticks: i64, target: f64, extend: bool) -> i64 {
     let lo = start
-    // Swing may lengthen the first stroke beyond its written end.
+    // Swing and acciaccatura can exceed their written duration.
     let hi = start + ticks.to_i32()
-    if stroke.length > 1000 {
+    if target < timeline.seconds(s.tempo, start) {
+        hi = start
+        lo = std.num.max(0, start - ticks.to_i32())
+    } else if extend {
         let limit = std.num.max(hi, timeline.ticks())
         while hi < limit && timeline.seconds(s.tempo, hi) < target {
             hi += std.num.min(hi - start, limit - hi)
@@ -93,7 +131,7 @@ priv fn gate_elapsed(s: ms_score.Score, timeline: ms_score.RepeatList, mut play:
     }
     let rest = target - timeline.seconds(s.tempo, lo)
     let rate = s.tempo.tempo(timeline.written(lo)) * s.tempo.speed * ms_score.DIVISION.to_f64()
-    play.timed_length = (lo - start).to_i64() * 1000 + std.num.clamp((rest * rate * 1000.0).round().to_i64(), 0, 1000)
+    (lo - start).to_i64() * 1000 + std.num.clamp((rest * rate * 1000.0).round().to_i64(), 0, 1000)
 }
 
 // NoteRenderer::renderNormalTie / addTiedNote. Standard continuations
@@ -104,7 +142,7 @@ priv fn sustain(s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback,
     let run = pass
     let note = first
     let tick = s.tick(note).ticks()
-    let seconds = chord_seconds(s, tick, play.ticks) * stroke.length.to_f64() / 1000.0
+    let seconds = stroke_seconds(s, play, stroke)
     let total = play.ticks
     let fallback = ms_score.Instrument {}
     loop {
@@ -116,10 +154,13 @@ priv fn sustain(s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback,
             if run + 1 >= timeline.segments.len() || tick.to_i64() + s.actual_ticks(s.parent(note)).ticks().to_i64() != limit.to_i64() { break }
             run += 1
             end = jump_note(s, timeline.measures[timeline.segments[run].first], note, true)
-        } else if !end.ok() || s.tick(end).ticks() <= tick { break }
+        } else if !end.ok() || s.tick(end).ticks() < tick || end == first { break }
         if !end.ok() || !(s.kind(end) is .Note) || !enabled(s, end) { break }
         let chord = s.parent(end)
-        if s.chord_rest(chord).grace != .Normal || played_tremolo(s, chord) { break }
+        // Grace chords share the principal's tick. The continuation
+        // contributes its written duration, not another grace window.
+        if run == pass && s.tick(end).ticks() == tick && s.chord_rest(chord).grace == .Normal && s.chord_rest(s.parent(note)).grace == .Normal { break }
+        if breaks_tie(s, s.parent(note), chord) { break }
         let ticks = s.actual_ticks(chord).ticks().to_i64()
         if ticks <= 0 { break }
         let at = s.tick(end)
