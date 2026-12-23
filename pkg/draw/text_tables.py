@@ -87,10 +87,10 @@ def collect_pairs(lookup, pairs):
                             pairs.setdefault((left, right), value.XAdvance)
 
 
-def ligatures(font, cmap):
+def ligatures(font, cmap, feature='liga'):
     codes = {name: code for code, name in cmap.items()}
     result = {}
-    for sub in subtables(font, 'GSUB', 'liga'):
+    for sub in subtables(font, 'GSUB', feature):
         for first, options in getattr(sub, 'ligatures', {}).items():
             for lig in options:
                 seq = [first, *lig.Component]
@@ -590,6 +590,7 @@ def alpha_rounding():
 
 def generate(module, fonts, pack, signed):
     faces = []
+    kana_pairs = []
     winding = []
     conics = []
     postscript = []
@@ -672,8 +673,16 @@ def generate(module, fonts, pack, signed):
         if fallback:
             cmap = {c: g for c, g in cmap.items() if c in selected}
             bidi_codes.update(cmap)
+        # HarfBuzz composes within an engine run, then applies ccmp. A
+        # handakuten can select an unencoded glyph (e.g. nasal ka).
+        kana = {}
+        if fallback and (0x3099 in cmap or 0x309a in cmap):
+            kana = {(a, b): cmap[c] for c, a, b in decompositions(cmap) if b in (0x3099, 0x309a)}
+            for seq, glyph in ligatures(font, cmap, 'ccmp').items():
+                if len(seq) == 2 and seq[1] in (0x3099, 0x309a):
+                    kana.setdefault(seq, glyph)
         if 'CFF ' in font:
-            masks = contour_winding(font, raw, pack, cmap.values() if fallback else font.getGlyphOrder())
+            masks = contour_winding(font, raw, pack, [*cmap.values(), *kana.values()] if fallback else font.getGlyphOrder())
             if masks:
                 ps_name, = font['CFF '].cff.fontNames
                 winding.append((ps_name, font.reader.tables['CFF '].length, masks))
@@ -693,7 +702,7 @@ def generate(module, fonts, pack, signed):
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
         idx = {g: i for i, (_, g) in enumerate(entries)}
-        extra = set(liga.values())
+        extra = set(liga.values()) | set(kana.values())
         rtl = () if fallback else rtl_features(font)
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
@@ -717,6 +726,8 @@ def generate(module, fonts, pack, signed):
         for g in sorted(extra - idx.keys()):
             idx[g] = len(entries)
             entries.append((0, g))
+        for (a, b), glyph in sorted(kana.items()):
+            kana_pairs.append(pack(ident, 2) + pack(a, 3) + pack(b, 3) + pack(idx[glyph], 3))
         # Keep glyph 0 outside the cmap. It is used for rendering and
         # advance only after fallback fails, never for inFont queries.
         entries.append((0, font.getGlyphName(0)))
@@ -735,7 +746,7 @@ def generate(module, fonts, pack, signed):
             # Preserve both nominal hmtx (Qt bearings) and GDEF mark status.
             # Even a zero-width glyph may be a base, e.g. Hebrew shin dot.
             width = font['hmtx'][g][0]
-            if classes and classes.classDefs.get(g) == 3:
+            if (classes and classes.classDefs.get(g) == 3) or (fallback and not classes and unicodedata.category(chr(code)) == 'Mn'):
                 width = -width - 1
             values = (width, box.x(), -box.bottom(), box.width(), box.height())
             row = ''.join(rows[gid])
@@ -817,6 +828,7 @@ def generate(module, fonts, pack, signed):
             lines.append(f'        {i} => {member},')
     lines += ['        _ => 0', '    }', '}']
     lines += cascade_lines
+    lines.append(f'priv const KANA_PAIRS: str = r"{"".join(kana_pairs)}"')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
     lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])

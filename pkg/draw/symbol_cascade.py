@@ -135,7 +135,7 @@ def cascade(mscore, paths, fallbacks):
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
-    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (KANA, (*LETTERS, *SIGNS, 'Lo', 'Nd'))]:
+    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (KANA, (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn'))]:
         for i, row in probe(mscore, primary, blocks, categories):
             # Keep destinations outside the input block for recover_aliases:
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
