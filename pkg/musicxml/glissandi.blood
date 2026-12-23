@@ -1,0 +1,121 @@
+namespace ms_musicxml
+
+// MusicXML numbers are one-based. Studio also accepts zero for the
+// unnumbered first slot. Keep separate tables per part and notation kind.
+priv fn line_slot(d: Document, node: u64) -> Option<u64> {
+    let number = std.num.parse_i64(d.attr(node, "number")) ?? 1
+    if number < 0 || number > 16 { return .None }
+    .Some(if number == 0 { 0 } else { number.to_u64() - 1 })
+}
+
+@derive(Copy)
+priv struct GlissStart {
+    note: ms_score.ItemId = ms_score.NO_ITEM
+    tick: ms_score.Fraction = ms_score.FRACTION_ZERO
+    node: u64 = 0
+    hidden: bool = false
+}
+
+priv struct NotationState {
+    gliss: [[GlissStart; 16]; 2] = [[GlissStart {}; 16]; 2]
+}
+
+// addGlissandoSlide: retain just a pending start until a stop determines
+// whether the line is a note spanner, a fall, or too long to import.
+priv fn read_gliss(mut s: ms_score.Score, mut state: NotationState, d: Document, node: u64, chord: ms_score.ItemId, note: ms_score.ItemId, tick: ms_score.Fraction, hidden: bool) fails { Error } {
+    let slot = line_slot(d, node) ?? return
+    let kind: u64 = if d.named(node, "slide") { 0 } else { 1 }
+    let start = state.gliss[kind][slot]
+    let ty = d.attr(node, "type")
+    if ty == "start" && !start.note.ok() {
+        state.gliss[kind][slot] = GlissStart { note, tick, node, hidden }
+        return
+    }
+    if ty != "stop" || !start.note.ok() { return }
+    state.gliss[kind][slot] = GlissStart {}
+    let style = d.attr(start.node, "line-type")
+    let wavy = kind == 1 || style == "wavy"
+    if tick == start.tick {
+        let id = s.create(.Chordline, s.track(chord))
+        s.items[id.index()].sub = ms_score.ChordLineType.Fall.index().to_u16()
+        s.put(id, .ChordLineStraight, .Bool(true))
+        if wavy { s.put(id, .ChordLineWavy, .Bool(true)) }
+        s.add(chord, id)
+        return
+    }
+    if tick < start.tick { return }
+    let ticks = advance(tick, start.tick.neg())?
+    if advance(ticks, s.chord_rest(chord).ticks)? >= ms_score.Fraction.new(4, 1) { return }
+    let id = s.create(.Glissando, s.track(start.note))
+    let row = s.at(id)
+    let back = s.at(note)
+    s.spans[row] = ms_score.Spanner { tick: start.tick, ticks, anchor: .Note, start: start.note, end: note,
+        track2: s.track(note).to_u16(), next_back: s.notes[back].spanners_back }
+    s.notes[back].spanners_back = id
+    s.add(start.note, id)
+    if start.hidden { s.put(id, .Visible, .Bool(false)) }
+    read_color(mut s, id, d.attr(start.node, "color"))
+    let line = ms_score.LineType.from_name(style) ?? .Solid
+    let shape: ms_score.GlissandoType = if wavy { .Wavy } else { .Straight }
+    let playback = s.instrument(s.staff_of(start.note), start.tick).glissando
+    s.put(id, .LineStyle, .Int(line.to_int()))
+    s.put(id, .GlissType, .Int(shape.to_int()))
+    s.put(id, .GlissStyle, .Int(playback.to_int()))
+    s.put(id, .GlissText, .Str(d.text(start.node)))
+}
+
+// GlissandoHandler numbers by starting note, independently for straight
+// and wavy lines. Starts are visited before stops on the same note.
+priv fn write_gliss(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, start: bool, mut state: Notations) {
+    let note = s.spanner(id).start
+    if !note.ok() { return }
+    let wavy = s.get_int(id, .GlissType) == ms_score.GlissandoType.Wavy.to_int()
+    let kind: u64 = if wavy { 1 } else { 0 }
+    let slot = w.gliss[kind].len()
+    for i in 0..w.gliss[kind].len() {
+        let current = w.gliss[kind][i]
+        if current == note {
+            w.gliss[kind][i] = ms_score.NO_ITEM
+            if start { return }
+            slot = i
+            break
+        }
+        if start && !current.ok() && slot == w.gliss[kind].len() { slot = i }
+    }
+    if slot == w.gliss[kind].len() { return }
+    if start { w.gliss[kind][slot] = note }
+    let tag = if wavy { "glissando" } else { "slide" }
+    let line = ms_score.LineType.from_int(s.get_int(id, .LineStyle)) ?? .Solid
+    open_notations(mut state, mut w, s.is_visible(id), "")
+    opening(mut w, tag)
+    attribute(mut w, "line-type", if wavy { "wavy" } else { line.name() })
+    attribute(mut w, "number", "${slot + 1}")
+    attribute(mut w, "type", if start { "start" } else { "stop" })
+    if start {
+        write_color(mut w, s.color(id))
+        mark_position(mut w, s, id)
+        let text = s.get_str(id, .GlissText)
+        if !text.is_empty() && s.get_bool(id, .GlissShowText) { return content(mut w, tag, text) }
+    }
+    w.buf.push_str("/>\n")
+}
+
+test "testArpGliss3: independent numbered lines keep their note anchors through native saving" {
+    let pitch = "<pitch><step>C</step><octave>4</octave></pitch><type>quarter</type>"
+    let starts = "<slide number='3' type='start' line-type='dashed'/><glissando number='3' type='start' color='#12AB34'>gliss.</glissando>"
+    let ends = "<slide number='3' type='stop'/><glissando number='3' type='stop'/>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><note>$pitch<notations>$starts</notations></note><note>$pitch<notations>$ends</notations></note></measure></part></score-partwise>")?
+    let copy = ms_mscx.read_mscx(ms_mscx.write_mscx(s))?
+    let xml = std.text.from_utf8(encode(copy, ExportOptions { debug: true })?)?
+    assert xml.contains("<slide line-type=\"dashed\" number=\"1\" type=\"start\"/>")
+    assert xml.contains("<glissando line-type=\"wavy\" number=\"1\" type=\"start\" color=\"#12AB34\">gliss.</glissando>")
+    assert xml.split("type=\"stop\"").len() == 3
+}
+
+test "testGlissFall: coincident stops become straight falls, not zero-length spanners" {
+    let line = "<glissando type='start'/><glissando type='stop'/>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><note><pitch><step>C</step><octave>4</octave></pitch><type>quarter</type><notations>$line</notations></note></measure></part></score-partwise>")?
+    assert s.spans.is_empty()
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert xml.contains("<falloff line-shape=\"straight\" line-type=\"wavy\"/>")
+}
