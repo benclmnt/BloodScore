@@ -1,10 +1,82 @@
 namespace ms_musicxml
 
 @derive(Copy)
-priv struct TupletRun {
-    group: ms_score.ItemId = ms_score.NO_ITEM
+priv struct TupletClock {
+    voice: i64
+    last: u64 = 0
+    ratio: ms_score.Fraction = ms_score.Fraction { num: 1 }
+    length: ms_score.Fraction = ms_score.FRACTION_ZERO
     implicit: bool = false
     smallest: ms_score.Fraction = ms_score.FRACTION_ZERO
+    filled: bool = false
+}
+
+// MusicXmlTupletState::missingTupletDuration: factor powers of two out of
+// the reduced duration, then normalize the remainder to (1/2, 1]. A
+// remainder already greater than one (e.g. 3/4 -> 3) is never padded.
+priv fn missing_tuplet(length: ms_score.Fraction) -> ms_score.Fraction fails { Error } {
+    if length.num <= 0 { return ms_score.FRACTION_ZERO }
+    let reduced = length.reduced()
+    let n = reduced.num.to_i64()
+    let d = reduced.den.to_i64()
+    let num: i64 = 1
+    let den: i64 = 1
+    while n % 2 == 0 { n /= 2; num *= 2 }
+    while d % 2 == 0 { d /= 2; den *= 2 }
+    while n * 2 <= d { n *= 2; den *= 2 }
+    if n >= d { return ms_score.FRACTION_ZERO }
+    advance(ms_score.Fraction.new(num.to_i32(), den.to_i32()).reduced(), reduced.neg())?
+}
+
+// Record the closing action on the last member. Pass 1 must know about
+// the inserted rest before positioning the following note, not just when
+// constructing the score in pass 2.
+priv fn close_tuplet(mut tags: Vec<TimedTag>, t: TupletClock, fill: bool) -> ms_score.Fraction fails { Error } {
+    tags[t.last].tuplet_end = true
+    let missing = if fill { missing_tuplet(t.length)? } else { ms_score.FRACTION_ZERO }
+    if missing.is_zero() { return missing }
+    let a = ms_score.Fraction.new(missing.num, t.ratio.den).reduced()
+    let b = ms_score.Fraction.new(t.ratio.num, missing.den).reduced()
+    if a.num > std.i32.MAX / b.num || a.den > std.i32.MAX / b.den { fail .TooLarge }
+    if ms_score.Duration.exact(a.mul(b)) is .Some(rest) {
+        tags[t.last].tuplet_rest = rest
+        return missing
+    }
+    ms_score.FRACTION_ZERO
+}
+
+priv fn plan_tuplet(mut clocks: Vec<TupletClock>, mut tags: Vec<TimedTag>, d: Document) -> (ms_score.Fraction, ms_score.Fraction) fails { Error } {
+    let current = tags.len() - 1
+    let r = tags[current].rhythm
+    let voice = tags[current].voice
+    let node = tags[current].node
+    let ratio = r.ratio.inverse()
+    let before = ms_score.FRACTION_ZERO
+    let after = ms_score.FRACTION_ZERO
+    let index: u64 = 0
+    while index < clocks.len() && clocks[index].voice != voice { index += 1 }
+    let mark = if ratio.num != ratio.den { d.attr(d.child(d.child(node, "notations"), "tuplet"), "type") } else { "" }
+    if index < clocks.len() && (mark == "start" || !clocks[index].ratio.identical(ratio)) {
+        before = close_tuplet(mut tags, clocks[index], !clocks[index].filled)?
+        let _ = clocks.remove(index) ?? fail .BadPart
+        index = clocks.len()
+    }
+    if ratio.num == ratio.den { return (before, after) }
+    if index == clocks.len() { clocks.push(TupletClock { voice, ratio, implicit: mark != "start" }) }
+    let t = clocks[index]
+    t.last = current
+    t.length = advance(t.length, r.length)?
+    let unit = r.written.ty.fraction().div_int(1 << r.written.dots)
+    if unit.num > 0 && (t.smallest.is_zero() || unit < t.smallest) { t.smallest = unit }
+    let normal = ms_score.DurationType.from_name(d.value(d.child(node, "time-modification"), "normal-type")) ?? .VInvalid
+    let base = if normal.fraction().num > 0 { normal.fraction() } else { t.smallest }
+    t.filled = base.num > 0 && t.length >= base.mul_int(ratio.den)
+    clocks[index] = t
+    if mark == "stop" || (t.implicit && t.filled) {
+        after = close_tuplet(mut tags, t, ratio.num > ratio.den && !t.filled)?
+        let _ = clocks.remove(index) ?? fail .BadPart
+    }
+    (before, after)
 }
 
 priv fn read_tuplet_style(mut s: ms_score.Score, id: ms_score.ItemId, d: Document, node: u64) {
@@ -25,50 +97,51 @@ priv fn read_tuplet_style(mut s: ms_score.Score, id: ms_score.ItemId, d: Documen
     }
 }
 
-// Compute baseLen on every termination path, including a missing stop
-// followed by a new start, an ordinary note, or the barline.
-priv fn finish_tuplet(mut s: ms_score.Score, mut run: TupletRun) {
-    if !run.group.ok() { return }
-    let row = s.at(run.group)
+priv fn finish_tuplet(mut s: ms_score.Score, mut group: ms_score.ItemId) {
+    if !group.ok() { return }
+    let row = s.at(group)
     let base = s.tuplets[row].ticks.div_int(s.tuplets[row].ratio.den)
     if ms_score.Duration.exact(base) is .Some(duration) {
         s.tuplets[row].base = duration.ty
         s.tuplets[row].base_dots = duration.dots.to_u8()
     }
-    run.group = ms_score.NO_ITEM
+    group = ms_score.NO_ITEM
 }
 
-// MusicXmlTupletState::isTupletFilled, expressed in score time. Each dot
-// halves the smallest counting unit. An explicit group continues to its
-// stop, even when the number of chords exceeds actual-notes.
-priv fn import_tuplet(mut s: ms_score.Score, mut run: TupletRun, id: ms_score.ItemId, tag: TimedTag, d: Document) fails { Error } {
+priv fn import_tuplet(mut s: ms_score.Score, mut group: ms_score.ItemId, id: ms_score.ItemId, tag: TimedTag, d: Document) fails { Error } {
     let ratio = tag.rhythm.ratio.inverse()
-    if ratio.num == ratio.den { finish_tuplet(mut s, mut run); return }
-    let node = d.child(d.child(tag.node, "notations"), "tuplet")
-    let mark = d.attr(node, "type")
-    if !run.group.ok() || mark == "start" || !ratio.identical(s.tuplet(run.group).ratio) {
-        finish_tuplet(mut s, mut run)
-        let track = s.track(id)
-        run = TupletRun { group: s.create(.Tuplet, track), implicit: mark != "start" }
-        let row = s.at(run.group)
+    if ratio.num == ratio.den { finish_tuplet(mut s, mut group); return }
+    let track = s.track(id)
+    if !group.ok() || !ratio.identical(s.tuplet(group).ratio) {
+        finish_tuplet(mut s, mut group)
+        group = s.create(.Tuplet, track)
+        let row = s.at(group)
         let tick = s.tick(id)
         s.tuplets[row] = ms_score.Tuplet { ratio, tick, base: tag.rhythm.written.ty }
-        if node != 0 { read_tuplet_style(mut s, run.group, d, node) }
+        let node = d.child(d.child(tag.node, "notations"), "tuplet")
+        if node != 0 { read_tuplet_style(mut s, group, d, node) }
         let measure = s.measure_of(id)
-        s.add(measure, run.group)
+        s.add(measure, group)
     }
-    s.add_to_tuplet(run.group, id)
-    let row = s.at(run.group)
+    s.add_to_tuplet(group, id)
+    let row = s.at(group)
     let length = advance(s.tuplets[row].ticks, tag.rhythm.length)?
+    let rest = tag.tuplet_rest
+    if rest.is_valid() {
+        let m = s.measure_of(id)
+        let at = advance(s.tuplets[row].tick.sub(s.measure(m).tick), length)?
+        let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, at)
+        if !s.el(seg, track).ok() {
+            let extra = s.create(.Rest, track)
+            let cr = s.at(extra)
+            s.chord_rests[cr] = ms_score.ChordRest { ticks: rest.fraction(), ty: rest.ty, dots: rest.dots.to_u8() }
+            s.add(seg, extra)
+            s.add_to_tuplet(group, extra)
+            length = advance(length, rest.fraction().div(ratio))?
+        }
+    }
     s.tuplets[row].ticks = length
-    if mark == "stop" { finish_tuplet(mut s, mut run); return }
-    if !run.implicit { return }
-    let written = tag.rhythm.written
-    let unit = written.ty.fraction().div_int(1 << written.dots)
-    if unit.num > 0 && (run.smallest.is_zero() || unit < run.smallest) { run.smallest = unit }
-    let normal = ms_score.DurationType.from_name(d.value(d.child(tag.node, "time-modification"), "normal-type")) ?? .VInvalid
-    let base = if normal.fraction().num > 0 { normal.fraction() } else { run.smallest }
-    if base.num > 0 && length >= base.mul_int(ratio.den) { finish_tuplet(mut s, mut run) }
+    if tag.tuplet_end { finish_tuplet(mut s, mut group) }
 }
 
 // determineTupletNormalTicks only emits a normal type for a mixed group
@@ -161,6 +234,19 @@ priv fn write_tuplet_start(mut w: Writer, s: ms_score.Score, group: ms_score.Ite
         end(mut w, tag)
     }
     end(mut w, "tuplet")
+}
+
+test "testTuplets6: padding before a regular note or after a stop moves the next onset exactly once" {
+    let note = "<note><rest/><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification>"
+    for stop in ["", "<notations><tuplet type='stop'/></notations>"] {
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>${note}<notations><tuplet type='start'/></notations></note>$note$stop</note><note><rest/><type>quarter</type></note></measure></part></score-partwise>")?
+        let extra = s.tuplets[0].last_el
+        assert s.chord_rests.len() == 4 && s.chord_rest(extra).ty is .VEighth
+        assert s.tick(extra) == ms_score.Fraction.new(1, 6) && s.actual_ticks(extra) == ms_score.Fraction.new(1, 12)
+        assert s.tick(s.next_chord_rest(extra)) == ms_score.Fraction.new(1, 4)
+    }
+    assert missing_tuplet(ms_score.Fraction.new(4, 9))? == ms_score.Fraction.new(1, 18)
+    assert missing_tuplet(ms_score.Fraction.new(3, 4))?.is_zero()
 }
 
 test "testTuplets8: nested time modification does not cancel factors and both boundaries are outermost first" {
