@@ -182,6 +182,14 @@ void studio_ink_page(uint64_t num, const Mark *marks, uint64_t n, const uint32_t
     g_changed = true;
 }
 
+void studio_ink_tint(uint64_t num, uint64_t first, uint64_t count, uint32_t color) {
+    StudioPage *p = g_pages[@(num)];
+    if (!p || first + count > p->count) return;
+    Mark *marks = p->marks.contents;   // no render is under way: each one is waited for
+    for (uint64_t i = first; i < first + count; i++) marks[i].color = color;
+    g_changed = true;
+}
+
 void studio_ink_drop(uint64_t num) {
     [g_pages removeObjectForKey:@(num)];
     g_changed = true;
@@ -226,13 +234,15 @@ static void draw(id<MTLRenderCommandEncoder> enc, Place place, id<MTLBuffer> mar
 // Colours: behind the pages, paper. Returns the slot that shows the result: the last one if nothing changed,
 // 0 on failure.
 uint32_t studio_ink_render(float scale, const uint32_t *colors, uint64_t color_len,
-                           const uint64_t *ids, uint64_t id_len, const float *places, uint64_t place_len) {
+                           const uint64_t *ids, uint64_t id_len, const float *places, uint64_t place_len,
+                           const Mark *over, uint64_t over_len) {
     if (color_len < 2 || place_len < id_len * 4 || !g_views[0]) return 0;
     @autoreleasepool {
         NSMutableData *now = [NSMutableData dataWithBytes:&scale length:4];
         [now appendBytes:colors length:8];
         [now appendBytes:ids length:id_len * 8];
         [now appendBytes:places length:place_len * 4];
+        if (over_len) [now appendBytes:over length:over_len * sizeof(Mark)];
         if (!g_changed && [now isEqualToData:g_last]) return g_turn + 1;
         g_turn = (g_turn + 1) % TARGETS;
         id<MTLTexture> target = g_targets[g_turn];
@@ -258,6 +268,7 @@ uint32_t studio_ink_render(float scale, const uint32_t *colors, uint64_t color_l
             StudioPage *p = g_pages[@(ids[i])];
             if (p) draw(enc, (Place){ { r[0], r[1] }, { w, h }, scale, 0 }, p->marks, p->words, p->count);
         }
+        if (over_len) draw(enc, (Place){ { 0, 0 }, { w, h }, 1, 0 }, buffer(over, over_len * sizeof(Mark)), none, over_len);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];   // the window's queue samples the texture next

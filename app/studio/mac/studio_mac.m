@@ -186,7 +186,7 @@ void studio_open_panel(const uint8_t *exts, uint64_t exts_len, const uint8_t *di
     });
 }
 
-// Asks where to save; posts MSG_SAVE with `tag` (one byte) and the path.
+// Asks where to save; posts MSG_SAVE with `tag` (one byte) and the path, empty when cancelled.
 void studio_save_panel(const uint8_t *path, uint64_t path_len, const uint8_t *exts, uint64_t exts_len, uint64_t tag) {
     NSString *initial = str(path, path_len);
     NSSavePanel *panel = [NSSavePanel savePanel];
@@ -194,9 +194,8 @@ void studio_save_panel(const uint8_t *path, uint64_t path_len, const uint8_t *ex
     panel.nameFieldStringValue = initial.lastPathComponent;
     if (initial.isAbsolutePath) panel.directoryURL = [NSURL fileURLWithPath:initial.stringByDeletingLastPathComponent];
     present_panel(panel, ^(NSModalResponse r) {
-        if (r != NSModalResponseOK) return;
         NSMutableData *d = [NSMutableData dataWithBytes:&(uint8_t){ (uint8_t)tag } length:1];
-        [d appendData:[panel.URL.path dataUsingEncoding:NSUTF8StringEncoding]];
+        if (r == NSModalResponseOK) [d appendData:[panel.URL.path dataUsingEncoding:NSUTF8StringEncoding]];
         post(MSG_SAVE, d.bytes, d.length);
     });
 }

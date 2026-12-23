@@ -1,0 +1,335 @@
+/// What lies where on the canvas (`NotationInteraction::hitElement`, `Score::getPosition`,
+/// `ScoreRangeUtilities::boundingArea`). Everything is found by walking the flat arrays of a page's layout.
+namespace studio
+
+/// Something under the pointer: an element, or an empty measure when `el` is `ms_layout.NONE`.
+@derive(Copy, Eq)
+pub struct Hit {
+    pub item: ms_score.ItemId
+    pub staff: u64
+    pub sys: u64
+    pub bar: u64
+    pub el: u32
+}
+
+/// The page and place on it of a canvas point.
+pub fn on_page(c: Canvas, p: ms_geom.Point) -> Option<(u64, ms_geom.Point)> {
+    let .Some(page) = c.page_under(p) else { return .None }
+    .Some((page, p.sub(c.page_at(page))))
+}
+
+/// The page and system a bar is in.
+pub fn system_of(l: ms_layout.Layout, bar: u64) -> Option<(u64, u64)> {
+    let sys = std.slice.partition_point(l.systems) { v => v.last <= bar }
+    let page = std.slice.partition_point(l.pages) { p => p.last <= sys }
+    if sys < l.systems.len() && page < l.pages.len() { .Some((page, sys)) } else { .None }
+}
+
+/// The bar that `tick` falls in.
+pub fn bar_at(l: ms_layout.Layout, tick: ms_score.Fraction) -> Option<u64> {
+    let i = std.slice.partition_point(l.bars) { b => b.tick <= tick }
+    while i > 0 {
+        i -= 1
+        if !l.bars[i].frame { return .Some(i) }
+    }
+    .None
+}
+
+/// The box of an element on its page.
+fn el_box(sys: ms_layout.System, bar: ms_layout.Bar, e: ms_layout.El) -> ms_geom.Rect { e.bbox.translated(ms_layout.el_origin(sys, bar, e)) }
+
+fn el_touches(sys: ms_layout.System, bar: ms_layout.Bar, e: ms_layout.El, r: ms_geom.Rect) -> bool {
+    let local = r.translated(ms_layout.el_origin(sys, bar, e).mul(-1.0))
+    if e.nrects == 0 { return touches(e.bbox, local) }
+    for i in e.rects..e.rects + e.nrects { if touches(bar.rects[i], local) { return true } }
+    false
+}
+
+/// Overlaps, edges included, also when either has no extent.
+fn touches(a: ms_geom.Rect, b: ms_geom.Rect) -> bool {
+    a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h
+}
+
+/// `elementIsLess`: whether `b` lies over `a`.
+fn is_under(a: ms_layout.El, b: ms_layout.El) -> bool {
+    if a.kind is .Note && b.kind is .Stem | .Hook { return false }
+    if b.kind is .Note && a.kind is .Stem | .Hook { return true }
+    if a.kind is .Stem && b.kind is .Hook { return false }
+    if b.kind is .Stem && a.kind is .Hook { return true }
+    if a.kind == b.kind { a.track < b.track } else { a.kind.to_int() < b.kind.to_int() }
+}
+
+/// The elements at `at` on a page, the topmost last; without any, those `width` around it.
+pub fn hits(s: ms_score.Score, l: ms_layout.Layout, page: u64, at: ms_geom.Point, width: f64) -> Vec<Hit> {
+    let near = ms_geom.Rect { x: at.x - width, y: at.y - width, w: 3.0 * width, h: 3.0 * width }
+    for r in [ms_geom.Rect { x: at.x, y: at.y }, near] {
+        let found: Vec<Hit> = []
+        for i in l.pages[page].first..l.pages[page].last {
+            let sys = l.systems[i]
+            if sys.frame { continue }
+            for n in sys.first..sys.last {
+                let bar = l.bars[n]
+                if bar.frame { continue }
+                for k in 0..bar.els.len() {
+                    let e = bar.els[k]
+                    if !e.item.ok() || !sys.staves[e.staff].show || !e.is(ms_layout.EL_VISIBLE) { continue }
+                    if !el_touches(sys, bar, e, r) { continue }
+                    let staff = s.item(e.item).track.to_u64() / ms_score.VOICES
+                    let hit = Hit { item: e.item, staff, sys: i, bar: n, el: k.to_u32() }
+                    let to = found.len()
+                    while to > 0 && is_under(e, l.bars[found[to - 1].bar].els[found[to - 1].el]) { to -= 1 }
+                    let _ = try found.insert(to, hit)
+                }
+            }
+        }
+        if !found.is_empty() { return found }
+    }
+    []
+}
+
+/// The staff lines at `at` (`hitMeasure`).
+pub fn measure_hit(l: ms_layout.Layout, page: u64, at: ms_geom.Point) -> Option<Hit> {
+    for i in l.pages[page].first..l.pages[page].last {
+        let sys = l.systems[i]
+        if sys.frame { continue }
+        for n in sys.first..sys.last {
+            let bar = l.bars[n]
+            let x = at.x - sys.x - bar.x
+            if bar.frame || x < 0.0 || x >= bar.width { continue }
+            for staff in 0..bar.staves {
+                if !sys.staves[staff].show { continue }
+                let f = bar.faces[staff]
+                let room = if f.lines <= 1 { f.spatium } else { 0.0 }
+                let y = at.y - sys.y - sys.staves[staff].y - f.y_offset * f.spatium
+                if y >= -room && y <= f.height() + room { return .Some(Hit { item: bar.item, staff, sys: i, bar: n, el: ms_layout.NONE }) }
+            }
+        }
+    }
+    .None
+}
+
+/// Where a click enters a note: the segment, staff and line there (`Score::getPosition`).
+@derive(Copy)
+pub struct Spot {
+    pub seg: ms_score.ItemId
+    pub staff: u64
+    /// Half spaces from the top line down.
+    pub line: i32
+    pub sys: u64
+    pub bar: u64
+    pub at: u32
+}
+
+/// How much of the space between two staves belongs to the upper one, given the staff input is on.
+priv fn share(staff: u64, below: u64, input: u64) -> f64 {
+    if staff == input { 0.75 } else if below == input { 0.25 } else { 0.5 }
+}
+
+pub fn spot_at(s: ms_score.Score, l: ms_layout.Layout, page: u64, at: ms_geom.Point, input: ms_edit.Input) -> Option<Spot> {
+    let home = input.track / ms_score.VOICES
+    let voice = input.track % ms_score.VOICES
+    let here: Option<u64> = if bar_at(l, input.tick) is .Some(b) && system_of(l, b) is .Some((_, sys)) { .Some(sys) } else { .None }
+    let (first, last) = (l.pages[page].first, l.pages[page].last)
+    for i in first..last {
+        let sys = l.systems[i]
+        if sys.frame { continue }
+        let below: Option<u64> = for j in i + 1..last { if !l.systems[j].frame { break .Some(j) } } else { .None }
+        if below is .Some(j) {
+            let foot = sys.y + sys.height
+            let gap = l.systems[j].y - foot
+            let part = if here == .Some(i) { 0.75 } else if here == below { 0.25 } else { 0.5 }
+            if at.y > foot + gap * part { continue }
+        }
+        for n in sys.first..sys.last {
+            let bar = l.bars[n]
+            let x = at.x - sys.x - bar.x
+            if bar.frame || x >= bar.width { continue }
+            let y = at.y - sys.y
+            let staff = staff_at(sys, y, home)
+            let f = bar.faces[staff]
+            let base = sys.staves[staff].y + f.y_offset * f.spatium
+            let line = ((y - base) / f.step()).round().to_i32() - f.step_offset
+            let track = staff * ms_score.VOICES + voice
+            let best: Option<Spot> = .None
+            let from = 0.0
+            let free = bar.tick
+            for k in bar.order {
+                let g = bar.segs[k]
+                if !g.is_chord_rest() || !g.item.ok() { continue }
+                let cr = s.el(g.item, track)
+                let tick = bar.tick.add(g.rtick)
+                if !cr.ok() && !(voice > 0 && tick == free) { continue }
+                if cr.ok() { free = tick.add(s.chord_rest(cr).ticks) }
+                if best.is_some() && x < (from + g.x) * 0.5 { break }
+                from = g.x
+                best = .Some(Spot { seg: g.item, staff, line, sys: i, bar: n, at: k })
+            }
+            return best
+        }
+    }
+    .None
+}
+
+/// The staff at height `y` in a system.
+priv fn staff_at(sys: ms_layout.System, y: f64, input: u64) -> u64 {
+    let on: u64 = 0
+    let any = false
+    for i in 0..sys.staves.len() {
+        if !sys.staves[i].show { continue }
+        if any {
+            let foot = sys.staves[on].bottom()
+            if y < foot + (sys.staves[i].top - foot) * share(on, i, input) { return on }
+        }
+        on = i
+        any = true
+    }
+    on
+}
+
+/// The boxes around a range selection, one per system, in canvas units.
+pub fn range_boxes(l: ms_layout.Layout, c: Canvas, r: ms_edit.Selection) -> Vec<ms_geom.Rect> {
+    let out: Vec<ms_geom.Rect> = []
+    let .Some(first) = bar_at(l, r.from) else { return out }
+    let .Some((page, sys)) = system_of(l, first) else { return out }
+    for i in sys..l.systems.len() {
+        while i >= l.pages[page].last { page += 1 }
+        let v = l.systems[i]
+        if v.frame { continue }
+        if l.bars[v.first].tick >= r.to { break }
+        if range_box(l, v, r) is .Some(b) { out.push(b.translated(c.page_at(page))) }
+    }
+    out
+}
+
+priv fn range_box(l: ms_layout.Layout, sys: ms_layout.System, r: ms_edit.Selection) -> Option<ms_geom.Rect> {
+    let top: Option<u64> = for i in r.staff..sys.staves.len() { if sys.staves[i].show { break .Some(i) } } else { .None }
+    let .Some(a) = top else { return .None }
+    let b = a
+    for i in a..r.staff_end { if sys.staves[i].show { b = i } }
+    let left: Option<f64> = .None
+    let right: f64 = 0.0
+    let faces: (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for n in sys.first..sys.last {
+        let bar = l.bars[n]
+        if bar.frame || bar.end_tick() <= r.from || bar.tick >= r.to { continue }
+        for k in bar.order {
+            let g = bar.segs[k]
+            let tick = bar.tick.add(g.rtick)
+            if !g.enabled || tick < r.from || tick >= r.to { continue }
+            if left.is_none() {
+                left = .Some(sys.x + bar.x + if g.rtick.is_zero() { 0.0 } else { g.x })
+                let (f, z) = (bar.faces[a], bar.faces[b])
+                let full = 4.0 * f.spatium
+                faces = (0.5 * std.num.max(full - f.height(), 0.0), z.height() + 0.5 * std.num.max(full - z.height(), 0.0), 0.5 * f.spatium)
+            }
+            right = std.num.max(right, sys.x + bar.x + g.x + g.width)
+        }
+    }
+    let .Some(x) = left else { return .None }
+    let y = sys.y + sys.staves[a].y - faces.0 - faces.2
+    .Some(ms_geom.Rect { x, y, w: right - x, h: sys.y + sys.staves[b].y + faces.1 + faces.2 - y })
+}
+
+/// The playback cursor at written tick `tick` (`PlaybackCursor::resolveCursorRectByTick`), in canvas units.
+pub fn play_cursor(s: ms_score.Score, l: ms_layout.Layout, c: Canvas, tick: i64) -> Option<ms_geom.Rect> {
+    let .Some(n) = bar_at(l, ms_score.Fraction.from_ticks(tick.to_i32())) else { return .None }
+    let .Some((page, i)) = system_of(l, n) else { return .None }
+    let bar = l.bars[n]
+    let sys = l.systems[i]
+    let start = bar.tick.ticks().to_i64()
+    let x: f64 = 0.0
+    let from: (i64, f64) = (start, 0.0)
+    let to: (i64, f64) = (bar.end_tick().ticks().to_i64(), bar.width)
+    for k in bar.order {
+        let g = bar.segs[k]
+        if !g.enabled || !g.visible { continue }
+        let t = start + g.rtick.ticks().to_i64()
+        if g.is(ms_score.SEG_END_BAR_LINE) { to = (t, g.x) }
+        if !g.is_chord_rest() { continue }
+        if t <= tick { from = (t, g.x) } else {
+            to = (t, g.x)
+            break
+        }
+    }
+    if to.0 > from.0 { x = from.1 + (to.1 - from.1) * (tick - from.0).to_f64() / (to.0 - from.0).to_f64() }
+    let sp = s.style.spatium()
+    let foot: f64 = 0.0
+    for v in sys.staves { if v.show { foot = v.bottom() } }
+    .Some(ms_geom.Rect { x: sys.x + bar.x + x - sp, y: sys.y - 3.0 * sp, w: 0.4 * sp, h: foot + 6.0 * sp }.translated(c.page_at(page)))
+}
+
+/// The cursor of note input (`NotationNoteInput::cursorRect`), in canvas units.
+pub fn input_cursor(s: ms_score.Score, l: ms_layout.Layout, c: Canvas, input: ms_edit.Input) -> Option<ms_geom.Rect> {
+    let .Some(n) = bar_at(l, input.tick) else { return .None }
+    let .Some((page, i)) = system_of(l, n) else { return .None }
+    let bar = l.bars[n]
+    let sys = l.systems[i]
+    let staff = input.track / ms_score.VOICES
+    if staff >= bar.staves { return .None }
+    let f = bar.faces[staff]
+    let sp = s.style.spatium()
+    let before: Option<f64> = .None
+    for k in bar.order {
+        let g = bar.segs[k]
+        if !g.is_chord_rest() { continue }
+        let own = content(bar, k, input.track)
+        if bar.tick.add(g.rtick) < input.tick {
+            if own is .Some((_, right)) && right > 0.0 { before = .Some(g.x + right) }
+            continue
+        }
+        let (left, right) = own ?? (0.0, 0.0)
+        let x = g.x + left + std.num.max(s.style.mm(.BarNoteDistance) - g.x, 0.0)
+        let w = if right > left { right - left } else { HEAD_WIDTH * f.spatium }
+        let side = 0.5 * sp
+        if before is .Some(b) { side = std.num.min(side, (x - b) * 0.5) }
+        let margin = 0.75 * f.spatium
+        let y = sys.y + sys.staves[staff].y + f.y_offset * f.spatium - margin
+        return .Some(ms_geom.Rect { x: sys.x + bar.x + x - side, y, w: w + 2.0 * side, h: f.height() + 2.0 * margin }.translated(c.page_at(page)))
+    }
+    .None
+}
+
+/// Width of a black notehead in spaces, for a segment without anything on the track.
+priv const HEAD_WIDTH: f64 = 1.18
+
+/// How far the notes, flag or rest of a track reach from segment `seg`.
+priv fn content(bar: ms_layout.Bar, seg: u32, track: u64) -> Option<(f64, f64)> {
+    let out: Option<(f64, f64)> = .None
+    for e in bar.els {
+        if e.seg != seg || e.track.to_u64() != track || !(e.kind is .Note | .Hook | .Rest) || e.is(ms_layout.EL_FULL_REST) { continue }
+        let (a, b) = (e.pos.x + e.bbox.x, e.pos.x + e.bbox.x + e.bbox.w)
+        out = if out is .Some((x, y)) { .Some((std.num.min(x, a), std.num.max(y, b))) } else { .Some((a, b)) }
+    }
+    out
+}
+
+/// The box of `item` on the canvas, if it is drawn.
+pub fn item_box(s: ms_score.Score, l: ms_layout.Layout, c: Canvas, item: ms_score.ItemId) -> Option<ms_geom.Rect> {
+    let .Some(n) = bar_at(l, s.tick(item)) else { return .None }
+    let .Some((page, i)) = system_of(l, n) else { return .None }
+    for e in l.bars[n].els {
+        if e.item == item { return .Some(el_box(l.systems[i], l.bars[n], e).translated(c.page_at(page))) }
+    }
+    .None
+}
+
+/// The items wholly inside `r`, in canvas units (`Score::lassoSelect`).
+pub fn items_in(l: ms_layout.Layout, c: Canvas, r: ms_geom.Rect) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let (lo, hi) = c.pages_in(r)
+    for page in lo..hi {
+        let local = r.translated(c.page_at(page).mul(-1.0))
+        for i in l.pages[page].first..l.pages[page].last {
+            let sys = l.systems[i]
+            if sys.frame { continue }
+            for n in sys.first..sys.last {
+                let bar = l.bars[n]
+                if bar.frame || sys.x + bar.x > local.right() || sys.x + bar.x + bar.width < local.x { continue }
+                for e in bar.els {
+                    if e.item.ok() && e.is(ms_layout.EL_VISIBLE) && sys.staves[e.staff].show && local.contains_rect(el_box(sys, bar, e)) { out.push(e.item) }
+                }
+            }
+        }
+    }
+    out
+}

@@ -2,12 +2,27 @@
 /// when they come into view, so opening a long score costs no more than its first page.
 namespace studio
 
+/// Where an element of a page is among its marks, and the colours it has and shows.
+@derive(Copy)
+pub struct Tint { pub bar: u32, pub el: u32, pub first: u32, pub count: u32, pub color: u32, pub shown: u32 }
+
+/// A page as the GPU holds it.
+pub struct Sheets {
+    pub inked: bool = false
+    pub tints: Vec<Tint> = []
+    /// The selection its colours show (`Engraving.picks`).
+    pub picks: u64 = 0
+}
+
 pub struct Engraving {
     pub layout: ms_layout.Layout = ms_layout.Layout { flow: [], bars: [] }
-    /// By page.
-    pub inked: Vec<bool> = []
+    pub pages: Vec<Sheets> = []
     /// The score changed since it was laid out.
     pub stale: bool = true
+    /// Counts selections; `picked` is the last one taken in, and `marked` tells for each item if it's in.
+    priv picks: u64 = 0
+    priv picked: ms_edit.Selection = ms_edit.Selection {}
+    priv marked: Vec<bool> = []
 }
 
 /// Lays the shown score out again if it changed, and paints the pages in view that need it; true when
@@ -22,42 +37,163 @@ pub fn engrave(mut s: App, mut glyphs: Glyphs) -> bool needs { InkHost, std.sys.
         let layout = ms_layout.lay_out(s.docs[ix].editor.s())
         let size = ms_layout.page_size(s.docs[ix].editor.s().style)
         s.set_layout(ix, move layout, size)
-        if s.trace { std.sys.Stdio.eprintln("layout: ${(std.perf.now_ns() - t0) / 1000} µs, ${s.docs[ix].pages.inked.len()} pages") }
+        if s.trace { std.sys.Stdio.eprintln("layout: ${(std.perf.now_ns() - t0) / 1000} µs, ${s.docs[ix].pages.pages.len()} pages") }
     }
     if !s.docs[ix].view.is_ready() { return worked }
+    s.follow()
+    s.docs[ix].take_selection()
     let (lo, hi) = s.docs[ix].view.canvas.pages_in(s.docs[ix].view.visible())
     let painted: u64 = 0
     let t0 = std.perf.now_ns()
     for page in lo..hi {
-        if s.docs[ix].pages.inked[page] { continue }
-        ink_page(mut glyphs, s.docs[ix], page)
-        s.docs[ix].pages.inked[page] = true
-        painted += 1
+        if !s.docs[ix].pages.pages[page].inked {
+            let tints = ink_page(mut glyphs, s.docs[ix], page)
+            s.docs[ix].pages.pages[page] = Sheets { inked: true, tints }
+            painted += 1
+        }
+        worked = s.docs[ix].tint_page(page) || worked
     }
     if painted > 0 && s.trace { std.sys.Stdio.eprintln("ink: ${(std.perf.now_ns() - t0) / 1000} µs, $painted pages") }
     worked || painted > 0
 }
 
-priv fn ink_page(mut glyphs: Glyphs, d: Doc, page: u64) needs { InkHost } {
+priv fn ink_page(mut glyphs: Glyphs, d: Doc, page: u64) -> Vec<Tint> needs { InkHost } {
     let size = ms_layout.page_size(d.editor.s().style)
     let p = ms_draw.Painter.drawdata(size.w, size.h)
-    p.begin_object("page")
-    ms_layout.PagePainter.new(d.editor.s()).draw_page(d.editor.s(), d.pages.layout, page, mut p)
-    p.end_object()
-    show_page(mut glyphs, page_id(d.id, page), p)
+    let drawn = ms_layout.PagePainter.new(d.editor.s()).draw_page(d.editor.s(), d.pages.layout, page, mut p)
+    show_page(mut glyphs, page_id(d.id, page), p, drawn)
 }
 
 /// Takes in a new layout, keeping the view where it is.
 pub fn App.set_layout(mut s: App, ix: u64, move layout: ms_layout.Layout, size: ms_geom.Size) {
     let n = layout.pages.len()
     s.drop_pages(ix, n)
-    s.docs[ix].pages = Engraving { layout: move layout, inked: std.Vec.filled(n, false), stale: false }
+    let g = std.mem.replace(mut s.docs[ix].pages, Engraving {})
+    s.docs[ix].pages = Engraving { layout: move layout, pages: [Sheets {} for _ in 0..n], stale: false, picks: g.picks, picked: g.picked, marked: g.marked }
     s.docs[ix].view.set_canvas(Canvas { pages: n, page_w: size.w, page_h: size.h, vertical: s.docs[ix].view.canvas.vertical }, 100)
 }
 
 /// Gives back the GPU's pages of a tab from page `from` on.
 fn App.drop_pages(mut s: App, ix: u64, from: u64) {
-    for page in from..s.docs[ix].pages.inked.len() {
-        if s.docs[ix].pages.inked[page] { s.dropped.push(page_id(s.docs[ix].id, page)) }
+    for page in from..s.docs[ix].pages.pages.len() {
+        if s.docs[ix].pages.pages[page].inked { s.dropped.push(page_id(s.docs[ix].id, page)) }
     }
+}
+
+// ---------------------------------------------------------------- selection
+
+/// Colours of what is selected, by voice (`engravingconfiguration.cpp`).
+pub const VOICE_COLORS: [u32; 4] = [0x0065BF, 0x007F00, 0xC53F00, 0xC31989]
+
+/// Notes the selection if it changed since the last call.
+fn Doc.take_selection(mut d: Doc) {
+    if d.editor.view.sel == d.pages.picked { return }
+    for id in d.pages.picked.items { d.pages.marked[id.index()] = false }
+    let items = d.editor.s().items.len()
+    while d.pages.marked.len() < items { d.pages.marked.push(false) }
+    for i in 0..d.editor.view.sel.items.len() {
+        let id = d.editor.view.sel.items[i]
+        d.pages.marked[id.index()] = true
+    }
+    d.pages.picked = d.editor.view.sel.clone()
+    d.pages.picks += 1
+}
+
+/// Gives the elements of a painted page the colours of the selection; true when any changed.
+fn Doc.tint_page(mut d: Doc, page: u64) -> bool needs { InkHost } {
+    if d.pages.pages[page].picks == d.pages.picks { return false }
+    d.pages.pages[page].picks = d.pages.picks
+    let changed = false
+    for i in 0..d.pages.pages[page].tints.len() {
+        let t = d.pages.pages[page].tints[i]
+        let e = d.pages.layout.bars[t.bar].els[t.el]
+        let color = if d.is_picked(t.bar, e) { rgba(0xff000000 | VOICE_COLORS[e.track % ms_score.VOICES.to_u16()]) } else { t.color }
+        if color == t.shown { continue }
+        InkHost.tint(page_id(d.id, page), t.first.to_u64(), t.count.to_u64(), color)
+        d.pages.pages[page].tints[i].shown = color
+        changed = true
+    }
+    changed
+}
+
+/// Whether an element is selected. A range takes along what the layout makes for its chords.
+priv fn Doc.is_picked(d: Doc, bar: u32, e: ms_layout.El) -> bool {
+    if e.item.ok() { return d.pages.marked.get_cloned(e.item.index()) ?? false }
+    if !d.pages.picked.is_range() || e.cr == ms_layout.NONE { return false }
+    let cr = d.pages.layout.bars[bar].crs[e.cr].item
+    if !cr.ok() { return false }
+    d.pages.marked.get_cloned(ms_edit.face_of(d.editor.s(), cr).index()) ?? false
+}
+
+// ---------------------------------------------------------------- what goes over the pages
+
+priv const RANGE_FILL: u32 = 10
+priv const CURSOR_FILL: u32 = 50
+priv const PLAY_FILL: u32 = 178
+
+/// Marks in pixels for boxes given in canvas units.
+priv struct Over { view: Viewport, k: f64, marks: Vec<Mark> = [] }
+
+priv fn Over.fill(mut o: Over, r: ms_geom.Rect, color: u32) {
+    let s = o.view.scale * o.k
+    let (x, y) = ((r.x - o.view.x) * s, (r.y + r.h * 0.5 - o.view.y) * s)
+    o.marks.push(Mark { x: x.to_f32(), y: y.to_f32(), u: (x + r.w * s).to_f32(), v: y.to_f32(), b: std.num.max(r.h * s, 1.0).to_f32(), kind: LINE_FLAT, shape: 0, color: rgba(color) })
+}
+
+/// A border `w` wide, centred on the edge of `r`.
+priv fn Over.frame(mut o: Over, r: ms_geom.Rect, w: f64, color: u32) {
+    let h = w * 0.5
+    o.fill(ms_geom.Rect { x: r.x - h, y: r.y - h, w: r.w + w, h: w }, color)
+    o.fill(ms_geom.Rect { x: r.x - h, y: r.y + r.h - h, w: r.w + w, h: w }, color)
+    o.fill(ms_geom.Rect { x: r.x - h, y: r.y + h, w, h: r.h - w }, color)
+    o.fill(ms_geom.Rect { x: r.x + r.w - h, y: r.y + h, w, h: r.h - w }, color)
+}
+
+/// The range selection's boxes, the cursors and the lasso; `k` is pixels per point.
+pub fn overlay(d: Doc, play: Transport, k: f64) -> Vec<Mark> {
+    let o = Over { view: d.view, k }
+    let blue = VOICE_COLORS[0]
+    let line = 0xff000000 | blue
+    if d.pages.stale { return o.marks }
+    let sp = d.editor.s().style.spatium()
+    if d.editor.view.sel.is_range() {
+        let w = std.num.max(3.0 / (d.view.scale * k), 0.2 * sp)
+        for r in range_boxes(d.pages.layout, d.view.canvas, d.editor.view.sel) {
+            o.fill(r, (RANGE_FILL << 24) | blue)
+            o.frame(r, w, line)
+        }
+    }
+    if d.lasso is .Some(r) {
+        o.fill(r, (CURSOR_FILL << 24) | blue)
+        o.frame(r, 1.0 / (d.view.scale * k), line)
+    }
+    if d.editor.view.input.active && input_cursor(d.editor.s(), d.pages.layout, d.view.canvas, d.editor.view.input) is .Some(r) {
+        let color = VOICE_COLORS[d.editor.view.input.track % ms_score.VOICES]
+        o.fill(r, (CURSOR_FILL << 24) | color)
+        o.fill(ms_geom.Rect { w: 0.14 * sp, ..r }, 0xff000000 | color)
+    }
+    if play.doc == .Some(d.id) && (play.playing || play.at > 0.0) {
+        if play_cursor(d.editor.s(), d.pages.layout, d.view.canvas, play.time.written(play.at).0) is .Some(r) { o.fill(r, (PLAY_FILL << 24) | blue) }
+    }
+    o.marks
+}
+
+/// Scrolls to what just moved: the playback cursor, or the selection after a key took it elsewhere.
+fn App.follow(mut s: App) {
+    let ix = s.active
+    let sp = s.docs[ix].editor.s().style.spatium()
+    if s.play.playing && s.play.doc == .Some(s.docs[ix].id) {
+        let at = s.play.time.written(s.play.at).0
+        if play_cursor(s.docs[ix].editor.s(), s.docs[ix].pages.layout, s.docs[ix].view.canvas, at) is .Some(r) { let _ = s.docs[ix].view.reveal(r, sp) }
+        return
+    }
+    if !s.docs[ix].reveal { return }
+    s.docs[ix].reveal = false
+    let item = s.docs[ix].editor.view.sel.single()
+    let place: Option<ms_geom.Rect> = if s.docs[ix].editor.view.input.active {
+        input_cursor(s.docs[ix].editor.s(), s.docs[ix].pages.layout, s.docs[ix].view.canvas, s.docs[ix].editor.view.input)
+    } else if item.ok() {
+        item_box(s.docs[ix].editor.s(), s.docs[ix].pages.layout, s.docs[ix].view.canvas, item)
+    } else { .None }
+    if place is .Some(r) { let _ = s.docs[ix].view.reveal(r, sp) }
 }

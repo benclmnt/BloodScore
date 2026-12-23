@@ -1,0 +1,306 @@
+/// What the mouse does to the score (`NotationViewInputController`).
+namespace studio
+
+/// What moving the pressed pointer does.
+@derive(Copy, Eq)
+pub enum Drag {
+    /// Not moved far enough yet.
+    Waiting
+    Canvas
+    Lasso
+    /// Notes follow up and down, by line.
+    Pitch
+    /// Elements move about.
+    Offset
+}
+
+/// A note or element being dragged and where it was: its staff step, or its offset.
+@derive(Copy)
+struct Dragged { id: ms_score.ItemId, step: i32, at: ms_geom.Point }
+
+/// A press of the pointer on the score, until it is let go.
+pub struct Press {
+    pub down: bool = false
+    /// Where it began, in points and in canvas units.
+    priv x: f64 = 0.0
+    priv y: f64 = 0.0
+    priv at: ms_geom.Point = ms_geom.Point {}
+    priv last: ms_geom.Point = ms_geom.Point {}
+    priv drag: Drag = .Waiting
+    /// Only pans.
+    priv middle: bool = false
+    priv hit: Option<Hit> = .None
+    /// What was hit is part of a larger selection, which a plain click narrows to it.
+    priv narrows: bool = false
+    priv moved: Vec<Dragged> = []
+    /// Points between the lines of the staff the dragged note is on, in canvas units.
+    priv step: f64 = 1.0
+}
+
+/// How far the pointer moves before it drags.
+priv const DRAG_START: f64 = 4.0
+/// `selectionProximity`, in points.
+priv const PROXIMITY: f64 = 2.0
+
+/// Takes a press at a point of the score view.
+fn App.press(mut s: App, x: f64, y: f64, button: ui.Button, clicks: u32, mods: ui.Mods) {
+    if s.active >= s.docs.len() || s.docs[s.active].pages.stale { return }
+    let ix = s.active
+    let at = s.docs[ix].view.to_logical(x, y)
+    s.pressed = Press { down: true, x, y, at, last: ms_geom.Point { x, y }, middle: button is .Middle }
+    if button is .Middle { return }
+    let place = on_page(s.docs[ix].view.canvas, at)
+    if s.docs[ix].editor.view.input.active {
+        if place is .Some((page, p)) && button is .Left { s.enter_at(page, p, mods.shift) }
+        return
+    }
+    let found: Vec<Hit> = []
+    if place is .Some((page, p)) {
+        found = hits(s.docs[ix].editor.s(), s.docs[ix].pages.layout, page, p, PROXIMITY * 0.5 / s.docs[ix].view.scale)
+        if found.is_empty() && measure_hit(s.docs[ix].pages.layout, page, p) is .Some(m) { found.push(m) }
+    }
+    if found.is_empty() { return }
+    let hit = found[found.len() - 1]
+    s.pressed.hit = .Some(hit)
+    if s.play.playing { return s.seek_to(hit.item) }
+    if clicks == 2 && button is .Left && s.press_twice(hit, mods) { return }
+    if button is .Left && mods.cmd && found.len() > 1 && !mods.shift {
+        cycle(mut s.docs[ix].editor, found)
+    } else {
+        s.pressed.narrows = s.docs[ix].select_hit(hit, at, button, mods)
+    }
+    let first = s.docs[ix].editor.view.sel.items.get_cloned(0) ?? hit.item
+    s.seek_to(if s.docs[ix].editor.view.sel.is_range() { hit.item } else { first })
+}
+
+/// `mousePress_considerSelect`; true when a plain click should still narrow the selection on release.
+fn Doc.select_hit(mut d: Doc, hit: Hit, at: ms_geom.Point, button: ui.Button, mods: ui.Mods) -> bool {
+    let measure = d.editor.s().kind(hit.item) is .Measure
+    let picked = !measure && d.editor.view.sel.has(hit.item)
+    if button is .Right && picked { return false }
+    if mods.shift {
+        d.editor.select_to(hit.item, hit.staff)
+        return false
+    }
+    if mods.cmd {
+        if measure { d.editor.select_measure(hit.item, hit.staff) } else { d.editor.select_add(hit.item) }
+        return false
+    }
+    if d.editor.view.sel.is_range() && d.in_range(hit, at) { return true }
+    if picked { return d.editor.view.sel.items.len() > 1 }
+    d.select_only(hit)
+    false
+}
+
+priv fn Doc.in_range(d: Doc, hit: Hit, at: ms_geom.Point) -> bool {
+    let tick = d.editor.s().tick(hit.item)
+    let r = d.editor.view.sel.clone()
+    if tick >= r.from && tick < r.to && hit.staff >= r.staff && hit.staff < r.staff_end { return true }
+    for b in range_boxes(d.pages.layout, d.view.canvas, r) { if b.contains(at) { return true } }
+    false
+}
+
+/// Selects what was hit alone; key and time signatures go with those of the other staves.
+fn Doc.select_only(mut d: Doc, hit: Hit) {
+    let kind = d.editor.s().kind(hit.item)
+    if kind is .Measure { return d.editor.select_measure(hit.item, hit.staff) }
+    if !(kind is .Keysig | .Timesig) { return d.editor.select(hit.item) }
+    let seg = d.editor.s().parent(hit.item)
+    let all: Vec<ms_score.ItemId> = []
+    for staff in 0..d.editor.s().staves.len() {
+        let x = d.editor.s().el(seg, staff * ms_score.VOICES)
+        if x.ok() && d.editor.s().kind(x) == kind { all.push(x) }
+    }
+    d.editor.select_list(move all)
+}
+
+/// Selects what lies under the selected one of several elements at a point (`cycleOverlappingHitElements`).
+fn cycle(mut e: ms_edit.Editor, found: Vec<Hit>) {
+    let n = found.len()
+    for i in 0..n {
+        let old = found[n - 1 - i].item
+        if !e.view.sel.has(old) { continue }
+        e.select_add(old)
+        return e.select_add(found[(n + n - 2 - i) % n].item)
+    }
+    e.select_add(found[n - 1].item)
+}
+
+/// A double click: a note takes its whole chord along, an empty measure starts note input.
+priv fn App.press_twice(mut s: App, hit: Hit, mods: ui.Mods) -> bool {
+    let ix = s.active
+    let kind = s.docs[ix].editor.s().kind(hit.item)
+    if kind is .Measure && !mods.cmd && !mods.shift {
+        s.docs[ix].editor.select_measure(hit.item, hit.staff)
+        s.docs[ix].editor.start_input()
+        return true
+    }
+    if !(kind is .Note) || mods.shift { return false }
+    if !mods.cmd { s.docs[ix].editor.deselect() }
+    let chord = s.docs[ix].editor.s().parent(hit.item)
+    for n in ms_edit.notes_of(s.docs[ix].editor.s(), chord) {
+        if !s.docs[ix].editor.view.sel.has(n) { s.docs[ix].editor.select_add(n) }
+    }
+    true
+}
+
+/// Moves the start of playback to an item, or playback itself.
+fn App.seek_to(mut s: App, item: ms_score.ItemId) {
+    if s.active >= s.docs.len() || !item.ok() { return }
+    let tick = s.docs[s.active].editor.s().tick(item).ticks().to_i64()
+    if s.play.playing { s.play_from(s.play.time.seconds_written(tick)) } else { s.play.start = .Some(tick) }
+}
+
+/// Enters a note where the pointer is (`Score::putNote`); with `replace` it doesn't join the chord there.
+priv fn App.enter_at(mut s: App, page: u64, p: ms_geom.Point, replace: bool) {
+    let ix = s.active
+    let input = s.docs[ix].editor.view.input.clone()
+    let .Some(spot) = spot_at(s.docs[ix].editor.s(), s.docs[ix].pages.layout, page, p, input) else { return }
+    let tick = s.docs[ix].editor.s().tick(spot.seg)
+    let clef = s.docs[ix].editor.s().clef(spot.staff, tick)
+    let shown = if s.docs[ix].editor.s().concert_pitch { clef.concert } else { clef.transposing }
+    let step = shown.step_at(spot.line)
+    if step < 0 || step > MAX_STEP { return }
+    let v = ms_edit.note_at_step(s.docs[ix].editor.s(), spot.seg, spot.staff, step, input.accidental)
+    let plain = ms_edit.note_at_step(s.docs[ix].editor.s(), spot.seg, spot.staff, step, .None)
+    let force = !(input.accidental is .None) && v.pitch == plain.pitch
+    let track = spot.staff * ms_score.VOICES + input.track % ms_score.VOICES
+    s.edit("Enter note") { mut e =>
+        e.view.input.track = track
+        e.view.input.move_to(tick)
+        let _ = if e.view.input.rest { e.enter_rest() } else { e.enter(v, !replace, force) }
+        e.view.input.accidental = .None
+    }
+}
+
+/// The step of MIDI note 127.
+priv const MAX_STEP: i32 = 74
+
+/// Runs one undoable action on the shown score.
+fn App.edit(mut s: App, name: str, f: |mut ms_edit.Editor| -> ()) {
+    let ix = s.active
+    let was = s.docs[ix].editor.revision()
+    s.docs[ix].editor.run(name) { mut e => f(mut e) }
+    if s.docs[ix].editor.revision() != was { s.changed() }
+}
+
+/// The shown score is not what it was.
+fn App.changed(mut s: App) {
+    s.play.stale = true
+    s.docs[s.active].pages.stale = true
+}
+
+fn App.drag_to(mut s: App, x: f64, y: f64, mods: ui.Mods) {
+    if !s.pressed.down || s.active >= s.docs.len() { return }
+    let ix = s.active
+    let (dx, dy) = (x - s.pressed.x, y - s.pressed.y)
+    if s.pressed.drag is .Waiting {
+        if dx.abs() + dy.abs() <= DRAG_START { return }
+        s.pressed.drag = s.begin_drag(mods)
+    }
+    let scale = s.docs[ix].view.scale
+    match s.pressed.drag {
+        .Waiting => {}
+        .Canvas => s.docs[ix].view.pan((x - s.pressed.last.x) / scale, (y - s.pressed.last.y) / scale)
+        .Lasso => {
+            let to = s.docs[ix].view.to_logical(x, y)
+            s.docs[ix].lasso = .Some(ms_geom.Rect.around([s.pressed.at, to]))
+            let items = items_in(s.docs[ix].pages.layout, s.docs[ix].view.canvas, s.docs[ix].lasso ?? ms_geom.Rect {})
+            s.docs[ix].editor.select_list(move items)
+        }
+        .Pitch => s.drag_pitch((dy / scale / s.pressed.step).round_ties_even().to_i32())
+        .Offset => s.drag_offset(ms_geom.Point { x: if mods.shift { 0.0 } else { dx / scale }, y: if mods.cmd { 0.0 } else { dy / scale } })
+    }
+    s.pressed.last = ms_geom.Point { x, y }
+}
+
+/// Decides what a drag that starts now moves, and prepares it.
+priv fn App.begin_drag(mut s: App, mods: ui.Mods) -> Drag {
+    let ix = s.active
+    if s.pressed.middle || s.docs[ix].editor.view.input.active || s.play.playing { return .Canvas }
+    let .Some(hit) = s.pressed.hit else { return if mods.shift { .Lasso } else { .Canvas } }
+    let kind = s.docs[ix].editor.s().kind(hit.item)
+    if !is_movable(kind) || hit.el == ms_layout.NONE || !s.docs[ix].editor.view.sel.has(hit.item) { return .Canvas }
+    let items = s.docs[ix].editor.view.sel.items.clone()
+    let range = s.docs[ix].editor.view.sel.is_range()
+    for id in items {
+        if s.docs[ix].editor.s().kind(id) != kind { continue }
+        let step = if kind is .Note { ms_score.staff_step(ms_edit.shown_pitch(s.docs[ix].editor.s(), id), ms_edit.shown_tpc(s.docs[ix].editor.s(), id)) } else { 0 }
+        let at = if kind is .Note { ms_geom.Point {} } else { s.docs[ix].editor.s().get_point(id, .Offset) }
+        s.pressed.moved.push(Dragged { id, step, at })
+        if !range && !(kind is .Note) && items.len() == 1 { break }
+    }
+    s.pressed.step = s.docs[ix].pages.layout.bars[hit.bar].faces[hit.staff].step()
+    s.docs[ix].editor.begin("Drag element(s)")
+    if kind is .Note { .Pitch } else { .Offset }
+}
+
+/// Puts the dragged notes `lines` half spaces below where they were (`Note::verticalDrag`).
+priv fn App.drag_pitch(mut s: App, lines: i32) {
+    let ix = s.active
+    let changed = false
+    for d in s.pressed.moved.clone() {
+        let first = ms_edit.tied_notes(s.docs[ix].editor.s(), d.id)[0]
+        let staff = ms_edit.drawn_staff(s.docs[ix].editor.s(), s.docs[ix].editor.s().parent(d.id))
+        let tick = s.docs[ix].editor.s().tick(d.id)
+        if s.docs[ix].editor.s().instrument(staff, tick).use_drumset { continue }
+        let seg = s.docs[ix].editor.s().parent(ms_edit.main_cr(s.docs[ix].editor.s(), s.docs[ix].editor.s().parent(first)))
+        let step = std.num.clamp(d.step - lines, 0, MAX_STEP)
+        // Back where it began, a note keeps its own accidental.
+        if step == ms_score.staff_step(ms_edit.shown_pitch(s.docs[ix].editor.s(), d.id), ms_edit.shown_tpc(s.docs[ix].editor.s(), d.id)) { continue }
+        let v = ms_edit.note_at_step(s.docs[ix].editor.s(), seg, staff, step, .None)
+        s.docs[ix].editor.set_pitch(d.id, v)
+        changed = true
+    }
+    if changed { s.changed() }
+}
+
+priv fn App.drag_offset(mut s: App, by: ms_geom.Point) {
+    let ix = s.active
+    for d in s.pressed.moved.clone() {
+        let unit = s.docs[ix].editor.s().offset_unit(d.id)
+        s.docs[ix].editor.set(d.id, .Offset, .Point(d.at.add(by.mul(1.0 / unit))))
+    }
+    s.changed()
+}
+
+/// The pointer was let go, or its drag called off.
+fn App.release(mut s: App, keep: bool, mods: ui.Mods) {
+    let p = std.mem.replace(mut s.pressed, Press {})
+    if !p.down || s.active >= s.docs.len() { return }
+    let ix = s.active
+    match p.drag {
+        .Pitch | .Offset => {
+            if keep { s.docs[ix].editor.end() } else { s.docs[ix].editor.rollback() }
+            s.changed()
+        }
+        .Lasso => {
+            s.docs[ix].lasso = .None
+            settle_lasso(mut s.docs[ix].editor)
+        }
+        .Canvas => {}
+        .Waiting => {
+            if s.docs[ix].editor.view.input.active || s.play.playing || p.middle || mods.cmd || mods.shift { return }
+            if p.hit is .Some(hit) { if p.narrows { s.docs[ix].select_only(hit) } } else { s.docs[ix].editor.deselect() }
+        }
+    }
+}
+
+/// A lasso around notes or rests selects the range they span (`Score::lassoSelectEnd`).
+fn settle_lasso(mut e: ms_edit.Editor) {
+    let span: Option<(ms_score.Fraction, ms_score.Fraction, u64, u64)> = .None
+    for cr in e.selected_crs() {
+        let main = ms_edit.main_cr(e.s(), cr)
+        let from = e.s().tick(main)
+        let to = ms_edit.end_tick(e.s(), main)
+        let staff = e.s().staff_of(cr)
+        span = .Some(if span is .Some((a, b, first, last)) { (a.min(from), b.max(to), std.num.min(first, staff), std.num.max(last, staff)) } else { (from, to, staff, staff) })
+    }
+    if span is .Some((from, to, first, last)) { e.select_range(from, to, first, last + 1) }
+}
+
+/// Kinds with `ElementFlag::MOVABLE`.
+fn is_movable(k: ms_score.ElementType) -> bool {
+    k is .Note | .Rest | .Accidental | .Articulation | .Ornament | .Arpeggio | .Bend | .Breath | .Chordline | .Fermata | .FretDiagram | .Timesig | .Symbol | .Fsymbol | .Image | .Tremolobar | .TremoloSinglechord | .Parenthesis
+        || k.is_text() && !(k is .InstrumentName | .MeasureNumber | .MmrestRange)
+}
