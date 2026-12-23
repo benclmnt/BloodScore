@@ -1,0 +1,176 @@
+namespace ms_score
+
+// Tempo and time signatures over time (Score::setUpTempoMap).
+
+fn round_tempo(t: f64) -> f64 { (t * 1000000.0 + 0.5).floor() / 1000000.0 }
+
+/// Renumbers the measures and rebuilds everything looked up by tick: staff keys, clefs and time
+/// signatures, and, for the master score, tempo and time signature maps. Call it after reading a
+/// score and after changes to measures, signatures, tempo texts or tempo lines.
+pub fn Score.rebuild_timeline(mut s: Score) {
+    s.retime()
+    s.index_staves()
+    let first = s.first_measure()
+    if !first.ok() { return }
+    let speed = s.tempo.speed
+    let tempo = TempoMap { speed }
+    let sigs = SigMap {}
+    sigs.push(0, s.measure(first).ticks, s.measure(first).timesig)
+    tempo.set_tempo(0, DEFAULT_TEMPO)
+    let primo: Option<f64> = .None
+    let pause: f64 = 0.0
+    let before = NO_ITEM
+    for i in 0..s.measures.len() {
+        let m = s.measures[i]
+        if s.kind(m) is .Measure {
+            let at = s.measure(m).tick.ticks()
+            if pause > 0.0 { tempo.set_pause(at, pause) }
+            pause = 0.0
+            // A breath at the end of the last measure counts over a section break.
+            if before.ok() { s.end_breaths(before, mut tempo) }
+            s.measure_tempo(m, mut tempo, mut primo)
+            if before.ok() {
+                let b = s.measure(before)
+                let c = s.measure(m)
+                if !c.ticks.identical(b.ticks) || !c.timesig.identical(b.timesig) { sigs.push(at, c.ticks, c.timesig) }
+            }
+            before = m
+        }
+        pause = pause.max(s.section_pause(m))
+    }
+    s.tempo_lines(mut tempo)
+    s.upbeat_tempo(mut tempo)
+    s.tempo = tempo
+    s.sigs = sigs
+}
+
+/// Seconds of silence after a measure or frame that ends a section.
+pub fn Score.section_pause(s: Score, m: ItemId) -> f64 {
+    let c = s.first_child(m)
+    while c.ok() {
+        if s.kind(c) is .LayoutBreak && s.items[c.index()].sub == LayoutBreakType.Section.index().to_u16() { return s.get_real(c, .Pause) }
+        c = s.next(c)
+    }
+    0.0
+}
+
+fn Score.breath_pause(s: Score, seg: ItemId) -> f64 {
+    let longest: f64 = 0.0
+    for t in 0..s.ntracks() {
+        let e = s.el(seg, t)
+        if e.ok() && s.kind(e) is .Breath { longest = longest.max(s.get_real(e, .Pause)) }
+    }
+    longest
+}
+
+fn Score.end_breaths(s: Score, m: ItemId, mut tempo: TempoMap) {
+    let end = s.measure(m).ticks
+    let seg = s.measure(m).last_seg
+    while seg.ok() && s.segment(seg).rtick == end {
+        if s.segment(seg).ty == SEG_BREATH {
+            let pause = s.breath_pause(seg)
+            if pause > 0.0 { tempo.set_pause(s.tick(seg).ticks(), pause) }
+        }
+        seg = s.segment(seg).prev
+    }
+}
+
+/// Tempo texts, fermatas and breaths of one measure (rebuildTempoAndTimeSigMaps).
+fn Score.measure_tempo(s: Score, m: ItemId, mut tempo: TempoMap, mut primo: Option<f64>) {
+    let seg = s.measure(m).first_seg
+    while seg.ok() {
+        let here = seg
+        seg = s.segment(seg).next
+        let ty = s.segment(here).ty
+        let tick = s.tick(here).ticks()
+        if ty == SEG_BREATH {
+            let pause = s.breath_pause(here)
+            if pause > 0.0 { tempo.set_pause(tick, pause) }
+            continue
+        }
+        if ty != SEG_CHORD_REST && ty != SEG_TIME_TICK { continue }
+        let stretch: f64 = 0.0
+        let c = s.first_child(here)
+        while c.ok() {
+            let kind = s.kind(c)
+            if kind is .Fermata && s.get_bool(c, .Play) { stretch = stretch.max(s.get_real(c, .TimeStretch)) }
+            if kind is .TempoText && s.get_bool(c, .Play) {
+                let follow = s.get_bool(c, .TempoFollowText)
+                let own = round_tempo(s.get_real(c, .Tempo))
+                let ty2 = TempoTextType.at(s.items[c.index()].sub.to_u64()) ?? .Normal
+                if ty2 is .Normal && primo.is_none() { primo = .Some(own) }
+                tempo.set_tempo(tick, if ty2 is .ATempo && follow { tempo.tempo(tick) }
+                    else if ty2 is .TempoPrimo && follow { primo ?? DEFAULT_TEMPO } else { own })
+            }
+            c = s.next(c)
+        }
+        if stretch == 0.0 || ms_geom.real_eq(stretch, 1.0) { continue }
+        let was = tempo.tempo(tick)
+        tempo.set_tempo(tick, round_tempo(was / stretch))
+        let next = s.next_segment_across(here, SEGS_ACTIVE)
+        let end = (if next.ok() { s.tick(next) } else { s.tick(here).add(s.segment(here).ticks) }).ticks() - 1
+        if !tempo.has(end) { tempo.set_tempo(end, was) }
+    }
+}
+
+/// Everything but time ticks.
+const SEGS_ACTIVE: SegType = SegType { bits: 0xffffefff }
+
+/// "accel.", "rit.", ...: steps along the easing curve, leaving tempos already set alone.
+fn Score.tempo_lines(s: Score, mut tempo: TempoMap) {
+    for i in 0..s.spanners.len() {
+        let id = s.spanners[i]
+        if !(s.kind(id) is .GradualTempoChange) || !s.get_bool(id, .Play) { continue }
+        let from = s.spanner(id).tick.ticks()
+        let ticks = s.spanner(id).ticks.ticks()
+        let was = tempo.tempo(from)
+        let change = was * s.get_real(id, .TempoChangeFactor) - was
+        let method = ChangeMethod.from_int(s.get_int(id, .TempoEasingMethod)) ?? .Normal
+        let steps = std.num.max(ticks / DIVISION, 8)
+        for k in 0..=steps {
+            // Single precision, as the reference has it.
+            let at = (k.to_f32() * (ticks.to_f32() / steps.to_f32())).to_i32()
+            if !tempo.has(from + at) {
+                tempo.set_tempo(from + at, round_tempo(was + method.ease((k.to_f32() / steps.to_f32()).to_f64()) * change))
+            }
+        }
+    }
+}
+
+/// Share of a change done after share `x` of its time, in single precision.
+pub fn ChangeMethod.ease(method: ChangeMethod, x: f64) -> f64 {
+    let y = match method {
+        .Normal => x
+        .EaseIn => 1.0 - (1.0 - x * x).sqrt()
+        .EaseOut => (1.0 - (x - 1.0) * (x - 1.0)).sqrt()
+        .EaseInOut => if x < 0.5 { (1.0 - (1.0 - 4.0 * x * x).sqrt()) / 2.0 }
+            else { ((1.0 - (2.0 - 2.0 * x) * (2.0 - 2.0 * x)).sqrt() + 1.0) / 2.0 }
+        .Exponential => if ms_geom.real_eq(x, 1.0) { x } else { 1.0 - (-10.0 * x * 0.6931471805599453).exp() }
+    }
+    y.to_f32().to_f64()
+}
+
+fn Score.tempo_text_in(s: Score, m: ItemId) -> ItemId {
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() {
+        let c = s.first_child(seg)
+        while c.ok() {
+            if s.kind(c) is .TempoText && s.get_bool(c, .Play) { return c }
+            c = s.next(c)
+        }
+        seg = s.next_segment(seg, SEG_CHORD_REST)
+    }
+    NO_ITEM
+}
+
+/// An upbeat without a tempo of its own goes at that of the next measure.
+fn Score.upbeat_tempo(s: Score, mut tempo: TempoMap) {
+    for i in 0..s.measures.len() {
+        let m = s.measures[i]
+        if !(s.kind(m) is .Measure) || !s.is_anacrusis(m) || s.tempo_text_in(m).ok() { continue }
+        let next = s.next_measure(m)
+        if !next.ok() { continue }
+        let text = s.tempo_text_in(next)
+        if text.ok() { tempo.set_tempo(s.measure(m).tick.ticks(), round_tempo(s.get_real(text, .Tempo))) }
+    }
+}
