@@ -26,6 +26,8 @@ pub fn encode(s: ms_score.Score, options: ExportOptions) -> Vec<u8> fails { Erro
     finish_score(mut w)
 }
 
+priv const TRACK_EVENTS: ms_score.SegType = ms_score.SegType { bits: ms_score.SEG_CHORD_REST.bits | ms_score.SEG_CLEF.bits }
+
 // Segment onsets and ends span all differences traversed by backup/forward.
 // Their LCM, together with the actual note lengths, works across every part.
 priv fn calc_divisions(s: ms_score.Score) -> i32 fails { Error } {
@@ -33,7 +35,7 @@ priv fn calc_divisions(s: ms_score.Score) -> i32 fails { Error } {
     for m in s.measures {
         if !(s.kind(m) is .Measure) { continue }
         div = include_length(div, s.measure(m).ticks)?
-        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        let seg = s.first_segment(m, TRACK_EVENTS)
         while seg.ok() {
             div = include_length(div, s.segment(seg).rtick)?
             for track in 0..s.ntracks() {
@@ -43,37 +45,84 @@ priv fn calc_divisions(s: ms_score.Score) -> i32 fails { Error } {
                     div = include_length(div, s.actual_ticks(id).mul(stretch))?
                 }
             }
-            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+            seg = s.next_segment(seg, TRACK_EVENTS)
         }
     }
     div
 }
 
-priv fn at_start(s: ms_score.Score, m: ms_score.ItemId, ty: ms_score.SegType, track: u64) -> ms_score.ItemId {
-    let seg = s.find_segment(m, ty, ms_score.FRACTION_ZERO)
-    if seg.ok() { s.el(seg, track) } else { ms_score.NO_ITEM }
+// A segment spans the whole score, not just the part being exported.
+priv fn staff_attribute(s: ms_score.Score, seg: ms_score.ItemId, staff: u64) -> ms_score.ItemId {
+    if !seg.ok() { return ms_score.NO_ITEM }
+    let id = s.el(seg, staff * ms_score.VOICES)
+    if id.ok() && !s.is_generated(id) { id } else { ms_score.NO_ITEM }
+}
+
+priv fn part_segment(s: ms_score.Score, p: ms_score.Part, seg: ms_score.ItemId) -> ms_score.ItemId {
+    if seg.ok() {
+        for i in 0..p.staves {
+            if staff_attribute(s, seg, p.staff + i).ok() { return seg }
+        }
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn key_visible(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    s.is_visible(id) && !s.staff_type(s.staff_of(id), s.tick(id)).is_tab()
+}
+
+// ExportMusicXml::writeMeasureAttributes: collapse only a complete set of
+// matching key signatures with the same effective print-object setting.
+priv fn write_keys(mut w: Writer, s: ms_score.Score, p: ms_score.Part, seg: ms_score.ItemId) {
+    let top = staff_attribute(s, seg, p.staff)
+    let shared = top.ok()
+    if shared {
+        for i in 1..p.staves {
+            let id = staff_attribute(s, seg, p.staff + i)
+            if !id.ok() || s.key_sigs[s.at(id)].key != s.key_sigs[s.at(top)].key || key_visible(s, id) != key_visible(s, top) {
+                shared = false
+                break
+            }
+        }
+    }
+    for i in 0..p.staves {
+        let id = staff_attribute(s, seg, p.staff + i)
+        if !id.ok() { continue }
+        write_key(mut w, s.key_sigs[s.at(id)], if shared { 0 } else { i + 1 }, key_visible(s, id), s.color(id))
+        if shared { break }
+    }
+}
+
+priv fn write_clef_item(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, number: u64, after: bool) {
+    let c = s.clefs[s.at(id)]
+    let ty = if c.transposing is .Invalid { c.concert } else { c.transposing }
+    let visible = s.is_visible(id) && s.staff_type(s.staff_of(id), s.tick(id)).gen_clef
+    write_clef(mut w, ty, number, visible, s.color(id), after)
 }
 
 priv fn write_attributes(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_score.Part, first: bool, div: i32) {
-    let track = p.staff * ms_score.VOICES
-    let key = at_start(s, m, ms_score.SEG_KEY_SIG, track)
-    let time = s.find_segment(m, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
-    let header = s.find_segment(m, ms_score.SEG_HEADER_CLEF, ms_score.FRACTION_ZERO)
-    let clefs = if header.ok() { header } else { s.find_segment(m, ms_score.SEG_CLEF, ms_score.FRACTION_ZERO) }
-    if !first && !key.ok() && !time.ok() && !clefs.ok() { return }
+    let key = part_segment(s, p, s.find_segment(m, ms_score.SEG_KEY_SIG, ms_score.FRACTION_ZERO))
+    let time = part_segment(s, p, s.find_segment(m, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO))
+    let header = part_segment(s, p, s.find_segment(m, ms_score.SEG_HEADER_CLEF, ms_score.FRACTION_ZERO))
+    let prev = s.prev_measure(m)
+    let clefs = if prev.ok() { part_segment(s, p, s.find_segment(prev, ms_score.SEG_CLEF, s.measure(prev).ticks)) } else { ms_score.NO_ITEM }
+    if !first && !key.ok() && !time.ok() && !clefs.ok() && !header.ok() { return }
     begin(mut w, "attributes")
     if first { integer(mut w, "divisions", div.to_i64()) }
-    if key.ok() { write_key(mut w, s.key_sigs[s.at(key)]) }
-    else if first { write_key(mut w, ms_score.KeySig { key: 0, concert: 0 }) }
+    if key.ok() { write_keys(mut w, s, p, key) }
+    else if first {
+        let visible = !s.staff_type(p.staff, ms_score.FRACTION_ZERO).is_tab()
+        write_key(mut w, ms_score.KeySig { key: 0, concert: 0 }, 0, visible, ms_score.BLACK)
+    }
     if time.ok() {
-        let top = s.el(time, track)
+        let top = staff_attribute(s, time, p.staff)
         let shared = top.ok()
         for i in 1..p.staves {
-            let id = s.el(time, track + i * ms_score.VOICES)
+            let id = staff_attribute(s, time, p.staff + i)
             if !id.ok() || !top.ok() || !s.time_sigs[s.at(id)].sig.identical(s.time_sigs[s.at(top)].sig) { shared = false }
         }
         for i in 0..p.staves {
-            let id = s.el(time, track + i * ms_score.VOICES)
+            let id = staff_attribute(s, time, p.staff + i)
             if !id.ok() { continue }
             write_time(mut w, s.time_sigs[s.at(id)], if shared { 0 } else { i + 1 },
                 s.get_str(id, .NumeratorString), s.get_str(id, .DenominatorString),
@@ -83,14 +132,14 @@ priv fn write_attributes(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p
     }
     if first && p.staves > 1 { integer(mut w, "staves", p.staves.to_i64()) }
     for i in 0..p.staves {
-        let id = if clefs.ok() { s.el(clefs, track + i * ms_score.VOICES) } else { ms_score.NO_ITEM }
+        let id = staff_attribute(s, header, p.staff + i)
+        if !id.ok() { id = staff_attribute(s, clefs, p.staff + i) }
         let number = if p.staves > 1 { i + 1 } else { 0 }
-        if id.ok() && (first || !s.is_generated(id)) {
-            let c = s.clefs[s.at(id)]
-            write_clef(mut w, if c.transposing is .Invalid { c.concert } else { c.transposing }, number, s.is_visible(id))
+        if id.ok() {
+            write_clef_item(mut w, s, id, number, false)
         } else if first && !p.instruments.is_empty() {
             let tick = s.measure(m).tick
-            write_clef(mut w, s.clef(p.staff + i, tick).transposing, number, s.staff_type(p.staff + i, tick).gen_clef)
+            write_clef(mut w, s.clef(p.staff + i, tick).transposing, number, s.staff_type(p.staff + i, tick).gen_clef, ms_score.BLACK, false)
         }
     }
     if first && !p.instruments.is_empty() { write_transpose(mut w, p.instrument_at(s.measure(m).tick).transpose) }
@@ -157,12 +206,22 @@ priv fn write_track(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_
     let track = p.staff * ms_score.VOICES + local
     let staff = if p.staves == 1 { 0 } else { local / ms_score.VOICES + 1 }
     let stretch = s.time_stretch(track / ms_score.VOICES, s.measure(m).tick)
-    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    let seg = s.first_segment(m, TRACK_EVENTS)
     while seg.ok() {
         let id = s.el(seg, track)
         let target = s.segment(seg).rtick
-        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
-        if !id.ok() || !s.kind(id).is_chord_rest() { continue }
+        seg = s.next_segment(seg, TRACK_EVENTS)
+        if !id.ok() { continue }
+        if s.kind(id) is .Clef {
+            if s.is_generated(id) || target == s.measure(m).ticks { continue }
+            write_move(mut w, cursor.mul(stretch), target.mul(stretch), divisions)
+            cursor = target
+            begin(mut w, "attributes")
+            write_clef_item(mut w, s, id, staff, target.is_zero())
+            end(mut w, "attributes")
+            continue
+        }
+        if !s.kind(id).is_chord_rest() { continue }
         write_move(mut w, cursor.mul(stretch), target.mul(stretch), divisions)
         let len = s.actual_ticks(id)
         let tuplet = s.chord_rest(id).tuplet
@@ -239,6 +298,25 @@ priv fn write_measures(mut w: Writer, s: ms_score.Score, p: ms_score.Part, divis
         end(mut w, "measure")
         first = false
     }
+}
+
+test "testStaffTwoKeySigs: equal fifths with different visibility are staff-specific" {
+    let s = decode("<score-partwise><part-list><score-part id='a'/></part-list><part id='a'><measure><attributes><key number='1'><fifths>2</fifths></key><key number='2' print-object='no'><fifths>2</fifths></key><staves>2</staves></attributes></measure></part></score-partwise>")?
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("<key number=\"1\">") && text.contains("<key number=\"2\" print-object=\"no\">")
+}
+
+test "testClefs2: changes before and after barlines, and inside a staff's voice" {
+    let s = decode("<score-partwise><part-list><score-part id='a'/></part-list><part id='a'><measure><attributes><divisions>1</divisions><staves>2</staves></attributes></measure><measure><attributes><clef number='1'><sign>F</sign></clef><clef number='2' after-barline='yes'><sign>G</sign></clef></attributes><note><rest/><duration>4</duration><staff>1</staff></note><backup><duration>4</duration></backup><note><rest/><duration>1</duration><staff>2</staff></note><attributes><clef number='2'><sign>F</sign></clef></attributes><note><rest/><duration>3</duration><staff>2</staff></note></measure></part></score-partwise>")?
+    let first = s.first_measure()
+    let last = s.last_measure()
+    let boundary = s.find_segment(first, ms_score.SEG_CLEF, s.measure(first).ticks)
+    assert boundary.ok() && s.el(boundary, 0).ok()
+    assert s.find_segment(last, ms_score.SEG_CLEF, ms_score.FRACTION_ZERO).ok()
+    assert s.find_segment(last, ms_score.SEG_CLEF, ms_score.Fraction.new(1, 4)).ok()
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("</backup>\n      <attributes>\n        <clef number=\"2\" after-barline=\"yes\">")
+    assert text.contains("</note>\n      <attributes>\n        <clef number=\"2\">\n          <sign>F</sign>")
 }
 
 test "musicXmlIoTest: decode, export, reimport and export a whole note" {
