@@ -1,0 +1,178 @@
+/// `--latency`: how long from an input to the frame that shows what it did, through the app's own loop
+/// with a window that isn't on screen. Every interaction says what it must have changed, so that nothing
+/// is timed that did nothing.
+namespace studio
+
+/// What an interaction must have done.
+@derive(Copy, Eq)
+priv enum Effect { Nothing, Selection, Score, View }
+
+priv struct Act { name: str, step: str, effect: Effect, times: Vec<u64> = [], failed: bool = false }
+
+/// What effects are seen by.
+priv struct Before { sel: ms_edit.Selection, revision: u64, x: f64, y: f64, scale: f64 }
+
+pub struct Latency {
+    priv acts: Vec<Act> = []
+    priv at: u64 = 0
+    priv round: u64 = 0
+    priv began: u64 = 0
+    priv before: Option<Before> = .None
+    /// Where each round starts, so that the points stay right.
+    priv view: Viewport
+}
+
+priv const ROUNDS: u64 = 3
+/// Milliseconds an interaction may take: a frame at 60 Hz.
+priv const FRAME_MS: f64 = 16.0
+
+/// Plans the interactions around what the first page in view shows.
+fn Latency.plan(mut s: App) -> Latency {
+    let start = s.docs[s.active].view
+    let (notes, dynamics) = s.docs[s.active].targets_in_view()
+    let out = Latency { view: start }
+    out.act("(idle frame)", "none", .Nothing)
+    let .Some((from, to)) = s.docs[s.active].range_to_copy(notes) else { return out }
+    let other: u64 = if from == 0 { 1 } else { 0 }
+    out.plan_edits(s, notes[from].1, notes[to].1, notes[other].1, dynamics)
+    out
+}
+
+/// The first note of each bar on the top staff, and the dynamics.
+priv fn Doc.targets_in_view(d: Doc) -> (Vec<(ms_score.ItemId, ms_geom.Point)>, Vec<ms_geom.Point>) {
+    let l: view ms_layout.Layout = d.pages.layout
+    let (page, _) = d.view.canvas.pages_in(d.view.visible())
+    let notes: Vec<(ms_score.ItemId, ms_geom.Point)> = []
+    let dynamics: Vec<ms_geom.Point> = []
+    for i in l.pages[page].first..l.pages[page].last {
+        let sys = l.systems[i]
+        if sys.frame { continue }
+        for n in sys.first..sys.last {
+            let found = false
+            for e in l.bars[n].els {
+                if found || !(e.kind is .Note) || !e.item.ok() || e.is(ms_layout.EL_GRACE) { continue }
+                if d.place(e.item) is .Some(p) {
+                    notes.push((e.item, p))
+                    found = true
+                }
+            }
+        }
+        for m in sys.marks.list { if m.kind is .Dynamic && m.item.ok() && d.place(m.item) is .Some(p) { dynamics.push(p) } }
+    }
+    (notes, dynamics)
+}
+
+/// The widest range between two of the notes that can be copied.
+priv fn Doc.range_to_copy(mut d: Doc, notes: [(ms_score.ItemId, ms_geom.Point)]) -> Option<(u64, u64)> {
+    let found: Option<(u64, u64)> = .None
+    for wide in 1..notes.len() {
+        for i in 0..notes.len() - wide {
+            d.editor.select(notes[i].0)
+            d.editor.select_to(notes[i + wide].0, 0)
+            if d.editor.can_copy() { found = .Some((i, i + wide)) }
+        }
+    }
+    d.editor.deselect()
+    found
+}
+
+priv fn Latency.plan_edits(mut out: Latency, s: App, a: ms_geom.Point, b: ms_geom.Point, other: ms_geom.Point, dynamics: [ms_geom.Point]) {
+    let d: view Doc = s.docs[s.active]
+    out.act("click a note", "click/${a.x}/${a.y}", .Selection)
+    out.act("shift-click a range", "shift-click/${b.x}/${b.y}", .Selection)
+    out.act("copy", "action://notation/copy", .Nothing)
+    out.act("lasso", "shift-drag/2/2/${d.view.w * 0.6}/${d.view.h * 0.6}", .Selection)
+    out.act("click another", "click/${other.x}/${other.y}", .Selection)
+    out.act("note up", "pitch-up", .Score)
+    out.act("undo", "action://notation/undo", .Score)
+    out.act("redo", "action://notation/redo", .Score)
+    out.act("undo", "action://notation/undo", .Score)
+    out.act("drag a note", "drag/${a.x}/${a.y}/${a.x}/${a.y - 12.0}", .Score)
+    out.act("undo", "action://notation/undo", .Score)
+    if !dynamics.is_empty() {
+        let p = dynamics[0]
+        out.act("drag a dynamic", "drag/${p.x}/${p.y}/${p.x + 10.0}/${p.y + 10.0}", .Score)
+        out.act("undo", "action://notation/undo", .Score)
+    }
+    for i in 0..s.palettes.len() {
+        if s.palettes[i].name != "Articulations" { continue }
+        out.act("carry from a palette", "carry/$i/1/${b.x}/${b.y}", .Nothing)
+        out.act("drop on a note", "drop/$i/1/${b.x}/${b.y}", .Score)
+        out.act("undo", "action://notation/undo", .Score)
+    }
+    out.act("click where to paste", "click/${b.x}/${b.y}", .Nothing)
+    out.act("paste a range", "action://notation/paste", .Score)
+    out.act("undo", "action://notation/undo", .Score)
+    out.act("scroll", "scroll/0/-40", .View)
+    out.act("scroll back", "scroll/0/40", .View)
+    out.act("page down", "page-next", .View)
+    out.act("page up", "page-prev", .View)
+    out.act("zoom in", "zoomin", .View)
+    out.act("zoom out", "zoomout", .View)
+}
+
+priv fn Latency.act(mut l: Latency, name: str, step: str, effect: Effect) { l.acts.push(Act { name: name.clone(), step: step.clone(), effect }) }
+
+/// Where an item can be clicked in the score view, if it is in view.
+priv fn Doc.place(d: Doc, item: ms_score.ItemId) -> Option<ms_geom.Point> {
+    let .Some(r) = item_box(d.editor.s(), d.pages.layout, d.view.canvas, item) else { return .None }
+    let p = d.view.from_logical(r.center())
+    if p.x > 4.0 && p.y > 4.0 && p.x < d.view.w - 4.0 && p.y < d.view.h - 24.0 { .Some(p) } else { .None }
+}
+
+priv fn Before.of(d: Doc) -> Before { Before { sel: d.editor.view.sel.clone(), revision: d.editor.revision(), x: d.view.x, y: d.view.y, scale: d.view.scale } }
+
+/// Between frames: takes the time of the interaction whose frame was just drawn, and starts the next.
+/// False when all are done.
+fn Latency.next(mut l: Latency, mut s: App) -> bool {
+    let now = std.perf.now_ns()
+    if l.before is .Some(b) {
+        let after = Before.of(s.docs[s.active])
+        l.acts[l.at].times.push(now - l.began)
+        let done = match l.acts[l.at].effect {
+            .Nothing => true
+            .Selection => after.sel != b.sel
+            .Score => after.revision != b.revision
+            .View => after.x != b.x || after.y != b.y || after.scale != b.scale
+        }
+        if !done { l.acts[l.at].failed = true }
+        l.at += 1
+        if l.at == l.acts.len() {
+            l.at = 0
+            l.round += 1
+        }
+    }
+    if l.round == ROUNDS { return false }
+    if l.at == 0 { s.docs[s.active].view = l.view }
+    l.before = .Some(Before.of(s.docs[s.active]))
+    let step = l.acts[l.at].step.clone()
+    l.began = std.perf.now_ns()
+    if step != "none" { s.step(step) }
+    true
+}
+
+/// The table, and whether every interaction did its work within a frame.
+fn Latency.report(l: Latency) -> (str, bool) {
+    let out = "interaction               median ms  worst ms\n"
+    let good = l.acts.len() > 1
+    for a in l.acts {
+        let t = a.times.clone()
+        t.sort()
+        let mid = t[t.len() / 2].to_f64() / 1.0e6
+        let top = t[t.len() - 1].to_f64() / 1.0e6
+        let name = a.name.clone()
+        while name.len() < 26 { name.push(" ") }
+        let verdict = if a.failed { "  did nothing" } else if mid >= FRAME_MS { "  too slow" } else { "" }
+        out.push("$name${padded(mid)}${padded(top)}$verdict\n")
+        if !verdict.is_empty() { good = false }
+    }
+    (out, good)
+}
+
+priv fn padded(ms: f64) -> str {
+    let t = plain_number(ms)
+    let out = ""
+    for _ in t.len()..10 { out.push(" ") }
+    out.push(t)
+    out
+}
