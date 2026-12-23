@@ -1,0 +1,140 @@
+// Runs an edit spec (tools/edits/*.edit) inside MuseScore as a "macros" extension.
+// tools/bench-edits.sh prepends `var SPEC = "<file contents>";` and installs the result as action "run";
+// the converter writes the edited score.
+// Prints "BENCH NAME MS" per command to the MuseScore log (api.log.info).
+
+function tokens(line) {
+    var out = [], m, re = /"([^"]*)"|(\S+)/g
+    while ((m = re.exec(line)) !== null) out.push(m[1] !== undefined ? m[1] : m[2])
+    return out
+}
+
+function measures() {
+    var ms = []
+    for (var m = curScore.firstMeasure; m; m = m.nextMeasure) ms.push(m)
+    return ms
+}
+
+function endTick() { return curScore.lastSegment.tick + 1 }
+
+// tick range of 1-based measures [first, last]
+function measureRange(first, last) {
+    var ms = measures()
+    var a = ms[first - 1].firstSegment.tick
+    var b = last < ms.length ? ms[last].firstSegment.tick : endTick()
+    return [a, b]
+}
+
+function selectMeasures(first, last) {
+    var r = measureRange(first, last)
+    curScore.selection.selectRange(r[0], r[1], 0, curScore.nstaves)
+}
+
+function cursorAt(staff) {
+    var c = curScore.newCursor(); c.staffIdx = staff; c.voice = 0; c.rewind(0)
+    return c
+}
+
+// every element of a type: segment annotations, plus chord lyrics and articulations (ornaments live there)
+function removeAll(typeName) {
+    var type = Element[typeName.toUpperCase()]
+    var doomed = []
+    function take(list) { for (var j = 0; list && j < list.length; j++) if (list[j].type === type) doomed.push(list[j]) }
+    for (var s = curScore.firstSegment(); s; s = s.next) {
+        take(s.annotations)
+        for (var t = 0; t < curScore.ntracks; t++) {
+            var e = s.elementAt(t)
+            if (e && e.type === Element.CHORD) { take(e.lyrics); take(e.articulations) }
+        }
+    }
+    for (var k = 0; k < doomed.length; k++) removeElement(doomed[k])
+}
+
+var OPS = {
+    "append-measures": function(a) { curScore.appendMeasures(parseInt(a[0])) },
+    "delete-measures-last": function(a) {
+        var n = measures().length
+        selectMeasures(n - parseInt(a[0]) + 1, n); cmd("time-delete")
+    },
+    "text": function(a) { curScore.addText(a[0], a[1]) },
+    "add-part": function(a) { curScore.appendPart(a[0]) },
+    "remove-part-last": function() { curScore.removeParts([curScore.parts[curScore.parts.length - 1]]) },
+    "per-measure-dynamic": function(a) {
+        var c = cursorAt(parseInt(a[0]))
+        while (c.segment) {
+            var d = newElement(Element.DYNAMIC); d.text = a[1]; c.add(d)
+            if (!c.nextMeasure()) break
+        }
+    },
+    "per-chord-lyrics": function(a) {
+        var c = cursorAt(parseInt(a[0]))
+        while (c.segment) {
+            if (c.element && c.element.type === Element.CHORD) { var l = newElement(Element.LYRICS); l.text = a[1]; c.add(l) }
+            if (!c.next()) break
+        }
+    },
+    "per-measure-hairpin": function(a) {
+        var c = cursorAt(parseInt(a[0]))
+        while (c.segment) { c.add(newElement(Element.HAIRPIN)); if (!c.nextMeasure()) break }
+    },
+    "per-chord-ornament": function(a) {
+        var c = cursorAt(parseInt(a[0]))
+        while (c.segment) {
+            if (c.element && c.element.type === Element.CHORD) { var o = newElement(Element.ORNAMENT); o.symbol = a[1]; c.element.add(o) }
+            if (!c.next()) break
+        }
+    },
+    "remove": function(a) { removeAll(a[0]) },
+    // what a palette drop onto a range does to the score: the element lands on every chord in the range
+    "drop-articulation": function(a) {
+        var r = measureRange(parseInt(a[0]), parseInt(a[1]))
+        for (var s = curScore.firstSegment(); s; s = s.next) {
+            if (s.tick < r[0] || s.tick >= r[1]) continue
+            for (var t = 0; t < curScore.ntracks; t++) {
+                var e = s.elementAt(t)
+                if (e && e.type === Element.CHORD) { var x = newElement(Element.ARTICULATION); x.symbol = a[2]; e.add(x) }
+            }
+        }
+    },
+    // what dragging elements does to the score: their offset moves
+    "nudge": function(a) {
+        var type = Element[a[0].toUpperCase()], dx = parseFloat(a[1]), dy = parseFloat(a[2])
+        for (var s = curScore.firstSegment(); s; s = s.next)
+            for (var i = 0; i < s.annotations.length; i++)
+                if (s.annotations[i].type === type) { s.annotations[i].offsetX += dx; s.annotations[i].offsetY += dy }
+    },
+    "select-range": function(a) { selectMeasures(parseInt(a[0]), parseInt(a[1])) },
+    "select-all-action": function(a) { cmd("notation-select-all"); cmd(a[0]) },
+
+    "notes": function(a) {
+        var c = cursorAt(parseInt(a[0]))
+        c.rewindToTick(measureRange(parseInt(a[1]), parseInt(a[1]))[0])
+        var nd = a[4].split("/"); c.setDuration(parseInt(nd[0]), parseInt(nd[1]))
+        for (var i = 0; i < parseInt(a[2]); i++) c.addNote(parseInt(a[3]))
+    },
+    "copy-paste": function(a) {
+        selectMeasures(parseInt(a[0]), parseInt(a[1])); cmd("copy")
+        selectMeasures(parseInt(a[2]), parseInt(a[2])); cmd("paste")
+    }
+}
+
+// Ops headless MuseScore can't perform (see standard.edit); reported as n/a.
+var HEADLESS_UNSUPPORTED = { "slurs": true, "undo": true, "redo": true, "copy-paste": true }
+
+function main() {
+    var lines = SPEC.split("\n")
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim()
+        if (!line || line[0] === "#") continue
+        var t = tokens(line), name = t[0], op = t[1], args = t.slice(2)
+        if (HEADLESS_UNSUPPORTED[op]) { api.log.info("BENCH " + name + " n/a"); continue }
+        var t0 = Date.now()
+        try {
+            curScore.startCmd(); OPS[op](args); curScore.endCmd()
+        } catch (e) {
+            api.log.info("BENCH_ERROR " + name + " " + e); curScore.endCmd()
+        }
+        api.log.info("BENCH " + name + " " + (Date.now() - t0) + " selected=" + curScore.selection.elements.length)
+        curScore.selection.clear()
+    }
+}
