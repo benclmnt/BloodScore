@@ -23,14 +23,13 @@ priv struct Region {
     lfo_filter: i64
     lfo_volume: i64
     vibrato_pitch: i64
-    controls: VibratoControls
+    controls: LiveControls
     lfo: LfoSpec
     vibrato: LfoSpec
     mod_start: u64
     mod_end: u64
     attenuation: f64
-    left: f32
-    right: f32
+    pan: f64
     volume: EnvelopeSpec
     modulation: EnvelopeSpec
 }
@@ -45,7 +44,7 @@ priv fn Bank.offset(bank: Bank, layer: Layer, fine: u64, coarse: u64) -> i64 {
     bank.generator(layer, fine, 0) + 32768 * bank.generator(layer, coarse, 0)
 }
 
-priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64, mod_start: u64, mod_end: u64, controls: VibratoControls) -> Region fails { Error } {
+priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64, mod_start: u64, mod_end: u64, controls: LiveControls) -> Region fails { Error } {
     let s = bank.sample(layer.sample_id())?
     let start = std.num.clamp(bank.offset(layer, 0, 4), 0, size)
     let end = std.num.clamp(size + bank.offset(layer, 1, 12), 0, size)
@@ -56,10 +55,6 @@ priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64, mod_sta
     let root = bank.generator(layer, 58, -1)
     let key = if root < 0 || root > 127 { s.root.to_i64() } else { root }
     let tuning = bank.generator(layer, 51, 0) * 100 + bank.generator(layer, 52, 0)
-    let pan = std.num.clamp(bank.generator(layer, 17, 0), -500, 500)
-    let angle = (pan + 500).to_f64() * (std.f64.HALF_PI / 1000.0)
-    // EMU8k initial-attenuation scale and MuseScore's FluidSynth gain.
-    let gain = 4.8 / 32768.0
     Region {
         layer, wave, rate: s.rate, start: start.to_u64(), end: end.to_u64()
         loop_start: lo.to_u64(), loop_end: hi.to_u64(), mode
@@ -72,7 +67,7 @@ priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64, mod_sta
         attenuation: bank.generator(layer, 48, 0).to_f64() * 0.4
         root: key.to_f64() - s.correction.to_f64() / 100.0
         tune: tuning.to_f64(), scale: bank.generator(layer, 56, 100).to_f64()
-        left: (gain * angle.cos()).to_f32(), right: (gain * angle.sin()).to_f32()
+        pan: bank.generator(layer, 17, 0).to_f64()
         volume: envelope_spec(bank, layer, 33), modulation: envelope_spec(bank, layer, 25)
     }
 }
@@ -126,7 +121,13 @@ priv struct Voice {
     resonance: f64
     mod_filter: f64
     last_cutoff: i64 = -1
-    level: f32
+    attenuation: f64
+    last_cb: i32 = -1
+    level: f32 = 0.0
+    pan: f64
+    last_pan: i32 = -501
+    left: Side = Side {}
+    right: Side = Side {}
     volume: Envelope
     modulation: Envelope
     remaining: u64 = 0
@@ -155,7 +156,6 @@ priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8
     let mods = note_mods(routes[r.mod_start..r.mod_end], key, velocity)
     let cents = (key.to_f64() - r.root) * r.scale + r.tune + mods[51] * 100.0 + mods[52]
     let step = r.rate.to_f64() / rate.to_f64() * std.f64.exp2(std.num.clamp(cents, -18000.0, 18000.0) / 1200.0)
-    let cb = std.num.clamp(r.attenuation + mods[48], 0.0, 1440.0)
     Voice {
         patch, slot, channel, key, order, exclusive: r.exclusive, phase: r.start.to_f64(), base_step: step, step
         // FluidSynth::init sets synth.min-note-length to 10 ms. Truncate
@@ -167,7 +167,7 @@ priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8
         mod_pitch: std.num.clamp(r.mod_pitch.to_f64() + mods[7], -12000.0, 12000.0)
         lfo_filter: std.num.clamp(r.lfo_filter.to_f64() + mods[10], -12000.0, 12000.0)
         lfo_volume: std.num.clamp(r.lfo_volume.to_f64() + mods[13], -960.0, 960.0)
-        level: cb_gain(cb).to_f32()
+        attenuation: r.attenuation + mods[48], pan: r.pan + mods[17]
         filter: LowPass { a1: 0.0, a2: 0.0, b1: 0.0 }, rate
         cutoff: r.cutoff.to_f64() + mods[8], resonance: r.resonance.to_f64() + mods[9]
         mod_filter: std.num.clamp(r.mod_filter.to_f64() + mods[11], -12000.0, 12000.0)
@@ -175,7 +175,22 @@ priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8
     }
 }
 
-priv fn Voice.advance(mut v: Voice, controls: VibratoControls, level: ChannelMix) {
+// fluid_rvoice_mixer interpolates each buffer's gain independently of
+// the envelope, both on attack and when the pan generator changes.
+@derive(Copy)
+priv struct Side { from: f32 = 0.0, target: f32 = 0.0, delta: f32 = 0.0 }
+
+priv fn Side.advance(mut side: Side, position: i32, changed: bool) {
+    side.from = side.target
+    if changed {
+        // fluid_pan: index the 1002-element table by whole pan units.
+        let gain = if position >= 500 { 1.0 } else { ((position + 500).to_f64() * std.f64.HALF_PI / 1001.0).sin() }
+        side.target = (gain * (4.8 / 32768.0)).to_f32()
+    }
+    side.delta = (side.target - side.from) / BLOCK.to_f32()
+}
+
+priv fn Voice.advance(mut v: Voice, controls: LiveControls, level: ChannelMix) {
     v.remaining = BLOCK
     // fluid_rvoice_noteoff_LOCAL records an early note-off immediately,
     // but neither envelope nor a mode-3 sample exits sustain until then.
@@ -186,6 +201,11 @@ priv fn Voice.advance(mut v: Voice, controls: VibratoControls, level: ChannelMix
     let vibrato = advance_lfo(mut v.vibrato)
     let attenuation = -lfo * v.lfo_volume
     let target = if attacking(v.volume) { value * cb_gain(attenuation) } else { cb_gain(960.0 * (1.0 - value) + attenuation) }
+    // GEN_ATTENUATION and GEN_PAN add the live CC routes to the
+    // generators and note-on modulators *before* clipping and lookup.
+    let cb = std.num.clamp(v.attenuation + controls.volume.to_f64() * level.volume.to_f64()
+        + controls.expression.to_f64() * level.expression.to_f64(), 0.0, 1440.0).to_i32()
+    if cb != v.last_cb { v.level = cb_gain(cb.to_f64()).to_f32(); v.last_cb = cb }
     v.delta = (target.to_f32() * v.level - v.amp) / BLOCK.to_f32()
     let depth = 0.0
     if v.mod_filter != 0.0 || v.mod_pitch != 0.0 {
@@ -193,6 +213,10 @@ priv fn Voice.advance(mut v: Voice, controls: VibratoControls, level: ChannelMix
         depth = if attacking(v.modulation) { 1.0 - concave(1.0 - linear) } else { linear }
     }
     if v.volume.elapsed == 0 { return }
+    let pan = std.num.clamp(v.pan + controls.pan.to_f64() * level.pan.to_f64(), -500.0, 500.0).to_i32()
+    v.left.advance(-pan, pan != v.last_pan)
+    v.right.advance(pan, pan != v.last_pan)
+    v.last_pan = pan
     let vib_depth = std.num.clamp(v.vibrato_pitch + vibrato_cents(controls, level.pressure, level.wheel), -12000.0, 12000.0)
     let cents = lfo * v.lfo_pitch + vibrato * vib_depth + depth * v.mod_pitch
     v.step = if cents == 0.0 { v.base_step } else { v.base_step * std.f64.exp2(cents / 1200.0) }
@@ -223,6 +247,9 @@ priv struct ChannelMix {
     right: f32 = 1.0
     bend: f64 = 1.0
     send: f32 = 0.0
+    volume: f32 = 0.0
+    expression: f32 = 0.0
+    pan: f32 = 0.0
     wheel: u8 = 0
     pressure: u8 = 0
     pedal: bool = false
@@ -234,7 +261,6 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f3
     let wrap = r.mode == 1 || (r.mode == 3 && !v.releasing)
     let hi = if wrap { r.loop_end } else { r.end }
     let lo = if wrap { r.loop_start } else { r.start }
-    let (left, right) = (r.left * level.left, r.right * level.right)
     let step = v.step * level.bend
     for frame in 0..(stereo.len() / 2) {
         if v.remaining == 0 {
@@ -259,8 +285,9 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f3
         let x = ((v.phase - i.to_f64()) * 256.0).trunc().to_f32() / 256.0
         let raw = cubic(patch.waves[r.wave], i, x, r.start, lo, hi, wrap, v.looping && wrap)
         let sample = filtered(mut v.filter, raw * v.amp)
-        let left_sample = left * sample
-        let right_sample = right * sample
+        let index = (BLOCK - 1 - v.remaining).to_f32()
+        let left_sample = (v.left.from + v.left.delta * index) * sample * level.left
+        let right_sample = (v.right.from + v.right.delta * index) * sample * level.right
         stereo[frame * 2] += left_sample
         stereo[frame * 2 + 1] += right_sample
         if !aux.is_empty() {
