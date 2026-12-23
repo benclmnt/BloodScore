@@ -1,6 +1,7 @@
 // macOS services `pkg/ui` has no portable API for: the app menu, open/save panels, alerts, files opened
 // from Finder, and pinch zoom. Results come back as messages: a queue plus a pipe that wakes the UI loop.
 #import <AppKit/AppKit.h>
+#import <PDFKit/PDFKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -198,6 +199,30 @@ void studio_save_panel(const uint8_t *path, uint64_t path_len, const uint8_t *ex
         if (r == NSModalResponseOK) [d appendData:[panel.URL.path dataUsingEncoding:NSUTF8StringEncoding]];
         post(MSG_SAVE, d.bytes, d.length);
     });
+}
+
+// The job that prints a PDF on paper of its pages' size, without margins, or nil if it can't be read.
+static NSPrintOperation *print_job(NSData *pdf, NSString *title) {
+    PDFDocument *doc = [[PDFDocument alloc] initWithData:pdf];
+    if (!doc.pageCount) return nil;
+    NSSize size = [[doc pageAtIndex:0] boundsForBox:kPDFDisplayBoxMediaBox].size;
+    NSPrintInfo *info = [NSPrintInfo.sharedPrintInfo copy];
+    info.orientation = size.width > size.height ? NSPaperOrientationLandscape : NSPaperOrientationPortrait;
+    info.paperSize = size;
+    info.leftMargin = info.rightMargin = info.topMargin = info.bottomMargin = 0;
+    NSPrintOperation *op = [doc printOperationForPrintInfo:info scalingMode:kPDFPrintPageScaleNone autoRotate:NO];
+    op.jobTitle = title;
+    op.printPanel.options |= NSPrintPanelShowsPaperSize | NSPrintPanelShowsOrientation;
+    return op;
+}
+
+// Shows the print panel for a PDF; returns 0 if it can't be read.
+uint64_t studio_print(const uint8_t *pdf, uint64_t pdf_len, const uint8_t *title, uint64_t title_len) {
+    NSPrintOperation *op = print_job([NSData dataWithBytes:pdf length:pdf_len], str(title, title_len));
+    if (!op) return 0;
+    if (NSApp.keyWindow) [op runOperationModalForWindow:NSApp.keyWindow delegate:nil didRunSelector:NULL contextInfo:NULL];
+    else [op runOperation];
+    return 1;
 }
 
 // Shows a sheet with newline-separated buttons; posts MSG_ALERT with `tag` and the button index.
