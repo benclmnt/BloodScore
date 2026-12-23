@@ -1,0 +1,89 @@
+namespace ms_midi
+
+// repeatutils.h: on a jump, the two endpoints need not be the same
+// written tie. Match pitch in the first/last chord-rest on this track.
+priv fn jump_note(s: ms_score.Score, m: ms_score.ItemId, note: ms_score.ItemId, incoming: bool) -> ms_score.ItemId {
+    let seg = if incoming { s.measure(m).first_seg } else { s.measure(m).last_seg }
+    while seg.ok() {
+        if s.segment(seg).ty == ms_score.SEG_CHORD_REST {
+            let id = s.el(seg, s.track(note))
+            if id.ok() {
+                if !(s.kind(id) is .Chord) { break }
+                let other = s.first_child(id)
+                for _ in 0..s.chord_rest(id).notes.to_u64() {
+                    let n = s.note(other)
+                    if n.pitch == s.note(note).pitch {
+                        let tie = if incoming { n.tie_back } else { n.tie_for }
+                        if tie.ok() && enabled(s, tie) { return other }
+                        return ms_score.NO_ITEM
+                    }
+                    other = s.next(other)
+                }
+                break
+            }
+        }
+        seg = if incoming { s.segment(seg).next } else { s.segment(seg).prev }
+    }
+    ms_score.NO_ITEM
+}
+
+// NoteRenderer::shouldRender: the first pass attacks a partially tied
+// note if a later pass connects it, but a dangling tie has no start note.
+priv fn tied_attack(s: ms_score.Score, note: ms_score.ItemId, timeline: ms_score.RepeatList, pass: u64) -> bool {
+    let back = s.note(note).tie_back
+    if !enabled(s, back) { return true }
+    if !(s.kind(back) is .PartialTie) { return false }
+    let tick = s.tick(note).ticks()
+    if pass > 0 && timeline.segments[pass].tick == tick {
+        let m = timeline.measures[timeline.segments[pass - 1].limit - 1]
+        if jump_note(s, m, note, false).ok() { return false }
+    }
+    for i in 1..timeline.segments.len() {
+        if i == pass || timeline.segments[i].tick != tick { continue }
+        let m = timeline.measures[timeline.segments[i - 1].limit - 1]
+        if jump_note(s, m, note, false).ok() { return true }
+    }
+    false
+}
+
+// NoteRenderer::renderNormalTie / addTiedNote. Standard continuations
+// contribute their entire nominal length. An articulated continuation
+// contributes its own gated length, then its marks except staccato and
+// staccatissimo apply to the whole chain. Swing affects only the head.
+priv fn sustain(s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback, profile: Profile, timeline: ms_score.RepeatList, pass: u64, mut play: Gesture) {
+    let run = pass
+    let note = first
+    let tick = s.tick(note).ticks()
+    let fallback = ms_score.Instrument {}
+    loop {
+        let tie = s.note(note).tie_for
+        if !tie.ok() || !enabled(s, tie) || !(s.kind(tie) is .Tie | .PartialTie) { break }
+        let end = if s.kind(tie) is .Tie { s.spanner(tie).end } else { ms_score.NO_ITEM }
+        let limit = timeline.segments[run].end_tick
+        if s.kind(tie) is .PartialTie || (end.ok() && s.tick(end).ticks() >= limit) {
+            if run + 1 >= timeline.segments.len() || tick.to_i64() + s.actual_ticks(s.parent(note)).ticks().to_i64() != limit.to_i64() { break }
+            run += 1
+            end = jump_note(s, timeline.measures[timeline.segments[run].first], note, true)
+        } else if !end.ok() || s.tick(end).ticks() <= tick { break }
+        if !end.ok() || !(s.kind(end) is .Note) || !enabled(s, end) { break }
+        let chord = s.parent(end)
+        if s.chord_rest(chord).grace != .Normal { break }
+        let ticks = s.actual_ticks(chord).ticks().to_i64()
+        if ticks <= 0 { break }
+        let at = s.tick(end)
+        let staff = s.staff_of(chord)
+        let inst: view ms_score.Instrument = if s.part_of(staff).instruments.is_empty() { fallback } else { s.instrument(staff, at) }
+        let plan = plan_chord(s, chord, inst, at, ticks, track, ms_score.Swing {}, .Some(profile))
+        if plan.interval > 0 || plan.ornament.body > 1 || s.child(end, .Glissando).ok() { break }
+        let marks = plan.g.marks
+        if s.item(end).props != 0 && s.get_bool(end, .Ghost) { marks = marks | MPE_GHOSTNOTE }
+        if marks == 0 { play.sustain += ticks * 1000 }
+        else {
+            play.sustain += ticks * average_pattern(profile, marks).factor / 10
+            play.marks = play.marks | (marks & ~(MPE_STACCATO | MPE_STACCATISSIMO))
+        }
+        note = end
+        tick = at.ticks()
+    }
+    play.pattern = .Some(average_pattern(profile, play.marks))
+}
