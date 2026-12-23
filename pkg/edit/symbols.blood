@@ -1,0 +1,252 @@
+namespace ms_edit
+
+// Copying and pasting marks without the notes they are on (Selection::symbolListMimeData, Read460::pasteSymbols).
+
+/// A mark in a list, placed from the first of them.
+priv struct Mark {
+    /// In score time.
+    at: ms_score.Fraction
+    track: u64
+    /// For syllables and figured bass: chords and rests from the one before in the track, or from the start.
+    steps: u64 = 0
+    /// Of a line.
+    ticks: ms_score.Fraction = ms_score.FRACTION_ZERO
+    snap: Snap
+}
+
+/// Marks copied from a list selection, by track and then by time.
+pub struct Marks {
+    list: Vec<Mark> = []
+}
+
+/// Where figures are: at notes, and between them.
+const NOTES_AND_TICKS: ms_score.SegType = ms_score.SegType { bits: ms_score.SEG_CHORD_REST.bits | ms_score.SEG_TIME_TICK.bits }
+
+/// Marks that belong to a chord.
+fn on_chord(kind: ms_score.ElementType) -> bool {
+    kind is .Articulation | .Ornament | .Tapping | .Arpeggio | .ChordBracket | .TremoloSinglechord
+}
+
+/// Marks that find their place by counting notes, not time.
+fn by_steps(kind: ms_score.ElementType) -> bool { kind is .Lyrics | .FiguredBass }
+
+fn is_mark(kind: ms_score.ElementType) -> bool {
+    on_chord(kind) || by_steps(kind) || kind is .Fermata | .Breath | .PlaytechAnnotation | .Capo | .StringTunings | .StaffText
+        | .Expression | .Sticking | .Dynamic | .Harmony | .FretDiagram | .HarpDiagram | .Slur | .HammerOnPullOff | .Hairpin
+        | .Ottava | .Trill | .LetRing | .Vibrato | .PalmMute | .WhammyBar | .Rasgueado | .HarmonicMark | .PickScrape
+        | .Textline | .Pedal
+}
+
+/// The segment something is at; none for the lines and what isn't on the time line.
+fn segment_over(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
+    let i = id
+    while i.ok() && !(s.kind(i) is .Segment) { i = s.parent(i) }
+    i
+}
+
+fn has_figures(s: ms_score.Score, seg: ms_score.ItemId, track: u64) -> bool {
+    let a = s.first_child(seg)
+    while a.ok() {
+        if s.kind(a) is .FiguredBass && s.track(a) == track { return true }
+        a = s.next(a)
+    }
+    false
+}
+
+/// The selected marks; none of what else is selected.
+fn copy_marks(e: Editor) -> Marks {
+    let s = e.s()
+    // By track, then by time, then as they were selected.
+    let found: Vec<(u64, ms_score.Fraction, ms_score.ItemId)> = []
+    for id in e.view.sel.items {
+        let kind = s.kind(id)
+        if !is_mark(kind) || s.is_generated(id) { continue }
+        if kind.is_spanner() {
+            found.push((s.track(id), s.spanner(id).tick, id))
+            continue
+        }
+        // Not the chord symbol of a fret diagram, which goes with it.
+        if kind is .Harmony && !(s.kind(s.parent(id)) is .Segment) { continue }
+        let seg = segment_over(s, id)
+        if seg.ok() { found.push((s.track(id), s.tick(seg), id)) }
+    }
+    let out = Marks {}
+    if found.is_empty() { return out }
+    found.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let top = found[0].0
+    let start = found[0].1
+    for x in found { start = start.min(x.1) }
+    let track = std.u64.MAX
+    let here = ms_score.NO_ITEM
+    for x in found {
+        let kind = s.kind(x.2)
+        if x.0 != track {
+            track = x.0
+            here = segment_at(s, start)
+            if !here.ok() { here = s.first_segment(s.measure_at(start), ms_score.SEG_CHORD_REST) }
+        }
+        let steps: u64 = 0
+        if by_steps(kind) {
+            let to = segment_over(s, x.2)
+            // Figures between the notes may have a segment of their own.
+            while here.ok() && s.tick(here) < s.tick(to) {
+                here = s.next_segment_across(here, NOTES_AND_TICKS)
+                if here.ok() && (s.tick(here) > start) && (s.el(here, track).ok() || (kind is .FiguredBass && has_figures(s, here, track))) { steps += 1 }
+            }
+        }
+        let snap = lift(s, x.2, EVERYTHING, true)
+        if kind is .Harmony | .FretDiagram { snap.shift_chords(to_sounding(s, s.staff_of(x.2), x.1)) }
+        let ticks = if kind.is_spanner() { s.spanner(x.2).ticks } else { ms_score.FRACTION_ZERO }
+        out.list.push(Mark { at: x.1.sub(start), track: track - top, steps, ticks, snap: move snap })
+    }
+    out
+}
+
+/// The chords and rests marks are pasted from: the first of a range or the one selected, and if it is a single mark,
+/// every one selected.
+fn Editor.mark_targets(e: Editor, marks: Marks) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let v = e.view.sel
+    if v.is_range() {
+        for t in v.first_track()..v.end_track() {
+            let cr = cr_at(e.s(), v.from, t)
+            if cr.ok() && out.is_empty() { out.push(cr) }
+        }
+        return out
+    }
+    if marks.list.len() != 1 && v.items.len() != 1 { return out }
+    for id in v.items {
+        let cr = main_cr(e.s(), cr_of(e.s(), id))
+        if !cr.ok() && e.s().track(id) < e.s().ntracks() { cr = cr_at(e.s(), e.s().tick(id), e.s().track(id)) }
+        if cr.ok() && !out.contains(cr) { out.push(cr) }
+    }
+    out
+}
+
+/// Pastes marks from a chord or rest on. Those with nothing to be on are left out.
+fn Editor.paste_marks(mut e: Editor, marks: Marks, cr: ms_score.ItemId, mut made: Vec<ms_score.ItemId>) {
+    let (from, first) = (e.s().tick(cr), e.s().track(cr))
+    let track = std.u64.MAX
+    let here = ms_score.NO_ITEM
+    for i in 0..marks.list.len() {
+        let t = first + marks.list[i].track
+        if t >= e.s().ntracks() { break }
+        if t != track {
+            track = t
+            here = e.s().parent(cr)
+        }
+        let at = from.add(marks.list[i].at)
+        let kind = marks.list[i].snap.own.item.kind
+        let id = if by_steps(kind) { e.paste_by_steps(marks.list[i], track, mut here) }
+            else if at > e.s().end_tick() || (at == e.s().end_tick() && !(kind is .Breath)) { ms_score.NO_ITEM }
+            else if kind.is_spanner() { e.paste_line(marks.list[i], at, track) }
+            else { e.paste_mark(marks.list[i], at, track) }
+        if id.ok() { made.push(id) }
+    }
+}
+
+fn Editor.paste_mark(mut e: Editor, x: Mark, at: ms_score.Fraction, track: u64) -> ms_score.ItemId {
+    let kind = x.snap.own.item.kind
+    let staff = track / ms_score.VOICES
+    if on_chord(kind) {
+        let chord = cr_at(e.s(), at, track)
+        if !chord.ok() || !(e.s().kind(chord) is .Chord) { return ms_score.NO_ITEM }
+        // A chord has one of these.
+        let old = if kind is .TremoloSinglechord | .Arpeggio { e.s().child(chord, kind) } else { ms_score.NO_ITEM }
+        if old.ok() { e.remove(old) }
+        let id = e.put_down(x.snap, track)
+        e.add(chord, id)
+        return id
+    }
+    if kind is .Breath {
+        let id = e.put_down(x.snap, track)
+        e.replace_at(ms_score.SEG_BREATH, at, id)
+        return id
+    }
+    let of_staff = kind is .Harmony | .FretDiagram
+    let snap = x.snap.clone()
+    if of_staff { snap.shift_chords(to_sounding(e.s(), staff, at).flipped()) }
+    let id = e.put_down(snap, if of_staff { staff * ms_score.VOICES } else { track })
+    let m = e.s().measure_at(at)
+    let rtick = at.sub(e.s().measure(m).tick)
+    let seg = e.s().find_segment(m, ms_score.SEG_CHORD_REST, rtick)
+    if !seg.ok() { seg = e.get_segment(m, ms_score.SEG_TIME_TICK, rtick) }
+    e.add(seg, id)
+    id
+}
+
+/// A line as long as it was; slurs need a chord or rest at both ends.
+fn Editor.paste_line(mut e: Editor, x: Mark, at: ms_score.Fraction, track: u64) -> ms_score.ItemId {
+    let slur = x.snap.own.item.kind is .Slur | .HammerOnPullOff
+    let from = if slur { cr_at(e.s(), at, track) } else { ms_score.NO_ITEM }
+    let to = if slur { cr_at(e.s(), at.add(x.ticks), track) } else { ms_score.NO_ITEM }
+    if slur && (!from.ok() || !to.ok()) { return ms_score.NO_ITEM }
+    let id = e.put_down(x.snap, track)
+    let ticks = x.ticks.min(e.s().end_tick().sub(at))
+    e.edit_span(id) { mut y =>
+        y.tick = at
+        y.ticks = ticks
+        y.track2 = track.to_u16()
+    }
+    e.hook_line(id, from, to)
+    id
+}
+
+/// The next segment in which a track has a chord or rest.
+fn next_in_track(s: ms_score.Score, seg: ms_score.ItemId, track: u64) -> ms_score.ItemId {
+    let i = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    while i.ok() && !s.el(i, track).ok() { i = s.next_segment_across(i, ms_score.SEG_CHORD_REST) }
+    i
+}
+
+/// Pastes a syllable, on a chord, or a figured bass. `here` is where the one before it in the track went.
+fn Editor.paste_by_steps(mut e: Editor, x: Mark, track: u64, mut here: ms_score.ItemId) -> ms_score.ItemId {
+    for _ in 0..x.steps { if here.ok() { here = next_in_track(e.s(), here, track) } }
+    if !here.ok() || !e.s().el(here, track).ok() { return ms_score.NO_ITEM }
+    if x.snap.own.item.kind is .FiguredBass { return e.paste_figures(x, track / ms_score.VOICES * ms_score.VOICES, mut here) }
+    while here.ok() && !(e.s().kind(e.s().el(here, track)) is .Chord) { here = next_in_track(e.s(), here, track) }
+    if !here.ok() { return ms_score.NO_ITEM }
+    let id = e.put_down(x.snap, track)
+    e.add(e.s().el(here, track), id)
+    id
+}
+
+/// Figures last as long as their note, and share it with those that come after it: half each.
+fn Editor.paste_figures(mut e: Editor, x: Mark, track: u64, mut here: ms_score.ItemId) -> ms_score.ItemId {
+    let len = ms_score.FRACTION_ZERO
+    if x.snap.own.row is .FiguredBass(f) && f.on_note {
+        let cr = e.s().el(here, track)
+        if cr.ok() { len = e.s().actual_ticks(cr) }
+    } else {
+        let before = e.s().prev_segment_across(here, ms_score.SEG_CHORD_REST)
+        while before.ok() && !e.s().el(before, track).ok() && !has_figures(e.s(), before, track) {
+            before = e.s().prev_segment_across(before, ms_score.SEG_CHORD_REST)
+        }
+        if !before.ok() { return ms_score.NO_ITEM }
+        len = e.s().tick(here).sub(e.s().tick(before)).div_int(2)
+        let a = e.s().first_child(before)
+        while a.ok() {
+            if e.s().kind(a) is .FiguredBass && e.s().track(a) == track { e.set_figures_length(a, len) }
+            a = e.s().next(a)
+        }
+        let at = e.s().tick(before).add(len)
+        let m = e.s().measure_at(at)
+        here = e.get_segment(m, ms_score.SEG_CHORD_REST, at.sub(e.s().measure(m).tick))
+    }
+    let a = e.s().first_child(here)
+    while a.ok() {
+        let next = e.s().next(a)
+        if e.s().kind(a) is .FiguredBass && e.s().track(a) == track { e.remove(a) }
+        a = next
+    }
+    let id = e.put_down(x.snap, track)
+    e.set_figures_length(id, len)
+    e.add(here, id)
+    id
+}
+
+fn Editor.set_figures_length(mut e: Editor, id: ms_score.ItemId, len: ms_score.Fraction) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    e.doc.scores[e.view.cur].figured_basses[at].ticks = len
+}
