@@ -59,34 +59,119 @@ priv fn read_master(path: str, data: [u8], options: LoadOptions) -> ms_score.Sco
 /// Whether a score file is zipped, whatever its name.
 pub fn is_archive(data: [u8]) -> bool { data.len() >= 2 && data[0] == 'P' && data[1] == 'K' }
 
-/// Adds the stored part scores, sharing link groups with the master.
+/// Adds the stored part scores, sharing link groups with the master. In 3.x they are inside the score's own file;
+/// a file can have both.
 pub fn load_excerpts(path: str, data: [u8], force: bool, mut d: ms_score.Doc) fails { Error } {
+    if !is_archive(data) { return load_inner_scores(data, force, mut d)? }
     let c = Container.open(path, data)?
+    load_inner_scores(c.score()?, force, mut d)?
     let files = c.excerpts()
     if files.is_empty() { return }
     let ids = link_register(d.scores[0], true)
     for file in files {
         let s = ms_score.Score.new()
-        let about = ms_score.Excerpt { file_name: file.clone(), score: d.scores.len() }
+        let about = ms_score.Excerpt { file_name: file.clone() }
         let refs = decode_score(c.read(excerpt_path(file))?, c.read(excerpt_style_path(file))?, force, mut s, mut about)?
         if about.name.is_empty() { about.name = s.meta_tag("partName") ?? "" }
         if about.name.is_empty() { about.name = file.clone() }
         load_pictures(c, mut s.images, mut d.scores[0].pictures)?
-        correct_old_score(mut s)
-        excerpt_links(mut s, mut d.scores[0], ids, refs, mut d.last_link)
-        if !about.tracks.is_empty() {
-            for staff in mut s.staves { staff.visible_voices = [false, false, false, false] }
-            for (from, to) in about.tracks {
-                if from.to_u64() >= d.scores[0].ntracks() || to.to_u64() >= s.ntracks() { fail .Archive }
-                s.staves[to.to_u64() / ms_score.VOICES].visible_voices[from.to_u64() % ms_score.VOICES] = true
+        add_excerpt(mut d, ids, move s, move about, refs)?
+    }
+}
+
+priv fn add_excerpt(mut d: ms_score.Doc, ids: LinkRegister, move s: ms_score.Score, move about: ms_score.Excerpt, refs: LinkRequests) fails { Error } {
+    correct_old_score(mut s)
+    excerpt_links(mut s, mut d.scores[0], ids, refs, mut d.last_link)
+    if !about.tracks.is_empty() {
+        for staff in mut s.staves { staff.visible_voices = [false, false, false, false] }
+        for (from, to) in about.tracks {
+            if from.to_u64() >= d.scores[0].ntracks() || to.to_u64() >= s.ntracks() { fail .Archive }
+            s.staves[to.to_u64() / ms_score.VOICES].visible_voices[from.to_u64() % ms_score.VOICES] = true
+        }
+    }
+    finish_score(mut s)
+    about.score = d.scores.len()
+    d.scores.push(s)
+    d.excerpts.push(about)
+    let index = d.excerpts.len() - 1
+    if d.excerpts[index].tracks.is_empty() { d.map_tracks(index) }
+}
+
+/// Adds the part scores inside a score.
+priv fn load_inner_scores(xml: [u8], force: bool, mut d: ms_score.Doc) fails { Error } {
+    let text = std.text.from_utf8_slice(xml) catch { _ => return }
+    let outer = text.find("<Score>") ?? return
+    let _ = text.find_from("<Score>", outer + 7) ?? return
+    let ids = link_register(d.scores[0], true)
+    let r = Reader.new(xml)
+    let version = read_header(mut r, force)?.to_i32()
+    while r.child()? {
+        if r.name() != "Score" {
+            r.skip()?
+            continue
+        }
+        while r.child()? {
+            if r.name() != "Score" {
+                r.skip()?
+                continue
+            }
+            let s = ms_score.Score.new()
+            s.version = version
+            s.program_version = d.scores[0].program_version.clone()
+            let defaults = ms_score.style_defaults_version(version)
+            if defaults != s.style.int(.DefaultsVersion) { s.style.restart(defaults) }
+            let about = ms_score.Excerpt { open: version < 400 }
+            read_score_tag(mut r, mut s, true, mut about)?
+            let refs = join_up(mut r, mut s)
+            add_excerpt(mut d, ids, move s, move about, refs)?
+        }
+    }
+    if version < 400 { name_origins(mut d) }
+}
+
+/// Files before 4.0 don't tell which instruments parts have, nor which one they were made for: those of the staves
+/// they are linked to, and the one they are named after (CompatUtils::assignInitialPartToExcerpts).
+priv fn name_origins(mut d: ms_score.Doc) {
+    for e in d.excerpts {
+        for i in 0..d.scores[e.score].parts.len() {
+            let link = d.scores[e.score].staves[d.scores[e.score].parts[i].staff].link
+            if link == 0 { continue }
+            for staff in d.scores[0].staves {
+                if staff.link != link { continue }
+                d.scores[e.score].parts[i].id = d.scores[0].parts[staff.part].id
+                break
             }
         }
-        finish_score(mut s)
-        d.scores.push(s)
-        d.excerpts.push(about)
-        let index = d.excerpts.len() - 1
-        if d.excerpts[index].tracks.is_empty() { d.map_tracks(index) }
     }
+    let taken: Vec<u64> = []
+    for i in 0..d.excerpts.len() {
+        for p in d.scores[d.excerpts[i].score].parts {
+            if p.name != d.excerpts[i].name { continue }
+            d.excerpts[i].initial_part = p.id
+            taken.push(p.id)
+            break
+        }
+    }
+    for i in 0..d.excerpts.len() {
+        if d.excerpts[i].initial_part != 0 { continue }
+        for p in d.scores[d.excerpts[i].score].parts {
+            if taken.contains(p.id) || !d.excerpts[i].name.contains(p.name) { continue }
+            d.excerpts[i].initial_part = p.id
+            taken.push(p.id)
+            break
+        }
+    }
+}
+
+/// Connects what a score that has been read left open.
+priv fn join_up(mut r: Reader, mut s: ms_score.Score) -> LinkRequests {
+    if s.version < 440 { map_header_footer(mut s.style) }
+    connect_spanners(mut s, r.connectors)
+    connect_old_spans(mut s, r.old_spans)
+    r.connectors.clear()
+    r.old_spans.clear()
+    r.span_indices.clear()
+    std.mem.replace(mut r.links, LinkRequests {})
 }
 
 pub fn read_mscx(data: [u8]) -> ms_score.Score fails { Error } { read_master("", data, LoadOptions {})? }
@@ -119,10 +204,7 @@ priv fn decode_score(data: [u8], external: [u8], force: bool, mut s: ms_score.Sc
     }
     if !found { fail .MissingScore }
     if r.child()? { fail r.invalid() }
-    if s.version < 440 { map_header_footer(mut s.style) }
-    connect_spanners(mut s, r.connectors)
-    connect_old_spans(mut s, r.old_spans)
-    move r.links
+    join_up(mut r, mut s)
 }
 
 priv fn finish_score(mut s: ms_score.Score) {
