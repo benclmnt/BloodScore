@@ -29,11 +29,15 @@ priv fn metronome(d: Document, node: u64) -> (str, f64) {
 
 // A sound without a displayed direction still changes the playback map.
 // TempoText is a system annotation on track zero, even in a later part.
-priv fn import_tempo(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, plan: PartPlan, base: u64) {
+priv fn import_direction(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, plan: PartPlan, base: u64, mut systems: Vec<ms_score.ItemId>) {
     let node = tag.node
     let sound = if d.named(node, "sound") { node } else { d.child(node, "sound") }
     let bpm = std.num.parse_f64(d.attr(sound, "tempo")) ?? 0.0
     let metro: u64 = 0
+    let last: u64 = 0
+    let words: u64 = 0
+    let rehearsal: u64 = 0
+    let space = false
     let left = ""
     let right = ""
     let it = d.children(node)
@@ -42,40 +46,64 @@ priv fn import_tempo(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag
         let items = d.children(i)
         while items.next(d) is .Some(j) {
             if d.named(j, "metronome") { metro = j }
+            else if d.named(j, "rehearsal") { rehearsal = j }
             else if d.named(j, "words") {
-                if metro == 0 { left.push(d.text(j)) } else { right.push(d.text(j)) }
-            }
+                words = j
+                let raw = d.text(j)
+                let value = formatted_text(d, j, raw)
+                if metro == 0 {
+                    left.push(value)
+                    if !raw.is_empty() { space = !raw.ends_with(" ") }
+                } else { right.push(value) }
+            } else { continue }
+            last = j
         }
     }
-    if metro == 0 && bpm <= 0.0 { return }
+    if last == 0 && bpm <= 0.0 { return }
     let (mark, inferred) = metronome(d, metro)
     if bpm <= 0.0 { bpm = inferred }
     let playback = bpm > 0.0 && bpm < 1.0e6
-    if !playback && mark.is_empty() { return }
+    let hidden = left.is_empty() && right.is_empty() && mark.is_empty()
+    if !playback && hidden && rehearsal == 0 { return }
     let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tag.at)
     if playback && s.child(seg, .TempoText).ok() { return }
-    let system = d.attr(node, "system") == "only-top"
+    let kind: ms_score.ElementType = if playback { .TempoText } else if hidden { .RehearsalMark }
+        else if mark.is_empty() && left.contains("<i>") && d.attr(node, "placement") == "below" { .Expression }
+        else if d.attr(node, "system") == "only-top" { .SystemText } else { .StaffText }
+    let system = kind is .TempoText | .RehearsalMark | .SystemText
     let local = staff_index(plan, d.number(node, "staff", 1)) ?? 0
-    let track = if playback || system { 0 } else { (base + if local < plan.staves { local } else { 0 }) * ms_score.VOICES }
-    let id = s.create(if playback { .TempoText } else if system { .SystemText } else { .StaffText }, track)
-    if playback { s.put(id, .Tempo, .Real(bpm / 60.0)) }
-    let placement = d.attr(node, "placement")
-    if placement == "below" { s.put(id, .Placement, .Int(ms_score.PlacementV.Below.to_int())) }
-    else if placement == "above" { s.put(id, .Placement, .Int(ms_score.PlacementV.Above.to_int())) }
-    let hidden = left.is_empty() && right.is_empty() && mark.is_empty()
-    let text = rich_literal(left)
-    if hidden {
+    let staff = base + if local < plan.staves { local } else { 0 }
+    let text = move left
+    if kind is .RehearsalMark {
+        words = rehearsal
+        text = formatted_text(d, words, d.text(words))
+        if text.is_empty() { return }
+        if !text.contains("<b>") { text = "<b></b>$text" }
+    } else if hidden {
         text = "${ms_score.Duration.new(.VQuarter, 0).beat_text()} = ${ms_mscx.real_text(bpm)}"
     } else {
-        if playback && !left.is_empty() && !left.ends_with(" ") && !mark.is_empty() { text.push(" ") }
+        if playback && space && !mark.is_empty() { text.push(" ") }
         text.push(mark)
-        text.push(rich_literal(right))
-        if playback && inferred == bpm { s.put(id, .TempoFollowText, .Bool(true)) }
+        text.push(right)
     }
-    if hidden || d.attr(metro, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
-    read_color(mut s, id, d.attr(metro, "color"))
+    if system {
+        if staff > 0 && !s.system_object_staves.contains(staff) { s.system_object_staves.push(staff) }
+        let c = s.first_child(seg)
+        while c.ok() {
+            if s.kind(c) == kind && s.get_str(c, .Text) == text { return }
+            c = s.next(c)
+        }
+    }
+    let id = s.create(kind, if system { 0 } else { staff * ms_score.VOICES })
+    if playback {
+        s.put(id, .Tempo, .Real(bpm / 60.0))
+        if text.contains("=") { s.put(id, .TempoFollowText, .Bool(true)) }
+    }
+    if (playback && hidden) || d.attr(last, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
+    direction_style(mut s, d, id, node, last, words)
     s.put(id, .Text, .Str(move text))
     s.add(seg, id)
+    if system { systems.push(id) }
 }
 
 priv struct Metro {
@@ -159,7 +187,7 @@ priv fn word_range(lines: [ms_score.TextBlock], start: u64, end: u64) -> Vec<ms_
 priv fn write_words(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, lines: [ms_score.TextBlock], standalone: bool) {
     begin(mut w, "direction-type")
     opening(mut w, "words")
-    if standalone { write_color(mut w, s.color(id)) }
+    if standalone { write_frame(mut w, s, id, false); write_color(mut w, s.color(id)) }
     mark_position(mut w, id)
     fragments(mut w, s.style, "words", lines)
     end(mut w, "direction-type")
@@ -181,6 +209,7 @@ priv fn words_metronome(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     attribute(mut w, "parentheses", if mark.parens { "yes" } else { "no" })
     write_color(mut w, s.color(id))
     mark_position(mut w, id)
+    if !s.is_visible(id) { attribute(mut w, "print-object", "no") }
     enter(mut w)
     write_beat(mut w, mark.first)
     if mark.second.is_valid() { write_beat(mut w, mark.second) } else { optional_leaf(mut w, "per-minute", mark.rate) }
@@ -189,16 +218,20 @@ priv fn words_metronome(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     if mark.end < chars.len() { write_words(mut w, s, id, word_range(lines, mark.end, chars.len()), false) }
 }
 
-priv fn write_tempo(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, staff: u64, offset: i64) {
-    let visible = s.is_visible(id)
+priv fn write_direction(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, staff: u64, offset: i64) {
+    let visible = w.invisible || s.is_visible(id)
     if visible {
         opening(mut w, "direction")
         attribute(mut w, "placement", if s.is_above(id) { "above" } else { "below" })
-        if !(s.kind(id) is .StaffText) { attribute(mut w, "system", "only-top") }
+        if s.is_system_object(id) {
+            let linked = s.kind(id) is .TempoText && s.track(id) != 0 && s.items[id.index()].link != 0
+            attribute(mut w, "system", if linked { "also-top" } else { "only-top" })
+        }
         enter(mut w)
-        words_metronome(mut w, s, id)
+        let rehearsal = s.kind(id) is .RehearsalMark
+        if rehearsal { write_rehearsal(mut w, s, id) } else { words_metronome(mut w, s, id) }
         if offset != 0 {
-            opening(mut w, "offset sound=\"yes\"")
+            opening(mut w, if rehearsal { "offset" } else { "offset sound=\"yes\"" })
             content(mut w, "offset", "$offset")
         }
         if staff != 0 { integer(mut w, "staff", staff.to_i64()) }
