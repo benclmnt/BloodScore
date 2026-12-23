@@ -44,6 +44,21 @@ pub struct Doc {
     pub dirty: bool = false
 }
 
+/// Where playback is.
+pub struct Transport {
+    pub playing: bool = false
+    /// Seconds into the piece, repeats played out.
+    pub at: f64 = 0.0
+    /// Where this turn of playing began.
+    pub from: f64 = 0.0
+    /// Counts plays and stops, so frames of an earlier one aren't mistaken for this one's.
+    pub turn: u64 = 0
+    pub metronome: bool = false
+    /// The score the playing task holds.
+    pub doc: Option<u64> = .None
+    pub time: Timeline = Timeline {}
+}
+
 /// The tabs of the panel on the left.
 @derive(Copy, Eq)
 pub enum Side {
@@ -108,6 +123,9 @@ pub struct App {
     pub quit: bool = false
     /// Print frame timings (`--trace`).
     pub trace: bool = false
+    pub play: Transport = Transport {}
+    /// For the task that plays them (`play_sounds`).
+    pub sounds: Vec<Sound> = []
     /// Position and pointer of a canvas drag.
     pub drag: Option<ms_geom.Point> = .None
     /// How far the mixer is scrolled, in points.
@@ -134,6 +152,8 @@ pub enum Msg {
     StaffShow { staff: u64 }
     Fader { strip: u64, to: f32 }
     Balance { strip: u64, to: f32 }
+    /// Time to look at how far playback is.
+    Playing
     Mute { strip: u64 }
     MixerScroll { by: f32 }
     Solo { strip: u64 }
@@ -151,6 +171,73 @@ pub fn App.score_rect(s: App) -> ui.Rect {
     let top = BAR_H + TABS_H + (if s.panels.note_input { TOOLS_H } else { 0.0 })
     let bottom = (if s.panels.status { STATUS_H } else { 0.0 }) + (if s.panels.mixer { MIXER_H } else { 0.0 })
     ui.Rect { x: left, y: top, w: ui.nonneg_f32(s.win.w - left), h: ui.nonneg_f32(s.win.h - top - bottom) }
+}
+
+/// Starts playing the shown score from where it stands, or from the top once it has ended.
+priv fn App.start_playing(mut s: App) {
+    if s.active >= s.docs.len() { return }
+    let id = s.docs[s.active].id
+    if s.play.doc != .Some(id) {
+        let (plan, time) = plan_of(s.docs[s.active].score) catch {
+            _ => {
+                s.jobs.push(.Error { title: "Playback", text: "This score cannot be played." })
+                return
+            }
+        }
+        s.play.doc = .Some(id)
+        s.play.time = time
+        s.play.at = 0.0
+        s.sounds.push(.Load { plan })
+        s.send_levels()
+    }
+    if s.play.time.end <= 0.0 { return }
+    if s.play.at >= s.play.time.end { s.play.at = 0.0 }
+    s.play.playing = true
+    s.play.turn += 1
+    s.play.from = s.play.at
+    s.sounds.push(.Play { from: s.play.from, turn: s.play.turn })
+}
+
+fn App.stop_playing(mut s: App) {
+    if !s.play.playing { return }
+    s.play.playing = false
+    s.play.turn += 1
+    s.sounds.push(.Stop { turn: s.play.turn })
+}
+
+/// Goes to `at` seconds, playing on if it was.
+fn App.play_from(mut s: App, at: f64) {
+    let on = s.play.playing
+    s.stop_playing()
+    s.play.at = at
+    if on { s.start_playing() }
+}
+
+/// Takes in how many seconds of this turn have sounded.
+pub fn App.heard(mut s: App, seconds: f64) {
+    if !s.play.playing { return }
+    s.play.at = std.num.max(s.play.at, s.play.from + seconds)
+    if s.play.at >= s.play.time.end {
+        // The task rests by itself once the last notes have died away.
+        s.play.at = s.play.time.end
+        s.play.playing = false
+    }
+}
+
+/// Tells the playing task about the mixer; a no-op for a score it doesn't hold.
+fn App.send_levels(mut s: App) {
+    if s.active >= s.docs.len() || s.play.doc != .Some(s.docs[s.active].id) { return }
+    s.sounds.push(.Levels { levels: levels_of(s.docs[s.active].strips, s.play.metronome) })
+}
+
+/// Playback belongs to the shown score: showing another stops it.
+priv fn App.settle_playback(mut s: App) {
+    let shown: Option<u64> = if s.active < s.docs.len() { .Some(s.docs[s.active].id) } else { .None }
+    if s.play.doc.is_some() && s.play.doc != shown {
+        s.stop_playing()
+        s.play.doc = .None
+        s.play.at = 0.0
+    }
 }
 
 pub fn App.focus(s: App) -> Focus {
@@ -216,6 +303,7 @@ pub fn App.drop_doc(mut s: App, ix: u64) {
     let _ = try s.docs.remove(ix)
     if s.active > ix || s.active == s.docs.len() && s.active > 0 { s.active -= 1 }
     if s.docs.is_empty() { s.page = .Home }
+    s.settle_playback()
 }
 
 priv fn App.close_doc(mut s: App, ix: u64) {
@@ -261,6 +349,7 @@ pub fn App.checked(s: App, action: u16) -> bool {
         "toggle-noteinput" => s.panels.note_input
         "toggle-statusbar" => s.panels.status
         "note-input" | "note-input-by-note-name" => s.note_input
+        "metronome" => s.play.metronome
         _ => false
     }
 }
@@ -308,6 +397,17 @@ pub fn App.act(mut s: App, action: u16) {
         "file-save-as" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .SaveAs })
         "file-save-a-copy" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .Copy })
         "file-export" => s.jobs.push(.AskSave { path: s.docs[s.active].path.clone(), purpose: .Export })
+        "play" => if s.play.playing { s.stop_playing() } else { s.start_playing() }
+        "pause" => s.stop_playing()
+        "stop" => {
+            s.stop_playing()
+            s.play.at = s.play.from
+        }
+        "rewind" => s.play_from(0.0)
+        "metronome" => {
+            s.play.metronome = !s.play.metronome
+            s.send_levels()
+        }
         "clear-recent" => s.recent.clear()
         "quit" => s.quit = true
         "toggle-palettes" => s.panels.toggle(.Palettes)
@@ -365,14 +465,21 @@ priv fn toggle_member(mut xs: Vec<u64>, x: u64) {
     if xs.len() == before { xs.push(x) }
 }
 
-priv fn App.has_strip(s: App, strip: u64) -> bool { s.active < s.docs.len() && strip < s.docs[s.active].strips.len() }
+priv fn App.change_strip(mut s: App, strip: u64, change: |mut Strip| -> ()) {
+    if s.active >= s.docs.len() || strip >= s.docs[s.active].strips.len() { return }
+    change(mut s.docs[s.active].strips[strip])
+    s.send_levels()
+}
 
 pub fn App.on(mut s: App, move msg: Msg) {
     match move msg {
         .Do { action } => s.act(action)
         .HostWake => {}
         .Page { page } => if !(page is .Score) || s.docs.len() > 0 { s.page = page }
-        .Tab { ix } => if ix < s.docs.len() { s.active = ix }
+        .Tab { ix } => if ix < s.docs.len() {
+            s.active = ix
+            s.settle_playback()
+        }
         .CloseTab { ix } => s.close_doc(ix)
         .Open { path } => s.open(path)
         .Resized { info } => {
@@ -405,10 +512,11 @@ pub fn App.on(mut s: App, move msg: Msg) {
             s.docs[s.active].score.staves[staff].visible = !s.docs[s.active].score.staves[staff].visible
             s.docs[s.active].dirty = true
         }
-        .Fader { strip, to } => if s.has_strip(strip) { s.docs[s.active].strips[strip].volume = std.num.clamp(to, MIN_DB, MAX_DB) }
-        .Balance { strip, to } => if s.has_strip(strip) { s.docs[s.active].strips[strip].balance = std.num.clamp(to.round(), -100.0, 100.0) }
+        .Playing => {}
+        .Fader { strip, to } => s.change_strip(strip) { mut t => t.volume = std.num.clamp(to, MIN_DB, MAX_DB) }
+        .Balance { strip, to } => s.change_strip(strip) { mut t => t.balance = std.num.clamp(to.round(), -100.0, 100.0) }
         .MixerScroll { by } => s.scroll_mixer(by)
-        .Mute { strip } => if s.has_strip(strip) { s.docs[s.active].strips[strip].mute = !s.docs[s.active].strips[strip].mute }
-        .Solo { strip } => if s.has_strip(strip) { s.docs[s.active].strips[strip].solo = !s.docs[s.active].strips[strip].solo }
+        .Mute { strip } => s.change_strip(strip) { mut t => t.mute = !t.mute }
+        .Solo { strip } => s.change_strip(strip) { mut t => t.solo = !t.solo }
     }
 }

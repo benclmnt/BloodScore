@@ -1,0 +1,440 @@
+/// Playback: the score's MIDI rendering as timed cues, mixed by a background task that keeps the
+/// audio device's buffer full.
+namespace studio
+
+@derive(Copy, Eq)
+pub enum CueKind {
+    Attack
+    Release
+    /// `velocity` is the lane's expression.
+    Expression
+}
+
+@derive(Copy)
+pub struct Cue {
+    /// Microseconds from the start.
+    pub at: u64
+    pub kind: CueKind
+    pub lane: u8
+    pub key: u8
+    pub velocity: u8
+}
+
+/// A sound of one instrument: a MIDI channel of a part.
+@derive(Copy)
+pub struct Lane {
+    /// The mixer strip it goes through.
+    pub strip: u64
+    pub bank: u16
+    pub program: u16
+}
+
+/// From `tick` on a tick lasts `per_tick` seconds.
+@derive(Copy)
+struct Pace {
+    tick: i64
+    at: f64
+    per_tick: f64
+}
+
+/// Time against the score, repeats played out.
+pub struct Timeline {
+    priv paces: Vec<Pace> = []
+    priv runs: Vec<ms_midi.Run> = []
+    /// Seconds.
+    pub end: f64 = 0.0
+}
+
+/// What the background task plays.
+pub struct Plan {
+    pub cues: Vec<Cue> = []
+    pub lanes: Vec<Lane> = []
+}
+
+/// Seconds at a played tick.
+pub fn Timeline.seconds(t: Timeline, tick: i64) -> f64 {
+    let p = Pace { tick: 0, at: 0.0, per_tick: 0.0 }
+    for q in t.paces { if q.tick <= tick { p = q } else { break } }
+    p.at + (tick - p.tick).to_f64() * p.per_tick
+}
+
+/// The tick in the written score that sounds at `at` seconds, and quarter notes per minute there.
+pub fn Timeline.written(t: Timeline, at: f64) -> (i64, f64) {
+    let p = Pace { tick: 0, at: 0.0, per_tick: 60.0 / 120.0 / 480.0 }
+    for q in t.paces { if q.at <= at { p = q } else { break } }
+    let played = p.tick + ((at - p.at) / p.per_tick).to_i64()
+    for r in t.runs {
+        if played < r.end + r.offset { return (played - r.offset, 60.0 / (p.per_tick * 480.0)) }
+    }
+    (played, 60.0 / (p.per_tick * 480.0))
+}
+
+/// MIDI files name their tempo with this event.
+priv const META_TEMPO: u8 = 0x51
+/// The drum kits of a General MIDI bank, and the wood blocks the metronome strikes in them.
+priv const DRUM_BANK: u16 = 128
+priv const HIGH_BLOCK: u8 = 76
+priv const LOW_BLOCK: u8 = 77
+priv const CLICK_US: u64 = 50000
+
+priv fn micros(seconds: f64) -> u64 { (seconds * 1.0e6).round().to_u64() }
+
+pub fn plan_of(score: ms_score.Score) -> (Plan, Timeline) fails { ms_midi.Error } {
+    let file = ms_midi.render(score, ms_midi.Options { export_rpns: false })?
+    let per_quarter = file.division.to_f64()
+    let time = Timeline { runs: ms_midi.runs(score, true)? }
+    if !file.tracks.is_empty() {
+        for e in file.tracks[0].events {
+            if e.status != 0xff || e.a != META_TEMPO { continue }
+            let b = file.tracks[0].payload(e)
+            let us = (b[0].to_u64() << 16) | (b[1].to_u64() << 8) | b[2].to_u64()
+            time.paces.push(Pace { tick: e.tick, at: time.seconds(e.tick), per_tick: us.to_f64() / 1.0e6 / per_quarter })
+        }
+    }
+    if time.paces.is_empty() || time.paces[0].tick > 0 {
+        let _ = try time.paces.insert(0, Pace { tick: 0, at: 0.0, per_tick: 1.0 / ms_score.DEFAULT_TEMPO / per_quarter })
+        for i in 1..time.paces.len() {
+            let before = time.paces[i - 1]
+            time.paces[i].at = before.at + (time.paces[i].tick - before.tick).to_f64() * before.per_tick
+        }
+    }
+    let plan = Plan {}
+    // Lanes by part and channel; the part's first staff sets their programs up. Ports don't matter:
+    // a part never has the same channel on two.
+    let known: Map<u64, u8> = Map.new()
+    for staff in 0..file.tracks.len() {
+        let part = score.staves[staff].part
+        for e in file.tracks[staff].events {
+            if e.status == 0xff { continue }
+            let key = (part << 8) | e.channel().to_u64()
+            let lane = if known.lookup(key) is .Some(l) { l } else {
+                let l = std.num.min(plan.lanes.len(), 254).to_u8()
+                if plan.lanes.len() < 255 { plan.lanes.push(Lane { strip: part, bank: if e.channel() == 9 { DRUM_BANK } else { 0 }, program: 0 }) }
+                known.insert(key, l)
+                l
+            }
+            let at = micros(time.seconds(e.tick))
+            if e.note_on() { plan.cues.push(Cue { at, kind: .Attack, lane, key: e.a, velocity: e.b }) }
+            else if e.note_off() { plan.cues.push(Cue { at, kind: .Release, lane, key: e.a, velocity: 0 }) }
+            else if e.kind() == 0xc0 { plan.lanes[lane.to_u64()].program = e.a.to_u16() }
+            else if e.kind() == 0xb0 && (e.a == 2 || e.a == 11) { plan.cues.push(Cue { at, kind: .Expression, lane, key: 0, velocity: e.b }) }
+        }
+    }
+    let click = plan.lanes.len().to_u8()
+    plan.lanes.push(Lane { strip: score.parts.len(), bank: DRUM_BANK, program: 0 })
+    for r in time.runs {
+        let tick = r.start
+        while tick < r.end {
+            let (_, beat, rest) = score.sigs.position(tick.to_i32())
+            let step = ms_score.DIVISION.to_i64() * 4 / std.num.max(1, score.sigs.sig(tick.to_i32()).nominal.den.to_i64())
+            if rest == 0 {
+                let at = micros(time.seconds(tick + r.offset))
+                let key = if beat == 0 { HIGH_BLOCK } else { LOW_BLOCK }
+                plan.cues.push(Cue { at, kind: .Attack, lane: click, key, velocity: 100 })
+                plan.cues.push(Cue { at: at + CLICK_US, kind: .Release, lane: click, key, velocity: 0 })
+            }
+            tick += std.num.max(1, step - rest.to_i64())
+        }
+        time.end = time.seconds(r.end + r.offset)
+    }
+    plan.cues.sort_by { a, b => a.at.cmp(b.at) }
+    (move plan, move time)
+}
+
+/// Gain of each side of a strip through the master strip; the metronome strip sounds when `clicks`.
+pub fn levels_of(strips: [Strip], clicks: bool) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    if strips.is_empty() { return out }
+    let master = side_gains(strips, strips.len() - 1)
+    for i in 0..strips.len() - 1 {
+        let (l, r) = side_gains(strips, i)
+        let on: f32 = if strips[i].kind is .Metronome && !clicks { 0.0 } else { 1.0 }
+        out.push((l * master.0 * on, r * master.1 * on))
+    }
+    out
+}
+
+priv fn side_gains(strips: [Strip], i: u64) -> (f32, f32) {
+    if is_silent(strips, i) || strips[i].volume <= MIN_DB { return (0.0, 0.0) }
+    let gain = std.f32.pow(10.0, strips[i].volume / 20.0)
+    let b = strips[i].balance / 100.0
+    (gain * (1.0 - b), gain * (1.0 + b))
+}
+
+/// The audio device (`mac/sound_mac.m`). One task feeds it.
+pub shareable extern service SoundHost {
+    /// Opens the default output for interleaved stereo; the sample rate, or 0.
+    fn open() -> u32 = "studio_sound_open"
+    /// Drops what is queued. Frames played from here on belong to `turn`.
+    fn cut(turn: u64, playing: u64) = "studio_sound_cut"
+    /// Queues frames, waiting for room; 0 when the device has stopped asking for them.
+    fn write(stereo: [f32]) -> u32 = "studio_sound_write"
+    /// Frames of `turn` played so far.
+    fn played(turn: u64) -> u64 = "studio_sound_played"
+    fn close() = "studio_sound_close"
+}
+
+pub enum Sound {
+    Load { plan: Plan }
+    Play { from: f64, turn: u64 }
+    Stop { turn: u64 }
+    Levels { levels: Vec<(f32, f32)> }
+    Quit
+}
+
+priv const POLYPHONY: u64 = 512
+/// The MIDI volume every channel gets (`DEFAULT_MIDI_VOLUME`); its square is the gain.
+priv const CHANNEL_VOLUME: f32 = 100.0 / 127.0
+/// Frames a second (`studio_sound_open`).
+pub const SOUND_RATE: f64 = 48000.0
+/// Frames mixed at a time.
+priv const CHUNK: u64 = 256
+/// Frames the device's queue holds (`RING` in `sound_mac.m`).
+priv const QUEUE: u64 = 4096
+
+struct Band {
+    player: ms_synth.Player
+    plan: Plan = Plan {}
+    /// Patch of each lane.
+    patches: Vec<u64> = []
+    /// Patches installed so far, by bank and program.
+    installed: Map<u32, u64> = Map.new()
+    levels: Vec<(f32, f32)> = []
+    expression: Vec<u8> = Vec.filled(256, 127)
+    next: u64 = 0
+    /// Frames from the start of the score.
+    frame: u64 = 0
+    rate: u64
+    quit: bool = false
+}
+
+fn Band.new(rate: u32) -> Band { Band { player: ms_synth.Player.new(rate, POLYPHONY), rate: rate.to_u64() } }
+
+priv fn Band.apply_level(mut b: Band, lane: u64) {
+    let strip = b.plan.lanes[lane].strip
+    let (l, r) = if strip < b.levels.len() { b.levels[strip] } else { (1.0f32, 1.0f32) }
+    let e = b.expression[lane].to_f32() / 127.0 * CHANNEL_VOLUME
+    b.player.set_level(lane.to_u8(), l * e * e, r * e * e)
+}
+
+fn Band.set_levels(mut b: Band, move levels: Vec<(f32, f32)>) {
+    b.levels = levels
+    for lane in 0..b.plan.lanes.len() { b.apply_level(lane) }
+}
+
+/// Moves to `from` seconds; expression set before it holds.
+fn Band.seek(mut b: Band, from: f64) {
+    b.player.silence()
+    b.frame = micros(from) * b.rate / 1000000
+    b.next = 0
+    for e in mut b.expression { e = 127 }
+    while b.next < b.plan.cues.len() && b.plan.cues[b.next].at < micros(from) {
+        let c = b.plan.cues[b.next]
+        if c.kind is .Expression { b.expression[c.lane.to_u64()] = c.velocity }
+        b.next += 1
+    }
+    for lane in 0..b.plan.lanes.len() { b.apply_level(lane) }
+}
+
+priv fn Band.frame_of(b: Band, c: Cue) -> u64 { c.at * b.rate / 1000000 }
+
+/// Whether anything is left to hear.
+fn Band.over(b: Band) -> bool { b.next >= b.plan.cues.len() && b.player.active() == 0 }
+
+/// Mixes the next frames, striking each cue on its frame.
+fn Band.mix(mut b: Band, mut stereo: [f32]) {
+    let frames = stereo.len() / 2
+    for x in mut stereo { x = 0.0 }
+    let done: u64 = 0
+    while done < frames {
+        while b.next < b.plan.cues.len() {
+            let c = b.plan.cues[b.next]
+            if b.frame_of(c) > b.frame { break }
+            let lane = c.lane.to_u64()
+            match c.kind {
+                .Attack => if lane < b.patches.len() { b.player.attack(b.patches[lane], c.lane, c.key, c.velocity) }
+                .Release => b.player.release(c.lane, c.key)
+                .Expression => {
+                    b.expression[lane] = c.velocity
+                    b.apply_level(lane)
+                }
+            }
+            b.next += 1
+        }
+        let until = if b.next < b.plan.cues.len() { b.frame_of(b.plan.cues[b.next]) - b.frame } else { frames }
+        let n = std.num.min(until, frames - done)
+        b.player.mix(mut stereo[done * 2..(done + n) * 2])
+        done += n
+        b.frame += n
+    }
+}
+
+/// Takes a new score's plan and decodes the instruments it adds.
+fn Band.load(mut b: Band, bank: ms_synth.Bank, move plan: Plan) needs { ms_synth.Vorbis } {
+    b.player.silence()
+    b.plan = plan
+    b.patches.clear()
+    for lane in b.plan.lanes {
+        let key = (lane.bank.to_u32() << 16) | lane.program.to_u32()
+        if b.installed.lookup(key) is .Some(p) {
+            b.patches.push(p)
+            continue
+        }
+        // A sound the bank lacks stays silent.
+        let at = try { b.player.install(bank.prepare(bank.preset(lane.bank, lane.program)?)?) } catch { _ => std.u64.MAX }
+        b.installed.insert(key, at)
+        b.patches.push(at)
+    }
+    b.seek(0.0)
+}
+
+/// Runs until told to quit. The sound bank is read when the first score is played.
+pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str) needs { SoundHost, ms_synth.Vorbis, std.sys.Fs } {
+    let first = inbox.recv() catch { std.sync.ChannelClosed { .. } => return }
+    let bank = try { ms_synth.load(std.sys.Fs.read(bank_path)?)? } catch { _ => return }
+    let rate = SoundHost.open()
+    if rate == 0 { return }
+    defer SoundHost.close()
+    let b = Band.new(rate)
+    let playing = false
+    let turn: u64 = 0
+    b.take(move first, bank, mut playing, mut turn)
+    let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
+    loop {
+        if playing && b.over() {
+            // Let the queue play out before resting the device.
+            for x in mut chunk { x = 0.0 }
+            for _ in 0..QUEUE / CHUNK { let _ = SoundHost.write(chunk) }
+            SoundHost.cut(turn, 0)
+            playing = false
+        }
+        if !playing {
+            let sound = inbox.recv() catch { std.sync.ChannelClosed { .. } => return }
+            b.take(move sound, bank, mut playing, mut turn)
+            if b.quit { return }
+            continue
+        }
+        let got: Option<Sound> = Result.ok(inbox.try_recv())
+        if move got is .Some(sound) {
+            b.take(move sound, bank, mut playing, mut turn)
+            if b.quit { return }
+            continue
+        }
+        b.mix(mut chunk)
+        if SoundHost.write(chunk) == 0 { playing = false }
+    }
+}
+
+priv fn Band.take(mut b: Band, move sound: Sound, bank: ms_synth.Bank, mut playing: bool, mut turn: u64) needs { SoundHost, ms_synth.Vorbis } {
+    match move sound {
+        .Load { plan } => {
+            b.load(bank, move plan)
+            playing = false
+        }
+        .Play { from, turn: t } => {
+            turn = t
+            b.seek(from)
+            SoundHost.cut(turn, 1)
+            playing = true
+        }
+        .Stop { turn: t } => {
+            turn = t
+            SoundHost.cut(turn, 0)
+            playing = false
+        }
+        .Levels { levels } => b.set_levels(move levels)
+        .Quit => b.quit = true
+    }
+}
+
+/// A plan with one lane: a note at 0.5 s, an expression change at 1 s, a release at 1.5 s.
+priv fn small_plan() -> Plan {
+    Plan {
+        lanes: [Lane { strip: 0, bank: 0, program: 0 }]
+        cues: [
+            Cue { at: 500000, kind: .Attack, lane: 0, key: 60, velocity: 80 }
+            Cue { at: 1000000, kind: .Expression, lane: 0, key: 0, velocity: 64 }
+            Cue { at: 1500000, kind: .Release, lane: 0, key: 60, velocity: 0 }
+        ]
+    }
+}
+
+test "seeking restores the expression set earlier and skips past notes" {
+    let b = Band.new(1000)
+    b.plan = small_plan()
+    b.seek(1.2)
+    assert b.next == 2 && b.expression[0] == 64 && b.frame == 1200
+    b.seek(0.0)
+    assert b.next == 0 && b.expression[0] == 127
+}
+
+test "mixing strikes cues on their frame, whatever the chunk size" {
+    let b = Band.new(1000)
+    b.plan = small_plan()
+    let chunk: Vec<f32> = Vec.filled(2 * 333, 0.0)
+    b.mix(mut chunk)
+    assert b.next == 0
+    b.mix(mut chunk)
+    assert b.next == 1 && b.frame == 666
+    b.mix(mut chunk)
+    b.mix(mut chunk)
+    assert b.next == 2 && !b.over()
+    b.mix(mut chunk)
+    assert b.over()
+}
+
+test "time follows the tempo and repeats" {
+    // One 1920-tick bar played twice at 120, then at 60.
+    let t = Timeline {
+        paces: [Pace { tick: 0, at: 0.0, per_tick: 0.5 / 480.0 }, Pace { tick: 1920, at: 2.0, per_tick: 1.0 / 480.0 }]
+        runs: [ms_midi.Run { first: 0, limit: 1, start: 0, end: 1920, offset: 0 }, ms_midi.Run { first: 0, limit: 1, start: 0, end: 1920, offset: 1920 }]
+    }
+    assert (t.seconds(2400) - 3.0).abs() < 1.0e-9
+    let (tick, tempo) = t.written(3.0)
+    assert tick == 480 && (tempo - 60.0).abs() < 1.0e-9
+}
+
+test "strips turn into gains through the master" {
+    let strips: Vec<Strip> = [
+        Strip { name: "a", balance: 100.0 }
+        Strip { name: "b", mute: true }
+        Strip { kind: .Metronome, name: "m" }
+        Strip { kind: .Master, name: "all", volume: -20.0 }
+    ]
+    let g = levels_of(strips, false)
+    assert g.len() == 3 && g[0].0 == 0.0 && (g[0].1 - 0.2).abs() < 1.0e-6 && g[1].1 == 0.0 && g[2].0 == 0.0
+    assert levels_of(strips, true)[2].0 > 0.09
+}
+
+/// Plays a score offline: `MS_BASIC_SF3=... STUDIO_PLAY=score.mscz blood test studio --show-output`.
+test "a score mixes faster than it plays" {
+    provide { std.sys.Host, ms_synth.Vorbis } {
+        if std.sys.Env.var("MS_BASIC_SF3") is .Some(bank_path) {
+            if std.sys.Env.var("STUDIO_PLAY") is .Some(path) {
+                let t0 = std.perf.now_ns()
+                let score = ms_mscx.load(path, std.sys.Fs.read(path)?, false)?
+                let t1 = std.perf.now_ns()
+                let (plan, time) = plan_of(score)?
+                let t2 = std.perf.now_ns()
+                let (cues, lanes) = (plan.cues.len(), plan.lanes.len())
+                let bank = ms_synth.load(std.sys.Fs.read(bank_path)?)?
+                let t3 = std.perf.now_ns()
+                let b = Band.new(48000)
+                b.load(bank, move plan)
+                let t4 = std.perf.now_ns()
+                let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
+                let (peak, voices, frames): (f32, u64, u64) = (0.0, 0, 0)
+                while !b.over() && frames < 48000 * 3600 {
+                    b.mix(mut chunk)
+                    frames += CHUNK
+                    voices = std.num.max(voices, b.player.active())
+                    for x in chunk { peak = std.num.max(peak, x.abs()) }
+                }
+                let t5 = std.perf.now_ns()
+                assert peak > 0.0
+                assert b.over()
+                std.sys.Stdio.eprintln("$cues cues, $lanes lanes, ${time.end} s; read ${(t1 - t0) / 1000000} ms, plan ${(t2 - t1) / 1000000} ms, bank ${(t3 - t2) / 1000000} ms, patches ${(t4 - t3) / 1000000} ms; mixed ${frames / 48000} s in ${(t5 - t4) / 1000000} ms, peak $peak, $voices voices")
+            }
+        }
+    }
+}
