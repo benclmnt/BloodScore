@@ -6,10 +6,7 @@ priv struct Region {
     layer: Layer
     wave: u64
     rate: u32
-    start: u64
-    end: u64
-    loop_start: u64
-    loop_end: u64
+    addresses: Addresses
     mode: i64
     exclusive: i64
     root: f64
@@ -40,24 +37,19 @@ pub struct Patch {
     priv mods: Vec<Modulator> = []
 }
 
-priv fn Bank.offset(bank: Bank, layer: Layer, fine: u64, coarse: u64) -> i64 {
-    bank.generator(layer, fine, 0) + 32768 * bank.generator(layer, coarse, 0)
-}
-
 priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64, mod_start: u64, mod_end: u64, controls: LiveControls) -> Region fails { Error } {
     let s = bank.sample(layer.sample_id())?
-    let start = std.num.clamp(bank.offset(layer, 0, 4), 0, size)
-    let end = std.num.clamp(size + bank.offset(layer, 1, 12), 0, size)
-    if start >= end || s.rate == 0 { fail .Sample }
-    let lo = std.num.clamp(s.loop_start + bank.offset(layer, 2, 45), start, end)
-    let hi = std.num.clamp(s.loop_end + bank.offset(layer, 3, 50), start, end)
-    let mode = if hi - lo >= 2 { bank.generator(layer, 54, 0) } else { 0 }
+    if size <= 0 || s.rate == 0 { fail .Sample }
+    let addresses = Addresses {
+        last: size - 1, loop_start: s.loop_start, loop_end: s.loop_end
+        start_offset: bank.address(layer, 0, 4), end_offset: bank.address(layer, 1, 12)
+        loop_start_offset: bank.address(layer, 2, 45), loop_end_offset: bank.address(layer, 3, 50)
+    }
     let root = bank.generator(layer, 58, -1)
     let key = if root < 0 || root > 127 { s.root.to_i64() } else { root }
     let tuning = bank.generator(layer, 51, 0) * 100 + bank.generator(layer, 52, 0)
     Region {
-        layer, wave, rate: s.rate, start: start.to_u64(), end: end.to_u64()
-        loop_start: lo.to_u64(), loop_end: hi.to_u64(), mode
+        layer, wave, rate: s.rate, addresses, mode: bank.generator(layer, 54, 0)
         exclusive: bank.generator(layer, 57, 0)
         cutoff: bank.generator(layer, 8, 13500), resonance: bank.generator(layer, 9, 0)
         mod_filter: bank.generator(layer, 11, 0), mod_pitch: bank.generator(layer, 7, 0), mod_start, mod_end
@@ -106,6 +98,8 @@ priv struct Voice {
     order: u64
     exclusive: i64
     phase: f64
+    window: Window
+    mode: i64
     base_step: f64
     step: f64
     lfo: Lfo
@@ -156,8 +150,12 @@ priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8
     let mods = note_mods(routes[r.mod_start..r.mod_end], key, velocity)
     let cents = (key.to_f64() - r.root) * r.scale + r.tune + mods[51] * 100.0 + mods[52]
     let step = r.rate.to_f64() / rate.to_f64() * std.f64.exp2(std.num.clamp(cents, -18000.0, 18000.0) / 1200.0)
+    let window = sample_window(r.addresses, mods)
+    let mode = if window.loop_end - window.loop_start >= 2 { r.mode } else { 0 }
+    let phase = if (mode == 1 || mode == 3) && window.start >= window.loop_end { window.loop_start } else { window.start }
     Voice {
-        patch, slot, channel, key, order, exclusive: r.exclusive, phase: r.start.to_f64(), base_step: step, step
+        patch, slot, channel, key, order, exclusive: r.exclusive, phase: phase.to_f64(), window, mode, base_step: step, step
+        done: window.start + 1 == window.end
         // FluidSynth::init sets synth.min-note-length to 10 ms. Truncate
         // to frames before rounding up to the next rvoice block boundary.
         minimum_blocks: (rate.to_u64() / 100 + BLOCK - 1) / BLOCK
@@ -258,18 +256,20 @@ priv struct ChannelMix {
 
 priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f32], mut aux: [f32]) {
     let r: view Region = patch.regions[v.slot]
-    let wrap = r.mode == 1 || (r.mode == 3 && !v.releasing)
-    let hi = if wrap { r.loop_end } else { r.end }
-    let lo = if wrap { r.loop_start } else { r.start }
+    if v.done { return }
+    let w = v.window
+    let wrap = v.mode == 1 || (v.mode == 3 && !v.releasing)
+    let hi = if wrap { w.loop_end } else { w.end }
+    let lo = if wrap { w.loop_start } else { w.start }
     let step = v.step * level.bend
     for frame in 0..(stereo.len() / 2) {
         if v.remaining == 0 {
             v.advance(r.controls, level)
             if v.done { break }
-            if wrap && r.mode == 3 && v.releasing {
+            if wrap && v.mode == 3 && v.releasing {
                 wrap = false
-                hi = r.end
-                lo = r.start
+                hi = w.end
+                lo = w.start
             }
             step = v.step * level.bend
         }
@@ -283,7 +283,7 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f3
         }
         let i = v.phase.to_u64()
         let x = ((v.phase - i.to_f64()) * 256.0).trunc().to_f32() / 256.0
-        let raw = cubic(patch.waves[r.wave], i, x, r.start, lo, hi, wrap, v.looping && wrap)
+        let raw = cubic(patch.waves[r.wave], i, x, w.start, lo, hi, wrap, v.looping && wrap)
         let sample = filtered(mut v.filter, raw * v.amp)
         let index = (BLOCK - 1 - v.remaining).to_f32()
         let left_sample = (v.left.from + v.left.delta * index) * sample * level.left
