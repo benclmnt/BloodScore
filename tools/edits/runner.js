@@ -125,7 +125,22 @@ var OPS = {
             if (c.element && c.element.type === Element.CHORD && n++ % parseInt(a[0]) === 0) found.push(c.element.notes[0])
             if (!c.next()) break
         }
-        for (var i = 0; i < found.length; i++) { curScore.selection.select(found[i], false); cmd(a[1]) }
+        for (var i = 0; i < found.length; i++) {
+            // Only a selection that the user interface makes tells note input which duration to go on with,
+            // so go to the chord with its actions first: from the one before it or after it.
+            var there = false
+            for (var way = 0; way < 2 && !there; way++) {
+                var back = way ? "next-chord" : "prev-chord"
+                curScore.selection.select(found[i], false); cmd(back)
+                if (curScore.selection.elements[0] && curScore.selection.elements[0].is(found[i])) continue
+                for (var k = 0; k < 9 && !there; k++) {
+                    cmd(way ? "prev-chord" : "next-chord")
+                    var at = curScore.selection.elements[0]
+                    there = at && at.type === Element.NOTE && at.parent.is(found[i].parent)
+                }
+            }
+            curScore.selection.select(found[i], false); cmd(a[1])
+        }
     },
     "time-signature": function(a) {
         var c = cursorAt(0), nd = a[1].split("/"), t = newElement(Element.TIMESIG)
