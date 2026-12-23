@@ -1,0 +1,482 @@
+namespace ms_edit
+
+// Making room for notes and filling what is left with rests (editing/cmd.cpp and edit.cpp). Lengths
+// `l`, `gap` and `len` are in the staff's own (written) time, ticks in score time.
+
+fn Editor.stretch(e: Editor, track: u64, tick: ms_score.Fraction) -> ms_score.Fraction {
+    e.s().time_stretch(track / ms_score.VOICES, tick)
+}
+
+fn reversed(list: [ms_score.Duration]) -> Vec<ms_score.Duration> {
+    let out: Vec<ms_score.Duration> = []
+    for i in 0..list.len() { out.push(list[list.len() - 1 - i]) }
+    out
+}
+
+/// Whether a voice has any chord or rest in a measure.
+pub fn has_voice(s: ms_score.Score, m: ms_score.ItemId, track: u64) -> bool {
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        if s.el(seg, track).ok() { return true }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    false
+}
+
+/// Fills `l` from `tick` on with rests, over several measures if need be, and returns them. In a tuplet
+/// they stop at its end. An empty voice other than the first gets no measure rests.
+pub fn Editor.set_rests(mut e: Editor, tick: ms_score.Fraction, track: u64, l: ms_score.Fraction, dots: bool,
+        tuplet: ms_score.ItemId, measure_rests: bool) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let staff = track / ms_score.VOICES
+    let at = tick
+    let left = l
+    let m = e.s().measure_at(tick)
+    while left.num > 0 {
+        let bar = e.s().measure(m).to_owned()
+        let stretch = e.stretch(track, at)
+        let f = if tuplet.ok() {
+            let room = tuplet_length(e.s(), tuplet)
+            for x in tuplet_elements(e.s(), tuplet) {
+                if e.s().tick(x) >= at { break }
+                room = room.sub(written(e.s(), x))
+            }
+            if room < left { left = room }
+            room
+        } else { bar.tick.add(bar.ticks).sub(at).mul(stretch) }
+        if f > left { f = left }
+        if f.num <= 0 { return out }
+        let whole = at == bar.tick && f == stretched_len(e.s(), m, staff)
+        let empty = track % ms_score.VOICES != 0 && !has_voice(e.s(), m, track)
+        if !(empty && whole) {
+            if bar.timesig == bar.ticks && whole && !tuplet.ok() && measure_rests {
+                out.push(e.add_rest(at, track, ms_score.Duration.new(.VMeasure, 0), tuplet))
+            } else {
+                let list = if tuplet.ok() { reversed(ms_score.split_duration(left, if dots { ms_score.MAX_DOTS } else { 0 })) }
+                    else { e.s().rhythmic_durations(m, f, true, at.sub(bar.tick).mul(stretch), bar.timesig, if dots { 1 } else { 0 }, stretch) }
+                if list.is_empty() { return out }
+                for d in list {
+                    let r = e.add_rest(at, track, d, tuplet)
+                    if empty { e.set(r, .Gap, .Bool(true)) }
+                    out.push(r)
+                    at = end_tick(e.s(), r)
+                }
+            }
+        }
+        left = left.sub(f)
+        m = e.s().next_measure(m)
+        if !m.ok() { break }
+        at = e.s().measure(m).tick
+    }
+    out
+}
+
+/// Written length of a chord, rest or tuplet, not counting the tuplets around it.
+pub fn written(s: ms_score.Score, x: ms_score.ItemId) -> ms_score.Fraction {
+    if s.kind(x) is .Tuplet { s.tuplet(x).ticks } else { s.chord_rest(x).ticks }
+}
+
+/// Written length of all that fits in a tuplet.
+fn tuplet_length(s: ms_score.Score, tuplet: ms_score.ItemId) -> ms_score.Fraction {
+    let t = s.tuplet(tuplet)
+    ms_score.Duration.new(t.base, t.base_dots.to_i32()).fraction().mul_int(t.ratio.num)
+}
+
+/// Makes sure a voice has a chord or rest at a segment: fills the measure around it with rests, unless
+/// a longer note sounds there.
+pub fn Editor.expand_voice(mut e: Editor, seg: ms_score.ItemId, track: u64) {
+    if !seg.ok() || e.s().el(seg, track).ok() { return }
+    let m = e.s().segment(seg).measure
+    let start = e.s().measure(m).tick
+    let tick = e.s().tick(seg)
+    let from = start
+    let prev = e.s().prev_segment(seg, ms_score.SEG_CHORD_REST)
+    while prev.ok() && !e.s().el(prev, track).ok() { prev = e.s().prev_segment(prev, ms_score.SEG_CHORD_REST) }
+    if prev.ok() {
+        let end = end_tick(e.s(), e.s().el(prev, track))
+        if end > tick { return }
+        from = end
+    }
+    let stretch = e.stretch(track, from)
+    if tick > from { e.set_rests(from, track, tick.sub(from).mul(stretch), false, ms_score.NO_ITEM, true) }
+    let next = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
+    while next.ok() && !e.s().el(next, track).ok() { next = e.s().next_segment(next, ms_score.SEG_CHORD_REST) }
+    let ticks = e.s().measure(m).ticks
+    let l = (if next.ok() { e.s().tick(next) } else { start.add(ticks) }).sub(tick)
+    if l == ticks { let _ = e.add_rest(tick, track, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM) }
+    else { let _ = e.set_rests(tick, track, l.mul(stretch), false, ms_score.NO_ITEM, true) }
+}
+
+/// Copies what makes a note: pitch, spelling, fret and head.
+fn Editor.copy_note(mut e: Editor, note: ms_score.ItemId, chord: ms_score.ItemId) -> ms_score.ItemId {
+    let from = e.s().note(note).to_owned()
+    let n = e.create(.Note, e.s().track(chord))
+    e.edit_note(n) { mut x =>
+        x.pitch = from.pitch
+        x.tpc1 = from.tpc1
+        x.tpc2 = from.tpc2
+        x.fret = from.fret
+        x.string = from.string
+        x.head = from.head
+        x.head_type = from.head_type
+    }
+    e.add(chord, n)
+    n
+}
+
+/// The notes of a chord from the lowest up.
+pub fn notes_of(s: ms_score.Score, chord: ms_score.ItemId) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    if !(s.kind(chord) is .Chord) { return out }
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        out.push(n)
+        n = s.next(n)
+    }
+    out
+}
+
+/// A chord with the notes of `from` at `tick`, tied to it if `tied`.
+pub fn Editor.repeat_chord(mut e: Editor, from: ms_score.ItemId, tick: ms_score.Fraction, d: ms_score.Duration, tied: bool,
+        tuplet: ms_score.ItemId) -> ms_score.ItemId {
+    let c = e.new_cr(.Chord, e.s().track(from), d, d.fraction())
+    let stem = e.s().chord_rest(from).stem_dir
+    e.edit_cr(c) { mut x => x.stem_dir = stem }
+    e.place(c, tick, tuplet)
+    for n in notes_of(e.s(), from) {
+        let copy = e.copy_note(n, c)
+        if tied { e.tie(n, copy) }
+    }
+    c
+}
+
+/// Sets the written length of a chord or rest and nothing around it.
+fn Editor.set_length(mut e: Editor, cr: ms_score.ItemId, d: ms_score.Duration) {
+    let length = if d.ty is .VMeasure { stretched_len(e.s(), e.s().measure_of(cr), e.s().staff_of(cr)) } else { d.fraction() }
+    e.edit_cr(cr) { mut c =>
+        c.ty = d.ty
+        c.dots = d.dots.to_u8()
+        c.ticks = length
+    }
+}
+
+/// Top-level tuplet around a chord or rest.
+fn outermost(s: ms_score.Score, tuplet: ms_score.ItemId) -> ms_score.ItemId {
+    let t = tuplet
+    while s.tuplet(t).tuplet.ok() { t = s.tuplet(t).tuplet }
+    t
+}
+
+/// The last chord or rest in a tuplet, nested ones included.
+fn last_in(s: ms_score.Score, tuplet: ms_score.ItemId) -> ms_score.ItemId {
+    let x = tuplet
+    while s.kind(x) is .Tuplet { x = s.tuplet(x).last_el }
+    x
+}
+
+/// Removes the chords and rests of a tuplet, and it with them. Slurs and trills that start in it go too.
+pub fn Editor.delete_tuplet(mut e: Editor, tuplet: ms_score.ItemId, rest: bool) {
+    let t = e.s().tuplet(tuplet).to_owned()
+    let track = e.s().track(tuplet)
+    for x in tuplet_elements(e.s(), tuplet) {
+        if e.s().kind(x) is .Tuplet { e.delete_tuplet(x, false) } else { e.remove_cr(x) }
+    }
+    if rest { let _ = e.set_rests(t.tick, track, t.ticks, true, t.tuplet, true) }
+}
+
+/// Removes a chord or rest with the slurs and trills that start on it.
+pub fn Editor.remove_cr(mut e: Editor, cr: ms_score.ItemId) {
+    if e.s().kind(cr) is .Chord {
+        let gone: Vec<ms_score.ItemId> = []
+        let tick = e.s().tick(cr)
+        for i in 0..e.s().spanners.len() {
+            let id = e.s().spanners[i]
+            if e.s().spanner(id).tick > tick { break }
+            if e.s().spanner(id).start == cr && e.s().kind(id) is .Slur | .Trill { gone.push(id) }
+        }
+        for id in gone { e.remove_span(id) }
+    }
+    e.remove(cr)
+}
+
+/// Frees up to `gap` from a segment on by removing or shortening what is there, and returns how much
+/// was freed: it stops at the end of the measure, and of `tuplet` if there is one. With `keep`
+/// the chord or rest at the segment itself stays.
+fn Editor.make_gap(mut e: Editor, seg: ms_score.ItemId, track: u64, gap: ms_score.Fraction, tuplet: ms_score.ItemId, keep: bool) -> ms_score.Fraction {
+    let m = e.s().segment(seg).measure
+    let start = e.s().tick(seg)
+    let measure_end = e.s().measure(m).tick.add(e.s().measure(m).ticks)
+    let stretch = e.stretch(track, start)
+    let unit = actual(e.s(), ms_score.Fraction { num: 1, den: 1 }, tuplet, stretch)
+    let freed = ms_score.FRACTION_ZERO
+    let left = gap
+    // Everything up to here is free.
+    let at = start
+    while left.num > 0 && at < measure_end {
+        // The next chord or rest from `at` on; between it and `at` other voices may have a hole.
+        let cr = ms_score.NO_ITEM
+        let sg = e.s().first_segment(m, ms_score.SEG_CHORD_REST)
+        while sg.ok() {
+            if e.s().tick(sg) >= at && e.s().el(sg, track).ok() {
+                cr = e.s().el(sg, track)
+                break
+            }
+            sg = e.s().next_segment(sg, ms_score.SEG_CHORD_REST)
+        }
+        let next = if cr.ok() { e.s().tick(cr) } else { measure_end }
+        if next > at {
+            let hole = next.sub(at).div(unit)
+            if hole > left { hole = left }
+            freed = freed.add(hole)
+            left = left.sub(hole)
+            at = next
+            continue
+        }
+        let own = e.s().chord_rest(cr).tuplet
+        if tuplet.ok() {
+            let t = own
+            while t.ok() && t != tuplet { t = e.s().tuplet(t).tuplet }
+            if !t.ok() { break }
+        }
+        let old = e.s().chord_rest(cr).to_owned()
+        let l = old.ticks
+        let whole = ms_score.NO_ITEM
+        if own != tuplet {
+            // The start of a tuplet (within `tuplet`): all of it goes.
+            whole = own
+            while e.s().tuplet(whole).tuplet != tuplet { whole = e.s().tuplet(whole).tuplet }
+            l = e.s().tuplet(whole).ticks
+        }
+        // What was too much to take comes back as shorter copies, so keep the notes until then.
+        let tick = e.s().tick(cr)
+        let cut = left < l
+        let is_chord = e.s().kind(cr) is .Chord
+        if whole.ok() { e.delete_tuplet(whole, false) }
+        else if tick != start || !keep { e.remove(cr) }
+        else if is_chord {
+            let tremolo = tremolo_of(e.s(), cr)
+            if tremolo.ok() { e.remove(tremolo) }
+        }
+        if cut {
+            let from = tick.add(left.mul(unit))
+            let rest = l.sub(left)
+            let list = if tuplet.ok() { reversed(ms_score.split_duration(rest, 0)) } else {
+                let r = from.sub(e.s().measure(m).tick).mul(stretch)
+                e.s().rhythmic_durations(m, rest, true, r, e.s().measure(m).timesig, 0, stretch)
+            }
+            for d in list {
+                let x = if whole.ok() || !is_chord { e.add_rest(from, track, d, tuplet) }
+                    else { e.repeat_chord(cr, from, d, false, tuplet) }
+                from = end_tick(e.s(), x)
+            }
+            freed = gap
+            left = ms_score.FRACTION_ZERO
+            break
+        }
+        freed = freed.add(l)
+        left = left.sub(l)
+        at = tick.add(l.mul(unit))
+    }
+    e.clear_gap(track, start, start.add(freed.mul(unit)))
+    freed
+}
+
+/// Removes the annotations and slurs of a track that lost their notes in `[from, to)`.
+fn Editor.clear_gap(mut e: Editor, track: u64, from: ms_score.Fraction, to: ms_score.Fraction) {
+    let gone: Vec<ms_score.ItemId> = []
+    let seg = segment_at(e.s(), from)
+    if seg.ok() { seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST) }
+    while seg.ok() && e.s().tick(seg) < to {
+        let a = e.s().first_child(seg)
+        while a.ok() {
+            if e.s().track(a) == track && !is_system_wide(e.s(), a) && !can_float(e.s().kind(a)) { gone.push(a) }
+            a = e.s().next(a)
+        }
+        seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    for i in 0..e.s().spanners.len() {
+        let id = e.s().spanners[i]
+        let x = e.s().spanner(id)
+        if x.tick >= to { break }
+        if !(e.s().kind(id) is .Slur) || e.s().track(id) != track { continue }
+        let end = x.tick2()
+        if (x.tick > from && x.tick < to) || (end > from && end < to) { gone.push(id) }
+    }
+    for id in gone { if e.alive(id) { e.remove(id) } }
+}
+
+/// Text and symbols that belong to the whole system rather than to a staff.
+pub fn is_system_wide(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    s.kind(id) is .TempoText | .RehearsalMark | .SystemText | .TripletFeel | .Volta | .GradualTempoChange | .Marker | .Jump
+        || (s.kind(id) is .Textline && s.get_bool(id, .SystemFlag))
+}
+
+/// Annotations that may stand between notes (EngravingItem::allowTimeAnchor).
+fn can_float(kind: ms_score.ElementType) -> bool {
+    kind is .Dynamic | .Expression | .StaffText | .SystemText | .Harmony | .FretDiagram | .PlaytechAnnotation | .TempoText
+        | .RehearsalMark | .Sticking | .FiguredBass | .Hairpin | .TripletFeel
+}
+
+/// Cuts a length starting at a chord or rest at the bar lines; within a tuplet it must fit.
+fn Editor.split_at_bars(e: Editor, cr: ms_score.ItemId, gap: ms_score.Fraction) -> Vec<ms_score.Fraction> {
+    let out: Vec<ms_score.Fraction> = []
+    let tuplet = e.s().chord_rest(cr).tuplet
+    if tuplet.ok() {
+        let room = tuplet_length(e.s(), tuplet)
+        for x in tuplet_elements(e.s(), tuplet) {
+            if x == cr { break }
+            room = room.sub(written(e.s(), x))
+        }
+        if room >= gap { out.push(gap) }
+        return out
+    }
+    let m = e.s().measure_of(cr)
+    let at = e.s().tick(cr)
+    let left = gap
+    while left.num > 0 && m.ok() {
+        let bar = e.s().measure(m)
+        let room = bar.tick.add(bar.ticks).sub(at).mul(e.stretch(e.s().track(cr), at))
+        if room >= left {
+            out.push(left)
+            break
+        }
+        out.push(room)
+        left = left.sub(room)
+        m = e.s().next_measure(m)
+        if m.ok() { at = e.s().measure(m).tick }
+    }
+    out
+}
+
+/// Gives a chord or rest the written length `to`: shorter leaves rests behind it if `fill`, longer takes
+/// the time from what follows, tying notes over bar lines.
+pub fn Editor.change_length(mut e: Editor, cr: ms_score.ItemId, to: ms_score.Fraction, fill: bool) {
+    if e.s().kind(cr) is .MeasureRepeat || to.num <= 0 { return }
+    let from = e.s().chord_rest(cr).ticks
+    let track = e.s().track(cr)
+    let tuplet = e.s().chord_rest(cr).tuplet
+    let is_chord = e.s().kind(cr) is .Chord
+    if from == to {
+        if e.s().chord_rest(cr).ty is .VMeasure {
+            if ms_score.Duration.exact(to) is .Some(d) { e.set_length(cr, d) }
+        }
+        return
+    }
+    if to < from {
+        if is_chord {
+            let tremolo = tremolo_of(e.s(), cr)
+            if tremolo.ok() { e.remove(tremolo) }
+            for n in notes_of(e.s(), cr) {
+                let gone: Vec<ms_score.ItemId> = []
+                let c = e.s().first_child(n)
+                while c.ok() {
+                    if e.s().kind(c) is .Tie | .LaissezVib | .PartialTie | .Glissando | .GuitarBend { gone.push(c) }
+                    c = e.s().next(c)
+                }
+                for x in gone { e.remove_span(x) }
+            }
+        }
+        let list = ms_score.split_duration(to, ms_score.MAX_DOTS)
+        if list.is_empty() { return }
+        e.set_length(cr, list[0])
+        let at = end_tick(e.s(), cr)
+        for i in 1..list.len() {
+            for r in e.set_rests(at, track, list[i].fraction(), list[i].dots > 0, tuplet, true) { at = end_tick(e.s(), r) }
+        }
+        if fill { e.set_rests(end_tick(e.s(), cr), track, from.sub(to), false, tuplet, true) }
+        return
+    }
+    let at = e.s().tick(cr)
+    // The chord so far, to tie to.
+    let last = ms_score.NO_ITEM
+    let parts = e.split_at_bars(cr, to)
+    for i in 0..parts.len() {
+        let l = parts[i]
+        let seg = segment_at(e.s(), at)
+        if !seg.ok() {
+            let m = e.s().measure_at(at)
+            seg = e.get_segment(m, ms_score.SEG_CHORD_REST, at.sub(e.s().measure(m).tick))
+        }
+        e.expand_voice(seg, track)
+        e.make_gap(segment_at(e.s(), at), track, l, tuplet, i == 0)
+        let list = ms_score.split_duration(l, ms_score.MAX_DOTS)
+        if list.is_empty() { return }
+        if !is_chord {
+            if i > 0 {
+                for r in e.set_rests(at, track, l, false, tuplet, true) { at = end_tick(e.s(), r) }
+                continue
+            }
+            e.set_length(cr, list[0])
+            at = end_tick(e.s(), cr)
+            for k in 1..list.len() {
+                for r in e.set_rests(at, track, list[k].fraction(), list[k].dots > 0, tuplet, true) { at = end_tick(e.s(), r) }
+            }
+            continue
+        }
+        // Off the beat the short values come first.
+        let in_bar = at.sub(e.s().measure(e.s().measure_at(at)).tick)
+        if in_bar.ticks() % list[0].fraction().ticks() != 0 { list = reversed(list) }
+        for d in list {
+            if last.ok() { last = e.repeat_chord(last, at, d, true, tuplet) } else {
+                e.set_length(cr, d)
+                last = cr
+            }
+            at = end_tick(e.s(), last)
+        }
+    }
+}
+
+/// Replaces a chord or rest by a tuplet of `ratio` with the note first and rests after it.
+pub fn Editor.make_tuplet(mut e: Editor, cr: ms_score.ItemId, ratio: ms_score.Fraction) -> ms_score.ItemId {
+    let old = e.s().chord_rest(cr).to_owned()
+    let track = e.s().track(cr)
+    let tick = e.s().tick(cr)
+    let l = old.ticks.reduced()
+    let .Some(base) = ms_score.Duration.exact(l.mul(ms_score.Fraction.new(1, ratio.den))) else { return ms_score.NO_ITEM }
+    let m = e.s().measure_of(cr)
+    let is_chord = e.s().kind(cr) is .Chord
+    let t = e.create(.Tuplet, track)
+    e.edit_tuplet(t) { mut x =>
+        x.ratio = ratio
+        x.base = base.ty
+        x.base_dots = base.dots.to_u8()
+        x.tick = tick
+        x.ticks = l
+        x.tuplet = old.tuplet
+    }
+    e.remove_cr(cr)
+    e.add(m, t)
+    let first = if is_chord { e.repeat_chord(cr, tick, base, false, t) } else { e.add_rest(tick, track, base, t) }
+    let at = end_tick(e.s(), first)
+    for _ in 1..ratio.num {
+        let r = e.add_rest(at, track, base, t)
+        at = end_tick(e.s(), r)
+    }
+    t
+}
+
+/// Makes something start at `tick` in a voice: a longer chord or rest that sounds there is cut in two, and
+/// an empty voice filled. Returns the segment (Score::handleOverlappingChordRest).
+pub fn Editor.open_at(mut e: Editor, tick: ms_score.Fraction, track: u64) -> ms_score.ItemId {
+    let m = e.s().measure_at(tick)
+    let seg = e.get_segment(m, ms_score.SEG_CHORD_REST, tick.sub(e.s().measure(m).tick))
+    if e.s().el(seg, track).ok() { return seg }
+    let prev = e.s().prev_segment(seg, ms_score.SEG_CHORD_REST)
+    while prev.ok() && !e.s().el(prev, track).ok() { prev = e.s().prev_segment(prev, ms_score.SEG_CHORD_REST) }
+    let cr = if prev.ok() { e.s().el(prev, track) } else { ms_score.NO_ITEM }
+    if cr.ok() && end_tick(e.s(), cr) > tick {
+        let tuplet = e.s().chord_rest(cr).tuplet
+        let unit = actual(e.s(), ms_score.Fraction { num: 1, den: 1 }, tuplet, e.stretch(track, tick))
+        let l = tick.sub(e.s().tick(cr)).div(unit)
+        e.change_length(cr, l, true)
+        // What one written value can't hold is tied on.
+        let left = l.sub(e.s().chord_rest(cr).ticks)
+        if left.num > 0 && e.s().kind(cr) is .Chord {
+            let last = cr
+            e.make_gap(segment_at(e.s(), end_tick(e.s(), cr)), track, left, tuplet, false)
+            for d in ms_score.split_duration(left, ms_score.MAX_DOTS) { last = e.repeat_chord(last, end_tick(e.s(), last), d, true, tuplet) }
+        }
+    }
+    e.expand_voice(seg, track)
+    segment_at(e.s(), tick)
+}

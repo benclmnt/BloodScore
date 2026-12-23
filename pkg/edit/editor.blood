@@ -1,0 +1,578 @@
+namespace ms_edit
+
+/// What is selected and where the input cursor stands: restored by undo and redo.
+pub struct View {
+    /// Index in `Doc.scores` of the score being edited.
+    pub cur: u64 = 0
+    pub sel: Selection = Selection {}
+    pub input: Input = Input {}
+}
+
+/// A document being edited. Algorithms read the current score through `s()` and change it only
+/// through the primitives below, which journal the old state before they touch it. An action is a
+/// call of `run`, or the changes between `begin` and `end`.
+pub struct Editor {
+    pub doc: ms_score.Doc
+    pub view: View = View {}
+    priv history: UndoStack<Change, View>
+    /// Something changed that the timeline of the score is derived from.
+    priv stale: bool = false
+}
+
+pub fn Editor.new(move doc: ms_score.Doc) -> Editor { Editor { doc: move doc, history: UndoStack.new() } }
+
+/// The score being edited.
+@inline
+pub fn Editor.s(e: Editor) -> view ms_score.Score { e.doc.scores[e.view.cur] }
+
+// ---------------------------------------------------------------- actions
+
+pub fn Editor.begin(mut e: Editor, name: str) { e.history.begin(name, e.view) }
+
+pub fn Editor.end(mut e: Editor) {
+    e.settle()
+    e.rebind_spanners()
+    e.history.end(e.view)
+}
+
+/// Takes back everything since `begin`.
+pub fn Editor.rollback(mut e: Editor) {
+    let before = e.history.before() ?? return
+    let doc = std.mem.replace(mut e.doc, ms_score.Doc {})
+    e.history.rollback() { mut c => flip_change(mut doc, mut c) }
+    e.doc = move doc
+    e.view = move before
+    for i in 0..e.doc.scores.len() { e.doc.scores[i].rebuild_timeline() }
+}
+
+/// Runs `f` as one action.
+pub fn Editor.run(mut e: Editor, name: str, f: (mut Editor) -> ()) {
+    e.begin(name)
+    f(mut e)
+    e.end()
+}
+
+pub fn Editor.can_undo(e: Editor) -> bool { e.history.can_undo() }
+
+pub fn Editor.can_redo(e: Editor) -> bool { e.history.can_redo() }
+
+/// Whether nothing changed since the document was loaded or saved.
+pub fn Editor.is_clean(e: Editor) -> bool { e.history.is_clean() }
+
+pub fn Editor.mark_clean(mut e: Editor) { e.history.mark_clean() }
+
+/// Names of the actions `undo` and `redo` would take, empty for none.
+pub fn Editor.undo_name(e: Editor) -> str { if e.history.last() is .Some(m) { m.name.clone() } else { "" } }
+
+pub fn Editor.redo_name(e: Editor) -> str { if e.history.next() is .Some(m) { m.name.clone() } else { "" } }
+
+pub fn Editor.undo(mut e: Editor) {
+    let doc = std.mem.replace(mut e.doc, ms_score.Doc {})
+    let v = e.history.undo(e.view) { mut c => flip_change(mut doc, mut c) }
+    e.doc = move doc
+    e.restore(move v)
+}
+
+pub fn Editor.redo(mut e: Editor) {
+    let doc = std.mem.replace(mut e.doc, ms_score.Doc {})
+    let v = e.history.redo(e.view) { mut c => flip_change(mut doc, mut c) }
+    e.doc = move doc
+    e.restore(move v)
+}
+
+fn Editor.restore(mut e: Editor, move v: Option<View>) {
+    if move v is .Some(view) {
+        e.view = move view
+        for i in 0..e.doc.scores.len() { e.doc.scores[i].rebuild_timeline() }
+    }
+}
+
+// ---------------------------------------------------------------- journaled primitives
+
+fn Editor.note_change(mut e: Editor, move what: What) {
+    if !e.stale && moves_time(what, e.s()) { e.stale = true }
+    e.history.push(Change { score: e.view.cur.to_u32(), what: move what })
+}
+
+/// Records an item before it changes.
+fn Editor.touch(mut e: Editor, id: ms_score.ItemId) {
+    let item = e.s().item(id).to_owned()
+    e.note_change(.Item { id, item: move item })
+}
+
+/// Records an item's payload before it changes.
+fn Editor.touch_row(mut e: Editor, id: ms_score.ItemId) {
+    if copy_row(e.s(), id) is .Some(row) {
+        let at = e.s().at(id)
+        e.note_change(.Row { at, row: move row })
+    }
+}
+
+/// Lines keep their place in time when the chord they start or end on is replaced: points them at
+/// what is there now (Spanner::computeStartElement).
+fn Editor.rebind_spanners(mut e: Editor) {
+    for i in 0..e.s().spanners.len() {
+        let id = e.s().spanners[i]
+        let x = e.s().spanner(id).to_owned()
+        if !x.start.ok() && !x.end.ok() { continue }
+        let start = x.start
+        let end = x.end
+        if start.ok() && !e.alive(start) { start = cr_at(e.s(), x.tick, e.s().track(id)) }
+        if end.ok() && !e.alive(end) { end = cr_at(e.s(), x.tick2(), x.track2.to_u64()) }
+        if start == x.start && end == x.end { continue }
+        e.edit_span(id) { mut y =>
+            y.start = start
+            y.end = end
+        }
+    }
+}
+
+/// Brings measure ticks, keys, clefs, meters and tempo up to date if a change may have moved them.
+pub fn Editor.settle(mut e: Editor) {
+    if !e.stale { return }
+    e.stale = false
+    e.doc.scores[e.view.cur].rebuild_timeline()
+}
+
+/// Whether an item is part of the score: neither it nor anything it hangs on was removed.
+pub fn Editor.alive(e: Editor, id: ms_score.ItemId) -> bool {
+    let i = id
+    while i.ok() {
+        if (e.s().item(i).flags & ms_score.REMOVED) != 0 { return false }
+        i = e.s().parent(i)
+    }
+    id.ok()
+}
+
+/// A new item, not placed yet.
+pub fn Editor.create(mut e: Editor, kind: ms_score.ElementType, track: u64) -> ms_score.ItemId {
+    let id = e.doc.scores[e.view.cur].create(kind, track)
+    let gone = e.s().item(id).to_owned()
+    gone.flags |= ms_score.REMOVED
+    e.note_change(.Item { id, item: move gone })
+    id
+}
+
+/// Records everything adding a child to `parent`, or removing one, can change.
+fn Editor.touch_family(mut e: Editor, parent: ms_score.ItemId, child: ms_score.ItemId) {
+    e.touch(child)
+    if !parent.ok() { return }
+    let kind = e.s().kind(parent)
+    if kind is .Segment && e.s().kind(child).has_slot() {
+        let at = e.s().segment(parent).row.to_u64() + e.s().track(child)
+        let id = e.s().tracks[at]
+        e.note_change(.Slot { at, id: if id.ok() { id } else { ms_score.NO_ITEM } })
+        if e.s().kind(child) is .Clef | .Keysig | .Timesig | .Breath { e.stale = true }
+        return
+    }
+    e.touch(parent)
+    let c = e.s().first_child(parent)
+    while c.ok() {
+        if c != child { e.touch(c) }
+        c = e.s().next(c)
+    }
+    if kind is .Chord | .Note { e.touch_row(parent) }
+    if kind is .Measure {
+        let at = e.s().measure(parent).row.to_u64() + e.s().staff_of(child)
+        let row = e.s().measure_staves[at]
+        e.note_change(.MeasureStaff { at, row })
+    }
+}
+
+/// Puts an item where it belongs in `parent` (`Score.add`).
+pub fn Editor.add(mut e: Editor, parent: ms_score.ItemId, child: ms_score.ItemId) {
+    e.touch_family(parent, child)
+    e.doc.scores[e.view.cur].items[child.index()].flags &= ~ms_score.REMOVED
+    e.doc.scores[e.view.cur].add(parent, child)
+}
+
+/// Takes an item out of its parent (`Score.remove`), without looking at what refers to it.
+fn Editor.take_out(mut e: Editor, child: ms_score.ItemId) {
+    let parent = e.s().parent(child)
+    e.touch_family(parent, child)
+    e.doc.scores[e.view.cur].remove(child)
+}
+
+pub fn Editor.edit_item(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.Item) -> ()) {
+    e.touch(id)
+    f(mut e.doc.scores[e.view.cur].items[id.index()])
+}
+
+pub fn Editor.edit_note(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.Note) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].notes[at])
+}
+
+pub fn Editor.edit_cr(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.ChordRest) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].chord_rests[at])
+}
+
+pub fn Editor.edit_span(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.Spanner) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].spans[at])
+}
+
+pub fn Editor.edit_tuplet(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.Tuplet) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].tuplets[at])
+}
+
+pub fn Editor.edit_bar(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.Measure) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].bars[at])
+}
+
+pub fn Editor.edit_key(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.KeySig) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].key_sigs[at])
+}
+
+pub fn Editor.edit_harmony(mut e: Editor, id: ms_score.ItemId, f: (mut ms_score.Harmony) -> ()) {
+    e.touch_row(id)
+    let at = e.s().at(id)
+    f(mut e.doc.scores[e.view.cur].harmonies[at])
+}
+
+/// Sets a property, wherever it is kept.
+pub fn Editor.set(mut e: Editor, id: ms_score.ItemId, pid: ms_score.Pid, value: ms_score.PropVal) {
+    if e.s().get(id, pid) == value { return }
+    e.touch_prop(id, pid)
+    e.doc.scores[e.view.cur].set(id, pid, value.clone())
+}
+
+/// Back to the default.
+pub fn Editor.reset(mut e: Editor, id: ms_score.ItemId, pid: ms_score.Pid) {
+    e.touch_prop(id, pid)
+    e.doc.scores[e.view.cur].reset(id, pid)
+}
+
+fn Editor.touch_prop(mut e: Editor, id: ms_score.ItemId, pid: ms_score.Pid) {
+    e.touch_row(id)
+    let value = own_prop(e.s(), id, pid)
+    e.touch(id)
+    e.note_change(.Prop { id, pid, value: move value })
+}
+
+pub fn Editor.set_style(mut e: Editor, sid: ms_score.Sid, value: ms_score.PropVal) {
+    let old = e.s().style.get(sid).to_owned()
+    e.note_change(.Style { sid, value: move old })
+    e.doc.scores[e.view.cur].style.set(sid, value.clone())
+}
+
+// ---------------------------------------------------------------- segments
+
+/// The segment of type `ty` at `rtick` in `m`, made if there is none.
+pub fn Editor.get_segment(mut e: Editor, m: ms_score.ItemId, ty: ms_score.SegType, rtick: ms_score.Fraction) -> ms_score.ItemId {
+    let found = e.s().find_segment(m, ty, rtick)
+    if found.ok() { return found }
+    let id = e.doc.scores[e.view.cur].add_segment(m, ty, rtick)
+    e.note_change(.Segment { id, measure: m, linked: true })
+    id
+}
+
+/// Whether a segment has neither elements nor annotations.
+pub fn is_empty(s: ms_score.Score, seg: ms_score.ItemId) -> bool {
+    if s.first_child(seg).ok() { return false }
+    for t in 0..s.ntracks() { if s.el(seg, t).ok() { return false } }
+    true
+}
+
+fn Editor.drop_if_empty(mut e: Editor, seg: ms_score.ItemId) {
+    if !seg.ok() || !is_empty(e.s(), seg) { return }
+    let measure = e.s().segment(seg).measure
+    e.note_change(.Segment { id: seg, measure, linked: false })
+    e.doc.scores[e.view.cur].unlink_segment(seg)
+}
+
+/// The chord/rest segment at exactly `tick`, or none.
+pub fn segment_at(s: ms_score.Score, tick: ms_score.Fraction) -> ms_score.ItemId {
+    let m = s.measure_at(tick)
+    if m.ok() { s.find_segment(m, ms_score.SEG_CHORD_REST, tick.sub(s.measure(m).tick)) } else { m }
+}
+
+/// The chord or rest starting at `tick` in `track`, or none.
+pub fn cr_at(s: ms_score.Score, tick: ms_score.Fraction, track: u64) -> ms_score.ItemId {
+    let seg = segment_at(s, tick)
+    if seg.ok() { s.el(seg, track) } else { seg }
+}
+
+pub fn end_tick(s: ms_score.Score, cr: ms_score.ItemId) -> ms_score.Fraction { s.tick(cr).add(s.actual_ticks(cr)) }
+
+/// Score time that `l` of the staff's written time takes inside `tuplet`.
+fn actual(s: ms_score.Score, l: ms_score.Fraction, tuplet: ms_score.ItemId, stretch: ms_score.Fraction) -> ms_score.Fraction {
+    let f = l.div(stretch)
+    let t = tuplet
+    while t.ok() {
+        f = f.div(s.tuplet(t).ratio)
+        t = s.tuplet(t).tuplet
+    }
+    f
+}
+
+// ---------------------------------------------------------------- spanners
+
+/// Lists a segment- or measure-anchored spanner, by start tick.
+fn Editor.list_spanner(mut e: Editor, id: ms_score.ItemId) {
+    let tick = e.s().spanner(id).tick
+    let at = e.s().spanners.len()
+    while at > 0 && e.s().spanner(e.s().spanners[at - 1]).tick > tick { at -= 1 }
+    e.flip(.Spanner { id, at, listed: false })
+}
+
+fn Editor.unlist_spanner(mut e: Editor, id: ms_score.ItemId) {
+    for at in 0..e.s().spanners.len() {
+        if e.s().spanners[at] == id {
+            e.flip(.Spanner { id, at, listed: true })
+            return
+        }
+    }
+}
+
+/// Makes a change by flipping it, which leaves the record to take it back.
+fn Editor.flip(mut e: Editor, move what: What) {
+    let back = flip_what(mut e.doc.scores[e.view.cur], move what)
+    e.note_change(move back)
+}
+
+/// Moves a listed spanner's start or length.
+pub fn Editor.set_span(mut e: Editor, id: ms_score.ItemId, tick: ms_score.Fraction, ticks: ms_score.Fraction) {
+    let moved = e.s().spanner(id).tick != tick
+    if moved { e.unlist_spanner(id) }
+    e.edit_span(id) { mut x =>
+        x.tick = tick
+        x.ticks = ticks
+    }
+    if moved { e.list_spanner(id) }
+}
+
+/// Adds a spanner that hangs on time rather than on notes: slur, hairpin, ottava, volta, ...
+pub fn Editor.add_spanner(mut e: Editor, kind: ms_score.ElementType, track: u64, tick: ms_score.Fraction, ticks: ms_score.Fraction) -> ms_score.ItemId {
+    let id = e.create(kind, track)
+    e.edit_span(id) { mut x =>
+        x.tick = tick
+        x.ticks = ticks
+        x.track2 = track.to_u16()
+    }
+    e.list_spanner(id)
+    id
+}
+
+/// Ties two notes.
+pub fn Editor.tie(mut e: Editor, from: ms_score.ItemId, to: ms_score.ItemId) -> ms_score.ItemId {
+    let tie = e.create(.Tie, e.s().track(from))
+    let tick = e.s().tick(from)
+    let ticks = e.s().tick(to).sub(tick)
+    let track2 = e.s().track(to).to_u16()
+    e.edit_span(tie) { mut x =>
+        x.tick = tick
+        x.ticks = ticks
+        x.track2 = track2
+        x.anchor = .Note
+        x.start = from
+        x.end = to
+    }
+    e.add(from, tie)
+    e.edit_note(to) { mut n => n.tie_back = tie }
+    tie
+}
+
+// ---------------------------------------------------------------- tuplets
+
+/// Elements of a tuplet in order.
+pub fn tuplet_elements(s: ms_score.Score, tuplet: ms_score.ItemId) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    let x = s.tuplet(tuplet).first_el
+    while x.ok() {
+        out.push(x)
+        x = s.tuplet_next(x)
+    }
+    out
+}
+
+/// Tuplet a chord, rest or tuplet is directly in.
+pub fn tuplet_of(s: ms_score.Score, x: ms_score.ItemId) -> ms_score.ItemId {
+    if s.kind(x) is .Tuplet { s.tuplet(x).tuplet } else { s.chord_rest(x).tuplet }
+}
+
+fn Editor.set_tuplet_link(mut e: Editor, x: ms_score.ItemId, tuplet: ms_score.ItemId, next: ms_score.ItemId) {
+    if e.s().kind(x) is .Tuplet {
+        e.edit_tuplet(x) { mut t =>
+            t.tuplet = tuplet
+            t.tuplet_next = next
+        }
+    } else {
+        e.edit_cr(x) { mut c =>
+            c.tuplet = tuplet
+            c.tuplet_next = next
+        }
+    }
+}
+
+fn Editor.put_tuplet_elements(mut e: Editor, tuplet: ms_score.ItemId, list: [ms_score.ItemId]) {
+    for i in 0..list.len() {
+        let next = if i + 1 < list.len() { list[i + 1] } else { ms_score.NO_ITEM }
+        if tuplet_of(e.s(), list[i]) != tuplet || e.s().tuplet_next(list[i]) != next { e.set_tuplet_link(list[i], tuplet, next) }
+    }
+    e.edit_tuplet(tuplet) { mut t =>
+        t.first_el = if list.len() > 0 { list[0] } else { ms_score.NO_ITEM }
+        t.last_el = if list.len() > 0 { list[list.len() - 1] } else { ms_score.NO_ITEM }
+    }
+}
+
+/// Puts a chord, rest or tuplet into `tuplet` by its tick; an emptied tuplet comes back with it.
+fn Editor.join_tuplet(mut e: Editor, tuplet: ms_score.ItemId, x: ms_score.ItemId) {
+    let list = tuplet_elements(e.s(), tuplet)
+    if list.is_empty() {
+        let measure = e.s().measure_of(x)
+        if e.s().kind(x) is .Tuplet { measure = e.s().parent(x) }
+        if (e.s().item(tuplet).flags & ms_score.REMOVED) != 0 || !e.s().parent(tuplet).ok() { e.add(measure, tuplet) }
+        let outer = e.s().tuplet(tuplet).tuplet
+        if outer.ok() { e.join_tuplet(outer, tuplet) }
+    }
+    let tick = e.s().tick(x)
+    let at = list.len()
+    while at > 0 && e.s().tick(list[at - 1]) > tick { at -= 1 }
+    list.insert(at, x) catch { std.NotFound { .. } => {} }
+    e.put_tuplet_elements(tuplet, list)
+}
+
+/// Takes an element out of its tuplet, and the tuplet out of the score with its last element. The
+/// element remembers the tuplet, so putting it back finds it.
+fn Editor.leave_tuplet(mut e: Editor, x: ms_score.ItemId) {
+    let tuplet = tuplet_of(e.s(), x)
+    if !tuplet.ok() { return }
+    let list = tuplet_elements(e.s(), tuplet)
+    let left: Vec<ms_score.ItemId> = []
+    for i in 0..list.len() { if list[i] != x { left.push(list[i]) } }
+    if left.len() == list.len() { return }
+    e.put_tuplet_elements(tuplet, left)
+    if left.is_empty() {
+        e.leave_tuplet(tuplet)
+        if e.alive(tuplet) { e.take_out(tuplet) }
+    }
+}
+
+// ---------------------------------------------------------------- chords and rests
+
+/// Puts a chord or rest at `tick`, in `tuplet` if there is one.
+pub fn Editor.place(mut e: Editor, cr: ms_score.ItemId, tick: ms_score.Fraction, tuplet: ms_score.ItemId) {
+    let m = e.s().measure_at(tick)
+    let seg = e.get_segment(m, ms_score.SEG_CHORD_REST, tick.sub(e.s().measure(m).tick))
+    e.add(seg, cr)
+    if tuplet.ok() { e.join_tuplet(tuplet, cr) }
+}
+
+/// A new chord or rest of a written duration. `length` is its length in the staff's own time, which
+/// a measure rest takes from its measure.
+fn Editor.new_cr(mut e: Editor, kind: ms_score.ElementType, track: u64, d: ms_score.Duration, length: ms_score.Fraction) -> ms_score.ItemId {
+    let cr = e.create(kind, track)
+    e.edit_cr(cr) { mut c =>
+        c.ty = d.ty
+        c.dots = d.dots.to_u8()
+        c.ticks = length
+    }
+    cr
+}
+
+/// A measure's length in the own time of a staff.
+fn stretched_len(s: ms_score.Score, m: ms_score.ItemId, staff: u64) -> ms_score.Fraction {
+    s.measure(m).ticks.mul(s.time_stretch(staff, s.measure(m).tick))
+}
+
+/// Puts one rest at `tick`.
+pub fn Editor.add_rest(mut e: Editor, tick: ms_score.Fraction, track: u64, d: ms_score.Duration, tuplet: ms_score.ItemId) -> ms_score.ItemId {
+    let length = if d.ty is .VMeasure { stretched_len(e.s(), e.s().measure_at(tick), track / ms_score.VOICES) } else { d.fraction() }
+    let r = e.new_cr(.Rest, track, d, length)
+    e.place(r, tick, tuplet)
+    r
+}
+
+/// Removes an item for good: with it go the ties and lines that end on it, its place in a tuplet and
+/// its segment if that is left empty.
+pub fn Editor.remove(mut e: Editor, id: ms_score.ItemId) {
+    let kind = e.s().kind(id)
+    if kind is .Segment { return e.drop_if_empty(id) }
+    if kind.is_spanner() { return e.remove_span(id) }
+    if kind is .TremoloTwochord { return if e.alive(id) { e.take_out(id) } }
+    if kind is .Chord {
+        let tremolo = tremolo_of(e.s(), id)
+        if tremolo.ok() { e.take_out(tremolo) }
+        let c = e.s().first_child(id)
+        while c.ok() {
+            let next = e.s().next(c)
+            if e.s().kind(c) is .Note { e.cut_note(c) }
+            if e.s().kind(c) is .Chord { e.remove(c) }
+            c = next
+        }
+    }
+    if kind is .Note { e.cut_note(id) }
+    if kind.is_chord_rest() { e.leave_tuplet(id) }
+    let parent = e.s().parent(id)
+    e.take_out(id)
+    if parent.ok() && e.s().kind(parent) is .Segment { e.drop_if_empty(parent) }
+}
+
+/// The tremolo between a chord and the next or previous one, if any; it is a child of the first.
+pub fn tremolo_of(s: ms_score.Score, chord: ms_score.ItemId) -> ms_score.ItemId {
+    let own = s.child(chord, .TremoloTwochord)
+    if own.ok() || !(s.kind(s.parent(chord)) is .Segment) { return own }
+    let prev = s.prev_chord_rest(chord)
+    if !prev.ok() || !(s.kind(prev) is .Chord) { return ms_score.NO_ITEM }
+    let t = s.child(prev, .TremoloTwochord)
+    if t.ok() && s.spanner(t).end == chord { t } else { ms_score.NO_ITEM }
+}
+
+/// Removes the ties and lines from and to a note.
+fn Editor.cut_note(mut e: Editor, note: ms_score.ItemId) {
+    let gone: Vec<ms_score.ItemId> = []
+    let c = e.s().first_child(note)
+    while c.ok() {
+        if e.s().kind(c).is_spanner() { gone.push(c) }
+        c = e.s().next(c)
+    }
+    if e.s().note(note).tie_back.ok() { gone.push(e.s().note(note).tie_back) }
+    let b = e.s().note(note).spanners_back
+    while b.ok() {
+        gone.push(b)
+        b = e.s().spanner(b).next_back
+    }
+    for x in gone { e.remove_span(x) }
+}
+
+/// Removes a tie, slur or line.
+pub fn Editor.remove_span(mut e: Editor, id: ms_score.ItemId) {
+    if (e.s().item(id).flags & ms_score.REMOVED) != 0 { return }
+    let end = e.s().spanner(id).end
+    if end.ok() && e.s().kind(end) is .Note {
+        if e.s().note(end).tie_back == id { e.edit_note(end) { mut n => n.tie_back = ms_score.NO_ITEM } }
+        e.unhook_back(end, id)
+    }
+    if e.s().parent(id).ok() { e.take_out(id) } else {
+        e.unlist_spanner(id)
+        e.edit_item(id) { mut i => i.flags |= ms_score.REMOVED }
+    }
+}
+
+/// Takes a line out of the list of those that end at `note`.
+fn Editor.unhook_back(mut e: Editor, note: ms_score.ItemId, line: ms_score.ItemId) {
+    let next = e.s().spanner(line).next_back
+    if e.s().note(note).spanners_back == line {
+        e.edit_note(note) { mut n => n.spanners_back = next }
+        return
+    }
+    let b = e.s().note(note).spanners_back
+    while b.ok() {
+        if e.s().spanner(b).next_back == line {
+            e.edit_span(b) { mut x => x.next_back = next }
+            return
+        }
+        b = e.s().spanner(b).next_back
+    }
+}
