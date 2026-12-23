@@ -50,9 +50,14 @@ git commit -am "layout: beams and stems for simple chords"   # commit liberally,
 tools/land.sh                    # rebase on main, gate on check+test, fast-forward main
 ```
 
-Each worker has its own git worktree under `../muse-wt/<name>` on branch `w/<name>`.
-Land often (at least at every milestone) so others build on your work; `git rebase main` to pick up theirs.
-Review findings reach you as items in your `TASKS.md` section (tagged `(review)`); treat them like any other task.
+## A session
+
+Each worker has its own git worktree under `../muse-wt/<name>` on branch `w/<name>`; `tools/worker.sh`
+starts one session after another with a fresh context, so `TASKS.md` is your memory.
+1. Read your section: open items, your last `Next:` note, items added for you (`(from Wn)`, `(review)`).
+2. Work the most valuable open items, porting from `reference/src` (the C++ and its tests).
+3. Commit liberally; land at every milestone so others build on your work (`git rebase main` picks up theirs).
+4. Keep going as long as you can. Before you stop: commit, tick what passes, leave a short `Next:` note, land.
 
 Machine: Apple M5 Pro, 15 CPU cores, 16-core GPU (Metal 4), 64 GB.
 

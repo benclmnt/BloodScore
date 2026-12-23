@@ -7,11 +7,7 @@
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # Exit 0 only if every score matches. Report: out/report-FORMAT.txt
 set -uo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# reference/ (MuseScore app, source, cached reference outputs) lives only in the main checkout.
-REFERENCE="${REFERENCE:-$(cd "$(git -C "$ROOT" rev-parse --git-common-dir)/.." && pwd)/reference}"
-MSCORE="${MSCORE:-$REFERENCE/MuseScore 4.app/Contents/MacOS/mscore}"
-BSCORE="${BSCORE:-$ROOT/app/bscore/bscore}"
+. "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 FMT="${1:?usage: compare.sh FORMAT [SCORE|DIR ...]}"; shift
 [ $# -gt 0 ] || set -- "$REFERENCE/src/vtest/scores"
 

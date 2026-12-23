@@ -6,11 +6,7 @@
 #
 # Targets: bscore loads a score in < 0.5 s and is >= 100x faster than MuseScore, with far less memory.
 set -uo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# reference/ (MuseScore app, source, cached reference outputs) lives only in the main checkout.
-REFERENCE="${REFERENCE:-$(cd "$(git -C "$ROOT" rev-parse --git-common-dir)/.." && pwd)/reference}"
-MSCORE="${MSCORE:-$REFERENCE/MuseScore 4.app/Contents/MacOS/mscore}"
-BSCORE="${BSCORE:-$ROOT/app/bscore/bscore}"
+. "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 RUNS=3; [ "${1:-}" = "-n" ] && { RUNS=$2; shift 2; }
 EXT="${1:?usage: bench.sh [-n RUNS] EXT SCORE...}"; shift
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
