@@ -66,26 +66,31 @@ priv fn mapping(s: ms_score.Score) -> Routing {
     r
 }
 
-priv fn Routing.write_channel(mut r: Routing, mut f: File, part: ms_score.Part, i: u64, patch: ms_score.Channel, rpns: bool) {
+priv fn Routing.write_channel(mut r: Routing, mut f: File, part: ms_score.Part, i: u64, patch: ms_score.Channel, rpns: bool, cuts: [Restrike]) {
     f.tracks[part.staff].setup(r.lanes[i].channel, patch, rpns)
     for staff in part.staff..(part.staff + part.staves) { f.tracks[staff].port(r.ports[i]) }
-    r.lanes[i].flush(mut f)
+    emit_lane(mut r.lanes[i], i, cuts, mut f)
 }
 
 priv fn Routing.write(mut r: Routing, s: ms_score.Score, mut f: File, rpns: bool) {
-    let i: u64 = 0
-    for part in s.parts {
+    let cuts: Vec<Restrike> = []
+    for p in 0..s.parts.len() {
+        let part = s.parts[p]
+        let i = r.first[p]
+        let limit = if p + 1 < r.first.len() { r.first[p + 1] } else { r.lanes.len() }
+        cuts.clear()
+        for j in i..limit { fixup_lane(mut r.lanes[j], j, mut cuts) }
         if part.instruments.is_empty() {
-            r.write_channel(mut f, part, i, ms_score.Channel {}, rpns)
+            r.write_channel(mut f, part, i, ms_score.Channel {}, rpns, cuts)
             i += 1
         }
         for entry in part.instruments {
             if entry.value.channels.is_empty() {
-                r.write_channel(mut f, part, i, ms_score.Channel {}, rpns)
+                r.write_channel(mut f, part, i, ms_score.Channel {}, rpns, cuts)
                 i += 1
             }
             for patch in entry.value.channels {
-                r.write_channel(mut f, part, i, patch, rpns)
+                r.write_channel(mut f, part, i, patch, rpns, cuts)
                 i += 1
             }
         }
@@ -438,12 +443,51 @@ priv fn repeated_bar(s: ms_score.Score, m: ms_score.ItemId, staff: u64, last: ms
     target
 }
 
+// Part::harmonyChannel uses the initial instrument, not subsequent
+// instrument changes. A missing channel disables chord-symbol playback.
+priv fn harmony_lane(part: ms_score.Part, base: u64) -> Option<u64> {
+    if part.instruments.is_empty() { return .None }
+    let channels = part.instruments[0].value.channels
+    for i in 0..channels.len() {
+        if channels[i].name == "harmony" { return .Some(base + i) }
+    }
+    .None
+}
+
+priv fn render_harmonies(s: ms_score.Score, seg: ms_score.ItemId, tr: u64, timeline: ms_score.RepeatList, offset: i64, map: VelocityMap, mut lane: Lane) {
+    let item = s.first_child(seg)
+    while item.ok() {
+        let annotation = item
+        item = s.next(item)
+        if s.track(annotation) != tr { continue }
+        let h = match s.kind(annotation) {
+            .Harmony => annotation
+            .FretDiagram => s.child(annotation, .Harmony)
+            _ => ms_score.NO_ITEM
+        }
+        if !h.ok() || !enabled(s, h) { continue }
+        let notes = s.realize(h)
+        if notes.is_empty() { continue }
+        let tick = s.tick(h).ticks().to_i64()
+        let on = tick + offset
+        let velocity = std.num.clamp(map.at(tick), 1, 127).to_u8()
+        let duration = s.harmony_ticks(h, timeline, on.to_i32(), .Invalid).to_i64()
+        // renderHarmony releases on the boundary itself, unlike collectNote.
+        for note in notes {
+            if note.pitch >= 0 && note.pitch <= 127 {
+                lane.note(tr / ms_score.VOICES, on, duration + 1, note.pitch.to_u8(), velocity)
+            }
+        }
+    }
+}
+
 priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, map: TrackPlayback, mut r: Routing, options: Options, default_swing: ms_score.Swing) {
     let staff = tr / ms_score.VOICES
     // NPlayEvent::isMuted returns false for SMF export in Studio 4.7.8.
     // playbackVoice and mixer mute flags must not remove a unison restrike.
     let part = s.part_of(staff)
     let base = r.first[s.staves[staff].part]
+    let harmony = harmony_lane(part, base)
     let fallback = ms_score.Instrument {}
     let last = ms_score.NO_ITEM
     for run in timeline.segments {
@@ -457,6 +501,7 @@ priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, ma
             let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
             let consumed = ms_score.NO_ITEM
             while seg.ok() {
+                if harmony is .Some(index) { render_harmonies(s, seg, tr, timeline, offset, map.velocity, mut r.lanes[index]) }
                 let id = s.el(seg, tr)
                 if id.ok() && id != consumed && s.kind(id) is .Chord {
                     let tick = s.tick(seg)
@@ -540,4 +585,26 @@ pub fn render_timed(s: ms_score.Score, options: Options) -> (File, f64) fails { 
 
 pub fn export_midi(s: ms_score.Score) -> Vec<u8> fails { Error } {
     encode(render(s, Options {})?)?
+}
+
+test "ExportMidi cross-staff harmony restrikes cut all channels of just the originating part" {
+    let s = ms_score.Score.new()
+    let inst = ms_score.Instrument { channels: [ms_score.Channel {}, ms_score.Channel { name: "harmony" }] }
+    s.add_part(ms_score.Part { instruments: [ms_score.At { tick: ms_score.FRACTION_ZERO, value: move inst }] }, 2)
+    s.add_part(ms_score.Part {}, 1)
+    let r = mapping(s)
+    let f = File { division: 480, tracks: [Track {}, Track {}, Track {}] }
+    r.lanes[1].note(0, 0, 960, 64, 80)
+    r.lanes[1].note(1, 480, 960, 64, 80)
+    r.write(s, mut f, false)
+    f.finish()
+    let releases: u64 = 0
+    for e in f.tracks[0].events {
+        if e.note_off() {
+            assert e.tick == 480 && e.status == 0x90 + releases.to_u8() && e.a == 64
+            releases += 1
+        }
+    }
+    assert releases == 2
+    for e in f.tracks[2].events { assert !e.note_off() }
 }
