@@ -1,0 +1,58 @@
+# muse — MuseScore Studio rewritten in Blood
+
+Goal: a complete, faithful replacement for MuseScore Studio 4.7.8 (same file formats, same engraving,
+same CLI, same editor features), written in Blood, and **>= 100x faster with far less memory**.
+Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
+
+## Layout
+
+| Path | Package | What |
+|---|---|---|
+| `pkg/score` | `ms_score` | Score model: dom, types, pitch/duration math, style defaults, instruments. The single source of truth: no other package redefines a model type. |
+| `pkg/mscx` | `ms_mscx` | `.mscx`/`.mscz`/`.mss` read and write |
+| `pkg/draw` | `ms_draw` | Painter API, fonts (OTF/TTF/CFF, SMuFL metadata), DrawData JSON, SVG, PDF, PNG |
+| `pkg/layout` | `ms_layout` | Engraving: horizontal spacing, systems, pages, every element's layout, painting into `ms_draw` |
+| `pkg/musicxml` | `ms_musicxml` | MusicXML import/export (`.musicxml`, `.xml`, `.mxl`) |
+| `pkg/midi` | `ms_midi` | SMF import/export, playback event rendering (repeats, dynamics, articulations) |
+| `pkg/synth` | `ms_synth` | SF2/SF3 synth, audio export (wav/flac/ogg/mp3), CoreAudio output |
+| `pkg/edit` | `ms_edit` | Commands, undo/redo, selection, note input, copy/paste, transpose, parts/excerpts |
+| `app/bscore` | `bscore` | CLI, flag-compatible with `mscore` (`-o`, `-t`, `-F`, `--score-meta`, `--diagnostic-*`, jobs, ...) |
+| `app/studio` | `studio` | The desktop app (`pkg/ui`): score view, palettes, inspector, toolbars, mixer, playback |
+| `tools/` | | `compare.sh`, `bench.sh`, `land.sh` and any debugging tools you need |
+
+`reference/` exists only in the main checkout (`reference`, gitignored):
+- `MuseScore 4.app/Contents/MacOS/mscore`: the reference binary (4.7.8, runs headless).
+- `src/`: MuseScore source at tag v4.7.8. Port from it: read the C++ and its tests, then write Blood.
+- `src/vtest/scores` (839 scores) and `src/src/**/tests/data`: the conformance corpora.
+- `big/`: large orchestral scores (Beethoven 9/I and 9/IV, Bruckner 5/IV, Boulanger) and `src/demos/goldberg.mscz` (119 pages) for perf.
+- `cache/`: reference outputs written by `tools/compare.sh`.
+
+## Rules
+
+- **DRY.** One definition per fact. Model types live in `ms_score`; shared helpers move down to the lowest package that needs them. Generate tables (style defaults, SMuFL glyph names, instruments) from the reference data files rather than retyping switches.
+- **Fix forward.** No backward-compatibility shims, deprecated aliases or compat flags in our code. Change the callers. (Reading old *file* versions is a feature where MuseScore supports it; port it as plain code paths, not layers of compat.)
+- **Fast and small by design.** Flat arrays and indices over pointer graphs, no per-element heap churn, arena per layout pass, parallel where it pays (`PoolTasks`). Everything is fair game, including the GPU (Metal via `pkg/gpu`/`pkg/shader`, WebGPU) and SIMD. Measure with `tools/bench.sh` and `blood profile`.
+- **Faithful.** The oracle is the reference binary. "Done" means `tools/compare.sh FORMAT` passes on the relevant corpus, plus ported MuseScore unit tests passing as Blood `test` blocks next to the code.
+- **Quiet.** Work from `TASKS.md`. Don't message other agents. If you need something from another workstream, add a `- [ ]` item under its section in `TASKS.md` with `(from W?)`, and work around it meanwhile.
+- **Stay in your lane.** Edit only your own packages, plus `TASKS.md` lines in your section. Small, obvious fixes elsewhere are fine if they unblock you; say so in the commit message.
+
+## Workflow
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood test                       # inner loop (auto-syncs disk)
+blood check && blood lint        # before landing
+blood build bscore.main -o app/bscore/bscore
+tools/compare.sh drawdata reference/src/vtest/scores   # or mscx | musicxml | mid | svg | png | pdf | meta
+tools/bench.sh load reference/big/*.mscz
+git commit -am "layout: beams and stems for simple chords"   # commit liberally, clear messages, not too granular
+tools/land.sh                    # rebase on main, gate on check+test, fast-forward main
+```
+
+Each worker has its own git worktree under `../muse-wt/<name>` on branch `w/<name>`.
+Land often (at least at every milestone) so others build on your work; `git rebase main` to pick up theirs.
+Read `REVIEW.md` after each rebase and fix what is addressed to you.
+
+Machine: Apple M5 Pro, 15 CPU cores, 16-core GPU (Metal 4), 64 GB.
+
+Blood: the `blood` skill is installed; `blood guide <topic>` for language, ui, ffi, perf, testing.
