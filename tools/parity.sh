@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# tools/parity.sh [CORPUS]: the parity scoreboard. Builds bscore from this checkout (a failed build stops it: never
+# measure a stale binary), runs tools/compare.sh for every format over CORPUS (default: the vtest scores) and writes
+# reports/parity-YYYYMMDD-HHMM.md: passes per format, the change since the last report, and every failing score.
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+
+main() {
+  local corpus="${1:-$REFERENCE/src/vtest/scores}" stamp prev out f
+  cd "$ROOT" || exit 1
+  rm -f "$BSCORE"
+  blood build bscore.main -o "$BSCORE" >/dev/null 2>&1 || { echo "build failed: no report" >&2; exit 1; }
+  stamp="$(date +%Y%m%d-%H%M)"; mkdir -p reports; out="reports/parity-$stamp.md"
+  prev="$(ls reports/parity-*.md 2>/dev/null | grep -v "$out" | tail -1)"
+  {
+    echo "# Parity $stamp ($(git rev-parse --short HEAD), $(find "$corpus" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \) | wc -l | tr -d ' ') scores in ${corpus#$REFERENCE/})"
+    echo
+    echo "| format | owner | passed | of | change |"
+    echo "|---|---|---|---|---|"
+  } > "$out"
+  for f in meta mscx musicxml mid drawdata svg pdf png; do
+    "$ROOT/tools/compare.sh" "$f" "$corpus" >/dev/null 2>&1
+    cp "out/report-$f.txt" "out/parity-$f.txt"
+    local pass total was
+    pass=$(grep -c '^PASS' "out/parity-$f.txt"); total=$(wc -l < "out/parity-$f.txt" | tr -d ' ')
+    was=$( [ -n "$prev" ] && awk -F'|' -v f=" $f " '$2==f{gsub(/ /,"",$4); print $4}' "$prev")
+    echo "| $f | $(owner $f) | $pass | $total | $( [ -n "$was" ] && printf '%+d' $((pass - was)) ) |" >> "$out"
+  done
+  for f in meta mscx musicxml mid drawdata svg pdf png; do
+    grep -q '^FAIL' "out/parity-$f.txt" || continue
+    printf '\n## %s failures (%s; diffs in out/diff/%s)\n\n' "$f" "$(owner $f)" "$f" >> "$out"
+    grep '^FAIL' "out/parity-$f.txt" | sed 's/^FAIL /- /' >> "$out"
+  done
+  echo "$out"
+}
+
+# Who owns a format's failures. Engraving (drawdata) is layout's: W4 for spacing, systems and pages, W5 for elements.
+# svg/pdf/png failing where drawdata passes are W3's.
+owner() {
+  case "$1" in meta) echo W8 ;; mscx) echo W2 ;; musicxml) echo W6 ;; mid) echo W7 ;; drawdata) echo "W4/W5" ;; *) echo W3 ;; esac
+}
+main "$@"; exit
