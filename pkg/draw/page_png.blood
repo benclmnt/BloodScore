@@ -1,0 +1,153 @@
+namespace ms_draw
+
+// PngWriter::write and Paint::paintScore. The list contains just the page
+// items (no paper rectangle). For -T pass the layout engine's Page::tbbox;
+// MuseScore adds the margin in *logical* units before converting to inches.
+pub struct PngOptions {
+    pub width: f64, pub height: f64, pub dpi: f64 = 1200.0,
+    pub trim: Option<ms_geom.Rect> = .None, pub margin: f64 = 0.0,
+    pub transparent: bool = false
+}
+
+priv fn png_view(opt: PngOptions) -> (u64, u64, ms_geom.Transform) fails { FontError } {
+    if !(opt.dpi >= 1.0 && opt.dpi <= 100000.0 && opt.width >= 1.0 && opt.height >= 1.0) { fail .Invalid }
+    let rect = if opt.trim is .Some(bounds) { bounds.padded(opt.margin) }
+               else { ms_geom.Rect { w: opt.width, h: opt.height } }
+    let w = (rect.w / 1200.0 * opt.dpi).round_ties_even()
+    let h = (rect.h / 1200.0 * opt.dpi).round_ties_even()
+    if !(w > 0.0 && h > 0.0 && w <= 1000000.0 && h <= 1000000.0 && w * h <= 536870911.0) { fail .Limit }
+    // The painter viewport and window are rounded separately using the
+    // full, untrimmed page size; only the origin is shifted for trimming.
+    let sx = (opt.width / 1200.0 * opt.dpi.trunc()).round_ties_even() / opt.width.round_ties_even()
+    let sy = (opt.height / 1200.0 * opt.dpi.trunc()).round_ties_even() / opt.height.round_ties_even()
+    let t = ms_geom.Transform { m11: sx, m22: sy, dx: -rect.x * sx, dy: -rect.y * sy }
+    (w.to_u64(), h.to_u64(), t)
+}
+
+priv fn blit(mut r: Raster, image: Pixmap, t: ms_geom.Transform) fails { FontError } {
+    if !valid_image(image) { fail .Invalid }
+    let rect = image.rect
+    if rect.is_empty() { return }
+    let bounds = t.map_rect(rect)
+    let x0 = std.num.clamp(bounds.x.floor(), 0.0, r.width.to_f64()).to_u64()
+    let x1 = std.num.clamp(bounds.right().ceil(), 0.0, r.width.to_f64()).to_u64()
+    let y0 = std.num.clamp(bounds.y.floor(), 0.0, r.height.to_f64()).to_u64()
+    let y1 = std.num.clamp(bounds.bottom().ceil(), 0.0, r.height.to_f64()).to_u64()
+    let inv = t.inverted()
+    let w = image.width.to_u64()
+    let h = image.height.to_u64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pt = inv.map(ms_geom.Point.new(x.to_f64() + 0.5, y.to_f64() + 0.5))
+            if pt.x < rect.x || pt.y < rect.y || pt.x >= rect.right() || pt.y >= rect.bottom() { continue }
+            let ix = std.num.min(((pt.x - rect.x) * w.to_f64() / rect.w).to_u64(), w - 1)
+            let iy = std.num.min(((pt.y - rect.y) * h.to_f64() / rect.h).to_u64(), h - 1)
+            let rgba = std.bytes.load_u32_be(image.rgba, (iy * w + ix) * 4)
+            let at = y * r.stride + 1 + 4 * x
+            blend(mut r, at, ((rgba & 255) << 24) | (rgba >> 8), 255)
+        }
+    }
+}
+
+priv fn render_page(p: Painter, opt: PngOptions, mut book: FontBook) -> Raster fails { FontError } {
+    let (width, height, view_transform) = png_view(opt)?
+    let r = new_raster(width, height, opt.transparent)
+    let flat = FlatPath {}
+    let scratch = Path.new()
+    for cmd in p.commands {
+        let i = cmd.state
+        let t = p.states[i].transform.then(view_transform)
+        let brush = p.states[i].brush
+        match cmd.op {
+            .Text(index) => {
+                book.text_path(p.states[i].font, p.texts[index], mut scratch)?
+                flatten(mut flat, scratch.elements, max_scale(t))
+                fill_contours(mut r, flat, t, p.states[i].pen.color, true)
+            },
+            .Path { first, count, winding } => {
+                flatten(mut flat, p.elements.view_of()[first..(first + count)], max_scale(t))
+                if brush.style != 0 { fill_contours(mut r, flat, t, brush.color, winding) }
+                if p.states[i].pen.style != 0 { stroke_contours(mut r, flat, t, p.states[i].pen) }
+            },
+            .Polygon { first, count, mode } => {
+                let points = p.points.view_of()[first..(first + count)]
+                if mode != 3 && brush.style != 0 {
+                    fill_edges(mut r, t, points)
+                    raster_paint(mut r, brush.color, mode != 0)
+                }
+                if p.states[i].pen.style != 0 {
+                    let spec = stroke_spec(p.states[i].pen, t)
+                    stroke_edges(mut r, spec, points, mode != 3, p.states[i].pen.pattern())
+                    raster_paint(mut r, p.states[i].pen.color, true)
+                }
+            },
+            .Pixmap(index) => blit(mut r, p.pixmaps[index], t)?
+        }
+    }
+    if opt.transparent { straight_alpha(mut r) }
+    r
+}
+
+pub fn Painter.png(p: Painter, opt: PngOptions, mut book: FontBook) -> Vec<u8> fails { FontError } {
+    let r = render_page(p, opt, mut book)?
+    encode_png(r.pixels, r.width.to_u32(), r.height.to_u32(), opt.dpi)
+}
+
+test "Paint::paintScore rounds the full viewport and trimmed image separately" {
+    let p = Painter.new("pngwriter")
+    let box = ms_geom.Rect.new(10.0, 30.0, 12.0, 6.0)
+    p.fill_rect(box, 0x80ff0000)
+    let opt = PngOptions { width: 200.0, height: 100.0, dpi: 600.0, trim: .Some(box), margin: 2.0, transparent: true }
+    let book = FontBook.new()
+    let r = render_page(p, opt, mut book)?
+    assert r.width == 8 && r.height == 5
+    assert std.bytes.load_u32_be(r.pixels, 1) == 0
+    assert std.bytes.load_u32_be(r.pixels, r.stride + 5) == 0xff000080
+    assert std.bytes.load_u32_be(r.pixels, 3 * r.stride + 25) == 0xff000080
+    assert std.bytes.load_u32_be(r.pixels, 3 * r.stride + 29) == 0
+    let png = p.png(opt, mut book)?
+    assert dword(png, 16) == 8 && dword(png, 20) == 5 && dword(png, 41) == 23622
+}
+
+// vtest/scores/accidental-1.mscx, mscore -F -t -o accidental-1.png.
+// This crop excludes the stem and accidentals. Keep the subpixel phase of
+// both the staff and the scaled MScore outlines, not just their integer bbox.
+test "accidental-1 reference staff and three noteheads at 1200 dpi" {
+    provide { std.sys.Host } {
+        let p = Painter.new("pngwriter")
+        p.translate(-2180.0, -530.0)
+        p.set_pen(Pen { width: 6.66708661, cap: 0 })
+        for i in 0..5 {
+            let y = 583.370078 + i.to_f64() * 83.3385826
+            p.draw_line(ms_geom.Point.new(94.4883333, y), ms_geom.Point.new(2848.40544, y))
+        }
+        for i in 0..3 {
+            let pos = ms_geom.Point.new(2343.74451, 708.377952 + i.to_f64() * 83.3385826)
+            p.draw_glyph(MusicFont.MScore.glyph("noteheadBlack"), pos, 1.008)
+        }
+        let book = FontBook.new()
+        book.load_for(p, "pkg/draw/fonts")?
+        let r = render_page(p, PngOptions { width: 420.0, height: 440.0 }, mut book)?
+        let px = r.pixels.view_of()
+        let lines: Vec<(u64, u8)> = [(50, 7), (56, 75), (133, 95), (140, 243), (216, 183), (223, 159), (300, 11), (306, 71), (383, 99), (390, 239)]
+        for (y, red) in lines { assert px[y * r.stride + 621] == red }
+        let samples: Vec<(u64, u64, i32)> = [(171, 169, 155), (187, 152, 15), (200, 142, 156), (187, 235, 64), (241, 294, 120), (187, 318, 148), (259, 362, 165), (241, 377, 40)]
+        for (x, y, red) in samples { assert (px[y * r.stride + 4 * x + 1].to_i32() - red).abs() <= 2 }
+    }
+}
+
+test "PNG antialiased staff, dashed stem and transformed raster image" {
+    let p = Painter.new("pngwriter")
+    p.set_pen(Pen { width: 1.0, cap: 0 })
+    p.draw_line(ms_geom.Point.new(-2.0, 4.0), ms_geom.Point.new(25.0, 4.0))
+    p.set_pen(Pen { style: 2, width: 1.0, cap: 0 })
+    p.draw_line(ms_geom.Point.new(3.5, 0.0), ms_geom.Point.new(3.5, 12.0))
+    p.translate(7.0, 9.0)
+    p.draw_pixmap(Pixmap { rect: ms_geom.Rect { w: 2.0, h: 1.0 }, width: 1, height: 1, rgba: [255, 0, 0, 255] })
+    let book = FontBook.new()
+    let r = render_page(p, PngOptions { width: 20.0, height: 20.0 }, mut book)?
+    let px = r.pixels.view_of()
+    assert px[1 + 3 * r.stride] == 127 && px[77 + 4 * r.stride] == 127
+    assert px[13] == 0 && px[13 + 5 * r.stride] == 255 && px[13 + 6 * r.stride] == 0
+    assert std.bytes.load_u32_be(px, 33 + 9 * r.stride) == 0xff0000ff
+}

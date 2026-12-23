@@ -1,0 +1,185 @@
+namespace ms_draw
+
+// Flatten in logical coordinates so the pen is expanded *before* the world
+// transform, even for non-uniformly scaled and sheared engraving elements.
+priv struct FlatPath { points: Vec<ms_geom.Point> = [], ends: Vec<u64> = [] }
+
+priv fn cross(a: ms_geom.Point, b: ms_geom.Point) -> f64 { a.x * b.y - a.y * b.x }
+
+priv fn max_scale(t: ms_geom.Transform) -> f64 {
+    std.num.max(t.m11 * t.m11 + t.m12 * t.m12, t.m21 * t.m21 + t.m22 * t.m22).sqrt()
+}
+
+// Same distance-to-chord and overshoot tests as gray_render_cubic.
+priv fn FlatPath.cubic(mut path: FlatPath, b: ms_geom.Bezier, tol: f64, depth: u64) {
+    let chord = b.p4.sub(b.p1)
+    let u = b.p2.sub(b.p1)
+    let v = b.p3.sub(b.p1)
+    let limit = chord.dot(chord).sqrt() * tol
+    if depth == 16 || (cross(chord, u).abs() <= limit && cross(chord, v).abs() <= limit && u.dot(u.sub(chord)) <= 0.0 && v.dot(v.sub(chord)) <= 0.0) {
+        path.points.push(b.p4)
+    } else {
+        let (left, right) = b.split(0.5)
+        path.cubic(left, tol, depth + 1)
+        path.cubic(right, tol, depth + 1)
+    }
+}
+
+priv fn flatten(mut path: FlatPath, elements: [Element], scale: f64) {
+    path.points.clear()
+    path.ends.clear()
+    let tol = 42.0 / 256.0 / std.num.max(scale, 1e-9)
+    let i: u64 = 0
+    while i < elements.len() {
+        let e = elements[i]
+        if e.kind == 0 && !path.points.is_empty() { path.ends.push(path.points.len()) }
+        if e.kind == 2 && i > 0 && i + 2 < elements.len() {
+            let b = ms_geom.Bezier.new(elements[i - 1].pt, e.pt, elements[i + 1].pt, elements[i + 2].pt)
+            path.cubic(b, tol, 0)
+            i += 3
+        } else {
+            path.points.push(e.pt)
+            i += 1
+        }
+    }
+    path.ends.push(path.points.len())
+}
+
+priv fn fill_edges(mut r: Raster, t: ms_geom.Transform, points: [ms_geom.Point]) {
+    if points.len() < 3 { return }
+    let prev = t.map(points[points.len() - 1])
+    for p in points {
+        let next = t.map(p)
+        raster_edge(mut r, prev, next)
+        prev = next
+    }
+}
+
+priv fn fill_contours(mut r: Raster, path: FlatPath, t: ms_geom.Transform, color: u32, winding: bool) {
+    let first: u64 = 0
+    for end in path.ends {
+        fill_edges(mut r, t, path.points.view_of()[first..end])
+        first = end
+    }
+    raster_paint(mut r, color, winding)
+}
+
+priv struct StrokeSpec { t: ms_geom.Transform, radius: f64, cap: u8, join: u8, tol: f64 }
+
+// Every segment and join contributes clockwise edges to one winding fill.
+// Shared ends cancel; compositing takes place once even at crossings.
+priv fn arc_edge(mut r: Raster, spec: StrokeSpec, center: ms_geom.Point, a: ms_geom.Point, b: ms_geom.Point, depth: u64) {
+    let mid = a.add(b).mul(0.5)
+    let len = mid.dot(mid).sqrt()
+    if depth >= 12 || len <= 1e-12 || spec.radius - len < spec.tol {
+        raster_edge(mut r, spec.t.map(center.add(a)), spec.t.map(center.add(b)))
+        return
+    }
+    let m = mid.mul(spec.radius / len)
+    arc_edge(mut r, spec, center, a, m, depth + 1)
+    arc_edge(mut r, spec, center, m, b, depth + 1)
+}
+
+priv fn round_cap(mut r: Raster, spec: StrokeSpec, center: ms_geom.Point, dir: ms_geom.Point) {
+    let a = ms_geom.Point.new(dir.y, -dir.x)
+    arc_edge(mut r, spec, center, a, dir, 0)
+    arc_edge(mut r, spec, center, dir, a.neg(), 0)
+}
+
+priv fn stroke_segment(mut r: Raster, spec: StrokeSpec, a: ms_geom.Point, b: ms_geom.Point, start: bool, end: bool) -> ms_geom.Point {
+    let dir = b.sub(a).normalized().mul(spec.radius)
+    let normal = ms_geom.Point.new(dir.y, -dir.x)
+    let p = if start && spec.cap == 16 { a.sub(dir) } else { a }
+    let q = if end && spec.cap == 16 { b.add(dir) } else { b }
+    let top_left = spec.t.map(p.add(normal))
+    let top_right = spec.t.map(q.add(normal))
+    let bottom_left = spec.t.map(p.sub(normal))
+    let bottom_right = spec.t.map(q.sub(normal))
+    raster_edge(mut r, top_left, top_right)
+    if end && spec.cap == 32 { round_cap(mut r, spec, b, dir) }
+    else { raster_edge(mut r, top_right, bottom_right) }
+    raster_edge(mut r, bottom_right, bottom_left)
+    if start && spec.cap == 32 { round_cap(mut r, spec, a, dir.neg()) }
+    else { raster_edge(mut r, bottom_left, top_left) }
+    normal
+}
+
+priv fn stroke_join(mut r: Raster, spec: StrokeSpec, p: ms_geom.Point, prev: ms_geom.Point, next: ms_geom.Point) {
+    let turn = cross(prev, next)
+    if turn == 0.0 { return }
+    let a = if turn > 0.0 { prev } else { next.neg() }
+    let b = if turn > 0.0 { next } else { prev.neg() }
+    let start = spec.t.map(p.add(a))
+    let end = spec.t.map(p.add(b))
+    raster_edge(mut r, spec.t.map(p), start)
+    if spec.join == 128 { arc_edge(mut r, spec, p, a, b, 0) }
+    else if spec.join == 0 {
+        let sum = a.add(b)
+        let sq = spec.radius * spec.radius
+        let denom = sq + a.dot(b)
+        if denom > sq / 8.0 {
+            let tip = spec.t.map(p.add(sum.mul(sq / denom)))
+            raster_edge(mut r, start, tip)
+            raster_edge(mut r, tip, end)
+        } else { raster_edge(mut r, start, end) }
+    } else { raster_edge(mut r, start, end) }
+    raster_edge(mut r, end, spec.t.map(p))
+}
+
+priv fn stroke_edges(mut r: Raster, spec: StrokeSpec, points: [ms_geom.Point], close: bool, pattern: [f64]) {
+    let n = points.len()
+    if n < 2 { return }
+    let closed = close || points[0].same(points[n - 1])
+    let count = if close && !points[0].same(points[n - 1]) { n + 1 } else { n }
+    let first = ms_geom.Point {}
+    let prev = ms_geom.Point {}
+    let dash: u64 = 0
+    let remaining: f64 = 0.0
+    let a = points[0]
+    for i in 1..count {
+        let b = points[i % n]
+        if a.same(b) { continue }
+        if pattern.is_empty() {
+            let normal = stroke_segment(mut r, spec, a, b, !closed && first.is_null(), !closed && i + 1 == count)
+            if first.is_null() { first = normal }
+            else { stroke_join(mut r, spec, a, prev, normal) }
+            prev = normal
+        } else {
+            let v = b.sub(a)
+            let len = v.dot(v).sqrt()
+            let used: f64 = 0.0
+            while used < len {
+                if remaining <= 0.0 { remaining = pattern[dash % pattern.len()] * spec.radius * 2.0 }
+                let step = std.num.min(remaining, len - used)
+                if !(used + step > used) { return }
+                if dash % 2 == 0 {
+                    let p = a.add(v.mul(used / len))
+                    let q = a.add(v.mul((used + step) / len))
+                    let _ = stroke_segment(mut r, spec, p, q, true, true)
+                }
+                used += step
+                remaining -= step
+                if remaining <= 0.0 { dash += 1 }
+            }
+        }
+        a = b
+    }
+    if closed && pattern.is_empty() { stroke_join(mut r, spec, points[0], prev, first) }
+}
+
+priv fn stroke_spec(pen: Pen, t: ms_geom.Transform) -> StrokeSpec {
+    let scale = std.num.max(max_scale(t), 1e-9)
+    let radius = if pen.width <= 0.0 { 0.5 / scale } else { pen.width * 0.5 }
+    StrokeSpec { t, radius, cap: pen.cap, join: pen.join, tol: 0.125 / scale }
+}
+
+priv fn stroke_contours(mut r: Raster, path: FlatPath, t: ms_geom.Transform, pen: Pen) {
+    let spec = stroke_spec(pen, t)
+    let pattern = pen.pattern()
+    let first: u64 = 0
+    for end in path.ends {
+        stroke_edges(mut r, spec, path.points.view_of()[first..end], false, pattern)
+        first = end
+    }
+    raster_paint(mut r, pen.color, true)
+}
