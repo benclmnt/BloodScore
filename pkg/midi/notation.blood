@@ -26,11 +26,23 @@ priv fn part_for(track: Performance, source: Track) -> ms_score.Part {
 @derive(Copy)
 priv struct Mark { tick: i32, tag: u8, value: i32, den: i32 = 1 }
 
-priv fn conductor(file: File) -> Vec<Mark> fails { Error } {
+@derive(Copy)
+priv struct KeyChange { tick: i32, fifths: i32, source: u64 }
+
+priv struct Conductor {
+    marks: Vec<Mark> = []
+    keys: Vec<Vec<KeyChange>> = []
+    shared: Vec<KeyChange> = []
+}
+
+priv fn conductor(file: File) -> Conductor fails { Error } {
+    let result = Conductor {}
     let marks: Vec<Mark> = []
     let ppq = ms_score.DIVISION.to_i64()
     let division = if file.is_smpte() { ppq } else { file.resolution() }
-    for track in file.tracks {
+    for source in 0..file.tracks.len() {
+        let track = file.tracks[source]
+        let keys: Vec<KeyChange> = []
         for e in track.events {
             if e.status != 0xff || !(e.a is 0x51 | 0x58 | 0x59) { continue }
             let time = rescale(e.tick, division, ppq)?
@@ -41,15 +53,26 @@ priv fn conductor(file: File) -> Vec<Mark> fails { Error } {
                 marks.push(Mark { tick, tag: e.a, value: p[0].to_i32(), den: 1i32 << p[1].to_i32() })
             } else if e.a == 0x59 && p.len() >= 2 {
                 let key = p[0].to_i32() - (if p[0] >= 128 { 256 } else { 0 })
-                if key.abs() <= 7 { marks.push(Mark { tick, tag: e.a, value: key }) }
+                if key.abs() <= 7 {
+                    // setKey replaces the previous value even when two
+                    // different file ticks rescale to the same score tick.
+                    let n = keys.len()
+                    if n > 0 && keys[n - 1].tick == tick { keys[n - 1].fifths = key }
+                    else { keys.push(KeyChange { tick, fifths: key, source }) }
+                }
             } else if e.a == 0x51 && p.len() == 3 {
                 let micros = (p[0].to_i32() * 256 + p[1].to_i32()) * 256 + p[2].to_i32()
                 if micros > 0 { marks.push(Mark { tick, tag: e.a, value: micros }) }
             }
         }
+        for k in keys { result.shared.push(k) }
+        result.keys.push(move keys)
     }
+    // findAllKeyList: later tracks replace earlier ones at a common tick.
+    result.shared.sort_by { a, b => if a.tick == b.tick { a.source.cmp(b.source) } else { a.tick.cmp(b.tick) } }
     marks.sort_by { a, b => if a.tick == b.tick { a.tag.cmp(b.tag) } else { a.tick.cmp(b.tick) } }
-    marks
+    result.marks = move marks
+    result
 }
 
 priv fn create_measures(mut s: ms_score.Score, end: i64, marks: [Mark]) fails { Error } {
@@ -93,24 +116,34 @@ priv fn create_measures(mut s: ms_score.Score, end: i64, marks: [Mark]) fails { 
         let at = ms_score.Fraction.from_ticks(mark.tick)
         let m = s.measure_at(at)
         let pos = at.sub(s.measure(m).tick)
-        if mark.tag == 0x51 {
-            let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, pos)
-            let text = s.create(.TempoText, 0)
-            s.put(text, .Tempo, .Real(1000000.0 / mark.value.to_f64()))
-            s.add(seg, text)
-        } else {
-            let seg = s.get_segment(m, ms_score.SEG_KEY_SIG, pos)
-            for staff in 0..s.staves.len() {
-                if s.instrument(staff, at).use_drumset { continue }
-                let id = s.create(.Keysig, staff * ms_score.VOICES)
-                let row = s.at(id)
-                let key = ms_score.transpose_key(mark.value, s.instrument(staff, at).transpose.flipped(), .Auto)
-                s.key_sigs[row] = ms_score.KeySig { concert: mark.value, key }
-                s.add(seg, id)
-            }
-        }
+        let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, pos)
+        let text = s.create(.TempoText, 0)
+        s.put(text, .Tempo, .Real(1000000.0 / mark.value.to_f64()))
+        s.add(seg, text)
     }
-    s.rebuild_timeline()
+}
+
+// MTrack::createKeys selects a whole list, not a per-tick fallback.
+priv fn assign_keys(mut s: ms_score.Score, staff: u64, keys: [KeyChange]) fails { Error } {
+    let end = s.end_tick().ticks()
+    let previous: i32 = 0
+    for i in 0..keys.len() {
+        let change = keys[i]
+        if change.tick >= end { break }
+        if i + 1 < keys.len() && keys[i + 1].tick == change.tick { continue }
+        let at = ms_score.Fraction.from_ticks(change.tick)
+        let key = ms_score.transpose_key(change.fifths, s.instrument(staff, at).transpose.flipped(), .Auto)
+        if key == 0 && previous == 0 { continue }
+        previous = key
+        if s.tracks.len() > 32000000 || s.items.len() > 8000000 { fail .TooLarge }
+        let m = s.measure_at(at)
+        let pos = at.sub(s.measure(m).tick)
+        let seg = s.get_segment(m, ms_score.SEG_KEY_SIG, pos)
+        let id = s.create(.Keysig, staff * ms_score.VOICES)
+        let row = s.at(id)
+        s.key_sigs[row] = ms_score.KeySig { concert: change.fifths, key }
+        s.add(seg, id)
+    }
 }
 
 priv fn put_note(mut s: ms_score.Score, chord: ms_score.ItemId, mut n: Written, tick: ms_score.Fraction) {
@@ -216,8 +249,8 @@ pub fn import_midi(bytes: [u8]) -> ms_score.Score fails { Error } {
     if tracks.is_empty() { fail .InvalidEvent }
     if tracks.len() * ms_score.VOICES >= ms_score.NO_TRACK.to_u64() { fail .TooLarge }
     let s = ms_score.Score.new()
-    let marks = conductor(file)?
-    for mark in marks {
+    let meta = conductor(file)?
+    for mark in meta.marks {
         if mark.tag == 0x58 {
             let sig = ms_score.Fraction.new(mark.value, mark.den)
             let tick = quantize(mark.tick.to_i64(), GRID.minimum)
@@ -226,14 +259,23 @@ pub fn import_midi(bytes: [u8]) -> ms_score.Score fails { Error } {
         }
     }
     let plans: Vec<Notation> = []
+    let sources: Vec<u64> = []
     let end: i64 = 0
     for track in move tracks {
+        sources.push(track.source)
         s.add_part(part_for(track, file.tracks[track.source]), 1)
         let plan = notation(mut track.notes, s.sigs)?
         end = std.num.max(end, plan.end)
         plans.push(move plan)
     }
-    create_measures(mut s, end, marks)?
+    create_measures(mut s, end, meta.marks)?
+    for staff in 0..sources.len() {
+        if s.instrument(staff, ms_score.FRACTION_ZERO).use_drumset { continue }
+        let source = sources[staff]
+        if meta.keys[source].is_empty() { assign_keys(mut s, staff, meta.shared)? }
+        else { assign_keys(mut s, staff, meta.keys[source])? }
+    }
+    s.rebuild_timeline()
     for staff in 0..plans.len() {
         let first: u64 = 0
         for voice in 0..ms_score.VOICES {
