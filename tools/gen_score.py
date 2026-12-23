@@ -704,12 +704,17 @@ def gen_drumset():
 
 def gen_dynamics():
     text = src("dom/dynamic.cpp")
+    # DYN_LIST's boolean is an accent flag, not isVelocityChangeAvailable().
+    available = text.split("bool Dynamic::isVelocityChangeAvailable() const", 1)[1].split("return true;", 1)[0]
+    editable = set(re.findall(r"case DynamicType::(\w+):", available))
+    assert editable
     text = text[text.index("Dynamic::DYN_LIST"):]
     text = text[:text.index("\n};")]
     letters = {"Piano": "p", "Mezzo": "m", "Forte": "f", "Rinforzando": "r", "Sforzando": "s", "Z": "z", "Niente": "n"}
     symbols = dict(re.findall(r'\{ DynamicType::(\w+),\s*"[^"]*",\s*SymId::(\w+)', src("types/typesconv.cpp")))
     rows = []
-    for name, vel, change, changes, glyphs in re.findall(r'\{ DynamicType::(\w+),\s*(-?\d+), (-?\d+),\s*(\w+),\s*"([^"]*)"', text):
+    for name, vel, change, glyphs in re.findall(r'\{ DynamicType::(\w+),\s*(-?\d+), (-?\d+),\s*\w+,\s*"([^"]*)"', text):
+        changes = str(name in editable).lower()
         word = "".join(letters[g] for g in re.findall(r"<sym>dynamic(\w+)</sym>", glyphs))
         symbol = "" if symbols[name] == "noSym" else symbols[name]
         rows.append(f'    DynamicInfo {{ velocity: {vel}, change: {change}, changes: {changes}, glyphs: "{word}", symbol: "{symbol}" }},\n')
