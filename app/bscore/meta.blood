@@ -1,0 +1,371 @@
+namespace bscore
+
+// `--score-meta` (converter/internal/compat/notationmeta.cpp).
+
+/// The text of an item without its markup.
+priv fn plain(s: ms_score.Score, id: ms_score.ItemId) -> str {
+    ms_score.plain_text(ms_score.parse_rich_text(s.get_str(id, .Text), ms_score.CharFormat { family: "", size: 10.0 }))
+}
+
+/// The first frame if the score begins with a vertical one.
+priv fn title_frame(s: ms_score.Score) -> ms_score.ItemId {
+    if s.measures.len() > 0 && s.kind(s.measures[0]) is .Vbox { s.measures[0] } else { ms_score.NO_ITEM }
+}
+
+/// First text of a style in the title frame (Score::getText).
+priv fn frame_text(s: ms_score.Score, style: ms_score.TextStyleType) -> str {
+    let box = title_frame(s)
+    if !box.ok() { return "" }
+    let c = s.first_child(box)
+    while c.ok() {
+        if s.kind(c) is .Text && s.text_style(c) == style { return plain(s, c) }
+        c = s.next(c)
+    }
+    ""
+}
+
+/// Whether a text of no particular role may be a title or a name.
+priv fn may_be_role(style: ms_score.TextStyleType) -> bool {
+    style is .Default | .Frame || (style.index() >= ms_score.TextStyleType.User1.index() && style.index() <= ms_score.TextStyleType.User12.index())
+}
+
+/// The largest text of the title frame, the higher of two.
+priv fn guess_title(s: ms_score.Score) -> str {
+    let box = title_frame(s)
+    if !box.ok() { return "" }
+    let best = ms_score.NO_ITEM
+    let size: f64 = 0.0
+    let top: f64 = 0.0
+    let c = s.first_child(box)
+    while c.ok() {
+        if s.kind(c) is .Text && may_be_role(s.text_style(c)) {
+            let now = s.get_real(c, .FontSize)
+            let y = s.offset(c).y
+            if now > size || (now == size && y <= top) || !best.ok() {
+                best = c
+                size = now
+                top = y
+            }
+        }
+        c = s.next(c)
+    }
+    if best.ok() { plain(s, best) } else { "" }
+}
+
+priv fn meta_tag(s: ms_score.Score, name: str) -> str {
+    for m in s.meta { if m.0 == name { return m.1.clone() } }
+    ""
+}
+
+priv fn or_else(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// What the whole score is counted for in one walk.
+priv struct Counts {
+    /// By part.
+    lyrics: Vec<i64>
+    harmonies: Vec<i64>
+    any_harmony: bool = false
+    tempo: i64 = 0
+    tempo_text: str = ""
+    meter: str = ""
+    /// Texts by role: composers, poets, subtitles, titles.
+    roles: [Vec<str>; 4] = [[], [], [], []]
+}
+
+priv fn note_role(s: ms_score.Score, id: ms_score.ItemId, mut c: Counts) {
+    if !s.kind(id).is_text() { return }
+    let role: u64 = match s.text_style(id) {
+        .Composer => 0
+        .Lyricist => 1
+        .Subtitle => 2
+        .Title => 3
+        _ => return
+    }
+    c.roles[role].push(plain(s, id))
+}
+
+priv fn count(s: ms_score.Score) -> Counts {
+    let c = Counts { lyrics: [0i64 for _ in s.parts], harmonies: [0i64 for _ in s.parts] }
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) {
+            let x = s.first_child(m)
+            while x.ok() {
+                note_role(s, x, mut c)
+                x = s.next(x)
+            }
+            continue
+        }
+        let seg = s.first_segment(m, ms_score.SEGS_ALL)
+        while seg.ok() {
+            let a = s.first_child(seg)
+            while a.ok() {
+                note_role(s, a, mut c)
+                let kind = s.kind(a)
+                if kind is .TempoText {
+                    c.tempo = (s.get_real(a, .Tempo) * 60.0).round().to_i64()
+                    c.tempo_text = s.get_str(a, .Text)
+                }
+                if kind is .Harmony { c.any_harmony = true }
+                if kind is .Harmony || (kind is .FretDiagram && s.child(a, .Harmony).ok()) {
+                    c.harmonies[s.staves[s.staff_of(a)].part] += 1
+                }
+                a = s.next(a)
+            }
+            let is_meter = s.segment(seg).ty == ms_score.SEG_TIME_SIG
+            for t in 0..s.ntracks() {
+                let x = s.el(seg, t)
+                if !x.ok() { continue }
+                if is_meter && c.meter.is_empty() {
+                    let sig = s.time_sigs[s.at(x)].sig
+                    c.meter = "${sig.num}/${sig.den}"
+                }
+                if !s.kind(x).is_chord_rest() { continue }
+                let l = s.first_child(x)
+                while l.ok() {
+                    if s.kind(l) is .Lyrics { c.lyrics[s.staves[t / ms_score.VOICES].part] += 1 }
+                    l = s.next(l)
+                }
+            }
+            seg = s.next_segment(seg, ms_score.SEGS_ALL)
+        }
+    }
+    c
+}
+
+/// The syllable of a verse under a chord or rest, and how many it has.
+priv fn syllable(s: ms_score.Score, cr: ms_score.ItemId, verse: i32) -> (ms_score.ItemId, i32) {
+    let found = ms_score.NO_ITEM
+    let n: i32 = 0
+    let l = s.first_child(cr)
+    while l.ok() {
+        if s.kind(l) is .Lyrics {
+            n += 1
+            if !found.ok() && s.get_int(l, .Verse) == verse { found = l }
+        }
+        l = s.next(l)
+    }
+    (found, n)
+}
+
+/// Appends verse `verse` of a measure and returns the most verses a chord in it has.
+priv fn sing(s: ms_score.Score, m: ms_score.ItemId, track: u64, verse: i32, mut out: str) -> i32 {
+    let most: i32 = 0
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        let cr = s.el(seg, track)
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        if !cr.ok() { continue }
+        let x = syllable(s, cr, verse)
+        most = std.num.max(most, x.1)
+        if !x.0.ok() { continue }
+        out.push(plain(s, x.0).trim())
+        let kind = s.get_int(x.0, .Syllabic)
+        if kind == ms_score.LyricsSyllabic.Single.to_int() || kind == ms_score.LyricsSyllabic.End.to_int() { out.push(" ") }
+    }
+    most
+}
+
+/// All words in the order they are sung, then the verses the repeats leave out (Score::lyrics).
+priv fn sung_words(s: ms_score.Score) -> str {
+    let out = ""
+    let list = s.repeat_list(true)
+    for track in 0..s.ntracks() {
+        let verses: i32 = 1
+        let played = [0i32 for _ in s.measures]
+        for r in list.segments {
+            let m = s.measure_at(ms_score.Fraction.from_ticks(r.tick))
+            while m.ok() {
+                let bar = s.measure(m)
+                let at = bar.index.to_u64()
+                verses = std.num.max(verses, sing(s, m, track, played[at], mut out))
+                played[at] += 1
+                if bar.tick.add(bar.ticks).ticks() >= r.end_tick { break }
+                m = s.next_measure(m)
+            }
+        }
+        let verse: i32 = 0
+        while verse < verses {
+            for i in 0..s.measures.len() {
+                if !(s.kind(s.measures[i]) is .Measure) || verse < played[i] { continue }
+                verses = std.num.max(verses, sing(s, s.measures[i], track, verse, mut out))
+            }
+            verse += 1
+        }
+    }
+    out
+}
+
+/// Seconds of a performance with all repeats, to the nearest even.
+priv fn duration(s: ms_score.Score) -> i64 {
+    let l = s.repeat_list(true)
+    if l.segments.is_empty() { return 0 }
+    l.seconds(s.tempo, l.ticks()).round_ties_even().to_i64()
+}
+
+/// The key of the first staff that has one.
+priv fn first_key(s: ms_score.Score) -> i64 {
+    for i in 0..s.staves.len() {
+        if s.staff_type(i, ms_score.FRACTION_ZERO).is_drum() { continue }
+        if ms_score.at_index(s.staves[i].keys, ms_score.FRACTION_ZERO) is .Some(k) {
+            let key = s.key_sigs[s.at(s.staves[i].keys[k].value)]
+            if key.is_atonal() { continue }
+        }
+        return s.concert_key(i, ms_score.FRACTION_ZERO).to_i64()
+    }
+    0
+}
+
+/// What a file is called where it has no title. `.mscz` goes without saying, but files from before version 4
+/// count as imported.
+priv fn display_name(path: str, version: i32) -> str {
+    let name = std.path.file_name(path) ?? ""
+    if version >= 400 && name.ends_with(".mscz") { name[..name.len() - 5].clone() } else { name.clone() }
+}
+
+/// The sound chosen for one instrument of a part.
+priv struct Sound {
+    part: str
+    instrument: str
+    ty: str
+    vendor: Option<str>
+    name: str
+    id: str
+    category: str
+}
+
+priv fn member(v: std.json.Value, name: str) -> std.json.Value {
+    if v.get_view(name) is .Some(x) { return x.to_owned() }
+    .Null
+}
+
+priv fn sounds(audio: [u8]) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    let text = try { std.text.from_utf8_slice(audio)? } catch { std.Malformed { .. } => return out }
+    let root = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return out }
+    let .List(tracks) = member(root, "tracks") else { return out }
+    for i in 0..tracks.len() {
+        let track = tracks[i].clone()
+        let meta = member(member(track, "in"), "resourceMeta")
+        let attributes = member(meta, "attributes")
+        let id = json_str(meta, "id")
+        let ty = json_str(meta, "type")
+        if id.is_empty() { continue }
+        let sampler = ty == "muse_sampler_sound_pack"
+        let fluid = ty == "fluid_soundfont"
+        if !sampler && !fluid && ty != "vst_plugin" && ty != "muse_plugin" { ty = "undefined" }
+        let uid = json_str(attributes, "museUID")
+        // Before 4.5 the id was category\name\uid.
+        if sampler && id.contains("\\") && !uid.is_empty() { id = move uid }
+        let font = json_str(attributes, "soundFontName")
+        let name = if sampler { json_str(attributes, "museName") }
+            else if fluid { or_else(or_else(json_str(attributes, "presetName"), font), id) } else { id.clone() }
+        let category = if sampler { json_str(attributes, "museCategory") } else if fluid { move font } else { id.clone() }
+        let vendor: Option<str> = if fluid { .None } else if sampler { .Some(json_str(attributes, "museVendorName")) } else { .Some(json_str(meta, "vendor")) }
+        let s = Sound { part: json_str(track, "partId"), instrument: json_str(track, "instrumentId"), ty, vendor, name, id, category }
+        // By part and instrument; the first of two with the same names stays.
+        let at = out.len()
+        while at > 0 && goes_after(out[at - 1], s) { at -= 1 }
+        if at > 0 && out[at - 1].part == s.part && out[at - 1].instrument == s.instrument { continue }
+        out.insert(at, move s) catch { std.NotFound { .. } => {} }
+    }
+    out
+}
+
+priv fn goes_after(a: Sound, b: Sound) -> bool {
+    let x = std.num.parse_u64(a.part) ?? 0
+    let y = std.num.parse_u64(b.part) ?? 0
+    if x != y { x > y } else { a.instrument > b.instrument }
+}
+
+/// The JSON `--score-meta` prints.
+pub fn score_meta(p: Project) -> str {
+    let s = p.score
+    let c = count(s)
+    let box_title = or_else(frame_text(s, .Title), meta_tag(s, "workTitle"))
+    let title = or_else(or_else(box_title, guess_title(s)), display_name(p.path, s.version))
+    let w = qt_json.Writer.indented()
+    w.open('{')
+    w.field("composer", or_else(frame_text(s, .Composer), meta_tag(s, "composer")))
+    w.field_int("duration", duration(s))
+    w.field_int("fileVersion", s.version.to_i64())
+    w.field_bool_text("hasHarmonies", c.any_harmony)
+    let lyrics: i64 = 0
+    for n in c.lyrics { lyrics += n }
+    w.field_bool_text("hasLyrics", lyrics > 0)
+    w.field_int("keysig", first_key(s))
+    w.field("lyrics", if lyrics > 0 { sung_words(s).trim() } else { "" })
+    let measures: i64 = 0
+    for m in s.measures { if s.kind(m) is .Measure { measures += 1 } }
+    w.field_int("measures", measures)
+    w.field("mscoreVersion", s.program_version)
+    w.key("pageFormat")
+    w.open('{')
+    w.field_int("height", (s.style.real(.PageHeight) * 25.4).round().to_i64())
+    w.field_bool_text("twosided", s.style.bool(.PageTwosided))
+    w.field_int("width", (s.style.real(.PageWidth) * 25.4).round().to_i64())
+    w.close('}')
+    // One page until there is a layout to count them.
+    w.field_int("pages", 1)
+    w.key("parts")
+    w.open('[')
+    for i in 0..s.parts.len() {
+        let part = s.parts[i]
+        let pitched = false
+        let tab = false
+        let drum = false
+        for k in part.staff..part.staff + part.staves {
+            match s.staff_type(k, ms_score.FRACTION_ZERO).group {
+                .Standard => pitched = true
+                .Tab => tab = true
+                .Percussion => drum = true
+            }
+        }
+        let instrument = part.instruments[0].value
+        w.open('{')
+        w.field_int("harmonyCount", c.harmonies[i])
+        w.field_bool_text("hasDrumStaff", drum)
+        w.field_bool_text("hasPitchedStaff", pitched)
+        w.field_bool_text("hasTabStaff", tab)
+        w.field("id", "${part.id}")
+        w.field("instrumentId", instrument.id)
+        w.field_bool_text("isVisible", part.show)
+        w.field_int("lyricCount", c.lyrics[i])
+        w.field("name", (if instrument.long_names.len() > 0 { instrument.long_names[0].text.clone() } else { "" }).replace("\n", ""))
+        w.field_int("program", if instrument.channels.len() > 0 { instrument.channels[0].program.to_i64() } else { 0 })
+        w.close('}')
+    }
+    w.close(']')
+    w.field("poet", or_else(frame_text(s, .Lyricist), meta_tag(s, "lyricist")))
+    w.field("previousSource", meta_tag(s, "source"))
+    w.field("subtitle", frame_text(s, .Subtitle))
+    w.field_int("tempo", c.tempo)
+    w.field("tempoText", c.tempo_text)
+    w.key("textFramesData")
+    w.open('{')
+    let names = ["composers", "poets", "subtitles", "titles"]
+    for i in 0u64..4 {
+        w.key(names[i])
+        w.open('[')
+        for t in c.roles[i] { w.string(t) }
+        w.close(']')
+    }
+    w.close('}')
+    w.field("timesig", c.meter)
+    w.field("title", title)
+    w.key("tracks")
+    w.open('[')
+    for t in sounds(p.audio) {
+        w.open('{')
+        if t.category != t.name { w.field("category", t.category) }
+        w.field("instrumentId", t.instrument)
+        w.field("name", t.name)
+        w.field("partId", t.part)
+        if t.id != t.name { w.field("soundId", t.id) }
+        w.field("type", t.ty)
+        if t.vendor is .Some(v) { w.field("vendor", v) }
+        w.close('}')
+    }
+    w.close(']')
+    w.close('}')
+    "{\n\"metadata\": ${w.out.to_str() ?? ""}\n}\n"
+}
