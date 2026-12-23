@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import unicodedata
-from fontTools.unicodedata import mirrored, script, script_horizontal_direction
+from fontTools.unicodedata import Scripts, mirrored, script, script_horizontal_direction
 from fontTools.ttLib import TTFont
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont, QTextLayout
 
@@ -186,14 +186,16 @@ BIDI_KINDS = ('L', 'R', 'EN', 'AN', 'AL', 'NSM', 'CS', 'ES', 'ET', 'ON', 'OPEN',
 
 def script_runs(codes, pack):
     # QUnicodeTools::initScripts ignores Common/Inherited and never breaks
-    # a base from a combining mark. Only switches between covered scalars
-    # matter; ranges may cross holes in the fonts' union cmap.
+    # a base from a combining mark. Reset at unassigned ranges too: a
+    # .notdef between Latin letters must not inherit Greek from the cmap
+    # entry immediately preceding the hole.
     scripts = {}
     last = 0
     result = []
-    for c in sorted(codes):
+    known = {script(c) for c in codes} - {'Zyyy', 'Zinh', 'Zzzz'}
+    for c in sorted(codes.union(Scripts.RANGES)):
         name = script(c)
-        ident = 0 if name in ('Zyyy', 'Zinh', 'Zzzz') else scripts.setdefault(name, len(scripts) + 1)
+        ident = scripts.setdefault(name, len(scripts) + 1) if name in known else 0
         assert ident < 128
         if ident and script_horizontal_direction(name) == 'RTL':
             ident |= 128
@@ -386,6 +388,9 @@ def generate(module, fonts, pack, signed):
         for g in sorted(extra - idx.keys()):
             idx[g] = len(entries)
             entries.append((0, g))
+        # Keep glyph 0 outside the cmap. It is used for rendering and
+        # advance only after fallback fails, never for inFont queries.
+        entries.append((0, font.getGlyphName(0)))
         # Preserve class sharing: FreeSerif has tens of thousands of pairs
         # but very few distinct rows. Skip searching at all for empty rows.
         rows = defaultdict(list)
