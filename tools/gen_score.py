@@ -209,7 +209,7 @@ def gen_symbols():
 
 # Enums whose user names stand in an Item table of typesconv.cpp.
 NAMED = ["DurationType", "ClefType", "PlayingTechniqueType", "GradualTempoChangeType", "LayoutBreakType", "TremoloType", "BracketType",
-         "ArpeggioType", "GlissandoType", "JumpType", "MarkerType", "TrillType", "VibratoType", "TextStyleType"]
+         "ArpeggioType", "GlissandoType", "JumpType", "MarkerType", "TrillType", "VibratoType", "TextStyleType", "NoteHeadScheme"]
 TR = r'TranslatableString(?:::untranslatable)?\(\s*(?:"[^"]*"\s*,\s*)?"((?:[^"\\]|\\.)*)"'
 
 
