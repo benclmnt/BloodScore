@@ -1,0 +1,135 @@
+namespace ms_musicxml
+
+// Part-group boundaries count parts. Score bracket spans and the exporter's
+// open groups count staves. Wait for pass 1 to finish before converting.
+@derive(Copy)
+priv struct GroupStart {
+    node: u64
+    part: u64
+    number: i64
+}
+
+priv const GROUP_SYMBOLS: [(str, ms_score.BracketType); 5] = [
+    ("none", .NoBracket), ("bracket", .Normal), ("brace", .Brace), ("line", .Line), ("square", .Square)
+]
+
+priv fn close_group(mut s: ms_score.Score, d: Document, start: GroupStart, end: u64, mut explicit: Vec<bool>) {
+    if end <= start.part || end > s.parts.len() { return }
+    let first = s.parts[start.part].staff
+    let last = s.parts[end - 1].staff + s.parts[end - 1].staves
+    let span = last - first
+    if d.value(start.node, "group-barline") != "no" {
+        for staff in first..last - 1 { s.staves[staff].bar_line_span = true }
+    }
+    let symbol = d.child(start.node, "group-symbol")
+    let name = d.text(symbol)
+    let ty: ms_score.BracketType = .NoBracket
+    for pair in GROUP_SYMBOLS { if name == pair.0 { ty = pair.1; break } }
+    if ty is .NoBracket { return }
+    // Some Dolet files specify the same bracket twice.
+    for id in s.staves[first].brackets {
+        let b = s.brackets[s.at(id)]
+        if b.ty == ty && b.span.to_u64() == span { return }
+    }
+    if end == start.part + 1 { explicit[start.part] = true }
+    // Numbers are external identifiers: bound the number of empty columns
+    // when a producer uses a sparse or very large identifier.
+    let column = std.num.min(start.number.to_u64() - 1, s.parts.len())
+    s.add_bracket(first, column, ty, span)
+    let id = s.staves[first].brackets[column]
+    read_color(mut s, id, d.attr(symbol, "color"))
+}
+
+priv fn read_groups(mut s: ms_score.Score, d: Document) {
+    let explicit = [false for _ in 0..s.parts.len()]
+    let open: Vec<GroupStart> = []
+    let part: u64 = 0
+    let it = d.children(d.child(1, "part-list"))
+    while it.next(d) is .Some(node) {
+        if d.named(node, "score-part") { part += 1; continue }
+        if !d.named(node, "part-group") { continue }
+        let number = std.num.max(1, std.num.parse_i64(d.attr(node, "number")) ?? 1)
+        if d.child(node, "group-time") != 0 { s.style.set(.TimeSigPlacement, .Int(ms_score.TimeSigPlacement.AcrossStaves.to_int())) }
+        let i: u64 = 0
+        while i < open.len() && open[i].number != number { i += 1 }
+        let kind = d.attr(node, "type")
+        if kind == "start" && i == open.len() { open.push(GroupStart { node, part, number }) }
+        else if kind == "stop" && i < open.len() {
+            open.swap(i, open.len() - 1)
+            let start = open.pop() ?? continue
+            close_group(mut s, d, start, part, mut explicit)
+        }
+    }
+    for i in 0..s.parts.len() {
+        let count = s.parts[i].staves
+        if count < 2 || explicit[i] { continue }
+        let staff = s.parts[i].staff
+        let column = s.staves[staff].brackets.len()
+        s.add_bracket(staff, column, .Brace, count)
+        let group = s.staff_type(staff, ms_score.FRACTION_ZERO).group
+        let same = for j in 1..count {
+            if s.staff_type(staff + j, ms_score.FRACTION_ZERO).group != group { break false }
+        } else { true }
+        if same { for j in 0..count - 1 { s.staves[staff + j].bar_line_span = true } }
+    }
+}
+
+// ExportMusicXml::findPartGroupNumber uses the first unused of eight slots.
+priv fn start_group(mut w: Writer, mut ends: [u64; 8], stop: u64, ty: ms_score.BracketType, color: ms_score.Color, span: bool, time: bool) {
+    let i: u64 = 0
+    while i < ends.len() && ends[i] != 0 { i += 1 }
+    if i == ends.len() { return }
+    ends[i] = stop
+    begin(mut w, "part-group type=\"start\" number=\"${i + 1}\"")
+    for pair in GROUP_SYMBOLS {
+        if ty != pair.1 { continue }
+        opening(mut w, "group-symbol")
+        write_color(mut w, color)
+        content(mut w, "group-symbol", pair.0)
+        break
+    }
+    if span { leaf(mut w, "group-barline", "yes") }
+    if time { empty(mut w, "group-time") }
+    end(mut w, "part-group")
+}
+
+priv fn write_part_list(mut w: Writer, s: ms_score.Score) {
+    let ends: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let hide = s.parts.len() == 1 && s.style.bool(.HideInstrumentNameIfOneInstrument)
+    let time = s.style.int(.TimeSigPlacement) == ms_score.TimeSigPlacement.AcrossStaves.to_int()
+    begin(mut w, "part-list")
+    for i in 0..s.parts.len() {
+        let p = s.parts[i]
+        // MusicXML groups must start at a part boundary. A brace spanning
+        // one part is implicit, and never needs a part-group element.
+        if i + 1 < s.parts.len() {
+            for id in s.staves[p.staff].brackets {
+                let b = s.brackets[s.at(id)]
+                if b.ty is .NoBracket || (b.ty is .Brace && b.span.to_u64() == p.staves) { continue }
+                start_group(mut w, mut ends, p.staff + b.span.to_u64(), b.ty, s.color(id), s.staves[p.staff].bar_line_span, time)
+            }
+        }
+        write_score_part(mut w, p, i + 1, hide)
+        let slot = ends.len()
+        while slot > 0 {
+            slot -= 1
+            if ends[slot] == 0 || ends[slot] > p.staff + p.staves { continue }
+            empty(mut w, "part-group type=\"stop\" number=\"${slot + 1}\"")
+            ends[slot] = 0
+        }
+    }
+    end(mut w, "part-list")
+}
+
+test "nested part groups count all staves and suppress implicit piano braces on export" {
+    let src = "<score-partwise><part-list><part-group type='start' number='1'><group-symbol>bracket</group-symbol><group-time/></part-group><score-part id='a'/><score-part id='b'/><part-group type='stop' number='1'/></part-list><part id='a'><measure><attributes><staves>2</staves></attributes></measure></part><part id='b'><measure/></part></score-partwise>"
+    let s = decode(src)?
+    let list = s.staves[0].brackets
+    assert list.len() == 2 && s.brackets[s.at(list[0])].span == 3 && s.brackets[s.at(list[1])].ty is .Brace
+    assert s.staves[0].bar_line_span && s.staves[1].bar_line_span && !s.staves[2].bar_line_span
+    let w = Writer {}
+    write_part_list(mut w, s)
+    let text = w.buf.to_str()?
+    assert text.contains("<group-symbol>bracket</group-symbol>") && text.contains("<group-time/>")
+    assert !text.contains("<group-symbol>brace</group-symbol>")
+}
