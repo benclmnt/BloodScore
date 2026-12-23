@@ -39,10 +39,23 @@ run() {
 norm() { case "$1" in *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
 same() { cmp -s <(norm "$1") <(norm "$2"); }
 
+# outputs DIR NAME: the files a score produced, and no other's ("beam-1.svg" is page 1 of "beam"; "beam-1-1.svg" is not).
+outputs() {
+  local f rest
+  for f in "$1/$2".* "$1/$2"-*; do
+    rest="${f#"$1/$2"}"
+    case "$FMT" in
+      svg|png) [[ "$rest" =~ ^-[0-9]+\.$FMT$ ]] || continue ;;
+      *) [[ "$rest" =~ ^\.[a-z]+$ ]] || continue ;;
+    esac
+    [ -e "$f" ] && echo "$f"
+  done
+}
+
 pass=0; fail=0
 for s in "${scores[@]}"; do
   name="$(basename "${s%.*}")"
-  if ! ls "$REF/$name"[.-]* >/dev/null 2>&1; then run "$MSCORE" "$name" "$REF" "$s"; fi
+  if [ -z "$(outputs "$REF" "$name")" ]; then run "$MSCORE" "$name" "$REF" "$s"; fi
   timeout 120 bash -c "$(declare -f run); FMT=$FMT; run '$BSCORE' '$name' '$CUR' '$s'" || true
   ok=1
   case "$FMT" in
@@ -52,11 +65,10 @@ for s in "${scores[@]}"; do
           --diagnostic-output "$DIFF/$name.json" >/dev/null 2>&1 || ok=0
       else ok=0; fi ;;
     *)
-      for r in "$REF/$name".* "$REF/$name"-*; do
-        [ -e "$r" ] || continue
+      while IFS= read -r r; do
         c="$CUR/$(basename "$r")"
         [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && diff "$r" "$c" > "$DIFF/$(basename "$r").diff" 2>/dev/null; }
-      done ;;
+      done < <(outputs "$REF" "$name") ;;
   esac
   if [ $ok = 1 ]; then pass=$((pass+1)); echo "PASS $name" >> "$REPORT"; else fail=$((fail+1)); echo "FAIL $name" >> "$REPORT"; fi
 done
