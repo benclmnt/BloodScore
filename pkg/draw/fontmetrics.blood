@@ -4,7 +4,7 @@ namespace ms_draw
 // at the 1200 dpi engraving device, independently of the output resolution.
 @derive(Copy)
 pub struct FontMetrics {
-    priv index: u8, priv synthetic_italic: bool = false, priv scale: f64,
+    priv index: u8, priv synthetic_italic: bool = false, priv scale: f64, priv pixels: f64,
     pub ascent: f64, pub descent: f64, pub line_spacing: f64,
     pub x_height: f64, pub cap_height: f64
 }
@@ -23,7 +23,7 @@ priv fn scaled_metrics(index: u8, pixels: f64, units: f64, asc: f64, desc: f64, 
     let ascent = fixed(asc * scale)
     let descent = fixed(desc * scale)
     FontMetrics {
-        index, scale, ascent, descent, line_spacing: ascent + descent + fixed(gap * scale),
+        index, scale, pixels, ascent, descent, line_spacing: ascent + descent + fixed(gap * scale),
         x_height: fixed(x * scale), cap_height: fixed(cap * scale).round()
     }
 }
@@ -197,10 +197,40 @@ priv fn glyph_box(data: str, at: u64, scale: f64, synthetic_italic: bool) -> ms_
 // The regular box uses the first and last bearings plus the typographic
 // ascent/descent. The tight box spans actual ink; Qt rounds glyph origins up
 // for the far edges, and includes the baseline in the bottom of the box.
-@derive(Copy)
 priv struct GlyphBounds {
     left: f64 = 0.0, right: f64 = 0.0, have_left: bool = false,
+    earlier_left: f64 = 100000.0, ascent: f64 = 0.0, height: f64 = 0.0,
     x1: f64 = 0.0, y1: f64 = 0.0, x2: f64 = 0.0, y2: f64 = 0.0, ink: bool = false
+}
+
+// QFontEngineMulti::boundingBox merges engine runs within one script
+// item. Keep the smallest bearing, but only the *last* run's bearings
+// affect the width. The ascent is updated before comparing descents.
+priv fn GlyphBounds.engine(mut b: GlyphBounds, ascent: f64, descent: f64) {
+    if b.height != 0.0 {
+        b.earlier_left = b.earlier_left.min(b.left)
+        b.left = 0.0
+        b.have_left = false
+    }
+    b.ascent = b.ascent.max(ascent)
+    b.height = b.height.max(b.ascent + descent)
+}
+
+// A fallback control paints no ink, but its engine contributes line
+// metrics and a space's (or soft hyphen's) nominal bearings. Each row
+// holds six two-byte design metrics for one style.
+priv fn GlyphBounds.control(mut b: GlyphBounds, fm: FontMetrics, index: u8) {
+    let style: u64 = if bold_face(fm.index) { 1 } else { 0 }
+    if italic_face(fm.index) { style += 2 }
+    let p = ((index.to_u64() - 2) * 4 + style) * 12
+    let scale = fm.pixels / unpack(CONTROL_METRICS, p, 2).to_f64()
+    let asc = fixed(unpack(CONTROL_METRICS, p + 2, 2).to_f64() * scale)
+    let desc = fixed(unpack(CONTROL_METRICS, p + 4, 2).to_f64() * scale)
+    b.engine(asc, desc)
+    let nominal = fixed(unpack(CONTROL_METRICS, p + 6, 2).to_f64() * scale)
+    let x = fixed(unpack(CONTROL_METRICS, p + 8, 2).to_f64() * scale)
+    let w = fixed(unpack(CONTROL_METRICS, p + 10, 2).to_f64() * scale)
+    b.add(ms_geom.Rect { x, w }, 0.0, nominal, 0.0)
 }
 
 priv fn GlyphBounds.add(mut b: GlyphBounds, box: ms_geom.Rect, origin: f64, nominal: f64, width: f64) {
@@ -225,15 +255,20 @@ priv fn TextMeasure.append(mut m: TextMeasure, fm: FontMetrics, b: GlyphBounds, 
     // A control-only item has negative width (zero advance minus the
     // space glyph's bearing). Clamp the accumulated width, not each item.
     let width = advance - b.left - b.right
+    let left = b.left.min(b.earlier_left)
+    let ascent = if b.height == 0.0 { fm.ascent } else { b.ascent }
+    let height = if b.height == 0.0 { fm.height() } else { b.height }
     // QFontEngine::tightBoundingBox ignores zero advances. An item of
     // only controls retains glyph_metrics_t's initial minima, not (0,0).
     let tight = if b.ink { ms_geom.Rect.new(b.x1, b.y1, b.x2 - b.x1, b.y2 - b.y1) }
         else { ms_geom.Rect.new(100000.0, 100000.0, 0.0, 0.0) }
     if m.bbox.h == 0.0 {
-        m.bbox = ms_geom.Rect.new(b.left, -fm.ascent, width.max(0.0), fm.height())
+        m.bbox = ms_geom.Rect.new(left, -ascent, width.max(0.0), height)
         m.tight = tight
     } else {
-        m.bbox.x = m.bbox.x.min(m.advance + b.left)
+        m.bbox.x = m.bbox.x.min(m.advance + left)
+        m.bbox.y = m.bbox.y.min(-ascent)
+        m.bbox.h = m.bbox.h.max(height)
         m.bbox.w = m.bbox.w.max(m.advance + width)
         m.tight.x = m.tight.x.min(m.advance + tight.x)
         m.tight.y = m.tight.y.min(tight.y)
@@ -262,7 +297,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
     let scalars = normalized(data, face, text)
     let items = itemize(data, face, text, mut scalars, mut run)
     let level: u8 = 0
-    let fallback = false
+    let engine: u8 = 0
     let buffered = face.context != 0 || items
     let limit = if buffered { run.len() } else if scalars.is_empty() { text.len() } else { scalars.len() }
     let cluster: u64 = 0
@@ -281,12 +316,13 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         } else {
             let g = run[pos]
             let new_item = pos == 0 || g.level != level || g.flags & SCRIPT_BREAK != 0
-            if items && (new_item || fallback != (g.flags & FALLBACK != 0)) {
+            if items && (new_item || engine != g.flags >> ENGINE_SHIFT) {
                 if new_item && pos != 0 {
                     measured.append(fm, bounds, advance - measured.advance)
                     bounds = GlyphBounds {}
                 }
-                fallback = g.flags & FALLBACK != 0
+                engine = g.flags >> ENGINE_SHIFT
+                if engine == 0 { bounds.engine(fm.ascent, fm.descent) } else { bounds.control(fm, engine) }
                 level = g.level
                 if emit { spans.push(DirectionSpan { first: used, x: advance, level }) }
                 row = 0
@@ -306,7 +342,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         // QTextEngine::applyVisibilityRules gives SHY a hyphen's bearings
         // but suppresses its advance and ink on an unbroken line.
         let flags: u8 = if items { run[pos - 1].flags } else { 0 }
-        if flags & SOFT_HYPHEN != 0 {
+        if flags & SOFT_HYPHEN != 0 && engine == 0 {
             let hyphens: [u32; 3] = [45, 0x2010, 0xad]
             for cp in hyphens {
                 let hyphen = cmap(data, face, cp)
@@ -350,7 +386,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             used += 1
         }
         if !invisible && (!rtl || !mark) { row = next_row; previous_gid = gid }
-        bounds.add(glyph_box(data, at, fm.scale, fm.synthetic_italic), origin - measured.advance, nominal, width)
+        if engine == 0 { bounds.add(glyph_box(data, at, fm.scale, fm.synthetic_italic), origin - measured.advance, nominal, width) }
         advance += width + adjust
     }
     if emit && buffered {

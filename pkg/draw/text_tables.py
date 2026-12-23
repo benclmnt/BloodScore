@@ -8,7 +8,7 @@ import subprocess
 import unicodedata
 from fontTools.unicodedata import mirrored, script, script_horizontal_direction
 from fontTools.ttLib import TTFont
-from PySide6.QtGui import QRawFont
+from PySide6.QtGui import QFont, QFontDatabase, QRawFont, QTextLayout
 
 
 def lookups(font, table, features, scripts=None):
@@ -293,6 +293,49 @@ def mark_tables(font, pack, signed):
     return ''.join(tables)
 
 
+def control_metrics(pack):
+    """CoreText substitutes invisible controls too. Capture only the line
+    metrics and bearings needed by QFontEngineMulti, never system outlines.
+    Probe Edwin's four real faces; for SHY use MuseJazz Text, which lacks it.
+    """
+    groups = defaultdict(list)
+    for c in [0xad, 0x34f, 0x61c, *range(0x200b, 0x2010), *range(0x202a, 0x202f),
+              *range(0x2060, 0x2070), *range(0xfe00, 0xfe10), 0xfeff]:
+        rows = ''
+        for style in range(4):
+            f = QFont('MuseJazz Text' if c == 0xad else 'Edwin')
+            f.setPixelSize(167)
+            f.setBold(bool(style & 1))
+            f.setItalic(bool(style & 2))
+            f.setStyleStrategy(QFont.StyleStrategy.PreferTypoLineMetrics)
+            # Prefix the BOM with a letter so Qt won't strip it at string start.
+            layout = QTextLayout(('A' if c == 0xfeff else '') + chr(c), f)
+            layout.beginLayout()
+            layout.createLine()
+            layout.endLayout()
+            for run in layout.glyphRuns():
+                raw = run.rawFont()
+                if raw.familyName() == f.family():
+                    continue
+                glyph, = run.glyphIndexes()
+                raw.setPixelSize(raw.unitsPerEm())
+                box = raw.boundingRect(glyph)
+                width = raw.advancesForGlyphIndexes([glyph])[0].x()
+                rows += ''.join(pack(int(n), 2) for n in (raw.unitsPerEm(), raw.ascent(), raw.descent(),
+                                                           width, box.x(), box.width()))
+        assert len(rows) in (0, 48), (c, rows)
+        groups[rows].append(c)
+    # 0: not a control; 1: always use the primary engine; 2+: metric rows.
+    lines = ['priv fn control_index(code: u32) -> u8 {', '    match code {']
+    data = ''
+    for row, codes in groups.items():
+        key = 2 + len(data) // 48 if row else 1
+        assert key < 16
+        lines.append('        ' + ' | '.join(hex(c) for c in codes) + f' => {key},')
+        data += row
+    return lines + ['        _ => 0', '    }', '}', f'priv const CONTROL_METRICS: str = r"{data}"', '']
+
+
 def generate(module, fonts, pack, signed):
     faces = []
     decompose = set()
@@ -306,6 +349,8 @@ def generate(module, fonts, pack, signed):
         file = fonts / path
         if not file.exists():
             file, = file.parent.glob(file.stem + '-*.otf')
+        if name in ('MuseJazz Text', 'Edwin'):
+            assert QFontDatabase.addApplicationFont(str(file)) >= 0
         font = TTFont(file)
         units = font['head'].unitsPerEm
         raw = QRawFont(str(file), units)
@@ -410,6 +455,7 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
+    lines += control_metrics(pack)
     lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     lines.append(f'priv const SCRIPT_RUNS: str = r"{script_runs(bidi_codes, pack)}"')
