@@ -1,0 +1,109 @@
+namespace ms_draw
+
+// QFontProvider delegates to Qt's HarfBuzz shaper. Normalize only inside
+// one font: a combining character in a fallback cannot modify the base.
+@derive(Copy)
+priv struct Scalar { code: u32, order: u32 = 0, start: u64, end: u64 }
+
+priv fn combining_class(face: FaceIndex, code: u32) -> u32 {
+    if code < face.first_mark || code > face.last_mark { return 0 }
+    let at = record_at(COMBINING_CLASSES, 0, COMBINING_CLASSES.len() / 5, 5, 3, code.to_u64())
+    if at == COMBINING_CLASSES.len() { return 0 }
+    unpack(COMBINING_CLASSES, at + 3, 2).to_u32()
+}
+
+// The generated decomposition graph is acyclic. Split precomposed starters
+// too: the dot below in á + dot below must sort before the existing acute.
+priv fn decompose(data: str, face: FaceIndex, code: u32, start: u64, end: u64, mut out: Vec<Scalar>) {
+    let at = record_at(DECOMPOSITIONS, 0, DECOMPOSITIONS.len() / 9, 9, 3, code.to_u64())
+    if at < DECOMPOSITIONS.len() {
+        let a = unpack(DECOMPOSITIONS, at + 3, 3).to_u32()
+        let b = unpack(DECOMPOSITIONS, at + 6, 3).to_u32()
+        if cmap(data, face, a) < data.len() && cmap(data, face, b) < data.len() {
+            decompose(data, face, a, start, end, mut out)
+            decompose(data, face, b, start, end, mut out)
+            return
+        }
+    }
+    out.push(Scalar { code, order: combining_class(face, code), start, end })
+}
+
+priv fn compose_cluster(data: str, face: FaceIndex, first: u64, mut out: Vec<Scalar>) {
+    // As in hb-ot-shape-normalize, sort short runs stably and don't do
+    // quadratic work for a pathological unbroken sequence of marks.
+    let marks = if out[first].order == 0 { first + 1 } else { first }
+    if out.len() - marks <= 32 {
+        for i in marks..out.len() {
+            let mark = out[i]
+            let j = i
+            while j > marks && out[j - 1].order > mark.order {
+                out[j] = out[j - 1]
+                j -= 1
+            }
+            out[j] = mark
+        }
+    }
+    if marks == first { return }
+    let used = marks
+    for i in marks..out.len() {
+        // A non-composed mark of equal class blocks a later composition.
+        if out[used - 1].order < out[i].order {
+            let key = (out[first].code.to_u64() << 18) | out[i].code.to_u64()
+            let at = record_at(COMPOSITIONS, 0, COMPOSITIONS.len() / 9, 9, 6, key)
+            if at < COMPOSITIONS.len() {
+                let code = unpack(COMPOSITIONS, at + 6, 3).to_u32()
+                if cmap(data, face, code) < data.len() {
+                    out[first].code = code
+                    continue
+                }
+            }
+        }
+        out[used] = out[i]
+        used += 1
+    }
+    out.truncate(used)
+}
+
+// Leave ordinary text on the direct UTF-8 path. Only materialize scalars
+// once a mark actually occurs. Every output in a normalized cluster owns
+// the same original byte range for PDF ActualText and hit testing.
+priv fn normalized(data: str, face: FaceIndex, text: str) -> Vec<Scalar> {
+    let out: Vec<Scalar> = []
+    if face.last_mark == 0 || text.len() < 3 { return out }
+    let start: u64 = 0
+    while start < text.len() {
+        let first = std.text.decode_char(text, start)
+        let after = start + first.len
+        let end = after
+        while end < text.len() && text.byte(end) >= 0xcc {
+            let next = std.text.decode_char(text, end)
+            if combining_class(face, next.c) == 0 || cmap(data, face, next.c) == data.len() { break }
+            end += next.len
+        }
+        if end > after && cmap(data, face, first.c) < data.len() {
+            if out.is_empty() {
+                let i: u64 = 0
+                while i < start {
+                    let c = std.text.decode_char(text, i)
+                    out.push(Scalar { code: c.c, start: i, end: i + c.len })
+                    i += c.len
+                }
+            }
+            let index = out.len()
+            for c in text[start..end].chars() { decompose(data, face, c, start, end, mut out) }
+            compose_cluster(data, face, index, mut out)
+        } else {
+            end = after
+            if !out.is_empty() { out.push(Scalar { code: first.c, start, end }) }
+        }
+        start = end
+    }
+    out
+}
+
+priv fn scalar_at(text: str, scalars: [Scalar], pos: u64) -> (u32, u64) {
+    if !scalars.is_empty() { return (scalars[pos].code, pos + 1) }
+    let c = std.text.decode_char(text, pos)
+    let code: u32 = c.c
+    (code, pos + c.len)
+}
