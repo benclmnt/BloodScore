@@ -1,0 +1,182 @@
+namespace ms_musicxml
+
+// Only load the bundled chord description files when we encounter a harmony.
+priv fn load_chords(mut list: ms_score.ChordList, style: ms_score.Style) fails { Error } {
+    if list.is_loaded() { return }
+    let settings = ms_score.ChordListStyle {
+        preset: ms_score.ChordStylePreset.from_int(style.int(.ChordStyle)) ?? .Standard,
+        extension_mag: style.real(.ChordExtensionMag), extension_adjust: style.real(.ChordExtensionAdjust),
+        modifier_mag: style.real(.ChordModifierMag), modifier_adjust: style.real(.ChordModifierAdjust),
+        stacked_modifier_mag: style.real(.ChordStackedModifierMag)
+    }
+    list = ms_score.ChordList.from_style(move settings, style.str(.ChordDescriptionFile), style.bool(.ChordsXmlFile)) ?? fail .BadPart
+}
+
+priv fn harmony_pitch(d: Document, node: u64, tag: str) -> i32 {
+    let letter = d.value(node, "$tag-step")
+    if letter.len() != 1 { return ms_score.TPC_INVALID }
+    let step = "CDEFGAB".find(letter) ?? return ms_score.TPC_INVALID
+    let alter = d.number(node, "$tag-alter", 0)
+    if alter < -3 || alter > 3 { return ms_score.TPC_INVALID }
+    ms_score.tpc_of_step(step.to_i32(), alter.to_i32())
+}
+
+priv fn harmony_degree(d: Document, node: u64) -> Option<ms_score.ChordDegree> {
+    let value = d.number(node, "degree-value", 0)
+    let alter = d.number(node, "degree-alter", 0)
+    if value < 1 || value > 13 || alter < -2 || alter > 2 { return .None }
+    let change: ms_score.DegreeChange = match d.value(node, "degree-type") {
+        "add" => .Add, "alter" => .Alter, "subtract" => .Subtract, _ => return .None
+    }
+    .Some(ms_score.ChordDegree { value: value.to_i32(), alter: alter.to_i32(), change })
+}
+
+priv fn finish_symbol(mut h: ms_score.Harmony, mut list: ms_score.ChordList, d: Document, root: i32, bass: i32, kind: u64, degrees: [ms_score.ChordDegree]) {
+    let text = d.attr(kind, "text")
+    let name = d.text(kind)
+    if !ms_score.tpc_valid(root) || name == "none" {
+        h.chords.push(ms_score.Chordal { name: move text })
+        return
+    }
+    let suffix = chord_name(name, text, d.attr(kind, "use-symbols") == "yes", d.attr(kind, "parentheses-degrees") == "yes", degrees)
+    let index = list.describe(suffix)
+    let desc = list.chords[index]
+    h.chords.push(ms_score.Chordal { root, bass, id: desc.id, name: if desc.names.is_empty() { move suffix } else { desc.names[0].clone() } })
+}
+
+priv fn read_harmony(mut s: ms_score.Score, mut list: ms_score.ChordList, d: Document, m: ms_score.ItemId, tag: TimedTag, plan: PartPlan, base: u64) fails { Error } {
+    let node = tag.node
+    if d.child(node, "root") == 0 { return }
+    load_chords(mut list, s.style)?
+    let local = staff_index(plan, d.number(node, "staff", 1)) ?? 0
+    let staff = if local < plan.staves { base + local } else { base }
+    let root = ms_score.TPC_INVALID
+    let bass = ms_score.TPC_INVALID
+    let kind: u64 = 0
+    let degrees: Vec<ms_score.ChordDegree> = []
+    let h = ms_score.Harmony {}
+    let it = d.children(node)
+    while it.next(d) is .Some(i) {
+        if d.named(i, "root") {
+            if ms_score.tpc_valid(root) {
+                finish_symbol(mut h, mut list, d, root, bass, kind, degrees)
+                degrees.clear()
+                bass = ms_score.TPC_INVALID
+                kind = 0
+            }
+            root = harmony_pitch(d, i, "root")
+        } else if d.named(i, "bass") { bass = harmony_pitch(d, i, "bass") }
+        else if d.named(i, "kind") { kind = i }
+        else if d.named(i, "degree") {
+            if harmony_degree(d, i) is .Some(degree) { degrees.push(degree) }
+        }
+    }
+    finish_symbol(mut h, mut list, d, root, bass, kind, degrees)
+    let id = s.create(.Harmony, staff * ms_score.VOICES)
+    let at = s.at(id)
+    s.harmonies[at] = move h
+    let placement = d.attr(node, "placement")
+    if !placement.is_empty() {
+        let v: ms_score.PlacementV = if placement == "below" { .Below } else { .Above }
+        s.put(id, .Placement, .Int(v.to_int()))
+    }
+    let family = d.attr(node, "font-family")
+    if !family.is_empty() { s.put(id, .FontFace, .Str(move family)) }
+    if d.attr(node, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
+    read_color(mut s, id, d.attr(node, "color"))
+    let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tag.at)
+    s.add(seg, id)
+}
+
+priv fn write_harmony_pitch(mut w: Writer, tag: str, tpc: i32, arrangement: str) {
+    opening(mut w, tag)
+    if !arrangement.is_empty() { attribute(mut w, "arrangement", arrangement) }
+    enter(mut w)
+    leaf(mut w, "$tag-step", ms_score.tpc_letter(tpc))
+    let alter = ms_score.tpc_alter(tpc)
+    if alter != 0 { integer(mut w, "$tag-alter", alter.to_i64()) }
+    end(mut w, tag)
+}
+
+priv fn write_degree(mut w: Writer, desc: ms_score.ChordDescription, tag: str) {
+    if tag.len() <= 3 { return }
+    let sign = tag.byte(3)
+    let alter: i64 = if sign == '#' { 1 } else if sign == 'b' { -1 } else { 0 }
+    let start: u64 = if alter == 0 { 3 } else { 4 }
+    let value: view str = tag[start..tag.len()]
+    let change = if tag.starts_with("add") { "add" } else if tag.starts_with("sub") { "subtract" } else { "alter" }
+    // For 9sus4 etc., some readers otherwise show the extension twice.
+    let implied = false
+    if change == "add" && alter == 0 && desc.xml_kind.starts_with("suspended") {
+        let n: u64 = 0
+        while n < desc.xml_text.len() && desc.xml_text.byte(n) >= '0' && desc.xml_text.byte(n) <= '9' { n += 1 }
+        let ext = std.num.parse_i64(desc.xml_text[0..n]) ?? 0
+        let degree = std.num.parse_i64(value) ?? 0
+        implied = degree <= ext && degree % 2 == 1 && ext % 2 == 1
+    }
+    begin(mut w, "degree")
+    opening(mut w, "degree-value")
+    if implied { attribute(mut w, "text", "") }
+    content(mut w, "degree-value", value)
+    integer(mut w, "degree-alter", alter)
+    opening(mut w, "degree-type")
+    if implied { attribute(mut w, "text", "") }
+    content(mut w, "degree-type", change)
+    end(mut w, "degree")
+}
+
+priv fn write_harmony(mut w: Writer, s: ms_score.Score, mut list: ms_score.ChordList, id: ms_score.ItemId, offset: i64) fails { Error } {
+    let h = s.harmonies[s.at(id)]
+    if h.chords.is_empty() { return }
+    load_chords(mut list, s.style)?
+    opening(mut w, "harmony")
+    if h.chords.len() > 1 { attribute(mut w, "arrangement", "vertical") }
+    if s.is_set(id, .Placement) { attribute(mut w, "placement", if s.is_above(id) { "above" } else { "below" }) }
+    if s.is_set(id, .FontFace) { attribute(mut w, "font-family", s.get_str(id, .FontFace)) }
+    if s.is_set(id, .FontSize) { attribute(mut w, "font-size", ms_mscx.real_text(s.get_real(id, .FontSize))) }
+    attribute(mut w, "print-frame", if s.get_int(id, .FrameType) == 0 { "no" } else { "yes" })
+    if !s.is_visible(id) { attribute(mut w, "print-object", "no") }
+    write_color(mut w, s.color(id))
+    enter(mut w)
+    if !ms_score.tpc_valid(h.chords[0].root) {
+        begin(mut w, "root")
+        opening(mut w, "root-step text=\"\"")
+        content(mut w, "root-step", "C")
+        end(mut w, "root")
+        opening(mut w, "kind")
+        attribute(mut w, "text", h.chords[0].name)
+        content(mut w, "kind", "none")
+    } else {
+        for chord in h.chords {
+            if !ms_score.tpc_valid(chord.root) { continue }
+            write_harmony_pitch(mut w, "root", chord.root, "")
+            let index = if chord.id >= 0 { list.find_id(chord.id) ?? list.describe(chord.name) } else { list.describe(chord.name) }
+            let desc = list.chords[index]
+            opening(mut w, "kind")
+            if !desc.xml_kind.is_empty() {
+                if !desc.xml_text.is_empty() { attribute(mut w, "text", desc.xml_text) }
+                if desc.xml_symbols { attribute(mut w, "use-symbols", "yes") }
+                if desc.xml_parens { attribute(mut w, "parentheses-degrees", "yes") }
+                if s.style.bool(.VerticallyStackModifiers) { attribute(mut w, "stack-degrees", if s.get_bool(id, .HarmonyDoNotStackModifiers) { "no" } else { "yes" }) }
+                content(mut w, "kind", desc.xml_kind)
+            } else if chord.name.is_empty() { content(mut w, "kind", "none") }
+            else { attribute(mut w, "text", chord.name); content(mut w, "kind", "") }
+            if ms_score.tpc_valid(chord.bass) {
+                let arrangement = if desc.xml_kind.is_empty() { "" } else if s.style.bool(.ChordBassNoteStagger) { "diagonal" } else { "horizontal" }
+                write_harmony_pitch(mut w, "bass", chord.bass, arrangement)
+            }
+            for degree in desc.xml_degrees { write_degree(mut w, desc, degree) }
+        }
+        if offset > 0 { integer(mut w, "offset", offset) }
+    }
+    end(mut w, "harmony")
+}
+
+test "testChordSymbols: E-flat minor add nine over F" {
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><harmony print-frame='no'><root><root-step>E</root-step><root-alter>-1</root-alter></root><kind text='m' parentheses-degrees='yes'>minor</kind><bass><bass-step>F</bass-step></bass><degree><degree-value>9</degree-value><degree-type>add</degree-type></degree></harmony><note><rest measure='yes'/><duration>4</duration></note></measure></part></score-partwise>")?
+    let c = s.harmonies[0].chords[0]
+    assert c.root == 11 && c.bass == 13 && c.name == "m(add9)"
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("<kind text=\"m\" parentheses-degrees=\"yes\">minor</kind>")
+    assert text.contains("<bass arrangement=\"horizontal\">") && text.contains("<degree-alter>0</degree-alter>")
+}
