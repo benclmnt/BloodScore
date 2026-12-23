@@ -180,6 +180,9 @@ def decompositions(cmap):
         yield c, a, b
 
 
+BIDI_KINDS = ('L', 'R', 'EN', 'AN', 'AL', 'NSM', 'CS', 'ES', 'ET', 'ON')
+
+
 def bidi_data(codes, pack):
     # Joining_Type isn't exposed by Python unicodedata. Use the system UCD
     # on the CoreText build host. Only emit entries covered by our fonts.
@@ -194,7 +197,8 @@ def bidi_data(codes, pack):
             continue
         # Joining capabilities: preceding, following, or transparent.
         joining = {'R': 1, 'L': 2, 'D': 3, 'C': 3, 'T': 4}.get(kind, 0)
-        bidi = {'L': 0, 'R': 1, 'AL': 1, 'EN': 2, 'AN': 2, 'NSM': 3}.get(unicodedata.bidirectional(chr(c)), 4)
+        direction = unicodedata.bidirectional(chr(c))
+        bidi = BIDI_KINDS.index(direction if direction in BIDI_KINDS else 'ON')
         if bidi or joining:
             result.append(pack(c, 3) + pack(bidi, 1) + pack(joining, 1) + pack(mirrored(c) or 0, 3))
     return ''.join(result)
@@ -375,6 +379,7 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     assert len(faces) == 28
+    lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     classes = ''.join(pack(c, 3) + pack(v, 2) for c, v in sorted(combining.items()))
     lines.append(f'priv const COMBINING_CLASSES: str = r"{classes}"')
