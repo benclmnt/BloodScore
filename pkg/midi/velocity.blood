@@ -1,0 +1,232 @@
+namespace ms_midi
+
+// engraving/compat/midi/velocitymap.cpp. Resolve the two sorted input
+// streams once per voice; lookups then need just an upper bound and, for a
+// hairpin, one interpolation. A zero change means infer the end dynamic.
+@derive(Copy)
+pub enum Curve { Linear, Exponential, EaseInOut, EaseIn, EaseOut }
+
+@derive(Copy)
+priv struct Ramp {
+    tick: i64
+    end: i64
+    start_value: i64 = 0
+    end_value: i64 = 0
+    curve: Curve = .Linear
+}
+
+@derive(Copy)
+priv struct Wedge { tick: i64, end: i64, change: i64, rising: bool, curve: Curve }
+
+pub struct Expression {
+    priv dynamics: Vec<Ramp> = []
+    priv wedges: Vec<Wedge> = []
+}
+
+pub struct VelocityMap { priv points: Vec<Ramp> = [] }
+
+pub fn Expression.new() -> Expression { Expression {} }
+
+pub fn Expression.dynamic(mut x: Expression, tick: i64, value: i64) {
+    x.dynamics.push(Ramp { tick, end: tick, start_value: value, end_value: value })
+}
+
+pub fn Expression.hairpin(mut x: Expression, tick: i64, end: i64, rising: bool, change: i64, curve: Curve) {
+    if end > tick { x.wedges.push(Wedge { tick, end, change: change.abs(), rising, curve }) }
+}
+
+pub fn Expression.resolve(mut x: Expression) -> VelocityMap {
+    x.dynamics.sort_by { a, b => a.tick.cmp(b.tick) }
+    x.wedges.sort_by { a, b => if a.tick == b.tick { b.end.cmp(a.end) } else { a.tick.cmp(b.tick) } }
+    let points = Vec.with_capacity<Ramp>(x.dynamics.len() + x.wedges.len())
+    let previous_end: i64 = -1
+    let d: u64 = 0
+    let value: i64 = 80
+    let has_dynamic = false
+    for w in x.wedges {
+        // Drop contained hairpins and trim crossing ones at the previous
+        // endpoint, before shortening any hairpin for a dynamic inside it.
+        if w.end <= previous_end { continue }
+        let tick = std.num.max(w.tick, previous_end)
+        previous_end = w.end
+        while d < x.dynamics.len() && x.dynamics[d].tick <= tick {
+            let point = x.dynamics[d]
+            value = point.end_value
+            has_dynamic = true
+            if point.tick < tick { points.push(point) }
+            d += 1
+        }
+        let end = w.end
+        let sign: i64 = if w.rising { 1 } else { -1 }
+        let target = value + sign * w.change
+        let next = d < x.dynamics.len() && x.dynamics[d].tick <= end
+        if next { end = x.dynamics[d].tick }
+        if w.change == 0 {
+            // A missing or contrary marking means one dynamic step, then
+            // an abrupt jump to any written dynamic at the end tick.
+            if next { target = x.dynamics[d].start_value }
+            if has_dynamic && (!next || (target - value) * sign < 0) {
+                target = std.num.clamp(value + sign * 16, 1, 127)
+            }
+            if (target - value) * sign < 0 { target = value }
+        }
+        points.push(Ramp { tick, end, start_value: value, end_value: target, curve: w.curve })
+        value = target
+    }
+    while d < x.dynamics.len() {
+        points.push(x.dynamics[d])
+        d += 1
+    }
+    VelocityMap { points }
+}
+
+priv fn Ramp.at(r: Ramp, tick: i64) -> i64 {
+    if tick >= r.end || r.start_value == r.end_value { return r.end_value }
+    let length = (r.end - r.tick).to_f64()
+    let ct = (tick - r.tick).to_f64()
+    let diff = (r.end_value - r.start_value).to_f64()
+    let delta = match r.curve {
+        .Linear => diff * (ct / length)
+        .Exponential => {
+            // The decreasing branch really is -(pow(...) + 1) in 4.7.8.
+            let power = std.f64.pow(std.f64.pow(diff.abs() + 1.0, 1.0 / length), ct)
+            if diff > 0.0 { power - 1.0 } else { -(power + 1.0) }
+        }
+        .EaseInOut => (diff / 2.0) * (std.f64.sin(ct * (std.f64.PI / length) - std.f64.HALF_PI) + 1.0)
+        .EaseIn => diff * (std.f64.sin((ct - length) * (std.f64.HALF_PI / length)) + 1.0)
+        .EaseOut => diff * std.f64.sin(ct * (std.f64.HALF_PI / length))
+    }
+    r.start_value + delta.to_i64()
+}
+
+priv fn VelocityMap.upper(map: VelocityMap, tick: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = map.points.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if map.points[mid].tick <= tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn VelocityMap.at(map: VelocityMap, tick: i64) -> i64 {
+    let next = map.upper(tick)
+    if next == 0 { 80 } else { map.points[next - 1].at(tick) }
+}
+
+/// CompatMidiRendererInternal::renderSnd. Always refresh CC at the attack,
+/// then emit each integer transition. Binary search the monotone interior
+/// of a ramp rather than stepping through arbitrarily many silent ticks.
+pub fn VelocityMap.controls(map: VelocityMap, mut lane: Lane, staff: u64, start: i64, end: i64, offset: i64, cc: u8) {
+    let next = map.upper(start)
+    let tick = start
+    let last = map.at(tick)
+    lane.control(staff, tick + offset, cc, std.num.clamp(last, 0, 127).to_u8())
+    let limit = end
+    if next > 0 && map.points[next - 1].tick < start {
+        // changesInRange includes the full tail of an incoming hairpin.
+        limit = std.num.max(limit, map.points[next - 1].end)
+    }
+    while tick < limit {
+        let boundary = if next < map.points.len() { map.points[next].tick } else { std.i64.MAX }
+        if next > 0 {
+            let r = map.points[next - 1]
+            let stop = std.num.min(limit, std.num.min(boundary - 1, r.end - 1))
+            while tick < stop && r.at(stop) != last {
+                let lo = tick + 1
+                let hi = stop
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    if r.at(mid) == last { lo = mid + 1 } else { hi = mid }
+                }
+                tick = lo
+                last = r.at(tick)
+                lane.control(staff, tick + offset, cc, std.num.clamp(last, 0, 127).to_u8())
+            }
+            if r.end <= limit && r.end < boundary && r.end > tick && r.end_value != last {
+                lane.control(staff, r.end + offset, cc, std.num.clamp(r.end_value, 0, 127).to_u8())
+            }
+        }
+        if boundary > limit || next == map.points.len() { break }
+        tick = boundary
+        while next < map.points.len() && map.points[next].tick == tick { next += 1 }
+        last = map.points[next - 1].at(tick)
+        lane.control(staff, tick + offset, cc, std.num.clamp(last, 0, 127).to_u8())
+    }
+}
+
+priv fn check_quarters(map: VelocityMap, start: i64, expected: [i64]) needs { std.r#test.Asserts } {
+    for i in 0..expected.len() { assert map.at(start + i.to_i64() * 480) == expected[i] }
+}
+
+test "MidiRenderer hairpinSimple and hairpinStartDynamicAway" {
+    let x = Expression.new()
+    x.dynamic(0, 49)
+    x.dynamic(1440, 96)
+    x.hairpin(0, 1440, true, 0, .Linear)
+    check_quarters(x.resolve(), 0, [49,64,80,96])
+    let y = Expression.new()
+    y.dynamic(0, 112)
+    y.dynamic(2400, 49)
+    y.hairpin(960, 2400, false, 0, .Linear)
+    check_quarters(y.resolve(), 0, [112,112,112,91,70,49])
+}
+
+test "MidiRenderer hairpinEndDynamicAway and hairpinTwoInstruments" {
+    let x = Expression.new()
+    x.dynamic(0, 112)
+    x.dynamic(1920, 49)
+    x.hairpin(0, 960, false, 0, .Linear)
+    check_quarters(x.resolve(), 0, [112,104,96,96,49])
+    let y = Expression.new()
+    y.dynamic(0, 80)
+    y.hairpin(0, 1920, true, 0, .Linear)
+    check_quarters(y.resolve(), 0, [80,84,88,92])
+    let z = Expression.new()
+    check_quarters(z.resolve(), 0, [80,80,80,80])
+}
+
+test "MidiRenderer hairpinDynamicInside and hairpinDynamicJump" {
+    let x = Expression.new()
+    x.dynamic(0, 80)
+    x.dynamic(1440, 49)
+    x.dynamic(2400, 96)
+    x.hairpin(0, 3360, true, 0, .Linear)
+    check_quarters(x.resolve(), 0, [80,85,90,49,49,96,96])
+    let y = Expression.new()
+    y.dynamic(0, 96)
+    y.dynamic(1920, 80)
+    y.dynamic(3840, 96)
+    y.dynamic(5760, 112)
+    y.hairpin(0, 1920, true, 0, .Linear)
+    y.hairpin(3840, 5760, false, 0, .Linear)
+    let map = y.resolve()
+    check_quarters(map, 0, [96,100,104,108,80])
+    check_quarters(map, 3840, [96,92,88,84,112])
+}
+
+test "renderSnd emits exactly the tickwise changes of every ramp curve" {
+    let curves: [Curve; 5] = [.Linear,.EaseIn,.EaseOut,.EaseInOut,.Exponential]
+    for curve in curves {
+        let x = Expression.new()
+        x.dynamic(0, 64)
+        x.hairpin(0, 960, true, 32, curve)
+        x.hairpin(240, 480, false, 10, curve)
+        x.hairpin(720, 1920, false, 32, curve)
+        let map = x.resolve()
+        let lane = Lane.new(4)
+        let file = File { division: 480, tracks: [Track {}] }
+        map.controls(mut lane, 0, 0, 1920, 480, 2)
+        lane.flush(mut file)
+        let index: u64 = 0
+        for tick in 0..1921 {
+            let t = tick.to_i64()
+            if t == 0 || t == 960 || map.at(t) != map.at(t - 1) {
+                let e = file.tracks[0].events[index]
+                assert e.tick == t + 480 && e.status == 0xb4 && e.a == 2 && e.b.to_i64() == map.at(t)
+                index += 1
+            }
+        }
+        assert index == file.tracks[0].events.len()
+    }
+}
