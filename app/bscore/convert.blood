@@ -41,8 +41,7 @@ pub fn engraving_plan(s: ms_score.Score, test_mode: bool) -> ms_mscx.EngravingPl
     } else { false })
     let needed = beamed || signs || for i in 1..s.items.len() {
         let kind = s.items[i].kind
-        if kind is .Articulation | .Ornament | .Hook || test_mode && kind is .TremoloTwochord { break true }
-        if kind == .Beam && s.get_bool(ms_score.ItemId { raw: i.to_u32() }, .UserModified) { break true }
+        if kind is .Articulation | .Ornament | .Hook | .Beam || test_mode && kind is .TremoloTwochord { break true }
     } else { false }
     let breaks = ms_mscx.needs_system_starts(s)
     if !needed && !breaks && s.dividers.is_empty() { return ms_mscx.EngravingPlan {} }
@@ -69,6 +68,7 @@ priv fn plan_from_layout(s: ms_score.Score, l: ms_layout.Layout, test_mode: bool
             }
         }
     }
+    let joined: Set<ms_score.ItemId> = if test_mode { join_rests(s, l, mut plan) } else { Set.new() }
     for bar in l.bars {
         for (note, sign) in bar.changed_signs { plan.signs.insert(note, sign) }
         // ChordLayout::layoutStem chooses the flag from duration, stem
@@ -78,10 +78,17 @@ priv fn plan_from_layout(s: ms_score.Score, l: ms_layout.Layout, test_mode: bool
             let hook = bar.els[cr.hook]
             if hook.item.ok() && hook.ink is .Sym(sym) && sym != s.sym(hook.item) { plan.symbols.insert(hook.item, sym) }
         }
+        for c in bar.crs {
+            // Cue notes and rests that fill holes are only drawn.
+            if !c.item.ok() || !s.kind(c.item).is_chord_rest() { continue }
+            let beam = s.chord_rest(c.item).beam
+            // A beam may go on over the bar line from its last chord.
+            if beam.ok() && (c.beam == ms_layout.NONE || bar.crs[bar.links[bar.beams[c.beam].first].cr].item != c.item) && !goes_over(s, c.item) { let _ = plan.lost_beams.insert(beam) }
+        }
         for beam in bar.beams {
             // An explicit group of rests survives in the document even
             // though there are no stems to give its fragment heights.
-            if test_mode && beam.count == 0 && beam.start.ok() && s.kind(beam.start) == .Rest {
+            if test_mode && beam.count == 0 && beam.start.ok() && s.kind(beam.start) == .Rest && !joined.contains(beam.start) {
                 let cr = s.chord_rest(beam.start)
                 let item = if cr.beam_mode == .Begin { cr.beam } else { ms_score.NO_ITEM }
                 plan.starts.insert(beam.start, (item, ms_geom.Point {}))
@@ -115,6 +122,71 @@ priv fn plan_from_layout(s: ms_score.Score, l: ms_layout.Layout, test_mode: bool
         }
     }
     plan
+}
+
+/// Whether a chord or rest is the last of its bar and the next one is told to go on with its beam.
+priv fn goes_over(s: ms_score.Score, cr: ms_score.ItemId) -> bool {
+    if s.chord_rest(cr).grace != .Normal { return false }
+    let m = s.measure_of(cr)
+    let end = s.tick(cr).add(s.actual_ticks(cr))
+    let next = s.next_measure(m)
+    if !next.ok() || end < s.measure(next).tick { return false }
+    let seg = s.first_segment(next, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        let x = s.el(seg, s.track(cr))
+        if x.ok() { return s.chord_rest(x).beam_mode is .Mid | .Begin16 | .Begin32 }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    false
+}
+
+/// Whether the user breaks the system after a measure.
+priv fn breaks_after(s: ms_score.Score, m: ms_score.ItemId) -> bool {
+    let c = s.first_child(m)
+    while c.ok() {
+        if s.kind(c) is .LayoutBreak && (ms_score.LayoutBreakType.from_int(s.get_int(c, .LayoutBreak)) ?? .Line) is .Line | .Page | .Section { return true }
+        c = s.next(c)
+    }
+    false
+}
+
+/// Beams of nothing but rests go on over bar lines (`BeamLayout::createBeams`): plans one at the first rest
+/// of each, and returns the rests that joined one in a bar before.
+priv fn join_rests(s: ms_score.Score, l: ms_layout.Layout, mut plan: ms_mscx.EngravingPlan) -> Set<ms_score.ItemId> {
+    let out: Set<ms_score.ItemId> = Set.new()
+    for track in 0..s.ntracks() {
+        // The start of the beam that the last rest of the bar before is in, or that rest.
+        let open = ms_score.NO_ITEM
+        let before = ms_score.NO_ITEM
+        for bar in l.bars {
+            let on = open
+            open = ms_score.NO_ITEM
+            let follows = before.ok() && bar.prev == before && !breaks_after(s, before)
+            before = bar.item
+            if bar.mmrest > 0 { continue }
+            let first = true
+            let joined = false
+            let only_rests = for c in bar.crs { if c.track.to_u64() == track && !c.rest { break false } } else { true }
+            if !only_rests { continue }
+            for c in bar.crs {
+                if c.track.to_u64() != track || !c.item.ok() { continue }
+                let mode = s.chord_rest(c.item).beam_mode
+                let goes_on = mode is .Mid | .Begin16 | .Begin32
+                if first {
+                    joined = follows && on.ok() && (goes_on || mode is .End)
+                    if joined && !plan.starts.contains(on) { plan.starts.insert(on, (ms_score.NO_ITEM, ms_geom.Point {})) }
+                }
+                if joined {
+                    out.insert(c.item)
+                    open = on
+                } else if first || !goes_on && !(mode is .End) || !open.ok() { open = c.item }
+                if !goes_on { joined = false }
+                if mode is .End | .None { open = ms_score.NO_ITEM }
+                first = false
+            }
+        }
+    }
+    out
 }
 
 test "TWrite::writeChordRestBeam beams-19: rest-only groups have a zero fragment in test mode" {
@@ -406,5 +478,25 @@ test "files have the parentheses of a fret tied over from the system before, wit
                 assert xml.split("<NoteParenGroup>").len() == 2 && xml.contains("<parentheses>both</parentheses>")
             }
         }
+    }
+}
+
+test "BeamLayout::createBeams: a beam of rests goes on over bar lines, unless the system breaks there" {
+    for broken in [false, true] {
+        let brk = if broken { "<LayoutBreak><subtype>line</subtype></LayoutBreak>" } else { "" }
+        let bar = "<voice><Rest><BeamMode>mid</BeamMode><durationType>measure</durationType><duration>4/4</duration></Rest></voice></Measure>"
+        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure>$brk$bar<Measure>$bar<Measure>$bar</Staff></Score></museScore>")?
+        let plan = engraving_plan(s, true)
+        let first = s.el(s.first_segment(s.measures[if broken { 1 } else { 0 }], ms_score.SEG_CHORD_REST), 0)
+        assert plan.starts.len() == 1 && plan.starts.contains(first)
+    }
+}
+
+test "a beam whose chord doesn't start one anymore isn't written" {
+    for mode in ["auto", "no"] {
+        let chord = "<durationType>eighth</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>"
+        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice><Beam><growRight>0.5</growRight></Beam><Chord><BeamMode>$mode</BeamMode>$chord<Chord>$chord<Rest><durationType>quarter</durationType></Rest><Rest><durationType>half</durationType></Rest></voice></Measure></Staff></Score></museScore>")?
+        let beam = s.chord_rest(s.el(s.first_segment(s.measures[0], ms_score.SEG_CHORD_REST), 0)).beam
+        assert beam.ok() && engraving_plan(s, false).lost_beams.contains(beam) == (mode == "no")
     }
 }
