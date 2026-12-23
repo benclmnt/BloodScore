@@ -1,5 +1,5 @@
 """Compile immutable Qt design metrics, kern pairs and standard ligatures.
-Called by generate_smufl.py; all font files come from EngravingModule.
+Called by generate_smufl.py; font files come from EngravingModule and the app bundle.
 """
 from collections import defaultdict
 from itertools import groupby
@@ -8,6 +8,7 @@ import re
 import subprocess
 import unicodedata
 from fontTools.unicodedata import Scripts, mirrored, script, script_horizontal_direction
+from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTFont
 from PySide6.QtGui import QFont, QFontDatabase, QRawFont, QTextLayout
 
@@ -367,17 +368,27 @@ def fallback_metrics(pack):
         groups[blank(helvetica, code)].append(code)
     first = 2 + len(data) // 48
     lines += [f'priv const FIRST_SPACE: u8 = {first}',
-              'priv fn spacing_index(code: u32, songti: u8) -> u8 {', '    match code {']
+              'priv fn spacing_index(code: u32, face: FaceIndex) -> u8 {', '    match code {']
+    # In Petaluma Script the en and em spaces resolve to Hiragino before
+    # Helvetica, while the en/em quads still use Helvetica.
+    hiragino = list(family('Hiragino Mincho ProN'))
+    extra = ''
+    for code in (0x2002, 0x2003):
+        index = first + len(groups) + 1 + len(extra) // 48
+        assert index < 16
+        lines.append(f'        {hex(code)} if face.hiragino => {index},')
+        extra += blank(hiragino, code)
     for row, codes in groups.items():
         key = 2 + len(data) // 48
         lines.append('        ' + ' | '.join(hex(c) for c in codes) + f' => {key},')
         data += row
 
-    # FreeSerif uses Songti SC, whose cmap also covers parts of the SMuFL
+    # Songti SC's cmap also covers parts of the SMuFL
     # block with *empty* full-width glyphs. Never suppress a mapped sign.
     songti = list(family('Songti SC'))
     ideographic = blank(list(family('PingFang SC')), 0x3000)
     assert blank(songti, 0x3000) == ideographic
+    assert blank(list(family('Kaiti SC')), 0x3000) == ideographic
     def empty_styles(c):
         return sum(1 << i for i, raw in enumerate(songti)
                    if raw.supportsCharacter(c) and raw.boundingRect(raw.glyphIndexesForString(chr(c))[0]).isNull())
@@ -391,13 +402,69 @@ def fallback_metrics(pack):
             for i, raw in enumerate(songti):
                 if mask & (1 << i):
                     assert all(blank([raw], c) == ideographic[i*12:i*12+12] for c in codes)
-            lines.append(f'        c if songti & {mask} != 0 && c >= {hex(codes[0])} && c <= {hex(codes[-1])} => {key},')
+            lines.append(f'        c if face.songti & {mask} != 0 && c >= {hex(codes[0])} && c <= {hex(codes[-1])} => {key},')
     return lines + ['        _ => 0', '    }', '}', f'priv const IDEOGRAPHIC_SPACE: u8 = {key}',
-                    f'priv const FALLBACK_METRICS: str = r"{data}"', '']
+                    f'priv const FALLBACK_METRICS: str = r"{data}{extra}"', '']
+
+
+def contour_winding(font, raw, pack):
+    """CoreText normalizes winding for some CFF contours. Save just the
+    reversal bits, not a second copy of the outlines. Compare whole point
+    sequences so an implicit closing line stays implicit after reversal.
+    """
+    glyphs = font.getGlyphSet()
+    rows = []
+    for gid, name in enumerate(font.getGlyphOrder()):
+        path = raw.pathForGlyph(gid)
+        if path.isEmpty():
+            continue
+        pen = RecordingPen()
+        glyphs[name].draw(pen)
+        contours, reference = [], []
+        for op, pts in pen.value:
+            if op == 'moveTo':
+                contours.append([])
+            contours[-1].extend(pts)
+        contours = [pts for pts in contours if len(pts) > 1]
+        for i in range(path.elementCount()):
+            e = path.elementAt(i)
+            if e.isMoveTo():
+                reference.append([])
+            reference[-1].append((round(e.x, 5), round(-e.y, 5)))
+        if len(contours) != len(reference):
+            continue  # degenerate contours suppressed by the engine
+        mask = 0
+        for i, (points, actual) in enumerate(zip(contours, reference)):
+            if points[-1] != points[0]:
+                actual = actual[:-1]
+            if actual != points and actual == points[::-1]:
+                mask |= 1 << i
+        if mask:
+            rows.append(pack(gid, 3) + pack(mask, 3))
+    return ''.join(rows)
+
+
+def bundled_faces(module, fonts):
+    registered = set()
+    for name, bold, italic, path in re.findall(r'FontDataKey\(u"([^"]+)"(?:, (true|false), (true|false))?\),\s*":/fonts/([^"]+)"', module):
+        file = fonts / path
+        if not file.exists():
+            file, = file.parent.glob(file.stem + '-*.otf')
+        registered.add(file)
+        yield name, bold, italic, file
+    # CoreText also sees the fonts installed with the macOS application.
+    # In particular Petaluma Script has no explicit FontDataKey.
+    app = (fonts.parent / 'src/app/CMakeLists.txt').read_text()
+    for path in re.findall(r'\$\{PROJECT_SOURCE_DIR\}/fonts/(\S+\.[ot]tf)', app):
+        file = fonts / path
+        if file not in registered:
+            registered.add(file)
+            yield TTFont(file)['name'].getBestFamilyName(), '', '', file
 
 
 def generate(module, fonts, pack, signed):
     faces = []
+    winding = []
     # QRawFont supplies a few aliases even without a cmap entry. Infer
     # their ASCII equivalents, checking consistency across all faces.
     aliases = defaultdict(list)
@@ -405,19 +472,21 @@ def generate(module, fonts, pack, signed):
     combining = {}
     # Isolates and embeddings affect itemization even without cmap entries.
     bidi_codes = {*range(0x202a, 0x202f), *range(0x2066, 0x206a), 0x2029, 0x061c}
-    paths = re.findall(r'FontDataKey\(u"([^"]+)"(?:, (true|false), (true|false))?\),\s*":/fonts/([^"]+)"', module)
+    paths = list(bundled_faces(module, fonts))
     lines = ['namespace ms_draw', '', '// Generated by generate_smufl.py. Do not edit by hand.']
     by_family = defaultdict(dict)
-    for name, bold, italic, path in paths:
-        file = fonts / path
-        if not file.exists():
-            file, = file.parent.glob(file.stem + '-*.otf')
+    for name, bold, italic, file in paths:
         if name in ('MuseJazz Text', 'Edwin'):
             assert QFontDatabase.addApplicationFont(str(file)) >= 0
         font = TTFont(file)
         units = font['head'].unitsPerEm
         raw = QRawFont(str(file), units)
         assert raw.isValid(), file
+        if 'CFF ' in font:
+            masks = contour_winding(font, raw, pack)
+            if masks:
+                ps_name, = font['CFF '].cff.fontNames
+                winding.append((ps_name, font.reader.tables['CFF '].length, masks))
         cmap = font.getBestCmap()
         for c in (0xa0, 0x2010, 0x2011, 0xa789):
             if c not in cmap:
@@ -514,9 +583,11 @@ def generate(module, fonts, pack, signed):
         if bidi:
             assert not context
             context = f', rtl: {len(blob)}'
-            if name == 'FreeSerif':
+            if name in ('FreeSerif', 'Petaluma Script'):
                 style = (bold == 'true') + 2 * (italic == 'true')
                 context += f', songti: {1 << style}'
+            if name == 'Petaluma Script':
+                context += ', hiragino: true'
             blob += rtl_tables(rtl, idx, pack)
         marks = mark_tables(font, pack, signed)
         if marks:
@@ -529,7 +600,14 @@ def generate(module, fonts, pack, signed):
         decoration = f'({raw.underlinePosition()}, {raw.lineThickness()})'
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
-    assert len(faces) == 28
+    assert len(faces) == 29
+    lines += ['priv fn winding_table(name: [u8], size: u64) -> u8 {']
+    for i, (name, size, _) in enumerate(winding, 1):
+        lines.append(f'    if size == {size} && std.bytes.eq(name, "{name}") {{ return {i} }}')
+    lines += ['    0', '}', 'priv fn winding_mask(table: u8, gid: u64) -> u64 {', '    match table {']
+    for i, (_, _, rows) in enumerate(winding, 1):
+        lines.append(f'        {i} => contour_mask(r"{rows}", gid),')
+    lines += ['        _ => 0', '    }', '}']
     lines += ['priv fn coretext_alias(code: u32) -> u32 {', '    match code {']
     for code, mappings in sorted(aliases.items()):
         target, = [a for a in range(32, 127) if all(cmap.get(a) == g for cmap, g in mappings)]
