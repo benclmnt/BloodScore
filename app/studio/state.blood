@@ -31,8 +31,8 @@ pub enum Job {
     Recover { doc: u64 }
     /// Delete the automatic save of the score at `path`.
     Forget { path: str }
-    /// Work out the parts of a score, to choose from for exporting.
-    AskExport { doc: u64 }
+    /// Work out the parts of a score, to choose from for `exporting` or for looking at.
+    FindParts { doc: u64, exporting: bool }
     /// Write what the export dialog chose, over files that are there only if told to `replace` them.
     Export { replace: bool }
     Error { title: str, text: str }
@@ -51,6 +51,8 @@ pub struct Doc {
     pub strips: Vec<Strip> = []
     /// Instruments unfolded in the Layout panel.
     pub open_parts: Vec<u64> = []
+    /// Set for a tab that shows a part of another tab's score.
+    pub part: Option<PartOf> = .None
     /// Changed in ways the undo history doesn't know.
     pub touched: bool = false
     /// Changed since it was last saved automatically.
@@ -65,7 +67,7 @@ pub struct Doc {
 }
 
 /// Whether there is anything to save.
-pub fn Doc.dirty(d: Doc) -> bool { d.touched || !d.editor.is_clean() }
+pub fn Doc.dirty(d: Doc) -> bool { d.part.is_none() && (d.touched || !d.editor.is_clean()) }
 
 fn editor_of(move score: ms_score.Score) -> ms_edit.Editor { ms_edit.Editor.new(ms_score.Doc { scores: [move score] }) }
 
@@ -172,6 +174,7 @@ pub struct App {
     pub sounds: Vec<Sound> = []
     pub pressed: Press = Press {}
     pub wizard: Option<Wizard> = .None
+    pub parts: Option<PartsForm> = .None
     pub exporting: Option<ExportForm> = .None
     pub export_set: ExportSettings = ExportSettings {}
     pub palettes: Vec<Palette> = []
@@ -184,6 +187,10 @@ pub struct App {
     pub popup: str = ""
     /// How far the mixer is scrolled, in points.
     pub mixer_x: f32 = 0.0
+    /// How far the tabs are scrolled, in tabs.
+    pub tabs_x: f32 = 0.0
+    /// The tab last brought into view.
+    pub tab_seen: u64 = 0
     priv next_id: u64 = 1
 }
 
@@ -213,11 +220,13 @@ pub enum Msg {
     Playing
     Mute { strip: u64 }
     MixerScroll { by: f32 }
+    TabScroll { by: f32 }
     Solo { strip: u64 }
     /// Opens a drop-down list, or closes it.
     Popup { key: str }
     Wizard { msg: WizardMsg }
     Export { msg: ExportMsg }
+    Parts { msg: PartsMsg }
     Prefs { msg: PrefMsg }
     Property { msg: PropertyMsg }
     Write { msg: WriteMsg }
@@ -232,6 +241,7 @@ pub enum Msg {
 pub const BAR_H: f32 = 44.0
 pub const TOOLS_H: f32 = 40.0
 pub const TABS_H: f32 = 32.0
+pub const TAB_W: f32 = 170.0
 pub const STATUS_H: f32 = 36.0
 pub const PANEL_W: f32 = 300.0
 
@@ -241,6 +251,27 @@ pub fn App.score_rect(s: App) -> ui.Rect {
     let top = BAR_H + TABS_H + (if s.panels.note_input { TOOLS_H } else { 0.0 })
     let bottom = (if s.panels.status { STATUS_H } else { 0.0 }) + (if s.panels.mixer { MIXER_H } else { 0.0 })
     ui.Rect { x: left, y: top, w: ui.nonneg_f32(s.win.w - left), h: ui.nonneg_f32(s.win.h - top - bottom) }
+}
+
+/// How many tabs there is room for.
+priv fn App.tabs_fit(s: App) -> u64 { std.num.max((s.score_rect().w / TAB_W).to_u64(), 1) }
+
+/// The first tab in view when scrolled to the end.
+fn App.last_first_tab(s: App) -> u64 {
+    let fit = s.tabs_fit()
+    if s.docs.len() > fit { s.docs.len() - fit } else { 0 }
+}
+
+/// The first tab in view.
+fn App.first_tab(s: App) -> u64 { std.num.min(s.tabs_x.round().to_u64(), s.last_first_tab()) }
+
+/// Scrolls to the tab of the shown score when another one is shown.
+fn App.reveal_tab(mut s: App) {
+    if s.tab_seen == s.active { return }
+    s.tab_seen = s.active
+    let first = s.first_tab()
+    let fit = s.tabs_fit()
+    if s.active < first { s.tabs_x = s.active.to_f32() } else if s.active >= first + fit { s.tabs_x = (s.active + 1 - fit).to_f32() }
 }
 
 /// Starts playing the shown score from where it stands, or from the top once it has ended.
@@ -306,7 +337,7 @@ fn App.send_levels(mut s: App) {
 }
 
 /// Playback belongs to the shown score: showing another stops it.
-priv fn App.settle_playback(mut s: App) {
+fn App.settle_playback(mut s: App) {
     let shown: Option<u64> = if s.active < s.docs.len() { .Some(s.docs[s.active].id) } else { .None }
     if s.play.doc.is_some() && s.play.doc != shown {
         s.stop_playing()
@@ -430,6 +461,15 @@ pub fn App.find_doc(s: App, id: u64) -> Option<u64> {
 /// Drops tab `ix`, showing its neighbour, or the home page after the last one.
 pub fn App.drop_doc(mut s: App, ix: u64) {
     if ix >= s.docs.len() { return }
+    let id = s.docs[ix].id
+    for i in 0..s.docs.len() {
+        // The parts go first, each with its own tab.
+        if s.docs[i].part is .Some(p) && p.doc == id {
+            s.drop_doc(i)
+            let .Some(now) = s.find_doc(id) else { return }
+            return s.drop_doc(now)
+        }
+    }
     s.drop_pages(ix, 0)
     s.forget(ix)
     let _ = try s.docs.remove(ix)
@@ -463,6 +503,7 @@ priv fn App.open(mut s: App, path: str) {
 pub fn App.enabled(s: App, action: u16) -> bool {
     if action == studio.tables.NO_ACTION { return false }
     let a = studio.tables.ACTIONS[action.to_u64()].code
+    if s.active < s.docs.len() && s.docs[s.active].part.is_some() && !only_looks(a) { return false }
     match a {
         "file-save" | "file-save-as" | "file-save-a-copy" | "file-close" | "file-export" | "print" => s.docs.len() > 0
         "action://notation/undo" => s.active < s.docs.len() && s.docs[s.active].editor.can_undo()
@@ -539,12 +580,12 @@ pub fn App.act(mut s: App, action: u16) {
             s.close_doc(ix)
         }
         "file-save" => {
-            let ix = s.active
+            let ix = s.master_of(s.active)
             s.save_doc(ix)
         }
-        "file-export" => s.jobs.push(.AskExport { doc: s.docs[s.active].id })
+        "file-export" | "parts" => s.jobs.push(.FindParts { doc: s.docs[s.master_of(s.active)].id, exporting: code == "file-export" })
         "file-save-as" | "file-save-a-copy" => {
-            let ix = s.active
+            let ix = s.master_of(s.active)
             let path = s.docs[ix].path.clone()
             s.ask_save(ix, path, if code == "file-save-as" { .SaveAs } else { .Copy })
         }
@@ -643,7 +684,7 @@ priv fn App.change_strip(mut s: App, strip: u64, change: |mut Strip| -> ()) {
 pub fn App.on(mut s: App, move msg: Msg) {
     // Doing anything else ends typing.
     if msg is .Do { .. } | .Page { .. } | .Tab { .. } | .CloseTab { .. } | .Press { .. } | .Side { .. } | .Popup { .. } | .Palette { .. } | .DropCell { .. } { s.finish_typing(true) }
-    if s.writing.is_some() && !(msg is .Do { .. } | .HostWake | .Write { .. } | .Press { .. } | .PointTo { .. } | .Release { .. } | .Wheel { .. } | .Resized { .. } | .Playing | .Autosave | .MixerScroll { .. }) { s.finish_writing() }
+    if s.writing.is_some() && !(msg is .Do { .. } | .HostWake | .Write { .. } | .Press { .. } | .PointTo { .. } | .Release { .. } | .Wheel { .. } | .Resized { .. } | .Playing | .Autosave | .MixerScroll { .. } | .TabScroll { .. }) { s.finish_writing() }
     match move msg {
         .Do { action } => s.act(action)
         .HostWake => {}
@@ -670,13 +711,13 @@ pub fn App.on(mut s: App, move msg: Msg) {
         .PartOpen { part } => if s.active < s.docs.len() {
             toggle_member(mut s.docs[s.active].open_parts, part)
         }
-        .PartShow { part } => if s.active < s.docs.len() && part < s.docs[s.active].editor.s().parts.len() {
+        .PartShow { part } => if s.active < s.docs.len() && s.is_editable() && part < s.docs[s.active].editor.s().parts.len() {
             let now = s.docs[s.active].editor.s().parts[part].show
             s.docs[s.active].editor.doc.scores[0].parts[part].show = !now
             s.docs[s.active].pages.stale = true
             s.docs[s.active].touched = true
         }
-        .StaffShow { staff } => if s.active < s.docs.len() && staff < s.docs[s.active].editor.s().staves.len() {
+        .StaffShow { staff } => if s.active < s.docs.len() && s.is_editable() && staff < s.docs[s.active].editor.s().staves.len() {
             let now = s.docs[s.active].editor.s().staves[staff].visible
             s.docs[s.active].editor.doc.scores[0].staves[staff].visible = !now
             s.docs[s.active].pages.stale = true
@@ -687,6 +728,7 @@ pub fn App.on(mut s: App, move msg: Msg) {
         .Popup { key } => s.popup = if s.popup == key { "" } else { key }
         .Wizard { msg } => s.wizard_on(move msg)
         .Export { msg } => s.on_export(move msg)
+        .Parts { msg } => s.on_parts(move msg)
         .Prefs { msg } => s.on_prefs(move msg)
         .Property { msg } => if s.active < s.docs.len() { s.on_property(move msg) }
         .Write { msg } => s.on_write(move msg)
@@ -697,6 +739,7 @@ pub fn App.on(mut s: App, move msg: Msg) {
         .Fader { strip, to } => s.change_strip(strip) { mut t => t.volume = std.num.clamp(to, MIN_DB, MAX_DB) }
         .Balance { strip, to } => s.change_strip(strip) { mut t => t.balance = std.num.clamp(to.round(), -100.0, 100.0) }
         .MixerScroll { by } => s.scroll_mixer(by)
+        .TabScroll { by } => s.tabs_x = std.num.clamp(s.tabs_x + by / TAB_W, 0.0, s.last_first_tab().to_f32())
         .Mute { strip } => s.change_strip(strip) { mut t => t.mute = !t.mute }
         .Solo { strip } => s.change_strip(strip) { mut t => t.solo = !t.solo }
     }
