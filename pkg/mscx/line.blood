@@ -58,7 +58,9 @@ priv fn line_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId,
 priv fn finish_line(mut s: ms_score.Score, id: ms_score.ItemId) {
     if s.kind(id) is .Pedal { finish_pedal(mut s, id) }
     // Hooks of lines below the staff used to point up for negative heights.
-    if s.version < 460 && !s.is_above(id) {
+    // Read410 converts hairpin placement to direction, but that direction
+    // only takes effect in layout, after resetHookHeightSign.
+    if s.version < 460 && (if s.kind(id) == .Hairpin { s.style.int(.HairpinPlacement) == ms_score.PlacementV.Below.to_int() } else { !s.is_above(id) }) {
         for pid in [ms_score.Pid.BeginHookHeight, .EndHookHeight] {
             if s.is_set(id, pid) || s.style_of(id, pid).is_none() { s.set(id, pid, .Sp(-s.get_real(id, pid))) }
         }
@@ -171,10 +173,26 @@ priv fn line_segments(s: ms_score.Score, line: ms_score.ItemId) -> u64 {
     n
 }
 
+// TextLine's constructor initializes the arrows and label positions for
+// both kinds of line. Only staff lines style them; system lines must write
+// the initial values even when untouched. Use the base (not score) style.
+priv fn system_line_initial(pid: ms_score.Pid) -> ms_score.PropVal {
+    if !(pid is .BeginTextPosition | .ContinueTextPosition | .EndTextPosition
+        | .BeginLineArrowHeight | .BeginLineArrowWidth | .BeginFilledArrowHeight | .BeginFilledArrowWidth
+        | .EndLineArrowHeight | .EndLineArrowWidth | .EndFilledArrowHeight | .EndFilledArrowWidth) { return .None }
+    let i: u64 = 0
+    while ms_score.ElementStyle.TextLine.property_at(i) is .Some(prop) {
+        if prop.pid == pid { return prop.sid.default() }
+        i += 1
+    }
+    .None
+}
+
 /// Writes the settings of a line, and its parts that were moved.
 priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     let kind = s.kind(id)
     let own = !kind.is_line()
+    let system_line = kind == .Textline && s.is_system_object(id)
     if own { write_line_segments(mut w, s, id, true) }
     // TWrite emits the concrete line's styled placement before TextLineBase
     // and SLine. Trill and Ottava do not write their styled offset.
@@ -192,9 +210,9 @@ priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
             if s.get_bool(id, .Diagonal) { w.int("diagonal", 1) }
             continue
         }
-        if !s.is_set(id, pid) || own && pid is .TiePlacement | .PartialSpannerDirection { continue }
-        let value = s.get(id, pid)
-        if value == s.default(id, pid) { continue }
+        if own && pid is .TiePlacement | .PartialSpannerDirection { continue }
+        let value = if s.is_set(id, pid) { s.get(id, pid) } else if system_line { system_line_initial(pid) } else { continue }
+        if value == .None || value == s.default(id, pid) { continue }
         match value {
             .Int(n) => if line_enum(pid.ty(), n) is .Some(name) { w.tag(pid.name(), name) } else { w.number(pid.name(), n) },
             _ => write_value(mut w, pid.name(), pid.ty(), value),
@@ -202,7 +220,36 @@ priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
     }
     if s.is_set(id, .SlurStyleType) && !(s.get(id, .SlurStyleType) == s.default(id, .SlurStyleType)) { w.number("lineType", s.get_int(id, .SlurStyleType)) }
     if kind is .GuitarBend | .GuitarBendHold { w.number("anchor", ms_score.SpannerAnchor.Note.to_int()) }
-    if !own && modified_line(s, id) { write_line_segments(mut w, s, id, false) }
+    if kind == .Textline && !s.is_visible(id) && line_segments(s, id) == 0 {
+        write_hidden_line(mut w, s, id)
+    } else if !own && modified_line(s, id) { write_line_segments(mut w, s, id, false) }
+}
+
+// Layout creates a segment per system even when none was stored. Hidden
+// segments count as user-modified. Allocate their EIDs in output order,
+// without attaching transient layout objects to the editable score.
+priv fn write_hidden_line(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    let span = s.spanner(id)
+    let count: u64 = 1
+    for m in w.save.plan.system_starts.items_view() {
+        let tick = s.measure(m).tick
+        if tick > span.tick && tick < span.tick2() { count += 1 }
+    }
+    let offset = s.get_point(id, .Offset)
+    for i in 0..count {
+        let ty: ms_score.SpannerSegmentType = if count == 1 { .Single } else if i == 0 { .Begin } else if i + 1 == count { .End } else { .Middle }
+        start_line_segment(mut w, ty.to_int(), offset, ms_geom.Point {})
+        let _ = w.eid(ms_score.NO_EID)
+        w.int("visible", 0)
+        w.end()
+    }
+}
+
+priv fn start_line_segment(mut w: Writer, subtype: i32, offset: ms_geom.Point, off2: ms_geom.Point) {
+    w.start("Segment")
+    w.number("subtype", subtype)
+    write_value(mut w, "offset", .Point, .Point(offset))
+    write_value(mut w, "off2", .Point, .Point(off2))
 }
 
 priv fn modified_bend_text(s: ms_score.Score, seg: ms_score.ItemId) -> ms_score.ItemId {
@@ -271,10 +318,7 @@ priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
                 w.end()
             }
         } else {
-            w.start("Segment")
-            w.number("subtype", s.item(c).sub.to_i32())
-            write_value(mut w, "offset", .Point, .Point(s.get_point(c, .Offset)))
-            write_value(mut w, "off2", .Point, .Point(s.get_point(c, .Offset2)))
+            start_line_segment(mut w, s.item(c).sub.to_i32(), s.get_point(c, .Offset), s.get_point(c, .Offset2))
             if s.is_set(c, .MinDistance) { w.real("minDistance", s.get_real(c, .MinDistance)) }
             if s.kind(c) == .GuitarBendSegment {
                 write_override(mut w, s, c, .BendVertexOff)
@@ -286,6 +330,29 @@ priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
         }
         no += 1
         c = s.next(c)
+    }
+}
+
+test "TWrite mmrest-invisible-elements: system line defaults and hidden segments follow system breaks" {
+    let s = read_mscx(b"<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Spanner type='TextLine'><TextLine system='1'><visible>0</visible></TextLine><next><location><measures>1</measures><fractions>1/2</fractions></location></next></Spanner><Rest><durationType>whole</durationType></Rest></voice></Measure><Measure><voice><Rest><durationType>half</durationType></Rest><Spanner type='TextLine'><prev><location><measures>-1</measures><fractions>-1/2</fractions></location></prev></Spanner><Rest><durationType>half</durationType></Rest></voice></Measure></Staff></Score></museScore>")?
+    assert needs_system_starts(s)
+    let plan = EngravingPlan {}
+    for m in s.measures { plan.system_starts.insert(m) }
+    let bytes = write_mscx(s, SaveMode {}, true, move plan)
+    let xml = std.text.from_utf8(bytes)?
+    assert xml.contains("<beginTextPosition>left</beginTextPosition>") && xml.contains("<endFilledArrowWidth>0.85</endFilledArrowWidth>")
+    assert xml.split("<Segment>").len() == 3 && xml.split("<visible>0</visible>").len() == 4
+    assert xml.contains("<subtype>1</subtype>") && xml.contains("<subtype>3</subtype>")
+    assert xml.split("<offset x=\"0\" y=\"-1\"/>").len() == 3
+    let copy = read_mscx(bytes)?
+    assert write_mscx(copy) == bytes
+}
+
+test "Read410 layout-sequence-3: direction changes after hook height conversion" {
+    for version in ["4.10", "4.60"] {
+        let s = read_mscx(std.bytes.of_str("<museScore version='$version'><Score><Part><Staff/></Part><Staff><Measure><voice><Spanner type='HairPin'><HairPin><direction>up</direction></HairPin><next><location><fractions>1/2</fractions></location></next></Spanner><Rest><durationType>half</durationType></Rest><Spanner type='HairPin'><prev><location><fractions>-1/2</fractions></location></prev></Spanner><Rest><durationType>half</durationType></Rest></voice></Measure></Staff></Score></museScore>"))?
+        let line = s.spanners[0]
+        assert s.is_above(line) && s.get_real(line, .BeginHookHeight) == (if version == "4.10" { -1.9 } else { 1.9 })
     }
 }
 
