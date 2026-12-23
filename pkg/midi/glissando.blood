@@ -1,0 +1,103 @@
+namespace ms_midi
+
+// Glissando::pitchSteps includes the start but not the destination. In
+// keyboard modes the first sounding key need not be the written pitch.
+priv fn gliss_pitches(s: ms_score.Score, start: ms_score.ItemId, end: ms_score.ItemId, style: ms_score.GlissandoStyle, mut pitches: [u8]) -> u64 {
+    let from = s.playing_pitch(start)
+    let to = s.playing_pitch(end)
+    if from == to || style is .Portamento { return 0 }
+    let direction: i32 = if to > from { 1 } else { -1 }
+    let count: u64 = 0
+    if style is .Diatonic {
+        // chromaticPitchSteps uses the initial line and the accidental
+        // history on the destination staff, up to its final segment.
+        let pos = display_step(s, start)
+        let state = ornament_state(s, s.parent(end))
+        let step = pos.0
+        for _ in 0..pitches.len() {
+            let pitch = if step == pos.0 { from } else { from + ms_score.step_pitch(step, 0) + state.at(step) - pos.1 }
+            if (pitch - to) * direction >= 0 { break }
+            pitches[count] = std.num.clamp(pitch, 0, 127).to_u8()
+            count += 1
+            step += direction
+        }
+    } else {
+        let p = from
+        while p != to && count < pitches.len() {
+            let black = ((p % 12 + 12) % 12) is 1 | 3 | 6 | 8 | 10
+            if style is .Chromatic || black == (style is .BlackKeys) {
+                pitches[count] = std.num.clamp(p, 0, 127).to_u8()
+                count += 1
+            }
+            p += direction
+        }
+    }
+    count
+}
+
+// EaseInOut::timeList inverts y(t) = 3t² - 2t³, then evaluates x(t).
+priv fn gliss_time(i: u64, last: u64, length: i64, ease_in: f64, ease_out: f64) -> i64 {
+    let y = i.to_f64() / last.to_f64()
+    let x = y
+    if ease_in != 0.0 || ease_out != 0.0 {
+        let t = 0.5 + std.f64.cos((4.0 * std.f64.PI + std.f64.acos(1.0 - 2.0 * y)) / 3.0)
+        let c = 1.0 - t
+        x = (3.0 * ease_in * c * c + (3.0 - 3.0 * ease_out * c - 2.0 * t) * t) * t
+    }
+    (x * length.to_f64()).round().to_i64()
+}
+
+// CompatMidiRender::renderNoteArticulation works in thousandths of a
+// tick before converting the start and length to thousandths of a chord.
+priv fn play_glissando(s: ms_score.Score, note: ms_score.ItemId, line: ms_score.ItemId, g: Gesture, map: VelocityMap, mut lane: Lane, stroke: Stroke, tied: TieTime) -> bool {
+    let end = s.spanner(line).end
+    if !end.ok() || !(s.kind(end) is .Note) || s.note(end).string != s.note(note).string || !enabled(s, line) { return false }
+    let style = ms_score.GlissandoStyle.from_int(s.get_int(line, .GlissStyle)) ?? .Chromatic
+    let pitches: [u8; 128] = [0; 128]
+    let count = gliss_pitches(s, note, end, style, mut pitches)
+    if count < 2 { return false }
+    let available = g.ticks + tied.full
+    let rate = s.tempo.tempo(g.tick.to_i32()) * s.tempo.speed * ms_score.DIVISION.to_f64()
+    let minimum = rate.to_i64() / 16
+    let unit = std.num.max(ms_score.DIVISION.to_i64(), minimum)
+    if unit * count.to_i64() > available {
+        if unit == minimum { return false }
+        unit = available / count.to_i64()
+    }
+    if unit == 0 { return false }
+    let total = 1000 * unit * count.to_i64()
+    let grace = stroke.start.to_f64() / 1000.0
+    let slide = (total.to_f64() * (1.0 - grace) * 0.33).to_i64()
+    let ease_in = s.get_int(line, .GlissEasein).to_f64() / 100.0
+    let ease_out = s.get_int(line, .GlissEaseout).to_f64() / 100.0
+    let offset = total - slide - gliss_time(1, count - 1, slide, ease_in, ease_out)
+    let start = (grace * total.to_f64()).to_i64()
+    for i in 0..count {
+        let last = i + 1 == count
+        let stop = if last { available * 1000 } else { offset + gliss_time(i + 1, count - 1, slide, ease_in, ease_out) }
+        if i > 0 || !s.note(note).tie_back.ok() {
+            let part = Stroke { start: start / g.ticks, length: (stop - start) / g.ticks }
+            g.play(mut lane, map, pitches[i], part, if last { tied.played } else { 0 })
+        }
+        start = stop
+    }
+    true
+}
+
+test "MidiExportEventsTests testGlissando: pitch selection and the short final third" {
+    let xml = "<museScore version='3.01'><Score><Part><Staff/><Instrument id='piano'><Articulation><gateTime>95</gateTime></Articulation><Channel><program value='0'/></Channel></Instrument></Part><Staff><Measure><voice><Chord><durationType>half</durationType><Note><pitch>60</pitch><tpc>14</tpc><Spanner type='Glissando'><Glissando><glissandoStyle>chromatic</glissandoStyle></Glissando><next><location><fractions>1/2</fractions></location></next></Spanner></Note></Chord><Chord><durationType>half</durationType><Note><pitch>79</pitch><tpc>15</tpc><Spanner type='Glissando'><prev><location><fractions>-1/2</fractions></location></prev></Spanner></Note></Chord></voice></Measure></Staff></Score></museScore>"
+    let s = ms_mscx.read_mscx(xml)?
+    let played = performances(render(s, Options {})?, 480)?
+    let notes = played[0].notes
+    assert notes.len() == 20 && notes[0].off == 602 && notes[1].on == 636 && notes[19].on == 960
+    for i in 0..20 { assert notes[i].pitch == 60 + i.to_u8() }
+    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+    let n = s.first_child(s.el(seg, 0))
+    let gl = s.child(n, .Glissando)
+    s.put(gl, .GlissStyle, .Int(ms_score.GlissandoStyle.BlackKeys.to_int()))
+    let keys = performances(render(ms_mscx.read_mscx(ms_mscx.write_mscx(s))?, Options {})?, 480)?
+    assert keys[0].notes.len() == 9 && keys[0].notes[0].pitch == 61 && keys[0].notes[7].pitch == 78
+    s.put(gl, .Play, .Bool(false))
+    assert performances(render(s, Options {})?, 480)?[0].notes.len() == 2
+    assert gliss_time(1, 2, 1000, 0.8, 0.2) == 725
+}
