@@ -57,7 +57,42 @@ pub struct System {
     pub distance: f64 = 0.0
     /// A spacer fixes the distance.
     pub fixed_down: bool = false
+    /// The segments of its first bar as the system before left them, and the bar after the last one it looked at.
+    /// (`relayout` starts from these.)
+    opening: Vec<Kept> = []
+    tried: u64 = 0
+    /// Its staves before they were spread over the page.
+    packed: Vec<Place> = []
+    packed_height: f64 = 0.0
+    /// Where its staves were when what stands between them was laid out, once it was.
+    settled: Option<Vec<f64>> = .None
 }
+
+@derive(Copy)
+priv struct Place {
+    y: f64
+    top: f64
+}
+
+/// Notes how the system is before pages are filled.
+fn System.pack(mut sys: System) {
+    sys.packed = [Place { y: v.y, top: v.top } for v in sys.staves]
+    sys.packed_height = sys.height
+}
+
+/// Takes back what filling a page did.
+fn System.unspread(mut sys: System, s: ms_score.Score) {
+    if sys.height == sys.packed_height { return }
+    for i in 0..sys.staves.len() {
+        sys.staves[i].y = sys.packed[i].y
+        sys.staves[i].top = sys.packed[i].top
+    }
+    sys.height = sys.packed_height
+    sys.place_brackets()
+    sys.place_names(s)
+}
+
+fn System.tops(sys: System) -> Vec<f64> { [v.y for v in sys.staves] }
 
 /// The laid out score. Flat arrays refer to each other by index.
 pub struct Layout {
@@ -80,6 +115,8 @@ pub struct Layout {
     pub line_reach: ms_score.Fraction = ms_score.FRACTION_ZERO
     pub systems: Vec<System> = []
     pub pages: Vec<Page> = []
+    /// How many of the bars are there to fill systems with (`relayout` makes only those it needs).
+    ready: u64 = 0
 }
 
 /// Lays out the whole score.
@@ -88,9 +125,19 @@ pub fn lay_out(s: ms_score.Score) -> Layout { lay_out_padded(s, s.style) }
 fn lay_out_padded(s: ms_score.Score, padding: ms_score.Style) -> Layout {
     let co = Composer.new(s, padding)
     let flow = flow_of(s)
+    let n = flow.len()
+    let out = co.prepare(s, move flow, 0, n)
+    let at: u64 = 0
+    while at < n { at = co.next_system(s, mut out, at) }
+    let _ = co.finish(s, mut out)
+    out
+}
+
+/// A layout without systems yet, with only bars `from..to` composed.
+fn Composer.prepare(co: Composer, s: ms_score.Score, move flow: Vec<Flow>, from: u64, to: u64) -> Layout {
     let bars: Vec<Bar> = Vec.with_capacity(flow.len())
     for i in 0..flow.len() {
-        if flow[i].frame {
+        if flow[i].frame || i < from || i >= to {
             bars.push(frame_bar(s, flow[i]))
             continue
         }
@@ -100,28 +147,63 @@ fn lay_out_padded(s: ms_score.Score, padding: ms_score.Style) -> Layout {
     }
     let lyrics = lyrics_spans(s, mut bars)
     let ties = co.en.tie_spans(s, mut bars)
-    let tie_reach: u64 = 0
-    for t in ties { tie_reach = std.num.max(tie_reach, (t.end_bar - t.bar).to_u64()) }
     let note_lines = note_spans(s, mut bars)
     let slurs = slur_spans(s, mut bars)
-    let slur_reach: u64 = 0
-    for t in slurs { slur_reach = std.num.max(slur_reach, (t.end_bar - t.bar).to_u64()) }
     let (lines, line_reach) = collect_lines(s)
     let line_ticks = [s.spanner(id).tick for id in lines]
-    let out = Layout { flow, bars, lyrics, ties, tie_reach, note_lines, slurs, slur_reach, lines, line_ticks, line_reach }
-    let at: u64 = 0
-    while at < out.flow.len() { at = co.collect_system(s, mut out, at) }
-    collect_pages(s, mut out)
-    center_big_times(s, mut out)
-    co.lay_cross_beams(s, mut out)
-    co.en.lay_note_lines(s, mut out)
+    let out = Layout { flow, bars, lyrics, ties, note_lines, slurs, lines, line_ticks, line_reach, ready: to }
+    out.measure_reach()
     out
 }
 
+fn Layout.measure_reach(mut l: Layout) {
+    l.tie_reach = 0
+    for t in l.ties { l.tie_reach = std.num.max(l.tie_reach, (t.end_bar - t.bar).to_u64()) }
+    l.slur_reach = 0
+    for t in l.slurs { l.slur_reach = std.num.max(l.slur_reach, (t.end_bar - t.bar).to_u64()) }
+}
+
+/// Adds the system that starts at `first`; returns where the next one does.
+fn Composer.next_system(co: Composer, s: ms_score.Score, mut l: Layout, first: u64) -> u64 {
+    let opening = l.bars[first].places()
+    let n = co.collect_system(s, mut l, first)
+    let k = l.systems.len() - 1
+    l.systems[k].opening = opening
+    l.systems[k].pack()
+    n
+}
+
+/// Puts the systems on pages, then lays out what depends on where their staves are. Returns which systems were
+/// ready already.
+fn Composer.finish(co: Composer, s: ms_score.Score, mut l: Layout) -> Vec<bool> {
+    loop {
+        for v in mut l.systems { v.unspread(s) }
+        collect_pages(s, mut l)
+        // Systems whose staves have moved since need all of their layout.
+        let from: u64 = 0
+        while from < l.systems.len() && !l.systems[from].is_stale() { from += 1 }
+        if from == l.systems.len() { break }
+        let to = from
+        while to + 1 < l.systems.len() && l.systems[to + 1].is_stale() { to += 1 }
+        let (a, b) = (l.systems[from].first, l.systems[to].last - 1)
+        let flow = l.flow.clone()
+        co.redo(s, mut l, move flow, a, b)
+    }
+    let ready = [v.settled.is_some() for v in l.systems]
+    for i in 0..l.systems.len() { if !ready[i] { l.systems[i].center_marks(s) } }
+    center_big_times(s, mut l, ready)
+    co.lay_cross_beams(s, mut l, ready)
+    co.en.lay_note_lines(s, mut l, ready)
+    for i in 0..l.systems.len() { if !ready[i] { l.systems[i].settled = .Some(l.systems[i].tops()) } }
+    ready
+}
+
+fn System.is_stale(sys: System) -> bool { if sys.settled is .Some(y) { y != sys.tops() } else { false } }
+
 /// Runs the beams between staves now that these are in place.
-fn Composer.lay_cross_beams(co: Composer, s: ms_score.Score, mut l: Layout) {
+fn Composer.lay_cross_beams(co: Composer, s: ms_score.Score, mut l: Layout, ready: [bool]) {
     for n in 0..l.systems.len() {
-        if l.systems[n].frame { continue }
+        if l.systems[n].frame || ready[n] { continue }
         let tops = [v.y for v in l.systems[n].staves]
         let open = false
         for i in l.systems[n].first..l.systems[n].last {
@@ -151,7 +233,6 @@ fn frame_bar(s: ms_score.Score, f: Flow) -> Bar {
 
 fn Composer.page_width(co: Composer, s: ms_score.Score) -> f64 { s.style.real(.PagePrintableWidth) * ms_score.DPI }
 
-/// Adds the system that starts at `first`; returns where the next one does.
 fn Composer.collect_system(co: Composer, s: ms_score.Score, mut l: Layout, first: u64) -> u64 {
     let target = co.page_width(s)
     let start = first
@@ -165,7 +246,7 @@ fn Composer.collect_system(co: Composer, s: ms_score.Score, mut l: Layout, first
     }
     if l.flow[first].vertical {
         let texts = BoxTexts.lay_out(s, l.flow[first].item, target, 0.0)
-        l.systems.push(System { first, last: first + 1, frame: true, section, width: target, height: texts.height, marks: Marks.from_frame(s, first, texts) })
+        l.systems.push(System { first, last: first + 1, frame: true, section, width: target, height: texts.height, marks: Marks.from_frame(s, first, texts), tried: first + 1 })
         return first + 1
     }
     let st = co.en.space
@@ -179,7 +260,9 @@ fn Composer.collect_system(co: Composer, s: ms_score.Score, mut l: Layout, first
     let sp = Spacing { left_margin: sys.left_margin, first, last: first, system_width: target, staff_shown: shown.clone() }
     let width: f64 = 0.0
     let n = first
-    while n < l.flow.len() && !l.flow[n].vertical {
+    let tried = first
+    while n < l.ready && !l.flow[n].vertical {
+        tried = std.num.max(tried, n + 1)
         if !l.flow[n].frame { co.dress(s, mut l.bars[n], co.dress_for(s, l, sys, n, first, true, opening, l.flow[n].no_break || locked), l.flow, n, shown) }
         sp.last = n + 1
         if !locked {
@@ -197,7 +280,13 @@ fn Composer.collect_system(co: Composer, s: ms_score.Score, mut l: Layout, first
         n += 1
         if f.line || f.page || f.section.ok() || f.lock_end || n < l.flow.len() && l.flow[n].lock_start { break }
     }
+    if n == l.ready && n < l.flow.len() {
+        // There may be room for more.
+        l.systems.push(sys)
+        return n
+    }
     sys.last = n
+    sys.tried = tried
 
     // The system is complete.
     hide_empty_staves(s, mut sys, l, opening)

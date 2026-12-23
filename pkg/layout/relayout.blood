@@ -1,0 +1,176 @@
+namespace ms_layout
+
+// Laying a score out again after an edit. Systems the edit doesn't reach are kept: the work starts at the system with
+// the first bar that changed and goes on until systems break where they did before.
+
+/// Lays `s` out again after changes that reach as far as `r` tells. Returns for each page whether it still looks the
+/// same.
+pub fn relayout(s: ms_score.Score, mut l: Layout, r: ms_score.Reach) -> Vec<bool> {
+    if !r.any { return [true for _ in l.pages] }
+    let flow = flow_of(s)
+    let n = flow.len()
+    if r.all || n == 0 || l.systems.is_empty() {
+        l = lay_out(s)
+        return [false for _ in l.pages]
+    }
+    let same: u64 = 0
+    while same < std.num.min(n, l.flow.len()) && flow[same] == l.flow[same] { same += 1 }
+    let first = std.num.min(flow_at(l.flow, r.from), same)
+    let last = if same == n && n == l.flow.len() { flow_at(l.flow, r.to) } else { n - 1 }
+
+    let old = [l.page_marks(i) for i in 0..l.pages.len()]
+    let co = Composer.new(s, s.style)
+    co.redo(s, mut l, move flow, std.num.min(first, n - 1), std.num.max(first, last))
+    let ready = co.finish(s, mut l)
+    let out: Vec<bool> = []
+    for i in 0..l.pages.len() {
+        let kept = l.pages.len() == old.len() && l.page_marks(i) == old[i]
+        for k in l.pages[i].first..l.pages[i].last { kept = kept && ready[k] }
+        out.push(kept)
+    }
+    out
+}
+
+/// Where the systems of a page are: the first bar of each, and its corner.
+priv fn Layout.page_marks(l: Layout, page: u64) -> Vec<(u64, u64, f64, f64)> {
+    [(i, l.systems[i].first, l.systems[i].x, l.systems[i].y) for i in l.pages[page].first..l.pages[page].last]
+}
+
+/// The last measure that starts at `tick` or before.
+priv fn flow_at(flow: [Flow], tick: ms_score.Fraction) -> u64 {
+    let n = std.slice.partition_point(flow) { f => f.tick <= tick }
+    if n == 0 { 0 } else { n - 1 }
+}
+
+/// The first and last bars of everything that goes from note to note or syllable to syllable.
+priv fn Layout.extents(l: Layout) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity(l.ties.len() + l.slurs.len() + l.note_lines.len() + l.lyrics.len())
+    for t in l.ties {
+        let from = if t.from_bar == NONE { t.bar } else { std.num.min(t.bar, t.from_bar) }
+        out.push((from.to_u64(), std.num.max(t.end_bar, if t.from_bar == NONE { 0 } else { t.from_bar }).to_u64()))
+    }
+    for t in l.slurs { out.push((t.bar.to_u64(), t.end_bar.to_u64())) }
+    for t in l.note_lines { out.push((t.bar.to_u64(), t.end_bar.to_u64())) }
+    for t in l.lyrics { out.push((t.bar.to_u64(), std.num.max(flow_at(l.flow, t.to), t.bar.to_u64()))) }
+    out
+}
+
+/// Makes the systems with bars `from..=to` anew, and those around them that this changes. `flow` is the score's now.
+fn Composer.redo(co: Composer, s: ms_score.Score, mut l: Layout, move flow: Vec<Flow>, from: u64, to: u64) {
+    let n = flow.len()
+    let whole = n == l.flow.len()
+    let first = from
+    let last = to
+    for (a, b) in l.extents() {
+        if a > to || b < from { continue }
+        first = std.num.min(first, a)
+        last = std.num.max(last, b)
+    }
+    // A repeat announces what is in effect where it goes on.
+    for j in co.jumps {
+        let target = s.measure(j.to).tick
+        if target < flow[from].tick || target > flow[to].tick { continue }
+        let at = flow_at(flow, s.measure(j.from).tick)
+        first = std.num.min(first, at)
+        last = std.num.max(last, at)
+    }
+    // Bars look at those beside them, over frames.
+    while first > 0 {
+        first -= 1
+        if !l.flow[first].frame { break }
+    }
+    while last + 1 < n {
+        last += 1
+        if !flow[last].frame { break }
+    }
+    // Systems past the last change that may be needed.
+    let ahead: u64 = 2
+    loop {
+        // Go back to a system that found nothing but its first bar tried before, and not one that has changed.
+        let k = l.system_of(first.to_u32())
+        while k > 0 && (l.systems[k - 1].tried > first || l.systems[k - 1].tried > l.systems[k].first + 1) { k -= 1 }
+        let start = l.systems[k].first
+        let end = if whole && last + 1 < n { l.systems[std.num.min(l.system_of(last.to_u32()) + ahead, l.systems.len() - 1)].last } else { n }
+        let (lo, hi) = (start, end)
+        for (a, b) in l.extents() {
+            if a >= end || b < start { continue }
+            lo = std.num.min(lo, a)
+            hi = std.num.max(hi, std.num.min(b + 1, n))
+        }
+        let new = co.prepare(s, flow.clone(), lo, hi)
+        new.ready = end
+        let early = first
+        for (a, b) in new.extents() {
+            if a > to || b < from { continue }
+            early = std.num.min(early, a)
+            last = std.num.max(last, b)
+        }
+        if early < start {
+            first = early
+            continue
+        }
+
+        // What was before stays.
+        let rest: Vec<System> = []
+        while l.systems.len() > k { rest.push(l.systems.pop() ?? System { first: 0, last: 0 }) }
+        rest.reverse()
+        new.systems = std.mem.take(mut l.systems)
+        for i in 0..start { std.mem.swap(mut new.bars[i], mut l.bars[i]) }
+        // The system before tried its first bar.
+        if k > 0 && new.systems[k - 1].tried > start { new.bars[start].put_back(rest[0].opening) }
+        let at = start
+        let next: u64 = 0
+        let joined = false
+        while at < n && !joined {
+            at = co.next_system(s, mut new, at)
+            if at == end && end < n { break }
+            if !whole || at <= last || at == n { continue }
+            while next < rest.len() && rest[next].first < at { next += 1 }
+            joined = next < rest.len() && next > 0 && rest[next].first == at && goes_on(new, l, rest[next - 1], rest[next])
+        }
+        if at == end && end < n && !joined {
+            // Not enough: put everything back and look further.
+            new.systems.truncate(k)
+            l.systems = std.mem.take(mut new.systems)
+            l.systems.append_move(std.mem.take(mut rest))
+            for i in 0..start { std.mem.swap(mut new.bars[i], mut l.bars[i]) }
+            ahead *= 2
+            continue
+        }
+
+        // So does what comes after.
+        if joined {
+            for i in at..n { std.mem.swap(mut new.bars[i], mut l.bars[i]) }
+            let tail: Vec<System> = []
+            while rest.len() > next { tail.push(rest.pop() ?? System { first: 0, last: 0 }) }
+            tail.reverse()
+            new.systems.append_move(move tail)
+        }
+        let (a, b) = (start.to_u32(), if joined { at.to_u32() } else { std.u32.MAX })
+        new.ties = spliced(l.ties, new.ties, a, b) { t => t.bar }
+        new.slurs = spliced(l.slurs, new.slurs, a, b) { t => t.bar }
+        new.note_lines = spliced(l.note_lines, new.note_lines, a, b) { t => t.bar }
+        new.lyrics = spliced(l.lyrics, new.lyrics, a, b) { t => t.bar }
+        new.measure_reach()
+        new.ready = n
+        l = move new
+        return
+    }
+}
+
+/// Whether the old systems from `next` on follow the last new one as they followed `prev`.
+priv fn goes_on(new: Layout, old: Layout, prev: System, next: System) -> bool {
+    let sys = new.systems[new.systems.len() - 1]
+    let at = next.first
+    sys.section == prev.section && sys.tried <= at + 1 && prev.tried <= at + 1 && new.bars[at].places() == next.opening
+        && new.bars[at - 1].key_announced == old.bars[at - 1].key_announced
+}
+
+/// `old` with what starts in bars `a..b` as in `new`.
+priv fn spliced<T: std.Clone>(old: [T], new: [T], a: u32, b: u32, bar: (T) -> u32) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(old.len())
+    for x in old { if bar(x) < a { out.push(x.clone()) } }
+    for x in new { if bar(x) >= a && bar(x) < b { out.push(x.clone()) } }
+    for x in old { if bar(x) >= b { out.push(x.clone()) } }
+    out
+}
