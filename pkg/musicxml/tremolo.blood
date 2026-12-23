@@ -1,0 +1,158 @@
+namespace ms_musicxml
+
+// The index is the MusicXML stroke count, shared by addTremolo and
+// tremoloSingleStartStop. Only single-chord tremolos support buzz rolls.
+priv const SINGLE_STROKES: [ms_score.TremoloType; 5] = [.BuzzRoll, .R8, .R16, .R32, .R64]
+priv const DOUBLE_STROKES: [ms_score.TremoloType; 5] = [.InvalidTremolo, .C8, .C16, .C32, .C64]
+
+priv fn tremolo_mark(d: Document, node: u64) -> u64 {
+    let children = d.children(node)
+    while children.next(d) is .Some(i) {
+        if !d.named(i, "notations") { continue }
+        let groups = d.children(i)
+        while groups.next(d) is .Some(j) {
+            if !d.named(j, "ornaments") { continue }
+            let mark = d.child(j, "tremolo")
+            if mark != 0 { return mark }
+        }
+    }
+    0
+}
+
+priv fn strokes(d: Document, node: u64) -> i64 { std.num.parse_i64(d.text(node)) ?? -1 }
+
+// Look ahead to the next chord of this voice, not just the next note.
+// Pair before planning the tuplet clock so both passes see the same
+// ratio. The sounding length already includes the factor of two.
+priv fn tremolo_stop(d: Document, remaining: Children, voice: i64) -> Option<u64> {
+    let it = remaining
+    while it.next(d) is .Some(i) {
+        if !d.named(i, "note") || d.child(i, "chord") != 0 || d.child(i, "grace") != 0 { continue }
+        if voice_id(d.value(i, "voice")) != voice { continue }
+        let mark = tremolo_mark(d, i)
+        if mark == 0 || d.attr(mark, "type") != "stop" || d.child(i, "rest") != 0 || d.attr(i, "print-spacing") == "no" { break }
+        let n = strokes(d, mark)
+        if n > 0 && n <= 4 { return .Some(i) }
+        break
+    }
+    .None
+}
+
+priv fn plan_tremolo(mut tag: TimedTag, d: Document, remaining: Children, mut stops: Vec<u64>) {
+    let mark = tremolo_mark(d, tag.node)
+    if mark == 0 || d.child(tag.node, "rest") != 0 { return }
+    let n = strokes(d, mark)
+    let kind = d.attr(mark, "type")
+    if n < 0 || n > 4 { return }
+    if n == 0 {
+        if !(kind is "unmeasured" | "") && d.attr(mark, "smufl") != "buzzRoll" { return }
+    } else if kind is "start" | "stop" {
+        if tag.grace { return }
+        if kind == "start" {
+            let .Some(stop) = tremolo_stop(d, remaining, tag.voice) else { return }
+            stops.push(stop)
+        } else {
+            let index: u64 = 0
+            while index < stops.len() && stops[index] != tag.node { index += 1 }
+            if index == stops.len() { return }
+            let _ = stops.remove(index) ?? return
+        }
+        tag.paired = true
+        if tag.rhythm.ratio.den % 2 == 0 { tag.rhythm.ratio.den /= 2 }
+    } else if !(kind is "single" | "") { return }
+    tag.tremolo = true
+}
+
+priv fn import_tremolo(mut s: ms_score.Score, d: Document, tag: TimedTag, chord: ms_score.ItemId, mut first: ms_score.ItemId) {
+    let mark = tremolo_mark(d, tag.node)
+    let count = strokes(d, mark).to_u64()
+    let track = s.track(chord)
+    let owner = chord
+    if tag.paired {
+        // As in MSCX, retain the displayed type on each chord. ticks is
+        // the length before tuplet scaling, not the written duration.
+        let row = s.at(chord)
+        if tag.rhythm.written.is_valid() { s.chord_rests[row].ticks = s.chord_rests[row].ticks.div_int(2) }
+        if d.attr(mark, "type") == "start" { first = chord; return }
+        if !first.ok() || s.measure_of(first) != s.measure_of(chord) { return }
+        owner = first
+        first = ms_score.NO_ITEM
+    }
+    let id = s.create(if tag.paired { .TremoloTwochord } else { .TremoloSinglechord }, track)
+    let ty = if tag.paired { DOUBLE_STROKES[count] } else { SINGLE_STROKES[count] }
+    s.items[id.index()].sub = ty.index().to_u16()
+    read_color(mut s, id, d.attr(mark, "color"))
+    if tag.paired {
+        let start = s.tick(owner)
+        let row = s.at(id)
+        s.spans[row] = ms_score.Spanner { start: owner, end: chord, tick: start,
+            ticks: s.tick(chord).sub(start).reduced(), anchor: .Chord, track2: track.to_u16() }
+    }
+    s.add(owner, id)
+}
+
+// The native score stores the item only on the first chord. Index the
+// second endpoint too, once, during the chronological divisions pass.
+priv fn index_tremolo(mut pairs: Map<ms_score.ItemId, ms_score.ItemId>, s: ms_score.Score, chord: ms_score.ItemId) -> bool {
+    if pairs.contains(chord) { return true }
+    let id = s.child(chord, .TremoloTwochord)
+    if !id.ok() { return false }
+    let span = s.spanner(id)
+    if span.start != chord || !span.end.ok() || !(s.kind(span.end) is .Chord) { return false }
+    pairs.insert(chord, id)
+    pairs.insert(span.end, id)
+    true
+}
+
+priv fn write_tremolo(mut w: Writer, s: ms_score.Score, chord: ms_score.ItemId, id: ms_score.ItemId, mut state: Notations) {
+    let ty = ms_score.TremoloType.at(s.items[id.index()].sub.to_u64()) ?? return
+    if ty is .InvalidTremolo { return }
+    let pair = s.kind(id) is .TremoloTwochord
+    let kind = if pair { if chord == s.spanner(id).start { "start" } else { "stop" } }
+        else if ty is .BuzzRoll { "unmeasured" } else { "single" }
+    for i in 0..SINGLE_STROKES.len() {
+        if (if pair { DOUBLE_STROKES[i] } else { SINGLE_STROKES[i] }) != ty { continue }
+        open_notations(mut state, mut w, s.is_visible(id), "ornaments")
+        opening(mut w, "tremolo")
+        attribute(mut w, "type", kind)
+        if kind != "stop" { write_color(mut w, s.color(id)) }
+        content(mut w, "tremolo", "$i")
+        return
+    }
+}
+
+test "testTremolo: plain 2:1 has no tuplet, and unmeasured strokes remain buzz rolls" {
+    let note = "<note><pitch><step>D</step><octave>4</octave></pitch>"
+    let pair = "$note<duration>1</duration><type>half</type><time-modification><actual-notes>2</actual-notes><normal-notes>1</normal-notes></time-modification><notations><ornaments>"
+    let close = "</ornaments></notations></note>"
+    let start = "$pair<tremolo type='start'>3</tremolo>$close"
+    let stop = "$pair<tremolo type='stop'>3</tremolo>$close"
+    let buzz = "$note<duration>2</duration><type>half</type><notations><ornaments><tremolo type='unmeasured'>0</tremolo>$close"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$start$stop$buzz</measure></part></score-partwise>")?
+    assert s.tuplets.is_empty() && s.chord_rests.len() == 3
+    let native = ms_mscx.read_mscx(ms_mscx.write_mscx(s))?
+    let text = std.text.from_utf8(encode(native, ExportOptions { debug: true })?)?
+    assert !text.contains("<tuplet") && text.split("<actual-notes>2</actual-notes>").len() == 3
+    assert text.contains("<tremolo type=\"start\">3</tremolo>") && text.contains("<tremolo type=\"stop\">3</tremolo>")
+    assert text.contains("<tremolo type=\"unmeasured\">0</tremolo>")
+}
+
+test "testTwoNoteTremoloTuplet: 6:2 is a pair inside 3:2, not a new tuplet" {
+    let note = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>2</duration>"
+    let pair = "$note<type>half</type><time-modification><actual-notes>6</actual-notes><normal-notes>2</normal-notes></time-modification><notations>"
+    let start = "$pair<tuplet type='start' bracket='yes'/><ornaments><tremolo type='start'>1</tremolo></ornaments></notations></note>"
+    let stop = "$pair<ornaments><tremolo type='stop'>1</tremolo></ornaments></notations></note>"
+    let last = "$note<type>quarter</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type='stop'/></notations></note>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>3</divisions></attributes>$start$stop$last</measure></part></score-partwise>")?
+    assert s.tuplets.len() == 1 && s.tuplets[0].ratio.identical(ms_score.Fraction.new(3, 2)) && s.tuplets[0].base is .VQuarter
+    let first = s.tuplets[0].first_el
+    let second = s.tuplet_next(first)
+    let tremolo = s.child(first, .TremoloTwochord)
+    assert tremolo.ok() && s.spanner(tremolo).end == second && s.tick(second) == ms_score.Fraction.new(1, 6)
+    assert s.chord_rest(first).ty is .VHalf && s.chord_rest(first).ticks == ms_score.Fraction.new(1, 4)
+    assert s.tick(s.tuplets[0].last_el) == ms_score.Fraction.new(1, 3)
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.split("<tuplet type=").len() == 3 && text.contains("<tuplet-type>quarter</tuplet-type>")
+    assert text.contains("<tremolo type=\"start\">1</tremolo>") && text.contains("<tremolo type=\"stop\">1</tremolo>")
+    assert text.split("<actual-notes>6</actual-notes>").len() == 3 && text.contains("<actual-notes>3</actual-notes>")
+}
