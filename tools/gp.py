@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
 """Compares Guitar Pro imports with the reference's, but for what only a layout adds.
 
-usage: tools/gp.py [-v] FILE...    (references: tools/compare.sh mscx FILE...)
+usage: tools/gp.py [-v] [--gp-linked] [--gp-experimental] FILE...    (references: tools/compare.sh mscx FILE...)
+
+With one of the options the references are made here, in reference/cache/gp.
 """
 import collections, difflib, glob, hashlib, os, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = "reference/cache/mscx"
+MSCORE = "reference/MuseScore 4.app/Contents/MacOS/mscore"
 # What the reference's layout puts into the file, and identities.
-DROP = {"eid", "velocity", "Beam", "programVersion", "programRevision", "LastEID", "Division", "NoteDot", "Stem", "StemSlash", "Hook"}
+DROP = {"eid", "velocity", "Beam", "programVersion", "programRevision", "LastEID", "Division", "NoteDot", "Stem", "StemSlash", "Hook", "HammerOnPullOffSegment"}
 
 
 def lines(el, depth, out):
     if el.tag in DROP or el.tag == "metaTag" and el.get("name") in ("creationDate", "platform"):
         return
     if el.tag == "Accidental" and el.find("role") is None:
+        return
+    if el.tag == "linkedTo":
+        # The identity it names is one of those left out.
+        out.append("  " * depth + "<linkedTo>")
         return
     if el.tag == "text":
         s = ET.tostring(el, encoding="unicode").strip()
@@ -53,21 +60,28 @@ def normal(path):
     return out
 
 
-def reference(path):
+def reference(path, options):
     stem, ext = os.path.splitext(os.path.basename(path))
+    if options:
+        out = "%s/%s%s%s.mscx" % (os.path.join(os.path.dirname(CACHE), "gp"), stem, ext.replace(".", "_"), "".join(options))
+        if not os.path.exists(out):
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            subprocess.run([MSCORE, "-F", "-t", *options, "-o", out, path], capture_output=True, timeout=120)
+        return out if os.path.exists(out) else None
     found = glob.glob("%s/%s_%s_*.mscx" % (glob.escape(CACHE), glob.escape(stem), ext[1:]))
     return found[0] if found else None
 
 
 def main():
     verbose = "-v" in sys.argv
-    files = [a for a in sys.argv[1:] if a != "-v"]
+    options = [a for a in sys.argv[1:] if a.startswith("--gp-")]
+    files = [a for a in sys.argv[1:] if a != "-v" and a not in options]
     same, tags = 0, collections.Counter()
     with tempfile.TemporaryDirectory() as tmp:
         for i, f in enumerate(files):
-            ref = reference(f)
+            ref = reference(f, options)
             out = "%s/%d.mscx" % (tmp, i)
-            r = subprocess.run([ROOT + "/app/bscore/bscore", "-F", "-t", "-o", out, f], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([ROOT + "/app/bscore/bscore", "-F", "-t", *options, "-o", out, f], capture_output=True, text=True, timeout=60)
             if ref is None or not os.path.exists(out):
                 ok = ref is None and not os.path.exists(out)
                 same += ok
