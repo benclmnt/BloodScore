@@ -110,21 +110,31 @@ def recover_aliases(choices, font, name, selected):
 
 def cascade(mscore, paths, fallbacks):
     primary = {}
+    # Synthetic styles still affect the cascade. For example, bold Petaluma
+    # Script has no separate face but requests W6 rather than W3 for Ⓟ.
+    styles = {(name, b == 'true', i == 'true') for name, b, i, _ in paths}
     for i, face in enumerate(paths):
-        name, _, _, path = face
+        name, bold, italic, path = face
         cmap = TTFont(path).getBestCmap()
         if cmap and is_text_face(name, cmap):
-            primary[i] = face
+            for style in range(4):
+                b, it = bool(style & 1), bool(style & 2)
+                if (name, b, it) not in styles:
+                    it = False
+                if (name, b, it) not in styles:
+                    b = False
+                if (b, it) == (bold == 'true', italic == 'true'):
+                    primary[4 * i + style] = (name, 'true' if style & 1 else '', 'true' if style & 2 else '', path)
     choices = dict(probe(mscore, primary))
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
-    known = {TTFont(path)['name'].getDebugName(6): i for i, (_, _, _, path) in primary.items()}
+    known = {TTFont(path)['name'].getDebugName(6): key // 4 for key, (_, _, _, path) in primary.items()}
     borrowed = set()
     selected = defaultdict(set)
     for i, row in choices.items():
         for code, names in row.items():
             for name in names:
-                if name in known and known[name] != i and any(code in block for block in BLOCKS):
+                if name in known and known[name] != i // 4 and any(code in block for block in BLOCKS):
                     borrowed.add(name)
                 selected[name].add(code)
     members = {}
