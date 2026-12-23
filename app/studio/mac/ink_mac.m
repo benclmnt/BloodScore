@@ -119,6 +119,7 @@ typedef struct { float at[2], size[2], scale; float pad; } Place;            // 
   @public
     id<MTLBuffer> marks, words;
     NSUInteger count;
+    NSData *pictures;   // which marks are pictures, as uint32_t
 }
 @end
 @implementation StudioPage
@@ -129,6 +130,8 @@ static id<MTLCommandQueue> g_commands;
 static id<MTLRenderPipelineState> g_pipe_state;
 static id<MTLBuffer> g_glyphs;
 static NSMutableDictionary<NSNumber *, StudioPage *> *g_pages;
+static NSMutableDictionary<NSNumber *, id<MTLTexture>> *g_pictures;
+enum { PICTURE = 6, MOST_PIXELS = 16384 };
 // Textures take turns, so none is drawn into while a window frame that shows it is on the GPU.
 enum { TARGETS = 3 };
 static id<MTLTexture> g_targets[TARGETS], g_views[TARGETS];
@@ -143,6 +146,7 @@ static bool start_gpu(void) {
     if (!g_dev) return false;
     g_commands = [g_dev newCommandQueue];
     g_pages = g_pages ?: [NSMutableDictionary dictionary];
+    g_pictures = g_pictures ?: [NSMutableDictionary dictionary];
     NSError *err = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(INK_SRC) options:nil error:&err];
     if (!lib) { NSLog(@"studio: %@", err); return false; }
@@ -178,8 +182,35 @@ void studio_ink_page(uint64_t num, const Mark *marks, uint64_t n, const uint32_t
     p->marks = buffer(marks, n * sizeof(Mark));
     p->words = buffer(words, word_count * 4);
     p->count = n;
+    NSMutableData *pictures = [NSMutableData data];
+    for (uint32_t i = 0; i < n; i++) if (marks[i].kind == PICTURE) [pictures appendBytes:&i length:4];
+    p->pictures = pictures;
     g_pages[@(num)] = p;
     g_changed = true;
+}
+
+void studio_ink_picture(uint64_t num, uint32_t w, uint32_t h, const uint8_t *rgba, uint64_t len) {
+    if (!w || !h || w > MOST_PIXELS || h > MOST_PIXELS || len < (uint64_t)w * h * 4 || !start_gpu()) return;
+    @autoreleasepool {
+        // Colours times alpha, so what a transparent pixel hides doesn't show at its edges.
+        NSMutableData *pixels = [NSMutableData dataWithBytes:rgba length:(NSUInteger)w * h * 4];
+        uint8_t *p = pixels.mutableBytes;
+        for (uint64_t i = 0; i < (uint64_t)w * h * 4; i += 4)
+            if (p[i + 3] != 255) for (int c = 0; c < 3; c++) p[i + c] = (uint8_t)((p[i + c] * p[i + 3] + 127) / 255);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:YES];
+        id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];
+        if (!t) return;
+        [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:p bytesPerRow:(NSUInteger)w * 4];
+        if (d.mipmapLevelCount > 1) {
+            id<MTLCommandBuffer> cmd = [g_commands commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+            [blit generateMipmapsForTexture:t];
+            [blit endEncoding];
+            [cmd commit];   // the queue draws pages after it
+        }
+        g_pictures[@(num)] = t;
+        g_changed = true;
+    }
 }
 
 void studio_ink_tint(uint64_t num, uint64_t first, uint64_t count, uint32_t color) {
@@ -192,6 +223,7 @@ void studio_ink_tint(uint64_t num, uint64_t first, uint64_t count, uint32_t colo
 
 void studio_ink_drop(uint64_t num) {
     [g_pages removeObjectForKey:@(num)];
+    [g_pictures removeObjectForKey:@(num)];
     g_changed = true;
 }
 
@@ -222,13 +254,28 @@ uint32_t studio_ink_gpu_us(void) {
     return us;
 }
 
-static void draw(id<MTLRenderCommandEncoder> enc, Place place, id<MTLBuffer> marks, id<MTLBuffer> words, NSUInteger count) {
+static void draw(id<MTLRenderCommandEncoder> enc, Place place, id<MTLBuffer> marks, id<MTLBuffer> words, NSUInteger first, NSUInteger count) {
     if (!count) return;
     [enc setVertexBuffer:marks offset:0 atIndex:0];
     [enc setVertexBytes:&place length:sizeof place atIndex:1];
     [enc setVertexBuffer:words offset:0 atIndex:2];
     [enc setFragmentBuffer:words offset:0 atIndex:2];
-    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:count];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:count baseInstance:first];
+}
+
+// A page's marks in order, stopping at each picture to bind it. `num` is the page's: its tab is in the upper half.
+static void draw_page(id<MTLRenderCommandEncoder> enc, Place place, StudioPage *p, uint64_t num) {
+    const uint32_t *at = p->pictures.bytes;
+    NSUInteger from = 0;
+    for (NSUInteger i = 0; i < p->pictures.length / 4; i++) {
+        draw(enc, place, p->marks, p->words, from, at[i] - from);
+        from = at[i] + 1;
+        id<MTLTexture> t = g_pictures[@((num >> 32 << 32) | ((const Mark *)p->marks.contents)[at[i]].shape)];
+        if (!t) continue;
+        [enc setFragmentTexture:t atIndex:0];
+        draw(enc, place, p->marks, p->words, at[i], 1);
+    }
+    draw(enc, place, p->marks, p->words, from, p->count - from);
 }
 
 // Colours: behind the pages, paper. Returns the slot that shows the result: the last one if nothing changed,
@@ -264,11 +311,11 @@ uint32_t studio_ink_render(float scale, const uint32_t *colors, uint64_t color_l
             const float *r = places + i * 4;
             Mark paper = { r[0], r[1] + r[3] / 2, r[0] + r[2], r[1] + r[3] / 2, r[3], 0, 0, colors[1] };
             Place whole = { { 0, 0 }, { w, h }, 1, 0 };
-            draw(enc, whole, buffer(&paper, sizeof paper), none, 1);
+            draw(enc, whole, buffer(&paper, sizeof paper), none, 0, 1);
             StudioPage *p = g_pages[@(ids[i])];
-            if (p) draw(enc, (Place){ { r[0], r[1] }, { w, h }, scale, 0 }, p->marks, p->words, p->count);
+            if (p) draw_page(enc, (Place){ { r[0], r[1] }, { w, h }, scale, 0 }, p, ids[i]);
         }
-        if (over_len) draw(enc, (Place){ { 0, 0 }, { w, h }, 1, 0 }, buffer(over, over_len * sizeof(Mark)), none, over_len);
+        if (over_len) draw(enc, (Place){ { 0, 0 }, { w, h }, 1, 0 }, buffer(over, over_len * sizeof(Mark)), none, 0, over_len);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];   // the window's queue samples the texture next

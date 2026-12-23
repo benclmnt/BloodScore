@@ -5,7 +5,7 @@ using namespace metal;
 
 struct Mark { float x, y, u, v, b; uint kind, shape, color; };
 struct Place { float2 at; float2 size; float scale; };   // the page's corner in pixels; the texture's size
-enum : uint { LINE_FLAT, LINE_SQUARE, LINE_ROUND, GLYPH, SHAPE, SHAPE_ODD };
+enum : uint { LINE_FLAT, LINE_SQUARE, LINE_ROUND, GLYPH, SHAPE, SHAPE_ODD, PICTURE };
 
 struct Frag {
     float4 pos [[position]];
@@ -39,8 +39,12 @@ vertex Frag ink_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
         f.at = corner * (f.half_ + (m.kind == LINE_ROUND ? hw : 0) + 1);
         px = (at + to) / 2 + dir * f.at.x + float2(-dir.y, dir.x) * f.at.y;
     } else {
-        device const uint *s = (m.kind == GLYPH ? glyphs : page) + m.shape;
-        float2 lo = as_type<float2>(uint2(s[0], s[1])), hi = as_type<float2>(uint2(s[2], s[3]));
+        float2 lo = 0, hi = 1;
+        if (m.kind != PICTURE) {
+            device const uint *s = (m.kind == GLYPH ? glyphs : page) + m.shape;
+            lo = as_type<float2>(uint2(s[0], s[1]));
+            hi = as_type<float2>(uint2(s[2], s[3]));
+        }
         float2 x = float2(m.u, m.v) * place.scale, y = float2(-m.v, m.u) * m.b * place.scale;
         f.half_ = 1 / float2(length(x), length(y));
         f.at = mix(lo - f.half_, hi + f.half_, float2(vid & 1, vid >> 1));
@@ -83,8 +87,14 @@ static float coverage(device const uint *s, float2 at, float2 px, bool odd) {
     return odd ? 1 - abs(fmod(sum, 2) - 1) : min(sum, 1.0);
 }
 
-fragment float4 ink_fragment(Frag f [[stage_in]], device const uint *page [[buffer(2)]], device const uint *glyphs [[buffer(3)]]) {
+fragment float4 ink_fragment(Frag f [[stage_in]], device const uint *page [[buffer(2)]], device const uint *glyphs [[buffer(3)]],
+                             texture2d<float> picture [[texture(0)]]) {
     float c;
+    if (f.kind == PICTURE) {
+        constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
+        float2 half_ = 0.5 / f.half_, at = (f.at - 0.5) / f.half_;
+        return picture.sample(smooth, f.at) * (slab(at.x, half_.x) * slab(at.y, half_.y) * f.color.a);
+    }
     if (f.kind == LINE_ROUND) {
         float past = max(abs(f.at.x) - f.half_.x, 0.0);
         c = saturate(f.half_.y - length(float2(past, f.at.y)) + 0.5) * min(1.0, 2 * f.half_.y);
