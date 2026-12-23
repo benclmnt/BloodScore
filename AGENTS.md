@@ -14,6 +14,7 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 | `pkg/draw` | `ms_draw` | Painter API, fonts (OTF/TTF/CFF, SMuFL metadata), DrawData JSON, SVG, PDF, PNG |
 | `pkg/layout` | `ms_layout` | Engraving: horizontal spacing, systems, pages, every element's layout, painting into `ms_draw` |
 | `pkg/musicxml` | `ms_musicxml` | MusicXML import/export (`.musicxml`, `.xml`, `.mxl`) |
+| `pkg/guitarpro` | `ms_guitarpro` | Guitar Pro 1-8 (`.gp3`-`.gp5`, `.gpx`, `.gp`) and PowerTab import |
 | `pkg/midi` | `ms_midi` | SMF import/export, playback event rendering (repeats, dynamics, articulations) |
 | `pkg/synth` | `ms_synth` | SF2/SF3 synth, audio export (wav/flac/ogg/mp3), CoreAudio output |
 | `pkg/edit` | `ms_edit` | Commands, undo/redo, selection, note input, copy/paste, transpose, parts/excerpts |
