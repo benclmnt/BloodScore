@@ -1,0 +1,107 @@
+namespace ms_midi
+
+priv const SLIDE_TICKS: i64 = ms_score.DIVISION.to_i64() / 8
+priv const SLIDE_STEPS: i64 = 3
+
+// ChordLine::setNote attaches one slide in each direction. The sign
+// indicates whether the outermost pitch is above or below the note.
+@derive(Copy)
+priv struct Slides { into: i64 = 0, out: i64 = 0 }
+
+priv fn slides(s: ms_score.Score, note: ms_score.ItemId) -> Slides {
+    let result = Slides {}
+    let id = s.first_child(note)
+    while id.ok() {
+        if s.kind(id) is .Chordline {
+            match ms_score.ChordLineType.at(s.item(id).sub.to_u64()) ?? .Notype {
+                .Plop => result.into = SLIDE_STEPS
+                .Scoop => result.into = -std.num.clamp(s.note(note).fret.to_i64() - 1, 0, SLIDE_STEPS)
+                .Fall => result.out = -SLIDE_STEPS
+                .Doit => result.out = SLIDE_STEPS
+                .Notype => ()
+            }
+        }
+        id = s.next(id)
+    }
+    result
+}
+
+priv fn chord_slides(s: ms_score.Score, chord: ms_score.ItemId, incoming: bool) -> bool {
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes.to_u64() {
+        let slide = slides(s, note)
+        if incoming && slide.into != 0 || !incoming && slide.out != 0 { return true }
+        note = s.next(note)
+    }
+    false
+}
+
+priv fn slide_length(written: i64) -> i64 {
+    if written <= SLIDE_TICKS { 500 } else { 1000 * SLIDE_TICKS / written }
+}
+
+// Incoming steps all have ontime zero. Convert the advance and the
+// duration separately, so their velocity is still sampled on the beat.
+priv fn slide_in(s: ms_score.Score, chord: ms_score.ItemId, distance: i64, g: Gesture, pitch: u8, map: VelocityMap, mut lane: Lane) {
+    if g.control_ticks <= 0 { return }
+    let prev = s.prev_chord_rest(chord)
+    let length = if prev.ok() && s.kind(prev) is .Chord {
+        let ticks = s.chord_rest(prev).ticks.ticks().to_i64()
+        (slide_length(ticks).to_f64() / g.control_ticks.to_f64() * ticks.to_f64()).to_i64()
+    } else { 1000 * SLIDE_TICKS / g.control_ticks }
+    let count = if distance > 0 { distance } else { -distance }
+    let step = length / count
+    for i in 0..count {
+        let delta = if distance > 0 { distance - i } else { distance + i }
+        let advance = g.ticks * (length - step * i) / 1000
+        g.play(mut lane, map, std.num.clamp(pitch.to_i64() + delta, 0, 127).to_u8(), Stroke { length: step, advance }, 0)
+    }
+}
+
+priv fn slide_out(distance: i64, g: Gesture, pitch: u8, map: VelocityMap, mut lane: Lane, tie: i64) {
+    let length = slide_length(g.control_ticks)
+    let step = length / SLIDE_STEPS
+    for i in 0..SLIDE_STEPS {
+        let delta = if distance > 0 { i + 1 } else { -i - 1 }
+        let start = 1000 - length + step * i
+        g.play(mut lane, map, std.num.clamp(pitch.to_i64() + delta, 0, 127).to_u8(), Stroke { start, length: step }, if i + 1 == SLIDE_STEPS { tie } else { 0 })
+    }
+}
+
+priv fn back_line(s: ms_score.Score, note: ms_score.ItemId, kind: ms_score.ElementType) -> ms_score.ItemId {
+    let id = s.note(note).spanners_back
+    while id.ok() {
+        if s.kind(id) == kind { return id }
+        id = s.spanner(id).next_back
+    }
+    ms_score.NO_ITEM
+}
+
+test "MidiRenderer slideInAndOut: separate step rounding before and after the note" {
+    let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Rest><durationType>quarter</durationType></Rest><Chord><durationType>quarter</durationType><Note><pitch>67</pitch><fret>8</fret><ChordLine><subtype>4</subtype><straight>1</straight></ChordLine><ChordLine><subtype>2</subtype><straight>1</straight></ChordLine></Note></Chord></voice></Measure></Staff></Score></museScore>"
+    let tracks = performances(render(ms_mscx.read_mscx(xml)?, Options {})?, 480)?
+    let on: [i64; 7] = [420,440,460,480,900,919,939]
+    let off: [i64; 7] = [438,458,478,899,918,937,957]
+    assert tracks[0].notes.len() == 7
+    for i in 0..7 {
+        let n = tracks[0].notes[i]
+        assert n.pitch == 64 + i.to_u8() && n.velocity == 80 && n.on == on[i] && n.off == off[i]
+    }
+}
+
+test "MidiRenderer slideInLetRing and letRingLong: exclude steps, cap sustain at sixteen quarters" {
+    let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Rest><durationType>quarter</durationType></Rest><Chord><durationType>quarter</durationType><Note><pitch>69</pitch><ChordLine><subtype>3</subtype><straight>1</straight></ChordLine></Note></Chord><Chord><durationType>quarter</durationType><Note><pitch>67</pitch></Note></Chord></voice></Measure></Staff></Score></museScore>"
+    let lengths: [i32; 2] = [4, 24]
+    for length in lengths {
+        let s = ms_mscx.read_mscx(xml)?
+        let line = s.create(.LetRing, 0)
+        let row = s.at(line)
+        s.spans[row] = ms_score.Spanner { tick: ms_score.FRACTION_ZERO, ticks: ms_score.Fraction.new(length, 4) }
+        s.add_spanner(line)
+        let tracks = performances(render(s, Options {})?, 480)?
+        let notes = tracks[0].notes
+        assert notes.len() == 5 && notes[0].pitch == 72 && notes[2].off == 478
+        assert notes[3].off == (if length == 4 { 1920 } else { 8160 })
+        assert notes[4].off == (if length == 4 { 1920 } else { 8640 })
+    }
+}

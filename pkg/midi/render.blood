@@ -106,6 +106,7 @@ priv struct TrackPlayback {
     velocity: VelocityMap = VelocityMap {}
     slurs: Vec<Line> = []
     trills: Vec<Line> = []
+    rings: Vec<Line> = []
 }
 
 // Dynamic::velocityChangeLength. A marking such as fp is a dynamic
@@ -147,9 +148,13 @@ priv fn playback_maps(s: ms_score.Score, initial: u8 = SMF_INITIAL_VELOCITY) -> 
     }
     for id in s.spanners {
         let kind = s.kind(id)
-        if !(kind is .Hairpin | .Slur | .Trill) || s.track(id) >= maps.len() { continue }
+        if !(kind is .Hairpin | .Slur | .Trill | .LetRing) || s.track(id) >= maps.len() { continue }
         let span = s.spanner(id)
         let line = Line { id, start: span.tick.ticks().to_i64(), end: span.tick2().ticks().to_i64() }
+        if kind is .LetRing {
+            add_line(mut maps[s.track(id)].rings, line)
+            continue
+        }
         if kind is .Slur {
             // createPlayEvents applies the slur to every voice on this staff.
             let first = s.staff_of(id) * ms_score.VOICES
@@ -236,7 +241,8 @@ priv fn tie_ticks(s: ms_score.Score, note: ms_score.ItemId, track: TrackPlayback
         }
         let written = plan.g.control_ticks
         let length = if plan.second.ok() { 1000 * plan.interval / written }
-            else if plan.interval > 0 { 1000 / std.num.max(1, written / plan.interval) }
+            else if plan.interval > 0 { plan.portion / tremolo_count(written, plan.interval, plan.portion) }
+            else if slides(s, end).out != 0 { 1000 - slide_length(written) - plan.stroke.start }
             else { plan.stroke.length }
         duration.played += gated_ticks(plan.g, length)
     }
@@ -267,6 +273,7 @@ priv struct ChordPlan {
     next: ms_score.ItemId
     second: ms_score.ItemId
     interval: i64
+    portion: i64
     ornament: Excursion
     grace_count: u64
     graces: GracePlan
@@ -338,8 +345,18 @@ priv fn plan_chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instru
         child = s.next(child)
     }
     if arp.ok() { second = ms_score.NO_ITEM; interval = 0 }
-    if next.ok() && s.kind(next) is .Chord && written > 0 {
-        stroke.length -= grace_trail(s, next, written)
+    if written > 0 {
+        // createPlayEvents also checks the next bar's first segment when
+        // the current chord is followed by a rest.
+        let following = next
+        if !following.ok() || !(s.kind(following) is .Chord) {
+            let m = s.next_measure(s.measure_of(id))
+            if m.ok() {
+                let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+                if seg.ok() { following = s.el(seg, s.track(id)) }
+            }
+        }
+        if following.ok() && s.kind(following) is .Chord { stroke.length -= grace_trail(s, following, written) }
     }
     let graces = GracePlan {}
     if grace_count > 0 && ornament.body == 0 {
@@ -347,7 +364,17 @@ priv fn plan_chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instru
         stroke.start += graces.start
         stroke.length -= graces.trail
     }
-    ChordPlan { g: move g, stroke, arp, next, second, interval, ornament, grace_count, graces }
+    let portion = stroke.length - stroke.start
+    if interval > 0 {
+        let note = s.first_child(id)
+        let gliss = for _ in 0..cr.notes.to_u64() {
+            if s.child(note, .Glissando).ok() { break true }
+            note = s.next(note)
+        } else { false }
+        if gliss { portion /= 2 }
+        else if chord_slides(s, id, false) { portion -= slide_length(written) }
+    }
+    ChordPlan { g: move g, stroke, arp, next, second, interval, portion, ornament, grace_count, graces }
 }
 
 // Chord::sortNotes orders percussion by descending staff line, then pitch.
@@ -415,6 +442,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         }
     }
     if grace_count > 0 && ornament.body == 0 { grace_notes(s, id, plan.graces, g, track, default_swing, mut lane) }
+    let ring = overlapping(track.rings, g.tick, g.tick + 3)
     let count = cr.notes.to_u64()
     let other_count = if second.ok() { s.chord_rest(second).notes.to_u64() } else { 0 }
     let other = if second.ok() { s.first_child(second) } else { ms_score.NO_ITEM }
@@ -432,13 +460,18 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                 collect_bend(mut lane.wheel, staff, g.tick + offset, bend_duration(s, note), points)
             }
         }
-        let repeated = gliss.ok() || ornament.body > 1 || interval > 0 && (written / interval > 1 || (i < count && i < other_count))
+        let slide = slides(s, note)
+        let repeated = slide.out != 0 || slide.into != 0 || gliss.ok() || ornament.body > 1 || interval > 0 && (written / interval > 1 || (i < count && i < other_count))
         // A partial incoming tie has no start note but still suppresses
         // the single tied-back attack (CompatMidiRender::collectNote).
         if enabled(s, note) && (repeated || !n.tie_back.ok()) {
             let play = note_gesture(s, note, g)
-            if interval == 0 && !arp.ok() && s.item(note).props != 0 && s.get_bool(note, .Ghost) { play.gain *= 0.6 }
             let pitch = std.num.clamp(s.playing_pitch(note), 0, 127).to_u8()
+            if slide.into != 0 && !arp.ok() { slide_in(s, id, slide.into, play, pitch, map, mut lane) }
+            if ring.ok() && slide.out == 0 && (!gliss.ok() || back_line(s, note, .Glissando).ok()) {
+                play.ring_end = s.spanner(ring).tick2().ticks().to_i64()
+            }
+            if interval == 0 && !arp.ok() && s.item(note).props != 0 && s.get_bool(note, .Ghost) { play.gain *= 0.6 }
             let last = if other_count > count && (i == 0 || i >= count) { i + 1 == other_count } else { true }
             let tied = if last && play.dead_limit < 0 && n.tie_for.ok() { tie_ticks(s, note, track, default_swing, ornament.body > 0) } else { TieTime {} }
             let tie = tied.played
@@ -450,7 +483,9 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                 play.gate = 100
                 play.play(mut lane, map, pitch, shift, tie)
             } else if gliss.ok() {
-                if !play_glissando(s, note, gliss, play, map, mut lane, stroke, tied, inst.id == "harp") && !n.tie_back.ok() {
+                if interval > 0 { play.tremolo(mut lane, map, pitch, written, interval, 0, plan.portion) }
+                let lead = if interval > 0 { plan.portion } else { 0 }
+                if !play_glissando(s, note, gliss, play, map, mut lane, stroke, tied, inst.id == "harp", lead) && !n.tie_back.ok() && interval == 0 {
                     play.play(mut lane, map, pitch, stroke, tie)
                 }
             } else if ornament.body > 0 {
@@ -476,8 +511,15 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                     }
                 }
             } else if interval > 0 {
-                play.tremolo(mut lane, map, pitch, written, interval, tie)
-            } else { play.play(mut lane, map, pitch, stroke, tie) }
+                play.tremolo(mut lane, map, pitch, written, interval, if slide.out != 0 { 0 } else { tie }, plan.portion)
+            } else if slide.out == 0 { play.play(mut lane, map, pitch, stroke, tie) }
+            if slide.out != 0 {
+                if interval == 0 && !n.tie_back.ok() {
+                    let body = Stroke { start: stroke.start, length: 1000 - slide_length(written) - stroke.start }
+                    play.play(mut lane, map, pitch, body, 0)
+                }
+                slide_out(slide.out, play, pitch, map, mut lane, tie)
+            }
         }
         note = s.next(note)
         if i < other_count { other = s.next(other) }
