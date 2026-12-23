@@ -1,0 +1,231 @@
+namespace ms_midi
+
+// PlaybackContext builds an ordered map per track in played time. Do not
+// interpolate between these samples: even the attack velocity uses the
+// last sample, unlike the continuous compatibility VelocityMap.
+@derive(Copy, Eq)
+priv struct Level { tick: i64, value: i32, priority: i32 }
+
+priv fn level_upper(points: [Level], tick: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = points.len()
+    if hi == 0 || points[hi - 1].tick <= tick { return hi }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if points[mid].tick <= tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn level_at(points: [Level], tick: i64, exact: bool = false) -> i64 {
+    let i = level_upper(points, tick)
+    if i == 0 || (exact && points[i - 1].tick != tick) { MPE_NATURAL } else { points[i - 1].value.to_i64() }
+}
+
+priv fn put_level(mut points: Vec<Level>, point: Level, replace: bool = true) {
+    let i = level_upper(points, point.tick)
+    if i > 0 && points[i - 1].tick == point.tick {
+        if replace && points[i - 1].priority <= point.priority { points[i - 1] = point }
+        return
+    }
+    let j = points.len()
+    points.push(point)
+    if i == j { return }
+    while j > i { points[j] = points[j - 1]; j -= 1 }
+    points[i] = point
+}
+
+// TConv::buildEasedValueCurve uses float products truncated to integer
+// ticks and levels. std::map::emplace keeps the first sample on a tick.
+priv fn level_curve(s: ms_score.Score, id: ms_score.ItemId, mut maps: Vec<TrackPlayback>, tick: i64, duration: i64, steps: i64, from: i64, to: i64, curve: ms_score.ChangeMethod) {
+    let range = affected(s, id)
+    let priority = s.get_int(id, .VoiceAssignment)
+    let step = if steps > 0 { duration.to_f32() / steps.to_f32() } else { 0.0f32 }
+    let previous = tick - 1
+    for i in 0..=steps {
+        let at = tick + (i.to_f32() * step).to_i64()
+        if at == previous { continue }
+        previous = at
+        let change = if steps > 0 { curve.ease((i.to_f32() / steps.to_f32()).to_f64()).to_f32() * (to - from).to_f32() } else { 0.0f32 }
+        let point = Level { tick: at, value: from.to_i32() + change.to_i32(), priority }
+        for tr in range.0..range.1 { put_level(mut maps[tr].velocity.levels, point) }
+    }
+}
+
+priv fn shape_of(s: ms_score.Score, id: ms_score.ItemId) -> DynamicShape {
+    dynamic_shape(ms_score.DynamicType.at(s.item(id).sub.to_u64()) ?? .Other)
+}
+
+priv fn mark_levels(s: ms_score.Score, id: ms_score.ItemId, seg: ms_score.ItemId, offset: i64, mut maps: Vec<TrackPlayback>) {
+    let shape = shape_of(s, id)
+    if shape.start == MPE_NATURAL { return }
+    let written = s.tick(seg).ticks().to_i64()
+    let tick = written + offset
+    if shape.start != shape.end {
+        level_curve(s, id, mut maps, tick, change_length(s, id, written), 6, shape.start, shape.end, .Normal)
+        return
+    }
+    let prior = if shape.single { level_at(maps[s.track(id)].velocity.levels, tick) } else { MPE_NATURAL }
+    level_curve(s, id, mut maps, tick, 0, 0, shape.start, shape.start, .Normal)
+    if shape.single {
+        let next = s.segment(seg).next
+        let m = s.measure_of(seg)
+        // Studio's layout supplies an end-barline segment even when it
+        // wasn't serialized. Restore single-note dynamics there as well.
+        let at = if next.ok() { s.tick(next) } else { s.measure(m).tick.add(s.measure(m).ticks) }
+        level_curve(s, id, mut maps, at.ticks().to_i64() + offset, 0, 0, prior, prior, .Normal)
+    }
+}
+
+priv fn mark_in(s: ms_score.Score, m: ms_score.ItemId, at: ms_score.Fraction, track: u64) -> ms_score.ItemId {
+    let types = ms_score.SegType { bits: ms_score.SEG_CHORD_REST.bits | ms_score.SEG_TIME_TICK.bits }
+    let seg = s.find_segment(m, types, at.sub(s.measure(m).tick))
+    if !seg.ok() { return ms_score.NO_ITEM }
+    let id = s.first_child(seg)
+    while id.ok() {
+        if s.track(id) == track && s.kind(id) is .Dynamic && enabled(s, id) { return id }
+        id = s.next(id)
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn mark_at(s: ms_score.Score, at: ms_score.Fraction, track: u64, ending: bool = false) -> ms_score.ItemId {
+    let m = s.measure_at(at)
+    if !m.ok() { return ms_score.NO_ITEM }
+    if ending && s.measure(m).tick == at {
+        let prior = s.prev_measure(m)
+        if prior.ok() {
+            let mark = mark_in(s, prior, at, track)
+            if mark.ok() && s.get_bool(mark, .AnchorToEndOfPrevious) { return mark }
+        }
+    }
+    mark_in(s, m, at, track)
+}
+
+// TConv::dynamicType recognizes rich-text glyph sequences, not plain
+// text like "p" or "f" at the end of a hairpin.
+priv fn hairpin_text(text: str) -> DynamicShape {
+    if text.starts_with("<sym>dynamic") {
+        for i in 1..ms_score.DYNAMICS.len() {
+            if ms_score.DYNAMICS[i].markup() == text { return dynamic_shape(ms_score.DynamicType.at(i) ?? .Other) }
+        }
+    }
+    dynamic_shape(.Other)
+}
+
+priv fn hairpin_levels(s: ms_score.Score, id: ms_score.ItemId, offset: i64, mut maps: Vec<TrackPlayback>) {
+    let span = s.spanner(id)
+    let tr = s.track(id)
+    let start = span.tick.ticks().to_i64() + offset
+    let end = start + span.ticks.ticks().to_i64().abs()
+    let first = mark_at(s, span.tick, tr)
+    if first.ok() {
+        let shape = shape_of(s, first)
+        if shape.start != shape.end { start += change_length(s, first, start - offset) }
+    }
+    let ty = ms_score.HairpinType.from_int(s.get_int(id, .HairpinType)) ?? .CrescHairpin
+    let rising = ty is .CrescHairpin | .CrescLine
+    let circled = s.get_bool(id, .HairpinCircledtip)
+    let from = if circled && ty is .CrescHairpin { 0i64 } else {
+        hairpin_text(s.get_str(id, .BeginText)).end
+    }
+    if from == MPE_NATURAL { from = level_at(maps[tr].velocity.levels, start) }
+    let nominal = if circled && ty is .DimHairpin { 0i64 } else {
+        hairpin_text(s.get_str(id, .EndText)).start
+    }
+    if nominal == MPE_NATURAL {
+        let last = mark_at(s, span.tick2(), tr, true)
+        if last.ok() { nominal = shape_of(s, last).start }
+    }
+    let use_end = nominal != MPE_NATURAL && (if rising { nominal > from } else { nominal < from })
+    let to = if use_end { nominal } else if rising { from + MPE_STEP } else { from - MPE_STEP }
+    let existing = level_at(maps[tr].velocity.levels, end, true)
+    if existing != MPE_NATURAL && existing != to { end -= 1 }
+    let duration = end - start
+    if duration <= 0 { return }
+    let steps = std.num.max(24, duration / (ms_score.DIVISION.to_i64() / 4))
+    let method = ms_score.ChangeMethod.from_int(s.get_int(id, .VeloChangeMethod)) ?? .Normal
+    level_curve(s, id, mut maps, start, duration, steps, from, to, method)
+    if nominal != MPE_NATURAL && !use_end && existing == MPE_NATURAL {
+        level_curve(s, id, mut maps, end, 0, 0, nominal, nominal, .Normal)
+    }
+}
+
+// PlaybackContext::copyItemsInRange copies the original measure's
+// changes, not a snapshot of its incoming dynamic. Existing marks win.
+priv fn repeated_levels(s: ms_score.Score, run: ms_score.RepeatSegment, measures: [ms_score.ItemId], mut maps: Vec<TrackPlayback>) {
+    let offset = played_offset(run)
+    for staff in 0..s.staves.len() {
+        let last = ms_score.NO_ITEM
+        for i in run.first..run.limit {
+            let m = measures[i]
+            if s.repeat_position(m, staff) == 0 { last = m; continue }
+            let source = repeated_bar(s, m, staff, last)
+            if !source.ok() { continue }
+            let start = s.measure(source).tick.ticks().to_i64() + offset
+            let limit = start + s.measure(source).ticks.ticks().to_i64()
+            let delta = s.measure(m).tick.ticks().to_i64() + offset - start
+            if delta <= 0 { continue }
+            let part = s.part_of(staff)
+            for tr in part.staff * ms_score.VOICES..(part.staff + part.staves) * ms_score.VOICES {
+                let begin = level_upper(maps[tr].velocity.levels, start - 1)
+                let end = level_upper(maps[tr].velocity.levels, limit - 1)
+                for j in begin..end {
+                    let copy = maps[tr].velocity.levels[j]
+                    copy.tick += delta
+                    put_level(mut maps[tr].velocity.levels, copy, false)
+                }
+            }
+        }
+    }
+}
+
+priv fn mpe_maps(s: ms_score.Score, timeline: ms_score.RepeatList) -> Vec<TrackPlayback> {
+    let maps = spanner_maps(s)
+    for run in timeline.segments {
+        let offset = played_offset(run)
+        for i in run.first..run.limit {
+            let seg = s.measure(timeline.measures[i]).first_seg
+            while seg.ok() {
+                let id = s.first_child(seg)
+                while id.ok() {
+                    if s.kind(id) is .Dynamic && s.track(id) < maps.len() && enabled(s, id) { mark_levels(s, id, seg, offset, mut maps) }
+                    id = s.next(id)
+                }
+                seg = s.segment(seg).next
+            }
+        }
+        for id in s.spanners {
+            if !(s.kind(id) is .Hairpin) || s.track(id) >= maps.len() || !enabled(s, id) { continue }
+            if s.spanner(id).tick.ticks() >= run.end_tick { break }
+            if s.spanner(id).tick2().ticks() > run.tick { hairpin_levels(s, id, offset, mut maps) }
+        }
+        repeated_levels(s, run, timeline.measures, mut maps)
+    }
+    for map in mut maps {
+        put_level(mut map.velocity.levels, Level { tick: 0, value: MPE_NATURAL.to_i32(), priority: 0 }, false)
+    }
+    maps
+}
+
+// FluidSequencer::addDynamicEvents is independent of note starts, so
+// a sustained note also receives changes through ties and written rests.
+priv fn dynamic_controls(s: ms_score.Score, maps: [TrackPlayback], mut routing: Routing) {
+    for p in 0..s.parts.len() {
+        let part = s.parts[p]
+        let lane = routing.first[p]
+        for entry in part.instruments {
+            if entry.value.single_note_dynamics && !routing.lanes[lane].played.is_empty() {
+                let first = part.staff * ms_score.VOICES
+                for tr in first..(part.staff + part.staves) * ms_score.VOICES {
+                    let levels = maps[tr].velocity.levels
+                    if tr != first && levels == maps[tr - 1].velocity.levels { continue }
+                    for level in levels {
+                        if level.tick >= 0 { routing.lanes[lane].control(part.staff, level.tick, 11, expression_level(level.value.to_i64()).to_u8()) }
+                    }
+                }
+            }
+            lane += std.num.max(1, entry.value.channels.len())
+        }
+    }
+}
