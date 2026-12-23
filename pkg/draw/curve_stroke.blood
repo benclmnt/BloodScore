@@ -1,0 +1,254 @@
+namespace ms_draw
+
+// QStroker::processCurrentSubpath / QBezier::shifted. Offset the actual
+// control polygon on each side *before* flattening, so tessellation of a
+// smooth curve does not turn into a series of little pen joins.
+priv fn right_normal(d: ms_geom.Point) -> ms_geom.Point {
+    ms_geom.Point.new(d.y, -d.x).normalized()
+}
+
+priv fn offset_corner(p: ms_geom.Point, a: ms_geom.Point, b: ms_geom.Point, radius: f64) -> ms_geom.Point {
+    let denom = 1.0 + a.dot(b)
+    if denom.abs() < 1e-12 { p.add(a.mul(radius)) } else { p.add(a.add(b).mul(radius / denom)) }
+}
+
+// Test both distance and direction at the three quarter points. The
+// middle term in Qt's normalVector carries t*(1-t), not twice that.
+priv fn good_offset(b: ms_geom.Bezier, shifted: ms_geom.Bezier, radius: f64, tol: f64) -> bool {
+    let sq = radius * radius
+    for i in 1..4 {
+        let t = i.to_f64() * 0.25
+        let u = 1.0 - t
+        let delta = b.point_at(t).sub(shifted.point_at(t))
+        if (delta.dot(delta) - sq).abs() > tol * sq { return false }
+        let dir = b.p2.sub(b.p1).mul(u * u).add(b.p3.sub(b.p2).mul(t * u)).add(b.p4.sub(b.p3).mul(t * t))
+        if dir.dot(delta).abs() > tol * radius * (dir.x.abs() + dir.y.abs()) { return false }
+    }
+    true
+}
+
+priv fn shifted_curve(b: ms_geom.Bezier, radius: f64) -> ms_geom.Bezier {
+    let a = right_normal(b.p2.sub(b.p1))
+    let mid = right_normal(b.p3.sub(b.p2))
+    let c = right_normal(b.p4.sub(b.p3))
+    if a.is_null() { a = if mid.is_null() { c } else { mid } }
+    if c.is_null() { c = if mid.is_null() { a } else { mid } }
+    let p1 = b.p1.add(a.mul(radius))
+    let p4 = b.p4.add(c.mul(radius))
+    let p2 = if b.p1.same(b.p2) { p1 } else { offset_corner(b.p2, a, if mid.is_null() { c } else { mid }, radius) }
+    let p3 = if b.p3.same(b.p4) { p4 } else { offset_corner(b.p3, if mid.is_null() { a } else { mid }, c, radius) }
+    ms_geom.Bezier.new(p1, p2, p3, p4)
+}
+
+// Bound subdivision like QStroker's 16-segment workspace. Restart with
+// a looser threshold rather than over-refine the beginning of the curve.
+priv fn offsets(b: ms_geom.Bezier, radius: f64, mut curves: [ms_geom.Bezier; 16]) -> u64 {
+    let pending: [ms_geom.Bezier; 10] = [ms_geom.Bezier {}; 10]
+    let tol = std.num.clamp(0.5 / radius, 0.00025, 0.25)
+    let used: u64 = 0
+    let count: u64 = 1
+    pending[0] = b
+    while count > 0 {
+        if tol <= 2.0 && (count == 10 || used + count >= 15) {
+            tol *= 1.5
+            if tol <= 2.0 {
+                used = 0
+                count = 1
+                pending[0] = b
+                continue
+            }
+        }
+        count -= 1
+        let part = pending[count]
+        let shifted = shifted_curve(part, radius)
+        if tol > 2.0 || good_offset(part, shifted, radius, tol) {
+            curves[used] = shifted
+            used += 1
+        } else {
+            let (left, right) = part.split(0.5)
+            pending[count] = right
+            pending[count + 1] = left
+            count += 2
+        }
+    }
+    used
+}
+
+// qt_t_for_arc_angle: two Newton iterations per axis on the quarter
+// circle cubic, averaging the two estimates of the split parameter.
+priv fn arc_t(fraction: f64) -> f64 {
+    if fraction < 1e-12 || fraction > 1.0 - 1e-12 { return fraction }
+    let angle = fraction * (std.f64.PI * 0.5)
+    let a = 2.0 - 3.0 * KAPPA
+    let b = 3.0 * (KAPPA - 1.0)
+    let tc = fraction
+    for _ in 0..2 {
+        tc -= (((a * tc + b) * tc) * tc + 1.0 - angle.cos()) / ((3.0 * a * tc + 2.0 * b) * tc)
+    }
+    let ts = tc
+    let c = 3.0 - 6.0 * KAPPA
+    for _ in 0..2 {
+        ts -= (((-a * ts + c) * ts + 3.0 * KAPPA) * ts - angle.sin()) / ((-3.0 * a * ts + 2.0 * c) * ts + 3.0 * KAPPA)
+    }
+    (tc + ts) * 0.5
+}
+
+priv fn angle_quarters(d: ms_geom.Point) -> f64 {
+    let angle = (-d.y).atan2(d.x) * (2.0 / std.f64.PI)
+    if angle < 0.0 { angle + 4.0 } else { angle }
+}
+
+priv fn quarter_arc(center: ms_geom.Point, x: ms_geom.Point, y: ms_geom.Point) -> ms_geom.Bezier {
+    let u = center.add(x)
+    let v = center.add(y)
+    ms_geom.Bezier.new(u, u.add(y.mul(KAPPA)), v.add(x.mul(KAPPA)), v)
+}
+
+priv fn curve_join(mut flat: FlatPath, center: ms_geom.Point, prev: ms_geom.Point, next: ms_geom.Point, radius: f64, tol: f64) {
+    let a = center.add(right_normal(prev).mul(radius))
+    let b = center.add(right_normal(next).mul(radius))
+    if a.same(b) { return }
+    if cross(prev, next) < 0.0 && next.dot(next) > radius * radius {
+        flat.points.push(center)
+    } else {
+        // QStroker uses the absolute difference of QLineF angles, not
+        // necessarily the shorter arc when crossing the positive x axis.
+        let first = angle_quarters(prev)
+        // Convert to clockwise quarters, turn by -90 degrees for the
+        // normal, and add two revolutions so indices stay nonnegative.
+        let start = 7.0 - first
+        let end = start + (angle_quarters(next) - first).abs()
+        let axes: [ms_geom.Point; 4] = [.{ x: radius }, .{ y: radius }, .{ x: -radius }, .{ y: -radius }]
+        for i in start.floor().to_u64()..end.ceil().to_u64() {
+            let x = axes[i % 4]
+            let y = axes[(i + 1) % 4]
+            let arc = quarter_arc(center, x, y)
+            let lo = arc_t(std.num.max(0.0, start - i.to_f64()))
+            let hi = arc_t(std.num.min(1.0, end - i.to_f64()))
+            if hi - lo < 1e-12 { continue }
+            let piece = arc.on_interval(lo, hi)
+            piece.p1 = flat.points[flat.points.len() - 1]
+            // qt_find_ellipse_coords uses the counter-clockwise angle
+            // for the very last endpoint, independently of the split.
+            if hi < 1.0 { piece.p4 = arc.point_at(1.0 - arc_t(1.0 - (end - i.to_f64()))) }
+            flatten_cubic(mut flat, piece, tol, 0)
+        }
+    }
+    flat.points.push(b)
+}
+
+priv fn stroke_side(mut flat: FlatPath, els: [Element], backwards: bool, radius: f64, tol: f64) {
+    let i = if backwards { els.len() - 1 } else { 0 }
+    let start = els[i].pt
+    let prev = ms_geom.Point {}
+    let first = ms_geom.Point {}
+    let curves: [ms_geom.Bezier; 16] = [ms_geom.Bezier {}; 16]
+    while (backwards && i > 0) || (!backwards && i + 1 < els.len()) {
+        let j = if backwards { i - 1 } else { i + 1 }
+        let cubic = if backwards { els[i].kind == 3 } else { els[j].kind == 2 }
+        let k = if !cubic { j } else if backwards { i - 3 } else { i + 3 }
+        let a = els[i].pt
+        let b = els[k].pt
+        let dir = els[j].pt.sub(a)
+        let last = dir
+        let count: u64 = 0
+        if cubic {
+            let c = els[if backwards { i - 2 } else { i + 2 }].pt
+            if dir.is_null() { dir = c.sub(a) }
+            if dir.is_null() { dir = b.sub(a) }
+            last = b.sub(c)
+            if last.is_null() { last = b.sub(els[j].pt) }
+            if last.is_null() { last = dir }
+            count = offsets(ms_geom.Bezier.new(a, els[j].pt, c, b), radius, mut curves)
+        }
+        i = k
+        if dir.is_null() { continue }
+        if first.is_null() {
+            first = dir
+            flat.points.push(a.add(right_normal(dir).mul(radius)))
+        } else { curve_join(mut flat, a, prev, dir, radius, tol) }
+        if cubic {
+            for n in 0..count { flatten_cubic(mut flat, curves[n], tol, 0) }
+        } else { flat.points.push(b.add(right_normal(dir).mul(radius))) }
+        prev = last
+    }
+    if !first.is_null() { curve_join(mut flat, start, prev, first, radius, tol) }
+}
+
+// Closed solid contours have two independently wound sides. Open paths
+// and dashed strokes still need the cap and phase handling in stroke_edges.
+priv fn closed_round_stroke(mut r: Raster, mut flat: FlatPath, els: [Element], t: ms_geom.Transform, pen: Pen) -> bool {
+    if pen.style != 1 || pen.join != 128 || pen.width <= 0.0 || els.len() < 4 { return false }
+    if els[0].kind != 0 { return false }
+    let first: u64 = 0
+    let cursor: u64 = 1
+    while cursor < els.len() {
+        match els[cursor].kind {
+            0 => {
+                if !els[first].pt.same(els[cursor - 1].pt) { return false }
+                first = cursor
+                cursor += 1
+            }
+            1 => cursor += 1
+            2 => {
+                if cursor + 2 >= els.len() || els[cursor + 1].kind != 3 || els[cursor + 2].kind != 3 { return false }
+                cursor += 3
+            }
+            _ => return false
+        }
+    }
+    if !els[first].pt.same(els[cursor - 1].pt) { return false }
+    let tol = 0.25 / std.num.max(max_scale(t), 1e-9)
+    first = 0
+    for i in 1..=els.len() {
+        if i < els.len() && els[i].kind != 0 { continue }
+        for backwards in [false, true] {
+            flat.points.clear()
+            stroke_side(mut flat, els[first..i], backwards, pen.width * 0.5, tol)
+            fill_edges(mut r, t, flat.points)
+        }
+        first = i
+    }
+    raster_paint(mut r, pen.color, true)
+    true
+}
+
+test "Round polyline caps follow Qt cubic subdivision" {
+    let p = Painter.new("pngwriter")
+    p.set_pen(Pen { width: 9.09334, cap: 32, join: 128 })
+    p.draw_line(.{ x: 7.956, y: 8.027 }, .{ x: 56.89, y: 8.027 })
+    let book = FontBook.new()
+    let r = render_page(p, PngOptions { width: 64.0, height: 18.0 }, mut book)?
+    assert std.hash.crc32(r.pixels) == 0xf952b2cb
+}
+
+test "Ellipse stroke subdivides the offset at the pen width threshold" {
+    let book = FontBook.new()
+    let cases: Vec<(f64, u32)> = [(2.48, 0xf7e23147), (7.0, 0x7097a490), (13.0, 0x85d9e1c2)]
+    for (width, crc) in cases {
+        let p = Painter.new("pngwriter")
+        p.set_pen(Pen { width, cap: 32, join: 128 })
+        p.set_brush(Brush { style: 0 })
+        p.draw_ellipse(ms_geom.Rect.new(12.324, 12.125, 100.21, 56.29))
+        let r = render_page(p, PngOptions { width: 128.0, height: 90.0 }, mut book)?
+        assert std.hash.crc32(r.pixels) == crc
+    }
+}
+
+// QPainterPathStroker, Qt 6.10.2. A harmony parenthesis with two sharp
+// tangent reversals and a round join crossing the positive x axis.
+test "Closed cubic strokes offset before flattening, with round joins" {
+    let path = Path.new()
+    path.move_to(40.0, 5.0)
+    path.cubic_to(.{ x: 6.0, y: 32.0 }, .{ x: 6.0, y: 112.0 }, .{ x: 40.0, y: 139.0 })
+    path.cubic_to(.{ x: 19.6, y: 112.0 }, .{ x: 19.6, y: 32.0 }, .{ x: 40.0, y: 5.0 })
+    let book = FontBook.new()
+    for fill in [false, true] {
+        let p = Painter.new("pngwriter")
+        p.set_pen(Pen { width: 2.48, cap: 32, join: 128 })
+        p.set_brush(Brush { color: BLACK, style: if fill { 1 } else { 0 } })
+        p.draw_path(path)
+        let r = render_page(p, PngOptions { width: 48.0, height: 145.0 }, mut book)?
+        assert std.hash.crc32(r.pixels) == if fill { 0xea885c2e } else { 0xc1f00928 }
+    }
+}
