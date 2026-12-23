@@ -1,0 +1,114 @@
+namespace ms_midi
+
+priv const GRACE_BEND_TICKS: i64 = ms_score.DIVISION.to_i64() / 4
+
+priv fn bent_into(s: ms_score.Score, note: ms_score.ItemId) -> bool {
+    let back = s.bend_to(note)
+    back.ok() && !(s.bend_type(back) is .PreBend)
+}
+
+priv fn continuation(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let tie = s.note(note).tie_for
+    if tie.ok() && s.kind(tie) is .Tie { return tie }
+    let bend = s.bend_from(note)
+    if bend.ok() && s.spanner(bend).end != note { return bend }
+    ms_score.NO_ITEM
+}
+
+priv fn grace_bend(s: ms_score.Score, chord: ms_score.ItemId) -> bool {
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes.to_u64() {
+        let bend = s.bend_from(note)
+        if bend.ok() && s.bend_type(bend) is .GraceNoteBend { return true }
+        note = s.next(note)
+    }
+    false
+}
+
+// getGraceNoteBendDurations: a chain into after-graces divides the
+// principal chord between the bends, not between the written notes.
+priv fn after_bend_ticks(s: ms_score.Score, end: ms_score.ItemId, ticks: i64) -> i64 {
+    let parts: i64 = 1
+    let n = end
+    while n.ok() && s.kind(n) is .Note && s.chord_rest(s.parent(n)).grace.is_after() {
+        let bend = s.bend_from(n)
+        if !bend.ok() || parts >= s.notes.len().to_i64() { break }
+        parts += 1
+        n = s.spanner(bend).end
+    }
+    ticks / parts
+}
+
+priv fn hold_bend(mut w: Wheel, start: i64, end: i64, quarters: i32) {
+    if end <= start { return }
+    let stop = if quarters == 0 { start + WHEEL_STEP } else { end }
+    w.curves.push(WheelCurve { start, end: stop, a: 0.0, b: quarters.to_f32() / 2.0, period: -1 })
+}
+
+// getBendPlaybackInfo truncates the two endpoints separately, but uses
+// the untruncated duration of the transition for the quadratic ramp.
+priv fn bend_segment(mut w: Wheel, tick: i64, ticks: i64, from: f32, to: f32, quarters: i32, amount: i32) {
+    let start = (tick.to_f32() + ticks.to_f32() * from).to_i64()
+    let end = (tick.to_f32() + ticks.to_f32() * to).to_i64()
+    if quarters != 0 { hold_bend(mut w, tick, start, quarters) }
+    if end > start && to > from && ticks > 0 {
+        let dt = (ticks.to_f32() * (to - from)).to_f64()
+        let a = amount.to_f64() / 2.0 / (dt * dt)
+        w.curves.push(WheelCurve { start, end, a, b: quarters.to_f32() / 2.0, period: -1 })
+    }
+    hold_bend(mut w, end, tick + ticks, quarters + amount)
+}
+
+// CompatMidiRendererInternal::collectGuitarBend. Follow bends and ties
+// once from the first sounding bend; the wheel stays relative to that
+// attack even when subsequent segments bend back down.
+priv fn collect_guitar_bend(mut w: Wheel, s: ms_score.Score, first: ms_score.ItemId, g: Gesture, advance: i64) {
+    let prev = s.bend_before(first)
+    if prev.ok() && (!(s.bend_type(prev) is .PreBend) || s.bend_before(prev).ok()) { return }
+    w.staff = g.staff
+    let tick = g.tick + g.offset - advance
+    let quarters: i32 = 0
+    let n = s.spanner(first).start
+    let after_ticks: i64 = 0
+    let holding = false
+    let hold_start: i64 = 0
+    // Malformed cyclic connectors must not hang playback.
+    for _ in 0..s.notes.len() {
+        let chord = s.parent(n)
+        let grace = s.chord_rest(chord).grace
+        let ticks = neighbor_ticks(s, chord)
+        let bend = s.bend_from(n)
+        if bend.ok() {
+            if holding { hold_bend(mut w, hold_start, s.tick(n).ticks().to_i64(), quarters); holding = false }
+            let end = s.spanner(bend).end
+            if !end.ok() || !(s.kind(end) is .Note) { return }
+            let target = s.chord_rest(s.parent(end)).grace
+            let before = grace != .Normal && !grace.is_after() && target == .Normal
+            if before {
+                let previous = s.prev_chord_rest(s.parent(chord))
+                ticks = if previous.ok() && s.kind(previous) is .Chord { std.num.min(GRACE_BEND_TICKS, neighbor_ticks(s, previous) / 2) } else { GRACE_BEND_TICKS }
+            } else if grace.is_after() { ticks = after_ticks }
+            else if target.is_after() {
+                after_ticks = after_bend_ticks(s, end, ticks)
+                ticks = after_ticks
+            }
+            let from: f32 = if before { 0.0 } else { s.get_real(bend, .BendStartTimeFactor).to_f32() }
+            let to: f32 = if before { 1.0 } else { s.get_real(bend, .BendEndTimeFactor).to_f32() }
+            let amount = s.bend_amount(bend)
+            bend_segment(mut w, tick, ticks, std.num.clamp(from, 0.0, 1.0), std.num.clamp(to, 0.0, 1.0), quarters, amount)
+            quarters += amount
+            if end == n { break }
+            n = end
+        } else {
+            if grace == .Normal && !holding { holding = true; hold_start = s.tick(n).ticks().to_i64() }
+            let tie = s.note(n).tie_for
+            if !tie.ok() || !(s.kind(tie) is .Tie) {
+                if holding { hold_bend(mut w, hold_start, s.tick(n).ticks().to_i64() + ticks, quarters) }
+                break
+            }
+            n = s.spanner(tie).end
+            if !n.ok() || !(s.kind(n) is .Note) { break }
+        }
+        tick += ticks
+    }
+}
