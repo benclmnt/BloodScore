@@ -1,0 +1,153 @@
+namespace ms_midi
+
+// MChord::isGrandStaffProgram: keyboards, pitched percussion, harp,
+// synth strings/voice/brass and the lead, pad and effects families.
+priv fn grand_staff(program: u8) -> bool {
+    program <= 8 || (program >= 10 && program <= 13) || (program >= 15 && program <= 21)
+        || program is 23 | 46 | 50 | 51 | 54 | 62 | 63 || (program >= 80 && program <= 103)
+}
+
+priv fn staff_count(tracks: [Performance], i: u64) -> u64 {
+    let t: view Performance = tracks[i]
+    if t.drums || !grand_staff(t.program) || i + 1 >= tracks.len()
+        || tracks[i+1].drums || tracks[i+1].channel != t.channel { return 1 }
+    if t.program >= 16 && t.program <= 20 && i + 2 < tracks.len() && tracks[i+2].channel == t.channel { return 3 }
+    2
+}
+
+// LRHand::needToSplit. A single interval wider than an octave is
+// sufficient, but a passage of widely spaced single notes isn't.
+priv fn wide_chord(notes: [Attack], groups: [Group]) -> bool {
+    for g in groups {
+        let low = notes[g.first].pitch
+        let high = low
+        for i in g.first + 1..g.end {
+            low = std.num.min(low, notes[i].pitch)
+            high = std.num.max(high, notes[i].pitch)
+        }
+        if high - low > 12 { return true }
+    }
+    false
+}
+
+priv fn sort_chord(mut notes: Vec<Attack>, g: Group) {
+    for i in g.first + 1..g.end {
+        let n = notes[i]
+        let j = i
+        while j > g.first && n.pitch < notes[j - 1].pitch {
+            notes[j] = notes[j - 1]
+            j -= 1
+        }
+        notes[j] = n
+    }
+}
+
+// `end` is the latest note-off in this hand, or zero if unused.
+@derive(Copy)
+priv struct Hand { end: i64 = 0, count: u16 = 0, octave: bool = false, cost: i16 = 0 }
+
+priv fn hand(notes: [Attack]) -> Hand {
+    if notes.is_empty() { return Hand {} }
+    let width = notes[notes.len() - 1].pitch - notes[0].pitch
+    let cost: i16 = if width <= 12 { 0 } else if width <= 14 { 20 } else { 100 }
+    let end = notes[0].off
+    let same = true
+    for n in notes {
+        if n.off != end { same = false }
+        end = std.num.max(end, n.off)
+    }
+    if same { cost -= 10 }
+    Hand { end, count: notes.len().to_u16(), octave: notes.len() == 2 && width == 12, cost }
+}
+
+priv fn similarity(a: Hand, b: Hand) -> i64 {
+    if (a.octave && b.octave) || (a.count == 1 && b.count == 1) { return -12 }
+    if a.count > 1 && b.count > 1 { return -5 }
+    0
+}
+
+// LRHand::findSplits. One contiguous row of states per chord, one
+// state per split between adjacent pitches (including either extreme).
+@derive(Copy)
+priv struct Split {
+    low: Hand
+    high: Hand
+    cost: i64
+    previous: u64 = 0
+    overlap_low: i64 = 0
+    overlap_high: i64 = 0
+}
+
+priv fn hand_splits(mut notes: Vec<Attack>, groups: [Group]) -> Vec<u64> fails { Error } {
+    if groups.is_empty() { return [] }
+    let states: Vec<Split> = Vec.with_capacity(notes.len() + groups.len())
+    let best: u64 = 0
+    let work: u64 = 0
+    let max_length: i64 = 0
+    for i in 0..groups.len() {
+        let g = groups[i]
+        sort_chord(mut notes, g)
+        let first = states.len()
+        let previous = if i > 0 { groups[i - 1].first + i - 1 } else { 0 }
+        // Each predecessor's intersection penalty depends only on which
+        // hands are used, not on the current split point. Compute it once.
+        for j in previous..first {
+            let pos = i
+            let k = j
+            while pos > 0 && groups[pos - 1].on + max_length > g.on {
+                if states[k].low.end > g.on { states[j].overlap_low += 10 }
+                if states[k].high.end > g.on { states[j].overlap_high += 10 }
+                k = states[k].previous
+                pos -= 1
+                work += 1
+                if work > 32000000 { fail .TooLarge }
+            }
+        }
+        max_length = std.num.max(max_length, g.longest)
+        best = first
+        for cut in g.first..=g.end {
+            let low = hand(notes[g.first..cut])
+            let high = hand(notes[cut..g.end])
+            let cost = low.cost.to_i64() + high.cost.to_i64()
+            if low.count > 0 && low.count < high.count { cost += 5 }
+            if high.count == 0 && low.count > 1 { cost += 10 }
+            let from: u64 = 0
+            let minimum: i64 = 0
+            for j in previous..first {
+                let p = states[j]
+                let value = p.cost + similarity(low, p.low) + similarity(high, p.high)
+                if low.count > 0 { value += p.overlap_low }
+                if high.count > 0 { value += p.overlap_high }
+                if j == previous || value < minimum { minimum = value; from = j }
+            }
+            states.push(Split { low, high, cost: cost + minimum, previous: from })
+            if states[states.len() - 1].cost < states[best].cost { best = states.len() - 1 }
+        }
+    }
+    let cuts = Vec.filled(groups.len(), 0u64)
+    let i = groups.len()
+    while i > 0 {
+        i -= 1
+        cuts[i] = groups[i].first + states[best].low.count.to_u64()
+        best = states[best].previous
+    }
+    cuts
+}
+
+// Keep the original attack indexes and common chord onset on both staves.
+priv fn hand_groups(notes: [Attack], groups: [Group], cuts: [u64], left: bool) -> Vec<Group> {
+    let result: Vec<Group> = []
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if left { g.end = cuts[i] } else { g.first = cuts[i] }
+        if g.first == g.end { continue }
+        g.shortest = notes[g.first].off - g.on
+        g.longest = g.shortest
+        for j in g.first + 1..g.end {
+            g.shortest = std.num.min(g.shortest, notes[j].off - g.on)
+            g.longest = std.num.max(g.longest, notes[j].off - g.on)
+        }
+        result.push(g)
+    }
+    result
+}
