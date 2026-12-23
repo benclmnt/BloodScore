@@ -1,0 +1,610 @@
+namespace ms_score
+
+// Adding, removing and moving staves (Score::insertStaff, removeStaff, sortStaves). Every segment and
+// measure has a row of slots by staff, so all of these build the rows anew in one pass over the score.
+
+/// In an order of staves: one that wasn't there before.
+pub const NEW_STAFF: u64 = 18446744073709551615
+
+/// What a rearrangement replaced. `Score.swap_staves` puts it back and keeps the present state in its
+/// place, so the same value undoes and redoes the change, with everything placed on new staves since.
+pub struct StaffState {
+    parts: Vec<Part>
+    staves: Vec<Staff>
+    system_object_staves: Vec<u64>
+    tracks: Vec<ItemId>
+    measure_staves: Vec<MeasureStaff>
+    /// Where the rows of every segment and measure start.
+    segment_rows: Vec<u32>
+    bar_rows: Vec<u32>
+    /// Tracks of items on staves that moved, and end tracks of spanners.
+    item_tracks: Vec<(ItemId, u16)>
+    end_tracks: Vec<(u64, u16)>
+    /// `Score.brackets` as it was.
+    brackets: Vec<Bracket>
+}
+
+pub fn Score.swap_staves(mut s: Score, mut st: StaffState) {
+    let parts = std.mem.replace(mut s.parts, std.mem.take(mut st.parts))
+    st.parts = parts
+    let staves = std.mem.replace(mut s.staves, std.mem.take(mut st.staves))
+    st.staves = staves
+    let system = std.mem.replace(mut s.system_object_staves, std.mem.take(mut st.system_object_staves))
+    st.system_object_staves = system
+    let tracks = std.mem.replace(mut s.tracks, std.mem.take(mut st.tracks))
+    st.tracks = tracks
+    let rows = std.mem.replace(mut s.measure_staves, std.mem.take(mut st.measure_staves))
+    st.measure_staves = rows
+    for i in 0..st.segment_rows.len() {
+        let row = s.segments[i].row
+        s.segments[i].row = st.segment_rows[i]
+        st.segment_rows[i] = row
+    }
+    for i in 0..st.bar_rows.len() {
+        let row = s.bars[i].row
+        s.bars[i].row = st.bar_rows[i]
+        st.bar_rows[i] = row
+    }
+    for i in 0..st.item_tracks.len() {
+        let (id, track) = st.item_tracks[i]
+        st.item_tracks[i].1 = s.items[id.index()].track
+        s.items[id.index()].track = track
+    }
+    for i in 0..st.end_tracks.len() {
+        let (at, track) = st.end_tracks[i]
+        st.end_tracks[i].1 = s.spans[at].track2
+        s.spans[at].track2 = track
+    }
+    s.swap_bracket_rows(mut st.brackets)
+}
+
+fn Score.swap_bracket_rows(mut s: Score, mut rows: Vec<Bracket>) {
+    for i in 0..rows.len() {
+        let b = s.brackets[i]
+        s.brackets[i] = rows[i]
+        rows[i] = b
+    }
+}
+
+/// Text and lines that hold for the whole system: they show at the top, and on `system_object_staves`.
+pub fn Score.is_system_object(s: Score, id: ItemId) -> bool {
+    match s.kind(id) {
+        .TempoText | .SystemText | .RehearsalMark | .TripletFeel | .GradualTempoChange | .Volta | .Jump | .Marker
+            | .PlayCountText | .LayoutBreak | .SystemDivider => true
+        .Textline => s.get_bool(id, .SystemFlag)
+        _ => false
+    }
+}
+
+fn Score.in_frame(s: Score, id: ItemId) -> bool {
+    let i = s.parent(id)
+    while i.ok() {
+        if s.kind(i).is_box() { return true }
+        i = s.parent(i)
+    }
+    false
+}
+
+/// Arranges the staves: `order` has the old index of every new staff, or `NEW_STAFF`. `Staff.part` must
+/// index the new `parts`, whose staves stand together. Items on staves left out keep no track.
+fn Score.arrange(mut s: Score, move parts: Vec<Part>, move staves: Vec<Staff>, order: [u64]) -> StaffState {
+    let old = s.staves.len()
+    let to: Vec<u64> = []
+    for _ in 0..old { to.push(NEW_STAFF) }
+    let kept: u64 = 0
+    for i in 0..order.len() {
+        if order[i] == NEW_STAFF { continue }
+        to[order[i]] = i
+        kept += 1
+    }
+    let moved = false
+    for i in 0..old { if to[i] != i { moved = true } }
+    let sorted = kept == old && order.len() == old
+    let st = StaffState {
+        parts, staves, system_object_staves: [], tracks: [], measure_staves: [],
+        segment_rows: [], bar_rows: [], item_tracks: [], end_tracks: [], brackets: s.brackets.clone(),
+    }
+    for p in 0..st.parts.len() {
+        st.parts[p].staff = 0
+        st.parts[p].staves = 0
+    }
+    for i in 0..st.staves.len() {
+        let p = st.staves[i].part
+        if st.parts[p].staves == 0 { st.parts[p].staff = i }
+        st.parts[p].staves += 1
+    }
+    // Objects for the whole system keep their places when staves only change places.
+    for staff in s.system_object_staves {
+        if sorted { st.system_object_staves.push(staff) }
+        else if to[staff] != NEW_STAFF { st.system_object_staves.push(to[staff]) }
+    }
+    for i in 0..s.segments.len() {
+        st.segment_rows.push(st.tracks.len().to_u32())
+        let from = s.segments[i].row.to_u64()
+        for k in order {
+            for v in 0..VOICES { st.tracks.push(if k == NEW_STAFF { NO_ITEM } else { s.tracks[from + k * VOICES + v] }) }
+        }
+    }
+    let is_bar: Vec<bool> = []
+    for _ in 0..s.bars.len() { is_bar.push(false) }
+    for item in s.items { if item.kind is .Measure { is_bar[item.data.to_u64()] = true } }
+    for i in 0..s.bars.len() {
+        st.bar_rows.push(st.measure_staves.len().to_u32())
+        if !is_bar[i] { continue }
+        let from = s.bars[i].row.to_u64()
+        for k in order { st.measure_staves.push(if k == NEW_STAFF { MeasureStaff {} } else { s.measure_staves[from + k] }) }
+    }
+    if moved {
+        for i in 1..s.items.len() {
+            let track = s.items[i].track
+            let kind = s.items[i].kind
+            if track == NO_TRACK || kind is .Segment | .Measure || kind.is_box() { continue }
+            let staff = track.to_u64() / VOICES
+            if staff >= old || to[staff] == staff { continue }
+            let id: ItemId = std.arena.Ordinal.of(i)
+            if (staff == 0 || sorted && s.system_object_staves.contains(staff)) && s.is_system_object(id) { continue }
+            if staff == 0 && s.in_frame(id) { continue }
+            let new = if to[staff] == NEW_STAFF { NO_TRACK } else { (to[staff] * VOICES).to_u16() + track % 4 }
+            st.item_tracks.push((id, new))
+            if !kind.is_spanner() { continue }
+            let at = s.items[i].data.to_u64()
+            let track2 = s.spans[at].track2
+            if track2 == NO_TRACK { continue }
+            let staff2 = track2.to_u64() / VOICES
+            if staff2 < old && to[staff2] != NEW_STAFF {
+                st.end_tracks.push((at, (to[staff2] * VOICES).to_u16() + track2 % 4))
+            }
+        }
+    }
+    s.swap_staves(mut st)
+    st
+}
+
+/// Everything that goes when `count` staves from `first` on are removed and that hangs from a segment,
+/// a measure or the score rather than from a slot of those staves. Remove these first, then the staves.
+pub fn Score.items_on_staves(s: Score, first: u64, count: u64) -> Vec<ItemId> {
+    let out: Vec<ItemId> = []
+    let next = first + count
+    // System objects at the top stay there, unless the staff that comes to the top has its own.
+    let keep = first == 0 && next < s.staves.len() && !s.system_object_staves.contains(next)
+    for id in s.spanners { if s.goes_with(id, first, next, keep) { out.push(id) } }
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) { continue }
+        s.children_on(m, first, next, keep, mut out)
+        let seg = s.measure(m).first_seg
+        while seg.ok() {
+            s.children_on(seg, first, next, keep, mut out)
+            seg = s.segment(seg).next
+        }
+    }
+    out
+}
+
+fn Score.goes_with(s: Score, id: ItemId, first: u64, next: u64, keep: bool) -> bool {
+    if s.track(id) == NO_TRACK.to_u64() { return false }
+    let staff = s.staff_of(id)
+    staff >= first && staff < next && !(keep && staff == 0 && s.is_system_object(id))
+}
+
+fn Score.children_on(s: Score, parent: ItemId, first: u64, next: u64, keep: bool, mut out: Vec<ItemId>) {
+    let c = s.first_child(parent)
+    while c.ok() {
+        if s.goes_with(c, first, next, keep) { out.push(c) }
+        c = s.next(c)
+    }
+}
+
+fn Score.same_order(s: Score) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..s.staves.len() { order.push(i) }
+    order
+}
+
+/// Adds a part before part `at`, with `staves` plain staves. Give each its type and clef afterwards.
+pub fn Score.insert_part(mut s: Score, at: u64, move part: Part, staves: u64) -> StaffState {
+    let parts = s.parts.clone()
+    let list = s.staves.clone()
+    let order = s.same_order()
+    let first = if at < parts.len() { parts[at].staff } else { list.len() }
+    if part.id == 0 {
+        part.id = 1
+        for p in parts { if p.id >= part.id { part.id = p.id + 1 } }
+    }
+    let id: u64 = 1
+    for staff in list { if staff.id >= id { id = staff.id + 1 } }
+    for i in 0..list.len() { if list[i].part >= at { list[i].part += 1 } }
+    insert_at(mut parts, at, part)
+    for i in 0..staves {
+        let staff = Staff { id: id + i, part: at }
+        staff.types.push(At { tick: FRACTION_ZERO, value: StaffType {} })
+        insert_at(mut list, first + i, staff)
+        insert_at(mut order, first + i, NEW_STAFF)
+    }
+    s.arrange(parts, list, order)
+}
+
+/// Adds a staff to a part, before its staff `at`.
+pub fn Score.insert_staff(mut s: Score, part: u64, at: u64, move staff: Staff) -> StaffState {
+    let list = s.staves.clone()
+    let order = s.same_order()
+    if staff.id == 0 {
+        staff.id = 1
+        for old in list { if old.id >= staff.id { staff.id = old.id + 1 } }
+    }
+    staff.part = part
+    if staff.types.is_empty() { staff.types.push(At { tick: FRACTION_ZERO, value: StaffType {} }) }
+    insert_at(mut list, s.parts[part].staff + at, staff)
+    insert_at(mut order, s.parts[part].staff + at, NEW_STAFF)
+    let parts = s.parts.clone()
+    s.arrange(parts, list, order)
+}
+
+/// Removes staves; parts left without any go too when `parts` is set. See `items_on_staves`.
+pub fn Score.remove_staves(mut s: Score, first: u64, count: u64, parts: bool) -> StaffState {
+    let brackets = s.brackets.clone()
+    let moved = s.shorten_brackets(first, first + count)
+    let list: Vec<Staff> = []
+    let order: Vec<u64> = []
+    for i in 0..s.staves.len() {
+        if i >= first && i < first + count { continue }
+        list.push(s.staves[i].clone())
+        order.push(i)
+    }
+    if first + count < s.staves.len() {
+        for (from, column, span) in moved {
+            let b = s.create(.BracketItem, 0)
+            let at = s.at(b)
+            s.brackets[at] = Bracket { ty: s.brackets[s.at(s.staves[from].brackets[column])].ty, column: column.to_u32(), span }
+            s.put_bracket(mut list, first, column, b)
+        }
+    }
+    let left: Vec<Part> = []
+    let renumber: Vec<u64> = []
+    for p in 0..s.parts.len() {
+        renumber.push(left.len())
+        let from = s.parts[p].staff
+        let end = from + s.parts[p].staves
+        if parts && from >= first && end <= first + count && end > from { continue }
+        left.push(s.parts[p].clone())
+    }
+    for i in 0..list.len() { list[i].part = renumber[list[i].part] }
+    let st = s.arrange(left, list, order)
+    st.brackets = brackets
+    st
+}
+
+pub fn Score.remove_part(mut s: Score, part: u64) -> StaffState {
+    s.remove_staves(s.parts[part].staff, s.parts[part].staves, true)
+}
+
+/// Puts the staves in a new order, and the parts in that of their first staves.
+pub fn Score.reorder_staves(mut s: Score, order: [u64]) -> StaffState {
+    let parts: Vec<Part> = []
+    let list: Vec<Staff> = []
+    let renumber: Vec<u64> = []
+    for _ in 0..s.parts.len() { renumber.push(NEW_STAFF) }
+    for i in order {
+        let p = s.staves[i].part
+        if renumber[p] == NEW_STAFF {
+            renumber[p] = parts.len()
+            parts.push(s.parts[p].clone())
+        }
+        let staff = s.staves[i].clone()
+        staff.part = renumber[p]
+        list.push(staff)
+    }
+    s.arrange(parts, list, order)
+}
+
+// ---------------------------------------------------------------- brackets
+
+/// Takes staves `first..end` out of the spans of brackets from above them (Score::adjustBracketsDel), and
+/// returns, as (staff, column, span), those that start on one of them and go on below.
+fn Score.shorten_brackets(mut s: Score, first: u64, end: u64) -> Vec<(u64, u64, u32)> {
+    let below: Vec<(u64, u64, u32)> = []
+    for i in 0..end {
+        for column in 0..s.staves[i].brackets.len() {
+            let at = s.at(s.staves[i].brackets[column])
+            let span = s.brackets[at].span.to_u64()
+            if span == 0 || i + span <= first { continue }
+            if i < first {
+                s.brackets[at].span = (if i + span >= end { span - (end - first) } else { first - i }).to_u32()
+            } else if i + span >= end && end < s.staves.len() {
+                below.push((i, column, (span - (end - i)).to_u32()))
+            }
+        }
+    }
+    below
+}
+
+fn Score.no_bracket(mut s: Score, column: u64) -> ItemId {
+    let b = s.create(.BracketItem, 0)
+    let at = s.at(b)
+    s.brackets[at] = Bracket { ty: .NoBracket, column: column.to_u32() }
+    b
+}
+
+/// Drops the empty columns at the end.
+fn Score.clean_brackets(s: Score, mut staff: Staff) {
+    while staff.brackets.len() > 0 && s.brackets[s.at(staff.brackets[staff.brackets.len() - 1])].ty is .NoBracket {
+        staff.brackets.pop() ?? break
+    }
+}
+
+/// Puts bracket `b` on a staff in `column`, moving what overlaps it there and further out by one.
+fn Score.put_bracket(mut s: Score, mut staves: Vec<Staff>, staff: u64, column: u64, b: ItemId) {
+    let end = std.num.min(staff + s.brackets[s.at(b)].span.to_u64(), staves.len())
+    for i in staff..end {
+        let k = staves[i].brackets.len()
+        while k > column {
+            k -= 1
+            if k >= staves[i].brackets.len() { continue }
+            let at = s.at(staves[i].brackets[k])
+            if s.brackets[at].ty is .NoBracket { continue }
+            if k + 1 == staves[i].brackets.len() { staves[i].brackets.push(s.no_bracket(k)) }
+            let other = s.at(staves[i].brackets[k + 1])
+            s.brackets[at].column = (k + 1).to_u32()
+            s.brackets[other].column = k.to_u32()
+            staves[i].brackets.swap(k, k + 1)
+            s.clean_brackets(mut staves[i])
+        }
+    }
+    while staves[staff].brackets.len() <= column { staves[staff].brackets.push(s.no_bracket(staves[staff].brackets.len())) }
+    staves[staff].brackets[column] = b
+    s.clean_brackets(mut staves[staff])
+}
+
+pub fn Score.add_bracket(mut s: Score, staff: u64, column: u64, ty: BracketType, span: u64) {
+    let b = s.create(.BracketItem, 0)
+    let at = s.at(b)
+    s.brackets[at] = Bracket { ty, column: column.to_u32(), span: span.to_u32() }
+    let staves = std.mem.take(mut s.staves)
+    s.put_bracket(mut staves, staff, column, b)
+    s.staves = staves
+}
+
+/// The brackets and bar lines of every staff, for `Score.swap_brackets` to flip like `swap_staves`.
+pub struct BracketState {
+    staves: Vec<(Vec<ItemId>, bool)>
+    rows: Vec<Bracket>
+}
+
+pub fn Score.swap_brackets(mut s: Score, mut st: BracketState) {
+    for i in 0..st.staves.len() {
+        let list = std.mem.replace(mut s.staves[i].brackets, std.mem.take(mut st.staves[i].0))
+        st.staves[i].0 = list
+        let span = s.staves[i].bar_line_span
+        s.staves[i].bar_line_span = st.staves[i].1
+        st.staves[i].1 = span
+    }
+    s.swap_bracket_rows(mut st.rows)
+}
+
+/// Sets brackets and bar lines through staves as a score order wants them (ScoreOrder::setBracketsAndBarlines).
+/// Braces and what they span stay.
+pub fn Score.set_order_brackets(mut s: Score, order: ScoreOrder) -> BracketState {
+    let state = BracketState { staves: [], rows: s.brackets.clone() }
+    for staff in s.staves { state.staves.push((staff.brackets.clone(), staff.bar_line_span)) }
+    if order.groups.len() == 0 { return state }
+    let section = ""
+    let run_on = false
+    let last_thin = false
+    let instrument: Option<u64> = .None
+    // The staff before, if a bar line may run on from it.
+    let before: Option<u64> = .None
+    let thick: Option<u64> = .None
+    let thick_span: u64 = 0
+    let thin: Option<u64> = .None
+    let thin_span: u64 = 0
+    for p in 0..s.parts.len() {
+        let .Some(row) = find_template(s.parts[p].instrument_at(FRACTION_ZERO).id) else { continue }
+        let f = INSTRUMENT_ROWS[row].split("\t")
+        let family = order.family_of(f[Column.Id.index()], f[Column.Family.index()], s.parts[p].soloist)
+        let g = match order.group_of(family, f[Column.Group.index()]) {
+            .Some(i) => order.groups[i].clone()
+            .None => OrderGroup {}
+        }
+        let several = f[Column.Staves.index()].contains(";")
+        let brace: u64 = 0
+        let first = s.parts[p].staff
+        let count = s.parts[p].staves
+        for i in first..first + count {
+            for column in 0..s.staves[i].brackets.len() {
+                let at = s.at(s.staves[i].brackets[column])
+                if s.brackets[at].ty is .Brace { brace = std.num.max(brace, std.num.max(s.brackets[at].span, 1).to_u64() - 1) }
+                if brace == 0 { s.staves[i].brackets[column] = s.no_bracket(column) }
+            }
+            let staff = std.mem.replace(mut s.staves[i], Staff {})
+            s.clean_brackets(mut staff)
+            s.staves[i] = staff
+            if brace == 0 { s.staves[i].bar_line_span = false } else { brace -= 1 }
+
+            if (section.is_empty() || g.section != section) && s.parts.len() > 1 {
+                if thick is .Some(at) && thick_span > 1 { s.add_bracket(at, 0, .Normal, thick_span) }
+                if i == first {
+                    thick = if g.bracket { .Some(i) } else { .None }
+                    thick_span = 0
+                }
+            }
+            if g.bracket && i == first { thick_span += count }
+            if instrument != .Some(row) {
+                if thin is .Some(at) && thin_span > 1 { s.add_bracket(at, 1, .Square, thin_span) }
+                thin = if g.thin_bracket && !(several && i > first) { .Some(i) } else { .None }
+                thin_span = 0
+            }
+            if several { before = .None } else {
+                if g.thin_bracket && i == first { thin_span += count }
+                if before is .Some(b) { s.staves[b].bar_line_span = run_on && !section.is_empty() && g.section == section }
+                before = .Some(i)
+            }
+            section = g.section.clone()
+            run_on = g.bar_line_span
+            last_thin = g.thin_bracket
+        }
+        instrument = .Some(row)
+    }
+    if thick is .Some(at) && thick_span > 1 { s.add_bracket(at, 0, .Normal, thick_span) }
+    if thin is .Some(at) && thin_span > 1 && last_thin { s.add_bracket(at, 1, .Square, thin_span) }
+    state
+}
+
+// ---------------------------------------------------------------- filling new staves
+
+/// A copy of an item with its settings, not placed anywhere: without its children, ties, tuplet and link.
+pub fn Score.duplicate(mut s: Score, id: ItemId) -> ItemId {
+    let kind = s.kind(id)
+    let new = s.create(kind, s.track(id))
+    s.items[new.index()].sub = s.items[id.index()].sub
+    s.items[new.index()].flags = s.items[id.index()].flags & GENERATED
+    let p = s.items[id.index()].props
+    while p != 0 {
+        let pid = s.props[p.to_u64()].pid
+        let value = s.props[p.to_u64()].value.clone()
+        s.put(new, pid, value)
+        p = s.props[p.to_u64()].next
+    }
+    let from = s.at(id)
+    let to = s.at(new)
+    match payload_of(kind) {
+        .None | .Segment | .Measure => {}
+        .ChordRest => {
+            s.chord_rests[to] = s.chord_rests[from].clone()
+            s.chord_rests[to].notes = 0
+            s.chord_rests[to].tuplet = NO_ITEM
+            s.chord_rests[to].tuplet_next = NO_ITEM
+            s.chord_rests[to].beam = NO_ITEM
+        }
+        .Note => {
+            let n = s.notes[from].clone()
+            n.accidental = NO_ITEM
+            n.tie_for = NO_ITEM
+            n.tie_back = NO_ITEM
+            n.spanners_back = NO_ITEM
+            s.notes[to] = n
+        }
+        .Spanner => {
+            let line = s.spans[from].clone()
+            line.start = NO_ITEM
+            line.end = NO_ITEM
+            line.next_back = NO_ITEM
+            s.spans[to] = line
+        }
+        .Tuplet => {
+            let t = s.tuplets[from].clone()
+            t.tuplet = NO_ITEM
+            t.tuplet_next = NO_ITEM
+            t.first_el = NO_ITEM
+            t.last_el = NO_ITEM
+            s.tuplets[to] = t
+        }
+        .Clef => s.clefs[to] = s.clefs[from].clone()
+        .KeySig => s.key_sigs[to] = s.key_sigs[from].clone()
+        .TimeSig => s.time_sigs[to] = s.time_sigs[from].clone()
+        .BarLine => s.bar_lines[to] = s.bar_lines[from].clone()
+        .Harmony => s.harmonies[to] = s.harmonies[from].clone()
+        .FretDiagram => s.fret_diagrams[to] = s.fret_diagrams[from].clone()
+        .FiguredBass => s.figured_basses[to] = s.figured_basses[from]
+        .FiguredBassItem => s.figured_bass_items[to] = s.figured_bass_items[from].clone()
+        .TextActions => s.text_actions[to] = s.text_actions[from].clone()
+        .Ambitus => s.ambituses[to] = s.ambituses[from]
+        .Image => s.images[to] = s.images[from].clone()
+        .Bracket => s.brackets[to] = s.brackets[from]
+        .StaffTypeChange => s.staff_type_changes[to] = s.staff_type_changes[from].clone()
+    }
+    new
+}
+
+/// Rests that fill measure `m` in a track that has nothing yet.
+pub fn Score.fill_with_rests(mut s: Score, m: ItemId, track: u64) {
+    let ticks = s.measure(m).ticks
+    let one = Fraction { num: 1, den: 1 }
+    let list: Vec<Duration> = if s.measure(m).timesig == ticks { [Duration.new(.VMeasure, 0)] }
+        else { s.rhythmic_durations(m, ticks, true, FRACTION_ZERO, s.measure(m).timesig, 0, one) }
+    let at = FRACTION_ZERO
+    for d in list {
+        let rest = s.create(.Rest, track)
+        let row = s.at(rest)
+        s.chord_rests[row].ty = d.ty
+        s.chord_rests[row].dots = d.dots.to_u8()
+        s.chord_rests[row].ticks = if d.ty is .VMeasure { ticks } else { d.fraction() }
+        let seg = s.get_segment(m, SEG_CHORD_REST, at)
+        s.add(seg, rest)
+        at = at.add(s.chord_rests[row].ticks)
+    }
+}
+
+/// Gives new staves the rests, time signatures and bar lines every staff has (Measure::cmdAddStaves). Do
+/// it right after `insert_part` or `insert_staff`, whose state then covers undoing it.
+pub fn Score.fill_staves(mut s: Score, first: u64, count: u64) {
+    let one = Fraction { num: 1, den: 1 }
+    for i in 0..s.measures.len() {
+        let m = s.measures[i]
+        if !(s.kind(m) is .Measure) { continue }
+        let sigs = s.find_segment(m, SEG_TIME_SIG, FRACTION_ZERO)
+        let lines = s.find_segment(m, SEG_END_BAR_LINE, s.measure(m).ticks)
+        let sig = if sigs.ok() { s.first_in(sigs) } else { NO_ITEM }
+        let line = if lines.ok() { s.first_in(lines) } else { NO_ITEM }
+        for staff in first..first + count {
+            s.fill_with_rests(m, staff * VOICES)
+            if sig.ok() && s.time_sigs[s.at(sig)].stretch == one {
+                let new = s.duplicate(sig)
+                s.items[new.index()].track = (staff * VOICES).to_u16()
+                s.add(sigs, new)
+            }
+            if line.ok() && !s.is_generated(line) {
+                let new = s.duplicate(line)
+                s.items[new.index()].track = (staff * VOICES).to_u16()
+                s.bar_lines[s.at(new)].span = s.staves[staff].bar_line_span
+                s.add(lines, new)
+            }
+        }
+    }
+}
+
+/// The first element of a segment that isn't made by layout.
+fn Score.first_in(s: Score, seg: ItemId) -> ItemId {
+    for t in 0..s.ntracks() {
+        let e = s.el(seg, t)
+        if e.ok() && !s.is_generated(e) { return e }
+    }
+    NO_ITEM
+}
+
+/// Gives a new staff the key signatures of `from`, transposed for its instrument (Score::adjustKeySigs).
+pub fn Score.copy_keys(mut s: Score, from: u64, to: u64) {
+    for i in 0..s.staves[from].keys.len() {
+        let tick = s.staves[from].keys[i].tick
+        let id = s.staves[from].keys[i].value
+        if s.instrument(to, tick).use_drumset { continue }
+        let m = s.measure_at(tick)
+        let new = s.duplicate(id)
+        s.items[new.index()].track = (to * VOICES).to_u16()
+        let at = s.at(new)
+        let by = s.instrument(to, tick).transpose
+        let concert = s.key_sigs[at].concert
+        s.key_sigs[at].key = if s.key_sigs[at].is_atonal() || by.is_zero() { concert }
+            else { transpose_key(concert, by.flipped(), s.part_of(to).prefer_sharp_flat) }
+        let seg = s.get_segment(m, SEG_KEY_SIG, tick.sub(s.measure(m).tick))
+        s.add(seg, new)
+    }
+}
+
+/// Adds a part for an instrument template before part `at`, with staves filled with rests (Score::appendPart).
+pub fn Score.insert_template(mut s: Score, at: u64, t: InstrumentTemplate) -> StaffState {
+    let i = t.instrument
+    let name = if i.long_names.is_empty() { i.track_name.clone() } else { i.long_names[0].text.clone() }
+    let part = Part { name, instruments: [At { tick: Fraction.new(-1, 1), value: i.clone() }] }
+    let count = t.staves.len()
+    let st = s.insert_part(at, part, count)
+    let first = s.parts[at].staff
+    for k in 0..count {
+        let from = t.staves[k]
+        s.staves[first + k].types[0].value = t.staff_type.clone()
+        s.staves[first + k].types[0].value.lines = from.lines
+        s.staves[first + k].default_clef = from.clef
+        s.staves[first + k].bar_line_span = from.bar_line_span
+        if !(from.bracket is .NoBracket) { s.add_bracket(first + k, 0, from.bracket, std.num.max(from.bracket_span, 1).to_u64()) }
+    }
+    s.fill_staves(first, count)
+    st
+}
