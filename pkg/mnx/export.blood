@@ -1,0 +1,465 @@
+namespace ms_mnx
+
+// Writes MNX (importexport/mnx/internal/export). The parts are written first, since ids are given out as they are met,
+// and what of them goes elsewhere in the document is put together at the end.
+
+@derive(Copy)
+pub struct ExportOptions {
+    /// Where ids for what has none come from.
+    pub ids: ms_mscx.SaveMode
+    pub beams: bool = true
+}
+
+pub enum ExportError {
+    /// No part but tablature, which MNX doesn't have yet.
+    NoParts
+}
+
+/// Chords and rests of a beam.
+@derive(Copy)
+struct Beamed {
+    /// Where they are in `Exporter.links`, and how many.
+    first: u32 = 0
+    count: u32 = 0
+}
+
+@derive(Copy)
+struct Ending {
+    measures: i32 = 0
+    open: bool = false
+}
+
+struct Exporter {
+    o: ExportOptions
+    ids: Vec<ms_score.Eid>
+    last_id: u64
+    /// By row of the chord or rest that starts it.
+    beams: Vec<Beamed>
+    links: Vec<ms_score.ItemId> = []
+    /// The clefs the first measure starts with, by staff.
+    header: Vec<Option<ms_score.ClefType>> = []
+    /// Notes of the chords that aren't in the order they are laid out in.
+    orders: Map<ms_score.ItemId, Vec<ms_score.ItemId>> = Map.new()
+    /// Slurs by the row of the chord they start at, in order.
+    slurs: Vec<(u64, ms_score.ItemId, ms_score.ItemId)> = []
+    /// Where music goes on after a jump.
+    jumps: Vec<ms_score.Jump> = []
+    /// Verses, and drums with their names.
+    verses: Set<i32> = Set.new()
+    sounds: Map<u64, str> = Map.new()
+    /// The tuplets around what is being written.
+    open: Vec<ms_score.ItemId> = []
+    /// Chords whose grace notes are written.
+    graced: Set<ms_score.ItemId> = Set.new()
+    part: u64 = 0
+    /// The measure and staff (within the part) being written.
+    measure: ms_score.ItemId = ms_score.NO_ITEM
+    staff: u64 = 0
+    beams_out: Writer = Writer {}
+    has_beams: bool = false
+}
+
+/// What the end of a measure looks like (`Measure::endBarLine`).
+@derive(Copy)
+struct EndLine {
+    ty: ms_score.BarLineType = .Normal
+    item: ms_score.ItemId = ms_score.NO_ITEM
+    staff: u64 = 0
+    laid_out: bool = false
+}
+
+pub fn encode(s: ms_score.Score, o: ExportOptions) -> Vec<u8> fails { ExportError } {
+    let layout = ms_layout.lay_out(s)
+    let x = Exporter { o, ids: s.eids.clone(), last_id: ms_mscx.max_eid(s), beams: [Beamed {} for _ in 0..s.chord_rests.len()] }
+    while x.ids.len() < s.items.len() { x.ids.push(ms_score.NO_EID) }
+    // Scores have an id of their own from the start.
+    if x.ids[0] == ms_score.NO_EID { let _ = x.id(ms_score.NO_ITEM) }
+    let ends = x.index_layout(s, layout)
+    x.header = layout.header_clefs(s)
+    x.jumps = s.repeat_list(true).jumps()
+    let m = s.first_measure()
+    while m.ok() {
+        let _ = x.id(m)
+        m = s.next_measure(m)
+    }
+    let first = if s.first_measure().ok() { s.measure(s.first_measure()).tick } else { ms_score.FRACTION_ZERO }
+    let shown: Vec<bool> = [true for _ in 0..s.parts.len()]
+    for i in 0..s.parts.len() {
+        for staff in s.parts[i].staff..s.parts[i].staff + s.parts[i].staves { if s.staff_type(staff, first).is_tab() { shown[i] = false } }
+    }
+    if !shown.contains(true) { fail .NoParts }
+    x.index_slurs(s)
+    let ottavas = index_ottavas(s, shown)
+    let names: Vec<str> = []
+    let parts = Writer { depth: 2 }
+    for i in 0..s.parts.len() {
+        if !shown[i] {
+            names.push("")
+            continue
+        }
+        // Parts have no id that is kept.
+        names.push(ms_mscx.eid_text(o.ids.next_eid(mut x.last_id)))
+        x.part = i
+        x.write_part(mut parts, s, names[i], ottavas)
+    }
+
+    let w = Writer {}
+    w.open('{')
+    x.write_global(mut w, s, ends)
+    w.array("layouts")
+    w.entry()
+    w.array("content")
+    write_layout(mut w, s, shown, names)
+    w.end_array()
+    w.str("id", "full-score")
+    w.end()
+    w.end_array()
+    w.object("mnx")
+    w.object("_x")
+    w.object("schemaVersion")
+    w.str("value", SCHEMA)
+    w.end()
+    w.end()
+    if o.beams {
+        w.object("support")
+        w.bool("useBeams", true)
+        w.end()
+    }
+    w.int("version", VERSION)
+    w.end()
+    w.array("parts")
+    x.append_with_slurs(mut w, s, parts)
+    w.end_array()
+    w.end()
+    std.bytes.Bytes.into_vec(w.buf)
+}
+
+// ---------------------------------------------------------------- what is where
+
+/// The id of an item, a new one if it has none.
+fn Exporter.id(mut x: Exporter, item: ms_score.ItemId) -> str {
+    let at = item.index()
+    if x.ids[at] == ms_score.NO_EID { x.ids[at] = x.o.ids.next_eid(mut x.last_id) }
+    ms_mscx.eid_text(x.ids[at])
+}
+
+/// Notes what the layout decides: beams, the order of notes, and the bar line each measure ends with.
+fn Exporter.index_layout(mut x: Exporter, s: ms_score.Score, layout: ms_layout.Layout) -> Vec<EndLine> {
+    let ends: Vec<EndLine> = [EndLine {} for _ in 0..s.measures.len()]
+    for n in 0..layout.bars.len() {
+        let bar = layout.bars[n]
+        if bar.frame { continue }
+        for k in 0..bar.beams.len() {
+            let beam = bar.beams[k]
+            if beam.strokes != 0 || beam.count == 0 || !bar.has_beam(s, beam) { continue }
+            let cr = bar.crs[bar.links[beam.first].cr].item
+            if !cr.ok() { continue }
+            x.beams[s.at(cr)] = Beamed { first: x.links.len().to_u32(), count: beam.count }
+            for i in 0..beam.count { x.links.push(bar.crs[bar.links[beam.first + i].cr].item) }
+        }
+        for cr in bar.crs {
+            if cr.count < 2 || !cr.item.ok() || !(s.kind(cr.item) is .Chord) { continue }
+            let note = s.first_child(cr.item)
+            for i in cr.notes..cr.notes + cr.count {
+                if bar.els[i].item != note {
+                    x.orders.insert(cr.item, [bar.els[k].item for k in cr.notes..cr.notes + cr.count])
+                    break
+                }
+                note = s.next(note)
+            }
+        }
+        // The measures under a multimeasure rest have no bar line of their own but what the file gives them.
+        if bar.mmrest > 0 { continue }
+        for e in bar.els {
+            if !(e.kind is .BarLine) || e.seg == ms_layout.NONE || bar.segs[e.seg].ty != ms_score.SEG_END_BAR_LINE { continue }
+            let at = s.measure(bar.item).index.to_u64()
+            ends[at] = EndLine { ty: ms_score.BarLineType.from_int(e.sub) ?? .Normal, item: e.item, staff: e.staff.to_u64(), laid_out: true }
+            break
+        }
+    }
+    ends
+}
+
+fn Exporter.index_slurs(mut x: Exporter, s: ms_score.Score) {
+    for id in s.lines_found() {
+        if !(s.kind(id) is .Slur) { continue }
+        let (from, to) = (s.line_start(id), s.line_end(id))
+        if !from.ok() || !to.ok() { continue }
+        if starts_before(s, from, to) { x.slurs.push((s.at(from), id, to)) }
+        else if starts_before(s, to, from) { x.slurs.push((s.at(to), id, from)) }
+    }
+    x.slurs.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// Whether a slur between two chords or rests starts at `a` (`findFirstChordRest`).
+fn starts_before(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> bool {
+    let (at, to) = (s.tick(a), s.tick(b))
+    if at != to { return at < to }
+    if !(s.kind(a) is .Chord) || !(s.kind(b) is .Chord) { return false }
+    let (p, q) = (s.chord_rest(a).grace, s.chord_rest(b).grace)
+    if p is .Normal { return q.is_after() }
+    if q is .Normal { return !p.is_after() }
+    if p.is_after() != q.is_after() { return q.is_after() }
+    let g = s.next(a)
+    while g.ok() && s.kind(g) is .Chord {
+        if g == b { return true }
+        g = s.next(g)
+    }
+    false
+}
+
+/// The rows of a score's notes in order, as `Chord::notes` has them.
+fn Exporter.notes_of(x: Exporter, s: ms_score.Score, chord: ms_score.ItemId) -> Vec<ms_score.ItemId> {
+    if x.orders.lookup(chord) is .Some(notes) { return notes }
+    let out: Vec<ms_score.ItemId> = []
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        out.push(note)
+        note = s.next(note)
+    }
+    out
+}
+
+// ---------------------------------------------------------------- global
+
+fn Exporter.write_global(mut x: Exporter, mut w: Writer, s: ms_score.Score, ends: [EndLine]) {
+    let endings = index_endings(s)
+    w.object("global")
+    if x.verses.len() > 0 {
+        w.object("lyrics")
+        w.array("lineOrder")
+        let lines = ["$v" for v in x.verses.items_view()]
+        lines.sort()
+        for l in lines {
+            w.item()
+            w.string(l)
+        }
+        w.end_array()
+        w.end()
+    }
+    w.array("measures")
+    let time: Option<ms_score.Fraction> = .None
+    let key: Option<i32> = .None
+    // The number the next measure has.
+    let number: i32 = 1
+    let count: i32 = 0
+    let m = s.first_measure()
+    while m.ok() {
+        let info = s.measure(m)
+        let next = s.next_measure(m)
+        count += 1
+        w.entry()
+        let line = bar_line(s, m, ends[info.index.to_u64()])
+        if line != (if next.ok() { "regular" } else { "final" }) {
+            w.object("barline")
+            w.str("type", line)
+            w.end()
+        }
+        if endings.lookup(m) is .Some(e) {
+            w.object("ending")
+            w.int("duration", e.0.measures.to_i64())
+            if !e.1.is_empty() {
+                w.array("numbers")
+                for n in e.1 {
+                    w.item()
+                    w.buf.push_i64(n.to_i64())
+                }
+                w.end_array()
+            }
+            w.bool("open", e.0.open)
+            w.end()
+        }
+        // Signs belong to the whole measure: they stand at its end, a segno at its start.
+        let (fine, segno) = (false, false)
+        let jump = ""
+        let c = s.first_child(m)
+        while c.ok() {
+            if s.kind(c) is .Jump && jump.is_empty() {
+                jump = match s.jump_type(c) { .DsAlFine => "dsalfine", .Dss => "segno", _ => "" }
+            } else if s.kind(c) is .Marker {
+                let ty = ms_score.MarkerType.at(s.item(c).sub.to_u64()) ?? .User
+                fine = fine || ty is .Fine
+                segno = segno || ty is .Segno | .Varsegno
+            }
+            c = s.next(c)
+        }
+        if fine {
+            w.object("fine")
+            w.place("location", info.ticks.reduced())
+            w.end()
+        }
+        w.str("id", x.id(m))
+        if !jump.is_empty() {
+            w.object("jump")
+            w.place("location", info.ticks.reduced())
+            w.str("type", jump)
+            w.end()
+        }
+        if !s.staves.is_empty() {
+            let fifths = s.concert_key(0, info.tick)
+            if key != .Some(fifths) {
+                w.object("key")
+                w.int("fifths", fifths.to_i64())
+                w.end()
+            }
+            key = .Some(fifths)
+        }
+        if starts_count(s, m) { number = 1 }
+        number += info.no_offset
+        let shown = if s.is_anacrusis(m) { 0i32 } else { number }
+        if shown != 0 { number += 1 }
+        if shown != count { w.int("number", shown.to_i64()) }
+        if info.repeat_end {
+            w.object("repeatEnd")
+            if info.repeat_count > 0 && info.repeat_count != 2 { w.int("times", info.repeat_count.to_i64()) }
+            w.end()
+        }
+        if info.repeat_start {
+            w.object("repeatStart")
+            w.end()
+        }
+        if segno {
+            w.object("segno")
+            w.place("location", ms_score.FRACTION_ZERO)
+            w.end()
+        }
+        write_tempos(mut w, s, m)
+        if time is .None || !(time ?? info.timesig).identical(info.timesig) {
+            if info.timesig.den > 0 && info.timesig.den <= 128 && 128 % info.timesig.den == 0 {
+                w.object("time")
+                w.int("count", info.timesig.num.to_i64())
+                w.int("unit", info.timesig.den.to_i64())
+                w.end()
+                time = .Some(info.timesig)
+            }
+        }
+        w.end()
+        m = next
+    }
+    w.end_array()
+    if s.parts.len() > 0 && x.sounds.len() > 0 {
+        w.object("sounds")
+        for (id, pitch) in drum_ids([p for p in x.sounds.keys_view()]) {
+            w.object(id)
+            w.int("midiNumber", pitch.to_i64())
+            w.str("name", x.sounds.lookup(pitch) ?? "")
+            w.end()
+        }
+        w.end()
+    }
+    w.end()
+}
+
+/// Whether measures are counted from one again at `m`.
+fn starts_count(s: ms_score.Score, m: ms_score.ItemId) -> bool {
+    let i = s.measure(m).index.to_u64()
+    while i > 0 {
+        i -= 1
+        let brk = s.section_break(s.measures[i])
+        if brk.ok() { return s.get_bool(brk, .StartWithMeasureOne) }
+        if s.kind(s.measures[i]) is .Measure { return false }
+    }
+    false
+}
+
+/// What MNX calls the bar line at the end of a measure.
+fn bar_line(s: ms_score.Score, m: ms_score.ItemId, end: EndLine) -> str {
+    let info = s.measure(m)
+    let item = end.item
+    let ty = end.ty
+    if !end.laid_out {
+        let seg = s.find_segment(m, ms_score.SEG_END_BAR_LINE, info.ticks)
+        if seg.ok() { item = s.el(seg, 0) }
+        if item.ok() { ty = s.bar_lines[s.at(item)].ty }
+    }
+    if item.ok() && !s.is_visible(item) { return "noBarline" }
+    let name = word(BAR_LINES, ty)
+    if !name.is_empty() && name != "regular" { return name }
+    let staff = s.staves[end.staff]
+    let (from, to) = if item.ok() { (s.bar_lines[s.at(item)].span_from, s.bar_lines[s.at(item)].span_to) } else { (staff.bar_line_from, staff.bar_line_to) }
+    if (from, to) == (2, -2) || (from, to) == (1, -1) { return "short" }
+    if staff.type_at(info.tick.add(info.ticks).sub(ms_score.FRACTION_EPS)).lines <= 1 {
+        if (from, to) == (-5, -3) { return "tick" }
+    } else if (from, to) == (-1, -7) || (from, to) == (-2, -6) { return "tick" }
+    "regular"
+}
+
+fn write_tempos(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId) {
+    let any = false
+    let seg = s.measure(m).first_seg
+    while seg.ok() {
+        let c = s.first_child(seg)
+        while c.ok() {
+            let id = c
+            c = s.next(c)
+            if !(s.kind(id) is .TempoText) { continue }
+            let rate = written_rate(s.get_str(id, .Text))
+            if rate <= 0.0 { continue }
+            if !any { w.array("tempos") }
+            any = true
+            w.entry()
+            w.int("bpm", rate.round().to_i64())
+            let at = s.segment(seg).rtick
+            if !at.is_zero() { w.place("location", at.reduced()) }
+            // Without a note in the text `toMnxNoteValue` finds the first length there that MuseScore doesn't have.
+            if ms_score.Duration.in_tempo(s.plain_text(id)) is .Some(beat) { w.duration("value", beat) } else {
+                w.object("value")
+                w.str("base", "duplexMaxima")
+                w.end()
+            }
+            w.end()
+        }
+        seg = s.next_segment(seg, ms_score.SEGS_ALL)
+    }
+    if any { w.end_array() }
+}
+
+/// The number after the first "=" that has one, 0 if none does (`TempoText::tempoBpm`).
+fn written_rate(text: str) -> f64 {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = text.find_from("=", from) ?? return 0.0
+        from = at + 1
+        let start = from
+        while start < text.len() && (text.byte(start) == ' ' || text.byte(start) >= '\t' && text.byte(start) <= '\r') { start += 1 }
+        let end = start
+        let point = false
+        while end < text.len() {
+            let c = text.byte(end)
+            if c == '.' && !point && end > start { point = true } else if c < '0' || c > '9' { break }
+            end += 1
+        }
+        if end == start { continue }
+        let number = text[start..end].clone()
+        if number.ends_with(".") { number.push("0") }
+        return std.num.parse_f64(number) ?? 0.0
+    }
+    0.0
+}
+
+/// Voltas by the measure they start at, with their numbers.
+fn index_endings(s: ms_score.Score) -> Map<ms_score.ItemId, (Ending, Vec<i32>)> {
+    let out: Map<ms_score.ItemId, (Ending, Vec<i32>)> = Map.new()
+    for id in s.lines_found() {
+        if !(s.kind(id) is .Volta) { continue }
+        let line = s.spanner(id)
+        let (first, last) = (s.measure_at(line.tick), s.measure_at(line.tick2().sub(ms_score.FRACTION_EPS)))
+        if !first.ok() || !last.ok() || s.measure(last).tick < s.measure(first).tick { continue }
+        let open = s.get_int(id, .EndHookType) == ms_score.HookType.None.to_int()
+        let numbers = if s.get(id, .VoltaEnding) is .Ints(n) { n } else { [] }
+        if out.lookup(first) is .Some(old) {
+            let all = old.1.clone()
+            for n in numbers { all.push(n) }
+            out.insert(first, (Ending { measures: old.0.measures, open }, all))
+            continue
+        }
+        let count: i32 = 1
+        let m = first
+        while m.ok() && m != last {
+            m = s.next_measure(m)
+            count += 1
+        }
+        out.insert(first, (Ending { measures: count, open }, numbers))
+    }
+    out
+}

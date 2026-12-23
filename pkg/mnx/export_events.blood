@@ -1,0 +1,513 @@
+namespace ms_mnx
+
+// The music of a voice in a measure (mnxexportsequences.cpp).
+
+enum Within {
+    Sequence
+    Grace
+    Tuplet
+    Tremolo
+}
+
+/// A voice of the measure, if it has anything. Tells whether it is just a rest that fills the measure.
+fn Exporter.write_sequence(mut x: Exporter, mut w: Writer, s: ms_score.Score, track: u64) -> Option<bool> {
+    let crs: Vec<ms_score.ItemId> = []
+    let seg = s.first_segment(x.measure, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        let id = s.el(seg, track)
+        if id.ok() { crs.push(id) }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    if crs.is_empty() { return .None }
+    let whole = crs.len() == 1 && s.kind(crs[0]) is .Rest && s.chord_rest(crs[0]).ty is .VMeasure
+    if whole && (!s.is_visible(crs[0]) || s.get_bool(crs[0], .Gap)) { return .None }
+    w.entry()
+    w.array("content")
+    if !whole { x.write_content(mut w, s, crs, .Sequence) }
+    w.end_array()
+    if whole {
+        w.object("fullMeasure")
+        w.end()
+    }
+    let staves = s.parts[x.part].staves
+    if staves > 1 { w.int("staff", x.staff.to_i64() + 1) }
+    w.str("voice", "s${x.staff + 1}v${track % ms_score.VOICES + 1}")
+    w.end()
+    .Some(whole)
+}
+
+/// Chords and rests one after the other.
+fn Exporter.write_content(mut x: Exporter, mut w: Writer, s: ms_score.Score, crs: [ms_score.ItemId], within: Within) {
+    let i: u64 = 0
+    while i < crs.len() {
+        let cr = crs[i]
+        i += 1
+        if !(within is .Grace) {
+            let tuplet = x.top_tuplet(s, cr)
+            if tuplet.ok() && first_in(s, tuplet) == cr {
+                i = x.write_tuplet(mut w, s, crs, i - 1, tuplet)
+                continue
+            }
+            let tremolo = if s.kind(cr) is .Chord && !(within is .Tremolo) { s.child(cr, .TremoloTwochord) } else { ms_score.NO_ITEM }
+            if tremolo.ok() {
+                if x.write_tremolo(mut w, s, cr, if i < crs.len() { crs[i] } else { ms_score.NO_ITEM }, tremolo) { i += 1 }
+                continue
+            }
+        }
+        // A tuplet has the grace notes of its first chord before it, a tremolo those of both its chords around it.
+        let own = s.kind(cr) is .Chord && within is .Sequence | .Tuplet
+        if own { x.write_graces(mut w, s, cr, false) }
+        if x.write_event(mut w, s, cr) && own { x.write_graces(mut w, s, cr, true) }
+    }
+}
+
+/// The outermost tuplet around a chord or rest that isn't open yet.
+fn Exporter.top_tuplet(x: Exporter, s: ms_score.Score, cr: ms_score.ItemId) -> ms_score.ItemId {
+    let out = ms_score.NO_ITEM
+    let t = s.chord_rest(cr).tuplet
+    while t.ok() {
+        if !x.open.contains(t) { out = t }
+        t = s.tuplet(t).tuplet
+    }
+    out
+}
+
+fn first_in(s: ms_score.Score, tuplet: ms_score.ItemId) -> ms_score.ItemId {
+    let e = s.tuplet(tuplet).first_el
+    while e.ok() && s.kind(e) is .Tuplet { e = s.tuplet(e).first_el }
+    e
+}
+
+fn is_in(s: ms_score.Score, cr: ms_score.ItemId, tuplet: ms_score.ItemId) -> bool {
+    let t = s.chord_rest(cr).tuplet
+    while t.ok() && t != tuplet { t = s.tuplet(t).tuplet }
+    t.ok()
+}
+
+/// The tuplet that starts at `crs[at]`. Returns where the music goes on after it.
+fn Exporter.write_tuplet(mut x: Exporter, mut w: Writer, s: ms_score.Score, crs: [ms_score.ItemId], at: u64, id: ms_score.ItemId) -> u64 {
+    let end = at
+    while end < crs.len() && is_in(s, crs[end], id) { end += 1 }
+    let t = s.tuplet(id)
+    let base = ms_score.Duration.new(t.base, t.base_dots.to_i32())
+    let ratio = t.ratio
+    if end == at || word(DURATIONS, base.ty).is_empty() || ratio.num <= 0 || ratio.den <= 0 { return at + 1 }
+    if s.kind(crs[at]) is .Chord { x.write_graces(mut w, s, crs[at], false) }
+    w.entry()
+    match ms_score.TupletBracketType.from_int(s.get_int(id, .BracketType)) ?? .AutoBracket {
+        .ShowBracket => w.str("bracket", "yes")
+        .ShowNoBracket => w.str("bracket", "no")
+        _ => {}
+    }
+    w.array("content")
+    x.open.push(id)
+    x.write_content(mut w, s, crs[at..end], .Tuplet)
+    let _ = x.open.pop() ?? id
+    w.end_array()
+    w.amount("inner", ratio.num, base)
+    w.amount("outer", ratio.den, base)
+    match ms_score.TupletNumberType.from_int(s.get_int(id, .NumberType)) ?? .ShowNumber {
+        .ShowRelation => w.str("showNumber", "both")
+        .NoText => w.str("showNumber", "noNumber")
+        _ => {}
+    }
+    w.str("type", "tuplet")
+    w.end()
+    end
+}
+
+/// A tremolo between a chord and `next`, if that is its second one. Others are left out with their first chord.
+fn Exporter.write_tremolo(mut x: Exporter, mut w: Writer, s: ms_score.Score, first: ms_score.ItemId, next: ms_score.ItemId, id: ms_score.ItemId) -> bool {
+    let second = s.spanner(id).end
+    if !second.ok() || second != next || !s.graces(first, true).is_empty() || !s.graces(second, false).is_empty() { return false }
+    let marks = match ms_score.TremoloType.at(s.item(id).sub.to_u64()) ?? .InvalidTremolo { .C8 => 1, .C16 => 2, .C32 => 3, .C64 => 4, _ => return false }
+    let each = s.duration(first).shifted(1)
+    if word(DURATIONS, each.ty).is_empty() { return false }
+    // The grace notes are met first, but stand after it.
+    let graces = Writer { depth: w.depth, fresh: false }
+    x.write_graces(mut graces, s, first, false)
+    w.entry()
+    w.array("content")
+    x.write_content(mut w, s, [first, second], .Tremolo)
+    w.end_array()
+    w.int("marks", marks)
+    w.amount("outer", 2, each)
+    w.str("type", "tremolo")
+    w.end()
+    w.append(graces)
+    x.write_graces(mut w, s, second, true)
+    true
+}
+
+/// The grace notes before or after a chord, together as long as they agree on the slash.
+fn Exporter.write_graces(mut x: Exporter, mut w: Writer, s: ms_score.Score, chord: ms_score.ItemId, after: bool) {
+    let graces = s.graces(chord, after)
+    // Those before may already stand before a tuplet.
+    if graces.is_empty() || !after && !x.graced.insert(chord) { return }
+    let from: u64 = 0
+    while from < graces.len() {
+        let slash = s.get_bool(graces[from], .ShowStemSlash)
+        let to = from + 1
+        while to < graces.len() && s.get_bool(graces[to], .ShowStemSlash) == slash { to += 1 }
+        w.entry()
+        w.array("content")
+        x.write_content(mut w, s, graces[from..to], .Grace)
+        w.end_array()
+        w.bool("slash", slash)
+        w.str("type", "grace")
+        w.end()
+        from = to
+    }
+}
+
+// ---------------------------------------------------------------- chords and rests
+
+/// Writes a chord or rest. Returns false if there is nothing in it that can be written.
+fn Exporter.write_event(mut x: Exporter, mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let cr = s.chord_rest(id)
+    if cr.ty is .VMeasure { return false }
+    let rest = s.kind(id) is .Rest
+    if rest && (!s.is_visible(id) || s.get_bool(id, .Gap)) {
+        w.entry()
+        w.fraction("duration", cr.ticks)
+        w.str("type", "space")
+        w.end()
+        return true
+    }
+    let d = s.duration(id)
+    if word(DURATIONS, d.ty).is_empty() || !rest && !(s.kind(id) is .Chord) { return false }
+    let (size, fresh, depth) = (w.buf.len(), w.fresh, w.depth)
+    w.entry()
+    w.duration("duration", d)
+    w.str("id", x.id(id))
+    let staff = s.staff_of(id)
+    let drums = !rest && s.staff_type(staff, s.tick(id)).is_drum()
+    let any = rest
+    if drums {
+        w.array("kitNotes")
+        for n in x.notes_of(s, id) { any = x.write_kit_note(mut w, s, n) || any }
+        w.end_array()
+    }
+    x.write_lyrics(mut w, s, id)
+    if !rest { write_marks(mut w, s, id) }
+    if !rest && !drums {
+        w.array("notes")
+        for n in x.notes_of(s, id) { any = x.write_note(mut w, s, n) || any }
+        w.end_array()
+    }
+    if !any {
+        w.buf.truncate(size)
+        w.fresh = fresh
+        w.depth = depth
+        return false
+    }
+    if rest {
+        w.object("rest")
+        w.end()
+    }
+    let row = s.at(id)
+    let k = x.first_slur(row)
+    if k < x.slurs.len() && x.slurs[k].0 == row {
+        for n in [row, w.depth] {
+            w.buf.push_byte(SLURS_HERE)
+            w.buf.push_u64(n)
+        }
+        w.buf.push_byte(SLURS_HERE)
+    }
+    if cr.staff_move != 0 {
+        let to = x.staff.to_i64() + 1 + cr.staff_move.to_i64()
+        if to >= 1 && to <= s.parts[x.part].staves.to_i64() { w.int("staff", to) }
+    }
+    if !rest {
+        match cr.stem_dir {
+            .Up => w.str("stemDirection", "up")
+            .Down => w.str("stemDirection", "down")
+            _ => {}
+        }
+    }
+    w.end()
+    if x.o.beams { x.write_beam(s, id) }
+    true
+}
+
+fn Exporter.write_lyrics(mut x: Exporter, mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    // By verse; of several with one number the last counts.
+    let lines: Vec<(str, ms_score.ItemId)> = []
+    let c = s.first_child(id)
+    while c.ok() {
+        if s.kind(c) is .Lyrics {
+            let verse = s.get_int(c, .Verse) + 1
+            x.verses.insert(verse)
+            let name = "$verse"
+            let found = false
+            for k in 0..lines.len() {
+                if lines[k].0 != name { continue }
+                lines[k].1 = c
+                found = true
+            }
+            if !found { lines.push((name, c)) }
+        }
+        c = s.next(c)
+    }
+    if lines.is_empty() { return }
+    lines.sort_by { a, b => a.0.cmp(b.0) }
+    w.object("lyrics")
+    w.object("lines")
+    for (name, line) in lines {
+        w.object(name)
+        w.str("text", s.plain_text(line))
+        w.str("type", word(SYLLABLES, ms_score.LyricsSyllabic.from_int(s.get_int(line, .Syllabic)) ?? .Single))
+        w.end()
+    }
+    w.end()
+    w.end()
+}
+
+fn write_marks(mut w: Writer, s: ms_score.Score, chord: ms_score.ItemId) {
+    let any = false
+    let found: [bool; 9] = [false, false, false, false, false, false, false, false, false]
+    let pointing: [str; 9] = ["", "", "", "", "", "", "", "", ""]
+    let strokes: i64 = 0
+    let c = s.first_child(chord)
+    while c.ok() {
+        let id = c
+        c = s.next(c)
+        if s.kind(id) is .TremoloSinglechord {
+            strokes = match ms_score.TremoloType.at(s.item(id).sub.to_u64()) ?? .InvalidTremolo {
+                .R8 => 1, .R16 => 2, .R32 => 3, .R64 => 4, .BuzzRoll => 0, _ => 0
+            }
+            continue
+        }
+        if !(s.kind(id) is .Articulation | .Ornament | .Tapping) { continue }
+        any = true
+        let up = s.sym(id).facing(true)
+        for k in 0..MARKS.len() {
+            if MARKS[k].0 != up { continue }
+            found[k] = true
+            match ms_score.ArticulationAnchor.from_int(s.get_int(id, .ArticulationAnchor)) ?? .Auto {
+                .Top => pointing[k] = "up"
+                .Bottom => pointing[k] = "down"
+                _ => {}
+            }
+        }
+    }
+    if !any && strokes == 0 { return }
+    w.object("markings")
+    for k in 0..MARKS.len() {
+        // "tremolo" stands before "unstress".
+        if k == 8 && strokes > 0 {
+            w.object("tremolo")
+            w.int("marks", strokes)
+            w.end()
+        }
+        if !found[k] { continue }
+        w.object(MARKS[k].1)
+        if !pointing[k].is_empty() && (k == 0 || k == 6) { w.str("pointing", pointing[k]) }
+        w.end()
+    }
+    w.end()
+}
+
+// ---------------------------------------------------------------- notes
+
+fn Exporter.write_kit_note(mut x: Exporter, mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let pitch = s.note(id).pitch
+    if pitch < 0 || pitch > 127 { return false }
+    w.entry()
+    w.str("id", x.id(id))
+    w.str("kitComponent", "drum-midi-$pitch")
+    x.write_ties(mut w, s, id)
+    w.end()
+    true
+}
+
+fn Exporter.write_note(mut x: Exporter, mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let n = s.note(id)
+    let staff = s.staff_of(id)
+    let tick = s.tick(id)
+    let clef = s.clef(staff, tick)
+    if (if s.concert_pitch { clef.concert } else { clef.transposing }) is .Perc | .Perc2 || s.staff_type(staff, tick).is_tab() { return false }
+    let alter = ms_score.tpc_alter(n.tpc1)
+    let octave = (n.pitch - alter) / 12 - 1
+    let shift = s.playing_pitch(id) - n.pitch
+    if shift % 12 == 0 { octave += std.num.clamp(shift / 12, -3, 3) }
+    w.entry()
+    if n.accidental.ok() {
+        let forced = s.get_int(n.accidental, .AccidentalRole) == ms_score.AccidentalRole.User.to_int()
+        let around = ms_score.AccidentalBracket.from_int(s.get_int(n.accidental, .AccidentalBracket)) ?? .None
+        if forced || !(around is .None) {
+            w.object("accidentalDisplay")
+            if !(around is .None) {
+                w.object("enclosure")
+                w.str("symbol", if around is .Parenthesis { "parentheses" } else { "brackets" })
+                w.end()
+            }
+            w.bool("force", forced)
+            w.bool("show", s.is_visible(n.accidental))
+            w.end()
+        }
+    }
+    w.str("id", x.id(id))
+    w.object("pitch")
+    if alter != 0 { w.int("alter", alter.to_i64()) }
+    w.int("octave", octave.to_i64())
+    w.str("step", STEPS[ms_score.tpc_step(n.tpc1).to_u64()])
+    w.end()
+    x.write_ties(mut w, s, id)
+    let delta = respelled(s, id)
+    if delta != 0 {
+        w.object("written")
+        w.int("diatonicDelta", delta.to_i64())
+        w.end()
+    }
+    w.end()
+    true
+}
+
+/// How many steps the written note is away from what transposing it gives (`calcWrittenDiatonicDelta`).
+fn respelled(s: ms_score.Score, id: ms_score.ItemId) -> i32 {
+    let n = s.note(id)
+    let staff = s.staff_of(id)
+    let tick = s.tick(id)
+    let by = s.transposition(staff, tick).flipped()
+    if by.is_zero() || !ms_score.tpc_valid(n.tpc1) || !ms_score.tpc_valid(n.tpc2) { return 0 }
+    let written = ms_score.staff_step(n.pitch + by.chromatic, n.tpc2)
+    let custom = if ms_score.at_index(s.staves[staff].keys, tick) is .Some(i) { s.key_sigs[s.at(s.staves[staff].keys[i].value)].custom } else { false }
+    let delta = if !custom {
+        written - ms_score.tpc_step(ms_score.key_tpc(s.key(staff, tick))) - ms_score.staff_step(n.pitch, n.tpc1) + ms_score.tpc_step(ms_score.key_tpc(s.concert_key(staff, tick)))
+    } else {
+        let expected = ms_score.transpose_tpc(n.tpc1, by, true)
+        if ms_score.tpc_pitch(expected) != ms_score.tpc_pitch(n.tpc2) { return 0 }
+        written - ms_score.staff_step(n.pitch + by.chromatic, expected)
+    }
+    if delta.abs() > 3 { 0 } else { delta }
+}
+
+fn Exporter.write_ties(mut x: Exporter, mut w: Writer, s: ms_score.Score, note: ms_score.ItemId) {
+    let tie = s.note(note).tie_for
+    if !tie.ok() { return }
+    if s.kind(tie) is .LaissezVib {
+        w.array("ties")
+        w.entry()
+        w.bool("lv", true)
+        write_side(mut w, s, tie)
+        w.end()
+        w.end_array()
+        return
+    }
+    let any = false
+    let to = s.spanner(tie).end
+    if s.kind(tie) is .Tie && to.ok() {
+        w.array("ties")
+        any = true
+        let chord = s.parent(note)
+        let kind = if s.tick(to) != s.tick(note).add(s.actual_ticks(chord)) { "arpeggio" } else if s.track(to) == s.track(note) { "nextNote" } else { "crossVoice" }
+        x.write_tie(mut w, s, tie, to, kind)
+    }
+    for target in x.jump_targets(s, note, to) {
+        if !any { w.array("ties") }
+        any = true
+        x.write_tie(mut w, s, s.note(target).tie_back, target, "crossJump")
+    }
+    if any { w.end_array() }
+}
+
+fn Exporter.write_tie(mut x: Exporter, mut w: Writer, s: ms_score.Score, tie: ms_score.ItemId, to: ms_score.ItemId, kind: str) {
+    w.entry()
+    write_side(mut w, s, tie)
+    w.str("target", x.id(to))
+    w.str("targetType", kind)
+    w.end()
+}
+
+/// The notes after a jump that are tied to a note before it (`Tie::updatePossibleJumpPoints`).
+fn Exporter.jump_targets(x: Exporter, s: ms_score.Score, note: ms_score.ItemId, tied: ms_score.ItemId) -> Vec<ms_score.ItemId> {
+    let out: Vec<ms_score.ItemId> = []
+    if x.jumps.is_empty() { return out }
+    let m = s.measure_of(note)
+    let info = s.measure(m)
+    if s.tick(note).add(s.actual_ticks(s.parent(note))) != info.tick.add(info.ticks) { return out }
+    let next = s.tie_target(note)
+    if !next.ok() { next = tied }
+    let points: u64 = if next.ok() { 1 } else { 0 }
+    for j in x.jumps {
+        if j.from != m { continue }
+        let seg = s.first_segment(j.to, ms_score.SEG_CHORD_REST)
+        if !seg.ok() { continue }
+        let target = s.tie_target_at(note, seg)
+        if !target.ok() { continue }
+        points += 1
+        if s.note(target).tie_back.ok() { out.push(target) }
+    }
+    if points < 2 && s.kind(s.note(note).tie_for) is .Tie { return [] }
+    out
+}
+
+// ---------------------------------------------------------------- beams
+
+/// Part of a beam at one level: the chords from `from` to `to`, or a single one with a hook.
+@derive(Copy)
+struct Stretch {
+    from: u64
+    to: u64
+    nested: bool
+}
+
+/// The beam that starts with a chord, if one does.
+fn Exporter.write_beam(mut x: Exporter, s: ms_score.Score, id: ms_score.ItemId) {
+    let b = x.beams[s.at(id)]
+    if b.count == 0 { return }
+    let crs = x.links.slice(b.first.to_u64(), (b.first + b.count).to_u64())
+    let names = [x.id(cr) for cr in crs]
+    let w = std.mem.replace(mut x.beams_out, Writer {})
+    x.has_beams = true
+    write_beams(mut w, s, crs, names, 0, crs.len() - 1, 1)
+    x.beams_out = move w
+}
+
+fn write_beams(mut w: Writer, s: ms_score.Score, crs: [ms_score.ItemId], names: [str], from: u64, to: u64, level: i32) {
+    let found: Vec<Stretch> = []
+    let open = false
+    for i in from..=to {
+        let count = s.chord_rest(crs[i]).ty.hooks()
+        if count < level { continue }
+        let mode = s.chord_rest(crs[i]).beam_mode
+        let before = i > from && s.chord_rest(crs[i - 1]).ty.hooks() >= level
+        let after = i < to && s.chord_rest(crs[i + 1]).ty.hooks() >= level
+        let next_mode: ms_score.BeamMode = if i < to { s.chord_rest(crs[i + 1]).beam_mode } else { .Auto }
+        if !before && !after {
+            found.push(Stretch { from: i, to: i, nested: false })
+        } else if !before || breaks(mode, level) {
+            found.push(Stretch { from: i, to: i, nested: false })
+            open = true
+        } else if open {
+            let last = found.len() - 1
+            found[last].to = i
+            if !after || breaks(next_mode, level) {
+                found[last].nested = true
+                open = false
+            }
+        }
+    }
+    for part in found {
+        w.entry()
+        let deeper = false
+        for i in part.from..=part.to { deeper = deeper || part.nested && s.chord_rest(crs[i]).ty.hooks() > level }
+        if deeper {
+            w.array("beams")
+            write_beams(mut w, s, crs, names, part.from, part.to, level + 1)
+            w.end_array()
+        }
+        w.array("events")
+        for i in part.from..=part.to {
+            if s.chord_rest(crs[i]).ty.hooks() < level { continue }
+            w.item()
+            w.string(names[i])
+        }
+        w.end_array()
+        w.end()
+    }
+}
+
+/// Whether the user broke the beam before a chord at this level.
+fn breaks(mode: ms_score.BeamMode, level: i32) -> bool { mode is .Begin16 && level > 1 || mode is .Begin32 && level > 2 }

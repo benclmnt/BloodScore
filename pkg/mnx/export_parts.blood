@@ -1,0 +1,367 @@
+namespace ms_mnx
+
+// Parts, their measures, and the order of staves on the page (mnxexportparts.cpp, mnxexportsequences.cpp and
+// mnxexportlayouts.cpp).
+
+/// What stands for the slurs of a chord until all ids are known: this, its row, this, the depth, and
+/// this again. JSON has no such byte.
+const SLURS_HERE: u8 = 1
+
+/// An ottava, by the measure (its index) and staff it starts at.
+@derive(Copy)
+struct OttavaLine {
+    measure: u32
+    staff: u32
+    value: i64
+    from: ms_score.Fraction
+    end: ms_score.ItemId
+    to: ms_score.Fraction
+    /// Ends at a chord with grace notes before it.
+    graces: bool
+}
+
+fn index_ottavas(s: ms_score.Score, shown: [bool]) -> Vec<OttavaLine> {
+    let out: Vec<OttavaLine> = []
+    for id in s.lines_found() {
+        if !(s.kind(id) is .Ottava) || !shown[s.staves[s.staff_of(id)].part] { continue }
+        let (start, end) = (s.line_start(id), s.line_end(id))
+        if !start.ok() || !end.ok() { continue }
+        let ty = ms_score.OttavaType.at(s.item(id).sub.to_u64()) ?? .Ottava8va
+        let value: i64 = 0
+        for (t, v) in OTTAVAS { if t == ty { value = v } }
+        let (m, last) = (s.measure_of(start), s.measure_of(end))
+        out.push(OttavaLine {
+            measure: s.measure(m).index
+            staff: s.staff_of(id).to_u32()
+            value
+            from: s.spanner(id).tick.sub(s.measure(m).tick)
+            end: last
+            to: s.tick(end).sub(s.measure(last).tick)
+            graces: s.kind(end) is .Chord && !s.graces(end, false).is_empty()
+        })
+    }
+    out
+}
+
+fn drum_ids(move pitches: Vec<u64>) -> Vec<(str, u64)> {
+    let out = [("drum-midi-$p", p) for p in pitches]
+    out.sort_by { a, b => a.0.cmp(b.0) }
+    out
+}
+
+fn Exporter.write_part(mut x: Exporter, mut w: Writer, s: ms_score.Score, id: str, ottavas: [OttavaLine]) {
+    let p = s.parts[x.part]
+    w.entry()
+    w.str("id", id)
+    let drums = false
+    if !p.instruments.is_empty() {
+        let i = p.instrument_at(ms_score.FRACTION_ZERO)
+        drums = i.use_drumset
+        if drums { x.write_kit(mut w, s, p, i) }
+    }
+    w.array("measures")
+    let m = s.first_measure()
+    let first = true
+    while m.ok() {
+        x.measure = m
+        x.write_measure(mut w, s, drums, first, ottavas)
+        first = false
+        m = s.next_measure(m)
+    }
+    w.end_array()
+    if !p.instruments.is_empty() {
+        let i = p.instrument_at(ms_score.FRACTION_ZERO)
+        if !i.long_names.is_empty() && !i.long_names[0].text.is_empty() { w.str("name", ms_score.unescape(i.long_names[0].text)) }
+        if !i.short_names.is_empty() && !i.short_names[0].text.is_empty() { w.str("shortName", ms_score.unescape(i.short_names[0].text)) }
+    }
+    if p.staves != 1 { w.int("staves", p.staves.to_i64()) }
+    if !p.instruments.is_empty() {
+        let by = p.instrument_at(ms_score.FRACTION_ZERO).transpose
+        if !by.is_zero() {
+            w.object("transposition")
+            w.object("interval")
+            w.int("halfSteps", -by.chromatic.to_i64())
+            w.int("staffDistance", -by.diatonic.to_i64())
+            w.end()
+            w.int("keyFifthsFlipAt", flips_at(p.prefer_sharp_flat, by.flipped()))
+            w.end()
+        }
+    }
+    w.end()
+}
+
+/// Where the key of a transposing part turns from sharps to flats or back (`toMnxKeyFifthsFlipValue`).
+fn flips_at(prefer: ms_score.PreferSharpFlat, by: ms_score.Interval) -> i64 {
+    match prefer {
+        .Flats => 5
+        .Sharps => -5
+        _ => {
+            let at: i64 = if prefer is .Auto { 7 } else { 8 }
+            if ms_score.transpose_key(0, by, prefer) >= 0 { at } else { -at }
+        }
+    }
+}
+
+fn Exporter.write_kit(mut x: Exporter, mut w: Writer, s: ms_score.Score, p: ms_score.Part, i: ms_score.Instrument) {
+    let .Some(set) = i.drumset else { return }
+    let middle = if p.staves > 0 { s.staff_type(p.staff, ms_score.FRACTION_ZERO).middle_line() } else { 4 }
+    w.object("kit")
+    for (id, pitch) in drum_ids([k for k in 0..set.drums.len() if set.has(k.to_i32())]) {
+        let drum = set.drums[pitch]
+        w.object(id)
+        w.str("name", drum.name)
+        w.str("sound", id)
+        w.int("staffPosition", (middle - drum.line).to_i64())
+        w.end()
+        if !x.sounds.contains(pitch) { x.sounds.insert(pitch, drum.name.clone()) }
+    }
+    w.end()
+}
+
+fn Exporter.write_measure(mut x: Exporter, mut w: Writer, s: ms_score.Score, drums: bool, first: bool, ottavas: [OttavaLine]) {
+    let p = s.parts[x.part]
+    let staves = p.staves
+    w.entry()
+    // Beams are found along the way but stand first.
+    x.beams_out.buf.clear()
+    x.beams_out = Writer { buf: std.mem.take(mut x.beams_out.buf), depth: w.depth + 1 }
+    x.has_beams = false
+    let out = Writer { depth: w.depth + 1 }
+    let count: u64 = 0
+    let rests: u64 = 0
+    for staff in 0..staves {
+        x.staff = staff
+        for v in 0..ms_score.VOICES {
+            match x.write_sequence(mut out, s, (p.staff + staff) * ms_score.VOICES + v) {
+                .None => {}
+                .Some(rest) => {
+                    count += 1
+                    if rest { rests += 1 }
+                }
+            }
+        }
+    }
+    if x.has_beams {
+        w.array("beams")
+        w.append(x.beams_out)
+        w.end_array()
+    }
+    if !drums { x.write_clefs(mut w, s, x.measure, p, first) }
+    let any = false
+    for o in ottavas {
+        if o.measure != s.measure(x.measure).index || o.staff.to_u64() < p.staff || o.staff.to_u64() >= p.staff + staves { continue }
+        if !any { w.array("ottavas") }
+        any = true
+        w.entry()
+        w.object("end")
+        w.str("measure", x.id(o.end))
+        w.object("position")
+        w.fraction("fraction", o.to.reduced())
+        if o.graces { w.int("graceIndex", 0) }
+        w.end()
+        w.end()
+        w.place("position", o.from.reduced())
+        if staves > 1 { w.int("staff", (o.staff.to_u64() - p.staff).to_i64() + 1) }
+        w.int("value", o.value)
+        w.end()
+    }
+    if any { w.end_array() }
+    w.array("sequences")
+    // A bar with nothing but a rest needs no mention.
+    if !(count == 1 && rests == 1) { w.append(out) }
+    w.end_array()
+    w.end()
+}
+
+fn Exporter.write_clefs(x: Exporter, mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, p: ms_score.Part, first: bool) {
+    let any = false
+    if first {
+        for i in 0..p.staves {
+            if x.header[p.staff + i] is .Some(ty) { write_clef(mut w, mut any, ty, i, p.staves, ms_score.FRACTION_ZERO) }
+        }
+    }
+    let seg = s.first_segment(m, ms_score.SEG_CLEF)
+    while seg.ok() {
+        for i in 0..p.staves {
+            let id = s.el(seg, (p.staff + i) * ms_score.VOICES)
+            if !id.ok() || !(s.kind(id) is .Clef) || s.is_generated(id) { continue }
+            let c = s.clefs[s.at(id)]
+            write_clef(mut w, mut any, if s.concert_pitch || c.transposing is .Invalid { c.concert } else { c.transposing }, i, p.staves, s.segment(seg).rtick)
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CLEF)
+    }
+    if any { w.end_array() }
+}
+
+fn write_clef(mut w: Writer, mut any: bool, ty: ms_score.ClefType, staff: u64, staves: u64, at: ms_score.Fraction) {
+    for (clef, sign, octave) in CLEFS {
+        if clef != ty { continue }
+        if !any { w.array("clefs") }
+        any = true
+        w.entry()
+        w.object("clef")
+        if octave != 0 { w.int("octave", octave.to_i64()) }
+        w.str("sign", sign)
+        w.int("staffPosition", (ms_score.CLEFS[ty.index()].line.to_i64() - 3) * 2)
+        w.end()
+        if !at.is_zero() { w.place("position", at) }
+        if staves > 1 { w.int("staff", staff.to_i64() + 1) }
+        w.end()
+        return
+    }
+}
+
+// ---------------------------------------------------------------- layout
+
+/// Staves held together by a bracket, brace or bar lines.
+struct Group {
+    start: u64
+    end: u64
+    column: u32
+    ty: ms_score.BracketType
+    parent: i64 = -1
+}
+
+fn write_layout(mut w: Writer, s: ms_score.Score, shown: [bool], names: [str]) {
+    let staves = [i for i in 0..s.staves.len() if shown[s.staves[i].part]]
+    let groups: Vec<Group> = []
+    for i in 0..staves.len() {
+        for id in s.staves[staves[i]].brackets {
+            let b = s.brackets[s.at(id)]
+            if b.span == 0 { continue }
+            let end = std.num.min(i + b.span.to_u64(), staves.len()) - 1
+            // Without a bracket only bar lines make a group.
+            if b.ty is .NoBracket {
+                let joined = false
+                for k in i..end { joined = joined || s.staves[staves[k]].bar_line_span }
+                if b.span <= 1 || !joined { continue }
+            }
+            groups.push(Group { start: i, end, column: b.column, ty: b.ty })
+        }
+    }
+    groups.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else if a.end != b.end { b.end.cmp(a.end) } else { a.column.cmp(b.column) } }
+    for n in 0..groups.len() {
+        for k in 0..n {
+            let (a, g) = (groups[k], groups[n])
+            if a.start > g.start || a.end < g.end || a.column >= g.column { continue }
+            if g.parent >= 0 {
+                let best = groups[g.parent.to_u64()]
+                if a.column < best.column || a.column == best.column && a.end - a.start >= best.end - best.start { continue }
+            }
+            groups[n].parent = k.to_i64()
+        }
+    }
+    if !staves.is_empty() { write_staves(mut w, s, groups, staves, names, -1, 0, staves.len() - 1) }
+}
+
+/// The staves from `start` to `end`, in the groups right within group `parent`.
+fn write_staves(mut w: Writer, s: ms_score.Score, groups: [Group], staves: [u64], names: [str], parent: i64, start: u64, end: u64) {
+    let at = start
+    let next: u64 = 0
+    while at <= end {
+        while next < groups.len() && (groups[next].parent != parent || groups[next].end < at) { next += 1 }
+        w.entry()
+        if next < groups.len() && groups[next].start == at {
+            let g = groups[next]
+            let style = bar_line_style(s, staves, g)
+            if style != "instrument" { w.str("barlineStyle", style) }
+            w.array("content")
+            write_staves(mut w, s, groups, staves, names, next.to_i64(), g.start, g.end)
+            w.end_array()
+            match g.ty {
+                .Brace => w.str("symbol", "brace")
+                .Normal => w.str("symbol", "bracket")
+                _ => {}
+            }
+            w.str("type", "group")
+            at = g.end + 1
+            next += 1
+        } else {
+            let part = s.staves[staves[at]].part
+            w.array("sources")
+            w.entry()
+            w.str("part", names[part])
+            w.int("staff", (staves[at] - s.parts[part].staff).to_i64() + 1)
+            w.end()
+            w.end_array()
+            w.str("type", "staff")
+            at += 1
+        }
+        w.end()
+    }
+}
+
+/// How bar lines go through a group.
+fn bar_line_style(s: ms_score.Score, staves: [u64], g: Group) -> str {
+    if g.end <= g.start { return "individual" }
+    let between = true
+    let one_part = true
+    for k in g.start..=g.end {
+        let staff = s.staves[staves[k]]
+        one_part = one_part && staff.part == s.staves[staves[g.start]].part
+        if k == g.end { break }
+        if !staff.bar_line_span { return "individual" }
+        let lines = staff.type_at(ms_score.FRACTION_ZERO).lines - 1
+        between = between && staff.bar_line_to == 0 && staff.bar_line_from == (if lines <= 0 { 4 } else { 2 * lines })
+    }
+    if between { "mensurstrich" } else if one_part { "instrument" } else { "unified" }
+}
+
+/// Appends what was written of the parts, with the slurs in their places.
+fn Exporter.append_with_slurs(mut x: Exporter, mut w: Writer, s: ms_score.Score, parts: Writer) {
+    let bytes = parts.buf.view_of()
+    let from: u64 = 0
+    while from < bytes.len() {
+        let at = from
+        while at < bytes.len() && bytes[at] != SLURS_HERE { at += 1 }
+        w.buf.push_bytes(bytes[from..at])
+        if at >= bytes.len() { break }
+        let (row, depth) = (number_after(bytes, mut at), number_after(bytes, mut at))
+        from = at + 1
+        let k = x.first_slur(row)
+        let out = Writer { buf: std.mem.take(mut w.buf), depth, fresh: false }
+        out.array("slurs")
+        while k < x.slurs.len() && x.slurs[k].0 == row {
+            let (_, id, to) = x.slurs[k]
+            out.entry()
+            out.str("lineType", match ms_score.SlurStyleType.from_int(s.get_int(id, .SlurStyleType)) ?? .Solid { .Dashed => "dashed", .Dotted => "dotted", _ => "solid" })
+            write_side(mut out, s, id)
+            out.str("target", ms_mscx.eid_text(x.ids[to.index()]))
+            out.end()
+            k += 1
+        }
+        out.end_array()
+        w.buf = std.mem.take(mut out.buf)
+    }
+    w.fresh = false
+}
+
+/// The number after `at` that ends at the next mark, which `at` moves to.
+fn number_after(bytes: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    at += 1
+    while bytes[at] != SLURS_HERE {
+        n = n * 10 + (bytes[at] - '0').to_u64()
+        at += 1
+    }
+    n
+}
+
+/// The first slur that starts at a row or after it.
+fn Exporter.first_slur(x: Exporter, row: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, x.slurs.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.slurs[mid].0 < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The side the user put a slur or tie on.
+fn write_side(mut w: Writer, s: ms_score.Score, line: ms_score.ItemId) {
+    match ms_score.DirectionV.from_int(s.get_int(line, .SlurDirection)) ?? .Auto {
+        .Up => w.str("side", "up")
+        .Down => w.str("side", "down")
+        _ => {}
+    }
+}
