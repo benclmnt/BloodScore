@@ -45,7 +45,19 @@ def subtables(font, table, feature):
 
 def kern_pairs(font):
     pairs = {}
-    for sub in subtables(font, 'GPOS', 'kern'):
+    for lookup in lookups(font, 'GPOS', {'kern'}):
+        collect_pairs(lookup, pairs)
+    gid = font.getGlyphID
+    return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k)
+
+
+def collect_pairs(lookup, pairs):
+    # Within one lookup, HarfBuzz stops on the first matching subtable.
+    # Format 2 matches *every* right glyph (including class zero), even
+    # when the adjustment is zero. FreeSerif Cyrillic has overlapping rows.
+    covered = set()
+    for table in lookup.SubTable:
+        sub = getattr(table, 'ExtSubTable', table)
         if not hasattr(sub, 'ValueFormat1'):
             continue
         # FreeSerif Arabic adjusts the second advance, not the first.
@@ -56,21 +68,23 @@ def kern_pairs(font):
             continue
         if sub.Format == 1:
             for left, row in zip(sub.Coverage.glyphs, sub.PairSet):
-                for pair in row.PairValueRecord:
-                    pairs[left, pair.SecondGlyph] = pair.Value1.XAdvance
+                if left not in covered:
+                    for pair in row.PairValueRecord:
+                        pairs.setdefault((left, pair.SecondGlyph), pair.Value1.XAdvance)
         elif sub.Format == 2:
             classes = defaultdict(list)
             for right, index in sub.ClassDef2.classDefs.items():
                 classes[index].append(right)
             for left in sub.Coverage.glyphs:
+                if left in covered:
+                    continue
+                covered.add(left)
                 row = sub.Class1Record[sub.ClassDef1.classDefs.get(left, 0)]
                 for i, cell in enumerate(row.Class2Record):
                     value = cell.Value2 if second else cell.Value1
                     if value.XAdvance:
                         for right in classes[i]:
                             pairs.setdefault((left, right), value.XAdvance)
-    gid = font.getGlyphID
-    return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k)
 
 
 def ligatures(font, cmap):
