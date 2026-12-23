@@ -170,11 +170,12 @@ priv fn neighbor_ticks(s: ms_score.Score, id: ms_score.ItemId) -> i64 {
     if id.ok() { s.actual_ticks(id).ticks().to_i64() } else { 0 }
 }
 
-priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, map: VelocityMap, mut lane: Lane, options: Options, default_swing: ms_score.Swing) {
+// Return the second chord if its notes were already rendered by a tremolo.
+priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, map: VelocityMap, mut lane: Lane, options: Options, default_swing: ms_score.Swing) -> ms_score.ItemId {
     let staff = s.staff_of(id)
     let cr = s.chord_rest(id)
     let ticks = s.actual_ticks(id).ticks().to_i64()
-    if ticks <= 0 || cr.notes == 0 { return }
+    if ticks <= 0 || cr.notes == 0 { return ms_score.NO_ITEM }
     let g = Gesture { staff, tick: tick.ticks().to_i64(), ticks, offset }
     if inst.single_note_dynamics { g.snd = options.snd_controller }
     for a in inst.articulations {
@@ -189,20 +190,40 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
     }
     let arp = ms_score.NO_ITEM
     let interval: i64 = 0
+    let second = ms_score.NO_ITEM
+    let written = cr.ticks.ticks().to_i64()
     let child = s.after_notes(id)
     while child.ok() {
         if s.kind(child) is .Arpeggio && enabled(s, child) { arp = child }
-        if s.kind(child) is .TremoloSinglechord && enabled(s, child) {
+        if (s.kind(child) is .TremoloSinglechord | .TremoloTwochord) && enabled(s, child) {
             let ty = ms_score.TremoloType.from_int(s.get_int(child, .TremoloType)) ?? .InvalidTremolo
-            let lines: i32 = match ty { .R8 => 1, .R16 => 2, .R32 => 3, .R64 => 4, _ => 0 }
-            if lines > 0 { interval = std.num.max(1, ms_score.DIVISION.to_i64() >> (lines + cr.ty.hooks()).to_i64()) }
+            let lines: i32 = match ty { .R8 | .C8 => 1, .R16 | .C16 => 2, .R32 | .C32 => 3, .R64 | .C64 => 4, _ => 0 }
+            if lines > 0 {
+                let step = std.num.max(1, ms_score.DIVISION.to_i64() >> (lines + cr.ty.hooks()).to_i64())
+                if s.kind(child) is .TremoloSinglechord { interval = step }
+                else if written >= step && written <= 1000 * step {
+                    let next = s.next_chord_rest(id)
+                    if next.ok() && s.kind(next) is .Chord && s.measure_of(next) == s.measure_of(id) && s.chord_rest(next).notes > 0 {
+                        second = next
+                        interval = step
+                    }
+                }
+            }
         }
         child = s.next(child)
     }
+    if arp.ok() { second = ms_score.NO_ITEM; interval = 0 }
+    let count = cr.notes.to_u64()
+    let other_count = if second.ok() { s.chord_rest(second).notes.to_u64() } else { 0 }
+    let other = if second.ok() { s.first_child(second) } else { ms_score.NO_ITEM }
     let note = s.first_child(id)
-    for i in 0..cr.notes.to_u64() {
+    for i in 0..std.num.max(count, other_count) {
+        // CompatMidiRender::renderTremolo attaches any extra pitches of
+        // the second chord to the first note's event list.
+        if i >= count { note = s.first_child(id) }
         let n = s.note(note)
-        if !(n.tie_back.ok() && s.kind(n.tie_back) is .Tie) && enabled(s, note) {
+        let repeated = interval > 0 && (written / interval > 1 || (i < count && i < other_count))
+        if enabled(s, note) && (repeated || !(n.tie_back.ok() && s.kind(n.tie_back) is .Tie)) {
             let play = g
             if s.item(note).props != 0 {
                 if s.get_bool(note, .Ghost) { play.gain *= 0.6 }
@@ -214,7 +235,8 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                 play.velo_type = ms_score.VeloType.from_int(s.get_int(note, .VeloType)) ?? .OffsetVal
             }
             let pitch = std.num.clamp(s.playing_pitch(note), 0, 127).to_u8()
-            let tie = if play.dead_limit < 0 && n.tie_for.ok() { tie_ticks(s, note) } else { 0 }
+            let last = if other_count > count && (i == 0 || i >= count) { i + 1 == other_count } else { true }
+            let tie = if last && play.dead_limit < 0 && n.tie_for.ok() { tie_ticks(s, note) } else { 0 }
             if arp.ok() {
                 let ty = ms_score.ArpeggioType.from_int(s.get_int(arp, .ArpeggioType)) ?? .Normal
                 let rank = if ty is .Down | .DownStraight { cr.notes.to_u64() - 1 - i } else { i }
@@ -222,12 +244,32 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                 let shift = arpeggio_stroke(rank.to_i64(), cr.notes.to_i64(), ticks, ratio, s.get_real(arp, .TimeStretch), stroke.start)
                 play.gate = 100
                 play.play(mut lane, map, pitch, shift, tie)
+            } else if second.ok() {
+                // Count pairs in written time; truncate the step in thousandths
+                // before scaling each onset by the actual (tuplet) duration.
+                let step = 1000 * interval / written
+                let pairs = written / interval
+                let alternate = if i < other_count {
+                    std.num.clamp(s.playing_pitch(note) + s.note(other).pitch - n.pitch, 0, 127).to_u8()
+                } else { pitch }
+                for j in 0..pairs {
+                    let start = 2 * j * step
+                    let extension = if j + 1 == pairs { tie } else { 0 }
+                    if i < count {
+                        play.play(mut lane, map, pitch, Stroke { start, length: step }, if i >= other_count { extension } else { 0 })
+                    }
+                    if i < other_count {
+                        play.play(mut lane, map, alternate, Stroke { start: start + step, length: step }, extension)
+                    }
+                }
             } else if interval > 0 {
-                play.tremolo(mut lane, map, pitch, cr.ticks.ticks().to_i64(), interval, tie)
+                play.tremolo(mut lane, map, pitch, written, interval, tie)
             } else { play.play(mut lane, map, pitch, stroke, tie) }
         }
         note = s.next(note)
+        if i < other_count { other = s.next(other) }
     }
+    second
 }
 
 priv fn repeat_position(s: ms_score.Score, m: ms_score.ItemId, staff: u64) -> u64 {
@@ -267,18 +309,19 @@ priv fn play_track(s: ms_score.Score, tr: u64, timeline: ms_score.RepeatList, ma
             if m == written { last = m }
             else { offset += s.measure(written).tick.sub(s.measure(m).tick).ticks().to_i64() }
             let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+            let consumed = ms_score.NO_ITEM
             while seg.ok() {
                 let id = s.el(seg, tr)
-                if id.ok() && s.kind(id) is .Chord {
+                if id.ok() && id != consumed && s.kind(id) is .Chord {
                     let tick = s.tick(seg)
                     if part.instruments.is_empty() {
-                        chord(s, id, fallback, tick, offset, map, mut r.lanes[base], options, default_swing)
+                        consumed = chord(s, id, fallback, tick, offset, map, mut r.lanes[base], options, default_swing)
                     } else {
                         let index = ms_score.at_index(part.instruments, tick) ?? 0
                         let lane = base
                         for j in 0..index { lane += std.num.max(1, part.instruments[j].value.channels.len()) }
                         let inst = part.instruments[index].value
-                        chord(s, id, inst, tick, offset, map, mut r.lanes[lane], options, default_swing)
+                        consumed = chord(s, id, inst, tick, offset, map, mut r.lanes[lane], options, default_swing)
                     }
                 }
                 seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
