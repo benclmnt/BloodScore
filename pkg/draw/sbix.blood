@@ -1,0 +1,123 @@
+namespace ms_draw
+
+// QCoreTextFontEngine::imageForGlyph. Keep the enormous sbix table in the
+// system collection. Only the PNG for a requested glyph and size is decoded.
+priv const SBIX: u64 = 0x73626978
+
+priv fn bitmap_key(id: u16, pixels: f64) -> u64 fails { FontError } {
+    if !(pixels >= 1.0 && pixels <= 4096.0) { fail .Limit }
+    (pixels.to_u64() << 16) | id.to_u64()
+}
+
+// Apple Color Emoji stores square, origin-aligned PNGs. Some intermediate
+// strikes have no record for newer glyphs. Prefer the first size at least
+// as large as the request, falling back to the largest available strike.
+priv fn strike_png(table: [u8], count: u64, id: u64, size: u64) -> [u8] fails { FontError } {
+    if table.len() < 8 || word(table, 0) != 1 || id >= count { fail .Invalid }
+    let n = dword(table, 4)
+    if n > 256 || 8 + n * 4 > table.len() { fail .Invalid }
+    let best: u64 = 0
+    let record = Table {}
+    for i in 0..n {
+        let base = dword(table, 8 + i * 4)
+        let end = if i + 1 == n { table.len() } else { dword(table, 12 + i * 4) }
+        let header = 4 + (count + 1) * 4
+        if base < 8 + n * 4 || base + header > end || end > table.len() { fail .Invalid }
+        let ppem = word(table, base)
+        let at = base + 4 + 4 * id
+        let a = dword(table, at)
+        let b = dword(table, at + 4)
+        if a == b { continue }
+        if a < header || a + 8 > b || base + b > end { fail .Invalid }
+        if dword(table, base + a) != 0 || dword(table, base + a + 4) != 0x706e6720 { continue }
+        if (best < size && ppem > best) || (ppem >= size && ppem < best) {
+            best = ppem
+            record = Table { start: base + a + 8, size: b - a - 8 }
+        }
+    }
+    if best == 0 { fail .Unsupported }
+    table[record.start..(record.start + record.size)]
+}
+
+fn FontBook.load_bitmaps(mut book: FontBook, file: str, keys: [u64]) needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file))?
+    let result = try book.decode_bitmaps(map.view_of(), keys)
+    std.ReadMap.close(move map) ?? fail FontError.Invalid
+    if result is .Err(e) { fail e }
+}
+
+priv fn FontBook.decode_bitmaps(mut book: FontBook, bytes: [u8], keys: [u64]) fails { FontError } {
+    let base = member_base(bytes, collection_member(COLOR_EMOJI))?
+    let table = table_bytes(bytes, SBIX, base)?
+    let .Some(face) = book.faces.get_view(COLOR_EMOJI) else { fail .Invalid }
+    for key in keys {
+        let (_, box) = emoji_cell((key >> 16).to_f64())
+        let size = box.w.ceil().to_u64()
+        let png = strike_png(table, face.glyph_count.to_u64(), key & 65535, size)?
+        let src = image.png_decode(png, image.Caps { max_pixels: 1048576 }, .Libpng) ?? fail FontError.Invalid
+        // CTFontDrawGlyphs rounds the baseline to a device pixel. The
+        // bearing's fractional part is still present in the source rows.
+        let phase = box.y - (box.y + 0.5).floor()
+        book.bitmaps.insert(key, color_bitmap(move src, size, phase)?)
+    }
+}
+
+// Quartz's default magnification filter has sixteen fractional phases.
+// At either end of an axis the nearest source sample is repeated.
+@derive(Copy)
+priv struct Sample { a: u64, b: u64, weight: u32 }
+
+priv fn sample_axis(i: u64, src: u64, size: u64, shift: f64) -> Sample {
+    let center = ((i.to_f64() + shift + 0.5) * 16.0).to_u64() * src
+    if center <= size * 8 { return Sample { a: 0, b: 0, weight: 0 } }
+    let phase = center / size - 8
+    let a = phase / 16
+    let weight: u32 = match phase % 16 {
+        0 => 0, 1 | 2 => 1, 3 | 4 => 2, 5 | 6 => 4, 7 | 8 => 8,
+        9 | 10 => 12, 11 | 12 => 14, 13 | 14 => 15, _ => 16
+    }
+    Sample { a, b: std.num.min(a + 1, src - 1), weight }
+}
+
+priv fn color_bitmap(move src: image.Image, size: u64, phase: f64) -> Pixmap fails { FontError } {
+    if src.w == 0 || src.w != src.h { fail .Unsupported }
+    let side = src.w.to_u64()
+    let axis: Vec<Sample> = Vec.with_capacity(size)
+    for i in 0..size { axis.push(sample_axis(i, side, size, 0.0)) }
+    // Interpolate premultiplied channels. Transparent PNG pixels can
+    // contain arbitrary RGB, including white just outside dark edges.
+    for i in 0..(side * side) {
+        let a = src.pixels[4 * i + 3].to_u32()
+        for j in 0..3 {
+            let k = 4 * i + j
+            src.pixels[k] = ((src.pixels[k].to_u32() * a + 127) / 255).to_u8()
+        }
+    }
+    // alphaMapBoundingBox reserves a pixel on all sides and one more
+    // column for horizontal subpixel positioning.
+    let w = size + 3
+    let h = size + 2
+    let rgba = Vec.filled<u8>(w * h * 4, 0)
+    for y in 0..size {
+        let v = sample_axis(y, side, size, phase)
+        for x in 0..size {
+            let u = axis[x]
+            let at = 4 * ((y + 1) * w + x + 1)
+            // One-dimensional interpolation uses rounded weights; the
+            // two-dimensional kernel truncates after summing all four taps.
+            let bias: u32 = if u.weight % 16 == 0 || v.weight % 16 == 0 { 128 } else { 1 }
+            for j in 0..4 {
+                let top = src.pixels[4 * (v.a * side + u.a) + j].to_u32() * (16 - u.weight)
+                        + src.pixels[4 * (v.a * side + u.b) + j].to_u32() * u.weight
+                let bot = src.pixels[4 * (v.b * side + u.a) + j].to_u32() * (16 - u.weight)
+                        + src.pixels[4 * (v.b * side + u.b) + j].to_u32() * u.weight
+                rgba[at + j] = ((top * (16 - v.weight) + bot * v.weight + bias) >> 8).to_u8()
+            }
+            let a = rgba[at + 3].to_u32()
+            if a > 0 && a < 255 {
+                for j in at..(at + 3) { rgba[j] = straight_channel(rgba[j].to_u32(), a, x + 1 >= w - w % 4) }
+            }
+        }
+    }
+    Pixmap { rect: ms_geom.Rect { w: w.to_f64(), h: h.to_f64() }, width: w.to_u32(), height: h.to_u32(), rgba: move rgba }
+}
