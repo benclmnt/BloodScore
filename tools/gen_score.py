@@ -657,10 +657,12 @@ def gen_dynamics():
     text = text[text.index("Dynamic::DYN_LIST"):]
     text = text[:text.index("\n};")]
     letters = {"Piano": "p", "Mezzo": "m", "Forte": "f", "Rinforzando": "r", "Sforzando": "s", "Z": "z", "Niente": "n"}
+    symbols = dict(re.findall(r'\{ DynamicType::(\w+),\s*"[^"]*",\s*SymId::(\w+)', src("types/typesconv.cpp")))
     rows = []
     for name, vel, change, changes, glyphs in re.findall(r'\{ DynamicType::(\w+),\s*(-?\d+), (-?\d+),\s*(\w+),\s*"([^"]*)"', text):
         word = "".join(letters[g] for g in re.findall(r"<sym>dynamic(\w+)</sym>", glyphs))
-        rows.append(f'    DynamicInfo {{ velocity: {vel}, change: {change}, changes: {changes}, glyphs: "{word}" }},\n')
+        symbol = "" if symbols[name] == "noSym" else symbols[name]
+        rows.append(f'    DynamicInfo {{ velocity: {vel}, change: {change}, changes: {changes}, glyphs: "{word}", symbol: "{symbol}" }},\n')
     write("gen_dynamics.blood", f"/// Playback and glyphs by `DynamicType` index (Dynamic::DYN_LIST).\npub const DYNAMICS: [DynamicInfo; {len(rows)}] = [\n" + "".join(rows) + "]\n")
 
 
