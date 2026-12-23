@@ -8,15 +8,16 @@ priv const WHEEL_STEP: i64 = 10
 priv const BEND_TIME: i64 = 60
 
 @derive(Copy)
-priv struct WheelCurve {
-    start: i64
-    end: i64
-    // Parabola a*x*x + b (period 0 in legacy bend units, -1 in
-    // semitones for GuitarBend), or vibrato amplitude a, offset b.
-    a: f64
-    b: f32
-    period: i32 = 0
+priv enum WheelShape {
+    Accidental(i32)
+    Portamento(i32)
+    Guitar { a: f64, b: f32 }
+    Legacy { a: f32, b: f32 }
+    Vibrato { amplitude: i32, low: i32, period: i32 }
 }
+
+@derive(Copy)
+priv struct WheelCurve { start: i64, end: i64, shape: WheelShape }
 
 priv struct Wheel {
     staff: u64 = 0
@@ -24,22 +25,29 @@ priv struct Wheel {
 }
 
 priv fn wheel_value(c: WheelCurve, tick: i64) -> i32 {
-    let scale = 2.0 * WHEEL_CENTER.to_f32() / WHEEL_RANGE.to_f32() / 100.0
+    let scale = WHEEL_CENTER.to_f32() / WHEEL_RANGE.to_f32()
+    let legacy = 2.0 * scale / 100.0
     let x = (tick - c.start).to_f32()
-    if c.period < 0 {
-        // GuitarBend evaluates in double before multiplying in float.
-        let y = (c.a * x.to_f64() * x.to_f64() + c.b.to_f64()).to_f32()
-        return (y * (WHEEL_CENTER.to_f32() / WHEEL_RANGE.to_f32())).to_i32()
+    match c.shape {
+        .Accidental(value) => value
+        .Portamento(delta) => (delta.to_f32() * (x / (c.end - c.start).to_f32()) * scale).to_i32()
+        .Guitar { a, b } => {
+            // GuitarBend evaluates in double before multiplying in float.
+            let y = (a * x.to_f64() * x.to_f64() + b.to_f64()).to_f32()
+            (y * scale).to_i32()
+        }
+        .Legacy { a, b } => {
+            // Studio contracts the second multiply and add. Keep their joint
+            // result at full precision until rounding once to float.
+            let y = ((a * x).to_f64() * x.to_f64() + b.to_f64()).to_f32()
+            (y * legacy).to_i32()
+        }
+        .Vibrato { amplitude, low, period } => {
+            let phase = (x / period.to_f32()).to_f64()
+            let wave = std.f64.asin(std.f64.sin(2.0 * std.f64.PI * phase))
+            ((amplitude.to_f64() * 2.0 / std.f64.PI * wave + low.to_f64()) * legacy.to_f64()).to_i32()
+        }
     }
-    if c.period == 0 {
-        // Studio contracts the second multiply and add. Keep their joint
-        // result at full precision until rounding once to float.
-        let y = ((c.a.to_f32() * x).to_f64() * x.to_f64() + c.b.to_f64()).to_f32()
-        return (y * scale).to_i32()
-    }
-    let phase = (x / c.period.to_f32()).to_f64()
-    let wave = std.f64.asin(std.f64.sin(2.0 * std.f64.PI * phase))
-    ((c.a * 2.0 / std.f64.PI * wave + c.b.to_f64()) * scale.to_f64()).to_i32()
 }
 
 // getPlayTicksForBend stops before the first tied note carrying its own
@@ -74,7 +82,7 @@ priv fn collect_bend(mut wheel: Wheel, staff: u64, on: i64, duration: i64, point
             a = (points[i + 1].pitch.to_f32() - p.pitch.to_f32()) / (x * x)
         }
         wheel.staff = staff
-        wheel.curves.push(WheelCurve { start, end, a: a.to_f64(), b: p.pitch.to_f32() })
+        wheel.curves.push(WheelCurve { start, end, shape: .Legacy { a, b: p.pitch.to_f32() } })
     }
 }
 
@@ -93,7 +101,7 @@ priv fn collect_vibrato(mut wheel: Wheel, staff: u64, start: i64, stop: i64, ty:
     if duration < period.to_i64() { return }
     let end = start + duration - duration % period.to_i64()
     wheel.staff = staff
-    wheel.curves.push(WheelCurve { start, end, a: (params.1 - params.0).to_f64(), b: params.0.to_f32(), period })
+    wheel.curves.push(WheelCurve { start, end, shape: .Vibrato { amplitude: params.1 - params.0, low: params.0, period } })
 }
 
 priv fn wheel_message(staff: u64, tick: i64, value: i32) -> Played {
@@ -165,6 +173,22 @@ priv fn merge_wheel(mut lane: Lane) fails { Error } {
         lane.played.push(wheel_message(before.staff, tick, WHEEL_CENTER))
     }
     for e in events { lane.played.push(e) }
+}
+
+test "playNote adds accidental cents to portamento until the reset before the target note" {
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument><Channel><program value='73'/></Channel></Instrument></Part><Staff><Measure><voice><Chord><durationType>quarter</durationType><Note><Accidental><subtype>accidentalQuarterToneSharpArrowDown</subtype></Accidental><pitch>60</pitch><tpc>14</tpc><Spanner type='Glissando'><Glissando><glissandoStyle>portamento</glissandoStyle></Glissando><next><location><fractions>1/4</fractions></location></next></Spanner></Note></Chord><Chord><durationType>quarter</durationType><Note><pitch>67</pitch><tpc>15</tpc><Spanner type='Glissando'><prev><location><fractions>-1/4</fractions></location></prev></Spanner></Note></Chord><Rest><durationType>half</durationType></Rest></voice></Measure></Staff></Score></museScore>"
+    let file = render(ms_mscx.read_mscx(xml)?, Options {})?
+    let count: u64 = 0
+    for e in file.tracks[0].events {
+        if e.kind() != 0xe0 { continue }
+        let value = e.b.to_i32() * 128 + e.a.to_i32()
+        if count == 0 { assert e.tick == 0 && value == 8533 }
+        if count == 1 { assert e.tick == 10 && value == 8632 }
+        if count == 47 { assert e.tick == 470 && value == 13221 }
+        if count == 48 { assert e.tick == 475 && value == WHEEL_CENTER }
+        count += 1
+    }
+    assert count == 49
 }
 
 test "MidiExportEventsTests testBends1 quadratic attack, hold and reset before restrike" {
