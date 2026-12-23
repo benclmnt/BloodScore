@@ -273,12 +273,13 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
             }
             .Write { doc, path, purpose: .Selection } => if s.find_doc(doc) is .Some(ix) {
                 let written = try save_selection(s.docs[ix], path)
+                if written is .Ok(.NoRoom) { s.jobs.push(no_room(path)) }
                 if written is .Err(e) { s.jobs.push(.Error { title: "Cannot save file “${file_title(path)}”", text: e.message() }) }
             }
             .Write { doc, path, purpose } => if s.find_doc(doc) is .Some(ix) {
                 let written = try save(mut s.docs[ix], path)
                 match written {
-                    .Ok(.Written { lost, old_parts }) => {
+                    .Ok(.Written { path, lost, old_parts }) => {
                         s.saved(ix, path, purpose)
                         if old_parts { s.jobs.push(.Error { title: "The parts in “${file_title(path)}” are from before your changes", text: "Here they are made anew from the score when you open or export them. MuseScore shows them as they were." }) }
                         if !lost.is_empty() { s.jobs.push(.Error { title: "“${file_title(path)}” is not complete", text: "This version cannot save all that is in the score. Left out: $lost." }) }
@@ -290,6 +291,10 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
                     .Ok(.Unsure) => {
                         s.stay()
                         s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "It could not be checked that nothing would be lost, so the file there was left as it is. Save the score under a new name." })
+                    }
+                    .Ok(.NoRoom) => {
+                        s.stay()
+                        s.jobs.push(no_room(path))
                     }
                     .Err(e) => {
                         s.stay()
@@ -363,49 +368,89 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
 @derive(Show)
 struct LoadError { text: str }
 
-priv fn load(path: str) -> ms_score.Score needs { std.sys.Host } fails { LoadError } {
+fn load(path: str) -> ms_score.Score needs { std.sys.Host } fails { LoadError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail LoadError { text: "The file could not be opened." } }
     let project = bscore.open_project(path, bscore.OpenParams {}) catch { _ => fail LoadError { text: "The file is corrupted, or not a score." } }
     move project.score
+}
+
+fn no_room(path: str) -> Job {
+    .Error { title: "“${file_title(path)}” was not saved", text: "It has pictures, parts or settings, which an .mscx keeps in files next to it, so it needs a folder of its own. Save it as .mscz, or under a name that no folder there has." }
 }
 
 /// How saving went.
 enum Saved {
     /// Written, but for `lost`.
     /// `old_parts` when from now on the parts stored in the file are older than its score.
-    Written { lost: str, old_parts: bool }
+    /// `path` is where, as a project with more files than one gets a folder of its own.
+    Written { path: str, lost: str, old_parts: bool }
     /// Left alone, as it holds `lost`, which would be gone.
     Kept { lost: str }
     /// Left alone, as there was no telling what would be lost.
     Unsure
+    /// Left alone, as its pictures and other files can't go next to it.
+    NoRoom
 }
 
 /// Writes a score in the format its new name asks for. The file a score came from is not replaced with
 /// less than it holds, and is kept next to the new one as a backup, as MuseScore does.
-priv fn save(mut d: Doc, path: str) -> Saved needs { std.sys.Host } fails { bscore.Failure } {
-    let format = bscore.Format.of_path(path)?
+fn save(mut d: Doc, asked: str) -> Saved needs { std.sys.Host } fails { bscore.Failure } {
+    let format = bscore.Format.of_path(asked)?
     if !(format is .Mscz | .Mscx) { fail bscore.Failure.NotSupported }
     let was: Vec<u8> = if is_project(d.path) && (std.sys.Fs.exists(d.path) ?? false) { bscore.read_file(d.path)? } else { [] }
     let lost = lost_in_saving(d.editor.s(), d.path, was)
+    let whole = format is .Mscz || is_whole(d.editor.s(), d.path, asked, was)
+    let .Some(path) = place_for(asked, d.path, format, whole) else { return .NoRoom }
     let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
     if there && !lost.sure { return .Unsure }
     if path == d.path && !was.is_empty() && !lost.text.is_empty() { return .Kept { lost: lost.text.clone() } }
-    let data = encoded(mut d, path, format, was)?
+    let data = encoded(mut d, path, whole, was)?
     if there {
         let backup = backup_path(path)
         std.sys.Fs.make_dir_all(std.path.parent(backup) ?? ".") catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
         write(backup, read(path)?)?
     }
-    write(path, data)?
+    write_project(path, format, whole, data)?
     let text = if lost.sure { lost.text.clone() } else { "unknown, as it could not be checked" }
-    .Written { lost: text, old_parts: format is .Mscz && !bscore.has_old_parts(d.path, was) && bscore.has_old_parts(path, data) }
+    .Written { path, lost: text, old_parts: whole && !bscore.has_old_parts(d.path, was) && bscore.has_old_parts(path, data) }
 }
 
-/// A score as the project file `path`, with what else the file it came from (`was`) holds.
-priv fn encoded(mut d: Doc, path: str, format: bscore.Format, was: [u8]) -> Vec<u8> needs { std.sys.Host } fails { bscore.Failure } {
+/// Whether a score needs more files than an `.mscx` at `path`: it has pictures, or it came with parts and settings.
+fn is_whole(s: ms_score.Score, from: str, path: str, was: [u8]) -> bool needs { std.sys.Fs } {
+    ms_mscx.is_archive(was) || ms_mscx.needs_files(s) || path != from && (bscore.is_unpacked(path) ?? true)
+}
+
+fn write_project(path: str, format: bscore.Format, whole: bool, data: Vec<u8>) needs { std.sys.Fs } fails { bscore.Failure } {
+    if format is .Mscx && whole { bscore.unpack(path, data)? } else { write(path, data)? }
+}
+
+/// Where a score asked to be saved as `path` goes, if there is room for all its files.
+fn place_for(path: str, from: str, format: bscore.Format, whole: bool) -> Option<str> needs { std.sys.Fs } {
+    if format is .Mscx && whole { room_for(path, from) } else { .Some(path.clone()) }
+}
+
+/// Where the main file of a project goes that is saved as the `.mscx` at `path`: into a new folder of that name, as
+/// MuseScore does, or where it is if it came from there. Its style would be taken for that of any other `.mscx` there.
+priv fn room_for(path: str, from: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = std.path.parent(path) ?? "."
+    try {
+        if path == from {
+            if bscore.is_unpacked(path)? { return .Some(path.clone()) }
+            for e in std.sys.Fs.list(dir)? {
+                if e.name != (std.path.file_name(path) ?? "") && std.text.ascii_lower_str(e.name).ends_with(".mscx") { return .None }
+            }
+            return .Some(path.clone())
+        }
+        let own = std.path.join(dir, file_title(path))
+        if std.sys.Fs.exists(own)? { .None } else { .Some(std.path.join(own, std.path.file_name(path) ?? "")) }
+    } catch { _ => .None }
+}
+
+/// A score as the project file `path`, `whole` with what else the file it came from (`was`) holds.
+priv fn encoded(mut d: Doc, path: str, whole: bool, was: [u8]) -> Vec<u8> needs { std.sys.Host } fails { bscore.Failure } {
     try {
         let archive: Option<ms_mscx.Container> = .None
-        if format is .Mscz {
+        if whole {
             let c = if ms_mscx.is_archive(was) { ms_mscx.Container.open(d.path, was)? } else { ms_mscx.Container.new(path) }
             if d.dirty() && !c.excerpts().is_empty() { c.put(bscore.OLD_PARTS, "The parts in this file are older than its score.\n")? }
             archive = .Some(move c)
@@ -419,10 +464,10 @@ priv fn encoded(mut d: Doc, path: str, format: bscore.Format, was: [u8]) -> Vec<
 /// `Song.mscz.autosave` (ProjectAutoSaver::projectAutoSavePath)
 fn autosave_path(path: str) -> str { "$path.autosave" }
 
-priv fn autosave(mut d: Doc) needs { std.sys.Host } fails { bscore.Failure } {
+fn autosave(mut d: Doc) needs { std.sys.Host } fails { bscore.Failure } {
     let was: Vec<u8> = if std.sys.Fs.exists(d.path) ?? false { bscore.read_file(d.path)? } else { [] }
     let path = d.path.clone()
-    write(autosave_path(path), encoded(mut d, path, bscore.Format.of_path(path)?, was)?)?
+    write(autosave_path(path), encoded(mut d, path, true, was)?)?
 }
 
 /// Moves an automatic save that couldn't be restored out of the way of the next: `Song.mscz.autosave.1`.
@@ -435,7 +480,7 @@ priv fn set_aside(path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn recover(path: str) -> ms_score.Score needs { std.sys.Host } fails { bscore.Failure } {
+fn recover(path: str) -> ms_score.Score needs { std.sys.Host } fails { bscore.Failure } {
     let project = bscore.read_project(path, read(autosave_path(path))?, bscore.OpenParams {})?
     move project.score
 }
