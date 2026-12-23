@@ -33,7 +33,18 @@ key() { local b; b="$(basename "$1")"; echo "${b%.*}_${b##*.}_$(shasum "$1" | cu
 
 # PDFs carry dates, UUIDs and /ID, MEI dates and random ids: drop those before comparing.
 norm() { case "$1" in *.mei) python3 -I "$ROOT/tools/mei_ids.py" "$1" ;; *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
-same() { cmp -s "$1" "$2" || cmp -s <(norm "$1") <(norm "$2"); }
+same() { cmp -s "$1" "$2" || cmp -s <(norm "$1") <(norm "$2") || { case "$1" in *.pdf) pdf_same "$1" "$2" ;; *) false ;; esac; }; }
+
+# A PDF matches when its document info (title, author, creator, page count, sizes, version; not the producer or dates)
+# is the same and every page renders pixel-identical: our PDF writer is not Qt's, so its bytes cannot be.
+pdf_same() {
+  local info='^(Title|Author|Creator|Pages|Page size|Page rot|PDF version|Encrypted|Tagged):'
+  cmp -s <(pdfinfo -l -1 "$1" | grep -E "$info") <(pdfinfo -l -1 "$2" | grep -E "$info") || return 1
+  local t ok=0; t="$(mktemp -d)"; mkdir "$t/r" "$t/c"
+  pdftoppm -r 200 -png "$1" "$t/r/p" && pdftoppm -r 200 -png "$2" "$t/c/p" &&
+    [ -n "$(ls "$t/r")" ] && diff -rq "$t/r" "$t/c" >/dev/null && ok=1
+  rm -rf "$t"; [ $ok = 1 ]
+}
 
 # outputs DIR NAME: the nonempty files a score produced, and no other's ("x-1.svg" is page 1 of "x").
 outputs() {
