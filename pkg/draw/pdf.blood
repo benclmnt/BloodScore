@@ -53,15 +53,12 @@ pub fn Pdf.new(title: str) -> Pdf {
     Pdf { file, info, root, tree }
 }
 
-priv fn PdfFile.stream(mut f: PdfFile, id: u64, data: [u8], is_font: bool) {
+priv fn PdfFile.stream(mut f: PdfFile, id: u64, data: [u8], attrs: str) {
     let bytes = std.compress.deflate.deflate_zlib_level(data, 1)
     f.begin(id)
     f.out.push_str("<< /Length ")
     f.out.push_u64(bytes.len())
-    if is_font {
-        f.out.push_str(" /Length1 ")
-        f.out.push_u64(data.len())
-    }
+    f.out.push_str(attrs)
     f.out.push_str(" /Filter /FlateDecode >>\nstream\n")
     f.out.push_bytes(bytes)
     f.out.push_str("\nendstream")
@@ -191,7 +188,34 @@ priv fn Pdf.text(mut doc: Pdf, font: Font, text: Text) fails { FontError } {
     doc.content.push_str("ET\n")
 }
 
-priv fn Pdf.page_content(mut doc: Pdf, p: Painter, width: f64, height: f64, mut alpha: Set<u32>) fails { FontError } {
+// Raster score images use straight RGB and a separate 8-bit soft mask.
+priv fn PdfFile.image(mut file: PdfFile, image: Pixmap) -> u64 fails { FontError } {
+    if !valid_image(image) { fail .Invalid }
+    let count = image.rgba.len() / 4
+    let rgb = std.bytes.Bytes.with_capacity(count * 3)
+    let alpha = std.bytes.Bytes.with_capacity(count)
+    let opaque = true
+    for i in 0..count {
+        let pos = i * 4
+        rgb.push_byte(image.rgba[pos])
+        rgb.push_byte(image.rgba[pos + 1])
+        rgb.push_byte(image.rgba[pos + 2])
+        let a = image.rgba[pos + 3]
+        alpha.push_byte(a)
+        if a != 255 { opaque = false }
+    }
+    let attrs = " /Type /XObject /Subtype /Image /Width ${image.width} /Height ${image.height} /BitsPerComponent 8"
+    if !opaque {
+        let mask = file.reserve()
+        file.stream(mask, alpha, "$attrs /ColorSpace /DeviceGray")
+        attrs.push(" /SMask $mask 0 R")
+    }
+    let id = file.reserve()
+    file.stream(id, rgb, "$attrs /ColorSpace /DeviceRGB")
+    id
+}
+
+priv fn Pdf.page_content(mut doc: Pdf, p: Painter, width: f64, height: f64, mut alpha: Set<u32>, mut images: Vec<u64>) fails { FontError } {
     doc.content.clear()
     doc.content.push_str("0.06 0 0 -0.06 0 ")
     pdf_real(mut doc.content, (height * 0.06).round())
@@ -203,6 +227,14 @@ priv fn Pdf.page_content(mut doc: Pdf, p: Painter, width: f64, height: f64, mut 
         let i = cmd.state
         doc.content.push_str("q\n")
         pdf_matrix(mut doc.content, p.states[i].transform)
+        if cmd.op is .Pixmap(index) {
+            let id = doc.file.image(p.pixmaps[index])?
+            images.push(id)
+            let r = p.pixmaps[index].rect
+            pdf_matrix(mut doc.content, ms_geom.Transform { m11: r.w, m22: -r.h, dx: r.x, dy: r.bottom() })
+            doc.content.push_str("/Im$id Do\nQ\n")
+            continue
+        }
         let pen = p.states[i].pen.color
         let brush = if cmd.op is .Text(_) { pen } else { p.states[i].brush.color }
         let opacity = ((pen >> 24) << 8) | (brush >> 24)
@@ -229,8 +261,7 @@ priv fn Pdf.page_content(mut doc: Pdf, p: Painter, width: f64, height: f64, mut 
                     if mode != 3 { doc.content.push_str("h\n") }
                     pdf_paint(mut doc.content, p.states[i], mode != 0, mode != 3)
                 },
-                .Pixmap(_) => fail .Unsupported,
-                .Text(_) => ()
+                _ => ()
             }
         }
         doc.content.push_str("Q\n")
@@ -243,7 +274,8 @@ pub fn Pdf.add_page(mut doc: Pdf, p: Painter, width: f64, height: f64) fails { F
     let h = (height * 0.06).round()
     if !(w > 0.0 && h > 0.0) { fail .Invalid }
     let alpha = Set.new<u32>()
-    doc.page_content(p, width, height, mut alpha)?
+    let images: Vec<u64> = []
+    doc.page_content(p, width, height, mut alpha, mut images)?
     let page = doc.file.reserve()
     let content = doc.file.reserve()
     doc.pages.push(page)
@@ -256,6 +288,8 @@ pub fn Pdf.add_page(mut doc: Pdf, p: Painter, width: f64, height: f64) fails { F
     pdf_real(mut doc.file.out, h)
     doc.file.out.push_str("]\n/Resources << /Font <<\n")
     for f in doc.fonts { doc.file.out.push_str("/F${f.obj} ${f.obj} 0 R\n") }
+    doc.file.out.push_str(">> /XObject <<\n")
+    for id in images { doc.file.out.push_str("/Im$id $id 0 R\n") }
     doc.file.out.push_str(">> /ExtGState <<\n")
     for a in alpha.items_view() {
         doc.file.out.push_str("/A$a << /Type /ExtGState /CA ")
@@ -266,7 +300,7 @@ pub fn Pdf.add_page(mut doc: Pdf, p: Painter, width: f64, height: f64) fails { F
     }
     doc.file.out.push_str(">> >> >>")
     doc.file.end()
-    doc.file.stream(content, doc.content, false)
+    doc.file.stream(content, doc.content, "")
 }
 
 priv fn to_unicode(font: PdfFont) -> std.bytes.Bytes {
@@ -328,8 +362,8 @@ priv fn PdfFile.embed(mut file: PdfFile, font: PdfFont, book: FontBook) fails { 
     pdf_real(mut file.out, fm.cap_height)
     file.out.push_str("/StemV 50 /FontFile2 $font_file 0 R >>")
     file.end()
-    file.stream(font_file, subset.bytes, true)
-    file.stream(unicode, to_unicode(font), false)
+    file.stream(font_file, subset.bytes, " /Length1 ${subset.bytes.len()}")
+    file.stream(unicode, to_unicode(font), "")
 }
 
 pub fn Pdf.finish(move doc: Pdf, book: FontBook) -> Vec<u8> fails { FontError } {
