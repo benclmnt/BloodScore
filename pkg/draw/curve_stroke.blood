@@ -104,13 +104,18 @@ priv fn quarter_arc(center: ms_geom.Point, x: ms_geom.Point, y: ms_geom.Point) -
     ms_geom.Bezier.new(u, u.add(y.mul(KAPPA)), v.add(x.mul(KAPPA)), v)
 }
 
-priv fn curve_join(mut flat: FlatPath, center: ms_geom.Point, prev: ms_geom.Point, next: ms_geom.Point, radius: f64, tol: f64) {
-    let a = center.add(right_normal(prev).mul(radius))
-    let b = center.add(right_normal(next).mul(radius))
+priv fn curve_join(mut flat: FlatPath, center: ms_geom.Point, prev: ms_geom.Point, next: ms_geom.Point, pen: Pen, tol: f64) {
+    let radius = pen.width * 0.5
+    let a = right_normal(prev).mul(radius)
+    let b = right_normal(next).mul(radius)
     if a.same(b) { return }
-    if cross(prev, next) < 0.0 && next.dot(next) > radius * radius {
+    if cross(prev, next) < 0.0 && (pen.join != 128 || next.dot(next) > radius * radius) {
         flat.points.push(center)
-    } else {
+    } else if pen.join == 0 {
+        let (u, v) = miter(center, a, b, radius)
+        flat.points.push(u)
+        if !u.same(v) { flat.points.push(v) }
+    } else if pen.join == 128 {
         // QStroker uses the absolute difference of QLineF angles, not
         // necessarily the shorter arc when crossing the positive x axis.
         let first = angle_quarters(prev)
@@ -134,10 +139,26 @@ priv fn curve_join(mut flat: FlatPath, center: ms_geom.Point, prev: ms_geom.Poin
             flatten_cubic(mut flat, piece, tol, 0)
         }
     }
-    flat.points.push(b)
+    flat.points.push(center.add(b))
 }
 
-priv fn stroke_side(mut flat: FlatPath, els: [Element], backwards: bool, radius: f64, tol: f64) {
+// Each open side ends with a cap leading to the opposite side. The
+// tangent is that of the cubic, not of its final flattened segment.
+priv fn curve_cap(mut flat: FlatPath, center: ms_geom.Point, tangent: ms_geom.Point, pen: Pen, tol: f64) {
+    let dir = tangent.normalized().mul(pen.width * 0.5)
+    if pen.cap == 32 {
+        let (first, last) = cap_curves(center, dir)
+        flatten_cubic(mut flat, first, tol, 0)
+        flatten_cubic(mut flat, last, tol, 0)
+    } else if pen.cap == 16 {
+        let normal = ms_geom.Point.new(dir.y, -dir.x)
+        flat.points.push(center.add(normal).add(dir))
+        flat.points.push(center.sub(normal).add(dir))
+    }
+}
+
+priv fn stroke_side(mut flat: FlatPath, els: [Element], backwards: bool, closed: bool, pen: Pen, tol: f64) {
+    let radius = pen.width * 0.5
     let i = if backwards { els.len() - 1 } else { 0 }
     let start = els[i].pt
     let prev = ms_geom.Point {}
@@ -166,51 +187,75 @@ priv fn stroke_side(mut flat: FlatPath, els: [Element], backwards: bool, radius:
         if first.is_null() {
             first = dir
             flat.points.push(a.add(right_normal(dir).mul(radius)))
-        } else { curve_join(mut flat, a, prev, dir, radius, tol) }
+        } else { curve_join(mut flat, a, prev, dir, pen, tol) }
         if cubic {
             for n in 0..count { flatten_cubic(mut flat, curves[n], tol, 0) }
         } else { flat.points.push(b.add(right_normal(dir).mul(radius))) }
         prev = last
     }
-    if !first.is_null() { curve_join(mut flat, start, prev, first, radius, tol) }
+    if first.is_null() { return }
+    if closed { curve_join(mut flat, start, prev, first, pen, tol) }
+    else { curve_cap(mut flat, els[i].pt, prev, pen, tol) }
 }
 
-// Closed solid contours have two independently wound sides. Open paths
-// and dashed strokes still need the cap and phase handling in stroke_edges.
-priv fn closed_round_stroke(mut r: Raster, mut flat: FlatPath, els: [Element], t: ms_geom.Transform, pen: Pen) -> bool {
-    if pen.style != 1 || pen.join != 128 || pen.width <= 0.0 || els.len() < 4 { return false }
-    if els[0].kind != 0 { return false }
-    let first: u64 = 0
+// QStroker::processCurrentSubpath. Closed contours have two independently
+// wound sides. Open contours form a single loop with caps at both ends.
+priv fn curve_stroke(mut r: Raster, mut flat: FlatPath, els: [Element], t: ms_geom.Transform, pen: Pen) -> bool {
+    if pen.style != 1 || pen.width <= 0.0 || els.len() < 4 || els[0].kind != 0 { return false }
+    let cubic = false
     let cursor: u64 = 1
     while cursor < els.len() {
         match els[cursor].kind {
-            0 => {
-                if !els[first].pt.same(els[cursor - 1].pt) { return false }
-                first = cursor
-                cursor += 1
-            }
-            1 => cursor += 1
+            0 | 1 => cursor += 1
             2 => {
                 if cursor + 2 >= els.len() || els[cursor + 1].kind != 3 || els[cursor + 2].kind != 3 { return false }
+                cubic = true
                 cursor += 3
             }
             _ => return false
         }
     }
-    if !els[first].pt.same(els[cursor - 1].pt) { return false }
+    if !cubic && pen.join != 128 { return false }
     let tol = 0.25 / std.num.max(max_scale(t), 1e-9)
-    first = 0
+    let first: u64 = 0
     for i in 1..=els.len() {
         if i < els.len() && els[i].kind != 0 { continue }
-        for backwards in [false, true] {
-            flat.points.clear()
-            stroke_side(mut flat, els[first..i], backwards, pen.width * 0.5, tol)
+        let closed = els[first].pt.same(els[i - 1].pt)
+        flat.points.clear()
+        stroke_side(mut flat, els[first..i], false, closed, pen, tol)
+        if closed {
             fill_edges(mut r, t, flat.points)
+            flat.points.clear()
         }
+        stroke_side(mut flat, els[first..i], true, closed, pen, tol)
+        fill_edges(mut r, t, flat.points)
         first = i
     }
     raster_paint(mut r, pen.color, true)
     true
+}
+
+// TDraw::draw(ChordLine), fall at 1200 dpi. Qt 6.10 ARGB32 on white,
+// with and without a return segment to exercise the curve-to-line join.
+test "Open cubic chord lines cap the shifted sides, not flattened segments" {
+    let path = Path.new()
+    path.move_to(12.125, 12.62)
+    path.cubic_to(.{ x: 61.725, y: 12.62 }, .{ x: 111.325, y: 53.953 }, .{ x: 111.325, y: 95.286 })
+    let book = FontBook.new()
+    let cases: Vec<(u8, u8, u32, u32)> = [
+        (16, 64, 0xb15e0709, 0x7f77b151), (32, 128, 0x2861c531, 0x52927a87), (0, 0, 0xffda2bec, 0x617348f3)
+    ]
+    for extra in [false, true] {
+        if extra { path.line_to(70.0, 72.0) }
+        for (cap, join, plain, joined) in cases {
+            let p = Painter.new("pngwriter")
+            p.set_pen(Pen { width: 13.23, cap, join })
+            p.set_brush(Brush { style: 0 })
+            p.draw_path(path)
+            let r = render_page(p, PngOptions { width: 136.0, height: 120.0 }, mut book)?
+            assert std.hash.crc32(r.pixels) == if extra { joined } else { plain }
+        }
+    }
 }
 
 test "Round polyline caps follow Qt cubic subdivision" {
