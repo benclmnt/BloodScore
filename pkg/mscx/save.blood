@@ -9,6 +9,7 @@ pub fn write_mscx(s: ms_score.Score) -> Vec<u8> { write_score(s, true) }
 priv fn write_score(s: ms_score.Score, project: bool) -> Vec<u8> {
     let w = Writer.document()
     w.last_id = max_eid(s)
+    w.lines = index_spans(s)
     w.start("Score")
     w.eid(eid_of(s, ms_score.NO_ITEM))
     if s.page_offset != 0 { w.number("page-offset", s.page_offset) }
@@ -106,27 +107,30 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
         let track = staff * ms_score.VOICES + voice
         let seg = bar.first_seg
         let cursor = ms_score.FRACTION_ZERO
-        while seg.ok() {
+        loop {
+            let event = next_event(w.lines, bar, staff, voice)
+            if event is .Some(e) && (!seg.ok() || e.here.fraction < s.segment(seg).rtick) {
+                move_voice(mut w, mut written, voice, mut cursor, e.here.fraction)
+                emit_event(mut w, s, e)
+                continue
+            }
+            if !seg.ok() { break }
             let id = s.el(seg, track)
             let annotation = s.first_child(seg)
             let element = id.ok() && !s.is_generated(id)
             while annotation.ok() && (s.track(annotation) != track || s.is_generated(annotation)) { annotation = s.next(annotation) }
-            if annotation.ok() || element {
-                if written <= voice {
-                    for _ in written..voice { w.empty("voice") }
-                    w.start("voice")
-                    written = voice + 1
-                }
-                let at = s.segment(seg).rtick
-                if at != cursor {
-                    w.start("location")
-                    w.tag("fractions", "${at.sub(cursor).reduced()}")
-                    w.end()
-                    cursor = at
-                }
+            let at = s.segment(seg).rtick
+            let lines = s.segment(seg).ty == ms_score.SEG_CHORD_REST && event is .Some(e) && e.here.fraction == at
+            if annotation.ok() || element || lines {
+                move_voice(mut w, mut written, voice, mut cursor, at)
                 while annotation.ok() {
                     if s.track(annotation) == track && !s.is_generated(annotation) { write_item(mut w, s, annotation) }
                     annotation = s.next(annotation)
+                }
+                if lines {
+                    while next_event(w.lines, bar, staff, voice) is .Some(e) && e.here.fraction == at {
+                        emit_event(mut w, s, e)
+                    }
                 }
                 if element {
                     if s.kind(id).is_chord_rest() {
@@ -140,6 +144,20 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
         if written == voice + 1 { w.end() }
     }
     w.end()
+}
+
+priv fn move_voice(mut w: Writer, mut written: u64, voice: u64, mut cursor: ms_score.Fraction, at: ms_score.Fraction) {
+    if written <= voice {
+        for _ in written..voice { w.empty("voice") }
+        w.start("voice")
+        written = voice + 1
+    }
+    if at != cursor {
+        w.start("location")
+        w.tag("fractions", "${at.sub(cursor).reduced()}")
+        w.end()
+        cursor = at
+    }
 }
 
 priv fn write_tuplet_start(mut w: Writer, s: ms_score.Score, el: ms_score.ItemId, id: ms_score.ItemId) {
@@ -173,6 +191,7 @@ priv fn write_cr(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
         if s.is_set(id, .MmrestNumberOffset) { w.real("mmRestNumberOffset", s.get_real(id, .MmrestNumberOffset)) }
         if s.is_set(id, .MmrestNumberVisible) { w.flag("mmRestNumberVisible", s.get_bool(id, .MmrestNumberVisible)) }
     }
+    write_chord_ends(mut w, s, id)
     let first = child
     while child.ok() {
         if !s.is_generated(child) && s.kind(child) is .Lyrics | .Articulation | .Ornament { write_item(mut w, s, child) }
@@ -275,13 +294,33 @@ priv fn write_item(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
             if c.for_instrument_change { w.int("forInstrumentChange", 1) }
         },
         .Harmony => write_harmony(mut w, s, id),
-        .Dynamic => w.tag("subtype", (ms_score.DynamicType.at(sub) ?? .Other).name()),
+        .Dynamic => {
+            w.tag("subtype", (ms_score.DynamicType.at(sub) ?? .Other).name())
+            for pid in [ms_score.Pid.Velocity, .AvoidBarlines, .CenterOnNotehead, .Play, .AnchorToEndOfPrevious, .VeloChange] {
+                write_override(mut w, s, id, pid)
+            }
+        },
         .TempoText => {
             if s.is_set(id, .Play) && !s.get_bool(id, .Play) { w.int("play", 0) }
             w.tag("tempo", tempo_text(s.get_real(id, .Tempo)))
             if s.get_bool(id, .TempoFollowText) { w.int("followText", 1) }
         },
-        .Articulation | .Fermata | .Breath | .Ornament => w.tag("subtype", s.sym(id).name()),
+        .Fermata | .Breath => w.tag("subtype", s.sym(id).name()),
+        .Articulation | .Ornament | .Trill => {
+            if kind == .Trill { w.tag("subtype", (ms_score.TrillType.at(sub) ?? .TrillLine).name()) }
+            else { w.tag("subtype", s.sym(id).name()) }
+            write_override(mut w, s, id, .Play)
+            if s.is_set(id, .OrnamentStyle) && s.get_int(id, .OrnamentStyle) != 0 {
+                w.tag("ornamentStyle", (ms_score.OrnamentStyle.from_int(s.get_int(id, .OrnamentStyle)) ?? .Default).name())
+            }
+        },
+        .Hairpin => {
+            w.number("subtype", s.hairpin_type(id).to_int())
+            write_override(mut w, s, id, .VeloChange)
+            if s.is_set(id, .VeloChangeMethod) {
+                w.tag("veloChangeMethod", (ms_score.ChangeMethod.from_int(s.get_int(id, .VeloChangeMethod)) ?? .Normal).name())
+            }
+        },
         .Vbox | .Hbox | .Tbox | .Fbox => {
             // Vertical frames always state their height, horizontal ones their width.
             if s.is_set(id, .BoxHeight) || s.kind(id) is .Vbox | .Fbox { w.real("height", s.get_real(id, .BoxHeight)) }
@@ -335,10 +374,11 @@ priv fn write_item(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     }
     let child = s.first_child(id)
     while child.ok() {
-        if !s.is_generated(child) { write_item(mut w, s, child) }
+        if !s.is_generated(child) && !(kind == .Note && s.kind(child).is_spanner()) { write_item(mut w, s, child) }
         child = s.next(child)
     }
     if kind == .Note {
+        write_note_ends(mut w, s, id)
         let n = s.note(id)
         w.number("pitch", n.pitch)
         write_override(mut w, s, id, .CentOffset)

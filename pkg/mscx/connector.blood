@@ -1,0 +1,203 @@
+namespace ms_mscx
+
+// Location::toAbsolute/toRelative. Staff, voice, measure, fraction and note
+// are differences. The grace index is always that of the destination.
+@derive(Copy)
+priv struct Location {
+    priv staff: i32 = 0
+    priv voice: i32 = 0
+    priv measure: i32 = 0
+    priv fraction: ms_score.Fraction = ms_score.FRACTION_ZERO
+    priv grace: i32 = -1
+    priv note: i32 = 0
+}
+
+@derive(Copy)
+priv struct Connector {
+    priv kind: ms_score.ElementType
+    priv receiver: ms_score.ItemId
+    priv track: u64
+    priv offset: ms_score.Fraction
+    priv id: ms_score.ItemId = ms_score.NO_ITEM
+    priv delta: Location = Location {}
+}
+
+priv fn endpoint_delta(mut r: Reader) -> Location fails { Error } {
+    let d = Location {}
+    while r.child()? {
+        if r.name() != "location" {
+            r.skip()?
+            continue
+        }
+        while r.child()? {
+            match r.name() {
+                "staves" => d.staff = r.number()?,
+                "voices" => d.voice = r.number()?,
+                "measures" => d.measure = r.number()?,
+                "fractions" => d.fraction = r.fraction()?,
+                "grace" => d.grace = r.number()?,
+                "notes" => d.note = r.number()?,
+                _ => r.skip()?,
+            }
+        }
+    }
+    d
+}
+
+priv fn read_connector(mut r: Reader, mut s: ms_score.Score, receiver: ms_score.ItemId, track: u64, offset: ms_score.Fraction) fails { Error } {
+    let name = r.attr("type")
+    let kind = ms_score.ElementType.from_name(name) ?? .Invalid
+    let parent = s.kind(receiver)
+    if !kind.is_spanner() || (kind == .Tie && parent != .Note) || (kind == .Slur && !parent.is_chord_rest()) {
+        r.skip()?
+        return
+    }
+    let c = Connector { kind, receiver, track, offset }
+    let next = false
+    let prev = false
+    while r.child()? {
+        let tag = r.name()
+        if tag == name && !c.id.ok() {
+            c.id = s.create(kind, track)
+            if kind == .Hairpin { s.items[c.id.index()].sub = ms_score.HairpinType.CrescHairpin.index().to_u16() }
+            read_item(mut r, mut s, c.id)?
+            // Trill::setTrillType creates an ornament even in files that
+            // only carry the line subtype. Reuse an explicit one if present.
+            if kind == .Trill && !s.child(c.id, .Ornament).ok() {
+                let sym: ms_score.SymId = match ms_score.TrillType.from_int(s.get_int(c.id, .TrillType)) {
+                    .Some(.UpprallLine) => .OrnamentUpPrall,
+                    .Some(.DownprallLine) => .OrnamentDownMordent,
+                    _ => .OrnamentTrill,
+                }
+                let ornament = s.create(.Ornament, track)
+                s.set_sym(ornament, sym)
+                s.add(c.id, ornament)
+            }
+        } else if tag == "next" || tag == "prev" {
+            c.delta = endpoint_delta(mut r)?
+            next = tag == "next"
+            prev = !next
+        } else { r.skip()? }
+    }
+    if (next && c.id.ok()) || (prev && !c.id.ok()) { r.connectors.push(c) }
+}
+
+priv fn place(s: ms_score.Score, m: ms_score.ItemId, track: u64, offset: ms_score.Fraction) -> Location {
+    Location { staff: (track / ms_score.VOICES).to_i32(), voice: (track % ms_score.VOICES).to_i32(),
+        measure: s.measure(m).index.to_i32(), fraction: offset }
+}
+
+// Called after the chord has its notes in pitch order and its grace chords
+// attached. Neither is necessarily known when <Spanner> itself is read.
+priv fn item_place(s: ms_score.Score, id: ms_score.ItemId) -> Option<Location> {
+    let seg = s.segment_of(id)
+    if !seg.ok() { return .None }
+    let p = place(s, s.segment(seg).measure, s.track(id), s.segment(seg).rtick)
+    let cr = id
+    if s.kind(id) == .Note {
+        cr = s.parent(id)
+        let n = s.first_child(cr)
+        while n.ok() && n != id {
+            p.note += 1
+            n = s.next(n)
+        }
+    }
+    if s.kind(cr) == .Chord && s.chord_rest(cr).grace != .Normal {
+        let g = s.after_notes(s.parent(cr))
+        p.grace = 0
+        while g.ok() && g != cr {
+            p.grace += 1
+            g = s.next(g)
+        }
+    }
+    .Some(p)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Address {
+    priv bar: i64
+    priv track: i64
+    priv num: i32
+    priv den: i32
+    priv note: i64
+    priv grace: i32
+}
+
+priv fn address(p: Location, d: Location) -> Address {
+    let f = p.fraction.add(d.fraction).reduced()
+    let staff = p.staff.to_i64() + d.staff.to_i64()
+    Address { bar: p.measure.to_i64() + d.measure.to_i64(), track: staff * ms_score.VOICES.to_i64() + p.voice.to_i64() + d.voice.to_i64(),
+        num: f.num, den: f.den, note: p.note.to_i64() + d.note.to_i64(), grace: d.grace }
+}
+
+@derive(Eq, Hash)
+priv struct SpanKey {
+    priv ty: u16
+    priv start: Address
+    priv end: Address
+}
+
+priv fn endpoint_key(s: ms_score.Score, c: Connector) -> Option<SpanKey> {
+    let p = if s.kind(c.receiver) == .Measure { place(s, c.receiver, c.track, c.offset) }
+        else { item_place(s, c.receiver) ?? return .None }
+    let here = address(p, Location { grace: p.grace })
+    let there = address(p, c.delta)
+    let ty = c.kind.index().to_u16()
+    if c.id.ok() { .Some(SpanKey { ty, start: here, end: there }) }
+    else { .Some(SpanKey { ty, start: there, end: here }) }
+}
+
+// ConnectorInfoReader::addToScore. Match both directions, so an unrelated
+// note at the same time cannot steal a tie. File order is staff-major; the
+// destination can have appeared before the start, even in another voice.
+priv fn connect_spanners(mut s: ms_score.Score, connectors: [Connector]) {
+    if connectors.len() == 0 { return }
+    let ends: Map<SpanKey, u64> = Map.new()
+    // Several lines of the same kind can share both endpoints. Chain
+    // equal addresses in file order, consuming one per start.
+    let next: Vec<u64> = []
+    for i in 0..connectors.len() {
+        let j = connectors.len() - i - 1
+        let c = connectors[j]
+        let link = connectors.len()
+        if !c.id.ok() && endpoint_key(s, c) is .Some(key) {
+            link = ends.lookup(key) ?? link
+            ends.insert(move key, j)
+        }
+        next.push(link)
+    }
+    for c in connectors {
+        if !c.id.ok() { continue }
+        let .Some(key) = endpoint_key(s, c) else { continue }
+        let .Some(i) = ends.remove(key) else { continue }
+        let link = next[connectors.len() - i - 1]
+        if link < connectors.len() { ends.insert(move key, link) }
+        let dest = connectors[i]
+        let start = s.tick(c.receiver).add(c.offset).reduced()
+        let end = s.tick(dest.receiver).add(dest.offset).reduced()
+        if end < start { continue }
+        let sp = ms_score.Spanner { tick: start, ticks: end.sub(start).reduced(), track2: dest.track.to_u16() }
+        let at = s.at(c.id)
+        if s.kind(c.receiver) == .Measure {
+            sp.anchor = if c.kind == .Volta { .Measure } else { .Segment }
+        } else {
+            sp.start = c.receiver
+            sp.end = dest.receiver
+            if s.kind(c.receiver) == .Note {
+                if s.kind(dest.receiver) != .Note || c.receiver == dest.receiver { continue }
+                sp.anchor = .Note
+                let back = s.at(dest.receiver)
+                if c.kind == .Tie {
+                    if s.note(c.receiver).tie_for.ok() || s.notes[back].tie_back.ok() { continue }
+                    s.notes[back].tie_back = c.id
+                } else {
+                    sp.next_back = s.notes[back].spanners_back
+                    s.notes[back].spanners_back = c.id
+                }
+                s.add(c.receiver, c.id)
+            } else { sp.anchor = .Chord }
+        }
+        s.spans[at] = move sp
+        if s.spans[at].anchor != .Note { s.add_spanner(c.id) }
+    }
+}

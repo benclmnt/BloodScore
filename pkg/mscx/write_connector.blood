@@ -1,0 +1,131 @@
+namespace ms_mscx
+
+// Chord connectors are nested in the receiver; segment connectors are
+// separate voice events and may have no chord or rest at either end.
+@derive(Copy)
+priv struct SpanEvent {
+    priv id: ms_score.ItemId
+    priv here: Location
+    priv there: Location
+    // Score order, opening before closing for a zero-length line.
+    priv sequence: u32
+}
+
+@derive(Copy)
+priv struct ChordEnd {
+    priv id: ms_score.ItemId
+    priv opening: bool
+    priv next: u64
+}
+
+priv struct SpanIndex {
+    priv events: Vec<SpanEvent> = []
+    priv cursor: u64 = 0
+    priv chords: Map<ms_score.ItemId, u64> = Map.new()
+    priv ends: Vec<ChordEnd> = []
+}
+
+priv fn index_chord(mut index: SpanIndex, cr: ms_score.ItemId, id: ms_score.ItemId, opening: bool) {
+    let next = index.chords.lookup(cr) ?? 0
+    index.ends.push(ChordEnd { id, opening, next })
+    index.chords.insert(cr, index.ends.len())
+}
+
+priv fn compare_event(a: SpanEvent, b: SpanEvent) -> Ordering {
+    if a.here.staff != b.here.staff { return a.here.staff.cmp(b.here.staff) }
+    if a.here.measure != b.here.measure { return a.here.measure.cmp(b.here.measure) }
+    if a.here.voice != b.here.voice { return a.here.voice.cmp(b.here.voice) }
+    if a.here.fraction != b.here.fraction { return a.here.fraction.cmp(b.here.fraction) }
+    a.sequence.cmp(b.sequence)
+}
+
+priv fn index_spans(s: ms_score.Score) -> SpanIndex {
+    let index = SpanIndex {}
+    for i in 0..s.spanners.len() {
+        let id = s.spanners[i]
+        let sp = s.spanner(id)
+        if s.is_generated(id) || sp.anchor == .Note { continue }
+        if sp.anchor == .Chord || s.kind(id) == .Slur {
+            if sp.start.ok() && sp.end.ok() {
+                index_chord(mut index, sp.start, id, true)
+                index_chord(mut index, sp.end, id, false)
+            }
+            continue
+        }
+        let first = s.measure_at(sp.tick)
+        let last = s.measure_at(sp.tick2())
+        let track = s.track(id)
+        let track2 = if sp.track2 == ms_score.NO_TRACK { track } else { sp.track2.to_u64() }
+        if !first.ok() || !last.ok() || track >= s.ntracks() || track2 >= s.ntracks() { continue }
+        let a = place(s, first, track, sp.tick.sub(s.measure(first).tick).reduced())
+        let b = place(s, last, track2, sp.tick2().sub(s.measure(last).tick).reduced())
+        index.events.push(SpanEvent { id, here: a, there: b, sequence: (2 * i).to_u32() })
+        index.events.push(SpanEvent { id, here: b, there: a, sequence: (2 * i + 1).to_u32() })
+    }
+    index.events.sort_by { a, b => compare_event(a, b) }
+    index
+}
+
+priv fn write_connector(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, opening: bool, here: Location, there: Location) {
+    w.start_attr("Spanner", "type", s.kind(id).name())
+    if opening { write_item(mut w, s, id) }
+    w.start(if opening { "next" } else { "prev" })
+    w.start("location")
+    if there.staff != here.staff { w.number("staves", there.staff - here.staff) }
+    if there.voice != here.voice { w.number("voices", there.voice - here.voice) }
+    if there.measure != here.measure { w.number("measures", there.measure - here.measure) }
+    if there.fraction != here.fraction { w.tag("fractions", "${there.fraction.sub(here.fraction).reduced()}") }
+    if there.grace >= 0 { w.number("grace", there.grace) }
+    if there.note != here.note { w.number("notes", there.note - here.note) }
+    w.end()
+    w.end()
+    w.end()
+}
+
+priv fn write_attached(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, opening: bool) {
+    if !id.ok() || s.is_generated(id) { return }
+    let sp = s.spanner(id)
+    if !sp.start.ok() || !sp.end.ok() { return }
+    let a = item_place(s, sp.start) ?? return
+    let b = item_place(s, sp.end) ?? return
+    if opening { write_connector(mut w, s, id, true, a, b) }
+    else { write_connector(mut w, s, id, false, b, a) }
+}
+
+priv fn write_note_ends(mut w: Writer, s: ms_score.Score, note: ms_score.ItemId) {
+    let n = s.note(note)
+    write_attached(mut w, s, n.tie_for, true)
+    write_attached(mut w, s, n.tie_back, false)
+    let child = s.first_child(note)
+    while child.ok() {
+        if s.kind(child).is_spanner() && child != n.tie_for && child != n.tie_back { write_attached(mut w, s, child, true) }
+        child = s.next(child)
+    }
+    let back = n.spanners_back
+    while back.ok() {
+        write_attached(mut w, s, back, false)
+        back = s.spanner(back).next_back
+    }
+}
+
+priv fn write_chord_ends(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId) {
+    if w.lines.ends.is_empty() { return }
+    let i = w.lines.chords.lookup(cr) ?? 0
+    while i > 0 {
+        let e = w.lines.ends[i - 1]
+        write_attached(mut w, s, e.id, e.opening)
+        i = e.next
+    }
+}
+
+priv fn emit_event(mut w: Writer, s: ms_score.Score, e: SpanEvent) {
+    write_connector(mut w, s, e.id, e.sequence % 2 == 0, e.here, e.there)
+    w.lines.cursor += 1
+}
+
+priv fn next_event(index: SpanIndex, bar: ms_score.Measure, staff: u64, voice: u64) -> Option<SpanEvent> {
+    if index.cursor >= index.events.len() || bar.mmrest_count > 0 { return .None }
+    let e = index.events[index.cursor]
+    if e.here.staff != staff.to_i32() || e.here.measure != bar.index.to_i32() || e.here.voice != voice.to_i32() { return .None }
+    .Some(e)
+}
