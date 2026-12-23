@@ -1,0 +1,122 @@
+namespace ms_musicxml
+
+@derive(Copy)
+priv struct TupletRun {
+    group: ms_score.ItemId = ms_score.NO_ITEM
+    implicit: bool = false
+    smallest: ms_score.Fraction = ms_score.FRACTION_ZERO
+}
+
+priv fn read_tuplet_style(mut s: ms_score.Score, id: ms_score.ItemId, d: Document, node: u64) {
+    let bracket = d.attr(node, "bracket")
+    if bracket is "yes" | "no" {
+        let ty: ms_score.TupletBracketType = if bracket == "yes" { .ShowBracket } else { .ShowNoBracket }
+        s.put(id, .BracketType, .Int(ty.to_int()))
+    }
+    let number = d.attr(node, "show-number")
+    if number is "both" | "none" {
+        let ty: ms_score.TupletNumberType = if number == "both" { .ShowRelation } else { .NoText }
+        s.put(id, .NumberType, .Int(ty.to_int()))
+    }
+    let placement = d.attr(node, "placement")
+    if placement is "above" | "below" {
+        let dir: ms_score.DirectionV = if placement == "above" { .Up } else { .Down }
+        s.put(id, .Direction, .Int(dir.to_int()))
+    }
+}
+
+// Compute baseLen on every termination path, including a missing stop
+// followed by a new start, an ordinary note, or the barline.
+priv fn finish_tuplet(mut s: ms_score.Score, mut run: TupletRun) {
+    if !run.group.ok() { return }
+    let row = s.at(run.group)
+    let base = s.tuplets[row].ticks.div_int(s.tuplets[row].ratio.den)
+    if ms_score.Duration.exact(base) is .Some(duration) {
+        s.tuplets[row].base = duration.ty
+        s.tuplets[row].base_dots = duration.dots.to_u8()
+    }
+    run.group = ms_score.NO_ITEM
+}
+
+// MusicXmlTupletState::isTupletFilled, expressed in score time. Each dot
+// halves the smallest counting unit. An explicit group continues to its
+// stop, even when the number of chords exceeds actual-notes.
+priv fn import_tuplet(mut s: ms_score.Score, mut run: TupletRun, id: ms_score.ItemId, tag: TimedTag, d: Document) fails { Error } {
+    let ratio = tag.rhythm.ratio.inverse()
+    if ratio.num == ratio.den { finish_tuplet(mut s, mut run); return }
+    let node = d.child(d.child(tag.node, "notations"), "tuplet")
+    let mark = d.attr(node, "type")
+    if !run.group.ok() || mark == "start" || !ratio.identical(s.tuplet(run.group).ratio) {
+        finish_tuplet(mut s, mut run)
+        let track = s.track(id)
+        run = TupletRun { group: s.create(.Tuplet, track), implicit: mark != "start" }
+        let row = s.at(run.group)
+        let tick = s.tick(id)
+        s.tuplets[row] = ms_score.Tuplet { ratio, tick, base: tag.rhythm.written.ty }
+        if node != 0 { read_tuplet_style(mut s, run.group, d, node) }
+        let measure = s.measure_of(id)
+        s.add(measure, run.group)
+    }
+    s.add_to_tuplet(run.group, id)
+    let row = s.at(run.group)
+    let length = advance(s.tuplets[row].ticks, tag.rhythm.length)?
+    s.tuplets[row].ticks = length
+    if mark == "stop" { finish_tuplet(mut s, mut run); return }
+    if !run.implicit { return }
+    let written = tag.rhythm.written
+    let unit = written.ty.fraction().div_int(1 << written.dots)
+    if unit.num > 0 && (run.smallest.is_zero() || unit < run.smallest) { run.smallest = unit }
+    let normal = ms_score.DurationType.from_name(d.value(d.child(tag.node, "time-modification"), "normal-type")) ?? .VInvalid
+    let base = if normal.fraction().num > 0 { normal.fraction() } else { run.smallest }
+    if base.num > 0 && length >= base.mul_int(ratio.den) { finish_tuplet(mut s, mut run) }
+}
+
+// determineTupletNormalTicks only emits a normal type for a mixed group
+// or a group whose member count differs from its ratio's numerator.
+priv fn normal_duration(s: ms_score.Score, group: ms_score.ItemId) -> ms_score.Duration {
+    let t = s.tuplet(group)
+    let id = t.first_el
+    let length = ms_score.FRACTION_ZERO
+    let count: i32 = 0
+    while id.ok() {
+        let ticks = if s.kind(id) is .Tuplet { s.tuplet(id).ticks } else { s.chord_rest(id).ticks }
+        if count == 0 { length = ticks }
+        else if length != ticks { return ms_score.Duration.new(t.base, t.base_dots.to_i32()) }
+        count += 1
+        id = s.tuplet_next(id)
+    }
+    if count == t.ratio.num { ms_score.NO_DURATION } else { ms_score.Duration.new(t.base, t.base_dots.to_i32()) }
+}
+
+priv fn write_tuplet_start(mut w: Writer, s: ms_score.Score, group: ms_score.ItemId, beamed: bool) {
+    let bracket = ms_score.TupletBracketType.from_int(s.get_int(group, .BracketType)) ?? .AutoBracket
+    let show = match bracket {
+        .ShowBracket => true, .ShowNoBracket => false,
+        .AutoBracket => w.geo.brackets.get(group) ?? (!beamed && s.tuplet(group).first_el != s.tuplet(group).last_el)
+    }
+    opening(mut w, "tuplet type=\"start\"")
+    attribute(mut w, "bracket", if show { "yes" } else { "no" })
+    let number = ms_score.TupletNumberType.from_int(s.get_int(group, .NumberType)) ?? .ShowNumber
+    if number is .ShowRelation { attribute(mut w, "show-number", "both") }
+    else if number is .NoText { attribute(mut w, "show-number", "none") }
+    let dir = ms_score.DirectionV.from_int(s.get_int(group, .Direction)) ?? .Auto
+    if !(dir is .Auto) { attribute(mut w, "placement", if dir is .Up { "above" } else { "below" }) }
+    w.buf.push_str("/>\n")
+}
+
+test "testTuplets2: implicit quarter plus eighth fills a triplet before the next eighth" {
+    let pitch = "<note><pitch><step>D</step><octave>4</octave></pitch>"
+    let ratio = "<time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>"
+    let eighth = "$pitch<type>eighth</type>$ratio"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$pitch<type>quarter</type>$ratio$eighth$eighth$eighth$eighth</measure></part></score-partwise>")?
+    assert s.tuplets.len() == 2 && s.tuplets[0].base is .VEighth && s.tuplets[0].ticks == ms_score.Fraction.new(1, 4)
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert xml.split("<normal-type>eighth</normal-type>").len() == 3
+}
+
+test "testTuplets4 and 9: number, bracket and placement are independent" {
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><note><rest/><type>quarter</type><dot/><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type='start' placement='below' show-number='both' bracket='yes'/></notations></note></measure></part></score-partwise>")?
+    assert s.tuplets[0].base is .VEighth
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert xml.contains("<tuplet type=\"start\" bracket=\"yes\" show-number=\"both\" placement=\"below\"/>")
+}
