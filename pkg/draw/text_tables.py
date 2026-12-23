@@ -84,7 +84,7 @@ def chain_rules(sub):
 
 
 def contextual(font, idx, pack):
-    """Compile the chained liga/calt lookups used for Roman numerals.
+    """Compile chained liga/calt for Roman numerals and beamed tempo text.
 
     Keep the original lookup order and subtable priority, including ignore
     rules. Specialize each nested lookup on the first glyph at build time.
@@ -106,6 +106,9 @@ def contextual(font, idx, pack):
         rules[idx[first]].append(pack(len(body) + 2, 2) + body)
 
     for lookup in lookups(font, 'GSUB', {'liga', 'calt'}):
+        if lookup.LookupType == 4:  # direct ligatures are applied by next_glyph
+            assert not result
+            continue
         assert lookup.LookupType == 6 and lookup.LookupFlag == 0
         rules = defaultdict(list)
         for sub in lookup.SubTable:
@@ -172,7 +175,13 @@ def generate(module, fonts, pack, signed):
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
         idx = {g: i for i, (_, g) in enumerate(entries)}
-        for g in sorted(set(liga.values()) - idx.keys()):
+        extra = set(liga.values())
+        if name == 'Leland Text':
+            # Contextual beam starts, continuations and ends are unencoded.
+            for lookup in font['GSUB'].table.LookupList.Lookup:
+                for sub in lookup.SubTable:
+                    extra.update(getattr(sub, 'mapping', {}).values())
+        for g in sorted(extra - idx.keys()):
             idx[g] = len(entries)
             entries.append((0, g))
         # Preserve class sharing: FreeSerif has tens of thousands of pairs
@@ -214,8 +223,13 @@ def generate(module, fonts, pack, signed):
         args = ', '.join(str(float(x)) for x in metrics)
         blob = ''.join(data) + pairs + ''.join(prefixes) + ''.join(tails)
         context = ''
-        if name == 'Campania':
-            context = f', context: {len(blob)}'
+        if name in ('Campania', 'Leland Text'):
+            offset = len(blob)
+            if name == 'Leland Text':
+                # All beam rules need at least two symbols. Keep single
+                # ScoreText glyph measurement allocation-free.
+                offset = f'if text.len() > 3 {{ {offset} }} else {{ 0 }}'
+            context = f', context: {offset}'
             blob += contextual(font, idx, pack)
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context))
         lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
