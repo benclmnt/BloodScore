@@ -1,0 +1,170 @@
+namespace ms_draw
+
+// TrueType contours. Keep the original point numbering until all composite
+// attachments have been applied, then insert implied on-curve midpoints.
+@derive(Copy)
+priv struct TTPoint { pt: ms_geom.Point = ms_geom.Point {}, flags: u8 }
+priv struct TTGlyph { points: Vec<TTPoint> = [], ends: Vec<u64> = [], components: u64 = 0 }
+
+priv fn tt_delta(mut r: std.bytes.Reader, flags: u8, short: u8, positive: u8) -> f64 fails { FontError } {
+    if flags & short != 0 {
+        let n = (r.u8() ?? fail .Invalid).to_f64()
+        return if flags & positive != 0 { n } else { -n }
+    }
+    if flags & positive != 0 { return 0.0 }
+    (r.i16_be() ?? fail .Invalid).to_f64()
+}
+
+priv fn TTGlyph.simple(mut g: TTGlyph, mut r: std.bytes.Reader, count: u64, shift: f64) fails { FontError } {
+    let first = g.points.len()
+    let end = first
+    for _ in 0..count {
+        let next = first + (r.u16_be() ?? fail .Invalid).to_u64() + 1
+        if next <= end { fail .Invalid }
+        end = next
+        g.ends.push(end)
+    }
+    if end > 262144 { fail .Limit }
+    let bytes = r.u16_be() ?? fail .Invalid
+    let .Some(_) = r.skip(bytes.to_u64()) else { fail .Invalid }
+    while g.points.len() < end {
+        let flags = r.u8() ?? fail .Invalid
+        let repeat: u64 = if flags & 8 != 0 { (r.u8() ?? fail .Invalid).to_u64() } else { 0 }
+        if repeat + g.points.len() >= end { fail .Invalid }
+        for _ in 0..=repeat { g.points.push(TTPoint { flags }) }
+    }
+    let x = shift
+    let y: f64 = 0.0
+    for i in first..end {
+        x += tt_delta(mut r, g.points[i].flags, 2, 16)?
+        g.points[i].pt.x = x
+    }
+    for i in first..end {
+        y -= tt_delta(mut r, g.points[i].flags, 4, 32)?
+        g.points[i].pt.y = y
+    }
+}
+
+priv fn f2dot14(mut r: std.bytes.Reader) -> f64 fails { FontError } {
+    (r.i16_be() ?? fail .Invalid).to_f64() / 16384.0
+}
+
+priv fn tt_arg(mut r: std.bytes.Reader, words: bool, signed: bool) -> i64 fails { FontError } {
+    if words {
+        if signed { return (r.i16_be() ?? fail .Invalid).to_i64() }
+        return (r.u16_be() ?? fail .Invalid).to_i64()
+    }
+    if signed { return (r.i8() ?? fail .Invalid).to_i64() }
+    (r.u8() ?? fail .Invalid).to_i64()
+}
+
+priv fn TTGlyph.read(mut g: TTGlyph, data: [u8], loca: [u8], long_loca: bool, id: u64, depth: u64, hmtx: [u8], metrics: u64) fails { FontError } {
+    g.components += 1
+    if depth > 32 || g.components > 4096 { fail .Limit }
+    let stride: u64 = if long_loca { 4 } else { 2 }
+    if (id + 2) * stride > loca.len() { fail .Invalid }
+    let a = if long_loca { dword(loca, id * 4) } else { word(loca, id * 2) * 2 }
+    let b = if long_loca { dword(loca, id * 4 + 4) } else { word(loca, id * 2 + 2) * 2 }
+    if a > b || b > data.len() { fail .Invalid }
+    if a == b { return }
+    let r = std.bytes.Reader.new(data[a..b])
+    let count = r.i16_be() ?? fail .Invalid
+    let x_min = r.i16_be() ?? fail .Invalid
+    let .Some(_) = r.skip(6) else { fail .Invalid }
+    if count == 0 { return }
+    if count > 0 {
+        // Horizontal origin of a simple outline is its first phantom point.
+        let bearing = if id < metrics { id * 4 + 2 } else { 4 * metrics + 2 * (id - metrics) }
+        if bearing + 2 > hmtx.len() { fail .Invalid }
+        let lsb = std.bytes.load_i16_be(hmtx, bearing)
+        return g.simple(mut r, count.to_u64(), lsb.to_f64() - x_min.to_f64())?
+    }
+    if count != -1 { fail .Invalid }
+    let parent = g.points.len()
+    loop {
+        let flags = r.u16_be() ?? fail .Invalid
+        let child = r.u16_be() ?? fail .Invalid
+        let xy = flags & 2 != 0
+        let arg1 = tt_arg(mut r, flags & 1 != 0, xy)?
+        let arg2 = tt_arg(mut r, flags & 1 != 0, xy)?
+        let t = ms_geom.Transform {}
+        if flags & 8 != 0 {
+            t.m11 = f2dot14(mut r)?
+            t.m22 = t.m11
+        } else if flags & 64 != 0 {
+            t.m11 = f2dot14(mut r)?
+            t.m22 = f2dot14(mut r)?
+        } else if flags & 128 != 0 {
+            t.m11 = f2dot14(mut r)?
+            t.m12 = -f2dot14(mut r)?
+            t.m21 = -f2dot14(mut r)?
+            t.m22 = f2dot14(mut r)?
+        }
+        let first = g.points.len()
+        g.read(data, loca, long_loca, child.to_u64(), depth + 1, hmtx, metrics)?
+        if xy {
+            let off = ms_geom.Point.new(arg1.to_f64(), -arg2.to_f64())
+            if flags & 0x0800 != 0 { off = t.map(off) }
+            t.dx = off.x
+            t.dy = off.y
+        } else {
+            let src = parent + arg1.to_u64()
+            let dst = first + arg2.to_u64()
+            if src >= first || dst >= g.points.len() { fail .Invalid }
+            let delta = g.points[src].pt.sub(t.map(g.points[dst].pt))
+            t.dx = delta.x
+            t.dy = delta.y
+        }
+        for i in first..g.points.len() {
+            let mapped = t.map(g.points[i].pt)
+            g.points[i].pt = mapped
+        }
+        if flags & 32 == 0 { break }
+    }
+}
+
+priv fn quadratic(mut path: Path, a: ms_geom.Point, b: ms_geom.Point, c: ms_geom.Point) {
+    let twice = b.mul(2.0)
+    path.cubic_to(a.add(twice).div(3.0), c.add(twice).div(3.0), c)
+}
+
+priv fn contour(mut path: Path, points: [TTPoint]) {
+    let first = points[0]
+    let last = points[points.len() - 1]
+    let start = if first.flags & 1 != 0 { first.pt }
+        else if last.flags & 1 != 0 { last.pt } else { first.pt.add(last.pt).mul(0.5) }
+    path.move_to(start.x, start.y)
+    let pen = start
+    let ctrl = start
+    let pending = false
+    for point in points {
+        if point.flags & 1 != 0 {
+            if pending { quadratic(mut path, pen, ctrl, point.pt) }
+            else { path.line_to(point.pt.x, point.pt.y) }
+            pen = point.pt
+            pending = false
+        } else {
+            if pending {
+                let mid = ctrl.add(point.pt).mul(0.5)
+                quadratic(mut path, pen, ctrl, mid)
+                pen = mid
+            }
+            ctrl = point.pt
+            pending = true
+        }
+    }
+    if pending { quadratic(mut path, pen, ctrl, start) }
+    path.close()
+}
+
+priv fn glyf_path(data: [u8], loca: [u8], long_loca: bool, id: u64, hmtx: [u8], metrics: u64) -> Path fails { FontError } {
+    let g = TTGlyph {}
+    g.read(data, loca, long_loca, id, 0, hmtx, metrics)?
+    let path = Path { winding: true }
+    let start: u64 = 0
+    for end in g.ends {
+        contour(mut path, g.points.view_of()[start..end])
+        start = end
+    }
+    path
+}

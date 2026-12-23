@@ -1,0 +1,145 @@
+namespace ms_draw
+
+// Runtime sfnt reader for outline export. Unlike the precomputed layout
+// metrics, these are unhinted design units. Offset records borrow one buffer.
+@derive(Copy)
+pub enum FontError { Invalid, Unsupported, Limit }
+
+@derive(Copy)
+priv struct Table { start: u64 = 0, size: u64 = 0 }
+
+priv fn Table.view(t: Table, data: [u8]) -> [u8] { data[t.start..(t.start + t.size)] }
+
+pub struct FontFace {
+    pub units: u16, pub glyph_count: u16,
+    priv bytes: Vec<u8>, priv cmap: Table, priv hmtx: Table, priv metrics: u16,
+    priv cff: Table, priv type2: Cff, priv glyf: Table, priv loca: Table, priv long_loca: bool
+}
+
+priv fn word(data: [u8], at: u64) -> u64 { std.bytes.load_u16_be(data, at).to_u64() }
+priv fn dword(data: [u8], at: u64) -> u64 { std.bytes.load_u32_be(data, at).to_u64() }
+
+priv fn directory(data: [u8], tag: u64) -> Table fails { FontError } {
+    for i in 0..word(data, 4) {
+        let at = 12 + i * 16
+        if dword(data, at) == tag {
+            let start = dword(data, at + 8)
+            let size = dword(data, at + 12)
+            if start + size > data.len() { fail .Invalid }
+            return Table { start, size }
+        }
+    }
+    Table {}
+}
+
+// Prefer UCS-4 over BMP. The chosen subtable is length-checked once here.
+priv fn unicode_map(data: [u8], table: Table) -> Table fails { FontError } {
+    let cmap = table.view(data)
+    if cmap.len() < 4 || 4 + word(cmap, 2) * 8 > cmap.len() { fail .Invalid }
+    let bmp = Table {}
+    for i in 0..word(cmap, 2) {
+        let p = 4 + 8 * i
+        let platform = word(cmap, p)
+        let encoding = word(cmap, p + 2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let off = dword(cmap, p + 4)
+        if off + 2 > cmap.len() { fail .Invalid }
+        let format = word(cmap, off)
+        if format == 12 {
+            if off + 16 > cmap.len() { fail .Invalid }
+            let size = dword(cmap, off + 4)
+            if off + size > cmap.len() || size < 16 + 12 * dword(cmap, off + 12) { fail .Invalid }
+            return Table { start: table.start + off, size }
+        }
+        if format == 4 {
+            if off + 16 > cmap.len() { fail .Invalid }
+            let size = word(cmap, off + 2)
+            let twice = word(cmap, off + 6)
+            if off + size > cmap.len() || size < 16 + twice * 4 || twice % 2 != 0 { fail .Invalid }
+            bmp = Table { start: table.start + off, size }
+        }
+    }
+    if bmp.size == 0 { fail .Unsupported }
+    bmp
+}
+
+pub fn FontFace.parse(move bytes: Vec<u8>) -> FontFace fails { FontError } {
+    if bytes.len() < 12 || 12 + word(bytes, 4) * 16 > bytes.len() { fail .Invalid }
+    let magic = dword(bytes, 0)
+    if magic != 0x4f54544f && magic != 0x00010000 && magic != 0x74727565 { fail .Unsupported }
+    let head = directory(bytes, 0x68656164)?
+    let hhea = directory(bytes, 0x68686561)?
+    let maxp = directory(bytes, 0x6d617870)?
+    let hmtx = directory(bytes, 0x686d7478)?
+    if head.size < 54 || hhea.size < 36 || maxp.size < 6 { fail .Invalid }
+    let units = word(bytes, head.start + 18)
+    let count = word(bytes, maxp.start + 4)
+    let metrics = word(bytes, hhea.start + 34)
+    if units < 16 || units > 16384 || metrics == 0 || metrics > count || hmtx.size < (metrics + count) * 2 { fail .Invalid }
+    let cmap = unicode_map(bytes, directory(bytes, 0x636d6170)?)?
+    let cff = directory(bytes, 0x43464620)?
+    let glyf = directory(bytes, 0x676c7966)?
+    let loca = directory(bytes, 0x6c6f6361)?
+    let long_loca = word(bytes, head.start + 50) == 1
+    let type2 = Cff {}
+    if cff.size != 0 {
+        type2 = read_cff(cff.view(bytes), count)?
+    } else {
+        let stride: u64 = if long_loca { 4 } else { 2 }
+        if glyf.size == 0 { fail .Unsupported }
+        if loca.size < (count + 1) * stride { fail .Invalid }
+    }
+    FontFace { units: units.to_u16(), glyph_count: count.to_u16(), bytes: move bytes,
+        cmap, hmtx, metrics: metrics.to_u16(), cff, type2, glyf, loca, long_loca }
+}
+
+priv fn map_code(cmap: [u8], code: u64) -> u64 {
+    let lo: u64 = 0
+    if word(cmap, 0) == 12 {
+        let hi = dword(cmap, 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let p = 16 + mid * 12
+            let first = dword(cmap, p)
+            if code < first { hi = mid }
+            else if code > dword(cmap, p + 4) { lo = mid + 1 }
+            else { return dword(cmap, p + 8) + code - first }
+        }
+        return 0
+    }
+    let count = word(cmap, 6) / 2
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if code > word(cmap, 14 + mid * 2) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == count { return 0 }
+    let p = 16 + 2 * (count + lo)
+    let start = word(cmap, p)
+    if code < start { return 0 }
+    let delta = word(cmap, p + 2 * count)
+    let address = p + 4 * count
+    let offset = word(cmap, address)
+    if offset == 0 { return (code + delta) & 0xffff }
+    let entry = address + offset + 2 * (code - start)
+    if entry + 2 > cmap.len() { return 0 }
+    let id = word(cmap, entry)
+    if id == 0 { 0 } else { (id + delta) & 0xffff }
+}
+
+pub fn FontFace.glyph_index(face: FontFace, code: u32) -> u16 {
+    let id = map_code(face.cmap.view(face.bytes), code.to_u64())
+    if id < face.glyph_count.to_u64() { id.to_u16() } else { 0 }
+}
+
+pub fn FontFace.advance(face: FontFace, id: u16) -> f64 {
+    if id >= face.glyph_count { return 0.0 }
+    let i = std.num.min(id, face.metrics - 1)
+    word(face.bytes, face.hmtx.start + i.to_u64() * 4).to_f64()
+}
+
+pub fn FontFace.outline(face: FontFace, id: u16) -> Path fails { FontError } {
+    if id >= face.glyph_count { fail .Invalid }
+    if face.cff.size != 0 { return cff_path(face.cff.view(face.bytes), face.type2, id.to_u64())? }
+    glyf_path(face.glyf.view(face.bytes), face.loca.view(face.bytes), face.long_loca, id.to_u64(), face.hmtx.view(face.bytes), face.metrics.to_u64())?
+}

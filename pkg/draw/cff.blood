@@ -1,0 +1,260 @@
+namespace ms_draw
+
+// CFF 1 INDEX and DICT. Store offset arrays in place; the last offset is
+// one past the data and all offsets in the file are one-based.
+@derive(Copy)
+priv struct CffIndex { offsets: u64 = 0, width: u64 = 0, count: u64 = 0, base: u64 = 0, end: u64 = 0 }
+priv struct Cff { chars: CffIndex = CffIndex {}, global: CffIndex = CffIndex {}, local: CffIndex = CffIndex {} }
+
+priv fn index_offset(data: [u8], idx: CffIndex, which: u64) -> u64 {
+    let start = idx.offsets + which * idx.width
+    let value: u64 = 0
+    for i in start..(start + idx.width) { value = value * 256 + data[i].to_u64() }
+    idx.base + value
+}
+
+priv fn cff_index(data: [u8], pos: u64) -> CffIndex fails { FontError } {
+    if pos + 2 > data.len() { fail .Invalid }
+    let count = word(data, pos)
+    if count == 0 { return CffIndex { end: pos + 2 } }
+    if pos + 3 > data.len() { fail .Invalid }
+    let width = data[pos + 2].to_u64()
+    if width < 1 || width > 4 { fail .Invalid }
+    let base = pos + 2 + (count + 1) * width
+    if base >= data.len() { fail .Invalid }
+    let idx = CffIndex { offsets: pos + 3, width, count, base }
+    idx.end = index_offset(data, idx, count)
+    if index_offset(data, idx, 0) != base + 1 || idx.end <= base || idx.end > data.len() { fail .Invalid }
+    idx
+}
+
+priv fn cff_item(data: [u8], idx: CffIndex, i: u64) -> [u8] fails { FontError } {
+    if i >= idx.count { fail .Invalid }
+    let a = index_offset(data, idx, i)
+    let b = index_offset(data, idx, i + 1)
+    if a <= idx.base || b < a || b > idx.end { fail .Invalid }
+    data[a..b]
+}
+
+priv fn operand(mut r: std.bytes.Reader, b: u8) -> f64 fails { FontError } {
+    if b == 28 { return (r.i16_be() ?? fail .Invalid).to_f64() }
+    if b == 255 { return (r.i32_be() ?? fail .Invalid).to_f64() / 65536.0 }
+    if b < 32 { fail .Invalid }
+    if b <= 246 { return b.to_f64() - 139.0 }
+    let tail = (r.u8() ?? fail .Invalid).to_f64() + 108.0
+    if b <= 250 { (b.to_f64() - 247.0) * 256.0 + tail } else { -(b.to_f64() - 251.0) * 256.0 - tail }
+}
+
+@derive(Copy)
+priv struct DictOffsets { chars: u64 = 0, local: u64 = 0, size: u64 = 0, subrs: u64 = 0 }
+
+priv fn offset_value(n: f64) -> u64 fails { FontError } {
+    if n < 0.0 || n != n.trunc() { fail .Invalid }
+    n.to_u64()
+}
+
+priv fn cff_dict(data: [u8]) -> DictOffsets fails { FontError } {
+    let d = DictOffsets {}
+    let r = std.bytes.Reader.new(data)
+    let prev: f64 = 0.0
+    let last: f64 = 0.0
+    let n: u64 = 0
+    while r.u8() is .Some(b) {
+        if b >= 28 {
+            prev = last
+            n += 1
+            if b == 29 { last = (r.i32_be() ?? fail .Invalid).to_f64() }
+            else if b == 30 {
+                // Real operands occur in e.g. FontMatrix, never in offsets.
+                loop {
+                    let v = r.u8() ?? fail .Invalid
+                    if v & 15 == 15 || v >> 4 == 15 { break }
+                }
+                last = -1.0
+            } else { last = operand(mut r, b)? }
+            continue
+        }
+        match b {
+            12 => {
+                let op = r.u8() ?? fail .Invalid
+                if op == 30 { fail .Unsupported } // CID-keyed fonts need FDSelect
+            },
+            17 if n == 1 => d.chars = offset_value(last)?,
+            18 if n == 2 => {
+                d.size = offset_value(prev)?
+                d.local = offset_value(last)?
+            },
+            19 if n == 1 => d.subrs = offset_value(last)?,
+            _ => ()
+        }
+        n = 0
+    }
+    d
+}
+
+priv fn read_cff(data: [u8], count: u64) -> Cff fails { FontError } {
+    if data.len() < 4 || data[0] != 1 || data[2] < 4 { fail .Invalid }
+    let names = cff_index(data, data[2].to_u64())?
+    let top = cff_index(data, names.end)?
+    let strings = cff_index(data, top.end)?
+    let global = cff_index(data, strings.end)?
+    let dict = cff_dict(cff_item(data, top, 0)?)?
+    if dict.chars == 0 || dict.local + dict.size > data.len() { fail .Invalid }
+    let chars = cff_index(data, dict.chars)?
+    if chars.count != count { fail .Invalid }
+    let priv_dict = cff_dict(data[dict.local..(dict.local + dict.size)])?
+    let local = if priv_dict.subrs == 0 { CffIndex {} } else { cff_index(data, dict.local + priv_dict.subrs)? }
+    Cff { chars, local, global }
+}
+
+// Type 2 charstrings. Stems and hint masks affect byte consumption but not
+// the unhinted vector outline. Share the stack and pen across subroutines.
+priv struct Type2 {
+    stack: Vec<f64> = [], path: Path = Path { winding: true },
+    x: f64 = 0.0, y: f64 = 0.0, hints: u64 = 0, steps: u64 = 0
+}
+
+priv fn Type2.line(mut t: Type2, x: f64, y: f64) {
+    t.x += x
+    t.y -= y
+    t.path.line_to(t.x, t.y)
+}
+
+priv fn Type2.curve(mut t: Type2, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) {
+    let p1 = ms_geom.Point.new(t.x + a, t.y - b)
+    let p2 = ms_geom.Point.new(p1.x + c, p1.y - d)
+    t.x = p2.x + e
+    t.y = p2.y - f
+    t.path.cubic_to(p1, p2, ms_geom.Point.new(t.x, t.y))
+}
+
+priv fn Type2.flex(mut t: Type2, op: u8) fails { FontError } {
+    let n = t.stack.len()
+    match op {
+        34 if n == 7 => {
+            t.curve(t.stack[0], 0.0, t.stack[1], t.stack[2], t.stack[3], 0.0)
+            t.curve(t.stack[4], 0.0, t.stack[5], -t.stack[2], t.stack[6], 0.0)
+        },
+        35 if n == 13 => {
+            t.curve(t.stack[0], t.stack[1], t.stack[2], t.stack[3], t.stack[4], t.stack[5])
+            t.curve(t.stack[6], t.stack[7], t.stack[8], t.stack[9], t.stack[10], t.stack[11])
+        },
+        36 if n == 9 => {
+            let dy = -(t.stack[1] + t.stack[3] + t.stack[7])
+            t.curve(t.stack[0], t.stack[1], t.stack[2], t.stack[3], t.stack[4], 0.0)
+            t.curve(t.stack[5], 0.0, t.stack[6], t.stack[7], t.stack[8], dy)
+        },
+        37 if n == 11 => {
+            let dx = t.stack[0] + t.stack[2] + t.stack[4] + t.stack[6] + t.stack[8]
+            let dy = t.stack[1] + t.stack[3] + t.stack[5] + t.stack[7] + t.stack[9]
+            let x = if dx.abs() > dy.abs() { t.stack[10] } else { -dx }
+            let y = if dx.abs() > dy.abs() { -dy } else { t.stack[10] }
+            t.curve(t.stack[0], t.stack[1], t.stack[2], t.stack[3], t.stack[4], t.stack[5])
+            t.curve(t.stack[6], t.stack[7], t.stack[8], t.stack[9], x, y)
+        },
+        _ => fail .Unsupported
+    }
+}
+
+priv fn Type2.draw(mut t: Type2, op: u8) fails { FontError } {
+    let n = t.stack.len()
+    let i: u64 = 0
+    if op == 4 || op == 21 || op == 22 {
+        let args: u64 = if op == 21 { 2 } else { 1 }
+        if n < args || n > args + 1 { fail .Invalid }
+        t.path.close()
+        if op != 4 { t.x += t.stack[n - args] }
+        if op != 22 { t.y -= t.stack[n - 1] }
+        t.path.move_to(t.x, t.y)
+    } else if op == 6 || op == 7 {
+        let horizontal = op == 6
+        for k in 0..n {
+            let v = t.stack[k]
+            if horizontal { t.line(v, 0.0) } else { t.line(0.0, v) }
+            horizontal = !horizontal
+        }
+    } else if op == 5 || op == 8 || op == 24 || op == 25 {
+        if n < 2 { fail .Invalid }
+        let lines = if op == 5 { n } else if op == 25 && n >= 8 { n - 6 } else { 0 }
+        while i + 2 <= lines {
+            t.line(t.stack[i], t.stack[i + 1])
+            i += 2
+        }
+        while i + 6 <= n && op != 5 {
+            t.curve(t.stack[i], t.stack[i+1], t.stack[i+2], t.stack[i+3], t.stack[i+4], t.stack[i+5])
+            i += 6
+        }
+        if op == 24 && i + 2 == n {
+            t.line(t.stack[i], t.stack[i+1])
+            i += 2
+        }
+        if i != n { fail .Invalid }
+    } else if op == 26 || op == 27 || op == 30 || op == 31 {
+        // vv/hh take an optional initial perpendicular delta; alternating
+        // vh/hv take an optional final delta on the last curve instead.
+        let alternating = op >= 30
+        let horizontal = op == 27 || op == 31
+        if n < 4 || n % 4 > 1 { fail .Invalid }
+        let extra: f64 = 0.0
+        if !alternating && n % 4 == 1 {
+            extra = t.stack[0]
+            i = 1
+        }
+        while i + 4 <= n {
+            let end: f64 = if alternating && i + 5 == n { t.stack[i+4] } else { 0.0 }
+            let last = t.stack[i+3]
+            let x = if horizontal == alternating { end } else { last }
+            let y = if horizontal == alternating { last } else { end }
+            if horizontal { t.curve(t.stack[i], extra, t.stack[i+1], t.stack[i+2], x, y) }
+            else { t.curve(extra, t.stack[i], t.stack[i+1], t.stack[i+2], x, y) }
+            if alternating { horizontal = !horizontal }
+            extra = 0.0
+            i += 4
+        }
+    } else { fail .Unsupported }
+}
+
+priv fn Type2.run(mut t: Type2, data: [u8], tables: Cff, program: [u8], depth: u64) -> bool fails { FontError } {
+    if depth > 10 { fail .Limit }
+    let r = std.bytes.Reader.new(program)
+    while r.u8() is .Some(op) {
+        t.steps += 1
+        if t.steps > 200000 { fail .Limit }
+        if op >= 32 || op == 28 {
+            if t.stack.len() >= 48 { fail .Limit }
+            t.stack.push(operand(mut r, op)?)
+            continue
+        }
+        match op {
+            1 | 3 | 18 | 19 | 20 | 23 => {
+                t.hints += t.stack.len() / 2
+                if op == 19 || op == 20 {
+                    let .Some(_) = r.skip((t.hints + 7) / 8) else { fail .Invalid }
+                }
+            },
+            10 | 29 => {
+                let idx = if op == 10 { tables.local } else { tables.global }
+                let bias: f64 = if idx.count < 1240 { 107.0 } else if idx.count < 33900 { 1131.0 } else { 32768.0 }
+                let id = offset_value((t.stack.pop() ?? fail .Invalid) + bias)?
+                if t.run(data, tables, cff_item(data, idx, id)?, depth + 1)? { return true }
+                continue
+            },
+            11 => return false,
+            12 => t.flex(r.u8() ?? fail .Invalid)?,
+            14 => {
+                if t.stack.len() > 1 { fail .Unsupported }
+                t.path.close()
+                return true
+            },
+            _ => t.draw(op)?
+        }
+        t.stack.clear()
+    }
+    fail .Invalid
+}
+
+priv fn cff_path(data: [u8], tables: Cff, id: u64) -> Path fails { FontError } {
+    let t = Type2 { stack: Vec.with_capacity(48) }
+    if !t.run(data, tables, cff_item(data, tables.chars, id)?, 0)? { fail .Invalid }
+    t.path
+}
