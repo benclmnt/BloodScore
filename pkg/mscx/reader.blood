@@ -1,0 +1,197 @@
+namespace ms_mscx
+
+// Pull reader for MSCX and MSS. One stack of open tag spans, no element tree.
+// child() enters the next child or consumes the parent's end tag. Each handler
+// consumes exactly one subtree (child loop, text, rich_text or skip).
+pub struct Reader {
+    priv scan: xml.Scanner
+    priv stack: Vec<xml.Token>
+}
+
+pub fn Reader.new(input: [u8]) -> Reader {
+    let scan = xml.Scanner.new()
+    if input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
+        scan.push(input[3..input.len()])
+    } else { scan.push(input) }
+    scan.finish()
+    Reader { scan: move scan, stack: Vec.with_capacity(16) }
+}
+
+pub fn Reader.invalid(r: Reader) -> Error { .InvalidXml { at: r.scan.offset() } }
+
+priv fn Reader.next(mut r: Reader) -> Option<xml.Token> fails { Error } {
+    if !r.stack.is_empty() && r.stack[r.stack.len() - 1].kind is .EmptyTag {
+        // Present <x/> as two events so handlers need no empty-element branches.
+        let t = r.stack.pop() ?? fail r.invalid()
+        t.kind = .EndTag
+        return .Some(t)
+    }
+    let step = r.scan.next() catch { _ => fail r.invalid() }
+    let .Token { token } = step else {
+        if !r.stack.is_empty() { fail r.invalid() }
+        return .None
+    }
+    match token.kind {
+        .StartTag | .EmptyTag => {
+            if r.stack.len() >= 256 { fail r.invalid() }
+            r.stack.push(token)
+        },
+        .EndTag => {
+            let start = r.stack.pop() ?? fail r.invalid()
+            let buf = r.scan.buffer()
+            if !std.bytes.eq(start.qualified(buf), token.qualified(buf)) { fail r.invalid() }
+        },
+        _ => (),
+    }
+    .Some(token)
+}
+
+pub fn Reader.child(mut r: Reader) -> bool fails { Error } {
+    loop {
+        let .Some(t) = r.next()? else { return false }
+        match t.kind {
+            .StartTag | .EmptyTag => return true,
+            .EndTag => return false,
+            .Text if r.stack.is_empty() => {
+                let raw = std.text.from_utf8_lossy(t.content(r.scan.buffer()))
+                if !raw.trim().is_empty() { fail r.invalid() }
+            },
+            .Cdata if r.stack.is_empty() => fail r.invalid(),
+            _ => (),
+        }
+    }
+}
+
+pub fn Reader.name(r: Reader) -> str {
+    if r.stack.is_empty() { return "" }
+    std.text.from_utf8_lossy(r.stack[r.stack.len() - 1].qualified(r.scan.buffer()))
+}
+
+pub fn Reader.attr(r: Reader, name: str) -> str {
+    if r.stack.is_empty() { return "" }
+    let t = r.stack[r.stack.len() - 1]
+    let buf = r.scan.buffer()
+    let .Some(a) = t.attr(buf, name) else { return "" }
+    a.value(buf)
+}
+
+pub fn Reader.skip(mut r: Reader) fails { Error } {
+    let depth = r.stack.len()
+    while r.stack.len() >= depth {
+        let .Some(_) = r.next()? else { fail r.invalid() }
+    }
+}
+
+pub fn Reader.text(mut r: Reader) -> str fails { Error } {
+    let s = ""
+    loop {
+        let .Some(t) = r.next()? else { fail r.invalid() }
+        match t.kind {
+            .EndTag => return s,
+            .Text => s.push(xml.decode(t.content(r.scan.buffer()))),
+            .Cdata => s.push(std.text.from_utf8_lossy(t.content(r.scan.buffer()))),
+            .StartTag | .EmptyTag => r.skip()?,
+            _ => (),
+        }
+    }
+}
+
+pub fn Reader.int(mut r: Reader) -> i64 fails { Error } {
+    let s = r.text()?
+    std.num.parse_i64(s.trim()) ?? 0
+}
+
+pub fn Reader.real(mut r: Reader) -> f64 fails { Error } {
+    let s = r.text()?
+    std.num.parse_f64(s.trim()) ?? 0.0
+}
+
+// String::toXmlEscaped escapes double quotes even in text, but not apostrophes.
+priv fn escaped(mut out: std.bytes.Bytes, text: str) {
+    if text.contains("\"") {
+        let parts = text.split("\"")
+        for i in 0..parts.len() {
+            if i > 0 { out.push_str("&quot;") }
+            xml.escape_text(mut out, parts[i])
+        }
+    } else {
+        xml.escape_text(mut out, text)
+    }
+}
+
+// XmlReader::readXml / htmlToString. Delay '>' until the first child so an
+// explicit empty pair and a self-closing tag have the same inline markup.
+pub fn Reader.rich_text(mut r: Reader) -> str fails { Error } {
+    let depth = r.stack.len()
+    let out = std.bytes.Bytes.new()
+    let pending = false
+    loop {
+        let .Some(t) = r.next()? else { fail r.invalid() }
+        let buf = r.scan.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if pending { out.push_byte('>') }
+                out.push_byte('<')
+                out.push_bytes(t.qualified(buf))
+                let attrs = t.attrs(buf)
+                while attrs.next(buf) is .Some(a) {
+                    out.push_byte(' ')
+                    out.push_bytes(a.qualified(buf))
+                    out.push_str("=\"")
+                    escaped(mut out, a.value(buf))
+                    out.push_byte('"')
+                }
+                pending = true
+            },
+            .EndTag => {
+                if r.stack.len() < depth { break }
+                if pending { out.push_str("/>") } else {
+                    out.push_str("</")
+                    out.push_bytes(t.qualified(buf))
+                    out.push_byte('>')
+                }
+                pending = false
+            },
+            .Text | .Cdata => {
+                let s = if t.kind is .Cdata { std.text.from_utf8_lossy(t.content(buf)) } else { xml.decode(t.content(buf)) }
+                if r.stack.len() == depth && s.trim().is_empty() { continue }
+                if pending { out.push_byte('>') }
+                pending = false
+                escaped(mut out, s)
+            },
+            _ => (),
+        }
+    }
+    out.to_str() catch { _ => fail r.invalid() }
+}
+
+test "engraving XML readHTML condenses verbose inline empty elements" {
+    let r = Reader.new(b"<parent><xmlTag><tag1><br/></tag1></xmlTag><xmlTag><tag1><br></br></tag1></xmlTag></parent>")
+    assert r.child()? && r.name() == "parent"
+    for _ in 0..2 {
+        assert r.child()? && r.name() == "xmlTag"
+        assert r.rich_text()? == "<tag1><br/></tag1>"
+    }
+    assert !r.child()?
+    assert !r.child()?
+}
+
+test "XML reader handles entities, CDATA, mixed formatting and unknown subtrees" {
+    let r = Reader.new(b"<a v='&amp;'><skip><b/></skip><t>A&amp;B<font size='9'/><b>&lt;</b></t><n>42</n><x><![CDATA[1.25]]></x></a>")
+    assert r.child()? && r.attr("v") == "&"
+    assert r.child()?
+    r.skip()?
+    assert r.child()? && r.rich_text()? == "A&amp;B<font size=\"9\"/><b>&lt;</b>"
+    assert r.child()? && r.int()? == 42
+    assert r.child()? && r.real()? == 1.25
+    assert !r.child()?
+}
+
+test "skip still validates balanced tags" {
+    let r = Reader.new(b"<x><y/></z>")
+    assert r.child()?
+    assert (try r.skip()).is_err()
+    let bad = Reader.new(b"<x>")
+    assert bad.child()?
+    assert (try bad.skip()).is_err()
+}
