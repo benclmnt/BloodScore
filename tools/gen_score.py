@@ -649,6 +649,7 @@ def gen_staff_types():
     tab = common + [None, None, "duration_font", "duration_size", "duration_y", "gen_durations", "fret_text_style",
                     "fret_font", "fret_size", "fret_y", "symbol_repeat", "lines_through", "minim", "on_lines", "rests",
                     "stems_down", "stems_through", "upside_down", "fingering", "numbers", "back_tied"]
+    fonts = re.findall(r"<fretFont>.*?<displayName>(.*?)<", src("../../fonts/fonts_tablature.xml"), re.S)
     rows, at = [], 0
     while (at := text.find(" StaffType(", at) + 1) > 0:
         args = call_args(text, at + len("StaffType"))
@@ -664,6 +665,8 @@ def gen_staff_types():
             quoted = re.search(r'"([^"]*)"\)?$', a)
             if "::" in a and not quoted:
                 v = "." + camel(a.split("::")[1])
+            elif f == "fret_font":
+                v = fonts.index(quoted.group(1))
             elif quoted:
                 v = blood_str(quoted.group(1))
             elif f in ("line_distance", "duration_size", "duration_y", "fret_size", "fret_y"):
