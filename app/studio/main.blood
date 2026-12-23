@@ -227,7 +227,7 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
                     .Ok(score) => {
                         let id = s.add_doc(path, file_title(path), move score)
                         if !hidden && is_project(path) && (std.sys.Fs.exists(autosave_path(path)) ?? false) {
-                            s.docs[s.active].autosaved = true
+                            s.docs[s.active].rescue = true
                             s.recovering.push(id)
                             StudioHost.alert("“${file_title(path)}” has changes that were not saved. Do you want to restore them?", "They were kept automatically before the app closed unexpectedly.", "Restore\nDiscard them", 3)
                         }
@@ -258,13 +258,18 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
             .Write { doc, path, purpose } => if s.find_doc(doc) is .Some(ix) {
                 let written = try save(s.docs[ix], path)
                 match written {
-                    .Ok(.Written { lost }) => {
+                    .Ok(.Written { lost, old_parts }) => {
                         s.saved(ix, path, purpose)
+                        if old_parts { s.jobs.push(.Error { title: "The parts in “${file_title(path)}” are from before your changes", text: "Here they are made anew from the score when you open or export them. MuseScore shows them as they were." }) }
                         if !lost.is_empty() { s.jobs.push(.Error { title: "“${file_title(path)}” is not complete", text: "This version cannot save all that is in the score. Left out: $lost." }) }
                     }
                     .Ok(.Kept { lost }) => {
                         s.stay()
                         s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "This version cannot save all that is in the file: $lost. To keep the original, save the score under another name." })
+                    }
+                    .Ok(.Unsure) => {
+                        s.stay()
+                        s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "It could not be checked that nothing would be lost, so the file there was left as it is. Save the score under a new name." })
                     }
                     .Err(e) => {
                         s.stay()
@@ -274,6 +279,8 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
             }
             .Autosave => for ix in 0..s.docs.len() {
                 if !s.docs[ix].unkept || !is_project(s.docs[ix].path) { continue }
+                if s.docs[ix].rescue && !set_aside(autosave_path(s.docs[ix].path)) { continue }
+                s.docs[ix].rescue = false
                 let done = try autosave(s.docs[ix])
                 match done {
                     .Ok(_) => {
@@ -288,7 +295,7 @@ priv fn run_jobs(mut s: App, hidden: bool) -> bool needs { StudioHost, std.sys.H
                 let found = try recover(path)
                 match move found {
                     .Ok(score) => s.put_recovered(ix, move score)
-                    .Err(e) => s.jobs.push(.Error { title: "Cannot restore the changes to “${file_title(path)}”", text: e.message() })
+                    .Err(e) => s.jobs.push(.Error { title: "Cannot restore the changes to “${file_title(path)}”", text: "${e.message()} They are kept in “${autosave_path(path)}”." })
                 }
             }
             .Forget { path } => { let _ = try std.sys.Fs.remove(autosave_path(path)) }
@@ -335,9 +342,12 @@ priv fn load(path: str) -> ms_score.Score needs { std.sys.Host } fails { LoadErr
 /// How saving went.
 enum Saved {
     /// Written, but for `lost`.
-    Written { lost: str }
+    /// `old_parts` when from now on the parts stored in the file are older than its score.
+    Written { lost: str, old_parts: bool }
     /// Left alone, as it holds `lost`, which would be gone.
     Kept { lost: str }
+    /// Left alone, as there was no telling what would be lost.
+    Unsure
 }
 
 /// Writes a score in the format its new name asks for. The file a score came from is not replaced with
@@ -347,21 +357,34 @@ priv fn save(d: Doc, path: str) -> Saved needs { std.sys.Host } fails { bscore.F
     if !(format is .Mscz | .Mscx) { fail bscore.Failure.NotSupported }
     let was: Vec<u8> = if is_project(d.path) && (std.sys.Fs.exists(d.path) ?? false) { read(d.path)? } else { [] }
     let lost = lost_in_saving(d.editor.s(), d.path, was)
-    if path == d.path && !was.is_empty() && !lost.is_empty() { return .Kept { lost } }
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
+    if there && !lost.sure { return .Unsure }
+    if path == d.path && !was.is_empty() && !lost.text.is_empty() { return .Kept { lost: lost.text.clone() } }
     let data = encoded(d, path, format, was)?
-    if std.sys.Fs.exists(path) ?? false {
+    if there {
         let backup = backup_path(path)
         std.sys.Fs.make_dir_all(std.path.parent(backup) ?? ".") catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
         write(backup, read(path)?)?
     }
     write(path, data)?
-    .Written { lost }
+    let text = if lost.sure { lost.text.clone() } else { "unknown, as it could not be checked" }
+    .Written { lost: text, old_parts: format is .Mscz && !has_old_parts(d.path, was) && has_old_parts(path, data) }
 }
 
 /// A score as the project file `path`, with what else the file it came from (`was`) holds.
 priv fn encoded(d: Doc, path: str, format: bscore.Format, was: [u8]) -> Vec<u8> needs { std.sys.Host } fails { bscore.Failure } {
     if !(format is .Mscz) || !ms_mscx.is_archive(was) { return bscore.encode_score(path, bscore.score_name(path), d.editor.s(), format)? }
-    try { ms_mscx.write_into(ms_mscx.Container.open(d.path, was)?, d.editor.s())? } catch { _ => fail bscore.Failure.InFileLoad }
+    try {
+        let c = ms_mscx.Container.open(d.path, was)?
+        if d.dirty() && !c.excerpts().is_empty() { c.put(OLD_PARTS, "The parts in this file are older than its score.\n")? }
+        ms_mscx.write_into(move c, d.editor.s())?
+    } catch { _ => fail bscore.Failure.InFileLoad }
+}
+
+/// Whether the parts in an .mscz are older than its score.
+fn has_old_parts(path: str, data: [u8]) -> bool {
+    if !ms_mscx.is_archive(data) { return false }
+    try { !ms_mscx.Container.open(path, data)?.read(OLD_PARTS)?.is_empty() } catch { _ => false }
 }
 
 /// `Song.mscz.autosave` (ProjectAutoSaver::projectAutoSavePath)
@@ -370,6 +393,16 @@ fn autosave_path(path: str) -> str { "$path.autosave" }
 priv fn autosave(d: Doc) needs { std.sys.Host } fails { bscore.Failure } {
     let was: Vec<u8> = if std.sys.Fs.exists(d.path) ?? false { read(d.path)? } else { [] }
     write(autosave_path(d.path), encoded(d, d.path, bscore.Format.of_path(d.path)?, was)?)?
+}
+
+/// Moves an automatic save that couldn't be restored out of the way of the next: `Song.mscz.autosave.1`.
+priv fn set_aside(path: str) -> bool needs { std.sys.Fs } {
+    for i in 1..1000 {
+        if std.sys.Fs.exists("$path.$i") ?? true { continue }
+        let done: Option<()> = try std.sys.Fs.rename(path, "$path.$i")
+        return done.is_some()
+    }
+    false
 }
 
 priv fn recover(path: str) -> ms_score.Score needs { std.sys.Host } fails { bscore.Failure } {
@@ -385,6 +418,116 @@ priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bscore.Failure }
 
 priv fn write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bscore.Failure } {
     std.sys.Fs.write_atomic(path, data) catch { std.sys.IoError { .. } => fail .OutFileWrite }
+}
+
+test "a failed check keeps the old file and leaves the score unsaved" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("studio-unsure")?
+        let done: Option<bool> = try unsure_in(dir.path())
+        dir.close_quiet()
+        assert done == .Some(true)
+    }
+}
+
+priv fn unsure_in(dir: str) -> bool needs { std.sys.Host } fails { bscore.Failure, std.sys.IoError } {
+    let path = std.path.join(dir, "a.mscx")
+    let s = App {}
+    let _ = s.add_doc(path, "a", NewScore { instruments: ["flute"], measures: 2 }.build())
+    s.docs[0].touched = true
+    // Someone else wrote over it with what isn't a score.
+    let was = std.bytes.of_str("<museScore version=\"4.70\"><Score><Staff")
+    std.sys.Fs.write(path, was)?
+    assert save(s.docs[0], path)? is .Unsure
+    assert std.sys.Fs.read(path)? == was && s.docs[0].dirty()
+    // It can still be kept under another name, but not over another file.
+    let other = std.path.join(dir, "b.mscx")
+    assert save(s.docs[0], other)? is .Written { .. }
+    assert save(s.docs[0], other)? is .Unsure
+    true
+}
+
+test "parts stored before an edit are made anew after saving, too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("studio-old-parts")?
+        let done: Option<bool> = try old_parts_in(dir.path())
+        dir.close_quiet()
+        assert done == .Some(true)
+    }
+}
+
+priv fn old_parts_in(dir: str) -> bool needs { std.sys.Host } fails { bscore.Failure, std.sys.IoError, ms_mscx.Error } {
+    let path = std.path.join(dir, "duo.mscz")
+    // Five with the frame of the title.
+    let book = ms_score.Doc.new(NewScore { title: "Duo", instruments: ["flute", "violin"], measures: 4 }.build())
+    book.add_missing_excerpts()
+    let c = ms_mscx.Container.new(path)
+    c.put(ms_mscx.excerpt_path("Flute"), ms_mscx.write_mscx(book.scores[book.excerpts[0].score]))?
+    std.sys.Fs.write(path, ms_mscx.write_into(move c, book.scores[0])?)?
+    let s = App {}
+    let _ = s.add_doc(path, "duo", load_or_fail(path)?)
+    s.docs[0].touched = false
+    let stored = parts_of(s.docs[0])?
+    assert stored.excerpts.len() > 1
+    for e in stored.excerpts { assert stored.scores[e.score].measures.len() == 5 }
+    s.docs[0].editor.run("Measures") { mut e => e.append_measures(3) }
+    assert s.docs[0].dirty()
+    assert save(s.docs[0], path)? is .Written { old_parts: true, .. }
+    s.saved(0, path, .SaveAs)
+    assert !s.docs[0].dirty()
+    let now = parts_of(s.docs[0])?
+    for e in now.excerpts { assert now.scores[e.score].measures.len() == 8 }
+    let t = App {}
+    let _ = t.add_doc(path, "duo", load_or_fail(path)?)
+    t.docs[0].touched = false
+    let again = parts_of(t.docs[0])?
+    assert again.excerpts.len() == now.excerpts.len()
+    for e in again.excerpts { assert again.scores[e.score].measures.len() == 8 }
+    // It is said once.
+    t.docs[0].editor.run("Measures") { mut e => e.append_measures(1) }
+    assert save(t.docs[0], path)? is .Written { old_parts: false, .. }
+    true
+}
+
+priv fn load_or_fail(path: str) -> ms_score.Score needs { std.sys.Host } fails { bscore.Failure } {
+    let project = bscore.open_project(path, bscore.OpenParams {})?
+    move project.score
+}
+
+test "an automatic save that can't be restored is kept" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("studio-rescue")?
+        let done: Option<bool> = try rescues_in(dir.path())
+        dir.close_quiet()
+        assert done == .Some(true)
+    }
+}
+
+priv fn rescues_in(dir: str) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "a.mscz")
+    let kept = autosave_path(path)
+    std.sys.Fs.write(kept, std.bytes.of_str("half a file"))?
+    let s = App {}
+    let id = s.add_doc(path, "a", NewScore { instruments: ["flute"], measures: 2 }.build())
+    s.docs[0].touched = false
+    s.docs[0].rescue = true
+    s.recovering.push(id)
+    s.host(.Alert { tag: 3, button: 0 })
+    let read = try recover(path)
+    assert read is .Err(_) && s.docs[0].rescue
+    s.jobs.clear()
+    s.on(.Do { action: studio.tables.action_ix("file-close") })
+    assert s.docs.is_empty()
+    for job in s.jobs { assert !(job is .Forget { .. }) }
+    // The next automatic save doesn't take its place.
+    assert set_aside(kept) && !std.sys.Fs.exists(kept)? && std.sys.Fs.exists("$kept.1")?
+    let t = App {}
+    let other = t.add_doc(path, "a", NewScore { instruments: ["flute"], measures: 2 }.build())
+    t.docs[0].touched = false
+    t.docs[0].rescue = true
+    t.recovering.push(other)
+    t.host(.Alert { tag: 3, button: 1 })
+    assert t.jobs[t.jobs.len() - 1] is .Forget { .. } && !t.docs[0].rescue
+    true
 }
 
 test "an automatic save holds the changes and leaves the file alone" {
@@ -412,7 +555,7 @@ priv fn autosaves_in(dir: str) -> bool needs { std.sys.Host } fails { bscore.Fai
     let t = App {}
     let project = bscore.open_project(path, bscore.OpenParams {})?
     let id = t.add_doc(path, "a", move project.score)
-    t.docs[0].autosaved = true
+    t.docs[0].rescue = true
     t.recovering.push(id)
     t.host(.Alert { tag: 3, button: 0 })
     assert t.jobs[0] is .Recover { .. }
