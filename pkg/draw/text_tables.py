@@ -401,6 +401,9 @@ def generate(module, fonts, pack, signed):
                     f'else if font.italic {{ {styles[False, True]} }} else {{ {expr} }}')
         lines.append(f'        "{name.lower()}" => {expr},')
     lines += ['        _ => 0', '    }', '}', '']
+    for column, style in [(1, 'bold'), (2, 'italic')]:
+        test = ' || '.join(f'index == {i}' for i, face in enumerate(paths) if face[column] == 'true')
+        lines += [f'priv fn {style}_face(index: u8) -> bool {{ {test} }}', '']
     for decl, switch, fmt in [
         ('pub fn Font.file_name(font: Font) -> str', 'face_index(font)', '"{path}"'),
         ('priv fn decoration_units(index: u8) -> (f64, f64)', 'index', '{decoration}'),
