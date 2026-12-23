@@ -431,7 +431,11 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
             let next = e.s().next_segment(seg, ms_score.SEGS_ALL)
             let a = e.s().first_child(seg)
             while a.ok() {
-                loose.push(Loose { id: a, tick, ty: ms_score.SEG_CHORD_REST })
+                // What is over a bar line or a sign that isn't made by the layout gets lost (TrackList::read).
+                let under = e.s().el(seg, e.s().track(a))
+                if !under.ok() || e.s().is_generated(under) || e.s().kind(under).is_chord_rest() {
+                    loose.push(Loose { id: a, tick, ty: ms_score.SEG_CHORD_REST })
+                }
                 a = e.s().next(a)
             }
             for t in 0..e.s().ntracks() {
@@ -478,8 +482,12 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
         // A bar line inside a measure has nothing to end any more.
         if bar_line && !(rtick.is_zero() || rtick == bar.ticks) { continue }
         let seg = e.get_segment(m, ty, rtick)
-        if e.s().kind(x.id).has_slot() && e.s().el(seg, e.s().track(x.id)).ok() { continue }
+        let there = if e.s().kind(x.id).has_slot() { e.s().el(seg, e.s().track(x.id)) } else { ms_score.NO_ITEM }
+        if there.ok() && !(e.s().kind(x.id) is .Keysig) { continue }
+        // Of the keys that end up at one place the last one stays.
+        if there.ok() { e.take_out(there) }
         e.add(seg, x.id)
+        if bar_line { e.span_like_bars(seg, x.id) }
     }
     for x in marks {
         if e.s().kind(x.id) is .StafftypeChange {
@@ -511,6 +519,21 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
         }
     }
     true
+}
+
+/// Bar lines of one type on all staves run through them, when the last one isn't set to (ScoreRange::insertBarLine).
+fn Editor.span_like_bars(mut e: Editor, seg: ms_score.ItemId, last: ms_score.ItemId) {
+    let n = e.s().staves.len()
+    let bar = e.s().bar_lines[e.s().at(last)].clone()
+    if e.s().staff_of(last) + 1 != n || bar.span { return }
+    for i in 0..n - 1 {
+        let x = e.s().el(seg, i * ms_score.VOICES)
+        if !x.ok() || e.s().bar_lines[e.s().at(x)].ty != bar.ty { return }
+    }
+    for i in 0..n - 1 {
+        let x = e.s().el(seg, i * ms_score.VOICES)
+        e.set(x, .BarlineSpan, .Bool(true))
+    }
 }
 
 fn Editor.has_break(e: Editor, m: ms_score.ItemId, sub: u16) -> bool {
@@ -721,15 +744,55 @@ pub fn Editor.join_measures(mut e: Editor, first: ms_score.ItemId, last: ms_scor
     e.settle()
     let from = e.s().measure(first).index.to_u64()
     let to = e.s().measure(last).index.to_u64() + 1
-    if to < from + 2 { return false }
+    if to <= from { return false }
     for k in from..to { if !(e.s().kind(e.s().measures[k]) is .Measure) { return false } }
     let start = e.s().measure(first).tick
     for i in 0..e.s().staves.len() {
         if e.repeat_place(first, i) > 1 || (e.repeat_place(last, i) > 0 && to < e.s().measures.len() && e.repeat_place(e.s().measures[to], i) > 1) { return false }
         for x in e.s().staves[i].types { if x.tick > start && x.tick <= e.s().measure(last).tick { return false } }
     }
-    // The meter of the last measure goes on after them.
     let next = e.s().next_measure(last)
+    let staves = e.s().staves.len()
+    let keys: Vec<ms_score.ItemId> = []
+    let repeats = false
+    if start.is_zero() && next.ok() {
+        // What the next measure starts with goes to a new first one (MasterScore::insertMeasure).
+        for i in 0..staves {
+            for ty in [ms_score.SEG_KEY_SIG, ms_score.SEG_TIME_SIG] {
+                let id = start_item(e.s(), next, ty, i)
+                let there = id.ok() && !e.s().is_generated(id)
+                if there {
+                    let seg = e.s().parent(id)
+                    e.take_out(id)
+                    e.drop_if_empty(seg)
+                }
+                if ty == ms_score.SEG_KEY_SIG { keys.push(if there { id } else { ms_score.NO_ITEM }) }
+            }
+        }
+        if !keys.any({ x => x.ok() }) {
+            // Without any the key at the end is spelled out there first.
+            for i in 0..staves {
+                let old = e.s().key_sig(i, e.s().measure(last).tick)
+                keys[i] = if old.ok() { e.copy_item(old, i * ms_score.VOICES) } else { e.no_key(i, start) }
+            }
+        }
+        repeats = e.s().measure(next).repeat_start
+        if repeats { e.edit_bar(next) { mut b => b.repeat_start = false } }
+    } else if next.ok() {
+        // A meter that starts with the first measure is told again, if none follows.
+        let before = e.s().prev_measure(first)
+        for i in 0..staves {
+            let sig = start_item(e.s(), first, ms_score.SEG_TIME_SIG, i)
+            if !before.ok() || !sig.ok() || start_item(e.s(), next, ms_score.SEG_TIME_SIG, i).ok() { continue }
+            if (for k in from + 1..to { if start_item(e.s(), e.s().measures[k], ms_score.SEG_TIME_SIG, i).ok() { break true } } else { false }) { continue }
+            let old = e.s().time_sig(i, e.s().measure(before).tick)
+            if !old.ok() || e.s().time_sigs[e.s().at(old)].sig == e.s().time_sigs[e.s().at(sig)].sig { continue }
+            let copy = e.copy_item(sig, i * ms_score.VOICES)
+            let seg = e.get_segment(next, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
+            e.add(seg, copy)
+        }
+    }
+    // The meter of the last measure goes on after them.
     for k in 0..to - from - 1 {
         let m = e.s().measures[to - 1 - k]
         for i in 0..e.s().staves.len() {
@@ -748,11 +811,13 @@ pub fn Editor.join_measures(mut e: Editor, first: ms_score.ItemId, last: ms_scor
     for k in from + 1..to { len = len.add(e.s().measure(e.s().measures[k]).ticks) }
     if !e.rebar(from, to, [as_part_of(len, sig, sig)], sig) { return false }
     if !start.is_zero() { return true }
-    // A new first measure spells out that there is no key signature.
     let m = e.s().measures[from]
-    for i in 0..e.s().staves.len() {
+    if repeats { e.edit_bar(m) { mut b => b.repeat_start = true } }
+    for i in 0..staves {
         if start_item(e.s(), m, ms_score.SEG_KEY_SIG, i).ok() { continue }
-        let key = e.no_key(i, start)
+        // Without a next measure a new first one spells out that there is no key signature.
+        let key = if next.ok() { keys[i] } else { e.no_key(i, start) }
+        if !key.ok() { continue }
         let seg = e.get_segment(m, ms_score.SEG_KEY_SIG, ms_score.FRACTION_ZERO)
         e.add(seg, key)
     }
