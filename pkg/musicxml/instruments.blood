@@ -27,7 +27,11 @@ priv fn write_part_name(mut w: Writer, tag: str, name: str, visible: bool) {
         return
     }
     content(mut w, tag, name.replace("♭", "b").replace("♯", "#"))
-    let display = "$tag-display"
+    write_display_name(mut w, "$tag-display", name, visible)
+}
+
+priv fn write_display_name(mut w: Writer, display: str, name: str, visible: bool) {
+    if name.is_empty() { return }
     opening(mut w, display)
     if !visible { attribute(mut w, "print-object", "no") }
     enter(mut w)
@@ -133,7 +137,7 @@ priv fn instrument_key(name: str) -> (str, str) {
     (move track, move trait_)
 }
 
-priv fn read_part(d: Document, source: PartSource, plan: PartPlan, index: u64, mut drums: DrumImport) -> ms_score.Part {
+priv fn read_part(d: Document, source: PartSource, plan: PartPlan, bars: [BarTiming], index: u64, mut drums: DrumImport) -> ms_score.Part fails { Error } {
     let info = source.info
     let (label, show_label) = part_name(d, info, "part-name")
     let (abbr, show_abbr) = part_name(d, info, "part-abbreviation")
@@ -151,6 +155,14 @@ priv fn read_part(d: Document, source: PartSource, plan: PartPlan, index: u64, m
         define_drum(mut drums, d, entry, if d.exporter is .Finale { name } else { d.value(entry.info, "instrument-name") })
     }
     let kit = !drums.last.is_empty()
+    let changes = InstrumentPlan {}
+    if !kit && definitions.len() > 1 {
+        changes = plan_instruments(d, source, plan, bars)?
+        if !changes.ids.is_empty() {
+            first = definition(d, definitions, changes.ids[0].value) ?? InstrumentSource { info: 0 }
+            if !(d.exporter is .Finale) { name = d.value(first.info, "instrument-name") }
+        }
+    }
     // setPercussionInstrument uses a single template for the entire kit,
     // not the first drum's program, port, or channel.
     let sound = d.value(first.info, "instrument-sound")
@@ -167,26 +179,52 @@ priv fn read_part(d: Document, source: PartSource, plan: PartPlan, index: u64, m
         }
     }
     let part = ms_score.Part { id: index + 1, staves: plan.staves, name: if label.is_empty() { name.clone() } else { label.clone() } }
+    let interval = ms_score.Interval {}
+    if !changes.ids.is_empty() { interval = change_interval(changes, changes.ids[0].tick) }
+    else if !kit {
+        for tag in plan.tags {
+            if !tag.at.is_zero() || d.named(tag.node, "note") { break }
+            if !d.named(tag.node, "attributes") { continue }
+            let transpose = d.child(tag.node, "transpose")
+            if transpose != 0 { interval = read_transpose(d, transpose); break }
+        }
+    }
+    let initial = create_instrument(d, first, name, sound, interval, kit, true)
+    part.instruments.push(ms_score.At { tick: ms_score.FRACTION_ZERO, value: move initial })
+    for i in 1..changes.ids.len() {
+        let event = changes.ids[i]
+        if event.value == changes.ids[i - 1].value { continue }
+        let entry = definition(d, definitions, event.value) ?? continue
+        let title = if d.exporter is .Finale { name.clone() } else { d.value(entry.info, "instrument-name") }
+        let inst = create_instrument(d, entry, title, d.value(entry.info, "instrument-sound"), change_interval(changes, event.tick), false, false)
+        let current = part.instruments[part.instruments.len() - 1].value
+        if current.id == inst.id && current.long_names == inst.long_names && current.short_names == inst.short_names { continue }
+        part.instruments.push(ms_score.At { tick: event.tick, value: move inst })
+    }
+    // setLongNameAll and setShortNameAll run after change detection.
+    for event in mut part.instruments {
+        event.value.long_names.clear()
+        event.value.short_names.clear()
+        if !label.is_empty() && show_label && (abbr.is_empty() || show_abbr) { event.value.long_names.push(ms_score.StaffName { text: label.clone() }) }
+        if !abbr.is_empty() { event.value.short_names.push(ms_score.StaffName { text: abbr.clone() }) }
+    }
+    part
+}
+
+priv fn create_instrument(d: Document, first: InstrumentSource, name: str, sound: str, interval: ms_score.Interval, kit: bool, initial: bool) -> ms_score.Instrument {
     let (track, trait_) = instrument_key(name)
-    let inst = ms_score.Instrument { track_name: track.clone(), trait_name: move trait_, music_xml_id: move sound }
+    let inst = ms_score.Instrument { track_name: track.clone(), trait_name: move trait_, music_xml_id: sound.clone() }
     if !track.is_empty() {
         inst.long_names.push(ms_score.StaffName { text: track.clone() })
         inst.short_names.push(ms_score.StaffName { text: move track })
     }
-    for tag in plan.tags {
-        if kit || !tag.at.is_zero() || d.named(tag.node, "note") { break }
-        if d.named(tag.node, "attributes") {
-            let transpose = d.child(tag.node, "transpose")
-            if transpose != 0 { inst.transpose = read_transpose(d, transpose) }
-        }
-    }
+    inst.transpose = interval
     let midi = first.midi
     let mapped = d.child(midi, "midi-channel") != 0
     let program = if d.child(midi, "midi-program") == 0 { -1 } else { std.num.clamp(d.number(midi, "midi-program", 1), 1, 128).to_i32() - 1 }
     inst.channels.push(ms_score.Channel { program })
     // createInstrument: start from the entire template (including auxiliary
     // channels, tuning and clefs), then reapply the MusicXML overrides.
-    let interval = inst.transpose
     if ms_score.match_template(inst) is .Some(template) {
         inst = move template.instrument
     } else {
@@ -197,15 +235,11 @@ priv fn read_part(d: Document, source: PartSource, plan: PartPlan, index: u64, m
         inst.use_drumset = true
         inst.channels[0].bank = 128
     }
-    inst.track_name = move name
+    inst.track_name = name.clone()
     inst.transpose = interval
-    inst.long_names.clear()
-    inst.short_names.clear()
-    if !label.is_empty() && show_label && (abbr.is_empty() || show_abbr) { inst.long_names.push(ms_score.StaffName { text: move label }) }
-    if !abbr.is_empty() { inst.short_names.push(ms_score.StaffName { text: move abbr }) }
     // updatePartWithInstrument calls setMidiChannel *before* setMidiProgram.
     // Only an explicit channel creates a playback mapping at this point.
-    if program >= 0 && program != inst.channels[0].program {
+    if initial && program >= 0 && program != inst.channels[0].program {
         if mapped { inst.channels[0].mapped_program = .Some(inst.channels[0].program) }
         inst.channels[0].program = program
     }
@@ -215,8 +249,7 @@ priv fn read_part(d: Document, source: PartSource, plan: PartPlan, index: u64, m
     }
     inst.channels[0].volume = midi_level(d, midi, "volume", 0.0, 100.0, 100).to_i32()
     inst.channels[0].pan = midi_level(d, midi, "pan", -90.0, 90.0, 63).to_i32()
-    part.instruments.push(ms_score.At { tick: ms_score.FRACTION_ZERO, value: move inst })
-    part
+    inst
 }
 
 priv fn write_score_part(mut w: Writer, s: ms_score.Score, number: u64, hide: bool, slots: [i32]) {

@@ -1,0 +1,108 @@
+namespace ms_musicxml
+
+// Pass 1 associates note instrument ids and transpositions independently.
+// Backups may put the next note before an event we have already seen.
+priv struct InstrumentPlan {
+    ids: Vec<ms_score.At<str>> = []
+    intervals: Vec<ms_score.At<ms_score.Interval>> = []
+}
+
+priv fn change_interval(plan: InstrumentPlan, tick: ms_score.Fraction) -> ms_score.Interval {
+    let i = ms_score.at_index(plan.intervals, tick) ?? return ms_score.Interval {}
+    plan.intervals[i].value
+}
+
+priv fn plan_instruments(d: Document, source: PartSource, part: PartPlan, bars: [BarTiming]) -> InstrumentPlan fails { Error } {
+    let plan = InstrumentPlan {}
+    for i in 0..source.bars.len() {
+        let start = bars[source.bars[i].ordinal].tick
+        for j in part.offsets[i]..part.offsets[i + 1] {
+            let tag = part.tags[j]
+            if d.named(tag.node, "attributes") {
+                let transpose = d.child(tag.node, "transpose")
+                if transpose == 0 { continue }
+                let tick = advance(start, tag.at)?
+                if ms_score.at_index(plan.intervals, tick) is .Some(k) && plan.intervals[k].tick == tick { continue }
+                ms_score.at_set(mut plan.intervals, tick, read_transpose(d, transpose))
+            } else if d.named(tag.node, "note") {
+                let tick = advance(start, tag.at)?
+                let id = d.attr(d.child(tag.node, "instrument"), "id")
+                if ms_score.at_index(plan.ids, tick) is .Some(k) {
+                    // MusicXmlInstrList::setInstrument keeps the first change at a given tick.
+                    if plan.ids[k].tick == tick || plan.ids[k].value == id { continue }
+                } else if id.is_empty() { continue }
+                ms_score.at_set(mut plan.ids, tick, move id)
+            }
+        }
+    }
+    plan
+}
+
+priv fn definition(d: Document, definitions: [InstrumentSource], id: str) -> Option<InstrumentSource> {
+    for entry in definitions { if d.attr(entry.info, "id") == id { return .Some(entry) } }
+    .None
+}
+
+// Imported changes carry playback and names, not visible staff text. Any
+// visible instruction is an independent words direction in the source.
+priv fn add_instrument_changes(mut s: ms_score.Score, part: u64) {
+    let track = s.parts[part].staff * ms_score.VOICES
+    for i in 1..s.parts[part].instruments.len() {
+        let tick = s.parts[part].instruments[i].tick
+        let name = s.parts[part].instruments[i].value.track_name.clone()
+        let m = s.measure_at(tick)
+        let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tick.sub(s.measure(m).tick))
+        let change = s.create(.InstrumentChange, track)
+        s.put(change, .Text, .Str(if name.is_empty() { "Instrument change" } else { move name }))
+        s.put(change, .Visible, .Bool(false))
+        s.add(seg, change)
+    }
+}
+
+// ExportMusicXml::writeInstrumentChange runs before the other annotations,
+// even when the InstrumentChange text itself is invisible.
+priv fn write_instrument_change(mut w: Writer, s: ms_score.Score, seg: ms_score.ItemId, p: ms_score.Part) {
+    let a = s.first_child(seg)
+    while a.ok() {
+        if s.kind(a) is .InstrumentChange && s.staff_of(a) >= p.staff && s.staff_of(a) < p.staff + p.staves { break }
+        a = s.next(a)
+    }
+    if !a.ok() { return }
+    let i = ms_score.at_index(p.instruments, s.tick(a)) ?? return
+    let inst = p.instruments[i].value
+    begin(mut w, "print")
+    if !inst.long_names.is_empty() { write_display_name(mut w, "part-name-display", inst.long_names[0].text, true) }
+    if !inst.short_names.is_empty() { write_display_name(mut w, "part-abbreviation-display", inst.short_names[0].text, true) }
+    end(mut w, "print")
+    if inst.transpose.chromatic != 0 {
+        begin(mut w, "attributes")
+        write_transpose(mut w, inst.transpose, s.style.bool(.ConcertPitch))
+        end(mut w, "attributes")
+    }
+    begin(mut w, "sound")
+    let tag = "instrument-change id=\"P${s.staves[p.staff].part + 1}-I${i + 1}\""
+    if inst.music_xml_id.is_empty() { empty(mut w, tag) }
+    else {
+        begin(mut w, tag)
+        leaf(mut w, "instrument-sound", inst.music_xml_id)
+        end(mut w, "instrument-change")
+    }
+    end(mut w, "sound")
+}
+
+test "instrument ids, not definition order, select the template, playback and transposition across a mid-bar change" {
+    let defs = "<score-part id='p'><part-name>Reeds</part-name><score-instrument id='b'><instrument-name>B♭ Clarinet</instrument-name></score-instrument><score-instrument id='a'><instrument-name>Flute</instrument-name></score-instrument><midi-instrument id='a'><midi-program>74</midi-program></midi-instrument><midi-instrument id='b'><midi-program>72</midi-program></midi-instrument></score-part>"
+    let note = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration>"
+    let xml = "<score-partwise><part-list>$defs</part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$note<instrument id='a'/></note><attributes><key><fifths>2</fifths></key><transpose><chromatic>-2</chromatic></transpose></attributes>$note<instrument id='b'/></note></measure></part></score-partwise>"
+    let s = decode(xml)?
+    let instruments = s.parts[0].instruments
+    assert instruments.len() == 2 && instruments[1].tick == ms_score.Fraction.new(1, 4)
+    assert instruments[0].value.track_name == "Flute" && instruments[1].value.track_name == "B♭ Clarinet"
+    assert s.notes[0].pitch == 60 && s.notes[1].pitch == 58
+    assert s.key_sigs[0].concert == 2
+    let change = s.child(s.find_segment(s.first_measure(), ms_score.SEG_CHORD_REST, instruments[1].tick), .InstrumentChange)
+    assert change.ok() && !s.is_visible(change) && s.plain_text(change) == "B♭ Clarinet"
+    let out = std.text.from_utf8(encode(s, ExportOptions { debug: true, invisible: true })?)?
+    assert out.contains("<instruments>2</instruments>") && out.contains("<instrument-change id=\"P1-I2\">")
+    assert out.contains("<instrument id=\"P1-I1\"/>") && out.contains("<instrument id=\"P1-I2\"/>") && !out.contains("<words")
+}
