@@ -1,0 +1,201 @@
+namespace ms_midi
+
+// Quantize::isHumanPerformance. Only the first chord quantizing onto
+// each distinct beat votes. Offbeats and empty beats don't vote at all.
+priv fn human_performance(groups: [Group], sigs: ms_score.SigMap) -> bool {
+    let used: Set<i64> = Set.new()
+    let matches: u64 = 0
+    for g in groups {
+        let grid = quant_for_length(g.longest, GRID.basic, GRID.minimum)
+        let on = quantize(g.on, grid)
+        let meter = sigs.sig(on.to_i32())
+        let pos = (on - meter.tick.to_i64()) % meter.sig.ticks().to_i64()
+        if pos % import_beat(meter.sig) != 0 || !used.insert(on) { continue }
+        if (on - g.on).abs() < GRID.minimum { matches += 1 }
+    }
+    matches * 5 < used.len() * 3
+}
+
+priv fn detect_human(mut tracks: Vec<Performance>, sigs: ms_score.SigMap, mut single: Vec<Group>) -> bool fails { Error } {
+    if tracks.len() == 1 {
+        single = grouped_notes(mut tracks[0].notes)?
+        return human_performance(single, sigs)
+    }
+    let combined: Vec<Attack> = []
+    for track in tracks { for n in track.notes { combined.push(n) } }
+    combined.sort_by { a, b => a.on.cmp(b.on) }
+    human_performance(grouped_notes(mut combined)?, sigs)
+}
+
+// Quantize::findQuants, findChordRangeStarts/Ends and findMetricalLevels.
+// Each chord has its own grid; the admissible interval is constrained by
+// its neighbours and by a one-beat window either side of the attack.
+@derive(Copy)
+priv struct Positions {
+    grid: i64
+    length_grid: i64
+    start: i64
+    end: i64
+    can_merge: bool
+}
+
+@derive(Copy)
+priv struct Choice { tick: i64, penalty: f64, previous: u64 }
+
+priv const HUMAN_GRID: i64 = ms_score.DIVISION.to_i64() / 2
+
+priv fn human_positions(groups: [Group], bar: i64, length: i64, beat: i64, mut rows: Vec<Positions>) {
+    rows.clear()
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let duration = std.num.min(g.shortest, length)
+        let span = if i == 0 { duration } else { std.num.min(duration, g.on - groups[i - 1].on) }
+        let step = quant_for_length(span, HUMAN_GRID, GRID.minimum)
+        let max_grid = HUMAN_GRID
+        while max_grid < length { max_grid *= 2 }
+        let length_grid = quant_for_length(duration, max_grid, GRID.minimum)
+        let merge = span < GRID.minimum
+        let first = std.num.max(0, g.on - bar - beat)
+        if i != 0 { first = std.num.max(first, rows[i - 1].start) }
+        let start = loop {
+            let pos = (first + step - 1) / step * step
+            if i != 0 && !merge && pos == rows[i - 1].start { pos += step }
+            if pos < length { break pos }
+            if step >= 2 * GRID.minimum { step /= 2 }
+            else { merge = true; first = std.num.min(first, length - 1) / step * step }
+        }
+        rows.push(Positions { grid: step, length_grid, start, end: std.num.min(length, g.on - bar + beat), can_merge: merge })
+    }
+    for k in 0..rows.len() {
+        let i = rows.len() - 1 - k
+        let row = rows[i]
+        let end = (row.end - 1) / row.grid * row.grid
+        if i + 1 < rows.len() {
+            let next = rows[i + 1]
+            if next.end < end { end = (next.end - 1) / row.grid * row.grid }
+            if !next.can_merge && end == next.end { end -= row.grid }
+        }
+        rows[i].end = std.num.max(row.start, end)
+    }
+}
+
+// Quantize::applyDynamicProgramming. The predecessor set is a growing
+// prefix of the preceding row, plus an optional equal-time merge. Store
+// only the best predecessor as we sweep each row from left to right.
+priv fn quantize_bar(groups: [Group], bar: i64, sig: ms_score.Fraction, mut rows: Vec<Positions>, mut choices: Vec<Choice>, mut times: Vec<i64>) fails { Error } {
+    let metric = metric_for(sig)
+    human_positions(groups, bar, sig.ticks().to_i64(), import_beat(sig), mut rows)
+    choices.clear()
+    let prev: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let first = choices.len()
+        if first + ((r.end - r.start) / r.grid).to_u64() >= 4000000 { fail .TooLarge }
+        let min_level = std.i64.MAX
+        let grid = r.length_grid
+        loop {
+            let at = (r.start + grid - 1) / grid * grid
+            while at <= r.end {
+                min_level = std.num.min(min_level, metric_level(metric, at))
+                at += grid
+            }
+            if min_level != std.i64.MAX { break }
+            grid /= 2
+        }
+        let best = prev
+        let pos = r.start
+        while pos <= r.end {
+            let level = metric_level(metric, pos)
+            let diff = (min_level - level).abs().to_f64()
+            let error = (groups[i].on - bar - pos).abs().to_f64()
+            let cost = if level <= min_level { error + diff * grid.to_f64() } else { error / (1.0 + diff) }
+            let prior: u64 = 0
+            if i != 0 {
+                while prev < first && choices[prev].tick < pos {
+                    if choices[prev].penalty < choices[best].penalty { best = prev }
+                    prev += 1
+                }
+                let base = if choices[best].tick < pos { choices[best].penalty } else { std.f64.MAX }
+                prior = best
+                if r.can_merge && prev < first && choices[prev].tick == pos {
+                    let merged = choices[prev].penalty + 5.0 * r.grid.to_f64()
+                    if merged < base { base = merged; prior = prev }
+                }
+                cost += base
+            }
+            choices.push(Choice { tick: pos, penalty: cost, previous: prior })
+            pos += r.grid
+        }
+        prev = first
+    }
+    let best = prev
+    for j in prev..choices.len() { if choices[j].penalty < choices[best].penalty { best = j } }
+    let base = times.len()
+    for _ in groups { times.push(0) }
+    for k in 0..groups.len() {
+        times[base + groups.len() - 1 - k] = bar + choices[best].tick
+        best = choices[best].previous
+    }
+}
+
+priv fn human_notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap) -> Notation fails { Error } {
+    let rows: Vec<Positions> = []
+    let choices: Vec<Choice> = []
+    let times: Vec<i64> = Vec.with_capacity(groups.len())
+    let first: u64 = 0
+    while first < groups.len() {
+        let g = groups[first]
+        let on = quantize(g.on, g.grid(notes, HUMAN_GRID, GRID.minimum))
+        let meter = sigs.sig(on.to_i32())
+        let length = meter.sig.ticks().to_i64()
+        let bar = on - (on - meter.tick.to_i64()) % length
+        let end = first + 1
+        while end < groups.len() {
+            let next = groups[end]
+            let at = quantize(next.on, next.grid(notes, HUMAN_GRID, GRID.minimum))
+            if at >= bar + length || sigs.sig(at.to_i32()).tick != meter.tick { break }
+            end += 1
+        }
+        quantize_bar(groups[first..end], bar, meter.sig, mut rows, mut choices, mut times)?
+        first = end
+    }
+    let plan = Notation { notes: Vec.with_capacity(groups.len()) }
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let on = times[i]
+        let origin = sigs.sig(on.to_i32()).tick.to_i64()
+        for j in g.first..g.end {
+            let n = notes[j]
+            let (off, release_step) = release_grid(on - origin, n.off - origin, HUMAN_GRID, GRID.minimum)
+            n.on = on
+            n.off = origin + off
+            if i + 1 < times.len() {
+                let cross = n.off - times[i + 1]
+                if cross > 0 && 2 * cross < times[i + 1] - on && 2 * cross < HUMAN_GRID { n.off = times[i + 1] }
+            }
+            plan.end = std.num.max(plan.end, n.off)
+            plan.notes.push(Written { attack: n, original_on: notes[j].on.to_i32(), release_step })
+        }
+    }
+    plan
+}
+
+test "MidiImportTests human4_4: use strong beats for a short unsteady performance" {
+    let notes = attacks([161,521,915,1433], [566,915,1354,1861])
+    let groups = grouped_notes(mut notes)?
+    let sigs = ms_score.SigMap {}
+    assert human_performance(groups, sigs)
+    let plan = human_notation(notes, groups, sigs)?
+    for i in 0..4 {
+        let n = plan.notes[i].attack
+        assert n.on == i.to_i64() * 480 && n.off == n.on + 480
+    }
+    let exact = attacks([0,480,960,1455,1940], [470,950,1430,1900,2390])
+    assert !human_performance(grouped_notes(mut exact)?, sigs)
+    // Only two of five distinct beats are now within the strict tolerance.
+    exact[0].on = 15
+    assert human_performance(grouped_notes(mut exact)?, sigs)
+    let track = Track.new()
+    track.meta(0, 3, [65,32,0,66])
+    assert track_name(track) == "A "
+}
