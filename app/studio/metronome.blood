@@ -1,0 +1,130 @@
+/// The metronome's beats and counting in (`PlaybackEventsRenderer::renderMetronome`, `renderCountIn`).
+namespace studio
+
+/// The clicks before the score starts, from 0, and the microseconds until it does.
+pub struct CountIn {
+    pub cues: Vec<Cue> = []
+    pub wait: u64 = 0
+}
+
+/// How the beats of a measure are struck.
+@derive(Copy)
+struct Beat {
+    /// Ticks from one click to the next: beats, but at slow tempos the units of a compound meter.
+    step: i32
+    /// Ticks of a whole measure of the meter.
+    whole: i32
+    /// Seconds a tick lasts.
+    per_tick: f64
+}
+
+priv fn Beat.of(s: ms_score.Score, m: ms_score.ItemId) -> Beat {
+    let meter = ms_score.Meter.new(s.measure(m).timesig)
+    let quarters = s.tempo.tempo(s.measure(m).tick.ticks())
+    let fast = quarters * 60.0 * ms_score.DIVISION.to_f64() / meter.beat().to_f64() >= 60.0
+    Beat { step: if fast { meter.beat() } else { meter.unit }, whole: meter.unit * meter.num, per_tick: 1.0 / quarters / ms_score.DIVISION.to_f64() }
+}
+
+/// The clicks of a measure: written ticks, and which is on the downbeat. A pickup measure has the last beats of a whole one.
+fn beats_in(s: ms_score.Score, m: ms_score.ItemId) -> Vec<(i32, bool)> {
+    let b = Beat.of(s, m)
+    let start = s.measure(m).tick.ticks()
+    let len = s.measure(m).ticks.ticks()
+    let skip = if s.is_anacrusis(m) { len % b.step } else { 0 }
+    let missing = if s.is_anacrusis(m) { b.whole - len } else { 0 }
+    let out: Vec<(i32, bool)> = []
+    let at = skip
+    while at < len {
+        out.push((start + at, at + missing == 0))
+        at += b.step
+    }
+    out
+}
+
+/// A click of the metronome on a lane of its own.
+fn put_click(mut cues: Vec<Cue>, lane: u8, at: u64, strong: bool) {
+    let key = if strong { HIGH_BLOCK } else { LOW_BLOCK }
+    cues.push(Cue { at, kind: .Attack, lane, key, velocity: 100 })
+    cues.push(Cue { at: at + CLICK_US, kind: .Release, lane, key, velocity: 0 })
+}
+
+/// Counts a whole measure and then what comes before `tick` in its own.
+fn count_in(s: ms_score.Score, tick: i32) -> CountIn {
+    let m = s.measure_at(ms_score.Fraction.from_ticks(tick))
+    if !m.ok() { return CountIn {} }
+    let b = Beat.of(s, m)
+    let unit = ms_score.Meter.new(s.measure(m).timesig).unit
+    let into = tick - s.measure(m).tick.ticks()
+    let end = b.whole + into
+    // Between two beats, the score starts that much before the next click would be.
+    let early = (unit - into % unit) % unit
+    if s.is_anacrusis(m) {
+        let len = s.measure(m).ticks.ticks()
+        end += b.whole - len
+        early += len % b.step
+    }
+    let out = CountIn {}
+    let at: i32 = 0
+    while at < end {
+        put_click(mut out.cues, 0, (at.to_f64() * b.per_tick * 1.0e6).round().to_u64(), at % b.whole == 0)
+        at += b.step
+    }
+    out.wait = (std.num.max(at - early, 0).to_f64() * b.per_tick * 1.0e6).round().to_u64()
+    out
+}
+
+test "the metronome beats dotted quarters in a fast 6/8, eighths in a slow one, and the end of a pickup" {
+    let e = editor_of(NewScore { instruments: ["flute"], measures: 2 }.build())
+    let first = e.s().first_measure()
+    assert beats_in(e.s(), first) == [(0, true), (480, false), (960, false), (1440, false)]
+    e.begin("6/8")
+    assert e.add_time_sig(first, 0, ms_score.TimeSig { sig: ms_score.Fraction { num: 6, den: 8 } }, false)
+    e.end()
+    first = e.s().first_measure()
+    assert beats_in(e.s(), first) == [(0, true), (720, false)]
+    e.doc.scores[0].tempo.set_tempo(0, 1.0)
+    assert beats_in(e.s(), first).len() == 6
+    assert count_in(e.s(), 0).cues.len() == 12 && count_in(e.s(), 0).wait == 3000000
+}
+
+test "counting in takes a measure, and what comes before the start in its own" {
+    let e = editor_of(NewScore { instruments: ["flute"], measures: 2 }.build())
+    let c = count_in(e.s(), 0)
+    assert c.wait == 2000000 && c.cues.len() == 8 && c.cues[0].key == HIGH_BLOCK && c.cues[2].key == LOW_BLOCK
+    let c = count_in(e.s(), 1920 + 960)
+    assert c.wait == 3000000 && c.cues.len() == 12 && c.cues[8].key == HIGH_BLOCK
+    // An eighth late, the score comes in between two clicks.
+    let c = count_in(e.s(), 240)
+    assert c.wait == 2250000 && c.cues.len() == 10
+}
+
+test "the count sounds before the score, which starts where it was asked to" {
+    let b = Band { rolling: true, ..Band.new(1000) }
+    b.plan = Plan {
+        lanes: [Lane { strip: 0, bank: 0, program: 0 }, Lane { strip: 1, bank: DRUM_BANK, program: 0 }]
+        cues: [Cue { at: 0, kind: .Attack, lane: 0, key: 60, velocity: 80 }]
+    }
+    b.patches = [std.u64.MAX, std.u64.MAX]
+    let c = CountIn { wait: 1000000 }
+    put_click(mut c.cues, 0, 0, true)
+    put_click(mut c.cues, 0, 980000, false)
+    b.count = move c
+    b.seek(0.0)
+    let chunk: Vec<f32> = Vec.filled(2 * 300, 0.0)
+    b.mix(mut chunk)
+    assert b.counted == 300 && b.clicked == 2 && b.next == 0 && b.frame == 0
+    b.mix(mut chunk)
+    b.mix(mut chunk)
+    assert !b.over()
+    b.mix(mut chunk)
+    assert b.counted == 1000 && b.clicked == 4 && b.next == 1 && b.frame == 200
+}
+
+test "chord symbols have a lane that can be turned off" {
+    let score = NewScore { instruments: ["flute"], measures: 1 }.build()
+    score.put_harmony(score.first_segment(score.first_measure(), ms_score.SEG_CHORD_REST), 0, "C7")
+    let (plan, _) = plan_of(score, true)?
+    let strikes: u64 = 0
+    for c in plan.cues { if c.kind is .Attack && plan.lanes[c.lane.to_u64()].strip == 3 { strikes += 1 } }
+    assert strikes > 3
+}

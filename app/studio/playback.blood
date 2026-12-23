@@ -82,10 +82,10 @@ pub fn Timeline.written(t: Timeline, at: f64) -> (i64, f64) {
 /// MIDI files name their tempo with this event.
 priv const META_TEMPO: u8 = 0x51
 /// The drum kits of a General MIDI bank, and the wood blocks the metronome strikes in them.
-priv const DRUM_BANK: u16 = 128
-priv const HIGH_BLOCK: u8 = 76
-priv const LOW_BLOCK: u8 = 77
-priv const CLICK_US: u64 = 50000
+const DRUM_BANK: u16 = 128
+const HIGH_BLOCK: u8 = 76
+const LOW_BLOCK: u8 = 77
+const CLICK_US: u64 = 50000
 
 priv fn micros(seconds: f64) -> u64 { (seconds * 1.0e6).round().to_u64() }
 
@@ -131,21 +131,22 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
             else if e.kind() == 0xb0 && (e.a == 2 || e.a == 11) { plan.cues.push(Cue { at, kind: .Expression, lane, key: 0, velocity: e.b }) }
         }
     }
-    let click = plan.lanes.len().to_u8()
+    // Chord symbols can be turned off by themselves.
+    let slots = score.midi_slots()
+    let first: u64 = 0
+    for p in 0..score.parts.len() {
+        if ms_midi.harmony_channel(score.parts[p]) is .Some(c) {
+            if known.lookup((p << 8) | (slots[first + c] % 16).to_u64()) is .Some(l) { plan.lanes[l.to_u64()].strip = score.parts.len() + 2 + p }
+        }
+        first += score.parts[p].midi_channels()
+    }
+    let clicks = plan.lanes.len().to_u8()
     plan.lanes.push(Lane { strip: score.parts.len(), bank: DRUM_BANK, program: 0 })
+    plan.lanes.push(Lane { strip: score.parts.len() + 1, bank: DRUM_BANK, program: 0 })
     for r in time.repeats.segments {
         let offset = r.utick.to_i64() - r.tick.to_i64()
-        let tick = r.tick.to_i64()
-        while tick < r.end_tick.to_i64() {
-            let (_, beat, rest) = score.sigs.position(tick.to_i32())
-            let step = ms_score.DIVISION.to_i64() * 4 / std.num.max(1, score.sigs.sig(tick.to_i32()).nominal.den.to_i64())
-            if rest == 0 {
-                let at = micros(time.seconds(tick + offset))
-                let key = if beat == 0 { HIGH_BLOCK } else { LOW_BLOCK }
-                plan.cues.push(Cue { at, kind: .Attack, lane: click, key, velocity: 100 })
-                plan.cues.push(Cue { at: at + CLICK_US, kind: .Release, lane: click, key, velocity: 0 })
-            }
-            tick += std.num.max(1, step - rest.to_i64())
+        for i in r.first..r.limit {
+            for (tick, strong) in beats_in(score, time.repeats.measures[i]) { put_click(mut plan.cues, clicks, micros(time.seconds(tick.to_i64() + offset)), strong) }
         }
     }
     time.end = time.seconds(time.repeats.ticks().to_i64())
@@ -178,8 +179,9 @@ test "dynamics count once on lanes with expression" {
     assert p.cues[1].velocity == 64 && p.cues[2].velocity == 96
 }
 
-/// Gain of each side of a strip through the master strip; the metronome strip sounds when `clicks`.
-pub fn levels_of(strips: [Strip], clicks: bool) -> Vec<(f32, f32)> {
+/// Gain of each side of a strip through the master strip; the metronome strip sounds when `clicks`. After those come the
+/// metronome counting in, and the chord symbols of each part, which sound when `symbols`.
+pub fn levels_of(strips: [Strip], clicks: bool, symbols: bool) -> Vec<(f32, f32)> {
     let out: Vec<(f32, f32)> = []
     if strips.is_empty() { return out }
     let master = side_gains(strips, strips.len() - 1)
@@ -187,6 +189,12 @@ pub fn levels_of(strips: [Strip], clicks: bool) -> Vec<(f32, f32)> {
         let (l, r) = side_gains(strips, i)
         let on: f32 = if strips[i].kind is .Metronome && !clicks { 0.0 } else { 1.0 }
         out.push((l * master.0 * on, r * master.1 * on))
+        if strips[i].kind is .Metronome { out.push((l * master.0, r * master.1)) }
+    }
+    // The parts come before the metronome.
+    for i in 0..strips.len() - 1 {
+        if strips[i].kind is .Metronome { break }
+        out.push(if symbols { out[i] } else { (0.0, 0.0) })
     }
     out
 }
@@ -214,7 +222,8 @@ pub shareable extern service SoundHost {
 pub enum Sound {
     Load { plan: Plan }
     /// Goes round from the end of `span` to its start, both in seconds.
-    Play { from: f64, turn: u64, span: Option<(f64, f64)> }
+    /// Counts in first.
+    Play { from: f64, turn: u64, span: Option<(f64, f64)>, count: CountIn }
     Stop { turn: u64 }
     /// Something to hear by itself, `level` being the gain of each side; it cuts the one before short.
     Strike { strike: ms_midi.Strike, level: (f32, f32), ms: u64 }
@@ -245,6 +254,10 @@ struct Band {
     /// Frames from the start of the score.
     frame: u64 = 0
     span: Option<(f64, f64)> = .None
+    /// The clicks before the score starts, the next one of them, and the frames of them mixed so far.
+    count: CountIn = CountIn {}
+    clicked: u64 = 0
+    counted: u64 = 0
     rate: u64
     room: ms_synth.Room
     /// The room still rings.
@@ -304,7 +317,7 @@ fn Band.seek(mut b: Band, from: f64) {
     for lane in 0..b.plan.lanes.len() { b.apply_level(lane) }
 }
 
-priv fn Band.frame_of(b: Band, c: Cue) -> u64 { c.at * b.rate / 1000000 }
+fn Band.frame_of(b: Band, c: Cue) -> u64 { c.at * b.rate / 1000000 }
 
 /// Whether anything is left to hear.
 fn Band.over(b: Band) -> bool { !b.ringing && b.held.is_empty() && b.player.active() == 0 && (!b.rolling || b.span.is_none() && b.next >= b.plan.cues.len()) }
@@ -324,7 +337,7 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
     for x in mut stereo { x = 0.0 }
     if !b.rolling { return b.mix_strike(mut stereo) }
     let frames = stereo.len() / 2
-    let done: u64 = 0
+    let done = b.count_in(mut stereo)
     while done < frames {
         let left = frames - done
         if b.span is .Some((from, to)) {
@@ -351,6 +364,31 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
         b.player.mix(mut stereo[done * 2..(done + n) * 2])
         done += n
         b.frame += n
+    }
+}
+
+/// Mixes what is left of the count; how many frames that were.
+priv fn Band.count_in(mut b: Band, mut stereo: [f32]) -> u64 {
+    let end = b.count.wait * b.rate / 1000000
+    if b.counted >= end { return 0 }
+    let lane = b.plan.lanes.len() - 1
+    let frames = stereo.len() / 2
+    let done: u64 = 0
+    loop {
+        while b.clicked < b.count.cues.len() {
+            let c = b.count.cues[b.clicked]
+            // What is still held at the end is let go there.
+            if b.frame_of(c) > b.counted && b.counted < end { break }
+            if c.kind is .Attack && b.counted < end { b.player.attack(b.patches[lane], lane.to_u8(), c.key, c.velocity) }
+            else if c.kind is .Release { b.player.release(lane.to_u8(), c.key) }
+            b.clicked += 1
+        }
+        if done == frames || b.counted >= end { return done }
+        let until = if b.clicked < b.count.cues.len() { std.num.min(end, b.frame_of(b.count.cues[b.clicked])) } else { end }
+        let n = std.num.min(until - b.counted, frames - done)
+        b.player.mix(mut stereo[done * 2..(done + n) * 2])
+        done += n
+        b.counted += n
     }
 }
 
@@ -445,9 +483,12 @@ priv fn Band.take(mut b: Band, move sound: Sound, bank: ms_synth.Bank, mut playi
             b.load(bank, move plan)
             playing = false
         }
-        .Play { from, turn: t, span } => {
+        .Play { from, turn: t, span, count } => {
             turn = t
             b.span = span
+            b.count = count
+            b.clicked = 0
+            b.counted = 0
             b.rest()
             b.seek(from)
             b.rolling = true
@@ -554,9 +595,10 @@ test "strips turn into gains through the master" {
         Strip { kind: .Metronome, name: "m" }
         Strip { kind: .Master, name: "all", volume: -20.0 }
     ]
-    let g = levels_of(strips, false)
-    assert g.len() == 3 && g[0].0 == 0.0 && (g[0].1 - 0.2).abs() < 1.0e-6 && g[1].1 == 0.0 && g[2].0 == 0.0
-    assert levels_of(strips, true)[2].0 > 0.09
+    let g = levels_of(strips, false, false)
+    assert g.len() == 6 && g[0].0 == 0.0 && (g[0].1 - 0.2).abs() < 1.0e-6 && g[1].1 == 0.0 && g[2].0 == 0.0 && g[3].0 > 0.09 && g[4].1 == 0.0
+    let g = levels_of(strips, true, true)
+    assert g[2].0 > 0.09 && g[4] == g[0] && g[5] == g[1]
 }
 
 /// Playing is about as loud as the exported file, which doesn't use expression yet and so differs with the dynamics: `MS_BASIC_SF3=... STUDIO_PLAY=score.mscz blood test studio --show-output`.
@@ -571,7 +613,7 @@ test "a score sounds as loud as its export" {
                 let b = Band.new(48000)
                 b.load(bank, move plan)
                 b.rolling = true
-                b.levels = [if i < score.parts.len() { (1.0f32, 1.0f32) } else { (0.0f32, 0.0f32) } for i in 0..score.parts.len() + 1]
+                b.levels = [if i < score.parts.len() || i >= score.parts.len() + 2 { (1.0f32, 1.0f32) } else { (0.0f32, 0.0f32) } for i in 0..score.parts.len() * 2 + 2]
                 b.seek(0.0)
                 let (ours, theirs): (f64, f64) = (0.0, 0.0)
                 let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
