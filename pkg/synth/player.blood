@@ -1,0 +1,242 @@
+namespace ms_synth
+
+// Resolve SoundFont generators and decode each referenced sample once,
+// outside playback. Voices hold indices, never pointers into a movable Vec.
+priv struct Region {
+    layer: Layer
+    wave: u64
+    rate: u32
+    start: u64
+    end: u64
+    loop_start: u64
+    loop_end: u64
+    mode: i64
+    root: f64
+    tune: f64
+    scale: f64
+    left: f32
+    right: f32
+    delay: i64
+    attack: i64
+    hold: i64
+    hold_key: i64
+    decay: i64
+    decay_key: i64
+    sustain: f64
+    release: i64
+}
+
+pub struct Patch {
+    priv regions: Vec<Region> = []
+    priv waves: Vec<Vec<i16>> = []
+}
+
+priv fn Bank.offset(bank: Bank, layer: Layer, fine: u64, coarse: u64) -> i64 {
+    bank.generator(layer, fine, 0) + 32768 * bank.generator(layer, coarse, 0)
+}
+
+priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64) -> Region fails { Error } {
+    let s = bank.sample(layer.sample_id())?
+    let start = std.num.clamp(bank.offset(layer, 0, 4), 0, size)
+    let end = std.num.clamp(size + bank.offset(layer, 1, 12), 0, size)
+    if start >= end || s.rate == 0 { fail .Sample }
+    let lo = std.num.clamp(s.loop_start + bank.offset(layer, 2, 45), start, end)
+    let hi = std.num.clamp(s.loop_end + bank.offset(layer, 3, 50), start, end)
+    let mode = if hi - lo >= 2 { bank.generator(layer, 54, 0) } else { 0 }
+    let root = bank.generator(layer, 58, -1)
+    let key = if root < 0 || root > 127 { s.root.to_i64() } else { root }
+    let tuning = bank.generator(layer, 51, 0) * 100 + bank.generator(layer, 52, 0)
+    let pan = std.num.clamp(bank.generator(layer, 17, 0), -500, 500)
+    let angle = (pan + 500).to_f64() * (std.f64.HALF_PI / 1000.0)
+    // EMU8k initial-attenuation scale and MuseScore's FluidSynth gain.
+    let cb = std.num.clamp(bank.generator(layer, 48, 0).to_f64() * 0.4, 0.0, 1440.0)
+    let gain = 4.8 * std.f64.pow(10.0, -cb / 200.0) / 32768.0
+    Region {
+        layer, wave, rate: s.rate, start: start.to_u64(), end: end.to_u64()
+        loop_start: lo.to_u64(), loop_end: hi.to_u64(), mode
+        root: key.to_f64() - s.correction.to_f64() / 100.0
+        tune: tuning.to_f64(), scale: bank.generator(layer, 56, 100).to_f64()
+        left: (gain * angle.cos()).to_f32(), right: (gain * angle.sin()).to_f32()
+        delay: bank.generator(layer, 33, -12000)
+        attack: bank.generator(layer, 34, -12000)
+        hold: bank.generator(layer, 35, -12000), hold_key: bank.generator(layer, 39, 0)
+        decay: bank.generator(layer, 36, -12000), decay_key: bank.generator(layer, 40, 0)
+        sustain: std.num.clamp(1.0 - bank.generator(layer, 37, 0).to_f64() * 0.001, 0.0, 1.0)
+        release: bank.generator(layer, 38, -12000)
+    }
+}
+
+pub fn Bank.prepare(bank: Bank, preset: u64) -> Patch needs { Vorbis } fails { Error } {
+    let patch = Patch {}
+    let waves: Map<u64,u64> = Map.new()
+    for layer in bank.layers(preset)? {
+        let id = layer.sample_id()
+        let wave = if waves.lookup(id) is .Some(index) { index } else {
+            let index = patch.waves.len()
+            patch.waves.push(bank.pcm(id)?)
+            waves.insert(id, index)
+            index
+        }
+        patch.regions.push(bank.make_region(layer, wave, patch.waves[wave].len().to_i64())?)
+    }
+    patch
+}
+
+// FluidSynth updates the volume envelope in blocks of FLUID_BUFSIZE,
+// linearly interpolating amplitude between successive target values.
+const BLOCK: u64 = 64
+
+priv fn blocks(cents: i64, rate: u32, low: i64, high: i64) -> f64 {
+    rate.to_f64() * std.f64.exp2(std.num.clamp(cents, low, high).to_f64() / 1200.0) / BLOCK.to_f64()
+}
+
+priv struct Voice {
+    patch: u64
+    slot: u64
+    channel: u8
+    key: u8
+    phase: f64
+    step: f64
+    level: f32
+    delay: u64
+    attack: u64
+    hold: u64
+    decay: u64
+    release: u64
+    elapsed: u64 = 0
+    remaining: u64 = 0
+    envelope: f64 = 0.0
+    amp: f32 = 0.0
+    delta: f32 = 0.0
+    looping: bool = false
+    released: bool = false
+    done: bool = false
+}
+
+priv fn voice(r: Region, patch: u64, slot: u64, channel: u8, key: u8, velocity: u8, rate: u32) -> Voice {
+    let cents = (key.to_f64() - r.root) * r.scale + r.tune
+    let step = r.rate.to_f64() / rate.to_f64() * std.f64.exp2(std.num.clamp(cents, -18000.0, 18000.0) / 1200.0)
+    let diff = 60 - key.to_i64()
+    let v = velocity.to_f32() / 127.0
+    let hold = r.hold + diff * r.hold_key
+    Voice {
+        patch, slot, channel, key, phase: r.start.to_f64(), step, level: v * v
+        delay: blocks(r.delay, rate, -12000, 5000).to_u64()
+        attack: 1 + blocks(r.attack, rate, -12000, 8000).to_u64()
+        hold: if hold <= -32768 { 0 } else { blocks(hold, rate, -12000, 5000).round().to_u64() }
+        decay: blocks(r.decay + diff * r.decay_key, rate, -12000, 8000).round().to_u64()
+        release: 1 + blocks(r.release, rate, -7200, 8000).to_u64()
+    }
+}
+
+priv fn Voice.advance(mut v: Voice, r: Region) {
+    let target: f64 = 0.0
+    if v.released {
+        v.envelope -= 1.0 / v.release.to_f64()
+        if v.envelope <= 0.0 { v.done = true; return }
+    } else if v.elapsed < v.attack {
+        v.envelope = (v.elapsed + 1).to_f64() / v.attack.to_f64()
+        target = v.envelope
+    } else if v.elapsed >= v.attack + v.hold {
+        if v.decay == 0 { v.envelope = r.sustain }
+        else { v.envelope = std.num.max(r.sustain, v.envelope - 1.0 / v.decay.to_f64()) }
+    }
+    if target == 0.0 { target = std.f64.pow(10.0, -4.8 * (1.0 - v.envelope)) }
+    v.delta = (target.to_f32() * v.level - v.amp) / BLOCK.to_f32()
+    v.remaining = BLOCK
+    v.elapsed += 1
+}
+
+// gen_rvoice_dsp.c's four-point interpolation, quantized to 256 phases.
+priv fn cubic(wave: [i16], i: u64, x: f32, start: u64, lo: u64, hi: u64, wrap: bool, looped: bool) -> f32 {
+    let before = if looped && i == lo { hi - 1 } else if i > start { i - 1 } else { i }
+    let after = if i + 1 < hi { i + 1 } else if wrap { lo } else { i }
+    let last = if after + 1 < hi { after + 1 } else if wrap { lo } else { after }
+    let a = x * (-0.5 + x * (1.0 - 0.5 * x))
+    let b = 1.0 + x * x * (1.5 * x - 2.5)
+    let c = x * (0.5 + x * (2.0 - 1.5 * x))
+    let d = 0.5 * x * x * (x - 1.0)
+    a * wave[before].to_f32() + b * wave[i].to_f32() + c * wave[after].to_f32() + d * wave[last].to_f32()
+}
+
+priv fn Voice.mix(mut v: Voice, patch: Patch, mut stereo: [f32]) {
+    let r: view Region = patch.regions[v.slot]
+    let wrap = r.mode == 1 || (r.mode == 3 && !v.released)
+    let hi = if wrap { r.loop_end } else { r.end }
+    let lo = if wrap { r.loop_start } else { r.start }
+    for frame in 0..(stereo.len() / 2) {
+        if v.remaining == 0 {
+            if v.delay > 0 {
+                v.delay -= 1
+                v.remaining = BLOCK
+            } else {
+                v.advance(r)
+                if v.done { break }
+            }
+        }
+        v.remaining -= 1
+        if v.elapsed == 0 { continue }
+        if v.phase >= hi.to_f64() {
+            if !wrap { v.done = true; break }
+            let span = (hi - lo).to_f64()
+            v.phase -= ((v.phase - lo.to_f64()) / span).floor() * span
+            v.looping = true
+        }
+        let i = v.phase.to_u64()
+        let x = ((v.phase - i.to_f64()) * 256.0).trunc().to_f32() / 256.0
+        let sample = cubic(patch.waves[r.wave], i, x, r.start, lo, hi, wrap, v.looping && wrap) * v.amp
+        stereo[frame * 2] += r.left * sample
+        stereo[frame * 2 + 1] += r.right * sample
+        v.phase += v.step
+        v.amp += v.delta
+    }
+}
+
+pub struct Player {
+    priv rate: u32
+    priv limit: u64
+    priv voices: Vec<Voice>
+    priv patches: Vec<Patch> = []
+}
+
+pub fn Player.new(rate: u32, polyphony: u64) -> Player {
+    assert rate > 0 && polyphony > 0
+    Player { rate, limit: polyphony, voices: Vec.with_capacity(polyphony) }
+}
+
+pub fn Player.install(mut player: Player, move patch: Patch) -> u64 {
+    let index = player.patches.len()
+    player.patches.push(move patch)
+    index
+}
+
+pub fn Player.active(player: Player) -> u64 { player.voices.len() }
+
+pub fn Player.release(mut player: Player, channel: u8, key: u8) {
+    for v in mut player.voices {
+        if v.channel == channel && v.key == key { v.released = true }
+    }
+}
+
+pub fn Player.attack(mut player: Player, patch: u64, channel: u8, key: u8, velocity: u8) {
+    player.release(channel, key)
+    if velocity == 0 || patch >= player.patches.len() { return }
+    for i in 0..player.patches[patch].regions.len() {
+        let r: view Region = player.patches[patch].regions[i]
+        if !r.layer.matches(key, velocity) { continue }
+        if player.voices.len() == player.limit {
+            // Prefer a voice already in release; otherwise steal the oldest.
+            let victim = for j in 0..player.voices.len() {
+                if player.voices[j].released { break j }
+            } else { 0 }
+            let .Some(_) = player.voices.try_remove(victim) else { return }
+        }
+        player.voices.push(voice(r, patch, i, channel, key, velocity, player.rate))
+    }
+}
+
+/// Add interleaved stereo into the caller's buffer; split at event times.
+pub fn Player.mix(mut player: Player, mut stereo: [f32]) {
+    for v in mut player.voices { v.mix(player.patches[v.patch], mut stereo) }
+    player.voices.retain { v => !v.done }
+}
