@@ -62,6 +62,8 @@ pub struct Beam {
     /// Its own part of the magnification, without the staff's and that of grace notes.
     pub mag: f64 = 1.0
     pub no_slope: bool = false
+    /// Heights the user gave its ends, if they did.
+    pub by_hand: Option<ms_geom.Point> = .None
     pub grow_left: f64 = 1.0
     pub grow_right: f64 = 1.0
     pub width: f64 = 0.0
@@ -69,6 +71,9 @@ pub struct Beam {
     dist: f64 = 0.0
     from: ms_geom.Point = ms_geom.Point {}
     to: ms_geom.Point = ms_geom.Point {}
+    /// The chords above and below a beam between staves that leave it the least room, in `Bar.crs`.
+    tight_above: u32 = NONE
+    tight_below: u32 = NONE
 }
 
 /// Whether its chords are on different staves.
@@ -239,6 +244,7 @@ fn Engraver.aim_beam(en: Engraver, s: ms_score.Score, mut bar: Bar, i: u64) {
     if b.item.ok() && s.item(b.item).props != 0 {
         dir = ms_score.DirectionV.from_int(s.get_int(b.item, .StemDirection)) ?? .Auto
         cross_by = s.get_int(b.item, .BeamCrossStaffMove)
+        if s.get_bool(b.item, .UserModified) { b.by_hand = .Some(s.get_point(b.item, .BeamPos)) }
         b.grow_left = s.get_real(b.item, .GrowLeft)
         b.grow_right = s.get_real(b.item, .GrowRight)
     }
@@ -332,6 +338,8 @@ struct BeamWork {
     lines: Vec<(i32, i32)> = []
     side: BeamSide = .OneStaff
     spatium: f64
+    /// Of the score, whatever the size of the staff.
+    score_spatium: f64
     /// Quarter spaces between lines.
     spacing: i32
     /// Without the scaling of grace notes.
@@ -343,6 +351,8 @@ struct BeamWork {
     near: i32 = 0
     near_by: i32 = 0
     grace_mag: f64
+    /// How far the first line of a beam between staves is off the middle of all.
+    center_by: f64 = 0.0
 }
 
 @derive(Copy)
@@ -380,7 +390,7 @@ fn Engraver.beam_work(en: Engraver, s: ms_score.Score, bar: Bar, i: u32, tops: [
     let face = bar.faces[b.staff]
     let wide = s.style.bool(.UseWideBeams)
     let w = BeamWork {
-        b, els: Vec.with_capacity(b.count.to_u64()), spatium: face.spatium, spacing: if wide { 4 } else { 3 }
+        b, els: Vec.with_capacity(b.count.to_u64()), spatium: face.spatium, score_spatium: s.style.spatium(), spacing: if wide { 4 } else { 3 }
         , width: s.style.sp(.BeamWidth) * face.spatium * b.mag, staff_lines: face.lines
         , min_len: s.style.mm(.BeamMinLen), french: s.style.bool(.FrenchStyleBeams), grace_mag: s.style.real(.GraceNoteMag)
     }
@@ -430,7 +440,30 @@ pub fn Engraver.lay_beam(en: Engraver, s: ms_score.Score, mut bar: Bar, i: u32, 
     let w = en.beam_work(s, bar, i, tops)
     for e in w.els { bar.crs[e.link.cr].beamlet = false }
     let segs = Vec.with_capacity<BeamSeg>(4)
-    if !w.run() { return }
+    if w.b.tight_above != NONE && w.b.nsegs > 0 {
+        // Its lines may lie on both sides of the first: center them all.
+        let first = bar.beam_segs[w.b.segs]
+        let above = bar.top_line(w.b, w.b.tight_above)
+        let below = bar.top_line(w.b, w.b.tight_below)
+        let middle = 0.5 * (first.from.y + first.to.y)
+        w.center_by = 0.25 * (0.5 * (above.from.y + above.to.y) - middle + 0.5 * (below.from.y + below.to.y) - middle)
+    }
+    if !w.run(s.style.bool(.SnapCustomBeamsToGrid)) { return }
+    if w.b.by_hand is .Some(_) {
+        // Stems point to the beam wherever it is.
+        let turned = false
+        for e in w.els {
+            let up = w.below(e)
+            if e.rest || e.up == up { continue }
+            turned = true
+            en.turn_chord(s, mut bar, e.link.cr, up)
+            en.size_stem(s, mut bar, e.link.cr, StemStyle.new(s.style))
+        }
+        if turned {
+            w = en.beam_work(s, bar, i, tops)
+            let _ = w.run(s.style.bool(.SnapCustomBeamsToGrid))
+        }
+    }
     w.make_segs(mut bar, s, mut segs)
     let old = bar.beams[i]
     w.b.segs = old.segs
@@ -459,6 +492,60 @@ pub fn Engraver.lay_beams(en: Engraver, s: ms_score.Score, mut bar: Bar, tops: [
         if cross { continue }
         for k in b.first..b.first + b.count { en.lift_rest(s, mut bar, i.to_u32(), bar.links[k].cr, tops) }
     }
+}
+
+/// The line furthest from the first of those that reach over a chord (`topLevelSegmentForElement`).
+fn Bar.top_line(bar: Bar, b: Beam, cr: u32) -> BeamSeg {
+    let best = bar.beam_segs[b.segs]
+    let tick = bar.segs[bar.crs[cr].seg].rtick
+    for k in b.segs..b.segs + b.nsegs {
+        let q = bar.beam_segs[k]
+        if q.level > best.level && q.start <= tick && q.end >= tick { best = q }
+    }
+    best
+}
+
+/// Distance two staves need for the stems of the beams between them (`minVertSpaceForCrossStaffBeams`).
+pub fn Bar.cross_beam_room(mut bar: Bar, s: ms_score.Score, upper: u64, lower: u64) -> f64 {
+    let room = -std.f64.MAX
+    for i in 0..bar.beams.len() {
+        let b = bar.beams[i]
+        let own = b.track.to_u64() / ms_score.VOICES
+        if b.count == 0 || b.grace || b.by_hand is .Some(_) || !b.cross() || b.nsegs == 0 || own != upper && own != lower { continue }
+        if b.item.ok() && s.item(b.item).props != 0 && !s.get_bool(b.item, .Autoplace) { continue }
+        let from_above = -std.f64.MAX
+        let from_below = std.f64.MAX
+        for k in b.first..b.first + b.count {
+            let c = bar.crs[bar.links[k].cr].clone()
+            if c.rest { continue }
+            let f = bar.faces[c.staff]
+            let stem = least_stem(c.hooks()).to_f64() * bar.faces[own].spatium / 4.0
+            let below = c.staff_move >= b.cross_move
+            if below && c.staff.to_u64() == lower {
+                let y = (c.up_line + f.step_offset).to_f64() * f.step() - stem
+                if y < from_below {
+                    from_below = y
+                    b.tight_below = bar.links[k].cr
+                }
+            } else if !below && c.staff.to_u64() == upper {
+                let y = (c.down_line + f.step_offset).to_f64() * f.step() + stem
+                if y > from_above {
+                    from_above = y
+                    b.tight_above = bar.links[k].cr
+                }
+            }
+        }
+        if b.tight_above == NONE || b.tight_below == NONE { continue }
+        bar.beams[i] = b
+        let need = from_above - from_below
+        if bar.top_line(b, b.tight_above).above == bar.top_line(b, b.tight_below).above {
+            // Opposing stems overlap by the height of the beam.
+            let lines = std.num.min(bar.crs[b.tight_above].hooks(), bar.crs[b.tight_below].hooks())
+            need -= s.style.mm(.BeamWidth) + b.dist * (lines - 1).to_f64()
+        }
+        room = room.max(need)
+    }
+    room
 }
 
 /// Moves a rest under a beam out of its way (`verticalAdjustBeamedRests`).
@@ -707,9 +794,11 @@ fn BeamWork.add_beamlet(w: BeamWork, mut bar: Bar, mut segs: Vec<BeamSeg>, i: u6
         if e.up == q.above { beyond += 1 }
     }
     let by = w.b.dist * (level - beyond).to_f64() * if e.up { -1.0 } else { 1.0 }
+    // The original leaves the time of a beamlet at the start of the score, so it rarely counts as over a chord.
+    let start = ms_score.FRACTION_ZERO.sub(bar.tick)
     segs.push(BeamSeg {
         from: .{ x: from, y: w.b.at(from) - by * w.b.grow(from) }, to: .{ x: to, y: w.b.at(to) - by * w.b.grow(to) }, level
-        , above: !e.up, start: e.tick, end: e.tick
+        , above: !e.up, start, end: start
     })
     bar.crs[e.link.cr].beamlet = true
 }
