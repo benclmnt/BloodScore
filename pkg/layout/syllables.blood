@@ -23,9 +23,18 @@ pub struct Syllable {
 /// A row of dashes or a melisma line from one syllable on, over as many systems as it takes.
 @derive(Copy)
 pub struct LyricsSpan {
-    /// The syllable, as an index in the `syllables` of its bar in `Layout.bars`.
+    /// The syllable, as an index in the `syllables` of its bar in `Layout.bars`. `NONE` for a partial line, which goes on
+    /// from before a repeat.
     pub bar: u32
     pub at: u32
+    /// What it looks like: the syllable's item, or that of a partial line.
+    pub item: ms_score.ItemId
+    pub track: u16
+    pub above: bool
+    pub verse: u32
+    /// As those of its syllable.
+    pub spacing: f64
+    pub dash_y: f64
     pub melisma: bool
     pub from: ms_score.Fraction
     pub to: ms_score.Fraction
@@ -33,6 +42,8 @@ pub struct LyricsSpan {
     pub end: ms_score.ItemId = ms_score.NO_ITEM
     /// The syllable it leads to. Without one, dashes lead to a jump.
     pub next: ms_score.ItemId = ms_score.NO_ITEM
+    /// It fills the measure it ends in, up to a jump.
+    pub to_jump: bool = false
 }
 
 // In a bar
@@ -177,6 +188,24 @@ fn PlayOrder.jumps(p: PlayOrder, end: i32) -> bool {
     false
 }
 
+/// Whether a partial line goes on with the lyrics where a jump from `end` leads (`repeatHasPartialLyricLine`).
+fn PlayOrder.goes_on(p: PlayOrder, s: ms_score.Score, end: i32) -> bool {
+    for i in 1..p.segments.len() {
+        if p.segments[i - 1].end_tick != end { continue }
+        for id in s.spanners { if s.kind(id) is .PartialLyricsline && s.spanner(id).tick.ticks() == p.segments[i].tick { return true } }
+    }
+    false
+}
+
+/// Whether a line that ends with chord or rest `end` fills its measure up to a jump (`lyricsLineEndX`). `own` says that
+/// it starts there, too.
+fn PlayOrder.fills(p: PlayOrder, s: ms_score.Score, end: ms_score.ItemId, own: bool) -> bool {
+    if !end.ok() { return true }
+    let m = s.measure(s.measure_of(end))
+    let to = m.tick.add(m.ticks)
+    s.tick(end).add(s.actual_ticks(end)) == to && p.jumps(to.ticks()) && (own || p.goes_on(s, to.ticks()))
+}
+
 /// Finds where every dash and melisma line leads, once all bars are composed.
 fn lyrics_spans(s: ms_score.Score, mut bars: Vec<Bar>) -> Vec<LyricsSpan> {
     let out: Vec<LyricsSpan> = []
@@ -187,22 +216,108 @@ fn lyrics_spans(s: ms_score.Score, mut bars: Vec<Bar>) -> Vec<LyricsSpan> {
             let e = bars[n].els[y.el]
             let seg = bars[n].segs[e.seg]
             let from = bars[n].tick.add(seg.rtick)
-            let span = LyricsSpan { bar: n.to_u32(), at: at.to_u32(), melisma: y.melisma.ok(), from, to: from, end: y.melisma }
+            if !y.melisma.ok() && !e.is(EL_DASH) { continue }
+            let span = LyricsSpan {
+                bar: n.to_u32(), at: at.to_u32(), item: e.item, track: e.track, above: e.is(EL_ABOVE), verse: y.verse, spacing: y.spacing, dash_y: y.dash_y
+                , melisma: y.melisma.ok(), from, to: from, end: y.melisma
+            }
+            if order is .None { order = .Some(PlayOrder { segments: s.repeat_list(true).segments }) }
+            let .Some(p) = order else { continue }
             if y.melisma.ok() {
                 let tick = s.tick(y.melisma)
                 span.to = y.until
                 let k = n
                 while k < bars.len() && bars[k].tick.add(bars[k].ticks) <= tick { k += 1 }
                 if k < bars.len() { for c in mut bars[k].crs { if c.item == y.melisma { c.melisma_end = true } } }
-                out.push(span)
-                continue
-            }
-            if !e.is(EL_DASH) { continue }
-            if order is .None { order = .Some(PlayOrder { segments: s.repeat_list(true).segments }) }
-            if order is .Some(p) && span.lead(s, p, bars[n], e, seg.item) { out.push(span) }
+            } else if !span.lead(s, p, bars[n], e, seg.item) { continue }
+            span.to_jump = !span.next.ok() && p.fills(s, span.end, span.end == bars[n].crs[e.cr].item)
+            out.push(span)
         }
     }
+    for id in s.spanners {
+        if !(s.kind(id) is .PartialLyricsline) { continue }
+        if order is .None { order = .Some(PlayOrder { segments: s.repeat_list(true).segments }) }
+        if order is .Some(p) && partial_span(s, p, bars, id) is .Some(span) { out.push(span) }
+    }
     out
+}
+
+/// A line that goes on from the lyrics before a repeat (`PartialLyricsLine`).
+fn partial_span(s: ms_score.Score, order: PlayOrder, bars: [Bar], id: ms_score.ItemId) -> Option<LyricsSpan> {
+    let line = s.spanner(id)
+    let from = line.tick
+    let to = line.tick2()
+    let n: u64 = 0
+    while n < bars.len() && (bars[n].frame || bars[n].tick.add(bars[n].ticks) <= from) { n += 1 }
+    if n == bars.len() || bars[n].segs.is_empty() || to < from { return .None }
+    let track = s.track(id)
+    let row = track - track % ms_score.VOICES
+    let verse = verse_of(s, id)
+    let above = s.is_above(id)
+    let melisma = s.is_melisma_line(id)
+    if melisma && from == to { return .None }
+
+    let start = ms_score.NO_ITEM
+    let end = ms_score.NO_ITEM
+    let seg = s.first_segment(bars[n].item, ms_score.SEG_CHORD_REST)
+    while seg.ok() && s.tick(seg) <= to {
+        for v in 0..ms_score.VOICES {
+            // Its own voice counts, or else the first that has something.
+            let c = s.el(seg, if v == 0 { track } else { row + v - 1 })
+            if !c.ok() { continue }
+            if s.tick(c) == from && !start.ok() { start = c }
+            if if melisma { s.tick(c).add(s.actual_ticks(c)) <= to } else { s.tick(c) == to } { end = c }
+            break
+        }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    if melisma && !end.ok() { end = start }
+    let next = if end.ok() && !melisma { syllable_at(s, end, verse, .None) } else { ms_score.NO_ITEM }
+
+    let like = order.before(s, bars[n].tick.ticks(), row, verse, above)
+    if !like.ok() { like = next }
+    let style = if like.ok() { TextStyle.from_item(s, like) } else { TextStyle.from_type(s.style, .LyricsOdd, s.spatium(id)) }
+    let metrics = style.font().metrics()
+    .Some(LyricsSpan {
+        bar: n.to_u32(), at: NONE, item: id, track: track.to_u16(), above, verse: std.num.max(verse, 0).to_u32()
+        , spacing: metrics.line_spacing * s.style.real(.LyricsLineHeight), dash_y: -s.style.real(.LyricsDashYposRatio) * metrics.x_height
+        , melisma, from, to, end, next, to_jump: !next.ok() && order.fills(s, end, end == start)
+    })
+}
+
+/// The last syllable of a verse in the measures that a jump to `to` comes from (`findLyricsInPreviousRepeatSeg`).
+fn PlayOrder.before(p: PlayOrder, s: ms_score.Score, to: i32, row: u64, verse: i32, above: bool) -> ms_score.ItemId {
+    for i in 1..p.segments.len() {
+        if p.segments[i].tick != to { continue }
+        let m = s.measure_at(ms_score.Fraction.from_ticks(p.segments[i - 1].end_tick - 1))
+        let last = ms_score.NO_ITEM
+        let seg = if m.ok() { s.first_segment(m, ms_score.SEG_CHORD_REST) } else { ms_score.NO_ITEM }
+        while seg.ok() {
+            for v in 0..ms_score.VOICES {
+                let c = s.el(seg, row + v)
+                let found = if c.ok() { syllable_at(s, c, verse, .Some(above)) } else { ms_score.NO_ITEM }
+                if found.ok() { last = found }
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        if last.ok() { return last }
+    }
+    ms_score.NO_ITEM
+}
+
+/// How far the user moved the verse of a partial line, by the next syllable on it.
+fn LyricsSpan.partial_y(span: LyricsSpan, s: ms_score.Score) -> f64 {
+    if span.end.ok() {
+        let track = s.track(span.end)
+        let seg = s.next_segment_across(s.segment_of(span.end), ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let c = s.el(seg, track)
+            let next = if c.ok() { syllable_at(s, c, span.verse.to_i32(), .None) } else { ms_score.NO_ITEM }
+            if next.ok() { return s.offset(next).y }
+            seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    s.style.point(if span.above { .LyricsPosAbove } else { .LyricsPosBelow }).y * s.spatium(span.item)
 }
 
 /// Finds the end of a row of dashes; false if there is none.
@@ -280,8 +395,9 @@ fn open_end_x(s: ms_score.Score, sys: System, bar: Bar) -> f64 {
     sys.width - margin
 }
 
-/// Lays out the part of a line that is in this system, at its verse's baseline. None if it has no part in it.
-fn LyricsSpan.line_in(span: LyricsSpan, s: ms_score.Score, l: Layout, sys: System) -> Option<LyricsLine> {
+/// Lays out the part of a line that is in this system, at its verse's baseline. None if it has no part in it. The user
+/// moved it by `off` and its end by `more`.
+fn LyricsSpan.line_in(span: LyricsSpan, s: ms_score.Score, l: Layout, sys: System, off: f64, more: f64) -> Option<LyricsLine> {
     let style = s.style
     let first = sys.first
     while l.bars[first].frame { first += 1 }
@@ -296,27 +412,30 @@ fn LyricsSpan.line_in(span: LyricsSpan, s: ms_score.Score, l: Layout, sys: Syste
     let open = open_end_x(s, sys, l.bars[last])
     let start_at = ms_score.LyricsDashSystemStart.from_int(style.int(.LyricsDashPosAtStartOfSystem)) ?? .Standard
     let bar = l.bars[span.bar]
-    let y = bar.syllables[span.at]
-    let e = bar.els[y.el]
-    let from = if begins {
+    let from = if begins && span.at != NONE {
+        let e = bar.els[bar.syllables[span.at].el]
         bar.x + bar.segs[e.seg].x + e.pos.x + e.bbox.right() + style.mm(if span.melisma { .LyricsMelismaPad } else { .LyricsDashPad })
     } else {
-        let n = first
+        let n = if begins { span.bar.to_u64() } else { first }
         if span.melisma || !(start_at is .UnderFirstNote) { first_note_x(s, l, sys, n) } else { l.bars[n].first_music_x() }
     }
     let to = open
     if span.to <= right && !(span.to == right && !span.melisma) {
-        if span.melisma {
-            to = right_of(l, sys, span.end) ?? open
-        } else if span.next.ok() {
+        if span.next.ok() {
             to = (left_of(l, sys, span.next) ?? open) - style.mm(.LyricsDashPad)
+        } else if span.to_jump {
+            to = open_end_x(s, sys, if span.end.ok() { l.bars[l.bar_of(s.tick(span.end))] } else { bar })
         } else {
-            to = if span.end == s.parent(e.item) { open_end_x(s, sys, bar) } else { right_of(l, sys, span.end) ?? open }
+            to = right_of(l, sys, span.end) ?? open
         }
     }
     if span.melisma {
-        let force = style.bool(.LyricsMelismaForce) || span.end == s.parent(e.item)
-        return .Some(LyricsLine.melisma(from, to, style.mm(.LyricsMelismaMinLength), s.spatium(e.item), force))
+        let force = style.bool(.LyricsMelismaForce) || span.at != NONE && span.end == s.parent(span.item)
+        let line = LyricsLine.melisma(from, to, style.mm(.LyricsMelismaMinLength), s.spatium(span.item), force)
+        line.x += off
+        line.length += more
+        line.strokes = [(0.0, line.length)]
+        return .Some(line)
     }
     let on_first = span.to == left
     let dashes = DashStyle {
@@ -325,7 +444,9 @@ fn LyricsSpan.line_in(span: LyricsSpan, s: ms_score.Score, l: Layout, sys: Syste
         , limit: if style.bool(.LyricsLimitDashCount) { .Some(style.int(.LyricsMaxDashCount).to_u32()) } else { .None }
         , from_start: !(start_at is .Standard) && !begins
     }
-    .Some(LyricsLine.dashes(dashes, DashSpan { from, to, at_system_start: on_first }))
+    let line = LyricsLine.dashes(dashes, DashSpan { from, to, nudge_from: off, nudge_to: more, at_system_start: on_first })
+    line.x += off
+    .Some(line)
 }
 
 /// Where the first note or rest is, from the left of the system.
@@ -353,20 +474,31 @@ fn place_lyrics(s: ms_score.Score, mut l: Layout, mut sys: System) {
     }
     let lines: Vec<VerseLine> = []
     for span in l.lyrics {
-        let e = l.bars[span.bar].els[l.bars[span.bar].syllables[span.at].el]
-        if !sys.staves[e.staff].show { continue }
-        let line = span.line_in(s, l, sys) ?? continue
+        let staff = span.track.to_u64() / ms_score.VOICES
+        if !sys.staves[staff].show { continue }
+        let partial = span.at == NONE
+        let kind: ms_score.ElementType = if partial { .PartialLyricslineSegment } else { .LyricslineSegment }
+        // The line's own settings, if it has any.
+        let own = if partial { span.item } else { s.child(span.item, .Lyricsline) }
+        let part = if own.ok() { part_from(s, l, own, kind, span.from, sys) } else { ms_score.NO_ITEM }
+        let off = if part.ok() { s.get_point(part, .Offset).mul(s.offset_unit(own)) } else { ms_geom.Point {} }
+        let more = if part.ok() { s.get_point(part, .Offset2).x * s.style.spatium() } else { 0.0 }
+        let line = span.line_in(s, l, sys, off.x, more) ?? continue
         if line.length == 0.0 { continue }
-        let y = l.bars[span.bar].syllables[span.at]
         // Later parts of a line take after the next syllable.
-        let like = e.item
+        let like = span.item
         if span.from < l.bars[sys.first].tick && span.next.ok() { like = span.next }
-        let width = s.style.sp(if span.melisma { .LyricsLineThickness } else { .LyricsDashLineThickness }) * s.spatium(e.item)
+        let width = s.style.sp(if span.melisma { .LyricsLineThickness } else { .LyricsDashLineThickness })
+        if own.ok() && s.is_set(own, .LineWidth) { width = s.get_real(own, .LineWidth) }
+        width *= s.spatium(span.item)
+        let y = off.y + if partial { span.partial_y(s) } else { s.offset(like).y }
+        let look = if own.ok() { own } else { span.item }
         sys.marks.list.push(Mark {
-            item: e.item, kind: .LyricslineSegment, track: e.track.to_u32(), staff: e.staff.to_u32(), bar: NONE, flags: e.flags
-            , origin: ms_geom.Point {}, pos: .{ x: line.x, y: s.offset(like).y + if span.melisma { -0.5 * width } else { y.dash_y } }, ink: .Line(sys.marks.lines.len().to_u32())
+            item: look, kind, track: span.track.to_u32(), staff: staff.to_u32(), bar: NONE
+            , flags: item_flags(s, look) | if span.above { EL_ABOVE } else { 0 }
+            , origin: ms_geom.Point {}, pos: .{ x: line.x, y: y + if span.melisma { -0.5 * width } else { span.dash_y } }, ink: .Line(sys.marks.lines.len().to_u32())
         })
-        lines.push(VerseLine { mark: sys.marks.list.len() - 1, verse: y.verse, spacing: y.spacing })
+        lines.push(VerseLine { mark: sys.marks.list.len() - 1, verse: span.verse, spacing: span.spacing })
         sys.marks.lines.push(line)
         sys.marks.widths.push(width)
     }
