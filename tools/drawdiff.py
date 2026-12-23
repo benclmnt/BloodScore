@@ -37,14 +37,12 @@ def walk(item, page=""):
         yield from walk(child, page)
 
 
-def rounded(value, digits=3):
-    if isinstance(value, float):
-        return round(value, digits)
-    if isinstance(value, list):
-        return [rounded(v, digits) for v in value]
-    if isinstance(value, dict):
-        return {k: rounded(v, digits) for k, v in value.items()}
-    return value
+def paint(source):
+    # Width is compared with the coordinates; cap, join and dash pattern
+    # distinguish strokes even if their centerlines coincide.
+    pen, brush = source["pen"], source["brush"]
+    return (pen["style"], pen["color"], pen["capStyle"], pen["joinStyle"], tuple(pen["dashPattern"]),
+            brush["style"], brush["color"])
 
 
 def primitives(doc):
@@ -70,13 +68,12 @@ def primitives(doc):
                         ("t", name, json.dumps(t, sort_keys=True))))
         for p in data.get("polygons", []):
             pts = p["polygon"]
-            pen = st["pen"]
-            key = (page, "poly", p["mode"], len(pts), pen["style"], pen["color"], st["brush"]["color"], st["brush"]["style"])
+            key = (page, "poly", p["mode"], len(pts), paint(st))
             xy = [v for pt in pts for v in place(*pt)]
-            out.append((key, xy + [pen["width"]], data["state"], ("g", name, json.dumps(p, sort_keys=True))))
+            out.append((key, xy + [st["pen"]["width"]], data["state"], ("g", name, json.dumps(p, sort_keys=True))))
         for p in data.get("paths", []):
             els = p["path"]["elements"]
-            key = (page, "path", p["mode"], tuple(e[0] for e in els), p["pen"]["style"], p["pen"]["color"], p["brush"]["color"], p["brush"]["style"])
+            key = (page, "path", p["mode"], tuple(e[0] for e in els), paint(p), p["path"]["fillRule"])
             xy = [v for e in els for v in place(e[1], e[2])]
             out.append((key, xy + [p["pen"]["width"]], data["state"], ("p", name, json.dumps(p, sort_keys=True))))
         for p in data.get("pixmaps", []):
@@ -116,6 +113,11 @@ def show(p, q):
         head += " " + p[0][3]
     elif kind == "path":
         head += " %d els" % len(p[0][3])
+    if kind in ("path", "poly"):
+        style, color, cap, join, dash, fill, brush = p[0][4]
+        head += f" pen={color}/{style} cap={cap} join={join} dash={dash} brush={brush}/{fill}"
+        if kind == "path":
+            head += f" rule={p[0][5]}"
     return "%s %s%s" % (head, fmt(p[1]), "" if q is None else "  nearest " + fmt(q[1]))
 
 
