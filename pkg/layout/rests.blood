@@ -1,0 +1,299 @@
+namespace ms_layout
+
+// Rests: the line they hang on, their symbols, and making room for other voices (`restlayout.cpp`).
+
+/// Whether the rest lasts a whole note, as written or by filling its measure.
+fn whole_rest(ty: ms_score.DurationType, measure: ms_score.Fraction) -> bool {
+    ty == .VWhole || ty == .VMeasure && measure < ms_score.Fraction { num: 2, den: 1 }
+}
+
+/// The symbol on a line of the staff, counted in whole lines; outside it whole and half rests bring their own.
+pub fn rest_sym(ty: ms_score.DurationType, ticks: ms_score.Fraction, line: i32, lines: i32) -> ms_score.SymId {
+    let out = line < 0 || line >= lines
+    let long = ty == .VBreve || ty == .VMeasure && ticks >= ms_score.Fraction { num: 2, den: 1 }
+    if long { return if out { .RestDoubleWholeLegerLine } else { .RestDoubleWhole } }
+    match ty {
+        .VLong => .RestLonga
+        .VWhole | .VMeasure => if out { .RestWholeLegerLine } else { .RestWhole }
+        .VHalf => if out { .RestHalfLegerLine } else { .RestHalf }
+        .VEighth => .Rest8th
+        .V16th => .Rest16th
+        .V32nd => .Rest32nd
+        .V64th => .Rest64th
+        .V128th => .Rest128th
+        .V256th => .Rest256th
+        .V512th => .Rest512th
+        .V1024th => .Rest1024th
+        _ => .RestQuarter
+    }
+}
+
+/// Line of the dots, in half spaces from the rest's own.
+fn rest_dot_line(ty: ms_score.DurationType) -> i32 {
+    match ty {
+        .V64th | .V32nd => -3
+        .V1024th | .V512th | .V256th | .V128th => -5
+        .VMeasure | .VWhole => 1
+        _ => -1
+    }
+}
+
+fn gather_rest(s: ms_score.Score, mut bar: Bar, seg: u32, id: ms_score.ItemId) {
+    let c = s.chord_rest(id).clone()
+    let props = s.item(id).props != 0
+    let track = s.track(id)
+    let staff = track / ms_score.VOICES
+    let part = s.part_of(staff)
+    let moved = c.staff_move
+    let at = staff.to_i32() + moved
+    if at < part.staff.to_i32() || at >= (part.staff + part.staves).to_i32() { moved = 0 }
+    let on = (staff.to_i32() + moved).to_u64()
+    let small = props && s.get_bool(id, .Small)
+    let own_mag = if small { s.style.real(.SmallNoteMag) } else { 1.0 }
+    let gap = props && s.get_bool(id, .Gap)
+    let cr = bar.crs.len().to_u32()
+    let mag = bar.faces[staff].mag * own_mag
+    bar.crs.push(Cr {
+        item: id, seg, track: track.to_u16(), staff: on.to_u16(), staff_move: moved, rest: true, small, gap
+        , visible: !gap && shown(s, id), full_measure: c.ty == .VMeasure, ticks: s.actual_ticks(id), dots: c.dots.to_u32()
+        , ty: c.ty, mag, own_mag, notes: bar.els.len().to_u32(), count: if gap { 0 } else { 1 }
+    })
+    if gap { return }
+    let small_flag = if small { EL_SMALL } else { 0 }
+    let _ = bar.add_el(El {
+        kind: s.kind(id), item: id, track: track.to_u16(), staff: on.to_u16(), seg, cr, mag
+        , flags: item_flags(s, id) | small_flag | if c.ty == .VMeasure { EL_FULL_REST } else { 0 }
+    })
+}
+
+/// How far other voices push the rest off its natural line, in spaces, and whether it is drawn over
+/// an equal rest of another voice.
+fn rest_offset(s: ms_score.Score, bar: Bar, cr: u32) -> (i32, bool) {
+    let c = bar.crs[cr].clone()
+    let seg = bar.segs[c.seg].item
+    let voice = c.track.to_u64() % ms_score.VOICES
+    let base = c.track.to_u64() - voice
+    let staff = base / ms_score.VOICES
+    let tick = bar.tick.add(bar.segs[c.seg].rtick)
+    if voice == 0 && !s.has_voices(bar.item, staff, tick, c.ticks) { return (0, false) }
+    let merged = false
+    if voice == 0 {
+        // Beside a hidden rest of the same length the first voice stays put.
+        let e = s.el(seg, base + 1)
+        if e.ok() && s.kind(e) is .Rest && !shown(s, e) && !s.get_bool(e, .Gap) && s.actual_ticks(e) == c.ticks { return (0, false) }
+    }
+    if voice < 2 {
+        for v in 0..ms_score.VOICES {
+            let e = s.el(seg, base + v)
+            if e.ok() && s.kind(e) is .Chord && slash_chord(s, e) { return (0, false) }
+        }
+    }
+    let merge = s.staves[staff].merge_rests
+    if merge == .On || merge == .Auto && s.style.bool(.MergeMatchingRests) {
+        for v in 0..ms_score.VOICES {
+            let e = s.el(seg, base + v)
+            if v == voice || !e.ok() { continue }
+            merged = s.kind(e) is .Rest && s.actual_ticks(e) == c.ticks && s.chord_rest(e).ty == c.ty
+                && s.chord_rest(e).dots.to_u32() == c.dots
+            if !merged { break }
+        }
+        if merged { return (0, true) }
+    }
+    let by: i32 = if s.style.bool(.MultiVoiceRestTwoSpaceOffset) { 2 } else { 1 }
+    let shift: i32 = if voice % 2 == 0 { -by } else { by }
+    (shift, false)
+}
+
+/// A chord in slash notation: its notes are fixed to a line.
+fn slash_chord(s: ms_score.Score, chord: ms_score.ItemId) -> bool {
+    let n = s.top_note(chord)
+    s.item(n).props != 0 && s.get_bool(n, .Fixed)
+}
+
+/// Puts a rest on its line, with its dots.
+pub fn Engraver.place_rest(en: Engraver, s: ms_score.Score, mut bar: Bar, cr: u32) {
+    let c = bar.crs[cr].clone()
+    if c.count == 0 || !(bar.els[c.notes].kind is .Rest) { return }
+    let staff = c.track.to_u64() / ms_score.VOICES
+    let st = s.staff_type(staff, bar.tick)
+    let row = s.measure(bar.item).row.to_u64() + staff
+    let hidden = st.is_tab() && (!st.rests || st.gen_durations)
+        || row < s.measure_staves.len() && s.measure_staves[row].repeat_count > 0
+    if hidden {
+        bar.els[c.notes].flags = 0
+        return
+    }
+    let face = bar.faces[staff]
+    let lines = face.lines
+    let (voice_by, _) = rest_offset(s, bar, cr)
+    let line = (if lines % 2 == 1 { lines / 2 } else { (lines + 1) / 2 }) + voice_by
+    if whole_rest(c.ty, bar.ticks) {
+        let above = lines > 5 || (lines > 1 || voice_by == -1 || voice_by == 2) && !(voice_by == -2 || voice_by == 1)
+        if above { line -= 1 }
+    } else if (c.ty == .VBreve || c.ty == .VMeasure) && lines == 1 {
+        line += 1
+    }
+    let user = user_offset(s, c.item).y / (face.line_distance * face.spatium)
+    let sym = rest_sym(c.ty, s.chord_rest(c.item).ticks, line + round_even(user), lines)
+    bar.crs[cr].pos.y = line.to_f64() * face.line_distance * face.spatium
+    bar.els[c.notes].pos = bar.crs[cr].pos
+    en.set_rest_sym(mut bar, cr, sym)
+
+    let w = en.glyphs.width(match sym {
+        .RestHalfLegerLine => .RestHalf
+        .RestWholeLegerLine => .RestWhole
+        .RestDoubleWholeLegerLine => .RestDoubleWhole
+        _ => sym
+    }, c.mag * en.scale)
+    let x = w + s.style.mm(.DotNoteDistance) * c.mag
+    for i in 0..c.dots {
+        bar.add_el(El {
+            kind: .Notedot, track: c.track, staff: c.staff, seg: c.seg, cr, of: c.notes, mag: c.mag
+            , flags: bar.els[c.notes].flags & (EL_VISIBLE | EL_SKYLINE)
+            , pos: .{ x: x + i.to_f64() * s.style.mm(.DotDotDistance) * c.mag, y: bar.crs[cr].pos.y + rest_dot_line(c.ty).to_f64() * face.spatium * 0.5 }
+            , bbox: en.glyphs.bbox(.AugmentationDot, c.mag * en.scale), ink: .Sym(.AugmentationDot)
+        })
+    }
+}
+
+fn Engraver.set_rest_sym(en: Engraver, mut bar: Bar, cr: u32, sym: ms_score.SymId) {
+    let i = bar.crs[cr].notes
+    bar.els[i].ink = .Sym(sym)
+    bar.els[i].bbox = en.glyphs.bbox(sym, bar.els[i].mag * en.scale)
+}
+
+/// To the nearest whole number, halves to even, as `lrint`.
+fn round_even(x: f64) -> i32 {
+    let down = x.floor()
+    let part = x - down
+    let n = down.to_i32()
+    if part > 0.5 || part == 0.5 && n % 2 != 0 { n + 1 } else { n }
+}
+
+/// Takes the ledger line version of the symbol when the rest has left the staff.
+pub fn Engraver.update_rest_sym(en: Engraver, s: ms_score.Score, mut bar: Bar, cr: u32) {
+    let c = bar.crs[cr].clone()
+    let half = c.ty == .VHalf
+    if c.count == 0 || !half && !whole_rest(c.ty, bar.ticks) { return }
+    let face = bar.faces[c.track.to_u64() / ms_score.VOICES]
+    let line = (bar.els[c.notes].pos.y / (face.line_distance * face.spatium)).floor().to_i32()
+    en.set_rest_sym(mut bar, cr, rest_sym(c.ty, s.chord_rest(c.item).ticks, line, face.lines))
+}
+
+/// Shape of a chord or rest where it stands, without what is hidden.
+fn Bar.cr_shape(b: Bar, cr: u32) -> ms_geom.Shape {
+    let shape = ms_geom.Shape { elements: [] }
+    for i in 0..b.els.len() {
+        let e = b.els[i]
+        if e.cr != cr || !e.is(EL_SKYLINE) || !e.is(EL_VISIBLE) || e.kind is .Arpeggio | .ChordBracket { continue }
+        for k in 0..std.num.max(e.nrects, 1) {
+            let r = if e.nrects == 0 { e.bbox } else { b.rects[e.rects + k] }
+            shape.elements.push(ms_geom.ShapeElement { rect: r.translated(e.pos), item: i.to_u32(), kind: e.kind.to_int().to_u16() })
+        }
+    }
+    shape
+}
+
+/// Notes that the rest has at most `steps` lines of room below it, or above.
+fn Cr.limit(mut c: Cr, below: bool, steps: f64) {
+    let n = steps.floor().max(0.0).min(1000.0).to_i32()
+    if below { c.free_below = std.num.min(c.free_below, n) } else { c.free_above = std.num.min(c.free_above, n) }
+}
+
+/// Moves the rests of one segment and staff out of the way of the chords, and of each other.
+pub fn Engraver.separate_rests(en: Engraver, s: ms_score.Score, mut bar: Bar, seg: u32, staff: u64) {
+    let rests: Vec<u32> = []
+    let chords: Vec<u32> = []
+    for i in 0..bar.crs.len() {
+        let c = bar.crs[i].clone()
+        if c.staff.to_u64() != staff || c.grace { continue }
+        if c.seg == seg {
+            if !c.rest { chords.push(i.to_u32()) } else if c.count > 0 && bar.els[c.notes].kind is .Rest { rests.push(i.to_u32()) }
+        } else if !c.rest && bar.segs[c.seg].rtick < bar.segs[seg].rtick
+            && bar.segs[c.seg].rtick.add(c.ticks) > bar.segs[seg].rtick {
+            // Chords still sounding.
+            chords.push(i.to_u32())
+        }
+    }
+    if rests.len() == 0 || chords.len() == 0 && rests.len() < 2 { return }
+    let face = bar.faces[staff]
+    let sp = face.spatium
+    let step = face.line_distance * sp
+    for r in rests {
+        bar.crs[r].free_above = 1000
+        bar.crs[r].free_below = 1000
+    }
+
+    for k in 0..rests.len() {
+        let r = rests[k]
+        if bar.els[bar.crs[r].notes].flags & 3 != 3 { continue }
+        let c = bar.crs[r].clone()
+        let big = whole_rest(c.ty, bar.ticks) || c.ty == .VHalf
+        let least = (if big { 0.55 } else { 0.35 }) * sp
+        let voice = c.track % 4
+        for o in chords {
+            let d = bar.crs[o].clone()
+            if !d.visible { continue }
+            let over = voice < d.track % 4 || slash_chord(s, d.item) && voice % 2 == 0
+            let shape = bar.cr_shape(o)
+            if shape.is_empty() { continue }
+            let own = bar.cr_shape(r)
+            let user = user_offset(s, c.item).y
+            if over && user > 0.0 || !over && user < 0.0 { own.translate(.{ x: 0.0, y: -user }) }
+            let clearance: f64 = 0.0
+            if d.seg == seg {
+                clearance = if over { own.vertical_clearance(shape, 0.0) } else { shape.vertical_clearance(own, 0.0) }
+            } else {
+                let e = bar.els[if over { d.notes + d.count - 1 } else { d.notes }]
+                let box = e.bbox.translated(e.pos)
+                clearance = if over { box.top() - own.bottom() } else { own.top() - box.bottom() }
+                least = 0.0
+            }
+            let margin = clearance - least
+            bar.crs[r].limit(over, margin / step)
+            if margin > 0.0 { continue }
+            bar.crs[r].locked = true
+            let sign = if over { -1.0 } else { 1.0 }
+            let out = if over { own.bottom() + margin < least } else { own.top() - margin > face.height() - least }
+            let unit = if out && !big { step / 2.0 } else { step }
+            bar.move_cr(r, .{ x: 0.0, y: (margin.abs() / unit).ceil() * unit * sign })
+            if big { en.update_rest_sym(s, mut bar, r) }
+        }
+    }
+
+    for k in 1..rests.len() {
+        let a = rests[k - 1]
+        let b = rests[k]
+        if bar.els[bar.crs[a].notes].flags & 3 != 3 || bar.els[bar.crs[b].notes].flags & 3 != 3 { continue }
+        if rest_offset(s, bar, a).1 || rest_offset(s, bar, b).1 { continue }
+        let one = bar.cr_shape(a)
+        let two = bar.cr_shape(b)
+        let first_over = bar.crs[a].track % 4 < bar.crs[b].track % 4
+        let clearance = if first_over { one.vertical_clearance(two, 0.0) } else { two.vertical_clearance(one, 0.0) }
+        let margin = clearance - 0.55 * sp
+        bar.crs[a].limit(first_over, margin / step)
+        bar.crs[b].limit(!first_over, margin / step)
+        if margin > 0.0 { continue }
+        let steps = (margin.abs() / step).ceil().to_i32()
+        let s1 = steps / 2
+        let s2 = steps - s1
+        let max1 = std.num.max(if first_over { bar.crs[a].free_above } else { bar.crs[a].free_below }, 0)
+        let max2 = std.num.max(if first_over { bar.crs[b].free_below } else { bar.crs[b].free_above }, 0)
+        if s1 > max1 { s2 += s1 - max1 }
+        if s2 > max2 { s1 += s2 - max2 }
+        let sign = if first_over { 1.0 } else { -1.0 }
+        bar.move_cr(a, .{ x: 0.0, y: -std.num.min(s1, max1).to_f64() * step * sign })
+        bar.move_cr(b, .{ x: 0.0, y: std.num.min(s2, max2).to_f64() * step * sign })
+        en.update_rest_sym(s, mut bar, a)
+        en.update_rest_sym(s, mut bar, b)
+    }
+}
+
+test "rests outside the staff bring a ledger line" {
+    let q = ms_score.Fraction { num: 1, den: 1 }
+    assert rest_sym(.VMeasure, q, 1, 5) == ms_score.SymId.RestWhole
+    assert rest_sym(.VMeasure, q, -1, 5) == ms_score.SymId.RestWholeLegerLine
+    assert rest_sym(.VMeasure, q.mul_int(2), 2, 5) == ms_score.SymId.RestDoubleWhole
+    assert rest_sym(.VEighth, q, 9, 5) == ms_score.SymId.Rest8th
+    assert round_even(1.5) == 2 && round_even(-0.5) == 0 && round_even(2.5) == 2
+}
