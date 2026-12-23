@@ -7,7 +7,7 @@ Naming: C++ SCREAMING_SNAKE and lowerCamel enumerators become UpperCamel (HEAD_A
 noteheadBlack -> NoteheadBlack). `@std.Name(text:)` holds the XML tag from types/typesconv.cpp, so
 `.name()` writes a value and `T.from_name(tag)` reads it.
 """
-import copy, json, os, re, subprocess, sys
+import copy, json, os, re, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -361,6 +361,7 @@ def style_value(e):
 
 SIDS = []
 STYLE_TYPES = {}
+STYLE_VALUES = {}
 
 
 def group_text(text, start):
@@ -394,6 +395,7 @@ def gen_style():
     for k in order:
         t, v = rows[k]
         STYLE_TYPES[k] = t
+        STYLE_VALUES[k] = v
         out.append(f'    StyleDef {{ name: "{k}", ty: .{camel(t)}, value: {v} }},\n')
     by_name = sorted(range(len(order)), key=lambda i: order[i].encode())
     out.append(f"]\n\n/// `Sid` indices sorted by XML tag, for lookup.\nconst STYLE_BY_NAME: [u16; {len(order)}] = [\n")
@@ -402,6 +404,96 @@ def gen_style():
     out.append("]\n\n")
 
     write("gen_style.blood", "".join(out))
+
+
+# ---------------------------------------------------------------- defaults of old file versions
+
+LEGACY = [(114, "v1"), (206, "v2"), (301, "v3"), (302, "v302"), (450, "v450")]
+BLANK = """<museScore version="4.70"><Score><Division>480</Division><Part id="1"><Staff id="1"/><Instrument id="piano"/></Part>
+<Staff id="1"><Measure><voice><Rest><durationType>measure</durationType><duration>4/4</duration></Rest></voice></Measure></Staff></Score></museScore>"""
+
+
+def full_style(work, mss):
+    """{tag: element} of every style setting after MuseScore applies the style sheet `mss` to a blank score."""
+    d = tempfile.mkdtemp(dir=work)
+    for name, text in (("in.mscx", BLANK), ("in.mss", mss)):
+        with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+            f.write(text)
+    os.mkdir(os.path.join(d, "out"))
+    binary = os.path.join(REF, "MuseScore 4.app/Contents/MacOS/mscore")
+    subprocess.run([binary, "-S", "in.mss", "-o", "out/o.mscx", "in.mscx"], cwd=d, check=True, capture_output=True)
+    return {e.tag: e for e in ET.parse(os.path.join(d, "out/score_style.mss")).getroot()[0]}
+
+
+def style_literal(e, ty):
+    """Style sheet element -> Blood PropVal literal, for a setting of type `ty`."""
+    text = e.text or ""
+    if ty == "BOOL":
+        return f".Bool({'true' if text != '0' else 'false'})"
+    if ty == "REAL":
+        return f".Real({num(text)})"
+    if ty == "SPATIUM":
+        return f".Sp({num(text)})"
+    if ty == "STRING":
+        return f".Str({blood_str(text)})"
+    if ty in ("POINT", "SIZE", "SCALE"):
+        a, b = (e.get(k) for k in ("xy" if ty == "POINT" else "wh"))
+        return f".Point(ms_geom.Point {{ x: {num(a)}, y: {num(b)} }})"
+    if ty == "COLOR":
+        r, g, b, a = (int(e.get(k)) for k in "rgba")
+        return f".Color(.{{ rgba: {(r << 24) | (g << 16) | (b << 8) | a} }})"
+    if ty == "ALIGN":
+        h, v = text.split(",")
+        return f".Align(.{{ h: .{variant('AlignH', h)[0]}, v: .{variant('AlignV', v)[0]} }})"
+    if re.fullmatch(r"-?\d+", text):
+        return f".Int({text})"
+    cls = next(c for c, t in PTYPE_OF_ENUM.items() if t == ty)
+    return f".Int({variant(cls, text)[1]})"
+
+
+def variant(cls, tag):
+    """(variant, value) of the enumerator written as `tag`."""
+    return next(v for k, v in VALUES[cls].items() if XML.get((cls, k)) == tag)
+
+
+def gen_legacy_styles():
+    rows, ranges = [], []
+    with tempfile.TemporaryDirectory() as work:
+        blank = full_style(work, '<museScore version="4.70"><Style></Style></museScore>')
+        for version, name in LEGACY:
+            text = open(os.path.join(SRC, f"data/styles/legacy-style-defaults-{name}.mss"), encoding="utf-8").read()
+            named = {e.tag for e in ET.fromstring(text)[0]}
+            # Kept out of the run: it would make MuseScore leave out every setting we ask for.
+            full = full_style(work, re.sub(r"<defaultsVersion>.*?</defaultsVersion>", "", text))
+            start = len(rows)
+            for i, sid in enumerate(SIDS):
+                if sid == "defaultsVersion":
+                    if sid in named:
+                        rows.append((i, f".Int({version})"))
+                    continue
+                e = full[sid]
+                # A score starts from the user's page size, not the built-in one.
+                if sid not in named and ET.tostring(e).strip() == ET.tostring(blank[sid]).strip():
+                    continue
+                v = f".Real({num(e.text)} * DPMM)" if sid == "spatium" else style_literal(e, STYLE_TYPES[sid])
+                if not same_value(v, STYLE_VALUES[sid]):
+                    rows.append((i, v))
+            ranges.append((version, start, len(rows)))
+    out = [f"/// File version and rows of LEGACY_ROWS.\nconst LEGACY_STYLES: [(i32, u64, u64); {len(ranges)}] = [\n"]
+    out += [f"    ({v}, {a}, {b}),\n" for v, a, b in ranges]
+    out.append("]\n\n/// What data/styles/legacy-style-defaults-*.mss change in the defaults: `Sid` index and value, in order,\n"
+               f"/// as MuseScore reads them.\nconst LEGACY_ROWS: [(u16, PropVal); {len(rows)}] = [\n")
+    out += [f"    ({i}, {v}),\n" for i, v in rows]
+    out.append("]\n")
+    write("gen_legacy_styles.blood", "".join(out))
+
+
+def same_value(a, b):
+    """Whether two literals agree to the six digits a style sheet holds."""
+    rx = r"-?\d+\.\d+(?:e-?\d+)?"
+    if re.sub(rx, "#", a) != re.sub(rx, "#", b):
+        return False
+    return all(f"{float(x):.6g}" == f"{float(y):.6g}" for x, y in zip(re.findall(rx, a), re.findall(rx, b)))
 
 
 # ---------------------------------------------------------------- styled properties per element
@@ -867,6 +959,7 @@ gen_enums()
 gen_symbols()
 gen_props()
 gen_style()
+gen_legacy_styles()
 gen_element_styles()
 gen_accidentals()
 gen_clefs()
