@@ -1,0 +1,846 @@
+namespace ms_score
+
+// Part scores (dom/excerpt.cpp). A part is a whole `Score` of its own whose staves have the ids of the
+// master staves they show. Items that are the same element in several scores share a `link`.
+
+/// A part score made from staves of the master score, or from some of their voices.
+pub struct Excerpt {
+    pub name: str = ""
+    /// Index in `Doc.scores`.
+    pub score: u64 = 0
+    /// Master track -> track in the excerpt (`Doc.map_tracks`).
+    pub tracks: Vec<(u16, u16)> = []
+    /// `Part.id` of the part it was made for, 0 for one put together by the user.
+    pub initial_part: u64 = 0
+}
+
+/// A document: the master score, its parts, and the pictures they share.
+pub struct Doc {
+    /// The master first.
+    pub scores: Vec<Score> = []
+    pub excerpts: Vec<Excerpt> = []
+    /// Highest `link` id in use, over all scores.
+    pub last_link: u32 = 0
+    /// Picture files by name.
+    pub images: Vec<(str, Vec<u8>)> = []
+}
+
+pub fn Doc.new(move master: Score) -> Doc {
+    let d = Doc {}
+    for i in master.items { d.last_link = std.num.max(d.last_link, i.link) }
+    for staff in master.staves { d.last_link = std.num.max(d.last_link, staff.link) }
+    d.scores.push(master)
+    d
+}
+
+// ---------------------------------------------------------------- links
+
+/// The linked items of one score by link, to find an element's counterpart in another score.
+pub struct Links {
+    /// Sorted by link; linked staves of the same score put several items next to each other.
+    rows: Vec<(u32, ItemId)>
+}
+
+pub fn Score.links(s: Score) -> Links {
+    let out = Links { rows: [] }
+    for i in 1..s.items.len() {
+        if s.items[i].link != 0 && (s.items[i].flags & REMOVED) == 0 { out.rows.push((s.items[i].link, ItemId { raw: i.to_u32() })) }
+    }
+    out.rows.sort()
+    out
+}
+
+/// Position of the first row for `link` or a later one.
+fn Links.find(l: Links, link: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = l.rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if l.rows[mid].0 < link { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The items of this score with `link`, which isn't 0.
+pub fn Links.of(l: Links, link: u32) -> Vec<ItemId> {
+    let out: Vec<ItemId> = []
+    let i = l.find(link)
+    while i < l.rows.len() && l.rows[i].0 == link {
+        out.push(l.rows[i].1)
+        i += 1
+    }
+    out
+}
+
+/// The first of them, or none.
+pub fn Links.first(l: Links, link: u32) -> ItemId {
+    let i = l.find(link)
+    if i < l.rows.len() && l.rows[i].0 == link { l.rows[i].1 } else { NO_ITEM }
+}
+
+pub fn Links.add(mut l: Links, link: u32, id: ItemId) {
+    let i = l.find(link)
+    while i < l.rows.len() && l.rows[i].0 == link && l.rows[i].1.raw < id.raw { i += 1 }
+    insert_at(mut l.rows, i, (link, id))
+}
+
+pub fn Links.remove(mut l: Links, link: u32, id: ItemId) {
+    let i = l.find(link)
+    while i < l.rows.len() && l.rows[i].0 == link {
+        if l.rows[i].1 == id {
+            while i + 1 < l.rows.len() {
+                l.rows.swap(i, i + 1)
+                i += 1
+            }
+            l.rows.pop() ?? (0, NO_ITEM)
+            return
+        }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------- copying music
+
+/// A copy of music from one score to another under way.
+struct Copying {
+    from: u64
+    to: u64
+    /// Source track -> track in the copy.
+    tracks: Vec<u16>
+    /// Copies by source item.
+    made: Vec<ItemId>
+    /// Lines from note to note or chord to chord, whose copies wait for both ends.
+    lines: Vec<ItemId>
+    /// The whole score is new, rather than one staff of it: objects of the whole system come along.
+    fresh: bool
+    /// Every voice of the staves is copied.
+    whole: bool
+    /// The copy stands in the same score, so what players read once isn't repeated.
+    beside: bool
+}
+
+fn Copying.track(c: Copying, track: u64) -> u64 {
+    if track < c.tracks.len() { c.tracks[track].to_u64() } else { NO_TRACK.to_u64() }
+}
+
+fn Copying.twin(c: Copying, id: ItemId) -> ItemId { c.made[id.index()] }
+
+const NOWHERE: u64 = 65535
+
+fn Doc.next_link(mut d: Doc) -> u32 {
+    d.last_link += 1
+    d.last_link
+}
+
+/// Gives a copy the link of its source.
+fn Doc.link(mut d: Doc, c: Copying, id: ItemId, new: ItemId) {
+    let link = d.scores[c.from].items[id.index()].link
+    if link == 0 {
+        link = d.next_link()
+        d.scores[c.from].items[id.index()].link = link
+    }
+    d.scores[c.to].items[new.index()].link = link
+}
+
+/// Copies an item with all below it, not placed anywhere yet. Its lines to other notes are left to `copy_lines`.
+fn Doc.copy_tree(mut d: Doc, mut c: Copying, id: ItemId, track: u64, linked: bool) -> ItemId {
+    let new = d.scores[c.to].place(d.scores[c.from].lift(id))
+    d.scores[c.to].items[new.index()].track = track.to_u16()
+    c.made[id.index()] = new
+    if linked { d.link(c, id, new) }
+    let kind = d.scores[c.from].kind(id)
+    // What MuseScore's copies of these lose, and the size its chords keep when the staff size changes.
+    if kind is .TremoloSinglechord | .TremoloTwochord {
+        d.scores[c.to].unset(new, .TremoloStyle)
+        d.scores[c.to].unset(new, .Play)
+    }
+    if kind is .Chord && d.scores[c.to].is_set(new, .Offset) {
+        let scale = d.scores[c.from].style.spatium() / d.scores[c.to].style.spatium()
+        let p = d.scores[c.to].get_point(new, .Offset)
+        d.scores[c.to].put(new, .Offset, .Point(ms_geom.Point { x: p.x * scale, y: p.y * scale }))
+    }
+    let child = d.scores[c.from].first_child(id)
+    while child.ok() {
+        let next = d.scores[c.from].next(child)
+        let k = d.scores[c.from].kind(child)
+        if k.is_spanner() && !(k is .LaissezVib | .PartialTie) && kind is .Note | .Chord { c.lines.push(child) }
+        else if !d.scores[c.from].is_generated(child) && !(c.beside && k is .Lyrics)
+            && !(k is .Fingering && d.scores[c.from].hides_fingering(child)) {
+            // What layout would make anyway isn't linked.
+            let part = d.copy_tree(mut c, child, track, linked && !(k is .Stem | .Hook | .StemSlash | .Accidental | .Notedot))
+            if kind is .Chord {
+                d.scores[c.to].append(new, part)
+                if k is .Note {
+                    let row = d.scores[c.to].at(new)
+                    d.scores[c.to].chord_rests[row].notes += 1
+                }
+            } else { d.scores[c.to].add(new, part) }
+        }
+        child = next
+    }
+    new
+}
+
+/// Tablature shows no fingering unless its staff type asks for it.
+fn Score.hides_fingering(s: Score, id: ItemId) -> bool {
+    let staff = s.staff_of(id)
+    if staff >= s.staves.len() { return false }
+    let ty = s.staff_type(staff, s.tick(id))
+    ty.is_tab() && !ty.fingering
+}
+
+/// Copies a chord or rest with its beam settings and its place in tuplets.
+fn Doc.copy_chord_rest(mut d: Doc, mut c: Copying, id: ItemId, track: u64) -> ItemId {
+    let new = d.copy_tree(mut c, id, track, true)
+    let beam = d.scores[c.from].chord_rest(id).beam
+    let tuplet = d.scores[c.from].chord_rest(id).tuplet
+    if beam.ok() {
+        if !c.twin(beam).ok() { let _ = d.copy_tree(mut c, beam, track, false) }
+        let row = d.scores[c.to].at(new)
+        d.scores[c.to].chord_rests[row].beam = c.twin(beam)
+    }
+    if tuplet.ok() {
+        let t = d.copy_tuplet(mut c, tuplet, track)
+        d.scores[c.to].add_to_tuplet(t, new)
+    }
+    new
+}
+
+/// The copy of a tuplet, made with those around it when its first element comes.
+fn Doc.copy_tuplet(mut d: Doc, mut c: Copying, id: ItemId, track: u64) -> ItemId {
+    if c.twin(id).ok() { return c.twin(id) }
+    let outer = d.scores[c.from].tuplet(id).tuplet
+    let around = if outer.ok() { d.copy_tuplet(mut c, outer, track) } else { NO_ITEM }
+    let new = d.copy_tree(mut c, id, track, true)
+    if around.ok() { d.scores[c.to].add_to_tuplet(around, new) }
+    new
+}
+
+fn Score.excluded(s: Score, id: ItemId) -> bool { s.is_generated(id) || s.get_bool(id, .ExcludeFromOtherParts) }
+
+/// Copies the segments of measure `m` into `to`.
+fn Doc.copy_segments(mut d: Doc, mut c: Copying, m: ItemId, to: ItemId) {
+    let announced = SegType { bits: SEGS_COURTESY_TIME_SIG.bits | SEGS_COURTESY_KEY_SIG.bits }
+    let seg = d.scores[c.from].measure(m).first_seg
+    while seg.ok() {
+        let ty = d.scores[c.from].segment(seg).ty
+        let rtick = d.scores[c.from].segment(seg).rtick
+        let ticks = d.scores[c.from].segment(seg).ticks
+        let at = NO_ITEM
+        let note = d.scores[c.from].first_child(seg)
+        while note.ok() {
+            let next = d.scores[c.from].next(note)
+            let system = d.scores[c.from].is_system_object(note)
+            let track = d.scores[c.from].track(note)
+            let to_track = c.track(track)
+            if system { to_track = if !c.fresh || track != 0 { NOWHERE } else if to_track == NOWHERE { 0 } else { to_track } }
+            if to_track != NOWHERE && !d.scores[c.from].excluded(note) {
+                let new = d.copy_tree(mut c, note, to_track, true)
+                if c.fresh { d.scores[c.to].forget_offset(new) }
+                if !at.ok() { at = d.scores[c.to].get_segment(to, ty, rtick) }
+                d.scores[c.to].add(at, new)
+            }
+            note = next
+        }
+        if !ty.within(announced) {
+            for from in 0..c.tracks.len() {
+                let track = c.tracks[from].to_u64()
+                if track == NOWHERE { continue }
+                // Keys and meters stand in the first voice, even if that voice isn't shown.
+                let first = from - from % VOICES
+                if !c.whole {
+                    let e = d.scores[c.from].el(seg, first)
+                    if e.ok() && !d.scores[c.from].is_generated(e) && d.scores[c.from].kind(e) is .Keysig | .Timesig && !c.twin(e).ok() {
+                        let new = d.copy_tree(mut c, e, track - track % VOICES, true)
+                        if !at.ok() { at = d.scores[c.to].get_segment(to, ty, rtick) }
+                        d.scores[c.to].add(at, new)
+                    }
+                }
+                let e = d.scores[c.from].el(seg, from)
+                if !e.ok() || d.scores[c.from].excluded(e) || c.twin(e).ok() { continue }
+                let kind = d.scores[c.from].kind(e)
+                let new = if kind.is_chord_rest() { d.copy_chord_rest(mut c, e, track) } else { d.copy_tree(mut c, e, track, true) }
+                if kind is .Rest && track % VOICES == 0 { d.scores[c.to].unset(new, .Gap) }
+                if !at.ok() { at = d.scores[c.to].get_segment(to, ty, rtick) }
+                d.scores[c.to].add(at, new)
+            }
+        }
+        if at.ok() {
+            let row = d.scores[c.to].at(at)
+            d.scores[c.to].segments[row].ticks = ticks
+        }
+        seg = d.scores[c.from].segment(seg).next
+    }
+}
+
+/// Takes back where the user moved a text, for it won't fit the new surroundings.
+fn Score.forget_offset(mut s: Score, id: ItemId) {
+    if s.style_of(id, .Offset).is_some() { s.unset(id, .Offset) }
+    if s.kind(id) is .FretDiagram {
+        s.unset(id, .Autoplace)
+        let c = s.first_child(id)
+        while c.ok() {
+            if s.kind(c) is .Harmony { s.forget_offset(c) }
+            c = s.next(c)
+        }
+    }
+}
+
+/// Copies what hangs from a measure or frame itself.
+fn Doc.copy_attached(mut d: Doc, mut c: Copying, m: ItemId, to: ItemId) {
+    let in_frame = d.scores[c.from].kind(m).is_box()
+    let child = d.scores[c.from].first_child(m)
+    while child.ok() {
+        let next = d.scores[c.from].next(child)
+        let s = d.scores[c.from].kind(child)
+        let system = d.scores[c.from].is_system_object(child)
+        let raw = d.scores[c.from].track(child)
+        let track = c.track(raw)
+        if in_frame { track = 0 }
+        else if system { track = if !c.fresh || raw != 0 { NOWHERE } else if track == NOWHERE { 0 } else { track } }
+        let skip = track == NOWHERE || d.scores[c.from].is_generated(child) || s is .MeasureNumber | .MmrestRange
+            || s is .LayoutBreak && d.scores[c.from].items[child.index()].sub != LayoutBreakType.Section.index().to_u16()
+            || s.is_text() && d.scores[c.from].text_style(child) is .InstrumentExcerpt
+        if !skip {
+            let linked = !c.fresh || s.is_text() || s is .LayoutBreak
+            let new = d.copy_tree(mut c, child, track, linked)
+            if linked { d.scores[c.to].unset(new, .Autoplace) }
+            d.scores[c.to].add(to, new)
+        }
+        child = next
+    }
+}
+
+/// Copies the lines between notes and chords, now that those are there.
+fn Doc.copy_lines(mut d: Doc, mut c: Copying) {
+    // Lines have no lines below them, so the list doesn't grow meanwhile.
+    let lines = std.mem.take(mut c.lines)
+    for id in lines {
+        if d.scores[c.from].excluded(id) { continue }
+        let kind = d.scores[c.from].kind(id)
+        let line = d.scores[c.from].spanner(id).to_owned()
+        let parent = c.twin(d.scores[c.from].parent(id))
+        let start = if line.start.ok() { c.twin(line.start) } else { parent }
+        let end = if line.end.ok() { c.twin(line.end) } else { NO_ITEM }
+        // A tie may lead nowhere; other lines need both ends.
+        if !parent.ok() || !end.ok() && line.end.ok() && !(kind is .Tie) { continue }
+        let new = d.copy_tree(mut c, id, d.scores[c.to].track(start), true)
+        let row = d.scores[c.to].at(new)
+        d.scores[c.to].spans[row].start = start
+        d.scores[c.to].spans[row].end = end
+        d.scores[c.to].spans[row].track2 = (if end.ok() { d.scores[c.to].track(end) } else { d.scores[c.to].track(start) }).to_u16()
+        d.scores[c.to].add(parent, new)
+        if end.ok() && d.scores[c.to].kind(end) is .Note {
+            let note = d.scores[c.to].at(end)
+            if kind is .Tie { d.scores[c.to].notes[note].tie_back = new } else {
+                d.scores[c.to].spans[row].next_back = d.scores[c.to].notes[note].spanners_back
+                d.scores[c.to].notes[note].spanners_back = new
+            }
+        }
+    }
+}
+
+/// Copies the lines and curves over the staves, and those over the system if the score is new.
+fn Doc.copy_spanners(mut d: Doc, mut c: Copying) {
+    for i in 0..d.scores[c.from].spanners.len() {
+        let id = d.scores[c.from].spanners[i]
+        if d.scores[c.from].excluded(id) { continue }
+        let line = d.scores[c.from].spanner(id).to_owned()
+        let track = d.scores[c.from].track(id)
+        let to = c.track(track)
+        let to2 = if line.track2 == NO_TRACK { to } else { c.track(line.track2.to_u64()) }
+        if d.scores[c.from].kind(id).is_text_line() && d.scores[c.from].is_system_object(id) {
+            if track != 0 || !c.fresh { continue }
+            to = 0
+            to2 = 0
+        }
+        if to == NOWHERE || to2 == NOWHERE { continue }
+        let start = if line.start.ok() { c.twin(line.start) } else { NO_ITEM }
+        let end = if line.end.ok() { c.twin(line.end) } else { NO_ITEM }
+        if line.start.ok() && !start.ok() || line.end.ok() && !end.ok() { continue }
+        let new = d.copy_tree(mut c, id, to, true)
+        let row = d.scores[c.to].at(new)
+        d.scores[c.to].spans[row].start = start
+        d.scores[c.to].spans[row].end = end
+        d.scores[c.to].spans[row].track2 = to2.to_u16()
+        d.scores[c.to].add_spanner(new)
+    }
+}
+
+fn Doc.copying(d: Doc, from: u64, to: u64, move tracks: Vec<u16>, fresh: bool) -> Copying {
+    let made: Vec<ItemId> = Vec.with_capacity<ItemId>(d.scores[from].items.len())
+    for _ in 0..d.scores[from].items.len() { made.push(NO_ITEM) }
+    let whole = true
+    for i in 0..tracks.len() / VOICES {
+        let n: u64 = 0
+        for v in 0..VOICES { if tracks[i * VOICES + v] != NO_TRACK { n += 1 } }
+        if n != 0 && n != VOICES { whole = false }
+    }
+    Copying { from, to, tracks, made, lines: [], fresh, whole, beside: from == to }
+}
+
+// ---------------------------------------------------------------- making part scores
+
+/// Default paper in inches, rounded as Qt has it (DefaultStyle::init).
+const A4: (f64, f64) = (8.27, 11.69)
+
+/// The style of a new part: the master's, but with the default page, at sounding pitch as written, and
+/// with multimeasure rests.
+fn part_style(master: Style) -> Style {
+    let s = master.clone()
+    let d = Style.new()
+    let page: Vec<Sid> = [
+        .PageWidth, .PageHeight, .PagePrintableWidth, .PageEvenLeftMargin, .PageOddLeftMargin, .PageEvenTopMargin,
+        .PageEvenBottomMargin, .PageOddTopMargin, .PageOddBottomMargin, .PageTwosided, .Spatium, .TimeSigPlacement,
+    ]
+    for sid in page { s.set(sid, d.get(sid).to_owned()) }
+    s.set(.PageWidth, .Real(A4.0))
+    s.set(.PageHeight, .Real(A4.1))
+    s.set(.PagePrintableWidth, .Real(A4.0 - 2.0 * d.real(.PageOddLeftMargin)))
+    s.set(.ConcertPitch, .Bool(false))
+    s.set(.CreateMultiMeasureRests, .Bool(true))
+    s.set(.DividerLeft, .Bool(false))
+    s.set(.DividerRight, .Bool(false))
+    s
+}
+
+/// Adds a part score that shows the given parts of the master (Excerpt::createExcerpt). Returns its index in
+/// `excerpts`; its score is the last of `scores`. To undo it, take both out again.
+pub fn Doc.add_excerpt(mut d: Doc, name: str, parts: [u64]) -> u64 {
+    let to = d.scores.len()
+    let s = Score.new()
+    s.style = part_style(d.scores[0].style)
+    s.page_offset = d.scores[0].page_offset
+    s.version = d.scores[0].version
+    let tracks: Vec<u16> = []
+    for _ in 0..d.scores[0].ntracks() { tracks.push(NO_TRACK) }
+    let sources: Vec<u64> = []
+    for p in parts {
+        let at = s.parts.len()
+        let old = d.scores[0].parts[p].clone()
+        s.add_part(Part { id: old.id, name: old.name, instruments: old.instruments, prefer_sharp_flat: old.prefer_sharp_flat }, old.staves)
+        for k in 0..old.staves {
+            let new = s.parts[at].staff + k
+            s.staves[new] = d.part_staff(old.staff + k, at)
+            for v in 0..VOICES { tracks[(old.staff + k) * VOICES + v] = (new * VOICES + v).to_u16() }
+            sources.push(old.staff + k)
+        }
+    }
+    d.scores.push(s)
+    let c = d.copying(0, to, tracks, true)
+    for i in 0..d.scores[0].measures.len() { d.copy_measure(mut c, d.scores[0].measures[i], sources) }
+    d.scores[to].retime()
+    d.copy_lines(mut c)
+    d.copy_spanners(mut c)
+    d.copy_title(to, name)
+    if d.scores[0].concert_pitch { d.scores[to].write_transposed(1) }
+    d.map_brackets(to)
+    d.scores[to].rebuild_timeline()
+    let initial = if parts.len() == 1 { d.scores[0].parts[parts[0]].id } else { 0 }
+    d.excerpts.push(Excerpt { name: name.clone(), score: to, initial_part: initial })
+    let e = d.excerpts.len() - 1
+    d.map_tracks(e)
+    e
+}
+
+/// A staff for a part score, linked to staff `from` of the master (Staff::init).
+fn Doc.part_staff(mut d: Doc, from: u64, part: u64) -> Staff {
+    if d.scores[0].staves[from].link == 0 {
+        let link = d.next_link()
+        d.scores[0].staves[from].link = link
+    }
+    let s = d.scores[0].staves[from].clone()
+    Staff {
+        id: s.id, part, types: s.types, default_clef: s.default_clef, swings: s.swings, bar_line_from: s.bar_line_from,
+        bar_line_to: s.bar_line_to, cutaway: s.cutaway, show_if_system_empty: s.show_if_system_empty,
+        hide_system_bar_line: s.hide_system_bar_line, merge_rests: s.merge_rests, hide_when_empty: s.hide_when_empty,
+        user_dist: s.user_dist, visible_voices: s.visible_voices, link: s.link,
+    }
+}
+
+/// Adds the copy of a measure or frame at the end. `sources` has the master staff of every staff.
+fn Doc.copy_measure(mut d: Doc, mut c: Copying, m: ItemId, sources: [u64]) {
+    let kind = d.scores[c.from].kind(m)
+    if !(kind is .Measure) && d.scores[c.from].get_bool(m, .ExcludeFromOtherParts) {
+        // The section still ends here, with the measure before.
+        let end = d.scores[c.from].section_break(m)
+        let n = d.scores[c.to].measures.len()
+        if end.ok() && n > 0 {
+            let new = d.copy_tree(mut c, end, 0, true)
+            d.scores[c.to].append(d.scores[c.to].measures[n - 1], new)
+        }
+        return
+    }
+    let new = d.scores[c.to].append_measure(kind)
+    c.made[m.index()] = new
+    d.link(c, m, new)
+    let old = d.scores[c.from].measure(m).to_owned()
+    let row = d.scores[c.to].at(new)
+    d.scores[c.to].bars[row].tick = old.tick
+    d.scores[c.to].bars[row].ticks = old.ticks
+    if kind != .Measure && d.scores[c.from].version < 302 { d.scores[c.to].put(new, .BoxAutosize, .Bool(false)) }
+    if kind is .Measure {
+        d.scores[c.to].bars[row].timesig = old.timesig
+        d.scores[c.to].bars[row].irregular = old.irregular
+        d.scores[c.to].bars[row].no_offset = old.no_offset
+        d.scores[c.to].bars[row].repeat_start = old.repeat_start
+        d.scores[c.to].bars[row].repeat_end = old.repeat_end
+        d.scores[c.to].bars[row].repeat_jump = old.repeat_jump
+        d.scores[c.to].bars[row].repeat_count = old.repeat_count
+        d.copy_settings(c.from, m, c.to, new, [.BreakMmr])
+        let staves = d.scores[c.to].bars[row].row.to_u64()
+        for i in 0..sources.len() {
+            let from = d.scores[c.from].measure_staves[old.row.to_u64() + sources[i]]
+            d.scores[c.to].measure_staves[staves + i].stemless = from.stemless || d.scores[c.from].staff_type(sources[i], old.tick).stemless
+            d.scores[c.to].measure_staves[staves + i].repeat_count = from.repeat_count
+        }
+        d.copy_segments(mut c, m, new)
+    }
+    d.copy_attached(mut c, m, new)
+}
+
+/// Copies those of `pids` that `id` sets itself.
+fn Doc.copy_settings(mut d: Doc, from: u64, id: ItemId, to: u64, new: ItemId, pids: [Pid]) {
+    for pid in pids {
+        if !d.scores[from].is_set(id, pid) { continue }
+        let value = d.scores[from].get(id, pid)
+        d.scores[to].put(new, pid, value)
+    }
+}
+
+/// Sizes the title frame as the master's, with the name of the part in it.
+fn Doc.copy_title(mut d: Doc, to: u64, name: str) {
+    let first = if d.scores[0].measures.len() > 0 { d.scores[0].measures[0] } else { NO_ITEM }
+    let is_frame = first.ok() && d.scores[0].kind(first) is .Vbox
+    let titled = d.scores[to].measures.len() > 0 && d.scores[to].kind(d.scores[to].measures[0]) is .Vbox
+    if !titled && !(first.ok() && !(d.scores[0].kind(first) is .Measure) && d.scores[0].get_bool(first, .ExcludeFromOtherParts)) {
+        let _ = d.scores[to].insert_measure(.Vbox, 0)
+        d.scores[to].retime()
+        titled = true
+    }
+    if !name.is_empty() { d.scores[to].meta.push(("partName", name.clone())) }
+    if !titled { return }
+    let frame = d.scores[to].measures[0]
+    if is_frame {
+        d.copy_settings(0, first, to, frame, [
+            .BoxHeight, .BoxWidth, .TopGap, .BottomGap, .LeftMargin, .RightMargin, .TopMargin, .BottomMargin, .SizeSpatiumDependent,
+        ])
+    }
+    if name.is_empty() { return }
+    let text = d.scores[to].create(.Text, 0)
+    d.scores[to].put(text, .TextStyle, .Int(TextStyleType.InstrumentExcerpt.to_int()))
+    d.scores[to].put(text, .Text, .Str(name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")))
+    d.scores[to].append(frame, text)
+}
+
+/// Turns chord symbols and keys copied from a score at concert pitch, the items from `first` on, into
+/// what the players read.
+fn Score.write_transposed(mut s: Score, first: u64) {
+    s.index_staves()
+    for i in first..s.items.len() {
+        let id = ItemId { raw: i.to_u32() }
+        let kind = s.kind(id)
+        if !(kind is .Harmony | .Keysig) || !s.parent(id).ok() { continue }
+        let staff = s.staff_of(id)
+        let tick = s.tick(id)
+        if s.staff_type(staff, tick).is_drum() { continue }
+        if kind is .Keysig { s.write_key(id) } else {
+            let by = s.transposition(staff, tick).flipped()
+            if by.is_zero() { continue }
+            let at = s.at(id)
+            for k in 0..s.harmonies[at].chords.len() {
+                s.harmonies[at].chords[k].root = transpose_tpc(s.harmonies[at].chords[k].root, by, true)
+                s.harmonies[at].chords[k].bass = transpose_tpc(s.harmonies[at].chords[k].bass, by, true)
+            }
+        }
+    }
+}
+
+/// Sets the brackets and the bar lines through staves as the master has them (Score::remapBracketsAndBarlines).
+fn Doc.map_brackets(mut d: Doc, to: u64) {
+    // Where each staff of the master is shown.
+    let shown: Vec<u64> = []
+    for i in 0..d.scores[0].staves.len() {
+        let id = d.scores[0].staves[i].id
+        let at = NOWHERE
+        for k in 0..d.scores[to].staves.len() { if at == NOWHERE && d.scores[to].staves[k].id == id { at = k } }
+        shown.push(at)
+    }
+    for i in 0..shown.len() {
+        for column in 0..d.scores[0].staves[i].brackets.len() {
+            let b = d.scores[0].brackets[d.scores[0].at(d.scores[0].staves[i].brackets[column])]
+            let first = NOWHERE
+            let span: u64 = 0
+            for k in i..std.num.min(i + b.span.to_u64(), shown.len()) {
+                if shown[k] == NOWHERE { continue }
+                if first == NOWHERE { first = shown[k] }
+                span += 1
+            }
+            if first == NOWHERE || span < 2 { continue }
+            while d.scores[to].staves[first].brackets.len() <= column {
+                let n = d.scores[to].staves[first].brackets.len()
+                let none = d.scores[to].no_bracket(n)
+                d.scores[to].staves[first].brackets.push(none)
+            }
+            let row = d.scores[to].at(d.scores[to].staves[first].brackets[column])
+            d.scores[to].brackets[row] = Bracket { ty: b.ty, column: column.to_u32(), span: span.to_u32() }
+        }
+    }
+    for i in 0..shown.len() {
+        if shown[i] == NOWHERE { continue }
+        let k = i
+        while k + 1 < shown.len() && d.scores[0].staves[k].bar_line_span {
+            k += 1
+            if shown[k] != NOWHERE {
+                d.scores[to].staves[shown[i]].bar_line_span = true
+                break
+            }
+        }
+    }
+}
+
+/// Works out which master tracks an excerpt shows, and where: the visible voices of a staff move up
+/// into its first ones (Excerpt::updateTracksMapping).
+pub fn Doc.map_tracks(mut d: Doc, excerpt: u64) {
+    let list: Vec<(u16, u16)> = []
+    let s = d.excerpts[excerpt].score
+    for i in 0..d.scores[s].staves.len() {
+        let from = d.master_staff(s, i) ?? continue
+        let voice: u64 = 0
+        for v in 0..VOICES {
+            if !d.scores[s].staves[i].visible_voices[v] { continue }
+            list.push(((from * VOICES + v).to_u16(), (i * VOICES + voice).to_u16()))
+            voice += 1
+        }
+    }
+    d.excerpts[excerpt].tracks = list
+}
+
+/// The master's staff that a staff of a part score shows.
+pub fn Doc.master_staff(d: Doc, score: u64, staff: u64) -> Option<u64> {
+    let id = d.scores[score].staves[staff].id
+    for i in 0..d.scores[0].staves.len() { if d.scores[0].staves[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Adds a part score for every part that has none yet (Excerpt::createExcerptsFromParts).
+pub fn Doc.add_missing_excerpts(mut d: Doc) {
+    for p in 0..d.scores[0].parts.len() {
+        let id = d.scores[0].parts[p].id
+        let there = false
+        for e in d.excerpts { if e.initial_part == id { there = true } }
+        if there { continue }
+        let name = d.unique_name(d.scores[0].parts[p].name)
+        let _ = d.add_excerpt(name, [p])
+    }
+}
+
+/// `name`, with a number if another excerpt has it.
+pub fn Doc.unique_name(d: Doc, name: str) -> str {
+    let out = name.clone()
+    let n: u64 = 0
+    while true {
+        let taken = false
+        for e in d.excerpts { if std.text.lower(e.name) == std.text.lower(out) { taken = true } }
+        if !taken { break }
+        n += 1
+        out = "$name ($n)"
+    }
+    out
+}
+
+/// Shows or hides a voice of a staff in a part score, copying the staff from the master anew
+/// (Excerpt::setVoiceVisible). Undo it by putting back a clone of the score made before.
+pub fn Doc.show_voice(mut d: Doc, excerpt: u64, staff: u64, voice: u64, visible: bool) {
+    let to = d.excerpts[excerpt].score
+    let from = d.master_staff(to, staff) ?? return
+    if d.scores[to].staves[staff].visible_voices[voice] == visible { return }
+    d.scores[to].staves[staff].visible_voices[voice] = visible
+    d.map_tracks(excerpt)
+    d.scores[to].clear_staff(staff)
+    let tracks: Vec<u16> = []
+    for _ in 0..d.scores[0].ntracks() { tracks.push(NO_TRACK) }
+    for (a, b) in d.excerpts[excerpt].tracks { if a.to_u64() / VOICES == from { tracks[a.to_u64()] = b } }
+    let c = d.copying(0, to, tracks, false)
+    let count = d.scores[to].items.len()
+    let m = d.scores[0].first_measure()
+    let new = d.scores[to].first_measure()
+    while m.ok() && new.ok() {
+        d.copy_segments(mut c, m, new)
+        d.copy_attached(mut c, m, new)
+        d.scores[to].drop_empty_segments(new)
+        d.scores[to].show_gaps(new, staff)
+        m = d.scores[0].next_measure(m)
+        new = d.scores[to].next_measure(new)
+    }
+    d.copy_lines(mut c)
+    d.copy_spanners(mut c)
+    if d.scores[0].concert_pitch { d.scores[to].write_transposed(count) }
+    d.scores[to].rebuild_timeline()
+}
+
+/// Takes everything off a staff but what belongs to the system.
+fn Score.clear_staff(mut s: Score, staff: u64) {
+    for id in s.spanners.clone() {
+        if s.staff_of(id) != staff || s.is_system_object(id) { continue }
+        s.items[id.index()].flags |= REMOVED
+        s.remove_spanner(id)
+    }
+    for m in s.measures.clone() {
+        if !(s.kind(m) is .Measure) { continue }
+        s.clear_children(m, staff)
+        let seg = s.measure(m).first_seg
+        while seg.ok() {
+            s.clear_children(seg, staff)
+            for v in 0..VOICES {
+                let e = s.el(seg, staff * VOICES + v)
+                if e.ok() { s.remove(e) }
+            }
+            seg = s.segment(seg).next
+        }
+    }
+}
+
+fn Score.clear_children(mut s: Score, parent: ItemId, staff: u64) {
+    let c = s.first_child(parent)
+    while c.ok() {
+        let next = s.next(c)
+        if s.track(c) != NOWHERE && s.staff_of(c) == staff && !s.is_system_object(c) { s.remove(c) }
+        c = next
+    }
+}
+
+/// Takes out the segments of `m` that nothing is left in.
+pub fn Score.drop_empty_segments(mut s: Score, m: ItemId) {
+    let seg = s.measure(m).first_seg
+    while seg.ok() {
+        let next = s.segment(seg).next
+        let empty = !s.first_child(seg).ok()
+        for t in 0..s.ntracks() { if s.el(seg, t).ok() { empty = false } }
+        if empty { s.unlink_segment(seg) }
+        seg = next
+    }
+}
+
+/// Shows the rests between the notes of a voice if its staff has no other voice in `m`.
+fn Score.show_gaps(mut s: Score, m: ItemId, staff: u64) {
+    if s.has_voices(m, staff, s.measure(m).tick, s.measure(m).ticks) { return }
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() {
+        for v in 0..VOICES {
+            let e = s.el(seg, staff * VOICES + v)
+            if e.ok() && s.kind(e) is .Rest { s.unset(e, .Gap) }
+        }
+        seg = s.next_segment(seg, SEG_CHORD_REST)
+    }
+}
+
+// ---------------------------------------------------------------- linked staves
+
+/// Adds a staff below staff `from` of a score that shows the same music as a staff of
+/// type `ty`, and links the two. Undo with the state returned, after removing `items_on_staves`.
+pub fn Doc.add_linked_staff(mut d: Doc, score: u64, from: u64, move ty: StaffType) -> StaffState {
+    let part = d.scores[score].staves[from].part
+    let at = from + 1 - d.scores[score].parts[part].staff
+    let staff = d.scores[score].staves[from].clone()
+    if staff.link == 0 {
+        staff.link = d.next_link()
+        d.scores[score].staves[from].link = staff.link
+    }
+    let new = Staff {
+        default_clef: staff.default_clef, swings: staff.swings, bar_line_from: staff.bar_line_from,
+        bar_line_to: staff.bar_line_to, user_dist: staff.user_dist, link: staff.link,
+        types: [At { tick: FRACTION_ZERO, value: ty }],
+    }
+    let state = d.scores[score].insert_staff(part, at, new)
+    d.scores[score].fill_staves(from + 1, 1)
+    d.scores[score].index_staves()
+    d.copy_staff(score, from, from + 1)
+    state
+}
+
+/// Copies the music of a staff to another of the same score, linked (Excerpt::cloneStaff). What stands on
+/// the first voice there makes room.
+fn Doc.copy_staff(mut d: Doc, score: u64, from: u64, to: u64) {
+    let tracks: Vec<u16> = []
+    for i in 0..d.scores[score].ntracks() {
+        tracks.push(if i / VOICES == from { (to * VOICES + i % VOICES).to_u16() } else { NO_TRACK })
+    }
+    let c = d.copying(score, score, tracks, false)
+    let m = d.scores[score].first_measure()
+    while m.ok() {
+        let row = d.scores[score].measure(m).row.to_u64()
+        d.scores[score].measure_staves[row + to].repeat_count = d.scores[score].measure_staves[row + from].repeat_count
+        d.clear_rests(score, m, to)
+        let seg = d.scores[score].measure(m).first_seg
+        while seg.ok() {
+            for v in 0..VOICES { d.copy_beside(mut c, seg, from * VOICES + v, to * VOICES + v) }
+            seg = d.scores[score].segment(seg).next
+        }
+        d.scores[score].drop_empty_segments(m)
+        m = d.scores[score].next_measure(m)
+    }
+    d.copy_lines(mut c)
+    d.copy_spanners(mut c)
+    d.scores[score].index_staves()
+}
+
+fn Doc.clear_rests(mut d: Doc, score: u64, m: ItemId, staff: u64) {
+    let seg = d.scores[score].first_segment(m, SEG_CHORD_REST)
+    while seg.ok() {
+        let e = d.scores[score].el(seg, staff * VOICES)
+        if e.ok() { d.scores[score].remove(e) }
+        seg = d.scores[score].next_segment(seg, SEG_CHORD_REST)
+    }
+}
+
+/// Copies the element of one track of a segment, and what goes with a chord or rest there.
+fn Doc.copy_beside(mut d: Doc, mut c: Copying, seg: ItemId, from: u64, to: u64) {
+    let e = d.scores[c.from].el(seg, from)
+    if !e.ok() || d.scores[c.from].is_generated(e) { return }
+    let kind = d.scores[c.from].kind(e)
+    if kind is .Timesig { return }
+    if kind is .Clef {
+        // A clef of another kind of staff doesn't belong there.
+        let clef = d.scores[c.from].clefs[d.scores[c.from].at(e)].concert
+        if CLEFS[clef.index()].group != d.scores[c.to].staff_type(to / VOICES, FRACTION_ZERO).group { return }
+        let new = d.copy_tree(mut c, e, to, false)
+        d.scores[c.to].add(seg, new)
+        return
+    }
+    if d.scores[c.to].el(seg, to).ok() { d.scores[c.to].remove(d.scores[c.to].el(seg, to)) }
+    let new = if kind.is_chord_rest() { d.copy_chord_rest(mut c, e, to) } else { d.copy_tree(mut c, e, to, true) }
+    d.scores[c.to].add(seg, new)
+    if !kind.is_chord_rest() { return }
+    d.scores[c.to].check_staff_move(new)
+    let note = d.scores[c.from].first_child(seg)
+    while note.ok() {
+        let next = d.scores[c.from].next(note)
+        let k = d.scores[c.from].kind(note)
+        // These are read once for both staves.
+        let once = k is .StaffText | .SystemText | .TripletFeel | .PlaytechAnnotation | .StringTunings | .FretDiagram
+            | .Harmony | .FiguredBass | .Dynamic | .InstrumentChange | .Lyrics | .Capo
+        if d.scores[c.from].track(note) == from && !once && !d.scores[c.from].is_generated(note) && !d.scores[c.from].is_system_object(note) {
+            let twin = d.copy_tree(mut c, note, to, k is .Fermata)
+            d.scores[c.to].add(seg, twin)
+        }
+        note = next
+    }
+}
+
+/// Puts a cross-staff chord or rest back on its staff if the other one can't take it (ChordRest::checkStaffMoveValidity).
+pub fn Score.check_staff_move(mut s: Score, cr: ItemId) {
+    let at = s.at(cr)
+    let staff = s.staff_of(cr)
+    let to = staff.to_i64() + s.chord_rests[at].staff_move.to_i64()
+    if to == staff.to_i64() { return }
+    let first = s.part_of(staff).staff.to_i64()
+    let end = first + s.part_of(staff).staves.to_i64()
+    if to >= first && to < end {
+        let other = to.to_u64()
+        let tick = s.tick(cr)
+        let same = s.staff_type(other, tick).group == s.staff_type(staff, tick).group
+        if same && s.staves[other].visible && (s.staves[other].link != 0) == (s.staves[staff].link != 0) { return }
+    }
+    s.chord_rests[at].staff_move = 0
+}

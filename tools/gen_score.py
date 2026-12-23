@@ -885,23 +885,25 @@ def default_value(e):
     for k, v in DEFAULT_CONSTS.items():
         e = re.sub(r"(?<![\w:])" + re.escape(k), v, e)
     if "defaultColor()" in e:
-        return ".Value(.Color(BLACK))"
+        return ".Color(BLACK)"
     e = re.sub(r"^PropertyValue::fromValue(?:<\w+>)?\((.*)\)$", r"\1", e)
     e = e.replace("String(u\"\")", "String()").replace("PointF(0, 0)", "PointF()")
     if e in ("PropertyValue()", "{}"):
-        return ".Value(.None)"
-    if e in ("std::vector<int>()",):
-        return ".Value(.Ints([]))"
+        return ".None"
+    if e == "std::vector<int>()":
+        return None
     if e == "Fraction(0, 1)" or e == "Fraction(4, 4)":
-        return f".Value(.Fraction(.{{ num: {e[9]}, den: {e[12]} }}))"
+        return f".Fraction(.{{ num: {e[9]}, den: {e[12]} }})"
     if e == "DEFAULT_ORNAMENT_INTERVAL":
-        return ".Value(.Interval { step: .Second, ty: .Auto })"
+        return ".Interval { step: .Second, ty: .Auto }"
     if e == "BeatsPerSecond(2.0)":
-        return ".Value(.Real(2.0))"
+        return ".Real(2.0)"
     e = re.sub(r"(?<=[\d.])f$", "", e)
     if re.search(r"[?()]", re.sub(r"^(int|static_cast<int>|PointF|Align|String)\(.*\)$", "", e)) or re.fullmatch(r"\w+", e) and not re.fullmatch(r"true|false|\d+(_sp)?", e):
         return None
-    return f".Value({style_value(e)[1]})"
+    v = style_value(e)[1]
+    # Rows are plain values (`Default`), which hold no text.
+    return ".NoText" if v == '.Str("")' else None if v.startswith(".Str(") else v
 
 
 def gen_defaults():
