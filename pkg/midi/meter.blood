@@ -1,0 +1,170 @@
+namespace ms_midi
+
+// importmidi_meter.cpp. MIDI import grades a split by *both* edges of a
+// gap, unlike the engraving engine's rules for rewriting existing notes.
+// Tuplet boundaries have already cut the voice into separate intervals.
+priv struct Metric {
+    num: i32
+    compound: bool
+    steps: [i64; 20] = [0; 20]
+    count: u64 = 1
+}
+
+priv fn metric_for(sig: ms_score.Fraction) -> Metric {
+    let bar = sig.ticks().to_i64()
+    let n = sig.num
+    let metric = Metric { num: n, compound: ms_score.Meter.new(sig).compound }
+    metric.steps[0] = bar
+    let pulses = if n == 2 || n == 6 { 2 } else if n == 3 || n == 9 { 3 }
+        else if n % 4 == 0 { 4 } else if n % 5 == 0 { 5 } else if n % 7 == 0 { 7 } else { n.to_i64() }
+    if pulses == 4 { metric.steps[1] = bar / 2; metric.count += 1 }
+    let step = bar / pulses
+    metric.steps[metric.count] = step
+    metric.count += 1
+    if metric.compound {
+        // An extra level separates a compound beat from its three parts.
+        metric.count += 1
+        step /= 3
+        metric.steps[metric.count] = step
+        metric.count += 1
+    }
+    while step >= 2 * GRID.minimum && step % 2 == 0 {
+        step /= 2
+        metric.steps[metric.count] = step
+        metric.count += 1
+    }
+    metric
+}
+
+// Meter::beatLength uses a quarter of the bar for uncommon pulse counts
+// (e.g. 15/8), even though metricDivisionsOfBar has five pulses there.
+priv fn import_beat(sig: ms_score.Fraction) -> i64 {
+    let pulses: i64 = match sig.num { 2 | 6 => 2, 3 | 9 => 3, 5 | 7 => sig.num.to_i64(), _ => 4 }
+    std.num.max(1, sig.ticks().to_i64() / pulses)
+}
+
+@derive(Copy)
+priv struct PointInBar { tick: i64, edge: i64, mid: i64 }
+
+priv fn Metric.point(m: Metric, tick: i64) -> PointInBar {
+    let level = for i in 0..m.count {
+        if m.steps[i] > 0 && tick % m.steps[i] == 0 { break -i.to_i64() }
+    } else { 0 }
+    PointInBar { tick, edge: level, mid: level }
+}
+
+priv fn Metric.strongest(m: Metric, first: i64, end: i64) -> Option<PointInBar> {
+    for i in 0..m.count {
+        let step = m.steps[i]
+        if step <= 0 { continue }
+        let count = (end - 1) / step - first / step
+        if count > 0 {
+            let edge = -i.to_i64()
+            return .Some(PointInBar { tick: (first / step + 1) * step, edge, mid: edge + count - 1 })
+        }
+    }
+    .None
+}
+
+// Emit split points in order. excludeNodes needs only a sliding window
+// of three points, so neither the C++ map nor the work queue is needed.
+priv struct Durations {
+    rest: bool
+    first: PointInBar
+    middle: Option<PointInBar> = .None
+    collect: bool = false
+    cost: Cost = Cost {}
+    values: Vec<ms_score.Duration> = []
+}
+
+// MidiDuration::durationCount in half units. Retain the unweighted count
+// and beam complexity for Simplify's tied-note accuracy guard. Trials
+// only need these counters, not a heap list for each possible release.
+@derive(Copy)
+priv struct Cost {
+    units: i64 = 0
+    symbols: i64 = 0
+    complex: bool = false
+}
+
+priv fn Durations.gap(mut out: Durations, ticks: i64) {
+    let remaining = ms_score.Fraction.from_ticks(ticks.to_i32())
+    let longest = ms_score.DurationType.VLong
+    while remaining.num > 0 {
+        let d = ms_score.Duration.fit(remaining, 1, longest)
+        if !d.is_valid() { break }
+        if out.collect { out.values.push(d) }
+        out.cost.units += 2 + d.dots.to_i64()
+        out.cost.symbols += 1
+        if d.ty.index() >= ms_score.DurationType.V16th.index() { out.cost.complex = true }
+        remaining = remaining.sub(d.fraction())
+        longest = d.ty
+    }
+}
+
+priv fn duration_count(ticks: i64) -> i64 {
+    let out = Durations { rest: false, first: PointInBar { tick: 0, edge: 0, mid: 0 } }
+    out.gap(ticks)
+    out.cost.symbols
+}
+
+priv fn Durations.emit(mut out: Durations, end: PointInBar) {
+    let length = end.tick - out.first.tick
+    out.gap(length)
+    out.first = end
+}
+
+priv fn Durations.append(mut out: Durations, end: PointInBar) {
+    if out.rest { out.emit(end); return }
+    if out.middle is .Some(mid) {
+        let first = out.first
+        if mid.mid - first.edge > 1 || mid.mid - end.edge > 1
+            || duration_count(end.tick - first.tick) >= duration_count(mid.tick - first.tick) + duration_count(end.tick - mid.tick) {
+            out.emit(mid)
+        }
+    }
+    out.middle = .Some(end)
+}
+
+priv fn Metric.divide(m: Metric, a: PointInBar, b: PointInBar, mut out: Durations) {
+    let length = b.tick - a.tick
+    if length >= 2 * GRID.minimum && m.strongest(a.tick, b.tick) is .Some(p) {
+        let triple = (m.num == 3 || m.num == 9) && (a.tick == 0 || b.tick == m.steps[0]) && length * 3 == m.steps[0] * 2
+        let beat = m.steps[if m.num % 4 == 0 { 2 } else { 1 }]
+        let tail = out.rest && m.compound && a.tick % beat * 3 == beat && b.tick % beat == 0
+        if p.mid > a.edge || p.mid > b.edge || triple || tail {
+            m.divide(a, p, mut out)
+            m.divide(p, b, mut out)
+            return
+        }
+    }
+    out.append(b)
+}
+
+priv fn subdivide(m: Metric, start: i64, end: i64, rest: bool, collect: bool) -> Durations {
+    let first = m.point(start)
+    let out = Durations { rest, first, collect }
+    let last = m.point(end)
+    m.divide(first, last, mut out)
+    if !rest { out.emit(last) }
+    out
+}
+
+priv fn metric_durations(m: Metric, start: i64, end: i64, rest: bool) -> Vec<ms_score.Duration> {
+    subdivide(m, start, end, rest, true).values
+}
+
+priv fn rhythm_cost(metric: Metric, on: i64, off: i64, rest: bool) -> Cost {
+    if on == off { return Cost {} }
+    subdivide(metric, on, off, rest, false).cost
+}
+
+test "MidiImportTests maxLevelBetween and excludeNodes" {
+    let meter = metric_for(ms_score.Fraction.new(4, 4))
+    assert meter.count == 8
+    let .Some(p) = meter.strongest(240, 500) else { assert false; return }
+    assert p.edge == -2 && p.mid == -2 && p.tick == 480
+    assert meter.strongest(499, 500).is_none()
+    assert metric_durations(meter, 360, 840, false).len() == 2
+    assert metric_durations(meter, 0, 1560, false)[0].fraction().ticks() == 1440
+}
