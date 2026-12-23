@@ -1,0 +1,176 @@
+namespace ms_midi
+
+// importmidi_clef.cpp. Combine the voices of a staff at each sounding
+// segment. A rest-only segment contributes its longest rest to the gap
+// before the next chord. The two path columns are treble and bass.
+@derive(Copy)
+priv struct ClefStep {
+    tick: i32
+    low: i32 = 128
+    high: i32 = -1
+    rest: ms_score.Fraction
+    tied: bool
+    previous: [u8; 2] = [0,1]
+}
+
+priv fn flexible_clef(inst: ms_score.Instrument) -> bool {
+    if inst.use_drumset { return false }
+    if inst.id.is_empty() { return true }
+    let treble = false
+    let bass = false
+    for pair in inst.clefs {
+        if pair.concert is .G { treble = true }
+        if pair.concert is .F { bass = true }
+    }
+    treble && bass
+}
+
+// Min pitch matters in treble, max in bass. Mirror the intervals at
+// middle C, with C itself on the treble side of the boundary.
+priv fn pitch_penalty(step: ClefStep, clef: u64) -> i64 {
+    let distance = if clef == 0 { 60 - step.low } else { step.high - 59 }
+    if distance > 10 { 20000 } else if distance > 5 { 10000 } else if distance > 0 { 1 } else { 0 }
+}
+
+// MidiClef::findClefChangePenalty searches up to five chords each way.
+// A beat of rest interrupts the search; an isolated chord after/before
+// that rest still has a small cost. Penalize an immediate reversal most.
+priv fn change_penalty(steps: [ClefStep], pos: u64, from: u64, beat: ms_score.Fraction, tail: ms_score.Fraction) -> i64 {
+    let j = pos
+    let backward: i64 = loop {
+        if steps[j].rest >= beat { break if j == pos { 0 } else { 2 } }
+        j -= 1
+        if pos - j == 5 { break 0 }
+        if j == 0 || steps[j].previous[from].to_u64() != from { break if pos - j == 1 { 10001 } else { 1000 } }
+    }
+    for k in pos+1..pos+5 {
+        if k >= steps.len() { return backward + (if tail >= beat { 2 } else { 1000 }) }
+        if steps[k].rest >= beat { return backward + 2 }
+    }
+    backward
+}
+
+priv fn choose_clefs(mut steps: Vec<ClefStep>, sigs: ms_score.SigMap, tail: ms_score.Fraction) -> u64 {
+    let cost: [i64; 2] = [0,0]
+    for i in 0..steps.len() {
+        let prior = cost
+        let step = steps[i]
+        let sig = sigs.sig(step.tick).sig
+        let beat = ms_score.Fraction.from_ticks(import_beat(sig).to_i32())
+        for clef in 0..2 {
+            let other = 1 - clef
+            if i > 0 && !step.tied && prior[other] < prior[clef] {
+                let switched = prior[other] + change_penalty(steps, i, other, beat, tail)
+                if switched < prior[clef] {
+                    steps[i].previous[clef] = other.to_u8()
+                    cost[clef] = switched
+                }
+            }
+            cost[clef] += pitch_penalty(step, clef)
+        }
+    }
+    if cost[1] < cost[0] { 1 } else { 0 }
+}
+
+priv fn clef_kind(index: u64) -> ms_score.ClefType { if index == 0 { .G } else { .F } }
+
+priv fn import_clefs(mut s: ms_score.Score, staff: u64, changes: bool, mut steps: Vec<ClefStep>) fails { Error } {
+    if !flexible_clef(s.instrument(staff, ms_score.FRACTION_ZERO)) { return }
+    steps.clear()
+    let base = staff * ms_score.VOICES
+    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+    let tied: u64 = 0
+    let total: i64 = 0
+    let count: i64 = 0
+    let gap = ms_score.FRACTION_ZERO
+    while seg.ok() {
+        let step = ClefStep { tick: s.tick(seg).ticks(), rest: gap, tied: tied != 0 }
+        let rest = ms_score.FRACTION_ZERO
+        for voice in 0..ms_score.VOICES {
+            let cr = s.el(seg, base + voice)
+            if !cr.ok() { continue }
+            if s.kind(cr) == .Rest {
+                rest = std.num.max(rest, s.actual_ticks(cr))
+                continue
+            }
+            if s.kind(cr) != .Chord { continue }
+            // MidiTie::TieStateMachine: no transition through any tie,
+            // even at an attack in another voice between its two ends.
+            let mask: u64 = 1 << voice
+            tied &= ~mask
+            let id = s.first_child(cr)
+            for _ in 0..s.chord_rest(cr).notes {
+                let note = s.note(id)
+                total += note.pitch.to_i64()
+                count += 1
+                step.low = std.num.min(step.low, note.pitch)
+                step.high = std.num.max(step.high, note.pitch)
+                if note.tie_for.ok() { tied |= mask }
+                id = s.next(id)
+            }
+        }
+        if step.high < 0 { gap = gap.add(rest) }
+        else {
+            gap = ms_score.FRACTION_ZERO
+            if changes { steps.push(step) }
+        }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    if count == 0 { return }
+    // Without an actual transition use the rounded average pitch of all
+    // written notes, including tied continuations, even on a single staff.
+    let main: ms_score.ClefType = if total + count / 2 < 60 * count { .F } else { .G }
+    if steps.len() > 1 {
+        let clef = choose_clefs(mut steps, s.sigs, gap)
+        let transitions: Vec<u64> = []
+        let i = steps.len() - 1
+        while i > 0 {
+            let prev = steps[i].previous[clef].to_u64()
+            if prev != clef { transitions.push(i); clef = prev }
+            i -= 1
+        }
+        if !transitions.is_empty() { main = clef_kind(clef) }
+        for k in 0..transitions.len() {
+            if s.tracks.len() > 32000000 || s.items.len() > 8000000 { fail .TooLarge }
+            clef = 1 - clef
+            let kind = clef_kind(clef)
+            let tick = ms_score.Fraction.from_ticks(steps[transitions[transitions.len() - 1 - k]].tick)
+            let m = s.measure_at(tick)
+            let at = s.get_segment(m, ms_score.SEG_CLEF, tick.sub(s.measure(m).tick))
+            let id = s.create(.Clef, base)
+            let row = s.at(id)
+            s.clefs[row] = ms_score.Clef { concert: kind, transposing: kind }
+            s.add(at, id)
+            ms_score.at_set(mut s.staves[staff].clefs, tick, id)
+        }
+    }
+    s.staves[staff].default_clef = ms_score.ClefPair { concert: main, transposing: main }
+}
+
+test "MidiClef: change register after a beat rest and fall back to the written mean when disabled" {
+    let track = Track.new()
+    for i in 0..4 {
+        let tick = i.to_i64() * 480 + (if i >= 2 { 480 } else { 0 })
+        let pitch: u8 = if i < 2 { 40 } else { 80 }
+        track.message(tick, 0x90, pitch, 80)
+        track.message(tick + 480, 0x90, pitch, 0)
+    }
+    let bytes = encode(File { division: 480, tracks: [move track] })?
+    let s = import_midi(bytes)?
+    assert s.staves[0].default_clef.concert == .F && s.staves[0].clefs.len() == 1
+    assert s.staves[0].clefs[0].tick.ticks() == 1440
+    assert s.clef(0, ms_score.Fraction.from_ticks(1439)).concert == .F
+    assert s.clef(0, ms_score.Fraction.from_ticks(1440)).concert == .G
+    let fixed = import_with_options(bytes, ImportOptions { change_clef: false })?
+    assert fixed.clefs.is_empty() && fixed.staves[0].default_clef.concert == .G
+}
+
+test "MidiClef: a tie crossing a register change vetoes that transition" {
+    let steps: Vec<ClefStep> = []
+    for i in 0..10 {
+        let pitch: i32 = if i < 5 { 40 } else { 80 }
+        steps.push(ClefStep { tick: i.to_i32() * 240, low: pitch, high: pitch, rest: ms_score.FRACTION_ZERO, tied: i == 5 })
+    }
+    assert choose_clefs(mut steps, ms_score.SigMap {}, ms_score.FRACTION_ZERO) == 0
+    assert steps[5].previous[0] == 0 && steps[5].previous[1] == 1
+}
