@@ -26,3 +26,270 @@ pub struct TransposeOptions {
     pub chord_names: bool = false
     pub double_accidentals: bool = false
 }
+
+fn iv(diatonic: i32, chromatic: i32) -> ms_score.Interval { ms_score.Interval { diatonic, chromatic } }
+
+/// The intervals to choose from, in the order of `TransposeOptions.interval` (Interval::allIntervals).
+const INTERVALS: [ms_score.Interval; 26] = [
+    iv(0, 0), iv(0, 1), iv(1, 0), iv(1, 1), iv(1, 2), iv(1, 3), iv(2, 2), iv(2, 3), iv(2, 4), iv(2, 5), iv(3, 4), iv(3, 5), iv(3, 6),
+    iv(4, 6), iv(4, 7), iv(4, 8), iv(5, 7), iv(5, 8), iv(5, 9), iv(5, 10), iv(6, 9), iv(6, 10), iv(6, 11), iv(6, 12), iv(7, 11), iv(7, 12),
+]
+
+/// The interval between two keys in a direction (Transpose::keydiff2Interval).
+fn interval_between(from_key: i32, to_key: i32, d: TransposeDirection) -> ms_score.Interval {
+    let diatonic = ms_score.tpc_step(ms_score.key_tpc(to_key)) - ms_score.tpc_step(ms_score.key_tpc(from_key))
+    let chromatic = (to_key - from_key + diatonic * 12) / 7
+    if (d is .Closest && chromatic > 6) || (d is .Down && chromatic > 0) { return iv(diatonic - 7, chromatic - 12) }
+    if (d is .Closest && chromatic < -6) || (d is .Up && chromatic < 0) { return iv(diatonic + 7, chromatic + 12) }
+    iv(diatonic, chromatic)
+}
+
+/// What a transposition does to each note, chord symbol and key.
+@derive(Copy)
+struct Transposing {
+    /// By scale steps rather than by an interval.
+    diatonic: bool
+    steps: i32 = 0
+    by: ms_score.Interval = ms_score.Interval { diatonic: 0, chromatic: 0 }
+    keys: bool
+    names: bool
+    doubles: bool
+}
+
+fn is_drums(s: ms_score.Score, staff: u64, tick: ms_score.Fraction) -> bool { s.staff_type(staff, tick).group is .Percussion }
+
+/// Transposes the selection. Returns false if some notes would leave the range of pitches; those stay
+/// (Transpose::transpose).
+pub fn Editor.transpose(mut e: Editor, o: TransposeOptions) -> bool {
+    let range = e.view.sel.is_range()
+    let m = Transposing { diatonic: o.mode is .Diatonically, keys: o.keys && (range || o.mode is .Diatonically), names: o.chord_names, doubles: o.double_accidentals }
+    match o.mode {
+        .Diatonically => m.steps = if o.direction is .Down { -(o.interval.to_i32()) } else { o.interval.to_i32() }
+        .ByInterval => {
+            m.by = INTERVALS[o.interval.to_u64()]
+            if o.direction is .Down { m.by = m.by.flipped() }
+            if m.by.chromatic % 12 == 0 {
+                m.keys = false
+                m.names = false
+            }
+        }
+        .ToKey => {
+            let key = 0
+            if range {
+                let tick = e.view.sel.from
+                for i in e.view.sel.staff..e.view.sel.staff_end {
+                    if e.s().staff_type(i, tick).group is .Standard {
+                        key = e.s().concert_key(i, tick)
+                        break
+                    }
+                }
+            }
+            if key != o.key { m.by = interval_between(key, o.key, o.direction) }
+            else if o.direction is .Up { m.by = iv(7, 12) }
+            else if o.direction is .Down { m.by = iv(-7, -12) }
+            else { return true }
+        }
+    }
+    if range { e.transpose_range(m) } else { e.transpose_items(m) }
+}
+
+/// Transposes the selected items.
+fn Editor.transpose_items(mut e: Editor, m: Transposing) -> bool {
+    let ok = true
+    let items = e.view.sel.items.clone()
+    for id in items {
+        if !e.alive(id) || e.s().item(id).track == ms_score.NO_TRACK { continue }
+        let staff = e.s().staff_of(id)
+        if is_drums(e.s(), staff, e.s().tick(id)) || is_drums(e.s(), staff, ms_score.FRACTION_ZERO) { continue }
+        match e.s().kind(id) {
+            .Note => ok = e.transpose_note(id, m) && ok
+            .Harmony => if m.names && !items.contains(e.s().parent(id)) { e.transpose_harmony(id, m) }
+            .FretDiagram => if m.names { e.transpose_diagram(id, m) }
+            _ => {}
+        }
+    }
+    ok
+}
+
+fn Editor.transpose_range(mut e: Editor, m: Transposing) -> bool {
+    let ok = true
+    let r = e.view.sel.clone()
+    let f = e.filter
+    let tracks: Vec<u64> = []
+    for i in r.staff..r.staff_end {
+        if is_drums(e.s(), i, ms_score.FRACTION_ZERO) || is_drums(e.s(), i, r.from) { continue }
+        for v in 0..ms_score.VOICES { if f.has_voice(v) { tracks.push(i * ms_score.VOICES + v) } }
+    }
+    let first = e.s().measure_at(r.from)
+    let whole = e.s().measure(first).tick == r.from
+    // Voices with something to look at: annotations go by track.
+    let on: Vec<bool> = [false for _ in 0..e.s().ntracks()]
+    for t in tracks { on[t] = true }
+    let names = m.names && (f.has(.ChordSymbol) || f.has(.FretDiagram))
+    let seg = e.s().first_segment(first, ms_score.SEGS_ALL)
+    while seg.ok() && e.s().tick(seg) < r.to {
+        let here = seg
+        seg = e.s().next_segment_across(seg, ms_score.SEGS_ALL)
+        let tick = e.s().tick(here)
+        if tick < r.from { continue }
+        let ty = e.s().segment(here).ty
+        if ty == ms_score.SEG_CHORD_REST {
+            for t in tracks {
+                let c = e.s().el(here, t)
+                if !c.ok() || !(e.s().kind(c) is .Chord) { continue }
+                let n = e.s().chord_rest(c).notes.to_u64()
+                let i: u64 = 0
+                let x = e.s().first_child(c)
+                while x.ok() {
+                    let next = e.s().next(x)
+                    if i < n { if f.takes_note(i, n, r.chords) { ok = e.transpose_note(x, m) && ok } }
+                    else if e.s().kind(x) is .Chord {
+                        let g = e.s().first_child(x)
+                        while g.ok() && e.s().kind(g) is .Note {
+                            let after = e.s().next(g)
+                            ok = e.transpose_note(g, m) && ok
+                            g = after
+                        }
+                    } else { break }
+                    i += 1
+                    x = next
+                }
+            }
+        } else if ty == ms_score.SEG_KEY_SIG && m.keys && !m.diatonic {
+            for t in tracks {
+                let k = e.s().el(here, t)
+                if k.ok() && t % ms_score.VOICES == 0 { e.transpose_key_sig(k, m.by) }
+            }
+        }
+        if !names { continue }
+        let a = e.s().first_child(here)
+        while a.ok() {
+            let next = e.s().next(a)
+            let k = e.s().kind(a)
+            if (k is .Harmony | .FretDiagram) && on[e.s().track(a)] {
+                if k is .Harmony { e.transpose_harmony(a, m) } else { e.transpose_diagram(a, m) }
+            }
+            a = next
+        }
+    }
+    if m.keys && !m.diatonic && whole && r.from.is_zero() {
+        for t in tracks {
+            if t % ms_score.VOICES != 0 { continue }
+            let sigs = e.get_segment(first, ms_score.SEG_KEY_SIG, ms_score.FRACTION_ZERO)
+            if e.s().el(sigs, t).ok() { continue }
+            let to = ms_score.transpose_key(0, m.by, .None)
+            let k = e.create(.Keysig, t)
+            e.edit_key(k) { mut x =>
+                x.concert = to
+                x.key = to
+            }
+            e.add(sigs, k)
+        }
+    }
+    ok
+}
+
+/// Moves one note; it stays, and the result is false, if that is out of range.
+fn Editor.transpose_note(mut e: Editor, note: ms_score.ItemId, m: Transposing) -> bool {
+    let staff = e.s().staff_of(note)
+    let tick = e.s().tick(note)
+    let v = e.s().transposition(staff, tick)
+    if m.diatonic { return e.move_by_steps(note, m, staff, tick) }
+    let pitch = e.s().note(note).pitch + m.by.chromatic
+    if !ms_score.pitch_valid(pitch) { return false }
+    let tpc1 = ms_score.transpose_tpc(e.s().note(note).tpc1, m.by, m.doubles)
+    let tpc2 = if e.s().instrument(staff, tick).transpose.is_zero() { tpc1 } else { ms_score.transpose_tpc(tpc1, v.flipped(), m.doubles) }
+    // The notes of a chord all move alike and stay in order.
+    e.edit_note(note) { mut n =>
+        n.pitch = pitch
+        n.tpc1 = tpc1
+        n.tpc2 = tpc2
+    }
+    true
+}
+
+/// Note::transposeDiatonic.
+fn Editor.move_by_steps(mut e: Editor, note: ms_score.ItemId, m: Transposing, staff: u64, tick: ms_score.Fraction) -> bool {
+    let key = e.s().key(staff, tick)
+    let (step, alter) = ms_score.note_step(shown_pitch(e.s(), note), shown_tpc(e.s(), note), key)
+    let pitch = ms_score.step_pitch(step + m.steps, key)
+    if !ms_score.pitch_valid(pitch) { return false }
+    let tpc = ms_score.tpc_of_step_in_key(floor_step(step + m.steps), key)
+    if m.keys {
+        pitch += alter
+        tpc += alter * 7
+    }
+    let v = e.s().transposition(staff, tick)
+    let val = NoteVal {}
+    if e.s().concert_pitch {
+        val.tpc1 = ms_score.clamp_tpc(tpc, m.doubles)
+        val.tpc2 = ms_score.transpose_tpc(tpc, v.flipped(), m.doubles)
+    } else {
+        pitch += v.chromatic
+        val.tpc1 = ms_score.transpose_tpc(tpc, v, m.doubles)
+        val.tpc2 = ms_score.clamp_tpc(tpc, m.doubles)
+    }
+    val.pitch = ms_score.clamp_pitch(pitch, true)
+    e.set_own_pitch(note, val)
+    true
+}
+
+fn floor_step(step: i32) -> i32 { ((step % 7) + 7) % 7 }
+
+/// Moves a key signature, and those that only follow a change of instrument after it.
+fn Editor.transpose_key_sig(mut e: Editor, id: ms_score.ItemId, by: ms_score.Interval) {
+    let k = e.s().key_sigs[e.s().at(id)].clone()
+    if k.is_atonal() || k.for_instrument_change { return }
+    let staff = e.s().staff_of(id)
+    let concert = ms_score.transpose_key(k.concert, by, .None)
+    e.put_key(id, staff, concert)
+    let at = ms_score.at_index(e.s().staves[staff].keys, e.s().tick(id)) ?? return
+    for i in at + 1..e.s().staves[staff].keys.len() {
+        let next = e.s().staves[staff].keys[i].value
+        if !e.s().key_sigs[e.s().at(next)].for_instrument_change { break }
+        e.put_key(next, staff, concert)
+    }
+}
+
+/// Gives a key signature another key at concert pitch, and the written one that goes with it.
+fn Editor.put_key(mut e: Editor, id: ms_score.ItemId, staff: u64, concert: i32) {
+    let by = e.s().instrument(staff, e.s().tick(id)).transpose
+    let prefer = e.s().part_of(staff).prefer_sharp_flat
+    let written = if by.chromatic == 0 || e.s().concert_pitch { concert } else { ms_score.transpose_key(concert, by.flipped(), prefer) }
+    e.edit_key(id) { mut x =>
+        x.concert = concert
+        x.key = written
+    }
+}
+
+fn Editor.transpose_harmony(mut e: Editor, id: ms_score.ItemId, m: Transposing) {
+    let staff = e.s().staff_of(id)
+    let tick = e.s().tick(id)
+    let key = e.s().key(staff, tick)
+    // Where the written key was simplified, the names were too.
+    let kv = e.s().transposition(staff, tick)
+    let v = e.s().instrument(staff, tick).transpose
+    let by = iv(m.by.diatonic - kv.diatonic + v.diatonic, m.by.chromatic - kv.chromatic + v.chromatic)
+    e.edit_harmony(id) { mut h =>
+        for c in mut h.chords {
+            if m.diatonic {
+                c.root = ms_score.transpose_tpc_in_key(c.root, m.steps, key, m.keys, m.doubles)
+                c.bass = ms_score.transpose_tpc_in_key(c.bass, m.steps, key, m.keys, m.doubles)
+            } else {
+                c.root = ms_score.transpose_tpc(c.root, by, m.doubles)
+                c.bass = ms_score.transpose_tpc(c.bass, by, m.doubles)
+            }
+        }
+    }
+}
+
+/// Moves the chord symbol of a fret diagram.
+fn Editor.transpose_diagram(mut e: Editor, id: ms_score.ItemId, m: Transposing) {
+    let h = e.s().child(id, .Harmony)
+    if h.ok() { e.transpose_harmony(h, m) }
+}
+
+/// Moves the selection by a semitone, up or down, with its keys and chord names.
+pub fn Editor.transpose_semitone(mut e: Editor, up: bool) -> bool {
+    e.transpose(TransposeOptions { mode: .ByInterval, direction: if up { .Up } else { .Down }, interval: 1, keys: true, chord_names: true })
+}

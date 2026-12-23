@@ -75,12 +75,17 @@ var OPS = {
     },
     "per-measure-hairpin": function(a) {
         var c = cursorAt(parseInt(a[0]))
-        while (c.segment) { c.add(newElement(Element.HAIRPIN)); if (!c.nextMeasure()) break }
+        while (c.segment) {
+            var h = newElement(Element.HAIRPIN), m = c.measure
+            h.spannerTick = m.tick; h.spannerTicks = m.ticks; h.spannerTrack2 = c.track
+            c.add(h)
+            if (!c.nextMeasure()) break
+        }
     },
     "per-chord-ornament": function(a) {
         var c = cursorAt(parseInt(a[0]))
         while (c.segment) {
-            if (c.element && c.element.type === Element.CHORD) { var o = newElement(Element.ORNAMENT); o.symbol = a[1]; c.element.add(o) }
+            if (c.element && c.element.type === Element.CHORD) { var o = newElement(Element.ORNAMENT); o.symbol = SymId[a[1]]; c.element.add(o) }
             if (!c.next()) break
         }
     },
@@ -92,7 +97,7 @@ var OPS = {
             if (s.tick < r[0] || s.tick >= r[1]) continue
             for (var t = 0; t < curScore.ntracks; t++) {
                 var e = s.elementAt(t)
-                if (e && e.type === Element.CHORD) { var x = newElement(Element.ARTICULATION); x.symbol = a[2]; e.add(x) }
+                if (e && e.type === Element.CHORD) { var x = newElement(Element.ARTICULATION); x.symbol = SymId[a[2]]; e.add(x) }
             }
         }
     },
