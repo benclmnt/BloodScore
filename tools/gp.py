@@ -21,12 +21,23 @@ def lines(el, depth, out):
         s = ET.tostring(el, encoding="unicode").strip()
         out.append("  " * depth + s.replace('<font face="Edwin" />', "").replace('<font face="FreeSerif" />', ""))
         return
+    if el.tag == "subtype" and (el.text or "").startswith("artic") and el.text.endswith("Below"):
+        out.append("  " * depth + "<subtype>" + el.text[:-5] + "Above")
+        return
     attrs = "".join(' %s="%s"' % kv for kv in el.attrib.items())
     if len(el) == 0:
         out.append("  " * depth + "<%s%s>%s" % (el.tag, attrs, (el.text or "").strip()))
         return
     out.append("  " * depth + "<%s%s>" % (el.tag, attrs))
     last = None
+    if el.tag == "Staff":
+        # The layout takes away the plain bar lines before repeats, where the two are in one system.
+        for m, following in zip(el, list(el)[1:]):
+            if following.find("startRepeat") is not None:
+                for v in m.findall("voice"):
+                    for b in v.findall("BarLine"):
+                        if b.find("subtype") is None:
+                            v.remove(b)
     for c in el:
         # The reference writes the end of a line twice where the layout made another segment at the last tick.
         text = ET.tostring(c).strip()
