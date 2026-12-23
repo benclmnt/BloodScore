@@ -1,0 +1,170 @@
+namespace ms_mscx
+
+// Cursors are relative to the current measure except tick (its absolute start).
+// 2.x interleaves tracks in one stream; 3.x and later restart at each <voice>.
+priv struct StaffRead {
+    priv staff: u64
+    priv division: i32
+    priv tick: ms_score.Fraction = ms_score.FRACTION_ZERO
+    priv meter: ms_score.Fraction = ms_score.Fraction { num: 4, den: 4 }
+    priv next_meter: ms_score.Fraction = ms_score.FRACTION_ZERO
+    priv last_len: ms_score.Fraction = ms_score.FRACTION_ZERO
+    priv rtick: ms_score.Fraction = ms_score.FRACTION_ZERO
+    priv track: u64 = 0
+    priv tuplet: ms_score.ItemId = ms_score.NO_ITEM
+    priv old_tuplets: Map<i32, ms_score.ItemId> = Map.new()
+    priv grace: Vec<ms_score.ItemId> = []
+    priv beam: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+priv fn file_tick(tick: i32, division: i32) -> ms_score.Fraction {
+    let scaled = tick.to_i64() * ms_score.DIVISION.to_i64() / division.to_i64()
+    ms_score.Fraction.from_ticks(scaled.to_i32())
+}
+
+priv fn begin_voice(mut ctx: StaffRead, voice: u64) {
+    ctx.track = ctx.staff * ms_score.VOICES + voice
+    ctx.rtick = ms_score.FRACTION_ZERO
+    ctx.tuplet = ms_score.NO_ITEM
+    ctx.beam = ms_score.NO_ITEM
+    ctx.grace.clear()
+}
+
+priv fn read_measure(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead) fails { Error } {
+    let row = s.at(m)
+    let len = r.attr("len")
+    if !len.is_empty() {
+        let f = ms_score.Fraction.parse(len) ?? fail r.invalid()
+        if f.den <= 0 || f < ms_score.Fraction.new(1, 128) { fail r.invalid() }
+        s.bars[row].ticks = f
+        s.bars[row].irregular = true
+    }
+    let staff_row = s.bars[row].row.to_u64() + ctx.staff
+    let voice: u64 = 0
+    begin_voice(mut ctx, 0)
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "voice" => {
+                if voice >= ms_score.VOICES { fail r.invalid() }
+                begin_voice(mut ctx, voice)
+                voice += 1
+                while r.child()? { read_voice_item(mut r, mut s, m, mut ctx)? }
+            },
+            "stretch" => s.put(m, .UserStretch, .Real(std.num.max(0.0, r.real()?))),
+            "noOffset" => s.bars[row].no_offset = r.number()?,
+            "irregular" => s.bars[row].irregular = r.int()? != 0,
+            "startRepeat" => {
+                s.bars[row].repeat_start = true
+                r.skip()?
+            },
+            "endRepeat" => {
+                s.bars[row].repeat_end = true
+                s.bars[row].repeat_count = r.number()?
+            },
+            "breakMultiMeasureRest" => s.put(m, .BreakMmr, .Bool(r.int()? != 0)),
+            "visible" => s.measure_staves[staff_row].visible = r.int()? != 0,
+            "stemless" => s.measure_staves[staff_row].stemless = r.int()? != 0,
+            "measureRepeatCount" => s.measure_staves[staff_row].repeat_count = r.int()?.to_u8(),
+            "LayoutBreak" | "Marker" | "Jump" | "MeasureNumber" => {
+                let kind = ms_score.ElementType.from_name(tag) ?? fail r.invalid()
+                let id = s.create(kind, ctx.staff * ms_score.VOICES)
+                read_item(mut r, mut s, id)?
+                s.add(m, id)
+            },
+            _ => read_voice_item(mut r, mut s, m, mut ctx)?,
+        }
+    }
+}
+
+priv fn read_location(mut r: Reader, mut ctx: StaffRead) fails { Error } {
+    while r.child()? {
+        if r.name() == "fractions" { ctx.rtick = ctx.rtick.add(r.fraction()?).reduced() }
+        else { r.skip()? }
+    }
+}
+
+priv fn put_on_track(mut s: ms_score.Score, m: ms_score.ItemId, ctx: StaffRead, ty: ms_score.SegType, item: ms_score.ItemId) {
+    let seg = s.get_segment(m, ty, ctx.rtick)
+    s.add(seg, item)
+}
+
+priv fn read_voice_item(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead) fails { Error } {
+    let tag = r.name()
+    let track = ctx.track
+    let row = s.at(m)
+    match tag {
+        "Chord" | "Rest" | "MeasureRepeat" | "RepeatMeasure" => read_chord_rest(mut r, mut s, m, mut ctx, tag)?,
+        "location" => read_location(mut r, mut ctx)?,
+        "move" => ctx.rtick = r.fraction()?,
+        "tick" => ctx.rtick = file_tick(r.number()?, ctx.division).sub(ctx.tick),
+        "TimeSig" => {
+            let id = s.create(.Timesig, track)
+            let ts = read_timesig(mut r)?
+            let meter = ts.sig.div(ts.stretch)
+            if ctx.rtick.is_zero() {
+                s.bars[row].timesig = meter
+                if !s.bars[row].irregular { s.bars[row].ticks = meter }
+            } else { ctx.next_meter = meter }
+            let at = s.at(id)
+            s.time_sigs[at] = move ts
+            put_on_track(mut s, m, ctx, ms_score.SEG_TIME_SIG, id)
+            ms_score.at_set(mut s.staves[ctx.staff].timesigs, ctx.tick.add(ctx.rtick), id)
+        },
+        "KeySig" => {
+            let id = s.create(.Keysig, track)
+            let at = s.at(id)
+            s.key_sigs[at] = read_keysig(mut r)?
+            put_on_track(mut s, m, ctx, ms_score.SEG_KEY_SIG, id)
+            ms_score.at_set(mut s.staves[ctx.staff].keys, ctx.tick.add(ctx.rtick), id)
+        },
+        "Clef" => {
+            let id = s.create(.Clef, track)
+            let at = s.at(id)
+            s.clefs[at] = read_clef(mut r)?
+            let ty = if ctx.rtick.is_zero() { ms_score.SEG_HEADER_CLEF } else { ms_score.SEG_CLEF }
+            put_on_track(mut s, m, ctx, ty, id)
+        },
+        "BarLine" => {
+            let id = s.create(.BarLine, track)
+            let at = s.at(id)
+            let bar = read_barline(mut r, s.staves[ctx.staff])?
+            let ty = if ctx.rtick.is_zero() {
+                if bar.ty == .StartRepeat { ms_score.SEG_START_REPEAT_BAR_LINE } else { ms_score.SEG_BEGIN_BAR_LINE }
+            } else if ctx.rtick == s.bars[row].ticks { ms_score.SEG_END_BAR_LINE } else { ms_score.SEG_BAR_LINE }
+            s.bar_lines[at] = move bar
+            put_on_track(mut s, m, ctx, ty, id)
+        },
+        "Tuplet" => {
+            let old_id = r.int_attr("id", 0)
+            let id = s.create(.Tuplet, track)
+            let at = s.at(id)
+            s.tuplets[at] = read_tuplet(mut r)?
+            s.tuplets[at].tick = ctx.tick.add(ctx.rtick)
+            if s.version <= 207 { ctx.old_tuplets.insert(old_id, id) } else {
+                if ctx.tuplet.ok() { s.add_to_tuplet(ctx.tuplet, id) }
+                ctx.tuplet = id
+            }
+        },
+        "endTuplet" => {
+            if ctx.tuplet.ok() { ctx.tuplet = s.tuplet(ctx.tuplet).tuplet }
+            r.skip()?
+        },
+        "Beam" => {
+            ctx.beam = s.create(.Beam, track)
+            read_item(mut r, mut s, ctx.beam)?
+        },
+        "Dynamic" | "Tempo" | "StaffText" | "Text" | "SystemText" | "Expression" | "RehearsalMark" | "Fermata" | "Breath" | "Harmony" => {
+            let kind = if tag == "Text" { ms_score.ElementType.StaffText } else { ms_score.ElementType.from_name(tag) ?? .Text }
+            let id = s.create(kind, track)
+            read_item(mut r, mut s, id)?
+            let ty = if tag == "Breath" { ms_score.SEG_BREATH } else { ms_score.SEG_CHORD_REST }
+            put_on_track(mut s, m, ctx, ty, id)
+            if kind == .TempoText {
+                let tempo = s.get_real(id, .Tempo)
+                if tempo > 0.0 { s.tempo.set_tempo(ctx.tick.add(ctx.rtick).ticks(), tempo) }
+            }
+        },
+        _ => r.skip()?,
+    }
+}

@@ -1,0 +1,164 @@
+namespace ms_mscx
+
+priv fn accidental_index(text: str) -> u16 {
+    if ms_score.SymId.from_name(text) is .Some(sym) {
+        for i in 0..ms_score.ACCIDENTALS.len() {
+            if ms_score.ACCIDENTALS[i].sym == sym { return i.to_u16() }
+        }
+    }
+    (ms_score.AccidentalType.from_name(text) ?? .None).index().to_u16()
+}
+
+priv fn read_subtype(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fails { Error } {
+    let text = r.text()?
+    let sub = match s.kind(id) {
+        .Dynamic => (ms_score.DynamicType.from_name(text) ?? .Other).index().to_u16(),
+        .LayoutBreak => (ms_score.LayoutBreakType.from_name(text) ?? .Line).index().to_u16(),
+        .Accidental => accidental_index(text),
+        .Articulation | .Ornament | .Fermata | .Breath => (ms_score.SymId.from_name(text) ?? .NoSym).index().to_u16(),
+        _ => return,
+    }
+    s.items[id.index()].sub = sub
+}
+
+priv fn read_item(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fails { Error } {
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "subtype" => read_subtype(mut r, mut s, id)?,
+            "style" => {
+                let ty = ms_score.TextStyleType.from_name(r.text()?) ?? .Default
+                s.put(id, .TextStyle, .Int(ty.to_int()))
+            },
+            "text" => s.put(id, .Text, .Str(r.rich_text()?.replace("<br/>", "\n"))),
+            "tempo" => s.put(id, .Tempo, .Real(r.real()?)),
+            "height" => s.put(id, .BoxHeight, .Sp(r.real()?)),
+            "width" => s.put(id, .BoxWidth, .Sp(r.real()?)),
+            "role" => s.put(id, .AccidentalRole, .Int(r.number()?)),
+            "bracket" => s.put(id, .AccidentalBracket, .Int(r.number()?)),
+            "no" => s.put(id, .Verse, .Int(r.number()?)),
+            "syllabic" => {
+                let syllable = ms_score.LyricsSyllabic.from_name(r.text()?) ?? .Single
+                s.put(id, .Syllabic, .Int(syllable.to_int()))
+            },
+            _ => item_property(mut r, mut s, id, tag)?,
+        }
+    }
+}
+
+priv fn item_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) fails { Error } {
+    match tag {
+        "small" => s.put(id, .Small, .Bool(r.int()? != 0)),
+        "visible" => s.put(id, .Visible, .Bool(r.int()? != 0)),
+        "autoplace" => s.put(id, .Autoplace, .Bool(r.int()? != 0)),
+        "play" => s.put(id, .Play, .Bool(r.int()? != 0)),
+        "color" => s.put(id, .Color, .Color(read_color(mut r)?)),
+        "placement" => {
+            let place = ms_score.PlacementV.from_name(r.text()?) ?? .Above
+            s.put(id, .Placement, .Int(place.to_int()))
+        },
+        "offset" | "pos" => {
+            let x = std.num.parse_f64(r.attr("x")) ?? 0.0
+            let y = std.num.parse_f64(r.attr("y")) ?? 0.0
+            s.put(id, .Offset, .Point(ms_geom.Point { x, y }))
+            r.skip()?
+        },
+        "Accidental" | "Fingering" | "Lyrics" | "Articulation" | "Ornament" | "Text" | "LayoutBreak" => {
+            let kind = ms_score.ElementType.from_name(tag) ?? fail r.invalid()
+            let track = s.track(id)
+            let child = s.create(kind, track)
+            read_item(mut r, mut s, child)?
+            s.add(id, child)
+        },
+        _ => r.skip()?,
+    }
+}
+
+priv fn read_note(mut r: Reader, mut s: ms_score.Score, ctx: StaffRead, chord: ms_score.ItemId) fails { Error } {
+    let track = s.track(chord)
+    let id = s.create(.Note, track)
+    let row = s.at(id)
+    let n = ms_score.Note {}
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "pitch" => n.pitch = r.number()?,
+            "tpc" => {
+                n.tpc1 = r.number()?
+                n.tpc2 = n.tpc1
+            },
+            "tpc2" => n.tpc2 = r.number()?,
+            "string" => n.string = r.number()?,
+            "fret" => n.fret = r.number()?,
+            "head" => n.head = ms_score.NoteHeadGroup.from_name(r.text()?) ?? .HeadNormal,
+            "headType" => n.head_type = ms_score.NoteHeadType.from_name(r.text()?) ?? .HeadAuto,
+            "velocity" => s.put(id, .UserVelocity, .Int(r.number()?)),
+            "ghost" => s.put(id, .Ghost, .Bool(r.int()? != 0)),
+            "dead" => s.put(id, .Dead, .Bool(r.int()? != 0)),
+            "tuning" => s.put(id, .Tuning, .Real(r.real()?)),
+            "fixed" => s.put(id, .Fixed, .Bool(r.int()? != 0)),
+            "fixedLine" => s.put(id, .FixedLine, .Int(r.number()?)),
+            _ => item_property(mut r, mut s, id, tag)?,
+        }
+    }
+    if ms_score.tpc_valid(n.tpc1) && ms_score.tpc_valid(n.tpc2) { n.pitch = ms_score.clamp_pitch(n.pitch, false) }
+    else {
+        let tick = ctx.tick.add(ctx.rtick)
+        setup_note(mut n, s.key(ctx.staff, tick), s.instrument(ctx.staff, tick).transpose, s.concert_pitch)
+    }
+    n.accidental = s.notes[row].accidental
+    s.notes[row] = move n
+    if s.chord_rest(chord).notes == 65535 { fail r.invalid() }
+    s.add_note(chord, id)
+}
+
+priv fn read_chord_rest(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead, tag: str) fails { Error } {
+    let kind: ms_score.ElementType = match tag {
+        "Chord" => .Chord,
+        "Rest" => .Rest,
+        _ => .MeasureRepeat,
+    }
+    let id = s.create(kind, ctx.track)
+    let at = s.at(id)
+    if kind != .Chord {
+        s.chord_rests[at].ty = .VMeasure
+        s.chord_rests[at].ticks = s.measure(m).ticks
+        s.chord_rests[at].beam_mode = .None
+    }
+    let tuplet = ctx.tuplet
+    let version = s.version.to_i64()
+    while r.child()? {
+        let name = r.name()
+        match name {
+            "Note" if kind == .Chord => read_note(mut r, mut s, ctx, id)?,
+            "noStem" => s.put(id, .NoStem, .Bool(r.int()? != 0)),
+            "Tuplet" => tuplet = ctx.old_tuplets.lookup(r.number()?) ?? ms_score.NO_ITEM,
+            "voice" if version <= 207 => {
+                let voice = r.int()?
+                if voice < 0 || voice >= ms_score.VOICES.to_i64() { fail r.invalid() }
+                s.items[id.index()].track = (ctx.staff * ms_score.VOICES + voice.to_u64()).to_u16()
+            },
+            "numMeasures" => s.chord_rests[at].measures = r.int()?.to_u16(),
+            _ => {
+                if !read_rhythm(mut r, name, version, mut s.chord_rests[at])? {
+                    item_property(mut r, mut s, id, name)?
+                }
+            },
+        }
+    }
+    if ctx.beam.ok() {
+        s.chord_rests[at].beam = ctx.beam
+        ctx.beam = ms_score.NO_ITEM
+    }
+    if kind == .Chord && s.chord_rests[at].grace != .Normal {
+        ctx.grace.push(id)
+        return
+    }
+    if kind == .Chord {
+        for grace in ctx.grace { s.add_grace(id, grace) }
+        ctx.grace.clear()
+    }
+    if tuplet.ok() { s.add_to_tuplet(tuplet, id) }
+    put_on_track(mut s, m, ctx, ms_score.SEG_CHORD_REST, id)
+    ctx.rtick = ctx.rtick.add(s.actual_ticks(id)).reduced()
+}
