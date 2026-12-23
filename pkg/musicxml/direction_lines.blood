@@ -17,8 +17,19 @@ priv fn plan_lines(mut plan: PartPlan, d: Document, direction: u64, at: ms_score
             let point = DirectionPoint { bar: plan.offsets.len() - 1, tag: plan.tags.len(), node, at }
             if d.named(node, "octave-shift") { plan.shifts.push(point) }
             else if d.named(node, "pedal") { plan.pedals.push(point) }
+            else if d.named(node, "wedge") { plan.wedges.push(point) }
         }
     }
+}
+
+// Numbered direction stops can occur in a voice serialized before the
+// start voice. Pair them without allocating an incomplete spanner.
+priv fn pair_line(mut slots: [Option<DirectionPoint>; 16], d: Document, point: DirectionPoint, stop: bool) -> Option<(DirectionPoint, DirectionPoint)> {
+    let slot = line_slot(d, point.node) ?? return .None
+    let .Some(prev) = slots[slot] else { slots[slot] = .Some(point); return .None }
+    if stop == (d.attr(prev.node, "type") == "stop") { return .None }
+    slots[slot] = .None
+    .Some(if stop { (prev, point) } else { (point, prev) })
 }
 
 priv fn direction_staff(d: Document, plan: PartPlan, direction: u64, base: u64) -> u64 {
@@ -57,14 +68,100 @@ priv fn begin_line(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     begin(mut w, "direction-type")
 }
 
-priv fn end_line(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, staff: u64, start: bool) {
+priv fn direction_offset(mut w: Writer, staff: u64, offset: i64, rehearsal: bool = false) {
+    if offset != 0 {
+        opening(mut w, if rehearsal { "offset" } else { "offset sound=\"yes\"" })
+        content(mut w, "offset", "$offset")
+    }
+    if staff != 0 { integer(mut w, "staff", staff.to_i64()) }
+}
+
+priv fn end_line(mut w: Writer, staff: u64, offset: i64) {
+    w.buf.push_str("/>\n")
+    end(mut w, "direction-type")
+    direction_offset(mut w, staff, offset)
+    end(mut w, "direction")
+}
+
+priv fn line_attributes(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, start: bool) {
     write_color(mut w, s.color(id))
     if start { mark_position(mut w, s, id) }
     else if w.geo.line_ends.lookup(id) is .Some(dx) { attribute(mut w, "relative-x", tenths(dx)) }
-    w.buf.push_str("/>\n")
-    end(mut w, "direction-type")
-    if staff != 0 { integer(mut w, "staff", staff.to_i64()) }
-    end(mut w, "direction")
+}
+
+priv fn direction_line(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    s.kind(id) is .Ottava | .Pedal || (s.kind(id) is .Hairpin && s.hairpin_type(id) is .CrescHairpin | .DimHairpin)
+}
+
+// findTrackForAnnotations chooses the first voice at the tick on this
+// staff, never a chord on some other staff sharing the segment.
+priv fn first_on_staff(s: ms_score.Score, m: ms_score.ItemId, at: ms_score.Fraction, staff: u64) -> ms_score.ItemId {
+    let seg = s.find_segment(m, ms_score.SEG_CHORD_REST, at)
+    if seg.ok() {
+        let first = staff * ms_score.VOICES
+        for track in first..first + ms_score.VOICES {
+            let cr = s.el(seg, track)
+            if cr.ok() { return cr }
+        }
+    }
+    ms_score.NO_ITEM
+}
+
+// Spanner::startSegment/endSegment: create a time anchor where no voice
+// starts a note, without splitting a sounding note. Trills can also end
+// off the grid when a grace-after stop contributes its written duration.
+priv fn anchor_lines(mut s: ms_score.Score) {
+    for i in 0..s.spanners.len() {
+        let id = s.spanners[i]
+        let trill = s.kind(id) is .Trill
+        if !trill && !direction_line(s, id) { continue }
+        let staff = s.staff_of(id)
+        for start in [true, false] {
+            if start && trill { continue }
+            let tick = if start { s.spanner(id).tick } else { s.spanner(id).tick2() }
+            let m = s.measure_at(tick)
+            if !m.ok() { continue }
+            let at = tick.sub(s.measure(m).tick).reduced()
+            if at.is_zero() || at >= s.measure(m).ticks || first_on_staff(s, m, at, staff).ok() { continue }
+            let time = s.get_segment(m, ms_score.SEG_TIME_TICK, at)
+            s.add_time_anchor(time, staff)
+        }
+    }
+}
+
+// spannerStop runs after the first chord/rest whose end equals the
+// endpoint, not necessarily the voice carrying the spanner's start.
+priv fn direction_anchor(s: ms_score.Score, tick: ms_score.Fraction, staff: u64, start: bool) -> ms_score.ItemId {
+    let m = s.measure_at(tick)
+    if !m.ok() { return ms_score.NO_ITEM }
+    let at = tick.sub(s.measure(m).tick).reduced()
+    let first = staff * ms_score.VOICES
+    if start {
+        let cr = first_on_staff(s, m, at, staff)
+        if cr.ok() { return cr }
+    } else {
+        let bar = if at.is_zero() { s.prev_measure(m) } else { m }
+        if bar.ok() {
+            let seg = s.first_segment(bar, ms_score.SEG_CHORD_REST)
+            let best = ms_score.NO_ITEM
+            let until = first + ms_score.VOICES
+            while seg.ok() && s.tick(seg) < tick {
+                for t in first..until {
+                    let cr = s.el(seg, t)
+                    if cr.ok() && s.tick(seg).add(s.actual_ticks(cr)) == tick {
+                        if t == first { return cr }
+                        best = cr
+                        until = t
+                        break
+                    }
+                }
+                seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+            }
+            if best.ok() { return best }
+        }
+    }
+    let time = s.find_segment(m, ms_score.SEG_TIME_TICK, at)
+    if time.ok() { s.el(time, first) } else { ms_score.NO_ITEM }
 }
 
 // Spanner starts follow the annotations at the onset, stops follow the
@@ -78,14 +175,8 @@ priv struct DirectionLine {
 
 priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId) {
     let span = s.spanner(id)
-    let m = s.measure_at(span.tick)
-    if !m.ok() { return }
-    let seg = s.find_segment(m, ms_score.SEG_CHORD_REST, span.tick.sub(s.measure(m).tick))
-    if !seg.ok() { return }
-    let from = s.el(seg, s.track(id))
-    let first = s.staff_of(id) * ms_score.VOICES
-    for t in first..first + ms_score.VOICES { if !from.ok() { from = s.el(seg, t) } }
-    let to = ending_chord(s, id)
+    let from = direction_anchor(s, span.tick, s.staff_of(id), true)
+    let to = direction_anchor(s, span.tick2(), s.staff_of(id), false)
     if !from.ok() || !to.ok() { return }
     for start in [true, false] {
         let cr = if start { from } else { to }
@@ -94,7 +185,7 @@ priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.It
     }
 }
 
-priv fn write_direction_lines(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, staff: u64, start: bool) {
+priv fn write_direction_lines(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, staff: u64, start: bool, offset: i64 = 0) {
     if w.geo.lines.is_empty() { return }
     let at = w.geo.line_heads.lookup(cr) ?? return
     while at != 0 {
@@ -102,6 +193,7 @@ priv fn write_direction_lines(mut w: Writer, s: ms_score.Score, cr: ms_score.Ite
         at = line.next
         if line.start != start || (!w.invisible && !s.is_visible(line.id)) { continue }
         if s.kind(line.id) is .Ottava { write_ottava(mut w, s, line.id, staff, start) }
-        else if s.kind(line.id) is .Pedal { write_pedal(mut w, s, line.id, staff, start) }
+        else if s.kind(line.id) is .Pedal { write_pedal(mut w, s, line.id, staff, start, offset) }
+        else if s.kind(line.id) is .Hairpin { write_wedge(mut w, s, line.id, staff, start, offset) }
     }
 }
