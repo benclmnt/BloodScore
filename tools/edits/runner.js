@@ -114,7 +114,9 @@ var OPS = {
     // a range of measures and of staves (0-based, "-" for the last), then an action
     "range-action": function(a) {
         var r = measureRange(parseInt(a[0]), parseInt(a[1])), last = a[3] === "-" ? curScore.nstaves : Math.min(parseInt(a[3]) + 1, curScore.nstaves)
-        curScore.selection.selectRange(r[0], r[1], Math.min(parseInt(a[2]), last - 1), last); cmd(a[4])
+        // The elements within a range are only looked up at the end of a command.
+        curScore.startCmd(); curScore.selection.selectRange(r[0], r[1], Math.min(parseInt(a[2]), last - 1), last); curScore.endCmd()
+        cmd(a[4])
     },
     // the first note of every Nth chord of the first voice of the first staff, one after the other, then an action on each
     "each-note-action": function(a) {
