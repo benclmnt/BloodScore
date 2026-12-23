@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares Guitar Pro imports with the reference's, but for what only a layout adds.
 
-usage: tools/gp.py [-v] [--gp-linked] [--gp-experimental] FILE...
+usage: tools/gp.py [-v] [-f] [--gp-linked] [--gp-experimental] FILE...
 
 Runs tools/compare.sh, which makes and names the references and our outputs, and compares again what isn't the same there.
 """
@@ -64,7 +64,7 @@ def normal(path):
 
 def main():
     verbose = "-v" in sys.argv
-    options = [a for a in sys.argv[1:] if a.startswith("--gp-")]
+    options = [a for a in sys.argv[1:] if a.startswith("--gp-") or a == "-f"]
     files = [a for a in sys.argv[1:] if a != "-v" and a not in options]
     subprocess.run([ROOT + "/tools/compare.sh", "mscx", *files], env=dict(os.environ, FLAGS=" ".join(options)), stdout=subprocess.DEVNULL)
     kind = "mscx" + "".join(options)
