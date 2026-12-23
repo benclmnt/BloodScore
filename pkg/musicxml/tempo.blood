@@ -1,17 +1,7 @@
 namespace ms_musicxml
 
-// MusicXmlParserDirection::metronome and TempoText::duration2tempoTextString.
-priv fn beat_text(dur: ms_score.Duration) -> str {
-    for beat in BEATS {
-        if beat.0 != dur.ty { continue }
-        let text = "<sym>${beat.1}</sym>"
-        if dur.dots > 0 { text.push("<sym>space</sym>") }
-        for _ in 0..dur.dots { text.push("<sym>metAugmentationDot</sym>") }
-        return text
-    }
-    ""
-}
-
+// MusicXmlParserDirection::metronome. Only a numeric rate implies BPM;
+// a pair of beat units with no sound is a displayed staff direction.
 priv fn metronome(d: Document, node: u64) -> (str, f64) {
     let first = ms_score.NO_DURATION
     let second = ms_score.NO_DURATION
@@ -21,13 +11,14 @@ priv fn metronome(d: Document, node: u64) -> (str, f64) {
             let ty = ms_score.DurationType.from_name(d.text(i)) ?? .VInvalid
             if !first.is_valid() { first.ty = ty } else if !second.is_valid() { second.ty = ty }
         } else if d.named(i, "beat-unit-dot") {
-            if second.is_valid() { second.dots = 1 } else if first.is_valid() { first.dots = 1 }
+            if second.is_valid() { second.dots = std.num.min(2, second.dots + 1) }
+            else if first.is_valid() { first.dots = std.num.min(2, first.dots + 1) }
         }
     }
     let rate = d.value(node, "per-minute")
-    let text = beat_text(first)
+    let text = first.beat_text()
     let bpm = 0.0
-    if second.is_valid() { text.push(" = ${beat_text(second)}") }
+    if second.is_valid() { text.push(" = ${second.beat_text()}") }
     else if !rate.is_empty() {
         text.push(" = $rate")
         if first.is_valid() { bpm = 4.0 * first.fraction().to_real() * (std.num.parse_f64(rate) ?? 0.0) }
@@ -38,35 +29,48 @@ priv fn metronome(d: Document, node: u64) -> (str, f64) {
 
 // A sound without a displayed direction still changes the playback map.
 // TempoText is a system annotation on track zero, even in a later part.
-priv fn import_tempo(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag) {
+priv fn import_tempo(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, plan: PartPlan, base: u64) {
     let node = tag.node
     let sound = if d.named(node, "sound") { node } else { d.child(node, "sound") }
     let bpm = std.num.parse_f64(d.attr(sound, "tempo")) ?? 0.0
     let metro: u64 = 0
-    let words = ""
+    let left = ""
+    let right = ""
     let it = d.children(node)
     while it.next(d) is .Some(i) {
         if !d.named(i, "direction-type") { continue }
-        let met = d.child(i, "metronome")
-        if met != 0 { metro = met }
-        words.push(d.value(i, "words"))
+        let items = d.children(i)
+        while items.next(d) is .Some(j) {
+            if d.named(j, "metronome") { metro = j }
+            else if d.named(j, "words") {
+                if metro == 0 { left.push(d.text(j)) } else { right.push(d.text(j)) }
+            }
+        }
     }
     if metro == 0 && bpm <= 0.0 { return }
     let (mark, inferred) = metronome(d, metro)
     if bpm <= 0.0 { bpm = inferred }
-    if !(bpm > 0.0 && bpm < 1.0e6) { return }
+    let playback = bpm > 0.0 && bpm < 1.0e6
+    if !playback && mark.is_empty() { return }
     let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tag.at)
-    if s.child(seg, .TempoText).ok() { return }
-    let id = s.create(.TempoText, 0)
-    s.put(id, .Tempo, .Real(bpm / 60.0))
-    if d.attr(node, "placement") == "below" { s.put(id, .Placement, .Int(ms_score.PlacementV.Below.to_int())) }
-    let hidden = words.is_empty() && mark.is_empty()
-    let text = rich_literal(words)
+    if playback && s.child(seg, .TempoText).ok() { return }
+    let system = d.attr(node, "system") == "only-top"
+    let local = staff_index(plan, d.number(node, "staff", 1)) ?? 0
+    let track = if playback || system { 0 } else { (base + if local < plan.staves { local } else { 0 }) * ms_score.VOICES }
+    let id = s.create(if playback { .TempoText } else if system { .SystemText } else { .StaffText }, track)
+    if playback { s.put(id, .Tempo, .Real(bpm / 60.0)) }
+    let placement = d.attr(node, "placement")
+    if placement == "below" { s.put(id, .Placement, .Int(ms_score.PlacementV.Below.to_int())) }
+    else if placement == "above" { s.put(id, .Placement, .Int(ms_score.PlacementV.Above.to_int())) }
+    let hidden = left.is_empty() && right.is_empty() && mark.is_empty()
+    let text = rich_literal(left)
     if hidden {
-        text = "${beat_text(ms_score.Duration.new(.VQuarter, 0))} = ${ms_mscx.real_text(bpm)}"
+        text = "${ms_score.Duration.new(.VQuarter, 0).beat_text()} = ${ms_mscx.real_text(bpm)}"
     } else {
+        if playback && !left.is_empty() && !left.ends_with(" ") && !mark.is_empty() { text.push(" ") }
         text.push(mark)
-        if inferred == bpm { s.put(id, .TempoFollowText, .Bool(true)) }
+        text.push(rich_literal(right))
+        if playback && inferred == bpm { s.put(id, .TempoFollowText, .Bool(true)) }
     }
     if hidden || d.attr(metro, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
     read_color(mut s, id, d.attr(metro, "color"))
@@ -74,19 +78,56 @@ priv fn import_tempo(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag
     s.add(seg, id)
 }
 
-priv fn tempo_duration(value: str) -> ms_score.Duration {
-    let result = ms_score.NO_DURATION
-    for c in value.chars() {
-        if c == ' ' { continue }
-        let name = ms_draw.symbol_of_code(c).name()
-        if name == "metAugmentationDot" && result.is_valid() { result.dots += 1; continue }
-        if result.is_valid() { return ms_score.NO_DURATION }
-        for beat in BEATS {
-            if name == beat.1 { result.ty = beat.0; break }
+priv struct Metro {
+    start: u64
+    end: u64
+    first: ms_score.Duration
+    second: ms_score.Duration = ms_score.NO_DURATION
+    rate: str = ""
+    parens: bool = false
+}
+
+priv fn skip_space(chars: [std.text.Char], start: u64) -> u64 {
+    let i = start
+    while i < chars.len() && chars[i] is ' ' | '\t' | '\n' { i += 1 }
+    i
+}
+
+priv fn digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
+
+// findMetronome: locate a beat inside ordinary words, optionally followed
+// by an equation and enclosed in parentheses. Offsets count characters, not
+// bytes: both SMuFL glyphs and non-BMP text can straddle fragment boundaries.
+priv fn find_metronome(chars: [std.text.Char]) -> Option<Metro> {
+    for i in 0..chars.len() {
+        let .Some((beat, end)) = ms_score.Duration.beat_at(chars, i) else { continue }
+        let mark = Metro { start: i, end, first: beat }
+        let eq = skip_space(chars, end)
+        if eq < chars.len() && chars[eq] == '=' {
+            let start = skip_space(chars, eq + 1)
+            if ms_score.Duration.beat_at(chars, start) is .Some(other) {
+                mark.second = other.0
+                mark.end = other.1
+            } else {
+                let at = start
+                while at < chars.len() && digit(chars[at]) { at += 1 }
+                if at == start { return .None }
+                if at + 1 < chars.len() && (chars[at] is '.' | ',') && digit(chars[at + 1]) {
+                    at += 1
+                    while at < chars.len() && digit(chars[at]) { at += 1 }
+                }
+                for j in start..at { std.text.push_char(mut mark.rate, chars[j]) }
+                mark.end = at
+            }
         }
-        if !result.is_valid() { return ms_score.NO_DURATION }
+        if mark.start > 0 && chars[mark.start - 1] == '(' && mark.end < chars.len() && chars[mark.end] == ')' {
+            mark.start -= 1
+            mark.end += 1
+            mark.parens = true
+        }
+        return .Some(move mark)
     }
-    result
+    .None
 }
 
 priv fn write_beat(mut w: Writer, d: ms_score.Duration) {
@@ -94,22 +135,57 @@ priv fn write_beat(mut w: Writer, d: ms_score.Duration) {
     for _ in 0..d.dots { empty(mut w, "beat-unit-dot") }
 }
 
-priv fn write_metronome(mut w: Writer, value: str, color: ms_score.Color) -> bool {
-    let parens = value.starts_with("(") && value.ends_with(")")
-    let body: view str = if parens { value[1..value.len() - 1] } else { value }
-    let eq = body.find("=") ?? return false
-    let beat = tempo_duration(body[0..eq].trim())
-    if !beat.is_valid() { return false }
-    let rate = body[eq + 1..body.len()].trim()
-    let second = tempo_duration(rate)
+// MScoreTextToMusicXml::split: preserve fragment styles on either side.
+priv fn word_range(lines: [ms_score.TextBlock], start: u64, end: u64) -> Vec<ms_score.TextBlock> {
+    let out: Vec<ms_score.TextBlock> = []
+    let pos: u64 = 0
+    for line in lines {
+        let block = ms_score.TextBlock {}
+        for f in line.fragments {
+            let text = ""
+            for c in f.text.chars() {
+                if pos >= start && pos < end { std.text.push_char(mut text, c) }
+                pos += 1
+            }
+            if !text.is_empty() { block.fragments.push(ms_score.TextFragment { format: f.format.clone(), text: move text }) }
+        }
+        if line.eol { block.eol = pos >= start && pos < end; pos += 1 }
+        if !block.fragments.is_empty() || block.eol { out.push(move block) }
+        if pos >= end { break }
+    }
+    out
+}
+
+priv fn write_words(mut w: Writer, style: ms_score.Style, lines: [ms_score.TextBlock], color: ms_score.Color) {
+    begin(mut w, "direction-type")
+    opening(mut w, "words")
+    write_color(mut w, color)
+    fragments(mut w, style, "words", lines)
+    end(mut w, "direction-type")
+}
+
+priv fn words_metronome(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    let format = ms_layout.TextStyle.from_item(s, id)
+    let lines = ms_score.parse_rich_text(s.get_str(id, .Text), format.base)
+    let text = ms_score.plain_text(lines)
+    let chars: Vec<std.text.Char> = []
+    for c in text.chars() { chars.push(c) }
+    let color = s.color(id)
+    let .Some(mark) = find_metronome(chars) else {
+        write_words(mut w, s.style, lines, color)
+        return
+    }
+    if mark.start > 0 { write_words(mut w, s.style, word_range(lines, 0, mark.start), color) }
+    begin(mut w, "direction-type")
     opening(mut w, "metronome")
-    attribute(mut w, "parentheses", if parens { "yes" } else { "no" })
+    attribute(mut w, "parentheses", if mark.parens { "yes" } else { "no" })
     write_color(mut w, color)
     enter(mut w)
-    write_beat(mut w, beat)
-    if second.is_valid() { write_beat(mut w, second) } else { optional_leaf(mut w, "per-minute", rate) }
+    write_beat(mut w, mark.first)
+    if mark.second.is_valid() { write_beat(mut w, mark.second) } else { optional_leaf(mut w, "per-minute", mark.rate) }
     end(mut w, "metronome")
-    true
+    end(mut w, "direction-type")
+    if mark.end < chars.len() { write_words(mut w, s.style, word_range(lines, mark.end, chars.len()), color) }
 }
 
 priv fn write_tempo(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, staff: u64, offset: i64) {
@@ -117,29 +193,22 @@ priv fn write_tempo(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, staff
     if visible {
         opening(mut w, "direction")
         attribute(mut w, "placement", if s.is_above(id) { "above" } else { "below" })
-        attribute(mut w, "system", "only-top")
+        if !(s.kind(id) is .StaffText) { attribute(mut w, "system", "only-top") }
         enter(mut w)
-        let format = ms_layout.style_format(s.style, .Tempo)
-        let lines = ms_score.parse_rich_text(s.get_str(id, .Text), format)
-        let value = ms_score.plain_text(lines)
-        begin(mut w, "direction-type")
-        if !write_metronome(mut w, value.trim(), s.color(id)) {
-            opening(mut w, "words")
-            write_color(mut w, s.color(id))
-            fragments(mut w, s.style, "words", lines)
-        }
-        end(mut w, "direction-type")
+        words_metronome(mut w, s, id)
         if offset != 0 {
             opening(mut w, "offset sound=\"yes\"")
             content(mut w, "offset", "$offset")
         }
         if staff != 0 { integer(mut w, "staff", staff.to_i64()) }
     }
-    // Tempo values like 1.53333 beats/sec must round to 92, not 91.9998.
-    let bpm = (s.get_real(id, .Tempo) * 6000.0).round() / 100.0
-    opening(mut w, "sound")
-    attribute(mut w, "tempo", ms_mscx.real_text(bpm))
-    w.buf.push_str("/>\n")
+    if s.kind(id) is .TempoText {
+        // Tempo values like 1.53333 beats/sec must round to 92, not 91.9998.
+        let bpm = (s.get_real(id, .Tempo) * 6000.0).round() / 100.0
+        opening(mut w, "sound")
+        attribute(mut w, "tempo", ms_mscx.real_text(bpm))
+        w.buf.push_str("/>\n")
+    }
     if visible { end(mut w, "direction") }
 }
 
@@ -148,4 +217,19 @@ test "metronome rate, dotted duration and parentheses survive the score model" {
     assert s.tempo.tempo(0) == 1.5
     let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
     assert text.contains("<metronome parentheses=\"yes\">") && text.contains("<beat-unit-dot/>") && text.contains("<sound tempo=\"90\"/>")
+}
+
+test "testTempo1: metric modulation stays visible without changing playback" {
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><direction placement='above'><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><beat-unit>half</beat-unit><beat-unit-dot/></metronome></direction-type></direction><note><rest measure='yes'/><duration>4</duration></note></measure></part></score-partwise>")?
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.contains("<direction placement=\"above\">") && !text.contains("<sound ")
+    assert text.contains("<beat-unit>quarter</beat-unit>") && text.contains("<beat-unit>half</beat-unit>") && text.split("<beat-unit-dot/>").len() == 3
+}
+
+test "testTempo1: words and dotted-quarter form separate direction types" {
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><direction><direction-type><words>Largo </words></direction-type><direction-type><metronome><beat-unit>quarter</beat-unit><beat-unit-dot/><per-minute>40</per-minute></metronome></direction-type><direction-type><words> très lent</words></direction-type></direction><note><rest measure='yes'/><duration>4</duration></note></measure></part></score-partwise>")?
+    let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert text.split("<direction-type>").len() == 4
+    assert text.contains(">Largo </words>") && text.contains("> très lent</words>") && text.contains("<per-minute>40</per-minute>")
+    assert text.contains("<sound tempo=\"60\"/>")
 }
