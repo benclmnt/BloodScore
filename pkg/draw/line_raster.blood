@@ -1,0 +1,190 @@
+namespace ms_draw
+
+// QRasterPaintEngine::stroke routes LinesHint (including a two-element
+// QPainterPath) to QRasterizer::rasterizeLine, not the gray path raster.
+// Corners snap DOWN to 26.6. Each side then walks two edges at 16.16,
+// accumulating a truncated slope from the first scanline of each edge.
+priv const SC_ONE: i64 = 65536
+
+@derive(Copy)
+priv struct LineEdge {
+    top: i64, bottom: i64, row: i64, x: i64, slope: i64, inverse: i64
+}
+
+@derive(Copy)
+priv struct LineSlice {
+    height: i64 = 0, left: i64 = 0, right: i64 = 0, slope: i64 = 0, inverse: i64 = 0
+}
+
+priv fn snap_corner(p: ms_geom.Point) -> ms_geom.Point {
+    ms_geom.Point.new((p.x * 64.0).floor() / 64.0, (p.y * 64.0).floor() / 64.0)
+}
+
+priv fn line_edge(a: ms_geom.Point, b: ms_geom.Point) -> LineEdge {
+    let row = std.num.max(a.y.floor(), 0.0)
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let slope = if dy == 0.0 { 0.0 } else { dx / dy }
+    let inverse = if slope == 0.0 { 0.0 } else { 1.0 / slope }
+    LineEdge {
+        top: (a.y * 65536.0).to_i64(), bottom: (b.y * 65536.0).to_i64(), row: row.to_i64(),
+        x: ((a.x + (row - a.y) * slope) * 65536.0).to_i64(),
+        slope: (slope * 65536.0).to_i64(), inverse: (inverse * 65536.0).to_i64()
+    }
+}
+
+priv fn line_slice(edge: LineEdge, y: i64) -> LineSlice {
+    let top = std.num.max(edge.top - y * SC_ONE, 0)
+    let bottom = std.num.min(SC_ONE, edge.bottom - y * SC_ONE)
+    if bottom <= top { return LineSlice {} }
+    let base = edge.x + (y - edge.row) * edge.slope
+    let a = base + ((edge.slope * top) >> 16)
+    let b = base + ((edge.slope * bottom) >> 16)
+    LineSlice { height: bottom - top, left: std.num.min(a, b), right: std.num.max(a, b), slope: edge.slope, inverse: edge.inverse }
+}
+
+// intersectPixelFP: area to the left of the edge inside this pixel.
+// Keep the half-width truncations before multiplication, as in Qt.
+priv fn left_area(s: LineSlice, x: i64) -> i64 {
+    if s.height == 0 || s.right <= x { return 0 }
+    let end = x + SC_ONE
+    if s.left >= end { return s.height }
+    if s.left >= x && s.right <= end {
+        return (s.height * (s.left - x + ((s.right - s.left) >> 1))) >> 16
+    }
+    let positive = s.slope > 0
+    let y = ((x - if positive { s.left } else { s.right }) * s.inverse) >> 16
+    let z = y + s.inverse
+    if s.left >= x {
+        let h = if positive { z } else { s.height - z }
+        return s.height - ((((end - s.left) >> 1) * h) >> 16)
+    }
+    if s.right <= end {
+        let h = if positive { s.height - y } else { y }
+        return (((s.right - x) >> 1) * h) >> 16
+    }
+    if positive { s.height - z + ((z - y) >> 1) } else { z + ((y - z) >> 1) }
+}
+
+priv fn line_quad(mut r: Raster, top: ms_geom.Point, left: ms_geom.Point, right: ms_geom.Point, bottom: ms_geom.Point, color: u32) {
+    let al = line_edge(top, left)
+    let bl = line_edge(left, bottom)
+    let ar = line_edge(top, right)
+    let br = line_edge(right, bottom)
+    let start = std.num.max(top.y.floor(), 0.0).to_i64()
+    let end = std.num.min(r.height.to_f64(), bottom.y.ceil()).to_i64()
+    r.cursor = 0
+    for y in start..end {
+        let l1 = line_slice(al, y)
+        let l2 = line_slice(bl, y)
+        let r1 = line_slice(ar, y)
+        let r2 = line_slice(br, y)
+        let lo = if l1.height == 0 { l2.left } else if l2.height == 0 { l1.left } else { std.num.min(l1.left, l2.left) }
+        let hi = if r1.height == 0 { r2.right } else if r2.height == 0 { r1.right } else { std.num.max(r1.right, r2.right) }
+        let row = y.to_u64() * r.stride + 1
+        for col in std.num.max(lo >> 16, 0)..std.num.min(r.width.to_i64(), (hi + SC_ONE - 1) >> 16) {
+            let x = col * SC_ONE
+            let area = left_area(r1, x) + left_area(r2, x) - left_area(l1, x) - left_area(l2, x)
+            let alpha = (255 * std.num.clamp(area, 0, SC_ONE)) >> 16
+            if alpha > 0 { blend(mut r, row + col.to_u64() * 4, color, alpha.to_u32()) }
+        }
+    }
+}
+
+// Clip the extended centreline to the device enlarged by its normal.
+// Snapping the old corners instead changes the slope even on visible rows.
+priv fn clip_axis(mut x: f64, mut y: f64, mut u: f64, mut v: f64, lo: f64, hi: f64) -> bool {
+    if x < lo || x > hi {
+        if x < lo && u <= lo || x > hi && u >= hi { return false }
+        let edge = std.num.clamp(x, lo, hi)
+        y += (v - y) / (u - x) * (edge - x)
+        x = edge
+    }
+    if u < lo || u > hi {
+        let edge = std.num.clamp(u, lo, hi)
+        v += (v - y) / (u - x) * (edge - u)
+        u = edge
+    }
+    true
+}
+
+priv fn raster_line(mut r: Raster, t: ms_geom.Transform, pen: Pen, a: ms_geom.Point, b: ms_geom.Point) -> bool {
+    if pen.style != 1 || pen.cap > 16 || pen.width <= 0.0 { return false }
+    let scale = max_scale(t)
+    if t.m11.abs() != t.m22.abs() || t.m12.abs() != t.m21.abs() || t.m11 * t.m21 + t.m12 * t.m22 != 0.0 { return false }
+    let p = t.map(a)
+    let q = t.map(b)
+    let half = pen.width * scale * 0.5
+    // Bound fixed point products for out-of-range input. The ordinary
+    // path rasterizer clips in floating point before converting indices.
+    if !(p.x.abs() + p.y.abs() + q.x.abs() + q.y.abs() + 2.0 * half < 4194304.0) || half <= 0.5 { return false }
+    let d = q.sub(p)
+    let len = d.dot(d).sqrt()
+    if len == 0.0 { return false }
+    let along = d.mul(half / len)
+    if pen.cap == 16 {
+        p = p.sub(along)
+        q = q.add(along)
+    }
+    let dx = along.y.abs()
+    let dy = along.x.abs()
+    if !clip_axis(mut p.x, mut p.y, mut q.x, mut q.y, -dx, r.width.to_f64() + dx) ||
+       !clip_axis(mut p.y, mut p.x, mut q.y, mut q.x, -dy, r.height.to_f64() + dy) { return true }
+    if p.y > q.y { std.mem.swap(mut p, mut q) }
+    if q.y - p.y < 1.0 / 64.0 {
+        raster_rect(mut r, .{ x: p.x, y: p.y - half }, .{ x: q.x, y: p.y + half }, pen.color)
+    } else if (q.x - p.x).abs() < 1.0 / 64.0 {
+        raster_rect(mut r, .{ x: p.x - half, y: p.y }, .{ x: p.x + half, y: q.y }, pen.color)
+    } else {
+        let perp = ms_geom.Point.new(dx, if p.x < q.x { -dy } else { dy })
+        let u = snap_corner(p.add(perp))
+        let v = snap_corner(p.sub(perp))
+        let w = snap_corner(q.add(perp))
+        let z = snap_corner(q.sub(perp))
+        if p.x < q.x { line_quad(mut r, u, v, w, z, pen.color) }
+        else { line_quad(mut r, v, z, u, w, pen.color) }
+    }
+    true
+}
+
+test "Qt LinesHint: sloped edges in both directions, clip and axis cases" {
+    let book = FontBook.new()
+    let cases: Vec<(f64, f64, f64, f64, u32)> = [
+        (98.1, 114.3, 39.217, 11.11, 0x506f65ee), (11.2, 88.21, 100.4, 56.1, 0x41991d8e),
+        (130.125, 9.36, 9.545, 80.4, 0xee8a3da9), (-4.612, 14.312, 76.8, 137.0, 0x59447776),
+        (122.15, -3.312, 30.33, 109.0, 0x17c2bfe8), (20.58, 70.9, 28.17, 63.19, 0x89de45fa),
+        (124.3, 101.0, 5.2, 101.0, 0xb60e91e6), (71.25, 119.5, 71.25, -1.0, 0x065ad049)
+    ]
+    for (x, y, u, v, expected) in cases {
+        let p = Painter.new("pngwriter")
+        p.set_pen(Pen { width: 13.23 })
+        let path = Path.new()
+        path.move_to(x, y)
+        path.line_to(u, v)
+        p.draw_path(path)
+        let r = render_page(p, PngOptions { width: 136.0, height: 120.0 }, mut book)?
+        assert std.hash.crc32(r.pixels) == expected
+    }
+}
+
+test "Qt LinesHint: a straight fall path differs from the same polyline" {
+    let book = FontBook.new()
+    let a = ms_geom.Point.new(12.125, 12.62)
+    let b = ms_geom.Point.new(111.325, 95.286)
+    let cases: Vec<(u8, u32, u32)> = [(0, 0xac40b564, 0x4c033b98), (16, 0xadd75c6f, 0x2718d3ab), (32, 0x9b31e015, 0x9b31e015)]
+    for (cap, line, poly) in cases {
+        for as_path in [false, true] {
+            let p = Painter.new("pngwriter")
+            p.set_pen(Pen { width: 13.23, cap })
+            p.set_brush(Brush { style: 0 })
+            if as_path {
+                let path = Path.new()
+                path.move_to(a.x, a.y)
+                path.line_to(b.x, b.y)
+                p.draw_path(path)
+            } else { p.draw_line(a, b) }
+            let r = render_page(p, PngOptions { width: 136.0, height: 120.0 }, mut book)?
+            assert std.hash.crc32(r.pixels) == if as_path { line } else { poly }
+        }
+    }
+}
