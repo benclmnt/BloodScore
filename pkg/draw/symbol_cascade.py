@@ -61,7 +61,12 @@ def probe(mscore, primary):
         env['QT_HASH_SEED'] = '0'
         subprocess.run([mscore, '-F', '-t', '-j', batch], env=env, check=True)
         for i, job in zip(primary, jobs):
-            choices = dict(font_codes(Path(job['out']).read_bytes()))
+            # Two fonts can emit the same ToUnicode destination for different
+            # inputs. Keep both until we recover their aliases from the cmap.
+            choices = defaultdict(set)
+            for code, name in font_codes(Path(job['out']).read_bytes()):
+                if code:
+                    choices[code].add(name)
             assert len(choices) > 1000, (i, len(choices))
             yield i, choices
 
@@ -69,7 +74,9 @@ def probe(mscore, primary):
 def system_faces(root):
     for filename in ('Menlo.ttc', 'LucidaGrande.ttc', 'Helvetica.ttc', 'ヒラギノ角ゴシック W3.ttc',
                      'ヒラギノ角ゴシック W6.ttc', 'ヒラギノ明朝 ProN.ttc', 'Supplemental/Apple Chancery.ttf',
-                     'Supplemental/Arial Unicode.ttf'):
+                     'Supplemental/Arial Unicode.ttf', 'AppleSDGothicNeo.ttc', 'MuktaMahee.ttc',
+                     'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
+                     'Supplemental/Songti.ttc', 'NotoNastaliq.ttc'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -82,6 +89,23 @@ def system_faces(root):
 
 def is_text_face(name, cmap):
     return name != 'Campania' and all(c in cmap for c in range(65, 91))
+
+
+def recover_aliases(choices, font, name, selected):
+    # Qt maps a glyph to just one scalar: Kaiti's U+22EF becomes U+2026,
+    # Lucida Grande's circled P becomes U+2117. In the latter case the real
+    # U+2117 can be from another face (Helvetica for MuseJazz Text).
+    cmap = font.getBestCmap()
+    symbols = [(c, cmap[c]) for block in BLOCKS for c in block if c in cmap]
+    for row in choices.values():
+        codes = {cmap[c]: c for c, names in row.items() if name in names and c in cmap}
+        for c, glyph in symbols:
+            if c not in row and glyph in codes:
+                row[c].add(name)
+                selected.add(c)
+                original = row[codes[glyph]]
+                if len(original) > 1:
+                    original.remove(name)
 
 
 def cascade(mscore, paths, fallbacks):
@@ -98,15 +122,17 @@ def cascade(mscore, paths, fallbacks):
     borrowed = set()
     selected = defaultdict(set)
     for i, row in choices.items():
-        for code, name in row.items():
-            if name in known and known[name] != i and any(code in block for block in BLOCKS):
-                borrowed.add(name)
-            selected[name].add(code)
+        for code, names in row.items():
+            for name in names:
+                if name in known and known[name] != i and any(code in block for block in BLOCKS):
+                    borrowed.add(name)
+                selected[name].add(code)
     members = {}
     index = {name: known[name] for name in sorted(borrowed)}
     for file, blocks in fallbacks.items():
         font = TTFont(file)
         name = font['name'].getDebugName(6)
+        recover_aliases(choices, font, name, selected[name])
         index[name] = len(paths)
         members[len(paths)] = (0, selected[name] | {c for a, b in blocks for c in range(a, b + 1)})
         paths.append((font['name'].getBestFamilyName(), '', '', file))
@@ -114,26 +140,19 @@ def cascade(mscore, paths, fallbacks):
         name = font['name'].getDebugName(6)
         if name not in selected:
             continue
-        # Qt ToUnicode uses one canonical scalar per glyph. Recover aliases
-        # like Kaiti's U+22EF (same glyph as U+2026) from the actual cmap.
-        cmap = font.getBestCmap()
-        for row in choices.values():
-            glyphs = {cmap[c] for c, ps in row.items() if ps == name and c in cmap}
-            for block in BLOCKS:
-                for c in block:
-                    if c not in row and cmap.get(c) in glyphs:
-                        row[c] = name
-                        selected[name].add(c)
+        recover_aliases(choices, font, name, selected[name])
         index[name] = len(paths)
         members[len(paths)] = (member, selected[name])
-        bold = font['head'].macStyle & 1 or font['OS/2'].usWeightClass >= 600
+        bold = font['head'].macStyle & 1 or ('OS/2' in font and font['OS/2'].usWeightClass >= 600)
         italic = font['head'].macStyle & 2
         paths.append((font['name'].getBestFamilyName(), 'true' if bold else '', 'true' if italic else '', file))
     rows = defaultdict(list)
-    for i, choices_for_face in choices.items():
+    bias = ord('#')  # First printable ASCII byte after the string delimiter.
+    for i, options in choices.items():
+        choices_for_face = {c: name for c, (name,) in options.items()}
         # Printable ASCII: one byte per BMP symbol. A zero means primary
         # coverage or an engine whose outlines we don't support yet.
-        row = ''.join(chr(64 + index.get(choices_for_face.get(c), -1)) for block in BLOCKS for c in block)
+        row = ''.join(chr(bias + 1 + index.get(choices_for_face.get(c), -1)) for block in BLOCKS for c in block)
         assert row.isascii() and max(row) <= '~'
         rows[row].append(i)
     lines = [f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
@@ -146,5 +165,5 @@ def cascade(mscore, paths, fallbacks):
     lines += ['    else { return 0 }', '    let row = match primary {']
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
-    lines += ['        _ => return 0', '    }', '    row.byte(pos.to_u64()) - 63', '}']
+    lines += ['        _ => return 0', '    }', f'    row.byte(pos.to_u64()) - {bias}', '}']
     return members, lines, sorted(index.values())

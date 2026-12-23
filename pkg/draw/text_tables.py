@@ -671,8 +671,8 @@ def generate(module, fonts, pack, signed):
                 offset += len(entry)
         if not fallback:
             by_family[name][(bold == 'true', italic == 'true')] = ident
-        os2 = font['OS/2']
-        heights = (os2.sTypoAscender, -os2.sTypoDescender, os2.sTypoLineGap)
+        os2 = font.get('OS/2')  # AppleMyungjo has only hhea metrics.
+        heights = (os2.sTypoAscender, -os2.sTypoDescender, os2.sTypoLineGap) if os2 else ()
         if not any(heights[:2]):
             heights = (raw.ascent(), raw.descent(), raw.leading())
         metrics = (*heights, raw.xHeight(), raw.capHeight())
