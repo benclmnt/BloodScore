@@ -1,0 +1,318 @@
+/// The handles of a selected slur, tie or line, and what dragging them does (`SlurSegment::dragGrip`,
+/// `TieSegment::dragGrip`, `LineSegment::dragGrip`).
+namespace studio
+
+@derive(Copy, Eq, Show)
+pub enum Handle {
+    Start
+    /// What a curve bends to, and what is between.
+    Bezier1
+    Shoulder
+    Bezier2
+    End
+    Whole
+}
+
+@derive(Copy)
+pub struct LineGrip {
+    pub what: Handle
+    /// On the canvas.
+    pub at: ms_geom.Point
+    /// Which part of the line it is on, of how many.
+    pub no: u64
+    pub count: u64
+    /// Where the part starts and ends if the user moved neither; for lines.
+    from: ms_geom.Point = ms_geom.Point {}
+    to: ms_geom.Point = ms_geom.Point {}
+}
+
+fn LineGrip.is_outer(g: LineGrip) -> bool { g.what is .Start && g.no == 0 || g.what is .End && g.no + 1 == g.count }
+
+/// A handle being dragged. Both ends of a line stay where they are on the canvas, but for what the pointer moves,
+/// also when one hangs on something new; what the score keeps is how far they are from where they would be.
+@derive(Copy)
+pub struct GripDrag {
+    item: ms_score.ItemId
+    grip: LineGrip
+    /// Where the pointer was when this began.
+    from: ms_geom.Point
+    /// Curves: what the user had moved the point by, and for the middle the second one.
+    off: ms_geom.Point = ms_geom.Point {}
+    off2: ms_geom.Point = ms_geom.Point {}
+    /// Lines: where the ends were.
+    a: ms_geom.Point = ms_geom.Point {}
+    b: ms_geom.Point = ms_geom.Point {}
+}
+
+/// The handles of an item on the canvas; none for what isn't a line.
+pub fn line_grips(d: Doc, id: ms_score.ItemId) -> Vec<LineGrip> {
+    let s: view ms_score.Score = d.editor.s()
+    let l: view ms_layout.Layout = d.pages.layout
+    let kind = s.kind(id)
+    let out: Vec<LineGrip> = []
+    if !kind.is_spanner() || kind is .GuitarBend | .GuitarBendHold | .Lyricsline | .PartialLyricsline | .LaissezVib | .TappingHalfSlur { return out }
+    let q = s.spanner(id)
+    let .Some(first) = l.bar_at(q.tick) else { return out }
+    let .Some((page, from)) = l.place_of(first) else { return out }
+    let no: u64 = 0
+    for i in from..l.systems.len() {
+        while i >= l.pages[page].last { page += 1 }
+        let v = l.systems[i]
+        if v.frame { continue }
+        if i > from && l.bars[v.first_measure(l)].tick > q.tick2() { break }
+        let shown = false
+        for k in 0..v.marks.list.len() {
+            let m = v.marks.list[k]
+            if m.item != id { continue }
+            let at = v.mark_origin(m).add(d.view.canvas.page_at(page))
+            match m.ink {
+                .Arc(n) => {
+                    shown = true
+                    let (over, under) = (v.marks.arcs[n].outer, v.marks.arcs[n].inner)
+                    let (b1, b2) = (middle(over.p2, under.p3), middle(over.p3, under.p2))
+                    for (what, p) in [(Handle.Start, over.p1), (.End, over.p4), (.Bezier1, b1), (.Bezier2, b2), (.Shoulder, middle(b1, b2)), (.Whole, middle(over.p1, over.p4))] {
+                        out.push(LineGrip { what, at: p.add(at), no, count: 0 })
+                    }
+                }
+                .Span(n) => {
+                    shown = true
+                    let x = v.marks.spans[n]
+                    let start = at.sub(m.pos)
+                    for (what, p) in [(Handle.Start, at), (.End, at.add(x.to)), (.Whole, at.add(x.to.mul(0.5)))] {
+                        out.push(LineGrip { what, at: p, no, count: 0, from: start, to: start.add(x.reach) })
+                    }
+                }
+                _ => {}
+            }
+        }
+        if shown || no > 0 || i == from { no += 1 }
+        if l.bars[v.last - 1].end_tick() > q.tick2() { break }
+    }
+    let count: u64 = 0
+    for g in out { count = std.num.max(count, g.no + 1) }
+    for g in mut out { g.count = count }
+    out
+}
+
+priv fn middle(a: ms_geom.Point, b: ms_geom.Point) -> ms_geom.Point { a.add(b).mul(0.5) }
+
+/// The box a handle is drawn as.
+fn Doc.grip_box(d: Doc, g: LineGrip) -> ms_geom.Rect {
+    let side = GRIP / d.view.scale
+    ms_geom.Rect { x: g.at.x - side * 0.5, y: g.at.y - side * 0.5, w: side, h: side }
+}
+
+/// The handle of the selected line at a point.
+fn Doc.grip_at(d: Doc, at: ms_geom.Point) -> Option<LineGrip> {
+    let id = d.editor.view.sel.single()
+    if !id.ok() { return .None }
+    let best: Option<LineGrip> = .None
+    let near = (GRIP * 0.5 + 2.0) / d.view.scale
+    for g in line_grips(d, id) {
+        let far = std.num.max((g.at.x - at.x).abs(), (g.at.y - at.y).abs())
+        if far > near { continue }
+        near = far
+        best = .Some(g)
+    }
+    best
+}
+
+/// Starts to drag a handle, within an action that has begun.
+fn App.begin_grip(mut s: App, g: LineGrip) -> GripDrag {
+    let ix = s.active
+    let id = s.docs[ix].editor.view.sel.single()
+    s.docs[ix].hold(id, g, s.pressed.at)
+}
+
+/// Takes hold of a handle where it is now.
+priv fn Doc.hold(d: Doc, id: ms_score.ItemId, g: LineGrip, from: ms_geom.Point) -> GripDrag {
+    let s: view ms_score.Score = d.editor.s()
+    let part = ms_layout.nth_part(s, id, ms_layout.segment_kind(s.kind(id)), g.no)
+    if !s.kind(id).is_line() {
+        let off = if part.ok() { s.get_point(part, curve_pid(g.what)) } else { ms_geom.Point {} }
+        let off2 = if part.ok() { s.get_point(part, .SlurUoff3) } else { off }
+        return GripDrag { item: id, grip: g, from, off, off2 }
+    }
+    let off = if part.ok() && s.is_set(part, .Offset) { s.get_point(part, .Offset) } else if s.default(id, .Offset) is .Point(p) { p } else { ms_geom.Point {} }
+    let off2 = if part.ok() { s.get_point(part, .Offset2) } else { ms_geom.Point {} }
+    let a = g.from.add(off.mul(s.offset_unit(id)))
+    GripDrag { item: id, grip: g, from, off, off2, a, b: a.add(g.to.sub(g.from)).add(off2.mul(s.style.spatium())) }
+}
+
+/// What a point of a curve is kept as; the middle one moves both that the curve bends to.
+priv fn curve_pid(h: Handle) -> ms_score.Pid {
+    match h { .Start => .SlurUoff1, .Bezier1 | .Shoulder => .SlurUoff2, .Bezier2 => .SlurUoff3, .End => .SlurUoff4, .Whole => .Offset }
+}
+
+/// Follows the pointer; with `free` what the ends hang on stays.
+fn App.drag_grip(mut s: App, move h: GripDrag, to: ms_geom.Point, free: bool) -> GripDrag {
+    let ix = s.active
+    let kind = s.docs[ix].editor.s().kind(h.item)
+    let anchor = s.docs[ix].editor.s().spanner(h.item).anchor
+    if !free && h.grip.is_outer() && !(anchor is .Segment | .Measure) {
+        let note = s.note_under(to)
+        if note.ok() && s.docs[ix].reach_note(h.item, h.grip.what is .Start, note) { h = s.take_again(h, to) }
+    }
+    if !free && anchor is .Segment && kind.is_line() { h = s.reach_times(h, to) }
+    if kind.is_line() { s.place_line(h, to) } else { s.bend_curve(h, to) }
+    s.changed()
+    h
+}
+
+/// The handle after its line got hung on something else. A curve's end is then where that is.
+priv fn App.take_again(mut s: App, h: GripDrag, to: ms_geom.Point) -> GripDrag {
+    let ix = s.active
+    s.changed()
+    s.lay_out(ix)
+    let grips = line_grips(s.docs[ix], h.item)
+    let now: Option<LineGrip> = for g in grips { if g.what == h.grip.what && (g.is_outer() || !h.grip.is_outer()) { break .Some(g) } } else { .None }
+    let .Some(g) = now else { return h }
+    if !s.docs[ix].editor.s().kind(h.item).is_line() { return s.docs[ix].hold(h.item, g, to) }
+    GripDrag { grip: g, ..h }
+}
+
+priv fn App.note_under(s: App, at: ms_geom.Point) -> ms_score.ItemId {
+    let d: view Doc = s.docs[s.active]
+    let .Some((page, p)) = on_page(d.view.canvas, at) else { return ms_score.NO_ITEM }
+    for h in hits(d.editor.s(), d.pages.layout, page, p, PROXIMITY * 0.5 / d.view.scale) { if h.item.ok() && d.editor.s().kind(h.item) is .Note { return h.item } }
+    ms_score.NO_ITEM
+}
+
+/// Hangs an end of a slur, tie or line between notes on another note, if it can be there; false when it stays.
+priv fn Doc.reach_note(mut d: Doc, id: ms_score.ItemId, start: bool, note: ms_score.ItemId) -> bool {
+    let q = d.editor.s().spanner(id).to_owned()
+    let tick = d.editor.s().tick(note)
+    if if start { tick >= q.tick2() } else { tick <= q.tick } { return false }
+    if d.editor.s().staves[d.editor.s().staff_of(note)].part != d.editor.s().staves[d.editor.s().staff_of(id)].part { return false }
+    let old = if start { q.start } else { q.end }
+    let kind = d.editor.s().kind(id)
+    if kind is .Tie | .PartialTie {
+        if start || kind is .PartialTie || note == old || !q.start.ok() || d.editor.s().note(q.start).pitch != d.editor.s().note(note).pitch || d.editor.s().note(note).tie_back.ok() { return false }
+        d.editor.reach_note(id, false, note)
+        return true
+    }
+    if q.anchor is .Note {
+        if start || note == old { return false }
+        d.editor.reach_note(id, false, note)
+        return true
+    }
+    let chord = d.editor.s().parent(note)
+    if chord == old { return false }
+    d.editor.reach_chord(id, start, chord)
+    true
+}
+
+/// Hangs the ends that move on the times nearest to where they are now (`LineSegment::rebaseAnchors`).
+priv fn App.reach_times(mut s: App, h: GripDrag, to: ms_geom.Point) -> GripDrag {
+    let ix = s.active
+    let whole = h.grip.what is .Whole
+    if whole && h.grip.count != 1 || !whole && !h.grip.is_outer() { return h }
+    let moved = false
+    // The end that moves away from the other goes first, or there would be nothing between them for a while.
+    let back = to.x < h.from.x
+    for start in if whole { [back, !back] } else { [h.grip.what is .Start, h.grip.what is .Start] } {
+        let q = s.docs[ix].editor.s().spanner(h.item).to_owned()
+        let old = if start { q.tick } else { q.tick2() }
+        let natural = if start { h.grip.from } else { h.grip.to }
+        let .Some(x) = s.docs[ix].time_place(old, natural.y) else { continue }
+        let held = if whole { if start { h.a } else { h.b } } else { h.grip.at }
+        let p = ms_geom.Point { x: held.x + to.x - h.from.x + x - natural.x, y: if whole { natural.y } else { to.y } }
+        let .Some(tick) = s.docs[ix].time_near(h.item, p, if whole { .Some(old) } else { .None }) else { continue }
+        if tick == old || if start { tick >= q.tick2() } else { tick <= q.tick } { continue }
+        s.docs[ix].editor.reach_time(h.item, start, tick)
+        moved = true
+        if !whole { break }
+    }
+    if !moved { return h }
+    let now = s.take_again(h, to)
+    // In another system the end begins anew, and its old part ends as it would.
+    if now.grip.no == h.grip.no && now.grip.count == h.grip.count { return now }
+    let part = s.docs[ix].editor.own_part(h.item, std.num.min(h.grip.no, now.grip.count - 1), now.grip.count)
+    s.docs[ix].editor.reset(part, .Offset2)
+    let fresh = s.docs[ix].hold(h.item, LineGrip { at: to, ..now.grip }, to)
+    if h.grip.what is .Start { GripDrag { a: ms_geom.Point { x: to.x, y: fresh.a.y }, ..fresh } } else { GripDrag { b: ms_geom.Point { x: to.x, y: fresh.b.y }, ..fresh } }
+}
+
+/// How far to the right on the canvas a time is, in the system nearest to the height `y` where it is an end and a start.
+priv fn Doc.time_place(d: Doc, tick: ms_score.Fraction, y: f64) -> Option<f64> {
+    let l: view ms_layout.Layout = d.pages.layout
+    let .Some(n) = l.bar_at(tick) else { return .None }
+    let best: Option<(f64, f64)> = .None
+    // At the start of a system it is also at the end of the one before.
+    for k in [n, if n > 0 && l.bars[n].tick == tick { n - 1 } else { n }] {
+        let .Some((page, i)) = l.place_of(k) else { continue }
+        if l.bars[k].frame { continue }
+        let at = d.view.canvas.page_at(page)
+        let far = (at.y + l.systems[i].y - y).abs()
+        let x = at.x + l.systems[i].x + l.bars[k].time_x(tick.sub(l.bars[k].tick))
+        if best is .Some(b) && b.0 <= far { continue }
+        best = .Some((far, x))
+    }
+    best.map { move b => b.1 }
+}
+
+/// The time nearest to a place that a line can hang on, in the system there, or in that of `keep`.
+priv fn Doc.time_near(d: Doc, id: ms_score.ItemId, p: ms_geom.Point, keep: Option<ms_score.Fraction>) -> Option<ms_score.Fraction> {
+    let l: view ms_layout.Layout = d.pages.layout
+    let s: view ms_score.Score = d.editor.s()
+    let staff = s.staff_of(id)
+    let found: Option<(u64, u64)> = if keep is .Some(tick) { if l.bar_at(tick) is .Some(n) { l.place_of(n) } else { .None } } else {
+        let .Some((page, at)) = on_page(d.view.canvas, p) else { return .None }
+        let best: Option<(u64, u64)> = .None
+        let least = std.f64.MAX
+        for i in l.pages[page].first..l.pages[page].last {
+            let v = l.systems[i]
+            if v.frame { continue }
+            let y = v.y + v.staves[staff].y
+            let far = if at.y < y { y - at.y } else { std.num.max(at.y - v.y - v.staves[staff].bottom(), 0.0) }
+            if far >= least { continue }
+            least = far
+            best = .Some((page, i))
+        }
+        best
+    }
+    let .Some((page, i)) = found else { return .None }
+    let v = l.systems[i]
+    let x = p.x - d.view.canvas.page_at(page).x - v.x
+    let best: Option<ms_score.Fraction> = .None
+    let least = std.f64.MAX
+    for n in v.first..v.last {
+        let bar = l.bars[n]
+        if bar.frame || n + 1 < v.last && x > bar.x + bar.width + 0.5 * l.bars[n + 1].width { continue }
+        for t in ms_edit.line_times(s, id, bar.item) {
+            let far = (bar.time_x(t) - x).abs()
+            if far >= least { continue }
+            least = far
+            best = .Some(bar.tick.add(t))
+        }
+        if x < bar.x { break }
+    }
+    best
+}
+
+/// Gives the part of a line the offsets that put its ends where they are to be.
+priv fn App.place_line(mut s: App, h: GripDrag, to: ms_geom.Point) {
+    let ix = s.active
+    let by = to.sub(h.from)
+    let tilts = s.docs[ix].editor.s().get_bool(h.item, .Diagonal)
+    let whole = h.grip.what is .Whole
+    let step = if whole || tilts { by } else { ms_geom.Point { x: by.x } }
+    let a = if h.grip.what is .End { h.a } else { h.a.add(step) }
+    let b = if h.grip.what is .Start { h.b } else { h.b.add(step) }
+    let part = s.docs[ix].editor.own_part(h.item, h.grip.no, h.grip.count)
+    let (unit, sp) = (s.docs[ix].editor.s().offset_unit(h.item), s.docs[ix].editor.s().style.spatium())
+    let off = a.sub(h.grip.from)
+    if !(h.grip.what is .End) { s.docs[ix].editor.set(part, .Offset, .Point(ms_geom.Point { x: off.x / unit, y: off.y / unit })) }
+    let more = b.sub(a).sub(h.grip.to.sub(h.grip.from)).mul(1.0 / sp)
+    s.docs[ix].editor.set(part, .Offset2, .Point(if tilts { more } else { ms_geom.Point { x: more.x } }))
+}
+
+/// Moves a point of a curve.
+priv fn App.bend_curve(mut s: App, h: GripDrag, to: ms_geom.Point) {
+    let ix = s.active
+    let part = s.docs[ix].editor.own_part(h.item, h.grip.no, h.grip.count)
+    let unit = if h.grip.what is .Whole { s.docs[ix].editor.s().offset_unit(part) } else { s.docs[ix].editor.s().style.spatium() }
+    let by = to.sub(h.from).mul(1.0 / unit)
+    s.docs[ix].editor.set(part, curve_pid(h.grip.what), .Point(h.off.add(by)))
+    if h.grip.what is .Shoulder { s.docs[ix].editor.set(part, .SlurUoff3, .Point(h.off2.add(by))) }
+}
