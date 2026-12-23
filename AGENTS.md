@@ -47,6 +47,15 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
     audio settings, parts you never open), cache what doesn't change, and don't compute what nobody reads.
   - **Then go wide.** `PoolTasks` parallelism, SIMD and the GPU (Metal via `pkg/gpu`/`pkg/shader`, WebGPU) are all
     fair game once the profile says so.
+- **Dependencies: Blood only.** Blood's std and Blood's own first-party packages (`Dep { source: .Blood }`, e.g.
+  `xml`, `zip`, `ui`, `ui.app`) and nothing else: no Git or third-party packages, no C libraries. Need something
+  that isn't there? Write it.
+- **Deterministic.** Same input, same bytes out, on every run and every thread count. Time, randomness and the
+  environment come in through services (`std.sys.Clock`, `std.sys.Random`, ...); `-t` output fixes them. Parallel
+  work merges in a fixed order. No iteration over hash order into output.
+- **Honest benchmarks.** A timing only counts when the output is verified correct (`bench.sh` and `bench-edits.sh`
+  check it): make sure the benchmark does the real work, not a no-op, a cached result or the wrong thing. Prefer the
+  simple design; simple is usually fast. Never trade correctness for speed, in the code or in the test harness.
 - **Faithful.** The oracle is the reference binary. "Done" means `tools/compare.sh FORMAT` passes on the relevant corpus, plus ported MuseScore unit tests passing as Blood `test` blocks next to the code.
 - **Quiet, alone.** Work from `TASKS.md`. Don't message other agents and don't spawn subagents. If you need something from another workstream, add a `- [ ]` item under its section in `TASKS.md` with `(from W?)`, and work around it meanwhile.
 - **Stay in your lane.** Edit only your own packages, plus `TASKS.md` lines in your section. Small, obvious fixes elsewhere are fine if they unblock you; say so in the commit message.
