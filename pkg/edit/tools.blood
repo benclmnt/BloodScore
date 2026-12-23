@@ -1,0 +1,462 @@
+namespace ms_edit
+
+// The commands of the Tools menu, and others that go over all that is selected (Score::cmdSlashFill, cmdSlashRhythm,
+// cmdResequenceRehearsalMarks, changeEnharmonicSpelling, cmdFullMeasureRest, cmdToggleVisible, cmdIncDecDuration,
+// cmdExtendToNextNote, NotationInteraction::repeatSelection).
+
+/// Ways to spell the twelve pitches, from B sharp up: with sharps, plainly, and with flats.
+const SPELLINGS: [[i32; 3]; 12] = [
+    [26, 14, 2], [21, 21, 9], [28, 16, 4], [23, 23, 11], [30, 18, 6], [25, 13, 1],
+    [20, 20, 8], [27, 15, 3], [22, 22, 10], [29, 17, 5], [24, 24, 12], [31, 19, 7]
+]
+
+/// Spells the selected notes the next way, on tablature on the next string. `both` spellings change, at concert pitch
+/// and as written, or only the one shown.
+pub fn Editor.change_spelling(mut e: Editor, both: bool) {
+    for n in e.selected_notes() {
+        let staff = e.s().staff_of(n)
+        let tick = e.s().tick(n)
+        if is_drums(e.s(), staff, tick) { continue }
+        if e.s().staff_type(staff, tick).is_tab() {
+            let _ = e.set_string(n, e.s().note(n).string + (if both { 1 } else { -1 }))
+            continue
+        }
+        let tpc = next_spelling(shown_tpc(e.s(), n))
+        let all = with_spellings(e.s(), staff, tick, tpc)
+        let concert = e.s().concert_pitch
+        let plain = e.s().instrument(staff, tick).transpose.is_zero()
+        e.edit_note(n) { mut x =>
+            if both || plain || concert { x.tpc1 = all.0 }
+            if both || plain || !concert { x.tpc2 = all.1 }
+        }
+    }
+}
+
+priv fn next_spelling(tpc: i32) -> i32 {
+    for row in SPELLINGS {
+        for i in 0u64..3 {
+            if row[i] != tpc { continue }
+            let to = (i + 1) % 3
+            return if row[to] == tpc { row[to + 1] } else { row[to] }
+        }
+    }
+    tpc
+}
+
+/// Makes the rehearsal marks in the range, or in the whole score, count on from the first.
+pub fn Editor.resequence_marks(mut e: Editor) {
+    let r = e.view.sel.clone()
+    let last = ms_score.NO_ITEM
+    for id in annotations(e.s(), .RehearsalMark) {
+        let tick = e.s().tick(id)
+        if r.is_range() && (tick < r.from || tick >= r.to) || e.s().track(id) != 0 { continue }
+        if last.ok() {
+            if next_mark(e.s(), last, id) is .Some(text) { e.set(id, .Text, .Str(text)) }
+        }
+        last = id
+    }
+}
+
+/// What a rehearsal mark is called that follows another: the next letter or number, or if the other goes by
+/// measure numbers, the number of its measure (Score::nextRehearsalMarkText).
+pub fn next_mark(s: ms_score.Score, before: ms_score.ItemId, id: ms_score.ItemId) -> Option<str> {
+    let was = s.get_str(before, .Text)
+    let letter = !was.is_empty() && is_letter(was.byte(0))
+    if letter && (was.len() == 1 || (was.len() == 2 && was.byte(0) == was.byte(1))) {
+        let last = was.byte(0) == 'Z' || was.byte(0) == 'z'
+        if last && was.len() == 2 { return .None }
+        let c = if last { was.byte(0) - 25 } else { was.byte(0) + 1 }
+        let n = if last { 2u64 } else { was.len() }
+        let out = std.bytes.Bytes.new()
+        for _ in 0..n { out.push_byte(c) }
+        return .Some(out.to_str() catch { std.Malformed { .. } => return .None })
+    }
+    let n = std.num.parse_i64(was) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    if n == s.measure(s.measure_of(before)).no.to_i64() + 1 { n = s.measure(s.measure_of(id)).no.to_i64() }
+    .Some("${n + 1}")
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+// ---------------------------------------------------------------- slashes
+
+/// Fills the range with a slash on every beat, in the first voice of each measure that is free.
+pub fn Editor.fill_with_slashes(mut e: Editor) {
+    let r = e.view.sel.clone()
+    if !r.is_range() { return }
+    for staff in r.staff..r.staff_end {
+        let track = staff * ms_score.VOICES
+        let voice: Option<u64> = .None
+        let seg = e.s().first_segment(e.s().measure_at(r.from), ms_score.SEG_CHORD_REST)
+        while seg.ok() && e.s().tick(seg) < r.to {
+            let tick = e.s().tick(seg)
+            let bar = e.s().measure(e.s().segment(seg).measure).to_owned()
+            let sig = bar.timesig
+            let beat = ms_score.Fraction { num: if sig.den > 4 && sig.num % 3 == 0 { 3 } else { 1 }, den: sig.den }
+            let rtick = tick.sub(bar.tick)
+            if tick >= r.from && rtick.div(beat).reduced().den == 1 {
+                if voice.is_none() || rtick.is_zero() {
+                    voice = .Some(free_voice(e.s(), seg, track, r.to))
+                }
+                let t = track + (voice ?? 0)
+                let v = e.beat_note(seg, staff)
+                e.clear_measure_repeat(tick, staff)
+                let _ = e.open_at(tick, t)
+                let _ = e.set_note(seg, t, v, beat)
+                let c = cr_at(e.s(), tick, t)
+                if c.ok() && e.s().kind(c) is .Chord { e.set_slash(c, true) }
+            }
+            seg = segment_at(e.s(), tick)
+            seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    e.update_range()
+}
+
+/// The first voice with nothing but rests from a segment to the end of its measure or of the range; else the first.
+priv fn free_voice(s: ms_score.Score, seg: ms_score.ItemId, track: u64, to: ms_score.Fraction) -> u64 {
+    for v in 0..ms_score.VOICES {
+        let x = seg
+        let free = true
+        while x.ok() && s.tick(x) < to {
+            let cr = s.el(x, track + v)
+            if cr.ok() && s.kind(cr) is .Chord { free = false }
+            x = s.next_segment(x, ms_score.SEG_CHORD_REST)
+        }
+        if free { return v }
+    }
+    0
+}
+
+/// The note on the middle line of a staff.
+priv fn Editor.beat_note(e: Editor, seg: ms_score.ItemId, staff: u64) -> NoteVal {
+    let s = e.s()
+    let tick = s.tick(seg)
+    let ty = s.staff_type(staff, tick)
+    if ty.is_drum() { return NoteVal { pitch: 0, tpc1: ms_score.TPC_C, tpc2: ms_score.TPC_C, head: .HeadSlash } }
+    if ty.is_tab() {
+        let string = ty.lines / 2
+        let pitch = s.string_data(staff, tick).pitch(string, 0) ?? 60
+        let tpc = ms_score.pitch_to_tpc(pitch, 0, ms_score.SPELL_NEAREST)
+        return NoteVal { pitch, tpc1: tpc, tpc2: tpc, string, fret: 0 }
+    }
+    let step = ms_score.CLEFS[shown_clef(s, staff, tick).index()].top - ty.middle_line()
+    let alter = accidentals_at(s, seg, staff, ms_score.NO_ITEM).at(step)
+    note_val(s, staff, tick, ms_score.step_pitch(step, 0) + alter, ms_score.tpc_of_step(step % 7, alter))
+}
+
+/// Draws a chord as a slash that doesn't play, or as notes again (Chord::setSlash). In the upper voices the slash is
+/// small and stands off the staff.
+pub fn Editor.set_slash(mut e: Editor, chord: ms_score.ItemId, stemless: bool) {
+    let staff = drawn_staff(e.s(), chord)
+    let tick = e.s().tick(chord)
+    let drums = e.s().staff_type(staff, tick).is_drum()
+    let below = (e.s().staff_type(staff, tick).lines - 1) * 2 + 1
+    let voice = e.s().track(chord) % ms_score.VOICES
+    let line = e.s().staff_type(staff, tick).middle_line()
+    let head: ms_score.NoteHeadGroup = .HeadSlash
+    let stem: ms_score.DirectionV = .Down
+    if voice >= 2 {
+        e.set(chord, .Small, .Bool(true))
+        line = if voice == 3 { below } else { -1 }
+        if voice == 2 { stem = .Up }
+        if drums { head = .HeadNormal }
+    }
+    if stemless { e.set(chord, .NoStem, .Bool(true)) }
+    e.edit_cr(chord) { mut c =>
+        c.stem_dir = stem
+        if stemless { c.beam_mode = .None }
+    }
+    let notes = notes_of(e.s(), chord)
+    for i in 0..notes.len() {
+        let n = notes[i]
+        e.edit_note(n) { mut x => x.head = head }
+        e.set(n, .Fixed, .Bool(true))
+        e.set(n, .FixedLine, .Int(line))
+        e.set(n, .Play, .Bool(false))
+        if i > 0 { e.set(n, .Visible, .Bool(false)) }
+    }
+}
+
+priv fn Editor.clear_slash(mut e: Editor, chord: ms_score.ItemId) {
+    for pid in [ms_score.Pid.NoStem, .Small, .Offset] { e.reset(chord, pid) }
+    let staff = e.s().staff_of(chord)
+    let tick = e.s().tick(chord)
+    for n in notes_of(e.s(), chord) {
+        let head: ms_score.NoteHeadGroup = .HeadNormal
+        if e.s().staff_type(staff, tick).is_drum() && e.s().instrument(staff, tick).drumset is .Some(d) {
+            let pitch = e.s().note(n).pitch
+            if d.has(pitch) {
+                head = d.drums[pitch.to_u64()].head
+                let stem = d.drums[pitch.to_u64()].stem
+                e.edit_cr(chord) { mut c => c.stem_dir = stem }
+            }
+        }
+        e.edit_note(n) { mut x => x.head = head }
+        for pid in [ms_score.Pid.Fixed, .FixedLine, .Play, .Visible] { e.reset(n, pid) }
+    }
+}
+
+/// Shows the rhythm of the selected chords as slashes, or their notes again.
+pub fn Editor.toggle_slashes(mut e: Editor) {
+    for c in e.selected_crs() {
+        if !(e.s().kind(c) is .Chord) || is_grace(e.s(), c) { continue }
+        let notes = notes_of(e.s(), c)
+        if e.s().get_bool(notes[notes.len() - 1], .Fixed) { e.clear_slash(c) } else { e.set_slash(c, false) }
+    }
+}
+
+// ---------------------------------------------------------------- rests and measures
+
+/// Puts one rest for the whole measure in place of the rests of each voice that has no notes in it.
+pub fn Editor.full_measure_rest(mut e: Editor) {
+    let from = e.view.input.tick
+    let to = from
+    let first = e.view.input.track
+    let end = first + 1
+    if !e.view.input.active {
+        let r = e.view.sel.clone()
+        if r.is_range() {
+            from = r.from
+            to = r.to
+            first = r.first_track()
+            end = r.end_track()
+        } else {
+            let cr = main_cr(e.s(), e.active_cr())
+            if !cr.ok() { return }
+            from = e.s().tick(cr)
+            to = from
+            first = e.s().track(cr)
+            end = first + 1
+        }
+    }
+    let m = e.s().measure_at(from)
+    if !m.ok() || e.s().measure(m).tick != from { return }
+    if to > from && to < e.s().end_tick() {
+        let last = e.s().measure_at(to)
+        if last.ok() && e.s().measure(last).tick != to { return }
+    }
+    let made = ms_score.NO_ITEM
+    loop {
+        let tick = e.s().measure(m).tick
+        for t in first..end {
+            if e.view.sel.is_range() && !e.filter.has_voice(t) { continue }
+            let crs = voice_crs(e.s(), m, t)
+            let rests = true
+            for x in crs { if !(e.s().kind(x) is .Rest) { rests = false } }
+            if !rests || (crs.is_empty() && !e.view.input.active) { continue }
+            for x in crs { e.remove_cr(x) }
+            made = e.add_rest(tick, t, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM)
+        }
+        m = e.s().next_measure(m)
+        if !m.ok() || e.s().measure(m).tick >= to { break }
+    }
+    if e.view.sel.is_range() { e.update_range() } else if made.ok() { e.select(made) }
+}
+
+/// Drops the measures at the end that have only rests; false if there are none, or no others.
+pub fn Editor.remove_empty_end(mut e: Editor) -> bool {
+    let last = e.s().last_measure()
+    let first = ms_score.NO_ITEM
+    let m = last
+    while m.ok() && is_silent(e.s(), m) {
+        first = m
+        m = e.s().prev_measure(m)
+    }
+    if !first.ok() || !m.ok() { return false }
+    e.remove_measures(first, last)
+    true
+}
+
+/// Whether a measure has only rests and nothing said at them (Measure::isEmpty).
+priv fn is_silent(s: ms_score.Score, m: ms_score.ItemId) -> bool {
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        if s.first_child(seg).ok() { return false }
+        for t in 0..s.ntracks() {
+            let cr = s.el(seg, t)
+            if cr.ok() && !(s.kind(cr) is .Rest) { return false }
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    true
+}
+
+// ---------------------------------------------------------------- visibility
+
+/// Hides what is selected, or shows it if any of it is hidden.
+pub fn Editor.toggle_visible(mut e: Editor) {
+    let items = e.view.sel.items.clone()
+    let show = false
+    for id in items { if !e.s().is_visible(id) { show = true } }
+    for id in items { e.set_visible(id, show) }
+}
+
+/// Shows or hides an item. The parts of a note go with it, and those of a chord with its last visible note.
+pub fn Editor.set_visible(mut e: Editor, id: ms_score.ItemId, on: bool) {
+    e.set(id, .Visible, .Bool(on))
+    if !(e.s().kind(id) is .Note | .Rest | .Ornament) { return }
+    let c = e.s().first_child(id)
+    while c.ok() {
+        if !e.s().kind(c).is_spanner() { e.set(c, .Visible, .Bool(on)) }
+        c = e.s().next(c)
+    }
+    if !(e.s().kind(id) is .Note) { return }
+    let chord = e.s().parent(id)
+    let any = false
+    for n in notes_of(e.s(), chord) { if e.s().is_visible(n) { any = true } }
+    c = e.s().after_notes(chord)
+    while c.ok() {
+        if !(e.s().kind(c) is .Lyrics | .Slur | .HammerOnPullOff | .Chord) { e.set(c, .Visible, .Bool(any)) }
+        c = e.s().next(c)
+    }
+}
+
+// ---------------------------------------------------------------- lengths
+
+/// Makes what is selected shorter by `steps` durations, or longer if negative. With `dotted` the dotted values
+/// count too. A range is pasted over itself at the new speed; false if that can't be.
+pub fn Editor.shift_length(mut e: Editor, steps: i32, dotted: bool) -> bool {
+    if e.view.sel.is_range() {
+        let r = e.view.sel.clone()
+        let first = ms_score.NO_ITEM
+        let crs = e.selected_crs()
+        for cr in crs { if !first.ok() && !is_grace(e.s(), cr) { first = cr } }
+        if !first.ok() { return false }
+        let .Some(was) = ms_score.Duration.exact(e.s().chord_rest(first).ticks) else { return false }
+        let to = shifted(was, steps, dotted)
+        if !to.is_valid() { return false }
+        let dots = e.s().chord_rest(first).dots
+        for cr in crs { if dotted && e.s().chord_rest(cr).dots != dots && !is_grace(e.s(), cr) { return false } }
+        let clip = e.copy_range() ?? return false
+        let new = clip.scaled(to.fraction().div(was.fraction())) ?? return false
+        let _ = e.delete_range(r.from, r.to, r.first_track(), r.end_track(), e.filter, r.chords)
+        return e.paste_clip(new, r.from, r.staff)
+    }
+    let notes = e.selected_notes()
+    let crs = e.selected_crs()
+    // From the last on, so that none takes the time of the next before its turn.
+    crs.sort_by { a, b => e.s().tick(b).cmp(e.s().tick(a)) }
+    for cr in crs {
+        if !e.alive(cr) { continue }
+        let c = e.s().chord_rest(cr).to_owned()
+        let was = if c.ty is .VMeasure { ms_score.Duration.fit(c.ticks, ms_score.MAX_DOTS, .VLong) } else { ms_score.Duration.new(c.ty, c.dots.to_i32()) }
+        let to = shifted(was, if was.fraction() < c.ticks && steps > 0 { steps - 1 } else { steps }, dotted)
+        if !to.is_valid() { continue }
+        if is_grace(e.s(), cr) { e.set_length(cr, to) } else { e.change_length(cr, to.fraction(), true) }
+    }
+    let left = notes.filter { n => e.alive(n) }
+    if !left.is_empty() { e.select_list(move left) }
+    true
+}
+
+priv fn shifted(d: ms_score.Duration, steps: i32, dotted: bool) -> ms_score.Duration { if dotted { d.shifted_by_dot(steps) } else { d.shifted(steps) } }
+
+/// Holds the selected notes until the next note of their voice.
+pub fn Editor.extend_to_next(mut e: Editor) {
+    for cr in e.selected_crs() {
+        if !e.alive(cr) || !(e.s().kind(cr) is .Chord) || is_grace(e.s(), cr) { continue }
+        let track = e.s().track(cr)
+        let tuplet = e.s().chord_rest(cr).tuplet
+        let from = end_tick(e.s(), cr)
+        let to = from
+        let seg = e.s().segment_of(cr)
+        loop {
+            seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
+            if !seg.ok() {
+                if !tuplet.ok() { to = e.s().end_tick() }
+                break
+            }
+            if e.s().tick(seg) < from { continue }
+            let x = e.s().el(seg, track)
+            if !x.ok() { continue }
+            to = e.s().tick(seg)
+            if e.s().kind(x) is .Chord || e.s().chord_rest(x).tuplet != tuplet { break }
+            to = end_tick(e.s(), x)
+        }
+        if to <= from { continue }
+        let unit = actual(e.s(), ONE, tuplet, e.stretch(track, from))
+        let held: Vec<ms_score.ItemId> = []
+        let all = notes_of(e.s(), cr)
+        for n in all { if e.view.sel.has(n) { held.push(n) } }
+        if held.len() == all.len() || held.is_empty() {
+            e.change_length(cr, e.s().chord_rest(cr).ticks.add(to.sub(from).div(unit)), true)
+            continue
+        }
+        // Only some notes go on, tied to a chord of their own.
+        let next = ms_score.NO_ITEM
+        for n in held {
+            let x = e.s().note(n).to_owned()
+            let v = NoteVal { pitch: x.pitch, tpc1: x.tpc1, tpc2: x.tpc2, fret: x.fret, string: x.string, head: x.head }
+            if next.ok() {
+                // Joins every chord the first one was split into.
+                let last = n
+                for m in tied_notes(e.s(), next) {
+                    if e.s().tick(m) < from { continue }
+                    let new = e.new_note(e.s().parent(m), v)
+                    let _ = e.tie(last, new)
+                    last = new
+                }
+                continue
+            }
+            let at = e.open_at(from, track)
+            let _ = e.set_note(at, track, v, to.sub(from).div(unit))
+            let c = cr_at(e.s(), from, track)
+            if !c.ok() || !(e.s().kind(c) is .Chord) { break }
+            next = notes_of(e.s(), c)[0]
+            let _ = e.tie(n, next)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- repeating
+
+/// Writes what is selected once more, right after it: a range, or notes that sound together. False if it can't.
+pub fn Editor.repeat_selection(mut e: Editor) -> bool {
+    if e.view.sel.is_range() {
+        let r = e.view.sel.clone()
+        if !e.s().measure_at(r.to).ok() || r.to >= e.s().end_tick() { return false }
+        let clip = e.copy_range() ?? return false
+        return e.paste_clip(clip, r.to, r.staff)
+    }
+    let notes = e.selected_notes().filter { n => !is_grace(e.s(), e.s().parent(n)) }
+    if notes.is_empty() { return false }
+    for n in notes { if e.s().tick(n) != e.s().tick(notes[0]) { return false } }
+    notes.sort_by { a, b => e.s().track(a).cmp(e.s().track(b)) }
+    let input = e.view.input.clone()
+    let made: Vec<ms_score.ItemId> = []
+    let last = ms_score.NO_ITEM
+    for n in notes {
+        let chord = e.s().parent(n)
+        let x = e.s().note(n).to_owned()
+        let same = chord == last
+        last = chord
+        let track = e.s().track(chord)
+        let at = end_tick(e.s(), chord)
+        if !same {
+            if at >= e.s().end_tick() { continue }
+            let c = e.s().chord_rest(chord).to_owned()
+            e.view.input.track = track
+            e.view.input.duration = ms_score.Duration.new(c.ty, c.dots.to_i32())
+        }
+        e.view.input.tick = at
+        let new = e.enter(NoteVal { pitch: x.pitch, tpc1: x.tpc1, tpc2: x.tpc2, fret: x.fret, string: x.string, head: x.head }, same, false)
+        if !new.ok() { continue }
+        if !e.s().is_visible(n) { e.set(new, .Visible, .Bool(false)) }
+        made.push(new)
+        if same { continue }
+        let to = e.s().parent(new)
+        let c = e.s().after_notes(chord)
+        while c.ok() {
+            if e.s().kind(c) is .Articulation | .TremoloSinglechord {
+                let mark = e.copy_item(c, track)
+                e.add(to, mark)
+            }
+            c = e.s().next(c)
+        }
+    }
+    if !input.active { e.view.input = move input }
+    if made.is_empty() { return false }
+    e.select_list(move made)
+    true
+}
