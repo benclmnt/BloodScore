@@ -20,6 +20,8 @@ function endTick() { return curScore.lastSegment.tick + 1 }
 // tick range of 1-based measures [first, last]
 function measureRange(first, last) {
     var ms = measures()
+    // Short scores have fewer measures than a spec may ask for.
+    first = Math.min(Math.max(first, 1), ms.length); last = Math.min(Math.max(last, first), ms.length)
     var a = ms[first - 1].firstSegment.tick
     var b = last < ms.length ? ms[last].firstSegment.tick : endTick()
     return [a, b]
@@ -109,6 +111,25 @@ var OPS = {
                 if (s.annotations[i].type === type) { s.annotations[i].offsetX += dx; s.annotations[i].offsetY += dy }
     },
     "select-range": function(a) { selectMeasures(parseInt(a[0]), parseInt(a[1])) },
+    // a range of measures and of staves (0-based, "-" for the last), then an action
+    "range-action": function(a) {
+        var r = measureRange(parseInt(a[0]), parseInt(a[1])), last = a[3] === "-" ? curScore.nstaves : Math.min(parseInt(a[3]) + 1, curScore.nstaves)
+        curScore.selection.selectRange(r[0], r[1], Math.min(parseInt(a[2]), last - 1), last); cmd(a[4])
+    },
+    // the first note of every Nth chord of the first voice of the first staff, one after the other, then an action on each
+    "each-note-action": function(a) {
+        var c = cursorAt(0), found = [], n = 0
+        while (c.segment) {
+            if (c.element && c.element.type === Element.CHORD && n++ % parseInt(a[0]) === 0) found.push(c.element.notes[0])
+            if (!c.next()) break
+        }
+        for (var i = 0; i < found.length; i++) { curScore.selection.select(found[i], false); cmd(a[1]) }
+    },
+    "time-signature": function(a) {
+        var c = cursorAt(0), nd = a[1].split("/"), t = newElement(Element.TIMESIG)
+        c.rewindToTick(measureRange(parseInt(a[0]), parseInt(a[0]))[0])
+        t.timesig = fraction(parseInt(nd[0]), parseInt(nd[1])); c.add(t)
+    },
     "select-all-action": function(a) { cmd("notation-select-all"); cmd(a[0]) },
 
     "notes": function(a) {
@@ -134,8 +155,11 @@ function main() {
         var t = tokens(line), name = t[0], op = t[1], args = t.slice(2)
         if (HEADLESS_UNSUPPORTED[op]) { api.log.info("BENCH " + name + " n/a"); continue }
         var t0 = Date.now()
+        // An action of the user interface makes its own command, and some crash inside another.
+        var own = /-action$/.test(op)
         try {
-            curScore.startCmd(); OPS[op](args); curScore.endCmd()
+            if (own) OPS[op](args)
+            else { curScore.startCmd(); OPS[op](args); curScore.endCmd() }
         } catch (e) {
             api.log.info("BENCH_ERROR " + name + " " + e); curScore.endCmd()
             // Seen in the saved score too, so that a failed edit is never taken for one that changes nothing.

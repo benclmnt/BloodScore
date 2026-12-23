@@ -6,8 +6,9 @@
 #   (default spec: tools/edits/cases.edit; default scores: every 8th of reference/src/vtest/scores, EVERY=1 for all)
 #
 # A case is all lines of the spec with the same NAME. Scores whose *unedited* save already differs are skipped: that
-# is for `compare.sh mscx`. References are cached in reference/cache/edits by what the case does and by runner.js.
-# Exit 0 only if every pair matches. Report: out/report-edits.txt; diffs: out/diff/edits/CASE/NAME.diff
+# is for `compare.sh mscx`. References are cached in reference/cache/edits by the case and the code of
+# runner.js it runs.
+# Edits MuseScore itself crashes on are skipped. Exit 0 only if every other pair matches. Report: out/report-edits.txt; diffs: out/diff/edits/CASE/NAME.diff
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 CACHE="$REFERENCE/cache/edits"; CUR="$ROOT/out/cur/edits"; DIFF="$ROOT/out/diff/edits"; RUNNER="$ROOT/tools/edits/runner.js"
@@ -29,11 +30,40 @@ plain() {
   save "$BSCORE" "$CUR/plain/$n.mscx" "$1" && cmp -s "$REFERENCE/cache/mscx/$n.mscx" "$CUR/plain/$n.mscx"
 }
 
+# refs CASE: make the references of a case that the cache doesn't have, all in one run of MuseScore. If it crashes, the
+# first score without a result is the one to blame, and the next run goes on after it.
+refs() {
+  local case="$1" id tmp left s n; id="$(cat "$SPECS/$1.id")"; tmp="$(mktemp -d "$CACHE/$id/.run.XXXXXX")"
+  while IFS= read -r s; do n="$(key "$s")"; [ -s "$CACHE/$id/$n.mscx" ] || [ -e "$CACHE/$id/$n.fails" ] || printf '%s\t%s\n' "$n" "$s"; done < "$SPECS/scores" > "$tmp/todo"
+  while [ -s "$tmp/todo" ]; do
+    # An export writes files next to its own, so each has a folder.
+    python3 -I - "$tmp" <<'PY'
+import json, os, sys
+tmp, jobs = sys.argv[1], []
+for line in open(tmp + "/todo"):
+    n, s = line.rstrip("\n").split("\t")
+    os.makedirs(f"{tmp}/{n}", exist_ok=True)
+    jobs.append({"in": s, "out": f"{tmp}/{n}/x.mscx"})
+json.dump(jobs, open(tmp + "/jobs.json", "w"))
+PY
+    timeout 1800 "$MSCORE" -F -t --extension "musescore://extensions/$EXT?action=$case" -j "$tmp/jobs.json" >/dev/null 2>&1 || true
+    : > "$tmp/left"
+    while IFS=$'\t' read -r n s; do
+      # What was being written in a crash is not to be trusted, so only whole files count.
+      if tail -c 20 "$tmp/$n/x.mscx" 2>/dev/null | grep -q '</museScore>'; then mv -f "$tmp/$n/x.mscx" "$CACHE/$id/$n.mscx"
+      else printf '%s\t%s\n' "$n" "$s" >> "$tmp/left"; fi
+    done < "$tmp/todo"
+    left="$(wc -l < "$tmp/left")"
+    tail -n +2 "$tmp/left" > "$tmp/todo"
+    [ "$left" -gt 0 ] && : > "$CACHE/$id/$(head -1 "$tmp/left" | cut -f1).fails"
+  done
+  rm -rf "$tmp"
+}
+
 one() {
   local case="$1" s="$2" n rc; n="$(key "$s")"
   local ref="$CACHE/$(cat "$SPECS/$case.id")/$n.mscx" cur="$CUR/$case/$n.mscx"
-  [ -s "$ref" ] || save "$MSCORE" "$ref" --extension "musescore://extensions/$EXT?action=$case" "$s" ||
-    { echo "FAIL $case $n (the reference failed)"; return; }
+  [ -s "$ref" ] || { echo "SKIP $case $n (MuseScore fails)"; return; }
   if grep -q 'BENCH_ERROR' "$ref"; then echo "FAIL $case $n (error in runner.js: $(grep -o 'BENCH_ERROR[^<]*' "$ref" | head -1))"; return; fi
   save "$BSCORE" "$cur" --edit-script "$SPECS/$case.edit" "$s"; rc=$?
   [ $rc = 0 ] || { echo "FAIL $case $n (bscore exit $rc)"; return; }
@@ -43,6 +73,7 @@ one() {
 
 main() {
   if [ "${1:-}" = --plain ]; then plain "$2" && echo "$2"; return 0; fi
+  if [ "${1:-}" = --refs ]; then refs "$2"; return; fi
   if [ "${1:-}" = --one ]; then one "$2" "$3"; return; fi
   local spec="$ROOT/tools/edits/cases.edit" only="" c a
   while getopts s:c: a; do case $a in s) spec="$OPTARG" ;; c) only="$OPTARG" ;; *) exit 2 ;; esac; done; shift $((OPTIND - 1))
@@ -56,8 +87,12 @@ main() {
   local actions=""
   for a in "$SPECS"/*.edit; do
     c="$(basename "$a" .edit)"
-    # The name of a case doesn't change what it does.
-    { sed -E 's/^[^[:space:]]+[[:space:]]+//' "$a"; cat "$RUNNER"; } | shasum | cut -c1-16 > "$SPECS/$c.id"
+    # Neither the name of a case nor the ops that it doesn't use change what it does.
+    { sed -E 's/^[^[:space:]]+[[:space:]]+//' "$a"
+      awk 'FILENAME == ARGV[1] {used[$2] = 1; next}
+        /^var OPS/ {ops = 1} ops && /^}/ {ops = 0; skip = 0}
+        ops && /^    "/ {split($0, q, "\""); skip = !(q[2] in used)} !skip' "$a" "$RUNNER"
+    } | shasum | cut -c1-16 > "$SPECS/$c.id"
     mkdir -p "$CACHE/$(cat "$SPECS/$c.id")" "$CUR/$c" "$DIFF/$c"
     { printf 'var SPEC = %s;\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))' < "$a")"; cat "$RUNNER"; } > "$PROFILE/$c.js"
     actions="$actions${actions:+, }{ \"code\": \"$c\", \"path\": \"$c.js\" }"
@@ -70,11 +105,12 @@ main() {
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
   done | sort | awk -v n="$every" 'NR % n == 0' > "$SPECS/asked"
   tr '\n' '\0' < "$SPECS/asked" | xargs -0 -n 1 -P "$jobs" "$0" --plain | sort > "$SPECS/scores"
+  for a in "$SPECS"/*.edit; do basename "$a" .edit; done | xargs -n 1 -P "$jobs" "$0" --refs
   for a in "$SPECS"/*.edit; do while IFS= read -r c; do printf '%s\0%s\0' "$(basename "$a" .edit)" "$c"; done < "$SPECS/scores"; done |
     xargs -0 -n 2 -P "$jobs" "$0" --one | sort -k2,3 > "$report"
-  awk '{t[$2]++; if ($1 == "PASS") p[$2]++} END {for (c in t) printf "%-22s %4d of %4d\n", c, p[c], t[c]}' "$report" | sort
+  awk '{t[$2]++; if ($1 == "PASS") p[$2]++} END {for (c in t) printf "%-22s %4d of %4d\n", c, p[c], t[c]}' <(grep -v ^SKIP "$report") | sort
   local fail; fail="$(grep -c ^FAIL "$report")"
-  echo "edits: $(grep -c ^PASS "$report") passed, $fail failed; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs (report: ${report#"$ROOT/"})"
+  echo "edits: $(grep -c ^PASS "$report") passed, $fail failed; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs, and $(grep -c ^SKIP "$report") pairs MuseScore fails on (report: ${report#"$ROOT/"})"
   [ -s "$report" ] && [ "$fail" = 0 ]
 }
 main "$@"
