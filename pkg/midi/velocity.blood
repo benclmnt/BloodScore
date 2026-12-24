@@ -7,13 +7,15 @@ namespace ms_midi
 priv struct Ramp {
     tick: i64
     end: i64
+    // Fraction::ticks(end - start) can differ from ticks(end) - ticks(start).
+    length: i64 = 0
     start_value: i64 = 0
     end_value: i64 = 0
     curve: ms_score.ChangeMethod = .Normal
 }
 
 @derive(Copy)
-priv struct Wedge { tick: i64, end: i64, change: i64, rising: bool, curve: ms_score.ChangeMethod, preceding: u64 }
+priv struct Wedge { tick: i64, end: i64, length: i64, change: i64, rising: bool, curve: ms_score.ChangeMethod, preceding: u64 }
 
 @derive(Copy)
 priv struct Marking { tick: i64, value: i64, order: u64 }
@@ -34,6 +36,7 @@ priv const SMF_INITIAL_VELOCITY: u8 = 80
 pub const NATURAL_VELOCITY: u8 = 64
 pub struct VelocityMap {
     priv points: Vec<Ramp> = []
+    priv accents: Vec<Change<Ramp>> = []
     priv initial: u8 = SMF_INITIAL_VELOCITY
     // SoundFont playback has discrete, unrolled MPE levels instead of
     // compatibility SMF ramps. The first point is always at tick zero.
@@ -48,7 +51,11 @@ pub fn Expression.dynamic(mut x: Expression, tick: i64, value: i64) {
 }
 
 pub fn Expression.hairpin(mut x: Expression, tick: i64, end: i64, rising: bool, change: i64, curve: ms_score.ChangeMethod) {
-    if end >= tick { x.wedges.push(Wedge { tick, end, change: change.abs(), rising, curve, preceding: x.dynamics.len() }) }
+    x.wedge(tick, end, rising, change, curve, end - tick)
+}
+
+fn Expression.wedge(mut x: Expression, tick: i64, end: i64, rising: bool, change: i64, curve: ms_score.ChangeMethod, length: i64) {
+    if end >= tick { x.wedges.push(Wedge { tick, end, length, change: change.abs(), rising, curve, preceding: x.dynamics.len() }) }
 }
 
 pub fn Expression.resolve(mut x: Expression, initial: u8 = SMF_INITIAL_VELOCITY) -> VelocityMap {
@@ -119,7 +126,8 @@ pub fn Expression.resolve(mut x: Expression, initial: u8 = SMF_INITIAL_VELOCITY)
             }
             if (target - value) * sign < 0 { target = value }
         }
-        points.push(Ramp { tick, end, start_value: value, end_value: target, curve: w.curve })
+        let length = if tick == w.tick && end == w.end { w.length } else { end - tick }
+        points.push(Ramp { tick, end, length, start_value: value, end_value: target, curve: w.curve })
         // addMissingDynamicsAfterHairpins inserts a real dynamic. Keep
         // it at the endpoint even if fillVoltaVelocities later inserts
         // a restoration one tick earlier.
@@ -139,8 +147,8 @@ pub fn Expression.resolve(mut x: Expression, initial: u8 = SMF_INITIAL_VELOCITY)
 }
 
 priv fn Ramp.at(r: Ramp, tick: i64) -> i64 {
-    if tick >= r.end || r.start_value == r.end_value { return r.end_value }
-    let length = (r.end - r.tick).to_f64()
+    if tick > r.end || (tick == r.end && r.length <= r.end - r.tick) || r.start_value == r.end_value { return r.end_value }
+    let length = (if r.length > 0 { r.length } else { r.end - r.tick }).to_f64()
     let ct = (tick - r.tick).to_f64()
     let diff = (r.end_value - r.start_value).to_f64()
     let delta = match r.curve {
@@ -172,6 +180,16 @@ priv fn VelocityMap.upper(map: VelocityMap, tick: i64) -> u64 {
 pub fn VelocityMap.at(map: VelocityMap, tick: i64) -> i64 {
     if !map.levels.is_empty() { return expression_level(level_at(map.levels, tick)) }
     let next = map.upper(tick)
+    map.value_before(next, tick)
+}
+
+priv fn VelocityMap.value_before(map: VelocityMap, next: u64, tick: i64) -> i64 {
+    // upper_bound(Fraction::fromTicks(t)) still sees the hairpin at its
+    // rounded-down end if the inferred dynamic is a fraction of a tick later.
+    if next >= 2 && map.points[next - 1].tick == tick {
+        let r = map.points[next - 2]
+        if r.end == tick && r.length > tick - r.tick { return r.at(tick) }
+    }
     if next == 0 { map.initial.to_i64() } else { map.points[next - 1].at(tick) }
 }
 
@@ -189,11 +207,55 @@ priv fn restore_velocity(mut map: VelocityMap, before: i64, tick: i64) {
     map.points[at] = Ramp { tick, end: tick, start_value: value, end_value: value }
 }
 
-/// CompatMidiRendererInternal::renderSnd. Always refresh CC at the attack,
+priv const ACCENT_SCALE: f64 = 100000.0
+
+fn VelocityMap.accent(mut map: VelocityMap, tick: i64, length: i64, gain: f64) {
+    let peak = (gain * ACCENT_SCALE).to_i64()
+    let drop = ((gain - 1.0) * ACCENT_SCALE).to_i64().abs()
+    let value = Ramp { tick, end: tick + length, start_value: peak, end_value: peak - drop }
+    map.accents.push(Change { tick, value, priority: 0 })
+}
+
+/// CompatMidiRendererInternal::renderSnd. Apply multChanges to the
+/// emitted base transitions, not to val(t): a coincident dynamic can
+/// hide the incoming hairpin. Gaps append in place before lane sorting.
+pub fn VelocityMap.controls(map: VelocityMap, mut lane: Lane, g: Gesture, cc: u8) {
+    let first = lane.played.len()
+    let end = g.tick + (if g.control_ticks > 0 { g.control_ticks } else { g.ticks })
+    map.base_controls(mut lane, g, cc, end)
+    let limit = lane.played.len()
+    let cursor = first
+    let i = change_upper(map.accents, g.tick - 1)
+    while i < map.accents.len() && map.accents[i].tick < end {
+        let ramp = map.accents[i].value
+        i += 1
+        let stop = std.num.min(end, ramp.end)
+        let touching = i < map.accents.len() && map.accents[i].tick == stop
+        // At a shared boundary val() reads the next peak. If this chord
+        // also covers that ramp, let its loop handle the point just once.
+        let last = if touching && stop < end { stop - 1 } else { stop }
+        while cursor < limit && lane.played[cursor].tick < ramp.tick + g.offset { cursor += 1 }
+        let base = if cursor < limit { lane.played[cursor].b } else { lane.played[first].b }
+        let previous = ACCENT_SCALE.to_i64()
+        for at in ramp.tick..=last {
+            let factor = if touching && at == stop { map.accents[i].value.start_value } else { ramp.at(at) }
+            if factor == previous || factor == ACCENT_SCALE.to_i64() { continue }
+            previous = factor
+            let tick = at + g.offset
+            while cursor < limit && lane.played[cursor].tick < tick { cursor += 1 }
+            let existing = cursor < limit && lane.played[cursor].tick == tick
+            if existing { base = lane.played[cursor].b }
+            let value = std.num.clamp((base.to_f64() * (factor.to_f64() / ACCENT_SCALE)).to_i64(), 0, 127).to_u8()
+            if existing { lane.played[cursor].b = value }
+            else { lane.control(g.staff, tick, cc, value) }
+        }
+    }
+}
+
+/// Always refresh CC at the attack,
 /// then emit each integer transition. Binary search the monotone interior
 /// of a ramp rather than stepping through arbitrarily many silent ticks.
-pub fn VelocityMap.controls(map: VelocityMap, mut lane: Lane, g: Gesture, cc: u8) {
-    let end = g.tick + (if g.control_ticks > 0 { g.control_ticks } else { g.ticks })
+priv fn VelocityMap.base_controls(map: VelocityMap, mut lane: Lane, g: Gesture, cc: u8, end: i64) {
     let start = g.tick
     let staff = g.staff
     let offset = g.offset
@@ -208,34 +270,7 @@ pub fn VelocityMap.controls(map: VelocityMap, mut lane: Lane, g: Gesture, cc: u8
     if next > 0 && map.points[next - 1].tick < start && !hidden {
         limit = std.num.max(limit, map.points[next - 1].end)
     }
-    if g.accent_ticks <= 0 {
-        lane.control(staff, tick + offset, cc, std.num.clamp(last, 0, 127).to_u8())
-    } else {
-        // renderSnd merges a high-resolution multiplier ramp with the base
-        // velocity map. Test for changes BEFORE truncating to a MIDI byte.
-        let scale: f64 = 100000.0
-        let peak = (g.emphasis * scale).to_i64()
-        let drop = ((g.emphasis - 1.0) * scale).to_i64().abs()
-        let ramp = Ramp { tick, end: tick + g.accent_ticks, start_value: peak, end_value: peak - drop }
-        let previous = scale.to_i64()
-        let stop = std.num.min(end, ramp.end)
-        for at in start..=stop {
-            let factor = if at == ramp.end && g.next_emphasis != 1.0 { (g.next_emphasis * scale).to_i64() } else { ramp.at(at) }
-            // renderSnd multiplies only the entries in changesInRange.
-            // A hidden hairpin supplies the attack, not later transitions.
-            let held = hidden && map.points[next - 1].tick < start && (next == map.points.len() || map.points[next].tick > at)
-            let base = if held { last } else { map.at(at) }
-            let adjusted = factor != previous && factor != scale.to_i64()
-            if adjusted || at == start || base != last || (next < map.points.len() && map.points[next].tick == at) {
-                let value = if adjusted { (base.to_f64() * (factor.to_f64() / scale)).to_i64() } else { base }
-                lane.control(staff, at + offset, cc, std.num.clamp(value, 0, 127).to_u8())
-            }
-            if adjusted { previous = factor }
-            last = base
-            while next < map.points.len() && map.points[next].tick <= at { next += 1 }
-        }
-        tick = stop
-    }
+    lane.control(staff, tick + offset, cc, std.num.clamp(last, 0, 127).to_u8())
     while tick < limit {
         let boundary = if next < map.points.len() { map.points[next].tick } else { std.i64.MAX }
         if next > 0 && !(hidden && map.points[next - 1].tick < start) {
@@ -260,7 +295,7 @@ pub fn VelocityMap.controls(map: VelocityMap, mut lane: Lane, g: Gesture, cc: u8
         if boundary > limit || next == map.points.len() { break }
         tick = boundary
         while next < map.points.len() && map.points[next].tick == tick { next += 1 }
-        let value = map.points[next - 1].at(tick)
+        let value = map.value_before(next, tick)
         // changesInRange only forces markings inside the chord. A tail
         // extending past its end emits actual value changes alone.
         if tick <= end || value != last {
@@ -370,6 +405,31 @@ test "changesInRange: an inferred marking hides only the incoming tail of the ne
     assert ticks == [1920,2040,2160,2280,2400,2400,2880,3360,3840]
 }
 
+test "renderSnd includes the next accent within a triplet's written duration (Dun)" {
+    let x = Expression.new()
+    x.dynamic(0, 58)
+    let map = x.resolve()
+    map.accent(160, 120, 1.2)
+    let lane = Lane.new(0)
+    let file = File { division: 480, tracks: [Track {}] }
+    map.controls(mut lane, Gesture { staff: 0, tick: 0, ticks: 160, control_ticks: 240 }, 2)
+    lane.flush(mut file)
+    let events = file.tracks[0].events
+    assert events.len() == 82 && events[0].b == 58
+    assert events[1].tick == 160 && events[1].b == 69 && events[81].tick == 240
+}
+
+test "VelocityMap rounds the septuplet hairpin length independently of its endpoints (Dun)" {
+    let start = ms_score.Fraction.new(3839, 28)
+    let end = ms_score.Fraction.new(3849, 28)
+    let x = Expression.new()
+    x.dynamic(0, 112)
+    x.wedge(start.ticks().to_i64(), end.ticks().to_i64(), true, 0, .Normal, end.sub(start).ticks().to_i64())
+    let map = x.resolve()
+    assert map.at(263383) == 114 && map.at(263384) == 115
+    assert map.at(263931) == 126 && map.at(263932) == 127
+}
+
 test "renderSnd holds a hidden hairpin's attack through the accent decay (Bruckner 5/IV)" {
     let x = Expression.new()
     x.dynamic(0, 112)
@@ -379,7 +439,8 @@ test "renderSnd holds a hidden hairpin's attack through the accent decay (Bruckn
     let map = x.resolve()
     let lane = Lane.new(0)
     let file = File { division: 480, tracks: [Track {}] }
-    map.controls(mut lane, Gesture { staff: 0, tick: 2160, ticks: 480, emphasis: 1.2, accent_ticks: 120 }, 2)
+    map.accent(2160, 120, 1.2)
+    map.controls(mut lane, Gesture { staff: 0, tick: 2160, ticks: 480 }, 2)
     lane.flush(mut file)
     assert map.at(2160) == 67 && map.at(2186) == 66
     assert file.tracks[0].events[26].b == 77

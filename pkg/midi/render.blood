@@ -135,7 +135,8 @@ priv fn overlapping(lines: [Line], start: i64, end: i64) -> ms_score.ItemId {
 priv struct TrackPlayback {
     velocity: VelocityMap = VelocityMap {}
     custom: u8 = 0
-    changes: Vec<u8> = []
+    changed_masks: Vec<u8> = []
+    channels: Vec<Change<u64>> = []
     slurs: Vec<Line> = []
     trills: Vec<Line> = []
     rings: Vec<Line> = []
@@ -176,10 +177,13 @@ priv fn playback_maps(s: ms_score.Score, initial: u8 = SMF_INITIAL_VELOCITY) -> 
         if !(s.kind(m) is .Measure) { continue }
         let seg = s.measure(m).first_seg
         while seg.ok() {
+            if s.segment(seg).ty == ms_score.SEG_CHORD_REST { collect_accents(s, seg, mut maps) }
             let id = s.first_child(seg)
             while id.ok() {
                 if s.kind(id) is .Dynamic && enabled(s, id) {
                     dynamic_event(s, id, s.tick(seg).ticks().to_i64(), mut x)
+                } else if s.segment(seg).ty == ms_score.SEG_CHORD_REST {
+                    update_channel(s, id, seg, mut maps)
                 }
                 id = s.next(id)
             }
@@ -197,15 +201,26 @@ priv fn playback_maps(s: ms_score.Score, initial: u8 = SMF_INITIAL_VELOCITY) -> 
         let curve = ms_score.ChangeMethod.from_int(s.get_int(id, .VeloChangeMethod)) ?? .Normal
         let range = affected(s, id)
         for tr in range.0..range.1 {
-            x[tr].hairpin(line.start, line.end, rising, change, curve)
+            x[tr].wedge(line.start, line.end, rising, change, curve, span.tick2().sub(span.tick).ticks().to_i64())
         }
     }
-    for tr in 0..x.len() { maps[tr].velocity = x[tr].resolve(initial) }
+    for tr in 0..x.len() {
+        let map = x[tr].resolve(initial)
+        map.accents = std.mem.take(mut maps[tr].velocity.accents)
+        maps[tr].velocity = move map
+    }
     for id in s.spanners {
+        if s.kind(id) is .PalmMute && s.track(id) < maps.len() {
+            palm_channel(s, id, mut maps[s.track(id)])
+        }
         if s.volta_restore(id) is .Some(ticks) && s.track(id) < maps.len() {
             let first = s.staff_of(id) * ms_score.VOICES
             for tr in first..(first + ms_score.VOICES) {
                 restore_velocity(mut maps[tr].velocity, ticks.0.to_i64(), ticks.1.to_i64())
+                if !maps[tr].channels.is_empty() {
+                    let value = channel_at(maps[tr], ticks.0.to_i64())
+                    switch_channel(mut maps[tr], ticks.1.to_i64(), value)
+                }
             }
         }
     }
@@ -431,7 +446,6 @@ priv struct ChordPlan {
     g: Gesture
     stroke: Stroke
     arp: ms_score.ItemId
-    next: ms_score.ItemId
     second: ms_score.ItemId
     interval: i64
     portion: i64
@@ -593,7 +607,7 @@ priv fn plan_chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instru
         // body at ontime, e.g. after an on-beat eighth on a quarter.
         if profile.is_none() && portion == 0 { interval = 0 }
     }
-    ChordPlan { g: move g, stroke, arp, next, second, interval, portion, ornament, decoration, grace_count, graces }
+    ChordPlan { g: move g, stroke, arp, second, interval, portion, ornament, decoration, grace_count, graces }
 }
 
 // Chord::sortNotes orders percussion by descending staff line, then pitch.
@@ -686,13 +700,11 @@ priv fn has_unisons(s: ms_score.Score, chord: ms_score.ItemId, count: u64) -> bo
 priv fn chord(s: ms_score.Score, id: ms_score.ItemId, tremolo_second: bool, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, timeline: ms_score.RepeatList, pass: u64, track: TrackPlayback, starts: Map<ms_score.ItemId,ms_score.ItemId>, mut lane: Lane, options: Options, default_swing: ms_score.Swing, ordered: [(ms_score.ItemId,i32)], mut events: Vec<ms_score.NoteEvent>) -> ms_score.ItemId {
     if tremolo_second && lane.profile.is_some() { return ms_score.NO_ITEM }
     let map = track.velocity
-    let staff = s.staff_of(id)
     let cr = s.chord_rest(id)
     let ticks = s.actual_ticks(id).ticks().to_i64()
     if ticks <= 0 || cr.notes == 0 { return ms_score.NO_ITEM }
     let plan = plan_chord(s, id, inst, tick, ticks, track, default_swing, lane.profile, offset)
     let written = plan.g.control_ticks
-    let next = plan.next
     let arp = plan.arp
     let ornament = plan.ornament
     let interval = plan.interval
@@ -702,18 +714,6 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, tremolo_second: bool, inst
     let g = move plan.g
     g.offset = offset
     if inst.single_note_dynamics { g.snd = if options.soundfont { 11 } else { 2 } }
-    if g.emphasis != 1.0 && g.snd >= 0 {
-        g.accent_ticks = accent_duration(s, id, ticks)
-        if next.ok() && s.kind(next) is .Chord && s.tick(next).ticks().to_i64() == g.tick + g.accent_ticks {
-            let following = Gesture { staff, tick: 0, ticks: 0 }
-            let art = s.after_notes(next)
-            while art.ok() {
-                if (s.kind(art) is .Articulation | .Ornament) && enabled(s, art) { articulate(mut following, s.part_of(staff), s.tick(next), track, s.sym(art)) }
-                art = s.next(art)
-            }
-            g.next_emphasis = following.emphasis
-        }
-    }
     if grace_count > 0 && ornament.body == 0 {
         if lane.profile is .Some(family) { mpe_graces(s, id, track, timeline, pass, family, plan.decoration, mut g, mut lane) }
         else { grace_notes(s, id, plan.graces, false, g, track, default_swing, mut lane) }
@@ -885,11 +885,7 @@ priv fn instrument_lane(part: ms_score.Part, base: u64, index: u64) -> u64 {
 // instrument changes. A missing channel disables chord-symbol playback.
 pub fn harmony_channel(part: ms_score.Part) -> Option<u64> {
     if part.instruments.is_empty() { return .None }
-    let channels = part.instruments[0].value.channels
-    for i in 0..channels.len() {
-        if channels[i].name == "harmony" { return .Some(i) }
-    }
-    .None
+    named_channel(part.instruments[0].value, "harmony")
 }
 
 priv fn render_harmonies(s: ms_score.Score, seg: ms_score.ItemId, tr: u64, timeline: ms_score.RepeatList, offset: i64, map: VelocityMap, mut lane: Lane) {
@@ -977,6 +973,8 @@ priv fn play_staff(s: ms_score.Score, staff: u64, timeline: ms_score.RepeatList,
                         let index = ms_score.at_index(part.instruments, tick) ?? 0
                         let lane = instrument_lane(part, base, index)
                         let inst: view ms_score.Instrument = part.instruments[index].value
+                        let sub = channel_at(maps[tr], tick.ticks().to_i64())
+                        if sub < inst.channels.len() { lane += sub }
                         drum_order(s, id, inst, mut order)
                         consumed[voice] = chord(s, id, tremolo_second, inst, tick, offset, timeline, pass, maps[tr], starts, mut r.lanes[lane], options, default_swing, order, mut events)
                     }
