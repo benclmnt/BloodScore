@@ -140,6 +140,7 @@ static struct {
     uint32_t turn;
     __strong NSData *last;   // the arguments of the last render
     uint64_t seen;           // `g_changes` then
+    __strong id<MTLCommandBuffer> under_way;   // the render to wait for
 } g_sheets[SHEETS];
 static uint64_t g_changes = 1;   // counts changes of pages and glyphs
 static uint32_t g_gpu_us;
@@ -220,7 +221,7 @@ void studio_ink_picture(uint64_t num, uint32_t w, uint32_t h, const uint8_t *rgb
 void studio_ink_tint(uint64_t num, uint64_t first, uint64_t count, uint32_t color) {
     StudioPage *p = g_pages[@(num)];
     if (!p || first + count > p->count) return;
-    Mark *marks = p->marks.contents;   // no render is under way: each one is waited for
+    Mark *marks = p->marks.contents;   // no render is under way: each frame settles its own
     for (uint64_t i = first; i < first + count; i++) marks[i].color = color;
     g_changes++;
 }
@@ -292,8 +293,8 @@ static void draw_tiles(id<MTLRenderCommandEncoder> enc, uint64_t num, Place plac
     draw(enc, place, buffer(&tiles, sizeof tiles), buffer(NULL, 0), 0, 1);
 }
 
-// Colours: behind the pages, paper; so for the pictures over them. Returns the slot that shows the result: the last one if nothing changed,
-// 0 on failure.
+// Colours: behind the pages, paper; so for the pictures over them. Returns the slot that shows the result once `studio_ink_settle`
+// has run: the last one if nothing changed, 0 on failure.
 uint32_t studio_ink_render(uint32_t sheet, float scale, float density, const float *corner, uint64_t corner_len,
                            const uint32_t *colors, uint64_t color_len, const uint64_t *tiles, uint64_t tile_len,
                            const uint64_t *ids, uint64_t id_len, const float *places, uint64_t place_len,
@@ -348,10 +349,21 @@ uint32_t studio_ink_render(uint32_t sheet, float scale, float density, const flo
         if (over_len) draw(enc, (Place){ { 0, 0 }, { w, h }, 1, 0 }, buffer(over, over_len * sizeof(Mark)), none, 0, over_len);
         [enc endEncoding];
         [cmd commit];
-        [cmd waitUntilCompleted];   // the window's queue samples the texture next
+        g_sheets[sheet].under_way = cmd;
         g_sheets[sheet].last = now;
         g_sheets[sheet].seen = g_changes;
+        return turn + 1;
+    }
+}
+
+// Waits for the renders that are under way: before the window's queue samples their textures, and before marks change.
+void studio_ink_settle(void) {
+    for (int i = 0; i < SHEETS; i++) {
+        id<MTLCommandBuffer> cmd = g_sheets[i].under_way;
+        if (!cmd) continue;
+        g_sheets[i].under_way = nil;
+        [cmd waitUntilCompleted];
         g_gpu_us += (uint32_t)((cmd.GPUEndTime - cmd.GPUStartTime) * 1e6);
-        return cmd.status == MTLCommandBufferStatusCompleted ? turn + 1 : 0;
+        if (cmd.status != MTLCommandBufferStatusCompleted) g_sheets[i].last = nil;   // drawn again next time
     }
 }
