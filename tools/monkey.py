@@ -52,7 +52,7 @@ def sequence(seed, length, codes, audit):
         elif x < .1:
             out.append(f"{r.choice(['', '', '', 'cmd-'])}pull/{r.randrange(6)}/{r.randrange(-300, 300)}/{r.randrange(-80, 80)}")
         elif x < .25:
-            out.append(f"{r.choice(['click', 'shift-click', 'cmd-click'])}/{r.randrange(300, 900)}/{r.randrange(150, 700)}")
+            out.append(f"{r.choice(['click', 'click', 'shift-click', 'cmd-click', 'shift-point'])}/{r.randrange(300, 900)}/{r.randrange(150, 700)}")
         elif x < .35:
             out.append(r.choice(COMMON))
         elif x < .42:
