@@ -558,6 +558,9 @@ def same_value(a, b):
 # ---------------------------------------------------------------- styled properties per element
 
 ELEMENT_STYLES = {}  # variant in lower case -> {pid: sid}
+# Elements whose table has another name (`Score.element_style`).
+STYLE_TABLES = {"gradualtempochange": "gradualtempo", "partiallyricsline": "lyricsline", "fretdiagram": "fret", "harmony": "chordsymbol",
+                "tremolosinglechord": "tremolo", "playcounttext": "playcount", "playtechannotation": "annotation"}
 
 
 def gen_element_styles():
@@ -1019,7 +1022,8 @@ def gen_defaults():
                         if v is None:
                             special.setdefault((c, "default" if table is own else "style"), set()).add(camel(pid))
         # Elements start with what the style says, whatever `propertyDefault` calls their default.
-        for pid, sid in ELEMENT_STYLES.get(camel(k).lower(), {}).items():
+        table = camel(k).lower()
+        for pid, sid in ELEMENT_STYLES.get(STYLE_TABLES.get(table, table), {}).items():
             if flat.get(pid):
                 flat[pid] = f".Style(.{camel(sid)})"
         kinds.append((len(rows), len(rows) + len(flat), len(sid_rows), len(sid_rows) + len(flat_sid)))
