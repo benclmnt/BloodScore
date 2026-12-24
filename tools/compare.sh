@@ -74,6 +74,14 @@ produce() {
   rm -rf "$tmp"; return $rc
 }
 
+# show_diff REF CUR OUT: a diff for the worker to read. Only a report (the verdict is already FAIL): diff can take
+# hours on two large, very different files (26 MB MusicXML), so it gets 60 s and a note if it runs out.
+show_diff() {
+  timeout 60 diff <(norm "$1") <(norm "$2") > "$3" 2>/dev/null
+  [ $? = 124 ] && echo "(diff took over 60 s; first difference: $(cmp <(norm "$1") <(norm "$2") 2>&1 | head -1))" > "$3"
+  return 0
+}
+
 # one SCORE: print "PASS name", or "FAIL name (why)"
 one() {
   local s="$1" name rc; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
@@ -104,7 +112,7 @@ one() {
     *)
       while IFS= read -r r; do
         c="$CUR/$(basename "$r")"
-        [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && diff <(norm "$r") <(norm "$c") > "$DIFF/$(basename "$r").diff" 2>/dev/null; }
+        [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && show_diff "$r" "$c" "$DIFF/$(basename "$r").diff"; }
       done < <(outputs "$REF" "$name") ;;
   esac
   if [ $ok = 1 ]; then echo "PASS $name"; else echo "FAIL $name"; fi
