@@ -611,6 +611,7 @@ def generate(module, fonts, pack, signed):
     postscript = []
     slanted = []
     size_decorations = {}
+    tracks = defaultdict(list)
     # QRawFont supplies a few aliases even without a cmap entry. Infer
     # their ASCII equivalents, checking consistency across all faces.
     aliases = defaultdict(list)
@@ -632,6 +633,12 @@ def generate(module, fonts, pack, signed):
         font = TTFont(file)
         style = font['head'].macStyle
         paths.append((font['name'].getBestFamilyName(), 'true' if style & 1 else '', 'true' if style & 2 else '', file))
+    # Missing families (including Plantin MT Std) resolve to the system
+    # UI family, not Edwin. At engraving sizes the regular and italic
+    # faces use the default optical-size masters of the variable fonts.
+    system = '.AppleSystemUIFont'
+    for suffix in ('', 'Italic'):
+        paths.append((system, '', 'true' if suffix else '', supplemental.parent / f'SFNS{suffix}.ttf'))
     # CoreText cascades observed in Studio PDFs (not the standalone Qt
     # application's cascade). Only retain the selected blocks, not entire
     # fallback families or their unrelated OpenType features.
@@ -689,6 +696,9 @@ def generate(module, fonts, pack, signed):
             # scalar and its low byte, e.g. Wingdings '1' and U+F031.
             symbol = font['cmap'].getcmap(3, 0).cmap
             cmap = {**symbol, **{c - 0xf000: g for c, g in symbol.items() if 0xf000 <= c <= 0xf0ff}}
+        if name == system:
+            # Plane 16 contains an Apple-private alias outside our 18-bit cmap.
+            cmap = {c: g for c, g in cmap.items() if c < 0x100000}
         if fallback:
             cmap = {c: g for c, g in cmap.items() if c in selected}
             bidi_codes.update(cmap)
@@ -792,6 +802,8 @@ def generate(module, fonts, pack, signed):
                 offset += len(entry)
         if not fallback:
             by_family[name][(bold == 'true', italic == 'true')] = ident
+            if 'trak' in font and font['trak'].horizData:
+                tracks[tuple(sorted(font['trak'].horizData[0].items()))].append(ident)
         os2 = font.get('OS/2')  # AppleMyungjo has only hhea metrics.
         heights = (os2.sTypoAscender, -os2.sTypoDescender, os2.sTypoLineGap) if os2 else ()
         if not any(heights[:2]):
@@ -899,19 +911,41 @@ def generate(module, fonts, pack, signed):
     pairs = ''.join(pack(a, 3) + pack(b, 3) + pack(c, 3) for a, b, c in sorted(compose))
     lines.append(f'priv const COMPOSITIONS: str = r"{pairs}"')
     lines += ['', 'priv fn face_index(font: Font) -> u8 {', '    match std.text.ascii_lower_str(font.family) {']
+    # Qt's .Times Fallback uses Times New Roman Regular's exact font
+    # tables for every style; unlike an explicit Times New Roman request,
+    # bold and italic are synthesized.
+    by_family['Times'] = {(False, False): by_family['Times New Roman'][False, False]}
     for name, styles in by_family.items():
         expr = styles[False, False]
         if len(styles) == 4:
             expr = (f'if font.bold {{ if font.italic {{ {styles[True, True]} }} else {{ {styles[True, False]} }} }} '
                     f'else if font.italic {{ {styles[False, True]} }} else {{ {expr} }}')
         elif len(styles) == 2:
-            expr = f'if font.bold {{ {styles[True, False]} }} else {{ {expr} }}'
-        lines.append(f'        "{name.lower()}" => {expr},')
-    lines += ['        _ => 0', '    }', '}', '']
+            if (True, False) in styles:
+                expr = f'if font.bold {{ {styles[True, False]} }} else {{ {expr} }}'
+            else:
+                expr = f'if font.italic {{ {styles[False, True]} }} else {{ {expr} }}'
+        if name == system:
+            default = expr
+        else:
+            lines.append(f'        "{name.lower()}" => {expr},')
+    lines += [f'        _ => {default}', '    }', '}', '']
     for column, style in [(1, 'bold'), (2, 'italic')]:
         test = ' || '.join(f'index == {i}' for i, face in enumerate(paths) if face[column] == 'true')
         lines += [f'priv fn {style}_face(index: u8) -> bool {{ {test} }}', '']
-    lines += ['priv fn decoration(fm: FontMetrics) -> (f64, f64) {']
+    # HarfBuzz AAT tracking: interpolate the normal horizontal track
+    # at the requested point size, then scale by the rounded ppem.
+    lines += ['priv fn tracking(index: u8, points: f64) -> f64 {']
+    for track, ids in tracks.items():
+        condition = ' || '.join(f'index == {i}' for i in ids)
+        lines += [f'    if {condition} {{', f'        if points <= {track[0][0]} {{ return {float(track[0][1])} }}']
+        for (a, x), (b, y) in zip(track, track[1:]):
+            if x != y:
+                lines.append(f'        if points <= {b} {{ return {float(x)} + (points - {a}) * ({float(y-x)}) / {b-a} }}')
+            elif x != track[-1][1]:
+                lines.append(f'        if points <= {b} {{ return {float(x)} }}')
+        lines += [f'        return {float(track[-1][1])}', '    }']
+    lines += ['    0.0', '}', '', 'priv fn decoration(fm: FontMetrics) -> (f64, f64) {']
     for i, data in size_decorations.items():
         lines += [f'    if fm.index == {i} && fm.pixels >= 1.0 && fm.pixels <= {len(data) // 6}.0 {{',
                   f'        let data = r"{data}"', '        let at = (fm.pixels.to_u64() - 1) * 6',

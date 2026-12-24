@@ -131,9 +131,11 @@ def cascade(mscore, paths, fallbacks):
             for style in range(4):
                 b, it = bool(style & 1), bool(style & 2)
                 if (name, b, it) not in styles:
-                    it = False
-                if (name, b, it) not in styles:
-                    b = False
+                    if (name, b, False) in styles:
+                        it = False
+                    else:
+                        b = False
+                        it = it and (name, False, True) in styles
                 if (b, it) == (bold == 'true', italic == 'true'):
                     target = primary if text else music
                     target[4 * i + style] = (name, 'true' if style & 1 else '', 'true' if style & 2 else '', path)
@@ -194,6 +196,15 @@ def cascade(mscore, paths, fallbacks):
     rows = defaultdict(list)
     bias = ord('#')  # First printable ASCII byte after the string delimiter.
     for i, options in choices.items():
+        # A fallback alias can have the same PDF destination as a
+        # primary glyph (SFNS Italic U+2219). The primary cmap wins
+        # before fallback lookup, so there is no engine to select there.
+        ambiguous = [c for c, names in options.items() if len(names) > 1]
+        if ambiguous:
+            cmap = TTFont(primary[i][3]).getBestCmap()
+            for c in ambiguous:
+                assert c in cmap, (i, c, options[c])
+                del options[c]
         choices_for_face = {c: name for c, (name,) in options.items()}
         # Printable ASCII: one byte per BMP symbol. A zero means primary
         # coverage or an engine whose outlines we don't support yet.
