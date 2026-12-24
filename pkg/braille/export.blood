@@ -1,0 +1,298 @@
+namespace ms_braille
+
+// Writes a score as music braille (`braille.cpp`): the texts of its frames, its staves, and then the music, a line of
+// each staff at a time.
+
+const LINE_LENGTH: u64 = 40
+
+/// What the reader has been told of a staff.
+@derive(Copy)
+struct Told {
+    /// The last note, from which the octave of the next follows.
+    note: ms_score.ItemId = ms_score.NO_ITEM
+    clef: ms_score.ClefType = .Invalid
+    key: i32 = ms_score.KEY_INVALID
+}
+
+@derive(Copy)
+struct Slur {
+    item: ms_score.ItemId
+    start: ms_score.ItemId
+    end: ms_score.ItemId
+    /// Over more than four notes.
+    long: bool
+}
+
+struct Exporter {
+    told: Vec<Told>
+    orders: ms_layout.NoteOrders
+    /// By measure, those that are over some of it, in the order the reference finds them.
+    slurs: Vec<Vec<Slur>>
+    hairpins: Vec<Vec<ms_score.ItemId>>
+    voltas: Vec<Vec<ms_score.ItemId>>
+}
+
+pub fn encode(s: ms_score.Score) -> Vec<u8> {
+    let layout = ms_layout.lay_out(s)
+    let none: Vec<Vec<ms_score.ItemId>> = [[] for _ in 0..s.measures.len()]
+    let x = Exporter {
+        told: [Told {} for _ in 0..s.staves.len()], orders: layout.note_orders(s)
+        , slurs: [[] for _ in 0..s.measures.len()], hairpins: none.clone(), voltas: none
+    }
+    x.index_lines(s)
+    let out = ""
+    write_credits(mut out, s, layout)
+    for i in 0..s.staves.len() { push_line(mut out, words("${i + 1} ${s.instrument(i, ms_score.FRACTION_ZERO).track_name}")) }
+    out.push("\n")
+    x.write_music(mut out, s, layout)
+    std.bytes.of_str(out)
+}
+
+fn push_line(mut out: str, line: str) {
+    out.push(line)
+    out.push("\n")
+}
+
+fn write_credits(mut out: str, s: ms_score.Score, layout: ms_layout.Layout) {
+    for bar in layout.bars {
+        if !bar.frame || !(s.kind(bar.item) is .Vbox) { continue }
+        let c = s.first_child(bar.item)
+        while c.ok() {
+            if s.kind(c) is .Text { push_line(mut out, words(s.plain_text(c))) }
+            c = s.next(c)
+        }
+    }
+    for role in ["arranger", "composer", "lyricist", "poet", "translator"] {
+        let name = s.meta_tag(role) ?? ""
+        if !name.is_empty() { push_line(mut out, words("$role $name")) }
+    }
+    let copyright = s.meta_tag("copyright") ?? ""
+    if !copyright.is_empty() { push_line(mut out, words("© $copyright")) }
+    out.push("\n")
+}
+
+fn Exporter.write_music(mut x: Exporter, mut out: str, s: ms_score.Score, layout: ms_layout.Layout) {
+    let opens = [false for _ in 0..layout.bars.len()]
+    for sys in layout.systems {
+        for n in sys.first..sys.last {
+            if !layout.bars[n].frame {
+                opens[n] = true
+                break
+            }
+        }
+    }
+    let staves = s.staves.len()
+    let lines: Vec<str> = ["" for _ in 0..staves]
+    let length: u64 = 0
+    // The measure is too long for any line.
+    let oversize = false
+    let n: u64 = 0
+    while n < layout.bars.len() {
+        if layout.bars[n].frame {
+            n += 1
+            continue
+        }
+        if length == 0 && staves > 0 {
+            let number = words("${s.measure(layout.bars[n].item).no + 1}")
+            // Without the number sign.
+            number = "${number[1..]} "
+            length = number.len()
+            lines[0].push(number)
+            for i in 1..staves { lines[i].push(std.text.repeat(" ", length)) }
+        }
+        let page = Place { n, opens: opens[n], signs: Signs.new(layout.bars[n], staves) }
+        let music = [x.measure(s, layout, page, i) for i in 0..staves]
+        let widest: u64 = 0
+        for m in music { widest = std.num.max(widest, columns(m)) }
+        if widest + length > LINE_LENGTH && !oversize {
+            // It is written again, on a line of its own.
+            for i in 0..staves { push_line(mut out, std.mem.take(mut lines[i])) }
+            length = 0
+            x.forget_notes()
+            oversize = widest >= LINE_LENGTH - 4
+            continue
+        }
+        length += widest
+        for i in 0..staves {
+            lines[i].push(music[i])
+            lines[i].push(std.text.repeat(" ", widest - columns(music[i])))
+        }
+        let ends = s.section_break(layout.bars[n].last).ok()
+        if oversize || ends {
+            for i in 0..staves { push_line(mut out, std.mem.take(mut lines[i])) }
+            length = 0
+            x.forget_notes()
+            oversize = false
+            if ends { out.push("\n") }
+        }
+        n += 1
+    }
+    for line in lines { push_line(mut out, line) }
+}
+
+fn Exporter.forget_notes(mut x: Exporter) { for t in mut x.told { t.note = ms_score.NO_ITEM } }
+
+// ---------------------------------------------------------------- lines and curves
+
+fn end_track(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
+    let to = s.spanner(id).track2
+    if to != ms_score.NO_TRACK && s.kind(id).crosses_staves() { to.to_u64() } else { s.track(id) }
+}
+
+fn Exporter.index_lines(mut x: Exporter, s: ms_score.Score) {
+    for id in s.lines_found() {
+        let kind = s.kind(id)
+        if !(kind is .Slur | .Hairpin | .Volta) { continue }
+        let line = s.spanner(id)
+        let (first, last) = (s.measure_at(line.tick), s.measure_at(line.tick2()))
+        if !first.ok() || !last.ok() { continue }
+        let (from, to) = (s.measure(first).index.to_u64(), s.measure(last).index.to_u64())
+        if kind is .Volta {
+            x.voltas[from].push(id)
+            continue
+        }
+        // Only those that stay in their voice are written.
+        if end_track(s, id) != s.track(id) { continue }
+        if kind is .Slur {
+            let slur = Slur { item: id, start: s.line_start(id), end: s.line_end(id), long: false }
+            slur.long = is_long(s, slur)
+            for i in from..=to { x.slurs[i].push(slur) }
+        } else {
+            for i in from..=to { x.hairpins[i].push(id) }
+        }
+    }
+}
+
+/// Whether more than four notes are under a slur. Those tied to the next don't count (`Braille::notesInSlur`).
+fn is_long(s: ms_score.Score, slur: Slur) -> bool {
+    let line = s.spanner(slur.item)
+    let track = s.track(slur.item)
+    let m = s.measure_at(line.tick)
+    let seg = s.find_segment(m, ms_score.SEG_CHORD_REST, line.tick.sub(s.measure(m).tick))
+    let count: u64 = 0
+    while seg.ok() && count <= 4 {
+        let cr = s.el(seg, track)
+        let at = s.tick(seg)
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+        if !cr.ok() { continue }
+        if s.kind(cr) is .Chord && cr != slur.end {
+            let next = s.next_chord_rest(cr)
+            if tied_to(s, cr, next) { continue }
+        }
+        count += 1
+        if at == line.tick2() { break }
+    }
+    count > 4
+}
+
+/// The chord that a tie from a note leads to, if it has one there.
+fn tied_chord(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let tie = s.note(note).tie_for
+    if !tie.ok() || !s.spanner(tie).end.ok() { return ms_score.NO_ITEM }
+    s.parent(s.spanner(tie).end)
+}
+
+fn tied_to(s: ms_score.Score, chord: ms_score.ItemId, next: ms_score.ItemId) -> bool {
+    if !next.ok() { return false }
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        if tied_chord(s, note) == next { return true }
+        note = s.next(note)
+    }
+    false
+}
+
+fn has_ties(s: ms_score.Score, cr: ms_score.ItemId) -> bool {
+    if !(s.kind(cr) is .Chord) { return false }
+    let note = s.first_child(cr)
+    for _ in 0..s.chord_rest(cr).notes {
+        if s.note(note).tie_for.ok() { return true }
+        note = s.next(note)
+    }
+    false
+}
+
+fn touches(s: ms_score.Score, line: ms_score.ItemId, cr: ms_score.ItemId) -> bool {
+    let at = s.tick(cr)
+    s.track(line) == s.track(cr) && s.spanner(line).tick <= at && s.spanner(line).tick2() >= at
+}
+
+/// The slurs over a chord or rest, and those that end or start there.
+fn Exporter.slurs_at(x: Exporter, s: ms_score.Score, cr: ms_score.ItemId) -> Vec<Slur> {
+    if !cr.ok() { return [] }
+    [slur for slur in x.slurs[s.measure(s.measure_of(cr)).index] if touches(s, slur.item, cr)]
+}
+
+/// Whether one ends where another starts, of the long or the short ones.
+fn converge(slurs: [Slur], long: bool) -> bool {
+    for a in slurs {
+        for b in slurs {
+            if a.item != b.item && a.long == long && b.long == long && a.start == b.end { return true }
+        }
+    }
+    false
+}
+
+fn slur_before(s: ms_score.Score, cr: ms_score.ItemId, slurs: [Slur]) -> str {
+    if converge(slurs, true) { return ";b^2" }
+    let out = ""
+    for slur in slurs { if slur.long && s.spanner(slur.item).tick == s.tick(cr) { out.push(";b") } }
+    out
+}
+
+fn Exporter.slur_after(x: Exporter, s: ms_score.Score, cr: ms_score.ItemId, slurs: [Slur]) -> str {
+    if converge(slurs, true) { return "" }
+    let short = false
+    let ends = ""
+    for slur in slurs {
+        let last = s.spanner(slur.item).tick2() == s.tick(cr)
+        // Slurs say nothing new where there are ties.
+        if !slur.long && !last && !has_ties(s, cr) { short = true }
+        if slur.long && last { ends.push("^2") }
+    }
+    if !short { return ends }
+    "${if converge(x.slurs_at(s, s.next_chord_rest(cr)), false) { ",c" } else { "c" }}$ends"
+}
+
+fn Exporter.hairpins_at(x: Exporter, s: ms_score.Score, cr: ms_score.ItemId) -> Vec<ms_score.ItemId> {
+    [id for id in x.hairpins[s.measure(s.measure_of(cr)).index] if touches(s, id, cr)]
+}
+
+fn Exporter.hairpin_before(mut x: Exporter, s: ms_score.Score, cr: ms_score.ItemId, lines: [ms_score.ItemId]) -> str {
+    let out = ""
+    for id in lines {
+        if s.line_start(id) != cr { continue }
+        x.told[s.staff_of(id)].note = ms_score.NO_ITEM
+        let text = lower_case(s.get_str(id, .BeginText))
+        let sign: str = match s.hairpin_type(id) { .CrescHairpin => ">c", .DimHairpin => ">d", .CrescLine | .DimLine => "''", .Invalid => "" }
+        if sign.is_empty() { continue }
+        if !text.is_empty() {
+            for end in [".", "'"] { if text.ends_with(end) { text = text[..text.len() - 1].clone() } }
+            out.push(">")
+            out.push(words(text))
+        }
+        out.push(sign)
+    }
+    out
+}
+
+fn Exporter.hairpin_after(mut x: Exporter, s: ms_score.Score, cr: ms_score.ItemId, lines: [ms_score.ItemId]) -> str {
+    let out = ""
+    for id in lines {
+        if s.line_end(id) != cr { continue }
+        x.told[s.staff_of(id)].note = ms_score.NO_ITEM
+        out.push(match s.hairpin_type(id) { .CrescHairpin => ">3", .DimHairpin => ">4", .CrescLine | .DimLine => ">'", .Invalid => "" })
+    }
+    out
+}
+
+fn volta_text(text: str) -> str {
+    let out = ""
+    for part in text.replace(".", ",").replace(" ", ",").split(",") {
+        if part.is_empty() { continue }
+        out.push("#")
+        out.push(part)
+    }
+    out.push("'")
+    out
+}

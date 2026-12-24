@@ -20,6 +20,7 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 | `pkg/ove` | `ms_ove` | Overture (`.ove`, `.scw`) import |
 | `pkg/mei` | `ms_mei` | MEI Basic (`.mei`) import and export |
 | `pkg/mnx` | `ms_mnx` | MNX (`.mnx`, `.json`) import and export |
+| `pkg/braille` | `ms_braille` | Music braille (`.brf`) export |
 | `pkg/bb` | `ms_bb` | Band-in-a-Box (`.sgu`, `.mgu`) import |
 | `pkg/midi` | `ms_midi` | SMF import/export, playback event rendering (repeats, dynamics, articulations) |
 | `pkg/synth` | `ms_synth` | SF2/SF3 synth, audio export (wav/flac/ogg/mp3), CoreAudio output |
