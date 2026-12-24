@@ -287,7 +287,7 @@ static void draw_page(id<MTLRenderCommandEncoder> enc, Place place, StudioPage *
 uint32_t studio_ink_render(uint32_t sheet, float scale, const uint32_t *colors, uint64_t color_len,
                            const uint64_t *ids, uint64_t id_len, const float *places, uint64_t place_len,
                            const Mark *over, uint64_t over_len) {
-    if (sheet >= SHEETS || color_len < 2 || place_len < id_len * 4 || !g_sheets[sheet].views[0]) return 0;
+    if (sheet >= SHEETS || color_len < 2 || place_len < id_len * 7 || !g_sheets[sheet].views[0]) return 0;
     @autoreleasepool {
         NSMutableData *now = [NSMutableData dataWithBytes:&scale length:4];
         [now appendBytes:colors length:8];
@@ -312,13 +312,21 @@ uint32_t studio_ink_render(uint32_t sheet, float scale, const uint32_t *colors, 
         [enc setFragmentBuffer:g_glyphs offset:0 atIndex:3];
         id<MTLBuffer> none = buffer(NULL, 0);
         for (uint64_t i = 0; i < id_len; i++) {
-            const float *r = places + i * 4;
+            const float *o = places + i * 7, *r = o + 2;
+            float x0 = 0, y0 = 0, x1 = w, y1 = h;
+            if (r[4]) {
+                x0 = fminf(fmaxf(r[0], 0), w); y0 = fminf(fmaxf(r[1], 0), h);
+                x1 = fminf(fmaxf(r[0] + r[2], 0), w); y1 = fminf(fmaxf(r[1] + r[3], 0), h);
+                if (x1 <= x0 || y1 <= y0) continue;
+            }
+            [enc setScissorRect:(MTLScissorRect){ (NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0) }];
             Mark paper = { r[0], r[1] + r[3] / 2, r[0] + r[2], r[1] + r[3] / 2, r[3], 0, 0, colors[1] };
             Place whole = { { 0, 0 }, { w, h }, 1, 0 };
             draw(enc, whole, buffer(&paper, sizeof paper), none, 0, 1);
             StudioPage *p = g_pages[@(ids[i])];
-            if (p) draw_page(enc, (Place){ { r[0], r[1] }, { w, h }, scale, 0 }, p, ids[i]);
+            if (p) draw_page(enc, (Place){ { o[0], o[1] }, { w, h }, scale, 0 }, p, ids[i]);
         }
+        [enc setScissorRect:(MTLScissorRect){ 0, 0, target.width, target.height }];
         if (over_len) draw(enc, (Place){ { 0, 0 }, { w, h }, 1, 0 }, buffer(over, over_len * sizeof(Mark)), none, 0, over_len);
         [enc endEncoding];
         [cmd commit];
