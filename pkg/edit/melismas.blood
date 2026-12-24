@@ -2,43 +2,73 @@ namespace ms_edit
 
 // Hyphens and extension lines of lyrics, as the music under them changes.
 
-/// The syllables before those that go with an item end their words, if nothing follows them soon (`Lyrics::removeFromScore`).
+/// The syllables before those that go with an item end their words, if nothing follows them soon, and dashes that lead to
+/// them from before a repeat go too (`Lyrics::removeFromScore`).
 fn Editor.loosen_words(mut e: Editor, gone: ms_score.ItemId) {
     if !e.s().parent(gone).ok() { return }
-    if e.s().kind(gone) is .Lyrics { return e.loosen_before(gone) }
+    if e.s().kind(gone) is .Lyrics { return e.loosen_syllable(gone) }
     let c = e.s().first_child(gone)
     while c.ok() {
-        if e.s().kind(c) is .Lyrics { e.loosen_before(c) }
+        if e.s().kind(c) is .Lyrics { e.loosen_syllable(c) }
         c = e.s().next(c)
     }
 }
 
-/// The same for a syllable that goes to the other side of the staff, and it leaves those after it.
-fn Editor.loosen_side(mut e: Editor, lyrics: ms_score.ItemId) {
+priv fn Editor.loosen_syllable(mut e: Editor, lyrics: ms_score.ItemId) {
     e.loosen_before(lyrics)
-    if hyphened(e.s(), lyrics) { e.loose_words.push(lyrics) }
+    if is_grace(e.s(), e.s().parent(lyrics)) || e.s().plain_text(lyrics).is_empty() { return }
+    let dash = incoming_dash(e.s(), lyrics)
+    if dash.ok() { e.remove_span(dash) }
+}
+
+/// The dash that leads to a syllable from where the music jumps here (`findPrevPartialLyricsLineDash`), or none.
+priv fn incoming_dash(s: ms_score.Score, lyrics: ms_score.ItemId) -> ms_score.ItemId {
+    let tick = s.tick(s.parent(lyrics))
+    for id in s.spanners {
+        let x = s.spanner(id)
+        if x.tick > tick { break }
+        if !(s.kind(id) is .PartialLyricsline) || s.is_melisma_line(id) || x.tick2() < tick || s.track(id) != s.track(lyrics) { continue }
+        if s.get_int(id, .Verse) == s.get_int(lyrics, .Verse) && s.is_above(id) == s.is_above(lyrics) { return id }
+    }
+    ms_score.NO_ITEM
+}
+
+/// Before a syllable goes to another verse, or to the other side of the staff, where it leaves those after it too
+/// (`Lyrics::setProperty`).
+fn Editor.loosen_moving(mut e: Editor, lyrics: ms_score.ItemId, pid: ms_score.Pid) {
+    if !(pid is .Placement | .Verse) || !(e.s().kind(lyrics) is .Lyrics) || !e.s().parent(lyrics).ok() { return }
+    e.loosen_before(lyrics)
+    if !(pid is .Placement) || is_grace(e.s(), e.s().parent(lyrics)) { return }
+    let after = e.s().next_syllable(lyrics)
+    if after.ok() { e.loosen(lyrics, after) }
 }
 
 priv fn Editor.loosen_before(mut e: Editor, lyrics: ms_score.ItemId) {
     if is_grace(e.s(), e.s().parent(lyrics)) { return }
     let before = e.s().prev_syllable(lyrics)
-    if before.ok() && hyphened(e.s(), before) { e.loose_words.push(before) }
+    if before.ok() { e.loosen(before, lyrics) }
+}
+
+/// The hyphen of a syllable won't lead to `next` any more. It may lead nowhere if that was at the end of its measure and
+/// the music jumps from there (`Lyrics::setNeedRemoveInvalidSegments`).
+priv fn Editor.loosen(mut e: Editor, word: ms_score.ItemId, next: ms_score.ItemId) {
+    if !hyphened(e.s(), word) { return }
+    let last = last_cr(e.s(), e.s().measure_of(word), e.s().track(word))
+    if last.ok() && e.s().parent(next) == last && Playing.of(e.s()).leaves(e.s(), last) { return }
+    e.loose_words.push(word)
 }
 
 priv fn hyphened(s: ms_score.Score, lyrics: ms_score.ItemId) -> bool {
     (ms_score.LyricsSyllabic.from_int(s.get_int(lyrics, .Syllabic)) ?? .Single) is .Begin | .Middle
 }
 
-/// Ends the words whose hyphens go on over notes without a syllable, but not if the music jumps from there
-/// (`Lyrics::removeInvalidSegments`).
+/// Ends the words whose hyphens go on over notes without a syllable (`Lyrics::removeInvalidSegments`).
 fn Editor.end_words(mut e: Editor) {
     if e.loose_words.is_empty() { return }
     for id in std.mem.take(mut e.loose_words) {
         if !e.alive(id) || !hyphened(e.s(), id) || !e.s().is_sustained(id) { continue }
         let cr = e.s().parent(id)
         if e.s().get(id, .LyricTicks) is .Fraction(t) && t >= e.s().chord_rest(cr).ticks { continue }
-        let last = last_cr(e.s(), e.s().measure_of(cr), e.s().track(cr))
-        if Playing.of(e.s()).leaves(e.s(), last) { continue }
         let begins = e.s().get_int(id, .Syllabic) == ms_score.LyricsSyllabic.Begin.to_int()
         e.set(id, .Syllabic, .Int((if begins { ms_score.LyricsSyllabic.Single } else { ms_score.LyricsSyllabic.End }).to_int()))
         if e.s().is_set(id, .LyricTicks) { e.reset(id, .LyricTicks) }
@@ -49,12 +79,25 @@ fn Editor.end_words(mut e: Editor) {
 /// The melismas of changed music end on chords again: a line whose last chord went ends on the chord before it, or on
 /// the next one if that starts right there (`LyricsLayout::createOrRemoveLyricsLine`).
 fn Editor.settle_melismas(mut e: Editor) {
-    if e.marked.is_empty() && e.inserted.is_empty() { return }
-    for i in 0..e.s().items.len() {
-        if !(e.s().items[i].kind is .Lyrics) { continue }
-        let id = ms_score.ItemId { raw: i.to_u32() }
+    if e.s().lyrics.is_empty() || e.marked.is_empty() && e.inserted.is_empty() { return }
+    // What changed is between these.
+    let from = ms_score.Fraction.new(std.i32.MAX, 1)
+    let to = ms_score.FRACTION_ZERO
+    for m in e.marked {
+        let bar = e.s().measure(m)
+        from = from.min(bar.tick)
+        to = to.max(bar.tick.add(bar.ticks))
+    }
+    for x in e.inserted {
+        from = from.min(x.tick.min(x.tick.add(x.len)))
+        to = to.max(x.tick.max(x.tick.add(x.len)))
+    }
+    for i in 0..e.s().lyrics.len() {
+        let id = e.s().lyrics[i]
         let .Fraction(ticks) = e.s().get(id, .LyricTicks) else { continue }
         if ticks.num <= 0 || ticks == ms_score.OWN_CHORD || !e.alive(id) { continue }
+        let start = e.s().tick(e.s().parent(id))
+        if start > to || start.add(ticks) < from { continue }
         let now = valid_melisma(e.s(), id, ticks)
         if now != ticks { e.set(id, .LyricTicks, .Fraction(now)) }
     }
@@ -70,8 +113,14 @@ priv fn valid_melisma(s: ms_score.Score, lyrics: ms_score.ItemId, ticks: ms_scor
     let at = start
     while at.ok() && s.tick(at) < end { at = next_on(s, at, track / ms_score.VOICES * ms_score.VOICES, ms_score.VOICES) }
     if at.ok() && s.tick(at) == end && is_chord_at(s, at, track) { return ticks }
-    if !at.ok() { at = s.measure(s.measures[s.measures.len() - 1]).last_seg }
-    let p = s.prev_segment_across(at, ms_score.SEG_CHORD_REST)
+    let p = ms_score.NO_ITEM
+    if at.ok() { p = s.prev_segment_across(at, ms_score.SEG_CHORD_REST) } else {
+        let last = s.last_measure()
+        if last.ok() { at = s.measure(last).last_seg }
+        if !at.ok() { return ms_score.FRACTION_ZERO }
+        // The bar line there is made by the layout, so the last segment here may be that of the last chord.
+        p = if s.segment(at).ty == ms_score.SEG_CHORD_REST { at } else { s.prev_segment_across(at, ms_score.SEG_CHORD_REST) }
+    }
     while p.ok() && p != start && !is_chord_at(s, p, track) { p = s.prev_segment_across(p, ms_score.SEG_CHORD_REST) }
     if p.ok() && p != start { return s.tick(p).sub(from) }
     let next = next_on(s, at, track, 1)
