@@ -4,7 +4,7 @@ namespace ms_mscx
 // child() enters the next child or consumes the parent's end tag. Each handler
 // consumes exactly one subtree (child loop, text, rich_text or skip).
 pub struct Reader {
-    priv scan: xml.Scanner
+    priv scan: ScoreInput
     priv stack: Vec<xml.Token>
     priv connectors: Vec<Connector> = []
     priv old_spans: Vec<OldSpan> = []
@@ -19,15 +19,78 @@ pub struct Reader {
 }
 
 pub fn Reader.new(input: [u8]) -> Reader {
-    let scan = xml.Scanner.new()
-    if input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
-        scan.push(input[3..input.len()])
-    } else { scan.push(input) }
-    scan.finish()
-    Reader { scan: move scan, stack: Vec.with_capacity(16) }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(input)
+    Reader.owned(std.bytes.Bytes.into_vec(move bytes))
+}
+
+// The inflated MSCX already belongs to us. Feed the XML scanner a window
+// at a time instead of holding another complete copy during the read.
+pub fn Reader.owned(move input: Vec<u8>) -> Reader {
+    let bom: u64 = if input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 { 3 } else { 0 }
+    Reader { scan: ScoreInput { data: move input, bom }, stack: Vec.with_capacity(16) }
+}
+
+pub struct ScoreInput {
+    priv data: Vec<u8>
+    priv bom: u64
+    priv scanner: xml.Scanner = xml.Scanner.new()
+    priv fed: u64 = 0
+    priv base: u64 = 0
+}
+
+pub fn ScoreInput.buffer(s: ScoreInput) -> [u8] { s.data.view_of()[s.bom..s.data.len()] }
+pub fn ScoreInput.offset(s: ScoreInput) -> u64 { s.fed - s.scanner.buffered_bytes() }
+
+priv fn ScoreInput.next(mut s: ScoreInput) -> xml.Step fails { xml.Error } {
+    loop {
+        match s.scanner.next()? {
+            .Eof => return .Eof,
+            .NeedMore => {
+                // push compacts up to the unfinished token. Open tags,
+                // rich text and inline styles can span multiple windows.
+                s.base = s.offset()
+                let len = s.data.len() - s.bom
+                let limit = std.num.min(s.fed + 32768, len)
+                // Aim for a tag boundary. If '>' was inside a quote or a
+                // comment, keep streaming until the scanner has a token.
+                let end = limit
+                if s.fed == s.base {
+                    let close = std.bytes.find_byte(s.buffer(), s.fed, limit, '>')
+                    if close < limit { end = close + 1 }
+                }
+                s.scanner.push(s.data.view_of()[s.bom + s.fed..s.bom + end])
+                s.fed = end
+                if end == len { s.scanner.finish() }
+            },
+            .Token { token } => {
+                let t = token
+                t.start += s.base
+                t.end += s.base
+                t.name_start += s.base
+                t.name_end += s.base
+                t.prefix_end += s.base
+                t.local_start += s.base
+                t.body_start += s.base
+                t.body_end += s.base
+                return .Token { token: t }
+            },
+        }
+    }
 }
 
 pub fn Reader.invalid(r: Reader) -> Error { .InvalidXml { at: r.scan.offset() } }
+
+priv fn Reader.enter(mut r: Reader, tag: xml.Token) fails { Error } {
+    if r.stack.len() >= 256 { fail r.invalid() }
+    r.stack.push(tag)
+}
+
+priv fn Reader.leave(mut r: Reader, from: u64, to: u64) fails { Error } {
+    let tag = r.stack.pop() ?? fail r.invalid()
+    let buf = r.scan.buffer()
+    if !std.bytes.eq(tag.qualified(buf), buf[from..to]) { fail r.invalid() }
+}
 
 priv fn Reader.next(mut r: Reader) -> Option<xml.Token> fails { Error } {
     if !r.stack.is_empty() && r.stack[r.stack.len() - 1].kind is .EmptyTag {
@@ -42,21 +105,46 @@ priv fn Reader.next(mut r: Reader) -> Option<xml.Token> fails { Error } {
         return .None
     }
     match token.kind {
-        .StartTag | .EmptyTag => {
-            if r.stack.len() >= 256 { fail r.invalid() }
-            r.stack.push(token)
-        },
-        .EndTag => {
-            let start = r.stack.pop() ?? fail r.invalid()
-            let buf = r.scan.buffer()
-            if !std.bytes.eq(start.qualified(buf), token.qualified(buf)) { fail r.invalid() }
-        },
+        .StartTag | .EmptyTag => r.enter(token)?,
+        .EndTag => r.leave(token.name_start, token.name_end)?,
         _ => (),
     }
     .Some(token)
 }
 
 pub fn Reader.child(mut r: Reader) -> bool fails { Error } {
+    // MuseScore writes indentation and bare tags for the common case.
+    // Consume them together, but never bypass a pending scanner token.
+    if r.plain() {
+        let buf = r.scan.buffer()
+        let start = r.scan.fed
+        let limit = std.num.min(start + 128, buf.len())
+        while start < limit && buf[start] is ' ' | '\n' | '\t' | '\r' { start += 1 }
+        if start + 2 < limit && buf[start] == '<' {
+            let closing = buf[start + 1] == '/'
+            let name = start + if closing { 2 } else { 1 }
+            for i in name..limit {
+                let b = buf[i]
+                if b == '>' && i > name {
+                    r.scan.fed = i + 1
+                    if closing { r.leave(name, i)? } else {
+                        r.enter(xml.Token { kind: .StartTag, start, end: i + 1, name_start: name, name_end: i,
+                            prefix_end: name, local_start: name, body_start: i, body_end: i + 1, attr_count: 0 })?
+                    }
+                    return !closing
+                }
+                if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || i > name && b >= '0' && b <= '9') { break }
+            }
+        }
+    }
+    r.scan_child()?
+}
+
+priv fn Reader.plain(r: Reader) -> bool {
+    r.scan.scanner.buffered_bytes() == 0 && !r.stack.is_empty() && r.stack[r.stack.len() - 1].kind is .StartTag
+}
+
+priv fn Reader.scan_child(mut r: Reader) -> bool fails { Error } {
     loop {
         let .Some(t) = r.next()? else { return false }
         match t.kind {
@@ -87,12 +175,43 @@ pub fn Reader.attr(r: Reader, name: str) -> str {
 
 pub fn Reader.skip(mut r: Reader) fails { Error } {
     let depth = r.stack.len()
+    if depth == 0 { fail r.invalid() }
     while r.stack.len() >= depth {
-        let .Some(_) = r.next()? else { fail r.invalid() }
+        if r.scalar()?.is_none() { let _ = r.child()? }
     }
 }
 
 pub fn Reader.text(mut r: Reader) -> str fails { Error } {
+    let start = r.scan.fed
+    if r.scalar()? is .Some(end) { return std.text.from_utf8_lossy(r.scan.buffer()[start..end]) }
+    r.scan_text()?
+}
+
+priv fn Reader.scalar(mut r: Reader) -> Option<u64> fails { Error } {
+    // A single short ASCII value and its matching end tag. Anything
+    // requiring XML decoding or validation goes to the scanner intact.
+    if r.plain() {
+        let buf = r.scan.buffer()
+        let start = r.scan.fed
+        for i in start..std.num.min(start + 64, buf.len()) {
+            let b = buf[i]
+            if b == '<' {
+                let name = r.stack[r.stack.len() - 1].qualified(buf)
+                let end = i + 2 + name.len()
+                if name.len() <= 128 && end < buf.len() && buf[i + 1] == '/' && buf[end] == '>' && std.bytes.eq(name, buf[i + 2..end]) {
+                    let _ = r.stack.pop() ?? fail r.invalid()
+                    r.scan.fed = end + 1
+                    return .Some(i)
+                }
+                break
+            }
+            if b < ' ' || b > 126 || b == '&' || b == '>' { break }
+        }
+    }
+    .None
+}
+
+priv fn Reader.scan_text(mut r: Reader) -> str fails { Error } {
     let s = ""
     loop {
         let .Some(t) = r.next()? else { fail r.invalid() }
@@ -296,4 +415,34 @@ test "skip still validates balanced tags" {
     let bad = Reader.new(b"<x>")
     assert bad.child()?
     assert (try bad.skip()).is_err()
+}
+
+test "Engraving_XMLTests.readHTML across scanner windows and inline score fields" {
+    let long = ""
+    for _ in 0..4096 { long.push("0123456789") }
+    let body = "<text><tag1><br></br></tag1></text>"
+    let doc = "<Score>\n  <eid>AB_1</eid><x a='>$long'><y>$long</y></x><n>17</n>$body<name>à&amp;b</name></Score>"
+    let r = Reader.owned(std.bytes.of_str("\u{feff}$doc"))
+    assert r.child()? && r.name() == "Score"
+    assert r.child()? && r.name() == "eid" && r.text()? == "AB_1"
+    assert r.child()? && r.attr("a") == ">$long"
+    assert r.child()? && r.text()? == long && !r.child()?
+    assert r.child()? && r.name() == "n" && r.int()? == 17
+    let start = r.scan.offset()
+    assert r.child()? && r.rich_text()? == "<tag1><br/></tag1>"
+    assert std.bytes.eq(r.scan.buffer()[start..r.scan.offset()], std.bytes.of_str(body))
+    assert r.child()? && r.text()? == "à&b"
+    assert !r.child()? && !r.child()? && r.scan.offset() == doc.len()
+}
+
+test "scalar and indentation shortcuts leave invalid XML to the scanner" {
+    for body in ["<n>1</m>", "<n>1]]>2</n>", "<n>1\u{1}2</n>", "<3>1</3>", "<n a='x' a='y'/>", "<n>1</n"] {
+        let r = Reader.owned(std.bytes.of_str("<root>\n $body</root>"))
+        assert r.child()? && (try r.skip()).is_err()
+    }
+    let deep = ""
+    for _ in 0..257 { deep.push("<x>") }
+    for _ in 0..257 { deep.push("</x>") }
+    let r = Reader.owned(std.bytes.of_str(deep))
+    assert r.child()? && (try r.skip()).is_err()
 }
