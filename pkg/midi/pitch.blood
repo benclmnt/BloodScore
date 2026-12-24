@@ -1,0 +1,113 @@
+namespace ms_midi
+
+// Drumset::findVariant requires every articulation on the chord to
+// match the same name. A disabled tremolo still identifies the drum.
+priv fn drum_variant(s: ms_score.Score, note: ms_score.ItemId, kit: ms_score.Drumset) -> Option<i32> {
+    let pitch = s.note(note).pitch
+    if pitch < 0 || pitch.to_u64() >= kit.drums.len() { return .None }
+    let variants: view Vec<ms_score.DrumVariant> = kit.drums[pitch.to_u64()].variants
+    if variants.is_empty() { return .None }
+    let chord = s.parent(note)
+    let mark = chord_tremolo(s, chord)
+    let ty = if mark.ok() { ms_score.TremoloType.from_int(s.get_int(mark, .TremoloType)) ?? .InvalidTremolo }
+        else { ms_score.TremoloType.InvalidTremolo }
+    let name = ""
+    let child = s.first_child(chord)
+    while child.ok() {
+        if s.kind(child) is .Articulation | .Ornament {
+            let next = s.sym(child).articulation_name()
+            if !name.is_empty() && name != next { return .None }
+            name = move next
+        }
+        child = s.next(child)
+    }
+    for v in variants.view_of() {
+        if v.tremolo == ty && v.articulation == name {
+            return if v.pitch >= 0 && v.pitch < 128 { .Some(v.pitch) } else { .None }
+        }
+    }
+    .None
+}
+
+// CompatMidiRender::renderTremolo leaves the roll to the replacement
+// sample if any note has a matching variant. MPE still emits its strokes.
+priv fn sampled_roll(s: ms_score.Score, chord: ms_score.ItemId, inst: ms_score.Instrument) -> bool {
+    if !inst.use_drumset { return false }
+    let .Some(kit) = inst.drumset else { return false }
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes.to_u64() {
+        if drum_variant(s, note, kit).is_some() { return true }
+        note = s.next(note)
+    }
+    false
+}
+
+// Note::ppitch and ottaveCapoFret. Only the latter transposes the
+// spelling; a drum replacement supplies a new register, not a capo.
+@derive(Copy)
+priv struct NotePitch { key: i32, shift: i32 }
+
+priv fn note_pitch(s: ms_score.Score, note: ms_score.ItemId) -> NotePitch {
+    let n = s.note(note)
+    let key = s.playing_pitch(note) - n.harmonic.to_i32()
+    let pitch = NotePitch { key, shift: key - n.pitch }
+    let staff = s.staff_of(note)
+    if n.pitch < 0 || s.part_of(staff).instruments.is_empty() { return pitch }
+    let inst: view ms_score.Instrument = s.instrument(staff, s.tick(note))
+    if inst.use_drumset && inst.drumset is .Some(kit) && enabled(s, note) {
+        pitch.key = drum_variant(s, note, kit) ?? key
+    }
+    pitch
+}
+
+// CompatMidiRendererInternal::collectNote adds harmonicPitchOffset
+// after ppitch. The MPE renderer never adds the Guitar Pro offset.
+priv fn compat_pitch(s: ms_score.Score, note: ms_score.ItemId) -> i32 {
+    note_pitch(s, note).key + s.note(note).harmonic.to_i32()
+}
+
+// NominalNoteCtx uses playingTpc for the pitch class but playingOctave
+// for the register. Those can disagree with ppitch on a drum staff.
+// tpc_pitch keeps the octave crossing of B-sharp and C-flat intact.
+priv fn mpe_key(s: ms_score.Score, note: ms_score.ItemId) -> i32 {
+    let n = s.note(note)
+    let pitch = note_pitch(s, note)
+    if !ms_score.tpc_valid(n.tpc1) { return pitch.key }
+    let tpc = n.tpc1
+    if !s.concert_pitch && n.tpc2 != tpc && ms_score.tpc_valid(n.tpc2) {
+        let staff = s.staff_of(note)
+        if s.part_of(staff).instruments.is_empty() || s.instrument(staff, s.tick(note)).transpose.chromatic == 0 { tpc = n.tpc2 }
+    }
+    if pitch.shift != 0 { tpc = ms_score.transpose_tpc(tpc, ms_score.Interval.from_semitones(pitch.shift), true) }
+    (ms_score.playing_octave(pitch.key, n.tpc1) + 1) * 12 + ms_score.tpc_pitch(tpc)
+}
+
+test "Note::playingOctave excludes Guitar Pro harmonicPitchOffset from MPE only" {
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument id='guitar'/></Part><Staff><Measure><voice><Chord><durationType>quarter</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord></voice></Measure></Staff></Score></museScore>"
+    let s = ms_mscx.read_mscx(xml)?
+    s.notes[0].harmonic = 19
+    for soundfont in [true, false] {
+        let notes = performances(render(s, Options { soundfont })?, 480)?[0].notes
+        assert notes.len() == 1 && notes[0].pitch == (if soundfont { 60 } else { 79 })
+    }
+}
+
+test "Drumset::findVariant matches the first exact articulation and tremolo, changing the MPE register only" {
+    let accent = "<Articulation><subtype>articAccentAbove</subtype></Articulation>"
+    let tenuto = "<Articulation><subtype>articTenutoAbove</subtype></Articulation>"
+    let roll = "<TremoloSingleChord><subtype>r16</subtype></TremoloSingleChord>"
+    let variants = "<variant pitch='63'><articulation>accent</articulation><tremolo>r16</tremolo></variant><variant pitch='50'><articulation>accent</articulation></variant><variant pitch='74'><articulation>accent</articulation></variant>"
+    let inst = "<Instrument id='drumset'><useDrumset>1</useDrumset><Drum pitch='38'><head>normal</head><line>3</line><name>Snare</name><variants>$variants</variants></Drum></Instrument>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/>$inst</Part><Staff><Measure><voice>"
+    for marks in ["", accent.clone(), "$accent$tenuto", "$accent$roll"] {
+        xml.push("<Chord><durationType>quarter</durationType>$marks<Note><pitch>38</pitch><tpc>16</tpc></Note></Chord>")
+    }
+    xml.push("</voice></Measure></Staff></Score></museScore>")
+    let s = ms_mscx.read_mscx(xml)?
+    for soundfont in [true, false] {
+        let file = render(s, Options { soundfont })?
+        let keys: Vec<u8> = []
+        for e in file.tracks[0].events { if e.note_on() { keys.push(e.a) } }
+        assert keys == (if soundfont { [38,50,38,62,62,62,62] } else { [38,50,38,63] })
+    }
+}
