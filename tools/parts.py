@@ -67,6 +67,7 @@ def told(text):
     nor the fallback font copied texts name after a symbol."""
     text = re.sub(r"<eid>.*?</eid>", "<eid/>", text)
     text = text.replace('<font face="FreeSerif"/>', "")
+    text = re.sub(r" *<family>FreeSerif</family>\n(?= *<text>.*<sym>)", "", text)
     return re.sub(r" *<(page(?!TwoSided)\w+|midiPort|midiChannel|tiePlacementChord|linkedTo)>.*\n", "", text)
 
 
