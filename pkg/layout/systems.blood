@@ -55,6 +55,8 @@ pub struct System {
     /// The section break before it, whatever is in between.
     pub section: ms_score.ItemId = ms_score.NO_ITEM
     pub marks: Marks = Marks {}
+    /// Where its marks put lyrics, until the bars have them there.
+    seats: Vec<Seat> = []
     /// To the next system, from top to top.
     pub distance: f64 = 0.0
     /// A spacer fixes the distance.
@@ -136,27 +138,51 @@ pub struct Layout {
 /// Lays out the whole score.
 pub fn lay_out(s: ms_score.Score) -> Layout { lay_out_padded(s, s.style) }
 
+/// The same with many measures and systems at once.
+pub fn lay_out_wide(s: ms_score.Score) -> Layout needs { std.tasks.Tasks } {
+    let co = Composer.new(s, s.style)
+    let flow = flow_of(s)
+    let n = flow.len()
+    let all: Vec<u64> = [i for i in 0..n]
+    let bars = std.tasks.par_map_dynamic(all, 8) { i => co.draft_bar(s, flow, i) }
+    let out = co.assemble(s, move flow, move bars, 0, n)
+    co.collect_all(s, mut out)
+    let count = out.systems.len()
+    co.fill_systems_wide(s, mut out, 0, count)
+    let _ = co.finish(s, mut out)
+    out
+}
+
 fn lay_out_padded(s: ms_score.Score, padding: ms_score.Style) -> Layout {
     let co = Composer.new(s, padding)
     let flow = flow_of(s)
     let n = flow.len()
     let out = co.prepare(s, move flow, 0, n)
-    let at: u64 = 0
-    while at < n { at = co.next_system(s, mut out, at) }
+    co.collect_all(s, mut out)
+    let count = out.systems.len()
+    co.fill_systems(s, mut out, 0, count)
     let _ = co.finish(s, mut out)
     out
 }
 
+fn Composer.collect_all(co: Composer, s: ms_score.Score, mut l: Layout) {
+    let at: u64 = 0
+    while at < l.flow.len() { at = co.next_system(s, mut l, at) }
+}
+
 /// A layout without systems yet, with only bars `from..to` composed.
 fn Composer.prepare(co: Composer, s: ms_score.Score, move flow: Vec<Flow>, from: u64, to: u64) -> Layout {
-    let bars: Vec<Bar> = Vec.with_capacity(flow.len())
-    for i in 0..flow.len() {
-        if flow[i].frame || i < from || i >= to {
-            bars.push(frame_bar(s, flow[i]))
-            continue
-        }
-        bars.push(co.compose_at(s, flow, i, []))
-    }
+    let bars = [if i < from || i >= to { frame_bar(s, flow[i]) } else { co.draft_bar(s, flow, i) } for i in 0..flow.len()]
+    co.assemble(s, move flow, move bars, from, to)
+}
+
+/// A bar on its own.
+fn Composer.draft_bar(co: Composer, s: ms_score.Score, flow: [Flow], i: u64) -> Bar {
+    if flow[i].frame { frame_bar(s, flow[i]) } else { co.compose_at(s, flow, i, []) }
+}
+
+/// Puts drafted bars together, with the beams, ties and lines between them.
+fn Composer.assemble(co: Composer, s: ms_score.Score, move flow: Vec<Flow>, move bars: Vec<Bar>, from: u64, to: u64) -> Layout {
     co.join_beams(s, flow, mut bars, from, to)
     let lyrics = lyrics_spans(s, mut bars)
     let ties = co.en.tie_spans(s, mut bars)
@@ -193,10 +219,103 @@ fn Layout.note_lines_from(l: Layout, sys: System) -> u64 { sys.first_span(l.note
 fn Composer.next_system(co: Composer, s: ms_score.Score, mut l: Layout, first: u64) -> u64 {
     let opening = l.bars[first].places()
     let n = co.collect_system(s, mut l, first)
-    let k = l.systems.len() - 1
-    l.systems[k].opening = opening
-    l.systems[k].pack()
+    l.systems[l.systems.len() - 1].opening = opening
     n
+}
+
+/// Places all marks of the systems `from..to`, which have their measures, then their staves. Each system is on its own
+/// in either half of the marks; in the second it can look at what the ones before have on their chords.
+fn Composer.fill_systems(co: Composer, s: ms_score.Score, mut l: Layout, from: u64, to: u64) {
+    co.open_systems(s, mut l, from, to)
+    for k in from..to { co.fill_system(s, mut l, k, .Chords) }
+    co.join_systems(s, mut l, from, to)
+    for k in from..to { co.fill_system(s, mut l, k, .Others) }
+    co.close_systems(s, mut l, from, to)
+}
+
+fn Composer.fill_system(co: Composer, s: ms_score.Score, mut l: Layout, k: u64, half: Half) {
+    let sys = std.mem.replace(mut l.systems[k], l.systems[k].bare())
+    co.place_half(s, l, mut sys, half)
+    l.systems[k] = move sys
+}
+
+/// The same with many systems at once.
+fn Composer.fill_systems_wide(co: Composer, s: ms_score.Score, mut l: Layout, from: u64, to: u64) needs { std.tasks.Tasks } {
+    co.open_systems(s, mut l, from, to)
+    // A bend goes on from its part in the system before.
+    let (alone, bent): (Vec<u64>, Vec<u64>) = ([], [])
+    for k in from..to { if l.has_late_bend(s, k) { bent.push(k) } else { alone.push(k) } }
+    co.fill_wide(s, mut l, alone, .Chords)
+    for k in bent { co.fill_system(s, mut l, k, .Chords) }
+    co.join_systems(s, mut l, from, to)
+    let all: Vec<u64> = [k for k in from..to]
+    co.fill_wide(s, mut l, all, .Others)
+    co.close_systems(s, mut l, from, to)
+}
+
+fn Composer.fill_wide(co: Composer, s: ms_score.Score, mut l: Layout, ks: [u64], half: Half) needs { std.tasks.Tasks } {
+    let filled = std.tasks.par_map_dynamic(ks, 1) { k =>
+        let sys = l.systems[k].clone()
+        co.place_half(s, l, mut sys, half)
+        sys
+    }
+    let i: u64 = 0
+    for sys in move filled {
+        l.systems[ks[i]] = move sys
+        i += 1
+    }
+}
+
+/// Ties, bends and what is on chords come first, then all other marks.
+@derive(Copy)
+enum Half {
+    Chords
+    Others
+}
+
+fn Composer.place_half(co: Composer, s: ms_score.Score, l: Layout, mut sys: System, half: Half) {
+    if sys.frame { return }
+    match half {
+        .Chords => co.place_chord_items(s, l, mut sys)
+        .Others => co.place_marks(s, l, mut sys)
+    }
+}
+
+/// Its measures alone, to stand for it while it is worked on.
+fn System.bare(sys: System) -> System { System { first: sys.first, last: sys.last } }
+
+/// Gets the bars ready for the marks.
+fn Composer.open_systems(co: Composer, s: ms_score.Score, mut l: Layout, from: u64, to: u64) {
+    for k in from..to {
+        if l.systems[k].frame { continue }
+        co.en.settle_tips(s, mut l, k)
+        for n in l.systems[k].first..l.systems[k].last { l.bars[n].place_time_ticks() }
+    }
+}
+
+/// What the marks on chords change in the bars before all others are placed.
+fn Composer.join_systems(co: Composer, s: ms_score.Score, mut l: Layout, from: u64, to: u64) {
+    for k in from..to {
+        if l.systems[k].frame { continue }
+        l.show_dives(s, k)
+        // The rest of a whole measure has moved to the middle since the bar was composed.
+        for n in l.systems[k].first..l.systems[k].last { l.bars[n].center_lyrics() }
+    }
+}
+
+/// What the marks change in the bars, and where this leaves the staves.
+fn Composer.close_systems(co: Composer, s: ms_score.Score, mut l: Layout, from: u64, to: u64) {
+    for k in from..to {
+        if !l.systems[k].frame {
+            let sys = std.mem.replace(mut l.systems[k], l.systems[k].bare())
+            for y in sys.seats { l.bars[y.bar].els[y.el].pos.y = y.y }
+            sys.seats = []
+            raise_big_times(s, mut l, mut sys)
+            place_staves(s, mut l, mut sys)
+            l.systems[k] = move sys
+        }
+        l.systems[k].pack()
+    }
 }
 
 /// Puts the systems on pages, then lays out what depends on where their staves are. Returns which systems were
@@ -421,11 +540,6 @@ fn Composer.collect_system(co: Composer, s: ms_score.Score, mut l: Layout, first
         if !moved { for b in sys.brackets { headers.push(BracketBox { x: b.x + pushed, ..b }) } }
         sys.brackets = move headers
     }
-    co.en.settle_tips(s, mut l, sys)
-    make_skylines(s, l, mut sys)
-    co.place_marks(s, mut l, mut sys)
-    raise_big_times(s, mut l, mut sys)
-    place_staves(s, mut l, mut sys)
     l.systems.push(sys)
     n
 }
