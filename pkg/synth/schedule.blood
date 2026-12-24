@@ -286,12 +286,16 @@ pub struct Playback {
     priv master: [f32; 2] = [1.0; 2]
     priv aux_mix: TrackMix = TrackMix {}
     priv aux_signal: bool = false
-    priv aux_silent: bool = false
+    // The aux gate depends on the peak of a whole export block. Keep its
+    // unconsumed suffix when the client asks for smaller callbacks.
+    priv output: Vec<f32> = []
+    priv sends: Vec<f32> = []
+    priv pending: u64 = 0
+    priv export_end: u64 = 0
     // Mixer starts non-silent, so even a leading rest clocks the first
     // export buffer. Following idle blocks freeze the reverb modulation.
     priv signal: bool = true
     priv draining: bool = false
-    priv skip_aux: bool = false
     priv tail_until: u64 = 0
     priv commands: Vec<Command> = []
     priv next: u64 = 0
@@ -369,7 +373,7 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
                         }
                         p.player.set_pool(ch, e.sequence)
                         p.player.set_level(ch, strip.gain[0], strip.gain[1])
-                        p.player.levels[i].send = std.num.clamp(strip.send, 0.0, 1.0)
+                        if strip.send > SILENCE { p.player.levels[i].send = std.num.min(strip.send, 1.0) }
                     }
                     let selected: view Bank = if slot.font == 0 { bank } else { options.others[slot.font - 1].1 }
                     let index = select_patch(selected, mut p, mut patches, state, slot)?
@@ -418,9 +422,14 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
     p
 }
 
-pub fn Playback.position(p: Playback) -> u64 { p.cursor }
+pub fn Playback.position(p: Playback) -> u64 { p.cursor - p.pending / 2 }
 pub fn Playback.sample_rate(p: Playback) -> u32 { p.rate }
-pub fn Playback.finished(p: Playback) -> bool { p.cursor >= p.tail_until && p.next == p.commands.len() && p.player.active() == 0 }
+pub fn Playback.finished(p: Playback) -> bool {
+    if p.position() < p.tail_until || p.next != p.commands.len() || p.player.active() != 0 { return false }
+    if p.next > 0 && p.commands[p.next - 1].frame >= p.position() { return false }
+    for i in p.output.len()-p.pending..p.output.len() { if p.output[i] != 0.0 { return false } }
+    true
+}
 
 priv fn dispatch(mut player: Player, command: Command) {
     let ch = command.channel
@@ -445,75 +454,77 @@ priv fn dispatch(mut player: Player, command: Command) {
 // caller's callback size and of FluidSynth's 64-frame voice quantum.
 priv const MIX_FRAMES: u64 = 4096
 
-// Mixer::process skips silent tracks once the master output has gone
-// silent too. Look ahead for an attack in this block so the room resumes
-// at the block boundary even if the caller only wants a few frames.
-priv fn Playback.idle_block(p: Playback) -> bool {
-    if p.signal || p.player.active() != 0 { return false }
-    for i in p.next..p.commands.len() {
-        let command = p.commands[i]
-        if command.frame >= p.cursor + MIX_FRAMES { break }
-        if command.action is .On(_, _, _, _) { return false }
+// MixerChannel::completeOutput and Mixer::completeOutput use the same
+// stereo peak test (RealIsNull(float)), after balance and volume.
+priv const SILENCE: f32 = 0.000001
+
+priv fn apply_gain(mut samples: [f32], gain: [f32; 2]) -> bool {
+    let peak: f32 = 0.0
+    for i in 0..samples.len() {
+        samples[i] *= gain[i % 2]
+        peak = std.num.max(peak, samples[i].abs())
     }
-    true
+    peak > SILENCE
+}
+
+// Mixer::processAuxChannels never returns a sub-threshold block, even
+// for bypassed processors. A muted aux stops processing after silence.
+priv fn Playback.mix_block(mut p: Playback, mut dry: [f32], mut wet: [f32]) {
+    let start = p.cursor
+    let muted = p.aux_mix.mute && start > 0
+    let send = !wet.is_empty() && (!muted || p.aux_signal)
+    if send { for i in 0..dry.len() { wet[i] = 0.0 } }
+    for x in mut dry { x = 0.0 }
+    if p.draining && !p.signal { p.player.silence() }
+    p.mix_buses(mut dry, mut wet[0..(if send { dry.len() } else { 0 })])
+    let sounding = for x in dry { if x.abs() > SILENCE { break true } } else { false }
+    // Mixer::process skips silent tracks once the master has gone silent
+    // too. This freezes the room's modulation clock until audio resumes.
+    if !p.signal && !sounding {
+        for x in mut dry { x = 0.0 }
+        return
+    }
+    if send {
+        if !p.aux_bypass {
+            // applyOutputParams resolves the effect anew on mute.
+            if muted && start == MIX_FRAMES { p.aux[0].reset() }
+            process_room(mut p.aux[0], mut wet[0..dry.len()], false)
+        }
+        p.aux_signal = apply_gain(mut wet[0..dry.len()], p.aux_mix.gain)
+        if p.aux_signal { for i in 0..dry.len() { dry[i] += wet[i] } }
+    }
+    let master = apply_gain(mut dry, p.master)
+    // With all tracks muted, no sends remain after the last dry tail.
+    p.signal = if p.draining { sounding } else { master }
 }
 
 /// FluidSynth::processSequence: dispatch every event at the current frame
 /// before mixing the interval up to the next event. Stereo is additive.
 pub fn Playback.mix(mut p: Playback, mut stereo: [f32]) {
     assert stereo.len() % 2 == 0
-    let scratch: [f32; 1024] = [0.0; 1024]
-    let has_aux = p.aux_bypass || !p.aux.is_empty()
-    if !has_aux && !p.draining && p.master == [1.0; 2] { p.mix_buses(mut stereo, mut scratch[0..0]); return }
-    // Mixer::writeTrackToAuxBuffers: sum post-fader sends into one
-    // shared room, never sending the caller's incoming dry samples.
-    let dry: [f32; 1024] = [0.0; 1024]
+    if p.output.is_empty() {
+        let none: [f32; 1] = [0.0]
+        p.mix_buses(mut stereo, mut none[0..0])
+        return
+    }
+    let output = std.mem.take(mut p.output)
+    let sends = std.mem.take(mut p.sends)
     let offset: u64 = 0
     while offset < stereo.len() {
-        let within = p.cursor % MIX_FRAMES
-        if within == 0 {
-            // Mixer::process skips a muted track after its first silent
-            // dry block. With no remaining tracks, even a ringing room
-            // receives no sends and is no longer mixed into the master.
-            if p.draining && !p.signal { p.player.silence() }
-            p.skip_aux = p.idle_block()
-            p.signal = false
-            // MixerChannel::applyOutputParams resolves the effect anew on
-            // mute. Unlike instruments the aux has no source to deactivate:
-            // it keeps processing sends until its first silent block.
-            if p.aux_mix.mute && p.cursor != 0 && has_aux {
-                if p.cursor == MIX_FRAMES && !p.aux.is_empty() { p.aux[0].reset() }
-                if !p.aux_signal { p.aux_silent = true }
-                p.aux_signal = false
-            }
+        if p.pending == 0 {
+            // SoundTrackWriter shortens only the final export block.
+            let frames = if p.cursor < p.export_end { std.num.min(MIX_FRAMES, p.export_end - p.cursor) } else { MIX_FRAMES }
+            p.mix_block(mut output[output.len()-2*frames..], mut sends[0..])
+            p.pending = 2 * frames
         }
-        let until = (MIX_FRAMES - within) * 2
-        let size = std.num.min(stereo.len() - offset, until)
-        if p.skip_aux {
-            p.mix_buses(mut stereo[offset..offset+size], mut scratch[0..0])
-        } else {
-            size = std.num.min(size, scratch.len())
-            if !has_aux || p.aux_silent { p.mix_buses(mut dry[0..size], mut scratch[0..0]) }
-            else {
-                p.mix_buses(mut dry[0..size], mut scratch[0..size])
-                if !p.aux_bypass { process_room(mut p.aux[0], mut scratch[0..size], false) }
-            }
-            // The aux return has its own fader after the room. Master
-            // balance must not affect the room input or the caller's mix.
-            for j in 0..size {
-                let side = j % 2
-                let wet = scratch[j] * p.aux_mix.gain[side]
-                if p.aux_mix.mute && wet.abs() > 0.000001 { p.aux_signal = true }
-                let sample = (dry[j] + wet) * p.master[side]
-                let signal = if p.draining { dry[j] } else { sample }
-                if signal.abs() > 0.000001 { p.signal = true }
-                stereo[offset + j] += sample
-                dry[j] = 0.0
-                scratch[j] = 0.0
-            }
-        }
+        let start = output.len() - p.pending
+        let size = std.num.min(stereo.len() - offset, p.pending)
+        for i in 0..size { stereo[offset+i] += output[start+i] }
+        p.pending -= size
         offset += size
     }
+    p.output = move output
+    p.sends = move sends
 }
 
 priv fn Playback.mix_buses(mut p: Playback, mut stereo: [f32], mut aux: [f32]) {
