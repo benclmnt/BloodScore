@@ -74,12 +74,14 @@ produce() {
   rm -rf "$tmp"; return $rc
 }
 
-# show_diff REF CUR OUT: a diff for the worker to read. Only a report (the verdict is already FAIL): diff can take
-# hours on two large, very different files (26 MB MusicXML), so it gets 60 s and a note if it runs out.
+# show_diff REF CUR OUT: a diff for the worker to read (the verdict is already FAIL). Apple's diff takes 0.4 s on two
+# 26 MB files but hours on the same bytes through pipes, so normalized copies go to temporary files, never <(...).
 show_diff() {
-  timeout 60 diff <(norm "$1") <(norm "$2") > "$3" 2>/dev/null
-  [ $? = 124 ] && echo "(diff took over 60 s; first difference: $(cmp <(norm "$1") <(norm "$2") 2>&1 | head -1))" > "$3"
-  return 0
+  local t; t="$(mktemp -d)"
+  norm "$1" > "$t/ref"; norm "$2" > "$t/cur"
+  timeout 120 diff "$t/ref" "$t/cur" > "$3" 2>/dev/null
+  [ $? = 124 ] && echo "(diff took over 120 s)" > "$3"
+  rm -rf "$t"; return 0
 }
 
 # one SCORE: print "PASS name", or "FAIL name (why)"
