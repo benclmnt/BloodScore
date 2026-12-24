@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Where a program spends its CPU time, without a debugger: macOS's `sample`, lldb and `blood profile --lines` wait for an
+# administrator while developer mode is off.
+#
+#   blood build --symbols stages.main -o out/stages
+#   tools/stacks.sh out/stages 40l SCORE        self and inclusive time by function, self time by line
+set -euo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/env.sh"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+clang -O2 -fno-omit-frame-pointer -dynamiclib "$ROOT/tools/stacks.c" -o "$TMP/stacks.dylib"
+STACKS_OUT="$TMP/stacks" DYLD_INSERT_LIBRARIES="$TMP/stacks.dylib" "$@" >/dev/null
+python3 -I "$ROOT/tools/stacks.py" "$1" "$TMP/stacks"
