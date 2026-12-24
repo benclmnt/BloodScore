@@ -16,7 +16,8 @@ from PySide6.QtGui import QGlyphRun, QGuiApplication, QImage, QPainter, QRawFont
 
 FONTS = Path(__file__).parent / 'fonts'
 FACES = ('Edwin-Roman.otf', 'Edwin-Italic.otf', 'FreeSerif.ttf', 'FreeSerifItalic.ttf')
-WESTERN = ''.join(chr(i) for i in range(32, 256) if not 127 <= i < 160) + 'ŒœŠšŽžŸƒ–—‘’“”‚„†‡•…‰‹›€™−♭♮♯ﬀﬁﬂﬃﬄ'
+# Basic Latin, Latin-1 and Latin Extended-A, plus common score symbols.
+WESTERN = ''.join(chr(i) for i in range(32, 0x180) if not 127 <= i < 160) + 'ƒ–—‘’“”‚„†‡•…‰‹›€™−♭♮♯ﬀﬁﬂﬃﬄ'
 SIZES = range(2, 65)  # At 1 px even the phase count depends on the initial glyph.
 INVERT = bytes(reversed(range(256)))
 
