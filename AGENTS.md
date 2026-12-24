@@ -54,6 +54,9 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
   - **Do less work.** The fastest work is the work skipped: relayout only what an edit touches (from the edited
     measure until systems stop changing), lay out and paint only visible pages first, parse lazily (thumbnails,
     audio settings, parts you never open), cache what doesn't change, and don't compute what nobody reads.
+  - **One job at a time on the machine.** Ten workers share these 15 cores: the workers are the parallelism. Your
+    scripts, test loops and comparisons run serially (no `xargs -P`, `JOBS>1`, `&` fan-out over a corpus); a
+    parallel sweep slows every other worker. Parallelism inside our product (`PoolTasks`, GPU) is a different matter.
   - **Then go wide.** `PoolTasks` parallelism, SIMD and the GPU (Metal via `pkg/gpu`/`pkg/shader`, WebGPU) are all
     fair game once the profile says so.
 - **Dependencies: Blood only.** Blood's std and Blood's own first-party packages (`Dep { source: .Blood }`, e.g.
