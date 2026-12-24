@@ -187,6 +187,13 @@ def gen_enums():
 
 # ---------------------------------------------------------------- symbols, properties
 
+def by_name(what, table, names):
+    """A table of the indices of `names` in the order of their bytes."""
+    order = sorted(range(len(names)), key=lambda i: names[i].encode())
+    lines = "".join("    " + ", ".join(map(str, order[i:i + 16])) + ",\n" for i in range(0, len(order), 16))
+    return f"/// {what}, for lookup.\nconst {table}: [u16; {len(order)}] = [\n{lines}]\n"
+
+
 def gen_symbols():
     rows = parse_enum("types/symid_p.h", "SymId")
     rows = [k for k, _ in rows if k != "lastSym"]
@@ -197,11 +204,7 @@ def gen_symbols():
     out += [f"    {camel(k)}\n" for k in rows]
     out.append(f"}}\n\npub const SYM_COUNT: u64 = {len(rows)}\n\n/// SMuFL name by `SymId` index.\npub const SYM_NAMES: [str; {len(rows)}] = [\n")
     out += [f'    "{n}",\n' for n in names]
-    order = sorted(range(len(names)), key=lambda i: names[i].encode())
-    out.append(f"]\n\n/// `SymId` indices sorted by name, for lookup.\nconst SYM_BY_NAME: [u16; {len(rows)}] = [\n")
-    for i in range(0, len(order), 16):
-        out.append("    " + ", ".join(map(str, order[i:i + 16])) + ",\n")
-    out.append("]\n")
+    out.append("]\n\n" + by_name("`SymId` indices sorted by name", "SYM_BY_NAME", names))
     write("gen_symbols.blood", "".join(out))
 
 
@@ -268,7 +271,7 @@ def gen_props():
             sys.exit(f"Pid {k} has no metadata")
         _, t, g, link, name = info[k]
         out.append(f'    PropInfo {{ name: "{name}", ty: .{camel(t)}, group: .{camel(g)}, link: {link} }},\n')
-    out.append("]\n")
+    out.append("]\n\n" + by_name("`Pid` indices sorted by XML tag, the first of those that share one first", "PROP_BY_NAME", [info[k][4] for k in order]))
     write("gen_props.blood", "".join(out))
 
 
@@ -445,11 +448,7 @@ def gen_style():
         STYLE_TYPES[k] = t
         STYLE_VALUES[k] = v
         out.append(f'    StyleDef {{ name: "{k}", ty: .{camel(t)}, value: {v} }},\n')
-    by_name = sorted(range(len(order)), key=lambda i: order[i].encode())
-    out.append(f"]\n\n/// `Sid` indices sorted by XML tag, for lookup.\nconst STYLE_BY_NAME: [u16; {len(order)}] = [\n")
-    for i in range(0, len(by_name), 16):
-        out.append("    " + ", ".join(map(str, by_name[i:i + 16])) + ",\n")
-    out.append("]\n\n")
+    out.append("]\n\n" + by_name("`Sid` indices sorted by XML tag", "STYLE_BY_NAME", order) + "\n")
 
     write("gen_style.blood", "".join(out))
 
