@@ -7,6 +7,8 @@
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
+# Drawdata verdicts come from app/ddcomp (MuseScore's comparator, ported); COMPARATOR=mscore tools/parity.sh
+# re-checks with MuseScore itself (slow on big scores), e.g. before calling a corpus done.
 # Runs beside ten workers: one score at a time (compare.sh's default), at the lowest priority.
 main() {
   local corpus="${1:-$REFERENCE/src/vtest/scores}" stamp prev out f label

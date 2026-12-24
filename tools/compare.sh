@@ -103,8 +103,14 @@ one() {
   case "$FMT" in
     drawdata)
       if ! cmp -s "$REF/$name.json" "$CUR/$name.json"; then
-        "$MSCORE" -F --diagnostic-com-drawdata "$REF/$name.json" "$CUR/$name.json" \
-          --diagnostic-output "$DIFF/$name.json" >/dev/null 2>&1 || ok=0
+        # MuseScore's verdict: app/ddcomp is its comparator ported (same verdict on 1448 validated pairs, seconds
+        # instead of 20 min on big scores); COMPARATOR=mscore asks MuseScore itself, for a final double check.
+        if [ "${COMPARATOR:-ddcomp}" = mscore ]; then
+          "$MSCORE" -F --diagnostic-com-drawdata "$REF/$name.json" "$CUR/$name.json" \
+            --diagnostic-output "$DIFF/$name.json" >/dev/null 2>&1 || ok=0
+        else
+          "$DDCOMP" "$REF/$name.json" "$CUR/$name.json" --diff "$DIFF/$name.txt" >/dev/null 2>&1 || ok=0
+        fi
         if [ $ok = 1 ]; then
           if python3 -I "$ROOT/tools/drawdiff.py" --check "$REF/$name.json" "$CUR/$name.json" > "$DIFF/$name.diff"; then
             rm -f "$DIFF/$name.diff"
@@ -127,6 +133,9 @@ main() {
   FMT="${1:?usage: compare.sh FORMAT [SCORE|DIR ...]}"; shift
   [ $# -gt 0 ] || set -- "$REFERENCE/src/vtest/scores"
   set_dirs; mkdir -p "$REF" "$CUR" "$DIFF"; rm -rf "${CUR:?}"/* "${DIFF:?}"/*
+  if [ "$FMT" = drawdata ] && [ "${COMPARATOR:-ddcomp}" != mscore ]; then
+    (cd "$ROOT" && blood build ddcomp.main -o "$DDCOMP" >/dev/null 2>&1) || { echo "compare.sh: cannot build ddcomp" >&2; exit 1; }
+  fi
   local report="$ROOT/out/report-$FMT${FLAGS// /}.txt" a
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
@@ -136,5 +145,6 @@ main() {
   echo "$FMT: $pass passed, $fail failed of $((pass + fail)) (report: ${report#$ROOT/})"
   [ "$fail" = 0 ]
 }
+export DDCOMP="$ROOT/app/ddcomp/ddcomp" COMPARATOR="${COMPARATOR:-ddcomp}"
 set_dirs() { local d="$FMT${FLAGS// /}"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$d"; DIFF="$ROOT/out/diff/$d"; }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit; fi
