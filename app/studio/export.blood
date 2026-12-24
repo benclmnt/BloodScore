@@ -315,9 +315,13 @@ enum Exported {
     Exists { path: str }
 }
 
+/// How finely the progress of an export is told.
+const EXPORT_STEPS: u64 = 100
+
 /// Writes the chosen scores (exportScores). Unless told to `replace` them, files that the save panel didn't name are
-/// looked for first, and nothing is written if there is one.
-fn ExportForm.write(f: ExportForm, t: ExportSettings, replace: bool) -> Exported needs { bscore.Desk, std.tasks.Tasks } fails { bscore.Failure } {
+/// looked for first, and nothing is written if there is one. `go` is told how much of `EXPORT_STEPS` is done, and stops
+/// it by answering false; files that are written by then stay.
+fn ExportForm.write(f: ExportForm, t: ExportSettings, replace: bool, go: (u64) -> bool) -> Exported needs { bscore.Desk, std.tasks.Tasks } fails { bscore.Failure } {
     let format = t.format()
     let name = bscore.work_title(f.title, f.book.scores[0])
     let picked = f.picked()
@@ -344,8 +348,9 @@ fn ExportForm.write(f: ExportForm, t: ExportSettings, replace: bool) -> Exported
         else {
             let score = f.book.scores[f.score(i)]
             let kind = if t.extension() == "mxl" { bscore.Format.Mxl } else { format }
-            bscore.write_score(f.title, path, score, kind, t.o, bscore.audio_options(score, kind, t.o, f.audio, f.fonts))?
+            bscore.write_score(f.title, path, score, kind, t.o, bscore.audio_options(score, kind, t.o, f.audio, f.fonts)) { done, all => go((k * all + done) * EXPORT_STEPS / (picked.len() * all)) }?
         }
+        if !go((k + 1) * EXPORT_STEPS / picked.len()) && k + 1 < picked.len() { fail bscore.Failure.Stopped }
     }
     .Done
 }
@@ -358,26 +363,49 @@ pub struct ExportResult { form: ExportForm, set: ExportSettings, end: ExportEnd 
 
 enum ExportEnd {
     Done
+    Stopped
     Exists { path: str }
     Failed { text: str }
 }
 
-fn ExportOrder.carry_out(move o: ExportOrder) -> ExportResult needs { bscore.Desk, std.tasks.Tasks } {
+fn ExportOrder.carry_out(move o: ExportOrder, go: (u64) -> bool) -> ExportResult needs { bscore.Desk, std.tasks.Tasks } {
     let ExportOrder { form, set, replace } = move o
-    let written = try form.write(set, replace)
+    let written = try form.write(set, replace, go)
     let end: ExportEnd = match written {
         .Ok(.Done) => .Done
         .Ok(.Exists { path }) => .Exists { path }
+        .Err(.Stopped) => .Stopped
         .Err(e) => .Failed { text: e.message() }
     }
     ExportResult { form: move form, set, end }
 }
 
-/// Carries out orders one after the other until there is none (`.None`), and calls `wake` after each.
-pub fn write_exports(orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, wake: () -> ()) needs { bscore.Desk, std.tasks.Tasks } {
+/// How far the task that writes exports is, and whether it is to stop, for the window and it to share.
+pub struct ExportGauge {
+    /// Of `EXPORT_STEPS`.
+    done: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>
+}
+
+pub fn ExportGauge.new() -> ExportGauge { ExportGauge { done: std.sync.Atomic.new(0u64), stop: std.sync.Atomic.new(false) } }
+
+/// Between two exports.
+fn ExportGauge.reset(g: ExportGauge) {
+    g.done.store(0, .Relaxed)
+    g.stop.store(false, .Relaxed)
+}
+
+/// Tells that `n` steps are done, and `wake`s the window if that is news; false if it is to stop.
+priv fn ExportGauge.reach(g: ExportGauge, n: u64, wake: () -> ()) -> bool {
+    if g.done.swap(n, .Relaxed) != n { wake() }
+    !g.stop.load(.Relaxed)
+}
+
+/// Carries out orders one after the other until there is none (`.None`), and calls `wake` after each and when `gauge` moves.
+pub fn write_exports(orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge, wake: () -> ()) needs { bscore.Desk, std.tasks.Tasks } {
     loop {
         let .Some(order) = orders.recv() catch { std.sync.ChannelClosed { .. } => return } else { return }
-        let _ = done.send(order.carry_out())
+        let _ = done.send(order.carry_out() { n => gauge.reach(n, wake) })
         wake()
     }
 }
@@ -385,8 +413,11 @@ pub fn write_exports(orders: std.sync.Channel<Option<ExportOrder>>, done: std.sy
 /// Takes in how an export went. If files are in the way the dialog waits behind the question, and it comes back if it failed.
 fn App.finish_export(mut s: App, move r: ExportResult) {
     s.sending = ""
+    s.sent = 0
+    s.unsend = false
     let ExportResult { form, set, end } = move r
     match move end {
+        .Stopped => {}
         .Done => if set.reveal { s.jobs.push(.Reveal { path: form.first_file(set) }) }
         .Exists { path } => {
             s.jobs.push(.AskReplace { path })

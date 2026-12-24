@@ -30,10 +30,10 @@ priv fn exports_in(dir: str) -> bool needs { std.sys.Host, std.tasks.Tasks } fai
     assert s.jobs[1] is .Export { replace: false }
     let .Some(f) = s.exporting else { return false }
     assert f.name(1) == "Flute" && f.name(2) == "Violin"
-    assert f.write(s.export_set, false)? is .Done && f.first_file(s.export_set) == path
+    assert f.write(s.export_set, false) { _ => true }? is .Done && f.first_file(s.export_set) == path
     for name in ["Duo.mid", "Duo-Flute.mid", "Duo-Violin.mid"] { assert std.sys.Fs.exists(std.path.join(dir, name))? }
-    assert f.write(s.export_set, false)? is .Exists { .. }
-    assert f.write(s.export_set, true)? is .Done
+    assert f.write(s.export_set, false) { _ => true }? is .Exists { .. }
+    assert f.write(s.export_set, true) { _ => true }? is .Done
     for (end, mark) in [("mei", "<pb"), ("mnx", "measures"), ("brf", "#b ,violin")] {
         let name = "Duo.$end"
         let kind = for i in 0..EXPORT_KINDS.len() { if EXPORT_KINDS[i].2 == end { break i } } else { 0 }
@@ -41,17 +41,17 @@ priv fn exports_in(dir: str) -> bool needs { std.sys.Host, std.tasks.Tasks } fai
         s.on(.Export { msg: .Done })
         s.host(.Save { tag: 2, path: std.path.join(dir, name) })
         let .Some(f) = s.exporting.clone() else { return false }
-        assert f.write(s.export_set, true)? is .Done && (std.sys.Fs.read_text(std.path.join(dir, name)) ?? "").contains(mark)
+        assert f.write(s.export_set, true) { _ => true }? is .Done && (std.sys.Fs.read_text(std.path.join(dir, name)) ?? "").contains(mark)
         if end == "mei" {
             s.on(.Export { msg: .Breaks })
-            assert f.write(s.export_set, true)? is .Done && !(std.sys.Fs.read_text(std.path.join(dir, name)) ?? mark).contains(mark)
+            assert f.write(s.export_set, true) { _ => true }? is .Done && !(std.sys.Fs.read_text(std.path.join(dir, name)) ?? mark).contains(mark)
         }
     }
     // The save panel asked about a single file itself.
     s.on(.Export { msg: .Part { ix: 1 } })
     s.on(.Export { msg: .Part { ix: 2 } })
     let .Some(one) = s.exporting else { return false }
-    assert one.write(s.export_set, false)? is .Done
+    assert one.write(s.export_set, false) { _ => true }? is .Done
     true
 }
 
@@ -120,7 +120,7 @@ test "the window goes on while files are written, and the dialog comes back if t
             s.sending = f.title.clone()
             assert !s.enabled(export)
             s.jobs.clear()
-            let r = ExportOrder { form: f.clone(), set: s.export_set, replace }.carry_out()
+            let r = ExportOrder { form: f.clone(), set: s.export_set, replace }.carry_out() { _ => true }
             s.finish_export(move r)
             assert s.enabled(export) && s.jobs.len() == 1
             ends.push(match s.jobs[0] { .Reveal { path } => "shown ${std.path.file_name(path) ?? ""}", .AskReplace { path } => "asked ${std.path.file_name(path) ?? ""}", .Error { .. } => "failed", _ => "" })
@@ -147,18 +147,74 @@ test "another task writes what it is told to, in order, until it is told to stop
         let _ = orders.send(.Some(ExportOrder { form: f.clone(), set: s.export_set, replace: false }))
         let _ = orders.send(.Some(ExportOrder { form: f.clone(), set: s.export_set, replace: false }))
         let _ = orders.send(.None)
+        let gauge = ExportGauge.new()
         scope {
-            let clerk = fork { provide { std.sys.Env.Snapshot } { write_exports(orders, done) {} } }
+            let clerk = fork { provide { std.sys.Env.Snapshot } { write_exports(orders, done, gauge) {} } }
             clerk.join_ok()
         }
         let ends: Vec<str> = []
         loop {
             let .Some(r) = Result.ok(done.try_recv()) else { break }
-            ends.push(match r.end { .Done => "done", .Exists { .. } => "exists", .Failed { .. } => "failed" })
+            ends.push(match r.end { .Done => "done", .Exists { .. } => "exists", .Stopped => "stopped", .Failed { .. } => "failed" })
         }
+        assert gauge.done.load(.Relaxed) == EXPORT_STEPS
         std.sync.Channel.release(move orders)
         std.sync.Channel.release(move done)
         assert ends == ["done", "exists"]
         assert std.sys.Fs.exists(f.path)?
+    }
+}
+
+test "an export tells how far it is, and stops between files if told to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("studio-stop")?
+        defer dir.close_quiet()
+        let s = duo()
+        s.on(.Do { action: studio.tables.action_ix("file-export") })
+        s.on(.Export { msg: .Kind { ix: 5 } })
+        s.on(.Export { msg: .All { on: true } })
+        let .Some(f) = s.exporting.clone() else { return assert false }
+        f.path = std.path.join(dir.path(), "Duo.mid")
+        let files = f.files(f.path)
+        assert files.len() == 3
+        let told: Vec<u64> = []
+        let all = ExportOrder { form: f.clone(), set: s.export_set, replace: true }.carry_out() { n =>
+            told.push(n)
+            true
+        }
+        assert all.end is .Done && told == [33, 66, 100]
+        for x in files { std.sys.Fs.remove(x)? }
+        let stopped = ExportOrder { form: f.clone(), set: s.export_set, replace: true }.carry_out() { n => n < 60 }
+        assert stopped.end is .Stopped
+        assert std.sys.Fs.exists(files[0])? && std.sys.Fs.exists(files[1])? && !std.sys.Fs.exists(files[2])?
+        // The dialog doesn't come back, and nothing is said.
+        s.exporting = .None
+        s.jobs.clear()
+        s.sending = "Duo"
+        s.on(.StopExport)
+        assert s.unsend
+        s.finish_export(move stopped)
+        assert !s.unsend && s.sending.is_empty() && s.exporting.is_none() && s.jobs.is_empty()
+    }
+}
+
+test "a sound file that is stopped halfway goes away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if bscore.sound_bank().is_empty() { return }
+        let dir = std.r#test.TempDir.with_prefix("studio-half")?
+        defer dir.close_quiet()
+        let s = duo()
+        s.on(.Do { action: studio.tables.action_ix("file-export") })
+        for ix in [3u64, 4] {
+            s.on(.Export { msg: .Kind { ix } })
+            let .Some(f) = s.exporting.clone() else { return assert false }
+            f.path = std.path.join(dir.path(), "Duo.${s.export_set.extension()}")
+            let calls: u64 = 0
+            let r = ExportOrder { form: f.clone(), set: s.export_set, replace: true }.carry_out() { n =>
+                calls += 1
+                n < 50
+            }
+            assert r.end is .Stopped && calls > 2 && !std.sys.Fs.exists(f.path)?
+        }
     }
 }
