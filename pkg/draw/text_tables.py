@@ -14,7 +14,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import ASSETS, DENSE_BLOCKS, cascade, is_text_face
+from symbol_cascade import ASSETS, DENSE_BLOCKS, KOREAN_MEMBER, KOREAN_UI, cascade, is_text_face
 
 
 def lookups(font, table, features, scripts=None):
@@ -745,6 +745,9 @@ def generate(module, fonts, pack, signed):
         fallback = selected is not None
         font = TTFont(file, fontNumber=member)
         postscript.append(font['name'].getDebugName(6))
+        korean_ui = postscript[-1] == KOREAN_MEMBER
+        if korean_ui:
+            postscript[-1] = KOREAN_UI
         # Apple Chancery has a slant in post but no italic style bit.
         # Qt requests the slanted trait and synthesizes it on this face.
         if fallback and not italic and font['post'].italicAngle:
@@ -837,7 +840,7 @@ def generate(module, fonts, pack, signed):
         decompose.update(decompositions(cmap))
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         combining.update(classes_for_face)
-        kern = [] if fallback else kern_pairs(font)
+        kern = kern_pairs(font) if not fallback or korean_ui else []
         liga = {} if fallback else ligatures(font, cmap)
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
@@ -962,6 +965,8 @@ def generate(module, fonts, pack, signed):
                 sizes.append(signed(raw.underlinePosition(), 3, 64) + pack(round(raw.lineThickness() * 64), 3))
             size_decorations[ident] = ''.join(sizes)
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
+        if korean_ui:
+            lines.append(f'priv const UI_KOREAN_GLYPHS: u64 = {len(entries)}')
         if ident in instances:
             # Reuse cmap, glyph classes, GSUB and GPOS of the base face.
             # Only advances (in half units) and boxes change. Index by gid
