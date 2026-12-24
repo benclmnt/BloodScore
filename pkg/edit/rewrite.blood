@@ -21,10 +21,13 @@ priv struct Loose {
 }
 
 /// Whether the measure holds nothing but measure rests.
-pub fn is_empty_measure(s: ms_score.Score, m: ms_score.ItemId) -> bool {
+pub fn is_empty_measure(s: ms_score.Score, m: ms_score.ItemId) -> bool { no_notes(s, m, 0, s.ntracks()) }
+
+/// Whether the tracks `[from, to)` hold nothing but measure rests in the measure.
+priv fn no_notes(s: ms_score.Score, m: ms_score.ItemId, from: u64, to: u64) -> bool {
     let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
     while seg.ok() {
-        for t in 0..s.ntracks() {
+        for t in from..to {
             let cr = s.el(seg, t)
             if cr.ok() && !(s.kind(cr) is .Rest && s.chord_rest(cr).ty is .VMeasure) { return false }
         }
@@ -396,6 +399,10 @@ fn Editor.write_voice(mut e: Editor, pieces: [Piece], track: u64, first: ms_scor
     true
 }
 
+priv fn section_break(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    s.kind(id) is .LayoutBreak && s.item(id).sub == ms_score.LayoutBreakType.Section.index().to_u16()
+}
+
 /// Whether a jump or marker stands at the end of its measure.
 fn ends_measure(s: ms_score.Score, id: ms_score.ItemId) -> bool {
     s.kind(id) is .Jump || s.is_right_marker(id)
@@ -436,13 +443,14 @@ fn Editor.rewrite_range(mut e: Editor, from: u64, to: u64, sig: ms_score.Fractio
 /// meter `sig` and the same music. Returns whether it could; the score is half done if not.
 fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], sig: ms_score.Fraction, through: bool) -> bool {
     let old = e.s().measures.slice(from, to)
-    let blank = true
-    for m in old { if !is_empty_measure(e.s(), m) { blank = false } }
-    if !blank {
-        for m in old {
-            for i in 0..e.s().staves.len() {
-                if e.s().time_stretch(i, e.s().measure(m).tick) != ONE { return false }
-            }
+    // Notes in a meter of their staff's own stay where they are; a new meter for all takes such staves only in its last
+    // measure (`Score::rewriteMeasures`).
+    let whole = through || lens.all { l => l == sig }
+    let blank = !(for m in old { if !is_empty_measure(e.s(), m) { break true } } else { false })
+    for m in old {
+        for i in 0..e.s().staves.len() {
+            let empty = if whole && m != old[old.len() - 1] { blank } else { no_notes(e.s(), m, i * ms_score.VOICES, (i + 1) * ms_score.VOICES) }
+            if !empty && e.s().time_stretch(i, e.s().measure(m).tick) != ONE { return false }
         }
     }
     let start = e.s().measure(old[0]).tick
@@ -564,10 +572,17 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
         // Clefs, breaths and bar lines at a boundary stand at the end of the measure before it.
         if (bar_line && ty != ms_score.SEG_START_REPEAT_BAR_LINE) || ((ty == ms_score.SEG_CLEF || ty == ms_score.SEG_BREATH) && x.tick > start) { m = ending_at(e.s(), new, x.tick) }
         else { m = e.s().measure_at(x.tick) }
-        if x.tick >= end && !(new.contains(m)) { m = new[new.len() - 1] }
+        if x.tick >= end {
+            // A key or meter told at the end of the last measure is that of the next one.
+            let next = e.s().next_measure(new[new.len() - 1])
+            if next.ok() && (ty == ms_score.SEG_KEY_SIG || ty == ms_score.SEG_TIME_SIG) {
+                e.renew(x.id)
+                m = next
+            } else if !new.contains(m) { m = new[new.len() - 1] }
+        }
         let bar = e.s().measure(m).to_owned()
         let rtick = x.tick.sub(bar.tick)
-        if ty.within(ms_score.SEG_KEY_SIG) || e.s().kind(x.id) is .RehearsalMark { rtick = ms_score.FRACTION_ZERO }
+        if ty.within(ms_score.SEG_KEY_SIG) || (ty == ms_score.SEG_TIME_SIG && x.tick >= end) || e.s().kind(x.id) is .RehearsalMark { rtick = ms_score.FRACTION_ZERO }
         // A bar line inside a measure has nothing to end any more.
         if bar_line && !(rtick.is_zero() || rtick == bar.ticks) { continue }
         let seg = e.get_segment(m, ty, rtick)
@@ -585,9 +600,15 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
             if !staff_type_change(e.s(), m, e.s().staff_of(x.id)).ok() { e.add(m, x.id) }
             continue
         }
+        if section_break(e.s(), x.id) { continue }
         let m = ending_at(e.s(), new, if x.tick == end { end.add(fill) } else { x.tick })
-        if e.s().kind(x.id) is .LayoutBreak && e.has_break(m, e.s().item(x.id).sub) { continue }
-        e.add(m, x.id)
+        if !(e.s().kind(x.id) is .LayoutBreak) { e.add(m, x.id); continue }
+        // Breaks of lines and pages are made anew (`ScoreRange::restoreBreaks`).
+        let sub = e.s().item(x.id).sub
+        if e.has_break(m, sub) { continue }
+        let id = e.create(.LayoutBreak, 0)
+        e.edit_item(id) { mut i => i.sub = sub }
+        e.add(m, id)
     }
     for x in signs {
         let at_end = ends_measure(e.s(), x.id)
@@ -600,6 +621,9 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
         }
         if m.ok() { e.add(m, x.id) }
     }
+    // The end of the section comes back last (`Score::rewriteMeasures`).
+    let tail = new[new.len() - 1]
+    for x in marks { if section_break(e.s(), x.id) && !e.has_break(tail, e.s().item(x.id).sub) { e.add(tail, x.id) } }
     for m in new {
         let seg = e.s().first_segment(m, ms_score.SEGS_ALL)
         while seg.ok() {
@@ -683,6 +707,15 @@ fn has_time_sig(s: ms_score.Score, m: ms_score.ItemId) -> bool {
     seg.ok() && !is_empty(s, seg)
 }
 
+/// Whether a meter is told for a measure, there or at the end of the one before.
+fn has_meter(s: ms_score.Score, m: ms_score.ItemId) -> bool {
+    if has_time_sig(s, m) { return true }
+    let before = s.prev_measure(m)
+    if !before.ok() { return false }
+    let seg = s.find_segment(before, ms_score.SEG_TIME_SIG, s.measure(before).ticks)
+    seg.ok() && !is_empty(s, seg)
+}
+
 /// Rewrites the music from measure `m` on in bars of `sig`, up to the next time signature or section
 /// break, where the meter there was goes on.
 fn Editor.rewrite_from(mut e: Editor, m: ms_score.ItemId, sig: ms_score.Fraction) -> bool {
@@ -697,7 +730,7 @@ fn Editor.rewrite_from(mut e: Editor, m: ms_score.ItemId, sig: ms_score.Fraction
         let to = from
         while to < e.s().measures.len() && e.s().kind(e.s().measures[to]) is .Measure {
             let x = e.s().measures[to]
-            if x != m && has_time_sig(e.s(), x) { break }
+            if x != m && has_meter(e.s(), x) { break }
             to += 1
             if e.s().ends_section(x) {
                 section = true
@@ -714,7 +747,7 @@ fn Editor.rewrite_from(mut e: Editor, m: ms_score.ItemId, sig: ms_score.Fraction
             if e.s().ends_section(stop) { section = true }
             i += 1
         }
-        if section || i == e.s().measures.len() || has_time_sig(e.s(), e.s().measures[i]) { break }
+        if section || i == e.s().measures.len() || has_meter(e.s(), e.s().measures[i]) { break }
         from = i
     }
     let next = if stop.ok() { e.s().near_measure(e.s().measure(stop).index.to_i64(), 1) } else { ms_score.NO_ITEM }
@@ -961,27 +994,26 @@ pub fn Editor.join_measures(mut e: Editor, first: ms_score.ItemId, last: ms_scor
             e.add(seg, copy)
         }
     }
-    // The meter of the last measure goes on after them.
-    for k in 0..to - from - 1 {
-        let m = e.s().measures[to - 1 - k]
-        for i in 0..e.s().staves.len() {
-            let sig = start_item(e.s(), m, ms_score.SEG_TIME_SIG, i)
+    let sig = e.s().measure(first).timesig
+    let len = e.s().measure(first).ticks
+    for k in from + 1..to { len = len.add(e.s().measure(e.s().measures[k]).ticks) }
+    if !e.rebar(from, to, [if len == sig { sig } else { len }], sig, false) { return false }
+    let m = e.s().measures[from]
+    // The last meter told within them goes on after them.
+    for seg in segments_back(e.s(), m) {
+        if e.s().segment(seg).ty != ms_score.SEG_TIME_SIG || e.s().segment(seg).rtick.is_zero() { continue }
+        for i in 0..staves {
+            let sig = e.s().el(seg, i * ms_score.VOICES)
             if !sig.ok() { continue }
-            let seg = e.s().parent(sig)
             e.take_out(sig)
-            e.drop_if_empty(seg)
             if !next.ok() || start_item(e.s(), next, ms_score.SEG_TIME_SIG, i).ok() { continue }
             let to = e.get_segment(next, ms_score.SEG_TIME_SIG, ms_score.FRACTION_ZERO)
             e.renew(sig)
             e.add(to, sig)
         }
+        e.drop_if_empty(seg)
     }
-    let sig = e.s().measure(first).timesig
-    let len = e.s().measure(first).ticks
-    for k in from + 1..to { len = len.add(e.s().measure(e.s().measures[k]).ticks) }
-    if !e.rebar(from, to, [as_part_of(len, sig, sig)], sig, false) { return false }
     if !start.is_zero() { return true }
-    let m = e.s().measures[from]
     if repeats { e.edit_bar(m) { mut b => b.repeat_start = true } }
     for i in 0..staves {
         // Without a next measure a new first one spells out 4/4 and that there is no key signature.
