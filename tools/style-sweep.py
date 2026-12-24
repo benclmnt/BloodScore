@@ -1,7 +1,7 @@
 # Styles changed one at a time, laid out by both programs (one score after another):
 #   python3 tools/style-sweep.py PART/OF [REGEX]     every style in scores that use it; report in out/sw/report*.txt
 #   python3 tools/style-sweep.py SID [VALUE] [STEP]  one style in every STEPth vtest score; VALUE as "('attributes','text')"
-# EX=1 takes the other enum values. BSCORE is the program to check.
+# EX=1 takes the other enum values, SEED=x other scores. BSCORE is the program to check.
 import collections,sys,os,re,glob,json,zipfile,random,subprocess,shutil,importlib.util,hashlib
 spec=importlib.util.spec_from_file_location('dd','tools/drawdiff.py'); dd=importlib.util.module_from_spec(spec); spec.loader.exec_module(dd)
 R='reference/'
@@ -48,7 +48,7 @@ EX=int(os.environ.get('EX','0'))
 names=[os.path.basename(f)[:-5] for f in sorted(glob.glob(V+'*.mscz'))]
 key=[('lyrics','lyrics'),('tuplet','tuplets'),('beam','beams|small-beams'),('hairpin','hairpin|dynamics'),('dynamic','dynamics'),('slur','slur'),('tie','tie|slur'),('ottava','ottava|text-line'),('pedal','pedal'),('trill','ornament'),('vibrato','vibrato'),('harmony|chordSymbol|extension|modifier|polychord','harmony'),('nashville|roman','harmony'),('chordBracket','chordBracket'),('fret','fret|harmony'),('volta','volta|play-count'),('mmRest|multiMeasure','mmrest'),('measureRepeat|oneMeasure|fourMeasure','measure-repeat|mmrest'),('measureNumber','measure-number|system'),('gliss','gliss'),('arpeggio','arpeggio'),('accidental','accidental'),('keysig|keySig','keysig|courtesy|accidental'),('timesig|timeSig','imesig|imeSig|courtesy'),('clef','clef|courtesy'),('barline|BarLine|barLine|repeat','barline|bracket|play-count|changes'),('bracket','bracket'),('articulation|artic','articulation|chord-layout'),('ornament','ornament'),('fermata','fermata'),('breath|caesura','breath'),('tremolo','trem'),('grace','grace'),('stem','stem|beams|chord-layout'),('flag','flag'),('dot','dots|chord-layout'),('ledger','ledger'),('figured','figured'),('bend|Bend|dive','guitar|bend'),('tablature|tab|Tab','tab'),('hammerOn|hopo','hopo'),('letRing|palmMute|let','line|bend|tab'),('tempo','tempo|system-obj'),('rehearsal','system|kerning|marker'),('fingering|Fingering','fingering'),('harp','harp'),('instrument|longInst|shortInst|part','instrument|system'),('header|footer|pageNumber|title|copyright','header|page|frame|text'),('staff|system|Staff','staff|system|valign'),('expression','expression'),('sticking','sticking'),('capo','capo'),('marker|jump|repeatPlay|segno|coda','marker|jump|play-count'),('ambitus','ambitus'),('noteLine|textLine|Line','line'),('parenthes|Paren','paren'),('laissezVib|lv','lv'),('partial','partial'),('minNote|Distance|padding|spac','spac|kerning|chord-layout'),('mag|small','small'),('chordline','chordline|chordLine'),('rest','rests|mmrest'),('concert','instrument-change'),('note|head','note|chord-layout'),('divider','divider'),('frame','frame')]
 def picks(n):
-    r=random.Random(n); L=[]
+    r=random.Random(n+os.environ.get('SEED','')); L=[]
     for a,b in key:
         if re.search(a,n,re.I if a.islower() else 0): L+= r.sample([x for x in names if re.search(b,x)],min(3,len([x for x in names if re.search(b,x)])))
     r.shuffle(L); return ['@layout_elements']+list(dict.fromkeys(L))[:4]+r.sample(names,1)
