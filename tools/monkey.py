@@ -15,12 +15,15 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STUDIO = os.environ.get('STUDIO', ROOT + '/app/studio/studio')
 SECONDS = 60
 # A run takes a fraction of a second, so while a hang is cut down this is long enough.
 HANGS = 10
+# How long one failure is cut down; what is left then is printed.
+SHRINK = 60
 OUTSIDE = re.compile(r'(file-|quit|restart|fullscreen|online|help|about|report|ask|play|stop|rewind|record|midi|check-update|print|manage|preference'
                      r'|revert|factory|open|dev|diagnostic|dock|show-cloud|leave|community|load-style|save-style|add-image|copy-lyrics|pause$|loop'
                      r'|metronome|countin|palette-search|find$)')
@@ -100,9 +103,12 @@ def kind(error):
 def shrink(score, steps, want, audit):
     seconds = HANGS if want == 'hangs' else SECONDS
     size = max(1, len(steps) // 2)
+    end = time.monotonic() + SHRINK
     while True:
         i = 0
         while i < len(steps):
+            if time.monotonic() > end:
+                return steps
             fewer = steps[:i] + steps[i + size:]
             if kind(run(score, fewer, audit, seconds)) == want:
                 steps = fewer
