@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Compare the parts that `bscore --score-parts` makes with MuseScore's, text and style, as they are in the files.
 
-    tools/parts.py [NAME|SCORE|DIR ...]
+    tools/parts.py [--draw] [NAME|SCORE|DIR ...]
 
 Default corpus: vtest, corpus/big and the fixtures whose references are cached; a NAME is a vtest score. MuseScore's parts
 stay in reference/cache/parts as NAME@<n>.mscx and .mss, ours are in out/parts. Three scores at a time: 11 s for all.
 
 Not compared: ids (they are random) and the date of scores that have none. Known differences, see KNOWN and `known`, are
 counted as such. Exit 0 if nothing else differs.
+
+--draw opens MuseScore's own parts as scores in both programs and compares draw data instead (references in
+reference/cache/partsdraw, ours in out/partsdraw; 40 s for all): small scores full of multimeasure rests, which vtest has
+few of. "order" are parts with the same primitives in another order: MuseScore's own order of lyric lines changes from run
+to run.
 """
 import base64, collections, concurrent.futures, hashlib, io, json, os, pathlib, re, subprocess, sys, tempfile, zipfile
 
@@ -87,27 +92,56 @@ def compare(score):
     return out
 
 
+def draw(names):
+    """The verdict on the draw data of each of MuseScore's parts."""
+    cache, out = CACHE.parent / "partsdraw", ROOT / "out" / "partsdraw"
+    for d in (cache, out / "in", out / "new", out / "our"):
+        d.mkdir(parents=True, exist_ok=True)
+        if d != cache:
+            for f in d.iterdir(): f.unlink()
+    for n in names:
+        with zipfile.ZipFile(out / "in" / f"{n}.mscz", "w") as z:
+            z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container><rootfiles><rootfile full-path="score.mscx"/></rootfiles></container>')
+            z.write(CACHE / f"{n}.mscx", "score.mscx")
+            z.write(CACHE / f"{n}.mss", "score_style.mss")
+        if not (cache / f"{n}.json").exists(): (out / "new" / f"{n}.mscz").symlink_to(out / "in" / f"{n}.mscz")
+    def run(tool, scores, to): subprocess.run([tool, "-F", "-t", "--diagnostic-gen-drawdata", scores, "--diagnostic-output", to], capture_output=True)
+    if any((out / "new").iterdir()): run(MSCORE, out / "new", cache)
+    run(BSCORE, out / "in", out / "our")
+    def verdict(n):
+        a, b = cache / f"{n}.json", out / "our" / f"{n}.json"
+        if not a.exists() or not b.exists(): return (n, "missing", [])
+        if a.read_bytes() == b.read_bytes(): return (n, "same", [])
+        if subprocess.run([sys.executable, "-I", ROOT / "tools/drawdiff.py", "--check", a, b], capture_output=True).returncode: return (n, "differs", [])
+        return (n, "order" if subprocess.run([ROOT / "app/ddcomp/ddcomp", a, b], capture_output=True).returncode else "same", [])
+    with concurrent.futures.ThreadPoolExecutor(3) as pool: return list(pool.map(verdict, names))
+
+
 def main():
     CACHE.mkdir(parents=True, exist_ok=True)
     OUT.mkdir(parents=True, exist_ok=True)
     for f in OUT.iterdir():
         f.unlink()
+    drawing = "--draw" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if a != "--draw"]
     vtest = sorted((REFERENCE / "src/vtest/scores").glob("*.msc[xz]"))
-    if sys.argv[1:]:
-        scores = [f for f in vtest if f.stem in sys.argv[1:]]
-        for a in map(pathlib.Path, sys.argv[1:]):
+    if args:
+        scores = [f for f in vtest if f.stem in args]
+        for a in map(pathlib.Path, args):
             if a.is_dir(): scores += sorted(a.glob("*.msc[xz]"))
             elif a.is_file(): scores.append(a.absolute())
     else:
         fixtures = [f for f in sorted((REFERENCE / "src/src").glob("**/*.msc[xz]")) if (CACHE / f"{key(f)}.done").exists()]
         scores = vtest + fixtures + sorted((REFERENCE / "corpus/big").glob("*.msc[xz]"))
     scores = list({key(s): s for s in scores}.values())
-    with concurrent.futures.ThreadPoolExecutor(3) as pool:
-        results = [r for rs in pool.map(compare, scores) for r in rs]
+    if drawing:
+        results = draw([f"{key(s)}@{i}" for s in scores if (CACHE / f"{key(s)}.done").exists() for i in range(int((CACHE / f"{key(s)}.done").read_text()))])
+    else:
+        with concurrent.futures.ThreadPoolExecutor(3) as pool: results = [r for rs in pool.map(compare, scores) for r in rs]
     for name, verdict, diff in results:
         if verdict in ("differs", "missing"): print(verdict, name, *diff[:6])
     count = collections.Counter(r[1] for r in results)
-    print("parts:", ", ".join(f"{n} {v}" for v, n in sorted(count.items())), f"of {len(results)} from {len(scores)} scores (diff reference/cache/parts out/parts)")
+    print("parts:", ", ".join(f"{n} {v}" for v, n in sorted(count.items())), f"of {len(results)} from {len(scores)} scores (diff reference/cache/{'partsdraw out/partsdraw/our' if drawing else 'parts out/parts'})")
     return 1 if count["differs"] or count["missing"] or not results else 0
 
 
