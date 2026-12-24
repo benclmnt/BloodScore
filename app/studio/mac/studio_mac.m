@@ -220,6 +220,18 @@ void studio_open_panel(const uint8_t *exts, uint64_t exts_len, const uint8_t *di
     });
 }
 
+// Asks for a folder, which can be made there and then; posts MSG_FOLDER.
+void studio_folder_panel(const uint8_t *dir, uint64_t dir_len) {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.canCreateDirectories = YES;
+    if (dir_len) panel.directoryURL = [NSURL fileURLWithPath:str(dir, dir_len)];
+    present_panel(panel, ^(NSModalResponse r) {
+        if (r == NSModalResponseOK) post_str(MSG_FOLDER, panel.URL.path);
+    });
+}
+
 // Asks where to save; posts MSG_SAVE with `tag` (one byte) and the path, empty when cancelled.
 void studio_save_panel(const uint8_t *path, uint64_t path_len, const uint8_t *exts, uint64_t exts_len, uint64_t tag) {
     NSString *initial = str(path, path_len);
