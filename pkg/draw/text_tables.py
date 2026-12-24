@@ -47,6 +47,14 @@ def kern_pairs(font):
     pairs = {}
     for lookup in lookups(font, 'GPOS', {'kern'}):
         collect_pairs(lookup, pairs)
+    # HarfBuzz falls back to horizontal TrueType kerning without a
+    # GPOS kern feature. Times New Roman uses it for the upright styles
+    # only; the italic faces have both tables and must not kern twice.
+    if not pairs and 'kern' in font:
+        for table in font['kern'].kernTables:
+            if table.format == 0 and table.coverage == 1:
+                for pair, value in table.kernTable.items():
+                    pairs[pair] = pairs.get(pair, 0) + value
     gid = font.getGlyphID
     return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k)
 
@@ -299,15 +307,15 @@ def rtl_tables(features, idx, pack):
             + table((*key, g) for key, g in ligs.items() if len(key) == 4))
 
 
-def mark_tables(font, pack):
+def mark_tables(font, pack, signed):
     """GPOS mark-to-base and mark-to-mark. Preserve lookup order: FreeSerif's
     Cyrillic mark-to-base can override an earlier mark-to-mark attachment.
     Keep shared anchor classes rather than materializing all pairs.
     """
     def anchor(a):
-        # Only differences are read. Bias the 12-bit coordinates to
-        # cover the full range of the faces, including Arial (-870..2730).
-        return pack(a.XCoordinate + 1024, 2) + pack(a.YCoordinate + 1024, 2)
+        # GPOS anchors are signed int16, not necessarily within the em.
+        # Times New Roman Bold Italic has x=11003 on U+0226.
+        return signed(a.XCoordinate, 3, 1) + signed(a.YCoordinate, 3, 1)
 
     # A Common-only run uses DFLT, not the script of an adjacent text
     # item. In FreeSerif, DFLT enables musical mkmk but latn does not.
@@ -616,8 +624,10 @@ def generate(module, fonts, pack, signed):
     # Generate design metrics only; the user supplies the font at export.
     supplemental = Path('/System/Library/Fonts/Supplemental')
     bundled = len(paths)
-    for filename in ['Wingdings', 'Comic Sans MS', 'Comic Sans MS Bold',
-                     'Arial', 'Arial Bold', 'Arial Italic', 'Arial Bold Italic']:
+    files = ['Wingdings', 'Comic Sans MS', 'Comic Sans MS Bold']
+    for family in ('Arial', 'Times New Roman'):
+        files.extend(family + suffix for suffix in ('', ' Bold', ' Italic', ' Bold Italic'))
+    for filename in files:
         file = supplemental / (filename + '.ttf')
         font = TTFont(file)
         style = font['head'].macStyle
@@ -807,7 +817,7 @@ def generate(module, fonts, pack, signed):
             if name == 'Petaluma Script':
                 context += ', hiragino: true'
             blob += rtl_tables(rtl, idx, pack)
-        marks = '' if fallback else mark_tables(font, pack)
+        marks = '' if fallback else mark_tables(font, pack, signed)
         if marks:
             assert name not in ('Campania', 'Leland Text')
             context += f', marks: {len(blob)}'
