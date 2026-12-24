@@ -31,6 +31,7 @@ DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
 HEBREW_UI = '.SFHebrew-Regular'
 KOREAN_UI = '.AppleKoreanFont-Regular'
 KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
+UI_NAMES = {KOREAN_MEMBER: KOREAN_UI, '.HiraKakuInterface-W4': '.AppleJapaneseFont-Regular'}
 HEBREW = (range(0x591, 0x600),)
 ARABIC = (range(0x600, 0x700),)
 BLOCKS = (*ALPHABETS, *HEBREW, *ARABIC, PUNCTUATION[1], SYMBOLS[1], KANA, COMPAT_JAMO, WIDTH_FORMS)
@@ -100,7 +101,8 @@ def system_faces(root):
                      'ヒラギノ角ゴシック W6.ttc', 'ヒラギノ明朝 ProN.ttc', 'Supplemental/Apple Chancery.ttf',
                      'Supplemental/Arial Unicode.ttf', 'AppleSDGothicNeo.ttc', 'MuktaMahee.ttc',
                      'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
-                     'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc'):
+                     'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc',
+                     'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -139,7 +141,7 @@ def recover_aliases(choices, font, name, selected):
                     original.remove(name)
 
 
-def cascade(mscore, paths, fallbacks, members, regular_aliases):
+def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     # The style may pick a different member of a shared collection.
     def source(i):
         return TTFont(paths[i][3], fontNumber=members.get(i, (0, None))[0])
@@ -283,10 +285,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
         paths.append((font['name'].getBestFamilyName(), '', '', file))
     for file, member, font in system_faces(Path('/System/Library/Fonts')):
         name = font['name'].getDebugName(6)
-        # The system UI cascade names the internal Gothic Neo member
-        # after the script. Its CFF table differs from the public member.
-        if name == KOREAN_MEMBER:
-            name = KOREAN_UI
+        # CoreText names the internal UI faces after the script. Their
+        # CFF and units-per-em differ from the public collection members.
+        name = UI_NAMES.get(name, name)
         if name in (KOREAN_UI, HEBREW_UI):
             # The UI script font also shapes Common characters in its
             # item, including spaces, digits and music symbols.
@@ -324,8 +325,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     assert '.AppleSystemFallback-Regular' in selected
     index['.AppleSystemFallback-Regular'] = optical
     paths.append(paths[base])
+    # Only a subset of outline faces participate in the cascade. Give
+    # them dense, printable ASCII slots independent of the face ids.
+    bias = ord('#')
+    slots = {name: chr(bias + i) for i, name in enumerate(sorted(index), 1)}
+    assert max(slots.values()) <= '~'
+    engines = ''.join(pack(i, 2) for i in [0, *(index[name] + 1 for name in sorted(index))])
     rows = defaultdict(list)
-    bias = ord('#')  # First printable ASCII byte after the string delimiter.
     for i, options in choices.items():
         # A fallback alias can have the same PDF destination as a
         # primary glyph (SFNS Italic U+2219). The primary cmap wins
@@ -339,14 +345,15 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
         choices_for_face = {c: name for c, (name,) in options.items()}
         # Printable ASCII: one byte per BMP symbol. A zero means primary
         # coverage or an engine whose outlines we don't support yet.
-        row = ''.join(chr(bias + 1 + index.get(choices_for_face.get(c), -1)) for block in BLOCKS for c in block)
-        assert row.isascii() and max(row) <= '~'
+        row = ''.join(slots.get(choices_for_face.get(c), chr(bias)) for block in BLOCKS for c in block)
         rows[row].append(i)
     lines = [f'priv const UI_KOREAN: u8 = {index[KOREAN_UI]}',
              f'priv const KOREAN_CASCADE: u8 = {korean_base}',
              f'priv const UI_HEBREW: u8 = {index[HEBREW_UI]}',
              f'priv const HEBREW_CASCADE: u8 = {hebrew_base}',
              f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
+             'priv fn cascade_engine(slot: u8) -> u8 {',
+             f'    unpack(r"{engines}", (slot - {bias}).to_u64() * 2, 2).to_u8()', '}',
              'priv fn symbol_engine(primary: u8, code: u32) -> u8 {']
     offset = 0
     for block in BLOCKS:
@@ -356,25 +363,25 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     lines += ['    else { return 0 }', '    let row = match primary {']
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
-    lines += ['        _ => return 0', '    }', f'    row.byte(pos.to_u64()) - {bias}', '}']
+    lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
     lines += [f'priv fn music_sign(code: u32) -> bool {{ code >= {hex(MUSIC_SIGNS.start)} && code < {hex(MUSIC_SIGNS.stop)} }}',
               'priv fn music_engine(script: u8, primary: u8, code: u32) -> u8 {',
               '    let row = match script {']
     for script, items in music_items.items():
         rows = defaultdict(list)
         for i, item in items.items():
-            engines = {c: index[name] + 1 for c, (name,) in item.items()
-                       if name in index and name not in choices[i].get(c, ())}
-            if engines:
-                rows[''.join(chr(bias + engines.get(c, 0)) for c in MUSIC_SIGNS)].append(i)
+            overrides = {c: slots[name] for c, (name,) in item.items()
+                         if name in slots and name not in choices[i].get(c, ())}
+            if overrides:
+                rows[''.join(overrides.get(c, chr(bias)) for c in MUSIC_SIGNS)].append(i)
         lines.append(f'        SCRIPT_{script} => match primary {{')
         for row, keys in rows.items():
             lines.append('            ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
         lines += ['            _ => return 0', '        },']
-    lines += ['        _ => return 0', '    }', f'    row.byte((code - {hex(MUSIC_SIGNS.start)}).to_u64()) - {bias}', '}']
+    lines += ['        _ => return 0', '    }', f'    cascade_engine(row.byte((code - {hex(MUSIC_SIGNS.start)}).to_u64()))', '}']
     ascii_rows = defaultdict(list)
     for i, options in ascii_choices.items():
-        row = ''.join(chr(bias + 1 + index.get(options.get(c), -1)) for c in ASCII)
+        row = ''.join(slots.get(options.get(c), chr(bias)) for c in ASCII)
         ascii_rows[row].append(i)
     keys = ' | '.join(str(key) for key in sorted({i // 4 for i in music}))
     lines += [f'priv fn music_ascii(index: u8) -> bool {{ match index {{ {keys} => true, _ => false }} }}',
@@ -384,7 +391,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     for row, keys in ascii_rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return (0, 0)', '    }',
-              f'    let engine = row.byte((code - {ASCII.start}).to_u64()) - {bias}',
+              f'    let engine = cascade_engine(row.byte((code - {ASCII.start}).to_u64()))',
               '    if engine == 0 { return (0, 0) }', '    outline_row(engine - 1, code)', '}']
     for script, families in dense.items():
         lines += [f'priv fn {script}_engine(primary: u8) -> u8 {{', '    match primary {']

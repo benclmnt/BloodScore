@@ -14,7 +14,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_MEMBER, KOREAN_UI, cascade, geeza_chain, is_text_face
+from symbol_cascade import ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, UI_NAMES, cascade, geeza_chain, is_text_face
 
 
 def lookups(font, table, features, scripts=None):
@@ -934,7 +934,7 @@ def generate(module, fonts, pack, signed):
     # .Times Fallback shares the regular face's tables even when the
     # requested style is synthetic. Keep its own cascade for those styles.
     regular_aliases = {'Times': 'Times New Roman'}
-    cascade_lines, outlines, optical, ui_regular, alias_sources = cascade(mscore, paths, fallbacks, members, regular_aliases)
+    cascade_lines, outlines, optical, ui_regular, alias_sources = cascade(mscore, paths, fallbacks, members, regular_aliases, pack)
     cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
     # Supplementary emoji use the color face independently of the primary
     # style. Retain single-scalar mappings, not ZWJ sequence substitutions.
@@ -963,10 +963,9 @@ def generate(module, fonts, pack, signed):
         member, selected = members.get(ident, (0, None))
         fallback = selected is not None
         font = TTFont(file, fontNumber=member)
-        postscript.append(font['name'].getDebugName(6))
-        korean_ui = postscript[-1] == KOREAN_MEMBER
-        if korean_ui:
-            postscript[-1] = KOREAN_UI
+        ps_name = font['name'].getDebugName(6)
+        postscript.append(UI_NAMES.get(ps_name, ps_name))
+        korean_ui = postscript[-1] == KOREAN_UI
         # Apple Chancery has a slant in post but no italic style bit.
         # Qt requests the slanted trait and synthesizes it on this face.
         if fallback and not italic and font['post'].italicAngle:
