@@ -6,25 +6,25 @@
 # FORMAT: drawdata | mscx | musicxml | mei | mid | svg | png | pdf | meta | elements
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
-# Exit 0 only if every score matches. Report: out/report-FORMAT.txt. One score at a time: the workers are the parallelism (JOBS=N to
-# spread one run over N cores on an otherwise idle machine).
+# Exit 0 only if every score matches. Report: out/report-FORMAT.txt. One score at a time, in this one shell: the workers
+# are the parallelism, and a process per score cost more than our own conversions.
 # Byte-identical outputs pass directly. Otherwise DrawData must pass both MuseScore's comparator
 # and a comparison in page coordinates (DrawDataComp ignores the state transforms).
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 export FLAGS="${FLAGS:-}"
 
-# run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format; the tool's exit status is the result.
+# run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format, in at most 300 s; the tool's exit status is the
+# result. drawdata reads a directory: OUTDIR/.stage holds the score behind a symlink named NAME.
 run() {
-  local tool="$1" name="$2" dir="$3" score="$4" rc
+  local tool="$1" name="$2" dir="$3" score="$4" t="timeout 300"
   case "$FMT" in
     drawdata)
-      local stage; stage="$(mktemp -d)"; ln -s "$score" "$stage/$name.${score##*.}"
-      "$tool" -F -t --diagnostic-gen-drawdata "$stage" --diagnostic-output "$dir" >/dev/null 2>&1; rc=$?
-      rm -rf "$stage"; return $rc ;;
-    meta) "$tool" -F -t --score-meta "$score" > "$dir/$name.json" 2>/dev/null ;;
-    elements) "$tool" -F --score-elements "$score" > "$dir/$name.json" 2>/dev/null ;;
-    *) "$tool" -F -t $FLAGS -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
+      mkdir "$dir/.stage" && ln -s "$score" "$dir/.stage/$name.${score##*.}" &&
+        $t "$tool" -F -t --diagnostic-gen-drawdata "$dir/.stage" --diagnostic-output "$dir" >/dev/null 2>&1 ;;
+    meta) $t "$tool" -F -t --score-meta "$score" > "$dir/$name.json" 2>/dev/null ;;
+    elements) $t "$tool" -F --score-elements "$score" > "$dir/$name.json" 2>/dev/null ;;
+    *) $t "$tool" -F -t $FLAGS -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
   esac
 }
 
@@ -70,7 +70,7 @@ outputs() {
 # into DEST. A failed or timed-out run publishes nothing, so it is never cached and never compared.
 produce() {
   local tmp f rc; tmp="$(mktemp -d "$3/.run.XXXXXX")"
-  timeout 300 bash -c "$(declare -f run); FMT=$FMT; FLAGS='$FLAGS'; run '$1' '$2' '$tmp' '$4'"; rc=$?
+  run "$1" "$2" "$tmp" "$4"; rc=$?
   [ $rc = 0 ] && while IFS= read -r f; do mv -f "$f" "$3/"; done < <(outputs "$tmp" "$2")
   rm -rf "$tmp"; return $rc
 }
@@ -87,18 +87,19 @@ show_diff() {
 
 # one SCORE: print "PASS name", or "FAIL name (why)"
 one() {
-  local s="$1" name rc; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
-  s="$(cd "$(dirname "$s")" && pwd)/$(basename "$s")"   # absolute: drawdata stages it behind a symlink
+  local s="$1" name rc ro co; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
+  [[ "$s" = /* ]] || s="$PWD/$s"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
-  [ -n "$(outputs "$REF" "$name")" ] || produce "$MSCORE" "$name" "$REF" "$s"   # warm the shared cache
-  [ -n "$(outputs "$REF" "$name")" ] || {
+  ro="$(outputs "$REF" "$name")"
+  [ -n "$ro" ] || { produce "$MSCORE" "$name" "$REF" "$s"; ro="$(outputs "$REF" "$name")"; }   # warm the shared cache
+  [ -n "$ro" ] || {
     produce "$BSCORE" "$name" "$CUR" "$s" && [ -n "$(outputs "$CUR" "$name")" ] && { echo "FAIL $name (only bscore gives output)"; return; }
     echo "FAIL $name (neither gives output)"; return; }
   produce "$BSCORE" "$name" "$CUR" "$s"; rc=$?
   [ $rc = 0 ] || { echo "FAIL $name (bscore exit $rc)"; return; }
-  [ -n "$(outputs "$CUR" "$name")" ] || { echo "FAIL $name (no output)"; return; }
-  [ "$(outputs "$REF" "$name" | xargs -n1 basename)" = "$(outputs "$CUR" "$name" | xargs -n1 basename)" ] ||
-    { echo "FAIL $name (different output files, e.g. page count)"; return; }
+  co="$(outputs "$CUR" "$name")"
+  [ -n "$co" ] || { echo "FAIL $name (no output)"; return; }
+  [ "${ro//"$REF/"/}" = "${co//"$CUR/"/}" ] || { echo "FAIL $name (different output files, e.g. page count)"; return; }
   local ok=1 r c
   case "$FMT" in
     drawdata)
@@ -123,7 +124,7 @@ one() {
       while IFS= read -r r; do
         c="$CUR/$(basename "$r")"
         [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && show_diff "$r" "$c" "$DIFF/$(basename "$r").diff"; }
-      done < <(outputs "$REF" "$name") ;;
+      done <<< "$ro" ;;
   esac
   if [ $ok = 1 ]; then echo "PASS $name"; else echo "FAIL $name"; fi
 }
@@ -136,11 +137,10 @@ main() {
   if [ "$FMT" = drawdata ] && [ "${COMPARATOR:-ddcomp}" != mscore ]; then
     (cd "$ROOT" && blood build ddcomp.main -o "$DDCOMP" >/dev/null 2>&1) || { echo "compare.sh: cannot build ddcomp" >&2; exit 1; }
   fi
-  local report="$ROOT/out/report-$FMT${FLAGS// /}.txt" a
+  local report="$ROOT/out/report-$FMT${FLAGS// /}.txt" a s
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
-  done | sort | tr '\n' '\0' |
-    xargs -0 -n 1 -P "${JOBS:-1}" "$ROOT/tools/compare.sh" --one "$FMT" | sort -k2 > "$report"
+  done | sort | while IFS= read -r s; do one "$s" </dev/null; done | sort -k2 > "$report"
   local pass fail; pass=$(grep -c '^PASS' "$report"); fail=$(grep -c '^FAIL' "$report")
   echo "$FMT: $pass passed, $fail failed of $((pass + fail)) (report: ${report#$ROOT/})"
   [ "$fail" = 0 ]
