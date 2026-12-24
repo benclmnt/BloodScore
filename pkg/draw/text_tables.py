@@ -10,7 +10,7 @@ import subprocess
 import unicodedata
 from fontTools.unicodedata import Scripts, mirrored, script, script_horizontal_direction
 from fontTools.pens.recordingPen import RecordingPen
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTCollection, TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
 from symbol_cascade import ASSETS, HAN, cascade, is_text_face
@@ -98,6 +98,27 @@ def collect_pairs(lookup, pairs):
 def ligatures(font, cmap, feature='liga'):
     codes = {name: code for code, name in cmap.items()}
     result = {}
+    if feature == 'liga' and 'morx' in font:
+        # The AAT font can encode ff, ffi, etc. without enabling those
+        # substitutions. Ask Qt which compatibility ligatures the default
+        # chain actually forms, rather than enabling the whole cmap.
+        request = QFont(font['name'].getBestFamilyName())
+        request.setBold(bool(font['head'].macStyle & 1))
+        request.setItalic(bool(font['head'].macStyle & 2))
+        request.setPixelSize(font['head'].unitsPerEm)
+        for code, glyph in cmap.items():
+            text = chr(code)
+            if not unicodedata.name(text, '').startswith('LATIN SMALL LIGATURE '):
+                continue
+            seq = unicodedata.normalize('NFKD', text)
+            if len(seq) < 2:
+                continue
+            line = QTextLayout(seq, request)
+            line.beginLayout()
+            line.createLine()
+            line.endLayout()
+            if [g for run in line.glyphRuns() for g in run.glyphIndexes()] == [font.getGlyphID(glyph)]:
+                result[tuple(map(ord, seq))] = glyph
     for sub in subtables(font, 'GSUB', feature):
         for first, options in getattr(sub, 'ligatures', {}).items():
             for lig in options:
@@ -629,11 +650,14 @@ def generate(module, fonts, pack, signed):
     files = ['Wingdings', 'Comic Sans MS', 'Comic Sans MS Bold']
     for family in ('Arial', 'Times New Roman'):
         files.extend(family + suffix for suffix in ('', ' Bold', ' Italic', ' Bold Italic'))
-    for filename in files:
-        file = supplemental / (filename + '.ttf')
-        font = TTFont(file)
-        style = font['head'].macStyle
-        paths.append((font['name'].getBestFamilyName(), 'true' if style & 1 else '', 'true' if style & 2 else '', file))
+    members = {}
+    for file in [*(supplemental / (name + '.ttf') for name in files), supplemental.parent / 'Palatino.ttc']:
+        collection = file.suffix == '.ttc'
+        for member, font in enumerate(TTCollection(file, lazy=True).fonts if collection else [TTFont(file)]):
+            if collection:
+                members[len(paths)] = (member, None)
+            style = font['head'].macStyle
+            paths.append((font['name'].getBestFamilyName(), 'true' if style & 1 else '', 'true' if style & 2 else '', file))
     # Missing families (including Plantin MT Std) resolve to the system
     # UI family, not Edwin. At engraving sizes the regular and italic
     # faces use the default optical-size masters of the variable fonts.
@@ -649,7 +673,7 @@ def generate(module, fonts, pack, signed):
     }
     first_fallback = len(paths)
     mscore = fonts.parent.parent / 'MuseScore 4.app/Contents/MacOS/mscore'
-    members, cascade_lines, outlines = cascade(mscore, paths, fallbacks)
+    cascade_lines, outlines = cascade(mscore, paths, fallbacks, members)
     # Supplementary emoji use the color face independently of the primary
     # style. Retain single-scalar mappings, not ZWJ sequence substitutions.
     emoji = len(paths)
@@ -930,7 +954,7 @@ def generate(module, fonts, pack, signed):
     compose = [(a, b, c) for c, a, b in decompose if b and unicodedata.normalize('NFC', chr(a) + chr(b)) == chr(c)]
     pairs = ''.join(pack(a, 3) + pack(b, 3) + pack(c, 3) for a, b, c in sorted(compose))
     lines.append(f'priv const COMPOSITIONS: str = r"{pairs}"')
-    lines += ['', 'priv fn face_index(font: Font) -> u8 {', '    match std.text.ascii_lower_str(font.family) {']
+    lines += ['', 'priv fn named_face(font: Font, family: str) -> u8 {', '    match family {']
     # Qt's .Times Fallback uses Times New Roman Regular's exact font
     # tables for every style; unlike an explicit Times New Roman request,
     # bold and italic are synthesized.
@@ -947,9 +971,9 @@ def generate(module, fonts, pack, signed):
                 expr = f'if font.italic {{ {styles[False, True]} }} else {{ {expr} }}'
         if name == system:
             default = expr
-        else:
-            lines.append(f'        "{name.lower()}" => {expr},')
-    lines += [f'        _ => {default}', '    }', '}', '']
+        lines.append(f'        "{name.lower()}" => {expr},')
+    lines += ['        _ => std.u8.MAX', '    }', '}', '',
+              'priv fn system_face(font: Font) -> u8 { ' + default + ' }', '']
     for column, style in [(1, 'bold'), (2, 'italic')]:
         test = ' || '.join(f'index == {i}' for i, face in enumerate(paths) if face[column] == 'true')
         lines += [f'priv fn {style}_face(index: u8) -> bool {{ {test} }}', '']

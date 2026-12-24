@@ -118,7 +118,11 @@ def recover_aliases(choices, font, name, selected):
                     original.remove(name)
 
 
-def cascade(mscore, paths, fallbacks):
+def cascade(mscore, paths, fallbacks, members):
+    # The style may pick a different member of a shared collection.
+    def source(i):
+        return TTFont(paths[i][3], fontNumber=members.get(i, (0, None))[0])
+
     primary = {}
     music = {}
     # Synthetic styles still affect the cascade. For example, bold Petaluma
@@ -126,7 +130,7 @@ def cascade(mscore, paths, fallbacks):
     styles = {(name, b == 'true', i == 'true') for name, b, i, _ in paths}
     for i, face in enumerate(paths):
         name, bold, italic, path = face
-        cmap = TTFont(path).getBestCmap()
+        cmap = source(i).getBestCmap()
         text = cmap and is_text_face(name, cmap)
         if text or name.endswith(' Text'):
             for style in range(4):
@@ -151,7 +155,7 @@ def cascade(mscore, paths, fallbacks):
                 choices[i].setdefault(code, names)
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
-    known = {TTFont(path)['name'].getDebugName(6): key // 4 for key, (_, _, _, path) in primary.items()}
+    known = {source(key // 4)['name'].getDebugName(6): key // 4 for key in primary}
     borrowed = set()
     selected = defaultdict(set)
     for i, row in choices.items():
@@ -173,7 +177,7 @@ def cascade(mscore, paths, fallbacks):
     # from a figure dash above must not affect the literal ASCII hyphen.
     ascii_choices = {}
     for i, row in probe(mscore, music, [ASCII], (*LETTERS, *SIGNS, 'Nd')):
-        cmap = TTFont(music[i][3]).getBestCmap()
+        cmap = source(i // 4).getBestCmap()
         ascii_choices[i] = {}
         for code in ASCII:
             if code in cmap or code not in row:
@@ -183,7 +187,6 @@ def cascade(mscore, paths, fallbacks):
             selected[name].add(code)
             if name in known:
                 borrowed.add(name)
-    members = {}
     index = {name: known[name] for name in sorted(borrowed)}
     for file, blocks in fallbacks.items():
         font = TTFont(file)
@@ -213,7 +216,7 @@ def cascade(mscore, paths, fallbacks):
         # before fallback lookup, so there is no engine to select there.
         ambiguous = [c for c, names in options.items() if len(names) > 1]
         if ambiguous:
-            cmap = TTFont(primary[i][3]).getBestCmap()
+            cmap = source(i // 4).getBestCmap()
             for c in ambiguous:
                 assert c in cmap, (i, c, options[c])
                 del options[c]
@@ -256,4 +259,4 @@ def cascade(mscore, paths, fallbacks):
     lines += ['        _ => return (0, 0)', '    }', '    let row = code - HAN_START',
               '    if row.to_u64() * HAN_BYTES >= han_data(index).len() { return (0, 0) }',
               '    (FIRST_OUTLINE + index, HAN_ROW + row.to_u16())', '}']
-    return members, lines, sorted(index.values())
+    return lines, sorted(index.values())
