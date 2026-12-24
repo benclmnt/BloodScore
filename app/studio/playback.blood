@@ -6,6 +6,11 @@ namespace studio
 pub enum CueKind {
     Attack
     Release
+    /// The lane's pedal, down from a `velocity` of `PRESSED` on; the second only holds what sounds when it goes down.
+    Pedal
+    Sostenuto
+    /// The lane's pitch wheel, `velocity` being the upper seven bits and `key` the lower.
+    Bend
     /// `velocity` is the lane's expression.
     Expression
 }
@@ -132,6 +137,8 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
             let at = micros(time.file_seconds(e.tick, e.subtick))
             if e.note_on() { plan.cues.push(Cue { at, kind: .Attack, lane, key: e.a, velocity: e.b }) }
             else if e.note_off() { plan.cues.push(Cue { at, kind: .Release, lane, key: e.a, velocity: 0 }) }
+            else if e.kind() == 0xe0 { plan.cues.push(Cue { at, kind: .Bend, lane, key: e.a, velocity: e.b }) }
+            else if e.kind() == 0xb0 && (e.a == 64 || e.a == 66) { plan.cues.push(Cue { at, kind: if e.a == 64 { .Pedal } else { .Sostenuto }, lane, key: 0, velocity: e.b }) }
             else if e.kind() == 0xb0 && (e.a == 2 || e.a == 11) { plan.cues.push(Cue { at, kind: .Expression, lane, key: 0, velocity: e.b }) }
         }
     }
@@ -162,6 +169,7 @@ test "notes are struck as in the audio export: velocities of their own stay, and
             .Attack => struck.push((c.key, c.velocity))
             .Expression => level = c.velocity
             .Release => end = c.at
+            _ => {}
         }
     }
     struck.sort_by { a, b => a.0.cmp(b.0) }
@@ -225,6 +233,8 @@ pub enum Sound {
     Quit
 }
 
+/// Pedal positions from here on are down.
+priv const PRESSED: u8 = 64
 priv const POLYPHONY: u64 = 512
 /// The MIDI volume every channel gets (`DEFAULT_MIDI_VOLUME`).
 priv const CHANNEL_VOLUME: u8 = 100
@@ -301,7 +311,19 @@ fn Band.set_levels(mut b: Band, move levels: Vec<(f32, f32)>) {
     for lane in 0..b.plan.lanes.len() { b.apply_level(lane) }
 }
 
-/// Moves to `from` seconds; expression set before it holds.
+/// Lets go of the pedals of a lane and its pitch wheel.
+priv fn Band.settle(mut b: Band, lane: u8) {
+    b.player.pedal(lane, false)
+    b.player.sostenuto(lane, false)
+    b.player.bend(lane, 0.0)
+}
+
+priv fn Band.bend(mut b: Band, c: Cue) {
+    let value = c.velocity.to_i32() * 128 + c.key.to_i32()
+    b.player.bend(c.lane, ms_synth.wheel_bend(value, ms_midi.MPE_WHEEL_RANGE.to_f64()))
+}
+
+/// Moves to `from` seconds; expression and pitch wheels set before it hold.
 fn Band.seek(mut b: Band, from: f64) {
     b.player.silence()
     b.held.clear()
@@ -309,9 +331,10 @@ fn Band.seek(mut b: Band, from: f64) {
     b.frame = micros(from) * b.rate / 1000000
     b.next = 0
     for e in mut b.expression { e = ms_synth.NATURAL_EXPRESSION }
+    for lane in 0..b.plan.lanes.len() { b.settle(lane.to_u8()) }
     while b.next < b.plan.cues.len() && b.plan.cues[b.next].at < micros(from) {
         let c = b.plan.cues[b.next]
-        if c.kind is .Expression { b.expression[c.lane.to_u64()] = c.velocity }
+        if c.kind is .Expression { b.expression[c.lane.to_u64()] = c.velocity } else if c.kind is .Bend { b.bend(c) }
         b.next += 1
     }
     for lane in 0..b.plan.lanes.len() { b.apply_level(lane) }
@@ -352,6 +375,9 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
             match c.kind {
                 .Attack => if lane < b.patches.len() { b.player.attack(b.patches[lane], c.lane, c.key, c.velocity) }
                 .Release => b.player.release(c.lane, c.key)
+                .Pedal => b.player.pedal(c.lane, c.velocity >= PRESSED)
+                .Sostenuto => b.player.sostenuto(c.lane, c.velocity >= PRESSED)
+                .Bend => b.bend(c)
                 .Expression => {
                     b.expression[lane] = c.velocity
                     b.apply_level(lane)
@@ -431,6 +457,7 @@ fn Band.lift(mut b: Band, key: u8) {
 priv fn Band.next_lane(mut b: Band, strike: ms_midi.Strike, level: (f32, f32)) {
     b.let_go()
     b.lane = if b.lane == 255 { 0 } else { b.lane + 1 }
+    b.settle(b.lane)
     b.express(b.lane, level, strike.expression ?? ms_synth.NATURAL_EXPRESSION)
 }
 
@@ -729,4 +756,31 @@ test "keys sound until each is let go, and a strike ends them" {
     assert b.held == [70] && b.lane != lane
     b.mix(mut chunk)
     assert b.held.is_empty() && b.over()
+}
+
+test "laissez vibrer, pedals and glissandi reach the player, and a seek lets go of the pedals" {
+    let mark = "<Note><LaissezVib/><pitch>59</pitch></Note>"
+    let bar = "<Measure><voice><Chord><durationType>quarter</durationType>$mark</Chord><Rest><durationType>quarter</durationType></Rest><Rest><durationType>half</durationType></Rest></voice></Measure>"
+    let empty = "<Measure><voice><Rest><durationType>measure</durationType></Rest></voice></Measure>"
+    let (plan, _) = plan_of(ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument id='piano'/></Part><Staff>$bar$empty$empty</Staff></Score></museScore>")?, true)?
+    let held = [c for c in plan.cues if c.kind is .Sostenuto]
+    assert held.len() == 2 && held[0].velocity == 127 && held[1].velocity == 0
+    let off = [c for c in plan.cues if c.kind is .Release]
+    // Caught while the note is down, and let go long after it.
+    assert held[0].at < off[0].at && held[1].at > off[0].at + 1000000
+    let b = Band { rolling: true, ..Band.new(1000) }
+    b.plan = small_plan()
+    b.plan.cues.push(Cue { at: 1100000, kind: .Pedal, lane: 0, key: 0, velocity: 127 })
+    b.plan.cues.push(Cue { at: 1100000, kind: .Bend, lane: 0, key: 0, velocity: 96 })
+    b.plan.cues.sort_by { a, c => a.at.cmp(c.at) }
+    let chunk: Vec<f32> = Vec.filled(2 * 1200, 0.0)
+    b.mix(mut chunk)
+    let level = b.player.levels[0]
+    // Half the way up of two octaves, but for what the synthesizer takes off.
+    assert level.pedal && (level.bend_cents - 1190.625).abs() < 1.0e-9
+    b.seek(1.2)
+    assert !b.player.levels[0].pedal && b.player.levels[0].bend_cents == level.bend_cents
+    b.rest()
+    b.strike(std.u64.MAX, tone(60), (1.0, 1.0), 10)
+    assert !b.player.levels[b.lane.to_u64()].pedal
 }
