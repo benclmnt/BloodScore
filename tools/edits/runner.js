@@ -128,6 +128,13 @@ var OPS = {
             for (var i = 0; i < s.annotations.length; i++)
                 if (s.annotations[i].type === type) { s.annotations[i].offsetX += dx; s.annotations[i].offsetY += dy }
     },
+    // a property of the font of every text of a type
+    "font": function(a) {
+        var type = Element[a[0].replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase()]
+        for (var s = curScore.firstSegment(); s; s = s.next)
+            for (var i = 0; i < s.annotations.length; i++)
+                if (s.annotations[i].type === type) s.annotations[i][a[1]] = a[1] === "fontFace" ? a[2] : parseFloat(a[2])
+    },
     "select-range": function(a) { selectMeasures(parseInt(a[0]), parseInt(a[1])) },
     // a range of measures and of staves (0-based, "-" for the last), then an action
     "range-action": function(a) {
