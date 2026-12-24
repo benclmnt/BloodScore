@@ -123,12 +123,84 @@ priv fn filtered(src: [u8], u: Sample, v: Sample, side: u64, j: u64, translated:
     (top * (16 - v.weight) + bot * v.weight + bias) >> 8
 }
 
+// Quartz reduces an oversized strike *before* applying the subpixel
+// translation. The separable filter aligns the first and last pixels,
+// gives the nearest source sample unit weight and uses Lanczos-2 for
+// its neighbours. Quantization leaves the rounding error on the centre.
+@derive(Copy)
+priv struct Tap { pixel: u32, weight: i32 }
+
+priv fn reduction_filter(side: u64, size: u64) -> Vec<Tap> {
+    let scale = (size - 1).to_f64() / (side - 1).to_f64()
+    let radius = (2.0 / scale).ceil().to_i64()
+    let length = (2 * radius + 1).to_u64()
+    let taps: Vec<Tap> = Vec.with_capacity(length * size)
+    let weights: Vec<f64> = Vec.with_capacity(length)
+    let center = 0.0
+    for _ in 0..size {
+        let nearest = (center - 0.5).ceil().to_i64()
+        let first = nearest - radius
+        weights.clear()
+        let sum = 0.0
+        for j in 0..length {
+            let i = first + j.to_i64()
+            let d = (i.to_f64() - center).abs() * scale
+            let weight = if i == nearest { 1.0 } else if d >= 2.0 { 0.0 } else {
+                let x = d * std.f64.PI
+                x.sin() / x * ((0.5 * x).sin() / (0.5 * x))
+            }
+            weights.push(weight)
+            sum += weight
+        }
+        let middle = taps.len() + radius.to_u64()
+        let left: i32 = 16384
+        for j in 0..length {
+            let pixel = std.num.clamp(first + j.to_i64(), 0, side.to_i64() - 1)
+            let weight = (weights[j] * 16384.0 / sum).round().to_i32()
+            taps.push(Tap { pixel: pixel.to_u32(), weight })
+            left -= weight
+        }
+        taps[middle].weight += left
+        center += 1.0 / scale
+    }
+    taps
+}
+
+// Write transposed so both passes can work on rows. Each pass rounds
+// and saturates to a byte independently, including the alpha channel.
+priv fn reduce_rows(src: [u8], mut dst: [u8], taps: [Tap], side: u64, size: u64, rows: u64) {
+    let length = taps.len() / size
+    for y in 0..rows {
+        for x in 0..size {
+            let kernel = taps[x * length..(x + 1) * length]
+            for j in 0..4 {
+                let sum: i64 = 8192
+                for tap in kernel {
+                    sum += tap.weight.to_i64() * src[4 * (y * side + tap.pixel.to_u64()) + j].to_i64()
+                }
+                dst[4 * (x * rows + y) + j] = std.num.clamp(sum >> 14, 0, 255).to_u8()
+            }
+        }
+    }
+}
+
+priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, size: u64) {
+    let taps = reduction_filter(side, size)
+    let tmp = Vec.filled<u8>(side * size * 4, 0)
+    reduce_rows(pixels, mut tmp, taps, side, size, side)
+    pixels.truncate(size * size * 4)
+    reduce_rows(tmp, mut pixels, taps, side, size, size)
+    // Negative lobes can put RGB above alpha. Quartz raises alpha after
+    // the second pass rather than darkening the colour at these edges.
+    for i in 0..size * size {
+        let at = 4 * i
+        for j in 0..3 { pixels[at + 3] = std.num.max(pixels[at + 3], pixels[at + j]) }
+    }
+}
+
 priv fn color_bitmap(move src: image.Image, size: u64, phase: f64) -> Pixmap fails { FontError } {
     if src.w == 0 || src.w != src.h { fail .Unsupported }
     let side = src.w.to_u64()
-    let translated = phase != 0.0
-    let cols = samples(side, size, 0.0, translated)
-    let rows = samples(side, size, phase, translated)
     // Interpolate premultiplied channels. Transparent PNG pixels can
     // contain arbitrary RGB, including white just outside dark edges.
     for i in 0..(side * side) {
@@ -138,6 +210,13 @@ priv fn color_bitmap(move src: image.Image, size: u64, phase: f64) -> Pixmap fai
             src.pixels[k] = ((src.pixels[k].to_u32() * a + 127) / 255).to_u8()
         }
     }
+    if size >= 2 && size < side {
+        reduce_strike(mut src.pixels, side, size)
+        side = size
+    }
+    let translated = phase != 0.0
+    let cols = samples(side, size, 0.0, translated)
+    let rows = samples(side, size, phase, translated)
     // alphaMapBoundingBox reserves a pixel on all sides and one more
     // column for horizontal subpixel positioning.
     let w = size + 3
