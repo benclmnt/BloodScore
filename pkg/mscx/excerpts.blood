@@ -63,16 +63,27 @@ priv fn saved_name(e: ms_score.Excerpt, index: u64) -> str { "${index}_${escape_
 pub fn settings_path(d: ms_score.Doc, index: u64, file: str) -> str {
     let e = d.excerpts[index]
     let folder = d.scores[e.folder_owner].excerpt_folder
-    "$EXCERPTS${if folder.is_empty() { saved_name(e, index) } else { folder }}/$file"
+    if !folder.is_empty() { return "$EXCERPTS$folder/$file" }
+    // A new or restored part may take the name and position of another
+    // part. Don't stage its mix over that owner's committed settings.
+    let source = saved_name(e, index)
+    while d.scores.any({ s => s.excerpt_folder == source }) { source.push("_") }
+    "$EXCERPTS$source/$file"
 }
 
 /// Adopt the folders in the newly committed project as the sources for
 /// the next save. Encoding alone (autosave, Save a Copy) can't do this.
 pub fn commit_excerpt_names(mut d: ms_score.Doc) {
+    for score in mut d.scores { score.excerpt_folder = "" }
     for i in 0..d.excerpts.len() {
         let e = d.excerpts[i]
         d.scores[e.folder_owner].excerpt_folder = saved_name(e, i)
     }
+    keep_detached(mut d)
+}
+
+priv fn keep_detached(mut d: ms_score.Doc) {
+    d.detached_settings.retain { x => d.scores[x.owner].excerpt_folder.is_empty() }
 }
 
 test "MscSaver: renamed part settings follow two committed saves but not a side copy" {
@@ -104,21 +115,68 @@ test "MscSaver: renamed part settings follow two committed saves but not a side 
     assert book.read("Excerpts/0_Flute/viewsettings.json")?.is_empty()
 }
 
+test "restoring a part doesn't take over the settings of the part now in its folder" {
+    let path = "parts.mscz"
+    let mode = SaveMode { seed: .Some(17) }
+    let d = ms_score.Doc.new(read_mscx(b"<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Rest/></voice></Measure></Staff></Score></museScore>")?)
+    let _ = d.add_excerpt("Flute?", [0])
+    let _ = d.add_excerpt("Flute*", [0])
+    commit_excerpt_names(mut d)
+    let c = Container.new(path)
+    for i in 0..2 {
+        c.put(settings_path(d, i, VIEW_SETTINGS), std.bytes.of_str("{\"zoom\":$i}"))?
+        c.put(settings_path(d, i, AUDIO_SETTINGS), std.bytes.of_str("{\"track\":$i}"))?
+    }
+    let first = d.excerpts.try_remove(0) ?? fail Error.Archive
+    let bytes = save_doc(move c, mut d, mode)?
+    commit_excerpt_names(mut d)
+    assert d.scores[2].excerpt_folder == "0_Flute_"
+    d.excerpts.insert(0, move first)?
+    c = Container.open(path, bytes)?
+    c.put(settings_path(d, 0, AUDIO_SETTINGS), b"{\"mute\":true}")?
+    let back = Container.open(path, save_doc(move c, mut d, mode)?)?
+    commit_excerpt_names(mut d)
+    assert d.detached_settings.is_empty()
+    assert back.read("Excerpts/0_Flute_/viewsettings.json")? == b"{\"zoom\":0}"
+    assert back.read("Excerpts/0_Flute_/audiosettings.json")? == b"{\"mute\":true}"
+    assert back.read("Excerpts/1_Flute_/viewsettings.json")? == b"{\"zoom\":1}"
+    assert back.read("Excerpts/1_Flute_/audiosettings.json")? == b"{\"track\":1}"
+}
+
 /// Takes the settings of the parts to the folders they are saved in now.
-priv fn move_settings(mut c: Container, d: ms_score.Doc) fails { Error } {
-    let old: Vec<(str, Vec<u8>)> = []
-    for (path, data) in c.settings()? {
+priv fn move_settings(mut c: Container, d: ms_score.Doc, mut ctx: SaveContext) fails { Error } {
+    let old = c.settings()?
+    for (path, _) in old {
         if excerpt_of(path).is_none() { continue }
         let _ = c.archive.remove(path)
-        old.push((path.clone(), data.clone()))
     }
     for i in 0..d.excerpts.len() {
         let e = d.excerpts[i]
         if e.score == 0 || e.score >= d.scores.len() || e.folder_owner == 0 || e.folder_owner >= d.scores.len() { fail .Archive }
         let name = saved_name(e, i)
         let from = settings_path(d, i, "")
+        // NotationProject::writeProject writes only the current excerpts.
+        // An undo after a committed deletion has no source folder. Restore
+        // the snapshot first so current mixer edits still take precedence.
+        if d.scores[e.folder_owner].excerpt_folder.is_empty() {
+            for x in d.detached_settings {
+                if x.owner == e.folder_owner { c.put("$EXCERPTS$name/${x.file}", x.data)? }
+            }
+        }
         for (path, data) in old {
             if path.starts_with(from) { c.put("$EXCERPTS$name/${path[from.len()..]}", data)? }
+        }
+    }
+    if ctx.live {
+        for owner in 1..d.scores.len() {
+            let folder = d.scores[owner].excerpt_folder
+            if folder.is_empty() || d.excerpts.any({ e => e.folder_owner == owner }) { continue }
+            let from = "$EXCERPTS$folder/"
+            for (path, data) in old {
+                if path.starts_with(from) {
+                    ctx.detached_settings.push(ms_score.ExcerptSetting { owner, file: path[from.len()..].clone(), data: data.clone() })
+                }
+            }
         }
     }
 }
@@ -187,6 +245,10 @@ pub fn save_doc(move c: Container, mut d: ms_score.Doc, mode: SaveMode, move pla
     let ctx = doc_context(d, mode)
     ctx.live = true
     let bytes = pack_doc(move c, d, mut ctx, move plans)?
+    // Re-encoding before commit refreshes snapshots, while a second save
+    // after commit has no folder left from which to take them again.
+    keep_detached(mut d)
+    d.detached_settings.append_move(std.mem.take(mut ctx.detached_settings))
     for (score, id, eid) in ctx.new_items { set_eid(mut d.scores[score], id, eid) }
     for (score, note, sign, eid) in ctx.new_signs { keep_sign(mut d.scores[score], note, sign, eid) }
     for (score, line, index, eid) in ctx.new_fragments { keep_fragment(mut d.scores[score], line, index, eid) }
@@ -214,7 +276,7 @@ priv fn pack_doc(move c: Container, d: ms_score.Doc, mut ctx: SaveContext, move 
         let _ = c.archive.remove(excerpt_path(file))
         let _ = c.archive.remove(excerpt_style_path(file))
     }
-    move_settings(mut c, d)?
+    move_settings(mut c, d, mut ctx)?
     put_view(mut c, VIEW_SETTINGS, master.layout_mode)?
     for i in 0..d.excerpts.len() {
         let e = d.excerpts[i]
