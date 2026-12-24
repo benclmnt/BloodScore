@@ -104,6 +104,7 @@ priv fn read_item(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fai
     if s.kind(id) == .Hairpin { s.items[id.index()].sub = ms_score.HairpinType.CrescHairpin.index().to_u16() }
     while r.child()? {
         let tag = r.name()
+        if s.version <= 114 && read_property114(mut r, mut s, id, tag)? { continue }
         if s.kind(id) == .Bend && read_styled_property(mut r, mut s, id, .Bend, tag)? { continue }
         match tag {
             "ticks" if s.kind(id) == .FiguredBass => {
@@ -302,6 +303,7 @@ priv fn read_item(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fai
             "span" if s.kind(id) is .Arpeggio | .ChordBracket => s.put(id, .ArpeggioSpan, .Int(r.number()?)),
             "timeStretch" => s.put(id, .TimeStretch, .Real(r.real()?)),
             "boxAutoSize" => s.put(id, .BoxAutosize, .Bool(r.int()? != 0)),
+            "userLen" if s.kind(id) == .Stem && s.version < 400 => r.skip()?,
             "userLen" if s.kind(id) == .Stem => s.put(id, .UserLen, .Sp(r.real()?)),
             "lineWidth" if s.kind(id) is .Stem | .Tremolobar => s.put(id, .LineWidth, .Sp(r.real()?)),
             "height" => s.put(id, .BoxHeight, .Sp(r.real()?)),
@@ -351,10 +353,10 @@ priv fn read_item(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fai
     if kind.is_text_line() { finish_line(mut s, id) }
     // Glissandi without a text of their own showed none.
     if kind == .Glissando && s.version < 450 && !titled { s.put(id, .GlissShowText, .Bool(false)) }
-    if s.version <= 207 && kind != .Text && (kind.is_text() || kind is .FretDiagram) { adjust_placement(mut s, id) }
+    if s.version > 114 && s.version <= 207 && kind != .Text && (kind.is_text() || kind is .FretDiagram) { adjust_placement(mut s, id) }
 }
 
-/// Files up to 2.x have no placement: what they move below the staff goes there (`Read206`'s `adjustPlacement`).
+/// 2.x files have no placement: what they move below the staff goes there (`Read206`'s `adjustPlacement`).
 priv fn adjust_placement(mut s: ms_score.Score, id: ms_score.ItemId) {
     if !s.is_set(id, .Offset) { return }
     let at = s.get_point(id, .Offset)
@@ -574,6 +576,24 @@ priv fn read_note(mut r: Reader, mut s: ms_score.Score, ctx: StaffRead, chord: m
         let tag = r.name()
         match tag {
             "pitch" => n.pitch = r.number()?,
+            "userAccidental" if s.version <= 114 => read_user_accidental(mut r, mut s, id)?,
+            "Accidental" if s.version <= 114 && s.notes[row].accidental.ok() => {
+                let sign = s.notes[row].accidental
+                read_item(mut r, mut s, sign)?
+                s.set(id, .CentOffset, .Real(ms_score.ACCIDENTALS[s.item(sign).sub.to_u64()].cents))
+            },
+            "offset" if s.version <= 114 => r.skip()?,
+            "move" if s.version <= 114 => {
+                let at = s.at(chord)
+                s.chord_rests[at].staff_move = r.number()?
+            },
+            // Counted from 1.
+            "headType" if s.version <= 114 => n.head_type = match r.number()? { 1 => .HeadWhole, 2 => .HeadHalf, 3 => .HeadQuarter, 4 => .HeadBrevis, _ => .HeadAuto },
+            "Text" if s.version <= 114 => {
+                let finger = s.create(.Fingering, track)
+                read_item(mut r, mut s, finger)?
+                s.add(id, finger)
+            },
             "Events" => s.note_events.insert(id, note_events(mut r)?),
             "Tie" | "Glissando" | "TextLine" | "endSpanner" if s.version <= 207 => {
                 read_old_span(mut r, mut s, id, track, ms_score.FRACTION_ZERO, tag)?
@@ -608,12 +628,24 @@ priv fn read_note(mut r: Reader, mut s: ms_score.Score, ctx: StaffRead, chord: m
             _ => item_property(mut r, mut s, id, tag)?,
         }
     }
+    if s.version <= 114 {
+        // Only the written spelling and pitch are there.
+        if s.concert_pitch { n.tpc2 = ms_score.TPC_INVALID } else {
+            n.pitch = ms_score.clamp_pitch(n.pitch, false) + s.instrument(ctx.staff, ctx.tick.add(ctx.rtick)).transpose.chromatic
+            n.tpc1 = ms_score.TPC_INVALID
+        }
+    }
     if ms_score.tpc_valid(n.tpc1) && ms_score.tpc_valid(n.tpc2) { n.pitch = ms_score.clamp_pitch(n.pitch, false) }
     else {
         let tick = ctx.tick.add(ctx.rtick)
         setup_note(mut n, s.key(ctx.staff, tick), s.instrument(ctx.staff, tick).transpose, s.concert_pitch)
     }
     n.accidental = s.notes[row].accidental
+    if s.version <= 114 && n.accidental.ok() && s.accidental_type(n.accidental) == .None {
+        // One of its own without a sign shows what the note is.
+        let sign = ms_score.AccidentalType.from_semitones(ms_score.tpc_alter(if s.concert_pitch { n.tpc1 } else { n.tpc2 }))
+        s.items[n.accidental.index()].sub = (if sign == .None { ms_score.AccidentalType.Natural } else { sign }).index().to_u16()
+    }
     n.tie_for = s.notes[row].tie_for
     n.tie_back = s.notes[row].tie_back
     s.notes[row] = move n
@@ -699,10 +731,15 @@ priv fn read_chord_rest(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId
         s.chord_rests[at].ticks = s.measure(m).ticks
     }
     let tuplet = read_cr_fields(mut r, mut s, m, mut ctx, id)?
+    if s.version <= 114 {
+        follow114(mut r, mut ctx)
+        r.old.last = ctx.rtick
+    }
     if kind == .Chord { update_percussion_notes(mut s, id, ctx.tick.add(ctx.rtick)) }
     // Read206::readMeasure replaces even an explicit one-bar duration on
     // the display rest. Later readers honor it and advance by that amount.
     if kind == .Mmrest && s.version <= 207 { s.chord_rests[at].ticks = s.measure(m).ticks }
+    if s.version <= 114 && kind == .Chord { move_tremolo114(mut s, m, mut ctx, id) }
     finish_chord_rest(mut s, m, mut ctx, id, tuplet)
 }
 
@@ -727,7 +764,8 @@ priv fn read_cr_fields(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId,
                 let track = s.track(id)
                 read_old_span(mut r, mut s, id, track, ms_score.FRACTION_ZERO, name)?
             },
-            "Articulation" if version <= 207 => read_old_mark(mut r, mut s, id, mut ctx)?,
+            "tick" if version <= 114 => r.old.tick = .Some(r.number()?),
+            "Articulation" | "Attribute" if version <= 207 => read_old_mark(mut r, mut s, id, mut ctx)?,
             "noStem" => s.put(id, .NoStem, .Bool(r.int()? != 0)),
             // Read410: 4.4.0 alone wrote this three-way switch as a bool.
             "combineVoice" if s.program_version == "4.4.0" && version < 460 => {
