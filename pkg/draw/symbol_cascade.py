@@ -13,7 +13,9 @@ import subprocess
 import tempfile
 import unicodedata
 from fontTools.ttLib import TTCollection, TTFont
+from xml.sax.saxutils import escape
 
+ASCII = range(0x21, 0x7f)
 LATIN = range(0xa1, 0x250)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
@@ -49,7 +51,7 @@ def probe(mscore, primary, blocks, categories):
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for i, (family, bold, italic, _) in primary.items():
-            text = symbols
+            text = escape(symbols)
             if bold == 'true':
                 text = f'<b>{text}</b>'
             if italic == 'true':
@@ -117,13 +119,15 @@ def recover_aliases(choices, font, name, selected):
 
 def cascade(mscore, paths, fallbacks):
     primary = {}
+    music = {}
     # Synthetic styles still affect the cascade. For example, bold Petaluma
     # Script has no separate face but requests W6 rather than W3 for Ⓟ.
     styles = {(name, b == 'true', i == 'true') for name, b, i, _ in paths}
     for i, face in enumerate(paths):
         name, bold, italic, path = face
         cmap = TTFont(path).getBestCmap()
-        if cmap and is_text_face(name, cmap):
+        text = cmap and is_text_face(name, cmap)
+        if text or name.endswith(' Text'):
             for style in range(4):
                 b, it = bool(style & 1), bool(style & 2)
                 if (name, b, it) not in styles:
@@ -131,7 +135,8 @@ def cascade(mscore, paths, fallbacks):
                 if (name, b, it) not in styles:
                     b = False
                 if (b, it) == (bold == 'true', italic == 'true'):
-                    primary[4 * i + style] = (name, 'true' if style & 1 else '', 'true' if style & 2 else '', path)
+                    target = primary if text else music
+                    target[4 * i + style] = (name, 'true' if style & 1 else '', 'true' if style & 2 else '', path)
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
@@ -152,6 +157,21 @@ def cascade(mscore, paths, fallbacks):
                 if name in known and known[name] != i // 4 and any(code in block for block in BLOCKS):
                     borrowed.add(name)
                 selected[name].add(code)
+    # MusicSymbolText families without a Latin alphabet still get ASCII
+    # in old ScoreText labels. Probe separately: e.g. the '-' destination
+    # from a figure dash above must not affect the literal ASCII hyphen.
+    ascii_choices = {}
+    for i, row in probe(mscore, music, [ASCII], (*LETTERS, *SIGNS, 'Nd')):
+        cmap = TTFont(music[i][3]).getBestCmap()
+        ascii_choices[i] = {}
+        for code in ASCII:
+            if code in cmap or code not in row:
+                continue
+            name, = row[code]
+            ascii_choices[i][code] = name
+            selected[name].add(code)
+            if name in known:
+                borrowed.add(name)
     members = {}
     index = {name: known[name] for name in sorted(borrowed)}
     for file, blocks in fallbacks.items():
@@ -191,4 +211,18 @@ def cascade(mscore, paths, fallbacks):
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', f'    row.byte(pos.to_u64()) - {bias}', '}']
+    ascii_rows = defaultdict(list)
+    for i, options in ascii_choices.items():
+        row = ''.join(chr(bias + 1 + index.get(options.get(c), -1)) for c in ASCII)
+        ascii_rows[row].append(i)
+    keys = ' | '.join(str(key) for key in sorted({i // 4 for i in music}))
+    lines += [f'priv fn music_ascii(index: u8) -> bool {{ match index {{ {keys} => true, _ => false }} }}',
+              'priv fn ascii_fallback(primary: u8, code: u32) -> (u8, u16) {',
+              f'    if code < {ASCII.start} || code >= {ASCII.stop} {{ return (0, 0) }}',
+              '    let row = match primary {']
+    for row, keys in ascii_rows.items():
+        lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
+    lines += ['        _ => return (0, 0)', '    }',
+              f'    let engine = row.byte((code - {ASCII.start}).to_u64()) - {bias}',
+              '    if engine == 0 { return (0, 0) }', '    outline_row(engine - 1, code)', '}']
     return members, lines, sorted(index.values())

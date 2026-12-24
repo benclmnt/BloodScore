@@ -706,7 +706,7 @@ def generate(module, fonts, pack, signed):
         rtl = () if fallback else rtl_features(font)
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
-        bidi = any(rtl) or is_text_face(name, cmap)
+        bidi = not fallback and (any(rtl) or is_text_face(name, cmap))
         if bidi:
             # Invisible fallback runs use this face's space.
             assert raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
