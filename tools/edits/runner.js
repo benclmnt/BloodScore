@@ -207,6 +207,22 @@ var OPS = {
         var nd = a[4].split("/"); c.setDuration(parseInt(nd[0]), parseInt(nd[1]))
         for (var i = 0; i < parseInt(a[2]); i++) c.addNote(parseInt(a[3]))
     },
+    // STAFF VOICE MEASURE, then what is entered one after the other: a length (1/8), a pitch (64), one more note of the
+    // chord before (+67), a rest (r), a tuplet as long as the length (t3:2), whose notes get their own length
+    "type": function(a) {
+        var c = cursorAt(parseInt(a[0])), len = ["1", "4"]
+        c.rewindToTick(measureRange(parseInt(a[2]), parseInt(a[2]))[0]); c.voice = parseInt(a[1])
+        for (var i = 3; i < a.length; i++) {
+            var x = a[i]
+            if (x.indexOf("/") > 0) { len = x.split("/"); c.setDuration(parseInt(len[0]), parseInt(len[1])) }
+            else if (x === "r") c.addRest()
+            else if (x[0] === "t") {
+                var r = x.slice(1).split(":")
+                c.addTuplet(fraction(parseInt(r[0]), parseInt(r[1])), fraction(parseInt(len[0]), parseInt(len[1])))
+            }
+            else c.addNote(parseInt(x), x[0] === "+")
+        }
+    },
     "copy-paste": function(a) {
         selectMeasures(parseInt(a[0]), parseInt(a[1])); cmd("copy")
         selectMeasures(parseInt(a[2]), parseInt(a[2])); cmd("paste")
