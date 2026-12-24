@@ -249,7 +249,7 @@ def theme(name):
     for k, v in cfg.items():
         if isinstance(v, str):
             fields.append(f"{k}: 0x{v[1:].upper()}u32")
-        elif "opacity" in k:
+        elif "opacity" in k or k == "border_width":
             fields.append(f"{k}: {float(v)}")
     return f"pub const {name.upper()}: Colors = Colors {{\n    " + "\n    ".join(fields) + "\n}\n"
 
@@ -296,7 +296,7 @@ def main():
                  "SEARCH", "SETTINGS_COG", "CLOSE_X_ROUNDED", "MUTE", "SOLO", "TICK_RIGHT_ANGLE"]:
         o.append(f"pub const ICON_{name}: u32 = 0x{icons[name]:X}u32")
     o.append("")
-    o += [theme("light"), theme("dark")]
+    o += [theme(name) for name in ("light", "dark", "high_contrast_white", "high_contrast_black")]
     (ROOT / "app/studio/tables_gen.blood").write_text("\n".join(o))
     print(f"{len(actions)} actions, {len(shortcuts)} shortcuts, {len(menu)} menu rows, {len(note_bar)}+{len(play_bar)} bar items")
 
