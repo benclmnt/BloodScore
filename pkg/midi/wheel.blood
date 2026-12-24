@@ -24,6 +24,17 @@ priv struct Wheel {
     curves: Vec<WheelCurve> = []
 }
 
+// FluidSequencer::addPitchCurve uses the resolved channel, not the
+// part's mixer channel. Only allocate wheel storage on a bent lane.
+fn Lane.wheel_index(mut lane: Lane, variant: u8) -> u64 {
+    let index = variant.to_u64()
+    if lane.wheels.len() <= index {
+        lane.wheels.reserve(index + 1 - lane.wheels.len())
+        while lane.wheels.len() <= index { lane.wheels.push(Wheel {}) }
+    }
+    index
+}
+
 priv fn wheel_value(c: WheelCurve, tick: i64) -> i32 {
     let scale = WHEEL_CENTER.to_f32() / WHEEL_RANGE.to_f32()
     let legacy = 2.0 * scale / 100.0
@@ -86,6 +97,43 @@ priv fn collect_bend(mut wheel: Wheel, staff: u64, on: i64, duration: i64, point
     }
 }
 
+priv fn note_bend(mut lane: Lane, s: ms_score.Score, note: ms_score.ItemId, guitar: ms_score.ItemId, g: Gesture) {
+    if guitar.ok() {
+        let variant = lane.variant(g.marks, g.voice)
+        let i = lane.wheel_index(variant)
+        collect_guitar_bend(mut lane.wheels[i], s, guitar, g, 0)
+        return
+    }
+    let bend = s.child(note, .Bend)
+    if bend.ok() && enabled(s, bend) && s.get(bend, .BendCurve) is .Pitches(points) {
+        let variant = lane.variant(g.marks, g.voice)
+        let i = lane.wheel_index(variant)
+        collect_bend(mut lane.wheels[i], g.staff, g.tick + g.offset, bend_duration(s, note), points)
+    }
+}
+
+priv fn lane_vibrato(mut lane: Lane, staff: u64, voice: u8, start: i64, stop: i64, ty: ms_score.VibratoType) {
+    if lane.profile.is_none() {
+        let i = lane.wheel_index(0)
+        collect_vibrato(mut lane.wheels[i], staff, start, stop, ty)
+        return
+    }
+    // Only patches actually attacked under the vibrato line in this voice.
+    let used = [false; 256]
+    for e in lane.played {
+        if e.kind != 0x90 || e.b == 0 || e.staff != staff || e.tick < start || e.tick >= stop { continue }
+        let i = e.variant.to_u64()
+        if used[i] { continue }
+        let layer = if i == 0 { 0 } else { lane.variants[i - 1].voice }
+        if layer == voice { used[i] = true }
+    }
+    for i in 0..(lane.variants.len() + 1) {
+        if !used[i] { continue }
+        let index = lane.wheel_index(i.to_u8())
+        collect_vibrato(mut lane.wheels[index], staff, start, stop, ty)
+    }
+}
+
 priv fn collect_vibrato(mut wheel: Wheel, staff: u64, start: i64, stop: i64, ty: ms_score.VibratoType) {
     let params: (i32, i32, i32) = match ty {
         .GuitarVibrato => (0, 10, ms_score.DIVISION / 3)
@@ -111,13 +159,12 @@ priv fn wheel_message(staff: u64, tick: i64, value: i32) -> Played {
 // PitchWheelRenderer merges touching ranges and adds overlapping curves.
 // Once any function has ended, the reference forces an event every step
 // (including flat portions of later curves). Keep only live functions.
-priv fn wheel_events(mut wheel: Wheel) -> Vec<Played> fails { Error } {
+priv fn wheel_events(mut wheel: Wheel, mut remaining: i64, soundfont: bool = false) -> Vec<Played> fails { Error } {
     let out: Vec<Played> = []
     wheel.curves.sort_by { a, b => a.start.cmp(b.start) }
     let active: Vec<u64> = []
     let next: u64 = 0
     let force = false
-    let remaining: i64 = 8000000
     while next < wheel.curves.len() {
         let start = wheel.curves[next].start
         let end = wheel.curves[next].end
@@ -149,6 +196,9 @@ priv fn wheel_events(mut wheel: Wheel) -> Vec<Played> fails { Error } {
             previous = value
             tick += WHEEL_STEP
         }
+        // FluidSequencer restores neutral pitch at the end of the
+        // curve, even when there is no following attack to reset it.
+        if soundfont { out.push(wheel_message(wheel.staff, end, WHEEL_CENTER)) }
         next = limit
         force = true
     }
@@ -158,8 +208,21 @@ priv fn wheel_events(mut wheel: Wheel) -> Vec<Played> fails { Error } {
 // EventsHolder::mergePitchWheelEvents resets before each later attack,
 // even in a gap. At equal ticks ordinary note events precede the wheel.
 priv fn merge_wheel(mut lane: Lane) fails { Error } {
-    if lane.wheel.curves.is_empty() { return }
-    let events = wheel_events(mut lane.wheel)?
+    if lane.wheels.is_empty() { return }
+    // Bound the total sampled steps per lane, not per voice.
+    let remaining: i64 = 8000000
+    if lane.profile.is_some() {
+        for i in 0..lane.wheels.len() {
+            if lane.wheels[i].curves.is_empty() { continue }
+            for e in wheel_events(mut lane.wheels[i], mut remaining, true)? {
+                let event = e
+                event.variant = i.to_u8()
+                lane.played.push(event)
+            }
+        }
+        return
+    }
+    let events = wheel_events(mut lane.wheels[0], mut remaining)?
     let next: u64 = 0
     lane.played.sort_by { a, b => a.tick.cmp(b.tick) }
     let count = lane.played.len()
@@ -211,11 +274,12 @@ test "MidiExportEventsTests testBends1 quadratic attack, hold and reset before r
 test "PitchWheelRenderer sums overlapping functions, stops vibrato at a whole period and clips" {
     let wheel = Wheel {}
     collect_vibrato(mut wheel, 0, 0, 480, .GuitarVibrato)
-    let waves = wheel_events(mut wheel)?
+    let remaining: i64 = 100
+    let waves = wheel_events(mut wheel, mut remaining)?
     assert waves.len() == 32 && waves[4].tick == 40 && waves[4].a == 8 && waves[4].b == 65
     assert waves[12].a == 120 && waves[12].b == 62
     collect_bend(mut wheel, 0, 10, 50, [ms_score.PitchValue { time: 0, pitch: 600 }])
-    let overlap = wheel_events(mut wheel)?
+    let overlap = wheel_events(mut wheel, mut remaining)?
     assert overlap[1].tick == 10 && overlap[1].a == 127 && overlap[1].b == 127
     assert overlap[2].tick == 60 && overlap[2].a == 68
 }
