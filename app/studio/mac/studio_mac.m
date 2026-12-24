@@ -24,6 +24,8 @@ void studio_post(uint8_t kind, const void *bytes, size_t len) {
     (void)write(g_pipe[1], "!", 1);
 }
 
+void studio_host_wake(void) { studio_post(MSG_NOTHING, NULL, 0); }
+
 static void post_str(uint8_t kind, NSString *s) {
     NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
     studio_post(kind, d.bytes, d.length);
