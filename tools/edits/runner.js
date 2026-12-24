@@ -169,7 +169,7 @@ var OPS = {
         curScore.startCmd(); curScore.selection.selectRange(from, to, 0, curScore.nstaves); curScore.endCmd()
         cmd(a[4])
     },
-    // the first note of every Nth chord of the first voice of the first staff, one after the other, then an action on each
+    // the first note of every Nth chord of the first voice of the first staff, one after the other, then the actions on each
     "each-note-action": function(a) {
         var c = cursorAt(0), found = [], n = 0
         while (c.segment) {
@@ -190,7 +190,8 @@ var OPS = {
                     there = at && at.type === Element.NOTE && at.parent.is(found[i].parent)
                 }
             }
-            curScore.selection.select(found[i], false); cmd(a[1])
+            curScore.selection.select(found[i], false)
+            for (var j = 1; j < a.length; j++) cmd(a[j])
         }
     },
     "time-signature": function(a) {
