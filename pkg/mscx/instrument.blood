@@ -39,6 +39,12 @@ priv fn read_articulation(mut r: Reader) -> ms_score.MidiArticulation fails { Er
     a
 }
 
+// MidiCoreEvent stores both data fields in bytes. Dispatch on the original
+// controller number first: unknown controllers go into the extra init list.
+priv fn control_event(ctrl: i32, value: i32) -> ms_score.MidiEvent {
+    ms_score.MidiEvent { ty: 0xb0, a: ctrl & 255, b: value & 255 }
+}
+
 priv fn read_action(mut r: Reader) -> ms_score.MidiAction fails { Error } {
     let a = ms_score.MidiAction { name: r.attr("name") }
     while r.child()? {
@@ -46,7 +52,7 @@ priv fn read_action(mut r: Reader) -> ms_score.MidiAction fails { Error } {
         if tag == "descr" { a.descr = r.text()? } else {
             if tag == "controller" || tag == "program" {
                 let ctrl = if tag == "program" { PROGRAM } else { r.int_attr("ctrl", 0) }
-                a.events.push(ms_score.MidiEvent { ty: 0xb0, a: ctrl, b: r.int_attr("value", 0) })
+                a.events.push(control_event(ctrl, r.int_attr("value", 0)))
             }
             r.skip()?
         }
@@ -68,7 +74,7 @@ priv fn controller(mut c: ms_score.Channel, ctrl: i32, v: i32) {
         10 => c.pan = v,
         91 => c.reverb = v,
         93 => c.chorus = v,
-        _ => c.init.push(ms_score.MidiEvent { ty: 0xb0, a: ctrl, b: v }),
+        _ => c.init.push(control_event(ctrl, v)),
     }
 }
 
@@ -122,6 +128,8 @@ priv fn missing_instrument(mut inst: ms_score.Instrument, version: i32) {
 }
 
 priv fn read_instrument(mut r: Reader, version: i32, move inst: ms_score.Instrument = ms_score.Instrument {}) -> ms_score.Instrument fails { Error } {
+    // Even the legacy readers that reuse the Part's instrument clear its channels.
+    inst.channels.clear()
     // readInstrument206 reads properties only; the later TRead also
     // accepts the element's id attribute before inferring its identity.
     if version > 207 { inst.id = r.attr("id") }
@@ -133,10 +141,18 @@ priv fn read_instrument(mut r: Reader, version: i32, move inst: ms_score.Instrum
     while r.child()? {
         let tag = r.name()
         match tag {
-            "soundId" => inst.sound_id = r.text()?,
+            "soundId" if version >= 410 => inst.sound_id = r.text()?,
             "longName" => inst.long_names.push(read_staff_name(mut r, version)?),
             "shortName" => inst.short_names.push(read_staff_name(mut r, version)?),
             "trackName" => inst.track_name = r.text()?,
+            "minPitch" if version < 460 => {
+                inst.min_pitch_p = r.number()?
+                inst.min_pitch_a = inst.min_pitch_p
+            },
+            "maxPitch" if version < 460 => {
+                inst.max_pitch_p = r.number()?
+                inst.max_pitch_a = inst.max_pitch_p
+            },
             "minPitchA" => inst.min_pitch_a = r.number()?,
             "maxPitchA" => inst.max_pitch_a = r.number()?,
             "minPitchP" => inst.min_pitch_p = r.number()?,
@@ -167,7 +183,7 @@ priv fn read_instrument(mut r: Reader, version: i32, move inst: ms_score.Instrum
                 if tag != "transposingClef" { inst.clefs[idx].concert = clef }
                 if tag != "concertClef" { inst.clefs[idx].transposing = clef }
             },
-            "glissandoStyle" => inst.glissando = ms_score.GlissandoStyle.from_name(r.text()?) ?? .Chromatic,
+            "glissandoStyle" if version >= 460 => inst.glissando = ms_score.GlissandoStyle.from_name(r.text()?) ?? .Chromatic,
             // 1.x, before instruments had channels.
             "midiProgram" | "volume" | "pan" | "chorus" | "reverb" if version <= 114 => {
                 let n = r.number()?
@@ -179,7 +195,7 @@ priv fn read_instrument(mut r: Reader, version: i32, move inst: ms_score.Instrum
                     _ => plain.reverb = n,
                 }
             },
-            "singleNoteDynamics" => {
+            "singleNoteDynamics" if version > 207 => {
                 explicit_snd = true
                 inst.single_note_dynamics = r.int()? != 0
             },
@@ -191,6 +207,7 @@ priv fn read_instrument(mut r: Reader, version: i32, move inst: ms_score.Instrum
     // TRead calls updateInstrumentId before creating the fallback channel.
     inst.identify()
     if inst.channels.is_empty() { inst.channels.push(move plain) }
+    else if version <= 207 && inst.channels[0].program < 0 { inst.channels[0].program = plain.program }
     if version <= 207 && inst.use_drumset && inst.channels[0].bank == 0 { inst.channels[0].bank = 128 }
     if inst.channels[0].program == -1 {
         inst.channels[0].program = if ms_score.InstrumentTemplate.find(inst.id) is .Some(t) && !t.instrument.channels.is_empty() {
@@ -199,6 +216,53 @@ priv fn read_instrument(mut r: Reader, version: i32, move inst: ms_score.Instrum
     }
     if version == 302 { fix_instrument_id(mut inst) }
     inst
+}
+
+test "TRead instrument property versions and pitch range overrides in file order" {
+    let fields = "<soundId>custom</soundId><minPitchP>20</minPitchP><minPitch>36</minPitch><minPitchA>40</minPitchA><maxPitchA>100</maxPitchA><maxPitch>96</maxPitch><maxPitchP>97</maxPitchP>"
+    let versions: [i32; 8] = [114, 206, 302, 400, 410, 450, 460, 470]
+    for version in versions {
+        let r = Reader.new("<Instrument><trackName>Piano</trackName>$fields<singleNoteDynamics>1</singleNoteDynamics><glissandoStyle>diatonic</glissandoStyle></Instrument>")
+        assert r.child()?
+        let i = read_instrument(mut r, version)?
+        assert i.sound_id == (if version < 410 { "" } else { "custom" })
+        assert i.single_note_dynamics == (version > 207)
+        assert i.glissando == (if version < 460 { .Chromatic } else { .Diatonic })
+        assert i.min_pitch_a == 40 && i.max_pitch_p == 97
+        assert i.min_pitch_p == (if version < 460 { 36 } else { 20 })
+        assert i.max_pitch_a == (if version < 460 { 96 } else { 100 })
+    }
+}
+
+test "Read114 and Read206 replace channels but retain names on repeated instruments" {
+    for version in ["1.14", "2.06"] {
+        let first = "<Instrument><trackName>Piano</trackName><longName>First</longName><Channel><program value='20'/></Channel></Instrument>"
+        let last = "<Instrument><midiProgram>15</midiProgram><Channel/><channel name='extra'><program>22</program></channel></Instrument>"
+        let part = "<Part><Staff/>$first$last</Part>"
+        let body = if version == "1.14" { move part } else { "<Score>$part</Score>" }
+        let s = read_mscx("<museScore version='$version'>$body</museScore>")?
+        let i = s.instrument(0, ms_score.FRACTION_ZERO)
+        assert i.long_names[0].text == "First" && i.channels.len() == 2
+        assert i.channels[0].program == (if version == "1.14" { 15 } else { 0 })
+        assert i.channels[1].name == "extra" && i.channels[1].program == 22
+    }
+}
+
+test "Legacy staff and instrument changes use Read400 channel defaults" {
+    let inst = "<Instrument id='piano'><trackName>Piano</trackName><singleNoteDynamics>1</singleNoteDynamics></Instrument>"
+    for version in ["1.14", "2.06"] {
+        for tag in ["StaffState", "InstrumentChange"] {
+            let rest = "<Rest><durationType>measure</durationType></Rest>"
+            let music = "<Staff><Measure>$rest</Measure><Measure><$tag>$inst</$tag>$rest</Measure></Staff>"
+            let score = "<Part><Staff/>$inst</Part>$music"
+            let body = if version == "1.14" { move score } else { "<Score>$score</Score>" }
+            let s = read_mscx("<museScore version='$version'>$body</museScore>")?
+            let initial = s.instrument(0, ms_score.FRACTION_ZERO)
+            let changed = s.instrument(0, s.tick(s.measures[1]))
+            assert !initial.single_note_dynamics && initial.channels[0].pan == 60
+            assert changed.single_note_dynamics && changed.channels[0].pan == 64
+        }
+    }
 }
 
 test "readInstrument206: legacy channel mix and automatic percussion bank" {
@@ -307,20 +371,31 @@ priv fn write_actions(mut w: Writer, actions: [ms_score.MidiAction], arts: [ms_s
     }
 }
 
+// TWrite filters defaults after InstrChannel::updateInitList has turned the
+// settings into byte-sized events. Explicit bank zeroes are significant.
+priv fn write_init(mut w: Writer, ev: ms_score.MidiEvent, user_bank: bool) {
+    let omit = match ev.a {
+        0 | 32 => ev.b == 0 && !user_bank,
+        7 => ev.b == 100,
+        10 => ev.b == 64,
+        91 | 93 => ev.b == 0,
+        _ => false,
+    }
+    if !omit { write_controller(mut w, ev.a, ev.b) }
+}
+
 priv fn write_channel(mut w: Writer, c: ms_score.Channel, routing: Option<i32>) {
     if c.name == "normal" { w.start("Channel") } else { w.start_optional("Channel", "name", c.name) }
     if c.color != 0x3399ff { w.number("color", c.color) }
-    // InstrChannel::A order, excluding controllers at their default settings.
-    let hi = (c.bank >> 7) & 127
-    let lo = c.bank & 127
-    if hi != 0 || c.user_bank { write_controller(mut w, 0, hi) }
-    if lo != 0 || c.user_bank { write_controller(mut w, 32, lo) }
-    if c.program != -1 { write_controller(mut w, PROGRAM, c.program) }
-    if c.volume != 100 { write_controller(mut w, 7, c.volume) }
-    if c.pan != 64 { write_controller(mut w, 10, c.pan) }
-    if c.chorus != 0 { write_controller(mut w, 93, c.chorus) }
-    if c.reverb != 0 { write_controller(mut w, 91, c.reverb) }
-    for ev in c.init { write_controller(mut w, ev.a, ev.b) }
+    // InstrChannel::A order.
+    write_init(mut w, control_event(0, (c.bank >> 7) & 127), c.user_bank)
+    write_init(mut w, control_event(32, c.bank & 127), c.user_bank)
+    if c.program != -1 { write_init(mut w, control_event(PROGRAM, c.program), c.user_bank) }
+    write_init(mut w, control_event(7, c.volume), c.user_bank)
+    write_init(mut w, control_event(10, c.pan), c.user_bank)
+    write_init(mut w, control_event(93, c.chorus), c.user_bank)
+    write_init(mut w, control_event(91, c.reverb), c.user_bank)
+    for ev in c.init { write_init(mut w, ev, c.user_bank) }
     if w.save.mode.seed.is_some() { w.tag("synti", c.synti) }
     if routing is .Some(slot) {
         w.number("midiPort", ms_score.midi_port(slot))
@@ -393,6 +468,20 @@ priv fn write_instrument(mut w: Writer, inst: ms_score.Instrument, first_slot: O
         write_channel(mut w, inst.channels[i], routing)
     }
     w.end()
+}
+
+test "InstrChannel::updateInitList and NamedEventList narrow MIDI data before serialization" {
+    let action = "<MidiAction><controller ctrl='265' value='-1'/><program value='256'/></MidiAction>"
+    let r = Reader.new("<Channel><program value='261'/><controller ctrl='7' value='-2'/><controller ctrl='265' value='277'/><controller ctrl='93' value='256'/>$action</Channel>")
+    assert r.child()?
+    let c = read_channel(mut r)?
+    assert c.program == 261 && c.init[0].a == 9 && c.init[0].b == 21
+    assert c.actions[0].events[0].a == 9 && c.actions[0].events[0].b == 255 && c.actions[0].events[1].b == 0
+    let w = Writer.new()
+    write_channel(mut w, c, .None)
+    let xml = std.text.from_utf8(Writer.finish(move w))?
+    assert xml.contains("<program value=\"5\"/>") && xml.contains("<controller ctrl=\"7\" value=\"254\"/>")
+    assert !xml.contains("ctrl=\"93\"") && xml.contains("<program value=\"0\"/>")
 }
 
 test "TRead instrument single note dynamics: explicit value overrides template" {
