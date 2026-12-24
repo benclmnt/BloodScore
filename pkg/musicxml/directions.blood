@@ -79,8 +79,8 @@ priv struct DelayedDirection {
 }
 
 // MusicXmlParserPass2::measure adds positioned directions after the others,
-// closest to the staff first. System marks are already attached for duplicate
-// detection; finish_directions moves them in the resulting order.
+// closest to the staff first. finish_directions processes system marks in
+// this order, including when selecting among repeated rehearsal marks.
 priv fn finish_delayed(mut s: ms_score.Score, mut delayed: Vec<DelayedDirection>, mut systems: Vec<ms_score.ItemId>) {
     delayed.sort_by { a, b => if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { a.id.raw.cmp(b.id.raw) } }
     for mark in delayed {
@@ -139,16 +139,24 @@ priv fn annotations_without_note(mut w: Writer, s: ms_score.Score, m: ms_score.I
 
 priv fn direction_placement(d: Document, node: u64, last: u64) -> str {
     let placement = d.attr(node, "placement")
-    if placement.is_empty() {
-        let y = direction_y(d, last)
-        if y != 0.0 { placement = if y > 0.0 { "above" } else { "below" } }
+    // directionType reads default-y only (unlike lyrics). The coordinate
+    // zero is present and below; an absent coordinate leaves the style alone.
+    if placement.is_empty() && (try std.num.parse_f64(d.attr(last, "default-y"))) is .Ok(y) {
+        placement = if y > 0.0 { "above" } else { "below" }
     }
     placement
 }
 
 priv fn set_direction_placement(mut s: ms_score.Score, id: ms_score.ItemId, placement: str) {
-    if placement == "below" { s.put(id, .Placement, .Int(ms_score.PlacementV.Below.to_int())) }
-    else if placement == "above" { s.put(id, .Placement, .Int(ms_score.PlacementV.Above.to_int())) }
+    if !(placement is "above" | "below") { return }
+    let up = placement == "above"
+    if s.kind(id).has_voice_assignment() {
+        let dir: ms_score.DirectionV = if up { .Up } else { .Down }
+        s.put(id, .Direction, .Int(dir.to_int()))
+    } else {
+        let side: ms_score.PlacementV = if up { .Above } else { .Below }
+        s.put(id, .Placement, .Int(side.to_int()))
+    }
 }
 
 priv fn direction_style(mut s: ms_score.Score, d: Document, id: ms_score.ItemId, node: u64, last: u64, words: u64) {
@@ -181,12 +189,19 @@ priv fn add_system_staff(mut s: ms_score.Score, staff: u64) {
 
 priv fn finish_directions(mut s: ms_score.Score, systems: [ms_score.ItemId]) {
     s.system_object_staves.sort()
+    // An attached item is visible to tempo detection while reading the
+    // measure. Reinsert in delayed order, keeping the first equal system
+    // text in that order, not necessarily its first occurrence in the XML.
+    for id in systems { s.detach(id) }
     for id in systems {
         let seg = s.parent(id)
-        if s.next(id).ok() {
-            s.detach(id)
-            s.add(seg, id)
+        let c = s.child(seg, s.kind(id))
+        while c.ok() {
+            if s.kind(c) == s.kind(id) && s.get_str(c, .Text) == s.get_str(id, .Text) { break }
+            c = s.next(c)
         }
+        if c.ok() { s.items[id.index()].flags |= ms_score.REMOVED; continue }
+        s.add(seg, id)
         if s.system_object_staves.is_empty() { continue }
         s.items[id.index()].link = id.raw
         for staff in s.system_object_staves {
@@ -254,6 +269,34 @@ test "testWords2: style spans, literal entities and top alignment" {
     let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
     assert xml.contains("<words font-weight=\"bold\">Bold</words>") && xml.contains("<words font-weight=\"normal\"> and </words>")
     assert xml.contains("<words underline=\"1\" font-family=\"Arial\">A &amp; B</words>")
+}
+
+test "measure: harmony precedes delayed text and dynamic, explicit zero is below" {
+    let words = "<direction><direction-type><words default-y='0'>Hello</words></direction-type></direction>"
+    let plain = "<direction><direction-type><words>plain</words></direction-type></direction>"
+    let dynamic = "<direction><direction-type><dynamics default-y='-20'><p/></dynamics></direction-type></direction>"
+    let harmony = "<harmony><root><root-step>C</root-step></root><kind>major</kind></harmony>"
+    let voices = "<note><rest/><duration>4</duration><voice>1</voice><type>whole</type></note><backup><duration>4</duration></backup><note><rest/><duration>4</duration><voice>2</voice><type>whole</type></note>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$words$dynamic$plain$harmony$voices</measure></part></score-partwise>")?
+    let a = s.first_child(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST))
+    assert s.plain_text(a) == "plain" && !s.is_set(a, .Placement) && s.kind(s.next(a)) is .Harmony
+    let hello = s.next(s.next(a))
+    assert s.plain_text(hello) == "Hello" && s.is_set(hello, .Placement) && !s.is_above(hello)
+    let p = s.next(hello)
+    assert s.kind(p) is .Dynamic && !s.is_set(p, .Placement) && s.get_int(p, .Direction) == ms_score.DirectionV.Down.to_int()
+    let native = std.text.from_utf8(ms_mscx.write_mscx(s))?
+    assert native.find("<text>plain</text>")? < native.find("<Harmony>")? && native.find("<Harmony>")? < native.find("<text>Hello</text>")?
+    assert native.contains("<direction>down</direction>") && !native.contains("<text><sym>dynamicPiano</sym></text>")
+}
+
+test "addElemOffset: repeated system text keeps the closest positioned copy" {
+    let far = "<direction><direction-type><rehearsal default-y='50' color='#110000'>X</rehearsal></direction-type></direction>"
+    let middle = "<direction><direction-type><rehearsal default-y='10'>Y</rehearsal></direction-type></direction>"
+    let near = "<direction><direction-type><rehearsal default-y='5' color='#220000'>X</rehearsal></direction-type></direction>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$far$middle$near</measure></part></score-partwise>")?
+    let x = s.first_child(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST))
+    assert s.plain_text(x) == "X" && parse_color("#220000") == .Some(s.color(x))
+    assert s.plain_text(s.next(x)) == "Y" && !s.next(s.next(x)).ok()
 }
 
 test "testSystemObjectStaves: clamp late rehearsal, write it once after both staves" {
