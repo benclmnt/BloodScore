@@ -31,11 +31,13 @@ OUT = ROOT / "out" / "plain"    # with a folder for each choice of formats, so t
 DEFAULT = ["src/vtest/scores/*.msc[xz]", "src/src/**/*.msc[xz]", "src/src/importexport/musicxml/tests/data/*.xml", "src/src/importexport/**/*.mxl", "corpus/big/*.msc[xz]"]
 KNOWN = {
     # MuseScore leaves out the end of a line, and has lost the line when it opens the file again.
-    "volta-3.mscx", "testSlurs2.mscx", "part-textlines-parts.mscz",
+    "volta-3.mscx", "testSlurs2.mscx", "volta-3.mscz", "part-textlines-parts.mscz",
     # It mends a pitch to more than 127 and then draws the note 10000 lines from the staff.
     "high-pitch.gp-ref.musicxml", "high-pitch.gpx-ref.musicxml",
     # Its order of two lines at one place changes with `-t`, for no reason in the score.
     "testColorExport_ref.mscx", "testColorExport_ref.musicxml",
+    # Its chord list holds on to two lines of the list for new scores, which it read before that of the style.
+    "textstyles-ref.mscz",
     # A bar line is linked to an id that nothing has.
     "testMultiMeasureRest2.mscx", "testMultiMeasureRest2_ref.mscx",
 }

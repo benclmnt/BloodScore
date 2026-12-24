@@ -12,8 +12,23 @@ SRC = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "reference/src"
 DATA = SRC / "src/engraving/data/chords"
 
 
+def expanded(text: str) -> ET.Element:
+    """Reads entities as MuseScore does (XmlStreamReader::tryParseEntity, nodeValue), not as XML has it: those in comments
+    count too, the last of a name wins, and each is replaced once, in the order of the names."""
+    entities = {}
+    if doctype := re.search(r"<!DOCTYPE.*?(?=<museScore)", text, re.S):
+        for m in re.finditer(r"""ENTITY\s*%?\s*([^\s"'>]*)[^"']*(["'])(.*?)\2""", doctype[0], re.S):
+            entities[f"&{m[1]};"] = m[3]
+        text = text.replace(doctype[0], "")
+    root = ET.fromstring(re.sub(r"&(?!(amp|lt|gt|quot|apos|#\w+);)", "&amp;", text))
+    for e in root.iter():
+        for name in sorted(entities):
+            e.text = (e.text or "").replace(name, entities[name])
+    return root
+
+
 def compact(path: Path) -> str:
-    root = ET.parse(path).getroot()
+    root = expanded(path.read_text())
     for e in root.iter():
         if len(e) or (e.tag not in ("name", "xml") and not (e.text or "").strip()):
             e.text = None
