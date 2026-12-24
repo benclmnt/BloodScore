@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The vtest scores laid out by both programs in another layout mode or with other styles.
 
-    tools/variants.py KIND [REGEX]     KIND: line | system | NAME=VALUE[,NAME=VALUE...] (styles)
+    tools/variants.py KIND [REGEX]     KIND: page (as they are) | line | system | NAME=VALUE[,NAME=VALUE...] (styles)
 
 Prints the scores that differ (share of primitives in place, number out of place). The reference's drawdata is cached in
 out/variants, by the bytes of each variant, so that a second run only lays out ours. Each program runs once per batch.
