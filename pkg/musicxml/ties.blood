@@ -17,7 +17,7 @@ priv struct TieState {
     open: Map<u64, TiePoint> = Map.new()
     starts: Vec<TiePoint> = []
     stops: Vec<TiePoint> = []
-    matched: Vec<ms_score.Spanner> = []
+    matched: Vec<(ms_score.ItemId, ms_score.ItemId)> = []
     styles: Vec<(ms_score.ItemId, u64, bool)> = []
 }
 
@@ -50,19 +50,14 @@ priv fn tie_flags(d: Document, note: u64) -> (u64, bool, bool) {
     (start, stop, hidden)
 }
 
-priv fn join_tie(mut state: TieState, a: TiePoint, b: TiePoint) {
-    state.matched.push(ms_score.Spanner { tick: a.tick, ticks: b.tick.sub(a.tick).reduced(), track2: b.track,
-        anchor: .Note, start: a.id, end: b.id })
-}
-
 priv fn record_tie(mut state: TieState, d: Document, node: u64, point: TiePoint) {
     let (start, stop, hidden) = tie_flags(d, node)
     if start == 0 && !stop { return }
-    let key = point.track.to_u64() * 128 + point.pitch.to_u64()
+    let key = point.pitch.to_u64() * 65536 + point.track.to_u64()
     if stop {
         if state.open.remove(key) is .Some(a) {
             if a.measure == point.measure || point.tick.sub(a.tick) <= a.bar_length {
-                join_tie(mut state, a, point)
+                state.matched.push((a.id, point.id))
             } else {
                 state.starts.push(a)
                 state.stops.push(point)
@@ -78,7 +73,11 @@ priv fn record_tie(mut state: TieState, d: Document, node: u64, point: TiePoint)
 
 // Only try cross-voice matches after all same-track pairs have had a chance.
 priv fn finish_ties(mut state: TieState) {
-    for key in state.open.keys_view() {
+    // MusicXmlTieMap is ordered by pitch, then track. Resolve ambiguous
+    // stops in that order rather than depending on hash traversal.
+    let keys = [key for key in state.open.keys_view()]
+    keys.sort()
+    for key in keys {
         if state.open.lookup(key) is .Some(point) { state.starts.push(point) }
     }
     for i in 0..state.starts.len() {
@@ -87,10 +86,100 @@ priv fn finish_ties(mut state: TieState) {
             let b = state.stops[j]
             if !b.id.ok() || a.pitch != b.pitch || a.tick >= b.tick { continue }
             if a.measure == b.measure || b.tick.sub(a.tick) == a.length {
-                join_tie(mut state, a, b)
+                state.matched.push((a.id, b.id))
+                state.starts[i].id = ms_score.NO_ITEM
                 state.stops[j].id = ms_score.NO_ITEM
                 break
             }
+        }
+    }
+}
+
+// A missing stop can be reconstructed only at the next chord/rest on
+// this staff. Prefer the original voice, then the same displayed staff.
+priv fn tie_candidate(s: ms_score.Score, chord: ms_score.ItemId, start: ms_score.ItemId) -> ms_score.ItemId {
+    if !chord.ok() || !(s.kind(chord) is .Chord) { return ms_score.NO_ITEM }
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        if s.note(note).pitch == s.note(start).pitch && s.written_tpc(s.note(note)) == s.written_tpc(s.note(start))
+            && note != start && !s.note(note).tie_back.ok() { return note }
+        note = s.next(note)
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn recover_tie(s: ms_score.Score, start: ms_score.ItemId, dolet6: bool) -> ms_score.ItemId {
+    let chord = s.parent(start)
+    let staff = s.staff_of(chord)
+    let part = s.parts[s.staves[staff].part]
+    let tracks = part.staff * ms_score.VOICES..(part.staff + part.staves) * ms_score.VOICES
+    let end = s.tick(chord).add(s.chord_rest(chord).ticks)
+    let seg = s.parent(chord)
+    while seg.ok() {
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+        if !seg.ok() || s.tick(seg) < end || !first_voice_at(s, seg, staff).ok() { continue }
+        let same = tie_candidate(s, s.el(seg, s.track(start)), start)
+        if same.ok() { return same }
+        let displayed = staff.to_i64() + s.chord_rest(chord).staff_move.to_i64()
+        for track in tracks {
+            let other = s.el(seg, track)
+            if !other.ok() || !(s.kind(other) is .Chord) { continue }
+            if s.staff_of(other).to_i64() + s.chord_rest(other).staff_move.to_i64() != displayed { continue }
+            let note = tie_candidate(s, other, start)
+            if note.ok() { return note }
+        }
+        break
+    }
+    // Dolet 6 omitted cross-staff information. cleanupUnterminatedTie
+    // additionally tries tick2leftSegment at the written end of the chord.
+    if dolet6 {
+        let m = s.measure_at(end)
+        seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        let left = ms_score.NO_ITEM
+        while seg.ok() && s.tick(seg) <= end {
+            left = seg
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        if left.ok() && s.tick(left) > s.tick(chord) {
+            for track in tracks {
+                let note = tie_candidate(s, s.el(left, track), start)
+                if note.ok() { return note }
+            }
+        }
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn add_ties(mut s: ms_score.Score, d: Document, mut state: TieState) {
+    finish_ties(mut state)
+    for (start, end) in state.matched { s.put_tie(start, end) }
+    for a in state.starts {
+        if !a.id.ok() || s.note(a.id).tie_for.ok() { continue }
+        let end = recover_tie(s, a.id, d.exporter is .Dolet6)
+        if end.ok() { s.put_tie(a.id, end) }
+        else { s.add(a.id, s.create(.LaissezVib, s.track(a.id))) }
+    }
+    for (note, node, hidden) in state.styles {
+        let tie = s.note(note).tie_for
+        // cleanupUnterminatedTie creates a fresh, unstyled laissez vibrer.
+        if tie.ok() && s.kind(tie) is .Tie { read_arc_style(mut s, tie, d, node, hidden) }
+    }
+}
+
+test "importTie3: only Dolet 6 repairs missing stop tags across staves" {
+    let pitch = "<pitch><step>E</step><octave>4</octave></pitch><duration>1</duration>"
+    let start = "<note>$pitch<voice>1</voice><staff>1</staff><notations><tied type='start' orientation='under'/></notations></note>"
+    let end = "<note>$pitch<voice>5</voice><staff>2</staff></note>"
+    let bar = "<attributes><divisions>1</divisions><staves>2</staves></attributes>$start<note><rest/><duration>1</duration></note><backup><duration>1</duration></backup>$end"
+    for version in [6u64, 8] {
+        let s = decode("<score-partwise><identification><encoding><software>Dolet $version for Sibelius</software></encoding></identification><part-list><score-part id='p'/></part-list><part id='p'><measure>$bar</measure></part></score-partwise>")?
+        let tie = s.notes[0].tie_for
+        assert tie.ok()
+        if version == 6 { assert s.kind(tie) is .Tie && s.notes[1].tie_back == tie }
+        else {
+            assert s.kind(tie) is .LaissezVib && !s.notes[1].tie_back.ok()
+            let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+            assert xml.contains("<tied type=\"let-ring\"/>") && !xml.contains("<tie type=")
         }
     }
 }
@@ -116,7 +205,7 @@ test "cross-voice tie stops may precede their starts in document order" {
     record_tie(mut state, parse_document("<note><tie type='stop'/></note>")?, 1, b)
     record_tie(mut state, parse_document("<note><tie type='start'/></note>")?, 1, a)
     finish_ties(mut state)
-    assert state.matched.len() == 1 && state.matched[0].end == b.id
+    assert state.matched.len() == 1 && state.matched[0] == (a.id, b.id)
 }
 
 test "importTie5: arpeggio ties over intervening notes, limited to one bar" {
@@ -135,5 +224,5 @@ test "importTie5: arpeggio ties over intervening notes, limited to one bar" {
     }
     finish_ties(mut state)
     assert state.matched.len() == 4
-    for s in state.matched { assert s.end.raw == s.start.raw + 4 && s.ticks == ms_score.Fraction.new(1, 1) }
+    for (start, end) in state.matched { assert end.raw == start.raw + 4 }
 }
