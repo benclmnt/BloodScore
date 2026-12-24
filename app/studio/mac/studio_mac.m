@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <PDFKit/PDFKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <objc/runtime.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -304,6 +305,40 @@ uint64_t studio_paste_text(uint8_t *out, uint64_t cap) {
     NSData *d = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
     if (d.length <= cap) memcpy(out, d.bytes, d.length);
     return d.length;
+}
+
+static NSArray<NSURL *> *files_of(id<NSDraggingInfo> drag) {
+    return [drag.draggingPasteboard readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey: @YES }];
+}
+
+static NSDragOperation drag_over(id self, SEL op, id<NSDraggingInfo> drag) {
+    (void)self, (void)op;
+    return files_of(drag).count ? NSDragOperationCopy : NSDragOperationNone;
+}
+
+static BOOL drag_drop(id self, SEL op, id<NSDraggingInfo> drag) {
+    (void)op;
+    NSView *v = self;
+    NSPoint p = [v convertPoint:drag.draggingLocation fromView:nil];
+    float at[2] = { (float)p.x, (float)(v.isFlipped ? p.y : v.bounds.size.height - p.y) };
+    NSArray<NSURL *> *files = files_of(drag);
+    for (NSURL *file in files) {
+        NSMutableData *d = [NSMutableData dataWithBytes:at length:sizeof at];
+        [d appendData:[file.path dataUsingEncoding:NSUTF8StringEncoding]];
+        studio_post(MSG_DROP, d.bytes, d.length);
+    }
+    return files.count > 0;
+}
+
+// The view of the window is of a class of `pkg/ui`, which leaves files that are dragged alone.
+void studio_take_drops(void) {
+    NSView *v = (NSApp.mainWindow ?: NSApp.windows.firstObject).contentView;
+    if (!v) return;
+    NSString *over = [NSString stringWithFormat:@"%s@:@", @encode(NSDragOperation)];
+    class_replaceMethod(v.class, @selector(draggingEntered:), (IMP)drag_over, over.UTF8String);
+    class_replaceMethod(v.class, @selector(draggingUpdated:), (IMP)drag_over, over.UTF8String);
+    class_replaceMethod(v.class, @selector(performDragOperation:), (IMP)drag_drop, "c@:@");
+    [v registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
 }
 
 void studio_full_screen(void) { [(NSApp.keyWindow ?: NSApp.mainWindow) toggleFullScreen:nil]; }
