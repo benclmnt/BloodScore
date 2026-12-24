@@ -87,6 +87,7 @@ show_diff() {
 # one SCORE: print "PASS name", or "FAIL name (why)"
 one() {
   local s="$1" name rc; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
+  s="$(cd "$(dirname "$s")" && pwd)/$(basename "$s")"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
   [ -n "$(outputs "$REF" "$name")" ] || produce "$MSCORE" "$name" "$REF" "$s"   # warm the shared cache
   [ -n "$(outputs "$REF" "$name")" ] || {
