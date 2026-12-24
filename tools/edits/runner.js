@@ -61,6 +61,24 @@ var OPS = {
     "text": function(a) { curScore.addText(a[0], a[1]) },
     "add-part": function(a) { curScore.appendPart(a[0]) },
     "remove-part-last": function() { curScore.removeParts([curScore.parts[curScore.parts.length - 1]]) },
+    // Staves of the first part, by number from 0. The user interface also arranges the brackets by the score order after
+    // adding one, as moving a staff to where it is does.
+    "add-staff": function() {
+        var last = curScore.staves.filter(function(x) { return x.part.is(curScore.parts[0]) }).pop()
+        curScore.moveStaves([curScore.appendStaff(curScore.parts[0])], last, 1)
+    },
+    "add-linked-staff": function() {
+        var last = curScore.staves.filter(function(x) { return x.part.is(curScore.parts[0]) }).pop()
+        curScore.moveStaves([curScore.appendLinkedStaff(curScore.staves[0], curScore.parts[0])], last, 1)
+    },
+    "remove-staff": function(a) {
+        var own = curScore.staves.filter(function(x) { return x.part.is(curScore.parts[0]) }), at = parseInt(a[0])
+        if (own.length > 1 && at < own.length) curScore.removeStaves([own[at]])
+    },
+    "move-staff": function(a) {
+        var own = curScore.staves.filter(function(x) { return x.part.is(curScore.parts[0]) }), from = parseInt(a[0]), to = parseInt(a[1])
+        if (Math.max(from, to) < own.length) curScore.moveStaves([own[from]], own[to], to > from ? 1 : 0)
+    },
     "per-measure-dynamic": function(a) {
         var c = cursorAt(parseInt(a[0]))
         while (c.segment) {
