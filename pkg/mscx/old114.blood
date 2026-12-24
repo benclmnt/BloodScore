@@ -13,7 +13,6 @@ priv struct Old114 {
     priv tempos: Vec<ms_score.At<f64>> = []
     priv division: i32 = ms_score.DIVISION
     priv clefs: Vec<(u64, ms_score.At<ms_score.ClefType>)> = []
-    priv keys: Vec<(u64, ms_score.At<i32>)> = []
     /// To how many staves below it each staff's bar lines go.
     priv spans: Vec<u64> = []
     priv lines: Vec<OldLine> = []
@@ -35,6 +34,7 @@ priv struct OldLine {
     priv id: ms_score.ItemId = ms_score.NO_ITEM
     priv tick: i32 = -1
     priv end: i32 = -1
+    priv duration: Option<i32> = .None
     priv track2: i32 = -1
 }
 
@@ -476,6 +476,11 @@ priv fn read_line114(mut r: Reader, mut s: ms_score.Score, tag: str) fails { Err
     read_item(mut r, mut s, id)?
     // One without a place of its own starts where the last did.
     if r.old.line.tick < 0 { r.old.line.tick = std.num.max(tick, 0) }
+    // SLine::ticks is relative, even if it preceded the start tick.
+    if r.old.line.duration is .Some(ticks) {
+        if ticks <= 0 || ticks > std.i32.MAX - r.old.line.tick { return }
+        r.old.line.end = r.old.line.tick + ticks
+    }
     if r.old.line.end > r.old.line.tick { r.old.lines.push(r.old.line) }
 }
 
@@ -483,7 +488,11 @@ priv fn line_property114(mut r: Reader, mut s: ms_score.Score, id: ms_score.Item
     let kind = s.kind(id)
     match tag {
         "tick" => r.old.line.tick = r.number()?,
-        "tick2" => r.old.line.end = r.number()?,
+        "tick2" => {
+            r.old.line.end = r.number()?
+            r.old.line.duration = .None
+        },
+        "ticks" => r.old.line.duration = .Some(r.number()?),
         "track" => {
             let track = r.int()?
             if track >= 0 && track.to_u64() < s.ntracks() { s.items[id.index()].track = track.to_u16() }
@@ -550,7 +559,7 @@ priv fn spread_bar_lines114(mut s: ms_score.Score, spans: [u64]) {
 }
 
 /// What `<Staff>` of a part has besides what later versions write there.
-priv fn read_staff114(mut r: Reader, mut staff: ms_score.Staff, mut t: ms_score.StaffType, index: u64, tag: str) -> bool fails { Error } {
+priv fn read_staff114(mut r: Reader, mut s: ms_score.Score, mut staff: ms_score.Staff, mut t: ms_score.StaffType, index: u64, tag: str) -> bool fails { Error } {
     match tag {
         "lines" => {
             t.lines = r.number()?
@@ -567,7 +576,15 @@ priv fn read_staff114(mut r: Reader, mut staff: ms_score.Staff, mut t: ms_score.
             let tick = file_tick(r.int_attr("tick", 0), r.old.division)
             let n = r.int_attr("idx", 0)
             if tag == "cleflist" { r.old.clefs.push((index, ms_score.At { tick, value: clef114(n) })) }
-            else { r.old.keys.push((index, ms_score.At { tick, value: if r.attr("custom").is_empty() { n } else { 0 } })) }
+            else if r.name() == "key" {
+                // Staff::keyList exists before the notes, even though the
+                // corresponding segments don't. Inline KeySigs supersede it.
+                let value = if r.attr("custom").is_empty() { n } else { 0 }
+                let id = s.create(.Keysig, index * ms_score.VOICES)
+                let row = s.at(id)
+                s.key_sigs[row] = ms_score.KeySig { concert: value, key: value }
+                ms_score.at_set(mut staff.keys, tick, id)
+            }
             r.skip()?
         },
         _ => return false,
@@ -650,14 +667,16 @@ priv fn finish114(mut s: ms_score.Score, move old: Old114) {
         if ty == ms_score.SEG_HEADER_CLEF { s.put(id, .IsHeader, .Bool(true)) }
         s.add(seg, id)
     }
-    for (staff, key) in old.keys {
-        let m = s.measure_at(key.tick)
-        if !m.ok() { continue }
-        let rtick = key.tick.sub(s.measure(m).tick).reduced()
-        let seg = s.find_segment(m, ms_score.SEG_KEY_SIG, rtick)
-        if seg.ok() && s.el(seg, staff * ms_score.VOICES).ok() { continue }
-        let id = s.put_key_sig(m, staff, ms_score.KeySig { concert: key.value, key: key.value }, rtick)
-        ms_score.at_set(mut s.staves[staff].keys, key.tick, id)
+    for staff in 0..s.staves.len() {
+        for i in 0..s.staves[staff].keys.len() {
+            let key = s.staves[staff].keys[i]
+            if s.parent(key.value).ok() { continue }
+            let m = s.measure_at(key.tick)
+            if !m.ok() { continue }
+            let rtick = key.tick.sub(s.measure(m).tick).reduced()
+            let seg = s.get_segment(m, ms_score.SEG_KEY_SIG, rtick)
+            s.add(seg, key.value)
+        }
     }
     for line in old.lines {
         let start = ms_score.Fraction.from_ticks(line.tick)
@@ -695,7 +714,9 @@ priv fn finish114(mut s: ms_score.Score, move old: Old114) {
             s.unset(id, if s.kind(id) == .Vbox { .BottomGap } else { .Offset })
         }
     }
-    s.rebuild_timeline()
+    // Seed the lookup with explicit tempo text. Only the effective tempo
+    // matters here; finish_score will rebuild the final timeline once.
+    if !old.tempos.is_empty() { s.rebuild_timeline() }
     for tempo in old.tempos {
         if s.tempo.tempo(tempo.tick.ticks()) == tempo.value { continue }
         let m = s.measure_at(tempo.tick)
@@ -704,7 +725,7 @@ priv fn finish114(mut s: ms_score.Score, move old: Old114) {
         let id = s.put_tempo(seg, tempo.value * 60.0, "")
         s.put(id, .Tempo, .Real(tempo.value))
         s.put(id, .Visible, .Bool(false))
-        s.rebuild_timeline()
+        s.tempo.put_tempo(tempo.tick.ticks(), tempo.value)
     }
     if s.style.get(.VoltaPosAbove) == ms_score.Style.new().get(.VoltaPosAbove) { s.style.set(.VoltaPosAbove, .Point(ms_geom.Point { x: 0.0, y: -2.0 })) }
 }
