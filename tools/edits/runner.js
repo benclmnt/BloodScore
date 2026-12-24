@@ -87,6 +87,8 @@ var OPS = {
     },
     "show-part": function(a) { if (curScore.parts[parseInt(a[0])]) curScore.setPartVisible(curScore.parts[parseInt(a[0])], a[1] === "1") },
     "sharp-flat": function(a) { if (curScore.parts[parseInt(a[0])]) curScore.setPartSharpFlat(curScore.parts[parseInt(a[0])], parseInt(a[1])) },
+    // A number of the style, by its name in files.
+    "style": function(a) { curScore.style.setValue(a[0], parseFloat(a[1])) },
     "score-order": function(a) { curScore.setScoreOrder(a[0]) },
     "staff-type": function(a) { if (curScore.staves[parseInt(a[0])]) curScore.setStaffType(curScore.staves[parseInt(a[0])], parseInt(a[1])) },
     "system-objects": function(a) {

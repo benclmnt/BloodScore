@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare conversions without `-t`, as people run the program, with MuseScore's.
 
-    tools/plain.py [--as FORMAT,...] [SCORE|DIR|GLOB ...]
+    tools/plain.py [--as FORMAT,...] [--sheet FILE.mss] [SCORE|DIR|GLOB ...]
         default: vtest, all fixtures and corpus/big, as mscx,musicxml; also mscz, mid, svg, pdf and png
 
 tools/compare.sh passes `-t` to both sides, and some things only happen without it: notes whose pitch and spellings
@@ -13,6 +13,8 @@ A project (mscz) is compared file by file: its parts, styles, settings, pictures
 draws letters that small from bitmaps of its own, we from outlines: no pixel of a thumbnail is compared), but neither the order of the files nor
 that of the tracks in the audio settings, which MuseScore takes from a hash table. PDF, PNG and SVG are compared as
 tools/compare.sh does.
+
+With --sheet both open the scores with that style (`-S`), as in tools/sheets; it needs scores of our own format.
 
 Not compared: random ids, dates, and the style, which MuseScore puts in a file beside a loose .mscx and we inside it.
 Known differences are counted as such: those in KNOWN, and `<Beam>` without settings in files up to 2.07, which say nothing.
@@ -28,6 +30,7 @@ MSCORE = os.environ.get("MSCORE", REFERENCE / "MuseScore 4.app/Contents/MacOS/ms
 BSCORE = os.environ.get("BSCORE", ROOT / "app/bscore/bscore")
 CACHE = REFERENCE / "cache" / "plain"
 OUT = ROOT / "out" / "plain"    # with a folder for each choice of formats, so that several can run at once
+SHEET = []    # `-S FILE`
 DEFAULT = ["src/vtest/scores/*.msc[xz]", "src/src/**/*.msc[xz]", "src/src/importexport/musicxml/tests/data/*.xml", "src/src/importexport/**/*.mxl", "corpus/big/*.msc[xz]"]
 KNOWN = {
     # MuseScore leaves out the end of a line, and has lost the line when it opens the file again.
@@ -64,7 +67,7 @@ def convert(tool, folder, scores, formats):
         jobs = folder / f".{scores[0][1]}.json"
         jobs.write_text(json.dumps([{"in": str(path), "out": [str(o) for o in outputs(name)]} for path, name in scores]))
         try:
-            subprocess.run([tool, "-F", "-j", jobs], capture_output=True, timeout=30 + 3 * len(scores))
+            subprocess.run([tool, "-F", *SHEET, "-j", jobs], capture_output=True, timeout=30 + 3 * len(scores))
         except subprocess.TimeoutExpired:
             pass
         jobs.unlink()
@@ -109,11 +112,11 @@ def project(path):
     return out
 
 
-def compare(name, formats, folder):
+def compare(name, formats, folder, cache):
     """The verdict and what differs, for each format."""
     out = []
     for f in formats:
-        ref, ours = written(CACHE, name, f), written(folder, name, f)
+        ref, ours = written(cache, name, f), written(folder, name, f)
         known = f"{name.rsplit('_', 2)[0]}.{f}" in KNOWN
         if not ref:
             out.append((f"{name}.{f}", "no reference", []))
@@ -140,9 +143,16 @@ def compare(name, formats, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--as", dest="formats", default="mscx,musicxml", type=lambda s: s.split(","))
+    parser.add_argument("--sheet", type=lambda s: pathlib.Path(s).absolute())
     parser.add_argument("scores", nargs="*")
     options = parser.parse_args()
     args, formats = options.scores, options.formats
+    global CACHE
+    of = "+".join(formats)
+    if options.sheet:
+        SHEET[:] = ["-S", options.sheet]
+        CACHE = CACHE / f"{options.sheet.stem}_{hashlib.sha1(options.sheet.read_bytes()).hexdigest()[:10]}"
+        of += f"-{options.sheet.stem}"
     paths = []
     for a in args or DEFAULT:
         p = pathlib.Path(a).absolute()
@@ -163,12 +173,12 @@ def main():
                 if all(made):
                     for m in sum(made, []): m.replace(CACHE / m.name)
                 elif not any(made) and not (CACHE / f"{name}.mscx").exists(): (CACHE / f"{name}.none").touch()
-    folder = OUT / "+".join(formats)
+    folder = OUT / of
     shutil.rmtree(folder, ignore_errors=True)
     scores = [s for s in scores if not (CACHE / f"{s[1]}.none").exists()]    # MuseScore can't open those
     in_batches(BSCORE, folder, scores, formats)
     with ProcessPoolExecutor(3) as pool:
-        results = [r for rs in pool.map(compare, [s[1] for s in scores], [formats] * len(scores), [folder] * len(scores), chunksize=5) for r in rs]
+        results = [r for rs in pool.map(compare, [s[1] for s in scores], [formats] * len(scores), [folder] * len(scores), [CACHE] * len(scores), chunksize=5) for r in rs]
     for name, verdict, diff in results:
         if verdict in ("differs", "missing", "no reference"): print(verdict, name, *diff[:6])
     count = collections.Counter(r[1] for r in results)
