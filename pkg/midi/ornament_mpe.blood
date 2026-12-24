@@ -1,0 +1,143 @@
+namespace ms_midi
+
+// SymbolsMetaParser and SpannersMetaParser use different names for the
+// same glyph. In particular a trill line is always modern, and a wavy
+// line without the tr sign uses the LinePrall disclosure.
+priv fn ornament_mark(sym: ms_score.SymId, baroque: bool) -> u64 {
+    match sym {
+        .OrnamentUpPrall => MPE_UPPRALL
+        .OrnamentPrallDown => MPE_PRALLDOWN
+        .OrnamentPrallUp => MPE_PRALLUP
+        .OrnamentLinePrall => MPE_LINEPRALL
+        .OrnamentPrallMordent => MPE_PRALLMORDENT
+        .OrnamentUpMordent => MPE_UPMORDENT
+        .OrnamentMordent | .OrnamentPinceCouperin => MPE_LOWERMORDENT
+        .OrnamentDownMordent => MPE_DOWNMORDENT
+        .OrnamentTurn | .OrnamentTurnUp | .OrnamentHaydn | .BrassJazzTurn => MPE_TURN
+        .OrnamentTurnInverted | .OrnamentTurnUpS | .OrnamentTurnSlash => MPE_INVERTEDTURN
+        .OrnamentTrill | .OrnamentShake3 | .OrnamentShakeMuffat1 => if baroque { MPE_TRILLBAROQUE } else { MPE_TRILL }
+        .OrnamentShortTrill => if baroque { MPE_UPPERMORDENTBAROQUE } else { MPE_UPPERMORDENT }
+        .OrnamentTremblement | .OrnamentTremblementCouperin => MPE_TREMBLEMENT
+        _ => 0
+    }
+}
+
+priv fn trill_mark(ty: ms_score.TrillType) -> u64 {
+    match ty {
+        .TrillLine => MPE_TRILL
+        .UpprallLine => MPE_UPPRALL
+        .DownprallLine => MPE_PRALLDOWN
+        .PrallprallLine => MPE_LINEPRALL
+    }
+}
+
+priv fn ornament_unit(tempo: f64, low: i64, medium: i64, high: i64) -> i64 {
+    // arrangementutils.h rounds the tempo thresholds to two decimals.
+    if tempo >= 3.33 { high } else if tempo >= 1.8 { medium } else { low }
+}
+
+@derive(Copy)
+priv struct Decoration {
+    mark: u64 = 0
+    source: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+// DisclosurePattern::updatePitchOffsets multiplies every nonzero degree
+// by the interval on that side. A double upper offset is twice the
+// interval above, not necessarily a diatonic third.
+priv fn ornament_distance(s: ms_score.Score, source: ms_score.ItemId, above: bool, pos: (i32,i32,i32), pitched: bool, state: ms_score.AccidentalState) -> i32 {
+    let (step, ty) = if source.ok() { s.ornament_interval(source, above) } else { (ms_score.IntervalStep.Second, ms_score.IntervalType.Auto) }
+    let interval = ms_score.Interval.from_ornament(step, ty)
+    if !(ty is .Auto) { return interval.chromatic }
+    if !pitched { return interval.diatonic }
+    let line = pos.0 + if above { interval.diatonic } else { -interval.diatonic }
+    let delta = ms_score.step_pitch(line, 0) + state.at(line) - pos.1
+    if delta < 0 { -delta } else { delta }
+}
+
+// OrnamentsRenderer::createEvents subdivides elapsed microseconds. Each
+// onset samples dynamics again, even under a single long tied trill.
+priv fn ornament_hit(s: ms_score.Score, timeline: ms_score.RepeatList, map: VelocityMap, mut lane: Lane, g: Gesture, pitch: i32, at: i64, length: i64, span: i64) {
+    if length <= 0 { return }
+    let play = g.clone()
+    let timestamp = at.to_f64() / 1000000.0
+    let tick = timeline.tick_at(s.tempo, timestamp)
+    let delay = timestamp - timeline.seconds(s.tempo, tick)
+    play.tick = tick.to_i64() - g.offset
+    let duration = length.to_f64() / 1000000.0
+    play.window = .Some(NoteWindow { start: delay, duration })
+    if play.pattern is .Some(p) { gate_elapsed(s, timeline, mut play, Stroke {}, span, duration, p.factor) }
+    play.play(mut lane, map, std.num.clamp(pitch, 0, 127).to_u8(), Stroke {}, 0)
+}
+
+priv fn mpe_ornament(s: ms_score.Score, chord: ms_score.ItemId, decoration: Decoration, g: Gesture, timeline: ms_score.RepeatList, pass: u64, track: TrackPlayback, mut lane: Lane) {
+    let tempo = s.tempo.tempo(g.tick.to_i32()) * s.tempo.speed
+    let e = disclosure(decoration.mark, tempo)
+    let minimum = disclosure(decoration.mark, 0.0).unit
+    let line = s.kind(decoration.source) is .Trill
+    let source = if line { s.child(decoration.source, .Ornament) } else { decoration.source }
+    let principal = if s.chord_rest(chord).grace == .Normal { chord } else { s.parent(chord) }
+    let state = ornament_state(s, principal)
+    let pitched = s.staff_type(visible_staff(s, principal), s.tick(principal)).group is .Standard
+    let origin = (g.tick + g.offset).to_i32()
+    let base = (timeline.seconds(s.tempo, origin) * 1000000.0).to_i64()
+    let start = base
+    let duration = (timeline.seconds(s.tempo, origin + g.ticks.to_i32()) * 1000000.0).to_i64() - base - (s.tempo.pause((g.tick + g.ticks).to_i32()) * 1000000.0).to_i64()
+    let ticks = g.ticks
+    if g.window is .Some(w) {
+        start += (w.start * 1000000.0).round().to_i64()
+        duration = (w.duration * 1000000.0).round().to_i64()
+        ticks = timeline.tick_at(s.tempo, (start + duration).to_f64() / 1000000.0).to_i64() - timeline.tick_at(s.tempo, start.to_f64() / 1000000.0).to_i64()
+    }
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes.to_u64() {
+        let id = note
+        note = s.next(note)
+        if !enabled(s, id) { continue }
+        if s.note(id).tie_back.ok() && decoration.mark != MPE_TRILL && !tied_attack(s, id, timeline, pass, track) { continue }
+        let play = note_gesture(s, id, g, lane.profile)
+        let pitch = s.playing_pitch(id)
+        let at = start
+        let span = ticks
+        let micros = duration
+        // An ornament on a chord consumes the entire tie. A line renders
+        // each chord independently and can stop partway through the tie.
+        if !line && s.note(id).tie_for.ok() {
+            let tail = ornament_tail(s, id)
+            if tail > 0 {
+                let end = origin + (g.ticks + tail).to_i32()
+                span = end.to_i64() - timeline.tick_at(s.tempo, start.to_f64() / 1000000.0).to_i64()
+                micros = (timeline.seconds(s.tempo, end) * 1000000.0).to_i64() - start
+            }
+        }
+        if span <= minimum {
+            ornament_hit(s, timeline, track.velocity, mut lane, play, pitch, at, micros, g.ticks)
+            continue
+        }
+        let pos = display_step(s, id)
+        let up = ornament_distance(s, source, true, pos, pitched, state)
+        let down = ornament_distance(s, source, false, pos, pitched, state)
+        let prefix = e.prefix.to_i64() * e.unit
+        let suffix = e.suffix.to_i64() * e.unit
+        let repeats = if e.repeat { span / (2 * e.unit) } else { 1 }
+        for (first, count, times, available) in [(0u64,e.prefix,1i64,prefix),(e.prefix,e.body,repeats,span - prefix - suffix),(e.prefix + e.body,e.suffix,1,suffix)] {
+            if count == 0 { continue }
+            if times == 0 {
+                ornament_hit(s, timeline, track.velocity, mut lane, play, pitch, at, micros, span)
+                continue
+            }
+            let ratio = available.to_f32() / span.to_f32()
+            let step = micros.to_f32() * ratio / (times * count.to_i64()).to_f32()
+            for _ in 0..times {
+                for j in first..first + count {
+                    let degree = e.steps[j].to_i32()
+                    let shift = degree * if degree > 0 { up } else { down }
+                    ornament_hit(s, timeline, track.velocity, mut lane, play, pitch + shift, at, step.to_i64(), span)
+                    // C++ adds the float step to the integral timestamp
+                    // before truncation, not the already truncated length.
+                    at = (at.to_f32() + step).to_i64()
+                }
+            }
+        }
+    }
+}
