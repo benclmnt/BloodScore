@@ -40,9 +40,10 @@ class Score:
         if not found: raise LookupError
         return self.r.choice(found)
 
-    def before(self, xml):
-        """Puts an element at the tick of a random chord."""
-        v, c = self.chord(lambda c: not any(c.find(g) is not None for g in GRACES))
+    def before(self, xml, first=False):
+        """Puts an element at the tick of a random chord (of the first voice, where MuseScore has all clefs)."""
+        own = {id(c) for m in self.measures if m.find("voice") is not None for c in m.find("voice")} if first else None
+        v, c = self.chord(lambda c: full(c) and (own is None or id(c) in own))
         v.insert(list(v).index(c), el(xml))
 
     def style(self, name, value):
@@ -124,7 +125,7 @@ def breath(s):
     v.insert(list(v).index(c) + 1, el("<Breath><symbol>%s</symbol></Breath>" % s.r.choice(["breathMarkComma", "caesura"])))
 def clef(s):
     k = s.r.choice(["F", "C3", "G", "C4", "G8vb"])
-    s.before("<Clef><concertClefType>%s</concertClefType><transposingClefType>%s</transposingClefType></Clef>" % (k, k))
+    s.before("<Clef><concertClefType>%s</concertClefType><transposingClefType>%s</transposingClefType></Clef>" % (k, k), True)
 def grace(s):
     v, c = s.chord(full); g = copy.deepcopy(c)
     for t in list(g):
