@@ -287,6 +287,12 @@ void studio_alert(const uint8_t *title, uint64_t title_len, const uint8_t *text,
 
 void studio_open_url(const uint8_t *url, uint64_t len) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:str(url, len)]]; }
 
+void studio_reveal(const uint8_t *path, uint64_t len) {
+    NSURL *file = [NSURL fileURLWithPath:str(path, len)];
+    if ([file checkResourceIsReachableAndReturnError:nil]) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[file]];
+    else [NSWorkspace.sharedWorkspace openURL:file.URLByDeletingLastPathComponent];
+}
+
 void studio_copy_text(const uint8_t *text, uint64_t len) {
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:str(text, len) forType:NSPasteboardTypeString];
