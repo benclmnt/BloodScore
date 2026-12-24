@@ -827,6 +827,37 @@ def instance_weights(font, coordinates):
     return weights
 
 
+def alias_coverage(paths, alias_sources, aliases):
+    """A CoreText alias can hide parts of the same physical cmap.
+    Probe the raw face, without Qt's fallback or shaping, once at build time.
+    """
+    lines = ['priv fn cascade_base(index: u8, family: str) -> u8 {']
+    masks = ['priv fn excluded(cascade: u8, code: u32) -> bool {']
+    for key, alias in zip(alias_sources, aliases, strict=True):
+        base = alias_sources[key]
+        lines.append(f'    if index == {base} && family == "{alias.lower()}" {{ return {key} }}')
+        font = TTFont(paths[base][3])
+        raw = QRawFont.fromFont(QFont(alias))
+        assert raw.fontTable('glyf').size() == font.reader.tables['glyf'].length
+        cmap = font.getBestCmap()
+        codes = sorted(c for c in cmap if c <= 0xffff)
+        ids = raw.glyphIndexesForString(''.join(map(chr, codes)))
+        absent = []
+        for c, gid in zip(codes, ids, strict=True):
+            if gid == 0:
+                absent.append(c)
+            else:
+                assert gid == font.getGlyphID(cmap[c])
+        masks.append(f'    if cascade / 4 == {key} {{')
+        for _, seq in groupby(enumerate(absent), lambda p: p[1] - p[0]):
+            group = [c for _, c in seq]
+            a, b = hex(group[0]), hex(group[-1])
+            test = f'code == {a}' if a == b else f'code >= {a} && code <= {b}'
+            masks.append(f'        if {test} {{ return true }}')
+        masks.append('    }')
+    return lines + ['    instance_base(index)', '}'] + masks + ['    false', '}']
+
+
 def generate(module, fonts, pack, signed):
     faces = []
     fallback_pairs = []
@@ -883,7 +914,8 @@ def generate(module, fonts, pack, signed):
     # .Times Fallback shares the regular face's tables even when the
     # requested style is synthetic. Keep its own cascade for those styles.
     regular_aliases = {'Times': 'Times New Roman'}
-    cascade_lines, outlines, optical, ui_regular = cascade(mscore, paths, fallbacks, members, regular_aliases)
+    cascade_lines, outlines, optical, ui_regular, alias_sources = cascade(mscore, paths, fallbacks, members, regular_aliases)
+    cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
     # Supplementary emoji use the color face independently of the primary
     # style. Retain single-scalar mappings, not ZWJ sequence substitutions.
     emoji = len(paths)
@@ -1163,6 +1195,8 @@ def generate(module, fonts, pack, signed):
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
+        if ident in alias_sources.values():
+            context += ', cascade: fm.cascade'
         decoration = f'({raw.underlinePosition()}, {raw.lineThickness()})'
         # With no post underline metrics CoreText synthesizes them from a
         # pixel-rounded height. Scaling a single design measurement misses

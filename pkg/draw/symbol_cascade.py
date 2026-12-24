@@ -143,8 +143,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     def source(i):
         return TTFont(paths[i][3], fontNumber=members.get(i, (0, None))[0])
 
-    def register(target, i, style, family):
-        key = 4 * i + style
+    def register(target, i, style, family, cascade_index=None):
+        key = 4 * (i if cascade_index is None else cascade_index) + style
         assert key not in target
         target[key] = (family, 'true' if style & 1 else '', 'true' if style & 2 else '', paths[i][3])
 
@@ -168,12 +168,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
                         it = it and (name, False, True) in styles
                 if (b, it) == (bold == 'true', italic == 'true'):
                     register(primary if text else music, i, style, name)
-    # The alias and its source share the regular key. Its synthetic styles
-    # have distinct keys on that same face, not on the family's styled files.
-    for alias, family in regular_aliases.items():
+    # The outline file is shared, but even the regular alias has its
+    # own coverage (e.g. .Times Fallback excludes Arabic) and cascade.
+    alias_sources = {}
+    for key, (alias, family) in enumerate(regular_aliases.items(), len(paths)):
         i, = (i for i, (name, b, it, _) in enumerate(paths) if name == family and not b and not it)
-        for style in range(1, 4):
-            register(primary, i, style, alias)
+        alias_sources[key] = i
+        for style in range(4):
+            register(primary, i, style, alias, key)
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     # Likewise, probing compatibility jamo before fullwidth punctuation
@@ -196,13 +198,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
                 names.add('TimesNewRomanPSMT')
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
-    known = {source(key // 4)['name'].getDebugName(6): key // 4 for key in primary}
+    known = {source(key // 4)['name'].getDebugName(6): key // 4 for key in primary if key // 4 not in alias_sources}
     borrowed = set()
     selected = defaultdict(set)
     for i, row in choices.items():
         for code, names in row.items():
             for name in names:
-                if name in known and known[name] != i // 4 and any(code in block for block in BLOCKS):
+                if name in known and known[name] != alias_sources.get(i // 4, i // 4) and any(code in block for block in BLOCKS):
                     borrowed.add(name)
                 selected[name].add(code)
     # Each dense block chooses a single fallback per primary/style. Probe
@@ -321,7 +323,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
         # before fallback lookup, so there is no engine to select there.
         ambiguous = [c for c, names in options.items() if len(names) > 1]
         if ambiguous:
-            cmap = source(i // 4).getBestCmap()
+            cmap = source(alias_sources.get(i // 4, i // 4)).getBestCmap()
             for c in ambiguous:
                 assert c in cmap, (i, c, options[c])
                 del options[c]
@@ -366,4 +368,4 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
             if name in index:
                 lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
         lines += ['        _ => 0', '    }', '}']
-    return lines, sorted(index.values()), optical, base
+    return lines, sorted(index.values()), optical, base, alias_sources
