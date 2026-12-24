@@ -636,6 +636,44 @@ priv fn alternating_events(s: ms_score.Score, note: ms_score.ItemId, other: ms_s
     ms_score.sort_like_libcxx(mut events) { e => e.ontime.to_u64() }
 }
 
+// Note::playTicksFraction uses written endpoints, unlike calculateTieLength
+// (gated event lengths) and the SoundFont renderer (elapsed played time).
+// PartialTie::startNote follows the jump point back to its outgoing tie.
+priv fn written_span(s: ms_score.Score, note: ms_score.ItemId, ticks: i64, timeline: ms_score.RepeatList) -> i64 {
+    let first = s.tie_start(note)
+    let last = s.tie_end(note)
+    let back = s.note(first).tie_back
+    if back.ok() && s.kind(back) is .PartialTie {
+        let at = s.tick(first).ticks()
+        for i in 1..timeline.segments.len() {
+            if timeline.segments[i].tick != at { continue }
+            let m = timeline.measures[timeline.segments[i - 1].limit - 1]
+            let start = jump_note(s, m, first, false)
+            if start.ok() { first = s.tie_start(start); break }
+        }
+    }
+    if first == last { return ticks }
+    s.tick(last).add(s.actual_ticks(s.parent(last))).sub(s.tick(first)).ticks().to_i64()
+}
+
+priv fn written_key(s: ms_score.Score, note: ms_score.ItemId) -> u64 {
+    std.num.clamp(s.note(note).pitch, 0, 127).to_u64()
+}
+
+// getNotesIndexesToRender: only compare tie chains for duplicate pitches.
+// Notes are not necessarily pitch-sorted (tablature, percussion).
+priv fn has_unisons(s: ms_score.Score, chord: ms_score.ItemId, count: u64) -> bool {
+    let seen = [false; 128]
+    let note = s.first_child(chord)
+    for _ in 0..count {
+        let key = written_key(s, note)
+        if seen[key] { return true }
+        seen[key] = true
+        note = s.next(note)
+    }
+    false
+}
+
 // Return the second chord if its notes were already rendered by a tremolo.
 priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, timeline: ms_score.RepeatList, pass: u64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing, ordered: [(ms_score.ItemId,i32)], mut events: Vec<ms_score.NoteEvent>) -> ms_score.ItemId {
     let map = track.velocity
@@ -693,17 +731,22 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
     // renderArpeggio spaces *all* notes against upNote()->playTicks(),
     // the entire tie span. collectNote scales the result by this chord.
     let arp_ticks = ticks
-    if arp.ok() {
-        let top = s.top_note(id)
-        let first = s.tie_start(top)
-        let last = s.tie_end(top)
-        if first != last { arp_ticks = std.num.max(1, s.tick(last).add(s.actual_ticks(s.parent(last))).sub(s.tick(first)).ticks().to_i64()) }
-    }
+    if arp.ok() { arp_ticks = std.num.max(1, written_span(s, s.top_note(id), ticks, timeline)) }
     let ring = overlapping(track.rings, g.tick, g.tick + 3)
     let count = cr.notes.to_u64()
     // Stored NoteEvents belong to CompatMidiRender only. MPE uses
     // notation and the grace window even for an explicit default list.
     let user = s.has_user_events(id)
+    let longest = [0i64; 128]
+    let unisons = count > 1 && !user && !arp.ok() && has_unisons(s, id, count)
+    if unisons {
+        let n = s.first_child(id)
+        for _ in 0..count {
+            let key = written_key(s, n)
+            longest[key] = std.num.max(longest[key], written_span(s, n, ticks, timeline))
+            n = s.next(n)
+        }
+    }
     let other_count = if second.ok() && interval > 0 && !user { s.chord_rest(second).notes.to_u64() } else { 0 }
     let other = if second.ok() { s.first_child(second) } else { ms_score.NO_ITEM }
     let note = s.first_child(id)
@@ -722,13 +765,19 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
             note = s.next(note)
             continue
         }
-        let slide = slides(s, note)
+        // The maximum starts at zero: across a backward jump a negative
+        // span loses even without a unison. Keep events already generated
+        // by renderChordArticulation, but don't add a fallback attack.
+        let partial = n.tie_back.ok() && s.kind(n.tie_back) is .PartialTie
+        let body = !(unisons || partial) || written_span(s, note, ticks, timeline) >= longest[written_key(s, note)]
+        let slide = if body { slides(s, note) } else { Slides {} }
         let repeated = slide.out != 0 || slide.into != 0 || gliss.ok() || ornament.body > 1 || interval > 0 && (written / interval > 1 || i < other_count)
         // A partial incoming tie has no start note but still suppresses
         // the single tied-back attack (CompatMidiRender::collectNote).
         let bent = bent_into(s, note)
-        if enabled(s, note) && (repeated || (!n.tie_back.ok() && !bent)) {
+        if enabled(s, note) && (repeated || ((body || arp.ok()) && !n.tie_back.ok() && !bent)) {
             let play = note_gesture(s, note, g, .None, gliss)
+            if !body { play.ungate() }
             let pitch = std.num.clamp(s.playing_pitch(note), 0, 127).to_u8()
             if slide.into != 0 && !arp.ok() { slide_in(s, id, slide.into, play, pitch, map, mut lane) }
             if ring.ok() && slide.out == 0 && (!gliss.ok() || back_line(s, note, .Glissando).ok()) {
@@ -756,7 +805,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
                 let lead = if interval > 0 { plan.portion } else { 0 }
                 // collectNote exempts glissando starts from single-event
                 // tie suppression. Portamento needs that attack and wheel.
-                if !play_glissando(s, note, gliss, play, map, mut lane, stroke, tied, inst.id == "harp", lead) && !bent && interval == 0 {
+                if !play_glissando(s, note, gliss, play, map, mut lane, stroke, tied, inst.id == "harp", lead) && body && !bent && interval == 0 {
                     play.play(mut lane, map, pitch, stroke, tie)
                 }
             } else if ornament.body > 0 {
