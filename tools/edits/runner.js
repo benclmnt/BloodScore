@@ -161,6 +161,14 @@ var OPS = {
         curScore.startCmd(); curScore.selection.selectRange(r[0], r[1], Math.min(parseInt(a[2]), last - 1), last); curScore.endCmd()
         cmd(a[4])
     },
+    // an action on part of the staves' measures: from a beat of one measure to a beat of another, in quarters from 0
+    "beats-action": function(a) {
+        var from = measureRange(parseInt(a[0]), parseInt(a[0]))[0] + parseInt(a[1]) * division
+        var to = measureRange(parseInt(a[2]), parseInt(a[2]))[0] + parseInt(a[3]) * division
+        if (to >= curScore.lastSegment.tick) to = endTick()
+        curScore.startCmd(); curScore.selection.selectRange(from, to, 0, curScore.nstaves); curScore.endCmd()
+        cmd(a[4])
+    },
     // the first note of every Nth chord of the first voice of the first staff, one after the other, then an action on each
     "each-note-action": function(a) {
         var c = cursorAt(0), found = [], n = 0
