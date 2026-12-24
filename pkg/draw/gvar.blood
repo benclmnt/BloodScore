@@ -1,0 +1,129 @@
+namespace ms_draw
+
+// The OS UI family's bold styles are named instances, not separate
+// fonts. Layout and PDF hmtx share a gid-indexed row: twice the advance
+// (these masters yield half units), then the four CoreText box metrics.
+priv const INSTANCE_ROW: u64 = 15
+
+priv fn instance_width(data: str, offset: u64) -> f64 { signed_metric(data, offset) * 0.5 }
+
+fn FontFace.select_instance(mut face: FontFace, index: u8) fails { FontError } {
+    let head = face_table(face, 0x68656164)?
+    let gvar = directory(face.bytes, face.base, 0x67766172)?
+    // Compiled peak indices and metrics belong to this revision only.
+    if !instance_matches(index, dword(head, 8), gvar.size) { fail .Unsupported }
+    if instance_data(index).len() != face.glyph_count.to_u64() * INSTANCE_ROW { fail .Invalid }
+    face.instance = index
+    face.gvar = gvar
+}
+
+// CoreText retains 26.6 units for simple glyphs, but rounds both the
+// component points and their offsets to whole design units separately.
+priv fn variation_point(pt: ms_geom.Point, component: bool) -> ms_geom.Point {
+    let scale = if component { 1.0 } else { 64.0 }
+    ms_geom.Point.new((pt.x * scale).round() / scale, (pt.y * scale).round() / scale)
+}
+
+// OpenType gvar packed deltas. Each axis is independently run encoded;
+// e.g. a run of zeros consumes no bytes after its control byte.
+priv fn delta_runs(mut r: std.bytes.Reader, mut delta: Vec<ms_geom.Point>, weight: f64, vertical: bool) fails { FontError } {
+    let first: u64 = 0
+    while first < delta.len() {
+        let flags = r.u8() ?? fail .Invalid
+        let end = first + (flags & 63).to_u64() + 1
+        if end > delta.len() { fail .Invalid }
+        if flags & 128 == 0 {
+            for i in first..end {
+                let d = if flags & 64 != 0 { (r.i16_be() ?? fail .Invalid).to_f64() }
+                    else { (r.i8() ?? fail .Invalid).to_f64() }
+                if vertical { delta[i].y -= weight * d } else { delta[i].x += weight * d }
+            }
+        }
+        first = end
+    }
+}
+
+// The selected SFNS masters store shared peaks and deltas for every
+// point, including the four phantom points. A composite has one point
+// per component, not one per vertex of its expanded outline.
+priv fn glyph_deltas(data: [u8], instance: u8, id: u64, count: u64) -> Vec<ms_geom.Point> fails { FontError } {
+    if data.len() < 20 || word(data, 0) != 1 || id >= word(data, 12) { fail .Invalid }
+    let long = word(data, 14) & 1 != 0
+    let stride: u64 = if long { 4 } else { 2 }
+    let at = 20 + id * stride
+    if at + 2 * stride > data.len() { fail .Invalid }
+    let base = dword(data, 16)
+    let start = base + (if long { dword(data, at) } else { word(data, at) * 2 })
+    let end = base + (if long { dword(data, at + 4) } else { word(data, at + 2) * 2 })
+    if start > end || end > data.len() { fail .Invalid }
+    if start == end { return [] }
+    let block = data[start..end]
+    if block.len() < 4 { fail .Invalid }
+    let tuples = word(block, 0)
+    let split = word(block, 2)
+    if split < 4 || split > block.len() { fail .Invalid }
+    let headers = std.bytes.Reader.new(block[4..split])
+    let values = std.bytes.Reader.new(block[split..])
+    if tuples & 0x8000 == 0 || (values.u8() ?? fail .Invalid) != 0 { fail .Unsupported }
+    let delta: Vec<ms_geom.Point> = []
+    for _ in 0..(tuples & 4095) {
+        let size = (headers.u16_be() ?? fail .Invalid).to_u64()
+        let index = (headers.u16_be() ?? fail .Invalid).to_u64()
+        if index & 0x8000 != 0 { fail .Unsupported }
+        let peak = index & 4095
+        if peak >= word(data, 6) { fail .Invalid }
+        if index & 0x4000 != 0 {
+            let .Some(_) = headers.skip(4 * word(data, 4)) else { fail .Invalid }
+        }
+        let bytes = values.take(size) ?? fail .Invalid
+        let weight = tuple_weight(instance, peak)
+        if weight == 0.0 { continue }
+        if index & 0x6000 != 0 { fail .Unsupported }
+        if delta.is_empty() {
+            delta.reserve(count + 4)
+            for _ in 0..(count + 4) { delta.push(ms_geom.Point {}) }
+        }
+        let packed = std.bytes.Reader.new(bytes)
+        delta_runs(mut packed, mut delta, weight, false)?
+        delta_runs(mut packed, mut delta, weight, true)?
+        if !packed.is_empty() { fail .Invalid }
+    }
+    delta
+}
+
+priv fn component_count(cursor: std.bytes.Reader) -> u64 fails { FontError } {
+    let r = cursor
+    for i in 1..=4096 {
+        let flags = r.u16_be() ?? fail .Invalid
+        let args: u64 = if flags & 1 == 0 { 2 } else { 4 }
+        let scale: u64 = if flags & 8 != 0 { 2 } else if flags & 64 != 0 { 4 } else if flags & 128 != 0 { 8 } else { 0 }
+        let .Some(_) = r.skip(2 + args + scale) else { fail .Invalid }
+        if flags & 32 == 0 { return i }
+    }
+    fail .Limit
+}
+
+test "gvar shared all-point tuples decode zero, byte and word runs, rejecting truncated deltas" {
+    // One point plus four phantoms. Two tuples for Bold Italic:
+    // weight changes x by -47; the second axis changes y by 64.
+    let data: Vec<u8> = [
+        0, 1, 0, 0, 0, 1, 0, 6, 0, 0, 0, 24, 0, 1, 0, 0, 0, 0, 0, 36,
+        0, 0, 0, 12, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0,
+        128, 2, 0, 12, 0, 6, 0, 0, 0, 4, 0, 5, 0,
+        0, 209, 131, 128, 128, 130, 132, 0, 64, 131, 0
+    ]
+    let index = system_face(Font { family: "Quicksand", bold: true, italic: true, point_size: 12.0 })
+    let d = glyph_deltas(data, index, 0, 1)?
+    assert d.len() == 5 && d[0].x == -23.5
+    assert variation_point(d[0], false).same(ms_geom.Point.new(-23.5, -3.203125))
+    assert variation_point(d[0], true).same(ms_geom.Point.new(-24.0, -3.0))
+    for n in 0..data.len() { assert (try glyph_deltas(data[0..n], index, 0, 1)).is_err() }
+    data[49] = 64
+    data[50] = 255
+    data[51] = 209
+    data[52] = 131
+    data[54] = 131
+    assert glyph_deltas(data, index, 0, 1)?[0].x == -23.5
+    data[49] = 69
+    assert (try glyph_deltas(data, index, 0, 1)).is_err()
+}
