@@ -87,6 +87,30 @@ priv struct Geometry {
     dots: Vec<Position> = []
 }
 
+// writeBeam looks up neighbours in Beam::elements(), not in a measure.
+priv fn beam_pair(mut g: Geometry, s: ms_score.Score, beam: ms_score.ItemId, a: ms_score.ItemId, b: ms_score.ItemId) {
+    if !a.ok() || !b.ok() { return }
+    let (i, j) = (s.at(a), s.at(b))
+    g.chords[i].beam = beam
+    g.chords[i].following = s.chord_rests[j].ty.hooks().to_u8()
+    g.chords[i].next_mode = s.chord_rests[j].beam_mode
+    g.chords[j].previous = s.chord_rests[i].ty.hooks().to_u8()
+}
+
+// Only joined beams need a list spanning bars. System breaks have already
+// split them, so each new head owns its own colour and feathering.
+priv fn joined_beams(mut g: Geometry, s: ms_score.Score, layout: ms_layout.Layout) {
+    for n in 0..layout.bars.len() {
+        let bar = layout.bars[n]
+        for i in 0..bar.beams.len() {
+            let beam = bar.beams[i]
+            if beam.before || !beam.after { continue }
+            let items = layout.beam_items(n, i)
+            for j in 1..items.len() { beam_pair(mut g, s, beam.item, items[j - 1], items[j]) }
+        }
+    }
+}
+
 priv fn notation(mut g: Geometry, s: ms_score.Score, bar: ms_layout.Bar) {
     for sign in bar.signs {
         let pair = g.signs.lookup(sign.ornament) ?? (ms_score.AccidentalType.None, ms_score.AccidentalType.None)
@@ -106,14 +130,11 @@ priv fn notation(mut g: Geometry, s: ms_score.Score, bar: ms_layout.Bar) {
         g.chords[s.at(cr.item)].stem = if up { .Up } else { .Down }
     }
     for beam in bar.beams {
+        if beam.before || beam.after { continue }
         for i in 1..beam.count + beam.rest_only {
-            let a = bar.crs[bar.links[beam.first + i - 1].cr]
-            let b = bar.crs[bar.links[beam.first + i].cr]
-            if !a.item.ok() || !b.item.ok() { continue }
-            g.chords[s.at(a.item)].beam = beam.item
-            g.chords[s.at(a.item)].following = b.beams.to_u8()
-            g.chords[s.at(a.item)].next_mode = s.chord_rest(b.item).beam_mode
-            g.chords[s.at(b.item)].previous = a.beams.to_u8()
+            let a = bar.crs[bar.links[beam.first + i - 1].cr].item
+            let b = bar.crs[bar.links[beam.first + i].cr].item
+            beam_pair(mut g, s, beam.item, a, b)
         }
     }
     // A covering rest ends at its last source measure.
@@ -153,6 +174,22 @@ priv fn rest_count(g: Geometry, s: ms_score.Score, m: ms_score.ItemId) -> i32 {
     if g.multiple.is_empty() { 0 } else { g.multiple[s.at(m)] }
 }
 
+// A continuation at a bar's first onset needs the system breaks even
+// when the caller has asked to omit layout tags.
+priv fn may_join_beams(s: ms_score.Score) -> bool {
+    let first = s.first_measure()
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) || m == first { continue }
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        if !seg.ok() { continue }
+        for track in 0..s.ntracks() {
+            let id = s.el(seg, track)
+            if id.ok() && s.chord_rest(id).beam_mode is .Mid | .End | .Begin16 | .Begin32 { return true }
+        }
+    }
+    false
+}
+
 // Without layout tags, resolve notation a measure at a time unless page
 // boundaries, engraved tuplet brackets or custom key headers are needed.
 priv fn notation_only(s: ms_score.Score) -> Geometry {
@@ -160,9 +197,10 @@ priv fn notation_only(s: ms_score.Score) -> Geometry {
         chords: [ChordPrint {} for _ in 0..s.chord_rests.len()],
         note_print: [NotePrint {} for _ in 0..s.notes.len()]
     }
-    if !s.tuplets.is_empty() || (s.key_sigs.any { k => k.custom && !k.is_atonal() }) || needs_pages(s) {
+    if !s.tuplets.is_empty() || (s.key_sigs.any { k => k.custom && !k.is_atonal() }) || needs_pages(s) || may_join_beams(s) {
         let layout = ms_layout.lay_out(s)
         if s.style.bool(.CreateMultiMeasureRests) { index_rests(mut g, s, layout.flow) }
+        joined_beams(mut g, s, layout)
         index_frames(mut g, s, layout, false)
         for sys in layout.systems { index_brackets(mut g, sys) }
         for bar in layout.bars { if !bar.frame { notation(mut g, s, bar) } }
@@ -298,6 +336,7 @@ priv fn geometry(s: ms_score.Score, layout: ms_layout.Layout) -> Geometry {
         rests: [Position {} for _ in 0..s.chord_rests.len()]
     }
     if s.style.bool(.CreateMultiMeasureRests) { index_rests(mut g, s, layout.flow) }
+    joined_beams(mut g, s, layout)
     for page in layout.pages {
         let page_start = true
         let bottom = s.style.real(.PageOddTopMargin) * ms_score.DPI
@@ -458,6 +497,30 @@ priv fn write_system_layout(mut w: Writer, p: ms_score.Part, info: MeasurePrint)
         begin(mut w, "staff-layout number=\"${i + 1}\"")
         leaf(mut w, "staff-distance", tenths(distance))
         end(mut w, "staff-layout")
+    }
+}
+
+test "Beam-CrossM1: a lone eighth continues across the barline but not a system break" {
+    let s = ms_score.test_score(2)
+    let places: Vec<(u64, i32, ms_score.BeamMode)> = [(0, 7, .Begin), (1, 0, .Mid), (1, 1, .End)]
+    for (bar, at, mode) in places {
+        let id = ms_score.put_chord(mut s, s.measures[bar], ms_score.Fraction.new(at, 8), 0, .VEighth, [64])
+        let row = s.at(id)
+        s.chord_rests[row].beam_mode = mode
+    }
+    for split in [false, true] {
+        if split {
+            let brk = s.create(.LayoutBreak, 0)
+            s.set(brk, .LayoutBreak, .Int(ms_score.LayoutBreakType.Line.to_int()))
+            s.add(s.measures[0], brk)
+        }
+        for layout in [ExportLayout.Omit, ExportLayout.All] {
+            let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true, layout })?)?
+            let bars = xml.split("<measure number=")
+            assert bars.len() == 3 && bars[1].contains(">begin</beam>") != split
+            assert bars[2].contains(">begin</beam>") == split && bars[2].contains(">continue</beam>") != split
+            assert bars[2].contains(">end</beam>")
+        }
     }
 }
 
