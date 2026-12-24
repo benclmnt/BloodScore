@@ -1,0 +1,105 @@
+namespace ms_synth
+
+// std::hash<InstrumentTrackId> in engraving/types/types.h uses libc++'s
+// 64-bit CityHash of the UTF-16 instrument id. This is part of the track
+// permutation, not the hash function of a Blood container. Compute it once
+// per instrument at setup so the permutation is identical on every host.
+priv const K0: u64 = 0xc3a5c85c97cb3127
+priv const K1: u64 = 0xb492b66fbe98f273
+priv const K2: u64 = 0x9ae16a3b2f90404f
+priv const K3: u64 = 0xc949d7c7509e6557
+priv const MUL: u64 = 0x9ddfea08eb382d69
+
+priv fn rot(x: u64, n: u64) -> u64 { (x >> n) | (x << (64 - n)) }
+priv fn fold(x: u64) -> u64 { x ^ (x >> 47) }
+
+@overflow(wrap)
+priv fn pair_key(a: u64, b: u64) -> u64 {
+    fold((b ^ fold((a ^ b) * MUL)) * MUL) * MUL
+}
+
+priv fn word64(bytes: [u8], pos: u64) -> u64 { std.bytes.load_u64_le(bytes, pos) }
+
+@overflow(wrap)
+priv fn quarter(a: u64, b: u64, c: u64, z: u64) -> (u64,u64) {
+    let total = a + b + c
+    (total + z, rot(a + z, 52) + rot(total, 31) + rot(a, 37) + rot(a + b, 7))
+}
+
+@overflow(wrap)
+priv fn seeded(s: [u8], at: u64, a: u64, b: u64) -> (u64,u64) {
+    let head = a + word64(s, at)
+    let tail = word64(s, at + 24)
+    let sum = head + word64(s, at + 8) + word64(s, at + 16)
+    (sum + tail, rot(b + head + tail, 21) + rot(sum, 44) + head)
+}
+
+@overflow(wrap)
+priv fn instrument_key(s: [u8]) -> u64 {
+    let n = s.len()
+    if n == 0 { return K2 }
+    if n == 2 { return fold(std.bytes.load_u16_le(s, 0).to_u64() * K2 ^ (2 + s[1].to_u64() * 4) * K3) * K2 }
+    if n <= 8 {
+        let lo = std.bytes.load_u32_le(s, 0) << 3
+        return pair_key(n + lo.to_u64(), std.bytes.load_u32_le(s, n - 4).to_u64())
+    }
+    let first = word64(s, 0)
+    let last = word64(s, n - 8)
+    if n <= 16 { return pair_key(first, rot(last + n, n)) ^ last }
+    let second = word64(s, 8)
+    let penult = word64(s, n - 16)
+    if n <= 32 {
+        let a = first * K1
+        let c = last * K2
+        return pair_key(rot(a - second, 43) + rot(c, 30) + penult * K0, a + rot(second ^ K3, 20) - c + n)
+    }
+    if n <= 64 {
+        let v = quarter(first + (n + penult) * K0, second, word64(s, 16), word64(s, 24))
+        let w = quarter(word64(s, 16) + word64(s, n - 32), word64(s, n - 24), penult, word64(s, 24) + last)
+        let r = fold((v.0 + w.1) * K2 + (w.0 + v.1) * K0)
+        return fold(r * K0 + v.1) * K2
+    }
+    let x = word64(s, n - 40)
+    let y = penult + word64(s, n - 56)
+    let z = pair_key(word64(s, n - 48) + n, word64(s, n - 24))
+    let v = seeded(s, n - 64, n, z)
+    let w = seeded(s, n - 32, y + K1, x)
+    x = x * K1 + first
+    for block in 0..((n - 1) / 64) {
+        let at = 64 * block
+        x = rot(x + y + v.0 + word64(s, at + 8), 37) * K1 ^ w.1
+        y = rot(y + v.1 + word64(s, at + 48), 42) * K1 + v.0 + word64(s, at + 40)
+        z = rot(z + w.0, 33) * K1
+        v = seeded(s, at, v.1 * K1, x + w.0)
+        w = seeded(s, at + 32, z + w.1, y + word64(s, at + 16))
+        let tmp = x
+        x = z
+        z = tmp
+    }
+    pair_key(pair_key(v.0, w.0) + fold(y) * K1 + z, pair_key(v.1, w.1) + x)
+}
+
+fn track_key(part: u64, instrument: str, mut bytes: std.bytes.Bytes) -> u64 {
+    bytes.clear()
+    for c in instrument.chars() {
+        if c < 65536 { bytes.push_u16_le(c.to_u16()) }
+        else {
+            bytes.push_u16_le((0xd800 + ((c - 65536) >> 10)).to_u16())
+            bytes.push_u16_le((0xdc00 + (c & 1023)).to_u16())
+        }
+    }
+    // std::hash<int> sign-extends the truncated part ID to size_t.
+    let id = part & 0xffffffff
+    if id >= 0x80000000 { id |= 0xffffffff00000000 }
+    id ^ (instrument_key(bytes.view_of()) << 1)
+}
+
+test "InstrumentTrackId keys in the macOS playback model" {
+    let b = std.bytes.Bytes.new()
+    assert track_key(999, "metronome", mut b) == 2132096599787812903
+    assert track_key(1, "piano", mut b) == 3114385280276771199
+    assert track_key(2, "flute", mut b) == 2157520806217383728
+    assert track_key(3, "chord_symbols", mut b) == 17483984705978070875
+    assert track_key(1, "sopranissimo-saxophone", mut b) == 10829039274983275853
+    assert track_key(5, "long-test-instrument-with-a-really-really-long-id", mut b) == 12566643219049059723
+}

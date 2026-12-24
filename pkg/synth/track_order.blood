@@ -1,0 +1,143 @@
+namespace ms_synth
+
+// PlaybackController::setupSequenceTracks assigns consecutive TrackIds
+// in PlaybackModel::existingTrackIdSet order. Mixer::process sums in that
+// order. Even with just two tracks, rounding the first aux send before
+// adding the second by FMA is audible in the reverb's feedback history.
+// Reproduce the reference's fixed libc++ permutation with flat indices;
+// never depend on the host's map iteration order.
+priv fn capacity(n: u64) -> u64 {
+    if n <= 2 { return 2 }
+    if (n & (n - 1)) == 0 { return n }
+    let size = n | 1
+    loop {
+        let d: u64 = 3
+        while d * d <= size && size % d != 0 { d += 2 }
+        if d * d > size { return size }
+        size += 2
+    }
+}
+
+// The extra index keys.len() is both the head link and end marker.
+// Each bucket records the predecessor of its first entry. Insertions
+// prepend to their bucket, or to the whole list for a new bucket.
+priv struct Order {
+    next: Vec<u64>
+    before: Vec<u64>
+}
+
+priv fn Order.new(n: u64, buckets: u64) -> Order {
+    Order { next: Vec.filled(n + 1, n), before: Vec.filled(buckets, std.u64.MAX) }
+}
+
+priv fn Order.grow(mut o: Order, keys: [u64]) {
+    let size = capacity(2 * o.before.len() + 1)
+    o.before = Vec.filled(size, std.u64.MAX)
+    // __do_rehash keeps contiguous runs, moving a later collision in
+    // front of the first run if another bucket intervened.
+    let prev = keys.len()
+    let last = size
+    while o.next[prev] != keys.len() {
+        let i = o.next[prev]
+        let bucket = keys[i] % size
+        let at = o.before[bucket]
+        if at == std.u64.MAX || bucket == last {
+            if bucket != last { o.before[bucket] = prev }
+            prev = i
+            last = bucket
+        } else {
+            o.next[prev] = o.next[i]
+            o.next[i] = o.next[at]
+            o.next[at] = i
+        }
+    }
+}
+
+priv fn Order.add(mut o: Order, keys: [u64], i: u64) {
+    let bucket = keys[i] % o.before.len()
+    let at = o.before[bucket]
+    if at == std.u64.MAX {
+        at = keys.len()
+        o.before[bucket] = at
+        if o.next[at] != keys.len() { o.before[keys[o.next[at]] % o.before.len()] = i }
+    }
+    o.next[i] = o.next[at]
+    o.next[at] = i
+}
+
+priv fn track_ranks(keys: [u64]) -> Vec<u64> {
+    let n = keys.len()
+    let tracks = Order.new(n, 2)
+    for i in 0..n {
+        if i == tracks.before.len() { tracks.grow(keys) }
+        tracks.add(keys, i)
+    }
+    // Unlike the playback data map, the ID set reserves its final size.
+    let ids = Order.new(n, capacity(n))
+    let i = tracks.next[n]
+    while i != n {
+        ids.add(keys, i)
+        i = tracks.next[i]
+    }
+    let ranks = Vec.filled(n, 0u64)
+    i = ids.next[n]
+    for rank in 0..n {
+        ranks[i] = rank
+        i = ids.next[i]
+    }
+    ranks
+}
+
+// Instrument changes back to an earlier instrument reuse its playback
+// track. All its channels share one fader, except the chord symbols.
+fn each_strip(s: ms_score.Score, visit: (u64,str,u64,u64) -> ()) {
+    let lane: u64 = 0
+    for part in s.parts {
+        let first = lane
+        if part.instruments.is_empty() { visit(part.id, "", lane, lane + 1); lane += 1 }
+        for entry in part.instruments {
+            let end = lane + std.num.max(1u64, entry.value.channels.len())
+            visit(part.id, entry.value.id, lane, end)
+            lane = end
+        }
+        if ms_midi.harmony_channel(part) is .Some(i) { visit(part.id, "chord_symbols", first + i, first + i + 1) }
+    }
+}
+
+fn mixer_ranks(s: ms_score.Score) -> Vec<u64> {
+    let bytes = std.bytes.Bytes.new()
+    // NotationPlayback::init disables the metronome before load(), so
+    // reloadMetronomeEvents inserts its track first even though silent.
+    let keys: Vec<u64> = [track_key(999, "metronome", mut bytes)]
+    let lanes: Vec<u64> = []
+    let first: u64 = 1
+    let previous = std.u64.MAX
+    each_strip(s) { part, name, begin, end =>
+        if part != previous { first = keys.len(); previous = part }
+        let key = track_key(part, name, mut bytes)
+        let index = for i in first..keys.len() { if keys[i] == key { break i } } else { keys.len() }
+        if index == keys.len() { keys.push(key) }
+        for i in begin..end {
+            if i == lanes.len() { lanes.push(index) } else { lanes[i] = index }
+        }
+    }
+    let ranks = track_ranks(keys)
+    for lane in mut lanes { lane = ranks[lane] }
+    lanes
+}
+
+test "PlaybackModel::existingTrackIdSet assigns track ids after the metronome and both bucket permutations" {
+    let bytes = std.bytes.Bytes.new()
+    let keys: Vec<u64> = [track_key(999, "metronome", mut bytes)]
+    for id in ["sopranissimo-saxophone", "marching-tenor-drums", "hand-clap", "guitar-steel", "bass-steel-drums", "alto-viol", "f-wagner-tuba", "bass-harmonica-hohner", "chinese-tom-toms", "electric-piano", "crystal-synth", "boy-soprano"] {
+        keys.push(track_key(keys.len(), id, mut bytes))
+    }
+    assert track_ranks(keys) == [0,4,11,2,1,10,3,5,6,8,7,9,12]
+    // dynamics_on_voices: changing only the flute's part id reverses
+    // which send gets rounded first, though neither dry track changes.
+    for id in 2..14u64 {
+        let pair: Vec<u64> = [keys[0], track_key(1, "piano", mut bytes), track_key(id, "flute", mut bytes)]
+        let order = track_ranks(pair)
+        assert (order[2] < order[1]) == (id == 2 || id == 7 || id == 8 || id == 13)
+    }
+}
