@@ -300,11 +300,10 @@ priv fn cubic(wave: [i16], i: u64, x: f64, start: u64, lo: u64, hi: u64, wrap: b
 
 @derive(Copy)
 priv struct ChannelMix {
-    pool: u64 = 0
+    instrument: u64 = 0
     left: f32 = 1.0
     right: f32 = 1.0
     bend_cents: f64 = 0.0
-    send: f32 = 0.0
     volume: f32 = 0.0
     expression: f32 = 0.0
     pan: f32 = 0.0
@@ -314,7 +313,7 @@ priv struct ChannelMix {
     sostenuto: u64 = 0
 }
 
-priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f64], mut aux: [f64]) {
+priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f64]) {
     let r: view Region = patch.regions[v.slot]
     if v.done { return }
     let w = v.window
@@ -349,10 +348,6 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f6
         let right_sample = (v.right.from + v.right.delta * index) * sample * level.right.to_f64()
         stereo[frame * 2] += left_sample
         stereo[frame * 2 + 1] += right_sample
-        if !aux.is_empty() {
-            aux[frame * 2] += left_sample * level.send.to_f64()
-            aux[frame * 2 + 1] += right_sample * level.send.to_f64()
-        }
         v.phase += v.step
         v.amp += v.delta
     }
@@ -365,9 +360,22 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f6
 priv const NEW_PAN: i32 = -501
 priv const IN_USE: i32 = 501
 
+// One FluidSynth per score instrument, not per articulation channel.
+// fluid_synth_write_float rounds each instrument's double mix before
+// MixerChannel::completeOutput and Mixer::writeTrackToAuxBuffers.
+priv struct InstrumentBus {
+    gain: [f32; 2] = [1.0; 2]
+    send: f32 = 0.0
+    active: bool = false
+    draining: bool = false
+    signal: bool = true
+    samples: [f64; 128] = [0.0; 128]
+}
+
 pub struct Player {
     priv rate: u32
     priv buses: Vec<i32>
+    priv instruments: Vec<InstrumentBus> = [InstrumentBus {}]
     priv limit: u64
     priv voices: Vec<Voice>
     priv patches: Vec<Patch> = []
@@ -383,10 +391,14 @@ pub fn Player.new(rate: u32, polyphony: u64) -> Player {
 
 // Each score instrument has its own FluidSynth, shared by its articulation
 // channels. Reserve independent slots during scheduling, never on attack.
-fn Player.set_pool(mut player: Player, channel: u8, sequence: u8) {
-    let base = sequence.to_u64() * player.limit
-    player.levels[channel.to_u64()].pool = base
-    let need = base + player.limit
+fn Player.set_pool(mut player: Player, channel: u8, sequence: u8, strip: TrackMix = TrackMix { send: 0.0 }) {
+    let index = sequence.to_u64()
+    player.levels[channel.to_u64()].instrument = index
+    while player.instruments.len() <= index { player.instruments.push(InstrumentBus {}) }
+    player.instruments[index].gain = strip.gain
+    player.instruments[index].draining = strip.mute
+    player.instruments[index].send = if strip.send > SILENCE { std.num.min(strip.send, 1.0) } else { 0.0 }
+    let need = (index + 1) * player.limit
     if need <= player.buses.len() { return }
     player.buses.reserve(need - player.buses.len())
     while player.buses.len() < need { player.buses.push(NEW_PAN) }
@@ -394,7 +406,8 @@ fn Player.set_pool(mut player: Player, channel: u8, sequence: u8) {
 
 // fluid_synth_alloc_voice_LOCAL takes the first available synthesis slot.
 priv fn Player.start_voice(mut player: Player, move v: Voice) {
-    let bus = player.levels[v.channel.to_u64()].pool
+    if v.done { return }
+    let bus = player.levels[v.channel.to_u64()].instrument * player.limit
     while player.buses[bus] == IN_USE { bus += 1 }
     let pan = player.buses[bus]
     player.buses[bus] = IN_USE
@@ -523,6 +536,23 @@ pub fn Player.attack(mut player: Player, patch: u64, channel: u8, key: u8, veloc
     }
 }
 
+// Mixer::processTrackChannels stops a muted source after its own first
+// silent block, even if another instrument is still playing. The scheduler
+// suppresses subsequent attacks, so this needs to happen only once.
+fn Player.drain_muted(mut player: Player) {
+    for i in 0..player.instruments.len() {
+        if !player.instruments[i].draining { continue }
+        if player.instruments[i].signal { player.instruments[i].signal = false; continue }
+        let first = i * player.limit
+        let end = first + player.limit
+        for v in player.voices {
+            if v.bus >= first && v.bus < end { player.buses[v.bus] = v.last_pan }
+        }
+        player.voices.retain { v => v.bus < first || v.bus >= end }
+        player.instruments[i].draining = false
+    }
+}
+
 /// Add interleaved stereo into the caller's buffer; split at event times.
 pub fn Player.mix(mut player: Player, mut stereo: [f32]) {
     let none: [f32; 1] = [0.0]
@@ -530,22 +560,29 @@ pub fn Player.mix(mut player: Player, mut stereo: [f32]) {
 }
 
 fn Player.mix_buses(mut player: Player, mut stereo: [f32], mut aux: [f32]) {
-    // fluid_rvoice_buffers_mix accumulates fluid_real_t; only the synth
-    // output is converted to float. Do not round each voice separately
-    // or include the host's existing samples in the internal sum.
     if player.voices.is_empty() { return }
     let at: u64 = 0
     while at < stereo.len() {
-        let dry: [f64; 128] = [0.0; 128]
-        let wet: [f64; 128] = [0.0; 128]
-        let n = std.num.min(stereo.len() - at, dry.len())
-        let sent = if aux.is_empty() { 0 } else { n }
+        let n = std.num.min(stereo.len() - at, 2 * BLOCK)
         for v in mut player.voices {
-            v.mix(player.patches[v.patch], player.levels[v.channel.to_u64()], mut dry[0..n], mut wet[0..sent])
+            if v.done { continue }
+            let channel = player.levels[v.channel.to_u64()]
+            player.instruments[channel.instrument].active = true
+            v.mix(player.patches[v.patch], channel, mut player.instruments[channel.instrument].samples[0..n])
             if v.done { player.buses[v.bus] = v.last_pan }
         }
-        for i in 0..n { stereo[at+i] += dry[i].to_f32() }
-        for i in 0..sent { aux[at+i] += wet[i].to_f32() }
+        for bus in mut player.instruments {
+            if !bus.active { continue }
+            let send = !aux.is_empty() && bus.send != 0.0
+            for i in 0..n {
+                let sample = bus.samples[i].to_f32() * bus.gain[i % 2]
+                if bus.draining && sample.abs() > SILENCE { bus.signal = true }
+                stereo[at+i] += sample
+                if send { aux[at+i] = std.f32.fma(sample, bus.send, aux[at+i]) }
+                bus.samples[i] = 0.0
+            }
+            bus.active = false
+        }
         at += n
     }
     player.voices.retain { v => !v.done }
