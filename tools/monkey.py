@@ -52,7 +52,9 @@ def sequence(seed, length, codes, audit):
             out.append(f'cell/{r.randrange(24)}/{r.randrange(12)}')
         elif x < .46:
             out.append(f'tab/{r.randrange(3)}')
-        elif x < .47:
+        elif x < .49:
+            out.append(f'staff/{r.randrange(4)}/{r.randrange(5)}')
+        elif x < .5:
             out += ['notation-select-all', 'time-delete']
         else:
             out.append(r.choice(codes))
