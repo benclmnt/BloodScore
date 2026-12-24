@@ -6,28 +6,82 @@ namespace ms_layout
 /// Lays `s` out again after changes that reach as far as `r` tells. Returns for each page whether it still looks the
 /// same; for each system if they all stand below each other (`LayoutMode.System`).
 pub fn relayout(s: ms_score.Score, mut l: Layout, r: ms_score.Reach) -> Vec<bool> {
-    if !r.any && l.mode == s.layout_mode { return if l.mode is .System { [true for _ in l.systems] } else { [true for _ in l.pages] } }
+    match l.plan(s, r) {
+        .Nothing => l.all_parts(true)
+        .All => {
+            l = lay_out(s)
+            l.all_parts(false)
+        }
+        .Some(job) => job.carry_out(s, mut l)
+    }
+}
+
+/// The same with many measures at once.
+pub fn relayout_wide(s: ms_score.Score, mut l: Layout, r: ms_score.Reach) -> Vec<bool> needs { std.tasks.Tasks } {
+    match l.plan(s, r) {
+        .Nothing => l.all_parts(true)
+        .All => {
+            l = lay_out_wide(s)
+            l.all_parts(false)
+        }
+        .Some(job) => {
+            job.drafts = job.co.draft_wide(s, job.flow, job.bars_needed(s, l))
+            job.carry_out(s, mut l)
+        }
+    }
+}
+
+/// What has to be laid out again.
+priv enum Plan {
+    Nothing
+    All
+    Some { job: Rework }
+}
+
+/// Bars `from..=to` of the score's `flow` have changed.
+priv struct Rework {
+    co: Composer
+    flow: Vec<Flow>
+    from: u64
+    to: u64
+    /// The bars it needs first, if they were made ahead.
+    drafts: Vec<Bar> = []
+}
+
+/// The same answer for all its pages, or systems that stand below each other.
+priv fn Layout.all_parts(l: Layout, kept: bool) -> Vec<bool> { if l.mode is .System { [kept for _ in l.systems] } else { [kept for _ in l.pages] } }
+
+priv fn Layout.plan(l: Layout, s: ms_score.Score, r: ms_score.Reach) -> Plan {
+    if !r.any && l.mode == s.layout_mode { return .Nothing }
     let flow = flow_of(s)
     let n = flow.len()
     // An endless line is one system.
-    if r.all || n == 0 || l.systems.is_empty() || l.mode != s.layout_mode || l.mode is .Line {
-        l = lay_out(s)
-        return if l.mode is .System { [false for _ in l.systems] } else { [false for _ in l.pages] }
-    }
+    if r.all || n == 0 || l.systems.is_empty() || l.mode != s.layout_mode || l.mode is .Line { return .All }
     let same: u64 = 0
     while same < std.num.min(n, l.flow.len()) && flow[same] == l.flow[same] { same += 1 }
     let first = l.newly_led(s, std.num.min(flow_at(l.flow, r.from), same))
     let last = if same == n && n == l.flow.len() { flow_at(l.flow, r.to) } else { n - 1 }
-
-    let old = [l.page_marks(i) for i in 0..l.pages.len()]
     let co = Composer.new(s, s.style)
     // Along a chain of ties over bar lines, one more or less changes what all after it show.
     if co.en.over.changes(s, l.over) is .Some((a, b)) {
         first = std.num.min(first, flow_at(flow, s.tick(a)))
         last = std.num.max(last, flow_at(flow, s.tick(b)))
     }
-    co.redo(s, mut l, move flow, std.num.min(first, n - 1), std.num.max(first, last))
-    let ready = co.finish(s, mut l)
+    first = std.num.min(first, n - 1)
+    .Some { job: Rework { co: move co, flow: move flow, from: first, to: std.num.max(first, last) } }
+}
+
+/// The bars that are made first.
+priv fn Rework.bars_needed(job: Rework, s: ms_score.Score, l: Layout) -> (u64, u64) {
+    let (first, last) = job.co.reach_of(s, l, job.flow, job.from, job.to)
+    let w = l.window(first, last, AHEAD, job.flow.len())
+    (w.lo, w.hi)
+}
+
+priv fn Rework.carry_out(move job: Rework, s: ms_score.Score, mut l: Layout) -> Vec<bool> {
+    let old = [l.page_marks(i) for i in 0..l.pages.len()]
+    job.co.redo(s, mut l, std.mem.take(mut job.flow), job.from, job.to, std.mem.take(mut job.drafts))
+    let ready = job.co.finish(s, mut l)
     let out: Vec<bool> = []
     if l.mode is .System {
         let marks = l.page_marks(0)
@@ -74,10 +128,11 @@ priv fn Layout.extents(l: Layout) -> Vec<(u64, u64)> {
     out
 }
 
-/// Makes the systems with bars `from..=to` anew, and those around them that this changes. `flow` is the score's now.
-fn Composer.redo(co: Composer, s: ms_score.Score, mut l: Layout, move flow: Vec<Flow>, from: u64, to: u64) {
-    let n = flow.len()
-    let whole = n == l.flow.len()
+/// Systems past the last change that may be needed.
+priv const AHEAD: u64 = 2
+
+/// The bars that have to be looked at again when `from..=to` have changed.
+priv fn Composer.reach_of(co: Composer, s: ms_score.Score, l: Layout, flow: [Flow], from: u64, to: u64) -> (u64, u64) {
     let first = from
     let last = to
     for (a, b) in l.extents() {
@@ -98,25 +153,45 @@ fn Composer.redo(co: Composer, s: ms_score.Score, mut l: Layout, move flow: Vec<
         first -= 1
         if !l.flow[first].frame { break }
     }
-    while last + 1 < n {
+    while last + 1 < flow.len() {
         last += 1
         if !flow[last].frame { break }
     }
-    // Systems past the last change that may be needed.
-    let ahead: u64 = 2
+    (first, last)
+}
+
+/// Systems are made anew from the `k`th on, which starts with bar `start`, and up to bar `end`; for that, bars
+/// `lo..hi` are.
+@derive(Copy)
+priv struct Window { k: u64, start: u64, end: u64, lo: u64, hi: u64 }
+
+/// The window for bars `first..=last` and `ahead` systems after them, of a score with `n` bars now.
+priv fn Layout.window(l: Layout, first: u64, last: u64, ahead: u64, n: u64) -> Window {
+    // Go back to a system that found nothing but its first bar tried before, and not one that has changed.
+    let k = l.system_of(first.to_u32())
+    while k > 0 && (l.systems[k - 1].tried > first || l.systems[k - 1].tried > l.systems[k].first + 1) { k -= 1 }
+    let start = l.systems[k].first
+    let end = if n == l.flow.len() && last + 1 < n { l.systems[std.num.min(l.system_of(last.to_u32()) + ahead, l.systems.len() - 1)].last } else { n }
+    let (lo, hi) = (start, end)
+    for (a, b) in l.extents() {
+        if a >= end || b < start { continue }
+        lo = std.num.min(lo, a)
+        hi = std.num.max(hi, std.num.min(b + 1, n))
+    }
+    Window { k, start, end, lo, hi }
+}
+
+/// Makes the systems with bars `from..=to` anew, and those around them that this changes. `flow` is the score's now.
+/// `drafts` may have the bars that are needed first.
+fn Composer.redo(co: Composer, s: ms_score.Score, mut l: Layout, move flow: Vec<Flow>, from: u64, to: u64, move drafts: Vec<Bar>) {
+    let n = flow.len()
+    let whole = n == l.flow.len()
+    let (first, last) = co.reach_of(s, l, flow, from, to)
+    let ahead = AHEAD
     loop {
-        // Go back to a system that found nothing but its first bar tried before, and not one that has changed.
-        let k = l.system_of(first.to_u32())
-        while k > 0 && (l.systems[k - 1].tried > first || l.systems[k - 1].tried > l.systems[k].first + 1) { k -= 1 }
-        let start = l.systems[k].first
-        let end = if whole && last + 1 < n { l.systems[std.num.min(l.system_of(last.to_u32()) + ahead, l.systems.len() - 1)].last } else { n }
-        let (lo, hi) = (start, end)
-        for (a, b) in l.extents() {
-            if a >= end || b < start { continue }
-            lo = std.num.min(lo, a)
-            hi = std.num.max(hi, std.num.min(b + 1, n))
-        }
-        let new = co.prepare(s, flow.clone(), lo, hi)
+        let w = l.window(first, last, ahead, n)
+        let (k, start, end) = (w.k, w.start, w.end)
+        let new = co.prepare(s, flow.clone(), w.lo, w.hi, std.mem.take(mut drafts))
         new.ready = end
         let early = first
         for (a, b) in new.extents() {
@@ -174,6 +249,8 @@ fn Composer.redo(co: Composer, s: ms_score.Score, mut l: Layout, move flow: Vec<
         new.measure_reach()
         new.ready = n
         co.fill_systems(s, mut new, k, made)
+        // For their headers and footers, and how they were filled.
+        new.pages = std.mem.take(mut l.pages)
         l = move new
         return
     }
