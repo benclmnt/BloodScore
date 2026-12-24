@@ -8,7 +8,7 @@
 # A case is all lines of the spec with the same NAME. Scores whose *unedited* save already differs are skipped: that
 # is for `compare.sh mscx`. References are cached in reference/cache/edits by the case and the code of
 # runner.js it runs.
-# Edits MuseScore itself crashes on are skipped. Exit 0 only if every other pair matches. Report: out/report-edits.txt; diffs: out/diff/edits/CASE/NAME.diff
+# Edits MuseScore itself crashes on are skipped. Exit 0 only if every other pair matches. Report: out/report-edits.txt (with -c, out/report-edits-CASE.txt); diffs: out/diff/edits/CASE/NAME.diff
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 CACHE="$REFERENCE/cache/edits"; CUR="$ROOT/out/cur/edits"; DIFF="$ROOT/out/diff/edits"; RUNNER="$ROOT/tools/edits/runner.js"
@@ -89,7 +89,7 @@ main() {
   trap 'rm -rf "$SPECS" "$PROFILE"' EXIT
   # A build during the run changes nothing.
   cp "$BSCORE" "$SPECS/bscore"; export BSCORE="$SPECS/bscore"
-  mkdir -p "$PROFILE" "$CUR/plain" "$DIFF" "$REFERENCE/cache/mscx"; rm -rf "${CUR:?}"/* "${DIFF:?}"/*; mkdir -p "$CUR/plain"
+  mkdir -p "$PROFILE" "$CUR/plain" "$DIFF" "$REFERENCE/cache/mscx"
   grep -vE '^[[:space:]]*(#|$)' "$spec" | awk -v d="$SPECS" -v only="$only" 'only == "" || $1 == only {print > (d "/" $1 ".edit")}'
   local actions=""
   for a in "$SPECS"/*.edit; do
@@ -100,13 +100,14 @@ main() {
         /^var OPS/ {ops = 1} ops && /^}/ {ops = 0; skip = 0}
         ops && /^    "/ {split($0, q, "\""); skip = !(q[2] in used)} !skip' "$a" "$RUNNER"
     } | shasum | cut -c1-16 > "$SPECS/$c.id"
-    mkdir -p "$CACHE/$(cat "$SPECS/$c.id")" "$CUR/$c" "$DIFF/$c"
+    # Only the cases of this run start afresh, so the diffs of the others stay.
+    rm -rf "${CUR:?}/$c" "${DIFF:?}/$c"; mkdir -p "$CACHE/$(cat "$SPECS/$c.id")" "$CUR/$c" "$DIFF/$c"
     { printf 'var SPEC = %s;\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))' < "$a")"; cat "$RUNNER"; } > "$PROFILE/$c.js"
     actions="$actions${actions:+, }{ \"code\": \"$c\", \"path\": \"$c.js\" }"
   done
   printf '{ "uri": "musescore://extensions/%s", "type": "macros", "title": "muse edit cases", "version": "1", "apiversion": 1, "actions": [ %s ] }\n' \
     "$EXT" "$actions" > "$PROFILE/manifest.json"
-  local jobs="${JOBS:-1}" report="$ROOT/out/report-edits.txt" every=1
+  local jobs="${JOBS:-1}" report="$ROOT/out/report-edits${only:+-$only}.txt" every=1
   [ $# -gt 0 ] || { set -- "$REFERENCE/src/vtest/scores"; every="${EVERY:-8}"; }
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
