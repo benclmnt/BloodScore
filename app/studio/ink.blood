@@ -19,12 +19,12 @@ pub extern service InkHost {
     /// Gives `count` marks of a page from `first` on another colour.
     fn tint(id: u64, first: u64, count: u64, color: u32) = "studio_ink_tint"
     fn drop_page(id: u64) = "studio_ink_drop"
-    /// Sizes the textures pages are drawn into; 0 on failure. Then bind each `target`.
-    fn resize(w: u32, h: u32) -> u32 = "studio_ink_resize"
-    fn target(slot: u32) -> u64 = "studio_ink_target"
+    /// Sizes the textures of a sheet; 0 on failure. Then bind each `target`.
+    fn resize(sheet: u32, w: u32, h: u32) -> u32 = "studio_ink_resize"
+    fn target(sheet: u32, slot: u32) -> u64 = "studio_ink_target"
     /// Draws `ids` at `places` (x, y, width, height in pixels); returns the slot that shows the result.
     /// `over` goes on top, in pixels.
-    fn render(scale: f32, colors: [u32], ids: [u64], places: [f32], over: [Mark]) -> u32 = "studio_ink_render"
+    fn render(sheet: u32, scale: f32, colors: [u32], ids: [u64], places: [f32], over: [Mark]) -> u32 = "studio_ink_render"
     fn gpu_us() -> u32 = "studio_ink_gpu_us"
 }
 
@@ -389,59 +389,87 @@ pub fn show_page(mut g: Glyphs, id: u64, p: ms_draw.Painter, drawn: Vec<ms_layou
 
 pub fn page_id(doc: u64, page: u64) -> u64 { (doc << 32) | page }
 
-/// The texture that shows the score, in points. It is at least as large as the score view, whose edges cut it.
+/// The texture that shows pages, in points. It is at least as large as its view, whose edges cut it.
 @derive(Copy)
 pub struct Sheet { pub slot: u32 = 0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+/// Those of the score view and of the navigator.
+@derive(Copy)
+pub struct Sheets { pub score: Sheet = Sheet {}, pub nav: Sheet = Sheet {} }
 
 /// Textures grow in steps this big, so dragging the window's edge seldom makes new ones.
 priv const SHEET_STEP: u32 = 512
 /// How many textures take turns (`TARGETS` in `mac/ink_mac.m`).
-priv const SHEETS: u32 = 3
+priv const TURNS: u32 = 3
 
-/// Pixels the score view needs, rounded up to whole steps.
-pub fn sheet_size(s: App) -> (u32, u32) {
-    let r = s.score_rect()
+/// Pixels a view needs, rounded up to whole steps.
+fn sheet_size(s: App, r: ui.Rect) -> (u32, u32) {
     let up = SHEET_STEP.to_f32()
     ((r.w * s.win.scale / up).ceil().to_u32() * SHEET_STEP, (r.h * s.win.scale / up).ceil().to_u32() * SHEET_STEP)
 }
 
-/// Draws the shown score's visible pages; the slot is 0 when there is nothing to show.
-pub fn draw_ink(s: App, sheet: Sheet) -> Sheet needs { InkHost } {
-    if sheet.w <= 0.0 || s.page != .Score || s.active >= s.docs.len() || !s.docs[s.active].view.is_ready() { return Sheet {} }
-    let view = s.docs[s.active].view
+/// Draws the shown score's visible pages, here and in the navigator; a slot is 0 when there is nothing to show.
+pub fn draw_ink(s: App, sheets: Sheets) -> Sheets needs { InkHost } {
+    if s.page != .Score || s.active >= s.docs.len() { return Sheets {} }
+    let d: view Doc = s.docs[s.active]
     let k = s.win.scale.to_f64()
-    let ids: Vec<u64> = []
-    let places: Vec<f32> = []
-    let (lo, hi) = view.canvas.pages_in(view.visible())
-    for i in lo..hi {
-        let r = view.canvas.page_rect(i)
-        let at = view.from_logical(ms_geom.Point { x: r.x, y: r.y })
-        ids.push(page_id(s.docs[s.active].shown_id(), i))
-        // Whole pixels keep a page looking the same while it scrolls.
-        for v in [(at.x * k).round(), (at.y * k).round(), r.w * view.scale * k, r.h * view.scale * k] { places.push(v.to_f32()) }
-    }
-    if s.writing is .Some(w) && w.sheet() is .Some((page, id)) {
-        let r = view.canvas.page_rect(page)
-        let at = view.from_logical(ms_geom.Point { x: r.x, y: r.y })
-        ids.push(id)
+    let out = Sheets {}
+    if sheets.score.w > 0.0 && d.view.is_ready() {
+        let shown = Shown { view: d.view, k }
+        shown.add_pages(d)
         // Without a size it has no paper.
-        for v in [(at.x * k).round(), (at.y * k).round(), 0.0, 0.0] { places.push(v.to_f32()) }
+        if s.writing is .Some(w) && w.sheet() is .Some((page, id)) { shown.add(id, d.view.canvas.page_rect(page).top_left(), 0.0, 0.0) }
+        out.score = shown.render(0, s.prefs.dark, overlay(d, s.play, if s.carry is .Some(c) { c.over } else { .None }, s.writing, k), sheets.score)
     }
-    let slot = InkHost.render((view.scale * k).to_f32(), [rgba(0xff000000 | canvas_color(s.prefs.dark)), PAPER], ids, places, overlay(s.docs[s.active], s.play, if s.carry is .Some(c) { c.over } else { .None }, s.writing, k))
-    Sheet { slot, ..sheet }
+    let small = s.nav_view()
+    if sheets.nav.w > 0.0 && small.is_ready() {
+        let shown = Shown { view: small, k }
+        shown.add_pages(d)
+        out.nav = shown.render(1, s.prefs.dark, [], sheets.nav)
+    }
+    out
 }
 
-/// Makes and binds textures when the score view outgrew them; true when they changed.
-pub fn fit_sheet(mut w: ui.Window, s: App, mut sheet: Sheet) -> bool needs { InkHost, ui.WindowHost, ui.MacUnsafeHost } {
-    let (pw, ph) = sheet_size(s)
+/// The pages to draw for a view, and where, `k` pixels to a point.
+priv struct Shown { view: Viewport, k: f64, ids: Vec<u64> = [], places: Vec<f32> = [] }
+
+priv fn Shown.add_pages(mut x: Shown, d: Doc) {
+    let (lo, hi) = x.view.canvas.pages_in(x.view.visible())
+    for i in lo..hi {
+        let r = x.view.canvas.page_rect(i)
+        x.add(page_id(d.shown_id(), i), r.top_left(), r.w, r.h)
+    }
+}
+
+priv fn Shown.add(mut x: Shown, id: u64, p: ms_geom.Point, w: f64, h: f64) {
+    let at = x.view.from_logical(p)
+    let scale = x.view.scale * x.k
+    x.ids.push(id)
+    // Whole pixels keep a page looking the same while it scrolls.
+    for v in [(at.x * x.k).round(), (at.y * x.k).round(), w * scale, h * scale] { x.places.push(v.to_f32()) }
+}
+
+priv fn Shown.render(x: Shown, sheet: u32, dark: bool, over: [Mark], onto: Sheet) -> Sheet needs { InkHost } {
+    let slot = InkHost.render(sheet, (x.view.scale * x.k).to_f32(), [rgba(0xff000000 | canvas_color(dark)), PAPER], x.ids, x.places, over)
+    Sheet { slot: if slot == 0 { 0 } else { sheet * TURNS + slot }, ..onto }
+}
+
+/// Makes and binds textures when a view outgrew them; true when any changed.
+pub fn fit_sheets(mut w: ui.Window, s: App, mut sheets: Sheets) -> bool needs { InkHost, ui.WindowHost, ui.MacUnsafeHost } {
+    let score = fit_sheet(mut w, s, 0, s.score_rect(), mut sheets.score)
+    fit_sheet(mut w, s, 1, s.nav_rect(), mut sheets.nav) || score
+}
+
+priv fn fit_sheet(mut w: ui.Window, s: App, sheet: u32, r: ui.Rect, mut now: Sheet) -> bool needs { InkHost, ui.WindowHost, ui.MacUnsafeHost } {
+    let (pw, ph) = sheet_size(s, r)
     let (tw, th) = (pw.to_f32() / s.win.scale, ph.to_f32() / s.win.scale)
-    if pw == 0 || ph == 0 || tw == sheet.w && th == sheet.h || InkHost.resize(pw, ph) == 0 { return false }
-    for slot in 1..=SHEETS {
-        if ui.ExternalSlot.new(slot) is .Some(at) {
-            if !w.bind_external(at, .MetalTexture, InkHost.target(slot), true) { return false }
+    if pw == 0 || ph == 0 || tw == now.w && th == now.h || InkHost.resize(sheet, pw, ph) == 0 { return false }
+    for slot in 1..=TURNS {
+        if ui.ExternalSlot.new(sheet * TURNS + slot) is .Some(at) {
+            if !w.bind_external(at, .MetalTexture, InkHost.target(sheet, slot), true) { return false }
         }
     }
-    sheet = Sheet { w: tw, h: th }
+    now = Sheet { w: tw, h: th }
     true
 }
 

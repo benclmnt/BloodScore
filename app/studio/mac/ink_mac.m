@@ -133,12 +133,16 @@ static NSMutableDictionary<NSNumber *, StudioPage *> *g_pages;
 static NSMutableDictionary<NSNumber *, id<MTLTexture>> *g_pictures;
 enum { PICTURE = 6, MOST_PIXELS = 16384 };
 // Textures take turns, so none is drawn into while a window frame that shows it is on the GPU.
-enum { TARGETS = 3 };
-static id<MTLTexture> g_targets[TARGETS], g_views[TARGETS];
-static uint32_t g_turn;
+enum { TARGETS = 3, SHEETS = 2 };
+// What pages are drawn into: the score view, and the navigator.
+static struct {
+    __strong id<MTLTexture> targets[TARGETS], views[TARGETS];
+    uint32_t turn;
+    __strong NSData *last;   // the arguments of the last render
+    uint64_t seen;           // `g_changes` then
+} g_sheets[SHEETS];
+static uint64_t g_changes = 1;   // counts changes of pages and glyphs
 static uint32_t g_gpu_us;
-static NSData *g_last;          // the arguments of the last render
-static bool g_changed = true;   // a page or glyph changed since then
 
 static bool start_gpu(void) {
     if (g_pipe_state) return true;
@@ -173,7 +177,7 @@ static id<MTLBuffer> buffer(const void *p, uint64_t len) {
 void studio_ink_glyphs(const uint32_t *words, uint64_t n) {
     if (!start_gpu()) return;
     g_glyphs = buffer(words, n * 4);
-    g_changed = true;
+    g_changes++;
 }
 
 void studio_ink_page(uint64_t num, const Mark *marks, uint64_t n, const uint32_t *words, uint64_t word_count) {
@@ -186,7 +190,7 @@ void studio_ink_page(uint64_t num, const Mark *marks, uint64_t n, const uint32_t
     for (uint32_t i = 0; i < n; i++) if (marks[i].kind == PICTURE) [pictures appendBytes:&i length:4];
     p->pictures = pictures;
     g_pages[@(num)] = p;
-    g_changed = true;
+    g_changes++;
 }
 
 void studio_ink_picture(uint64_t num, uint32_t w, uint32_t h, const uint8_t *rgba, uint64_t len) {
@@ -209,7 +213,7 @@ void studio_ink_picture(uint64_t num, uint32_t w, uint32_t h, const uint8_t *rgb
             [cmd commit];   // the queue draws pages after it
         }
         g_pictures[@(num)] = t;
-        g_changed = true;
+        g_changes++;
     }
 }
 
@@ -218,36 +222,36 @@ void studio_ink_tint(uint64_t num, uint64_t first, uint64_t count, uint32_t colo
     if (!p || first + count > p->count) return;
     Mark *marks = p->marks.contents;   // no render is under way: each one is waited for
     for (uint64_t i = first; i < first + count; i++) marks[i].color = color;
-    g_changed = true;
+    g_changes++;
 }
 
 void studio_ink_drop(uint64_t num) {
     [g_pages removeObjectForKey:@(num)];
     [g_pictures removeObjectForKey:@(num)];
-    g_changed = true;
+    g_changes++;
 }
 
 // Makes the textures `w` by `h`; false when that fails.
-uint32_t studio_ink_resize(uint32_t w, uint32_t h) {
-    if (!w || !h || !start_gpu()) return 0;
+uint32_t studio_ink_resize(uint32_t sheet, uint32_t w, uint32_t h) {
+    if (sheet >= SHEETS || !w || !h || !start_gpu()) return 0;
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
     d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
     d.storageMode = MTLStorageModePrivate;
     for (int i = 0; i < TARGETS; i++) {
-        g_targets[i] = [g_dev newTextureWithDescriptor:d];
-        g_views[i] = [g_targets[i] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
-        if (!g_views[i]) return 0;
+        g_sheets[sheet].targets[i] = [g_dev newTextureWithDescriptor:d];
+        g_sheets[sheet].views[i] = [g_sheets[sheet].targets[i] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+        if (!g_sheets[sheet].views[i]) return 0;
     }
-    g_changed = true;
+    g_sheets[sheet].seen = 0;
     return 1;
 }
 
 // The texture shown at slot `slot` (from 1) as the pointer `ui.Window.bind_external` takes.
-uint64_t studio_ink_target(uint32_t slot) {
-    return slot >= 1 && slot <= TARGETS ? (uint64_t)(uintptr_t)(__bridge void *)g_views[slot - 1] : 0;
+uint64_t studio_ink_target(uint32_t sheet, uint32_t slot) {
+    return sheet < SHEETS && slot >= 1 && slot <= TARGETS ? (uint64_t)(uintptr_t)(__bridge void *)g_sheets[sheet].views[slot - 1] : 0;
 }
 
-// Microseconds the GPU spent on the last render, once.
+// Microseconds the GPU spent on renders since the last call.
 uint32_t studio_ink_gpu_us(void) {
     uint32_t us = g_gpu_us;
     g_gpu_us = 0;
@@ -280,19 +284,19 @@ static void draw_page(id<MTLRenderCommandEncoder> enc, Place place, StudioPage *
 
 // Colours: behind the pages, paper. Returns the slot that shows the result: the last one if nothing changed,
 // 0 on failure.
-uint32_t studio_ink_render(float scale, const uint32_t *colors, uint64_t color_len,
+uint32_t studio_ink_render(uint32_t sheet, float scale, const uint32_t *colors, uint64_t color_len,
                            const uint64_t *ids, uint64_t id_len, const float *places, uint64_t place_len,
                            const Mark *over, uint64_t over_len) {
-    if (color_len < 2 || place_len < id_len * 4 || !g_views[0]) return 0;
+    if (sheet >= SHEETS || color_len < 2 || place_len < id_len * 4 || !g_sheets[sheet].views[0]) return 0;
     @autoreleasepool {
         NSMutableData *now = [NSMutableData dataWithBytes:&scale length:4];
         [now appendBytes:colors length:8];
         [now appendBytes:ids length:id_len * 8];
         [now appendBytes:places length:place_len * 4];
         if (over_len) [now appendBytes:over length:over_len * sizeof(Mark)];
-        if (!g_changed && [now isEqualToData:g_last]) return g_turn + 1;
-        g_turn = (g_turn + 1) % TARGETS;
-        id<MTLTexture> target = g_targets[g_turn];
+        if (g_sheets[sheet].seen == g_changes && [now isEqualToData:g_sheets[sheet].last]) return g_sheets[sheet].turn + 1;
+        uint32_t turn = g_sheets[sheet].turn = (g_sheets[sheet].turn + 1) % TARGETS;
+        id<MTLTexture> target = g_sheets[sheet].targets[turn];
         float w = (float)target.width, h = (float)target.height;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         pass.colorAttachments[0].texture = target;
@@ -319,9 +323,9 @@ uint32_t studio_ink_render(float scale, const uint32_t *colors, uint64_t color_l
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];   // the window's queue samples the texture next
-        g_last = now;
-        g_changed = false;
-        g_gpu_us = (uint32_t)((cmd.GPUEndTime - cmd.GPUStartTime) * 1e6);
-        return cmd.status == MTLCommandBufferStatusCompleted ? g_turn + 1 : 0;
+        g_sheets[sheet].last = now;
+        g_sheets[sheet].seen = g_changes;
+        g_gpu_us += (uint32_t)((cmd.GPUEndTime - cmd.GPUStartTime) * 1e6);
+        return cmd.status == MTLCommandBufferStatusCompleted ? turn + 1 : 0;
     }
 }
