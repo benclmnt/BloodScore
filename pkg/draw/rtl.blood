@@ -208,16 +208,22 @@ priv fn same_item(next: PositionedGlyph, g: PositionedGlyph) -> bool {
 // morx leaves deleted components in the buffer until after kerning.
 // Letter ligatures skip points; separate point ligatures (shadda with
 // a vowel) match the consecutive marks themselves.
-priv const AAT_POINT: u8 = 16
+priv const LIGATURE_MARK: u8 = 16
 priv const AAT_DELETED: u16 = 65535
+
+// The high two flag bits identify the component before a skipped
+// mark. Zero means the last component (or an unligated base).
+priv const COMPONENT_SHIFT: u8 = 6
 
 priv fn next_component(run: [PositionedGlyph], at: u64, skip: bool) -> u64 {
     let next = at + 1
-    if skip { while next < run.len() && run[next].flags & AAT_POINT != 0 { next += 1 } }
+    if skip {
+        while next < run.len() && run[next].flags & LIGATURE_MARK != 0 && same_item(run[next], run[at]) { next += 1 }
+    }
     next
 }
 
-priv fn item_ligatures(data: str, pairs: u64, latin: bool, engine: u8, first: u64, mut run: Vec<PositionedGlyph>) {
+priv fn item_ligatures(data: str, pairs: u64, latin: bool, ignore_marks: bool, engine: u8, first: u64, mut run: Vec<PositionedGlyph>) {
     let n = unpack(data, pairs, 2)
     let triples = pairs + 2 + n * 9
     let m = unpack(data, triples, 2)
@@ -228,7 +234,7 @@ priv fn item_ligatures(data: str, pairs: u64, latin: bool, engine: u8, first: u6
     let pos = first
     while pos < run.len() {
         let g = run[pos]
-        let skip = engine != 0 && g.flags & AAT_POINT == 0
+        let skip = ignore_marks && g.flags & LIGATURE_MARK == 0
         let second = next_component(run, pos, skip)
         pos += 1
         if (latin || g.level & 1 != 0) && g.fallback == engine && g.id != AAT_DELETED && second < run.len() && same_item(run[second], g) {
@@ -240,12 +246,13 @@ priv fn item_ligatures(data: str, pairs: u64, latin: bool, engine: u8, first: u6
                 let three = (key << 18) | run[third].id.to_u64()
                 // Four packed row numbers exceed 64 bits. Arial has just
                 // three such ligatures, two sharing the first three rows.
-                if q != 0 && third + 1 < run.len() && same_item(run[third + 1], g) {
+                let fourth = next_component(run, third, skip)
+                if q != 0 && fourth < run.len() && same_item(run[fourth], g) {
                     for i in 0..q {
                         let at = quads + 2 + 15 * i
-                        if unpack(data, at, 9) == three && unpack(data, at + 9, 3) == run[third + 1].id.to_u64() {
+                        if unpack(data, at, 9) == three && unpack(data, at + 9, 3) == run[fourth].id.to_u64() {
                             entry = at + 12
-                            last = third + 1
+                            last = fourth
                             break
                         }
                     }
@@ -262,13 +269,32 @@ priv fn item_ligatures(data: str, pairs: u64, latin: bool, engine: u8, first: u6
             if entry < data.len() {
                 g.id = unpack(data, entry, 3).to_u16()
                 g.end = run[last].end
-                if engine == 0 { pos = last + 1 } else {
+                if engine != 0 {
                     run[second].id = AAT_DELETED
                     run[last].id = AAT_DELETED
                     if skip {
                         let past = next_component(run, last, true)
                         for i in pos..past { run[i].start = g.start; run[i].end = g.end }
                     }
+                } else if !skip { pos = last + 1 } else {
+                    // Compact the skipped marks after their new base,
+                    // keeping their component numbers for GPOS. Trailing
+                    // marks belong to the same cluster, component zero.
+                    let past = next_component(run, last, true)
+                    run[used] = g
+                    used += 1
+                    let component: u8 = 1
+                    for i in pos..past {
+                        let mark = run[i]
+                        if mark.flags & LIGATURE_MARK == 0 { component += 1; continue }
+                        if i < last { mark.flags |= component << COMPONENT_SHIFT }
+                        mark.start = g.start
+                        mark.end = g.end
+                        run[used] = mark
+                        used += 1
+                    }
+                    pos = past
+                    continue
                 }
             }
         }
@@ -466,7 +492,15 @@ priv fn itemize(data: str, face: FaceIndex, fm: FontMetrics, text: str, mut char
         if first != 0 { run[from].flags |= SCRIPT_BREAK }
         first = limit
     }
-    if bidi || latin { item_ligatures(data, split + 2 + 9 * count, latin, 0, 0, mut run) }
+    if bidi || latin { item_ligatures(data, split + 2 + 9 * count, latin, false, 0, 0, mut run) }
+    if bidi && face.ignore_marks != 0 {
+        for g in mut run {
+            if g.fallback == 0 && g.id.to_u64() < face.glyphs && signed_metric(data, g.id.to_u64() * GLYPH_BYTES + 6) < 0.0 {
+                g.flags |= LIGATURE_MARK
+            }
+        }
+        item_ligatures(data, face.ignore_marks.to_u64(), false, true, 0, 0, mut run)
+    }
     if hebrew { hebrew_items(fm.index, mut run) }
     true
 }
@@ -509,13 +543,13 @@ priv fn bidi_item(data: str, face: FaceIndex, text: str, mut chars: Vec<Scalar>,
                 while pos < limit && chars[pos].fallback == c.fallback {
                     let letter = chars[pos]
                     let id = joined(forms, 0, letter.fallback_row.to_u64(), letter.join)
-                    let flags: u8 = if letter.order != 0 { AAT_POINT } else { 0 }
+                    let flags: u8 = if letter.order != 0 { LIGATURE_MARK } else { 0 }
                     run.push(PositionedGlyph { id, flags, level: c.level, fallback: c.fallback, script: c.script, x: 0.0, start: letter.start, end: letter.end })
                     pos += 1
                 }
                 // No decomposition table in these AAT faces. Required
                 // ligatures use the just-substituted joining forms.
-                item_ligatures(forms, 4 + 12 * unpack(forms, 0, 2), false, c.fallback, begin, mut run)
+                item_ligatures(forms, 4 + 12 * unpack(forms, 0, 2), false, true, c.fallback, begin, mut run)
                 kern_aat(arabic_kern(c.fallback - FIRST_OUTLINE), begin, mut run)
                 continue
             }

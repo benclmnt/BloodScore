@@ -458,7 +458,7 @@ def bidi_data(codes, pack):
 
 def item_features(font, cmap):
     forms = defaultdict(dict)
-    split, ligs = {}, {}
+    split, ligs, skipping = {}, {}, {}
     for i, feature in enumerate(['fina', 'init', 'medi'], 1):
         for lookup in lookups(font, 'GSUB', {feature}, {'arab'}):
             for sub in lookup.SubTable:
@@ -470,15 +470,15 @@ def item_features(font, cmap):
     def rules(features, scripts):
         for lookup in lookups(font, 'GSUB', features, scripts):
             for table in lookup.SubTable:
-                yield getattr(table, 'ExtSubTable', table)
+                yield getattr(table, 'ExtSubTable', table), bool(lookup.LookupFlag & 8)
 
     tables = list(rules({'ccmp', 'rlig', 'liga'}, {'hebr', 'arab'}))
     latin = list(rules({'ccmp'}, {'latn'}))
-    has_expansions = any(sub.LookupType == 2 for sub in latin)
+    has_expansions = any(sub.LookupType == 2 for sub, _ in latin)
     if has_expansions:
         assert not tables and not forms  # the two sets have different direction gates
         tables = latin
-    for sub in tables:
+    for sub, ignore_marks in tables:
         if sub.LookupType == 2:
             for g, pair in sub.mapping.items():
                 assert len(pair) == 2
@@ -486,9 +486,12 @@ def item_features(font, cmap):
         for g, values in getattr(sub, 'ligatures', {}).items():
             for lig in values:
                 assert 1 <= len(lig.Component) <= 3
-                ligs[g, *lig.Component] = lig.LigGlyph
+                # Arabic ccmp combines the vowel marks themselves before
+                # rlig/liga scan past those marks to join their bases.
+                target = skipping if ignore_marks else ligs
+                target[g, *lig.Component] = lig.LigGlyph
     first_split = min(c for c, g in cmap.items() if g in split) if has_expansions else None
-    return (forms, split, ligs), first_split
+    return (forms, split, ligs), first_split, skipping
 
 
 def item_tables(features, idx, pack):
@@ -496,15 +499,15 @@ def item_tables(features, idx, pack):
     def table(rows):
         records = sorted(tuple(idx[g] for g in seq) for seq in rows)
         return pack(len(records), 2) + ''.join(pack(i, 3) for row in records for i in row)
-    return (table((g, *(alts.get(i, g) for i in (1, 2, 3))) for g, alts in forms.items())
-            + table((g, *pair) for g, pair in split.items())
-            + table((*key, g) for key, g in ligs.items() if len(key) == 2)
-            + table((*key, g) for key, g in ligs.items() if len(key) == 3)
-            + table((*key, g) for key, g in ligs.items() if len(key) == 4))
+    prefix = ''
+    if forms is not None:
+        prefix = (table((g, *(alts.get(i, g) for i in (1, 2, 3))) for g, alts in forms.items())
+                  + table((g, *pair) for g, pair in split.items()))
+    return prefix + ''.join(table((*key, g) for key, g in ligs.items() if len(key) == n) for n in (2, 3, 4))
 
 
 def mark_tables(font, pack, signed):
-    """GPOS mark-to-base and mark-to-mark. Preserve lookup order: FreeSerif's
+    """GPOS mark-to-base, mark-to-ligature and mark-to-mark. Preserve lookup order: FreeSerif's
     Cyrillic mark-to-base can override an earlier mark-to-mark attachment.
     Keep shared anchor classes rather than materializing all pairs.
     """
@@ -521,20 +524,29 @@ def mark_tables(font, pack, signed):
             masks[id(lookup)] |= 1 << i
     tables = []
     for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, set(MARK_SCRIPTS)):
-        # Arial also has contextual positioning and mark-to-ligature
-        # lookups. Neither encodes a direct (parent, mark) anchor pair.
-        if lookup.LookupType in (5, 8):
+        if lookup.LookupType == 8:  # contextual positioning
             continue
-        assert lookup.LookupType in (4, 6) and lookup.LookupFlag & 0xff in (0, 1, 7, 16)
+        assert lookup.LookupType in (4, 5, 6) and lookup.LookupFlag & 0xff in (0, 1, 7, 16)
         stacked = lookup.LookupType == 6
         filtered = bool(lookup.LookupFlag & 16)
+        ligature = lookup.LookupType == 5
         for sub in lookup.SubTable:
             if stacked:
                 children = list(zip(sub.Mark1Coverage.glyphs, sub.Mark1Array.MarkRecord))
                 parents = list(zip(sub.Mark2Coverage.glyphs, (r.Mark2Anchor for r in sub.Mark2Array.Mark2Record)))
             else:
                 children = list(zip(sub.MarkCoverage.glyphs, sub.MarkArray.MarkRecord))
-                parents = list(zip(sub.BaseCoverage.glyphs, (r.BaseAnchor for r in sub.BaseArray.BaseRecord)))
+                if ligature:
+                    # The default is the last component, including for
+                    # an explicit presentation form without GSUB history.
+                    parents = []
+                    for g, attach in zip(sub.LigatureCoverage.glyphs, sub.LigatureArray.LigatureAttach):
+                        assert 1 <= len(attach.ComponentRecord) <= 4
+                        for i, record in enumerate(attach.ComponentRecord, 1):
+                            part = 0 if i == len(attach.ComponentRecord) else i
+                            parents.append(((font.getGlyphID(g) << 2) | part, record.LigatureAnchor))
+                else:
+                    parents = list(zip(sub.BaseCoverage.glyphs, (r.BaseAnchor for r in sub.BaseArray.BaseRecord)))
             for cls in range(sub.ClassCount):
                 marks = [(g, r.MarkAnchor) for g, r in children if r.Class == cls]
                 bases = [(g, anchors[cls]) for g, anchors in parents if anchors[cls]]
@@ -544,9 +556,10 @@ def mark_tables(font, pack, signed):
                     # SF Hebrew's mkmk filter is exactly its parent set.
                     coverage = font['GDEF'].table.MarkGlyphSetsDef.Coverage[lookup.MarkFilteringSet]
                     assert stacked and {g for g, _ in bases} == set(coverage.glyphs)
-                tables.append(pack(2 if filtered else stacked, 1) + pack(masks[id(lookup)], 1) + pack(len(marks), 2) + pack(len(bases), 2))
+                kind = 3 if ligature else 2 if filtered else int(stacked)
+                tables.append(pack(kind, 1) + pack(masks[id(lookup)], 1) + pack(len(marks), 2) + pack(len(bases), 2))
                 for group in (marks, bases):
-                    items = sorted((font.getGlyphID(g), a) for g, a in group)
+                    items = sorted(group) if ligature and group is bases else sorted((font.getGlyphID(g), a) for g, a in group)
                     tables.append(''.join(pack(g, 3) + anchor(a) for g, a in items))
     return ''.join(tables)
 
@@ -1076,7 +1089,7 @@ def generate(module, fonts, pack, signed):
             idx.setdefault(g, i)
         alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
         extra = set(liga.values()) | set(kana.values()) | set(compositions.values()) | set(alternates.values())
-        features, first_split = ((), None) if fallback else item_features(font, cmap)
+        features, first_split, skipping = ((), None, {}) if fallback else item_features(font, cmap)
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
         bidi = not fallback and (any(features) or is_text_face(name, cmap))
@@ -1090,7 +1103,7 @@ def generate(module, fonts, pack, signed):
                 extra.update([g, *alts.values()])
             for g, pair in split.items():
                 extra.update([g, *pair])
-            for key, g in ligs.items():
+            for key, g in (*ligs.items(), *skipping.items()):
                 extra.update([*key, g])
         if name == 'Leland Text':
             # Contextual beam starts, continuations and ends are unencoded.
@@ -1181,6 +1194,9 @@ def generate(module, fonts, pack, signed):
             if first_split is not None:
                 context += f', first_split: {first_split}'
             blob += item_tables(features, idx, pack)
+            if skipping:
+                context += f', ignore_marks: {len(blob)}'
+                blob += item_tables((None, None, skipping), idx, pack)
         if bidi and 0x5d0 in cmap and 'GSUB' in font:
             rules = contextual(font, idx, pack, hebrew=True)
             if rules:
