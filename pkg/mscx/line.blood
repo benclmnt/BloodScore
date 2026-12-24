@@ -24,7 +24,6 @@ priv fn line_enum(ty: ms_score.PropType, n: i32) -> Option<str> {
     match ty {
         .PartialSpannerDirection => .Some((ms_score.PartialSpannerDirection.from_int(n) ?? return .None).name()),
         .TextPlace => .Some((ms_score.TextPlace.from_int(n) ?? return .None).name()),
-        .ChangeMethod => .Some((ms_score.ChangeMethod.from_int(n) ?? return .None).name()),
         _ => style_enum(ty, n),
     }
 }
@@ -33,6 +32,13 @@ priv fn line_enum(ty: ms_score.PropType, n: i32) -> Option<str> {
 priv fn line_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) -> bool fails { Error } {
     if s.version <= 114 && line_property114(mut r, mut s, id, tag)? { return true }
     if s.version <= 207 && old_line_property(mut r, mut s, id, tag)? { return true }
+    if (tag == "lineColor" || tag == "color") && s.kind(id).is_line() {
+        // SLine::setLineColor doesn't unstyle the tempo change's COLOR.
+        let color: ms_score.PropVal = .Color(read_color(mut r)?)
+        if s.kind(id) == .GradualTempoChange { s.put_styled(id, .Color, move color) }
+        else { s.put(id, .Color, move color) }
+        return true
+    }
     if s.kind(id) == .HarmonicMark && (tag == "beginText" || tag == "continueText") {
         // HarmonicMark::setProperty also sets m_text, the shared default
         // for both labels. The last one in the XML wins, even if empty.
@@ -66,8 +72,15 @@ priv fn line_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId,
 /// What older versions meant by the texts and hooks of a line, once all of it is read (`CompatUtils`).
 priv fn finish_line(mut s: ms_score.Score, id: ms_score.ItemId) {
     if s.kind(id) is .Pedal { finish_pedal(mut s, id) }
-    // HarmonicMark has no style or property default for the first label's offset.
-    if s.kind(id) == .HarmonicMark && !s.is_set(id, .BeginTextOffset) { s.put(id, .BeginTextOffset, .Point(ms_geom.Point {})) }
+    // TextLineBase constructor values with no corresponding property
+    // default. Apply before resetHookHeightSign, not at serialization.
+    if s.kind(id) is .HarmonicMark | .GradualTempoChange && !s.is_set(id, .BeginTextOffset) { s.put(id, .BeginTextOffset, .Point(ms_geom.Point {})) }
+    if s.kind(id) == .GradualTempoChange {
+        for pid in [ms_score.Pid.BeginHookHeight, .EndHookHeight] {
+            if !s.is_set(id, pid) { s.put(id, pid, .Sp(1.9)) }
+        }
+        if !s.is_set(id, .EndHookType) { s.put(id, .EndHookType, .Int(ms_score.HookType.None.to_int())) }
+    }
     // Hooks of lines below the staff used to point up for negative heights.
     // Read410 converts hairpin placement to direction, but that direction
     // only takes effect in layout, after resetHookHeightSign.
@@ -238,12 +251,16 @@ priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
     if early_placement(kind) && kind != .GradualTempoChange && !anchored { write_placement(mut w, s, id) }
     if kind is .Vibrato | .Pedal | .Textline { write_offset(mut w, s, id) }
     for pid in LINE_PIDS {
-        if kind == .GradualTempoChange && pid == .LineVisible { write_placement(mut w, s, id) }
+        if kind == .GradualTempoChange && pid == .LineVisible {
+            write_placement(mut w, s, id)
+            write_override(mut w, s, id, .SnapAfter)
+        }
         // SLine writes Spanner's properties after the TextLineBase block,
         // before diagonal, width, dashes and the per-system segments.
         if !own && pid == .Diagonal {
             if w.lines.missing_ends.contains(id) { w.tag("ticks", "${s.spanner(id).ticks}") }
-            write_override(mut w, s, id, .Play)
+            // TextLine::getProperty(PLAY) always returns an invalid value.
+            if kind != .Textline { write_override(mut w, s, id, .Play) }
             write_common(mut w, s, id)
             // Glissandi are diagonal unless told otherwise, and say so all the same.
             if s.get_bool(id, .Diagonal) { w.int("diagonal", 1) }
@@ -718,6 +735,55 @@ test "TWrite pedal-3: only the first staff owns the final TimeTick anchor" {
     copy.staves[0].link = 1
     copy.staves[1].link = 1
     assert !std.text.from_utf8(write_mscx(copy))?.contains("<ticks>")
+}
+
+priv fn single_line_xml(version: str, tag: str, props: str) -> str {
+    let start = "<Spanner type='$tag'><$tag>$props</$tag><next><location><fractions>1/2</fractions></location></next></Spanner>"
+    let end = "<Spanner type='$tag'><prev><location><fractions>-1/2</fractions></location></prev></Spanner>"
+    let rest = "<Rest><durationType>half</durationType></Rest>"
+    "<museScore version='$version'><Score><Part><Staff/></Part><Staff><Measure><voice>$start$rest$end$rest</voice></Measure></Staff></Score></museScore>"
+}
+
+test "TRead Trill: the subtype and the ornament edit the same symbol" {
+    let plain = read_mscx(single_line_xml("4.70", "Trill", "<placement>below</placement>"))?
+    let xml = std.text.from_utf8(write_mscx(plain))?
+    assert xml.contains("<placement>below</placement>") && !xml.contains("<Ornament>")
+    let s = read_mscx(single_line_xml("4.70", "Trill", "<subtype>upprall</subtype><Ornament><play>0</play></Ornament>"))?
+    let bytes = write_mscx(s)
+    assert std.text.from_utf8(bytes)?.split("<Ornament>").len() == 2
+    let copy = read_mscx(bytes)?
+    let sign = copy.child(copy.spanners[0], .Ornament)
+    assert copy.sym(sign) == .OrnamentUpPrall && !copy.get_bool(sign, .Play)
+}
+
+test "Read410: opt out of snapping tempo changes and hairpins, not in Read400" {
+    let cases: [(str, bool, f64); 3] = [("4.00", true, -1.9), ("4.10", false, -1.9), ("4.70", false, 1.9)]
+    for (version, snap, height) in cases {
+        let fields = "<snapAfter>0</snapAfter>"
+        let tempo = read_mscx(single_line_xml(version, "GradualTempoChange", "<placement>below</placement>$fields"))?
+        let bytes = write_mscx(tempo)
+        let xml = std.text.from_utf8(bytes)?
+        assert xml.contains("<beginTextOffset x=\"0\" y=\"0\"/>") && xml.contains("<endHookType>0</endHookType>")
+        let copy = read_mscx(bytes)?
+        let id = copy.spanners[0]
+        assert copy.get_real(id, .BeginHookHeight) == height && copy.get_real(id, .EndHookHeight) == height
+        assert copy.get_bool(id, .SnapAfter) == snap
+        let hp = read_mscx(single_line_xml(version, "HairPin", "$fields<snapBefore>0</snapBefore><veloChangeMethod>normal</veloChangeMethod>"))?
+        let saved = std.text.from_utf8(write_mscx(hp))?
+        assert !saved.contains("<veloChangeMethod>")
+        assert saved.contains("<snapAfter>0</snapAfter>") == !snap && saved.contains("<snapBefore>0</snapBefore>") == !snap
+    }
+}
+
+test "SLine color aliases in file order, TextLine has no PLAY property" {
+    let fields = "<color r='45'/><play>0</play><lineColor r='99' g='123' b='88' a='234'/>"
+    for kind in ["TextLine", "GradualTempoChange", "HairPin"] {
+        let s = read_mscx(single_line_xml("4.70", kind, fields))?
+        assert s.color(s.spanners[0]) == ms_score.Color.from_rgba(99, 123, 88, 234)
+        let saved = std.text.from_utf8(write_mscx(s))?
+        assert !saved.contains("<lineColor ") && saved.contains("<color r=\"99\"") == (kind != "GradualTempoChange")
+        assert saved.contains("<play>0</play>") == (kind != "TextLine")
+    }
 }
 
 test "TWrite tempoChangeLines-2: final TimeTick and barline share a close but reload only one line" {
