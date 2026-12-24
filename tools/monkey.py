@@ -26,6 +26,8 @@ OUTSIDE = re.compile(r'(file-|quit|restart|fullscreen|online|help|about|report|a
 VIEWS = re.compile(r'show-|view-mode|parts$|concert|toggle-mmrest')
 COMMON = ['note-input', 'select-next-measure', 'select-next-chord', 'action://notation/undo', 'action://notation/undo', 'action://notation/redo'
           , 'next-element', 'notation-select-all', 'action://notation/copy', 'action://notation/paste']
+ARROWS = ['pitch-up', 'pitch-down', 'pitch-up-octave', 'pitch-down-octave', 'notation-move-left', 'notation-move-right', 'notation-move-left-quickly'
+          , 'notation-move-right-quickly', 'next-handle']
 
 
 def actions(audit):
@@ -46,6 +48,7 @@ def sequence(seed, length, codes, audit):
         x = r.random()
         if x < .06:
             out.append(f"{r.choice(['', '', '', 'cmd-'])}haul/{r.randrange(40)}/{r.randrange(-150, 150)}/{r.randrange(-60, 60)}")
+            out += r.choices(ARROWS, k=r.randrange(5))
         elif x < .25:
             out.append(f"{r.choice(['click', 'shift-click', 'cmd-click'])}/{r.randrange(300, 900)}/{r.randrange(150, 700)}")
         elif x < .35:
@@ -66,7 +69,7 @@ def sequence(seed, length, codes, audit):
 def run(score, steps, audit):
     """What went wrong, or None."""
     if audit:
-        steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 2 + ['audit']
+        steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 3 + ['audit']
     with tempfile.TemporaryDirectory() as home:
         try:
             p = subprocess.run([STUDIO, '--shot', home + '/shot.png', '--do', ','.join(steps), score], capture_output=True, text=True, timeout=SECONDS
