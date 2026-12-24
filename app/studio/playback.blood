@@ -36,19 +36,10 @@ pub struct Lane {
     pub program: u16
 }
 
-/// From `tick` on a tick lasts `per_tick` seconds.
-@derive(Copy)
-struct Pace {
-    tick: i64
-    at: f64
-    per_tick: f64
-}
-
 /// Time against the score, repeats played out.
 pub struct Timeline {
-    priv paces: Vec<Pace> = []
+    priv tempo: ms_score.TempoMap = ms_score.TempoMap {}
     priv repeats: ms_score.RepeatList = ms_score.RepeatList {}
-    priv pauses: Vec<ms_midi.Pause> = []
     /// Seconds.
     pub end: f64 = 0.0
 }
@@ -60,34 +51,18 @@ pub struct Plan {
 }
 
 /// Seconds at a played tick; past a pause that is there.
-pub fn Timeline.seconds(t: Timeline, played: i64) -> f64 {
-    let tick = played
-    for p in t.pauses { if p.tick <= played { tick += p.duration } }
-    t.file_seconds(tick)
-}
-
-/// Seconds at a tick of the MIDI file, which has the pauses in it, and `thousandths` of one more.
-priv fn Timeline.file_seconds(t: Timeline, tick: i64, thousandths: u16 = 0) -> f64 {
-    let p = Pace { tick: 0, at: 0.0, per_tick: 0.0 }
-    for q in t.paces { if q.tick <= tick { p = q } else { break } }
-    p.at + ((tick - p.tick).to_f64() + thousandths.to_f64() / 1000.0) * p.per_tick
-}
+pub fn Timeline.seconds(t: Timeline, played: i64) -> f64 { t.repeats.seconds(t.tempo, played.to_i32()) }
 
 /// Seconds at which a tick of the written score first sounds.
 pub fn Timeline.seconds_written(t: Timeline, tick: i64) -> f64 { t.seconds(t.repeats.played(tick.to_i32()).to_i64()) }
 
 /// The tick in the written score that sounds at `at` seconds, and quarter notes per minute there.
+/// In a pause it stays where it is.
 pub fn Timeline.written(t: Timeline, at: f64) -> (i64, f64) {
-    let p = Pace { tick: 0, at: 0.0, per_tick: 60.0 / 120.0 / 480.0 }
-    for q in t.paces { if q.at <= at { p = q } else { break } }
-    let played = p.tick + ((at - p.at) / p.per_tick).to_i64()
-    // In a pause it stays where it is.
-    for x in t.pauses { if played > x.tick { played = std.num.max(x.tick, played - x.duration) } }
-    (t.repeats.written(played.to_i32()).to_i64(), 60.0 / (p.per_tick * 480.0))
+    let tick = t.repeats.written(t.repeats.tick_at(t.tempo, at))
+    (tick.to_i64(), t.tempo.tempo(tick) * t.tempo.speed * 60.0)
 }
 
-/// MIDI files name their tempo with this event.
-priv const META_TEMPO: u8 = 0x51
 /// The drum kits of a General MIDI bank, and the wood blocks the metronome strikes in them.
 const DRUM_BANK: u16 = 128
 const HIGH_BLOCK: u8 = 76
@@ -99,25 +74,8 @@ const MAX_LANES: u64 = 254
 priv fn micros(seconds: f64) -> u64 { (seconds * 1.0e6).round().to_u64() }
 
 pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { ms_midi.Error } {
-    let file = ms_midi.render(score, ms_midi.Options { expand_repeats: expand, export_rpns: false, soundfont: true })?
-    let per_quarter = file.division.to_f64()
-    let repeats = score.repeat_list(expand)
-    let time = Timeline { pauses: ms_midi.pauses_of(score, repeats), repeats: move repeats }
-    if !file.tracks.is_empty() {
-        for e in file.tracks[0].events {
-            if e.status != 0xff || e.a != META_TEMPO { continue }
-            let b = file.tracks[0].payload(e)
-            let us = (b[0].to_u64() << 16) | (b[1].to_u64() << 8) | b[2].to_u64()
-            time.paces.push(Pace { tick: e.tick, at: time.file_seconds(e.tick), per_tick: us.to_f64() / 1.0e6 / per_quarter })
-        }
-    }
-    if time.paces.is_empty() || time.paces[0].tick > 0 {
-        let _ = try time.paces.insert(0, Pace { tick: 0, at: 0.0, per_tick: 1.0 / ms_score.DEFAULT_TEMPO / per_quarter })
-        for i in 1..time.paces.len() {
-            let before = time.paces[i - 1]
-            time.paces[i].at = before.at + (time.paces[i].tick - before.tick).to_f64() * before.per_tick
-        }
-    }
+    let (file, repeats) = ms_midi.render_timed(score, ms_midi.Options { expand_repeats: expand, export_rpns: false, soundfont: true })?
+    let time = Timeline { tempo: score.tempo.clone(), repeats: move repeats }
     let plan = Plan {}
     // Lanes by what the events are rendered for; the part's first staff sets their programs up. Channels won't do: one part
     // may have drums and chord symbols on the tenth channels of two ports.
@@ -126,7 +84,8 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
     let owners = ms_midi.lane_owners(score)
     for staff in 0..file.tracks.len() {
         for e in file.tracks[staff].events {
-            if e.status == 0xff { continue }
+            // A wheel moved by a grace note before the start has no time to be heard.
+            if e.status == 0xff || e.kind() == 0xe0 && e.tick < 0 { continue }
             let lane = if known.lookup(e.lane) is .Some(l) { l } else {
                 let l = std.num.min(plan.lanes.len(), MAX_LANES - 1).to_u8()
                 if plan.lanes.len() < MAX_LANES {
@@ -139,7 +98,7 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
                 known.insert(e.lane, l)
                 l
             }
-            let at = micros(time.file_seconds(e.tick, e.subtick))
+            let at = e.score_timestamp(time.repeats, time.tempo)?.to_u64()
             if e.note_on() { plan.cues.push(Cue { at, kind: .Attack, lane, key: e.a, velocity: e.b, cents: e.tuning_cents() }) }
             else if e.note_off() { plan.cues.push(Cue { at, kind: .Release, lane, key: e.a, velocity: 0 }) }
             else if e.kind() == 0xe0 { plan.cues.push(Cue { at, kind: .Bend, lane, key: e.a, velocity: e.b }) }
@@ -684,16 +643,21 @@ test "a loop goes round on its frame" {
 }
 
 test "time follows the tempo and repeats" {
-    // One 1920-tick bar played twice at 120, then at 60.
+    // One bar played twice, its first half at 120 and the other at 60.
+    let tempo = ms_score.TempoMap {}
+    tempo.set_tempo(0, 2.0)
+    tempo.set_tempo(960, 1.0)
     let t = Timeline {
-        paces: [Pace { tick: 0, at: 0.0, per_tick: 0.5 / 480.0 }, Pace { tick: 1920, at: 2.0, per_tick: 1.0 / 480.0 }]
+        tempo: move tempo
         repeats: ms_score.RepeatList {
-            segments: [ms_score.RepeatSegment { end_tick: 1920 }, ms_score.RepeatSegment { end_tick: 1920, utick: 1920 }]
+            segments: [ms_score.RepeatSegment { end_tick: 1920 }, ms_score.RepeatSegment { end_tick: 1920, utick: 1920, utime: 3.0, time_offset: 3.0 }]
         }
     }
-    assert (t.seconds(2400) - 3.0).abs() < 1.0e-9
-    let (tick, tempo) = t.written(3.0)
-    assert tick == 480 && (tempo - 60.0).abs() < 1.0e-9
+    assert (t.seconds(2400) - 3.5).abs() < 1.0e-9
+    let (tick, tempo) = t.written(3.5)
+    assert tick == 480 && (tempo - 120.0).abs() < 1.0e-9
+    let (tick, tempo) = t.written(5.0)
+    assert tick == 1440 && (tempo - 60.0).abs() < 1.0e-9
 }
 
 test "a pause takes its time between two measures" {
@@ -706,6 +670,33 @@ test "a pause takes its time between two measures" {
     let last = plan.cues[plan.cues.len() - 1]
     assert last.at > 5000000 && last.at <= 5500000
     assert time.written(1.0).0 == 960 && time.written(3.0).0 == 1920 && time.written(4.5).0 == 2880
+}
+
+test "a dense portamento bends at the same microseconds as in the audio export, after a pause too" {
+    let a = "<Spanner type='Glissando'><Glissando><glissandoStyle>portamento</glissandoStyle></Glissando><next><location><fractions>1/4</fractions></location></next></Spanner>"
+    let b = "<Spanner type='Glissando'><prev><location><fractions>-1/4</fractions></location></prev></Spanner>"
+    let notes = "<Chord><durationType>quarter</durationType><Note><pitch>65</pitch>$a</Note></Chord><Chord><durationType>quarter</durationType><Note><pitch>71</pitch>$b</Note></Chord>"
+    let rest = "<Rest><durationType>half</durationType></Rest>"
+    let bars = "<Measure><voice><Rest><durationType>measure</durationType></Rest></voice></Measure><Measure><voice>$notes$rest</voice></Measure>"
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument id='piano'/></Part><Staff>$bars</Staff></Score></museScore>")?
+    for bpm in [120i64, 97, 45] {
+        s.tempo.set_tempo(0, bpm.to_f64() / 60.0)
+        s.tempo.set_pause(1920, 1.5)
+        let (plan, time) = plan_of(s, true)?
+        let (file, repeats) = ms_midi.render_timed(s, ms_midi.Options { soundfont: true })?
+        let theirs: Vec<u64> = []
+        for e in file.tracks[0].events { if e.kind() == 0xe0 && e.tick >= 0 { theirs.push(e.score_timestamp(repeats, s.tempo)?.to_u64()) } }
+        theirs.sort()
+        let ours = [c.at for c in plan.cues if c.kind is .Bend]
+        assert ours == theirs
+        // The curve takes a tenth of the quarter in 15 steps (`FluidSequencer::addPitchCurve`).
+        let slide = [at for at in ours if at >= (time.seconds(1920) * 1.0e6).to_u64()]
+        assert slide.len() > 16
+        for i in 0..16u64 {
+            let step = (slide[i] - slide[0]).to_f64()
+            assert (step - i.to_f64() * 400000.0 / bpm.to_f64()).abs() <= 1.0
+        }
+    }
 }
 
 test "strips turn into gains through the master" {
