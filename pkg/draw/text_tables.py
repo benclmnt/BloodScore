@@ -297,7 +297,7 @@ def bidi_data(codes, pack):
     return ''.join(result)
 
 
-def rtl_features(font):
+def item_features(font, cmap):
     forms = defaultdict(dict)
     split, ligs = {}, {}
     for i, feature in enumerate(['fina', 'init', 'medi'], 1):
@@ -305,19 +305,34 @@ def rtl_features(font):
             for sub in lookup.SubTable:
                 for g, alt in sub.mapping.items():
                     forms[g][i] = alt
-    for lookup in lookups(font, 'GSUB', {'ccmp', 'rlig', 'liga'}, {'hebr', 'arab'}):
-        for sub in lookup.SubTable:
-            for g, pair in getattr(sub, 'mapping', {}).items():
+    # SFNS has Latin ccmp expansions (IJ, LJ, presentation-form fi,
+    # Catalan L with middle dot). Include the unencoded components and
+    # the later ccmp ligatures, e.g. the expanded J followed by acute.
+    def rules(features, scripts):
+        for lookup in lookups(font, 'GSUB', features, scripts):
+            for table in lookup.SubTable:
+                yield getattr(table, 'ExtSubTable', table)
+
+    tables = list(rules({'ccmp', 'rlig', 'liga'}, {'hebr', 'arab'}))
+    latin = list(rules({'ccmp'}, {'latn'}))
+    has_expansions = any(sub.LookupType == 2 for sub in latin)
+    if has_expansions:
+        assert not tables and not forms  # the two sets have different direction gates
+        tables = latin
+    for sub in tables:
+        if sub.LookupType == 2:
+            for g, pair in sub.mapping.items():
                 assert len(pair) == 2
                 split[g] = pair
-            for g, values in getattr(sub, 'ligatures', {}).items():
-                for lig in values:
-                    assert 1 <= len(lig.Component) <= 3
-                    ligs[g, *lig.Component] = lig.LigGlyph
-    return forms, split, ligs
+        for g, values in getattr(sub, 'ligatures', {}).items():
+            for lig in values:
+                assert 1 <= len(lig.Component) <= 3
+                ligs[g, *lig.Component] = lig.LigGlyph
+    first_split = min(c for c, g in cmap.items() if g in split) if has_expansions else None
+    return (forms, split, ligs), first_split
 
 
-def rtl_tables(features, idx, pack):
+def item_tables(features, idx, pack):
     forms, split, ligs = features
     def table(rows):
         records = sorted(tuple(idx[g] for g in seq) for seq in rows)
@@ -822,15 +837,15 @@ def generate(module, fonts, pack, signed):
         for i, (_, g) in enumerate(entries):
             idx.setdefault(g, i)
         extra = set(liga.values()) | set(kana.values())
-        rtl = () if fallback else rtl_features(font)
+        features, first_split = ((), None) if fallback else item_features(font, cmap)
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
-        bidi = not fallback and (any(rtl) or is_text_face(name, cmap))
+        bidi = not fallback and (any(features) or is_text_face(name, cmap))
         if bidi:
             # Invisible fallback runs use this face's space.
             assert raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
             bidi_codes.update(cmap)
-            forms, split, ligs = rtl
+            forms, split, ligs = features
             for g, alts in forms.items():
                 extra.update([g, *alts.values()])
             for g, pair in split.items():
@@ -914,7 +929,9 @@ def generate(module, fonts, pack, signed):
                 context += f', songti: {1 << style}'
             if name == 'Petaluma Script':
                 context += ', hiragino: true'
-            blob += rtl_tables(rtl, idx, pack)
+            if first_split is not None:
+                context += f', first_split: {first_split}'
+            blob += item_tables(features, idx, pack)
         marks = '' if fallback else mark_tables(font, pack, signed)
         if marks:
             assert name not in ('Campania', 'Leland Text')
