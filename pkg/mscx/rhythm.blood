@@ -18,11 +18,14 @@ test "TRead400 beam break names changed in 4.10" {
     assert beam_mode("begin32", 410) == .Begin32 && beam_mode("begin16", 470) == .Begin16
 }
 
-priv fn read_tuplet(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Tuplet fails { Error } {
-    let t = ms_score.Tuplet {}
+priv fn read_tuplet(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, ctx: StaffRead) -> ms_score.Tuplet fails { Error } {
+    let t = ms_score.Tuplet { tick: ctx.tick.add(ctx.rtick), tuplet: ctx.tuplet }
     while r.child()? {
         let tag = r.name()
         match tag {
+            // Read206::readDurationProperties206 applies to tuplets as well as chords.
+            "Tuplet" if s.version <= 207 => t.tuplet = ctx.old_tuplets.lookup(r.number()?) ?? ms_score.NO_ITEM,
+            "tick" if s.version <= 114 => t.tick = ms_score.Fraction.from_ticks(r.number()?),
             "normalNotes" => t.ratio.den = r.number()?,
             "actualNotes" => t.ratio.num = r.number()?,
             "baseNote" => t.base = ms_score.DurationType.from_name(r.text()?) ?? .VInvalid,
@@ -48,8 +51,60 @@ priv fn read_tuplet(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) -
     }
     if t.ratio.num <= 0 || t.ratio.den <= 0 || t.ratio.den > 65535 { fail r.invalid() }
     let base = ms_score.Duration.new(t.base, t.base_dots.to_i32()).fraction()
-    t.ticks = base.mul_int(t.ratio.den).reduced()
+    if s.version <= 207 {
+        let ratio = if t.ratio.num == t.ratio.den { t.ratio } else { t.ratio.reduced() }
+        t.ticks = ms_score.Fraction.new(ratio.den, base.den).reduced()
+    } else { t.ticks = base.mul_int(t.ratio.den).reduced() }
     t
+}
+
+// ReadContext::checkTuplets. Old IDs refer only to earlier definitions, so
+// checking in reverse file order repairs inner lengths before summing them.
+priv fn check_old_tuplets(mut s: ms_score.Score, ids: Map<i32, ms_score.ItemId>) {
+    let keys = ids.keys_view()
+    let i = keys.len()
+    let order: Vec<ms_score.ItemId> = []
+    while i > 0 {
+        i -= 1
+        let id = ids.lookup(keys[i]) ?? continue
+        let at = s.at(id)
+        let el = s.tuplets[at].first_el
+        if !el.ok() { continue }
+        // 1.x can declare all nested tuplets before any chord in the bar.
+        let prev = s.tick(el)
+        let sorted = true
+        let sum = ms_score.FRACTION_ZERO
+        while el.ok() {
+            let tick = s.tick(el)
+            if tick < prev { sorted = false }
+            prev = tick
+            sum = sum.add(if s.kind(el) == .Tuplet { s.tuplet(el).ticks } else { s.chord_rest(el).ticks })
+            el = s.tuplet_next(el)
+        }
+        if !sorted {
+            order.clear()
+            el = s.tuplets[at].first_el
+            while el.ok() { order.push(el); el = s.tuplet_next(el) }
+            order.sort_by { a, b => s.tick(a).cmp(s.tick(b)) }
+            s.tuplets[at].last_el = ms_score.NO_ITEM
+            for child in order { s.add_to_tuplet(id, child) }
+        }
+        // Tuplet::sanitizeTuplet (#136406): 2.1 and earlier could save a
+        // reduced base length with unreduced counts. Don't repair gaps.
+        let t = s.tuplets[at]
+        if t.ratio.num == t.ratio.reduced().num { continue }
+        let duration = sum.div(t.ratio).reduced()
+        let last = t.last_el
+        if s.tick(last).add(s.actual_ticks(last)).sub(s.tick(t.first_el)) > duration { continue }
+        let base = ms_score.Duration.new(t.base, t.base_dots.to_i32()).fraction()
+        if duration == t.ticks && duration == base.mul_int(t.ratio.den) { continue }
+        let unit = ms_score.Fraction.new(1, duration.div_int(t.ratio.den).reduced().den)
+        if ms_score.Duration.exact(unit) is .Some(d) {
+            s.tuplets[at].ticks = duration
+            s.tuplets[at].base = d.ty
+            s.tuplets[at].base_dots = 0
+        }
+    }
 }
 
 priv fn read_rhythm(mut r: Reader, tag: str, version: i64, mut cr: ms_score.ChordRest) -> bool fails { Error } {
@@ -105,9 +160,10 @@ test "compat206 tuplets keep the notated ratio, move and old beam modes" {
     assert r.child()? && r.child()?
     let s = ms_score.Score.new()
     let id = s.create(.Tuplet, 0)
-    let t = read_tuplet(mut r, mut s, id)?
+    s.version = 206
+    let t = read_tuplet(mut r, mut s, id, StaffRead { staff: 0, division: ms_score.DIVISION })?
     assert t.ratio.identical(ms_score.Fraction.new(6, 4))
-    assert t.ticks == ms_score.Fraction.new(1, 2)
+    assert t.ticks == ms_score.Fraction.new(1, 4)
     assert r.child()?
     let cr = ms_score.ChordRest {}
     while r.child()? {
@@ -122,6 +178,36 @@ test "compat206 tuplets keep the notated ratio, move and old beam modes" {
     write_rhythm(mut w, cr, false, true)
     let out = std.text.from_utf8(Writer.finish(move w))?
     assert out.contains("<BeamMode>begin16</BeamMode>\n  <small>1</small>") && !out.contains("<duration>")
+}
+
+test "Read206 checks nested tuplets inside out and scopes their IDs to one measure" {
+    let xml = "<museScore version='2.06'><Score><Part><Staff/></Part><Staff><Measure><Tuplet id='8'><normalNotes>2</normalNotes><actualNotes>3</actualNotes><baseNote>quarter</baseNote></Tuplet><Tuplet id='9'><Tuplet>8</Tuplet><normalNotes>4</normalNotes><actualNotes>6</actualNotes><baseNote>eighth</baseNote></Tuplet>"
+    for _ in 0..6 { xml.push("<Rest><Tuplet>9</Tuplet><durationType>16th</durationType></Rest>") }
+    for _ in 0..2 { xml.push("<Rest><Tuplet>8</Tuplet><durationType>quarter</durationType></Rest>") }
+    xml.push("<Rest><durationType>half</durationType></Rest></Measure><Measure><Rest><Tuplet>8</Tuplet></Rest></Measure></Staff></Score></museScore>")
+    let s = read_mscx(xml)?
+    let inner = s.tuplets[0].first_el
+    assert s.tuplet(inner).base == .V16th && s.tuplet(inner).ticks == ms_score.Fraction.new(1, 4)
+    assert s.global_ticks(inner) == ms_score.Fraction.new(1, 6)
+    assert s.global_ticks(s.tuplet(inner).first_el) == ms_score.Fraction.new(1, 36)
+    let rest = s.el(s.first_segment(s.last_measure(), ms_score.SEG_CHORD_REST), 0)
+    assert !s.chord_rest(rest).tuplet.ok() && s.check().is_empty()
+}
+
+test "Engraving_Compat206Tests.tuplets" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("MSCX_ENGRAVING_TESTS") is .Some(root) {
+            let s = read_mscx(std.sys.Fs.read("$root/compat206_data/tuplets.mscx")?)?
+            let expected = read_mscx(std.sys.Fs.read("$root/compat206_data/tuplets-ref.mscx")?)?
+            assert s.check().is_empty() && s.tuplets.len() == expected.tuplets.len()
+            for i in 0..s.tuplets.len() {
+                let t = s.tuplets[i]
+                let e = expected.tuplets[i]
+                assert t.ratio.identical(e.ratio) && t.base == e.base && t.tick == e.tick && t.ticks == e.ticks
+                assert t.tuplet.ok() == e.tuplet.ok()
+            }
+        }
+    }
 }
 
 test "Note setup fills missing written and concert spellings" {
