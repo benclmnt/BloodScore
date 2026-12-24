@@ -52,13 +52,9 @@ priv fn FontBook.decode_bitmaps(mut book: FontBook, bytes: [u8], keys: [u64]) fa
     let .Some(face) = book.faces.get_view(COLOR_EMOJI) else { fail .Invalid }
     for key in keys {
         let (_, box) = emoji_cell((key >> 16).to_f64())
-        let size = box.w.ceil().to_u64()
-        let png = strike_png(table, face.glyph_count.to_u64(), key & 65535, size)?
+        let png = strike_png(table, face.glyph_count.to_u64(), key & 65535, box.w.ceil().to_u64())?
         let src = image.png_decode(png, image.Caps { max_pixels: 1048576 }, .Libpng) ?? fail FontError.Invalid
-        // CTFontDrawGlyphs rounds the baseline to a device pixel. The
-        // bearing's fractional part is still present in the source rows.
-        let phase = box.y - (box.y + 0.5).floor()
-        book.bitmaps.insert(key, color_bitmap(move src, size, phase)?)
+        book.bitmaps.insert(key, color_bitmap(move src, box)?)
     }
 }
 
@@ -97,7 +93,10 @@ priv fn samples(side: u64, size: u64, shift: f64, translated: bool) -> Vec<Sampl
     for i in 0..count {
         let center = if translated { std.num.max(0, first + i.to_i64() * step).to_u64() >> 28 }
                      else { (16 * i + 8) * side / size }
-        axis.push(sample_axis(center, side))
+        let sample = sample_axis(center, side)
+        // Translation alone skips the weakest magnification taps.
+        if side == size && sample.weight == 1 { sample.weight = 0 }
+        axis.push(sample)
     }
     axis
 }
@@ -125,34 +124,39 @@ priv fn filtered(src: [u8], u: Sample, v: Sample, side: u64, j: u64, translated:
 
 // Quartz reduces an oversized strike *before* applying the subpixel
 // translation. The separable filter aligns the first and last pixels,
-// gives the nearest source sample unit weight and uses Lanczos-2 for
-// its neighbours. Quantization leaves the rounding error on the centre.
+// gives a source sample closer than half a pixel unit weight and uses
+// Lanczos-2 elsewhere. Quantization leaves the error on the largest tap.
 @derive(Copy)
 priv struct Tap { pixel: u32, weight: i32 }
 
 priv fn reduction_filter(side: u64, size: u64) -> Vec<Tap> {
     let scale = (size - 1).to_f64() / (side - 1).to_f64()
-    let radius = (2.0 / scale).ceil().to_i64()
-    let length = (2 * radius + 1).to_u64()
+    let radius = 2.0 / scale
+    let length = (2.0 * radius).to_u64() + 1
     let taps: Vec<Tap> = Vec.with_capacity(length * size)
     let weights: Vec<f64> = Vec.with_capacity(length)
     let center = 0.0
     for _ in 0..size {
-        let nearest = (center - 0.5).ceil().to_i64()
-        let first = nearest - radius
+        // Walk from the first sample in the support. At a half-pixel
+        // centre, the last bit of this running distance decides whether
+        // the left tap, the right tap or neither gets unit weight.
+        let first = (center - radius).ceil().to_i64()
+        let distance = (first.to_f64() - center) * scale
+        let peak: u64 = 0
         weights.clear()
         let sum = 0.0
         for j in 0..length {
-            let i = first + j.to_i64()
-            let d = (i.to_f64() - center).abs() * scale
-            let weight = if i == nearest { 1.0 } else if d >= 2.0 { 0.0 } else {
+            let d = distance.abs()
+            let weight = if d < 0.5 * scale { 1.0 } else if d >= 2.0 { 0.0 } else {
                 let x = d * std.f64.PI
                 x.sin() / x * ((0.5 * x).sin() / (0.5 * x))
             }
             weights.push(weight)
+            if weight > weights[peak] { peak = j }
             sum += weight
+            distance += scale
         }
-        let middle = taps.len() + radius.to_u64()
+        let middle = taps.len() + peak
         let left: i32 = 16384
         for j in 0..length {
             let pixel = std.num.clamp(first + j.to_i64(), 0, side.to_i64() - 1)
@@ -198,8 +202,14 @@ priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, size: u64) {
     }
 }
 
-priv fn color_bitmap(move src: image.Image, size: u64, phase: f64) -> Pixmap fails { FontError } {
+priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect) -> Pixmap fails { FontError } {
     if src.w == 0 || src.w != src.h { fail .Unsupported }
+    // CoreText snaps the bottom bearing and the strike size separately,
+    // while Qt reserves the whole outward-rounded cell. At small optical
+    // sizes the three roundings can differ by a pixel.
+    let cell = box.w.ceil().to_u64()
+    let size = box.w.round().to_u64()
+    let phase = box.y + size.to_f64() - (box.bottom() + 0.5).floor()
     let side = src.w.to_u64()
     // Interpolate premultiplied channels. Transparent PNG pixels can
     // contain arbitrary RGB, including white just outside dark edges.
@@ -219,8 +229,8 @@ priv fn color_bitmap(move src: image.Image, size: u64, phase: f64) -> Pixmap fai
     let rows = samples(side, size, phase, translated)
     // alphaMapBoundingBox reserves a pixel on all sides and one more
     // column for horizontal subpixel positioning.
-    let w = size + 3
-    let h = size + 2
+    let w = cell + 3
+    let h = cell + 2
     let rgba = Vec.filled<u8>(w * h * 4, 0)
     let top: u64 = if phase > 0.0 { 0 } else { 1 }
     for y in 0..rows.len() {
