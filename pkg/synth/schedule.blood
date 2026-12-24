@@ -250,7 +250,7 @@ test "SMPTE drop frame ignores PPQ tempo events and keeps 30000/1001 precision" 
 
 @derive(Copy)
 priv enum Action {
-    On(u64,u8,u8,f32)
+    On(u64,u8,u8,f32,u8)
     Off(u8)
     Level(f32,f32,f32)
     Bend(f64)
@@ -327,6 +327,27 @@ priv fn Setup.control(mut s: Setup, cc: u8, value: u8) -> Option<Action> {
     .Some(s.level())
 }
 
+// fluid_defpreset_noteon selects zones with the previous key tuning.
+// FluidSynth::processSequence only installs the new tunings after all
+// events at this timestamp, including releases. MIDI 2.0 tuning is a
+// positive fraction of a semitone, so only the rounding bit matters.
+priv struct KeyTuning {
+    time: i64 = -1
+    previous: [u64; 2] = [0; 2]
+    next: [u64; 2] = [0; 2]
+}
+
+priv fn KeyTuning.zone_key(mut tuning: KeyTuning, time: i64, key: u8, cents: f32) -> u8 {
+    if time != tuning.time {
+        tuning.previous = tuning.next
+        tuning.time = time
+    }
+    let index = key.to_u64() / 64
+    let bit = 1u64 << (key.to_u64() % 64)
+    if cents >= 50.0 { tuning.next[index] |= bit } else { tuning.next[index] &= ~bit }
+    if tuning.previous[index] & bit != 0 { key + 1 } else { key }
+}
+
 /// Prepared offline. All sample decoding, sorting, program selection and
 /// tempo conversion finish before the first callback. No Bank borrow remains.
 pub struct Playback {
@@ -378,6 +399,7 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
     if rate == 0 { fail .InvalidTime }
     let clock = frame_clock(file, rate)?
     let sequences = Vec.filled(if source is .Score { 256u64 } else { 0 }, SequenceClock {})
+    let tunings = Vec.filled(sequences.len(), KeyTuning {})
     let reorder = false
     if polyphony == 0 { fail .TooManyChannels }
     let p = Playback { player: Player.new(rate, polyphony), rate, master: options.master, aux_mix: options.aux_mix }
@@ -431,9 +453,17 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
                     p.push(frame, ch, state.level())
                     index
                 }
-                p.push(frame, ch, .On(patch, e.a, e.b, e.tuning))
+                let zone = if source is .Score && state.bank != 128 {
+                    tunings[e.sequence.to_u64()].zone_key(e.time, e.a, e.tuning)
+                } else { e.a }
+                p.push(frame, ch, .On(patch, e.a, e.b, e.tuning, zone))
             }
-            0x80 | 0x90 => p.push(frame, ch, .Off(e.a))
+            0x80 | 0x90 => {
+                if source is .Score && state.bank != 128 {
+                    let _ = tunings[e.sequence.to_u64()].zone_key(e.time, e.a, e.tuning)
+                }
+                p.push(frame, ch, .Off(e.a))
+            }
             0xd0 => {
                 state.pressure = e.a
                 p.push(frame, ch, .Vibrato(state.modulation, state.pressure))
@@ -485,7 +515,7 @@ pub fn Playback.finished(p: Playback) -> bool {
 priv fn dispatch(mut player: Player, command: Command) {
     let ch = command.channel
     match command.action {
-        .On(patch, key, velocity, cents) => player.attack(patch, ch, key, velocity, cents.to_f64())
+        .On(patch, key, velocity, cents, zone) => player.attack_zone(patch, ch, key, velocity, cents.to_f64(), zone)
         .Off(key) => player.release(ch, key)
         .Level(volume, expression, pan) => {
             let i = ch.to_u64()
