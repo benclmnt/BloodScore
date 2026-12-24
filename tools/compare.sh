@@ -38,8 +38,10 @@ same() { cmp -s "$1" "$2" || cmp -s <(norm "$1") <(norm "$2") || { case "$1" in 
 # A PDF matches when its document info (title, author, creator, page count, sizes, version; not the producer or dates)
 # is the same and every page renders pixel-identical: our PDF writer is not Qt's, so its bytes cannot be.
 pdf_same() {
-  local info='^(Title|Author|Creator|Pages|Page size|Page rot|PDF version|Encrypted|Tagged):'
-  cmp -s <(pdfinfo -l -1 "$1" | grep -E "$info") <(pdfinfo -l -1 "$2" | grep -E "$info") || return 1
+  local info='^(Title|Author|Creator|Pages|Page +[0-9]+ (size|rot)|PDF version|Encrypted|Tagged):' ri ci
+  ri="$(pdfinfo -l -1 "$1")" && ci="$(pdfinfo -l -1 "$2")" || return 1
+  [ "$(grep -cE "$info" <<<"$ri")" -ge 6 ] || return 1     # a filter that matches nothing would compare nothing
+  [ "$(grep -E "$info" <<<"$ri")" = "$(grep -E "$info" <<<"$ci")" ] || return 1
   local t ok=0; t="$(mktemp -d)"; mkdir "$t/r" "$t/c"
   pdftoppm -r 200 -png "$1" "$t/r/p" && pdftoppm -r 200 -png "$2" "$t/c/p" &&
     [ -n "$(ls "$t/r")" ] && diff -rq "$t/r" "$t/c" >/dev/null && ok=1

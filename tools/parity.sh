@@ -19,7 +19,9 @@ main() {
     echo "|---|---|---|---|---|"
   } > "$out"
   for f in meta mscx musicxml mid drawdata svg pdf png; do
-    "$ROOT/tools/compare.sh" "$f" "$corpus" >/dev/null 2>&1
+    rm -f "out/report-$f.txt"
+    FLAGS= "$ROOT/tools/compare.sh" "$f" "$corpus" >/dev/null 2>&1   # the standard scoreboard: no extra flags
+    [ -s "out/report-$f.txt" ] || { echo "compare.sh $f wrote no report: no scoreboard" >&2; exit 1; }
     cp "out/report-$f.txt" "out/parity-$f.txt"
     local pass total was
     pass=$(grep -c '^PASS' "out/parity-$f.txt"); total=$(wc -l < "out/parity-$f.txt" | tr -d ' ')
