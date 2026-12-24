@@ -34,7 +34,9 @@ KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 UI_NAMES = {KOREAN_MEMBER: KOREAN_UI, '.HiraKakuInterface-W4': '.AppleJapaneseFont-Regular'}
 HEBREW = (range(0x591, 0x600),)
 ARABIC = (range(0x600, 0x700),)
-BLOCKS = (*ALPHABETS, *HEBREW, *ARABIC, PUNCTUATION[1], SYMBOLS[1], KANA, COMPAT_JAMO, WIDTH_FORMS)
+ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
+BLOCKS = (*ALPHABETS, *HEBREW, *ARABIC, range(0x2000, 0x200b), PUNCTUATION[1], SYMBOLS[1],
+          range(0x3000, KANA.stop), COMPAT_JAMO, *ARABIC_FORMS, WIDTH_FORMS)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -185,7 +187,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
     for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (HEBREW, (*SIGNS, 'Lo', 'Mn')),
-                               (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')),
+                               (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),
                                ((KANA, WIDTH_FORMS), (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn')), ((COMPAT_JAMO,), ('Lo',))]:
         for i, row in probe(mscore, primary, blocks, categories):
             # Keep destinations outside the input block for recover_aliases:
@@ -237,13 +239,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     hebrew_base = korean_base + 4
     assert hebrew_base + 3 < 256
     common = [c for block in BLOCKS for c in block if unicode_script(c) == 'Zyyy'
-              and unicodedata.category(chr(c)) in SIGNS]
+              and unicodedata.category(chr(c)) in (*SIGNS, 'Zs')]
     requested = set(common)
     ascii_choices = {}
     for base, ui, letter in [(korean_base, KOREAN_UI, 0xac00), (hebrew_base, HEBREW_UI, 0x5d0)]:
         keys = dense['hangul'][ui] if ui == KOREAN_UI else [i for i in primary if ui in choices[i][letter]]
         missing = {i: ('Missing UI Probe', *primary[i][1:]) for i in keys}
-        for i, row in probe(mscore, missing, [[letter], common], (*SIGNS, 'Lo')):
+        for i, row in probe(mscore, missing, [[letter], common], (*SIGNS, 'Lo', 'Zs')):
             key = base + i % 4
             assert key not in choices and ui in row[letter]
             choices[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and ui not in names})
