@@ -12,7 +12,6 @@ priv struct Decoder {
     residues: Vec<Residue> = []
     modes: Vec<Mode> = []
     transforms: Vec<Transform> = []
-    gain: Vec<f32> = []
 }
 
 priv fn setup(data: [u8], small: u64, large: u64) -> Decoder fails { Error } {
@@ -57,7 +56,6 @@ priv fn setup(data: [u8], small: u64, large: u64) -> Decoder fails { Error } {
     if b.read(data, 1)? == 0 { fail .Sample }
     d.transforms.push(Transform.new(small))
     d.transforms.push(Transform.new(large))
-    for i in 0..256 { d.gain.push(std.f64.pow(10.0, (i.to_f64() - 255.0) * 7.0 / 256.0).to_f32()) }
     d
 }
 
@@ -89,28 +87,40 @@ priv fn Decoder.packet(d: Decoder, data: [u8], mut w: Work) -> u64 fails { Error
     for i in 0..t.half { w.bins[i] = 0.0 }
     let bins = w.bins.items.slice_mut(0, t.half)
     d.residues[mode.residue].decode(d.books, mut b, data, mut bins, mut w.classes.items.slice_mut(0, t.half))?
-    floor.apply(w.y, w.used, d.gain, mut bins)?
+    floor.apply(w.y, w.used, FLOOR_GAIN, mut bins)?
     t.inverse(bins, mut w.tmp.items.slice_mut(0, t.half / 2), mut w.wave.items.slice_mut(0, t.half * 2))
     mode.block
 }
 
 priv fn sample16(x: f32) -> i16 {
     let value = std.num.clamp(x * 32768.0, -32768.0, 32767.0)
-    value.round().to_i16()
+    // stb's FAST_SCALED_FLOAT_TO_INT adds a float bias (384.0f)
+    // whose ULP is 1/32768, so exact half steps go to even.
+    value.round_ties_even().to_i16()
+}
+
+test "stb_vorbis short conversion rounds halfway samples to even and saturates" {
+    assert sample16(0.5 / 32768.0) == 0 && sample16(-2.5 / 32768.0) == -2
+    assert sample16(1.5 / 32768.0) == 2 && sample16(-1.5 / 32768.0) == -2
+    assert sample16(1.0) == 32767 && sample16(-1.01) == -32768
 }
 
 // Overlap-add between consecutive block centers. A short block following
 // a long one leaves an unwindowed prefix, the reverse leaves a suffix.
-priv fn Decoder.overlap(d: Decoder, block: u64, mut w: Work, mut out: Vec<i16>, limit: u64) {
+priv fn Decoder.overlap(d: Decoder, block: u64, mut w: Work, mut out: Vec<i16>, count: u64, final: bool) {
     let half = d.transforms[block].half
     if w.last != 0 {
         let size = std.num.min(half, w.last)
         let window = d.transforms[if size == d.transforms[0].half { 0 } else { 1 }].window
         let left = (w.last - size) / 2
         let right = (half - size) / 2
+        // vorbis_finish_frame already returned the previous block up to
+        // its right window. Only the last packet can be shortened by EOS,
+        // even when its granule falls inside that unwindowed prefix.
+        let limit = if final { std.num.max(count, out.len() + left) } else { count }
         for i in 0..std.num.min(left, limit - out.len()) { out.push(sample16(w.previous[i])) }
         for i in 0..std.num.min(size, limit - out.len()) {
-            let x = w.previous[left+i] * window[size-1-i] + w.wave[right+i] * window[i]
+            let x = std.f32.fma(w.wave[right+i], window[i], w.previous[left+i] * window[size-1-i])
             out.push(sample16(x))
         }
         for i in 0..std.num.min(right, limit - out.len()) { out.push(sample16(w.wave[right+size+i])) }
@@ -151,8 +161,9 @@ fn vorbis(data: [u8], count: u64) -> Vec<i16> fails { Error } {
                     tmp: Vec.filled(large/4, Pair {}), previous: Vec.filled(large/2, 0.0) }
             } else {
                 let block = decoder.packet(bytes, mut work)?
-                decoder.overlap(block, mut work, mut output, count)
-                if output.len() == count { return output }
+                let final = i+1 == stop && (data[page+5] & 4) != 0
+                decoder.overlap(block, mut work, mut output, count, final)
+                if output.len() >= count { return output }
             }
             number += 1
             packet.clear()

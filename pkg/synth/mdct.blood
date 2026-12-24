@@ -1,16 +1,13 @@
 namespace ms_synth
 
 @derive(Copy)
-struct Pair { re: f64 = 0.0, im: f64 = 0.0 }
-
-priv fn Pair.rotate(a: Pair, b: Pair) -> Pair {
-    Pair { re: a.re * b.re - a.im * b.im, im: a.im * b.re + a.re * b.im }
-}
+struct Pair { re: f32 = 0.0, im: f32 = 0.0 }
 
 struct Transform {
     half: u64
     roots: Vec<Pair> = []
     phases: Vec<Pair> = []
+    twists: Vec<Pair> = []
     reverse: Vec<u64> = []
     window: Vec<f32> = []
 }
@@ -18,18 +15,21 @@ struct Transform {
 fn Transform.new(size: u64) -> Transform {
     let half = size / 2
     let n = half / 2
-    let pi = 3.141592653589793
     let t = Transform { half }
     for i in 0..half {
-        let angle = (i.to_f64() + 0.5) * pi / size.to_f64()
-        let w = angle.sin()
-        t.window.push((pi * 0.5 * w * w).sin().to_f32())
+        let angle = (i.to_f64() + 0.5) * std.f64.PI / size.to_f64()
+        let w = angle.sin().to_f32()
+        t.window.push((std.f64.HALF_PI * (w * w).to_f64()).sin().to_f32())
     }
     for i in 0..n {
-        let angle = (i.to_f64() + 0.125) * pi / half.to_f64()
-        let root = 2.0 * pi * i.to_f64() / n.to_f64()
-        t.roots.push(Pair { re: root.cos(), im: root.sin() })
-        t.phases.push(Pair { re: angle.cos(), im: angle.sin() })
+        let angle = (2*i+1).to_f64() * std.f64.HALF_PI / size.to_f64()
+        let root = std.f64.PI * i.to_f64() / n.to_f64()
+        t.roots.push(Pair { re: root.cos().to_f32(), im: -root.sin().to_f32() })
+        t.phases.push(Pair { re: angle.cos().to_f32() * 0.5, im: angle.sin().to_f32() * 0.5 })
+        if i < n/2 {
+            let twist = 4.0 * angle
+            t.twists.push(Pair { re: twist.cos().to_f32(), im: -twist.sin().to_f32() })
+        }
         let index: u64 = 0
         let mask: u64 = 1
         while mask < n {
@@ -41,39 +41,71 @@ fn Transform.new(size: u64) -> Transform {
     t
 }
 
-// Inverse MDCT with Vorbis normalization. Pair even and reversed odd
-// bins into an N/4 positive-sign FFT. The output is a DCT-IV, unfolded
-// into the two halves of the block by symmetry and a quarter-block shift.
+// Studio's stb_vorbis inverse_mdct. The order of the single-precision
+// butterflies matters: mathematically equivalent DCT-IV transforms can
+// put a sample on the other side of the final 16-bit rounding threshold.
+// Store complex pairs in descending order of stb's scalar buffer index.
 fn Transform.inverse(t: Transform, bins: [f32], mut tmp: [Pair], mut wave: [f32]) {
     let n = t.half / 2
     for i in 0..n {
-        let v = Pair { re: bins[2*i].to_f64(), im: -bins[t.half-1-2*i].to_f64() }
-        tmp[t.reverse[i]] = v.rotate(t.phases[i])
+        let x = if i < n/2 { bins[4*i] } else { -bins[4*(n-i)-1] }
+        let y = if i < n/2 { bins[4*i+2] } else { -bins[4*(n-i)-3] }
+        let a = t.roots[i]
+        tmp[i] = Pair { re: std.f32.fma(x, a.re, -y * a.im), im: std.f32.fma(x, a.im, y * a.re) }
     }
-    let step: u64 = 1
-    while step < n {
-        let stride = n / (step * 2)
+    // Steps 2 and 3 are one decimation-in-frequency FFT. In the final
+    // three stages stb factors out sqrt(1/2) and uses exact quarter turns.
+    let span = n
+    while span > 1 {
+        let stride = 2 * n / span
         let base: u64 = 0
         while base < n {
-            for i in 0..step {
-                let a = tmp[base+i]
-                let b = tmp[base+i+step].rotate(t.roots[i*stride])
-                tmp[base+i] = Pair { re: a.re + b.re, im: a.im + b.im }
-                tmp[base+i+step] = Pair { re: a.re - b.re, im: a.im - b.im }
+            for i in 0..(span/2) {
+                let j = base + i
+                let k = j + span/2
+                let a = tmp[j]
+                let b = tmp[k]
+                tmp[j] = Pair { re: a.re + b.re, im: a.im + b.im }
+                let x = a.re - b.re
+                let y = a.im - b.im
+                let w = t.roots[i*stride]
+                if i == 0 { tmp[k] = Pair { re: x, im: y } }
+                else if span > 8 { tmp[k] = Pair { re: std.f32.fma(x, w.re, -y * w.im), im: std.f32.fma(y, w.re, x * w.im) } }
+                else if 4*i == span { tmp[k] = Pair { re: y, im: -x } }
+                else if i == 1 { tmp[k] = Pair { re: (x+y)*w.re, im: (y-x)*w.re } }
+                else { tmp[k] = Pair { re: (x-y)*w.re, im: (x+y)*w.re } }
             }
-            base += 2 * step
+            base += span
         }
-        step *= 2
+        span /= 2
     }
-    for i in 0..n {
-        let d = tmp[i].rotate(t.phases[i])
-        wave[3*n-1-2*i] = -d.re.to_f32()
-        wave[n+2*i] = -d.im.to_f32()
+    // Gather bit-reversed pairs from opposite ends, rotate by C, and
+    // fold the final rotation by B into the reflection.
+    for i in 0..(n/2) {
+        let j = n-1-i
+        let d = tmp[t.reverse[i]]
+        let e = tmp[t.reverse[j]]
+        let c = t.twists[i]
+        let x = d.re - e.re
+        let y = d.im + e.im
+        let u = std.f32.fma(c.im, x, c.re * y)
+        let v = std.f32.fma(c.im, y, -c.re * x)
+        let s = d.re + e.re
+        let r = d.im - e.im
+        t.unfold(i, s+u, r+v, mut wave)
+        t.unfold(j, s-u, v-r, mut wave)
     }
-    for i in 0..n {
-        wave[i] = -wave[2*n-1-i]
-        wave[3*n+i] = wave[3*n-1-i]
-    }
+}
+
+priv fn Transform.unfold(t: Transform, i: u64, x: f32, y: f32, mut wave: [f32]) {
+    let b = t.phases[i]
+    let p = std.f32.fma(x, b.im, -y * b.re)
+    let q = std.f32.fma(-x, b.re, -y * b.im)
+    let j = t.half/2-1-i
+    wave[j] = p
+    wave[t.half-1-j] = -p
+    wave[t.half+j] = q
+    wave[2*t.half-1-j] = q
 }
 
 test "Vorbis IMDCT agrees with the definition on every output sample" {
