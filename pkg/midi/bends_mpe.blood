@@ -1,0 +1,273 @@
+namespace ms_midi
+
+// BendsRenderer works in elapsed microseconds and MPE pitch levels (50
+// per semitone), not the SMF renderer's 10-tick quadratic wheel samples.
+priv const PITCH_STEP: i32 = 50
+
+@derive(Copy)
+priv struct BendFactors { start: f32 = 0.0, target: f32 = 1.0, end: f32 = 1.0 }
+
+priv fn bend_factors(s: ms_score.Score, bend: ms_score.ItemId) -> BendFactors {
+    let start = std.num.clamp(s.get_real(bend, .BendStartTimeFactor).to_f32(), 0.0, 1.0)
+    let end = std.num.clamp(s.get_real(bend, .BendEndTimeFactor).to_f32(), 0.0, 1.0)
+    let target = if s.get(bend, .BendTargetTimeFactor) is .Real(v) { std.num.clamp(v.to_f32(), 0.0, 1.0) } else { end }
+    if start <= target && target <= end { BendFactors { start, target, end } } else { BendFactors {} }
+}
+
+@derive(Copy)
+priv struct PitchOffset { time: i64, level: i32 }
+
+@derive(Copy, Eq)
+priv struct CurvePoint { percent: i32, level: i32 }
+
+// Scratch retained by the lane. No pitch buffers are allocated on unbent
+// channels. A whole chain becomes one note with one articulation channel.
+priv struct BendPath {
+    offsets: Vec<PitchOffset> = []
+    factors: Vec<(i64,BendFactors)> = []
+    curve: Vec<CurvePoint> = []
+    duration: i64 = 0
+    ticks: i64 = 0
+}
+
+fn BendPath.point(mut path: BendPath, at: i32, level: i32) {
+    let percent = std.num.clamp(at, 0, 10000)
+    let i = path.curve.len()
+    // insert_or_assign: even a scoop starting exactly on the beat can
+    // replace the initial zero. Most points arrive in increasing order.
+    while i > 0 && path.curve[i - 1].percent > percent { i -= 1 }
+    let point = CurvePoint { percent, level }
+    if i > 0 && path.curve[i - 1].percent == percent { path.curve[i - 1] = point }
+    else if i == path.curve.len() { path.curve.push(point) }
+    else { path.curve.insert(i, point) ?? () }
+}
+
+// BendsRenderer::buildPitchCurve truncates the nominal positions to
+// whole percent *before* applying each segment's fractional time factors.
+fn BendPath.normalize(mut path: BendPath) {
+    path.curve.clear()
+    if path.duration <= 0 { return }
+    path.point(0, 0)
+    let prev: i32 = 0
+    let index: u64 = 0
+    let factors = BendFactors {}
+    for i in 0..path.offsets.len() {
+        let p = path.offsets[i]
+        while index < path.factors.len() && path.factors[index].0 <= p.time {
+            factors = path.factors[index].1
+            index += 1
+        }
+        let nominal = (p.time.to_f32() / path.duration.to_f32() * 100.0).to_i32() * 100
+        let span = (nominal - prev).to_f32()
+        let start = (prev.to_f32() + span * factors.start).to_i32()
+        let end = (prev.to_f32() + span * factors.end).to_i32()
+        let level = path.curve[path.curve.len() - 1].level
+        path.point(start, level)
+        path.point(end, p.level)
+        prev = nominal
+    }
+}
+
+// NominalNoteCtx::pitchLevel includes both the accidental's cent offset
+// and user tuning. Quantize the absolute level before taking differences.
+priv fn pitch_level(s: ms_score.Score, note: ms_score.ItemId) -> i32 {
+    let cents = s.get_real(note, .CentOffset) + s.get_real(note, .Tuning)
+    let pitch = s.playing_pitch(note).to_f64() + cents / 100.0
+    // Bound interpolation work for malformed user tuning well beyond
+    // the representable MIDI range plus the full pitch wheel excursion.
+    (std.num.clamp(pitch, -24.0, 151.0) * PITCH_STEP.to_f64()).to_i32()
+}
+
+priv fn pitch_bend_level(level: i32) -> i32 {
+    let step = WHEEL_CENTER / MPE_WHEEL_RANGE.to_i32()
+    std.num.clamp(WHEEL_CENTER + (level.to_f32() / PITCH_STEP.to_f32() * step.to_f32()).to_i32(), 0, 2 * WHEEL_CENTER - 1)
+}
+
+priv fn factored_time(duration: i64, factor: i64) -> i64 {
+    (duration.to_f32() * (factor.to_f32() / 10000.0)).to_i64()
+}
+
+priv fn pitch_message(staff: u64, variant: u8, at: i64, value: i32) -> Played {
+    let event = wheel_message(staff, at / 1000, value)
+    event.subtick = (at % 1000).to_u16()
+    event.variant = variant
+    event
+}
+
+// FluidSequencer::addPitchCurve: lerp includes both endpoints and takes
+// 25 steps per semitone. Suppress repeated values, including the shared
+// endpoints, and never overwrite the neutral reset at the actual release.
+priv fn pitch_curve(s: ms_score.Score, timeline: ms_score.RepeatList, g: Gesture, variant: u8, path: BendPath, start: i64, release: i64, mut events: Vec<Played>) {
+    let tick = g.tick + g.offset
+    let stop = std.num.min(path.duration, release)
+    let previous: i32 = -1
+    for i in 1..path.curve.len() {
+        let a = path.curve[i - 1]
+        let b = path.curve[i]
+        let left = factored_time(path.duration, a.percent.to_i64())
+        let right = factored_time(path.duration, b.percent.to_i64())
+        let from = pitch_bend_level(a.level)
+        let to = pitch_bend_level(b.level)
+        let steps = std.num.max(1, (b.level - a.level).abs() / (PITCH_STEP / 25))
+        for j in 0..=steps {
+            let t = j.to_f64() / steps.to_f64()
+            let time = left + ((right - left).to_f64() * t).round().to_i64()
+            if time >= stop { break }
+            let value = (from.to_f64() + (to - from).to_f64() * t).round().to_i32()
+            if value == previous { continue }
+            let at = elapsed_milliticks(s, timeline, tick.to_i32(), path.ticks, (start + time).to_f64() / 1000000.0, false)
+            events.push(pitch_message(g.staff, variant, tick * 1000 + at, value))
+            previous = value
+        }
+    }
+    let reset = if stop == release { g.timed_length } else { elapsed_milliticks(s, timeline, tick.to_i32(), path.ticks, (start + stop).to_f64() / 1000000.0, false) }
+    events.push(pitch_message(g.staff, variant, tick * 1000 + reset, WHEEL_CENTER))
+}
+
+priv fn bend_tie(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let tie = s.note(note).tie_for
+    if tie.ok() && s.kind(tie) is .Tie && enabled(s, tie) {
+        let end = s.spanner(tie).end
+        if end.ok() && s.kind(end) is .Note && enabled(s, end) { return end }
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn current_bend(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let back = s.bend_to(note)
+    if back.ok() && s.bend_type(back) is .Scoop && enabled(s, back) { return back }
+    s.bend_from(note)
+}
+
+// The principal and its grace notes have the same written tick. Resolve
+// the same window as GraceChordCtx even for intermediate bend targets.
+priv fn bend_gesture(s: ms_score.Score, note: ms_score.ItemId, track: TrackPlayback, family: u64, offset: i64) -> Gesture {
+    let id = s.parent(note)
+    let chord = if s.chord_rest(id).grace == .Normal { id } else { s.parent(id) }
+    let at = s.tick(chord)
+    let ticks = s.actual_ticks(chord).ticks().to_i64()
+    let staff = s.staff_of(chord)
+    let fallback = ms_score.Instrument {}
+    let inst: view ms_score.Instrument = if s.part_of(staff).instruments.is_empty() { fallback } else { s.instrument(staff, at) }
+    let plan = plan_chord(s, chord, inst, at, ticks, track, ms_score.Swing {}, .Some(family), offset)
+    let g = move plan.g
+    g.offset = offset
+    if plan.grace_count > 0 && grace_group(s, chord, at.ticks(), ticks, family) is .Some(group) {
+        if chord == id { g.window = .Some(group.principal); g.marks &= ~group.mark }
+        else {
+            let grace = s.after_notes(chord)
+            while grace.ok() && s.kind(grace) is .Chord {
+                let window = grace_window(mut group, s, grace)
+                if grace == id { g.window = window; break }
+                grace = s.next(grace)
+            }
+        }
+    }
+    g.marks |= note_marks(s, note, family)
+    g
+}
+
+fn BendPath.aux(mut path: BendPath, time: i64, duration: i64, factor: f32, level: i32) {
+    path.offsets.push(PitchOffset { time: time + (duration.to_f32() * factor).to_i64(), level })
+}
+
+// BendsRenderer::renderMultibend. Follow ties without adding an attack;
+// only a real destination (not a dip, scoop or slight-bend control point)
+// changes the duration. The first note keeps its expression and patch.
+fn BendPath.build(mut path: BendPath, s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback, family: u64, timeline: ms_score.RepeatList, pass: u64, mut play: Gesture) -> i64 {
+    path.offsets.clear()
+    path.factors.clear()
+    path.duration = 0
+    path.ticks = play.ticks
+    let origin = play.tick + play.offset
+    let start = (timeline.seconds(s.tempo, origin.to_i32()) * 1000000.0).to_i64()
+    if play.window is .Some(w) { start += (w.start * 1000000.0).round().to_i64() }
+    let base = pitch_level(s, first)
+    let note = first
+    let tied = false
+    let marked = false
+    for _ in 0..s.notes.len() {
+        let g = if note == first { play.clone() } else { bend_gesture(s, note, track, family, play.offset) }
+        let time = (timeline.seconds(s.tempo, (g.tick + g.offset).to_i32()) * 1000000.0).to_i64() - start
+        if g.window is .Some(w) { time += (w.start * 1000000.0).round().to_i64() }
+        let duration = (chord_seconds(s, g.tick.to_i32(), g.ticks) * 1000000.0).round().to_i64()
+        let level = pitch_level(s, note) - base
+        let bend = current_bend(s, note)
+        let active = bend.ok() && enabled(s, bend)
+        if active { g.marks |= MPE_MULTIBEND }
+        if !tied {
+            let (seconds, ticks) = tied_span(s, note, track, family, timeline, pass, Stroke {}, mut g)
+            let pattern = average_pattern(PROFILES[family], g.marks)
+            let actual = factored_time((seconds * 1000000.0).round().to_i64(), pattern.factor)
+            if note == first { play.marks = g.marks; play.pattern = .Some(pattern) }
+            else { path.offsets.push(PitchOffset { time, level }) }
+            path.duration = time + actual
+            path.ticks = std.num.max(path.ticks, g.tick - play.tick + ticks)
+        }
+        if active {
+            if !marked {
+                // Multibend meta starts at the first spanner, which can
+                // be later than the attack of a tied head.
+                if time > 0 { path.offsets.push(PitchOffset { time, level: 0 }) }
+                marked = true
+            }
+            let ty = s.bend_type(bend)
+            let factors = bend_factors(s, bend)
+            if ty is .SlightBend | .Dip | .Scoop {
+                let amount = std.num.clamp(s.bend_amount(bend), -2 * MPE_WHEEL_RANGE.to_i32(), 2 * MPE_WHEEL_RANGE.to_i32())
+                let target = level + amount * (PITCH_STEP / 2)
+                if ty is .Scoop {
+                    path.offsets.push(PitchOffset { time, level: target })
+                    if factors.start > 0.0 { path.aux(time, duration, factors.start, target) }
+                    path.aux(time, duration, factors.end, level)
+                    bend = s.bend_from(note)
+                    if !bend.ok() { break }
+                } else {
+                    if factors.start > 0.0 || ty is .Dip { path.aux(time, duration, factors.start, level) }
+                    if ty is .SlightBend { path.aux(time, duration, factors.end, target); break }
+                    path.aux(time, duration, factors.target, target)
+                    if factors.target != factors.end { path.aux(time, duration, factors.end, level) }
+                }
+            } else { path.factors.push((path.duration, factors)) }
+            if !(ty is .Dip) {
+                let next = s.spanner(bend).end
+                if next == note || next == first || !next.ok() || !(s.kind(next) is .Note) { break }
+                note = next
+                tied = false
+                continue
+            }
+        }
+        note = bend_tie(s, note)
+        if !note.ok() || note == first { break }
+        tied = true
+    }
+    path.normalize()
+    start
+}
+
+priv fn mpe_bend(s: ms_score.Score, note: ms_score.ItemId, track: TrackPlayback, family: u64, timeline: ms_score.RepeatList, pass: u64, mut play: Gesture, mut lane: Lane) -> bool {
+    if PROFILES[family].supported & MPE_MULTIBEND == 0 { return false }
+    let back = s.bend_to(note)
+    if back.ok() && !(s.bend_type(back) is .PreBend | .PreDive | .Scoop) { return true }
+    let n = note
+    let bend = current_bend(s, n)
+    for _ in 0..s.notes.len() {
+        if bend.ok() { break }
+        n = bend_tie(s, n)
+        if !n.ok() || n == note { return false }
+        bend = current_bend(s, n)
+    }
+    if !bend.ok() || !enabled(s, bend) { return false }
+    if s.bend_type(bend).is_before() { return true }
+    let start = lane.bends.build(s, note, track, family, timeline, pass, mut play)
+    let .Some(pattern) = play.pattern else { return false }
+    if lane.bends.duration <= 0 { return false }
+    let release = factored_time(lane.bends.duration, pattern.factor)
+    let tick = (play.tick + play.offset).to_i32()
+    play.timed_start = elapsed_milliticks(s, timeline, tick, lane.bends.ticks, start.to_f64() / 1000000.0, false)
+    play.timed_length = elapsed_milliticks(s, timeline, tick, lane.bends.ticks, (start + release).to_f64() / 1000000.0, release > lane.bends.duration)
+    let variant = lane.variant(play.marks, play.voice)
+    play.play(mut lane, track.velocity, std.num.clamp(s.playing_pitch(note), 0, 127).to_u8(), Stroke {}, 0)
+    pitch_curve(s, timeline, play, variant, lane.bends, start, release, mut lane.played)
+    true
+}

@@ -17,7 +17,7 @@ techniques = re.findall(r'case PlayingTechniqueType::(\w+): return muse::mpe::Ar
 assert len(techniques) == 25
 # All measured subdivisions have the same profile and patch.
 marks = {'Staccato', 'Staccatissimo', 'Tenuto', 'Marcato', 'Accent', 'SoftAccent', 'Subito', 'GhostNote',
-         'PalmMute', 'SnapPizzicato', 'Slap', 'Pop', 'Tremolo8th', 'PreAppoggiatura', 'PostAppoggiatura', 'Acciaccatura', 'Arpeggio', 'LaissezVibrer'}
+         'PalmMute', 'SnapPizzicato', 'Slap', 'Pop', 'Tremolo8th', 'PreAppoggiatura', 'PostAppoggiatura', 'Acciaccatura', 'Arpeggio', 'LaissezVibrer', 'Multibend'}
 marks.update({mark for _, mark in techniques} - {'Undefined', 'Standard', 'Tremolo64th'})
 # OrnamentsRenderer::buildActualPattern replaces the nominal prefix and
 # suffix durations with one tempo-dependent step per pitch offset.
