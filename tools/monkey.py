@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Throws random actions at the studio (offscreen) and reports crashes and hangs, each cut down to the fewest steps.
+
+usage: tools/monkey.py FIRST LAST LENGTH [--audit] SCORE...
+
+Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
+as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
+and that undo and redo bring back what was there (app/studio/audit.blood). Build app/studio/studio with --symbols for
+names in backtraces; STUDIO names another binary. Runs with a HOME of its own, and leaves out actions that reach
+outside the app: files, the clipboard, sound and links.
+"""
+import concurrent.futures as cf
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STUDIO = os.environ.get('STUDIO', ROOT + '/app/studio/studio')
+JOBS = 6
+SECONDS = 240
+OUTSIDE = re.compile(r'(file-|quit|restart|fullscreen|online|help|about|report|ask|play|stop|rewind|record|midi|check-update|print|manage|preference'
+                     r'|revert|factory|open|dev|diagnostic|dock|show-cloud|leave|community|load-style|save-style|add-image|copy-lyrics|pause$|loop'
+                     r'|metronome|countin|palette-search|find$)')
+# What undo doesn't take back.
+VIEWS = re.compile(r'show-|view-mode|parts$|concert|toggle-mmrest')
+COMMON = ['note-input', 'select-next-measure', 'select-next-chord', 'action://notation/undo', 'action://notation/undo', 'action://notation/redo'
+          , 'next-element', 'notation-select-all', 'action://notation/copy', 'action://notation/paste']
+
+
+def actions(audit):
+    src = ''.join(open(f'{ROOT}/app/studio/{f}').read() for f in ['tables_gen.blood', 'tables.blood'])
+    missing = open(ROOT + '/app/studio/missing.blood').read().split('const TYPING')[0]
+    out = sorted(set(re.findall(r'code: "([^"]+)"', src)))
+    return [c for c in out if not OUTSIDE.match(c) and f'"{c}"' not in missing and not (audit and VIEWS.match(c))]
+
+
+def sequence(seed, length, codes, audit):
+    r = random.Random(seed)
+    out = ['parts', 'open-parts', 'tab/0'] if r.random() < .2 else []
+    if r.random() < .5:
+        out.append(r.choice(['view-mode-continuous', 'view-mode-single']))
+    if audit:
+        out.append('audit-start')
+    for _ in range(length):
+        x = r.random()
+        if x < .25:
+            out.append(f"{r.choice(['click', 'shift-click', 'cmd-click'])}/{r.randrange(300, 900)}/{r.randrange(150, 700)}")
+        elif x < .35:
+            out.append(r.choice(COMMON))
+        elif x < .42:
+            out.append(f'cell/{r.randrange(24)}/{r.randrange(12)}')
+        elif x < .46:
+            out.append(f'tab/{r.randrange(3)}')
+        elif x < .47:
+            out += ['notation-select-all', 'time-delete']
+        else:
+            out.append(r.choice(codes))
+    return out
+
+
+def run(score, steps, audit, home):
+    """What went wrong, or None."""
+    if audit:
+        steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 2 + ['audit']
+    with tempfile.TemporaryDirectory(dir=home) as d:
+        try:
+            p = subprocess.run([STUDIO, '--shot', d + '/shot.png', '--do', ','.join(steps), score], capture_output=True, text=True, timeout=SECONDS
+                               , env=dict(os.environ, HOME=home))
+        except subprocess.TimeoutExpired:
+            return 'hangs'
+    if p.returncode:
+        return p.stderr or f'exit status {p.returncode}'
+    found = re.search(r'^audit: .*', p.stderr, re.M | re.S)
+    return found[0] if found else None
+
+
+def kind(error):
+    if not error:
+        return None
+    m = re.search(r'blood trap: (\w+) in \S+ at ([\w/.]+:\d+)', error)
+    return f'{m[1]} {m[2]}' if m else re.sub(r'0x\w+|\d+', '', error.split('\n')[0])[:70]
+
+
+def shrink(score, steps, want, audit, home):
+    size = max(1, len(steps) // 2)
+    while True:
+        i = 0
+        while i < len(steps):
+            fewer = steps[:i] + steps[i + size:]
+            if kind(run(score, fewer, audit, home)) == want:
+                steps = fewer
+            else:
+                i += size
+        if size == 1:
+            return steps
+        size //= 2
+
+
+def main():
+    args = [a for a in sys.argv[1:] if a != '--audit']
+    audit = '--audit' in sys.argv
+    if len(args) < 4:
+        sys.exit(__doc__)
+    first, last, length = map(int, args[:3])
+    scores = sorted(args[3:])
+    codes = actions(audit)
+    found = {}
+    with tempfile.TemporaryDirectory() as home, cf.ThreadPoolExecutor(JOBS) as pool:
+        def one(seed):
+            score, steps = scores[seed % len(scores)], sequence(seed, length, codes, audit)
+            return seed, score, steps, run(score, steps, audit, home)
+
+        for seed, score, steps, error in pool.map(one, range(first, last)):
+            if error:
+                found.setdefault(kind(error), []).append((seed, score, steps))
+        print(f'{last - first} runs, {sum(map(len, found.values()))} failed in {len(found)} ways', flush=True)
+
+        def fewest(item):
+            want, runs = item
+            seed, score, steps = min(runs, key=lambda x: len(x[2]))
+            return want, len(runs), seed, score, steps if want == 'hangs' else shrink(score, steps, want, audit, home)
+
+        for want, n, seed, score, steps in pool.map(fewest, found.items()):
+            print(f"{n}x {want}\n   seed {seed}, {score}\n   {','.join(steps)}", flush=True)
+    sys.exit(1 if found else 0)
+
+
+main()
