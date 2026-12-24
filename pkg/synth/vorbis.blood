@@ -66,6 +66,8 @@ priv struct Work {
     tmp: Vec<Pair>
     previous: Vec<f32>
     last: u64 = 0
+    left: u64 = 0
+    right: u64 = 0
     y: [i32; 256] = [0; 256]
     used: [bool; 256] = [false; 256]
 }
@@ -77,7 +79,11 @@ priv fn Decoder.packet(d: Decoder, data: [u8], mut w: Work) -> u64 fails { Error
     if index >= d.modes.len() { fail .Sample }
     let mode = d.modes[index]
     let t = d.transforms[mode.block]
-    if mode.block == 1 { b.read(data, 2)? }
+    // vorbis_decode_initial: both window positions are encoded by this
+    // packet. Do not infer the preceding window from a short EOS packet.
+    let inset = (t.half - d.transforms[0].half) / 2
+    w.left = if mode.block == 1 && b.read(data, 1)? == 0 { inset } else { 0 }
+    w.right = t.half + (if mode.block == 1 && b.read(data, 1)? == 0 { inset } else { 0 })
     if b.read(data, 1)? == 0 {
         for i in 0..(t.half * 2) { w.wave[i] = 0.0 }
         return mode.block
@@ -86,7 +92,11 @@ priv fn Decoder.packet(d: Decoder, data: [u8], mut w: Work) -> u64 fails { Error
     floor.decode(d.books, mut b, data, mut w.y, mut w.used)?
     for i in 0..t.half { w.bins[i] = 0.0 }
     let bins = w.bins.items.slice_mut(0, t.half)
-    d.residues[mode.residue].decode(d.books, mut b, data, mut bins, mut w.classes.items.slice_mut(0, t.half))?
+    // Vorbis I §8: end-of-packet during residue retains all complete
+    // vectors decoded so far. Missing codewords before EOP remain errors.
+    d.residues[mode.residue].decode(d.books, mut b, data, mut bins, mut w.classes.items.slice_mut(0, t.half)) catch {
+        e => if b.pos != data.len() * 8 { fail e }
+    }
     floor.apply(w.y, w.used, FLOOR_GAIN, mut bins)?
     t.inverse(bins, mut w.tmp.items.slice_mut(0, t.half / 2), mut w.wave.items.slice_mut(0, t.half * 2))
     mode.block
@@ -105,31 +115,26 @@ test "stb_vorbis short conversion rounds halfway samples to even and saturates" 
     assert sample16(1.0) == 32767 && sample16(-1.01) == -32768
 }
 
-// Overlap-add between consecutive block centers. A short block following
-// a long one leaves an unwindowed prefix, the reverse leaves a suffix.
-priv fn Decoder.overlap(d: Decoder, block: u64, mut w: Work, mut out: Vec<i16>, count: u64, final: bool) {
+// vorbis_finish_frame emits up to the right window and retains just that
+// window. A long-to-short prefix belongs to the long block, even when the
+// final packet's granule lies inside that already emitted prefix.
+priv fn Decoder.overlap(d: Decoder, block: u64, mut w: Work, mut out: Vec<i16>, count: u64) {
     let half = d.transforms[block].half
     if w.last != 0 {
-        let size = std.num.min(half, w.last)
-        let window = d.transforms[if size == d.transforms[0].half { 0 } else { 1 }].window
-        let left = (w.last - size) / 2
-        let right = (half - size) / 2
-        // vorbis_finish_frame already returned the previous block up to
-        // its right window. Only the last packet can be shortened by EOS,
-        // even when its granule falls inside that unwindowed prefix.
-        let limit = if final { std.num.max(count, out.len() + left) } else { count }
-        for i in 0..std.num.min(left, limit - out.len()) { out.push(sample16(w.previous[i])) }
-        for i in 0..std.num.min(size, limit - out.len()) {
-            let x = std.f32.fma(w.wave[right+i], window[i], w.previous[left+i] * window[size-1-i])
+        let window = d.transforms[if w.last == d.transforms[0].half { 0 } else { 1 }].window
+        let size = std.num.min(w.right - w.left, count - out.len())
+        let shared = std.num.min(w.last, size)
+        for i in 0..shared {
+            let x = std.f32.fma(w.wave[w.left+i], window[i], w.previous[i] * window[w.last-1-i])
             out.push(sample16(x))
         }
-        for i in 0..std.num.min(right, limit - out.len()) { out.push(sample16(w.wave[right+size+i])) }
+        for i in shared..size { out.push(sample16(w.wave[w.left+i])) }
     }
-    for i in 0..half { w.previous[i] = w.wave[half+i] }
-    w.last = half
+    w.last = half - 2 * (w.right - half)
+    for i in 0..w.last { w.previous[i] = w.wave[w.right+i] }
 }
 
-fn vorbis(data: [u8], count: u64) -> Vec<i16> fails { Error } {
+fn vorbis(data: [u8], count: u64, readable: u64) -> Vec<i16> fails { Error } {
     let packet = std.bytes.Bytes.new()
     let output = Vec.with_capacity<i16>(count)
     let decoder = Decoder {}
@@ -144,7 +149,12 @@ fn vorbis(data: [u8], count: u64) -> Vec<i16> fails { Error } {
         let at = stop
         for i in (page+27)..stop {
             let size = data[i].to_u64()
-            packet.push_bytes(data[at..at+size])
+            // get8 returns zero at EOF, even mid-packet. Lacing still
+            // describes the original packet, including that final byte.
+            if size > 0 && at + size > readable {
+                packet.push_bytes(data[at..at+size-1])
+                packet.push_byte(0)
+            } else { packet.push_bytes(data[at..at+size]) }
             at += size
             if size == 255 { continue }
             let bytes = packet.view_of()
@@ -160,10 +170,12 @@ fn vorbis(data: [u8], count: u64) -> Vec<i16> fails { Error } {
                 work = Work { bins: Vec.filled(large/2, 0.0), classes: Vec.filled(large/2, 0), wave: Vec.filled(large, 0.0),
                     tmp: Vec.filled(large/4, Pair {}), previous: Vec.filled(large/2, 0.0) }
             } else {
-                let block = decoder.packet(bytes, mut work)?
                 let final = i+1 == stop && (data[page+5] & 4) != 0
-                decoder.overlap(block, mut work, mut output, count, final)
-                if output.len() >= count { return output }
+                let block = decoder.packet(bytes, mut work)?
+                decoder.overlap(block, mut work, mut output, if final { count } else { count + large / 4 })
+                // A one-byte silent packet may have lost its long block
+                // flag at EOF. stb can only emit the short window then.
+                if output.len() >= count || (final && readable < at && bytes.len() == 1) { return output }
             }
             number += 1
             packet.clear()
