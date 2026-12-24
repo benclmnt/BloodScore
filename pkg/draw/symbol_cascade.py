@@ -20,9 +20,11 @@ LATIN = range(0xa1, 0x250)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
-KANA = (range(0x3001, 0x3100), range(0xff01, 0xffa0))
+# Halfwidth Hangul follows halfwidth kana in the same Unicode block.
+# Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
+EAST_ASIAN = (range(0x3001, 0x3100), range(0xff01, 0xfff0))
 HAN = range(0x4e00, 0xa000)
-BLOCKS = (*ALPHABETS, PUNCTUATION[1], SYMBOLS[1], *KANA)
+BLOCKS = (*ALPHABETS, PUNCTUATION[1], SYMBOLS[1], *EAST_ASIAN)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -157,7 +159,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
-    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (KANA, (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn'))]:
+    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (EAST_ASIAN, (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn'))]:
         for i, row in probe(mscore, primary, blocks, categories):
             # Keep destinations outside the input block for recover_aliases:
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
