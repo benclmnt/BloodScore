@@ -47,6 +47,8 @@ priv struct Scan {
     /// Chords of the bar with a stroke through the stem, and the glyphs of its articulations.
     slashed: Set<ms_score.ItemId> = Set.new()
     glyphs: Map<ms_score.ItemId, ms_score.SymId> = Map.new()
+    /// Its notes on tablature that don't show, by the user or a bend.
+    unseen: Set<ms_score.ItemId> = Set.new()
     /// How many parentheses its chords have around their notes.
     enclosed: Map<ms_score.ItemId, u64> = Map.new()
     /// The small notes ornaments show, by chord.
@@ -54,6 +56,8 @@ priv struct Scan {
     /// The next of `Layout.lyrics`, which are in the order of the systems, with partial lines after them all.
     lyric: u64 = 0
     hammer_ons: Vec<ms_score.ItemId> = []
+    /// Bends whose hold line has been told.
+    holds: Set<ms_score.ItemId> = Set.new()
 }
 
 priv fn spot_at(track: u64, measure: i64, beat: f64) -> Spot {
@@ -141,7 +145,11 @@ priv fn Found.tell_length(mut f: Found, d: ms_score.Duration) {
 /// Tells of an element of the score as it is, without what hangs on it.
 priv fn Scan.tell(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId) {
     let kind = s.kind(id)
-    if !s.show_invisible && !s.get_bool(id, .Visible) { return }
+    if !s.show_invisible {
+        // Bends show and hide notes on tablature, whatever the user did.
+        let tab = kind is .Note && s.staff_type(s.staff_of(id), s.tick(id)).is_tab()
+        if if tab { v.unseen.contains(id) } else { !s.get_bool(id, .Visible) } { return }
+    }
     let f = Found { kind }
     let parent = s.parent(id)
     match kind {
@@ -351,7 +359,7 @@ priv fn Scan.segment(mut v: Scan, s: ms_score.Score, seg: ms_score.ItemId, signs
             .MeasureRepeat | .Breath => v.item(s, x)
             // It stands among the signs.
             .Ambitus => if signs { v.item(s, x) }
-            .Clef | .Keysig | .Timesig | .BarLine => if signs && !(s.kind(x) is .BarLine && s.tick(x).is_zero()) || s.segment(seg).ty == ms_score.SEG_BAR_LINE { v.item(s, x) }
+            .Clef | .Keysig | .Timesig | .BarLine => if signs && !(s.kind(x) is .BarLine && s.tick(x).is_zero()) { v.item(s, x) }
             _ => {}
         }
     }
@@ -512,7 +520,11 @@ priv fn Scan.note_glyphs(mut v: Scan, s: ms_score.Score, sys: ms_layout.System, 
     v.slashed.clear()
     v.glyphs.clear()
     v.enclosed.clear()
+    v.unseen.clear()
     for e in bar.els {
+        if e.is(ms_layout.EL_VISIBLE) || s.show_invisible {} else if e.kind is .Note {
+            if e.item.ok() { let _ = v.unseen.insert(e.item) }
+        } else if e.kind is .Parenthesis { continue }
         if !(e.kind is .Parenthesis) || e.cr == ms_layout.NONE || e.is(ms_layout.EL_SYSTEM_START) && n != sys.first { continue }
         let c = bar.crs[e.cr].item
         v.enclosed.insert(c, (v.enclosed.lookup(c) ?? 0) + 1)
@@ -577,13 +589,14 @@ priv fn Scan.system(mut v: Scan, s: ms_score.Score, l: ms_layout.Layout, sys: ms
     // Those of lyrics are laid out ahead of voltas and changes of tempo (SystemLayout::layoutElements).
     let sung = false
     for m in sys.marks.list {
+        if m.kind is .GuitarBendHoldSegment { v.hold(s, m.item) } else if m.kind is .GuitarBendSegment { v.note_line(s, m.item) }
         // Lines between notes come with their notes, and those of lyrics are told together, also ones the user changed.
         if !m.item.ok() || !s.kind(m.item).is_spanner() || s.kind(m.item) is .LaissezVib | .PartialTie | .Lyricsline || s.spanner(m.item).anchor is .Note { continue }
         if !sung && s.kind(m.item) is .Volta | .GradualTempoChange {
             v.lyrics_lines(s, l, sys)
             sung = true
         }
-        v.line(s, m.item)
+        v.line(s, l, m.item)
     }
     if !sung { v.lyrics_lines(s, l, sys) }
     let end = l.bars[sys.last - 1].end_tick()
@@ -604,21 +617,26 @@ priv fn Scan.hopo_letters(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId, f
 /// Lines between notes; those of systems come after them.
 priv fn Scan.note_lines(mut v: Scan, s: ms_score.Score) {
     for id in std.mem.take(mut v.between) {
-        if s.kind(id) is .LaissezVib | .PartialTie {
-            v.item(s, id)
-            continue
+        match s.kind(id) {
+            .LaissezVib | .PartialTie => v.item(s, id)
+            // The systems have them in the order of their ends.
+            .GuitarBend => {}
+            _ => v.note_line(s, id)
         }
-        let x = s.spanner(id).to_owned()
-        if !x.start.ok() || !s.show_invisible && !s.get_bool(id, .Visible) { continue }
-        // A slight bend ends where it starts.
-        let last = if x.end.ok() { x.end } else { x.start }
-        // A text line between notes; the reference leaves its end without a staff.
-        let kind = if s.kind(id) is .Textline { ms_score.ElementType.Noteline } else { s.kind(id) }
-        let end = if kind is .Noteline { s.ntracks() } else { s.track(last) }
-        v.put(s, s.tick(x.start), Found {
-            kind, name: s.subtype_name(id), from: end_spot(s, s.tick(x.start), s.track(x.start)), to: end_spot(s, s.tick(last), end)
-        })
     }
+}
+
+priv fn Scan.note_line(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId) {
+    let x = s.spanner(id).to_owned()
+    if !x.start.ok() || !s.show_invisible && !s.get_bool(id, .Visible) || !v.lines.insert(id) { return }
+    // A slight bend ends where it starts.
+    let last = if x.end.ok() { x.end } else { x.start }
+    // A text line between notes; the reference leaves its end without a staff.
+    let kind = if s.kind(id) is .Textline { ms_score.ElementType.Noteline } else { s.kind(id) }
+    let end = if kind is .Noteline { s.ntracks() } else { s.track(last) }
+    v.put(s, s.tick(x.start), Found {
+        kind, name: s.subtype_name(id), from: end_spot(s, s.tick(x.start), s.track(x.start)), to: end_spot(s, s.tick(last), end)
+    })
 }
 
 /// The dashes and melismas that start in a system.
@@ -634,15 +652,6 @@ priv fn Scan.lyrics_lines(mut v: Scan, s: ms_score.Score, l: ms_layout.Layout, s
     }
 }
 
-/// Lines the marks of a system leave out.
-priv fn Scan.other_lines(mut v: Scan, s: ms_score.Score) {
-    for id in s.spanners {
-        if s.kind(id) is .Tie | .LaissezVib | .PartialTie { continue }
-        let staff = s.staff_of(id)
-        if s.staves[staff].visible && s.part_of(staff).show { v.line(s, id) }
-    }
-}
-
 priv fn words_of(t: ms_layout.TextBox) -> str {
     let lines: Vec<str> = []
     for l in t.lines {
@@ -653,11 +662,25 @@ priv fn words_of(t: ms_layout.TextBox) -> str {
     std.text.join(lines, "\n")
 }
 
-priv fn Scan.line(mut v: Scan, s: ms_score.Score, id: ms_score.ItemId) {
+/// The line that holds a bend, told once however many systems it crosses.
+priv fn Scan.hold(mut v: Scan, s: ms_score.Score, bend: ms_score.ItemId) {
+    let last = s.held_to(bend)
+    if !last.ok() || !v.holds.insert(bend) { return }
+    let first = s.spanner(bend).end
+    let from = end_spot(s, s.tick(first), s.track(first))
+    v.put(s, s.tick(first), Found { kind: .GuitarBendHold, from, to: end_spot(s, s.tick(last), s.track(last)) })
+}
+
+/// Where a line starts or ends: at the start of a multimeasure rest if that is within one (`Score::tick2segment`).
+priv fn end_tick(l: ms_layout.Layout, tick: ms_score.Fraction) -> ms_score.Fraction {
+    if l.bar_at(tick) is .Some(n) && l.bars[n].mmrest > 0 && tick < l.bars[n].end_tick() { l.bars[n].tick } else { tick }
+}
+
+priv fn Scan.line(mut v: Scan, s: ms_score.Score, l: ms_layout.Layout, id: ms_score.ItemId) {
     if !v.lines.insert(id) || !s.show_invisible && !s.get_bool(id, .Visible) { return }
     let x = s.spanner(id).to_owned()
     v.put(s, x.tick, Found {
-        kind: s.kind(id), name: s.subtype_name(id), from: end_spot(s, x.tick, s.track(id)), to: end_spot(s, x.tick2(), x.track2.to_u64())
+        kind: s.kind(id), name: s.subtype_name(id), from: end_spot(s, end_tick(l, x.tick), s.track(id)), to: end_spot(s, end_tick(l, x.tick2()), x.track2.to_u64())
     })
     let ornament = if s.kind(id) is .Trill { s.child(id, .Ornament) } else { ms_score.NO_ITEM }
     if ornament.ok() { v.cue_note(s, ornament, s.trill_chord(id)) }
@@ -699,7 +722,6 @@ fn encode_elements(s: ms_score.Score) -> Vec<u8> {
     v.note_lines(s)
     for id in s.spanners { if s.kind(id) is .HammerOnPullOff { v.hammer_ons.push(id) } }
     for sys in l.systems { if !sys.frame { v.system(s, l, sys) } }
-    v.other_lines(s)
     v.out.sort_by { a, b => if a.part != b.part { a.part.cmp(b.part) } else { a.instrument.cmp(b.instrument) } }
     let w = bscore.qt_json.Writer.compact()
     w.open('[')
