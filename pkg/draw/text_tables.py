@@ -14,7 +14,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_MEMBER, KOREAN_UI, cascade, is_text_face
+from symbol_cascade import ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_MEMBER, KOREAN_UI, cascade, geeza_chain, is_text_face
 
 
 def lookups(font, table, features, scripts=None):
@@ -130,6 +130,91 @@ def ligatures(font, cmap, feature='liga'):
     return result
 
 
+def aat_ligature(font, table, parts, actions):
+    # Ligature actions pop components in reverse order.
+    assert len(parts) == len(actions) and not any(a.Store for a in actions[:-1])
+    k = sum(table.LigComponents[font.getGlyphID(part) + action.GlyphIndexDelta]
+            for part, action in zip(reversed(parts), actions))
+    return table.Ligatures[k]
+
+
+def arabic_aat(font, cmap, compositions):
+    """Specialize Geeza Pro's default morx chain into Arabic joining
+    forms and ligatures. Qt walks these tables in logical order. The
+    last noncontextual lookup replaces some of the final forms again.
+    """
+    active, final = geeza_chain(font)
+    def alt(g):
+        return final.get(g, g)
+
+    forms = defaultdict(dict)
+    ligatures = {}
+    for sub in active:
+        assert sub.ProcessingOrder == 'ReversedLayoutOrder'
+        if sub.MorphType == 1:
+            table = sub.SubStruct.StateTable
+            # A joining pair changes the marked left letter to initial
+            # and the current one to final. Another join makes the
+            # previously final letter medial.
+            dual = table.GlyphClasses[cmap[0x628]]
+            start = table.States[0].Transitions[dual]
+            pair = table.States[start.NewState].Transitions[dual]
+            triple = table.States[pair.NewState].Transitions[dual]
+            for join, index in enumerate((pair.CurrentIndex, pair.MarkIndex, triple.MarkIndex), 1):
+                mappings = table.PerGlyphLookups[index]
+                for g in cmap.values():
+                    if g in mappings:
+                        forms[alt(g)][join] = alt(mappings[g])
+        elif sub.MorphType == 2:
+            table = sub.SubStruct.StateTable
+            # Only component transitions matter for adjacent glyphs.
+            # The first table composes alef + hamza etc. before joining.
+            target = ligatures if forms else compositions
+            def visit(state, parts):
+                for g, cls in table.GlyphClasses.items():
+                    t = table.States[state].Transitions[cls]
+                    if not t.SetComponent or t.DontAdvance:
+                        continue
+                    seq = (*parts, g)
+                    if t.Actions:
+                        result = aat_ligature(font, table, seq, t.Actions)
+                        target[tuple(map(alt, seq))] = alt(result)
+                    elif len(seq) < 3:
+                        visit(t.NewState, seq)
+            visit(0, ())
+    cmap.update({c: alt(g) for c, g in cmap.items()})
+    return forms, {}, ligatures
+
+
+def aat_kern(font, entries, pack):
+    """Compile Apple kern format 1. Reindex classes by metric row and
+    resolve byte offsets into state indices and stack actions once.
+    """
+    result = ''
+    for sub in font['kern'].kernTables:
+        assert sub.format == 1 and sub.data[4] in (0, 64)
+        d = sub.data[8:]
+        width, classes, states, transitions, values = struct.unpack_from('>5H', d)
+        first, count = struct.unpack_from('>2H', d, classes)
+        glyphs = d[classes + 4:classes + 4 + count]
+        ids = (font.getGlyphID(g) for _, g in entries)
+        rows = ''.join(pack(glyphs[i-first] if first <= i < first+count else 1, 1) for i in ids)
+        matrix = ''.join(pack(x, 2) for x in d[states:transitions])
+        actions = ''
+        for at in range(transitions, values, 4):
+            nxt, flags = struct.unpack_from('>2H', d, at)
+            assert not flags & 0x4000 and (nxt - states) % width == 0
+            offset = flags & 0x3fff
+            action = 0 if not offset else (offset - values) // 2 + 1
+            actions += pack((nxt - states) // width, 1) + pack(flags >> 15, 1) + pack(action, 1)
+        # Signed deltas with bit zero marking the last popped value.
+        deltas = ''.join(pack(v + 2048, 2) for v, in struct.iter_unpack('>h', d[values:]))
+        header = pack(sub.data[4] >> 6, 1) + pack(width, 1) + pack(len(rows), 2) + pack(len(matrix), 2) + pack(len(actions), 2)
+        body = header + rows + matrix + actions + deltas
+        result += pack(len(body) + 3, 3) + body
+    return result
+
+
 def hebrew_aat(font, cmap, ligatures):
     # Lucida Grande: active morx chains form e.g. dalet + qamats
     # (unencoded), or substitute just a narrow or wide vowel glyph.
@@ -151,11 +236,7 @@ def hebrew_aat(font, cmap, ligatures):
                     if sub.MorphType == 2:
                         if not t.Actions:
                             continue
-                        # Ligature actions pop components in reverse order.
-                        assert len(t.Actions) == 2 and not t.Actions[0].Store
-                        k = sum(table.LigComponents[font.getGlyphID(part) + action.GlyphIndexDelta]
-                                for part, action in zip((mark, g), t.Actions))
-                        ligatures[g, mark] = table.Ligatures[k]
+                        ligatures[g, mark] = aat_ligature(font, table, (g, mark), t.Actions)
                     elif t.CurrentIndex != 0xffff:
                         alt = table.PerGlyphLookups[t.CurrentIndex].get(mark)
                         if alt:
@@ -342,6 +423,7 @@ def script_runs(codes, pack):
     lines = [f'priv const SCRIPT_RUNS: str = r"{"".join(result)}"',
              f'priv const SCRIPT_HANGUL: u8 = {scripts["Hang"]}',
              f'priv const SCRIPT_HEBREW: u8 = {scripts["Hebr"] | 128}',
+             f'priv const SCRIPT_ARABIC: u8 = {scripts["Arab"] | 128}',
              'priv fn mark_script(script: u8) -> u64 {', '    match script & 127 {']
     for i, tag in enumerate(MARK_SCRIPTS[1:], 1):
         lines.append(f'        {scripts[tag.title()]} => {1 << i},')
@@ -750,6 +832,8 @@ def generate(module, fonts, pack, signed):
     fallback_pairs = []
     fallback_marks = {}
     hebrew_context = defaultdict(list)
+    arabic_forms = {}
+    arabic_kern = {}
     winding = []
     conics = []
     postscript = []
@@ -893,7 +977,8 @@ def generate(module, fonts, pack, signed):
                 if len(seq) == 2 and seq[1] in (0x3099, 0x309a):
                     kana.setdefault(seq, glyph)
         hebrew = ident in outlines and 0x5d0 in cmap
-        hebrew_pairs = {}
+        compositions = {}
+        arabic = arabic_aat(font, cmap, compositions) if fallback and name == 'Geeza Pro' else None
         hebrew_gpos = hebrew and any(lookups(font, 'GPOS', {'mark'}, {'hebr'}))
         if hebrew:
             # hb-ot-shaper-hebrew falls back to the presentation forms
@@ -904,9 +989,9 @@ def generate(module, fonts, pack, signed):
                         for a, ligs in getattr(sub, 'ligatures', {}).items():
                             for lig in ligs:
                                 if len(lig.Component) == 1:
-                                    hebrew_pairs[a, lig.Component[0]] = lig.LigGlyph
+                                    compositions[a, lig.Component[0]] = lig.LigGlyph
             else:
-                hebrew_pairs = {(cmap[a], cmap[b]): cmap[c] for c, a, b in decompositions(cmap)
+                compositions = {(cmap[a], cmap[b]): cmap[c] for c, a, b in decompositions(cmap)
                                 if 0xfb1d <= c <= 0xfb4e and b}
             # Dotted shin with dagesh: HarfBuzz moves the dot before
             # dagesh, opposite to the Unicode decomposition of FB2C/D.
@@ -914,8 +999,8 @@ def generate(module, fonts, pack, signed):
             for combined in (0xfb2c, 0xfb2d):
                 if combined in cmap:
                     shin, dagesh, dot = map(ord, unicodedata.normalize('NFD', chr(combined)))
-                    dotted = hebrew_pairs[cmap[shin], cmap[dot]]
-                    hebrew_pairs[dotted, cmap[dagesh]] = cmap[combined]
+                    dotted = compositions[cmap[shin], cmap[dot]]
+                    compositions[dotted, cmap[dagesh]] = cmap[combined]
         if 'CFF ' in font:
             masks = contour_winding(font, raw, pack, [*cmap.values(), *kana.values()] if fallback else font.getGlyphOrder())
             if masks:
@@ -957,8 +1042,8 @@ def generate(module, fonts, pack, signed):
         idx = {}
         for i, (_, g) in enumerate(entries):
             idx.setdefault(g, i)
-        alternates = hebrew_aat(font, cmap, hebrew_pairs) if hebrew else {}
-        extra = set(liga.values()) | set(kana.values()) | set(hebrew_pairs.values()) | set(alternates.values())
+        alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
+        extra = set(liga.values()) | set(kana.values()) | set(compositions.values()) | set(alternates.values())
         features, first_split = ((), None) if fallback else item_features(font, cmap)
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
@@ -967,7 +1052,8 @@ def generate(module, fonts, pack, signed):
             # Invisible fallback runs use this face's space.
             assert raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
             bidi_codes.update(cmap)
-            forms, split, ligs = features
+        if bidi or arabic:
+            forms, split, ligs = arabic or features
             for g, alts in forms.items():
                 extra.update([g, *alts.values()])
             for g, pair in split.items():
@@ -982,10 +1068,13 @@ def generate(module, fonts, pack, signed):
         for g in sorted(extra - idx.keys()):
             idx[g] = len(entries)
             entries.append((0, g))
+        if arabic:
+            arabic_forms[ident] = item_tables(arabic, idx, pack)
+            arabic_kern[ident] = aat_kern(font, entries, pack)
         # Key the substitution by metric rows: a ligature can be the
         # first input of a further lookup, even without a cmap entry.
         pairs = {(idx[cmap[a]], idx[cmap[b]]): idx[glyph] for (a, b), glyph in kana.items()}
-        pairs.update({(idx[a], idx[b]): idx[glyph] for (a, b), glyph in hebrew_pairs.items() if a in idx and b in idx})
+        pairs.update({(idx[a], idx[b]): idx[glyph] for (a, b), glyph in compositions.items() if a in idx and b in idx})
         # The high bit distinguishes a replacement mark from a ligature.
         pairs.update({(idx[a], idx[b]): 0x8000 | idx[glyph] for (a, b), glyph in alternates.items()})
         for (a, b), row in sorted(pairs.items()):
@@ -1158,6 +1247,11 @@ def generate(module, fonts, pack, signed):
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{data}",')
     lines += ['        _ => ""', '    }', '}']
     lines.append(f'priv const FALLBACK_PAIRS: str = r"{"".join(fallback_pairs)}"')
+    for key, table in [('arabic_forms', arabic_forms), ('arabic_kern', arabic_kern)]:
+        lines += [f'priv fn {key}(index: u8) -> str {{', '    match index {']
+        for ident, data in table.items():
+            lines.append(f'        {ident} => r"{data}",')
+        lines += ['        _ => ""', '    }', '}']
     lines += ['priv fn hebrew_context(index: u8) -> str {', '    match index {']
     for rules, ids in hebrew_context.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')

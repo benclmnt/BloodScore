@@ -201,42 +201,58 @@ priv fn joined(data: str, forms: u64, row: u64, join: u8) -> u16 {
     row.to_u16()
 }
 
-priv fn same_item(next: PositionedGlyph, level: u8) -> bool {
-    next.fallback == 0 && next.level == level && next.flags & SCRIPT_BREAK == 0
+priv fn same_item(next: PositionedGlyph, g: PositionedGlyph) -> bool {
+    next.fallback == g.fallback && next.level == g.level && next.flags & SCRIPT_BREAK == 0
 }
 
-priv fn item_ligatures(data: str, pairs: u64, latin: bool, mut run: Vec<PositionedGlyph>) {
+// morx leaves deleted components in the buffer until after kerning.
+// Letter ligatures skip points; separate point ligatures (shadda with
+// a vowel) match the consecutive marks themselves.
+priv const AAT_POINT: u8 = 16
+priv const AAT_DELETED: u16 = 65535
+
+priv fn next_component(run: [PositionedGlyph], at: u64, skip: bool) -> u64 {
+    let next = at + 1
+    if skip { while next < run.len() && run[next].flags & AAT_POINT != 0 { next += 1 } }
+    next
+}
+
+priv fn item_ligatures(data: str, pairs: u64, latin: bool, engine: u8, first: u64, mut run: Vec<PositionedGlyph>) {
     let n = unpack(data, pairs, 2)
     let triples = pairs + 2 + n * 9
     let m = unpack(data, triples, 2)
     let quads = triples + 2 + m * 12
     let q = unpack(data, quads, 2)
     if n == 0 && m == 0 && q == 0 { return }
-    let used: u64 = 0
-    let pos: u64 = 0
+    let used = first
+    let pos = first
     while pos < run.len() {
         let g = run[pos]
+        let skip = engine != 0 && g.flags & AAT_POINT == 0
+        let second = next_component(run, pos, skip)
         pos += 1
-        if (latin || g.level & 1 != 0) && g.fallback == 0 && pos < run.len() && same_item(run[pos], g.level) {
-            let key = (g.id.to_u64() << 18) | run[pos].id.to_u64()
+        if (latin || g.level & 1 != 0) && g.fallback == engine && g.id != AAT_DELETED && second < run.len() && same_item(run[second], g) {
+            let key = (g.id.to_u64() << 18) | run[second].id.to_u64()
             let entry = data.len()
-            if (q != 0 || m != 0) && pos + 1 < run.len() && same_item(run[pos + 1], g.level) {
-                let three = (key << 18) | run[pos + 1].id.to_u64()
+            let last = second
+            let third = next_component(run, second, skip)
+            if (q != 0 || m != 0) && third < run.len() && same_item(run[third], g) {
+                let three = (key << 18) | run[third].id.to_u64()
                 // Four packed row numbers exceed 64 bits. Arial has just
                 // three such ligatures, two sharing the first three rows.
-                if q != 0 && pos + 2 < run.len() && same_item(run[pos + 2], g.level) {
+                if q != 0 && third + 1 < run.len() && same_item(run[third + 1], g) {
                     for i in 0..q {
                         let at = quads + 2 + 15 * i
-                        if unpack(data, at, 9) == three && unpack(data, at + 9, 3) == run[pos + 2].id.to_u64() {
+                        if unpack(data, at, 9) == three && unpack(data, at + 9, 3) == run[third + 1].id.to_u64() {
                             entry = at + 12
-                            pos += 2
+                            last = third + 1
                             break
                         }
                     }
                 }
                 if entry == data.len() && m != 0 {
                     entry = record_at(data, triples + 2, m, 12, 9, three)
-                    if entry < data.len() { pos += 1; entry += 9 }
+                    if entry < data.len() { last = third; entry += 9 }
                 }
             }
             if entry == data.len() {
@@ -245,11 +261,78 @@ priv fn item_ligatures(data: str, pairs: u64, latin: bool, mut run: Vec<Position
             }
             if entry < data.len() {
                 g.id = unpack(data, entry, 3).to_u16()
-                g.end = run[pos].end
-                pos += 1
+                g.end = run[last].end
+                if engine == 0 { pos = last + 1 } else {
+                    run[second].id = AAT_DELETED
+                    run[last].id = AAT_DELETED
+                    if skip {
+                        let past = next_component(run, last, true)
+                        for i in pos..past { run[i].start = g.start; run[i].end = g.end }
+                    }
+                }
             }
         }
         run[used] = g
+        used += 1
+    }
+    run.truncate(used)
+}
+
+// Apple kern format 1 reads a right-to-left run in visual order. State
+// transitions push glyph positions and pop signed adjustments; a zero
+// class at end of text flushes the last pending action. The integer x/y
+// fields are still design units, as with contextual GPOS.
+priv fn kern_aat(data: str, first: u64, mut run: Vec<PositionedGlyph>) {
+    let at: u64 = 0
+    let stack: [u64; 8] = [0; 8]
+    while at < data.len() {
+        let cross = unpack(data, at + 3, 1) != 0
+        let width = unpack(data, at + 4, 1)
+        let classes = at + 11
+        let states = classes + unpack(data, at + 5, 2)
+        let actions = states + unpack(data, at + 7, 2)
+        let values = actions + unpack(data, at + 9, 2)
+        let state: u64 = 0
+        let depth: u64 = 0
+        let pos = run.len()
+        loop {
+            let end = pos == first
+            if !end { pos -= 1 }
+            let cls = if end { 0 } else if run[pos].id == AAT_DELETED { 2 } else { unpack(data, classes + run[pos].id.to_u64(), 1) }
+            let entry = actions + 3 * unpack(data, states + 2 * (state * width + cls), 2)
+            state = unpack(data, entry, 1)
+            if !end && unpack(data, entry + 1, 1) != 0 {
+                if depth == 8 { depth = 0 }
+                stack[depth] = pos
+                depth += 1
+            }
+            let action = unpack(data, entry + 2, 1)
+            while action != 0 && depth > 0 {
+                depth -= 1
+                let index = stack[depth]
+                let raw = unpack(data, values + 2 * (action - 1), 2)
+                let by = (raw & 4094).to_f64() - 2048.0
+                if cross { run[index].y -= by } else { run[index].x += by }
+                if raw & 1 != 0 { break }
+                action += 1
+            }
+            if end { break }
+        }
+        at += unpack(data, at, 3)
+    }
+    // Cross-stream kerning moves every following glyph until cancelled.
+    let y = 0.0
+    let i = run.len()
+    while i > first {
+        i -= 1
+        y += run[i].y
+        run[i].y = y
+    }
+    let used = first
+    for j in first..run.len() {
+        if run[j].id == AAT_DELETED { continue }
+        run[used] = run[j]
+        run[used].flags = 0
         used += 1
     }
     run.truncate(used)
@@ -383,7 +466,7 @@ priv fn itemize(data: str, face: FaceIndex, fm: FontMetrics, text: str, mut char
         if first != 0 { run[from].flags |= SCRIPT_BREAK }
         first = limit
     }
-    if bidi || latin { item_ligatures(data, split + 2 + 9 * count, latin, mut run) }
+    if bidi || latin { item_ligatures(data, split + 2 + 9 * count, latin, 0, 0, mut run) }
     if hebrew { hebrew_items(fm.index, mut run) }
     true
 }
@@ -419,6 +502,24 @@ priv fn bidi_item(data: str, face: FaceIndex, text: str, mut chars: Vec<Scalar>,
     let start = chars[first].start
     while pos < limit {
         let c = chars[pos]
+        if c.script == SCRIPT_ARABIC && c.fallback >= FIRST_OUTLINE {
+            let forms = arabic_forms(c.fallback - FIRST_OUTLINE)
+            if !forms.is_empty() {
+                let begin = run.len()
+                while pos < limit && chars[pos].fallback == c.fallback {
+                    let letter = chars[pos]
+                    let id = joined(forms, 0, letter.fallback_row.to_u64(), letter.join)
+                    let flags: u8 = if letter.order != 0 { AAT_POINT } else { 0 }
+                    run.push(PositionedGlyph { id, flags, level: c.level, fallback: c.fallback, script: c.script, x: 0.0, start: letter.start, end: letter.end })
+                    pos += 1
+                }
+                // No decomposition table in these AAT faces. Required
+                // ligatures use the just-substituted joining forms.
+                item_ligatures(forms, 4 + 12 * unpack(forms, 0, 2), false, c.fallback, begin, mut run)
+                kern_aat(arabic_kern(c.fallback - FIRST_OUTLINE), begin, mut run)
+                continue
+            }
+        }
         if pos == first || chars[pos - 1].end <= c.start { start = c.start }
         // Qt retains controls as space glyphs with zero advance. Even
         // missing isolates remain in the primary face on CoreText.

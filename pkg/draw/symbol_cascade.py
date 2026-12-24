@@ -31,7 +31,8 @@ HEBREW_UI = '.SFHebrew-Regular'
 KOREAN_UI = '.AppleKoreanFont-Regular'
 KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 HEBREW = (range(0x591, 0x600),)
-BLOCKS = (*ALPHABETS, *HEBREW, PUNCTUATION[1], SYMBOLS[1], KANA, COMPAT_JAMO, WIDTH_FORMS)
+ARABIC = (range(0x600, 0x700),)
+BLOCKS = (*ALPHABETS, *HEBREW, *ARABIC, PUNCTUATION[1], SYMBOLS[1], KANA, COMPAT_JAMO, WIDTH_FORMS)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -58,10 +59,13 @@ def font_codes(pdf):
 def probe(mscore, primary, blocks, categories):
     symbols = ''.join(chr(c) for block in blocks for c in block
                       if unicodedata.category(chr(c)) in categories)
+    # Joined forms are mostly unencoded. Probe isolated Arabic letters
+    # so the PDF's ToUnicode table contains the nominal cmap glyphs.
+    text_input = ' '.join(symbols) if blocks == ARABIC else symbols
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for i, (family, bold, italic, _) in primary.items():
-            text = escape(symbols)
+            text = escape(text_input)
             if bold == 'true':
                 text = f'<b>{text}</b>'
             if italic == 'true':
@@ -95,7 +99,7 @@ def system_faces(root):
                      'ヒラギノ角ゴシック W6.ttc', 'ヒラギノ明朝 ProN.ttc', 'Supplemental/Apple Chancery.ttf',
                      'Supplemental/Arial Unicode.ttf', 'AppleSDGothicNeo.ttc', 'MuktaMahee.ttc',
                      'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
-                     'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf'):
+                     'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -108,6 +112,13 @@ def system_faces(root):
 
 def is_text_face(name, cmap):
     return name != 'Campania' and all(c in cmap for c in range(65, 91))
+
+
+def geeza_chain(font):
+    chain, = font['morx'].table.MorphChain
+    active = [s for s in chain.MorphSubtable if s.SubFeatureFlags & chain.DefaultFlags]
+    final, = (s.SubStruct.Substitution for s in active if s.MorphType == 4)
+    return active, final
 
 
 def recover_aliases(choices, font, name, selected):
@@ -169,6 +180,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
     for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (HEBREW, (*SIGNS, 'Lo', 'Mn')),
+                               (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')),
                                ((KANA, WIDTH_FORMS), (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn')), ((COMPAT_JAMO,), ('Lo',))]:
         for i, row in probe(mscore, primary, blocks, categories):
             # Keep destinations outside the input block for recover_aliases:
@@ -271,6 +283,16 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
                                   and unicodedata.category(chr(c)) not in ('Cc', 'Cf'))
         if name not in selected:
             continue
+        if font['name'].getBestFamilyName() == 'Geeza Pro':
+            # Even in isolation, bold jeem, hah and qaf use unencoded
+            # variants. Their neighbours identify the script engine.
+            _, final = geeza_chain(font)
+            for c, g in font.getBestCmap().items():
+                if c in ARABIC[0] and final.get(g, g) != g:
+                    for row in choices.values():
+                        if c not in row and name in row.get(0x628, ()):
+                            row[c].add(name)
+                            selected[name].add(c)
         if 0x5d0 in selected[name]:
             # Hebrew presentation forms used by ccmp and the legacy
             # Unicode composition fallback in fonts without Hebrew GPOS.
