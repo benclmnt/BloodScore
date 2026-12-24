@@ -673,7 +673,10 @@ def generate(module, fonts, pack, signed):
     }
     first_fallback = len(paths)
     mscore = fonts.parent.parent / 'MuseScore 4.app/Contents/MacOS/mscore'
-    cascade_lines, outlines = cascade(mscore, paths, fallbacks, members)
+    # .Times Fallback shares the regular face's tables even when the
+    # requested style is synthetic. Keep its own cascade for those styles.
+    regular_aliases = {'Times': 'Times New Roman'}
+    cascade_lines, outlines = cascade(mscore, paths, fallbacks, members, regular_aliases)
     # Supplementary emoji use the color face independently of the primary
     # style. Retain single-scalar mappings, not ZWJ sequence substitutions.
     emoji = len(paths)
@@ -955,10 +958,8 @@ def generate(module, fonts, pack, signed):
     pairs = ''.join(pack(a, 3) + pack(b, 3) + pack(c, 3) for a, b, c in sorted(compose))
     lines.append(f'priv const COMPOSITIONS: str = r"{pairs}"')
     lines += ['', 'priv fn named_face(font: Font, family: str) -> u8 {', '    match family {']
-    # Qt's .Times Fallback uses Times New Roman Regular's exact font
-    # tables for every style; unlike an explicit Times New Roman request,
-    # bold and italic are synthesized.
-    by_family['Times'] = {(False, False): by_family['Times New Roman'][False, False]}
+    for alias, family in regular_aliases.items():
+        by_family[alias] = {(False, False): by_family[family][False, False]}
     for name, styles in by_family.items():
         expr = styles[False, False]
         if len(styles) == 4:

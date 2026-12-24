@@ -118,10 +118,15 @@ def recover_aliases(choices, font, name, selected):
                     original.remove(name)
 
 
-def cascade(mscore, paths, fallbacks, members):
+def cascade(mscore, paths, fallbacks, members, regular_aliases):
     # The style may pick a different member of a shared collection.
     def source(i):
         return TTFont(paths[i][3], fontNumber=members.get(i, (0, None))[0])
+
+    def register(target, i, style, family):
+        key = 4 * i + style
+        assert key not in target
+        target[key] = (family, 'true' if style & 1 else '', 'true' if style & 2 else '', paths[i][3])
 
     primary = {}
     music = {}
@@ -129,7 +134,7 @@ def cascade(mscore, paths, fallbacks, members):
     # Script has no separate face but requests W6 rather than W3 for Ⓟ.
     styles = {(name, b == 'true', i == 'true') for name, b, i, _ in paths}
     for i, face in enumerate(paths):
-        name, bold, italic, path = face
+        name, bold, italic, _ = face
         cmap = source(i).getBestCmap()
         text = cmap and is_text_face(name, cmap)
         if text or name.endswith(' Text'):
@@ -142,8 +147,13 @@ def cascade(mscore, paths, fallbacks, members):
                         b = False
                         it = it and (name, False, True) in styles
                 if (b, it) == (bold == 'true', italic == 'true'):
-                    target = primary if text else music
-                    target[4 * i + style] = (name, 'true' if style & 1 else '', 'true' if style & 2 else '', path)
+                    register(primary if text else music, i, style, name)
+    # The alias and its source share the regular key. Its synthetic styles
+    # have distinct keys on that same face, not on the family's styled files.
+    for alias, family in regular_aliases.items():
+        i, = (i for i, (name, b, it, _) in enumerate(paths) if name == family and not b and not it)
+        for style in range(1, 4):
+            register(primary, i, style, alias)
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
