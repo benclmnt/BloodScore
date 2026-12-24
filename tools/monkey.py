@@ -65,6 +65,8 @@ def sequence(seed, length, codes, audit):
             out.append(r.choice(['markings', f'markings/{r.randrange(4)}/{r.randrange(8)}']))
         elif x < .5:
             out += ['notation-select-all', 'time-delete']
+        elif x < .51:
+            out += ['hiding'] + [f'hiding/{r.randrange(8)}' for _ in range(r.randrange(1, 4))]
         else:
             out.append(r.choice(codes))
     return out
