@@ -22,7 +22,22 @@ pub struct LoadOptions {
 /// DrawData starts with the metric base style. Explicit sheets take precedence,
 /// and ReadStyleHook replaces this entire base for pre-4.0 scores.
 pub fn load_with(path: str, data: [u8], options: LoadOptions) -> ms_score.Score fails { Error } {
-    let s = read_master(path, data, options)?
+    if is_archive(data) || std.text.ascii_lower_str(path).ends_with(".mscz") { return load_from(Container.open(path, data)?, options)? }
+    finish_master(read_master(data, options)?, options)
+}
+
+/// The same from an archive that is open already.
+pub fn load_from(c: Container, options: LoadOptions) -> ms_score.Score fails { Error } {
+    let (s, about) = new_master(options)
+    let style = c.read(STYLE)?
+    s.custom_chords = c.read(CHORD_LIST)?
+    let refs = decode_score(Reader.owned(c.score()?), style, options.force, mut s, mut about)?
+    load_pictures(c, mut s.images, mut s.pictures)?
+    connect_master(mut s, refs)
+    finish_master(move s, options)
+}
+
+priv fn finish_master(move s: ms_score.Score, options: LoadOptions) -> ms_score.Score {
     if options.bare { return s }
     prepare_project_score(mut s)
     reset_stale_lines(mut s)
@@ -34,22 +49,22 @@ pub fn load_with(path: str, data: [u8], options: LoadOptions) -> ms_score.Score 
     s
 }
 
-priv fn read_master(path: str, data: [u8], options: LoadOptions, optimized: bool = false) -> ms_score.Score fails { Error } {
+priv fn new_master(options: LoadOptions) -> (ms_score.Score, ms_score.Excerpt) {
     let s = ms_score.Score.new()
-    let about = ms_score.Excerpt {}
-    let force = options.force
     if options.paper is .Some(page) { s.style.apply_page_size(page) }
     if options.test_mode { s.style.place_ties_as_new() }
-    let refs = if is_archive(data) || std.text.ascii_lower_str(path).ends_with(".mscz") {
-        let c = Container.open(path, data)?
-        let style = c.read(STYLE)?
-        s.custom_chords = c.read(CHORD_LIST)?
-        let requests = decode_score(Reader.owned(c.score()?), style, force, mut s, mut about)?
-        load_pictures(c, mut s.images, mut s.pictures)?
-        requests
-    } else {
-        decode_score(Reader.new(data), b"", force, mut s, mut about, optimized)?
-    }
+    (move s, ms_score.Excerpt {})
+}
+
+priv fn read_master(data: [u8], options: LoadOptions, optimized: bool = false) -> ms_score.Score fails { Error } {
+    let (s, about) = new_master(options)
+    let refs = decode_score(Reader.new(data), b"", options.force, mut s, mut about, optimized)?
+    connect_master(mut s, refs)
+    s
+}
+
+/// Links, keys and rests of a master whose file has been read.
+priv fn connect_master(mut s: ms_score.Score, refs: LinkRequests) {
     let last = refs.last
     // CompatUtils::mapHeaderFooterStyles changes the master sheet only.
     if s.version < 440 { map_header_footer(mut s.style) }
@@ -57,21 +72,22 @@ priv fn read_master(path: str, data: [u8], options: LoadOptions, optimized: bool
     if s.version < 420 { add_initial_keys(mut s, mut last) }
     restore_mmrest_links(mut s, mut last)
     finish_score(mut s)
-    s
 }
 
 /// Whether a score file is zipped, whatever its name.
 pub fn is_archive(data: [u8]) -> bool { data.len() >= 2 && data[0] == 'P' && data[1] == 'K' }
 
 /// Adds the stored part scores, sharing link groups with the master. In 3.x they are inside the score's own file;
-/// a file can have both.
+/// a file can have both. `data` is the file that the master was read from.
 pub fn load_excerpts(path: str, data: [u8], force: bool, mut d: ms_score.Doc, bare: bool = false) fails { Error } {
+    // Those of 1.x only list what is in their parts.
+    let nested = d.scores[0].holds_parts || d.scores[0].version <= 114
     if !is_archive(data) {
-        let _ = load_inner_scores(Reader.new(data), force, mut d, bare)?
+        if nested { let _ = load_inner_scores(Reader.new(data), force, mut d, bare)? }
         return
     }
     let c = Container.open(path, data)?
-    let inner = load_inner_scores(Reader.owned(c.score()?), force, mut d, bare)?
+    let inner: Option<LinkRegister> = if nested { load_inner_scores(Reader.owned(c.score()?), force, mut d, bare)? } else { .None }
     let files = c.excerpts()
     if files.is_empty() { return }
     // Score::linkMeasures adds links that weren't in the input. Rebuilding
@@ -157,20 +173,6 @@ priv fn new_excerpt_score(master: ms_score.Score) -> ms_score.Score {
     s
 }
 
-/// Whether a score can have others inside: more names end in `Score` than those of the tags of `museScore` and
-/// its own.
-priv fn may_nest(xml: [u8]) -> bool {
-    let n: u64 = 0
-    let at: u64 = 0
-    loop {
-        at = std.bytes.find(xml, at, xml.len(), b"Score")
-        if at + 5 >= xml.len() { return false }
-        at += 5
-        if xml[at] == '>' || xml[at] <= ' ' { n += 1 }
-        if n > 4 { return true }
-    }
-}
-
 /// Adds the part scores inside a score.
 priv fn load_inner_scores(move r: Reader, force: bool, mut d: ms_score.Doc, bare: bool) -> Option<LinkRegister> fails { Error } {
     // Match both levels by XML name, not by the spelling of a start tag.
@@ -178,8 +180,6 @@ priv fn load_inner_scores(move r: Reader, force: bool, mut d: ms_score.Doc, bare
     let ids = LinkRegister {}
     let indexed = false
     let version = read_header(mut r, force)?.to_i32()
-    // Those of 1.x only list what is in their parts.
-    if version > 114 && !may_nest(r.scan.buffer()) { return .None }
     while r.child()? {
         if version <= 114 && r.name() == "Excerpt" {
             read_excerpt114(mut r, mut d)?
@@ -247,7 +247,7 @@ priv fn join_up(mut r: Reader, mut s: ms_score.Score) -> LinkRequests {
 
 /// Read optimized XML from write_mscx, where omitted values come from
 /// defaultsVersion. Use load for files opened as projects by Studio.
-pub fn read_mscx(data: [u8]) -> ms_score.Score fails { Error } { read_master("", data, LoadOptions {}, true)? }
+pub fn read_mscx(data: [u8]) -> ms_score.Score fails { Error } { read_master(data, LoadOptions {}, true)? }
 
 test "ScoreRW keeps explicit metadata but only NotationProject adds missing online tags" {
     let data = b"<museScore version='4.70'><Score><metaTag name='sourceRevisionId'>10</metaTag></Score></museScore>"
@@ -428,6 +428,11 @@ priv fn read_score_tag(mut r: Reader, mut s: ms_score.Score, optimized: bool, mu
                 let n = r.int_attr("id", 1)
                 if n < 1 || n.to_u64() > s.staves.len() { fail r.invalid() }
                 read_music(mut r, mut s, n.to_u64() - 1, division)?
+            },
+            // `load_excerpts` comes back for it.
+            "Score" => {
+                s.holds_parts = true
+                r.skip()?
             },
             _ => r.skip()?,
         }
