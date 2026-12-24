@@ -557,6 +557,9 @@ def same_value(a, b):
 
 # ---------------------------------------------------------------- styled properties per element
 
+ELEMENT_STYLES = {}  # variant in lower case -> {pid: sid}
+
+
 def gen_element_styles():
     tables = []   # (variant, [(sid, pid)])
     dom = os.path.join(SRC, "dom")
@@ -578,7 +581,8 @@ def gen_element_styles():
     out = ["/// The `ElementStyle` tables of dom/*.cpp: which properties an element takes from the style.\n@derive(Copy, Eq, Show, std.arena.Ordinal)\npub enum ElementStyle {\n"]
     out += [f"    {n}\n" for n in names]
     flat, ranges = [], []
-    for _, rows in tables:
+    for name, rows in tables:
+        ELEMENT_STYLES[name.lower()] = {p: s for s, p in rows}
         ranges.append((len(flat), len(flat) + len(rows)))
         flat += rows
     out.append(f"}}\n\nconst ELEMENT_STYLE_RANGES: [(u16, u16); {len(ranges)}] = [\n")
@@ -1014,6 +1018,10 @@ def gen_defaults():
                         to[pid] = v
                         if v is None:
                             special.setdefault((c, "default" if table is own else "style"), set()).add(camel(pid))
+        # Elements start with what the style says, whatever `propertyDefault` calls their default.
+        for pid, sid in ELEMENT_STYLES.get(camel(k).lower(), {}).items():
+            if flat.get(pid):
+                flat[pid] = f".Style(.{camel(sid)})"
         kinds.append((len(rows), len(rows) + len(flat), len(sid_rows), len(sid_rows) + len(flat_sid)))
         rows += flat.items()
         sid_rows += flat_sid.items()
