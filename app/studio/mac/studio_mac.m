@@ -208,7 +208,7 @@ static void present_panel(NSSavePanel *panel, void (^done)(NSModalResponse)) {
     else [panel beginWithCompletionHandler:done];
 }
 
-// Asks for scores to open (space-separated extensions); every pick posts MSG_OPEN.
+// Asks for scores to open (space-separated extensions); every pick posts MSG_CHOSEN.
 void studio_open_panel(const uint8_t *exts, uint64_t exts_len, const uint8_t *dir, uint64_t dir_len) {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.allowsMultipleSelection = YES;
@@ -216,7 +216,7 @@ void studio_open_panel(const uint8_t *exts, uint64_t exts_len, const uint8_t *di
     if (dir_len) panel.directoryURL = [NSURL fileURLWithPath:str(dir, dir_len)];
     present_panel(panel, ^(NSModalResponse r) {
         if (r != NSModalResponseOK) return;
-        for (NSURL *u in panel.URLs) post_str(MSG_OPEN, u.path);
+        for (NSURL *u in panel.URLs) post_str(MSG_CHOSEN, u.path);
     });
 }
 
