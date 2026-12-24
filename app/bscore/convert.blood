@@ -43,10 +43,10 @@ pub fn engraving_plan(s: ms_score.Score, test_mode: bool) -> ms_mscx.EngravingPl
     let needed = beamed || signs || for i in 1..s.items.len() {
         let kind = s.items[i].kind
         if kind is .Articulation | .Ornament | .Hook | .Beam | .MeasureNumber | .MmrestRange || test_mode && kind is .TremoloTwochord { break true }
-        if kind is .BarLine | .Timesig {
+        if kind is .BarLine | .Timesig | .Keysig {
             let seg = s.items[i].parent
             if !seg.ok() || s.kind(seg) != .Segment { continue }
-            if s.segment(seg).ty == ms_score.SEG_TIME_SIG_ANNOUNCE { break true }
+            if s.segment(seg).ty == ms_score.SEG_TIME_SIG_ANNOUNCE || s.segment(seg).ty == ms_score.SEG_KEY_SIG_ANNOUNCE { break true }
             if s.segment(seg).ty != ms_score.SEG_END_BAR_LINE { continue }
             let m = s.segment(seg).measure
             let next = s.next_measure(m)
@@ -66,12 +66,13 @@ pub fn save_plan(s: ms_score.Score, l: ms_layout.Layout) -> ms_mscx.EngravingPla
 priv fn plan_from_layout(s: ms_score.Score, l: ms_layout.Layout, test_mode: bool, breaks: bool) -> ms_mscx.EngravingPlan {
     let plan = ms_mscx.EngravingPlan { dividers: l.attached_dividers(s) }
     let times = s.style.bool(.GenCourtesyTimesig) && s.segments.any() { seg => seg.ty == ms_score.SEG_TIME_SIG_ANNOUNCE }
+    let keys = !s.key_sigs.is_empty() && s.segments.any() { seg => seg.ty == ms_score.SEG_KEY_SIG_ANNOUNCE }
     // Articulation::setUp chooses Above/Below and Turned variants. Use the
     // engraved symbol, leaving the source mark untouched in the editor.
     for sys in l.systems {
         // A horizontal frame may come before the measures.
         let first = sys.first_measure(l)
-        if breaks && first < sys.last { plan.system_starts.insert(l.bars[first].item) }
+        if (breaks || keys) && first < sys.last { plan.system_starts.insert(l.bars[first].item) }
         for mark in sys.marks.list {
             // Only numbers that were laid out get new text. The single
             // plain line includes any brackets around a rest range.
@@ -88,7 +89,10 @@ priv fn plan_from_layout(s: ms_score.Score, l: ms_layout.Layout, test_mode: bool
     }
     for t in l.slurs { if t.crosses && s.kind(t.item) is .HammerOnPullOff { let _ = plan.unlettered.insert(t.item) } }
     let joined: Set<ms_score.ItemId> = if test_mode { join_rests(s, l, mut plan) } else { Set.new() }
-    for bar in l.bars {
+    let locked = false
+    for i in 0..l.bars.len() {
+        let bar = l.bars[i]
+        locked = (locked || l.flow[i].lock_start) && !l.flow[i].lock_end
         // MeasureLayout::createEndBarLines applies to the display measure,
         // not the last underlying measure of a multimeasure rest.
         if !bar.frame && (bar.end_line == .EndRepeat || bar.next.ok() && s.measure(bar.next).repeat_start) {
@@ -98,10 +102,17 @@ priv fn plan_from_layout(s: ms_score.Score, l: ms_layout.Layout, test_mode: bool
                 if end.ok() { plan.repeat_ends.insert(end) }
             }
         }
-        if times && !bar.frame && bar.mmrest == 0 && plan.prepare_courtesy_times(s, bar.last) {
-            for e in bar.els {
-                if e.kind == .Timesig && e.item.ok() && bar.segs[e.seg].enabled && bar.segs[e.seg].ty == ms_score.SEG_TIME_SIG_ANNOUNCE {
-                    plan.courtesy_times.insert(e.item, ms_score.ItemId { raw: e.sub.to_u32() })
+        if (times || keys) && !bar.frame && bar.mmrest == 0 && !locked && !l.flow[i].no_break && !(s.layout_mode is .Line) {
+            let meter = times && plan.prepare_courtesies(s, bar.last, ms_score.SEG_TIME_SIG_ANNOUNCE)
+            let key = keys && s.style.bool(.GenCourtesyKeysig) && plan.prepare_courtesies(s, bar.last, ms_score.SEG_KEY_SIG_ANNOUNCE)
+            if meter || key {
+                for e in bar.els {
+                    if !e.item.ok() || !(e.kind is .Timesig | .Keysig) || !bar.segs[e.seg].enabled { continue }
+                    if meter && bar.segs[e.seg].ty == ms_score.SEG_TIME_SIG_ANNOUNCE {
+                        plan.courtesies.insert(e.item, ms_score.ItemId { raw: e.sub.to_u32() })
+                    } else if key && bar.segs[e.seg].ty == ms_score.SEG_KEY_SIG_ANNOUNCE {
+                        plan.courtesies.insert(e.item, s.key_sig(e.staff.to_u64(), bar.end_tick()))
+                    }
                 }
             }
         }
@@ -232,6 +243,26 @@ priv fn join_rests(s: ms_score.Score, l: ms_layout.Layout, mut plan: ms_mscx.Eng
         }
     }
     out
+}
+
+test "MeasureLayout::setCourtesyKeySig: trailer identity, delegated flags and a removed key event" {
+    let rest = "<Rest><durationType>whole</durationType></Rest>"
+    let old = "<KeySig><concertKey>2</concertKey><mode>dorian</mode></KeySig>"
+    let trailer = "<KeySig><eid>K_K</eid><visible>0</visible><concertKey>4</concertKey><isCourtesy>1</isCourtesy></KeySig>"
+    for (kind, show, keys) in [("line", 1i32, 3u64), ("line", 0, 2), ("nobreak", 1, 3), ("", 1, 2)] {
+        let split = if kind.is_empty() { "" } else { "<LayoutBreak><subtype>$kind</subtype></LayoutBreak>" }
+        let actual = "<KeySig><concertKey>3</concertKey><mode>minor</mode><showCourtesySig>$show</showCourtesySig></KeySig>"
+        let bars = "<Measure>$split<voice>$old$rest$trailer</voice></Measure><Measure><voice>$actual$rest</voice></Measure>"
+        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/></Part><Staff>$bars</Staff></Score></museScore>")?
+        let mode = provide { std.sys.Host } { ms_mscx.SaveMode.new(true)? }
+        let xml = std.text.from_utf8(ms_mscx.write_mscx(s, mode, true, engraving_plan(s, true)))?
+        assert xml.split("<KeySig>").len() == keys + 1
+        assert xml.contains("<eid>K_K</eid>") == (keys == 3) && xml.contains("<visible>0</visible>") == (keys == 3)
+        assert !xml.contains("<isCourtesy>") && xml.contains("<concertKey>4</concertKey>") == (kind == "nobreak")
+        assert (xml.split("<mode>dorian</mode>").len() == 3) == (show == 0)
+        assert (xml.split("<mode>minor</mode>").len() == 3) == (kind == "line" && show == 1)
+        assert s.key_sigs[1].concert == 4 && s.key_sigs[2].mode == .Minor
+    }
 }
 
 test "MeasureLayout::setCourtesyTimeSig: copy the real meter, not its appearance, only at a system end" {
