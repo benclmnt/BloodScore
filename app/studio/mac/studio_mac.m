@@ -13,7 +13,7 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSData *> *g_queue;
 static int g_pipe[2] = { -1, -1 };
 static bool g_text_focus = false;
-static id g_magnify_monitor;
+static id g_magnify_monitor, g_mods_monitor;
 
 void studio_post(uint8_t kind, const void *bytes, size_t len) {
     NSMutableData *d = [NSMutableData dataWithBytes:&kind length:1];
@@ -84,6 +84,14 @@ int32_t studio_host_start(void) {
         float m[3] = { (float)e.magnification, (float)p.x, (float)(v.isFlipped ? p.y : v.bounds.size.height - p.y) };
         studio_post(MSG_ZOOM, m, sizeof m);
         return nil;
+    }];
+    // `pkg/ui` tells only the view with the keyboard; the bits are those of `ui.engine.mac_mods`.
+    g_mods_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
+        NSEventModifierFlags f = e.modifierFlags;
+        uint8_t bits = (f & NSEventModifierFlagCommand ? 1 : 0) | (f & NSEventModifierFlagShift ? 2 : 0) |
+                       (f & NSEventModifierFlagOption ? 4 : 0) | (f & NSEventModifierFlagControl ? 8 : 0);
+        studio_post(MSG_MODS, &bits, 1);
+        return e;
     }];
     return g_pipe[0];
 }
