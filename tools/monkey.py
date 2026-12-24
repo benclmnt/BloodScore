@@ -49,6 +49,8 @@ def sequence(seed, length, codes, audit):
         if x < .06:
             out.append(f"{r.choice(['', '', '', 'cmd-'])}haul/{r.randrange(40)}/{r.randrange(-150, 150)}/{r.randrange(-60, 60)}")
             out += r.choices(ARROWS, k=r.randrange(5))
+        elif x < .1:
+            out.append(f"{r.choice(['', '', '', 'cmd-'])}pull/{r.randrange(6)}/{r.randrange(-300, 300)}/{r.randrange(-80, 80)}")
         elif x < .25:
             out.append(f"{r.choice(['click', 'shift-click', 'cmd-click'])}/{r.randrange(300, 900)}/{r.randrange(150, 700)}")
         elif x < .35:
