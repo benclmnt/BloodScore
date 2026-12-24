@@ -6,7 +6,7 @@ usage: tools/monkey.py FIRST LAST LENGTH [--audit] SCORE...
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
 and that undo and redo bring back what was there (app/studio/audit.blood). Build app/studio/studio with --symbols for
-names in backtraces; STUDIO names another binary. Runs one at a time, each with a new HOME, so that a sequence does the
+names in backtraces; STUDIO names another binary. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
 import os
@@ -116,7 +116,7 @@ def main():
     if len(args) < 4:
         sys.exit(__doc__)
     first, last, length = map(int, args[:3])
-    scores = sorted(args[3:])
+    scores = sorted(x for a in args[3:] for x in (open(a[1:]).read().splitlines() if a[0] == '@' else [a]))
     for x in scores:
         if not os.path.exists(x):
             sys.exit(f'no such score: {x}')

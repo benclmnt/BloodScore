@@ -10,8 +10,7 @@ shards="${SHARDS:-1}"
 ls "$REFERENCE"/src/vtest/scores/*.msc[xz] | awk -v s="$slice" 'NR % 9 == s' >out/sweep.scores
 for ((k = 0; k < shards; k++)); do
   first=$((seed + k * 10000))
-  # shellcheck disable=SC2046
-  (python3 tools/monkey.py $first $((first + runs)) "$length" --audit $(cat out/sweep.scores) >out/sweep.$k 2>&1; echo "exit $?" >>out/sweep.$k) &
+  (python3 tools/monkey.py $first $((first + runs)) "$length" --audit @out/sweep.scores >out/sweep.$k 2>&1; echo "exit $?" >>out/sweep.$k) &
 done
 wait
 bad=0
