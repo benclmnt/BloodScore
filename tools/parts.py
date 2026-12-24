@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare the part scores we make from a master score with MuseScore's.
 
-    tools/parts.py [NAME ...]
+    tools/parts.py [NAME|SCORE|DIR ...]
 
-Default corpus: all vtest scores. MuseScore reads the score itself (from its own plain 4.7 files it takes wrong
+Default corpus: all vtest scores; a NAME is one of them. MuseScore reads the score itself (from its own plain 4.7 files it takes wrong
 style defaults) and writes the parts with `--score-parts`, cached in reference/cache/parts as NAME@<n>.mscx. We
 read what MuseScore saves for the score, cached in reference/cache/mscx like the references of `tools/compare.sh
 mscx`. Both sides are read and written by our own reader and writer, so this tests `ms_score.Doc.add_excerpt` for
@@ -77,8 +77,12 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     for f in OUT.iterdir():
         f.unlink()
-    scores = [f for f in sorted((REFERENCE / "src/vtest/scores").glob("*.msc[xz]")) if len(sys.argv) == 1 or f.stem in sys.argv[1:]]
-    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+    args = sys.argv[1:]
+    scores = [f for f in sorted((REFERENCE / "src/vtest/scores").glob("*.msc[xz]")) if not args or f.stem in args]
+    for a in map(pathlib.Path, args):
+        if a.is_dir(): scores += sorted(a.glob("*.msc[xz]"))
+        elif a.is_file(): scores.append(a)
+    with concurrent.futures.ThreadPoolExecutor(3) as pool:
         list(pool.map(reference, scores))
     rows = []
     for name in map(key, scores):
@@ -91,7 +95,7 @@ def main():
             (OUT / f.name).write_bytes(readable(f.read_bytes()))
     (OUT / "list.txt").write_text("\n".join(rows))
     env = dict(os.environ, MSCX_PARTS=str(OUT))
-    run = subprocess.run(["blood", "test", "pkg/mscx", "-k", "part scores", "--show-output", "--timeout", "600"], cwd=ROOT, env=env, capture_output=True, text=True)
+    run = subprocess.run(["blood", "test", "pkg/mscx", "-k", "part scores", "--release", "--show-output", "--timeout", "600"], cwd=ROOT, env=env, capture_output=True, text=True)
     same, differ = 0, []
     for ref in sorted(OUT.glob("*.ref")):
         ours = ref.with_suffix(".ours")
