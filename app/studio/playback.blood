@@ -38,6 +38,8 @@ pub struct Lane {
     pub strip: u64
     pub bank: u16
     pub program: u16
+    /// The channel it goes out on.
+    pub channel: u8 = 0
 }
 
 /// Time against the score, repeats played out.
@@ -72,6 +74,7 @@ const DRUM_BANK: u16 = 128
 const HIGH_BLOCK: u8 = 76
 const LOW_BLOCK: u8 = 77
 const CLICK_US: u64 = 50000
+const CLICK_VELOCITY: u8 = 100
 /// Lanes are numbered in a byte, and the metronome has two of them. Instruments beyond share the last one.
 const MAX_LANES: u64 = 254
 
@@ -86,6 +89,7 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
     let known: Map<u16, u8> = Map.new()
     let strips = strips_of(score)
     let owners = ms_midi.lane_owners(score)
+    let last: Map<u64, (u64, u8)> = Map.new()
     for staff in 0..file.tracks.len() {
         for e in file.tracks[staff].events {
             // A wheel moved by a grace note before the start has no time to be heard.
@@ -103,6 +107,11 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
                 l
             }
             let at = e.score_timestamp(time.repeats, time.tempo)?.to_u64()
+            // An instrument goes out on the channel of the staff its last note is on (`FluidSequencer::lastStaff`).
+            if e.note_on() {
+                let strip = plan.lanes[lane.to_u64()].strip
+                if (last.lookup(strip) ?? (0, 0)).0 <= at { last.insert(strip, (at, channel_of_staff(staff))) }
+            }
             if e.note_on() { plan.cues.push(Cue { at, kind: .Attack, lane, key: e.a, velocity: e.b, cents: e.tuning_cents(), origin: e.origin }) }
             else if e.note_off() { plan.cues.push(Cue { at, kind: .Release, lane, key: e.a, velocity: 0, cents: e.tuning_cents(), origin: e.origin }) }
             else if e.kind() == 0xe0 { plan.cues.push(Cue { at, kind: .Bend, lane, key: e.a, velocity: e.b, origin: e.origin }) }
@@ -110,6 +119,7 @@ pub fn plan_of(score: ms_score.Score, expand: bool) -> (Plan, Timeline) fails { 
             else if e.kind() == 0xb0 && (e.a == 2 || e.a == 11) { plan.cues.push(Cue { at, kind: .Expression, lane, key: 0, velocity: e.b, origin: e.origin }) }
         }
     }
+    for l in mut plan.lanes { l.channel = (last.lookup(l.strip) ?? (0, 0)).1 }
     let clicks = plan.lanes.len().to_u8()
     // Counting in goes by the number of the master, which has no sound of its own.
     for strip in strips.len() - 2..strips.len() { plan.lanes.push(Lane { strip, bank: DRUM_BANK, program: 0 }) }
@@ -195,9 +205,22 @@ pub fn levels_of(strips: [Strip], clicks: bool, symbols: bool) -> Vec<(f32, f32)
     let master = side_gains(strips, strips.len() - 1)
     for i in 0..strips.len() - 1 {
         let (l, r) = side_gains(strips, i)
-        let on: f32 = if strips[i].kind is .Metronome && !clicks || strips[i].kind is .Symbols && !symbols { 0.0 } else { 1.0 }
+        let on: f32 = if is_wanted(strips[i], clicks, symbols) { 1.0 } else { 0.0 }
         out.push((l * master.0 * on, r * master.1 * on))
         if strips[i].kind is .Metronome { out.push((l * master.0, r * master.1)) }
+    }
+    out
+}
+
+priv fn is_wanted(x: Strip, clicks: bool, symbols: bool) -> bool { !(x.kind is .Metronome && !clicks || x.kind is .Symbols && !symbols) }
+
+/// Whether each of the strips in `levels_of` goes out to a MIDI device, which knows neither faders nor the master.
+pub fn sends_of(strips: [Strip], clicks: bool, symbols: bool) -> Vec<bool> {
+    let out: Vec<bool> = []
+    if strips.is_empty() { return out }
+    for i in 0..strips.len() - 1 {
+        out.push(!is_silent(strips, i) && is_wanted(strips[i], clicks, symbols))
+        if strips[i].kind is .Metronome { out.push(!is_silent(strips, i)) }
     }
     out
 }
@@ -219,6 +242,8 @@ pub shareable extern service SoundHost {
     fn write(stereo: [f32], most: u64) -> u32 = "studio_sound_write"
     /// Frames of `turn` played so far.
     fn played(turn: u64) -> u64 = "studio_sound_played"
+    /// Queues MIDI messages with the frames written next (`Wire.rows`); while nothing plays they go out at once.
+    fn tell(rows: [u32]) = "studio_sound_tell"
     fn close() = "studio_sound_close"
 }
 
@@ -228,14 +253,18 @@ pub enum Sound {
     /// Counts in first.
     Play { from: f64, turn: u64, span: Option<(f64, f64)>, count: CountIn }
     Stop { turn: u64 }
-    /// Something to hear by itself, `level` being the gain of each side; it cuts the one before short.
-    Strike { strike: ms_midi.Strike, voice: Option<ms_synth.SoundChoice>, level: (f32, f32), ms: u64 }
+    /// Something to hear by itself, `level` being the gain of each side; it cuts the one before short. It also goes out on
+    /// MIDI channel `out`.
+    Strike { strike: ms_midi.Strike, voice: Option<ms_synth.SoundChoice>, level: (f32, f32), ms: u64, out: Option<u8> }
     /// The same for keys that are held until each is let go; more of them can join.
-    Hold { strike: ms_midi.Strike, voice: Option<ms_synth.SoundChoice>, level: (f32, f32) }
+    Hold { strike: ms_midi.Strike, voice: Option<ms_synth.SoundChoice>, level: (f32, f32), out: Option<u8> }
     LetGo { key: u8 }
     /// One beat of the metronome, along with whatever is held.
-    Click { strong: bool, level: (f32, f32) }
-    Levels { levels: Vec<(f32, f32)> }
+    Click { strong: bool, level: (f32, f32), out: Option<u8> }
+    /// `sends` tells which strips go out to a MIDI device.
+    Levels { levels: Vec<(f32, f32)>, sends: Vec<bool> }
+    /// Whether to play to a MIDI device, and in MIDI 2.0.
+    Wire { on: bool, full: bool }
     /// The sounds chosen for the strips, for the plan that is loaded or will be.
     Voices { voices: Vec<Option<ms_synth.SoundChoice>> }
     /// Where to look for SoundFonts from now on; the usual folder if empty.
@@ -268,6 +297,8 @@ struct Band {
     installed: Map<u64, u64> = Map.new()
     voices: Vec<Option<ms_synth.SoundChoice>> = []
     levels: Vec<(f32, f32)> = []
+    sends: Vec<bool> = []
+    wire: Wire = Wire {}
     expression: Vec<u8> = Vec.filled(256, ms_synth.NATURAL_EXPRESSION)
     next: u64 = 0
     /// Frames from the start of the score.
@@ -299,6 +330,7 @@ struct Band {
 /// Silences everything, the score standing still.
 fn Band.rest(mut b: Band) {
     b.player.silence()
+    b.wire.hush(0)
     b.held.clear()
     b.by_hand = false
     b.ticking = 0
@@ -339,9 +371,10 @@ priv fn Band.bend(mut b: Band, c: Cue) {
     b.player.bend(c.lane, ms_synth.wheel_bend(value, ms_midi.MPE_WHEEL_RANGE.to_f64()))
 }
 
-/// Moves to `from` seconds; expression and pitch wheels set before it hold.
-fn Band.seek(mut b: Band, from: f64) {
+/// Moves to `from` seconds, `after` frames into what is being mixed; expression and pitch wheels set before it hold.
+fn Band.seek(mut b: Band, from: f64, after: u64 = 0) {
     b.player.silence()
+    b.wire.hush(after)
     b.held.clear()
     b.by_hand = false
     b.frame = micros(from) * b.rate / 1000000
@@ -381,12 +414,13 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
         let left = frames - done
         if b.span is .Some((from, to)) {
             let end = micros(to) * b.rate / 1000000
-            if b.frame >= end { b.seek(from) }
+            if b.frame >= end { b.seek(from, done) }
             left = std.num.min(left, std.num.max(end, b.frame + 1) - b.frame)
         }
         while b.next < b.plan.cues.len() {
             let c = b.plan.cues[b.next]
             if b.frame_of(c) > b.frame { break }
+            b.tell(c, done)
             let lane = c.lane.to_u64()
             match c.kind {
                 .Attack => if lane < b.patches.len() { b.player.attack_zone(b.patches[lane], c.lane, c.key, c.velocity, c.cents.to_f64(), c.zone ?? c.key) }
@@ -421,6 +455,7 @@ priv fn Band.count_in(mut b: Band, mut stereo: [f32]) -> u64 {
             let c = b.count.cues[b.clicked]
             // What is still held at the end is let go there.
             if b.frame_of(c) > b.counted && b.counted < end { break }
+            if c.kind is .Release || b.counted < end { b.tell(Cue { lane: lane.to_u8(), ..c }, done) }
             if c.kind is .Attack && b.counted < end { b.player.attack(b.patches[lane], lane.to_u8(), c.key, c.velocity) }
             else if c.kind is .Release { b.player.release(lane.to_u8(), c.key) }
             b.clicked += 1
@@ -443,47 +478,56 @@ priv fn Band.mix_strike(mut b: Band, mut stereo: [f32]) {
     let n = std.num.min(b.hold, stereo.len() / 2)
     b.player.mix(mut stereo[..n * 2])
     b.hold -= n
-    if b.hold == 0 { b.let_go() }
+    if b.hold == 0 { b.let_go(n) }
     b.player.mix(mut stereo[n * 2..])
 }
 
-priv fn Band.let_go(mut b: Band) {
-    for key in b.held { b.player.release(b.lane, key) }
+priv fn Band.let_go(mut b: Band, after: u64 = 0) {
+    for key in b.held {
+        b.player.release(b.lane, key)
+        b.wire.release(after, b.lane, key)
+    }
     b.held.clear()
     b.by_hand = false
 }
 
 /// Strikes on `patch`, letting go of what was struck before.
-fn Band.strike(mut b: Band, patch: u64, strike: ms_midi.Strike, level: (f32, f32), ms: u64) {
+fn Band.strike(mut b: Band, patch: u64, strike: ms_midi.Strike, level: (f32, f32), ms: u64, out: Option<u8> = .None) {
     b.next_lane(strike, level)
-    b.attack(patch, strike)
+    b.attack(patch, strike, out)
     b.hold = ms * b.rate / 1000
 }
 
 /// Strikes on `patch` until `lift`, along with the keys that are held already.
-fn Band.press(mut b: Band, patch: u64, strike: ms_midi.Strike, level: (f32, f32)) {
+fn Band.press(mut b: Band, patch: u64, strike: ms_midi.Strike, level: (f32, f32), out: Option<u8> = .None) {
     if !b.by_hand { b.next_lane(strike, level) }
-    b.attack(patch, strike)
+    b.attack(patch, strike, out)
     b.by_hand = true
 }
 
 fn Band.lift(mut b: Band, key: u8) {
     if !b.by_hand || !b.held.contains(key) { return }
     b.player.release(b.lane, key)
+    b.wire.release(0, b.lane, key)
     b.held.retain { k => k != key }
     b.by_hand = !b.held.is_empty()
 }
 
 /// Clicks on `patch`, leaving alone what is held.
-fn Band.click(mut b: Band, patch: u64, strong: bool, level: (f32, f32)) {
+fn Band.click(mut b: Band, patch: u64, strong: bool, level: (f32, f32), out: Option<u8> = .None) {
     b.end_click()
     b.settle(CLICK_LANE)
     b.express(CLICK_LANE, level, ms_synth.NATURAL_EXPRESSION)
-    b.player.attack(patch, CLICK_LANE, if strong { HIGH_BLOCK } else { LOW_BLOCK }, 100)
+    let key = if strong { HIGH_BLOCK } else { LOW_BLOCK }
+    b.player.attack(patch, CLICK_LANE, key, CLICK_VELOCITY)
+    if out is .Some(channel) { b.wire.strike(0, CLICK_LANE, channel, key, CLICK_VELOCITY) }
     b.ticking = CLICK_US * b.rate / 1000000
 }
 
-priv fn Band.end_click(mut b: Band) { for key in [HIGH_BLOCK, LOW_BLOCK] { b.player.release(CLICK_LANE, key) } }
+priv fn Band.end_click(mut b: Band) { for key in [HIGH_BLOCK, LOW_BLOCK] {
+    b.player.release(CLICK_LANE, key)
+    b.wire.release(0, CLICK_LANE, key)
+} }
 
 priv fn Band.next_lane(mut b: Band, strike: ms_midi.Strike, level: (f32, f32)) {
     b.let_go()
@@ -492,9 +536,10 @@ priv fn Band.next_lane(mut b: Band, strike: ms_midi.Strike, level: (f32, f32)) {
     b.express(b.lane, level, strike.expression ?? ms_synth.NATURAL_EXPRESSION)
 }
 
-priv fn Band.attack(mut b: Band, patch: u64, strike: ms_midi.Strike) {
+priv fn Band.attack(mut b: Band, patch: u64, strike: ms_midi.Strike, out: Option<u8>) {
     for t in strike.tones {
         b.player.attack(patch, b.lane, t.key, t.velocity)
+        if out is .Some(channel) { b.wire.strike(0, b.lane, channel, t.key, t.velocity) }
         b.held.push(t.key)
     }
 }
@@ -550,9 +595,11 @@ priv fn Band.voice_lanes(mut b: Band, mut fonts: Fonts) needs { std.sys.Fs } {
 /// Runs until told to quit. The sound bank is read when the first score is played.
 pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: str) needs { SoundHost, std.sys.Fs } {
     let dir: str = ""
+    let wire = Wire {}
     let first = loop {
         match inbox.recv() catch { std.sync.ChannelClosed { .. } => return } {
             .Fonts { dir: chosen } => dir = chosen
+            .Wire { on, full } => wire.set(on, full)
             other => break other
         }
     }
@@ -560,7 +607,7 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
     let rate = SoundHost.open()
     if rate == 0 { return }
     defer SoundHost.close()
-    let b = Band.new(rate)
+    let b = Band { wire: move wire, ..Band.new(rate) }
     let playing = false
     let turn: u64 = 0
     b.take(move first, mut fonts, mut playing, mut turn)
@@ -571,6 +618,8 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
             for x in mut chunk { x = 0.0 }
             for _ in 0..QUEUE / CHUNK { let _ = SoundHost.write(chunk, QUEUE) }
             SoundHost.cut(turn, 0)
+            b.wire.hush(0)
+            b.send_out()
             playing = false
         }
         if !playing {
@@ -586,8 +635,16 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
             continue
         }
         b.mix(mut chunk)
+        b.send_out()
         if SoundHost.write(chunk, if b.rolling { QUEUE } else { SHORT_QUEUE }) == 0 { playing = false }
     }
+}
+
+/// Hands over the messages that go with what was mixed last.
+priv fn Band.send_out(mut b: Band) needs { SoundHost } {
+    if b.wire.rows.is_empty() { return }
+    SoundHost.tell(b.wire.rows)
+    b.wire.rows.clear()
 }
 
 priv fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool, mut turn: u64) needs { SoundHost, std.sys.Fs } {
@@ -614,32 +671,36 @@ priv fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing:
             SoundHost.cut(turn, 0)
             playing = false
         }
-        .Strike { strike, voice, level, ms } => {
+        .Strike { strike, voice, level, ms, out } => {
             if b.rolling && playing { return }
             b.rolling = false
             let patch = b.patch(mut fonts, (strike.patch.bank, strike.patch.program), voice)
-            b.strike(patch, strike, level, ms)
+            b.strike(patch, strike, level, ms, out)
             if !playing { SoundHost.cut(turn, 1) }
             playing = true
         }
-        .Hold { strike, voice, level } => {
+        .Hold { strike, voice, level, out } => {
             if b.rolling && playing { return }
             b.rolling = false
             let patch = b.patch(mut fonts, (strike.patch.bank, strike.patch.program), voice)
-            b.press(patch, strike, level)
+            b.press(patch, strike, level, out)
             if !playing { SoundHost.cut(turn, 1) }
             playing = true
         }
         .LetGo { key } => b.lift(key)
-        .Click { strong, level } => {
+        .Click { strong, level, out } => {
             if b.rolling && playing { return }
             b.rolling = false
             let patch = b.patch(mut fonts, (DRUM_BANK, 0), .None)
-            b.click(patch, strong, level)
+            b.click(patch, strong, level, out)
             if !playing { SoundHost.cut(turn, 1) }
             playing = true
         }
-        .Levels { levels } => b.set_levels(move levels)
+        .Levels { levels, sends } => {
+            b.sends = sends
+            b.set_levels(move levels)
+        }
+        .Wire { on, full } => b.wire.set(on, full)
         .Voices { voices } => {
             // Refresh discovery with the mixer choices, not on each strike.
             fonts.index = ms_synth.FontIndex.new()
@@ -647,8 +708,14 @@ priv fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing:
             b.voice_lanes(mut fonts)
         }
         .Fonts { dir } => b.move_fonts(mut fonts, move dir)
-        .Quit => b.quit = true
+        .Quit => {
+            // The device stops first, so that the ends of notes go out at once.
+            b.rest()
+            SoundHost.cut(turn, 0)
+            b.quit = true
+        }
     }
+    b.send_out()
 }
 
 /// A plan with one lane: a note at 0.5 s, an expression change at 1 s, a release at 1.5 s.

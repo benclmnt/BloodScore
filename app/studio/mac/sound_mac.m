@@ -1,13 +1,39 @@
 // The audio output: a ring of stereo frames that one feeder fills and the device's thread drains.
 // Frame counts only grow, so either side can read the other's without a lock.
+// MIDI messages for a device wait in a second ring, each with the frame it belongs to.
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/HostTime.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include "wire.h"
 
-enum { RING = 4096 };
+enum { RING = 4096, NOTES = 4096, BATCH = 64 };
 static float g_ring[RING * 2];
 static _Atomic uint64_t g_read, g_written, g_cut, g_turn;
 static AudioUnit g_unit;
+static struct { uint64_t frame; uint32_t words[2]; } g_notes[NOTES];
+static _Atomic uint64_t g_notes_read, g_notes_written;
+static _Atomic uint64_t g_last;  // when the last message was due
+static bool g_running;           // the feeder's own
+static double g_ticks;           // of the host's clock, in a frame
+
+// Sends the messages of the frames from `read` to before `end`, the first of which is heard at `start`. Those before were cut.
+static void tell(uint64_t read, uint64_t end, uint64_t start) {
+    struct due all[BATCH];
+    size_t n = 0;
+    uint64_t at = atomic_load_explicit(&g_notes_read, memory_order_relaxed);
+    uint64_t written = atomic_load_explicit(&g_notes_written, memory_order_acquire);
+    for (; at < written && g_notes[at % NOTES].frame < end; at++) {
+        uint64_t frame = g_notes[at % NOTES].frame;
+        if (frame < read) continue;
+        uint64_t time = start + (uint64_t)((double)(frame - read) * g_ticks);
+        all[n++] = (struct due){ time, { g_notes[at % NOTES].words[0], g_notes[at % NOTES].words[1] } };
+        atomic_store_explicit(&g_last, time, memory_order_relaxed);
+        if (n == BATCH) { studio_midi_send(all, n); n = 0; }
+    }
+    if (n) studio_midi_send(all, n);
+    atomic_store_explicit(&g_notes_read, at, memory_order_release);
+}
 
 static OSStatus feed(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *when, UInt32 bus, UInt32 n, AudioBufferList *out) {
     float *to = out->mBuffers[0].mData;
@@ -22,6 +48,7 @@ static OSStatus feed(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
         to[i * 2 + 1] = g_ring[at * 2 + 1];
     }
     memset(to + take * 2, 0, (n - take) * 2 * sizeof(float));
+    tell(read, read + take, when->mFlags & kAudioTimeStampHostTimeValid ? when->mHostTime : AudioGetCurrentHostTime());
     atomic_store_explicit(&g_read, read + take, memory_order_release);
     return noErr;
 }
@@ -31,6 +58,7 @@ uint32_t studio_sound_open(void) {
     AudioComponent found = AudioComponentFindNext(NULL, &want);
     if (!found || AudioComponentInstanceNew(found, &g_unit)) return 0;
     double rate = 48000;
+    g_ticks = AudioGetHostClockFrequency() / rate;
     AudioStreamBasicDescription format = {
         .mSampleRate = rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
         .mBytesPerPacket = 8, .mFramesPerPacket = 1, .mBytesPerFrame = 8, .mChannelsPerFrame = 2, .mBitsPerChannel = 32,
@@ -46,6 +74,29 @@ void studio_sound_cut(uint64_t turn, uint64_t playing) {
     atomic_store_explicit(&g_cut, atomic_load(&g_written), memory_order_release);
     atomic_store_explicit(&g_turn, turn, memory_order_release);
     if (playing) AudioOutputUnitStart(g_unit); else AudioOutputUnitStop(g_unit);
+    g_running = playing != 0;
+}
+
+// Queues messages that go with the frames written next: for each how many frames later it is due, and its two words.
+// While the device rests they are sent at once, after what is on its way.
+void studio_sound_tell(const uint32_t *rows, uint64_t len) {
+    uint64_t base = atomic_load_explicit(&g_written, memory_order_relaxed);
+    uint64_t at = atomic_load_explicit(&g_notes_written, memory_order_relaxed);
+    for (uint64_t i = 0; i + 3 <= len; i += 3) {
+        if (!g_running) {
+            uint64_t now = AudioGetCurrentHostTime(), last = atomic_load(&g_last) + 1;
+            struct due one = { now > last ? now : last, { rows[i + 1], rows[i + 2] } };
+            atomic_store(&g_last, one.time);
+            studio_midi_send(&one, 1);
+            continue;
+        }
+        if (at - atomic_load_explicit(&g_notes_read, memory_order_acquire) == NOTES) break;
+        g_notes[at % NOTES].frame = base + rows[i];
+        g_notes[at % NOTES].words[0] = rows[i + 1];
+        g_notes[at % NOTES].words[1] = rows[i + 2];
+        at++;
+    }
+    atomic_store_explicit(&g_notes_written, at, memory_order_release);
 }
 
 // Queues frames once no more than `most` would wait with them.
