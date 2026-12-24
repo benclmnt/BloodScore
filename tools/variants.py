@@ -3,7 +3,9 @@
 
     tools/variants.py KIND [REGEX]     KIND: page (as they are) | line | system | concert | NAME=VALUE[,NAME=VALUE...] (styles)
 
-Prints the scores that differ (share of primitives in place, number out of place). The reference's drawdata is cached in
+Prints the scores that differ (share of primitives in place, number out of place), then those with everything in place but
+drawn in another order: that goes by the boxes of the items, so it tells of a wrong one that nothing else shows. (The
+reference's own order changes between runs for some scores with lyrics lines, which it keeps in a set by address.) The reference's drawdata is cached in
 out/variants, by the bytes of each variant, so that a second run only lays out ours. Each program runs once per batch.
 For `concert` the reference turns concert pitch on and saves the scores, as that moves keys and chord symbols too: the
 style concertPitch=1 alone makes files that no program writes.
@@ -97,7 +99,7 @@ def main():
             for f in os.listdir(stage):
                 os.remove(stage + "/" + f)
             os.rmdir(stage)
-    exact = 0
+    exact, mixed = 0, []
     for name, f in names:
         sides = ["%s/%s/%s.json" % (work, s, f[:-5]) for s in "rc"]
         gone = [s for s, p in zip(("reference", "ours"), sides) if not os.path.exists(p)]
@@ -112,6 +114,10 @@ def main():
         exact += out == 0
         if out:
             print("%7.2f%% %5d  %s" % (100 - 100 * out / max(1, len(x) + len(y)), out, name))
+        elif any(p[0] != q[0] or max((abs(a - b) for a, b in zip(p[1], q[1])), default=0) > .02 for p, q in zip(x, y)):
+            mixed.append(name)
+    if mixed:
+        print("in another order: %s" % " ".join(mixed))
     print("%s: %d exact of %d" % (kind, exact, len(names)))
 
 
