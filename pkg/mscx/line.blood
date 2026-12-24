@@ -32,6 +32,10 @@ priv fn line_enum(ty: ms_score.PropType, n: i32) -> Option<str> {
 priv fn line_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) -> bool fails { Error } {
     if s.version <= 114 && line_property114(mut r, mut s, id, tag)? { return true }
     if s.version <= 207 && old_line_property(mut r, mut s, id, tag)? { return true }
+    if tag == "anchor" && s.kind(id).is_line() {
+        s.set(id, .Anchor, .Int(r.number()?))
+        return true
+    }
     if (tag == "lineColor" || tag == "color") && s.kind(id).is_line() {
         // SLine::setLineColor doesn't unstyle the tempo change's COLOR.
         let color: ms_score.PropVal = .Color(read_color(mut r)?)
@@ -74,7 +78,12 @@ priv fn finish_line(mut s: ms_score.Score, id: ms_score.ItemId) {
     if s.kind(id) is .Pedal { finish_pedal(mut s, id) }
     // TextLineBase constructor values with no corresponding property
     // default. Apply before resetHookHeightSign, not at serialization.
-    if s.kind(id) is .HarmonicMark | .GradualTempoChange && !s.is_set(id, .BeginTextOffset) { s.put(id, .BeginTextOffset, .Point(ms_geom.Point {})) }
+    if s.kind(id) is .HarmonicMark | .GradualTempoChange | .WhammyBar | .Rasgueado && !s.is_set(id, .BeginTextOffset) {
+        s.put(id, .BeginTextOffset, .Point(ms_geom.Point {}))
+    }
+    // WhammyBar::getPropertyStyle uses the ottava placement as the
+    // comparison value, but whammyBarStyle never initializes PLACEMENT.
+    if s.kind(id) == .WhammyBar && !s.is_set(id, .Placement) { s.put(id, .Placement, .Int(ms_score.PlacementV.Below.to_int())) }
     if s.kind(id) == .GradualTempoChange {
         for pid in [ms_score.Pid.BeginHookHeight, .EndHookHeight] {
             if !s.is_set(id, pid) { s.put(id, pid, .Sp(1.9)) }
@@ -199,6 +208,10 @@ priv fn read_line_segment(mut r: Reader, mut s: ms_score.Score, line: ms_score.I
             "off2" => s.put(id, .Offset2, read_style_value(mut r, .Point)?),
             // The first, last, only one or one between.
             "subtype" => s.items[id.index()].sub = r.number()?.to_u16(),
+            // createLineSegment attaches the spanner before TRead sets
+            // these values. Numbered SlurTie segments are read detached.
+            "visible" | "z" | "placement" | "positionLinkedToMaster" | "appearanceLinkedToMaster" | "excludeFromParts" if !own =>
+                item_property(mut r, mut s, line, name)?,
             _ => item_property(mut r, mut s, id, name)?,
         }
     }
@@ -267,6 +280,10 @@ priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
             continue
         }
         if own && pid is .TiePlacement | .PartialSpannerDirection { continue }
+        if !own && pid == .DashLineLen {
+            let anchor = if kind is .GuitarBendHold { ms_score.SpannerAnchor.Note } else { s.spanner(id).anchor }
+            if s.default(id, .Anchor) != .Int(anchor.to_int()) { w.number("anchor", anchor.to_int()) }
+        }
         if pid is .LineStyle && s.items[id.index()].flags & ms_score.UNCOUNTED_STYLE != 0 { continue }
         if kind == .HarmonicMark && pid is .BeginText | .ContinueText {
             let label = s.get_str(id, pid)
@@ -281,8 +298,12 @@ priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
         }
     }
     if s.is_set(id, .SlurStyleType) && !(s.get(id, .SlurStyleType) == s.default(id, .SlurStyleType)) { w.number("lineType", s.get_int(id, .SlurStyleType)) }
-    if kind is .GuitarBend | .GuitarBendHold { w.number("anchor", ms_score.SpannerAnchor.Note.to_int()) }
-    if follows_systems(s, id) { write_system_segments(mut w, s, id) }
+    if follows_systems(s, id) {
+        // Closed excerpts haven't run layoutLine. Nothing creates missing
+        // fragments, joins them or flattens the second grip's Y.
+        if w.closed { write_line_segments(mut w, s, id, false) }
+        else { write_system_segments(mut w, s, id) }
+    }
     else if kind is .GuitarBend | .GuitarBendHold && modified_line(s, id) { write_line_segments(mut w, s, id, false) }
 }
 
@@ -307,8 +328,8 @@ test "HarmonicMark: the last label read defaults both properties, not their actu
 /// or with a segment that was moved.
 fn follows_systems(s: ms_score.Score, id: ms_score.ItemId) -> bool {
     let kind = s.kind(id)
-    if kind is .Textline && !s.is_visible(id) { return true }
     if !kind.is_line() || kind is .GuitarBend | .GuitarBendHold { return false }
+    if !s.is_visible(id) { return true }
     if modified_line(s, id) { return true }
     // TLayout::layoutLine creates the first note-line fragment with
     // just the line's Y. On a NOSTYLE line that makes it user-modified.
@@ -355,7 +376,7 @@ priv fn write_system_segments(mut w: Writer, s: ms_score.Score, id: ms_score.Ite
             start_line_segment(mut w, ty.to_int(), offset, ms_geom.Point {})
             write_fragment_eid(mut w, s, id, i)
             if plain_line_offset(s, id, offset) { write_value(mut w, "offset", .Point, .Point(offset)) }
-            if !s.is_visible(id) { w.int("visible", 0) }
+            write_appearance(mut w, s, id, .None)
             w.end()
         }
     }
@@ -462,9 +483,7 @@ priv fn write_generated_hopo(mut w: Writer, s: ms_score.Score, id: ms_score.Item
                 w.end()
             }
             write_fragment_eid(mut w, s, id, base)
-            // Generated HOPO segments inherit the spanner's colour;
-            // the separate text children retain their text style.
-            write_override(mut w, s, id, .Color)
+            write_appearance(mut w, s, id, .None)
             w.end()
         }
         from = to
@@ -513,7 +532,7 @@ priv fn write_saved_segment(mut w: Writer, s: ms_score.Score, c: ms_score.ItemId
 }
 
 priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, numbered: bool) {
-    if generates_hopo(s, id) { return write_generated_hopo(mut w, s, id) }
+    if !w.closed && generates_hopo(s, id) { return write_generated_hopo(mut w, s, id) }
     // SlurTieSegment::isUserModified includes invisibility. Layout
     // creates one segment on every system reached by a hidden slur.
     let hidden = s.kind(id) == .Slur && !s.is_visible(id)
@@ -544,7 +563,7 @@ priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
     while no < count {
         w.start_attr("SlurSegment", "no", "$no")
         write_fragment_eid(mut w, s, id, no)
-        w.int("visible", 0)
+        write_appearance(mut w, s, id, .None)
         w.end()
         no += 1
     }
@@ -552,7 +571,7 @@ priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
 
 test "TWrite::writeSlur testInvisibleNotations: hidden segments include the destination system and retain their IDs" {
     let note = "<Note><pitch>60</pitch><tpc>14</tpc></Note>"
-    let start = "<Spanner type='Slur'><Slur><visible>0</visible><up>down</up></Slur><next><location><measures>2</measures></location></next></Spanner>"
+    let start = "<Spanner type='Slur'><Slur><visible>0</visible><up>down</up><play>0</play><z>120</z></Slur><next><location><measures>2</measures></location></next></Spanner>"
     let end = "<Spanner type='Slur'><prev><location><measures>-2</measures></location></prev></Spanner>"
     let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff>"
     for span in [start, "", end] { xml.push("<Measure><voice><Chord><durationType>whole</durationType>$span$note</Chord></voice></Measure>") }
@@ -564,8 +583,10 @@ test "TWrite::writeSlur testInvisibleNotations: hidden segments include the dest
     let saved = save_score(mut s, SaveMode { seed: .Some(42) }, split.clone())
     let text = std.text.from_utf8(saved)?
     assert text.split("<SlurSegment no=").len() == 4 && text.split("<visible>0</visible>").len() == 5
+    assert text.split("<play>0</play>").len() == 2 && text.split("<z>120</z>").len() == 5
     assert text.find("<SlurSegment no=\"2\">")? < text.find("<up>down</up>")?
     let back = read_mscx(saved)?
+    assert !back.get_bool(back.spanners[0], .Play)
     let again = std.text.from_utf8(write_mscx(back))?
     assert again.split("<Slur>")[1].split("</Slur>")[0] == text.split("<Slur>")[1].split("</Slur>")[0]
     let joined = EngravingPlan {}
@@ -741,7 +762,60 @@ priv fn single_line_xml(version: str, tag: str, props: str) -> str {
     let start = "<Spanner type='$tag'><$tag>$props</$tag><next><location><fractions>1/2</fractions></location></next></Spanner>"
     let end = "<Spanner type='$tag'><prev><location><fractions>-1/2</fractions></location></prev></Spanner>"
     let rest = "<Rest><durationType>half</durationType></Rest>"
-    "<museScore version='$version'><Score><Part><Staff/></Part><Staff><Measure><voice>$start$rest$end$rest</voice></Measure></Staff></Score></museScore>"
+    "<museScore version='$version'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$start$rest$end$rest</voice></Measure></Staff></Score></museScore>"
+}
+
+test "SpannerSegment::propertyDelegate: a pedal grip moves locally, but changes visibility and links for the line" {
+    let props = "<color r='20' g='32' b='240'/><Segment><offset x='1' y='3'/><visible>0</visible><z>350</z><color r='155'/><excludeFromParts>1</excludeFromParts><positionLinkedToMaster>0</positionLinkedToMaster></Segment>"
+    let s = read_mscx(single_line_xml("4.70", "Pedal", props))?
+    let line = s.spanners[0]
+    assert !s.is_visible(line) && s.get_bool(line, .ExcludeFromOtherParts) && !s.get_bool(line, .PositionLinkedToMaster)
+    let data = write_mscx(s)
+    let xml = std.text.from_utf8(data)?
+    for field in ["<visible>0</visible>", "<color r=\"20\"", "<z>350</z>", "<positionLinkedToMaster>0</positionLinkedToMaster>", "<excludeFromParts>1</excludeFromParts>"] {
+        assert xml.split(field).len() == 3
+    }
+    assert xml.split("<offset x=\"1\" y=\"3\"/>").len() == 2
+    assert write_mscx(read_mscx(data)?) == data
+}
+
+test "SLine: hidden lines without stored grips and measure anchors survive save" {
+    for kind in ["HairPin", "Pedal", "Trill", "Ottava", "GradualTempoChange", "WhammyBar"] {
+        let s = read_mscx(single_line_xml("4.70", kind, "<visible>0</visible>"))?
+        let data = write_mscx(s)
+        let xml = std.text.from_utf8(data)?
+        assert xml.contains("<Segment>") && xml.split("<visible>0</visible>").len() == 3
+        if kind == "WhammyBar" { assert xml.split("<placement>below</placement>").len() == 3 }
+        // A bare trill gains its default subtype when saved, creating an
+        // ornament on the next read. The line still keeps its segment.
+        let copy = read_mscx(data)?
+        assert line_segments(copy, copy.spanners[0]) == 1 && !copy.is_visible(copy.spanners[0])
+    }
+    let line = read_mscx(single_line_xml("4.70", "TextLine", "<anchor>1</anchor><dashLineLength>12</dashLineLength>"))?
+    let bytes = write_mscx(line)
+    let text = std.text.from_utf8(bytes)?
+    assert text.find("<anchor>1</anchor>")? < text.find("<dashLineLength>12</dashLineLength>")?
+    let again = read_mscx(bytes)?
+    assert again.spanner(again.spanners[0]).anchor == .Measure
+}
+
+test "Dormant part keeps only stored line fragments, with both coordinates of off2" {
+    for grip in ["", "<Segment><subtype>1</subtype><offset x='1' y='2'/><off2 x='3' y='4'/></Segment>"] {
+        let xml = single_line_xml("4.70", "Pedal", "<visible>0</visible>$grip")
+        let part = xml.split("<Score>")[1].split("</Score>")[0].replace("<Staff/>", "<Staff><linkedTo>X_X</linkedTo></Staff>")
+        let master = xml.replace("<Staff/>", "<Staff><eid>X_X</eid></Staff>")
+        let both = master.replace("</Score>", "<Score><open>0</open><name>Voice</name>$part</Score></Score>")
+        let doc = ms_score.Doc.new(read_mscx(both)?)
+        load_excerpts("a.mscx", both, false, mut doc)?
+        let saved = std.text.from_utf8(write_test_document(doc)?)?
+        let closed = saved.split("<Score>")[2]
+        assert closed.contains("<Segment>") == !grip.is_empty()
+        if !grip.is_empty() { assert closed.contains("<subtype>1</subtype>") && closed.contains("<off2 x=\"3\" y=\"4\"/>") }
+        open_excerpt(mut doc, 1)
+        let opened = std.text.from_utf8(write_test_document(doc)?)?.split("<Score>")[2]
+        assert opened.contains("<Segment>") && opened.contains("<subtype>0</subtype>")
+        if !grip.is_empty() { assert opened.contains("<off2 x=\"3\" y=\"0\"/>") }
+    }
 }
 
 test "TRead Trill: the subtype and the ornament edit the same symbol" {
