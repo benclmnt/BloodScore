@@ -636,22 +636,34 @@ priv fn alternating_events(s: ms_score.Score, note: ms_score.ItemId, other: ms_s
     ms_score.sort_like_libcxx(mut events) { e => e.ontime.to_u64() }
 }
 
+// PartialTie::startNote uses the jump points attached to the written
+// score, even when exporting just one pass. Match the same candidates as
+// project setup, including ordinary ties that also lead across a jump.
+priv fn written_starts(s: ms_score.Score) -> Map<ms_score.ItemId,ms_score.ItemId> {
+    let playing = ms_score.Playing.of(s)
+    let starts: Map<ms_score.ItemId,ms_score.ItemId> = Map.new()
+    for n in s.notes {
+        let tie = n.tie_for
+        if !tie.ok() || !(s.kind(tie) is .Tie | .PartialTie) { continue }
+        let note = s.parent(tie)
+        if !(s.kind(s.parent(s.parent(note))) is .Segment) { continue }
+        for point in playing.points(s, note) {
+            let back = s.note(point.note).tie_back
+            if back.ok() && s.kind(back) is .PartialTie && !starts.contains(back) {
+                starts.insert(back, s.tie_start(note))
+            }
+        }
+    }
+    starts
+}
+
 // Note::playTicksFraction uses written endpoints, unlike calculateTieLength
 // (gated event lengths) and the SoundFont renderer (elapsed played time).
-// PartialTie::startNote follows the jump point back to its outgoing tie.
-priv fn written_span(s: ms_score.Score, note: ms_score.ItemId, ticks: i64, timeline: ms_score.RepeatList) -> i64 {
+priv fn written_span(s: ms_score.Score, note: ms_score.ItemId, ticks: i64, starts: Map<ms_score.ItemId,ms_score.ItemId>) -> i64 {
     let first = s.tie_start(note)
     let last = s.tie_end(note)
     let back = s.note(first).tie_back
-    if back.ok() && s.kind(back) is .PartialTie {
-        let at = s.tick(first).ticks()
-        for i in 1..timeline.segments.len() {
-            if timeline.segments[i].tick != at { continue }
-            let m = timeline.measures[timeline.segments[i - 1].limit - 1]
-            let start = jump_note(s, m, first, false)
-            if start.ok() { first = s.tie_start(start); break }
-        }
-    }
+    if back.ok() && s.kind(back) is .PartialTie { first = starts.get(back) ?? first }
     if first == last { return ticks }
     s.tick(last).add(s.actual_ticks(s.parent(last))).sub(s.tick(first)).ticks().to_i64()
 }
@@ -675,7 +687,7 @@ priv fn has_unisons(s: ms_score.Score, chord: ms_score.ItemId, count: u64) -> bo
 }
 
 // Return the second chord if its notes were already rendered by a tremolo.
-priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, timeline: ms_score.RepeatList, pass: u64, track: TrackPlayback, mut lane: Lane, options: Options, default_swing: ms_score.Swing, ordered: [(ms_score.ItemId,i32)], mut events: Vec<ms_score.NoteEvent>) -> ms_score.ItemId {
+priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument, tick: ms_score.Fraction, offset: i64, timeline: ms_score.RepeatList, pass: u64, track: TrackPlayback, starts: Map<ms_score.ItemId,ms_score.ItemId>, mut lane: Lane, options: Options, default_swing: ms_score.Swing, ordered: [(ms_score.ItemId,i32)], mut events: Vec<ms_score.NoteEvent>) -> ms_score.ItemId {
     let map = track.velocity
     let staff = s.staff_of(id)
     let cr = s.chord_rest(id)
@@ -731,7 +743,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
     // renderArpeggio spaces *all* notes against upNote()->playTicks(),
     // the entire tie span. collectNote scales the result by this chord.
     let arp_ticks = ticks
-    if arp.ok() { arp_ticks = std.num.max(1, written_span(s, s.top_note(id), ticks, timeline)) }
+    if arp.ok() { arp_ticks = std.num.max(1, written_span(s, s.top_note(id), ticks, starts)) }
     let ring = overlapping(track.rings, g.tick, g.tick + 3)
     let count = cr.notes.to_u64()
     // Stored NoteEvents belong to CompatMidiRender only. MPE uses
@@ -743,7 +755,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         let n = s.first_child(id)
         for _ in 0..count {
             let key = written_key(s, n)
-            longest[key] = std.num.max(longest[key], written_span(s, n, ticks, timeline))
+            longest[key] = std.num.max(longest[key], written_span(s, n, ticks, starts))
             n = s.next(n)
         }
     }
@@ -769,7 +781,7 @@ priv fn chord(s: ms_score.Score, id: ms_score.ItemId, inst: ms_score.Instrument,
         // span loses even without a unison. Keep events already generated
         // by renderChordArticulation, but don't add a fallback attack.
         let partial = n.tie_back.ok() && s.kind(n.tie_back) is .PartialTie
-        let body = !(unisons || partial) || written_span(s, note, ticks, timeline) >= longest[written_key(s, note)]
+        let body = !(unisons || partial) || written_span(s, note, ticks, starts) >= longest[written_key(s, note)]
         let slide = if body { slides(s, note) } else { Slides {} }
         let repeated = slide.out != 0 || slide.into != 0 || gliss.ok() || ornament.body > 1 || interval > 0 && (written / interval > 1 || i < other_count)
         // A partial incoming tie has no start note but still suppresses
@@ -924,7 +936,7 @@ priv fn render_harmonies(s: ms_score.Score, seg: ms_score.ItemId, tr: u64, timel
     }
 }
 
-priv fn play_staff(s: ms_score.Score, staff: u64, timeline: ms_score.RepeatList, maps: [TrackPlayback], mut r: Routing, options: Options, default_swing: ms_score.Swing) {
+priv fn play_staff(s: ms_score.Score, staff: u64, timeline: ms_score.RepeatList, maps: [TrackPlayback], starts: Map<ms_score.ItemId,ms_score.ItemId>, mut r: Routing, options: Options, default_swing: ms_score.Swing) {
     let first = staff * ms_score.VOICES
     // NPlayEvent::isMuted returns false for SMF export in Studio 4.7.8.
     // playbackVoice and mixer mute flags must not remove a unison restrike.
@@ -959,13 +971,13 @@ priv fn play_staff(s: ms_score.Score, staff: u64, timeline: ms_score.RepeatList,
                     if !id.ok() || id == consumed[voice] || s.kind(id) != .Chord { continue }
                     let tick = s.tick(seg)
                     if part.instruments.is_empty() {
-                        consumed[voice] = chord(s, id, fallback, tick, offset, timeline, pass, maps[tr], mut r.lanes[base], options, default_swing, [], mut events)
+                        consumed[voice] = chord(s, id, fallback, tick, offset, timeline, pass, maps[tr], starts, mut r.lanes[base], options, default_swing, [], mut events)
                     } else {
                         let index = ms_score.at_index(part.instruments, tick) ?? 0
                         let lane = instrument_lane(part, base, index)
                         let inst: view ms_score.Instrument = part.instruments[index].value
                         drum_order(s, id, inst, mut order)
-                        consumed[voice] = chord(s, id, inst, tick, offset, timeline, pass, maps[tr], mut r.lanes[lane], options, default_swing, order, mut events)
+                        consumed[voice] = chord(s, id, inst, tick, offset, timeline, pass, maps[tr], starts, mut r.lanes[lane], options, default_swing, order, mut events)
                     }
                 }
                 seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
@@ -990,7 +1002,8 @@ pub fn render(s: ms_score.Score, options: Options) -> File fails { Error } {
 /// the repeat list and score tempo map, not the rounded SMF tempo tags.
 pub fn render_timed(s: ms_score.Score, options: Options) -> (File, ms_score.RepeatList) fails { Error } {
     let file = File { division: ms_score.DIVISION.to_u16() }
-    if options.expand_repeats {
+    let incoming = !options.soundfont && s.notes.any({ n => n.tie_back.ok() && s.kind(n.tie_back) is .PartialTie })
+    if options.expand_repeats || incoming {
         let repeats: i64 = 0
         for bar in s.bars {
             if bar.repeat_end { repeats += std.num.max(1, bar.repeat_count.to_i64()) }
@@ -1003,6 +1016,7 @@ pub fn render_timed(s: ms_score.Score, options: Options) -> (File, ms_score.Repe
         visited += run.limit - run.first
         if visited > 1000000 { fail .TooLarge }
     }
+    let starts = if incoming { written_starts(s) } else { Map.new() }
     header(s, timeline, mut file)?
     let r = mapping(s)
     if options.soundfont { setup_sounds(s, mut r.lanes, mut file) }
@@ -1027,7 +1041,7 @@ pub fn render_timed(s: ms_score.Score, options: Options) -> (File, ms_score.Repe
     for staff in 0..s.staves.len() {
         let link = s.staves[staff].link
         if link != 0 && (primary.lookup(link) ?? staff) != staff { continue }
-        play_staff(s, staff, timeline, maps, mut r, options, default_swing)
+        play_staff(s, staff, timeline, maps, starts, mut r, options, default_swing)
     }
     if options.soundfont {
         let count = file.patches.len()
