@@ -47,6 +47,78 @@ priv struct PendingHarmony {
     staff: u64
     at: ms_score.Fraction
     symbol: ms_score.Harmony
+    inferred_side: ms_score.DirectionV = .Auto
+}
+
+// Dolet's NmiCmi produces both an N.C. text direction and a delayed
+// no-chord symbol. It does not participate in diagram matching.
+priv fn no_chord(mut s: ms_score.Score, m: ms_score.ItemId, tag: TimedTag, staff: u64, y: Option<f64>, mut signs: MeasureDirections) {
+    let part = s.staves[staff].part
+    s.parts[part].ensure_harmony_channel()
+    let id = s.create(.Harmony, staff * ms_score.VOICES)
+    let row = s.at(id)
+    s.harmonies[row].chords.push(ms_score.Chordal { name: "N.C." })
+    set_direction_placement(mut s, id, .Up)
+    s.add(s.get_segment(m, ms_score.SEG_CHORD_REST, tag.at), id)
+    signs.delayed.push(DelayedDirection { id, y: y ?? 0.0, system: false })
+}
+
+priv fn chord_sign(text: str, at: u64) -> u64 {
+    for sign in ["#", "b", "♯", "♭"] { if text[at..].starts_with(sign) { return sign.len() } }
+    0
+}
+
+// handleChordSym is deliberately narrower than Harmony::parse. Match
+// the entire formatted string, not just its pitch-like prefix.
+priv fn chord_words(words: str) -> bool {
+    if words.is_empty() { return false }
+    let text = std.text.ascii_lower_str(words.trim())
+    if text.is_empty() || text.byte(0) < 'a' || text.byte(0) > 'g' { return false }
+    let sign = chord_sign(text, 1)
+    let at = 1 + sign
+    if sign > 0 && text[at..].starts_with(text[1..at]) { at += sign }
+    for quality in ["maj", "min", "m"] {
+        if text[at..].starts_with(quality) { at += quality.len(); break }
+    }
+    if at < text.len() && text.byte(at) is '7' | '6' | '9' { at += 1 }
+    if text[at..].starts_with("add") {
+        at += 3
+        at += chord_sign(text, at)
+        if text[at..].starts_with("11") { at += 2 }
+        else if text[at..].starts_with("9") { at += 1 }
+    } else if text[at..].starts_with("sus") {
+        at += 3
+        if at < text.len() && text.byte(at) is '2' | '4' { at += 1 }
+    }
+    at == text.len() || (text.byte(at) == '(' && text.ends_with(")"))
+}
+
+priv fn infer_harmony(mut s: ms_score.Score, tag: TimedTag, position: u64, staff: u64, side: ms_score.DirectionV, words: str, mut symbols: Vec<PendingHarmony>) fails { Error } {
+    load_chords(mut s.chord_list, s.style)?
+    let h = ms_score.Harmony.parse(words, ms_score.ChordTyping {}, mut s.chord_list)
+    if h.chords.is_empty() { return }
+    for prev in symbols {
+        if prev.staff == staff && prev.at == tag.at && prev.symbol.chords[0].id == h.chords[0].id { return }
+    }
+    let inferred_side: ms_score.DirectionV = if side == .Up { .Up } else { .Down }
+    symbols.push(PendingHarmony { node: position, frame: 0, staff, at: tag.at, symbol: move h, inferred_side })
+}
+
+test "testChordSymbols2 and testTextQuirkInference: chord descriptions and the Dolet N.C. pair" {
+    for word in ["Cmaj7(no3rd)", "B♭♭min9", "F#7sus4", "Gbadd♯11"] { assert chord_words(word) }
+    for word in ["Coda", "A tempo", "<b>C</b>", "A#b7", "D/E"] { assert !chord_words(word) }
+    let upper = "<direction placement='above'><direction-type><words>Cmaj7(no3rd)</words></direction-type></direction>"
+    let lower = "<direction placement='below'><direction-type><words>F7</words></direction-type></direction>"
+    let nc = "<direction><direction-type><words>NmiCmi</words></direction-type></direction>"
+    let rest = "<note><rest/><type>whole</type></note>"
+    let bars = "<measure>$upper$upper$lower$rest</measure><measure>$nc$rest</measure>"
+    let xml = "<score-partwise><part-list><score-part id='p'/></part-list><part id='p'>$bars</part></score-partwise>"
+    let s = ImportOptions { infer_text_type: true }.decode(xml)?
+    assert s.harmonies.len() == 2 && s.harmonies[0].chords[0].name == "maj7(no3rd)"
+    assert s.harmonies[1].chords[0].name == "N.C." && !ms_score.tpc_valid(s.harmonies[1].chords[0].root)
+    let native = std.text.from_utf8(ms_mscx.write_mscx(s))?
+    assert native.contains("<text>F7</text>") && native.contains("<text>N.C.</text>")
+    assert decode(xml)?.harmonies.is_empty()
 }
 
 priv fn read_harmony(mut s: ms_score.Score, d: Document, tag: TimedTag, plan: PartPlan, base: u64, key: i32, mut symbols: Vec<PendingHarmony>) fails { Error } {
@@ -102,6 +174,7 @@ priv fn read_harmony(mut s: ms_score.Score, d: Document, tag: TimedTag, plan: Pa
             if frame != 0 {
                 prev.node = node
                 prev.frame = frame
+                prev.inferred_side = .Auto
                 prev.symbol = move h
                 return
             }
@@ -115,16 +188,18 @@ priv fn finish_harmonies(mut s: ms_score.Score, d: Document, m: ms_score.ItemId,
     for entry in mut symbols {
         let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, entry.at)
         let id = s.create(.Harmony, entry.staff * ms_score.VOICES)
-        apply_harmony(mut s, d, entry.node, id, std.mem.replace(mut entry.symbol, ms_score.Harmony {}))
+        let row = s.at(id)
+        s.harmonies[row] = std.mem.replace(mut entry.symbol, ms_score.Harmony {})
+        if d.attr(entry.node, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
+        if entry.inferred_side != .Auto { set_direction_placement(mut s, id, entry.inferred_side) }
+        else { harmony_style(mut s, d, entry.node, id) }
         if entry.frame != 0 { read_frame(mut s, d, entry.frame, seg, id)? }
         else { s.add(seg, id) }
     }
     symbols.clear()
 }
 
-priv fn apply_harmony(mut s: ms_score.Score, d: Document, node: u64, id: ms_score.ItemId, move h: ms_score.Harmony) {
-    let at = s.at(id)
-    s.harmonies[at] = move h
+priv fn harmony_style(mut s: ms_score.Score, d: Document, node: u64, id: ms_score.ItemId) {
     let placement = d.attr(node, "placement")
     if !placement.is_empty() {
         let v: ms_score.PlacementV = if placement == "below" { .Below } else { .Above }
@@ -132,7 +207,6 @@ priv fn apply_harmony(mut s: ms_score.Score, d: Document, node: u64, id: ms_scor
     }
     let family = d.attr(node, "font-family")
     if !family.is_empty() { s.put(id, .FontFace, .Str(move family)) }
-    if d.attr(node, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
     read_color(mut s, id, d.attr(node, "color"))
 }
 

@@ -8,9 +8,49 @@ priv struct DrumImport {
     // Pass 2 resolves untagged single-instrument notes against the initial
     // template, before replacing it with the score's explicit drum map.
     template: ms_score.Drumset = ms_score.Drumset {}
+    infer_names: bool = false
+    changes: Vec<DrumChange> = []
     // setDrumset sees the note's direction, not the chord's eventual
     // direction after a beam takes ownership of its stems.
     last: Vec<(ms_score.ItemId, i32, ms_score.DirectionV)> = []
+}
+
+priv struct DrumChange {
+    tick: ms_score.Fraction
+    track: u64
+    name: str
+    pitch: i32
+}
+
+// MusicXmlPart::isPercussionStaff checks the original part label, not
+// the name supplied by an instrument template.
+priv fn percussion_name(label: str) -> bool {
+    for word in ["Percussion", "Timpani", "Glockenspiel", "Xylophone", "Vibraphone", "Marimba", "Bell", "Drum",
+        "Cymbal", "Triangle", "Claves", "Wood Blocks", "Tambourine", "Finger Snap", "Hand Clap", "Slap", "Stamp"] {
+        if label.contains(word) { return true }
+    }
+    false
+}
+
+// handleDrumInstrument keeps the direction itself. Only an untagged
+// note on this track at this tick consumes the pending change.
+priv fn drum_direction(mut drums: DrumImport, words: str, tick: ms_score.Fraction, track: u64, side: ms_score.DirectionV) {
+    let text = words.replace("to ", "").replace("To ", "").replace("TO ", "").replace("tO ", "")
+    if (try text.find("(")) is .Ok(open) {
+        let end = text.len()
+        while end > open && text.byte(end - 1) != ')' { end -= 1 }
+        if end > open { text = "${text[..open]}${text[end..]}" }
+    }
+    let template = ms_score.template_for_names([line_label(text, true)], true, false) ?? return
+    if template.family == "batterie" { return }
+    let pitch: i32 = 0
+    if template.instrument.use_drumset && template.instrument.drumset is .Some(kit) {
+        for i in 1..kit.drums.len() {
+            if !(kit.drums[i].head is .HeadInvalid) { pitch = i.to_i32(); break }
+        }
+    }
+    let voice = if side is .Down { track + 1 } else { track }
+    drums.changes.push(DrumChange { tick, track: voice, name: move template.instrument.id, pitch })
 }
 
 priv fn define_drum(mut drums: DrumImport, d: Document, source: InstrumentSource, name: str) {
@@ -41,7 +81,7 @@ priv fn drum_stem(line: i32) -> ms_score.DirectionV { if line > 4 { .Down } else
 
 // xmlSetDrumsetPitch: an untagged note in a single kit is identified by
 // its staff line and head, not by the MIDI pitch of the display spelling.
-priv fn infer_drum(mut kit: ms_score.Drumset, mut s: ms_score.Score, d: Document, node: u64, id: ms_score.ItemId, chord: ms_score.ItemId, tick: ms_score.Fraction, mut dir: ms_score.DirectionV) {
+priv fn infer_drum(mut drums: DrumImport, mut s: ms_score.Score, d: Document, node: u64, id: ms_score.ItemId, chord: ms_score.ItemId, tick: ms_score.Fraction, mut dir: ms_score.DirectionV) {
     let display = d.child(node, "unpitched")
     if display == 0 || !d.attr(d.child(node, "instrument"), "id").is_empty() { return }
     let step = display_step(d, display) ?? return
@@ -51,20 +91,30 @@ priv fn infer_drum(mut kit: ms_score.Drumset, mut s: ms_score.Score, d: Document
     let voice = s.voice(chord).to_i32()
     let pitch = s.note(id).pitch
     let found = false
-    for i in 1..kit.drums.len() {
-        let drum = kit.drums[i]
+    for i in 1..drums.template.drums.len() {
+        let drum = drums.template.drums[i]
         if drum.line != line || drum.head != head || drum.name.is_empty() { continue }
         pitch = i.to_i32()
         found = true
-        if dir is .Auto {
-            dir = if drum.voice == voice { drum.stem } else if voice % 2 == 0 { .Up } else { .Down }
-        }
+        break
+    }
+    if !ms_score.pitch_valid(pitch) || pitch.to_u64() >= drums.template.drums.len() { return }
+    let by_voice: ms_score.DirectionV = if voice % 2 == 0 { .Up } else { .Down }
+    for i in 0..drums.changes.len() {
+        if drums.changes[i].tick != tick || drums.changes[i].track != s.track(chord) { continue }
+        let change = drums.changes.remove(i) ?? break
+        drums.template.drums[pitch.to_u64()] = ms_score.Drum {}
+        pitch = change.pitch
+        if dir is .Auto { dir = by_voice }
+        drums.template.drums[pitch.to_u64()] = ms_score.Drum { name: move change.name, head, line, stem: dir, voice }
         break
     }
     if !found {
-        if !ms_score.pitch_valid(pitch) || pitch.to_u64() >= kit.drums.len() { return }
         if dir is .Auto { dir = drum_stem(line) }
-        kit.drums[pitch.to_u64()] = ms_score.Drum { name: "drum", head, line, stem: dir, voice }
+        drums.template.drums[pitch.to_u64()] = ms_score.Drum { name: "drum", head, line, stem: dir, voice }
+    } else if dir is .Auto {
+        let drum = drums.template.drums[pitch.to_u64()]
+        dir = if drum.voice == voice { drum.stem } else { by_voice }
     }
     let row = s.at(id)
     set_drum_pitch(mut s.notes[row], pitch)
@@ -83,6 +133,22 @@ priv fn finish_drums(mut drums: DrumImport, mut s: ms_score.Score, part: u64) {
         drums.kit.drums[pitch].stem = if dir is .Auto { drum_stem(line) } else { dir }
     }
     s.parts[part].instruments[0].value.drumset = .Some(std.mem.replace(mut drums.kit, ms_score.Drumset {}))
+}
+
+test "testInferredPercStemDir: match by tick and voice and keep the new kit mapping" {
+    let kit = "<score-part id='p'><part-name>Percussion 3</part-name><score-instrument id='kit'><instrument-name>Percussion 3</instrument-name><instrument-sound>drum.group.set</instrument-sound></score-instrument></score-part>"
+    let attributes = "<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>"
+    let note = "<note><unpitched><display-step>G</display-step><display-octave>5</display-octave></unpitched><duration>1</duration><type>quarter</type></note>"
+    for side in ["above", "below"] {
+        let words = "<direction placement='$side'><direction-type><words>To Claves (wood)</words></direction-type></direction>"
+        let xml = "<score-partwise><part-list>$kit</part-list><part id='p'><measure>$attributes$words$note$note</measure></part></score-partwise>"
+        let s = ImportOptions { infer_text_type: true }.decode(xml)?
+        let pitch = if side == "above" { 75 } else { 60 }
+        assert s.notes[0].pitch == pitch && s.notes[1].pitch == pitch
+        assert s.chord_rests[0].stem_dir is .Up
+        let .Some(drums) = s.parts[0].instruments[0].value.drumset else { fail Error.BadPart }
+        if side == "above" { assert drums.drums[75].name == "claves" && drums.drums[60].head is .HeadInvalid }
+    }
 }
 
 test "single drumset: untagged display pitch selects the kit line and head, or extends the kit" {
