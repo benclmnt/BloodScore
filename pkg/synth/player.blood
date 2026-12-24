@@ -376,6 +376,8 @@ priv struct InstrumentBus {
     draining: bool = false
     signal: bool = true
     samples: [f64; 128] = [0.0; 128]
+    block: Vec<f32> = []
+    written: bool = false
 }
 
 pub struct Player {
@@ -583,13 +585,20 @@ pub fn Player.attack(mut player: Player, patch: u64, channel: u8, key: u8, veloc
     }
 }
 
+// Only score playback needs whole-block mixer decisions. Keep live and
+// raw SMF callbacks additive, without buffering or allocating on attack.
+fn Player.buffer_tracks(mut player: Player) {
+    for bus in mut player.instruments { bus.block = Vec.filled(2 * MIX_FRAMES, 0.0) }
+}
+
 // Mixer::processTrackChannels stops a muted source after its own first
 // silent block, even if another instrument is still playing. The scheduler
 // suppresses subsequent attacks, so this needs to happen only once.
-fn Player.drain_muted(mut player: Player) {
+fn Player.begin_block(mut player: Player) {
     for i in 0..player.instruments.len() {
-        if !player.instruments[i].draining { continue }
-        if player.instruments[i].signal { player.instruments[i].signal = false; continue }
+        let drain = player.instruments[i].draining && !player.instruments[i].signal
+        player.instruments[i].signal = false
+        if !drain { continue }
         let first = i * player.limit
         let end = first + player.limit
         for v in player.voices {
@@ -602,24 +611,25 @@ fn Player.drain_muted(mut player: Player) {
 
 /// Add interleaved stereo into the caller's buffer; split at event times.
 pub fn Player.mix(mut player: Player, mut stereo: [f32]) {
-    let none: [f32; 1] = [0.0]
-    player.mix_buses(mut stereo, mut none[0..0])
+    player.render(mut stereo, 0)
 }
 
-priv fn InstrumentBus.mix(mut bus: InstrumentBus, mut stereo: [f32], mut aux: [f32], at: u64, n: u64) {
+priv fn InstrumentBus.render(mut bus: InstrumentBus, mut stereo: [f32], offset: u64, at: u64, n: u64) {
     if !bus.active { return }
-    let send = !aux.is_empty() && bus.send != 0.0
+    let buffered = !bus.block.is_empty()
     for i in 0..n {
         let sample = bus.samples[i].to_f32() * bus.gain[i % 2]
-        if bus.draining && sample.abs() > SILENCE { bus.signal = true }
-        stereo[at+i] += sample
-        if send { aux[at+i] = std.f32.fma(sample, bus.send, aux[at+i]) }
+        if buffered {
+            if sample.abs() > SILENCE { bus.signal = true }
+            bus.block[offset+at+i] = sample
+        } else { stereo[at+i] += sample }
         bus.samples[i] = 0.0
     }
+    bus.written = buffered
     bus.active = false
 }
 
-fn Player.mix_buses(mut player: Player, mut stereo: [f32], mut aux: [f32]) {
+fn Player.render(mut player: Player, mut stereo: [f32], offset: u64) {
     player.elapsed += stereo.len() / 2
     if player.voices.is_empty() { return }
     let at: u64 = 0
@@ -632,10 +642,34 @@ fn Player.mix_buses(mut player: Player, mut stereo: [f32], mut aux: [f32]) {
             v.mix(player.patches[v.patch], channel, mut player.instruments[channel.instrument].samples[0..n])
             if v.done { player.buses[v.bus] = v.last_pan }
         }
-        for index in player.mix_order {
-            player.instruments[index].mix(mut stereo, mut aux, at, n)
-        }
+        for bus in mut player.instruments { bus.render(mut stereo, offset, at, n) }
         at += n
     }
     player.voices.retain { v => !v.done }
+}
+
+// Mixer::process: after a silent master block the first non-silent
+// track opens the gate for itself and every *following* track. Earlier
+// quiet tracks contribute neither dry samples nor post-fader sends.
+fn Player.sum_tracks(mut player: Player, mut dry: [f32], mut aux: [f32], open: bool) -> bool {
+    let gate = open
+    for index in player.mix_order {
+        if !player.instruments[index].written { continue }
+        if player.instruments[index].signal { gate = true }
+        player.instruments[index].flush(mut dry, mut aux, gate)
+    }
+    gate
+}
+
+priv fn InstrumentBus.flush(mut bus: InstrumentBus, mut dry: [f32], mut aux: [f32], open: bool) {
+    let send = !aux.is_empty() && bus.send != 0.0
+    for i in 0..dry.len() {
+        let sample = bus.block[i]
+        if open {
+            dry[i] += sample
+            if send { aux[i] = std.f32.fma(sample, bus.send, aux[i]) }
+        }
+        bus.block[i] = 0.0
+    }
+    bus.written = false
 }

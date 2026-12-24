@@ -104,6 +104,7 @@ priv struct Point {
     kind: u8 = 0
     percussion: bool = false
     lane: u16 = 0
+    mixer: u16 = 0
     a: u8 = 0
     b: u8 = 0
 }
@@ -120,9 +121,10 @@ priv fn Point.priority(e: Point) -> u8 {
 
 // Stable track/event order at equal priority, including program changes.
 // Compact sparse port/channel pairs into the player's 256 voice buses.
-priv fn points(file: ms_midi.File, source: Source = .Midi, timeline: ms_score.RepeatList = ms_score.RepeatList {}, tempo: ms_score.TempoMap = ms_score.TempoMap {}) -> Vec<Point> fails { Error } {
+priv fn points(file: ms_midi.File, source: Source = .Midi, timeline: ms_score.RepeatList = ms_score.RepeatList {}, tempo: ms_score.TempoMap = ms_score.TempoMap {}, ranks: Vec<u64> = []) -> Vec<Point> fails { Error } {
     let out: Vec<Point> = []
     let channels: Map<u16,u8> = Map.new()
+    let tracks: Map<u64,u8> = Map.new()
     for track in file.tracks {
         let port: u16 = 0
         // ExportMidi emits the initial port *after* the setup controllers.
@@ -161,11 +163,21 @@ priv fn points(file: ms_midi.File, source: Source = .Midi, timeline: ms_score.Re
                 channels.insert(key, id)
                 id
             }
-            let sequence = if source is .Score && file.patches.get_view(e.lane.to_u64()) is .Some(sound) && sound.source is .Some(base) {
-                channels.lookup(base) ?? channel
-            } else { channel }
+            // PlaybackModel::updateSetupData creates just one track per
+            // (part, instrument id). A return after an instrument change
+            // reuses its interval clock and synth, as do variant patches.
+            let sequence = channel
+            let mixer = e.lane
+            if source is .Score {
+                if file.patches.get_view(e.lane.to_u64()) is .Some(sound) { mixer = sound.source ?? e.lane }
+                sequence = channels.lookup(mixer) ?? channel
+                if ranks.get_cloned(mixer.to_u64()) is .Some(rank) {
+                    if tracks.lookup(rank) is .Some(first) { sequence = first }
+                    else { tracks.insert(rank, sequence) }
+                }
+            }
             let time = if source is .Score { e.score_timestamp(timeline, tempo) catch { _ => fail .InvalidTime } } else { e.tick }
-            out.push(Point { time, tuning: e.tuning_cents(), channel, sequence, kind, percussion: source is .Midi && e.channel() == 9, a: e.a, b: e.b, lane: e.lane })
+            out.push(Point { time, tuning: e.tuning_cents(), channel, sequence, kind, percussion: source is .Midi && e.channel() == 9, a: e.a, b: e.b, lane: e.lane, mixer })
         }
     }
     if source is .Score {
@@ -340,7 +352,7 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
     let states = Vec.filled(256, Setup { expression })
     let flush: [bool; 256] = [false; 256]
     let order: [u64; 256] = [0; 256]
-    for e in points(file, source, timeline, tempo)? {
+    for e in points(file, source, timeline, tempo, ranks)? {
         if source is .Midi { clock.advance(e.time)? }
         if e.tempo != 0 { clock.numerator = rate.to_u64() * e.tempo.to_u64(); continue }
         let ch = e.channel
@@ -360,11 +372,10 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
                 let patch = if state.patch is .Some(index) { index } else {
                     let slot = SoundSlot {}
                     if source is .Score {
-                        let mixer = e.lane
+                        let mixer = e.mixer
                         if file.patches.get_view(e.lane.to_u64()) is .Some(sound) {
                             state.bank = sound.bank
                             state.program = sound.program
-                            mixer = sound.source ?? e.lane
                         }
                         let strip = options.track_mix(mixer)
                         if strip.sound is .Some(choice) { slot = options.sounds[choice].resolve(options.others) }
@@ -477,15 +488,11 @@ priv fn Playback.mix_block(mut p: Playback, mut dry: [f32], mut wet: [f32]) {
     let send = !wet.is_empty() && (!muted || p.aux_signal)
     if send { for i in 0..dry.len() { wet[i] = 0.0 } }
     for x in mut dry { x = 0.0 }
-    p.player.drain_muted()
-    p.mix_buses(mut dry, mut wet[0..(if send { dry.len() } else { 0 })])
-    let sounding = for x in dry { if x.abs() > SILENCE { break true } } else { false }
-    // Mixer::process skips silent tracks once the master has gone silent
-    // too. This freezes the room's modulation clock until audio resumes.
-    if !p.signal && !sounding {
-        for x in mut dry { x = 0.0 }
-        return
-    }
+    p.player.begin_block()
+    p.render(mut dry)
+    // Freeze the room's modulation clock until a track reopens the gate.
+    if !p.player.sum_tracks(mut dry, mut wet[0..(if send { dry.len() } else { 0 })], p.signal) { return }
+    let sounding = p.draining && (for x in dry { if x.abs() > SILENCE { break true } } else { false })
     if send {
         if !p.aux_bypass {
             // applyOutputParams resolves the effect anew on mute. Also,
@@ -507,8 +514,7 @@ priv fn Playback.mix_block(mut p: Playback, mut dry: [f32], mut wet: [f32]) {
 pub fn Playback.mix(mut p: Playback, mut stereo: [f32]) {
     assert stereo.len() % 2 == 0
     if p.output.is_empty() {
-        let none: [f32; 1] = [0.0]
-        p.mix_buses(mut stereo, mut none[0..0])
+        p.render(mut stereo)
         return
     }
     let output = std.mem.take(mut p.output)
@@ -531,7 +537,7 @@ pub fn Playback.mix(mut p: Playback, mut stereo: [f32]) {
     p.sends = move sends
 }
 
-priv fn Playback.mix_buses(mut p: Playback, mut stereo: [f32], mut aux: [f32]) {
+priv fn Playback.render(mut p: Playback, mut stereo: [f32]) {
     let end = p.cursor + stereo.len() / 2
     let offset: u64 = 0
     while p.cursor < end {
@@ -541,8 +547,7 @@ priv fn Playback.mix_buses(mut p: Playback, mut stereo: [f32], mut aux: [f32]) {
         }
         let stop = if p.next < p.commands.len() { std.num.min(end, p.commands[p.next].frame) } else { end }
         let limit = offset + 2 * (stop - p.cursor)
-        if aux.is_empty() { p.player.mix(mut stereo[offset..limit]) }
-        else { p.player.mix_buses(mut stereo[offset..limit], mut aux[offset..limit]) }
+        p.player.render(mut stereo[offset..limit], offset)
         offset = limit
         p.cursor = stop
     }
