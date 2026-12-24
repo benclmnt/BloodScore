@@ -8,7 +8,9 @@
 # A case is all lines of the spec with the same NAME. Scores whose *unedited* save already differs are skipped: that
 # is for `compare.sh mscx`. References are cached in reference/cache/edits by the case and the code of
 # runner.js it runs.
-# Edits MuseScore itself crashes on are skipped. Exit 0 only if every other pair matches. Report: out/report-edits.txt (with -c, out/report-edits-CASE.txt); diffs: out/diff/edits/CASE/NAME.diff
+# Edits MuseScore itself crashes on are skipped. Where an edit leaves MuseScore's score as it was, nobody says whether
+# MuseScore refused it, did nothing or doesn't know it: if ours is unchanged too, or refused, the pair counts as NOOP
+# and not as passed. Exit 0 only if there are passes and no failures. Report: out/report-edits.txt (with -c, out/report-edits-CASE.txt); diffs: out/diff/edits/CASE/NAME.diff
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 CACHE="$REFERENCE/cache/edits"; CUR="$ROOT/out/cur/edits"; DIFF="$ROOT/out/diff/edits"; RUNNER="$ROOT/tools/edits/runner.js"
@@ -73,8 +75,11 @@ one() {
   [ -s "$ref" ] || { echo "FAIL $case $n (no reference)"; return; }
   if grep -q 'BENCH_ERROR' "$ref"; then echo "FAIL $case $n (error in runner.js: $(grep -o 'BENCH_ERROR[^<]*' "$ref" | head -1))"; return; fi
   save "$BSCORE" "$cur" --edit-script "$SPECS/$case.edit" "$s"; rc=$?
-  # An edit that both refuse leaves MuseScore's score as it was, where bscore says so and saves nothing.
-  if [ $rc = 23 ] && cmp -s "$ref" "$REFERENCE/cache/mscx/$n.mscx"; then echo "PASS $case $n (both refuse)"; return; fi
+  # bscore exits with 25 (Failure.EditRefused) when the score doesn't allow the edit; then it saves nothing.
+  if cmp -s "$ref" "$REFERENCE/cache/mscx/$n.mscx"; then
+    [ $rc != 25 ] || { echo "NOOP $case $n (bscore refuses)"; return; }
+    [ $rc != 0 ] || ! cmp -s "$ref" "$cur" || { echo "NOOP $case $n (nothing changes)"; return; }
+  fi
   [ $rc = 0 ] || { echo "FAIL $case $n (bscore exit $rc)"; return; }
   cmp -s "$ref" "$cur" && { echo "PASS $case $n"; return; }
   diff "$ref" "$cur" > "$DIFF/$case/$n.diff"; echo "FAIL $case $n ($(grep -c '^[<>]' "$DIFF/$case/$n.diff") lines)"
@@ -118,9 +123,9 @@ main() {
   for a in "$SPECS"/*.edit; do basename "$a" .edit; done | xargs -n 1 -P "$jobs" "$0" --refs
   for a in "$SPECS"/*.edit; do while IFS= read -r c; do printf '%s\0%s\0' "$(basename "$a" .edit)" "$c"; done < "$SPECS/scores"; done |
     xargs -0 -n 2 -P "$jobs" "$0" --one | sort -k2,3 > "$report"
-  awk '{t[$2]++; if ($1 == "PASS") p[$2]++} END {for (c in t) printf "%-22s %4d of %4d\n", c, p[c], t[c]}' <(grep -v ^SKIP "$report") | sort
+  awk '{t[$2]++; if ($1 == "PASS") p[$2]++} END {for (c in t) printf "%-22s %4d of %4d\n", c, p[c], t[c]}' <(grep -vE '^(SKIP|NOOP)' "$report") | sort
   local fail pass; fail="$(grep -c ^FAIL "$report")"; pass="$(grep -c ^PASS "$report")"
-  echo "edits: $pass passed, $fail failed; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs, and $(grep -c ^SKIP "$report") pairs MuseScore fails on (report: ${report#"$ROOT/"})"
+  echo "edits: $pass passed, $fail failed, $(grep -c ^NOOP "$report") change nothing in either; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs, and $(grep -c ^SKIP "$report") pairs MuseScore fails on (report: ${report#"$ROOT/"})"
   [ "$pass" -gt 0 ] && [ "$fail" = 0 ]
 }
 main "$@"
