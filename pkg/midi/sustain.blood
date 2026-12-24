@@ -103,9 +103,34 @@ priv fn window_time(w: NoteWindow, s: ms_score.Score, timeline: ms_score.RepeatL
     WindowTime { timestamp, duration, tick: from - g.offset, ticks: to - from }
 }
 
+priv fn nominal_interval(s: ms_score.Score, timeline: ms_score.RepeatList, g: Gesture) -> (i64,i64) {
+    let origin = (g.tick + g.offset).to_i32()
+    let base = (timeline.seconds(s.tempo, origin) * 1000000.0).to_i64()
+    let end = (timeline.seconds(s.tempo, origin + g.ticks.to_i32()) * 1000000.0).to_i64()
+    let pause = (s.tempo.pause((g.tick + g.ticks).to_i32()) * 1000000.0).to_i64()
+    (base, end - base - pause)
+}
+
+// NoteRenderer::applySwingIfNeed multiplies the raw elapsed duration,
+// not the written ticks or the additional length of tied continuations.
+// Preserve fractional-tick starts on e.g. a dotted offbeat quarter.
+priv fn swing_window(s: ms_score.Score, timeline: ms_score.RepeatList, g: Gesture, stroke: Stroke) -> Option<NoteWindow> {
+    if stroke.start == 0 && stroke.length == 1000 { return g.window }
+    let (base, raw) = nominal_interval(s, timeline, g)
+    let start = base
+    let duration = raw
+    if g.window is .Some(w) {
+        start += (w.start * 1000000.0).round().to_i64()
+        duration = (w.duration * 1000000.0).round().to_i64()
+    }
+    let on = (start.to_f64() + duration.to_f64() * (stroke.start.to_f64() / 1000.0)).to_i64()
+    let length = (duration.to_f64() * (stroke.length.to_f64() / 1000.0)).to_i64()
+    .Some(NoteWindow { start: (on - base).to_f64() / 1000000.0, duration: length.to_f64() / 1000000.0 })
+}
+
 // ArpeggioRenderer and GraceChordCtx change the nominal interval, then
 // delegate to the same NoteRenderer as an ordinary chord.
-priv fn play_mpe_note(s: ms_score.Score, note: ms_score.ItemId, g: Gesture, window: Option<NoteWindow>, stroke: Stroke, track: TrackPlayback, timeline: ms_score.RepeatList, pass: u64, family: u64, mut lane: Lane) {
+priv fn play_mpe_note(s: ms_score.Score, note: ms_score.ItemId, g: Gesture, window: Option<NoteWindow>, track: TrackPlayback, timeline: ms_score.RepeatList, pass: u64, family: u64, mut lane: Lane) {
     if !enabled(s, note) || (window is .Some(w) && w.duration <= 0.0) { return }
     let n = s.note(note)
     let gliss = s.child(note, .Glissando)
@@ -117,23 +142,22 @@ priv fn play_mpe_note(s: ms_score.Score, note: ms_score.ItemId, g: Gesture, wind
     if (guitar.ok() || n.tie_for.ok() || n.spanners_back.ok()) && mpe_bend(s, note, track, family, timeline, pass, mut play, mut lane) { return }
     if discrete {
         let harp = !s.part_of(g.staff).instruments.is_empty() && s.instrument(g.staff, s.tick(note)).id == "harp"
-        discrete_gliss(s, note, gliss, harp, play, stroke, track, timeline, pass, family, mut lane)
+        discrete_gliss(s, note, gliss, harp, play, track, timeline, pass, family, mut lane)
         return
     }
-    if n.tie_for.ok() { sustain(s, note, track, family, timeline, pass, stroke, mut play) }
+    if n.tie_for.ok() { sustain(s, note, track, family, timeline, pass, mut play) }
     else if play.pattern is .Some(p) {
-        let seconds = stroke_seconds(s, play, stroke)
-        gate_elapsed(s, timeline, mut play, stroke, g.ticks, seconds, p.factor)
+        let seconds = nominal_seconds(s, play)
+        gate_elapsed(s, timeline, mut play, g.ticks, seconds, p.factor)
     }
     // Legacy Bend point lists belong to CompatMidiRender only. MPE
     // renders GuitarBend spanners above, not the old pitch wheel.
-    let off = play.play(mut lane, track.velocity, std.num.clamp(s.playing_pitch(note), 0, 127).to_u8(), stroke, 0)
+    let off = play.play(mut lane, track.velocity, std.num.clamp(s.playing_pitch(note), 0, 127).to_u8(), Stroke {}, 0)
     if play.pitch_line.ok() { profile_slide(s, timeline, play, off, mut lane) }
 }
 
-priv fn stroke_seconds(s: ms_score.Score, play: Gesture, stroke: Stroke) -> f64 {
-    let duration = if play.window is .Some(w) { w.duration } else { chord_seconds(s, play.tick.to_i32(), play.ticks) }
-    duration * stroke.length.to_f64() / 1000.0
+priv fn nominal_seconds(s: ms_score.Score, play: Gesture) -> f64 {
+    if play.window is .Some(w) { w.duration } else { chord_seconds(s, play.tick.to_i32(), play.ticks) }
 }
 
 priv fn factored_time(duration: i64, factor: i64) -> i64 {
@@ -148,21 +172,23 @@ priv fn clock_delta(s: ms_score.Score, timeline: ms_score.RepeatList, at: i64, t
 // Locate an attack or gated release in unrolled time. RepeatList.tick_at rounds to
 // whole ticks, so instead bracket the last fraction and interpolate it
 // at the tempo actually in force there (including across repeat jumps).
-priv fn gate_elapsed(s: ms_score.Score, timeline: ms_score.RepeatList, mut play: Gesture, stroke: Stroke, ticks: i64, seconds: f64, factor: i64) {
-    let start = (play.tick + play.offset + play.ticks * stroke.start / 1000).to_i32()
+priv fn gate_elapsed(s: ms_score.Score, timeline: ms_score.RepeatList, mut play: Gesture, ticks: i64, seconds: f64, factor: i64) {
+    let start = (play.tick + play.offset).to_i32()
     let origin = timeline.seconds(s.tempo, start)
     let delay = if play.window is .Some(w) { w.start } else { 0.0 }
     if play.pattern is .Some(p) && p.offset != 0 { delay += seconds * p.offset.to_f64() / 10000.0 }
     let target = origin + delay + seconds * factor.to_f64() / 10000.0
     if delay != 0.0 { play.timed_start = elapsed_milliticks(s, timeline, start, ticks, origin + delay, false) }
-    play.release_at(s, timeline, start, ticks, target, stroke.length > 1000 || factor > 10000)
+    play.release_at(s, timeline, start, ticks, target, play.window.is_some() || factor > 10000)
     // timestampAndDurationFromStartAndDurationTicks truncates both
     // boundaries before NoteEvent::mult applies the float gate. Preserve
     // that exact release clock independently of the notated milliticks.
     let base = (origin * 1000000.0).to_i64()
     let duration = if play.window.is_some() { (seconds * 1000000.0).round().to_i64() }
         else { ((origin + seconds) * 1000000.0).to_i64() - base }
-    let off = base + (delay * 1000000.0).round().to_i64() + factored_time(duration, factor)
+    let on = base + (delay * 1000000.0).round().to_i64()
+    if delay != 0.0 { play.attack_delta_us = clock_delta(s, timeline, start.to_i64() * 1000 + play.timed_start, on) }
+    let off = on + factored_time(duration, factor)
     let at = start.to_i64() * 1000 + play.timed_length
     play.release_delta_us = clock_delta(s, timeline, at, off + play.pause_lead_us.to_i64())
 }
@@ -184,7 +210,7 @@ priv fn elapsed_position(s: ms_score.Score, timeline: ms_score.RepeatList, start
     if target < timeline.seconds(s.tempo, start) {
         hi = start
         lo = std.num.max(0, start - ticks.to_i32())
-    } else if extend {
+    } else if extend && ticks > 0 {
         let limit = std.num.max(hi, timeline.ticks())
         while hi < limit && timeline.seconds(s.tempo, hi) < target {
             hi += std.num.min(hi - start, limit - hi)
@@ -213,18 +239,18 @@ priv fn elapsed_position(s: ms_score.Score, timeline: ms_score.RepeatList, start
 // contribute their entire nominal length. An articulated continuation
 // contributes its own gated length, then its marks except staccato and
 // staccatissimo apply to the whole chain. Swing affects only the head.
-priv fn sustain(s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback, profile: u64, timeline: ms_score.RepeatList, pass: u64, stroke: Stroke, mut play: Gesture) {
-    let (seconds, total) = tied_span(s, first, track, profile, timeline, pass, stroke, mut play)
+priv fn sustain(s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback, profile: u64, timeline: ms_score.RepeatList, pass: u64, mut play: Gesture) {
+    let (seconds, total) = tied_span(s, first, track, profile, timeline, pass, mut play)
     let pattern = average_pattern(PROFILES[profile], play.marks)
     play.pattern = .Some(pattern)
-    gate_elapsed(s, timeline, mut play, stroke, total, seconds, pattern.factor)
+    gate_elapsed(s, timeline, mut play, total, seconds, pattern.factor)
 }
 
-priv fn tied_span(s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback, profile: u64, timeline: ms_score.RepeatList, pass: u64, stroke: Stroke, mut play: Gesture) -> (f64, i64) {
+priv fn tied_span(s: ms_score.Score, first: ms_score.ItemId, track: TrackPlayback, profile: u64, timeline: ms_score.RepeatList, pass: u64, mut play: Gesture) -> (f64, i64) {
     let run = pass
     let note = first
     let tick = s.tick(note).ticks()
-    let seconds = stroke_seconds(s, play, stroke)
+    let seconds = nominal_seconds(s, play)
     let total = play.ticks
     let fallback = ms_score.Instrument {}
     loop {
