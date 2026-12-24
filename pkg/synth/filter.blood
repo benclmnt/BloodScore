@@ -3,16 +3,18 @@ namespace ms_synth
 // FluidSynth's SoundFont low-pass (fluid_iir_filter.c). The history is
 // per voice, after interpolation and the volume envelope but before pan.
 // It must survive host buffer boundaries, even within a 64-frame block.
-@derive(Copy)
+// Studio builds fluid_real_t as double (WITH_FLOAT is unset). In
+// particular rounding each coefficient increment to f32 accumulates
+// rounding error across successive modulation blocks.
 priv struct LowPass {
-    a1: f32
-    a2: f32
-    b1: f32
-    h1: f32 = 0.0
-    h2: f32 = 0.0
-    da1: f32 = 0.0
-    da2: f32 = 0.0
-    db1: f32 = 0.0
+    a1: f64
+    a2: f64
+    b1: f64
+    h1: f64 = 0.0
+    h2: f64 = 0.0
+    da1: f64 = 0.0
+    da2: f64 = 0.0
+    db1: f64 = 0.0
     compensate: bool = false
     remaining: u64 = 0
 }
@@ -22,33 +24,33 @@ priv fn low_pass(rate: u32, cutoff: i64, resonance: f64) -> LowPass {
     // is limited to 90% of Nyquist even at the default 13500 cents.
     let cents = std.num.clamp(cutoff, 1500, 13500)
     let hz = absolute_hz(cents.to_f64())
-    let omega = 2.0 * std.f64.PI * std.num.min(0.45, hz / rate.to_f64())
+    let omega = 2.0 * std.f64.PI * std.num.min(0.45f32.to_f64(), hz / rate.to_f64())
     // Zero cB gives the flat Butterworth response. SoundFont specifies
     // gain compensation of half the resonance peak in dB.
-    let db = std.num.clamp(resonance, 0.0, 960.0) / 10.0 - 3.01
+    let db = std.num.clamp(resonance, 0.0, 960.0) / 10.0 - 3.01f32.to_f64()
     let q = std.f64.pow(10.0, db / 20.0)
     let alpha = omega.sin() / (2.0 * q)
     let cos = omega.cos()
     let inv = 1.0 / (1.0 + alpha)
     LowPass {
-        a1: (-2.0 * cos * inv).to_f32()
-        a2: ((1.0 - alpha) * inv).to_f32()
-        b1: ((1.0 - cos) * inv / q.sqrt()).to_f32()
+        a1: -2.0 * cos * inv
+        a2: (1.0 - alpha) * inv
+        b1: (1.0 - cos) * inv * (1.0 / q.sqrt())
     }
 }
 
 // Slew coefficient changes over one internal block, compensating the
 // two delay samples for large numerator changes (fluid_iir_filter_apply).
 priv fn transition(mut f: LowPass, target: LowPass) {
-    f.da1 = (target.a1 - f.a1) / BLOCK.to_f32()
-    f.da2 = (target.a2 - f.a2) / BLOCK.to_f32()
-    f.db1 = (target.b1 - f.b1) / BLOCK.to_f32()
+    f.da1 = (target.a1 - f.a1) / BLOCK.to_f64()
+    f.da2 = (target.a2 - f.a2) / BLOCK.to_f64()
+    f.db1 = (target.b1 - f.b1) / BLOCK.to_f64()
     f.compensate = f.b1.abs() > 0.0002 && (target.b1 < f.b1 * 0.5 || target.b1 > f.b1 * 2.0)
     f.remaining = BLOCK
 }
 
 @inline
-priv fn filtered(mut f: LowPass, sample: f32) -> f32 {
+priv fn filtered(mut f: LowPass, sample: f64) -> f64 {
     let center = sample - f.a1 * f.h1 - f.a2 * f.h2
     let out = 0.5 * f.b1 * (center + f.h2) + f.b1 * f.h1
     f.h2 = f.h1
@@ -73,17 +75,29 @@ test "FluidSynth low-pass: cutoff, Q compensation and sample-rate ceiling" {
     // attenuates the cutoff by 3 dB relative to the DC response.
     for cb in [0i64,60,120] {
         let f = low_pass(14080, 10500, cb.to_f64())
-        let q = std.f64.pow(10.0, (cb.to_f64() / 10.0 - 3.01) / 20.0)
-        let dc = f
+        let q = std.f64.pow(10.0, (cb.to_f64() / 10.0 - 3.01f32.to_f64()) / 20.0)
+        let dc = f.clone()
         for _ in 0..128 {
             filtered(mut dc, 1.0)
-            for input in [1.0f32,0.0,-1.0,0.0] { filtered(mut f, input) }
+            for input in [1.0f64,0.0,-1.0,0.0] { filtered(mut f, input) }
         }
-        assert (filtered(mut dc, 1.0).to_f64() - 1.0 / q.sqrt()).abs() < 0.00001
+        assert (filtered(mut dc, 1.0) - 1.0 / q.sqrt()).abs() < 0.00001
         assert filtered(mut f, 1.0).abs() < 0.00001
-        assert (filtered(mut f, 0.0).to_f64() - q.sqrt()).abs() < 0.00001
+        assert (filtered(mut f, 0.0) - q.sqrt()).abs() < 0.00001
     }
     assert low_pass(32000, 13500, 0.0).b1 == low_pass(16000, 13500, -10.0).b1
     assert low_pass(44100, 0, 0.0).b1 == low_pass(44100, 1500, 0.0).b1
     assert low_pass(48000, 13500, 960.0).a2 == low_pass(48000, 15000, 1000.0).a2
+}
+
+test "fluid_iir_filter_apply reaches each modulated target after 64 samples" {
+    let f = low_pass(44100, 13500, 0.0)
+    for cents in [9800i64, 3200, 10500, 13500] {
+        let target = low_pass(44100, cents, 0.0)
+        transition(mut f, target)
+        for _ in 0..BLOCK { filtered(mut f, 0.0) }
+        assert (f.a1 - target.a1).abs() < 1e-12
+        assert (f.a2 - target.a2).abs() < 1e-12
+        assert (f.b1 - target.b1).abs() < 1e-12
+    }
 }
