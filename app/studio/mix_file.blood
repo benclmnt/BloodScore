@@ -7,6 +7,9 @@ priv const SYMBOLS: str = "chord_symbols"
 /// What the metronome goes by.
 priv const METRONOME: (str, str) = ("999", "metronome")
 
+/// The type of SoundFonts among sounds.
+priv const FLUID: str = "fluid_soundfont"
+
 /// Settings that say nothing.
 priv const NO_MIX: str = "{\"master\": {}, \"tracks\": []}"
 
@@ -50,12 +53,40 @@ priv fn read_strips(root: std.json.Cursor, score: ms_score.Score, mut strips: Ve
         for i in 0..strips.len() {
             if keys[i] != key { continue }
             if track.get_field("out")? is .Some(out) { hear(out, mut strips[i])? }
+            if strips[i].kind is .Instrument && track.get_field("in")? is .Some(sound) { strips[i].voice = voice_in(sound)? }
             if strips[i].kind is .Instrument && track.get_field("soloMuteState")? is .Some(state) {
                 strips[i].mute = state.bool_or("mute", false)?
                 strips[i].solo = state.bool_or("solo", false)?
             }
         }
     }
+}
+
+/// The SoundFont and preset a track plays with, unless it is what would play it anyway, or another kind of sound.
+priv fn voice_in(sound: std.json.Cursor) -> Option<Voice> fails { std.json.Bad } {
+    let .Some(meta) = sound.get_field("resourceMeta")? else { return .None }
+    if meta.str_or("type", "")? != FLUID { return .None }
+    let v = Voice { font: meta.str_or("id", "")? }
+    if meta.get_field("attributes")? is .Some(about) {
+        v.font = about.str_or("soundFontName", v.font)?
+        v.name = about.str_or("presetName", "")?
+        let preset: Option<(u16, u16)> = try { (std.num.parse_u64(about.str_or("presetBank", "")?)?.to_u16(), std.num.parse_u64(about.str_or("presetProgram", "")?)?.to_u16()) }
+        v.preset = preset
+    }
+    if v.preset.is_none() && (v.font == MS_BASIC || v.font.is_empty()) { .None } else { .Some(v) }
+}
+
+/// A sound as `ProjectAudioSettings::inputParamsToJson` has it (`FluidResolver::refresh`).
+priv fn voice_text(voice: Option<Voice>) -> str {
+    let v = voice ?? Voice { font: MS_BASIC }
+    let id = v.font.clone()
+    let about = "\"playbackSetupData\": \"last.last.last\""
+    if v.preset is .Some((bank, program)) {
+        id = "${v.font}\\$bank\\$program"
+        about = "$about, \"presetBank\": \"$bank\", \"presetName\": ${std.json.encode(v.name)}, \"presetProgram\": \"$program\""
+    }
+    let meta = "{\"attributes\": {$about, \"soundFontName\": ${std.json.encode(v.font)}}, \"hasNativeEditorSupport\": false, \"id\": ${std.json.encode(id)}, \"type\": \"$FLUID\", \"vendor\": \"Fluid\"}"
+    "{\"resourceMeta\": $meta, \"unitConfiguration\": {}}"
 }
 
 /// Where a value is in a file.
@@ -115,20 +146,20 @@ fn mixed(old: [u8], score: ms_score.Score, strips: [Strip]) -> Vec<u8> {
     let changed: Vec<u64> = [i for i in 0..std.num.min(was.len(), strips.len()) if !strips[i].same_mix(was[i])]
     if changed.is_empty() { return std.slice.to_vec(old) }
     let text: Option<str> = try std.text.from_utf8_slice(old)
-    let done: Option<str> = if text is .Some(t) { try spliced(t.trim(), score, strips, changed) } else { .None }
+    let done: Option<str> = if text is .Some(t) { try spliced(t.trim(), score, was, strips, changed) } else { .None }
     // Without settings, or with some that make no sense, new ones.
-    let fresh: Option<str> = if done.is_some() { .None } else { try spliced(NO_MIX, score, strips, changed) }
+    let fresh: Option<str> = if done.is_some() { .None } else { try spliced(NO_MIX, score, was, strips, changed) }
     let new = done ?? fresh ?? ""
     std.bytes.of_str(std.json.format_pretty_with(new, std.json.PrettyOptions { indent: 4 }) ?? new)
 }
 
-fn Strip.same_mix(a: Strip, b: Strip) -> bool { a.volume == b.volume && a.balance == b.balance && a.mute == b.mute && a.solo == b.solo }
+fn Strip.same_mix(a: Strip, b: Strip) -> bool { a.volume == b.volume && a.balance == b.balance && a.mute == b.mute && a.solo == b.solo && a.voice == b.voice }
 
-priv fn spliced(text: str, score: ms_score.Score, strips: [Strip], changed: [u64]) -> str fails { std.json.Bad } {
+priv fn spliced(text: str, score: ms_score.Score, was: [Strip], strips: [Strip], changed: [u64]) -> str fails { std.json.Bad } {
     let all = std.bytes.of_str(text)
     let root = Span { at: 0, len: std.json.Cursor.new(all).raw()?.len() }
     let edits: Vec<Splice> = []
-    let .Some(tracks) = field_of(all, root, "tracks")? else { return spliced(NO_MIX, score, strips, changed)? }
+    let .Some(tracks) = field_of(all, root, "tracks")? else { return spliced(NO_MIX, score, was, strips, changed)? }
     let list = elems_of(all, tracks)?
     let added = ""
     for i in changed {
@@ -148,12 +179,15 @@ priv fn spliced(text: str, score: ms_score.Score, strips: [Strip], changed: [u64
             let fields: Vec<(str, str)> = []
             if x.kind is .Instrument { fields.push(("soloMuteState", state_text(x))) }
             if field_of(all, track, "out")? is .Some(out) { set_fields(all, out, level_fields(x), mut edits)? } else { fields.push(("out", levels_text(x))) }
+            // Sounds the mixer doesn't have stay unless another is chosen.
+            if x.voice != was[i].voice { fields.push(("in", voice_text(x.voice))) }
             set_fields(all, track, fields, mut edits)?
         }
         if found { continue }
         if !added.is_empty() { added.push(", ") }
         added.push("{\"instrumentId\": ${std.json.encode(instrument)}, \"out\": ${levels_text(x)}, \"partId\": ${std.json.encode(part)}")
         if x.kind is .Instrument { added.push(", \"soloMuteState\": ${state_text(x)}") }
+        if x.voice.is_some() { added.push(", \"in\": ${voice_text(x.voice)}") }
         added.push("}")
     }
     if !added.is_empty() {
@@ -175,12 +209,13 @@ priv fn spliced(text: str, score: ms_score.Score, strips: [Strip], changed: [u64
 /// The strips of the whole score, whichever tab shows.
 fn Doc.score_strips(d: Doc) -> Vec<Strip> { if d.tab == 0 { d.strips.clone() } else { d.tabs[0].strips.clone() } }
 
-/// Takes over volume and balance, which a project has once for all its scores.
+/// Takes over volume, balance and sound, which a project has once for all its scores.
 fn Strip.level_as(mut x: Strip, from: [Strip]) {
     for y in from {
         if y.kind != x.kind || y.part != x.part { continue }
         x.volume = y.volume
         x.balance = y.balance
+        x.voice = y.voice.clone()
     }
 }
 

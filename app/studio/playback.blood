@@ -236,13 +236,15 @@ pub enum Sound {
     Play { from: f64, turn: u64, span: Option<(f64, f64)>, count: CountIn }
     Stop { turn: u64 }
     /// Something to hear by itself, `level` being the gain of each side; it cuts the one before short.
-    Strike { strike: ms_midi.Strike, level: (f32, f32), ms: u64 }
+    Strike { strike: ms_midi.Strike, voice: Option<Voice>, level: (f32, f32), ms: u64 }
     /// The same for keys that are held until each is let go; more of them can join.
-    Hold { strike: ms_midi.Strike, level: (f32, f32) }
+    Hold { strike: ms_midi.Strike, voice: Option<Voice>, level: (f32, f32) }
     LetGo { key: u8 }
     /// One beat of the metronome, along with whatever is held.
     Click { strong: bool, level: (f32, f32) }
     Levels { levels: Vec<(f32, f32)> }
+    /// The sounds chosen for the strips of the parts, for the plan that is loaded or will be.
+    Voices { voices: Vec<Option<Voice>> }
     Quit
 }
 
@@ -267,8 +269,9 @@ struct Band {
     plan: Plan = Plan {}
     /// Patch of each lane.
     patches: Vec<u64> = []
-    /// Patches installed so far, by bank and program.
-    installed: Map<u32, u64> = Map.new()
+    /// Patches installed so far, by SoundFont, bank and program.
+    installed: Map<u64, u64> = Map.new()
+    voices: Vec<Option<Voice>> = []
     levels: Vec<(f32, f32)> = []
     expression: Vec<u8> = Vec.filled(256, ms_synth.NATURAL_EXPRESSION)
     next: u64 = 0
@@ -501,40 +504,53 @@ priv fn Band.attack(mut b: Band, patch: u64, strike: ms_midi.Strike) {
     }
 }
 
-/// The patch of an instrument, decoded the first time.
-priv fn Band.patch(mut b: Band, bank: ms_synth.Bank, number: u16, program: u16) -> u64 {
-    let key = (number.to_u32() << 16) | program.to_u32()
+/// The patch of an instrument, decoded the first time: the sound chosen for it, or its own bank and program if there is
+/// none, or its SoundFont is gone.
+priv fn Band.patch(mut b: Band, mut fonts: Fonts, own: (u16, u16), voice: Option<Voice>) -> u64 needs { std.sys.Fs } {
+    let (font, sound): (u64, (u16, u16)) = (0, own)
+    if voice is .Some(v) && fonts.find(v.font) is .Some(i) {
+        font = i
+        sound = v.preset ?? own
+    }
+    let key = (font << 32) | (sound.0.to_u64() << 16) | sound.1.to_u64()
     if b.installed.lookup(key) is .Some(p) { return p }
-    // A sound the bank lacks stays silent.
-    let at = try { b.player.install(bank.prepare(bank.preset(number, program)?)?) } catch { _ => std.u64.MAX }
+    let bank: view ms_synth.Bank = fonts.bank(font)
+    // Silent if even what stands in for it isn't there.
+    let at = try { b.player.install(bank.prepare(bank.nearest(sound.0, sound.1)?)?) } catch { _ => std.u64.MAX }
     b.installed.insert(key, at)
     at
 }
 
 /// Takes a new score's plan and decodes the instruments it adds.
-fn Band.load(mut b: Band, bank: ms_synth.Bank, move plan: Plan) {
+fn Band.load(mut b: Band, mut fonts: Fonts, move plan: Plan) needs { std.sys.Fs } {
     b.rest()
     b.plan = plan
-    b.patches.clear()
-    for i in 0..b.plan.lanes.len() {
-        let lane = b.plan.lanes[i]
-        let at = b.patch(bank, lane.bank, lane.program)
-        b.patches.push(at)
-    }
+    b.voice_lanes(mut fonts)
     b.seek(0.0)
 }
 
+/// Gives each lane the sound of its strip.
+priv fn Band.voice_lanes(mut b: Band, mut fonts: Fonts) needs { std.sys.Fs } {
+    b.patches.clear()
+    for i in 0..b.plan.lanes.len() {
+        let lane = b.plan.lanes[i]
+        let voice: Option<Voice> = if lane.strip < b.voices.len() { b.voices[lane.strip].clone() } else { .None }
+        let at = b.patch(mut fonts, (lane.bank, lane.program), voice)
+        b.patches.push(at)
+    }
+}
+
 /// Runs until told to quit. The sound bank is read when the first score is played.
-pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str) needs { SoundHost, std.sys.Fs } {
+pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: str) needs { SoundHost, std.sys.Fs } {
     let first = inbox.recv() catch { std.sync.ChannelClosed { .. } => return }
-    let bank = try { ms_synth.load(std.sys.Fs.read(bank_path)?)? } catch { _ => return }
+    let fonts = Fonts { basic: try { ms_synth.load(std.sys.Fs.read(bank_path)?)? } catch { _ => return }, dir: fonts_dir.clone() }
     let rate = SoundHost.open()
     if rate == 0 { return }
     defer SoundHost.close()
     let b = Band.new(rate)
     let playing = false
     let turn: u64 = 0
-    b.take(move first, bank, mut playing, mut turn)
+    b.take(move first, mut fonts, mut playing, mut turn)
     let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
     loop {
         if playing && b.over() {
@@ -546,13 +562,13 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str) needs { Sound
         }
         if !playing {
             let sound = inbox.recv() catch { std.sync.ChannelClosed { .. } => return }
-            b.take(move sound, bank, mut playing, mut turn)
+            b.take(move sound, mut fonts, mut playing, mut turn)
             if b.quit { return }
             continue
         }
         let got: Option<Sound> = Result.ok(inbox.try_recv())
         if move got is .Some(sound) {
-            b.take(move sound, bank, mut playing, mut turn)
+            b.take(move sound, mut fonts, mut playing, mut turn)
             if b.quit { return }
             continue
         }
@@ -561,10 +577,10 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str) needs { Sound
     }
 }
 
-priv fn Band.take(mut b: Band, move sound: Sound, bank: ms_synth.Bank, mut playing: bool, mut turn: u64) needs { SoundHost } {
+priv fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool, mut turn: u64) needs { SoundHost, std.sys.Fs } {
     match move sound {
         .Load { plan } => {
-            b.load(bank, move plan)
+            b.load(mut fonts, move plan)
             playing = false
         }
         .Play { from, turn: t, span, count } => {
@@ -585,18 +601,18 @@ priv fn Band.take(mut b: Band, move sound: Sound, bank: ms_synth.Bank, mut playi
             SoundHost.cut(turn, 0)
             playing = false
         }
-        .Strike { strike, level, ms } => {
+        .Strike { strike, voice, level, ms } => {
             if b.rolling && playing { return }
             b.rolling = false
-            let patch = b.patch(bank, strike.patch.bank, strike.patch.program)
+            let patch = b.patch(mut fonts, (strike.patch.bank, strike.patch.program), voice)
             b.strike(patch, strike, level, ms)
             if !playing { SoundHost.cut(turn, 1) }
             playing = true
         }
-        .Hold { strike, level } => {
+        .Hold { strike, voice, level } => {
             if b.rolling && playing { return }
             b.rolling = false
-            let patch = b.patch(bank, strike.patch.bank, strike.patch.program)
+            let patch = b.patch(mut fonts, (strike.patch.bank, strike.patch.program), voice)
             b.press(patch, strike, level)
             if !playing { SoundHost.cut(turn, 1) }
             playing = true
@@ -605,18 +621,22 @@ priv fn Band.take(mut b: Band, move sound: Sound, bank: ms_synth.Bank, mut playi
         .Click { strong, level } => {
             if b.rolling && playing { return }
             b.rolling = false
-            let patch = b.patch(bank, DRUM_BANK, 0)
+            let patch = b.patch(mut fonts, (DRUM_BANK, 0), .None)
             b.click(patch, strong, level)
             if !playing { SoundHost.cut(turn, 1) }
             playing = true
         }
         .Levels { levels } => b.set_levels(move levels)
+        .Voices { voices } => {
+            b.voices = voices
+            b.voice_lanes(mut fonts)
+        }
         .Quit => b.quit = true
     }
 }
 
 /// A plan with one lane: a note at 0.5 s, an expression change at 1 s, a release at 1.5 s.
-priv fn small_plan() -> Plan {
+fn small_plan() -> Plan {
     Plan {
         lanes: [Lane { strip: 0, bank: 0, program: 0 }]
         cues: [
@@ -711,7 +731,8 @@ test "a score sounds as loud as its export" {
                 let (file, _) = bank.play_score(score, ms_synth.AudioOptions { rate: 48000 })?
                 let (plan, _) = plan_of(score, true)?
                 let b = Band.new(48000)
-                b.load(bank, move plan)
+                let fonts = Fonts { basic: move bank }
+                b.load(mut fonts, move plan)
                 b.rolling = true
                 b.levels = [if i < score.parts.len() || i >= score.parts.len() + 2 { (1.0f32, 1.0f32) } else { (0.0f32, 0.0f32) } for i in 0..score.parts.len() * 2 + 2]
                 b.seek(0.0)
@@ -745,7 +766,8 @@ test "a score mixes faster than it plays" {
                 let bank = ms_synth.load(std.sys.Fs.read(bank_path)?)?
                 let t3 = std.perf.now_ns()
                 let b = Band.new(48000)
-                b.load(bank, move plan)
+                let fonts = Fonts { basic: move bank }
+                b.load(mut fonts, move plan)
                 b.rolling = true
                 let t4 = std.perf.now_ns()
                 let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
