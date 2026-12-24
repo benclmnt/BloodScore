@@ -32,8 +32,9 @@ run() {
 # or two different files with one name, never share a reference.
 key() { local b; b="$(basename "$1")"; echo "${b%.*}_${b##*.}_$(shasum "$1" | cut -c1-10)"; }
 
-# PDFs carry dates, UUIDs and /ID, MEI dates and random ids: drop those before comparing.
-norm() { case "$1" in *.mei) python3 -I "$ROOT/tools/mei_ids.py" "$1" ;; *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
+# PDFs carry dates, UUIDs and /ID, MEI dates and random ids, MusicXML the day it was written: drop those before comparing.
+norm() { case "$1" in *.mei) python3 -I "$ROOT/tools/mei_ids.py" "$1" ;; *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;;
+  *.musicxml) LC_ALL=C sed -E 's/(<encoding-date>|<miscellaneous-field name="creationDate">)[0-9]{4}-[0-9]{2}-[0-9]{2}</\1</' "$1" ;; *) cat "$1" ;; esac; }
 same() {
   cmp -s "$1" "$2" && return 0
   case "$1" in *.pdf) pdf_same "$1" "$2" ;; *) cmp -s <(norm "$1") <(norm "$2") ;; esac
