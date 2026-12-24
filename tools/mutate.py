@@ -204,6 +204,26 @@ def variants(seed, count, kinds, out):
         s.save(os.path.join(out, name + ".mscz"), name); made += 1
 
 
+def draw(program, scores, out):
+    return subprocess.Popen([program, "-F", "-t", "--diagnostic-gen-drawdata", scores, "--diagnostic-output", out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def resume(base):
+    """Some changes crash the reference. Goes on after the score that did, the first in the directory's order without any drawing."""
+    rest = base + "/rest"; os.makedirs(rest)
+    for e in os.scandir(base + "/s"):
+        if not os.path.exists("%s/r/%s.json" % (base, e.name[:-5])): os.link(e.path, rest + "/" + e.name)
+    while True:
+        left = []
+        for e in os.scandir(rest):
+            if os.path.exists("%s/r/%s.json" % (base, e.name[:-5])): os.remove(e.path)
+            else: left.append(e)
+        if not left: break
+        print("the reference crashes on " + left[0].name); os.remove(left[0].path)
+        if len(left) > 1: draw(MSCORE, rest, base + "/r").wait()
+    os.rmdir(rest)
+
+
 def main():
     seed, rest_ = sys.argv[1], sys.argv[2:]
     count = int(rest_.pop(0)) if rest_ and rest_[0].isdigit() else 200
@@ -212,9 +232,9 @@ def main():
         shutil.rmtree(base, True)
         for d in "src": os.makedirs(os.path.join(base, d))
         variants(seed, count, rest_ or list(KINDS), base + "/s")
-    ps = [subprocess.Popen([p, "-F", "-t", "--diagnostic-gen-drawdata", base + "/s", "--diagnostic-output", base + "/" + o], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-          for p, o in (((MSCORE, "r"),) if not reuse else ()) + ((dd.BSCORE, "c"),)]
+    ps = [draw(p, base + "/s", base + "/" + o) for p, o in (((MSCORE, "r"),) if not reuse else ()) + ((dd.BSCORE, "c"),)]
     for p in ps: p.wait()
+    if not reuse: resume(base)
     total, bad = collections.Counter(), []
     for f in sorted(os.listdir(base + "/s")):
         n = f[:-5]; kind = n.split("~")[1]
