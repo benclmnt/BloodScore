@@ -6,7 +6,7 @@ namespace ms_musicxml
 priv struct TimedTag {
     node: u64
     at: ms_score.Fraction
-    voice: i64 = 1
+    voice: i32 = 1
     rhythm: Rhythm = Rhythm {}
     staff: u8 = 0
     chord: bool = false
@@ -18,6 +18,7 @@ priv struct TimedTag {
 
 priv struct PartPlan {
     staves: u64 = 1
+    hide_individually: bool = false
     repeats: Vec<(u64, u64)> = []
     // Nonempty only when the source has more than MAX_STAVES.
     visible_numbers: Vec<i64> = []
@@ -46,11 +47,19 @@ priv struct BarTiming {
 // engraving/dom/mscore.h: maximum staves in the MusicXML voice mapper.
 priv const MAX_STAVES: i64 = 4
 
+// setNumberOfStavesForPart: grow, never shrink. A change after a
+// multistaff declaration indicates that some staves are sometimes hidden.
+priv fn set_staves(mut plan: PartPlan, count: u64) {
+    if count == 0 { return }
+    if plan.staves > 1 && plan.staves != count { plan.hide_individually = true }
+    plan.staves = std.num.max(plan.staves, count)
+}
+
 priv fn map_staves(mut plan: PartPlan, d: Document, attrs: u64) {
-    let n = d.number(attrs, "staves", 1)
+    let n = d.number(attrs, "staves", 0)
     if n <= 0 || !plan.visible_numbers.is_empty() { return }
     if n <= MAX_STAVES {
-        plan.staves = std.num.max(plan.staves, n.to_u64())
+        set_staves(mut plan, n.to_u64())
         return
     }
     let hidden = Set.new<i64>()
@@ -67,7 +76,8 @@ priv fn map_staves(mut plan: PartPlan, d: Document, attrs: u64) {
     for i in 1..=n {
         if !hidden.contains(i) { plan.visible_numbers.push(i) }
     }
-    plan.staves = std.num.max(plan.staves, plan.visible_numbers.len())
+    let count = plan.visible_numbers.len()
+    set_staves(mut plan, count)
 }
 
 priv fn staff_index(plan: PartPlan, number: i64) -> Option<u64> {
@@ -85,6 +95,7 @@ priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarT
     let plan = PartPlan {}
     let stats: Vec<VoiceStats> = []
     let clock = Clock {}
+    let used_staves: u64 = 0
     let tuplets: Vec<TupletClock> = []
     let tremolo_stops: Vec<u64> = []
     for bar in part.bars {
@@ -93,7 +104,7 @@ priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarT
         let cursor = ms_score.FRACTION_ZERO
         let extent = cursor
         let onset = cursor
-        let voice: i64 = 1
+        let voice: i32 = 1
         let staff: u64 = 0
         let hidden = false
         let it = d.children(bar.body)
@@ -102,7 +113,6 @@ priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarT
                 update_clock(mut clock, d, i)?
                 map_staves(mut plan, d, i)
                 plan_repeats(mut plan, d, i, bar.ordinal)
-                if d.child(i, "time") != 0 && bars[bar.ordinal].meter.is_zero() { bars[bar.ordinal].meter = clock.meter }
             } else if d.named(i, "print") {
                 // Pass 1 collects starts across all parts. A page break
                 // takes precedence over a coincident system break.
@@ -138,18 +148,19 @@ priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarT
                 }
                 let r = rhythm(mut clock, d, i)?
                 collect_verses(mut plan.verses, d, i)
+                let number = d.number(i, "staff", 0)
+                let mapped = staff_index(plan, if number == 0 { 1 } else { number })
+                if number > 0 && mapped is .Some(index) { used_staves = std.num.max(used_staves, index + 1) }
                 // Some writers omit voice on subsequent notes of a chord.
                 if !chord {
                     onset = cursor
                     voice = voice_id(d.value(i, "voice"))
-                    let mapped = staff_index(plan, d.number(i, "staff", 1))
                     // setMaxStaff is independent of the four voice slots:
                     // oversized parts keep their extra staves, but the voice
                     // mapper drops their notes, leaving invisible gap rests.
                     staff = mapped ?? 0
                     if staff > std.u8.MAX.to_u64() { fail .TooLarge }
                     hidden = mapped.is_none() || staff >= MAX_STAVES.to_u64()
-                    plan.staves = std.num.max(plan.staves, staff + 1)
                 }
                 let index = plan.tags.len()
                 if !hidden {
@@ -189,13 +200,34 @@ priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarT
         }
         for t in tuplets { let _ = close_tuplet(mut plan.tags, t, true)? }
         tuplets.clear()
+        // Pass 2's measure() sets the shared nominal meter at the end
+        // of each part's measure. Actual length is still the maximum.
+        if !clock.meter.is_zero() { bars[bar.ordinal].meter = clock.meter }
         let length = measure_length(clock, extent)
         if length > bars[bar.ordinal].length { bars[bar.ordinal].length = length }
         if d.attr(bar.header, "implicit") == "yes" { bars[bar.ordinal].implicit = true }
     }
+    if used_staves > std.u8.MAX.to_u64() + 1 { fail .TooLarge }
+    set_staves(mut plan, used_staves)
     plan.offsets.push(plan.tags.len())
     plan.voices = allocate_voices(stats, ms_score.VOICES)
     plan
+}
+
+test "testDuplicateFermataOnGraceNote: compare declared staves with explicitly used staff numbers" {
+    for (staff, hidden) in [("", false), ("<staff>1</staff>", true), ("<staff>2</staff>", false)] {
+        let bar = "<attributes><divisions>1</divisions><staves>2</staves></attributes><note><rest/><duration>4</duration>$staff</note>"
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$bar</measure></part></score-partwise>")?
+        assert s.staves.len() == 2 && s.parts[0].hide_staves_individually == hidden
+    }
+}
+
+test "testLocalTimesig1: last part supplies the nominal meter, longest supplies the duration" {
+    let first = "<attributes><divisions>2</divisions><time><beats>9</beats><beat-type>8</beat-type></time></attributes><note><rest/><duration>9</duration></note>"
+    let second = "<attributes><divisions>2</divisions><time><beats>3</beats><beat-type>4</beat-type></time></attributes><note><rest/><duration>6</duration></note>"
+    let s = decode("<score-partwise><part-list><score-part id='a'/><score-part id='b'/></part-list><part id='a'><measure>$first</measure></part><part id='b'><measure>$second</measure></part></score-partwise>")?
+    let bar = s.measure(s.first_measure())
+    assert bar.timesig.identical(ms_score.Fraction.new(3, 4)) && bar.ticks.identical(ms_score.Fraction.new(9, 8))
 }
 
 test "testMaxNumberLevel_ref: keep staves beyond the voice mapper without aliasing voice one" {
@@ -222,7 +254,9 @@ priv fn plan_score(d: Document, sources: Vec<PartSource>) -> (Vec<PartPlan>, Vec
         if bar.meter.is_zero() { bar.meter = meter } else { meter = bar.meter }
         if bar.length.is_zero() { bar.length = meter }
         bar.tick = tick
-        tick = advance(tick, bar.length)?
+        // determineMeasureStart adds measure lengths without reducing.
+        // The inherited denominator survives in melisma lengths.
+        tick = advance(tick, bar.length, false)?
     }
     (move plans, move bars)
 }
