@@ -220,6 +220,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
                 or font['name'].getBestSubFamilyName() in ('Bold', 'Bold Italic'))
         italic = font['head'].macStyle & 2
         paths.append((font['name'].getBestFamilyName(), 'true' if bold else '', 'true' if italic else '', file))
+    # Italic UI text uses SFNS Regular's text optical master for missing
+    # signs, even in bold italic. Keep it distinct from the display master.
+    optical = len(paths)
+    base = known['.SFNS-Regular']
+    assert '.AppleSystemFallback-Regular' in selected
+    index['.AppleSystemFallback-Regular'] = optical
+    paths.append(paths[base])
     rows = defaultdict(list)
     bias = ord('#')  # First printable ASCII byte after the string delimiter.
     for i, options in choices.items():
@@ -271,4 +278,4 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     lines += ['        _ => return (0, 0)', '    }', '    let row = code - HAN_START',
               '    if row.to_u64() * HAN_BYTES >= han_data(index).len() { return (0, 0) }',
               '    (FIRST_OUTLINE + index, HAN_ROW + row.to_u16())', '}']
-    return lines, sorted(index.values())
+    return lines, sorted(index.values()), optical, base
