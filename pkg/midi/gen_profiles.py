@@ -21,7 +21,8 @@ marks = {'Staccato', 'Staccatissimo', 'Tenuto', 'Marcato', 'Accent', 'SoftAccent
 marks.update({mark for _, mark in techniques} - {'Undefined', 'Standard', 'Tremolo64th'})
 pitch_patterns = {}
 profile_bends = {'ContinuousGlissando', 'Fall', 'Doit', 'Plop', 'Scoop'}
-marks.update(profile_bends | {'DiscreteGlissando', 'CrossNote', 'DiamondNote'})
+bowing = {'UpBow', 'DownBow'}
+marks.update(profile_bends | bowing | {'DiscreteGlissando', 'CrossNote', 'DiamondNote'})
 # OrnamentsRenderer::buildActualPattern replaces the nominal prefix and
 # suffix durations with one tempo-dependent step per pitch offset.
 renderer = (root / 'engraving/playback/renderers/ornamentsrenderer.cpp').read_text()
@@ -95,9 +96,9 @@ for index, category in enumerate(profiles):
     # each note's timestamp but does not advance the occupied range.
     for suffix in ['Up', 'Down', 'StraightUp', 'StraightDown']:
         assert profile['patterns'][f'Arpeggio{suffix}'][0] == profile['patterns']['Arpeggio'][0]
-    # SymbolsMetaParser::doParse retains the disclosure type even when
-    # its instrument has no dedicated curve (e.g. baroque wind trills).
-    for mark, _ in ornaments:
+    # SymbolsMetaParser::doParse retains the articulation type even when
+    # its instrument has no dedicated curve (e.g. bow marks on piano).
+    for mark in bowing | {name for name, _ in ornaments}:
         key = pattern_keys[mark]
         if not profile['patterns'].get(key):
             profile['patterns'][key] = profile['patterns']['Standard']
