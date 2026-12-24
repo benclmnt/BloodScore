@@ -46,8 +46,9 @@ def subtables(font, table, feature):
 
 def kern_pairs(font):
     pairs = {}
+    consume = set()
     for lookup in lookups(font, 'GPOS', {'kern'}):
-        collect_pairs(lookup.SubTable, pairs)
+        consume.update(collect_pairs(lookup.SubTable, pairs))
     # HarfBuzz falls back to horizontal TrueType kerning without a
     # GPOS kern feature. Times New Roman uses it for the upright styles
     # only; the italic faces have both tables and must not kern twice.
@@ -57,7 +58,7 @@ def kern_pairs(font):
                 for pair, value in table.kernTable.items():
                     pairs[pair] = pairs.get(pair, 0) + value
     gid = font.getGlyphID
-    return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k)
+    return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k), consume
 
 
 def collect_pairs(tables, pairs):
@@ -65,6 +66,7 @@ def collect_pairs(tables, pairs):
     # Format 2 matches *every* right glyph (including class zero), even
     # when the adjustment is zero. FreeSerif Cyrillic has overlapping rows.
     covered = set()
+    consume = set()
     for table in tables:
         sub = getattr(table, 'ExtSubTable', table)
         if not hasattr(sub, 'ValueFormat1'):
@@ -88,12 +90,17 @@ def collect_pairs(tables, pairs):
                 if left in covered:
                     continue
                 covered.add(left)
+                # ValueFormat2 consumes the second glyph even when its
+                # class has zero adjustment (FreeSerif Arabic).
+                if second:
+                    consume.add(left)
                 row = sub.Class1Record[sub.ClassDef1.classDefs.get(left, 0)]
                 for i, cell in enumerate(row.Class2Record):
                     value = cell.Value2 if second else cell.Value1
                     if value.XAdvance:
                         for right in classes[i]:
                             pairs.setdefault((left, right), value.XAdvance)
+    return consume
 
 
 def ligatures(font, cmap, feature='liga'):
@@ -1077,7 +1084,7 @@ def generate(module, fonts, pack, signed):
         decompose.update(decompositions(cmap))
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         combining.update(classes_for_face)
-        kern = kern_pairs(font) if not fallback or korean_ui or postscript[-1] == HEBREW_UI else []
+        kern, consume = kern_pairs(font) if not fallback or korean_ui or postscript[-1] == HEBREW_UI else ([], set())
         liga = {} if fallback else ligatures(font, cmap)
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
@@ -1150,7 +1157,11 @@ def generate(module, fonts, pack, signed):
             if row not in offsets:
                 offsets[row] = len(pairs)
                 pairs += pack(len(rows[gid]), 2) + row
-            data.append(pack(code, 3) + pack(gid, 3) + ''.join(signed(n, 3, 1) for n in values) + pack(offsets[row], 3))
+            # Pair rows are even-sized. Tag their offsets without
+            # losing the full range needed by SFNS.
+            assert offsets[row] % 2 == 0
+            offset = offsets[row] | (g in consume)
+            data.append(pack(code, 3) + pack(gid, 3) + ''.join(signed(n, 3, 1) for n in values) + pack(offset, 3))
         groups = defaultdict(list)
         for seq, glyph in sorted(liga.items(), key=lambda kv: -len(kv[0])):
             groups[seq[:2]].append((seq[2:], idx[glyph]))
