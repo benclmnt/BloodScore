@@ -22,8 +22,9 @@ ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
-EAST_ASIAN = (range(0x3001, 0x3100), range(0xff01, 0xfff0))
-HAN = range(0x4e00, 0xa000)
+EAST_ASIAN = (range(0x3001, 0x3100), range(0x3131, 0x318f), range(0xff01, 0xfff0))
+DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
+KOREAN_UI = '.AppleKoreanFont-Regular'
 BLOCKS = (*ALPHABETS, PUNCTUATION[1], SYMBOLS[1], *EAST_ASIAN)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -176,14 +177,21 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
                 if name in known and known[name] != i // 4 and any(code in block for block in BLOCKS):
                     borrowed.add(name)
                 selected[name].add(code)
-    # Probe the original unified ideographs across the block; Songti
-    # and Kaiti stop at U+9FA5, while PingFang covers the full block.
-    han = defaultdict(list)
-    samples = range(HAN.start, 0x9fa6, 83)
-    for i, row in probe(mscore, primary, [samples], ('Lo',)):
-        name, = {n for c, names in row.items() if c in samples for n in names}
-        han[name].append(i)
-        selected[name].update(HAN)
+    # Each dense block chooses a single fallback per primary/style. Probe
+    # across the block; Songti and Kaiti only cover the original U+4E00–9FA5.
+    dense = {}
+    for script, block in DENSE_BLOCKS.items():
+        samples = range(block.start, 0x9fa6 if script == 'han' else block.stop, 83)
+        dense[script] = defaultdict(list)
+        for i, row in probe(mscore, primary, [samples], ('Lo',)):
+            name, = {n for c, names in row.items() if c in samples for n in names}
+            dense[script][name].append(i)
+            selected[name].update(block)
+            if script == 'hangul':
+                selected[name].update(range(0x1100, 0x1200))  # Conjoining jamo
+    # For a missing family Qt chooses the UI face by script, before
+    # trying individual fallback glyphs. Include spaces and punctuation.
+    selected[KOREAN_UI].update(range(0x20, 0x7f))
     # MusicSymbolText families without a Latin alphabet still get ASCII
     # in old ScoreText labels. Probe separately: e.g. the '-' destination
     # from a figure dash above must not affect the literal ASCII hyphen.
@@ -209,6 +217,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
         paths.append((font['name'].getBestFamilyName(), '', '', file))
     for file, member, font in system_faces(Path('/System/Library/Fonts')):
         name = font['name'].getDebugName(6)
+        # The system UI cascade names the internal Gothic Neo member
+        # after the script. Its CFF table differs from the public member.
+        if name == '.AppleSDGothicNeoI-Regular':
+            name = KOREAN_UI
         if name not in selected:
             continue
         recover_aliases(choices, font, name, selected[name])
@@ -245,7 +257,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
         row = ''.join(chr(bias + 1 + index.get(choices_for_face.get(c), -1)) for block in BLOCKS for c in block)
         assert row.isascii() and max(row) <= '~'
         rows[row].append(i)
-    lines = [f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
+    lines = [f'priv const UI_KOREAN: u8 = {index[KOREAN_UI]}',
+             f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
              'priv fn symbol_engine(primary: u8, code: u32) -> u8 {']
     offset = 0
     for block in BLOCKS:
@@ -270,12 +283,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     lines += ['        _ => return (0, 0)', '    }',
               f'    let engine = row.byte((code - {ASCII.start}).to_u64()) - {bias}',
               '    if engine == 0 { return (0, 0) }', '    outline_row(engine - 1, code)', '}']
-    lines += [f'priv const HAN_START: u32 = {hex(HAN.start)}', f'priv const HAN_END: u32 = {hex(HAN.stop)}',
-              'priv fn han_engine(primary: u8, code: u32) -> (u8, u16) {', '    let index: u8 = match primary {']
-    for name, keys in han.items():
-        if name in index:
-            lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
-    lines += ['        _ => return (0, 0)', '    }', '    let row = code - HAN_START',
-              '    if row.to_u64() * HAN_BYTES >= han_data(index).len() { return (0, 0) }',
-              '    (FIRST_OUTLINE + index, HAN_ROW + row.to_u16())', '}']
+    for script, families in dense.items():
+        lines += [f'priv fn {script}_engine(primary: u8) -> u8 {{', '    match primary {']
+        for name, keys in families.items():
+            if name in index:
+                lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
+        lines += ['        _ => 0', '    }', '}']
     return lines, sorted(index.values()), optical, base
