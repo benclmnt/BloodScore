@@ -19,6 +19,9 @@ assert len(techniques) == 25
 marks = {'Staccato', 'Staccatissimo', 'Tenuto', 'Marcato', 'Accent', 'SoftAccent', 'Subito', 'GhostNote',
          'PalmMute', 'SnapPizzicato', 'Slap', 'Pop', 'Tremolo8th', 'PreAppoggiatura', 'PostAppoggiatura', 'Acciaccatura', 'Arpeggio', 'LaissezVibrer', 'Multibend'}
 marks.update({mark for _, mark in techniques} - {'Undefined', 'Standard', 'Tremolo64th'})
+pitch_patterns = {}
+profile_bends = {'ContinuousGlissando', 'Fall', 'Doit', 'Plop', 'Scoop'}
+marks.update(profile_bends | {'DiscreteGlissando'})
 # OrnamentsRenderer::buildActualPattern replaces the nominal prefix and
 # suffix durations with one tempo-dependent step per pitch offset.
 renderer = (root / 'engraving/playback/renderers/ornamentsrenderer.cpp').read_text()
@@ -105,6 +108,11 @@ for index, category in enumerate(profiles):
         if not data:
             lines.append(f'            Pattern {{}}, // {pattern} (absent)')
             continue
+        if pattern in profile_bends:
+            pitch = data[0]['pitchPattern']['pitchOffsets']
+            assert [pt['offsetPosition'] for pt in pitch] == list(range(0, 11000, 1000))
+            levels = [pt['offsetValue'] for pt in pitch]
+            assert pitch_patterns.setdefault(pattern, levels) == levels
         factor = data[0]['arrangementPattern']['durationFactor']
         curve = data[0]['expressionPattern']['dynamicOffsets']
         point = max(curve, key=lambda p: abs(p['offsetValue']))
@@ -136,6 +144,11 @@ lines.extend([']', '', f'priv const MPE_CURVES: [[i32; 11]; {len(curves)}] = [']
 for curve in curves:
     lines.append(f'    {curve},')
 lines.extend([']', ''])
+assert pitch_patterns.keys() == profile_bends
+lines.extend(['priv fn pitch_pattern(mark: u64) -> [i32; 11] {', '    match mark {'])
+for mark, levels in pitch_patterns.items():
+    lines.append(f'        MPE_{mark.upper()} => {levels}')
+lines.extend(['        _ => [0; 11]', '    }', '}', ''])
 variants = []
 for group, block in re.findall(r'static const ArticulationMapping (\w+) = \{(.*?)\n    \};', fluid, re.S):
     rows = re.findall(r'ArticulationType::(\w+), midi::Program\((\d+), (\d+)\)', block)
