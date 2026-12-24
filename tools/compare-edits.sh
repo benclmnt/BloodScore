@@ -73,6 +73,8 @@ one() {
   [ -s "$ref" ] || { echo "FAIL $case $n (no reference)"; return; }
   if grep -q 'BENCH_ERROR' "$ref"; then echo "FAIL $case $n (error in runner.js: $(grep -o 'BENCH_ERROR[^<]*' "$ref" | head -1))"; return; fi
   save "$BSCORE" "$cur" --edit-script "$SPECS/$case.edit" "$s"; rc=$?
+  # An edit that both refuse leaves MuseScore's score as it was, where bscore says so and saves nothing.
+  if [ $rc = 23 ] && cmp -s "$ref" "$REFERENCE/cache/mscx/$n.mscx"; then echo "PASS $case $n (both refuse)"; return; fi
   [ $rc = 0 ] || { echo "FAIL $case $n (bscore exit $rc)"; return; }
   cmp -s "$ref" "$cur" && { echo "PASS $case $n"; return; }
   diff "$ref" "$cur" > "$DIFF/$case/$n.diff"; echo "FAIL $case $n ($(grep -c '^[<>]' "$DIFF/$case/$n.diff") lines)"
