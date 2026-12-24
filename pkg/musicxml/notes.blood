@@ -5,10 +5,27 @@ namespace ms_musicxml
 // carries the alteration, or tuning in cents when there is no such sign.
 priv fn read_alter(value: str) -> (i32, ms_score.AccidentalType, f64) {
     if value.is_empty() { return (0, .None, 0.0) }
+    // stringToInt removes only a literal final .0. strtol accepts leading
+    // whitespace but String::toInt requires it to consume the whole tail.
     let integer = if value.ends_with(".0") { value[0..value.len() - 2] } else { value }
-    let whole: Option<i64> = try std.num.parse_i64(integer)
+    let start: u64 = 0
+    while start < integer.len() && integer.byte(start) is 9 | 10 | 13 | 32 { start += 1 }
+    let whole: Option<i64> = try std.num.parse_i64(integer[start..])
     if whole is .Some(n) && n >= -2 && n <= 2 { return (n.to_i32(), .None, 0.0) }
-    let alter = std.num.parse_f64(value) ?? return (0, .None, 0.0)
+    // String::toDouble accepts a numeric prefix, unlike the integer path.
+    let end = start
+    if end < value.len() && value.byte(end) is '+' | '-' { end += 1 }
+    while end < value.len() && value.byte(end) >= '0' && value.byte(end) <= '9' { end += 1 }
+    if end < value.len() && value.byte(end) == '.' {
+        end += 1
+        while end < value.len() && value.byte(end) >= '0' && value.byte(end) <= '9' { end += 1 }
+    }
+    if end < value.len() && value.byte(end) is 'E' | 'e' {
+        let exp = end + 1
+        if exp < value.len() && value.byte(exp) is '+' | '-' { exp += 1 }
+        while exp < value.len() && value.byte(exp) >= '0' && value.byte(exp) <= '9' { exp += 1; end = exp }
+    }
+    let alter = std.num.parse_f64(value[start..end]) ?? return (0, .None, 0.0)
     if !(alter.abs() < 2.0) { return (0, .None, 0.0) }
     let sign = microtonal_guess(alter)
     (0, sign, if sign is .None { 100.0 * alter } else { 0.0 })
@@ -21,7 +38,7 @@ priv fn read_note(d: Document, node: u64, trans: ms_score.Interval, shift: i32 =
     let display = d.child(node, "unpitched")
     let step = if pitch != 0 { d.value(pitch, "step") } else { d.value(display, "display-step") }
     let oct = if pitch != 0 { d.number(pitch, "octave", 4) } else { d.number(display, "display-octave", 4) }
-    let (delta, sign, tuning) = read_alter(d.value(pitch, "alter").trim())
+    let (delta, sign, tuning) = read_alter(d.value(pitch, "alter"))
     let pos = if step.len() == 1 { "CDEFGAB".find(step) ?? 0 } else { 0 }
     let tpc2 = ms_score.tpc_of_step(pos.to_i32(), delta)
     let tpc1 = ms_score.transpose_tpc(tpc2, trans, true)
@@ -156,20 +173,23 @@ test "grace-9: a pending group across a backup adopts the receiving chord's voic
 
 // computeBeamMode: a new secondary or tertiary beam does not interrupt
 // the beam above it. Levels are numbered, not necessarily in source order.
-priv fn read_beams(d: Document, node: u64) -> ms_score.BeamMode {
+priv fn read_beams(d: Document, node: u64) -> (ms_score.BeamMode, u64) {
+    let last: u64 = 0
     let primary: u64 = 0
     let secondary: u64 = 0
     let tertiary: u64 = 0
     let it = d.children(node)
     while it.next(d) is .Some(i) {
         if !d.named(i, "beam") { continue }
+        // Pass 2 overwrites fan and color on every level, even when absent.
+        last = i
         let level = std.num.parse_u64(d.attr(i, "number")) ?? 1
         if level == 1 { primary = i }
         else if level == 2 { secondary = i }
         else if level == 3 { tertiary = i }
     }
-    if primary == 0 { return .Auto }
-    match d.text(primary) {
+    if primary == 0 { return (.Auto, last) }
+    let mode: ms_score.BeamMode = match d.text(primary) {
         "begin" => .Begin
         "end" => .End
         "continue" => match d.text(secondary) {
@@ -179,13 +199,14 @@ priv fn read_beams(d: Document, node: u64) -> ms_score.BeamMode {
         }
         _ => .Auto
     }
+    (mode, last)
 }
 
 // handleBeamAndStemDir / removeBeam. Only a completed group contributes
 // manual breaks. An interrupted beam (including at a barline) leaves all
 // its members unbeamed. Keep pending rows per voice, not per segment.
 priv struct BeamRun {
-    node: u64 = 0
+    beam: u64 = 0
     direction: ms_score.DirectionV = .Auto
     members: Vec<(ms_score.ItemId, ms_score.BeamMode)> = []
 }
@@ -193,10 +214,10 @@ priv struct BeamRun {
 priv fn import_beam(mut s: ms_score.Score, mut run: BeamRun, chord: ms_score.ItemId, d: Document, node: u64) {
     let row = s.at(chord)
     let rest = s.kind(chord) is .Rest
-    let mode: ms_score.BeamMode = if rest { .Mid } else { read_beams(d, node) }
+    let (mode, beam): (ms_score.BeamMode, u64) = if rest { (.Mid, 0) } else { read_beams(d, node) }
     if mode is .Begin | .Auto { run.members.clear() }
     if mode is .Begin {
-        run.node = node
+        run.beam = beam
         run.direction = s.chord_rests[row].stem_dir
     } else if run.members.is_empty() {
         if rest || (d.beaming && s.chord_rests[row].ty.hooks() > 0) { s.chord_rests[row].beam_mode = .None }
@@ -208,7 +229,7 @@ priv fn import_beam(mut s: ms_score.Score, mut run: BeamRun, chord: ms_score.Ite
     // findOrCreateChord leaves the last chord to automatic meter grouping:
     // the palette cannot force a beam end (notably DISABLED_beamEnd).
     if mode is .End {
-        read_beam_style(mut s, run.members[0].0, d, run.node, run.direction)
+        read_beam_style(mut s, run.members[0].0, d, run.beam, run.direction)
         // Beam::setDirection runs before the members are added. Even if
         // grouping later drops a chord, removeDeleteBeam lays out its hook
         // without recomputing the direction. BeamBase starts out up.
@@ -253,8 +274,7 @@ priv fn write_move(mut w: Writer, from_tick: ms_score.Fraction, to_tick: ms_scor
 
 // Beam::setAsFeathered. Keep a beam item only when there is a user
 // override; the shared layout groups its chords from their beam modes.
-priv fn read_beam_style(mut s: ms_score.Score, id: ms_score.ItemId, d: Document, node: u64, dir: ms_score.DirectionV) {
-    let beam = d.child(node, "beam")
+priv fn read_beam_style(mut s: ms_score.Score, id: ms_score.ItemId, d: Document, beam: u64, dir: ms_score.DirectionV) {
     let fan = d.attr(beam, "fan")
     let color = d.attr(beam, "color")
     if !(fan is "accel" | "rit") && color.is_empty() && dir is .Auto { return }
@@ -450,7 +470,6 @@ priv struct NoteContext {
     staff: u64 = 0
     ratio: ms_score.Fraction = ms_score.Fraction { num: 1 }
     transpose: ms_score.Interval = ms_score.Interval {}
-    shift: i32 = 0
     normal: ms_score.Duration = ms_score.NO_DURATION
     start_tuplet: bool = false
     end_tuplet: bool = false
@@ -508,7 +527,12 @@ priv fn write_note(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, n: ms_
             let line = s.percussion_line(n, s.instrument(staff, s.tick(id)))
             percussion = .Some(ctx.clef.pitch_at(line, 0))
         }
-        write_pitch(mut w, note, s.written_tpc(note), ctx.transpose, ctx.shift, adjustment, percussion)
+        // pitch2xml compares ppitch to pitch for this note, not its staff.
+        // A linked ottava applies only if the local staff has none.
+        let (local, linked) = s.pitch_offsets(n)
+        let delta = local + linked
+        let shift = if delta % 12 == 0 && delta.abs() <= 36 { delta } else { 0 }
+        write_pitch(mut w, note, s.written_tpc(note), ctx.transpose, shift, adjustment, percussion)
     }
     if cr.grace is .Normal { integer(mut w, "duration", ctx.duration) }
     if !ctx.cue {
@@ -538,6 +562,16 @@ priv fn write_rest(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, ctx: N
     write_markings(mut w, s, id, ctx, true, ms_score.NO_ITEM)
     write_lyrics(mut w, s, id)
     end(mut w, "note")
+}
+
+test "testAccidentals1: leading spaces allow an integral alter but trailing spaces force the fractional path" {
+    for (alter, integral) in [(" 1.0", true), ("1.0 ", false), (" +1", true), ("1 ", false), ("1 .0", false), ("1e0x", false)] {
+        let d = parse_document("<note><pitch><step>A</step><alter>$alter</alter><octave>4</octave></pitch></note>")?
+        let (note, sign, _) = read_note(d, 1, ms_score.Interval {})
+        assert note.pitch == if integral { 70 } else { 69 }
+        assert note.tpc1 == if integral { 24 } else { 17 }
+        assert (sign is .Sharp) != integral
+    }
 }
 
 test "gliss-4: fractional alterations without accidentals use a quarter-tone sign or tuning" {
@@ -796,11 +830,24 @@ test "Beethoven 9/IV mm. 23 and 278: a beam cut by the meter leaves the original
     }
 }
 
+test "beams-15: the last level of the opening note sets or clears feathering and color" {
+    let red = "<beam number='1' fan='accel' color='#FF0000'>begin</beam>"
+    let plain = "<beam number='2'>begin</beam>"
+    let pitch = "<pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><type>16th</type>"
+    for (levels, styled) in [("$red$plain", false), ("$plain$red", true)] {
+        let notes = "<note>$pitch$levels</note><note>$pitch<beam>end</beam><beam number='2'>end</beam></note>"
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>4</divisions></attributes>$notes</measure></part></score-partwise>")?
+        let beam = s.chord_rest(s.el(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), 0)).beam
+        assert beam.ok() == styled
+        if styled { assert s.get_real(beam, .GrowLeft) == 0.0 && s.is_set(beam, .Color) }
+    }
+}
+
 test "beam levels follow number, not document order" {
     let a = parse_document("<note><beam number='2'>begin</beam><beam>continue</beam></note>")?
-    assert read_beams(a, 1) is .Begin16
+    assert read_beams(a, 1).0 is .Begin16
     let b = parse_document("<note><beam number='3'>begin</beam><beam>continue</beam><beam number='2'>continue</beam></note>")?
-    assert read_beams(b, 1) is .Begin32
+    assert read_beams(b, 1).0 is .Begin32
 }
 
 test "missing beam information permits automatic grouping; explicit support suppresses it" {
