@@ -7,6 +7,7 @@
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 
+# Runs beside ten workers: 4 jobs at the lowest priority (JOBS=15 when the machine is otherwise idle).
 main() {
   local corpus="${1:-$REFERENCE/src/vtest/scores}" stamp prev out f label
   label="$(basename "$corpus")"; [ "$corpus" = "$REFERENCE/src/vtest/scores" ] && label=vtest
@@ -24,7 +25,7 @@ main() {
   } > "$out"
   for f in meta mscx musicxml mid drawdata svg pdf png; do
     rm -f "out/report-$f.txt"
-    FLAGS= "$ROOT/tools/compare.sh" "$f" "$corpus" >/dev/null 2>&1   # the standard scoreboard: no extra flags
+    FLAGS= JOBS="${JOBS:-4}" nice -n 19 "$ROOT/tools/compare.sh" "$f" "$corpus" >/dev/null 2>&1   # the standard scoreboard: no extra flags
     [ -s "out/report-$f.txt" ] || { echo "compare.sh $f wrote no report: no scoreboard" >&2; exit 1; }
     [ "$(wc -l < "out/report-$f.txt")" -eq "$n" ] || { echo "compare.sh $f: not one result per score" >&2; exit 1; }
     cp "out/report-$f.txt" "out/parity-$label-$f.txt"
