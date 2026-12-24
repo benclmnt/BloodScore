@@ -87,6 +87,65 @@ test "Read460 small belongs to StaffType, not Staff" {
     }
 }
 
+// StaffName(String, 0) validates the decoded Part text as rich text.
+// Keep known entities and inline tags; escape literal ampersands and
+// less-than signs before they can reach TWrite::write(StaffName).
+priv fn part_name_markup(move text: str) -> str {
+    if !text.contains("&") && !text.contains("<") { return move text }
+    let out = ""
+    let from: u64 = 0
+    for at in 0..text.len() {
+        let c = text.byte(at)
+        if c != '&' && c != '<' { continue }
+        let tail: view str = text[at..]
+        let keep = false
+        if c == '&' {
+            for entity in ["&amp;", "&lt;", "&gt;", "&quot;"] { if tail.starts_with(entity) { keep = true; break } }
+        } else {
+            for tag in ["<b>", "</b>", "<i>", "</i>", "<u>", "</u>", "<s>", "</s>", "<font ", "</font>", "<sym>", "</sym>", "<sub>", "</sub>", "<sup>", "</sup>"] {
+                if tail.starts_with(tag) { keep = true; break }
+            }
+        }
+        if keep { continue }
+        out.push(text[from..at])
+        out.push(if c == '&' { "&amp;" } else { "&lt;" })
+        from = at + 1
+    }
+    out.push(text[from..])
+    if out.contains("<") {
+        let check = Reader.new("<data>$out</data>")
+        if !(check.child() ?? false) || (try check.skip()).is_err() { return ms_score.plain_markup(text) }
+    }
+    move out
+}
+
+test "Part::setInstrument replaces the old names from 3.x, Part name tags replace the entire list" {
+    let names = "<name pos='2'>Flute</name><shortName>Fl.</shortName>"
+    let instrument = "<Instrument><longName pos='1'>Upper</longName><shortName>Up.</shortName></Instrument>"
+    for version in ["2.06", "3.02", "4.70"] {
+        let before = "<Part><Staff/>$names$instrument</Part>"
+        let after = "<Part><Staff/>$instrument$names<shortName/></Part>"
+        let s = read_mscx("<museScore version='$version'><Score>$before$after</Score></museScore>")?
+        let a = s.instrument(0, ms_score.FRACTION_ZERO)
+        assert a.long_names.len() == (if version == "2.06" { 2 } else { 1 })
+        assert a.long_names[a.long_names.len() - 1].text == "Upper" && a.long_names[a.long_names.len() - 1].pos == 1
+        let b = s.instrument(1, ms_score.FRACTION_ZERO)
+        assert b.short_names.is_empty() && b.long_names.len() == 1 && b.long_names[0].pos == 0 && b.long_names[0].text == "Flute"
+    }
+}
+
+test "StaffName::StaffName validates Part labels after XML decoding" {
+    let label = "Flute &amp; &lt;i&gt;Horn&lt;/i&gt; &amp;amp; A &lt; B"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument/><name>$label</name></Part></Score></museScore>"
+    let s = read_mscx(write_mscx(read_mscx(xml)?))?
+    assert s.instrument(0, ms_score.FRACTION_ZERO).long_names[0].text == "Flute &amp; <i>Horn</i> &amp; A &lt; B"
+    assert part_name_markup("<i>broken") == "&lt;i&gt;broken"
+    let nested = "<Part><Staff/><Instrument/><name>Flute<i>Horn</i></name><shortName>F.</shortName></Part>"
+    let copy = read_mscx("<museScore version='4.70'><Score>$nested<Staff><Measure/></Staff></Score></museScore>")?
+    let inst = copy.instrument(0, ms_score.FRACTION_ZERO)
+    assert inst.long_names[0].text == "Flute<i>Horn</i>" && inst.short_names[0].text == "F." && copy.measures.len() == 1
+}
+
 priv fn read_part(mut r: Reader, index: u64, mut s: ms_score.Score) -> ms_score.Part fails { Error } {
     let part = ms_score.Part { id: std.num.parse_u64(r.attr("id")) ?? (index + 1), staff: s.staves.len() }
     let inst = ms_score.Instrument {}
@@ -99,19 +158,21 @@ priv fn read_part(mut r: Reader, index: u64, mut s: ms_score.Score) -> ms_score.
                 let staff = read_staff(mut r, index, mut s, mut by_instrument)?
                 s.staves.push(move staff)
             },
-            // Read114 fills the part's existing instrument. Its names
-            // participate in sound recognition before the MIDI fallback.
-            "Instrument" if s.version <= 114 => inst = read_instrument(mut r, s.version, move inst)?,
-            "Instrument" => {
-                let (long, short) = (std.mem.take(mut inst.long_names), std.mem.take(mut inst.short_names))
-                inst = read_instrument(mut r, s.version)?
-                if inst.long_names.is_empty() { inst.long_names = move long }
-                if inst.short_names.is_empty() { inst.short_names = move short }
+            // Read114 and Read206 fill the existing instrument, appending
+            // its names. Later readers install a new instrument instead.
+            "Instrument" if s.version <= 207 => inst = read_instrument(mut r, s.version, move inst)?,
+            "Instrument" => inst = read_instrument(mut r, s.version)?,
+            // Instrument::setLongName/setShortName replace the whole list;
+            // only the instrument's own StaffName elements carry positions.
+            "name" | "shortName" => {
+                let long = r.name() == "name"
+                // Part names are escaped markup, not StaffName subtrees.
+                // Consume the whole label even if a file nested a tag in it.
+                let text = if s.version <= 114 { standalone_text(mut r, s.version)? } else { xml.decode(r.rich_text()?) }
+                let names: Vec<ms_score.StaffName> = []
+                if !text.is_empty() { names.push(ms_score.StaffName { text: part_name_markup(move text) }) }
+                if long { inst.long_names = move names } else { inst.short_names = move names }
             },
-            "name" if s.version <= 114 => inst.long_names.push(ms_score.StaffName { text: standalone_text(mut r, s.version)? }),
-            "shortName" if s.version <= 114 => inst.short_names.push(ms_score.StaffName { text: standalone_text(mut r, s.version)? }),
-            "name" => inst.long_names.push(read_staff_name(mut r)?),
-            "shortName" => inst.short_names.push(read_staff_name(mut r)?),
             "trackName" => part.name = r.text()?,
             "color" => part.color = r.number()?,
             "show" => part.show = r.int()? != 0,
