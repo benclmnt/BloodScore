@@ -198,11 +198,21 @@ pub fn Editor.change_accidental(mut e: Editor, note: ms_score.ItemId, ty: ms_sco
     let alter = if ty is .None { now } else { accidental_semitones(ty) }
     let shown = ms_score.step_pitch(step, 0) + alter
     let v = note_val(e.s(), staff, e.s().tick(note), shown, ms_score.tpc_of_step(step % 7, alter))
-    let micro = !(ty is .None | .Natural) && accidental_semitones(ty) == 0
+    let old = e.s().note(note).accidental
+    let micro = old.ok() && is_microtonal(ms_score.AccidentalType.at(e.s().item(old).sub.to_u64()) ?? .None)
     if ty is .None { e.drop_accidental(note) }
-    else if alter == now || v.pitch == e.s().note(note).pitch || micro { e.add_accidental(note, ty) }
-    else { e.drop_accidental(note) }
-    e.set_pitch(note, v)
+    else if alter == now || v.pitch == e.s().note(note).pitch && !micro || is_microtonal(ty) { e.add_accidental(note, ty) }
+    else if micro { e.drop_accidental(note) }
+    // One tied to the note before it leaves its ties, or keeps its pitch.
+    let back = e.s().note(note).tie_back
+    if !back.ok() { return e.set_pitch(note, v) }
+    if ty is .None { return }
+    if v.pitch != e.s().note(note).pitch {
+        let on = e.s().note(note).tie_for
+        e.remove(back)
+        if on.ok() { e.remove(on) }
+    }
+    e.set_own_pitch(note, v)
 }
 
 fn Editor.add_accidental(mut e: Editor, note: ms_score.ItemId, ty: ms_score.AccidentalType) {
@@ -339,37 +349,96 @@ fn Editor.repitch(mut e: Editor, v: NoteVal, force: bool) -> ms_score.ItemId {
     last
 }
 
-/// Adds notes an interval (3 is a third up, -3 a third down) from the selected ones, tied likewise.
+/// Adds notes an interval (3 is a third up, -3 a third down) from the selected ones and those they are tied to from
+/// there on, tied likewise (`Score::addInterval`). On drums the interval counts lines.
 pub fn Editor.add_interval(mut e: Editor, interval: i32) {
     let steps = if interval < 0 { interval + 1 } else { interval - 1 }
-    let new: Vec<ms_score.ItemId> = []
-    let done: Vec<ms_score.ItemId> = []
-    for note in e.selected_notes() {
-        let last = ms_score.NO_ITEM
-        for n in tied_notes(e.s(), note) {
-            if done.contains(n) { continue }
-            done.push(n)
-            let old = e.s().note(n).to_owned()
-            let staff = e.s().drawn_staff(e.s().parent(n))
-            let tick = e.s().tick(n)
-            let v = NoteVal { pitch: old.pitch + steps / 7 * 12, tpc1: old.tpc1, tpc2: old.tpc2 }
-            if steps % 7 != 0 {
-                let step = ms_score.staff_step(e.s().written_pitch(n), shown_tpc(e.s(), n)) + steps
-                let key = e.s().key(staff, tick)
-                let want = e.view.input.accidental
-                let tpc = if e.view.input.active && !(want is .None) { ms_score.tpc_of_step(step % 7, accidental_semitones(want)) }
-                    else { ms_score.tpc_of_step_in_key(step % 7, key) }
-                v = note_val(e.s(), staff, tick, ms_score.step_pitch(step, 0) + ms_score.tpc_alter(tpc), tpc)
-            }
-            if !ms_score.pitch_valid(v.pitch) { continue }
-            let chord = e.s().parent(n)
-            let x = e.new_note(chord, v)
-            if last.ok() && old.tie_back.ok() { e.tie(last, x) } else { new.push(x) }
-            last = x
+    let range = e.view.sel.is_range()
+    let picked = e.selected_notes()
+    if picked.is_empty() { return }
+    picked.sort_by { a, b => e.s().tick(a).cmp(e.s().tick(b)) }
+    let only_first = picked.len() == 1 && e.s().note(picked[0]).tie_for.ok()
+    let list: Vec<ms_score.ItemId> = []
+    let seen = Seen.of(e.s())
+    for first in picked {
+        let n = first
+        while n.ok() && seen.meet(n) {
+            list.push(n)
+            let on = e.s().note(n).tie_for
+            n = if on.ok() { e.s().spanner(on).end } else { ms_score.NO_ITEM }
         }
     }
+    let new: Vec<ms_score.ItemId> = []
+    let last = ms_score.NO_ITEM
+    for n in list {
+        let .Some(v) = e.interval_from(n, steps) else {
+            new.push(n)
+            continue
+        }
+        let old = e.s().note(n).to_owned()
+        let x = e.new_note(e.s().parent(n), v)
+        if last.ok() && old.tie_back.ok() { e.tie(last, x) }
+        e.place_unison(x)
+        last = ms_score.NO_ITEM
+        if old.tie_for.ok() {
+            if e.s().kind(old.tie_for) is .LaissezVib { e.let_ring(x) } else { last = x }
+        }
+        new.push(x)
+    }
     e.view.input.accidental = .None
-    if !new.is_empty() { e.select_list(move new) }
+    if range { return }
+    if only_first { e.select(new[0]) } else { e.select_list(move new) }
+}
+
+/// Puts a new note before the one of its pitch that the chord had, unless ties say otherwise (`noteIsBefore`).
+priv fn Editor.place_unison(mut e: Editor, new: ms_score.ItemId) {
+    let chord = e.s().parent(new)
+    let old = ms_score.NO_ITEM
+    for n in notes_of(e.s(), chord) { if e.s().next(n) == new { old = n } }
+    if !old.ok() || e.s().note(old).pitch != e.s().note(new).pitch { return }
+    let (a, b) = (tied_from(e.s(), new), tied_from(e.s(), old))
+    if b.ok() {
+        if !a.ok() { return }
+        if e.s().parent(a) != e.s().parent(b) { if e.s().tick(b) <= e.s().tick(a) { return } }
+        else {
+            let n = e.s().next(b)
+            while n.ok() && n != a { n = e.s().next(n) }
+            if n.ok() { return }
+        }
+    }
+    e.touch(old)
+    e.doc.scores[e.view.cur].detach(old)
+    e.doc.scores[e.view.cur].add_note(chord, old)
+}
+
+/// The note that one is tied to from before.
+priv fn tied_from(s: ms_score.Score, note: ms_score.ItemId) -> ms_score.ItemId {
+    let tie = s.note(note).tie_back
+    if tie.ok() { s.spanner(tie).start } else { ms_score.NO_ITEM }
+}
+
+/// The note `steps` of the staff above another, if there is one to play.
+priv fn Editor.interval_from(e: Editor, n: ms_score.ItemId, steps: i32) -> Option<NoteVal> {
+    let old = e.s().note(n)
+    let staff = e.s().drawn_staff(e.s().parent(n))
+    let tick = e.s().tick(n)
+    if is_drums(e.s(), e.s().staff_of(n), tick) {
+        let inst = e.s().instrument(e.s().staff_of(n), tick)
+        let line = e.s().percussion_line(n, inst) - steps
+        let .Some(kit) = inst.drumset else { return .None }
+        let pitch = kit.pitch_on_line(line)?
+        return .Some(NoteVal { pitch, head: kit.drums[pitch.to_u64()].head })
+    }
+    if steps % 7 == 0 {
+        let pitch = old.pitch + steps / 7 * 12
+        return if ms_score.pitch_valid(pitch) { .Some(NoteVal { pitch, tpc1: old.tpc1, tpc2: old.tpc2 }) } else { .None }
+    }
+    let step = ms_score.staff_step(e.s().written_pitch(n), shown_tpc(e.s(), n)) + steps
+    let want = e.view.input.accidental
+    let tpc = if e.view.input.active && !(want is .None) { ms_score.tpc_of_step(step % 7, accidental_semitones(want)) }
+        else { ms_score.tpc_of_step_in_key(step % 7, e.s().key(staff, tick)) }
+    let v = note_val(e.s(), staff, tick, ms_score.step_pitch(step, 0) + ms_score.tpc_alter(tpc), tpc)
+    if ms_score.pitch_valid(v.pitch) { .Some(v) } else { .None }
 }
 
 /// Enters a tuplet of the input duration at the cursor (or in place of `cr`) and goes to its first note.
