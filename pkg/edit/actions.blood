@@ -161,9 +161,6 @@ pub fn run_edit(mut e: Editor, code: str) -> bool {
             toggle_style(mut e, "Toggle empty staves", .HideEmptyStaves)
         }
         "autoplace-enabled" => toggle_style(mut e, "Toggle automatic placement", .AutoplaceEnabled)
-        "toggle-autoplace" => e.run("Toggle automatic placement") { mut e =>
-            for id in e.view.sel.items.clone() { e.set(id, .Autoplace, .Bool(!e.s().get_bool(id, .Autoplace))) }
-        }
         "add-brackets" => e.run("Add brackets") { mut e => add_brackets(mut e, .Bracket) }
         "add-braces" => e.run("Add braces") { mut e => add_brackets(mut e, .Brace) }
         "add-parentheses" => e.run("Add parentheses") { mut e => add_brackets(mut e, .Parenthesis) }
@@ -407,10 +404,27 @@ priv fn toggle_rest(mut e: Editor) {
         return
     }
     let crs = e.selected_crs()
-    e.run("Change to rest") { mut e => for cr in crs { if e.alive(cr) && e.s().kind(cr) is .Chord { let _ = e.silence(cr) } } }
+    let whole_bars = !crs.is_empty() && crs.all { cr => e.s().kind(cr) is .Rest && e.s().chord_rest(cr).ty is .VMeasure }
+    // As if rests were entered there: slurs stay, unlike when notes are deleted.
+    e.run("Change to rest") { mut e =>
+        for cr in crs {
+            if !e.alive(cr) || is_grace(e.s(), cr) { continue }
+            // The same length, as a note's value.
+            if whole_bars { e.change_length(cr, written(e.s(), cr), true) }
+            if e.s().kind(cr) is .Rest | .Mmrest { continue }
+            if e.s().kind(cr) is .MeasureRepeat {
+                e.delete(cr)
+                continue
+            }
+            let seg = e.s().parent(cr)
+            let track = e.s().track(cr)
+            let ticks = e.s().duration(cr).fraction()
+            let _ = e.set_note(seg, track, REST, ticks)
+        }
+    }
 }
 
-priv fn shift_pitch(mut e: Editor, up: bool, by: Step) {
+fn shift_pitch(mut e: Editor, up: bool, by: Step) {
     if e.view.input.active && e.view.input.method is .ByDuration { return e.shift_notes(up, by is .Octave) }
     if e.view.sel.is_none() {
         let _ = e.go(.FirstElement)
@@ -430,12 +444,25 @@ priv fn pad_length(mut e: Editor, ty: ms_score.DurationType) {
     }
     e.view.input.duration = d
     if e.view.input.active { e.view.input.rest = false; return }
-    relength(mut e) { _ => .Some(d) }
+    relength(mut e, d)
 }
 
+/// Dots go by the length all that is selected has, or a quarter note if it differs.
 priv fn pad_dots(mut e: Editor, dots: i32) {
     if e.view.input.active { return e.toggle_dots(dots) }
-    relength(mut e) { d => .Some(ms_score.Duration.new(d.ty, if d.dots == dots { 0 } else { dots })) }
+    let crs = e.selected_crs()
+    if crs.is_empty() { return e.toggle_dots(dots) }
+    let first = e.s().duration(crs[0])
+    let alike = true
+    let dotted = true
+    for cr in crs {
+        if e.s().duration(cr) != first { alike = false }
+        if e.s().chord_rest(cr).dots.to_i32() != dots { dotted = false }
+    }
+    let ty = if alike && !(first.ty is .VMeasure | .VZero) { first.ty } else { ms_score.DurationType.VQuarter }
+    // Not on a full-measure rest selected by itself, nor beyond the shortest note there is.
+    let none = dotted || e.view.sel.single().ok() && first.ty is .VMeasure || ty.fraction().mul(ms_score.Fraction { num: 1024, den: 1 << dots }) < ONE
+    relength(mut e, ms_score.Duration.new(ty, if none { 0 } else { dots }))
 }
 
 priv fn scale_length(mut e: Editor, steps: i32) {
@@ -446,14 +473,19 @@ priv fn scale_length(mut e: Editor, steps: i32) {
     attempt(mut e, "Change duration") { mut e => e.shift_length(steps, false) }
 }
 
-/// Gives each selected chord or rest the length `to` makes of its own.
-priv fn relength(mut e: Editor, to: |ms_score.Duration| -> Option<ms_score.Duration>) {
+/// Gives each selected chord or rest a length (`Score::padToggle`).
+priv fn relength(mut e: Editor, d: ms_score.Duration) {
     let crs = e.selected_crs()
+    for cr in crs { if !e.view.sel.single().ok() && e.s().kind(cr) is .MeasureRepeat | .Mmrest { return } }
+    // From the last on in each voice, so that none takes the time of the next before its turn.
+    crs.sort_by { a, b =>
+        let by_track = e.s().track(b).cmp(e.s().track(a))
+        if by_track is .Equal { e.s().tick(b).cmp(e.s().tick(a)) } else { by_track }
+    }
     e.begin("Change duration")
     for cr in crs {
-        if !e.alive(cr) || is_grace(e.s(), cr) { continue }
-        let .Some(old) = ms_score.Duration.exact(written(e.s(), cr)) else { continue }
-        if to(old) is .Some(d) && d.is_valid() { e.change_length(cr, d.fraction(), true) }
+        if !e.alive(cr) { continue }
+        if is_grace(e.s(), cr) { e.set_length(cr, d) } else { e.change_length(cr, d.fraction(), true) }
     }
     e.end()
 }
@@ -466,12 +498,17 @@ pub fn tuplets_of(mut e: Editor, ratio: ms_score.Fraction) -> Vec<ms_score.ItemI
         if t.ok() { out.push(t) }
         return out
     }
-    for cr in e.selected_crs() {
-        if !e.alive(cr) || is_grace(e.s(), cr) { continue }
+    for cr in to_divide(e) {
         let t = e.make_tuplet(cr, ratio)
         if t.ok() { out.push(t) }
     }
     out
+}
+
+/// The selected notes and rests a tuplet can take the place of: none if one of them is too short.
+priv fn to_divide(e: Editor) -> Vec<ms_score.ItemId> {
+    let out = e.selected_crs().filter { cr => !is_grace(e.s(), cr) && !(e.s().kind(cr) is .MeasureRepeat | .Mmrest) }
+    if out.any({ cr => e.s().chord_rest(cr).ty is .V1024th }) { [] } else { out }
 }
 
 priv fn add_tuplet(mut e: Editor, n: i32) {
@@ -480,12 +517,9 @@ priv fn add_tuplet(mut e: Editor, n: i32) {
         e.run("Add tuplet") { mut e => { let _ = e.enter_tuplet(ratio) } }
         return
     }
-    let crs = e.selected_crs()
+    let crs = to_divide(e)
     e.begin("Add tuplet")
-    for cr in crs {
-        if !e.alive(cr) || is_grace(e.s(), cr) { continue }
-        let _ = e.make_tuplet(cr, ms_score.Fraction { num: n, den: tuplet_denominator(n, e.s().chord_rest(cr).ticks) })
-    }
+    for cr in crs { let _ = e.make_tuplet(cr, ms_score.Fraction { num: n, den: tuplet_denominator(n, e.s().chord_rest(cr).ticks) }) }
     e.end()
 }
 
