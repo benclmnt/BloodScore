@@ -23,13 +23,15 @@ ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
-EAST_ASIAN = (range(0x3001, 0x3100), range(0x3131, 0x318f), range(0xff01, 0xfff0))
+KANA = range(0x3001, 0x3100)
+COMPAT_JAMO = range(0x3131, 0x318f)
+WIDTH_FORMS = range(0xff01, 0xfff0)
 DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
 HEBREW_UI = '.SFHebrew-Regular'
 KOREAN_UI = '.AppleKoreanFont-Regular'
 KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 HEBREW = (range(0x591, 0x600),)
-BLOCKS = (*ALPHABETS, *HEBREW, PUNCTUATION[1], SYMBOLS[1], *EAST_ASIAN)
+BLOCKS = (*ALPHABETS, *HEBREW, PUNCTUATION[1], SYMBOLS[1], KANA, COMPAT_JAMO, WIDTH_FORMS)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -163,9 +165,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
             register(primary, i, style, alias)
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
+    # Likewise, probing compatibility jamo before fullwidth punctuation
+    # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
     for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (HEBREW, (*SIGNS, 'Lo', 'Mn')),
-                               (EAST_ASIAN, (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn'))]:
+                               ((KANA, WIDTH_FORMS), (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn')), ((COMPAT_JAMO,), ('Lo',))]:
         for i, row in probe(mscore, primary, blocks, categories):
             # Keep destinations outside the input block for recover_aliases:
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
