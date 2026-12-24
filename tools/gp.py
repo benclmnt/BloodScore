@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compares imports (Guitar Pro, Capella, bagpipe music) with the reference's, but for what only a layout adds.
+"""Compares imports (Guitar Pro, Capella, Overture, bagpipe music) with the reference's, but for what only a layout adds.
 
 usage: tools/gp.py [-v] [-f] [--gp-linked] [--gp-experimental] FILE...
 

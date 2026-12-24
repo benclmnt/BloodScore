@@ -16,7 +16,8 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 | `pkg/musicxml` | `ms_musicxml` | MusicXML import/export (`.musicxml`, `.xml`, `.mxl`) |
 | `pkg/guitarpro` | `ms_guitarpro` | Guitar Pro 1-8 (`.gp3`-`.gp5`, `.gpx`, `.gp`) and PowerTab import |
 | `pkg/capella` | `ms_capella` | Capella (`.cap`) and CapXML (`.capx`) import |
-| `pkg/bww` | `ms_bww` | Bagpipe music (`.bww`) import |
+| `pkg/bww` | `ms_bww` | Bagpipe music (`.bww`, `.bmw`) import |
+| `pkg/ove` | `ms_ove` | Overture (`.ove`, `.scw`) import |
 | `pkg/mei` | `ms_mei` | MEI Basic (`.mei`) import and export |
 | `pkg/mnx` | `ms_mnx` | MNX (`.mnx`, `.json`) import and export |
 | `pkg/bb` | `ms_bb` | Band-in-a-Box (`.sgu`, `.mgu`) import |

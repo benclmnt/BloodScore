@@ -1,0 +1,788 @@
+namespace ms_ove
+
+// The file: named chunks with their sizes, numbers with the high byte first. What a song doesn't use is skipped, but
+// just as far as the reference reads it, as the sizes in a bar aren't what it goes by.
+
+struct Reader {
+    data: Vec<u8>
+    pos: u64 = 0
+    /// Of the chunk.
+    end: u64
+    song: Song = Song {}
+}
+
+fn Reader.skip(mut r: Reader, n: i32) fails { ms_score.ImportError } {
+    if n < 0 { fail .Invalid }
+    if r.pos + n.to_u64() > r.end { fail .Truncated }
+    r.pos += n.to_u64()
+}
+
+fn Reader.u8(mut r: Reader) -> i32 fails { ms_score.ImportError } {
+    r.skip(1)?
+    r.data[r.pos - 1].to_i32()
+}
+
+fn Reader.i8(mut r: Reader) -> i32 fails { ms_score.ImportError } {
+    let x = r.u8()?
+    if x > 127 { x - 256 } else { x }
+}
+
+fn Reader.flag(mut r: Reader) -> bool fails { ms_score.ImportError } { r.u8()? == 1 }
+
+fn Reader.u16(mut r: Reader) -> i32 fails { ms_score.ImportError } { r.u8()? * 256 + r.u8()? }
+
+fn Reader.i16(mut r: Reader) -> i32 fails { ms_score.ImportError } { r.i8()? * 256 + r.u8()? }
+
+fn Reader.u32(mut r: Reader) -> u64 fails { ms_score.ImportError } { r.u16()?.to_u64() * 65536 + r.u16()?.to_u64() }
+
+/// `n` bytes of text, up to the first zero.
+fn Reader.text(mut r: Reader, n: i32) -> str fails { ms_score.ImportError } {
+    let from = r.pos
+    r.skip(n)?
+    let to = from
+    while to < r.pos && r.data[to] != 0 { to += 1 }
+    gbk_text(r.data[from..to])
+}
+
+/// Text in GBK, as Overture is mostly used in China. Without the space around it.
+fn gbk_text(bytes: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < bytes.len() {
+        let lead = bytes[i].to_u64()
+        i += 1
+        if lead < 0x80 {
+            std.text.push_char(mut out, std.text.Char(lead.to_u32()))
+            continue
+        }
+        if lead == 0x80 || lead == 0xFF {
+            out.push("\u{FFFD}")
+            continue
+        }
+        if i == bytes.len() { break }
+        let trail = bytes[i].to_u64()
+        i += 1
+        let c: u16 = if trail < 0x40 || trail == 0x7F || trail == 0xFF { 0xFFFD } else {
+            GBK[(lead - 0x81) * 190 + trail - (if trail > 0x7F { 0x41u64 } else { 0x40 })]
+        }
+        std.text.push_char(mut out, std.text.Char(c.to_u32()))
+    }
+    out.trim()
+}
+
+// ---------------------------------------------------------------- chunks
+
+fn Reader.name(mut r: Reader) -> str fails { ms_score.ImportError } {
+    r.skip(4)?
+    std.text.from_utf8_slice(r.data[r.pos - 4..r.pos]) catch { std.Malformed { .. } => "" }
+}
+
+/// Where the data of a chunk is, of which the size is next.
+fn Reader.chunk(mut r: Reader) -> Span fails { ms_score.ImportError } {
+    let size = r.u32()?
+    if size > r.end - r.pos { fail .Truncated }
+    r.pos += size
+    Span { from: (r.pos - size).to_u32(), to: r.pos.to_u32() }
+}
+
+fn Reader.named_chunk(mut r: Reader, name: str) -> Span fails { ms_score.ImportError } {
+    if r.name()? != name { fail .Invalid }
+    r.chunk()?
+}
+
+/// Goes to a chunk, which can't be empty.
+fn Reader.enter(mut r: Reader, chunk: Span) fails { ms_score.ImportError } {
+    if chunk.from == chunk.to { fail .Invalid }
+    r.pos = chunk.from.to_u64()
+    r.end = chunk.to.to_u64()
+}
+
+/// Goes back to where a chunk ends, among the others.
+fn Reader.leave(mut r: Reader, chunk: Span) {
+    r.pos = chunk.to.to_u64()
+    r.end = r.data.len()
+}
+
+fn read(move data: Vec<u8>) -> Song fails { ms_score.ImportError } {
+    if data.len() > std.u32.MAX.to_u64() { fail .Invalid }
+    let end = data.len()
+    let r = Reader { data: move data, end }
+    r.all()?
+    std.mem.replace(mut r.song, Song {})
+}
+
+fn Reader.all(mut r: Reader) fails { ms_score.ImportError } {
+    if (r.name() catch { _ => "" }) != "OVSC" { fail .BadFormat }
+    let head = r.chunk()?
+    r.enter(head)?
+    r.song.version4 = r.u8()? == 4
+    r.skip(8)?
+    r.song.transposes = r.flag()?
+    r.skip(5)?
+    r.leave(head)
+    let seen: Set<str> = Set.new()
+    let titles: u64 = 0
+    loop {
+        let name = r.name()?
+        if name == "TITL" { titles += 1 } else if !seen.insert(name.clone()) { fail .Invalid }
+        if titles > 8 { fail .Invalid }
+        match name {
+            "OVSC" => {}
+            "TRKL" => r.tracks()?
+            "PAGL" => for _ in 0..r.u16()? {
+                let page = r.named_chunk("PAGE")?
+                if page.to - page.from < 42 { fail .Truncated }
+            }
+            "LINL" => r.lines()?
+            "BARL" => r.bars()?
+            // What is wrong in these two doesn't keep the rest from being read.
+            "LYRC" => {
+                let chunk = r.chunk()?
+                r.lyrics(chunk) catch { _ => {} }
+                r.leave(chunk)
+            }
+            "TITL" => {
+                let chunk = r.chunk()?
+                r.titles(chunk) catch { _ => {} }
+                r.leave(chunk)
+            }
+            "PACH" | "FNTS" | "ODEV" | "ALOT" | "ENGR" | "FMAP" | "PCPR" => { let _ = r.chunk()? }
+            "TRAK" | "PAGE" | "LINE" | "STAF" | "MEAS" | "COND" | "BDAT" => fail .Invalid
+            _ => break
+        }
+    }
+    r.song.organize()?
+}
+
+fn Reader.tracks(mut r: Reader) fails { ms_score.ImportError } {
+    for _ in 0..r.u16()? {
+        let chunk = if r.song.version4 { r.named_chunk("TRAK")? } else {
+            r.skip(0x13a)?
+            Span { from: (r.pos - 0x13a).to_u32(), to: r.pos.to_u32() }
+        }
+        r.song.tracks.push(Track {})
+        r.track(chunk) catch { _ => {} }
+        r.leave(chunk)
+    }
+}
+
+/// Reads the last track, as far as it goes.
+fn Reader.track(mut r: Reader, chunk: Span) fails { ms_score.ImportError } {
+    r.enter(chunk)?
+    let i = r.song.tracks.len() - 1
+    r.song.tracks[i].name = r.text(32)?
+    r.song.tracks[i].brief = r.text(32)?
+    r.skip(9)?
+    r.song.tracks[i].patch = r.u8()? & 0x7f
+    r.song.tracks[i].shows_name = r.flag()?
+    r.song.tracks[i].shows_brief = r.flag()?
+    r.skip(11)?
+    r.song.tracks[i].transpose = r.i8()?
+    r.skip(2)?
+    r.song.tracks[i].clef = r.u8()?
+    // How it looks, and its voices.
+    r.skip(11 + 12 + 8 * 16 + 8)?
+    let drums: Vec<Drum> = []
+    for _ in 0..16 { drums.push(Drum { line: r.i8()? }) }
+    for k in 0..16 { drums[k].head = r.u8()? }
+    for k in 0..16 { drums[k].pitch = r.u8()? }
+    for k in 0..16 { drums[k].voice = r.u8()? }
+    r.song.tracks[i].drums = drums
+}
+
+fn key_of(b: i32) -> i32 { if b > 7 { b - 7 } else { -b } }
+
+/// Reads the staves of the first line; the others are only looked through.
+fn Reader.lines(mut r: Reader) fails { ms_score.ImportError } {
+    let lines: Vec<Span> = []
+    let staves: Vec<Span> = []
+    for _ in 0..r.u16()? {
+        let line = r.named_chunk("LINE")?
+        lines.push(line)
+        r.enter(line)?
+        r.skip(6)?
+        let count = r.u16()?
+        r.leave(line)
+        for _ in 0..count { staves.push(r.named_chunk("STAF")?) }
+    }
+    if lines.is_empty() || staves.len() % lines.len() != 0 { fail .Invalid }
+    let back = r.pos
+    for line in lines { if line.to - line.from < 22 { fail .Truncated } }
+    for i in 0..staves.len() {
+        r.enter(staves[i])?
+        r.skip(7)?
+        let staff = Staff { clef: r.u8()?, key: key_of(r.u8()?) }
+        r.skip(3 + 12 + 2 + (if r.song.version4 { 26 } else { 18 }))?
+        staff.group = match r.u8()? { 1 => .Brace, 2 => .Bracket, _ => .None }
+        staff.more = r.u8()?
+        if i < staves.len() / lines.len() { r.song.staves.push(staff) }
+    }
+    r.pos = back
+    r.end = r.data.len()
+}
+
+fn Reader.titles(mut r: Reader, chunk: Span) fails { ms_score.ImportError } {
+    r.enter(chunk)?
+    let kind = r.u32()?
+    // Headers and footers aren't imported.
+    if !(kind is 0x1 | 0x10000 | 0x20002 | 0x30001) { return }
+    r.skip(4)?
+    for i in 0..4 {
+        if i > 0 { r.skip(6)? }
+        let size = r.u16()?
+        let text = r.text(size)?
+        if text.is_empty() { continue }
+        match kind {
+            0x1 => r.song.titles.push(text)
+            0x10000 => r.song.comments.push(text)
+            0x20002 => r.song.writers.push(text)
+            _ => r.song.copyrights.push(text)
+        }
+    }
+}
+
+/// In version 3, the words of all the lyrics are together.
+fn Reader.lyrics(mut r: Reader, chunk: Span) fails { ms_score.ImportError } {
+    r.enter(chunk)?
+    r.skip(4)?
+    for _ in 0..r.u16()? {
+        r.skip(4)?
+        let voice = r.u8()?
+        let verse = r.u8()?
+        let track = r.u8()?
+        r.skip(1)?
+        let bar = r.u16()?
+        let words = r.u16()?
+        let size = r.u16()?
+        r.skip(6 + 32)?
+        if size == 0 { continue }
+        let text = r.text(size)?
+        r.skip(10 + 8 * words)?
+        r.song.spread(text, track.to_u64(), bar, voice, verse)
+    }
+}
+
+/// Gives the words to the lyrics of a verse from a bar on, one for each.
+fn Song.spread(mut song: Song, text: str, track: u64, bar: i32, voice: i32, verse: i32) {
+    let words: Vec<str> = []
+    for w in text.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let bars = song.bars.len()
+    let next: u64 = 0
+    for b in bar.to_u64()..bars {
+        let cell = track * bars + b
+        if cell >= song.cells.len() { return }
+        for i in 0..song.cells[cell].containers.len() {
+            if next >= words.len() { return }
+            let c = song.cells[cell].containers[i]
+            if c.rest || c.voice != voice { continue }
+            for lyric in mut song.cells[cell].lyrics {
+                if lyric.unit != c.at.unit || lyric.verse != verse { continue }
+                if next < words.len() {
+                    let word = words[next].trim()
+                    if !word.is_empty() { lyric.text = word }
+                }
+                next += 1
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- bars
+
+fn Reader.bars(mut r: Reader) fails { ms_score.ImportError } {
+    let bars = r.u16()?.to_u64()
+    if bars == 0 || bars * r.song.tracks.len() > MOST_CELLS { fail .Invalid }
+    let chunks: Vec<Span> = []
+    for _ in 0..bars { chunks.push(r.named_chunk("MEAS")?) }
+    for _ in 0..bars { chunks.push(r.named_chunk("COND")?) }
+    for _ in 0..bars * r.song.tracks.len() { chunks.push(r.named_chunk("BDAT")?) }
+    let back = r.pos
+    for i in 0..bars {
+        r.enter(chunks[i])?
+        r.skip(2)?
+        let bar = Bar { long_rest: r.flag()?, pickup: r.flag()? }
+        r.skip(4)?
+        bar.left = r.u8()?
+        bar.right = r.u8()?
+        // Among others the tempo, which only tells how fast it plays.
+        r.skip(18)?
+        r.song.bars.push(bar)
+    }
+    for _ in 0..bars * r.song.tracks.len() { r.song.cells.push(Cell {}) }
+    for i in 0..bars {
+        r.enter(chunks[bars + i])?
+        r.conductor(i)?
+    }
+    for i in 0..r.song.cells.len() {
+        r.enter(chunks[2 * bars + i])?
+        r.cell(i)?
+    }
+    r.pos = back
+    r.end = r.data.len()
+}
+
+/// What goes for all tracks in a bar. It is kept with the first.
+fn Reader.conductor(mut r: Reader, bar: u64) fails { ms_score.ImportError } {
+    let count = r.u16()?
+    r.song.bars[bar].num = r.u8()?
+    r.song.bars[bar].den = r.u8()?
+    if r.song.bars[bar].num == 0 || r.song.bars[bar].den == 0 { fail .Invalid }
+    r.skip(10)?
+    r.song.bars[bar].symbol = r.flag()?
+    r.skip(23)?
+    if r.song.cells.is_empty() { fail .Invalid }
+    let v4 = r.song.version4
+    for _ in 0..count {
+        let size = r.u16()?
+        let kind = r.u8()?
+        let need = match kind { 0x0A => 1, 0x31 | 0x32 => 11, _ => 7 }
+        if size < need { fail .Invalid }
+        let length = size - 7
+        match kind {
+            0x09 => {
+                // The beats, which are to be as many as the bar has.
+                r.skip(if v4 { 10 } else { 8 })?
+                let beats = r.u8()?
+                if length - (if v4 { 11 } else { 9 }) != 8 * beats { fail .Invalid }
+                r.skip(8 * beats)?
+            }
+            0x0A => r.skip(if v4 { 49 } else { 47 })?
+            0x16 => r.decorator(length)?
+            0x1C => r.tempo(bar)?
+            0x1D => r.words(bar, length)?
+            0x25 => r.expression(bar, length)?
+            0x30 => r.skip(if v4 { 19 } else { 17 })?
+            0x31 => {
+                r.skip(3)?
+                let _ = r.common()?
+                r.song.cells[bar].repeats.push(r.u8()?)
+                r.skip(13 + 4 + 15)?
+                let size = r.u16()?
+                // Its text ends on an even byte.
+                r.skip(size + (if size % 2 == 0 { 1 } else { 0 }))?
+            }
+            0x32 => {
+                r.skip(3)?
+                let _ = r.common()?
+                r.skip(6)?
+                let bars = r.u16()?
+                r.skip(2 + 14 + 6)?
+                let size = r.u8()?
+                let text = r.text(size)?
+                if size % 2 == 0 { r.skip(1)? }
+                r.song.cells[bar].endings.push(Ending { bars, text })
+            }
+            _ => fail .Invalid
+        }
+    }
+}
+
+/// Where something is: its tick, and its unit in the bar.
+fn Reader.common(mut r: Reader) -> (i32, i32) fails { ms_score.ImportError } {
+    let tick = r.i16()?
+    let unit = r.i16()?
+    if r.song.version4 { r.skip(2)? }
+    (tick, unit)
+}
+
+/// Articulations between notes, pedals and repeats of bars, none of which the reference imports.
+fn Reader.decorator(mut r: Reader, length: i32) fails { ms_score.ImportError } {
+    if length < (if r.song.version4 { 16 } else { 14 }) { fail .Invalid }
+    r.skip(length)?
+}
+
+fn Reader.tempo(mut r: Reader, cell: u64) fails { ms_score.ImportError } {
+    r.skip(3)?
+    let (tick, _) = r.common()?
+    let b = r.u8()?
+    r.skip(1)?
+    let v4 = r.song.version4
+    if v4 { r.skip(2)? }
+    let bpm = r.u16()?.to_f64()
+    if v4 { bpm /= 100.0 } else { r.skip(2)? }
+    r.skip(4 + 16)?
+    let t = Tempo {
+        tick
+        shows_mark: b & 0x40 != 0
+        shows_text: b & 0x80 != 0
+        parenthesis: b & 0x10 != 0
+        left: b & 15
+        left_dot: b & 0x20 != 0
+        bpm
+    }
+    t.text = r.text(31)?
+    let right = r.u8()?
+    t.right = right & 15
+    t.right_dot = right & 0x10 != 0
+    t.side = right >> 4 & 2
+    if v4 {
+        t.right_text = r.text(31)?
+        t.side = r.i8()?
+    }
+    r.song.cells[cell].tempos.push(move t)
+}
+
+fn Reader.words(mut r: Reader, cell: u64, length: i32) fails { ms_score.ImportError } {
+    r.skip(3)?
+    let _ = r.common()?
+    let b = r.u8()?
+    r.skip(1 + 16 + 14)?
+    let size = r.u16()?
+    let text = r.text(size)?
+    if b & 0x20 != 0 {
+        r.skip(6)?
+    } else {
+        let at = (if r.song.version4 { 43 } else { 41 }) + size
+        for i in 0..2 {
+            if at >= length { continue }
+            let lines = r.u16()?
+            at += 2 + 8 * lines
+            if at > length || i == 1 && at != length { fail .Invalid }
+            r.skip(8 * lines)?
+        }
+    }
+    // Texts of a bar and of the system aren't imported.
+    if b & 15 > 1 { r.song.cells[cell].rehearsals.push(text) }
+}
+
+fn Reader.expression(mut r: Reader, cell: u64, length: i32) fails { ms_score.ImportError } {
+    r.skip(3)?
+    let (tick, unit) = r.common()?
+    r.skip(26)?
+    let rest = length - (if r.song.version4 { 35 } else { 33 })
+    let text = if rest > 0 { r.text(rest)? } else { "" }
+    r.song.cells[cell].expressions.push(Words { tick, text, unit })
+}
+
+fn Reader.cell(mut r: Reader, cell: u64) fails { ms_score.ImportError } {
+    let v4 = r.song.version4
+    // The common block.
+    let common = if v4 { 6 } else { 4 }
+    for _ in 0..r.u16()? {
+        let size = r.u16()?
+        if size < 7 { fail .Invalid }
+        let length = size - 7
+        let kind = r.u8()?
+        match kind {
+            0x70 | 0x80 | 0x90 => r.container(cell, length, kind == 0x80)?
+            0x10 => r.beam(cell, length)?
+            0x11 => {
+                r.skip(3)?
+                let (tick, _) = r.common()?
+                let b = r.u8()?
+                r.skip(3)?
+                let kind = r.u16()?
+                let root = r.i8()?
+                let bass = r.i8()?
+                r.skip(if v4 { 8 } else { 2 })?
+                r.song.cells[cell].harmonies.push(Chord {
+                    tick, root, kind
+                    root_alter: match b & 0x18 { 16 => -1, 8 => 1, _ => 0 }
+                    bass: if b & 0x80 != 0 { bass } else { -1 }
+                    bass_alter: match b & 3 { 2 => -1, 1 => 1, _ => 0 }
+                })
+            }
+            0x12 => {
+                r.skip(3)?
+                let (tick, _) = r.common()?
+                r.song.cells[cell].clefs.push(Sign { tick, kind: r.u8()? })
+                r.skip(3)?
+            }
+            0x13 => r.wedge(cell, length)?
+            0x14 => {
+                r.skip(3)?
+                let (tick, _) = r.common()?
+                r.skip(2)?
+                r.song.cells[cell].dynamics.push(Sign { tick, kind: r.u8()? & 15 })
+                r.skip(if v4 { 5 } else { 3 })?
+            }
+            // The reference reads a glissando, but then doesn't get it into the score.
+            0x15 => r.skip(21 + common + (if v4 { 52 } else { 0 }))?
+            0x16 => r.decorator(length)?
+            0x17 => {
+                r.skip(if v4 { 9 } else { 7 })?
+                r.song.cells[cell].key = key_of(r.u8()?)
+                r.song.cells[cell].previous_key = key_of(r.u8()?)
+                r.song.cells[cell].sets_key = true
+                r.skip(8)?
+            }
+            0x18 => {
+                r.skip(3)?
+                let (tick, unit) = r.common()?
+                r.skip(2 + 4 + 7)?
+                let verse = r.u8()?
+                let text = ""
+                if v4 {
+                    r.skip(6)?
+                    if length > 29 { text = r.text(length - 29)? }
+                }
+                r.song.cells[cell].lyrics.push(Words { tick, text, verse, unit })
+            }
+            0x19 => {
+                r.skip(3)?
+                let (tick, _) = r.common()?
+                let b = r.u8()? & 15
+                r.skip(1 + 2 + 4 + 2)?
+                let end = r.u16()?
+                // It may start and stop in one bar.
+                if b >= 8 { r.song.cells[cell].octaves.push(OctaveEnd { tick, kind: b & 3, start: true }) }
+                if b & 4 != 0 { r.song.cells[cell].octaves.push(OctaveEnd { tick: if b >= 8 { end } else { tick }, kind: b & 3, start: false }) }
+            }
+            0x1B => {
+                r.skip(3)?
+                let (tick, unit) = r.common()?
+                let up = r.u8()? >> 4 == 8
+                r.skip(1 + 4)?
+                let to = Place { bar: r.u16()?, unit: r.i16()? }
+                r.skip(16 + (if v4 { 40 } else { 0 }))?
+                r.song.cells[cell].slurs.push(Line { tick, from: Place { unit }, to, up })
+            }
+            0x1D => r.words(cell, length)?
+            0x1E => r.skip(23 + common)?
+            0x1F => {
+                r.skip(3)?
+                let (tick, unit) = r.common()?
+                r.skip(2 + 4)?
+                let to = Place { bar: r.u16()?, unit: r.i16()? }
+                r.skip(2)?
+                let up = r.i16()? < 0
+                r.skip(4 + 2 + 2)?
+                let t = Tuplet { line: Line { tick, from: Place { unit }, to, up }, count: r.u8()?, space: r.u8()? }
+                r.skip(4)?
+                r.song.cells[cell].tuplets.push(t)
+            }
+            0x23 => {
+                let more = length > (if v4 { 0x45 } else { 0x23 })
+                r.skip(21 + common + (if v4 { 42 } else { 10 }) + (if more { 10 } else { 0 }))?
+            }
+            0x24 => r.skip(23 + common + (if v4 { 40 } else { 8 }))?
+            0x25 => r.expression(cell, length)?
+            0x26 => r.skip(17 + common)?
+            0x27 => r.skip(9 + common)?
+            0x28 => {
+                r.skip(3)?
+                let (tick, _) = r.common()?
+                let root = r.u8()?
+                r.skip(1)?
+                let bass = r.u8()?
+                r.skip(length - (if v4 { 12 } else { 10 }))?
+                r.song.cells[cell].harmonies.push(Chord { tick, root, bass })
+            }
+            0xAB | 0xAC | 0xAD | 0xAE => r.skip(if v4 { 9 } else { 7 })?
+            // Bends and barres of guitars, drawings, and the end of the bar.
+            0x21 | 0x22 | 0x40 | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0xFF => r.skip(length)?
+            _ => fail .Invalid
+        }
+    }
+}
+
+fn Reader.container(mut r: Reader, cell: u64, length: i32, rest: bool) fails { ms_score.ImportError } {
+    let v4 = r.song.version4
+    let flags = r.u16()?
+    let b = r.u8()?
+    let (tick, unit) = r.common()?
+    let tuplet = r.u8()?
+    let space = r.u8()?
+    let x = r.u8()?
+    let ty = r.u8()? & 15
+    let c = Container {
+        tick, tuplet, space, rest
+        at: Place { unit }
+        voice: b & 7
+        grace: flags == 0x3C00
+        cue: flags is 0x4B40 | 0x3240
+        show: b & 15 != 8
+        beamed: x & 0x10 != 0
+        grace_type: x >> 4
+        dots: x & 3
+        ty: if ty > 9 { 3 } else { ty }
+    }
+    c.notes.from = r.song.notes.len().to_u32()
+    let at = if v4 { 16 } else { 14 }
+    if rest {
+        r.song.notes.push(Note { line: r.i8()? })
+        r.skip(1)?
+    } else {
+        c.stem_up = r.u8()? & 0x80 != 0
+        r.skip(2)?
+        let count = r.u8()?
+        for _ in 0..count {
+            let head = r.u8()?
+            let tie = r.u8()?
+            let staff = r.u8()? & 15
+            let accidental = r.u8()?
+            r.skip(1)?
+            let line = r.i8()?
+            r.skip(1)?
+            let pitch = r.u8()?
+            let velocity = r.u8()?
+            r.skip(7)?
+            r.song.notes.push(Note {
+                line, pitch, velocity
+                show: head & 0x80 == 0
+                head: head & 0x7f
+                tied: tie & 0x10 != 0
+                staff: match staff { 1 => 1, 7 => -1, _ => 0 }
+                accidental: accidental & 15
+                shows_accidental: accidental & 0x10 != 0
+            })
+        }
+        at += 2 + 16 * count
+    }
+    c.notes.to = r.song.notes.len().to_u32()
+    c.marks.from = r.song.marks.len().to_u32()
+    while at < length + 1 {
+        let size = r.u16()?
+        let mark = r.u8()?
+        r.song.marks.push(mark.to_u8())
+        r.skip(5)?
+        // How it plays: more for trills, whatever their size.
+        r.skip(if !v4 { std.num.max(size - 8, 0) } else if mark <= 2 { 46 } else { 32 + std.num.max(size - 40, 0) })?
+        at += size
+    }
+    c.marks.to = r.song.marks.len().to_u32()
+    r.song.cells[cell].containers.push(c)
+}
+
+fn Reader.beam(mut r: Reader, cell: u64, length: i32) fails { ms_score.ImportError } {
+    let v4 = r.song.version4
+    r.skip(2)?
+    let voice = r.u8()? & 7
+    let (tick, unit) = r.common()?
+    r.skip(2)?
+    let count = r.u8()?
+    r.skip(3 + (if v4 { 8 } else { 0 }))?
+    if (length - (if v4 { 23 } else { 13 })) / 16 != count { fail .Invalid }
+    let to = Place {}
+    let tuplet: i32 = 0
+    let last: i32 = 0
+    for _ in 0..count {
+        r.skip(1)?
+        let n = r.u8()?
+        if n > 0 { tuplet = n }
+        r.skip(1)?
+        let bar = r.u8()?
+        r.skip(2)?
+        let end = Place { bar, unit: r.i16()? }
+        r.skip(8)?
+        if to.is_before(end) { to = end }
+        last = std.num.max(last, end.unit)
+    }
+    let line = Line { tick, from: Place { unit }, to, voice }
+    r.song.cells[cell].beams.push(line)
+    if tuplet == 0 { return }
+    // A tuplet that is only told of by its beam.
+    let space: i32 = 1
+    while space * 2 < tuplet { space *= 2 }
+    r.song.cells[cell].tuplets.push(Tuplet { line: Line { to: Place { bar: to.bar, unit: last }, ..line }, count: tuplet, space })
+}
+
+fn Reader.wedge(mut r: Reader, cell: u64, length: i32) fails { ms_score.ImportError } {
+    let v4 = r.song.version4
+    r.skip(3)?
+    let (tick, unit) = r.common()?
+    let b = r.u8()?
+    r.skip(3)?
+    let kind = b >> 4
+    if b & 8 != 0 || !(kind is 2 | 6) {
+        r.skip(4)?
+        let to = Place { bar: r.u16()?, unit: r.i16()? }
+        r.skip(length - (if v4 { 21 } else { 19 }))?
+        // One that opens and closes is only half imported.
+        let dim = b & 8 == 0 && kind == 4
+        r.song.cells[cell].wedges.push(Line { tick, from: Place { unit }, to, kind: if dim { 1 } else { 0 } })
+        return
+    }
+    r.skip(8)?
+    let text = ""
+    if v4 {
+        r.skip(18)?
+        if length > 39 { text = r.text(length - 39)? }
+    } else {
+        text = if kind == 2 { "cresc" } else { "dim" }
+        r.skip(8)?
+    }
+    r.song.cells[cell].expressions.push(Words { tick, text, unit })
+}
+
+// ---------------------------------------------------------------- putting it in order
+
+/// OveOrganizer::organize
+fn Song.organize(mut song: Song) fails { ms_score.ImportError } {
+    if song.tracks.is_empty() || song.bars.is_empty() || song.cells.len() != song.tracks.len() * song.bars.len() { fail .Invalid }
+    let bars = song.bars.len()
+    let i: u64 = 0
+    while i < song.tracks.len() {
+        let two = i < song.staves.len() && song.staves[i].group is .Brace && song.staves[i].more == 1 && i + 1 < song.tracks.len()
+        song.parts.push(if two { 2 } else { 1 })
+        i += if two { 2 } else { 1 }
+    }
+    for staff in 0..std.num.min(song.staves.len(), song.tracks.len()) {
+        let key = song.staves[staff].key
+        let clef = song.staves[staff].clef
+        for b in 0..bars {
+            let cell = staff * bars + b
+            if b == 0 || !song.cells[cell].sets_key {
+                song.cells[cell].key = key
+                song.cells[cell].previous_key = key
+            }
+            key = song.cells[cell].key
+            song.cells[cell].clef = clef
+            if song.cells[cell].clefs.len() > 0 { clef = song.cells[cell].clefs[song.cells[cell].clefs.len() - 1].kind }
+        }
+    }
+    for i in 0..song.cells.len() { song.organize_cell(i, (i % bars).to_i32(), i - i % bars + bars) }
+}
+
+/// Bars of what is in a cell count from the start of the song from here on. `end` is where the cells of the track end.
+fn Song.organize_cell(mut song: Song, cell: u64, bar: i32, end: u64) {
+    let used: [bool; 8] = [false; 8]
+    for c in song.cells[cell].containers { used[c.voice.to_u64()] = true }
+    let voice: [i32; 8] = [0; 8]
+    let next: i32 = 0
+    for v in 0..8 {
+        voice[v] = next
+        if used[v] { next += 1 }
+    }
+    for c in mut song.cells[cell].containers {
+        c.voice = voice[c.voice.to_u64()]
+        c.at.bar = bar
+    }
+    // Those from earlier bars, which end here, are after its own.
+    for i in 0..song.cells[cell].beams.len() {
+        if song.cells[cell].beams[i].placed { break }
+        song.cells[cell].beams[i].place(bar)
+        let line = song.cells[cell].beams[i]
+        let last = cell + (line.to.bar - bar).to_u64()
+        if last > cell && last < end { song.cells[last].beams.push(line) }
+    }
+    for line in mut song.cells[cell].slurs { line.place(bar) }
+    for line in mut song.cells[cell].wedges { line.place(bar) }
+    for i in 0..song.cells[cell].tuplets.len() {
+        // One that starts within the time of another starts with it.
+        let t = song.cells[cell].tuplets[i]
+        let ty: i32 = 3
+        for c in song.cells[cell].containers {
+            if c.tick > t.line.tick { break }
+            if c.tick == t.line.tick { ty = c.ty }
+        }
+        let length = ticks_of(ty) * t.space
+        if length == 0 || t.line.tick % length == 0 { continue }
+        let start = t.line.tick / length * length
+        for c in song.cells[cell].containers {
+            if c.tick != start || c.tuplet != t.count { continue }
+            t.line.tick = c.tick
+            t.line.from.unit = c.at.unit
+        }
+        song.cells[cell].tuplets[i] = t
+    }
+}
+
+fn Line.place(mut l: Line, bar: i32) {
+    l.from.bar = bar
+    l.to.bar += bar
+    l.placed = true
+}
+
+/// How long a type of note is.
+fn ticks_of(ty: i32) -> i32 { 3840 >> ty }
