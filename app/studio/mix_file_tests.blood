@@ -4,7 +4,7 @@ priv const BYTES: str = "{\"activeSoundProfile\": \"MuseScore Basic\", \"aux\": 
 
 priv fn read_of(data: [u8], s: ms_score.Score) -> Vec<Strip> {
     let strips = strips_of(s)
-    read_mix(data, s, mut strips)
+    read_mix(data, mut strips)
     strips
 }
 
@@ -56,4 +56,97 @@ test "moving a fader leaves something to save, in the project once and for all i
     assert is_silent(s.docs[0].strips, 1) && !is_silent(s.docs[0].strips, 0)
     s.on(.PartShow { part: 1 })
     assert !is_silent(s.docs[0].strips, 1)
+}
+
+/// A flute that is a piccolo for the second bar, with chord symbols, then an oboe.
+priv fn doubling() -> ms_score.Score fails { ms_mscx.Error } {
+    let note = "<Chord><durationType>whole</durationType><Note><pitch>72</pitch><tpc>14</tpc></Note></Chord>"
+    let change = "<InstrumentChange><Instrument id='piccolo'><trackName>Piccolo</trackName><instrumentId>wind.flutes.flute.piccolo</instrumentId><Channel><program value='72'/></Channel></Instrument><text>To Picc.</text></InstrumentChange>"
+    let symbol = "<Harmony><root>14</root></Harmony>"
+    let flute = "<Part id='1'><Staff/><trackName>Flute</trackName><Instrument id='flute'><trackName>Flute</trackName><Channel><program value='73'/></Channel><Channel name='harmony'><program value='0'/></Channel></Instrument></Part>"
+    let oboe = "<Part id='2'><Staff/><trackName>Oboe</trackName><Instrument id='oboe'><trackName>Oboe</trackName><Channel><program value='68'/></Channel></Instrument></Part>"
+    let xml = "<museScore version='4.70'><Score>$flute$oboe<Staff id='1'><Measure><voice>$symbol$note</voice></Measure><Measure><voice>$change$note</voice></Measure></Staff><Staff id='2'><Measure><voice>$note</voice></Measure><Measure><voice>$note</voice></Measure></Staff></Score></museScore>"
+    ms_mscx.read_mscx(xml)?
+}
+
+test "each instrument of a part has a strip, and so do its chord symbols" {
+    let s = doubling()?
+    let strips = strips_of(s)
+    assert [x.name.clone() for x in strips] == ["Flute", "(Piccolo)", "Oboe", "Chords.Flute", "Metronome", "Master"]
+    let (plan, _) = plan_of(s, true)?
+    let heard: Vec<u64> = []
+    for c in plan.cues {
+        let strip = plan.lanes[c.lane.to_u64()].strip
+        if c.kind is .Attack && !heard.contains(strip) { heard.push(strip) }
+    }
+    heard.sort()
+    assert heard == [0, 1, 2, 3, 4]
+}
+
+test "changing a strip leaves the other instruments of its part and its other settings alone" {
+    let s = doubling()?
+    let strips = strips_of(s)
+    let old = std.bytes.of_str("{\"tracks\": [{\"instrumentId\": \"flute\", \"partId\": \"1\", \"out\": {\"balance\": -0.123456, \"volumeDb\": 2}}, {\"instrumentId\": \"piccolo\", \"partId\": \"1\", \"out\": {\"balance\": 0.5, \"volumeDb\": -9}, \"soloMuteState\": {\"mute\": false, \"solo\": true}}, {\"instrumentId\": \"chord_symbols\", \"partId\": \"1\", \"out\": {\"volumeDb\": -7}}]}")
+    read_mix(old, mut strips)
+    assert [x.volume for x in strips] == [2.0f32, -9.0, 0.0, -7.0, 0.0, 0.0] && strips[1].balance == 50.0 && strips[1].solo
+    strips[0].mute = true
+    let new = mixed(old, s, strips)
+    let again = strips_of(s)
+    read_mix(new, mut again)
+    for i in 0..strips.len() { assert again[i].same_mix(strips[i]) }
+    // Panned finer than the mixer goes.
+    assert std.text.from_utf8(new)?.contains("-0.123456") && std.text.from_utf8(new)?.split("soloMuteState").len() == 3
+}
+
+test "a hidden instrument is silent, also after undo and redo, from whichever tab" {
+    let s = App { bindings: default_bindings() }
+    let _ = s.add_doc("/s/a.mscz", "a", doubling()?)
+    s.on(.PartShow { part: 0 })
+    assert [x.mute for x in s.docs[0].strips] == [true, true, false, true, false, false]
+    do_it(mut s, "action://notation/undo")
+    assert [x.mute for x in s.docs[0].strips] == [false, false, false, false, false, false]
+    do_it(mut s, "action://notation/redo")
+    assert s.docs[0].strips[0].mute && s.docs[0].strips[1].mute && !s.docs[0].strips[2].mute
+    let again = strips_of(s.docs[0].editor.s())
+    read_mix(s.docs[0].mix(), mut again)
+    assert [x.mute for x in again] == [x.mute for x in s.docs[0].strips]
+    // Muting by hand stays when something else is edited.
+    s.on(.Mute { strip: 0 })
+    do_it(mut s, "append-measure")
+    assert !s.docs[0].strips[0].mute && s.docs[0].strips[1].mute
+    for _ in 0..2 { do_it(mut s, "action://notation/undo") }
+    do_it(mut s, "parts")
+    s.on(.Parts { msg: .Pick { ix: 1 } })
+    s.on(.Parts { msg: .Open { all: false } })
+    do_it(mut s, "action://notation/undo")
+    do_it(mut s, "action://notation/redo")
+    assert !s.docs[0].score_strips()[0].mute
+}
+
+test "a mix put back as it was is saved as that" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("studio-mix")?
+        let done: Option<bool> = try mixes_twice(dir.path())
+        dir.close_quiet()
+        assert done == .Some(true)
+    }
+}
+
+priv fn mixes_twice(dir: str) -> bool needs { std.sys.Host } fails { bscore.Failure, std.sys.IoError, LoadError } {
+    let path = std.path.join(dir, "a.mscz")
+    let s = App {}
+    let _ = s.add_doc(path, "a", NewScore { instruments: ["flute"], measures: 1 }.build())
+    for to in [-6.0f32, 0.0] {
+        s.on(.Fader { strip: 0, to })
+        // A copy is not what the project was saved as.
+        s.saved(0, path, .Copy)
+        assert save(mut s.docs[0], path)? is .Written { .. }
+        s.saved(0, path, .SaveAs)
+        let (score, _, audio) = load(path)?
+        let t = App {}
+        let _ = t.add_doc(path, "a", move score)
+        t.docs[0].take_mix(move audio)
+        assert t.docs[0].strips[0].volume == to
+    }
+    true
 }
