@@ -34,7 +34,8 @@ priv struct DelayLine {
     pole: f32
     x: f32 = 0.0
     y: f32 = 0.0
-    shelf: Shelf
+    low: Shelf
+    high: Shelf
 }
 
 @derive(Copy)
@@ -48,22 +49,47 @@ priv struct Shelf {
     w2: f32 = 0.0
 }
 
-// create3BandToneControl4P: the default low and middle reverberation
-// times coincide, so the first shelf is a constant gain. Combine both
-// DC factors with the numerator of the second (4 kHz) shelf.
-priv fn damping(rate: f64, mid: f64, high: f64) -> Shelf {
-    let w = 2.0 * std.f64.PI * std.num.min(0.49, 4000.0 / rate)
-    let a = (high / mid).sqrt()
-    let b = a + 1.0
-    let c = 2.0 * a.sqrt() * w.sin() / 2.0f64.sqrt()
-    let d = (a - 1.0) * w.cos()
+// createHighShelf2P<float>: the angle is double, but A, B and the
+// gain applied to the rounded numerator coefficients are floats.
+priv fn damping(rate: f64, frequency: f64, ratio: f32, gain: f32) -> Shelf {
+    let w = 2.0 * std.f64.PI * frequency / rate
+    let a = ratio.sqrt()
+    let b = (a + 1.0).to_f64()
+    let c = 2.0 * a.sqrt().to_f64() * (w.sin() / 2.0f64.sqrt())
+    let am = (a - 1.0).to_f64()
+    let d = am * w.cos()
     let scale = 1.0 / (b - d + c)
     Shelf {
-        a1: (2.0 * (a - 1.0 - b * w.cos()) * scale).to_f32(), a2: ((b - d - c) * scale).to_f32()
-        b0: (mid * a * (b + d + c) * scale).to_f32()
-        b1: (-2.0 * mid * a * (a - 1.0 + b * w.cos()) * scale).to_f32()
-        b2: (mid * a * (b + d - c) * scale).to_f32()
+        a1: (2.0 * std.f64.fma(-b, w.cos(), am) * scale).to_f32(), a2: ((b - d - c) * scale).to_f32()
+        b0: (a.to_f64() * (b + d + c) * scale).to_f32() * gain
+        b1: (-2.0 * a.to_f64() * std.f64.fma(b, w.cos(), am) * scale).to_f32() * gain
+        b2: (a.to_f64() * (b + d - c) * scale).to_f32() * gain
     }
+}
+
+// Default ag_gain from ReverbProcessor::calculateTailParams at 44100 Hz,
+// generated in DELAY_SAMPLES order with Studio's single-precision expf
+// (delay_time * decay_per_sample_h * 0.5f). Rounding exp(double) instead
+// changes the seventh line's pole by three ulps throughout the feedback.
+priv const FEEDBACK_GAIN: [f32; 24] = [
+    0.960958421, 0.959226668, 0.957679868, 0.956044793,
+    0.954050183, 0.952240527, 0.950524449, 0.948361278,
+    0.946292877, 0.944049656, 0.941990614, 0.939311683,
+    0.936907172, 0.934508801, 0.931851089, 0.929112792,
+    0.926294565, 0.922783852, 0.920159519, 0.917107224,
+    0.913718045, 0.910341382, 0.90671891, 0.903282404,
+]
+
+// onePoleCoeffsLowpass1Point<float>: round g², the root and g*root
+// separately. The algebraically rationalized form loses these roundings.
+priv fn feedback_pole(cw: f64, gain: f32) -> f32 {
+    let g = std.num.min(0.9999f32, gain)
+    let g2 = g * g
+    let root = (std.f64.fma(-cw, cw, 1.0) * (1.0 - g2).to_f64()).sqrt().to_f32()
+    let numerator = std.f64.fma(1.0 - cw, g2.to_f64(), -(g * root).to_f64())
+    let denominator = (2.0 * g2 - 1.0).to_f64() - cw
+    if denominator == 0.0 { return 0.5 } // removable singularity at cw = 2g² - 1
+    (numerator / denominator).to_f32()
 }
 
 priv fn mod_delay(mut line: DelayLine, shift: f32) {
@@ -83,23 +109,27 @@ pub fn room(rate: u32, send: f32 = REVERB_SEND) -> Room {
     let hz = rate.to_f64()
     let size = ring_size(0.042 * hz)
     let input_size = ring_size(0.121 * hz)
-    let scale = 0.8f32 * rate.to_f32() / 44100.0
-    let decay = 0.001f64.ln() / (2.2 * hz)
+    let scale = (0.8f32.to_f64() * hz / 44100.0).to_f32()
+    let decay = 0.001f32.ln() / (2.2 * hz).to_f32()
+    let treble = decay / (60.0f32 * 0.01)
     let lines = Vec.with_capacity<DelayLine>(24)
-    let angle = 2.0 * std.f64.PI / 24.0
-    let cw = (2.0 * std.f64.PI * std.num.min(0.49, 8000.0 / hz)).cos()
+    let angle = (2.0 * std.f64.PI / 24.0).to_f32()
+    let cw = (2.0 * std.f64.PI * 8000.0 / hz).cos()
     for i in 0..24 {
         let base = DELAY_SAMPLES[i] * scale
-        let mid = (base.to_f64() * decay).exp()
-        let high = (base.to_f64() * decay / 0.6).exp()
-        // onePoleCoeffsLowpass1Point, rationalized at 2*g^2 = 1+cos(w).
-        let root = ((1.0 - cw * cw) * (1.0 - high)).sqrt()
-        let g = high.sqrt()
-        let pole = g * (1.0 - cw) / (g * (1.0 - cw) + root)
-        let phase = angle * i.to_f64()
+        let mid = (base * decay).to_f64().exp().to_f32()
+        let high = (base * treble).to_f64().exp().to_f32()
+        let gain = match rate {
+            11025 | 22050 | 44100 | 88200 | 176400 | 352800 => FEEDBACK_GAIN[i]
+            _ => (base * treble * 0.5).to_f64().exp().to_f32()
+        }
+        let phase = angle * i.to_f32()
+        // create3BandToneControl4P splits the DC gain across both
+        // stages. Even the nominally flat shelf accumulates DF2 state.
         let line = DelayLine {
-            base, sin: phase.sin().to_f32(), cos: phase.cos().to_f32()
-            pole: pole.to_f32(), shelf: damping(hz, mid, high)
+            base, sin: phase.to_f64().sin().to_f32(), cos: phase.to_f64().cos().to_f32(), pole: feedback_pole(cw, gain)
+            low: damping(hz, 400.0, 1.0, mid.sqrt())
+            high: damping(hz, 4000.0, high / mid, mid.sqrt())
         }
         mod_delay(mut line, 0.0)
         lines.push(move line)
@@ -110,25 +140,31 @@ pub fn room(rate: u32, send: f32 = REVERB_SEND) -> Room {
     let offsets: [u64; 360] = [0; 360]
     for i in 0..360 { offsets[i] = ((VELVET_MS[i] * 0.001).to_f64() * hz + 0.5).to_u64() }
     Room {
-        send, late: (0.1 / (lines[0].base.to_f64() * decay).exp()).to_f32()
+        send, late: 0.1 * (1.0 / (lines[0].base * decay).to_f64().exp().to_f32())
         pre: (hz * 0.010 + 0.5).to_u64(), early, offsets, lines, size, input_size
-        increment: (2.0 * std.f64.PI * 32.0 / hz).to_f32(), depth: 0.00016 * rate.to_f32()
+        increment: (2.0 * std.f64.PI * 32.0 / hz).to_f32(), depth: ((0.2f32 * 0.8 * 0.001).to_f64() * hz).to_f32()
         input: Vec.filled(input_size * 2, 0.0), delays: Vec.filled(size * 24, 0.0), velvet: Vec.filled(size * 24, 0.0)
     }
 }
 
 @inline
+priv fn Shelf.process(mut s: Shelf, x: f32) -> f32 {
+    let y = x * s.b0 + s.w1
+    s.w1 = x * s.b1 - y * s.a1 + s.w2
+    s.w2 = x * s.b2 - y * s.a2
+    y
+}
+
+@inline
 priv fn read_delay(mut line: DelayLine, x0: f32, x1: f32) -> f32 {
     // First-order all-pass interpolation followed by the feedback-top
-    // low-pass and the transposed direct-form II damping shelf.
-    let sample = x0 + line.fraction * (x1 - line.last)
+    // low-pass and both transposed direct-form II damping shelves.
+    let sample = std.f32.fma(line.fraction, x1 - line.last, x0)
     line.last = sample
     line.y = line.pole * sample + line.pole * line.x - (2.0 * line.pole - 1.0) * line.y
     line.x = sample
-    let y = line.y * line.shelf.b0 + line.shelf.w1
-    line.shelf.w1 = line.y * line.shelf.b1 - y * line.shelf.a1 + line.shelf.w2
-    line.shelf.w2 = line.y * line.shelf.b2 - y * line.shelf.a2
-    y
+    let low = line.low.process(line.y)
+    line.high.process(low)
 }
 
 // Clear the effect's history without rebuilding its delay tables or
@@ -144,8 +180,10 @@ fn Room.reset(mut r: Room) {
         line.last = 0.0
         line.x = 0.0
         line.y = 0.0
-        line.shelf.w1 = 0.0
-        line.shelf.w2 = 0.0
+        line.low.w1 = 0.0
+        line.low.w2 = 0.0
+        line.high.w1 = 0.0
+        line.high.w2 = 0.0
         mod_delay(mut line, 0.0)
     }
 }
@@ -168,18 +206,18 @@ fn process_room(mut r: Room, mut audio: [f32], keep_dry: bool) {
             r.input[start + (head & input_mask)] = audio[2*frame + side] * r.send
             let gains: [f32; 4] = [1.0,0.4,0.16,0.064]
             for k in 0..4 {
-                early[side] += gains[k] * r.input[start + ((pre - r.early[2*k + side]) & input_mask)]
+                early[side] = std.f32.fma(gains[k], r.input[start + ((pre - r.early[2*k + side]) & input_mask)], early[side])
             }
-            input[side] = r.input[start + (pre & input_mask)] + early[side] * 0.1
+            input[side] = std.f32.fma(early[side], 0.1, r.input[start + (pre & input_mask)])
         }
         if r.count >= 32 {
             r.count = 0
             r.phase += r.increment
             if r.phase > 2.0 * std.f32.PI { r.phase -= 2.0 * std.f32.PI }
-            let a = r.phase.sin() * r.depth
-            let b = r.phase.cos() * r.depth
+            let a = r.phase.to_f64().sin().to_f32() * r.depth
+            let b = r.phase.to_f64().cos().to_f32() * r.depth
             for line in mut r.lines {
-                let shift = b * line.sin + a * line.cos
+                let shift = std.f32.fma(b, line.sin, a * line.cos)
                 mod_delay(mut line, shift)
             }
         } else { r.count += 1 }
@@ -195,7 +233,7 @@ fn process_room(mut r: Room, mut audio: [f32], keep_dry: bool) {
             // Each line's output uses its own 15-tap velvet sequence.
             r.velvet[start + (head & mask)] = x
             let wet: f32 = 0.0
-            for j in i*15..i*15+15 { wet += r.velvet[start + ((now - r.offsets[j]) & mask)] * VELVET_GAIN[j] }
+            for j in i*15..i*15+15 { wet = std.f32.fma(r.velvet[start + ((now - r.offsets[j]) & mask)], VELVET_GAIN[j], wet) }
             // vectorops.h: vo::subtract(a, b) writes b - a, despite
             // the opposite order in _processLines' comments. Each new
             // quartet therefore negates the previous partial sum.
@@ -213,6 +251,15 @@ fn process_room(mut r: Room, mut audio: [f32], keep_dry: bool) {
         audio[2*frame + 1] += (sum[1] - sum[0]) * r.late + early[1] * 0.1
         r.cursor += 1
     }
+}
+
+test "ReverbProcessor::calculateTailParams: 44.1 kHz default gain, one-pole and damping stages" {
+    let r = room(44100)
+    let line = r.lines[6]
+    assert r.late.to_bits() == 1037488935 && r.depth.to_bits() == 1088539331
+    assert line.pole.to_bits() == 1059686798
+    assert line.low.b0.to_bits() == 1064850134 && line.low.b1.to_bits() == 3220066905
+    assert line.high.b0.to_bits() == 1064327113 && line.high.b1.to_bits() == 3213991063
 }
 
 test "MuseFX: the 24-line feedback matrix preserves energy and orthogonality" {
