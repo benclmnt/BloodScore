@@ -8,6 +8,7 @@ priv struct Region {
     rate: u32
     addresses: Addresses
     mode: i64
+    loop_floor: f64 = NOISE_FLOOR
     exclusive: i64
     root_cents: f64
     tune: f64
@@ -64,21 +65,43 @@ priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64, mod_sta
     }
 }
 
+// fluid_synth_t::gain is float even in Studio's double DSP build.
+priv const SYNTH_GAIN: f32 = 4.8
+priv const NOISE_FLOOR: f64 = 2.0e-7
+
+// fluid_voice_optimize_sample: measure the original loop once, in the
+// 24-bit units of fluid_rvoice_get_sample. A silent loop has peak 1.
+priv fn loop_floor(wave: [i16], a: Addresses) -> f64 {
+    if a.loop_start < 0 || a.loop_end > wave.len().to_i64() || a.loop_start >= a.loop_end { return NOISE_FLOOR }
+    let peak: i32 = 1
+    for i in a.loop_start.to_u64()..a.loop_end.to_u64() {
+        peak = std.num.max(peak, wave[i].to_i32().abs() * 256)
+    }
+    NOISE_FLOOR / (peak.to_f64() / 8388607.0)
+}
+
 pub fn Bank.prepare(bank: Bank, preset: u64) -> Patch fails { Error } {
     let patch = Patch {}
     let waves: Map<u64,u64> = Map.new()
+    let floors: Vec<f64> = []
     let scratch: Vec<Modulator> = []
     for layer in bank.layers(preset)? {
         let id = layer.sample_id()
         let wave = if waves.lookup(id) is .Some(index) { index } else {
             let index = patch.waves.len()
             patch.waves.push(bank.pcm(id)?)
+            floors.push(0.0)
             waves.insert(id, index)
             index
         }
         let first = patch.mods.len()
         let controls = layer_mods(bank, layer, mut patch.mods, mut scratch)
-        patch.regions.push(bank.make_region(layer, wave, patch.waves[wave].len().to_i64(), first, patch.mods.len(), controls)?)
+        let r = bank.make_region(layer, wave, patch.waves[wave].len().to_i64(), first, patch.mods.len(), controls)?
+        if r.mode == 1 {
+            if floors[wave] == 0.0 { floors[wave] = loop_floor(patch.waves[wave], r.addresses) }
+            r.loop_floor = floors[wave]
+        }
+        patch.regions.push(move r)
     }
     patch
 }
@@ -93,6 +116,7 @@ priv enum Gate { Key, Sustain, Sostenuto }
 priv struct Voice {
     patch: u64
     slot: u64
+    bus: u64 = 0
     channel: u8
     key: u8
     order: u64
@@ -118,10 +142,12 @@ priv struct Voice {
     mod_filter: f64
     last_cutoff: i64 = -1
     attenuation: f64
+    max_gain: f64
+    loop_floor: f64
     last_cb: i32 = -1
     level: f64 = 0.0
     pan: f64
-    last_pan: i32 = -501
+    last_pan: i32 = NEW_PAN
     left: Side = Side {}
     right: Side = Side {}
     volume: Envelope
@@ -148,7 +174,7 @@ pub fn attenuation_gain(value: u8) -> f32 {
 
 // fluid_cb2amp uses an integer centibel table with no gain above unity.
 priv fn cb_gain(cb: f64) -> f64 {
-    if cb <= 0.0 { 1.0 } else if cb >= 1441.0 { 0.0 } else { std.f64.pow(10.0, -cb.trunc() / 200.0) }
+    if cb <= 0.0 { 1.0 } else if cb >= CB2AMP.len().to_f64() { 0.0 } else { CB2AMP[cb.to_u64()] }
 }
 
 priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8, key: u8, velocity: u8, rate: u32, order: u64, cents: f64) -> Voice {
@@ -163,6 +189,12 @@ priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8
     let window = sample_window(r.addresses, mods)
     let mode = if window.loop_end - window.loop_start >= 2 { r.mode } else { 0 }
     let phase = if (mode == 1 || mode == 3) && window.start >= window.loop_end { window.loop_start } else { window.start }
+    // fluid_voice_get_lower_boundary_for_attenuation: the keyboard and
+    // generator contributions are fixed. Live unipolar CC7/11 sources
+    // can decrease attenuation only as far as their minimum contribution.
+    let attenuation = r.attenuation + mods[48]
+    let minimum = attenuation + std.num.min(0, r.controls.volume).to_f64() + std.num.min(0, r.controls.expression).to_f64()
+    let contained = window.loop_start.to_i64() >= r.addresses.loop_start && window.loop_end.to_i64() <= r.addresses.loop_end
     Voice {
         patch, slot, channel, key, order, exclusive: r.exclusive, phase: phase << 32, window, mode, pitch, root_hz
         done: window.start + 1 == window.end
@@ -175,7 +207,8 @@ priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8
         mod_pitch: std.num.clamp(r.mod_pitch.to_f64() + mods[7], -12000.0, 12000.0)
         lfo_filter: std.num.clamp(r.lfo_filter.to_f64() + mods[10], -12000.0, 12000.0)
         lfo_volume: std.num.clamp(r.lfo_volume.to_f64() + mods[13], -960.0, 960.0)
-        attenuation: r.attenuation + mods[48], pan: r.pan + mods[17]
+        attenuation, pan: r.pan + mods[17], max_gain: cb_gain(std.num.min(1440.0, minimum))
+        loop_floor: if contained { r.loop_floor } else { NOISE_FLOOR }
         filter: LowPass { a1: 0.0, a2: 0.0, b1: 0.0 }, rate
         cutoff: r.cutoff.to_f64() + mods[8], resonance: r.resonance.to_f64() + mods[9]
         mod_filter: std.num.clamp(r.mod_filter.to_f64() + mods[11], -12000.0, 12000.0)
@@ -192,9 +225,8 @@ priv fn Side.advance(mut side: Side, position: i32, changed: bool) {
     side.from = side.target
     if changed {
         // fluid_pan: index the 1002-element table by whole pan units.
-        let gain = if position >= 500 { 1.0 } else { ((position + 500).to_f64() * std.f64.HALF_PI / 1001.0).sin() }
-        // fluid_synth_t::gain is float even in Studio's double DSP build.
-        side.target = gain * 4.8f32.to_f64() / 32768.0
+        let gain = if position >= 500 { 1.0 } else { PAN[(position + 500).to_u64()] }
+        side.target = gain * SYNTH_GAIN.to_f64() / 32768.0
     }
     side.delta = (side.target - side.from) / BLOCK.to_f64()
 }
@@ -205,7 +237,12 @@ priv fn Voice.advance(mut v: Voice, controls: LiveControls, level: ChannelMix) {
     // but neither envelope nor a mode-3 sample exits sustain until then.
     if v.minimum_blocks > 0 { v.minimum_blocks -= 1 } else { v.releasing = v.has_noteoff }
     let value = advance_env(mut v.volume, v.releasing, true, -v.lfo.value * v.lfo_volume)
-    if v.releasing && value <= 0.0 { v.done = true; return }
+    // fluid_rvoice_calc_amp: once past attack the envelope can only
+    // drop. Test the linear envelope, not this block's logarithmic gain.
+    if v.volume.elapsed != 0 && !attacking(v.volume) {
+        let floor = if v.looping { v.loop_floor } else { NOISE_FLOOR }
+        if v.max_gain * value < floor / SYNTH_GAIN.to_f64() { v.done = true; return }
+    }
     let lfo = advance_lfo(mut v.lfo)
     let vibrato = advance_lfo(mut v.vibrato)
     let attenuation = -lfo * v.lfo_volume
@@ -263,6 +300,7 @@ priv fn cubic(wave: [i16], i: u64, x: f64, start: u64, lo: u64, hi: u64, wrap: b
 
 @derive(Copy)
 priv struct ChannelMix {
+    pool: u64 = 0
     left: f32 = 1.0
     right: f32 = 1.0
     bend_cents: f64 = 0.0
@@ -320,8 +358,16 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f6
     }
 }
 
+// fluid_rvoice_reset clears the envelope and filter, but not the output
+// buffers' current_amp. The next attack on the same synthesis slot ramps
+// from the old pan, not silence. Keep the slots separate from the packed
+// list of sounding voices; an idle slot only needs its last pan index.
+priv const NEW_PAN: i32 = -501
+priv const IN_USE: i32 = 501
+
 pub struct Player {
     priv rate: u32
+    priv buses: Vec<i32>
     priv limit: u64
     priv voices: Vec<Voice>
     priv patches: Vec<Patch> = []
@@ -332,7 +378,30 @@ pub struct Player {
 
 pub fn Player.new(rate: u32, polyphony: u64) -> Player {
     assert rate > 0 && polyphony > 0
-    Player { rate, limit: polyphony, voices: Vec.with_capacity(polyphony), levels: Vec.filled(256, ChannelMix {}) }
+    Player { rate, limit: polyphony, voices: Vec.with_capacity(polyphony), buses: Vec.filled(polyphony, NEW_PAN), levels: Vec.filled(256, ChannelMix {}) }
+}
+
+// Each score instrument has its own FluidSynth, shared by its articulation
+// channels. Reserve independent slots during scheduling, never on attack.
+fn Player.set_pool(mut player: Player, channel: u8, sequence: u8) {
+    let base = sequence.to_u64() * player.limit
+    player.levels[channel.to_u64()].pool = base
+    while player.buses.len() < base + player.limit { player.buses.push(NEW_PAN) }
+}
+
+// fluid_synth_alloc_voice_LOCAL takes the first available synthesis slot.
+priv fn Player.start_voice(mut player: Player, move v: Voice) {
+    let bus = player.levels[v.channel.to_u64()].pool
+    while player.buses[bus] == IN_USE { bus += 1 }
+    let pan = player.buses[bus]
+    player.buses[bus] = IN_USE
+    v.bus = bus
+    if pan != NEW_PAN {
+        v.last_pan = pan
+        v.left.advance(-pan, true)
+        v.right.advance(pan, true)
+    }
+    player.voices.push(move v)
 }
 
 /// Sets a channel's gain (1 is unity) on each side, for sounding voices too.
@@ -381,7 +450,11 @@ priv fn Voice.note_off(mut v: Voice, level: ChannelMix) {
 
 /// CC120 kills sound immediately, CC123 releases keys through the pedal.
 pub fn Player.stop_channel(mut player: Player, channel: u8, immediate: bool) {
-    if immediate { player.voices.retain { v => v.channel != channel }; return }
+    if immediate {
+        for v in player.voices { if v.channel == channel { player.buses[v.bus] = v.last_pan } }
+        player.voices.retain { v => v.channel != channel }
+        return
+    }
     let level = player.levels[channel.to_u64()]
     for v in mut player.voices {
         if v.channel == channel { v.note_off(level) }
@@ -389,7 +462,10 @@ pub fn Player.stop_channel(mut player: Player, channel: u8, immediate: bool) {
 }
 
 /// Cuts every voice off.
-pub fn Player.silence(mut player: Player) { player.voices.clear() }
+pub fn Player.silence(mut player: Player) {
+    player.voices.clear()
+    for bus in mut player.buses { bus = NEW_PAN }
+}
 
 pub fn Player.install(mut player: Player, move patch: Patch) -> u64 {
     let index = player.patches.len()
@@ -425,7 +501,8 @@ pub fn Player.attack(mut player: Player, patch: u64, channel: u8, key: u8, veloc
             let victim = for j in 0..player.voices.len() {
                 if player.voices[j].has_noteoff { break j }
             } else { 0 }
-            let .Some(_) = player.voices.try_remove(victim) else { return }
+            let .Some(old) = player.voices.try_remove(victim) else { return }
+            player.buses[old.bus] = old.last_pan
         }
         // fluid_synth_kill_by_exclusive_class_LOCAL: a closed hi-hat
         // chokes an earlier open one, never another layer of this hit.
@@ -438,7 +515,8 @@ pub fn Player.attack(mut player: Player, patch: u64, channel: u8, key: u8, veloc
                 old.has_noteoff = true
             }
         }
-        player.voices.push(voice(r, player.patches[patch].mods, patch, i, channel, key, velocity, player.rate, order, cents))
+        let v = voice(r, player.patches[patch].mods, patch, i, channel, key, velocity, player.rate, order, cents)
+        player.start_voice(move v)
     }
 }
 
@@ -461,6 +539,7 @@ fn Player.mix_buses(mut player: Player, mut stereo: [f32], mut aux: [f32]) {
         let sent = if aux.is_empty() { 0 } else { n }
         for v in mut player.voices {
             v.mix(player.patches[v.patch], player.levels[v.channel.to_u64()], mut dry[0..n], mut wet[0..sent])
+            if v.done { player.buses[v.bus] = v.last_pan }
         }
         for i in 0..n { stereo[at+i] += dry[i].to_f32() }
         for i in 0..sent { aux[at+i] += wet[i].to_f32() }
