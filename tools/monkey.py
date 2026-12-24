@@ -18,7 +18,9 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STUDIO = os.environ.get('STUDIO', ROOT + '/app/studio/studio')
-SECONDS = 240
+SECONDS = 60
+# A run takes a fraction of a second, so while a hang is cut down this is long enough.
+HANGS = 10
 OUTSIDE = re.compile(r'(file-|quit|restart|fullscreen|online|help|about|report|ask|play|stop|rewind|record|midi|check-update|print|manage|preference'
                      r'|revert|factory|open|dev|diagnostic|dock|show-cloud|leave|community|load-style|save-style|add-image|copy-lyrics|pause$|loop'
                      r'|metronome|countin|palette-search|find$)')
@@ -72,13 +74,13 @@ def sequence(seed, length, codes, audit):
     return out
 
 
-def run(score, steps, audit):
+def run(score, steps, audit, seconds=SECONDS):
     """What went wrong, or None."""
     if audit:
         steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 3 + ['audit']
     with tempfile.TemporaryDirectory() as home:
         try:
-            p = subprocess.run([STUDIO, '--shot', home + '/shot.png', '--do', ','.join(steps), score], capture_output=True, text=True, timeout=SECONDS
+            p = subprocess.run([STUDIO, '--shot', home + '/shot.png', '--do', ','.join(steps), score], capture_output=True, text=True, timeout=seconds
                                , env=dict(os.environ, HOME=home))
         except subprocess.TimeoutExpired:
             return 'hangs'
@@ -96,12 +98,13 @@ def kind(error):
 
 
 def shrink(score, steps, want, audit):
+    seconds = HANGS if want == 'hangs' else SECONDS
     size = max(1, len(steps) // 2)
     while True:
         i = 0
         while i < len(steps):
             fewer = steps[:i] + steps[i + size:]
-            if kind(run(score, fewer, audit)) == want:
+            if kind(run(score, fewer, audit, seconds)) == want:
                 steps = fewer
             else:
                 i += size
@@ -130,8 +133,7 @@ def main():
     print(f'{last - first} runs, {sum(map(len, found.values()))} failed in {len(found)} ways', flush=True)
     for want, runs in found.items():
         seed, score, steps = min(runs, key=lambda x: len(x[2]))
-        if want != 'hangs':
-            steps = shrink(score, steps, want, audit)
+        steps = shrink(score, steps, want, audit)
         print(f"{len(runs)}x {want}\n   seed {seed}, {score}\n   {','.join(steps)}", flush=True)
     sys.exit(1 if found else 0)
 
