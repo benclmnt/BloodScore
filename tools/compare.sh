@@ -135,6 +135,11 @@ one() {
             ok=0
           fi
         fi
+        # Last digits only (the user's choice: MuseScore takes macOS's sin/cos/atan, which round wrongly on 1-2% of
+        # inputs; ours round correctly on every platform): passes, marked, so it never reads as exact.
+        if [ $ok = 0 ] && python3 -I "$ROOT/tools/drawdiff.py" --within "$TOL" "$REF/$name.json" "$CUR/$name.json" > "$DIFF/$name.within"; then
+          ok=2
+        fi
       fi ;;
     *)
       while IFS= read -r r; do
@@ -142,7 +147,7 @@ one() {
         [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && show_diff "$r" "$c" "$DIFF/$(basename "$r").diff"; }
       done <<< "$ro" ;;
   esac
-  if [ $ok = 1 ]; then echo "PASS $name"; else echo "FAIL $name"; fi
+  case $ok in 1) echo "PASS $name" ;; 2) echo "PASS $name (within $TOL)" ;; *) echo "FAIL $name" ;; esac
 }
 
 main() {
@@ -162,5 +167,6 @@ main() {
   [ "$fail" = 0 ]
 }
 export DDCOMP="$ROOT/app/ddcomp/ddcomp" COMPARATOR="${COMPARATOR:-ddcomp}"
+TOL=0.001   # drawdata: coordinates may differ by this much in page units (a page is ~3000 wide), see one()
 set_dirs() { local d="$FMT${FLAGS// /}"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$d"; DIFF="$ROOT/out/diff/$d"; }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit; fi

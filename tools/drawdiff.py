@@ -11,6 +11,8 @@ is compared with its absolute position, font, pen and brush:
   exact     every primitive has a counterpart within TOL (default 0.02 units; a page is about 3000 wide)
 -v N prints the first N unmatched primitives of each score. --dump FILE.json lists what a drawdata file draws, in order.
 --check REF.json CUR.json is compare.sh's additional page-coordinate gate (no tolerance).
+--within TOL REF.json CUR.json is its last-digit gate: same primitives, coordinates within TOL (the user's choice for the
+last digits of trigonometry, where MuseScore takes macOS's sin/cos/atan and we round correctly on every platform).
 """
 import argparse, collections, hashlib, json, multiprocessing, os, subprocess, sys, tempfile
 
@@ -134,6 +136,27 @@ def check(ref, cur):
     return a == b
 
 
+def within(ref, cur, tol):
+    """compare.sh's last-digit gate, for when MuseScore's comparator fails: the same primitives (kind, glyph, font, pen,
+    brush, page) in the same numbers, and every coordinate within TOL of its counterpart in page coordinates."""
+    def prims(path):
+        with open(path) as f:
+            return [(key, tuple(xy)) for key, xy, _, _ in primitives(json.load(f))]
+    a, b = prims(ref), prims(cur)
+    exact = collections.Counter(a) & collections.Counter(b)   # pair what is identical first: the rest is small
+    rest = lambda ps: list((collections.Counter(ps) - exact).elements())
+    ra, rb = rest(a), rest(b)
+    if len(ra) != len(rb):
+        print("different numbers of primitives:", len(ra), "vs", len(rb), "after", sum(exact.values()), "identical")
+        return False
+    left = unmatched(ra, rb, tol)
+    for p, q in left[:20]:
+        print("-", show(p, q))
+    if not left:
+        print(len(ra), "primitives differ by at most", tol, "(", sum(exact.values()), "identical )")
+    return not left
+
+
 def compare(job):
     name, tol, verbose = job
     try:
@@ -156,10 +179,14 @@ def main():
     ap.add_argument("-t", type=float, default=0.02)
     ap.add_argument("--dump", metavar="JSON")
     ap.add_argument("--check", nargs=2, metavar=("REF", "CUR"))
+    ap.add_argument("--within", nargs=3, metavar=("TOL", "REF", "CUR"))
     ap.add_argument("--reuse", action="store_true", help="compare the output of the last run")
     args = ap.parse_args()
     if args.check:
         sys.exit(0 if check(*args.check) else 1)
+    if args.within:
+        tol, ref, cur = args.within
+        sys.exit(0 if within(ref, cur, float(tol)) else 1)
     if args.dump:
         for p in primitives(json.load(open(args.dump))):
             print("%4d %s" % (p[2], show(p, None)))
