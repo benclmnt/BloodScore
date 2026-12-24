@@ -282,7 +282,7 @@ def rtl_features(font):
                 split[g] = pair
             for g, values in getattr(sub, 'ligatures', {}).items():
                 for lig in values:
-                    assert 1 <= len(lig.Component) <= 2
+                    assert 1 <= len(lig.Component) <= 3
                     ligs[g, *lig.Component] = lig.LigGlyph
     return forms, split, ligs
 
@@ -295,16 +295,19 @@ def rtl_tables(features, idx, pack):
     return (table((g, *(alts.get(i, g) for i in (1, 2, 3))) for g, alts in forms.items())
             + table((g, *pair) for g, pair in split.items())
             + table((*key, g) for key, g in ligs.items() if len(key) == 2)
-            + table((*key, g) for key, g in ligs.items() if len(key) == 3))
+            + table((*key, g) for key, g in ligs.items() if len(key) == 3)
+            + table((*key, g) for key, g in ligs.items() if len(key) == 4))
 
 
-def mark_tables(font, pack, signed):
+def mark_tables(font, pack):
     """GPOS mark-to-base and mark-to-mark. Preserve lookup order: FreeSerif's
     Cyrillic mark-to-base can override an earlier mark-to-mark attachment.
     Keep shared anchor classes rather than materializing all pairs.
     """
     def anchor(a):
-        return signed(a.XCoordinate, 2, 1) + signed(a.YCoordinate, 2, 1)
+        # Only differences are read. Bias the 12-bit coordinates to
+        # cover the full range of the faces, including Arial (-870..2730).
+        return pack(a.XCoordinate + 1024, 2) + pack(a.YCoordinate + 1024, 2)
 
     # A Common-only run uses DFLT, not the script of an adjacent text
     # item. In FreeSerif, DFLT enables musical mkmk but latn does not.
@@ -314,7 +317,11 @@ def mark_tables(font, pack, signed):
             masks[id(lookup)] |= 1 << i
     tables = []
     for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, set(MARK_SCRIPTS)):
-        assert lookup.LookupType in (4, 6) and lookup.LookupFlag in (0, 1, 257)
+        # Arial also has contextual positioning and mark-to-ligature
+        # lookups. Neither encodes a direct (parent, mark) anchor pair.
+        if lookup.LookupType in (5, 8):
+            continue
+        assert lookup.LookupType in (4, 6) and lookup.LookupFlag & 0xff in (0, 1, 7)
         stacked = lookup.LookupType == 6
         for sub in lookup.SubTable:
             if stacked:
@@ -605,14 +612,16 @@ def generate(module, fonts, pack, signed):
     bidi_codes = {*range(0x202a, 0x202f), *range(0x2066, 0x206a), 0x2029, 0x061c}
     paths = list(bundled_faces(module, fonts))
     assert len(paths) == 29
-    # Optional fonts requested by StaffType's custom tablature text styles.
+    # Optional system fonts used by tablature and legacy text styles.
     # Generate design metrics only; the user supplies the font at export.
     supplemental = Path('/System/Library/Fonts/Supplemental')
     bundled = len(paths)
-    for filename in ['Wingdings.ttf', 'Comic Sans MS.ttf', 'Comic Sans MS Bold.ttf']:
-        file = supplemental / filename
+    for filename in ['Wingdings', 'Comic Sans MS', 'Comic Sans MS Bold',
+                     'Arial', 'Arial Bold', 'Arial Italic', 'Arial Bold Italic']:
+        file = supplemental / (filename + '.ttf')
         font = TTFont(file)
-        paths.append((font['name'].getBestFamilyName(), 'true' if font['head'].macStyle & 1 else '', '', file))
+        style = font['head'].macStyle
+        paths.append((font['name'].getBestFamilyName(), 'true' if style & 1 else '', 'true' if style & 2 else '', file))
     # CoreText cascades observed in Studio PDFs (not the standalone Qt
     # application's cascade). Only retain the selected blocks, not entire
     # fallback families or their unrelated OpenType features.
@@ -701,7 +710,12 @@ def generate(module, fonts, pack, signed):
         liga = {} if fallback else ligatures(font, cmap)
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
-        idx = {g: i for i, (_, g) in enumerate(entries)}
+        # Prefer the ordinary character over its presentation-form alias:
+        # in Arial U+0644 and U+FEDD share a glyph. Arabic joining looks
+        # up the nominal row before the required ligatures run.
+        idx = {}
+        for i, (_, g) in enumerate(entries):
+            idx.setdefault(g, i)
         extra = set(liga.values()) | set(kana.values())
         rtl = () if fallback else rtl_features(font)
         # A direction override or RLM can reorder even a purely Latin
@@ -793,7 +807,7 @@ def generate(module, fonts, pack, signed):
             if name == 'Petaluma Script':
                 context += ', hiragino: true'
             blob += rtl_tables(rtl, idx, pack)
-        marks = '' if fallback else mark_tables(font, pack, signed)
+        marks = '' if fallback else mark_tables(font, pack)
         if marks:
             assert name not in ('Campania', 'Leland Text')
             context += f', marks: {len(blob)}'
