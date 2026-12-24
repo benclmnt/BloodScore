@@ -14,7 +14,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import ASSETS, DENSE_BLOCKS, KOREAN_MEMBER, KOREAN_UI, cascade, is_text_face
+from symbol_cascade import ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_MEMBER, KOREAN_UI, cascade, is_text_face
 
 
 def lookups(font, table, features, scripts=None):
@@ -266,6 +266,7 @@ def script_runs(codes, pack):
             last = ident
     lines = [f'priv const SCRIPT_RUNS: str = r"{"".join(result)}"',
              f'priv const SCRIPT_HANGUL: u8 = {scripts["Hang"]}',
+             f'priv const SCRIPT_HEBREW: u8 = {scripts["Hebr"] | 128}',
              'priv fn mark_script(script: u8) -> u64 {', '    match script & 127 {']
     for i, tag in enumerate(MARK_SCRIPTS[1:], 1):
         lines.append(f'        {scripts[tag.title()]} => {1 << i},')
@@ -840,7 +841,7 @@ def generate(module, fonts, pack, signed):
         decompose.update(decompositions(cmap))
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         combining.update(classes_for_face)
-        kern = kern_pairs(font) if not fallback or korean_ui else []
+        kern = kern_pairs(font) if not fallback or korean_ui or postscript[-1] == HEBREW_UI else []
         liga = {} if fallback else ligatures(font, cmap)
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
@@ -967,6 +968,8 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         if korean_ui:
             lines.append(f'priv const UI_KOREAN_GLYPHS: u64 = {len(entries)}')
+        if postscript[-1] == HEBREW_UI:
+            lines.append(f'priv const UI_HEBREW_GLYPHS: u64 = {len(entries)}')
         if ident in instances:
             # Reuse cmap, glyph classes, GSUB and GPOS of the base face.
             # Only advances (in half units) and boxes change. Index by gid

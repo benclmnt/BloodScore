@@ -25,9 +25,11 @@ PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
 EAST_ASIAN = (range(0x3001, 0x3100), range(0x3131, 0x318f), range(0xff01, 0xfff0))
 DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
+HEBREW_UI = '.SFHebrew-Regular'
 KOREAN_UI = '.AppleKoreanFont-Regular'
 KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
-BLOCKS = (*ALPHABETS, PUNCTUATION[1], SYMBOLS[1], *EAST_ASIAN)
+HEBREW = (range(0x591, 0x600),)
+BLOCKS = (*ALPHABETS, *HEBREW, PUNCTUATION[1], SYMBOLS[1], *EAST_ASIAN)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -91,7 +93,7 @@ def system_faces(root):
                      'ヒラギノ角ゴシック W6.ttc', 'ヒラギノ明朝 ProN.ttc', 'Supplemental/Apple Chancery.ttf',
                      'Supplemental/Arial Unicode.ttf', 'AppleSDGothicNeo.ttc', 'MuktaMahee.ttc',
                      'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
-                     'Supplemental/Songti.ttc', 'NotoNastaliq.ttc'):
+                     'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -162,7 +164,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
-    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (EAST_ASIAN, (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn'))]:
+    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (HEBREW, (*SIGNS, 'Lo', 'Mn')),
+                               (EAST_ASIAN, (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn'))]:
         for i, row in probe(mscore, primary, blocks, categories):
             # Keep destinations outside the input block for recover_aliases:
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
@@ -191,28 +194,40 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
             selected[name].update(block)
             if script == 'hangul':
                 selected[name].update(range(0x1100, 0x1200))  # Conjoining jamo
-    # Common symbols that aren't in the Korean UI face also have a
-    # script-specific cascade. Keep them in a Hangul item by starting
-    # the label with a syllable, without changing the Latin probes.
-    # Request a missing family, not .AppleSystemUIFont by name: the
-    # latter leaves Common punctuation on SFNS even in a Hangul run.
-    korean = {i: ('Missing Korean Probe', *primary[i][1:]) for i in dense['hangul'][KOREAN_UI]}
+    # A missing family uses the script UI face and its own cascade for
+    # Common characters. Start each probe with a strong letter; requesting
+    # .AppleSystemUIFont by name instead keeps punctuation on SFNS.
     korean_base = (max(primary) // 4 + 1) * 4
-    assert korean_base + 3 < 256
+    hebrew_base = korean_base + 4
+    assert hebrew_base + 3 < 256
     common = [c for block in BLOCKS for c in block if unicode_script(c) == 'Zyyy'
               and unicodedata.category(chr(c)) in SIGNS]
     requested = set(common)
-    for i, row in probe(mscore, korean, [[DENSE_BLOCKS['hangul'].start], common], (*SIGNS, 'Lo')):
-        key = korean_base + i % 4
-        assert key not in choices
-        choices[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and KOREAN_UI not in names})
-        for code, names in choices[key].items():
-            for name in names:
-                selected[name].add(code)
+    ascii_choices = {}
+    for base, ui, letter in [(korean_base, KOREAN_UI, 0xac00), (hebrew_base, HEBREW_UI, 0x5d0)]:
+        keys = dense['hangul'][ui] if ui == KOREAN_UI else [i for i in primary if ui in choices[i][letter]]
+        missing = {i: ('Missing UI Probe', *primary[i][1:]) for i in keys}
+        for i, row in probe(mscore, missing, [[letter], common], (*SIGNS, 'Lo')):
+            key = base + i % 4
+            assert key not in choices and ui in row[letter]
+            choices[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and ui not in names})
+            for code, names in choices[key].items():
+                for name in names:
+                    selected[name].add(code)
+        if ui == HEBREW_UI:
+            # Unlike Gothic Neo, SF Hebrew needs a second engine for
+            # digits and some ASCII punctuation (e.g. comma).
+            for i, row in probe(mscore, missing, [[letter], ASCII], (*SIGNS, 'Lo', 'Nd')):
+                key = base + i % 4
+                ascii_choices[key] = {}
+                for c, names in row.items():
+                    if c in ASCII and ui not in names:
+                        name, = names
+                        ascii_choices[key][c] = name
+                        selected[name].add(c)
     # MusicSymbolText families without a Latin alphabet still get ASCII
     # in old ScoreText labels. Probe separately: e.g. the '-' destination
     # from a figure dash above must not affect the literal ASCII hyphen.
-    ascii_choices = {}
     for i, row in probe(mscore, music, [ASCII], (*LETTERS, *SIGNS, 'Nd')):
         cmap = source(i // 4).getBestCmap()
         ascii_choices[i] = {}
@@ -238,6 +253,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
         # after the script. Its CFF table differs from the public member.
         if name == KOREAN_MEMBER:
             name = KOREAN_UI
+        if name in (KOREAN_UI, HEBREW_UI):
             # The UI script font also shapes Common characters in its
             # item, including spaces, digits and music symbols.
             selected[name].update(c for c in font.getBestCmap() if unicode_script(c) == 'Zyyy'
@@ -280,6 +296,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
         rows[row].append(i)
     lines = [f'priv const UI_KOREAN: u8 = {index[KOREAN_UI]}',
              f'priv const KOREAN_CASCADE: u8 = {korean_base}',
+             f'priv const UI_HEBREW: u8 = {index[HEBREW_UI]}',
+             f'priv const HEBREW_CASCADE: u8 = {hebrew_base}',
              f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
              'priv fn symbol_engine(primary: u8, code: u32) -> u8 {']
     offset = 0
