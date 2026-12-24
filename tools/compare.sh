@@ -14,10 +14,10 @@ set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 export FLAGS="${FLAGS:-}"
 
-# run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format, in at most 300 s; the tool's exit status is the
+# run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format, in at most LIMIT (default 300) s; the tool's exit status is the
 # result. drawdata reads a directory: OUTDIR/.stage holds the score behind a symlink named NAME.
 run() {
-  local tool="$1" name="$2" dir="$3" score="$4" t="timeout 300"
+  local tool="$1" name="$2" dir="$3" score="$4" t="timeout ${LIMIT:-300}"
   case "$FMT" in
     drawdata)
       mkdir "$dir/.stage" && ln -s "$score" "$dir/.stage/$name.${score##*.}" &&
@@ -34,7 +34,14 @@ key() { local b; b="$(basename "$1")"; echo "${b%.*}_${b##*.}_$(shasum "$1" | cu
 
 # PDFs carry dates, UUIDs and /ID, MEI dates and random ids, MusicXML the day it was written: drop those before comparing.
 norm() { case "$1" in *.mei) python3 -I "$ROOT/tools/mei_ids.py" "$1" ;; *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;;
-  *.musicxml) LC_ALL=C sed -E 's/(<encoding-date>|<miscellaneous-field name="creationDate">)[0-9]{4}-[0-9]{2}-[0-9]{2}</\1</' "$1" ;; *) cat "$1" ;; esac; }
+  *.musicxml) musicxml_dates "$1" ;; *) cat "$1" ;; esac; }
+# The encoding date is the day of the export. MuseScore writes a creation date the score lacks as that same day
+# (exportmusicxml.cpp), so only a creation date equal to the encoding date was generated: a score's own date stays.
+musicxml_dates() {
+  local d; d="$(LC_ALL=C sed -nE 's/.*<encoding-date>([0-9]{4}-[0-9]{2}-[0-9]{2})<.*/\1/p' "$1" | head -1)"
+  [ -n "$d" ] || { cat "$1"; return; }
+  LC_ALL=C sed -E "s/<encoding-date>$d</<encoding-date></; s/(<miscellaneous-field name=\"creationDate\">)$d</\\1</" "$1"
+}
 same() {
   cmp -s "$1" "$2" && return 0
   case "$1" in *.pdf) pdf_same "$1" "$2" ;; *) cmp -s <(norm "$1") <(norm "$2") ;; esac
@@ -91,14 +98,19 @@ show_diff() {
 
 # one SCORE: print "PASS name", or "FAIL name (why)"
 one() {
-  local s="$1" name rc ro co; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
+  local s="$1" name rc ro co mrc=0; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
   [[ "$s" = /* ]] || s="$PWD/$s"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
   ro="$(outputs "$REF" "$name")"
-  [ -n "$ro" ] || { produce "$MSCORE" "$name" "$REF" "$s"; ro="$(outputs "$REF" "$name")"; }   # warm the shared cache
+  # warm the shared cache; MuseScore gets 30 minutes (119 pages of goldberg to PNG take it over 5), bscore 5
+  [ -n "$ro" ] || { LIMIT=1800 produce "$MSCORE" "$name" "$REF" "$s"; mrc=$?; ro="$(outputs "$REF" "$name")"; }
+  # MuseScore refuses the file: we match by refusing it the same way (same nonzero exit status, nothing written; a
+  # timeout, 124, never matches).
   [ -n "$ro" ] || {
-    produce "$BSCORE" "$name" "$CUR" "$s" && [ -n "$(outputs "$CUR" "$name")" ] && { echo "FAIL $name (only bscore gives output)"; return; }
-    echo "FAIL $name (neither gives output)"; return; }
+    produce "$BSCORE" "$name" "$CUR" "$s"; rc=$?
+    [ -n "$(outputs "$CUR" "$name")" ] && { echo "FAIL $name (only bscore gives output)"; return; }
+    [ $mrc != 0 ] && [ $mrc != 124 ] && [ $rc = $mrc ] && { echo "PASS $name (both refuse, exit $rc)"; return; }
+    echo "FAIL $name (neither gives output: MuseScore exit $mrc, bscore exit $rc)"; return; }
   produce "$BSCORE" "$name" "$CUR" "$s"; rc=$?
   [ $rc = 0 ] || { echo "FAIL $name (bscore exit $rc)"; return; }
   co="$(outputs "$CUR" "$name")"
