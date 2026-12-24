@@ -48,6 +48,12 @@ static NSString *str(const uint8_t *p, uint64_t n) {
     uint16_t action = (uint16_t)item.tag;
     studio_post(MSG_PICK, &action, 2);
 }
+// Whether the system is dark. The appearance of a window is the app's own, and that of `NSApp` would follow it.
+- (void)night:(NSNotification *)n {
+    (void)n;
+    uint8_t on = [[NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"] isEqual:@"Dark"];
+    studio_post(MSG_NIGHT, &on, 1);
+}
 - (void)recent:(NSMenuItem *)item { post_str(MSG_RECENT, item.representedObject); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     // While a text field has focus, Cmd+Z/X/C/V/A belong to it, but not what is picked from a menu of its own.
@@ -81,6 +87,9 @@ int32_t studio_host_start(void) {
     g_target = [StudioTarget new];
     [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_target andSelector:@selector(openDocuments:reply:)
                                                    forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+    [NSDistributedNotificationCenter.defaultCenter addObserver:g_target selector:@selector(night:)
+                                                          name:@"AppleInterfaceThemeChangedNotification" object:nil];
+    [g_target night:nil];
     g_magnify_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskMagnify handler:^NSEvent *(NSEvent *e) {
         NSView *v = e.window.contentView;
         NSPoint p = [v convertPoint:e.locationInWindow fromView:nil];
