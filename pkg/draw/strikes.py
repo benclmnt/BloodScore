@@ -1,10 +1,11 @@
-"""Generate single-phase grayscale strikes from the bundled fonts on macOS.
+"""Generate grayscale strikes from the bundled fonts on macOS.
 
     uv run --with PySide6-Essentials==6.10.2 pkg/draw/strikes.py
 
 QCoreTextFontEngine applies stem darkening when filling the glyph cache.
-Above 33 ppem the cache has one horizontal phase, through Qt's 64 px
-cutoff. Store tight 8-bit masks, not pen colors, positions or advances.
+Sample QFontEngine::subPixelPositionFor at every 26.6 fraction. The
+resulting CoreText masks have fewer distinct phases than Qt's cache keys.
+Store tight 8-bit masks, not pen colors, positions or advances.
 """
 from pathlib import Path
 import struct
@@ -16,7 +17,7 @@ from PySide6.QtGui import QGlyphRun, QGuiApplication, QImage, QPainter, QRawFont
 FONTS = Path(__file__).parent / 'fonts'
 FACES = ('Edwin-Roman.otf', 'Edwin-Italic.otf', 'FreeSerif.ttf', 'FreeSerifItalic.ttf')
 WESTERN = ''.join(chr(i) for i in range(32, 256) if not 127 <= i < 160) + 'ŒœŠšŽžŸƒ–—‘’“”‚„†‡•…‰‹›€™−♭♮♯ﬀﬁﬂﬃﬄ'
-SIZES = range(34, 65)
+SIZES = range(2, 65)  # At 1 px even the phase count depends on the initial glyph.
 INVERT = bytes(reversed(range(256)))
 
 
@@ -44,20 +45,35 @@ def mask(font, gid, phase=0):
 
 def strike(font):
     gids = sorted(set(font.glyphIndexesForString(WESTERN)) - {0})
-    # Sorted (glyph ID, byte offset) directory followed by cropped masks.
-    directory = bytearray(struct.pack('>H', len(gids)))
+    # A is distinct at each transition, including the extra phase at
+    # 63/64. Don't shift phase zero for that one: the glyph cache can
+    # clip its rightmost column. Above 33 ppem there's just one mask.
+    probe = font.glyphIndexesForString('A')[0]
+    phases = []
+    directory = bytearray()
+    prev = None
+    for i in range(64):
+        sample = mask(font, probe, i/64)
+        if sample != prev:
+            phases.append(i/64)
+            prev = sample
+        directory.append(len(phases) - 1)
+    # Sorted (glyph ID, one offset per phase) followed by cropped masks.
+    directory.extend(struct.pack('>H', len(gids)))
+    base = len(directory) + (2 + 4*len(phases))*len(gids)
     data = bytearray()
     for gid in gids:
-        directory.extend(struct.pack('>HI', gid, 2 + 6*len(gids) + len(data)))
-        data.extend(mask(font, gid))
-    assert mask(font, gids[10]) == mask(font, gids[10], 0.75)
+        directory.extend(struct.pack('>H', gid))
+        for phase in phases:
+            directory.extend(struct.pack('>I', base + len(data)))
+            data.extend(mask(font, gid, phase))
     return zlib.compress(directory + data, 9)
 
 
 def generate(name):
     font = QRawFont(str(FONTS / name), 64)
     assert font.isValid()
-    header = bytearray(b'MSG1' + bytes(font.fontTable('head'))[8:12])
+    header = bytearray(b'MSG2' + bytes(font.fontTable('head'))[8:12])
     data = bytearray()
     base = len(header) + 4*(len(SIZES)+1)
     for size in SIZES:
