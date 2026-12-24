@@ -10,6 +10,7 @@ main() {
   cd "$ROOT" || exit 1
   rm -f "$BSCORE"
   blood build bscore.main -o "$BSCORE" >/dev/null 2>&1 || { echo "build failed: no report" >&2; exit 1; }
+  local n; n=$(find "$corpus" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \) | wc -l)
   stamp="$(date +%Y%m%d-%H%M)"; mkdir -p reports; out="reports/parity-$stamp.md"
   prev="$(ls reports/parity-*.md 2>/dev/null | grep -v "$out" | tail -1)"
   {
@@ -22,6 +23,7 @@ main() {
     rm -f "out/report-$f.txt"
     FLAGS= "$ROOT/tools/compare.sh" "$f" "$corpus" >/dev/null 2>&1   # the standard scoreboard: no extra flags
     [ -s "out/report-$f.txt" ] || { echo "compare.sh $f wrote no report: no scoreboard" >&2; exit 1; }
+    [ "$(wc -l < "out/report-$f.txt")" -eq "$n" ] || { echo "compare.sh $f: not one result per score" >&2; exit 1; }
     cp "out/report-$f.txt" "out/parity-$f.txt"
     local pass total was
     pass=$(grep -c '^PASS' "out/parity-$f.txt"); total=$(wc -l < "out/parity-$f.txt" | tr -d ' ')
