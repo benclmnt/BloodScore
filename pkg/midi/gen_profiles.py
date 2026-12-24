@@ -21,7 +21,7 @@ marks = {'Staccato', 'Staccatissimo', 'Tenuto', 'Marcato', 'Accent', 'SoftAccent
 marks.update({mark for _, mark in techniques} - {'Undefined', 'Standard', 'Tremolo64th'})
 pitch_patterns = {}
 profile_bends = {'ContinuousGlissando', 'Fall', 'Doit', 'Plop', 'Scoop'}
-marks.update(profile_bends | {'DiscreteGlissando'})
+marks.update(profile_bends | {'DiscreteGlissando', 'CrossNote', 'DiamondNote'})
 # OrnamentsRenderer::buildActualPattern replaces the nominal prefix and
 # suffix durations with one tempo-dependent step per pitch offset.
 renderer = (root / 'engraving/playback/renderers/ornamentsrenderer.cpp').read_text()
