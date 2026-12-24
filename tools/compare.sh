@@ -33,7 +33,10 @@ key() { local b; b="$(basename "$1")"; echo "${b%.*}_${b##*.}_$(shasum "$1" | cu
 
 # PDFs carry dates, UUIDs and /ID, MEI dates and random ids: drop those before comparing.
 norm() { case "$1" in *.mei) python3 -I "$ROOT/tools/mei_ids.py" "$1" ;; *.pdf) LC_ALL=C sed -E '/CreationDate|ModDate|CreateDate|DocumentID|InstanceID|^\/ID /d' "$1" ;; *) cat "$1" ;; esac; }
-same() { cmp -s "$1" "$2" || cmp -s <(norm "$1") <(norm "$2") || { case "$1" in *.pdf) pdf_same "$1" "$2" ;; *) false ;; esac; }; }
+same() {
+  cmp -s "$1" "$2" && return 0
+  case "$1" in *.pdf) pdf_same "$1" "$2" ;; *) cmp -s <(norm "$1") <(norm "$2") ;; esac
+}
 
 # A PDF matches when its document info (title, author, creator, page count, sizes, version; not the producer or dates)
 # is the same and every page renders pixel-identical: our PDF writer is not Qt's, so its bytes cannot be.
@@ -122,4 +125,4 @@ main() {
   [ "$fail" = 0 ]
 }
 set_dirs() { local d="$FMT${FLAGS// /}"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$d"; DIFF="$ROOT/out/diff/$d"; }
-main "$@"; exit
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit; fi
