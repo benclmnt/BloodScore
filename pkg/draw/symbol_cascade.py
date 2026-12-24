@@ -171,6 +171,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
             for code, names in row.items():
                 choices[i].setdefault(code, names)
+    # Palatino's Hebrew fallback is the same regular face selected by
+    # the Times alias, including when the style has to be synthesized.
+    for row in choices.values():
+        for c, names in row.items():
+            if c in HEBREW[0] and '.TimesFB' in names:
+                names.remove('.TimesFB')
+                names.add('TimesNewRomanPSMT')
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
     known = {source(key // 4)['name'].getDebugName(6): key // 4 for key in primary}
@@ -260,6 +267,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
                                   and unicodedata.category(chr(c)) not in ('Cc', 'Cf'))
         if name not in selected:
             continue
+        if 0x5d0 in selected[name]:
+            # Hebrew presentation forms used by ccmp and the legacy
+            # Unicode composition fallback in fonts without Hebrew GPOS.
+            selected[name].update(range(0xfb1d, 0xfb50))
         recover_aliases(choices, font, name, selected[name])
         index[name] = len(paths)
         members[len(paths)] = (member, selected[name])

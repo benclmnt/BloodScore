@@ -102,7 +102,10 @@ fn FontMetrics.for_face(fm: FontMetrics, index: u8) -> FontMetrics {
     let other = font_metrics(index, fm.pixels)
     // Qt opens fallback engines by pixel size. HarfBuzz gets their
     // point size back from the rounded ppem, as a single-precision ptem.
-    if index == UI_FALLBACK {
+    if index == UI_HEBREW {
+        // The script UI face shares SFNS's track and opening size.
+        other.track = fm.track
+    } else if index == UI_FALLBACK {
         let points = (fm.pixels * 72.0 / 1200.0).to_f32()
         other.track = adjustment(tracking(instance_base(index), points.to_f64()), other.scale).to_f32()
     }
@@ -231,10 +234,11 @@ priv fn anchor_delta(data: str, b: u64, m: u64, scale: f64) -> f64 {
 
 // GPOS 4 searches back to the preceding base; GPOS 6 attaches to the
 // immediately preceding mark, including its own offset. Font Y is up.
-priv fn attach_mark(data: str, face: FaceIndex, script: u64, scale: f64, run: [PositionedGlyph], base: u64, mut mark: PositionedGlyph) {
-    let pos = face.marks
+priv fn attach_mark(data: str, offset: u64, script: u64, scale: f64, run: [PositionedGlyph], base: u64, mut mark: PositionedGlyph) {
+    let pos = offset
     while pos < data.len() {
-        let stacked = unpack(data, pos, 1) != 0
+        let kind = unpack(data, pos, 1)
+        let stacked = kind != 0
         let enabled = unpack(data, pos + 1, 1) & script != 0
         let marks = unpack(data, pos + 2, 2)
         let bases = unpack(data, pos + 4, 2)
@@ -244,15 +248,19 @@ priv fn attach_mark(data: str, face: FaceIndex, script: u64, scale: f64, run: [P
         let m = record_at(data, pos, marks, stride, 3, mark.id.to_u64())
         pos += marks * stride
         let parent = if stacked { run.len() - 1 } else { base }
-        if m < data.len() && parent < run.len() && (!stacked || parent != base) {
+        while m < data.len() && parent < run.len() && (!stacked || parent != base) {
             let g = run[parent]
             let b = record_at(data, pos, bases, stride, 3, g.id.to_u64())
+            // A filtered mkmk lookup skips intervening marks outside
+            // its parent set (e.g. SF Hebrew upper vs lower points).
+            if b == data.len() && kind == 2 && parent > 0 { parent -= 1; continue }
             if b < data.len() {
                 mark.x = g.x + anchor_delta(data, b + 3, m + 3, scale)
                 // Invert font Y before rounding: a negative half step
                 // goes toward zero on the painter's 26.6 grid.
                 mark.y = g.y + anchor_delta(data, m + 6, b + 6, scale)
             }
+            break
         }
         pos += bases * stride
     }
@@ -379,6 +387,43 @@ priv fn outline_metrics(fm: FontMetrics, row: u16) -> (u16, f64, f64, ms_geom.Re
         else if fm.index == UI_FALLBACK { instance_metrics(fm, instance_data(fm.index), gid) }
         else { (nominal_width(units, fm.scale), glyph_box(table, at, fm.scale, fm.synthetic_italic)) }
     (gid.to_u16(), nominal, if units < 0.0 { 0.0 } else { nominal + fm.track.to_f64() }, box)
+}
+
+// SF Hebrew GPOS pairs skip points and adjust the first advance.
+// Look ahead before measuring its ink: the RTL x placement contributes
+// to Qt's tight bounds even when the two adjustments cancel in paint.
+priv fn hebrew_kern(fm: FontMetrics, row: u16, run: [PositionedGlyph], pos: u64) -> f64 {
+    let table = outline_data(fm.index)
+    let pairs = unpack(table, row.to_u64() * GLYPH_BYTES + 21, 3)
+    if pairs == 0 { return 0.0 }
+    for i in pos..run.len() {
+        let next = run[i]
+        if next.flags & SCRIPT_BREAK != 0 || next.fallback != FIRST_OUTLINE + fm.index { break }
+        let at = next.id.to_u64() * GLYPH_BYTES
+        if signed_metric(table, at + 6) < 0.0 { continue }
+        return kern(table, UI_HEBREW_GLYPHS, pairs, unpack(table, at + 3, 3), fm.scale)
+    }
+    0.0
+}
+
+// hb-ot-shape-fallback: without Hebrew GPOS the point is centered
+// on the advance, not on the ink. Leave a sixteenth of an em below
+// the base and retain the mark's own gap if it is already larger.
+priv fn hebrew_point(fm: FontMetrics, base_row: u16, mark_row: u16, mut point: PositionedGlyph) {
+    let (_, width, _, base) = outline_metrics(fm, base_row)
+    let (_, _, _, box) = outline_metrics(fm, mark_row)
+    let table = outline_data(fm.index)
+    let code = unpack(table, mark_row.to_u64() * GLYPH_BYTES, 3)
+    let gap = fm.pixels / 16.0
+    if code == 0x5b9 || code == 0x5ba {
+        // Holam sits above the left edge of the letter.
+        point.x -= box.x
+        let dy = base.y - gap - (box.y + box.h)
+        point.y = if dy > 0.0 { dy - fixed(dy / 2.0) } else { dy }
+    } else if code == 0 || (code >= 0x5b0 && code <= 0x5b8) || code == 0x5bb || code == 0x5c7 {
+        point.x += ((width - box.w) * 32.0).floor() / 64.0 - box.x
+        point.y = (base.y + base.h + gap - box.y).max(0.0)
+    }
 }
 
 // Different widths within Helvetica or Hiragino share one engine run.
@@ -514,22 +559,25 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             }
             pos += 1
             if engine != 0 {
+                let placement = 0.0
                 let (id, width) = if engine >= FIRST_OUTLINE {
                     let other = fm.for_face(g.face(fm.index))
                     if new_engine { bounds.engine(other.ascent, other.descent) }
                     let (id, nominal, w, box) = outline_metrics(other, g.id)
                     // The UI face shapes the entire script item, including
                     // kerned punctuation pairs. Dense syllables have no pairs.
-                    let origin = advance
-                    if script_ui(other.index) {
+                    if other.index == UI_HEBREW && w != 0.0 {
+                        let by = hebrew_kern(other, g.id, run, pos)
+                        w += by
+                        if UI_HEBREW_PLACED.byte(id.to_u64()) == '1' { placement = by }
+                    } else if other.index == UI_KOREAN {
                         let table = outline_data(other.index)
-                        let glyphs = if other.index == UI_KOREAN { UI_KOREAN_GLYPHS } else { UI_HEBREW_GLYPHS }
-                        let by = kern(table, glyphs, row, id.to_u64(), other.scale)
+                        let by = kern(table, UI_KOREAN_GLYPHS, row, id.to_u64(), other.scale)
                         advance += by
-                        if level & 1 == 0 { bounds.kern(by); origin = advance }
+                        bounds.kern(by)
                         row = if g.id < DENSE_ROW { unpack(table, g.id.to_u64() * GLYPH_BYTES + 21, 3) } else { 0 }
                     }
-                    bounds.add(box, origin - measured.advance, nominal, w)
+                    bounds.add(box, advance + placement - measured.advance, nominal, w)
                     (id, w)
                 } else {
                     let at = g.id.to_u64() * GLYPH_BYTES
@@ -537,7 +585,23 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
                 }
                 if emit {
                     let x = if level & 1 != 0 { -advance - width } else { advance }
-                    run[used] = PositionedGlyph { id, x, start: g.start, end: g.end, level, flags: g.flags, fallback }
+                    let placed = PositionedGlyph { id, x: x + placement, start: g.start, end: g.end, level, flags: g.flags, fallback }
+                    if g.script == SCRIPT_HEBREW && engine >= FIRST_OUTLINE {
+                        let index = g.face(fm.index)
+                        if width != 0.0 {
+                            base = used
+                            previous_gid = g.id.to_u64()
+                        } else if base < used && run[base].start == g.start {
+                            let offset = fallback_marks(index)
+                            let other = fm.for_face(index)
+                            if offset != 0 {
+                                attach_mark(outline_data(index), offset, mark_script(g.script), other.scale, run[0..used], base, mut placed)
+                            } else {
+                                hebrew_point(other, previous_gid.to_u16(), g.id, mut placed)
+                            }
+                        }
+                    }
+                    run[used] = placed
                     used += 1
                 }
                 advance += width
@@ -618,7 +682,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
                     }
                     mark_mask = mark_script(script)
                 }
-                attach_mark(data, face, mark_mask, fm.scale, run[0..used], base, mut g)
+                attach_mark(data, face.marks, mark_mask, fm.scale, run[0..used], base, mut g)
             }
             if buffered { run[used] = g } else { run.push(g) }
             used += 1

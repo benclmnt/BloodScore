@@ -47,7 +47,7 @@ def subtables(font, table, feature):
 def kern_pairs(font):
     pairs = {}
     for lookup in lookups(font, 'GPOS', {'kern'}):
-        collect_pairs(lookup, pairs)
+        collect_pairs(lookup.SubTable, pairs)
     # HarfBuzz falls back to horizontal TrueType kerning without a
     # GPOS kern feature. Times New Roman uses it for the upright styles
     # only; the italic faces have both tables and must not kern twice.
@@ -60,12 +60,12 @@ def kern_pairs(font):
     return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k)
 
 
-def collect_pairs(lookup, pairs):
+def collect_pairs(tables, pairs):
     # Within one lookup, HarfBuzz stops on the first matching subtable.
     # Format 2 matches *every* right glyph (including class zero), even
     # when the adjustment is zero. FreeSerif Cyrillic has overlapping rows.
     covered = set()
-    for table in lookup.SubTable:
+    for table in tables:
         sub = getattr(table, 'ExtSubTable', table)
         if not hasattr(sub, 'ValueFormat1'):
             continue
@@ -128,6 +128,40 @@ def ligatures(font, cmap, feature='liga'):
                     key = tuple(codes[name] for name in seq)
                     result.setdefault(key, lig.LigGlyph)
     return result
+
+
+def hebrew_aat(font, cmap, ligatures):
+    # Lucida Grande: active morx chains form e.g. dalet + qamats
+    # (unencoded), or substitute just a narrow or wide vowel glyph.
+    if 'morx' not in font:
+        return {}
+    marks = {g for c, g in cmap.items() if 0x591 <= c <= 0x5c7 and unicodedata.combining(chr(c))}
+    pairs = {}
+    for chain in font['morx'].table.MorphChain:
+        for sub in chain.MorphSubtable:
+            if sub.MorphType not in (1, 2) or not sub.SubFeatureFlags & chain.DefaultFlags:
+                continue
+            table = sub.SubStruct.StateTable
+            for g, cls in table.GlyphClasses.items():
+                if g not in cmap.values():
+                    continue
+                state = table.States[0].Transitions[cls].NewState
+                for mark in marks.intersection(table.GlyphClasses):
+                    t = table.States[state].Transitions[table.GlyphClasses[mark]]
+                    if sub.MorphType == 2:
+                        if not t.Actions:
+                            continue
+                        # Ligature actions pop components in reverse order.
+                        assert len(t.Actions) == 2 and not t.Actions[0].Store
+                        k = sum(table.LigComponents[font.getGlyphID(part) + action.GlyphIndexDelta]
+                                for part, action in zip((mark, g), t.Actions))
+                        ligatures[g, mark] = table.Ligatures[k]
+                    elif t.CurrentIndex != 0xffff:
+                        alt = table.PerGlyphLookups[t.CurrentIndex].get(mark)
+                        if alt:
+                            assert font['hmtx'][alt][0] == 0
+                            pairs[g, mark] = alt
+    return pairs
 
 
 def chain_rules(sub):
@@ -368,8 +402,9 @@ def mark_tables(font, pack, signed):
         # lookups. Neither encodes a direct (parent, mark) anchor pair.
         if lookup.LookupType in (5, 8):
             continue
-        assert lookup.LookupType in (4, 6) and lookup.LookupFlag & 0xff in (0, 1, 7)
+        assert lookup.LookupType in (4, 6) and lookup.LookupFlag & 0xff in (0, 1, 7, 16)
         stacked = lookup.LookupType == 6
+        filtered = bool(lookup.LookupFlag & 16)
         for sub in lookup.SubTable:
             if stacked:
                 children = list(zip(sub.Mark1Coverage.glyphs, sub.Mark1Array.MarkRecord))
@@ -382,7 +417,11 @@ def mark_tables(font, pack, signed):
                 bases = [(g, anchors[cls]) for g, anchors in parents if anchors[cls]]
                 if not marks or not bases:
                     continue
-                tables.append(pack(stacked, 1) + pack(masks[id(lookup)], 1) + pack(len(marks), 2) + pack(len(bases), 2))
+                if filtered:
+                    # SF Hebrew's mkmk filter is exactly its parent set.
+                    coverage = font['GDEF'].table.MarkGlyphSetsDef.Coverage[lookup.MarkFilteringSet]
+                    assert stacked and {g for g, _ in bases} == set(coverage.glyphs)
+                tables.append(pack(2 if filtered else stacked, 1) + pack(masks[id(lookup)], 1) + pack(len(marks), 2) + pack(len(bases), 2))
                 for group in (marks, bases):
                     items = sorted((font.getGlyphID(g), a) for g, a in group)
                     tables.append(''.join(pack(g, 3) + anchor(a) for g, a in items))
@@ -667,7 +706,8 @@ def instance_weights(font, coordinates):
 
 def generate(module, fonts, pack, signed):
     faces = []
-    kana_pairs = []
+    fallback_pairs = []
+    fallback_marks = {}
     winding = []
     conics = []
     postscript = []
@@ -810,6 +850,30 @@ def generate(module, fonts, pack, signed):
             for seq, glyph in ligatures(font, cmap, 'ccmp').items():
                 if len(seq) == 2 and seq[1] in (0x3099, 0x309a):
                     kana.setdefault(seq, glyph)
+        hebrew = ident in outlines and 0x5d0 in cmap
+        hebrew_pairs = {}
+        hebrew_gpos = hebrew and any(lookups(font, 'GPOS', {'mark'}, {'hebr'}))
+        if hebrew:
+            # hb-ot-shaper-hebrew falls back to the presentation forms
+            # when mark positioning isn't available in this script.
+            if hebrew_gpos:
+                for lookup in lookups(font, 'GSUB', {'ccmp'}, {'hebr'}):
+                    for sub in lookup.SubTable:
+                        for a, ligs in getattr(sub, 'ligatures', {}).items():
+                            for lig in ligs:
+                                if len(lig.Component) == 1:
+                                    hebrew_pairs[a, lig.Component[0]] = lig.LigGlyph
+            else:
+                hebrew_pairs = {(cmap[a], cmap[b]): cmap[c] for c, a, b in decompositions(cmap)
+                                if 0xfb1d <= c <= 0xfb4e and b}
+            # Dotted shin with dagesh: HarfBuzz moves the dot before
+            # dagesh, opposite to the Unicode decomposition of FB2C/D.
+            # Some ccmp tables express the same rule as a triple.
+            for combined in (0xfb2c, 0xfb2d):
+                if combined in cmap:
+                    shin, dagesh, dot = map(ord, unicodedata.normalize('NFD', chr(combined)))
+                    dotted = hebrew_pairs[cmap[shin], cmap[dot]]
+                    hebrew_pairs[dotted, cmap[dagesh]] = cmap[combined]
         if 'CFF ' in font:
             masks = contour_winding(font, raw, pack, [*cmap.values(), *kana.values()] if fallback else font.getGlyphOrder())
             if masks:
@@ -851,7 +915,8 @@ def generate(module, fonts, pack, signed):
         idx = {}
         for i, (_, g) in enumerate(entries):
             idx.setdefault(g, i)
-        extra = set(liga.values()) | set(kana.values())
+        alternates = hebrew_aat(font, cmap, hebrew_pairs) if hebrew else {}
+        extra = set(liga.values()) | set(kana.values()) | set(hebrew_pairs.values()) | set(alternates.values())
         features, first_split = ((), None) if fallback else item_features(font, cmap)
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
@@ -875,8 +940,14 @@ def generate(module, fonts, pack, signed):
         for g in sorted(extra - idx.keys()):
             idx[g] = len(entries)
             entries.append((0, g))
-        for (a, b), glyph in sorted(kana.items()):
-            kana_pairs.append(pack(ident, 2) + pack(a, 3) + pack(b, 3) + pack(idx[glyph], 3))
+        # Key the substitution by metric rows: a ligature can be the
+        # first input of a further lookup, even without a cmap entry.
+        pairs = {(idx[cmap[a]], idx[cmap[b]]): idx[glyph] for (a, b), glyph in kana.items()}
+        pairs.update({(idx[a], idx[b]): idx[glyph] for (a, b), glyph in hebrew_pairs.items() if a in idx and b in idx})
+        # The high bit distinguishes a replacement mark from a ligature.
+        pairs.update({(idx[a], idx[b]): 0x8000 | idx[glyph] for (a, b), glyph in alternates.items()})
+        for (a, b), row in sorted(pairs.items()):
+            fallback_pairs.append(pack(ident, 2) + pack(a, 3) + pack(b, 3) + pack(row, 3))
         # Keep glyph 0 outside the cmap. It is used for rendering and
         # advance only after fallback fails, never for inFont queries.
         entries.append((0, font.getGlyphName(0)))
@@ -896,7 +967,7 @@ def generate(module, fonts, pack, signed):
             # Preserve both nominal hmtx (Qt bearings) and GDEF mark status.
             # Even a zero-width glyph may be a base, e.g. Hebrew shin dot.
             width = font['hmtx'][g][0]
-            if (classes and classes.classDefs.get(g) == 3) or (fallback and not classes and unicodedata.category(chr(code)) == 'Mn'):
+            if (classes and classes.classDefs.get(g) == 3) or (fallback and (not classes or hebrew) and unicodedata.category(chr(code)) == 'Mn'):
                 width = -width - 1
             values = (width, box.x(), -box.bottom(), box.width(), box.height())
             row = ''.join(rows[gid])
@@ -947,8 +1018,10 @@ def generate(module, fonts, pack, signed):
             if first_split is not None:
                 context += f', first_split: {first_split}'
             blob += item_tables(features, idx, pack)
-        marks = '' if fallback else mark_tables(font, pack, signed)
+        marks = mark_tables(font, pack, signed) if not fallback or hebrew_gpos else ''
         if marks:
+            if hebrew:
+                fallback_marks[ident] = len(blob)
             assert name not in ('Campania', 'Leland Text')
             context += f', marks: {len(blob)}'
             blob += marks
@@ -970,6 +1043,24 @@ def generate(module, fonts, pack, signed):
             lines.append(f'priv const UI_KOREAN_GLYPHS: u64 = {len(entries)}')
         if postscript[-1] == HEBREW_UI:
             lines.append(f'priv const UI_HEBREW_GLYPHS: u64 = {len(entries)}')
+            # SF Hebrew's RTL pairs apply XPlacement = XAdvance;
+            # punctuation pairs change the advance alone. One flag per
+            # left gid suffices since these cover disjoint nonzero rows.
+            placed = {}
+            for lookup in lookups(font, 'GPOS', {'kern'}):
+                for table in lookup.SubTable:
+                    pairs = {}
+                    collect_pairs([table], pairs)
+                    move = bool(table.ValueFormat1 & 1)
+                    if move:
+                        assert table.Format == 2 and all(c.Value1.XPlacement == c.Value1.XAdvance
+                                                         for row in table.Class1Record for c in row.Class2Record)
+                    for (g, _), value in pairs.items():
+                        if value:
+                            previous = placed.setdefault(font.getGlyphID(g), move)
+                            assert previous == move
+            flags = ''.join('1' if placed.get(i) else '0' for i in range(font['maxp'].numGlyphs))
+            lines.append(f'priv const UI_HEBREW_PLACED: str = "{flags}"')
         if ident in instances:
             # Reuse cmap, glyph classes, GSUB and GPOS of the base face.
             # Only advances (in half units) and boxes change. Index by gid
@@ -1020,7 +1111,11 @@ def generate(module, fonts, pack, signed):
     for data, ids in dense.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{data}",')
     lines += ['        _ => ""', '    }', '}']
-    lines.append(f'priv const KANA_PAIRS: str = r"{"".join(kana_pairs)}"')
+    lines.append(f'priv const FALLBACK_PAIRS: str = r"{"".join(fallback_pairs)}"')
+    lines += ['priv fn fallback_marks(index: u8) -> u64 {', '    match index {']
+    for ident, offset in fallback_marks.items():
+        lines.append(f'        {ident} => {offset},')
+    lines += ['        _ => 0', '    }', '}']
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
     lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])
