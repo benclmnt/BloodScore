@@ -1,0 +1,138 @@
+namespace ms_layout
+
+// Collecting measures into systems in many places at once. Which bars a system gets depends on where the one before
+// ended, but the user's breaks end one whatever it is: from there on, only the key that was announced matters. (Without a
+// break, guessing where a system starts is no use: other places to start often never lead to the same line breaks.)
+
+/// Bars of a section, at least. This doesn't depend on the number of threads, nor may the result.
+priv const SECTION_BARS: u64 = 24
+priv const SECTIONS: u64 = 32
+
+/// Bars `from..to` of the score, between breaks.
+priv struct Section {
+    from: u64
+    to: u64
+    /// Whether the bar before announces the key of the first one.
+    key_announced: bool = false
+    bars: Vec<Bar> = []
+    systems: Vec<System> = []
+}
+
+/// Collects all systems. False if the bars are spoilt and have to be collected one system after the other, made anew.
+fn Composer.collect_wide(co: Composer, s: ms_score.Score, mut l: Layout) -> bool needs { std.tasks.Tasks } {
+    let sections = plan_sections(l)
+    if sections.len() < 2 || std.tasks.Tasks.width() < 2 || s.layout_mode is .Line || any_shown_once(s, l.flow) {
+        co.collect_all(s, mut l)
+        return true
+    }
+    let shown = staves_in_score(s)
+    let announced = std.tasks.par_map_dynamic(sections, 1) { p =>
+        if p.from == 0 { return false }
+        let bar = l.bars[p.from - 1].clone()
+        co.dress(s, mut bar, Dress { last: true, trailer: true }, l.flow, p.from - 1, shown)
+        bar.key_announced
+    }
+    let k: u64 = 0
+    for b in move std.mem.take(mut l.bars) {
+        if sections[k].bars.len() == sections[k].to - sections[k].from { k += 1 }
+        sections[k].bars.push(move b)
+    }
+    for i in 0..sections.len() { sections[i].key_announced = announced[i] }
+    let flow = std.mem.take(mut l.flow)
+    std.tasks.par_for_chunks_mut(mut sections, 1) { _, mut some => co.collect_section(s, flow, mut some[0]) }
+    l.flow = move flow
+    let right = true
+    for p in mut sections {
+        right = right && (p.from == 0 || l.bars[p.from - 1].key_announced == p.key_announced)
+        l.bars.append_move(std.mem.take(mut p.bars))
+        l.systems.append_move(std.mem.take(mut p.systems))
+    }
+    right
+}
+
+priv fn plan_sections(l: Layout) -> Vec<Section> {
+    let n = l.flow.len()
+    let size = std.num.max(SECTION_BARS, n / SECTIONS)
+    let out: Vec<Section> = []
+    let from: u64 = 0
+    for i in 1..n {
+        if i - from < size || n - i < size || !l.is_apart(i) { continue }
+        out.push(Section { from, to: i })
+        from = i
+    }
+    out.push(Section { from, to: n })
+    out
+}
+
+/// Whether a system ends before bar `i` in any case, and no frame or beam joins this to the one before.
+priv fn Layout.is_apart(l: Layout, i: u64) -> bool {
+    let (f, prev) = (l.flow[i], l.flow[i - 1])
+    (prev.line || prev.page || prev.section.ok() || prev.lock_end || f.lock_start) && !f.frame && !prev.frame
+        && !l.bars[i - 1].goes_over(false) && !l.bars[i].goes_over(true)
+}
+
+/// Whether the score has clefs or keys that only their first system shows, which depends on all systems before.
+priv fn any_shown_once(s: ms_score.Score, flow: [Flow]) -> bool {
+    if !s.style.bool(.GenKeysig) || !s.style.bool(.GenClef) { return true }
+    if !s.style.bool(.HideTabClefAfterFirst) { return false }
+    for staff in 0..s.staves.len() { for f in flow { if shown_once(s, staff, f.tick, false) { return true } } }
+    false
+}
+
+priv fn Composer.collect_section(co: Composer, s: ms_score.Score, flow: Vec<Flow>, mut p: Section) {
+    // Bars have the same numbers as in the whole layout.
+    let bars: Vec<Bar> = Vec.with_capacity(flow.len())
+    for i in 0..p.from { bars.push(Bar.empty(flow[i])) }
+    if p.from > 0 { bars[p.from - 1].key_announced = p.key_announced }
+    bars.append_move(std.mem.take(mut p.bars))
+    for i in p.to..flow.len() { bars.push(Bar.empty(flow[i])) }
+    let l = Layout { flow: flow.clone(), bars, ready: flow.len() }
+    if p.from > 0 {
+        // Stands for all systems before.
+        let section = ms_score.NO_ITEM
+        for i in 0..p.from { if flow[i].section.ok() { section = flow[i].section } }
+        l.systems.push(System { first: p.from - 1, last: p.from, tried: p.from, section })
+    }
+    let at = p.from
+    while at < p.to { at = co.next_system(s, mut l, at) }
+    let i: u64 = 0
+    for sys in move std.mem.take(mut l.systems) {
+        if p.from == 0 || i > 0 { p.systems.push(move sys) }
+        i += 1
+    }
+    i = 0
+    for b in move std.mem.take(mut l.bars) {
+        if i >= p.from && i < p.to { p.bars.push(move b) }
+        i += 1
+    }
+}
+
+test "sections between breaks give the systems that one after the other does" {
+    let s = ms_score.test_score(200)
+    for i in 0..200 {
+        let n: i32 = if i % 7 < 3 { 8 } else { 4 }
+        for q: i32 in 0..n {
+            let ty: ms_score.DurationType = if n == 8 { .VEighth } else { .VQuarter }
+            let _ = ms_score.put_chord(mut s, s.measures[i], ms_score.Fraction.new(q, n), 0, ty, [60 + (i.to_i32() * 5 + q) % 13])
+        }
+        if i % 31 == 30 {
+            let brk = s.create(.LayoutBreak, 0)
+            s.set(brk, .LayoutBreak, .Int(ms_score.LayoutBreakType.Line.to_int()))
+            s.add(s.measures[i], brk)
+        }
+    }
+    // One of the breaks has a new key after it.
+    let _ = s.put_key_sig(s.measures[62], 0, .{ key: 3, concert: 3 })
+    s.rebuild_timeline()
+    let one = lay_out(s)
+    provide { std.tasks.PoolTasks } {
+        let co = Composer.new(s, s.style)
+        let flow = flow_of(s)
+        let many = co.assemble(s, flow.clone(), co.draft_wide(s, flow, (0, 200)), 0, 200)
+        assert plan_sections(many).len() == 6
+        assert co.collect_wide(s, mut many)
+        assert many.bars.len() == 200 && many.bars[61].key_announced
+        assert [y.first for y in one.systems] == [y.first for y in many.systems] && [y.last for y in one.systems] == [y.last for y in many.systems]
+        for i in 0..200 { assert one.bars[i].item == many.bars[i].item && one.bars[i].x == many.bars[i].x && one.bars[i].width == many.bars[i].width }
+    }
+}
