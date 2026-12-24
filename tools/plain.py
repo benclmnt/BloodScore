@@ -6,8 +6,9 @@
 
 tools/compare.sh passes `-t` to both sides, and some things only happen without it: notes whose pitch and spellings
 disagree are mended, credits get a frame that fits, parts name the sounds of their instruments, synthesizer settings are
-kept. Both programs convert 50 scores per process (`-j`), two processes at a time, so the default corpus takes ours 15 s.
-MuseScore's outputs stay in reference/cache/plain; making all of them takes it about 20 minutes.
+kept. Both programs convert 50 scores per process (`-j`), one process at a time. MuseScore's outputs stay in
+reference/cache/plain; making all of them takes it about 40 minutes. What it refuses, twice and in time, is noted there
+as NAME.FORMAT.none and only counted; an output that is missing for another reason fails the run.
 
 A project (mscz) is compared file by file: its parts, styles, settings, pictures and the size of the thumbnail (macOS
 draws letters that small from bitmaps of its own, we from outlines: no pixel of a thumbnail is compared), but neither the order of the files nor
@@ -17,11 +18,11 @@ tools/compare.sh does.
 With --sheet both open the scores with that style (`-S`), as in tools/sheets; it needs scores of our own format.
 
 Not compared: random ids, dates, and the style, which MuseScore puts in a file beside a loose .mscx and we inside it.
-Known differences are counted as such: those in KNOWN, and `<Beam>` without settings in files up to 2.07, which say nothing.
+Known differences are counted as such: tools/known.txt has a digest of each, so that anything else that changes in the
+same score still counts. `<Beam>` without settings in files up to 2.07, which say nothing, are left out before.
 Exit 0 if nothing else differs. MuseScore itself varies in a few scores from run to run: delete the cached file to retry.
 """
-import argparse, collections, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, zipfile
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import argparse, collections, difflib, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GIT = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
@@ -32,18 +33,20 @@ CACHE = REFERENCE / "cache" / "plain"
 OUT = ROOT / "out" / "plain"    # with a folder for each choice of formats, so that several can run at once
 SHEET = []    # `-S FILE`
 DEFAULT = ["src/vtest/scores/*.msc[xz]", "src/src/**/*.msc[xz]", "src/src/importexport/musicxml/tests/data/*.xml", "src/src/importexport/**/*.mxl", "corpus/big/*.msc[xz]"]
-KNOWN = {
-    # MuseScore leaves out the end of a line, and has lost the line when it opens the file again.
-    "volta-3.mscx", "testSlurs2.mscx", "volta-3.mscz", "part-textlines-parts.mscz",
-    # It mends a pitch to more than 127 and then draws the note 10000 lines from the staff.
-    "high-pitch.gp-ref.musicxml", "high-pitch.gpx-ref.musicxml",
-    # Its order of two lines at one place changes with `-t`, for no reason in the score.
-    "testColorExport_ref.mscx", "testColorExport_ref.musicxml",
-    # Its chord list holds on to two lines of the list for new scores, which it read before that of the style.
-    "textstyles-ref.mscz",
-    # A bar line is linked to an id that nothing has.
-    "testMultiMeasureRest2.mscx", "testMultiMeasureRest2_ref.mscx",
-}
+KNOWN = {tuple(l.split()[:2]) for l in (ROOT / "tools/known.txt").read_text().splitlines() if l and l[0] != "#"}
+
+
+def delta(a, b):
+    """What differs between two lists of lines, in order, without where."""
+    if a == b: return []
+    return [l[0] + l[1:].strip() for l in difflib.unified_diff(a, b, n=0, lineterm="") if l[:2] != "@@" and l[:3] not in ("---", "+++")]
+
+
+def verdict(name, diff):
+    """Whether a difference is the one tools/known.txt has for this input. The digest comes first in what is printed."""
+    if not diff: return (name, "same", [])
+    digest = hashlib.sha1("\n".join(diff).encode()).hexdigest()[:12]
+    return (name, "known" if (name, digest) in KNOWN else "differs", [digest, *diff])
 
 
 def key(score):
@@ -61,27 +64,42 @@ def written(folder, name, fmt):
 
 
 def convert(tool, folder, scores, formats):
-    """One process for all. A score that ends it doesn't take those after it along."""
-    outputs = lambda name: [folder / f"{name}.{f}" for f in formats]
+    """One process for all. A score that ends it doesn't take those after it along. Returns what took too long."""
+    late = set()
     while scores:
         jobs = folder / f".{scores[0][1]}.json"
-        jobs.write_text(json.dumps([{"in": str(path), "out": [str(o) for o in outputs(name)]} for path, name in scores]))
+        jobs.write_text(json.dumps([{"in": str(path), "out": [str(folder / f"{name}.{f}") for f in formats]} for path, name in scores]))
         try:
             subprocess.run([tool, "-F", *SHEET, "-j", jobs], capture_output=True, timeout=30 + 3 * len(scores))
         except subprocess.TimeoutExpired:
-            pass
+            if len(scores) == 1: late.add(scores[0][1])
         jobs.unlink()
         left = [s for s in scores if not written(folder, s[1], formats[-1])]
         # Nothing came of the first one left, so try it alone, then go on without it.
         if len(scores) > 1 and left:
-            convert(tool, folder, left[:1], formats)
+            late |= convert(tool, folder, left[:1], formats)
         scores = left[1:]
+    return late
 
 
 def in_batches(tool, folder, scores, formats):
     folder.mkdir(parents=True, exist_ok=True)
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(lambda i: convert(tool, folder, scores[i:i + 50], formats), range(0, len(scores), 50)))
+    return set().union(*(convert(tool, folder, scores[i:i + 50], formats) for i in range(0, len(scores), 50)))
+
+
+def references(scores, formats):
+    """Has MuseScore make what the cache doesn't have, each format for itself."""
+    for f in formats:
+        missing = [s for s in scores if not (CACHE / f"{s[1]}.{f}.none").exists() and not written(CACHE, s[1], f)]
+        if not missing: continue
+        # It also writes a style, thumbnails and settings into the folder.
+        with tempfile.TemporaryDirectory(dir=CACHE, prefix=".run.") as run:
+            run = pathlib.Path(run)
+            in_batches(MSCORE, run, missing, [f])
+            for score in missing:
+                late = set() if written(run, score[1], f) else convert(MSCORE, run, [score], [f])
+                for m in written(run, score[1], f): m.replace(CACHE / m.name)
+                if not written(CACHE, score[1], f) and not late: (CACHE / f"{score[1]}.{f}.none").touch()
 
 
 def lines(text):
@@ -95,10 +113,10 @@ def loose(path):
 
 
 def project(path):
-    """The lines of all files of a project, each after the file's name."""
+    """The lines of all files of a project, each after the file's name, by name."""
     out = []
     with zipfile.ZipFile(path) as z:
-        for name in z.namelist():
+        for name in sorted(z.namelist()):
             data = z.read(name)
             if name.endswith("audiosettings.json"):
                 settings = json.loads(data)
@@ -112,31 +130,46 @@ def project(path):
     return out
 
 
-def compare(name, formats, folder, cache):
+def without_beams(rows):
+    """Without the beams that have no settings."""
+    out = []
+    for l in rows:
+        if l.endswith("</Beam>"):
+            k = next((k for k in range(len(out) - 1, -1, -1) if not out[k].endswith("<eid></eid>")), -1)
+            if k >= 0 and out[k].endswith("<Beam>"):
+                del out[k:]
+                continue
+        out.append(l)
+    return out
+
+
+def idle_beams(path):
+    """Whether MuseScore writes beams of this file that have no settings."""
+    data = path.read_bytes()
+    if data[:2] == b"PK":
+        with zipfile.ZipFile(path) as z: data = next((z.read(n) for n in z.namelist() if n.endswith(".mscx") and "/" not in n), b"")
+    v = re.search(rb'<museScore version="([\d.]+)"', data[:2000])
+    return v is not None and float(v[1]) <= 2.07
+
+
+def compare(score, formats, folder):
     """The verdict and what differs, for each format."""
     out = []
+    path, name = score
     for f in formats:
-        ref, ours = written(cache, name, f), written(folder, name, f)
-        known = f"{name.rsplit('_', 2)[0]}.{f}" in KNOWN
+        ref, ours = written(CACHE, name, f), written(folder, name, f)
         if not ref:
-            out.append((f"{name}.{f}", "no reference", []))
+            out.append((f"{name}.{f}", "refused" if (CACHE / f"{name}.{f}.none").exists() else "no reference", []))
         elif len(ref) != len(ours):
             out.append((f"{name}.{f}", "missing", [f"{len(ref)} files, ours {len(ours)}"]))
         elif f in ("mscx", "musicxml", "mscz"):
             read = project if f == "mscz" else loose
             a, b = read(ref[0]), read(ours[0])
-            if f == "mscz": a, b = sorted(a), sorted(b)
-            if a == b:
-                out.append((f"{name}.{f}", "same", []))
-                continue
-            a, b = collections.Counter(a), collections.Counter(b)
-            diff = [f"-{x.strip()}" for x in (a - b)] + [f"+{x.strip()}" for x in (b - a)]
-            beams = f != "musicxml" and "<Beam>" in "".join(diff) and all(d[0] == "-" and d.split(": ")[-1].strip("- ") in ("<Beam>", "</Beam>", "<eid></eid>") for d in diff)
-            out.append((f"{name}.{f}", "known" if beams or known else "differs", diff))
+            if a != b and f != "musicxml" and idle_beams(path): a, b = without_beams(a), without_beams(b)
+            out.append(verdict(f"{name}.{f}", delta(a, b)))
         else:
-            diff = [r.name for r, c in zip(ref, ours) if r.read_bytes() != c.read_bytes() and subprocess.run(
-                ["bash", "-c", '. "$1"; same "$2" "$3"', "same", ROOT / "tools/compare.sh", r, c], capture_output=True).returncode]
-            out.append((f"{name}.{f}", "same" if not diff else "known" if known else "differs", diff))
+            out.append(verdict(f"{name}.{f}", [r.name for r, c in zip(ref, ours) if r.read_bytes() != c.read_bytes() and subprocess.run(
+                ["bash", "-c", '. "$1"; same "$2" "$3"', "same", ROOT / "tools/compare.sh", r, c], capture_output=True).returncode]))
     return out
 
 
@@ -163,24 +196,13 @@ def main():
     if not scores:
         sys.exit("no scores")
     CACHE.mkdir(parents=True, exist_ok=True)
-    missing = [s for s in scores if not (CACHE / f"{s[1]}.none").exists() and not all(written(CACHE, s[1], f) for f in formats)]
-    if missing:
-        # It also writes a style, thumbnails and settings into the folder.
-        with tempfile.TemporaryDirectory(dir=CACHE, prefix=".run.") as run:
-            in_batches(MSCORE, pathlib.Path(run), missing, formats)
-            for _, name in missing:
-                made = [written(pathlib.Path(run), name, f) for f in formats]
-                if all(made):
-                    for m in sum(made, []): m.replace(CACHE / m.name)
-                elif not any(made) and not (CACHE / f"{name}.mscx").exists(): (CACHE / f"{name}.none").touch()
+    references(scores, formats)
     folder = OUT / of
     shutil.rmtree(folder, ignore_errors=True)
-    scores = [s for s in scores if not (CACHE / f"{s[1]}.none").exists()]    # MuseScore can't open those
-    in_batches(BSCORE, folder, scores, formats)
-    with ProcessPoolExecutor(3) as pool:
-        results = [r for rs in pool.map(compare, [s[1] for s in scores], [formats] * len(scores), [folder] * len(scores), [CACHE] * len(scores), chunksize=5) for r in rs]
-    for name, verdict, diff in results:
-        if verdict in ("differs", "missing", "no reference"): print(verdict, name, *diff[:6])
+    in_batches(BSCORE, folder, [s for s in scores if any(written(CACHE, s[1], f) for f in formats)], formats)
+    results = [r for s in scores for r in compare(s, formats, folder)]
+    for name, how, diff in results:
+        if how in ("differs", "missing", "no reference"): print(how, name, *diff[:7])
     count = collections.Counter(r[1] for r in results)
     print("plain:", ", ".join(f"{n} {v}" for v, n in sorted(count.items())), f"of {len(results)} outputs from {len(scores)} scores")
     return 1 if any(count[v] for v in ("differs", "missing", "no reference")) or not results else 0
