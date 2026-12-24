@@ -44,7 +44,9 @@ def sequence(seed, length, codes, audit):
         out.append('audit-start')
     for _ in range(length):
         x = r.random()
-        if x < .25:
+        if x < .06:
+            out.append(f"{r.choice(['', '', '', 'cmd-'])}haul/{r.randrange(40)}/{r.randrange(-150, 150)}/{r.randrange(-60, 60)}")
+        elif x < .25:
             out.append(f"{r.choice(['click', 'shift-click', 'cmd-click'])}/{r.randrange(300, 900)}/{r.randrange(150, 700)}")
         elif x < .35:
             out.append(r.choice(COMMON))

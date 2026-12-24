@@ -228,6 +228,12 @@ def gen_user_names():
     names = {t: {} for t in NAMED}
     for t, v, name in re.findall(r"\{\s*(\w+)::(\w+),\s*\"[^\"]*\",\s*(?:String\([^)]*\),\s*)?(?:muse::)?" + TR, conv):
         names.setdefault(t, {}).setdefault(v, name)
+    # Elements have a second name with a capital, which is the one shown by itself.
+    kinds = re.search(r"ELEMENT_TYPES \{(.*?)\n\};", conv, re.S).group(1)
+    for item in kinds.split("Item{")[1:]:
+        names.setdefault("ElementType", {})[re.search(r"ElementType::(\w+)", item)[1]] = re.findall(TR, item)[-1].replace("(s)", "")
+    for v, name in re.findall(r"\{ DynamicType::(\w+),\s*\"[^\"]*\",\s*SymId::\w+,\s*muse::" + TR, conv):
+        names.setdefault("DynamicType", {})[v] = name
     for v, sym in re.findall(r"\{ BarLineType::(\w+),\s*SymNames::userNameForSymId\(SymId::(\w+)\)", src("dom/barline.cpp")):
         names.setdefault("BarLineType", {})[v] = by_symbol[sym]
     for v, name in re.findall(r"\{ OttavaType::(\w+),[^{}]*?" + TR, src("dom/ottava.h")):
@@ -236,7 +242,7 @@ def gen_user_names():
         for v, name in re.findall(r"case " + t + r"::(\w+):\s*return " + TR, src(path)):
             names.setdefault(t, {})[v] = name
     out = []
-    for t in NAMED + ["ArticulationTextType", "BarLineType", "OttavaType", "HairpinType", "SlurStyleType", "SpacerType"]:
+    for t in NAMED + ["ElementType", "DynamicType", "ArticulationTextType", "BarLineType", "OttavaType", "HairpinType", "SlurStyleType", "SpacerType"]:
         unknown = [k for k in names[t] if k not in VALUES[t]]
         if unknown or not names[t]:
             sys.exit(f"user names of {t}: {unknown or 'none found'}")
