@@ -372,8 +372,32 @@ priv struct Metro {
 
 priv fn skip_space(chars: [std.text.Char], start: u64) -> u64 {
     let i = start
-    while i < chars.len() && chars[i] is ' ' | '\t' | '\n' { i += 1 }
+    while i < chars.len() && (chars[i] == ' ' || (chars[i] >= 9 && chars[i] <= 13)) { i += 1 }
     i
+}
+
+// ExportMusicXml's indexOf enumerates non-overlapping \s*=\s* matches
+// in the entire text, then finds each matched string again from `from`.
+// Only the first string found counts, and only if it starts at `from`.
+priv fn equation_end(chars: [std.text.Char], from: u64) -> Option<u64> {
+    if from >= chars.len() { return .None }
+    let i: u64 = 0
+    while i < chars.len() {
+        let eq = skip_space(chars, i)
+        if eq == chars.len() { break }
+        if chars[eq] != '=' { i = eq + 1; continue }
+        let after = skip_space(chars, eq + 1)
+        let len = after - i
+        let pos = from
+        while pos + len <= chars.len() {
+            let k: u64 = 0
+            while k < len && chars[pos + k] == chars[i + k] { k += 1 }
+            if k == len { return if pos == from { .Some(pos + len) } else { .None } }
+            pos += 1
+        }
+        i = after
+    }
+    .None
 }
 
 priv fn digit(c: std.text.Char) -> bool { c >= '0' && c <= '9' }
@@ -403,13 +427,7 @@ priv fn find_metronome(chars: [std.text.Char]) -> Option<Metro> {
             ms_score.Duration.find_beat(chars[..std.num.min(chars.len(), end)], i).map { move m => m.0 } ?? ms_score.NO_DURATION
         }
         let mark = Metro { start: i, end, first: beat }
-        // indexOf first matches the complete whitespace around '=' and
-        // only then searches for that string from the beat's end. A byte
-        // offset landing inside that match cannot consume a shorter one.
-        if i != at && end <= chars.len() && chars[end - 1] is ' ' | '\t' | '\n' { return .Some(move mark) }
-        let eq = skip_space(chars, end)
-        if eq < chars.len() && chars[eq] == '=' {
-            let start = skip_space(chars, eq + 1)
+        if equation_end(chars, end) is .Some(start) {
             if ms_score.Duration.find_beat(chars, start) is .Some(other) {
                 if other.1 != start { return .None }
                 mark.second = other.0
@@ -456,6 +474,18 @@ test "MEI tempo-01: pattern order and byte offsets distinguish reversed metric m
     }
 }
 
+test "testTempo1: findMetronome searches the first matching equation spelling from the end of the beat" {
+    let beat = ms_score.Duration.new(.VQuarter, 0).beat_text()
+    for (prefix, rate) in [("A=B", false), ("A = B", true), ("A  =  B", true), ("A= B", false)] {
+        let input = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Tempo><text>$prefix$beat = 40</text></Tempo><Rest><durationType>measure</durationType></Rest></voice></Measure></Staff></Score></museScore>"
+        let s = ms_mscx.read_mscx(std.bytes.of_str(input))?
+        let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+        assert xml.contains("<per-minute>40</per-minute>") == rate
+        assert xml.contains(" = 40</words>") != rate
+        assert xml.contains("></words>") != rate
+    }
+}
+
 test "findMetronome: an accented prefix can push the byte index inside the equation" {
     let beat = ms_score.Duration.new(.VQuarter, 1).beat_text()
     let input = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Tempo><text>très lent $beat = 40</text></Tempo><Rest><durationType>measure</durationType></Rest></voice></Measure></Staff></Score></museScore>"
@@ -465,18 +495,23 @@ test "findMetronome: an accented prefix can push the byte index inside the equat
 }
 
 // MScoreTextToMusicXml::split: preserve fragment styles on either side.
-priv fn word_range(lines: [ms_score.TextBlock], start: u64, end: u64) -> Vec<ms_score.TextBlock> {
+priv fn word_range(lines: [ms_score.TextBlock], start: u64, end: u64, middle: u64 = 0) -> Vec<ms_score.TextBlock> {
     let out: Vec<ms_score.TextBlock> = []
     let pos: u64 = 0
     for line in lines {
         let block = ms_score.TextBlock {}
         for f in line.fragments {
+            let from = pos
             let text = ""
             for c in f.text.chars() {
                 if pos >= start && pos < end { std.text.push_char(mut text, c) }
                 pos += 1
             }
-            if !text.is_empty() || (f.text.is_empty() && pos >= start && pos <= end) {
+            // split checks the first middle fragment against the size of
+            // the previous destination. An exact fit after a nonempty
+            // prefix leaves a styled empty run at the head of the suffix.
+            let split = middle > 0 && from <= middle && pos == start && !line.eol
+            if split || !text.is_empty() || (f.text.is_empty() && pos >= start && pos <= end) {
                 block.fragments.push(ms_score.TextFragment { format: f.format.clone(), text: move text })
             }
         }
@@ -533,21 +568,9 @@ priv fn words_metronome(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     if mark.second.is_valid() { write_beat(mut w, mark.second) } else { optional_leaf(mut w, "per-minute", mark.rate) }
     end(mut w, "metronome")
     end(mut w, "direction-type")
-    if mark.end < chars.len() { write_words(mut w, s, id, word_range(lines, mark.end, chars.len()), false) }
-    else if mark.start > 0 && mark.end == chars.len() && !lines.is_empty() {
-        // MScoreTextToMusicXml::split tests the first middle fragment
-        // against the previous destination's size. If it exactly spans
-        // the mark, splitting at its end leaves a styled empty suffix.
-        let last = lines[lines.len() - 1]
-        if !last.eol && !last.fragments.is_empty() {
-            let frag = last.fragments[last.fragments.len() - 1]
-            let columns: u64 = 0
-            for _ in frag.text.chars() { columns += 1 }
-            if columns >= mark.end - mark.start {
-                let suffix = ms_score.TextFragment { format: frag.format.clone(), text: "" }
-                write_words(mut w, s, id, [ms_score.TextBlock { fragments: [move suffix] }], false)
-            }
-        }
+    if mark.end < chars.len() || (mark.start > 0 && mark.end == chars.len()) {
+        let suffix = word_range(lines, mark.end, chars.len(), mark.start)
+        if !suffix.is_empty() { write_words(mut w, s, id, suffix, false) }
     }
 }
 
