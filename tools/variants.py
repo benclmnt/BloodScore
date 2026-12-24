@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """The vtest scores laid out by both programs in another layout mode or with other styles.
 
-    tools/variants.py KIND [REGEX]     KIND: page (as they are) | line | system | NAME=VALUE[,NAME=VALUE...] (styles)
+    tools/variants.py KIND [REGEX]     KIND: page (as they are) | line | system | concert | NAME=VALUE[,NAME=VALUE...] (styles)
 
 Prints the scores that differ (share of primitives in place, number out of place). The reference's drawdata is cached in
 out/variants, by the bytes of each variant, so that a second run only lays out ours. Each program runs once per batch.
+For `concert` the reference turns concert pitch on and saves the scores, as that moves keys and chord symbols too: the
+style concertPitch=1 alone makes files that no program writes.
 """
 import glob, hashlib, json, os, re, subprocess, sys, zipfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import drawdiff as dd
 
 BATCH = 60
+MSCORE = dd.REFERENCE + "/MuseScore 4.app/Contents/MacOS/mscore"
 
 
 def variant(src, kind):
@@ -33,6 +36,25 @@ def variant(src, kind):
                     text = text.replace("</Style>", tag + "</Style>", 1)
             files[n] = text.encode()
     return files
+
+
+def in_concert(names, work):
+    """Has the reference save the scores at concert pitch: the names of the files it wrote."""
+    style = work + "/concert.mss"
+    with open(style, "w") as f:
+        f.write('<?xml version="1.0"?>\n<museScore version="4.60">\n<Style><concertPitch>1</concertPitch></Style>\n</museScore>\n')
+    made = [(name, "%s/s/%s_concert.mscz" % (work, full[:-5]), "%s/s/%s" % (work, full)) for name, full in names]
+    todo = [m for m in made if not os.path.exists(m[1])]
+    for i in range(0, len(todo), BATCH):
+        jobs = "%s/m/jobs%d.json" % (work, os.getpid())
+        with open(jobs, "w") as f:
+            json.dump([{"in": src, "out": out} for _, out, src in todo[i:i + BATCH]], f)
+        subprocess.run([MSCORE, "-F", "-S", style, "-j", jobs], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=900)
+        os.remove(jobs)
+    for name, out, _ in made:
+        if not os.path.exists(out):
+            print("not saved  %s" % name)
+    return [(name, os.path.basename(out)) for name, out, _ in made if os.path.exists(out)]
 
 
 def draw(tool, stage, out):
@@ -60,7 +82,9 @@ def main():
                 for n, b in files.items():
                     z.writestr(n, b)
         names.append((name, full))
-    for tool, side in ((dd.REFERENCE + "/MuseScore 4.app/Contents/MacOS/mscore", "r"), (dd.BSCORE, "c")):
+    if kind == "concert":
+        names = in_concert(names, work)
+    for tool, side in ((MSCORE, "r"), (dd.BSCORE, "c")):
         todo = [f for _, f in names if side == "c" or not os.path.exists("%s/r/%s.json" % (work, f[:-5]))]
         for i in range(0, len(todo), BATCH):
             stage = "%s/m/%s%d" % (work, side, os.getpid())
