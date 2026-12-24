@@ -102,8 +102,10 @@ one() {
   [[ "$s" = /* ]] || s="$PWD/$s"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
   ro="$(outputs "$REF" "$name")"
-  # warm the shared cache; MuseScore gets 30 minutes (119 pages of goldberg to PNG take it over 5), bscore 5
-  [ -n "$ro" ] || { LIMIT=1800 produce "$MSCORE" "$name" "$REF" "$s"; mrc=$?; ro="$(outputs "$REF" "$name")"; }
+  # Warm the shared cache. Rendering every page takes MuseScore long on big scores (goldberg's 119 PNG pages: 12 min), so
+  # it gets 30 minutes for those; 5 for the rest, where only a hang (a corrupt file) runs that long.
+  local lim=300; case "$FMT" in svg|pdf|png) lim=1800 ;; esac
+  [ -n "$ro" ] || { LIMIT=$lim produce "$MSCORE" "$name" "$REF" "$s"; mrc=$?; ro="$(outputs "$REF" "$name")"; }
   # MuseScore refuses the file: we match by refusing it the same way (same nonzero exit status, nothing written; a
   # timeout, 124, never matches).
   [ -n "$ro" ] || {
