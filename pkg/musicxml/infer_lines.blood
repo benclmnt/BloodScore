@@ -1,0 +1,121 @@
+namespace ms_musicxml
+
+// isLikelyTempoLine tests word prefixes, unlike isLikelyTempoText,
+// which also matches inside a word and takes precedence for plain text.
+priv fn likely_tempo_line(lower: str) -> bool {
+    for word in lower.split(" ") {
+        for prefix in ["accel", "faster", "mosso", "rit", "rubato", "slower", "stretto"] {
+            if word.starts_with(prefix) { return true }
+        }
+    }
+    false
+}
+
+priv fn tempo_change_type(lower: str) -> ms_score.GradualTempoChangeType {
+    if lower.contains("accel") { return .Accelerando }
+    if lower.contains("allarg") { return .Allargando }
+    if lower == "calando" { return .Calando }
+    if lower.contains("lent") { return .Lentando }
+    if lower == "morendo" { return .Morendo }
+    if lower.contains("precipitando") { return .Precipitando }
+    if lower.contains("rall") { return .Rallentando }
+    if lower.contains("rit") { return .Ritardando }
+    if lower.contains("smorz") { return .Smorzando }
+    if lower == "stringendo" { return .Stringendo }
+    .Undefined
+}
+
+priv fn set_tempo_line(mut s: ms_score.Score, id: ms_score.ItemId, lower: str) {
+    // A dashes pair was provisionally created as a staff TextLine. Its
+    // span row and explicit endpoints are shared by GradualTempoChange.
+    s.items[id.index()].kind = .GradualTempoChange
+    s.init_tempo_line(id)
+    s.set(id, .TempoChangeType, .Int(tempo_change_type(lower).to_int()))
+}
+
+// terminateInferredLine: a dynamic or tempo mark can end several lines
+// on its staff. A coincident mark leaves the zero-duration line pending.
+priv fn terminate_lines(mut s: ms_score.Score, mut lines: Vec<ms_score.ItemId>, kind: ms_score.ElementType, tick: ms_score.Fraction, track: u64) fails { Error } {
+    let keep: u64 = 0
+    for i in 0..lines.len() {
+        let id = lines[i]
+        let row = s.at(id)
+        let start = s.spans[row].tick
+        if s.kind(id) == kind && s.track(id) / ms_score.VOICES == track / ms_score.VOICES && tick > start {
+            let length = advance(tick, start.neg())?
+            if length <= ms_score.Fraction.new(24, 4) {
+                s.spans[row].track2 = track.to_u16()
+                s.spans[row].ticks = length
+                continue
+            }
+        }
+        lines[keep] = id
+        keep += 1
+    }
+    lines.truncate(keep)
+}
+
+priv fn inferred_line(mut s: ms_score.Score, mut lines: Vec<ms_score.ItemId>, tag: TimedTag, tick: ms_score.Fraction, track: u64, side: ms_score.DirectionV, kind: ms_score.ElementType, move label: str) -> ms_score.ItemId fails { Error } {
+    // Both addInferred* routines get tick + m_offset and then add the
+    // offset again. They do not use the integer-tick spanner map.
+    let offset = tag.rhythm.length
+    let start = if offset.neg() > tick { ms_score.FRACTION_ZERO } else { advance(tick, offset)? }
+    let id = s.create(kind, track)
+    let row = s.at(id)
+    s.spans[row].tick = start
+    s.spans[row].track2 = track.to_u16()
+    set_direction_placement(mut s, id, side)
+    if kind is .Hairpin {
+        let ty: ms_score.HairpinType = if label.contains("cresc") { .CrescLine } else { .DimLine }
+        s.set(id, .HairpinType, .Int(ty.to_int()))
+        s.put(id, .LineVisible, .Bool(false))
+        // setBeginText and setContinueText keep the hairpin's style
+        // flags. The labels are engraved but not saved as overrides.
+        s.put_styled(id, .BeginText, .Str(move label))
+        s.put_styled(id, .ContinueText, .Str(""))
+    } else {
+        s.put(id, .BeginText, .Str(move label))
+        s.put(id, .ContinueText, .Str(""))
+    }
+    s.add_spanner(id)
+    lines.push(id)
+    id
+}
+
+test "testInferredCrescLines2: terminate only on the same staff within 24 quarters" {
+    let start = "<direction><direction-type><words default-y='60'>cresc. poco</words></direction-type></direction>"
+    let other = "<direction><direction-type><dynamics><p/></dynamics></direction-type><staff>2</staff></direction>"
+    let stop = "<direction><direction-type><dynamics><f/></dynamics></direction-type></direction>"
+    let rest = "<note><rest/><duration>4</duration><type>whole</type></note>"
+    for count in 6..=7 {
+        let bars = "<measure><attributes><divisions>1</divisions><staves>2</staves></attributes>$start$rest</measure>"
+        for _ in 1..count { bars.push("<measure>$other$rest</measure>") }
+        bars.push("<measure>$stop$rest</measure>")
+        let s = ImportOptions { infer_text_type: true }.decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'>$bars</part></score-partwise>")?
+        assert s.spanners.len() == 1
+        let id = s.spanners[0]
+        assert s.hairpin_type(id) is .CrescLine && !s.is_above(id) && !s.get_bool(id, .LineVisible)
+        assert s.spanner(id).ticks == (if count == 6 { ms_score.Fraction.new(6, 1) } else { ms_score.FRACTION_ZERO })
+        assert s.get_str(id, .BeginText) == "cresc. poco" && s.is_styled(id, .BeginText)
+    }
+}
+
+// Only unpaired tempo words go through addSystemElement. Explicit
+// dashes keep their own staff, even when they describe a tempo change.
+priv fn copy_tempo_lines(mut s: ms_score.Score, lines: [ms_score.ItemId]) {
+    for id in lines {
+        let tick = s.spanner(id).tick
+        let bar = s.measure_at(tick)
+        if bar.ok() {
+            let seg = s.find_segment(bar, ms_score.SEG_CHORD_REST, tick.sub(s.measure(bar).tick))
+            if seg.ok() { remove_repeated_text(mut s, seg, id, s.get_str(id, .BeginText)) }
+        }
+        for staff in s.system_object_staves {
+            if staff == 0 { continue }
+            let other = system_copy(mut s, id, staff)
+            let row = s.at(other)
+            s.spans[row].track2 = (staff * ms_score.VOICES).to_u16()
+            s.add_spanner(other)
+        }
+    }
+}
