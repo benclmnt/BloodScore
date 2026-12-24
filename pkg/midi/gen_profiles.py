@@ -94,6 +94,10 @@ lines.extend(['', 'priv const PROFILES: [Profile; 5] = ['])
 for index, category in enumerate(profiles):
     name = category if category in ['strings', 'winds'] else category[:-1]
     profile = json.loads((resources / f'general_{name}_articulations_profile.json').read_text())
+    # On families with chord lines both glissando styles contribute
+    # the same pitch pattern when combined with a doit, fall, etc.
+    if profile['patterns'].get('Doit'):
+        assert profile['patterns']['DiscreteGlissando'][0]['pitchPattern'] == profile['patterns']['ContinuousGlissando'][0]['pitchPattern']
     # All measured subdivisions share the same MPE pattern in 4.7.8.
     for division in ['16th', '32nd', '64th']:
         assert profile['patterns'][f'Tremolo{division}'] == profile['patterns']['Tremolo8th']

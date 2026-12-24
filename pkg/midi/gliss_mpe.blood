@@ -18,33 +18,63 @@ priv fn discrete_step(seconds: f64, count: u64) -> f32 {
     (seconds * 1000000.0).round().to_f32() / count.to_f32()
 }
 
-priv fn discrete_gliss(s: ms_score.Score, note: ms_score.ItemId, line: ms_score.ItemId, harp: bool, g: Gesture, track: TrackPlayback, timeline: ms_score.RepeatList, pass: u64, family: u64, mut lane: Lane) {
+// GlissandosRenderer discloses the same NoteEvents whether they will
+// sound separately or become intermediate points in a multibend.
+priv fn each_gliss_step(s: ms_score.Score, note: ms_score.ItemId, line: ms_score.ItemId, at: i64, seconds: f64, emit: (i64,i64,i32) -> ()) {
+    let staff = s.staff_of(note)
+    let harp = !s.part_of(staff).instruments.is_empty() && s.instrument(staff, s.tick(note)).id == "harp"
     let pitches: [u8; 128] = [0; 128]
     let count = gliss_pitches(s, note, s.spanner(line).end, gliss_style(s, line, harp), harp, mut pitches)
-    if count == 0 { return }
-    let play = g.clone()
-    let (seconds, span) = tied_span(s, note, track, family, timeline, pass, mut play)
     let step = discrete_step(seconds, count)
-    let origin = timeline.seconds(s.tempo, (g.tick + g.offset).to_i32())
-    let at = (origin * 1000000.0).to_i64()
-    if g.window is .Some(w) { at += (w.start * 1000000.0).round().to_i64() }
-    // Glissando::pitchSteps supplies relative steps. Rebase the
-    // compatibility pitches on NominalNoteCtx, without GP harmonics.
-    let shift = mpe_key(s, note) - compat_pitch(s, note)
+    let base = compat_pitch(s, note)
     let first: u64 = if s.note(note).tie_back.ok() { 1 } else { 0 }
     for i in first..count {
         // noteCtx.timestamp += i * durationStep adds in float before
         // truncation, including when a long score loses low timestamp bits.
         let time = (at.to_f32() + i.to_f32() * step).to_i64()
-        disclosed_hit(s, timeline, track.velocity, mut lane, play, pitches[i].to_i32() + shift, time, step.to_i64(), span)
+        emit(time, step.to_i64(), pitches[i].to_i32() - base)
+    }
+}
+
+priv fn discrete_gliss(s: ms_score.Score, note: ms_score.ItemId, line: ms_score.ItemId, g: Gesture, track: TrackPlayback, timeline: ms_score.RepeatList, pass: u64, family: u64, mut lane: Lane) {
+    let play = g.clone()
+    let (seconds, span) = tied_span(s, note, track, family, timeline, pass, mut play)
+    let origin = timeline.seconds(s.tempo, (g.tick + g.offset).to_i32())
+    let at = (origin * 1000000.0).to_i64()
+    if g.window is .Some(w) { at += (w.start * 1000000.0).round().to_i64() }
+    let key = mpe_key(s, note)
+    let duration: i64 = 0
+    let range: i32 = 0
+    if play.pitch_line.ok() {
+        let sp = s.spanner(line)
+        let ticks = sp.ticks.ticks().to_i64().abs()
+        duration = (chord_seconds(s, sp.tick.ticks(), if ticks == 0 { g.ticks } else { ticks }) * 1000000.0).round().to_i64()
+        range = (mpe_key(s, sp.end) - key) * PITCH_STEP
+    }
+    let start = (origin * 1000000.0).to_i64()
+    each_gliss_step(s, note, line, at, seconds) { time, length, delta =>
+        // updateArticulationBoundaries rescales the pitch range by the
+        // occupied end percentage, not the length of this step.
+        let occupied = if duration > 0 { ((time + length - start).to_f32() / duration.to_f32() * 10000.0).to_i32() } else { 0 }
+        let level = (range.to_f32() * (occupied.to_f32() / 10000.0)).to_i32()
+        disclosed_hit(s, timeline, track.velocity, mut lane, play, key + delta, time, length, span, level)
     }
 }
 
 // NoteEvent::calculatePitchCurve converts the profile's percentage offsets
 // to MPE pitch levels. A zero or single-step range uses the raw pattern.
-fn BendPath.profile_curve(mut path: BendPath, mark: u64, range: i32) {
+fn BendPath.profile_curve(mut path: BendPath, mark: u64, pitch_range: i32) {
     path.curve.clear()
-    let values = pitch_pattern(mark)
+    let range = pitch_range
+    let values = pitch_pattern(mark & ~MPE_DISCRETEGLISSANDO)
+    if mark & MPE_DISCRETEGLISSANDO != 0 {
+        // ArticulationMap averages non-flat patterns before NoteEvent
+        // scales them. The gliss contributes even though only the chord
+        // line is itself a bend supported by FluidSequencer.
+        let glide = pitch_pattern(MPE_CONTINUOUSGLISSANDO)
+        for i in 0..values.len() { values[i] = (values[i] + glide[i]) / 2 }
+        range /= 2
+    }
     for i in 0..values.len() {
         let value = values[i]
         let level = if range == 0 || range == PITCH_STEP { value }
@@ -80,11 +110,11 @@ priv fn chord_line_mark(s: ms_score.Score, line: ms_score.ItemId) -> u64 {
 
 // Glissandi and chord lines carry the articulation's clock even when a
 // tie or scoop starts the note earlier. Clip the curve at the actual gate.
-priv fn profile_slide(s: ms_score.Score, timeline: ms_score.RepeatList, g: Gesture, off: i64, mut lane: Lane, multibend: bool = false) {
+priv fn profile_slide(s: ms_score.Score, timeline: ms_score.RepeatList, g: Gesture, off: i64, mut lane: Lane, multibend: bool = false, gliss_range: i32 = 0) {
     let first = s.tick(g.pitch_line).ticks().to_i64()
     let ticks = g.ticks
-    let range: i32 = 0
-    let mark = g.marks & CHORD_LINES
+    let range = gliss_range
+    let mark = g.marks & (CHORD_LINES | MPE_DISCRETEGLISSANDO)
     if s.kind(g.pitch_line) is .Glissando {
         let line = s.spanner(g.pitch_line)
         let span = line.tick2().ticks().to_i64() - first
