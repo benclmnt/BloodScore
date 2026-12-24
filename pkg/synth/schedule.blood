@@ -69,11 +69,34 @@ test "FluidSynth process: the 15 second attack in harmony-35 crosses a buffered 
     assert sparse.schedule(1500, 44100)? == 128
 }
 
+test "FluidSequencer preserves integer curve timestamps before scheduling a dense portamento" {
+    let a = "<Spanner type='Glissando'><Glissando><glissandoStyle>portamento</glissandoStyle></Glissando><next><location><fractions>1/4</fractions></location></next></Spanner>"
+    let b = "<Spanner type='Glissando'><prev><location><fractions>-1/4</fractions></location></prev></Spanner>"
+    let notes = "<Chord><durationType>quarter</durationType><Note><pitch>65</pitch>$a</Note></Chord><Chord><durationType>quarter</durationType><Note><pitch>71</pitch>$b</Note></Chord>"
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument id='piano'/></Part><Staff><Measure><voice>$notes</voice></Measure></Staff></Score></museScore>")?
+    for bpm in [120i64,60,45,30] {
+        s.tempo.set_tempo(0, bpm.to_f64() / 60.0)
+        let (file, timeline) = ms_midi.render_timed(s, ms_midi.Options { soundfont: true })?
+        let count: i64 = 0
+        let seq = SequenceClock {}
+        for p in points(file, .Score, timeline, s.tempo)? {
+            if p.kind != 0xe0 { continue }
+            // FluidSequencer::addPitchCurve: 15 intervals in the first
+            // tenth. At 120 BPM 46,667 us consumes frame 2,049, not 2,048.
+            assert p.time == (count * (6000000 / bpm) + 7) / 15
+            let frame = seq.schedule(p.time.to_u64(), 44100)?
+            if count == 14 && bpm == 120 { assert seq.offset == 2049 && frame == 2112 }
+            count += 1
+            if count == 16 { break }
+        }
+        assert count == 16
+    }
+}
+
 @derive(Copy)
 priv struct Point {
-    tick: i64
-    subtick: u16 = 0
-    pause_lead_us: u32 = 0
+    // SMF tick or exact score microsecond, resolved before merging tracks.
+    time: i64
     tuning: f32 = 0.0
     tempo: u32 = 0
     channel: u8 = 0
@@ -97,7 +120,7 @@ priv fn Point.priority(e: Point) -> u8 {
 
 // Stable track/event order at equal priority, including program changes.
 // Compact sparse port/channel pairs into the player's 256 voice buses.
-priv fn points(file: ms_midi.File, source: Source = .Midi) -> Vec<Point> fails { Error } {
+priv fn points(file: ms_midi.File, source: Source = .Midi, timeline: ms_score.RepeatList = ms_score.RepeatList {}, tempo: ms_score.TempoMap = ms_score.TempoMap {}) -> Vec<Point> fails { Error } {
     let out: Vec<Point> = []
     let channels: Map<u16,u8> = Map.new()
     for track in file.tracks {
@@ -118,7 +141,7 @@ priv fn points(file: ms_midi.File, source: Source = .Midi) -> Vec<Point> fails {
                     if data.len() != 3 { fail .InvalidTime }
                     let tempo = data[0].to_u32() * 65536 + data[1].to_u32() * 256 + data[2].to_u32()
                     if tempo == 0 { fail .InvalidTime }
-                    out.push(Point { tick: e.tick, tempo })
+                    out.push(Point { time: e.tick, tempo })
                 }
                 continue
             }
@@ -141,13 +164,14 @@ priv fn points(file: ms_midi.File, source: Source = .Midi) -> Vec<Point> fails {
             let sequence = if source is .Score && file.patches.get_view(e.lane.to_u64()) is .Some(sound) && sound.source is .Some(base) {
                 channels.lookup(base) ?? channel
             } else { channel }
-            out.push(Point { tick: e.tick, subtick: e.subtick, pause_lead_us: e.pause_lead_us, tuning: e.tuning_cents(), channel, sequence, kind, percussion: source is .Midi && e.channel() == 9, a: e.a, b: e.b, lane: e.lane })
+            let time = if source is .Score { e.score_timestamp(timeline, tempo) catch { _ => fail .InvalidTime } } else { e.tick }
+            out.push(Point { time, tuning: e.tuning_cents(), channel, sequence, kind, percussion: source is .Midi && e.channel() == 9, a: e.a, b: e.b, lane: e.lane })
         }
     }
     if source is .Score {
-        out.sort_by { a, b => a.tick.cmp(b.tick).then(b.pause_lead_us.cmp(a.pause_lead_us)).then(a.subtick.cmp(b.subtick)).then(a.priority().cmp(b.priority())) }
+        out.sort_by { a, b => a.time.cmp(b.time).then(a.priority().cmp(b.priority())) }
     } else {
-        out.sort_by { a, b => a.tick.cmp(b.tick) }
+        out.sort_by { a, b => a.time.cmp(b.time) }
     }
     out
 }
@@ -159,7 +183,7 @@ test "A grace bend before the first beat starts the sample clock at zero" {
     track.message(0, 0x90, 52, 80)
     track.message(0, 0xe0, 85, 74)
     let events = points(ms_midi.File { division: 480, tracks: [move track] })?
-    assert events.len() == 2 && events[0].tick == 0 && events[1].kind == 0xe0 && events[1].b == 74
+    assert events.len() == 2 && events[0].time == 0 && events[1].kind == 0xe0 && events[1].b == 74
 }
 
 test "SMPTE drop frame ignores PPQ tempo events and keeps 30000/1001 precision" {
@@ -170,7 +194,7 @@ test "SMPTE drop frame ignores PPQ tempo events and keeps 30000/1001 precision" 
     let events = points(smpte)?
     assert events.len() == 1 && events[0].percussion
     let clock = frame_clock(smpte, 48000)?
-    clock.advance(events[0].tick)?
+    clock.advance(events[0].time)?
     assert clock.frame == 48048
 }
 
@@ -290,22 +314,6 @@ pub fn Bank.schedule(bank: Bank, file: ms_midi.File, rate: u32, polyphony: u64) 
     bank.schedule_events(file, AudioOptions { rate, polyphony }, .Midi, ms_score.RepeatList {}, ms_score.TempoMap {})?
 }
 
-// arrangementutils.h::timestampFromTicks. A pause is already part of
-// the unwound timeline, including the final-pass-only section breaks.
-priv fn score_timestamp(timeline: ms_score.RepeatList, tempo: ms_score.TempoMap, e: Point) -> u64 fails { Error } {
-    if e.subtick >= 1000 || e.tick < 0 || e.tick > std.i32.MAX.to_i64() { fail .InvalidTime }
-    let tick = e.tick.to_i32()
-    let seconds = timeline.seconds(tempo, tick)
-    if e.subtick != 0 {
-        let rate = tempo.tempo(timeline.written(tick)) * tempo.speed * ms_score.DIVISION.to_f64()
-        seconds += e.subtick.to_f64() / (1000.0 * rate)
-    }
-    if !(seconds >= 0.0 && seconds < std.u64.MAX.to_f64() / 1000000.0) { fail .InvalidTime }
-    let at = (seconds * 1000000.0).to_u64()
-    if at < e.pause_lead_us.to_u64() { fail .InvalidTime }
-    at - e.pause_lead_us.to_u64()
-}
-
 fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, source: Source, timeline: ms_score.RepeatList, tempo: ms_score.TempoMap) -> Playback fails { Error } {
     let rate = options.rate
     let polyphony = options.polyphony
@@ -323,14 +331,13 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
     let expression = if source is .Score { NATURAL_EXPRESSION } else { 127 }
     let states = Vec.filled(256, Setup { expression })
     let flush: [bool; 256] = [false; 256]
-    for e in points(file, source)? {
-        if source is .Midi { clock.advance(e.tick)? }
+    for e in points(file, source, timeline, tempo)? {
+        if source is .Midi { clock.advance(e.time)? }
         if e.tempo != 0 { clock.numerator = rate.to_u64() * e.tempo.to_u64(); continue }
         let ch = e.channel
         let i = ch.to_u64()
         let frame = if source is .Score {
-            let timestamp = score_timestamp(timeline, tempo, e)?
-            let at = sequences[e.sequence.to_u64()].schedule(timestamp, rate)?
+            let at = sequences[e.sequence.to_u64()].schedule(e.time.to_u64(), rate)?
             // Independent tracks can land on opposite sides of a quantum.
             if !p.commands.is_empty() && at < p.commands[p.commands.len() - 1].frame { reorder = true }
             at
