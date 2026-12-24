@@ -6,7 +6,8 @@
 # FORMAT: drawdata | mscx | musicxml | mei | mid | svg | png | pdf | meta | elements
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
-# Exit 0 only if every score matches. Report: out/report-FORMAT.txt. Scores run in parallel (JOBS, default: all cores).
+# Exit 0 only if every score matches. Report: out/report-FORMAT.txt. One score at a time: the workers are the parallelism (JOBS=N to
+# spread one run over N cores on an otherwise idle machine).
 # Byte-identical outputs pass directly. Otherwise DrawData must pass both MuseScore's comparator
 # and a comparison in page coordinates (DrawDataComp ignores the state transforms).
 set -uo pipefail
@@ -130,7 +131,7 @@ main() {
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
   done | sort | tr '\n' '\0' |
-    xargs -0 -n 1 -P "${JOBS:-$(sysctl -n hw.ncpu)}" "$ROOT/tools/compare.sh" --one "$FMT" | sort -k2 > "$report"
+    xargs -0 -n 1 -P "${JOBS:-1}" "$ROOT/tools/compare.sh" --one "$FMT" | sort -k2 > "$report"
   local pass fail; pass=$(grep -c '^PASS' "$report"); fail=$(grep -c '^FAIL' "$report")
   echo "$FMT: $pass passed, $fail failed of $((pass + fail)) (report: ${report#$ROOT/})"
   [ "$fail" = 0 ]

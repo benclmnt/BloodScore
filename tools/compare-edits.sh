@@ -106,7 +106,7 @@ main() {
   done
   printf '{ "uri": "musescore://extensions/%s", "type": "macros", "title": "muse edit cases", "version": "1", "apiversion": 1, "actions": [ %s ] }\n' \
     "$EXT" "$actions" > "$PROFILE/manifest.json"
-  local jobs="${JOBS:-$(sysctl -n hw.ncpu)}" report="$ROOT/out/report-edits.txt" every=1
+  local jobs="${JOBS:-1}" report="$ROOT/out/report-edits.txt" every=1
   [ $# -gt 0 ] || { set -- "$REFERENCE/src/vtest/scores"; every="${EVERY:-8}"; }
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
