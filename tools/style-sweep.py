@@ -2,18 +2,16 @@
 #   python3 tools/style-sweep.py PART/OF [REGEX]     every style in scores that use it; report in out/sw/report*.txt
 #   python3 tools/style-sweep.py SID [VALUE] [STEP]  one style in every STEPth vtest score; VALUE as "('attributes','text')"
 # EX=1 takes the other enum values. BSCORE is the program to check.
-import sys,os,re,glob,json,zipfile,random,subprocess,shutil,importlib.util,hashlib
+import collections,sys,os,re,glob,json,zipfile,random,subprocess,shutil,importlib.util,hashlib
 spec=importlib.util.spec_from_file_location('dd','tools/drawdiff.py'); dd=importlib.util.module_from_spec(spec); spec.loader.exec_module(dd)
 R='reference/'
 M=R+'MuseScore 4.app/Contents/MacOS/mscore'
 V=R+'src/vtest/scores/'; F=R+'src/src/engraving/tests/all_elements_data/'
-import collections
 vals=collections.defaultdict(collections.Counter)
-if True:
-    for f in glob.glob(V+'*.mscz'):
-        try: m=zipfile.ZipFile(f).read('score_style.mss').decode()
-        except KeyError: continue
-        for a,b,c in re.findall(r'^    <(\w+)( [^>]*?)?(?:/>|>(.*)</\w+>)$',m,re.M): vals[a][(b.strip(),c)]+=1
+for f in glob.glob(V+'*.mscz'):
+    try: m=zipfile.ZipFile(f).read('score_style.mss').decode()
+    except KeyError: continue
+    for a,b,c in re.findall(r'^    <(\w+)( [^>]*?)?(?:/>|>(.*)</\w+>)$',m,re.M): vals[a][(b.strip(),c)]+=1
 ty={}
 for a,b in re.findall(r'styleDef\((\w+),\s*(.*)\),',open(R+'src/src/engraving/style/styledef.cpp').read()): ty[a]=b.strip()
 def change(n):
