@@ -230,8 +230,12 @@ def gen_user_names():
         names.setdefault(t, {}).setdefault(v, name)
     # Elements have a second name with a capital, which is the one shown by itself.
     kinds = re.search(r"ELEMENT_TYPES \{(.*?)\n\};", conv, re.S).group(1)
+    alike = []
     for item in kinds.split("Item{")[1:]:
-        names.setdefault("ElementType", {})[re.search(r"ElementType::(\w+)", item)[1]] = re.findall(TR, item)[-1].replace("(s)", "")
+        kind, name = re.search(r"ElementType::(\w+)", item)[1], re.findall(TR, item)[-1]
+        names.setdefault("ElementType", {})[kind] = name.replace("(s)", "").replace("(es)", "")
+        if "(s)" not in name:
+            alike.append((kind, name.replace("(es)", "es")))
     for v, name in re.findall(r"\{ DynamicType::(\w+),\s*\"[^\"]*\",\s*SymId::\w+,\s*muse::" + TR, conv):
         names.setdefault("DynamicType", {})[v] = name
     for v, sym in re.findall(r"\{ BarLineType::(\w+),\s*SymNames::userNameForSymId\(SymId::(\w+)\)", src("dom/barline.cpp")):
@@ -249,6 +253,9 @@ def gen_user_names():
         out.append(f"/// What the user knows this value as, or \"\".\npub fn {t}.user_name(x: {t}) -> str {{\n    match x {{\n")
         out += [f"        .{VALUES[t][k][0]} => {blood_str(n)}\n" for k, n in names[t].items()]
         out.append(("        _ => \"\"\n" if len(names[t]) < len(VALUES[t]) else "") + "    }\n}\n\n")
+    out.append("/// What the user knows several of these as.\npub fn ElementType.plural_name(x: ElementType) -> str {\n    match x {\n")
+    out += [f"        .{VALUES['ElementType'][k][0]} => {blood_str(n)}\n" for k, n in alike]
+    out.append("        _ => \"${x.user_name()}s\"\n    }\n}\n\n")
     lines = re.findall(r"\{ \{ ChordLineType::(\w+), (\w+), (\w+) \},\s*\"\d\",\s*(?:muse::)?" + TR, conv)
     out.append("/// What a chord line of this kind and shape is called.\n"
                "pub fn ChordLineType.user_name(x: ChordLineType, straight: bool, wavy: bool) -> str {\n    match (x, straight, wavy) {\n")
