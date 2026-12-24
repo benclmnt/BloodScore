@@ -57,6 +57,8 @@ pub struct Press {
     priv held: Option<GripDrag> = .None
 }
 
+fn Press.is_dragging(p: Press) -> bool { p.down && !(p.drag is .Waiting) }
+
 /// How far the pointer moves before it drags.
 priv const DRAG_START: f64 = 4.0
 /// `selectionProximity`, in points.
@@ -75,6 +77,7 @@ fn App.press(mut s: App, x: f64, y: f64, pushed: ui.Button, clicks: u32, mods: u
     let ix = s.active
     let at = s.docs[ix].view.to_logical(x, y)
     if s.writing.is_some() && !(button is .Middle) {
+        if button is .Right && s.over_text(at) { return s.ask_text_menu(x, y) }
         if s.press_text(at, clicks, mods.shift) {
             s.pressed = Press { down: true, x, y, at, last: ms_geom.Point { x, y }, text: true }
             return
@@ -94,7 +97,7 @@ fn App.press(mut s: App, x: f64, y: f64, pushed: ui.Button, clicks: u32, mods: u
     if button is .Left && !mods.shift && !mods.cmd && !s.play.playing && s.docs[ix].grip_at(at) is .Some(g) {
         s.pressed.grip = .Some(g)
         // Keys go on with the end that was taken.
-        s.docs[ix].editor.view.sel.at_start = g.what is .Start
+        s.docs[ix].editor.view.sel.hold(g.what, g.no)
         return
     }
     let found: Vec<Hit> = []
@@ -271,11 +274,8 @@ fn App.drag_to(mut s: App, x: f64, y: f64, mods: ui.Mods) {
         .Pitch => s.drag_pitch((dy / scale / s.pressed.step).round_ties_even().to_i32())
         .Edge => {
             let d = s.pressed.moved[0]
-            let kind = s.docs[ix].editor.s().kind(d.id)
-            let wide = kind is .Hbox || kind is .Image && d.step == 0
-            let by = (if wide { dx } else { dy }) / scale / s.pressed.step
-            if kind is .Image { s.docs[ix].editor.size_image(d.id, std.num.max(d.at.x + by, MIN_BOX), wide) }
-            else { s.docs[ix].editor.set(d.id, if wide { .BoxWidth } else { .BoxHeight }, .Sp(std.num.max(d.at.x + by, MIN_BOX))) }
+            let wide = d.step == 0
+            resize(mut s.docs[ix].editor, d.id, wide, d.at.x + (if wide { dx } else { dy }) / scale / s.pressed.step)
             s.changed()
         }
         .Grip => if s.pressed.held is .Some(h) {
@@ -302,10 +302,10 @@ priv fn App.begin_drag(mut s: App, mods: ui.Mods) -> Drag {
     if kind is .Stem | .Beam && hit.el != ms_layout.NONE && s.docs[ix].editor.view.sel.has(hit.item) { return s.begin_stretch(hit) }
     let grip: Option<u64> = if s.docs[ix].editor.view.sel.has(hit.item) { s.gripped_edge(hit.item) } else { .None }
     if grip is .Some(edge) {
-        let size = s.docs[ix].editor.s().get_point(hit.item, .Size)
-        let now = if kind is .Image { if edge == 0 { size.x } else { size.y } } else { s.docs[ix].editor.s().get_real(hit.item, if kind is .Hbox { .BoxWidth } else { .BoxHeight }) }
-        s.pressed.moved.push(Dragged { id: hit.item, step: edge.to_i32(), at: ms_geom.Point { x: now } })
-        s.pressed.step = if kind is .Image { ms_edit.image_unit(s.docs[ix].editor.s(), hit.item) } else { ms_layout.box_unit(s.docs[ix].editor.s(), hit.item) }
+        let wide = s.docs[ix].editor.s().kind(hit.item) is .Hbox || kind is .Image && edge == 0
+        let (now, unit) = size_of(s.docs[ix].editor.s(), hit.item, wide)
+        s.pressed.moved.push(Dragged { id: hit.item, step: if wide { 0 } else { 1 }, at: ms_geom.Point { x: now } })
+        s.pressed.step = unit
         s.docs[ix].editor.begin("Drag element(s)")
         return .Edge
     }
@@ -337,6 +337,21 @@ priv fn App.begin_drag(mut s: App, mods: ui.Mods) -> Drag {
     if kind is .Note { .Pitch } else { .Offset }
 }
 
+/// How wide or high a frame or picture is, and in what unit.
+fn size_of(s: ms_score.Score, id: ms_score.ItemId, wide: bool) -> (f64, f64) {
+    if s.kind(id) is .Image {
+        let size = s.get_point(id, .Size)
+        return (if wide { size.x } else { size.y }, ms_edit.image_unit(s, id))
+    }
+    (s.get_real(id, if wide { .BoxWidth } else { .BoxHeight }), ms_layout.box_unit(s, id))
+}
+
+/// Makes a frame or picture as wide or high as `to` says, in its unit.
+fn resize(mut e: ms_edit.Editor, id: ms_score.ItemId, wide: bool, to: f64) {
+    let size = std.num.max(to, MIN_BOX)
+    if e.s().kind(id) is .Image { e.size_image(id, size, wide) } else { e.set(id, if wide { .BoxWidth } else { .BoxHeight }, .Sp(size)) }
+}
+
 /// Which of the handles of a frame or picture was pressed, which it has while it is selected.
 priv fn App.gripped_edge(s: App, item: ms_score.ItemId) -> Option<u64> {
     let d: view Doc = s.docs[s.active]
@@ -365,27 +380,37 @@ fn edge_grips(d: Doc, item: ms_score.ItemId) -> Vec<ms_geom.Rect> {
 priv fn App.begin_stretch(mut s: App, hit: Hit) -> Drag {
     let d: view Doc = s.docs[s.active]
     let bar: view ms_layout.Bar = d.pages.layout.bars[hit.bar]
-    let e = bar.els[hit.el]
+    let end: i32 = 0
+    if bar.els[hit.el].ink is .Beam(i) && !bar.beams[i].no_slope {
+        let x = thing(d.pages.layout, hit.sys, hit.bar, hit.el)
+        let at = if on_page(d.view.canvas, s.pressed.at) is .Some((_, p)) { (p.x - x.box.x) / std.num.max(x.box.w, 1.0) } else { 0.5 }
+        end = if at < 0.25 { 1 } else if at > 0.75 { 2 } else { 0 }
+    }
+    s.take_stretch(hit.item, hit.bar, hit.el, end)
+    s.docs[s.active].editor.begin("Drag element(s)")
+    s.pressed.drag
+}
+
+/// Notes where a stem or beam is before `stretch` moves it, or `end` 1 or 2 of a beam.
+fn App.take_stretch(mut s: App, id: ms_score.ItemId, n: u64, el: u32, end: i32) {
+    let d: view Doc = s.docs[s.active]
+    let bar: view ms_layout.Bar = d.pages.layout.bars[n]
+    let e = bar.els[el]
     let sp = bar.faces[e.staff].spatium
     let (moved, step, drag) = if e.ink is .Beam(i) {
         let b = bar.beams[i]
-        let x = thing(d.pages.layout, hit.sys, hit.bar, hit.el)
-        let at = if on_page(d.view.canvas, s.pressed.at) is .Some((_, p)) { (p.x - x.box.x) / std.num.max(x.box.w, 1.0) } else { 0.5 }
-        let grip: i32 = if b.no_slope { 0 } else if at < 0.25 { 1 } else if at > 0.75 { 2 } else { 0 }
-        (Dragged { id: hit.item, step: grip, at: ms_geom.Point { x: b.from.y / sp, y: b.to.y / sp } }, sp, Drag.Beam)
+        (Dragged { id, step: end, at: ms_geom.Point { x: b.from.y / sp, y: b.to.y / sp } }, sp, Drag.Beam)
     } else {
         // Up is longer for a stem that goes up.
-        let up = bar.crs[e.cr].up
-        (Dragged { id: hit.item, step: 0, at: ms_geom.Point { x: d.editor.s().get_real(hit.item, .UserLen) } }, if up { -sp } else { sp }, Drag.Stem)
+        (Dragged { id, step: 0, at: ms_geom.Point { x: d.editor.s().get_real(id, .UserLen) } }, if bar.crs[e.cr].up { -sp } else { sp }, Drag.Stem)
     }
     s.pressed.moved.push(moved)
     s.pressed.step = step
-    s.docs[s.active].editor.begin("Drag element(s)")
-    drag
+    s.pressed.drag = drag
 }
 
 /// Moves a dragged stem or beam `by` staff spaces from where it was.
-priv fn App.stretch(mut s: App, by: f64) {
+fn App.stretch(mut s: App, by: f64) {
     let d = s.pressed.moved[0]
     let ix = s.active
     if s.pressed.drag is .Stem { s.docs[ix].editor.set(d.id, .UserLen, .Sp(d.at.x + by)) } else {

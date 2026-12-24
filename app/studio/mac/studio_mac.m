@@ -47,8 +47,8 @@ static NSString *str(const uint8_t *p, uint64_t n) {
 }
 - (void)recent:(NSMenuItem *)item { post_str(MSG_RECENT, item.representedObject); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
-    // While a text field has focus, Cmd+Z/X/C/V/A belong to it.
-    if (g_text_focus && item.keyEquivalentModifierMask == NSEventModifierFlagCommand && item.keyEquivalent.length == 1 &&
+    // While a text field has focus, Cmd+Z/X/C/V/A belong to it, but not what is picked from a menu of its own.
+    if (g_text_focus && item.action != @selector(popped:) && item.keyEquivalentModifierMask == NSEventModifierFlagCommand && item.keyEquivalent.length == 1 &&
         [@"zxcva" containsString:item.keyEquivalent]) return NO;
     return ![item.representedObject isEqual:@NO];
 }
@@ -270,6 +270,12 @@ void studio_open_url(const uint8_t *url, uint64_t len) { [NSWorkspace.sharedWork
 void studio_copy_text(const uint8_t *text, uint64_t len) {
     [NSPasteboard.generalPasteboard clearContents];
     [NSPasteboard.generalPasteboard setString:str(text, len) forType:NSPasteboardTypeString];
+}
+
+uint64_t studio_paste_text(uint8_t *out, uint64_t cap) {
+    NSData *d = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
+    if (d.length <= cap) memcpy(out, d.bytes, d.length);
+    return d.length;
 }
 
 void studio_full_screen(void) { [(NSApp.keyWindow ?: NSApp.mainWindow) toggleFullScreen:nil]; }

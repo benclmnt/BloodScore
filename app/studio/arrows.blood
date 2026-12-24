@@ -1,0 +1,169 @@
+/// What the arrow keys do to a single element that is selected: text and articulations are nudged, lines and curves
+/// moved by a handle, stems, beams, frames and pictures stretched (`NotationActionController::move`,
+/// `NotationInteraction::editElement`). While the score plays they go through its beats.
+namespace studio
+
+/// `MScore::nudgeStep`, and with Cmd `nudgeStep10`, in spaces; beams go by quarters.
+priv const NUDGE: f64 = 0.1
+priv const NUDGE_FAR: f64 = 1.0
+priv const NUDGE_BEAM: f64 = 0.25
+
+/// Runs an arrow key's action on what is selected; false if there is nothing it has a meaning of its own for.
+fn App.arrow(mut s: App, code: str) -> bool {
+    let (dx, dy, far): (f64, f64, bool) = match code {
+        "pitch-up" => (0.0, -1.0, false)
+        "pitch-down" => (0.0, 1.0, false)
+        "pitch-up-octave" => (0.0, -1.0, true)
+        "pitch-down-octave" => (0.0, 1.0, true)
+        "notation-move-left" => (-1.0, 0.0, false)
+        "notation-move-right" => (1.0, 0.0, false)
+        "notation-move-left-quickly" => (-1.0, 0.0, true)
+        "notation-move-right-quickly" => (1.0, 0.0, true)
+        _ => return false
+    }
+    let ix = s.active
+    // What is being dragged is left to the pointer.
+    if s.pressed.is_dragging() { return true }
+    if s.play.playing && dx != 0.0 {
+        s.seek_beat(dx > 0.0, far)
+        return true
+    }
+    let id = s.docs[ix].editor.view.sel.single()
+    if !id.ok() || s.docs[ix].editor.view.input.active { return false }
+    let kind = s.docs[ix].editor.s().kind(id)
+    let step = if far { NUDGE_FAR } else { NUDGE }
+    if kind is .Lyrics && dy != 0.0 && !far {
+        let verse = s.docs[ix].editor.s().get_int(id, .Verse) + dy.to_i32()
+        if verse >= 0 { s.edit("Move lyrics") { mut e => e.set(id, .Verse, .Int(verse)) } }
+        return true
+    }
+    if kind.is_text() && !(kind is .InstrumentName | .MeasureNumber | .MmrestRange) || kind is .Articulation | .Ornament | .Tapping && dy != 0.0 {
+        s.edit("Nudge element") { mut e => e.nudge(id, dx * step, dy * step) }
+        return true
+    }
+    if kind is .Rest && dy != 0.0 {
+        let line = s.docs[ix].editor.s().staff_type(s.docs[ix].editor.s().staff_of(id), s.docs[ix].editor.s().tick(id)).line_distance
+        s.edit("Change vertical position") { mut e => e.nudge(id, 0.0, dy * line) }
+        return true
+    }
+    if !(kind.is_spanner() || kind is .Stem | .Beam | .Vbox | .Hbox | .Image) { return false }
+    // The rest goes by where things are.
+    if s.docs[ix].pages.stale { s.lay_out(ix) }
+    if kind.is_spanner() { return s.nudge_line(id, ms_geom.Point { x: dx * step, y: dy * step }) }
+    if kind is .Stem | .Beam {
+        if dy == 0.0 { return true }
+        let .Some((bar, el)) = el_of(s.docs[ix].editor.s(), s.docs[ix].pages.layout, id) else { return false }
+        s.take_stretch(id, bar, el, 0)
+        let by = if kind is .Beam && !far { NUDGE_BEAM } else { step }
+        s.docs[ix].editor.begin("Keystroke edit")
+        s.stretch(dy * by * if s.pressed.step < 0.0 { -1.0 } else { 1.0 })
+        s.docs[ix].editor.end()
+        s.pressed = Press {}
+        return true
+    }
+    // A frame has one edge to move; a picture's has the direction of the key.
+    let wide = if kind is .Image { dx != 0.0 } else { kind is .Hbox }
+    if edge_grips(s.docs[ix], id).is_empty() || (dx != 0.0) != wide { return true }
+    let (now, unit) = size_of(s.docs[ix].editor.s(), id, wide)
+    let by = (dx + dy) * step * s.docs[ix].editor.s().spatium(id) / unit
+    s.edit("Keystroke edit") { mut e => resize(mut e, id, wide, now + by) }
+    true
+}
+
+/// Moves the handle keys go with, or all of the line, by `by` spaces.
+priv fn App.nudge_line(mut s: App, id: ms_score.ItemId, by: ms_geom.Point) -> bool {
+    let ix = s.active
+    let grips = line_grips(s.docs[ix], id)
+    let .Some(g) = s.docs[ix].held_grip(grips) else { return false }
+    let to = g.at.add(by.mul(s.docs[ix].editor.s().spatium(id)))
+    let h = s.docs[ix].hold(id, g, g.at)
+    s.docs[ix].editor.begin("Keystroke edit")
+    let _ = s.drag_grip(h, to, false)
+    s.docs[ix].editor.end()
+    true
+}
+
+/// The handle that was taken, or that of the whole first part if none was. A line laid out anew may have fewer parts.
+priv fn Doc.held_grip(d: Doc, grips: [LineGrip]) -> Option<LineGrip> {
+    let (what, no) = d.editor.view.sel.handle ?? (ms_edit.Handle.Whole, 0)
+    let found: Option<LineGrip> = .None
+    for g in grips { if g.what == what && g.no <= no { found = .Some(g) } }
+    found
+}
+
+/// Takes the next handle, or the one before; after the last comes the first (`EngravingItem::nextGrip`).
+fn Doc.next_handle(mut d: Doc, on: bool) {
+    let id = d.editor.view.sel.single()
+    if !id.ok() || d.pages.stale { return }
+    let grips = line_grips(d, id)
+    let (what, no) = d.editor.view.sel.handle ?? (if on { .Whole } else { .Start }, 0)
+    // The handles of a curve and of a line, as MuseScore counts them.
+    let all: [ms_edit.Handle] = if d.editor.s().kind(id).is_line() { [.Start, .End, .Whole] } else { [.Start, .End, .Bezier1, .Shoulder, .Bezier2, .Whole] }
+    let at: u64 = 0
+    for i in 0..all.len() { if all[i] == what { at = i } }
+    let next = all[(at + if on { 1 } else { all.len() - 1 }) % all.len()]
+    for g in grips { if g.what == next && g.no == no { return d.editor.view.sel.hold(next, no) } }
+}
+
+/// Lets go of the handle, but not of the line; false if none was held.
+fn Doc.let_handle_go(mut d: Doc) -> bool {
+    if d.editor.view.input.active || d.editor.view.sel.handle.is_none() { return false }
+    d.editor.view.sel.handle = .None
+    d.editor.view.sel.at_start = false
+    true
+}
+
+/// The keys for the selected line that are no actions of their own: through its handles, and for a slur over the bar
+/// line (`SlurSegment::edit`).
+fn App.line_keys(s: App) -> Vec<(Chord, Msg)> {
+    let out: Vec<(Chord, Msg)> = []
+    if !s.focus().notation || s.writing.is_some() || s.active >= s.docs.len() { return out }
+    let id = s.docs[s.active].editor.view.sel.single()
+    if !id.ok() || !s.docs[s.active].editor.s().kind(id).is_spanner() || s.inputting() { return out }
+    if !s.docs[s.active].pages.stale && !line_grips(s.docs[s.active], id).is_empty() {
+        out.push((Chord { key: .Tab, mods: ui.Mods {} }, .NextHandle { on: true }))
+        out.push((Chord { key: .Tab, mods: ui.Mods { shift: true } }, .NextHandle { on: false }))
+    }
+    if !(s.docs[s.active].editor.s().kind(id) is .Slur) { return out }
+    for (keys, on) in [("Alt+Shift+Left", false), ("Alt+Shift+Right", true)] {
+        if parse_chord(keys) is .Some(chord) { out.push((chord, .SlurEdge { on })) }
+    }
+    out
+}
+
+/// Playback goes on from the next beat or the one before, or from the measure.
+priv fn App.seek_beat(mut s: App, on: bool, bars: bool) {
+    let sc: view ms_score.Score = s.docs[s.active].editor.s()
+    // Where a beat was gone to, the time can be a hair before it.
+    let tick = s.play.time.written(s.play.at).0.to_i32() + 1
+    let m = sc.measure_at(ms_score.Fraction.from_ticks(tick))
+    if !m.ok() { return }
+    let unit = std.num.max(ms_score.Fraction.new(1, sc.measure(m).timesig.den).ticks(), 1)
+    let beat = (tick - sc.measure(m).tick.ticks()) / unit
+    let to = m
+    let next: i32 = 0
+    if bars {
+        let near = if on { sc.next_measure(m) } else { sc.prev_measure(m) }
+        if near.ok() { to = near }
+    } else {
+        next = beat + if on { 1 } else { -1 }
+        if next * unit >= sc.measure(m).ticks.ticks() {
+            let after = sc.next_measure(m)
+            if after.ok() {
+                to = after
+                next = 0
+            } else { next = beat }
+        } else if next < 0 {
+            let before = sc.prev_measure(m)
+            next = 0
+            if before.ok() {
+                to = before
+                let old = std.num.max(ms_score.Fraction.new(1, sc.measure(before).timesig.den).ticks(), 1)
+                unit = old
+                next = std.num.max((sc.measure(before).ticks.ticks() - 1) / old, 0)
+            }
+        }
+    }
+    let at = s.play.time.seconds_written((sc.measure(to).tick.ticks() + next * unit).to_i64())
+    s.play_from(at)
+}
