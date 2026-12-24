@@ -66,10 +66,13 @@ outputs() {
 }
 
 # produce TOOL NAME DEST SCORE: run TOOL in a private dir (exports also write sidecar files such as audiosettings.json
-# and META-INF/ next to the output, which parallel runs would clobber); only if it succeeds, move NAME's outputs
-# into DEST. A failed or timed-out run publishes nothing, so it is never cached and never compared.
+# and META-INF/ next to the output); only if it succeeds, move NAME's outputs into DEST. NAME's earlier outputs in DEST
+# go first, so what DEST holds afterwards is this run's or nothing: a failed or timed-out run publishes nothing (never
+# cached, never compared), and a score met twice (a repeated path, identical fixtures) is judged by its own run.
 produce() {
-  local tmp f rc; tmp="$(mktemp -d "$3/.run.XXXXXX")"
+  local tmp f rc
+  while IFS= read -r f; do rm -f "$f"; done < <(outputs "$3" "$2")
+  tmp="$(mktemp -d "$3/.run.XXXXXX")"
   run "$1" "$2" "$tmp" "$4"; rc=$?
   [ $rc = 0 ] && while IFS= read -r f; do mv -f "$f" "$3/"; done < <(outputs "$tmp" "$2")
   rm -rf "$tmp"; return $rc
