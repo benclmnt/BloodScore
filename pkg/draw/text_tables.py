@@ -178,8 +178,8 @@ def chain_rules(sub):
                        [[g] for g in rule.LookAhead], rule.SubstLookupRecord)
 
 
-def contextual(font, idx, pack):
-    """Compile chained liga/calt for Roman numerals and beamed tempo text.
+def contextual(font, idx, pack, hebrew=False):
+    """Compile chained lookups for Roman numerals, beamed tempo text and Hebrew.
 
     Keep the original lookup order and subtable priority, including ignore
     rules. Specialize each nested lookup on the first glyph at build time.
@@ -199,6 +199,47 @@ def contextual(font, idx, pack):
         coverage = ''.join(pack(len(g), 2) + ''.join(pack(i, 2) for i in sorted(idx[x] for x in g)) for g in groups)
         body = header + coverage + payload
         rules[idx[first]].append(pack(len(body) + 2, 2) + body)
+
+    if hebrew:
+        # Times New Roman and Arial: the second ccmp lookup ligates a
+        # vowel only before a covered glyph. Expand its nested LigatureSubst
+        # into exact inputs, retaining the outer lookahead. The subsequent
+        # SinglePos on holam has one backtrack and disjoint input coverage,
+        # so both can use a single table on the already composed buffer.
+        rules = defaultdict(list)
+        for lookup in lookups(font, 'GSUB', {'ccmp'}, {'hebr'}):
+            if lookup.LookupType != 6:
+                continue
+            for sub in lookup.SubTable:
+                for back, inputs, ahead, records in chain_rules(sub):
+                    record, = records
+                    child = all_lookups[record.LookupListIndex]
+                    assert child.LookupType == 4 and not back and len(inputs) == 2 and record.SequenceIndex == 0
+                    nested, = child.SubTable
+                    for first in inputs[0]:
+                        for lig in nested.ligatures[first]:
+                            second, = lig.Component
+                            if second in inputs[1]:
+                                add(first, back, [[first], [second]], ahead, 1, pack(idx[lig.LigGlyph], 2))
+        for lookup in lookups(font, 'GPOS', {'mark'}, {'hebr'}):
+            if lookup.LookupType != 8:
+                continue
+            for sub in lookup.SubTable:
+                # Contextual accent stacking (multiple neighbours) uses
+                # separate anchor lookups, not a single consonant offset.
+                if sub.Format != 3 or len(sub.BacktrackCoverage) != 1 or sub.LookAheadCoverage:
+                    continue
+                record, = sub.PosLookupRecord
+                nested, = font['GPOS'].table.LookupList.Lookup[record.LookupListIndex].SubTable
+                assert nested.LookupType == 1 and nested.Format == 1 and record.SequenceIndex == 0
+                back, = sub.BacktrackCoverage
+                inputs, = sub.InputCoverage
+                for first in inputs.glyphs:
+                    assert first in nested.Coverage.glyphs and idx[first] not in rules
+                    # HarfBuzz zeroes the advance of GDEF marks after GPOS.
+                    assert font['GDEF'].table.GlyphClassDef.classDefs[first] == 3
+                    add(first, [back.glyphs], [[first]], [], 0, pack(nested.Value.XPlacement + 2048, 2))
+        return serialize(rules) if rules else ''
 
     for lookup in lookups(font, 'GSUB', {'liga', 'calt'}):
         if lookup.LookupType == 4:  # direct ligatures are applied by next_glyph
@@ -708,6 +749,7 @@ def generate(module, fonts, pack, signed):
     faces = []
     fallback_pairs = []
     fallback_marks = {}
+    hebrew_context = defaultdict(list)
     winding = []
     conics = []
     postscript = []
@@ -1018,6 +1060,10 @@ def generate(module, fonts, pack, signed):
             if first_split is not None:
                 context += f', first_split: {first_split}'
             blob += item_tables(features, idx, pack)
+        if bidi and 0x5d0 in cmap and 'GSUB' in font:
+            rules = contextual(font, idx, pack, hebrew=True)
+            if rules:
+                hebrew_context[rules].append(ident)
         marks = mark_tables(font, pack, signed) if not fallback or hebrew_gpos else ''
         if marks:
             if hebrew:
@@ -1112,6 +1158,10 @@ def generate(module, fonts, pack, signed):
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{data}",')
     lines += ['        _ => ""', '    }', '}']
     lines.append(f'priv const FALLBACK_PAIRS: str = r"{"".join(fallback_pairs)}"')
+    lines += ['priv fn hebrew_context(index: u8) -> str {', '    match index {']
+    for rules, ids in hebrew_context.items():
+        lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')
+    lines += ['        _ => ""', '    }', '}']
     lines += ['priv fn fallback_marks(index: u8) -> u64 {', '    match index {']
     for ident, offset in fallback_marks.items():
         lines.append(f'        {ident} => {offset},')
