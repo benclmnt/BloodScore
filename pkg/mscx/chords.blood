@@ -3,14 +3,8 @@ namespace ms_mscx
 // MscLoader::readMasterScore checks the list *before* reading a 4.x
 // score's inline style. Snapshot the inputs then, but only parse the built-in
 // description files if we actually encounter harmony symbols.
-priv struct ChordSource {
-    priv file: str
-    priv base: bool
-    priv style: ms_score.ChordListStyle
-}
-
-priv fn chord_source(style: ms_score.Style) -> ChordSource {
-    ChordSource {
+priv fn chord_source(style: ms_score.Style) -> ms_score.ChordSource {
+    ms_score.ChordSource {
         file: style.str(.ChordDescriptionFile), base: style.bool(.ChordsXmlFile),
         style: ms_score.ChordListStyle.from_style(style),
     }
@@ -33,8 +27,13 @@ fn is_custom(style: ms_score.Style) -> bool { style.int(.ChordStyle) == ms_score
 
 // ReadChordListHook::validate. An inline list wins even when the file
 // setting changes; changing just the magnifications won't unload a list.
-priv fn validate_chords(mut s: ms_score.Score, mut source: ChordSource, move inline: Vec<u8>) {
+priv fn validate_chords(mut s: ms_score.Score, mut source: ms_score.ChordSource, move inline: Vec<u8>) {
     if !inline.is_empty() {
+        if s.version >= 400 || !s.custom_chords.is_empty() {
+            let prior = source.clone()
+            prior.data = std.mem.take(mut s.custom_chords)
+            s.chord_bases.push(move prior)
+        }
         s.custom_chords = move inline
         s.saves_chords = true
         return
@@ -42,6 +41,7 @@ priv fn validate_chords(mut s: ms_score.Score, mut source: ChordSource, move inl
     let file = s.style.str(.ChordDescriptionFile)
     if file != source.file {
         s.custom_chords.clear()
+        s.chord_bases.clear()
         if !file.starts_with("chords_") && s.style.int(.ChordStyle) == ms_score.ChordStylePreset.Standard.to_int() {
             s.style.set(.ChordStyle, .Int(ms_score.ChordStylePreset.Custom.to_int()))
             s.style.set(.ChordsXmlFile, .Bool(true))
@@ -51,14 +51,9 @@ priv fn validate_chords(mut s: ms_score.Score, mut source: ChordSource, move inl
     source = chord_source(s.style)
 }
 
-priv fn load_chords(mut s: ms_score.Score, move source: ChordSource) fails { Error } {
+priv fn load_chords(mut s: ms_score.Score, move source: ms_score.ChordSource) fails { Error } {
     s.custom_chords_file = s.style.str(.ChordDescriptionFile)
-    if !s.custom_chords.is_empty() {
-        let custom = ms_score.ChordList.new(ms_score.ChordListStyle {})
-        if (try custom.read(s.custom_chords)).is_ok() && custom.is_loaded() {
-            s.chord_list = move custom
-        }
-    }
+    if s.own_chord_list() is .Some(custom) { s.chord_list = move custom }
     if !s.chord_list.is_loaded() {
         if s.harmonies.is_empty() {
             s.chord_list.style = move source.style
@@ -121,10 +116,11 @@ fn write_chord_list(l: ms_score.ChordList, symbols: str) -> Vec<u8> {
             .Quality => "quality"
             .Extension => "extension"
             .Modifier => "modifier"
-            .Type => "type"
-            .Accidental => "accidental"
+            .Type | .Accidental => "type"
         }
-        w.start_optional("token", "class", class)
+        // ChordToken::write really writes accidental="type"; the reader
+        // only looks for class, so these reopen as unclassified tokens.
+        w.start_optional("token", if t.class == .Accidental { "accidental" } else { "class" }, class)
         for name in t.names { w.tag("name", name) }
         w.tag("render", ops_text(t.ops))
         w.end()
@@ -174,7 +170,7 @@ priv fn ops_text(ops: [ms_score.ChordOp]) -> str {
     out
 }
 
-test "a chord list that was written reads back the same" {
+test "ChordToken::write uses accidental=type, which reopens as an unclassified token" {
     for file in ["chords_std.xml", "chords_jazz.xml", "chords_legacy.xml"] {
         let l = ms_score.ChordList.from_style(ms_score.ChordListStyle {}, file, false)?
         let _ = l.describe("weird")
@@ -185,7 +181,13 @@ test "a chord list that was written reads back the same" {
         again.auto_adjust = l.auto_adjust
         assert again.is_loaded() && again.tokens.len() == l.tokens.len()
         assert again.chords.len() + 1 == l.chords.len()
-        assert write_chord_list(again, "Leland Text") == text
+        let xml = std.text.from_utf8(text)?
+        if file == "chords_jazz.xml" { assert xml.split("<token accidental=\"type\">").len() == 6 }
+        assert !xml.contains("<token class=\"accidental\">")
+        for i in 0..l.tokens.len() {
+            if l.tokens[i].class == .Accidental { assert again.tokens[i].class == .All }
+        }
+        assert std.text.from_utf8(write_chord_list(again, "Leland Text"))? == xml.replace("<token accidental=\"type\">", "<token>")
     }
 }
 
@@ -215,6 +217,20 @@ test "ReadChordListHook embedded lists override file changes and survive MSCZ sa
     assert s.chord_list.is_loaded() && s.chord_list.find_id(789).is_some()
     let copy = load("own.mscz", write_mscz("own.mscz", s)?, false)?
     assert copy.chord_list.find("test", .None).is_some()
+}
+
+test "ReadChordListHook clears only the descriptions on top of the preloaded 4.x list" {
+    let overlay = "<ChordList><renderRoot>:n</renderRoot><chord id='789'><name>XXX</name></chord></ChordList>"
+    let harmony = "<Harmony><harmonyInfo><root>14</root><name>XXX</name></harmonyInfo></Harmony>"
+    let s = read_mscx("<museScore version='4.70'><Score><Style><chordDescriptionFile>chords_jazz.xml</chordDescriptionFile>$overlay</Style><Part><Staff/></Part><Staff><Measure><voice>$harmony<Rest/></voice></Measure></Staff></Score></museScore>")?
+    for reload in [false, true] {
+        if reload { s.reload_chord_list() }
+        assert s.chord_list.fonts.len() == 8 && s.chord_list.chords.len() == 1 && s.chord_list.find_id(789).is_some()
+        let c = Container.open("own.mscz", write_mscz("own.mscz", s)?)?
+        let saved = std.text.from_utf8(c.read(CHORD_LIST)?)?
+        assert saved.contains("<font id=\"0\" family=\"default\">") && saved.contains("<renderRoot>:n</renderRoot>")
+        assert saved.contains("<render>m:0:-0.36 tX m:0:0.36 m:0:-0.36 tX m:0:0.36 m:0:-0.36 tX m:0:0.36</render>")
+    }
 }
 
 test "Harmony::afterRead takes apart only the first chord of a name (harmony-21)" {
