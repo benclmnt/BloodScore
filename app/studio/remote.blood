@@ -1,0 +1,207 @@
+/// Remote control by MIDI (`midiremote.cpp`): keys, pedals and knobs that run actions instead of entering notes, and the
+/// commands of tape machines (MMC). Their page of Preferences is here, too.
+namespace studio
+
+/// What on a MIDI device can stand for an action.
+@derive(Copy, Eq, Show)
+pub enum Trigger {
+    Note { key: u8 }
+    Dial { number: u8 }
+}
+
+@derive(Eq)
+pub struct Link { pub action: str, pub control: Trigger }
+
+@derive(Eq)
+pub struct Remote {
+    pub on: bool = true
+    /// A pedal for real-time advance goes on when it comes up, too.
+    pub both: bool = true
+    /// In the order of `REMOTE_ACTIONS`; the first that fits counts.
+    pub links: Vec<Link> = []
+}
+
+/// As settings files have it.
+@derive(std.Json)
+struct StoredLink { action: str, note: bool, number: u8 }
+
+/// The actions that can be run from afar (`allMidiActions`).
+pub const REMOTE_ACTIONS: [str; 19] = [
+    "rewind", "loop", "play", "stop", "note-input", "pad-note-1", "pad-note-2", "pad-note-4", "pad-note-8", "pad-note-16", "pad-note-32", "pad-note-64"
+    , "action://notation/undo", "rest", "pad-rest", "tie", "pad-dot", "pad-dot2", ADVANCE
+]
+
+priv const ADVANCE: str = "realtime-advance"
+
+fn Trigger.label(c: Trigger) -> str { match c { .Note { key } => "Note ${ms_score.pitch_name(key.to_i32(), false)}", .Dial { number } => "CC $number" } }
+
+fn Remote.control_of(r: Remote, action: str) -> Option<Trigger> {
+    for l in r.links { if l.action == action { return .Some(l.control) } }
+    .None
+}
+
+/// Gives an action a control, or none.
+fn Remote.link(mut r: Remote, action: str, control: Option<Trigger>) {
+    let old = std.mem.take(mut r.links)
+    for a in REMOTE_ACTIONS {
+        if a == action {
+            if control is .Some(c) { r.links.push(Link { action: a.clone(), control: c }) }
+            continue
+        }
+        for l in old { if l.action == a { r.links.push(l.clone()) } }
+    }
+}
+
+fn Remote.stored(r: Remote) -> Vec<StoredLink> {
+    let out: Vec<StoredLink> = []
+    for l in r.links {
+        let (note, number) = match l.control { .Note { key } => (true, key), .Dial { number } => (false, number) }
+        out.push(StoredLink { action: l.action.clone(), note, number })
+    }
+    out
+}
+
+fn Remote.take(mut r: Remote, list: [StoredLink]) {
+    for l in list { if l.number < 128 { r.link(l.action, .Some(if l.note { .Note { key: l.number } } else { .Dial { number: l.number } })) } }
+}
+
+/// A control was pressed or let go; whether that was for an action, and not to play a note (`MidiRemote::process`).
+fn App.take_control(mut s: App, control: Trigger, down: bool) -> bool {
+    if s.settings is .Some(f) && f.remote.waiting {
+        if down { s.on_prefs(.Remote { msg: .Heard { control } }) }
+        return true
+    }
+    let r: view Remote = s.prefs.remote
+    if !r.on { return false }
+    let action = for l in r.links { if l.control == control { break l.action.clone() } } else { return false }
+    if !down && !(action == ADVANCE && r.both) { return false }
+    s.act(studio.tables.action_ix(action))
+    true
+}
+
+/// A command for tape machines (`mmcdecoder.cpp`).
+@derive(Copy, Eq, Show)
+enum Machine {
+    Play
+    Pause
+    Stop
+    /// To this many seconds from the start.
+    Locate { at: f64 }
+}
+
+/// Reads a system exclusive message without its first and last byte.
+fn Machine.read(b: [u8]) -> Option<Machine> {
+    if b.len() < 4 || b[0] != 0x7f || b[2] != 0x06 { return .None }
+    match b[3] {
+        0x01 => .Some(.Stop)
+        0x02 => .Some(.Play)
+        0x09 => .Some(.Pause)
+        0x44 => {
+            // A length, a format unless it is left out, and hours, minutes, seconds, frames and their hundredths.
+            let data = b[4..]
+            if data.len() < 6 || data.len() >= 7 && data[1] != 1 { return .None }
+            let t = if data.len() >= 7 { data[2..] } else { data[1..] }
+            let fps = match (t[0] >> 5) & 3 { 0 => 24.0, 1 => 25.0, 2 => 29.97, _ => 30.0 }
+            let whole = (t[0] & 0x1f).to_f64() * 3600.0 + t[1].to_f64() * 60.0 + t[2].to_f64()
+            .Some(.Locate { at: whole + t[3].to_f64() / fps + t[4].to_f64() / (fps * 100.0) })
+        }
+        _ => .None
+    }
+}
+
+fn App.on_machine(mut s: App, bytes: [u8]) {
+    if !s.prefs.remote.on || s.settings.is_some() { return }
+    let command = Machine.read(bytes) ?? return
+    match command {
+        .Play => s.act(studio.tables.action_ix("play"))
+        .Pause => s.act(studio.tables.action_ix("pause"))
+        .Stop => s.act(studio.tables.action_ix("stop"))
+        .Locate { at } => if s.active < s.docs.len() {
+            let known = s.play.doc == .Some(s.docs[s.active].shown_id()) && !s.play.stale
+            s.play_from(if known { at.min(s.play.time.end) } else { at })
+        }
+    }
+}
+
+// ---------------------------------------------------------------- preferences
+
+/// What the page of Preferences is about to change.
+pub struct RemoteForm {
+    /// The action picked, in `REMOTE_ACTIONS`.
+    pub at: Option<u64> = .None
+    /// The next control goes to it.
+    pub waiting: bool = false
+    pub heard: Option<Trigger> = .None
+}
+
+pub enum RemoteMsg {
+    Toggle
+    Pick { ix: u64 }
+    Define
+    Heard { control: Trigger }
+    Assign
+    Clear
+    ClearAll
+}
+
+fn PrefsForm.on_remote(mut f: PrefsForm, msg: RemoteMsg) {
+    match msg {
+        .Toggle => {
+            f.draft.remote.on = !f.draft.remote.on
+            f.remote = RemoteForm {}
+        }
+        .Pick { ix } => f.remote = RemoteForm { at: .Some(ix) }
+        .Define => if f.remote.at.is_some() {
+            f.remote.waiting = true
+            f.remote.heard = .None
+        }
+        .Heard { control } => if f.remote.waiting { f.remote.heard = .Some(control) }
+        .Assign => {
+            if f.remote.at is .Some(ix) && f.remote.heard.is_some() { f.draft.remote.link(REMOTE_ACTIONS[ix], f.remote.heard) }
+            f.remote.waiting = false
+        }
+        .Clear => if f.remote.at is .Some(ix) { f.draft.remote.link(REMOTE_ACTIONS[ix], .None) }
+        .ClearAll => f.draft.remote.links.clear()
+    }
+}
+
+/// What an action is called in the list.
+priv fn title_of(code: str) -> str {
+    let a: view studio.tables.ActionDef = studio.tables.ACTIONS[studio.tables.action_ix(code).to_u64()]
+    if a.desc.is_empty() { a.title.clone() } else { a.desc.clone() }
+}
+
+fn draw_remote_page(f: PrefsForm, k: Look, mut v: ui.View<Msg>) {
+    let r: view Remote = f.draft.remote
+    check_box(k, "remote", "MIDI remote control", on_off(r.on), .Prefs { msg: .Remote { msg: .Toggle } }, mut v)
+    if !r.on { return }
+    v.row("top", ui.Box { h: .Fixed { pt: 30.0 }, gap: 8.0, align: .Center }) { mut v =>
+        let st = v.style(ui.Style { opacity: if f.remote.at.is_some() { 1.0 } else { k.c.item_opacity_disabled }, ..k.push_button(false) })
+        v.button_box("define", "Define…", .Fixed { pt: 110.0 }, .Fixed { pt: 30.0 }, st, .Prefs { msg: .Remote { msg: .Define } })
+        v.button_box("clear", "Clear", .Fixed { pt: 110.0 }, .Fixed { pt: 30.0 }, st, .Prefs { msg: .Remote { msg: .Clear } })
+        v.button_box("clear-all", "Clear all", .Fixed { pt: 110.0 }, .Fixed { pt: 30.0 }, v.style(k.push_button(false)), .Prefs { msg: .Remote { msg: .ClearAll } })
+    }
+    if f.remote.waiting && f.remote.at is .Some(ix) {
+        v.row("waiting", ui.Box { h: .Fixed { pt: 34.0 }, gap: 12.0, align: .Center }) { mut v =>
+            let text = if f.remote.heard is .Some(c) { "MIDI mapping: ${c.label()}" } else if f.draft.keying.on { "Press a key or adjust a control on your MIDI device to assign it to “${title_of(REMOTE_ACTIONS[ix])}”." } else { "MIDI input is off: see “Note input”." }
+            v.text("text", text, v.style(k.words(13.0, ui.FACE_SEMIBOLD)))
+            if f.remote.heard.is_some() { v.button_box("assign", "Add", .Fixed { pt: 90.0 }, .Fixed { pt: 30.0 }, v.style(k.push_button(true)), .Prefs { msg: .Remote { msg: .Assign } }) }
+        }
+    }
+    v.scroll("list", ui.Box { gap: 1.0, ..ui.Box.fill() }) { mut v =>
+        for i in 0..REMOTE_ACTIONS.len() {
+            let status = r.control_of(REMOTE_ACTIONS[i]).map { move c => c.label() } ?? "Inactive"
+            v.stack("a$i", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 } }) { mut v =>
+                let action = v.scope_id().child("action")
+                let st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), pad: ui.Insets { left: 10.0 }, ..k.tool(f.remote.at == .Some(i), ui.FACE_REGULAR, 13.0) })
+                v.button_box("action", title_of(REMOTE_ACTIONS[i]), .Fill, .Fill, st, .Prefs { msg: .Remote { msg: .Pick { ix: i } } })
+                v.describe(0, status)
+                v.row("overlay", ui.Box { h: .Fill, w: .Fill, align: .Center, pad: ui.Insets { right: 12.0 } }) { mut v =>
+                    v.decorative()
+                    v.space()
+                    v.text("status", status, v.style(ui.Style { focus_for: action, ..k.words(13.0, ui.FACE_REGULAR) }))
+                }
+            }
+        }
+    }
+}

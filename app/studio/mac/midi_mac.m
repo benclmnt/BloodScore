@@ -41,6 +41,22 @@ static void settle(void) {
     studio_post(MSG_DEVICES, d.bytes, d.length);
 }
 
+// Collects a system exclusive message, which comes six bytes at a time, and hands on those for tape machines.
+static void collect(uint32_t w0, uint32_t w1) {
+    static uint8_t held[64];
+    static size_t n;
+    static bool open;
+    uint8_t part = (w0 >> 20) & 0xf, count = (w0 >> 16) & 0xf;
+    if (part <= 1) { n = 0; open = true; }
+    if (!open || count > 6) { open = false; return; }
+    const uint8_t bytes[6] = { w0 >> 8, w0, w1 >> 24, w1 >> 16, w1 >> 8, w1 };
+    if (n + count > sizeof held) { open = false; return; }
+    for (uint8_t i = 0; i < count; i++) held[n++] = bytes[i];
+    if (part != 0 && part != 3) return;
+    open = false;
+    if (n >= 4 && held[0] == 0x7f && held[2] == 0x06) studio_post(MSG_MACHINE, held, n);
+}
+
 static void receive(const MIDIEventList *list) {
     const MIDIEventPacket *packet = &list->packet[0];
     // Words of a message by its type, the first four bits.
@@ -49,7 +65,13 @@ static void receive(const MIDIEventList *list) {
         for (UInt32 at = 0; at < packet->wordCount; at += words[packet->words[at] >> 28]) {
             uint32_t w = packet->words[at];
             uint8_t type = w >> 28, op = (w >> 20) & 0xf;
-            if (type != 2 || (op != 8 && op != 9)) continue;
+            if (type == 3 && at + 1 < packet->wordCount) collect(w, packet->words[at + 1]);
+            if (type != 2) continue;
+            if (op == 0xb) {
+                uint8_t dial[2] = { (w >> 8) & 0x7f, w & 0x7f };
+                studio_post(MSG_CONTROL, dial, 2);
+            }
+            if (op != 8 && op != 9) continue;
             // A key struck without force is let go.
             uint8_t key[2] = { (w >> 8) & 0x7f, op == 9 ? w & 0x7f : 0 };
             studio_post(MSG_KEY, key, 2);
