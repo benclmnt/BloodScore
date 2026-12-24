@@ -1,0 +1,560 @@
+/// Palettes as MuseScore's `.mpal` files (`Palette::readFromFile`, `writeToFile`): each cell holds the XML of the element it
+/// puts into a score. What a cell can't keep of an element, such as its colour, is left out.
+namespace studio
+
+priv const PALETTE_XML: str = "palette.xml"
+
+/// Actions of cells in the order of `ActionIconType`.
+priv const ICON_CODES: [str; 34] = [
+    "acciaccatura", "appoggiatura", "grace4", "grace16", "grace32", "grace8after", "grace16after", "grace32after"
+    , "beam-auto", "beam-none", "beam-break-left", "beam-break-inner-8th", "beam-break-inner-16th", "beam-join", "beam-feathered-decelerate", "beam-feathered-accelerate"
+    , "insert-vbox", "insert-hbox", "insert-textframe", "insert-fretframe", "insert-staff-type-change", "insert-measure", "add-parentheses", "add-brackets"
+    , "standard-bend", "pre-bend", "grace-note-bend", "slight-bend", "dive", "pre-dive", "dip", "scoop", "add-noteline", "toggle-system-lock"
+]
+
+/// An element: its tag, an attribute, and the tags in it with what they say. `text` is markup.
+priv struct Element {
+    tag: str
+    attr: str = ""
+    value: str = ""
+    fields: Vec<(str, str)> = []
+}
+
+priv fn Element.get(e: Element, name: str) -> Option<str> {
+    for (tag, value) in e.fields { if tag == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn Element.text(e: Element, name: str) -> str { e.get(name) ?? "" }
+
+priv fn Element.int(e: Element, name: str, fallback: i32 = 0) -> i32 {
+    let .Some(text) = e.get(name) else { return fallback }
+    (std.num.parse_i64(text.trim()) ?? fallback.to_i64()).to_i32()
+}
+
+priv fn Element.real(e: Element, name: str) -> f64 { std.num.parse_f64(e.text(name).trim()) ?? 0.0 }
+
+priv fn of(kind: ms_score.ElementType, move fields: Vec<(str, str)>) -> Element { Element { tag: kind.name().clone(), fields } }
+
+priv fn hook(name: str, h: ms_score.HookType, mut out: Vec<(str, str)>) { if !(h is .None) { out.push((name.clone(), "${h.to_int()}")) } }
+
+/// A text, and its style if that isn't the usual one of its kind.
+priv fn texted(kind: ms_score.ElementType, text: str, style: Option<ms_score.TextStyleType> = .None) -> Element {
+    let e = of(kind, [])
+    if style is .Some(s) { e.fields.push(("style", s.name().clone())) }
+    e.fields.push(("text", text.clone()))
+    e
+}
+
+priv fn icon_element(code: str) -> Option<Element> {
+    let ix = ICON_CODES.find_index({ c => c == code }) ?? return .None
+    .Some(of(.ActionIcon, [("subtype", "$ix"), ("action", code.clone())]))
+}
+
+/// The element a stamp stands for; none for a fretboard diagram, which `write_board` writes.
+priv fn element_of(what: ms_edit.Stamp) -> Option<Element> {
+    for code in ICON_CODES { if ms_edit.stamp_of(code) is .Some(x) && x == what { return icon_element(code) } }
+    let e = match what {
+        .Dynamic(ty) => of(.Dynamic, [("subtype", ty.name().clone())])
+        .Hairpin(ty) => of(.Hairpin, [("subtype", "${ty.to_int()}")])
+        .Articulation(sym) => of(.Articulation, [("subtype", sym.name())])
+        .Ornament(sym) => of(.Ornament, [("subtype", sym.name())])
+        .Fermata(sym) => of(.Fermata, [("subtype", sym.name())])
+        .Breath { sym, pause } => {
+            let e = of(.Breath, [("symbol", sym.name())])
+            if pause != 0.0 { e.fields.push(("pause", ms_mscx.real_text(pause))) }
+            e
+        }
+        .Clef(ty) => of(.Clef, [("concertClefType", ty.name().clone()), ("transposingClefType", ty.name().clone())])
+        .Key(key) => of(.Keysig, if key == ms_score.KEY_INVALID { [("custom", "1"), ("mode", "none")] } else { [("concertKey", "$key")] })
+        .Time { sig, ty } => {
+            let e = of(.Timesig, [])
+            if !(ty is .Normal) { e.fields.push(("subtype", "${ty.to_int()}")) }
+            e.fields.push(("sigN", "${sig.num}"))
+            e.fields.push(("sigD", "${sig.den}"))
+            e
+        }
+        .BarLine(ty) => of(.BarLine, if ty is .Normal { [] } else { [("subtype", ty.name().clone())] })
+        .BarSpan { from, to } => of(.BarLine, [("spanFromOffset", "$from"), ("spanToOffset", "$to")])
+        .Accidental(ty) => of(.Accidental, [("subtype", ty.name().clone())])
+        .Head(group) => of(.Notehead, [("name", head_sign(group).name())])
+        .Tempo { text, rate, follow } => {
+            let e = of(.TempoText, [("tempo", ms_mscx.number_text(rate, 6))])
+            if follow { e.fields.push(("followText", "1")) }
+            e.fields.push(("text", text.clone()))
+            e
+        }
+        .Return { text, ty } => of(.TempoText, [("tempo", "2"), ("followText", "1"), ("type", ms_mscx.TEMPO_TYPES[ty.index()].clone()), ("text", text.clone())])
+        .Swing { text, swing } => of(.SystemText, [("swing", "${swing.unit} ${swing.ratio}"), ("style", ms_score.TextStyleType.Tempo.name().clone()), ("text", text.clone())])
+        .TempoChange { ty, text } => of(.GradualTempoChange, [("tempoChangeType", ty.name().clone()), ("beginText", text.clone()), ("continueText", "($text)")])
+        // Every rehearsal mark gets a text of its own when it is put into the score.
+        .Text { kind, text } => texted(kind, if kind is .RehearsalMark { "B1" } else { text })
+        .Technique { ty, text } => of(.PlaytechAnnotation, [("playTechType", ty.name().clone()), ("text", text.clone())])
+        .Capo => texted(.Capo, "Capo", .Some(.Staff))
+        .Tunings => texted(.StringTunings, "<sym>guitarString6</sym> - D", .Some(.StringTunings))
+        .Harp { diagram } => of(.HarpDiagram, if diagram { [] } else { [("isDiagram", "0")] })
+        .Fingering { text, style } => texted(.Fingering, text, if style is .Fingering { .None } else { .Some(style) })
+        .Slur => of(.Slur, [])
+        .Hammer => of(.HammerOnPullOff, [])
+        .Ottava(ty) => of(.Ottava, [("subtype", ms_mscx.OTTAVA_NAMES[ty.index()].clone())])
+        .Trill(ty) => of(.Trill, [("subtype", ty.name().clone())])
+        .Vibrato(ty) => of(.Vibrato, [("subtype", ty.name().clone())])
+        .Pedal(p) => {
+            let e = of(.Pedal, [])
+            let (from, to) = p.hooks()
+            hook("beginHookType", from, mut e.fields)
+            hook("endHookType", to, mut e.fields)
+            if p is .Asterisk { e.fields.push(("lineVisible", "0")) }
+            e
+        }
+        .LetRing => of(.LetRing, [])
+        .PalmMute => of(.PalmMute, [])
+        .WhammyBar => of(.WhammyBar, [])
+        .Volta { ending, open } => {
+            let e = of(.Volta, [])
+            hook("endHookType", if open { .None } else { .Hook90 }, mut e.fields)
+            e.fields.push(("beginText", "$ending."))
+            e.fields.push(("endings", "$ending"))
+            e
+        }
+        .Break(ty) => of(.LayoutBreak, [("subtype", ty.name().clone())])
+        .Marker(ty) => {
+            let (text, label, right) = ms_edit.marker_parts(ty)
+            let e = texted(.Marker, text, .Some(if right { .RepeatRight } else { .RepeatLeft }))
+            e.fields.push(("label", label))
+            e.fields.push(("markerType", ty.name().clone()))
+            e
+        }
+        .Jump(ix) => {
+            let (text, to, until, on) = ms_edit.JUMPS[ix]
+            let e = texted(.Jump, text, .Some(.RepeatRight))
+            e.fields.push(("jumpTo", to.clone()))
+            e.fields.push(("playUntil", until.clone()))
+            e.fields.push(("continueAt", on.clone()))
+            e
+        }
+        .Arpeggio(ty) => of(.Arpeggio, [("subtype", ty.name().clone())])
+        .Tremolo(ty) => of(.TremoloSinglechord, [("subtype", ty.name().clone())])
+        .TwoTremolo(ty) => of(.TremoloTwochord, [("subtype", ty.name().clone())])
+        .Glissando(ty) => of(.Glissando, [("subtype", ty.name().clone())])
+        .Symbol { sym, font } => {
+            let e = of(.Symbol, [("name", sym.name())])
+            if !font.is_empty() { e.fields.push(("font", font.clone())) }
+            e
+        }
+        .ChordLine { ty, straight, wavy } => {
+            let e = of(.Chordline, [("subtype", "${ty.to_int()}")])
+            if straight { e.fields.push(("straight", "1")) }
+            if wavy { e.fields.push(("wavy", "1")) }
+            e
+        }
+        .ChordBracket(side) => of(.ChordBracket, if side is .Auto { [] } else { [("bracketHookPos", side.name().clone())] })
+        .Tapping(hand) => of(.Tapping, [("hand", hand.name().clone())])
+        .Lettered(ty) => of(.Articulation, [("subtype", ty.name().clone())])
+        .Embellishment(notes) => of(.BagpipeEmbellishment, [("subtype", "${studio.signs.EMBELLISHMENTS.find_index({ x => x.1 == notes }) ?? 0}")])
+        .Bracket(ty) => Element { attr: "type", value: if ty is .Normal { "" } else { ty.name().clone() }, tag: "Bracket" }
+        .MeasureRepeat(count) => of(.MeasureRepeat, [("subtype", "$count")])
+        .Spacer(ty) => of(.Spacer, [("subtype", "${ty.to_int()}"), ("space", "3")])
+        .Ambitus => of(.Ambitus, [])
+        .MeasureNumber => texted(.MeasureNumber, "Measure number", .Some(.Staff))
+        .TextLine(line) => {
+            let e = of(.Textline, [])
+            if line.system {
+                e.attr = "system"
+                e.value = "1"
+            }
+            hook("beginHookType", line.from, mut e.fields)
+            if !line.text.is_empty() { e.fields.push(("beginText", line.text.clone())) }
+            hook("endHookType", line.to, mut e.fields)
+            if line.diagonal { e.fields.push(("diagonal", "1")) }
+            e
+        }
+        .Diagram(_) | .Grace(_) | .Beam(_) | .Feathered { .. } | .StaffTypeChange | .NoteLine | .Bend(_) => return .None
+    }
+    .Some(e)
+}
+
+/// The glyph of a note head as a quarter note has it, as cells show it.
+fn head_sign(group: ms_score.NoteHeadGroup) -> ms_score.SymId {
+    let row = ms_layout.NOTE_HEADS[group.to_int().to_u64()]
+    if group is .HeadBrevisAlt { row[3] } else { row[1] }
+}
+
+/// The group a glyph belongs to (`NoteHead::headGroup`).
+priv fn head_of(sym: ms_score.SymId) -> Option<ms_score.NoteHeadGroup> {
+    if sym is .NoSym { return .None }
+    // The black one of the plain heads is that of other groups, too; cells show their half notes.
+    for i in 0..ms_layout.NOTE_HEADS.len() {
+        let group = ms_score.NoteHeadGroup.from_int(i.to_i32()) ?? return .None
+        let row = ms_layout.NOTE_HEADS[i]
+        if row[0] == sym || row[1] == sym || row[2] == sym || row[3] == sym { return .Some(group) }
+    }
+    .None
+}
+
+priv fn sign(name: str) -> Option<ms_score.SymId> {
+    let sym = ms_score.SymId.from_name(name) ?? return .None
+    if sym is .NoSym { .None } else { .Some(sym) }
+}
+
+priv fn hook_at(e: Element, name: str) -> ms_score.HookType { ms_score.HookType.from_int(e.int(name)) ?? .None }
+
+/// What an element does as a cell; none if palettes here have nothing like it.
+priv fn stamp_from(e: Element) -> Option<ms_edit.Stamp> {
+    // Until 4.6 both kinds had one tag.
+    let kind = ms_score.ElementType.from_name(if e.tag == "Tremolo" { "TremoloSingleChord" } else { e.tag }) ?? return .None
+    let sub = e.text("subtype")
+    let what: ms_edit.Stamp = match kind {
+        .Dynamic => .Dynamic(ms_score.DynamicType.from_name(sub) ?? return .None)
+        .Hairpin => .Hairpin(ms_score.HairpinType.from_int(e.int("subtype")) ?? return .None)
+        .Articulation => if ms_score.ArticulationTextType.from_name(sub) is .Some(ty) { .Lettered(ty) } else {
+            let sym = sign(sub) ?? return .None
+            // Ornaments were articulations once (`migrateOldPaletteCellIfNeeded`).
+            if studio.signs.ALL_ORNAMENTS.find_index({ x => x == sym }).is_some() { .Ornament(sym) } else { .Articulation(sym) }
+        }
+        .Ornament => .Ornament(sign(sub) ?? return .None)
+        .Fermata => .Fermata(sign(sub) ?? return .None)
+        .Breath => .Breath { sym: sign(e.text("symbol")) ?? return .None, pause: e.real("pause") }
+        .Clef => .Clef(ms_score.ClefType.from_name(e.text("concertClefType")) ?? return .None)
+        // One with signs of its own has none like it here.
+        .Keysig => if e.get("CustDef").is_some() { return .None } else if e.get("custom").is_some() { .Key(ms_score.KEY_INVALID) } else { .Key(std.num.clamp(e.int("concertKey"), -7, 7)) }
+        .Timesig => {
+            let sig = ms_score.Fraction { num: e.int("sigN"), den: e.int("sigD") }
+            if sig.num < 1 || sig.den < 1 { return .None }
+            .Time { sig, ty: ms_score.TimeSigType.from_int(e.int("subtype")) ?? .Normal }
+        }
+        .BarLine => if e.get("spanFromOffset").is_some() || e.get("spanToOffset").is_some() { .BarSpan { from: e.int("spanFromOffset"), to: e.int("spanToOffset") } }
+            else if sub.is_empty() { .BarLine(.Normal) } else { .BarLine(ms_score.BarLineType.from_name(sub) ?? return .None) }
+        .Accidental => .Accidental(ms_score.AccidentalType.from_name(sub) ?? return .None)
+        .Notehead => .Head(head_of(sign(e.text("name")) ?? return .None) ?? return .None)
+        .TempoText => {
+            let text = e.text("text")
+            let ty = ms_mscx.TEMPO_TYPES.find_index({ x => x == e.text("type") }) ?? 0
+            if ty > 0 { .Return { text, ty: ms_score.TempoTextType.at(ty) ?? return .None } }
+            else { .Tempo { text, rate: ms_score.clamp_tempo(e.real("tempo")), follow: e.int("followText") != 0 } }
+        }
+        .SystemText if e.get("swing").is_some() => {
+            let at = e.text("swing").split(" ")
+            .Swing { text: e.text("text"), swing: ms_score.Swing { unit: (std.num.parse_i64(at[0]) ?? 0).to_i32(), ratio: (std.num.parse_i64(at[1]) ?? 60).to_i32() } }
+        }
+        .GradualTempoChange => .TempoChange { ty: ms_score.GradualTempoChangeType.from_name(e.text("tempoChangeType")) ?? return .None, text: e.text("beginText") }
+        .StaffText if e.text("style") == ms_score.TextStyleType.Expression.name() => .Text { kind: .Expression, text: e.text("text") }
+        .StaffText | .SystemText | .Expression => .Text { kind, text: e.text("text") }
+        .RehearsalMark => .Text { kind, text: "" }
+        .PlaytechAnnotation => .Technique { ty: ms_score.PlayingTechniqueType.from_name(e.text("playTechType")) ?? .Natural, text: e.text("text") }
+        .Capo => .Capo
+        .StringTunings => .Tunings
+        .HarpDiagram => .Harp { diagram: e.int("isDiagram", 1) != 0 }
+        .Fingering => .Fingering { text: e.text("text"), style: ms_score.TextStyleType.from_name(e.text("style")) ?? .Fingering }
+        .Slur => .Slur
+        .HammerOnPullOff => .Hammer
+        .Ottava => .Ottava(ms_score.OttavaType.at(ms_mscx.OTTAVA_NAMES.find_index({ x => x == sub }) ?? return .None) ?? return .None)
+        .Trill => .Trill(ms_score.TrillType.from_name(sub) ?? return .None)
+        .Vibrato => .Vibrato(ms_score.VibratoType.from_name(sub) ?? return .None)
+        .Pedal => {
+            let hooks = (hook_at(e, "beginHookType"), hook_at(e, "endHookType"))
+            for p in [ms_edit.Pedal.Asterisk, .Hooks, .AngledEnd, .Angled, .AngledStart] { if p.hooks() == hooks { return .Some(.Pedal(p)) } }
+            .Pedal(.Line)
+        }
+        .LetRing => .LetRing
+        .PalmMute => .PalmMute
+        .WhammyBar => .WhammyBar
+        .Volta => {
+            let list = e.text("endings")
+            .Volta { ending: (std.num.parse_i64(list[..list.find(",") ?? list.len()].trim()) ?? 1).to_i32(), open: hook_at(e, "endHookType") is .None }
+        }
+        .LayoutBreak => .Break(ms_score.LayoutBreakType.from_name(sub) ?? return .None)
+        .Marker => .Marker(ms_score.MarkerType.from_name(e.get("markerType") ?? e.text("label")) ?? return .None)
+        .Jump => {
+            let at = (e.text("jumpTo"), e.text("playUntil"), e.text("continueAt"))
+            .Jump(ms_edit.JUMPS.find_index({ j => j.1 == at.0 && j.2 == at.1 && j.3 == at.2 }) ?? return .None)
+        }
+        .Arpeggio => .Arpeggio(ms_score.ArpeggioType.from_name(sub) ?? return .None)
+        .TremoloSinglechord | .TremoloTwochord => {
+            let ty = ms_score.TremoloType.from_name(sub) ?? return .None
+            if ty is .InvalidTremolo { return .None }
+            if ty is .C8 | .C16 | .C32 | .C64 { .TwoTremolo(ty) } else { .Tremolo(ty) }
+        }
+        .Glissando => .Glissando(ms_score.GlissandoType.from_name(sub) ?? .Straight)
+        .Symbol => .Symbol { sym: sign(e.text("name")) ?? return .None, font: e.text("font") }
+        .Chordline => .ChordLine { ty: ms_score.ChordLineType.from_int(e.int("subtype")) ?? return .None, straight: e.int("straight") != 0, wavy: e.int("wavy") != 0 }
+        .ChordBracket => .ChordBracket(ms_score.DirectionV.from_name(e.text("bracketHookPos")) ?? .Auto)
+        .Tapping => .Tapping(ms_score.TappingHand.from_name(e.text("hand")) ?? return .None)
+        .BagpipeEmbellishment => {
+            let ix = e.int("subtype")
+            if ix < 0 || ix.to_u64() >= studio.signs.EMBELLISHMENTS.len() { return .None }
+            .Embellishment(studio.signs.EMBELLISHMENTS[ix.to_u64()].1.clone())
+        }
+        .Bracket => .Bracket(if e.value.is_empty() { .Normal } else { ms_score.BracketType.from_name(e.value) ?? return .None })
+        .MeasureRepeat => match e.int("subtype", 1) { 1 => .MeasureRepeat(1), 2 => .MeasureRepeat(2), 4 => .MeasureRepeat(4), _ => return .None }
+        .Spacer => .Spacer(ms_score.SpacerType.from_int(e.int("subtype")) ?? return .None)
+        .Ambitus => .Ambitus
+        .MeasureNumber => .MeasureNumber
+        .Textline => .TextLine(ms_edit.TextLine { text: e.text("beginText"), system: e.value == "1", from: hook_at(e, "beginHookType"), to: hook_at(e, "endHookType"), diagonal: e.int("diagonal") != 0 })
+        // One without a chord symbol is drawn by hand, unless it is empty.
+        .FretDiagram => if e.get("root") is .Some(_) {
+            let chord = ms_score.Chordal { root: e.int("root"), name: e.text("name") }
+            .Diagram(ms_score.Harmony { chords: [chord] }.text(ms_score.ChordTyping {}))
+        } else if e.get("string").is_some() || e.get("barre").is_some() { return .None } else { .Diagram("") }
+        _ => return .None
+    }
+    .Some(what)
+}
+
+/// What the element of a cell does; none for one that nothing here can stand for.
+priv fn use_of(e: Element) -> Option<Use> {
+    if e.tag == ms_score.ElementType.InstrumentChange.name() { return .Some(.Do("instrument-change-text")) }
+    if e.tag == ms_score.ElementType.ActionIcon.name() {
+        let ix = e.int("subtype", -1)
+        let code = e.get("action") ?? if ix >= 0 && ix.to_u64() < ICON_CODES.len() { ICON_CODES[ix.to_u64()].clone() } else { return .None }
+        if ms_edit.stamp_of(code) is .Some(stamp) { return .Some(.Put(move stamp)) }
+        return if ICON_CODES.find_index({ c => c == code }).is_some() { .Some(.Do(code)) } else { .None }
+    }
+    stamp_from(e).map { move x => Use.Put(move x) }
+}
+
+// ---------------------------------------------------------------- writing
+
+/// Writes a cell; false for one that has no element.
+priv fn write_cell(mut w: ms_mscx.Writer, c: Cell) -> bool {
+    let e: Option<Element> = match c.what {
+        .Put(.Diagram(chord)) => {
+            open_cell(mut w, c)
+            write_board(mut w, chord)
+            w.end()
+            return true
+        }
+        .Put(stamp) => element_of(stamp)
+        .Do(code) => if code == "instrument-change-text" { .Some(texted(.InstrumentChange, "Change instr.")) } else { icon_element(code) }
+        .Letter(_) => .None
+    }
+    let .Some(e) = e else { return false }
+    open_cell(mut w, c)
+    w.start_optional(e.tag, e.attr, e.value)
+    for (tag, value) in e.fields {
+        match tag {
+            "text" => {
+                w.begin(tag)
+                w.body(tag, value)
+            }
+            "swing" => {
+                let at = value.split(" ")
+                ms_mscx.write_swing(mut w, ms_score.Swing { unit: (std.num.parse_i64(at[0]) ?? 0).to_i32(), ratio: (std.num.parse_i64(at[1]) ?? 0).to_i32() })
+            }
+            _ => w.tag(tag, value)
+        }
+    }
+    w.end()
+    w.end()
+    true
+}
+
+priv fn open_cell(mut w: ms_mscx.Writer, c: Cell) {
+    w.start_attr("Cell", "name", c.name)
+    if c.art is .Music { staff: true, .. } { w.int("staff", 1) }
+}
+
+priv fn write_board(mut w: ms_mscx.Writer, chord: str) {
+    w.start("FretDiagram")
+    let f = ms_score.FretDiagram.for_chord(chord, .Standard) ?? ms_score.FretDiagram {}
+    if f.fret_offset != 0 { w.number("fretOffset", f.fret_offset) }
+    if !chord.is_empty() {
+        let list = ms_score.ChordList.new(ms_score.ChordListStyle {})
+        let h = ms_score.Harmony.parse(chord, ms_score.ChordTyping {}, mut list)
+        w.start("Harmony")
+        w.start("harmonyInfo")
+        if !h.chords[0].name.is_empty() { w.tag("name", h.chords[0].name) }
+        w.number("root", h.chords[0].root)
+        w.end()
+        w.end()
+    }
+    ms_mscx.write_frets(mut w, f)
+    w.end()
+}
+
+/// A cell as XML, which is how cells are kept that no palette comes with.
+priv fn cell_xml(c: Cell) -> str {
+    let w = ms_mscx.Writer.new()
+    if !write_cell(mut w, c) { return "" }
+    std.text.from_utf8_lossy(ms_mscx.Writer.finish(move w))
+}
+
+/// A palette as a file, and how many of its cells don't fit in one.
+fn Palette.to_file(p: Palette) -> (Vec<u8>, u64) fails { ms_mscx.Error } {
+    let w = ms_mscx.Writer.document()
+    let left: u64 = 0
+    w.start_attr("Palette", "name", p.name)
+    // Of its own type MuseScore would add the cells it misses in it.
+    w.tag("type", "Custom")
+    w.number("gridWidth", p.cell_w().round().to_i32())
+    w.number("gridHeight", p.height.round().to_i32())
+    w.int("mag", 1)
+    w.int("grid", 1)
+    for c in p.cells { if !write_cell(mut w, c) { left += 1 } }
+    let c = ms_mscx.Container.new("")
+    c.main_file = PALETTE_XML.clone()
+    c.put_score(ms_mscx.Writer.finish(move w))?
+    (ms_mscx.Container.finish(move c)?, left)
+}
+
+// ---------------------------------------------------------------- reading
+
+/// Reads the tags in an element, and those of the chord symbol in it as if they were its own.
+priv fn read_fields(mut r: ms_mscx.Reader, mut out: Vec<(str, str)>) fails { ms_mscx.Error } {
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "Harmony" | "harmonyInfo" | "fretDiagram" => read_fields(mut r, mut out)?
+            "text" => out.push((tag, r.rich_text()?))
+            "swing" => {
+                let swing = ms_mscx.read_swing(mut r)?
+                out.push((tag, "${swing.unit} ${swing.ratio}"))
+            }
+            "string" | "barre" | "CustDef" => {
+                out.push((tag, ""))
+                r.skip()?
+            }
+            _ => out.push((tag, r.text()?))
+        }
+    }
+}
+
+/// Reads a cell (`PaletteCell::read`); none if it holds nothing known.
+priv fn read_cell(mut r: ms_mscx.Reader) -> Option<Cell> fails { ms_mscx.Error } {
+    let name = r.attr("name")
+    let found: Option<Element> = .None
+    while r.child()? {
+        let tag = r.name()
+        if tag is "staff" | "xoffset" | "yoffset" | "mag" | "tag" | "custom" | "visible" {
+            r.skip()?
+            continue
+        }
+        let e = Element { value: if tag == "Bracket" { r.attr("type") } else if tag == "TextLine" { r.attr("system") } else { "" }, tag }
+        read_fields(mut r, mut e.fields)?
+        found = .Some(move e)
+    }
+    let .Some(e) = found else { return .None }
+    let .Some(what) = use_of(e) else { return .None }
+    // `PaletteCell::translatedName`
+    if name.contains("%1") { name = name.replace("%1", plain(e.text("text"))) }
+    if name.is_empty() { name = e.tag.clone() }
+    .Some(Cell { art: art_of(what, name), what, name })
+}
+
+/// The palettes of a file, each cell with the key it is kept by, and how many cells were left out.
+fn palettes_in(data: [u8]) -> (Vec<Palette>, u64) fails { ms_mscx.Error } {
+    let c = ms_mscx.Container.unpack(data)?
+    let files = ms_mscx.listed_files(c.read(ms_mscx.MANIFEST)?)?
+    if files.is_empty() { fail .MissingScore }
+    let r = ms_mscx.Reader.owned(c.read(files[0])?)
+    let out: Vec<Palette> = []
+    let left: u64 = 0
+    let known = known_cells()
+    while r.child()? {
+        if r.name() != "museScore" {
+            r.skip()?
+            continue
+        }
+        while r.child()? {
+            if r.name() == "Palette" { out.push(read_palette(mut r, known, mut left)?) } else { r.skip()? }
+        }
+    }
+    (out, left)
+}
+
+priv fn read_palette(mut r: ms_mscx.Reader, known: Map<str, Cell>, mut left: u64) -> Palette fails { ms_mscx.Error } {
+    let p = Palette { name: r.attr("name"), columns: 6, height: 44.0, open: true, own: true }
+    if p.name.is_empty() { p.name = UNTITLED.clone() }
+    while r.child()? {
+        match r.name() {
+            "gridWidth" => {
+                let w = r.real()?
+                if w > 0.0 { p.columns = std.num.clamp(((PANEL_W - 32.0).to_f64() / w).round().to_u64(), 1, MAX_COLUMNS) }
+            }
+            "gridHeight" => p.height = r.real()?.max(MIN_HEIGHT.to_f64()).min(MAX_HEIGHT.to_f64()).to_f32()
+            "Cell" => if read_cell(mut r)? is .Some(c) { p.cells.push(settled(move c, known)) } else { left += 1 }
+            _ => r.skip()?
+        }
+    }
+    p
+}
+
+/// The cells palettes come with, by their XML without the name.
+priv fn known_cells() -> Map<str, Cell> {
+    let out: Map<str, Cell> = Map.new()
+    for all in [default_palettes(), master_palettes()] {
+        for p in all { for c in p.cells {
+            let xml = nameless(c)
+            if !xml.is_empty() && !out.contains(xml) { out.insert(xml, c.clone()) }
+        } }
+    }
+    out
+}
+
+/// Cells that do the same have the same XML then.
+priv fn nameless(c: Cell) -> str { cell_xml(Cell { what: c.what.clone(), name: "", art: .Words("", false) }) }
+
+/// A cell as the one here that does the same: its looks, its numbers unrounded, and its key if it is called the same, too.
+priv fn settled(move c: Cell, known: Map<str, Cell>) -> Cell {
+    if known.get_view(nameless(c)) is .Some(k) {
+        c.art = k.art.clone()
+        c.what = k.what.clone()
+        if k.name == c.name { c.key = k.key.clone() }
+    }
+    if c.key.is_empty() { c.key = cell_xml(c) }
+    c
+}
+
+/// Whether a key is the XML of its cell.
+fn is_cell_xml(key: str) -> bool { key.starts_with("<") }
+
+priv fn first_cell(mut r: ms_mscx.Reader) -> Option<Cell> fails { ms_mscx.Error } { if r.child()? { read_cell(mut r)? } else { .None } }
+
+/// The cells such keys stand for.
+fn cells_from(keys: [str]) -> Map<str, Cell> {
+    let out: Map<str, Cell> = Map.new()
+    if !(for key in keys { if is_cell_xml(key) { break true } } else { false }) { return out }
+    let known = known_cells()
+    for key in keys {
+        if !is_cell_xml(key) { continue }
+        let r = ms_mscx.Reader.owned(std.bytes.of_str(key))
+        let cell = try first_cell(mut r)
+        if move cell is .Ok(.Some(c)) { out.insert(key.clone(), settled(move c, known)) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the menu
+
+/// Asks where to save the palette the menu is about.
+fn App.ask_palette(mut s: App, ix: u64) {
+    if s.active >= s.docs.len() { return }
+    s.shelf.saving = .Some(ix)
+    s.ask_save(s.active, "${ms_mscx.escape_file_name(s.palettes[ix].name)}.mpal", .Palette)
+}
+
+/// The palette to be written, once: its file, and its name.
+fn App.palette_file(mut s: App) -> Option<(Vec<u8>, u64)> fails { ms_mscx.Error } {
+    let .Some(ix) = std.mem.replace(mut s.shelf.saving, .None) else { return .None }
+    if ix >= s.palettes.len() { return .None }
+    .Some(s.palettes[ix].to_file()?)
+}
+
+/// Puts the palettes of a file before the one the menu was opened on, or first.
+fn App.load_palettes(mut s: App, path: str, data: [u8]) {
+    let read = try palettes_in(data)
+    let at = std.num.min(std.mem.replace(mut s.shelf.loading, .None) ?? 0, s.palettes.len())
+    let title = "The palette could not be loaded."
+    match move read {
+        .Err(_) => s.jobs.push(.Error { title, text: "“${file_title(path)}” is no palette of MuseScore, or it is damaged." })
+        .Ok((list, left)) => {
+            if list.is_empty() { return s.jobs.push(.Error { title, text: "There is none in “${file_title(path)}”." }) }
+            while !list.is_empty() {
+                let p = list.pop() catch { _ => break }
+                s.insert_palette(at, move p)
+            }
+            s.panels.palettes = true
+            if left > 0 { s.jobs.push(.Error { title: "Not all of “${file_title(path)}” was loaded", text: "$left ${if left == 1 { "cell holds" } else { "cells hold" }} what this version has no cells for." }) }
+        }
+    }
+}
