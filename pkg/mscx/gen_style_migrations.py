@@ -60,4 +60,25 @@ users = re.findall(r'Sid::(user\d+Name)', read206)
 assert len(users) == 12
 out += ['', 'priv const USER_STYLE_NAMES: [ms_score.Sid; 12] = [',
         '    ' + ', '.join('.' + names[key.lower()] for key in users) + ',', ']']
+# 1.x used names from a private paper table (including metric A4), and
+# numeric indices unrelated to today's clef and text style enums.
+read114 = (src / 'rw/read114/read114.cpp').read_text()
+papers = re.findall(r'PaperSize\("(\w+)",\s*(MM\(\d+\)|[\d.]+),\s*(MM\(\d+\)|[\d.]+)\)', read114)
+assert len(papers) == 31
+out += ['', 'priv fn paper114(name: str) -> (f64, f64) {', '    match name {']
+for name, w, h in papers[1:] + papers[:1]:
+    label = '_' if name == 'Custom' else f'"{name}"'
+    size = [f'{v[3:-1]}.0 / 25.4' if v.startswith('MM') else str(float(v)) for v in (w, h)]
+    out.append(f'        {label} => ({size[0]}, {size[1]}),')
+out += ['    }', '}']
+enums = (here.parent / 'score/gen_enums.blood').read_text()
+for fn, ty, var, default in [('text_style114', 'TextStyleType', 'ss', 'Default'), ('clef114', 'ClefType', 'ct', 'G')]:
+    variants = re.findall(r'^    (\w+)$', enums.split(f'pub enum {ty} {{')[1].split('}')[0], re.M)
+    names = {v.upper(): v for v in variants}
+    cases = re.findall(rf'^ +case\s+(\d+):\s*{var} = {ty}::(\w+);', read114, re.M)
+    assert len(cases) >= 21
+    out += ['', f'priv fn {fn}(index: i32) -> ms_score.{ty} {{', '    match index {']
+    for n, key in cases:
+        out.append(f'        {n} => .{names[key.replace("_", "")]},')
+    out += [f'        _ => .{default},', '    }', '}']
 (here / 'gen_style_migrations.blood').write_text('\n'.join(out) + '\n')
