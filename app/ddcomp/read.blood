@@ -1,0 +1,424 @@
+namespace ddcomp
+
+// `DrawDataJson::fromJson` reduced to what `DrawDataComp::compare` reads: the item tree, its datas and their
+// primitives. The viewport and the states table are only checked as JSON. Paths are rebuilt the way
+// `fromObj(PainterPath)` rebuilds them (`setFillRule` makes the first `MoveTo(0, 0)`, `moveTo` replaces a
+// trailing move, `lineTo` drops a point fuzzily equal to the last one, `cubicTo` drops an empty curve, and
+// stray curve elements are skipped), because the comparison sees the rebuilt elements, not the JSON ones.
+// picojson keeps the last of duplicate keys: primitives read for an earlier one are marked `DEAD`.
+
+priv struct Reader {
+    doc: Doc
+    key: std.bytes.Bytes
+    s: std.bytes.Bytes
+    ints: Vec<i32>
+}
+
+/// Reads one DrawData JSON document; fails where `JsonDocument::fromJson` reports an error.
+pub fn read_doc(d: [u8], mut names: Names) -> Doc fails { Bad } {
+    let r = Reader { doc: Doc {}, key: std.bytes.Bytes.new(), s: std.bytes.Bytes.new(), ints: [] }
+    let c = Cur {}
+    if peek(d, mut c) < 0 { fail Bad { at: 0 } }
+    if obj_open(d, mut c)? {
+        let first = true
+        let item_from: u64 = 0
+        let item_to: u64 = 0
+        while obj_key(d, mut c, first, mut r.key)? {
+            first = false
+            if r.key.view_of().eq("item") {
+                kill(mut r.doc, item_from, item_to)
+                item_from = r.doc.prims.len()
+                item(d, mut c, mut r, mut names)?
+                item_to = r.doc.prims.len()
+            } else {
+                skip_value(d, mut c)?
+            }
+        }
+    }
+    r.doc
+}
+
+priv fn kill(mut doc: Doc, from: u64, to: u64) {
+    for i in from..to { doc.prims[i].kind = DEAD }
+}
+
+priv fn is_key(r: Reader, k: str) -> bool { r.key.view_of().eq(k) }
+
+/// `fromObj(JsonObject, DrawData::Item)`: the datas' primitives get the item's name once it is known.
+priv fn item(d: [u8], mut c: Cur, mut r: Reader, mut names: Names) fails { Bad } {
+    if !obj_open(d, mut c)? { return }
+    let name: u32 = names.intern("")
+    let kids_from: u64 = 0
+    let kids_to: u64 = 0
+    let datas_from: u64 = 0
+    let datas_to: u64 = 0
+    let first = true
+    while obj_key(d, mut c, first, mut r.key)? {
+        first = false
+        if is_key(r, "a_name") {
+            read_str(d, mut c, mut r.s)?
+            let n = utf8_prefix(r.s.view_of())
+            let s = r.s.to_str_range(0, n) ?? ""
+            name = names.intern(s)
+        } else if is_key(r, "children") {
+            kill(mut r.doc, kids_from, kids_to)
+            kids_from = r.doc.prims.len()
+            if arr_open(d, mut c)? {
+                let f = true
+                while arr_more(d, mut c, f)? {
+                    f = false
+                    item(d, mut c, mut r, mut names)?
+                }
+            }
+            kids_to = r.doc.prims.len()
+        } else if is_key(r, "datas") {
+            kill(mut r.doc, datas_from, datas_to)
+            datas_from = r.doc.prims.len()
+            if arr_open(d, mut c)? {
+                let f = true
+                while arr_more(d, mut c, f)? {
+                    f = false
+                    data(d, mut c, mut r)?
+                }
+            }
+            datas_to = r.doc.prims.len()
+        } else {
+            skip_value(d, mut c)?
+        }
+    }
+    for i in datas_from..datas_to { r.doc.prims[i].name = name }
+}
+
+/// One `DrawData::Data`: its state index and its four lists. An item of a list that is not an object is read
+/// as an empty object, so it still makes a primitive with default fields.
+priv fn data(d: [u8], mut c: Cur, mut r: Reader) fails { Bad } {
+    let start = r.doc.prims.len()
+    if !obj_open(d, mut c)? { return }
+    let state: i32 = 0
+    let from: [u64; 4] = [0, 0, 0, 0]
+    let to: [u64; 4] = [0, 0, 0, 0]
+    let first = true
+    while obj_key(d, mut c, first, mut r.key)? {
+        first = false
+        let kind: u8 = if is_key(r, "paths") { PATH } else if is_key(r, "polygons") { POLYGON } else if is_key(r, "texts") { TEXT } else if is_key(r, "pixmaps") { PIXMAP } else { DEAD }
+        if is_key(r, "state") {
+            state = read_int(d, mut c)?
+        } else if kind == DEAD {
+            skip_value(d, mut c)?
+        } else {
+            let k = kind.to_u64()
+            kill(mut r.doc, from[k], to[k])
+            from[k] = r.doc.prims.len()
+            if arr_open(d, mut c)? {
+                let f = true
+                while arr_more(d, mut c, f)? {
+                    f = false
+                    if kind == PATH { path(d, mut c, mut r)? } else if kind == POLYGON { polygon(d, mut c, mut r)? } else if kind == TEXT { text(d, mut c, mut r)? } else { pixmap(d, mut c, mut r)? }
+                }
+            }
+            to[k] = r.doc.prims.len()
+        }
+    }
+    for i in start..r.doc.prims.len() { r.doc.prims[i].state = state }
+}
+
+@inline
+priv fn itor(k: i32) -> f64 { k.to_f64() / 1000.0 }
+
+/// `number_t`'s epsilon, `_pow_minus10(7)`: 1.0 divided by 10 seven times, which is not the double nearest 1e-7.
+pub const NUM_EPSILON: f64 = 1.0000000000000002e-07
+
+/// `number_t::operator==` on two coordinates (`is_equal`: relative to the larger, 1e-7).
+@inline
+pub fn num_eq(a: f64, b: f64) -> bool { (a - b).abs() <= std.f64.max(a.abs(), b.abs()) * NUM_EPSILON }
+
+/// `PointF == PointF(Element)`, on JSON integers.
+priv fn point_eq(x1: i32, y1: i32, x2: i32, y2: i32) -> bool { num_eq(itor(x1), itor(x2)) && num_eq(itor(y1), itor(y2)) }
+
+priv fn push_el(mut doc: Doc, t: u8, x: i32, y: i32) {
+    doc.types.push(t)
+    doc.coords.push(x)
+    doc.coords.push(y)
+}
+
+/// `PainterPath::moveTo` on a path that has its first element.
+priv fn move_to(mut doc: Doc, x: i32, y: i32) {
+    let n = doc.coords.len()
+    if doc.types[doc.types.len() - 1] == 0 {
+        doc.coords[n - 2] = x
+        doc.coords[n - 1] = y
+    } else {
+        push_el(mut doc, 0, x, y)
+    }
+}
+
+priv fn line_to(mut doc: Doc, x: i32, y: i32) {
+    let n = doc.coords.len()
+    if point_eq(x, y, doc.coords[n - 2], doc.coords[n - 1]) { return }
+    push_el(mut doc, 1, x, y)
+}
+
+priv fn cubic_to(mut doc: Doc, x1: i32, y1: i32, x2: i32, y2: i32, x: i32, y: i32) {
+    let n = doc.coords.len()
+    if point_eq(x1, y1, doc.coords[n - 2], doc.coords[n - 1]) && point_eq(x1, y1, x2, y2) && point_eq(x2, y2, x, y) { return }
+    push_el(mut doc, 2, x1, y1)
+    push_el(mut doc, 3, x2, y2)
+    push_el(mut doc, 3, x, y)
+}
+
+/// Starts a path over: just the `MoveTo(0, 0)` that `setFillRule`'s `ensureData` makes.
+priv fn path_reset(mut doc: Doc, t0: u64, c0: u64) {
+    doc.types.truncate(t0)
+    doc.coords.truncate(c0)
+    push_el(mut doc, 0, 0, 0)
+}
+
+priv fn path(d: [u8], mut c: Cur, mut r: Reader) fails { Bad } {
+    let p = Prim { kind: PATH, t_at: r.doc.types.len(), c_at: r.doc.coords.len() }
+    path_reset(mut r.doc, p.t_at, p.c_at)
+    if obj_open(d, mut c)? {
+        let first = true
+        while obj_key(d, mut c, first, mut r.key)? {
+            first = false
+            if is_key(r, "path") {
+                path_reset(mut r.doc, p.t_at, p.c_at)
+                painter_path(d, mut c, mut r, p.t_at, p.c_at)?
+            } else if is_key(r, "pen") {
+                p.a = 0
+                p.pen_color = 0
+                p.width = 0.0
+                pen(d, mut c, mut r, mut p)?
+            } else if is_key(r, "brush") {
+                p.b = 0
+                p.brush_color = 0
+                brush(d, mut c, mut r, mut p)?
+            } else if is_key(r, "mode") {
+                p.mode = read_int(d, mut c)?
+            } else {
+                skip_value(d, mut c)?
+            }
+        }
+    }
+    p.t_len = r.doc.types.len() - p.t_at
+    p.c_len = r.doc.coords.len() - p.c_at
+    r.doc.prims.push(p)
+}
+
+priv fn painter_path(d: [u8], mut c: Cur, mut r: Reader, t0: u64, c0: u64) fails { Bad } {
+    if !obj_open(d, mut c)? { return }
+    let first = true
+    while obj_key(d, mut c, first, mut r.key)? {
+        first = false
+        if !is_key(r, "elements") {
+            skip_value(d, mut c)?
+            continue
+        }
+        path_reset(mut r.doc, t0, c0)
+        if !arr_open(d, mut c)? { continue }
+        // The curve elements seen so far: 0, 1 (a CurveTo) or 2 (and one CurveToData).
+        let pending: u64 = 0
+        let cx1: i32 = 0
+        let cy1: i32 = 0
+        let cx2: i32 = 0
+        let cy2: i32 = 0
+        let f = true
+        while arr_more(d, mut c, f)? {
+            f = false
+            if read_ints(d, mut c, 3, mut r.ints)? != 3 { continue }
+            let t = r.ints[0]
+            let x = r.ints[1]
+            let y = r.ints[2]
+            if t == 0 {
+                move_to(mut r.doc, x, y)
+            } else if t == 1 {
+                line_to(mut r.doc, x, y)
+            } else if t == 2 {
+                if pending == 0 {
+                    cx1 = x
+                    cy1 = y
+                    pending = 1
+                }
+            } else if t == 3 {
+                if pending == 1 {
+                    cx2 = x
+                    cy2 = y
+                    pending = 2
+                } else if pending == 2 {
+                    cubic_to(mut r.doc, cx1, cy1, cx2, cy2, x, y)
+                    pending = 0
+                } else {
+                    pending = 0
+                }
+            }
+        }
+    }
+}
+
+priv fn pen(d: [u8], mut c: Cur, mut r: Reader, mut p: Prim) fails { Bad } {
+    if !obj_open(d, mut c)? { return }
+    let first = true
+    while obj_key(d, mut c, first, mut r.key)? {
+        first = false
+        if is_key(r, "style") {
+            p.a = read_int(d, mut c)?
+        } else if is_key(r, "color") {
+            read_str(d, mut c, mut r.s)?
+            p.pen_color = color_key(r.s.view_of())
+        } else if is_key(r, "width") {
+            p.width = read_double(d, mut c)?
+        } else {
+            skip_value(d, mut c)?
+        }
+    }
+}
+
+priv fn brush(d: [u8], mut c: Cur, mut r: Reader, mut p: Prim) fails { Bad } {
+    if !obj_open(d, mut c)? { return }
+    let first = true
+    while obj_key(d, mut c, first, mut r.key)? {
+        first = false
+        if is_key(r, "style") {
+            p.b = read_int(d, mut c)?
+        } else if is_key(r, "color") {
+            read_str(d, mut c, mut r.s)?
+            p.brush_color = color_key(r.s.view_of())
+        } else {
+            skip_value(d, mut c)?
+        }
+    }
+}
+
+/// `fromArr(JsonArray, PointF)`: (0, 0) unless the array has exactly two items.
+priv fn point(d: [u8], mut c: Cur, mut r: Reader) -> (i32, i32) fails { Bad } {
+    if read_ints(d, mut c, 2, mut r.ints)? == 2 { (r.ints[0], r.ints[1]) } else { (0, 0) }
+}
+
+priv fn polygon(d: [u8], mut c: Cur, mut r: Reader) fails { Bad } {
+    let p = Prim { kind: POLYGON, c_at: r.doc.coords.len() }
+    if obj_open(d, mut c)? {
+        let first = true
+        while obj_key(d, mut c, first, mut r.key)? {
+            first = false
+            if is_key(r, "polygon") {
+                r.doc.coords.truncate(p.c_at)
+                if arr_open(d, mut c)? {
+                    let f = true
+                    while arr_more(d, mut c, f)? {
+                        f = false
+                        let (x, y) = point(d, mut c, mut r)?
+                        r.doc.coords.push(x)
+                        r.doc.coords.push(y)
+                    }
+                }
+            } else if is_key(r, "mode") {
+                p.mode = read_int(d, mut c)?
+            } else {
+                skip_value(d, mut c)?
+            }
+        }
+    }
+    p.c_len = r.doc.coords.len() - p.c_at
+    r.doc.prims.push(p)
+}
+
+/// The rect and offset of texts and pixmaps: `x, y, w, h, ox, oy`.
+priv struct Boxes {
+    has_point: bool = false
+    px: i32 = 0
+    py: i32 = 0
+    rect: [i32; 4] = [0, 0, 0, 0]
+    ox: i32 = 0
+    oy: i32 = 0
+}
+
+/// Reads the `point`, `rect` and `offset` members; false if the key is another.
+priv fn boxes(d: [u8], mut c: Cur, mut r: Reader, mut b: Boxes) -> bool fails { Bad } {
+    if is_key(r, "point") {
+        b.has_point = true
+        let (x, y) = point(d, mut c, mut r)?
+        b.px = x
+        b.py = y
+    } else if is_key(r, "rect") {
+        if read_ints(d, mut c, 4, mut r.ints)? == 4 {
+            for i in 0..4 { b.rect[i] = r.ints[i] }
+        } else {
+            b.rect = [0, 0, 0, 0]
+        }
+    } else if is_key(r, "offset") {
+        let (x, y) = point(d, mut c, mut r)?
+        b.ox = x
+        b.oy = y
+    } else {
+        return false
+    }
+    true
+}
+
+/// `obj.contains("point")` picks the mode: point (1) keeps only the top left, rect (2) the whole rect.
+priv fn push_rect(mut doc: Doc, b: Boxes) {
+    if b.has_point {
+        doc.coords.push(b.px)
+        doc.coords.push(b.py)
+        doc.coords.push(0)
+        doc.coords.push(0)
+    } else {
+        for i in 0..4 { doc.coords.push(b.rect[i]) }
+    }
+}
+
+priv fn text(d: [u8], mut c: Cur, mut r: Reader) fails { Bad } {
+    let p = Prim { kind: TEXT, c_at: r.doc.coords.len(), s_at: r.doc.text.len() }
+    let b = Boxes {}
+    let s = std.bytes.Bytes.new()
+    if obj_open(d, mut c)? {
+        let first = true
+        while obj_key(d, mut c, first, mut r.key)? {
+            first = false
+            if is_key(r, "flags") {
+                p.a = read_int(d, mut c)?
+            } else if is_key(r, "text") {
+                read_str(d, mut c, mut s)?
+            } else if !(boxes(d, mut c, mut r, mut b)?) {
+                // (A text has no offset: `boxes` reads one and nothing uses it.)
+                skip_value(d, mut c)?
+            }
+        }
+    }
+    p.mode = if b.has_point { 1 } else { 2 }
+    push_rect(mut r.doc, b)
+    p.c_len = 4
+    let n = utf8_prefix(s.view_of())
+    for j in 0..n { r.doc.text.push(s.view_of()[j]) }
+    p.s_len = n
+    r.doc.prims.push(p)
+}
+
+priv fn pixmap(d: [u8], mut c: Cur, mut r: Reader) fails { Bad } {
+    let p = Prim { kind: PIXMAP, c_at: r.doc.coords.len() }
+    let b = Boxes {}
+    if obj_open(d, mut c)? {
+        let first = true
+        while obj_key(d, mut c, first, mut r.key)? {
+            first = false
+            if is_key(r, "pmSize") {
+                let (w, h) = point(d, mut c, mut r)?
+                p.a = w
+                p.b = h
+            } else if !(boxes(d, mut c, mut r, mut b)?) {
+                skip_value(d, mut c)?
+            }
+        }
+    }
+    p.mode = if b.has_point { 1 } else { 2 }
+    push_rect(mut r.doc, b)
+    // Single mode leaves the offset at (0, 0).
+    if b.has_point {
+        r.doc.coords.push(0)
+        r.doc.coords.push(0)
+    } else {
+        r.doc.coords.push(b.ox)
+        r.doc.coords.push(b.oy)
+    }
+    p.c_len = 6
+    r.doc.prims.push(p)
+}

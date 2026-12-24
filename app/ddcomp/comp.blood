@@ -1,0 +1,138 @@
+namespace ddcomp
+
+// `DrawDataComp::compare` (framework/draw/utils/drawdatacomp.cpp) with the default tolerance (base -1): two files
+// match when every primitive of each is equal to some primitive of the other (duplicates and order don't
+// matter). MuseScore scans lists for that, O(n^2); here each side is a hash table and a lookup checks only the
+// primitives with the same key. The key holds every field the C++ compares exactly (kind, item name, state
+// index, modes, styles, colors, element types, flags, pixmap size, text) and, per coordinate, the integer
+// `m = floor(itor(k) * 1000)` whose `m / 1000.0` is `RealFloor(itor(k), 3)`. Equal primitives have equal keys:
+// two different floors `m1 != m2` differ by at least ~0.001, so `RealIsEqual` (|a - b| * 1e9 <= min(|a|, |b|))
+// holds only if min(|a|, |b|) >= ~1e6, i.e. |m| >= ~1e9; coordinates with |m| >= 1e8 therefore all share one
+// key value. The pen width (`RealIsEqual`, no floor) is left out of the key. Within a key's chain the C++
+// equality decides, exactly, so its non-transitive fuzz needs no assumption.
+
+const NONE: u32 = 0xffff_ffff
+const BIG_FLOOR: f64 = 100000000.0
+
+/// `RealFloor(itor(k), 3)` times 1000: an integer-valued double.
+@inline
+pub fn floor_k(k: i32) -> f64 { std.f64.floor(k.to_f64() / 1000.0 * 1000.0) }
+
+/// `RealIsEqual` (realfn.h: 1e9, relative to the smaller value).
+@inline
+pub fn real_eq(a: f64, b: f64) -> bool { (a - b).abs() * 1000000000.0 <= std.f64.min(a.abs(), b.abs()) }
+
+/// `isEqual(double, double, -1)`: `RealIsEqual(RealFloor(v1, 3), RealFloor(v2, 3))`.
+@inline
+pub fn coord_eq(k1: i32, k2: i32) -> bool { real_eq(floor_k(k1) / 1000.0, floor_k(k2) / 1000.0) }
+
+/// What a coordinate puts into the key.
+@inline
+priv fn coord_key(k: i32) -> u64 {
+    let m = floor_k(k)
+    if m.abs() >= BIG_FLOOR { 0x8000_0000_0000_0000 } else { m.to_i64().cast_unsigned() }
+}
+
+@inline @overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9e37_79b9_7f4a_7c15
+    x ^ (x >> 29)
+}
+
+@overflow(wrap)
+pub fn prim_hash(doc: Doc, i: u64) -> u64 {
+    let p = doc.prims[i]
+    let h = mix(0x51_7cc1_b727_220a, p.kind.to_u64())
+    h = mix(h, p.name.to_u64())
+    h = mix(h, p.state.to_i64().cast_unsigned())
+    h = mix(h, p.mode.to_i64().cast_unsigned())
+    h = mix(h, p.a.to_i64().cast_unsigned())
+    h = mix(h, p.b.to_i64().cast_unsigned())
+    h = mix(h, p.pen_color.cast_unsigned())
+    h = mix(h, p.brush_color.cast_unsigned())
+    for t in p.t_at..p.t_at + p.t_len { h = mix(h, doc.types[t].to_u64()) }
+    h = mix(h, p.c_len)
+    for k in p.c_at..p.c_at + p.c_len { h = mix(h, coord_key(doc.coords[k])) }
+    h = mix(h, p.s_len)
+    for s in p.s_at..p.s_at + p.s_len { h = mix(h, doc.text[s].to_u64()) }
+    h
+}
+
+/// The C++ `isEqual` of two primitives; `strict` asks instead whether they are interchangeable (equal to the same
+/// primitives): the same floors and the same width bits.
+pub fn prim_eq(a: Doc, i: u64, b: Doc, j: u64, strict: bool) -> bool {
+    let p = a.prims[i]
+    let q = b.prims[j]
+    if p.kind != q.kind || p.name != q.name || p.state != q.state || p.mode != q.mode || p.a != q.a || p.b != q.b { return false }
+    if p.pen_color != q.pen_color || p.brush_color != q.brush_color { return false }
+    if p.t_len != q.t_len || p.c_len != q.c_len || p.s_len != q.s_len { return false }
+    if strict {
+        if p.width.to_bits() != q.width.to_bits() { return false }
+    } else if !real_eq(p.width, q.width) {
+        return false
+    }
+    for t in 0..p.t_len {
+        if a.types[p.t_at + t] != b.types[q.t_at + t] { return false }
+    }
+    for k in 0..p.c_len {
+        let x = a.coords[p.c_at + k]
+        let y = b.coords[q.c_at + k]
+        if strict {
+            if floor_k(x) != floor_k(y) { return false }
+        } else if !coord_eq(x, y) {
+            return false
+        }
+    }
+    for s in 0..p.s_len {
+        if a.text[p.s_at + s] != b.text[q.s_at + s] { return false }
+    }
+    true
+}
+
+/// A doc's live primitives by key: chains through `next`, one primitive per class of interchangeable ones.
+pub struct Index {
+    pub heads: Vec<u32>
+    pub next: Vec<u32>
+    pub hashes: Vec<u64>
+    pub mask: u64
+}
+
+pub fn Index.build(doc: Doc) -> Index {
+    let n = doc.prims.len()
+    let cap: u64 = 16
+    while cap < n * 2 { cap *= 2 }
+    let idx = Index { heads: Vec.with_capacity(cap), next: Vec.with_capacity(n), hashes: Vec.with_capacity(n), mask: cap - 1 }
+    for _ in 0..cap { idx.heads.push(NONE) }
+    for i in 0..n {
+        let h = if doc.prims[i].kind == DEAD { 0 } else { prim_hash(doc, i) }
+        idx.hashes.push(h)
+        idx.next.push(NONE)
+        if doc.prims[i].kind == DEAD { continue }
+        let slot = h & idx.mask
+        if find(idx, doc, doc, i, h, true) { continue }
+        idx.next[i] = idx.heads[slot]
+        idx.heads[slot] = i.to_u32()
+    }
+    idx
+}
+
+/// Whether `idx` (over `doc`) holds a primitive equal to `of.prims[i]`, whose hash is `h`.
+pub fn find(idx: Index, doc: Doc, of: Doc, i: u64, h: u64, strict: bool) -> bool {
+    let j = idx.heads[h & idx.mask]
+    while j != NONE {
+        let jj = j.to_u64()
+        if idx.hashes[jj] == h && prim_eq(doc, jj, of, i, strict) { return true }
+        j = idx.next[jj]
+    }
+    false
+}
+
+/// `difference(diff, a, b)`: the live primitives of `a` equal to none of `b`'s, in file order.
+pub fn missing(a: Doc, ai: Index, b: Doc, bi: Index) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..a.prims.len() {
+        if a.prims[i].kind == DEAD { continue }
+        if !find(bi, b, a, i, ai.hashes[i], false) { out.push(i) }
+    }
+    out
+}

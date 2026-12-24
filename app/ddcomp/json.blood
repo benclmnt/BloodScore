@@ -1,0 +1,292 @@
+namespace ddcomp
+
+// A pull scanner over JSON bytes that accepts and rejects exactly what picojson (MuseScore's JSON reader)
+// does: numbers are the longest run of `0-9 + - e E .` and must convert whole, strings take the escapes picojson
+// knows and refuse control bytes, any byte >= 0x80 passes, a value nested in 100 arrays is refused, and
+// whatever follows the root value is ignored. Readers of a typed value give the default that `JsonValue::toInt`,
+// `toDouble`, `toString`, `toArray` and `toObject` give when the value has another type.
+
+pub struct Bad {
+    pub at: u64
+}
+
+pub struct Cur {
+    pub at: u64 = 0
+    /// Arrays open around the current position: picojson's depth budget counts only arrays.
+    pub arrays: u64 = 0
+}
+
+const MAX_DEPTHS: u64 = 100
+
+@inline
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+@inline
+pub fn skip_ws(d: [u8], mut c: Cur) {
+    while c.at < d.len() && is_ws(d[c.at]) { c.at += 1 }
+}
+
+/// The next byte after white space, or -1 at the end.
+@inline
+pub fn peek(d: [u8], mut c: Cur) -> i32 {
+    skip_ws(d, mut c)
+    if c.at < d.len() { d[c.at].to_i32() } else { -1 }
+}
+
+@inline
+priv fn number_start(ch: i32) -> bool { (ch >= '0' && ch <= '9') || ch == '-' }
+
+priv fn expect_word(d: [u8], mut c: Cur, w: str) fails { Bad } {
+    if c.at + w.len() > d.len() { fail Bad { at: c.at } }
+    for i in 0..w.len() {
+        if d[c.at + i] != w.byte(i) { fail Bad { at: c.at + i } }
+    }
+    c.at += w.len()
+}
+
+/// Skips one value, checking it as picojson would.
+pub fn skip_value(d: [u8], mut c: Cur) fails { Bad } {
+    let ch = peek(d, mut c)
+    if ch == '"' {
+        c.at += 1
+        skip_string(d, mut c)?
+    } else if ch == '[' {
+        if arr_open(d, mut c)? {
+            let first = true
+            while arr_more(d, mut c, first)? {
+                skip_value(d, mut c)?
+                first = false
+            }
+        }
+    } else if ch == '{' {
+        if obj_open(d, mut c)? {
+            let first = true
+            let key = std.bytes.Bytes.new()
+            while obj_key(d, mut c, first, mut key)? {
+                skip_value(d, mut c)?
+                first = false
+            }
+        }
+    } else if ch == 'n' {
+        expect_word(d, mut c, "null")?
+    } else if ch == 't' {
+        expect_word(d, mut c, "true")?
+    } else if ch == 'f' {
+        expect_word(d, mut c, "false")?
+    } else if number_start(ch) {
+        let _ = number(d, mut c)?
+    } else {
+        fail Bad { at: c.at }
+    }
+}
+
+/// Opens an array: true if the value is one, else skips the value (an empty `toArray()`).
+pub fn arr_open(d: [u8], mut c: Cur) -> bool fails { Bad } {
+    if peek(d, mut c) != '[' {
+        skip_value(d, mut c)?
+        return false
+    }
+    if c.arrays >= MAX_DEPTHS { fail Bad { at: c.at } }
+    c.at += 1
+    c.arrays += 1
+    true
+}
+
+/// Whether another item follows; `first` right after `arr_open`. Consumes the separator or the closing `]`.
+pub fn arr_more(d: [u8], mut c: Cur, first: bool) -> bool fails { Bad } {
+    let ch = peek(d, mut c)
+    if ch == ']' {
+        c.at += 1
+        c.arrays -= 1
+        return false
+    }
+    if first { return true }
+    if ch != ',' { fail Bad { at: c.at } }
+    c.at += 1
+    true
+}
+
+/// Opens an object: true if the value is one, else skips the value (an empty `toObject()`).
+pub fn obj_open(d: [u8], mut c: Cur) -> bool fails { Bad } {
+    if peek(d, mut c) != '{' {
+        skip_value(d, mut c)?
+        return false
+    }
+    if c.arrays >= MAX_DEPTHS { fail Bad { at: c.at } }
+    c.at += 1
+    true
+}
+
+/// Moves to the next member and reads its key into `key`; false at the closing `}`.
+pub fn obj_key(d: [u8], mut c: Cur, first: bool, mut key: std.bytes.Bytes) -> bool fails { Bad } {
+    if !obj_next(d, mut c, first)? { return false }
+    if peek(d, mut c) != '"' { fail Bad { at: c.at } }
+    c.at += 1
+    key.clear()
+    string(d, mut c, mut key)?
+    if peek(d, mut c) != ':' { fail Bad { at: c.at } }
+    c.at += 1
+    true
+}
+
+/// Consumes the separator before the next member, or the closing `}` (then false).
+priv fn obj_next(d: [u8], mut c: Cur, first: bool) -> bool fails { Bad } {
+    let ch = peek(d, mut c)
+    if ch == '}' {
+        c.at += 1
+        return false
+    }
+    if !first {
+        if ch != ',' { fail Bad { at: c.at } }
+        c.at += 1
+    }
+    true
+}
+
+/// The rest of a string after its opening quote, decoded into `out` as picojson's `_parse_string` does.
+pub fn string(d: [u8], mut c: Cur, mut out: std.bytes.Bytes) fails { Bad } {
+    loop {
+        let from = c.at
+        while c.at < d.len() && d[c.at] != '"' && d[c.at] != '\\' && d[c.at] >= ' ' { c.at += 1 }
+        if c.at > from { out.push_bytes(d[from..c.at]) }
+        if c.at >= d.len() { fail Bad { at: c.at } }
+        let ch = d[c.at]
+        c.at += 1
+        if ch == '"' { return }
+        if ch != '\\' { fail Bad { at: c.at - 1 } }
+        if c.at >= d.len() { fail Bad { at: c.at } }
+        let e = d[c.at]
+        c.at += 1
+        if e == '"' { out.push_byte('"') } else if e == '\\' { out.push_byte('\\') } else if e == '/' { out.push_byte('/') } else if e == 'b' { out.push_byte(8) } else if e == 'f' { out.push_byte(12) } else if e == 'n' { out.push_byte('\n') } else if e == 'r' { out.push_byte('\r') } else if e == 't' { out.push_byte('\t') } else if e == 'u' {
+            codepoint(d, mut c, mut out)?
+        } else {
+            fail Bad { at: c.at - 1 }
+        }
+    }
+}
+
+/// Skips the rest of a string, checking it.
+priv fn skip_string(d: [u8], mut c: Cur) fails { Bad } {
+    let scratch = std.bytes.Bytes.new()
+    string(d, mut c, mut scratch)?
+}
+
+priv fn quadhex(d: [u8], mut c: Cur) -> i64 {
+    let v: i64 = 0
+    for _ in 0..4 {
+        if c.at >= d.len() { return -1 }
+        let h = d[c.at]
+        let x: i64 = if h >= '0' && h <= '9' { (h - '0').to_i64() } else if h >= 'A' && h <= 'F' { (h - 'A').to_i64() + 10 } else if h >= 'a' && h <= 'f' { (h - 'a').to_i64() + 10 } else { return -1 }
+        c.at += 1
+        v = v * 16 + x
+    }
+    v
+}
+
+/// `_parse_codepoint`: a `\u` escape, with a surrogate pair, as UTF-8.
+priv fn codepoint(d: [u8], mut c: Cur, mut out: std.bytes.Bytes) fails { Bad } {
+    let u = quadhex(d, mut c)
+    if u < 0 { fail Bad { at: c.at } }
+    if u >= 0xd800 && u <= 0xdfff {
+        if u >= 0xdc00 { fail Bad { at: c.at } }
+        if c.at + 2 > d.len() || d[c.at] != '\\' || d[c.at + 1] != 'u' { fail Bad { at: c.at } }
+        c.at += 2
+        let lo = quadhex(d, mut c)
+        if !(lo >= 0xdc00 && lo <= 0xdfff) { fail Bad { at: c.at } }
+        u = (((u - 0xd800) << 10) | ((lo - 0xdc00) & 0x3ff)) + 0x10000
+    }
+    if u < 0x80 {
+        out.push_byte(u.to_u8())
+    } else {
+        if u < 0x800 {
+            out.push_byte((0xc0 | (u >> 6)).to_u8())
+        } else {
+            if u < 0x10000 {
+                out.push_byte((0xe0 | (u >> 12)).to_u8())
+            } else {
+                out.push_byte((0xf0 | (u >> 18)).to_u8())
+                out.push_byte((0x80 | ((u >> 12) & 0x3f)).to_u8())
+            }
+            out.push_byte((0x80 | ((u >> 6) & 0x3f)).to_u8())
+        }
+        out.push_byte((0x80 | (u & 0x3f)).to_u8())
+    }
+}
+
+@inline
+priv fn number_byte(b: u8) -> bool { (b >= '0' && b <= '9') || b == '+' || b == '-' || b == 'e' || b == 'E' || b == '.' }
+
+/// `_parse_number` then `strtod`, which must take the whole token.
+pub fn number(d: [u8], mut c: Cur) -> f64 fails { Bad } {
+    let from = c.at
+    while c.at < d.len() && number_byte(d[c.at]) { c.at += 1 }
+    let tok = d[from..c.at]
+    if tok.len() == 0 { fail Bad { at: from } }
+    // Integers of up to 15 digits are exact in an f64: the common case, without the general parser.
+    let neg = tok[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if tok.len() > i && tok.len() - i <= 15 {
+        let v: i64 = 0
+        let all = true
+        while i < tok.len() {
+            let b = tok[i]
+            if b < '0' || b > '9' {
+                all = false
+                break
+            }
+            v = v * 10 + (b - '0').to_i64()
+            i += 1
+        }
+        if all { return if neg { -(v.to_f64()) } else { v.to_f64() } }
+    }
+    try { std.num.parse_f64_bytes(tok)? } catch { std.Malformed { .. } => fail Bad { at: from } }
+}
+
+/// `JsonValue::toInt`: `static_cast<int>(std::round(v))`, saturating as arm64 converts; 0 for a non-number.
+pub fn read_int(d: [u8], mut c: Cur) -> i32 fails { Bad } {
+    if !number_start(peek(d, mut c)) {
+        skip_value(d, mut c)?
+        return 0
+    }
+    to_int(number(d, mut c)?)
+}
+
+pub fn to_int(v: f64) -> i32 {
+    if std.f64.is_nan(v) { return 0 }
+    let r = std.f64.round(v)
+    if r >= 2147483647.0 { return std.i32.MAX }
+    if r <= -2147483648.0 { return std.i32.MIN }
+    r.to_i64().to_i32()
+}
+
+/// `JsonValue::toDouble`: 0.0 for a non-number.
+pub fn read_double(d: [u8], mut c: Cur) -> f64 fails { Bad } {
+    if !number_start(peek(d, mut c)) {
+        skip_value(d, mut c)?
+        return 0.0
+    }
+    number(d, mut c)?
+}
+
+/// `JsonValue::toString` into `out`: empty for a non-string.
+pub fn read_str(d: [u8], mut c: Cur, mut out: std.bytes.Bytes) fails { Bad } {
+    out.clear()
+    if peek(d, mut c) != '"' {
+        skip_value(d, mut c)?
+        return
+    }
+    c.at += 1
+    string(d, mut c, mut out)?
+}
+
+/// An array of numbers: its length, and its first `keep` items as `toInt` reads them in `out`.
+pub fn read_ints(d: [u8], mut c: Cur, keep: u64, mut out: Vec<i32>) -> u64 fails { Bad } {
+    out.clear()
+    if !arr_open(d, mut c)? { return 0 }
+    let n: u64 = 0
+    while arr_more(d, mut c, n == 0)? {
+        if n < keep { out.push(read_int(d, mut c)?) } else { skip_value(d, mut c)? }
+        n += 1
+    }
+    n
+}
