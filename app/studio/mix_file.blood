@@ -1,0 +1,196 @@
+/// How a project keeps its mix, in `audiosettings.json` (`ProjectAudioSettings`, `NotationSoloMuteState`). What the
+/// mixer doesn't have, like effects and sounds, stays as it is.
+namespace studio
+
+/// The instrument the settings of chord symbols go by.
+priv const SYMBOLS: str = "chord_symbols"
+/// What the metronome goes by.
+priv const METRONOME: (str, str) = ("999", "metronome")
+
+/// Settings that say nothing.
+priv const NO_MIX: str = "{\"master\": {}, \"tracks\": []}"
+
+priv fn entry_of(track: std.json.Cursor) -> Option<(str, str)> {
+    let found: Option<(str, str)> = try { (track.field("partId")?.as_str()?, track.field("instrumentId")?.as_str()?) }
+    found
+}
+
+/// The part and instrument a strip goes by; none for the master.
+priv fn key_of(score: ms_score.Score, x: Strip) -> Option<(str, str)> {
+    match x.kind {
+        .Master => .None
+        .Metronome => .Some((METRONOME.0.clone(), METRONOME.1.clone()))
+        .Instrument => {
+            for p in score.parts { if p.id == x.part && !p.instruments.is_empty() { return .Some(("${p.id}", p.instruments[0].value.id.clone())) } }
+            .None
+        }
+    }
+}
+
+priv fn hear(out: std.json.Cursor, mut x: Strip) fails { std.json.Bad } {
+    x.volume = std.num.clamp(out.f64_or("volumeDb", 0.0)?.to_f32(), MIN_DB, MAX_DB)
+    x.balance = std.num.clamp((out.f64_or("balance", 0.0)? * 100.0).round().to_f32(), -100.0, 100.0)
+}
+
+/// Sets the strips of a score as its settings have them. Settings that can't be read change nothing.
+fn read_mix(data: [u8], score: ms_score.Score, mut strips: Vec<Strip>) {
+    if data.is_empty() { return }
+    let new = strips.clone()
+    let read: Option<()> = try read_strips(std.json.Cursor.new(data), score, mut new)
+    if read.is_some() { strips = move new }
+}
+
+priv fn read_strips(root: std.json.Cursor, score: ms_score.Score, mut strips: Vec<Strip>) fails { std.json.Bad } {
+    let keys = [key_of(score, x) for x in strips]
+    if root.get_field("master")? is .Some(master) { for x in mut strips { if x.kind is .Master { hear(master, mut x)? } } }
+    let .Some(tracks) = root.get_field("tracks")? else { return }
+    while tracks.next_elem()? is .Some(track) {
+        let key = entry_of(track)
+        if key.is_none() { continue }
+        for i in 0..strips.len() {
+            if keys[i] != key { continue }
+            if track.get_field("out")? is .Some(out) { hear(out, mut strips[i])? }
+            if strips[i].kind is .Instrument && track.get_field("soloMuteState")? is .Some(state) {
+                strips[i].mute = state.bool_or("mute", false)?
+                strips[i].solo = state.bool_or("solo", false)?
+            }
+        }
+    }
+}
+
+/// Where a value is in a file.
+@derive(Copy)
+priv struct Span { at: u64, len: u64 }
+
+/// Text to put into a file in the place of what is at `span`.
+priv struct Splice { span: Span, text: str }
+
+priv fn cursor_at(all: [u8], x: Span) -> std.json.Cursor { std.json.Cursor.new(all[x.at..x.at + x.len]) }
+
+/// A field of the object at `x`.
+priv fn field_of(all: [u8], x: Span, key: str) -> Option<Span> fails { std.json.Bad } {
+    let c = cursor_at(all, x)
+    while c.next_field()? is .Some(f) {
+        if !f.key_eq(key) { continue }
+        let len = f.value.raw()?.len()
+        return .Some(Span { at: x.at + c.offset() - len, len })
+    }
+    .None
+}
+
+priv fn elems_of(all: [u8], x: Span) -> Vec<Span> fails { std.json.Bad } {
+    let c = cursor_at(all, x)
+    let out: Vec<Span> = []
+    while c.next_elem()? is .Some(e) {
+        let len = e.raw()?.len()
+        out.push(Span { at: x.at + c.offset() - len, len })
+    }
+    out
+}
+
+/// Gives fields of an object new values, or adds them.
+priv fn set_fields(all: [u8], object: Span, fields: [(str, str)], mut out: Vec<Splice>) fails { std.json.Bad } {
+    let new: Vec<str> = []
+    for (key, text) in fields {
+        if field_of(all, object, key)? is .Some(span) { out.push(Splice { span, text: text.clone() }) } else { new.push("\"$key\": $text") }
+    }
+    if new.is_empty() { return }
+    let c = cursor_at(all, object)
+    let empty = c.next_field()?.is_none()
+    out.push(Splice { span: Span { at: object.at + 1, len: 0 }, text: "${std.text.join(new, ", ")}${if empty { "" } else { "," }}" })
+}
+
+priv fn number_text(x: f32) -> str { if x == 0.0 { "0" } else { "$x" } }
+
+priv fn level_fields(x: Strip) -> Vec<(str, str)> { [("balance", number_text(x.balance / 100.0)), ("volumeDb", number_text(x.volume))] }
+
+priv fn state_text(x: Strip) -> str { "{\"mute\": ${x.mute}, \"solo\": ${x.solo}}" }
+
+priv fn levels_text(x: Strip) -> str { "{${std.text.join([ "\"$key\": $text" for (key, text) in level_fields(x)], ", ")}}" }
+
+/// The settings with the strips of a score as they are now; as they were if they have them already.
+fn mixed(old: [u8], score: ms_score.Score, strips: [Strip]) -> Vec<u8> {
+    let was = strips_of(score)
+    read_mix(old, score, mut was)
+    let changed: Vec<u64> = [i for i in 0..std.num.min(was.len(), strips.len()) if !strips[i].same_mix(was[i])]
+    if changed.is_empty() { return std.slice.to_vec(old) }
+    let text: Option<str> = try std.text.from_utf8_slice(old)
+    let done: Option<str> = if text is .Some(t) { try spliced(t.trim(), score, strips, changed) } else { .None }
+    // Without settings, or with some that make no sense, new ones.
+    let fresh: Option<str> = if done.is_some() { .None } else { try spliced(NO_MIX, score, strips, changed) }
+    let new = done ?? fresh ?? ""
+    std.bytes.of_str(std.json.format_pretty_with(new, std.json.PrettyOptions { indent: 4 }) ?? new)
+}
+
+fn Strip.same_mix(a: Strip, b: Strip) -> bool { a.volume == b.volume && a.balance == b.balance && a.mute == b.mute && a.solo == b.solo }
+
+priv fn spliced(text: str, score: ms_score.Score, strips: [Strip], changed: [u64]) -> str fails { std.json.Bad } {
+    let all = std.bytes.of_str(text)
+    let root = Span { at: 0, len: std.json.Cursor.new(all).raw()?.len() }
+    let edits: Vec<Splice> = []
+    let .Some(tracks) = field_of(all, root, "tracks")? else { return spliced(NO_MIX, score, strips, changed)? }
+    let list = elems_of(all, tracks)?
+    let added = ""
+    for i in changed {
+        let x: view Strip = strips[i]
+        let .Some((part, instrument)) = key_of(score, x) else {
+            if !(x.kind is .Master) { continue }
+            if field_of(all, root, "master")? is .Some(master) { set_fields(all, master, level_fields(x), mut edits)? }
+            else { set_fields(all, root, [("master", levels_text(x))], mut edits)? }
+            continue
+        }
+        let found = false
+        for track in list {
+            let .Some((p, inst)) = entry_of(cursor_at(all, track)) else { continue }
+            // All instruments of a part go through its strip.
+            if p != part || inst == SYMBOLS { continue }
+            found = found || inst == instrument
+            let fields: Vec<(str, str)> = []
+            if x.kind is .Instrument { fields.push(("soloMuteState", state_text(x))) }
+            if field_of(all, track, "out")? is .Some(out) { set_fields(all, out, level_fields(x), mut edits)? } else { fields.push(("out", levels_text(x))) }
+            set_fields(all, track, fields, mut edits)?
+        }
+        if found { continue }
+        if !added.is_empty() { added.push(", ") }
+        added.push("{\"instrumentId\": ${std.json.encode(instrument)}, \"out\": ${levels_text(x)}, \"partId\": ${std.json.encode(part)}")
+        if x.kind is .Instrument { added.push(", \"soloMuteState\": ${state_text(x)}") }
+        added.push("}")
+    }
+    if !added.is_empty() {
+        if !list.is_empty() { added.push(",") }
+        edits.push(Splice { span: Span { at: tracks.at + 1, len: 0 }, text: added })
+    }
+    edits.sort_by { a, b => a.span.at.cmp(b.span.at) }
+    let out = ""
+    let at: u64 = 0
+    for e in edits {
+        out.push(text[at..e.span.at])
+        out.push(e.text)
+        at = e.span.at + e.span.len
+    }
+    out.push(text[at..])
+    out
+}
+
+/// The strips of the whole score, whichever tab shows.
+fn Doc.score_strips(d: Doc) -> Vec<Strip> { if d.tab == 0 { d.strips.clone() } else { d.tabs[0].strips.clone() } }
+
+/// Takes over volume and balance, which a project has once for all its scores.
+fn Strip.level_as(mut x: Strip, from: [Strip]) {
+    for y in from {
+        if y.kind != x.kind || y.part != x.part { continue }
+        x.volume = y.volume
+        x.balance = y.balance
+    }
+}
+
+/// Sets the mixer as the settings of a file have it.
+fn Doc.take_mix(mut d: Doc, move audio: Vec<u8>) {
+    let strips = strips_of(d.editor.doc.scores[0])
+    read_mix(audio, d.editor.doc.scores[0], mut strips)
+    d.strips = move strips
+    d.audio = move audio
+}
+
+/// The settings to write with the project.
+fn Doc.mix(d: Doc) -> Vec<u8> { mixed(d.audio, d.editor.doc.scores[0], d.score_strips()) }
