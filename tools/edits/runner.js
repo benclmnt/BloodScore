@@ -79,6 +79,24 @@ var OPS = {
         var own = curScore.staves.filter(function(x) { return x.part.is(curScore.parts[0]) }), from = parseInt(a[0]), to = parseInt(a[1])
         if (Math.max(from, to) < own.length) curScore.moveStaves([own[from]], own[to], to > from ? 1 : 0)
     },
+    // Parts and staves by number from 0; nothing happens without them.
+    "replace-instrument": function(a) { if (curScore.parts[parseInt(a[0])]) curScore.replaceInstrument(curScore.parts[parseInt(a[0])], a[1]) },
+    "move-part": function(a) {
+        var from = parseInt(a[0]), to = parseInt(a[1])
+        if (Math.max(from, to) < curScore.parts.length) curScore.moveParts([curScore.parts[from]], curScore.parts[to], to > from ? 1 : 0)
+    },
+    "show-part": function(a) { if (curScore.parts[parseInt(a[0])]) curScore.setPartVisible(curScore.parts[parseInt(a[0])], a[1] === "1") },
+    "sharp-flat": function(a) { if (curScore.parts[parseInt(a[0])]) curScore.setPartSharpFlat(curScore.parts[parseInt(a[0])], parseInt(a[1])) },
+    "score-order": function(a) { curScore.setScoreOrder(a[0]) },
+    "staff-type": function(a) { if (curScore.staves[parseInt(a[0])]) curScore.setStaffType(curScore.staves[parseInt(a[0])], parseInt(a[1])) },
+    "system-objects": function(a) {
+        var at = a[1] === "-" ? curScore.staves.length - 1 : parseInt(a[1]), to = curScore.staves[at]
+        if (!to || at === 0) return
+        if (a[0] === "add") curScore.addSystemObjects([to])
+        else if (a[0] === "remove") curScore.removeSystemObjects([to])
+        else if (curScore.staves.length > parseInt(a[2])) curScore.moveSystemObjects(to, curScore.staves[parseInt(a[2])])
+    },
+    "lock-systems": function(a) { curScore.addRemoveSystemLocks(parseInt(a[0]), a[1] === "1") },
     "per-measure-dynamic": function(a) {
         var c = cursorAt(parseInt(a[0]))
         while (c.segment) {
