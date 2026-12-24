@@ -15,14 +15,17 @@ profiles = ['keyboards', 'strings', 'winds', 'percussions', 'voices']
 expression = (root / 'engraving/playback/utils/expressionutils.h').read_text()
 techniques = re.findall(r'case PlayingTechniqueType::(\w+): return muse::mpe::ArticulationType::(\w+);', expression)
 assert len(techniques) == 25
+# One playing technique at a time. Ring, Swing and Echo have identical
+# profiles and no patch overrides, so keep one bit for all three.
+techniques = [(tech, 'Ring' if mark in ('Swing', 'Echo') else mark) for tech, mark in techniques]
 # All measured subdivisions have the same profile and patch.
 marks = {'Staccato', 'Staccatissimo', 'Tenuto', 'Marcato', 'Accent', 'SoftAccent', 'Subito', 'GhostNote',
          'PalmMute', 'SnapPizzicato', 'Slap', 'Pop', 'Tremolo8th', 'PreAppoggiatura', 'PostAppoggiatura', 'Acciaccatura', 'Arpeggio', 'LaissezVibrer', 'Multibend'}
 marks.update({mark for _, mark in techniques} - {'Undefined', 'Standard', 'Tremolo64th'})
 pitch_patterns = {}
 profile_bends = {'ContinuousGlissando', 'Fall', 'Doit', 'Plop', 'Scoop'}
-bowing = {'UpBow', 'DownBow'}
-marks.update(profile_bends | bowing | {'DiscreteGlissando', 'CrossNote', 'DiamondNote'})
+symbols = {'UpBow', 'DownBow', 'FadeIn', 'FadeOut', 'VolumeSwell'}
+marks.update(profile_bends | symbols | {'DiscreteGlissando', 'CrossNote', 'DiamondNote'})
 # OrnamentsRenderer::buildActualPattern replaces the nominal prefix and
 # suffix durations with one tempo-dependent step per pitch offset.
 renderer = (root / 'engraving/playback/renderers/ornamentsrenderer.cpp').read_text()
@@ -35,6 +38,8 @@ order = (root / 'framework/mpe/mpetypes.h').read_text().split('enum class Articu
 patterns = sorted(marks, key=lambda mark: order.index('    ' + mark + ','))
 strings = (root / 'framework/mpe/internal/articulationstringutils.h').read_text()
 pattern_keys = dict(re.findall(r'ArticulationType::(\w+), "(\w+)"', strings))
+# VolumeSwell has no key in articulationstringutils.h in 4.7.8.
+pattern_keys.setdefault('VolumeSwell', 'VolumeSwell')
 assert len(patterns) <= 64
 sound_ids = (root / 'framework/mpe/soundid.h').read_text()
 fluid = (root / 'framework/audio/engine/internal/synthesizers/fluidsynth/soundmapping.h').read_text()
@@ -98,7 +103,8 @@ for index, category in enumerate(profiles):
         assert profile['patterns'][f'Arpeggio{suffix}'][0] == profile['patterns']['Arpeggio'][0]
     # SymbolsMetaParser::doParse retains the articulation type even when
     # its instrument has no dedicated curve (e.g. bow marks on piano).
-    for mark in bowing | {name for name, _ in ornaments}:
+    assert profile['patterns'].get('Ring') == profile['patterns'].get('Swing') == profile['patterns'].get('Echo')
+    for mark in symbols | {name for name, _ in ornaments}:
         key = pattern_keys[mark]
         if not profile['patterns'].get(key):
             profile['patterns'][key] = profile['patterns']['Standard']
