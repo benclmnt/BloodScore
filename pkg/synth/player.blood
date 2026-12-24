@@ -9,7 +9,7 @@ priv struct Region {
     addresses: Addresses
     mode: i64
     exclusive: i64
-    root: f64
+    root_cents: f64
     tune: f64
     scale: f64
     cutoff: i64
@@ -57,7 +57,7 @@ priv fn Bank.make_region(bank: Bank, layer: Layer, wave: u64, size: i64, mod_sta
         lfo_filter: bank.generator(layer, 10, 0), lfo_volume: bank.generator(layer, 13, 0)
         lfo: lfo_spec(bank, layer, 21), vibrato: lfo_spec(bank, layer, 23), controls
         attenuation: bank.generator(layer, 48, 0).to_f64() * 0.4
-        root: key.to_f64() - s.correction.to_f64() / 100.0
+        root_cents: (key * 100 - s.correction).to_f64()
         tune: tuning.to_f64(), scale: bank.generator(layer, 56, 100).to_f64()
         pan: bank.generator(layer, 17, 0).to_f64()
         volume: envelope_spec(bank, layer, 33), modulation: envelope_spec(bank, layer, 25)
@@ -97,11 +97,13 @@ priv struct Voice {
     key: u8
     order: u64
     exclusive: i64
-    phase: f64
+    phase: u64
     window: Window
     mode: i64
-    base_step: f64
-    step: f64
+    pitch: f64
+    root_hz: f64
+    last_pitch: f64 = 0.0
+    step: u64 = 0
     lfo: Lfo
     vibrato: Lfo
     lfo_pitch: f64
@@ -151,13 +153,18 @@ priv fn cb_gain(cb: f64) -> f64 {
 
 priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8, key: u8, velocity: u8, rate: u32, order: u64) -> Voice {
     let mods = note_mods(routes[r.mod_start..r.mod_end], key, velocity)
-    let cents = (key.to_f64() - r.root) * r.scale + r.tune + mods[51] * 100.0 + mods[52]
-    let step = r.rate.to_f64() / rate.to_f64() * std.f64.exp2(std.num.clamp(cents, -18000.0, 18000.0) / 1200.0)
+    // fluid_voice_calculate_pitch scales around the sample's corrected
+    // root. The rate conversion belongs to the denominator, not to pitch.
+    // Subtract in cents: converting e.g. 7140 to 71.4 first nudges
+    // key 71 just below 7100, losing a cent at the table lookup.
+    let nominal = r.root_cents + (key.to_f64() * 100.0 - r.root_cents) * r.scale / 100.0
+    let pitch = nominal + r.tune + mods[51] * 100.0 + mods[52]
+    let root_hz = absolute_hz(r.root_cents) * (rate.to_f64() / r.rate.to_f64())
     let window = sample_window(r.addresses, mods)
     let mode = if window.loop_end - window.loop_start >= 2 { r.mode } else { 0 }
     let phase = if (mode == 1 || mode == 3) && window.start >= window.loop_end { window.loop_start } else { window.start }
     Voice {
-        patch, slot, channel, key, order, exclusive: r.exclusive, phase: phase.to_f64(), window, mode, base_step: step, step
+        patch, slot, channel, key, order, exclusive: r.exclusive, phase: phase << 32, window, mode, pitch, root_hz
         done: window.start + 1 == window.end
         // FluidSynth::init sets synth.min-note-length to 10 ms. Truncate
         // to frames before rounding up to the next rvoice block boundary.
@@ -219,8 +226,19 @@ priv fn Voice.advance(mut v: Voice, controls: LiveControls, level: ChannelMix) {
     v.right.advance(pan, pan != v.last_pan)
     v.last_pan = pan
     let vib_depth = std.num.clamp(v.vibrato_pitch + vibrato_cents(controls, level.pressure, level.wheel), -12000.0, 12000.0)
-    let cents = lfo * v.lfo_pitch + vibrato * vib_depth + depth * v.mod_pitch
-    v.step = if cents == 0.0 { v.base_step } else { v.base_step * std.f64.exp2(cents / 1200.0) }
+    // fluid_rvoice_write: truncate the final absolute pitch, not the
+    // individual modulators. A tiny negative bend crosses a whole cent.
+    let cents = v.pitch + level.bend_cents + lfo * v.lfo_pitch + vibrato * vib_depth + depth * v.mod_pitch
+    let pitch = pitch_index(cents)
+    if v.step == 0 || pitch != v.last_pitch {
+        // fluid_phase_set_float stores the increment in unsigned 32.32.
+        let ratio = absolute_hz(pitch) / v.root_hz
+        // Keep the signed integer part representable even for invalid
+        // bank tunings or extreme output/sample rate combinations.
+        let frames = std.num.min(ratio, std.i32.MAX.to_f64())
+        v.step = std.num.max(1, (frames * 4294967296.0).to_u64())
+        v.last_pitch = pitch
+    }
     if v.filter.h1.abs() < 1e-20 { v.filter.h1 = 0.0 }
     let cutoff = std.num.clamp(v.cutoff + depth * v.mod_filter + lfo * v.lfo_filter, 1500.0, 13500.0).to_i64()
     if cutoff != v.last_cutoff {
@@ -246,7 +264,7 @@ priv fn cubic(wave: [i16], i: u64, x: f32, start: u64, lo: u64, hi: u64, wrap: b
 priv struct ChannelMix {
     left: f32 = 1.0
     right: f32 = 1.0
-    bend: f64 = 1.0
+    bend_cents: f64 = 0.0
     send: f32 = 0.0
     volume: f32 = 0.0
     expression: f32 = 0.0
@@ -264,7 +282,6 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f3
     let wrap = v.mode == 1 || (v.mode == 3 && !v.releasing)
     let hi = if wrap { w.loop_end } else { w.end }
     let lo = if wrap { w.loop_start } else { w.start }
-    let step = v.step * level.bend
     for frame in 0..(stereo.len() / 2) {
         if v.remaining == 0 {
             v.advance(r.controls, level)
@@ -274,18 +291,18 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f3
                 hi = w.end
                 lo = w.start
             }
-            step = v.step * level.bend
         }
         v.remaining -= 1
         if v.volume.elapsed == 0 { continue }
-        if v.phase >= hi.to_f64() {
+        if (v.phase >> 32) >= hi {
             if !wrap { v.done = true; break }
-            let span = (hi - lo).to_f64()
-            v.phase -= ((v.phase - lo.to_f64()) / span).floor() * span
+            let span = hi - lo
+            let over = (v.phase >> 32) - lo
+            v.phase -= (over / span * span) << 32
             v.looping = true
         }
-        let i = v.phase.to_u64()
-        let x = ((v.phase - i.to_f64()) * 256.0).trunc().to_f32() / 256.0
+        let i = v.phase >> 32
+        let x = ((v.phase >> 24) & 255).to_f32() / 256.0
         let raw = cubic(patch.waves[r.wave], i, x, w.start, lo, hi, wrap, v.looping && wrap)
         let sample = filtered(mut v.filter, raw * v.amp)
         let index = (BLOCK - 1 - v.remaining).to_f32()
@@ -297,7 +314,7 @@ priv fn Voice.mix(mut v: Voice, patch: Patch, level: ChannelMix, mut stereo: [f3
             aux[frame * 2] += left_sample * level.send
             aux[frame * 2 + 1] += right_sample * level.send
         }
-        v.phase += step
+        v.phase += v.step
         v.amp += v.delta
     }
 }
@@ -325,7 +342,7 @@ pub fn Player.set_level(mut player: Player, channel: u8, left: f32, right: f32) 
 
 /// Pitch wheel affects ongoing and future notes without changing sample position.
 pub fn Player.bend(mut player: Player, channel: u8, semitones: f64) {
-    player.levels[channel.to_u64()].bend = std.f64.exp2(std.num.clamp(semitones, -128.0, 128.0) / 12.0)
+    player.levels[channel.to_u64()].bend_cents = std.num.clamp(semitones, -128.0, 128.0) * 100.0
 }
 
 /// CC1 and channel pressure are independent inputs to the vibrato LFO.
