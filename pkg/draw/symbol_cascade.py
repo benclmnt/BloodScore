@@ -19,6 +19,7 @@ from fontTools.unicodedata import script as unicode_script
 ASCII = range(0x21, 0x7f)
 LATIN = range(0xa1, 0x250)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
+MUSIC_SIGNS = range(0x2669, 0x2670)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -189,24 +190,32 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
             for code, names in row.items():
                 choices[i].setdefault(code, names)
-    # Palatino's Hebrew fallback is the same regular face selected by
-    # the Times alias, including when the style has to be synthesized.
-    for row in choices.values():
-        for c, names in row.items():
-            if c in HEBREW[0] and '.TimesFB' in names:
-                names.remove('.TimesFB')
-                names.add('TimesNewRomanPSMT')
+    # Qt asks for the fallback list of the resolved script, not that
+    # of the Common scalar. Probe the music block next to strong letters
+    # separately, without opening engines for unrelated symbols first.
+    music_items = {}
+    for script, letter in [('ARABIC', 0x628), ('HEBREW', 0x5d0), ('HANGUL', 0xac00)]:
+        rows = {}
+        for i, row in probe(mscore, primary, [[letter], MUSIC_SIGNS], (*SIGNS, 'Lo')):
+            rows[i] = {c: names for c, names in row.items() if c in MUSIC_SIGNS}
+        music_items[script] = rows
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
     known = {source(key // 4)['name'].getDebugName(6): key // 4 for key in primary if key // 4 not in alias_sources}
     borrowed = set()
     selected = defaultdict(set)
-    for i, row in choices.items():
-        for code, names in row.items():
-            for name in names:
-                if name in known and known[name] != alias_sources.get(i // 4, i // 4) and any(code in block for block in BLOCKS):
-                    borrowed.add(name)
-                selected[name].add(code)
+    for group in (choices, *music_items.values()):
+        for i, row in group.items():
+            for code, names in row.items():
+                # Palatino's Hebrew and music fallback is the regular
+                # Times alias even for synthesized styles.
+                if (code in HEBREW[0] or code in MUSIC_SIGNS) and '.TimesFB' in names:
+                    names.remove('.TimesFB')
+                    names.add('TimesNewRomanPSMT')
+                for name in names:
+                    if name in known and known[name] != alias_sources.get(i // 4, i // 4) and any(code in block for block in BLOCKS):
+                        borrowed.add(name)
+                    selected[name].add(code)
     # Each dense block chooses a single fallback per primary/style. Probe
     # across the block; Songti and Kaiti only cover the original U+4E00–9FA5.
     dense = {}
@@ -348,6 +357,21 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases):
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', f'    row.byte(pos.to_u64()) - {bias}', '}']
+    lines += [f'priv fn music_sign(code: u32) -> bool {{ code >= {hex(MUSIC_SIGNS.start)} && code < {hex(MUSIC_SIGNS.stop)} }}',
+              'priv fn music_engine(script: u8, primary: u8, code: u32) -> u8 {',
+              '    let row = match script {']
+    for script, items in music_items.items():
+        rows = defaultdict(list)
+        for i, item in items.items():
+            engines = {c: index[name] + 1 for c, (name,) in item.items()
+                       if name in index and name not in choices[i].get(c, ())}
+            if engines:
+                rows[''.join(chr(bias + engines.get(c, 0)) for c in MUSIC_SIGNS)].append(i)
+        lines.append(f'        SCRIPT_{script} => match primary {{')
+        for row, keys in rows.items():
+            lines.append('            ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
+        lines += ['            _ => return 0', '        },']
+    lines += ['        _ => return 0', '    }', f'    row.byte((code - {hex(MUSIC_SIGNS.start)}).to_u64()) - {bias}', '}']
     ascii_rows = defaultdict(list)
     for i, options in ascii_choices.items():
         row = ''.join(chr(bias + 1 + index.get(options.get(c), -1)) for c in ASCII)
