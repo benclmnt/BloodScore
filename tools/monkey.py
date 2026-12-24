@@ -6,10 +6,9 @@ usage: tools/monkey.py FIRST LAST LENGTH [--audit] SCORE...
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
 and that undo and redo bring back what was there (app/studio/audit.blood). Build app/studio/studio with --symbols for
-names in backtraces; STUDIO names another binary. Runs with a HOME of its own, and leaves out actions that reach
-outside the app: files, the clipboard, sound and links.
+names in backtraces; STUDIO names another binary. Runs one at a time, each with a new HOME, so that a sequence does the
+same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
-import concurrent.futures as cf
 import os
 import random
 import re
@@ -19,7 +18,6 @@ import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STUDIO = os.environ.get('STUDIO', ROOT + '/app/studio/studio')
-JOBS = 6
 SECONDS = 240
 OUTSIDE = re.compile(r'(file-|quit|restart|fullscreen|online|help|about|report|ask|play|stop|rewind|record|midi|check-update|print|manage|preference'
                      r'|revert|factory|open|dev|diagnostic|dock|show-cloud|leave|community|load-style|save-style|add-image|copy-lyrics|pause$|loop'
@@ -61,13 +59,13 @@ def sequence(seed, length, codes, audit):
     return out
 
 
-def run(score, steps, audit, home):
+def run(score, steps, audit):
     """What went wrong, or None."""
     if audit:
         steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 2 + ['audit']
-    with tempfile.TemporaryDirectory(dir=home) as d:
+    with tempfile.TemporaryDirectory() as home:
         try:
-            p = subprocess.run([STUDIO, '--shot', d + '/shot.png', '--do', ','.join(steps), score], capture_output=True, text=True, timeout=SECONDS
+            p = subprocess.run([STUDIO, '--shot', home + '/shot.png', '--do', ','.join(steps), score], capture_output=True, text=True, timeout=SECONDS
                                , env=dict(os.environ, HOME=home))
         except subprocess.TimeoutExpired:
             return 'hangs'
@@ -84,13 +82,13 @@ def kind(error):
     return f'{m[1]} {m[2]}' if m else re.sub(r'0x\w+|\d+', '', error.split('\n')[0])[:70]
 
 
-def shrink(score, steps, want, audit, home):
+def shrink(score, steps, want, audit):
     size = max(1, len(steps) // 2)
     while True:
         i = 0
         while i < len(steps):
             fewer = steps[:i] + steps[i + size:]
-            if kind(run(score, fewer, audit, home)) == want:
+            if kind(run(score, fewer, audit)) == want:
                 steps = fewer
             else:
                 i += size
@@ -108,23 +106,17 @@ def main():
     scores = sorted(args[3:])
     codes = actions(audit)
     found = {}
-    with tempfile.TemporaryDirectory() as home, cf.ThreadPoolExecutor(JOBS) as pool:
-        def one(seed):
-            score, steps = scores[seed % len(scores)], sequence(seed, length, codes, audit)
-            return seed, score, steps, run(score, steps, audit, home)
-
-        for seed, score, steps, error in pool.map(one, range(first, last)):
-            if error:
-                found.setdefault(kind(error), []).append((seed, score, steps))
-        print(f'{last - first} runs, {sum(map(len, found.values()))} failed in {len(found)} ways', flush=True)
-
-        def fewest(item):
-            want, runs = item
-            seed, score, steps = min(runs, key=lambda x: len(x[2]))
-            return want, len(runs), seed, score, steps if want == 'hangs' else shrink(score, steps, want, audit, home)
-
-        for want, n, seed, score, steps in pool.map(fewest, found.items()):
-            print(f"{n}x {want}\n   seed {seed}, {score}\n   {','.join(steps)}", flush=True)
+    for seed in range(first, last):
+        score, steps = scores[seed % len(scores)], sequence(seed, length, codes, audit)
+        error = run(score, steps, audit)
+        if error:
+            found.setdefault(kind(error), []).append((seed, score, steps))
+    print(f'{last - first} runs, {sum(map(len, found.values()))} failed in {len(found)} ways', flush=True)
+    for want, runs in found.items():
+        seed, score, steps = min(runs, key=lambda x: len(x[2]))
+        if want != 'hangs':
+            steps = shrink(score, steps, want, audit)
+        print(f"{len(runs)}x {want}\n   seed {seed}, {score}\n   {','.join(steps)}", flush=True)
     sys.exit(1 if found else 0)
 
 
