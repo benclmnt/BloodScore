@@ -131,7 +131,7 @@ static id<MTLRenderPipelineState> g_pipe_state;
 static id<MTLBuffer> g_glyphs;
 static NSMutableDictionary<NSNumber *, StudioPage *> *g_pages;
 static NSMutableDictionary<NSNumber *, id<MTLTexture>> *g_pictures;
-enum { PICTURE = 6, MOST_PIXELS = 16384 };
+enum { PICTURE = 6, TILES = 7, MOST_PIXELS = 16384 };
 // Textures take turns, so none is drawn into while a window frame that shows it is on the GPU.
 enum { TARGETS = 3, SHEETS = 2 };
 // What pages are drawn into: the score view, and the navigator.
@@ -282,15 +282,29 @@ static void draw_page(id<MTLRenderCommandEncoder> enc, Place place, StudioPage *
     draw(enc, place, p->marks, p->words, from, p->count - from);
 }
 
-// Colours: behind the pages, paper. Returns the slot that shows the result: the last one if nothing changed,
+// Covers a rectangle, in pixels, with a picture over and over: `scale` pixels to one of its own, a corner at `at`.
+static void draw_tiles(id<MTLRenderCommandEncoder> enc, uint64_t num, Place place, const float *r) {
+    id<MTLTexture> t = num ? g_pictures[@(num)] : nil;
+    if (!t || place.scale <= 0) return;
+    float x = (r[0] - place.at[0]) / place.scale, y = (r[1] - place.at[1]) / place.scale;
+    Mark tiles = { x, y, x + r[2] / place.scale, y + r[3] / place.scale, 0, TILES, 0, 0xffffffff };
+    [enc setFragmentTexture:t atIndex:0];
+    draw(enc, place, buffer(&tiles, sizeof tiles), buffer(NULL, 0), 0, 1);
+}
+
+// Colours: behind the pages, paper; so for the pictures over them. Returns the slot that shows the result: the last one if nothing changed,
 // 0 on failure.
-uint32_t studio_ink_render(uint32_t sheet, float scale, const uint32_t *colors, uint64_t color_len,
+uint32_t studio_ink_render(uint32_t sheet, float scale, float density, const float *corner, uint64_t corner_len,
+                           const uint32_t *colors, uint64_t color_len, const uint64_t *tiles, uint64_t tile_len,
                            const uint64_t *ids, uint64_t id_len, const float *places, uint64_t place_len,
                            const Mark *over, uint64_t over_len) {
-    if (sheet >= SHEETS || color_len < 2 || place_len < id_len * 7 || !g_sheets[sheet].views[0]) return 0;
+    if (sheet >= SHEETS || color_len < 2 || tile_len < 2 || corner_len < 2 || place_len < id_len * 7 || !g_sheets[sheet].views[0]) return 0;
     @autoreleasepool {
         NSMutableData *now = [NSMutableData dataWithBytes:&scale length:4];
+        [now appendBytes:&density length:4];
+        [now appendBytes:corner length:8];
         [now appendBytes:colors length:8];
+        [now appendBytes:tiles length:16];
         [now appendBytes:ids length:id_len * 8];
         [now appendBytes:places length:place_len * 4];
         if (over_len) [now appendBytes:over length:over_len * sizeof(Mark)];
@@ -311,6 +325,7 @@ uint32_t studio_ink_render(uint32_t sheet, float scale, const uint32_t *colors, 
         [enc setVertexBuffer:g_glyphs offset:0 atIndex:3];
         [enc setFragmentBuffer:g_glyphs offset:0 atIndex:3];
         id<MTLBuffer> none = buffer(NULL, 0);
+        draw_tiles(enc, tiles[0], (Place){ { corner[0], corner[1] }, { w, h }, density, 0 }, (float[4]){ 0, 0, w, h });
         for (uint64_t i = 0; i < id_len; i++) {
             const float *o = places + i * 7, *r = o + 2;
             float x0 = 0, y0 = 0, x1 = w, y1 = h;
@@ -323,6 +338,9 @@ uint32_t studio_ink_render(uint32_t sheet, float scale, const uint32_t *colors, 
             Mark paper = { r[0], r[1] + r[3] / 2, r[0] + r[2], r[1] + r[3] / 2, r[3], 0, 0, colors[1] };
             Place whole = { { 0, 0 }, { w, h }, 1, 0 };
             draw(enc, whole, buffer(&paper, sizeof paper), none, 0, 1);
+            // The strips of an endless page have one picture.
+            const float *from = r[4] ? corner : r;
+            if (r[2] > 0) draw_tiles(enc, tiles[1], (Place){ { from[0], from[1] }, { w, h }, scale, 0 }, r);
             StudioPage *p = g_pages[@(ids[i])];
             if (p) draw_page(enc, (Place){ { o[0], o[1] }, { w, h }, scale, 0 }, p, ids[i]);
         }

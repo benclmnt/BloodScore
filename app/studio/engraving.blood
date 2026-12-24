@@ -66,7 +66,7 @@ pub fn engrave(mut s: App, mut glyphs: Glyphs) -> bool needs { InkHost, std.sys.
     let painted = bare.len()
     s.docs[ix].ink_pages(mut glyphs, bare)
     for page in lo..hi {
-        worked = s.docs[ix].tint_page(page, s.prefs.alarms) || worked
+        worked = s.docs[ix].tint_page(page, s.prefs) || worked
     }
     if painted > 0 && s.trace { std.sys.Stdio.eprintln("ink: ${(std.perf.now_ns() - t0) / 1000} µs, $painted pages") }
     worked = s.show_preview(mut glyphs) || worked
@@ -121,12 +121,13 @@ fn faults_text(bad: [ms_score.BadMeasure]) -> str {
 }
 
 /// A page as it was painted, for the GPU to get.
-priv struct Painted { page: u64, p: ms_draw.Painter, drawn: Vec<ms_layout.Painted>, signs: Vec<ms_layout.Sign> }
+/// `music` is where the score's own commands are.
+priv struct Painted { page: u64, p: ms_draw.Painter, music: (u64, u64), drawn: Vec<ms_layout.Painted>, signs: Vec<ms_layout.Sign> }
 
 priv fn Doc.paint(d: Doc, page: u64) -> Painted {
     let p = ms_draw.Painter.new("page")
-    let (drawn, signs) = paint_page(d, page, mut p)
-    Painted { page, p: move p, drawn: move drawn, signs: move signs }
+    let (drawn, signs, music) = paint_page(d, page, mut p)
+    Painted { page, p: move p, music, drawn: move drawn, signs: move signs }
 }
 
 /// Paints pages, each on a thread of its own, and hands them to the GPU in order.
@@ -140,7 +141,7 @@ fn Doc.ink_page(mut d: Doc, mut glyphs: Glyphs, page: u64) needs { InkHost } { d
 
 priv fn Doc.show_painted(mut d: Doc, mut glyphs: Glyphs, move x: Painted) needs { InkHost } {
     let pictures = [i.known for i in x.p.pixmaps]
-    d.pages.pages[x.page] = PageInk { inked: true, tints: show_page(mut glyphs, page_id(d.shown_id(), x.page), x.p, x.drawn), signs: x.signs.clone(), pictures: move pictures }
+    d.pages.pages[x.page] = PageInk { inked: true, tints: show_page(mut glyphs, page_id(d.shown_id(), x.page), x.p, x.drawn, x.music), signs: x.signs.clone(), pictures: move pictures }
     d.send_pictures(x.page)
 }
 
@@ -161,7 +162,7 @@ priv fn Doc.send_pictures(mut d: Doc, page: u64) needs { InkHost } {
 priv const STRIP: f64 = 8000.0
 
 /// Draws a page, or a strip of an endless one from its corner on, with what shows only here.
-fn paint_page(d: Doc, page: u64, mut p: ms_draw.Painter) -> (Vec<ms_layout.Painted>, Vec<ms_layout.Sign>) {
+fn paint_page(d: Doc, page: u64, mut p: ms_draw.Painter) -> (Vec<ms_layout.Painted>, Vec<ms_layout.Sign>, (u64, u64)) {
     let s: view ms_score.Score = d.editor.s()
     let pp = ms_layout.PagePainter.new(s)
     pp.editing = true
@@ -172,17 +173,21 @@ fn paint_page(d: Doc, page: u64, mut p: ms_draw.Painter) -> (Vec<ms_layout.Paint
         let near = r.padded(s.style.spatium())
         p.translate(-r.x, -r.y)
         draw_conflicts(s, d.pages.layout, 0, mut p)
+        let from = p.commands.len()
         let drawn = pp.draw_page(s, d.pages.layout, 0, mut p, .Some(near))
+        let music = (from, p.commands.len())
         let signs = [x for x in ms_layout.page_signs(s, d.pages.layout, 0) if x.box.translated(x.at).padded(s.style.spatium()).intersects(near)]
         drawn.append_move(draw_signs(s, d.pages.layout, 0, signs, mut p))
         p.translate(r.x, r.y)
-        return (move drawn, move signs)
+        return (move drawn, move signs, music)
     }
     draw_conflicts(s, d.pages.layout, page, mut p)
+    let from = p.commands.len()
     let drawn = pp.draw_page(s, d.pages.layout, page, mut p)
+    let music = (from, p.commands.len())
     let signs = ms_layout.page_signs(s, d.pages.layout, page)
     drawn.append_move(draw_signs(s, d.pages.layout, page, signs, mut p))
-    (move drawn, move signs)
+    (move drawn, move signs, music)
 }
 
 /// Which strips of a column of systems look as they did, given which systems do. What stands between two belongs to both.
@@ -246,18 +251,19 @@ fn Doc.take_selection(mut d: Doc) {
 }
 
 /// Gives the elements of a painted page the colours of the selection, and of what can't be played; true when any changed.
-fn Doc.tint_page(mut d: Doc, page: u64, alarms: Alarms) -> bool needs { InkHost } {
+fn Doc.tint_page(mut d: Doc, page: u64, prefs: Prefs) -> bool needs { InkHost } {
     if d.pages.pages[page].picks == .Some(d.pages.picks) { return false }
     d.pages.pages[page].picks = .Some(d.pages.picks)
+    let invert = prefs.surface.inverts(prefs.dark)
     let changed = false
     for i in 0..d.pages.pages[page].tints.len() {
         let t = d.pages.pages[page].tints[i]
-        let color = if t.el == ms_layout.NONE { d.sign_color(d.pages.pages[page].signs[t.bar], t.color) } else {
+        let color = if t.el == ms_layout.NONE { d.sign_color(d.pages.pages[page].signs[t.bar], t.color) } else if t.el == LOOSE { if invert { inverted(t.color) } else { t.color } } else {
             let x = thing(d.pages.layout, t.sys.to_u64(), t.bar.to_u64(), t.el)
             let own = VOICE_COLORS[x.track.to_u64() % ms_score.VOICES]
             let picked = d.is_picked(t.bar, x)
-            let plain = if picked { rgba(0xff000000 | if x.shown { own } else { faded(own) }) } else if x.shown { t.color } else { rgba(HIDDEN) }
-            if x.item.ok() && x.item == d.pages.hidden { 0 } else { d.alarm_of(t, x, alarms).color(picked, plain) }
+            let plain = if picked { rgba(0xff000000 | if x.shown { own } else { faded(own) }) } else if !x.shown { rgba(HIDDEN) } else if invert { inverted(t.color) } else { t.color }
+            if x.item.ok() && x.item == d.pages.hidden { 0 } else { d.alarm_of(t, x, prefs.alarms).color(picked, plain) }
         }
         if color == t.shown { continue }
         InkHost.tint(page_id(d.shown_id(), page), t.first.to_u64(), t.count.to_u64(), color)

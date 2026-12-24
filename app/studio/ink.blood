@@ -24,8 +24,9 @@ pub extern service InkHost {
     fn target(sheet: u32, slot: u32) -> u64 = "studio_ink_target"
     /// Draws `ids` at `places`, in pixels: where each has its origin, its paper (x, y, width, height), and 1 if nothing
     /// shows outside of that; returns the slot that shows the result.
-    /// `over` goes on top, in pixels.
-    fn render(sheet: u32, scale: f32, colors: [u32], ids: [u64], places: [f32], over: [Mark]) -> u32 = "studio_ink_render"
+    /// `over` goes on top, in pixels. `colors` are behind the pages and of paper, `tiles` the pictures that repeat over
+    /// them or 0: behind the pages in points, `density` pixels each, from `corner` of the canvas on.
+    fn render(sheet: u32, scale: f32, density: f32, corner: [f32], colors: [u32], tiles: [u64], ids: [u64], places: [f32], over: [Mark]) -> u32 = "studio_ink_render"
     fn gpu_us() -> u32 = "studio_ink_gpu_us"
 }
 
@@ -365,27 +366,53 @@ priv fn Ink.shape(mut ink: Ink, kind: u32, color: u32) {
 }
 
 /// Compiles a page as `PagePainter.draw_page` drew it and hands it to the GPU as page `id`; returns where
-/// its elements ended up.
-pub fn show_page(mut g: Glyphs, id: u64, p: ms_draw.Painter, drawn: Vec<ms_layout.Painted>) -> Vec<Tint> needs { InkHost } {
+/// its elements ended up. The commands from `music.0` to `music.1` are the score's own; those of no element, like staff
+/// lines, are of the element `LOOSE`.
+pub fn show_page(mut g: Glyphs, id: u64, p: ms_draw.Painter, drawn: Vec<ms_layout.Painted>, music: (u64, u64)) -> Vec<Tint> needs { InkHost } {
     let ink = Ink {}
     let tints: Vec<Tint> = Vec.with_capacity(drawn.len())
     let at: u64 = 0
     for d in drawn {
-        ink.record(mut g, p, at, d.first, DPI)
+        ink.record_loose(mut g, p, at, d.first, music, mut tints)
         let first = ink.marks.len()
         ink.record(mut g, p, d.first, d.end, DPI)
         at = d.end
-        if ink.marks.len() == first { continue }
-        let color = ink.marks[first].color
-        tints.push(Tint { sys: d.sys, bar: d.bar, el: d.el, first: first.to_u32(), count: (ink.marks.len() - first).to_u32(), color, shown: color })
+        ink.tint_from(first, Tint { sys: d.sys, bar: d.bar, el: d.el, first: 0, count: 0, color: 0, shown: 0 }, mut tints)
     }
-    ink.record(mut g, p, at, p.commands.len(), DPI)
+    ink.record_loose(mut g, p, at, p.commands.len(), music, mut tints)
     InkHost.page(id, ink.marks, ink.words)
     if g.sent < g.words.len() {
         InkHost.glyphs(g.words)
         g.sent = g.words.len()
     }
     tints
+}
+
+/// The element of what belongs to none.
+const LOOSE: u32 = ms_layout.NONE - 1
+
+/// Records what stands between elements.
+priv fn Ink.record_loose(mut ink: Ink, mut g: Glyphs, p: ms_draw.Painter, from: u64, to: u64, music: (u64, u64), mut tints: Vec<Tint>) needs { InkHost } {
+    if from >= to { return }
+    let (lo, hi) = (std.num.clamp(music.0, from, to), std.num.clamp(music.1, from, to))
+    ink.record(mut g, p, from, lo, DPI)
+    let first = ink.marks.len()
+    ink.record(mut g, p, lo, hi, DPI)
+    ink.tint_from(first, Tint { sys: 0, bar: 0, el: LOOSE, first: 0, count: 0, color: 0, shown: 0 }, mut tints)
+    ink.record(mut g, p, hi, to, DPI)
+}
+
+/// Notes the marks from `first` on as those of an element: once for each colour, as a frame can be filled with another
+/// than its text has.
+priv fn Ink.tint_from(ink: Ink, first: u64, of: Tint, mut tints: Vec<Tint>) {
+    let i = first
+    while i < ink.marks.len() {
+        let color = ink.marks[i].color
+        let end = i + 1
+        while end < ink.marks.len() && ink.marks[end].color == color { end += 1 }
+        tints.push(Tint { first: i.to_u32(), count: (end - i).to_u32(), color, shown: color, ..of })
+        i = end
+    }
 }
 
 pub fn page_id(doc: u64, page: u64) -> u64 { (doc << 32) | page }
@@ -422,13 +449,13 @@ pub fn draw_ink(s: App, sheets: Sheets) -> Sheets needs { InkHost } {
         if s.writing is .Some(w) && w.sheet() is .Some((page, id)) { shown.add(id, d.view.canvas.page_rect(page).top_left(), 0.0, 0.0) }
         if s.preview.origin() is .Some(at) { shown.add(PREVIEW_PAGE, at, 0.0, 0.0) }
         if s.panel_room() > 0.0 { shown.add_panel(s.line_panel.place) }
-        out.score = shown.render(0, s.prefs.dark, overlay(d, s.play, if s.carry is .Some(c) { c.over } else { .None }, s.writing, s.pressed.is_dragging(), k, !s.prefs.plain_cursor), sheets.score)
+        out.score = shown.render(0, s.covers(), overlay(d, s.play, if s.carry is .Some(c) { c.over } else { .None }, s.writing, s.pressed.is_dragging(), k, !s.prefs.plain_cursor), sheets.score)
     }
     let small = s.nav_view()
     if sheets.nav.w > 0.0 && small.is_ready() {
         let shown = Shown { view: small, k }
         shown.add_pages(d)
-        out.nav = shown.render(1, s.prefs.dark, [], sheets.nav)
+        out.nav = shown.render(1, s.covers(), [], sheets.nav)
     }
     out
 }
@@ -470,8 +497,10 @@ priv fn Shown.add_strip(mut x: Shown, id: u64, r: ms_geom.Rect) {
     for v in [left + r.x * scale, top + r.y * scale, x0, y0, x1 - x0, y1 - y0, 1.0] { x.places.push(v.to_f32()) }
 }
 
-priv fn Shown.render(x: Shown, sheet: u32, dark: bool, over: [Mark], onto: Sheet) -> Sheet needs { InkHost } {
-    let slot = InkHost.render(sheet, (x.view.scale * x.k).to_f32(), [rgba(0xff000000 | canvas_color(dark)), PAPER], x.ids, x.places, over)
+priv fn Shown.render(x: Shown, sheet: u32, covers: ([u32; 2], [u64; 2]), over: [Mark], onto: Sheet) -> Sheet needs { InkHost } {
+    let at = x.view.from_logical(ms_geom.Point {})
+    let corner = [(at.x * x.k).round().to_f32(), (at.y * x.k).round().to_f32()]
+    let slot = InkHost.render(sheet, (x.view.scale * x.k).to_f32(), x.k.to_f32(), corner, covers.0, covers.1, x.ids, x.places, over)
     Sheet { slot: if slot == 0 { 0 } else { sheet * TURNS + slot }, ..onto }
 }
 
@@ -493,9 +522,6 @@ priv fn fit_sheet(mut w: ui.Window, s: App, sheet: u32, r: ui.Rect, mut now: She
     now = Sheet { w: tw, h: th }
     true
 }
-
-/// RGBA bytes.
-priv const PAPER: u32 = 0xffF9F9F9
 
 test "dashes come to an end though their lengths round" {
     // Subtracting how far each dash got would leave less of it than the way can count in.

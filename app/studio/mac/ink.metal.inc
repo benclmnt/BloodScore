@@ -5,7 +5,7 @@ using namespace metal;
 
 struct Mark { float x, y, u, v, b; uint kind, shape, color; };
 struct Place { float2 at; float2 size; float scale; };   // the page's corner in pixels; the texture's size
-enum : uint { LINE_FLAT, LINE_SQUARE, LINE_ROUND, GLYPH, SHAPE, SHAPE_ODD, PICTURE };
+enum : uint { LINE_FLAT, LINE_SQUARE, LINE_ROUND, GLYPH, SHAPE, SHAPE_ODD, PICTURE, TILES };
 
 struct Frag {
     float4 pos [[position]];
@@ -28,7 +28,12 @@ vertex Frag ink_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],
     f.color = unpack_unorm4x8_to_float(m.color);
     f.color.rgb *= f.color.a;
     float2 px;
-    if (m.kind <= LINE_ROUND) {
+    if (m.kind == TILES) {
+        // From (x, y) to (u, v), in pixels of the picture from its corner on.
+        f.at = float2(vid & 1 ? m.u : m.x, vid >> 1 ? m.v : m.y);
+        f.half_ = 0;
+        px = f.at * place.scale + place.at;
+    } else if (m.kind <= LINE_ROUND) {
         float2 to = float2(m.u, m.v) * place.scale + place.at;
         float2 d = to - at;
         float len = length(d);
@@ -94,6 +99,10 @@ fragment float4 ink_fragment(Frag f [[stage_in]], device const uint *page [[buff
         constexpr sampler smooth(filter::linear, mip_filter::linear, address::clamp_to_edge);
         float2 half_ = 0.5 / f.half_, at = (f.at - 0.5) / f.half_;
         return picture.sample(smooth, f.at) * (slab(at.x, half_.x) * slab(at.y, half_.y) * f.color.a);
+    }
+    if (f.kind == TILES) {
+        constexpr sampler again(filter::linear, mip_filter::linear, address::repeat);
+        return picture.sample(again, f.at / float2(picture.get_width(), picture.get_height()));
     }
     if (f.kind == LINE_ROUND) {
         float past = max(abs(f.at.x) - f.half_.x, 0.0);
