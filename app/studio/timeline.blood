@@ -1,0 +1,917 @@
+/// The timeline (timeline.cpp): a square for each measure of each staff, darker where there is music, below rows that
+/// say where tempo, meters, keys, rehearsal marks, bar lines, jumps and measure numbers are.
+namespace studio
+
+/// A row above the staves.
+@derive(Copy, Eq)
+pub enum MetaRow { Tempo, Meters, Rehearsal, Keys, BarLines, Jumps, Measures }
+
+priv const STRIPS: [(MetaRow, bool); 7] = [(.Tempo, true), (.Meters, true), (.Rehearsal, true), (.Keys, true), (.BarLines, true), (.Jumps, true), (.Measures, true)]
+
+pub struct TimelinePanel {
+    /// The rows from the top, and whether they are shown. The last one always is.
+    priv strips: [(MetaRow, bool); 7] = STRIPS
+    /// All rows but the last are in one.
+    priv collapsed: bool = false
+    /// How wide measures are.
+    priv grid: f32 = 20.0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    /// Where the pointer went down, in the whole of the grid, and what it does since.
+    priv from: Option<(f32, f32)> = .None
+    priv lasso: Option<ui.Rect> = .None
+    /// The pointer over the grid, or over the names.
+    priv over: Option<(f32, f32)> = .None
+    priv over_name: Option<(f32, f32)> = .None
+    priv from_name: Option<f32> = .None
+    /// The document and selection that was last scrolled to.
+    priv seen: Option<(u64, u64)> = .None
+}
+
+/// What a fact is about, for a click to select.
+@derive(Copy, Eq)
+pub enum Topic {
+    /// The key at the start, which is no signature.
+    Nothing
+    Item(ms_score.ItemId)
+    /// All that a segment has.
+    Segment(ms_score.ItemId)
+    /// The bar lines in a segment of a bar of the layout.
+    Lines { bar: u64, seg: u32 }
+}
+
+@derive(Copy)
+pub enum TimelineMsg {
+    /// Into the grid, on a fact if one is there.
+    Press { x: f32, y: f32, mods: ui.Mods, col: u64, on: Option<Topic> }
+    Over { x: f32, y: f32, shift: bool }
+    /// Into the names at the left.
+    PressName { x: f32, y: f32 }
+    OverName { x: f32, y: f32 }
+    LetGo
+    Away
+    Scroll { dx: f32, dy: f32 }
+    /// Wider or narrower measures around a point.
+    Zoom { up: bool, x: f32 }
+    /// Points of the window.
+    Menu { x: f32, y: f32, staves: bool }
+}
+
+pub const TIMELINE_H: f32 = 200.0
+priv const NAMES_W: f32 = 140.0
+priv const ROW: f32 = 20.0
+/// Between the rows and the staves.
+priv const DIVIDE: f32 = 3.0
+priv const WIDEST: f32 = 50.0
+priv const NARROWEST: f32 = 5.0
+/// Facts of a row in one measure start this far apart.
+priv const APART: f32 = 5.0
+priv const BAR_W: f32 = 10.0
+/// Around the text of a fact.
+priv const MARGIN: f32 = 8.0
+/// Facts of measures before those in view that can still reach into it, in points.
+priv const REACH: f32 = 600.0
+priv const ARROW_W: f32 = 18.0
+
+fn MetaRow.title(x: MetaRow) -> str {
+    match x {
+        .Tempo => "Tempo"
+        .Meters => "Time signature"
+        .Rehearsal => "Rehearsal mark"
+        .Keys => "Key signature"
+        .BarLines => "Barlines"
+        .Jumps => "Jumps and markers"
+        .Measures => "Measures"
+    }
+}
+
+// ---------------------------------------------------------------- what the rows say
+
+/// Something a row says about a measure.
+struct Fact {
+    strip: MetaRow
+    col: u64
+    text: str = ""
+    line: Option<ms_score.BarLineType> = .None
+    /// It stands at the end of its measure.
+    last: bool = false
+    on: Topic = .Nothing
+}
+
+fn TimelinePanel.shows(p: TimelinePanel, strip: MetaRow) -> bool {
+    for (x, on) in p.strips { if x == strip { return on } }
+    false
+}
+
+/// How many rows are above the staves.
+fn TimelinePanel.rows(p: TimelinePanel) -> u64 {
+    if p.collapsed { return 2 }
+    let n: u64 = 0
+    for (_, on) in p.strips { if on { n += 1 } }
+    n
+}
+
+/// The row of a strip that is shown.
+fn TimelinePanel.row_of(p: TimelinePanel, strip: MetaRow) -> u64 {
+    if p.collapsed { return if strip is .Measures { 1 } else { 0 } }
+    let n: u64 = 0
+    for (x, on) in p.strips {
+        if x == strip { break }
+        if on { n += 1 }
+    }
+    n
+}
+
+/// The measures of a score, frames left out.
+fn measures_of(s: ms_score.Score) -> Vec<ms_score.ItemId> { [m for m in s.measures if s.kind(m) is .Measure] }
+
+/// What there is to say about measures `lo` up to `hi`, from left to right.
+fn Doc.facts(d: Doc, p: TimelinePanel, bars: [ms_score.ItemId], lo: u64, hi: u64) -> Vec<Fact> {
+    let s: view ms_score.Score = d.editor.s()
+    let out: Vec<Fact> = []
+    let lines = if p.shows(.BarLines) { d.lines_in(lo, hi) } else { [] }
+    for col in lo..hi {
+        let keyless = col == 0
+        let started = false
+        let seg = s.measure(bars[col]).first_seg
+        while seg.ok() {
+            let ty = s.segment(seg).ty
+            if !started && ty.bits > ms_score.SEG_START_REPEAT_BAR_LINE.bits {
+                started = true
+                for f in lines { if f.col == col && !f.last { out.push(f.clone()) } }
+            }
+            if keyless && ty == ms_score.SEG_KEY_SIG { keyless = false }
+            if keyless && (ty == ms_score.SEG_TIME_SIG || ty == ms_score.SEG_CHORD_REST) {
+                keyless = false
+                if p.shows(.Keys) { out.push(Fact { strip: .Keys, col, text: key_text(s, ms_score.NO_ITEM) }) }
+            }
+            for (strip, on) in p.strips { if on { say(s, strip, seg, col, mut out) } }
+            seg = s.segment(seg).next
+        }
+        for f in lines { if f.col == col && (f.last || !started) { out.push(f.clone()) } }
+        if p.shows(.Jumps) {
+            for kind in [ms_score.ElementType.Marker, .Jump] {
+                let c = s.first_child(bars[col])
+                while c.ok() {
+                    if s.kind(c) == kind {
+                        let text = s.plain_text(c)
+                        if !text.is_empty() { out.push(Fact { strip: .Jumps, col, text, last: kind is .Jump || s.is_right_marker(c), on: .Item(c) }) }
+                    }
+                    c = s.next(c)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a segment has for one of the rows that are about segments.
+priv fn say(s: ms_score.Score, strip: MetaRow, seg: ms_score.ItemId, col: u64, mut out: Vec<Fact>) {
+    let ty = s.segment(seg).ty
+    if strip is .Tempo | .Rehearsal {
+        let kind: ms_score.ElementType = if strip is .Tempo { .TempoText } else { .RehearsalMark }
+        let c = s.first_child(seg)
+        while c.ok() {
+            if s.kind(c) == kind { out.push(Fact { strip, col, text: s.plain_text(c), on: .Item(c) }) }
+            c = s.next(c)
+        }
+    }
+    if strip is .Meters && ty == ms_score.SEG_TIME_SIG {
+        let first = s.el(seg, 0)
+        if !first.ok() { return }
+        let one: view ms_score.TimeSig = s.time_sigs[s.at(first)]
+        // Only a meter that all staves have.
+        for staff in 1..s.staves.len() {
+            let x = s.el(seg, staff * ms_score.VOICES)
+            if !x.ok() || s.time_sigs[s.at(x)] != one { return }
+        }
+        out.push(Fact { strip, col, text: "${one.sig.num}/${one.sig.den}", on: .Segment(seg) })
+    }
+    if strip is .Keys && ty == ms_score.SEG_KEY_SIG { out.push(Fact { strip, col, text: key_text(s, seg), on: .Segment(seg) }) }
+}
+
+priv const NO_KEY: i32 = -8
+priv const CUSTOM_KEY: i32 = 15
+
+/// The key most pitched staves have from a segment on, or at the start of the score (`Timeline::keyMeta`).
+priv fn key_text(s: ms_score.Score, seg: ms_score.ItemId) -> str {
+    let tick = if seg.ok() { s.tick(seg) } else { ms_score.FRACTION_ZERO }
+    let counts: Vec<u64> = Vec.filled((CUSTOM_KEY - NO_KEY + 1).to_u64(), 0)
+    for staff in 0..s.staves.len() {
+        if !s.staves[staff].visible || !(s.staff_type(staff, tick).group is .Standard) { continue }
+        let key = s.concert_key(staff, tick)
+        let own = if seg.ok() { s.el(seg, staff * ms_score.VOICES) } else { ms_score.NO_ITEM }
+        if own.ok() {
+            let k: view ms_score.KeySig = s.key_sigs[s.at(own)]
+            key = if k.is_atonal() { NO_KEY } else if k.custom { CUSTOM_KEY } else { k.concert }
+        }
+        counts[(std.num.clamp(key, NO_KEY, CUSTOM_KEY) - NO_KEY).to_u64()] += 1
+    }
+    let key = 0i32
+    let most: u64 = 0
+    for i in 0..counts.len() {
+        if counts[i] <= most { continue }
+        most = counts[i]
+        key = i.to_i32() + NO_KEY
+    }
+    if key == NO_KEY { "X" } else if key == CUSTOM_KEY { "?" } else if key == 0 { "♮" } else { "${key.abs()}${if key < 0 { "♭" } else { "♯" }}" }
+}
+
+/// The bar lines on the top staff that aren't usual, as they are laid out.
+priv fn Doc.lines_in(d: Doc, lo: u64, hi: u64) -> Vec<Fact> {
+    let s: view ms_score.Score = d.editor.s()
+    let l: view ms_layout.Layout = d.pages.layout
+    let out: Vec<Fact> = []
+    for n in 0..l.bars.len() {
+        if l.bars[n].frame { continue }
+        let (a, z) = (s.measure(l.bars[n].item).ordinal.to_u64(), s.measure(l.bars[n].last).ordinal.to_u64())
+        if z < lo || a >= hi { continue }
+        for e in l.bars[n].els {
+            if !(e.kind is .BarLine) || e.staff != 0 || e.seg == ms_layout.NONE { continue }
+            let ty = ms_score.BarLineType.from_int(e.sub) ?? .Normal
+            if !(ty is .StartRepeat | .EndRepeat | .End | .Double | .ReverseEnd | .Heavy | .DoubleHeavy) { continue }
+            let first = ty is .StartRepeat
+            out.push(Fact { strip: .BarLines, col: if first { a } else { z }, line: .Some(ty), last: !first, on: .Lines { bar: n, seg: e.seg } })
+        }
+    }
+    out
+}
+
+/// Where a fact is, in the whole of the grid.
+@derive(Copy)
+struct Place { fact: u64, row: u64, x: f32, w: f32 }
+
+/// Places facts that are `widths` wide. Those of one measure start a little after another, and those at its end
+/// reach back from there (`Timeline::addMetaValue`).
+fn TimelinePanel.place(p: TimelinePanel, facts: [Fact], widths: [f32], measures: u64) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let all = measures.to_f32() * p.grid
+    let col = std.u64.MAX
+    let before = [0.0f32; 7]
+    // Those at the end, how wide the first of them is, and whether a repeat starts here.
+    let (ends, end_w, repeats) = (0.0f32, 0.0f32, false)
+    for i in 0..facts.len() {
+        let f: view Fact = facts[i]
+        if f.col != col {
+            col = f.col
+            before = [0.0f32; 7]
+            ends = 0.0
+            end_w = 0.0
+            repeats = false
+        }
+        let row = p.row_of(f.strip)
+        let left = col.to_f32() * p.grid
+        let jump = !p.collapsed && f.strip is .Jumps && f.last
+        let x = left + (if jump { ends } else { before[row] }) * APART
+        let w = widths[i]
+        if f.line is .Some(ty) {
+            if w > p.grid { w = if ty is .EndRepeat && repeats { p.grid / 2.0 } else { p.grid } }
+        }
+        w = std.num.min(w, all - x)
+        if f.last && !p.collapsed {
+            if ends > 0.0 { x = left + p.grid - end_w + ends * APART } else {
+                x = left + p.grid - w
+                end_w = w
+            }
+            if x < 0.0 {
+                w += x
+                x = 0.0
+            }
+        }
+        if x >= all { continue }
+        if f.line == .Some(ms_score.BarLineType.StartRepeat) { repeats = true }
+        if f.line == .Some(ms_score.BarLineType.EndRepeat) || jump { ends += 1.0 }
+        if !jump { before[row] += 1.0 }
+        out.push(Place { fact: i, row, x, w })
+    }
+    out
+}
+
+// ---------------------------------------------------------------- the pointer
+
+/// What of the grid shows, in points.
+priv fn App.grid_w(s: App) -> f32 { ui.nonneg_f32(s.win.w - NAMES_W) }
+
+/// Keeps the grid from being scrolled past its ends.
+priv fn App.hold_timeline(mut s: App) {
+    if s.active >= s.docs.len() { return }
+    let n = measures_of(s.docs[s.active].editor.s()).len()
+    let h = (s.docs[s.active].editor.s().staves.len() + s.timeline.rows()).to_f32() * ROW + DIVIDE
+    s.timeline.x = std.num.clamp(s.timeline.x, 0.0, ui.nonneg_f32(n.to_f32() * s.timeline.grid - s.grid_w()))
+    s.timeline.y = std.num.clamp(s.timeline.y, 0.0, ui.nonneg_f32(h - TIMELINE_H))
+}
+
+/// The staff at a point below the rows.
+priv fn TimelinePanel.staff_at(p: TimelinePanel, y: f32) -> u64 { ((ui.nonneg_f32(y + p.y - DIVIDE) / ROW).to_u64()).saturating_sub(p.rows()) }
+
+fn App.on_timeline(mut s: App, m: TimelineMsg) {
+    if s.active >= s.docs.len() { return }
+    match m {
+        .Press { x, y, mods, col, on } => {
+            s.timeline.from = .Some((x + s.timeline.x, y + s.timeline.y))
+            s.press_timeline(y, mods, col, on)
+        }
+        .Over { x, y, shift } => {
+            s.timeline.over = .Some((x, y))
+            if s.timeline.from is .Some((fx, fy)) {
+                let (tx, ty) = (x + s.timeline.x, y + s.timeline.y)
+                if s.timeline.lasso.is_none() && shift && ((tx - fx).abs() > 2.0 || (ty - fy).abs() > 2.0) { s.docs[s.active].editor.deselect() }
+                if s.timeline.lasso.is_some() || shift {
+                    if (tx - fx).abs() > 2.0 || (ty - fy).abs() > 2.0 { s.timeline.lasso = .Some(ui.Rect { x: std.num.min(fx, tx), y: std.num.min(fy, ty), w: (tx - fx).abs(), h: (ty - fy).abs() }) }
+                } else {
+                    s.timeline.x = fx - x
+                    s.timeline.y = fy - y
+                }
+            }
+        }
+        .PressName { x, y } => s.press_name(x, y)
+        .OverName { x, y } => {
+            s.timeline.over_name = .Some((x, y))
+            if s.timeline.from_name is .Some(from) { s.timeline.y = from - y }
+        }
+        .LetGo => {
+            s.timeline.from = .None
+            s.timeline.from_name = .None
+            if std.mem.replace(mut s.timeline.lasso, .None) is .Some(r) { s.lasso_measures(r) }
+        }
+        .Away => {
+            s.timeline.over = .None
+            s.timeline.over_name = .None
+        }
+        .Scroll { dx, dy } => {
+            s.timeline.x -= dx
+            s.timeline.y -= dy
+        }
+        .Zoom { up, x } => {
+            let at = (s.timeline.x + x) / s.timeline.grid
+            s.timeline.grid = std.num.clamp(s.timeline.grid + (if up { 1.0 } else { -1.0 }), NARROWEST, WIDEST)
+            s.timeline.x = at * s.timeline.grid - x
+        }
+        .Menu { x, y, staves } => s.ask_timeline_menu(x, y, staves)
+    }
+    s.hold_timeline()
+}
+
+/// Selects a measure of a staff, or what a fact is about, and shows it.
+priv fn App.press_timeline(mut s: App, y: f32, mods: ui.Mods, col: u64, on: Option<Topic>) {
+    let ix = s.active
+    let bars = measures_of(s.docs[ix].editor.s())
+    if on is .Some(topic) {
+        if topic is .Nothing || col >= bars.len() { return }
+        s.docs[ix].select_topic(topic)
+        s.docs[ix].reveal = bars[col]
+        s.timeline.y = 0.0
+        return s.seek_to(s.docs[ix].selected_start())
+    }
+    let head = s.timeline.rows().to_f32() * ROW
+    if y < head {
+        if y >= head - ROW && col < bars.len() { s.docs[ix].reveal = bars[col] }
+        return
+    }
+    let staff = s.timeline.staff_at(y)
+    let staves = s.docs[ix].editor.s().staves.len()
+    if col >= bars.len() || staff >= staves { return s.docs[ix].editor.deselect() }
+    if !s.docs[ix].shows_staff(staff) { return }
+    let Some((first, last)) = s.docs[ix].bar_with(bars[col]) else { return }
+    if mods.shift {
+        s.docs[ix].editor.select_to(first, staff)
+        s.docs[ix].editor.select_to(last, staff)
+    } else if mods.cmd {
+        if s.docs[ix].editor.view.sel.is_none() { s.docs[ix].select_bars(first, last, 0, staves) } else { s.docs[ix].editor.deselect() }
+    } else { s.docs[ix].select_bars(first, last, staff, staff + 1) }
+    s.docs[ix].reveal = first
+    s.seek_to(first)
+}
+
+priv fn Doc.shows_staff(d: Doc, staff: u64) -> bool { d.editor.s().staves[staff].visible && d.editor.s().part_of(staff).show }
+
+/// The first and last measure of the bar that stands for a measure: there are more in a multimeasure rest.
+priv fn Doc.bar_with(d: Doc, m: ms_score.ItemId) -> Option<(ms_score.ItemId, ms_score.ItemId)> {
+    let tick = d.editor.s().measure(m).tick
+    for b in d.pages.layout.bars { if !b.frame && b.tick <= tick && tick < b.end_tick() { return .Some((b.item, b.last)) } }
+    .Some((m, m))
+}
+
+priv fn Doc.select_bars(mut d: Doc, first: ms_score.ItemId, last: ms_score.ItemId, staff: u64, staff_end: u64) {
+    let (from, end) = (d.editor.s().measure(first).tick, d.editor.s().measure(last))
+    let to = end.tick.add(end.ticks)
+    d.editor.select_range(from, to, staff, staff_end)
+}
+
+priv fn Doc.select_topic(mut d: Doc, topic: Topic) {
+    match topic {
+        .Nothing => {}
+        .Item(id) => d.editor.select(id)
+        .Segment(seg) => {
+            let items: Vec<ms_score.ItemId> = []
+            for t in 0..d.editor.s().ntracks() { if d.editor.s().el(seg, t).ok() { items.push(d.editor.s().el(seg, t)) } }
+            d.editor.select_list(move items)
+        }
+        .Lines { bar, seg } => {
+            let items: Vec<ms_score.ItemId> = []
+            for i in 0..d.pages.layout.bars[bar].els.len() {
+                let e = d.pages.layout.bars[bar].els[i]
+                if !(e.kind is .BarLine) || e.seg != seg { continue }
+                let hit = Hit { item: e.item, staff: e.staff.to_u64(), sys: 0, bar, el: i.to_u32() }
+                d.embody(mut hit)
+                if hit.item.ok() { items.push(hit.item) }
+            }
+            d.editor.select_list(move items)
+        }
+    }
+}
+
+/// Selects the measures under a lasso on all staves it touches (`Timeline::mouseReleaseEvent`).
+priv fn App.lasso_measures(mut s: App, r: ui.Rect) {
+    let ix = s.active
+    let bars = measures_of(s.docs[ix].editor.s())
+    let staves = s.docs[ix].editor.s().staves.len()
+    let top = s.timeline.rows().to_f32() * ROW + DIVIDE
+    if r.y + r.h < top || bars.is_empty() || staves == 0 { return }
+    let (a, z) = ((r.x / s.timeline.grid).to_u64(), ((r.x + r.w) / s.timeline.grid).to_u64())
+    let (from, to) = ((ui.nonneg_f32(r.y - top) / ROW).to_u64(), ((r.y + r.h - top) / ROW).to_u64())
+    if a >= bars.len() || from >= staves { return }
+    let Some((first, _)) = s.docs[ix].bar_with(bars[a]) else { return }
+    let Some((_, last)) = s.docs[ix].bar_with(bars[std.num.min(z, bars.len() - 1)]) else { return }
+    s.docs[ix].select_bars(first, last, from, std.num.min(to + 1, staves))
+    s.docs[ix].reveal = first
+}
+
+/// A press on a name: rows move up or down or fold, the eye of a staff opens or closes, and elsewhere the names can be
+/// dragged (`TRowLabels::mousePressEvent`).
+priv fn App.press_name(mut s: App, x: f32, y: f32) {
+    let n = s.timeline.rows()
+    let row = (ui.nonneg_f32(y) / ROW).to_u64()
+    if row + 1 == n {
+        if n > 2 || s.timeline.collapsed { s.timeline.collapsed = !s.timeline.collapsed }
+        return
+    }
+    if x < NAMES_W - ARROW_W {
+        s.timeline.from_name = .Some(y + s.timeline.y)
+        return
+    }
+    if row < n { return s.timeline.move_row(row, y - row.to_f32() * ROW < ROW / 2.0) }
+    let staff = s.timeline.staff_at(y)
+    if staff < s.docs[s.active].editor.s().staves.len() { s.show_part(s.docs[s.active].editor.s().staves[staff].part) }
+}
+
+/// Swaps a row with the shown one above or below; the last one stays.
+fn TimelinePanel.move_row(mut p: TimelinePanel, row: u64, up: bool) {
+    if p.collapsed { return }
+    let shown: Vec<u64> = [i for i in 0..p.strips.len() if p.strips[i].1]
+    let to = if up { row.wrapping_sub(1) } else { row + 1 }
+    if row + 1 >= shown.len() || to >= shown.len() - 1 { return }
+    let was = p.strips[shown[row]]
+    p.strips[shown[row]] = p.strips[shown[to]]
+    p.strips[shown[to]] = was
+}
+
+// ---------------------------------------------------------------- menus
+
+/// Items of its menu, numbered after those of the percussion panel: the strips but the last, and all of them at once.
+const STRIP_ITEMS: [str; 8] = ["timeline-0", "timeline-1", "timeline-2", "timeline-3", "timeline-4", "timeline-5", "timeline-hide-all", "timeline-show-all"]
+
+priv fn App.ask_timeline_menu(mut s: App, x: f32, y: f32, staves: bool) {
+    let lines: Vec<MenuLine> = []
+    if staves { lines.push(MenuLine { depth: 0, code: "instruments", title: "Edit instruments" }) } else {
+        for i in 0..s.timeline.strips.len() {
+            let (strip, on) = s.timeline.strips[i]
+            if !(strip is .Measures) { lines.push(MenuLine { depth: 0, code: STRIP_ITEMS[i], title: strip.title(), checked: on }) }
+        }
+        lines.push(MenuLine { depth: 0 })
+        lines.push(MenuLine { depth: 0, code: "timeline-hide-all", title: "Hide all" })
+        lines.push(MenuLine { depth: 0, code: "timeline-show-all", title: "Show all" })
+    }
+    let rows = s.menu_rows(lines)
+    s.jobs.push(.PopMenu { rows, x: x.to_f64(), y: y.to_f64() })
+}
+
+fn App.pick_for_timeline(mut s: App, item: u64) {
+    let last = s.timeline.strips.len() - 1
+    if item < last { s.timeline.strips[item].1 = !s.timeline.strips[item].1 } else { for i in 0..last { s.timeline.strips[i].1 = item > last } }
+    s.hold_timeline()
+}
+
+// ---------------------------------------------------------------- drawing
+
+@derive(Copy)
+priv struct TimelineColors {
+    ground: u32
+    name: u32
+    name_off: u32
+    name_ground: u32
+    edge: u32
+    row: u32
+    number: u32
+    chosen: u32
+    fact_edge: u32
+    fact: u32
+    fact_text: u32
+    /// A square with music and one without. MuseScore lays its colour for what is out of view over all of them.
+    full: u32
+    empty: u32
+}
+
+priv const LIGHT_TIMELINE: TimelineColors = TimelineColors {
+    ground: 0xC0C0C0, name: 0x000000, name_off: 0x969696, name_ground: 0xD3D3D3, edge: 0x969696, row: 0xD3D3D3, number: 0x000000, chosen: 0xADD8E6
+    , fact_edge: 0x000000, fact: 0xA0A0A4, fact_text: 0x000000, full: 0xB6B6B8, empty: 0xC9C9C9
+}
+priv const DARK_TIMELINE: TimelineColors = TimelineColors {
+    ground: 0x232323, name: 0xE1E1E1, name_off: 0x373737, name_ground: 0x464646, edge: 0x323232, row: 0x4B4B4B, number: 0xC8C8C8, chosen: 0x37464B
+    , fact_edge: 0xC0C0C0, fact: 0x808080, fact_text: 0x000000, full: 0x565657, empty: 0x696969
+}
+priv const TEXT_SIZE: f32 = 12.0
+priv const NUMBER_SIZE: f32 = 9.0
+
+/// A selected square: as blue as can be under the same cover.
+priv fn blued(c: u32, dark: bool) -> u32 { (c & 0xFFFF00) | if dark { 0x72 } else { 0xD2 } }
+
+/// Every how many measures there is a number.
+priv fn TimelinePanel.number_step(p: TimelinePanel) -> u64 { if p.grid > 27.0 { 1 } else if p.grid > NARROWEST { 5 } else { 10 } }
+
+priv fn tall(x: f32, w: f32) -> ui.Rect { ui.Rect { x, y: 0.0, w, h: 14.0 } }
+
+/// Strokes of a bar line in a box of 7 by 14 (the pixmaps of `Timeline::Timeline`).
+priv fn line_strokes(ty: ms_score.BarLineType) -> Vec<ui.Rect> {
+    match ty {
+        .StartRepeat => [tall(0.0, 2.0), tall(3.0, 1.0), ui.Rect { x: 5.0, y: 4.0, w: 2.0, h: 2.0 }, ui.Rect { x: 5.0, y: 8.0, w: 2.0, h: 2.0 }]
+        .EndRepeat => [tall(5.0, 2.0), tall(3.0, 1.0), ui.Rect { x: 0.0, y: 4.0, w: 2.0, h: 2.0 }, ui.Rect { x: 0.0, y: 8.0, w: 2.0, h: 2.0 }]
+        .End => [tall(3.0, 1.0), tall(5.0, 2.0)]
+        .Double => [tall(2.0, 1.0), tall(4.0, 1.0)]
+        .ReverseEnd => [tall(0.0, 2.0), tall(3.0, 1.0)]
+        .Heavy => [tall(2.0, 2.0)]
+        .DoubleHeavy => [tall(1.0, 2.0), tall(4.0, 2.0)]
+        _ => []
+    }
+}
+
+fn draw_timeline(s: App, k: Look, mut v: ui.View<Msg>) {
+    let c = if k.dark { DARK_TIMELINE } else { LIGHT_TIMELINE }
+    let ground = v.style(ui.Style { bg: .Some(rgb(c.ground)), clip_children: true })
+    v.row("timeline", ui.Box { style: ground, w: .Fill, h: .Fixed { pt: TIMELINE_H } }) { mut v =>
+        if s.active < s.docs.len() && !s.docs[s.active].pages.stale {
+            draw_names(s, c, k, mut v)
+            draw_grid(s, c, mut v)
+        }
+        v.describe(0, "Timeline")
+    }
+}
+
+/// The names of the rows and staves; under the pointer, what a press on the right end does.
+priv fn draw_names(s: App, c: TimelineColors, k: Look, mut v: ui.View<Msg>) {
+    let p: view TimelinePanel = s.timeline
+    let score: view ms_score.Score = s.docs[s.active].editor.s()
+    let n = p.rows()
+    let over: Option<u64> = if p.over_name is .Some((_, y)) { .Some(if y < n.to_f32() * ROW { (ui.nonneg_f32(y) / ROW).to_u64() } else { p.staff_at(y) + n }) } else { .None }
+    let clip = v.style(ui.Style { bg: .Some(rgb(c.ground)), clip_children: true })
+    v.stack("names", ui.Box { style: clip, ..ui.Box.fixed(NAMES_W, TIMELINE_H) }) { mut v =>
+        v.stack("staves", ui.Box.fill()) { mut v =>
+            v.decorative()
+            for i in 0..score.staves.len() {
+                let y = (i + n).to_f32() * ROW + DIVIDE - p.y
+                if y + ROW < n.to_f32() * ROW || y > TIMELINE_H { continue }
+                let part = score.part_of(i)
+                let icon: u32 = if over != .Some(i + n) { 0 } else if part.show { studio.tables.ICON_EYE_OPEN } else { studio.tables.ICON_EYE_CLOSED }
+                paint_name(part_title(part), y, part.show, icon, c, mut v)
+            }
+        }
+        v.stack("rows", ui.Box.fill()) { mut v =>
+            v.decorative()
+            for row in 0..n {
+                let last = row + 1 == n
+                let icon: u32 = if over != .Some(row) || p.collapsed && !last || last && n <= 2 && !p.collapsed { 0 } else if last { if p.collapsed { studio.tables.ICON_ARROW_DOWN } else { studio.tables.ICON_ARROW_UP } } else if row == 0 && n > 2 { studio.tables.ICON_ARROW_DOWN } else if row > 0 { studio.tables.ICON_ARROW_UP } else { 0 }
+                paint_name(p.name_of(row), row.to_f32() * ROW, true, icon, c, mut v)
+            }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: n.to_f32() * ROW - 1.0, w: NAMES_W, h: 4.0 }, fill: rgb(0x969696) })
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Down { button, .. } if button is .Right || e.mods.ctrl => .Send(.Timeline { msg: .Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, staves: e.y >= n.to_f32() * ROW } })
+                .Down { button, .. } if button is .Left => .Send(.Timeline { msg: .PressName { x: e.x, y: e.y } })
+                .Move => .Send(.Timeline { msg: .OverName { x: e.x, y: e.y } })
+                .Up { .. } | .Cancel => .Send(.Timeline { msg: .LetGo })
+                .Leave => .Send(.Timeline { msg: .Away })
+                .Wheel { dy, .. } => .Send(.Timeline { msg: .Scroll { dx: 0.0, dy } })
+                _ => .Pass
+            }
+        }
+        v.describe(0, "Rows of the timeline")
+    }
+}
+
+/// The name a row has.
+fn TimelinePanel.name_of(p: TimelinePanel, row: u64) -> str {
+    if p.collapsed { return if row == 0 { "" } else { MetaRow.Measures.title() } }
+    let n: u64 = 0
+    for (x, on) in p.strips {
+        if !on { continue }
+        if n == row { return x.title() }
+        n += 1
+    }
+    ""
+}
+
+/// The long name of an instrument, or another if it has none (`Timeline::getLabels`).
+priv fn part_title(p: ms_score.Part) -> str {
+    let first: view ms_score.Instrument = p.instrument_at(ms_score.FRACTION_ZERO)
+    let long = if first.long_names.is_empty() { "" } else { ms_score.plain_text(ms_score.parse_rich_text(first.long_names[0].text, ms_score.CharFormat { family: "", size: 0.0 })) }
+    if !long.is_empty() { long } else if !p.name.is_empty() { p.name.clone() } else { first.track_name.clone() }
+}
+
+priv fn paint_name(text: str, y: f32, on: bool, icon: u32, c: TimelineColors, mut v: ui.View<Msg>) {
+    paint_box(ui.Rect { x: 0.0, y, w: NAMES_W, h: ROW }, c.name_ground, c.edge, mut v)
+    let font = ui.Font.sized(TEXT_SIZE, ui.FACE_REGULAR)
+    let room = NAMES_W - 8.0 - if icon == 0 { 0.0 } else { ARROW_W }
+    let _ = v.paint_text(fitted(text, room, mut v), ui.PaintText { at: ui.Rect { x: 4.0, y: y + 2.0, w: NAMES_W, h: ROW - 4.0 }, color: rgb(if on { c.name } else { c.name_off }), font })
+    if icon != 0 { let _ = v.paint_text(std.text.from_scalar(icon), ui.PaintText { at: ui.Rect { x: NAMES_W - ARROW_W, y: y + 2.0, w: ARROW_W, h: ROW - 4.0 }, color: rgb(c.name), font: ui.Font.aligned(TEXT_SIZE, FACE_ICONS, .Center) }) }
+}
+
+/// A box with an edge.
+priv fn paint_box(r: ui.Rect, fill: u32, edge: u32, mut v: ui.View<Msg>) {
+    let _ = v.paint_rect(ui.PaintRect { at: r, fill: rgb(edge) })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.x + 1.0, y: r.y + 1.0, w: ui.nonneg_f32(r.w - 1.0), h: ui.nonneg_f32(r.h - 1.0) }, fill: rgb(fill) })
+}
+
+/// What of a text fits into a width, with dots if not all of it does.
+priv fn fitted(text: str, w: f32, mut v: ui.View<Msg>) -> str {
+    if text_width(text, mut v) <= w { return text.clone() }
+    let chars = [c for c in text.chars()]
+    while !chars.is_empty() {
+        let _ = (try chars.pop()).ok()
+        let out = ""
+        for c in chars { std.text.push_char(mut out, std.text.Char(c)) }
+        out.push("…")
+        if text_width(out, mut v) <= w { return out }
+    }
+    ""
+}
+
+/// Characters from here on are symbols of the music font.
+priv const FIRST_SYMBOL: u32 = 0xE000
+
+/// How wide a text with musical symbols in it is.
+priv fn text_width(text: str, mut v: ui.View<Msg>) -> f32 {
+    let (plain, symbols) = ("", 0.0f32)
+    for c in text.chars() { if c >= FIRST_SYMBOL && c < 0xF900 { symbols += symbol_width(c, mut v) } else { std.text.push_char(mut plain, std.text.Char(c)) } }
+    symbols + if plain.is_empty() { 0.0 } else { v.measure_text(plain, ui.Font.sized(TEXT_SIZE, ui.FACE_REGULAR)) }
+}
+
+priv fn symbol_width(c: u32, mut v: ui.View<Msg>) -> f32 { v.measure_text(std.text.from_scalar(c), ui.Font.sized(TEXT_SIZE, FACE_MUSIC)) }
+
+/// Paints a text that may have musical symbols in it.
+priv fn paint_words(text: str, x: f32, y: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    let run = ""
+    let at = x
+    let font = ui.Font.sized(TEXT_SIZE, ui.FACE_REGULAR)
+    for c in text.chars() {
+        if c < FIRST_SYMBOL || c >= 0xF900 {
+            std.text.push_char(mut run, std.text.Char(c))
+            continue
+        }
+        if !run.is_empty() {
+            let _ = v.paint_text(run, ui.PaintText { at: ui.Rect { x: at, y: y + 2.0, w: 1000.0, h: ROW - 4.0 }, color, font })
+            at += v.measure_text(run, font)
+            run = ""
+        }
+        // Its baseline is where that of the words is.
+        let _ = v.paint_text(std.text.from_scalar(c), ui.PaintText { at: ui.Rect { x: at, y: y + 14.0 - TEXT_SIZE * 2.012, w: 200.0, h: TEXT_SIZE * 4.024 }, color, font: ui.Font.sized(TEXT_SIZE, FACE_MUSIC) })
+        at += symbol_width(c, mut v)
+    }
+    if !run.is_empty() { let _ = v.paint_text(run, ui.PaintText { at: ui.Rect { x: at, y: y + 2.0, w: 1000.0, h: ROW - 4.0 }, color, font }) }
+}
+
+/// The measures in view and what the rows say about them.
+priv fn draw_grid(s: App, c: TimelineColors, mut v: ui.View<Msg>) {
+    let p: view TimelinePanel = s.timeline
+    let d: view Doc = s.docs[s.active]
+    let bars = measures_of(d.editor.s())
+    let w = s.grid_w()
+    let lo = std.num.min((p.x / p.grid).to_u64(), bars.len())
+    let hi = std.num.min(((p.x + w) / p.grid).to_u64() + 1, bars.len())
+    let facts = d.facts(p, bars, lo.saturating_sub((REACH / p.grid).to_u64()), hi)
+    let widths: Vec<f32> = []
+    for f in facts { widths.push(if f.line.is_some() { BAR_W } else { text_width(f.text, mut v) + MARGIN }) }
+    let places = p.place(facts, widths, bars.len())
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("grid", ui.Box { style: clip, ..ui.Box.fixed(w, TIMELINE_H) }) { mut v =>
+        v.stack("measures", ui.Box.fill()) { mut v =>
+            v.decorative()
+            paint_measures(s, d, bars, lo, hi, c, mut v)
+        }
+        let head = p.rows().to_f32() * ROW
+        let all = bars.len().to_f32() * p.grid
+        v.stack("rows", ui.Box.fill()) { mut v =>
+            v.decorative()
+            for row in 0..p.rows() { paint_box(ui.Rect { x: -1.0, y: row.to_f32() * ROW, w: std.num.min(all - p.x, w) + 1.0, h: ROW }, c.row, c.edge, mut v) }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: head - 1.0, w: std.num.min(all - p.x, w), h: 4.0 }, fill: rgb(0x969696) })
+            for col in lo..hi {
+                if col > 0 && (col + 1) % p.number_step() != 0 { continue }
+                let m = d.editor.s().measure(bars[col])
+                let text = if m.irregular { "( )" } else { "${m.no + 1}" }
+                let font = ui.Font.sized(NUMBER_SIZE, ui.FACE_REGULAR)
+                let wide = v.measure_text(text, font)
+                let x = col.to_f32() * p.grid + (p.grid - wide) / 2.0
+                if x + wide + MARGIN / 2.0 > all { continue }
+                let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x: x - p.x, y: head - ROW + 4.0, w: wide + 4.0, h: ROW - 8.0 }, color: rgb(c.number), font })
+            }
+        }
+        let under: Option<u64> = if p.over is .Some((x, y)) { place_at(places, x + p.x, y) } else { .None }
+        // Each lies over those before it, and the one under the pointer over all.
+        for i in 0..places.len() { if under != .Some(i) { draw_fact(i, d, facts[places[i].fact], places[i], p.x, w, c, false, mut v) } }
+        if under is .Some(i) { draw_fact(places.len(), d, facts[places[i].fact], places[i], p.x, w, c, true, mut v) }
+        if p.lasso is .Some(r) {
+            v.stack("lasso", ui.Box.fill()) { mut v =>
+                v.decorative()
+                let at = ui.Rect { x: r.x - p.x, y: r.y - p.y, ..r }
+                let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(0x0000FF).with_alpha(0.196) })
+                paint_frame(at, 2.0, rgb(0x0000FF), mut v)
+            }
+        }
+        let hits = [(places[i], facts[places[i].fact].on, facts[places[i].fact].col) for i in 0..places.len()]
+        v.on_input { move e =>
+            let x = e.x + p.x
+            match e.kind {
+                .Down { button, .. } if button is .Right || e.mods.ctrl => if e.y < head { .Send(.Timeline { msg: .Menu { x: e.rect.x + e.x, y: e.rect.y + e.y, staves: false } }) } else { .Take }
+                .Down { button, .. } if button is .Left => {
+                    let found: Option<(Place, Topic, u64)> = .None
+                    for h in hits { if e.y < head && h.0.holds(x, e.y) { found = .Some(h) } }
+                    let col = if found is .Some(h) { h.2 } else { (ui.nonneg_f32(x) / p.grid).to_u64() }
+                    .Send(.Timeline { msg: .Press { x: e.x, y: e.y, mods: e.mods, col, on: if found is .Some(h) { .Some(h.1) } else { .None } } })
+                }
+                .Move => .Send(.Timeline { msg: .Over { x: e.x, y: e.y, shift: e.mods.shift } })
+                .Up { .. } | .Cancel => .Send(.Timeline { msg: .LetGo })
+                .Leave => .Send(.Timeline { msg: .Away })
+                .Wheel { dx, dy, .. } => .Send(.Timeline { msg: if e.mods.cmd || e.mods.ctrl { .Zoom { up: dy > 0.0, x: e.x } } else if e.mods.shift && dx == 0.0 { .Scroll { dx: dy, dy: 0.0 } } else { .Scroll { dx, dy } } })
+                _ => .Pass
+            }
+        }
+        v.describe(0, "Measures")
+    }
+}
+
+fn Place.holds(p: Place, x: f32, y: f32) -> bool { x >= p.x && x < p.x + p.w && y >= p.row.to_f32() * ROW && y < (p.row + 1).to_f32() * ROW }
+
+/// The last of the places at a point: it lies over the others.
+fn place_at(places: [Place], x: f32, y: f32) -> Option<u64> {
+    let out: Option<u64> = .None
+    for i in 0..places.len() { if places[i].holds(x, y) { out = .Some(i) } }
+    out
+}
+
+priv fn draw_fact(ix: u64, d: Doc, f: Fact, at: Place, scroll: f32, w: f32, c: TimelineColors, over: bool, mut v: ui.View<Msg>) {
+    if at.x + at.w < scroll || at.x > scroll + w { return }
+    v.stack_ix(ix, ui.Box.fill()) { mut v =>
+        v.decorative()
+        let r = ui.Rect { x: at.x - scroll, y: at.row.to_f32() * ROW, w: at.w, h: ROW }
+        paint_box(r, if d.has_topic(f.on) { c.chosen } else if over { c.ground } else { c.fact }, c.fact_edge, mut v)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.x + r.w - 1.0, w: 1.0, ..r }, fill: rgb(c.fact_edge) })
+        let ink = rgb(if over { c.name } else { c.fact_text })
+        if f.line is .Some(ty) {
+            // Narrower ones are only a box.
+            if at.w == BAR_W { for x in line_strokes(ty) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: r.x + 2.0 + x.x, y: r.y + 3.0 + x.y, w: x.w, h: x.h }, fill: ink }) } }
+        } else { paint_words(fitted(f.text, at.w - MARGIN + 0.5, mut v), r.x + MARGIN / 2.0, r.y, ink, mut v) }
+    }
+}
+
+/// Whether what a fact is about is selected.
+fn Doc.has_topic(d: Doc, topic: Topic) -> bool {
+    match topic {
+        .Nothing => false
+        .Item(id) => d.has_marked(id)
+        .Segment(seg) => {
+            for t in 0..d.editor.s().ntracks() { if d.has_marked(d.editor.s().el(seg, t)) { return true } }
+            false
+        }
+        .Lines { bar, seg } => {
+            for e in d.pages.layout.bars[bar].els { if e.kind is .BarLine && e.seg == seg && d.has_marked(e.item) { return true } }
+            false
+        }
+    }
+}
+
+priv fn Doc.has_marked(d: Doc, id: ms_score.ItemId) -> bool { id.ok() && (d.pages.marked.get_cloned(id.index()) ?? false) }
+
+priv fn paint_frame(r: ui.Rect, w: f32, color: ui.Color, mut v: ui.View<Msg>) {
+    for at in [ui.Rect { h: w, ..r }, ui.Rect { y: r.y + r.h - w, h: w, ..r }, ui.Rect { w, ..r }, ui.Rect { x: r.x + r.w - w, w, ..r }] { let _ = v.paint_rect(ui.PaintRect { at, fill: color }) }
+}
+
+/// The squares of measures `lo` up to `hi`, neighbors alike in one piece, with lines between them.
+priv fn paint_measures(s: App, d: Doc, bars: [ms_score.ItemId], lo: u64, hi: u64, c: TimelineColors, mut v: ui.View<Msg>) {
+    let p: view TimelinePanel = s.timeline
+    let score: view ms_score.Score = d.editor.s()
+    let top = p.rows().to_f32() * ROW + DIVIDE - p.y
+    let chosen = d.chosen_in(bars, lo, hi)
+    let wide = hi - lo
+    let first = (ui.nonneg_f32(p.y) / ROW).to_u64()
+    let end = std.num.min(score.staves.len(), first + (TIMELINE_H / ROW).to_u64() + 1)
+    for staff in first..end {
+        let y = top + staff.to_f32() * ROW
+        let from = lo
+        let color: u32 = 0
+        for col in lo..=hi {
+            let next: u32 = if col == hi { 0 } else {
+                let plain = if has_music(score, bars[col], staff) { c.full } else { c.empty }
+                if chosen[(col - lo) + staff * wide] { blued(plain, s.prefs.dark) } else { plain }
+            }
+            if next == color { continue }
+            if col > from { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: from.to_f32() * p.grid - p.x, y, w: (col - from).to_f32() * p.grid, h: ROW }, fill: rgb(color) }) }
+            from = col
+            color = next
+        }
+    }
+    let (left, right) = (lo.to_f32() * p.grid - p.x, hi.to_f32() * p.grid - p.x)
+    for staff in first..=end { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: left, y: top + staff.to_f32() * ROW, w: right - left, h: 1.0 }, fill: rgb(c.ground) }) }
+    for col in lo..=hi { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: col.to_f32() * p.grid - p.x, y: top + first.to_f32() * ROW, w: 1.0, h: (end - first).to_f32() * ROW }, fill: rgb(c.ground) }) }
+    // Around what is selected.
+    let range = d.editor.view.sel.is_range()
+    let (thick, edge) = if range { (3.0f32, rgb(0x0000FF)) } else { (1.0f32, rgb(0x000000)) }
+    for staff in first..end {
+        let y = top + staff.to_f32() * ROW
+        for i in 0..wide {
+            if !chosen[i + staff * wide] { continue }
+            let x = (lo + i).to_f32() * p.grid - p.x
+            let half = thick / 2.0
+            if staff == 0 || !chosen[i + (staff - 1) * wide] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - half, y: y - half, w: p.grid + thick, h: thick }, fill: edge }) }
+            if staff + 1 == score.staves.len() || !chosen[i + (staff + 1) * wide] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - half, y: y + ROW - half, w: p.grid + thick, h: thick }, fill: edge }) }
+            if i == 0 || !chosen[i - 1 + staff * wide] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - half, y: y - half, w: thick, h: ROW + thick }, fill: edge }) }
+            if i + 1 == wide || !chosen[i + 1 + staff * wide] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x + p.grid - half, y: y - half, w: thick, h: ROW + thick }, fill: edge }) }
+        }
+    }
+}
+
+/// Whether a staff has notes or repeats of measures in a measure.
+fn has_music(s: ms_score.Score, m: ms_score.ItemId, staff: u64) -> bool {
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        for t in staff * ms_score.VOICES..(staff + 1) * ms_score.VOICES {
+            let x = s.el(seg, t)
+            if x.ok() && s.kind(x) is .Chord | .MeasureRepeat { return true }
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    false
+}
+
+/// Measures and staves that are selected, from the first up to the one after the last.
+@derive(Copy, Eq)
+struct Chosen { from: u64, to: u64, staff: u64, staff_end: u64 }
+
+/// What is selected (`Timeline::drawSelection`).
+fn Doc.chosen(d: Doc, bars: [ms_score.ItemId]) -> Vec<Chosen> {
+    let s: view ms_score.Score = d.editor.s()
+    let sel: view ms_edit.Selection = d.editor.view.sel
+    let out: Vec<Chosen> = []
+    if sel.is_range() {
+        let (from, to) = (bars.len(), 0u64)
+        for col in 0..bars.len() {
+            let m = s.measure(bars[col])
+            if m.tick.add(m.ticks) <= sel.from || m.tick >= sel.to { continue }
+            from = std.num.min(from, col)
+            to = col + 1
+        }
+        if from < to { out.push(Chosen { from, to, staff: sel.staff, staff_end: std.num.min(sel.staff_end, s.staves.len()) }) }
+        return out
+    }
+    for id in sel.items {
+        if s.kind(id) is .InstrumentName | .Vbox | .Hbox | .Text | .Tie | .Slur | .HammerOnPullOff | .TempoText | .Keysig | .Timesig | .RehearsalMark | .Jump | .Marker | .BarLine { continue }
+        let m = s.measure_at(s.tick(id))
+        if !m.ok() { continue }
+        let (col, staff) = (s.measure(m).ordinal.to_u64(), s.staff_of(id))
+        if col < bars.len() && staff < s.staves.len() { out.push(Chosen { from: col, to: col + 1, staff, staff_end: staff + 1 }) }
+    }
+    out
+}
+
+/// For each staff that is shown, the measures from `lo` up to `hi` with something selected.
+fn Doc.chosen_in(d: Doc, bars: [ms_score.ItemId], lo: u64, hi: u64) -> Vec<bool> {
+    let wide = hi - lo
+    let out: Vec<bool> = Vec.filled(wide * d.editor.s().staves.len(), false)
+    for x in d.chosen(bars) {
+        for staff in x.staff..x.staff_end {
+            if !d.shows_staff(staff) { continue }
+            for col in std.num.max(x.from, lo)..std.num.max(std.num.min(x.to, hi), std.num.max(x.from, lo)) { out[(col - lo) + staff * wide] = true }
+        }
+    }
+    out
+}
+
+/// Scrolls to what is selected if that changed (`Timeline::changeSelection`).
+fn App.follow_timeline(mut s: App) {
+    if !s.panels.timeline { return }
+    let now = (s.docs[s.active].shown_id(), s.docs[s.active].pages.picks)
+    if s.timeline.seen == .Some(now) { return }
+    s.timeline.seen = .Some(now)
+    s.hold_timeline()
+    let spans = s.docs[s.active].chosen(measures_of(s.docs[s.active].editor.s()))
+    if spans.is_empty() || s.timeline.from.is_some() { return }
+    let all = spans[0]
+    for x in spans { all = Chosen { from: std.num.min(all.from, x.from), to: std.num.max(all.to, x.to), staff: std.num.min(all.staff, x.staff), staff_end: std.num.max(all.staff_end, x.staff_end) } }
+    let w = s.grid_w()
+    let (grid, room) = (s.timeline.grid, TIMELINE_H - DIVIDE - s.timeline.rows().to_f32() * ROW)
+    s.timeline.x = shown_from(s.timeline.x, w, all.from.to_f32() * grid, all.to.to_f32() * grid)
+    s.timeline.y = shown_from(s.timeline.y, room, all.staff.to_f32() * ROW, all.staff_end.to_f32() * ROW)
+    s.hold_timeline()
+}
+
+/// Where to scroll to so that what goes from `a` to `z` shows, its start if there is no room for all.
+fn shown_from(at: f32, room: f32, a: f32, z: f32) -> f32 { std.num.min(std.num.max(at, z - room), a) }
