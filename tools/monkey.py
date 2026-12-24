@@ -117,6 +117,9 @@ def main():
         sys.exit(__doc__)
     first, last, length = map(int, args[:3])
     scores = sorted(args[3:])
+    for x in scores:
+        if not os.path.exists(x):
+            sys.exit(f'no such score: {x}')
     codes = actions(audit)
     found = {}
     for seed in range(first, last):
