@@ -7,9 +7,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <unistd.h>
-
-// Message kinds; mirrored by `HostMsg.decode` in host.blood.
-enum { MSG_ACTION = 1, MSG_OPEN = 2, MSG_SAVE = 3, MSG_ALERT = 4, MSG_ZOOM = 5, MSG_RECENT = 6, MSG_PICK = 7 };
+#include "post.h"
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableArray<NSData *> *g_queue;
@@ -17,7 +15,7 @@ static int g_pipe[2] = { -1, -1 };
 static bool g_text_focus = false;
 static id g_magnify_monitor;
 
-static void post(uint8_t kind, const void *bytes, size_t len) {
+void studio_post(uint8_t kind, const void *bytes, size_t len) {
     NSMutableData *d = [NSMutableData dataWithBytes:&kind length:1];
     [d appendBytes:bytes length:len];
     pthread_mutex_lock(&g_mu);
@@ -28,7 +26,7 @@ static void post(uint8_t kind, const void *bytes, size_t len) {
 
 static void post_str(uint8_t kind, NSString *s) {
     NSData *d = [s dataUsingEncoding:NSUTF8StringEncoding];
-    post(kind, d.bytes, d.length);
+    studio_post(kind, d.bytes, d.length);
 }
 
 static NSString *str(const uint8_t *p, uint64_t n) {
@@ -41,11 +39,11 @@ static NSString *str(const uint8_t *p, uint64_t n) {
 @implementation StudioTarget
 - (void)pick:(NSMenuItem *)item {
     uint16_t action = (uint16_t)item.tag;
-    post(MSG_ACTION, &action, 2);
+    studio_post(MSG_ACTION, &action, 2);
 }
 - (void)popped:(NSMenuItem *)item {
     uint16_t action = (uint16_t)item.tag;
-    post(MSG_PICK, &action, 2);
+    studio_post(MSG_PICK, &action, 2);
 }
 - (void)recent:(NSMenuItem *)item { post_str(MSG_RECENT, item.representedObject); }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
@@ -84,7 +82,7 @@ int32_t studio_host_start(void) {
         NSView *v = e.window.contentView;
         NSPoint p = [v convertPoint:e.locationInWindow fromView:nil];
         float m[3] = { (float)e.magnification, (float)p.x, (float)(v.isFlipped ? p.y : v.bounds.size.height - p.y) };
-        post(MSG_ZOOM, m, sizeof m);
+        studio_post(MSG_ZOOM, m, sizeof m);
         return nil;
     }];
     return g_pipe[0];
@@ -224,7 +222,7 @@ void studio_save_panel(const uint8_t *path, uint64_t path_len, const uint8_t *ex
     present_panel(panel, ^(NSModalResponse r) {
         NSMutableData *d = [NSMutableData dataWithBytes:&(uint8_t){ (uint8_t)tag } length:1];
         if (r == NSModalResponseOK) [d appendData:[panel.URL.path dataUsingEncoding:NSUTF8StringEncoding]];
-        post(MSG_SAVE, d.bytes, d.length);
+        studio_post(MSG_SAVE, d.bytes, d.length);
     });
 }
 
@@ -261,7 +259,7 @@ void studio_alert(const uint8_t *title, uint64_t title_len, const uint8_t *text,
     for (NSString *b in [str(buttons, buttons_len) componentsSeparatedByString:@"\n"]) [a addButtonWithTitle:b];
     void (^done)(NSModalResponse) = ^(NSModalResponse r) {
         uint8_t m[2] = { (uint8_t)tag, (uint8_t)(r - NSAlertFirstButtonReturn) };
-        post(MSG_ALERT, m, 2);
+        studio_post(MSG_ALERT, m, 2);
     };
     if (NSApp.keyWindow) [a beginSheetModalForWindow:NSApp.keyWindow completionHandler:done];
     else done([a runModal]);

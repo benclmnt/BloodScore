@@ -48,14 +48,15 @@ void studio_sound_cut(uint64_t turn, uint64_t playing) {
     if (playing) AudioOutputUnitStart(g_unit); else AudioOutputUnitStop(g_unit);
 }
 
-uint32_t studio_sound_write(const float *stereo, uint64_t len) {
+// Queues frames once no more than `most` would wait with them.
+uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
     uint64_t n = len / 2, written = atomic_load_explicit(&g_written, memory_order_relaxed);
     for (int tries = 0;; tries++) {
         uint64_t read = atomic_load_explicit(&g_read, memory_order_acquire), cut = atomic_load(&g_cut);
         if (read < cut) read = cut;
         // Just after a cut the device may still be copying dropped frames; writing over them is
         // no worse than the cut itself.
-        if (written + n - read <= RING) break;
+        if (written + n - read <= (most < RING ? most : RING)) break;
         if (tries == 1000) return 0;
         usleep(2000);
     }

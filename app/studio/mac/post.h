@@ -1,0 +1,10 @@
+// Messages to the UI loop. Kinds are mirrored by `HostMsg.decode` in host.blood.
+#include <stddef.h>
+#include <stdint.h>
+
+enum {
+    MSG_ACTION = 1, MSG_OPEN = 2, MSG_SAVE = 3, MSG_ALERT = 4, MSG_ZOOM = 5, MSG_RECENT = 6, MSG_PICK = 7, MSG_KEY = 8, MSG_DEVICES = 9
+};
+
+// Queues a message and wakes the loop; from any thread, once `studio_host_start` has run.
+void studio_post(uint8_t kind, const void *bytes, size_t len);
