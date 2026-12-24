@@ -34,15 +34,6 @@ priv fn FrameClock.advance(mut clock: FrameClock, tick: i64) fails { Error } {
     clock.tick = tick
 }
 
-// Score timestamps are in microseconds. Include the fractional end of
-// the gate without moving the clock for the next whole tick.
-priv fn FrameClock.timestamp(c: FrameClock, subtick: u16) -> u64 fails { Error } {
-    if subtick >= 1000 { fail .InvalidTime }
-    let offset = (c.phase + c.numerator * subtick.to_u64() / 1000) / c.denominator
-    if c.frame > std.u64.MAX - offset { fail .TooLarge }
-    c.frame + offset
-}
-
 // AbstractEventSequencer starts each export buffer at the sum of the
 // preceding buffers' *truncated* microsecond lengths. FluidSynth::process
 // converts each interval within it to frames separately, in single precision.
@@ -121,7 +112,7 @@ priv fn points(file: ms_midi.File, source: Source = .Midi) -> Vec<Point> fails {
             if e.status == 0xff {
                 let data = track.payload(e)
                 if e.a == 0x21 && data.len() == 1 { port = data[0].to_u16() }
-                if e.a == 0x51 && !file.is_smpte() {
+                if source is .Midi && e.a == 0x51 && !file.is_smpte() {
                     if data.len() != 3 { fail .InvalidTime }
                     let tempo = data[0].to_u32() * 65536 + data[1].to_u32() * 256 + data[2].to_u32()
                     if tempo == 0 { fail .InvalidTime }
@@ -277,15 +268,28 @@ priv fn select_patch(bank: Bank, mut p: Playback, mut patches: Map<u64,u64>, s: 
 }
 
 pub fn Bank.schedule(bank: Bank, file: ms_midi.File, rate: u32, polyphony: u64) -> Playback fails { Error } {
-    bank.schedule_events(file, AudioOptions { rate, polyphony }, .Midi)?
+    bank.schedule_events(file, AudioOptions { rate, polyphony }, .Midi, ms_score.RepeatList {}, ms_score.TempoMap {})?
 }
 
-fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, source: Source) -> Playback fails { Error } {
+// arrangementutils.h::timestampFromTicks. A pause is already part of
+// the unwound timeline, including the final-pass-only section breaks.
+priv fn score_timestamp(timeline: ms_score.RepeatList, tempo: ms_score.TempoMap, e: Point) -> u64 fails { Error } {
+    if e.subtick >= 1000 || e.tick < 0 || e.tick > std.i32.MAX.to_i64() { fail .InvalidTime }
+    let tick = e.tick.to_i32()
+    let seconds = timeline.seconds(tempo, tick)
+    if e.subtick != 0 {
+        let rate = tempo.tempo(timeline.written(tick)) * tempo.speed * ms_score.DIVISION.to_f64()
+        seconds += e.subtick.to_f64() / (1000.0 * rate)
+    }
+    if !(seconds >= 0.0 && seconds < std.u64.MAX.to_f64() / 1000000.0) { fail .InvalidTime }
+    (seconds * 1000000.0).to_u64()
+}
+
+fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, source: Source, timeline: ms_score.RepeatList, tempo: ms_score.TempoMap) -> Playback fails { Error } {
     let rate = options.rate
     let polyphony = options.polyphony
     if rate == 0 { fail .InvalidTime }
-    let resolution = if source is .Score { 1000000u32 } else { rate }
-    let clock = frame_clock(file, resolution)?
+    let clock = frame_clock(file, rate)?
     let sequences = Vec.filled(if source is .Score { 256u64 } else { 0 }, SequenceClock {})
     let reorder = false
     if polyphony == 0 { fail .TooManyChannels }
@@ -294,12 +298,13 @@ fn Bank.schedule_events(bank: Bank, file: ms_midi.File, options: AudioOptions, s
     let expression = if source is .Score { NATURAL_EXPRESSION } else { 127 }
     let states = Vec.filled(256, Setup { expression })
     for e in points(file, source)? {
-        clock.advance(e.tick)?
-        if e.tempo != 0 { clock.numerator = resolution.to_u64() * e.tempo.to_u64(); continue }
+        if source is .Midi { clock.advance(e.tick)? }
+        if e.tempo != 0 { clock.numerator = rate.to_u64() * e.tempo.to_u64(); continue }
         let ch = e.channel
         let i = ch.to_u64()
         let frame = if source is .Score {
-            let at = sequences[e.sequence.to_u64()].schedule(clock.timestamp(e.subtick)?, rate)?
+            let timestamp = score_timestamp(timeline, tempo, e)?
+            let at = sequences[e.sequence.to_u64()].schedule(timestamp, rate)?
             // Independent tracks can land on opposite sides of a quantum.
             if !p.commands.is_empty() && at < p.commands[p.commands.len() - 1].frame { reorder = true }
             at
