@@ -13,7 +13,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import ASSETS, cascade, is_text_face
+from symbol_cascade import ASSETS, HAN, cascade, is_text_face
 
 
 def lookups(font, table, features, scripts=None):
@@ -612,6 +612,7 @@ def generate(module, fonts, pack, signed):
     slanted = []
     size_decorations = {}
     tracks = defaultdict(list)
+    han = {}
     # QRawFont supplies a few aliases even without a cmap entry. Infer
     # their ASCII equivalents, checking consistency across all faces.
     aliases = defaultdict(list)
@@ -719,6 +720,19 @@ def generate(module, fonts, pack, signed):
             masks = conic_winding(font, raw, pack, cmap)
             if masks:
                 conics.append((font['head'].checkSumAdjustment, font.reader.tables['glyf'].length, masks))
+        if fallback and HAN.start in cmap:
+            # Dense BMP ideographs: row = scalar - HAN.start. There are
+            # no pair offsets; all five signed design metrics fit 12 bits.
+            ideographs = [c for c in HAN if c in cmap]
+            assert ideographs == list(HAN[:len(ideographs)]) and len(ideographs) < 0x8000
+            rows = []
+            for c in ideographs:
+                g = cmap.pop(c)
+                gid = font.getGlyphID(g)
+                box = raw.boundingRect(gid)
+                metrics = (font['hmtx'][g][0], box.x(), -box.bottom(), box.width(), box.height())
+                rows.append(pack(gid, 3) + ''.join(signed(n, 2, 1) for n in metrics))
+            han[ident] = ''.join(rows)
         for c in (() if fallback else (0xa0, 0x2010, 0x2011, 0xa789)):
             if c not in cmap:
                 glyph, = raw.glyphIndexesForString(chr(c))
@@ -765,6 +779,7 @@ def generate(module, fonts, pack, signed):
         # Keep glyph 0 outside the cmap. It is used for rendering and
         # advance only after fallback fails, never for inFont queries.
         entries.append((0, font.getGlyphName(0)))
+        assert len(entries) < 0x8000  # high bit reserved for dense ideographs
         # Preserve class sharing: FreeSerif has tens of thousands of pairs
         # but very few distinct rows. Skip searching at all for empty rows.
         rows = defaultdict(list)
@@ -864,12 +879,17 @@ def generate(module, fonts, pack, signed):
             lines.append(f'        {i} => {member},')
     lines += ['        _ => 0', '    }', '}']
     lines += cascade_lines
+    lines += ['priv fn han_data(index: u8) -> str {', '    match index {']
+    for ident, data in han.items():
+        lines.append(f'        {ident} => r"{data}",')
+    lines += ['        _ => ""', '    }', '}']
     lines.append(f'priv const KANA_PAIRS: str = r"{"".join(kana_pairs)}"')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
     lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])
     lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
-              'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {']
+              'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {',
+              '    if code >= HAN_START && code < HAN_END { return han_engine(primary, code) }']
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
         condition = ' || '.join(f'(code >= {hex(a)} && code <= {hex(b)})' for a, b in blocks)
         lines.append(f'    if {condition} {{ return fallback_row(code, {i}, FACE_{i}, {faces[i][3]}) }}')

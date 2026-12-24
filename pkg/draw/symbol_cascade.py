@@ -21,6 +21,7 @@ SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 KANA = (range(0x3001, 0x3100), range(0xff01, 0xffa0))
+HAN = range(0x4e00, 0xa000)
 BLOCKS = (*ALPHABETS, PUNCTUATION[1], SYMBOLS[1], *KANA)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -159,6 +160,14 @@ def cascade(mscore, paths, fallbacks):
                 if name in known and known[name] != i // 4 and any(code in block for block in BLOCKS):
                     borrowed.add(name)
                 selected[name].add(code)
+    # Probe the original unified ideographs across the block; Songti
+    # and Kaiti stop at U+9FA5, while PingFang covers the full block.
+    han = defaultdict(list)
+    samples = range(HAN.start, 0x9fa6, 83)
+    for i, row in probe(mscore, primary, [samples], ('Lo',)):
+        name, = {n for c, names in row.items() if c in samples for n in names}
+        han[name].append(i)
+        selected[name].update(HAN)
     # MusicSymbolText families without a Latin alphabet still get ASCII
     # in old ScoreText labels. Probe separately: e.g. the '-' destination
     # from a figure dash above must not affect the literal ASCII hyphen.
@@ -190,7 +199,10 @@ def cascade(mscore, paths, fallbacks):
         recover_aliases(choices, font, name, selected[name])
         index[name] = len(paths)
         members[len(paths)] = (member, selected[name])
-        bold = font['head'].macStyle & 1 or ('OS/2' in font and font['OS/2'].usWeightClass >= 600)
+        # STKaiti's bold member advertises macStyle=0 and weight 400;
+        # CoreText still recognizes the named style as a real bold face.
+        bold = (font['head'].macStyle & 1 or ('OS/2' in font and font['OS/2'].usWeightClass >= 600)
+                or font['name'].getBestSubFamilyName() in ('Bold', 'Bold Italic'))
         italic = font['head'].macStyle & 2
         paths.append((font['name'].getBestFamilyName(), 'true' if bold else '', 'true' if italic else '', file))
     rows = defaultdict(list)
@@ -236,4 +248,12 @@ def cascade(mscore, paths, fallbacks):
     lines += ['        _ => return (0, 0)', '    }',
               f'    let engine = row.byte((code - {ASCII.start}).to_u64()) - {bias}',
               '    if engine == 0 { return (0, 0) }', '    outline_row(engine - 1, code)', '}']
+    lines += [f'priv const HAN_START: u32 = {hex(HAN.start)}', f'priv const HAN_END: u32 = {hex(HAN.stop)}',
+              'priv fn han_engine(primary: u8, code: u32) -> (u8, u16) {', '    let index: u8 = match primary {']
+    for name, keys in han.items():
+        if name in index:
+            lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
+    lines += ['        _ => return (0, 0)', '    }', '    let row = code - HAN_START',
+              '    if row.to_u64() * HAN_BYTES >= han_data(index).len() { return (0, 0) }',
+              '    (FIRST_OUTLINE + index, HAN_ROW + row.to_u16())', '}']
     return members, lines, sorted(index.values())
