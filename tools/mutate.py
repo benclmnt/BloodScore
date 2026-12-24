@@ -156,6 +156,7 @@ def hidden(s):
     found = [x for m in s.measures for v in m.findall("voice") for x in v if x.tag in ("Rest", "Clef", "KeySig", "TimeSig", "Dynamic", "StaffText", "Harmony", "Fermata")] + [n for _, c in s.chords for n in c.findall("Note")]
     if not found: raise LookupError
     s.r.choice(found).insert(0, el("<visible>0</visible>"))
+def hidden_chord(s): s.chord()[1].insert(0, el("<visible>0</visible>"))
 def offset(s):
     found = [x for m in s.measures for v in m.findall("voice") for x in v if x.tag in ("Rest", "Chord", "Dynamic", "StaffText", "Harmony", "Tempo", "Fermata") and x.find("offset") is None]
     if not found: raise LookupError
@@ -186,7 +187,7 @@ def barline(s):
         ms = st.findall("Measure")[at]; ms.find("voice").append(el("<BarLine><subtype>%s</subtype></BarLine>" % k))
 
 KINDS = {f.__name__: f for f in (pitch, rest, articulation, ornament, fermata, stem, accidental, note, dynamic, text, harmony, fingering, lyrics, breath, clef, grace, beam,
-                                 small, tremolo, arpeggio, slur, hidden, offset, voice2, linebreak, spacer, stretch, width, barline)}
+                                 small, tremolo, arpeggio, slur, hidden, hidden_chord, offset, voice2, linebreak, spacer, stretch, width, barline)}
 
 
 def variants(seed, count, kinds, out):
