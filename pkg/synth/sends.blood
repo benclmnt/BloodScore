@@ -2,67 +2,106 @@ namespace ms_synth
 
 // ProjectAudioSettings::read identifies each track by (partId,
 // instrumentId), not by its position in the mixer or in the score.
-priv struct SavedSend { part: u64, instrument: str, amount: f32 }
+@derive(Copy)
+pub struct TrackMix {
+    pub gain: [f32; 2] = [1.0; 2]
+    pub send: f32 = REVERB_SEND
+    pub mute: bool = false
+    priv solo: bool = false
+}
 
-priv fn saved_send(track: std.json.Cursor) -> SavedSend fails { std.json.Bad } {
-    let part = std.num.parse_u64(track.field("partId")?.as_str()?) ?? std.u64.MAX
-    let instrument = track.field("instrumentId")?.as_str()?
-    let send = track.field("out")?.field("auxSends")?.index(0)?
-    let amount = if send.bool_or("active", false)? { std.num.clamp(send.f64_or("signalAmount", 0.0)?, 0.0, 1.0).to_f32() } else { 0.0 }
-    SavedSend { part, instrument: move instrument, amount }
+priv struct SavedStrip { part: u64, instrument: str, strip: TrackMix }
+
+// MixerChannel::process and Mixer::completeOutput apply the same fader
+// law after effects. Balance is linear, not the SF2 equal-power pan.
+priv fn fader(out: std.json.Cursor) -> [f32; 2] fails { std.json.Bad } {
+    let db = std.num.clamp(out.f64_or("volumeDb", 0.0)?, -100.0, 12.0).to_f32()
+    let b = std.num.clamp(out.f64_or("balance", 0.0)?, -1.0, 1.0).to_f32()
+    let gain = std.f32.pow(10.0, db / 20.0)
+    [gain * (1.0 - b), gain * (1.0 + b)]
+}
+
+priv fn saved_strip(track: std.json.Cursor) -> TrackMix fails { std.json.Bad } {
+    let strip = TrackMix {}
+    if track.get_field("out")? is .Some(out) {
+        strip.gain = fader(out)?
+        if out.get_field("auxSends")? is .Some(sends) && (try sends.index(0)) is .Ok(send) {
+            strip.send = if send.bool_or("active", false)? { std.num.clamp(send.f64_or("signalAmount", 0.0)?, 0.0, 1.0).to_f32() } else { 0.0 }
+        }
+    }
+    if track.get_field("soloMuteState")? is .Some(state) {
+        strip.mute = state.bool_or("mute", false)?
+        strip.solo = state.bool_or("solo", false)?
+    }
+    strip
 }
 
 // PlaybackController::addAuxTrack creates Muse Reverb only when the
 // project has no saved aux 0. Mixer::writeTrackToAuxBuffers skips an
 // explicitly empty FX chain, even if all tracks have active sends.
-priv fn empty_aux(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+priv fn aux_mix(root: std.json.Cursor) -> TrackMix fails { std.json.Bad } {
     let aux = root.field("aux")?.index(0)?
-    let .Some(out) = aux.get_field("out")? else { return true }
-    let .Some(chain) = out.get_field("fxChain")? else { return true }
-    chain.next_field()?.is_none()
+    let disabled = TrackMix { gain: [0.0; 2] }
+    let .Some(out) = aux.get_field("out")? else { return disabled }
+    let .Some(chain) = out.get_field("fxChain")? else { return disabled }
+    if chain.next_field()?.is_none() { return disabled }
+    saved_strip(aux)?
 }
 
-priv fn project_sends(root: std.json.Cursor) -> Vec<SavedSend> fails { std.json.Bad } {
+priv fn saved_track(track: std.json.Cursor) -> SavedStrip fails { std.json.Bad } {
+    let part = std.num.parse_u64(track.field("partId")?.as_str()?) ?? std.u64.MAX
+    SavedStrip { part, instrument: track.field("instrumentId")?.as_str()?, strip: saved_strip(track)? }
+}
+
+priv fn project_strips(root: std.json.Cursor) -> Vec<SavedStrip> fails { std.json.Bad } {
     let tracks = root.field("tracks")?
-    let sends: Vec<SavedSend> = []
+    let strips: Vec<SavedStrip> = []
     while tracks.next_elem()? is .Some(track) {
-        if (try saved_send(track)) is .Ok(send) { sends.push(move send) }
+        if (try saved_track(track)) is .Ok(saved) { strips.push(move saved) }
     }
-    sends
+    strips
 }
 
-priv fn send_for(sends: [SavedSend], part: u64, instrument: str) -> f32 {
-    for send in sends {
-        if send.part == part && send.instrument == instrument { return send.amount }
+priv fn strip_for(strips: [SavedStrip], part: u64, instrument: str) -> TrackMix {
+    for entry in strips {
+        if entry.part == part && entry.instrument == instrument { return entry.strip }
     }
-    REVERB_SEND
+    TrackMix {}
 }
 
-/// Apply the project's first (Muse Reverb) aux sends to the SoundFont
-/// fallback as well. Empty or absent sends use the instrument default.
+/// Apply project mixer settings in Score.midi_slots order. Resolve solos
+/// only after matching up existing tracks: a stale track or the metronome
+/// must never silence the score (PlaybackController::updateSoloMuteStates).
 pub fn AudioOptions.project(score: ms_score.Score, rate: u32, data: [u8]) -> AudioOptions {
     let options = AudioOptions { rate }
     if data.is_empty() { return options }
     let root = std.json.Cursor.new(data)
-    if empty_aux(root) ?? false { options.reverb_send = 0.0; return options }
-    let sends = project_sends(root) ?? []
-    if sends.is_empty() { return options }
+    if (try root.field("master")) is .Ok(master) { options.master = fader(master) ?? [1.0; 2] }
+    options.aux_mix = aux_mix(root) ?? TrackMix {}
+    if options.aux_mix.gain == [0.0; 2] { options.reverb_send = 0.0 }
+    let saved = project_strips(root) ?? []
+    if saved.is_empty() { return options }
+    let lanes: Vec<TrackMix> = []
     for part in score.parts {
-        let first = options.sends.len()
-        if part.instruments.is_empty() { options.sends.push(REVERB_SEND) }
+        let first = lanes.len()
+        if part.instruments.is_empty() { lanes.push(TrackMix {}) }
         for entry in part.instruments {
-            let amount = send_for(sends, part.id, entry.value.id)
-            for _ in 0..std.num.max(1u64, entry.value.channels.len()) { options.sends.push(amount) }
+            let strip = strip_for(saved, part.id, entry.value.id)
+            for _ in 0..std.num.max(1u64, entry.value.channels.len()) { lanes.push(strip) }
         }
-        // PlaybackModel::chordSymbolsTrackId is a separate mixer track,
-        // even when the notes and their symbols both use a piano.
         if ms_midi.harmony_channel(part) is .Some(i) {
-            options.sends[first + i] = send_for(sends, part.id, "chord_symbols")
+            lanes[first + i] = strip_for(saved, part.id, "chord_symbols")
         }
     }
+    let solo = for strip in lanes { if strip.solo { break true } } else { false }
+    for strip in mut lanes {
+        if solo && !strip.solo { strip.mute = true }
+        if options.reverb_send == 0.0 { strip.send = 0.0 }
+    }
+    options.tracks = move lanes
     options
 }
 
-fn AudioOptions.send(o: AudioOptions, lane: u16) -> f32 {
-    std.num.clamp(o.sends.get(lane.to_u64()) ?? o.reverb_send, 0.0, 1.0)
+fn AudioOptions.track_mix(o: AudioOptions, lane: u16) -> TrackMix {
+    o.tracks.get(lane.to_u64()) ?? TrackMix { send: o.reverb_send }
 }
