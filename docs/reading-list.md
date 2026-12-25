@@ -60,6 +60,15 @@ rewarding first.
 - **PNG row filters** (`png_filter.blood`): predicting each byte from its neighbours (Paeth predictor) before compressing.
 - **PDF internals** (`pdf.blood`): objects, cross-reference table, CID fonts and ToUnicode maps. Read: the PDF 1.7 spec, or
   "PDF Explained" (John Whitington).
+- **Faster and parallel DEFLATE** (where PNG export's time goes: ~51% deflate, 25% raster, 12% filter on a 1200 dpi page).
+  Parallel: pigz (Mark Adler: 128 KB blocks primed with the previous 32 KB, different bytes from zlib); Klein & Wiseman,
+  "Parallel Lempel-Ziv Coding" (2005). Same format, faster: zlib-ng (its compat mode keeps zlib's choices: the model for a
+  byte-exact speed-up), Cloudflare's zlib fork (SIMD longest_match), libdeflate (Eric Biggers: near-optimal parsing, whole
+  buffers), Intel ISA-L igzip. PNG only: fpng (Rich Geldreich) and fpnge (Luca Versari): 10-30x libpng with RLE matches,
+  precomputed Huffman tables and SIMD filters. GPU: Ozsoy & Swany, CULZSS (2011); Patel et al. (2012); Sitaridi et al.,
+  Gompresso (ICPP 2016); Weissenberger & Schmidt, parallel Huffman decoding (2018). Successors: Zstandard (RFC 8878),
+  Brotli (RFC 7932). Why byte-exact rules out pigz-style splitting within a page: zlib's every choice depends on all the
+  input before it, so we can only make the same choices faster (and go wide across pages).
 
 ## Sound
 
