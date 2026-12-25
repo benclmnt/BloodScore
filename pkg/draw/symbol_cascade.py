@@ -25,7 +25,8 @@ SPACES = (*SPACE_WIDTHS, 0x202f, 0x205f, 0x3000)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 DIACRITICS = (range(0x300, 0x370),)
 DIGITS = range(0x30, 0x3a)
-ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES, *DIACRITICS[0], *DIGITS)
+ARABIC_VOWELS = range(0x64b, 0x660)
+ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES, *DIACRITICS[0], *DIGITS, *ARABIC_VOWELS)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
@@ -83,6 +84,9 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
     # without opening a fallback engine before the points are resolved.
     if blocks == DIACRITICS:
         text_input = '\ue1d7' + '\ue1d7'.join(symbols) + script_anchor
+    if blocks == (ARABIC_VOWELS,):
+        # Set the script *before* a point with its own script property.
+        text_input = script_anchor + '\ue1d7' + '\ue1d7'.join(symbols)
     # Probe fi/fl before ff: opening Lucida Grande first would also
     # resolve fi/fl there instead of Studio's Helvetica.
     if blocks == LATIN_FORMS:
@@ -252,6 +256,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # e.g. an Arabic run can pick Noto Nastaliq Urdu for figures.
             for i, row in probe(mscore, music, [[letter], DIGITS], ('Lo', 'Nd')):
                 rows[i].update((c, names) for c, names in row.items() if c in DIGITS)
+        if script in ('HEBREW', 'GREEK', 'CYRILLIC', 'HANGUL', 'HAN'):
+            for i, row in probe(mscore, primary, (ARABIC_VOWELS,), ('Mn',), chr(letter)):
+                rows[i].update((c, names) for c, names in row.items() if c in ARABIC_VOWELS)
         script_items[script] = rows
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
@@ -457,7 +464,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
     lines.append('priv fn item_symbol(code: u32) -> u64 {')
-    for group in (MUSIC_SIGNS, SPACE_WIDTHS, DIACRITICS[0], DIGITS):
+    for group in (MUSIC_SIGNS, SPACE_WIDTHS, DIACRITICS[0], DIGITS, ARABIC_VOWELS):
         lo = hex(group.start)
         lines.append(f'    if code >= {lo} && code < {hex(group.stop)} {{ return (code - {lo}).to_u64() + {ITEM_SYMBOLS.index(group.start)} }}')
     lines.append('    match code {')

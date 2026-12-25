@@ -111,6 +111,37 @@ def collect_pairs(tables, pairs):
     return consume
 
 
+def encoded_ligatures(sub, codes):
+    for first, options in getattr(sub, 'ligatures', {}).items():
+        for lig in options:
+            seq = [first, *lig.Component]
+            if len(seq) >= 2 and all(name in codes for name in seq):
+                yield tuple(codes[name] for name in seq), lig.LigGlyph
+
+
+def latin_ligature_blocks(font, cmap):
+    # Each lookup runs over the whole item before the next starts.
+    # If an earlier match claims the second input to a later pair,
+    # leave the first glyph alone. Encode this as a longer prefix
+    # rather than making a second pass over all Latin text at runtime.
+    active = list(lookups(font, 'GSUB', {'liga'}, {'latn'}))
+    if len(active) < 2:
+        return
+    codes = {name: code for code, name in cmap.items()}
+    earlier = defaultdict(list)
+    for lookup in active:
+        seqs = [key for sub in lookup.SubTable for key, _ in encoded_ligatures(getattr(sub, 'ExtSubTable', sub), codes)]
+        for seq in seqs:
+            if len(seq) == 2:
+                for suffix in earlier[seq[1]]:
+                    candidate = seq[:1] + suffix
+                    # Edwin ffi matches from the start; fffi needs f + ffi.
+                    if not any(candidate[:len(k)] == k for k in earlier[seq[0]]):
+                        yield candidate
+        for seq in seqs:
+            earlier[seq[0]].append(seq)
+
+
 def ligatures(font, cmap, feature='liga'):
     codes = {name: code for code, name in cmap.items()}
     result = {}
@@ -136,12 +167,8 @@ def ligatures(font, cmap, feature='liga'):
             if [g for run in line.glyphRuns() for g in run.glyphIndexes()] == [font.getGlyphID(glyph)]:
                 result[tuple(map(ord, seq))] = glyph
     for sub in subtables(font, 'GSUB', feature):
-        for first, options in getattr(sub, 'ligatures', {}).items():
-            for lig in options:
-                seq = [first, *lig.Component]
-                if len(seq) >= 2 and all(name in codes for name in seq):
-                    key = tuple(codes[name] for name in seq)
-                    result.setdefault(key, lig.LigGlyph)
+        for key, glyph in encoded_ligatures(sub, codes):
+            result.setdefault(key, glyph)
     return result
 
 
@@ -1099,7 +1126,6 @@ def generate(module, fonts, pack, signed):
     # their ASCII equivalents, checking consistency across all faces.
     aliases = defaultdict(list)
     decompose = set()
-    combining = {}
     # Isolates and embeddings affect itemization even without cmap entries.
     bidi_codes = {*range(0x202a, 0x202f), *range(0x2066, 0x206a), 0x2029, 0x061c}
     paths = list(bundled_faces(module, fonts))
@@ -1324,7 +1350,6 @@ def generate(module, fonts, pack, signed):
                 aliases[c].append((cmap, font.getGlyphName(glyph) if glyph else None))
         decompose.update(decompositions(cmap))
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
-        combining.update(classes_for_face)
         if western:
             western_faces.append(ident)
         kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or western or korean_ui or postscript[-1] == HEBREW_UI
@@ -1432,8 +1457,12 @@ def generate(module, fonts, pack, signed):
             offset = offsets[row] | (g in consume)
             data.append(pack(code, 3) + pack(gid, 3) + ''.join(signed(n, 3, 1) for n in values) + pack(offset, 3))
         groups = defaultdict(list)
-        for seq, glyph in sorted(liga.items(), key=lambda kv: -len(kv[0])):
-            groups[seq[:2]].append((seq[2:], idx[glyph]))
+        rules = {seq: idx[glyph] for seq, glyph in liga.items()}
+        if rules:
+            for seq in latin_ligature_blocks(font, cmap):
+                rules[seq] = len(data)  # One past the last metric row: no substitution.
+        for seq, row in sorted(rules.items(), key=lambda kv: -len(kv[0])):
+            groups[seq[:2]].append((seq[2:], row))
         # Binary search two-codepoint prefixes; try longer continuations first.
         prefixes, tails = [], []
         offset = 0
@@ -1477,6 +1506,10 @@ def generate(module, fonts, pack, signed):
             if rules:
                 hebrew_context[rules].append(ident)
         marks = mark_tables(font, pack, signed) if not fallback or hebrew_gpos or arabic_ui else ''
+        if bidi and not fallback:
+            # stack_points uses the mark offset for this test. Don't
+            # silently change Hebrew shaping when adding a primary face.
+            assert bool(marks) == any(lookups(font, 'GPOS', {'mark'}, {'hebr'})), name
         if marks:
             if hebrew or arabic_ui:
                 fallback_marks[ident] = len(blob)
@@ -1664,10 +1697,14 @@ def generate(module, fonts, pack, signed):
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     lines += script_runs(bidi_codes, pack)
     # Nonspacing is a general category, not a combining class; some Mn
-    # have class zero. Include missing points too for GDEF synthesis.
+    # have class zero. Include missing points for ordering and GDEF synthesis.
+    combining = {}
     for c in range(0x40000):
+        value = unicodedata.combining(chr(c))
         if unicodedata.category(chr(c)) == 'Mn':
-            combining[c] = 256 | combining.get(c, 0)
+            value |= 256
+        if value:
+            combining[c] = value
     classes = ''.join(pack(c, 3) + pack(v, 2) for c, v in sorted(combining.items()))
     lines.append(f'priv const COMBINING_CLASSES: str = r"{classes}"')
     parts = ''.join(pack(c, 3) + pack(a, 3) + pack(b, 3) for c, a, b in sorted(decompose))
