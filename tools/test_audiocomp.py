@@ -12,6 +12,7 @@ import unittest
 import audiocomp as comp
 from audio import peaq, visqol
 import numpy as np
+from scipy import signal
 
 
 class Metrics(unittest.TestCase):
@@ -70,6 +71,35 @@ class Metrics(unittest.TestCase):
     def test_visqol_mapping(self):
         self.assertEqual(visqol._mos(np.zeros(32)), 1.)
         self.assertAlmostEqual(visqol._mos(np.ones(32)), 4.732101253042362)
+
+    def test_visqol_window_energy_matches_zero_state_filters(self):
+        n = visqol.WINDOW
+        x = np.zeros(4*n)
+        x[n-100] = .8  # most of this response outlasts the first window
+        x[n:2*n] = np.sin(2*np.pi*55*np.arange(n)/48000)
+        x[2*n:3*n] = np.random.default_rng(71).uniform(-1., 1., n)
+        windows = np.lib.stride_tricks.sliding_window_view(x, n)[::visqol.HOP] * np.hanning(n)
+        energy = np.stack([np.mean(signal.sosfilt(f, windows)**2, axis=1)
+                           for f in visqol._filters()], axis=1)
+        expected = 5*np.log10(np.maximum(energy, 1e-9))
+        np.testing.assert_allclose(visqol._spectrum(x), expected, rtol=0, atol=1e-7)
+
+    def test_visqol_bounded_search_matches_exhaustive(self):
+        # Include an insertion and repeated patch (competing local maxima).
+        ref = np.random.default_rng(7).uniform(0, 40, (180, 32))
+        ref[44:74] = ref[14:44]
+        starts = np.arange(14, len(ref)-31, 30)
+        for deg in (ref, np.roll(ref, 2, axis=0), np.roll(ref, -30, axis=0)):
+            padded = np.pad(deg, ((0, 29), (0, 0)))
+            patches = np.lib.stride_tricks.sliding_window_view(padded, 30, axis=0).swapaxes(1, 2)
+            rows = []
+            bounds = visqol._bounds(ref, padded, starts, 60)
+            for i, (lo, upper) in zip(starts, bounds, strict=True):
+                values = visqol._similarity(ref[i:i+30], patches[lo:lo+len(upper)]).mean(axis=1)
+                self.assertTrue(np.all(upper >= values))
+                rows.append((lo, upper, values))
+            expected, _ = visqol._trace(rows)
+            self.assertEqual([j for _, j, _ in visqol._match(ref, deg, 2)], expected)
 
     @unittest.skipUnless(os.getenv('VISQOL_SPEECH'), 'requires ViSQOL testdata/clean_speech')
     def test_visqol_conformance_333(self):
