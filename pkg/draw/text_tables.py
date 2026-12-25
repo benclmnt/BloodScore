@@ -1154,6 +1154,7 @@ def generate(module, fonts, pack, signed):
     faces = []
     fallback_pairs = []
     fallback_marks = {}
+    fallback_dotless = {}
     fallback_stacking = []
     western_faces = []
     fallback_kern = {}
@@ -1560,6 +1561,8 @@ def generate(module, fonts, pack, signed):
                 blob += item_tables((None, None, skipping), idx, pack)
         if dotless:
             bases, above, skip = dotless
+            if ident in outlines:
+                fallback_dotless[ident] = len(blob)
             context += f', dotless: {len(blob)}'
             blob += pack(len(bases), 1) + pack(len(above), 2) + pack(len(skip), 2)
             blob += ''.join(pack(c, 3) + pack(idx[g], 3) for c, g in sorted(bases.items()))
@@ -1700,14 +1703,11 @@ def generate(module, fonts, pack, signed):
     for rules, ids in hebrew_context.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')
     lines += ['        _ => ""', '    }', '}']
-    lines += ['priv fn fallback_marks(index: u8) -> u64 {', '    match index {']
-    for ident, offset in fallback_marks.items():
-        lines.append(f'        {ident} => {offset},')
-    lines += ['        _ => 0', '    }', '}']
-    lines += ['priv fn fallback_kern_glyphs(index: u8) -> u64 {', '    match index {']
-    for ident, count in fallback_kern.items():
-        lines.append(f'        {ident} => {count},')
-    lines += ['        _ => 0', '    }', '}']
+    for feature, offsets in [('marks', fallback_marks), ('dotless', fallback_dotless), ('kern_glyphs', fallback_kern)]:
+        lines += [f'priv fn fallback_{feature}(index: u8) -> u64 {{', '    match index {']
+        for ident, value in offsets.items():
+            lines.append(f'        {ident} => {value},')
+        lines += ['        _ => 0', '    }', '}']
     stack = ' | '.join(map(str, fallback_stacking))
     lines.append(f'priv fn fallback_stacking(index: u8) -> bool {{ index is {stack} }}')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'

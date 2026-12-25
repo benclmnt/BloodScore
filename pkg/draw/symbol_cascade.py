@@ -17,7 +17,8 @@ from xml.sax.saxutils import escape
 from fontTools.unicodedata import script as unicode_script
 
 ASCII = range(0x21, 0x7f)
-LATIN = range(0xa1, 0x250)
+# Include IPA Extensions: phonetic transcriptions in lyrics and vocal notes.
+LATIN = range(0xa1, 0x2b0)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 MUSIC_SIGNS = range(0x2669, 0x2670)
 SPACE_WIDTHS = range(0x2000, 0x200b)
@@ -226,7 +227,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Likewise, probing compatibility jamo before fullwidth punctuation
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
-    for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
+    # Glottal stop U+0294 and the click letters are uncased (Lo).
+    for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
                                (HEBREW, (*SIGNS, 'Lo', 'Mn')),
                                (LATIN_FORMS, LETTERS), (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
                                (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),
@@ -292,9 +294,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     for group in (choices, *script_items.values()):
         for i, row in group.items():
             for code, names in row.items():
-                # Palatino's Hebrew and music fallback is the regular
-                # Times alias even for synthesized styles.
-                if (code in HEBREW[0] or code in HEBREW_FORMS[0] or code in ITEM_SYMBOLS) and '.TimesFB' in names:
+                # Palatino borrows the regular Times alias for missing
+                # letters and signs even in synthesized styles.
+                if '.TimesFB' in names:
                     names.remove('.TimesFB')
                     names.add('TimesNewRomanPSMT')
                 for name in names:
