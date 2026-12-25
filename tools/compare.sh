@@ -124,8 +124,9 @@ one() {
   local s="$1" name rc ro co mrc=0; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
   [[ "$s" = /* ]] || s="$PWD/$s"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
-  local why; why="$(awk -F'\t' -v h="${name##*_}" -v t="$FMT" '$1 == h && ($2 == "*" || index("," $2 ",", "," t ",")) { print $4 }' "$ROOT/tools/known-defects.txt")"
-  [ -z "$why" ] || { echo "SKIP $name (MuseScore defect: $why)"; return; }
+  # A known MuseScore defect (tools/known-defects.txt): skipped, or compared with the one leeway its entry names.
+  local why relax=""; why="$(defect "${name##*_}")"
+  if [ -n "$why" ]; then relax="${why%%$'\t'*}"; why="${why#*$'\t'}"; [ -n "$relax" ] || { echo "SKIP $name (MuseScore defect: $why)"; return; }; fi
   ro="$(outputs "$REF" "$name")"
   # Warm the shared cache. Rendering every page takes MuseScore long on big scores (goldberg's 119 PNG pages: 12 min), so
   # it gets 30 minutes for those; 5 for the rest, where only a hang (a corrupt file) runs that long.
@@ -174,9 +175,42 @@ one() {
       while IFS= read -r r; do
         c="$CUR/$(basename "$r")"
         [ -f "$c" ] && same "$r" "$c" || { ok=0; [ -f "$c" ] && show_diff "$r" "$c" "$DIFF/$(basename "$r").diff"; }
-      done <<< "$ro" ;;
+      done <<< "$ro"
+      [ $ok = 0 ] && [ -n "$relax" ] && relaxed "$relax" "$name" "$s" "$ro" && ok=3 ;;
   esac
-  case $ok in 1) echo "PASS $name" ;; 2) echo "PASS $name (within $TOL)" ;; *) echo "FAIL $name" ;; esac
+  case $ok in 1) echo "PASS $name" ;; 2) echo "PASS $name (within $TOL)" ;; 3) echo "PASS $name (MuseScore defect, $relax: $why)" ;;
+    *) echo "FAIL $name" ;; esac
+}
+
+# defect DIGEST: "LEEWAY<tab>REASON" if tools/known-defects.txt lists the score for this format (LEEWAY empty: skip it).
+defect() {
+  awk -F'\t' -v h="$1" -v t="$FMT" '$1 == h { n = split($2, e, ","); for (i = 1; i <= n; i++) {
+    split(e[i], f, ":"); if (f[1] == "*" || f[1] == t) { print f[2] "\t" $4; exit } } }' "$ROOT/tools/known-defects.txt"
+}
+
+# relaxed LEEWAY NAME SCORE REF_OUTPUTS: the outputs match but for the one documented defect.
+#   unordered  the same lines in any order (MuseScore writes some elements in a different order each run)
+#   anyrun     byte-identical (after norm) to one of RUNS MuseScore runs, kept in REF/.runs/NAME/K (MuseScore picks one of
+#              several results per run; we must give exactly one of them)
+RUNS=6
+relaxed() {
+  local r c k d ok
+  case "$1" in
+    unordered)
+      while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] && cmp -s <(LC_ALL=C sort "$r") <(LC_ALL=C sort "$c") || return 1; done <<< "$4" ;;
+    anyrun)
+      for k in $(seq 1 $RUNS); do
+        d="$REF/.runs/$2/$k"
+        [ -d "$d" ] || { mkdir -p "$REF/.runs/$2"; local t; t="$(mktemp -d "$REF/.runs/$2/.run.XXXXXX")"
+          LIMIT=300 run "$MSCORE" "$2" "$t" "$3" && [ -n "$(outputs "$t" "$2")" ] &&
+            python3 -Ic 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' "$t" "$d" 2>/dev/null; rm -rf "$t"; }
+        [ -d "$d" ] || continue
+        ok=1; while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] && same "$r" "$c" || ok=0; done < <(outputs "$d" "$2")
+        [ "$(outputs "$d" "$2" | wc -l)" = "$(outputs "$CUR" "$2" | wc -l)" ] || ok=0
+        [ $ok = 1 ] && return 0
+      done; return 1 ;;
+    *) echo "compare.sh: unknown leeway $1 in tools/known-defects.txt" >&2; return 1 ;;
+  esac
 }
 
 main() {
