@@ -62,6 +62,10 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
     parallel sweep slows every other worker. Parallelism inside our product (`PoolTasks`, GPU) is a different matter.
   - **Then go wide.** `PoolTasks` parallelism, SIMD and the GPU (Metal via `pkg/gpu`/`pkg/shader`, WebGPU) are all
     fair game once the profile says so.
+  - **Vectors** (user: SIMD and modern vector hardware are fair game): write them once with `std.simd`'s portable types
+    (`u8x16`, `u8x32`, ...: NEON on this M5, AVX2/AVX-512 on x86 builds), integer and byte work first so every platform gives
+    the same bits. Target-specific code (SME here, AVX-512 tricks) only where the profile says portable isn't enough, and only
+    for hardware we can test on.
 - **Dependencies: Blood only.** Blood's std and Blood's own first-party packages (`Dep { source: .Blood }`, e.g.
   `xml`, `zip`, `ui`, `ui.app`) and nothing else: no Git or third-party packages, no C libraries. Need something
   that isn't there? Write it.
