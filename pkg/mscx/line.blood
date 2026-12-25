@@ -33,8 +33,51 @@ priv fn set_gliss_visibility(mut s: ms_score.Score, id: ms_score.ItemId, shown: 
     else { s.put_styled(id, .GlissShowText, .Bool(shown)) }
 }
 
+// GuitarBend::setBendType applies its defaults immediately. The target
+// is checked against the end at the time the target tag is read.
+priv fn bend_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) -> bool fails { Error } {
+    match tag {
+        "guitarBendType" => {
+            let target = s.get(id, .BendTargetTimeFactor)
+            s.items[id.index()].sub = (ms_score.GuitarBendType.from_int(r.number()?) ?? .Bend).index().to_u16()
+            for pid in [ms_score.Pid.GuitarBendAmount, .BendStartTimeFactor, .BendEndTimeFactor] { s.unset(id, pid) }
+            // EngravingObject::resetProperty ignores an invalid default.
+            // Only DIP has a target default; other types keep the old one.
+            if s.bend_type(id) == .Dip { s.unset(id, .BendTargetTimeFactor) }
+            else if target is .Real(t) { s.put(id, .BendTargetTimeFactor, .Real(t)) }
+        },
+        "GuitarBendHold" => {
+            let old = s.child(id, .GuitarBendHold)
+            if old.ok() { s.remove(old) }
+            let hold = s.create(.GuitarBendHold, s.track(id))
+            read_item(mut r, mut s, hold)?
+            s.add(id, hold)
+        },
+        "bendTargetTimeFactor" | "guitarDiveTabPos" | "guitarBendAmount" | "guitarDipTremoloLine" | "guitarDiveIsSlack" if s.version < 460 => r.skip()?,
+        "guitarDiveTabPos" if !s.is_dive(id) => r.skip()?,
+        "guitarDipTremoloLine" if s.bend_type(id) != .Dip => r.skip()?,
+        "bendStartTimeFactor" | "bendEndTimeFactor" | "bendTargetTimeFactor" => {
+            let pid = ms_score.Pid.from_name(tag) ?? fail r.invalid()
+            let value = r.real()?.to_f32()
+            if pid == .BendTargetTimeFactor {
+                // realfn.h: the float overload uses a relative tolerance of 1e-6.
+                let end = s.get_real(id, .BendEndTimeFactor).to_f32()
+                if value > end && (value - end).to_f64() * 1000000.0 > std.num.min(value.abs(), end.abs()).to_f64() { return true }
+            }
+            s.put(id, pid, .Real(value.to_f64()))
+        },
+        "direction" | "bendShowHoldLine" | "guitarDiveTabPos" | "guitarBendAmount" | "guitarDipTremoloLine" | "guitarDiveIsSlack" => {
+            let pid = ms_score.Pid.from_name(tag) ?? fail r.invalid()
+            s.put(id, pid, read_prop(mut r, pid.ty())?)
+        },
+        _ => return false,
+    }
+    true
+}
+
 /// Reads what only spanners have; returns whether the tag is such.
 priv fn line_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) -> bool fails { Error } {
+    if s.kind(id) == .GuitarBend && bend_property(mut r, mut s, id, tag)? { return true }
     if s.version <= 114 && line_property114(mut r, mut s, id, tag)? { return true }
     if s.version <= 207 && old_line_property(mut r, mut s, id, tag)? { return true }
     if s.kind(id) == .Pedal && s.version >= 410 {
@@ -273,6 +316,8 @@ priv fn read_line_segment(mut r: Reader, mut s: ms_score.Score, line: ms_score.I
             },
             "bendVertexOffset" if kind == .GuitarBendSegment => s.put(id, .BendVertexOff, read_style_value(mut r, .Point)?),
             "GuitarBendText" if kind == .GuitarBendSegment => {
+                let old = s.child(id, .GuitarBendText)
+                if old.ok() { s.remove(old) }
                 let text = s.create(.GuitarBendText, track)
                 s.add(id, text)
                 read_item(mut r, mut s, text)?
@@ -367,17 +412,17 @@ priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
     if s.get_bool(id, .Diagonal) { w.int("diagonal", 1) }
     write_override(mut w, s, id, .LineWidth)
     if s.items[id.index()].flags & ms_score.UNCOUNTED_STYLE == 0 { write_override(mut w, s, id, .LineStyle) }
-    let anchor = if kind is .GuitarBendHold { ms_score.SpannerAnchor.Note } else { s.spanner(id).anchor }
+    let anchor = if kind == .GuitarBendHold && laid_out_bend(w, s, s.parent(id)) { ms_score.SpannerAnchor.Note } else { s.spanner(id).anchor }
     if s.default(id, .Anchor) != .Int(anchor.to_int()) { w.number("anchor", anchor.to_int()) }
     write_override(mut w, s, id, .DashLineLen)
     write_override(mut w, s, id, .DashGapLen)
     if follows_systems(s, id) {
         // Closed excerpts haven't run layoutLine. Nothing creates missing
         // fragments, joins them or flattens the second grip's Y.
-        if w.closed { write_line_segments(mut w, s, id, false) }
-        else { write_system_segments(mut w, s, id) }
+        if kind is .GuitarBend | .GuitarBendHold { write_bend_segments(mut w, s, id) }
+        else if w.closed { write_line_segments(mut w, s, id, false) }
+        else { write_system_segments(mut w, s, id, system_count(w, s, id)) }
     }
-    else if kind is .GuitarBend | .GuitarBendHold && modified_line(s, id) { write_line_segments(mut w, s, id, false) }
 }
 
 // TWrite(Glissando) visits the style between the playback fields and
@@ -445,7 +490,8 @@ test "HarmonicMark: the last label read defaults both properties, not their actu
 /// or with a segment that was moved.
 fn follows_systems(s: ms_score.Score, id: ms_score.ItemId) -> bool {
     let kind = s.kind(id)
-    if !kind.is_line() || kind is .GuitarBend | .GuitarBendHold { return false }
+    if !kind.is_line() { return false }
+    if kind is .GuitarBend | .GuitarBendHold { return modified_line(s, id) }
     if !s.is_visible(id) && s.spanner(id).anchor != .Note { return true }
     if modified_line(s, id) { return true }
     // TLayout::layoutLine creates the first note-line fragment with
@@ -462,6 +508,10 @@ priv fn system_count(w: Writer, s: ms_score.Score, id: ms_score.ItemId) -> u64 {
     let inclusive = (span.anchor == .Note || s.kind(id) == .Slur) && span.start.ok() && span.end.ok()
     let start = if inclusive { s.tick(span.start) } else { span.tick }
     let end = if inclusive { s.tick(span.end) } else { span.tick2() }
+    systems_between(w, s, start, end, inclusive)
+}
+
+priv fn systems_between(w: Writer, s: ms_score.Score, start: ms_score.Fraction, end: ms_score.Fraction, inclusive: bool) -> u64 {
     let count: u64 = 1
     for m in w.save.plan.system_starts.items_view() {
         let tick = s.measure(m).tick
@@ -470,11 +520,35 @@ priv fn system_count(w: Writer, s: ms_score.Score, id: ms_score.ItemId) -> u64 {
     count
 }
 
-priv fn write_system_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+priv fn laid_out_bend(w: Writer, s: ms_score.Score, bend: ms_score.ItemId) -> bool {
+    !w.closed && bend.ok() && s.kind(bend) == .GuitarBend && s.spanner(bend).start.ok() && s.spanner(bend).end.ok()
+        && s.staff_of(bend) < s.staves.len() && s.staff_shown(s.staff_of(bend))
+}
+
+// GuitarBendLayout::updateSegmentsAndLayout attaches a segment on each
+// endpoint system only, even when there are systems in between.
+priv fn write_bend_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    let hold = s.kind(id) == .GuitarBendHold
+    let bend = if hold { s.parent(id) } else { id }
+    if !laid_out_bend(w, s, bend) { return write_line_segments(mut w, s, id, false) }
+    let span = s.spanner(bend)
+    let start = if hold { span.end } else { span.start }
+    let end = if hold { s.held_to(bend) } else { span.end }
+    if !end.ok() { return }
+    let count: u64 = 1
+    if s.measure_of(start) != s.measure_of(end) {
+        if w.save.plan.system_starts.is_empty() { return write_line_segments(mut w, s, id, false) }
+        count = std.num.min(2, systems_between(w, s, s.tick(start), s.tick(end), true))
+    }
+    // A detached tail no longer makes the spanner user-modified.
+    if modified_line(s, id, count) { write_system_segments(mut w, s, id, count) }
+}
+
+priv fn write_system_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, count: u64) {
     let span = s.spanner(id)
-    let notes = span.anchor == .Note && span.start.ok() && span.end.ok()
-    let count = system_count(w, s, id)
-    let offset = s.get_point(id, .Offset)
+    let bend = s.kind(id) is .GuitarBend | .GuitarBendHold
+    let notes = bend || span.anchor == .Note && span.start.ok() && span.end.ok()
+    let offset = if bend { ms_geom.Point {} } else { s.get_point(id, .Offset) }
     if notes { offset.x = 0.0 }
     let c = s.first_child(id)
     for i in 0..count {
@@ -482,12 +556,12 @@ priv fn write_system_segments(mut w: Writer, s: ms_score.Score, id: ms_score.Ite
         while c.ok() && !s.kind(c).is_line_part() { c = s.next(c) }
         if c.ok() {
             let off2 = s.get_point(c, .Offset2)
-            if !s.get_bool(id, .Diagonal) { off2.y = 0.0 }
+            if !bend && !s.get_bool(id, .Diagonal) { off2.y = 0.0 }
             let from = if notes || s.is_set(c, .Offset) { s.get_point(c, .Offset) } else { offset }
             start_line_segment(mut w, ty.to_int(), from, off2)
             finish_line_segment(mut w, s, c)
             // layoutLine copies only the previous Y to new continuations.
-            if notes { offset.y = from.y }
+            if notes && !bend { offset.y = from.y }
             c = s.next(c)
         } else {
             start_line_segment(mut w, ty.to_int(), offset, ms_geom.Point {})
@@ -518,12 +592,9 @@ priv fn start_line_segment(mut w: Writer, subtype: i32, offset: ms_geom.Point, o
 
 priv fn modified_bend_text(s: ms_score.Score, seg: ms_score.ItemId) -> ms_score.ItemId {
     let text = s.child(seg, .GuitarBendText)
-    if !text.ok() { return ms_score.NO_ITEM }
-    if modified_item(s, text) { return text }
-    for pid in TEXT_FORMAT {
-        if s.is_set(text, pid) && s.get(text, pid) != s.default(text, pid) { return text }
-    }
-    ms_score.NO_ITEM
+    // guitarBendStyle is empty: character formatting alone doesn't
+    // count as a modification of this generated label.
+    if text.ok() && modified_item(s, text) { text } else { ms_score.NO_ITEM }
 }
 
 priv const SLUR_GRIPS: [(ms_score.Pid, str); 4] = [
@@ -549,10 +620,12 @@ priv fn modified_slur(s: ms_score.Score, c: ms_score.ItemId) -> bool {
 
 // Spanner::isUserModified writes all the system fragments when any
 // segment moved, but not a set of untouched zero offsets from old files.
-priv fn modified_line(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+priv fn modified_line(s: ms_score.Score, id: ms_score.ItemId, limit: u64 = std.u64.MAX) -> bool {
     let c = s.first_child(id)
-    while c.ok() {
+    let n: u64 = 0
+    while c.ok() && n < limit {
         if s.kind(c).is_line_part() {
+            n += 1
             if modified_segment(s, c) { return true }
             if s.kind(c) == .GuitarBendSegment && (!s.get_point(c, .BendVertexOff).is_null() || modified_bend_text(s, c).ok()) { return true }
         }
