@@ -159,7 +159,7 @@ def recover_aliases(choices, font, name, selected):
                     original.remove(name)
 
 
-def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
+def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, pack):
     # The style may pick a different member of a shared collection.
     def source(i):
         return TTFont(paths[i][3], fontNumber=members.get(i, (0, None))[0])
@@ -189,6 +189,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
                         it = it and (name, False, True) in styles
                 if (b, it) == (bold == 'true', italic == 'true'):
                     register(primary if text else music, i, style, name)
+    # Music text without a Latin alphabet needs the same script probes
+    # as ordinary text, plus the separate ASCII probe below.
+    primary.update(music)
     # The outline file is shared, but even the regular alias has its
     # own coverage (e.g. .Times Fallback excludes Arabic) and cascade.
     alias_sources = {}
@@ -207,7 +210,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
                                (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
                                (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),
                                ((KANA, WIDTH_FORMS), (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn')), ((COMPAT_JAMO,), ('Lo',))]:
-        for i, row in probe(mscore, primary, blocks, categories):
+        requests = primary
+        if blocks in (HEBREW_FORMS, ARABIC_FORMS):
+            # Bravura Text maps the entire presentation-form blocks to
+            # blank glyphs, so there is no PDF ink to probe. It is also
+            # Leland Text's direct substitution (EngravingModule).
+            blank = {a for a, b in substitutions.items() if paths[b][0] == 'Bravura Text'}
+            requests = {i: v for i, v in primary.items() if v[0] != 'Bravura Text' and i // 4 not in blank}
+        for i, row in probe(mscore, requests, blocks, categories):
             # Keep destinations outside the input block for recover_aliases:
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
             for code, names in row.items():

@@ -1107,7 +1107,12 @@ def generate(module, fonts, pack, signed):
     # .Times Fallback shares the regular face's tables even when the
     # requested style is synthetic. Keep its own cascade for those styles.
     regular_aliases = {'Times': 'Times New Roman'}
-    cascade_lines, outlines, optical, ui_regular, alias_sources = cascade(mscore, paths, fallbacks, members, regular_aliases, pack)
+    families = {name: i for i, (name, *_) in enumerate(paths[:bundled])}
+    substitutions = {families[a]: families[b] for a, b in re.findall(
+        r'insertSubstitution\(u"([^"\n]+)",\s*u"([^"\n]+)"\)', module) if a in families}
+    cascade_lines, outlines, optical, ui_regular, alias_sources = cascade(
+        mscore, paths, fallbacks, members, regular_aliases, substitutions, pack)
+    outlines = sorted(set(outlines) | set(substitutions.values()))
     cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
     # Supplementary emoji use the color face independently of the primary
     # style. Retain single-scalar mappings, not ZWJ sequence substitutions.
@@ -1304,7 +1309,7 @@ def generate(module, fonts, pack, signed):
             extra.update(font.getGlyphOrder()[1:])
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
-        bidi = not fallback and (any(features) or is_text_face(name, cmap))
+        bidi = not fallback and (any(features) or is_text_face(name, cmap) or name.endswith(' Text'))
         if bidi:
             # Invisible fallback runs use this face's space.
             assert raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
@@ -1409,16 +1414,7 @@ def generate(module, fonts, pack, signed):
         args = ', '.join(str(float(x)) for x in metrics)
         blob = ''.join(data) + pairs + ''.join(prefixes) + ''.join(tails)
         context = ''
-        if name in ('Campania', 'Leland Text'):
-            offset = len(blob)
-            if name == 'Leland Text':
-                # All beam rules need at least two symbols. Keep single
-                # ScoreText glyph measurement allocation-free.
-                offset = f'if text.len() > 3 {{ {offset} }} else {{ 0 }}'
-            context = f', context: {offset}'
-            blob += contextual(font, idx, pack)
         if bidi:
-            assert not context
             context = f', rtl: {len(blob)}'
             if name in ('FreeSerif', 'Petaluma Script'):
                 style = (bold == 'true') + 2 * (italic == 'true')
@@ -1449,6 +1445,15 @@ def generate(module, fonts, pack, signed):
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
+        # substitute() walks the contextual lookups to the end of the blob.
+        if name in ('Campania', 'Leland Text'):
+            offset = len(blob)
+            if name == 'Leland Text':
+                # All beam rules need at least two symbols. Keep single
+                # ScoreText glyph measurement allocation-free.
+                offset = f'if text.len() > 3 {{ {offset} }} else {{ 0 }}'
+            context += f', context: {offset}'
+            blob += contextual(font, idx, pack)
         if ident in alias_sources.values():
             context += ', cascade: fm.cascade'
         decoration = f'({raw.underlinePosition()}, {raw.lineThickness()})'
@@ -1552,7 +1557,15 @@ def generate(module, fonts, pack, signed):
     lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])
     lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
-              'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {']
+              'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {',
+              '    if code < 128 { return ascii_fallback(primary, code) }',
+              '    if code >= 0xe000 && code < 0xff00 {',
+              '        let substitute: u8 = match primary / 4 {']
+    for i, target in substitutions.items():
+        lines.append(f'            {i} => {target},')
+    lines += ['            _ => 0', '        }', '        if substitute != 0 {',
+              '            let row = outline_row(substitute, code)',
+              '            if row.0 != 0 { return row }', '        }', '    }']
     for family, block in DENSE_BLOCKS.items():
         lines.append(f'    if code >= {hex(block.start)} && code < {hex(block.stop)} {{ return dense_row({family}_engine(primary), code - {hex(block.start)}) }}')
     lines.append('    if code >= 0x1100 && code < 0x1200 { return outline_row(hangul_engine(primary), code) }')
