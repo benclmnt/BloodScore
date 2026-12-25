@@ -108,8 +108,8 @@ class Parts(unittest.TestCase):
         for script, want in ("", 1), ("exit 40", "refused"), ("kill -9 $$", "broken"), ('echo x > "$4"', "broken"), (None, "broken"):
             self.assertEqual(self.make(script), want, script)
 
-    # `--draw` with stand-ins that write this and end so, twice; then how many references there are.
-    def draw(self, theirs, ours):
+    # `--draw` with stand-ins that write this and end so, twice, maybe with this in the cache; then how many references there are.
+    def draw(self, theirs, ours, cached=None):
         good = '{"item": {"children": [1]}, "states": {}}'
         with tempfile.TemporaryDirectory() as tmp:
             tmp = pathlib.Path(tmp)
@@ -119,7 +119,11 @@ class Parts(unittest.TestCase):
                 (tmp / name).chmod(0o755)
             with unittest.mock.patch.multiple(parts, ROOT=tmp, CACHE=tmp / "cache/parts", MSCORE=tmp / "mscore", BSCORE=tmp / "bscore", reference=lambda s: 1):
                 parts.CACHE.mkdir(parents=True)
-                for ext in "mscx", "mss": (parts.CACHE / f"{plain.key(tmp / 'score.mscx')}@0.{ext}").write_text("x")
+                name = f"{plain.key(tmp / 'score.mscx')}@0"
+                for ext in "mscx", "mss": (parts.CACHE / f"{name}.{ext}").write_text("x")
+                if cached is not None:
+                    (tmp / "cache/partsdraw").mkdir()
+                    (tmp / "cache/partsdraw" / f"{name}.json").write_text(cached)
                 how = [parts.draw([tmp / "score.mscx"])[0][1] for _ in range(2)]
             return how, len(list((tmp / "cache/partsdraw").iterdir()))
 
@@ -130,6 +134,13 @@ class Parts(unittest.TestCase):
         self.assertEqual(self.draw(well, empty), (["missing", "missing"], 1))
         for theirs in killed, empty, ("", ""):
             self.assertEqual(self.draw(theirs, theirs), (["no reference", "no reference"], 0))
+
+    def test_a_cached_reference_without_pages_is_none(self):
+        well, killed, nothing = (None, ""), (None, "kill -9 $$"), ("", "")
+        for cached in "", "\n", "{}", '{"item": {"children": []}}':
+            self.assertEqual(self.draw(killed, nothing, cached), (["no reference", "no reference"], 0))
+            self.assertEqual(self.draw(well, nothing, cached), (["missing", "missing"], 1))
+            self.assertEqual(self.draw(well, well, cached), (["same", "same"], 1))
 
 
 if __name__ == "__main__":

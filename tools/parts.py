@@ -104,7 +104,9 @@ def draw(scores):
             z.writestr("META-INF/container.xml", '<?xml version="1.0"?><container><rootfiles><rootfile full-path="score.mscx"/></rootfiles></container>')
             z.write(CACHE / f"{n}.mscx", "score.mscx")
             z.write(CACHE / f"{n}.mss", "score_style.mss")
-        if not (cache / f"{n}.json").exists(): (out / "new" / f"{n}.mscz").symlink_to(out / "in" / f"{n}.mscz")
+        if not has_pages(cache / f"{n}.json"):
+            (cache / f"{n}.json").unlink(missing_ok=True)
+            (out / "new" / f"{n}.mscz").symlink_to(out / "in" / f"{n}.mscz")
     if any((out / "new").iterdir()):
         # References of a run that failed are none, whatever it wrote.
         with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -116,6 +118,7 @@ def draw(scores):
         a, b = cache / f"{n}.json", out / "our" / f"{n}.json"
         if not a.exists(): return (n, "no reference", [])
         if not ours or not b.exists(): return (n, "missing", [])
+        # A reference in the cache has pages, so what equals it has too.
         if a.read_bytes() == b.read_bytes(): return (n, "same", [])
         if not has_pages(b): return (n, "missing", [])
         if subprocess.run([sys.executable, "-I", ROOT / "tools/drawdiff.py", "--check", a, b], capture_output=True).returncode:
