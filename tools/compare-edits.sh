@@ -58,6 +58,8 @@ PY
     left="$(($(wc -l < "$tmp/left")))"
     tail -n +2 "$tmp/left" > "$tmp/todo"
     [ "$left" -gt 0 ] || continue
+    # Killed, the run took the cases with it, and MuseScore fails for want of them.
+    [ -e "$SPECS/$case.id" ] || break
     # Only a score that MuseScore saves unedited, now, can be to blame: otherwise MuseScore doesn't run at all.
     IFS=$'\t' read -r n s < "$tmp/left"
     if [ $rc = 124 ] || ! save "$MSCORE" "$tmp/alive.mscx" "$s"; then
