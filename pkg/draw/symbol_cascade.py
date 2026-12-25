@@ -158,8 +158,8 @@ def system_faces(root):
             yield path, member, font
 
 
-def is_text_face(name, cmap):
-    return name != 'Campania' and all(c in cmap for c in range(65, 91))
+def is_text_face(cmap):
+    return all(c in cmap for c in range(65, 91))
 
 
 def geeza_chain(font):
@@ -204,7 +204,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     for i, face in enumerate(paths):
         name, bold, italic, _ = face
         cmap = source(i).getBestCmap()
-        text = cmap and is_text_face(name, cmap)
+        text = cmap and is_text_face(cmap)
         if text or name.endswith(' Text'):
             for style in range(4):
                 b, it = bool(style & 1), bool(style & 2)
@@ -235,6 +235,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Glottal stop U+0294 and the click letters are uncased (Lo).
     for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
                                (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
+                               # Number Forms: most are neither symbols nor letters.
+                               ((range(0x2150, 0x2190),), ('No', 'Nl', 'Lu', 'Ll')),
                                (HEBREW, (*SIGNS, 'Lo', 'Mn')),
                                (LATIN_FORMS, LETTERS), (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
                                (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),

@@ -1518,8 +1518,8 @@ def generate(module, fonts, pack, signed):
             # Chaining includes unencoded glyph classes, across lookups.
             extra.update(font.getGlyphOrder()[1:])
         # A direction override or RLM can reorder even a purely Latin
-        # text face. Campania shapes its figured bass as one contextual run.
-        bidi = not fallback and (any(features) or is_text_face(name, cmap) or name.endswith(' Text'))
+        # face. Contextual rules stay within the matching engine's item.
+        bidi = not fallback and (any(features) or is_text_face(cmap) or name.endswith(' Text'))
         if bidi:
             # Invisible fallback runs use this face's space.
             assert raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
