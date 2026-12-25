@@ -5,6 +5,7 @@
 #   blood build --symbols stages.main -o out/stages
 #   tools/stacks.sh out/stages 40l SCORE        self and inclusive time by function, self time by line
 #   UNDER=App.step tools/stacks.sh ...          the same of what one function does
+#   CALLERS=Score.get tools/stacks.sh ...    who calls one function
 #   KEEP=FILE tools/stacks.sh ...               keeps the samples, for `python3 -I tools/stacks.py PROGRAM FILE`
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"

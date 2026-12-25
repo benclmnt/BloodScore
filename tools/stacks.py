@@ -35,6 +35,16 @@ for s in stacks:
     own[function(frames[0])] += 1
     whole.update({function(f) for f in frames})
     lines[next((place(f) for f in frames if ".blood:" in f), place(frames[0]))] += 1
+callers = os.environ.get("CALLERS", "")   # who calls this function (part of its name), instead: the first caller outside of it
+if callers:
+    found = collections.Counter()
+    for s in stacks:
+        frames = [function(f) for a in s for f in names.get(a, ["?"])]
+        at = [i for i, f in enumerate(frames) if callers in f]
+        if at: found[next((f for f in frames[at[-1]:] if callers not in f), "?")] += 1
+    print(sum(found.values()), "of", len(stacks), "samples in", callers)
+    for name, n in found.most_common(40): print(f"{100 * n / len(stacks):6.1f}%  {name}")
+    sys.exit()
 print(len(stacks), "samples", f"{taken} under {under}" if under else "")
 for title, table in (("SELF", own), ("INCLUSIVE", whole), ("LINES", lines)):
     print(title)
