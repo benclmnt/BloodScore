@@ -1,0 +1,157 @@
+namespace ms_draw
+
+// Two storage bindings. Keep both well below WebGPU's 128 MiB minimum
+// maxStorageBufferBindingSize even for a 16384² page. The input stays on
+// the device; only the first row changes between output strips.
+priv const MAX_TAPE_WORDS: u64 = 8 * 1024 * 1024
+priv const STRIP_PIXELS: u64 = 4 * 1024 * 1024
+priv const HEADER_WORDS: u64 = 10
+
+fn Tape.storage_words(t: Tape) -> u64 {
+    HEADER_WORDS + 8 * t.ops.len() + 6 * t.rings.len() + 4 * t.edges.len() + t.words.len() + t.starts.len() + t.lists.len()
+}
+
+priv fn signed_word(mut bytes: std.bytes.Bytes, x: i32) { bytes.push_u32_le((x.to_i64() & 0xffffffff).to_u32()) }
+
+priv fn bounds_words(mut bytes: std.bytes.Bytes, b: TapeBox) {
+    for x in [b.x0, b.x1, b.y0, b.y1] { signed_word(mut bytes, x) }
+}
+
+// Page in raster_shader.blood. Offsets in words from the end of the
+// header. No native struct padding, alignment or byte order on the wire.
+fn Tape.pack(t: Tape, width: u64, height: u64, transparent: bool) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(t.storage_words() * 4)
+    let rings = 8 * t.ops.len()
+    let edges = rings + 6 * t.rings.len()
+    let words = edges + 4 * t.edges.len()
+    let starts = words + t.words.len()
+    let lists = starts + t.starts.len()
+    for x in [width, height, (width + TILE_W - 1) / TILE_W, if transparent { 0 } else { 0xffffffff }, 0, rings, edges, words, starts, lists] { data.push_u32_le(x.to_u32()) }
+    for op in t.ops {
+        for x in [op.kind, op.color, op.first, op.count] { data.push_u32_le(x) }
+        bounds_words(mut data, op.box)
+    }
+    for ring in t.rings {
+        data.push_u32_le(ring.first)
+        data.push_u32_le(ring.count)
+        bounds_words(mut data, ring.box)
+    }
+    for edge in t.edges { for x in [edge.x0, edge.y0, edge.x1, edge.y1] { signed_word(mut data, x) } }
+    for x in t.words { signed_word(mut data, x) }
+    for x in t.starts { data.push_u32_le(x) }
+    for x in t.lists { data.push_u32_le(x) }
+    data
+}
+
+priv fn raster_group(input: gpu.Buffer, output: gpu.Buffer) -> gpu.BindGroup needs { gpu.Gpu } fails { gpu.Error } {
+    let builder = gpu.Gpu.begin_bind_group()?
+    let bound = try {
+        gpu.Gpu.bind_buffer(mut builder, 0, input, 0, input.size())?
+        gpu.Gpu.bind_buffer(mut builder, 1, output, 0, output.size())?
+    }
+    if bound is .Err(e) {
+        gpu.Gpu.discard_bind_group(move builder)
+        fail e
+    }
+    gpu.Gpu.build_bind_group(move builder)?
+}
+
+priv fn compute_page(mut pixels: std.bytes.Bytes, tape: Tape, width: u64, height: u64, transparent: bool) -> bool needs { gpu.Gpu } fails { gpu.Error } {
+    let shader = gpu.Gpu.compile_shader(.Wgsl, COVER)?
+    defer gpu.Gpu.destroy_shader(move shader)
+    let pipe = gpu.Gpu.create_compute_pipeline(shader, "cover")?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+    let strip = std.num.min(height, STRIP_PIXELS / width / 8 * 8)
+    let usage = gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST)
+    let input = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 4 * tape.storage_words(), usage })?
+    defer gpu.Gpu.destroy_buffer(move input)
+    gpu.Gpu.write_buffer(mut input, 0, tape.pack(width, height, transparent))?
+    let row_bytes = 4 * width
+    let output = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 4 + strip * row_bytes, usage: usage.with(gpu.BUF_COPY_SRC) })?
+    defer gpu.Gpu.destroy_buffer(move output)
+    let group = raster_group(input, output)?
+    defer gpu.Gpu.destroy_bind_group(move group)
+    let stride = row_bytes + 1
+    let first: u64 = 0
+    while first < height {
+        let count = std.num.min(strip, height - first)
+        let word: [u8; 4] = [0, 0, 0, 0]
+        gpu.Gpu.write_buffer(mut output, 0, word)?
+        std.bytes.store_u32_le_slice(mut word, 0, first.to_u32())
+        gpu.Gpu.write_buffer(mut input, 16, word)?
+        dispatch(pipe, group, ((width + 8 * TILE_W - 1) / (8 * TILE_W)).to_u32(), ((count + 7) / 8).to_u32())?
+        // A recording-only provider can complete a fence without ever
+        // executing the shader. Never encode an unwritten buffer.
+        if gpu.Gpu.read_buffer(output, 0, mut word)? != 4 || word != [1, 0, 0, 0] { return false }
+        if first == 0 { pixels.resize(stride * height, 0) }
+        let at = first * stride
+        let size = count * row_bytes
+        if gpu.Gpu.read_buffer(output, 4, mut pixels.slice_mut(at, at + size))? != size { return false }
+        unpack_strip(mut pixels, at, row_bytes, count)
+        first += count
+    }
+    true
+}
+
+// Make room for each PNG filter byte, last row first. The strip is read
+// straight into the encoding buffer, not another copy of a page.
+priv fn unpack_strip(mut pixels: std.bytes.Bytes, at: u64, row_bytes: u64, count: u64) {
+    for i in 0..count {
+        let row = count - i - 1
+        let dst = at + row * (row_bytes + 1)
+        pixels.copy_within(dst + 1, at + row * row_bytes, row_bytes)
+        pixels.set(dst, 0)
+    }
+}
+
+test "GPU readback adds PNG filter bytes in place across uneven strips" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 99, 99, 9, 10, 11, 12, 99])
+    unpack_strip(mut data, 0, 4, 2)
+    unpack_strip(mut data, 10, 4, 1)
+    assert data.view_of() == [0, 1, 2, 3, 4, 0, 5, 6, 7, 8, 0, 9, 10, 11, 12]
+}
+
+// Gpu has no discard_compute: an interrupted pass must still consume the
+// encoder. Never submit a partially recorded pass.
+priv fn dispatch(pipe: gpu.ComputePipeline, group: gpu.BindGroup, x: u32, y: u32) needs { gpu.Gpu } fails { gpu.Error } {
+    let pass = gpu.Gpu.begin_compute(move gpu.Gpu.begin_encoder()?)?
+    let recorded = try {
+        gpu.Gpu.set_compute_pipeline(mut pass, pipe)?
+        gpu.Gpu.set_compute_bind_group(mut pass, 0, group)?
+        gpu.Gpu.dispatch(mut pass, x, y, 1)?
+    }
+    let enc = gpu.Gpu.end_compute(move pass)?
+    if recorded is .Err(e) {
+        gpu.Gpu.discard_encoder(move enc)
+        fail e
+    }
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(fence)?
+}
+
+// Minimal headless compute probe for Blood 0.0.19. The only provider,
+// Gpu.Sim, records the dispatch without running it. A hardware provider
+// must return [42, 0, 0, 0] here, independently of the raster shader.
+test "headless WGSL: Sim records commands but does not write pixels" {
+    provide { gpu.Gpu.Sim } {
+        let shader = gpu.Gpu.compile_shader(.Wgsl, b"@group(0) @binding(0) var<storage, read_write> pixel: u32; @compute @workgroup_size(1) fn paint() { pixel = 42u; }")?
+        defer gpu.Gpu.destroy_shader(move shader)
+        let pipe = gpu.Gpu.create_compute_pipeline(shader, "paint")?
+        defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+        let buf = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 4, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_SRC) })?
+        defer gpu.Gpu.destroy_buffer(move buf)
+        let builder = gpu.Gpu.begin_bind_group()?
+        if (try gpu.Gpu.bind_buffer(mut builder, 0, buf, 0, 4)) is .Err(e) {
+            gpu.Gpu.discard_bind_group(move builder)
+            fail e
+        }
+        let group = gpu.Gpu.build_bind_group(move builder)?
+        defer gpu.Gpu.destroy_bind_group(move group)
+        dispatch(pipe, group, 1, 1)?
+        let out: [u8; 4] = [0, 0, 0, 0]
+        assert gpu.Gpu.read_buffer(buf, 0, mut out)? == 4
+        assert out == [0, 0, 0, 0]
+    }
+}

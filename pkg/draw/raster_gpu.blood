@@ -1,12 +1,21 @@
-/// Pages rasterized by the GPU (`mac/raster_gpu.m`): what the CPU would paint is taped in whole numbers, in order, and put
+/// Pages rasterized by the GPU (`raster_compute.blood`): what the CPU would paint is taped in whole numbers, in order, and put
 /// into bins of 64 by 16 pixels. The kernel does what `raster.blood` and `line_raster.blood` do with it, so the pixels are the same.
 /// All areas are whole 2^-17ths of a pixel, as places are 256ths across and 64ths down. Pages with a clip, a picture or
 /// letters small enough to come from the strikes are left to the CPU.
 namespace ms_draw
 
-pub shareable extern service RasterHost {
-    /// Paints all pixels; 0 if it couldn't, or how many nanoseconds the GPU took.
-    @target(os = "macos") fn paint(mut pixels: [u8], width: u32, height: u32, paper: u32, ops: [TapeOp], rings: [TapeRing], edges: [TapeEdge], words: [i64], starts: [u32], lists: [u32]) -> u64 = "ms_raster_gpu_paint"
+/// Workers need a local device scope (gpu.Gpu handles are not shareable).
+pub shareable service RasterHost {
+    fn available() -> bool
+    fn paint(mut b: PageBuffer, p: Painter, opt: PngOptions) fails { FontError }
+}
+
+// Blood 0.0.19 has only Gpu.Sim, which records dispatches but never
+// executes WGSL. A headless provider belongs inside this worker's paint
+// op, around b.paint_gpu(p, opt), not around the pool or the CLI.
+pub layer RasterHost.NoDevice: RasterHost {
+    fn available() -> bool { false }
+    fn paint(mut b: PageBuffer, p: Painter, opt: PngOptions) fails { FontError } { b.paint(p, opt)? }
 }
 
 priv const TILE_W: u64 = 64
@@ -20,35 +29,31 @@ priv const FILL_RECT: u32 = 2
 priv const FILL_QUAD: u32 = 3
 
 /// A box in pixels, one past the end on the right and at the bottom.
-@repr(C)
 @derive(Copy)
-pub struct TapeBox { x0: i32 = 0x7fffffff, x1: i32 = -0x7fffffff, y0: i32 = 0x7fffffff, y1: i32 = -0x7fffffff }
+priv struct TapeBox { x0: i32 = 0x7fffffff, x1: i32 = -0x7fffffff, y0: i32 = 0x7fffffff, y1: i32 = -0x7fffffff }
 
 fn TapeBox.join(a: TapeBox, b: TapeBox) -> TapeBox {
     TapeBox { x0: std.num.min(a.x0, b.x0), x1: std.num.max(a.x1, b.x1), y0: std.num.min(a.y0, b.y0), y1: std.num.max(a.y1, b.y1) }
 }
 
 /// `first` counts rings or words.
-@repr(C)
 @derive(Copy)
-pub struct TapeOp { kind: u32, color: u32, first: u32, count: u32, box: TapeBox }
+priv struct TapeOp { kind: u32, color: u32, first: u32, count: u32, box: TapeBox }
 
 /// Edges that come back to where they began.
-@repr(C)
 @derive(Copy)
-pub struct TapeRing { first: u32, count: u32, box: TapeBox }
+priv struct TapeRing { first: u32, count: u32, box: TapeBox }
 
 /// In 64ths of a pixel.
-@repr(C)
 @derive(Copy)
-pub struct TapeEdge { x0: i32, y0: i32, x1: i32, y1: i32 }
+priv struct TapeEdge { x0: i32, y0: i32, x1: i32, y1: i32 }
 
 /// What a page paints. Edges that come back to where they began are a ring, which covers nothing to the right of its box.
-pub struct Tape {
+struct Tape {
     ops: Vec<TapeOp> = []
     rings: Vec<TapeRing> = []
     edges: Vec<TapeEdge> = []
-    words: Vec<i64> = []
+    words: Vec<i32> = []
     starts: Vec<u32> = []
     lists: Vec<u32> = []
     /// There is something the kernel can't do. Whoever writes pixels without edges says so.
@@ -100,6 +105,7 @@ priv fn place_code(p: (i32, i32)) -> u64 {
 
 /// An edge between two places on the grid of `grid`.
 fn Tape.edge(mut t: Tape, a: ms_geom.Point, b: ms_geom.Point, height: u64) {
+    if t.unfit { return }
     let far = GPU_REACH.to_f64()
     if !(a.x.abs() < far && b.x.abs() < far && a.y.abs() < far && b.y.abs() < far) {
         t.unfit = true
@@ -118,6 +124,9 @@ fn Tape.edge(mut t: Tape, a: ms_geom.Point, b: ms_geom.Point, height: u64) {
     let top = std.num.max(std.num.min(p.1, q.1), 0)
     let bottom = std.num.min(std.num.max(p.1, q.1), (height * 64).to_i32())
     if top < bottom {
+        // Each edge contributes at most 2^17 signed units to a pixel or
+        // its first difference. Bound the sum, not just a single edge.
+        if t.edges.len() - t.op_edge >= 16383 { t.unfit = true; return }
         t.edges.push(TapeEdge { x0: p.0, y0: p.1, x1: q.0, y1: q.1 })
         t.ring = t.ring.join(TapeBox { x0: std.num.min(p.0, q.0) >> 6, x1: (std.num.max(p.0, q.0) >> 6) + 1, y0: top >> 6, y1: (bottom + 63) >> 6 })
     }
@@ -137,6 +146,7 @@ fn Tape.end_ring(mut t: Tape) {
 
 /// The edges since the last one are filled.
 fn Tape.fill(mut t: Tape, color: u32, winding: bool) {
+    if t.unfit { return }
     if t.open { t.end_ring() }
     if t.balance != 0 { t.unfit = true }
     if t.loose {
@@ -159,14 +169,21 @@ fn Tape.push_op(mut t: Tape, kind: u32, color: u32, first: u64, count: u64, box:
 
 /// A box in 65536ths of a pixel.
 fn Tape.rect(mut t: Tape, x0: u64, y0: u64, x1: u64, y1: u64, color: u32) {
+    if t.unfit { return }
     let first = t.words.len()
-    for x in [x0, y0, x1, y1] { t.words.push(x.to_i64()) }
+    for x in [x0, y0, x1, y1] { t.words.push(x.to_i32()) }
     t.push_op(FILL_RECT, color, first, 4, TapeBox { x0: (x0 >> 16).to_i32(), x1: ((x1 + 65535) >> 16).to_i32(), y0: (y0 >> 16).to_i32(), y1: ((y1 + 65535) >> 16).to_i32() })
 }
 
 fn Tape.quad(mut t: Tape, sides: [LineEdge], top: ms_geom.Point, bottom: ms_geom.Point, left: ms_geom.Point, right: ms_geom.Point, color: u32) {
+    if t.unfit { return }
     let first = t.words.len()
-    for e in sides { for x in [e.top, e.bottom, e.row, e.x, e.slope, e.inverse] { t.words.push(x) } }
+    for e in sides {
+        for x in [e.top, e.bottom, e.row, e.x, e.slope, e.inverse] {
+            if x < -2147483647 || x > 2147483647 { t.unfit = true; return }
+            t.words.push(x.to_i32())
+        }
+    }
     // The walk along an edge is cut off to whole numbers, so it may end next to its corner.
     let lo = std.num.min(std.num.min(top.x, bottom.x), left.x).floor() - 2.0
     let hi = std.num.max(std.num.max(top.x, bottom.x), right.x).ceil() + 2.0
@@ -178,24 +195,39 @@ fn Tape.quad(mut t: Tape, sides: [LineEdge], top: ms_geom.Point, bottom: ms_geom
     t.push_op(FILL_QUAD, color, first, 24, TapeBox { x0: lo.to_i32(), x1: hi.to_i32(), y0: top.y.floor().to_i32(), y1: bottom.y.ceil().to_i32() })
 }
 
+priv fn TapeBox.tiles(b: TapeBox, width: u64, height: u64) -> (u64, u64, u64, u64) {
+    let x0 = std.num.clamp(b.x0, 0, width.to_i32()).to_u64()
+    let x1 = std.num.clamp(b.x1, 0, width.to_i32()).to_u64()
+    let y0 = std.num.clamp(b.y0, 0, height.to_i32()).to_u64()
+    let y1 = std.num.clamp(b.y1, 0, height.to_i32()).to_u64()
+    if x0 >= x1 || y0 >= y1 { return (0, 0, 0, 0) }
+    (x0 / TILE_W, (x1 + TILE_W - 1) / TILE_W, y0 / TILE_H, (y1 + TILE_H - 1) / TILE_H)
+}
+
 /// Lists what touches each bin, in order: those of bin `i` are from `starts[i]` to `starts[i + 1]` in `lists`.
-fn Tape.bin(mut t: Tape, width: u64, height: u64) {
+fn Tape.bin(mut t: Tape, width: u64, height: u64) -> bool {
     let across = (width + TILE_W - 1) / TILE_W
     let n = across * ((height + TILE_H - 1) / TILE_H)
     t.starts.clear()
+    t.lists.clear()
+    // Count the Cartesian products in u64 before enumerating even one
+    // of them. An otherwise small tape can address 2^32 tile entries.
+    let entries: u64 = 0
+    for op in t.ops {
+        let (x0, x1, y0, y1) = op.box.tiles(width, height)
+        entries += (x1 - x0) * (y1 - y0)
+    }
+    if t.storage_words() + n + 2 + entries > MAX_TAPE_WORDS { return false }
+    t.starts.reserve(n + 2)
+    t.lists.reserve(entries)
     for _ in 0..n + 2 { t.starts.push(0) }
     let count = t.ops.len()
     // First how many of each, two further on, so that filling them in leaves each start in its place.
     for filling in [false, true] {
         for i in 0..count {
-            let b = t.ops[i].box
-            let x0 = std.num.clamp(b.x0, 0, width.to_i32()).to_u64()
-            let x1 = std.num.clamp(b.x1, 0, width.to_i32()).to_u64()
-            let y0 = std.num.clamp(b.y0, 0, height.to_i32()).to_u64()
-            let y1 = std.num.clamp(b.y1, 0, height.to_i32()).to_u64()
-            if x0 >= x1 || y0 >= y1 { continue }
-            for y in (y0 / TILE_H)..=((y1 - 1) / TILE_H) {
-                for x in (x0 / TILE_W)..=((x1 - 1) / TILE_W) {
+            let (x0, x1, y0, y1) = t.ops[i].box.tiles(width, height)
+            for y in y0..y1 {
+                for x in x0..x1 {
                     let bin = y * across + x
                     if filling {
                         t.lists[t.starts[bin + 1].to_u64()] = i.to_u32()
@@ -209,12 +241,12 @@ fn Tape.bin(mut t: Tape, width: u64, height: u64) {
             for _ in 0..t.starts[n + 1] { t.lists.push(0) }
         }
     }
+    true
 }
 
 /// Paints a page by the GPU; false if it can't be, and has to be painted here.
-fn paint_page_gpu(mut r: Raster, p: Painter, width: u64, height: u64, view: ms_geom.Transform, transparent: bool, mut book: FontBook, mut flat: FlatPath, mut scratch: Path) -> bool needs { RasterHost } fails { FontError } {
-    // Only Metal is there so far.
-    if !(std.os.target() is .MacOs) || width > GPU_REACH || height > GPU_REACH { return false }
+fn paint_page_gpu(mut r: Raster, p: Painter, width: u64, height: u64, view: ms_geom.Transform, transparent: bool, mut book: FontBook, mut flat: FlatPath, mut scratch: Path) -> bool needs { gpu.Gpu } fails { FontError } {
+    if width > GPU_REACH || height > GPU_REACH { return false }
     r.width = width
     r.height = height
     r.stride = 4 * width + 1
@@ -224,13 +256,8 @@ fn paint_page_gpu(mut r: Raster, p: Painter, width: u64, height: u64, view: ms_g
     let done = try paint_raster(p, view, mut book, mut r, mut flat, mut scratch)
     r.taping = false
     done?
-    if r.tape.unfit { return false }
-    r.tape.bin(width, height)
-    r.pixels.clear()
-    r.pixels.resize(r.stride * height, 0)
-    if std.os.target() is .MacOs {
-        RasterHost.paint(mut r.pixels.slice_mut(0, r.stride * height), width.to_u32(), height.to_u32(), if transparent { 0 } else { 0xffffffff }, r.tape.ops, r.tape.rings, r.tape.edges, r.tape.words, r.tape.starts, r.tape.lists) > 0
-    } else { false }
+    if r.tape.unfit || !r.tape.bin(width, height) { return false }
+    compute_page(mut r.pixels, r.tape, width, height, transparent) ?? false
 }
 
 priv const CAPS: [u8; 3] = [0, 16, 32]
@@ -266,22 +293,90 @@ priv fn jumble(count: u64) -> Painter {
     p
 }
 
-test "the GPU makes the pixels that the CPU does" {
-    provide { RasterHost } {
+test "GPU tape bounds the signed area of a whole winding fill" {
+    let a = ms_geom.Point.new(1.0, 0.0)
+    let b = ms_geom.Point.new(3.0, 0.0)
+    let c = ms_geom.Point.new(3.0, 1.0)
+    let d = ms_geom.Point.new(1.0, 1.0)
+    let t = Tape {}
+    for count in [8191u64, 8192, 32768] {
+        t.clear()
+        for _ in 0..count {
+            t.edge(a, b, 1)
+            t.edge(b, c, 1)
+            t.edge(c, d, 1)
+            t.edge(d, a, 1)
+        }
+        t.fill(BLACK, true)
+        assert t.unfit == (count >= 8192)
+        assert t.edges.len() < 16384
+    }
+}
+
+test "GPU tape rejects a GiB or 2^32 tile entries before allocating lists" {
+    let t = Tape {}
+    for _ in 0..16384 { t.rect(0, 0, 16384 << 16, 16384 << 16, BLACK) }
+    for n in [16384u64, 1024] {
+        t.ops.truncate(n)
+        let before = std.perf.heap_allocs()
+        assert !t.bin(16384, 16384)
+        assert std.perf.heap_allocs() == before
+        assert t.starts.is_empty() && t.lists.is_empty()
+    }
+    assert t.bin(64, 16) && t.lists.len() == 1024
+}
+
+test "GPU tape clips tile bounds and packs starts and lists in painter order" {
+    let t = Tape {}
+    t.rect(0, 0, 64 << 16, 16 << 16, BLACK)
+    t.rect(64 << 16, 0, 128 << 16, 17 << 16, BLACK)
+    t.rect(0, 0, 65 << 16, 17 << 16, BLACK)
+    assert t.bin(65, 17)
+    assert t.starts == [0, 2, 4, 5, 7, 7] && t.lists == [0, 2, 1, 2, 2, 1, 2]
+    let data = t.pack(65, 17, false)
+    assert data.len() == t.storage_words() * 4
+    let start = 4 * (HEADER_WORDS + std.bytes.load_u32_le(data, 32).to_u64())
+    let list = 4 * (HEADER_WORDS + std.bytes.load_u32_le(data, 36).to_u64())
+    for i in 0..t.starts.len() { assert std.bytes.load_u32_le(data, start + 4 * i) == t.starts[i] }
+    for i in 0..t.lists.len() { assert std.bytes.load_u32_le(data, list + 4 * i) == t.lists[i] }
+}
+
+test "GPU tape records all shapes and a nonexecuting provider falls back to the same PNG" {
+    provide { gpu.Gpu.Sim } {
         let book = FontBook.new()
         for (count, transparent) in [(60u64, false), (400, true), (1, false)] {
             let p = jumble(count)
             let opt = PngOptions { width: 515.0, height: 333.0, transparent }
-            let want = render_page(p, opt, mut book)?
-            let (w, h, view) = png_view(opt)?
-            let got = raster_storage(w, h, (4 * w + 1) * h)
-            let done = paint_page_gpu(mut got, p, w, h, view, transparent, mut book, mut FlatPath {}, mut Path.new())?
-            assert !got.tape.unfit && got.tape.ops.len() > 0
-            // There may be no GPU.
-            if !done { continue }
-            if transparent { straight_alpha(mut got) }
-            assert got.pixels.view_of() == want.pixels.view_of()
+            let want = p.png(opt, mut book)?
+            let got = PageBuffer.new(PageBufferSize.for_pages([opt.clone()])?)
+            gpu.SimGpuTape.clear_ops()
+            got.paint_gpu(p, opt)?
+            assert !got.raster.tape.unfit && got.raster.tape.ops.len() > 0
+            assert got.data() == want
+            let dispatched = false
+            for op in gpu.SimGpuTape.ops() { if op is .Dispatch { .. } { dispatched = true } }
+            assert dispatched && gpu.SimGpuTape.live_buffers() == 0
         }
+    }
+}
+
+test "a missing or lost GPU never skips a PNG page" {
+    let p = jumble(5)
+    let opt = PngOptions { width: 320.0, height: 140.0, transparent: true }
+    let want = p.png(opt, mut FontBook.new())?
+    let got = PageBuffer.new(PageBufferSize.for_pages([opt.clone()])?)
+    provide { RasterHost.NoDevice } {
+        RasterHost.paint(mut got, p, opt)?
+        assert got.data() == want && got.raster.tape.ops.is_empty()
+    }
+    provide { gpu.Gpu.Sim } {
+        gpu.SimGpuTape.trigger_device_loss()
+        got.paint_gpu(p, opt)?
+        assert got.data() == want
+        assert gpu.SimGpuTape.recover_device()
+        gpu.SimGpuTape.set_max_alloc_bytes(4)
+        got.paint_gpu(p, opt)?
+        assert got.data() == want && gpu.SimGpuTape.live_buffers() == 0 && gpu.SimGpuTape.live_shaders() == 0
     }
 }
 

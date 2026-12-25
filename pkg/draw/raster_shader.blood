@@ -1,0 +1,199 @@
+namespace ms_draw
+
+// One invocation owns a tile row. No atomics: apply all its ops in painter
+// order, keeping premultiplied RGBA until the CPU's usual PNG conversion.
+priv const COVER: str = """
+struct Page {
+    width: i32, height: i32, across: u32, paper: u32, first_row: u32,
+    rings: u32, edges: u32, words: u32, starts: u32, lists: u32,
+    data: array<u32>,
+}
+@group(0) @binding(0) var<storage, read> page: Page;
+@group(0) @binding(1) var<storage, read_write> pixels: array<u32>;
+var<private> colors: array<u32, 64>;
+var<private> delta: array<i32, 65>;
+
+fn val(i: u32) -> i32 { return bitcast<i32>(page.data[i]); }
+fn div255(n: u32) -> u32 { return (n + (n >> 8u) + 128u) >> 8u; }
+
+fn blend(i: i32, color: u32, coverage: u32) {
+    let a = div255((color >> 24u) * coverage);
+    if a == 0u { return; }
+    if a == 255u { colors[i] = (color << 8u) | 255u; return; }
+    let dst = colors[i];
+    let inv = 255u - a;
+    let r = div255(((color >> 16u) & 255u) * a) + div255((dst >> 24u) * inv);
+    let g = div255(((color >> 8u) & 255u) * a) + div255(((dst >> 16u) & 255u) * inv);
+    let b = div255((color & 255u) * a) + div255(((dst >> 8u) & 255u) * inv);
+    colors[i] = (r << 24u) | (g << 16u) | (b << 8u) | (a + div255((dst & 255u) * inv));
+}
+
+// Floor the intersection in 256ths, including for a negative slope.
+// For long diagonals, divide n*dx by h a bit at a time. n <= h < 2^21,
+// abs(dx) < 2^23, so neither the remainder nor quotient needs i64.
+fn cross_at(e: vec4i, t: i32) -> i32 {
+    let n = u32(abs(t - e.y));
+    let h = u32(abs(e.w - e.y));
+    let dx = u32(abs(e.z - e.x)) * 4u;
+    var q = 0u;
+    var rem = 0u;
+    if n < 4096u && dx < 1048576u {
+        q = (n * dx) / h;
+        rem = (n * dx) % h;
+    } else {
+        for (var bit = 1u << 22u; bit != 0u; bit >>= 1u) {
+            rem = 2u * rem + select(0u, n, (dx & bit) != 0u);
+            let digit = select(0u, 1u, rem >= h) + select(0u, 1u, rem >= 2u * h);
+            rem -= digit * h;
+            q = 2u * q + digit;
+        }
+    }
+    return e.x * 4 + select(i32(q), -i32(q) - select(0, 1, rem != 0u), e.z < e.x);
+}
+
+// Signed area to the right of this edge, in 2^-17ths of a pixel. Return
+// the constant part from outside the tile and store first differences.
+fn add_edge(e: vec4i, row: i32, start: i32, end: i32) -> i32 {
+    let t0 = max(min(e.y, e.w), row * 64);
+    let t1 = min(max(e.y, e.w), row * 64 + 64);
+    if t0 >= t1 { return 0; }
+    let x0 = cross_at(e, t0);
+    let x1 = cross_at(e, t1);
+    let dy = select(t0 - t1, t1 - t0, e.y < e.w);
+    let left = min(x0, x1);
+    let right = max(x0, x1);
+    let w = page.width * 256;
+    if left >= end * 256 { return 0; }
+    if right <= start * 256 { return dy * 2048; }
+    let lo = max(left, 0);
+    let hi = min(w, right);
+    let p0 = lo >> 8u;
+    let p1 = min(page.width, (hi >> 8u) + 1);
+    if p1 == p0 + 1 && left >= 0 && right <= w {
+        let part = dy * 4 * (lo + hi - 512 * p0);
+        delta[p0 - start] += dy * 2048 - part;
+        delta[p0 - start + 1] += part;
+        return 0;
+    }
+    let rise = abs(dy) * 4;
+    let run = abs(x1 - x0);
+    var x = max(p0, start);
+    var y = abs(max(x * 256, lo) - x0) * rise / run;
+    let base = sign(dy) * abs(y - select(rise, 0, x1 > x0)) * 512;
+    for (; x < min(p1, end); x++) {
+        let a = max(x * 256, lo);
+        let b = min(x * 256 + 256, hi);
+        let next = abs(b - x0) * rise / run;
+        let h = sign(dy) * abs(next - y);
+        y = next;
+        let part = h * (a + b - 512 * x);
+        delta[x - start] += h * 512 - part;
+        delta[x - start + 1] += part;
+    }
+    return base;
+}
+
+fn fill(op: u32, row: i32, start: i32, end: i32, color: u32) {
+    var base = 0;
+    let first = page.rings + 6u * page.data[op + 2u];
+    let stop = first + 6u * page.data[op + 3u];
+    for (var i = 0; i <= end - start; i++) { delta[i] = 0; }
+    for (var r = first; r < stop; r += 6u) {
+        if row < val(r + 4u) || row >= val(r + 5u) || val(r + 2u) >= end || val(r + 3u) <= start { continue; }
+        let edges = page.edges + 4u * page.data[r];
+        let last = edges + 4u * page.data[r + 1u];
+        for (var e = edges; e < last; e += 4u) {
+            base += add_edge(vec4i(val(e), val(e + 1u), val(e + 2u), val(e + 3u)), row, start, end);
+        }
+    }
+    for (var i = 0; i < end - start; i++) {
+        base += delta[i];
+        var a = u32(abs(base >> 9u));
+        if page.data[op] == 1u { a &= 511u; a = min(a, 512u - a); }
+        if a != 0u { blend(i, color, min(a, 255u)); }
+    }
+}
+
+// QRasterizer's 16.16 multiply followed by arithmetic right shift.
+// Only the unsigned low halves need a product wider than signed i32.
+fn mul16(a: i32, b: i32) -> i32 {
+    let low = u32(a & 65535) * u32(b & 65535);
+    return (a >> 16u) * b + (a & 65535) * (b >> 16u) + i32(low >> 16u);
+}
+
+struct Slice { height: i32, left: i32, right: i32, slope: i32, inverse: i32 }
+fn slice(e: u32, row: i32) -> Slice {
+    let top = max(val(e) - row * 65536, 0);
+    let bottom = min(65536, val(e + 1u) - row * 65536);
+    if bottom <= top { return Slice(); }
+    let slope = val(e + 4u);
+    let at = val(e + 3u) + (row - val(e + 2u)) * slope;
+    let a = at + mul16(slope, top);
+    let b = at + mul16(slope, bottom);
+    return Slice(bottom - top, min(a, b), max(a, b), slope, val(e + 5u));
+}
+
+fn left_area(s: Slice, x: i32) -> i32 {
+    if s.height == 0 || s.right <= x { return 0; }
+    let end = x + 65536;
+    if s.left >= end { return s.height; }
+    if s.left >= x && s.right <= end { return mul16(s.height, s.left - x + ((s.right - s.left) >> 1u)); }
+    let up = s.slope > 0;
+    let y = mul16(x - select(s.right, s.left, up), s.inverse);
+    let z = y + s.inverse;
+    if s.left >= x { return s.height - mul16((end - s.left) >> 1u, select(s.height - z, z, up)); }
+    if s.right <= end { return mul16((s.right - x) >> 1u, select(y, s.height - y, up)); }
+    return select(z + ((y - z) >> 1u), s.height - z + ((z - y) >> 1u), up);
+}
+
+fn quad(b: u32, row: i32, start: i32, end: i32, color: u32) {
+    let l1 = slice(b, row);
+    let l2 = slice(b + 6u, row);
+    let r1 = slice(b + 12u, row);
+    let r2 = slice(b + 18u, row);
+    let lo = select(select(min(l1.left, l2.left), l1.left, l2.height == 0), l2.left, l1.height == 0);
+    let hi = select(select(max(r1.right, r2.right), r1.right, r2.height == 0), r2.right, r1.height == 0);
+    for (var i = max(lo >> 16u, start); i < min(end, (hi + 65535) >> 16u); i++) {
+        let x = i * 65536;
+        let area = left_area(r1, x) + left_area(r2, x) - left_area(l1, x) - left_area(l2, x);
+        blend(i - start, color, u32(255 * clamp(area, 0, 65536)) >> 16u);
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn cover(@builtin(global_invocation_id) id: vec3u) {
+    let row = i32(page.first_row + id.y);
+    if id.x >= page.across || row >= page.height { return; }
+    let start = i32(id.x) * 64;
+    let end = min(start + 64, page.width);
+    for (var i = 0; i < end - start; i++) { colors[i] = page.paper; }
+    let bin = page.starts + (u32(row) / 16u) * page.across + id.x;
+    for (var k = page.data[bin]; k < page.data[bin + 1u]; k++) {
+        let op = 8u * page.data[page.lists + k];
+        if row < val(op + 6u) || row >= val(op + 7u) { continue; }
+        let kind = page.data[op];
+        let color = page.data[op + 1u];
+        let b = page.words + page.data[op + 2u];
+        if kind < 2u {
+            fill(op, row, start, end, color);
+        } else if kind == 2u {
+            let h = min((row + 1) * 65536, val(b + 3u)) - max(row * 65536, val(b + 1u));
+            for (var x = max(start, val(op + 4u)); x < min(end, val(op + 5u)); x++) {
+                let w = min((x + 1) * 65536, val(b + 2u)) - max(x * 65536, val(b));
+                // High word of w*h*255, including the exact full-pixel case.
+                let area = u32(w) * u32(h);
+                let scaled = (area >> 16u) * 255u + (((area & 65535u) * 255u) >> 16u);
+                blend(x - start, color, select(scaled >> 16u, 255u, w == 65536 && h == 65536));
+            }
+        } else {
+            quad(b, row, start, end, color);
+        }
+    }
+    if id.x == 0u && id.y == 0u { pixels[0] = 1u; }
+    let line = 1u + id.y * u32(page.width) + u32(start);
+    for (var i = 0; i < end - start; i++) {
+        let c = colors[i];
+        pixels[line + u32(i)] = (c >> 24u) | ((c >> 8u) & 0xff00u) | ((c << 8u) & 0xff0000u) | (c << 24u);
+    }
+}
+"""
