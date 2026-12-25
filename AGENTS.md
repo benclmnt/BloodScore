@@ -64,8 +64,8 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
     fair game once the profile says so.
   - **Vectors** (user: SIMD and modern vector hardware are fair game): write them once with `std.simd`'s portable types
     (`u8x16`, `u8x32`, ...: NEON on this M5, AVX2/AVX-512 on x86 builds), integer and byte work first so every platform gives
-    the same bits. Target-specific code (SME here, AVX-512 tricks) only where the profile says portable isn't enough, and only
-    for hardware we can test on.
+    the same bits. No platform-specific instructions or intrinsics directly (user: keep the app portable across OSes and
+    CPUs); if the portable types can't express something, ask for it in Blood's std rather than hand-writing a target path.
 - **Dependencies: Blood only.** Blood's std and Blood's own first-party packages (`Dep { source: .Blood }`, e.g.
   `xml`, `zip`, `ui`, `ui.app`) and nothing else: no Git or third-party packages, no C libraries. Need something
   that isn't there? Write it.
