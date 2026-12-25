@@ -713,7 +713,7 @@ def track_interpolation(track):
     yield f'return {float(track[-1][1])}'
 
 
-def fallback_metrics(pack):
+def fallback_metrics(pack, postscript):
     """CoreText substitutes invisible controls too. Capture only the line
     metrics and bearings needed by QFontEngineMulti, never system outlines.
     Probe Edwin's four real faces; for SHY use MuseJazz Text, which lacks it.
@@ -751,8 +751,11 @@ def fallback_metrics(pack):
     # 0: not a control; 1: always use the primary engine; 2+: metric rows.
     lines = ['priv fn control_index(code: u32) -> u8 {', '    match code {']
     data = ''
+    control_rows = {}
     for row, codes in groups.items():
         key = 2 + len(data) // 48 if row else 1
+        if row:
+            control_rows[key] = codes
         assert key < 16
         lines.append('        ' + ' | '.join(hex(c) for c in codes) + f' => {key},')
         data += row
@@ -779,6 +782,17 @@ def fallback_metrics(pack):
         return row
 
     helvetica = list(family('Helvetica'))
+    # Studio's Western fallback can cover the invisible glyph in the
+    # same run as both neighbours. CoreText also maps U+FEFF, even
+    # though it is missing from the file's Unicode cmap.
+    engines = [i for i, name in enumerate(postscript) if name in ('Helvetica', 'Helvetica-Bold', 'Helvetica-Oblique', 'Helvetica-BoldOblique')]
+    shared = []
+    for key, codes in control_rows.items():
+        supported, = {raw.supportsCharacter(c) for raw in helvetica for c in codes}
+        if supported:
+            shared.append(key)
+    lines += ['priv fn western_control(index: u8, control: u8) -> bool {',
+              '    (index is ' + ' | '.join(map(str, engines)) + ') && (control is ' + ' | '.join(map(str, shared)) + ')', '}']
     groups = defaultdict(list)
     for code in [*range(0x2000, 0x200b), 0x202f, 0x205f]:
         groups[blank(helvetica, code)].append(code)
@@ -1604,7 +1618,7 @@ def generate(module, fonts, pack, signed):
         lines.append(f'        {hex(code)} => {target},')
     lines += ['        _ => 0', '    }', '}']
     lines += alpha_rounding()
-    lines += fallback_metrics(pack)
+    lines += fallback_metrics(pack, postscript)
     lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     lines += script_runs(bidi_codes, pack)
