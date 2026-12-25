@@ -180,7 +180,7 @@ def gen_enums():
         if dense:
             lo = f"v < {first}" if first >= 0 else f"v < -{-first}"
             shift = f" + {-first}" if first < 0 else f" - {first}" if first > 0 else ""
-            out.append(f"    if {lo} {{ return .None }}\n    {name}.at((v{shift}).to_u64())\n}}\n\n")
+            out.append(f"    if {lo} {{ return .None }}\n    {name}.at((v{".to_i64()" if first < 0 else ""}{shift}).to_u64())\n}}\n\n")
         else:
             out.append(f"    for i in 0..{len(values)} {{\n        if {name.upper()}_INTS[i] == v {{ return {name}.at(i) }}\n    }}\n    .None\n}}\n\n")
     write("gen_enums.blood", "".join(out))
