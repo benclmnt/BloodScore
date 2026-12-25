@@ -1462,10 +1462,14 @@ def generate(module, fonts, pack, signed):
             blob += marks
         if not classes and bidi:
             context += ', infer_marks: true'
-        if classes_for_face and 'GPOS' not in font:
-            if bidi:
+        if 'GPOS' not in font:
+            # The nominal cmap may not contain any points at all. The
+            # fallback shaper positions inferred marks on .notdef too.
+            if bidi and (classes_for_face or not classes):
                 context += ', fallback_positions: true'
-            if ident in outlines:
+                if 'morx' in font:
+                    context += ', aat: true'
+            if classes_for_face and ident in outlines:
                 fallback_stacking.append(ident)
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
