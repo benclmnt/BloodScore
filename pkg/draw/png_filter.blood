@@ -17,15 +17,66 @@ priv fn residual(delta: i32) -> u64 {
     std.num.min(d, 256 - d).to_u64()
 }
 
+@inline
+priv fn byte_distance(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.sat_sub(a, b) | std.simd.u8x16.sat_sub(b, a)
+}
+
+// Four RGBA pixels. Outside [min(a,b), max(a,b)], dc = da + db,
+// so c can't win. Inside, dc = |da - db| fits in a byte. As in the
+// scalar Paeth predictor, a wins ties with b and both beat c on ties.
+@inline
+priv fn paeth4(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>) -> simd<u8, 16> {
+    let da = byte_distance(b, c)
+    let db = byte_distance(a, c)
+    let ab = std.simd.u8x16.select(da <= db, a, b)
+    let between = (a < c) ^ (b < c)
+    let closer = byte_distance(da, db) < std.simd.u8x16.min(da, db)
+    std.simd.u8x16.select(between & closer, c, ab)
+}
+
+@inline @overflow(wrap)
+priv fn average4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    (a & b) + ((a ^ b) >> 1)
+}
+
+@inline @overflow(wrap)
+priv fn score4(acc: simd<u32, 4>, d: simd<u8, 16>) -> simd<u32, 4> {
+    let magnitude = std.simd.u8x16.min(d, std.simd.u8x16.splat(0) - d)
+    std.simd.u8x16.udot(acc, magnitude, std.simd.u8x16.splat(1))
+}
+
 priv fn png_filter(bytes: [u8], start: u64, stride: u64) -> u8 {
     let end = start + stride
-    if start > 0 && std.bytes.common_prefix_len(bytes[start + 1..end], bytes[start + 1 - stride..start]) == stride - 1 {
-        // Up has cost zero. The only tie with None or Sub is all zeros.
-        for i in start + 1..end { if bytes[i] != 0 { return 2 } }
-        return 0
-    }
     let scores: [u64; 5] = [0, 0, 0, 0, 0]
-    for i in start + 1..end {
+    let tail = end
+    while start > 0 && tail >= start + 21 {
+        // Sum at most 2^24 bytes per batch (each costs at most 128).
+        let from = tail - std.num.min(tail - (start + 5), 1 << 24)
+        let none = std.simd.u32x4.splat(0)
+        let sub = none
+        let up = none
+        let avg = none
+        let pa = none
+        while tail >= from + 16 {
+            tail -= 16
+            let x = std.simd.u8x16.load(bytes, tail)
+            let a = std.simd.u8x16.load(bytes, tail - 4)
+            let b = std.simd.u8x16.load(bytes, tail - stride)
+            let c = std.simd.u8x16.load(bytes, tail - stride - 4)
+            none = score4(none, x)
+            sub = score4(sub, std.simd.u8x16.wrapping_sub(x, a))
+            up = score4(up, std.simd.u8x16.wrapping_sub(x, b))
+            avg = score4(avg, std.simd.u8x16.wrapping_sub(x, average4(a, b)))
+            pa = score4(pa, std.simd.u8x16.wrapping_sub(x, paeth4(a, b, c)))
+        }
+        scores[0] += std.simd.u32x4.reduce_add(none).to_u64()
+        scores[1] += std.simd.u32x4.reduce_add(sub).to_u64()
+        scores[2] += std.simd.u32x4.reduce_add(up).to_u64()
+        scores[3] += std.simd.u32x4.reduce_add(avg).to_u64()
+        scores[4] += std.simd.u32x4.reduce_add(pa).to_u64()
+    }
+    for i in start + 1..tail {
         let x = bytes[i].to_i32()
         let a = if i > start + 4 { bytes[i - 4].to_i32() } else { 0 }
         let b = if start > 0 { bytes[i - stride].to_i32() } else { 0 }
@@ -48,9 +99,29 @@ priv fn filter_png(mut bytes: [u8], stride: u64) {
     while start > 0 {
         let i = start
         start -= stride
+        if start > 0 && std.bytes.common_prefix_len(bytes[start + 1..i], bytes[start + 1 - stride..start]) == stride - 1 {
+            // Up has cost zero. The only tie with None or Sub is all zeros.
+            bytes[start] = 0
+            for j in start + 1..i { if bytes[j] != 0 { bytes[start] = 2; break } }
+            std.slice.fill(mut bytes[start + 1..i], 0)
+            continue
+        }
         let filter = png_filter(bytes, start, stride)
         bytes[start] = filter
         if filter == 0 { continue }
+        while start > 0 && i >= start + 21 {
+            i -= 16
+            let x = std.simd.u8x16.load(bytes, i)
+            let a = std.simd.u8x16.load(bytes, i - 4)
+            let b = std.simd.u8x16.load(bytes, i - stride)
+            let prediction = match filter {
+                1 => a,
+                2 => b,
+                3 => average4(a, b),
+                _ => paeth4(a, b, std.simd.u8x16.load(bytes, i - stride - 4))
+            }
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_sub(x, prediction), mut bytes, i)
+        }
         while i > start + 1 {
             i -= 1
             let a = if i > start + 4 { bytes[i - 4].to_i32() } else { 0 }
@@ -63,6 +134,29 @@ priv fn filter_png(mut bytes: [u8], stride: u64) {
             }
             bytes[i] = ((bytes[i].to_i32() - prediction) & 255).to_u8()
         }
+    }
+}
+
+test "QImage RGBA filter scores and residuals across four-pixel boundaries" {
+    // Qt 6.10.2, CRC of the inflated IDAT. All five predictors win on
+    // every width. Include identical coloured rows and all-zero ties.
+    let cases: [(u64, u32); 5] = [(5, 0x10059fc1), (6, 0x139f42b4), (7, 0x65b0a3fa), (8, 0x64a44870), (67, 0x1f927f75)]
+    for (width, crc) in cases {
+        let stride = 1 + width * 4
+        let bytes = Vec.filled<u8>(stride * 4096, 0)
+        let state: u64 = 1337
+        for y in 0..4096 {
+            if y % 31 < 2 { continue }
+            for i in (y * stride + 1)..((y + 1) * stride) {
+                if y % 31 == 3 { bytes[i] = bytes[i - stride] }
+                else {
+                    state = (1664525 * state + 1013904223) & 0xffffffff
+                    bytes[i] = (state >> 24).to_u8()
+                }
+            }
+        }
+        filter_png(mut bytes, stride)
+        assert std.hash.crc32(bytes) == crc
     }
 }
 
