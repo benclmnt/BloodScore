@@ -269,11 +269,14 @@ def gen_user_names():
 
 
 PIDS = []
+# Ours, after MuseScore's and never written: `BeamFragment` has the heights the user gave a beam that goes up and one that
+# doesn't, and the ones not in use wait here.
+OWN_PROPS = [("BEAM_POS_ASIDE", "POINT", "APPEARANCE", "false", "")]
 
 
 def gen_props():
-    rows = re.findall(r"\{\s*Pid::(\w+)\s*,\s*P_TYPE::(\w+)\s*,\s*PropertyGroup::(\w+)\s*,\s*(\w+),\s*\"([^\"]*)\"", src("dom/property.cpp"))
-    order = [k for k, _ in parse_enum("dom/property.h", "Pid") if k != "END"]
+    rows = re.findall(r"\{\s*Pid::(\w+)\s*,\s*P_TYPE::(\w+)\s*,\s*PropertyGroup::(\w+)\s*,\s*(\w+),\s*\"([^\"]*)\"", src("dom/property.cpp")) + OWN_PROPS
+    order = [k for k, _ in parse_enum("dom/property.h", "Pid") if k != "END"] + [r[0] for r in OWN_PROPS]
     info = {r[0]: r for r in rows}
     PIDS.extend(order)
     out = ["/// Property ids (dom/property.h).\n@derive(Copy, Eq, Ord, Hash, Show, std.arena.Ordinal)\npub enum Pid {\n"]
