@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: MIT
 """Throws random actions at the studio (offscreen) and reports crashes and hangs, each cut down to the fewest steps.
 
-usage: tools/monkey.py FIRST LAST LENGTH [--audit] SCORE...
+usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] SCORE...
 
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
-and that undo and redo bring back what was there (app/studio/audit.blood). Build app/studio/studio with --symbols for
+and that undo and redo bring back what was there (app/studio/audit.blood). --pairs opens two scores in
+each run, and goes from one to the other in the middle of drags. Build app/studio/studio with --symbols for
 names in backtraces; STUDIO names another binary. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
@@ -48,6 +49,9 @@ def sequence(seed, length, codes, audit):
     out = ['parts', 'open-parts', 'tab/0'] if r.random() < .2 else []
     if r.random() < .5:
         out.append(r.choice(['view-mode-continuous', 'view-mode-single']))
+    # What a panel shows depends on the selection. The one with palettes is there otherwise.
+    if r.random() < .5:
+        out.append(r.choice(['properties', f'layout/{r.randrange(3)}']))
     if audit:
         out.append('audit-start')
     for _ in range(length):
@@ -67,6 +71,8 @@ def sequence(seed, length, codes, audit):
             out.append(f'tab/{r.randrange(3)}')
         elif x < .49:
             out.append(f'staff/{r.randrange(4)}/{r.randrange(5)}')
+        elif x < .492:
+            out.append(r.choice(['properties', f'layout/{r.randrange(3)}']))
         elif x < .495:
             out.append(r.choice(['markings', f'markings/{r.randrange(4)}/{r.randrange(8)}']))
         elif x < .5:
@@ -82,13 +88,31 @@ def sequence(seed, length, codes, audit):
     return out
 
 
+def between(steps, seed, score):
+    """The steps with others among them that begin a drag, may show another score, and go on."""
+    r = random.Random(-seed - 1)
+    point = lambda: f'{r.randrange(300, 1300)}/{r.randrange(100, 800)}'
+    out = []
+    for s in steps:
+        out.append(s)
+        if r.random() < .25:
+            out.append(r.choice([f'press/{point()}', f'carry/{r.randrange(24)}/{r.randrange(12)}/{point()}', f'{r.choice(["shift-", "cmd-shift-"])}press/{point()}']))
+            for _ in range(r.randrange(1, 5)):
+                out.append(r.choice([f'drag-to/{point()}', f'drag-to/{point()}', f'tab/{r.randrange(4)}', f'open/{r.choice(score)}', 'action://notation/undo']))
+            # The window is drawn after the last step only, so some runs end during a drag.
+            if r.random() < .15:
+                return out
+            out.append(r.choice(['release', 'release', f'drop/{r.randrange(24)}/{r.randrange(12)}/{point()}']))
+    return out
+
+
 def run(score, steps, audit, seconds=SECONDS):
     """What went wrong, or None."""
     if audit:
         steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 3 + ['audit']
     with tempfile.TemporaryDirectory() as home:
         try:
-            p = subprocess.run([STUDIO, '--shot', home + '/shot.png', '--do', ','.join(steps), score], capture_output=True, text=True, timeout=seconds
+            p = subprocess.run([STUDIO, '--shot', home + '/shot.png', '--do', ','.join(steps), *score], capture_output=True, text=True, timeout=seconds
                                , env=dict(os.environ, HOME=home))
         except subprocess.TimeoutExpired:
             return 'hangs'
@@ -125,9 +149,10 @@ def shrink(score, steps, want, audit):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != '--audit']
+    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs')]
     audit = '--audit' in sys.argv
-    if len(args) < 4:
+    # The audit compares a score with itself, and with two the other may be in front at the end.
+    if len(args) < 4 or audit and '--pairs' in sys.argv:
         sys.exit(__doc__)
     first, last, length = map(int, args[:3])
     scores = sorted(x for a in args[3:] for x in (open(a[1:]).read().splitlines() if a[0] == '@' else [a]))
@@ -138,6 +163,10 @@ def main():
     found = {}
     for seed in range(first, last):
         score, steps = scores[seed % len(scores)], sequence(seed, length, codes, audit)
+        score = [score]
+        if '--pairs' in sys.argv:
+            score.append(scores[(seed * 7 + 1) % len(scores)])
+            steps = between(steps, seed, score)
         error = run(score, steps, audit)
         if error:
             found.setdefault(kind(error), []).append((seed, score, steps))
@@ -145,7 +174,7 @@ def main():
     for want, runs in found.items():
         seed, score, steps = min(runs, key=lambda x: len(x[2]))
         steps = shrink(score, steps, want, audit)
-        print(f"{len(runs)}x {want}\n   seed {seed}, {score}\n   {','.join(steps)}", flush=True)
+        print(f"{len(runs)}x {want}\n   seed {seed}, {' '.join(score)}\n   {','.join(steps)}", flush=True)
     sys.exit(1 if found else 0)
 
 
