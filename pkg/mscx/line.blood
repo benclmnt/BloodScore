@@ -15,7 +15,7 @@ const TEXT_LINE_PROPS: [ms_score.Pid; 44] = [
 
 priv fn line_pid(pid: ms_score.Pid) -> bool {
     for p in TEXT_LINE_PROPS { if p == pid { return true } }
-    pid is .PartialSpannerDirection | .TiePlacement | .HairpinHeight | .HairpinContHeight | .NumbersOnly
+    pid is .HairpinHeight | .HairpinContHeight | .NumbersOnly
         | .TempoEasingMethod | .TempoChangeFactor | .Diagonal | .LineWidth | .LineStyle | .DashLineLen | .DashGapLen | .SlurDirection
 }
 
@@ -80,12 +80,35 @@ priv fn line_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId,
         s.items[id.index()].sub = if r.int()? != 0 { 1 } else { 0 }
         return true
     }
+    if tag == "tiePlacement" {
+        if s.version >= 410 && (s.kind(id) == .Tie || s.kind(id).is_loose_tie()) {
+            let placement = ms_score.TiePlacement.from_name(r.text()?) ?? .Auto
+            s.set(id, .TiePlacement, .Int(placement.to_int()))
+        } else { r.skip()? }
+        return true
+    }
+    if tag == "partialSpannerDirection" {
+        if s.version >= 410 && (s.kind(id) == .PartialTie || s.kind(id).is_slur()) {
+            let direction = ms_score.PartialSpannerDirection.from_name(r.text()?) ?? .Outgoing
+            // TRead(Note) calls setEndNote for every non-outgoing tie,
+            // which normalizes the slur-only values NONE and BOTH.
+            if s.kind(id) == .PartialTie && direction != .Outgoing { direction = .Incoming }
+            s.set(id, .PartialSpannerDirection, .Int(direction.to_int()))
+        } else { r.skip()? }
+        return true
+    }
     if tag == "lineType" {
         s.put(id, .SlurStyleType, .Int(r.number()?))
         return true
     }
-    if tag == "Segment" || tag.ends_with("Segment") {
-        read_line_segment(mut r, mut s, id, tag)?
+    if tag.ends_with("Segment") {
+        // SlurTie accepts the numbered tags of its whole family but
+        // constructs a segment of its own type. Only SLine has Segment.
+        let accepted = if s.kind(id).is_line() { tag == "Segment" }
+            else { tag == "SlurSegment" || tag == "TieSegment"
+                || s.version >= 410 && (tag == "LaissezVibSegment" || tag == "PartialTieSegment")
+                || s.version >= 460 && (tag == "HammerOnPullOffSegment" || tag == "TappingHalfSlurSegment") }
+        if accepted { read_line_segment(mut r, mut s, id, tag)? } else { r.skip()? }
         return true
     }
     false
@@ -197,8 +220,7 @@ priv fn read_line_segment(mut r: Reader, mut s: ms_score.Score, line: ms_score.I
     let own = tag != "Segment"
     // TRead calls newSlurTieSegment on the parent. In particular 2.x
     // names the segments of ties SlurSegment too.
-    let name = if own && s.kind(line).is_line() { tag.clone() }
-        else if s.kind(line) is .Hairpin { "HairpinSegment" }
+    let name = if s.kind(line) is .Hairpin { "HairpinSegment" }
         else { "${s.kind(line).name()}Segment" }
     let kind = ms_score.ElementType.from_name(name) ?? {
         r.skip()?
@@ -615,6 +637,16 @@ priv fn write_numbered_segment(mut w: Writer, s: ms_score.Score, c: ms_score.Ite
     w.end()
 }
 
+// SlurTieLayout::tieSegmentShouldBeSkipped. A partial tie arriving
+// from a jump has no start note and uses the initial staff type.
+priv fn skip_tie_segments(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let start = if s.kind(id) == .Tie { s.spanner(id).start }
+        else if s.get_int(id, .PartialSpannerDirection) == ms_score.PartialSpannerDirection.Outgoing.to_int() { s.parent(id) }
+        else { ms_score.NO_ITEM }
+    if !s.staff_type(s.staff_of(id), s.tick(start)).is_tab() { return false }
+    s.style.int(.TabShowTiedFret) == ms_score.ShowTiedFret.None.to_int() || start.ok() && s.goes_on_bend(start)
+}
+
 priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, numbered: bool) {
     if !w.closed && s.kind(id) == .HammerOnPullOff && !w.save.plan.unlettered.contains(id) {
         let span = s.spanner(id)
@@ -624,10 +656,23 @@ priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
     // creates one segment on every system reached by a hidden slur.
     let hidden = s.kind(id) == .Slur && !s.is_visible(id)
     let count = if hidden && !w.closed { system_count(w, s, id) } else { 0 }
+    // SlurTieLayout::layoutTieFor keeps a second fragment only for a
+    // system crossing. Don't truncate a stored part or guess a break
+    // between bars if the caller supplied no layout.
+    let limit = std.u64.MAX
+    if !w.closed && s.first_child(id).ok() {
+        if s.kind(id) is .Tie | .PartialTie && skip_tie_segments(s, id) { return }
+        if s.kind(id).is_loose_tie() { limit = 1 }
+        if s.kind(id) == .Tie && line_segments(s, id) > 1 {
+            let tie = s.spanner(id)
+            if s.measure_of(tie.start) == s.measure_of(tie.end) { limit = 1 }
+            else if !w.save.plan.system_starts.is_empty() { limit = std.num.min(2, system_count(w, s, id)) }
+        }
+    }
     let no: u64 = 0
     let c = s.first_child(id)
     while c.ok() {
-        if count > 0 && w.save.live && no == count { break }
+        if no == limit || count > 0 && w.save.live && no == count { break }
         if !s.kind(c).is_line_part() {
             c = s.next(c)
             continue
