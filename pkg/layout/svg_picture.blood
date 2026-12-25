@@ -1,0 +1,1071 @@
+namespace ms_layout
+
+// SVG pictures as shapes, for a painter: what Qt 6.10's SVG module makes of a file (`QSvgHandler`, `QSvgNode::draw`). It
+// knows less than browsers do. What it leaves out is left out here too: `preserveAspectRatio`, clip paths, inner `<svg>`s.
+
+/// What a shape is filled or stroked with: a color, or what the picture's reference with this number names.
+@derive(Copy, Eq)
+priv enum Paint { None, Named(u32), Color(u32) }
+
+/// What an element says about how it's drawn; `None` where it takes what is around it.
+priv struct Look {
+    fill: Option<Paint> = .None, fill_opacity: Option<f64> = .None, winding: Option<bool> = .None
+    stroke: Option<Paint> = .None, stroke_opacity: Option<f64> = .None, width: Option<f64> = .None
+    cap: Option<u8> = .None, join: Option<u8> = .None, miter: Option<f64> = .None
+    dash: Option<Vec<f64>> = .None, dash_offset: Option<f64> = .None
+    opacity: f64 = 1.0, visible: Option<bool> = .None, hidden: bool = false, place: Option<ms_geom.Transform> = .None
+    family: Option<str> = .None, size: Option<f64> = .None, bold: Option<bool> = .None, italic: Option<bool> = .None, anchor: Option<f64> = .None
+}
+
+priv enum Shape {
+    Group
+    /// The first of its elements only.
+    Switch
+    /// Shows only where a `<use>` takes it.
+    Hidden
+    Symbol { view: Option<ms_geom.Rect> }
+    /// The element after it, moved, with the name `to`.
+    Use { to: str, by: ms_geom.Point }
+    Path { path: ms_draw.Path }
+    Line { from: ms_geom.Point, to: ms_geom.Point }
+    Poly { points: Vec<ms_geom.Point>, closed: bool }
+    Image { box: ms_geom.Rect, width: u32, height: u32, rgba: Vec<u8> }
+    /// A line of text that starts there. Its parts follow it, each a `Text`.
+    Label { at: ms_geom.Point }
+    Text { text: str }
+}
+
+priv struct SvgNode {
+    shape: Shape
+    look: Look = Look {}
+    /// The node after all within it.
+    after: u64 = 0
+    parent: u64 = 0
+    tag: str = "", id: str = "", classes: Vec<str> = []
+}
+
+/// What a paint's reference leads to: nothing, a gradient with that number or a pattern.
+@derive(Copy)
+priv enum Source { None, Gradient(u64), Pattern }
+
+priv struct Gradient {
+    node: u64
+    radial: bool
+    /// From where to where a linear one goes; the middle, focus and radius of a radial one.
+    from: ms_geom.Point, to: ms_geom.Point, radius: f64 = 0.0
+    /// In the units of the shape's surroundings, not in parts of the box around it.
+    absolute: bool, place: ms_geom.Transform
+    /// How it goes on after its ends: 0 as there, 1 back and forth, 2 from the start.
+    spread: u8 = 0
+    /// Where in it which color is, in order.
+    stops: Vec<(f64, u32)> = []
+    /// The gradient whose stops it has if it has none.
+    like: str = ""
+}
+
+/// The shapes of an SVG file.
+struct SvgScene {
+    priv nodes: Vec<SvgNode> = []
+    /// What paints refer to.
+    priv paints: Vec<Source> = [], priv gradients: Vec<Gradient> = []
+    /// Its part of the plane; none if it takes the box around all shapes.
+    priv view: Option<ms_geom.Rect> = .None
+    priv width: f64 = 0.0, priv height: f64 = 0.0, priv width_percent: bool = false, priv height_percent: bool = false
+    /// It has patterns, which only an SVG file does without, as MuseScore writes them in black.
+    patterned: bool = false
+    /// It has something that takes more than shapes to draw.
+    beyond: bool = false
+}
+
+// ---- Numbers, colors and lists
+
+priv fn is_digit(s: str, i: u64) -> bool { s.byte(i) >= '0' && s.byte(i) <= '9' }
+
+priv fn is_letter(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' }
+
+/// Where `what` comes next.
+priv fn next_at(s: str, what: str, from: u64) -> Option<u64> { (try s.find_from(what, from)).ok() }
+
+/// Reads the number at `at`, if there is one, and moves behind it.
+priv fn read_number(s: str, mut at: u64) -> Option<f64> {
+    let i = at
+    if i < s.len() && s.byte(i) is '+' | '-' { i += 1 }
+    let digits: u64 = 0
+    while i < s.len() && is_digit(s, i) { i += 1; digits += 1 }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        while i < s.len() && is_digit(s, i) { i += 1; digits += 1 }
+    }
+    if digits == 0 { return .None }
+    if i < s.len() && s.byte(i) is 'e' | 'E' {
+        let k = i + 1
+        if k < s.len() && s.byte(k) is '+' | '-' { k += 1 }
+        if k < s.len() && is_digit(s, k) {
+            while k < s.len() && is_digit(s, k) { k += 1 }
+            i = k
+        }
+    }
+    let start = if s.byte(at) == '+' { at + 1 } else { at }
+    let read = std.num.parse_f64(s[start..i]) ?? return .None
+    at = i
+    .Some(read)
+}
+
+priv fn skip_blanks(s: str, mut at: u64) { while at < s.len() && s.byte(at) is ' ' | '\t' | '\n' | '\r' { at += 1 } }
+
+/// Skips blanks and a comma among them.
+priv fn skip_comma(s: str, mut at: u64) {
+    skip_blanks(s, mut at)
+    if at < s.len() && s.byte(at) == ',' { at += 1 }
+    skip_blanks(s, mut at)
+}
+
+/// The numbers from `at` on, up to what is none.
+priv fn read_numbers(s: str, mut at: u64, mut out: Vec<f64>) {
+    out.clear()
+    skip_blanks(s, mut at)
+    while read_number(s, mut at) is .Some(x) {
+        out.push(x)
+        skip_comma(s, mut at)
+    }
+}
+
+/// The number that a value starts with, whatever its unit, or 0.
+priv fn plain_number(s: str) -> f64 {
+    let at: u64 = 0
+    skip_blanks(s, mut at)
+    read_number(s, mut at) ?? 0.0
+}
+
+/// A length in pixels, with which units Qt knows, and whether it's a percentage.
+priv fn read_length(s: str) -> Option<(f64, bool)> {
+    let v = s.trim()
+    let units: [(str, f64); 7] = [("%", 1.0), ("px", 1.0), ("pc", 1.0), ("pt", 1.25), ("mm", 3.543307), ("cm", 35.43307), ("in", 90.0)]
+    for (unit, scale) in units {
+        if !v.ends_with(unit) { continue }
+        let x = std.num.parse_f64(v[0..v.len() - unit.len()].trim()) ?? return .None
+        return .Some((x * scale, unit == "%"))
+    }
+    .Some((std.num.parse_f64(v) ?? return .None, false))
+}
+
+priv fn read_opacity(s: str) -> f64 { (std.num.parse_f64(s.trim()) ?? 1.0).max(0.0).min(1.0) }
+
+/// A color, if it's one that Qt knows: three or six digits, `rgb` or a name.
+priv fn read_color(s: str) -> Option<u32> {
+    let v = s.trim()
+    if v.starts_with("#") && !(v.len() is 4 | 7) || v.starts_with("rgba") { return .None }
+    if v.starts_with("rgb(") && v.ends_with(")") {
+        let inner = v[4..v.len() - 1].clone().replace(",", " ")
+        let parts = inner.split(" ").filter { x => !x.is_empty() }
+        if parts.len() != 3 { return .None }
+        let argb: u32 = 0xff
+        for x in parts {
+            let n = plain_number(x)
+            if x.ends_with("%") { n = n * 255.0 / 100.0 }
+            // Out of range it's no color, which shows nothing.
+            if n < 0.0 || n >= 256.0 { return .Some(0) }
+            argb = (argb << 8) | n.to_u32()
+        }
+        return .Some(argb)
+    }
+    let bytes = std.bytes.of_str(v)
+    let .Some(c) = svg.parse_color(bytes, svg.Span { start: 0, end: bytes.len() }) else { return .None }
+    .Some((c.a.to_u32() << 24) | (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32())
+}
+
+/// What a `transform` does, up to where it goes wrong.
+priv fn read_transform(s: str) -> ms_geom.Transform {
+    let t = ms_geom.Transform {}
+    let at: u64 = 0
+    let v: Vec<f64> = []
+    loop {
+        skip_comma(s, mut at)
+        let name = at
+        while at < s.len() && is_letter(s.byte(at)) { at += 1 }
+        let what = s[name..at]
+        skip_blanks(s, mut at)
+        if at >= s.len() || s.byte(at) != '(' { return t }
+        at += 1
+        read_numbers(s, mut at, mut v)
+        if at >= s.len() || s.byte(at) != ')' { return t }
+        at += 1
+        if what == "matrix" && v.len() == 6 { t = ms_geom.Transform { m11: v[0], m12: v[1], m21: v[2], m22: v[3], dx: v[4], dy: v[5] }.then(t) }
+        else if what == "translate" && v.len() is 1 | 2 { t.translate(v[0], if v.len() == 2 { v[1] } else { 0.0 }) }
+        else if what == "scale" && v.len() is 1 | 2 { t.scale(v[0], v[v.len() - 1]) }
+        else if what == "rotate" && v.len() == 1 { t.rotate(v[0]) }
+        else if what == "rotate" && v.len() == 3 {
+            t.translate(v[1], v[2])
+            t.rotate(v[0])
+            t.translate(-v[1], -v[2])
+        } else if what is "skewX" | "skewY" && v.len() == 1 {
+            let (sin, cos) = ms_geom.sin_cos(v[0] * (std.f64.PI / 180.0))
+            t.shear(if what == "skewX" { sin / cos } else { 0.0 }, if what == "skewY" { sin / cos } else { 0.0 })
+        } else { return t }
+    }
+}
+
+// ---- Paths (`parsePathDataFast`)
+
+/// Reads the data of a path up to where it goes wrong.
+priv fn read_path(s: str) -> ms_draw.Path {
+    let path = ms_draw.Path.new()
+    let at: u64 = 0
+    let v: Vec<f64> = []
+    let (now, start, ctrl) = (ms_geom.Point {}, ms_geom.Point {}, ms_geom.Point {})
+    let last: u8 = 0
+    loop {
+        skip_blanks(s, mut at)
+        if at >= s.len() { return path }
+        let letter = s.byte(at)
+        at += 1
+        let kind = if is_letter(letter) { letter & 0xdf } else { return path }
+        let step: u64 = match kind { 'M' | 'L' | 'T' => 2, 'H' | 'V' => 1, 'S' | 'Q' => 4, 'C' => 6, 'A' => 7, 'Z' => 0, _ => return path }
+        if kind == 'A' { read_arcs(s, mut at, mut v) } else { read_numbers(s, mut at, mut v) }
+        if kind == 'Z' {
+            path.close()
+            now = start
+            last = kind
+            continue
+        }
+        for i in 0..v.len() / step {
+            let a = v.view_of()[i * step..(i + 1) * step]
+            let from = if letter == kind { ms_geom.Point {} } else { now }
+            let end = if kind == 'H' { ms_geom.Point { x: from.x + a[0], y: now.y } }
+                else if kind == 'V' { ms_geom.Point { x: now.x, y: from.y + a[0] } }
+                else { ms_geom.Point { x: from.x + a[step - 2], y: from.y + a[step - 1] } }
+            match kind {
+                'M' if i == 0 => {
+                    path.move_to(end.x, end.y)
+                    start = end
+                }
+                'C' | 'S' => {
+                    let c1 = if kind == 'C' { from.add(.{ x: a[0], y: a[1] }) } else if last is 'C' | 'S' { now.mul(2.0).sub(ctrl) } else { now }
+                    ctrl = from.add(.{ x: a[step - 4], y: a[step - 3] })
+                    path.cubic_to(c1, ctrl, end)
+                }
+                'Q' | 'T' => {
+                    ctrl = if kind == 'Q' { from.add(.{ x: a[0], y: a[1] }) } else if last is 'Q' | 'T' { now.mul(2.0).sub(ctrl) } else { now }
+                    path.quad_to(ctrl, end)
+                }
+                'A' => add_arc(mut path, now, end, a)
+                _ => path.line_to(end.x, end.y)
+            }
+            now = end
+            last = kind
+        }
+    }
+}
+
+/// The numbers of arcs, whose two flags need nothing between them and what follows.
+priv fn read_arcs(s: str, mut at: u64, mut out: Vec<f64>) {
+    out.clear()
+    skip_blanks(s, mut at)
+    while at < s.len() {
+        if out.len() % 7 is 3 | 4 {
+            if !(s.byte(at) is '0' | '1') { return }
+            out.push(if s.byte(at) == '1' { 1.0 } else { 0.0 })
+            at += 1
+        } else { out.push(read_number(s, mut at) ?? return) }
+        skip_comma(s, mut at)
+    }
+}
+
+/// `pathArc`: `a` has the radii, their turn, the two flags and the end. One without a radius leaves nothing.
+priv fn add_arc(mut path: ms_draw.Path, from: ms_geom.Point, to: ms_geom.Point, a: [f64]) {
+    if a[0] == 0.0 || a[1] == 0.0 { return }
+    let (rx, ry) = (a[0].abs(), a[1].abs())
+    let (sin, cos) = ms_geom.sin_cos(a[2] * (std.f64.PI / 180.0))
+    let half = from.sub(to).mul(0.5)
+    let (dx, dy) = (cos * half.x + sin * half.y, cos * half.y - sin * half.x)
+    let need = dx * dx / (rx * rx) + dy * dy / (ry * ry)
+    if need > 1.0 {
+        rx *= need.sqrt()
+        ry *= need.sqrt()
+    }
+    // Where the ellipse is a circle of radius 1.
+    let (x0, y0) = ((cos * from.x + sin * from.y) / rx, (cos * from.y - sin * from.x) / ry)
+    let (x1, y1) = ((cos * to.x + sin * to.y) / rx, (cos * to.y - sin * to.x) / ry)
+    let d = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
+    if d == 0.0 { return }
+    let off = (1.0 / d - 0.25).max(0.0).sqrt()
+    let sweep = a[4] != 0.0
+    if sweep == (a[3] != 0.0) { off = -off }
+    let (xc, yc) = (0.5 * (x0 + x1) - off * (y1 - y0), 0.5 * (y0 + y1) + off * (x1 - x0))
+    let first = (y0 - yc).atan2(x0 - xc)
+    let arc = (y1 - yc).atan2(x1 - xc) - first
+    if arc < 0.0 && sweep { arc += 2.0 * std.f64.PI } else if arc > 0.0 && !sweep { arc -= 2.0 * std.f64.PI }
+    let count = (arc / (std.f64.PI * 0.5 + 0.001)).abs().ceil()
+    // From there back to the plane.
+    let back = ms_geom.Transform { m11: cos * rx, m12: sin * rx, m21: -sin * ry, m22: cos * ry }
+    for i in 0..count.to_u64() {
+        let (s0, c0) = ms_geom.sin_cos(first + i.to_f64() * arc / count)
+        let (s1, c1) = ms_geom.sin_cos(first + (i + 1).to_f64() * arc / count)
+        let turn = 0.5 * arc / count
+        let (quarter, _) = ms_geom.sin_cos(turn * 0.5)
+        let (whole, _) = ms_geom.sin_cos(turn)
+        let t = 8.0 / 3.0 * quarter * quarter / whole
+        path.cubic_to(
+            back.map(.{ x: xc + c0 - t * s0, y: yc + s0 + t * c0 }), back.map(.{ x: xc + c1 + t * s1, y: yc + s1 - t * c1 })
+            back.map(.{ x: xc + c1, y: yc + s1 })
+        )
+    }
+}
+
+// ---- Style sheets
+
+/// One step of a selector: an element with all of these, right within the step before it or anywhere in it.
+priv struct Step { tag: str = "", id: str = "", classes: Vec<str> = [], child: bool = false }
+priv struct Rule { steps: Vec<Step>, weight: u64, says: str }
+
+/// Adds the rules of a style sheet. Selectors with more than names, classes and ids apply to nothing.
+priv fn read_sheet(css: str, mut rules: Vec<Rule>) {
+    let text = ""
+    let rest: u64 = 0
+    while next_at(css, "/*", rest) is .Some(i) {
+        text.push(css[rest..i])
+        rest = (next_at(css, "*/", i + 2) ?? css.len() - 2) + 2
+    }
+    text.push(css[rest..css.len()])
+    let at: u64 = 0
+    while next_at(text, "{", at) is .Some(open) {
+        let close = next_at(text, "}", open) ?? text.len()
+        let selectors = text[at..open].clone()
+        for one in selectors.split(",") {
+            if read_selector(one) is .Some((steps, weight)) { rules.push(Rule { steps, weight, says: text[open + 1..close].clone() }) }
+        }
+        at = std.num.min(close + 1, text.len())
+    }
+    rules.sort_by_key { r => r.weight }
+}
+
+priv fn read_selector(s: str) -> Option<(Vec<Step>, u64)> {
+    let steps: Vec<Step> = []
+    let weight: u64 = 0
+    let child = false
+    for word in s.replace(">", " > ").replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") {
+        if word.is_empty() { continue }
+        if word == ">" { child = true; continue }
+        let step = Step { child }
+        child = false
+        let i: u64 = 0
+        while i < word.len() {
+            let mark = word.byte(i)
+            let from = if mark is '.' | '#' { i + 1 } else { i }
+            let end = from
+            while end < word.len() && !(word.byte(end) is '.' | '#') {
+                if word.byte(end) is ':' | '[' | '+' | '~' | '@' { return .None }
+                end += 1
+            }
+            let name = word[from..end]
+            if mark == '.' { step.classes.push(name.clone()); weight += 1000 }
+            else if mark == '#' { step.id = name.clone(); weight += 1000000 }
+            else if name != "*" { step.tag = name.clone(); weight += 1 }
+            i = std.num.max(end, i + 1)
+        }
+        steps.push(move step)
+    }
+    if steps.is_empty() { .None } else { .Some((steps, weight)) }
+}
+
+priv fn SvgNode.fits(n: SvgNode, step: Step) -> bool {
+    (step.tag.is_empty() || step.tag == n.tag) && (step.id.is_empty() || step.id == n.id) && step.classes.all({ c => n.classes.contains(c) })
+}
+
+/// Whether node `i` is what the first `count` steps lead to.
+priv fn SvgScene.selected(sc: SvgScene, i: u64, steps: [Step], count: u64) -> bool {
+    if !sc.nodes[i].fits(steps[count - 1]) { return false }
+    if count == 1 { return true }
+    let up = i
+    while up != 0 {
+        up = sc.nodes[up].parent
+        if sc.selected(up, steps, count - 1) { return true }
+        if steps[count - 1].child { return false }
+    }
+    false
+}
+
+// ---- Elements
+
+/// Reads `<!ENTITY name "text">` of a document type and puts the texts in place of the names.
+priv fn expand_entities(data: [u8]) -> Option<Vec<u8>> {
+    let s = std.text.from_utf8_slice(data) ?? return .None
+    let at: u64 = 0
+    let known: Vec<(str, str)> = []
+    while next_at(s, "<!ENTITY", at) is .Some(i) {
+        at = i + 8
+        let end = next_at(s, ">", at) ?? break
+        let open = at
+        while open < end && !(s.byte(open) is '"' | '\'') { open += 1 }
+        let close = open + 1
+        while close < end && s.byte(close) != s.byte(open) { close += 1 }
+        if close >= end { continue }
+        known.push(("&${s[at..open].trim()};", s[open + 1..close].clone()))
+    }
+    if known.is_empty() { return .None }
+    // Each is replaced once, so none can grow without end.
+    for (name, text) in known {
+        s = s.replace(name, text)
+        if s.len() > data.len() * 4 + 65536 { return .None }
+    }
+    .Some(std.bytes.of_str(s))
+}
+
+/// A list of the declarations of an element, what counts more later.
+priv fn add_declarations(says: str, mut out: Vec<(str, str)>) {
+    for one in says.split(";") {
+        let colon = one.find(":") ?? continue
+        let value = one[colon + 1..one.len()].clone().replace("!important", "")
+        out.push((one[0..colon].trim().clone(), value.trim().clone()))
+    }
+}
+
+/// Reads an SVG file, or just what its outermost element says if `head`. None if it isn't well-formed: then nothing is drawn.
+fn SvgScene.read(file: [u8], head: bool = false) -> Option<SvgScene> {
+    let packed = file.starts_with(b"\x1f\x8b")
+    let plain = if packed { std.compress.gzip.decompress(file, 1 << 28) ?? return .None } else { [] }
+    let data = if packed { plain.view_of() } else { file }
+    let expanded = expand_entities(data)
+    let scan = xml.Scanner.new()
+    if expanded is .Some(x) { ms_score.scan_xml(mut scan, x) ?? return .None } else { ms_score.scan_xml(mut scan, data) ?? return .None }
+    let sc = SvgScene {}
+    let rules: Vec<Rule> = []
+    let references: Vec<str> = []
+    // The elements that are open, with their node or that of what is around one that isn't drawn; the colors for
+    // `currentColor`; inside how many of them nothing counts.
+    let open: Vec<(str, u64, u32)> = []
+    let skipped: u64 = 0
+    let sheet: Option<str> = .None
+    let done = false
+    loop {
+        let step = scan.next() ?? return .None
+        let .Token(t) = step else { break }
+        let buf = scan.buffer()
+        match t.kind {
+            .StartTag | .EmptyTag => {
+                if done { return .None }
+                let tag = std.text.from_utf8_slice(t.local(buf)) ?? return .None
+                let start = t.kind is .StartTag
+                let (parent, color) = if open.is_empty() { (0u64, ms_draw.BLACK) } else { (open[open.len() - 1].1, open[open.len() - 1].2) }
+                let node = parent
+                if skipped > 0 || !open.is_empty() && tag == "svg" {
+                    if start { skipped += 1 }
+                } else if tag == "style" {
+                    sheet = .Some("")
+                } else {
+                    if open.is_empty() && tag != "svg" { return .None }
+                    let own: Option<Shape> = if open.is_empty() { .Some(.Group) } else { read_shape(tag, t, buf) }
+                    if own is .Some(_) {
+                        let .Some(shape) = move own else { continue }
+                        node = sc.nodes.len()
+                        if tag is "linearGradient" | "radialGradient" { sc.gradients.push(read_gradient(tag, node, t, buf)) }
+                        color = sc.add(move shape, tag, parent, color, t, buf, rules, mut references)
+                        if node == 0 {
+                            sc.read_size(t, buf)
+                            if head && (sc.view.is_some() || sc.width > 0.0 && sc.height > 0.0) { return .Some(sc) }
+                        }
+                    }
+                }
+                if start { open.push((tag.clone(), node, color)) } else if tag == "style" { sheet = .None }
+                if open.is_empty() { done = true }
+            }
+            .EndTag => {
+                let (tag, node, _) = open.pop() ?? return .None
+                if tag != (std.text.from_utf8_slice(t.local(buf)) ?? return .None) { return .None }
+                if skipped > 0 { skipped -= 1 }
+                if sheet is .Some(css) && tag == "style" {
+                    read_sheet(css, mut rules)
+                    sheet = .None
+                }
+                if node < sc.nodes.len() && (open.is_empty() || open[open.len() - 1].1 != node) { sc.nodes[node].after = sc.nodes.len() }
+                if open.is_empty() { done = true }
+            }
+            .Text | .Cdata => {
+                if open.is_empty() || skipped > 0 { continue }
+                let raw = t.content(buf)
+                let text = if t.kind is .Text { xml.decode(raw) } else { std.text.from_utf8_slice(raw) ?? "" }
+                if sheet is .Some(css) { sheet = .Some("$css$text"); continue }
+                sc.add_text(open[open.len() - 1].1, text)
+            }
+            _ => {}
+        }
+    }
+    if !done || sc.nodes.is_empty() { return .None }
+    for id in references { sc.paints.push(sc.check_reference(id)) }
+    for k in 0..sc.gradients.len() {
+        // Stops come from the one it's like, or the one that is like.
+        let from = k
+        for _ in 0..8 {
+            if !sc.gradients[from].stops.is_empty() { break }
+            let .Some(i) = sc.named(sc.gradients[from].like) else { break }
+            from = sc.gradient_of(i) ?? break
+        }
+        if from != k { sc.gradients[k].stops = sc.gradients[from].stops.clone() }
+    }
+    for i in 0..sc.nodes.len() {
+        // A group that is less than opaque is mixed in as a whole.
+        if sc.nodes[i].look.opacity < 1.0 && sc.nodes[i].shape is .Group && sc.nodes[i].after > i + 1 && sc.nodes[i + 1].after < sc.nodes[i].after { sc.beyond = true }
+    }
+    // One that uses itself makes the whole file wrong.
+    let budget: u64 = 200000
+    if !sc.ends(0, sc.nodes.len(), 0, mut budget) { return .None }
+    .Some(sc)
+}
+
+/// Whether nothing uses itself among the nodes from `first` to `end`, `depth` uses deep.
+priv fn SvgScene.ends(sc: SvgScene, first: u64, end: u64, depth: u64, mut budget: u64) -> bool {
+    for i in first..end {
+        if budget == 0 || depth > 32 { return false }
+        budget -= 1
+        if sc.nodes[i].shape is .Use { to, .. } && sc.named(to) is .Some(k) && !sc.ends(k, sc.nodes[k].after, depth + 1, mut budget) { return false }
+    }
+    true
+}
+
+priv fn SvgScene.named(sc: SvgScene, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for i in 0..sc.nodes.len() { if sc.nodes[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Notes what a mask, a filter, a marker or a paint with this name needs. Returns whether it's a paint.
+priv fn SvgScene.check_reference(mut sc: SvgScene, id: str) -> Source {
+    let .Some(i) = sc.named(id) else { return .None }
+    let tag = sc.nodes[i].tag.clone()
+    if tag is "mask" | "filter" | "marker" { sc.beyond = true }
+    if tag == "pattern" { sc.patterned = true; return .Pattern }
+    if sc.gradient_of(i) is .Some(k) { .Gradient(k) } else { .None }
+}
+
+/// The gradient that node `i` is.
+priv fn SvgScene.gradient_of(sc: SvgScene, i: u64) -> Option<u64> {
+    for k in 0..sc.gradients.len() { if sc.gradients[k].node == i { return .Some(k) } }
+    .None
+}
+
+/// Reads a gradient but for its stops.
+priv fn read_gradient(tag: str, node: u64, t: xml.Token, buf: [u8]) -> Gradient {
+    let radial = tag == "radialGradient"
+    let middle = ms_geom.Point { x: part_of(t, buf, "cx", 0.5), y: part_of(t, buf, "cy", 0.5) }
+    let like = attribute(t, buf, "xlink:href")
+    if like.is_empty() { like = attribute(t, buf, "href") }
+    Gradient {
+        node, radial
+        from: if radial { middle } else { .{ x: part_of(t, buf, "x1", 0.0), y: part_of(t, buf, "y1", 0.0) } }
+        to: if radial { .{ x: part_of(t, buf, "fx", middle.x), y: part_of(t, buf, "fy", middle.y) } } else { .{ x: part_of(t, buf, "x2", 1.0), y: part_of(t, buf, "y2", 0.0) } }
+        radius: part_of(t, buf, "r", 0.5)
+        absolute: attribute(t, buf, "gradientUnits") == "userSpaceOnUse", place: read_transform(attribute(t, buf, "gradientTransform"))
+        spread: match attribute(t, buf, "spreadMethod") { "reflect" => 1, "repeat" => 2, _ => 0 }
+        like: if like.starts_with("#") { like[1..like.len()].clone() } else { "" }
+    }
+}
+
+/// A number or a percentage, or `other` if there is none.
+priv fn part_of(t: xml.Token, buf: [u8], name: str, other: f64) -> f64 {
+    let value = attribute(t, buf, name)
+    if value.is_empty() { return other }
+    plain_number(value) / (if value.ends_with("%") { 100.0 } else { 1.0 })
+}
+
+/// Adds a stop to the gradient that it's in.
+priv fn SvgScene.add_stop(mut sc: SvgScene, parent: u64, t: xml.Token, buf: [u8], says: Vec<(str, str)>, color: u32) {
+    let .Some(k) = sc.gradient_of(parent) else { return }
+    let ink = ms_draw.BLACK
+    let opacity = 1.0
+    for (name, value) in says {
+        if name == "stop-color" { ink = if value == "currentColor" { color } else { read_color(value) ?? ink } }
+        if name == "stop-opacity" { opacity = read_opacity(value) }
+    }
+    let at = part_of(t, buf, "offset", 0.0).max(0.0).min(1.0)
+    let n = sc.gradients[k].stops.len()
+    if n > 0 { at = at.max(sc.gradients[k].stops[n - 1].0) }
+    sc.gradients[k].stops.push((at, faded(ink, opacity)))
+}
+
+/// A color between two, each part of it on its own (`QGradient::ComponentInterpolation`).
+priv fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let out: u32 = 0
+    for shift in [24u32, 16, 8, 0] {
+        let (from, to) = (((a >> shift) & 255).to_f64(), ((b >> shift) & 255).to_f64())
+        out |= (from + (to - from) * t).round().to_u32() << shift
+    }
+    out
+}
+
+priv fn Gradient.color_at(g: Gradient, t: f64) -> u32 {
+    let n = g.stops.len()
+    if n == 0 { return ms_draw.BLACK }
+    let at = t
+    if g.spread == 1 { at = (at - 2.0 * (at / 2.0).floor()); if at > 1.0 { at = 2.0 - at } }
+    if g.spread == 2 { at -= at.floor() }
+    if at <= g.stops[0].0 { return g.stops[0].1 }
+    for i in 1..n {
+        let (from, to) = (g.stops[i - 1].0, g.stops[i].0)
+        if at < to { return mix(g.stops[i - 1].1, g.stops[i].1, (at - from) / (to - from)) }
+    }
+    g.stops[n - 1].1
+}
+
+/// How far in the gradient a point of its plane is.
+priv fn Gradient.part_at(g: Gradient, q: ms_geom.Point) -> f64 {
+    if !g.radial {
+        let way = g.to.sub(g.from)
+        let len = way.dot(way)
+        return if len == 0.0 { 1.0 } else { q.sub(g.from).dot(way) / len }
+    }
+    // The circle that the point is on, of those from the focus to the full one.
+    let d = q.sub(g.to)
+    let e = g.from.sub(g.to)
+    let a = g.radius * g.radius - e.dot(e)
+    if a <= 0.0 { return 1.0 }
+    let b = d.dot(e)
+    (b + (b * b + a * d.dot(d)).max(0.0).sqrt()) / a
+}
+
+priv fn attribute(t: xml.Token, buf: [u8], name: str) -> str { if t.attr_qualified(buf, name) is .Some(a) { a.value(buf) } else { "" } }
+priv fn number_of(t: xml.Token, buf: [u8], name: str) -> f64 { plain_number(attribute(t, buf, name)) }
+
+/// What an element is, if it's one that Qt's module knows. What is within others counts as if they weren't there.
+priv fn read_shape(tag: str, t: xml.Token, buf: [u8]) -> Option<Shape> {
+    match tag {
+        "g" | "a" => .Some(.Group)
+        "switch" => .Some(.Switch)
+        "symbol" => .Some(.Symbol { view: read_view(attribute(t, buf, "viewBox")) })
+        "defs" | "stop" | "mask" | "marker" | "filter" | "pattern" | "linearGradient" | "radialGradient" => .Some(.Hidden)
+        "use" => {
+            let to = attribute(t, buf, "xlink:href")
+            if to.is_empty() { to = attribute(t, buf, "href") }
+            .Some(.Use { to: if to.starts_with("#") { to[1..to.len()].clone() } else { "" }, by: .{ x: number_of(t, buf, "x"), y: number_of(t, buf, "y") } })
+        }
+        "path" => .Some(.Path { path: read_path(attribute(t, buf, "d")) })
+        "rect" => {
+            let (w, _) = read_length(attribute(t, buf, "width")) ?? return .None
+            let (h, _) = read_length(attribute(t, buf, "height")) ?? return .None
+            if w <= 0.0 || h <= 0.0 { return .None }
+            let (rx, ry) = (number_of(t, buf, "rx"), number_of(t, buf, "ry"))
+            if attribute(t, buf, "ry").is_empty() { ry = rx } else if attribute(t, buf, "rx").is_empty() { rx = ry }
+            let r = ms_geom.Rect.new(number_of(t, buf, "x"), number_of(t, buf, "y"), w, h)
+            // Pixels are filled differently in plain ones, which painters know polygons by.
+            if rx <= 0.0 || ry <= 0.0 { return .Some(.Poly { points: [r.top_left(), r.top_right(), r.bottom_right(), r.bottom_left()], closed: true }) }
+            let path = ms_draw.Path.new()
+            path.add_rounded_rect(r, rx, ry)
+            .Some(.Path { path })
+        }
+        "circle" | "ellipse" => {
+            let rx = number_of(t, buf, if tag == "circle" { "r" } else { "rx" })
+            let ry = if tag == "circle" { rx } else { number_of(t, buf, "ry") }
+            if rx < 0.0 || ry < 0.0 { return .None }
+            let path = ms_draw.Path.new()
+            path.add_ellipse(ms_geom.Rect.new(number_of(t, buf, "cx") - rx, number_of(t, buf, "cy") - ry, rx * 2.0, ry * 2.0))
+            .Some(.Path { path })
+        }
+        "line" => .Some(.Line { from: .{ x: number_of(t, buf, "x1"), y: number_of(t, buf, "y1") }, to: .{ x: number_of(t, buf, "x2"), y: number_of(t, buf, "y2") } })
+        "polyline" | "polygon" => {
+            let v: Vec<f64> = []
+            let at: u64 = 0
+            read_numbers(attribute(t, buf, "points"), mut at, mut v)
+            .Some(.Poly { points: [ms_geom.Point { x: v[2 * i], y: v[2 * i + 1] } for i in 0..v.len() / 2], closed: tag == "polygon" })
+        }
+        "image" => read_image(t, buf)
+        "text" => .Some(.Label { at: .{ x: number_of(t, buf, "x"), y: number_of(t, buf, "y") } })
+        "tspan" => .Some(.Group)
+        _ => .None
+    }
+}
+
+/// An image that is in the file itself. Others show nothing.
+priv fn read_image(t: xml.Token, buf: [u8]) -> Option<Shape> {
+    let source = attribute(t, buf, "xlink:href")
+    if source.is_empty() { source = attribute(t, buf, "href") }
+    let data = next_at(source, ";base64,", 0) ?? return .None
+    let (w, _) = read_length(attribute(t, buf, "width")) ?? return .None
+    let (h, _) = read_length(attribute(t, buf, "height")) ?? return .None
+    let code = source[data + 8..source.len()].clone().replace("\n", "").replace("\r", "").replace("\t", "").replace(" ", "")
+    let file = std.enc.base64_decode_vec(code, .Standard) ?? return .None
+    let image.Image { w: width, h: height, pixels: rgba } = image.decode(file, image.Caps.default()) ?? return .None
+    .Some(.Image { box: ms_geom.Rect.new(number_of(t, buf, "x"), number_of(t, buf, "y"), w, h), width, height, rgba })
+}
+
+/// Adds a node with its look; returns the color that `currentColor` is within it.
+priv fn SvgScene.add(mut sc: SvgScene, move shape: Shape, tag: str, parent: u64, color: u32, t: xml.Token, buf: [u8], rules: Vec<Rule>, mut references: Vec<str>) -> u32 {
+    let i = sc.nodes.len()
+    let classes = [c.clone() for c in attribute(t, buf, "class").split(" ") if !c.is_empty()]
+    sc.nodes.push(SvgNode { shape, parent, after: i + 1, tag: tag.clone(), id: attribute(t, buf, "id"), classes })
+    let says: Vec<(str, str)> = []
+    let attrs = t.attrs(buf)
+    while attrs.next(buf) is .Some(a) {
+        if !(a.qualified(buf) == b"style") { says.push((std.text.from_utf8_slice(a.qualified(buf)) ?? "", a.value(buf))) }
+    }
+    for r in rules { if sc.selected(i, r.steps, r.steps.len()) { add_declarations(r.says, mut says) } }
+    add_declarations(attribute(t, buf, "style"), mut says)
+    let ink = color
+    for (name, value) in says { if name == "color" && read_color(value) is .Some(c) { ink = c } }
+    if tag == "stop" { sc.add_stop(parent, t, buf, says, ink) }
+    let look = Look {}
+    for (name, value) in says {
+        if value == "inherit" { continue }
+        if value.starts_with("url(") { references.push(url_name(value)) }
+        look.take(name, value, ink, references.len().to_u32())
+    }
+    // `transform` is an attribute only.
+    let place = attribute(t, buf, "transform")
+    if !place.is_empty() { look.place = .Some(read_transform(place)) }
+    sc.nodes[i].look = look
+    ink
+}
+
+/// The name in `url(#name)`.
+priv fn url_name(value: str) -> str {
+    let from = value.find("#") ?? return ""
+    let to = next_at(value, ")", from) ?? return ""
+    let name = value[from + 1..to].clone().replace("\"", "").replace("'", "")
+    name.trim().clone()
+}
+
+/// `named` is the number of the reference after this one.
+priv fn read_paint(value: str, color: u32, named: u32) -> Option<Paint> {
+    if value == "none" { return .Some(.None) }
+    if value.starts_with("url(") { return .Some(.Named(named - 1)) }
+    if value == "currentColor" { return .Some(.Color(color)) }
+    .Some(.Color(read_color(value) ?? return .None))
+}
+
+/// Takes in what a property says; what makes no sense counts as not said.
+priv fn Look.take(mut look: Look, name: str, value: str, color: u32, references: u32) {
+    match name {
+        "fill" => if read_paint(value, color, references) is .Some(x) { look.fill = .Some(x) }
+        "stroke" => if read_paint(value, color, references) is .Some(x) { look.stroke = .Some(x) }
+        "fill-opacity" => look.fill_opacity = .Some(read_opacity(value))
+        "stroke-opacity" => look.stroke_opacity = .Some(read_opacity(value))
+        "opacity" => look.opacity = read_opacity(value)
+        "fill-rule" => look.winding = .Some(value != "evenodd")
+        "stroke-width" => look.width = .Some(plain_number(value))
+        "stroke-linecap" => look.cap = .Some(match value { "square" => 16, "round" => 32, _ => 0 })
+        "stroke-linejoin" => look.join = .Some(match value { "bevel" => 64, "round" => 128, _ => 0 })
+        "stroke-miterlimit" => look.miter = .Some(plain_number(value))
+        "stroke-dashoffset" => look.dash_offset = .Some(plain_number(value))
+        "stroke-dasharray" => {
+            let v: Vec<f64> = []
+            let at: u64 = 0
+            if value != "none" { read_numbers(value, mut at, mut v) }
+            if v.len() % 2 == 1 { for k in 0..v.len() { v.push(v[k]) } }
+            look.dash = .Some(v)
+        }
+        "display" => look.hidden = value == "none"
+        "visibility" => look.visible = .Some(value == "visible")
+        "font-family" => look.family = .Some(value.replace("'", "").replace("\"", ""))
+        "font-size" => if read_length(value) is .Some((x, _)) { look.size = .Some(x) }
+        "font-weight" => look.bold = .Some(value is "bold" | "bolder" | "600" | "700" | "800" | "900")
+        "font-style" => look.italic = .Some(value is "italic" | "oblique")
+        "text-anchor" => look.anchor = .Some(match value { "middle" => 0.5, "end" => 1.0, _ => 0.0 })
+        _ => {}
+    }
+}
+
+priv fn read_view(s: str) -> Option<ms_geom.Rect> {
+    let v: Vec<f64> = []
+    let at: u64 = 0
+    read_numbers(s, mut at, mut v)
+    if v.len() < 4 { .None } else { .Some(ms_geom.Rect.new(v[0], v[1], v[2], v[3])) }
+}
+
+priv fn SvgScene.read_size(mut sc: SvgScene, t: xml.Token, buf: [u8]) {
+    let width = read_length(attribute(t, buf, "width"))
+    let height = read_length(attribute(t, buf, "height"))
+    if width is .Some((w, percent)) { sc.width = w; sc.width_percent = percent }
+    if height is .Some((h, percent)) { sc.height = h; sc.height_percent = percent }
+    sc.view = read_view(attribute(t, buf, "viewBox"))
+    if sc.view.is_none() && width.is_some() && height.is_some() { sc.view = .Some(ms_geom.Rect.new(0.0, 0.0, sc.width, sc.height)) }
+    // The size in points is taken as one in pixels, unlike the part of the plane.
+    if attribute(t, buf, "width").ends_with("pt") { sc.width = number_of(t, buf, "width") }
+    if attribute(t, buf, "height").ends_with("pt") { sc.height = number_of(t, buf, "height") }
+}
+
+/// Adds text within a `<text>`.
+priv fn SvgScene.add_text(mut sc: SvgScene, parent: u64, text: str) {
+    let up = parent
+    while up != 0 && !(sc.nodes[up].shape is .Label { .. }) { up = sc.nodes[up].parent }
+    if up == 0 { return }
+    sc.nodes.push(SvgNode { shape: .Text { text: text.clone() }, parent, after: sc.nodes.len() + 1 })
+}
+
+/// The part of the plane that it shows: what it says, or the box around its shapes.
+priv fn SvgScene.window(sc: SvgScene) -> ms_geom.Rect {
+    if sc.view is .Some(r) && !r.is_empty() { return r }
+    let p = ms_draw.Painter.new("bounds")
+    let hand = SvgHand {}
+    sc.draw_node(0, mut hand, mut p)
+    p.extent() ?? ms_geom.Rect {}
+}
+
+/// How large it is, in whole pixels (`QSvgTinyDocument::size`).
+fn SvgScene.size(sc: SvgScene) -> ms_geom.Size {
+    let (w, h) = (sc.width.trunc(), sc.height.trunc())
+    if w > 0.0 && h > 0.0 && !sc.width_percent && !sc.height_percent { return .{ w, h } }
+    let view = sc.window()
+    if w <= 0.0 || h <= 0.0 { return .{ w: view.w.round(), h: view.h.round() } }
+    .{ w: if sc.width_percent { (0.01 * w * view.w).round() } else { w }, h: if sc.height_percent { (0.01 * h * view.h).round() } else { h } }
+}
+
+// ---- Drawing
+
+/// How shapes are drawn where the painter is in the picture.
+priv struct SvgHand {
+    fill: Paint = .Color(ms_draw.BLACK), fill_opacity: f64 = 1.0, winding: bool = true
+    stroke: Paint = .None, stroke_opacity: f64 = 1.0, width: f64 = 1.0, cap: u8 = 0, join: u8 = 0, miter: f64 = 4.0
+    dash: Vec<f64> = [], dash_offset: f64 = 0.0
+    opacity: f64 = 1.0, visible: bool = true
+    family: str = "", size: f64 = 13.0, bold: bool = false, italic: bool = false, anchor: f64 = 0.0
+}
+
+priv fn SvgHand.put_on(mut h: SvgHand, look: Look) {
+    h.fill = look.fill ?? h.fill
+    h.fill_opacity = look.fill_opacity ?? h.fill_opacity
+    h.winding = look.winding ?? h.winding
+    h.stroke = look.stroke ?? h.stroke
+    h.stroke_opacity = look.stroke_opacity ?? h.stroke_opacity
+    // A pen keeps its width of 1 if told to be less than nothing.
+    if look.width is .Some(w) { h.width = if w < 0.0 { 1.0 } else { w } }
+    h.cap = look.cap ?? h.cap
+    h.join = look.join ?? h.join
+    h.miter = look.miter ?? h.miter
+    if look.dash is .Some(d) { h.dash = d.clone() }
+    h.dash_offset = look.dash_offset ?? h.dash_offset
+    h.opacity *= look.opacity
+    h.visible = look.visible ?? h.visible
+    // A list of families is none that Qt's module knows.
+    if look.family is .Some(f) { h.family = if f.contains(",") { "" } else { f.clone() } }
+    h.size = look.size ?? h.size
+    h.bold = look.bold ?? h.bold
+    h.italic = look.italic ?? h.italic
+    h.anchor = look.anchor ?? h.anchor
+}
+
+priv fn faded(argb: u32, by: f64) -> u32 { (((argb >> 24).to_f64() * by).round().to_u32() << 24) | (argb & 0xffffff) }
+
+/// The color of a paint, for a gradient that in its middle: lines and texts have no more. MuseScore writes gradients and
+/// patterns to SVG files as black.
+priv fn SvgScene.color(sc: SvgScene, paint: Paint, svg: bool) -> Option<u32> {
+    match paint {
+        .None => .None
+        .Color(c) => .Some(c)
+        .Named(i) => match sc.paints[i] {
+            .None => .None
+            .Gradient(k) if !svg => .Some(sc.gradients[k].color_at(0.5))
+            _ => .Some(ms_draw.BLACK)
+        }
+    }
+}
+
+/// Takes a brush for filling, if there is anything to fill with.
+priv fn SvgScene.to_fill(sc: SvgScene, h: SvgHand, mut p: ms_draw.Painter) -> bool {
+    let .Some(c) = sc.color(h.fill, p.is_svg()) else { return false }
+    let left = p.set_opacity(h.opacity * h.fill_opacity)
+    p.set_pen(ms_draw.Pen { style: 0 })
+    p.set_brush(ms_draw.Brush { color: faded(c, left) })
+    true
+}
+
+/// Takes a pen, if there is anything to draw lines with.
+priv fn SvgScene.to_stroke(sc: SvgScene, h: SvgHand, mut p: ms_draw.Painter) -> bool {
+    let .Some(c) = sc.color(h.stroke, p.is_svg()) else { return false }
+    if h.width == 0.0 { return false }
+    let left = p.set_opacity(h.opacity * h.stroke_opacity)
+    p.set_brush(ms_draw.Brush { style: 0 })
+    // Dashes are counted in widths.
+    let dashed = h.dash.any { d => d > 0.0 }
+    let dash: Vec<f64> = if dashed { [d / h.width for d in h.dash] } else { [] }
+    p.set_pen(ms_draw.Pen {
+        color: faded(c, left), width: h.width, style: if dashed { 6 } else { 1 }, cap: h.cap, join: h.join, miter: h.miter
+        dash, dash_offset: if dashed { h.dash_offset / h.width } else { 0.0 }
+    })
+    true
+}
+
+/// Our units in a pixel of a gradient.
+const GRADIENT_PIXEL: f64 = 4.0
+
+/// Fills a path with the gradient that it's to be filled with: a picture of it, seen through the path. False if there is none.
+priv fn SvgScene.fill_gradient(sc: SvgScene, h: SvgHand, path: ms_draw.Path, mut p: ms_draw.Painter) -> bool {
+    if p.is_svg() { return false }
+    let .Named(i) = h.fill else { return false }
+    let .Gradient(k) = sc.paints[i] else { return false }
+    let g = sc.gradients[k]
+    let box = path.bounds()
+    if g.stops.is_empty() || box.w <= 0.0 || box.h <= 0.0 { return true }
+    let there = g.place
+    if !g.absolute { there = there.then(ms_geom.Transform { m11: box.w, m22: box.h, dx: box.x, dy: box.y }) }
+    let back = there.inverted()
+    let world = p.state().transform
+    let (dx, dy) = ((world.m11 * world.m11 + world.m12 * world.m12).sqrt(), (world.m21 * world.m21 + world.m22 * world.m22).sqrt())
+    if dx == 0.0 || dy == 0.0 { return true }
+    let (cols, rows) = ((box.w * dx / GRADIENT_PIXEL).ceil().max(1.0).min(2048.0), (box.h * dy / GRADIENT_PIXEL).ceil().max(1.0).min(2048.0))
+    let (w, high) = (box.w / cols, box.h / rows)
+    // A pixel more on each side, for edges that are partly covered.
+    let (wide, tall) = (cols.to_u64() + 2, rows.to_u64() + 2)
+    let rgba = Vec.with_capacity<u8>(wide * tall * 4)
+    let left = h.opacity * h.fill_opacity
+    // The colors of a thousand parts, as many as Qt has.
+    let table: Vec<u32> = [faded(g.color_at((n.to_f64() + 0.5) / 1024.0), left) for n in 0..1024]
+    for y in 0..tall {
+        for x in 0..wide {
+            let at = g.part_at(back.map(.{ x: box.x + (x.to_f64() - 0.5) * w, y: box.y + (y.to_f64() - 0.5) * high }))
+            let c = if at >= 0.0 && at < 1.0 { table[(at * 1024.0).to_u64()] } else { faded(g.color_at(at), left) }
+            rgba.push(((c >> 16) & 255).to_u8())
+            rgba.push(((c >> 8) & 255).to_u8())
+            rgba.push((c & 255).to_u8())
+            rgba.push((c >> 24).to_u8())
+        }
+    }
+    p.save()
+    p.set_clip_path(path)
+    p.draw_pixmap(ms_draw.Pixmap { rect: ms_geom.Rect.new(box.x - w, box.y - high, box.w + 2.0 * w, box.h + 2.0 * high), width: wide.to_u32(), height: tall.to_u32(), rgba })
+    p.restore()
+    true
+}
+
+/// Draws the picture over all of `box`.
+fn SvgScene.draw(sc: SvgScene, box: ms_geom.Rect, mut p: ms_draw.Painter) {
+    let view = sc.window()
+    if view.is_empty() { return }
+    p.save()
+    p.translate(box.x - view.x * (box.w / view.w), box.y - view.y * (box.h / view.h))
+    p.scale(box.w / view.w, box.h / view.h)
+    let hand = SvgHand {}
+    sc.draw_node(0, mut hand, mut p)
+    p.restore()
+}
+
+/// Its pixels when it's that large.
+fn SvgScene.pixels(sc: SvgScene, w: f64, h: f64) -> Option<(u32, u32, Vec<u8>)> {
+    let size = ms_geom.Rect.new(0.0, 0.0, w * GRADIENT_PIXEL, h * GRADIENT_PIXEL)
+    let p = ms_draw.Painter.new("picture")
+    sc.draw(size, mut p)
+    let book = ms_draw.FontBook.new()
+    let opt = ms_draw.PngOptions { width: size.w, height: size.h, dpi: 1200.0 / GRADIENT_PIXEL, transparent: true }
+    let file = p.png(opt, mut book) ?? return .None
+    let image.Image { w: width, h: height, pixels: rgba } = image.decode(file, image.Caps.default()) ?? return .None
+    .Some((width, height, rgba))
+}
+
+priv fn SvgScene.draw_nodes(sc: SvgScene, first: u64, end: u64, mut h: SvgHand, mut p: ms_draw.Painter) {
+    let i = first
+    while i < end {
+        sc.draw_node(i, mut h, mut p)
+        i = sc.nodes[i].after
+    }
+}
+
+priv fn SvgScene.draw_node(sc: SvgScene, i: u64, mut h: SvgHand, mut p: ms_draw.Painter) {
+    let n = sc.nodes[i]
+    if n.look.hidden || n.shape is .Hidden | .Symbol { .. } { return }
+    let before = h.clone()
+    h.put_on(n.look)
+    p.save()
+    if n.look.place is .Some(t) { p.set_world_transform(t.then(p.world_transform())) }
+    match n.shape {
+        .Group => sc.draw_nodes(i + 1, n.after, mut h, mut p)
+        .Switch => if i + 1 < n.after { sc.draw_node(i + 1, mut h, mut p) }
+        .Use { to, by } => if sc.named(to) is .Some(k) {
+            p.translate(by.x, by.y)
+            if sc.nodes[k].shape is .Symbol { view } {
+                if view is .Some(r) { p.set_clip_rect(r) }
+                h.put_on(sc.nodes[k].look)
+                sc.draw_nodes(k + 1, sc.nodes[k].after, mut h, mut p)
+            } else { sc.draw_node(k, mut h, mut p) }
+        }
+        .Path { path } if h.visible => {
+            let shown = path.clone()
+            if n.tag == "path" { shown.winding = h.winding }
+            if !sc.fill_gradient(h, shown, mut p) && sc.to_fill(h, mut p) {
+                // The writer of SVG files has a square where there is only a point.
+                if p.is_svg() && n.tag == "path" && path.elements.len() < 2 {
+                    let at = if path.elements.is_empty() { ms_geom.Point {} } else { path.elements[0].pt }
+                    p.draw_rect(ms_geom.Rect.new(at.x - 0.5, at.y - 0.5, 1.0, 1.0))
+                } else { p.draw_path(shown) }
+            }
+            if sc.to_stroke(h, mut p) { p.draw_path(shown) }
+        }
+        .Line { from, to } if h.visible && !from.same(to) => {
+            // There, lines without a stroke are black, and shapes after a line aren't filled: it has taken the brush.
+            if p.is_svg() && h.stroke is .None { h.stroke = .Color(ms_draw.BLACK) }
+            if sc.to_stroke(h, mut p) {
+                p.draw_line(from, to)
+                if p.is_svg() { h.fill = .None }
+            }
+        }
+        .Poly { points, closed } if h.visible => {
+            let path = ms_draw.Path.new()
+            path.winding = h.winding
+            for k in 0..points.len() { if k == 0 { path.move_to(points[k].x, points[k].y) } else { path.line_to(points[k].x, points[k].y) } }
+            path.close()
+            if !sc.fill_gradient(h, path, mut p) && sc.to_fill(h, mut p) { p.draw_polygon(points, if h.winding { 1 } else { 0 }) }
+            if sc.to_stroke(h, mut p) { p.draw_polygon(points, if closed { 1 } else { 3 }) }
+        }
+        .Image { box, width, height, rgba } if h.visible => {
+            let left = p.set_opacity(h.opacity)
+            p.set_brush(ms_draw.Brush {})
+            p.set_pen(ms_draw.Pen { cap: h.cap, join: h.join, miter: h.miter })
+            let shown = rgba.clone()
+            if left < 1.0 { for k in 0..shown.len() / 4 { shown[4 * k + 3] = (shown[4 * k + 3].to_f64() * left).round().to_u8() } }
+            p.draw_pixmap(ms_draw.Pixmap { rect: box, width, height, rgba: shown })
+        }
+        .Label { at } if h.visible => sc.draw_label(i, at, h, mut p)
+        _ => {}
+    }
+    p.restore()
+    let fill = if n.look.fill.is_none() { h.fill } else { before.fill }
+    h = before
+    h.fill = fill
+}
+
+/// Pixels of the font that text is set in before it's scaled.
+const LABEL_PIXELS: f64 = 1000.0
+
+/// Draws a line of text. Parts of it only look different: where they say they are doesn't count.
+priv fn SvgScene.draw_label(sc: SvgScene, i: u64, at: ms_geom.Point, h: SvgHand, mut p: ms_draw.Painter) {
+    let parts: Vec<(str, SvgHand, f64)> = []
+    let hands: Vec<SvgHand> = [h.clone()]
+    let ends: Vec<u64> = [sc.nodes[i].after]
+    let width = 0.0
+    let blank = true
+    for k in i + 1..sc.nodes[i].after {
+        while k >= ends[ends.len() - 1] {
+            ends.truncate(ends.len() - 1)
+            hands.truncate(hands.len() - 1)
+        }
+        if sc.nodes[k].shape is .Text { text } {
+            let shown = ""
+            for c in text.chars() {
+                let space = c is ' ' | '\n' | '\t' | '\r'
+                if space && blank { continue }
+                blank = space
+                if space { shown.push(" ") } else { std.text.push_char(mut shown, c) }
+            }
+            let hand = hands[hands.len() - 1].clone()
+            let wide = hand.font().metrics().horizontal_advance(shown) * hand.size / LABEL_PIXELS
+            width += wide
+            parts.push((shown, move hand, wide))
+        } else {
+            let hand = hands[hands.len() - 1].clone()
+            hand.put_on(sc.nodes[k].look)
+            hands.push(move hand)
+            ends.push(sc.nodes[k].after)
+        }
+    }
+    let x = at.x - h.anchor * width
+    for (text, hand, wide) in parts {
+        if hand.visible && sc.to_fill(hand, mut p) {
+            p.save()
+            p.translate(x, at.y)
+            p.scale(hand.size / LABEL_PIXELS, hand.size / LABEL_PIXELS)
+            p.set_pen(ms_draw.Pen { color: p.state().brush.color })
+            p.set_font(hand.font())
+            p.draw_text(ms_geom.Point {}, text)
+            p.restore()
+        }
+        x += wide
+    }
+}
+
+priv fn SvgHand.font(h: SvgHand) -> ms_draw.Font { ms_draw.Font { family: h.family.clone(), point_size: LABEL_PIXELS * 72.0 / 1200.0, bold: h.bold, italic: h.italic } }
