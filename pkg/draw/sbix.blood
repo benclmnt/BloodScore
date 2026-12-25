@@ -30,34 +30,54 @@ priv fn bitmap_key(id: u16, pixels: f64, system: bool) -> u64 fails { FontError 
     (pixels.to_u64() << 16) | id.to_u64() | if system { UI_BITMAP } else { 0 }
 }
 
+@derive(Copy)
+priv struct ColorStrike { png: Table = Table {}, flipped: bool = false }
+
+// The glyph data offsets are relative to this strike, including the
+// offset of the glyph referenced by a right-facing 'flip' record.
+priv fn strike_record(table: [u8], count: u64, id: u64, base: u64, end: u64) -> Table fails { FontError } {
+    if id >= count { fail .Invalid }
+    let at = base + 4 + 4 * id
+    let a = dword(table, at)
+    let b = dword(table, at + 4)
+    if a == b { return Table {} }
+    if a < 4 + (count + 1) * 4 || a + 8 > b || base + b > end { fail .Invalid }
+    Table { start: base + a, size: b - a }
+}
+
 // Apple Color Emoji stores square, origin-aligned PNGs. Some intermediate
 // strikes have no record for newer glyphs. Prefer the first size at least
 // as large as the request, falling back to the largest available strike.
-priv fn strike_png(table: [u8], count: u64, id: u64, size: u64) -> [u8] fails { FontError } {
+priv fn color_strike(table: [u8], count: u64, id: u64, size: u64) -> ColorStrike fails { FontError } {
     if table.len() < 8 || word(table, 0) != 1 || id >= count { fail .Invalid }
     let n = dword(table, 4)
     if n > 256 || 8 + n * 4 > table.len() { fail .Invalid }
     let best: u64 = 0
-    let record = Table {}
+    let result = ColorStrike {}
     for i in 0..n {
         let base = dword(table, 8 + i * 4)
         let end = if i + 1 == n { table.len() } else { dword(table, 12 + i * 4) }
         let header = 4 + (count + 1) * 4
         if base < 8 + n * 4 || base + header > end || end > table.len() { fail .Invalid }
         let ppem = word(table, base)
-        let at = base + 4 + 4 * id
-        let a = dword(table, at)
-        let b = dword(table, at + 4)
-        if a == b { continue }
-        if a < header || a + 8 > b || base + b > end { fail .Invalid }
-        if dword(table, base + a) != 0 || dword(table, base + a + 4) != 0x706e6720 { continue }
+        let record = strike_record(table, count, id, base, end)?
+        if record.size == 0 || dword(table, record.start) != 0 { continue }
+        let flipped = dword(table, record.start + 4) == 0x666c6970
+        if flipped {
+            // Only a direct PNG target is valid. Never follow chains
+            // or cycles, and never read a glyph in the next strike.
+            if record.size != 10 { fail .Invalid }
+            record = strike_record(table, count, word(table, record.start + 8), base, end)?
+            if record.size == 0 || dword(table, record.start) != 0 { continue }
+        }
+        if dword(table, record.start + 4) != 0x706e6720 { continue }
         if (best < size && ppem > best) || (ppem >= size && ppem < best) {
             best = ppem
-            record = Table { start: base + a + 8, size: b - a - 8 }
+            result = ColorStrike { png: Table { start: record.start + 8, size: record.size - 8 }, flipped }
         }
     }
     if best == 0 { fail .Unsupported }
-    table[record.start..(record.start + record.size)]
+    result
 }
 
 fn FontBook.load_bitmaps(mut book: FontBook, file: str, keys: [u64]) needs { std.sys.Fs } fails { std.sys.IoError, FontError } {
@@ -84,9 +104,9 @@ priv fn FontBook.decode_bitmaps(mut book: FontBook, bytes: [u8], keys: [u64]) fa
             book.bitmaps.insert(key, outline_bitmap(face, id, box, ink)?)
             continue
         }
-        let png = strike_png(table, face.glyph_count.to_u64(), key & 65535, box.w.ceil().to_u64())?
-        let src = image.png_decode(png, image.Caps { max_pixels: 1048576 }, .Libpng) ?? fail FontError.Invalid
-        book.bitmaps.insert(key, color_bitmap(move src, box)?)
+        let strike = color_strike(table, face.glyph_count.to_u64(), key & 65535, box.w.ceil().to_u64())?
+        let src = image.png_decode(strike.png.view(table), image.Caps { max_pixels: 1048576 }, .Libpng) ?? fail FontError.Invalid
+        book.bitmaps.insert(key, color_bitmap(move src, box, strike.flipped)?)
     }
 }
 
@@ -207,7 +227,7 @@ priv fn sample_axis(center: u64, side: u64) -> Sample {
 // Quartz visits pixel centers using the inverse of a single-precision
 // image scale with a 32.32 step. Even an aligned draw can land just below
 // a phase boundary, e.g. the rounded-up 1.6 scale for 160 -> 256.
-priv fn samples(side: u64, size: u64, shift: f64) -> Vec<Sample> {
+priv fn samples(side: u64, size: u64, shift: f64, flipped: bool = false) -> Vec<Sample> {
     // A fractional top spills into the padding. Begin at the first
     // *covered* row: its signed 32.32 coordinate truncates toward zero,
     // then each following row advances by the truncated step.
@@ -216,7 +236,11 @@ priv fn samples(side: u64, size: u64, shift: f64) -> Vec<Sample> {
     let scale = (size.to_f64() / side.to_f64()).to_f32().to_f64()
     let step = (4294967296.0 / scale).to_i64()
     let start = if shift > 0.0 { shift - 0.5 } else { shift + 0.5 }
-    let first = (start * 4294967296.0 / scale).to_i64()
+    // A 'flip' negates the inverse scale, not the destination index.
+    // The fixed-point step truncates toward zero in either direction.
+    let origin = if flipped { side.to_f64() - start / scale } else { start / scale }
+    if flipped { step = -step }
+    let first = (origin * 4294967296.0).to_i64()
     for i in 0..count {
         let center = std.num.max(0, first + i.to_i64() * step).to_u64() >> 28
         let sample = sample_axis(center, side)
@@ -328,7 +352,7 @@ priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, size: u64) {
     }
 }
 
-priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect) -> Pixmap fails { FontError } {
+priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = false) -> Pixmap fails { FontError } {
     if src.w == 0 || src.w != src.h { fail .Unsupported }
     // CoreText snaps the bottom bearing and the strike size separately,
     // while Qt reserves the whole outward-rounded cell. At small optical
@@ -351,7 +375,7 @@ priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect) -> Pixmap fails {
         side = size
     }
     let translated = phase != 0.0
-    let cols = samples(side, size, 0.0)
+    let cols = samples(side, size, 0.0, flipped)
     let rows = samples(side, size, phase)
     // alphaMapBoundingBox reserves a pixel on all sides and one more
     // column for horizontal subpixel positioning.

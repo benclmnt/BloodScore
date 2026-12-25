@@ -1164,9 +1164,12 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         a, b = struct.unpack_from('>II', sbix, largest + 4 + 4 * gid)
         if a == b:
             return False
-        # Only admit formats supported by the strike decoder. A 'flip'
-        # record for a right-facing variant is not itself a PNG.
-        return sbix[largest+a:largest+a+8] == b'\0\0\0\0png '
+        # Right-facing variants refer to another glyph in this strike.
+        if sbix[largest+a:largest+a+8] == b'\0\0\0\0flip':
+            assert b - a == 10
+            target, = struct.unpack_from('>H', sbix, largest + a + 8)
+            a, b = struct.unpack_from('>II', sbix, largest + 4 + 4 * target)
+        return b > a and sbix[largest+a:largest+a+8] == b'\0\0\0\0png '
 
     layers = {}
     layer_base = 1 << 12  # two packed characters per real gid
