@@ -3,7 +3,7 @@
 #
 #   tools/compare.sh FORMAT [SCORE|DIR ...]
 #
-# FORMAT: drawdata | mscx | musicxml | mei | mid | svg | png | pdf | meta | elements
+# FORMAT: drawdata | mscx | musicxml | mxl | mei | mid | svg | png | pdf | meta | elements
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
 # Exit 0 only if every score matches. Report: out/report-FORMAT.txt. One score at a time, in this one shell: the workers
@@ -42,7 +42,22 @@ musicxml_dates() {
   [ -n "$d" ] || { cat "$1"; return; }
   LC_ALL=C sed -E "s/<encoding-date>$d</<encoding-date></; s/(<miscellaneous-field name=\"creationDate\">)$d</\\1</" "$1"
 }
+# Studio's IODevice export writes exactly these two members. Compare their
+# contents, not ZIP timestamps or deflate choices. Check unzip's status (CRC)
+# before comparing so two failed extractions cannot count as a match.
+mxl_members() {
+  [ "$(unzip -Z1 "$1")" = $'META-INF/container.xml\nscore.xml' ] &&
+    unzip -p "$1" META-INF/container.xml > "$2.container" && [ -s "$2.container" ] &&
+    unzip -p "$1" score.xml > "$2.musicxml" && [ -s "$2.musicxml" ]
+}
+mxl_same() {
+  local t ok=1; t="$(mktemp -d)" || return 1
+  mxl_members "$1" "$t/ref" && mxl_members "$2" "$t/cur" &&
+    cmp -s "$t/ref.container" "$t/cur.container" && same "$t/ref.musicxml" "$t/cur.musicxml" && ok=0
+  rm -rf "$t"; return "$ok"
+}
 same() {
+  case "$1" in *.mxl) mxl_same "$1" "$2"; return ;; esac
   cmp -s "$1" "$2" && return 0
   case "$1" in *.pdf) pdf_same "$1" "$2" ;; *) cmp -s <(norm "$1") <(norm "$2") ;; esac
 }
