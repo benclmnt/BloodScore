@@ -23,7 +23,7 @@ priv enum UnpackMode {
     Header
     /// So many bytes as they are.
     Stored(u64)
-    Codes
+    Codes(bool) // fixed tables, otherwise the block's own
     Done
 }
 
@@ -72,7 +72,7 @@ fn Unpacker.fill(mut u: Unpacker, mut out: Vec<u8>, from: u64, limit: u64) -> u6
                 end += n
                 u.mode = if n < left { .Stored(left - n) } else { u.after_block() }
             }
-            .Codes => end = u.codes(mut out, from, end, limit)?
+            .Codes(fixed) => end = u.codes(mut out, from, end, limit, fixed)?
             .Done => break
         }
     }
@@ -126,22 +126,38 @@ priv fn Unpacker.header(mut u: Unpacker) fails { zip.Error } {
             u.held = 0
             u.mode = if n > 0 { .Stored(n) } else { u.after_block() }
         }
-        1 => {
-            let lengths: [u8; 320] = [8; 320]
-            for i in 144..256 { lengths[i] = 9 }
-            for i in 256..280 { lengths[i] = 7 }
-            for i in 288..320 { lengths[i] = 5 }
-            decoding_table(mut u.lits, lengths[0..288], UNPACK_LIT_BITS, false)?
-            decoding_table(mut u.dists, lengths[288..320], UNPACK_DIST_BITS, true)?
-            u.mode = .Codes
-        }
+        1 => u.mode = .Codes(true)
         2 => {
             u.dynamic()?
-            u.mode = .Codes
+            u.mode = .Codes(false)
         }
         _ => fail .Malformed
     }
 }
+
+// RFC 1951 §3.2.6. Build these once at compile time with the same code
+// as the dynamic tables. They never need second-level lookups.
+priv const FIXED_LITS: [u32; 2048] = fixed_lits()
+priv const FIXED_DISTS: [u32; 512] = fixed_dists()
+
+priv fn fixed_lits() -> [u32; 2048] {
+    let lengths: [u8; 288] = [8; 288]
+    for i in 144..256 { lengths[i] = 9 }
+    for i in 256..280 { lengths[i] = 7 }
+    let table: [u32; 2048] = [0; 2048]
+    decoding_table(mut table, lengths, UNPACK_LIT_BITS, false) catch { _ => assert false }
+    table
+}
+
+priv fn fixed_dists() -> [u32; 512] {
+    let table: [u32; 512] = [0; 512]
+    decoding_table(mut table, [5u8; 32], UNPACK_DIST_BITS, true) catch { _ => assert false }
+    table
+}
+
+// Each subtable has at least two symbols (the tree is complete), and
+// the longest possible code has 15 bits. Reserve for all of them once.
+priv fn table_room(wide: u64, symbols: u64) -> u64 { (1 << wide) + (symbols / 2 << (15 - wide)) }
 
 /// The codes of a block that brings its own.
 priv fn Unpacker.dynamic(mut u: Unpacker) fails { zip.Error } {
@@ -149,6 +165,10 @@ priv fn Unpacker.dynamic(mut u: Unpacker) fails { zip.Error } {
     let ndist = u.take(5)? + 1
     let n = u.take(4)? + 4
     if nlit > 286 || ndist > 30 { fail .Malformed }
+    if u.lits.is_empty() {
+        u.lits = Vec.filled(table_room(UNPACK_LIT_BITS, 286), 0)
+        u.dists = Vec.filled(table_room(UNPACK_DIST_BITS, 30), 0)
+    }
     let short: [u8; 19] = [0; 19]
     for i in 0..n { short[std.compress.deflate.CL_ORDER[i].to_u64()] = u.take(3)?.to_u8() }
     // Like literals, whose values are the symbols.
@@ -197,7 +217,7 @@ priv fn code_meaning(sym: u64, dist: bool) -> u32 {
 
 /// Makes the table for codes of these lengths, by their first `wide` bits; longer ones go on in tables after it. Entries that no
 /// code has are 0.
-priv fn decoding_table(mut table: Vec<u32>, lengths: [u8], wide: u64, dist: bool) fails { zip.Error } {
+priv fn decoding_table(mut table: [u32], lengths: [u8], wide: u64, dist: bool) fails { zip.Error } {
     let counts: [u64; 16] = [0; 16]
     for l in lengths { counts[l.to_u64()] += 1 }
     counts[0] = 0
@@ -220,8 +240,9 @@ priv fn decoding_table(mut table: Vec<u32>, lengths: [u8], wide: u64, dist: bool
         sorted[next[l]] = sym.to_u16()
         next[l] += 1
     }
-    table.clear()
-    table.append_copy(Vec.filled(1 << wide, 0))
+    let used: u64 = 1 << wide
+    if used > table.len() { fail .Malformed }
+    for i in 0..used { table[i] = 0 }
     let code: u64 = 0
     // From here on `counts` has the codes to come. The second table in work, the first bits it is for and how many it takes.
     let (sub, head, more): (u64, u64, u64) = (0, std.u64.MAX, 0)
@@ -248,8 +269,10 @@ priv fn decoding_table(mut table: Vec<u32>, lengths: [u8], wide: u64, dist: bool
                         more += 1
                         left *= 2
                     }
-                    sub = table.len()
-                    table.append_copy(Vec.filled(1 << more, 0))
+                    sub = used
+                    used += 1 << more
+                    if used > table.len() { fail .Malformed }
+                    for i in sub..used { table[i] = 0 }
                     table[low] = CODE_MORE | wide.to_u32() | more.to_u32() << 8 | sub.to_u32() << 16
                 }
                 let i = turned >> wide
@@ -267,13 +290,15 @@ priv fn decoding_table(mut table: Vec<u32>, lengths: [u8], wide: u64, dist: bool
 
 /// Goes on with a block of codes until `out` has `limit` bytes or it ends.
 @overflow(wrap)
-priv fn Unpacker.codes(mut u: Unpacker, mut out: Vec<u8>, from: u64, start: u64, limit: u64) -> u64 fails { zip.Error } {
+priv fn Unpacker.codes(mut u: Unpacker, mut out: Vec<u8>, from: u64, start: u64, limit: u64, fixed: bool) -> u64 fails { zip.Error } {
     let end = start
     // What may be copied: everything there, though no more than the history.
     let before = u.made
     if out.len() < limit + UNPACK_SLACK { fail .Malformed }
     let (at, bits, held) = (u.at, u.bits, u.held)
     let raw: [u8] = u.raw
+    let lits: [u32] = if fixed { FIXED_LITS[0..] } else { u.lits.view_of() }
+    let dists: [u32] = if fixed { FIXED_DISTS[0..] } else { u.dists.view_of() }
     while end < limit {
         if held < 48 {
             if at + 8 <= raw.len() {
@@ -286,11 +311,11 @@ priv fn Unpacker.codes(mut u: Unpacker, mut out: Vec<u8>, from: u64, start: u64,
                 held += 8
             } }
         }
-        let e = u.lits[bits & ((1 << UNPACK_LIT_BITS) - 1)]
+        let e = lits[bits & ((1 << UNPACK_LIT_BITS) - 1)]
         if e & CODE_KIND == CODE_MORE {
             bits >>= UNPACK_LIT_BITS
             held -= UNPACK_LIT_BITS
-            e = u.lits[(e >> 16).to_u64() + (bits & ((1 << (e >> 8 & 15).to_u64()) - 1))]
+            e = lits[(e >> 16).to_u64() + (bits & ((1 << (e >> 8 & 15).to_u64()) - 1))]
         }
         let n = (e & 255).to_u64()
         // Also when the table took more bits than there are.
@@ -311,11 +336,11 @@ priv fn Unpacker.codes(mut u: Unpacker, mut out: Vec<u8>, from: u64, start: u64,
         let len = (e >> 16).to_u64() + (bits & ((1 << n) - 1))
         bits >>= n
         held -= n
-        e = u.dists[bits & ((1 << UNPACK_DIST_BITS) - 1)]
+        e = dists[bits & ((1 << UNPACK_DIST_BITS) - 1)]
         if e & CODE_KIND == CODE_MORE {
             bits >>= UNPACK_DIST_BITS
             held -= UNPACK_DIST_BITS
-            e = u.dists[(e >> 16).to_u64() + (bits & ((1 << (e >> 8 & 15).to_u64()) - 1))]
+            e = dists[(e >> 16).to_u64() + (bits & ((1 << (e >> 8 & 15).to_u64()) - 1))]
         }
         if e == 0 { fail .Malformed }
         n = (e & 255).to_u64()
@@ -361,6 +386,44 @@ priv fn packed(data: [u8], method: zip.Method) -> zip.Entry fails { zip.Error } 
     let a = zip.Archive.new()
     a.put("x", data, method)?
     a.entries()[0].clone()
+}
+
+test "sync-flushed fixed and dynamic blocks share their decoding storage" {
+    // Raw deflate of one 'A' and of 4096 'A's, each followed by an
+    // empty stored block (Z_SYNC_FLUSH), so either can follow the other.
+    let fixed: [u8; 7] = [114, 4, 0, 0, 0, 255, 255]
+    let dynamic: [u8; 26] = [236, 193, 1, 13, 0, 0, 0, 194, 160, 108, 239, 95, 202, 30, 14, 40, 0, 0, 0, 224, 221, 0, 0, 0, 255, 255]
+    for mixed in [false, true] {
+        for count in [1u64, 128] {
+            let raw = std.bytes.Bytes.with_capacity(count * (fixed.len() + dynamic.len()) + 2)
+            for _ in 0..count {
+                raw.push_bytes(fixed)
+                if mixed { raw.push_bytes(dynamic) }
+            }
+            raw.push_bytes([3u8, 0]) // final empty fixed block
+            let size = count * (if mixed { 4097 } else { 1 })
+            let want = Vec.filled(size, 65u8)
+            let u = Unpacker { raw: std.bytes.Bytes.into_vec(move raw), size, want: std.hash.crc32(want) }
+            let out = Vec.zeroed_u8(size + 1 + UNPACK_SLACK)
+            let before = std.perf.heap_allocs()
+            let end: u64 = 0
+            while !u.is_done() { end = u.fill(mut out, end, std.num.min(size + 1, end + 1024))? }
+            assert std.perf.heap_allocs() - before == (if mixed { 2 } else { 0 })
+            assert end == size && std.bytes.eq(out.view_range(0, end), want)
+        }
+    }
+}
+
+test "rebuilding the longest deflate subtree and a one-code tree clears old paths without allocating" {
+    let long: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15]
+    let table: Vec<u32> = Vec.filled(table_room(UNPACK_DIST_BITS, 30), 0)
+    let before = std.perf.heap_allocs()
+    decoding_table(mut table, long, UNPACK_DIST_BITS, true)?
+    assert table[511] & CODE_KIND == CODE_MORE && table[512 + 63] & CODE_KIND == CODE_LENGTH
+    decoding_table(mut table, [1u8], UNPACK_DIST_BITS, true)?
+    assert table[510] & CODE_KIND == CODE_LENGTH && table[511] == 0
+    decoding_table(mut table, long, UNPACK_DIST_BITS, true)?
+    assert table[511] & CODE_KIND == CODE_MORE && std.perf.heap_allocs() == before
 }
 
 test "a file unpacked in pieces is the same" {
