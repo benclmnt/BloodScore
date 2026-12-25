@@ -33,7 +33,20 @@ pub fn Reader.new(input: [u8]) -> Reader {
 // at a time instead of holding another complete copy during the read.
 pub fn Reader.owned(move input: Vec<u8>) -> Reader {
     let bom: u64 = if input.len() >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 { 3 } else { 0 }
-    Reader { scan: ScoreInput { data: move input, bom }, stack: Vec.with_capacity(16) }
+    let end = input.len()
+    Reader { scan: ScoreInput { data: move input, bom, end }, stack: Vec.with_capacity(16) }
+}
+
+/// Reads a file of an archive while it is unpacked: only the piece in work is there, and the tags open around it.
+fn Reader.unpacking(file: zip.Entry) -> Reader {
+    let r = Reader { scan: ScoreInput { data: [], bom: 0, end: 0, more: Unpacker.new(file) }, stack: Vec.with_capacity(16) }
+    r.scan.extend()
+    if r.scan.end >= 3 && r.scan.data[0] == 239 && r.scan.data[1] == 187 && r.scan.data[2] == 191 {
+        r.scan.fed = 3
+        r.scan.base = 3
+        r.scan.gone = -3
+    }
+    r
 }
 
 pub struct ScoreInput {
@@ -42,10 +55,36 @@ pub struct ScoreInput {
     priv scanner: xml.Scanner = xml.Scanner.new()
     priv fed: u64 = 0
     priv base: u64 = 0
+    /// Where the text in `data` ends.
+    priv end: u64
+    /// The rest of the file, if it is still packed, and whether that turned out to be spoilt.
+    priv more: Unpacker = Unpacker.nothing()
+    priv spoilt: bool = false
+    /// Whether what was read has to stay, and how many bytes of it are gone.
+    priv pinned: bool = false
+    priv gone: i64 = 0
 }
 
-pub fn ScoreInput.buffer(s: ScoreInput) -> [u8] { s.data.view_of()[s.bom..s.data.len()] }
+/// Text unpacked at once.
+priv const PIECE: u64 = 131072
+/// Text that has to be ahead for the shortcuts of `Reader.child` and `Reader.scalar`, if the file has as much.
+priv const AHEAD: u64 = 256
+
+pub fn ScoreInput.buffer(s: ScoreInput) -> [u8] { s.data.view_of()[s.bom..s.end] }
+/// From the start of `buffer`.
 pub fn ScoreInput.offset(s: ScoreInput) -> u64 { s.fed - s.scanner.buffered_bytes() }
+
+/// Unpacks another piece, after what is there.
+priv fn ScoreInput.extend(mut s: ScoreInput) {
+    let limit = s.end + std.num.min(PIECE, s.more.left() + 1)
+    let room = limit + UNPACK_SLACK
+    if s.data.len() < room { s.data.append_copy(Vec.zeroed_u8(room - s.data.len())) }
+    s.end = s.more.fill(mut s.data, s.end, limit) catch { _ => {
+        s.spoilt = true
+        s.more = Unpacker.nothing()
+        s.end
+    } }
+}
 
 priv fn ScoreInput.next(mut s: ScoreInput) -> xml.Step fails { xml.Error } {
     loop {
@@ -55,18 +94,17 @@ priv fn ScoreInput.next(mut s: ScoreInput) -> xml.Step fails { xml.Error } {
                 // push compacts up to the unfinished token. Open tags,
                 // rich text and inline styles can span multiple windows.
                 s.base = s.offset()
-                let len = s.data.len() - s.bom
+                while s.fed == s.end - s.bom && !s.more.is_done() { s.extend() }
+                if s.spoilt { fail .Truncated { at: s.fed } }
+                let len = s.end - s.bom
                 let limit = std.num.min(s.fed + 32768, len)
-                // Aim for a tag boundary. If '>' was inside a quote or a
-                // comment, keep streaming until the scanner has a token.
-                let end = limit
-                if s.fed == s.base {
-                    let close = std.bytes.find_byte(s.buffer(), s.fed, limit, '>')
-                    if close < limit { end = close + 1 }
-                }
+                // Up to the end of a tag, so that the scanner has nothing left over. If that '>' was inside a quote or a
+                // comment, twice as much the next time, so that long tokens aren't scanned over and over.
+                let close = std.bytes.find_byte(s.buffer(), std.num.min(s.fed + (s.fed - s.base), limit), limit, '>')
+                let end = std.num.min(close + 1, limit)
                 s.scanner.push(s.data.view_of()[s.bom + s.fed..s.bom + end])
                 s.fed = end
-                if end == len { s.scanner.finish() }
+                if end == len && s.more.is_done() { s.scanner.finish() }
             },
             .Token { token } => {
                 let t = token
@@ -84,7 +122,44 @@ priv fn ScoreInput.next(mut s: ScoreInput) -> xml.Step fails { xml.Error } {
     }
 }
 
-pub fn Reader.invalid(r: Reader) -> Error { .InvalidXml { at: r.scan.offset() } }
+pub fn Reader.invalid(r: Reader) -> Error {
+    if r.scan.spoilt { return .Archive }
+    .InvalidXml { at: (r.scan.offset().to_i64() + r.scan.gone).to_u64() }
+}
+
+/// Unpacks more text, and drops what was read but for the tags that are open, which move to the start, and what the rest of the
+/// file may repeat.
+priv fn Reader.advance(mut r: Reader) {
+    let open: u64 = 0
+    for t in r.stack { open += t.end - t.start }
+    let cut = std.num.min(r.scan.fed, r.scan.end - std.num.min(r.scan.end, UNPACK_HISTORY))
+    if !r.scan.pinned && cut > open {
+        let tags: Vec<u8> = Vec.with_capacity(open)
+        for t in mut r.stack {
+            let (from, to) = (t.start, tags.len())
+            tags.append_copy(r.scan.data.slice(from, t.end))
+            t.start = to
+            t.end = t.end - from + to
+            t.name_start = t.name_start - from + to
+            t.name_end = t.name_end - from + to
+            t.prefix_end = t.prefix_end - from + to
+            t.local_start = t.local_start - from + to
+            t.body_start = t.body_start - from + to
+            t.body_end = t.body_end - from + to
+        }
+        r.scan.data.copy_within(open, cut, r.scan.end - cut)
+        r.scan.data.copy_from_slice(0, tags, 0, open)
+        r.scan.gone += (cut - open).to_i64()
+        r.scan.end -= cut - open
+        r.scan.fed -= cut - open
+        r.scan.base = r.scan.fed
+    }
+    r.scan.extend()
+}
+
+/// Keeps the text from here on in place, so that it can be taken whole; returns what `unpin` wants.
+fn Reader.pin(mut r: Reader) -> bool { std.mem.replace(mut r.scan.pinned, true) }
+fn Reader.unpin(mut r: Reader, was: bool) { r.scan.pinned = was }
 
 priv fn Reader.enter(mut r: Reader, tag: xml.Token) fails { Error } {
     if r.stack.len() >= 256 { fail r.invalid() }
@@ -132,6 +207,7 @@ pub fn Reader.child(mut r: Reader) -> bool fails { Error } {
     // MuseScore writes indentation and bare tags for the common case.
     // Consume them together, but never bypass a pending scanner token.
     if r.plain() {
+        if !r.scan.more.is_done() && r.scan.end - r.scan.fed < AHEAD { r.advance() }
         let buf = r.scan.buffer()
         let start = r.scan.fed
         // Room for the longest shortcut, so that words can be loaded without looking for the end.
@@ -167,7 +243,7 @@ pub fn Reader.child(mut r: Reader) -> bool fails { Error } {
     r.scan_child()?
 }
 
-priv fn Reader.plain(r: Reader) -> bool {
+fn Reader.plain(r: Reader) -> bool {
     r.scan.scanner.buffered_bytes() == 0 && !r.stack.is_empty() && r.stack[r.stack.len() - 1].kind is .StartTag
 }
 
@@ -218,6 +294,17 @@ pub fn Reader.text(mut r: Reader) -> str fails { Error } {
     r.scan_text()?
 }
 
+/// Goes past the end tag at `i` if it is there, spelled in the shortest way, and ends the open tag.
+fn Reader.close_at(mut r: Reader, i: u64) -> bool {
+    let buf = r.scan.buffer()
+    let name = r.stack[r.stack.len() - 1].qualified(buf)
+    let end = i + 2 + name.len()
+    if name.len() > 128 || end >= buf.len() || buf[i] != '<' || buf[i + 1] != '/' || buf[end] != '>' || !std.bytes.eq(name, buf[i + 2..end]) { return false }
+    r.stack.truncate(r.stack.len() - 1)
+    r.scan.fed = end + 1
+    true
+}
+
 fn Reader.scalar(mut r: Reader) -> Option<u64> fails { Error } {
     // A single short ASCII value and its matching end tag. Anything
     // requiring XML decoding or validation goes to the scanner intact.
@@ -227,13 +314,7 @@ fn Reader.scalar(mut r: Reader) -> Option<u64> fails { Error } {
         for i in start..std.num.min(start + 64, buf.len()) {
             let b = buf[i]
             if b == '<' {
-                let name = r.stack[r.stack.len() - 1].qualified(buf)
-                let end = i + 2 + name.len()
-                if name.len() <= 128 && end < buf.len() && buf[i + 1] == '/' && buf[end] == '>' && std.bytes.eq(name, buf[i + 2..end]) {
-                    let _ = r.stack.pop() ?? fail r.invalid()
-                    r.scan.fed = end + 1
-                    return .Some(i)
-                }
+                if r.close_at(i) { return .Some(i) }
                 break
             }
             if b < ' ' || b > 126 || b == '&' || b == '>' { break }
@@ -483,4 +564,64 @@ test "scalar and indentation shortcuts leave invalid XML to the scanner" {
     for _ in 0..257 { deep.push("</x>") }
     let r = Reader.owned(std.bytes.of_str(deep))
     assert r.child()? && (try r.skip()).is_err()
+}
+
+test "a file read while it is unpacked is the same as one there whole" {
+    let doc = std.bytes.Bytes.new()
+    doc.push_str("\u{feff}<museScore version='4.70'>\n<Score a='&lt;b'>\n")
+    for i in 0..9000 {
+        doc.push_str("  <Staff id='$i'>\n      <eid>A_$i</eid>\n      <text>one <b>${i * i}</b> two</text><empty/>\n")
+        if i % 1000 == 7 { for _ in 0..3000 { doc.push_str("<!-- a long comment, with <tags> in it and > -->") } }
+        doc.push_str("  </Staff>\n")
+    }
+    doc.push_str("</Score></museScore>\n")
+    let a = zip.Archive.new()
+    a.put("x", doc.view_of(), .Deflated)?
+    let r = Reader.unpacking(a.entries()[0])
+    let whole = Reader.new(doc.view_of())
+    assert r.child()? && r.child()? && whole.child()? && whole.child()?
+    let n: u64 = 0
+    while r.child()? {
+        assert whole.child()? && r.name() == "Staff" && r.attr("id") == "$n"
+        assert r.scan.offset().to_i64() + r.scan.gone == whole.scan.offset().to_i64()
+        assert r.child()? && r.text()? == "A_$n" && whole.child()? && whole.text()? == "A_$n"
+        assert r.child()? && r.rich_text()? == "one <b>${n * n}</b> two" && whole.child()? && whole.rich_text()? == "one <b>${n * n}</b> two"
+        assert r.child()? && r.name() == "empty" && !r.child()? && !r.child()?
+        assert whole.child()? && !whole.child()? && !whole.child()?
+        assert r.name() == "Score" && r.attr("a") == "<b"
+        n += 1
+    }
+    assert n == 9000 && !r.child()? && !r.child()? && !whole.child()?
+    // Only a piece of it was ever there.
+    assert r.scan.data.len() < 600000 && doc.len() > 1800000
+}
+
+test "text that is pinned stays while more is unpacked, and a spoilt file is noticed" {
+    let doc = std.bytes.Bytes.new()
+    doc.push_str("<Score><x/><Style>")
+    for i in 0..20000 { doc.push_str("<a>$i</a>") }
+    doc.push_str("</Style><n>1</n></Score>")
+    let a = zip.Archive.new()
+    a.put("x", doc.view_of(), .Deflated)?
+    let r = Reader.unpacking(a.entries()[0])
+    assert r.child()? && r.child()? && !r.child()? && r.child()?
+    let start = r.stack[r.stack.len() - 1].start
+    let pinned = r.pin()
+    r.skip()?
+    r.unpin(pinned)
+    assert std.bytes.eq(r.scan.buffer()[start..r.scan.offset()], doc.view_of()[11..doc.len() - 16])
+    assert r.child()? && r.int()? == 1 && !r.child()? && !r.child()?
+    let bad = a.entries()[0].clone()
+    bad.crc32 = bad.crc32 ^ 1
+    r = Reader.unpacking(bad)
+    let failed = false
+    while !failed {
+        let step = try r.child()
+        if step is .Ok(false) && r.stack.is_empty() { break }
+        if step is .Err(e) {
+            assert e is .Archive
+            failed = true
+        }
+    }
+    assert failed
 }

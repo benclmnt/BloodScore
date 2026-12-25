@@ -1,0 +1,407 @@
+namespace ms_mscx
+
+// Unpacks a file of a project piece by piece, so that the text of a large score is never there as a whole.
+
+/// Bytes after the limit of `Unpacker.fill` that it may write to: the longest match, and what copying in words adds.
+const UNPACK_SLACK: u64 = 280
+/// How far back a match can reach.
+const UNPACK_HISTORY: u64 = std.compress.deflate.WINDOW
+
+priv const UNPACK_LIT_BITS: u64 = 11
+priv const UNPACK_DIST_BITS: u64 = 9
+
+// An entry of a decoding table: the bits of its code, then those of its extra number, its kind, and a value from bit 16 on.
+priv const CODE_LITERAL: u32 = 0x1000
+priv const CODE_LENGTH: u32 = 0x2000
+priv const CODE_END: u32 = 0x3000
+/// The value is where a second table starts, for as many bits as the extra number has.
+priv const CODE_MORE: u32 = 0x4000
+priv const CODE_KIND: u32 = 0xF000
+
+@derive(Copy)
+priv enum UnpackMode {
+    Header
+    /// So many bytes as they are.
+    Stored(u64)
+    Codes
+    Done
+}
+
+struct Unpacker {
+    priv raw: Vec<u8>
+    priv at: u64 = 0
+    /// Bits read ahead, and how many.
+    priv bits: u64 = 0
+    priv held: u64 = 0
+    priv mode: UnpackMode = .Header
+    priv last: bool = false
+    priv lits: Vec<u32> = []
+    priv dists: Vec<u32> = []
+    /// Bytes made so far, of how many, and their checksum.
+    priv made: u64 = 0
+    priv size: u64
+    priv crc: u32 = 0
+    priv want: u32
+}
+
+fn Unpacker.new(e: zip.Entry) -> Unpacker {
+    let mode: UnpackMode = if e.method is .Stored { .Stored(e.raw_compressed.len()) } else { .Header }
+    Unpacker { raw: e.raw_compressed.clone(), mode, last: e.method is .Stored, size: e.uncompressed_size, want: e.crc32 }
+}
+
+/// One of an empty file, which is there already.
+fn Unpacker.nothing() -> Unpacker { Unpacker { raw: [], mode: .Done, size: 0, want: 0 } }
+
+/// Bytes still to come, by what the archive says.
+fn Unpacker.left(u: Unpacker) -> u64 { u.size - u.made }
+
+fn Unpacker.is_done(u: Unpacker) -> bool { u.mode is .Done }
+
+/// Adds to the first `from` bytes of `out` until there are `limit` or a few more, and returns how many there are; fewer only at
+/// the end of the file. `out` has `UNPACK_SLACK` bytes after that, and up to `from` the last `UNPACK_HISTORY` bytes made, or all.
+fn Unpacker.fill(mut u: Unpacker, mut out: Vec<u8>, from: u64, limit: u64) -> u64 fails { zip.Error } {
+    let end = from
+    while end < limit {
+        match u.mode {
+            .Header => u.header()?
+            .Stored(left) => {
+                let n = std.num.min(left, limit - end)
+                if n > u.raw.len() - u.at { fail .Malformed }
+                out.copy_from_slice(end, u.raw, u.at, n)
+                u.at += n
+                end += n
+                u.mode = if n < left { .Stored(left - n) } else { u.after_block() }
+            }
+            .Codes => end = u.codes(mut out, from, end, limit)?
+            .Done => break
+        }
+    }
+    u.made += end - from
+    if u.made > u.size { fail .SizeMismatch }
+    u.crc = std.hash.crc32_from(u.crc, out.view_range(from, end))
+    if u.mode is .Done {
+        if u.made != u.size { fail .SizeMismatch }
+        if u.crc != u.want { fail .CrcMismatch }
+        if u.at - u.held / 8 != u.raw.len() { fail .Malformed }
+    }
+    end
+}
+
+priv fn Unpacker.after_block(u: Unpacker) -> UnpackMode { if u.last { .Done } else { .Header } }
+
+/// Reads ahead: at least 56 bits, but near the end of the file.
+@inline
+@overflow(wrap)
+priv fn Unpacker.refill(mut u: Unpacker) {
+    if u.at + 8 <= u.raw.len() {
+        u.bits |= std.bytes.load_u64_le(u.raw, u.at) << u.held
+        u.at += (63 - u.held) >> 3
+        u.held |= 56
+    } else { while u.held <= 56 && u.at < u.raw.len() {
+        u.bits |= u.raw[u.at].to_u64() << u.held
+        u.at += 1
+        u.held += 8
+    } }
+}
+
+/// The next `n` bits, at most 32.
+priv fn Unpacker.take(mut u: Unpacker, n: u64) -> u64 fails { zip.Error } {
+    if u.held < n { u.refill() }
+    if u.held < n { fail .Malformed }
+    let v = u.bits & ((1 << n) - 1)
+    u.bits >>= n
+    u.held -= n
+    v
+}
+
+priv fn Unpacker.header(mut u: Unpacker) fails { zip.Error } {
+    u.last = u.take(1)? == 1
+    match u.take(2)? {
+        0 => {
+            let _ = u.take(u.held % 8)?
+            let n = u.take(16)?
+            if u.take(16)? != n ^ 0xFFFF { fail .Malformed }
+            u.at -= u.held / 8
+            u.bits = 0
+            u.held = 0
+            u.mode = if n > 0 { .Stored(n) } else { u.after_block() }
+        }
+        1 => {
+            let lengths: [u8; 320] = [8; 320]
+            for i in 144..256 { lengths[i] = 9 }
+            for i in 256..280 { lengths[i] = 7 }
+            for i in 288..320 { lengths[i] = 5 }
+            decoding_table(mut u.lits, lengths[0..288], UNPACK_LIT_BITS, false)?
+            decoding_table(mut u.dists, lengths[288..320], UNPACK_DIST_BITS, true)?
+            u.mode = .Codes
+        }
+        2 => {
+            u.dynamic()?
+            u.mode = .Codes
+        }
+        _ => fail .Malformed
+    }
+}
+
+/// The codes of a block that brings its own.
+priv fn Unpacker.dynamic(mut u: Unpacker) fails { zip.Error } {
+    let nlit = u.take(5)? + 257
+    let ndist = u.take(5)? + 1
+    let n = u.take(4)? + 4
+    if nlit > 286 || ndist > 30 { fail .Malformed }
+    let short: [u8; 19] = [0; 19]
+    for i in 0..n { short[std.compress.deflate.CL_ORDER[i].to_u64()] = u.take(3)?.to_u8() }
+    // Like literals, whose values are the symbols.
+    decoding_table(mut u.dists, short, 7, false)?
+    let lengths: [u8; 320] = [0; 320]
+    let i: u64 = 0
+    while i < nlit + ndist {
+        if u.held < 14 { u.refill() }
+        let e = u.dists[u.bits & 127]
+        if e == 0 { fail .Malformed }
+        let _ = u.take((e & 255).to_u64())?
+        let sym = e >> 16
+        if sym < 16 {
+            lengths[i] = sym.to_u8()
+            i += 1
+            continue
+        }
+        let (value, count): (u8, u64) = match sym {
+            16 => {
+                if i == 0 { fail .Malformed }
+                (lengths[i - 1], 3 + u.take(2)?)
+            }
+            17 => (0, 3 + u.take(3)?)
+            _ => (0, 11 + u.take(7)?)
+        }
+        if i + count > nlit + ndist { fail .Malformed }
+        for k in i..i + count { lengths[k] = value }
+        i += count
+    }
+    if lengths[256] == 0 { fail .Malformed }
+    decoding_table(mut u.lits, lengths[0..nlit], UNPACK_LIT_BITS, false)?
+    decoding_table(mut u.dists, lengths[nlit..nlit + ndist], UNPACK_DIST_BITS, true)?
+}
+
+/// What a code stands for, but for its length.
+priv fn code_meaning(sym: u64, dist: bool) -> u32 {
+    if dist {
+        if sym >= 30 { return 0 }
+        return CODE_LENGTH | std.compress.deflate.DIST_EXTRA[sym].to_u32() << 8 | std.compress.deflate.DIST_BASE[sym].to_u32() << 16
+    }
+    if sym < 256 { return CODE_LITERAL | sym.to_u32() << 16 }
+    if sym == 256 { return CODE_END }
+    if sym >= 286 { return 0 }
+    CODE_LENGTH | std.compress.deflate.LENGTH_EXTRA[sym - 257].to_u32() << 8 | std.compress.deflate.LENGTH_BASE[sym - 257].to_u32() << 16
+}
+
+/// Makes the table for codes of these lengths, by their first `wide` bits; longer ones go on in tables after it. Entries that no
+/// code has are 0.
+priv fn decoding_table(mut table: Vec<u32>, lengths: [u8], wide: u64, dist: bool) fails { zip.Error } {
+    let counts: [u64; 16] = [0; 16]
+    for l in lengths { counts[l.to_u64()] += 1 }
+    counts[0] = 0
+    let first: [u64; 17] = [0; 17]
+    let free: i64 = 1
+    let longest: u64 = 0
+    for l in 1..16 {
+        first[l + 1] = first[l] + counts[l]
+        free = free * 2 - counts[l].to_i64()
+        if free < 0 { fail .Malformed }
+        if counts[l] > 0 { longest = l }
+    }
+    // Only a single code may leave others unused.
+    if free > 0 && longest > 1 { fail .Malformed }
+    let sorted: [u16; 320] = [0; 320]
+    let next = first
+    for sym in 0..lengths.len() {
+        let l = lengths[sym].to_u64()
+        if l == 0 { continue }
+        sorted[next[l]] = sym.to_u16()
+        next[l] += 1
+    }
+    table.clear()
+    table.append_copy(Vec.filled(1 << wide, 0))
+    let code: u64 = 0
+    // From here on `counts` has the codes to come. The second table in work, the first bits it is for and how many it takes.
+    let (sub, head, more): (u64, u64, u64) = (0, std.u64.MAX, 0)
+    for l in 1..=longest {
+        for k in first[l]..first[l + 1] {
+            let sym = sorted[k].to_u64()
+            let e = code_meaning(sym, dist)
+            let turned = std.compress.deflate.reverse_bits(code.to_u32(), l).to_u64()
+            if l <= wide {
+                let i = turned
+                while i < 1 << wide {
+                    table[i] = if e == 0 { 0 } else { e | l.to_u32() }
+                    i += 1 << l
+                }
+            } else {
+                let low = turned & ((1 << wide) - 1)
+                if low != head {
+                    head = low
+                    more = l - wide
+                    let left: i64 = (1 << more).to_i64()
+                    while more + wide < longest {
+                        left -= counts[more + wide].to_i64()
+                        if left <= 0 { break }
+                        more += 1
+                        left *= 2
+                    }
+                    sub = table.len()
+                    table.append_copy(Vec.filled(1 << more, 0))
+                    table[low] = CODE_MORE | wide.to_u32() | more.to_u32() << 8 | sub.to_u32() << 16
+                }
+                let i = turned >> wide
+                while i < 1 << more {
+                    table[sub + i] = if e == 0 { 0 } else { e | l.to_u32() - wide.to_u32() }
+                    i += 1 << (l - wide)
+                }
+            }
+            code += 1
+            counts[l] -= 1
+        }
+        code *= 2
+    }
+}
+
+/// Goes on with a block of codes until `out` has `limit` bytes or it ends.
+@overflow(wrap)
+priv fn Unpacker.codes(mut u: Unpacker, mut out: Vec<u8>, from: u64, start: u64, limit: u64) -> u64 fails { zip.Error } {
+    let end = start
+    // What may be copied: everything there, though no more than the history.
+    let before = u.made
+    if out.len() < limit + UNPACK_SLACK { fail .Malformed }
+    let (at, bits, held) = (u.at, u.bits, u.held)
+    let raw: [u8] = u.raw
+    while end < limit {
+        if held < 48 {
+            if at + 8 <= raw.len() {
+                bits |= std.bytes.load_u64_le(raw, at) << held
+                at += (63 - held) >> 3
+                held |= 56
+            } else { while held <= 56 && at < raw.len() {
+                bits |= raw[at].to_u64() << held
+                at += 1
+                held += 8
+            } }
+        }
+        let e = u.lits[bits & ((1 << UNPACK_LIT_BITS) - 1)]
+        if e & CODE_KIND == CODE_MORE {
+            bits >>= UNPACK_LIT_BITS
+            held -= UNPACK_LIT_BITS
+            e = u.lits[(e >> 16).to_u64() + (bits & ((1 << (e >> 8 & 15).to_u64()) - 1))]
+        }
+        let n = (e & 255).to_u64()
+        // Also when the table took more bits than there are.
+        if n > held || held > 64 { fail .Malformed }
+        bits >>= n
+        held -= n
+        if e & CODE_KIND == CODE_LITERAL {
+            out[end] = (e >> 16).to_u8()
+            end += 1
+            continue
+        }
+        if e & CODE_KIND != CODE_LENGTH {
+            if e == 0 { fail .Malformed }
+            u.mode = u.after_block()
+            break
+        }
+        n = (e >> 8 & 15).to_u64()
+        let len = (e >> 16).to_u64() + (bits & ((1 << n) - 1))
+        bits >>= n
+        held -= n
+        e = u.dists[bits & ((1 << UNPACK_DIST_BITS) - 1)]
+        if e & CODE_KIND == CODE_MORE {
+            bits >>= UNPACK_DIST_BITS
+            held -= UNPACK_DIST_BITS
+            e = u.dists[(e >> 16).to_u64() + (bits & ((1 << (e >> 8 & 15).to_u64()) - 1))]
+        }
+        if e == 0 { fail .Malformed }
+        n = (e & 255).to_u64()
+        bits >>= n
+        held -= n
+        n = (e >> 8 & 15).to_u64()
+        let dist = (e >> 16).to_u64() + (bits & ((1 << n) - 1))
+        bits >>= n
+        held -= n
+        if held > 64 || dist > before + (end - from) || dist > end { fail .Malformed }
+        let to = end + len
+        if dist >= 16 {
+            while end < to {
+                let some = std.simd.u8x16.load_slice(out, end - dist)
+                some.store_slice(mut out, end)
+                end += 16
+            }
+        } else {
+            while end < to {
+                out[end] = out[end - dist]
+                end += 1
+            }
+        }
+        end = to
+    }
+    u.at = at
+    u.bits = bits
+    u.held = held
+    end
+}
+
+/// Unpacks into pieces of so many bytes and puts them together again.
+priv fn unpacked(e: zip.Entry, piece: u64) -> Vec<u8> fails { zip.Error } {
+    let out = Vec.zeroed_u8(e.uncompressed_size + piece + UNPACK_SLACK)
+    let u = Unpacker.new(e)
+    let end: u64 = 0
+    while !u.is_done() { end = u.fill(mut out, end, end + piece)? }
+    out.truncate(end)
+    out
+}
+
+priv fn packed(data: [u8], method: zip.Method) -> zip.Entry fails { zip.Error } {
+    let a = zip.Archive.new()
+    a.put("x", data, method)?
+    a.entries()[0].clone()
+}
+
+test "a file unpacked in pieces is the same" {
+    let words = std.bytes.Bytes.new()
+    let noise = std.bytes.Bytes.new()
+    let x: u64 = 7
+    for i in 0..30000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        words.push_str("<note><pitch>${x / 65536 % 90}</pitch>\n${if i % 3 == 0 { "                " } else { "ab" }}</note>")
+        noise.push_byte((x / 65536 % 256).to_u8())
+    }
+    for data in [words.view_of(), noise.view_of(), b"", b"a", b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+        for method in [zip.Method.Deflated, zip.Method.Stored] {
+            let e = packed(data, method)?
+            for piece in [1000u64, 65536, 1000000] { assert std.bytes.eq(unpacked(e, piece)?, data) }
+        }
+    }
+}
+
+test "a spoilt file is refused, whatever is wrong with it" {
+    let text = std.bytes.Bytes.new()
+    for i in 0..3000 { text.push_str("<n>${i * i % 977}</n>") }
+    let good = packed(text.view_of(), .Deflated)?
+    let wrong: u64 = 0
+    for i in 0..good.raw_compressed.len() {
+        if i % 7 != 0 && i > 200 { continue }
+        let bad = good.clone()
+        bad.raw_compressed[i] = bad.raw_compressed[i] ^ (1 << (i % 8)).to_u8()
+        assert (try unpacked(bad, 4096)).is_err()
+        bad = good.clone()
+        bad.raw_compressed.truncate(i)
+        assert (try unpacked(bad, 4096)).is_err()
+        wrong += 1
+    }
+    assert wrong > 200
+    let longer = good.clone()
+    longer.raw_compressed.push(0)
+    assert (try unpacked(longer, 4096)).is_err()
+    for size in [good.uncompressed_size - 1, good.uncompressed_size + 1] {
+        let other = good.clone()
+        other.uncompressed_size = size
+        assert (try unpacked(other, 4096)).is_err()
+    }
+}
