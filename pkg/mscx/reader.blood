@@ -295,7 +295,32 @@ pub fn Reader.attr(r: Reader, name: str) -> str {
     let t = r.stack[r.stack.len() - 1]
     let buf = r.scan.buffer()
     let .Some(a) = t.attr(buf, name) else { return "" }
-    a.value(buf)
+    xml_value(a.raw_value(buf), .Attribute)
+}
+
+@derive(Copy)
+priv enum XmlValue { Text, Cdata, Attribute }
+
+// XmlStreamReader uses parse_eol and parse_wconv_attribute. Normalize
+// literal whitespace before decoding entities, so &#13; is still a CR.
+// Work on token contents, never the backing bytes used for ZIP history.
+priv fn xml_value(raw: [u8], kind: XmlValue) -> str {
+    let attr = kind is .Attribute
+    let i: u64 = 0
+    if attr {
+        while i < raw.len() && raw[i] != '\r' && raw[i] != '\n' && raw[i] != '\t' { i += 1 }
+    } else { i = std.bytes.find_byte(raw, 0, raw.len(), '\r') }
+    if i == raw.len() { return if kind is .Cdata { std.text.from_utf8_lossy(raw) } else { xml.decode(raw) } }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw[..i])
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == '\r' && i < raw.len() && raw[i] == '\n' { i += 1 }
+        if attr && b is '\r' | '\n' | '\t' { out.push_byte(' ') }
+        else { out.push_byte(if b == '\r' { '\n' } else { b }) }
+    }
+    if kind is .Cdata { std.bytes.Bytes.into_str_lossy(move out) } else { xml.decode(out.view_of()) }
 }
 
 pub fn Reader.skip(mut r: Reader) fails { Error } {
@@ -347,8 +372,8 @@ fn Reader.scan_text(mut r: Reader) -> str fails { Error } {
         let .Some(t) = r.next()? else { fail r.invalid() }
         match t.kind {
             .EndTag => return s,
-            .Text => s.push(xml.decode(t.content(r.scan.buffer()))),
-            .Cdata => s.push(std.text.from_utf8_lossy(t.content(r.scan.buffer()))),
+            .Text => s.push(xml_value(t.content(r.scan.buffer()), .Text)),
+            .Cdata => s.push(xml_value(t.content(r.scan.buffer()), .Cdata)),
             .StartTag | .EmptyTag => r.skip()?,
             _ => (),
         }
@@ -363,10 +388,10 @@ pub fn Reader.dom_text(mut r: Reader) -> str fails { Error } {
         match t.kind {
             .EndTag => return s,
             .Text => {
-                let part = xml.decode(t.content(r.scan.buffer()))
-                if !part.trim().is_empty() { s.push(part) }
+                let raw = t.content(r.scan.buffer())
+                if !xml_spaces(raw) { s.push(xml_value(raw, .Text)) }
             }
-            .Cdata => s.push(std.text.from_utf8_lossy(t.content(r.scan.buffer()))),
+            .Cdata => s.push(xml_value(t.content(r.scan.buffer()), .Cdata)),
             .StartTag | .EmptyTag => r.skip()?,
             _ => (),
         }
@@ -437,17 +462,20 @@ test "numbers are read as far as they go" {
     assert leading_number("0.5.1") == 0.5 && leading_number(" -2 sp") == -2.0 && leading_number("x") == 0.0
 }
 
-// String::toXmlEscaped escapes double quotes even in text, but not apostrophes.
+// String::toXmlEscaped escapes double quotes even in text, but leaves
+// apostrophes and carriage returns literal.
 pub fn escaped(mut out: std.bytes.Bytes, text: str) {
-    if text.contains("\"") {
-        let parts = text.split("\"")
-        for i in 0..parts.len() {
-            if i > 0 { out.push_str("&quot;") }
-            xml.escape_text(mut out, parts[i])
+    let from: u64 = 0
+    if text.contains("\"") || text.contains("\r") {
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b != '"' && b != '\r' { continue }
+            xml.escape_text(mut out, text[from..i])
+            out.push_str(if b == '"' { "&quot;" } else { "\r" })
+            from = i + 1
         }
-    } else {
-        xml.escape_text(mut out, text)
     }
+    xml.escape_text(mut out, text[from..])
 }
 
 // Read460 introduced lineBreakFromTag for TextBase and StaffName.
@@ -476,7 +504,7 @@ pub fn Reader.rich_text(mut r: Reader) -> str fails { Error } {
                     out.push_byte(' ')
                     out.push_bytes(a.qualified(buf))
                     out.push_str("=\"")
-                    escaped(mut out, a.value(buf))
+                    escaped(mut out, xml_value(a.raw_value(buf), .Attribute))
                     out.push_byte('"')
                 }
                 pending = true
@@ -495,8 +523,7 @@ pub fn Reader.rich_text(mut r: Reader) -> str fails { Error } {
                 // an indentation-only text node isn't a child even inside
                 // markup. Character references and CDATA still count.
                 if t.kind is .Text && xml_spaces(t.content(buf)) { continue }
-                let s = if t.kind is .Cdata { std.text.from_utf8_lossy(t.content(buf)) } else { xml.decode(t.content(buf)) }
-                if r.stack.len() == depth && s.trim().is_empty() { continue }
+                let s = xml_value(t.content(buf), if t.kind is .Cdata { .Cdata } else { .Text })
                 if pending { out.push_byte('>') }
                 pending = false
                 escaped(mut out, s)
@@ -516,6 +543,24 @@ pub fn Reader.rich_text(mut r: Reader) -> str fails { Error } {
 priv fn xml_spaces(bytes: [u8]) -> bool {
     for b in bytes { if b != ' ' && b != '\n' && b != '\t' && b != '\r' { return false } }
     true
+}
+
+test "XmlStreamReader normalizes literal XML line endings before expanding character references" {
+    let r = Reader.new("<a name='A\tB\r\nC\rD\nE&#10;F&#13;G'><t>A\r\nB\rC&#13;D</t><c><![CDATA[X\r\nY\r&amp;]]></c></a>")
+    assert r.child()? && r.attr("name") == "A B C D E\nF\rG"
+    assert r.child()? && r.text()? == "A\nB\nC\rD"
+    assert r.child()? && r.dom_text()? == "X\nY\n&amp;"
+    let rich = Reader.new("<text>A&#13;B&amp;&quot;C\r\nD</text>")
+    assert rich.child()? && rich.rich_text()? == "A\rB&amp;&quot;C\nD"
+}
+
+test "XmlReader readXml keeps explicit spaces and line breaks between runs in a text frame" {
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><TBox><Text><text><font face='Times\r\nNew Roman'/>A\r\nB\rC<b>D</b>&#32;<i>E</i><![CDATA[\r\n]]>F</text></Text></TBox><Measure/></Staff></Score></museScore>"
+    let s = read_mscx(xml)?
+    let text = s.get_str(s.first_child(s.measures[0]), .Text)
+    assert text == "<font face=\"Times New Roman\"/>A\nB\nC<b>D</b> <i>E</i>\nF"
+    let saved = std.text.from_utf8(write_mscx(s))?
+    assert saved.contains("A<br/>B<br/>C<b>D</b> <i>E</i><br/>F") && !saved.contains("&#13;")
 }
 
 test "readXml ignores nested indentation, not explicit inline spaces or comments as children" {
