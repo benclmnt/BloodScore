@@ -6,6 +6,7 @@ struct CeltBands {
     error: [f64; 42] = [0.0; 42]
     boost: [i64; 21] = [0; 21]
     trim: i64 = 5
+    spread: bool = false
     shape: [i64; 21] = [0; 21]
     fine: [i64; 21] = [0; 21]
     later: [bool; 21] = [false; 21]
@@ -61,6 +62,7 @@ priv fn CeltBands.accents(mut bands: CeltBands) {
     // shifting bits down when the strongest treble band is 24 dB below
     // the peak, reaching full emphasis at a 48 dB separation.
     let room = std.num.clamp((peak - treble - 4.0) / 4.0, 0.0, 1.0)
+    bands.spread = room > 0.5
     bands.trim = 5 + (5.0 * room + 0.5).to_i64()
     // Two bits/bin at the peak, taper to zero 24 dB down. Scale all
     // requests together to leave room for quieter partials and treble.
@@ -69,11 +71,15 @@ priv fn CeltBands.accents(mut bands: CeltBands) {
         level[j] = std.num.max(0.0, 4.0 + level[j] - peak) * 64.0 * celt_width(j).to_f64()
         total += level[j]
     }
-    let budget = CELT_BITS.to_f64() // one eighth of a packet, in eighth-bits
+    let budget = ((CELT_BYTES - 1) * 8).to_f64() // one eighth of a packet, in eighth-bits
     let scale = room * budget / std.num.max(budget, total)
+    // Keep resolution in the ear's most sensitive region, rising
+    // to three quarters of an extra bit per bin around 3 kHz.
+    let presence: [i64; 16] = [0,0,0,0,0,0,1,2,3,4,5,6,6,5,3,1]
     for j in 0..level.len() {
         let quantum = celt_quantum(j)
-        bands.boost[j] = quantum * (scale * level[j] / quantum.to_f64() + 0.5).to_i64()
+        let weight = presence[j] * 16 * celt_width(j)
+        bands.boost[j] = quantum * ((room * weight.to_f64() + scale * level[j]) / quantum.to_f64() + 0.5).to_i64()
     }
 }
 
@@ -93,10 +99,11 @@ fn CeltBands.coarse(mut bands: CeltBands, mut e: OpusRange) {
             prev[c] += q * (1.0 - 4915.0 / 32768.0)
         }
     }
-    // No time-frequency changes or spreading.
+    // No time-frequency changes. Spread sparse pulses on dull frames
+    // to avoid isolated treble tones; preserve bright partials directly.
     e.flag(false, 4)
     for _ in 1..21 { e.flag(false, 5) }
-    e.encode(0, 7, 32)
+    if bands.spread { e.encode(30, 32, 32) } else { e.encode(0, 7, 32) }
     // RFC 6716 §4.3.3: the first boost in each band reduces the
     // signalling cost for subsequent bands.
     let logp: i64 = 6
@@ -152,7 +159,7 @@ priv fn CeltBands.share(bands: CeltBands, left: i64, j: u64) -> i64 {
 
 fn CeltBands.allocate(mut bands: CeltBands, mut e: OpusRange) {
     // Reserve the skip terminator, intensity position and dual-stereo flag.
-    let total = CELT_BITS * 8 - e.eighths() - 1 - 8 - CELT_RESERVE[21] - 8
+    let total = e.bits() * 8 - e.eighths() - 1 - 8 - CELT_RESERVE[21] - 8
     let lo: u64 = 0
     let hi: u64 = 11 * 64
     while hi - lo > 1 {
@@ -214,7 +221,7 @@ fn CeltBands.refine(mut bands: CeltBands, mut e: OpusRange) {
 fn CeltBands.finalize(bands: CeltBands, mut e: OpusRange) {
     for later in [false,true] {
         for j in 0..21 {
-            if e.tell() + 2 > CELT_BITS { return }
+            if e.tell() + 2 > e.bits() { return }
             if bands.later[j] != later || bands.fine[j] >= 8 { continue }
             for i in (2*j)..(2*j+2) { e.raw(if bands.error[i] >= 0.0 { 1 } else { 0 }, 1) }
         }
@@ -231,23 +238,25 @@ test "Opus band boosts follow peaks on either channel and preserve the treble bu
         // A wide band with the same energy per bin needs more pulses.
         bands.error[24+c] = 7.0 - CELT_MEAN[12]
         bands.accents()
-        assert bands.boost[12] == 16 * 64
+        assert bands.spread && bands.boost[12] == 16 * 64 + 6 * 64
+        assert bands.boost[11] == 4 * 48
         bands.error[36+c] = 6.0 - CELT_MEAN[18]
         bands.accents()
-        assert bands.trim == 5
+        assert bands.trim == 5 && !bands.spread
         for boost in bands.boost { assert boost == 0 }
     }
 }
 
 test "Opus energy allocation accounts for all eighths including stereo reservations" {
-    for level in 0..20 {
+    for size in (CELT_BYTES - 64)..=(CELT_BYTES + CELT_EXTRA) {
+        let level = size - (CELT_BYTES - 64)
         let bands = CeltBands {}
-        let e = OpusRange {}
+        let e = OpusRange.new(size)
         for i in 0..42 { bands.error[i] = ((level * i) % 31).to_f64() - 22.0 }
         bands.coarse(mut e)
-        let left = CELT_BITS * 8 - e.eighths() - 1
+        let left = e.bits() * 8 - e.eighths() - 1
         bands.allocate(mut e)
-        assert bands.coded >= 18
+        assert bands.coded >= (if size < CELT_BYTES { 17 } else { 18 })
         let cost = bands.balance + CELT_RESERVE[bands.coded] + 16
         for j in 0..21 { cost += bands.shape[j] + 16 * bands.fine[j] }
         assert cost == left

@@ -15,6 +15,8 @@ struct CeltAnalysis {
     priv window: [f64; 120] = [0.0; 120]
     priv overlap: [f64; 240] = [0.0; 240]
     priv previous: [f64; 2] = [0.0; 2]
+    priv level: [f64; 18] = [-28.0; 18]
+    priv debt: u64 = 0
 }
 
 fn CeltAnalysis.new() -> CeltAnalysis {
@@ -97,6 +99,26 @@ priv fn CeltAnalysis.channel(mut plan: CeltAnalysis, pcm: [f32], c: u64, mut bin
     plan.mdct(x, mut bins)
 }
 
+// Spectral flux in octaves. A broad rise across the audible bands is
+// harder to code than a single strong partial, especially before the
+// attack where there is little masking to hide MDCT quantization noise.
+priv fn CeltAnalysis.budget(mut plan: CeltAnalysis, bands: CeltBands, remaining: u64) -> u64 {
+    let rise = 0.0
+    for j in 0..plan.level.len() {
+        let level = std.num.max(bands.error[2*j], bands.error[2*j+1])
+        rise += std.num.max(0.0, level - plan.level[j] - 0.5)
+        plan.level[j] = level
+    }
+    let extra = (CELT_EXTRA.to_f64() * std.num.min(1.0, rise / 27.0)).to_u64()
+    // Borrow at most two attack boosts. Repay over subsequent packets,
+    // never needing to take more than 64 bytes out of any one of them.
+    let limit = std.num.min(2 * CELT_EXTRA, (remaining - 1) * 64)
+    let next = std.num.min(limit, plan.debt - (plan.debt + 9) / 10 + extra)
+    let size = CELT_BYTES + next - plan.debt
+    plan.debt = next
+    size
+}
+
 fn CeltAnalysis.frame(mut plan: CeltAnalysis, pcm: [f32], mut mux: OggOpus) fails { Error } {
     let mid: [f64; 960] = [0.0; 960]
     let side: [f64; 960] = [0.0; 960]
@@ -119,15 +141,37 @@ fn CeltAnalysis.frame(mut plan: CeltAnalysis, pcm: [f32], mut mux: OggOpus) fail
             side[i] = b - a
         }
     }
+    let remaining = mux.remaining()
+    if remaining == 0 { fail Error.Container }
+    let size = plan.budget(bands, remaining)
     if silent { mux.append([0xfc,0xff,0xfe])?; return }
-    let e = OpusRange {}
+    let e = OpusRange.new(size)
     bands.coarse(mut e)
     bands.allocate(mut e)
     bands.refine(mut e)
     bands.quantize(mut e, mid, side)
     bands.finalize(mut e)
     e.finish()?
-    mux.append(e.packet)?
+    mux.append(e.packet[0..size])?
+}
+
+test "Opus broadband attacks borrow from steady packets without overspending the last page" {
+    let plan = CeltAnalysis.new()
+    let bands = CeltBands {}
+    let bytes: u64 = 0
+    for j in 0..50 {
+        // The first and final pairs of attacks straddle both limits.
+        bands.error = if j % 2 == 0 { [4.0; 42] } else { [-10.0; 42] }
+        let size = plan.budget(bands, 50-j)
+        if j == 0 { assert size == OpusRange {}.packet.len() }
+        if j == 1 { assert size < CELT_BYTES }
+        assert size >= CELT_BYTES - 64 && size <= CELT_BYTES + CELT_EXTRA
+        bytes += size
+    }
+    assert plan.debt == 0 && bytes == 16000
+    // One isolated narrow peak doesn't qualify as a broad attack.
+    bands.error[0] = -7.0
+    assert plan.budget(bands, 20) < CELT_BYTES + CELT_EXTRA / 4
 }
 
 test "Opus test_unit_mdct forward transform with the CELT overlap window" {
@@ -162,7 +206,7 @@ test "Ogg Opus tonal frames shift bits towards peaks until treble takes over" {
     }
     let data = OggOpus.finish(move mux)?
     // All 12 packets decoded with matching final ranges in libopus 1.5.2.
-    assert std.bytes.load_u32_le(data, 841 + 22) == 0x9da4b8af
+    assert std.bytes.load_u32_le(data, 841 + 22) == 0x0933f331
 }
 
 test "Ogg Opus coupled channels, independent noise, hard pan, and digital silence" {
@@ -181,6 +225,6 @@ test "Ogg Opus coupled channels, independent noise, hard pan, and digital silenc
     let data = OggOpus.finish(move mux)?
     // Freeze the two audio pages verified with libopus 1.5.2: every
     // packet decoded to 960 frames and matched OPUS_GET_FINAL_RANGE.
-    assert std.bytes.load_u32_le(data, 841 + 22) == 0xbf7c5fb5
-    assert std.bytes.load_u32_le(data, 16332 + 22) == 0xd4185d35
+    assert std.bytes.load_u32_le(data, 841 + 22) == 0x1d88dfdf
+    assert std.bytes.load_u32_le(data, 16377 + 22) == 0x536ebc83
 }
