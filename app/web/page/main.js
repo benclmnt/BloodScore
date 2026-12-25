@@ -254,6 +254,7 @@ const imports = () => ({
   studio_title_bar: () => {},
   studio_title_file: () => {},
   studio_full_screen: () => fullScreen(),
+  studio_host_waiting: () => 0n,
   studio_reduce_motion: () => matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 0,
   studio_midi: () => {},
   studio_midi_out: () => {},

@@ -88,6 +88,8 @@ void studio_take_files(void) {
     }];
 }
 
+uint64_t studio_host_waiting(void) { return g_queue.count; }
+
 // Starts passing on messages; returns the descriptor to watch, or -1.
 int32_t studio_host_start(void) {
     if (g_pipe[0] >= 0) return g_pipe[0];
