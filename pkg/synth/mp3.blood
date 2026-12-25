@@ -2,7 +2,7 @@ namespace ms_synth
 
 // Studio's Mp3Encoder passes interleaved stereo floats, sample rate and
 // constant bitrate to LAME. Layer III here is entirely Blood; no external
-// codecs or subprocesses. The file has independently decodable frames.
+// codecs or subprocesses.
 priv struct LayerFormat {
     rate: u64
     scale: f32
@@ -55,11 +55,22 @@ priv struct LayerEncoder {
     left: LayerHistory = LayerHistory {}
     right: LayerHistory = LayerHistory {}
     channels: Vec<Spectrum> = []
+    payload: LayerBits
+    limit: u64
+    reserve: u64 = 0
+    activity: f64 = 0.0
     lag: u64
 }
 
 priv fn LayerEncoder.new(f: LayerFormat) -> LayerEncoder {
-    let e = LayerEncoder { lag: f.fraction }
+    // Never reach farther back than one payload. Respect the 9/8-bit
+    // pointer and keep the combined frame within 7680 bits. A frame
+    // already larger than that uses no reservoir.
+    let max_size = f.size + 1
+    let pointer: u64 = if f.mpeg1 { 511 } else { 255 }
+    let limit = std.num.min(pointer, 960 - std.num.min(960, max_size))
+    let payload = LayerBits { bytes: std.bytes.Bytes.with_capacity(max_size - f.side + limit) }
+    let e = LayerEncoder { lag: f.fraction, limit, payload: move payload }
     for _ in 0..(f.frame / 288) { e.channels.push(Spectrum {}) }
     move e
 }
@@ -96,6 +107,17 @@ priv fn LayerEncoder.analyze(mut e: LayerEncoder, f: LayerFormat, stereo: [f32])
     ms
 }
 
+// Track the change of spectral energy weighted by frequency squared:
+// attacks tend to be brighter than sustained tones. In steady sound
+// keep about a quarter of a frame, spending more as an attack arrives.
+priv fn LayerEncoder.budget(mut e: LayerEncoder, slots: u64, activity: f64) -> u64 {
+    let flux = (activity - e.activity) / (activity + e.activity + 1e-20)
+    e.activity = activity
+    let target = 0.8 * e.reserve.to_f64() + (0.045 - 0.20 * flux) * slots.to_f64()
+    let keep = std.num.min(e.limit, std.num.max(0.0, target).to_u64())
+    (slots + e.reserve - keep) * 8
+}
+
 priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], mut out: LayerBits) {
     let ms = e.analyze(f, stereo)
     let padding = e.lag < f.fraction
@@ -105,7 +127,8 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     let start = out.bytes.len()
     out.put(f.header | (if padding { 512 } else { 0 }) | (if ms { 32 } else { 0 }), 32)
     // main_data_begin, private_bits and (MPEG-1 only) scfsi
-    out.put(0, if f.mpeg1 { 20 } else { 10 })
+    out.put(e.reserve, if f.mpeg1 { 9 } else { 8 })
+    out.put(0, if f.mpeg1 { 11 } else { 2 })
     // Bits per retained spectral line. At high density the unshaped
     // quantizer already resolves quiet harmonics; save the part2 bits.
     // At 8 kHz there is little treble to protect in the first place.
@@ -114,9 +137,15 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     let bandwidth = std.num.clamp((f.rate.to_f64() - 8000.0) / 16000.0, 0.0, 1.0)
     let weights: [f64; 4] = [0.0; 4]
     let slopes: [f64; 4] = [0.0; 4]
+    let activity = 0.0
     for i in 0..e.channels.len() {
         let energy = 0.0
-        for x in e.channels[i].bins { energy += x * x }
+        for k in 0..f.cutoff {
+            let x = e.channels[i].bins[k]
+            energy += x * x
+            let weighted = x * (k + 1).to_f64()
+            activity += weighted * weighted
+        }
         weights[i] = energy.sqrt().sqrt().sqrt()
         slopes[i] = 0.25 * pressure * bandwidth
     }
@@ -133,15 +162,29 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     let total = 0.0
     for weight in weights { total += weight }
     let bands = MP3_BANDS[f.band..f.band+23]
-    let left = (size - f.side) * 8
+    let left = e.budget(size - f.side, activity)
     for i in 0..e.channels.len() {
         let budget = if i + 1 == e.channels.len() { left } else if weights[i] == 0.0 { 0 } else { (left.to_f64() * (weights[i] / std.num.max(weights[i], total))).to_u64() }
         left -= e.channels[i].allocate(bands, f.mpeg1, slopes[i], std.num.min(4095, budget))
         e.channels[i].side(mut out, f.mpeg1)
         total -= weights[i]
     }
-    for s in e.channels { s.write_data(mut out) }
-    if out.count > 0 { out.put(0, 8 - out.count) }
+    e.write_payload(mut out, start, size)
+}
+
+// main_data_begin counts only main-data bytes, skipping the header and
+// side information. Fill the previous frame's unused tail first. Only
+// slots left in this frame can be referenced by the following one.
+priv fn LayerEncoder.write_payload(mut e: LayerEncoder, mut out: LayerBits, start: u64, size: u64) {
+    e.payload.bytes.clear()
+    for s in e.channels { s.write_data(mut e.payload) }
+    if e.payload.count > 0 { e.payload.put(0, 8 - e.payload.count) }
+    let data = e.payload.bytes.view_of()
+    let borrowed = std.num.min(data.len(), e.reserve)
+    let back = out.bytes.slice_mut(start - e.reserve, start)
+    for i in 0..borrowed { back[i] = data[i] }
+    out.bytes.push_bytes(data[borrowed..data.len()])
+    e.reserve = std.num.min(start + size - out.bytes.len(), e.limit)
     while out.bytes.len() < start + size { out.bytes.push_byte(0) }
 }
 
@@ -186,6 +229,48 @@ pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions,
         if !go(done, frames) { fail Error.Stopped }
     }
     std.bytes.Bytes.into_vec(move out.bytes)
+}
+
+test "Mp3Encoder main_data_begin spends a silent frame's spare slots on an attack" {
+    for kbps in [8u64, 48, 128, 320] {
+        let f = layer_format(44100, kbps)?
+        let encoder = LayerEncoder.new(f)
+        let out = f.begin(4)
+        let pcm: [f32; 2304] = [0.0; 2304]
+        let available: u64 = 0
+        for frame in 0..4 {
+            if frame == 1 {
+                for i in 0..(f.frame * 2) {
+                    pcm[i] = ((i * i * 97) % 997).to_f32() / 997.0 - 0.5
+                }
+            }
+            let start = out.bytes.len()
+            encoder.frame(f, pcm, mut out)
+            let bytes = out.bytes.view_of()
+            let size = f.size + ((bytes[start+2] >> 1) & 1).to_u64()
+            assert bytes.len() == start + size
+            let back = std.bytes.load_u16_be(bytes, start+4).to_u64() >> (if f.mpeg1 { 7 } else { 8 })
+            assert back == available
+            let bits: u64 = 0
+            let pos: u64 = if f.mpeg1 { 52 } else { 42 }
+            for _ in 0..(f.frame / 288) {
+                let word = std.bytes.load_u24_be(bytes, start + pos / 8)
+                bits += (word.to_u64() >> (12 - pos % 8)) & 4095
+                pos += if f.mpeg1 { 59 } else { 63 }
+            }
+            let used = (bits + 7) / 8
+            let slots = size - f.side
+            assert used <= slots + back
+            if frame == 0 { assert used == 0 }
+            if frame == 1 && kbps != 320 {
+                assert back > 0 && used > slots
+                let written = false
+                for b in bytes[start-back..start] { if b != 0 { written = true } }
+                assert written
+            }
+            available = std.num.min(encoder.limit, slots - (used - std.num.min(used, back)))
+        }
+    }
 }
 
 test "Mp3Encoder favours the stronger mid or side signal even after polarity reversal" {
