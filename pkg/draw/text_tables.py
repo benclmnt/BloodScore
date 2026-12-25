@@ -429,6 +429,7 @@ def script_runs(codes, pack):
             last = ident
     lines = [f'priv const SCRIPT_RUNS: str = r"{"".join(result)}"',
              f'priv const SCRIPT_HANGUL: u8 = {scripts["Hang"]}',
+             f'priv const SCRIPT_HAN: u8 = {scripts["Hani"]}',
              f'priv const SCRIPT_HEBREW: u8 = {scripts["Hebr"] | 128}',
              f'priv const SCRIPT_ARABIC: u8 = {scripts["Arab"] | 128}',
              'priv fn mark_script(script: u8) -> u64 {', '    match script & 127 {']

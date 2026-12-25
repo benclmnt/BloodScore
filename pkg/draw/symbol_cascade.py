@@ -239,27 +239,39 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     # A missing family uses the script UI face and its own cascade for
     # Common characters. Start each probe with a strong letter; requesting
     # .AppleSystemUIFont by name instead keeps punctuation on SFNS.
-    korean_base = (max(primary) // 4 + 1) * 4
-    hebrew_base = korean_base + 4
-    assert hebrew_base + 3 < 256
+    next_key = (max(primary) // 4 + 1) * 4
+    script_faces = set()
+    script_keys = defaultdict(lambda: defaultdict(list))
     common = [c for block in BLOCKS for c in block if unicode_script(c) == 'Zyyy'
               and unicodedata.category(chr(c)) in (*SIGNS, 'Zs')]
     requested = set(common)
     ascii_choices = {}
-    for base, ui, letter in [(korean_base, KOREAN_UI, 0xac00), (hebrew_base, HEBREW_UI, 0x5d0)]:
-        keys = dense['hangul'][ui] if ui == KOREAN_UI else [i for i in primary if ui in choices[i][letter]]
-        missing = {i: ('Missing UI Probe', *primary[i][1:]) for i in keys}
-        for i, row in probe(mscore, missing, [[letter], common], (*SIGNS, 'Lo', 'Zs')):
+    # The Times alias also resolves a new primary engine for CJK items:
+    # even ASCII and signs present in .TimesFB use the CJK face instead.
+    for script, letter, ui in [('HANGUL', 0xac00, KOREAN_UI), ('HEBREW', 0x5d0, HEBREW_UI),
+                               ('HANGUL', 0xac00, None), ('HAN', 0x4e2d, None)]:
+        if ui:
+            keys = dense['hangul'][ui] if ui == KOREAN_UI else [i for i in primary if ui in choices[i][letter]]
+            requests = {i: ('Missing UI Probe', *primary[i][1:]) for i in keys}
+        else:
+            requests = {i: v for i, v in primary.items() if i // 4 in alias_sources}
+        base = next_key
+        next_key += 4
+        assert next_key <= 256
+        for i, row in probe(mscore, requests, [[letter], common], (*SIGNS, 'Lo', 'Zs')):
             key = base + i % 4
-            assert key not in choices and ui in row[letter]
-            choices[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and ui not in names})
+            engine, = row[letter]
+            assert key not in choices and (not ui or engine == ui)
+            script_faces.add(engine)
+            script_keys[script][engine, base].append(i)
+            choices[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and engine not in names})
             for code, names in choices[key].items():
                 for name in names:
                     selected[name].add(code)
         if ui == HEBREW_UI:
             # Unlike Gothic Neo, SF Hebrew needs a second engine for
             # digits and some ASCII punctuation (e.g. comma).
-            for i, row in probe(mscore, missing, [[letter], ASCII], (*SIGNS, 'Lo', 'Nd')):
+            for i, row in probe(mscore, requests, [[letter], ASCII], (*SIGNS, 'Lo', 'Nd')):
                 key = base + i % 4
                 ascii_choices[key] = {}
                 for c, names in row.items():
@@ -294,8 +306,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
         # CoreText names the internal UI faces after the script. Their
         # CFF and units-per-em differ from the public collection members.
         name = UI_NAMES.get(name, name)
-        if name in (KOREAN_UI, HEBREW_UI):
-            # The UI script font also shapes Common characters in its
+        if name in script_faces:
+            # The script font also shapes Common characters in its
             # item, including spaces, digits and music symbols.
             selected[name].update(c for c in font.getBestCmap() if unicode_script(c) == 'Zyyy'
                                   and unicodedata.category(chr(c)) not in ('Cc', 'Cf'))
@@ -354,9 +366,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
         row = ''.join(slots.get(choices_for_face.get(c), chr(bias)) for block in BLOCKS for c in block)
         rows[row].append(i)
     lines = [f'priv const UI_KOREAN: u8 = {index[KOREAN_UI]}',
-             f'priv const KOREAN_CASCADE: u8 = {korean_base}',
              f'priv const UI_HEBREW: u8 = {index[HEBREW_UI]}',
-             f'priv const HEBREW_CASCADE: u8 = {hebrew_base}',
+             'priv fn script_face(script: u8, primary: u8) -> (u8, u8) {', '    match script {']
+    for script, groups in script_keys.items():
+        lines.append(f'        SCRIPT_{script} => match primary {{')
+        for (name, start), keys in groups.items():
+            lines.append('            ' + ' | '.join(map(str, keys)) + f' => ({index[name]}, {start} + (primary & 3)),')
+        lines += ['            _ => (0, 0)', '        },']
+    lines += ['        _ => (0, 0)', '    }', '}',
              f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
              'priv fn cascade_engine(slot: u8) -> u8 {',
              f'    unpack(r"{engines}", (slot - {bias}).to_u64() * 2, 2).to_u8()', '}',
