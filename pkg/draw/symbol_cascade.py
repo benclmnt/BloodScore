@@ -384,6 +384,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                                   and unicodedata.category(chr(c)) not in ('Cc', 'Cf'))
         if name not in selected:
             continue
+        if name in (HEBREW_UI, ARABIC_UI) or font['name'].getBestFamilyName() in ('Lucida Grande', 'Geeza Pro'):
+            # Retain actual control coverage for the RTL cascade, and
+            # the space HarfBuzz substitutes after joining and kerning.
+            selected[name].update((32, 0x34f, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff))
         if name == ARABIC_UI:
             # Many isolated and presentation forms substitute unencoded
             # alternates. In an Arabic item the UI cmap has first choice,
