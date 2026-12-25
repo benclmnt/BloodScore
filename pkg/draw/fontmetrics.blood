@@ -156,7 +156,8 @@ priv struct FaceIndex {
     chars: u64, glyphs: u64, context: u64 = 0, rtl: u64 = 0,
     pairs: u32, marks: u32 = 0, ignore_marks: u32 = 0, first_mark: u32 = 0, last_mark: u32 = 0, prefixes: u16,
     first_split: u16 = 0, songti: u8 = 0, hiragino: bool = false, cascade: u8 = 0,
-    infer_marks: bool = false, fallback_positions: bool = false, aat: bool = false
+    infer_marks: bool = false, fallback_positions: bool = false, aat: bool = false,
+    kern_skip_marks: bool = false, legacy_kern: bool = false
 }
 
 priv const GLYPH_BYTES: u64 = 24
@@ -415,6 +416,9 @@ priv fn outline_metrics(fm: FontMetrics, row: u16) -> (u16, f64, f64, ms_geom.Re
     (gid.to_u16(), nominal, if units < 0.0 { 0.0 } else { nominal + fm.track.to_f64() }, box)
 }
 
+// Split at an integer 26.6 step, with the odd unit on the right.
+priv fn kern_first(by: f64) -> f64 { (by * 32.0).floor() / 64.0 }
+
 // GPOS adjusts the first advance. HarfBuzz splits an Apple 'kern' pair
 // between the two advances, and shifts the second glyph by its share.
 // These are distinct in tight bounds and at an intervening control.
@@ -434,7 +438,7 @@ priv fn fallback_pair_adjust(fm: FontMetrics, g: PositionedGlyph, id: u16, run: 
         if row == 0 { break }
         let right = if reversed { id.to_u64() } else { unpack(table, next.id.to_u64() * GLYPH_BYTES + 3, 3) }
         let by = kern(table, glyphs, row, right, fm.scale)
-        let first = if western_fallback(fm.index) { (by * 32.0).floor() / 64.0 } else { by }
+        let first = if western_fallback(fm.index) { kern_first(by) } else { by }
         return (first, by - first)
     }
     (0.0, 0.0)
@@ -767,17 +771,25 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
         let width = if (mark && !(orphan && face.aat)) || invisible { 0.0 } else { nominal + fm.track.to_f64() }
         let rtl = level & 1 != 0
         let next_row = unpack(data, at + 21, 3)
-        let adjust = if invisible || rtl && mark { 0.0 }
-            else if rtl && flags & REVERSE_PAIR != 0 { kern(data, face.glyphs, visual_row(data, run, pos, next_row), previous_gid, fm.scale) }
-            else { kern(data, face.glyphs, row, gid, fm.scale) }
+        let skip_pair = invisible || (mark && (rtl || face.kern_skip_marks))
+        let adjust = if skip_pair { 0.0 }
+            else if rtl && flags & REVERSE_PAIR != 0 {
+                let left = if face.kern_skip_marks { next_row } else { visual_row(data, run, pos, next_row) }
+                kern(data, face.glyphs, left, previous_gid, fm.scale)
+            } else { kern(data, face.glyphs, row, gid, fm.scale) }
+        let placement = 0.0
         if !rtl {
             advance += adjust
             bounds.kern(adjust)
-            // GPOS modifies the previous base's advance. Intervening
-            // default ignorables follow it to the new pen position.
-            if emit && items && adjust != 0.0 {
-                let i = used
-                while i > 0 && run[i - 1].flags & INVISIBLE != 0 { i -= 1; run[i].x += adjust }
+            // GPOS modifies the previous base's advance. Legacy 'kern'
+            // splits the adjustment, placing controls at the half step.
+            if emit && adjust != 0.0 {
+                if face.legacy_kern { placement = adjust - kern_first(adjust) }
+                if items && base < used {
+                    for i in (base + 1)..used {
+                        if run[i].flags & INVISIBLE != 0 { run[i].x += adjust - placement }
+                    }
+                }
             }
             adjust = 0.0
         }
@@ -786,20 +798,23 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             origin += adjustment(run[pos - 1].x, fm.scale)
             adjust = adjustment(run[pos - 1].y, fm.scale)
         }
-        if !mark { base = used }
+        if !mark && (!invisible || base == std.u64.MAX) { base = used }
         if emit {
             let x = if rtl { -origin - width - adjust } else { origin }
             let g = PositionedGlyph { id: gid.to_u16(), x, start, end, level, flags }
-            if !mark { base_end = -origin; points.base_at = at }
-            else if orphan && face.fallback_positions && !face.aat && (!items || run[pos - 1].script & 128 == 0) {
+            if !mark {
+                if base == used {
+                    base_end = -origin
+                    points = MarkStack { base_at: at, base_x: x - placement }
+                }
+            } else if orphan && face.fallback_positions && !face.aat && (!items || run[pos - 1].script & 128 == 0) {
                 // Late mark zeroing compensates the offset in the
                 // shaper's forward direction, not the bidi level.
                 g.x -= nominal
             } else if face.fallback_positions && base < used && (missing_mark != 0 || run[base].start == start) {
                 // Only in the absence of GPOS (even kern-only GPOS counts)
                 // does HarfBuzz center accents on the starter's advance.
-                if used == base + 1 { points.kind = 0 }
-                g.x = run[base].x
+                g.x = points.base_x
                 points.place(fm, data, at, mut g, missing_mark)
             } else if face.marks != 0 && used > 0 && run[used - 1].end >= start {
                 // An unattached mark after a visual ligature stays at the
@@ -824,7 +839,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             if buffered { run[used] = g } else { run.push(g) }
             used += 1
         }
-        if !invisible && (!rtl || !mark) {
+        if !skip_pair {
             // GPOS PairPos resumes after both glyphs when ValueFormat2
             // is present, including a class pair with a zero adjustment.
             row = if row & 1 != 0 { 0 } else { next_row }

@@ -48,12 +48,14 @@ def subtables(font, table, feature):
 def kern_pairs(font):
     pairs = {}
     consume = set()
-    for lookup in lookups(font, 'GPOS', {'kern'}):
+    active = list(lookups(font, 'GPOS', {'kern'}))
+    for lookup in active:
         consume.update(collect_pairs(lookup.SubTable, pairs))
     # HarfBuzz falls back to horizontal TrueType kerning without a
     # GPOS kern feature. Times New Roman uses it for the upright styles
     # only; the italic faces have both tables and must not kern twice.
-    if not pairs and 'kern' in font:
+    legacy = not pairs and 'kern' in font
+    if legacy:
         for table in font['kern'].kernTables:
             # Apple v1 uses a vertical bit, Microsoft v0 a horizontal
             # bit. Neither cross-stream nor variation pairs belong here.
@@ -61,7 +63,10 @@ def kern_pairs(font):
                 for pair, value in table.kernTable.items():
                     pairs[pair] = pairs.get(pair, 0) + value
     gid = font.getGlyphID
-    return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k), consume
+    # In mixed-feature faces (FreeSerif) the Latin lookup treats
+    # marks as ordinary inputs; the RTL shapers handle their own pairs.
+    skip_marks = legacy or all(lookup.LookupFlag & 8 for lookup in active)
+    return sorted((gid(a), gid(b), k) for (a, b), k in pairs.items() if k), consume, skip_marks, legacy
 
 
 def collect_pairs(tables, pairs):
@@ -1322,7 +1327,8 @@ def generate(module, fonts, pack, signed):
         combining.update(classes_for_face)
         if western:
             western_faces.append(ident)
-        kern, consume = kern_pairs(font) if not fallback or western or korean_ui or postscript[-1] == HEBREW_UI else ([], set())
+        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or western or korean_ui or postscript[-1] == HEBREW_UI
+                                             else ([], set(), False, False))
         liga = {} if fallback else ligatures(font, cmap)
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
@@ -1456,6 +1462,10 @@ def generate(module, fonts, pack, signed):
                 context += f', songti: {1 << style}'
             if name == 'Petaluma Script':
                 context += ', hiragino: true'
+            if kern and skip_marks:
+                context += ', kern_skip_marks: true'
+            if kern and legacy:
+                context += ', legacy_kern: true'
             if first_split is not None:
                 context += f', first_split: {first_split}'
             blob += item_tables(features, idx, pack)
