@@ -22,9 +22,10 @@ SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 MUSIC_SIGNS = range(0x2669, 0x2670)
 SPACE_WIDTHS = range(0x2000, 0x200b)
 SPACES = (*SPACE_WIDTHS, 0x202f, 0x205f, 0x3000)
-ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 DIACRITICS = (range(0x300, 0x370),)
+DIGITS = range(0x30, 0x3a)
+ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES, *DIACRITICS[0], *DIGITS)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
@@ -68,7 +69,7 @@ def font_codes(pdf):
                 yield c, name
 
 
-def probe(mscore, primary, blocks, categories):
+def probe(mscore, primary, blocks, categories, script_anchor=''):
     symbols = ''.join(chr(c) for block in blocks for c in block
                       if unicodedata.category(chr(c)) in categories)
     # Joined forms are mostly unencoded. Probe isolated Arabic letters
@@ -76,10 +77,12 @@ def probe(mscore, primary, blocks, categories):
     # Likewise separate FB1D from combining varika: otherwise HarfBuzz
     # decomposes yod with hiriq, losing the presentation-form destination.
     text_input = ' '.join(symbols) if blocks in (ARABIC, HEBREW_FORMS) else symbols
-    # An all-space label with points may be suppressed entirely. Use a
-    # Latin starter to isolate each mark from reordering and stacking.
+    # Separate points with a Common symbol (SMuFL note8thUp), never
+    # a letter: Z + dot below composes to U+1E92, losing the dot's
+    # ToUnicode destination. A trailing letter sets the item's script
+    # without opening a fallback engine before the points are resolved.
     if blocks == DIACRITICS:
-        text_input = 'Z' + 'Z'.join(symbols)
+        text_input = '\ue1d7' + '\ue1d7'.join(symbols) + script_anchor
     # Probe fi/fl before ff: opening Lucida Grande first would also
     # resolve fi/fl there instead of Studio's Helvetica.
     if blocks == LATIN_FORMS:
@@ -242,6 +245,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         for group in ((SPACES[:-1],) if western else (MUSIC_SIGNS, SPACES)):
             for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, unicodedata.category(chr(letter)), 'Zs')):
                 rows[i].update((c, names) for c, names in row.items() if c in group)
+        if script in ('ARABIC', 'HEBREW'):
+            for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
+                rows[i].update((c, names) for c, names in row.items() if c in DIACRITICS[0])
+            # Music text also needs a script-specific ASCII cascade;
+            # e.g. an Arabic run can pick Noto Nastaliq Urdu for figures.
+            for i, row in probe(mscore, music, [[letter], DIGITS], ('Lo', 'Nd')):
+                rows[i].update((c, names) for c, names in row.items() if c in DIGITS)
         script_items[script] = rows
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
@@ -253,7 +263,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             for code, names in row.items():
                 # Palatino's Hebrew and music fallback is the regular
                 # Times alias even for synthesized styles.
-                if (code in HEBREW[0] or code in HEBREW_FORMS[0] or code in ITEM_SYMBOLS or code in DIACRITICS[0]) and '.TimesFB' in names:
+                if (code in HEBREW[0] or code in HEBREW_FORMS[0] or code in ITEM_SYMBOLS) and '.TimesFB' in names:
                     names.remove('.TimesFB')
                     names.add('TimesNewRomanPSMT')
                 for name in names:
@@ -446,10 +456,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
-    lines += ['priv fn item_symbol(code: u32) -> u64 {',
-              f'    if code >= {hex(MUSIC_SIGNS.start)} && code < {hex(MUSIC_SIGNS.stop)} {{ return (code - {hex(MUSIC_SIGNS.start)}).to_u64() }}',
-              f'    if code >= {hex(SPACE_WIDTHS.start)} && code < {hex(SPACE_WIDTHS.stop)} {{ return (code - {hex(SPACE_WIDTHS.start)}).to_u64() + {len(MUSIC_SIGNS)} }}',
-              '    match code {']
+    lines.append('priv fn item_symbol(code: u32) -> u64 {')
+    for group in (MUSIC_SIGNS, SPACE_WIDTHS, DIACRITICS[0], DIGITS):
+        lo = hex(group.start)
+        lines.append(f'    if code >= {lo} && code < {hex(group.stop)} {{ return (code - {lo}).to_u64() + {ITEM_SYMBOLS.index(group.start)} }}')
+    lines.append('    match code {')
     for c in SPACES[len(SPACE_WIDTHS):]:
         lines.append(f'        {hex(c)} => {ITEM_SYMBOLS.index(c)},')
     lines += ['        _ => std.u64.MAX', '    }', '}',
