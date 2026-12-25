@@ -202,6 +202,153 @@ priv fn mend_note(mut n: ms_score.Note, s: ms_score.Score, staff: u64, tick: ms_
     }
 }
 
+// Accidental::value2MicrotonalSubtype: a missing sign can be recovered
+// from a TAB cent offset. Only one quarter tone either way has an arrow.
+priv fn sign_for_cents(alter: i32, cents: f64) -> ms_score.AccidentalType {
+    let quarter = (cents / 50.0).round()
+    if quarter == 1.0 || quarter == -1.0 {
+        let up = quarter == 1.0
+        match alter {
+            -2 => return if up { .Flat2ArrowUp } else { .Flat2ArrowDown },
+            -1 => return if up { .FlatArrowUp } else { .FlatArrowDown },
+            0 => return if up { .SharpArrowDown } else { .FlatArrowUp },
+            1 => return if up { .SharpArrowUp } else { .SharpArrowDown },
+            2 => return if up { .Sharp2ArrowUp } else { .Sharp2ArrowDown },
+            _ => {},
+        }
+    }
+    ms_score.AccidentalType.from_semitones(alter)
+}
+
+// Note::updateAccidental, before the usual measure spelling pass. A late
+// centOffset can disagree with the sign set by Note::add. Existing signs
+// use exact cents, not the quarter-tone approximation for missing ones.
+priv fn reconcile_cents(mut s: ms_score.Score, id: ms_score.ItemId) {
+    let old = s.note(id).accidental
+    let cents = s.get_real(id, .CentOffset)
+    let prior = if old.ok() { ms_score.ACCIDENTALS[s.item(old).sub.to_u64()].cents } else { 0.0 }
+    if ms_geom.real_eq(cents, prior) { return }
+    let staff = s.staff_of(id)
+    let tick = s.tick(id)
+    if !s.is_pitched_staff(staff, tick) || !s.segment_of(id).ok() { return }
+    if old.ok() {
+        if ms_geom.real_null(cents) { s.remove(old); return }
+        for i in 0..ms_score.ACCIDENTALS.len() {
+            if ms_geom.real_eq(ms_score.ACCIDENTALS[i].cents, cents) {
+                s.items[old.index()].sub = i.to_u16()
+                return
+            }
+        }
+        // No exact match: the ordinary spelling pass discards an AUTO
+        // sign or replaces a user's with a newly identified copy.
+        if s.get_int(old, .AccidentalRole) == 0 { s.remove(old) } else {
+            s.unset(id, .CentOffset)
+            let plain = ms_score.AccidentalType.from_semitones(ms_score.tpc_alter(s.written_tpc(s.note(id))))
+            s.items[old.index()].sub = (if plain == .None { ms_score.AccidentalType.Natural } else { plain }).index().to_u16()
+            let _ = swap_eid(mut s, old, ms_score.NO_EID)
+        }
+        return
+    }
+
+    // Score::changeAccidental derives both pitch and spelling from the
+    // line. For instance, C sharp plus 50 cents becomes C with a 150-cent
+    // sign, not a sharpened pitch with another 150 cents on top.
+    let chord = s.parent(id)
+    let on = s.drawn_staff(chord)
+    if on >= s.staves.len() || s.staff_type(on, tick).is_tab() { return }
+    let tpc = s.written_tpc(s.note(id))
+    let ty = sign_for_cents(ms_score.tpc_alter(tpc), cents)
+    let step = if s.fixed_line(id) is .Some(line) {
+        let top = s.top_step(on, tick)
+        if line > top || line <= top - ms_score.STEPS.to_i32() { return }
+        top - line
+    } else { ms_score.staff_step(s.written_pitch(id), tpc) }
+    if !ms_score.keeps_step(step) { return }
+    let alter = ty.semitones()
+    if ty == .None {
+        if s.note(id).tie_back.ok() { return }
+        alter = s.accidentals_at(s.segment_of(id), on, id).at(step)
+    } else {
+        let sign = s.create(.Accidental, s.track(id))
+        s.items[sign.index()].sub = ty.index().to_u16()
+        s.put(sign, .AccidentalRole, .Int(ms_score.AccidentalRole.User.to_int()))
+        s.add(id, sign)
+    }
+    let shown = ms_score.tpc_of_step(step % 7, alter)
+    let by = s.transposition(staff, tick)
+    let pitch = ms_score.step_pitch(step, 0) + alter + (if s.concert_pitch { 0 } else { by.chromatic })
+    if !ms_score.pitch_valid(pitch) { return }
+    let first = if s.concert_pitch { shown } else { ms_score.transpose_tpc(shown, by, true) }
+    let second = if s.concert_pitch { ms_score.transpose_tpc(shown, by.flipped(), true) } else { shown }
+    // changeAccidental2 propagates a new pitch from the start of a tie.
+    // A pitch change inside the chain instead releases the adjacent ties.
+    let back = s.note(id).tie_back
+    if back.ok() && s.note(id).pitch != pitch {
+        for tie in [back, s.note(id).tie_for] {
+            if !tie.ok() { continue }
+            if s.kind(tie) == .Tie && s.spanner(tie).end.ok() {
+                let end = s.at(s.spanner(tie).end)
+                s.notes[end].tie_back = ms_score.NO_ITEM
+            }
+            s.remove(tie)
+        }
+    }
+    let n = id
+    for _ in 0..s.notes.len() {
+        let row = s.at(n)
+        s.notes[row].pitch = pitch
+        s.notes[row].tpc1 = first
+        s.notes[row].tpc2 = second
+        let tie = s.notes[row].tie_for
+        if back.ok() || !tie.ok() || s.kind(tie) != .Tie { break }
+        n = s.spanner(tie).end
+        if !n.ok() { break }
+    }
+}
+
+priv fn note_xml(version: str, fields: str) -> str {
+    let chord = "<Chord><durationType>whole</durationType><Note><pitch>33</pitch><tpc>17</tpc>$fields</Note></Chord>"
+    "<museScore version='$version'><Score><Part><Staff/></Part><Staff><Measure><voice>$chord</voice></Measure></Staff></Score></museScore>"
+}
+
+test "Note::updateAccidental reconciles late offsets only on pitched staves and preserves exact sign identities" {
+    let sign = "<Accidental><eid>p_p</eid><role>1</role><subtype>accidentalQuarterToneSharpStein</subtype></Accidental>"
+    for (stored, cents, expected) in [(true, "-50", ms_score.AccidentalType.FlatArrowUp), (true, "0", .None), (true, "26.75", .Natural), (false, "26.75", .SharpArrowDown), (false, "75", .None)] {
+        let before = if stored { sign } else { "" }
+        let xml = note_xml("4.70", "$before<centOffset>$cents</centOffset>")
+        let s = load("test.mscx", xml, false)?
+        let a = s.notes[0].accidental
+        assert a.ok() == (expected != .None)
+        if a.ok() {
+            assert s.accidental_type(a) == expected && s.get_int(a, .AccidentalRole) == 1
+            assert (eid_of(s, a) == parse_eid(b"p_p")) == (expected == .FlatArrowUp)
+        }
+    }
+    let tab = "<StaffType group='tablature'><name>tab6StrFull</name></StaffType>"
+    let chord = "<Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc><centOffset>50</centOffset></Note></Chord>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff>$tab</Staff></Part><Staff><Measure><voice>$chord</voice></Measure></Staff></Score></museScore>"
+    assert !load("test.mscx", xml, false)?.notes[0].accidental.ok()
+}
+
+test "splitTieAtStart: a fixed-line cent change propagates from the start but breaks a tie at its end" {
+    let edit = "<fixed>1</fixed><fixedLine>4</fixedLine><centOffset>50</centOffset>"
+    let start = "<Spanner type='Tie'><Tie/><next><location><measures>1</measures></location></next></Spanner>"
+    let end = "<Spanner type='Tie'><prev><location><measures>-1</measures></location></prev></Spanner>"
+    for first in [true, false] {
+        let bars = ""
+        for side in [true, false] {
+            let change = if first == side { edit } else { "" }
+            let tie = if side { start } else { end }
+            let note = "<Note>$tie$change<pitch>67</pitch><tpc>15</tpc></Note>"
+            bars.push("<Measure><voice><Chord><durationType>whole</durationType>$note</Chord></voice></Measure>")
+        }
+        let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff>$bars</Staff></Score></museScore>"
+        let s = load("test.mscx", xml, false)?
+        assert s.notes[0].pitch == (if first { 71 } else { 67 }) && s.notes[1].pitch == 71
+        assert s.notes[0].tie_for.ok() == first && s.notes[1].tie_back.ok() == first
+    }
+}
+
 test "compat206 tuplets keep the notated ratio, move and old beam modes" {
     let r = Reader.new(b"<Measure><Tuplet id='1'><normalNotes>4</normalNotes><actualNotes>6</actualNotes><baseNote>eighth</baseNote></Tuplet><Chord><BeamMode>begin32</BeamMode><move>-1</move><dots>1</dots><durationType>16th</durationType></Chord></Measure>")
     assert r.child()? && r.child()?
