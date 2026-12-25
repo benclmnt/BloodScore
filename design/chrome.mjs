@@ -38,7 +38,9 @@ export async function render(html,run){
     await send('Page.enable');
     await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
     const ready=new Promise(ok=>loaded=ok);
-    await send('Page.navigate',{url:pathToFileURL(html).href});await ready;
+    const page=html instanceof URL ? html : pathToFileURL(html);
+    if(page.protocol!=='file:' && !(page.protocol==='http:' && page.hostname==='127.0.0.1'))throw Error('Local previews only');
+    await send('Page.navigate',{url:page.href});await ready;
     await run(async expression=>{
       const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
       if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description||r.exceptionDetails.text);
