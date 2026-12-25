@@ -43,7 +43,7 @@ export async function render(html,run){
       const r=await send('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
       if(r.exceptionDetails)throw Error(r.exceptionDetails.exception?.description||r.exceptionDetails.text);
       return r.result.value;
-    });
+    },send);
   } finally {
     socket?.close();proc.kill();await exit;await rm(dir,{recursive:true,force:true,maxRetries:4});
   }
