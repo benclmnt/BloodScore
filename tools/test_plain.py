@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests of what tools/plain.py takes for converted. Exit 0 if they pass."""
-import argparse, base64, io, json, pathlib, sys, tempfile, unittest, zipfile
+import argparse, base64, io, json, pathlib, sys, tempfile, unittest, unittest.mock, zipfile
 
 import parts, plain
 
@@ -107,6 +107,29 @@ class Parts(unittest.TestCase):
     def test_only_a_process_that_ends_well_makes_parts(self):
         for script, want in ("", 1), ("exit 40", "refused"), ("kill -9 $$", "broken"), ('echo x > "$4"', "broken"), (None, "broken"):
             self.assertEqual(self.make(script), want, script)
+
+    # `--draw` with stand-ins that write this and end so, twice; then how many references there are.
+    def draw(self, theirs, ours):
+        good = '{"item": {"children": [1]}, "states": {}}'
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "score.mscx").write_text("score")
+            for name, (text, end) in ("mscore", theirs), ("bscore", ours):
+                (tmp / name).write_text(f"#!/bin/bash\nfor f in \"$4\"/*; do echo '{good if text is None else text}' > \"$6/$(basename \"$f\" .mscz).json\"; done\n{end}\n")
+                (tmp / name).chmod(0o755)
+            with unittest.mock.patch.multiple(parts, ROOT=tmp, CACHE=tmp / "cache/parts", MSCORE=tmp / "mscore", BSCORE=tmp / "bscore", reference=lambda s: 1):
+                parts.CACHE.mkdir(parents=True)
+                for ext in "mscx", "mss": (parts.CACHE / f"{plain.key(tmp / 'score.mscx')}@0.{ext}").write_text("x")
+                how = [parts.draw([tmp / "score.mscx"])[0][1] for _ in range(2)]
+            return how, len(list((tmp / "cache/partsdraw").iterdir()))
+
+    def test_only_programs_that_end_well_draw_parts(self):
+        well, killed, empty = (None, ""), (None, "kill -9 $$"), ("{}", "")
+        self.assertEqual(self.draw(well, well), (["same", "same"], 1))
+        self.assertEqual(self.draw(well, killed), (["missing", "missing"], 1))
+        self.assertEqual(self.draw(well, empty), (["missing", "missing"], 1))
+        for theirs in killed, empty, ("", ""):
+            self.assertEqual(self.draw(theirs, theirs), (["no reference", "no reference"], 0))
 
 
 if __name__ == "__main__":

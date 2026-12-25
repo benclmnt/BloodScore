@@ -77,6 +77,18 @@ def compare(score):
     return out
 
 
+def export(tool, scores, to):
+    """Writes the draw data of all scores in a folder; whether the program ended well."""
+    try: return subprocess.run([tool, "-F", "-t", "--diagnostic-gen-drawdata", scores, "--diagnostic-output", to], capture_output=True).returncode == 0
+    except OSError: return False
+
+
+def has_pages(path):
+    """Whether a file is draw data with something in it."""
+    try: return bool(json.loads(path.read_bytes())["item"]["children"])
+    except (OSError, ValueError, KeyError, TypeError): return False
+
+
 def draw(scores):
     """The verdict on the draw data of each of MuseScore's parts."""
     made = {key(s): reference(s) for s in scores}
@@ -93,13 +105,19 @@ def draw(scores):
             z.write(CACHE / f"{n}.mscx", "score.mscx")
             z.write(CACHE / f"{n}.mss", "score_style.mss")
         if not (cache / f"{n}.json").exists(): (out / "new" / f"{n}.mscz").symlink_to(out / "in" / f"{n}.mscz")
-    def run(tool, scores, to): subprocess.run([tool, "-F", "-t", "--diagnostic-gen-drawdata", scores, "--diagnostic-output", to], capture_output=True)
-    if any((out / "new").iterdir()): run(MSCORE, out / "new", cache)
-    run(BSCORE, out / "in", out / "our")
+    if any((out / "new").iterdir()):
+        # References of a run that failed are none, whatever it wrote.
+        with tempfile.TemporaryDirectory(dir=out) as tmp:
+            if export(MSCORE, out / "new", tmp):
+                for f in sorted(pathlib.Path(tmp).glob("*.json")):
+                    if has_pages(f): os.replace(f, cache / f.name)
+    ours = export(BSCORE, out / "in", out / "our")
     def drawn(n):
         a, b = cache / f"{n}.json", out / "our" / f"{n}.json"
-        if not a.exists() or not b.exists(): return (n, "missing", [])
+        if not a.exists(): return (n, "no reference", [])
+        if not ours or not b.exists(): return (n, "missing", [])
         if a.read_bytes() == b.read_bytes(): return (n, "same", [])
+        if not has_pages(b): return (n, "missing", [])
         if subprocess.run([sys.executable, "-I", ROOT / "tools/drawdiff.py", "--check", a, b], capture_output=True).returncode:
             # Last digits only, as in tools/compare.sh.
             near = subprocess.run([sys.executable, "-I", ROOT / "tools/drawdiff.py", "--within", TOL, a, b], capture_output=True).returncode == 0
