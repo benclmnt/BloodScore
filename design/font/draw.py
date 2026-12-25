@@ -1,4 +1,5 @@
-# SPDX-License-Identifier: OFL-1.1
+# SPDX-License-Identifier: MIT
+# This generator is MIT. The emitted font files are released under SIL OFL 1.1 (OFL.txt).
 # BloodScore Display. Drawn upright in 1000 units, cap 740, music-stand feet at 0.
 # The inside of the round letters leans forward; flags come off the *back* of a stem.
 from fontTools.fontBuilder import FontBuilder
