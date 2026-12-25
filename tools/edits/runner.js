@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Runs an edit spec (tools/edits/*.edit) inside MuseScore as a "macros" extension.
 // tools/bench-edits.sh prepends `var SPEC = "<file contents>";` and installs the result as action "run";
 // the converter writes the edited score.

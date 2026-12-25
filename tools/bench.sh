@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Wall time and peak RSS of bscore vs MuseScore for the same job.
 #
 #   tools/bench.sh [-n RUNS] EXT SCORE...    e.g. tools/bench.sh pdf reference/src/demos/*.mscx

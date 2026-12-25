@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Check edits against MuseScore: runs each case of a spec alone on each score, with MuseScore and with bscore, and
 # compares the edited scores as saved (.mscx, byte for byte).
 #
@@ -87,9 +88,10 @@ main() {
   local actions=""
   for a in "$SPECS"/*.edit; do
     c="$(basename "$a" .edit)"
-    # Neither the name of a case nor the ops that it doesn't use change what it does.
+    # Neither the name of a case, nor the ops that it doesn't use, nor the licence change what it does.
     { sed -E 's/^[^[:space:]]+[[:space:]]+//' "$a"
       awk 'FILENAME == ARGV[1] {used[$2] = 1; next}
+        /SPDX-License-Identifier/ {next}
         /^var OPS/ {ops = 1} ops && /^}/ {ops = 0; skip = 0}
         ops && /^    "/ {split($0, q, "\""); skip = !(q[2] in used)} !skip' "$a" "$RUNNER"
     } | shasum | cut -c1-16 > "$SPECS/$c.id"

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Edit benchmark: apply an edit spec to each score with MuseScore and with bscore, compare per-command time,
 # whole-run time and peak RSS, and whether the edited scores match.
 #

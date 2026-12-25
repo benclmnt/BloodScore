@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Judge the pairs of tools/compare-edits.sh: run each case on each score with bscore, and compare what it saves with
 MuseScore's file, byte for byte. One process for all pairs: a shell for each cost far more than bscore itself.
 
