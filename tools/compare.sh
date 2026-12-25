@@ -102,7 +102,7 @@ one() {
   local s="$1" name rc ro co mrc=0; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
   [[ "$s" = /* ]] || s="$PWD/$s"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
-  local why; why="$(awk -F'\t' -v f="$(basename "$s")" '$1 == f { print $2 }' "$ROOT/tools/known-defects.txt")"
+  local why; why="$(awk -F'\t' -v f="$(basename "$s")" -v t="$FMT" '$1 == f && ($2 == "*" || index("," $2 ",", "," t ",")) { print $3 }' "$ROOT/tools/known-defects.txt")"
   [ -z "$why" ] || { echo "SKIP $name (MuseScore defect: $why)"; return; }
   ro="$(outputs "$REF" "$name")"
   # Warm the shared cache. Rendering every page takes MuseScore long on big scores (goldberg's 119 PNG pages: 12 min), so
