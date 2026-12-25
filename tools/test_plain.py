@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Tests of what tools/plain.py takes for converted. Exit 0 if they pass."""
-import argparse, json, pathlib, sys, tempfile, unittest
+import argparse, base64, io, json, pathlib, sys, tempfile, unittest, zipfile
 
-import plain
+import parts, plain
 
 # Writes two pages of every score and ends well, but of `short` only the first page, `how` it is told.
 CONVERTER = """#!/usr/bin/env python3
@@ -30,7 +30,7 @@ class Conversions(unittest.TestCase):
 
     def test_a_score_whose_pages_break_off_has_none(self):
         late, made = self.convert("sys.exit(1)", ["svg", "png"])
-        self.assertEqual(late, set())
+        self.assertEqual(late, {("short", "png"): "refused"})
         self.assertEqual(made, {(n, f): 0 if (n, f) == ("short", "png") else 2 for n in ("a", "short", "b", "c") for f in ("svg", "png")})
 
     def test_neither_when_it_takes_too_long(self):
@@ -38,13 +38,75 @@ class Conversions(unittest.TestCase):
         plain.subprocess.run = lambda *a, timeout, **k: run(*a, timeout=2, **k)
         try: late, made = self.convert("time.sleep(60)", ["png"])
         finally: plain.subprocess.run = run
-        self.assertEqual(late, {("short", "png")})
+        self.assertEqual(late, {("short", "png"): "late"})
         self.assertEqual([made[n, "png"] for n in ("a", "short", "b", "c")], [2, 0, 2, 2])
+
+    def test_a_killed_or_missing_converter_refuses_nothing(self):
+        for how in "import os; os.kill(os.getpid(), 9)", "open(f'{stem}-{page}.{ext}', 'w')", "import os; page == 2 and os.remove(f'{stem}-1.{ext}')":
+            late, made = self.convert(how, ["png"])
+            self.assertEqual(late, {("short", "png"): "broken"})
+            self.assertEqual([made[n, "png"] for n in ("a", "short", "b", "c")], [2, 0, 2, 2])
+
+    def test_only_two_refusals_are_noted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp, tool, cache = pathlib.Path(tmp), plain.MSCORE, plain.CACHE
+            tries = tmp / "tries"
+            try:
+                plain.MSCORE, plain.CACHE = tmp / "tool", tmp
+                for first, second, noted in ("exit 40", "exit 40", True), ("exit 40", "kill -9 $$", False), ("kill -9 $$", "exit 40", False), ("exit 0", "exit 0", False), (None, None, False):
+                    if first:
+                        plain.MSCORE.write_text(f'#!/bin/bash\nif [ -e "{tries}" ]; then {second}; fi; touch "{tries}"; {first}\n')
+                        plain.MSCORE.chmod(0o755)
+                    else: plain.MSCORE.unlink()
+                    tries.unlink(missing_ok=True)
+                    plain.references([(tmp / "a", "a")], ["pdf"])
+                    self.assertEqual((tmp / "a.pdf.none").exists(), noted, (first, second))
+                    (tmp / "a.pdf.none").unlink(missing_ok=True)
+            finally: plain.MSCORE, plain.CACHE = tool, cache
+
+    def test_pages_are_all_there_and_none_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            (tmp / "n-1.svg").write_text("x")
+            self.assertEqual(len(plain.written(tmp, "n", "svg")), 1)
+            (tmp / "n-3.svg").write_text("x")
+            self.assertEqual(plain.written(tmp, "n", "svg"), [])
+            (tmp / "n-2.svg").write_text("")
+            self.assertEqual(plain.written(tmp, "n", "svg"), [])
+            (tmp / "n-2.svg").write_text("x")
+            self.assertEqual([f.name for f in plain.written(tmp, "n", "svg")], ["n-1.svg", "n-2.svg", "n-3.svg"])
+            (tmp / "n.pdf").write_text("")
+            self.assertEqual(plain.written(tmp, "n", "pdf"), [])
+
+    def test_lines_that_look_like_the_head_of_a_diff_count(self):
+        self.assertEqual(plain.delta(["--"], ["++"]), ["---", "+++"])
+        self.assertEqual(plain.delta(["++", "a"], ["--", "a"]), ["-++", "+--"])
+        self.assertEqual(plain.delta(["a", "@@"], ["a"]), ["-@@"])
 
     def test_formats_are_known_ones(self):
         self.assertEqual(plain.formats_of("svg,mscx"), ["svg", "mscx"])
         for bad in ("/tmp/x", "../x", "svg,", "", "mscx,.."):
             with self.assertRaises(argparse.ArgumentTypeError): plain.formats_of(bad)
+
+
+class Parts(unittest.TestCase):
+    def make(self, script):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = pathlib.Path(tmp)
+            part = io.BytesIO()
+            with zipfile.ZipFile(part, "w") as z:
+                z.writestr("p.mscx", "x")
+                z.writestr("score_style.mss", "x")
+            (tmp / "json").write_text(json.dumps({"partsBin": [base64.b64encode(part.getvalue()).decode()]}))
+            (tmp / "score").write_text("score")
+            if script is not None:
+                (tmp / "tool").write_text(f'#!/bin/bash\ncp "{tmp}/json" "$4"\n{script}\n')
+                (tmp / "tool").chmod(0o755)
+            return parts.make(tmp / "tool", tmp / "score", tmp)
+
+    def test_only_a_process_that_ends_well_makes_parts(self):
+        for script, want in ("", 1), ("exit 40", "refused"), ("kill -9 $$", "broken"), ('echo x > "$4"', "broken"), (None, "broken"):
+            self.assertEqual(self.make(script), want, script)
 
 
 if __name__ == "__main__":

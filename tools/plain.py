@@ -22,7 +22,7 @@ Known differences are counted as such: tools/known.txt has a digest of each, so 
 same score still counts. `<Beam>` without settings in files up to 2.07, which say nothing, are left out before.
 Exit 0 if nothing else differs. MuseScore itself varies in a few scores from run to run: delete the cached file to retry.
 """
-import argparse, collections, difflib, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, zipfile
+import argparse, collections, difflib, functools, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GIT = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
@@ -40,7 +40,8 @@ KNOWN = {tuple(l.split()[:2]) for l in (ROOT / "tools/known.txt").read_text().sp
 def delta(a, b):
     """What differs between two lists of lines, in order, without where."""
     if a == b: return []
-    return [l[0] + l[1:].strip() for l in difflib.unified_diff(a, b, n=0, lineterm="") if l[:2] != "@@" and l[:3] not in ("---", "+++")]
+    # Its first two lines name the files. In the others a sign comes before the text, so only places start with "@@".
+    return [l[0] + l[1:].strip() for l in list(difflib.unified_diff(a, b, n=0, lineterm=""))[2:] if l[:2] != "@@"]
 
 
 def verdict(name, diff):
@@ -55,45 +56,67 @@ def key(score):
     return f"{score.stem}_{score.suffix[1:]}_{hashlib.sha1(score.read_bytes()).hexdigest()[:10]}"
 
 
-def written(folder, name, fmt):
-    """The files that converting to a format made: a score's pictures are one file per page."""
+@functools.lru_cache(maxsize=4)
+def listing(folder, changed):
+    """The numbers of the pages in a folder that last changed then, by name and format."""
+    out = collections.defaultdict(list)
+    for f in os.listdir(folder):
+        if m := re.fullmatch(r"(.*)-([1-9]\d*)\.(svg|png)", f, re.S): out[m[1], m[3]].append(int(m[2]))
+    return out
+
+
+def files(folder, name, fmt):
+    """All files of a score in a format, whole or not: its pictures are one file per page."""
     if fmt not in ("svg", "png"):
         return [f] if (f := folder / f"{name}.{fmt}").exists() else []
-    out = []
-    while (f := folder / f"{name}-{len(out) + 1}.{fmt}").exists(): out.append(f)
-    return out
+    return [folder / f"{name}-{n}.{fmt}" for n in sorted(listing(folder, folder.stat().st_mtime_ns).get((name, fmt), []))]
+
+
+def written(folder, name, fmt):
+    """The files that converting to a format made; none if a page is missing or one is empty."""
+    out = files(folder, name, fmt)
+    whole = fmt not in ("svg", "png") or out == [folder / f"{name}-{n + 1}.{fmt}" for n in range(len(out))]
+    return out if whole and all(f.stat().st_size for f in out) else []
 
 
 def convert(tool, folder, scores, formats):
     """Has a program convert scores and moves what comes of it to `folder`. Only what a process made that ended well counts:
     after another end there may be some pages of a score only, so its scores go to processes of their own, by halves,
-    and in the end each format of a score by itself. Returns what took too long, as pairs of name and format."""
+    and in the end each format of a score by itself. Returns how what wasn't made failed, by name and format: "refused" if
+    the process said so, "late" if it took too long, "broken" if it was killed, isn't there or left something out."""
     with tempfile.TemporaryDirectory(dir=folder, prefix=".run.") as run:
         run = pathlib.Path(run)
         jobs = run / "jobs.json"
         jobs.write_text(json.dumps([{"in": str(path), "out": [str(run / f"{name}.{f}") for f in formats]} for path, name in scores]))
-        late = False
         try:
-            done = subprocess.run([tool, "-F", *SHEET, "-j", jobs], capture_output=True, timeout=30 + 3 * len(scores)).returncode == 0
+            code = subprocess.run([tool, "-F", *SHEET, "-j", jobs], capture_output=True, timeout=30 + 3 * len(scores)).returncode
+            how = "refused" if code > 0 else "broken"
         except subprocess.TimeoutExpired:
-            done, late = False, True
-        if done:
+            code, how = None, "late"
+        except OSError:
+            code, how = None, "broken"
+        if code == 0:
+            failed = {}
             for _, name in scores:
                 for f in formats:
+                    made = written(run, name, f)
+                    if not made: failed[name, f] = how
+                    else:
+                        for old in files(folder, name, f): old.unlink()
                     # The first page last: without it there are none, should this be interrupted.
-                    for made in reversed(written(run, name, f)): made.replace(folder / made.name)
-            return set()
+                    for page in reversed(made): page.replace(folder / page.name)
+            return failed
     if len(scores) > 1:
         half = len(scores) // 2
         return convert(tool, folder, scores[:half], formats) | convert(tool, folder, scores[half:], formats)
     if len(formats) > 1:
-        return set().union(*(convert(tool, folder, scores, [f]) for f in formats))
-    return {(scores[0][1], formats[0])} if late else set()
+        return {k: v for f in formats for k, v in convert(tool, folder, scores, [f]).items()}
+    return {(scores[0][1], formats[0]): how}
 
 
 def in_batches(tool, folder, scores, formats):
     folder.mkdir(parents=True, exist_ok=True)
-    return set().union(*(convert(tool, folder, scores[i:i + 50], formats) for i in range(0, len(scores), 50)))
+    return {k: v for i in range(0, len(scores), 50) for k, v in convert(tool, folder, scores[i:i + 50], formats).items()}
 
 
 def references(scores, formats):
@@ -101,11 +124,11 @@ def references(scores, formats):
     for f in formats:
         missing = [s for s in scores if not (CACHE / f"{s[1]}.{f}.none").exists() and not written(CACHE, s[1], f)]
         if not missing: continue
-        in_batches(MSCORE, CACHE, missing, [f])
+        first = in_batches(MSCORE, CACHE, missing, [f])
         for score in missing:
-            if written(CACHE, score[1], f): continue
-            late = convert(MSCORE, CACHE, [score], [f])
-            if not written(CACHE, score[1], f) and not late: (CACHE / f"{score[1]}.{f}.none").touch()
+            if (score[1], f) not in first: continue
+            again = convert(MSCORE, CACHE, [score], [f])
+            if first[score[1], f] == again.get((score[1], f)) == "refused": (CACHE / f"{score[1]}.{f}.none").touch()
 
 
 def lines(text):

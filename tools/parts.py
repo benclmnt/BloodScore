@@ -8,7 +8,7 @@ stay in reference/cache/parts as NAME@<n>.mscx and .mss, ours are in out/parts. 
 
 Not compared: ids (they are random) and the date of scores that have none. Known differences are counted as such, each by
 its digest in tools/known.txt. Scores that MuseScore refuses, twice and in time, are noted as NAME.none and only counted;
-one that it takes too long for fails the run. Exit 0 if nothing else differs.
+one that it takes too long for or crashes on fails the run. Exit 0 if nothing else differs.
 
 --draw opens MuseScore's own parts as scores in both programs and compares draw data instead (references in
 reference/cache/partsdraw, ours in out/partsdraw; 40 s for all): small scores full of multimeasure rests, which vtest has
@@ -24,16 +24,18 @@ OUT = ROOT / "out" / "parts"
 
 
 def make(tool, score, folder):
-    """Writes the parts that a program makes of a score, and returns how many; "refused" or "late" if it makes none."""
+    """Writes the parts that a program makes of a score, and returns how many; if it makes none "refused",
+    "late", or "broken" if it was killed, isn't there or wrote something else."""
     with tempfile.TemporaryDirectory() as tmp:
         out = pathlib.Path(tmp) / "parts.json"
         try:
-            subprocess.run([tool, "-F", "--score-parts", "-o", out, score], capture_output=True, timeout=120)
+            code = subprocess.run([tool, "-F", "--score-parts", "-o", out, score], capture_output=True, timeout=120).returncode
+            if code: return "refused" if code > 0 else "broken"
             parts = json.loads(out.read_text())["partsBin"]
         except subprocess.TimeoutExpired:
             return "late"
-        except (OSError, ValueError):
-            return "refused"
+        except (OSError, ValueError, KeyError):
+            return "broken"
     for i, data in enumerate(parts):
         z = zipfile.ZipFile(io.BytesIO(base64.b64decode(data)))
         name = next(n for n in z.namelist() if n.endswith(".mscx") and "/" not in n)
@@ -43,23 +45,23 @@ def make(tool, score, folder):
 
 
 def reference(score):
-    """How many parts MuseScore makes of a score, all in the cache then, or "refused" or "late"."""
+    """How many parts MuseScore makes of a score, all in the cache then, or how it failed (`make`)."""
     name = key(score)
     done, none = CACHE / f"{name}.done", CACHE / f"{name}.none"
     if done.exists(): return int(done.read_text())
     if none.exists(): return "refused"
-    n = make(MSCORE, score, CACHE)
-    if n == "refused": n = make(MSCORE, score, CACHE)
-    if n == "refused": none.touch()
-    elif n != "late": done.write_text(f"{n}\n")
-    return n
+    first = make(MSCORE, score, CACHE)
+    n = make(MSCORE, score, CACHE) if isinstance(first, str) else first
+    if isinstance(n, int): done.write_text(f"{n}\n")
+    elif first == n == "refused": none.touch()
+    return n if isinstance(n, int) or first == n else "broken"
 
 
 def compare(score):
     """The verdict on each part of a score, and what differs."""
     name, want = key(score), reference(score)
     if want == "refused": return [(name, "refused", [])]
-    if want == "late": return [(name, "no reference", [])]
+    if isinstance(want, str): return [(name, "no reference", [want])]
     got = make(BSCORE, score, OUT)
     if want != got:
         return [(name, "missing", [f"{got} parts for {want}"])]
@@ -77,7 +79,7 @@ def compare(score):
 def draw(scores):
     """The verdict on the draw data of each of MuseScore's parts."""
     made = {key(s): reference(s) for s in scores}
-    lost = [(n, "refused" if c == "refused" else "no reference", []) for n, c in made.items() if isinstance(c, str)]
+    lost = [(n, "refused" if c == "refused" else "no reference", [c]) for n, c in made.items() if isinstance(c, str)]
     names = [f"{n}@{i}" for n, c in made.items() if not isinstance(c, str) for i in range(c)]
     cache, out = CACHE.parent / "partsdraw", ROOT / "out" / "partsdraw"
     for d in (cache, out / "in", out / "new", out / "our"):
@@ -128,4 +130,5 @@ def main():
     return 1 if any(count[v] for v in ("differs", "missing", "no reference")) or not results else 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())
