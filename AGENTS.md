@@ -51,6 +51,9 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
     trees and linked structures. Iterate in memory order, keep hot data apart from cold data, keep structs small.
   - **No churn.** Reuse buffers (`clear`/`truncate` keep capacity), arenas per layout pass, no per-element heap
     allocations or hidden clones on hot paths (check with `std.perf.heap_allocs()`/`buffer_copies()` deltas).
+  - **Allocate up front** (TigerStyle's static allocation): when a job's sizes are known before it starts (a page buffer from page
+    size x dpi x workers, deflate windows, voice buffers, the audio callback), allocate everything once at the start and nothing
+    while it runs; a size beyond the plan is reported at that start, never grown silently mid-job.
   - **Do less work.** The fastest work is the work skipped: relayout only what an edit touches (from the edited
     measure until systems stop changing), lay out and paint only visible pages first, parse lazily (thumbnails,
     audio settings, parts you never open), cache what doesn't change, and don't compute what nobody reads.
