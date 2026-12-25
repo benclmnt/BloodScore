@@ -7,10 +7,11 @@ import {join} from 'node:path';
 import {once} from 'node:events';
 import {pathToFileURL} from 'node:url';
 
-export async function render(html,run){
+export async function render(html,run,proof){
   const dir=await mkdtemp(join(tmpdir(),'bloodscore-'));
   const proc=spawn(process.env.CHROME||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',[
     '--headless','--disable-background-networking','--no-first-run','--disable-extensions','--disable-gpu',
+    ...(proof?['--hide-scrollbars','--num-raster-threads=1']:[]),
     '--font-render-hinting=none','--disable-lcd-text','--force-color-profile=srgb','--allow-file-access-from-files',
     '--autoplay-policy=no-user-gesture-required','--remote-debugging-port=0','--user-data-dir='+dir,'about:blank'
   ]);
@@ -36,7 +37,9 @@ export async function render(html,run){
       if(error)throw Error(error.message);return result;
     }
     await send('Page.enable');
-    await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false});
+    // Set the proof size before navigation. Resizing after load can leave a
+    // scrollbar gutter or tiles at the previous scale in the first capture.
+    await send('Emulation.setDeviceMetricsOverride',{width:1440,height:900,deviceScaleFactor:1,mobile:false,...proof});
     const ready=new Promise(ok=>loaded=ok);
     const page=html instanceof URL ? html : pathToFileURL(html);
     if(page.protocol!=='file:' && !(page.protocol==='http:' && page.hostname==='127.0.0.1'))throw Error('Local previews only');
