@@ -214,6 +214,25 @@ def manual(s):
     x = any_of(s, ("Articulation", "Dynamic", "StaffText", "SystemText", "Expression", "Harmony", "Tempo", "Fermata", "Fingering", "Lyrics", "Tuplet", "RehearsalMark", "Breath", "Accidental", "Ornament"))
     put_first(x, el("<autoplace>0</autoplace>"))
     if s.r.random() < .5 and x.find("offset") is None: put_first(x, el(point(s, "offset")))
+MOVED = set("""Accidental Fingering Symbol NoteDot Bend Parenthesis Articulation Ornament Tapping Arpeggio Stem Hook StemSlash TremoloSingleChord TremoloTwoChord Tremolo
+    Lyrics ChordLine ChordBracket Clef KeySig TimeSig BarLine Breath FiguredBass Harmony FretDiagram RehearsalMark Tempo Dynamic Sticking HarpPedalDiagram PlayTechAnnotation Capo StringTunings
+    InstrumentChange Image FSymbol Ambitus Tuplet Number MeasureRepeat Marker Jump MeasureNumber Rest Chord Note Text StaffText SystemText Expression Fermata Beam
+    Slur Tie PartialTie LaissezVib HammerOnPullOff GuitarBend HairPin Ottava Pedal Trill Volta TextLine Vibrato GradualTempoChange LetRing PalmMute Glissando WhammyBar Rasgueado HarmonicMark
+    PickScrape""".split())
+def move(s):
+    """The user drags a third of the elements of one kind, whichever the score has."""
+    tag = s.r.choice(sorted({x.tag for m in s.measures for x in m.iter()} & MOVED))
+    found = [x for m in s.measures for x in m.iter(tag) if len(x) or tag in CURVES]
+    for x in s.r.sample(found, (len(found) + 2) // 3):
+        to = el(point(s, "offset"))
+        if tag in CURVES + LINES + ("GuitarBend", "WhammyBar", "Rasgueado", "HarmonicMark", "PickScrape"):
+            own = tag + "Segment" if tag in CURVES + ("GuitarBend",) else "Segment"
+            part = x.find(own)
+            if part is None: part = el('<%s no="0"/>' % own if own != "Segment" else "<Segment><subtype>0</subtype></Segment>"); x.append(part)
+            x = part
+        for old in x.findall("offset"): x.remove(old)
+        x.insert(max([i + 1 for i, y in enumerate(x) if y.tag in ("eid", "linkedTo", "no", "style", "subtype")] or [0]), to)
+    return "-" + tag
 def note_look(s):
     n = s.r.choice(s.chord()[1].findall("Note"))
     n.append(el(s.r.choice(["<head>cross</head>", "<head>slash</head>", "<head>diamond</head>", "<mirror>left</mirror>", "<mirror>right</mirror>", "<headType>half</headType>", "<small>1</small>",
@@ -233,7 +252,7 @@ def text_look(s):
 
 KINDS = {f.__name__: f for f in (pitch, rest, articulation, ornament, fermata, stem, accidental, note, dynamic, text, harmony, fingering, lyrics, breath, clef, grace, beam,
                                  small, tremolo, arpeggio, slur, hidden, hidden_chord, offset, voice2, linebreak, spacer, stretch, width, barline,
-                                 segment, line_look, manual, note_look, stem_look, beam_look, text_look)}
+                                 segment, line_look, manual, note_look, stem_look, beam_look, text_look, move)}
 
 
 def variants(seed, count, kinds, out):
@@ -244,7 +263,7 @@ def variants(seed, count, kinds, out):
         s, did = Score(os.path.join(CORPUS, r.choice(names) + ".mscz"), r), []
         try:
             for _ in range(k):
-                kind = r.choice(kinds); KINDS[kind](s); did.append(kind)
+                kind = r.choice(kinds); detail = KINDS[kind](s); did.append(kind + (detail if kind == "move" else ""))
         except (LookupError, AttributeError, ValueError, KeyError): continue
         name = "%04d~%s~%s" % (made, "+".join(did), s.name[:-5])
         s.save(os.path.join(out, name + ".mscz"), name); made += 1
@@ -290,7 +309,7 @@ def main():
         except (OSError, ValueError) as e: bad.append((kind, n, "no output", "")); continue
         a, b = dd.unmatched(x, y, .02), dd.unmatched(y, x, .02)
         if a or b: bad.append((kind, n, len(a) + len(b), dd.show(*a[0]) if a else "+ " + dd.show(*b[0])))
-        elif not reuse:
+        elif not reuse and os.environ.get("KEEP") != "1":
             for q in ("r/%s.json", "c/%s.json", "s/%s.mscz"): os.remove(base + "/" + q % n)
     for kind, n, m, first in bad: print("%6s %-50s %s" % (m, n, first[:170]))
     fails = collections.Counter(b[0] for b in bad)
