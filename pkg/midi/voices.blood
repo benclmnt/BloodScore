@@ -7,8 +7,11 @@ namespace ms_midi
 priv struct Written {
     attack: Attack
     original_on: i32
+    // Retain the performed release until the next bar's grid is known.
+    original_off: i32 = -1
     first_segment: ms_score.ItemId = ms_score.NO_ITEM
     staccato: bool = false
+    back_tied: bool = false
     release_step: i64 = 0
     voice: u64 = 0
     previous: ms_score.ItemId = ms_score.NO_ITEM
@@ -203,9 +206,21 @@ priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i
         }
         if !drums && plan.end > start {
             let first = t.boundary(t.slot(groups[0].on))
-            if first == start || (plan.end - first).abs() > quant.basic / 2 { continue }
+            // findTiedNotes checks the preceding chord, not the latest
+            // release in the staff. A separate voice may sustain under it.
             let previous = plan.notes[plan.notes.len() - 1].attack
-            if previous.off != plan.end { continue }
+            if first == start || previous.off <= start || (previous.off - first).abs() > quant.basic / 2 { continue }
+            if previous.off != plan.end {
+                if !multiple || plan.parallel { continue }
+                // findMaxQuantizedTupletOffTime bounds every note of this
+                // chord, even if its longest note wasn't the last event.
+                let longer = for k in 1..plan.notes.len() {
+                    let n = plan.notes[plan.notes.len() - 1 - k].attack
+                    if n.on != previous.on { break false }
+                    if n.off > previous.off { break true }
+                } else { false }
+                if longer { continue }
+            }
         }
         return .Some(Division { span: t })
     }
@@ -269,7 +284,7 @@ priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, option
         if result.tuplets.is_empty() {
             let end = result.notes.len()
             split_releases(mut result.notes, limit, 0, end)
-        } else { separate_tuplets(mut result.notes, mut result.tuplets, limit) }
+        } else { separate_tuplets(mut result.notes, mut result.tuplets, limit, sigs, options.simplify) }
         sort_voices(mut result.notes, mut result.tuplets, sigs)
         if options.simplify && !result.notes.is_empty() && result.notes[result.notes.len() - 1].voice > 0 {
             simplify_pitched(mut result, sigs)
@@ -299,17 +314,18 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
                 let first = t.boundary(t.slot(g.on))
                 // findBackTiedTuplets ties only the preceding chord. A
                 // different voice can have the same regular release.
-                let on = result.notes[result.notes.len() - 1].attack.on
+                let previous = result.notes[result.notes.len() - 1].attack
                 for k in 0..result.notes.len() {
                     let index = result.notes.len() - 1 - k
-                    if result.notes[index].attack.off != result.end { break }
-                    if voices > 1 && result.notes[index].attack.on != on { break }
+                    if result.notes[index].attack.off != previous.off { break }
+                    if voices > 1 && result.notes[index].attack.on != previous.on { break }
                     result.notes[index].attack.off = first
+                    result.notes[index].back_tied = true
                 }
             }
             result.tuplets.push(t)
-            result.end = t.start + t.length
             let limit = t.start + t.length
+            result.end = std.num.max(result.end, limit)
             let first_group = i
             if d.interleaved { result.parallel = true }
             while i < groups.len() && groups[i].on < limit - GRID.minimum {
@@ -376,7 +392,7 @@ priv fn write_regular(mut result: Notation, g: Group, notes: [Attack], origin: i
         let (off, release_step) = release_grid(on - origin, n.off - origin, quant.basic, quant.minimum)
         n.off = origin + off
         result.end = std.num.max(result.end, n.off)
-        result.notes.push(Written { attack: n, original_on: notes[j].on.to_i32(), release_step, voice })
+        result.notes.push(Written { attack: n, original_on: notes[j].on.to_i32(), original_off: notes[j].off.to_i32(), release_step, voice })
     }
 }
 
@@ -453,15 +469,33 @@ priv fn split_releases(mut notes: Vec<Written>, limit: u64, first: u64, last: u6
     }
 }
 
-priv fn separate_tuplets(mut notes: Vec<Written>, mut spans: Vec<TupletSpan>, limit: u64) {
+// MidiTuplet::setBackTiedVoices fixes a previous bar's voice before
+// separating the new bar. Re-quantize any other releases carried into
+// the same span from the performance, not from the regular grid. A half
+// step lengthens to the next subdivision; a note that fills the entire
+// span can stay in an independent voice (MidiVoice::splitTuplet).
+priv fn carry_into(mut n: Written, span: TupletSpan, sigs: ms_score.SigMap) -> bool {
+    if n.attack.off <= span.start || n.attack.off >= span.start + span.length { return false }
+    let (_, beat, tick) = sigs.position(span.start.to_i32())
+    if beat != 0 || tick != 0 { return false }
+    if n.back_tied { return true }
+    if n.original_off < 0 { return false }
+    let unit = span.units()
+    let step = (span.slot(n.original_off.to_i64()) + unit - 1) / unit
+    if step == 0 || step >= span.number { return false }
+    n.attack.off = subdivision(span, step)
+    true
+}
+
+priv fn separate_tuplets(mut notes: Vec<Written>, mut spans: Vec<TupletSpan>, limit: u64, sigs: ms_score.SigMap, simplify: bool) {
     let from = Vec.filled(ms_score.VOICES, -1i64)
     let until = Vec.filled(ms_score.VOICES, 0i64)
     let ti: u64 = 0
-    let in_span = false
+    let assigned = false
     for n in mut notes {
         while ti < spans.len() && spans[ti].start + spans[ti].length <= n.attack.on {
             ti += 1
-            in_span = false
+            assigned = false
         }
         let voice = limit
         for v in 0..limit {
@@ -472,8 +506,11 @@ priv fn separate_tuplets(mut notes: Vec<Written>, mut spans: Vec<TupletSpan>, li
         // MidiTuplet::setBackTiedVoices: a note tied into the first
         // subdivision and all attacks in the span use one voice. Otherwise
         // its release would have to be written on the regular grid.
-        if ti < spans.len() && spans[ti].start <= n.attack.on {
-            if !in_span {
+        if ti < spans.len() {
+            let span = spans[ti]
+            let inside = span.start <= n.attack.on
+            let carries = !inside && simplify && carry_into(mut n, span, sigs)
+            if inside && !assigned {
                 let latest: i64 = -1
                 for v in 0..limit {
                     if until[v] == n.attack.on && until[v] > spans[ti].start && from[v] > latest {
@@ -481,10 +518,11 @@ priv fn separate_tuplets(mut notes: Vec<Written>, mut spans: Vec<TupletSpan>, li
                         latest = from[v]
                     }
                 }
-                spans[ti].voice = voice
-                in_span = true
             }
-            voice = spans[ti].voice
+            if inside || carries {
+                if !assigned { spans[ti].voice = voice; assigned = true }
+                voice = spans[ti].voice
+            }
         }
         n.voice = voice
         from[voice] = n.attack.on
@@ -529,6 +567,13 @@ priv fn sort_voices(mut notes: Vec<Written>, mut tuplets: Vec<TupletSpan>, sigs:
         first = end
     }
     notes.sort_by { a, b => a.voice.cmp(b.voice) }
+}
+
+test "MidiTuplet findTiedNotes: a longer note of the same chord vetoes the back tie" {
+    let notes = attacks([0,240,240,640,800], [480,720,635,795,955])
+    let groups = grouped_notes(mut notes)?
+    let plan = notation(notes, groups, ms_score.SigMap {}, ImportOptions {})?
+    assert plan.tuplets.is_empty()
 }
 
 test "MidiVoice: simultaneous releases stay together and upper voices sort first" {
