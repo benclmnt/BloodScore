@@ -572,4 +572,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             if name in index:
                 lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
         lines += ['        _ => 0', '    }', '}']
-    return lines, sorted(index.values()), optical, base, alias_sources
+    # Application fonts registered directly in PySide use its private
+    # UI cascade rather than Studio's. For the text-presentation probes
+    # use a system family from the same Studio CJK cascade instead.
+    presentations = {}
+    for keys in dense['han'].values():
+        installed = [i for i in keys if primary[i][3].is_relative_to('/System')]
+        for i in keys:
+            source_key = i if i in installed else next((k for k in installed if k % 4 == i % 4), installed[0])
+            _, bold, italic, _ = primary[i]
+            presentations[i] = primary[source_key][0], bool(bold), bool(italic)
+    return lines, sorted(index.values()), optical, base, alias_sources, presentations

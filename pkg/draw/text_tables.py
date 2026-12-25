@@ -1072,9 +1072,9 @@ def contour_winding(font, raw, pack, names):
 
 
 def conic_winding(font, raw, pack, cmap):
-    """For simple glyf contours CoreText preserves the starting vertex
-    even when reversing direction. Recover quadratic controls from Qt's
-    cubics and compare the complete sequence to the original off-curves.
+    """Recover quadratic controls from Qt's cubics and compare the
+    complete sequence to the original off-curves. For all-line contours
+    compare the vertices themselves, excluding Qt's closing segment.
     """
     rows = []
     for gid in sorted({font.getGlyphID(g) for g in cmap.values()}):
@@ -1084,31 +1084,43 @@ def conic_winding(font, raw, pack, cmap):
             continue
         path = raw.pathForGlyph(gid)
         controls = []
+        starts = []
         for i in range(path.elementCount()):
             e = path.elementAt(i)
             if e.isMoveTo():
                 controls.append([])
+                starts.append(i)
             elif e.isCurveTo():
                 a = path.elementAt(i - 1)
                 controls[-1].append((round((3*e.x-a.x)/2), -round((3*e.y-a.y)/2)))
-        # A singleton has no direction. Its contour bit instead records
+        # A singleton has no direction. Its record instead indicates
         # a trailing move: CoreText keeps it in Lucida Grande, but not
         # Helvetica. Qt coalesces adjacent moves (e.g. Lucida's ffi).
-        mask = 0
+        changes = {}
         ends = g.endPtsOfContours
         if (len(ends) > 1 and ends[-1] == ends[-2] + 1 and path.elementCount() > 1
                 and path.elementAt(path.elementCount() - 1).isMoveTo()):
-            mask = 1 << (len(ends) - 1)
+            changes[len(ends) - 1] = False
         shift = font['hmtx'][name][1] - g.xMin
         first = 0
         for i, end in enumerate(ends if len(controls) == len(ends) else ()):
             original = [(g.coordinates[j][0] + shift, g.coordinates[j][1])
                         for j in range(first, end+1) if not g.flags[j] & 1]
             if original != controls[i] and original[::-1] == controls[i]:
-                mask |= 1 << i
+                changes[i] = False
+            elif not original and end - first >= 2:
+                start = starts[i]
+                stop = starts[i+1] if i+1 < len(starts) else path.elementCount()
+                if stop - start == end - first + 2:
+                    points = [(x + shift, y) for x, y in g.coordinates[first:end+1]]
+                    actual = [(e.x, -e.y) for e in map(path.elementAt, range(start, stop-1))]
+                    if points != actual and points[::-1] == actual:
+                        changes[i] = True
             first = end + 1
-        if mask:
-            rows.append(pack(gid, 3) + pack(mask, 3))
+        # Sparse records: U+2592 reverses only contour 185, which
+        # wouldn't fit a per-glyph bit mask.
+        for i, polygon in sorted(changes.items()):
+            rows.append(pack(gid, 3) + pack(2*i + polygon, 2))
     return ''.join(rows)
 
 
@@ -1130,7 +1142,7 @@ def bundled_faces(module, fonts):
             yield TTFont(file)['name'].getBestFamilyName(), '', '', file
 
 
-def emoji_glyphs(font, pack):
+def emoji_glyphs(font, pack, paths, members, presentations, emoji):
     """Compile Qt's presentation choices and Apple's single-strike morx
     substitutions. Glyph names supply candidates, never the result: e.g.
     two regional indicators must actually shape to one bitmap in Qt.
@@ -1141,12 +1153,15 @@ def emoji_glyphs(font, pack):
     count, = struct.unpack_from('>I', sbix, 4)
     largest, = struct.unpack_from('>I', sbix, 4 + count * 4)
 
-    def bitmap(text, allow_selector=False):
+    def shape(text):
         layout = QTextLayout(text, request)
         layout.beginLayout()
         layout.createLine()
         layout.endLayout()
-        runs = layout.glyphRuns()
+        return layout.glyphRuns()
+
+    def bitmap(text, allow_selector=False):
+        runs = shape(text)
         families = ('Apple Color Emoji', '.Apple Color Emoji UI')
         if allow_selector:
             runs = [r for r in runs if r.rawFont().familyName() in families]
@@ -1165,6 +1180,7 @@ def emoji_glyphs(font, pack):
         return gid
 
     singles = []
+    outlines = {0x20e3}  # enclosing keycap without emoji presentation
     for code in sorted(font.getBestCmap()):
         if code < 128 or code >= 0x40000:
             continue
@@ -1177,6 +1193,8 @@ def emoji_glyphs(font, pack):
         text = bitmap(char + '\ufe0e', True)
         assert normal in (0, gid) and text in (0, normal)
         singles.append(pack(code, 3) + pack(gid, 2) + pack(bool(normal) + 2 * bool(text), 1))
+        if not text and (normal or code >= 0x2800):
+            outlines.add(code)
     yield f'priv const EMOJI_SINGLES: str = r"{"".join(singles)}"'
 
     regions = [chr(c) for c in range(0x1f1e6, 0x1f200)]
@@ -1221,6 +1239,58 @@ def emoji_glyphs(font, pack):
     emit(root)
     yield f'priv const EMOJI_ROOTS: u64 = {len(root)}'
     yield f'priv const EMOJI_SEQUENCES: str = r"{"".join(rows)}"'
+
+    # Studio's ordinary PDF probes use the color face for default
+    # emoji. Qt also omits supplementary glyphs from ToUnicode. Ask
+    # QTextLayout for the VS15 outline face in each requested style.
+    faces = {}
+    for i, (member, codes) in members.items():
+        if not isinstance(codes, set):
+            continue
+        raw = TTFont(paths[i][3], fontNumber=member, lazy=True)
+        faces[raw['name'].getDebugName(6)] = i
+    tables = defaultdict(list)
+    requests = defaultdict(list)
+    for key, request in presentations.items():
+        requests[request].append(key)
+    for (family, bold, italic), keys in requests.items():
+        request = QFont(family)
+        request.setPixelSize(200)
+        request.setBold(bold)
+        request.setItalic(italic)
+        row = []
+        for code in sorted(outlines):
+            # Look at the selected face, not the selector's own engine.
+            # A keycap needs a base so that Qt draws the enclosing mark.
+            runs = shape('1\u20e3' if code == 0x20e3 else chr(code) + '\ufe0e')
+            index = None
+            for run in runs:
+                raw = run.rawFont()
+                if raw.familyName() in ('Apple Color Emoji', '.Apple Color Emoji UI'):
+                    index = emoji
+                    break
+                if not raw.supportsCharacter(code):
+                    continue
+                name = newTable('name')
+                name.decompile(bytes(raw.fontTable('name')), None)
+                index = faces.get(name.getDebugName(6))
+                if index is not None:
+                    members[index][1].add(code)
+                    break
+            row.append(pack(0 if index is None else index + 1, 2))
+        tables[''.join(row)].extend(keys)
+    codes = ''.join(pack(c, 3) for c in sorted(outlines))
+    yield 'priv fn emoji_text_face(primary: u8, code: u32) -> u8 {'
+    yield f'    let keys = r"{codes}"'
+    yield '    let at = record_at(keys, 0, keys.len() / 3, 3, 3, code.to_u64())'
+    yield '    if at == keys.len() { return 0 }'
+    yield '    let row = match primary {'
+    for table, keys in tables.items():
+        yield '        ' + ' | '.join(map(str, keys)) + f' => r"{table}",'
+    yield '        _ => return 0'
+    yield '    }'
+    yield '    unpack(row, at / 3 * 2, 2).to_u8()'
+    yield '}'
 
 
 def emoji_cells(raw, font, pack):
@@ -1431,7 +1501,7 @@ def generate(module, fonts, pack, signed):
     families = {name: i for i, (name, *_) in enumerate(paths[:bundled])}
     substitutions = {families[a]: families[b] for a, b in re.findall(
         r'insertSubstitution\(u"([^"\n]+)",\s*u"([^"\n]+)"\)', module) if a in families}
-    cascade_lines, outlines, optical, ui_regular, alias_sources = cascade(
+    cascade_lines, outlines, optical, ui_regular, alias_sources, presentations = cascade(
         mscore, paths, fallbacks, members, regular_aliases, substitutions, pack)
     outlines = sorted(set(outlines) | set(substitutions.values()))
     cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
@@ -1452,6 +1522,7 @@ def generate(module, fonts, pack, signed):
     instance_rows = {}
     lines = [*HEADER,
              f'priv const COLOR_EMOJI: u8 = {emoji}', f'priv const UI_FALLBACK: u8 = {optical}']
+    lines += emoji_glyphs(TTFont(emoji_file, fontNumber=0, lazy=True), pack, paths, members, presentations, emoji)
     by_family = defaultdict(dict)
     for ident, (name, bold, italic, file) in enumerate(paths):
         if name in ('MuseJazz Text', 'Edwin'):
@@ -1508,7 +1579,6 @@ def generate(module, fonts, pack, signed):
             request.setPixelSize(units)
             raw = QRawFont.fromFont(request)
             assert raw.familyName() == name and raw.pixelSize() == units
-            lines += emoji_glyphs(font, pack)
             lines += emoji_cells(raw, font, pack)
             bidi_codes.update(c for c in font.getBestCmap() if c < 0x40000)
         elif file.suffix == '.ttc':
@@ -1968,7 +2038,9 @@ def generate(module, fonts, pack, signed):
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
         condition = ' || '.join(f'(code >= {hex(a)} && code <= {hex(b)})' for a, b in blocks)
         lines.append(f'    if {condition} {{ return fallback_row(code, {i}, FACE_{i}, {faces[i][3]}) }}')
-    lines += ['    let engine = symbol_engine(primary, code)', '    if engine == 0 { return (0, 0) }',
+    lines += ['    let engine = symbol_engine(primary, code)',
+              '    if engine == 0 && emoji_candidate(code) { engine = emoji_text_face(primary, code) }',
+              '    if engine == 0 { return (0, 0) }',
               '    outline_row(engine - 1, code)', '}',
               'priv fn outline_row(index: u8, code: u32) -> (u8, u16) {', '    match index {']
     for i in outlines:
@@ -1981,10 +2053,14 @@ def generate(module, fonts, pack, signed):
     for i, (name, size, _) in enumerate(winding, 1):
         lines.append(f'    if size == {size} && std.bytes.eq(name, "{name}") {{ return {i} }}')
     lines += ['    0', '}', 'priv fn conic_table(checksum: u64, size: u64) -> u8 {']
-    for i, (checksum, size, _) in enumerate(conics, len(winding)+1):
+    for i, (checksum, size, _) in enumerate(conics, 1):
         lines.append(f'    if size == {size} && checksum == {checksum} {{ return {i} }}')
-    lines += ['    0', '}', 'priv fn winding_mask(table: u8, gid: u64) -> u64 {', '    match table {']
-    for i, (_, _, rows) in enumerate(winding + conics, 1):
+    lines += ['    0', '}', 'priv fn conic_changes(table: u8) -> str {', '    match table {']
+    for i, (_, _, rows) in enumerate(conics, 1):
+        lines.append(f'        {i} => r"{rows}",')
+    lines += ['        _ => ""', '    }', '}']
+    lines += ['priv fn winding_mask(table: u8, gid: u64) -> u64 {', '    match table {']
+    for i, (_, _, rows) in enumerate(winding, 1):
         lines.append(f'        {i} => contour_mask(r"{rows}", gid),')
     lines += ['        _ => 0', '    }', '}']
     lines += ['priv fn coretext_alias(code: u32) -> u32 {', '    match code {']
