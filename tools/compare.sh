@@ -54,10 +54,17 @@ pdf_same() {
   ri="$(pdfinfo -l -1 "$1")" && ci="$(pdfinfo -l -1 "$2")" || return 1
   [ "$(grep -cE "$info" <<<"$ri")" -ge 6 ] || return 1     # a filter that matches nothing would compare nothing
   [ "$(grep -E "$info" <<<"$ri")" = "$(grep -E "$info" <<<"$ci")" ] || return 1
-  local t ok=0; t="$(mktemp -d)"; mkdir "$t/r" "$t/c"
-  pdftoppm -r 200 -png "$1" "$t/r/p" && pdftoppm -r 200 -png "$2" "$t/c/p" &&
-    [ -n "$(ls "$t/r")" ] && diff -rq "$t/r" "$t/c" >/dev/null && ok=1
+  local r t ok=0; r="$(raster "$1")" || return 1; t="$(mktemp -d)"
+  pdftoppm -r 200 -png "$2" "$t/p" && [ -n "$(ls "$r")" ] && diff -rq "$r" "$t" >/dev/null && ok=1
   rm -rf "$t"; [ $ok = 1 ]
+}
+# raster PDF: a folder of its pages rendered at 200 dpi, kept by content digest under the reference cache, so MuseScore's
+# PDFs, which don't change, are rendered once (renamed into place whole, and a rename onto one another run made first fails: never half-written or nested).
+raster() {
+  local d; d="$REF/.raster/$(shasum "$1" | cut -c1-40)"
+  [ -d "$d" ] || { local t; t="$(mktemp -d "$REF/.raster.XXXXXX")" && pdftoppm -r 200 -png "$1" "$t/p" &&
+    mkdir -p "$REF/.raster" && { python3 -Ic 'import os,sys; os.rename(sys.argv[1], sys.argv[2])' "$t" "$d" 2>/dev/null || rm -rf "$t"; } || { rm -rf "$t"; return 1; }; }
+  echo "$d"
 }
 
 # outputs DIR NAME: the nonempty files a score produced, and no other's ("x-1.svg" is page 1 of "x").
