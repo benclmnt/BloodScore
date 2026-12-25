@@ -202,7 +202,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     # of the Common scalar. Probe the music block next to strong letters
     # separately, without opening engines for unrelated symbols first.
     music_items = {}
-    for script, letter in [('ARABIC', 0x628), ('HEBREW', 0x5d0), ('HANGUL', 0xac00)]:
+    for script, letter in [('ARABIC', 0x628), ('HEBREW', 0x5d0), ('HANGUL', 0xac00), ('HAN', 0x4e2d)]:
         rows = {}
         for i, row in probe(mscore, primary, [[letter], MUSIC_SIGNS], (*SIGNS, 'Lo')):
             rows[i] = {c: names for c, names in row.items() if c in MUSIC_SIGNS}
