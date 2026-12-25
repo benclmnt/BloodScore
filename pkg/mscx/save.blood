@@ -7,6 +7,8 @@ pub struct EngravingPlan {
     pub starts: Map<ms_score.ItemId, (ms_score.ItemId, ms_geom.Point)> = Map.new()
     /// Beams whose first chord doesn't start one anymore; they aren't written.
     pub lost_beams: Set<ms_score.ItemId> = Set.new()
+    /// Explicit stems, flags and slashes removed by the current layout.
+    pub lost_stem_parts: Set<ms_score.ItemId> = Set.new()
     /// Manual cross-staff beams whose stems changed sides in layout.
     pub cross_moves: Map<ms_score.ItemId, i32> = Map.new()
     /// A tremolo can share its first chord with a beam. Key its own
@@ -141,6 +143,7 @@ priv fn score_document(mut ctx: SaveContext) -> Writer {
 // Writer::write leaves the master open until after onWriteExcerpts302.
 priv fn begin_score(mut w: Writer, s: ms_score.Score, open: bool, e: ms_score.Excerpt, inherited: [(str, str)]) {
     w.closed = e.score != 0 && !open && !w.save.standalone
+    w.layout_measures = !w.closed && for staff in 0..s.staves.len() { if s.staff_shown(staff) { break true } } else { false }
     w.lines = index_spans(s, w.save.mode.seed.is_none(), w.closed)
     if !w.closed { w.tie_starts = s.tie_starts() }
     w.parens = generated_parens(s, w.save.plan.system_starts)
@@ -575,9 +578,8 @@ priv fn write_cr(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     if kind == .MeasureRepeat { w.int("subtype", cr.measures.to_i64()) }
     if kind == .Rest { write_override(mut w, s, id, .AlignWithOtherRests) }
     write_common(mut w, s, id)
-    // A closed excerpt hasn't rechecked its moves against the final
-    // tracks and staff types yet (MeasureLayout::checkStaffMoveValidity).
-    let by = if !w.closed { s.staff_move(id) } else if cr.initial_move_blocked { 0 } else { cr.staff_move }
+    // MeasureLayout::checkStaffMoveValidity rechecks the final tracks and staff types.
+    let by = if w.layout_measures { s.staff_move(id) } else if cr.initial_move_blocked { 0 } else { cr.staff_move }
     write_rhythm(mut w, cr, by, kind, s.is_set(id, .Small) && s.get_bool(id, .Small))
     if kind == .Mmrest {
         write_override(mut w, s, id, .MmrestNumberOffset)
@@ -595,9 +597,9 @@ priv fn write_cr(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
         if !s.is_generated(child) {
             match s.kind(child) {
                 .Lyrics => write_item(mut w, s, child),
-                .Stem => stem = child,
-                .Hook => hook = child,
-                .StemSlash => slash = child,
+                .Stem if !w.save.plan.lost_stem_parts.contains(child) => stem = child,
+                .Hook if !w.save.plan.lost_stem_parts.contains(child) => hook = child,
+                .StemSlash if !w.save.plan.lost_stem_parts.contains(child) => slash = child,
                 .Arpeggio => arp = child,
                 .TremoloSinglechord | .TremoloTwochord => tremolo = child,
                 _ => (),
@@ -663,19 +665,25 @@ priv fn write_tuplet_end(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
 // Dots are positional: one edit makes the entire set explicit, including
 // any unchanged siblings. This rule is shared by Note and Rest.
 priv fn write_dots(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
-    // Note::setDotY and Rest::checkDots resize from the back. A new dot
-    // inherits visibility, but has no other edits or stored identity.
     let note = s.kind(id) == .Note
     let cr = if note { s.parent(id) } else { id }
     let count = s.chord_rest(cr).dots.to_u64()
-    if count == 0 { return }
+    if count == 0 && !s.first_child(id).ok() { return }
     let visible = s.is_visible(id)
     let explicit = !visible
     let first = s.child(id, .Notedot)
-    if !explicit && !first.ok() { return }
+    if !first.ok() && (!explicit || count == 0) { return }
+    // Only Note::setDotRelativeLine and Rest::checkDots resize the list.
+    // When skipped, keep *all* stored dots, even on an undotted duration.
+    let staff = s.staff_of(cr)
+    let resize = w.layout_measures && s.staff_shown(s.drawn_staff(cr))
+    if resize {
+        let st = s.staff_type(staff, s.tick(cr))
+        if st.is_tab() { resize = if note { st.stems_through } else { !(st.rests && st.gen_durations) } }
+    }
     let c = first
     let n: u64 = 0
-    while c.ok() && n < count && !explicit {
+    while c.ok() && (!resize || n < count) && !explicit {
         if s.kind(c) == .Notedot {
             explicit = !s.is_visible(c) || !s.get_point(c, .Offset).is_null() || s.color(c) != ms_score.BLACK
             n += 1
@@ -685,23 +693,18 @@ priv fn write_dots(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     if !explicit { return }
     n = 0
     c = first
-    while c.ok() && n < count {
+    while c.ok() && (!resize || n < count) {
         if s.kind(c) == .Notedot {
             write_item(mut w, s, c)
             n += 1
         }
         c = s.next(c)
     }
-    // The layout makes them, which a closed part hasn't had.
-    if w.closed { return }
-    // Note::setDotY returns before creating dots for stems beside TAB.
-    if note && n < count {
-        let st = s.staff_type(s.staff_of(cr), s.tick(cr))
-        if st.is_tab() && !st.stems_through { return }
-    }
-    for _ in n..count {
+    if !resize { return }
+    for i in n..count {
         w.start("NoteDot")
-        let _ = w.eid(ms_score.NO_EID)
+        // Slots 0 and 1 belong to the parent's two parentheses.
+        write_fragment_eid(mut w, s, id, 2 + i)
         if !visible { w.int("visible", 0) }
         w.end()
     }
@@ -824,8 +827,16 @@ priv fn write_appearance(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, 
     let kind = s.kind(id)
     if !early_placement(kind) && !late_placement(kind) && kind != .FretDiagram
         && (!kind.is_line() || kind == .WhammyBar || s.style_of(id, .Placement).is_none()) { write_placement(mut w, s, id) }
-    if s.item(id).props != 0 {
-        for pid in [ms_score.Pid.PositionLinkedToMaster, .AppearanceLinkedToMaster, .ExcludeFromOtherParts] { write_override(mut w, s, id, pid) }
+    // Note::getProperty combines both link flags with the chord's. For
+    // Stem the appearance link is exactly the chord's stem-direction link.
+    let chord = if kind is .Note | .Stem { s.parent(id) } else { ms_score.NO_ITEM }
+    if s.item(id).props != 0 || chord.ok() && s.item(chord).props != 0 {
+        for pid in [ms_score.Pid.PositionLinkedToMaster, .AppearanceLinkedToMaster] {
+            let delegated = chord.ok() && (kind == .Stem && pid == .AppearanceLinkedToMaster
+                || kind == .Note && s.is_set(chord, pid) && !s.get_bool(chord, pid))
+            write_override(mut w, s, if delegated { chord } else { id }, pid)
+        }
+        write_override(mut w, s, id, .ExcludeFromOtherParts)
     }
     if s.kind(id) == .Note && (in_parens(s, id, look is .Some(b) && b.ghost) || generated_on_note(w.parens, s, id)) {
         w.tag("parentheses", ms_score.ParenthesesMode.Both.name())
