@@ -17,6 +17,7 @@ pub fn Editor.reset_groupings(mut e: Editor) {
 pub fn Editor.regroup(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, track: u64) {
     let m = e.s().measure_at(from)
     let lines: Vec<ms_score.ItemId> = []
+    let loose: Vec<LooseTremolo> = []
     while m.ok() && e.s().measure(m).tick < to {
         let end = to.min(e.s().measure(m).tick.add(e.s().measure(m).ticks))
         let list = voice_crs(e.s(), m, track).filter { x => e.s().tick(x) >= from }
@@ -24,12 +25,76 @@ pub fn Editor.regroup(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fract
         while i < list.len() && end_tick(e.s(), list[i]) <= end {
             let n: u64 = 1
             while i + n < list.len() && end_tick(e.s(), list[i + n]) <= end && goes_with(e.s(), list[i + n - 1], list[i + n]) { n += 1 }
-            e.regroup_run(m, list[i..i + n], mut lines)
+            e.regroup_run(m, list[i..i + n], mut lines, mut loose)
             i += n
         }
         m = e.s().next_measure(m)
     }
+    for t in loose { e.connect_tremolo(t) }
     e.retime_lines(lines)
+}
+
+/// A tremolo that a chord written anew brought along, whose other chord isn't known yet, and the value both are written with.
+@derive(Copy)
+struct LooseTremolo {
+    id: ms_score.ItemId
+    ty: ms_score.DurationType
+    dots: u8
+}
+
+/// Hangs a tremolo on the next chord of its voice in the measure, or takes it away if there is none
+/// (`Measure::connectTremolo`).
+priv fn Editor.connect_tremolo(mut e: Editor, t: LooseTremolo) {
+    if !e.alive(t.id) { return }
+    let first = e.s().parent(t.id)
+    let m = e.s().measure_of(first)
+    let next = e.s().next_chord_rest(first)
+    while next.ok() && !(e.s().kind(next) is .Chord) { next = e.s().next_chord_rest(next) }
+    if !next.ok() || e.s().measure_of(next) != m { return e.remove(t.id) }
+    // A chord has one tremolo at most.
+    e.dissolve_tremolo(next)
+    for x in [first, next] { e.edit_cr(x) { mut c =>
+        c.ty = t.ty
+        c.dots = t.dots
+    } }
+    let tick = e.s().tick(first)
+    let ticks = e.s().tick(next).sub(tick)
+    e.edit_span(t.id) { mut x =>
+        x.start = first
+        x.end = next
+        x.tick = tick
+        x.ticks = ticks
+    }
+}
+
+/// Lets go of the other chord of a tremolo that starts on `first`, which is then written as long as it is.
+priv fn Editor.loosen_tremolo(mut e: Editor, first: ms_score.ItemId, mut loose: Vec<LooseTremolo>) {
+    let id = e.s().child(first, .TremoloTwochord)
+    if !id.ok() || loose.any({ x => x.id == id }) { return }
+    let (ty, dots) = (e.s().chord_rest(first).ty, e.s().chord_rest(first).dots)
+    loose.push(LooseTremolo { id, ty, dots })
+    let other = e.s().spanner(id).end
+    e.edit_span(id) { mut x => x.end = ms_score.NO_ITEM }
+    if other.ok() { e.write_exactly(other) }
+}
+
+/// Removes the glissandos, bends and other lines between notes that a chord's notes have, but for ties: copies don't get
+/// them.
+priv fn Editor.cut_note_lines(mut e: Editor, chord: ms_score.ItemId) {
+    let gone: Vec<ms_score.ItemId> = []
+    for n in notes_of(e.s(), chord) {
+        let c = e.s().first_child(n)
+        while c.ok() {
+            if e.s().kind(c).is_spanner() && !(e.s().kind(c) is .Tie | .LaissezVib | .PartialTie) { gone.push(c) }
+            c = e.s().next(c)
+        }
+        let b = e.s().note(n).spanners_back
+        while b.ok() {
+            gone.push(b)
+            b = e.s().spanner(b).next_back
+        }
+    }
+    for x in gone { e.remove_span(x) }
 }
 
 /// Whether `b`, which comes after `a` in its voice, can be written as one with it: a rest after a rest, or a chord
@@ -48,16 +113,11 @@ priv fn goes_with(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> 
 
 /// Writes chords or rests that follow each other in the values their place in the measure asks for. The first chord
 /// stays with all that hangs on it; rests are new.
-priv fn Editor.regroup_run(mut e: Editor, m: ms_score.ItemId, run: [ms_score.ItemId], mut lines: Vec<ms_score.ItemId>) {
+priv fn Editor.regroup_run(mut e: Editor, m: ms_score.ItemId, run: [ms_score.ItemId], mut lines: Vec<ms_score.ItemId>, mut loose: Vec<LooseTremolo>) {
     let first = run[0]
     let last = run[run.len() - 1]
     let rest = e.s().kind(first) is .Rest
     if !rest && !(e.s().kind(first) is .Chord) || e.s().chord_rest(first).tuplet.ok() || e.s().get_bool(first, .Gap) { return }
-    // The two chords of a tremolo are written longer than they last: they keep their values, but are copies too.
-    if !rest && run.any({ x => tremolo_of(e.s(), x).ok() }) {
-        if run.len() == 1 { e.renew(first) }
-        return
-    }
     let track = e.s().track(first)
     let at = e.s().tick(first)
     let end = end_tick(e.s(), last)
@@ -79,6 +139,13 @@ priv fn Editor.regroup_run(mut e: Editor, m: ms_score.ItemId, run: [ms_score.Ite
     }
     let seg = e.s().parent(first)
     let segs = if stretch != ONE { segments_from(e.s(), seg) } else { [] }
+    // The copy of the first chord keeps a tremolo that starts there; all others go (`Score::makeGap`).
+    e.loosen_tremolo(first, mut loose)
+    for x in run {
+        let t = tremolo_of(e.s(), x)
+        if t.ok() && e.s().parent(t) != first { e.remove(t) }
+        e.cut_note_lines(x)
+    }
     // Ties without a note at the other end aren't made anew.
     for x in run {
         for n in notes_of(e.s(), x) {
@@ -118,6 +185,12 @@ priv fn Editor.regroup_run(mut e: Editor, m: ms_score.ItemId, run: [ms_score.Ite
     let more: Vec<ms_score.ItemId> = []
     for d in want[1..] {
         let next = e.rest_of(prev, d)
+        let tremolo = e.s().child(prev, .TremoloTwochord)
+        if tremolo.ok() {
+            let copy = e.copy_item(tremolo, track)
+            e.add(next, copy)
+            if loose.find_index({ x => x.id == tremolo }) is .Some(k) { loose.push(LooseTremolo { id: copy, ty: loose[k].ty, dots: loose[k].dots }) }
+        }
         e.place(next, tick, ms_score.NO_ITEM)
         e.tie_on(prev, next, mut lines)
         prev = next
@@ -131,7 +204,7 @@ priv fn Editor.regroup_run(mut e: Editor, m: ms_score.ItemId, run: [ms_score.Ite
     if segs.find_index({ x => now.contains(x) }) is .Some(k) {
         let from = e.s().tick(segs[k])
         let again = more.filter { x => e.s().tick(x) >= from }
-        if !again.is_empty() { e.regroup_run(m, again, mut lines) }
+        if !again.is_empty() { e.regroup_run(m, again, mut lines, mut loose) }
     }
 }
 
