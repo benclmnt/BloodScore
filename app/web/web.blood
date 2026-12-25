@@ -1,0 +1,161 @@
+/// What the page calls. It gives the files first (`web_file`), then opens the studio, and turns it once a frame.
+namespace web
+
+/// The window with what is in it.
+struct Page {
+    stage: studio.Stage
+    win: ui.Window
+    session: ui.Session<studio.Msg>
+    title: str = ""
+    /// The messages that come again and again, and when each is due.
+    clocks: Vec<(str, u64)> = []
+}
+
+/// Everything the studio needs from a machine but its files: those are what the page put into the volume.
+priv layer Browser = {
+    std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live,
+    ms_draw.RasterHost.NoDevice, std.tasks.PoolTasks, ui.WindowHost, ui.MacUnsafeHost, studio.StudioHost, studio.InkHost, studio.SoundHost
+}
+
+/// Where the page puts the fonts: `studio.font_dir` with what `studio_resources` answers.
+const FONTS: str = "/app/fonts"
+
+/// The files, as every call that needs them takes them.
+@export("web_files")
+pub fn web_files() -> u64 { std.hot.box_new(Files {}) }
+
+@export("web_file")
+pub fn web_file(files: u64, path: [u8], bytes: [u8]) {
+    let (name, all) = (std.text.from_utf8_lossy(path), bytes.to_vec())
+    std.hot.with_box_mut<Files, ()>(files) { mut f => f.put(name, all.clone()) }
+}
+
+/// Names a file that `PageHost.fetch` gives when it is read.
+@export("web_name")
+pub fn web_name(files: u64, path: [u8]) {
+    let name = std.text.from_utf8_lossy(path)
+    std.hot.with_box_mut<Files, ()>(files) { mut f => f.name(name) }
+}
+
+/// Copies a file into `out` if it fits; its length, 0 if there is none.
+@export("web_read")
+pub fn web_read(files: u64, path: [u8], mut out: [u8]) -> u64 {
+    let name = std.text.from_utf8_lossy(path)
+    let bytes = std.hot.with_box_mut<Files, Vec<u8>>(files) { mut f => f.all.get_cloned(name) ?? [] }
+    if bytes.len() <= out.len { for i in 0..bytes.len() { out[i] = bytes[i] } }
+    bytes.len()
+}
+
+/// Opens the studio in a window of that size, with a score if that is any.
+@export("web_open")
+pub fn web_open(files: u64, w: f32, h: f32, scale: f32, score: [u8]) -> u64 {
+    provide { PageHost, Kept(files), Browser } {
+        let g = studio.Stage.new(false, false)
+        g.dress()
+        if !score.is_empty() { g.load(std.text.from_utf8_lossy(score)) }
+        let win = ui.Window.open(w, h, "", .Light, ui.SurfaceMode.Standard {})
+        for (face, file) in studio.FACES { let _ = win.font(face, studio.face_file(file), 0) }
+        let p = Page { stage: move g, win: move win, session: ui.Session.open<studio.Msg>(studio.WINDOW_NODES, w, h) }
+        p.send(.Resized { info: ui.WindowInfo { w, h, scale, focused: true } })
+        std.hot.box_new(move p)
+    }
+}
+
+/// Takes a message to the app, and those that come of it.
+priv fn Page.send(mut p: Page, move m: studio.Msg) needs { studio.StudioHost, studio.InkHost, std.sys.Stdio, std.tasks.Tasks } {
+    let floor = p.session.cmd_floor()
+    let next: Option<studio.Msg> = .Some(move m)
+    loop {
+        let .Some(msg) = std.mem.replace(mut next, .None) else { break }
+        let cmds = p.session.take_cmds()
+        p.stage.take(move msg, mut cmds)
+        p.session.queue_cmds(move cmds)
+        next = p.session.next_send(floor)
+    }
+}
+
+/// Takes an event through the window, as `ui.app.Runner` does.
+priv fn Page.route(mut p: Page, ev: ui.engine.HostEvent) needs { ui.WindowHost, studio.StudioHost, studio.InkHost, std.sys.Stdio, std.tasks.Tasks } {
+    let (route, pump) = ui.engine.RouteDriver.begin_step(mut p.win, ev, mut p.session.scene)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                p.stage.draw(mut p.session.scene.draft)
+                let (on, next) = ui.engine.RouteDriver.after_step_draw(move route, mut p.win, mut p.session.scene)
+                route = move on
+                pump = move next
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut p.session.scene)
+                p.stage.take(move msg, mut cmds)
+                ui.dispatch_commit(mut p.session.scene, move cmds)
+                pump = .Draw
+            }
+        }
+    }
+}
+
+/// What the visitor did, as a `ui.engine.HostEvent`. A resize takes the new scale in `mods`, times 16.
+@export("web_event")
+pub fn web_event(files: u64, page: u64, kind: u32, mods: u32, a: i32, b: i32, now: u64) {
+    std.hot.with_box_mut<Page, ()>(page) { mut p =>
+        provide { PageHost, Kept(files), Browser } {
+            let ev = ui.engine.HostEvent { kind, mods: if kind == ui.engine.EV_RESIZE { 0 } else { mods }, a, b, t_ns: now }
+            p.route(ev)
+            if kind == ui.engine.EV_RESIZE { p.send(.Resized { info: ui.WindowInfo { w: a.to_f32() / 16.0, h: b.to_f32() / 16.0, scale: mods.to_f32() / 16.0, focused: true } }) }
+        }
+    }
+}
+
+/// Something waits for `studio_host_next`.
+@export("web_wake")
+pub fn web_wake(files: u64, page: u64) {
+    std.hot.with_box_mut<Page, ()>(page) { mut p => provide { PageHost, Kept(files), Browser } { p.send(.HostWake) } }
+}
+
+/// A frame of the window at `now`: when it wants the next in ns, 0 for as soon as it can be, or `u64.MAX` if not until something happens.
+@export("web_frame")
+pub fn web_frame(files: u64, page: u64, now: u64) -> u64 {
+    std.hot.with_box_mut<Page, u64>(page) { mut p =>
+        provide { PageHost, Kept(files), Browser } {
+            p.route(ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: now })
+            let next = p.ring(now)
+            let up = p.stage.keep_up(mut p.win)
+            if up.draw { p.session.invalidate() }
+            let title = p.stage.app.window_title()
+            if title != p.title {
+                let _ = p.win.set_title(title)
+                p.title = move title
+            }
+            let kind = p.session.scene.step_host_with(p.stage, mut p.win) { g, mut v => g.draw(mut v) }
+            p.session.dirty = false
+            if !(kind is ui.engine.FrameKind.Idle) { let _ = p.win.flush(p.session.scene.slab.v.decl.bytes.view_of(), kind, false) }
+            if up.again { return 0u64 }
+            match p.session.wakeup() {
+                .Now => 0
+                .At { deadline_ns } => std.num.min(next, deadline_ns)
+                .Idle => next
+            }
+        }
+    }
+}
+
+/// Sends the messages whose time has come; when the next one is due.
+priv fn Page.ring(mut p: Page, now: u64) -> u64 needs { studio.StudioHost, studio.InkHost, std.sys.Stdio, std.tasks.Tasks } {
+    let wanted = p.stage.app.clocks()
+    p.clocks.retain { c => wanted.any { w => w.0 == c.0 } }
+    let next = std.u64.MAX
+    for (name, every, msg) in move wanted {
+        let wait = every.ns.to_u64()
+        let at: u64 = 0
+        while at < p.clocks.len() && p.clocks[at].0 != name { at += 1 }
+        if at == p.clocks.len() { p.clocks.push((name, now + wait)) }
+        if p.clocks[at].1 <= now {
+            p.clocks[at].1 = now + wait
+            p.send(move msg)
+        }
+        next = std.num.min(next, p.clocks[at].1)
+    }
+    next
+}

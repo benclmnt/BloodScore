@@ -1,0 +1,231 @@
+/// The files of the page. There is no disk, and what `std.sys.MemFs` holds is gone when it is provided anew, as each call
+/// from the page does: these stay.
+namespace web
+
+/// What the page does about files.
+pub shareable extern service PageHost {
+    /// Gives a file that was only named so far, by `web_file`, if it can be had.
+    fn fetch(path: [u8]) = "page_fetch"
+    /// The app wrote this file.
+    fn wrote(path: [u8]) = "page_wrote"
+}
+
+struct Files {
+    /// By full path; a folder is what is before a slash of any.
+    all: std.OrderedMap<str, std.Vec<u8>> = std.OrderedMap.new<str, std.Vec<u8>>()
+    /// The paths behind the open descriptors, and how far each was read.
+    open: std.OrderedMap<i32, (str, u64)> = std.OrderedMap.new<i32, (str, u64)>()
+    next: i32 = 3
+    /// Counts what was written, to tell when.
+    writes: i64 = 0
+    dates: Map<str, i64> = Map.new()
+    /// Those only named so far, which are empty.
+    far: Set<str> = Set.new()
+}
+
+fn Files.put(mut f: Files, path: str, move bytes: Vec<u8>) {
+    f.writes += 1
+    f.dates.insert(path.clone(), f.writes)
+    let _ = f.far.remove(path)
+    f.all.insert(path.clone(), move bytes)
+}
+
+/// A file that can be fetched once it is read.
+fn Files.name(mut f: Files, path: str) {
+    f.put(path, [])
+    let _ = f.far.insert(path.clone())
+}
+
+fn Files.get(f: Files, path: str) -> Vec<u8> fails { std.sys.IoError } {
+    f.all.get_cloned(path) ?? fail missing(path)
+}
+
+priv fn missing(path: str) -> std.sys.IoError { std.sys.IoError { kind: .NotFound, path: path.clone() } }
+
+priv fn inside(dir: str) -> str { if dir.ends_with("/") { dir.clone() } else { "$dir/" } }
+
+fn Files.is_dir(f: Files, dir: str) -> bool {
+    let start = inside(dir)
+    let found = start == "/"
+    f.all.for_each { path, _ => if path.starts_with(start) { found = true } }
+    found
+}
+
+fn Files.kinds(f: Files, dir: str) -> Vec<std.sys.DirEntry> {
+    let start = inside(dir)
+    let seen: Set<str> = Set.new()
+    let out: Vec<std.sys.DirEntry> = []
+    f.all.for_each { path, _ =>
+        if path.starts_with(start) {
+            let within = path[start.len()..].clone()
+            let rest = within.split("/")
+            if seen.insert(rest[0].clone()) {
+                out.push(std.sys.DirEntry { name: rest[0].clone(), kind: if rest.len() == 1 { .File } else { .Dir }, hidden: rest[0].starts_with(".") })
+            }
+        }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.name, b.name) }
+    out
+}
+
+fn Files.stat(f: Files, path: str) -> std.sys.Stat fails { std.sys.IoError } {
+    let at = std.time.Timestamp { ns: (f.dates.lookup(path) ?? 0) * 1000000000 }
+    if f.all.get_view(path) is .Some(b) { return std.sys.Stat { kind: .File, len: b.len(), modified: at, inode: 0 } }
+    if f.is_dir(path) { return std.sys.Stat { kind: .Dir, len: 0, modified: at, inode: 0 } }
+    fail missing(path)
+}
+
+fn Files.rename(mut f: Files, from: str, to: str) fails { std.sys.IoError } {
+    let .Some(bytes) = f.all.remove(from) else { fail missing(from) }
+    f.put(to, move bytes)
+}
+
+fn Files.start(mut f: Files, path: str, how: std.sys.OpenHow) -> i32 fails { std.sys.IoError } {
+    let there = f.all.contains(path)
+    match how {
+        .Read | .ReadNonBlock | .ReadNonBlockNoFollow => if !there { fail missing(path) }
+        .Truncate | .ReadWriteCreateTrunc => f.put(path, [])
+        .CreateNew | .ReadWriteCreateNew => {
+            if there { fail std.sys.IoError { kind: .Exists, path: path.clone() } }
+            f.put(path, [])
+        }
+        _ => if !there { f.put(path, []) }
+    }
+    f.next += 1
+    f.open.insert(f.next, (path.clone(), 0))
+    f.next
+}
+
+fn Files.path_of(f: Files, fd: i32) -> str fails { std.sys.IoError } {
+    let .Some(x) = f.open.get_cloned(fd) else { fail missing("") }
+    x.0
+}
+
+fn Files.append(mut f: Files, fd: i32, bytes: [u8]) fails { std.sys.IoError } {
+    let path = f.path_of(fd)?
+    let old = f.all.remove(path) ?? []
+    for b in bytes { old.push(b) }
+    f.put(path, move old)
+}
+
+/// Up to `len` bytes from `at`.
+fn Files.part(f: Files, fd: i32, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError } {
+    let all = f.get(f.path_of(fd)?)?
+    let from = std.num.min(at, all.len())
+    all.slice(from, from + std.num.min(len, all.len() - from))
+}
+
+fn Files.read_on(mut f: Files, fd: i32) -> Vec<u8> fails { std.sys.IoError } {
+    let .Some((path, at)) = f.open.get_cloned(fd) else { fail missing("") }
+    let got = f.part(fd, at, 1 << 20)?
+    f.open.insert(fd, (path, at + got.len()))
+    got
+}
+
+fn Files.drop(mut f: Files, path: str) fails { std.sys.IoError } { if f.all.remove(path).is_none() { fail missing(path) } }
+
+fn Files.drop_tree(mut f: Files, dir: str) {
+    let gone: Vec<str> = []
+    let start = inside(dir)
+    f.all.for_each { path, _ => if path == dir || path.starts_with(start) { gone.push(path.clone()) } }
+    for path in gone { let _ = f.all.remove(path) }
+}
+
+priv fn text_of(p: std.path.OsPath) -> str fails { std.sys.IoError } { p.to_str() catch { _ => fail missing("") } }
+
+/// Has the page give a file it only named. The box can't be held meanwhile: the page puts the file into it.
+priv fn bring(h: u64, path: str) needs { PageHost } {
+    let far = std.hot.with_box_mut<Files, bool>(h) { mut f => f.far.contains(path) }
+    if far { PageHost.fetch(std.bytes.of_str(path)) }
+}
+
+priv fn kept(h: u64, path: str) -> Vec<u8> needs { PageHost } fails { std.sys.IoError } {
+    bring(h, path)
+    std.hot.with_box_mut<Files, Result<Vec<u8>, std.sys.IoError>>(h) { mut f => try f.get(path) }?
+}
+
+priv fn kept_open(h: u64, fd: i32) -> Vec<u8> fails { std.sys.IoError } {
+    std.hot.with_box_mut<Files, Result<Vec<u8>, std.sys.IoError>>(h) { mut f => try f.get(f.path_of(fd)?) }?
+}
+
+/// `h` is the box of `Files`.
+pub layer Kept(h: u64): std.sys.Fs needs { PageHost } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { kept(h, path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { into.push_bytes(kept(h, path)?) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let bytes = kept(h, path)?
+        std.text.from_utf8(bytes)?
+    }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        std.hot.with_box_mut<Files, ()>(h) { mut f => f.put(path, bytes.clone()) }
+        PageHost.wrote(std.bytes.of_str(path))
+    }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.hot.with_box_mut<Files, Vec<std.sys.DirEntry>>(h) { mut f => f.kinds(dir) } }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.hot.with_box_mut<Files, Result<std.sys.Stat, std.sys.IoError>>(h) { mut f => try f.stat(path) }? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.hot.with_box_mut<Files, Result<std.sys.Stat, std.sys.IoError>>(h) { mut f => try f.stat(f.path_of(fd.borrow().raw_fd())?) }? }
+    fn remove(path: str) fails { std.sys.IoError } { std.hot.with_box_mut<Files, Result<(), std.sys.IoError>>(h) { mut f => try f.drop(path) }? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        std.hot.with_box_mut<Files, Result<(), std.sys.IoError>>(h) { mut f => try f.rename(from, to) }?
+        PageHost.wrote(std.bytes.of_str(to))
+    }
+    fn create_dir_mode(_path: str, _mode: u32) fails { std.sys.IoError } {}
+    fn read_link(path: str) -> str fails { std.sys.IoError } { fail missing(path) }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { path.clone() }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.hot.with_box_mut<Files, bool>(h) { mut f => (try f.stat(path)).is_ok() } }
+    fn make_dir_all(_path: str) fails { std.sys.IoError } {}
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.hot.with_box_mut<Files, ()>(h) { mut f => f.drop_tree(path) } }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        bring(h, path)
+        std.os.from_raw(std.hot.with_box_mut<Files, Result<i32, std.sys.IoError>>(h) { mut f => try f.start(path, how) }?)
+    }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.hot.with_box_mut<Files, Result<Vec<u8>, std.sys.IoError>>(h) { mut f => try f.read_on(fd.borrow().raw_fd()) }?
+        into.push_bytes(got)
+        got.len()
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let all = bytes.to_vec()
+        std.hot.with_box_mut<Files, Result<(), std.sys.IoError>>(h) { mut f => try f.append(fd.borrow().raw_fd(), all) }? }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {}
+    fn lock(_fd: std.os.Fd, _how: std.os.FlockMode) fails { std.sys.IoError } {}
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.hot.with_box_mut<Files, Result<std.sys.Stat, std.sys.IoError>>(h) { mut f => try f.stat(f.path_of(fd.borrow().raw_fd())?) }?.len }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let got = std.hot.with_box_mut<Files, Result<Vec<u8>, std.sys.IoError>>(h) { mut f => try f.part(fd.borrow().raw_fd(), at, len) }?
+        into.push_bytes(got)
+        got.len()
+    }
+    fn temp_seed(_leaf: str) -> (i32, u64) { (0, 0u64) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let n = std.os.into_raw(move fd)
+        std.hot.with_box_mut<Files, ()>(h) { mut f => { let _ = f.open.remove(n) } } }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn copy_file_with(_from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn mmap_shm_ro_fd(_fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, "") }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        bring(h, text_of(path)?)
+        std.os.from_raw(std.hot.with_box_mut<Files, Result<i32, std.sys.IoError>>(h) { mut f => try f.start(text_of(path)?, how) }?)
+    }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { into.push_bytes(kept(h, text_of(path)?)?) }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        let name = text_of(path)?
+        std.hot.with_box_mut<Files, ()>(h) { mut f => f.put(name, bytes.clone()) }
+        PageHost.wrote(std.bytes.of_str(name))
+    }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.hot.with_box_mut<Files, Result<std.sys.Stat, std.sys.IoError>>(h) { mut f => try f.stat(text_of(path)?) }? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.hot.with_box_mut<Files, Result<std.sys.Stat, std.sys.IoError>>(h) { mut f => try f.stat(text_of(path)?) }? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        let name = text_of(path)?
+        std.hot.with_box_mut<Files, bool>(h) { mut f => (try f.stat(name)).is_ok() } }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.hot.with_box_mut<Files, Result<(), std.sys.IoError>>(h) { mut f => try f.drop(text_of(path)?) }? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.hot.with_box_mut<Files, Result<(), std.sys.IoError>>(h) { mut f => try f.rename(text_of(from)?, text_of(to)?) }?
+        PageHost.wrote(std.bytes.of_str(text_of(to)?))
+    }
+    fn create_dir_mode_os(_path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } {}
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.ReadMap.from_vec(kept(h, text_of(path)?)?) }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.ReadMap.from_vec(kept_open(h, fd.borrow().raw_fd())?) }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+}

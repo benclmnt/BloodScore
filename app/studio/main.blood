@@ -122,35 +122,16 @@ priv fn mark(on: bool, t0: u64, what: str) needs { std.sys.Stdio } {
 priv const SHOT_TURNS: u64 = 8
 
 /// `ahead` is the score being read already, which will come through `early`.
-priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sounds: std.sync.Channel<Sound>, orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, SoundHost, bscore.Machine, std.tasks.Tasks } {
-    let began = std.perf.now_ns()
-    let shooting = !args.shot.is_empty()
-    let hidden = shooting || args.latency
-    let g = Stage.new(hidden, args.trace)
-    for path in args.paths { g.app.jobs.push(.Load { path: path.clone() }) }
-    let latency: Option<Latency> = .None
-    if !hidden { StudioHost.take_files() }
-    let r = if hidden { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
-    defer r.close()
-    let turns: u64 = 0
-    if !(std.sys.Fs.exists(std.path.join(font_dir(), "Leland.otf")) ?? false) {
-        std.sys.Stdio.eprintln("studio: no fonts in ${font_dir()}: run it from the checkout it was built in, or build the app with tools/app.sh")
-        return 1
-    }
-    InkHost.fonts(font_dir())
-    InkHost.fonts(resource("assets"))
-    mark(args.trace, began, "fonts registered")
-    for (face, file) in FACES { r.font(face, face_file(file)) }
-    let started = false
-    // The first turn opens the window and would then wait two seconds for an event before scores are loaded.
-    r.wake_now()
-    while r.next(
+/// One turn of the loop of the window: takes what came in, draws, and hands on what the app wants done; false once the window is gone.
+/// Waits for events unless something is due.
+priv fn Stage.turn(mut g: Stage, mut r: ui.app.Runner<Win, Msg>, width: f32) -> bool needs { ui.WindowHost, StudioHost, InkHost, std.sys.Stdio, std.tasks.Tasks } {
+    r.next(
         mut g,
         { g, mut sh =>
             let s: view App = g.app
             let title = s.window_title()
             sh.window_with(.Main, title, ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size { w: args.width, h: 900.0 }, min: .Some(ui.app.Size { w: 1050.0, h: 500.0 }), tabbed: true }
+                kind: .Standard { initial_size: ui.app.Size { w: width, h: 900.0 }, min: .Some(ui.app.Size { w: 1050.0, h: 500.0 }), tabbed: true }
                 theme: if s.prefs.theme.dark { .Dark } else { .Light }
                 capacity: WINDOW_NODES
             })
@@ -162,17 +143,30 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
         },
         { _, g, mut v => g.draw(mut v) },
         { mut g, move m, mut cmds => g.take(move m, mut cmds) },
-    ) {
-        if !started && !hidden && r.is_open(.Main) {
-            started = true
-            g.app.host_fd = StudioHost.start()
-            StudioHost.take_drops()
-            StudioHost.title_bar()
-            show_menu(g.app)
-            r.wake_now()
-        }
-        if g.app.host_fd >= 0 { g.tell_host() }
-        g.app.take_stored(hidden)
+    )
+}
+
+priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sounds: std.sync.Channel<Sound>, orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, SoundHost, bscore.Machine, std.tasks.Tasks } {
+    let began = std.perf.now_ns()
+    let shooting = !args.shot.is_empty()
+    let hidden = shooting || args.latency
+    let g = Stage.new(hidden, args.trace)
+    for path in args.paths { g.load(path) }
+    let latency: Option<Latency> = .None
+    if !hidden { StudioHost.take_files() }
+    let r = if hidden { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
+    defer r.close()
+    let turns: u64 = 0
+    if !(std.sys.Fs.exists(std.path.join(font_dir(), "Leland.otf")) ?? false) {
+        std.sys.Stdio.eprintln("studio: no fonts in ${font_dir()}: run it from the checkout it was built in, or build the app with tools/app.sh")
+        return 1
+    }
+    g.dress()
+    for (face, file) in FACES { r.font(face, face_file(file)) }
+    mark(args.trace, began, "fonts registered")
+    // The first turn opens the window and would then wait two seconds for an event before scores are loaded.
+    r.wake_now()
+    while g.turn(mut r, args.width) {
         if !g.app.sending.is_empty() {
             if g.app.unsend { gauge.stop.store(true, .Relaxed) }
             g.app.sent = gauge.done.load(.Relaxed)
@@ -183,25 +177,14 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
             g.app.finish_export(move x)
         }
         g.await_first(early, mut ahead)
-        if g.work() {
-            r.with_window(.Main) { mut w =>
-                g.app.home.show_shots(mut w)
-                g.app.template.shot.upload(mut w)
-            }
-            r.invalidate(.Main)
-            r.wake_now()
-        }
+        let up = Upkeep {}
+        r.with_window(.Main) { mut w => up = g.keep_up(mut w) }
+        if up.fitted { mark(args.trace, began, "window open") }
+        if up.draw { r.invalidate(.Main) }
+        if up.again { r.wake_now() }
         for order in move std.mem.take(mut g.orders) { let _ = orders.send(.Some(move order)) }
-        if g.engrave() { r.invalidate(.Main) }
         let sent = std.mem.take(mut g.app.sounds)
         for sound in move sent { let _ = sounds.send(move sound) }
-        g.follow_play()
-        let fitted = false
-        r.with_window(.Main) { mut w => fitted = fit_sheets(mut w, g.app, mut g.sheets) }
-        if fitted {
-            mark(args.trace, began, "window open")
-            r.invalidate(.Main)
-        }
         if args.trace {
             let us = InkHost.gpu_us()
             if us > 0 { std.sys.Stdio.eprintln("draw: $us µs on the GPU") }
@@ -513,7 +496,7 @@ struct LoadError { text: str }
 struct FirstRead { read: Result<(ms_score.Score, Vec<u8>, Vec<u8>), LoadError> }
 
 /// Reads a score, and what may have parts of it that are read later (`App.take_stored`).
-fn load(path: str, how: Imports = Imports {}, base: Option<ms_score.Style> = .None) -> (ms_score.Score, Vec<u8>, Vec<u8>) needs { bscore.Desk, std.tasks.Tasks } fails { LoadError } {
+fn load(path: str, how: Imports = Imports {}, base: Option<ms_score.Style> = .None) -> (ms_score.Score, Vec<u8>, Vec<u8>) needs { bscore.Machine, std.tasks.Tasks } fails { LoadError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail LoadError { text: "The file could not be opened." } }
     try {
         let file = bscore.read_file(path)?
