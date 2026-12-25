@@ -66,11 +66,14 @@ same() {
 
 # A PDF matches when its document info (title, author, creator, page count, sizes, version; not the producer or dates)
 # is the same and every page renders pixel-identical: our PDF writer is not Qt's, so its bytes cannot be.
-pdf_same() {
+pdf_meta() {   # both PDFs open, with the same metadata, page count and page sizes
   local info='^(Title|Author|Creator|Pages|Page +[0-9]+ (size|rot)|PDF version|Encrypted|Tagged):' ri ci
   ri="$(pdfinfo -l -1 "$1")" && ci="$(pdfinfo -l -1 "$2")" || return 1
   [ "$(grep -cE "$info" <<<"$ri")" -ge 6 ] || return 1     # a filter that matches nothing would compare nothing
-  [ "$(grep -E "$info" <<<"$ri")" = "$(grep -E "$info" <<<"$ci")" ] || return 1
+  [ "$(grep -E "$info" <<<"$ri")" = "$(grep -E "$info" <<<"$ci")" ]
+}
+pdf_same() {
+  pdf_meta "$1" "$2" || return 1
   local r t ok=0; r="$(raster "$1")" || return 1; t="$(mktemp -d)"
   pdftoppm -r 200 -png "$2" "$t/p" && [ -n "$(ls "$r")" ] && diff -rq "$r" "$t" >/dev/null && ok=1
   rm -rf "$t"; [ $ok = 1 ]
@@ -206,9 +209,11 @@ relaxed() {
         cmp -s <(LC_ALL=C grep -E "$re" "$r" | LC_ALL=C sort) <(LC_ALL=C grep -E "$re" "$c" | LC_ALL=C sort) || return 1
         cmp -s <(LC_ALL=C sed -E "/$re/s/.*/@moved@/" "$r") <(LC_ALL=C sed -E "/$re/s/.*/@moved@/" "$c") || return 1
       done <<< "$4" ;;
-    anyorder)      # every line the same, in any order: for files whose order MuseScore varies in almost every class
+    anyorder)      # drawn elements (lines with a class) the same set in any order; everything else (XML declaration, svg, title,
+                   # desc, closing tags) in place: for files whose element order MuseScore varies in almost every class
       while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] || return 1
-        cmp -s <(LC_ALL=C sort "$r") <(LC_ALL=C sort "$c") || return 1
+        cmp -s <(LC_ALL=C grep ' class="' "$r" | LC_ALL=C sort) <(LC_ALL=C grep ' class="' "$c" | LC_ALL=C sort) || return 1
+        cmp -s <(LC_ALL=C sed '/ class="/s/.*/@drawn@/' "$r") <(LC_ALL=C sed '/ class="/s/.*/@drawn@/' "$c") || return 1
       done <<< "$4" ;;
     anyrun)
       for k in $(seq 1 $RUNS); do
@@ -221,7 +226,14 @@ relaxed() {
         [ "$(outputs "$d" "$2" | wc -l)" = "$(outputs "$CUR" "$2" | wc -l)" ] || ok=0
         [ $ok = 1 ] && return 0
       done; return 1 ;;
-    drawdata)      # a raster that differs only by drawing positions within the tolerance: the drawn data must pass on its own
+    drawdata)      # a PDF that differs only by drawing positions within the tolerance: valid, same pages and sizes, at most
+                   # PIXELS (16) grey pixels apart in all at 200 dpi, and the drawn data passes on its own
+      while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] && pdf_meta "$r" "$c" || return 1
+        local ta tb n; ta="$(mktemp -d)"; tb="$(mktemp -d)"
+        pdftoppm -r 200 -gray "$r" "$ta/p" && pdftoppm -r 200 -gray "$c" "$tb/p" &&
+          n="$("$WT_ROOT/pyenv/bin/python" -I "$ROOT/tools/pixdiff.py" "$ta" "$tb")"; local rc=$?; rm -rf "$ta" "$tb"
+        [ $rc = 0 ] && [ -n "$n" ] && [ "$n" -le "${PIXELS:-16}" ] || return 1
+      done <<< "$4"
       ( FMT=drawdata; set_dirs; one "$3" ) | grep -q '^PASS' ;;
     *) echo "compare.sh: unknown leeway $1 in tools/known-defects.txt" >&2; return 1 ;;
   esac
