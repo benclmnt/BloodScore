@@ -75,7 +75,19 @@ static StudioTarget *g_target;
 static NSMutableDictionary<NSNumber *, NSMutableArray<NSMenuItem *> *> *g_items;
 static NSMenu *g_recent;
 
-// Starts the message queue; returns the descriptor to watch, or -1.
+// Takes files from the Finder, those the app is started with too: AppKit hands them out while it launches, before
+// there is a window, so this comes first. They wait in the queue.
+void studio_take_files(void) {
+    g_queue = [NSMutableArray array];
+    g_target = [StudioTarget new];
+    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+        (void)n;
+        [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_target andSelector:@selector(openDocuments:reply:)
+                                                       forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+    }];
+}
+
+// Starts passing on messages; returns the descriptor to watch, or -1.
 int32_t studio_host_start(void) {
     if (g_pipe[0] >= 0) return g_pipe[0];
     if (pipe(g_pipe) != 0) return -1;
@@ -83,10 +95,7 @@ int32_t studio_host_start(void) {
         fcntl(g_pipe[i], F_SETFL, O_NONBLOCK);
         fcntl(g_pipe[i], F_SETFD, FD_CLOEXEC);
     }
-    g_queue = [NSMutableArray array];
-    g_target = [StudioTarget new];
-    [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_target andSelector:@selector(openDocuments:reply:)
-                                                   forEventClass:kCoreEventClass andEventID:kAEOpenDocuments];
+    if (g_queue.count) (void)write(g_pipe[1], "!", 1);
     [NSDistributedNotificationCenter.defaultCenter addObserver:g_target selector:@selector(night:)
                                                           name:@"AppleInterfaceThemeChangedNotification" object:nil];
     [g_target night:nil];
