@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build the Mac app: tools/app.sh [OUT.app]   (default out/BloodScore.app)
+# Build the Mac app and a disk image of it: tools/app.sh [OUT.app]   (default out/BloodScore.app, and out/BloodScore.dmg)
+# Signed for this Mac only, unless SIGN_ID names an identity ("Developer ID Application: ..."). With NOTARY_PROFILE too (what
+# `xcrun notarytool store-credentials` keeps a login under), Apple checks both, and the answer is stapled to them.
 # Holds the studio, `bscore`, the fonts, the MS Basic sound bank and icons, so it runs from any folder.
 # It offers to open every format the studio reads; a MuseScore that is installed stays the owner of its own.
 set -euo pipefail
@@ -12,6 +14,7 @@ app="$(cd "$(dirname "$app")" && pwd)/$(basename "$app")"
 if [ -e "$app" ] && [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist" 2>/dev/null)" != "$id" ]; then
   echo "app.sh: $app is something else, not replaced" >&2; exit 2
 fi
+if [ ! -e "$app" ] && [ -e "${app%.app}.dmg" ]; then echo "app.sh: ${app%.app}.dmg is there without its app, not replaced" >&2; exit 2; fi
 share="$REFERENCE/src/share"
 work="$(mktemp -d "$(dirname "$app")/.app.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -26,12 +29,17 @@ cp -R app/studio/assets "$res/assets"
 cp -R pkg/draw/fonts "$res/fonts"
 cp LICENSE NOTICE "$res/"
 cp "$share/sound/MS Basic.sf3" "$share/sound/MS Basic_License.md" "$res/sound/"
-mkdir "$work/AppIcon.iconset"
-for n in 16 32 128 256 512; do
-  sips -s format png -z $n $n app/studio/icon.svg --out "$work/AppIcon.iconset/icon_${n}x$n.png" >/dev/null
-  sips -s format png -z $((2 * n)) $((2 * n)) app/studio/icon.svg --out "$work/AppIcon.iconset/icon_${n}x$n@2x.png" >/dev/null
-done
-iconutil -c icns "$work/AppIcon.iconset" -o "$res/AppIcon.icns"
+icon() { # SVG, name
+  local n set="$work/$2.iconset"
+  mkdir "$set"
+  for n in 16 32 128 256 512; do
+    sips -s format png -z $n $n "$1" --out "$set/icon_${n}x$n.png" >/dev/null
+    sips -s format png -z $((2 * n)) $((2 * n)) "$1" --out "$set/icon_${n}x$n@2x.png" >/dev/null
+  done
+  iconutil -c icns "$set" -o "$res/$2.icns"
+}
+icon app/studio/icon.svg AppIcon
+icon app/studio/document.svg Document
 version="$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/studio/state.blood)"
 [ -n "$version" ] || { echo "app.sh: no VERSION in app/studio/state.blood" >&2; exit 1; }
 
@@ -48,13 +56,18 @@ X
 opens() { # name, 1 if it is a type of MuseScore's, extensions...
   local name="$1" own="$2" x; shift 2
   echo "<dict><key>CFBundleTypeName</key><string>$name</string><key>CFBundleTypeRole</key><string>Editor</string>"
-  echo "<key>LSHandlerRank</key><string>Alternate</string>"
+  echo "<key>LSHandlerRank</key><string>Alternate</string><key>CFBundleTypeIconFile</key><string>Document</string>"
   [ -z "$own" ] || echo "<key>LSItemContentTypes</key><array><string>org.musescore.$1</string></array>"
   echo "<key>CFBundleTypeExtensions</key><array>"
   for x; do echo "<string>$x</string>"; done
   echo "</array></dict>"
 }
-others=(); for x in $exts; do [[ $x == mscz || $x == mscx ]] || others+=("$x"); done
+# What MuseScore calls them. A format without a name here is a "Music Score".
+named() { # name, extensions: those of them that the studio reads
+  local name="$1" x; local -a some=(); shift
+  for x; do [[ " $left " != *" $x "* ]] || { some+=("$x"); left="${left/ $x / }"; }; done
+  [ ${#some[@]} = 0 ] || opens "$name" "" "${some[@]}"
+}
 {
   cat <<X
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,7 +81,7 @@ others=(); for x in $exts; do [[ $x == mscz || $x == mscx ]] || others+=("$x"); 
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>NSHumanReadableCopyright</key><string>Copyright © 2026 BloodScore contributors. GPL-3.0.</string>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleVersion</key><string>$version</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
 <key>NSHighResolutionCapable</key><true/>
@@ -78,10 +91,48 @@ X
   own mscz "MuseScore File"; own mscx "MuseScore Uncompressed File"
   echo "</array><key>CFBundleDocumentTypes</key><array>"
   opens "MuseScore File" 1 mscz; opens "MuseScore Uncompressed File" 1 mscx
-  opens "Music score" "" "${others[@]}"
+  left=" ${exts// /  } "; left="${left/ mscz / }"; left="${left/ mscx / }"
+  named "Uncompressed MusicXML File" musicxml xml
+  named "Compressed MusicXML File" mxl
+  named "MEI File" mei
+  named "MNX File" mnx json
+  named "MIDI File" mid midi
+  named "KAR File" kar
+  named "Bagpipe player File" bww bmw
+  named "Overture Musical Score" ove
+  named "Score Writer Document" scw
+  named "Capella File" cap
+  named "Capella CapXML File" capx
+  named "BIAB File" mgu sgu
+  named "Guitar Pro File" gtp gp3 gp4 gp5 gpx gp
+  named "PowerTab File" ptb
+  named "TablEdit File" tef
+  [ -z "${left// /}" ] || opens "Music Score" "" $left
   echo "</array></dict></plist>"
 } > "$new/Contents/Info.plist"
 plutil -lint -s "$new/Contents/Info.plist"
-codesign --force --deep -s - "$new"
+
+# It uses nothing but frameworks of the system, isn't sandboxed and doesn't record, so the hardened runtime needs no exceptions.
+sign() { codesign --force --options runtime $([ -z "${SIGN_ID:-}" ] && echo --timestamp=none || echo --timestamp) -s "${SIGN_ID:--}" "$@"; }
+notarize() { # what to send, what to staple
+  [ -n "${SIGN_ID:-}" ] && [ -n "${NOTARY_PROFILE:-}" ] || return 0
+  xcrun notarytool submit "$1" --keychain-profile "$NOTARY_PROFILE" --wait
+  xcrun stapler staple "$2"
+}
+sign -i "$id.bscore" "$new/Contents/MacOS/bscore"
+sign "$new"
+codesign --verify --strict --deep "$new"
+if [ -n "${NOTARY_PROFILE:-}" ]; then ditto -c -k --keepParent "$new" "$work/app.zip"; fi
+notarize "$work/app.zip" "$new"
+
+name="$(basename "$app" .app)"
+mkdir "$work/disk"
+cp -R "$new" "$work/disk/"
+ln -s /Applications "$work/disk/Applications"
+hdiutil create -quiet -volname "$name" -srcfolder "$work/disk" -fs HFS+ -format ULFO "$work/$name.dmg"
+[ -z "${SIGN_ID:-}" ] || sign "$work/$name.dmg"
+notarize "$work/$name.dmg" "$work/$name.dmg"
+
 rm -rf "$app"; mv "$new" "$app"
-echo "$app ($(du -sh "$app" | cut -f1))"
+mv -f "$work/$name.dmg" "${app%.app}.dmg"
+echo "$app ($(du -sh "$app" | cut -f1)), ${app%.app}.dmg ($(du -h "${app%.app}.dmg" | cut -f1))"

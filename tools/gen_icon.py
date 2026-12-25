@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """The app's icon as SVG, drawn anew: a treble clef on a red sheet with staff lines, for `tools/app.sh`. The clef is the outline of Leland's
-(SIL Open Font License) in an SVG that bscore writes:  bscore -o S.svg SCORE; tools/gen_icon.py S-1.svg app/studio/icon.svg"""
+(SIL Open Font License) in an SVG that bscore writes:  bscore -o S.svg SCORE; tools/gen_icon.py S-1.svg app/studio/icon.svg
+The icon of its documents, a sheet with the app's icon on it:  tools/gen_icon.py --document app/studio/icon.svg app/studio/document.svg"""
 import re, sys
+if sys.argv[1] == '--document':
+    inner = re.search(r'<svg[^>]*>(.*)</svg>', open(sys.argv[2]).read(), re.S)[1]
+    open(sys.argv[3], 'w').write(f'''<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024"><path fill="#fff" stroke="#b9b4b0" stroke-width="8" stroke-linejoin="round" d="M172 60h470l210 210v694H172z"/><path fill="#e9e5e2" stroke="#b9b4b0" stroke-width="8" stroke-linejoin="round" d="M642 60v210h210z"/><g transform="translate(212 340) scale(.586)">{inner}</g></svg>
+''')
+    sys.exit()
 line = next(l for l in open(sys.argv[1]) if 'class="Clef"' in l)
 d = re.search(r' d="([^"]+)"', line)[1]
 n = [float(x) for x in re.findall(r'-?\d+(?:\.\d+)?', d)]
