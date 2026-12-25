@@ -102,6 +102,8 @@ one() {
   local s="$1" name rc ro co mrc=0; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
   [[ "$s" = /* ]] || s="$PWD/$s"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
+  local why; why="$(awk -F'\t' -v f="$(basename "$s")" '$1 == f { print $2 }' "$ROOT/tools/known-defects.txt")"
+  [ -z "$why" ] || { echo "SKIP $name (MuseScore defect: $why)"; return; }
   ro="$(outputs "$REF" "$name")"
   # Warm the shared cache. Rendering every page takes MuseScore long on big scores (goldberg's 119 PNG pages: 12 min), so
   # it gets 30 minutes for those; 5 for the rest, where only a hang (a corrupt file) runs that long.
@@ -167,8 +169,8 @@ main() {
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
   done | sort | while IFS= read -r s; do one "$s" </dev/null; done | sort -k2 > "$report"
-  local pass fail; pass=$(grep -c '^PASS' "$report"); fail=$(grep -c '^FAIL' "$report")
-  echo "$FMT: $pass passed, $fail failed of $((pass + fail)) (report: ${report#$ROOT/})"
+  local pass fail skip; pass=$(grep -c '^PASS' "$report"); fail=$(grep -c '^FAIL' "$report"); skip=$(grep -c '^SKIP' "$report")
+  echo "$FMT: $pass passed, $fail failed of $((pass + fail))$( [ "$skip" = 0 ] || echo ", $skip skipped as MuseScore defects") (report: ${report#$ROOT/})"
   [ "$fail" = 0 ]
 }
 export DDCOMP="$ROOT/app/ddcomp/ddcomp" COMPARATOR="${COMPARATOR:-ddcomp}"

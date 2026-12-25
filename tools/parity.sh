@@ -32,10 +32,12 @@ main() {
     [ "$(wc -l < "out/report-$f.txt")" -eq "$n" ] || { echo "compare.sh $f: not one result per score" >&2; exit 1; }
     cp "out/report-$f.txt" "out/parity-$label-$f.txt"
     local pass total was
-    pass=$(grep -c '^PASS' "out/parity-$label-$f.txt"); total=$(wc -l < "out/parity-$label-$f.txt" | tr -d ' ')
+    pass=$(grep -c '^PASS' "out/parity-$label-$f.txt"); total=$(grep -c '^PASS\|^FAIL' "out/parity-$label-$f.txt")
     was=$( [ -n "$prev" ] && awk -F'|' -v f=" $f " '$2==f{gsub(/ /,"",$4); print $4}' "$prev")
     echo "| $f | $(owner $f) | $pass | $total | $( [ -n "$was" ] && printf '%+d' $((pass - was)) ) |" >> "$out"
   done
+  local skipped; skipped="$(grep -h '^SKIP' out/parity-$label-*.txt | sort -u | sed 's/^SKIP /- /')"
+  [ -z "$skipped" ] || printf '\nNot counted, known MuseScore defects (tools/known-defects.txt):\n\n%s\n' "$skipped" >> "$out"
   for f in meta mscx musicxml mid drawdata svg pdf png; do
     grep -q '^FAIL' "out/parity-$label-$f.txt" || continue
     printf '\n## %s failures (%s; diffs in out/diff/%s)\n\n' "$f" "$(owner $f)" "$f" >> "$out"
