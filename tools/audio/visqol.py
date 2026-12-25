@@ -188,9 +188,14 @@ def _search(ref, patches, starts, bounds):
     """
     rows = []
     for start, (lo, upper) in zip(starts, bounds, strict=True):
-        diagonal = _similarity(ref[start:start+PATCH], patches[start]).mean()
+        if not len(upper):
+            raise ValueError('No degraded patch within the search radius')
+        # After a negative global lag the final reference patch can start
+        # beyond the degraded signal. Seed inside the surviving search band;
+        # the reference algorithm still considers its zero-padded candidates.
+        seed = min(start, lo+len(upper)-1)
         scores = np.full(len(upper), -np.inf)
-        scores[start-lo] = diagonal
+        scores[seed-lo] = _similarity(ref[start:start+PATCH], patches[seed]).mean()
         rows.append((lo, upper, scores))
     gap = 0.
     for attempt in range(2):
@@ -248,7 +253,7 @@ def _match(ref, deg, radius):
     starts = starts[starts-PATCH//2 <= len(deg)]
     padded = np.pad(deg, ((0, PATCH-1), (0, 0)))
     patches = sliding_window_view(padded, PATCH, axis=0).swapaxes(1, 2)
-    if not len(starts) or starts[-1] >= len(patches):
+    if not len(starts):
         raise ValueError('Degraded signal too short for aligned patch search')
     bounds = _bounds(ref, padded, starts, radius*PATCH)
     path = _search(ref, patches, starts, bounds)

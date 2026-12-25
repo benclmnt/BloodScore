@@ -101,6 +101,25 @@ class Metrics(unittest.TestCase):
             expected, _ = visqol._trace(rows)
             self.assertEqual([j for _, j, _ in visqol._match(ref, deg, 2)], expected)
 
+    def test_visqol_shortened_by_global_alignment(self):
+        x = np.random.default_rng(7).uniform(-.1, .1, 105600)
+        y = np.r_[np.zeros(38400), x[:-38400]]
+        lag = visqol._lag(x, y)
+        self.assertEqual(lag, -38400)
+        self.assertAlmostEqual(visqol.visqol(x, y), 4.00619482626, places=8)
+        aligned = y[-lag:]
+        aligned *= np.sqrt(np.mean(x*x)/np.mean(aligned*aligned))
+        ref, deg = visqol._prepare(visqol._spectrum(x), visqol._spectrum(aligned))
+        self.assertEqual((len(ref), len(deg)), (107, 67))
+        padded = np.pad(deg, ((0, 29), (0, 0)))
+        patches = np.lib.stride_tricks.sliding_window_view(padded, 30, axis=0).swapaxes(1, 2)
+        rows = [(0, None, visqol._similarity(ref[i:i+30], patches).mean(axis=1))
+                for i in (14, 44, 74)]
+        expected, _ = visqol._trace(rows)
+        self.assertEqual([j for _, j, _ in visqol._match(ref, deg, 60)], expected)
+        with self.assertRaises(ValueError):
+            list(visqol._match(ref, deg, 0))
+
     @unittest.skipUnless(os.getenv('VISQOL_SPEECH'), 'requires ViSQOL testdata/clean_speech')
     def test_visqol_conformance_333(self):
         # visqol_manager_test.cc compares these 48 kHz files in audio
