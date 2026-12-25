@@ -24,6 +24,7 @@ LATIN = range(0xa1, 0x2b0)
 MODIFIERS = (range(LATIN.stop, 0x300),)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 MUSIC_SIGNS = range(0x2669, 0x2670)
+WEATHER_SIGNS = range(0x2600, 0x260e)
 SPACE_WIDTHS = range(0x2000, 0x200b)
 SPACES = (*SPACE_WIDTHS, 0x202f, 0x205f, 0x3000)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
@@ -38,7 +39,7 @@ NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
                 range(0x2010, 0x2028), range(0x2030, 0x205f), range(0x2212, 0x2217),
                 range(0x221e, 0x221f), range(0x2248, 0x2249), range(0x2260, 0x2266),
                 range(0x22c5, 0x22c6), range(0x29f5, 0x29f6))
-ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS, HEBREW_POINTS, *NUMBER_SIGNS)
+ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS, HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS)
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -275,6 +276,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, unicodedata.category(chr(letter)), 'Zs')):
                 rows[i].update((c, names) for c, names in row.items() if c in group)
         if script in ('ARABIC', 'HEBREW'):
+            # The RTL cascade uses Menlo/Lucida in place of Hiragino
+            # for text symbols such as a sun or snowman.
+            for i, row in probe(mscore, primary, [[letter], WEATHER_SIGNS], ('Lo', 'So')):
+                rows[i].update((c, names) for c, names in row.items() if c in WEATHER_SIGNS)
             for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
                 rows[i].update((c, names) for c, names in row.items() if c in DIACRITICS[0])
             # Resolve a number's punctuation in the same script cascade
@@ -362,6 +367,16 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                 for name in names:
                     selected[name].add(code)
         if ui in (HEBREW_UI, ARABIC_UI):
+            # Inherited accents aren't in the Common probe. An explicit
+            # SFNS request covers them, but a missing family starts in
+            # the script UI font and falls back to Menlo or Lucida.
+            for i, row in probe(mscore, requests, DIACRITICS, ('Mn',), chr(letter)):
+                key = base + i % 4
+                for c, names in row.items():
+                    if c in DIACRITICS[0] and ui not in names:
+                        choices[key][c] = names
+                        for name in names:
+                            selected[name].add(c)
             # Unlike Gothic Neo, the RTL faces need a second engine for
             # digits and some ASCII punctuation (e.g. comma).
             for i, row in probe(mscore, requests, [[letter], ASCII], (*SIGNS, 'Lo', 'Nd')):
