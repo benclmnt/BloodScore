@@ -20,6 +20,9 @@ ASCII = range(0x21, 0x7f)
 LATIN = range(0xa1, 0x250)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 MUSIC_SIGNS = range(0x2669, 0x2670)
+SPACE_WIDTHS = range(0x2000, 0x200b)
+SPACES = (*SPACE_WIDTHS, 0x202f, 0x205f, 0x3000)
+ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -36,7 +39,7 @@ HEBREW = (range(0x591, 0x600),)
 HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC = (range(0x600, 0x700),)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
-BLOCKS = (*ALPHABETS, *HEBREW, *ARABIC, range(0x2000, 0x200b), PUNCTUATION[1], SYMBOLS[1],
+BLOCKS = (*ALPHABETS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1],
           range(0x3000, KANA.stop), COMPAT_JAMO, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -199,25 +202,26 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
             for code, names in row.items():
                 choices[i].setdefault(code, names)
     # Qt asks for the fallback list of the resolved script, not that
-    # of the Common scalar. Probe the music block next to strong letters
-    # separately, without opening engines for unrelated symbols first.
-    music_items = {}
+    # of the Common scalar. Probe music signs and spaces separately so
+    # opening the first fallback engine can't bias the other group.
+    script_items = {}
     for script, letter in [('ARABIC', 0x628), ('HEBREW', 0x5d0), ('HANGUL', 0xac00), ('HAN', 0x4e2d)]:
-        rows = {}
-        for i, row in probe(mscore, primary, [[letter], MUSIC_SIGNS], (*SIGNS, 'Lo')):
-            rows[i] = {c: names for c, names in row.items() if c in MUSIC_SIGNS}
-        music_items[script] = rows
+        rows = defaultdict(dict)
+        for group in (MUSIC_SIGNS, SPACES):
+            for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, 'Lo', 'Zs')):
+                rows[i].update((c, names) for c, names in row.items() if c in group)
+        script_items[script] = rows
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
     known = {source(key // 4)['name'].getDebugName(6): key // 4 for key in primary if key // 4 not in alias_sources}
     borrowed = set()
     selected = defaultdict(set)
-    for group in (choices, *music_items.values()):
+    for group in (choices, *script_items.values()):
         for i, row in group.items():
             for code, names in row.items():
                 # Palatino's Hebrew and music fallback is the regular
                 # Times alias even for synthesized styles.
-                if (code in HEBREW[0] or code in HEBREW_FORMS[0] or code in MUSIC_SIGNS) and '.TimesFB' in names:
+                if (code in HEBREW[0] or code in HEBREW_FORMS[0] or code in ITEM_SYMBOLS) and '.TimesFB' in names:
                     names.remove('.TimesFB')
                     names.add('TimesNewRomanPSMT')
                 for name in names:
@@ -387,21 +391,29 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
-    lines += [f'priv fn music_sign(code: u32) -> bool {{ code >= {hex(MUSIC_SIGNS.start)} && code < {hex(MUSIC_SIGNS.stop)} }}',
-              'priv fn music_engine(script: u8, primary: u8, code: u32) -> u8 {',
+    lines += ['priv fn item_symbol(code: u32) -> u64 {',
+              f'    if code >= {hex(MUSIC_SIGNS.start)} && code < {hex(MUSIC_SIGNS.stop)} {{ return (code - {hex(MUSIC_SIGNS.start)}).to_u64() }}',
+              f'    if code >= {hex(SPACE_WIDTHS.start)} && code < {hex(SPACE_WIDTHS.stop)} {{ return (code - {hex(SPACE_WIDTHS.start)}).to_u64() + {len(MUSIC_SIGNS)} }}',
+              '    match code {']
+    for c in SPACES[len(SPACE_WIDTHS):]:
+        lines.append(f'        {hex(c)} => {ITEM_SYMBOLS.index(c)},')
+    scripts = ' | '.join('SCRIPT_' + script for script in script_items)
+    lines += ['        _ => std.u64.MAX', '    }', '}',
+              f'priv fn item_cascade(script: u8) -> bool {{ match script {{ {scripts} => true, _ => false }} }}',
+              'priv fn item_engine(script: u8, primary: u8, slot: u64) -> u8 {',
               '    let row = match script {']
-    for script, items in music_items.items():
+    for script, items in script_items.items():
         rows = defaultdict(list)
         for i, item in items.items():
             overrides = {c: slots[name] for c, (name,) in item.items()
-                         if name in slots and name not in choices[i].get(c, ())}
+                         if name in slots and (c in SPACES or name not in choices[i].get(c, ()))}
             if overrides:
-                rows[''.join(overrides.get(c, chr(bias)) for c in MUSIC_SIGNS)].append(i)
+                rows[''.join(overrides.get(c, chr(bias)) for c in ITEM_SYMBOLS)].append(i)
         lines.append(f'        SCRIPT_{script} => match primary {{')
         for row, keys in rows.items():
             lines.append('            ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
         lines += ['            _ => return 0', '        },']
-    lines += ['        _ => return 0', '    }', f'    cascade_engine(row.byte((code - {hex(MUSIC_SIGNS.start)}).to_u64()))', '}']
+    lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(slot))', '}']
     ascii_rows = defaultdict(list)
     for i, options in ascii_choices.items():
         row = ''.join(slots.get(options.get(c), chr(bias)) for c in ASCII)
