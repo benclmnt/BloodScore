@@ -704,17 +704,22 @@ def fraction_features(font, cmap):
     for bit, tag in enumerate(MARK_SCRIPTS):
         if tag not in scripts or list(lookups(font, 'GSUB', {'frac'}, {tag})) == active:
             mask |= 1 << bit
-    digits = [cmap[c] for c in range(48, 58)]
-    forms = []
-    for tag in ('numr', 'dnom'):
-        mapping = {a: b for lookup in lookups(font, 'GSUB', {tag}, {'DFLT'})
-                   for sub in lookup.SubTable for a, b in sub.mapping.items()}
-        forms.extend(mapping[g] for g in digits if g in mapping)
+    # SFNS and SF Arabic have separate figures. Keep each decimal
+    # alphabet together, including gaps: SF Arabic only substitutes
+    # 4, 5 and 6 in Extended Arabic-Indic, but all ten delimit a run.
+    features = [{a: b for lookup in lookups(font, 'GSUB', {tag}, {'DFLT'})
+                 for sub in lookup.SubTable for a, b in sub.mapping.items()}
+                for tag in ('numr', 'dnom')]
+    forms = {}
+    for zero in sorted(c for c in cmap if unicodedata.decimal(chr(c), -1) == 0):
+        digits = [cmap.get(c) for c in range(zero, zero + 10)]
+        rows = [mapping.get(g) for mapping in features for g in digits]
+        if any(rows):
+            assert all(digits) and any(rows[:10]) and any(rows[10:])
+            forms[zero] = rows
     if forms:
-        # SFNS has both features. The subsequent frac lookups convert
-        # nominal figures only, not these numr/dnom results.
-        assert len(forms) == 20
         return mask, forms
+    digits = [cmap[c] for c in range(48, 58)]
     # One-digit numerators, denominators 0..10. Keep the first match
     # in lookup order; FreeSerif has two competing entries for 2/7.
     pairs = [None] * 110
@@ -729,7 +734,7 @@ def fraction_features(font, cmap):
                     key = digits.index(a) * 11 + (10 if len(tail) == 3 else digits.index(tail[1]))
                     if pairs[key] is None:
                         pairs[key] = lig.LigGlyph
-    return (mask, pairs) if any(pairs) else None
+    return (mask, {None: pairs}) if any(pairs) else None
 
 
 def item_features(font, cmap, arabic_ui=False):
@@ -1509,9 +1514,9 @@ def generate(module, fonts, pack, signed):
         alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
         extra = set(liga.values()) | set(substitutions_by_code.values()) | set(compositions.values()) | set(alternates.values())
         features, first_split, skipping = ((), None, {}) if fallback and not arabic_ui else item_features(font, cmap, arabic_ui)
-        fraction = None if fallback else fraction_features(font, cmap)
+        fraction = None if fallback and not arabic_ui else fraction_features(font, cmap)
         if fraction:
-            extra.update(g for g in fraction[1] if g)
+            extra.update(g for rows in fraction[1].values() for g in rows if g)
         if dotless:
             extra.update(dotless[0].values())
         if arabic_ui:
@@ -1541,8 +1546,12 @@ def generate(module, fonts, pack, signed):
             idx[g] = len(entries)
             entries.append((0, g))
         if fraction:
-            mask, glyphs = fraction
-            table = pack(mask, 1) + ''.join(pack(1 + idx[g] if g else 0, 3) for g in glyphs)
+            mask, blocks = fraction
+            table = pack(mask, 1) + pack(0 if None in blocks else len(blocks), 1)
+            for zero, rows in blocks.items():
+                if zero is not None:
+                    table += pack(zero, 3)
+                table += ''.join(pack(1 + idx[g] if g else 0, 3) for g in rows)
             fractions[table].append(ident)
         if arabic:
             arabic_forms[ident] = item_tables(arabic, idx, pack)
