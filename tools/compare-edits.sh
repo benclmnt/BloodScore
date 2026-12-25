@@ -36,7 +36,7 @@ plain() {
 # first score without a result is the one to blame, and the next run goes on after it.
 refs() {
   local case="$1" id tmp left s n rc; id="$(cat "$SPECS/$1.id")"; tmp="$(mktemp -d "$CACHE/$id/.run.XXXXXX")"
-  while IFS= read -r s; do n="$(key "$s")"; [ -s "$CACHE/$id/$n.mscx" ] || [ -e "$CACHE/$id/$n.fails" ] || printf '%s\t%s\n' "$n" "$s"; done < "$SPECS/scores" > "$tmp/todo"
+  while IFS=$'\t' read -r n s; do [ -s "$CACHE/$id/$n.mscx" ] || [ -e "$CACHE/$id/$n.fails" ] || printf '%s\t%s\n' "$n" "$s"; done < "$SPECS/scores" > "$tmp/todo"
   while [ -s "$tmp/todo" ]; do
     # An export writes files next to its own, so each has a folder.
     python3 -I - "$tmp" <<'PY'
@@ -70,27 +70,9 @@ PY
   rm -rf "$tmp"
 }
 
-one() {
-  local case="$1" s="$2" n rc; n="$(key "$s")"
-  local ref="$CACHE/$(cat "$SPECS/$case.id")/$n.mscx" cur="$CUR/$case/$n.mscx"
-  [ ! -e "${ref%.mscx}.fails" ] || { echo "SKIP $case $n (MuseScore fails)"; return; }
-  [ -s "$ref" ] || { echo "FAIL $case $n (no reference)"; return; }
-  if grep -q 'BENCH_ERROR' "$ref"; then echo "FAIL $case $n (error in runner.js: $(grep -o 'BENCH_ERROR[^<]*' "$ref" | head -1))"; return; fi
-  save "$BSCORE" "$cur" --edit-script "$SPECS/$case.edit" "$s"; rc=$?
-  # bscore exits with 25 (Failure.EditRefused) when the score doesn't allow the edit; then it saves nothing.
-  if cmp -s "$ref" "$REFERENCE/cache/mscx/$n.mscx"; then
-    [ $rc != 25 ] || { echo "NOOP $case $n (bscore refuses)"; return; }
-    [ $rc != 0 ] || ! cmp -s "$ref" "$cur" || { echo "NOOP $case $n (nothing changes)"; return; }
-  fi
-  [ $rc = 0 ] || { echo "FAIL $case $n (bscore exit $rc)"; return; }
-  cmp -s "$ref" "$cur" && { echo "PASS $case $n"; return; }
-  diff "$ref" "$cur" > "$DIFF/$case/$n.diff"; echo "FAIL $case $n ($(grep -c '^[<>]' "$DIFF/$case/$n.diff") lines)"
-}
-
 main() {
-  if [ "${1:-}" = --plain ]; then plain "$2" && echo "$2"; return 0; fi
+  if [ "${1:-}" = --plain ]; then plain "$2" && printf '%s\t%s\n' "$(key "$2")" "$2"; return 0; fi
   if [ "${1:-}" = --refs ]; then refs "$2"; return; fi
-  if [ "${1:-}" = --one ]; then one "$2" "$3"; return; fi
   local spec="$ROOT/tools/edits/cases.edit" only="" c a
   while getopts s:c: a; do case $a in s) spec="$OPTARG" ;; c) only="$OPTARG" ;; *) exit 2 ;; esac; done; shift $((OPTIND - 1))
   SPECS="$(mktemp -d)"; EXT="musecases$$"; export SPECS EXT
@@ -100,6 +82,8 @@ main() {
   cp "$BSCORE" "$SPECS/bscore"; export BSCORE="$SPECS/bscore"
   mkdir -p "$PROFILE" "$CUR/plain" "$DIFF" "$REFERENCE/cache/mscx"
   grep -vE '^[[:space:]]*(#|$)' "$spec" | awk -v d="$SPECS" -v only="$only" 'only == "" || $1 == only {print > (d "/" $1 ".edit")}'
+  # Without this check, an unknown case would run MuseScore on each score for a case called "*".
+  ls "$SPECS"/*.edit >/dev/null 2>&1 || { echo "compare-edits.sh: no case${only:+ $only} in $spec" >&2; exit 2; }
   local actions=""
   for a in "$SPECS"/*.edit; do
     c="$(basename "$a" .edit)"
@@ -123,8 +107,7 @@ main() {
   done | sort | awk -v n="$every" 'NR % n == 0' > "$SPECS/asked"
   tr '\n' '\0' < "$SPECS/asked" | xargs -0 -n 1 -P "$jobs" "$0" --plain | sort > "$SPECS/scores"
   for a in "$SPECS"/*.edit; do basename "$a" .edit; done | xargs -n 1 -P "$jobs" "$0" --refs
-  for a in "$SPECS"/*.edit; do while IFS= read -r c; do printf '%s\0%s\0' "$(basename "$a" .edit)" "$c"; done < "$SPECS/scores"; done |
-    xargs -0 -n 2 -P "$jobs" "$0" --one | sort -k2,3 > "$report"
+  python3 -I "$ROOT/tools/edits/pairs.py" "$SPECS" "$CACHE" "$REFERENCE/cache/mscx" "$CUR" "$DIFF" "$jobs" | sort -k2,3 > "$report"
   awk '{t[$2]++; if ($1 == "PASS") p[$2]++} END {for (c in t) printf "%-22s %4d of %4d\n", c, p[c], t[c]}' <(grep -vE '^(SKIP|NOOP)' "$report") | sort
   local fail pass; fail="$(grep -c ^FAIL "$report")"; pass="$(grep -c ^PASS "$report")"
   echo "edits: $pass passed, $fail failed, $(grep -c ^NOOP "$report") change nothing in either; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs, and $(grep -c ^SKIP "$report") pairs MuseScore fails on (report: ${report#"$ROOT/"})"
