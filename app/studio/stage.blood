@@ -1,0 +1,118 @@
+/// The app with what draws it: all of it that doesn't depend on whether a desktop's window or a browser's page shows it.
+/// `run` in `main.blood` turns it on the desktop, `app/web` in a page.
+namespace studio
+
+/// Nodes a window makes room for.
+pub const WINDOW_NODES: u64 = 1024
+
+/// The faces that the interface uses besides the system's, and their files (`face_file`).
+pub const FACES: [(u8, str); 5] = [(FACE_ICONS, "MusescoreIcon.ttf"), (FACE_MUSIC, "Leland.otf"), (FACE_TEXT, "Edwin-Roman.otf"), (FACE_ITALIC, "Edwin-Italic.otf"), (FACE_BRAVURA, "Bravura.otf")]
+
+/// The icons are an asset of the app; the others engrave scores too.
+fn face_file(file: str) -> str needs { StudioHost, std.sys.Fs } {
+    if file == "MusescoreIcon.ttf" { resource("assets/$file") } else { std.path.join(font_dir(), file) }
+}
+
+pub struct Stage {
+    pub app: App
+    pub sheets: Sheets = Sheets {}
+    glyphs: Glyphs = Glyphs {}
+    /// Nobody sees the window: it is for a picture, or to be timed.
+    hidden: bool = false
+    /// A score that was read already, by its path.
+    first: Option<(str, FirstRead)> = .None
+    /// Files to be written by whoever turns the stage.
+    pub orders: Vec<ExportOrder> = []
+    /// The settings as they are kept.
+    priv kept: str = ""
+    /// Whether to MIDI keyboards, and to which.
+    priv listening: (bool, str)
+    /// What is played to.
+    priv wired: Option<Wiring> = .None
+    /// The file the title bar is about, and whether that says it was changed.
+    priv headed: (str, bool)
+}
+
+/// With the settings that were kept, unless it is `hidden`.
+pub fn Stage.new(hidden: bool, trace: bool) -> Stage needs { bscore.Machine } {
+    let g = Stage { hidden, listening: (false, ""), headed: ("", false), app: App { bindings: default_bindings(), palettes: default_palettes(), props: Properties { settings: default_settings() }, trace } }
+    if !hidden {
+        g.kept = std.sys.Fs.read_text(settings_path()) catch { _ => "" }
+        if !g.kept.is_empty() { g.app.restore(g.kept) }
+        g.app.jobs.push(.ReadHouse { tell: false })
+    }
+    g
+}
+
+/// The messages that come again and again now, and how often.
+pub fn App.clocks(s: App) -> Vec<(str, std.time.Duration, Msg)> {
+    let out: Vec<(str, std.time.Duration, Msg)> = []
+    if s.play.playing { out.push(("playing", std.time.millis(33), .Playing)) }
+    if s.pace.running { out.push(("pace", s.pace_length(), .Pace { msg: .Beat { turn: s.pace.turn } })) }
+    if s.prefs.autosave { out.push(("autosave", std.time.seconds((s.prefs.interval * 60).to_i64()), .Autosave)) }
+    out
+}
+
+pub fn Stage.draw(g: Stage, mut v: ui.View<Msg>) needs { InkHost } {
+    // The GPU draws the score while the rest is put together.
+    studio.draw(g.app, draw_ink(g.app, g.sheets), mut v)
+    InkHost.settle()
+}
+
+/// Takes a message, and lays out what it changed.
+pub fn Stage.take(mut g: Stage, move m: Msg, mut cmds: ui.Cmds<Msg>) needs { StudioHost, InkHost, std.sys.Stdio, std.tasks.Tasks } {
+    if m is .HostWake { drain_host(mut g.app) }
+    let typing = g.app.props.typing.is_some()
+    let wrote = g.app.writing.is_some()
+    let found = g.app.finding.is_some()
+    let sought = g.app.is_seeking() || g.app.is_leafing()
+    if !(m is .Resized { .. }) { g.app.finish_layout(mut g.glyphs) }
+    g.app.on(move m)
+    if typing && g.app.props.typing.is_none() { cmds.focus(ui.Id.none()) }
+    let _ = g.engrave()
+    g.app.look_up()
+    for (wait, msg) in std.mem.take(mut g.app.pace.later) { cmds.after(wait, .Pace { msg }) }
+    g.app.hold_keyboard(wrote, found, sought, mut cmds)
+    if g.app.quit { cmds.quit() }
+}
+
+/// Lays out and inks what is out of date; true if there was anything.
+pub fn Stage.engrave(mut g: Stage) -> bool needs { InkHost, std.sys.Stdio, std.tasks.Tasks } { studio.engrave(mut g.app, mut g.glyphs) }
+
+/// Tells the system what it has to know: which MIDI devices to use, and what the title bar is about.
+pub fn Stage.tell_host(mut g: Stage) needs { StudioHost } {
+    let keying = g.app.prefs.keying.clone()
+    if g.listening.0 != keying.on || g.listening.1 != keying.device {
+        g.listening = (keying.on, keying.device.clone())
+        StudioHost.midi(if keying.on { 1 } else { 0 }, keying.device)
+    }
+    if g.wired != .Some(g.app.prefs.wiring.clone()) {
+        let wiring = g.app.prefs.wiring.clone()
+        StudioHost.midi_out(wiring.device)
+        g.app.sounds.push(.Wire { on: !wiring.device.is_empty(), full: wiring.full })
+        g.wired = .Some(move wiring)
+    }
+    let now = g.app.title_file()
+    if now != g.headed {
+        StudioHost.title_file(now.0, if now.1 { 1 } else { 0 })
+        g.headed = move now
+    }
+}
+
+/// Does the jobs that wait, keeps the settings, and reads what the home page and the wizard show; true if the window has
+/// to be drawn anew.
+pub fn Stage.work(mut g: Stage) -> bool needs { StudioHost, InkHost, bscore.Machine, std.tasks.Tasks } {
+    let ran = g.run_jobs()
+    if !g.hidden && std.mem.replace(mut g.app.unstored, false) && g.app.stored() != g.kept {
+        g.kept = g.app.stored()
+        keep_settings(g.kept)
+        show_menu(g.app)
+    }
+    let pictured = g.app.read_preview()
+    g.app.read_home(resource("assets"), g.hidden) || ran || pictured
+}
+
+/// Has the score follow what is heard.
+pub fn Stage.follow_play(mut g: Stage) needs { SoundHost } {
+    if g.app.play.playing { g.app.heard(SoundHost.played(g.app.play.turn).to_f64() / SOUND_RATE) }
+}

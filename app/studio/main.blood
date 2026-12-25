@@ -124,23 +124,15 @@ priv const SHOT_TURNS: u64 = 8
 /// `ahead` is the score being read already, which will come through `early`.
 priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sounds: std.sync.Channel<Sound>, orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, SoundHost, bscore.Machine, std.tasks.Tasks } {
     let began = std.perf.now_ns()
-    let s = App { bindings: default_bindings(), palettes: default_palettes(), props: Properties { settings: default_settings() }, trace: args.trace }
     let shooting = !args.shot.is_empty()
     let hidden = shooting || args.latency
-    let kept = ""
-    if !hidden {
-        kept = std.sys.Fs.read_text(settings_path()) catch { _ => "" }
-        if !kept.is_empty() { s.restore(kept) }
-        s.jobs.push(.ReadHouse { tell: false })
-    }
-    for path in args.paths { s.jobs.push(.Load { path: path.clone() }) }
+    let g = Stage.new(hidden, args.trace)
+    for path in args.paths { g.app.jobs.push(.Load { path: path.clone() }) }
     let latency: Option<Latency> = .None
     if !hidden { StudioHost.take_files() }
     let r = if hidden { ui.app.Runner.open_headless<Win, Msg>() } else { ui.app.Runner.open<Win, Msg>() }
     defer r.close()
     let turns: u64 = 0
-    let sheets = Sheets {}
-    let glyphs = Glyphs {}
     if !(std.sys.Fs.exists(std.path.join(font_dir(), "Leland.otf")) ?? false) {
         std.sys.Stdio.eprintln("studio: no fonts in ${font_dir()}: run it from the checkout it was built in, or build the app with tools/app.sh")
         return 1
@@ -148,133 +140,87 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
     InkHost.fonts(font_dir())
     InkHost.fonts(resource("assets"))
     mark(args.trace, began, "fonts registered")
-    r.font(FACE_ICONS, resource("assets/MusescoreIcon.ttf"))
-    for (face, file) in [(FACE_MUSIC, "Leland.otf"), (FACE_TEXT, "Edwin-Roman.otf"), (FACE_ITALIC, "Edwin-Italic.otf"), (FACE_BRAVURA, "Bravura.otf")] { r.font(face, std.path.join(font_dir(), file)) }
+    for (face, file) in FACES { r.font(face, face_file(file)) }
     let started = false
-    // Whether to MIDI keyboards, and to which.
-    let listening: (bool, str) = (false, "")
-    // What is played to.
-    let wired: Option<Wiring> = .None
-    // The file the title bar is about, and whether that says it was changed.
-    let headed: (str, bool) = ("", false)
     // The first turn opens the window and would then wait two seconds for an event before scores are loaded.
     r.wake_now()
     while r.next(
-        mut s,
-        { s, mut sh =>
+        mut g,
+        { g, mut sh =>
+            let s: view App = g.app
             let title = s.window_title()
             sh.window_with(.Main, title, ui.app.WindowSpec {
                 kind: .Standard { initial_size: ui.app.Size { w: args.width, h: 900.0 }, min: .Some(ui.app.Size { w: 1050.0, h: 500.0 }), tabbed: true }
                 theme: if s.prefs.theme.dark { .Dark } else { .Light }
-                capacity: 1024
+                capacity: WINDOW_NODES
             })
             sh.on_change { info => .Resized { info } }
             sh.on_close(.Do { action: studio.tables.action_ix("quit") })
             sh.on_quit(.Do { action: studio.tables.action_ix("quit") })
-            if s.play.playing { sh.every("playing", std.time.millis(33), .Playing) }
-            if s.pace.running { sh.every("pace", s.pace_length(), .Pace { msg: .Beat { turn: s.pace.turn } }) }
-            if s.prefs.autosave { sh.every("autosave", std.time.seconds((s.prefs.interval * 60).to_i64()), .Autosave) }
+            for (key, wait, msg) in move s.clocks() { sh.every(key, wait, msg) }
             if s.host_fd >= 0 { sh.fd(s.host_fd, .HostWake) }
         },
-        { _, s, mut v =>
-            // The GPU draws the score while the rest is put together.
-            draw(s, draw_ink(s, sheets), mut v)
-            InkHost.settle()
-        },
-        { mut s, move m, mut cmds =>
-            if m is .HostWake { drain_host(mut s) }
-            let typing = s.props.typing.is_some()
-            let wrote = s.writing.is_some()
-            let found = s.finding.is_some()
-            let sought = s.is_seeking() || s.is_leafing()
-            if !(m is .Resized { .. }) { s.finish_layout(mut glyphs) }
-            s.on(move m)
-            if typing && s.props.typing.is_none() { cmds.focus(ui.Id.none()) }
-            let _ = engrave(mut s, mut glyphs)
-            s.look_up()
-            for (wait, msg) in std.mem.take(mut s.pace.later) { cmds.after(wait, .Pace { msg }) }
-            s.hold_keyboard(wrote, found, sought, mut cmds)
-            if s.quit { cmds.quit() }
-        },
+        { _, g, mut v => g.draw(mut v) },
+        { mut g, move m, mut cmds => g.take(move m, mut cmds) },
     ) {
         if !started && !hidden && r.is_open(.Main) {
             started = true
-            s.host_fd = StudioHost.start()
+            g.app.host_fd = StudioHost.start()
             StudioHost.take_drops()
             StudioHost.title_bar()
-            show_menu(s)
+            show_menu(g.app)
             r.wake_now()
         }
-        if s.host_fd >= 0 && (listening.0 != s.prefs.keying.on || listening.1 != s.prefs.keying.device) {
-            listening = (s.prefs.keying.on, s.prefs.keying.device.clone())
-            StudioHost.midi(if s.prefs.keying.on { 1 } else { 0 }, s.prefs.keying.device)
-        }
-        if s.host_fd >= 0 && wired != .Some(s.prefs.wiring.clone()) {
-            wired = .Some(s.prefs.wiring.clone())
-            StudioHost.midi_out(s.prefs.wiring.device)
-            s.sounds.push(.Wire { on: !s.prefs.wiring.device.is_empty(), full: s.prefs.wiring.full })
-        }
-        if s.host_fd >= 0 {
-            let now = s.title_file()
-            if now != headed {
-                StudioHost.title_file(now.0, if now.1 { 1 } else { 0 })
-                headed = move now
-            }
-        }
-        s.take_stored(hidden)
-        if !s.sending.is_empty() {
-            if s.unsend { gauge.stop.store(true, .Relaxed) }
-            s.sent = gauge.done.load(.Relaxed)
+        if g.app.host_fd >= 0 { g.tell_host() }
+        g.app.take_stored(hidden)
+        if !g.app.sending.is_empty() {
+            if g.app.unsend { gauge.stop.store(true, .Relaxed) }
+            g.app.sent = gauge.done.load(.Relaxed)
         }
         let went: Option<ExportResult> = Result.ok(done.try_recv())
         if move went is .Some(x) {
             gauge.reset()
-            s.finish_export(move x)
+            g.app.finish_export(move x)
         }
-        let ran = run_jobs(mut s, hidden, early, mut ahead, orders)
-        if !hidden && std.mem.replace(mut s.unstored, false) && s.stored() != kept {
-            kept = s.stored()
-            keep_settings(kept)
-            show_menu(s)
-        }
-        let pictured = s.read_preview()
-        if s.read_home(resource("assets"), hidden) || ran || pictured {
+        g.await_first(early, mut ahead)
+        if g.work() {
             r.with_window(.Main) { mut w =>
-                s.home.show_shots(mut w)
-                s.template.shot.upload(mut w)
+                g.app.home.show_shots(mut w)
+                g.app.template.shot.upload(mut w)
             }
             r.invalidate(.Main)
             r.wake_now()
         }
-        if engrave(mut s, mut glyphs) { r.invalidate(.Main) }
-        let sent = std.mem.take(mut s.sounds)
+        for order in move std.mem.take(mut g.orders) { let _ = orders.send(.Some(move order)) }
+        if g.engrave() { r.invalidate(.Main) }
+        let sent = std.mem.take(mut g.app.sounds)
         for sound in move sent { let _ = sounds.send(move sound) }
-        if s.play.playing { s.heard(SoundHost.played(s.play.turn).to_f64() / SOUND_RATE) }
+        g.follow_play()
         let fitted = false
-        r.with_window(.Main) { mut w => fitted = fit_sheets(mut w, s, mut sheets) }
+        r.with_window(.Main) { mut w => fitted = fit_sheets(mut w, g.app, mut g.sheets) }
         if fitted {
-            mark(s.trace, began, "window open")
+            mark(args.trace, began, "window open")
             r.invalidate(.Main)
         }
-        if s.trace {
+        if args.trace {
             let us = InkHost.gpu_us()
             if us > 0 { std.sys.Stdio.eprintln("draw: $us µs on the GPU") }
         }
-        if args.latency && r.is_open(.Main) && s.active < s.docs.len() && s.docs[s.active].view.is_ready() {
+        if args.latency && r.is_open(.Main) && g.app.active < g.app.docs.len() && g.app.docs[g.app.active].view.is_ready() {
             turns += 1
-            if turns == 2 { run_steps(mut s, args.actions, mut glyphs, early, mut ahead, orders) }
-            if turns == SHOT_TURNS { latency = .Some(Latency.plan(mut s)) }
+            if turns == 2 { g.run_steps(args.actions) }
+            if turns == SHOT_TURNS { latency = .Some(Latency.plan(mut g.app)) }
             if std.mem.replace(mut latency, .None) is .Some(l) {
-                if !l.next(mut s) {
+                if !l.next(mut g.app) {
                     let (table, good) = l.report()
                     let _ = try std.sys.Stdio.write_out(table)
                     return if good { 0 } else { 1 }
                 }
                 let t0 = std.perf.now_ns()
-                let _ = engrave(mut s, mut glyphs)
+                let _ = g.engrave()
                 let t1 = std.perf.now_ns()
-                s.look_up()
-                if s.trace { std.sys.Stdio.eprintln("${l.step_name()}: ${(t0 - l.began) / 1000} µs, engraved in ${(t1 - t0) / 1000}, looked up in ${(std.perf.now_ns() - t1) / 1000}") }
+                g.app.look_up()
+                if args.trace { std.sys.Stdio.eprintln("${l.step_name()}: ${(t0 - l.began) / 1000} µs, engraved in ${(t1 - t0) / 1000}, looked up in ${(std.perf.now_ns() - t1) / 1000}") }
                 latency = .Some(move l)
             }
         }
@@ -284,7 +230,7 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
         }
         if shooting && r.is_open(.Main) {
             turns += 1
-            if turns == 2 { run_steps(mut s, args.actions, mut glyphs, early, mut ahead, orders) }
+            if turns == 2 { g.run_steps(args.actions) }
             if turns == SHOT_TURNS {
                 let ok = false
                 r.with_window(.Main) { mut w => ok = w.screenshot(args.shot) }
@@ -297,38 +243,45 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
     0
 }
 
+/// Waits for the score that is read on a thread of its own, before the job that asks for it.
+priv fn Stage.await_first(mut g: Stage, early: std.sync.Channel<FirstRead>, mut ahead: str) {
+    if ahead.is_empty() || g.app.jobs.is_empty() { return }
+    let read = early.recv() catch { _ => FirstRead { read: .Err(LoadError { text: "The file could not be opened." }) } }
+    g.first = .Some((std.mem.take(mut ahead), move read))
+}
+
 /// Runs the steps of `--do`.
-priv fn run_steps(mut s: App, steps: [str], mut glyphs: Glyphs, early: std.sync.Channel<FirstRead>, mut ahead: str, orders: std.sync.Channel<Option<ExportOrder>>) needs { StudioHost, InkHost, bscore.Machine, std.tasks.Tasks } {
+priv fn Stage.run_steps(mut g: Stage, steps: [str]) needs { StudioHost, InkHost, bscore.Machine, std.tasks.Tasks } {
     let audit = Audit {}
     for code in steps {
-        s.finish_layout(mut glyphs)
+        g.app.finish_layout(mut g.glyphs)
         let t0 = std.perf.now_ns()
-        if code == "audit-start" && s.active < s.docs.len() { audit = Audit.start(s.docs[s.active]) }
-        else if code == "audit" && s.active < s.docs.len() {
-            let ix = s.active
-            for x in audit.faults(mut s.docs[ix]) { std.sys.Stdio.eprintln("audit: $x") }
-        } else { s.step(code) }
-        let _ = run_jobs(mut s, true, early, mut ahead, orders)
-        let _ = engrave(mut s, mut glyphs)
-        s.look_up()
-        if s.trace { std.sys.Stdio.eprintln("$code: ${(std.perf.now_ns() - t0) / 1000} µs") }
+        let ix = g.app.active
+        if code == "audit-start" && ix < g.app.docs.len() { audit = Audit.start(g.app.docs[ix]) }
+        else if code == "audit" && ix < g.app.docs.len() {
+            for x in audit.faults(mut g.app.docs[ix]) { std.sys.Stdio.eprintln("audit: $x") }
+        } else { g.app.step(code) }
+        let _ = g.run_jobs()
+        let _ = g.engrave()
+        g.app.look_up()
+        if g.app.trace { std.sys.Stdio.eprintln("$code: ${(std.perf.now_ns() - t0) / 1000} µs") }
     }
 }
 
 /// The app menu with its shortcuts and recent scores.
-priv fn show_menu(s: App) needs { StudioHost } {
+fn show_menu(s: App) needs { StudioHost } {
     StudioHost.menu_build(menu_rows(s.bindings))
     StudioHost.menu_recent(std.text.join(s.recent, "\n"))
 }
 
 priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
 
-priv fn settings_path() -> str needs { std.sys.Env } {
+fn settings_path() -> str needs { std.sys.Env } {
     std.path.join(std.sys.Env.var("HOME") ?? ".", "Library/Application Support/BloodScore/studio.json")
 }
 
 /// Without the file the app starts with the defaults; nothing to bother anyone with.
-priv fn keep_settings(text: str) needs { bscore.Machine } {
+fn keep_settings(text: str) needs { bscore.Machine } {
     let path = settings_path()
     let done: Option<()> = try {
         std.sys.Fs.make_dir_all(std.path.parent(path)?)?
@@ -337,7 +290,7 @@ priv fn keep_settings(text: str) needs { bscore.Machine } {
     if done is .None { std.sys.Stdio.eprintln("cannot write $path") }
 }
 
-priv fn drain_host(mut s: App) needs { StudioHost } {
+fn drain_host(mut s: App) needs { StudioHost } {
     let buf: Vec<u8> = std.Vec.filled(65536, 0)
     loop {
         let n = StudioHost.next(mut buf)
@@ -346,219 +299,220 @@ priv fn drain_host(mut s: App) needs { StudioHost } {
     }
 }
 
-/// Carries out queued jobs; true when any ran. Nobody could answer an alert of a `hidden` window.
-priv fn run_jobs(mut s: App, hidden: bool, early: std.sync.Channel<FirstRead>, mut ahead: str, orders: std.sync.Channel<Option<ExportOrder>>) -> bool needs { StudioHost, InkHost, bscore.Machine, std.tasks.Tasks } {
-    if s.jobs.is_empty() { return false }
-    let jobs = std.mem.take(mut s.jobs)
-    for job in move jobs {
-        match move job {
-            .Load { path, anyway } => {
-                let t0 = std.perf.now_ns()
-                let loaded = if !ahead.is_empty() && path == ahead {
-                    ahead = ""
-                    (early.recv() catch { _ => FirstRead { read: .Err(LoadError { text: "The file could not be opened." }) } }).read
-                } else { try load(path, s.prefs.imports, s.house.score) }
-                let t1 = std.perf.now_ns()
-                match move loaded {
-                    .Ok((score, file, audio)) => {
-                        let bad = score.check()
-                        if !bad.is_empty() && !hidden && !anyway {
-                            StudioHost.alert("File “${file_name(path)}” is corrupted", "This file contains errors that could cause $APP_NAME to malfunction.\n\n${faults_text(bad)}", "Open anyway\nCancel", 4)
-                            s.doubted.push(path)
-                            continue
-                        }
-                        let id = s.add_doc(path, file_title(path), move score)
-                        s.docs[s.active].take_mix(move audio)
-                        s.docs[s.active].stored = move file
-                        if !hidden && is_project(path) && (std.sys.Fs.exists(autosave_path(path)) ?? false) {
-                            s.docs[s.active].rescue = true
-                            s.recovering.push(id)
-                            StudioHost.alert("“${file_title(path)}” has changes that were not saved. Do you want to restore them?", "They were kept automatically before the app closed unexpectedly.", "Restore\nDiscard them", 3)
-                        }
-                        if s.trace { std.sys.Stdio.eprintln("load: ${(t1 - t0) / 1000} µs") }
-                    }
-                    .Err(e) => s.jobs.push(.Error { title: "Cannot read file “${file_title(path)}”", text: e.text })
-                }
-            }
-            .AskOpen => StudioHost.open_panel(OPEN_TYPES, s.open_from(home()))
-            .ReadTemplates => {
-                let all = read_templates(resource("assets/templates"), s.prefs.folders.at(.Templates, home()))
-                if std.mem.replace(mut s.wizard, .None) is .Some(w) {
-                    w.templates.fill(move all)
-                    w.form.date = std.time.format_date(day_of(std.sys.Clock.wall()))
-                    s.wizard = .Some(move w)
-                }
-            }
-            .MakeFrom { path, form } => s.make_from(path, form)
-            .AskStyle => StudioHost.open_panel("mss", s.prefs.folders.at(.Styles, home()))
-            .AskFolder { of } => if s.settings is .Some(f) { StudioHost.folder_panel(f.draft.folders.at(of, home())) }
-            .ReadHouse { tell } => {
-                let files = s.prefs.house.clone()
-                let read: Vec<Vec<u8>> = []
-                let chords: Vec<(str, Vec<u8>)> = []
-                for path in [files.score, files.parts] {
-                    let sheet: Option<Vec<u8>> = if path.is_empty() { .None } else { try std.sys.Fs.read(path) }
-                    read.push(sheet ?? [])
-                    for x in bscore.chord_files_of(read[read.len() - 1], ms_score.Style.new()) { chords.push(x.clone()) }
-                }
-                s.take_house(read[0], read[1], tell, chords)
-            }
-            .ReadTiles => s.read_tiles()
-            .AskKit => StudioHost.open_panel("drm", "")
-            .AskPalette => StudioHost.open_panel("mpal", "")
-            .LoadPalette { path } => {
-                let file: Option<Vec<u8>> = try std.sys.Fs.read(path)
-                s.load_palettes(path, file ?? [])
-            }
-            .ReadSounds { strip } => s.ask_sounds(strip, sound_fonts(bscore.sound_bank(), ms_synth.font_files(s.prefs.folders.at(.SoundFonts, home()))))
-            .PopMenu { rows, x, y } => StudioHost.menu_pop(rows, x, y)
-            .AskPicture => StudioHost.open_panel(ms_edit.PICTURE_TYPES, "")
-            .LoadPicture { path, at } => {
-                let file: Option<Vec<u8>> = try std.sys.Fs.read(path)
-                if file is .Some(x) { if at is .Some(p) { s.land_picture(path, x, p) } else { s.add_picture(path, x) } } else { s.jobs.push(.Error { title: "The picture could not be loaded.", text: "“${file_title(path)}” could not be opened." }) }
-            }
-            .ReadChords { doc } => if s.find_doc(doc) is .Some(ix) { bscore.add_part_chords(mut s.docs[ix].editor.doc) }
-            .LoadStyle { path } => {
-                let sheet: Option<Vec<u8>> = try std.sys.Fs.read(path)
-                if sheet is .Some(x) {
-                    if s.active < s.docs.len() { s.take_style(path, x, bscore.chord_files_of(x, s.docs[s.active].editor.s().style.clone())) }
-                } else { s.jobs.push(.Error { title: "The style file could not be loaded.", text: "“${file_title(path)}” could not be opened." }) }
-            }
-            .LoadKit { path } => {
-                let file: Option<Vec<u8>> = try std.sys.Fs.read(path)
-                s.take_kit(path, file ?? [])
-            }
-            .AskSave { path, purpose } => {
-                let (types, tag): (str, u64) = match purpose {
-                    .SaveAs => (SAVE_TYPES.clone(), 0)
-                    .Copy => (SAVE_TYPES.clone(), 1)
-                    .Export => (std.path.extension(path) ?? "", 2)
-                    .Style => ("mss", 3)
-                    .Selection => (SAVE_TYPES.clone(), 4)
-                    .Kit => ("drm", 5)
-                    .Palette => ("mpal", 6)
-                }
-                StudioHost.save_panel(s.prefs.folders.place(path, purpose, home()), types, tag)
-            }
-            .Write { doc, path, purpose: .Style } => if s.find_doc(doc) is .Some(ix) {
-                let written = try write(path, ms_mscx.write_mss(s.docs[ix].editor.s().style))
-                if written is .Err(e) { s.jobs.push(.Error { title: "The style file could not be saved.", text: e.message() }) }
-            }
-            .Write { path, purpose: .Kit, .. } => if s.dialog is .Some(d) && d.form is .Kit { form } {
-                let written = try write(path, ms_mscx.write_drm(form.kit))
-                if written is .Err(e) { s.jobs.push(.Error { title: "The drumset file could not be saved.", text: e.message() }) }
-            }
-            .Write { path, purpose: .Palette, .. } => {
-                let made = try s.palette_file()
-                match move made {
-                    .Ok(.Some((data, left))) => {
-                        let written = try write(path, data)
-                        if written is .Err(e) { s.jobs.push(.Error { title: "The palette could not be saved.", text: e.message() }) }
-                        else if left > 0 { s.jobs.push(.Error { title: "“${file_title(path)}” is not complete", text: "$left of its cells can’t be kept in a file." }) }
-                    }
-                    .Ok(.None) => {}
-                    .Err(_) => s.jobs.push(.Error { title: "The palette could not be saved.", text: "Its file could not be made." })
-                }
-            }
-            .Write { doc, path, purpose: .Selection } => if s.find_doc(doc) is .Some(ix) {
-                let written = try save_selection(s.docs[ix], path)
-                if written is .Ok(.NoRoom) { s.jobs.push(no_room(path)) }
-                if written is .Err(e) { s.jobs.push(.Error { title: "Cannot save file “${file_title(path)}”", text: e.message() }) }
-            }
-            .Write { doc, path, purpose } => if s.find_doc(doc) is .Some(ix) {
-                s.take_stored(true)
-                let written = try save(mut s.docs[ix], path)
-                match written {
-                    .Ok(.Written { path, lost }) => {
-                        s.saved(ix, path, purpose)
-                        if !lost.is_empty() { s.jobs.push(.Error { title: "“${file_title(path)}” is not complete", text: "This version cannot save all that is in the score. Left out: $lost." }) }
-                    }
-                    .Ok(.Kept { lost }) => {
-                        s.stay()
-                        s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "This version cannot save all that is in the file: $lost. To keep the original, save the score under another name." })
-                    }
-                    .Ok(.Unsure) => {
-                        s.stay()
-                        s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "It could not be checked that nothing would be lost, so the file there was left as it is. Save the score under a new name." })
-                    }
-                    .Ok(.NoRoom) => {
-                        s.stay()
-                        s.jobs.push(no_room(path))
-                    }
-                    .Err(e) => {
-                        s.stay()
-                        s.jobs.push(.Error { title: "Cannot save file “${file_title(path)}”", text: e.message() })
-                    }
-                }
-            }
-            .Autosave => for ix in 0..s.docs.len() {
-                if !s.docs[ix].unkept || !is_project(s.docs[ix].path) { continue }
-                if s.docs[ix].rescue && !set_aside(autosave_path(s.docs[ix].path)) { continue }
-                s.docs[ix].rescue = false
-                let done = try autosave(mut s.docs[ix])
-                match done {
-                    .Ok(_) => {
-                        s.docs[ix].unkept = false
-                        s.docs[ix].autosaved = true
-                    }
-                    .Err(e) => std.sys.Stdio.eprintln("cannot save “${s.docs[ix].title}” automatically: ${e.message()}")
-                }
-            }
-            .Recover { doc } => if s.find_doc(doc) is .Some(ix) {
-                let path = s.docs[ix].path.clone()
-                let found = try recover(path)
-                match move found {
-                    .Ok((book, data)) => s.put_recovered(ix, move book, move data)
-                    .Err(e) => s.jobs.push(.Error { title: "Cannot restore the changes to “${file_title(path)}”", text: "${e.message()} They are kept in “${autosave_path(path)}”." })
-                }
-            }
-            .Forget { path } => { let _ = try std.sys.Fs.remove(autosave_path(path)) }
-            .Export { replace } => if std.mem.replace(mut s.exporting, .None) is .Some(form) {
-                s.sending = form.title.clone()
-                let order = ExportOrder { form: move form, set: s.export_set, replace }
-                if hidden { s.finish_export(order.carry_out() { _ => true }) } else { let _ = orders.send(.Some(move order)) }
-            }
-            .AskReplace { path } => StudioHost.alert("A file named “${file_name(path)}” already exists. Do you want to replace it, and any other files of this export?", "Replacing them overwrites their contents.", "Replace\nCancel", 2)
-            .Print { doc } => if s.find_doc(doc) is .Some(ix) {
-                let title = s.docs[ix].print_title()
-                let book = s.docs[ix].editor.doc.clone()
-                printable(mut book)
-                let pdf = try bscore.encode_pdfs(title, [book.scores[s.docs[ix].editor.view.cur].clone()], bscore.ExportOptions { transparent: true })
-                match pdf {
-                    .Ok(pdf) => if StudioHost.print(pdf, title) == 0 { s.jobs.push(.Error { title: "Cannot print “$title”", text: "Its pages could not be made." }) }
-                    .Err(e) => s.jobs.push(.Error { title: "Cannot print “$title”", text: e.message() })
-                }
-            }
-            .AskClose { title } => StudioHost.alert("Do you want to save changes to the score “$title” before closing?", "Your changes will be lost if you don’t save them.", "Save\nCancel\nDon’t save", 0)
-            .AskRevert => StudioHost.alert("Are you sure you want to revert to factory settings?", "This action will reset all your app preferences and delete all custom shortcuts. The list of recent scores will also be cleared.\n\nThis action will not delete any of your scores.", "Cancel\nRevert", 5)
-            .AskPart { delete } => StudioHost.alert("Are you sure you want to ${if delete { "delete" } else { "reset" }} this part?", "", "Yes\nNo", 6)
-            .Error { title, text } => if hidden { std.sys.Stdio.eprintln("$title: $text") } else { StudioHost.alert(title, text, "OK", 1) }
-            .AskRepeat => {
-                // Nobody is there to ask.
-                if hidden { s.repeat_measures(true) }
-                else { StudioHost.alert("Current contents of measures will be replaced", "Continue with inserting measure repeat?", "OK\nCancel", 7) }
-            }
-            .AskShelf { reset } => {
-                if reset { StudioHost.alert("Do you want to restore this palette to its default state? All changes to this palette will be lost.", "", "Yes\nNo", 9) }
-                else { StudioHost.alert("Do you want to hide this custom palette or permanently delete it?", "", "Hide\nDelete permanently\nCancel", 8) }
-            }
-            .Reveal { path } => if !hidden { StudioHost.reveal(path) }
-            .Url { url } => StudioHost.open_url(url)
-            .CopyText { text } => StudioHost.copy_text(text)
-            .PasteText => s.paste_text(clipboard())
-            .FullScreen => StudioHost.full_screen()
-        }
-    }
+/// Carries out queued jobs; true when any ran. Nobody could answer an alert of a hidden window.
+fn Stage.run_jobs(mut g: Stage) -> bool needs { StudioHost, InkHost, bscore.Machine, std.tasks.Tasks } {
+    if g.app.jobs.is_empty() { return false }
+    let jobs = std.mem.take(mut g.app.jobs)
+    let hidden = g.hidden
+    for job in move jobs { g.app.run_job(move job, hidden, mut g.first, mut g.orders) }
     true
+}
+
+priv fn App.run_job(mut s: App, move job: Job, hidden: bool, mut first: Option<(str, FirstRead)>, mut orders: Vec<ExportOrder>) needs { StudioHost, InkHost, bscore.Machine, std.tasks.Tasks } {
+    match move job {
+        .Load { path, anyway } => {
+            let t0 = std.perf.now_ns()
+            let ready = first is .Some((early, _)) && early == path
+            let loaded = if ready && std.mem.replace(mut first, .None) is .Some((_, x)) { x.read } else { try load(path, s.prefs.imports, s.house.score) }
+            let t1 = std.perf.now_ns()
+            match move loaded {
+                .Ok((score, file, audio)) => {
+                    let bad = score.check()
+                    if !bad.is_empty() && !hidden && !anyway {
+                        StudioHost.alert("File “${file_name(path)}” is corrupted", "This file contains errors that could cause $APP_NAME to malfunction.\n\n${faults_text(bad)}", "Open anyway\nCancel", 4)
+                        s.doubted.push(path)
+                        return
+                    }
+                    let id = s.add_doc(path, file_title(path), move score)
+                    s.docs[s.active].take_mix(move audio)
+                    s.docs[s.active].stored = move file
+                    if !hidden && is_project(path) && (std.sys.Fs.exists(autosave_path(path)) ?? false) {
+                        s.docs[s.active].rescue = true
+                        s.recovering.push(id)
+                        StudioHost.alert("“${file_title(path)}” has changes that were not saved. Do you want to restore them?", "They were kept automatically before the app closed unexpectedly.", "Restore\nDiscard them", 3)
+                    }
+                    if s.trace { std.sys.Stdio.eprintln("load: ${(t1 - t0) / 1000} µs") }
+                }
+                .Err(e) => s.jobs.push(.Error { title: "Cannot read file “${file_title(path)}”", text: e.text })
+            }
+        }
+        .AskOpen => StudioHost.open_panel(OPEN_TYPES, s.open_from(home()))
+        .ReadTemplates => {
+            let all = read_templates(resource("assets/templates"), s.prefs.folders.at(.Templates, home()))
+            if std.mem.replace(mut s.wizard, .None) is .Some(w) {
+                w.templates.fill(move all)
+                w.form.date = std.time.format_date(day_of(std.sys.Clock.wall()))
+                s.wizard = .Some(move w)
+            }
+        }
+        .MakeFrom { path, form } => s.make_from(path, form)
+        .AskStyle => StudioHost.open_panel("mss", s.prefs.folders.at(.Styles, home()))
+        .AskFolder { of } => if s.settings is .Some(f) { StudioHost.folder_panel(f.draft.folders.at(of, home())) }
+        .ReadHouse { tell } => {
+            let files = s.prefs.house.clone()
+            let read: Vec<Vec<u8>> = []
+            let chords: Vec<(str, Vec<u8>)> = []
+            for path in [files.score, files.parts] {
+                let sheet: Option<Vec<u8>> = if path.is_empty() { .None } else { try std.sys.Fs.read(path) }
+                read.push(sheet ?? [])
+                for x in bscore.chord_files_of(read[read.len() - 1], ms_score.Style.new()) { chords.push(x.clone()) }
+            }
+            s.take_house(read[0], read[1], tell, chords)
+        }
+        .ReadTiles => s.read_tiles()
+        .AskKit => StudioHost.open_panel("drm", "")
+        .AskPalette => StudioHost.open_panel("mpal", "")
+        .LoadPalette { path } => {
+            let file: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            s.load_palettes(path, file ?? [])
+        }
+        .ReadSounds { strip } => s.ask_sounds(strip, sound_fonts(bscore.sound_bank(), ms_synth.font_files(s.prefs.folders.at(.SoundFonts, home()))))
+        .PopMenu { rows, x, y } => StudioHost.menu_pop(rows, x, y)
+        .AskPicture => StudioHost.open_panel(ms_edit.PICTURE_TYPES, "")
+        .LoadPicture { path, at } => {
+            let file: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            if file is .Some(x) { if at is .Some(p) { s.land_picture(path, x, p) } else { s.add_picture(path, x) } } else { s.jobs.push(.Error { title: "The picture could not be loaded.", text: "“${file_title(path)}” could not be opened." }) }
+        }
+        .ReadChords { doc } => if s.find_doc(doc) is .Some(ix) { bscore.add_part_chords(mut s.docs[ix].editor.doc) }
+        .LoadStyle { path } => {
+            let sheet: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            if sheet is .Some(x) {
+                if s.active < s.docs.len() { s.take_style(path, x, bscore.chord_files_of(x, s.docs[s.active].editor.s().style.clone())) }
+            } else { s.jobs.push(.Error { title: "The style file could not be loaded.", text: "“${file_title(path)}” could not be opened." }) }
+        }
+        .LoadKit { path } => {
+            let file: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            s.take_kit(path, file ?? [])
+        }
+        .AskSave { path, purpose } => {
+            let (types, tag): (str, u64) = match purpose {
+                .SaveAs => (SAVE_TYPES.clone(), 0)
+                .Copy => (SAVE_TYPES.clone(), 1)
+                .Export => (std.path.extension(path) ?? "", 2)
+                .Style => ("mss", 3)
+                .Selection => (SAVE_TYPES.clone(), 4)
+                .Kit => ("drm", 5)
+                .Palette => ("mpal", 6)
+            }
+            StudioHost.save_panel(s.prefs.folders.place(path, purpose, home()), types, tag)
+        }
+        .Write { doc, path, purpose: .Style } => if s.find_doc(doc) is .Some(ix) {
+            let written = try write(path, ms_mscx.write_mss(s.docs[ix].editor.s().style))
+            if written is .Err(e) { s.jobs.push(.Error { title: "The style file could not be saved.", text: e.message() }) }
+        }
+        .Write { path, purpose: .Kit, .. } => if s.dialog is .Some(d) && d.form is .Kit { form } {
+            let written = try write(path, ms_mscx.write_drm(form.kit))
+            if written is .Err(e) { s.jobs.push(.Error { title: "The drumset file could not be saved.", text: e.message() }) }
+        }
+        .Write { path, purpose: .Palette, .. } => {
+            let made = try s.palette_file()
+            match move made {
+                .Ok(.Some((data, left))) => {
+                    let written = try write(path, data)
+                    if written is .Err(e) { s.jobs.push(.Error { title: "The palette could not be saved.", text: e.message() }) }
+                    else if left > 0 { s.jobs.push(.Error { title: "“${file_title(path)}” is not complete", text: "$left of its cells can’t be kept in a file." }) }
+                }
+                .Ok(.None) => {}
+                .Err(_) => s.jobs.push(.Error { title: "The palette could not be saved.", text: "Its file could not be made." })
+            }
+        }
+        .Write { doc, path, purpose: .Selection } => if s.find_doc(doc) is .Some(ix) {
+            let written = try save_selection(s.docs[ix], path)
+            if written is .Ok(.NoRoom) { s.jobs.push(no_room(path)) }
+            if written is .Err(e) { s.jobs.push(.Error { title: "Cannot save file “${file_title(path)}”", text: e.message() }) }
+        }
+        .Write { doc, path, purpose } => if s.find_doc(doc) is .Some(ix) {
+            s.take_stored(true)
+            let written = try save(mut s.docs[ix], path)
+            match written {
+                .Ok(.Written { path, lost }) => {
+                    s.saved(ix, path, purpose)
+                    if !lost.is_empty() { s.jobs.push(.Error { title: "“${file_title(path)}” is not complete", text: "This version cannot save all that is in the score. Left out: $lost." }) }
+                }
+                .Ok(.Kept { lost }) => {
+                    s.stay()
+                    s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "This version cannot save all that is in the file: $lost. To keep the original, save the score under another name." })
+                }
+                .Ok(.Unsure) => {
+                    s.stay()
+                    s.jobs.push(.Error { title: "“${file_title(path)}” was not saved", text: "It could not be checked that nothing would be lost, so the file there was left as it is. Save the score under a new name." })
+                }
+                .Ok(.NoRoom) => {
+                    s.stay()
+                    s.jobs.push(no_room(path))
+                }
+                .Err(e) => {
+                    s.stay()
+                    s.jobs.push(.Error { title: "Cannot save file “${file_title(path)}”", text: e.message() })
+                }
+            }
+        }
+        .Autosave => for ix in 0..s.docs.len() {
+            if !s.docs[ix].unkept || !is_project(s.docs[ix].path) { continue }
+            if s.docs[ix].rescue && !set_aside(autosave_path(s.docs[ix].path)) { continue }
+            s.docs[ix].rescue = false
+            let done = try autosave(mut s.docs[ix])
+            match done {
+                .Ok(_) => {
+                    s.docs[ix].unkept = false
+                    s.docs[ix].autosaved = true
+                }
+                .Err(e) => std.sys.Stdio.eprintln("cannot save “${s.docs[ix].title}” automatically: ${e.message()}")
+            }
+        }
+        .Recover { doc } => if s.find_doc(doc) is .Some(ix) {
+            let path = s.docs[ix].path.clone()
+            let found = try recover(path)
+            match move found {
+                .Ok((book, data)) => s.put_recovered(ix, move book, move data)
+                .Err(e) => s.jobs.push(.Error { title: "Cannot restore the changes to “${file_title(path)}”", text: "${e.message()} They are kept in “${autosave_path(path)}”." })
+            }
+        }
+        .Forget { path } => { let _ = try std.sys.Fs.remove(autosave_path(path)) }
+        .Export { replace } => if std.mem.replace(mut s.exporting, .None) is .Some(form) {
+            s.sending = form.title.clone()
+            let order = ExportOrder { form: move form, set: s.export_set, replace }
+            if hidden { s.finish_export(order.carry_out() { _ => true }) } else { orders.push(move order) }
+        }
+        .AskReplace { path } => StudioHost.alert("A file named “${file_name(path)}” already exists. Do you want to replace it, and any other files of this export?", "Replacing them overwrites their contents.", "Replace\nCancel", 2)
+        .Print { doc } => if s.find_doc(doc) is .Some(ix) {
+            let title = s.docs[ix].print_title()
+            let book = s.docs[ix].editor.doc.clone()
+            printable(mut book)
+            let pdf = try bscore.encode_pdfs(title, [book.scores[s.docs[ix].editor.view.cur].clone()], bscore.ExportOptions { transparent: true })
+            match pdf {
+                .Ok(pdf) => if StudioHost.print(pdf, title) == 0 { s.jobs.push(.Error { title: "Cannot print “$title”", text: "Its pages could not be made." }) }
+                .Err(e) => s.jobs.push(.Error { title: "Cannot print “$title”", text: e.message() })
+            }
+        }
+        .AskClose { title } => StudioHost.alert("Do you want to save changes to the score “$title” before closing?", "Your changes will be lost if you don’t save them.", "Save\nCancel\nDon’t save", 0)
+        .AskRevert => StudioHost.alert("Are you sure you want to revert to factory settings?", "This action will reset all your app preferences and delete all custom shortcuts. The list of recent scores will also be cleared.\n\nThis action will not delete any of your scores.", "Cancel\nRevert", 5)
+        .AskPart { delete } => StudioHost.alert("Are you sure you want to ${if delete { "delete" } else { "reset" }} this part?", "", "Yes\nNo", 6)
+        .Error { title, text } => if hidden { std.sys.Stdio.eprintln("$title: $text") } else { StudioHost.alert(title, text, "OK", 1) }
+        .AskRepeat => {
+            // Nobody is there to ask.
+            if hidden { s.repeat_measures(true) }
+            else { StudioHost.alert("Current contents of measures will be replaced", "Continue with inserting measure repeat?", "OK\nCancel", 7) }
+        }
+        .AskShelf { reset } => {
+            if reset { StudioHost.alert("Do you want to restore this palette to its default state? All changes to this palette will be lost.", "", "Yes\nNo", 9) }
+            else { StudioHost.alert("Do you want to hide this custom palette or permanently delete it?", "", "Hide\nDelete permanently\nCancel", 8) }
+        }
+        .Reveal { path } => if !hidden { StudioHost.reveal(path) }
+        .Url { url } => StudioHost.open_url(url)
+        .CopyText { text } => StudioHost.copy_text(text)
+        .PasteText => s.paste_text(clipboard())
+        .FullScreen => StudioHost.full_screen()
+    }
 }
 
 @derive(Show)
 struct LoadError { text: str }
 
-/// Reads a score, and what may have parts of it that are read later (`App.take_stored`).
 /// What `load` made of the score that is read while the window opens.
 struct FirstRead { read: Result<(ms_score.Score, Vec<u8>, Vec<u8>), LoadError> }
 
+/// Reads a score, and what may have parts of it that are read later (`App.take_stored`).
 fn load(path: str, how: Imports = Imports {}, base: Option<ms_score.Style> = .None) -> (ms_score.Score, Vec<u8>, Vec<u8>) needs { bscore.Desk, std.tasks.Tasks } fails { LoadError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail LoadError { text: "The file could not be opened." } }
     try {
@@ -826,7 +780,7 @@ test "backups go to a hidden folder next to the score" {
 }
 
 /// The engraving fonts: inside the app bundle, or in the checkout when run from it.
-priv fn font_dir() -> str needs { StudioHost, std.sys.Fs } {
+fn font_dir() -> str needs { StudioHost, std.sys.Fs } {
     let bundled = resource("fonts")
     if std.sys.Fs.exists(bundled) ?? false { bundled } else { resource("../../pkg/draw/fonts") }
 }
@@ -845,7 +799,7 @@ priv fn clipboard() -> str needs { StudioHost } {
 }
 
 /// Path of a file shipped with the app.
-priv fn resource(name: str) -> str needs { StudioHost } {
+fn resource(name: str) -> str needs { StudioHost } {
     let buf: Vec<u8> = std.Vec.filled(4096, 0)
     let n = StudioHost.resources(mut buf)
     std.path.join(std.text.from_utf8_lossy(buf.view_of()[..n]), name)
