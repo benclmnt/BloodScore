@@ -45,79 +45,6 @@ priv fn layer_format(input: u64, requested: u64) -> LayerFormat fails { Error } 
     }
 }
 
-// A polyphase Blackman-windowed sinc for the lower output rates. The
-// input ring always holds at least a complete coded frame and both wings.
-priv struct RateConverter {
-    input: u64
-    phases: Vec<f64> = []
-    divisor: u64 = 1
-    samples: [f32; 8192] = [0.0; 8192]
-    read: u64 = 0
-}
-
-priv fn RateConverter.new(input: u64, rate: u64) -> RateConverter {
-    let c = RateConverter { input }
-    if input == rate { return c }
-    let divisor = input
-    let rem = rate
-    while rem != 0 {
-        let next = divisor % rem
-        divisor = rem
-        rem = next
-    }
-    c.divisor = divisor
-    let ratio = rate.to_f64() / input.to_f64()
-    for phase in 0..(rate / divisor) {
-        let total = 0.0
-        for i in 0..32 {
-            let t = i.to_f64() - 15.0 - (phase * divisor).to_f64() / rate.to_f64()
-            let angle = std.f64.PI * t / 16.0
-            let x = std.f64.PI * t * ratio
-            let sinc = if x == 0.0 { 1.0 } else { x.sin() / x }
-            let weight = sinc * (0.42 + 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos())
-            total += weight
-            c.phases.push(weight)
-        }
-        for i in 0..32 { c.phases[32 * phase + i] /= total }
-    }
-    c
-}
-
-priv fn RateConverter.fill(mut c: RateConverter, mut p: Playback, frames: u64, rate: u64, start: u64, mut stereo: [f32]) {
-    // The hybrid bank contributes 481+576 samples of delay including the
-    // decoder. Pad by 48 for LAME's ENCDELAY + 529 = 1105 sample alignment.
-    let pad = if start == 0 { 48 } else { 0 }
-    let first = start + pad - 48
-    let end = start + stereo.len() / 2 - 48
-    if c.input == rate {
-        if first < frames { p.mix(mut stereo[2 * pad..2 * (pad + std.num.min(end, frames) - first)]) }
-        return
-    }
-    let need = std.num.min(frames, end * c.input / rate + 17)
-    while c.read < need {
-        let at = c.read % 4096
-        let n = std.num.min(4096 - at, need - c.read)
-        for i in (2 * at)..(2 * (at + n)) { c.samples[i] = 0.0 }
-        p.mix(mut c.samples[2 * at..2 * (at + n)])
-        c.read += n
-    }
-    for i in first..end {
-        let sample = i * c.input / rate
-        let phase = (i * c.input % rate) / c.divisor
-        let l = 0.0
-        let r = 0.0
-        for j in 0..32 {
-            if sample + j < 15 || sample + j - 15 >= frames { continue }
-            let at = 2 * ((sample + j - 15) % 4096)
-            let w = c.phases[phase * 32 + j]
-            l += c.samples[at].to_f64() * w
-            r += c.samples[at + 1].to_f64() * w
-        }
-        stereo[2 * (pad + i - first)] = l.to_f32()
-        stereo[2 * (pad + i - first) + 1] = r.to_f32()
-    }
-}
-
 priv struct LayerEncoder {
     analysis: LayerAnalysis = LayerAnalysis.new()
     left: LayerHistory = LayerHistory {}
@@ -216,16 +143,17 @@ priv fn LayerFormat.begin(f: LayerFormat, count: u64) -> LayerBits {
 pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions, kbps: u64, go: (u64, u64) -> bool) -> Vec<u8> fails { Error, ms_midi.Error } {
     let f = layer_format(options.rate.to_u64(), kbps)?
     let (playback, frames) = bank.play_score(score, options)?
-    let converter = RateConverter.new(options.rate.to_u64(), f.rate)
+    // The hybrid bank contributes 481+576 samples of delay including the
+    // decoder. Pad by 48 for LAME's ENCDELAY + 529 = 1105 sample alignment.
+    let converter = RateConverter.new(options.rate.to_u64(), f.rate, 48)
     let encoder = LayerEncoder.new(f)
     let count = f.frames(frames, converter.input)
     let out = f.begin(count)
     for i in 0..count {
         let pcm: [f32; 2304] = [0.0; 2304]
-        converter.fill(mut playback, frames, f.rate, i * f.frame, mut pcm[0..2*f.frame])
+        let done = converter.fill(mut playback, frames, i * f.frame, mut pcm[0..2*f.frame])
         for i in 0..(2 * f.frame) { pcm[i] *= f.scale }
         encoder.frame(f, pcm, mut out)
-        let done = std.num.min(frames, ((i + 1) * f.frame - 48) * converter.input / f.rate)
         if !go(done, frames) { fail Error.Stopped }
     }
     std.bytes.Bytes.into_vec(move out.bytes)
