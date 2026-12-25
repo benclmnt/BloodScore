@@ -10,7 +10,7 @@
 # runner.js it runs.
 # Edits MuseScore itself crashes on are skipped. Where an edit leaves MuseScore's score as it was, nobody says whether
 # MuseScore refused it, did nothing or doesn't know it: if ours is unchanged too, or refused, the pair counts as NOOP
-# and not as passed. Exit 0 only if there are passes and no failures. Report: out/report-edits.txt (with -c, out/report-edits-CASE.txt); diffs: out/diff/edits/CASE/NAME.diff
+# and not as passed. Exit 0 only if there are passes, no failures and a verdict for every pair. Report: out/report-edits.txt (with -c, out/report-edits-CASE.txt); diffs: out/diff/edits/CASE/NAME.diff
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 CACHE="$REFERENCE/cache/edits"; CUR="$ROOT/out/cur/edits"; DIFF="$ROOT/out/diff/edits"; RUNNER="$ROOT/tools/edits/runner.js"
@@ -107,10 +107,17 @@ main() {
   done | sort | awk -v n="$every" 'NR % n == 0' > "$SPECS/asked"
   tr '\n' '\0' < "$SPECS/asked" | xargs -0 -n 1 -P "$jobs" "$0" --plain | sort > "$SPECS/scores"
   for a in "$SPECS"/*.edit; do basename "$a" .edit; done | xargs -n 1 -P "$jobs" "$0" --refs
-  python3 -I "$ROOT/tools/edits/pairs.py" "$SPECS" "$CACHE" "$REFERENCE/cache/mscx" "$CUR" "$DIFF" "$jobs" | sort -k2,3 > "$report"
+  # One verdict for each case and score, or the run says nothing.
+  local judged=0 want got
+  python3 -I "$ROOT/tools/edits/pairs.py" "$SPECS" "$CACHE" "$REFERENCE/cache/mscx" "$CUR" "$DIFF" "$jobs" > "$SPECS/verdicts" || judged=$?
+  sort -k2,3 "$SPECS/verdicts" > "$report"
+  want=$(($(ls "$SPECS"/*.edit | wc -l) * $(wc -l < "$SPECS/scores"))); got="$(($(grep -cE '^(PASS|FAIL|NOOP|SKIP) ' "$report")))"
   awk '{t[$2]++; if ($1 == "PASS") p[$2]++} END {for (c in t) printf "%-22s %4d of %4d\n", c, p[c], t[c]}' <(grep -vE '^(SKIP|NOOP)' "$report") | sort
   local fail pass; fail="$(grep -c ^FAIL "$report")"; pass="$(grep -c ^PASS "$report")"
   echo "edits: $pass passed, $fail failed, $(grep -c ^NOOP "$report") change nothing in either; $(($(wc -l < "$SPECS/asked") - $(wc -l < "$SPECS/scores"))) scores skipped, as their unedited save differs, and $(grep -c ^SKIP "$report") pairs MuseScore fails on (report: ${report#"$ROOT/"})"
+  if [ "$judged" != 0 ] || [ "$got" != "$want" ]; then
+    echo "compare-edits.sh: pairs.py ended with $judged after $got of $want pairs, so this is no result" >&2; return 1
+  fi
   [ "$pass" -gt 0 ] && [ "$fail" = 0 ]
 }
 main "$@"
