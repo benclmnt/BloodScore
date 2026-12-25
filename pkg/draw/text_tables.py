@@ -266,6 +266,11 @@ def chain_rules(sub):
                        [[g] for g in rule.LookAhead], rule.SubstLookupRecord)
 
 
+def mark_selector(index):
+    # Kinds 0..3 are unconditional (base, mark, filtered mark, ligature).
+    return 4 + index
+
+
 def contextual(font, idx, pack, hebrew=False):
     """Compile chained lookups for Roman numerals, beamed tempo text and Hebrew.
 
@@ -276,9 +281,14 @@ def contextual(font, idx, pack, hebrew=False):
     result = ''
     def serialize(rules):
         table, data = '', ''
+        # All members of a mark class can share the same context tests.
+        offsets = {}
         for first, row in sorted(rules.items()):
-            table += pack(first, 2) + pack(len(data), 3) + pack(len(row), 1)
-            data += ''.join(row)
+            block = ''.join(row)
+            if block not in offsets:
+                offsets[block] = len(data)
+                data += block
+            table += pack(first, 2) + pack(offsets[block], 3) + pack(len(row), 1)
         return pack(len(table) + len(data) + 5, 3) + pack(len(rules), 2) + table + data
 
     def add(first, back, inputs, ahead, count, payload):
@@ -291,9 +301,7 @@ def contextual(font, idx, pack, hebrew=False):
     if hebrew:
         # Times New Roman and Arial: the second ccmp lookup ligates a
         # vowel only before a covered glyph. Expand its nested LigatureSubst
-        # into exact inputs, retaining the outer lookahead. The subsequent
-        # SinglePos on holam has one backtrack and disjoint input coverage,
-        # so both can use a single table on the already composed buffer.
+        # into exact inputs, retaining the outer lookahead.
         rules = defaultdict(list)
         for lookup in lookups(font, 'GSUB', {'ccmp'}, {'hebr'}):
             if lookup.LookupType != 6:
@@ -309,25 +317,44 @@ def contextual(font, idx, pack, hebrew=False):
                             second, = lig.Component
                             if second in inputs[1]:
                                 add(first, back, [[first], [second]], ahead, 1, pack(idx[lig.LigGlyph], 2))
+        # GPOS sees the compacted GSUB buffer. Preserve lookup boundaries:
+        # an accent may select alternate base anchors and also be shifted
+        # by a later SinglePos. HarfBuzz zeroes GDEF mark advances afterward.
+        result = serialize(rules)
         for lookup in lookups(font, 'GPOS', {'mark'}, {'hebr'}):
             if lookup.LookupType != 8:
                 continue
+            rules = defaultdict(list)
             for sub in lookup.SubTable:
-                # Contextual accent stacking (multiple neighbours) uses
-                # separate anchor lookups, not a single consonant offset.
-                if sub.Format != 3 or len(sub.BacktrackCoverage) != 1 or sub.LookAheadCoverage:
+                assert sub.Format == 3
+                # Omit unencoded variants not reachable from our GSUB rows.
+                back, inputs, ahead = [[[g for g in c.glyphs if g in idx] for c in seq] for seq in
+                                       (sub.BacktrackCoverage, sub.InputCoverage, sub.LookAheadCoverage)]
+                if not all(back + inputs + ahead):
                     continue
                 record, = sub.PosLookupRecord
+                assert record.SequenceIndex == 0
                 nested, = font['GPOS'].table.LookupList.Lookup[record.LookupListIndex].SubTable
-                assert nested.LookupType == 1 and nested.Format == 1 and record.SequenceIndex == 0
-                back, = sub.BacktrackCoverage
-                inputs, = sub.InputCoverage
-                for first in inputs.glyphs:
-                    assert first in nested.Coverage.glyphs and idx[first] not in rules
-                    # HarfBuzz zeroes the advance of GDEF marks after GPOS.
+                for first in inputs[0]:
                     assert font['GDEF'].table.GlyphClassDef.classDefs[first] == 3
-                    add(first, [back.glyphs], [[first]], [], 0, pack(nested.Value.XPlacement + 2048, 2))
-        return serialize(rules) if rules else ''
+                    if nested.LookupType == 4:
+                        # Share the actual anchor classes with mark_tables.
+                        assert len(inputs) == 1
+                        add(first, back, inputs, ahead, mark_selector(record.LookupListIndex), '')
+                        continue
+                    i = nested.Coverage.glyphs.index(first)
+                    if nested.LookupType == 1:
+                        assert len(inputs) == 1 and nested.Format in (1, 2)
+                        value = nested.Value if nested.Format == 1 else nested.Value[i]
+                        shifts = [value.XPlacement]
+                    else:
+                        assert nested.LookupType == 2 and nested.Format == 1 and len(inputs) == 2
+                        pair, = nested.PairSet[i].PairValueRecord
+                        assert inputs[1] == [pair.SecondGlyph]
+                        shifts = [pair.Value1.XPlacement, pair.Value2.XPlacement]
+                    add(first, back, inputs, ahead, 0, ''.join(pack(x + 2048, 2) for x in shifts))
+            result += serialize(rules)
+        return result if len(result) > 5 else ''
 
     for lookup in lookups(font, 'GSUB', {'liga', 'calt'}):
         if lookup.LookupType == 4:  # direct ligatures are applied by next_glyph
@@ -530,10 +557,20 @@ def mark_tables(font, pack, signed):
     for i, tag in enumerate(MARK_SCRIPTS):
         for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, {tag}):
             masks[id(lookup)] |= 1 << i
+    def ordered():
+        for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, set(MARK_SCRIPTS)):
+            if lookup.LookupType != 8:
+                yield lookup, masks[id(lookup)], 0
+            elif masks[id(lookup)] & (1 << MARK_SCRIPTS.index('hebr')):
+                # One conditional MarkBase table per nested lookup, in
+                # place of its parent. The selector is set by hebrew_items.
+                for i in dict.fromkeys(r.LookupListIndex for s in lookup.SubTable for r in s.PosLookupRecord):
+                    child = font['GPOS'].table.LookupList.Lookup[i]
+                    if child.LookupType == 4:
+                        yield child, masks[id(lookup)], mark_selector(i)
+
     tables = []
-    for lookup in lookups(font, 'GPOS', {'mark', 'mkmk'}, set(MARK_SCRIPTS)):
-        if lookup.LookupType == 8:  # contextual positioning
-            continue
+    for lookup, mask, selector in ordered():
         assert lookup.LookupType in (4, 5, 6) and lookup.LookupFlag & 0xff in (0, 1, 7, 16)
         stacked = lookup.LookupType == 6
         filtered = bool(lookup.LookupFlag & 16)
@@ -565,7 +602,7 @@ def mark_tables(font, pack, signed):
                     coverage = font['GDEF'].table.MarkGlyphSetsDef.Coverage[lookup.MarkFilteringSet]
                     assert stacked and {g for g, _ in bases} == set(coverage.glyphs)
                 kind = 3 if ligature else 2 if filtered else int(stacked)
-                tables.append(pack(kind, 1) + pack(masks[id(lookup)], 1) + pack(len(marks), 2) + pack(len(bases), 2))
+                tables.append(pack(selector or kind, 1) + pack(mask, 1) + pack(len(marks), 2) + pack(len(bases), 2))
                 for group in (marks, bases):
                     items = sorted(group) if ligature and group is bases else sorted((font.getGlyphID(g), a) for g, a in group)
                     tables.append(''.join(pack(g, 3) + anchor(a) for g, a in items))
@@ -1094,6 +1131,9 @@ def generate(module, fonts, pack, signed):
         idx = {}
         for i, (_, g) in enumerate(entries):
             idx.setdefault(g, i)
+        # Only Unicode recomposition may cross intervening marks. The
+        # subsequent morx and ccmp ligatures require adjacent glyphs.
+        canonical = set(compositions) if hebrew and not hebrew_gpos else set()
         alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
         extra = set(liga.values()) | set(kana.values()) | set(compositions.values()) | set(alternates.values())
         features, first_split, skipping = ((), None, {}) if fallback else item_features(font, cmap)
@@ -1126,7 +1166,10 @@ def generate(module, fonts, pack, signed):
         # Key the substitution by metric rows: a ligature can be the
         # first input of a further lookup, even without a cmap entry.
         pairs = {(idx[cmap[a]], idx[cmap[b]]): idx[glyph] for (a, b), glyph in kana.items()}
-        pairs.update({(idx[a], idx[b]): idx[glyph] for (a, b), glyph in compositions.items() if a in idx and b in idx})
+        for (a, b), glyph in compositions.items():
+            if a in idx and b in idx:
+                assert idx[glyph] < 0x4000
+                pairs[idx[a], idx[b]] = idx[glyph] | (0x4000 if (a, b) in canonical else 0)
         # The high bit distinguishes a replacement mark from a ligature.
         pairs.update({(idx[a], idx[b]): 0x8000 | idx[glyph] for (a, b), glyph in alternates.items()})
         for (a, b), row in sorted(pairs.items()):
@@ -1219,6 +1262,8 @@ def generate(module, fonts, pack, signed):
             assert name not in ('Campania', 'Leland Text')
             context += f', marks: {len(blob)}'
             blob += marks
+        if not classes and bidi:
+            context += ', infer_marks: true'
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
@@ -1362,6 +1407,11 @@ def generate(module, fonts, pack, signed):
     lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     lines += script_runs(bidi_codes, pack)
+    # Nonspacing is a general category, not a combining class; some Mn
+    # have class zero. Include missing points too for GDEF synthesis.
+    for c in range(0x40000):
+        if unicodedata.category(chr(c)) == 'Mn':
+            combining[c] = 256 | combining.get(c, 0)
     classes = ''.join(pack(c, 3) + pack(v, 2) for c, v in sorted(combining.items()))
     lines.append(f'priv const COMBINING_CLASSES: str = r"{classes}"')
     parts = ''.join(pack(c, 3) + pack(a, 3) + pack(b, 3) for c, a, b in sorted(decompose))
