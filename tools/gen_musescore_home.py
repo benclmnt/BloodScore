@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Generate app/studio/fixtures/home: a home folder in which somebody has used MuseScore 4, for tests of what the studio takes
 over from it. The formats are MuseScore's, all the contents made up.   tools/gen_musescore_home.py"""
-import io, plistlib, struct, zipfile
+import io, json, plistlib, struct, zipfile
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parent.parent / "app/studio/fixtures/home"
@@ -73,6 +73,9 @@ put(SUPPORT / "workspaces/Mine.mws", zipped({
 <Palette name="Clefs"><type>Clef</type><gridWidth>33</gridWidth><gridHeight>60</gridHeight><mag>1</mag><visible>0</visible></Palette>
 </PaletteBox>
 """,
+    # Without the buttons for ties and slurs, as a version before them would have left it, and with one that is gone.
+    "ui_toolconfigs": json.dumps({"noteInput": {"items": [{"action": a, "show": s} for a, s in [
+        ("pad-rest", 1), ("", 1), ("", 1), ("note-input-by-note-name", 1), ("note-breve", 1), ("no-such-tool", 1), ("pad-note-4", 0), ("", 1), ("voice-1", 1), ("voice-3", 1)]]}}, indent=4),
 }))
 put(HOME / "Documents/MuseScore4/Templates/Mine.mscx", """<?xml version="1.0" encoding="UTF-8"?>
 <museScore version="4.70"><Score><Division>480</Division><metaTag name="workTitle">My own template</metaTag>
