@@ -1187,13 +1187,39 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
                 return layers.setdefault(tuple(ids), layer_base + len(layers))
         return ids[0] if len(ids) == 1 and strike(ids[0]) else 0
 
+    # An unpaired regional indicator or a keycap base with just VS16
+    # still uses the ARGB engine. CoreText rasterizes its glyf outline
+    # inside the same optical cell instead of looking up an sbix PNG.
+    regions = [chr(c) for c in range(0x1f1e6, 0x1f200)]
+    bases = '#*0123456789'
+    ink = defaultdict(list)
+    for ch in [*bases, *regions]:
+        name = font.getBestCmap()[ord(ch)]
+        gid = font.getGlyphID(name)
+        assert not strike(gid)
+        glyph = font['glyf'][name]
+        box = (glyph.xMin, glyph.yMin, glyph.xMax - glyph.xMin, glyph.yMax - glyph.yMin)
+        ink[box].append(gid)
+    yield f"priv const EMOJI_UNITS: f64 = {font['head'].unitsPerEm}.0"
+    yield 'priv fn emoji_outline(gid: u16) -> Option<ms_geom.Rect> {'
+    yield '    match gid {'
+    for box, ids in ink.items():
+        yield f'        {" | ".join(map(str, ids))} => .Some(ms_geom.Rect.new({", ".join(f"{n}.0" for n in box)})),'
+    yield '        _ => .None'
+    yield '    }'
+    yield '}'
+
     singles = []
     yield f"priv const EMOJI_SPACE: u16 = {font.getGlyphID(font.getBestCmap()[32])}"
     outlines = {0x20e3}  # enclosing keycap without emoji presentation
     for code in sorted(font.getBestCmap()):
+        char = chr(code)
+        if char in bases or char in regions:
+            gid = font.getGlyphID(font.getBestCmap()[code])
+            singles.append(pack(code, 3) + pack(gid, 2) + pack(3 if char in regions else 0, 1))
+            continue
         if code < 128 or code >= 0x40000:
             continue
-        char = chr(code)
         gid = bitmap(char + '\ufe0f', True)
         if not gid:
             assert not bitmap(char), hex(code)
@@ -1206,9 +1232,8 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
             outlines.add(code)
     yield f'priv const EMOJI_SINGLES: str = r"{"".join(singles)}"'
 
-    regions = [chr(c) for c in range(0x1f1e6, 0x1f200)]
     candidates = {a + b for a in regions for b in regions}
-    candidates.update(c + '\ufe0f\u20e3' for c in '#*0123456789')
+    candidates.update(c + '\ufe0f\u20e3' for c in bases)
     # Standard families have no corresponding glyph names: Apple maps
     # them to gender-neutral silhouettes. Include the UTS #51 input as
     # well as font-specific candidates, and let Qt decide support.

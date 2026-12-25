@@ -9,6 +9,18 @@ priv fn color_cell(size: f64, system: bool) -> (f64, ms_geom.Rect) {
     if system { ui_emoji_cell(size) } else { emoji_cell(size) }
 }
 
+// The ARGB engine also contains ordinary TrueType outlines. CoreText
+// scales them to the optical cell, shifting the baseline by the descent.
+priv fn color_ink(cell: ms_geom.Rect, ink: ms_geom.Rect) -> ms_geom.Rect {
+    let h = fixed(ink.h * cell.w / EMOJI_UNITS)
+    let w = fixed(ink.w * cell.w / EMOJI_UNITS)
+    // The normalized lower bearing is single precision. For regional
+    // indicators 31/800 rounds up, leaving the bottom just below 34.5
+    // at 400 ppem. Losing that 26.6 unit moves the glyph up a row.
+    let lower = (ink.y / EMOJI_UNITS).to_f32().to_f64()
+    ms_geom.Rect.new(fixed(cell.x + ink.x * cell.w / EMOJI_UNITS), fixed(cell.bottom() - lower * cell.w) - h, w, h)
+}
+
 // The UI and public faces share sbix data but can place the strike
 // in different columns of the padded bitmap at the same ppem.
 priv const UI_BITMAP: u64 = 1 << 32
@@ -67,10 +79,108 @@ priv fn FontBook.decode_bitmaps(mut book: FontBook, bytes: [u8], keys: [u64]) fa
             continue
         }
         let (_, box) = color_cell(((key >> 16) & 65535).to_f64(), key & UI_BITMAP != 0)
+        let id = (key & 65535).to_u16()
+        if emoji_outline(id) is .Some(ink) {
+            book.bitmaps.insert(key, outline_bitmap(face, id, box, ink)?)
+            continue
+        }
         let png = strike_png(table, face.glyph_count.to_u64(), key & 65535, box.w.ceil().to_u64())?
         let src = image.png_decode(png, image.Caps { max_pixels: 1048576 }, .Libpng) ?? fail FontError.Invalid
         book.bitmaps.insert(key, color_bitmap(move src, box)?)
     }
+}
+
+// CTFontDrawGlyphs fills the original conics, not QPainter's 26.6
+// polygon. Bisect until the midpoint differs from the chord by at most
+// 0.2 pixels on either axis. A bisection quarters the second difference.
+priv fn color_edges(path: Path, t: ms_geom.Transform) -> Vec<ms_geom.Line> {
+    let edges = Vec.new<ms_geom.Line>()
+    let pen = ms_geom.Point {}
+    let i: u64 = 0
+    while i < path.elements.len() {
+        let e = path.elements[i]
+        let p = t.map(e.pt)
+        if e.kind == 2 {
+            let b = ms_geom.Bezier.new(pen, p, t.map(path.elements[i + 1].pt), t.map(path.elements[i + 2].pt))
+            let d = b.p1.add(b.p4).sub(b.p2.add(b.p3)).mul(0.375)
+            let error = std.num.max(d.x.abs(), d.y.abs())
+            let count: u64 = 1
+            while error > 0.2 && count < 512 { count *= 2; error *= 0.25 }
+            for j in 1..=count {
+                let next = b.point_at(j.to_f64() / count.to_f64())
+                edges.push(ms_geom.Line { p1: pen, p2: next })
+                pen = next
+            }
+            i += 3
+        } else {
+            if e.kind == 1 { edges.push(ms_geom.Line { p1: pen, p2: p }) }
+            pen = p
+            i += 1
+        }
+    }
+    edges
+}
+
+// Integrate the edge inside one pixel row. At each column boundary
+// split the signed trapezoid between adjacent coverage deltas. Unlike
+// qgrayraster, Quartz does not snap the vertices to 26.6 or truncate
+// the intersection heights to eight bits before accumulation.
+priv fn color_row(mut delta: [f64], edge: ms_geom.Line, y: f64) {
+    let a = edge.p1
+    let b = edge.p2
+    let low = std.num.max(y, std.num.min(a.y, b.y))
+    let high = std.num.min(y + 1.0, std.num.max(a.y, b.y))
+    if low >= high { return }
+    let slope = (b.x - a.x) / (b.y - a.y)
+    let x0 = a.x + (low - a.y) * slope
+    let x1 = a.x + (high - a.y) * slope
+    let dy = if b.y > a.y { high - low } else { low - high }
+    let left = std.num.min(x0, x1)
+    let right = std.num.max(x0, x1)
+    let width = delta.len() - 1
+    if left >= width.to_f64() { return }
+    if right <= 0.0 { delta[0] += dy; return }
+    if left < 0.0 { delta[0] += dy * -left / (right - left) }
+    let first = std.num.max(0.0, left).to_u64()
+    let end = std.num.min(right.to_u64() + 1, width)
+    for x in first..end {
+        let u = std.num.max(x.to_f64(), left)
+        let v = std.num.min(x.to_f64() + 1.0, right)
+        let height = if right == left { dy } else { dy * (v - u) / (right - left) }
+        let part = height * ((u + v) * 0.5 - x.to_f64())
+        delta[x] += height - part
+        delta[x + 1] += part
+    }
+}
+
+// Rasterize the monochrome glyphs of the color face into the same
+// padded ARGB cache as sbix. Do not substitute a text face or embed
+// system glyph artwork in the generated metrics.
+priv fn outline_bitmap(face: FontFace, id: u16, cell: ms_geom.Rect, ink: ms_geom.Rect) -> Pixmap fails { FontError } {
+    let box = color_ink(cell, ink)
+    let w = box.w.ceil().to_u64() + 3
+    let h = box.h.ceil().to_u64() + 2
+    let scale = cell.w / EMOJI_UNITS
+    let path = face.outline(id)?
+    let t = ms_geom.Transform { m11: scale, m22: scale, dx: 1.0 - box.x.floor() + cell.x.round(),
+        dy: (1.0 - box.y + cell.bottom()).ceil() }
+    let edges = color_edges(path, t)
+    let delta = Vec.filled<f64>(w + 1, 0.0)
+    let rgba = Vec.filled<u8>(w * h * 4, 0)
+    for y in 0..h {
+        for edge in edges { color_row(mut delta, edge, y.to_f64()) }
+        let area = 0.0
+        for x in 0..w {
+            area += delta[x]
+            delta[x] = 0.0
+            rgba[(y * w + x) * 4 + 3] = std.num.min(255.0, area.abs() * 256.0).to_u8()
+        }
+        delta[w] = 0.0
+    }
+    // Raster painting uses the glyph bearing relative to the cell.
+    // QPaintEngine::drawTextItem instead draws at the item's top left.
+    let rect = ms_geom.Rect.new(box.x.floor() - cell.x.floor(), box.y.floor() - cell.y.floor(), w.to_f64(), h.to_f64())
+    Pixmap { rect, width: w.to_u32(), height: h.to_u32(), rgba: move rgba }
 }
 
 // Quartz's default magnification filter has sixteen fractional phases.
