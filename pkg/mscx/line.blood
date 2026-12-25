@@ -264,6 +264,26 @@ test "Read460 Keyboard_pedals: an implicit star becomes a rosette unless the end
     }
 }
 
+// Tapping owns these slurs directly, not through the score's spanner map.
+// Slot zero (above) is also the constructor default on pitched staves,
+// irrespective of which way an automatic slur ultimately curves.
+priv fn half_slur(s: ms_score.Score, tap: ms_score.ItemId, side: u16) -> ms_score.ItemId {
+    let child = s.first_child(tap)
+    while child.ok() {
+        if s.kind(child) == .TappingHalfSlur && s.item(child).sub == side { return child }
+        child = s.next(child)
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn read_half_slur(mut r: Reader, mut s: ms_score.Score, tap: ms_score.ItemId) fails { Error } {
+    let id = s.create(.TappingHalfSlur, s.track(tap))
+    read_item(mut r, mut s, id)?
+    let old = half_slur(s, tap, s.item(id).sub)
+    if old.ok() { s.remove(old) }
+    s.add(tap, id)
+}
+
 /// The part of a line in one system, if the user moved it: a child of the line.
 priv fn read_line_segment(mut r: Reader, mut s: ms_score.Score, line: ms_score.ItemId, tag: str) fails { Error } {
     let own = tag != "Segment"
@@ -373,14 +393,57 @@ priv fn system_line_initial(pid: ms_score.Pid) -> ms_score.PropVal {
     .None
 }
 
+// TappingLayout::updateHalfSlurs runs only for left-hand marks. TWrite
+// saves only slurs with modified segments, in upper/lower order.
+priv fn write_half_slurs(mut w: Writer, s: ms_score.Score, tap: ms_score.ItemId) {
+    let chord = s.parent(tap)
+    let active = s.item(tap).sub.to_u64() == ms_score.TappingHand.Left.index() && chord.ok() && s.kind(chord) == .Chord && line_laid_out(w, s, tap)
+    let tab = active && s.staff_type(s.staff_of(tap), s.tick(chord)).is_tab()
+    if active && s.lh_tapping_items(tab) == .Symbol { return }
+    for side in 0..2 {
+        if active && side == 1 && !s.double_tapping_slur(tab, s.chord_rest(chord).notes.to_u64()) { break }
+        let id = half_slur(s, tap, side.to_u16())
+        if !id.ok() { continue }
+        let hidden = !s.is_visible(id)
+        let c = s.first_child(id)
+        let no: u64 = 0
+        let opened = false
+        while c.ok() || active && no == 0 && hidden {
+            // Only segment zero is laid out. Its visibility comes from
+            // the slur even if the detached segment was read as hidden.
+            if hidden || modified_slur(s, c, active && no == 0) {
+                if !opened {
+                    w.start("TappingHalfSlur")
+                    w.flag("isHalfSlurAbove", side == 0)
+                    write_override(mut w, s, id, .Play)
+                    write_common(mut w, s, id)
+                    opened = true
+                }
+                if !c.ok() { write_hidden_slur_segment(mut w, s, id, no); break }
+                write_numbered_segment(mut w, s, c, no, true, 0)
+            }
+            c = s.next(c)
+            no += 1
+        }
+        if opened {
+            write_slur_style(mut w, s, id, tab)
+            w.end()
+        }
+    }
+}
+
+priv fn write_slur_style(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, tab: bool = false) {
+    if tab { w.tag("up", if s.item(id).sub == 0 { "up" } else { "down" }) }
+    else { write_override(mut w, s, id, .SlurDirection) }
+    write_override(mut w, s, id, .SlurStyleType)
+}
+
 /// Writes the settings of a line, and its parts that were moved.
 priv fn write_line_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     let kind = s.kind(id)
     if !kind.is_line() {
         write_line_segments(mut w, s, id, true)
-        write_override(mut w, s, id, .SlurDirection)
-        write_override(mut w, s, id, .SlurStyleType)
-        return
+        return write_slur_style(mut w, s, id)
     }
     // TWrite emits the concrete line's styled placement before TextLineBase
     // and SLine. Trill and Ottava do not write their styled offset.
@@ -627,8 +690,8 @@ priv const SLUR_GRIPS: [(ms_score.Pid, str); 4] = [
     (.SlurUoff1, "o1"), (.SlurUoff2, "o2"), (.SlurUoff3, "o3"), (.SlurUoff4, "o4"),
 ]
 
-priv fn modified_segment(s: ms_score.Score, c: ms_score.ItemId) -> bool {
-    if !s.is_visible(c) || s.is_set(c, .Autoplace) && !s.get_bool(c, .Autoplace) || s.is_set(c, .MinDistance) { return true }
+priv fn modified_segment(s: ms_score.Score, c: ms_score.ItemId, shown: bool = false) -> bool {
+    if !shown && !s.is_visible(c) || s.is_set(c, .Autoplace) && !s.get_bool(c, .Autoplace) || s.is_set(c, .MinDistance) { return true }
     // SpannerSegment::isUserModified tests both grips under the
     // first grip's style flag. An off2 alone leaves OFFSET styled.
     let explicit = s.is_set(c, .Offset)
@@ -638,8 +701,8 @@ priv fn modified_segment(s: ms_score.Score, c: ms_score.ItemId) -> bool {
 
 // SlurTieSegment::isUserModified tests the grip values, not the presence
 // of o1–o4 tags. Older files explicitly saved untouched zero grips.
-priv fn modified_slur(s: ms_score.Score, c: ms_score.ItemId) -> bool {
-    if modified_segment(s, c) || s.color(c) != ms_score.BLACK { return true }
+priv fn modified_slur(s: ms_score.Score, c: ms_score.ItemId, shown: bool = false) -> bool {
+    if modified_segment(s, c, shown) || s.color(c) != ms_score.BLACK { return true }
     for (pid, _) in SLUR_GRIPS { if !s.get_point(c, pid).is_null() { return true } }
     false
 }
@@ -751,16 +814,23 @@ priv fn write_saved_segment(mut w: Writer, s: ms_score.Score, c: ms_score.ItemId
     finish_line_segment(mut w, s, c)
 }
 
-priv fn write_numbered_segment(mut w: Writer, s: ms_score.Score, c: ms_score.ItemId, no: u64, hidden: bool, letters: u64) {
+priv fn write_hidden_slur_segment(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, no: u64) {
+    w.start_attr(if s.kind(id) == .TappingHalfSlur { "TappingHalfSlurSegment" } else { "SlurSegment" }, "no", "$no")
+    write_fragment_eid(mut w, s, id, no)
+    write_appearance(mut w, s, id, .None)
+    w.end()
+}
+
+priv fn write_numbered_segment(mut w: Writer, s: ms_score.Score, c: ms_score.ItemId, no: u64, required: bool, letters: u64) {
     let lettered = letters > 0 && (s.first_child(c).ok() || !w.closed && writes_all_letters(s))
-    if !hidden && !lettered && !modified_slur(s, c) { return }
+    if !required && !lettered && !modified_slur(s, c) { return }
     w.start_attr(s.kind(c).name(), "no", "$no")
     for (pid, name) in SLUR_GRIPS {
         let grip = s.get_point(c, pid)
         if !grip.is_null() { write_value(mut w, name, .Point, .Point(grip)) }
     }
     if lettered { write_hopo_texts(mut w, s, s.parent(c), c, no, letters) }
-    write_common(mut w, s, c)
+    write_item_props(mut w, s, c, s.is_set(c, .Offset) && !s.get_point(c, .Offset).is_null())
     w.end()
 }
 
@@ -802,10 +872,7 @@ priv fn write_line_segments(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
         c = s.next(c)
     }
     while no < count {
-        w.start_attr("SlurSegment", "no", "$no")
-        write_fragment_eid(mut w, s, id, no)
-        write_appearance(mut w, s, id, .None)
-        w.end()
+        write_hidden_slur_segment(mut w, s, id, no)
         no += 1
     }
 }
@@ -958,6 +1025,34 @@ test "TLayout::layoutLine: Triumph glissando inherits only the vertical displace
         let output = std.text.from_utf8(bytes)?
         assert output.contains("<Segment>") == (y != "0")
         if y != "0" { assert output.split("<offset x=\"0\" y=\"$y\"/>").len() == 3 }
+        assert write_mscx(read_mscx(bytes)?) == bytes
+    }
+}
+
+test "TappingLayout::updateHalfSlurs: dormant grips, paired TAB slurs and numbered segments" {
+    let first = "<TappingHalfSlur><SlurSegment><o1 x='1' y='2'/></SlurSegment></TappingHalfSlur>"
+    let upper = "<TappingHalfSlur><lineType>2</lineType><TappingHalfSlurSegment no='1'><o2 x='3' y='4'/></TappingHalfSlurSegment></TappingHalfSlur>"
+    let lower = "<TappingHalfSlur><isHalfSlurAbove>0</isHalfSlurAbove><TappingHalfSlurSegment><o4 x='5' y='6'/></TappingHalfSlurSegment></TappingHalfSlur>"
+    for (hand, staff, paired) in [("left", "<Staff/>", false), ("right", "<Staff/>", true), ("left", "<Staff><isStaffVisible>0</isStaffVisible></Staff>", true), ("left", "<Staff><StaffType group='tablature'><lines>6</lines></StaffType></Staff>", true)] {
+        let xml = mark_xml("4.70", "Tapping", "<hand>$hand</hand>$first$lower$upper").replace("<Staff/>", staff).replace("<Note>", "<Note><pitch>72</pitch></Note><Note>")
+        let s = read_mscx(xml)?
+        assert s.spanners.is_empty()
+        let bytes = write_mscx(s)
+        let output = std.text.from_utf8(bytes)?
+        assert output.contains("<TappingHalfSlurSegment no=\"1\">") && output.contains("<lineType>2</lineType>") && !output.contains("<o1 ")
+        assert output.contains("<isHalfSlurAbove>0</isHalfSlurAbove>") == paired && output.contains("<o4 ") == paired
+        assert output.contains("<up>up</up>") == staff.contains("tablature") && output.contains("<up>down</up>") == staff.contains("tablature")
+        assert write_mscx(read_mscx(bytes)?) == bytes
+    }
+}
+
+test "TappingHalfSlur: layout creates a hidden segment and resets local visibility, but not a grip" {
+    let hidden = "<visible>0</visible>"
+    let part = "<TappingHalfSlurSegment>$hidden</TappingHalfSlurSegment>"
+    for (fields, saved) in [(hidden, true), (part, false), ("<lineType>1</lineType>", false), ("<TappingHalfSlurSegment><offset x='1' y='0'/></TappingHalfSlurSegment>", true)] {
+        let xml = mark_xml("4.70", "Tapping", "<hand>left</hand><TappingHalfSlur>$fields</TappingHalfSlur>")
+        let bytes = write_mscx(read_mscx(xml)?)
+        assert std.text.from_utf8(bytes)?.contains("<TappingHalfSlurSegment no=\"0\">") == saved
         assert write_mscx(read_mscx(bytes)?) == bytes
     }
 }
