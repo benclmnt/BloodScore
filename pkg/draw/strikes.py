@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Generate grayscale strikes from the bundled fonts on macOS.
 
     uv run --with PySide6-Essentials==6.10.2 pkg/draw/strikes.py

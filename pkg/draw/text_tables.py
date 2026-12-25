@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """Compile immutable Qt design metrics, kern pairs and standard ligatures.
 Called by generate_smufl.py; fonts from EngravingModule, the app and macOS.
 """

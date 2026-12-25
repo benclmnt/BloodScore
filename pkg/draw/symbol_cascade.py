@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Recover Studio's macOS symbol cascade for text_tables.py.
 
 QRawFont knows the glyph geometry, but not which family Studio selected.

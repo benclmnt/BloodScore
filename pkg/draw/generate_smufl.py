@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 # /// script
 # requires-python = ">=3.11"
 # dependencies = ["fonttools==4.69.1", "PySide6-Essentials==6.10.2"]
