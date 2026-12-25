@@ -156,8 +156,8 @@ def latin_accents(font, cmap):
 
 def latin_ligature_blocks(font, cmap, accents):
     # Each lookup runs over the whole item before the next starts.
-    # If an earlier match claims the second input to a later pair,
-    # leave the first glyph alone. Encode this as a longer prefix
+    # If an earlier match claims the last input to a later pair or
+    # triple, keep just the prefix. Encode this as a longer match
     # rather than making a second pass over all Latin text at runtime.
     active = list(lookups(font, 'GSUB', {'liga'}, {'latn'}))
     if not active or (len(active) < 2 and not accents):
@@ -169,12 +169,12 @@ def latin_ligature_blocks(font, cmap, accents):
     for lookup in active:
         seqs = [key for sub in lookup.SubTable for key, _ in encoded_ligatures(getattr(sub, 'ExtSubTable', sub), codes)]
         for seq in seqs:
-            if len(seq) == 2:
-                for suffix in earlier[seq[1]]:
-                    candidate = seq[:1] + suffix
-                    # Edwin ffi matches from the start; fffi needs f + ffi.
-                    if not any(candidate[:len(k)] == k for k in earlier[seq[0]]):
-                        yield candidate
+            for suffix in earlier[seq[-1]]:
+                candidate = seq[:-1] + suffix
+                # Edwin ffi matches from the start; fffi needs f + ffi.
+                if not any(candidate[:len(k)] == k for k in earlier[seq[0]]):
+                    assert len(seq) in (2, 3)
+                    yield candidate, seq[:-1]
         for seq in seqs:
             earlier[seq[0]].append(seq)
 
@@ -1513,8 +1513,11 @@ def generate(module, fonts, pack, signed):
         groups = defaultdict(list)
         rules = {seq: idx[glyph] for seq, glyph in liga.items()}
         if rules:
-            for seq in latin_ligature_blocks(font, cmap, accents):
-                rules[seq] = len(data)  # One past the last metric row: no substitution.
+            for seq, prefix in latin_ligature_blocks(font, cmap, accents):
+                # The glyph count is the no-substitution sentinel. Bit
+                # 15 selects a two-input ligature despite longer lookahead
+                # (FreeSerif ffi + accent leaves ff before accented i).
+                rules[seq] = len(data) if len(prefix) == 1 else 0x8000 | rules[prefix]
         for seq, row in sorted(rules.items(), key=lambda kv: -len(kv[0])):
             groups[seq[:2]].append((seq[2:], row))
         # Binary search two-codepoint prefixes; try longer continuations first.
