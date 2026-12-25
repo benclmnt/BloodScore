@@ -4,6 +4,8 @@ namespace ms_synth
 // energy of each packet independent of the preceding one (quant_bands.c).
 struct CeltBands {
     error: [f64; 42] = [0.0; 42]
+    boost: [i64; 21] = [0; 21]
+    trim: i64 = 5
     shape: [i64; 21] = [0; 21]
     fine: [i64; 21] = [0; 21]
     later: [bool; 21] = [false; 21]
@@ -38,7 +40,45 @@ priv fn OpusRange.laplace(mut e: OpusRange, band: u64, delta: i64) -> i64 {
     if delta < 0 { -i } else { i }
 }
 
+// RFC 6716 §4.3.3, in eighths of a bit. With stereo and LM=3 we
+// always have at least 16 bins, so the one-bit/bin clamp never binds.
+priv fn celt_quantum(j: u64) -> i64 { std.num.max(48, celt_width(j) * 16) }
+
+// Reserve extra shape precision for prominent notes below 6.8 kHz.
+// Compare log RMS per bin so wide noise bands don't win by size. The
+// two channels share one allocation: preserve a peak even if hard-panned.
+priv fn CeltBands.accents(mut bands: CeltBands) {
+    let level: [f64; 16] = [0.0; 16]
+    let peak = -28.0
+    let treble = -28.0
+    for j in 0..21 {
+        let rms = std.num.max(bands.error[2*j], bands.error[2*j+1]) + CELT_MEAN[j] - CELT_LOG[j].to_f64() / 16.0
+        if j < level.len() { level[j] = rms }
+        else { treble = std.num.max(treble, rms) }
+        peak = std.num.max(peak, rms)
+    }
+    // Avoid starving treble on bright attacks or dense chords. Start
+    // shifting bits down when the strongest treble band is 24 dB below
+    // the peak, reaching full emphasis at a 48 dB separation.
+    let room = std.num.clamp((peak - treble - 4.0) / 4.0, 0.0, 1.0)
+    bands.trim = 5 + (5.0 * room + 0.5).to_i64()
+    // Two bits/bin at the peak, taper to zero 24 dB down. Scale all
+    // requests together to leave room for quieter partials and treble.
+    let total = 0.0
+    for j in 0..level.len() {
+        level[j] = std.num.max(0.0, 4.0 + level[j] - peak) * 64.0 * celt_width(j).to_f64()
+        total += level[j]
+    }
+    let budget = CELT_BITS.to_f64() // one eighth of a packet, in eighth-bits
+    let scale = room * budget / std.num.max(budget, total)
+    for j in 0..level.len() {
+        let quantum = celt_quantum(j)
+        bands.boost[j] = quantum * (scale * level[j] / quantum.to_f64() + 0.5).to_i64()
+    }
+}
+
 fn CeltBands.coarse(mut bands: CeltBands, mut e: OpusRange) {
+    bands.accents()
     e.flag(false, 15) // non-silent
     e.flag(false, 1) // no pitch postfilter
     e.flag(false, 3) // long MDCT
@@ -53,26 +93,40 @@ fn CeltBands.coarse(mut bands: CeltBands, mut e: OpusRange) {
             prev[c] += q * (1.0 - 4915.0 / 32768.0)
         }
     }
-    // tf_decode: no time-frequency changes. Spread none, no boosts,
-    // neutral trim (spread_icdf[0], trim_icdf[5] in celt.h).
+    // No time-frequency changes or spreading.
     e.flag(false, 4)
     for _ in 1..21 { e.flag(false, 5) }
     e.encode(0, 7, 32)
-    for _ in 0..21 { e.flag(false, 6) }
-    e.encode(41, 87, 128)
+    // RFC 6716 §4.3.3: the first boost in each band reduces the
+    // signalling cost for subsequent bands.
+    let logp: i64 = 6
+    for j in 0..21 {
+        let steps = bands.boost[j] / celt_quantum(j)
+        e.flag(steps > 0, logp)
+        if steps > 0 {
+            logp = std.num.max(2, logp - 1)
+            for i in 1..=steps { e.flag(i < steps, 1) }
+        }
+    }
+    // RFC 6716 Table 58, cumulative counts for trim 5 through 10.
+    let cdf: [i64; 7] = [41,87,109,119,124,126,128]
+    let t = (bands.trim - 5).to_u64()
+    e.encode(cdf[t], cdf[t+1], 128)
 }
 
 priv fn celt_width(j: u64) -> i64 { (CELT_BAND[j+1] - CELT_BAND[j]).to_i64() }
 priv fn celt_cap(j: u64) -> i64 { (CELT_CAP[j] + 64) * celt_width(j) * 4 }
 priv fn celt_threshold(j: u64) -> i64 { std.num.max(16, 12 * celt_width(j)) }
 
-priv fn celt_vector(row: u64, j: u64) -> i64 {
+priv fn CeltBands.vector(bands: CeltBands, row: u64, j: u64) -> i64 {
     let bits = if row == 11 { celt_cap(j) } else { CELT_ALLOC[row * 21 + j] * celt_width(j) * 4 }
-    std.num.max(0, bits - 6 * celt_width(j) * (20 - j.to_i64()))
+    if bits == 0 { return 0 }
+    let tilt = 2 * (bands.trim - 5 - 3) * celt_width(j) * (20 - j.to_i64())
+    std.num.max(0, bits + tilt)
 }
 
-// clt_compute_allocation / interp_bits2pulses (rate.c). Without dynamic
-// boosts the two bisections are one search in 1/64 vector increments.
+// Add the boost before capping each interpolated allocation. The boost
+// is the same at either endpoint, so it doesn't affect the slope.
 priv fn CeltBands.interpolate(mut bands: CeltBands, step: u64) -> i64 {
     let row = step / 64
     let fraction = (step % 64).to_i64()
@@ -80,8 +134,8 @@ priv fn CeltBands.interpolate(mut bands: CeltBands, step: u64) -> i64 {
     let active = false
     for i in 0..21 {
         let j = 20 - i
-        let base = celt_vector(row, j)
-        let bits = base + (std.num.max(0, celt_vector(row + 1, j) - base) * fraction >> 6)
+        let base = bands.vector(row, j)
+        let bits = bands.boost[j] + base + (std.num.max(0, bands.vector(row + 1, j) - base) * fraction >> 6)
         if bits >= celt_threshold(j) { active = true }
         if !active { bits = if bits >= 16 { 16 } else { 0 } }
         bands.shape[j] = std.num.min(bits, celt_cap(j))
@@ -164,6 +218,24 @@ fn CeltBands.finalize(bands: CeltBands, mut e: OpusRange) {
             if bands.later[j] != later || bands.fine[j] >= 8 { continue }
             for i in (2*j)..(2*j+2) { e.raw(if bands.error[i] >= 0.0 { 1 } else { 0 }, 1) }
         }
+    }
+}
+
+test "Opus band boosts follow peaks on either channel and preserve the treble budget" {
+    for c in 0..2 {
+        let bands = CeltBands { error: [-28.0; 42] }
+        bands.error[4+c] = 6.0 - CELT_MEAN[2]
+        bands.error[6+c] = 1.0 - CELT_MEAN[3]
+        bands.accents()
+        assert bands.trim == 10 && bands.boost[2] == 5 * 48 && bands.boost[3] == 0
+        // A wide band with the same energy per bin needs more pulses.
+        bands.error[24+c] = 7.0 - CELT_MEAN[12]
+        bands.accents()
+        assert bands.boost[12] == 16 * 64
+        bands.error[36+c] = 6.0 - CELT_MEAN[18]
+        bands.accents()
+        assert bands.trim == 5
+        for boost in bands.boost { assert boost == 0 }
     }
 }
 
