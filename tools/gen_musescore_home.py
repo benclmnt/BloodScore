@@ -55,6 +55,7 @@ put(SUPPORT / "shortcuts.xml", """<?xml version="1.0" encoding="UTF-8"?>
   <SC><key>note-g</key></SC>
   <SC><key>action://notation/copy</key><std>9</std></SC>
   <SC><key>note-a</key><seq>B</seq></SC>
+  <SC><key>note-a</key><seq>A</seq></SC>
   <SC><key>no-such-action</key><seq>X</seq></SC>
 </Shortcuts>
 """)
