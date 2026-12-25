@@ -585,7 +585,7 @@ def script_runs(codes, pack):
     for c in sorted(codes.union(Scripts.RANGES)):
         name = script(c)
         ident = scripts.setdefault(name, len(scripts) + 1) if name in known else 0
-        assert ident < 128
+        assert ident < 127  # 127 is Qt's synthetic Script_Emoji
         if ident and script_horizontal_direction(name) == 'RTL':
             ident |= 128
         if ident and unicodedata.category(chr(c)).startswith('M'):
@@ -595,6 +595,7 @@ def script_runs(codes, pack):
             last = ident
     lines = [f'priv const SCRIPT_RUNS: str = r"{"".join(result)}"',
              'priv const SCRIPT_COMMON: u8 = 0',
+             'priv const SCRIPT_EMOJI: u8 = 127',
              f'priv const SCRIPT_LATIN: u8 = {scripts["Latn"]}',
              f'priv const SCRIPT_GREEK: u8 = {scripts["Grek"]}',
              f'priv const SCRIPT_CYRILLIC: u8 = {scripts["Cyrl"]}',
@@ -1129,21 +1130,55 @@ def bundled_faces(module, fonts):
             yield TTFont(file)['name'].getBestFamilyName(), '', '', file
 
 
-def emoji_cells(raw, font):
+def emoji_cells(raw, font, pack):
     # CoreText fits the entire strike into a square. Small pixel sizes
     # have optical tracking and an enlarged cell, shared by all emoji.
     gid = font.getGlyphID(font.getBestCmap()[0x1f3b5])
     units = font['head'].unitsPerEm
     ratio = -raw.boundingRect(gid).y() / units
+    # Missing-family cascades use the UI member of the same TTC. It
+    # shares the bitmap and baseline but adds optical side bearings.
+    request = QFont('Missing UI Probe')
+    request.setPixelSize(units)
+    layout = QTextLayout('🎵', request)
+    layout.beginLayout()
+    layout.createLine()
+    layout.endLayout()
+    run, = layout.glyphRuns()
+    ui = run.rawFont()
+    assert ui.familyName() == '.Apple Color Emoji UI' and ui.pixelSize() == units
+    advance_units = int(ui.advancesForGlyphIndexes([gid])[0].x())
+    left_units = int(ui.boundingRect(gid).x())
+    ui_rows = []
     rows = []
     for size in range(1, 257):
         raw.setPixelSize(size)
         box = raw.boundingRect(gid)
         advance = raw.advancesForGlyphIndexes([gid])[0].x()
         assert box.width() == box.height()
+        ui.setPixelSize(size)
+        ui_box = ui.boundingRect(gid)
+        ui_advance = ui.advancesForGlyphIndexes([gid])[0].x()
+        assert ui_box.size() == box.size() and ui_box.y() == box.y()
+        if size < 160:
+            ui_rows.append(pack(int(ui_advance) - size, 1) + pack(round(ui_box.x() * 64), 2))
+        else:
+            assert ui_advance == (size * advance_units + units // 2) // units
+            assert ui_box.x() == (size * left_units * 64) // units / 64
         if (advance, box.x(), box.y(), box.width()) != (size, 0, -ratio * size, size):
             rows.append((size, advance, box.x(), box.y(), box.width()))
     raw.setPixelSize(units)
+    yield f'priv const UI_EMOJI_CELLS: str = r"{"".join(ui_rows)}"'
+    yield 'priv fn ui_emoji_cell(size: f64) -> (f64, ms_geom.Rect) {'
+    yield '    let (_, box) = emoji_cell(size)'
+    yield '    if size >= 1.0 && size <= (UI_EMOJI_CELLS.len() / 3).to_f64() {'
+    yield '        let p = (size.to_u64() - 1) * 3'
+    yield '        box.x = unpack(UI_EMOJI_CELLS, p + 1, 2).to_f64() / 64.0'
+    yield '        return (size + unpack(UI_EMOJI_CELLS, p, 1).to_f64(), box)'
+    yield '    }'
+    yield f'    box.x = fixed(size * {left_units}.0 / {units}.0)'
+    yield f'    ((size * {advance_units}.0 / {units}.0).round(), box)'
+    yield '}'
     yield 'priv fn emoji_cell(size: f64) -> (f64, ms_geom.Rect) {'
     yield '    match size.to_u64() {'
     for size, advance, x, y, width in rows:
@@ -1383,7 +1418,7 @@ def generate(module, fonts, pack, signed):
             request.setPixelSize(units)
             raw = QRawFont.fromFont(request)
             assert raw.familyName() == name and raw.pixelSize() == units
-            lines += emoji_cells(raw, font)
+            lines += emoji_cells(raw, font, pack)
         elif file.suffix == '.ttc':
             # QRawFont has no member selector. Extract just this member
             # for the design-unit metrics, keeping the original glyph ids.
