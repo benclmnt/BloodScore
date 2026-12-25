@@ -50,6 +50,7 @@ priv struct TapeEdge { x0: i32, y0: i32, x1: i32, y1: i32 }
 
 /// What a page paints. Edges that come back to where they began are a ring, which covers nothing to the right of its box.
 struct Tape {
+    word_limit: u64 = MAX_TAPE_WORDS
     ops: Vec<TapeOp> = []
     rings: Vec<TapeRing> = []
     edges: Vec<TapeEdge> = []
@@ -94,6 +95,14 @@ fn Tape.clear(mut t: Tape) {
     t.op = TapeBox {}
 }
 
+// Cap the geometry while recording, not only when binning: a page can
+// contain arbitrarily many individually small fills. Include the records
+// still owed by end_ring and fill when admitting each visible edge.
+priv fn Tape.room(mut t: Tape, words: u64) -> bool {
+    if t.storage_words() + words > t.word_limit { t.unfit = true }
+    !t.unfit
+}
+
 /// Codes of different places add up to 0 only by chance.
 @overflow(wrap)
 priv fn place_code(p: (i32, i32)) -> u64 {
@@ -127,6 +136,7 @@ fn Tape.edge(mut t: Tape, a: ms_geom.Point, b: ms_geom.Point, height: u64) {
         // Each edge contributes at most 2^17 signed units to a pixel or
         // its first difference. Bound the sum, not just a single edge.
         if t.edges.len() - t.op_edge >= 16383 { t.unfit = true; return }
+        if !t.room(EDGE_WORDS + RING_WORDS + OP_WORDS) { return }
         t.edges.push(TapeEdge { x0: p.0, y0: p.1, x1: q.0, y1: q.1 })
         t.ring = t.ring.join(TapeBox { x0: std.num.min(p.0, q.0) >> 6, x1: (std.num.max(p.0, q.0) >> 6) + 1, y0: top >> 6, y1: (bottom + 63) >> 6 })
     }
@@ -169,14 +179,15 @@ fn Tape.push_op(mut t: Tape, kind: u32, color: u32, first: u64, count: u64, box:
 
 /// A box in 65536ths of a pixel.
 fn Tape.rect(mut t: Tape, x0: u64, y0: u64, x1: u64, y1: u64, color: u32) {
-    if t.unfit { return }
+    if !t.room(4 + OP_WORDS) { return }
     let first = t.words.len()
     for x in [x0, y0, x1, y1] { t.words.push(x.to_i32()) }
     t.push_op(FILL_RECT, color, first, 4, TapeBox { x0: (x0 >> 16).to_i32(), x1: ((x1 + 65535) >> 16).to_i32(), y0: (y0 >> 16).to_i32(), y1: ((y1 + 65535) >> 16).to_i32() })
 }
 
-fn Tape.quad(mut t: Tape, sides: [LineEdge], top: ms_geom.Point, bottom: ms_geom.Point, left: ms_geom.Point, right: ms_geom.Point, color: u32) {
-    if t.unfit { return }
+fn Tape.quad(mut t: Tape, sides: [LineEdge; 4], top: ms_geom.Point, bottom: ms_geom.Point, left: ms_geom.Point, right: ms_geom.Point, color: u32) {
+    let count = 6 * sides.len()
+    if !t.room(count + OP_WORDS) { return }
     let first = t.words.len()
     for e in sides {
         for x in [e.top, e.bottom, e.row, e.x, e.slope, e.inverse] {
@@ -192,7 +203,7 @@ fn Tape.quad(mut t: Tape, sides: [LineEdge], top: ms_geom.Point, bottom: ms_geom
         t.unfit = true
         return
     }
-    t.push_op(FILL_QUAD, color, first, 24, TapeBox { x0: lo.to_i32(), x1: hi.to_i32(), y0: top.y.floor().to_i32(), y1: bottom.y.ceil().to_i32() })
+    t.push_op(FILL_QUAD, color, first, count, TapeBox { x0: lo.to_i32(), x1: hi.to_i32(), y0: top.y.floor().to_i32(), y1: bottom.y.ceil().to_i32() })
 }
 
 priv fn TapeBox.tiles(b: TapeBox, width: u64, height: u64) -> (u64, u64, u64, u64) {
@@ -217,7 +228,7 @@ fn Tape.bin(mut t: Tape, width: u64, height: u64) -> bool {
         let (x0, x1, y0, y1) = op.box.tiles(width, height)
         entries += (x1 - x0) * (y1 - y0)
     }
-    if t.storage_words() + n + 2 + entries > MAX_TAPE_WORDS { return false }
+    if t.storage_words() + n + 2 + entries > t.word_limit { return false }
     t.starts.reserve(n + 2)
     t.lists.reserve(entries)
     for _ in 0..n + 2 { t.starts.push(0) }
@@ -310,6 +321,50 @@ test "GPU tape bounds the signed area of a whole winding fill" {
         t.fill(BLACK, true)
         assert t.unfit == (count >= 8192)
         assert t.edges.len() < 16384
+    }
+}
+
+test "GPU tape budgets the pending ring and fill while recording" {
+    let a = ms_geom.Point.new(1.0, 0.0)
+    let b = ms_geom.Point.new(2.0, 1.0)
+    let c = ms_geom.Point.new(0.0, 1.0)
+    let size = HEADER_WORDS + OP_WORDS + 2 * (RING_WORDS + 2 * EDGE_WORDS)
+    for limit in [size, size - 1] {
+        let t = Tape { word_limit: limit }
+        for _ in 0..2 {
+            t.edge(a, b, 1)
+            t.edge(b, c, 1)
+            t.edge(c, a, 1)
+        }
+        t.fill(BLACK, true)
+        assert t.unfit == (limit < size)
+        assert t.storage_words() <= limit
+        if !t.unfit { assert t.storage_words() == size && t.rings.len() == 2 }
+        let before = std.perf.heap_allocs()
+        let side = line_edge(a, b)
+        t.quad([side, side, side, side], a, b, c, b, BLACK)
+        assert t.unfit && t.words.is_empty() && std.perf.heap_allocs() == before
+    }
+}
+
+test "GPU tape stops recording at its budget and repaints the entire page on CPU" {
+    let p = Painter.new("pngwriter")
+    p.set_pen(Pen { style: 0 })
+    p.set_brush(Brush { color: BLACK })
+    for i in 0..20 {
+        let x = i.to_f64()
+        p.draw_polygon([ms_geom.Point.new(x, 0.0), ms_geom.Point.new(x + 1.0, 0.0),
+                        ms_geom.Point.new(x + 1.0, 1.0), ms_geom.Point.new(x, 1.0)], 1)
+    }
+    let opt = PngOptions { width: 20.0, height: 1.0 }
+    let want = p.png(opt, mut FontBook.new())?
+    let slot = PageBuffer.new(PageBufferSize.for_pages([opt.clone()])?)
+    slot.raster.tape.word_limit = HEADER_WORDS + 2 * (4 + OP_WORDS)
+    provide { gpu.Gpu.Sim } {
+        slot.paint_gpu(p, opt)?
+        assert slot.data() == want && gpu.SimGpuTape.op_count() == 0
+        assert slot.raster.tape.unfit && slot.raster.tape.ops.len() == 2
+        assert slot.raster.tape.words.len() == 8 && slot.raster.tape.starts.is_empty()
     }
 }
 
