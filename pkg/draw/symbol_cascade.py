@@ -38,12 +38,13 @@ KOREAN_UI = '.AppleKoreanFont-Regular'
 KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 UI_NAMES = {KOREAN_MEMBER: KOREAN_UI, '.HiraKakuInterface-W4': '.AppleJapaneseFont-Regular'}
 HEBREW = (range(0x591, 0x600),)
+LATIN_FORMS = (range(0xfb00, 0xfb07),)
 HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
 BLOCKS = sorted((*ALPHABETS, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1],
-                 range(0x3000, KANA.stop), COMPAT_JAMO, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
+                 range(0x3000, KANA.stop), COMPAT_JAMO, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -79,6 +80,10 @@ def probe(mscore, primary, blocks, categories):
     # Latin starter to isolate each mark from reordering and stacking.
     if blocks == DIACRITICS:
         text_input = 'Z' + 'Z'.join(symbols)
+    # Probe fi/fl before ff: opening Lucida Grande first would also
+    # resolve fi/fl there instead of Studio's Helvetica.
+    if blocks == LATIN_FORMS:
+        text_input = symbols[1:3] + symbols[0] + symbols[3:]
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for i, (family, bold, italic, _) in primary.items():
@@ -207,11 +212,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
     for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
                                (HEBREW, (*SIGNS, 'Lo', 'Mn')),
-                               (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
+                               (LATIN_FORMS, LETTERS), (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
                                (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),
                                ((KANA, WIDTH_FORMS), (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn')), ((COMPAT_JAMO,), ('Lo',))]:
         requests = primary
-        if blocks in (HEBREW_FORMS, ARABIC_FORMS):
+        if blocks in (LATIN_FORMS, HEBREW_FORMS, ARABIC_FORMS):
             # Bravura Text maps the entire presentation-form blocks to
             # blank glyphs, so there is no PDF ink to probe. It is also
             # Leland Text's direct substitution (EngravingModule).

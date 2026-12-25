@@ -928,11 +928,17 @@ def conic_winding(font, raw, pack, cmap):
             elif e.isCurveTo():
                 a = path.elementAt(i - 1)
                 controls[-1].append((round((3*e.x-a.x)/2), -round((3*e.y-a.y)/2)))
-        if len(controls) != g.numberOfContours:
-            continue
+        # A singleton has no direction. Its contour bit instead records
+        # a trailing move: CoreText keeps it in Lucida Grande, but not
+        # Helvetica. Qt coalesces adjacent moves (e.g. Lucida's ffi).
+        mask = 0
+        ends = g.endPtsOfContours
+        if (len(ends) > 1 and ends[-1] == ends[-2] + 1 and path.elementCount() > 1
+                and path.elementAt(path.elementCount() - 1).isMoveTo()):
+            mask = 1 << (len(ends) - 1)
         shift = font['hmtx'][name][1] - g.xMin
-        first = mask = 0
-        for i, end in enumerate(g.endPtsOfContours):
+        first = 0
+        for i, end in enumerate(ends if len(controls) == len(ends) else ()):
             original = [(g.coordinates[j][0] + shift, g.coordinates[j][1])
                         for j in range(first, end+1) if not g.flags[j] & 1]
             if original != controls[i] and original[::-1] == controls[i]:
@@ -1233,12 +1239,20 @@ def generate(module, fonts, pack, signed):
             bidi_codes.update(cmap)
         # HarfBuzz composes within an engine run, then applies ccmp. A
         # handakuten can select an unencoded glyph (e.g. nasal ka).
-        kana = {}
+        substitutions_by_code = {}
         if fallback and (0x3099 in cmap or 0x309a in cmap):
-            kana = {(a, b): cmap[c] for c, a, b in decompositions(cmap) if b in (0x3099, 0x309a)}
+            substitutions_by_code = {(a, b): cmap[c] for c, a, b in decompositions(cmap) if b in (0x3099, 0x309a)}
             for seq, glyph in ligatures(font, cmap, 'ccmp').items():
                 if len(seq) == 2 and seq[1] in (0x3099, 0x309a):
-                    kana.setdefault(seq, glyph)
+                    substitutions_by_code.setdefault(seq, glyph)
+        # Probe AAT's active Latin substitutions against the original
+        # cmap even if a restricted fallback lacks literal ligatures.
+        western = file.name == 'Helvetica.ttc'
+        if western:
+            for seq, glyph in ligatures(font, font.getBestCmap()).items():
+                if all(c in cmap for c in seq):
+                    assert len(seq) == 2
+                    substitutions_by_code[seq] = glyph
         hebrew = ident in outlines and 0x5d0 in cmap
         compositions = {}
         canonical = set()
@@ -1276,7 +1290,7 @@ def generate(module, fonts, pack, signed):
                     dotted = compositions[cmap[shin], cmap[dot]]
                     compositions[dotted, cmap[dagesh]] = cmap[combined]
         if 'CFF ' in font:
-            masks = contour_winding(font, raw, pack, [*cmap.values(), *kana.values()] if fallback else font.getGlyphOrder())
+            masks = contour_winding(font, raw, pack, [*cmap.values(), *substitutions_by_code.values()] if fallback else font.getGlyphOrder())
             if masks:
                 ps_name, = font['CFF '].cff.fontNames
                 winding.append((ps_name, font.reader.tables['CFF '].length, masks))
@@ -1306,7 +1320,6 @@ def generate(module, fonts, pack, signed):
         decompose.update(decompositions(cmap))
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         combining.update(classes_for_face)
-        western = file.name == 'Helvetica.ttc'
         if western:
             western_faces.append(ident)
         kern, consume = kern_pairs(font) if not fallback or western or korean_ui or postscript[-1] == HEBREW_UI else ([], set())
@@ -1324,7 +1337,7 @@ def generate(module, fonts, pack, signed):
         if hebrew and not hebrew_gpos:
             canonical.update(compositions)
         alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
-        extra = set(liga.values()) | set(kana.values()) | set(compositions.values()) | set(alternates.values())
+        extra = set(liga.values()) | set(substitutions_by_code.values()) | set(compositions.values()) | set(alternates.values())
         features, first_split, skipping = ((), None, {}) if fallback and not arabic_ui else item_features(font, cmap, arabic_ui)
         if arabic_ui:
             # Chaining includes unencoded glyph classes, across lookups.
@@ -1372,7 +1385,7 @@ def generate(module, fonts, pack, signed):
                       f'priv const ARABIC_GLYPHS: u64 = {len(font.getGlyphOrder())}']
         # Key the substitution by metric rows: a ligature can be the
         # first input of a further lookup, even without a cmap entry.
-        pairs = {(idx[cmap[a]], idx[cmap[b]]): idx[glyph] for (a, b), glyph in kana.items()}
+        pairs = {(idx[cmap[a]], idx[cmap[b]]): idx[glyph] for (a, b), glyph in substitutions_by_code.items()}
         for (a, b), glyph in compositions.items():
             if a in idx and b in idx:
                 assert idx[glyph] < 0x4000
