@@ -15,7 +15,7 @@ mkdir -p "$new/Contents/MacOS" "$res/sound"
 cd "$ROOT"
 blood build bscore.main -o "$new/Contents/MacOS/bscore" & cli=$!
 blood build studio.main -o "$new/Contents/MacOS/studio"
-wait "$cli"
+wait "$cli" || { echo "app.sh: bscore did not build, $app is as it was" >&2; exit 1; }
 cp -R app/studio/assets "$res/assets"
 cp -R pkg/draw/fonts "$res/fonts"
 cp "$share/sound/MS Basic.sf3" "$share/sound/MS Basic_License.md" "$res/sound/"
