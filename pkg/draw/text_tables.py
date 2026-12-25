@@ -1579,7 +1579,7 @@ def generate(module, fonts, pack, signed):
     lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
               'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {',
               '    if code < 128 { return ascii_fallback(primary, code) }',
-              '    if (code >= 0x300 && code < 0x370) || (code >= 0xe000 && code < 0xff00) {',
+              '    if (code >= 0x300 && code < 0x370) || (code >= 0xe000 && code < 0xff00) || (code >= 0x1d100 && code < 0x1d200) {',
               '        let substitute: u8 = match primary / 4 {']
     for i, target in substitutions.items():
         lines.append(f'            {i} => {target},')
