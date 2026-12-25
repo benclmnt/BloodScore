@@ -1143,9 +1143,9 @@ def bundled_faces(module, fonts):
 
 
 def emoji_glyphs(font, pack, paths, members, presentations, emoji):
-    """Compile Qt's presentation choices and Apple's single-strike morx
-    substitutions. Glyph names supply candidates, never the result: e.g.
-    two regional indicators must actually shape to one bitmap in Qt.
+    """Compile Qt's presentation choices and Apple's morx substitutions.
+    The font can map many sequences to the same glyph, or draw a pair
+    of complementary images at the same position for a single cluster.
     """
     request = QFont('Arial')
     request.setPixelSize(200)
@@ -1160,6 +1160,19 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         layout.endLayout()
         return layout.glyphRuns()
 
+    def strike(gid):
+        a, b = struct.unpack_from('>II', sbix, largest + 4 + 4 * gid)
+        if a == b:
+            return False
+        # Only admit formats supported by the strike decoder. A 'flip'
+        # record for a right-facing variant is not itself a PNG.
+        return sbix[largest+a:largest+a+8] == b'\0\0\0\0png '
+
+    layers = {}
+    layer_base = 1 << 12  # two packed characters per real gid
+    assert font['maxp'].numGlyphs <= layer_base
+    yield f'priv const EMOJI_LAYER_BASE: u16 = {layer_base}'
+
     def bitmap(text, allow_selector=False):
         runs = shape(text)
         families = ('Apple Color Emoji', '.Apple Color Emoji UI')
@@ -1168,16 +1181,11 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         if len(runs) != 1 or runs[0].rawFont().familyName() not in families:
             return 0
         ids = runs[0].glyphIndexes()
-        if len(ids) != 1:
-            return 0
-        gid, = ids
-        # The font also has monochrome glyf outlines (e.g. bare digits
-        # and unpaired regional indicators), not square sbix images.
-        a, b = struct.unpack_from('>II', sbix, largest + 4 + 4 * gid)
-        if a == b:
-            return 0
-        assert sbix[largest+a:largest+a+8] == b'\0\0\0\0png '
-        return gid
+        if len(ids) == 2 and all(map(strike, ids)):
+            a, b = runs[0].positions()
+            if a == b:
+                return layers.setdefault(tuple(ids), layer_base + len(layers))
+        return ids[0] if len(ids) == 1 and strike(ids[0]) else 0
 
     singles = []
     yield f"priv const EMOJI_SPACE: u16 = {font.getGlyphID(font.getBestCmap()[32])}"
@@ -1201,6 +1209,11 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
     regions = [chr(c) for c in range(0x1f1e6, 0x1f200)]
     candidates = {a + b for a in regions for b in regions}
     candidates.update(c + '\ufe0f\u20e3' for c in '#*0123456789')
+    # Standard families have no corresponding glyph names: Apple maps
+    # them to gender-neutral silhouettes. Include the UTS #51 input as
+    # well as font-specific candidates, and let Qt decide support.
+    standard = Path(__file__).with_name('emoji-zwj.txt').read_text(encoding='utf-8')
+    candidates.update(s for s in standard.splitlines() if s and not s.startswith('#'))
     for name in font.getGlyphOrder():
         match = re.fullmatch(r'(u[0-9A-F]+(?:_u[0-9A-F]+)*)(?:\.([0-5]))?(?:\.([MW]))?', name)
         if not match:
@@ -1215,18 +1228,25 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         seq = '\u200d'.join(parts)
         if len(seq) > 1:
             candidates.add(seq)
-    # Each node is a sorted run of (scalar, terminal gid, child run,
+    # Each node is a sorted run of (scalar, terminal gid or layer pair, child run,
     # child count). Keep the longest complete match on partial input.
     root = {}
     for seq in sorted(candidates):
         gid = bitmap(seq)
         if not gid:
             continue
+        # The matcher skips optional presentation selectors except on
+        # keycaps, where Qt requires VS16 to select the ligature.
+        if '\u200d' in seq:
+            seq = seq.replace('\ufe0f', '')
         node = root
         for c in seq:
             edge = node.setdefault(ord(c), [0, {}])
             node = edge[1]
+        assert edge[0] in (0, gid)
         edge[0] = gid
+    pairs = ''.join(pack(a, 2) + pack(b, 2) for a, b in layers)
+    yield f'priv const EMOJI_LAYERS: str = r"{pairs}"'
     rows = []
 
     def emit(node):
@@ -1234,7 +1254,7 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         rows.extend([None] * len(node))
         for i, (code, (gid, children)) in enumerate(sorted(node.items())):
             offset = emit(children) if children else 0
-            rows[start+i] = pack(code, 3) + pack(gid, 2) + pack(offset, 2) + pack(len(children), 1)
+            rows[start+i] = pack(code, 3) + pack(gid, 3) + pack(offset, 2) + pack(len(children), 1)
         return start
 
     emit(root)
