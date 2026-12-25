@@ -27,7 +27,9 @@ DIACRITICS = (range(0x300, 0x370),)
 DIGITS = range(0x30, 0x3a)
 ASCII_SIGNS = (range(0x21, 0x30), range(0x3a, 0x41), range(0x5b, 0x61), range(0x7b, 0x7f))
 ARABIC_VOWELS = range(0x64b, 0x660)
-ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES, *DIACRITICS[0], *DIGITS, *ARABIC_VOWELS, *(c for r in ASCII_SIGNS for c in r))
+HEBREW_POINTS = range(0x591, 0x5c8)
+ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS, HEBREW_POINTS)
+ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
@@ -85,7 +87,7 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
     # without opening a fallback engine before the points are resolved.
     if blocks == DIACRITICS:
         text_input = '\ue1d7' + '\ue1d7'.join(symbols) + script_anchor
-    if blocks == (ARABIC_VOWELS,):
+    if blocks in ((ARABIC_VOWELS,), (HEBREW_POINTS,)):
         # Set the script *before* a point with its own script property.
         text_input = script_anchor + '\ue1d7' + '\ue1d7'.join(symbols)
     # Probe fi/fl before ff: opening Lucida Grande first would also
@@ -258,9 +260,12 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # provide the slash, decimal separator and time delimiter.
             for i, row in probe(mscore, music, [[letter], DIGITS, *ASCII_SIGNS], ('Lo', 'Nd', *SIGNS)):
                 rows[i].update((c, names) for c, names in row.items() if c in ASCII)
-        if script in ('HEBREW', 'GREEK', 'CYRILLIC', 'HANGUL', 'HAN'):
-            for i, row in probe(mscore, primary, (ARABIC_VOWELS,), ('Mn',), chr(letter)):
-                rows[i].update((c, names) for c, names in row.items() if c in ARABIC_VOWELS)
+        if script in ('ARABIC', 'HEBREW', 'GREEK', 'CYRILLIC', 'HANGUL', 'HAN'):
+            # A second digit doesn't reset the script. E.g. in 1ࣥ2֑
+            # the Hebrew point still uses the Arabic fallback list.
+            group = HEBREW_POINTS if script == 'ARABIC' else ARABIC_VOWELS
+            for i, row in probe(mscore, primary, (group,), ('Mn',), chr(letter)):
+                rows[i].update((c, names) for c, names in row.items() if c in group)
         script_items[script] = rows
     # A bundled face can itself be a fallback (Finale Broadway Text uses
     # MuseJazz Text for ♩). Reuse that face's existing cmap and paths.
@@ -466,7 +471,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
     lines.append('priv fn item_symbol(code: u32) -> u64 {')
-    for group in (MUSIC_SIGNS, SPACE_WIDTHS, DIACRITICS[0], DIGITS, ARABIC_VOWELS, *ASCII_SIGNS):
+    for group in ITEM_GROUPS:
+        if group == SPACES:
+            group = SPACE_WIDTHS
         lo = hex(group.start)
         lines.append(f'    if code >= {lo} && code < {hex(group.stop)} {{ return (code - {lo}).to_u64() + {ITEM_SYMBOLS.index(group.start)} }}')
     lines.append('    match code {')
