@@ -313,7 +313,10 @@ void studio_alert(const uint8_t *title, uint64_t title_len, const uint8_t *text,
         uint8_t m[2] = { (uint8_t)tag, (uint8_t)(r - NSAlertFirstButtonReturn) };
         studio_post(MSG_ALERT, m, 2);
     };
-    if (NSApp.keyWindow) [a beginSheetModalForWindow:NSApp.keyWindow completionHandler:done];
+    // On its own it would hold up the loop, and with that the files that came with the launch.
+    NSWindow *on = NSApp.keyWindow ?: NSApp.mainWindow;
+    for (NSWindow *w in NSApp.windows) if (!on && w.visible && w.canBecomeMainWindow) on = w;
+    if (on) [a beginSheetModalForWindow:on completionHandler:done];
     else done([a runModal]);
 }
 
@@ -321,10 +324,11 @@ void studio_open_url(const uint8_t *url, uint64_t len) { [NSWorkspace.sharedWork
 
 static UTType *type_of(NSString *ext) { return [UTType typeWithFilenameExtension:ext]; }
 
-// Whether files with the first of these space-separated extensions could open in this app but do so in another. Not for a
-// program without a bundle, which none can open in.
+// Whether files with the first of these space-separated extensions could open in this app but do so in another; 2 as long as
+// nobody works with the app, to ask again later. Not for a program without a bundle, which none can open in.
 uint64_t studio_opens_elsewhere(const uint8_t *exts, uint64_t len) {
     @autoreleasepool {
+        if (!NSApp.keyWindow) return 2;
         NSURL *me = NSBundle.mainBundle.bundleURL;
         if (![me.pathExtension isEqualToString:@"app"]) return 0;
         UTType *type = type_of([str(exts, len) componentsSeparatedByString:@" "].firstObject);

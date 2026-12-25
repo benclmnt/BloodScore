@@ -126,6 +126,9 @@ notarize() { # what to send, what to staple
 sign -i "$id.bscore" "$new/Contents/MacOS/bscore"
 sign "$new"
 codesign --verify --strict --deep "$new"
+# It opens a score, or the app that is there stays.
+try="$(find "$new/Contents/Resources/assets/templates" -name '*.msc[zx]' | sort | head -1)"
+"$new/Contents/MacOS/studio" --shot "$work/try.png" "$try" && [ -s "$work/try.png" ] || { echo "app.sh: the app can't show $try, $app is as it was" >&2; exit 1; }
 if [ -n "${NOTARY_PROFILE:-}" ]; then ditto -c -k --keepParent "$new" "$work/app.zip"; fi
 notarize "$work/app.zip" "$new"
 
