@@ -89,11 +89,13 @@ pub struct Composer {
     stems: StemStyle
     /// Where repeats and jumps go on.
     jumps: Vec<ms_score.Jump>
+    /// Staff events erased when a saved announcement is removed.
+    removed_keys: Map<ms_score.ItemId, ms_score.ItemId> = Map.new()
 }
 
 /// `s` with its timeline up to date. `padding` is the style whose distances between elements count.
-pub fn Composer.new(s: ms_score.Score, padding: ms_score.Style) -> Composer {
-    Composer { en: Engraver.new(s, padding), stems: StemStyle.new(s.style), jumps: s.jumps_played() }
+pub fn Composer.new(s: ms_score.Score, padding: ms_score.Style, flow: Vec<Flow> = []) -> Composer {
+    Composer { en: Engraver.new(s, padding), stems: StemStyle.new(s.style), jumps: s.jumps_played(), removed_keys: removed_key_events(s, flow) }
 }
 
 fn plain_seg(ty: ms_score.SegType, rtick: ms_score.Fraction, item: ms_score.ItemId) -> Seg {
@@ -290,12 +292,17 @@ fn Composer.add_key(co: Composer, s: ms_score.Score, mut bar: Bar, seg: u32, sta
         nearest = k.seg
     }
     let sig = ms_score.KeySig { key: 0, concert: 0 }
-    if ms_score.at_index(s.staves[staff].keys, key.at) is .Some(k) { sig = s.key_sigs[s.at(s.staves[staff].keys[k].value)].clone() }
-    let spec = KeySpec { item: key.item, key: s.key(staff, key.at), sig, before: s.key(staff, key.before), naturals: key.naturals, clef: clef_ty }
-    if ms_score.at_index(s.staves[staff].keys, key.before) is .Some(k) {
-        let old = s.at(s.staves[staff].keys[k].value)
+    // Only addHeaderKeySig copies the effective event into the item. A
+    // change in the middle of the system still draws its original signs.
+    let current = s.key_sig(staff, key.at)
+    if g.header { current = co.removed_keys.lookup(current) ?? current }
+    if current.ok() { sig = s.key_sigs[s.at(current)].clone() }
+    let previous = co.prior_key(s, staff, key.before)
+    let spec = KeySpec { item: key.item, key: sig.key, sig, before: key_number(s, previous), naturals: key.naturals, clef: clef_ty }
+    if previous.ok() && s.key_sigs[s.at(previous)].custom && ms_score.at_index(s.staves[staff].keys, key.before) is .Some(k) {
+        let old = s.at(previous)
         // The naturals come from what was drawn of the old key: nothing if a multimeasure rest stands for its measure.
-        if s.key_sigs[old].custom && !s.measure(s.measure_at(s.staves[staff].keys[k].tick)).mmrest.ok() {
+        if !s.measure(s.measure_at(s.staves[staff].keys[k].tick)).mmrest.ok() {
             let clef = clef_at(s, staff, s.staves[staff].keys[k].tick)
             spec.canceled = .Some(OldKey { sig: s.key_sigs[old].clone(), clef })
         }
@@ -691,6 +698,45 @@ fn key_item(s: ms_score.Score, staff: u64, tick: ms_score.Fraction) -> ms_score.
     if ms_score.at_index(s.staves[staff].keys, tick) is .Some(i) { s.staves[staff].keys[i].value } else { ms_score.NO_ITEM }
 }
 
+fn key_number(s: ms_score.Score, id: ms_score.ItemId) -> i32 {
+    if id.ok() { s.key_sigs[s.at(id)].key } else { 0 }
+}
+
+fn Composer.prior_key(co: Composer, s: ms_score.Score, staff: u64, tick: ms_score.Fraction) -> ms_score.ItemId {
+    let id = s.key_sig(staff, tick)
+    co.removed_keys.lookup(id) ?? id
+}
+
+/// Segment::remove erases the staff key at the announcement's tick, even
+/// if the next measure has its own KeySig there. Candidate system ends
+/// are visited in score order, so later trailers see the surviving key.
+/// Only actual system headers copy it into the following item on save.
+priv fn removed_key_events(s: ms_score.Score, flow: [Flow]) -> Map<ms_score.ItemId, ms_score.ItemId> {
+    let removed: Map<ms_score.ItemId, ms_score.ItemId> = Map.new()
+    if flow.is_empty() || s.key_sigs.is_empty() || s.layout_mode is .Line || !s.style.bool(.GenCourtesyKeysig) { return removed }
+    if !s.segments.any({ g => g.ty == ms_score.SEG_KEY_SIG_ANNOUNCE }) { return removed }
+    let locked = false
+    for f in flow {
+        locked = (locked || f.lock_start) && !f.lock_end
+        if locked || f.frame || f.mmrest > 0 || f.no_break { continue }
+        let seg = s.find_segment(f.last, ms_score.SEG_KEY_SIG_ANNOUNCE, s.measure(f.last).ticks)
+        if !seg.ok() { continue }
+        let next = s.trailer_target(f.last)
+        if !next.ok() { continue }
+        let end = s.measure(next).tick
+        for staff in 0..s.staves.len() {
+            let own = s.el(seg, staff * ms_score.VOICES)
+            if !own.ok() || s.is_generated(own) || !s.is_pitched_staff(staff, end) { continue }
+            let current = s.key_sig(staff, end)
+            if !current.ok() || current == own || s.measure_of(current) != next { continue }
+            let before = s.key_sig(staff, end.sub(ms_score.FRACTION_EPS))
+            let prior = removed.lookup(before) ?? before
+            if !shows_courtesy(s, current) || key_number(s, prior) == key_number(s, current) { removed.insert(current, prior) }
+        }
+    }
+    removed
+}
+
 /// Whether two keys look the same (`KeySigEvent::operator==`).
 fn same_key(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> bool {
     if a == b { return true }
@@ -781,7 +827,7 @@ fn Composer.add_end(co: Composer, s: ms_score.Score, mut bar: Bar, d: Dress, flo
             if s.segment(g).ty == ms_score.SEG_TIME_SIG { time_seg = g }
         }
         for staff in 0..bar.staves {
-            if same_key(s, key_item(s, staff, end.sub(ms_score.FRACTION_EPS)), key_item(s, staff, end)) { continue }
+            if same_key(s, co.prior_key(s, staff, end.sub(ms_score.FRACTION_EPS)), key_item(s, staff, end)) { continue }
             if key_seg.ok() {
                 key_change = true
                 let e = s.el(key_seg, staff * ms_score.VOICES)
@@ -858,7 +904,7 @@ fn Composer.add_trailer(co: Composer, s: ms_score.Score, mut bar: Bar, next: ms_
         for staff in 0..bar.staves {
             let item = key_item(s, staff, next)
             let pitched = s.is_pitched_staff(staff, next)
-            if s.key(staff, before) == s.key(staff, next) || !pitched { continue }
+            if key_number(s, co.prior_key(s, staff, before)) == key_number(s, item) || !pitched { continue }
             // A stored announcement can itself supply the staff key. Only
             // a real KeySig segment decides whether it should be shown.
             if item.ok() && item != own_sig(s, own, staff) && (!shows_courtesy(s, item) || bar.has_change(s, item, staff)) { continue }
