@@ -23,6 +23,7 @@ def place(line):
     return f"{m[2]}  {function(line)}" if m else function(line)
 
 
+without = os.environ.get("WITHOUT", "")   # but not what this function does, e.g. `par_` for what runs on one thread
 own, whole, lines = collections.Counter(), collections.Counter(), collections.Counter()
 under, taken = os.environ.get("UNDER", ""), 0   # only what this function (part of its name) does
 for s in stacks:
@@ -31,6 +32,7 @@ for s in stacks:
         at = [i for i, f in enumerate(frames) if under in function(f)]
         if not at: continue
         frames = frames[:at[-1] + 1]
+    if without and any(without in function(f) for f in frames): continue
     taken += 1
     own[function(frames[0])] += 1
     whole.update({function(f) for f in frames})
