@@ -10,28 +10,58 @@ struct Tally { counts: Vec<u64> }
 
 priv fn Tally.new() -> Tally { Tally { counts: std.Vec.filled(KINDS, 0) } }
 
-/// Kinds that files leave out, as layout makes them (such as the pieces of a line), or write as something else or
+/// Kinds that files leave out, as layout makes them (such as the pieces of a line and the letters of a hammer-on), or write as something else or
 /// more than once. The clefs a staff begins with are only in old files.
 priv fn is_kept(k: ms_score.ElementType) -> bool {
     !(k is .Clef | .Part | .Staff | .Score | .Page | .System | .Measure | .Rest | .Mmrest | .Beam | .Stem | .StemSlash | .Hook | .Notedot | .Accidental)
-        && !(k is .Text | .Bracket | .BracketItem | .Tuplet | .MeasureNumber | .MmrestRange | .Parenthesis | .SystemDivider | .GuitarBendHold)
+        && !(k is .Text | .Bracket | .BracketItem | .Tuplet | .MeasureNumber | .MmrestRange | .Parenthesis | .SystemDivider | .GuitarBendHold | .HammerOnPullOffText)
         && !k.name().ends_with("Segment")
 }
 
-/// What a score holds.
+/// What a score holds. Undoing takes items out of it without a mark, so what counts is what its measures and lines lead to.
 fn tally(s: ms_score.Score) -> Tally {
     let out = Tally.new()
+    let listed: Vec<bool> = std.Vec.filled(s.items.len(), false)
+    for m in s.measures {
+        listed[m.index()] = true
+        let seg = if s.kind(m) is .Measure { s.measure(m).first_seg } else { ms_score.NO_ITEM }
+        while seg.ok() {
+            listed[seg.index()] = true
+            seg = s.segment(seg).next
+        }
+    }
+    for x in s.spanners { listed[x.index()] = true }
     for i in 0..s.items.len() {
         let id = ms_score.ItemId { raw: i.to_u32() }
-        let up = id
-        let dead = !s.alive(id)
-        while up.ok() && !dead {
-            dead = s.is_generated(up)
-            up = s.parent(up)
-        }
-        if !dead { out.counts[s.kind(id).to_int().to_u64()] += 1 }
+        // A slur put on the last note goes back to it. No file keeps that, and it is no reason to refuse to save.
+        if s.alive(id) && is_reached(s, listed, id) && !is_slur_to_itself(s, id) { out.counts[s.kind(id).to_int().to_u64()] += 1 }
     }
     out
+}
+
+/// Whether an item hangs on one of those `listed`, and nothing on the way is made by layout.
+priv fn is_reached(s: ms_score.Score, listed: [bool], id: ms_score.ItemId) -> bool {
+    let i = id
+    let there = false
+    while i.ok() {
+        if s.is_generated(i) { return false }
+        there = there || listed[i.index()]
+        if s.kind(i) is .Segment && !there { return false }
+        let up = s.parent(i)
+        // What stood on a staff whose adding was undone still says it is on the beat, but isn't in its place there.
+        if up.ok() && s.kind(up) is .Segment && s.kind(i).has_slot() && (s.track(i) >= s.ntracks() || s.el(up, s.track(i)) != i) { return false }
+        // Ties and the like are held by the notes they start at.
+        if !up.ok() && !there && s.kind(i).is_spanner() { up = s.spanner(i).start }
+        i = up
+    }
+    there
+}
+
+/// Whether a slur or hammer-on ends where it starts, but for one that goes on across a repeat (`TWrite::writeProperties`).
+priv fn is_slur_to_itself(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    if !s.kind(id).is_slur() { return false }
+    let x = s.spanner(id)
+    x.start.ok() && x.start == x.end && s.get_int(id, .PartialSpannerDirection) == ms_score.PartialSpannerDirection.None.to_int()
 }
 
 /// The kinds `after` has less of, for the user: "3 Slur, 1 FretDiagram".
@@ -96,4 +126,57 @@ test "slurs, lines and ties drawn in the app are saved, or said not to be" {
     for k in [ms_score.ElementType.Slur, ms_score.ElementType.Hairpin, ms_score.ElementType.Tie] {
         assert (again.counts[k.to_int().to_u64()] == 0) == left.text.contains(" ${k.name()}")
     }
+}
+
+test "a slur on the last note, which has no other to go to, doesn't keep the score from being saved" {
+    let e = editor_of(NewScore { instruments: ["flute"], measures: 1 }.build())
+    keys(mut e, ["note-input", "pad-note-1", "note-c", "action://notation/cancel"])
+    e.select_range(ms_score.FRACTION_ZERO, ms_score.Fraction.new(1, 1), 0, 1)
+    let note = ms_score.NO_ITEM
+    for i in 0..e.s().items.len() { if e.s().items[i].kind is .Note { note = ms_score.ItemId { raw: i.to_u32() } } }
+    e.select(note)
+    keys(mut e, ["add-slur"])
+    let slurs = [x for x in e.s().spanners if e.s().kind(x) is .Slur]
+    assert slurs.len() == 1 && e.s().spanner(slurs[0]).start == e.s().spanner(slurs[0]).end
+    let left = lost_in_saving(e.doc, provide { bscore.Machine } { ms_mscx.SaveMode.new(false)? })
+    assert left.sure && left.text.is_empty()
+}
+
+test "what was undone, or taken out with its time, is no loss in saving" {
+    let mode = provide { bscore.Machine } { ms_mscx.SaveMode.new(false)? }
+    for what in 0u64..3 {
+        let e = editor_of(NewScore { instruments: ["flute", "violin"], measures: 4, title: "Song" }.build())
+        let before = tally(e.s())
+        if what == 0 { e.run("Part") { mut e => { let _ = e.add_excerpt("Flute", [0]) } } }
+        else if what == 1 { e.run("Staff") { mut e => e.add_staff(0, ms_score.ClefPair {}) } }
+        else {
+            e.select_range(ms_score.FRACTION_ZERO, ms_score.Fraction.new(2, 1), 0, 2)
+            keys(mut e, ["time-delete"])
+        }
+        std.test.assert_eq("lost after $what", lost_in_saving(e.doc, mode).text, "")
+        e.undo()
+        let left = lost_in_saving(e.doc, mode)
+        std.test.assert_eq("lost after undoing $what", left.text, "")
+        assert left.sure && missing(before, tally(e.s())).is_empty()
+        e.redo()
+        assert lost_in_saving(e.doc, mode).text.is_empty()
+    }
+}
+
+test "letters of a hammer-on that go with its notes are no loss in saving" {
+    let e = editor_of(NewScore { instruments: ["flute"], measures: 2 }.build())
+    keys(mut e, ["note-input", "pad-note-4", "note-c", "note-d", "note-e", "action://notation/cancel"])
+    e.select_range(ms_score.FRACTION_ZERO, ms_score.Fraction.new(3, 4), 0, 1)
+    keys(mut e, ["hammer-on-pull-off"])
+    let line = ms_score.NO_ITEM
+    for x in e.s().spanners { if e.s().kind(x) is .HammerOnPullOff { line = x } }
+    assert line.ok()
+    // As read from a file where the user changed the second letter.
+    e.run("letters") { mut e =>
+        let piece = e.create(.HammerOnPullOffSegment, 0)
+        e.add(line, piece)
+        for _ in 0u64..3 { e.add(piece, e.create(.HammerOnPullOffText, 0)) }
+    }
+    let left = lost_in_saving(e.doc, provide { bscore.Machine } { ms_mscx.SaveMode.new(false)? })
+    std.test.assert_eq("lost", left.text, "")
 }
