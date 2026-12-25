@@ -1,4 +1,4 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Downbeat
 
-The white space in a drop of ink is a quaver. Its flag borrows the curve of the shoulder, and the tilted notehead makes the base heavy enough to stand on its own. Read the silhouette first, then find the music inside it.
+A single open notehead. The pen travels uphill, then sweeps back from the tip of the stem into a broad, heavy downstroke. The ink is still in motion when the beat lands.

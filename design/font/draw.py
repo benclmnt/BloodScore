@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: MIT
-# This generator is MIT. The emitted font files are released under SIL OFL 1.1 (OFL.txt).
+# SPDX-License-Identifier: OFL-1.1
 # BloodScore Display. Drawn upright in 1000 units, cap 740, music-stand feet at 0.
 # The inside of the round letters leans forward; flags come off the *back* of a stem.
 from fontTools.fontBuilder import FontBuilder
@@ -17,7 +16,8 @@ import string
 left='M10 0V24Q41 29 41 65V675Q41 711 10 716V740'
 foot='V65Q175 29 212 24V0Z'
 round_bowl='M213 -11C70 -11 17 107 17 357C17 611 82 751 219 751C360 751 415 634 415 384C415 125 350 -11 213 -11Z'
-counter='M203 40C256 40 267 267 267 479C267 623 260 700 228 700C176 700 165 484 165 259C165 111 172 40 203 40Z'
+# The white note: a very thin join would vanish at headline size. Open its stem at the shoulder.
+counter='M175 82C261 82 291 175 291 240V567C291 660 276 698 251 698C219 698 206 637 206 509V294C151 277 112 224 112 158C112 113 136 82 175 82Z'
 period='M78 -10C-21 -10 4 147 109 147C207 147 182 -10 78 -10Z'
 comma='M28 -112C92 -72 108 -5 83 -5C-15 -5 1 147 103 147C220 147 174 -60 40 -134Z'
 apost='M29 518C83 572 95 627 78 625C-6 614 4 750 96 750C196 750 170 591 43 501Z'
@@ -41,7 +41,7 @@ glyphs={
 'O':(432,round_bowl+counter),
 'P':(410,left+'H208C344 740 397 677 397 521C397 359 324 291 205 291H175'+foot+' M175 343H193C243 343 257 382 257 523C257 657 238 690 188 690H175Z'),
 'Q':(444,round_bowl+counter+' M193 8L263 16C329 -72 410 -75 458 -66L463 -90Q325 -207 193 8Z'),
-'R':(438,left+'H200C342 740 390 683 390 557C390 450 349 404 273 376V373C359 359 380 319 384 178C387 76 394 43 429 46V18C390 -12 307 -30 274 27C220 120 289 345 188 345H175'+foot+' M175 394H194C246 394 253 453 253 555C253 649 241 690 183 690H175Z'),
+'R':(438,left+'H200C342 740 390 683 390 557C390 450 349 404 273 376V373C366 361 387 310 379 215C372 137 369 112 391 112Q413 112 423 161L443 158C441 60 409 -11 340 -11C275 -11 243 41 249 130C259 285 276 345 188 345H175'+foot+' M175 394H194C246 394 253 453 253 555C253 649 241 690 183 690H175Z'),
 'S':(379,'M331 744L344 512H315C287 653 249 695 200 695C160 695 137 664 137 610C137 488 365 417 365 211C365 68 297 -11 194 -11C124 -11 95 32 73 32Q55 32 50 -1H24L14 259H44C73 107 125 45 183 45C219 45 247 76 247 132C247 283 20 334 20 546C20 674 82 751 183 751C246 751 264 714 284 714Q299 714 305 744Z'),
 'T':(385,'M5 740H380L384 492H358Q323 682 260 692V65Q260 29 301 24V0H84V24Q125 29 125 65V692Q62 682 27 492H1Z'),
 'U':(442,'M5 740H210V716Q174 711 174 675V196C174 92 192 56 242 56C303 56 329 108 329 218V648Q329 708 282 716V740H437V716Q391 703 391 648V223C391 65 338 -11 224 -11C86 -11 39 60 39 207V675Q39 711 5 716Z'),
@@ -101,7 +101,7 @@ for gn,ch in chars.items():
     metrics[gn]=(advance,round(bounds[0])+6 if bounds else 0)
 fb.setupCFF(ps,dict(FullName=name,FamilyName=name,Weight='Regular',Notice='Copyright 2026 The BloodScore Project Authors. SIL Open Font License 1.1.'),paths,{})
 fb.setupHorizontalMetrics(metrics);fb.setupHorizontalHeader(ascent=825,descent=-175)
-fb.setupNameTable(dict(familyName=name,styleName='Regular',uniqueFontIdentifier='BloodScore:Display:1.000',fullName=name,psName=ps,version='Version 1.000',copyright='Copyright 2026 The BloodScore Project Authors',licenseDescription='SIL Open Font License, Version 1.1.',licenseInfoURL='https://openfontlicense.org'))
+fb.setupNameTable(dict(familyName=name,styleName='Regular',uniqueFontIdentifier='BloodScore:Display:1.001',fullName=name,psName=ps,version='Version 1.001',copyright='Copyright 2026 The BloodScore Project Authors',licenseDescription='SIL Open Font License, Version 1.1.',licenseInfoURL='https://openfontlicense.org'))
 fb.setupOS2(sTypoAscender=825,sTypoDescender=-175,usWinAscent=825,usWinDescent=175,sCapHeight=740,sxHeight=562,usWeightClass=400)
 fb.setupPost()
 pairs={'AV':-59,'VA':-59,'AW':-48,'WA':-48,'AT':-48,'TA':-48,'AY':-65,'YA':-65,'LA':10,'LT':-43,'LV':-41,'LY':-54,'LO':-12,'TO':-19,'OT':-19,'YO':-20,'FA':-34,'PA':-32,'RA':-5,'OO':-10,'OC':-9,'CO':-13,'DO':-10,'DS':-6,'SC':-9,'OR':-9,'BL':-8,'VO':-15,'OV':-15,'RO':-9,'FO':-8,'WO':-10,'OW':-10,'TT':9,'RY':-14,'RT':-15,'XA':6,'TY':5,'AC':-14,'CA':-10,'OA':-12,'AO':-12,'VE':-9,'V.':-60,'T.':-50,'Y.':-60,'F.':-51,'P.':-45}
