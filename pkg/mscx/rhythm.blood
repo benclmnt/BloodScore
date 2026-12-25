@@ -19,6 +19,26 @@ test "TRead400 beam break names changed in 4.10" {
     assert beam_mode("begin32", 410) == .Begin32 && beam_mode("begin16", 470) == .Begin16
 }
 
+// DurationElement::actualTicks, checked before each division can narrow
+// a file value. Tuplets are sibling XML tags; unlike a nested XML subtree
+// their depth (also used recursively by the writer) isn't scanner-bounded.
+fn Reader.actual_ticks(r: Reader, s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Fraction fails { Error } {
+    let (ticks, parent) = if s.kind(id) == .Tuplet { (s.tuplet(id).ticks, s.tuplet(id).tuplet) }
+        else { (s.chord_rest(id).ticks, s.chord_rest(id).tuplet) }
+    let depth: u64 = 0
+    while parent.ok() {
+        if depth >= MAX_NESTING { fail r.invalid() }
+        let t = s.tuplet(parent)
+        ticks = ticks.checked_div(t.ratio) ?? fail r.invalid()
+        parent = t.tuplet
+        depth += 1
+    }
+    r.check_time(ticks)?
+    let actual = ticks.checked_div(s.time_stretch(s.staff_of(id), s.tick(id))) ?? fail r.invalid()
+    r.check_time(actual)?
+    actual
+}
+
 priv fn read_tuplet(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, ctx: StaffRead) -> ms_score.Tuplet fails { Error } {
     let t = ms_score.Tuplet { tick: ctx.tick.add(ctx.rtick), tuplet: ctx.tuplet }
     while r.child()? {
@@ -158,7 +178,7 @@ priv fn read_tuplet_number(mut r: Reader, mut s: ms_score.Score, id: ms_score.It
 
 // ReadContext::checkTuplets. Old IDs refer only to earlier definitions, so
 // checking in reverse file order repairs inner lengths before summing them.
-priv fn check_old_tuplets(mut s: ms_score.Score, ids: Map<i32, ms_score.ItemId>) {
+priv fn check_old_tuplets(r: Reader, mut s: ms_score.Score, ids: Map<i32, ms_score.ItemId>) fails { Error } {
     let keys = ids.keys_view()
     let i = keys.len()
     let order: Vec<ms_score.ItemId> = []
@@ -176,7 +196,10 @@ priv fn check_old_tuplets(mut s: ms_score.Score, ids: Map<i32, ms_score.ItemId>)
             let tick = s.tick(el)
             if tick < prev { sorted = false }
             prev = tick
-            sum = sum.add(if s.kind(el) == .Tuplet { s.tuplet(el).ticks } else { s.chord_rest(el).ticks })
+            // Read114 may have inferred another enclosing group since
+            // the individual chords advanced the cursor.
+            if s.version <= 114 { let _ = r.actual_ticks(s, el)? }
+            sum = sum.checked_add(if s.kind(el) == .Tuplet { s.tuplet(el).ticks } else { s.chord_rest(el).ticks }) ?? fail r.invalid()
             el = s.tuplet_next(el)
         }
         if !sorted {
@@ -191,16 +214,20 @@ priv fn check_old_tuplets(mut s: ms_score.Score, ids: Map<i32, ms_score.ItemId>)
         // reduced base length with unreduced counts. Don't repair gaps.
         let t = s.tuplets[at]
         if t.ratio.num == t.ratio.reduced().num { continue }
-        let duration = sum.div(t.ratio).reduced()
+        let duration = (sum.checked_div(t.ratio) ?? fail r.invalid()).reduced()
+        r.check_time(duration)?
         let last = t.last_el
-        if s.tick(last).add(s.actual_ticks(last)).sub(s.tick(t.first_el)) > duration { continue }
+        let end = r.time_sum(s.tick(last), r.actual_ticks(s, last)?)?
+        if r.time_sum(end, s.tick(t.first_el).neg())? > duration { continue }
         let base = ms_score.Duration.new(t.base, t.base_dots.to_i32()).fraction()
         if duration == t.ticks && duration == base.mul_int(t.ratio.den) { continue }
-        let unit = ms_score.Fraction.new(1, duration.div_int(t.ratio.den).reduced().den)
+        let length = duration.checked_div(ms_score.Fraction.new(t.ratio.den, 1)) ?? fail r.invalid()
+        let unit = ms_score.Fraction.new(1, length.reduced().den)
         if ms_score.Duration.exact(unit) is .Some(d) {
             s.tuplets[at].ticks = duration
             s.tuplets[at].base = d.ty
             s.tuplets[at].base_dots = 0
+            let _ = r.actual_ticks(s, id)?
         }
     }
 }
@@ -560,6 +587,32 @@ test "splitTieAtStart: a fixed-line cent change propagates from the start but br
         assert s.notes[0].pitch == (if first { 71 } else { 67 }) && s.notes[1].pitch == 71
         assert s.notes[0].tie_for.ok() == first && s.notes[1].tie_back.ok() == first
     }
+}
+
+test "DurationElement::actualTicks rejects unrepresentable tuplet and staff divisions before narrowing" {
+    let head = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>"
+    let tail = "</voice></Measure></Staff></Score></museScore>"
+    let group = "<Tuplet><normalNotes>2</normalNotes><actualNotes>9999</actualNotes><baseNote>eighth</baseNote></Tuplet>"
+    let large = "<Rest><durationType>eighth</durationType><duration>2147483647/100000000</duration></Rest>"
+    let tiny = "<Rest><duration>1/99999989</duration></Rest>"
+    let stretch = "<TimeSig><sigN>4</sigN><sigD>4</sigD><stretchN>9999</stretchN><stretchD>2</stretchD></TimeSig>"
+    let multiply = "<Tuplet><normalNotes>9999</normalNotes><actualNotes>1</actualNotes></Tuplet>"
+    for body in ["$group$large<endTuplet/>", "$multiply$large<endTuplet/>", "$group$tiny<endTuplet/>", "$stretch$tiny",
+            "$group$group$group<Rest><durationType>eighth</durationType></Rest><endTuplet/><endTuplet/><endTuplet/>"] {
+        assert (try read_master("$head$body$tail", LoadOptions { force: true })) is .Err(.InvalidXml { .. })
+    }
+    let cancelled = "<Rest><duration>9999/79992</duration></Rest>"
+    let s = read_mscx("$head$group$cancelled<endTuplet/>$tail")?
+    assert s.actual_ticks(s.tuplets[0].first_el).identical(ms_score.Fraction.new(1, 39996))
+}
+
+test "flat tuplet declarations cannot bypass the nesting limit with unit ratios" {
+    let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>"
+    for _ in 0..MAX_NESTING + 1 { xml.push("<Tuplet><normalNotes>3</normalNotes><actualNotes>3</actualNotes></Tuplet>") }
+    xml.push("<Rest/>")
+    for _ in 0..MAX_NESTING + 1 { xml.push("<endTuplet/>") }
+    xml.push("</voice></Measure></Staff></Score></museScore>")
+    assert (try read_mscx(xml)) is .Err(.InvalidXml { .. })
 }
 
 test "compat206 tuplets keep the notated ratio, move and old beam modes" {
