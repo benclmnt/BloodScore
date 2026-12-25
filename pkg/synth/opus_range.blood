@@ -1,0 +1,137 @@
+namespace ms_synth
+
+// RFC 6716 §4.1 / celt/entenc.c (see OPUS-LICENSE). At 128 kbps a 20 ms
+// packet holds 320 bytes including the TOC. Range-coded symbols grow from
+// the front, raw bits from the back. The two may share their last byte.
+const CELT_BYTES: u64 = 320
+const CELT_BITS: i64 = (CELT_BYTES.to_i64() - 1) * 8
+
+struct OpusRange {
+    packet: [u8; 320] = [0; 320]
+    front: u64 = 1
+    back: u64 = CELT_BYTES
+    window: i64 = 0
+    used: i64 = 0
+    low: i64 = 0
+    span: i64 = 0x80000000
+    total: i64 = 33
+    pending: i64 = -1
+    run: u64 = 0
+    overflow: bool = false
+}
+
+fn OpusRange.tell(e: OpusRange) -> i64 {
+    e.total - ilog(e.span.to_u64()).to_i64()
+}
+
+// The exact eighth-bit thresholds are part of the bitstream: a change
+// of just one unit here can change the codebook for every following band.
+fn OpusRange.eighths(e: OpusRange) -> i64 {
+    let threshold: [i64; 8] = [35733,38967,42495,46340,50535,55109,60097,65535]
+    let len = ilog(e.span.to_u64()).to_i64()
+    let r = e.span >> (len - 16)
+    let b = (r >> 12) - 8
+    (e.total - len) * 8 - b - (if r > threshold[b.to_u64()] { 1 } else { 0 })
+}
+
+priv fn OpusRange.emit(mut e: OpusRange, byte: i64) {
+    if e.front >= e.back { e.overflow = true; return }
+    e.packet[e.front] = (byte & 255).to_u8()
+    e.front += 1
+}
+
+priv fn OpusRange.carry(mut e: OpusRange, symbol: i64) {
+    if symbol == 255 { e.run += 1; return }
+    let carry = symbol >> 8
+    if e.pending >= 0 { e.emit(e.pending + carry) }
+    while e.run > 0 { e.emit(255 + carry); e.run -= 1 }
+    e.pending = symbol & 255
+}
+
+fn OpusRange.encode(mut e: OpusRange, low: i64, high: i64, scale: i64) {
+    let unit = e.span / scale
+    if low == 0 { e.span -= unit * (scale - high) }
+    else {
+        e.low += e.span - unit * (scale - low)
+        e.span = unit * (high - low)
+    }
+    while e.span <= 1 << 23 {
+        e.carry(e.low >> 23)
+        e.low = (e.low << 8) & 0x7fffffff
+        e.span <<= 8
+        e.total += 8
+    }
+}
+
+fn OpusRange.flag(mut e: OpusRange, value: bool, logp: i64) {
+    let scale = 1i64 << logp
+    if value { e.encode(scale - 1, scale, scale) }
+    else { e.encode(0, scale - 1, scale) }
+}
+
+fn OpusRange.raw(mut e: OpusRange, value: i64, bits: i64) {
+    e.window |= value << e.used
+    e.used += bits
+    e.total += bits
+    while e.used >= 8 {
+        if e.back <= e.front { e.overflow = true; return }
+        e.back -= 1
+        e.packet[e.back] = (e.window & 255).to_u8()
+        e.window >>= 8
+        e.used -= 8
+    }
+}
+
+fn OpusRange.uniform(mut e: OpusRange, value: i64, count: i64) {
+    let shift = std.num.max(0, ilog((count - 1).to_u64()).to_i64() - 8)
+    let symbol = value >> shift
+    e.encode(symbol, symbol + 1, ((count - 1) >> shift) + 1)
+    if shift != 0 { e.raw(value & ((1i64 << shift) - 1), shift) }
+}
+
+fn OpusRange.finish(mut e: OpusRange) fails { Error } {
+    // Shortest prefix whose entire interval is inside [low,low+span).
+    let bits = 32 - ilog(e.span.to_u64()).to_i64()
+    let mask = 0x7fffffffi64 >> bits
+    let end = (e.low + mask) & ~mask
+    if (end | mask) >= e.low + e.span {
+        bits += 1
+        mask >>= 1
+        end = (e.low + mask) & ~mask
+    }
+    while bits > 0 {
+        e.carry(end >> 23)
+        end = (end << 8) & 0x7fffffff
+        bits -= 8
+    }
+    if e.pending >= 0 || e.run > 0 { e.carry(0) }
+    if e.overflow || (e.front == e.back && e.used > -bits) { fail .Container }
+    if e.used > 0 { e.packet[e.back - 1] |= e.window.to_u8() }
+    e.packet[0] = 0xfc // full-band stereo CELT, one 20 ms frame
+}
+
+test "Opus range coder: test_unit_entropy raw/range collision" {
+    for size in 2..=3 {
+        let e = OpusRange { back: size + 1 }
+        assert e.tell() == 1 && e.eighths() == 8
+        e.raw(0x55, 7)
+        for n in 2..=7 { e.uniform(if n == 7 { 6 } else if n == 6 { 2 } else { 1 }, n.to_i64()) }
+        let cost = e.eighths()
+        assert (try e.finish()).is_err() == (size == 2)
+        assert e.eighths() == cost && e.tell() == 21
+        if size == 3 { assert e.packet[3] == 0x55 }
+    }
+}
+
+test "Opus range coder: 15-bit silence symbol and deferred carries" {
+    let e = OpusRange { back: 3 }
+    e.flag(true, 15)
+    e.finish()?
+    assert e.packet[0..3] == [0xfc,0xff,0xfe]
+    let f = OpusRange {}
+    f.carry(127)
+    f.carry(255)
+    f.carry(255)
+    f.carry(256)
+    assert f.packet[1..4] == [128,0,0]
+}

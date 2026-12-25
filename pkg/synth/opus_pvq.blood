@@ -1,0 +1,222 @@
+namespace ms_synth
+
+// RFC 6716 §4.3.4 / celt/{bands,cwrs,vq}.c. Code the direction of a
+// normalized spectrum with K signed unit pulses. U is symmetric in N,K.
+priv fn celt_u(n: u64, k: u64) -> i64 {
+    CELT_U[CELT_ROW[std.num.min(n,k)] + std.num.max(n,k)].to_i64()
+}
+
+priv fn celt_rank(y: [i64]) -> (i64,i64) {
+    let rank: i64 = 0
+    let k: u64 = 0
+    for n in 1..=y.len() {
+        let v = y[y.len() - n]
+        if n > 1 { rank += celt_u(n, k) }
+        k += (if v < 0 { -v } else { v }).to_u64()
+        if v < 0 { rank += celt_u(n, k + 1) }
+    }
+    (rank, celt_u(y.len(), k) + celt_u(y.len(), k + 1))
+}
+
+priv fn OpusRange.pyramid(mut e: OpusRange, x: [f64], pulses: i64) {
+    let y: [i64; 176] = [0; 176]
+    let left = pulses
+    let xy = 0.0
+    let yy = 0.0
+    // Project onto the L1 pyramid first, then maximize the squared
+    // correlation with the source for each remaining pulse.
+    if 2 * pulses > x.len().to_i64() {
+        let sum = 0.0
+        for v in x { sum += v.abs() }
+        if sum > 0.0 {
+            let scale = (pulses.to_f64() + 0.8) / sum
+            for j in 0..x.len() {
+                let v = x[j].abs()
+                let q = (scale * v).to_i64()
+                y[j] = q
+                left -= q
+                xy += v * q.to_f64()
+                yy += (q * q).to_f64()
+            }
+        }
+    }
+    while left > 0 {
+        let best: u64 = 0
+        let num = -1.0
+        let den = 1.0
+        for j in 0..x.len() {
+            let dot = xy + x[j].abs()
+            let norm = yy + (2 * y[j] + 1).to_f64()
+            if dot * dot * den > num * norm {
+                best = j
+                num = dot * dot
+                den = norm
+            }
+        }
+        xy += x[best].abs()
+        yy = den
+        y[best] += 1
+        left -= 1
+    }
+    for j in 0..x.len() { if x[j] < 0.0 { y[j] = -y[j] } }
+    let (rank, count) = celt_rank(y[0..x.len()])
+    e.uniform(rank, count)
+}
+
+// Fixed-point approximations are normative here, even for float PCM.
+priv fn celt_mul(a: i64, b: i64) -> i64 { (16384 + a * b) >> 15 }
+priv fn celt_cos(x: i64) -> i64 {
+    let t = (4096 + x*x) >> 13
+    32768 - t + celt_mul(t, -7651 + celt_mul(t, 8277 + celt_mul(-626, t)))
+}
+priv fn celt_log(x: i64) -> i64 {
+    let len = ilog(x.to_u64()).to_i64()
+    let y = x << (15 - len)
+    len * 2048 + celt_mul(y, celt_mul(y, -2597) + 7932)
+}
+
+priv fn celt_qn(n: i64, bits: i64, cap: i64) -> i64 {
+    let exp: [i64; 8] = [16384,17866,19483,21247,23170,25267,27554,30048]
+    let den = 2 * n - 1
+    let q = std.num.min(64, std.num.min(bits - cap - 32, (bits + den * (cap / 2 - 4)) / den))
+    if q < 4 { return 1 }
+    let steps = exp[(q & 7).to_u64()] >> (14 - (q >> 3))
+    (steps + 1) & ~1
+}
+
+fn celt_norm(x: [f64]) -> f64 {
+    let sum = 0.0
+    for v in x { sum += v * v }
+    sum.sqrt()
+}
+
+priv fn OpusRange.angle(mut e: OpusRange, x: [f64], y: [f64], steps: i64, stereo: bool) -> i64 {
+    let theta = celt_norm(y).atan2(celt_norm(x)) * (2.0 / std.f64.PI)
+    let q = (theta * steps.to_f64() + 0.5).to_i64()
+    let half = steps / 2
+    if stereo {
+        let scale = 4 * half + 3
+        if q <= half { e.encode(3*q, 3*q + 3, scale) }
+        else { e.encode(q + 2*half + 2, q + 2*half + 3, scale) }
+    } else {
+        let scale = (half + 1) * (half + 1)
+        let freq = std.num.min(q, steps - q) + 1
+        let base = if q <= half { q * freq / 2 } else { scale - freq * (freq + 1) / 2 }
+        e.encode(base, base + freq, scale)
+    }
+    q * 16384 / steps
+}
+
+priv fn celt_cost(index: u64, q: u64) -> i64 {
+    if q == 0 { 0 } else { CELT_COST[index + q] + 1 }
+}
+
+priv fn celt_pulses(q: u64) -> i64 {
+    if q < 8 { q.to_i64() } else { ((8 + (q & 7)) << ((q >> 3) - 1)).to_i64() }
+}
+
+// `remaining` is the conservative local budget, using cached pulse costs;
+// `quant_all_bands` below resets it to the range coder's actual position.
+@derive(Copy)
+priv struct CeltShape { band: u64, remaining: i64 }
+
+priv fn CeltShape.partition(mut s: CeltShape, mut e: OpusRange, x: [f64], bits: i64, lm: i64) {
+    let index = CELT_INDEX[(lm + 1).to_u64() * 21 + s.band].to_u64()
+    let max = CELT_COST[index].to_u64()
+    if lm >= 0 && bits > CELT_COST[index + max] + 12 && x.len() > 2 {
+        let mid = x.len() / 2
+        s.split(mut e, x[0..mid], x[mid..], bits, lm - 1, false)
+        return
+    }
+    let lo: u64 = 0
+    let hi = max
+    while hi - lo > 1 {
+        let mid = (hi + lo) / 2
+        if celt_cost(index, mid) < bits { lo = mid } else { hi = mid }
+    }
+    let q = if bits - celt_cost(index, lo) <= celt_cost(index, hi) - bits { lo } else { hi }
+    while q > 0 && celt_cost(index, q) > s.remaining { q -= 1 }
+    s.remaining -= celt_cost(index, q)
+    if q > 0 { e.pyramid(x, celt_pulses(q)) }
+}
+
+priv fn CeltShape.split(mut s: CeltShape, mut e: OpusRange, x: [f64], y: [f64], bits: i64, lm: i64, stereo: bool) {
+    let n = x.len().to_i64()
+    let steps = celt_qn(n, bits, CELT_LOG[s.band] + 8 * lm)
+    let before = e.eighths()
+    let angle: i64 = 0
+    let invert = false
+    if steps > 1 { angle = e.angle(x, y, steps, stereo) }
+    else if stereo && bits > 16 && s.remaining > 16 {
+        invert = celt_norm(y) > celt_norm(x)
+        e.flag(invert, 2)
+    }
+    let cost = e.eighths() - before
+    s.remaining -= cost
+    let available = bits - cost
+    let delta: i64 = -16384
+    if angle == 16384 { delta = 16384 }
+    else if angle > 0 {
+        let tan = celt_log(celt_cos(16384 - angle)) - celt_log(celt_cos(angle))
+        delta = celt_mul((n - 1) * 128, tan)
+    }
+    let a = std.num.clamp((available - delta) / 2, 0, available)
+    let b = available - a
+    // The larger partition goes first. Reuse any surplus above three bits
+    // for the other half, unless it was explicitly coded as zero energy.
+    let start = s.remaining
+    if a >= b {
+        s.partition(mut e, if invert { y } else { x }, a, lm)
+        if angle != 0 { b += std.num.max(0, a - (start - s.remaining) - 24) }
+        s.partition(mut e, y, b, lm)
+    } else {
+        s.partition(mut e, y, b, lm)
+        if angle != 16384 { a += std.num.max(0, b - (start - s.remaining) - 24) }
+        s.partition(mut e, x, a, lm)
+    }
+}
+
+fn CeltBands.quantize(bands: CeltBands, mut e: OpusRange, mid: [f64], side: [f64]) {
+    let balance = bands.balance
+    for j in 0..bands.coded {
+        let tell = e.eighths()
+        if j > 0 { balance -= tell }
+        let share = balance / std.num.min(3, bands.coded - j).to_i64()
+        let remaining = CELT_BITS * 8 - tell - 1
+        let bits = std.num.max(0, std.num.min(remaining + 1, bands.shape[j] + share))
+        let start = CELT_BAND[j] * 8
+        let end = CELT_BAND[j+1] * 8
+        let shape = CeltShape { band: j, remaining }
+        shape.split(mut e, mid[start..end], side[start..end], bits, 3, true)
+        balance += bands.shape[j] + tell
+    }
+}
+
+test "Opus test_unit_mathops bitexact cosine and log2tan checksums" {
+    let cos: i64 = 0
+    let tan: i64 = 0
+    for i in 64..=16320 {
+        let x = i.to_i64()
+        cos ^= celt_cos(x) * x
+        if i <= 8192 { tan ^= (celt_log(celt_cos(x)) - celt_log(celt_cos(16384 - x))) * x }
+    }
+    assert cos == 89408644 && tan == 15821257
+    assert celt_cos(8192) == 23171 && celt_log(32767) - celt_log(200) == 15059
+}
+
+test "Opus signed pulse ranking covers the complete two-dimensional pyramid" {
+    for k in 1..=128 {
+        let seen: [bool; 512] = [false; 512]
+        let radius = k.to_i64()
+        for j in 0..=(2*k) {
+            let x = j.to_i64() - radius
+            let y = radius - (if x < 0 { -x } else { x })
+            for sign in [1i64,-1] {
+                if y == 0 && sign < 0 { continue }
+                let (i, count) = celt_rank([x, sign*y])
+                assert count == radius * 4 && i < count && !seen[i.to_u64()]
+                seen[i.to_u64()] = true
+            }
+        }
+    }
+}

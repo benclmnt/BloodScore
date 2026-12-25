@@ -1,0 +1,168 @@
+namespace ms_synth
+
+// CELT's 20 ms MDCT has a 120-sample overlap. Fold its nonzero samples
+// onto a DCT-IV, pairing even and reversed odd bins for a 480-point FFT.
+@derive(Copy)
+priv struct Phasor { re: f64 = 0.0, im: f64 = 0.0 }
+
+priv fn Phasor.rotated(a: Phasor, b: Phasor) -> Phasor {
+    Phasor { re: a.re*b.re - a.im*b.im, im: a.im*b.re + a.re*b.im }
+}
+
+struct CeltAnalysis {
+    priv roots: [Phasor; 480] = [Phasor {}; 480]
+    priv rotation: [Phasor; 480] = [Phasor {}; 480]
+    priv window: [f64; 120] = [0.0; 120]
+    priv overlap: [f64; 240] = [0.0; 240]
+    priv previous: [f64; 2] = [0.0; 2]
+}
+
+fn CeltAnalysis.new() -> CeltAnalysis {
+    let plan = CeltAnalysis {}
+    for j in 0..480 {
+        let t = 2.0 * std.f64.PI * j.to_f64() / 480.0
+        let r = std.f64.PI * (j.to_f64() + 0.125) / 960.0
+        plan.roots[j] = Phasor { re: t.cos(), im: t.sin() }
+        plan.rotation[j] = Phasor { re: r.cos(), im: r.sin() }
+    }
+    for j in 0..120 {
+        let t = (std.f64.PI * (j.to_f64() + 0.5) / 240.0).sin()
+        plan.window[j] = (0.5 * std.f64.PI * t * t).sin()
+    }
+    plan
+}
+
+priv fn CeltAnalysis.transform(plan: CeltAnalysis, input: [Phasor], stride: u64, mut output: [Phasor]) {
+    let n = output.len()
+    if n == 1 { output[0] = input[0]; return }
+    let radix: u64 = if n % 2 == 0 { 2 } else if n % 3 == 0 { 3 } else { 5 }
+    let m = n / radix
+    for i in 0..radix {
+        plan.transform(input[i*stride..], stride * radix, mut output[i*m..(i+1)*m])
+    }
+    for j in 0..m {
+        if radix == 2 {
+            let a = output[j]
+            let b = output[j+m].rotated(plan.roots[j * stride])
+            output[j] = Phasor { re: a.re + b.re, im: a.im + b.im }
+            output[j+m] = Phasor { re: a.re - b.re, im: a.im - b.im }
+        } else {
+            let scratch: [Phasor; 5] = [Phasor {}; 5]
+            for i in 0..radix { scratch[i] = output[j + i*m] }
+            for i in 0..radix {
+                let k = j + i*m
+                let sum = scratch[0]
+                for l in 1..radix {
+                    let term = scratch[l].rotated(plan.roots[(k * stride * l) % 480])
+                    sum.re += term.re
+                    sum.im += term.im
+                }
+                output[k] = sum
+            }
+        }
+    }
+}
+
+priv fn CeltAnalysis.mdct(plan: CeltAnalysis, x: [f64], mut bins: [f64]) {
+    // The first and last 420 samples of the 1920-point window are zero.
+    let a: [f64; 960] = [0.0; 960]
+    for i in 0..60 {
+        a[900+i] = x[i] * plan.window[i] - x[119-i] * plan.window[119-i]
+        a[i] = -x[1019-i] * plan.window[60+i] - x[1020+i] * plan.window[59-i]
+    }
+    for i in 60..900 { a[i] = -x[1019-i] }
+    let input: [Phasor; 480] = [Phasor {}; 480]
+    let output: [Phasor; 480] = [Phasor {}; 480]
+    for i in 0..480 {
+        let v = Phasor { re: a[2*i], im: -a[959-2*i] }
+        input[i] = v.rotated(plan.rotation[i])
+    }
+    plan.transform(input, 1, mut output)
+    for i in 0..480 {
+        let v = output[i].rotated(plan.rotation[i])
+        bins[2*i] = v.re / 480.0
+        bins[959-2*i] = v.im / 480.0
+    }
+}
+
+priv fn CeltAnalysis.channel(mut plan: CeltAnalysis, pcm: [f32], c: u64, mut bins: [f64]) {
+    let x: [f64; 1080] = [0.0; 1080]
+    for i in 0..120 { x[i] = plan.overlap[2*i+c] }
+    for j in 0..960 {
+        let v = pcm[2*j+c].to_f64() * 32768.0
+        x[120+j] = v - 0.85000610 * plan.previous[c]
+        plan.previous[c] = v
+    }
+    for i in 0..120 { plan.overlap[2*i+c] = x[960+i] }
+    plan.mdct(x, mut bins)
+}
+
+fn CeltAnalysis.frame(mut plan: CeltAnalysis, pcm: [f32], mut mux: OggOpus) fails { Error } {
+    let mid: [f64; 960] = [0.0; 960]
+    let side: [f64; 960] = [0.0; 960]
+    plan.channel(pcm, 0, mut mid)
+    plan.channel(pcm, 1, mut side)
+    let bands = CeltBands {}
+    let silent = true
+    for j in 0..21 {
+        let start = CELT_BAND[j] * 8
+        let end = CELT_BAND[j+1] * 8
+        let l = celt_norm(mid[start..end])
+        let r = celt_norm(side[start..end])
+        if l > 0.0 || r > 0.0 { silent = false }
+        bands.error[2*j] = std.num.max(-28.0, std.num.max(l, 1e-12).log2() - CELT_MEAN[j])
+        bands.error[2*j+1] = std.num.max(-28.0, std.num.max(r, 1e-12).log2() - CELT_MEAN[j])
+        for i in start..end {
+            let a = if l > 0.0 { mid[i] / l } else { 0.0 }
+            let b = if r > 0.0 { side[i] / r } else { 0.0 }
+            mid[i] = a + b
+            side[i] = b - a
+        }
+    }
+    if silent { mux.append([0xfc,0xff,0xfe])?; return }
+    let e = OpusRange {}
+    bands.coarse(mut e)
+    bands.allocate(mut e)
+    bands.refine(mut e)
+    bands.quantize(mut e, mid, side)
+    bands.finalize(mut e)
+    e.finish()?
+    mux.append(e.packet)?
+}
+
+test "Opus test_unit_mdct forward transform with the CELT overlap window" {
+    let plan = CeltAnalysis.new()
+    let x: [f64; 1080] = [0.0; 1080]
+    for i in 0..1080 { x[i] = ((i * i + 23) % 71).to_f64() - 35.0 }
+    let y: [f64; 960] = [0.0; 960]
+    plan.mdct(x, mut y)
+    for k in 0..960 {
+        let expected = 0.0
+        for i in 0..1080 {
+            let w = if i < 120 { plan.window[i] } else if i >= 960 { plan.window[1079-i] } else { 1.0 }
+            let phase = std.f64.PI * (i.to_f64() + 900.5) * (k.to_f64() + 0.5) / 960.0
+            expected += x[i] * w * phase.cos() / 480.0
+        }
+        assert (y[k] - expected).abs() < 1e-9
+    }
+}
+
+test "Ogg Opus coupled channels, independent noise, hard pan, and digital silence" {
+    let plan = CeltAnalysis.new()
+    let mux = OggOpus.new(48000, 100*960-312, 7)?
+    let pcm: [f32; 1920] = [0.0; 1920]
+    for k in 0..100 {
+        for i in 0..960 {
+            let a = ((((i + k) * (i + 13)) % 2017).to_f32() - 1008.0) / 2017.0
+            let b = ((((i + 31) * (i + k + 11)) % 2707).to_f32() - 1353.0) / 2707.0
+            pcm[2*i] = if k < 2 { 0.0 } else { a }
+            pcm[2*i+1] = if k < 2 || k % 4 == 0 { 0.0 } else if k % 4 == 1 { a } else if k % 4 == 2 { -a } else { b }
+        }
+        plan.frame(pcm, mut mux)?
+    }
+    let data = OggOpus.finish(move mux)?
+    // Freeze the two audio pages verified with libopus 1.5.2: every
+    // packet decoded to 960 frames and matched OPUS_GET_FINAL_RANGE.
+    assert std.bytes.load_u32_le(data, 841 + 22) == 0xbf7c5fb5
+    assert std.bytes.load_u32_le(data, 16332 + 22) == 0xd4185d35
+}

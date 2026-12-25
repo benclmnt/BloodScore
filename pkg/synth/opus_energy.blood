@@ -1,0 +1,186 @@
+namespace ms_synth
+
+// Full-band CELT, LM=3, two coupled channels. Intra prediction makes the
+// energy of each packet independent of the preceding one (quant_bands.c).
+struct CeltBands {
+    error: [f64; 42] = [0.0; 42]
+    shape: [i64; 21] = [0; 21]
+    fine: [i64; 21] = [0; 21]
+    later: [bool; 21] = [false; 21]
+    coded: u64 = 21
+    balance: i64 = 0
+}
+
+// ec_laplace_encode. The decaying distribution ends in a uniform tail;
+// use the actual representable delta for the next band's predictor.
+priv fn OpusRange.laplace(mut e: OpusRange, band: u64, delta: i64) -> i64 {
+    let zero = CELT_INTRA[2*band] * 128
+    if delta == 0 { e.encode(0, zero, 32768); return 0 }
+    let decay = CELT_INTRA[2*band+1] * 64
+    let lo = zero
+    let freq = ((32736 - zero) * (16384 - decay)) >> 15
+    let mag = if delta < 0 { -delta } else { delta }
+    let i: i64 = 1
+    while freq > 0 && i < mag {
+        lo += 2 * (freq + 1)
+        freq = (freq * decay) >> 14
+        i += 1
+    }
+    if freq == 0 {
+        let pairs = (32768 - lo + if delta < 0 { 1 } else { 0 }) / 2
+        let extra = std.num.min(mag - i, pairs - 1)
+        lo += 2 * extra
+        i += extra
+    }
+    freq += 1
+    if delta > 0 { lo += freq }
+    e.encode(lo, lo + freq, 32768)
+    if delta < 0 { -i } else { i }
+}
+
+fn CeltBands.coarse(mut bands: CeltBands, mut e: OpusRange) {
+    e.flag(false, 15) // non-silent
+    e.flag(false, 1) // no pitch postfilter
+    e.flag(false, 3) // long MDCT
+    e.flag(true, 3) // intra
+    let prev: [f64; 2] = [0.0; 2]
+    for j in 0..21 {
+        for c in 0..2 {
+            let k = 2*j + c
+            let residual = bands.error[k] - prev[c]
+            let q = e.laplace(j, (residual + 0.5).floor().to_i64()).to_f64()
+            bands.error[k] = residual - q
+            prev[c] += q * (1.0 - 4915.0 / 32768.0)
+        }
+    }
+    // tf_decode: no time-frequency changes. Spread none, no boosts,
+    // neutral trim (spread_icdf[0], trim_icdf[5] in celt.h).
+    e.flag(false, 4)
+    for _ in 1..21 { e.flag(false, 5) }
+    e.encode(0, 7, 32)
+    for _ in 0..21 { e.flag(false, 6) }
+    e.encode(41, 87, 128)
+}
+
+priv fn celt_width(j: u64) -> i64 { (CELT_BAND[j+1] - CELT_BAND[j]).to_i64() }
+priv fn celt_cap(j: u64) -> i64 { (CELT_CAP[j] + 64) * celt_width(j) * 4 }
+priv fn celt_threshold(j: u64) -> i64 { std.num.max(16, 12 * celt_width(j)) }
+
+priv fn celt_vector(row: u64, j: u64) -> i64 {
+    let bits = if row == 11 { celt_cap(j) } else { CELT_ALLOC[row * 21 + j] * celt_width(j) * 4 }
+    std.num.max(0, bits - 6 * celt_width(j) * (20 - j.to_i64()))
+}
+
+// clt_compute_allocation / interp_bits2pulses (rate.c). Without dynamic
+// boosts the two bisections are one search in 1/64 vector increments.
+priv fn CeltBands.interpolate(mut bands: CeltBands, step: u64) -> i64 {
+    let row = step / 64
+    let fraction = (step % 64).to_i64()
+    let sum: i64 = 0
+    let active = false
+    for i in 0..21 {
+        let j = 20 - i
+        let base = celt_vector(row, j)
+        let bits = base + (std.num.max(0, celt_vector(row + 1, j) - base) * fraction >> 6)
+        if bits >= celt_threshold(j) { active = true }
+        if !active { bits = if bits >= 16 { 16 } else { 0 } }
+        bands.shape[j] = std.num.min(bits, celt_cap(j))
+        sum += bands.shape[j]
+    }
+    sum
+}
+
+priv fn CeltBands.share(bands: CeltBands, left: i64, j: u64) -> i64 {
+    let width = CELT_BAND[bands.coded].to_i64()
+    let extra = left % width - CELT_BAND[j].to_i64()
+    left / width * celt_width(j) + std.num.clamp(extra, 0, celt_width(j))
+}
+
+fn CeltBands.allocate(mut bands: CeltBands, mut e: OpusRange) {
+    // Reserve the skip terminator, intensity position and dual-stereo flag.
+    let total = CELT_BITS * 8 - e.eighths() - 1 - 8 - CELT_RESERVE[21] - 8
+    let lo: u64 = 0
+    let hi: u64 = 11 * 64
+    while hi - lo > 1 {
+        let mid = (hi + lo) / 2
+        if bands.interpolate(mid) <= total { lo = mid } else { hi = mid }
+    }
+    let left = total - bands.interpolate(lo)
+    while bands.coded > 1 {
+        let j = bands.coded - 1
+        let budget = bands.shape[j] + bands.share(left, j)
+        if budget >= std.num.max(24, celt_threshold(j)) {
+            e.flag(true, 1) // retain every band above the skip threshold
+            break
+        }
+        bands.fine[j] = if budget >= 16 { 1 } else { 0 }
+        bands.later[j] = bands.fine[j] == 0
+        left += bands.shape[j] - 16 * bands.fine[j] + CELT_RESERVE[j+1] - CELT_RESERVE[j]
+        bands.shape[j] = 0
+        bands.coded -= 1
+    }
+    e.uniform(bands.coded.to_i64(), bands.coded.to_i64() + 1)
+    e.flag(false, 1) // mid/side
+    for j in 0..bands.coded {
+        let bits = bands.shape[j] + bands.share(left, j) + bands.balance
+        let excess = std.num.max(0, bits - celt_cap(j))
+        bits -= excess
+        let den = 16 * celt_width(j) + 1
+        let log = den * (CELT_LOG[j] + 24)
+        let offset = log / 2 - 21 * den
+        if bits + offset < den * 16 { offset += log / 4 }
+        else if bits + offset < den * 24 { offset += log / 8 }
+        let fine = std.num.clamp((bits + offset + den * 4) / (den * 8), 0, std.num.min(8, bits / 16))
+        bands.later[j] = fine * den * 8 >= bits + offset
+        bands.shape[j] = bits - fine * 16
+        if excess > 0 {
+            let extra = std.num.min(excess / 16, 8 - fine)
+            bands.later[j] = extra * 16 >= excess - bands.balance
+            fine += extra
+            excess -= extra * 16
+        }
+        bands.balance = excess
+        bands.fine[j] = fine
+    }
+}
+
+fn CeltBands.refine(mut bands: CeltBands, mut e: OpusRange) {
+    for j in 0..21 {
+        let bits = bands.fine[j]
+        if bits == 0 { continue }
+        let n = 1i64 << bits
+        for i in (2*j)..(2*j+2) {
+            let q = std.num.clamp(((bands.error[i] + 0.5) * n.to_f64()).to_i64(), 0, n - 1)
+            e.raw(q, bits)
+            bands.error[i] -= (q.to_f64() + 0.5) / n.to_f64() - 0.5
+        }
+    }
+}
+
+fn CeltBands.finalize(bands: CeltBands, mut e: OpusRange) {
+    for later in [false,true] {
+        for j in 0..21 {
+            if e.tell() + 2 > CELT_BITS { return }
+            if bands.later[j] != later || bands.fine[j] >= 8 { continue }
+            for i in (2*j)..(2*j+2) { e.raw(if bands.error[i] >= 0.0 { 1 } else { 0 }, 1) }
+        }
+    }
+}
+
+test "Opus energy allocation accounts for all eighths including stereo reservations" {
+    for level in 0..20 {
+        let bands = CeltBands {}
+        let e = OpusRange {}
+        for i in 0..42 { bands.error[i] = ((level * i) % 31).to_f64() - 22.0 }
+        bands.coarse(mut e)
+        let left = CELT_BITS * 8 - e.eighths() - 1
+        bands.allocate(mut e)
+        assert bands.coded >= 18
+        let cost = bands.balance + CELT_RESERVE[bands.coded] + 16
+        for j in 0..21 { cost += bands.shape[j] + 16 * bands.fine[j] }
+        assert cost == left
+        bands.refine(mut e)
+        bands.finalize(mut e)
+        e.finish()?
+    }
+}
