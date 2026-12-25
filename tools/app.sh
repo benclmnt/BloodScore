@@ -28,7 +28,7 @@ for bin in bscore studio; do
 done
 cp -R app/studio/assets "$res/assets"
 cp -R pkg/draw/fonts "$res/fonts"
-cp LICENSE NOTICE "$res/"
+cp LICENSE LICENSE-MIT NOTICE pkg/synth/OPUS-LICENSE "$res/"
 cp "$share/sound/MS Basic.sf3" "$share/sound/MS Basic_License.md" "$res/sound/"
 icon() { # SVG, name
   local n set="$work/$2.iconset"
