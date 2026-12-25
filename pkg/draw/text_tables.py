@@ -411,6 +411,12 @@ def decompositions(cmap):
     """Canonical Unicode pairs. Font coverage is checked again at shape time."""
     for c in cmap:
         parts = unicodedata.decomposition(chr(c)).split()
+        if len(parts) == 1 and unicodedata.combining(chr(c)):
+            # U+0340/U+0341 canonically map to grave/acute even if the
+            # font also encodes the deprecated tone marks separately.
+            a = int(parts[0], 16)
+            if a in cmap:
+                yield c, a, 0
         if len(parts) != 2 or parts[0].startswith('<'):
             continue
         a, b = (int(x, 16) for x in parts)
@@ -1193,7 +1199,7 @@ def generate(module, fonts, pack, signed):
             # Preserve both nominal hmtx (Qt bearings) and GDEF mark status.
             # Even a zero-width glyph may be a base, e.g. Hebrew shin dot.
             width = font['hmtx'][g][0]
-            if (classes and classes.classDefs.get(g) == 3) or (fallback and (not classes or hebrew) and unicodedata.category(chr(code)) == 'Mn'):
+            if (classes and classes.classDefs.get(g) == 3) or ((not classes or hebrew) and unicodedata.category(chr(code)) == 'Mn'):
                 width = -width - 1
             values = (width, box.x(), -box.bottom(), box.width(), box.height())
             row = ''.join(rows[gid])
@@ -1264,6 +1270,8 @@ def generate(module, fonts, pack, signed):
             blob += marks
         if not classes and bidi:
             context += ', infer_marks: true'
+        if classes_for_face and bidi and 'GPOS' not in font:
+            context += ', fallback_positions: true'
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
