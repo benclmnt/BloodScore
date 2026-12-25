@@ -157,12 +157,8 @@ priv fn LayerEncoder.budget(mut e: LayerEncoder, slots: u64, activity: f64) -> u
     (slots + e.reserve - keep) * 8
 }
 
-// With limited bandwidth, spend more bits on the main tones. Keep the
-// full masking slope for dense spectra with a weak top end: otherwise
-// the quieter overtones of a chord disappear into quantization noise.
-priv fn LayerFormat.masking(f: LayerFormat, s: Spectrum, energy: f64) -> f64 {
-    if f.rate == 8000 || s.block == .Short || energy == 0.0 { return 0.0 }
-    if f.rate >= 24000 { return 1.0 }
+priv fn LayerFormat.distribution(f: LayerFormat, s: Spectrum, energy: f64) -> (f64, f64) {
+    if s.block == .Short || energy == 0.0 { return (0.0, 0.0) }
     let squares = 0.0
     let treble = 0.0
     let edge = 2500 * 1152 / f.rate
@@ -177,8 +173,28 @@ priv fn LayerFormat.masking(f: LayerFormat, s: Spectrum, energy: f64) -> f64 {
     let lines = energy*energy / squares
     let dense = std.num.clamp((lines - 3.0) / 4.0, 0.0, 1.0)
     let dark = std.num.clamp(1.5 - 1000.0*treble / energy, 0.0, 1.0)
+    (dense, dark)
+}
+
+// With limited bandwidth, spend more bits on the main tones. Keep the
+// full masking slope for dense spectra with a weak top end: otherwise
+// the quieter overtones of a chord disappear into quantization noise.
+priv fn LayerFormat.masking(f: LayerFormat, s: Spectrum, energy: f64) -> f64 {
+    if f.rate == 8000 || s.block == .Short || energy == 0.0 { return 0.0 }
+    if f.rate >= 24000 { return 1.0 }
     let bandwidth = (f.rate.to_f64() - 8000.0) / 16000.0
+    let (dense, dark) = f.distribution(s, energy)
     bandwidth + (1.0 - bandwidth) * dense * dark
+}
+
+// At 32 kHz, MPEG-1's longest granules, one channel's stereo detail
+// can disappear even on a sustained chord. When the stronger
+// channel has little treble to encode, share more of its budget with
+// the weaker one. Protect the latter's overtones most on dense chords.
+priv fn LayerFormat.stereo_factors(f: LayerFormat, strong: Spectrum, energy: f64, pressure: f64) -> (f64, f64) {
+    if f.rate != 32000 || pressure == 0.0 { return (1.0 - 0.5 * pressure, 0.25) }
+    let (dense, dark) = f.distribution(strong, energy)
+    (1.0 - (0.5 - 0.15 * dark) * pressure, 0.25 * (1.0 + dark * (1.0 + dense)))
 }
 
 priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], mut out: LayerBits) {
@@ -199,6 +215,7 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     let pressure = std.num.clamp((2.75 - density) / 1.35, 0.0, 1.0)
     let weights: [f64; 4] = [0.0; 4]
     let slopes: [f64; 4] = [0.0; 4]
+    let power: [f64; 4] = [0.0; 4]
     let activity = 0.0
     for i in 0..e.channels.len() {
         let energy = 0.0
@@ -208,6 +225,7 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
             let weighted = x * (k + 1).to_f64()
             activity += weighted * weighted
         }
+        power[i] = energy
         weights[i] = energy.sqrt().sqrt().sqrt()
         slopes[i] = 0.25 * pressure * f.masking(e.channels[i], energy)
     }
@@ -217,8 +235,10 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
         for gr in 0..(f.frame / 576) {
             let mid = 2 * gr
             let weak = if weights[mid] < weights[mid+1] { mid } else { mid + 1 }
-            weights[weak] *= 1.0 - 0.5 * pressure
-            slopes[weak] *= 0.25
+            let strong = weak ^ 1
+            let (share, slope) = f.stereo_factors(e.channels[strong], power[strong], pressure)
+            weights[weak] *= share
+            slopes[weak] *= slope
         }
     }
     let total = 0.0
@@ -298,6 +318,21 @@ pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions,
         if !go(converter.progress(frames, (i+1) * f.frame), frames) { fail Error.Stopped }
     }
     std.bytes.Bytes.into_vec(move out.bytes)
+}
+
+test "Mp3Encoder shares bits with a weak stereo channel under a dark chord" {
+    let f = layer_format(44100, 80)?
+    let s = Spectrum {}
+    for i in 0..8 { s.bins[10*i] = 1.0 }
+    let (share, slope) = f.stereo_factors(s, 8.0, 1.0)
+    assert share == 0.65 && slope == 0.75
+    s.bins[120] = 1.0
+    let (bright, flat) = f.stereo_factors(s, 9.0, 1.0)
+    assert bright == 0.5 && flat == 0.25
+    s.bins[120] = 0.0
+    s.block = .Short
+    let (attack, short) = f.stereo_factors(s, 8.0, 1.0)
+    assert attack == bright && short == flat
 }
 
 test "Mp3Encoder protects weak overtones of dense spectra independent of gain" {
