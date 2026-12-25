@@ -29,6 +29,10 @@ quant = (lib / 'quantize_pvt.c').read_text().split('sfBandIndex[9] = {')[1]
 bands = re.findall(r'\{(0,[\s\d,]+576)\}', quant)
 assert len(bands) == 9
 emit('BANDS', 'u16', [int(x) for band in bands for x in band.split(',')], 23)
+short = re.findall(r'\{(0[\s\d,/]+(?:192|576 / 3))\}', quant.split('};')[0])
+assert len(short) == 9
+emit('SHORT', 'u16', [int(x.split('/')[0]) // (3 if '/' in x else 1)
+                      for band in short for x in band.split(',')], 14)
 
 # optimum_bandwidth uses the full list, but FindNearestBitrate uses
 # only the legal header codes of the selected MPEG version.

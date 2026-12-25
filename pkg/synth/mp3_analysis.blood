@@ -1,5 +1,8 @@
 namespace ms_synth
 
+@derive(Copy, Eq)
+enum LayerBlock { Long, Start, Short, Stop }
+
 // ISO 11172-3 Layer III hybrid analysis, in the unfactored form. Each
 // 32-sample slot adds one value to each of 32 overlapping subbands. The
 // long-block MDCT spans two granules; history stays in L/R even when a
@@ -8,6 +11,9 @@ struct LayerAnalysis {
     window: [f64; 512] = [0.0; 512]
     filter: [f64; 2048] = [0.0; 2048]
     mdct: [f64; 648] = [0.0; 648]
+    start: [f64; 648] = [0.0; 648]
+    stop: [f64; 648] = [0.0; 648]
+    short: [f64; 72] = [0.0; 72]
     cs: [f64; 8] = [0.0; 8]
     ca: [f64; 8] = [0.0; 8]
 }
@@ -26,7 +32,16 @@ fn LayerAnalysis.new() -> LayerAnalysis {
     for k in 0..18 {
         for i in 0..36 {
             let angle = std.f64.PI * (i.to_f64() + 0.5) / 36.0
-            a.mdct[k * 36 + i] = angle.sin() * ((angle + std.f64.PI / 4.0) * (2 * k + 1).to_f64()).cos() / 9.0
+            let basis = ((angle + std.f64.PI / 4.0) * (2 * k + 1).to_f64()).cos()
+            a.mdct[k * 36 + i] = angle.sin() * basis / 9.0
+            a.start[k * 36 + i] = start_window(i) * basis / 9.0
+            a.stop[k * 36 + i] = start_window(35-i) * basis / 9.0
+        }
+    }
+    for k in 0..6 {
+        for i in 0..12 {
+            let angle = std.f64.PI * (i.to_f64() + 0.5) / 12.0
+            a.short[k * 12 + i] = angle.sin() * ((angle + std.f64.PI / 4.0) * (2 * k + 1).to_f64()).cos() / 3.0
         }
     }
     let alias: [f64; 8] = [-0.6, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037]
@@ -37,13 +52,45 @@ fn LayerAnalysis.new() -> LayerAnalysis {
     a
 }
 
+// ISO 11172-3, hybrid synthesis windows. Six flat and six zero slots
+// put the falling half-sine opposite the next short window's rise.
+priv fn start_window(i: u64) -> f64 {
+    if i < 18 { return (std.f64.PI * (i.to_f64() + 0.5) / 36.0).sin() }
+    if i < 24 { return 1.0 }
+    if i < 30 { return (std.f64.PI * (29.5 - i.to_f64()) / 12.0).sin() }
+    0.0
+}
+
+test "Layer III long and short MDCTs cancel time aliasing across both transitions" {
+    let a = LayerAnalysis.new()
+    let input: [f64; 108] = [0.0; 108]
+    let output: [f64; 108] = [0.0; 108]
+    for i in 0..108 { input[i] = ((i*i*47) % 101).to_f64() / 101.0 - 0.5 }
+    // Project one subband onto each basis then apply the corresponding
+    // inverse transform (transpose with the normalization removed).
+    for gr in 0..5 {
+        let short = gr == 2
+        let matrix = match gr { 1 => a.start[0..648], 2 => a.short[0..72], 3 => a.stop[0..648], _ => a.mdct[0..648] }
+        let n: u64 = if short { 6 } else { 18 }
+        for w in 0..(18/n) {
+            let start = 18*gr + (18-n)/2 + w*n
+            for k in 0..n {
+                let sum = 0.0
+                for i in 0..(2*n) { sum += input[start+i] * matrix[2*n*k+i] }
+                for i in 0..(2*n) { output[start+i] += sum * matrix[2*n*k+i] * (n/2).to_f64() }
+            }
+        }
+    }
+    for i in 18..90 { assert (input[i] - output[i]).abs() < 1e-13 }
+}
+
 struct LayerHistory {
     pcm: [f64; 512] = [0.0; 512]
     head: u64 = 0
     bands: [f64; 1152] = [0.0; 1152]
 }
 
-fn LayerHistory.analyze(mut h: LayerHistory, a: LayerAnalysis, stereo: [f32], channel: u64, mut bins: [f64]) {
+fn LayerHistory.analyze(mut h: LayerHistory, a: LayerAnalysis, stereo: [f32], channel: u64, block: LayerBlock, mut bins: [f64]) {
     for slot in 0..18 {
         h.head = (h.head + 480) & 511
         for i in 0..32 { h.pcm[h.head + i] = stereo[2 * (32 * slot + 31 - i) + channel].to_f64() }
@@ -56,14 +103,27 @@ fn LayerHistory.analyze(mut h: LayerHistory, a: LayerAnalysis, stereo: [f32], ch
             h.bands[36 * band + 18 + slot] = if (band & slot & 1) != 0 { -sum } else { sum }
         }
     }
+    let matrix = match block { .Start => a.start[0..648], .Stop => a.stop[0..648], _ => a.mdct[0..648] }
     for band in 0..32 {
-        for k in 0..18 {
-            let sum = 0.0
-            for i in 0..36 { sum += h.bands[36 * band + i] * a.mdct[36 * k + i] }
-            bins[18 * band + k] = sum
+        if block == .Short {
+            // Keep the three windows interleaved for the common stereo
+            // and cutoff passes. Short blocks skip alias cancellation.
+            for w in 0..3 {
+                for k in 0..6 {
+                    let sum = 0.0
+                    for i in 0..12 { sum += h.bands[36 * band + 6 + 6*w + i] * a.short[12*k + i] }
+                    bins[18 * band + 3*k + w] = sum
+                }
+            }
+        } else {
+            for k in 0..18 {
+                let sum = 0.0
+                for i in 0..36 { sum += h.bands[36 * band + i] * matrix[36 * k + i] }
+                bins[18 * band + k] = sum
+            }
         }
         for k in 0..18 { h.bands[36 * band + k] = h.bands[36 * band + 18 + k] }
-        if band == 0 { continue }
+        if band == 0 || block == .Short { continue }
         for i in 0..8 {
             let lo = band * 18 - 1 - i
             let hi = band * 18 + i

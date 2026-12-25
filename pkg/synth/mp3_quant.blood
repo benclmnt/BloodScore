@@ -31,6 +31,7 @@ priv struct Allocation {
 }
 
 struct Spectrum {
+    block: LayerBlock = .Long
     bins: [f64; 576] = [0.0; 576]
     priv magnitudes: [f64; 576] = [0.0; 576]
     priv ix: [u64; 576] = [0; 576]
@@ -113,11 +114,17 @@ priv fn Spectrum.try_gain(mut s: Spectrum, gain: u64, bands: [u16]) -> Allocatio
         a.big = i
     }
     if fixed < a.bits { a.bits = fixed; a.count1 = 1 }
-    let n: u64 = 0
-    while bands[n].to_u64() < a.big { n += 1 }
-    a.r0 = REGION0[n]
-    a.r1 = REGION1[n]
-    a.limits = [std.num.min(a.big, bands[a.r0 + 1].to_u64()), std.num.min(a.big, bands[a.r0 + a.r1 + 2].to_u64()), a.big]
+    if s.block == .Long {
+        let n: u64 = 0
+        while bands[n].to_u64() < a.big { n += 1 }
+        a.r0 = REGION0[n]
+        a.r1 = REGION1[n]
+        a.limits = [std.num.min(a.big, bands[a.r0 + 1].to_u64()), std.num.min(a.big, bands[a.r0 + a.r1 + 2].to_u64()), a.big]
+    } else {
+        // window_switching_flag leaves two books and an implicit split.
+        let split = if s.block == .Short { 3 * bands[3].to_u64() } else { bands[8].to_u64() }
+        a.limits = [std.num.min(a.big, split), a.big, a.big]
+    }
     let start: u64 = 0
     for r in 0..3 {
         let (table, bits) = best_book(s.ix[start..a.limits[r]])
@@ -159,7 +166,7 @@ priv fn ScaleFactors.write(sf: ScaleFactors, mut stream: LayerBits) {
 
 priv fn Spectrum.shape(mut s: Spectrum, bands: [u16], mpeg1: bool, slope: f64, budget: u64) {
     s.scales = ScaleFactors {}
-    if slope == 0.0 || budget < 128 { return }
+    if s.block == .Short || slope == 0.0 || budget < 128 { return }
     let power: [f64; 21] = [0.0; 21]
     let peak = 0.0
     for b in 0..21 {
@@ -193,8 +200,23 @@ priv fn Spectrum.shape(mut s: Spectrum, bands: [u16], mpeg1: bool, slope: f64, b
     if mpeg1 && s.scales.high == 0 && (s.scales.low == 1 || s.scales.low == 2) { s.scales.high = 1 }
 }
 
+// Short block main data is in scalefactor band, window, line order.
+priv fn Spectrum.reorder(mut s: Spectrum, bands: [u16]) {
+    let bins = s.bins
+    let at: u64 = 0
+    for b in 0..13 {
+        for w in 0..3 {
+            for i in bands[b].to_u64()..bands[b+1].to_u64() {
+                s.bins[at] = bins[3*i+w]
+                at += 1
+            }
+        }
+    }
+}
+
 // Search for the finest global step whose Huffman data fits this channel.
 fn Spectrum.allocate(mut s: Spectrum, bands: [u16], mpeg1: bool, slope: f64, budget: u64) -> u64 {
+    if s.block == .Short { s.reorder(bands) }
     for i in 0..576 {
         let x = s.bins[i].abs()
         s.magnitudes[i] = (x * x.sqrt()).sqrt()
@@ -214,18 +236,27 @@ fn Spectrum.allocate(mut s: Spectrum, bands: [u16], mpeg1: bool, slope: f64, bud
 }
 
 fn Spectrum.side(s: Spectrum, mut stream: LayerBits, mpeg1: bool) {
-    s.layout.side(mut stream, mpeg1, s.scales.compress(mpeg1))
+    s.layout.side(mut stream, mpeg1, s.scales.compress(mpeg1), s.block)
 }
 
-priv fn Allocation.side(a: Allocation, mut stream: LayerBits, mpeg1: bool, compress: u64) {
+priv fn Allocation.side(a: Allocation, mut stream: LayerBits, mpeg1: bool, compress: u64, block: LayerBlock) {
     stream.put(a.bits, 12)
     stream.put(a.big / 2, 9)
     stream.put(a.gain, 8)
     stream.put(compress, if mpeg1 { 4 } else { 9 })
-    stream.put(0, 1) // window_switching_flag
-    for book in a.tables { stream.put(book, 5) }
-    stream.put(a.r0, 4)
-    stream.put(a.r1, 3)
+    if block == .Long {
+        stream.put(0, 1) // window_switching_flag
+        for book in a.tables { stream.put(book, 5) }
+        stream.put(a.r0, 4)
+        stream.put(a.r1, 3)
+    } else {
+        stream.put(1, 1)
+        stream.put(match block { .Start => 1, .Short => 2, _ => 3 }, 2)
+        stream.put(0, 1) // mixed_block_flag
+        stream.put(a.tables[0], 5)
+        stream.put(a.tables[1], 5)
+        stream.put(0, 9) // subblock_gain
+    }
     if mpeg1 { stream.put(0, 1) } // preflag
     stream.put(if compress == 0 { 0 } else { 1 }, 1) // scalefac_scale
     stream.put(a.count1, 1)
@@ -256,6 +287,33 @@ fn Spectrum.write_data(s: Spectrum, mut stream: LayerBits) {
         stream.put(MP3_CODE[code].to_u64(), MP3_LENGTH[code].to_u64())
         for j in i..(i + 4) { s.write_value(mut stream, j, 0) }
         i += 4
+    }
+}
+
+test "Layer III switched blocks have two Huffman regions and short data in window order" {
+    for rate in 0..9 {
+        for block in [LayerBlock.Start, .Short, .Stop] {
+            let s = Spectrum { block }
+            let bands = if block == .Short { MP3_SHORT[14*rate..14*(rate+1)] } else { MP3_BANDS[23*rate..23*(rate+1)] }
+            let mpeg1 = rate >= 3 && rate < 6
+            for i in 0..576 { s.bins[i] = (i+1).to_f64() / 1024.0 }
+            let used = s.allocate(bands, mpeg1, 0.1, 3900)
+            let split: u64 = if block == .Short || mpeg1 { 36 } else { 54 }
+            assert s.layout.limits[0] == (if rate == 8 { split * 2 } else { split })
+            assert s.layout.limits[1] == s.layout.big && s.layout.tables[2] == 0
+            if block == .Short {
+                let width = bands[1].to_u64()
+                assert s.bins[1] == 4.0 / 1024.0 && s.bins[width] == 2.0 / 1024.0
+                assert s.bins[2*width] == 3.0 / 1024.0 && s.bins[575] == 576.0 / 1024.0
+                assert s.scales.bits() == 0
+            }
+            let side = LayerBits {}
+            s.side(mut side, mpeg1)
+            assert side.bytes.len()*8 + side.count == (if mpeg1 { 59 } else { 63 })
+            let data = LayerBits {}
+            s.write_data(mut data)
+            assert data.bytes.len()*8 + data.count == used && used <= 3900
+        }
     }
 }
 

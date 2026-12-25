@@ -7,7 +7,7 @@ priv struct LayerFormat {
     rate: u64
     scale: f32
     mpeg1: bool
-    band: u64
+    index: u64
     frame: u64
     side: u64
     size: u64
@@ -44,7 +44,7 @@ priv fn layer_format(input: u64, requested: u64) -> LayerFormat fails { Error } 
     // presets.c abr_switch_map leaves headroom for quantization peaks.
     let scale: f32 = match kbps { 192 => 0.97, 224 => 0.98, 256 | 320 => 1.0, _ => 0.95 }
     LayerFormat {
-        rate, scale, mpeg1, band: (3 * version + frequency) * 23, frame: if mpeg1 { 1152 } else { 576 }, side: if mpeg1 { 36 } else { 21 }
+        rate, scale, mpeg1, index: 3 * version + frequency, frame: if mpeg1 { 1152 } else { 576 }, side: if mpeg1 { 36 } else { 21 }
         size: numerator / rate, fraction: numerator % rate, cutoff: std.num.min(576, hz * 1152 / rate)
         header: header | (bitrate << 12) | (frequency << 10) | 0x44
     }
@@ -52,6 +52,7 @@ priv fn layer_format(input: u64, requested: u64) -> LayerFormat fails { Error } 
 
 priv struct LayerEncoder {
     analysis: LayerAnalysis = LayerAnalysis.new()
+    detector: Onsets = Onsets {}
     left: LayerHistory = LayerHistory {}
     right: LayerHistory = LayerHistory {}
     channels: Vec<Spectrum> = []
@@ -60,6 +61,39 @@ priv struct LayerEncoder {
     reserve: u64 = 0
     activity: f64 = 0.0
     lag: u64
+}
+
+// A subband slot is centred about 240 samples behind the input. The
+// next granule's three short windows cover roughly -48..720 relative
+// to this granule. Look ahead one short hop to switch before an attack.
+@derive(Copy)
+priv struct Onsets {
+    last: [f64; 2] = [0.0; 2]
+    power: f64 = 0.0
+    remaining: u64 = 0
+    previous: LayerBlock = .Long
+}
+
+priv fn Onsets.block(mut d: Onsets, ahead: [f32]) -> LayerBlock {
+    let now = d.remaining > 0
+    if now { d.remaining -= 1 }
+    // Compare first-difference energy over half-hop intervals. Decay
+    // slowly enough to ignore beating between sustained harmonics.
+    for j in 0..6 {
+        let power = 0.0
+        for i in 0..192 {
+            let x = ahead[j*192+i].to_f64()
+            let dx = x - d.last[i&1]
+            d.last[i&1] = x
+            power += dx*dx
+        }
+        if power > 12.0 * d.power + 1e-7 { d.remaining = if j < 3 { 1 } else { 2 } }
+        d.power = std.num.max(power, 0.65 * d.power)
+    }
+    d.previous = if now || (d.previous == .Short && d.remaining > 0) { .Short }
+        else if d.previous == .Short { .Stop }
+        else if d.remaining > 0 { .Start } else { .Long }
+    d.previous
 }
 
 priv fn LayerEncoder.new(f: LayerFormat) -> LayerEncoder {
@@ -80,8 +114,13 @@ priv fn LayerEncoder.analyze(mut e: LayerEncoder, f: LayerFormat, stereo: [f32])
     let energy = 0.0
     for gr in 0..(f.frame / 576) {
         let pos = gr * 1152
-        e.left.analyze(e.analysis, stereo[pos..pos+1152], 0, mut e.channels[2 * gr].bins)
-        e.right.analyze(e.analysis, stereo[pos..pos+1152], 1, mut e.channels[2 * gr + 1].bins)
+        // At 44.1/48 kHz even the long hop is <= 13.1 ms. Keep its
+        // frequency resolution there; short blocks cost more tonal noise.
+        let block = if f.rate < 44100 { e.detector.block(stereo[pos+384..pos+1536]) } else { LayerBlock.Long }
+        e.channels[2 * gr].block = block
+        e.channels[2 * gr+1].block = block
+        e.left.analyze(e.analysis, stereo[pos..pos+1152], 0, block, mut e.channels[2 * gr].bins)
+        e.right.analyze(e.analysis, stereo[pos..pos+1152], 1, block, mut e.channels[2 * gr + 1].bins)
         for k in 0..f.cutoff {
             let l = e.channels[2 * gr].bins[k]
             let r = e.channels[2 * gr + 1].bins[k]
@@ -161,9 +200,10 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     }
     let total = 0.0
     for weight in weights { total += weight }
-    let bands = MP3_BANDS[f.band..f.band+23]
     let left = e.budget(size - f.side, activity)
     for i in 0..e.channels.len() {
+        let bands = if e.channels[i].block == .Short { MP3_SHORT[14*f.index..14*(f.index+1)] }
+            else { MP3_BANDS[23*f.index..23*(f.index+1)] }
         let budget = if i + 1 == e.channels.len() { left } else if weights[i] == 0.0 { 0 } else { (left.to_f64() * (weights[i] / std.num.max(weights[i], total))).to_u64() }
         left -= e.channels[i].allocate(bands, f.mpeg1, slopes[i], std.num.min(4095, budget))
         e.channels[i].side(mut out, f.mpeg1)
@@ -221,14 +261,37 @@ pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions,
     let encoder = LayerEncoder.new(f)
     let count = f.frames(frames, converter.input)
     let out = f.begin(count)
+    // Carry the detector's 192-sample lookahead between frames. Keep
+    // progress on the encoded input clock, excluding those samples.
+    let ahead: [f32; 384] = [0.0; 384]
+    converter.fill(mut playback, frames, 0, mut ahead)
     for i in 0..count {
-        let pcm: [f32; 2304] = [0.0; 2304]
-        let done = converter.fill(mut playback, frames, i * f.frame, mut pcm[0..2*f.frame])
-        for i in 0..(2 * f.frame) { pcm[i] *= f.scale }
+        let pcm: [f32; 2688] = [0.0; 2688]
+        for j in 0..384 { pcm[j] = ahead[j] }
+        converter.fill(mut playback, frames, i * f.frame + 192, mut pcm[384..2*f.frame+384])
+        for j in 0..384 { ahead[j] = pcm[2*f.frame+j] }
+        for j in 0..(2 * f.frame+384) { pcm[j] *= f.scale }
         encoder.frame(f, pcm, mut out)
-        if !go(done, frames) { fail Error.Stopped }
+        if !go(converter.progress(frames, (i+1) * f.frame), frames) { fail Error.Stopped }
     }
     std.bytes.Bytes.into_vec(move out.bytes)
+}
+
+test "Mp3Encoder anticipates an attack in either channel and joins nearby bursts" {
+    let d = Onsets {}
+    let pcm: [f32; 1152] = [0.0; 1152]
+    assert d.block(pcm) == .Long
+    pcm[1] = 0.1
+    assert d.block(pcm) == .Start
+    pcm[1] = 0.0
+    assert d.block(pcm) == .Short
+    pcm[1140] = 1.0
+    assert d.block(pcm) == .Short
+    pcm[1140] = 0.0
+    assert d.block(pcm) == .Short
+    assert d.block(pcm) == .Short
+    assert d.block(pcm) == .Stop
+    assert d.block(pcm) == .Long
 }
 
 test "Mp3Encoder main_data_begin spends a silent frame's spare slots on an attack" {
@@ -236,7 +299,7 @@ test "Mp3Encoder main_data_begin spends a silent frame's spare slots on an attac
         let f = layer_format(44100, kbps)?
         let encoder = LayerEncoder.new(f)
         let out = f.begin(4)
-        let pcm: [f32; 2304] = [0.0; 2304]
+        let pcm: [f32; 2688] = [0.0; 2688]
         let available: u64 = 0
         for frame in 0..4 {
             if frame == 1 {
@@ -278,7 +341,7 @@ test "Mp3Encoder favours the stronger mid or side signal even after polarity rev
     for sign in [1.0f32, -1.0f32] {
         let encoder = LayerEncoder.new(f)
         let out = f.begin(1)
-        let pcm: [f32; 2304] = [0.0; 2304]
+        let pcm: [f32; 2688] = [0.0; 2688]
         for i in 0..f.frame {
             let x = ((i * 73) % 541).to_f32() / 541.0 - 0.5
             pcm[2*i] = x
@@ -328,7 +391,7 @@ test "Mp3Encoder stereo frame budgets, rates and padding cadence" {
         let pads = ((count - 1) * f.fraction + rate - 1) / rate
         assert out.bytes.len() + count * f.size + pads == size
         let encoder = LayerEncoder.new(f)
-        let pcm: [f32; 2304] = [0.0; 2304]
+        let pcm: [f32; 2688] = [0.0; 2688]
         for i in 0..f.frame {
             pcm[2*i] = ((i * 37) % 197).to_f32() / 197.0 - 0.5
             pcm[2*i+1] = ((i * 137) % 991).to_f32() / 991.0 - 0.5
