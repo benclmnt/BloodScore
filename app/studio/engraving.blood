@@ -25,6 +25,8 @@ pub struct Engraving {
     pub pages: Vec<PageInk> = []
     /// The score changed since it was laid out.
     pub stale: bool = true
+    /// These are only the first pages, to be seen while the whole score is laid out; for anything else they are stale.
+    pub draft: bool = false
     /// The measures to frame in red, as of the last layout.
     pub faults: Vec<ms_score.BadMeasure> = []
     /// What else to draw over it.
@@ -53,6 +55,11 @@ pub fn engrave(mut s: App, mut glyphs: Glyphs) -> bool needs { InkHost, std.sys.
     s.reveal_tab()
     s.drop_behind()
     let worked = s.docs[ix].pages.stale
+    if worked && s.draft_pages(ix) {
+        s.docs[ix].take_selection()
+        s.ink_view(ix, mut glyphs)
+        return true
+    }
     if worked {
         if s.docs[ix].dirty() { s.docs[ix].unkept = true }
         let t0 = std.perf.now_ns()
@@ -69,20 +76,57 @@ pub fn engrave(mut s: App, mut glyphs: Glyphs) -> bool needs { InkHost, std.sys.
     s.follow_timeline()
     worked = s.offer_drums() || worked
     worked = s.take_braille() || worked
-    let (lo, hi) = s.docs[ix].view.canvas.sheets_in(s.docs[ix].view.visible())
-    let t0 = std.perf.now_ns()
-    let bare = [page for page in lo..hi if !s.docs[ix].pages.pages[page].inked]
-    let painted = bare.len()
-    s.docs[ix].ink_pages(mut glyphs, bare)
-    for page in lo..hi {
-        worked = s.docs[ix].tint_page(page, s.prefs) || worked
-    }
-    if painted > 0 && s.trace { std.sys.Stdio.eprintln("ink: ${(std.perf.now_ns() - t0) / 1000} µs, $painted pages") }
+    let (painted, tinted) = s.ink_view(ix, mut glyphs)
+    worked = tinted || worked
     worked = s.show_preview(mut glyphs) || worked
     worked = s.show_line_panel(mut glyphs) || worked
     let more = s.engrave_nav(mut glyphs, painted > 0)
     if more || painted > 0 { s.drop_far(ix) }
     more || worked || painted > 0
+}
+
+/// Paints what is in view and not painted yet: how many pages that were, and whether any page has other colours now.
+priv fn App.ink_view(mut s: App, ix: u64, mut glyphs: Glyphs) -> (u64, bool) needs { InkHost, std.sys.Stdio, std.tasks.Tasks } {
+    let (lo, hi) = s.docs[ix].view.canvas.sheets_in(s.docs[ix].view.visible())
+    let t0 = std.perf.now_ns()
+    let bare = [page for page in lo..hi if !s.docs[ix].pages.pages[page].inked]
+    let tinted = false
+    s.docs[ix].ink_pages(mut glyphs, bare)
+    for page in lo..hi { tinted = s.docs[ix].tint_page(page, s.prefs) || tinted }
+    if !bare.is_empty() && s.trace { std.sys.Stdio.eprintln("ink: ${(std.perf.now_ns() - t0) / 1000} µs, ${bare.len()} pages") }
+    (bare.len(), tinted)
+}
+
+/// The most pages laid out ahead of the rest of a score.
+priv const FIRST_PAGES: u64 = 4
+
+/// Of a score that was just opened, lays out only the pages in view; the next `engrave` does all of it. False if there is no
+/// use in that: they need nearly all of the score, or show more than its notes, or aren't where they will be.
+fn App.draft_pages(mut s: App, ix: u64) -> bool needs { std.sys.Stdio, std.tasks.Tasks } {
+    let d: view Doc = s.docs[ix]
+    let score: view ms_score.Score = d.editor.s()
+    if d.pages.draft || !d.pages.layout.pages.is_empty() || d.view.canvas.pages > 0 || d.editor.view.cur != 0 || s.writing.is_some() { return false }
+    if !(score.layout_mode is .Page) || score.show_gap_rests != s.aids.gaps || s.aids.skylines { return false }
+    let t0 = std.perf.now_ns()
+    let size = ms_layout.page_size(score.style)
+    let count: u64 = for n in 1..=FIRST_PAGES {
+        // As many as go beyond the edge of the window: with fewer they would be put in its middle.
+        let v = d.view
+        v.set_canvas(Canvas { pages: n + 1, page_w: size.w, page_h: size.h, vertical: v.canvas.vertical })
+        if v.is_ready() && v.canvas.sheets_in(v.visible()).1 <= n { break n }
+    } else { 0 }
+    let .Some(first) = ms_layout.lay_out_first(score, count) else { return false }
+    s.set_layout(ix, move first, [], size)
+    s.docs[ix].pages.stale = true
+    s.docs[ix].pages.draft = true
+    s.docs[ix].pages.aids = s.aids
+    if s.trace { std.sys.Stdio.eprintln("draft: ${(std.perf.now_ns() - t0) / 1000} µs, $count pages") }
+    true
+}
+
+/// Lays out the rest of the score in front if only its first pages are, before anything is done with it.
+fn App.finish_layout(mut s: App, mut glyphs: Glyphs) needs { InkHost, std.sys.Stdio, std.tasks.Tasks } {
+    if s.active < s.docs.len() && s.docs[s.active].pages.draft { let _ = engrave(mut s, mut glyphs) }
 }
 
 /// How many pages of a tab the GPU keeps before those out of sight go, and how many next to what is in view stay then.
@@ -141,6 +185,7 @@ fn App.lay_out_wide(mut s: App, ix: u64) needs { std.tasks.Tasks } {
 
 /// The layout to bring up to date, and what has changed since.
 priv fn Doc.take_layout(mut d: Doc, aids: Aids) -> (ms_layout.Layout, ms_score.Reach) {
+    if std.mem.replace(mut d.pages.draft, false) { d.pages.layout = ms_layout.Layout { flow: [], bars: [] } }
     let cur = d.editor.view.cur
     if d.editor.s().show_gap_rests != aids.gaps {
         d.editor.doc.scores[cur].show_gap_rests = aids.gaps
@@ -277,7 +322,7 @@ pub fn App.set_layout(mut s: App, ix: u64, move layout: ms_layout.Layout, kept: 
     s.docs[ix].pages.pages.truncate(n)
     for i in 0..n {
         if i == s.docs[ix].pages.pages.len() { s.docs[ix].pages.pages.push(PageInk {}) }
-        if !(if mode is .System { strips[i] } else if mode is .Line { kept[0] } else { kept[i] }) { s.docs[ix].pages.pages[i] = PageInk { held: s.docs[ix].pages.pages[i].held } }
+        if !(if mode is .System { strips[i] } else if mode is .Line { kept[0] } else { i < kept.len() && kept[i] }) { s.docs[ix].pages.pages[i] = PageInk { held: s.docs[ix].pages.pages[i].held } }
     }
     s.docs[ix].view.set_canvas(canvas)
 }
