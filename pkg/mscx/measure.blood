@@ -39,6 +39,40 @@ fn StaffRead.go(mut ctx: StaffRead, rtick: ms_score.Fraction) {
     ctx.midi_rtick = rtick.ticks()
 }
 
+/// Chord/rest lengths accumulate their own rounding. A location can
+/// merely correct it (ReadContext::setLocation), or reset both cursors.
+fn StaffRead.advance(mut ctx: StaffRead, r: Reader, by: ms_score.Fraction, location: bool) fails { Error } {
+    r.check_time(by)?
+    let midi = ctx.midi_rtick.to_i64() + by.ticks().to_i64()
+    if midi.abs() > std.i32.MAX.to_i64() { fail r.invalid() }
+    if location && ctx.rtick == ms_score.Fraction.from_ticks(midi.to_i32()) {
+        ctx.midi_rtick = midi.to_i32()
+        return
+    }
+    let at = r.time_sum(ctx.rtick, by)?
+    // Segment placement and note spelling also use the absolute tick.
+    if !ctx.tick.is_zero() { let _ = r.time_sum(ctx.tick, at)? }
+    ctx.rtick = at
+    ctx.midi_rtick = if location { at.ticks() } else { midi.to_i32() }
+}
+
+test "reject overflowing voice cursors before adding locations or rest durations" {
+    let head = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>"
+    let tail = "</voice></Measure></Staff></Score></museScore>"
+    for (first, second) in [("600000/1", "600000/1"), ("-600000/1", "-600000/1"),
+            ("2147483647/100000000", "2147483647/100000000"), ("10000001/99999989", "10000001/99999971")] {
+        let moves = "<location><fractions>$first</fractions></location><location><fractions>$second</fractions></location>"
+        assert (try read_mscx("$head$moves<Rest/>$tail")) is .Err(.InvalidXml { .. })
+        let rests = "<Rest><duration>$first</duration></Rest><Rest><duration>$second</duration></Rest>"
+        assert (try read_mscx("$head$rests$tail")) is .Err(.InvalidXml { .. })
+    }
+    let back = "<location><fractions>600000/1</fractions></location><location><fractions>-600000/1</fractions></location>"
+    let s = read_mscx("$head$back<Rest/>$tail")?
+    assert s.segments[0].rtick.is_zero()
+    let long = head.replace("<Measure>", "<Measure len='600000/1'>")
+    assert (try read_mscx("$long<Rest/></voice></Measure><Measure len='600000/1'><voice><Rest/>$tail")) is .Err(.InvalidXml { .. })
+}
+
 priv fn begin_voice(mut ctx: StaffRead, voice: u64) {
     ctx.track = ctx.staff * ms_score.VOICES + voice
     ctx.go(ms_score.FRACTION_ZERO)
@@ -221,7 +255,8 @@ priv fn read_measure(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, m
     let explicit_len = !len.is_empty()
     if explicit_len {
         let f = ms_score.Fraction.parse(len) ?? fail r.invalid()
-        if f.den <= 0 || f < ms_score.Fraction.new(1, 128) { fail r.invalid() }
+        r.check_time(f)?
+        if f < ms_score.Fraction.new(1, 128) { fail r.invalid() }
         s.bars[row].ticks = f
     }
     let staff_row = s.bars[row].row.to_u64() + ctx.staff
@@ -338,9 +373,7 @@ priv fn read_location(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, 
     while r.child()? {
         if r.name() == "fractions" {
             let by = r.fraction()?
-            let midi = ctx.midi_rtick + by.ticks()
-            // After tuplets it may only make up for the rounding (ReadContext::setLocation).
-            if ctx.rtick == ms_score.Fraction.from_ticks(midi) { ctx.midi_rtick = midi } else { ctx.go(ctx.rtick.add(by).reduced()) }
+            ctx.advance(r, by, true)?
         }
         else if r.name() == "timeTick" { time_tick = r.int()? != 0 }
         else { r.skip()? }
@@ -457,9 +490,14 @@ priv fn read_voice_item(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId
         "Slur" | "HairPin" | "Pedal" | "Ottava" | "Trill" | "TextLine" | "Volta" | "endSpanner" if s.version <= 207 => {
             read_old_span(mut r, mut s, m, track, ctx.rtick, tag)?
         },
-        "move" => ctx.go(r.fraction()?),
+        "move" => {
+            let at = r.fraction()?
+            let _ = r.time_sum(ctx.tick, at)?
+            ctx.go(at)
+        },
         "tick" => {
-            ctx.go(file_tick(r.number()?, ctx.division).sub(ctx.tick))
+            let tick = file_tick(r.number()?, ctx.division)
+            ctx.go(r.time_sum(tick, ctx.tick.neg())?)
             ctx.last_rtick = ctx.rtick
         },
         "TimeSig" => {
