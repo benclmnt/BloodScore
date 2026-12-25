@@ -25,8 +25,9 @@ SPACES = (*SPACE_WIDTHS, 0x202f, 0x205f, 0x3000)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 DIACRITICS = (range(0x300, 0x370),)
 DIGITS = range(0x30, 0x3a)
+ASCII_SIGNS = (range(0x21, 0x30), range(0x3a, 0x41), range(0x5b, 0x61), range(0x7b, 0x7f))
 ARABIC_VOWELS = range(0x64b, 0x660)
-ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES, *DIACRITICS[0], *DIGITS, *ARABIC_VOWELS)
+ITEM_SYMBOLS = (*MUSIC_SIGNS, *SPACES, *DIACRITICS[0], *DIGITS, *ARABIC_VOWELS, *(c for r in ASCII_SIGNS for c in r))
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
@@ -252,10 +253,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         if script in ('ARABIC', 'HEBREW'):
             for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
                 rows[i].update((c, names) for c, names in row.items() if c in DIACRITICS[0])
-            # Music text also needs a script-specific ASCII cascade;
-            # e.g. an Arabic run can pick Noto Nastaliq Urdu for figures.
-            for i, row in probe(mscore, music, [[letter], DIGITS], ('Lo', 'Nd')):
-                rows[i].update((c, names) for c, names in row.items() if c in DIGITS)
+            # Resolve a number's punctuation in the same script cascade
+            # as its digits. Open the digit engine first: it can also
+            # provide the slash, decimal separator and time delimiter.
+            for i, row in probe(mscore, music, [[letter], DIGITS, *ASCII_SIGNS], ('Lo', 'Nd', *SIGNS)):
+                rows[i].update((c, names) for c, names in row.items() if c in ASCII)
         if script in ('HEBREW', 'GREEK', 'CYRILLIC', 'HANGUL', 'HAN'):
             for i, row in probe(mscore, primary, (ARABIC_VOWELS,), ('Mn',), chr(letter)):
                 rows[i].update((c, names) for c, names in row.items() if c in ARABIC_VOWELS)
@@ -464,7 +466,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
     lines.append('priv fn item_symbol(code: u32) -> u64 {')
-    for group in (MUSIC_SIGNS, SPACE_WIDTHS, DIACRITICS[0], DIGITS, ARABIC_VOWELS):
+    for group in (MUSIC_SIGNS, SPACE_WIDTHS, DIACRITICS[0], DIGITS, ARABIC_VOWELS, *ASCII_SIGNS):
         lo = hex(group.start)
         lines.append(f'    if code >= {lo} && code < {hex(group.stop)} {{ return (code - {lo}).to_u64() + {ITEM_SYMBOLS.index(group.start)} }}')
     lines.append('    match code {')
