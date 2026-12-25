@@ -1055,6 +1055,7 @@ def generate(module, fonts, pack, signed):
     faces = []
     fallback_pairs = []
     fallback_marks = {}
+    fallback_stacking = []
     hebrew_context = defaultdict(list)
     arabic_forms = {}
     arabic_kern = {}
@@ -1440,8 +1441,11 @@ def generate(module, fonts, pack, signed):
             blob += marks
         if not classes and bidi:
             context += ', infer_marks: true'
-        if classes_for_face and bidi and 'GPOS' not in font:
-            context += ', fallback_positions: true'
+        if classes_for_face and 'GPOS' not in font:
+            if bidi:
+                context += ', fallback_positions: true'
+            if ident in outlines:
+                fallback_stacking.append(ident)
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
@@ -1553,13 +1557,15 @@ def generate(module, fonts, pack, signed):
     for ident, offset in fallback_marks.items():
         lines.append(f'        {ident} => {offset},')
     lines += ['        _ => 0', '    }', '}']
+    stack = ' | '.join(map(str, fallback_stacking))
+    lines.append(f'priv fn fallback_stacking(index: u8) -> bool {{ index is {stack} }}')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
     lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])
     lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
               'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {',
               '    if code < 128 { return ascii_fallback(primary, code) }',
-              '    if code >= 0xe000 && code < 0xff00 {',
+              '    if (code >= 0x300 && code < 0x370) || (code >= 0xe000 && code < 0xff00) {',
               '        let substitute: u8 = match primary / 4 {']
     for i, target in substitutions.items():
         lines.append(f'            {i} => {target},')
