@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: MIT
+/// A short overture in the same desktop window. No clock, decoded image or open font survives it.
+namespace studio
+
+// design/intro/build.mjs samples the browser proof at 60 Hz. Twelve transparent plates per frame;
+// each record is an image index, opacity, then the centre and extent in eighths of a point.
+priv const PLATES: u64 = 8
+priv const RECORD: u64 = 10
+priv const FRAME: u64 = 12 * RECORD
+priv const RATE: u64 = 60
+
+priv struct Intro {
+    poses: Vec<u8>
+    images: Vec<ui.ImageId> = []
+    began: u64 = 0
+    frame: u64 = 0
+    last: u64
+    done: bool = false
+    quit: bool = false
+    resized: Option<ui.WindowInfo> = .None
+}
+
+priv fn Intro.load(move bytes: Vec<u8>) -> Option<Intro> {
+    if bytes.len() < FRAME || bytes.len() % FRAME != 0 { return .None }
+    for i in 0..bytes.len() / RECORD { if bytes[i * RECORD].to_u64() >= PLATES { return .None } }
+    let last = bytes.len() / FRAME - 1
+    .Some(Intro { poses: move bytes, last })
+}
+
+priv fn Intro.upload(mut a: Intro, dir: str, mut w: ui.Window) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    for i in 0..PLATES {
+        let path = std.path.join(dir, "$i.png")
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return false }
+        let .Some((width, height, pixels)) = ms_layout.picture_pixels(path, bytes, 2048.0, "") else { return false }
+        let image = w.upload_image(pixels, width.to_u64(), height.to_u64())
+        if image.is_none() { return false }
+        a.images.push(image)
+    }
+    true
+}
+
+priv fn Intro.release(a: Intro, mut w: ui.Window) needs { ui.WindowHost } {
+    for image in a.images { w.release_image(image) }
+}
+
+priv fn coord(bytes: [u8], i: u64) -> f32 {
+    (bytes[i].to_u64() + bytes[i + 1].to_u64() * 256).to_f32() * 0.125
+}
+
+priv fn Intro.draw(a: Intro, mut v: ui.View<Msg>) {
+    let width = v.width()
+    let height = v.height()
+    let k = std.num.min(width / 1440.0, height / 800.0)
+    let skip = studio.tables.action_ix("show-welcome")
+    v.key(.Escape, ui.Mods {}, .Do { action: skip })
+    v.key(.Enter, ui.Mods {}, .Do { action: skip })
+    let bg = v.style(ui.Style { bg: .Some(rgb(0x0a0a0a)), clip_children: true })
+    v.stack("welcome", ui.Box { style: bg, ..ui.Box.fill() }) { mut v =>
+        if a.images.len() != PLATES { return }
+        let b = a.poses.view_of()
+        for j in 0..FRAME / RECORD {
+            let i = a.frame * FRAME + j * RECORD
+            if b[i + 1] == 0 { continue }
+            let size = ui.Size { w: coord(b, i + 6) * k, h: coord(b, i + 8) * k }
+            let left = (width - size.w) * 0.5 + (coord(b, i + 2) - 4096.0) * k
+            let top = (height - size.h) * 0.5 + (coord(b, i + 4) - 4096.0) * k
+            if left >= width || top >= height || left + size.w <= 0.0 || top + size.h <= 0.0 { continue }
+            // Padding cannot be negative. For an overscan plate, put its layout box inside the
+            // window and expand about a point in the visible portion at paint time.
+            let x = std.num.max(0.0, left)
+            let y = std.num.max(0.0, top)
+            let w = std.num.min(width, left + size.w) - x
+            let h = std.num.min(height, top + size.h) - y
+            let ratio = std.num.min(w / size.w, h / size.h)
+            let ax = if left < 0.0 { -left / (size.w - w) } else { 0.0 }
+            let ay = if top < 0.0 { -top / (size.h - h) } else { 0.0 }
+            let pad = ui.Insets { left: x + (w - size.w * ratio) * ax, top: y + (h - size.h * ratio) * ay }
+            let alpha = b[i + 1].to_f32() / 255.0
+            let style = v.style(ui.Style { opacity: alpha * alpha, scale: 1.0 / ratio, anchor_x: ax, anchor_y: ay })
+            v.col_ix(j, ui.Box { pad, ..ui.Box.fill() }) { mut v =>
+                v.image_styled("plate", ui.Size { w: size.w * ratio, h: size.h * ratio }, a.images[b[i].to_u64()], style)
+            }
+        }
+    }
+    v.describe(0, "Welcome to BloodScore. Music, without the wait. Continue")
+    v.on_click(.Do { action: skip })
+}
+
+priv fn Intro.tick(mut a: Intro, now: u64) {
+    let ns = std.num.min(now - a.began, 6000000000)
+    a.frame = std.num.min(a.last, ns * RATE / 1000000000)
+}
+
+priv fn Intro.take(mut a: Intro, msg: Msg) {
+    match msg {
+        .Playing => if a.began != 0 { a.tick(std.perf.now_ns()) }
+        .Resized { info } => a.resized = .Some(info)
+        .Do { action } => {
+            a.done = true
+            a.quit = action == studio.tables.action_ix("quit")
+        }
+        _ => ()
+    }
+}
+
+/// A normal, quiet piano audition on the existing synth thread and system output. Never send it to a MIDI device.
+priv fn welcome_note() -> Sound {
+    let strike = ms_midi.Strike { instrument: "piano", tones: [ms_midi.Tone { key: 71, velocity: 48 }] }
+    .Strike { strike, voice: .None, level: (0.36, 0.36), ms: 2000, out: .None }
+}
+
+/// Consume the request before Stage.keep_up offers to open scores by default. The same window and runner
+/// are returned to the editor, whose first turn must not wait for another input event after the skip.
+fn Stage.welcome(mut g: Stage, mut r: ui.app.Runner<Win, Msg>, args: Args, sounds: std.sync.Channel<Sound>) -> bool needs { ui.WindowHost, StudioHost, bscore.Machine } {
+    if !g.app.show_welcome { return true }
+    g.app.show_welcome = false
+    let dir = resource("assets/intro")
+    let bytes = std.sys.Fs.read(std.path.join(dir, "welcome.poses")) catch { std.sys.IoError { .. } => return true }
+    let .Some(a) = Intro.load(move bytes) else { return true }
+    if g.hidden || StudioHost.reduce_motion() != 0 { a.frame = a.last }
+    let played = false
+    let title = g.app.window_title()
+    r.invalidate(.Main)
+    r.wake_now()
+    defer {
+        r.with_window(.Main) { mut w => a.release(mut w) }
+        r.invalidate(.Main)
+        r.wake_now()
+    }
+    while !a.done {
+        if !r.next(mut a, { a, mut sh =>
+            sh.window_with(.Main, title, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: args.width, h: 900.0 }, min: .Some(ui.app.Size { w: 1050.0, h: 500.0 }), tabbed: true }
+                theme: .Dark
+                capacity: WINDOW_NODES
+            })
+            sh.on_change { info => .Resized { info } }
+            sh.on_close(.Do { action: studio.tables.action_ix("quit") })
+            sh.on_quit(.Do { action: studio.tables.action_ix("quit") })
+            if a.frame < a.last { sh.every("welcome", std.time.nanos(1000000000 / RATE), .Playing) }
+        }, { _, a, mut v => a.draw(mut v) }, { mut a, move msg, _ => a.take(msg) }) { return false }
+        if a.done { break }
+        if a.images.is_empty() {
+            let ok = false
+            r.with_window(.Main) { mut w => ok = a.upload(dir, mut w) }
+            if !ok { return true }
+            a.began = std.perf.now_ns()
+            r.invalidate(.Main)
+            r.wake_now()
+        } else if g.hidden {
+            if !args.shot.is_empty() {
+                let shot = false
+                r.with_window(.Main) { mut w => shot = w.screenshot(args.shot) }
+                if shot { return false }
+            }
+            break
+        } else if !played && a.frame >= 14 && a.frame < 36 {
+            played = true
+            let _ = sounds.send(welcome_note())
+        }
+    }
+    if a.resized is .Some(info) { g.app.on(.Resized { info }) }
+    if a.quit { g.app.on(.Do { action: studio.tables.action_ix("quit") }) }
+    if !g.hidden { g.app.unstored = true }
+    !g.app.quit
+}
+
+test "the welcome clock skips missed frames, holds the card and accepts dismissal throughout" {
+    let bytes = Vec.filled<u8>(FRAME * 277, 0)
+    let .Some(a) = Intro.load(bytes.clone()) else { assert false; return }
+    a.began = 100
+    a.tick(1000000100)
+    assert a.frame == 60
+    a.tick(4600000100)
+    assert a.frame == a.last && !a.done
+    a.tick(100000000000)
+    assert a.frame == a.last
+    a.take(.Do { action: studio.tables.action_ix("show-welcome") })
+    assert a.done && !a.quit
+    bytes[0] = PLATES.to_u8()
+    assert Intro.load(move bytes).is_none() && Intro.load([]).is_none()
+}
+
+test "the welcome is requested only on an empty first launch, not after storing even unchanged settings" {
+    provide { bscore.Machine } {
+        provide { std.sys.MemFs } {
+            let first = Stage.new(false, false)
+            assert first.app.show_welcome && !Stage.new(true, false).app.show_welcome
+            let base = first.app.stored()
+            let path = settings_path()
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.write_text(path, set_here(base, "", base))?
+            assert !Stage.new(false, false).app.show_welcome
+        }
+    }
+}
+
+test "the welcome plays one soft piano note, locally only" {
+    let .Strike { strike, out, ms, .. } = welcome_note() else { assert false; return }
+    assert strike.tones.len() == 1 && strike.tones[0].key == 71 && strike.tones[0].velocity == 48
+    assert out.is_none() && ms == 2000
+}
