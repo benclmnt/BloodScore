@@ -11,7 +11,7 @@ import subprocess
 import unicodedata
 from fontTools.unicodedata import Scripts, mirrored, script, script_horizontal_direction
 from fontTools.pens.recordingPen import RecordingPen
-from fontTools.ttLib import TTCollection, TTFont
+from fontTools.ttLib import TTCollection, TTFont, newTable
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
 from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI,
@@ -487,6 +487,10 @@ def script_runs(codes, pack):
             result.append(pack(c, 3) + pack(ident, 2))
             last = ident
     lines = [f'priv const SCRIPT_RUNS: str = r"{"".join(result)}"',
+             'priv const SCRIPT_COMMON: u8 = 0',
+             f'priv const SCRIPT_LATIN: u8 = {scripts["Latn"]}',
+             f'priv const SCRIPT_GREEK: u8 = {scripts["Grek"]}',
+             f'priv const SCRIPT_CYRILLIC: u8 = {scripts["Cyrl"]}',
              f'priv const SCRIPT_HANGUL: u8 = {scripts["Hang"]}',
              f'priv const SCRIPT_HAN: u8 = {scripts["Hani"]}',
              f'priv const SCRIPT_HEBREW: u8 = {scripts["Hebr"] | 128}',
@@ -698,6 +702,17 @@ def mark_tables(font, pack, signed):
     return ''.join(tables)
 
 
+def track_interpolation(track):
+    """HarfBuzz AAT tracking, in design units at the opening point size."""
+    yield f'if points <= {track[0][0]} {{ return {float(track[0][1])} }}'
+    for (a, x), (b, y) in zip(track, track[1:]):
+        if x != y:
+            yield f'if points <= {b} {{ return {float(x)} + (points - {a}) * ({float(y-x)}) / {b-a} }}'
+        elif x != track[-1][1]:
+            yield f'if points <= {b} {{ return {float(x)} }}'
+    yield f'return {float(track[-1][1])}'
+
+
 def fallback_metrics(pack):
     """CoreText substitutes invisible controls too. Capture only the line
     metrics and bearings needed by QFontEngineMulti, never system outlines.
@@ -804,8 +819,39 @@ def fallback_metrics(pack):
                 if mask & (1 << i):
                     assert all(blank([raw], c) == ideographic[i*12:i*12+12] for c in codes)
             lines.append(f'        c if face.songti & {mask} != 0 && c >= {hex(codes[0])} && c <= {hex(codes[-1])} => {key},')
-    return lines + ['        _ => 0', '    }', '}', f'priv const IDEOGRAPHIC_SPACE: u8 = {key}',
-                    f'priv const FALLBACK_METRICS: str = r"{data}{extra}"', '']
+    # The missing-family UI blank is in PingFang UI, not the public
+    # PingFang face. Its advance includes the UI face's AAT track.
+    request = QFont('Missing UI Probe')
+    request.setPixelSize(200)
+    request.setStyleStrategy(QFont.StyleStrategy.PreferTypoLineMetrics)
+    layout = QTextLayout('\u3000', request)
+    layout.beginLayout()
+    layout.createLine()
+    layout.endLayout()
+    run, = layout.glyphRuns()
+    raw = run.rawFont()
+    trak = newTable('trak')
+    trak.decompile(bytes(raw.fontTable('trak')), TTFont())
+    track, = trak.horizData.values()
+    ui = blank([raw] * 4, 0x3000)
+    # At small engine sizes CoreText also varies the nominal advance.
+    # Keep only the nonzero prefix of its difference from the display master.
+    glyphs = run.glyphIndexes()
+    display = raw.advancesForGlyphIndexes(glyphs)[0].x() / raw.unitsPerEm()
+    widths = []
+    for ppem in range(1, 257):
+        raw.setPixelSize(ppem)
+        width = round(raw.advancesForGlyphIndexes(glyphs)[0].x() * 64)
+        widths.append(pack(width - int(display * ppem * 64), 1))
+    deltas = ''.join(widths).rstrip(pack(0, 1))
+    assert len(deltas) < 128
+    lines += ['        _ => 0', '    }', '}', f'priv const IDEOGRAPHIC_SPACE: u8 = {key}',
+              f'priv const UI_IDEOGRAPHIC_SPACE: u8 = {2 + len(data + extra) // 48}',
+              f'priv const UI_BLANK_DELTAS: str = r"{deltas}"',
+              f'priv const FALLBACK_METRICS: str = r"{data}{extra}{ui}"',
+              'priv fn ui_space_tracking(points: f64) -> f64 {']
+    lines.extend('    ' + line for line in track_interpolation(sorted(track.items())))
+    return lines + ['}', '']
 
 
 def contour_winding(font, raw, pack, names):
@@ -1581,13 +1627,9 @@ def generate(module, fonts, pack, signed):
     lines += ['priv fn tracking(index: u8, points: f64) -> f64 {']
     for track, ids in tracks.items():
         condition = ' || '.join(f'index == {i}' for i in ids)
-        lines += [f'    if {condition} {{', f'        if points <= {track[0][0]} {{ return {float(track[0][1])} }}']
-        for (a, x), (b, y) in zip(track, track[1:]):
-            if x != y:
-                lines.append(f'        if points <= {b} {{ return {float(x)} + (points - {a}) * ({float(y-x)}) / {b-a} }}')
-            elif x != track[-1][1]:
-                lines.append(f'        if points <= {b} {{ return {float(x)} }}')
-        lines += [f'        return {float(track[-1][1])}', '    }']
+        lines.append(f'    if {condition} {{')
+        lines.extend('        ' + line for line in track_interpolation(track))
+        lines.append('    }')
     lines += ['    0.0', '}', '', 'priv fn decoration(fm: FontMetrics) -> (f64, f64) {']
     for i, data in size_decorations.items():
         lines += [f'    if fm.index == {i} && fm.pixels >= 1.0 && fm.pixels <= {len(data) // 6}.0 {{',

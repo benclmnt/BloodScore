@@ -119,7 +119,8 @@ def system_faces(root):
                      'Supplemental/Arial Unicode.ttf', 'AppleSDGothicNeo.ttc', 'MuktaMahee.ttc',
                      'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
                      'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc',
-                     'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc', 'Supplemental/Thonburi.ttc', 'SFArabic.ttf'):
+                     'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc', 'Supplemental/Thonburi.ttc', 'SFArabic.ttf',
+                     'Supplemental/EuphemiaCAS.ttc'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -215,10 +216,16 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     # of the Common scalar. Probe music signs and spaces separately so
     # opening the first fallback engine can't bias the other group.
     script_items = {}
-    for script, letter in [('ARABIC', 0x628), ('HEBREW', 0x5d0), ('HANGUL', 0xac00), ('HAN', 0x4e2d)]:
+    for script, letter in [('ARABIC', 0x628), ('HEBREW', 0x5d0), ('HANGUL', 0xac00), ('HAN', 0x4e2d),
+                           ('LATIN', ord('A')), ('COMMON', ord('1')), ('CYRILLIC', ord('Ж')), ('GREEK', ord('π'))]:
         rows = defaultdict(dict)
-        for group in (MUSIC_SIGNS, SPACES):
-            for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, 'Lo', 'Zs')):
+        # Western music signs agree with Common, but even the thin spaces
+        # can share an engine with adjacent Greek and Cyrillic letters.
+        # Keep U+3000 on the metric-only path for these scripts: no need
+        # to open a CJK collection just to draw an empty glyph.
+        western = script in ('LATIN', 'COMMON', 'CYRILLIC', 'GREEK')
+        for group in ((SPACES[:-1],) if western else (MUSIC_SIGNS, SPACES)):
+            for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, unicodedata.category(chr(letter)), 'Zs')):
                 rows[i].update((c, names) for c, names in row.items() if c in group)
         script_items[script] = rows
     # A bundled face can itself be a fallback (Finale Broadway Text uses
@@ -430,11 +437,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
               '    match code {']
     for c in SPACES[len(SPACE_WIDTHS):]:
         lines.append(f'        {hex(c)} => {ITEM_SYMBOLS.index(c)},')
-    scripts = ' | '.join('SCRIPT_' + script for script in script_items)
     lines += ['        _ => std.u64.MAX', '    }', '}',
-              f'priv fn item_cascade(script: u8) -> bool {{ match script {{ {scripts} => true, _ => false }} }}',
               'priv fn item_engine(script: u8, primary: u8, slot: u64) -> u8 {',
               '    let row = match script {']
+    cascades = defaultdict(list)
     for script, items in script_items.items():
         rows = defaultdict(list)
         for i, item in items.items():
@@ -442,8 +448,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
                          if name in slots and (c in SPACES or name not in choices[i].get(c, ()))}
             if overrides:
                 rows[''.join(overrides.get(c, chr(bias)) for c in ITEM_SYMBOLS)].append(i)
-        lines.append(f'        SCRIPT_{script} => match primary {{')
-        for row, keys in rows.items():
+        cascades[tuple((row, tuple(keys)) for row, keys in rows.items())].append('SCRIPT_' + script)
+    for table, scripts in cascades.items():
+        lines.append('        ' + ' | '.join(scripts) + ' => match primary {')
+        for row, keys in table:
             lines.append('            ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
         lines += ['            _ => return 0', '        },']
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(slot))', '}']
