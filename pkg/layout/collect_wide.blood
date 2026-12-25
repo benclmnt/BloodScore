@@ -25,10 +25,11 @@ fn Composer.collect_wide(co: Composer, s: ms_score.Score, mut l: Layout) -> bool
     let shown = staves_in_score(s)
     std.tasks.par_for_chunks_mut(mut l.bars, 4) { _, mut some => for b in mut some { b.measure_gaps(shown, co.en.space) } }
     let sections = plan_sections(l)
-    if sections.len() < 2 || std.tasks.Tasks.width() < 2 || s.layout_mode is .Line || any_shown_once(s, l.flow) {
+    if std.tasks.Tasks.width() < 2 || s.layout_mode is .Line || any_shown_once(s, l.flow) {
         co.collect_all(s, mut l)
         return true
     }
+    if sections.len() < 2 { return co.collect_then_finish(s, mut l) }
     let announced = std.tasks.par_map_dynamic(sections, 1) { p =>
         if p.from == 0 { return false }
         let bar = l.bars[p.from - 1].clone()
@@ -58,6 +59,76 @@ fn Composer.collect_wide(co: Composer, s: ms_score.Score, mut l: Layout) -> bool
         l.slurs.append_move(std.mem.take(mut p.slurs))
     }
     right
+}
+
+/// A system that has its bars, and what is left to do with it.
+priv struct Late {
+    k: u64
+    todo: Unfinished
+    sys: System
+    bars: Vec<Bar> = []
+    /// Whether finishing it changed what others had gone by.
+    spoilt: bool = false
+}
+
+/// Collects the systems one after the other, but finishes most of them only then, all at once: where the next one starts
+/// doesn't depend on that. False as for `collect_wide`.
+priv fn Composer.collect_then_finish(co: Composer, s: ms_score.Score, mut l: Layout) -> bool needs { std.tasks.Tasks } {
+    let late: Vec<Late> = []
+    let ends: Vec<(u32, u32)> = []
+    let at: u64 = 0
+    while at < l.flow.len() {
+        let (next, left) = co.choose_system(s, mut l, at)
+        at = next
+        if left is .Some(todo) {
+            let k = l.systems.len() - 1
+            if todo.hidden_tops || l.looks_back() { co.finish_last_system(s, mut l, todo) }
+            else { late.push(Late { k, todo, sys: l.systems[k].bare() }) }
+        }
+        l.settle_slurs(s, mut ends)
+    }
+    for w in mut late {
+        std.mem.swap(mut w.sys, mut l.systems[w.k])
+        for i in w.sys.first..w.sys.last { w.bars.push(std.mem.replace(mut l.bars[i], Bar.empty(l.flow[i]))) }
+    }
+    std.tasks.par_for_chunks_mut(mut late, 1) { _, mut some =>
+        let up = some[0].stems_up()
+        let base = some[0].sys.first
+        let end = co.space_chosen(s, l.flow, mut some[0].bars, base, mut some[0].sys, some[0].todo)
+        co.finish_system(s, l.flow, mut some[0].bars, base, mut some[0].sys, some[0].todo, end)
+        // Slurs from here into later systems have their directions from these.
+        some[0].spoilt = some[0].stems_up() != up
+    }
+    let right = true
+    for w in mut late {
+        right = right && !w.spoilt
+        for i in 0..w.bars.len() { std.mem.swap(mut l.bars[w.sys.first + i], mut w.bars[i]) }
+        std.mem.swap(mut w.sys, mut l.systems[w.k])
+    }
+    l.settle_kerns(ends)
+    right
+}
+
+priv fn Late.stems_up(w: Late) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for b in w.bars { for c in b.crs { out.push(c.up) } }
+    out
+}
+
+/// Whether the system after the last goes by how that was finished: only where a slur from there ends on a beam in a bar that both
+/// tried, and may move the articulations in it (`Composer.lay_arts_again`). Ties and beams go by their own bars, and by what
+/// choosing the bars left.
+priv fn Layout.looks_back(l: Layout) -> bool {
+    let sys = l.systems[l.systems.len() - 1]
+    let some = for i in sys.last..sys.tried { if l.bars[i].arts.any({ a => a.kind is .Articulation }) { break true } } else { false }
+    if !some { return false }
+    for i in l.slurs_from(sys)..l.slurs.len() {
+        let t = l.slurs[i]
+        if t.bar.to_u64() >= sys.last { break }
+        if t.end_bar.to_u64() < sys.last || t.end_bar.to_u64() >= sys.tried { continue }
+        if l.bars[t.end_bar].crs[t.end_cr].beam != NONE { return true }
+    }
+    false
 }
 
 priv fn plan_sections(l: Layout) -> Vec<Section> {
@@ -130,7 +201,8 @@ priv fn Composer.collect_section(co: Composer, s: ms_score.Score, flow: Vec<Flow
     }
 }
 
-test "sections between breaks give the systems that one after the other does" {
+/// 200 bars with slurs over two bar lines, and with line breaks if `breaks`.
+priv fn slurred_score(breaks: bool) -> ms_score.Score {
     let s = ms_score.test_score(200)
     for i in 0..200 {
         let n: i32 = if i % 7 < 3 { 8 } else { 4 }
@@ -138,7 +210,7 @@ test "sections between breaks give the systems that one after the other does" {
             let ty: ms_score.DurationType = if n == 8 { .VEighth } else { .VQuarter }
             let _ = ms_score.put_chord(mut s, s.measures[i], ms_score.Fraction.new(q, n), 0, ty, [60 + (i.to_i32() * 5 + q) % 13])
         }
-        if i % 31 == 30 {
+        if breaks && i % 31 == 30 {
             let brk = s.create(.LayoutBreak, 0)
             s.set(brk, .LayoutBreak, .Int(ms_score.LayoutBreakType.Line.to_int()))
             s.add(s.measures[i], brk)
@@ -158,6 +230,11 @@ test "sections between breaks give the systems that one after the other does" {
     // One of the breaks has a new key after it.
     let _ = s.put_key_sig(s.measures[62], 0, .{ key: 3, concert: 3 })
     s.rebuild_timeline()
+    s
+}
+
+test "sections between breaks give the systems that one after the other does" {
+    let s = slurred_score(true)
     let one = lay_out(s)
     assert one.slurs.len() > 40
     let early: u64 = 0
@@ -170,9 +247,27 @@ test "sections between breaks give the systems that one after the other does" {
         assert plan_sections(many).len() == 6
         assert co.collect_wide(s, mut many)
         assert many.bars.len() == 200 && many.bars[61].key_announced
-        assert [t.item for t in one.slurs] == [t.item for t in many.slurs]
-        assert [t.up for t in one.slurs] == [t.up for t in many.slurs] && [t.early for t in one.slurs] == [t.early for t in many.slurs]
-        assert [y.first for y in one.systems] == [y.first for y in many.systems] && [y.last for y in one.systems] == [y.last for y in many.systems]
-        for i in 0..200 { assert one.bars[i].item == many.bars[i].item && one.bars[i].x == many.bars[i].x && one.bars[i].width == many.bars[i].width }
+        assert_same_systems(one, many)
+    }
+}
+
+priv fn assert_same_systems(one: Layout, many: Layout) {
+    assert [t.item for t in one.slurs] == [t.item for t in many.slurs]
+    assert [t.up for t in one.slurs] == [t.up for t in many.slurs] && [t.early for t in one.slurs] == [t.early for t in many.slurs]
+    assert [y.first for y in one.systems] == [y.first for y in many.systems] && [y.last for y in one.systems] == [y.last for y in many.systems]
+    for i in 0..one.bars.len() { assert one.bars[i].item == many.bars[i].item && one.bars[i].x == many.bars[i].x && one.bars[i].width == many.bars[i].width }
+}
+
+test "systems of a score without breaks come out the same when they are finished at once" {
+    let s = slurred_score(false)
+    let one = lay_out(s)
+    assert one.systems.len() > 5
+    provide { std.tasks.PoolTasks } {
+        let co = Composer.new(s, s.style)
+        let flow = flow_of(s)
+        let many = co.assemble(s, flow.clone(), co.draft_wide(s, flow, (0, 200)), 0, 200)
+        assert plan_sections(many).len() == 1
+        assert co.collect_wide(s, mut many)
+        assert_same_systems(one, many)
     }
 }
