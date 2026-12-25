@@ -811,8 +811,9 @@ fn Engraver.guess_cross_beams(en: Engraver, s: ms_score.Score, mut bar: Bar, bef
         if b.strokes > 0 || !b.cross() { continue }
         for k in b.first..b.first + b.count {
             let cr = bar.links[k].cr.to_u64()
-            if before && places_before(s, bar) is .Some(p) && has_chord(p, cr, bar.crs[cr].item) { continue }
             bar.crs[cr].stem_cover = 0.0
+            if before && places_before(s, bar) is .Some(was) { bar.crs[cr].stem_cover = chord_before(was, cr, bar.crs[cr].item).stem_cover }
+            bar.guessed = true
         }
     }
 }
@@ -836,12 +837,12 @@ fn Engraver.draft_cross_beams(en: Engraver, s: ms_score.Score, mut bar: Bar, top
         let cr = bar.links[b.first].cr
         let c = bar.crs[cr]
         // The first time, it still is as it was without the beam.
-        let fresh = c.stem_cover == 0.0
+        let fresh = c.stem_cover == 0.0 || bar.guessed
         let len = if fresh { en.unbeamed_stem(s, bar, b, b.first, StemStyle.new(s.style)) / bar.faces[c.track.to_u64() / ms_score.VOICES].spatium } else { c.stem_base }
         en.lay_beam(s, mut bar, i.to_u32(), tops, false)
         // If that changes the first stem, all on its staff there is placed again, with the boxes of the stems over the beam and
         // rests that no longer look out for the chords. Arpeggios no longer look out for signs beside them.
-        if b.strokes > 0 || bar.crs[cr].up == (if fresh { c.up_alone } else { c.up }) && bar.crs[cr].stem_base == len { continue }
+        if b.strokes > 0 || bar.crs[cr].up == (if c.stem_cover == 0.0 { c.up_alone } else { c.up }) && bar.crs[cr].stem_base == len { continue }
         for k in 0..bar.crs.len() {
             let o = bar.crs[k]
             if !o.rest && !o.grace && o.seg == c.seg && o.staff == c.staff && o.beam != NONE && bar.beams[o.beam].cross() { bar.stretch_stem(s, k.to_u32()) }
@@ -852,6 +853,8 @@ fn Engraver.draft_cross_beams(en: Engraver, s: ms_score.Score, mut bar: Bar, top
         if changed is .Some(t) { if at < t { changed = .Some(at) } } else { changed = .Some(at) }
     }
     for i in 0..x.len() { bar.segs[i].x = x[i] }
+    bar.guessed = false
+    bar.recalled = false
     if changed is .Some(from) { bar.reshape_strokes(from) }
 }
 
@@ -868,12 +871,15 @@ fn Bar.reshape_strokes(mut bar: Bar, from: ms_score.Fraction) {
     }
 }
 
-/// How long the stem of the chord at link `k` of a beam is before there are any beams, on the side it has without one.
+/// How long the stem of the chord at link `k` of a beam is before there are any beams, on the side it has without one. One
+/// that was in a beam before is already on its side.
 fn Engraver.unbeamed_stem(en: Engraver, s: ms_score.Score, bar: Bar, b: Beam, k: u32, style: StemStyle) -> f64 {
     let early = bar.crs[bar.links[k].cr]
-    early.up = early.up_alone
-    // Files tie a beam to its first chord only.
-    if !(b.item.ok() && k == b.first) { early.beam = NONE }
+    if !(bar.guessed && early.stem_cover != 0.0) {
+        early.up = early.up_alone
+        // Files tie a beam to its first chord only.
+        if !(b.item.ok() && k == b.first) { early.beam = NONE }
+    }
     en.natural_stem(s, bar, early, false, style)
 }
 
@@ -986,11 +992,55 @@ pub fn Layout.last_places(l: Layout, s: ms_score.Score, first: u64, last: u64) -
             if b.frame || b.item.index() >= s.items.len() || !s.alive(b.item) { continue }
             out.push(.{
                 bar: b.item, tick: b.tick, x: b.x, tops: tops.clone(), segs: [.{ item: g.item, x: g.x } for g in b.segs]
-                , chords: [ms_score.ChordPlace { item: c.item, x: c.pos.x - (if c.item.index() < s.items.len() && s.alive(c.item) { user_offset(s, c.item).x } else { 0.0 }), free_above: c.free_above, free_below: c.free_below, locked: c.locked } for c in b.crs]
+                , chords: [ms_score.ChordPlace { item: c.item, x: c.pos.x - (if c.item.index() < s.items.len() && s.alive(c.item) { user_offset(s, c.item).x } else { 0.0 }), free_above: c.free_above, free_below: c.free_below, locked: c.locked, stem_cover: c.stem_cover } for c in b.crs]
+                , beams: b.lines_between()
             })
         }
     }
     out
+}
+
+/// What `recall_lines` takes from this layout.
+fn Bar.lines_between(bar: Bar) -> Vec<ms_score.BeamPlace> {
+    let out: Vec<ms_score.BeamPlace> = []
+    for b in bar.beams {
+        if !b.has_lines_between() || b.nsegs == 0 { continue }
+        out.push(.{
+            items: [bar.crs[bar.links[k].cr].item for k in b.first..b.first + b.count]
+            , lines: [ms_score.BeamLine { level: q.level, above: q.above, start: q.start, end: q.end, y: 0.5 * (q.from.y + q.to.y) } for q in bar.beam_segs.slice(b.segs.to_u64(), (b.segs + b.nsegs).to_u64())]
+        })
+    }
+    out
+}
+
+fn Beam.has_lines_between(b: Beam) -> bool { b.count > 0 && b.strokes == 0 && !b.grace && !b.before && !b.after && b.cross() }
+
+/// Beams outlive a layout with their lines, which keep the staves apart and center the beam until it is laid again. The
+/// first beam that starts with one of the chords of an old one is that (`BeamLayout::createBeams`); others have no lines yet.
+fn Bar.recall_lines(mut bar: Bar, s: ms_score.Score) {
+    let .Some(was) = places_before(s, bar) else { return }
+    if was.beams.is_empty() { return }
+    let taken = [false for _ in was.beams]
+    for i in 0..bar.beams.len() {
+        let b = bar.beams[i]
+        if b.count == 0 || b.grace || b.strokes > 0 { continue }
+        let first = bar.crs[bar.links[b.first].cr].item
+        let old = was.beams.find_index() { o => o.items.contains(first) }
+        if old is .Some(k) {
+            if !taken[k] {
+                taken[k] = true
+                if !b.has_lines_between() { continue }
+                bar.beams[i].segs = bar.beam_segs.len().to_u32()
+                bar.beams[i].nsegs = was.beams[k].lines.len().to_u32()
+                for q in was.beams[k].lines {
+                    bar.beam_segs.push(.{ from: .{ x: 0.0, y: q.y }, to: .{ x: 0.0, y: q.y }, level: q.level, above: q.above, start: q.start, end: q.end })
+                }
+                bar.recalled = true
+                continue
+            }
+        }
+        if b.has_lines_between() { bar.beams[i].nsegs = 0 }
+    }
 }
 
 /// How a bar was in the layout before, if it is one that opening the score lays out twice.
@@ -1011,12 +1061,7 @@ fn segment_before(was: ms_score.BarPlaces, i: u64, item: ms_score.ItemId) -> f64
 fn chord_before(was: ms_score.BarPlaces, i: u64, item: ms_score.ItemId) -> ms_score.ChordPlace {
     if i < was.chords.len() && was.chords[i].item == item { return was.chords[i] }
     for c in was.chords { if c.item == item { return c } }
-    .{ item, x: 0.0, free_above: 1000, free_below: 1000, locked: false }
-}
-
-/// Whether chord or rest `i` of a bar was there already.
-fn has_chord(was: ms_score.BarPlaces, i: u64, item: ms_score.ItemId) -> bool {
-    i < was.chords.len() && was.chords[i].item == item || was.chords.any { c => c.item == item }
+    .{ item, x: 0.0, free_above: 1000, free_below: 1000, locked: false, stem_cover: 0.0 }
 }
 
 /// Where beams between staves of a bar find its segments when they are drafted first; nothing if there are none, or nothing is known.
