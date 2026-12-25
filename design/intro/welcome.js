@@ -11,7 +11,7 @@ function ember(p,r,colors) {
   p.fillStyle=g;p.fillRect(-r,-r,2*r,2*r);
 }
 async function prepare(){
-  await Promise.all(['Anton','Plex'].map(f=>document.fonts.load('80px '+f)));
+  await Promise.all(['Display','Plex'].map(f=>document.fonts.load('80px '+f)));
   plate('heat',480,480,1,p=>ember(p,240,[[0,'#ff4335'],[.13,'#ff1720cf'],[.32,'#fc00235a'],[.65,'#ba00131a'],[1,'#91001100']]));
   plate('note',160,160,2,p=>{
     p.rotate(-.47);p.scale(1,.715);
@@ -39,10 +39,10 @@ async function prepare(){
     }
   });
   plate('word',790,180,2,p=>{
-    p.font='141px Anton';p.letterSpacing='1.2px';
+    p.font='167px Display';p.letterSpacing='1px';
     const x=-p.measureText('BLOODSCORE').width/2;
     p.fillStyle='#f2f2f2';p.fillText('BLOOD',x,61);
-    p.fillStyle='#e52640';p.shadowColor='#ff00274a';p.shadowBlur=44;p.fillText('SCORE',x+p.measureText('BLOOD').width,61);
+    p.fillStyle='#dc1f3a';p.shadowColor='#ff00274a';p.shadowBlur=44;p.fillText('SCORE',x+p.measureText('BLOOD').width,61);
   });
   plate('line',500,60,2,p=>{
     p.font='23px Plex';p.textAlign='center';p.fillStyle='#f2eaea';p.fillText('music, without the wait.',0,7);
