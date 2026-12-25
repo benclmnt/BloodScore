@@ -364,6 +364,27 @@ void studio_take_drops(void) {
     [v registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
 }
 
+// `pkg/ui` lets its content run under a title bar that shows nothing. This gives the window the usual one, above the content,
+// which keeps its size as far as the screen has room.
+void studio_title_bar(void) {
+    NSWindow *w = NSApp.mainWindow ?: NSApp.windows.firstObject;
+    if (!w || !(w.styleMask & NSWindowStyleMaskFullSizeContentView)) return;
+    NSRect inside = [w contentRectForFrameRect:w.frame];
+    w.styleMask &= ~NSWindowStyleMaskFullSizeContentView;
+    w.titlebarAppearsTransparent = NO;
+    w.titleVisibility = NSWindowTitleVisible;
+    [w setFrame:[w constrainFrameRect:[w frameRectForContentRect:inside] toScreen:w.screen] display:YES];
+}
+
+// The file whose icon stands by the title, none if empty, and whether the close button shows that it was changed.
+void studio_title_file(const uint8_t *path, uint64_t n, uint64_t changed) {
+    @autoreleasepool {
+        NSWindow *w = NSApp.mainWindow ?: NSApp.windows.firstObject;
+        w.representedFilename = str(path, n);
+        w.documentEdited = changed != 0;
+    }
+}
+
 void studio_full_screen(void) { [(NSApp.keyWindow ?: NSApp.mainWindow) toggleFullScreen:nil]; }
 
 // Writes the folder holding the app's resources (the bundle's, or the binary's own); returns its length.
