@@ -20,6 +20,9 @@ BSCORE = os.environ.get("BSCORE", os.path.join(ROOT, "app/bscore/bscore"))
 
 FEATURES = """accid arpeggio artic breath chords cross dots dyn fermata fingering grace hairpin harmony keys lyrics ornament
     ottava pedal repeat rests slurs staves stems tempo text ties tremolo tuplets voices""".split()
+# Tremolos of two chords, those of eighths within beams as well, and small staves, chords and notes. Only by name, so that seeds
+# without them go on making the same scores.
+NAMED = ["pairs", "beamed-pairs", "small"]
 NATURAL = {0: 14, 2: 16, 4: 18, 5: 13, 7: 15, 9: 17, 11: 19}
 ALTERED = {1: (21, 9), 3: (23, 11), 6: (20, 8), 8: (22, 10), 10: (24, 12)}
 LENGTHS = {F(1, 2): "half", F(1, 4): "quarter", F(1, 8): "eighth", F(1, 16): "16th"}
@@ -32,6 +35,8 @@ class Event:
         self.at, self.value, self.dots, self.tuplet = at, value, dots, tuplet
         self.length = value * F(2, 3) if tuplet is not None else value * F(3, 2) if dots else value
         self.before, self.inside, self.lyrics, self.notes, self.on_notes = "", "", "", [], []
+        # Which chord of a tremolo it is, 1 or 2.
+        self.pair = 0
 
 
 def place(a, b):
@@ -107,6 +112,14 @@ class Maker:
                 x, y = self.piece(f'<Spanner type="Tie"><Tie/><next><location>{place(a, b)}</location></next></Spanner>'
                                   , f'<Spanner type="Tie"><prev><location>{place(b, a)}</location></prev></Spanner>')
                 a.on_notes[k] += x; b.on_notes[k] += y
+        k = 0
+        while k + 1 < len(events):
+            a, b = events[k], events[k + 1]
+            k += 1
+            if not (a.notes and b.notes and a.value == b.value <= F(1, 4) and (a.value >= F(1, 8) or "beamed-pairs" in self.on) and a.at // 1 == b.at // 1 and not a.dots | b.dots
+                    and a.tuplet is None and b.tuplet is None and self.some("pairs", .6)): continue
+            a.pair, b.pair = 1, 2
+            k += 1
         self.lines(chords, "slurs", .25, 6, "Slur", inside=True)
         if first:
             self.lines(events, "hairpin", .15, 5, "HairPin", lambda: f"<subtype>{r.randrange(4)}</subtype>")
@@ -145,21 +158,25 @@ class Maker:
         x = e.before
         if e.tuplet == 0:
             x += f"<Tuplet><normalNotes>2</normalNotes><actualNotes>3</actualNotes><baseNote>{LENGTHS[e.value]}</baseNote><Number><style>tuplet</style><text>3</text></Number></Tuplet>"
-        value = f'{"<dots>1</dots>" if e.dots else ""}<durationType>{LENGTHS[e.value]}</durationType>'
+        value = f'{"<dots>1</dots>" if e.dots else ""}<durationType>{LENGTHS[e.value * (2 if e.pair else 1)]}</durationType>'
+        if e.pair: value += f"<duration>{e.value}</duration>"
         if e.notes:
             top = e.notes[-1][0]
             if self.some("grace", .12):
                 kind, ty = pick([("acciaccatura", "eighth"), ("appoggiatura", "16th")])
                 graces = [self.note(top - 5, top + 5, []) for _ in range(pick([1, 1, 2, 3]))]
                 x += "".join(one(f"<Chord><durationType>{ty}</durationType><{kind}/><Note><pitch>{p}</pitch><tpc>{t}</tpc></Note></Chord>") for p, t in graces)
-            move = one("<staffMove>-1</staffMove>") if staff and not voice and e.value < F(1, 4) and self.some("cross", .3) else ""
-            x += f"<Chord>{move}{value}{e.lyrics}{e.inside}"
+            move = one("<staffMove>-1</staffMove>") if staff and not voice and (e.value < F(1, 4) or e.pair) and self.some("cross", .3) else ""
+            small = one("<small>1</small>") if self.some("small", .15) else ""
+            x += f"<Chord>{small}{move}{value}{e.lyrics}{e.inside}"
             for (pitch, tpc), on in zip(e.notes, e.on_notes):
                 if self.some("fingering", .15): on += one(f"<Fingering><text>{self.r.randint(1, 5)}</text></Fingering>")
+                if self.some("small", .08): on += one("<small>1</small>")
                 x += f"<Note>{on}<pitch>{pitch}</pitch><tpc>{tpc}</tpc></Note>"
             if self.some("ornament", .1): x += one(f'<Ornament><subtype>ornament{pick(["Trill", "Turn", "Mordent"])}</subtype><intervalAbove>second,{pick(["minor", "major"])}</intervalAbove></Ornament>')
             if self.some("arpeggio", .12): x += one(f"<Arpeggio><subtype>{self.r.randrange(6)}</subtype></Arpeggio>")
-            if self.some("tremolo", .1): x += one(f'<TremoloSingleChord><subtype>{pick(["r8", "r16", "r32"])}</subtype></TremoloSingleChord>')
+            if e.pair == 1: x += f'<TremoloTwoChord><subtype>{pick(["c8", "c16", "c32"])}</subtype></TremoloTwoChord>'
+            elif self.some("tremolo", .1): x += one(f'<TremoloSingleChord><subtype>{pick(["r8", "r16", "r32"])}</subtype></TremoloSingleChord>')
             x += "</Chord>"
         else: x += f"<Rest>{value}</Rest>"
         if e.tuplet == 2: x += "<endTuplet/>"
@@ -176,7 +193,7 @@ class Maker:
             low, high = (38, 64) if staff else (57, 84)
             ranges = [(low + 8, high), (low, high - 10)] if "voices" in self.on else [(low, high)]
             voices = [self.voice(bars, staff, v, *ranges[v]) for v in range(len(ranges))]
-            parts += (f'<Staff id="{staff + 1}"><StaffType group="pitched"><name>stdNormal</name></StaffType>'
+            parts += (f'<Staff id="{staff + 1}"><StaffType group="pitched"><name>stdNormal</name>{self.one("<small>1</small>") if self.some("small", .4) else ""}</StaffType>'
                       + ('<bracket type="1" span="2" col="0" visible="1"/><barLineSpan>1</barLineSpan>' if staves == 2 and not staff else "")
                       + ("<defaultClef>F</defaultClef>" if staff else "") + "</Staff>")
             music += f'<Staff id="{staff + 1}">'
