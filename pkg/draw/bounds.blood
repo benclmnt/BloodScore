@@ -31,7 +31,86 @@ priv fn Limits.cubic(mut m: Limits, a: f64, b: f64, c: f64, d: f64) {
     }
 }
 
-/// The box around all shapes, texts and pictures that were drawn, with half a pen's width around lines, whatever their corners.
+// QSvgRenderer derives the implicit viewport with a default
+// QPainterPathStroker, setting only its width. Joins are bevels (the
+// ends of the two offset segments suffice), open ends have square caps.
+// Work in local coordinates until the stroke is built: scaling the pen
+// after transforming a line would change its normal and its cap.
+priv struct StrokeBox { x: Limits, y: Limits, t: ms_geom.Transform }
+
+priv fn StrokeBox.include(mut box: StrokeBox, point: ms_geom.Point) {
+    let p = box.t.map(point)
+    box.x.include(p.x)
+    box.y.include(p.y)
+}
+
+priv fn StrokeBox.cap(mut box: StrokeBox, point: ms_geom.Point, dir: ms_geom.Point) {
+    let (a, b) = cap_corners(point, dir)
+    box.include(a)
+    box.include(b)
+}
+
+priv fn StrokeBox.side(mut box: StrokeBox, curve: ms_geom.Bezier, radius: f64) {
+    let curves: [ms_geom.Bezier; 16] = [ms_geom.Bezier {}; 16]
+    let count = offsets(curve, radius, mut curves)
+    for i in 0..count {
+        let b = curves[i].map(box.t)
+        // A cubicTo starts at the previous end. At a cusp this need
+        // not be the next offset piece's first control polygon point.
+        if i == 0 { box.x.include(b.p1.x); box.y.include(b.p1.y) }
+        else { b.p1 = box.t.map(curves[i - 1].p4) }
+        box.x.cubic(b.p1.x, b.p2.x, b.p3.x, b.p4.x)
+        box.y.cubic(b.p1.y, b.p2.y, b.p3.y, b.p4.y)
+    }
+}
+
+priv fn stroke_bounds(els: [Element], t: ms_geom.Transform, radius: f64) -> ms_geom.Rect {
+    let p = t.map(els[0].pt)
+    let box = StrokeBox { x: Limits { low: p.x, high: p.x }, y: Limits { low: p.y, high: p.y }, t }
+    let i: u64 = 0
+    while i < els.len() {
+        let start = els[i].pt
+        let a = start
+        let first = ms_geom.Point {}
+        let last = ms_geom.Point {}
+        i += 1
+        while i < els.len() && els[i].kind != 0 {
+            let b = els[i].pt
+            let dir = b.sub(a)
+            if els[i].kind == 2 && i + 2 < els.len() {
+                let c = els[i + 1].pt
+                let d = els[i + 2].pt
+                box.side(ms_geom.Bezier.new(a, b, c, d), radius)
+                box.side(ms_geom.Bezier.new(d, c, b, a), radius)
+                if dir.is_null() { dir = c.sub(a) }
+                if dir.is_null() { dir = d.sub(a) }
+                last = d.sub(c)
+                if last.is_null() { last = d.sub(b) }
+                if last.is_null() { last = dir }
+                a = d
+                i += 3
+            } else {
+                i += 1
+                if dir.is_null() { continue }
+                let n = right_normal(dir).mul(radius)
+                box.include(a.add(n))
+                box.include(a.sub(n))
+                box.include(b.add(n))
+                box.include(b.sub(n))
+                last = dir
+                a = b
+            }
+            if first.is_null() { first = dir }
+        }
+        if !a.same(start) {
+            box.cap(start, first.normalized().mul(-radius))
+            box.cap(a, last.normalized().mul(radius))
+        }
+    }
+    ms_geom.Rect.new(box.x.low, box.y.low, box.x.high - box.x.low, box.y.high - box.y.low)
+}
+
+/// The viewport around all shapes, texts and pictures, including SVG stroke outlines.
 pub fn Painter.extent(p: Painter) -> Option<ms_geom.Rect> {
     let all: Option<ms_geom.Rect> = .None
     let path = Path {}
@@ -54,14 +133,12 @@ pub fn Painter.extent(p: Painter) -> Option<ms_geom.Rect> {
         // geometry. A rotation or shear changes the extrema of a cubic;
         // the corners of its original box need not be on the curve.
         let t = p.states[cmd.state].transform
-        for e in mut path.elements { e.pt = t.map(e.pt) }
-        let box = path.bounds()
         let pen = p.states[cmd.state].pen
-        if pen.style != 0 {
-            let radius = pen.width / 2.0
-            let x = radius * (t.m11 * t.m11 + t.m21 * t.m21).sqrt()
-            let y = radius * (t.m12 * t.m12 + t.m22 * t.m22).sqrt()
-            box.adjust(-x, -y, x, y)
+        let box = if pen.style != 0 && pen.width > 0.0 && path.elements.len() > 1 && !(cmd.op is .Pixmap(_)) {
+            stroke_bounds(path.elements, t, pen.width / 2.0)
+        } else {
+            for e in mut path.elements { e.pt = t.map(e.pt) }
+            path.bounds()
         }
         all = .Some(if all is .Some(a) { a.united(box) } else { box })
     }
@@ -94,6 +171,32 @@ pub fn Path.bounds(path: Path) -> ms_geom.Rect {
 }
 
 // QSvgRenderer.viewBoxF() for a bare SVG with no size or viewBox.
+test "Implicit SVG stroke uses square caps and bevel joins regardless of the painting pen" {
+    let caps: [u8; 3] = [0, 16, 32]
+    for cap in caps {
+        let p = Painter.new("bounds")
+        p.set_pen(Pen { width: 4.0, cap, join: 128 })
+        p.draw_line(ms_geom.Point {}, ms_geom.Point.new(20.0, 10.0))
+        let box = p.extent() ?? ms_geom.Rect {}
+        assert box.same(ms_geom.Rect.new(-2.683281572999748, -2.683281572999748, 25.3665631459995, 15.3665631459995))
+    }
+    let q = Painter.new("bounds")
+    q.set_world_transform(ms_geom.Transform { m21: 1.0 })
+    q.set_pen(Pen { width: 4.0, join: 0 })
+    q.draw_rect(ms_geom.Rect.new(0.0, 0.0, 20.0, 10.0))
+    let box = q.extent() ?? ms_geom.Rect {}
+    assert box.same(ms_geom.Rect.new(-2.0, -2.0, 34.0, 14.0))
+}
+
+test "Implicit SVG stroke finds the extrema of the shifted cubics after shear" {
+    let p = Painter.new("bounds")
+    p.set_pen(Pen { width: 4.0 })
+    p.set_world_transform(ms_geom.Transform { m21: 1.0 })
+    p.draw_ellipse(ms_geom.Rect.new(0.0, 0.0, 20.0, 20.0))
+    let box = p.extent() ?? ms_geom.Rect {}
+    assert box.same(ms_geom.Rect.new(3.236544033, -2.0, 33.526911934, 24.0))
+}
+
 test "Implicit SVG viewport measures transformed curves rather than transformed bounding boxes" {
     let p = Painter.new("svgwriter")
     p.set_pen(Pen { style: 0 })
