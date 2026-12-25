@@ -31,6 +31,7 @@ MSCORE = os.environ.get("MSCORE", REFERENCE / "MuseScore 4.app/Contents/MacOS/ms
 BSCORE = os.environ.get("BSCORE", ROOT / "app/bscore/bscore")
 CACHE = REFERENCE / "cache" / "plain"
 OUT = ROOT / "out" / "plain"    # with a folder for each choice of formats, so that several can run at once
+FORMATS = ("mscx", "musicxml", "mscz", "mid", "svg", "pdf", "png")
 SHEET = []    # `-S FILE`
 DEFAULT = ["src/vtest/scores/*.msc[xz]", "src/src/**/*.msc[xz]", "src/src/importexport/musicxml/tests/data/*.xml", "src/src/importexport/**/*.mxl", "corpus/big/*.msc[xz]"]
 KNOWN = {tuple(l.split()[:2]) for l in (ROOT / "tools/known.txt").read_text().splitlines() if l and l[0] != "#"}
@@ -64,22 +65,30 @@ def written(folder, name, fmt):
 
 
 def convert(tool, folder, scores, formats):
-    """One process for all. A score that ends it doesn't take those after it along. Returns what took too long."""
-    late = set()
-    while scores:
-        jobs = folder / f".{scores[0][1]}.json"
-        jobs.write_text(json.dumps([{"in": str(path), "out": [str(folder / f"{name}.{f}") for f in formats]} for path, name in scores]))
+    """Has a program convert scores and moves what comes of it to `folder`. Only what a process made that ended well counts:
+    after another end there may be some pages of a score only, so its scores go to processes of their own, by halves,
+    and in the end each format of a score by itself. Returns what took too long, as pairs of name and format."""
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".run.") as run:
+        run = pathlib.Path(run)
+        jobs = run / "jobs.json"
+        jobs.write_text(json.dumps([{"in": str(path), "out": [str(run / f"{name}.{f}") for f in formats]} for path, name in scores]))
+        late = False
         try:
-            subprocess.run([tool, "-F", *SHEET, "-j", jobs], capture_output=True, timeout=30 + 3 * len(scores))
+            done = subprocess.run([tool, "-F", *SHEET, "-j", jobs], capture_output=True, timeout=30 + 3 * len(scores)).returncode == 0
         except subprocess.TimeoutExpired:
-            if len(scores) == 1: late.add(scores[0][1])
-        jobs.unlink()
-        left = [s for s in scores if not written(folder, s[1], formats[-1])]
-        # Nothing came of the first one left, so try it alone, then go on without it.
-        if len(scores) > 1 and left:
-            late |= convert(tool, folder, left[:1], formats)
-        scores = left[1:]
-    return late
+            done, late = False, True
+        if done:
+            for _, name in scores:
+                for f in formats:
+                    # The first page last: without it there are none, should this be interrupted.
+                    for made in reversed(written(run, name, f)): made.replace(folder / made.name)
+            return set()
+    if len(scores) > 1:
+        half = len(scores) // 2
+        return convert(tool, folder, scores[:half], formats) | convert(tool, folder, scores[half:], formats)
+    if len(formats) > 1:
+        return set().union(*(convert(tool, folder, scores, [f]) for f in formats))
+    return {(scores[0][1], formats[0])} if late else set()
 
 
 def in_batches(tool, folder, scores, formats):
@@ -92,14 +101,11 @@ def references(scores, formats):
     for f in formats:
         missing = [s for s in scores if not (CACHE / f"{s[1]}.{f}.none").exists() and not written(CACHE, s[1], f)]
         if not missing: continue
-        # It also writes a style, thumbnails and settings into the folder.
-        with tempfile.TemporaryDirectory(dir=CACHE, prefix=".run.") as run:
-            run = pathlib.Path(run)
-            in_batches(MSCORE, run, missing, [f])
-            for score in missing:
-                late = set() if written(run, score[1], f) else convert(MSCORE, run, [score], [f])
-                for m in written(run, score[1], f): m.replace(CACHE / m.name)
-                if not written(CACHE, score[1], f) and not late: (CACHE / f"{score[1]}.{f}.none").touch()
+        in_batches(MSCORE, CACHE, missing, [f])
+        for score in missing:
+            if written(CACHE, score[1], f): continue
+            late = convert(MSCORE, CACHE, [score], [f])
+            if not written(CACHE, score[1], f) and not late: (CACHE / f"{score[1]}.{f}.none").touch()
 
 
 def lines(text):
@@ -173,9 +179,17 @@ def compare(score, formats, folder):
     return out
 
 
+def formats_of(text):
+    """The formats of `--as`, which also name a folder that is emptied."""
+    out = list(dict.fromkeys(text.split(",")))
+    for f in out:
+        if f not in FORMATS: raise argparse.ArgumentTypeError(f"{f!r} is none of {', '.join(FORMATS)}")
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--as", dest="formats", default="mscx,musicxml", type=lambda s: s.split(","))
+    parser.add_argument("--as", dest="formats", default="mscx,musicxml", type=formats_of)
     parser.add_argument("--sheet", type=lambda s: pathlib.Path(s).absolute())
     parser.add_argument("scores", nargs="*")
     options = parser.parse_args()
@@ -198,6 +212,7 @@ def main():
     CACHE.mkdir(parents=True, exist_ok=True)
     references(scores, formats)
     folder = OUT / of
+    assert folder.parent == OUT
     shutil.rmtree(folder, ignore_errors=True)
     in_batches(BSCORE, folder, [s for s in scores if any(written(CACHE, s[1], f) for f in formats)], formats)
     results = [r for s in scores for r in compare(s, formats, folder)]

@@ -199,6 +199,40 @@ fn pack_folder(mut c: ms_mscx.Container, dir: str, folder: str) needs { std.sys.
 /// 12 of `12_Oboe`, a part's place; names without a number come last.
 fn leading_number(name: str) -> u64 { std.num.parse_u64(name[..name.find("_") ?? 0]) ?? std.u64.MAX }
 
+/// Reads the chord description file `path` of the user's own, if it is there and not among `files`. A style that names one
+/// which isn't there has the standard one (`ChordList::read`). True if there is one more.
+fn add_chord_file(path: str, mut files: Vec<(str, Vec<u8>)>) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") || files.any({ f => f.0 == path }) || !(std.sys.Fs.exists(path) ?? false) { return false }
+    // One that can't be read has no chords.
+    let data = try { if std.sys.Fs.stat(path)?.kind is .File { std.sys.Fs.read(path)? } else { [] } } catch { _ => [] }
+    files.push((path.clone(), move data))
+    true
+}
+
+/// Reads those that a score names, itself or with a style sheet. If there are more, it is to be read again with them, as
+/// chord symbols may only have the numbers of their chords.
+fn add_chord_files(s: ms_score.Score, mut files: Vec<(str, Vec<u8>)>) -> bool needs { std.sys.Fs } {
+    let own = add_chord_file(s.custom_chords_file, mut files)
+    let now = add_chord_file(s.style.str(.ChordDescriptionFile), mut files)
+    own || now
+}
+
+/// Reads a score of our own format with the chord description files it needs.
+pub fn load_loose(path: str, data: [u8], move options: ms_mscx.LoadOptions) -> ms_score.Score needs { std.sys.Fs } fails { ms_mscx.Error } {
+    loop {
+        let s = ms_mscx.load_with(path, data, options)?
+        if !add_chord_files(s, mut options.chord_files) { break s }
+    }
+}
+
+/// The chord description file that a style sheet names, if it is one of the user's own.
+pub fn chord_files_of(sheet: [u8]) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } {
+    let style = ms_score.Style.new()
+    let files: Vec<(str, Vec<u8>)> = []
+    if (try ms_mscx.read_mss(sheet, mut style)).is_ok() { let _ = add_chord_file(style.str(.ChordDescriptionFile), mut files) }
+    files
+}
+
 /// Opens a score to convert. One whose measures don't add up is refused, but for `--force`.
 fn open_sound(path: str, params: OpenParams) -> Project needs { std.sys.Host, std.tasks.Tasks } fails { Failure } {
     let p = open_project(path, params)?
@@ -220,8 +254,11 @@ pub fn read_project(path: str, move data: Vec<u8>, params: OpenParams) -> Projec
                 // It has its own copy.
                 data = []
                 settings = archive.settings() ?? []
-                ms_mscx.load_from(archive, options) catch { _ => fail Failure.InFileLoad }
-            } else { ms_mscx.load_with(path, data, options) catch { _ => fail Failure.InFileLoad } }
+                loop {
+                    let s = ms_mscx.load_from(archive, options) catch { _ => fail Failure.InFileLoad }
+                    if !add_chord_files(s, mut options.chord_files) { break s }
+                }
+            } else { load_loose(path, data, move options) catch { _ => fail Failure.InFileLoad } }
         }
         "xml" | "musicxml" | "mxl" => params.music_xml.decode(data) catch { _ => fail Failure.InFileLoad }
         "gtp" | "gp3" | "gp4" | "gp5" | "gpx" | "gp" | "ptb" => ms_guitarpro.decode(data, params.guitar_pro) catch { _ => fail Failure.InFileLoad }
@@ -246,7 +283,10 @@ pub fn read_project(path: str, move data: Vec<u8>, params: OpenParams) -> Projec
         let plain = ms_score.Style.on_a4()
         let base = if params.base is .Some(own) { own.clone() } else { plain.clone() }
         if !sheet.is_empty() { ms_mscx.read_mss(sheet, mut base) catch { _ => {} } }
+        base.add_chord_files(chord_files_of(sheet))
+        let chords = score.style.str(.ChordDescriptionFile)
         score.style.fill_from(plain, base)
+        if score.style.str(.ChordDescriptionFile) != chords { score.reload_chord_list() }
     }
     score.file = ms_score.ScoreFile { path: path.clone(), today: today() }
     if (try std.sys.Fs.stat(path)) is .Ok(st) {
@@ -555,4 +595,25 @@ test "a folder where a file of an unpacked project goes stays, and old files tha
 test "an unpacked archive writes nothing outside of its folder" {
     for bad in ["../x.png", "Pictures/../../x.png", "/Pictures/x.png", "Pictures/..\\x.png", "Pictures//x.png", "notes.txt"] { assert !is_within(bad) }
     assert is_within("Pictures/x.png") && is_within("Excerpts/1_Oboe/1_Oboe.mscx")
+}
+
+test "a chord description file of the user's own is read where a style names it, and the standard one where there is none" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("chords")?
+        defer dir.close_quiet()
+        let list = std.path.join(dir.path(), "mine.xml")
+        let sheet = std.path.join(dir.path(), "mine.mss")
+        let score = std.path.join(dir.path(), "a.mscx")
+        std.sys.Fs.write(list, b"<museScore version='4.70'><renderRoot>Test :n</renderRoot><chord id='789'><name>XXX</name></chord></museScore>")?
+        std.sys.Fs.write(sheet, std.bytes.of_str("<museScore version='4.70'><Style><chordStyle>custom</chordStyle><chordDescriptionFile>$list</chordDescriptionFile></Style></museScore>"))?
+        std.sys.Fs.write(score, b"<museScore version='4.60'><Score><Part><Staff/></Part><Staff><Measure><voice><Harmony><harmonyInfo><root>14</root><extension>789</extension></harmonyInfo></Harmony></voice></Measure></Staff></Score></museScore>")?
+        let s = open_project(score, OpenParams { style_path: sheet.clone() })?.score
+        assert s.chord_list.find_id(789).is_some() && s.saves_chords
+        let _ = s.change_style(.ChordExtensionMag, .Real(1.2))
+        assert s.chord_list.find_id(789).is_some()
+        assert s.chords_to_save() is .Some(l) && l.find_id(789).is_some()
+        std.sys.Fs.write(sheet, std.bytes.of_str("<museScore version='4.70'><Style><chordDescriptionFile>$list.gone</chordDescriptionFile></Style></museScore>"))?
+        let s = open_project(score, OpenParams { style_path: sheet.clone() })?.score
+        assert s.chord_list.is_loaded() && s.chord_list.find_id(789).is_none()
+    }
 }
