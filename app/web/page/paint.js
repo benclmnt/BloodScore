@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Paints a frame of `ui` (`WindowHost.present_frame`) on a 2D canvas, and measures its text. The records are those of
 // `ui.engine`'s QuadInst, StrokeInst, ImageInst, IconRun, TextRun and ClipRect; triangles the studio has none of.
 

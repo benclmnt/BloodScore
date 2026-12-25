@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // The audio output: a ring of stereo frames that one feeder fills and the device's thread drains.
 // Frame counts only grow, so either side can read the other's without a lock.
 // MIDI messages for a device wait in a second ring, each with the frame it belongs to.

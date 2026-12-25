@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // MIDI input and output: the keys of one device go to the app as messages, and so do the names of the devices there are;
 // what is played goes to another.
 // Everything happens on a queue of its own, because the first call starts the system's MIDI server.

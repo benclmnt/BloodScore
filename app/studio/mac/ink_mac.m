@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Font shaping and outlines from CoreText, and the Metal pass that draws a score's pages into a texture
 // `pkg/ui` shows. Everything runs on the UI thread. That has no pool of its own between events: what touches objects opens one,
 // or all it ever let go of stays.

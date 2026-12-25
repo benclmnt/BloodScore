@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Build the studio for browsers: tools/web.sh [OUT]   (default out/web)
 # A static folder: any server that sends .wasm as application/wasm will do, e.g. `python3 -m http.server -d out/web`.
 set -euo pipefail

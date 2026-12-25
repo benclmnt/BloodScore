@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Build the Mac app and a disk image of it: tools/app.sh [OUT.app]   (default out/BloodScore.app, and out/BloodScore.dmg)
 # Signed for this Mac only, unless SIGN_ID names an identity ("Developer ID Application: ..."). With NOTARY_PROFILE too (what
 # `xcrun notarytool store-credentials` keeps a login under), Apple checks both, and the answer is stapled to them.

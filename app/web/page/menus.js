@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // The menus and alerts that AppKit shows on the desktop. Rows come as `fill_menu` in `mac/studio_mac.m` reads them:
 // depth, kind (menu, item, grayed or ticked item, separator, recent files), action, key, modifier bits, title.
 

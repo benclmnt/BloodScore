@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Plays through Web Audio. The wasm mixes (`web_sound`) whenever little is queued; the sound bank comes in pieces, as
 // what is played needs them. `call` runs a function of the wasm and wakes the app after it.
 

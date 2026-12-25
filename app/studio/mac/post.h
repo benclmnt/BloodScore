@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Messages to the UI loop. Kinds are mirrored by `HostMsg.decode` in host.blood.
 #include <stddef.h>
 #include <stdint.h>

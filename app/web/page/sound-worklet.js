@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // The audio thread: plays the stereo frames that `sound.js` sends, and tells how far it is.
 class Frames extends AudioWorkletProcessor {
   chunks = []

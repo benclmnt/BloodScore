@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // The page the studio runs in: it is the window, the fonts, the GPU and the files that macOS is on the desktop.
 // The wasm is `app/web`; what it asks of the page are the `extern` services of `ui`, `studio` and `web`.
 import { makeInk } from './ink.js'

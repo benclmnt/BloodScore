@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 R"MSL(
 // Draws a score's marks (ink.blood) with exact area coverage: no glyph atlas, sharp at every zoom.
 #include <metal_stdlib>

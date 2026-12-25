@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // MIDI output: what the sound device's thread hands to the MIDI side.
 #include <stddef.h>
 #include <stdint.h>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Draws a score's pages (`ink.blood`) with WebGL2, as `mac/ink_mac.m` does with Metal: every mark with exact area
 // coverage, sharp at every zoom. Keep the shaders in step with `mac/ink.metal.inc`.
 

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // macOS services `pkg/ui` has no portable API for: the app menu, open/save panels, alerts, files opened
 // from Finder, and pinch zoom. Results come back as messages: a queue plus a pipe that wakes the UI loop.
 #import <AppKit/AppKit.h>
