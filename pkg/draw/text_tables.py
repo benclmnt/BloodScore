@@ -688,6 +688,50 @@ def rtl_pairs(font, pack, signed):
     return data
 
 
+def fraction_features(font, cmap):
+    """HarfBuzz enables frac only for digit runs around FRACTION SLASH.
+    Ignore the explicit-feature rules for ordinary slash, %0, letters etc.
+    The script's default language system wins over DFLT even if it lacks
+    frac (e.g. FreeSerif Latin and Hebrew, but not Edwin Hebrew).
+    """
+    if 0x2044 not in cmap or 'GSUB' not in font or 'morx' in font:
+        return None
+    active = list(lookups(font, 'GSUB', {'frac'}, {'DFLT'}))
+    if not active:
+        return None
+    scripts = {s.ScriptTag for s in font['GSUB'].table.ScriptList.ScriptRecord}
+    mask = 0
+    for bit, tag in enumerate(MARK_SCRIPTS):
+        if tag not in scripts or list(lookups(font, 'GSUB', {'frac'}, {tag})) == active:
+            mask |= 1 << bit
+    digits = [cmap[c] for c in range(48, 58)]
+    forms = []
+    for tag in ('numr', 'dnom'):
+        mapping = {a: b for lookup in lookups(font, 'GSUB', {tag}, {'DFLT'})
+                   for sub in lookup.SubTable for a, b in sub.mapping.items()}
+        forms.extend(mapping[g] for g in digits if g in mapping)
+    if forms:
+        # SFNS has both features. The subsequent frac lookups convert
+        # nominal figures only, not these numr/dnom results.
+        assert len(forms) == 20
+        return mask, forms
+    # One-digit numerators, denominators 0..10. Keep the first match
+    # in lookup order; FreeSerif has two competing entries for 2/7.
+    pairs = [None] * 110
+    for lookup in active:
+        for sub in lookup.SubTable:
+            for a, values in sub.ligatures.items():
+                for lig in values:
+                    tail = lig.Component
+                    if a not in digits or tail[0] != cmap[0x2044] or not all(g in digits for g in tail[1:]):
+                        continue
+                    assert len(tail) == 2 or tail[1:] == [digits[1], digits[0]]
+                    key = digits.index(a) * 11 + (10 if len(tail) == 3 else digits.index(tail[1]))
+                    if pairs[key] is None:
+                        pairs[key] = lig.LigGlyph
+    return (mask, pairs) if any(pairs) else None
+
+
 def item_features(font, cmap, arabic_ui=False):
     forms = defaultdict(dict)
     split, ligs, skipping = {}, {}, {}
@@ -1195,6 +1239,7 @@ def generate(module, fonts, pack, signed):
     western_faces = []
     fallback_kern = {}
     hebrew_context = defaultdict(list)
+    fractions = defaultdict(list)
     arabic_forms = {}
     arabic_kern = {}
     winding = []
@@ -1464,6 +1509,9 @@ def generate(module, fonts, pack, signed):
         alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
         extra = set(liga.values()) | set(substitutions_by_code.values()) | set(compositions.values()) | set(alternates.values())
         features, first_split, skipping = ((), None, {}) if fallback and not arabic_ui else item_features(font, cmap, arabic_ui)
+        fraction = None if fallback else fraction_features(font, cmap)
+        if fraction:
+            extra.update(g for g in fraction[1] if g)
         if dotless:
             extra.update(dotless[0].values())
         if arabic_ui:
@@ -1492,6 +1540,10 @@ def generate(module, fonts, pack, signed):
         for g in sorted(extra - idx.keys()):
             idx[g] = len(entries)
             entries.append((0, g))
+        if fraction:
+            mask, glyphs = fraction
+            table = pack(mask, 1) + ''.join(pack(1 + idx[g] if g else 0, 3) for g in glyphs)
+            fractions[table].append(ident)
         if arabic:
             arabic_forms[ident] = item_tables(arabic, idx, pack)
             arabic_kern[ident] = aat_kern(font, entries, pack)
@@ -1745,6 +1797,10 @@ def generate(module, fonts, pack, signed):
         for ident, data in table.items():
             lines.append(f'        {ident} => r"{data}",')
         lines += ['        _ => ""', '    }', '}']
+    lines += ['priv fn fraction_rules(index: u8) -> str {', '    match index {']
+    for rules, ids in fractions.items():
+        lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')
+    lines += ['        _ => ""', '    }', '}']
     lines += ['priv fn hebrew_context(index: u8) -> str {', '    match index {']
     for rules, ids in hebrew_context.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')
