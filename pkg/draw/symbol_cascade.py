@@ -39,7 +39,8 @@ KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 UI_NAMES = {KOREAN_MEMBER: KOREAN_UI, '.HiraKakuInterface-W4': '.AppleJapaneseFont-Regular'}
 HEBREW = (range(0x591, 0x600),)
 HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
-ARABIC = (range(0x600, 0x700),)
+ARABIC_EXTENDED_A = range(0x8a0, 0x900)
+ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
 BLOCKS = sorted((*ALPHABETS, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1],
                  range(0x3000, KANA.stop), COMPAT_JAMO, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
@@ -106,7 +107,9 @@ def probe(mscore, primary, blocks, categories):
             for code, name in font_codes(Path(job['out']).read_bytes()):
                 if code:
                     choices[code].add(name)
-            assert len(choices) > min(1000, len(symbols) * 3 // 4), (i, len(choices))
+            # Extended-A has no coverage at all in several cascades.
+            expected = sum(ord(c) not in ARABIC_EXTENDED_A for c in symbols) if blocks == ARABIC else len(symbols)
+            assert len(choices) > min(1000, expected * 3 // 4), (i, len(choices))
             yield i, choices
 
 
@@ -290,6 +293,17 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
                         name, = names
                         ascii_choices[key][c] = name
                         selected[name].add(c)
+        if ui == ARABIC_UI:
+            # An explicit SFNS request and a missing family both start
+            # with SF Arabic, but only the latter falls back to Geeza Pro
+            # for gaps in that cmap. Probe the resolved UI item directly.
+            for blocks in (ARABIC, ARABIC_FORMS):
+                for i, row in probe(mscore, requests, blocks, (*SIGNS, 'Lo', 'Mn', 'Nd')):
+                    for c, names in row.items():
+                        if any(c in block for block in blocks) and ui not in names:
+                            choices[base + i % 4][c] = names
+                            for name in names:
+                                selected[name].add(c)
     # MusicSymbolText families without a Latin alphabet still get ASCII
     # in old ScoreText labels. Probe separately: e.g. the '-' destination
     # from a figure dash above must not affect the literal ASCII hyphen.
@@ -326,14 +340,21 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
             continue
         if name == ARABIC_UI:
             # Many isolated and presentation forms substitute unencoded
-            # alternates. In an Arabic item the UI cmap has first choice.
-            selected[name].update(c for c in font.getBestCmap() if unicode_script(c) == 'Arab' or c in ARABIC[0])
+            # alternates. In an Arabic item the UI cmap has first choice,
+            # including when GSUB leaves no nominal ToUnicode destination.
+            codes = {c for c in font.getBestCmap() if unicode_script(c) == 'Arab' or c in ARABIC[0]}
+            selected[name].update(codes)
+            for (engine, _), keys in script_keys['ARABIC'].items():
+                if engine == name:
+                    for key in keys:
+                        for c in codes:
+                            choices[key][c] = {name}
         if font['name'].getBestFamilyName() == 'Geeza Pro':
             # Even in isolation, bold jeem, hah and qaf use unencoded
             # variants. Their neighbours identify the script engine.
             _, final = geeza_chain(font)
             for c, g in font.getBestCmap().items():
-                if c in ARABIC[0] and final.get(g, g) != g:
+                if any(c in r for r in ARABIC) and final.get(g, g) != g:
                     for row in choices.values():
                         if c not in row and name in row.get(0x628, ()):
                             row[c].add(name)

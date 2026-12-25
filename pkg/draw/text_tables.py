@@ -14,7 +14,8 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import ARABIC_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, UI_NAMES, cascade, geeza_chain, is_text_face
+from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI,
+                            UI_NAMES, cascade, geeza_chain, is_text_face)
 
 
 def lookups(font, table, features, scripts=None):
@@ -496,12 +497,42 @@ def script_runs(codes, pack):
     return lines + ['        _ => 1', '    }', '}']
 
 
+def extended_joining():
+    # The system Perl UCD predates several Extended-A letters and marks.
+    # Ask Qt's shaper for the two joining edges, using a letter whose
+    # initial, final and isolated forms all have distinct glyph IDs.
+    font = QFont('Arial')
+    font.setPixelSize(200)
+    def edges(c):
+        layout = QTextLayout('ع' + chr(c) + 'ع', font)
+        layout.beginLayout()
+        layout.createLine()
+        layout.endLayout()
+        runs = layout.glyphRuns(0, 3, QTextLayout.GlyphRunRetrievalFlag.RetrieveAll)
+        glyphs = {}
+        for r in runs:
+            for pos, gid in zip(r.stringIndexes(), r.glyphIndexes()):
+                glyphs.setdefault(pos, gid)
+        return glyphs[0], glyphs[2]
+
+    initial, final = edges(ord('ب'))
+    isolated, other = edges(ord('ء'))
+    assert isolated == other and len({initial, final, isolated}) == 3
+    for c in ARABIC_EXTENDED_A:
+        if unicodedata.category(chr(c)) == 'Mn':
+            yield c, 4
+        elif unicodedata.category(chr(c)) == 'Lo':
+            left, right = edges(c)
+            yield c, int(left == initial) | (int(right == final) << 1)
+
+
 def bidi_data(codes, pack):
     # Joining_Type isn't exposed by Python unicodedata. Use the system UCD
     # on the CoreText build host. Only emit entries covered by our fonts.
     ranges = subprocess.check_output(['/usr/bin/perl', '-MUnicode::UCD=prop_invmap', '-e',
         'my ($a,$b) = prop_invmap("Joining_Type"); for my $i (0..$#$a) { print "$$a[$i] $$b[$i]\\n"; }'], text=True)
     jt = {int(c): k for c, k in (r.split() for r in ranges.splitlines())}
+    extended = dict(extended_joining())
     kind = 'Non_Joining'
     result = []
     for c in sorted(codes | jt.keys() | {0x200c, 0x200d}):
@@ -509,7 +540,7 @@ def bidi_data(codes, pack):
         if c not in codes and c not in (0x200c, 0x200d):
             continue
         # Joining capabilities: preceding, following, or transparent.
-        joining = {'R': 1, 'L': 2, 'D': 3, 'C': 3, 'T': 4}.get(kind, 0)
+        joining = extended.get(c, {'R': 1, 'L': 2, 'D': 3, 'C': 3, 'T': 4}.get(kind, 0))
         direction = unicodedata.bidirectional(chr(c))
         mirror = mirrored(c) or 0
         # QBidiAlgorithm::resolveN0 pairs mirrored open/close punctuation,
@@ -1252,13 +1283,17 @@ def generate(module, fonts, pack, signed):
             arabic_forms[ident] = item_tables(arabic, idx, pack)
             arabic_kern[ident] = aat_kern(font, entries, pack)
         if arabic_ui:
+            # Joining is computed on characters, before glyph mapping.
+            # Even an unsupported letter can connect its two neighbours.
+            bidi_codes.update(c for block in ARABIC for c in block if script(c) == 'Arab')
             arabic_forms[ident] = item_tables((features[0], {}, skipping), idx, pack)
             rules = contextual(font, idx, pack, arabic=True)
             filters = {l.MarkFilteringSet for l in lookups(font, 'GSUB', {'rclt'}, {'arab'}) if l.LookupFlag & 16}
             only, = filters
             visible = set(font['GDEF'].table.MarkGlyphSetsDef.Coverage[only].glyphs)
-            flags = ''.join('1' if g in visible else '0' for _, g in entries)
+            flags = ''.join('1' if g in visible else '0' for _, g in entries) + '0'  # .notdef
             lines += [f'priv const ARABIC_CONTEXT: str = r"{rules}"',
+                      f'priv const ARABIC_NOTDEF: u16 = {len(entries)}',
                       f'priv const ARABIC_MARK_SET: str = "{flags}"',
                       f'priv const ARABIC_PAIRS: str = r"{rtl_pairs(font, pack, signed)}"',
                       f'priv const ARABIC_GLYPHS: u64 = {len(font.getGlyphOrder())}']
@@ -1472,8 +1507,8 @@ def generate(module, fonts, pack, signed):
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])
     lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
               'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {']
-    for script, block in DENSE_BLOCKS.items():
-        lines.append(f'    if code >= {hex(block.start)} && code < {hex(block.stop)} {{ return dense_row({script}_engine(primary), code - {hex(block.start)}) }}')
+    for family, block in DENSE_BLOCKS.items():
+        lines.append(f'    if code >= {hex(block.start)} && code < {hex(block.stop)} {{ return dense_row({family}_engine(primary), code - {hex(block.start)}) }}')
     lines.append('    if code >= 0x1100 && code < 0x1200 { return outline_row(hangul_engine(primary), code) }')
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
         condition = ' || '.join(f'(code >= {hex(a)} && code <= {hex(b)})' for a, b in blocks)
