@@ -2,43 +2,77 @@ namespace ms_draw
 
 // Keep each page's RGBA pixels directly in PNG scanline order with one
 // leading filter byte. No full-page staging copy before DEFLATE.
-priv fn png_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
-    out.push_u32_be(data.len().to_u32())
-    let at = out.len()
-    out.push_str(tag)
-    out.push_bytes(data)
+priv fn finish_chunk(mut out: std.bytes.Bytes, at: u64) {
     let crc = std.hash.crc32(out.view_range(at, out.len()))
     out.push_u32_be(crc)
 }
 
-priv fn encode_png(mut rows: std.bytes.Bytes, width: u32, height: u32, dpi: f64) -> Vec<u8> {
+priv const IDAT_SIZE: u64 = 8192
+priv const PNG_HEADER: u64 = 8 + 25 + 21
+
+priv fn png_bound(size: u64) -> u64 {
+    let compressed = zlib_bound(size)
+    // Signature, IHDR, pHYs, IEND, plus a length, tag and CRC per IDAT.
+    PNG_HEADER + 12 + compressed + 12 * ((compressed + IDAT_SIZE - 1) / IDAT_SIZE)
+}
+
+priv fn encode_png(move rows: std.bytes.Bytes, width: u32, height: u32, dpi: f64) -> Vec<u8> {
+    let enc = new_encoder(rows.len())
+    write_png(mut enc, mut rows, width, height, dpi)
+    std.bytes.Bytes.into_vec(move rows)
+}
+
+priv fn write_png(mut enc: PngEncoder, mut rows: std.bytes.Bytes, width: u32, height: u32, dpi: f64) {
     let size = rows.len()
     filter_png(mut rows.slice_mut(0, size), 1 + width.to_u64() * 4)
-    let out = std.bytes.Bytes.new()
+    compress_png(mut enc, mut rows)
+    png_header(mut enc.bits.out, width, height, dpi)
+    // Expand the zlib stream into IDATs backwards: no unread input
+    // moves twice and the output can share the original pixel storage.
+    let prefix = enc.bits.out.len()
+    let end = rows.len()
+    let chunks = (end + IDAT_SIZE - 1) / IDAT_SIZE
+    rows.resize(prefix + end + 12 * chunks, 0)
+    while chunks > 0 {
+        chunks -= 1
+        let start = chunks * IDAT_SIZE
+        let at = prefix + start + 12 * chunks
+        rows.copy_within(at + 8, start, end - start)
+        rows.put_u32_be(at, (end - start).to_u32())
+        rows.put_u32_be(at + 4, 0x49444154) // IDAT
+        let crc_at = at + 8 + end - start
+        let crc = std.hash.crc32(rows.view_range(at + 4, crc_at))
+        rows.put_u32_be(crc_at, crc)
+        end = start
+    }
+    rows.copy_from_slice(0, enc.bits.out, 0, prefix)
+    rows.push_u32_be(0)
+    let at = rows.len()
+    rows.push_str("IEND")
+    finish_chunk(mut rows, at)
+}
+
+priv fn png_header(mut out: std.bytes.Bytes, width: u32, height: u32, dpi: f64) {
+    out.clear()
     out.push_u64_be(0x89504e470d0a1a0a)
-    let header = std.bytes.Bytes.new()
-    header.push_u32_be(width)
-    header.push_u32_be(height)
-    header.push_u32_be(0x08060000)
-    header.push_byte(0)
-    png_chunk(mut out, "IHDR", header)
+    out.push_u32_be(13)
+    let at = out.len()
+    out.push_str("IHDR")
+    out.push_u32_be(width)
+    out.push_u32_be(height)
+    out.push_u32_be(0x08060000)
+    out.push_byte(0)
+    finish_chunk(mut out, at)
     if dpi > 0.0 {
         let dpm = (dpi * 1000.0 / 25.4).round_ties_even().to_u32()
-        header.clear()
-        header.push_u32_be(dpm)
-        header.push_u32_be(dpm)
-        header.push_byte(1)
-        png_chunk(mut out, "pHYs", header)
+        out.push_u32_be(9)
+        at = out.len()
+        out.push_str("pHYs")
+        out.push_u32_be(dpm)
+        out.push_u32_be(dpm)
+        out.push_byte(1)
+        finish_chunk(mut out, at)
     }
-    let compressed = png_zlib(rows)
-    let i: u64 = 0
-    while i < compressed.len() {
-        let end = std.num.min(i + 8192, compressed.len())
-        png_chunk(mut out, "IDAT", compressed.view_of()[i..end])
-        i = end
-    }
-    png_chunk(mut out, "IEND", b"")
-    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn valid_image(image: Pixmap) -> bool {
@@ -54,7 +88,7 @@ pub fn Pixmap.png(image: Pixmap, dpi: f64 = 0.0) -> Vec<u8> fails { FontError } 
         rows.push_byte(0)
         rows.push_bytes(image.rgba.view_of()[y * row..(y + 1) * row])
     }
-    encode_png(mut rows, image.width, image.height, dpi)
+    encode_png(move rows, image.width, image.height, dpi)
 }
 
 test "SVG embeds PNG data and PDF preserves raster alpha as a soft mask" {
@@ -80,7 +114,7 @@ test "PNG chunks have big-endian sizes, physical resolution, CRC and RGBA rows" 
     let data: Vec<u8> = [0, 255, 0, 0, 255, 0, 0, 0, 0, 0]
     let rows = std.bytes.Bytes.new()
     rows.push_bytes(data)
-    let png = encode_png(mut rows, 1, 2, 1200.0)
+    let png = encode_png(move rows, 1, 2, 1200.0)
     assert std.bytes.load_u64_be(png, 0) == 0x89504e470d0a1a0a
     let at: u64 = 8
     for tag in ["IHDR", "pHYs", "IDAT", "IEND"] {

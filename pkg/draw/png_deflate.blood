@@ -102,7 +102,7 @@ priv fn png_block(mut w: PngBits, raw: [u8], tokens: [PngToken], mut runs: Vec<P
 // 262 bytes reserved for lookahead. Position zero is the empty link.
 priv struct PngWindow { heads: Vec<u64>, links: Vec<u64>, repeats: Vec<u8> }
 
-@inline
+@inline(always)
 priv fn PngWindow.insert(mut dict: PngWindow, data: [u8], i: u64) -> u64 {
     let hash = ((data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()) & 32767
     let prev = dict.heads[hash]
@@ -167,18 +167,58 @@ priv fn PngWindow.longest(dict: PngWindow, data: [u8], i: u64, prev: u64, pendin
     (best, distance)
 }
 
+// A block consumes at least 16383 input bytes except for the final
+// block. Stored costs at most six extra bytes (including bit alignment);
+// png_block selects compressed only if it is smaller. Add the zlib frame.
+priv const PNG_TOKENS: u64 = 16383
+priv fn zlib_bound(size: u64) -> u64 { size + 6 * (size / PNG_TOKENS + 1) + 6 }
+
+priv struct PngEncoder {
+    bits: PngBits, dict: PngWindow, tokens: Vec<PngToken>, runs: Vec<PngRepeat>
+}
+
+priv fn new_encoder(size: u64) -> PngEncoder {
+    let slots = std.num.min(size, 32768)
+    let dict = PngWindow { heads: Vec.filled<u64>(32768, 0), links: Vec.filled<u64>(slots, 0), repeats: Vec.filled<u8>(slots, 0) }
+    // The unflushable tail is at most the window plus block overhead.
+    // Defer compaction until at least as many bytes can be flushed. One
+    // further block fits in 64 KiB: fixed Huffman bounds the selected
+    // encoding by 31 bits per token plus the block header and EOB.
+    let bound = zlib_bound(size)
+    let staging = std.num.max(std.num.min(bound, 2 * (32768 + bound - size) + 65536), PNG_HEADER)
+    PngEncoder { bits: PngBits { out: std.bytes.Bytes.with_capacity(staging) }, dict: move dict,
+        tokens: Vec.with_capacity<PngToken>(std.num.min(PNG_TOKENS, size)), runs: Vec.with_capacity<PngRepeat>(316) }
+}
+
 priv fn png_zlib(data: [u8]) -> std.bytes.Bytes {
-    let w = PngBits {}
+    let enc = new_encoder(data.len())
+    let rows = std.bytes.Bytes.new()
+    rows.push_bytes(data)
+    compress_png(mut enc, mut rows)
+    rows
+}
+
+priv fn compress_png(mut enc: PngEncoder, mut rows: std.bytes.Bytes) {
+    // Heads are the only entry points. Every reachable link and run count
+    // is overwritten on insertion, even across different page sizes.
+    std.slice.fill(mut enc.dict.heads, 0)
+    enc.tokens.clear()
+    enc.bits.out.clear()
+    let size = rows.len()
+    let written = deflate_rows(mut rows.slice_mut(0, size), mut enc.bits, mut enc.dict, mut enc.tokens, mut enc.runs)
+    rows.truncate(written)
+    rows.push_bytes(enc.bits.out)
+}
+
+priv fn deflate_rows(mut data: [u8], mut w: PngBits, mut dict: PngWindow, mut tokens: Vec<PngToken>, mut runs: Vec<PngRepeat>) -> u64 {
+    let checksum = std.compress.deflate.adler32(data)
+    let written: u64 = 0
     // png_zlib_on_IDAT advertises the smallest window that covers the
     // uncompressed data. The FLEVEL field is 2 (default compression).
     let info: u32 = 0
     while info < 7 && data.len() > (256u64 << info) { info += 1 }
     let header = (info << 12) | 0x0880
     w.out.push_u16_be((header + 31 - header % 31).to_u16())
-    let slots = std.num.min(data.len(), 32768)
-    let dict = PngWindow { heads: Vec.filled<u64>(32768, 0), links: Vec.filled<u64>(slots, 0), repeats: Vec.filled<u8>(slots, 0) }
-    let tokens = Vec.with_capacity<PngToken>(std.num.min(16383, data.len()))
-    let runs = Vec.with_capacity<PngRepeat>(316)
     let start: u64 = 0
     let pos: u64 = 0
     let i: u64 = 0
@@ -213,17 +253,46 @@ priv fn png_zlib(data: [u8]) -> std.bytes.Bytes {
             distance = back
             i += 1
         }
-        if tokens.len() == 16383 {
+        if tokens.len() == PNG_TOKENS {
             png_block(mut w, data[start..pos], tokens, mut runs, false)
             tokens.clear()
             start = pos
+            // Reclaim consumed scanlines, never the 32 KiB still visible
+            // to the match finder. Keep any excess in the bit writer.
+            if pos > written + 32768 {
+                let n = std.num.min(pos - written - 32768, w.out.len())
+                let held = w.out.len() - n
+                if n >= held {
+                    let _ = std.slice.copy_from(mut data[written..written + n], w.out.view_range(0, n))
+                    w.out.copy_within(0, n, held)
+                    w.out.truncate(held)
+                    written += n
+                }
+            }
         }
     }
     if pos < data.len() { tokens.push(PngToken { sym: data[pos].to_u16() }) }
     png_block(mut w, data[start..data.len()], tokens, mut runs, true)
     align_bits(mut w)
-    w.out.push_u32_be(std.compress.deflate.adler32(data))
-    w.out
+    w.out.push_u32_be(checksum)
+    written
+}
+
+test "in-place PNG keeps every 32506-byte reference through expanding stored blocks" {
+    // zlib level 6, Z_FILTERED. Force multiple flushes while the oldest
+    // admissible dictionary entry still supplies the next match.
+    let rows = std.bytes.Bytes.with_capacity(zlib_bound(600000))
+    let state: u64 = 1337
+    for i in 0..600000 {
+        state = (1664525 * state + 1013904223) & 0xffffffff
+        let byte = if i % 100000 < 85000 { (state >> 24).to_u8() } else { rows.view_of()[i - 32506] }
+        rows.push_byte(byte)
+    }
+    let enc = new_encoder(rows.len())
+    let before = std.perf.heap_allocs()
+    compress_png(mut enc, mut rows)
+    assert std.perf.heap_allocs() == before
+    assert rows.len() == 511970 && std.hash.crc32(rows) == 0x33d2c334
 }
 
 test "PNG match search respects zlib lazy and nice cutoffs across short runs" {

@@ -71,12 +71,17 @@ fn Press.new(s: ms_score.Score) -> Press needs { Desk, std.tasks.Tasks } fails {
 
 /// What page `i` draws, on a white sheet unless the format brings its own. `from` comes to the top left.
 priv fn Press.draw(mut x: Press, s: ms_score.Score, i: u64, name: str, sheet: bool, from: Option<ms_geom.Rect> = .None) -> ms_draw.Painter needs { Desk } fails { Failure } {
+    let p = x.page_list(s, i, name, sheet, from)
+    x.book.load_for(p, x.fonts) catch { _ => fail Failure.Internal }
+    p
+}
+
+priv fn Press.page_list(x: Press, s: ms_score.Score, i: u64, name: str, sheet: bool, from: Option<ms_geom.Rect>) -> ms_draw.Painter {
     let p = ms_draw.Painter.new(name)
     p.set_antialiasing(true)
     if from is .Some(r) { p.translate(-r.x, -r.y) }
     if sheet { p.fill_rect(from ?? ms_geom.Rect.new(0.0, 0.0, x.layout.size.w, x.layout.size.h), ms_draw.WHITE) }
     let _ = x.painter.draw_page(s, x.layout, i, mut p)
-    x.book.load_for(p, x.fonts) catch { _ => fail Failure.Internal }
     p
 }
 
@@ -148,56 +153,111 @@ fn encode_pdf(title: str, s: ms_score.Score, o: ExportOptions = ExportOptions {}
 /// The title of a score in a file called `name` (Notation::projectWorkTitle).
 pub fn work_title(name: str, s: ms_score.Score) -> str { or_else(meta_tag(s, "workTitle"), name) }
 
-/// Memory that pages being painted at once may take together.
-priv const RASTER_BUDGET: f64 = 3.0e9
-
-/// How many PNG pages to paint at once: a page needs about four bytes for each of its pixels.
-priv fn Press.pages_at_once(x: Press, dpi: f64) -> u64 needs { std.tasks.Tasks } {
-    let inch = dpi / ms_score.DPI
-    let page = std.num.max(1.0, x.layout.size.w * inch * x.layout.size.h * inch * 4.0)
-    std.num.clamp((RASTER_BUDGET / page).to_u64(), 1, std.tasks.Tasks.width())
-}
-
-/// The next pages from `from` as files of a format that holds one page each: as many as are made at once.
-fn Press.next_pages(mut x: Press, name: str, s: ms_score.Score, from: u64, format: Format, o: ExportOptions) -> Vec<Vec<u8>> needs { Desk, std.tasks.Tasks } fails { Failure } {
-    let step = if format is .Svg { std.tasks.Tasks.width() } else { x.pages_at_once(o.dpi) }
-    x.pages(name, s, from, std.num.min(from + step, x.layout.pages.len()), format, o)?
-}
-
-/// The pages `from..to` as files.
-priv fn Press.pages(mut x: Press, name: str, s: ms_score.Score, from: u64, to: u64, format: Format, o: ExportOptions) -> Vec<Vec<u8>> needs { Desk, std.tasks.Tasks } fails { Failure } {
-    let svg = format is .Svg
+/// The pages `from..to` as SVG files.
+fn Press.svg_pages(mut x: Press, name: str, s: ms_score.Score, from: u64, to: u64, o: ExportOptions) -> Vec<Vec<u8>> needs { Desk, std.tasks.Tasks } fails { Failure } {
     let drawn: Vec<(u64, ms_draw.Painter, Option<ms_geom.Rect>)> = []
     for i in from..to {
-        let part: Option<ms_geom.Rect> = if o.trim is .Some(margin) { .Some(x.painter.content_box(s, x.layout, i, svg).padded(margin)) } else { .None }
-        // The picture of a PNG page finds its part by itself.
-        drawn.push((i, x.draw(s, i, if svg { "svgwriter" } else { "pngwriter" }, svg && !o.transparent, if svg { part } else { .None })?, part))
+        let part: Option<ms_geom.Rect> = if o.trim is .Some(margin) { .Some(x.painter.content_box(s, x.layout, i, true).padded(margin)) } else { .None }
+        drawn.push((i, x.draw(s, i, "svgwriter", !o.transparent, part)?, part))
     }
     let size = x.layout.size
     let pages = x.layout.pages.len()
     let made = std.tasks.par_map_dynamic(drawn, 1) { page =>
         // Each has outlines of its own to fill in.
         let book = x.book.clone()
-        if svg {
-            let sheet = page.2 ?? ms_geom.Rect.new(0.0, 0.0, size.w, size.h)
-            let opt = ms_draw.SvgOptions { width: sheet.w, height: sheet.h, title: name.clone(), page: page.0, pages }
-            (try page.1.svg(opt, mut book)).ok()
-        } else {
-            (try page.1.png(ms_draw.PngOptions { width: size.w, height: size.h, dpi: o.dpi, trim: page.2, transparent: o.transparent, grayscale: o.grayscale }, mut book)).ok()
-        }
+        let sheet = page.2 ?? ms_geom.Rect.new(0.0, 0.0, size.w, size.h)
+        let opt = ms_draw.SvgOptions { width: sheet.w, height: sheet.h, title: name.clone(), page: page.0, pages }
+        (try page.1.svg(opt, mut book)).ok()
     }
     let out: Vec<Vec<u8>> = []
     for data in move made { out.push(data ?? fail Failure.Internal) }
     out
 }
 
+/// At most one page of pixels per active task. A slot belongs to a page
+/// until the consumer has read it, not to a specific OS thread.
+priv struct PageWorker { buffer: ms_draw.PageBuffer, ok: bool = false }
+struct PageBufferPool {
+    first: u64, end: u64, workers: Vec<PageWorker> = [], options: Vec<ms_draw.PngOptions> = []
+    lists: Vec<ms_draw.Painter> = [], svg: Vec<Vec<u8>> = []
+}
+priv const RASTER_BUDGET: u64 = 3000000000
+
+fn Press.pool(x: Press, s: ms_score.Score, from: u64, to: u64, format: Format, o: ExportOptions) -> PageBufferPool needs { std.tasks.Tasks } fails { Failure } {
+    if format is .Svg { return PageBufferPool { first: from, end: to } }
+    let options = Vec.with_capacity<ms_draw.PngOptions>(to - from)
+    let size = x.layout.size
+    for i in from..to {
+        let trim: Option<ms_geom.Rect> = if o.trim is .Some(margin) { .Some(x.painter.content_box(s, x.layout, i, false).padded(margin)) } else { .None }
+        options.push(ms_draw.PngOptions { width: size.w, height: size.h, dpi: o.dpi, trim, transparent: o.transparent, grayscale: o.grayscale })
+    }
+    let bounds = ms_draw.PageBufferSize.for_pages(options) catch { _ => fail Failure.Internal }
+    let n = std.num.min(options.len(), std.num.clamp(RASTER_BUDGET / bounds.capacity(), 1, std.tasks.Tasks.width()))
+    let workers = Vec.with_capacity<PageWorker>(n)
+    for _ in 0..n { workers.push(PageWorker { buffer: ms_draw.PageBuffer.new(bounds) }) }
+    PageBufferPool { first: from, end: to, workers: move workers, options: move options, lists: Vec.with_capacity<ms_draw.Painter>(n) }
+}
+
+/// Deliver a borrowed page in score order. The next batch recycles its
+/// storage only after the last write, including for JSON media export.
+fn Press.next_pages(mut x: Press, mut pool: PageBufferPool, name: str, s: ms_score.Score, i: u64, o: ExportOptions) -> u64 needs { Desk, std.tasks.Tasks } fails { Failure } {
+    if pool.workers.is_empty() {
+        pool.svg = x.svg_pages(name, s, i, std.num.min(pool.end, i + std.tasks.Tasks.width()), o)?
+        return pool.svg.len()
+    }
+    let count = std.num.min(pool.end - i, pool.workers.len())
+    pool.lists.clear()
+    for k in 0..count {
+        let p = x.page_list(s, i + k, "pngwriter", false, .None)
+        pool.workers[k].buffer.book.load_for(p, x.fonts) catch { _ => fail Failure.Internal }
+        pool.lists.push(move p)
+    }
+    let pages = pool.lists.view_of()
+    let opts = pool.options.view_of()[i - pool.first..i - pool.first + count]
+    std.tasks.par_for_chunks_mut(mut pool.workers.items.slice_mut(0, count), 1) { k, mut slot =>
+        slot[0].ok = (try slot[0].buffer.paint(pages[k], opts[k])).is_ok()
+    }
+    for k in 0..count { if !pool.workers[k].ok { fail Failure.Internal } }
+    count
+}
+
+fn PageBufferPool.data(pool: PageBufferPool, k: u64) -> [u8] {
+    if pool.workers.is_empty() { pool.svg[k].view_of() } else { pool.workers[k].buffer.data() }
+}
+
+test "a single PNG slot writes trimmed pages from a nonzero start without old ink or clips" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rest = "<voice><Rest><durationType>measure</durationType></Rest></voice>"
+        let br = "<LayoutBreak><subtype>page</subtype></LayoutBreak>"
+        let note = "<voice><Chord><durationType>whole</durationType><Note><pitch>84</pitch><tpc>14</tpc></Note></Chord></voice>"
+        let s = ms_mscx.read_mscx(std.bytes.of_str("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure>$br$rest</Measure><Measure>$br$note</Measure><Measure>$rest</Measure></Staff></Score></museScore>"))?
+        let x = Press { layout: ms_layout.lay_out(s), painter: ms_layout.PagePainter.new(s), fonts: "pkg/draw/fonts", book: ms_draw.FontBook.new() }
+        assert x.layout.pages.len() == 3
+        let o = ExportOptions { dpi: 96.0, trim: .Some(4.0), transparent: true }
+        let pool = x.pool(s, 1, 3, .Png, o)?
+        pool.workers.truncate(1)
+        let previous: u32 = 0
+        for i in 1..3 {
+            let p = x.draw(s, i, "pngwriter", false)?
+            let expected = p.png(pool.options[i - 1], mut x.book)?
+            assert x.next_pages(mut pool, "a", s, i, o)? == 1
+            assert pool.data(0) == expected.view_of()
+            let crc = std.hash.crc32(expected)
+            assert previous != crc
+            previous = crc
+        }
+    }
+}
+
 /// Writes a file per page, and stops after the one at which `go` answers false.
 fn Press.write_pages(mut x: Press, name: str, path: str, s: ms_score.Score, format: Format, o: ExportOptions, go: (u64, u64) -> bool) needs { Desk, std.tasks.Tasks } fails { Failure } {
     let n = x.layout.pages.len()
+    let pool = x.pool(s, 0, n, format, o)?
     let i: u64 = 0
     while i < n {
-        for data in x.next_pages(name, s, i, format, o)? {
-            write_file(page_path(path, i), data)?
+        let count = x.next_pages(mut pool, name, s, i, o)?
+        for k in 0..count {
+            write_file(page_path(path, i), pool.data(k))?
             i += 1
             if !go(i, n) { fail Failure.Stopped }
         }
@@ -227,7 +287,9 @@ pub fn write_page(name: str, path: str, s: ms_score.Score, format: Format, i: u6
     }
     let x = Press.new(s)?
     if i >= x.layout.pages.len() { fail Failure.OutFileWrite }
-    write_file(path, x.pages(name, s, i, i + 1, format, o)?[0])?
+    let pool = x.pool(s, i, i + 1, format, o)?
+    let _ = x.next_pages(mut pool, name, s, i, o)?
+    write_file(path, pool.data(0))?
 }
 
 /// Writes to a file, or to standard output without a path.
