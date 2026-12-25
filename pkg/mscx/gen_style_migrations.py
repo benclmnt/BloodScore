@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """uv run pkg/mscx/gen_style_migrations.py /path/to/reference/src/src/engraving"""
 
 from pathlib import Path

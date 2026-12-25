@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
 # Usage: sh pkg/musicxml/gen-tables.sh /path/to/reference/src
 set -eu
 src="${1:?path to MuseScore source checkout}/src"
