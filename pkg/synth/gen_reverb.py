@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """uv run pkg/synth/gen_reverb.py /path/to/reference/src
 
 Extract Studio's default (quality 4, velvet output) decorrelation taps,

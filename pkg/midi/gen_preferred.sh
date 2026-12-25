@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Usage: pkg/midi/gen_preferred.sh /path/to/reference/src
 set -eu
 cd "$(dirname "$0")"

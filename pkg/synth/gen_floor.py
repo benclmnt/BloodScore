@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """uv run pkg/synth/gen_floor.py /path/to/reference/src
 
 Vorbis I floor 1 specifies decimal table entries, not an exact dB curve.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """uv run pkg/synth/gen_conv.py /path/to/reference/src
 
 FluidSynth 2.3.3's conversion tables are rounded to 16 significant digits.

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-only
 """uv run pkg/midi/gen_profiles.py /path/to/reference/src
 
 Join the playback resolvers to FluidSynth's standard and articulation programs and MPE profiles.

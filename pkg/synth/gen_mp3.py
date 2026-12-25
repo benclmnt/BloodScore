@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Generate the ISO Layer III constants from Studio's bundled LAME tables.
 
 uv run pkg/synth/gen_mp3.py /path/to/reference/src

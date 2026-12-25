@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# For the upstream Apache-2.0 material see VISQOL-LICENSE.
 """ViSQOL audio mode, 48 kHz mono. Not the speech-mode MOS mapping.
 
 Python port of google/visqol a1598b143e73441b19d7ca054f55cd8f920565bf

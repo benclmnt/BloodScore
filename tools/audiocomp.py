@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Compare independently decoded MuseScore (A) and bscore (B) against PCM.
 
 Decode at the codec's native rate, e.g. ffmpeg -v error -xerror -i X -c:a

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """uv run pkg/synth/gen_opus.py path/to/opus-1.5.2/celt > pkg/synth/opus_tables.blood"""
 import re
 import sys

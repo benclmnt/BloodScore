@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """ITU-R BS.1387 basic (FFT ear model) for synchronized 48 kHz PCM.
 
 Equations and network constants: BS.1387 Annex 2, basic version. For
