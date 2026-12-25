@@ -1344,6 +1344,11 @@ def generate(module, fonts, pack, signed):
                 metrics = (font['hmtx'][g][0], box.x(), -box.bottom(), box.width(), box.height())
                 rows.append(pack(gid, 3) + ''.join(signed(n, 2, 1) for n in metrics))
             dense[''.join(rows)].append(ident)
+        if not fallback:
+            for c in (0x2060, 0xfeff):
+                _, glyph = raw.glyphIndexesForString('A' + chr(c))
+                mapped = cmap.get(c) or cmap.get(0xfeff) or cmap.get(0x200b)
+                assert glyph == (font.getGlyphID(mapped) if mapped else 0), (ident, c, glyph, mapped)
         for c in (() if fallback else (0xa0, 0x2010, 0x2011, 0xa789)):
             if c not in cmap:
                 glyph, = raw.glyphIndexesForString(chr(c))

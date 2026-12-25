@@ -204,6 +204,13 @@ priv fn cmap(data: str, face: FaceIndex, code: u32) -> u64 {
     if excluded(face.cascade, code) { return data.len() }
     let at = record_at(data, 0, face.chars, GLYPH_BYTES, 3, code.to_u64())
     if at == data.len() {
+        // CoreText aliases WORD JOINER → ZWNBSP → ZWSP, not the
+        // reverse. Bravura Text has FEFF; Palatino only has U+200B.
+        if code == 0x2060 {
+            let zwnbsp = record_at(data, 0, face.chars, GLYPH_BYTES, 3, 0xfeff)
+            if zwnbsp != data.len() { return zwnbsp }
+        }
+        if code == 0x2060 || code == 0xfeff { return record_at(data, 0, face.chars, GLYPH_BYTES, 3, 0x200b) }
         let alias = coretext_alias(code)
         if alias != 0 { return record_at(data, 0, face.chars, GLYPH_BYTES, 3, alias.to_u64()) }
     }
@@ -497,10 +504,12 @@ priv fn rtl_kern(fm: FontMetrics, row: u16, id: u16, run: [PositionedGlyph], pos
 // hb-ot-shape-fallback: consecutive marks in the same placement class
 // stack outward. A class change resets the edge to the base glyph.
 @derive(Copy)
-priv struct MarkStack { kind: u32 = 0, edge: f64 = 0.0, base_at: u64 = 0, base_x: f64 = 0.0 }
+priv struct MarkStack { kind: u32 = 0, edge: f64 = 0.0, base_at: u64 = 0, base_x: f64 = 0.0, invisible: bool = false }
 
 priv fn MarkStack.place(mut stack: MarkStack, fm: FontMetrics, data: str, at: u64, mut point: PositionedGlyph, missing: u32 = 0) {
-    let width = nominal_width(signed_metric(data, stack.base_at + 6), fm.scale)
+    // The space glyph substituted for an ignorable contributes its
+    // bearings, but the original control has no advance for attachment.
+    let width = if stack.invisible { 0.0 } else { nominal_width(signed_metric(data, stack.base_at + 6), fm.scale) }
     let base = glyph_box(data, stack.base_at, fm.scale, fm.synthetic_italic)
     let box = glyph_box(data, at, fm.scale, fm.synthetic_italic)
     let order = if missing != 0 { missing & 255 } else { unicode_class(unpack(data, at, 3).to_u32()) }
@@ -655,6 +664,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
     let cluster: u64 = 0
     let used: u64 = 0
     let base = std.u64.MAX
+    let anchor = std.u64.MAX
     let base_end = 0.0
     let pair_carry: f64 = 0.0
     let mark_mask: u64 = 0
@@ -688,6 +698,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
                 row = 0
                 previous_gid = std.u64.MAX
                 base = std.u64.MAX
+                anchor = std.u64.MAX
             }
             pos += 1
             if engine != 0 {
@@ -746,7 +757,8 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
                             // Fallback attachment precedes the kern table's
                             // placement of the second base, not its advance.
                             points = MarkStack { base_at: g.id.to_u64() * GLYPH_BYTES, base_x: x }
-                        } else if g.flags & INVISIBLE == 0 && used > 0 && run[used - 1].start == g.start {
+                        } else if g.flags & INVISIBLE == 0 && used > 0 && (run[used - 1].start == g.start
+                            || (!new_engine && run[used - 1].flags & INVISIBLE != 0)) {
                             let offset = fallback_marks(index)
                             let other = fm.for_face(index)
                             if offset != 0 {
@@ -777,6 +789,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             let cp: u32 = std.text.decode_char(text, start).c
             if props == 0 && (cp < 32 || (cp >= 127 && cp <= 159) || cp == 0x2028 || cp == 0x2029 || hidden_control(cp)) {
                 base = std.u64.MAX
+                anchor = std.u64.MAX
                 row = 0
                 previous_gid = std.u64.MAX
                 continue
@@ -791,10 +804,16 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             }
             at = (face.glyphs - 1) * GLYPH_BYTES
         }
+        let flags: u8 = if items { run[pos - 1].flags } else { 0 }
+        if flags & INVISIBLE != 0 && unpack(data, at, 3) == 0x200d {
+            // Mark-to-mark positioning can still operate on the far
+            // side of a ZWJ. Kerning also retains its previous base.
+            anchor = used
+            at = cmap(data, face, 32)
+        }
         let gid = unpack(data, at + 3, 3)
         // QTextEngine::applyVisibilityRules gives SHY a hyphen's bearings
         // but suppresses its advance and ink on an unbroken line.
-        let flags: u8 = if items { run[pos - 1].flags } else { 0 }
         if flags & SOFT_HYPHEN != 0 {
             let hyphens: [u32; 3] = [45, 0x2010, 0xad]
             for cp in hyphens {
@@ -845,7 +864,9 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
                 if face.legacy_kern { placement = adjust - kern_first(adjust) }
                 if items && base < used {
                     for i in (base + 1)..used {
-                        if run[i].flags & INVISIBLE != 0 { run[i].x += adjust - placement }
+                        // Marks past a ZWJ aren't attached to the kerned
+                        // base. Shift their whole stack along with it.
+                        if run[i].flags & INVISIBLE != 0 || (anchor > base && i > anchor) { run[i].x += adjust - placement }
                     }
                 }
             }
@@ -866,14 +887,16 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
             if reversed_point && rtl && base < used && run[base].start == start { g.x = base_end }
             if !mark {
                 if base == used {
+                    anchor = base
                     base_end = -origin
-                    points = MarkStack { base_at: at, base_x: x - placement }
+                    points = MarkStack { base_at: at, base_x: x - placement, invisible }
                 }
             } else if orphan && stack && !keep_width && !face.aat && script & 128 == 0 {
                 // Late mark zeroing compensates the offset in the
                 // shaper's forward direction, not the bidi level.
                 g.x -= nominal
-            } else if stack && base < used && (missing_mark != 0 || run[base].start == start) {
+            } else if stack && base < used && (missing_mark != 0 || run[base].start == start
+                || run[used - 1].flags & INVISIBLE != 0 || (points.kind != 0 && run[used - 1].start == start)) {
                 // With no usable GPOS in this script, HarfBuzz centers
                 // accents on the starter's advance.
                 g.x = points.base_x
@@ -891,7 +914,7 @@ priv fn measure_face(fm: FontMetrics, text: str, code: u32, emit: bool, mut run:
                 }
                 let hebrew = items && script == SCRIPT_HEBREW
                 let selector = if hebrew { run[pos - 1].y.to_u64() } else { 0 }
-                attach_mark(data, face.marks.to_u64(), mark_mask, selector, fm.scale, run[0..used], base, mut g)
+                attach_mark(data, face.marks.to_u64(), mark_mask, selector, fm.scale, run[0..used], anchor, mut g)
                 if hebrew { g.x += adjustment(run[pos - 1].x, fm.scale) }
             }
             if buffered { run[used] = g } else { run.push(g) }
