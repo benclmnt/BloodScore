@@ -33,6 +33,7 @@ COMPAT_JAMO = range(0x3131, 0x318f)
 WIDTH_FORMS = range(0xff01, 0xfff0)
 DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
 HEBREW_UI = '.SFHebrew-Regular'
+ARABIC_UI = '.SFArabic-Regular'
 KOREAN_UI = '.AppleKoreanFont-Regular'
 KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 UI_NAMES = {KOREAN_MEMBER: KOREAN_UI, '.HiraKakuInterface-W4': '.AppleJapaneseFont-Regular'}
@@ -115,7 +116,7 @@ def system_faces(root):
                      'Supplemental/Arial Unicode.ttf', 'AppleSDGothicNeo.ttc', 'MuktaMahee.ttc',
                      'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
                      'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc',
-                     'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc', 'Supplemental/Thonburi.ttc'):
+                     'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc', 'Supplemental/Thonburi.ttc', 'SFArabic.ttf'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -259,7 +260,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     # The Times alias also resolves a new primary engine for CJK items:
     # even ASCII and signs present in .TimesFB use the CJK face instead.
     for script, letter, ui in [('HANGUL', 0xac00, KOREAN_UI), ('HEBREW', 0x5d0, HEBREW_UI),
-                               ('HANGUL', 0xac00, None), ('HAN', 0x4e2d, None)]:
+                               ('HANGUL', 0xac00, None), ('HAN', 0x4e2d, None), ('ARABIC', 0x628, ARABIC_UI)]:
         if ui:
             keys = dense['hangul'][ui] if ui == KOREAN_UI else [i for i in primary if ui in choices[i][letter]]
             requests = {i: ('Missing UI Probe', *primary[i][1:]) for i in keys}
@@ -278,8 +279,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
             for code, names in choices[key].items():
                 for name in names:
                     selected[name].add(code)
-        if ui == HEBREW_UI:
-            # Unlike Gothic Neo, SF Hebrew needs a second engine for
+        if ui in (HEBREW_UI, ARABIC_UI):
+            # Unlike Gothic Neo, the RTL faces need a second engine for
             # digits and some ASCII punctuation (e.g. comma).
             for i, row in probe(mscore, requests, [[letter], ASCII], (*SIGNS, 'Lo', 'Nd')):
                 key = base + i % 4
@@ -323,6 +324,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
                                   and unicodedata.category(chr(c)) not in ('Cc', 'Cf'))
         if name not in selected:
             continue
+        if name == ARABIC_UI:
+            # Many isolated and presentation forms substitute unencoded
+            # alternates. In an Arabic item the UI cmap has first choice.
+            selected[name].update(c for c in font.getBestCmap() if unicode_script(c) == 'Arab' or c in ARABIC[0])
         if font['name'].getBestFamilyName() == 'Geeza Pro':
             # Even in isolation, bold jeem, hah and qaf use unencoded
             # variants. Their neighbours identify the script engine.
@@ -377,6 +382,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
         rows[row].append(i)
     lines = [f'priv const UI_KOREAN: u8 = {index[KOREAN_UI]}',
              f'priv const UI_HEBREW: u8 = {index[HEBREW_UI]}',
+             f'priv const UI_ARABIC: u8 = {index[ARABIC_UI]}',
              'priv fn script_face(script: u8, primary: u8) -> (u8, u8) {', '    match script {']
     for script, groups in script_keys.items():
         lines.append(f'        SCRIPT_{script} => match primary {{')

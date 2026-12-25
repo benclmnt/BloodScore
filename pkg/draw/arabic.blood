@@ -1,0 +1,147 @@
+namespace ms_draw
+
+// SF Arabic's required contextual alternates run after joining and
+// lam-alef ligation. Some lookups ignore all marks, others only the
+// marks outside a GDEF filtering set. Bit 5 is free in Arabic runs.
+priv const FILTERED_MARK: u8 = 32
+
+// MultipleSubst separates a dotted letter into a base and up to two
+// positioning marks. Grow once, then expand backwards so the original
+// cluster's byte range and ligature components survive for GPOS and PDF.
+priv fn arabic_dots(data: str, lookup: u64, first: u64, mut run: Vec<PositionedGlyph>) {
+    let end = run.len()
+    for i in first..end {
+        let (rule, out) = context_rule(data, lookup, run[first..end], i - first, i - first, 0)
+        if out == 0 { continue }
+        let extra = unpack(data, rule + 5, 1) - 1
+        for _ in 0..extra { run.push(PositionedGlyph { id: 0, start: 0, end: 0, x: 0.0 }) }
+    }
+    let past = run.len()
+    while end > first && past > end {
+        end -= 1
+        let g = run[end]
+        let (rule, out) = context_rule(data, lookup, run[first..(end + 1)], end - first, end - first, 0)
+        if out == 0 { past -= 1; run[past] = g; continue }
+        let count = unpack(data, rule + 5, 1)
+        past -= count
+        for j in 0..count {
+            g.id = unpack(data, out + 2 * j, 2).to_u16()
+            if j > 0 { g.flags |= LIGATURE_MARK }
+            run[past + j] = g
+        }
+    }
+}
+
+priv fn arabic_context(first: u64, mut run: Vec<PositionedGlyph>) {
+    let data = ARABIC_CONTEXT
+    let lookup: u64 = 0
+    while lookup < data.len() {
+        let mode = unpack(data, lookup, 1)
+        lookup += 1
+        if mode == 3 { arabic_dots(data, lookup, first, mut run) }
+        else {
+            let skip: u8 = if mode == 1 { LIGATURE_MARK } else if mode == 2 { FILTERED_MARK } else { 0 }
+            let pos = first
+            let used = first
+            while pos < run.len() {
+                let g = run[pos]
+                if skip == FILTERED_MARK && g.flags & LIGATURE_MARK != 0 && ARABIC_MARK_SET.byte(g.id.to_u64()) == '0' {
+                    g.flags |= FILTERED_MARK
+                }
+                let (rule, out): (u64, u64) = if g.flags & skip == 0 {
+                    context_rule(data, lookup, run[first..], used - first, pos - first, skip)
+                } else { (0, 0) }
+                if out != 0 {
+                    let count = unpack(data, rule + 4, 1)
+                    if count > 1 {
+                        pos += count - 1
+                        g.end = run[pos].end
+                        // A vowel on the last letter now belongs to the
+                        // ligature, including for PDF's ActualText span.
+                        let past = next_component(run, pos, true)
+                        for j in (pos + 1)..past { run[j].start = g.start; run[j].end = g.end }
+                    }
+                    g.id = unpack(data, out, 2).to_u16()
+                }
+                run[used] = g
+                used += 1
+                pos += 1
+            }
+            run.truncate(used)
+        }
+        lookup += unpack(data, lookup, 3)
+    }
+    for i in first..run.len() { run[i].flags &= ~FILTERED_MARK }
+}
+
+// PairPos: an explicit pair takes precedence over the same lookup's
+// class matrix. The two lookups accumulate independent placement and
+// advance deltas, both rounded on the 26.6 grid before summation.
+priv fn arabic_pair(left: u64, right: u64, scale: f64) -> (f64, f64) {
+    let data = ARABIC_PAIRS
+    let at: u64 = 0
+    let x = 0.0
+    let advance = 0.0
+    while at < data.len() {
+        let count = unpack(data, at, 2)
+        let rows = unpack(data, at + 2, 1)
+        let cols = unpack(data, at + 3, 1)
+        let classes = at + 4 + count * 8
+        let values = classes + ARABIC_GLYPHS * 2
+        let pair = record_at(data, at + 4, count, 8, 4, (left << 12) | right)
+        at = values + rows * cols * 4
+        if pair != data.len() { pair += 4 }
+        else {
+            let row = unpack(data, classes + 2 * left, 1)
+            if row == 0 { continue }
+            let col = unpack(data, classes + 2 * right + 1, 1)
+            pair = values + ((row - 1) * cols + col) * 4
+        }
+        x += adjustment(unpack(data, pair, 2).to_f64() - 2048.0, scale)
+        advance += adjustment(unpack(data, pair + 2, 2).to_f64() - 2048.0, scale)
+    }
+    (x, advance)
+}
+
+// QFontProvider's 1200 dpi device and QTextLayout::glyphRuns, Qt 6.10.2.
+test "Arabic UI fallback joins the TextEdit word and splits the dots without losing source ranges" {
+    let fm = (Font { family: "Quicksand", point_size: 12.0 }).metrics()
+    let run: Vec<PositionedGlyph> = []
+    let m = fm.shape("موسيقى", mut run)
+    assert m.advance == 605.84375 && m.tight.same(ms_geom.Rect.new(-4.96875, -93.25, 614.15625, 127.328125))
+    let ids: [u16; 8] = [640, 715, 350, 44, 1253, 455, 1251, 760]
+    assert run.len() == 8
+    for i in 0..8 { assert run[i].id == ids[i] && run[i].face(fm.index) == UI_ARABIC }
+    assert run[4].x == 225.984375 && run[4].start == 6 && run[4].end == 8
+    assert run[6].x == 152.9375 && run[6].y == -8.890625 && run[6].start == 8 && run[6].end == 10
+    assert fm.shape("عربي", mut run).advance == 360.140625
+    assert run[2].id == 50 && run[4].id == 764 && run[5].x == 40.828125 && run[5].y == 18.171875
+}
+
+test "SF Arabic combines vowel marks and attaches them to the correct lam-alef component" {
+    let fm = (Font { family: "Missing UI Probe", point_size: 12.0 }).metrics()
+    let run: Vec<PositionedGlyph> = []
+    assert fm.shape("لَاِ", mut run).advance == 106.734375 && run.len() == 3
+    assert run[0].id == 965 && run[1].x == 50.6875 && run[1].y == -65.328125
+    assert run[2].x == 3.03125 && run[2].y == 3.125
+    assert fm.shape("السَّلَامُ", mut run).advance == 458.65625 && run.len() == 8
+    assert run[3].id == 1310 && run[3].x == 251.546875 && run[3].y == 24.515625
+    assert run[5].x == 151.0625 && run[5].y == -65.328125
+    assert fm.shape("الله", mut run).advance == 227.828125 && run.len() == 1 && run[0].id == 1041
+    assert fm.shape("اللهِ", mut run).advance == 227.828125 && run.len() == 2
+    assert run[1].start == 0 && run[1].end == "اللهِ".len()
+    assert run[1].x == 4.0 && run[1].y == 0.78125
+    assert fm.shape("ألحان", mut run).advance == fm.horizontal_advance("ألحان") && run[0].end == 4
+}
+
+test "SF Arabic adjusts explicit and class pairs across marks and honors a zero-valued override" {
+    let fm = (Font { family: "Quicksand", point_size: 12.0 }).metrics()
+    let run: Vec<PositionedGlyph> = []
+    let m = fm.shape("رد", mut run)
+    assert m.advance == 160.828125 && run[0].x == 92.859375
+    assert m.tight.same(ms_geom.Rect.new(-12.5, -98.328125, 165.71875, 131.359375))
+    assert fm.shape("رَاِ", mut run).advance == 105.75 && run[0].x == 37.59375
+    assert run[1].id == 1297 && run[1].x == 42.375 && run[3].id == 1300
+    assert fm.shape("وَن", mut run).advance == 213.953125 && run[0].x == 122.15625
+    assert run[1].x == 133.09375 && run[1].y == -10.34375
+}

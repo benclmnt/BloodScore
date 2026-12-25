@@ -14,7 +14,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, UI_NAMES, cascade, geeza_chain, is_text_face
+from symbol_cascade import ARABIC_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, UI_NAMES, cascade, geeza_chain, is_text_face
 
 
 def lookups(font, table, features, scripts=None):
@@ -271,8 +271,8 @@ def mark_selector(index):
     return 4 + index
 
 
-def contextual(font, idx, pack, hebrew=False):
-    """Compile chained lookups for Roman numerals, beamed tempo text and Hebrew.
+def contextual(font, idx, pack, hebrew=False, arabic=False):
+    """Compile chained lookups for Roman numerals, beamed tempo text and RTL faces.
 
     Keep the original lookup order and subtable priority, including ignore
     rules. Specialize each nested lookup on the first glyph at build time.
@@ -356,11 +356,34 @@ def contextual(font, idx, pack, hebrew=False):
             result += serialize(rules)
         return result if len(result) > 5 else ''
 
-    for lookup in lookups(font, 'GSUB', {'liga', 'calt'}):
-        if lookup.LookupType == 4:  # direct ligatures are applied by next_glyph
+    for lookup in lookups(font, 'GSUB', {'rlig', 'rclt'} if arabic else {'liga', 'calt'}):
+        if arabic:
+            # The IgnoreMarks ligatures run on joined letters first.
+            # The remaining required ligatures include up to five inputs.
+            rules = defaultdict(list)
+            if lookup.LookupType == 4:
+                if lookup.LookupFlag & 8:
+                    continue
+                for sub in lookup.SubTable:
+                    for first, ligs in sub.ligatures.items():
+                        for lig in ligs:
+                            add(first, [], [[g] for g in [first, *lig.Component]], [], 1, pack(idx[lig.LigGlyph], 2))
+                result += pack(0, 1) + serialize(rules)
+                continue
+            if lookup.LookupType == 2:
+                # Split the dotless base and its dots in one pass. Later
+                # chaining tests see the base but skip the inserted dots.
+                sub, = lookup.SubTable
+                for first, parts in sub.mapping.items():
+                    add(first, [], [[first]], [], len(parts), ''.join(pack(idx[g], 2) for g in parts))
+                result += pack(3, 1) + serialize(rules)
+                continue
+            assert lookup.LookupFlag in (1, 9, 17)
+            result += pack(lookup.LookupFlag >> 3, 1)
+        elif lookup.LookupType == 4:  # direct ligatures are applied by next_glyph
             assert not result
             continue
-        assert lookup.LookupType == 6 and lookup.LookupFlag == 0
+        assert lookup.LookupType == 6 and (arabic or lookup.LookupFlag == 0)
         rules = defaultdict(list)
         for sub in lookup.SubTable:
             for back, inputs, ahead, records in chain_rules(sub):
@@ -382,6 +405,8 @@ def contextual(font, idx, pack, hebrew=False):
                             replacement = [mapped] if isinstance(mapped, str) else mapped
                     add(first, back, inputs, ahead, len(replacement), ''.join(pack(idx[x], 2) for x in replacement))
         result += serialize(rules)
+    if arabic:
+        return result
     # GPOS 1/8: accidentals have extra spacing, and stacked two-digit
     # figures reposition their lower glyphs. Pairs already use kern_pairs.
     for lookup in lookups(font, 'GPOS', {'kern'}):
@@ -497,7 +522,31 @@ def bidi_data(codes, pack):
     return ''.join(result)
 
 
-def item_features(font, cmap):
+def rtl_pairs(font, pack, signed):
+    """SF Arabic: keep class pair matrices compact and retain both the
+    placement and the advance. Explicit pairs override even at zero."""
+    def value(v):
+        return signed(getattr(v, 'XPlacement', 0), 2, 1) + signed(v.XAdvance, 2, 1)
+
+    data = ''
+    for lookup in lookups(font, 'GPOS', {'kern'}, {'arab'}):
+        assert lookup.LookupFlag == 8 and lookup.LookupType == 2
+        explicit, classes = lookup.SubTable
+        assert explicit.Format == 1 and classes.Format == 2
+        assert not explicit.ValueFormat2 and not classes.ValueFormat2
+        pairs = sorted((font.getGlyphID(a), font.getGlyphID(p.SecondGlyph), value(p.Value1))
+                       for a, row in zip(explicit.Coverage.glyphs, explicit.PairSet) for p in row.PairValueRecord)
+        data += pack(len(pairs), 2) + pack(classes.Class1Count, 1) + pack(classes.Class2Count, 1)
+        data += ''.join(pack(a, 2) + pack(b, 2) + v for a, b, v in pairs)
+        left = set(classes.Coverage.glyphs)
+        for g in font.getGlyphOrder():
+            data += pack(1 + classes.ClassDef1.classDefs.get(g, 0) if g in left else 0, 1)
+            data += pack(classes.ClassDef2.classDefs.get(g, 0), 1)
+        data += ''.join(value(c.Value1) for row in classes.Class1Record for c in row.Class2Record)
+    return data
+
+
+def item_features(font, cmap, arabic_ui=False):
     forms = defaultdict(dict)
     split, ligs, skipping = {}, {}, {}
     for i, feature in enumerate(['fina', 'init', 'medi'], 1):
@@ -520,6 +569,8 @@ def item_features(font, cmap):
         assert not tables and not forms  # the two sets have different direction gates
         tables = latin
     for sub, ignore_marks in tables:
+        if arabic_ui and not ignore_marks:  # ccmp in pointed_cluster, rlig in contextual
+            continue
         if sub.LookupType == 2:
             for g, pair in sub.mapping.items():
                 assert len(pair) == 2
@@ -604,9 +655,10 @@ def mark_tables(font, pack, signed):
                 if not marks or not bases:
                     continue
                 if filtered:
-                    # SF Hebrew's mkmk filter is exactly its parent set.
+                    # The only extra entry in SF Arabic's parent filter
+                    # is an unencoded mark never produced by its GSUB.
                     coverage = font['GDEF'].table.MarkGlyphSetsDef.Coverage[lookup.MarkFilteringSet]
-                    assert stacked and {g for g, _ in bases} == set(coverage.glyphs)
+                    assert stacked and {g for g, _ in bases} == set(coverage.glyphs) - {'grafabovear'}
                 kind = 3 if ligature else 2 if filtered else int(stacked)
                 tables.append(pack(selector or kind, 1) + pack(mask, 1) + pack(len(marks), 2) + pack(len(bases), 2))
                 for group in (marks, bases):
@@ -1010,12 +1062,27 @@ def generate(module, fonts, pack, signed):
         ps_name = font['name'].getDebugName(6)
         postscript.append(UI_NAMES.get(ps_name, ps_name))
         korean_ui = postscript[-1] == KOREAN_UI
+        arabic_ui = postscript[-1] == ARABIC_UI
         # Apple Chancery has a slant in post but no italic style bit.
         # Qt requests the slanted trait and synthesizes it on this face.
         if fallback and not italic and font['post'].italicAngle:
             slanted.append(ident)
         units = font['head'].unitsPerEm
-        if ident in instances:
+        if arabic_ui:
+            # CoreText selects the display end of the opsz axis by
+            # pixel size. At engraving sizes this is the 80 master.
+            request = QFont('Missing UI Probe')
+            request.setPixelSize(units)
+            layout = QTextLayout('م', request)
+            layout.beginLayout()
+            layout.createLine()
+            layout.endLayout()
+            run, = layout.glyphRuns()
+            raw = run.rawFont()
+            assert raw.pixelSize() == units and raw.fontTable('glyf').size() == font.reader.tables['glyf'].length
+            weights[ident] = instance_weights(font, {'opsz': 80})
+            signatures[ident] = font['head'].checkSumAdjustment, font.reader.tables['gvar'].length
+        elif ident in instances:
             request = QFont(name)
             request.setBold(bool(bold))
             request.setItalic(bool(italic))
@@ -1073,7 +1140,18 @@ def generate(module, fonts, pack, signed):
                     kana.setdefault(seq, glyph)
         hebrew = ident in outlines and 0x5d0 in cmap
         compositions = {}
+        canonical = set()
         arabic = arabic_aat(font, cmap, compositions) if fallback and name == 'Geeza Pro' else None
+        if arabic_ui:
+            for c, a, b in decompositions(cmap):
+                if b and unicodedata.normalize('NFC', chr(a) + chr(b)) == chr(c):
+                    canonical.add((cmap[a], cmap[b]))
+                    compositions[cmap[a], cmap[b]] = cmap[c]
+            for sub in subtables(font, 'GSUB', 'ccmp'):
+                for a, ligs in sub.ligatures.items():
+                    for lig in ligs:
+                        b, = lig.Component
+                        compositions[a, b] = lig.LigGlyph
         hebrew_gpos = hebrew and any(lookups(font, 'GPOS', {'mark'}, {'hebr'}))
         if hebrew:
             # hb-ot-shaper-hebrew falls back to the presentation forms
@@ -1101,7 +1179,7 @@ def generate(module, fonts, pack, signed):
             if masks:
                 ps_name, = font['CFF '].cff.fontNames
                 winding.append((ps_name, font.reader.tables['CFF '].length, masks))
-        if 'glyf' in font and ident not in instances:
+        if 'glyf' in font and ident not in weights:
             masks = conic_winding(font, raw, pack, cmap)
             if masks:
                 conics.append((font['head'].checkSumAdjustment, font.reader.tables['glyf'].length, masks))
@@ -1139,10 +1217,14 @@ def generate(module, fonts, pack, signed):
             idx.setdefault(g, i)
         # Only Unicode recomposition may cross intervening marks. The
         # subsequent morx and ccmp ligatures require adjacent glyphs.
-        canonical = set(compositions) if hebrew and not hebrew_gpos else set()
+        if hebrew and not hebrew_gpos:
+            canonical.update(compositions)
         alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
         extra = set(liga.values()) | set(kana.values()) | set(compositions.values()) | set(alternates.values())
-        features, first_split, skipping = ((), None, {}) if fallback else item_features(font, cmap)
+        features, first_split, skipping = ((), None, {}) if fallback and not arabic_ui else item_features(font, cmap, arabic_ui)
+        if arabic_ui:
+            # Chaining includes unencoded glyph classes, across lookups.
+            extra.update(font.getGlyphOrder()[1:])
         # A direction override or RLM can reorder even a purely Latin
         # text face. Campania shapes its figured bass as one contextual run.
         bidi = not fallback and (any(features) or is_text_face(name, cmap))
@@ -1169,6 +1251,17 @@ def generate(module, fonts, pack, signed):
         if arabic:
             arabic_forms[ident] = item_tables(arabic, idx, pack)
             arabic_kern[ident] = aat_kern(font, entries, pack)
+        if arabic_ui:
+            arabic_forms[ident] = item_tables((features[0], {}, skipping), idx, pack)
+            rules = contextual(font, idx, pack, arabic=True)
+            filters = {l.MarkFilteringSet for l in lookups(font, 'GSUB', {'rclt'}, {'arab'}) if l.LookupFlag & 16}
+            only, = filters
+            visible = set(font['GDEF'].table.MarkGlyphSetsDef.Coverage[only].glyphs)
+            flags = ''.join('1' if g in visible else '0' for _, g in entries)
+            lines += [f'priv const ARABIC_CONTEXT: str = r"{rules}"',
+                      f'priv const ARABIC_MARK_SET: str = "{flags}"',
+                      f'priv const ARABIC_PAIRS: str = r"{rtl_pairs(font, pack, signed)}"',
+                      f'priv const ARABIC_GLYPHS: u64 = {len(font.getGlyphOrder())}']
         # Key the substitution by metric rows: a ligature can be the
         # first input of a further lookup, even without a cmap entry.
         pairs = {(idx[cmap[a]], idx[cmap[b]]): idx[glyph] for (a, b), glyph in kana.items()}
@@ -1198,7 +1291,7 @@ def generate(module, fonts, pack, signed):
             box = raw.boundingRect(gid)
             # Preserve both nominal hmtx (Qt bearings) and GDEF mark status.
             # Even a zero-width glyph may be a base, e.g. Hebrew shin dot.
-            width = font['hmtx'][g][0]
+            width = raw.advancesForGlyphIndexes([gid])[0].x() if arabic_ui else font['hmtx'][g][0]
             if (classes and classes.classDefs.get(g) == 3) or ((not classes or hebrew) and unicodedata.category(chr(code)) == 'Mn'):
                 width = -width - 1
             values = (width, box.x(), -box.bottom(), box.width(), box.height())
@@ -1261,9 +1354,9 @@ def generate(module, fonts, pack, signed):
             rules = contextual(font, idx, pack, hebrew=True)
             if rules:
                 hebrew_context[rules].append(ident)
-        marks = mark_tables(font, pack, signed) if not fallback or hebrew_gpos else ''
+        marks = mark_tables(font, pack, signed) if not fallback or hebrew_gpos or arabic_ui else ''
         if marks:
-            if hebrew:
+            if hebrew or arabic_ui:
                 fallback_marks[ident] = len(blob)
             assert name not in ('Campania', 'Leland Text')
             context += f', marks: {len(blob)}'
@@ -1310,12 +1403,12 @@ def generate(module, fonts, pack, signed):
                             assert previous == move
             flags = ''.join('1' if placed.get(i) else '0' for i in range(font['maxp'].numGlyphs))
             lines.append(f'priv const UI_HEBREW_PLACED: str = "{flags}"')
-        if ident in instances:
+        if ident in weights:
             # Reuse cmap, glyph classes, GSUB and GPOS of the base face.
             # Only advances (in half units) and boxes change. Index by gid
             # so PDF subsets and the layout shaper read the same metrics.
-            base = instances[ident]
-            assert faces[base][3:8] == faces[-1][3:8]
+            if ident in instances:
+                assert faces[instances[ident]][3:8] == faces[-1][3:8]
             rows = []
             for gid in range(len(font.getGlyphOrder())):
                 width = raw.advancesForGlyphIndexes([gid])[0].x() * 2
@@ -1324,7 +1417,7 @@ def generate(module, fonts, pack, signed):
                 values = (width, box.x(), -box.bottom(), box.width(), box.height())
                 rows.append(''.join(signed(n, 3, 1) for n in values))
             instance_rows[ident] = ''.join(rows)
-        else:
+        if ident not in instances:
             lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
     lines += [f'priv const BUNDLED_FACES: u8 = {bundled}',
               'priv const FIRST_OUTLINE: u8 = 16',
