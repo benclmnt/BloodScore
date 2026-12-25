@@ -223,7 +223,7 @@ priv fn sign_for_cents(alter: i32, cents: f64) -> ms_score.AccidentalType {
 // Note::updateAccidental, before the usual measure spelling pass. A late
 // centOffset can disagree with the sign set by Note::add. Existing signs
 // use exact cents, not the quarter-tone approximation for missing ones.
-priv fn reconcile_cents(mut s: ms_score.Score, id: ms_score.ItemId) {
+priv fn reconcile_cents(mut s: ms_score.Score, id: ms_score.ItemId, mut links: Option<ms_score.Links>) {
     let old = s.note(id).accidental
     let cents = s.get_real(id, .CentOffset)
     let prior = if old.ok() { ms_score.ACCIDENTALS[s.item(old).sub.to_u64()].cents } else { 0.0 }
@@ -263,33 +263,80 @@ priv fn reconcile_cents(mut s: ms_score.Score, id: ms_score.ItemId) {
         top - line
     } else { ms_score.staff_step(s.written_pitch(id), tpc) }
     if !ms_score.keeps_step(step) { return }
-    let alter = ty.semitones()
+    let alter = if ty == .None { s.accidentals_at(s.segment_of(id), on, id).at(step) } else { ty.semitones() }
+    let shown = ms_score.tpc_of_step(step % 7, alter)
+    let by = s.transposition(staff, tick)
+    let pitch = ms_score.step_pitch(step, 0) + alter + (if s.concert_pitch { 0 } else { by.chromatic })
+    let force = ty.is_microtonal() || pitch == s.note(id).pitch || ty != .None && s.accidentals_at(s.segment_of(id), on, id).at(step) == alter
+    // All linked staves of this score share the concert-pitch setting.
+    // Build the index only for a change that actually needs it.
+    let link = s.item(id).link
+    if link == 0 { return change_cent_sign(mut s, id, ty, force, pitch, shown) }
+    if links is .None { links = .Some(s.links()) }
+    if links is .Some(index) {
+        let members = index.of(link)
+        let applied = false
+        for member in members {
+            if s.kind(member) != .Note { continue }
+            let skip = ty == .None && s.note(member).tie_back.ok()
+            change_cent_sign(mut s, member, ty, force, pitch, shown)
+            if skip || applied || !ms_score.pitch_valid(pitch) { continue }
+            // undoChangePitch sets every linked note immediately. A later
+            // member still propagates along its own forward ties, but a
+            // tie back now sees an unchanged pitch and stays connected.
+            let (first, second) = (s.note(member).tpc1, s.note(member).tpc2)
+            for peer in members {
+                if peer == member || s.kind(peer) != .Note { continue }
+                let row = s.at(peer)
+                s.notes[row].pitch = pitch
+                s.notes[row].tpc1 = first
+                s.notes[row].tpc2 = second
+            }
+            applied = true
+        }
+    }
+}
+
+priv fn change_cent_sign(mut s: ms_score.Score, id: ms_score.ItemId, ty: ms_score.AccidentalType, force: bool, pitch: i32, shown: i32) {
+    let old = s.note(id).accidental
+    if old.ok() && (ty == .None || force || s.accidental_type(old).is_microtonal()) { s.remove(old) }
     if ty == .None {
         if s.note(id).tie_back.ok() { return }
-        alter = s.accidentals_at(s.segment_of(id), on, id).at(step)
-    } else {
+    } else if force {
         let sign = s.create(.Accidental, s.track(id))
         s.items[sign.index()].sub = ty.index().to_u16()
         s.put(sign, .AccidentalRole, .Int(ms_score.AccidentalRole.User.to_int()))
         s.add(id, sign)
     }
-    let shown = ms_score.tpc_of_step(step % 7, alter)
-    let by = s.transposition(staff, tick)
-    let pitch = ms_score.step_pitch(step, 0) + alter + (if s.concert_pitch { 0 } else { by.chromatic })
     if !ms_score.pitch_valid(pitch) { return }
+    let staff = s.staff_of(id)
+    let tick = s.tick(id)
+    let by = s.transposition(staff, tick)
     let first = if s.concert_pitch { shown } else { ms_score.transpose_tpc(shown, by, true) }
     let second = if s.concert_pitch { ms_score.transpose_tpc(shown, by.flipped(), true) } else { shown }
     // Chord::cmdUpdateNotes visits a pitch-ordered copy. Its earlier notes
-    // saw the old spelling in hasAlteredUnison, not this replacement. The
-    // activation pass appends these sparse entries in item-id order.
-    if id != s.first_child(chord) && (tpc != shown || s.note(id).pitch != pitch) {
+    // saw the old spelling in hasAlteredUnison, not this replacement.
+    let tpc = s.written_tpc(s.note(id))
+    if id != s.first_child(s.parent(id)) && (tpc != shown || s.note(id).pitch != pitch) {
         let old_step = ms_score.staff_step(s.written_pitch(id), tpc)
+        let i = s.opening_spellings.len()
         s.opening_spellings.push((id, s.tick(s.measure_of(id)), (old_step, ms_score.tpc_alter(tpc))))
+        // Linked peers can be visited out of item order.
+        while i > 0 && s.opening_spellings[i - 1].0.raw > id.raw { s.opening_spellings.swap(i - 1, i); i -= 1 }
     }
     // changeAccidental2 propagates a new pitch from the start of a tie.
     // A pitch change inside the chain instead releases the adjacent ties.
     let back = s.note(id).tie_back
-    if back.ok() && s.note(id).pitch != pitch {
+    let tab = s.staff_type(staff, tick).is_tab()
+    if tab && s.note(id).pitch != pitch {
+        let strings = s.string_data(staff, tick)
+        if !strings.strings.is_empty() {
+            let (finger, _) = strings.finger(pitch)
+            let row = s.at(id)
+            s.notes[row].string = finger.string
+            s.notes[row].fret = finger.fret
+        }
+    } else if !tab && back.ok() && s.note(id).pitch != pitch {
         for tie in [back, s.note(id).tie_for] {
             if !tie.ok() { continue }
             if s.kind(tie) == .Tie && s.spanner(tie).end.ok() {
@@ -306,7 +353,7 @@ priv fn reconcile_cents(mut s: ms_score.Score, id: ms_score.ItemId) {
         s.notes[row].tpc1 = first
         s.notes[row].tpc2 = second
         let tie = s.notes[row].tie_for
-        if back.ok() || !tie.ok() || s.kind(tie) != .Tie { break }
+        if tab || back.ok() || !tie.ok() || s.kind(tie) != .Tie { break }
         n = s.spanner(tie).end
         if !n.ok() { break }
     }
@@ -334,6 +381,37 @@ test "Note::updateAccidental reconciles late offsets only on pitched staves and 
     let chord = "<Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc><centOffset>50</centOffset></Note></Chord>"
     let xml = "<museScore version='4.70'><Score><Part><Staff>$tab</Staff></Part><Staff><Measure><voice>$chord</voice></Measure></Staff></Score></museScore>"
     assert !load("test.mscx", xml, false)?.notes[0].accidental.ok()
+}
+
+test "Score::changeAccidental: linked notes take the same sign and change pitch before the next member checks its ties" {
+    let staves = "<Part><Staff><eid>B_B</eid></Staff><Staff><linkedTo>B_B</linkedTo></Staff></Part>"
+    let start = "<Spanner type='Tie'><Tie/><next><location><measures>1</measures></location></next></Spanner>"
+    let end = "<Spanner type='Tie'><prev><location><measures>-1</measures></location></prev></Spanner>"
+    for at_start in [true, false] {
+        for on_first in [true, false] {
+            let body = ""
+            for first in [true, false] {
+                let staff = if first { "1" } else { "2" }
+                let tag = if first { "eid" } else { "linkedTo" }
+                let offset = if first == on_first { "<centOffset>50</centOffset>" } else { "" }
+                body.push("<Staff id='$staff'>")
+                for before in [true, false] {
+                    let tie = if before { start } else { end }
+                    let chord = if before == at_start { "<$tag>C_C</$tag>" } else { "" }
+                    let linked = if before == at_start { "<$tag>D_D</$tag>$offset" } else { "" }
+                    let note = "<Note>$linked$tie<pitch>61</pitch><tpc>21</tpc></Note>"
+                    body.push("<Measure><voice><Chord>$chord<durationType>whole</durationType>$note</Chord></voice></Measure>")
+                }
+                body.push("</Staff>")
+            }
+            let s = load("pair.mscx", "<museScore version='4.70'><Score>$staves$body</Score></museScore>", false)?
+            for i in [0u64, 2] {
+                let n = s.notes[if at_start { i } else { i + 1 }]
+                assert n.pitch == 60 && n.tpc1 == 14 && s.accidental_type(n.accidental) == .SharpArrowUp
+                assert s.notes[i + 1].pitch == 60 && s.notes[i].tie_for.ok() == (at_start || i == 2)
+            }
+        }
+    }
 }
 
 test "splitTieAtStart: a fixed-line cent change propagates from the start but breaks a tie at its end" {
