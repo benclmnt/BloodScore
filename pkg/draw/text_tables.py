@@ -1180,6 +1180,7 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         return gid
 
     singles = []
+    yield f"priv const EMOJI_SPACE: u16 = {font.getGlyphID(font.getBestCmap()[32])}"
     outlines = {0x20e3}  # enclosing keycap without emoji presentation
     for code in sorted(font.getBestCmap()):
         if code < 128 or code >= 0x40000:
