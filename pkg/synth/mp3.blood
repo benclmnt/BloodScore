@@ -3,14 +3,11 @@ namespace ms_synth
 // Studio's Mp3Encoder passes interleaved stereo floats, sample rate and
 // constant bitrate to LAME. Layer III here is entirely Blood; no external
 // codecs or subprocesses. The file has independently decodable frames.
-pub const MP3_RATES: [u64; 14] = [32,40,48,56,64,80,96,112,128,160,192,224,256,320]
-priv const LOWPASS: [u64; 14] = [5500,7000,7500,10000,11000,13500,15100,15600,17000,17500,18600,19400,19700,20500]
-
 priv struct LayerFormat {
     rate: u64
     scale: f32
     mpeg1: bool
-    frequency: u64
+    band: u64
     frame: u64
     side: u64
     size: u64
@@ -19,27 +16,35 @@ priv struct LayerFormat {
     header: u64
 }
 
+// nearestBitrateFullIndex rounds up at the midpoint when choosing the
+// lowpass. FindNearestBitrate rounds down for the actual header code.
+priv fn nearest_rate(rates: [u64], requested: u64, upper: bool) -> u64 {
+    let twice = 2 * std.num.min(requested, 320)
+    for i in 1..rates.len() {
+        let sum = rates[i] + rates[i-1]
+        if rates[i] == 0 || twice < sum || (twice == sum && !upper) { return i-1 }
+    }
+    rates.len() - 1
+}
+
 priv fn layer_format(input: u64, requested: u64) -> LayerFormat fails { Error } {
     if input != 32000 && input != 44100 && input != 48000 { fail Error.InvalidTime }
-    let index: u64 = 0
-    for i in 1..MP3_RATES.len() {
-        if 2 * std.num.min(requested, 320) < MP3_RATES[i] + MP3_RATES[i - 1] { break }
-        index = i
-    }
     // optimum_bandwidth and optimum_samplefreq (lame.c). At low bitrates
     // the coded sample rate is lower than the score mixer's sample rate.
-    let kbps = MP3_RATES[index]
-    let hz = LOWPASS[index]
-    let rate = std.num.min(input, if hz <= 7230 { 16000 } else if hz <= 9970 { 22050 } else if hz <= 11220 { 24000 } else if hz <= 15250 { 32000 } else if hz <= 15960 { 44100 } else { input })
-    let mpeg1 = rate >= 32000
-    let frequency: u64 = match rate { 44100 | 22050 => 0, 48000 | 24000 => 1, _ => 2 }
-    let bitrate = if mpeg1 { index + 1 } else { index + 4 }
-    let header: u64 = if mpeg1 { 0xfffb0000 } else { 0xfff30000 }
+    let hz = MP3_LOWPASS[nearest_rate(MP3_RATES, requested, true)]
+    let rate = std.num.min(input, if hz <= 3970 { 8000 } else if hz <= 7230 { 16000 } else if hz <= 9970 { 22050 } else if hz <= 11220 { 24000 } else if hz <= 15250 { 32000 } else if hz <= 15960 { 44100 } else { input })
+    let version: u64 = if rate < 16000 { 2 } else if rate < 32000 { 0 } else { 1 }
+    let mpeg1 = version == 1
+    let frequency: u64 = if rate == MP3_SAMPLERATE[4*version] { 0 } else if rate == MP3_SAMPLERATE[4*version+1] { 1 } else { 2 }
+    let rates = MP3_BITRATE[16*version+1..16*version+15]
+    let bitrate = nearest_rate(rates, requested, false) + 1
+    let kbps = rates[bitrate-1]
+    let header: u64 = match version { 1 => 0xfffb0000, 0 => 0xfff30000, _ => 0xffe30000 }
     let numerator = if mpeg1 { 144000 * kbps } else { 72000 * kbps }
     // presets.c abr_switch_map leaves headroom for quantization peaks.
     let scale: f32 = match kbps { 192 => 0.97, 224 => 0.98, 256 | 320 => 1.0, _ => 0.95 }
     LayerFormat {
-        rate, scale, mpeg1, frequency, frame: if mpeg1 { 1152 } else { 576 }, side: if mpeg1 { 36 } else { 21 }
+        rate, scale, mpeg1, band: (3 * version + frequency) * 23, frame: if mpeg1 { 1152 } else { 576 }, side: if mpeg1 { 36 } else { 21 }
         size: numerator / rate, fraction: numerator % rate, cutoff: std.num.min(576, hz * 1152 / rate)
         header: header | (bitrate << 12) | (frequency << 10) | 0x44
     }
@@ -109,7 +114,7 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
         weights[i] = energy.sqrt().sqrt().sqrt()
         total += weights[i]
     }
-    let band = (f.frequency + if f.mpeg1 { 3 } else { 0 }) * 23
+    let band = f.band
     let left = (size - f.side) * 8
     for i in 0..e.channels.len() {
         let budget = if i + 1 == e.channels.len() { left } else if weights[i] == 0.0 { 0 } else { (left.to_f64() * (weights[i] / std.num.max(weights[i], total))).to_u64() }
@@ -122,9 +127,15 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     while out.bytes.len() < start + size { out.bytes.push_byte(0) }
 }
 
-// lame_encode_flush: 576 encoder delay and at least 576 end padding.
+// fill_buffer_resample stops when floor(k*input/rate) + 16 reaches the
+// input length. lame_encode_flush adds the truncated filter delay back
+// separately, then 576 encoder delay and at least 576 end padding.
 priv fn LayerFormat.frames(f: LayerFormat, samples: u64, input: u64) -> u64 {
-    (samples * f.rate / input + 1152 + f.frame - 1) / f.frame
+    let coded = if input == f.rate { samples } else {
+        let usable = samples - std.num.min(16, samples)
+        (usable * f.rate + input - 1) / input + 16 * f.rate / input
+    }
+    (coded + 1152 + f.frame - 1) / f.frame
 }
 
 // Mp3Encoder::closeDestination never seeks back to write the Xing tag.
@@ -159,9 +170,31 @@ pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions,
     std.bytes.Bytes.into_vec(move out.bytes)
 }
 
+test "Mp3Encoder bandwidth midpoint rounds up but the legal coded bitrate rounds down" {
+    // -b values between the choices in Studio's export dialog.
+    let cases: [(u64,u64,u64); 10] = [
+        (1,8000,8), (12,8000,8), (20,8000,16), (28,16000,24), (44,22050,40),
+        (52,24000,48), (72,32000,64), (104,44100,96), (144,44100,128), (400,44100,320)
+    ]
+    for (request,rate,kbps) in cases {
+        let f = layer_format(44100, request)?
+        assert f.rate == rate
+        assert f.size * rate + f.fraction == (if f.mpeg1 { 144000 } else { 72000 }) * kbps
+    }
+}
+
+test "Mp3Encoder resampler flush crosses a 576-sample boundary" {
+    let f = layer_format(44100, 48)?
+    assert f.frames(187776, 44100) == 165
+    assert f.frames(187777, 44100) == 166
+}
+
 test "Mp3Encoder stereo frame budgets, rates and padding cadence" {
     // Studio exports of a single 4/4 measure plus its three second tail.
-    let cases: [(u64,u64,u64); 6] = [(32,16000,20304),(48,22050,30406),(64,24000,40704),(96,32000,60912),(128,44100,81083),(192,44100,121625)]
+    let cases: [(u64,u64,u64); 9] = [
+        (8,8000,5184),(16,8000,10368),(24,8000,15768),(32,16000,20304),(48,22050,30406),
+        (64,24000,40704),(96,32000,60912),(128,44100,81083),(192,44100,121625)
+    ]
     for (kbps,rate,size) in cases {
         let f = layer_format(44100, kbps)?
         let count = f.frames(220500, 44100)
@@ -180,10 +213,10 @@ test "Mp3Encoder stereo frame budgets, rates and padding cadence" {
         let sounding = false
         while pos < bytes.len() {
             let h = std.bytes.load_u32_be(bytes, pos).to_u64()
-            assert (h >> 16) == (if rate >= 32000 { 0xfffb } else { 0xfff3 })
+            assert (h >> 16) == (if rate >= 32000 { 0xfffb } else if rate >= 16000 { 0xfff3 } else { 0xffe3 })
             assert ((h >> 6) & 3) == 1
             let rates: [u64; 3] = [44100,48000,32000]
-            assert rates[(h >> 10) & 3] == (if rate >= 32000 { rate } else { 2 * rate })
+            assert rates[(h >> 10) & 3] == (if rate >= 32000 { rate } else if rate >= 16000 { 2 * rate } else { 4 * rate })
             let scale: u64 = if rate >= 32000 { 144000 } else { 72000 }
             let end = pos + scale * kbps / rate + ((h >> 9) & 1)
             let data = pos + if rate >= 32000 { 36 } else { 21 }
