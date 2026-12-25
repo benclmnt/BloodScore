@@ -233,6 +233,17 @@ def move(s):
         for old in x.findall("offset"): x.remove(old)
         x.insert(max([i + 1 for i, y in enumerate(x) if y.tag in ("eid", "linkedTo", "no", "style", "subtype")] or [0]), to)
     return "-" + tag
+def hide(s):
+    """What the user hides by V: an element of any kind the score has, a line as a whole."""
+    x = any_of(s, (s.r.choice(sorted({x.tag for m in s.measures for x in m.iter()} & (MOVED - {"Chord", "Number"}) | {"Stem", "Hook"})),))\
+        if s.r.random() < .8 else None
+    if x is None:
+        c = s.chord(lambda c: c.findtext("durationType") in ("eighth", "16th", "32nd"))[1]; x = el(s.r.choice(["<Stem></Stem>", "<Hook></Hook>"]))
+        if c.find(x.tag) is None: c.insert(0, x)
+        x = c.find(x.tag)
+    if x.find("visible") is not None: raise LookupError
+    x.insert(max([i + 1 for i, y in enumerate(x) if y.tag in ("eid", "linkedTo", "no", "style", "subtype")] or [0]), el("<visible>0</visible>"))
+    return "-" + x.tag
 def note_look(s):
     n = s.r.choice(s.chord()[1].findall("Note"))
     n.append(el(s.r.choice(["<head>cross</head>", "<head>slash</head>", "<head>diamond</head>", "<mirror>left</mirror>", "<mirror>right</mirror>", "<headType>half</headType>", "<small>1</small>",
@@ -252,7 +263,7 @@ def text_look(s):
 
 KINDS = {f.__name__: f for f in (pitch, rest, articulation, ornament, fermata, stem, accidental, note, dynamic, text, harmony, fingering, lyrics, breath, clef, grace, beam,
                                  small, tremolo, arpeggio, slur, hidden, hidden_chord, offset, voice2, linebreak, spacer, stretch, width, barline,
-                                 segment, line_look, manual, note_look, stem_look, beam_look, text_look, move)}
+                                 segment, line_look, manual, note_look, stem_look, beam_look, text_look, move, hide)}
 
 
 def variants(seed, count, kinds, out):
@@ -263,7 +274,7 @@ def variants(seed, count, kinds, out):
         s, did = Score(os.path.join(CORPUS, r.choice(names) + ".mscz"), r), []
         try:
             for _ in range(k):
-                kind = r.choice(kinds); detail = KINDS[kind](s); did.append(kind + (detail if kind == "move" else ""))
+                kind = r.choice(kinds); detail = KINDS[kind](s); did.append(kind + (detail if kind in ("move", "hide") else ""))
         except (LookupError, AttributeError, ValueError, KeyError): continue
         name = "%04d~%s~%s" % (made, "+".join(did), s.name[:-5])
         s.save(os.path.join(out, name + ".mscz"), name); made += 1
