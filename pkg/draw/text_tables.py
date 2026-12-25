@@ -119,16 +119,53 @@ def encoded_ligatures(sub, codes):
                 yield tuple(codes[name] for name in seq), lig.LigGlyph
 
 
-def latin_ligature_blocks(font, cmap):
+def latin_accents(font, cmap):
+    # FreeSerif's encoded ccmp pairs still match across default
+    # ignorables, even though Unicode recomposition stops at the control.
+    # Compile them into the same prefix table as liga, in lookup order.
+    codes = {name: code for code, name in cmap.items()}
+    pairs = {}
+    context = None
+    for lookup in lookups(font, 'GSUB', {'ccmp'}, {'latn'}):
+        for sub in lookup.SubTable:
+            for seq, name in encoded_ligatures(sub, codes):
+                if len(seq) == 2 and unicodedata.combining(chr(seq[1])) and name in codes:
+                    pairs.setdefault(seq, name)
+            if lookup.LookupType != 6 or sub.Format != 3:
+                continue
+            # Arial, Times New Roman and SFNS remove the dot before
+            # upper accents. The first two filter out lower marks by
+            # GDEF attachment class; SFNS has no such filter.
+            assert context is None and not sub.BacktrackCoverage and not (lookup.LookupFlag & 255)
+            inputs, = sub.InputCoverage
+            look, = sub.LookAheadCoverage
+            action, = sub.SubstLookupRecord
+            nested, = font['GSUB'].table.LookupList.Lookup[action.LookupListIndex].SubTable
+            assert action.SequenceIndex == 0 and nested.LookupType == 1
+            bases = {codes[g]: nested.mapping[g] for g in inputs.glyphs if g in codes}
+            marks = {codes[g] for g in look.glyphs if g in codes}
+            skip = set()
+            if attachment := lookup.LookupFlag >> 8:
+                gdef = font['GDEF'].table
+                skip = {c for c, g in cmap.items() if gdef.GlyphClassDef.classDefs.get(g) == 3
+                        and gdef.MarkAttachClassDef.classDefs.get(g) != attachment}
+                assert not skip & marks
+            context = bases, marks, skip
+    return pairs, context
+
+
+def latin_ligature_blocks(font, cmap, accents):
     # Each lookup runs over the whole item before the next starts.
     # If an earlier match claims the second input to a later pair,
     # leave the first glyph alone. Encode this as a longer prefix
     # rather than making a second pass over all Latin text at runtime.
     active = list(lookups(font, 'GSUB', {'liga'}, {'latn'}))
-    if len(active) < 2:
+    if not active or (len(active) < 2 and not accents):
         return
     codes = {name: code for code, name in cmap.items()}
     earlier = defaultdict(list)
+    for seq in accents:
+        earlier[seq[0]].append(seq)
     for lookup in active:
         seqs = [key for sub in lookup.SubTable for key, _ in encoded_ligatures(getattr(sub, 'ExtSubTable', sub), codes)]
         for seq in seqs:
@@ -728,7 +765,15 @@ def mark_tables(font, pack, signed):
                     # is an unencoded mark never produced by its GSUB.
                     coverage = font['GDEF'].table.MarkGlyphSetsDef.Coverage[lookup.MarkFilteringSet]
                     assert stacked and {g for g, _ in bases} == set(coverage.glyphs) - {'grafabovear'}
-                kind = 3 if ligature else 2 if filtered else int(stacked)
+                # Arial and Times New Roman use MarkAttachmentType
+                # instead of a filtering set. Their upper and lower
+                # Latin parent coverages are the entire GDEF classes.
+                by_class = False
+                if stacked and lookup.LookupFlag >> 8:
+                    classes = font['GDEF'].table.MarkAttachClassDef.classDefs
+                    group = {g for g, value in classes.items() if value == lookup.LookupFlag >> 8}
+                    by_class = group == {g for g, _ in bases}
+                kind = 3 if ligature else 2 if filtered or by_class else int(stacked)
                 tables.append(pack(selector or kind, 1) + pack(mask, 1) + pack(len(marks), 2) + pack(len(bases), 2))
                 for group in (marks, bases):
                     items = sorted(group) if ligature and group is bases else sorted((font.getGlyphID(g), a) for g, a in group)
@@ -1360,6 +1405,8 @@ def generate(module, fonts, pack, signed):
         kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or western or korean_ui or postscript[-1] == HEBREW_UI
                                              else ([], set(), False, False))
         liga = {} if fallback else ligatures(font, cmap)
+        accents, dotless = ({}, None) if fallback else latin_accents(font, cmap)
+        liga.update(accents)
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
         # Prefer the ordinary character over its presentation-form alias:
@@ -1375,6 +1422,8 @@ def generate(module, fonts, pack, signed):
         alternates = hebrew_aat(font, cmap, compositions) if hebrew else {}
         extra = set(liga.values()) | set(substitutions_by_code.values()) | set(compositions.values()) | set(alternates.values())
         features, first_split, skipping = ((), None, {}) if fallback and not arabic_ui else item_features(font, cmap, arabic_ui)
+        if dotless:
+            extra.update(dotless[0].values())
         if arabic_ui:
             # Chaining includes unencoded glyph classes, across lookups.
             extra.update(font.getGlyphOrder()[1:])
@@ -1464,7 +1513,7 @@ def generate(module, fonts, pack, signed):
         groups = defaultdict(list)
         rules = {seq: idx[glyph] for seq, glyph in liga.items()}
         if rules:
-            for seq in latin_ligature_blocks(font, cmap):
+            for seq in latin_ligature_blocks(font, cmap, accents):
                 rules[seq] = len(data)  # One past the last metric row: no substitution.
         for seq, row in sorted(rules.items(), key=lambda kv: -len(kv[0])):
             groups[seq[:2]].append((seq[2:], row))
@@ -1506,6 +1555,12 @@ def generate(module, fonts, pack, signed):
             if skipping:
                 context += f', ignore_marks: {len(blob)}'
                 blob += item_tables((None, None, skipping), idx, pack)
+        if dotless:
+            bases, above, skip = dotless
+            context += f', dotless: {len(blob)}'
+            blob += pack(len(bases), 1) + pack(len(above), 2) + pack(len(skip), 2)
+            blob += ''.join(pack(c, 3) + pack(idx[g], 3) for c, g in sorted(bases.items()))
+            blob += ''.join(pack(c, 3) for group in (above, skip) for c in sorted(group))
         if bidi and 0x5d0 in cmap and 'GSUB' in font:
             rules = contextual(font, idx, pack, hebrew=True)
             if rules:
