@@ -28,7 +28,7 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 | `app/bscore` | `bscore` | CLI, flag-compatible with `mscore` (`-o`, `-t`, `-F`, `--score-meta`, `--diagnostic-*`, jobs, ...) |
 | `app/studio` | `studio` | The desktop app (`pkg/ui`): score view, palettes, inspector, toolbars, mixer, playback |
 | `app/recheck` | `recheck` | Checks `relayout` against `lay_out`: `blood run recheck.main -- SCORE...` after changing layout or the editor's journal |
-| `tools/` | | `compare.sh`, `bench.sh`, `land.sh`, `app.sh` (builds `out/Muse.app`) and any debugging tools you need |
+| `tools/` | | `compare.sh`, `bench.sh`, `land.sh`, `app.sh` (builds `out/BloodScore.app`) and any debugging tools you need |
 
 `reference/` exists only in the main checkout (`reference`, gitignored):
 - `MuseScore 4.app/Contents/MacOS/mscore`: the reference binary (4.7.8, runs headless).

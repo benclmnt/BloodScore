@@ -254,16 +254,31 @@ def theme(name):
     return f"pub const {name.upper()}: Colors = Colors {{\n    " + "\n    ".join(fields) + "\n}\n"
 
 
+# What names MuseScore Studio and isn't about it here.
+TITLES = {"about-musescore": "About BloodScore…", "online-handbook": "MuseScore Studio handbook"}
+# MuseScore's own online services, which the menu leaves out with the submenu that has nothing else.
+ONLINE = {"file-save-to-cloud", "file-publish", "file-share-audio"}
+
+
+def offline(rows):
+    rows = [r for r in rows if r[2] not in ONLINE]
+    return [r for i, r in enumerate(rows) if not (r[1] == "menu" and r[3] == "Publish online" and (i + 1 == len(rows) or rows[i + 1][0] <= r[0]))]
+
+
 def main():
     icons = read_icons()
     actions, alias = read_actions(icons)
+    for a in actions:
+        if a["code"] in TITLES:
+            a["title"] = a["desc"] = TITLES[a["code"]]
     codes = {a["code"]: i for i, a in enumerate(actions)}
     for generic, (target, generic_ctx) in alias.items():
         if target in codes:
             codes[generic] = codes[target]
             actions[codes[target]]["ctx"] = generic_ctx
     shortcuts = [(codes[c], s) for c, s in read_shortcuts() if c in codes]
-    menu = Menu().build()
+    menu = offline(Menu().build()) + [(0, "menu", "", "Help"), (1, "item", "online-handbook", ""), (1, "sep", "", ""),
+                             (1, "item", "about-musescore", ""), (1, "item", "about-musicxml", "")]
     missing = sorted({c for _, k, c, _ in menu if k == "item"} - set(codes))
     if missing:
         print("menu items without an action:", missing, file=sys.stderr)

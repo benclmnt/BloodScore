@@ -153,7 +153,7 @@ static void with_client(dispatch_block_t then) {
     dispatch_once(&once, ^{ g_line = dispatch_queue_create("studio.midi", DISPATCH_QUEUE_SERIAL); });
     dispatch_async(g_line, ^{
         if (!g_client) {
-            OSStatus bad = MIDIClientCreateWithBlock(CFSTR("Muse"), &g_client, ^(const MIDINotification *note) {
+            OSStatus bad = MIDIClientCreateWithBlock(CFSTR("BloodScore"), &g_client, ^(const MIDINotification *note) {
                 if (note->messageID == kMIDIMsgSetupChanged) dispatch_async(g_line, ^{ settle(); settle_out(); });
             });
             if (bad) { g_client = 0; return; }
