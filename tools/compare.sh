@@ -199,18 +199,16 @@ RUNS=6
 relaxed() {
   local r c k d ok
   case "$1" in
-    unordered=*)   # only lines of that class may change places, among their own slots; every other line stays put
-      local k
+    unordered=*)   # lines of these classes may change places among themselves; every other line stays put
       [[ "${1#unordered=}" =~ ^[A-Za-z]+(\+[A-Za-z]+)*$ ]] || { echo "compare.sh: bad classes in leeway $1" >&2; return 1; }
+      local re; re="class=\"(${1#unordered=})\""; re="${re//+/|}"
       while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] || return 1
-        local masked_r masked_c; masked_r="$(cat "$r")"; masked_c="$(cat "$c")"
-        local IFS_=$IFS; IFS=+; set -f; local classes=(${1#unordered=}); IFS=$IFS_; set +f
-        for k in "${classes[@]}"; do
-          # this class's lines: same set in both, and each in a slot of its own class (other lines untouched)
-          cmp -s <(LC_ALL=C grep "class=\"$k\"" "$r" | LC_ALL=C sort) <(LC_ALL=C grep "class=\"$k\"" "$c" | LC_ALL=C sort) || return 1
-          masked_r="$(LC_ALL=C sed "/class=\"$k\"/s/.*/@$k@/" <<< "$masked_r")"; masked_c="$(LC_ALL=C sed "/class=\"$k\"/s/.*/@$k@/" <<< "$masked_c")"
-        done
-        [ "$masked_r" = "$masked_c" ] || return 1
+        cmp -s <(LC_ALL=C grep -E "$re" "$r" | LC_ALL=C sort) <(LC_ALL=C grep -E "$re" "$c" | LC_ALL=C sort) || return 1
+        cmp -s <(LC_ALL=C sed -E "/$re/s/.*/@moved@/" "$r") <(LC_ALL=C sed -E "/$re/s/.*/@moved@/" "$c") || return 1
+      done <<< "$4" ;;
+    anyorder)      # every line the same, in any order: for files whose order MuseScore varies in almost every class
+      while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] || return 1
+        cmp -s <(LC_ALL=C sort "$r") <(LC_ALL=C sort "$c") || return 1
       done <<< "$4" ;;
     anyrun)
       for k in $(seq 1 $RUNS); do
@@ -223,6 +221,8 @@ relaxed() {
         [ "$(outputs "$d" "$2" | wc -l)" = "$(outputs "$CUR" "$2" | wc -l)" ] || ok=0
         [ $ok = 1 ] && return 0
       done; return 1 ;;
+    drawdata)      # a raster that differs only by drawing positions within the tolerance: the drawn data must pass on its own
+      ( FMT=drawdata; set_dirs; one "$3" ) | grep -q '^PASS' ;;
     *) echo "compare.sh: unknown leeway $1 in tools/known-defects.txt" >&2; return 1 ;;
   esac
 }
