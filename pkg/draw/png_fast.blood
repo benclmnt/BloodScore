@@ -1,0 +1,161 @@
+namespace ms_draw
+
+// Sub turns constant paper and solid strokes into zero runs. Unlike the
+// adaptive writer there is no preceding-row dependency or scoring pass.
+priv fn sub_rows(mut bytes: [u8], stride: u64) {
+    let start: u64 = 0
+    while start < bytes.len() {
+        bytes[start] = 1
+        let end = start + stride
+        let i = end
+        while i >= start + 21 {
+            i -= 16
+            let pixels = std.simd.u8x16.load(bytes, i)
+            let left = std.simd.u8x16.load(bytes, i - 4)
+            std.simd.u8x16.store(std.simd.u8x16.wrapping_sub(pixels, left), mut bytes, i)
+        }
+        while i > start + 5 {
+            i -= 1
+            bytes[i] = ((bytes[i].to_u32() + 256 - bytes[i - 4].to_u32()) & 255).to_u8()
+        }
+        start = end
+    }
+}
+
+// One prefix code for the whole page. Of 1024 ten-bit slots, 512 go to
+// length 258, 128 to literal zero, 64 to lengths 3..10 and 42 to the
+// remaining lengths and EOB. The 278 left cover 255 nonzero literals,
+// giving 23 small signed deltas one bit less. No per-block histogram.
+priv fn fast_codes() -> PngTree {
+    let lit = PngTree { count: 286 }
+    lit.codes[285].bits = 1
+    lit.codes[0].bits = 3
+    for i in 1..256 { lit.codes[i].bits = if i <= 11 || i >= 244 { 9 } else { 10 } }
+    for i in 256..285 { lit.codes[i].bits = if i >= 257 && i <= 264 { 7 } else { 9 } }
+    assign_codes(mut lit)
+    lit
+}
+
+// Distances 1 (a byte) and 4 (a pixel) need only one bit. Fold it and
+// the length's extra bits into the lookup, then OR in the distance bit.
+priv fn fast_lengths(lit: PngTree) -> [PngCode; 259] {
+    let table = [PngCode {}; 259]
+    for n in 3..259 {
+        let t = png_match(n, 1)
+        let c = lit.codes[t.sym]
+        let bits = c.bits + std.compress.deflate.LENGTH_EXTRA[t.sym - 257].to_u32()
+        table[n] = PngCode { bits: bits + 1, value: c.value | (t.length_extra.to_u32() << c.bits) }
+    }
+    table
+}
+
+priv fn fast_matches(mut w: PngBits, raw: [u8], lit: PngTree, lengths: [PngCode; 259]) {
+    let i: u64 = 0
+    while i < raw.len() {
+        let back: u64 = 0
+        if i > 0 && i + 4 <= raw.len() {
+            let word = std.bytes.load_u32_le(raw, i)
+            if word == std.bytes.load_u32_le(raw, i - 1) { back = 1 }
+            else if i >= 4 && word == std.bytes.load_u32_le(raw, i - 4) { back = 4 }
+        }
+        if back == 0 {
+            put_symbol(mut w, lit, raw[i].to_u64())
+            i += 1
+            continue
+        }
+        let n = 4 + std.bytes.common_prefix_len(raw[i + 4..], raw[i + 4 - back..raw.len() - back])
+        let pixel: u32 = if back == 4 { 1 } else { 0 }
+        // Four full matches encode as a single byte (00 or 10 in
+        // little-endian bit order). Preserve any partial byte on entry.
+        let groups = n / (4 * 258)
+        if groups != 0 {
+            put_bits(mut w, 0xaa * pixel, 8)
+            let stripe: u32 = if w.count % 2 == 0 { 0xaa } else { 0x55 }
+            w.out.resize(w.out.len() + groups - 1, (stripe * pixel).to_u8())
+            i += groups * (4 * 258)
+            n %= 4 * 258
+        }
+        while n >= 3 {
+            let size = std.num.min(n, 258)
+            let c = lengths[size]
+            put_bits(mut w, c.value | (pixel << (c.bits - 1)), c.bits)
+            i += size
+            n -= size
+        }
+    }
+    put_symbol(mut w, lit, 256)
+}
+
+priv fn fast_rows(mut data: [u8], mut w: PngBits, mut runs: Vec<PngRepeat>) -> u64 {
+    let checksum = std.compress.deflate.adler32(data)
+    let lit = fast_codes()
+    let lengths = fast_lengths(lit)
+    let dist = PngTree { count: 4 }
+    dist.codes[0].bits = 1
+    dist.codes[3].bits = 1
+    let (sizes, n) = png_sizes(lit, dist, mut runs)
+    w.out.push_u16_be(0x7801)
+    let written: u64 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        // 48 KiB at ten bits per literal fits the same staging area as
+        // a zlib block. Store incompressible input within the same bound.
+        let end = std.num.min(i + 49152, data.len())
+        put_bits(mut w, if end == data.len() { 1 } else { 0 }, 1)
+        let start = w.out.len()
+        let count = w.count
+        let pending = w.pending
+        write_trees(mut w, lit, dist, sizes, n, runs)
+        fast_matches(mut w, data[i..end], lit, lengths)
+        if w.out.len() - start > end - i {
+            w.out.truncate(start)
+            w.count = count
+            w.pending = pending
+            store_block(mut w, data[i..end])
+        }
+        written = flush_rows(mut data, end, written, mut w)
+        i = end
+    }
+    align_bits(mut w)
+    w.out.push_u32_be(checksum)
+    written
+}
+
+test "fast PNG preserves pixels across Sub tails, long byte and pixel runs, and stored blocks" {
+    let state: u64 = 157
+    for width in [1u64, 2, 3, 4, 5, 67, 8193] {
+        let h: u64 = 16
+        let rows = std.bytes.Bytes.new()
+        let pixels = std.bytes.Bytes.new()
+        for y in 0..h {
+            rows.push_byte(0)
+            for i in 0..width * 4 {
+                state = (1664525 * state + 1013904223) & 0xffffffff
+                let value: u8 = if y < 5 { (state >> 24).to_u8() }
+                    else if i < y || y % 3 == 0 { 255 }
+                    else if y % 3 == 1 { ((i / 4) * (i % 4 + 1) % 256).to_u8() }
+                    else { 0 }
+                pixels.push_byte(value)
+                rows.push_byte(value)
+            }
+        }
+        let png = encode_png(move rows, width.to_u32(), h.to_u32(), 1200.0, .Fast)
+        let decoded = image.png_decode(png, image.Caps {}, .Libpng)?
+        assert decoded.pixels.view_of() == pixels.view_of()
+    }
+}
+
+test "fast PNG backreferences maintain bit alignment at every block boundary" {
+    let raw = std.bytes.Bytes.new()
+    for shift in 0..16 {
+        for i in 0..shift { raw.push_byte((i + 1).to_u8()) }
+        for _ in 0..2300 { raw.push_bytes([9, 0, 117, 0]) }
+        raw.resize(raw.len() + 4401 + shift, 0)
+    }
+    let enc = new_encoder(raw.len())
+    let rows = raw.clone()
+    let before = std.perf.heap_allocs()
+    compress_png(mut enc, mut rows, .Fast)
+    assert std.perf.heap_allocs() == before
+    assert std.compress.deflate.inflate_zlib(rows, std.compress.deflate.Options {})? == raw.view_of()
+}
