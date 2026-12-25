@@ -7,7 +7,7 @@
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
 # OURS="--raster gpu" passes more flags to bscore alone; the outputs have a folder of their own, the references are the usual ones.
-# Exit 0 only if every score matches. Report: out/report-FORMAT.txt. One score at a time, in this one shell: the workers
+# Exit 0 only if every score matches. Report: out/report-FORMAT.txt, or the file REPORT, for two small sets at once. One score at a time, in this one shell: the workers
 # are the parallelism, and a process per score cost more than our own conversions.
 # Byte-identical outputs pass directly. Otherwise DrawData must pass both MuseScore's comparator
 # and a comparison in page coordinates (DrawDataComp ignores the state transforms).
@@ -247,7 +247,7 @@ main() {
   if [ "$FMT" = drawdata ] && [ "${COMPARATOR:-ddcomp}" != mscore ]; then
     (cd "$ROOT" && blood build ddcomp.main -o "$DDCOMP" >/dev/null 2>&1) || { echo "compare.sh: cannot build ddcomp" >&2; exit 1; }
   fi
-  local report="$ROOT/out/report-$FMT${FLAGS// /}${OURS// /}.txt" a s
+  local report="${REPORT:-$ROOT/out/report-$FMT${FLAGS// /}${OURS// /}.txt}" a s
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
   done | sort | while IFS= read -r s; do one "$s" </dev/null; done | sort -k2 > "$report"
