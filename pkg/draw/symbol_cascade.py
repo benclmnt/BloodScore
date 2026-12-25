@@ -18,8 +18,10 @@ from xml.sax.saxutils import escape
 from fontTools.unicodedata import script as unicode_script
 
 ASCII = range(0x21, 0x7f)
-# Include IPA Extensions: phonetic transcriptions in lyrics and vocal notes.
+# Include IPA Extensions and Spacing Modifier Letters: phonetic
+# transcriptions in lyrics and vocal notes use both (e.g. ˈmjuːzɪk).
 LATIN = range(0xa1, 0x2b0)
+MODIFIERS = (range(LATIN.stop, 0x300),)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 MUSIC_SIGNS = range(0x2669, 0x2670)
 SPACE_WIDTHS = range(0x2000, 0x200b)
@@ -56,7 +58,7 @@ HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
-BLOCKS = sorted((*ALPHABETS, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1],
+BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1],
                  range(0x3000, KANA.stop), COMPAT_JAMO, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -88,7 +90,9 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
     # so the PDF's ToUnicode table contains the nominal cmap glyphs.
     # Likewise separate FB1D from combining varika: otherwise HarfBuzz
     # decomposes yod with hiriq, losing the presentation-form destination.
-    text_input = ' '.join(symbols) if blocks in (ARABIC, HEBREW_FORMS) else symbols
+    # Adjacent Chao tone letters U+02E5–02E9 form unencoded contours
+    # in the Times fallback. Probe the nominal glyphs separately.
+    text_input = ' '.join(symbols) if blocks in (ARABIC, HEBREW_FORMS, MODIFIERS) else symbols
     # Separate points with a Common symbol (SMuFL note8thUp), never
     # a letter: Z + dot below composes to U+1E92, losing the dot's
     # ToUnicode destination. A trailing letter sets the item's script
@@ -137,7 +141,7 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
 
 
 def system_faces(root):
-    for filename in ('Menlo.ttc', 'LucidaGrande.ttc', 'Helvetica.ttc', 'ヒラギノ角ゴシック W3.ttc',
+    for filename in ('Menlo.ttc', 'LucidaGrande.ttc', 'ヒラギノ角ゴシック W3.ttc',
                      'ヒラギノ角ゴシック W6.ttc', 'ヒラギノ明朝 ProN.ttc', 'Supplemental/Apple Chancery.ttf',
                      'Supplemental/Arial Unicode.ttf', 'AppleSDGothicNeo.ttc', 'MuktaMahee.ttc',
                      'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
@@ -229,7 +233,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
     # Glottal stop U+0294 and the click letters are uncased (Lo).
-    for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
+    for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
+                               (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
                                (HEBREW, (*SIGNS, 'Lo', 'Mn')),
                                (LATIN_FORMS, LETTERS), (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
                                (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),
@@ -385,6 +390,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             if name in known:
                 borrowed.add(name)
     index = {name: known[name] for name in sorted(borrowed)}
+    for name, i in index.items():
+        if paths[i][3].name == 'Helvetica.ttc':
+            recover_aliases(choices, source(i), name, selected[name])
     for file, blocks in fallbacks.items():
         font = TTFont(file)
         name = font['name'].getDebugName(6)

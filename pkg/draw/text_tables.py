@@ -1220,9 +1220,14 @@ def generate(module, fonts, pack, signed):
     for family in ('Arial', 'Times New Roman'):
         files.extend(family + suffix for suffix in ('', ' Bold', ' Italic', ' Bold Italic'))
     members = {}
-    for file in [*(supplemental / (name + '.ttf') for name in files), supplemental.parent / 'Palatino.ttc']:
+    for file in [*(supplemental / (name + '.ttf') for name in files),
+                 supplemental.parent / 'Palatino.ttc', supplemental.parent / 'Helvetica.ttc']:
         collection = file.suffix == '.ttc'
         for member, font in enumerate(TTCollection(file, lazy=True).fonts if collection else [TTFont(file)]):
+            # Helvetica Light and Light Oblique also claim the regular
+            # and italic style bits. Qt selects the normal weight by default.
+            if file.name == 'Helvetica.ttc' and font['OS/2'].usWeightClass < 400:
+                continue
             if collection:
                 members[len(paths)] = (member, None)
             style = font['head'].macStyle
@@ -1358,14 +1363,7 @@ def generate(module, fonts, pack, signed):
             for seq, glyph in ligatures(font, cmap, 'ccmp').items():
                 if len(seq) == 2 and seq[1] in (0x3099, 0x309a):
                     substitutions_by_code.setdefault(seq, glyph)
-        # Probe AAT's active Latin substitutions against the original
-        # cmap even if a restricted fallback lacks literal ligatures.
         western = file.name == 'Helvetica.ttc'
-        if western:
-            for seq, glyph in ligatures(font, font.getBestCmap()).items():
-                if all(c in cmap for c in seq):
-                    assert len(seq) == 2
-                    substitutions_by_code[seq] = glyph
         hebrew = ident in outlines and 0x5d0 in cmap
         compositions = {}
         canonical = set()
@@ -1439,9 +1437,14 @@ def generate(module, fonts, pack, signed):
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         if western:
             western_faces.append(ident)
-        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or western or korean_ui or postscript[-1] == HEBREW_UI
+        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or korean_ui or postscript[-1] == HEBREW_UI
                                              else ([], set(), False, False))
         liga = {} if fallback else ligatures(font, cmap)
+        if western:
+            # The fallback shaper uses metric rows rather than scalars.
+            # Compile the same active AAT ligatures for both paths.
+            assert all(len(seq) == 2 for seq in liga)
+            substitutions_by_code.update(liga)
         accents, dotless = ({}, None) if fallback else latin_accents(font, cmap)
         liga.update(accents)
         entries = sorted(cmap.items())
