@@ -302,24 +302,47 @@ priv fn meet(d: Document, node: u64, ids: Map<str, u64>, mut met: Vec<(u64, bool
 // ---------------------------------------------------------------- music that doesn't add up
 
 /// The start or the end of a tie or slur without its other end so far: a pitch or a number, and the note.
+@derive(Copy)
 priv struct OpenEnd { key: i64, node: u64 }
 
-/// Pairs starts and ends whatever comes first in the file, as voices are written one after the other.
+/// A chord and all its members have one onset. Grace chords precede the principal chord at its tick.
+@derive(Copy)
+priv struct Onset { tick: ms_score.Fraction = ms_score.FRACTION_ZERO, grace: u64 = std.u64.MAX }
+
+@derive(Copy)
+priv struct TieMark { when: Onset, note: OpenEnd, start: bool }
+
 priv struct Pairs { starts: Vec<OpenEnd> = [], ends: Vec<OpenEnd> = [] }
 
 priv fn take(mut list: Vec<OpenEnd>, key: i64) -> bool {
     for i in 0..list.len() {
         if list[i].key == key {
-            let _ = try list.remove(i)
+            let _ = list.remove(i) ?? return false
             return true
         }
     }
     false
 }
 
-priv fn Pairs.start(mut p: Pairs, key: i64, node: u64) { if !take(mut p.ends, key) { p.starts.push(OpenEnd { key, node }) } }
+priv fn Pairs.start_slur(mut p: Pairs, key: i64, node: u64) { if !take(mut p.ends, key) { p.starts.push(OpenEnd { key, node }) } }
 
 priv fn Pairs.end(mut p: Pairs, key: i64, node: u64) { if !take(mut p.starts, key) { p.ends.push(OpenEnd { key, node }) } }
+
+/// Voices can be written in either order. Match in musical time, with all
+/// stops before any starts at the same onset, including a continuing tie.
+priv fn Pairs.match_ties(mut p: Pairs, mut marks: Vec<TieMark>) {
+    marks.sort_by { a, b =>
+        if a.when.tick != b.when.tick { a.when.tick.cmp(b.when.tick) }
+        else if a.when.grace != b.when.grace { a.when.grace.cmp(b.when.grace) }
+        else if a.start == b.start { a.note.node.cmp(b.note.node) }
+        else if a.start { .Greater } else { .Less }
+    }
+    for mark in marks {
+        if mark.start { p.starts.push(mark.note) }
+        else { p.end(mark.note.key, mark.note.node) }
+    }
+    marks.clear()
+}
 
 priv struct PartCheck {
     id: str
@@ -328,6 +351,7 @@ priv struct PartCheck {
     /// Repeats and voltas let ties and slurs start or end in more than one place.
     jumps: bool = false
     ties: Pairs = Pairs {}
+    marks: Vec<TieMark> = []
     slurs: Pairs = Pairs {}
     /// The measure before if it is too short, which is no mistake if the next one is the rest of it.
     short: Option<ShortBar> = .None
@@ -336,7 +360,10 @@ priv struct PartCheck {
 priv struct ShortBar { header: u64, length: ms_score.Fraction, message: str }
 
 priv fn PartCheck.go_through(mut c: PartCheck, d: Document, p: PartSource, mut found: Findings) {
-    for i in 0..p.bars.len() { c.check_bar(d, p.bars[i], i == 0, i + 1 == p.bars.len(), mut found) }
+    for i in 0..p.bars.len() {
+        c.check_bar(d, p.bars[i], i == 0, i + 1 == p.bars.len(), mut found)
+        c.ties.match_ties(mut c.marks)
+    }
     if std.mem.replace(mut c.short, .None) is .Some(b) { found.warn(d, b.header, b.message) }
     if c.jumps { return }
     for x in c.ties.starts { found.warn(d, x.node, "a tie with no end: no ${pitch_text(x.key)} after it in part ${c.id} has <tied type=\"stop\"/>") }
@@ -350,6 +377,7 @@ priv fn PartCheck.check_bar(mut c: PartCheck, d: Document, bar: BarSource, first
     let extent = at
     let backs = false
     let after_note = false
+    let onset = Onset {}
     let voices: Vec<i32> = []
     let it = d.children(bar.body)
     while it.next(d) is .Some(i) {
@@ -372,9 +400,12 @@ priv fn PartCheck.check_bar(mut c: PartCheck, d: Document, bar: BarSource, first
         } else if d.named(i, "note") {
             let chord = d.child(i, "chord") != 0
             if chord && !after_note { found.warn(d, i, "a <chord/> note without a note before it to join") }
+            let grace = d.child(i, "grace") != 0
+            if !chord || !after_note { onset = Onset { tick: at, grace: if grace { i } else { std.u64.MAX } } }
             after_note = true
-            let r = c.check_note(d, i, mut found) ?? return
-            if chord || d.child(i, "grace") != 0 { continue }
+            c.note_slurs(d, i)
+            let r = c.check_note(d, i, onset, grace, mut found) ?? return
+            if chord || grace { continue }
             let v = voice_id(d, i)
             if !voices.contains(v) { voices.push(v) }
             at = advance(at, r.length) ?? return
@@ -427,15 +458,14 @@ priv fn PartCheck.check_length(mut c: PartCheck, d: Document, node: u64, what: s
 }
 
 /// Its rhythm, or none for one that is too large to go on.
-priv fn PartCheck.check_note(mut c: PartCheck, d: Document, node: u64, mut found: Findings) -> Option<Rhythm> {
-    let grace = d.child(node, "grace") != 0
+priv fn PartCheck.check_note(mut c: PartCheck, d: Document, node: u64, when: Onset, grace: bool, mut found: Findings) -> Option<Rhythm> {
     let cue = d.child(node, "cue") != 0
     let rest = d.child(node, "rest") != 0
     if !grace && !cue { c.check_length(d, node, if rest { "a rest" } else { "a note" }, mut found) }
     let ty = d.child(node, "type")
     let known = ty == 0 || d.text(ty) == "maxima" || ms_score.DurationType.from_name(d.text(ty)).is_some()
     if !known { found.warn(d, ty, "<type>${d.text(ty)}</type> is no length: whole, half, quarter, eighth, 16th, 32nd, ...") }
-    let r = try { rhythm(mut c.clock, d, node)? } catch { _ => return .None }
+    let r = rhythm(mut c.clock, d, node) ?? return .None
     let given = d.number(node, "duration", 0)
     if !grace && given > 0 && c.clock.divisions > 0 && r.written.is_valid() && known {
         let means = r.written.fraction().mul(r.ratio)
@@ -473,10 +503,12 @@ priv fn PartCheck.check_note(mut c: PartCheck, d: Document, node: u64, mut found
         else { found.warn(d, alter, "<alter>${d.text(alter)}</alter> is ignored: use a number from -2 to 2") }
     }
     let (start, stop, _) = tie_flags(d, node)
-    let key = octave * 12 + ms_score.tpc_pitch(ms_score.tpc_of_step(place.to_i32(), delta)).to_i64()
-    if stop { c.ties.end(key, node) }
-    if start != 0 { c.ties.start(key, node) }
-    c.note_slurs(d, node)
+    if stop || start != 0 {
+        let key = octave * 12 + ms_score.tpc_pitch(ms_score.tpc_of_step(place.to_i32(), delta)).to_i64()
+        let note = OpenEnd { key, node }
+        if stop { c.marks.push(TieMark { when, note, start: false }) }
+        if start != 0 { c.marks.push(TieMark { when, note, start: true }) }
+    }
     .Some(r)
 }
 
@@ -489,7 +521,7 @@ priv fn PartCheck.note_slurs(mut c: PartCheck, d: Document, node: u64) {
             if !d.named(i, "slur") { continue }
             let number = std.num.parse_i64(d.attr(i, "number")) ?? 1
             match d.attr(i, "type") {
-                "start" => c.slurs.start(number, node)
+                "start" => c.slurs.start_slur(number, node)
                 "stop" => c.slurs.end(number, node)
                 _ => ()
             }
