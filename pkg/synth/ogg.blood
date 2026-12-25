@@ -1,0 +1,189 @@
+namespace ms_synth
+
+// Studio 4.7.8 uses libopusenc, not Vorbis, for .ogg exports. The Ogg
+// granule clock is always 48 kHz, independently of the input sample rate.
+const OPUS_RATE: u64 = 48000
+const OPUS_FRAME: u64 = 960
+const OPUS_SKIP: u64 = 312
+
+/// Ogg framing for the score exporter's stereo stream of single-frame,
+/// 20 ms Opus packets. `append` takes encoded data, not PCM. One second
+/// of audio or 255 lacing entries close a page, whichever comes first.
+pub struct OggOpus {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lacing: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv serial: u32
+    priv sequence: u32 = 0
+    priv crc: [u32; 256] = [0; 256]
+    priv previous: u64 = 0
+    priv position: u64 = 0
+    priv end: u64
+}
+
+// ogg_page_checksum_set uses a non-reflected CRC-32, initialized to zero.
+priv fn OggOpus.flush(mut mux: OggOpus, flags: u8) {
+    let at = mux.bytes.len()
+    mux.bytes.push_str("OggS")
+    mux.bytes.push_byte(0)
+    mux.bytes.push_byte(flags)
+    mux.bytes.push_u64_le(mux.position)
+    mux.bytes.push_u32_le(mux.serial)
+    mux.bytes.push_u32_le(mux.sequence)
+    mux.bytes.push_u32_le(0)
+    mux.bytes.push_byte(mux.lacing.len().to_u8())
+    mux.bytes.push_bytes(mux.lacing)
+    mux.bytes.push_bytes(mux.body)
+    let sum: u32 = 0
+    for byte in mux.bytes.view_of()[at..] {
+        sum = (sum << 8) ^ mux.crc[((sum >> 24) ^ byte.to_u32()).to_u64()]
+    }
+    mux.bytes.put_u32_le(at + 22, sum)
+    mux.sequence += 1
+    mux.previous = mux.position
+    mux.lacing.clear()
+    mux.body.clear()
+}
+
+// oggp_commit_packet always terminates a packet with a segment <255,
+// including a zero entry for an exact multiple. No Opus packet needs a
+// continued page if the preceding packets are flushed first.
+priv fn OggOpus.lace(mut mux: OggOpus, size: u64) {
+    for _ in 0..(size / 255) { mux.lacing.push_byte(255) }
+    mux.lacing.push_byte((size % 255).to_u8())
+}
+
+/// `samples` is the input frame count before resampling, lookahead or
+/// end padding. Choose a different serial for each chained logical stream.
+pub fn OggOpus.new(rate: u32, samples: u64, serial: u32) -> OggOpus fails { Error } {
+    if rate == 0 { fail Error.InvalidTime }
+    let hz = rate.to_u64()
+    if samples > (std.u64.MAX - hz) / OPUS_RATE { fail Error.TooLarge }
+    let end = (samples * OPUS_RATE + hz - 1) / hz + OPUS_SKIP
+    if end / OPUS_FRAME > std.u32.MAX.to_u64() - 3 { fail Error.TooLarge }
+    let mux = OggOpus { serial, end }
+    for i in 0..256 {
+        let value = i.to_u32() << 24
+        for _ in 0..8 {
+            let high = (value >> 31) != 0
+            value <<= 1
+            if high { value ^= 0x04c11db7 }
+        }
+        mux.crc[i] = value
+    }
+    mux.body.push_str("OpusHead")
+    mux.body.push_byte(1)
+    mux.body.push_byte(2)
+    mux.body.push_u16_le(OPUS_SKIP.to_u16())
+    mux.body.push_u32_le(rate)
+    mux.body.push_u16_le(0) // output gain
+    mux.body.push_byte(0) // stereo mapping family
+    let head = mux.body.len()
+    mux.lace(head)
+    mux.flush(2)
+    // opeint_comment_pad reserves 512 free bytes, then fills the current
+    // lacing segment. Supply our own vendor rather than libopusenc's.
+    let vendor = "ms_synth"
+    mux.body.push_str("OpusTags")
+    mux.body.push_u32_le(vendor.len().to_u32())
+    mux.body.push_str(vendor)
+    mux.body.push_u32_le(0)
+    let padded = (mux.body.len() + 512 + 255) / 255 * 255 - 1
+    while mux.body.len() < padded { mux.body.push_byte(0) }
+    mux.lace(padded)
+    mux.flush(0)
+    move mux
+}
+
+/// Number of complete packets needed, including the final, trimmed one.
+pub fn OggOpus.remaining(mux: OggOpus) -> u64 {
+    (mux.end - mux.position + OPUS_FRAME - 1) / OPUS_FRAME
+}
+
+pub fn OggOpus.append(mut mux: OggOpus, packet: [u8]) fails { Error } {
+    if mux.position == mux.end || packet.is_empty() || packet.len() > 1276 { fail Error.Container }
+    // RFC 6716 TOC code 0, with a 20 ms configuration in any coding mode.
+    let config = packet[0] >> 3
+    let valid = if config < 12 { config % 4 == 1 } else if config < 16 { config % 2 == 1 } else { config % 4 == 3 }
+    if !valid || (packet[0] & 3) != 0 { fail Error.Container }
+    let next = std.num.min(mux.end, mux.position + OPUS_FRAME)
+    if mux.lacing.len() + packet.len() / 255 + 1 > 255 || next - mux.previous > OPUS_RATE { mux.flush(0) }
+    mux.lace(packet.len())
+    mux.body.push_bytes(packet)
+    mux.position = next
+    if next == mux.end { mux.flush(4) }
+    else if next - mux.previous == OPUS_RATE { mux.flush(0) }
+}
+
+pub fn OggOpus.finish(move mux: OggOpus) -> Vec<u8> fails { Error } {
+    if mux.position != mux.end { fail Error.Container }
+    std.bytes.Bytes.into_vec(move mux.bytes)
+}
+
+test "Ogg Opus lacing, sample rounding and end trim" {
+    let mux = OggOpus.new(44100, 44101, 0x2a85114c)?
+    assert mux.remaining() == 51
+    // First page from Studio's 44.1 kHz stereo export with this serial.
+    assert std.bytes.load_u32_le(mux.bytes, 22) == 0xcc5d50e6
+    assert (try mux.append([])).is_err() && (try mux.append([0xf4,255,254])).is_err()
+    let packet: [u8; 255] = [0; 255]
+    packet[0] = 0xfc
+    mux.append(packet)?
+    for _ in 1..50 { mux.append([0xfc,255,254])? }
+    assert mux.remaining() == 1
+    mux.append([0xfc,255,254])?
+    assert (try mux.append([0xfc,255,254])).is_err()
+    let file = OggOpus.finish(move mux)?
+    let audio: u64 = 47 + 30 + 764
+    assert file[audio+26..audio+29] == [51,255,0]
+    assert std.bytes.load_u64_le(file, audio + 6) == 48000
+    let last = audio + 27 + 51 + 255 + 49 * 3
+    assert file[last+5] == 4 && std.bytes.load_u64_le(file, last+6) == 48000 + 2 + 312
+    assert file.len() == last + 31
+}
+
+test "Ogg Opus full lacing table splits before the next packet" {
+    let mux = OggOpus.new(48000, 43 * 960 - 312, 42)?
+    let packet: [u8; 1276] = [0; 1276]
+    packet[0] = 0xfc
+    let start = mux.bytes.len()
+    for _ in 0..43 { mux.append(packet)? }
+    let file = OggOpus.finish(move mux)?
+    assert file[start + 26] == 252 && std.bytes.load_u64_le(file, start + 6) == 42 * 960
+    let last = start + 27 + 252 + 42 * 1276
+    assert file[last + 5] == 4 && file[last + 26] == 6
+    assert std.bytes.load_u32_le(file, last + 18) == 3
+    assert (try OggOpus.finish(OggOpus.new(48000, 960, 42)?)).is_err()
+}
+
+test "Ogg Opus Studio midi01 remux preserves every audio page including CRCs" {
+    provide { std.sys.Host } {
+        let oracle = std.sys.Env.var("OGG_ORACLE")
+        let original: Vec<u8> = if oracle is .Some(root) { std.sys.Fs.read("$root/midi01.ogg")? } else { [] }
+        let serial = if oracle.is_some() { std.bytes.load_u32_le(original, 14) } else { 42 }
+        let mux = OggOpus.new(44100, 220500, serial)?
+        assert mux.remaining() == 251
+        if oracle.is_some() {
+            let audio = mux.bytes.len()
+            assert original[0..47] == mux.bytes.view_of()[0..47]
+            let page: u64 = 47
+            while page < original.len() {
+                let end = page + 27 + original[page + 26].to_u64()
+                let start = end
+                let pos = start
+                for n in original[page+27..end] {
+                    pos += n.to_u64()
+                    if n < 255 {
+                        if page != 47 { mux.append(original[start..pos])? }
+                        start = pos
+                    }
+                }
+                assert pos == start
+                page = pos
+            }
+            let encoded = OggOpus.finish(move mux)?
+            // The comment page has a different vendor string.
+            assert encoded[audio..] == original[audio..]
+        }
+    }
+}
