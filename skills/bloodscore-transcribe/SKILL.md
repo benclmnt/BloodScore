@@ -40,11 +40,22 @@ Start from `satb.musicxml` beside this file for choral music. Rules that keep th
 ## 3. Convert and check
 
 ```sh
-xmllint --noout score.musicxml           # well-formed? names the line of a broken tag
 bscore -o score.mscz score.musicxml        # fix what it reports and run again
 bscore --score-meta score.mscz             # JSON: measures, parts, key, time signatures, lyrics
 bscore -o check.pdf score.mscz && pdftoppm -r 150 -png check.pdf check
 ```
+
+`bscore` tells on stderr what is wrong with the MusicXML, by line and column:
+
+```
+score.musicxml:23:58: closing tag </ste> does not match <step>
+score.musicxml:207:5: warning: measure 7 of part P1 has 5 beats in 4/4
+```
+
+A line without `warning:` means that nothing was written (exit status 40). Warnings are for a score that was written, but not as
+you meant it: bars that don't add up, durations that don't go with their type, ties and slurs with one end, misspelled elements,
+parts that aren't in the `<part-list>`. Work until there are none. With `--json` each is a record with `file`, `line`, `column`,
+`severity` and `message`; `bscore --help` lists the exit statuses.
 
 Then compare `check-N.png` with the original **system by system**, not page by page: bar count per system, clefs, key and time
 changes, every pitch (count the lines and spaces), every rhythm, every lyric syllable. Fix the MusicXML and convert again until a

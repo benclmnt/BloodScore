@@ -1,0 +1,514 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_musicxml
+
+// Tells whoever wrote a file by hand or by program what is wrong with it, and where. Nothing here changes what is imported:
+// the rules for lengths, ties and parts are the importer's own.
+
+pub struct Problem {
+    /// Where it is, counting lines and characters from 1, or 0 for the file as a whole.
+    pub line: u64 = 0
+    pub column: u64 = 0
+    /// It keeps the file from being imported.
+    pub fatal: bool = false
+    pub message: str
+}
+
+/// What is found in a document, by the places of its bytes at first.
+priv struct Findings { list: Vec<Finding> = [] }
+
+priv struct Finding { at: u64, fatal: bool, message: str }
+
+priv fn Findings.warn(mut f: Findings, d: Document, node: u64, message: str) { f.list.push(Finding { at: tag_start(d, node), fatal: false, message: message.clone() }) }
+
+priv fn Findings.refuse(mut f: Findings, at: u64, message: str) { f.list.push(Finding { at, fatal: true, message: message.clone() }) }
+
+/// Where the `<` of an element is.
+priv fn tag_start(d: Document, node: u64) -> u64 {
+    let at = d.tags[node].local.to_u64()
+    while at > 0 && d.source.buffer()[at] != '<' { at -= 1 }
+    at
+}
+
+/// In the order of the file, with lines and columns.
+priv fn Findings.placed(move f: Findings, text: [u8]) -> Vec<Problem> {
+    let list = move f.list
+    list.sort_by { a, b => a.at.cmp(b.at) }
+    let out: Vec<Problem> = []
+    let line: u64 = 1
+    let column: u64 = 1
+    let at: u64 = if text.len() >= 3 && std.bytes.eq(text[0..3], "\u{feff}") { 3 } else { 0 }
+    for x in list {
+        while at < x.at && at < text.len() {
+            let b = text[at]
+            if b == '\n' || b == '\r' && !(at + 1 < text.len() && text[at + 1] == '\n') {
+                line += 1
+                column = 1
+            } else if b & 0xc0 != 0x80 && b != '\r' { column += 1 }
+            at += 1
+        }
+        out.push(Problem { line, column, fatal: x.fatal, message: x.message.clone() })
+    }
+    out
+}
+
+/// The same as `decode`, and finds what is wrong with the file, whether it can be imported or not.
+pub fn ImportOptions.decode_checked(options: ImportOptions, data: [u8], base: Option<ms_score.Style>, mut problems: Vec<Problem>) -> ms_score.Score fails { Error } {
+    let packed = is_packed(data)
+    let bytes: Vec<u8> = if packed {
+        try { unpack(data)? } catch { e => {
+            problems.push(Problem { fatal: true, message: "this is no compressed MusicXML: a ZIP file whose META-INF/container.xml names the score in it" })
+            fail e
+        } }
+    } else { [] }
+    let text: [u8] = if packed { bytes } else { data }
+    let found = Findings {}
+    let doc = try { parse_document(text)? } catch { e => {
+        let all = xml.Scanner.new()
+        explain(mut all, text, mut found)
+        problems = found.placed(all.buffer())
+        fail e
+    } }
+    check_document(doc, mut found)
+    let result = try options.import_document(mut doc, base)
+    if result is .Err(e) { if !found.list.any({ x => x.fatal }) { found.refuse(tag_start(doc, 1), refusal(e)) } }
+    problems = found.placed(doc.source.buffer())
+    result?
+}
+
+/// Why a document that is XML can't be imported, where nothing better is known.
+priv fn refusal(e: Error) -> str {
+    match e {
+        .TooLarge => "a number, a length or the score is too large"
+        .NotScore => "this is no score"
+        _ => "the parts don't fit together"
+    }
+}
+
+// ---------------------------------------------------------------- not XML
+
+/// Finds where a text that `parse_document` refuses stops being XML.
+priv fn explain(mut scan: xml.Scanner, data: [u8], mut found: Findings) {
+    if data.is_empty() { return found.refuse(0, "the file is empty") }
+    if (try ms_score.scan_xml(mut scan, data)).is_err() { return found.refuse(0, "the text is neither UTF-8 nor UTF-16") }
+    // The open elements: where their tags and names are.
+    let stack: Vec<(u64, u64, u64)> = []
+    let roots: u64 = 0
+    loop {
+        let pos = scan.offset()
+        let next = try scan.next()
+        let step = match next {
+            .Ok(s) => s
+            .Err(e) => return found.refuse(fault_place(e, pos), fault_text(e))
+        }
+        let .Token(t) = step else { break }
+        if t.kind is .StartTag | .EmptyTag {
+            let name = std.text.from_utf8_slice(t.qualified(scan.buffer())) ?? ""
+            if stack.is_empty() {
+                roots += 1
+                if roots > 1 { return found.refuse(t.start, "<$name> comes after the end of the score: a file has one outermost element") }
+            }
+            if t.kind is .StartTag { stack.push((t.start, t.name_start, t.name_end)) }
+        } else if t.kind is .EndTag {
+            let name = std.text.from_utf8_slice(t.qualified(scan.buffer())) ?? ""
+            let .Ok((start, from, to)) = try stack.pop() else { return found.refuse(t.start, "closing tag </$name> without an opening one") }
+            let open = std.text.from_utf8_slice(scan.buffer()[from..to]) ?? ""
+            if open != name {
+                return found.refuse(t.start, "closing tag </$name> does not match <$open>${opened_on(scan.buffer(), start, t.start)}")
+            }
+        } else if stack.is_empty() && t.kind is .Text | .Cdata {
+            let text = t.content(scan.buffer())
+            for i in 0..text.len() {
+                if text[i] > 32 && !(t.start == 0 && i < 3 && text[i] >= 0x80) { return found.refuse(t.body_start + i, "text outside of the score") }
+            }
+        }
+    }
+    if stack.is_empty() { return found.refuse(0, "there is no element in the file") }
+    let (start, from, to) = stack[stack.len() - 1]
+    let open = std.text.from_utf8_slice(scan.buffer()[from..to]) ?? ""
+    found.refuse(start, "<$open> is never closed")
+}
+
+/// Tells the line of a tag if it isn't that of `at`.
+priv fn opened_on(text: [u8], tag: u64, at: u64) -> str {
+    let f = Findings { list: [Finding { at: tag, fatal: false, message: "" }, Finding { at, fatal: false, message: "" }] }
+    let p = f.placed(text)
+    if p[0].line == p[1].line { "" } else { " of line ${p[0].line}" }
+}
+
+priv fn fault_place(e: xml.Error, pos: u64) -> u64 {
+    match e {
+        .Malformed { at, .. } => at
+        .Truncated { at } => at
+        .TooLarge { at, .. } => at
+        .TooManyAttributes { at, .. } => at
+        .WrongState { .. } => pos
+    }
+}
+
+priv fn fault_text(e: xml.Error) -> str {
+    match e {
+        .Malformed { fault, .. } => match fault {
+            .MissingName => "< starts a tag, which needs a name; in text it is &lt;"
+            .BadName => "this is no name for a tag or an attribute"
+            .MissingEquals => "an attribute without = and a value"
+            .MissingQuote => "the value of an attribute needs quotes"
+            .BadAttribute => "an attribute that isn't set apart by a space, is there twice, or has < in it"
+            .BadMarkup => "< starts a tag, but this is none; in text it is &lt;"
+            .InvalidComment => "a comment can't have -- in it"
+            .InvalidPi => "<? starts an instruction, but this is none"
+            .UnexpectedCdataEnd => "]]> can't be in text; write ]]&gt;"
+            .InvalidUtf8 => "the text is no UTF-8 here"
+            .InvalidChar => "a character that XML doesn't allow"
+        }
+        .Truncated { .. } => "the file ends in the middle of this"
+        .TooLarge { .. } => "a tag or a text that is too long"
+        .TooManyAttributes { .. } => "too many attributes"
+        .WrongState { .. } => "this can't be read"
+    }
+}
+
+// ---------------------------------------------------------------- not MusicXML
+
+priv fn check_document(d: Document, mut found: Findings) {
+    let timewise = d.named(1, "score-timewise")
+    if !timewise && !d.named(1, "score-partwise") {
+        return found.refuse(tag_start(d, 1), "<${d.local_name(1)}> is no MusicXML score, which is a <score-partwise> or <score-timewise>")
+    }
+    check_names(d, mut found)
+    check_parts(d, timewise, mut found)
+    let sources = parts(d) ?? return
+    let longest: u64 = 0
+    for p in sources { longest = std.num.max(longest, p.bars.len()) }
+    for p in sources {
+        if p.bars.is_empty() { continue }
+        let id = d.attr(p.info, "id").trim()
+        if p.bars.len() < longest {
+            found.warn(d, p.bars[p.bars.len() - 1].header, "part $id ends here, after ${count_text(p.bars.len(), "measure")}; another part has $longest")
+        }
+        let c = PartCheck { id }
+        c.go_through(d, p, mut found)
+    }
+}
+
+/// Finds elements that MusicXML doesn't have, or not there.
+priv fn check_names(d: Document, mut found: Findings) {
+    let index = Map.new<str, u64>()
+    for i in 0..ELEMENTS.len() { index.insert(ELEMENTS[i].0.clone(), i) }
+    // Which may stand in which, a bit each.
+    let words = ELEMENTS.len() / 64 + 1
+    let allowed = Vec.filled<u64>(ELEMENTS.len() * words, 0)
+    for i in 0..ELEMENTS.len() {
+        for name in ELEMENTS[i].1.split(" ") {
+            let k = index.lookup(name) ?? continue
+            allowed[i * words + k / 64] |= 1u64 << (k % 64)
+        }
+    }
+    // The elements around, and where each ends.
+    let stack: Vec<(u64, u64)> = []
+    let i: u64 = 1
+    while i < d.tags.len() {
+        while !stack.is_empty() && stack[stack.len() - 1].1 <= i { stack.truncate(stack.len() - 1) }
+        let after = d.tags[i].after.to_u64()
+        let name = d.local_name(i)
+        let .Some(kind) = index.lookup(name) else {
+            found.warn(d, i, "MusicXML has no element <$name>${meant(name, stack)}")
+            i = after
+            continue
+        }
+        if !stack.is_empty() {
+            let around = stack[stack.len() - 1].0
+            if allowed[around * words + kind / 64] & (1u64 << (kind % 64)) == 0 {
+                found.warn(d, i, "<$name> can't be in <${ELEMENTS[around].0}>")
+                i = after
+                continue
+            }
+        }
+        stack.push((kind, after))
+        i += 1
+    }
+}
+
+/// The element that a wrong name may stand for, among those that can be there.
+priv fn meant(name: str, stack: Vec<(u64, u64)>) -> str {
+    if stack.is_empty() { return "" }
+    let best = ""
+    let least: u64 = name.len() / 3 + 1
+    for x in ELEMENTS[stack[stack.len() - 1].0].1.split(" ") {
+        let far = distance(std.text.ascii_lower_str(name), x)
+        if far <= least && (best.is_empty() || far < least) {
+            best = x.clone()
+            least = far
+        }
+    }
+    if best.is_empty() { "" } else { ", perhaps <$best>" }
+}
+
+/// How many letters have to be added, taken out or changed to get from one word to another.
+priv fn distance(a: str, b: str) -> u64 {
+    let row = [j for j in 0..b.len() + 1]
+    for i in 0..a.len() {
+        let corner = row[0]
+        row[0] = i + 1
+        for j in 0..b.len() {
+            let change = corner + (if a.byte(i) == b.byte(j) { 0u64 } else { 1u64 })
+            corner = row[j + 1]
+            row[j + 1] = std.num.min(change, std.num.min(corner, row[j]) + 1)
+        }
+    }
+    row[b.len()]
+}
+
+priv fn check_parts(d: Document, timewise: bool, mut found: Findings) {
+    let list = d.child(1, "part-list")
+    if list == 0 { return found.refuse(tag_start(d, 1), "the score has no <part-list>, which names its parts") }
+    // Those listed, and whether they are met.
+    let ids = Map.new<str, u64>()
+    let met: Vec<(u64, bool)> = []
+    let it = d.children(list)
+    while it.next(d) is .Some(i) {
+        if !d.named(i, "score-part") { continue }
+        let id = d.attr(i, "id").trim()
+        if ids.contains(id) { found.refuse(tag_start(d, i), "the <part-list> has a second part \"$id\"") }
+        ids.insert(id, met.len())
+        met.push((i, false))
+    }
+    if met.is_empty() { return found.refuse(tag_start(d, list), "the <part-list> has no <score-part>") }
+    let any = false
+    let rows = d.children(1)
+    while rows.next(d) is .Some(i) {
+        if timewise && d.named(i, "measure") {
+            let seen: Vec<u64> = []
+            let cells = d.children(i)
+            while cells.next(d) is .Some(j) {
+                if !d.named(j, "part") { continue }
+                let .Some(p) = meet(d, j, ids, mut met, mut found) else { continue }
+                if seen.contains(p) { found.refuse(tag_start(d, j), "the measure has this part twice") }
+                seen.push(p)
+                any = true
+            }
+        } else if !timewise && d.named(i, "part") { if meet(d, i, ids, mut met, mut found).is_some() { any = true } }
+    }
+    if !any { return found.refuse(tag_start(d, 1), "the score has no <part> with an id of its <part-list>") }
+    for (i, there) in met { if !there { found.warn(d, i, "there is no <part id=\"${d.attr(i, "id").trim()}\"> with the music of this one") } }
+}
+
+priv fn meet(d: Document, node: u64, ids: Map<str, u64>, mut met: Vec<(u64, bool)>, mut found: Findings) -> Option<u64> {
+    let id = d.attr(node, "id").trim()
+    let at = ids.lookup(id)
+    if at is .Some(p) { met[p].1 = true } else { found.warn(d, node, "the <part-list> has no part \"$id\"; it is left out") }
+    at
+}
+
+// ---------------------------------------------------------------- music that doesn't add up
+
+/// The start or the end of a tie or slur without its other end so far: a pitch or a number, and the note.
+priv struct OpenEnd { key: i64, node: u64 }
+
+/// Pairs starts and ends whatever comes first in the file, as voices are written one after the other.
+priv struct Pairs { starts: Vec<OpenEnd> = [], ends: Vec<OpenEnd> = [] }
+
+priv fn take(mut list: Vec<OpenEnd>, key: i64) -> bool {
+    for i in 0..list.len() {
+        if list[i].key == key {
+            let _ = try list.remove(i)
+            return true
+        }
+    }
+    false
+}
+
+priv fn Pairs.start(mut p: Pairs, key: i64, node: u64) { if !take(mut p.ends, key) { p.starts.push(OpenEnd { key, node }) } }
+
+priv fn Pairs.end(mut p: Pairs, key: i64, node: u64) { if !take(mut p.starts, key) { p.ends.push(OpenEnd { key, node }) } }
+
+priv struct PartCheck {
+    id: str
+    clock: Clock = Clock {}
+    told_divisions: bool = false
+    /// Repeats and voltas let ties and slurs start or end in more than one place.
+    jumps: bool = false
+    ties: Pairs = Pairs {}
+    slurs: Pairs = Pairs {}
+    /// The measure before if it is too short, which is no mistake if the next one is the rest of it.
+    short: Option<ShortBar> = .None
+}
+
+priv struct ShortBar { header: u64, length: ms_score.Fraction, message: str }
+
+priv fn PartCheck.go_through(mut c: PartCheck, d: Document, p: PartSource, mut found: Findings) {
+    for i in 0..p.bars.len() { c.check_bar(d, p.bars[i], i == 0, i + 1 == p.bars.len(), mut found) }
+    if std.mem.replace(mut c.short, .None) is .Some(b) { found.warn(d, b.header, b.message) }
+    if c.jumps { return }
+    for x in c.ties.starts { found.warn(d, x.node, "a tie with no end: no ${pitch_text(x.key)} after it in part ${c.id} has <tied type=\"stop\"/>") }
+    for x in c.ties.ends { found.warn(d, x.node, "a tie with no start: no ${pitch_text(x.key)} before it in part ${c.id} has <tied type=\"start\"/>") }
+    for x in c.slurs.starts { found.warn(d, x.node, "a slur with no end: part ${c.id} has no <slur type=\"stop\" number=\"${x.key}\"/> for it") }
+    for x in c.slurs.ends { found.warn(d, x.node, "a slur with no start: part ${c.id} has no <slur type=\"start\" number=\"${x.key}\"/> for it") }
+}
+
+priv fn PartCheck.check_bar(mut c: PartCheck, d: Document, bar: BarSource, first: bool, last: bool, mut found: Findings) {
+    let at = ms_score.FRACTION_ZERO
+    let extent = at
+    let backs = false
+    let after_note = false
+    let voices: Vec<i32> = []
+    let it = d.children(bar.body)
+    while it.next(d) is .Some(i) {
+        if d.named(i, "attributes") {
+            if (try update_clock(mut c.clock, d, i)).is_err() { return }
+            if !has_one_meter(d, i) { c.clock.meter = ms_score.FRACTION_ZERO }
+        } else if d.named(i, "barline") {
+            if d.child(i, "repeat") != 0 || d.child(i, "ending") != 0 { c.jumps = true }
+        } else if d.named(i, "backup") || d.named(i, "forward") {
+            let back = d.named(i, "backup")
+            c.check_length(d, i, if back { "<backup>" } else { "<forward>" }, mut found)
+            let by = specified(c.clock, d.number(i, "duration", 0)) ?? return
+            if back {
+                if exceeds(by, at) { found.warn(d, i, "<backup> goes back ${beats_text(by, c.beat())}, but only ${beats_text(at, c.beat())} of the measure are before it") }
+                at = if at <= by { ms_score.FRACTION_ZERO } else { at.sub(by) }
+                backs = true
+            } else { at = advance(at, by) ?? return }
+            extent = extent.max(at)
+            after_note = false
+        } else if d.named(i, "note") {
+            let chord = d.child(i, "chord") != 0
+            if chord && !after_note { found.warn(d, i, "a <chord/> note without a note before it to join") }
+            after_note = true
+            let r = c.check_note(d, i, mut found) ?? return
+            if chord || d.child(i, "grace") != 0 { continue }
+            let v = d.number(i, "voice", 1).to_i32()
+            if !voices.contains(v) { voices.push(v) }
+            at = advance(at, r.length) ?? return
+            extent = extent.max(at)
+        }
+    }
+    let meter = c.clock.meter
+    if meter.is_zero() || extent.is_zero() { return }
+    let name = d.attr(bar.header, "number")
+    let has = "measure $name of part ${c.id} has"
+    if std.mem.replace(mut c.short, .None) is .Some(b) {
+        if b.length.add(extent) == meter { return }
+        found.warn(d, b.header, b.message)
+    }
+    if exceeds(extent, meter) {
+        let why = if voices.len() > 1 && !backs { "; its ${voices.len()} voices need a <backup> between them to start together" } else { "" }
+        found.warn(d, bar.header, "$has ${beats_text(extent, meter.den)} in ${meter.num}/${meter.den}$why")
+    } else if exceeds(meter, extent) && d.attr(bar.header, "implicit") != "yes" && !first && !last {
+        c.short = .Some(ShortBar { header: bar.header, length: extent, message: "$has only ${beats_text(extent, meter.den)} in ${meter.num}/${meter.den}" })
+    }
+}
+
+/// Whether measures have one length: not with free time, nor where staves have meters of their own.
+priv fn has_one_meter(d: Document, attributes: u64) -> bool {
+    let own = false
+    let marks = d.children(attributes)
+    while marks.next(d) is .Some(i) {
+        if !d.named(i, "time") { continue }
+        if d.child(i, "senza-misura") != 0 || own { return false }
+        own = true
+    }
+    true
+}
+
+/// Longer by more than what programs round lengths by.
+priv fn exceeds(a: ms_score.Fraction, b: ms_score.Fraction) -> bool { a.ticks() - b.ticks() > ROUNDING_TICKS }
+
+priv fn PartCheck.beat(c: PartCheck) -> i32 { if c.clock.meter.is_zero() { 4 } else { c.clock.meter.den } }
+
+/// Tells of a length that is missing or can't be known.
+priv fn PartCheck.check_length(mut c: PartCheck, d: Document, node: u64, what: str, mut found: Findings) {
+    let length = d.child(node, "duration")
+    if length == 0 { return found.warn(d, node, "$what without a <duration>") }
+    if integer_text(d, length, 0) <= 0 { return found.warn(d, length, "<duration>${d.text(length)}</duration> is no whole number above 0") }
+    if c.clock.divisions == 0 && !c.told_divisions {
+        c.told_divisions = true
+        found.warn(d, length, "a <duration> before any <divisions>, which say how many make a quarter")
+    }
+}
+
+/// Its rhythm, or none for one that is too large to go on.
+priv fn PartCheck.check_note(mut c: PartCheck, d: Document, node: u64, mut found: Findings) -> Option<Rhythm> {
+    let grace = d.child(node, "grace") != 0
+    let cue = d.child(node, "cue") != 0
+    let rest = d.child(node, "rest") != 0
+    if !grace && !cue { c.check_length(d, node, if rest { "a rest" } else { "a note" }, mut found) }
+    let ty = d.child(node, "type")
+    let known = ty == 0 || d.text(ty) == "maxima" || ms_score.DurationType.from_name(d.text(ty)).is_some()
+    if !known { found.warn(d, ty, "<type>${d.text(ty)}</type> is no length: whole, half, quarter, eighth, 16th, 32nd, ...") }
+    let r = try { rhythm(mut c.clock, d, node)? } catch { _ => return .None }
+    let given = d.number(node, "duration", 0)
+    if !grace && given > 0 && c.clock.divisions > 0 && r.written.is_valid() && known {
+        let means = r.written.fraction().mul(r.ratio)
+        let has = specified(c.clock, given) ?? return .None
+        let whole_bar = rest && (r.written.ty is .VWhole || r.length == has)
+        if !whole_bar && (means.ticks() - has.ticks()).abs() > ROUNDING_TICKS {
+            let dots = if r.written.dots == 0 { "" } else { " with ${count_text(r.written.dots.to_u64(), "dot")}" }
+            let triplet = if r.ratio == ms_score.Fraction.new(1, 1) { "" } else { " and ${r.ratio.den} in the time of ${r.ratio.num}" }
+            let right = means.mul_int(4 * c.clock.divisions).reduced()
+            let divisions = "<divisions>${c.clock.divisions}</divisions>"
+            let instead = if right.den == 1 { "with $divisions that is ${right.num}" } else { "$divisions is too coarse for it" }
+            found.warn(d, node, "<duration>$given</duration> doesn't go with <type>${d.text(ty)}</type>$dots$triplet: $instead")
+        }
+    }
+    let pitch = d.child(node, "pitch")
+    if pitch == 0 {
+        if !rest && d.child(node, "unpitched") == 0 { found.warn(d, node, "a note without <pitch>, <unpitched> or <rest/>") }
+        return .Some(r)
+    }
+    let step = d.value(pitch, "step")
+    let place = if step.len() == 1 { "CDEFGAB".find(step) ?? 7 } else { 7 }
+    if place == 7 {
+        found.warn(d, if d.child(pitch, "step") == 0 { pitch } else { d.child(pitch, "step") }, "a <pitch> needs a <step> from A to G, not \"$step\"")
+        return .Some(r)
+    }
+    let octave = d.number(pitch, "octave", -1)
+    if octave < 0 || octave > 9 {
+        found.warn(d, if d.child(pitch, "octave") == 0 { pitch } else { d.child(pitch, "octave") }, "a <pitch> needs an <octave> from 0 to 9, not \"${d.value(pitch, "octave")}\"")
+        return .Some(r)
+    }
+    let key = octave * 12 + STEPS[place] + d.number(pitch, "alter", 0)
+    let (start, stop, _) = tie_flags(d, node)
+    if stop { c.ties.end(key, node) }
+    if start != 0 { c.ties.start(key, node) }
+    c.note_slurs(d, node)
+    .Some(r)
+}
+
+priv fn PartCheck.note_slurs(mut c: PartCheck, d: Document, node: u64) {
+    let groups = d.children(node)
+    while groups.next(d) is .Some(g) {
+        if !d.named(g, "notations") { continue }
+        let marks = d.children(g)
+        while marks.next(d) is .Some(i) {
+            if !d.named(i, "slur") { continue }
+            let number = std.num.parse_i64(d.attr(i, "number")) ?? 1
+            match d.attr(i, "type") {
+                "start" => c.slurs.start(number, node)
+                "stop" => c.slurs.end(number, node)
+                _ => ()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- words
+
+/// Semitones above C of the steps, in the order of `CDEFGAB`.
+priv const STEPS: [i64; 7] = [0, 2, 4, 5, 7, 9, 11]
+
+priv const PITCHES: [str; 12] = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+
+priv fn pitch_text(key: i64) -> str {
+    let step = ((key % 12) + 12) % 12
+    "${PITCHES[step.to_u64()]}${(key - step) / 12}"
+}
+
+priv fn count_text(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+/// How many notes of the value `beat` a length is: `5 beats`, `2 1/2 beats`.
+priv fn beats_text(length: ms_score.Fraction, beat: i32) -> str {
+    let n = length.mul(ms_score.Fraction.new(beat, 1)).reduced()
+    let whole = n.num / n.den
+    let left = n.num % n.den
+    if left == 0 { return count_text(whole.to_u64(), "beat") }
+    if whole == 0 { "$left/${n.den} beat" } else { "$whole $left/${n.den} beats" }
+}
