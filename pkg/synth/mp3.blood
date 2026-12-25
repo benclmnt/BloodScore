@@ -197,6 +197,29 @@ priv fn LayerFormat.stereo_factors(f: LayerFormat, strong: Spectrum, energy: f64
     (1.0 - (0.5 - 0.15 * dark) * pressure, 0.25 * (1.0 + dark * (1.0 + dense)))
 }
 
+// At more than two bits per retained line, broadband sound can use
+// the upper octave (8–16 kHz) even when the fundamentals dominate.
+// Decide for the whole frame: weights must use the same units on both
+// channels and both granules. Ignore treble more than 60 dB down.
+priv fn LayerEncoder.broadband(e: LayerEncoder, f: LayerFormat, density: f64, power: f64) -> bool {
+    if f.rate < 44100 || density <= 2.0 || power == 0.0 { return false }
+    let edge = 8000 * 1152 / f.rate
+    let treble = 0.0
+    for s in e.channels {
+        for k in edge..f.cutoff { treble += s.bins[k] * s.bins[k] }
+    }
+    treble > power * 1e-6
+}
+
+priv fn Spectrum.breadth(s: Spectrum, cutoff: u64) -> f64 {
+    // Same fourth-root amplitude law as for a single tone, but count
+    // each occupied line separately so a wide noise band outweighs a
+    // narrow peak of equal power.
+    let weight = 0.0
+    for k in 0..cutoff { weight += s.bins[k].abs().sqrt().sqrt() }
+    weight
+}
+
 priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], mut out: LayerBits) {
     let ms = e.analyze(f, stereo)
     let padding = e.lag < f.fraction
@@ -208,15 +231,14 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     // main_data_begin, private_bits and (MPEG-1 only) scfsi
     out.put(e.reserve, if f.mpeg1 { 9 } else { 8 })
     out.put(0, if f.mpeg1 { 11 } else { 2 })
-    // Bits per retained spectral line. At high density the unshaped
-    // quantizer already resolves quiet harmonics; save the part2 bits.
-    // At 8 kHz there is little treble to protect in the first place.
+    // Bits per retained spectral line, before borrowing from the reservoir.
     let density = (size - f.side).to_f64() * 8.0 / (e.channels.len() * f.cutoff).to_f64()
     let pressure = std.num.clamp((2.75 - density) / 1.35, 0.0, 1.0)
     let weights: [f64; 4] = [0.0; 4]
     let slopes: [f64; 4] = [0.0; 4]
     let power: [f64; 4] = [0.0; 4]
     let activity = 0.0
+    let total_power = 0.0
     for i in 0..e.channels.len() {
         let energy = 0.0
         for k in 0..f.cutoff {
@@ -226,8 +248,18 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
             activity += weighted * weighted
         }
         power[i] = energy
-        weights[i] = energy.sqrt().sqrt().sqrt()
-        slopes[i] = 0.25 * pressure * f.masking(e.channels[i], energy)
+        total_power += energy
+    }
+    let wide = e.broadband(f, density, total_power)
+    for i in 0..e.channels.len() {
+        if wide {
+            // Keep at least one scalefactor step per 48 dB of masking.
+            slopes[i] = 0.25 * std.num.max(pressure, 0.25)
+            weights[i] = e.channels[i].breadth(f.cutoff)
+        } else {
+            weights[i] = power[i].sqrt().sqrt().sqrt()
+            slopes[i] = 0.25 * pressure * f.masking(e.channels[i], power[i])
+        }
     }
     if ms {
         // Favour the common signal under bit pressure. For anti-phase
@@ -236,7 +268,9 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
             let mid = 2 * gr
             let weak = if weights[mid] < weights[mid+1] { mid } else { mid + 1 }
             let strong = weak ^ 1
-            let (share, slope) = f.stereo_factors(e.channels[strong], power[strong], pressure)
+            // A diffuse stereo tail occupies many lines even at very
+            // low power. Retain a preference for the stronger signal.
+            let (share, slope): (f64, f64) = if wide { (0.6, 0.25) } else { f.stereo_factors(e.channels[strong], power[strong], pressure) }
             weights[weak] *= share
             slopes[weak] *= slope
         }
@@ -318,6 +352,21 @@ pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions,
         if !go(converter.progress(frames, (i+1) * f.frame), frames) { fail Error.Stopped }
     }
     std.bytes.Bytes.into_vec(move out.bytes)
+}
+
+test "Mp3Encoder counts spectral breadth only with usable treble and enough bits" {
+    let f = layer_format(44100, 256)?
+    let encoder = LayerEncoder.new(f)
+    encoder.channels[0].bins[10] = -4.0
+    assert encoder.channels[0].breadth(f.cutoff) == 2.0f64.sqrt()
+    assert !encoder.broadband(f, 3.0, 16.0)
+    // Equal energy spread across 16 lines in the other granule.
+    for k in 210..226 { encoder.channels[3].bins[k] = 1.0 }
+    assert encoder.channels[3].breadth(f.cutoff) == 16.0
+    assert encoder.broadband(f, 3.0, 32.0)
+    assert !encoder.broadband(f, 2.0, 32.0)
+    for k in 210..226 { encoder.channels[3].bins[k] = 0.0001 }
+    assert !encoder.broadband(f, 3.0, 16.00000016)
 }
 
 test "Mp3Encoder shares bits with a weak stereo channel under a dark chord" {
