@@ -93,6 +93,7 @@ X
   echo "</array><key>CFBundleDocumentTypes</key><array>"
   opens "MuseScore File" 1 mscz; opens "MuseScore Uncompressed File" 1 mscx
   left=" ${exts// /  } "; left="${left/ mscz / }"; left="${left/ mscx / }"
+  named "MuseScore Backup File" "mscz~"
   named "Uncompressed MusicXML File" musicxml xml
   named "Compressed MusicXML File" mxl
   named "MEI File" mei
@@ -109,6 +110,8 @@ X
   named "PowerTab File" ptb
   named "TablEdit File" tef
   [ -z "${left// /}" ] || opens "Music Score" "" $left
+  # These go into the folder for them.
+  opens "Soundfont SF2" "" sf2; opens "Soundfont SF3" "" sf3
   echo "</array></dict></plist>"
 } > "$new/Contents/Info.plist"
 plutil -lint -s "$new/Contents/Info.plist"
