@@ -8,5 +8,5 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 clang -O2 -fno-omit-frame-pointer -dynamiclib "$ROOT/tools/stacks.c" -o "$TMP/stacks.dylib"
-STACKS_OUT="$TMP/stacks" DYLD_INSERT_LIBRARIES="$TMP/stacks.dylib" "$@" >/dev/null
+STACKS_OUT="$TMP/stacks" DYLD_INSERT_LIBRARIES="$TMP/stacks.dylib" "$@" >/dev/null || echo "exit status $?" >&2
 python3 -I "$ROOT/tools/stacks.py" "$1" "$TMP/stacks"
