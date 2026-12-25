@@ -22,3 +22,6 @@ if cmp -s "$work/welcome-104.png" "$work/welcome-138.png" || cmp -s "$work/welco
   exit 1
 fi
 cp "$work"/welcome-*.png out/
+# A score that can't be read counts here too.
+echo junk > "$work/bad.mscz"
+! HOME="$work/home" app/studio/studio --shot "$work/bad.png" --do show-welcome "$work/bad.mscz" 2>/dev/null
