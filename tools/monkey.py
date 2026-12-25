@@ -98,7 +98,7 @@ def between(steps, seed, score):
         if r.random() < .25:
             out.append(r.choice([f'press/{point()}', f'carry/{r.randrange(24)}/{r.randrange(12)}/{point()}', f'{r.choice(["shift-", "cmd-shift-"])}press/{point()}']))
             for _ in range(r.randrange(1, 5)):
-                out.append(r.choice([f'drag-to/{point()}', f'drag-to/{point()}', f'tab/{r.randrange(4)}', f'open/{r.choice(score)}', 'action://notation/undo']))
+                out.append(r.choice([f'drag-to/{point()}', f'drag-to/{point()}', f'tab/{r.randrange(4)}', f'open/{r.choice(score)}', 'file-close', 'action://notation/undo']))
             # The window is drawn after the last step only, so some runs end during a drag.
             if r.random() < .15:
                 return out
