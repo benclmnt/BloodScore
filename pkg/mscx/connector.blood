@@ -125,11 +125,12 @@ priv struct Address {
     priv grace: i32
 }
 
-priv fn address(p: Location, d: Location) -> Address {
-    let f = p.fraction.add(d.fraction).reduced()
+priv fn address(p: Location, d: Location) -> Option<Address> {
+    let sum = p.fraction.checked_add(d.fraction) ?? return .None
+    let f = sum.reduced()
     let staff = p.staff.to_i64() + d.staff.to_i64()
-    Address { bar: p.measure.to_i64() + d.measure.to_i64(), track: staff * ms_score.VOICES.to_i64() + p.voice.to_i64() + d.voice.to_i64(),
-        num: f.num, den: f.den, note: p.note.to_i64() + d.note.to_i64(), grace: d.grace }
+    .Some(Address { bar: p.measure.to_i64() + d.measure.to_i64(), track: staff * ms_score.VOICES.to_i64() + p.voice.to_i64() + d.voice.to_i64(),
+        num: f.num, den: f.den, note: p.note.to_i64() + d.note.to_i64(), grace: d.grace })
 }
 
 @derive(Eq, Hash)
@@ -145,10 +146,10 @@ priv fn connector_place(s: ms_score.Score, c: Connector) -> Option<Location> {
     if s.kind(c.receiver) == .Measure { .Some(place(s, c.receiver, c.track, c.offset)) } else { item_place(s, c.receiver, c.track) }
 }
 
-priv fn endpoint_key(s: ms_score.Score, c: Connector) -> Option<SpanKey> {
+priv fn endpoint_key(r: Reader, s: ms_score.Score, c: Connector) -> Option<SpanKey> fails { Error } {
     let p = connector_place(s, c) ?? return .None
-    let here = address(p, Location { grace: p.grace })
-    let there = address(p, c.delta)
+    let here = address(p, Location { grace: p.grace }) ?? fail r.invalid()
+    let there = address(p, c.delta) ?? fail r.invalid()
     let ty = c.kind.index().to_u16()
     if c.id.ok() { .Some(SpanKey { ty, start: here, end: there }) }
     else { .Some(SpanKey { ty, start: there, end: here }) }
@@ -157,7 +158,8 @@ priv fn endpoint_key(s: ms_score.Score, c: Connector) -> Option<SpanKey> {
 // ConnectorInfoReader::addToScore. Match both directions, so an unrelated
 // note at the same time cannot steal a tie. File order is staff-major; the
 // destination can have appeared before the start, even in another voice.
-priv fn connect_spanners(mut s: ms_score.Score, connectors: [Connector]) {
+priv fn connect_spanners(mut s: ms_score.Score, r: Reader) fails { Error } {
+    let connectors = r.connectors.view_of()
     if connectors.len() == 0 { return }
     // ReadContext::addConnectorInfo inserts a line as soon as the second
     // endpoint arrives. This breaks equal-start ties in SpannerMap. Several
@@ -167,7 +169,7 @@ priv fn connect_spanners(mut s: ms_score.Score, connectors: [Connector]) {
     let done: Vec<bool> = [false for _ in 0..connectors.len()]
     for i in 0..connectors.len() {
         let c = connectors[i]
-        let .Some(key) = endpoint_key(s, c) else { continue }
+        let .Some(key) = endpoint_key(r, s, c)? else { continue }
         let .Some((head, tail)) = pending.remove(key) else {
             pending.insert(move key, (i, i))
             continue
@@ -223,7 +225,7 @@ priv fn reconnect(mut s: ms_score.Score, connectors: [Connector], left: [u64]) {
             if from.kind != to.kind || !from.id.ok() || to.id.ok() { continue }
             let .Some(p) = places[a] else { continue }
             let .Some(q) = places[b] else { continue }
-            if from.delta.faces(to.delta, q.grace) { pairs.push(Pair { off: miss(p, from.delta, q), from: a, to: b }) }
+            if from.delta.faces(to.delta, q.grace) && miss(p, from.delta, q) is .Some(off) { pairs.push(Pair { off, from: a, to: b }) }
         }
     }
     pairs.sort_by { a, b => a.off.cmp(b.off) }
@@ -251,22 +253,24 @@ priv fn Location.faces(d: Location, back: Location, grace: i32) -> bool {
 }
 
 /// How far `to` is from where the line from `p` should end (`distance` in dom/connector.cpp).
-priv fn miss(p: Location, d: Location, to: Location) -> i64 {
-    let gap = p.fraction.add(d.fraction).sub(to.fraction).reduced()
+priv fn miss(p: Location, d: Location, to: Location) -> Option<i64> {
+    let target = p.fraction.checked_add(d.fraction) ?? return .None
+    let gap = target.checked_add(to.fraction.neg()) ?? return .None
     let ticks = (gap.num.to_i64() * 1000 / gap.den.to_i64()).abs() + 10000 * (p.measure + d.measure - to.measure).to_i64().abs()
     let voices = ms_score.VOICES.to_i64()
     let tracks = ((p.staff + d.staff - to.staff).to_i64() * voices + (p.voice + d.voice - to.voice).to_i64()).abs()
-    1000 * ticks + 100 * tracks + 10 * (p.note + d.note - to.note).to_i64().abs() + (d.grace - to.grace).to_i64().abs()
+    .Some(1000 * ticks + 100 * tracks + 10 * (p.note + d.note - to.note).to_i64().abs() + (d.grace - to.grace).to_i64().abs())
 }
 
 /// Gives a line its ends. Call `sort_spanners` when all are bound: this only appends to `Score.spanners`.
 priv fn bind_span(mut s: ms_score.Score, id: ms_score.ItemId, from: ms_score.ItemId, offset: ms_score.Fraction,
                   to: ms_score.ItemId, offset2: ms_score.Fraction, track2: u64) {
-    let start = s.tick(from).add(offset).reduced()
-    let end = s.tick(to).add(offset2).reduced()
+    let start = (s.tick(from).checked_add(offset) ?? return).reduced()
+    let end = (s.tick(to).checked_add(offset2) ?? return).reduced()
     if end < start { return }
     let kind = s.kind(id)
-    let sp = ms_score.Spanner { tick: start, ticks: end.sub(start).reduced(), track2: (if kind.crosses_staves() { track2 } else { s.track(id) }).to_u16() }
+    let length = end.checked_add(start.neg()) ?? return
+    let sp = ms_score.Spanner { tick: start, ticks: length.reduced(), track2: (if kind.crosses_staves() { track2 } else { s.track(id) }).to_u16() }
     if s.kind(from) == .Measure {
         if s.kind(to) != .Measure { return }
         // A measure receiver gives the line its ticks, not its anchor.
