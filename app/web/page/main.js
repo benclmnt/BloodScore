@@ -3,6 +3,7 @@
 import { makeInk } from './ink.js'
 import { makePainter } from './paint.js'
 import { makeMenus, ask } from './menus.js'
+import { makeSound, pieceName } from './sound.js'
 
 const $ = id => document.getElementById(id)
 const encode = text => new TextEncoder().encode(text)
@@ -14,7 +15,7 @@ const NEVER = 0xffffffffffffffffn
 // What the first page needs; other files are fetched when they are read.
 const FIRST = ['Edwin-Roman.otf', 'Edwin-Bold.otf', 'Edwin-Italic.otf', 'Edwin-BdIta.otf', 'Leland.otf', 'LelandText.otf', 'Bravura.otf']
   .map(f => `fonts/${f}`).concat('assets/MusescoreIcon.ttf')
-const SETTINGS = 'bloodscore.settings', OWN = '/files/'
+const SETTINGS = 'bloodscore.settings', OPENED = '/opened/', SAVED = '/saved/', BANK = '/app/sound/MS Basic.sf3'
 const EV = { resize: 2, move: 3, down: 4, up: 5, scroll: 6, key: 7, text: 8, blur: 12, focus: 13, mods: 14, keyUp: 18 }
 const MSG = { action: 1, save: 3, alert: 4, zoom: 5, open: 6, pick: 7, mods: 10, chosen: 12, drop: 13, night: 14 }
 const KEYS = {
@@ -58,19 +59,35 @@ function read(path) {
   return bytes
 }
 // The app reads files while it runs, so this can't wait for `fetch`.
-function fetchNow(path) {
+function getNow(name) {
   const ask = new XMLHttpRequest()
-  ask.open('GET', path.replace('/app/', ''), false)
+  ask.open('GET', name, false)
   ask.overrideMimeType('text/plain; charset=x-user-defined')
   try { ask.send() } catch { return }
-  if (ask.status === 200) put(path, Uint8Array.from(ask.responseText, c => c.charCodeAt(0) & 255))
+  return ask.status === 200 ? Uint8Array.from(ask.responseText, c => c.charCodeAt(0) & 255) : undefined
 }
-const granted = new Set()   // what the visitor saves: each time it is written, it is downloaded
+function fetchNow(path) {
+  if (path !== BANK) {
+    const bytes = getNow(path.replace('/app/', ''))
+    return bytes && put(path, bytes)
+  }
+  // All of the sound bank, which only exporting sound needs.
+  const all = new Uint8Array(sound.size)
+  for (let at = 0, i = 0; at < all.length; i++) {
+    const bytes = getNow(pieceName(i))
+    if (!bytes) return
+    all.set(bytes, at)
+    at += bytes.length
+  }
+  put(path, all)
+}
+// What the app writes where the visitor's files are is downloaded; its own copies for an accident stay here.
+const isTheirs = path => (path.startsWith(OPENED) || path.startsWith(SAVED)) && !path.slice(path.lastIndexOf('/')).startsWith('/.') && !path.includes('autosave')
 function wrote(path) {
   if (path.endsWith('/studio.json')) {
     try { localStorage.setItem(SETTINGS, utf8.decode(read(path))) } catch {}
   }
-  if (!granted.has(path)) return
+  if (!isTheirs(path)) return
   const link = document.createElement('a')
   link.href = URL.createObjectURL(new Blob([read(path)]))
   link.download = path.slice(path.lastIndexOf('/') + 1)
@@ -79,8 +96,8 @@ function wrote(path) {
 }
 async function take(list, kind, head = []) {
   for (const f of list) {
-    put(OWN + f.name, new Uint8Array(await f.arrayBuffer()))
-    post(kind, [...head, ...encode(OWN + f.name)])
+    put(OPENED + f.name, new Uint8Array(await f.arrayBuffer()))
+    post(kind, [...head, ...encode(OPENED + f.name)])
   }
 }
 
@@ -117,6 +134,7 @@ function soon() {
 function turn() {
   frame = 0
   const next = guard(() => wasm.web_frame(files, page, nanos()))
+  sound?.pump()
   if (next === undefined) return
   const at = BigInt.asUintN(64, next)
   if (at === 0n) soon()
@@ -130,7 +148,7 @@ function send(kind, mods = 0, a = 0, b = 0) {
 // ---- the window ----
 
 const canvas = $('window'), typing = $('typing')
-let painter, ink, menus, clipboard = '', inField = false
+let painter, ink, menus, sound, clipboard = '', inField = false
 const FAMILIES = new Map()   // the faces that are loaded, by the path of their file
 
 async function face(name, bytes) {
@@ -218,8 +236,7 @@ const imports = () => ({
   studio_save_panel(p, n, q, m, tag) {
     // Browsers ask where downloads go, or have one place for them.
     const name = textAt(p, n).split('/').pop() || 'Untitled', types = textAt(q, m).split(' ')
-    const path = OWN + (types.some(t => name.endsWith(`.${t}`)) ? name : `${name}.${types[0]}`)
-    granted.add(path)
+    const path = SAVED + (types.some(t => name.endsWith(`.${t}`)) ? name : `${name}.${types[0]}`)
     setTimeout(() => post(MSG.save, [Number(tag), ...encode(path)]))
   },
   studio_print: () => 0n,
@@ -236,7 +253,10 @@ const imports = () => ({
   studio_full_screen: () => fullScreen(),
   studio_midi: () => {},
   studio_midi_out: () => {},
-  studio_sound_played: () => 0n,
+  studio_sound_cut: (turn, on) => sound.imports.studio_sound_cut(turn, on),
+  studio_sound_write: (p, n) => sound.imports.studio_sound_write(p, n),
+  studio_sound_tell: () => 1,   // no MIDI
+  studio_sound_played: turn => sound?.imports.studio_sound_played(turn) ?? 0n,
 })
 const fullScreen = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.()
 
@@ -379,12 +399,18 @@ async function start() {
   for (const name of later) lend([encode(`/app/${name}`)], (p, n) => wasm.web_name(files, p, n))
   const settings = localStorage.getItem(SETTINGS)
   if (settings) put('./Library/Application Support/BloodScore/studio.json', encode(settings))
-  const path = OWN + score.split('/').pop()
+  const path = OPENED + score.split('/').pop()
   put(path, bytes)
   const scale = window.devicePixelRatio || 1
   painter.resize(canvas.clientWidth, canvas.clientHeight, scale)
   page = guard(() => lend([encode(path)], (p, n) => wasm.web_open(files, canvas.clientWidth, canvas.clientHeight, scale, p, n)))
   if (!page) return
+  sound = makeSound({ wasm, files, page: () => page, lend, guard, awake: soon, tell: done => {
+    $('loading').hidden = done >= 1
+    $('loading').textContent = `Loading the instruments… ${Math.round(done * 100)}%`
+  } })
+  fetched('sound/size').then(r => r.text()).then(n => { sound.bank(Number(n)); lend([encode(BANK)], (p, n) => wasm.web_name(files, p, n)) }, () => console.info('no sound bank'))
+  for (const kind of ['pointerdown', 'keydown']) window.addEventListener(kind, sound.open, { capture: true })
   listen()
   soon()
   // What the dialogs show, while there is time.
