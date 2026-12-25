@@ -39,7 +39,7 @@ icon() { # SVG, name
   done
   iconutil -c icns "$set" -o "$res/$2.icns"
 }
-icon app/studio/icon.svg AppIcon
+cp design/logo/fortissimo/AppIcon.icns "$res/AppIcon.icns"
 icon app/studio/document.svg Document
 version="$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/studio/state.blood)"
 [ -n "$version" ] || { echo "app.sh: no VERSION in app/studio/state.blood" >&2; exit 1; }

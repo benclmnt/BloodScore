@@ -4,7 +4,7 @@ import {render,png} from '../chrome.mjs';
 import {writeFileSync} from 'node:fs';
 const dir='app/studio/assets/intro';
 await render('design/intro/prototype.html',async ev=>{
-  const {names,frames}=await ev(`document.fonts.ready.then(()=>{
+  const {names,frames}=await ev(`prepared.then(()=>{
     cancelAnimationFrame(frame);return {names:Object.keys(layers),frames:Array.from({length:1+Math.round(duration*60)},(_,i)=>pose(i/60))}
   })`);
   const poses=Buffer.alloc(frames.length*12*10);
