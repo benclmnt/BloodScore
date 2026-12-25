@@ -55,7 +55,9 @@ def kern_pairs(font):
     # only; the italic faces have both tables and must not kern twice.
     if not pairs and 'kern' in font:
         for table in font['kern'].kernTables:
-            if table.format == 0 and table.coverage == 1:
+            # Apple v1 uses a vertical bit, Microsoft v0 a horizontal
+            # bit. Neither cross-stream nor variation pairs belong here.
+            if table.format == 0 and table.coverage == (0 if table.apple else 1):
                 for pair, value in table.kernTable.items():
                     pairs[pair] = pairs.get(pair, 0) + value
     gid = font.getGlyphID
@@ -713,7 +715,7 @@ def track_interpolation(track):
     yield f'return {float(track[-1][1])}'
 
 
-def fallback_metrics(pack, postscript):
+def fallback_metrics(pack, western_faces):
     """CoreText substitutes invisible controls too. Capture only the line
     metrics and bearings needed by QFontEngineMulti, never system outlines.
     Probe Edwin's four real faces; for SHY use MuseJazz Text, which lacks it.
@@ -785,14 +787,14 @@ def fallback_metrics(pack, postscript):
     # Studio's Western fallback can cover the invisible glyph in the
     # same run as both neighbours. CoreText also maps U+FEFF, even
     # though it is missing from the file's Unicode cmap.
-    engines = [i for i, name in enumerate(postscript) if name in ('Helvetica', 'Helvetica-Bold', 'Helvetica-Oblique', 'Helvetica-BoldOblique')]
     shared = []
     for key, codes in control_rows.items():
         supported, = {raw.supportsCharacter(c) for raw in helvetica for c in codes}
         if supported:
             shared.append(key)
-    lines += ['priv fn western_control(index: u8, control: u8) -> bool {',
-              '    (index is ' + ' | '.join(map(str, engines)) + ') && (control is ' + ' | '.join(map(str, shared)) + ')', '}']
+    lines += ['priv fn western_fallback(index: u8) -> bool { index is ' + ' | '.join(map(str, western_faces)) + ' }',
+              'priv fn western_control(index: u8, control: u8) -> bool {',
+              '    western_fallback(index) && (control is ' + ' | '.join(map(str, shared)) + ')', '}']
     groups = defaultdict(list)
     for code in [*range(0x2000, 0x200b), 0x202f, 0x205f]:
         groups[blank(helvetica, code)].append(code)
@@ -1070,6 +1072,8 @@ def generate(module, fonts, pack, signed):
     fallback_pairs = []
     fallback_marks = {}
     fallback_stacking = []
+    western_faces = []
+    fallback_kern = {}
     hebrew_context = defaultdict(list)
     arabic_forms = {}
     arabic_kern = {}
@@ -1302,7 +1306,10 @@ def generate(module, fonts, pack, signed):
         decompose.update(decompositions(cmap))
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         combining.update(classes_for_face)
-        kern, consume = kern_pairs(font) if not fallback or korean_ui or postscript[-1] == HEBREW_UI else ([], set())
+        western = file.name == 'Helvetica.ttc'
+        if western:
+            western_faces.append(ident)
+        kern, consume = kern_pairs(font) if not fallback or western or korean_ui or postscript[-1] == HEBREW_UI else ([], set())
         liga = {} if fallback else ligatures(font, cmap)
         entries = sorted(cmap.items())
         # Additional glyphs not directly encoded in the font, e.g. Edwin f_f_i.
@@ -1485,8 +1492,11 @@ def generate(module, fonts, pack, signed):
                 sizes.append(signed(raw.underlinePosition(), 3, 64) + pack(round(raw.lineThickness() * 64), 3))
             size_decorations[ident] = ''.join(sizes)
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
-        if korean_ui:
-            lines.append(f'priv const UI_KOREAN_GLYPHS: u64 = {len(entries)}')
+        # Ordinary pair lookups in an outline engine use its own glyph
+        # count to locate the packed rows, including a borrowed text face.
+        if korean_ui or western or (ident in substitutions.values() and kern):
+            assert not consume
+            fallback_kern[ident] = len(entries)
         if postscript[-1] == HEBREW_UI:
             lines.append(f'priv const UI_HEBREW_GLYPHS: u64 = {len(entries)}')
             # SF Hebrew's RTL pairs apply XPlacement = XAdvance;
@@ -1571,6 +1581,10 @@ def generate(module, fonts, pack, signed):
     for ident, offset in fallback_marks.items():
         lines.append(f'        {ident} => {offset},')
     lines += ['        _ => 0', '    }', '}']
+    lines += ['priv fn fallback_kern_glyphs(index: u8) -> u64 {', '    match index {']
+    for ident, count in fallback_kern.items():
+        lines.append(f'        {ident} => {count},')
+    lines += ['        _ => 0', '    }', '}']
     stack = ' | '.join(map(str, fallback_stacking))
     lines.append(f'priv fn fallback_stacking(index: u8) -> bool {{ index is {stack} }}')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
@@ -1618,7 +1632,7 @@ def generate(module, fonts, pack, signed):
         lines.append(f'        {hex(code)} => {target},')
     lines += ['        _ => 0', '    }', '}']
     lines += alpha_rounding()
-    lines += fallback_metrics(pack, postscript)
+    lines += fallback_metrics(pack, western_faces)
     lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     lines += script_runs(bidi_codes, pack)
