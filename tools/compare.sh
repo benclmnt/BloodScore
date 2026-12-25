@@ -74,7 +74,7 @@ outputs() {
     rest="${f#"$1/$2"}"
     case "$FMT" in
       svg|png) [[ "$rest" =~ ^-[0-9]+\.$FMT$ ]] || continue ;;
-      *) [[ "$rest" =~ ^\.[a-z]+$ ]] || continue ;;
+      *) [[ "$rest" =~ ^\.[a-z][a-z0-9]*$ ]] || continue ;;
     esac
     [ -s "$f" ] && echo "$f"
   done

@@ -1,0 +1,211 @@
+namespace ms_synth
+
+// Layer III writes MSB first. Keep the partial byte between channels, not
+// between frames: main_data_begin is always zero (no bit reservoir).
+struct LayerBits {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: u64 = 0
+    count: u64 = 0
+}
+
+fn LayerBits.put(mut b: LayerBits, value: u64, width: u64) {
+    b.pending = (b.pending << width) | value
+    b.count += width
+    while b.count >= 8 {
+        b.count -= 8
+        b.bytes.push_byte((b.pending >> b.count).to_u8())
+        b.pending &= (1u64 << b.count) - 1
+    }
+}
+
+priv struct Allocation {
+    gain: u64 = 0
+    bits: u64 = 0
+    end: u64 = 0
+    big: u64 = 0
+    r0: u64 = 0
+    r1: u64 = 0
+    limits: [u64; 3] = [0; 3]
+    tables: [u64; 3] = [0; 3]
+    count1: u64 = 0
+}
+
+struct Spectrum {
+    bins: [f64; 576] = [0.0; 576]
+    priv magnitudes: [f64; 576] = [0.0; 576]
+    priv ix: [u64; 576] = [0; 576]
+    priv layout: Allocation = Allocation {}
+}
+
+priv fn pair_code(table: u64, x: u64, y: u64) -> u64 {
+    MP3_START[table].to_u64() + std.num.min(x, 15) * MP3_WIDTH[table].to_u64() + std.num.min(y, 15)
+}
+
+// Only compare books with the smallest sufficient alphabet. For escapes,
+// try both bases (16 and 24) at their smallest sufficient linbits.
+priv fn best_book(data: [u64]) -> (u64, u64) {
+    let peak: u64 = 0
+    let overhead: u64 = 0
+    let escapes: u64 = 0
+    for x in data {
+        peak = std.num.max(peak, x)
+        if x > 0 { overhead += 1 }
+        if x >= 15 { escapes += 1 }
+    }
+    if peak == 0 { return (0, 0) }
+    let (first, last): (u64, u64) = match peak {
+        1 => (1, 1)
+        2 => (2, 3)
+        3 => (5, 6)
+        4 | 5 => (7, 9)
+        6 | 7 => (10, 12)
+        _ => if peak <= 15 { (13, 15) } else { (16, 31) }
+    }
+    let best = std.u64.MAX
+    let selected: u64 = 0
+    for table in first..=last {
+        if table == 14 { continue }
+        let extra = MP3_EXTRA[table].to_u64()
+        if extra > 0 {
+            if peak >= 15 + (1u64 << extra) { continue }
+            if table != 16 && table != 24 && peak < 15 + (1u64 << MP3_EXTRA[table - 1].to_u64()) { continue }
+        }
+        let cost = overhead + escapes * extra
+        for i in 0..(data.len() / 2) {
+            cost += MP3_LENGTH[pair_code(table, data[2 * i], data[2 * i + 1])].to_u64()
+        }
+        if cost < best { best = cost; selected = table }
+    }
+    (selected, best)
+}
+
+priv fn quad(data: [u64], i: u64) -> u64 {
+    8 * data[i] + 4 * data[i + 1] + 2 * data[i + 2] + data[i + 3]
+}
+
+// takehiro.c subdv_table: number of scalefactor bands minus one in each
+// of the first two big_values regions, indexed by occupied band count.
+priv const REGION0: [u64; 23] = [0,0,0,0,0,0,1,1,1,2,2,2,3,3,3,4,4,4,5,5,5,6,6]
+priv const REGION1: [u64; 23] = [0,0,0,0,0,1,1,1,2,2,3,3,4,4,4,5,5,6,6,6,7,7,7]
+
+priv fn Spectrum.try_gain(mut s: Spectrum, gain: u64, bands: [u16]) -> Allocation {
+    let multiplier = std.f64.pow(2.0, (210.0 - gain.to_f64()) * 0.1875)
+    let a = Allocation { gain }
+    for i in 0..576 {
+        let q = s.magnitudes[i] * multiplier + 0.4054
+        if q >= 8207.0 { return Allocation { bits: std.u64.MAX } }
+        s.ix[i] = q.to_u64()
+        if s.ix[i] != 0 { a.end = 2 * (i / 2 + 1) }
+    }
+    a.big = a.end
+    let fixed: u64 = 0
+    while a.big >= 4 {
+        let i = a.big - 4
+        if (s.ix[i] | s.ix[i + 1] | s.ix[i + 2] | s.ix[i + 3]) > 1 { break }
+        let v = quad(s.ix, i)
+        let signs = s.ix[i] + s.ix[i + 1] + s.ix[i + 2] + s.ix[i + 3]
+        a.bits += MP3_LENGTH[MP3_START[32].to_u64() + v].to_u64() + signs
+        fixed += 4 + signs
+        a.big = i
+    }
+    if fixed < a.bits { a.bits = fixed; a.count1 = 1 }
+    let n: u64 = 0
+    while bands[n].to_u64() < a.big { n += 1 }
+    a.r0 = REGION0[n]
+    a.r1 = REGION1[n]
+    a.limits = [std.num.min(a.big, bands[a.r0 + 1].to_u64()), std.num.min(a.big, bands[a.r0 + a.r1 + 2].to_u64()), a.big]
+    let start: u64 = 0
+    for r in 0..3 {
+        let (table, bits) = best_book(s.ix[start..a.limits[r]])
+        a.tables[r] = table
+        a.bits += bits
+        start = a.limits[r]
+    }
+    a
+}
+
+// Search for the finest global step whose Huffman data fits this channel.
+// With zero scalefac_compress the long blocks need no part2 payload.
+fn Spectrum.allocate(mut s: Spectrum, bands: [u16], budget: u64) -> u64 {
+    for i in 0..576 {
+        let x = s.bins[i].abs()
+        s.magnitudes[i] = (x * x.sqrt()).sqrt()
+    }
+    let lo: u64 = 0
+    let hi: u64 = 255
+    while lo < hi {
+        let gain = (lo + hi) / 2
+        if s.try_gain(gain, bands).bits > budget { lo = gain + 1 } else { hi = gain }
+    }
+    let chosen = s.try_gain(lo, bands)
+    s.layout = move chosen
+    s.layout.bits
+}
+
+fn Spectrum.side(s: Spectrum, mut stream: LayerBits, mpeg1: bool) {
+    s.layout.side(mut stream, mpeg1)
+}
+
+priv fn Allocation.side(a: Allocation, mut stream: LayerBits, mpeg1: bool) {
+    stream.put(a.bits, 12)
+    stream.put(a.big / 2, 9)
+    stream.put(a.gain, 8)
+    stream.put(0, if mpeg1 { 4 } else { 9 })
+    stream.put(0, 1) // window_switching_flag
+    for book in a.tables { stream.put(book, 5) }
+    stream.put(a.r0, 4)
+    stream.put(a.r1, 3)
+    if mpeg1 { stream.put(0, 1) } // preflag
+    stream.put(0, 1) // scalefac_scale
+    stream.put(a.count1, 1)
+}
+
+priv fn Spectrum.write_value(s: Spectrum, mut stream: LayerBits, i: u64, extra: u64) {
+    if s.ix[i] >= 15 && extra > 0 { stream.put(s.ix[i] - 15, extra) }
+    if s.ix[i] != 0 { stream.put(if s.bins[i] < 0.0 { 1 } else { 0 }, 1) }
+}
+
+fn Spectrum.write_data(s: Spectrum, mut stream: LayerBits) {
+    let i: u64 = 0
+    for r in 0..3 {
+        let book = s.layout.tables[r]
+        if book == 0 { i = s.layout.limits[r]; continue }
+        let extra = MP3_EXTRA[book].to_u64()
+        while i < s.layout.limits[r] {
+            let code = pair_code(book, s.ix[i], s.ix[i + 1])
+            stream.put(MP3_CODE[code].to_u64(), MP3_LENGTH[code].to_u64())
+            s.write_value(mut stream, i, extra)
+            s.write_value(mut stream, i + 1, extra)
+            i += 2
+        }
+    }
+    while i < s.layout.end {
+        let code = MP3_START[32 + s.layout.count1].to_u64() + quad(s.ix, i)
+        stream.put(MP3_CODE[code].to_u64(), MP3_LENGTH[code].to_u64())
+        for j in i..(i + 4) { s.write_value(mut stream, j, 0) }
+        i += 4
+    }
+}
+
+test "Layer III escaped pairs and count1 signs agree with the coded bit budget" {
+    let s = Spectrum {}
+    let bands = MP3_BANDS[69..92]
+    let peaks: [u64; 10] = [1,2,3,5,7,15,16,78,1024,8206]
+    for peak in peaks {
+        s.magnitudes[0] = peak.to_f64()
+        s.magnitudes[1] = peak.to_f64()
+        s.bins[1] = -1.0
+        s.magnitudes[45] = 1.0
+        s.bins[45] = -1.0
+        let layout = s.try_gain(210, bands)
+        s.layout = move layout
+        assert s.ix[0] == peak && s.layout.end == 46 && s.layout.big == 2
+        let out = LayerBits {}
+        s.write_data(mut out)
+        assert out.bytes.len() * 8 + out.count == s.layout.bits
+        // Final quad 0001 is code 0101 in book 32 followed by the sign.
+        assert s.layout.count1 == 0
+        let tail = (out.bytes.view_of()[out.bytes.len() - 1].to_u64() << out.count) | out.pending
+        assert (tail & 31) == 11
+    }
+}
