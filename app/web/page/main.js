@@ -245,6 +245,8 @@ const imports = () => ({
     ask(textAt(p, n), textAt(q, m), textAt(r, k).split('\n')).then(i => post(MSG.alert, [Number(tag), i]))
   },
   studio_open_url: (p, n) => { window.open(textAt(p, n), '_blank', 'noopener') },
+  studio_opens_elsewhere: () => 0n,
+  studio_open_here: () => {},
   studio_reveal: () => {},
   studio_copy_text: (p, n) => copy(textAt(p, n)),
   studio_paste_text: (p, n) => answer(clipboard, p, n),

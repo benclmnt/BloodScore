@@ -319,6 +319,31 @@ void studio_alert(const uint8_t *title, uint64_t title_len, const uint8_t *text,
 
 void studio_open_url(const uint8_t *url, uint64_t len) { [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:str(url, len)]]; }
 
+static UTType *type_of(NSString *ext) { return [UTType typeWithFilenameExtension:ext]; }
+
+// Whether files with the first of these space-separated extensions could open in this app but do so in another. Not for a
+// program without a bundle, which none can open in.
+uint64_t studio_opens_elsewhere(const uint8_t *exts, uint64_t len) {
+    @autoreleasepool {
+        NSURL *me = NSBundle.mainBundle.bundleURL;
+        if (![me.pathExtension isEqualToString:@"app"]) return 0;
+        UTType *type = type_of([str(exts, len) componentsSeparatedByString:@" "].firstObject);
+        NSURL *now = type ? [NSWorkspace.sharedWorkspace URLForApplicationToOpenContentType:type] : nil;
+        NSString *its = now ? [NSBundle bundleWithURL:now].bundleIdentifier : nil;
+        return type && ![its isEqualToString:NSBundle.mainBundle.bundleIdentifier];
+    }
+}
+
+// Has files with these extensions open in this app from now on.
+void studio_open_here(const uint8_t *exts, uint64_t len) {
+    @autoreleasepool {
+        for (NSString *ext in [str(exts, len) componentsSeparatedByString:@" "]) {
+            UTType *type = type_of(ext);
+            if (type) [NSWorkspace.sharedWorkspace setDefaultApplicationAtURL:NSBundle.mainBundle.bundleURL toOpenContentType:type completionHandler:nil];
+        }
+    }
+}
+
 void studio_reveal(const uint8_t *path, uint64_t len) {
     NSURL *file = [NSURL fileURLWithPath:str(path, len)];
     if ([file checkResourceIsReachableAndReturnError:nil]) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[file]];
