@@ -17,11 +17,19 @@ for i in 104 138 276; do
 done
 HOME="$work/home" app/studio/studio --shot "$work/welcome-native.png" --do show-welcome
 cmp "$work/welcome-276.png" "$work/welcome-native.png"
+# A successful capture must not conceal an unreadable document. Expect the
+# same status as a normal shot, not merely a nonzero status from a crash.
+printf 'not a score' > "$work/broken.mscz"
+for action in '' show-welcome; do
+  rc=0
+  HOME="$work/home" app/studio/studio --shot "$work/broken.png" --do "$action" "$work/broken.mscz" 2>"$work/load.log" || rc=$?
+  if [[ $rc != 1 ]] || ! grep -q 'Cannot read file .*broken' "$work/load.log"; then
+    echo "Bad score with action '$action': expected load error and status 1, got $rc" >&2
+    exit 1
+  fi
+done
 if cmp -s "$work/welcome-104.png" "$work/welcome-138.png" || cmp -s "$work/welcome-138.png" "$work/welcome-276.png"; then
   echo 'Welcome did not advance between samples' >&2
   exit 1
 fi
 cp "$work"/welcome-*.png out/
-# A score that can't be read counts here too.
-echo junk > "$work/bad.mscz"
-! HOME="$work/home" app/studio/studio --shot "$work/bad.png" --do show-welcome "$work/bad.mscz" 2>/dev/null
