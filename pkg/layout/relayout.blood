@@ -17,6 +17,7 @@ pub fn relayout(s: ms_score.Score, mut l: Layout, r: ms_score.Reach) -> Vec<bool
             let old = l.all_marks()
             let .Some((first, end)) = job.redo(s, mut l, std.u64.MAX) else { return [] }
             job.co.fill_systems(s, mut l, first, end)
+            job.redo_unlike(s, mut l)
             let kept = job.finish(s, mut l, old)
             l.glyphs = .Some(move job.co.en.glyphs)
             kept
@@ -36,7 +37,9 @@ pub fn relayout_wide(s: ms_score.Score, mut l: Layout, r: ms_score.Reach) -> Vec
         .Some(job) => {
             let needed = job.bars_needed(s, l)
             // Where little can stay, a whole layout is faster, as it fills many systems at once, too.
-            if 2 * (needed.1 - needed.0) > job.flow.len() && needed.1 - needed.0 > MANY_BARS {
+            let bars = needed.1 - needed.0
+            for (a, b) in job.unlike { bars += b - a + PEEK }
+            if 2 * bars > job.flow.len() && bars > MANY_BARS || job.unlike.len() > MANY_UNLIKE || job.adrift && job.flow.len() > MANY_BARS {
                 l.let_go()
                 l = lay_out_wide(s)
                 return l.all_parts(false)
@@ -50,6 +53,7 @@ pub fn relayout_wide(s: ms_score.Score, mut l: Layout, r: ms_score.Reach) -> Vec
                 return l.all_parts(false)
             }
             job.co.fill_systems_wide(s, mut l, first, end)
+            job.redo_unlike_wide(s, mut l)
             let kept = job.finish(s, mut l, old)
             l.glyphs = .Some(move job.co.en.glyphs)
             kept
@@ -67,19 +71,26 @@ priv const MANY_BARS: u64 = 200
 /// whole layout on many threads is there first.
 priv const FAR: u64 = 3
 
+/// Systems far from the change that are laid out one after the other. With more, a whole layout is there first.
+priv const MANY_UNLIKE: u64 = 6
+
 /// What has to be laid out again.
-priv enum Plan {
+enum Plan {
     Nothing
     All
     Some { job: Rework }
 }
 
 /// Bars `from..=to` of the score's `flow` have changed.
-priv struct Rework {
+struct Rework {
     co: Composer
     flow: Vec<Flow>
     from: u64
     to: u64
+    /// First and last bars of systems after them that would come out in another way now (`Layout.unlike`).
+    unlike: Vec<(u64, u64)> = []
+    /// Lines break elsewhere from here on, and nothing soon makes them break as before (`Layout.drifts`).
+    adrift: bool = false
     /// The bars it needs first, if they were made ahead.
     drafts: Vec<Bar> = []
 }
@@ -87,15 +98,19 @@ priv struct Rework {
 /// The same answer for all its pages, or systems that stand below each other.
 priv fn Layout.all_parts(l: Layout, kept: bool) -> Vec<bool> { if l.mode is .System { [kept for _ in l.systems] } else { [kept for _ in l.pages] } }
 
-priv fn Layout.plan(mut l: Layout, s: ms_score.Score, r: ms_score.Reach) -> Plan {
+fn Layout.plan(mut l: Layout, s: ms_score.Score, r: ms_score.Reach) -> Plan {
     if !r.any && l.mode == s.layout_mode { return .Nothing }
     let flow = flow_of(s)
     let n = flow.len()
     // An endless line is one system.
     if r.all || n == 0 || l.systems.is_empty() || l.mode != s.layout_mode || l.mode is .Line { return .All }
-    let (same, end) = changed_flow(l.flow, flow)
+    // Behind a frame that came or went all stays, only with other numbers.
+    let made: Option<(u64, u64)> = if r.touched < r.to { l.move_bars(s, flow) } else { .None }
+    let to = if made.is_some() { r.touched } else { r.to }
+    let (same, end) = if made is .Some(x) { x } else { changed_flow(l.flow, flow) }
+    let adrift = if end > 0 { l.drifts(flow, made ?? (same, std.num.min(end, n - 1)), made.is_some()) } else { false }
     let first = l.newly_led(s, std.num.min(flow_at(l.flow, r.from), same))
-    let last = if end == 0 { flow_at(l.flow, r.to) } else { std.num.max(flow_at(flow, r.to), end - 1) }
+    let last = if end == 0 { flow_at(l.flow, to) } else { std.num.max(flow_at(flow, to), end - 1) }
     let co = Composer.reusing(s, s.style, flow, std.mem.replace(mut l.glyphs, .None))
     // Along a chain of ties over bar lines, one more or less changes what all after it show.
     if co.en.over.changes(s, l.over) is .Some((a, b)) {
@@ -103,7 +118,152 @@ priv fn Layout.plan(mut l: Layout, s: ms_score.Score, r: ms_score.Reach) -> Plan
         last = std.num.max(last, flow_at(flow, s.tick(b)))
     }
     first = std.num.min(first, n - 1)
-    .Some { job: Rework { co: move co, flow: move flow, from: first, to: std.num.max(first, last) } }
+    last = std.num.max(first, last)
+    let unlike = if made.is_some() { l.unlike(s, last) } else { [] }
+    .Some { job: Rework { co: move co, flow: move flow, from: first, to: last, unlike: move unlike, adrift } }
+}
+
+/// Whether a break or frame that came or went in the bars `at` divides a system or may join two, and no other break follows within the
+/// systems that `relayout_wide` looks at. `moved` says that the bars behind it have their new numbers already.
+priv fn Layout.drifts(l: Layout, flow: [Flow], at: (u64, u64), moved: bool) -> bool {
+    let n = flow.len()
+    if !moved && n != l.flow.len() { return false }
+    let changed = false
+    for i in std.num.max(at.0, 1)..=at.1 {
+        if i >= n { break }
+        if flow[i].vertical { continue }
+        // Frames that came are still in a system with what is behind them if nothing is before.
+        let starts = flow[l.systems[l.system_of(i.to_u32())].first..i].all { f => f.vertical }
+        let ends = parts(flow, i)
+        // Behind a frame that went, a system starts that nothing else asked to.
+        changed = changed || ends != starts && (ends || moved || parts(l.flow, i))
+    }
+    if !changed { return false }
+    let last = l.systems[std.num.min(l.system_of(at.1.to_u32()) + FAR, l.systems.len() - 1)].last
+    if last >= n { return false }
+    for i in at.1 + 1..=last { if parts(flow, i) { return false } }
+    true
+}
+
+/// Whether bar `i` starts a system in any case.
+priv fn parts(flow: [Flow], i: u64) -> bool { flow[i - 1].vertical || forced_break(flow, i) }
+
+/// Makes room for frames that came, and closes it where some went, if nothing else is new in `flow`: all behind them stays as it
+/// is. Returns the first bar that isn't as it was, and where they end again. Nothing, and `l` as it was, if there is more.
+priv fn Layout.move_bars(mut l: Layout, s: ms_score.Score, flow: [Flow]) -> Option<(u64, u64)> {
+    let (m, n) = (l.flow.len(), flow.len())
+    let least = std.num.min(m, n)
+    let same: u64 = 0
+    while same < least && flow[same] == l.flow[same] { same += 1 }
+    let tail: u64 = 0
+    while same + tail < least && flow[n - 1 - tail] == l.flow[m - 1 - tail] { tail += 1 }
+    let (was, now) = (m - tail, n - tail)
+    if m == n || same == 0 && tail == 0 { return .None }
+    if !l.flow[same..was].all({ f => f.frame && !f.section.ok() }) || !flow[same..now].all({ f => f.frame && !f.section.ok() }) { return .None }
+
+    let behind: Vec<Bar> = Vec.with_capacity(tail)
+    while l.bars.len() > was { behind.push(l.bars.pop() ?? break) }
+    l.bars.truncate(same)
+    for i in same..now { l.bars.push(frame_bar(s, flow[i])) }
+    while !behind.is_empty() { l.bars.push(behind.pop() ?? break) }
+    l.flow = flow.to_vec()
+    l.ready = n
+
+    let move_to = Renumber { same, was, now }
+    let old = std.mem.take(mut l.systems)
+    // How many there are now before each.
+    let before: Vec<u64> = Vec.with_capacity(old.len() + 1)
+    for sys in mut old {
+        before.push(l.systems.len())
+        // What came belongs to the system before it, until that is made anew.
+        sys.first = if sys.first == 0 { 0 } else { move_to.end(sys.first) }
+        sys.last = move_to.end(sys.last)
+        sys.tried = move_to.end(sys.tried)
+        if sys.first == sys.last { continue }
+        sys.renumber(move_to)
+        l.systems.push(std.mem.replace(mut sys, System { first: 0, last: 0 }))
+    }
+    before.push(l.systems.len())
+    for p in mut l.pages {
+        p.first = before[p.first]
+        p.last = before[p.last]
+    }
+    for t in mut l.ties {
+        t.bar = move_to.bar(t.bar)
+        t.end_bar = move_to.bar(t.end_bar)
+        t.from_bar = move_to.bar(t.from_bar)
+    }
+    for t in mut l.slurs { move_to.slur(mut t) }
+    for t in mut l.note_lines {
+        t.bar = move_to.bar(t.bar)
+        t.end_bar = move_to.bar(t.end_bar)
+    }
+    for t in mut l.lyrics { t.bar = move_to.bar(t.bar) }
+    l.measure_reach()
+    // The bars around the place count as well.
+    .Some((if same > 0 { same - 1 } else { 0 }, std.num.min(now + 1, n)))
+}
+
+/// Bars from `was` on have moved to `now`; those from `same` up to there are gone, or were never there.
+@derive(Copy)
+priv struct Renumber { same: u64, was: u64, now: u64 }
+
+/// The new place of the end of some bars.
+priv fn Renumber.end(r: Renumber, bar: u64) -> u64 { if bar >= r.was { bar - r.was + r.now } else { std.num.min(bar, r.same) } }
+
+/// The new number of a bar, which may be `NONE`.
+priv fn Renumber.bar(r: Renumber, bar: u32) -> u32 { if bar == NONE { NONE } else { r.end(bar.to_u64()).to_u32() } }
+
+priv fn Renumber.slur(r: Renumber, mut t: SlurSpan) {
+    t.bar = r.bar(t.bar)
+    t.end_bar = r.bar(t.end_bar)
+}
+
+/// Gives all that a system has in its bars their new numbers.
+priv fn System.renumber(mut sys: System, r: Renumber) {
+    for m in mut sys.marks.list { m.bar = r.bar(m.bar) }
+    for f in mut sys.marks.figures { f.bar = r.bar(f.bar) }
+    for b in mut sys.marks.tie_bars { b = r.bar(b) }
+    for q in mut sys.renewed { q.bar = r.bar(q.bar) }
+    for q in mut sys.leaving { r.slur(mut q.span) }
+}
+
+/// Systems after the bar `last` that a new layout would draw in another way than this one, though nothing in them changed:
+/// beams between staves and rests under beams start from where they were on the page (`Score.last_places`), and the heights of all
+/// beams round by that until MuseScore starts its layout all over. Those side by side are together.
+fn Layout.unlike(l: Layout, s: ms_score.Score, last: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for sys in l.systems {
+        if sys.first <= last || sys.frame { continue }
+        let bars = l.bars[sys.first..sys.last]
+        let changes = bars.any({ b => !b.frame && (b.has_cross_beams() || b.has_manual_beams() || !b.beamed_rests(s).is_empty()) })
+            || sys.rounded_at != system_y_before(s, bars) && bars.any({ b => !b.beams.is_empty() })
+        if !changes { continue }
+        let n = out.len()
+        if n > 0 && out[n - 1].1 + 1 == sys.first { out[n - 1].1 = sys.last - 1 } else { out.push((sys.first, sys.last - 1)) }
+    }
+    out
+}
+
+/// The same with many bars and systems at once.
+priv fn Rework.redo_unlike_wide(job: Rework, s: ms_score.Score, mut l: Layout) needs { std.tasks.Tasks } {
+    for (a, b) in job.unlike {
+        let flow = l.flow.clone()
+        let (first, last) = job.co.reach_of(s, l, flow, a, b)
+        let w = l.window(first, last, 0, flow.len())
+        let drafts = job.co.draft_wide(s, flow, (w.lo, w.hi))
+        let .Some((from, end)) = job.co.redo(s, mut l, move flow, a, b, move drafts, std.u64.MAX) else { return }
+        job.co.fill_systems_wide(s, mut l, from, end)
+    }
+}
+
+/// Makes those systems anew as well.
+priv fn Rework.redo_unlike(job: Rework, s: ms_score.Score, mut l: Layout) {
+    for (a, b) in job.unlike {
+        let flow = l.flow.clone()
+        let .Some((first, end)) = job.co.redo(s, mut l, move flow, a, b, [], std.u64.MAX) else { return }
+        job.co.fill_systems(s, mut l, first, end)
+    }
 }
 
 /// The first bar whose flow changed, and where the changes end: 0 if there are none. With another number of bars they go on to
