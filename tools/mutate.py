@@ -187,8 +187,53 @@ def barline(s):
     for st in s.staves:
         ms = st.findall("Measure")[at]; ms.find("voice").append(el("<BarLine><subtype>%s</subtype></BarLine>" % k))
 
+CURVES = ("Slur", "Tie", "LaissezVib", "PartialTie", "HammerOnPullOff")
+LINES = ("HairPin", "Ottava", "Pedal", "Trill", "Volta", "TextLine", "Vibrato", "GradualTempoChange", "LetRing", "PalmMute", "Glissando")
+def any_of(s, tags):
+    found = [x for m in s.measures for x in m.iter() if x.tag in tags]
+    if not found: raise LookupError
+    return s.r.choice(found)
+def point(s, tag, x=4, y=6): return '<%s x="%g" y="%g"/>' % (tag, s.r.randint(-x, x) / 2, s.r.randint(-y, y) / 2)
+def segment(s):
+    """What dragging a part of a line, or its switches in the inspector, writes."""
+    line = any_of(s, CURVES + LINES); curve = line.tag in CURVES
+    tag = "HammerOnPullOffSegment" if line.tag == "HammerOnPullOff" else "SlurSegment" if curve else "Segment"
+    part = line.find(tag)
+    if part is None: part = el('<%s no="0"/>' % tag); line.insert(0, part)
+    part.insert(0, el(s.r.choice(["<autoplace>0</autoplace>", point(s, "offset"), "<visible>0</visible>", "<minDistance>%g</minDistance>" % s.r.choice([0, 1, 3])]
+                                 + ([point(s, "o%d" % s.r.randint(1, 4), 2, 4)] * 3 if curve else [point(s, "off2", 4, 2)]))))
+def line_look(s):
+    line = any_of(s, CURVES + LINES)
+    line.insert(0, el(s.r.choice(["<up>up</up>", "<up>down</up>", "<lineType>%d</lineType>" % s.r.randint(1, 3)] if line.tag in CURVES else
+                                 ["<placement>above</placement>", "<placement>below</placement>", "<diagonal>1</diagonal>", "<lineWidth>0.4</lineWidth>", "<lineStyle>dashed</lineStyle>",
+                                  "<beginText>x</beginText>", "<endText>end</endText>", "<endHookType>1</endHookType>", "<beginHookType>1</beginHookType>"])))
+def put_first(x, e):
+    """The number of a verse sets the text style, so it is written before all that differs from that."""
+    x.insert(1 if len(x) and x[0].tag == "no" else 0, e)
+def manual(s):
+    x = any_of(s, ("Articulation", "Dynamic", "StaffText", "SystemText", "Expression", "Harmony", "Tempo", "Fermata", "Fingering", "Lyrics", "Tuplet", "RehearsalMark", "Breath", "Accidental", "Ornament"))
+    put_first(x, el("<autoplace>0</autoplace>"))
+    if s.r.random() < .5 and x.find("offset") is None: put_first(x, el(point(s, "offset")))
+def note_look(s):
+    n = s.r.choice(s.chord()[1].findall("Note"))
+    n.append(el(s.r.choice(["<head>cross</head>", "<head>slash</head>", "<head>diamond</head>", "<mirror>left</mirror>", "<mirror>right</mirror>", "<headType>half</headType>", "<small>1</small>",
+                            "<dotPosition>up</dotPosition>", "<dotPosition>down</dotPosition>", point(s, "offset", 2, 2), "<Accidental><subtype>accidentalNatural</subtype>%s</Accidental>" % point(s, "offset", 2, 2)])))
+def stem_look(s):
+    c = s.chord(lambda c: c.find("Stem") is None and c.findtext("durationType") != "whole")[1]
+    c.insert(0, el("<Stem>%s</Stem>" % s.r.choice(["<userLen>%g</userLen>" % (s.r.randint(-4, 8) / 4), point(s, "offset", 1, 1), "<visible>0</visible>"])))
+def beam_look(s):
+    v, c = s.chord(lambda c: full(c) and c.findtext("durationType") in ("eighth", "16th", "32nd"))
+    y = s.r.randint(-8, 8) / 2
+    v.insert(list(v).index(c), el("<Beam>%s</Beam>" % s.r.choice(["<StemDirection>up</StemDirection>", "<StemDirection>down</StemDirection>", "<noSlope>1</noSlope>", "<growLeft>2</growLeft>",
+        "<growRight>0.5</growRight>", "<Fragment><y1>%g</y1><y2>%g</y2></Fragment>" % (y, y + s.r.randint(-3, 3) / 2)])))
+def text_look(s):
+    x = any_of(s, ("Dynamic", "StaffText", "SystemText", "Expression", "Tempo", "Fingering", "Lyrics", "RehearsalMark", "Harmony"))
+    put_first(x, el(s.r.choice(["<size>%d</size>" % s.r.choice([6, 14, 20]), "<align>right,baseline</align>", "<align>center,top</align>", "<frameType>1</frameType>", "<frameType>2</frameType>",
+                               "<placement>above</placement>", "<placement>below</placement>", "<minDistance>2</minDistance>", "<color r=\"200\" g=\"0\" b=\"0\" a=\"255\"/>"])))
+
 KINDS = {f.__name__: f for f in (pitch, rest, articulation, ornament, fermata, stem, accidental, note, dynamic, text, harmony, fingering, lyrics, breath, clef, grace, beam,
-                                 small, tremolo, arpeggio, slur, hidden, hidden_chord, offset, voice2, linebreak, spacer, stretch, width, barline)}
+                                 small, tremolo, arpeggio, slur, hidden, hidden_chord, offset, voice2, linebreak, spacer, stretch, width, barline,
+                                 segment, line_look, manual, note_look, stem_look, beam_look, text_look)}
 
 
 def variants(seed, count, kinds, out):
