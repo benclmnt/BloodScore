@@ -348,6 +348,8 @@ void studio_open_here(const uint8_t *exts, uint64_t len) {
     }
 }
 
+uint8_t studio_reduce_motion(void) { @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion; } }
+
 void studio_reveal(const uint8_t *path, uint64_t len) {
     NSURL *file = [NSURL fileURLWithPath:str(path, len)];
     if ([file checkResourceIsReachableAndReturnError:nil]) [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[file]];

@@ -257,6 +257,8 @@ def theme(name):
 
 # What names MuseScore Studio and isn't about it here.
 TITLES = {"about-musescore": "About BloodScore…", "online-handbook": "MuseScore Studio handbook"}
+# Ours alone, after all of MuseScore's.
+OWN = [{"code": "show-welcome", "title": "Show welcome", "desc": "Show the welcome screen again", "icon": 0, "check": False, "ctx": "CTX_ANY", "ui": "UiCtxAny"}]
 # MuseScore's own online services, which the menu leaves out with the submenu that has nothing else.
 ONLINE = {"file-save-to-cloud", "file-publish", "file-share-audio"}
 
@@ -272,13 +274,14 @@ def main():
     for a in actions:
         if a["code"] in TITLES:
             a["title"] = a["desc"] = TITLES[a["code"]]
+    actions += OWN
     codes = {a["code"]: i for i, a in enumerate(actions)}
     for generic, (target, generic_ctx) in alias.items():
         if target in codes:
             codes[generic] = codes[target]
             actions[codes[target]]["ctx"] = generic_ctx
     shortcuts = [(codes[c], s) for c, s in read_shortcuts() if c in codes]
-    menu = offline(Menu().build()) + [(0, "menu", "", "Help"), (1, "item", "online-handbook", ""), (1, "sep", "", ""),
+    menu = offline(Menu().build()) + [(0, "menu", "", "Help"), (1, "item", "online-handbook", ""), (1, "item", "show-welcome", ""), (1, "sep", "", ""),
                              (1, "item", "about-musescore", ""), (1, "item", "about-musicxml", "")]
     missing = sorted({c for _, k, c, _ in menu if k == "item"} - set(codes))
     if missing:
