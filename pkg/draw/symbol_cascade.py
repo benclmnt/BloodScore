@@ -28,7 +28,13 @@ DIGITS = range(0x30, 0x3a)
 ASCII_SIGNS = (range(0x21, 0x30), range(0x3a, 0x41), range(0x5b, 0x61), range(0x7b, 0x7f))
 ARABIC_VOWELS = range(0x64b, 0x660)
 HEBREW_POINTS = range(0x591, 0x5c8)
-ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS, HEBREW_POINTS)
+# Keep the probe in the number's script. Even the Latin ordinal
+# indicators in the Latin-1 block would reset it before × and ÷.
+NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
+                range(0x2010, 0x2028), range(0x2030, 0x205f), range(0x2212, 0x2217),
+                range(0x221e, 0x221f), range(0x2248, 0x2249), range(0x2260, 0x2266),
+                range(0x22c5, 0x22c6), range(0x29f5, 0x29f6))
+ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS, HEBREW_POINTS, *NUMBER_SIGNS)
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -260,6 +266,17 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # provide the slash, decimal separator and time delimiter.
             for i, row in probe(mscore, music, [[letter], DIGITS, *ASCII_SIGNS], ('Lo', 'Nd', *SIGNS)):
                 rows[i].update((c, names) for c, names in row.items() if c in ASCII)
+            # Keep U+2215 separate from U+2044: some fonts share one
+            # fraction glyph. An RTL division slash can come back as
+            # its mirror U+29F5 in fonts that supply the reverse solidus.
+            signs = [c for group in NUMBER_SIGNS for c in group if unicode_script(c) == 'Zyyy' and c not in (0x2215, 0x29f5)]
+            for i, row in probe(mscore, primary, [[letter], DIGITS, signs], ('Lo', 'Nd', *SIGNS)):
+                rows[i].update((c, names) for c, names in row.items() if c in signs)
+            for i, row in probe(mscore, primary, [[letter], DIGITS, [0x2215]], ('Lo', 'Nd', 'Sm')):
+                for c in (0x2215, 0x29f5, 0x2044):
+                    if c in row:
+                        rows[i][0x2215] = rows[i][0x29f5] = row[c]
+                        break
         if script in ('ARABIC', 'HEBREW', 'GREEK', 'CYRILLIC', 'HANGUL', 'HAN'):
             # A second digit doesn't reset the script. E.g. in 1ࣥ2֑
             # the Hebrew point still uses the Arabic fallback list.
