@@ -16,23 +16,29 @@ pub fn main() -> u8 {
         let sounds: std.sync.Channel<Sound> = std.sync.Channel.new(0)
         let orders: std.sync.Channel<Option<ExportOrder>> = std.sync.Channel.new(0)
         let done: std.sync.Channel<ExportResult> = std.sync.Channel.new(0)
+        let early: std.sync.Channel<FirstRead> = std.sync.Channel.new(0)
         let gauge = ExportGauge.new()
         let status: u8 = 0
         let bank = bscore.sound_bank()
         let fonts = ms_synth.fonts_dir()
         scope {
             let band = fork { play_sounds(sounds, bank, fonts) }
+            // How a project is read doesn't depend on the settings, so that needn't wait for them or the window.
+            let ahead = if args.paths.len() > 0 && is_project(args.paths[0]) { args.paths[0].clone() } else { "" }
+            let reader = fork { if !ahead.is_empty() { provide { std.sys.Env.Snapshot } { let _ = early.send(FirstRead { read: try load(ahead) }) } } }
             // Quitting waits for the files that are being written.
             let clerk = fork { provide { std.sys.Env.Snapshot } { write_exports(orders, done, gauge) { WakeHost.wake() } } }
-            status = run(args, sounds, orders, done, gauge)
+            status = run(args, early, ahead.clone(), sounds, orders, done, gauge)
             let _ = orders.send(.None)
             let _ = sounds.send(.Quit)
             band.join_ok()
             clerk.join_ok()
+            reader.join_ok()
         }
         std.sync.Channel.release(move sounds)
         std.sync.Channel.release(move orders)
         std.sync.Channel.release(move done)
+        std.sync.Channel.release(move early)
         status
     }
 }
@@ -95,7 +101,8 @@ priv fn mark(on: bool, t0: u64, what: str) needs { std.sys.Stdio } {
 /// Turns drawn before a `--shot`, so sizes measured in one frame settle in the next.
 priv const SHOT_TURNS: u64 = 8
 
-priv fn run(args: Args, sounds: std.sync.Channel<Sound>, orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, SoundHost, std.sys.Host, std.tasks.Tasks } {
+/// `ahead` is the score being read already, which will come through `early`.
+priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sounds: std.sync.Channel<Sound>, orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, SoundHost, std.sys.Host, std.tasks.Tasks } {
     let began = std.perf.now_ns()
     let s = App { bindings: default_bindings(), palettes: default_palettes(), props: Properties { settings: default_settings() }, trace: args.trace }
     let shooting = !args.shot.is_empty()
@@ -188,7 +195,7 @@ priv fn run(args: Args, sounds: std.sync.Channel<Sound>, orders: std.sync.Channe
             gauge.reset()
             s.finish_export(move x)
         }
-        let ran = run_jobs(mut s, hidden, orders)
+        let ran = run_jobs(mut s, hidden, early, mut ahead, orders)
         if !hidden && std.mem.replace(mut s.unstored, false) && s.stored() != kept {
             kept = s.stored()
             keep_settings(kept)
@@ -210,7 +217,7 @@ priv fn run(args: Args, sounds: std.sync.Channel<Sound>, orders: std.sync.Channe
         }
         if args.latency && r.is_open(.Main) && s.active < s.docs.len() && s.docs[s.active].view.is_ready() {
             turns += 1
-            if turns == 2 { run_steps(mut s, args.actions, mut glyphs, orders) }
+            if turns == 2 { run_steps(mut s, args.actions, mut glyphs, early, mut ahead, orders) }
             if turns == SHOT_TURNS { latency = .Some(Latency.plan(mut s)) }
             if std.mem.replace(mut latency, .None) is .Some(l) {
                 if !l.next(mut s) {
@@ -232,7 +239,7 @@ priv fn run(args: Args, sounds: std.sync.Channel<Sound>, orders: std.sync.Channe
         }
         if shooting && r.is_open(.Main) {
             turns += 1
-            if turns == 2 { run_steps(mut s, args.actions, mut glyphs, orders) }
+            if turns == 2 { run_steps(mut s, args.actions, mut glyphs, early, mut ahead, orders) }
             if turns == SHOT_TURNS {
                 let ok = false
                 r.with_window(.Main) { mut w => ok = w.screenshot(args.shot) }
@@ -246,7 +253,7 @@ priv fn run(args: Args, sounds: std.sync.Channel<Sound>, orders: std.sync.Channe
 }
 
 /// Runs the steps of `--do`.
-priv fn run_steps(mut s: App, steps: [str], mut glyphs: Glyphs, orders: std.sync.Channel<Option<ExportOrder>>) needs { StudioHost, InkHost, std.sys.Host, std.tasks.Tasks } {
+priv fn run_steps(mut s: App, steps: [str], mut glyphs: Glyphs, early: std.sync.Channel<FirstRead>, mut ahead: str, orders: std.sync.Channel<Option<ExportOrder>>) needs { StudioHost, InkHost, std.sys.Host, std.tasks.Tasks } {
     let audit = Audit {}
     for code in steps {
         let t0 = std.perf.now_ns()
@@ -255,7 +262,7 @@ priv fn run_steps(mut s: App, steps: [str], mut glyphs: Glyphs, orders: std.sync
             let ix = s.active
             for x in audit.faults(mut s.docs[ix]) { std.sys.Stdio.eprintln("audit: $x") }
         } else { s.step(code) }
-        let _ = run_jobs(mut s, true, orders)
+        let _ = run_jobs(mut s, true, early, mut ahead, orders)
         let _ = engrave(mut s, mut glyphs)
         s.look_up()
         if s.trace { std.sys.Stdio.eprintln("$code: ${(std.perf.now_ns() - t0) / 1000} µs") }
@@ -294,14 +301,17 @@ priv fn drain_host(mut s: App) needs { StudioHost } {
 }
 
 /// Carries out queued jobs; true when any ran. Nobody could answer an alert of a `hidden` window.
-priv fn run_jobs(mut s: App, hidden: bool, orders: std.sync.Channel<Option<ExportOrder>>) -> bool needs { StudioHost, InkHost, std.sys.Host, std.tasks.Tasks } {
+priv fn run_jobs(mut s: App, hidden: bool, early: std.sync.Channel<FirstRead>, mut ahead: str, orders: std.sync.Channel<Option<ExportOrder>>) -> bool needs { StudioHost, InkHost, std.sys.Host, std.tasks.Tasks } {
     if s.jobs.is_empty() { return false }
     let jobs = std.mem.take(mut s.jobs)
     for job in move jobs {
         match move job {
             .Load { path, anyway } => {
                 let t0 = std.perf.now_ns()
-                let loaded = try load(path, s.prefs.imports, s.house.score)
+                let loaded = if !ahead.is_empty() && path == ahead {
+                    ahead = ""
+                    (early.recv() catch { _ => FirstRead { read: .Err(LoadError { text: "The file could not be opened." }) } }).read
+                } else { try load(path, s.prefs.imports, s.house.score) }
                 let t1 = std.perf.now_ns()
                 match move loaded {
                     .Ok((score, file, audio)) => {
@@ -491,7 +501,10 @@ priv fn run_jobs(mut s: App, hidden: bool, orders: std.sync.Channel<Option<Expor
 struct LoadError { text: str }
 
 /// Reads a score, and what may have parts of it that are read later (`App.take_stored`).
-fn load(path: str, how: Imports = Imports {}, base: Option<ms_score.Style> = .None) -> (ms_score.Score, Vec<u8>, Vec<u8>) needs { std.sys.Host, std.tasks.Tasks } fails { LoadError } {
+/// What `load` made of the score that is read while the window opens.
+struct FirstRead { read: Result<(ms_score.Score, Vec<u8>, Vec<u8>), LoadError> }
+
+fn load(path: str, how: Imports = Imports {}, base: Option<ms_score.Style> = .None) -> (ms_score.Score, Vec<u8>, Vec<u8>) needs { bscore.Desk, std.tasks.Tasks } fails { LoadError } {
     if !(std.sys.Fs.exists(path) ?? false) { fail LoadError { text: "The file could not be opened." } }
     try {
         let file = bscore.read_file(path)?
