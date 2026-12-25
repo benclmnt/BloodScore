@@ -226,6 +226,72 @@ priv fn hangul_cluster(text: str, cascade: u8, base: Scalar) -> Scalar {
     Scalar { code: syllable, start: base.start, end, fallback, fallback_row: row }
 }
 
+// A number, '*' or '#' needs VS16 and a combining keycap. Keep ordinary
+// digits (especially TAB numbers) off the emoji lookup path.
+priv fn emoji_candidate(code: u32) -> bool {
+    code == 0xa9 || code == 0xae || (code >= 0x203c && code <= 0x2b55) || code is 0x3030 | 0x303d | 0x3297 | 0x3299
+        || (code >= 0x1f000 && code < 0x1fb00)
+}
+
+// QTextEngine selects the presentation before font merging. An explicit
+// VS16 overrides even a primary outline. VS15 requests text, but some
+// characters have only a color glyph. A sequence has one source range
+// and a direct sbix gid, not a row in an outline engine's cmap.
+priv fn emoji_glyph(data: str, face: FaceIndex, text: str, code: u32, after: u64) -> (u16, u64) {
+    let keycap = code == 35 || code == 42 || (code >= 48 && code <= 57)
+    if keycap {
+        if after >= text.len() || text.byte(after) != 0xef { return (0, after) }
+    } else if !emoji_candidate(code) { return (0, after) }
+    let gid: u16 = 0
+    let end = after
+    let next = after
+    if !keycap {
+        let at = record_at(EMOJI_SINGLES, 0, EMOJI_SINGLES.len() / 6, 6, 3, code.to_u64())
+        if at != EMOJI_SINGLES.len() {
+            let flags = unpack(EMOJI_SINGLES, at + 5, 1)
+            let selector: u32 = if after < text.len() && text.byte(after) == 0xef { std.text.decode_char(text, after).c } else { 0 }
+            if selector == 0xfe0e && (flags & 2 == 0 || cmap(data, face, code) < data.len()) { return (0, after) }
+            if selector == 0xfe0f { next += 3 }
+            if selector == 0xfe0f || flags & 1 != 0 {
+                gid = unpack(EMOJI_SINGLES, at + 3, 2).to_u16()
+                end = next
+            }
+        }
+    }
+    // Walk only complete edges. If a joiner has no supported continuation,
+    // keep the longest earlier terminal and reprocess the suffix normally.
+    if next == text.len() || text.byte(next) < 0xe2 { return (gid, end) }
+    let first: u64 = 0
+    let count = EMOJI_ROOTS
+    let key = code.to_u64()
+    while count != 0 {
+        let at = record_at(EMOJI_SEQUENCES, first * 8, count, 8, 3, key)
+        if at == EMOJI_SEQUENCES.len() { break }
+        let terminal = unpack(EMOJI_SEQUENCES, at + 3, 2).to_u16()
+        if terminal != 0 {
+            gid = terminal
+            end = next
+        }
+        if next == text.len() { break }
+        first = unpack(EMOJI_SEQUENCES, at + 5, 2)
+        count = unpack(EMOJI_SEQUENCES, at + 7, 1)
+        let ch = std.text.decode_char(text, next)
+        key = ch.c.to_u64()
+        next += ch.len
+        if !keycap && key != 0x200d && next < text.len() && text.byte(next) == 0xef && std.text.decode_char(text, next).c == 0xfe0f { next += 3 }
+    }
+    (gid, end)
+}
+
+priv fn copy_prefix(text: str, start: u64, mut out: Vec<Scalar>) {
+    let i: u64 = 0
+    while i < start {
+        let c = std.text.decode_char(text, i)
+        out.push(Scalar { code: c.c, start: i, end: i + c.len })
+        i += c.len
+    }
+}
+
 // Leave ordinary text on the direct UTF-8 path. Only materialize scalars
 // for marks or possible script/direction changes. Each normalized cluster owns
 // the same original byte range for PDF ActualText and hit testing.
@@ -237,6 +303,15 @@ priv fn normalize_into(data: str, face: FaceIndex, cascade: u8, text: str, mut o
     while start < text.len() {
         let first = std.text.decode_char(text, start)
         let after = start + first.len
+        if face.rtl != 0 {
+            let (gid, past) = emoji_glyph(data, face, text, first.c, after)
+            if gid != 0 {
+                if out.is_empty() { copy_prefix(text, start, mut out) }
+                out.push(Scalar { code: first.c, start, end: past, fallback: FIRST_OUTLINE + COLOR_EMOJI, fallback_row: gid })
+                start = past
+                continue
+            }
+        }
         let end = after
         while end < text.len() && text.byte(end) >= 0xcc {
             let next = std.text.decode_char(text, end)
@@ -282,14 +357,7 @@ priv fn normalize_into(data: str, face: FaceIndex, cascade: u8, text: str, mut o
         let materialize = !out.is_empty() || marked || fallback != 0 || (face.first_split != 0 && first.c >= face.first_split.to_u32())
             || (face.rtl != 0 && (rtl_code(first.c) || hidden_control(first.c) || first.c == 0x2044
             || (first.c >= 0x370 && first.len < text.len() && script_for(first.c, 0) != 0)))
-        if materialize && out.is_empty() {
-            let i: u64 = 0
-            while i < start {
-                let c = std.text.decode_char(text, i)
-                out.push(Scalar { code: c.c, start: i, end: i + c.len })
-                i += c.len
-            }
-        }
+        if materialize && out.is_empty() { copy_prefix(text, start, mut out) }
         if first.c >= 0xfe00 && first.c <= 0xfe0f && !out.is_empty() && out[out.len() - 1].fallback == 0 && !hidden_control(out[out.len() - 1].code) {
             // Qt maps the selector to the primary engine. Consume it
             // with a primary base, but retain the invisible engine span

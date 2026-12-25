@@ -1130,6 +1130,99 @@ def bundled_faces(module, fonts):
             yield TTFont(file)['name'].getBestFamilyName(), '', '', file
 
 
+def emoji_glyphs(font, pack):
+    """Compile Qt's presentation choices and Apple's single-strike morx
+    substitutions. Glyph names supply candidates, never the result: e.g.
+    two regional indicators must actually shape to one bitmap in Qt.
+    """
+    request = QFont('Arial')
+    request.setPixelSize(200)
+    sbix = font.getTableData('sbix')
+    count, = struct.unpack_from('>I', sbix, 4)
+    largest, = struct.unpack_from('>I', sbix, 4 + count * 4)
+
+    def bitmap(text, allow_selector=False):
+        layout = QTextLayout(text, request)
+        layout.beginLayout()
+        layout.createLine()
+        layout.endLayout()
+        runs = layout.glyphRuns()
+        families = ('Apple Color Emoji', '.Apple Color Emoji UI')
+        if allow_selector:
+            runs = [r for r in runs if r.rawFont().familyName() in families]
+        if len(runs) != 1 or runs[0].rawFont().familyName() not in families:
+            return 0
+        ids = runs[0].glyphIndexes()
+        if len(ids) != 1:
+            return 0
+        gid, = ids
+        # The font also has monochrome glyf outlines (e.g. bare digits
+        # and unpaired regional indicators), not square sbix images.
+        a, b = struct.unpack_from('>II', sbix, largest + 4 + 4 * gid)
+        if a == b:
+            return 0
+        assert sbix[largest+a:largest+a+8] == b'\0\0\0\0png '
+        return gid
+
+    singles = []
+    for code in sorted(font.getBestCmap()):
+        if code < 128 or code >= 0x40000:
+            continue
+        char = chr(code)
+        gid = bitmap(char + '\ufe0f', True)
+        if not gid:
+            assert not bitmap(char), hex(code)
+            continue
+        normal = bitmap(char)
+        text = bitmap(char + '\ufe0e', True)
+        assert normal in (0, gid) and text in (0, normal)
+        singles.append(pack(code, 3) + pack(gid, 2) + pack(bool(normal) + 2 * bool(text), 1))
+    yield f'priv const EMOJI_SINGLES: str = r"{"".join(singles)}"'
+
+    regions = [chr(c) for c in range(0x1f1e6, 0x1f200)]
+    candidates = {a + b for a in regions for b in regions}
+    candidates.update(c + '\ufe0f\u20e3' for c in '#*0123456789')
+    for name in font.getGlyphOrder():
+        match = re.fullmatch(r'(u[0-9A-F]+(?:_u[0-9A-F]+)*)(?:\.([0-5]))?(?:\.([MW]))?', name)
+        if not match:
+            continue
+        parts = [chr(int(s[1:], 16)) for s in match[1].split('_')]
+        if len(parts) > 1 and (ord(parts[0]) < 128 or parts[0] in regions):
+            continue
+        if match[2] and match[2] != '0':
+            parts[0] += chr(0x1f3fa + int(match[2]))
+        if match[3]:
+            parts.append('♂' if match[3] == 'M' else '♀')
+        seq = '\u200d'.join(parts)
+        if len(seq) > 1:
+            candidates.add(seq)
+    # Each node is a sorted run of (scalar, terminal gid, child run,
+    # child count). Keep the longest complete match on partial input.
+    root = {}
+    for seq in sorted(candidates):
+        gid = bitmap(seq)
+        if not gid:
+            continue
+        node = root
+        for c in seq:
+            edge = node.setdefault(ord(c), [0, {}])
+            node = edge[1]
+        edge[0] = gid
+    rows = []
+
+    def emit(node):
+        start = len(rows)
+        rows.extend([None] * len(node))
+        for i, (code, (gid, children)) in enumerate(sorted(node.items())):
+            offset = emit(children) if children else 0
+            rows[start+i] = pack(code, 3) + pack(gid, 2) + pack(offset, 2) + pack(len(children), 1)
+        return start
+
+    emit(root)
+    yield f'priv const EMOJI_ROOTS: u64 = {len(root)}'
+    yield f'priv const EMOJI_SEQUENCES: str = r"{"".join(rows)}"'
+
+
 def emoji_cells(raw, font, pack):
     # CoreText fits the entire strike into a square. Small pixel sizes
     # have optical tracking and an enlarged cell, shared by all emoji.
@@ -1342,14 +1435,11 @@ def generate(module, fonts, pack, signed):
         mscore, paths, fallbacks, members, regular_aliases, substitutions, pack)
     outlines = sorted(set(outlines) | set(substitutions.values()))
     cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
-    # Supplementary emoji use the color face independently of the primary
-    # style. Retain single-scalar mappings, not ZWJ sequence substitutions.
+    # Color glyphs use a direct gid and share optical cell metrics.
     emoji = len(paths)
     emoji_file = supplemental.parent / 'Apple Color Emoji.ttc'
-    emoji_range = range(0x1f300, 0x1fb00)
     paths.append(('Apple Color Emoji', '', '', emoji_file))
-    members[emoji] = (0, emoji_range)
-    outlines.append(emoji)
+    members[emoji] = (0, ())
     # Named variations use the corresponding regular file's cascade
     # key for this style (already probed above), but distinct glyph caches.
     instances = {optical: ui_regular}
@@ -1418,7 +1508,9 @@ def generate(module, fonts, pack, signed):
             request.setPixelSize(units)
             raw = QRawFont.fromFont(request)
             assert raw.familyName() == name and raw.pixelSize() == units
+            lines += emoji_glyphs(font, pack)
             lines += emoji_cells(raw, font, pack)
+            bidi_codes.update(c for c in font.getBestCmap() if c < 0x40000)
         elif file.suffix == '.ttc':
             # QRawFont has no member selector. Extract just this member
             # for the design-unit metrics, keeping the original glyph ids.
@@ -1876,8 +1968,7 @@ def generate(module, fonts, pack, signed):
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
         condition = ' || '.join(f'(code >= {hex(a)} && code <= {hex(b)})' for a, b in blocks)
         lines.append(f'    if {condition} {{ return fallback_row(code, {i}, FACE_{i}, {faces[i][3]}) }}')
-    lines += [f'    if code >= {hex(emoji_range.start)} && code < {hex(emoji_range.stop)} {{ return outline_row(COLOR_EMOJI, code) }}',
-              '    let engine = symbol_engine(primary, code)', '    if engine == 0 { return (0, 0) }',
+    lines += ['    let engine = symbol_engine(primary, code)', '    if engine == 0 { return (0, 0) }',
               '    outline_row(engine - 1, code)', '}',
               'priv fn outline_row(index: u8, code: u32) -> (u8, u16) {', '    match index {']
     for i in outlines:
