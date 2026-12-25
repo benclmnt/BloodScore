@@ -892,7 +892,8 @@ def fallback_metrics(pack, western_faces):
 
     groups = defaultdict(list)
     for c in [0xad, 0x34f, 0x61c, *range(0x200b, 0x2010), *range(0x202a, 0x202f),
-              *range(0x2060, 0x2070), *range(0xfe00, 0xfe10), 0xfeff]:
+              *range(0x2060, 0x2070), *range(0xfe00, 0xfe10), 0xfeff,
+              *range(0xe0020, 0xe0061), *range(0xe007b, 0xe007f)]:
         rows = ''
         for style in range(4):
             f = QFont('MuseJazz Text' if c == 0xad else 'Edwin')
@@ -1242,6 +1243,9 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
     # well as font-specific candidates, and let Qt decide support.
     standard = Path(__file__).with_name('emoji-zwj.txt').read_text(encoding='utf-8')
     candidates.update(s for s in standard.splitlines() if s and not s.startswith('#'))
+    tags = Path(__file__).with_name('emoji-tags.txt').read_text(encoding='utf-8')
+    candidates.update(''.join(chr(int(cp, 16)) for cp in s.split())
+                      for s in tags.splitlines() if s and not s.startswith('#'))
     for name in font.getGlyphOrder():
         match = re.fullmatch(r'(u[0-9A-F]+(?:_u[0-9A-F]+)*)(?:\.([0-5]))?(?:\.([MW]))?', name)
         if not match:
@@ -1282,7 +1286,8 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         rows.extend([None] * len(node))
         for i, (code, (gid, children)) in enumerate(sorted(node.items())):
             offset = emit(children) if children else 0
-            rows[start+i] = pack(code, 3) + pack(gid, 3) + pack(offset, 2) + pack(len(children), 1)
+            # Plane 14 tag letters and CANCEL TAG need a full scalar key.
+            rows[start+i] = pack(code, 4) + pack(gid, 3) + pack(offset, 2) + pack(len(children), 1)
         return start
 
     emit(root)
