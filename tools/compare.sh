@@ -82,7 +82,8 @@ produce() {
   while IFS= read -r f; do rm -f "$f"; done < <(outputs "$3" "$2")
   tmp="$(mktemp -d "$3/.run.XXXXXX")"
   run "$1" "$2" "$tmp" "$4"; rc=$?
-  [ $rc = 0 ] && while IFS= read -r f; do mv -f "$f" "$3/"; done < <(outputs "$tmp" "$2")
+  WROTE="$(outputs "$tmp" "$2")"   # what the run wrote, even if it failed: a refusal must write nothing
+  [ $rc = 0 ] && while IFS= read -r f; do mv -f "$f" "$3/"; done <<< "$WROTE"
   rm -rf "$tmp"; return $rc
 }
 
@@ -105,13 +106,15 @@ one() {
   # Warm the shared cache. Rendering every page takes MuseScore long on big scores (goldberg's 119 PNG pages: 12 min), so
   # it gets 30 minutes for those; 5 for the rest, where only a hang (a corrupt file) runs that long.
   local lim=300; case "$FMT" in svg|pdf|png) lim=1800 ;; esac
-  [ -n "$ro" ] || { LIMIT=$lim produce "$MSCORE" "$name" "$REF" "$s"; mrc=$?; ro="$(outputs "$REF" "$name")"; }
-  # MuseScore refuses the file: we match by refusing it the same way (same nonzero exit status, nothing written; a
-  # timeout, 124, never matches).
+  local mwrote=""
+  [ -n "$ro" ] || { LIMIT=$lim produce "$MSCORE" "$name" "$REF" "$s"; mrc=$?; mwrote="$WROTE"; ro="$(outputs "$REF" "$name")"; }
+  # MuseScore refuses the file: we match by refusing it the same way, an ordinary error status (1-123: not a timeout,
+  # 124, a launch failure, 125-127, or a signal, 128+) that is the same, and neither run writing anything at all.
   [ -n "$ro" ] || {
     produce "$BSCORE" "$name" "$CUR" "$s"; rc=$?
     [ -n "$(outputs "$CUR" "$name")" ] && { echo "FAIL $name (only bscore gives output)"; return; }
-    [ $mrc != 0 ] && [ $mrc != 124 ] && [ $rc = $mrc ] && { echo "PASS $name (both refuse, exit $rc)"; return; }
+    [ $mrc -ge 1 ] && [ $mrc -le 123 ] && [ $rc = $mrc ] && [ -z "$mwrote" ] && [ -z "$WROTE" ] &&
+      { echo "PASS $name (both refuse, exit $rc)"; return; }
     echo "FAIL $name (neither gives output: MuseScore exit $mrc, bscore exit $rc)"; return; }
   produce "$BSCORE" "$name" "$CUR" "$s"; rc=$?
   [ $rc = 0 ] || { echo "FAIL $name (bscore exit $rc)"; return; }

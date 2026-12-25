@@ -137,24 +137,75 @@ def check(ref, cur):
 
 
 def within(ref, cur, tol):
-    """compare.sh's last-digit gate, for when MuseScore's comparator fails: the same primitives (kind, glyph, font, pen,
-    brush, page) in the same numbers, and every coordinate within TOL of its counterpart in page coordinates."""
-    def prims(path):
+    """compare.sh's last-digit gate, for when MuseScore's comparator fails. Positions on the page may differ by up to TOL
+    units, compared as whole millionths (DrawData stores thousandths of thousandths), so the bound itself always passes.
+    Everything else must be equal: kind, glyph, font, pen, brush, page, and the numbers that aren't positions (glyph and
+    pixmap scale, font size, pen width). Primitives are paired by a bipartite matching within the bound, so a shifted run
+    of equal primitives pairs up even where an identical pair has to give way."""
+    T = round(tol * 1_000_000)
+
+    def groups(path):
         with open(path) as f:
-            return [(key, tuple(xy)) for key, xy, _, _ in primitives(json.load(f))]
-    a, b = prims(ref), prims(cur)
-    exact = collections.Counter(a) & collections.Counter(b)   # pair what is identical first: the rest is small
-    rest = lambda ps: list((collections.Counter(ps) - exact).elements())
-    ra, rb = rest(a), rest(b)
-    if len(ra) != len(rb):
-        print("different numbers of primitives:", len(ra), "vs", len(rb), "after", sum(exact.values()), "identical")
+            doc = json.load(f)
+        g = collections.defaultdict(list)
+        for key, xy, _, _ in primitives(doc):
+            n = 2 if key[1] in ("text", "pixmap") else len(xy) - 1   # paths and polygons end with the pen width
+            g[key + (tuple(xy[n:]),)].append(tuple(round(v * 1_000_000) for v in xy[:n]))
+        return g
+
+    a, b = groups(ref), groups(cur)
+    bad = []
+    for k in sorted(set(a) | set(b), key=repr):
+        A, B = a.get(k, []), b.get(k, [])
+        if len(A) != len(B):
+            bad.append("%d vs %d of %s" % (len(A), len(B), show((k, ()), None)))
+            continue
+        if sorted(A) == sorted(B):
+            continue
+        left = match(A, B, T)
+        bad += ["- %s %s" % (show((k, ()), None), [v / 1_000_000 for v in A[i][:8]]) for i in left]
+    for line in bad[:20]:
+        print(line)
+    if not bad:
+        print("same primitives; positions within", tol)
+    return not bad
+
+
+def match(A, B, T):
+    """Indices of A left unpaired by a maximum matching of A to B, where a pair differs by at most T in every coordinate.
+    Kuhn's augmenting paths, started from the identical pairs; B is bucketed by its first coordinate."""
+    sys.setrecursionlimit(max(10_000, 4 * len(A)))
+    w = max(T, 1)
+    buckets = collections.defaultdict(list)
+    for j, q in enumerate(B):
+        buckets[q[0] // w].append(j) if q else buckets[0].append(j)
+    def cands(i):
+        p = A[i]
+        c = p[0] // w if p else 0
+        for cc in (c - 1, c, c + 1):
+            for j in buckets.get(cc, ()):
+                if all(abs(x - y) <= T for x, y in zip(p, B[j])):
+                    yield j
+    ma, mb = [-1] * len(A), [-1] * len(B)
+    free = collections.defaultdict(list)
+    for j, q in enumerate(B):
+        free[q].append(j)
+    for i, p in enumerate(A):
+        if free[p]:
+            j = free[p].pop(); ma[i], mb[j] = j, i
+    def augment(i, seen):
+        for j in cands(i):
+            if j in seen:
+                continue
+            seen.add(j)
+            if mb[j] < 0 or augment(mb[j], seen):
+                ma[i], mb[j] = j, i
+                return True
         return False
-    left = unmatched(ra, rb, tol)
-    for p, q in left[:20]:
-        print("-", show(p, q))
-    if not left:
-        print(len(ra), "primitives differ by at most", tol, "(", sum(exact.values()), "identical )")
-    return not left
+    for i in range(len(A)):
+        if ma[i] < 0:
+            augment(i, set())
+    return [i for i in range(len(A)) if ma[i] < 0]
 
 
 def compare(job):
