@@ -189,15 +189,27 @@ defect() {
 }
 
 # relaxed LEEWAY NAME SCORE REF_OUTPUTS: the outputs match but for the one documented defect.
-#   unordered  the same lines in any order (MuseScore writes some elements in a different order each run)
+#   unordered=CLASS[+CLASS]  lines of those SVG classes may change places among their own class's slots (MuseScore writes them in a
+#              different order each run); every other line must be where it is, and the moved lines the same set
 #   anyrun     byte-identical (after norm) to one of RUNS MuseScore runs, kept in REF/.runs/NAME/K (MuseScore picks one of
 #              several results per run; we must give exactly one of them)
 RUNS=6
 relaxed() {
   local r c k d ok
   case "$1" in
-    unordered)
-      while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] && cmp -s <(LC_ALL=C sort "$r") <(LC_ALL=C sort "$c") || return 1; done <<< "$4" ;;
+    unordered=*)   # only lines of that class may change places, among their own slots; every other line stays put
+      local k
+      [[ "${1#unordered=}" =~ ^[A-Za-z]+(\+[A-Za-z]+)*$ ]] || { echo "compare.sh: bad classes in leeway $1" >&2; return 1; }
+      while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] || return 1
+        local masked_r masked_c; masked_r="$(cat "$r")"; masked_c="$(cat "$c")"
+        local IFS_=$IFS; IFS=+; set -f; local classes=(${1#unordered=}); IFS=$IFS_; set +f
+        for k in "${classes[@]}"; do
+          # this class's lines: same set in both, and each in a slot of its own class (other lines untouched)
+          cmp -s <(LC_ALL=C grep "class=\"$k\"" "$r" | LC_ALL=C sort) <(LC_ALL=C grep "class=\"$k\"" "$c" | LC_ALL=C sort) || return 1
+          masked_r="$(LC_ALL=C sed "/class=\"$k\"/s/.*/@$k@/" <<< "$masked_r")"; masked_c="$(LC_ALL=C sed "/class=\"$k\"/s/.*/@$k@/" <<< "$masked_c")"
+        done
+        [ "$masked_r" = "$masked_c" ] || return 1
+      done <<< "$4" ;;
     anyrun)
       for k in $(seq 1 $RUNS); do
         d="$REF/.runs/$2/$k"
