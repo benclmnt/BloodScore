@@ -34,15 +34,17 @@ priv fn read_styled_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.
     false
 }
 
+priv fn font_flag_mask(tag: str) -> i32 {
+    for (name, _, mask) in FONT_BITS { if tag == name { return mask } }
+    0
+}
+
 fn read_font_flag(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) -> bool fails { Error } {
-    for (name, _, mask) in FONT_BITS {
-        if tag == name {
-            let flags = s.get_int(id, .FontStyle)
-            s.put(id, .FontStyle, .Int(if r.int()? != 0 { flags | mask } else { flags & ~mask }))
-            return true
-        }
-    }
-    false
+    let mask = font_flag_mask(tag)
+    if mask == 0 { return false }
+    let flags = s.get_int(id, .FontStyle)
+    s.put(id, .FontStyle, .Int(if r.int()? != 0 { flags | mask } else { flags & ~mask }))
+    true
 }
 
 fn write_font_flags(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, flags: i32) {
@@ -52,16 +54,23 @@ fn write_font_flags(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, flags
     }
 }
 
-// TWrite::writeStyledProperties, including explicit overrides that currently
-// equal the style. Font flags are written individually against the default.
-priv fn write_styled_properties(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, style: ms_score.ElementStyle) {
+// TWrite::writeStyledProperties calls writeProperty for each setting.
+// A tuplet delegates to its number; an unpopulated text selection has
+// no character overrides, but can still have its own alignment.
+priv fn write_styled_properties(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, style: ms_score.ElementStyle, number: NumberState = .LaidOut) {
     if s.item(id).props == 0 { return }
     let i: u64 = 0
     while style.property_at(i) is .Some(prop) {
         i += 1
         let pid = prop.pid
         if !s.is_set(id, pid) { continue }
-        if pid == .FontStyle { write_font_flags(mut w, s, id, s.get_int(id, pid)) } else { write_value(mut w, pid.name(), pid.ty(), s.get(id, pid)) }
+        if number == .Absent && number_property(pid) { continue }
+        if number == .Empty && pid is .FontFace | .FontSize | .FontStyle { continue }
+        if pid == .FontStyle {
+            let bits = s.get_int(id, pid)
+            if number == .Stored && s.shared_format(id, s.get_str(id, .Text)) is .Some(format) { bits = format.style }
+            write_font_flags(mut w, s, id, bits)
+        } else { write_override(mut w, s, id, pid) }
     }
 }
 
@@ -82,6 +91,70 @@ test "TWrite bend-1: curve precedes styled properties, then playback and identit
     let xml = std.text.from_utf8(bytes)?
     assert xml.contains("<point time=\"15\" pitch=\"100\" vibrato=\"0\"/>\n                <family>FreeSans</family>\n                <play>0</play>\n                <eid>")
     assert write_mscx(read_mscx(bytes)?) == bytes
+}
+
+priv fn number_score(fields: str, version: str = "4.70", part: str = "", style: str = "") -> str {
+    let rest = "<Rest><durationType>eighth</durationType></Rest>"
+    let group = "<Tuplet><normalNotes>2</normalNotes><actualNotes>3</actualNotes><baseNote>eighth</baseNote>$fields</Tuplet>$rest$rest$rest<endTuplet/>"
+    let voice = "$group<Rest><durationType>half</durationType></Rest><Rest><durationType>quarter</durationType></Rest>"
+    "<museScore version='$version'><Score>$style<Part><Staff/>$part<Instrument/></Part><Staff><Measure><voice>$voice</voice></Measure></Staff></Score></museScore>"
+}
+
+test "Engraving_TupletTests.saveLoad" {
+    let xml = number_score("<Number><style>tuplet</style><text>3:2</text></Number><numberType>1</numberType><bracketType>1</bracketType><lineWidth>0.6</lineWidth>")
+    let bytes = write_mscx(read_mscx(xml)?)
+    let s = read_mscx(bytes)?
+    assert s.tuplets.len() == 1 && s.tuplet_text(s.chord_rest(s.tuplets[0].first_el).tuplet) == "3:2"
+    assert write_mscx(s) == bytes
+    provide { std.sys.Host } {
+        if std.sys.Env.var("MSCX_ENGRAVING_TESTS") is .Some(root) {
+            let original = std.sys.Fs.read("$root/tuplet_data/save-load.mscx")?
+            let score = read_mscx(original)?
+            assert score.tuplets.len() == 4
+            // The four horizontal beams in this fixture are all at
+            // 38 eighth-spaces. Layout supplies those heights to TWrite.
+            let plan = EngravingPlan {}
+            for t in score.tuplets {
+                let beam = score.chord_rest(t.first_el).beam
+                assert beam.ok()
+                plan.starts.insert(t.first_el, (beam, ms_geom.Point { x: 4.75, y: 4.75 }))
+            }
+            assert write_mscx(score, SaveMode {}, false, move plan) == original
+        }
+    }
+}
+
+test "TRead(Tuplet) delegates only to the last Number and restarts the base duration" {
+    let number = "<Number><eid>xxx_xxx</eid><size>18</size><bold>1</bold><align>right,bottom</align><text>old</text></Number>"
+    let fields = "<baseDots>1</baseDots><baseNote>eighth</baseNote><Number><family>Serif</family></Number>$number<size>15</size><lineWidth>0.1</lineWidth>"
+    for version in ["4.10", "4.60", "4.70"] {
+        let s = load("t.mscx", number_score(fields, version), false)?
+        assert s.tuplets[0].base_dots == 0 && s.tuplets[0].ticks == ms_score.Fraction.new(1, 4)
+        let xml = std.text.from_utf8(write_mscx(s))?
+        assert xml.contains("<eid>yxx_yxx</eid>") && !xml.contains("<eid>xxx_xxx</eid>")
+        assert xml.contains("<size>18</size>") && xml.contains("<bold>1</bold>") && xml.contains("<align>right,bottom</align>")
+        assert !xml.contains("<family>Serif</family>") && !xml.contains("<lineWidth>0.1</lineWidth>")
+        assert xml.contains("<position>right</position>") == (version < "4.70")
+        assert xml.contains("<text>3</text>") && !xml.contains("old</text>")
+    }
+}
+
+test "TupletLayout replaces stored labels except on unlaid staves; TWrite escapes their markup" {
+    let hidden = "<show>0</show>"
+    let number = "<Number><size>18</size><text><b>old</b></text></Number>"
+    for part in ["", hidden] {
+        for fields in ["", "<Number/>", number.clone(), "$number<numberType>2</numberType>"] {
+            let xml = std.text.from_utf8(write_mscx(load("t.mscx", number_score(fields, "4.70", part), false)?))?
+            let shown = part.is_empty()
+            let has = if shown { !fields.contains("numberType") } else { !fields.is_empty() }
+            assert xml.contains("<Number>") == has && xml.contains("<text>3</text>") == (shown && has)
+            assert xml.contains("<size>18</size>") == (shown && fields == number)
+            assert xml.contains("<text>&lt;b&gt;old&lt;/b&gt;</text>") == (!shown && fields.contains("old"))
+        }
+    }
+    let symbols = number_score("<numberType>1</numberType>", "4.70", "", "<Style><tupletUseSymbols>1</tupletUseSymbols></Style>")
+    let xml = std.text.from_utf8(write_mscx(read_mscx(symbols)?))?
+    assert xml.contains("<text>&lt;sym&gt;tuplet3&lt;/sym&gt;&lt;sym&gt;tupletColon&lt;/sym&gt;&lt;sym&gt;tuplet2&lt;/sym&gt;</text>")
 }
 
 test "TWrite tuplets-4: endpoint positions precede baseNote and styled overrides follow Number" {

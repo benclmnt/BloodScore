@@ -28,18 +28,29 @@ priv fn read_tuplet(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, c
             "tick" if s.version <= 114 => t.tick = ms_score.Fraction.from_ticks(r.number()?),
             "normalNotes" => t.ratio.den = r.number()?,
             "actualNotes" => t.ratio.num = r.number()?,
-            "baseNote" => t.base = ms_score.DurationType.from_name(r.text()?) ?? .VInvalid,
+            "baseNote" => {
+                t.base = ms_score.DurationType.from_name(r.text()?) ?? .VInvalid
+                // TRead assigns a fresh TDuration, replacing earlier dots.
+                if s.version > 207 { t.base_dots = 0 }
+            },
             "baseDots" => t.base_dots = dots(mut r)?,
-            "Number" => {
-                // readTuplet206 creates plain Text and readTextPropertyStyle206
-                // ignores its style tag. Later readers and TupletLayout create
-                // the number in the tuplet style, even if Number is absent.
-                let style = if s.version <= 207 { ms_score.TextStyleType.Default } else { ms_score.TextStyleType.Tuplet }
-                while r.child()? {
-                    if s.version > 207 && r.name() == "style" { style = text_style_type(r.text()?) }
-                    else { r.skip()? }
+            "Number" => read_tuplet_number(mut r, mut s, id)?,
+            // TRead attaches Number *after* the last field. Tuplet has
+            // no font or alignment of its own until it can delegate to
+            // that text. Optimized XML instead stores the final settings
+            // here (TWrite), which read_mscx restores without layout.
+            "family" | "size" | "fontStyle" | "align" | "position" | "sizeIsSpatiumDependent" if s.version > 207 && !r.optimized => r.skip()?,
+            "style" | "text" => r.skip()?,
+            "bold" | "italic" | "underline" | "strike" if s.version > 207 && !r.optimized => {
+                // The old individual flags change the stored label's
+                // characters, not the style used to generate a new one.
+                let enabled = r.int()? != 0
+                if s.is_set(id, .Text) {
+                    let bits = if s.shared_format(id, s.get_str(id, .Text)) is .Some(f) { f.style } else { s.get_int(id, .FontStyle) }
+                    let mask = font_flag_mask(tag)
+                    let to = if enabled { bits | mask } else { bits & ~mask }
+                    if s.reformatted(id, .FontStyle, .Int(to)) is .Some(label) { s.put(id, .Text, .Str(move label)) }
                 }
-                if style != .Tuplet { s.put(id, .TextStyle, .Int(style.to_int())) }
             },
             // Both in spaces.
             "p1" | "p2" => {
@@ -60,6 +71,68 @@ priv fn read_tuplet(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, c
         t.ticks = ms_score.Fraction.new(ratio.den, base.den).reduced()
     } else { t.ticks = base.mul_int(t.ratio.den).reduced() }
     t
+}
+
+// Tuplet::propertyDelegate. Keep the text and its six settings on the
+// tuplet itself. An empty Number and an absent one differ before layout.
+priv const NUMBER_PROPS: [ms_score.Pid; 6] = [.FontFace, .FontSize, .FontStyle, .Align, .Position, .SizeSpatiumDependent]
+
+priv fn number_property(pid: ms_score.Pid) -> bool {
+    for p in NUMBER_PROPS { if pid == p { return true } }
+    false
+}
+
+priv fn read_tuplet_number(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fails { Error } {
+    if s.is_set(id, .Text) {
+        for pid in NUMBER_PROPS { s.unset(id, pid) }
+        s.unset(id, .TextStyle)
+    }
+    // readTuplet206 creates plain Text and ignores its style tag.
+    if s.version <= 207 { s.put(id, .TextStyle, .Int(ms_score.TextStyleType.Default.to_int())) }
+    s.put(id, .Text, .Str(""))
+    let populated = false
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "eid" if s.version >= 410 => register_eid(mut s, read_eid(mut r)?),
+            "text" => {
+                let text = r.text_markup(s.version)?
+                // TextBase::checkCustomFormatting unstyles the property.
+                // Its value still comes from the selection after layout.
+                if text.contains("<") {
+                    s.items[id.index()].flags |= ms_score.INLINE_FORMAT
+                    let inline = s.inline_format(id, text, false)
+                    if inline.style { s.put(id, .FontStyle, s.get(id, .FontStyle)) }
+                    if inline.size { s.put(id, .FontSize, s.get(id, .FontSize)) }
+                }
+                s.put(id, .Text, .Str(move text))
+            },
+            "style" if s.version > 207 => {
+                let style = text_style_type(r.text()?)
+                if style == .Tuplet { continue }
+                s.put(id, .TextStyle, .Int(style.to_int()))
+                for pid in NUMBER_PROPS {
+                    if style.setting(pid) is .Some(sid) {
+                        let value = s.style.get(sid).to_owned()
+                        if s.is_set(id, pid) { s.put(id, pid, move value) } else { s.put_styled(id, pid, move value) }
+                    }
+                }
+                if !s.get_str(id, .Text).is_empty() { format_label(mut s, id, tag, populated); populated = true }
+            },
+            "align" => read_text_align(mut r, mut s, id)?,
+            "position" if s.version < 460 => r.skip()?,
+            "position" | "sizeIsSpatiumDependent" | "family" | "size" | "bold" | "italic" | "underline" | "strike" | "fontStyle" => {
+                if !read_styled_property(mut r, mut s, id, .Tuplet, tag)? { r.skip()?; continue }
+                if !(tag is "position" | "sizeIsSpatiumDependent") && !s.get_str(id, .Text).is_empty() {
+                    format_label(mut s, id, tag, populated)
+                    populated = true
+                }
+            },
+            _ => r.skip()?,
+        }
+    }
+    if !populated { s.items[id.index()].flags |= ms_score.EMPTY_TEXT_BLOCKS }
+    else { s.items[id.index()].flags &= ~ms_score.EMPTY_TEXT_BLOCKS }
 }
 
 // ReadContext::checkTuplets. Old IDs refer only to earlier definitions, so
