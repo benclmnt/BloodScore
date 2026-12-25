@@ -6,7 +6,7 @@ usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] SCORE...
 
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
-and that undo and redo bring back what was there (app/studio/audit.blood). --pairs opens two scores in
+that undo and redo bring back what was there, and that a save reads back as it was (app/studio/audit.blood). --pairs opens two scores in
 each run, and goes from one to the other in the middle of drags. Build app/studio/studio with --symbols for
 names in backtraces; STUDIO names another binary. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
