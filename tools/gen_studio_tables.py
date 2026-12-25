@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate app/studio/tables_gen.blood from the MuseScore source: UI actions, app menu, shortcuts,
 toolbars, icon codes and themes.   tools/gen_studio_tables.py [REFERENCE_SRC]"""
 import json

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Negative probes for compare.sh's PDF metadata check. No scores or reference install needed.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/compare.sh"

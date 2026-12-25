@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Tests of what tools/plain.py takes for converted. Exit 0 if they pass."""
 import argparse, base64, io, json, pathlib, sys, tempfile, unittest, unittest.mock, zipfile
 

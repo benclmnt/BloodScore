@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Writes pkg/score/gen_chord_lists.blood from MuseScore's chord description files, without their comments.
 
     python3 tools/gen_chords.py [reference/src]

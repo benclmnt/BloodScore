@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # tools/relaunch.sh NAME ENGINE ROLE: move a running worker onto the current tools/worker.sh without interrupting it.
 # Kills only the old loop (bash parses a script once, so a running loop never picks up edits); the agent session it
 # started keeps running to its end. Then waits for that agent to exit and runs the new loop in its place.

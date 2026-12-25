@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate app/studio/styles_gen.blood, the settings of the Style dialog, from its Qt form (editstyle.ui,
 editstyle.cpp) and its QML pages.   tools/gen_studio_styles.py [REFERENCE_SRC]"""
 import json

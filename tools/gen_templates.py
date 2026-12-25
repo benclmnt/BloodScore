@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Packs MuseScore's score templates for the studio: app/studio/assets/templates/{index.json,*/*.mscz}.
 
     tools/gen_templates.py REFERENCE/src/share/templates

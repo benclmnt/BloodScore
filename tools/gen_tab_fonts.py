@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """tools/gen_tab_fonts.py [reference/src]: writes pkg/layout/gen_tab_fonts.blood and pkg/score/gen_fret_fonts.blood from fonts/fonts_tablature.xml."""
 import json
 import subprocess

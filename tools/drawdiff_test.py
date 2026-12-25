@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Tests for drawdiff.within (compare.sh's last-digit gate). Run: python3 tools/drawdiff_test.py (after changing drawdiff.within)"""
 import io, json, os, sys, tempfile, contextlib
 

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Explain how our drawdata differs from the reference, more strictly and more readably than the reference's own comparator.
 
     tools/drawdiff.py [-v N] [-t TOL] [NAME ...]

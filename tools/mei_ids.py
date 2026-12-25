@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Prints an MEI file with its elements numbered in place of their ids, and without its date, for tools/compare.sh:
 MuseScore makes ids up anew each time it writes a file."""
 import re, sys

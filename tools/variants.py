@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """The vtest scores laid out by both programs in another layout mode or with other styles.
 
     tools/variants.py KIND [REGEX]     KIND: page (as they are) | line | system | concert | NAME=VALUE[,NAME=VALUE...] (styles)

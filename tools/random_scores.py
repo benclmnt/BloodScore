@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Writes random but well-formed scores, lays them out by both programs and shows which differ.
 
     tools/random_scores.py SEED [COUNT] [FEATURE ...]     COUNT scores (default 300), each with these or a few random FEATURES

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Compare the parts that `bscore --score-parts` makes with MuseScore's, text and style, as they are in the files.
 
     tools/parts.py [--draw] [NAME|SCORE|DIR ...]

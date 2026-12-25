@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Samples the call stacks of the main thread of the program it is loaded into (tools/stacks.sh): about every millisecond
 // a thread of its own stops the main thread and notes its program counter and the return addresses, by frame pointers.
 // At exit they go to $STACKS_OUT. (Not with SIGPROF: macOS delivers that when the program next enters the kernel, so page

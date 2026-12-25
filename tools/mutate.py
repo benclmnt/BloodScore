@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Changes the content of vtest scores at random, lays them out by both programs and shows which differ.
 
     tools/mutate.py SEED [COUNT] [KIND ...]      COUNT variants (default 200) of KINDs of changes (default all)

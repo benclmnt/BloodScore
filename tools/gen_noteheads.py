@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """tools/gen_noteheads.py [reference/src]: writes pkg/layout/gen_noteheads.blood from dom/note.cpp."""
 import re
 import subprocess

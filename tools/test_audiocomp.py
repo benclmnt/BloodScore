@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Run with the shared pyenv: python tools/test_audiocomp.py.
 
 For the upstream ViSQOL conformance check, set VISQOL_SPEECH to its

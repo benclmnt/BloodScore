@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate pkg/score/gen_*.blood from the MuseScore 4.7.8 sources (reference/src).
 
     tools/gen_score.py            # rewrites the generated files in place

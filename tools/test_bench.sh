@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Verify the files of each timed run, not a subsequent clean re-export.
 set -euo pipefail
 bench="$(dirname "${BASH_SOURCE[0]}")/bench.sh"

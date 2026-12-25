@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Injected by memory.sh: every ms the footprint, what is resident, and what blocks are in use; at the end their sizes.
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,4 +1,5 @@
 #!/usr/bin/env -S uv run --script
+# SPDX-License-Identifier: MIT
 # /// script
 # dependencies = ["pillow>=11"]
 # ///

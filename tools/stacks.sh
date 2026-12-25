@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Where a program spends its CPU time, without a debugger: macOS's `sample`, lldb and `blood profile --lines` wait for an
 # administrator while developer mode is off.
 #

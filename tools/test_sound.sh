@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # The queue of MIDI messages in app/studio/mac/sound_mac.m, with this in the place of the device: it asks for frames.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"

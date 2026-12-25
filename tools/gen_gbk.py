@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Writes pkg/ove/gen_gbk.blood: what the pairs of bytes of GBK stand for, as Qt's codec reads them.
 
 usage: tools/gen_gbk.py

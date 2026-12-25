@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Compare bscore (ours) against the MuseScore 4.7.8 reference, with identical CLI args.
 #
 #   tools/compare.sh FORMAT [SCORE|DIR ...]

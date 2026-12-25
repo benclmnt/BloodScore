@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Compare conversions without `-t`, as people run the program, with MuseScore's.
 
     tools/plain.py [--as FORMAT,...] [--sheet FILE.mss] [SCORE|DIR|GLOB ...]

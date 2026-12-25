@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Shared settings for tools/*.sh: `. "$(dirname "${BASH_SOURCE[0]}")/env.sh"`
 ROOT="$(cd "$(dirname "${BASH_SOURCE[1]}")/.." && pwd)"                       # this checkout (main or a worktree)
 MAIN="$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"   # the main checkout

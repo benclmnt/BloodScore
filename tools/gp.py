@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Compares imports (Guitar Pro, Capella, Overture, bagpipe music) with the reference's, but for what only a layout adds.
 
 usage: tools/gp.py [-v] [-f] [--gp-linked] [--gp-experimental] FILE...

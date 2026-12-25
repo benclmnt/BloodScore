@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """tools/pixdiff.py DIR_A DIR_B: count the pixels that differ between same-named grey PGM pages (pdftoppm -gray).
 Prints the total; exit 2 if the page lists, sizes or formats differ. Used by compare.sh's `drawdata` leeway."""
 import os, sys

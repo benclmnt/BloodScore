@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # Audited runs of tools/monkey.py over every 9th vtest score. Exit 1 if a run failed.
 #   tools/sweep.sh SEED [RUNS=200] [LENGTH=30] [SLICE=0..8]     (needs app/studio/studio; logs in out/sweep.N)
 # One run at a time, as the machine is shared; SHARDS=4 does RUNS from each of four seeds, one after another.

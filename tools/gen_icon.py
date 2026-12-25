@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """The app's icon as SVG, drawn anew: a treble clef on a red sheet with staff lines, for `tools/app.sh`. The clef is the outline of Leland's
 (SIL Open Font License) in an SVG that bscore writes:  bscore -o S.svg SCORE; tools/gen_icon.py S-1.svg app/studio/icon.svg"""
 import re, sys

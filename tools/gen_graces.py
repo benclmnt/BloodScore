@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Writes pkg/bww/gen_graces.blood from the embellishments that MuseScore's lexer of .bww files knows.
 
     python3 tools/gen_graces.py [reference/src]

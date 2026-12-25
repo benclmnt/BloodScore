@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """Prints the tables of tools/stacks.sh: PROGRAM and the addresses that tools/stacks.c wrote."""
 import collections, os, re, subprocess, sys
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 # Styles changed one at a time, laid out by both programs (one score after another):
 #   python3 tools/style-sweep.py PART/OF [REGEX]     every style in scores that use it; report in out/sw/report*.txt
 #   python3 tools/style-sweep.py SID [VALUE] [STEP]  one style in every STEPth vtest score; VALUE as "('attributes','text')"

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Writes pkg/score/gen_fret_diagrams.blood from MuseScore's fretboard diagrams for chord symbols.
 
     python3 tools/gen_fret_diagrams.py [reference/src]

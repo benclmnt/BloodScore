@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 """DrawData page-coordinate gate regression tests. Run: uv run tools/test_drawdiff.py"""
 import json
 from pathlib import Path

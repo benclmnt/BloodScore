@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate app/studio/sounds_gen.blood from the MuseScore source: the menu of the sounds of MS Basic.
 tools/gen_studio_sounds.py [REFERENCE_SRC]"""
 import pathlib

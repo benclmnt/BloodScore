@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
 # tools/parity.sh [CORPUS]: the parity scoreboard. Builds bscore from this checkout (a failed build stops it: never
 # measure a stale binary), runs tools/compare.sh for every format over CORPUS (default: the vtest scores) and writes
 # reports/parity-LABEL-YYYYMMDD-HHMM.md (LABEL: vtest, or the corpus folder's name): passes per format, the change

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Compare drawings of the edited scores that MuseScore saved for tools/compare-edits.sh (reference/cache/edits): 34,000 scores
 that no other check draws, in an order by content, so that any stretch of them is a fair sample.
 

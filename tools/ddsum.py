@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
 """Every difference between two drawdata files, grouped so it can be triaged: by kind of primitive (SMuFL glyph name,
 text, line, path), with counts and the first pages where it differs.
 

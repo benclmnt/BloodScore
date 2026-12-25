@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
 """Generate app/studio/signs_gen.blood from the MuseScore source: the ranges of SMuFL, the special characters for
 texts, and the lists of glyphs that the palettes offer.   tools/gen_studio_signs.py [REFERENCE_SRC]"""
 import json
