@@ -15,12 +15,13 @@ reference/cache/partsdraw, ours in out/partsdraw; 40 s for all): small scores fu
 few of. "order" are parts with the same primitives in another order: MuseScore's own order of lyric lines changes from run
 to run.
 """
-import base64, collections, io, json, pathlib, re, subprocess, sys, tempfile, zipfile
+import base64, collections, io, json, os, pathlib, re, subprocess, sys, tempfile, zipfile
 
 from plain import BSCORE, MSCORE, REFERENCE, ROOT, delta, idle_beams, key, lines, verdict, without_beams
 
 CACHE = REFERENCE / "cache" / "parts"
 OUT = ROOT / "out" / "parts"
+TOL = os.environ.get("TOL", "0.001")    # as in tools/compare.sh
 
 
 def make(tool, score, folder):
@@ -99,7 +100,10 @@ def draw(scores):
         a, b = cache / f"{n}.json", out / "our" / f"{n}.json"
         if not a.exists() or not b.exists(): return (n, "missing", [])
         if a.read_bytes() == b.read_bytes(): return (n, "same", [])
-        if subprocess.run([sys.executable, "-I", ROOT / "tools/drawdiff.py", "--check", a, b], capture_output=True).returncode: return (n, "differs", [])
+        if subprocess.run([sys.executable, "-I", ROOT / "tools/drawdiff.py", "--check", a, b], capture_output=True).returncode:
+            # Last digits only, as in tools/compare.sh.
+            near = subprocess.run([sys.executable, "-I", ROOT / "tools/drawdiff.py", "--within", TOL, a, b], capture_output=True).returncode == 0
+            return (n, "within " + TOL if near else "differs", [])
         return (n, "order" if subprocess.run([ROOT / "app/ddcomp/ddcomp", a, b], capture_output=True).returncode else "same", [])
     return lost + [drawn(n) for n in names]
 
