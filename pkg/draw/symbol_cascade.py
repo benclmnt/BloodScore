@@ -251,6 +251,12 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
             for code, names in row.items():
                 choices[i].setdefault(code, names)
+    # Palatino supplies the fraction slash but borrows the division
+    # slash from Times. ToUnicode calls both U+2044, so probing both
+    # blocks together (or keeping the first destination) loses U+2215.
+    for i, row in probe(mscore, primary, [[0x2215]], ('Sm',)):
+        if 0x2215 not in row and 0x2044 in row:
+            choices[i][0x2215] = row[0x2044]
     # Qt asks for the fallback list of the resolved script, not that
     # of the Common scalar. Probe music signs and spaces separately so
     # opening the first fallback engine can't bias the other group.
