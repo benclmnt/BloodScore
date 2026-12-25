@@ -2,6 +2,13 @@ namespace bscore
 
 // Pages as PDF, SVG and PNG (importexport/imagesexport).
 
+/// Those of PNG pages: the GPU by itself only for many, as it takes a while to get ready.
+@derive(Copy, Eq)
+pub enum Rasterizer { Auto, Cpu, Gpu }
+
+/// From this many pixels on the GPU is no slower, and saves a fifth of the CPU's time.
+priv const GPU_PIXELS: u64 = 500000000
+
 /// What a format leaves open; the defaults are MuseScore's.
 @derive(Copy)
 pub struct ExportOptions {
@@ -20,6 +27,8 @@ pub struct ExportOptions {
     /// Turns the colours of PNG files to greys.
     pub grayscale: bool = false
     pub png_encoder: ms_draw.PngCompression = .Zlib
+    /// What makes their pixels, which are the same.
+    pub raster: Rasterizer = .Auto
     /// Samples a second of sound files.
     pub rate: u32 = 44100
     /// What to play with instead of the sounds saved with a score (`--sound-profile`).
@@ -44,8 +53,11 @@ struct Press {
     book: ms_draw.FontBook
 }
 
+/// All that is needed of the machine for reading and writing scores.
+pub layer Machine = { std.sys.Host, ms_draw.RasterHost }
+
 /// What writing scores takes of the machine: no more, so that a thread of its own can do it.
-pub layer Desk = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live }
+pub layer Desk = { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Random.Live, ms_draw.RasterHost }
 
 /// The first of these places, seen from the program's directory, that exists.
 fn beside_program(places: [str]) -> Option<str> needs { Desk } {
@@ -182,7 +194,7 @@ fn Press.svg_pages(mut x: Press, name: str, s: ms_score.Score, from: u64, to: u6
 priv struct PageWorker { buffer: ms_draw.PageBuffer, ok: bool = false }
 struct PageBufferPool {
     first: u64, end: u64, workers: Vec<PageWorker> = [], options: Vec<ms_draw.PngOptions> = []
-    lists: Vec<ms_draw.Painter> = [], svg: Vec<Vec<u8>> = []
+    lists: Vec<ms_draw.Painter> = [], svg: Vec<Vec<u8>> = [], gpu: bool = false
 }
 priv const RASTER_BUDGET: u64 = 3000000000
 
@@ -195,10 +207,11 @@ fn Press.pool(x: Press, s: ms_score.Score, from: u64, to: u64, format: Format, o
         options.push(ms_draw.PngOptions { width: size.w, height: size.h, dpi: o.dpi, trim, transparent: o.transparent, grayscale: o.grayscale, compression: o.png_encoder })
     }
     let bounds = ms_draw.PageBufferSize.for_pages(options) catch { _ => fail Failure.Internal }
+    let gpu = o.raster is .Gpu || o.raster is .Auto && bounds.pixels() * options.len() >= GPU_PIXELS
     let n = std.num.min(options.len(), std.num.clamp(RASTER_BUDGET / bounds.capacity(), 1, std.tasks.Tasks.width()))
     let workers = Vec.with_capacity<PageWorker>(n)
     for _ in 0..n { workers.push(PageWorker { buffer: ms_draw.PageBuffer.new(bounds) }) }
-    PageBufferPool { first: from, end: to, workers: move workers, options: move options, lists: Vec.with_capacity<ms_draw.Painter>(n) }
+    PageBufferPool { first: from, end: to, workers: move workers, options: move options, lists: Vec.with_capacity<ms_draw.Painter>(n), gpu }
 }
 
 /// Deliver a borrowed page in score order. The next batch recycles its
@@ -216,9 +229,10 @@ fn Press.next_pages(mut x: Press, mut pool: PageBufferPool, name: str, s: ms_sco
         pool.lists.push(move p)
     }
     let pages = pool.lists.view_of()
+    let gpu = pool.gpu
     let opts = pool.options.view_of()[i - pool.first..i - pool.first + count]
     std.tasks.par_for_chunks_mut(mut pool.workers.items.slice_mut(0, count), 1) { k, mut slot =>
-        slot[0].ok = (try slot[0].buffer.paint(pages[k], opts[k])).is_ok()
+        slot[0].ok = if gpu { (try slot[0].buffer.paint_gpu(pages[k], opts[k])).is_ok() } else { (try slot[0].buffer.paint(pages[k], opts[k])).is_ok() }
     }
     for k in 0..count { if !pool.workers[k].ok { fail Failure.Internal } }
     count
@@ -229,7 +243,7 @@ fn PageBufferPool.data(pool: PageBufferPool, k: u64) -> [u8] {
 }
 
 test "a single PNG slot writes trimmed pages from a nonzero start without old ink or clips" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { Machine, std.tasks.PoolTasks } {
         let rest = "<voice><Rest><durationType>measure</durationType></Rest></voice>"
         let br = "<LayoutBreak><subtype>page</subtype></LayoutBreak>"
         let note = "<voice><Chord><durationType>whole</durationType><Note><pitch>84</pitch><tpc>14</tpc></Note></Chord></voice>"

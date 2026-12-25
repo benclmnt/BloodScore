@@ -6,25 +6,27 @@
 # FORMAT: drawdata | mscx | musicxml | mxl | mei | mid | svg | png | pdf | meta | elements
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
+# OURS="--raster gpu" passes more flags to bscore alone; the outputs have a folder of their own, the references are the usual ones.
 # Exit 0 only if every score matches. Report: out/report-FORMAT.txt. One score at a time, in this one shell: the workers
 # are the parallelism, and a process per score cost more than our own conversions.
 # Byte-identical outputs pass directly. Otherwise DrawData must pass both MuseScore's comparator
 # and a comparison in page coordinates (DrawDataComp ignores the state transforms).
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-export FLAGS="${FLAGS:-}"
+export FLAGS="${FLAGS:-}" OURS="${OURS:-}"
 
 # run TOOL NAME OUTDIR SCORE: produce OUTDIR/NAME.<ext> for this format, in at most LIMIT (default 300) s; the tool's exit status is the
 # result. drawdata reads a directory: OUTDIR/.stage holds the score behind a symlink named NAME.
 run() {
-  local tool="$1" name="$2" dir="$3" score="$4" t="timeout ${LIMIT:-300}"
+  local tool="$1" name="$2" dir="$3" score="$4" t="timeout ${LIMIT:-300}" ours=""
+  [ "$tool" = "$BSCORE" ] && ours="$OURS"
   case "$FMT" in
     drawdata)
       mkdir "$dir/.stage" && ln -s "$score" "$dir/.stage/$name.${score##*.}" &&
         $t "$tool" -F -t --diagnostic-gen-drawdata "$dir/.stage" --diagnostic-output "$dir" >/dev/null 2>&1 ;;
     meta) $t "$tool" -F -t --score-meta "$score" > "$dir/$name.json" 2>/dev/null ;;
     elements) $t "$tool" -F --score-elements "$score" > "$dir/$name.json" 2>/dev/null ;;
-    *) $t "$tool" -F -t $FLAGS -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
+    *) $t "$tool" -F -t $FLAGS $ours -o "$dir/$name.$FMT" "$score" >/dev/null 2>&1 ;;   # svg/png write NAME-<page>.FMT
   esac
 }
 
@@ -233,7 +235,7 @@ main() {
   if [ "$FMT" = drawdata ] && [ "${COMPARATOR:-ddcomp}" != mscore ]; then
     (cd "$ROOT" && blood build ddcomp.main -o "$DDCOMP" >/dev/null 2>&1) || { echo "compare.sh: cannot build ddcomp" >&2; exit 1; }
   fi
-  local report="$ROOT/out/report-$FMT${FLAGS// /}.txt" a s
+  local report="$ROOT/out/report-$FMT${FLAGS// /}${OURS// /}.txt" a s
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
   done | sort | while IFS= read -r s; do one "$s" </dev/null; done | sort -k2 > "$report"
@@ -243,5 +245,5 @@ main() {
 }
 export DDCOMP="$ROOT/app/ddcomp/ddcomp" COMPARATOR="${COMPARATOR:-ddcomp}"
 TOL=0.001   # drawdata: coordinates may differ by this much in page units (a page is ~3000 wide), see one()
-set_dirs() { local d="$FMT${FLAGS// /}"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$d"; DIFF="$ROOT/out/diff/$d"; }
+set_dirs() { local d="$FMT${FLAGS// /}" o="$FMT${FLAGS// /}${OURS// /}"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$o"; DIFF="$ROOT/out/diff/$o"; }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit; fi
