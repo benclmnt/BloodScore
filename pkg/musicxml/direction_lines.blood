@@ -278,7 +278,9 @@ priv fn direction_anchor(s: ms_score.Score, tick: ms_score.Fraction, staff: u64,
         }
     }
     let time = s.find_segment(m, ms_score.SEG_TIME_TICK, at)
-    if time.ok() && s.el(time, first).ok() { return s.el(time, first) }
+    // spannerStart requires an element on the exporting staff. A time
+    // anchor made on another staff can carry a stop, but not this start.
+    if time.ok() && (start || s.el(time, first).ok()) { return s.el(time, first) }
     // Native files need not serialize the generated TimeTickAnchor. Use
     // the measure as the key for its implicit, non-advancing endpoints.
     if at > ms_score.FRACTION_ZERO && at < s.measure(m).ticks { m } else { ms_score.NO_ITEM }
@@ -308,12 +310,46 @@ test "only a real TimeTick can stop a native ottava inside a whole note, unlike 
     }
 }
 
+test "testDivisionsDuration: a septuplet onset and its rounded time anchor both visit spannerStart" {
+    let tuplet = "<time-modification><actual-notes>7</actual-notes><normal-notes>4</normal-notes></time-modification>"
+    let eighth = "<rest/><duration>2</duration><type>eighth</type>$tuplet"
+    let quarter = "<note><rest/><duration>7</duration><type>quarter</type></note>"
+    for (name, attrs) in [("wedge", "type='crescendo'"), ("octave-shift", "type='down' size='8'")] {
+        let start = "<direction><direction-type><$name $attrs/></direction-type></direction>"
+        let stop = "<direction><direction-type><$name type='stop'/></direction-type></direction>"
+        let voice = "<note>$eighth<notations><tuplet type='start'/></notations></note>$start"
+        for _ in 1..6 { voice.push("<note>$eighth</note>") }
+        voice.push("<note>$eighth<notations><tuplet type='stop'/></notations></note>$quarter$stop$quarter")
+        let lower = if name == "wedge" {
+            let copy = voice.replace("</note>", "<staff>2</staff></note>").replace("</direction>", "<staff>2</staff></direction>")
+            "<backup><duration>28</duration></backup>$copy"
+        } else { "" }
+        let staves: u64 = if lower.is_empty() { 1 } else { 2 }
+        let measure = "<measure><attributes><divisions>7</divisions><staves>$staves</staves></attributes>$voice$lower</measure>"
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'>$measure</part></score-partwise>")?
+        let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+        assert xml.contains("<divisions>3360</divisions>")
+        if name == "wedge" {
+            // Only the first staff owns the time anchor. Both get the
+            // rounded stop at 1/14 as well as the real one at 3/4.
+            assert xml.split("<wedge type=\"crescendo\"").len() == 2
+            assert xml.split("<wedge type=\"stop\"").len() == 5
+            assert xml.split("<offset sound=\"yes\">9120</offset>").len() == 3
+        } else {
+            assert xml.split("<octave-shift type=\"stop\"").len() == 3
+            assert xml.split("<duration>9120</duration>").len() == 3
+        }
+    }
+}
+
 // Spanner starts follow the annotations at the onset, stops follow the
 // chord or rest which just finished. The measure keys hold virtual ticks.
 @derive(Copy)
 priv struct DirectionLine {
     id: ms_score.ItemId
     start: bool
+    // Found by spannerStart's integer tick lookup, but not an exact start.
+    rounded: bool = false
     next: u32
 }
 
@@ -321,10 +357,34 @@ priv fn line_tick(s: ms_score.Score, line: DirectionLine) -> ms_score.Fraction {
     if line.start { s.spanner(line.id).tick } else { s.spanner(line.id).tick2() }
 }
 
+// spannerStart visits both the TimeTick and any tuplet onset rounding
+// to that tick. The writer tests the exact fraction and treats the latter
+// as a stop, without consuming the real stop.
+priv fn index_rounded_starts(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId) {
+    let start = s.spanner(id).tick
+    let m = s.measure_at(start)
+    if !m.ok() { return }
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    let key = start.ticks()
+    while seg.ok() {
+        let tick = s.tick(seg).ticks()
+        if tick > key { break }
+        if tick == key {
+            let cr = first_voice_at(s, seg, s.staff_of(id))
+            if cr.ok() {
+                g.lines.push(DirectionLine { id, start: false, rounded: true, next: g.line_heads.lookup(cr) ?? 0 })
+                g.line_heads.insert(cr, g.lines.len().to_u32())
+            }
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+}
+
 priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId, mut divisions: i32) fails { Error } {
     let span = s.spanner(id)
     for start in [true, false] {
         let cr = direction_anchor(s, if start { span.tick } else { span.tick2() }, s.staff_of(id), start)
+        if start && (!cr.ok() || !s.kind(cr).is_chord_rest()) { index_rounded_starts(mut g, s, id) }
         if !cr.ok() || (s.kind(cr) is .Measure && !needs_line_anchor(s, id, start)) { continue }
         let line = DirectionLine { id, start, next: g.line_heads.lookup(cr) ?? 0 }
         let prev: u32 = 0
@@ -348,17 +408,37 @@ priv fn index_direction_line(mut g: Geometry, s: ms_score.Score, id: ms_score.It
     }
 }
 
-priv fn write_direction_lines(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, staff: u64, start: bool, divisions: i32) {
+priv fn text_only_line(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    if s.kind(id) is .Ottava | .Pedal || s.kind(id) is .Hairpin && !s.is_line_hairpin(id) { return false }
+    !s.get_bool(id, .LineVisible)
+}
+
+priv fn chord_line_starts(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, staff: u64, divisions: i32, mut cursor: ms_score.Fraction, stretch: ms_score.Fraction) {
+    if w.geo.lines.is_empty() { return }
+    let at = w.geo.line_heads.lookup(cr) ?? return
+    let onset = cursor
+    while at != 0 {
+        let line = w.geo.lines[at - 1]
+        at = line.next
+        if !line.start && !line.rounded { continue }
+        let target = if line.rounded && !text_only_line(s, line.id) {
+            line_tick(s, line).sub(s.measure(s.measure_of(cr)).tick)
+        } else { onset }
+        timed_endpoint(mut w, s, line, staff, mut cursor, target, divisions, stretch)
+    }
+}
+
+priv fn chord_line_stops(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, staff: u64, divisions: i32) {
     if w.geo.lines.is_empty() { return }
     let at = w.geo.line_heads.lookup(cr) ?? return
     while at != 0 {
         let line = w.geo.lines[at - 1]
         at = line.next
-        if line.start != start { continue }
+        if line.start || line.rounded { continue }
         // spannerStop passes Fraction(-1, 1). Unlike visible lines,
         // text-only lines use that sentinel rather than tick2() for the
         // offset relative to the cursor after the chord/rest.
-        let offset = if !start && !(s.kind(line.id) is .Ottava | .Pedal) && !s.get_bool(line.id, .LineVisible) {
+        let offset = if text_only_line(s, line.id) {
             units(ms_score.Fraction.new(-1, 1).sub(line_tick(s, line)), divisions)
         } else { 0 }
         write_line_endpoint(mut w, s, line, staff, offset)
