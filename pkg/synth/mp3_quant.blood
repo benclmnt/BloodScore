@@ -35,6 +35,7 @@ struct Spectrum {
     priv magnitudes: [f64; 576] = [0.0; 576]
     priv ix: [u64; 576] = [0; 576]
     priv layout: Allocation = Allocation {}
+    priv scales: ScaleFactors = ScaleFactors {}
 }
 
 priv fn pair_code(table: u64, x: u64, y: u64) -> u64 {
@@ -92,7 +93,10 @@ priv fn Spectrum.try_gain(mut s: Spectrum, gain: u64, bands: [u16]) -> Allocatio
     let multiplier = std.f64.pow(2.0, (210.0 - gain.to_f64()) * 0.1875)
     let a = Allocation { gain }
     for i in 0..576 {
-        let q = s.magnitudes[i] * multiplier + 0.4054
+        let value = s.magnitudes[i] * multiplier
+        // Halfway between reconstructed zero and one is (1/2)^(3/4)
+        // here. Round the remaining levels without a downward bias.
+        let q = if value < 0.5946035575013605 { 0.0 } else { value + 0.5 }
         if q >= 8207.0 { return Allocation { bits: std.u64.MAX } }
         s.ix[i] = q.to_u64()
         if s.ix[i] != 0 { a.end = 2 * (i / 2 + 1) }
@@ -124,39 +128,106 @@ priv fn Spectrum.try_gain(mut s: Spectrum, gain: u64, bands: [u16]) -> Allocatio
     a
 }
 
+// Long blocks, scalefac_scale = 1. One step halves the reconstructed
+// amplitude. The final band has no transmitted scalefactor.
+@derive(Copy)
+priv struct ScaleFactors {
+    values: [u8; 21] = [0; 21]
+    low: u64 = 0
+    high: u64 = 0
+}
+
+priv fn ScaleFactors.compress(sf: ScaleFactors, mpeg1: bool) -> u64 {
+    if mpeg1 {
+        // ISO 11172-3, invert the slen1/slen2 table for 0..3 bits.
+        let code: [u64; 16] = [0,1,2,3, 5,5,6,7, 8,8,9,10, 4,11,12,13]
+        return code[4 * sf.low + sf.high]
+    }
+    // ISO 13818-3, scalefac_compress < 400: use equal lengths in
+    // partitions 0/1 (6+5 bands) and 2/3 (5+5).
+    ((5 * sf.low + sf.low) << 4) | (sf.high << 2) | sf.high
+}
+
+priv fn ScaleFactors.bits(sf: ScaleFactors) -> u64 {
+    11 * sf.low + 10 * sf.high
+}
+
+priv fn ScaleFactors.write(sf: ScaleFactors, mut stream: LayerBits) {
+    if sf.bits() == 0 { return }
+    for b in 0..21 { stream.put(sf.values[b].to_u64(), if b < 11 { sf.low } else { sf.high }) }
+}
+
+priv fn Spectrum.shape(mut s: Spectrum, bands: [u16], mpeg1: bool, slope: f64, budget: u64) {
+    s.scales = ScaleFactors {}
+    if slope == 0.0 || budget < 128 { return }
+    let power: [f64; 21] = [0.0; 21]
+    let peak = 0.0
+    for b in 0..21 {
+        let start = bands[b].to_u64()
+        let end = bands[b+1].to_u64()
+        for i in start..end { power[b] += s.bins[i] * s.bins[i] }
+        power[b] /= (end - start).to_f64()
+        peak = std.num.max(peak, power[b])
+    }
+    if peak == 0.0 { return }
+    // Approximate local masking with mean bin power and asymmetric
+    // spreading (9 dB up, 15 dB down). A valley next to a strong tone
+    // needs less protection than an equally quiet isolated harmonic.
+    for b in 0..21 {
+        if power[b] == 0.0 { continue }
+        let mask = power[b]
+        if b > 0 { mask = std.num.max(mask, 0.125 * power[b-1]) }
+        if b < 20 { mask = std.num.max(mask, 0.03125 * power[b+1]) }
+        let relative = std.num.max(1e-8, mask / peak)
+        let sf = std.num.min(7, (0.5 - slope * relative.log2()).to_u64())
+        if sf == 0 { continue }
+        s.scales.values[b] = sf.to_u8()
+        let width: u64 = if sf == 1 { 1 } else if sf < 4 { 2 } else { 3 }
+        if b < 11 { s.scales.low = std.num.max(s.scales.low, width) }
+        else { s.scales.high = std.num.max(s.scales.high, width) }
+        // Compensate before quantization, already in the 3/4 power domain.
+        let factor = std.f64.pow(2.0, 0.75 * sf.to_f64())
+        for i in bands[b].to_u64()..bands[b+1].to_u64() { s.magnitudes[i] *= factor }
+    }
+    // MPEG-1 has no (1,0) or (2,0) code: send one bit per upper band.
+    if mpeg1 && s.scales.high == 0 && (s.scales.low == 1 || s.scales.low == 2) { s.scales.high = 1 }
+}
+
 // Search for the finest global step whose Huffman data fits this channel.
-// With zero scalefac_compress the long blocks need no part2 payload.
-fn Spectrum.allocate(mut s: Spectrum, bands: [u16], budget: u64) -> u64 {
+fn Spectrum.allocate(mut s: Spectrum, bands: [u16], mpeg1: bool, slope: f64, budget: u64) -> u64 {
     for i in 0..576 {
         let x = s.bins[i].abs()
         s.magnitudes[i] = (x * x.sqrt()).sqrt()
     }
+    s.shape(bands, mpeg1, slope, budget)
+    let part2 = s.scales.bits()
     let lo: u64 = 0
     let hi: u64 = 255
     while lo < hi {
         let gain = (lo + hi) / 2
-        if s.try_gain(gain, bands).bits > budget { lo = gain + 1 } else { hi = gain }
+        if s.try_gain(gain, bands).bits > budget - part2 { lo = gain + 1 } else { hi = gain }
     }
     let chosen = s.try_gain(lo, bands)
+    chosen.bits += part2
     s.layout = move chosen
     s.layout.bits
 }
 
 fn Spectrum.side(s: Spectrum, mut stream: LayerBits, mpeg1: bool) {
-    s.layout.side(mut stream, mpeg1)
+    s.layout.side(mut stream, mpeg1, s.scales.compress(mpeg1))
 }
 
-priv fn Allocation.side(a: Allocation, mut stream: LayerBits, mpeg1: bool) {
+priv fn Allocation.side(a: Allocation, mut stream: LayerBits, mpeg1: bool, compress: u64) {
     stream.put(a.bits, 12)
     stream.put(a.big / 2, 9)
     stream.put(a.gain, 8)
-    stream.put(0, if mpeg1 { 4 } else { 9 })
+    stream.put(compress, if mpeg1 { 4 } else { 9 })
     stream.put(0, 1) // window_switching_flag
     for book in a.tables { stream.put(book, 5) }
     stream.put(a.r0, 4)
     stream.put(a.r1, 3)
     if mpeg1 { stream.put(0, 1) } // preflag
-    stream.put(0, 1) // scalefac_scale
+    stream.put(if compress == 0 { 0 } else { 1 }, 1) // scalefac_scale
     stream.put(a.count1, 1)
 }
 
@@ -166,6 +237,7 @@ priv fn Spectrum.write_value(s: Spectrum, mut stream: LayerBits, i: u64, extra: 
 }
 
 fn Spectrum.write_data(s: Spectrum, mut stream: LayerBits) {
+    s.scales.write(mut stream)
     let i: u64 = 0
     for r in 0..3 {
         let book = s.layout.tables[r]
@@ -185,6 +257,40 @@ fn Spectrum.write_data(s: Spectrum, mut stream: LayerBits) {
         for j in i..(i + 4) { s.write_value(mut stream, j, 0) }
         i += 4
     }
+}
+
+test "Layer III long blocks protect isolated harmonics and account for both scalefactor partitions" {
+    for mpeg1 in [true, false] {
+        let at: u64 = if mpeg1 { 69 } else { 0 }
+        let bands = MP3_BANDS[at..at+23]
+        let s = Spectrum {}
+        for b in 0..21 {
+            let x = match b { 0 => 1.0, 1 | 4 => 0.0625, 13 => 1.0 / 1024.0, _ => 0.0 }
+            for i in bands[b].to_u64()..bands[b+1].to_u64() { s.bins[i] = x }
+        }
+        let used = s.allocate(bands, mpeg1, 0.25, 900)
+        assert s.scales.values[1] == 1 && s.scales.values[4] == 2
+        assert s.scales.values[13] == 5 && s.ix[bands[13].to_u64()] > 0
+        assert s.scales.bits() == 52 && used <= 900
+        assert s.scales.compress(mpeg1) == (if mpeg1 { 10 } else { 207 })
+        let out = LayerBits {}
+        s.write_data(mut out)
+        assert out.bytes.len() * 8 + out.count == used
+        assert out.bytes.view_of()[0] == 0x10 && out.bytes.view_of()[1] == 0x80
+        // A later granule can have too little budget for part2.
+        assert s.allocate(bands, mpeg1, 0.25, 100) <= 100
+        assert s.scales.bits() == 0 && s.scales.compress(mpeg1) == 0
+    }
+}
+
+test "Layer III lower-only scalefactors need an extra MPEG-1 bit per upper band" {
+    let s = Spectrum {}
+    let bands = MP3_BANDS[69..92]
+    for i in 0..4 { s.bins[i] = 1.0; s.bins[i+4] = 0.0625 }
+    assert s.allocate(bands, true, 0.25, 400) <= 400
+    assert s.scales.compress(true) == 5 && s.scales.bits() == 21
+    assert s.allocate(bands, false, 0.25, 400) <= 400
+    assert s.scales.compress(false) == 96 && s.scales.bits() == 11
 }
 
 test "Layer III escaped pairs and count1 signs agree with the coded bit budget" {

@@ -78,7 +78,7 @@ priv fn LayerEncoder.analyze(mut e: LayerEncoder, f: LayerFormat, stereo: [f32])
             energy += l * l + r * r
         }
     }
-    let ms = correlation.abs() > 0.5 * energy
+    let ms = correlation.abs() > 0.2 * energy
     for gr in 0..(f.frame / 576) {
         if ms {
             for k in 0..f.cutoff {
@@ -106,19 +106,37 @@ priv fn LayerEncoder.frame(mut e: LayerEncoder, f: LayerFormat, stereo: [f32], m
     out.put(f.header | (if padding { 512 } else { 0 }) | (if ms { 32 } else { 0 }), 32)
     // main_data_begin, private_bits and (MPEG-1 only) scfsi
     out.put(0, if f.mpeg1 { 20 } else { 10 })
+    // Bits per retained spectral line. At high density the unshaped
+    // quantizer already resolves quiet harmonics; save the part2 bits.
+    // At 8 kHz there is little treble to protect in the first place.
+    let density = (size - f.side).to_f64() * 8.0 / (e.channels.len() * f.cutoff).to_f64()
+    let pressure = std.num.clamp((2.75 - density) / 1.35, 0.0, 1.0)
+    let bandwidth = std.num.clamp((f.rate.to_f64() - 8000.0) / 16000.0, 0.0, 1.0)
     let weights: [f64; 4] = [0.0; 4]
-    let total = 0.0
+    let slopes: [f64; 4] = [0.0; 4]
     for i in 0..e.channels.len() {
         let energy = 0.0
         for x in e.channels[i].bins { energy += x * x }
         weights[i] = energy.sqrt().sqrt().sqrt()
-        total += weights[i]
+        slopes[i] = 0.25 * pressure * bandwidth
     }
-    let band = f.band
+    if ms {
+        // Favour the common signal under bit pressure. For anti-phase
+        // stereo this can be the difference rather than the sum.
+        for gr in 0..(f.frame / 576) {
+            let mid = 2 * gr
+            let weak = if weights[mid] < weights[mid+1] { mid } else { mid + 1 }
+            weights[weak] *= 1.0 - 0.5 * pressure
+            slopes[weak] *= 0.25
+        }
+    }
+    let total = 0.0
+    for weight in weights { total += weight }
+    let bands = MP3_BANDS[f.band..f.band+23]
     let left = (size - f.side) * 8
     for i in 0..e.channels.len() {
         let budget = if i + 1 == e.channels.len() { left } else if weights[i] == 0.0 { 0 } else { (left.to_f64() * (weights[i] / std.num.max(weights[i], total))).to_u64() }
-        left -= e.channels[i].allocate(MP3_BANDS[band..band+23], std.num.min(4095, budget))
+        left -= e.channels[i].allocate(bands, f.mpeg1, slopes[i], std.num.min(4095, budget))
         e.channels[i].side(mut out, f.mpeg1)
         total -= weights[i]
     }
@@ -168,6 +186,29 @@ pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions,
         if !go(done, frames) { fail Error.Stopped }
     }
     std.bytes.Bytes.into_vec(move out.bytes)
+}
+
+test "Mp3Encoder favours the stronger mid or side signal even after polarity reversal" {
+    let f = layer_format(44100, 80)?
+    for sign in [1.0f32, -1.0f32] {
+        let encoder = LayerEncoder.new(f)
+        let out = f.begin(1)
+        let pcm: [f32; 2304] = [0.0; 2304]
+        for i in 0..f.frame {
+            let x = ((i * 73) % 541).to_f32() / 541.0 - 0.5
+            pcm[2*i] = x
+            pcm[2*i+1] = sign * 0.5 * x
+        }
+        let start = out.bytes.len()
+        encoder.frame(f, pcm, mut out)
+        let bytes = out.bytes.view_of()
+        assert (bytes[start+3] & 32) != 0
+        // First granule follows 32 header bits and 20 side info bits.
+        let mid = std.bytes.load_u16_be(bytes, start+6) & 4095
+        let side = (std.bytes.load_u24_be(bytes, start+13) >> 5) & 4095
+        assert mid > 0 && side > 0
+        assert if sign > 0.0 { mid > side } else { side > mid }
+    }
 }
 
 test "Mp3Encoder bandwidth midpoint rounds up but the legal coded bitrate rounds down" {
