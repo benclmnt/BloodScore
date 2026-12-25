@@ -33,10 +33,11 @@ KOREAN_UI = '.AppleKoreanFont-Regular'
 KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 UI_NAMES = {KOREAN_MEMBER: KOREAN_UI, '.HiraKakuInterface-W4': '.AppleJapaneseFont-Regular'}
 HEBREW = (range(0x591, 0x600),)
+HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC = (range(0x600, 0x700),)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
 BLOCKS = (*ALPHABETS, *HEBREW, *ARABIC, range(0x2000, 0x200b), PUNCTUATION[1], SYMBOLS[1],
-          range(0x3000, KANA.stop), COMPAT_JAMO, *ARABIC_FORMS, WIDTH_FORMS)
+          range(0x3000, KANA.stop), COMPAT_JAMO, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -65,7 +66,9 @@ def probe(mscore, primary, blocks, categories):
                       if unicodedata.category(chr(c)) in categories)
     # Joined forms are mostly unencoded. Probe isolated Arabic letters
     # so the PDF's ToUnicode table contains the nominal cmap glyphs.
-    text_input = ' '.join(symbols) if blocks == ARABIC else symbols
+    # Likewise separate FB1D from combining varika: otherwise HarfBuzz
+    # decomposes yod with hiriq, losing the presentation-form destination.
+    text_input = ' '.join(symbols) if blocks in (ARABIC, HEBREW_FORMS) else symbols
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for i, (family, bold, italic, _) in primary.items():
@@ -187,6 +190,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
     for blocks, categories in [(ALPHABETS, LETTERS), (PUNCTUATION, SIGNS), (HEBREW, (*SIGNS, 'Lo', 'Mn')),
+                               (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
                                (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),
                                ((KANA, WIDTH_FORMS), (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn')), ((COMPAT_JAMO,), ('Lo',))]:
         for i, row in probe(mscore, primary, blocks, categories):
@@ -213,7 +217,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, pack):
             for code, names in row.items():
                 # Palatino's Hebrew and music fallback is the regular
                 # Times alias even for synthesized styles.
-                if (code in HEBREW[0] or code in MUSIC_SIGNS) and '.TimesFB' in names:
+                if (code in HEBREW[0] or code in HEBREW_FORMS[0] or code in MUSIC_SIGNS) and '.TimesFB' in names:
                     names.remove('.TimesFB')
                     names.add('TimesNewRomanPSMT')
                 for name in names:
