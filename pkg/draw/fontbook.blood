@@ -5,15 +5,81 @@ namespace ms_draw
 // point size, and reuse the same placement buffer for every text fragment.
 pub struct FontBook {
     priv faces: Map<u8, FontFace> = Map.new(),
-    priv paths: Map<u64, Path> = Map.new(),
-    priv conics: Map<u64, TTGlyph> = Map.new(),
+    priv outlines: OutlineCache = OutlineCache {},
     priv bitmaps: Map<u64, Pixmap> = Map.new(),
     priv strikes: Map<u64, Vec<u8>> = Map.new(),
     priv run: Vec<PositionedGlyph> = [],
-    priv spans: Vec<DirectionSpan> = []
+    priv shaping: ShapeScratch = ShapeScratch {}
 }
 
 pub fn FontBook.new() -> FontBook { FontBook {} }
+
+// Keep one decoder of each kind, not a separately allocated path per glyph.
+// CFF ranges address elements. TrueType ranges address contours whose point
+// indices are relative to the start of the glyph, including composites.
+@derive(Copy)
+priv struct OutlineRange { first: u64, end: u64, point: u64 = 0 }
+
+priv struct OutlineCache {
+    index: Map<u64, OutlineRange> = Map.new()
+    elements: Vec<Element> = []
+    points: Vec<TTPoint> = []
+    contours: Vec<TTContour> = []
+    cff: Type2 = Type2 {}
+    tt: TTGlyph = TTGlyph {}
+    pooled: bool = false
+}
+
+priv const CACHE_GLYPHS: u64 = 256
+priv const CACHE_ELEMENTS: u64 = 16384
+priv const CACHE_POINTS: u64 = 8192
+priv const CACHE_CONTOURS: u64 = 1024
+
+priv fn reserve_outlines(mut c: OutlineCache) {
+    c.pooled = true
+    c.index.reserve(CACHE_GLYPHS)
+    c.elements.reserve(CACHE_ELEMENTS)
+    c.points.reserve(CACHE_POINTS)
+    c.contours.reserve(CACHE_CONTOURS)
+    c.cff.stack.reserve(48)
+    c.cff.path.elements.reserve(1024)
+    c.tt.points.reserve(512)
+    c.tt.contours.reserve(32)
+}
+
+// Recycle the entire working set on overflow. No range survives a lookup:
+// the caller always copies the transformed glyph before requesting another.
+priv fn OutlineCache.make_room(mut c: OutlineCache, elements: u64, points: u64, contours: u64) {
+    if !c.pooled { return }
+    if c.index.len() == CACHE_GLYPHS || c.elements.len() + elements > CACHE_ELEMENTS ||
+        c.points.len() + points > CACHE_POINTS || c.contours.len() + contours > CACHE_CONTOURS {
+        c.index.clear()
+        c.elements.clear()
+        c.points.clear()
+        c.contours.clear()
+    }
+}
+
+priv fn OutlineCache.decode(mut c: OutlineCache, face: FontFace, id: u16, key: u64) -> OutlineRange fails { FontError } {
+    let span = OutlineRange { first: 0, end: 0 }
+    if face.cff.size == 0 {
+        face.conics(id, mut c.tt)?
+        c.make_room(0, c.tt.points.len(), c.tt.contours.len())
+        span.first = c.contours.len()
+        span.point = c.points.len()
+        c.points.append_copy(c.tt.points)
+        c.contours.append_copy(c.tt.contours)
+        span.end = c.contours.len()
+    } else {
+        face.cubics(id, mut c.cff)?
+        c.make_room(c.cff.path.elements.len(), 0, 0)
+        span.first = c.elements.len()
+        c.elements.append_copy(c.cff.path.elements)
+        span.end = c.elements.len()
+    }
+    c.index.insert(key, span)
+    span
+}
 
 pub fn Font.file_name(font: Font) -> str { face_file(face_index(font)) }
 
@@ -137,19 +203,19 @@ pub fn FontBook.text_path(mut book: FontBook, font: Font, text: Text, mut path: 
 }
 
 fn FontBook.shape_text(mut book: FontBook, fm: FontMetrics, text: Text) -> ms_geom.Point {
-    let measured = fm.shape_items(text.text, mut book.run, mut book.spans)
+    let measured = fm.shape_into(text.text, mut book.run, mut book.shaping)
     text_origin(text, fm, measured)
 }
 
 // QPainter draws each QTextItem separately, in visual order. Single-script
 // LTR text needs no spans array and uses the whole glyph buffer.
-fn FontBook.item_count(book: FontBook) -> u64 { std.num.max(book.spans.len(), 1) }
+fn FontBook.item_count(book: FontBook) -> u64 { std.num.max(book.shaping.items.len(), 1) }
 
 // The shaper splits spans at every engine transition, so an ARGB span
 // contains only bitmap glyphs. It must not enter the outline renderer.
 fn FontBook.color_item(book: FontBook, i: u64) -> [PositionedGlyph] {
-    if book.spans.is_empty() { return book.run.view_of()[0..0] }
-    let span = book.spans[i]
+    if book.shaping.items.is_empty() { return book.run.view_of()[0..0] }
+    let span = book.shaping.items[i]
     if span.first < span.end && book.run[span.first].fallback == FIRST_OUTLINE + COLOR_EMOJI {
         return book.run.view_of()[span.first..span.end]
     }
@@ -157,8 +223,8 @@ fn FontBook.color_item(book: FontBook, i: u64) -> [PositionedGlyph] {
 }
 
 fn FontBook.item_range(book: FontBook, i: u64) -> (u64, u64) {
-    if book.spans.is_empty() { return (0, book.run.len()) }
-    (book.spans[i].first, book.spans[i].end)
+    if book.shaping.items.is_empty() { return (0, book.run.len()) }
+    (book.shaping.items[i].first, book.shaping.items[i].end)
 }
 
 fn FontBook.item_path(mut book: FontBook, fm: FontMetrics, i: u64, offset: ms_geom.Point, mut path: Path) fails { FontError } {
@@ -186,15 +252,12 @@ priv fn FontBook.append_run(mut book: FontBook, fm: FontMetrics, first: u64, end
             m11: fm.scale, m22: fm.scale, m21: if fm.synthetic_italic { -ITALIC_SKEW * fm.scale } else { 0.0 },
             dx: offset.x + glyph.x, dy: offset.y + glyph.y
         }
+        let span = book.outlines.index.get(key) ?? book.outlines.decode(face, glyph.id, key)?
         if face.cff.size == 0 {
-            if !book.conics.contains(key) { book.conics.insert(key, face.conics(glyph.id)?) }
-            let .Some(g) = book.conics.get_view(key) else { fail .Invalid }
-            append_glyf(g, mut path, transform)
+            append_glyf(book.outlines.points.view_of()[span.point..], book.outlines.contours.view_of()[span.first..span.end], mut path, transform)
             continue
         }
-        if !book.paths.contains(key) { book.paths.insert(key, face.outline(glyph.id)?) }
-        let .Some(shape) = book.paths.get_view(key) else { fail .Invalid }
-        for el in shape.elements {
+        for el in book.outlines.elements.view_of()[span.first..span.end] {
             let pt = place(transform, el.pt)
             if el.kind == 0 { path.start = path.elements.len() }
             path.elements.push(Element { kind: el.kind, pt })
@@ -216,7 +279,7 @@ test "CoreText synthetic italics shear CFF and glyf outlines without changing ad
         assert path.elements[0].pt.same(ms_geom.Point.new(46.397013038396835, -60.25))
         font.italic = false
         let _ = book.text_path(font, text, mut path)?
-        assert path.elements[0].pt.same(ms_geom.Point.new(31.375, -60.25)) && book.paths.len() == 1
+        assert path.elements[0].pt.same(ms_geom.Point.new(31.375, -60.25)) && book.outlines.index.len() == 1
         font.family = "FreeSans"
         font.italic = true
         book.load(font, "pkg/draw/fonts")?
@@ -248,6 +311,6 @@ test "FontBook reuses the bundled Leland outline without baking in size or posit
         assert path.bounds().translated(pos).same(ms_geom.Rect.new(5.0, 10.0 - 132.0 * 0.331, 325.0 * 0.331, 265.0 * 0.331))
         let other = book.text_path(Font.music("Leland", 12.0), text, mut path)?
         assert path.bounds().translated(other).same(ms_geom.Rect.new(5.0, -16.4, 65.0, 53.0))
-        assert book.paths.len() == 1
+        assert book.outlines.index.len() == 1
     }
 }

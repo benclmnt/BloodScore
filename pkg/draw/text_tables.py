@@ -1717,7 +1717,7 @@ def generate(module, fonts, pack, signed):
         ('priv fn decoration_units(index: u8) -> (f64, f64)', 'index', '{decoration}'),
         ('priv fn font_metrics(index: u8, pixels: f64) -> FontMetrics', 'index',
          'scaled_metrics(index, pixels, {units}.0, {args})'),
-        ('priv fn measure_text(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>, mut spans: Vec<DirectionSpan>) -> TextMeasure', 'fm.index',
+        ('priv fn measure_text(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>, mut spans: ShapeScratch) -> TextMeasure', 'fm.index',
          'measure_face(fm, text, code, emit, mut run, mut spans, FACE_{base}, FaceIndex {{ chars: {chars}, glyphs: {glyphs}, pairs: {pairs}, prefixes: {prefixes}{context} }})')]:
         lines += [decl + ' {', f'    match {switch} {{']
         for i, (path, units, args, chars, glyphs, pairs, prefixes, context, decoration) in enumerate(faces):
