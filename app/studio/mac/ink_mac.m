@@ -1,5 +1,6 @@
 // Font shaping and outlines from CoreText, and the Metal pass that draws a score's pages into a texture
-// `pkg/ui` shows. Everything runs on the UI thread.
+// `pkg/ui` shows. Everything runs on the UI thread. That has no pool of its own between events: what touches objects opens one,
+// or all it ever let go of stays.
 #import <AppKit/AppKit.h>
 #import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
@@ -97,13 +98,15 @@ static void add_element(void *info, const CGPathElement *e) {
 }
 
 uint64_t studio_ink_outline(uint32_t font, uint32_t glyph, float *out, uint64_t cap) {
-    if (font >= g_fonts.count) return 0;
-    CGPathRef path = CTFontCreatePathForGlyph((__bridge CTFontRef)g_fonts[font], (CGGlyph)glyph, NULL);
-    if (!path) return 0;
-    Floats f = { out, cap, 0 };
-    CGPathApply(path, &f, add_element);
-    CGPathRelease(path);
-    return f.n;
+    @autoreleasepool {
+        if (font >= g_fonts.count) return 0;
+        CGPathRef path = CTFontCreatePathForGlyph((__bridge CTFontRef)g_fonts[font], (CGGlyph)glyph, NULL);
+        if (!path) return 0;
+        Floats f = { out, cap, 0 };
+        CGPathApply(path, &f, add_element);
+        CGPathRelease(path);
+        return f.n;
+    }
 }
 
 // ---- drawing ----
@@ -176,22 +179,26 @@ static id<MTLBuffer> buffer(const void *p, uint64_t len) {
 }
 
 void studio_ink_glyphs(const uint32_t *words, uint64_t n) {
-    if (!start_gpu()) return;
-    g_glyphs = buffer(words, n * 4);
-    g_changes++;
+    @autoreleasepool {
+        if (!start_gpu()) return;
+        g_glyphs = buffer(words, n * 4);
+        g_changes++;
+    }
 }
 
 void studio_ink_page(uint64_t num, const Mark *marks, uint64_t n, const uint32_t *words, uint64_t word_count) {
-    if (!start_gpu()) return;
-    StudioPage *p = [StudioPage new];
-    p->marks = buffer(marks, n * sizeof(Mark));
-    p->words = buffer(words, word_count * 4);
-    p->count = n;
-    NSMutableData *pictures = [NSMutableData data];
-    for (uint32_t i = 0; i < n; i++) if (marks[i].kind == PICTURE) [pictures appendBytes:&i length:4];
-    p->pictures = pictures;
-    g_pages[@(num)] = p;
-    g_changes++;
+    @autoreleasepool {
+        if (!start_gpu()) return;
+        StudioPage *p = [StudioPage new];
+        p->marks = buffer(marks, n * sizeof(Mark));
+        p->words = buffer(words, word_count * 4);
+        p->count = n;
+        NSMutableData *pictures = [NSMutableData data];
+        for (uint32_t i = 0; i < n; i++) if (marks[i].kind == PICTURE) [pictures appendBytes:&i length:4];
+        p->pictures = pictures;
+        g_pages[@(num)] = p;
+        g_changes++;
+    }
 }
 
 void studio_ink_picture(uint64_t num, uint32_t w, uint32_t h, const uint8_t *rgba, uint64_t len) {
@@ -219,37 +226,51 @@ void studio_ink_picture(uint64_t num, uint32_t w, uint32_t h, const uint8_t *rgb
 }
 
 void studio_ink_tint(uint64_t num, uint64_t first, uint64_t count, uint32_t color) {
-    StudioPage *p = g_pages[@(num)];
-    if (!p || first + count > p->count) return;
-    Mark *marks = p->marks.contents;   // no render is under way: each frame settles its own
-    for (uint64_t i = first; i < first + count; i++) marks[i].color = color;
-    g_changes++;
+    @autoreleasepool {
+        StudioPage *p = g_pages[@(num)];
+        if (!p || first + count > p->count) return;
+        Mark *marks = p->marks.contents;   // no render is under way: each frame settles its own
+        for (uint64_t i = first; i < first + count; i++) marks[i].color = color;
+        g_changes++;
+    }
 }
 
 void studio_ink_drop(uint64_t num) {
-    [g_pages removeObjectForKey:@(num)];
-    [g_pictures removeObjectForKey:@(num)];
-    g_changes++;
+    @autoreleasepool {
+        [g_pages removeObjectForKey:@(num)];
+        [g_pictures removeObjectForKey:@(num)];
+        g_changes++;
+    }
 }
 
-// Makes the textures `w` by `h`; false when that fails.
+// Makes the textures `w` by `h`, or lets go of them if that is nothing; false when there are none after it.
 uint32_t studio_ink_resize(uint32_t sheet, uint32_t w, uint32_t h) {
-    if (sheet >= SHEETS || !w || !h || !start_gpu()) return 0;
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
-    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-    d.storageMode = MTLStorageModePrivate;
-    for (int i = 0; i < TARGETS; i++) {
-        g_sheets[sheet].targets[i] = [g_dev newTextureWithDescriptor:d];
-        g_sheets[sheet].views[i] = [g_sheets[sheet].targets[i] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
-        if (!g_sheets[sheet].views[i]) return 0;
+    @autoreleasepool {
+        if (sheet >= SHEETS) return 0;
+        if (!w || !h) {
+            for (int i = 0; i < TARGETS; i++) g_sheets[sheet].targets[i] = g_sheets[sheet].views[i] = nil;
+            g_sheets[sheet].last = nil;
+            return 0;
+        }
+        if (!start_gpu()) return 0;
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+        d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+        d.storageMode = MTLStorageModePrivate;
+        for (int i = 0; i < TARGETS; i++) {
+            g_sheets[sheet].targets[i] = [g_dev newTextureWithDescriptor:d];
+            g_sheets[sheet].views[i] = [g_sheets[sheet].targets[i] newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+            if (!g_sheets[sheet].views[i]) return 0;
+        }
+        g_sheets[sheet].seen = 0;
+        return 1;
     }
-    g_sheets[sheet].seen = 0;
-    return 1;
 }
 
 // The texture shown at slot `slot` (from 1) as the pointer `ui.Window.bind_external` takes.
 uint64_t studio_ink_target(uint32_t sheet, uint32_t slot) {
-    return sheet < SHEETS && slot >= 1 && slot <= TARGETS ? (uint64_t)(uintptr_t)(__bridge void *)g_sheets[sheet].views[slot - 1] : 0;
+    @autoreleasepool {
+        return sheet < SHEETS && slot >= 1 && slot <= TARGETS ? (uint64_t)(uintptr_t)(__bridge void *)g_sheets[sheet].views[slot - 1] : 0;
+    }
 }
 
 // Microseconds the GPU spent on renders since the last call.
@@ -358,12 +379,14 @@ uint32_t studio_ink_render(uint32_t sheet, float scale, float density, const flo
 
 // Waits for the renders that are under way: before the window's queue samples their textures, and before marks change.
 void studio_ink_settle(void) {
-    for (int i = 0; i < SHEETS; i++) {
-        id<MTLCommandBuffer> cmd = g_sheets[i].under_way;
-        if (!cmd) continue;
-        g_sheets[i].under_way = nil;
-        [cmd waitUntilCompleted];
-        g_gpu_us += (uint32_t)((cmd.GPUEndTime - cmd.GPUStartTime) * 1e6);
-        if (cmd.status != MTLCommandBufferStatusCompleted) g_sheets[i].last = nil;   // drawn again next time
+    @autoreleasepool {
+        for (int i = 0; i < SHEETS; i++) {
+            id<MTLCommandBuffer> cmd = g_sheets[i].under_way;
+            if (!cmd) continue;
+            g_sheets[i].under_way = nil;
+            [cmd waitUntilCompleted];
+            g_gpu_us += (uint32_t)((cmd.GPUEndTime - cmd.GPUStartTime) * 1e6);
+            if (cmd.status != MTLCommandBufferStatusCompleted) g_sheets[i].last = nil;   // drawn again next time
+        }
     }
 }

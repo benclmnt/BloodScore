@@ -110,18 +110,20 @@ int32_t studio_host_start(void) {
 
 // Copies the next message into `out`; returns its length, 0 when none is waiting.
 uint64_t studio_host_next(uint8_t *out, uint64_t cap) {
-    char drain[64];
-    while (read(g_pipe[0], drain, sizeof drain) > 0) {}
-    pthread_mutex_lock(&g_mu);
-    NSData *d = g_queue.firstObject;
-    uint64_t n = 0;
-    if (d) {
-        [g_queue removeObjectAtIndex:0];
-        n = d.length <= cap ? d.length : 0;
-        memcpy(out, d.bytes, n);
+    @autoreleasepool {
+        char drain[64];
+        while (read(g_pipe[0], drain, sizeof drain) > 0) {}
+        pthread_mutex_lock(&g_mu);
+        NSData *d = g_queue.firstObject;
+        uint64_t n = 0;
+        if (d) {
+            [g_queue removeObjectAtIndex:0];
+            n = d.length <= cap ? d.length : 0;
+            memcpy(out, d.bytes, n);
+        }
+        pthread_mutex_unlock(&g_mu);
+        return n;
     }
-    pthread_mutex_unlock(&g_mu);
-    return n;
 }
 
 void studio_host_text_focus(uint64_t on) { g_text_focus = on != 0; }
@@ -166,43 +168,51 @@ static void fill_menu(NSMenu *root, NSString *rows, BOOL bar) {
 // Builds the app menu.
 // The system App and Window menus installed by `pkg/ui` stay; everything between them is replaced.
 void studio_menu_build(const uint8_t *p, uint64_t len) {
-    NSMenu *bar = NSApp.mainMenu;
-    if (!bar || !g_target) return;
-    while (bar.numberOfItems > 2) [bar removeItemAtIndex:1];
-    g_items = [NSMutableDictionary dictionary];
-    fill_menu(bar, str(p, len), YES);
+    @autoreleasepool {
+        NSMenu *bar = NSApp.mainMenu;
+        if (!bar || !g_target) return;
+        while (bar.numberOfItems > 2) [bar removeItemAtIndex:1];
+        g_items = [NSMutableDictionary dictionary];
+        fill_menu(bar, str(p, len), YES);
+    }
 }
 
 // Shows a menu at a point of the window's contents, from the top left. It has the mouse until it closes, so it
 // opens once the event that asked for it is dealt with.
 void studio_menu_pop(const uint8_t *p, uint64_t len, double x, double y) {
-    NSString *rows = str(p, len);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSView *v = (NSApp.keyWindow ?: NSApp.mainWindow).contentView;
-        if (!v) return;
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
-        fill_menu(menu, rows, NO);
-        [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x, v.isFlipped ? y : v.bounds.size.height - y) inView:v];
-    });
+    @autoreleasepool {
+        NSString *rows = str(p, len);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSView *v = (NSApp.keyWindow ?: NSApp.mainWindow).contentView;
+            if (!v) return;
+            NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+            fill_menu(menu, rows, NO);
+            [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(x, v.isFlipped ? y : v.bounds.size.height - y) inView:v];
+        });
+    }
 }
 
 void studio_menu_state(uint64_t action, uint64_t enabled, uint64_t checked) {
-    for (NSMenuItem *it in g_items[@((NSInteger)action)]) {
-        it.representedObject = enabled ? nil : @NO;
-        it.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+    @autoreleasepool {
+        for (NSMenuItem *it in g_items[@((NSInteger)action)]) {
+            it.representedObject = enabled ? nil : @NO;
+            it.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
+        }
     }
 }
 
 // Replaces the "Open recent" entries with newline-separated paths, keeping the rows below them.
 void studio_menu_recent(const uint8_t *p, uint64_t len) {
-    while (g_recent.numberOfItems && [g_recent itemAtIndex:0].action == @selector(recent:)) [g_recent removeItemAtIndex:0];
-    NSInteger at = 0;
-    for (NSString *path in [str(p, len) componentsSeparatedByString:@"\n"]) {
-        if (!path.length) continue;
-        NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:path.lastPathComponent action:@selector(recent:) keyEquivalent:@""];
-        it.representedObject = path;
-        it.target = g_target;
-        [g_recent insertItem:it atIndex:at++];
+    @autoreleasepool {
+        while (g_recent.numberOfItems && [g_recent itemAtIndex:0].action == @selector(recent:)) [g_recent removeItemAtIndex:0];
+        NSInteger at = 0;
+        for (NSString *path in [str(p, len) componentsSeparatedByString:@"\n"]) {
+            if (!path.length) continue;
+            NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:path.lastPathComponent action:@selector(recent:) keyEquivalent:@""];
+            it.representedObject = path;
+            it.target = g_target;
+            [g_recent insertItem:it atIndex:at++];
+        }
     }
 }
 
@@ -306,14 +316,18 @@ void studio_reveal(const uint8_t *path, uint64_t len) {
 }
 
 void studio_copy_text(const uint8_t *text, uint64_t len) {
-    [NSPasteboard.generalPasteboard clearContents];
-    [NSPasteboard.generalPasteboard setString:str(text, len) forType:NSPasteboardTypeString];
+    @autoreleasepool {
+        [NSPasteboard.generalPasteboard clearContents];
+        [NSPasteboard.generalPasteboard setString:str(text, len) forType:NSPasteboardTypeString];
+    }
 }
 
 uint64_t studio_paste_text(uint8_t *out, uint64_t cap) {
-    NSData *d = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
-    if (d.length <= cap) memcpy(out, d.bytes, d.length);
-    return d.length;
+    @autoreleasepool {
+        NSData *d = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];
+        if (d.length <= cap) memcpy(out, d.bytes, d.length);
+        return d.length;
+    }
 }
 
 static NSArray<NSURL *> *files_of(id<NSDraggingInfo> drag) {
