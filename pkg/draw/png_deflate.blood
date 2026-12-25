@@ -100,15 +100,32 @@ priv fn png_block(mut w: PngBits, raw: [u8], tokens: [PngToken], mut runs: Vec<P
 
 // zlib deflate_slow uses a 15-bit rolling hash and a 32 KiB window with
 // 262 bytes reserved for lookahead. Position zero is the empty link.
-priv struct PngWindow { heads: Vec<u64>, links: Vec<u64> }
+priv struct PngWindow { heads: Vec<u64>, links: Vec<u64>, repeats: Vec<u8> }
 
 @inline
 priv fn PngWindow.insert(mut dict: PngWindow, data: [u8], i: u64) -> u64 {
     let hash = ((data[i].to_u64() << 10) ^ (data[i + 1].to_u64() << 5) ^ data[i + 2].to_u64()) & 32767
     let prev = dict.heads[hash]
-    dict.links[i & 32767] = prev
+    let slot = i & 32767
+    if prev != 0 && prev + 1 == i && data[i - 1] == data[i] && data[i] == data[i + 1] {
+        // Equal hashes and two identical leading bytes imply the third
+        // byte is identical too. Link past the entire constant run.
+        dict.links[slot] = dict.links[prev & 32767]
+        dict.repeats[slot] = std.num.min(127, dict.repeats[prev & 32767] + 1)
+    } else {
+        dict.links[slot] = prev
+        dict.repeats[slot] = 0
+    }
     dict.heads[hash] = i
     prev
+}
+
+// A distance-one match supplies all the intervening equal triples.
+priv fn PngWindow.extend_run(mut dict: PngWindow, data: [u8], first: u64, last: u64) {
+    let v = data[first].to_u64()
+    dict.heads[((v << 10) ^ (v << 5) ^ v) & 32767] = last
+    dict.links[last & 32767] = dict.links[first & 32767]
+    dict.repeats[last & 32767] = std.num.min(dict.repeats[first & 32767].to_u64() + last - first, 127).to_u8()
 }
 
 priv fn PngWindow.longest(dict: PngWindow, data: [u8], i: u64, prev: u64, pending: u64) -> (u64, u64) {
@@ -119,7 +136,21 @@ priv fn PngWindow.longest(dict: PngWindow, data: [u8], i: u64, prev: u64, pendin
     let attempts: u64 = if pending >= 8 { 32 } else { 128 }
     let distance: u64 = 0
     let j = prev
+    let prefix: u64 = 0
     while attempts > 0 {
+        let slot = j & 32767
+        let extra = std.num.min(dict.repeats[slot].to_u64(), attempts - 1)
+        if extra > 0 && j + 1 != i {
+            // The newest triple ends a constant run. Each preceding one
+            // matches one more byte up to the length of our own run. Only
+            // on equality can a match continue past it. Respect the first
+            // 128-byte hit, window edge and probe budget even on ties.
+            if prefix == 0 {
+                let stop = std.num.min(end, i + 128)
+                prefix = 1 + std.bytes.common_prefix_len(data[i..stop - 1], data[i + 1..stop])
+            }
+            if j > limit && prefix > 3 { j -= std.num.min(extra, std.num.min(j - limit - 1, prefix - 3)) }
+        }
         if data[j + best] == data[i + best] && data[j + best - 1] == data[i + best - 1] {
             let len = std.bytes.common_prefix_len(data[i..end], data[j..j + (end - i)])
             if len > best {
@@ -128,12 +159,9 @@ priv fn PngWindow.longest(dict: PngWindow, data: [u8], i: u64, prev: u64, pendin
                 if best >= 128 || best == end - i { break }
             }
         }
-        // Inside a constant run both triples hash alike, so the link
-        // is implicit. Still count every candidate against zlib's limit.
-        let four = std.bytes.load_u32_le(data, j - 1)
-        j = if four == (four & 255) * 0x01010101 { j - 1 } else { dict.links[j & 32767] }
+        j = dict.links[slot]
         if j <= limit { break }
-        attempts -= 1
+        attempts -= extra + 1
     }
     if best <= 5 || distance == 0 { return (0, 0) }
     (best, distance)
@@ -147,7 +175,8 @@ priv fn png_zlib(data: [u8]) -> std.bytes.Bytes {
     while info < 7 && data.len() > (256u64 << info) { info += 1 }
     let header = (info << 12) | 0x0880
     w.out.push_u16_be((header + 31 - header % 31).to_u16())
-    let dict = PngWindow { heads: Vec.filled<u64>(32768, 0), links: Vec.filled<u64>(std.num.min(data.len(), 32768), 0) }
+    let slots = std.num.min(data.len(), 32768)
+    let dict = PngWindow { heads: Vec.filled<u64>(32768, 0), links: Vec.filled<u64>(slots, 0), repeats: Vec.filled<u8>(slots, 0) }
     let tokens = Vec.with_capacity<PngToken>(std.num.min(16383, data.len()))
     let runs = Vec.with_capacity<PngRepeat>(316)
     let start: u64 = 0
@@ -165,7 +194,10 @@ priv fn png_zlib(data: [u8]) -> std.bytes.Bytes {
             // A distance-one match repeats one byte. All triples fully
             // inside it share a bucket, already headed by i-1. Insert
             // only the final one and the two straddling triples below.
-            if distance == 1 { i = pos - 3 }
+            if distance == 1 {
+                dict.extend_run(data, i - 1, pos - 3)
+                i = pos - 2
+            }
             while i < pos && i + 2 < data.len() {
                 let _ = dict.insert(data, i)
                 i += 1
@@ -192,6 +224,17 @@ priv fn png_zlib(data: [u8]) -> std.bytes.Bytes {
     align_bits(mut w)
     w.out.push_u32_be(std.compress.deflate.adler32(data))
     w.out
+}
+
+test "PNG match search respects zlib lazy and nice cutoffs across short runs" {
+    // zlib level 6, Z_FILTERED. Many run lengths and suffixes in the
+    // same bucket, including hash collisions with a non-repeating triple.
+    let data = std.bytes.Bytes.new()
+    for i in 0..8000 {
+        data.resize(data.len() + 3 + (i * i / 37) % 145, ((i / 11) % 4 * 32).to_u8())
+        data.push_bytes([1, 32, 0, (i % 13).to_u8()])
+    }
+    assert std.hash.crc32(png_zlib(data)) == 0xb773659e
 }
 
 test "implicit PNG dictionary links preserve zlib chain order through long runs and collisions" {
