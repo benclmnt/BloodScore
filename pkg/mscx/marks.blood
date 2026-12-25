@@ -225,6 +225,69 @@ test "TWrite distinguishes an empty articulation subtype from an unknown symbol"
     }
 }
 
+priv fn read_breath(mut r: Reader, mut s: ms_score.Score, track: u64) -> ms_score.ItemId fails { Error } {
+    let id = s.create(.Breath, track)
+    s.set_sym(id, .BreathMarkComma)
+    // Read206 starts above even on odd voices, unlike Read114 and MeasureRead.
+    if s.version > 114 && s.version <= 207 && track % 2 == 1 { s.put(id, .Placement, .Int(ms_score.PlacementV.Above.to_int())) }
+    while r.child()? {
+        let tag = r.name()
+        if s.version <= 114 && read_property114(mut r, mut s, id, tag)? { continue }
+        match tag {
+            "subtype" if s.version < 460 => s.set_sym(id, match r.int()? {
+                0 | 1 => .BreathMarkComma,
+                2 => .CaesuraCurved,
+                3 => .Caesura,
+                _ => .NoSym,
+            }),
+            "symbol" => s.set_sym(id, ms_score.SymId.from_name(r.text()?) ?? .NoSym),
+            "pause" => s.put(id, .Pause, .Real(r.real()?)),
+            _ => read_base_item(mut r, mut s, id, tag)?,
+        }
+    }
+    id
+}
+
+priv fn read_fermata(mut r: Reader, mut s: ms_score.Score, track: u64) -> ms_score.ItemId fails { Error } {
+    let id = s.create(.Fermata, track)
+    let stretch: f64 = -1.0
+    while r.child()? {
+        let tag = r.name()
+        match tag {
+            "subtype" => {
+                // Fermata::setSymIdAndTimeStretch switches between the
+                // constructor sentinel and the new sign's default.
+                s.set_sym(id, ms_score.SymId.from_name(r.text()?) ?? .NoSym)
+                stretch = if stretch == -1.0 { s.get_real(id, .TimeStretch) } else { -1.0 }
+            },
+            "timeStretch" => stretch = r.real()?,
+            "play" => s.put(id, .Play, .Bool(r.int()? != 0)),
+            "placement" => {
+                // setProperty turns the current sign on a change of side,
+                // even when a closed part will never get a layout pass.
+                let above = s.is_above(id)
+                item_property(mut r, mut s, id, tag)?
+                if above != s.is_above(id) { s.set_sym(id, s.sym(id).facing(!above)) }
+            },
+            _ => read_base_item(mut r, mut s, id, tag)?,
+        }
+    }
+    s.set(id, .TimeStretch, .Real(stretch))
+    id
+}
+
+// TLayout::layoutFermata turns a sign toward the staff, even on a
+// hidden part, but returns early for suppressed tablature symbols.
+priv fn laid_fermata(mut display: DisplayCursor, s: ms_score.Score, id: ms_score.ItemId) -> ms_score.SymId {
+    // A fermata on a covered end barline stays on the real measure.
+    // Only the display measure goes through MeasureLayout.
+    let m = s.measure_of(id)
+    if m.ok() && s.measure(m).mmrest_count <= 0 && displayed_measure(mut display, s, m) != m { return s.sym(id) }
+    let st = s.staff_type(s.staff_of(id), s.tick(id))
+    if s.hidden_on_tab(st, (.FermataShowTabCommon, .FermataShowTabSimple)) { return s.sym(id) }
+    s.sym(id).facing(s.is_above(id))
+}
+
 // Read206::readArticulation: the subtype determines whether this is a
 // chord child or a segment annotation. Direction may precede the subtype.
 // Return just the fermata; its caller determines the segment and staff.
@@ -356,6 +419,73 @@ test "marks that a joined one stands for aren't added to a chord that has them o
     let s = read_mscx(b"<museScore version='4.00'><Score><Part><Staff/></Part><Staff><Measure><voice><Chord><durationType>whole</durationType><Articulation><subtype>articStaccatoBelow</subtype></Articulation><Articulation><subtype>articTenutoBelow</subtype></Articulation><Note><pitch>71</pitch></Note><Articulation><subtype>articTenutoStaccatoAbove</subtype></Articulation></Chord></voice></Measure></Staff></Score></museScore>")?
     let first = s.after_notes(s.el(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), 0))
     assert first.ok() && s.next(first).ok() && !s.next(s.next(first)).ok()
+}
+
+test "TRead Fermata: time stretch depends on the order and number of subtype tags" {
+    let sign = "<subtype>fermataLongAbove</subtype>"
+    let set = "<timeStretch>5</timeStretch>"
+    let cases: Vec<(str, f64)> = [
+        ("", -1.0), (sign.clone(), 3.0), ("$set$sign", -1.0), ("$sign$set", 5.0),
+        ("$sign$sign", -1.0), ("$sign$sign<subtype>fermataShortAbove</subtype>", 1.5),
+    ]
+    for (fields, expected) in cases {
+        let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Fermata>$fields</Fermata><Rest/></voice></Measure></Staff></Score></museScore>"
+        let s = read_mscx(xml)?
+        let f = s.child(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), .Fermata)
+        assert s.get_real(f, .TimeStretch) == expected
+        let saved = std.text.from_utf8(write_mscx(s))?
+        assert saved.contains("<timeStretch>") == (expected == -1.0 || expected == 5.0)
+    }
+}
+
+test "TRead Breath and Fermata accept base properties but not each other's playback or child decorations" {
+    let fields = "<visible>0</visible><play>0</play><pause>1.5</pause><timeStretch>4</timeStretch><Symbol><name>miscEyeglasses</name></Symbol><NoteDot/>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><Fermata><subtype>fermataAbove</subtype>$fields</Fermata><Rest/><Breath>$fields</Breath></voice></Measure></Staff></Score></museScore>"
+    let s = read_mscx(xml)?
+    let f = s.child(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), .Fermata)
+    let b = s.el(s.first_segment(s.first_measure(), ms_score.SEG_BREATH), 0)
+    assert !s.get_bool(f, .Play) && s.get_real(f, .TimeStretch) == 4.0 && !s.is_set(f, .Pause)
+    assert !s.is_set(b, .Play) && !s.is_set(b, .TimeStretch) && s.get_real(b, .Pause) == 1.5
+    for id in [f, b] { assert !s.is_visible(id) && !s.first_child(id).ok() }
+}
+
+test "TLayout turns a fermata on opening its part, unless tablature suppresses it" {
+    let down = "<placement>below</placement>"
+    let sign = "<subtype>fermataLongAbove</subtype>"
+    for tab in [false, true] {
+        let staff = if tab { "<StaffType group='tablature'><name>tab6StrCommon</name></StaffType>" } else { "" }
+        let part = "<Part><Staff>$staff</Staff><Instrument/></Part>"
+        let style = "<Style><fermataShowTabCommon>0</fermataShowTabCommon></Style>"
+        let marks = "<Fermata>$down$sign</Fermata><Rest><durationType>half</durationType></Rest><Fermata>$sign$down</Fermata><Rest><durationType>half</durationType></Rest>"
+        let sub = "<Score><open>0</open><name>Guitar</name>$style$part<Staff><Measure><voice>$marks</voice></Measure></Staff></Score>"
+        let xml = "<museScore version='4.70'><Score>$part<Staff><Measure/></Staff>$sub</Score></museScore>"
+        let d = ms_score.Doc.new(read_mscx(xml)?)
+        load_excerpts("hold.mscx", xml, LoadOptions {}, mut d)?
+        let closed = std.text.from_utf8(write_test_document(d)?)?
+        assert closed.contains(sign) && closed.contains("<subtype>fermataLongBelow</subtype>")
+        open_excerpt(mut d, 1)
+        assert std.text.from_utf8(write_test_document(d)?)?.contains(sign) == tab
+    }
+}
+
+test "Fermata at the end of a covered bar keeps its stored symbol until the bar is laid out" {
+    let s = read_mscx(b"<museScore version='4.70'><Score><Style><createMultiMeasureRests>1</createMultiMeasureRests></Style><Part><Staff/></Part><Staff><Measure><voice><Rest/></voice></Measure><Measure><voice><Rest/><Fermata><subtype>fermataBelow</subtype></Fermata></voice></Measure></Staff></Score></museScore>")?
+    let last: u32 = 0
+    let run = (s.first_measure(), s.last_measure())
+    update_mmrests(mut s, [run], mut last)
+    assert std.text.from_utf8(write_mscx(s))?.contains("<subtype>fermataBelow</subtype>")
+    update_mmrests(mut s, [], mut last)
+    assert std.text.from_utf8(write_mscx(s))?.contains("<subtype>fermataAbove</subtype>")
+}
+
+test "Read206: a breath follows the last rest across a move, but an explicit tick changes its anchor" {
+    let cases: Vec<(str, i32)> = [("<move>0/1</move>", 3), ("<tick>0</tick>", 2)]
+    for (move_to, end) in cases {
+        let xml = "<museScore version='2.06'><Score><Part><Staff/></Part><Staff><Measure><Rest><durationType>half</durationType></Rest><Rest><durationType>quarter</durationType></Rest>$move_to<Breath><subtype>2</subtype></Breath><move>3/4</move><Rest><durationType>quarter</durationType></Rest></Measure></Staff></Score></museScore>"
+        let s = read_mscx(xml)?
+        let seg = s.first_segment(s.first_measure(), ms_score.SEG_BREATH)
+        assert s.segment(seg).rtick == ms_score.Fraction.new(end, 4) && s.sym(s.el(seg, 0)) == .CaesuraCurved
+    }
 }
 
 test "Engraving_Compat206Tests.fermata: placement, mute, stretch and offset survive migration" {
