@@ -420,8 +420,8 @@ def frame(s):
         "<VBox><height>5</height></VBox>", "<HBox><width>8</width></HBox>", "<TBox><height>1</height><Text><style>frame</style><text>A few words about the next piece.</text></Text></TBox>"])))
 def section(s): s.r.choice(s.staves[0].findall("Measure")).insert(0, el("<LayoutBreak><subtype>section</subtype></LayoutBreak>"))
 def heads(s):
-    """Not on scores with tablature, whose linked staves have the heads of their notes in common."""
-    if s.root.find(".//fret") is not None: raise LookupError
+    """Not on scores with tablature or linked notes, which have their heads in common."""
+    if s.root.find(".//fret") is not None or s.root.find(".//Note/linkedTo") is not None: raise LookupError
     look = s.r.choice(["slash", "cross", "diamond", "triangle-up"])
     for n in s.chord()[1].findall("Note"):
         if n.find("head") is None: n.append(el("<head>%s</head>" % look))
@@ -438,13 +438,18 @@ def look(s):
 EXTRA = {f.__name__: f for f in (tie, glissando, chordline, tuplet, tremolo2, fret_diagram, figures, frame, section, heads, music_font, look)}
 
 def unreal(s):
-    """What no user makes and MuseScore lays out by accident: arpeggios on grace chords, two tremolos or two lyrics of one verse on a
-    chord, two fermatas on one (a file keeps the last, see TASKS), notes without strings on tablature (scores without any strings aside)."""
+    """What no user makes and MuseScore lays out by accident: arpeggios on grace chords, two tremolos (also one beside its half
+    of a two-chord tremolo) or two lyrics of one verse on a chord, two fermatas on one (a file keeps the last, see TASKS), notes without strings on tablature (scores without any strings aside)."""
     for v in s.root.iter("voice"):
         on = 0
         for x in v:
             on = on + 1 if x.tag == "Fermata" else on if x.tag in ("Tempo", "StaffText", "Dynamic", "Harmony") else 0
             if on > 1: return True
+        two = False
+        for x in v:
+            if x.tag != "Chord" or not full(x): continue
+            if two and x.find("TremoloSingleChord") is not None: return True
+            two = x.find("TremoloTwoChord") is not None
     for v, c in s.chords:
         if c.find("Arpeggio") is not None and not full(c): return True
         if sum(x.tag.startswith("Tremolo") for x in c) > 1: return True
