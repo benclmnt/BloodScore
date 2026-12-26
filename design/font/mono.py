@@ -5,7 +5,7 @@ A broad nib for the stems, a thinner one for cross strokes, and a tilted
 notehead for the dots. The cuts at the ends of the arcs are left exposed,
 like the ends of a slur. No imported outlines, metrics or font inputs.
 """
-from math import hypot
+from math import ceil, cos, hypot, pi, sin, sqrt, tan
 from sys import argv
 from pathlib import Path
 from string import ascii_letters, digits, punctuation
@@ -23,7 +23,7 @@ from fontTools.ttLib import TTFont
 
 
 class Punches:
-    def __init__(self, bold, light=False, scale=1, tilted=False):
+    def __init__(self, bold, light=False, scale=1, cut=''):
         self.glyphs = {' ': []}
         self.stems = {}
         self.v, self.h = (126, 110) if bold else (76, 70)
@@ -31,8 +31,8 @@ class Punches:
             # Match the finished vertical even when the cell narrows.
             self.v, self.h = round(50/scale), 50
         self.bold = bold
-        self.tilted = tilted
-        self.lower()
+        self.even = cut == 'StemEven'
+        self.lower(cut)
         self.upper()
         self.figures()
         self.signs()
@@ -130,8 +130,56 @@ class Punches:
         self.ink('ce','M530 119C445 30 355 -10 217 -10C109 -10 49 49 49 153C49 345 235 510 397 510Q478 510 539 456L510 414Q457 460 397 460C253 460 99 309 99 153Q99 40 217 40Q375 40 498 157Z')
         self.ink('e','M500 421L527 467Q586 402 543 278L76 199L92 252L502 322Q521 386 500 421Z')
 
-    def lower(self):
-        if self.tilted:self.heads()
+    def even_head(self, chars, left, right, top=510, arc=None):
+        # A round pen on a tilted ellipse. In 4 both contours were scaled
+        # copies, which pinched one diagonal and fattened the other. Offset
+        # along the unit normal instead. Align the four extrema to the cell.
+        tilt = .21
+        gain = sqrt(1-tilt**2)
+        x, y = (right+left)/2, (top-10)/2
+        a, b = (right-left-self.v)/2, (top+10-self.v)/2
+        def outline(side, start=0, end=2*pi):
+            steps = ceil(abs(end-start)/(pi/4))
+            step = (end-start)/steps
+            offset = side*self.v/2
+            handles = 4/3*tan(step/4)
+            knots = []
+            for i in range(steps+1):
+                u = start+i*step
+                dx, dy = -a*sin(u), b*(gain*cos(u)-tilt*sin(u))
+                speed = hypot(dx,dy)
+                px = x+a*cos(u)+offset*dy/speed
+                py = y+b*(gain*sin(u)+tilt*cos(u))-offset*dx/speed
+                # At a tight bend the outside handle travels farther.
+                k = handles*(1+offset*a*b*gain/speed**3)
+                knots.append((px,py,k*dx,k*dy))
+            path = f'{knots[0][0]} {knots[0][1]}'
+            for (p,q,r,s),(i,j,k,l) in zip(knots,knots[1:]):
+                path += f'C{p+r} {q+s} {i-k} {j-l} {i} {j}'
+            return path
+        if chars=='e':
+            # Close the two contours along the bar. A separate bar left
+            # a hairline across the joint on a standard-resolution screen.
+            end = 2*pi-.94
+            self.ink(chars, 'M'+outline(1,-.23,end)+'L'+outline(-1,end,pi-.10)+'Z')
+            self.ink(chars, 'M'+outline(-1,-.05,pi-.31)+'Z', True)
+        elif arc:
+            self.ink(chars, 'M'+outline(1,*arc)+'L'+outline(-1,*reversed(arc))+'Z')
+        else:
+            for side in (1,-1):self.ink(chars, 'M'+outline(side)+'Z', side<0)
+
+    def even_heads(self):
+        self.even_head('o',54,546)
+        self.even_head('bp',72,546)
+        self.even_head('dqg',54,528)
+        self.even_head('a',55,518,310)
+        self.ink('a','M88 448Q184 510 307 510Q518 510 518 328V0H468V328Q468 460 307 460Q197 460 114 405Z')
+        self.even_head('c',54,546,arc=(.51,2*pi-.94))
+        self.even_head('e',54,546)
+
+    def lower(self, cut):
+        if self.even:self.even_heads()
+        elif cut=='StemHeads':self.heads()
         else:self.upright()
         self.serpentine('s',500)
         self.stems_and_tails()
@@ -193,7 +241,7 @@ class Punches:
         self.ink('l',f'M{273-w/2} 740 V166 Q{273-w/2} -10 394 -10 Q466 -10 519 17 L503 {h+13} '
                  f'Q451 {h-10} 408 {h-10} Q{273+w/2} {h-10} {273+w/2} 177 V740Z')
         self.stem('k',76,0,740)
-        self.poly('k',76,154, 451-w*.3,500, 554,500, 76,145-w*1.12)
+        self.poly('k',76,154, 478 if self.even else 451-w*.3,500, 554,500, 76,145-w*1.12)
         self.poly('k',236,246, 236+w*.8,294, 564,0, 562-w*1.28,0)
         foot=w*.52
         self.poly('vy',28,500, 28+w*1.11,500, 300,w*1.26, 572-w*1.11,500, 572,500, 300+foot,0, 300-foot,0)
@@ -203,12 +251,13 @@ class Punches:
     def angles(self, chars, top):
         w,h=self.v,self.h
         wide,cross,zed=chars
-        m=101 if self.bold else 65
+        m=w if self.even else 101 if self.bold else 65
         self.poly(wide,12,top, 12+m,top, 165,top*.2, 300-m*.52,top*.79, 300+m*.52,top*.79,
                   435,top*.2, 588-m,top, 588,top, 435+m*.62,0,435-m*.62,0,300,top*.55,165+m*.62,0,165-m*.62,0)
         self.poly(cross,38,top, 40+w*1.18,top, 568,0, 566-w*1.18,0)
         self.poly(cross,562,top,560-w*1.18,top,32,0,34+w*1.18,0)
-        self.poly(zed,72,top,526,top,526,top-h,154+w*.5,h,539,h,539,0,58,0,58,h,430-w*.44,top-h,72,top-h)
+        left,right=(58+w*1.4,526-w*1.4) if self.even else (154+w*.5,430-w*.44)
+        self.poly(zed,72,top,526,top,526,top-h,left,h,539,h,539,0,58,0,58,h,right,top-h,72,top-h)
 
     def upper(self):
         w,h=self.v,self.h
@@ -238,9 +287,10 @@ class Punches:
         self.stem('KL',81);self.bar('L',81,548,0)
         self.poly('K',101,241,545-w*1.24,700,551,700,101,241-w*1.65)
         self.poly('K',217,350,217+w*.84,415,568,0,564-w*1.22,0)
-        m=109 if self.bold else 70
+        m=w if self.even else 109 if self.bold else 70
+        low=298 if self.even else 245
         self.poly('M',40,0,40,700,40+m*1.18,700,300,700-m*.67-277,560-m*1.18,700,560,700,560,0,
-                  560-m,0,560-m,700-m*1.65,300+m*.36,245,300-m*.36,245,40+m,700-m*1.65,40+m,0)
+                  560-m,0,560-m,700-m*1.65,300+m*.36,low,300-m*.36,low,40+m,700-m*1.65,40+m,0)
         self.stem('N',62);self.stem('N',538-w)
         self.poly('N',62,700,62+w*1.15,700,538,0,538-w*1.15,0)
         self.loop('OQ',47,-10,553,710,k=.63);self.slash('Q',316,173,541,-89)
@@ -278,7 +328,7 @@ class Punches:
 
     def signs(self):
         w,h=self.v,self.h
-        m=96 if self.bold else 62
+        m=w if self.even else 96 if self.bold else 62
         self.note('.:!',300,51);self.note(':;',300,413);self.note('·',300,290)
         self.note('?',279,51)
         self.ink('?',f'M87 610 Q162 710 309 710 Q519 710 519 527 Q519 435 415 360 '
@@ -347,7 +397,7 @@ def build(style):
     study=style.startswith('Stem')
     advance=508 if style=='StemNarrow' else 600
     scale=advance/600
-    face=Punches(bold,study,scale,style=='StemHeads')
+    face=Punches(bold,study,scale,style)
     family='BloodScore Mono'
     ps='BloodScoreMono-'+style
     chars=ascii_letters+digits+punctuation+' –—‘’“”×·©↗…'
@@ -413,5 +463,5 @@ def build(style):
     print(f'{full}: {len(order)} glyphs, advance {advance}, {size} bytes WOFF2')
 
 
-for style in (('Stem','StemNarrow','StemHeads') if '--study' in argv else ('Regular','Bold','Italic')):
+for style in (('Stem','StemNarrow','StemHeads','StemEven') if '--study' in argv else ('Regular','Bold','Italic')):
     build(style)
