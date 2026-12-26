@@ -7,7 +7,7 @@
 A variant is one vtest score with K changes (K=1), each of a kind below, at a random place. The same seed makes the same
 variants. The two programs run side by side, each once over all variants. Those that differ stay in out/mut/SEED/s with
 drawdata in r (reference) and c (ours): `tools/drawdiff.py --check R C`. MATCH=regex picks the scores to start from,
-BSCORE the program to check, REUSE=1 keeps the reference's output of the last run with this seed.
+REAL=1 leaves out what nobody writes (see `unreal`), BSCORE the program to check, REUSE=1 keeps the reference's output of the last run with this seed.
 """
 import collections, copy, glob, importlib.util, io, json, os, random, re, shutil, subprocess, sys, zipfile
 import xml.etree.ElementTree as ET
@@ -266,6 +266,20 @@ KINDS = {f.__name__: f for f in (pitch, rest, articulation, ornament, fermata, s
                                  segment, line_look, manual, note_look, stem_look, beam_look, text_look, move, hide)}
 
 
+def unreal(s):
+    """What no user makes and MuseScore lays out by accident: arpeggios on grace chords, two tremolos or two lyrics of one verse on a
+    chord, notes without strings on tablature (scores without any strings aside)."""
+    for v, c in s.chords:
+        if c.find("Arpeggio") is not None and not full(c): return True
+        if sum(x.tag.startswith("Tremolo") for x in c) > 1: return True
+        verses = [x.findtext("no", "0") for x in c.findall("Lyrics")]
+        if len(verses) != len(set(verses)): return True
+    for staff in s.staves:
+        notes = list(staff.iter("Note")); played = [n for n in notes if n.find("fret") is not None]
+        if len(played) * 2 > len(notes) > len(played): return True
+    return False
+
+
 def variants(seed, count, kinds, out):
     r = random.Random(seed)
     names = sorted(os.path.basename(f)[:-5] for f in glob.glob(CORPUS + "/*.mscz") if re.search(os.environ.get("MATCH", ""), os.path.basename(f)))
@@ -276,6 +290,7 @@ def variants(seed, count, kinds, out):
             for _ in range(k):
                 kind = r.choice(kinds); detail = KINDS[kind](s); did.append(kind + (detail if kind in ("move", "hide") else ""))
         except (LookupError, AttributeError, ValueError, KeyError): continue
+        if os.environ.get("REAL") == "1" and unreal(s): continue
         name = "%04d~%s~%s" % (made, "+".join(did), s.name[:-5])
         s.save(os.path.join(out, name + ".mscz"), name); made += 1
 
