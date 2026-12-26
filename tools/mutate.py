@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Changes the content of vtest scores at random, lays them out by both programs and shows which differ.
 
-    tools/mutate.py SEED [COUNT] [KIND ...]      COUNT variants (default 200) of KINDs of changes (default all)
+    tools/mutate.py SEED [COUNT] [KIND ...]      COUNT variants (default 200) of KINDs of changes (default all but `more`)
 
 A variant is one vtest score with K changes (K=1), each of a kind below, at a random place. The same seed makes the same
 variants. The two programs run side by side, each once over all variants. Those that differ stay in out/mut/SEED/s with
@@ -11,6 +11,7 @@ REAL=1 leaves out what nobody writes (see `unreal`), BSCORE the program to check
 """
 import collections, copy, glob, importlib.util, io, json, os, random, re, shutil, subprocess, sys, time, zipfile
 import xml.etree.ElementTree as ET
+from fractions import Fraction as F
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location("dd", os.path.join(ROOT, "tools/drawdiff.py"))
@@ -266,9 +267,99 @@ KINDS = {f.__name__: f for f in (pitch, rest, articulation, ornament, fermata, s
                                  segment, line_look, manual, note_look, stem_look, beam_look, text_look, move, hide)}
 
 
+LENGTH = {"whole": F(1), "half": F(1, 2), "quarter": F(1, 4), "eighth": F(1, 8), "16th": F(1, 16), "32nd": F(1, 32), "64th": F(1, 64)}
+def at_ticks(m, v):
+    """The chords and rests of a voice with where they start in the measure, and where the voice ends."""
+    out, t = [], F(0)
+    if v.find("Tuplet") is not None or v.find("location") is not None: raise LookupError
+    for x in v:
+        if x.tag not in ("Chord", "Rest") or x.tag == "Chord" and not full(x): continue
+        d = LENGTH.get(x.findtext("durationType"))
+        if d is None or x.find("duration") is not None: raise LookupError
+        out.append((t, x)); t += d * (2 - F(1, 2 ** int(x.findtext("dots", "0"))))
+    return out, t
+def flip(s):
+    """The key X on a mark, or the inspector's position."""
+    x = any_of(s, ("Articulation", "Ornament", "Fermata"))
+    if x.find("anchor") is not None or x.find("placement") is not None or x.find("subtype") is None: raise LookupError
+    at = list(x).index(x.find("subtype")) + 1
+    if x.tag != "Fermata": x.insert(at, el("<anchor>%d</anchor>" % s.r.randint(0, 1))); return
+    up = x.findtext("subtype").endswith("Below"); x[at - 1].text = x.findtext("subtype").replace("Below" if up else "Above", "Above" if up else "Below")
+    x.insert(at, el("<placement>%s</placement>" % ("above" if up else "below")))
+def line(s):
+    """A hairpin, ottava, pedal, trill or text line within a measure or up to the next."""
+    m = s.r.choice(s.measures); v = m.find("voice"); at, end = at_ticks(m, v)
+    if not at: raise LookupError
+    i = s.r.randrange(len(at)); j = s.r.randint(i + 1, len(at))
+    xml = s.r.choice(["<HairPin><subtype>0</subtype></HairPin>", "<HairPin><subtype>1</subtype></HairPin>", "<HairPin><subtype>2</subtype></HairPin>", "<HairPin><subtype>0</subtype><placement>above</placement></HairPin>",
+        "<Ottava><subtype>8va</subtype></Ottava>", "<Ottava><subtype>8vb</subtype></Ottava>", "<Pedal><endHookType>1</endHookType></Pedal>",
+        "<Pedal><beginText><sym>keyboardPedalPed</sym></beginText><endText><sym>keyboardPedalUp</sym></endText><lineVisible>0</lineVisible></Pedal>",
+        "<Trill><subtype>trill</subtype><Ornament><subtype>ornamentTrill</subtype></Ornament></Trill>", "<TextLine><beginText>rit.</beginText><endHookType>1</endHookType></TextLine>", "<PalmMute></PalmMute>"])
+    kind = xml[1:].split(">")[0]; d = (at[j][0] if j < len(at) else end) - at[i][0]
+    v.insert(list(v).index(at[i][1]), el('<Spanner type="%s">%s<next><location><fractions>%s</fractions></location></next></Spanner>' % (kind, xml, d)))
+    stop = el('<Spanner type="%s"><prev><location><fractions>-%s</fractions></location></prev></Spanner>' % (kind, d))
+    v.insert(list(v).index(at[j][1]), stop) if j < len(at) else v.append(stop)
+    return "-" + kind
+def cross(s):
+    """Chords of a piano staff that go to the other one, by Ctrl+Shift+Up or Down."""
+    pairs, n = [], 0
+    for p in s.root.find("Score").findall("Part"):
+        k = len(p.findall("Staff")); pairs += [(n + i, d) for i in range(k) for d in (-1, 1) if 0 <= i + d < k]; n += k
+    if not pairs or any(x.find("StaffType") is not None and x.find("StaffType").get("group") == "tablature" for x in s.root.iter("Staff")): raise LookupError
+    i, d = s.r.choice(pairs); v = s.r.choice([v for m in s.staves[i].findall("Measure") for v in m.findall("voice")])
+    found = [c for c in v.findall("Chord") if full(c) and c.find("staffMove") is None]
+    if not found: raise LookupError
+    a = s.r.randrange(len(found))
+    for c in found[a:a + s.r.randint(1, 4)]: c.insert(0, el("<staffMove>%d</staffMove>" % d))
+def repeat(s):
+    """A repeat over one to four measures, half of them with endings."""
+    row = s.staves[0].findall("Measure"); n = len(row)
+    if n < 3: raise LookupError
+    i = s.r.randrange(n - 2); j = s.r.randint(i + 1, min(n - 2, i + 3))
+    if any(m.find(t) is not None or m.find("voice") is None for m in row[i:j + 2] for t in ("startRepeat", "endRepeat", "multiMeasureRest")): raise LookupError
+    row[i].insert(0, el("<startRepeat/>")); row[j].insert(0, el("<endRepeat>2</endRepeat>"))
+    if s.r.random() < .5: return
+    for k, name in ((j, "1."), (j + 1, "2.")):
+        hook = "<endHookType>1</endHookType>" if k == j else ""
+        volta = el('<Spanner type="Volta"><Volta>%s<beginText>%s</beginText><endings>%s</endings></Volta><next><location><measures>1</measures></location></next></Spanner>' % (hook, name, name[0]))
+        row[k].find("voice").insert(0, volta)
+        if k + 1 < n: row[k + 1].find("voice").insert(0, el('<Spanner type="Volta"><prev><location><measures>-1</measures></location></prev></Spanner>'))
+        else: volta.find("next/location").remove(volta.find("next/location/measures")); raise LookupError
+def jump(s):
+    row = s.staves[0].findall("Measure")
+    s.r.choice(row).insert(0, el(s.r.choice(["<Jump><style>repeat_right</style><text>D.C. al Fine</text><jumpTo>start</jumpTo><playUntil>fine</playUntil><continueAt></continueAt></Jump>",
+        "<Jump><style>repeat_right</style><text>D.S. al Coda</text><jumpTo>segno</jumpTo><playUntil>coda</playUntil><continueAt>codab</continueAt></Jump>",
+        "<Marker><style>repeat_right</style><text>Fine</text><label>fine</label></Marker>", "<Marker><style>repeat_right</style><text>To Coda</text><label>coda</label></Marker>",
+        "<Marker><text><sym>segno</sym></text><label>segno</label></Marker>", "<Marker><text><sym>coda</sym></text><label>codab</label></Marker>"])))
+def key(s):
+    """A change of key in all staves."""
+    if s.root.find(".//Instrument/transposeChromatic") is not None or s.root.find(".//drumset") is not None: raise LookupError
+    rows = [x.findall("Measure") for x in s.staves]; i = s.r.randrange(len(rows[0])); k = s.r.choice([-6, -4, -3, -1, 0, 2, 3, 5, 7])
+    voices = [r[i].find("voice") for r in rows]
+    if any(v is None or v.find("KeySig") is not None or v.find("Clef") is not None for v in voices): raise LookupError
+    for v in voices: v.insert(0, el("<KeySig><concertKey>%d</concertKey></KeySig>" % k))
+def staff_size(s):
+    x = s.r.choice([t for p in s.root.find("Score").findall("Part") for t in p.iter("StaffType")])
+    if x.find("mag") is not None or x.find("small") is not None: raise LookupError
+    x.append(el(s.r.choice(["<small>1</small>", "<mag>0.75</mag>", "<mag>1.25</mag>"])))
+def tuplet_look(s):
+    x = any_of(s, ("Tuplet",))
+    x.insert(0, el(s.r.choice(["<direction>up</direction>", "<direction>down</direction>", "<bracketType>1</bracketType>", "<bracketType>2</bracketType>", "<numberType>1</numberType>", "<numberType>2</numberType>"])))
+def measures(s):
+    """What Format > Style says about measures and staves without music."""
+    s.style(*s.r.choice([("createMultiMeasureRests", 1), ("hideEmptyStaves", 1), ("concertPitch", 1), ("showMeasureNumberOne", 1), ("measureNumberInterval", 1), ("lastSystemFillLimit", 0), ("enableVerticalSpread", 1)]))
+
+# Only by name, or all of them as `more`, so that seeds without them go on making the same scores.
+MORE = {f.__name__: f for f in (flip, line, cross, repeat, jump, key, staff_size, tuplet_look, measures)}
+
 def unreal(s):
     """What no user makes and MuseScore lays out by accident: arpeggios on grace chords, two tremolos or two lyrics of one verse on a
-    chord, notes without strings on tablature (scores without any strings aside)."""
+    chord, two fermatas on one (a file keeps the last, see TASKS), notes without strings on tablature (scores without any strings aside)."""
+    for v in s.root.iter("voice"):
+        on = 0
+        for x in v:
+            on = on + 1 if x.tag == "Fermata" else on if x.tag in ("Tempo", "StaffText", "Dynamic", "Harmony") else 0
+            if on > 1: return True
     for v, c in s.chords:
         if c.find("Arpeggio") is not None and not full(c): return True
         if sum(x.tag.startswith("Tremolo") for x in c) > 1: return True
@@ -288,7 +379,7 @@ def variants(seed, count, kinds, out):
         s, did = Score(os.path.join(CORPUS, r.choice(names) + ".mscz"), r), []
         try:
             for _ in range(k):
-                kind = r.choice(kinds); detail = KINDS[kind](s); did.append(kind + (detail if kind in ("move", "hide") else ""))
+                kind = r.choice(kinds); detail = (KINDS.get(kind) or MORE[kind])(s); did.append(kind + (detail or ""))
         except (LookupError, AttributeError, ValueError, KeyError): continue
         if os.environ.get("REAL") == "1" and unreal(s): continue
         name = "%04d~%s~%s" % (made, "+".join(did), s.name[:-5])
@@ -327,7 +418,7 @@ def main():
     if not reuse:
         shutil.rmtree(base, True)
         for d in "src": os.makedirs(os.path.join(base, d))
-        variants(seed, count, rest_ or list(KINDS), base + "/s")
+        variants(seed, count, [k for x in rest_ for k in (MORE if x == "more" else [x])] or list(KINDS), base + "/s")
     ps = [draw(p, base + "/s", base + "/" + o) for p, o in (((MSCORE, "r"),) if not reuse else ()) + ((dd.BSCORE, "c"),)]
     for p in ps: p.wait()
     if not reuse: resume(base)
