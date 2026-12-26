@@ -148,6 +148,7 @@ priv fn color_edges(path: Path, t: ms_geom.Transform) -> Vec<ColorEdge> {
     local.dx -= dx
     local.dy -= dy
     let pen = ms_geom.Point {}
+    let contour: u64 = 0
     let i: u64 = 0
     while i < path.elements.len() {
         let e = path.elements[i]
@@ -164,13 +165,13 @@ priv fn color_edges(path: Path, t: ms_geom.Transform) -> Vec<ColorEdge> {
                 let u = j.to_f64() / count.to_f64()
                 let v = 1.0 - u
                 let next = a.mul(v * v).add(b.mul(2.0 * u * v)).add(c.mul(u * u))
-                add_color_edge(mut edges, pen, next)
+                add_color_edge(mut edges, pen, next, contour)
                 pen = next
             }
             i += 3
         } else {
             let p = color_point(local, e.pt)
-            if e.kind == 1 { add_color_edge(mut edges, pen, p) }
+            if e.kind == 1 { add_color_edge(mut edges, pen, p, contour) } else { contour = edges.len() }
             pen = p
             i += 1
         }
@@ -193,14 +194,14 @@ priv const COLOR_BAND: i64 = 16 * COLOR_UNIT
 
 @derive(Copy)
 priv struct ColorEdge {
-    x0: i64, y0: i64, x1: i64, y1: i64, sign: i64, slope: i64, rise: i64
+    x0: i64, y0: i64, x1: i64, y1: i64, sign: i64, slope: i64, rise: i64, contour: u64
 }
 
 // Quartz adds half a subpixel and truncates toward zero, including
 // below the baseline. Round-to-nearest darkens the bottoms of digits.
 priv fn color_fixed(v: f64) -> i64 { (v * COLOR_UNIT.to_f64() + 0.5).to_i64() }
 
-priv fn add_color_edge(mut edges: Vec<ColorEdge>, a: ms_geom.Point, b: ms_geom.Point) {
+priv fn add_color_edge(mut edges: Vec<ColorEdge>, a: ms_geom.Point, b: ms_geom.Point, contour: u64 = 0) {
     let up = a.y < b.y
     let low = if up { a } else { b }
     let high = if up { b } else { a }
@@ -212,7 +213,7 @@ priv fn add_color_edge(mut edges: Vec<ColorEdge>, a: ms_geom.Point, b: ms_geom.P
     let sign: i64 = if up { 1 } else { -1 }
     let slope = (x1 - x0) * COLOR_UNIT / (y1 - y0)
     let rise = if x0 == x1 { 0 } else { sign * (y1 - y0) * COLOR_UNIT / (x1 - x0).abs() }
-    edges.push(ColorEdge { x0, y0, x1, y1, sign, slope, rise })
+    edges.push(ColorEdge { x0, y0, x1, y1, sign, slope, rise, contour })
 }
 
 priv fn color_delta(mut delta: [i64], x: i64, amount: i64) {
@@ -265,11 +266,72 @@ priv fn ColorEdge.at_band(e: ColorEdge, y: i64) -> i64 {
     e.x0 - color_ceil(-n, e.y1 - e.y0)
 }
 
-priv fn color_row(mut delta: [i64], e: ColorEdge, y: i64, band: i64) {
+// Quartz interpolates both coordinates at the cut. The fused y can
+// truncate one subpixel short of the band top. Use baseline-relative
+// coordinates, not the translated bitmap row, for this rounding.
+priv fn ColorEdge.cut_top(e: ColorEdge, band: i64, origin: i64) -> i64 {
+    let top = band + COLOR_BAND
+    if e.y1 <= top { return e.y1 }
+    // An entering edge that ends inside this band is clipped from its
+    // lower endpoint. A through edge is clipped from the high end.
+    if e.sign < 0 && e.y0 > band { return top }
+    let dy = (e.y1 - e.y0).to_f64()
+    let t = (e.y1 - top).to_f64() / dy
+    std.f64.fma(t, -dy, (e.y1 - origin).to_f64()).to_i64() + origin
+}
+
+// An exit and the next entry in contour order close the clipped fill
+// along the band top. A shortened closure clips interior crossings too
+// (e.g. the two inside diagonals of an A), not the opposite endpoint.
+priv fn close_color_cut(mut active: Vec<ColorEdge>, edges: [ColorEdge], i: u64, top: i64) {
+    let first = edges[i].contour
+    let a = edges[i].at_band(top)
+    let j = i + 1
+    while true {
+        if j == edges.len() || edges[j].contour != first { j = first }
+        if j == i { return }
+        let e = edges[j]
+        if e.sign < 0 && e.y1 > top && e.y0 <= top {
+            let b = e.at_band(top)
+            for inner in mut active {
+                if inner.y1 == top && inner.x1 > std.num.min(a, b) && inner.x1 < std.num.max(a, b) {
+                    inner.y1 -= 1
+                }
+            }
+            return
+        }
+        j += 1
+    }
+}
+
+priv fn color_band(mut active: Vec<ColorEdge>, edges: [ColorEdge], band: i64, origin: i64) {
+    active.clear()
+    let top = band + COLOR_BAND
+    let short = false
+    for e in edges {
+        if e.y0 >= top || e.y1 <= band { continue }
+        let cut = e
+        cut.y0 = std.num.max(band, e.y0)
+        cut.y1 = e.cut_top(band, origin)
+        cut.x0 = e.at_band(cut.y0)
+        cut.x1 = e.at_band(std.num.min(top, e.y1))
+        active.push(cut)
+        if e.sign > 0 && e.y1 > top && cut.y1 < top { short = true }
+    }
+    if !short { return }
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.sign > 0 && e.y0 < top && e.y1 > top && e.cut_top(band, origin) < top {
+            close_color_cut(mut active, edges, i, top)
+        }
+    }
+}
+
+priv fn color_row(mut delta: [i64], e: ColorEdge, y: i64) {
     let low = std.num.max(y, e.y0)
     let high = std.num.min(y + COLOR_UNIT, e.y1)
     if low >= high { return }
-    if e.x0 == e.x1 {
+    if e.x0 == e.x1 && e.rise == 0 {
         // The vertical fast path clips to the last subpixel of the row.
         let height = std.num.min(high, y + COLOR_UNIT - 1) - low
         color_span(mut delta, e.x0, e.x1, height * e.sign, 0)
@@ -277,10 +339,8 @@ priv fn color_row(mut delta: [i64], e: ColorEdge, y: i64, band: i64) {
     }
     // Walk from opposite ends of the band. Using one intercept for both
     // ends introduces a visible periodic error even on straight lines.
-    let base = std.num.max(band, e.y0)
-    let top = std.num.min(band + COLOR_BAND, e.y1)
-    let a = e.at_band(base) + (((low - base) * e.slope) >> 12)
-    let b = e.at_band(top) + (((high - top) * e.slope) >> 12)
+    let a = e.x0 + (((low - e.y0) * e.slope) >> 12)
+    let b = e.x1 + (((high - e.y1) * e.slope) >> 12)
     color_span(mut delta, std.num.min(a, b), std.num.max(a, b), (high - low) * e.sign, e.rise)
 }
 
@@ -307,7 +367,10 @@ priv fn outline_bitmap(face: FontFace, id: u16, size: u64, cell: ms_geom.Rect, i
     let box = color_ink(cell, ink, italic)
     let w = box.w.ceil().to_u64() + 3
     let h = box.h.ceil().to_u64() + 2
-    let edges = color_edges(face.outline(id)?, color_transform(size, cell, box, h, italic))
+    let t = color_transform(size, cell, box, h, italic)
+    let edges = color_edges(face.outline(id)?, t)
+    let active = Vec.with_capacity<ColorEdge>(edges.len())
+    let origin = t.dy.floor().to_i64() * COLOR_UNIT
     let bottom = h.to_i64() * COLOR_UNIT
     for edge in edges { bottom = std.num.min(bottom, edge.y0) }
     let band = (bottom >> 12) * COLOR_UNIT
@@ -317,7 +380,8 @@ priv fn outline_bitmap(face: FontFace, id: u16, size: u64, cell: ms_geom.Rect, i
         let row = y.to_i64() * COLOR_UNIT
         if row < band { continue }
         while row >= band + COLOR_BAND { band += COLOR_BAND }
-        for edge in edges { color_row(mut delta, edge, row, band) }
+        if row == band || y == 0 { color_band(mut active, edges, band, origin) }
+        for edge in active { color_row(mut delta, edge, row) }
         let area: i64 = 0
         for x in 0..w {
             area += delta[x]
