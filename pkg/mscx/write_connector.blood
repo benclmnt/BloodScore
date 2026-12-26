@@ -27,8 +27,8 @@ priv struct SpanIndex {
     /// SLines without an end element, including a TimeTick shared
     /// with another staff but lacking an anchor on their own.
     priv missing_ends: Set<ms_score.ItemId> = Set.new()
-    /// Ottavas needing an extra TimeTick to keep their closing connector on save.
-    priv kept_ends: Set<ms_score.ItemId> = Set.new()
+    /// Event sequences needing an extra TimeTick to preserve the connector on save.
+    priv kept_ends: Set<u32> = Set.new()
 }
 
 priv fn index_chord(mut index: SpanIndex, cr: ms_score.ItemId, id: ms_score.ItemId, opening: bool) {
@@ -45,33 +45,38 @@ priv fn compare_event(a: SpanEvent, b: SpanEvent) -> Ordering {
     a.sequence.cmp(b.sequence)
 }
 
-// Ottava, Trill and ChordTextLineBase look back for the last chord/rest
-// in doComputeEndElement. Only Ottava also avoids endSegment() in linePos.
-priv fn uses_time_tick(s: ms_score.Score, id: ms_score.ItemId) -> bool {
-    s.spanner(id).anchor == .Segment && s.kind(id) != .Ottava
+// SLine::linePos uses the measure itself for MEASURE anchors. These
+// overrides call startSegment and endSegment even on such a line.
+priv fn uses_segments(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let anchor = s.spanner(id).anchor
+    anchor == .Segment || anchor == .Measure && s.kind(id) is .Pedal | .Hairpin | .Trill | .Vibrato | .GradualTempoChange
 }
 
-/// Whether an ottava's end is written: it makes no TimeTick of its own, so where no chord or rest of its staff
-/// starts, only one that another line made will do (Segment::canWriteSpannerStartEnd).
-priv fn ottava_ends(s: ms_score.Score, id: ms_score.ItemId, bar: ms_score.ItemId, track: u64) -> bool {
-    let end = s.spanner(id).tick2()
-    let rtick = end.sub(s.measure(bar).tick).reduced()
+// Ottava also avoids endSegment() in linePos.
+priv fn uses_time_tick(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    uses_segments(s, id) && s.kind(id) != .Ottava
+}
+
+/// Segment::canWriteSpannerStartEnd for an endpoint that makes no TimeTick
+/// of its own. It can share one created by another line, even on another staff.
+priv fn has_line_host(s: ms_score.Score, id: ms_score.ItemId, bar: ms_score.ItemId, track: u64, tick: ms_score.Fraction) -> bool {
+    let rtick = tick.sub(s.measure(bar).tick).reduced()
     if rtick == s.measure(bar).ticks { return true }
     let seg = s.find_segment(bar, ms_score.SEG_CHORD_REST, rtick)
     if s.line_cr(seg, id, track).ok() || s.find_segment(bar, ms_score.SEG_TIME_TICK, rtick).ok() { return true }
     for other in s.spanners {
         let sp = s.spanner(other)
-        if s.is_generated(other) || s.kind(other) == .Slur || sp.anchor != .Segment { continue }
+        if s.is_generated(other) || s.kind(other) == .Slur || !uses_segments(s, other) { continue }
         let track2 = if sp.track2 == ms_score.NO_TRACK { s.track(other) } else { sp.track2.to_u64() }
-        if sp.tick == end && !s.line_cr(seg, other, s.track(other)).ok() { return true }
-        if sp.tick2() == end && uses_time_tick(s, other) && !s.line_cr(seg, other, track2).ok() { return true }
+        if sp.tick == tick && !s.line_cr(seg, other, s.track(other)).ok() { return true }
+        if sp.tick2() == tick && uses_time_tick(s, other) && !s.line_cr(seg, other, track2).ok() { return true }
     }
     false
 }
 
-/// Whether an end of a line makes a segment where there is none. All starts do (Spanner::startSegment).
+/// Whether this end makes a segment where there is none.
 priv fn starts_or_ends_at_tick(index: SpanIndex, s: ms_score.Score, e: SpanEvent) -> bool {
-    uses_time_tick(s, e.id) || index.kept_ends.contains(e.id) || s.spanner(e.id).anchor == .Segment && e.sequence % 2 == 0
+    index.kept_ends.contains(e.sequence) || uses_segments(s, e.id) && (e.sequence % 2 == 0 || s.kind(e.id) != .Ottava)
 }
 
 priv fn needs_end_anchor(s: ms_score.Score, id: ms_score.ItemId) -> bool {
@@ -123,7 +128,14 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool) -> SpanInd
         let overrun = last == final_bar && b.fraction > s.measure(last).ticks
         if overrun && !test_mode { b.fraction = s.measure(last).ticks }
         let sequence = 2 * i.to_u32()
-        index.events.push(SpanEvent { id, here: a, there: b, sequence })
+        // A volta beginning between beats might have only a closing
+        // connector in TWrite. Check the two ends independently.
+        let measure_line = sp.anchor == .Measure && !uses_segments(s, id)
+        let missing_start = measure_line && !has_line_host(s, id, first, track, sp.tick)
+        if !missing_start || !test_mode {
+            if missing_start { let _ = index.kept_ends.insert(sequence) }
+            index.events.push(SpanEvent { id, here: a, there: b, sequence })
+        }
         if overrun && test_mode {
             // TWrite(SLine) writes ticks when computeEndElement fails.
             // Measure and chord/rest anchors look back one tick first.
@@ -136,11 +148,11 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool) -> SpanInd
         // Mirror Studio's missing <prev> only in diagnostics. On a real
         // save it would discard the whole ending when reopened (volta-3).
         if test_mode && last == final_bar && b.fraction == s.measure(last).ticks && hidden_final_barline(s, last, closed) { continue }
-        if !overrun && s.kind(id) == .Ottava && !ottava_ends(s, id, last, track2) {
+        if !overrun && (measure_line || s.kind(id) == .Ottava) && !has_line_host(s, id, last, track2, sp.tick2()) {
             // As for hidden barlines, reproduce the missing end only in
-            // diagnostics. An unmatched <next> loses the ottava on open.
+            // diagnostics. An unmatched <next> loses the whole line on open.
             if test_mode { continue }
-            let _ = index.kept_ends.insert(id)
+            let _ = index.kept_ends.insert(sequence + 1)
         }
         index.events.push(SpanEvent { id, here: b, there: a, sequence: sequence + 1 })
         // TWrite visits both measures sharing the same tick. When the
