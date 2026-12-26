@@ -253,7 +253,7 @@ class Maker:
             if self.some("ornament", .1): x += one(f'<Ornament><subtype>ornament{pick(["Trill", "Turn", "Mordent"])}</subtype><intervalAbove>second,{pick(["minor", "major"])}</intervalAbove></Ornament>')
             if self.some("arpeggio", .12): x += one(f"<Arpeggio><subtype>{self.r.randrange(6)}</subtype></Arpeggio>")
             if e.pair == 1: x += f'<TremoloTwoChord><subtype>{pick(["c8", "c16", "c32"])}</subtype></TremoloTwoChord>'
-            elif self.some("tremolo", .1): x += one(f'<TremoloSingleChord><subtype>{pick(["r8", "r16", "r32"])}</subtype></TremoloSingleChord>')
+            elif self.some("tremolo", .1) and not e.pair: x += one(f'<TremoloSingleChord><subtype>{pick(["r8", "r16", "r32"])}</subtype></TremoloSingleChord>')
             x += "</Chord>"
         else: x += f"<Rest>{value}</Rest>"
         if e.tuplet == 2: x += "<endTuplet/>"
