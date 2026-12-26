@@ -226,7 +226,15 @@ priv fn outline_bitmap(face: FontFace, id: u16, cell: ms_geom.Rect, ink: ms_geom
 // Store the nearest sample first: even at 50%, which sample was nearer
 // matters for the shift-and-add kernel used on a fractional baseline.
 @derive(Copy)
-priv struct Sample { a: u64, b: u64, weight: u32, coverage: u32 = 255 }
+priv struct Sample { a: u64, b: u64, weight: u32, coverage: u32 = 32767 }
+
+// Keep both edge ramps at 15 bits until the corner product. A footprint
+// ending exactly at a boundary belongs to the preceding interval.
+priv fn edge_coverage(ramp: f64) -> u32 {
+    std.num.clamp((ramp * 32768.0).ceil() - 1.0, 0.0, 32767.0).to_u32()
+}
+
+priv fn sample_alpha(s: Sample) -> u32 { s.coverage >> 7 }
 
 priv fn sample_axis(center: u64, side: u64) -> Sample {
     if center <= 8 { return Sample { a: 0, b: 0, weight: 0 } }
@@ -246,31 +254,41 @@ priv fn sample_axis(center: u64, side: u64) -> Sample {
 // Quartz visits pixel centers using the inverse of a single-precision
 // image scale with a 32.32 step. Even an aligned draw can land just below
 // a phase boundary, e.g. the rounded-up 1.6 scale for 160 -> 256.
-priv fn samples(side: u64, size: u64, shift: f64, flipped: bool = false) -> Vec<Sample> {
+priv fn samples(side: u64, size: u64, shift: f64, flipped: bool = false, shear_scale: f64 = 0.0) -> Vec<Sample> {
     // A fractional top spills into the padding. Begin at the first
     // *covered* row: its signed 32.32 coordinate truncates toward zero,
     // then each following row advances by the truncated step.
     let count = if shift == 0.0 { size } else { size + 1 }
     let axis: Vec<Sample> = Vec.with_capacity(count)
     let scale = (size.to_f64() / side.to_f64()).to_f32().to_f64()
-    let step = (4294967296.0 / scale).to_i64()
+    let inverse = if shear_scale == 0.0 { 1.0 / scale } else { shear_scale * (1.0 / (shear_scale * scale)) }
+    let step = (4294967296.0 * inverse).to_i64()
     let start = if shift > 0.0 { shift - 0.5 } else { shift + 0.5 }
     // A 'flip' negates the inverse scale, not the destination index.
     // The fixed-point step truncates toward zero in either direction.
-    let origin = if flipped { side.to_f64() - start / scale } else { start / scale }
+    let origin = if shear_scale != 0.0 {
+        // The shear uses the full matrix inverse. Retain the rounding
+        // of its determinant and translation before converting to 32.32.
+        let center = if shift > 0.0 { 0.5 } else { 1.5 }
+        center * inverse - (1.0 - shift) * inverse
+    } else if flipped { side.to_f64() - start / scale } else { start / scale }
     if flipped { step = -step }
     let first = (origin * 4294967296.0).to_i64()
     for i in 0..count {
         let pos = first + i.to_i64() * step
         let center = std.num.max(0, pos).to_u64() >> 28
         let sample = sample_axis(center, side)
+        // In a reduced axis a center can reach the second tap even
+        // though its footprint crosses the final source boundary.
+        if side > size && pos + (step >> 1) > (side.to_i64() << 32) {
+            sample = Sample { a: side - 1, b: side - 1, weight: 0 }
+        }
         if shift != 0.0 && (i == 0 || i + 1 == count) {
             // Clip the filter footprint in source coordinates, before
             // clamping to the first/last texel. The accumulated 32.32
             // step can put the edge just above an exact byte boundary.
             let distance = if i == 0 { pos } else { (side.to_i64() << 32) - pos }
-            let covered = (distance + (step >> 1)).to_f64() * scale / 16777216.0
-            sample.coverage = std.num.clamp(covered.ceil() - 1.0, 0.0, 255.0).to_u32()
+            sample.coverage = edge_coverage((distance + (step >> 1)).to_f64() * scale / 4294967296.0)
         }
         // Translation alone skips the weakest magnification taps.
         if side == size && sample.weight == 1 { sample.weight = 0 }
@@ -404,7 +422,7 @@ priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, width: u64, height: u64, f
 // transformed width, then walks the inverse image transform per row.
 @derive(Copy)
 priv struct StrikeRow {
-    first: u64, end: u64, left: f64 = 0.0, right: f64 = 0.0, step: f64 = 0.0, edge: f64 = 0.0
+    first: u64, end: u64, left: f64, right: f64, edge: f64, origin: i64, step: i64
 }
 
 priv fn slanted_edge(height: f64) -> f64 {
@@ -422,25 +440,42 @@ priv fn shear_snap(x: f64) -> f64 {
     (x * (1.0 + ITALIC_SKEW)).round() / (1.0 + ITALIC_SKEW)
 }
 
-// Quartz stores the forward image transform in single precision. Its
-// origin is the top left corner of the snapped strike, even for a flip.
-// Invert only after rounding all coefficients.
+// Quartz rounds the forward transform in the image's integer bounding
+// box, before clipping that box to the glyph cache. Inverse sampling
+// then advances in 32.32 on both axes, even through clipped columns.
 @derive(Copy)
-priv struct StrikeTransform { start: f64, extent: f64, skew: f64, step: f64 }
-
-priv fn shear_transform(span: f64, width: u64, height: u64, size: u64, origin: f64, flipped: bool) -> StrikeTransform {
-    let scale = (span / width.to_f64()).to_f32().to_f64()
-    let vertical = size.to_f64() / height.to_f64()
-    let skew = (vertical * ITALIC_SKEW).to_f32().to_f64() / vertical.to_f32().to_f64()
-    StrikeTransform { start: origin.to_f32().to_f64(), extent: scale * width.to_f64(), skew,
-        step: if flipped { -1.0 / scale } else { 1.0 / scale } }
+priv struct StrikeTransform {
+    start: f64, extent: f64, skew: f64 = 0.0, origin: i64 = 0, step: i64 = 0, row_step: i64 = 0
 }
 
-priv fn StrikeTransform.row(t: StrikeTransform, y: f64) -> StrikeRow {
+priv fn shear_transform(scale: f64, width: u64, height: u64, size: u64, origin: f64, fraction: f64, flipped: bool) -> StrikeTransform {
+    let vertical = size.to_f64() / height.to_f64()
+    let skew = (vertical * ITALIC_SKEW).to_f32().to_f64() / vertical.to_f32().to_f64()
+    let left = (origin - size.to_f64() * ITALIC_SKEW).floor()
+    let offset = (origin - left).to_f32().to_f64()
+    let unit = 4294967296.0 / scale
+    let step = unit.to_i64()
+    let row_step = (skew * unit).to_i64()
+    let first = ((0.5 - offset + (fraction - 0.5) * skew) * unit).to_i64() - left.to_i64() * step
+    if flipped {
+        first = (width.to_i64() << 32) - first
+        step = -step
+        row_step = -row_step
+    }
+    StrikeTransform { start: left + offset, extent: scale * width.to_f64(), skew, origin: first, step, row_step }
+}
+
+priv fn StrikeTransform.row(t: StrikeTransform, index: u64, fraction: f64, height: f64) -> StrikeRow {
+    let y = index.to_f64() + fraction - 0.5
     let x = t.start - y * t.skew
+    // The extreme corners of a partial row stop at the top and bottom
+    // of the image. The filter itself still evaluates at the center.
+    let first = t.start - std.num.min(height, y + 0.5) * t.skew
+    let end = t.start + t.extent - std.num.max(0.0, y - 0.5) * t.skew
     StrikeRow {
-        first: std.num.max(0.0, (x - t.skew * 0.5).floor()).to_u64(), end: (x + t.extent + t.skew * 0.5).ceil().to_u64(),
-        left: x, right: x + t.extent, step: t.step, edge: (1.0 + t.skew) * 0.5
+        first: std.num.max(0.0, first.floor()).to_u64(), end: end.ceil().to_u64(),
+        left: x, right: x + t.extent, origin: t.origin + index.to_i64() * t.row_step, step: t.step,
+        edge: std.num.min(1.0 + t.skew, t.extent) * 0.5
     }
 }
 
@@ -448,20 +483,20 @@ priv fn StrikeRow.sample(row: StrikeRow, x: u64, side: u64) -> Sample {
     // A pixel touching the sloping edge samples just the outermost
     // column, even if its center is beyond the first texel's center.
     let center = x.to_f64() + 0.5
-    let flipped = row.step < 0.0
+    let flipped = row.step < 0
     let distance = if flipped { row.right - center } else { center - row.left }
     if distance < row.edge { return Sample { a: 0, b: 0, weight: 0 } }
     if row.right - row.left - distance < row.edge { return Sample { a: side - 1, b: side - 1, weight: 0 } }
-    sample_axis((distance * row.step.abs() * 16.0).to_u64(), side)
+    let pos = row.origin + x.to_i64() * row.step
+    sample_axis(std.num.max(0, pos).to_u64() >> 28, side)
 }
 
-priv fn StrikeRow.coverage(row: StrikeRow, x: u64, alpha: u32, vertical: f64) -> u32 {
+priv fn StrikeRow.coverage(row: StrikeRow, x: u64, vertical: Sample) -> u32 {
     let center = x.to_f64() + 0.5
     let distance = std.num.min(center - row.left, row.right - center)
     let ramp = 0.5 + distance / (2.0 * row.edge)
-    // At a corner Quartz multiplies the two ramps before quantizing.
-    if ramp >= 1.0 { return alpha }
-    std.num.clamp((ramp * 256.0 - 1.0 / 128.0) * vertical, 0.0, 255.0).to_u32()
+    if ramp >= 1.0 { return sample_alpha(vertical) }
+    (edge_coverage(ramp) * vertical.coverage) >> 22
 }
 
 priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = false, italic: bool = false) -> Pixmap fails { FontError } {
@@ -488,38 +523,40 @@ priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = f
     // image vector. A shear can shrink just the horizontal axis.
     let span = if italic { shear_snap(fitted) } else { size.to_f64() }
     let reverse = flipped
-    let width = std.num.min(side, span.ceil().to_u64())
-    let height = std.num.min(side, if italic { slanted_edge(size.to_f64()).ceil().to_u64() } else { size })
+    // A sliver narrower than one coverage unit doesn't add a texel.
+    let width = std.num.min(side, (span - 1.0 / 256.0).ceil().to_u64())
+    let height = std.num.min(side, if italic { (slanted_edge(size.to_f64()) - 1.0 / 256.0).ceil().to_u64() } else { size })
     if width < side || height < side {
         reduce_strike(mut src.pixels, side, width, height, flipped)
         reverse = false
     }
     let translated = phase != 0.0 || italic
     let cols = if italic { [] } else { samples(width, size, 0.0, reverse) }
-    let rows = samples(height, size, phase)
+    let shear_scale = if italic { (span / width.to_f64()).to_f32().to_f64() } else { 0.0 }
+    let rows = samples(height, size, phase, false, shear_scale)
     // alphaMapBoundingBox reserves a pixel on all sides and one more
     // column for horizontal subpixel positioning.
     let w = color_width(box.w, box.h, italic).ceil().to_u64() + 3
     let h = cell + 2
     let rgba = Vec.filled<u8>(w * h * 4, 0)
     let left = 1 + (box.x.round() - box.x.floor()).to_u64()
-    let transform = if italic {
-        let origin = 1.0 - box.x.floor() + shear_snap(box.x) + (phase - box.y) * ITALIC_SKEW
-        shear_transform(span, width, height, size, origin, reverse)
-    } else { StrikeTransform { start: left.to_f64(), extent: size.to_f64(), skew: 0.0, step: 0.0 } }
     let top: u64 = if phase > 0.0 { 0 } else { 1 }
     let fraction = phase + top.to_f64()
+    let transform = if italic {
+        let origin = 1.0 - box.x.floor() + shear_snap(box.x) + (phase - box.y) * ITALIC_SKEW
+        shear_transform(shear_scale, width, height, size, origin, fraction, reverse)
+    } else { StrikeTransform { start: left.to_f64(), extent: size.to_f64() } }
     for y in 0..rows.len() {
-        let coverage = rows[y].coverage
-        let vertical = if coverage == 255 { 1.0 } else if y == 0 { fraction } else { 1.0 - fraction }
-        let row = transform.row(y.to_f64() + fraction - 0.5)
+        let row = transform.row(y, fraction, size.to_f64())
         for x in row.first..std.num.min(w, row.end) {
             let at = 4 * ((y + top) * w + x)
             let u = if italic { row.sample(x, width) } else { cols[x - left] }
-            let alpha = if italic { row.coverage(x, coverage, vertical) } else { coverage }
+            let alpha = if italic { row.coverage(x, rows[y]) } else { sample_alpha(rows[y]) }
             for j in 0..4 {
                 let value = filtered(src.pixels, u, rows[y], width, j, translated)
-                rgba[at + j] = div255(value * alpha).to_u8()
+                // Quartz rounds to nearest here. Qt's div255 shortcut
+                // is one low at boundaries such as 208 * 236 / 255.
+                rgba[at + j] = ((value * alpha + 127) / 255).to_u8()
             }
             let a = rgba[at + 3].to_u32()
             if a > 0 && a < 255 {
