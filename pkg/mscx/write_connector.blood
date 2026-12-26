@@ -12,6 +12,9 @@ priv struct SpanEvent {
     priv sequence: u32
 }
 
+// A playback step of a clipped line rather than one of its connectors.
+priv const TEMPO_STEP: u32 = std.u32.MAX
+
 @derive(Copy)
 priv struct ChordEnd {
     priv id: ms_score.ItemId
@@ -31,6 +34,8 @@ priv struct SpanIndex {
     priv empty_connectors: Set<ms_score.ItemId> = Set.new()
     /// Event sequences needing an extra TimeTick to preserve the connector on save.
     priv kept_ends: Set<u32> = Set.new()
+    /// Tempo lines whose original curve no longer fits their new length.
+    priv clipped: Set<ms_score.ItemId> = Set.new()
 }
 
 priv fn index_chord(mut index: SpanIndex, cr: ms_score.ItemId, id: ms_score.ItemId, opening: bool) {
@@ -145,7 +150,63 @@ priv fn is_hidden(s: ms_score.Score, last: ms_score.ItemId) -> bool {
 // The first sequence after every opening and closing event.
 priv fn barline_sequence(s: ms_score.Score) -> u32 { (2 * s.spanners.len()).to_u32() }
 
-priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool) -> SpanIndex {
+fn Cut.bars(cut: Cut, s: ms_score.Score) -> (ms_score.ItemId, ms_score.ItemId) {
+    let first = if !cut.first.ok() { s.first_measure() } else if s.kind(cut.first) == .Measure { cut.first } else { s.next_measure(cut.first) }
+    let last = if cut.until.ok() { s.prev_measure(cut.until) } else { s.last_measure() }
+    (first, last)
+}
+
+// Tempo changes govern all voices. Keep a complete line active even
+// when its closing connector belongs to the first excluded measure.
+priv fn cut_tempo_line(mut index: SpanIndex, s: ms_score.Score, cut: Cut, id: ms_score.ItemId, sequence: u32) {
+    let (first, last) = cut.bars(s)
+    if !first.ok() || !last.ok() { return }
+    let start = s.measure(first).tick
+    let end = s.measure(last).tick.add(s.measure(last).ticks)
+    let sp = s.spanner(id)
+    if sp.tick >= end || sp.tick2() <= start { return }
+    if sp.tick < start || sp.tick2() > end { index.clipped.insert(id) }
+    let track = s.track(id)
+    if !cut.has_staff(s.staff_of(id)) {
+        // Use a retained linked copy in preference to moving one.
+        let link = s.item(id).link
+        if link != 0 {
+            let earlier = true
+            for other in s.spanners {
+                if other == id { earlier = false }
+                else if s.item(other).link == link && !s.is_generated(other) && (earlier || cut.has_staff(s.staff_of(other))) { return }
+            }
+        }
+        track = cut.staff * ms_score.VOICES
+    }
+    let track2 = if sp.track2 == ms_score.NO_TRACK || !cut.has_staff(sp.track2.to_u64() / ms_score.VOICES) { track } else { sp.track2.to_u64() }
+    let a = if sp.tick <= start { place(s, first, track, ms_score.FRACTION_ZERO) } else { item_tick_place(s, track, sp.tick) }
+    let b = if sp.tick2() >= end { place(s, last, track2, s.measure(last).ticks) } else { item_tick_place(s, track2, sp.tick2()) }
+    index.events.push(SpanEvent { id, here: a, there: b, sequence })
+    index.events.push(SpanEvent { id, here: b, there: a, sequence: sequence + 1 })
+}
+
+priv fn item_tick_place(s: ms_score.Score, track: u64, tick: ms_score.Fraction) -> Location {
+    let m = s.measure_at(tick)
+    place(s, m, track, tick.sub(s.measure(m).tick).reduced())
+}
+
+// Score::rebuildTempoAndTimeSigMaps uses at least eight steps, even on
+// a one-beat line. Rescaling a factor changes their spacing and easing.
+// Keep the printed fragment but play just its original, unoccupied steps.
+priv fn cut_tempo_steps(mut index: SpanIndex, s: ms_score.Score, cut: Cut) {
+    let (first, last) = cut.bars(s)
+    let start = s.measure(first).tick.ticks()
+    let end = s.measure(last).tick.add(s.measure(last).ticks).ticks()
+    for e in s.tempo.events {
+        // opening_tempos supplies the first tick, even between steps.
+        if e.tick <= start || e.tick >= end || !index.clipped.contains(e.line) { continue }
+        let here = item_tick_place(s, cut.staff * ms_score.VOICES, ms_score.Fraction.from_ticks(e.tick))
+        index.events.push(SpanEvent { id: e.line, here, there: here, sequence: TEMPO_STEP })
+    }
+}
+
+priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool, cut: Cut = Cut {}) -> SpanIndex {
     let index = SpanIndex {}
     let final_anchor: Option<(u8, u64, i32)> = .None
     let final_bar = s.last_measure()
@@ -155,6 +216,10 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool) -> SpanInd
         let id = s.spanners[at]
         let sp = s.spanner(id)
         if s.is_generated(id) || sp.anchor == .Note { continue }
+        if cut.some && s.kind(id) == .GradualTempoChange {
+            cut_tempo_line(mut index, s, cut, id, 2 * i.to_u32())
+            continue
+        }
         // Only lines actually bound to chords go inside the ChordRest
         // elements. A CHORD anchor on a measure connector still uses ticks.
         if s.kind(id) == .Slur || sp.anchor == .Chord && sp.start.ok() && sp.end.ok() { continue }
@@ -267,6 +332,10 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool) -> SpanInd
             index_chord(mut index, cr, id, start)
         }
     }
+    if cut.some {
+        index.events.retain { e => cut.voices[e.here.voice.to_u64()] || s.kind(e.id) == .GradualTempoChange }
+        if !index.clipped.is_empty() { cut_tempo_steps(mut index, s, cut) }
+    }
     index.events.sort_by { a, b => compare_event(a, b) }
     index
 }
@@ -353,7 +422,7 @@ priv fn time_tick_limit(mut index: SpanIndex, s: ms_score.Score, m: ms_score.Ite
         if e.here.staff != first.staff || e.here.measure != first.measure || e.here.voice != first.voice || e.here.fraction != at { break }
         // index_spans appends a second group for the final barline.
         // Leave those ends after annotations on the intervening ChordRest.
-        if e.sequence >= barline_sequence(s) { break }
+        if e.sequence >= barline_sequence(s) && e.sequence != TEMPO_STEP { break }
         if s.line_cr(cr, e.id, track).ok() { continue }
         let j = i
         while j > limit {
@@ -377,8 +446,9 @@ priv fn has_time_tick_event(index: SpanIndex, s: ms_score.Score, m: ms_score.Ite
     false
 }
 
-priv fn emit_event(mut w: Writer, s: ms_score.Score, e: SpanEvent) {
-    write_connector(mut w, s, e.id, e.sequence % 2 == 0, e.here, e.there)
+priv fn emit_event(mut w: Writer, s: ms_score.Score, bar: ms_score.Measure, e: SpanEvent) {
+    if e.sequence == TEMPO_STEP { write_rate(mut w, s.tempo.tempo(bar.tick.add(e.here.fraction).ticks()), false) }
+    else { write_connector(mut w, s, e.id, e.sequence % 2 == 0, e.here, e.there) }
     w.lines.cursor += 1
 }
 

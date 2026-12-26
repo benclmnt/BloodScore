@@ -147,7 +147,7 @@ priv fn score_document(mut ctx: SaveContext) -> Writer {
 priv fn begin_score(mut w: Writer, s: ms_score.Score, open: bool, e: ms_score.Excerpt, inherited: [(str, str)]) {
     w.closed = e.score != 0 && !open && !w.save.standalone
     w.layout_measures = !w.closed && for staff in 0..s.staves.len() { if s.staff_shown(staff) { break true } } else { false }
-    w.lines = index_spans(s, w.save.mode.seed.is_none(), w.closed)
+    w.lines = index_spans(s, w.save.mode.seed.is_none(), w.closed, w.save.cut)
     if !w.closed { w.tie_starts = s.tie_starts() }
     w.parens = generated_parens(s, w.save.plan.system_starts)
     w.start("Score")
@@ -426,7 +426,7 @@ priv fn opening_tempos(s: ms_score.Score, start: ms_score.ItemId, until: ms_scor
             let id = s.first_child(seg)
             while id.ok() {
                 let opening = m == start && s.segment(seg).rtick.is_zero()
-                if opening && s.kind(id) == .Fermata && s.get_bool(id, .Play) && s.get_real(id, .TimeStretch) > 0.0 { rate = s.tempo.tempo(tick - 1) }
+                if opening && s.kind(id) == .Fermata && s.get_bool(id, .Play) && s.get_real(id, .TimeStretch) > 0.0 { rate = s.tempo.before_lines(tick).0 }
                 if s.kind(id) == .TempoText && s.get_bool(id, .Play) {
                     let ty = ms_score.TempoTextType.at(s.item(id).sub.to_u64()) ?? .Normal
                     let follow = s.get_bool(id, .TempoFollowText)
@@ -442,6 +442,40 @@ priv fn opening_tempos(s: ms_score.Score, start: ms_score.ItemId, until: ms_scor
     }
     if !returns { first = .None }
     (first, if inherit && rate != (first ?? ms_score.DEFAULT_TEMPO) { .Some(rate) } else { .None })
+}
+
+// With followText off, aTempo sets an absolute rate without becoming
+// the first normal tempo to which a later tempo primo would return.
+priv fn write_rate(mut w: Writer, beats: f64, primo: bool) {
+    w.start("Tempo")
+    w.tag("tempo", number_text(beats, 6))
+    if !primo { w.tag("type", TEMPO_TYPES[ms_score.TempoTextType.ATempo.index()]) }
+    w.end()
+}
+
+// The first tempo pass sees no gradual changes. Don't let the written
+// steps of a cut line become the rate a fermata stretches or a tempo
+// restores. A normal tempo on the same segment already sets that rate.
+priv fn restore_before_line(mut w: Writer, s: ms_score.Score, seg: ms_score.ItemId) {
+    let need = ms_score.NO_ITEM
+    let id = s.first_child(seg)
+    while id.ok() {
+        if s.kind(id) == .TempoText && s.get_bool(id, .Play) {
+            if s.item(id).sub.to_u64() != ms_score.TempoTextType.ATempo.index() || !s.get_bool(id, .TempoFollowText) { return }
+            if !need.ok() { need = id }
+        }
+        if !need.ok() && s.kind(id) == .Fermata && s.get_bool(id, .Play) && w.save.cut.has_staff(s.staff_of(id)) && w.save.cut.voices[s.track(id) % ms_score.VOICES] {
+            let stretch = s.get_real(id, .TimeStretch)
+            if stretch > 0.0 && !ms_geom.real_eq(stretch, 1.0) { need = id }
+        }
+        id = s.next(id)
+    }
+    if !need.ok() || s.track(need) != w.track && !carries_change(w.save.cut, s, need, w.track) { return }
+    let tick = s.tick(seg).ticks()
+    let (rate, line) = s.tempo.before_lines(tick)
+    if !line.ok() { return }
+    let start = s.measure(w.save.cut.bars(s).0).tick
+    if tick > start.ticks() && (s.spanner(line).tick < start || w.lines.clipped.contains(line)) { write_rate(mut w, rate, false) }
 }
 
 /// `opening` for the first measure of a cut, which has to say its key and meter.
@@ -508,14 +542,12 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
         let track = staff * ms_score.VOICES + voice
         let seg = bar.first_seg
         let cursor = ms_score.FRACTION_ZERO
-        if opening && top && voice == 0 && bar.mmrest_count == 0 && w.save.mode.seed.is_some() {
+        if opening && top && voice == 0 && bar.mmrest_count == 0 {
             let (first, current) = opening_tempos(s, m, w.save.cut.until)
-            for rate in [first, current] {
+            for (rate, primo) in [(first, true), (current, false)] {
                 if rate is .Some(beats) {
                     move_voice(mut w, mut written, voice, mut cursor, ms_score.FRACTION_ZERO)
-                    w.start("Tempo")
-                    w.tag("tempo", number_text(beats, 6))
-                    w.end()
+                    write_rate(mut w, beats, primo)
                 }
             }
         }
@@ -539,10 +571,10 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                     metered = true
                 }
             }
-            let event: Option<SpanEvent> = if selected { next_event(w.lines, bar, staff, voice) } else { .None }
+            let event = next_event(w.lines, bar, staff, voice)
             if event is .Some(e) && (!seg.ok() || e.here.fraction < s.segment(seg).rtick) {
                 move_voice(mut w, mut written, voice, mut cursor, e.here.fraction, starts_or_ends_at_tick(w.lines, s, e))
-                emit_event(mut w, s, e)
+                emit_event(mut w, s, bar, e)
                 continue
             }
             if !seg.ok() { break }
@@ -588,15 +620,16 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                 if lines && s.segment(seg).ty == ms_score.SEG_CHORD_REST && has_time_tick_event(w.lines, s, m, track, at) {
                     // Spanner::endSegment makes a TimeTick before the chord or rest of another voice, with lines but no text.
                     let first = time_tick_limit(mut w.lines, s, m, track, at)
-                    while w.lines.cursor < first && next_event(w.lines, bar, staff, voice) is .Some(e) { emit_event(mut w, s, e) }
+                    while w.lines.cursor < first && next_event(w.lines, bar, staff, voice) is .Some(e) { emit_event(mut w, s, bar, e) }
                 }
+                if w.save.cut.some && annotation.ok() { restore_before_line(mut w, s, seg) }
                 while annotation.ok() {
                     write_item(mut w, s, annotation)
                     annotation = next_annotation(s, s.next(annotation), track, w.save.cut, selected)
                 }
                 if lines {
                     while w.lines.cursor < limit && next_event(w.lines, bar, staff, voice) is .Some(e) && e.here.fraction == at {
-                        emit_event(mut w, s, e)
+                        emit_event(mut w, s, bar, e)
                     }
                 }
                 if element {
