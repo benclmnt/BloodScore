@@ -21,11 +21,17 @@ BSCORE = os.environ.get("BSCORE", os.path.join(ROOT, "app/bscore/bscore"))
 FEATURES = """accid arpeggio artic breath chords cross dots dyn fermata fingering grace hairpin harmony keys lyrics ornament
     ottava pedal repeat rests slurs staves stems tempo text ties tremolo tuplets voices""".split()
 # Tremolos of two chords, those of eighths within beams as well, and small staves, chords and notes. Only by name, so that seeds
-# without them go on making the same scores.
-NAMED = ["pairs", "beamed-pairs", "small"]
+# without them go on making the same scores. `tab` is a guitar's tablature, `linked` below its notes; `bends` and `guitar` lines go
+# with those. `drums` is a drum set.
+NAMED = ["pairs", "beamed-pairs", "small", "tab", "linked", "bends", "guitar", "drums"]
 NATURAL = {0: 14, 2: 16, 4: 18, 5: 13, 7: 15, 9: 17, 11: 19}
 ALTERED = {1: (21, 9), 3: (23, 11), 6: (20, 8), 8: (22, 10), 10: (24, 12)}
 LENGTHS = {F(1, 2): "half", F(1, 4): "quarter", F(1, 8): "eighth", F(1, 16): "16th"}
+STRINGS = [64, 59, 55, 50, 45, 40]
+# Pitch, head, line, voice, stem and name.
+DRUMS = [(36, "normal", 7, 1, 2, "Bass Drum"), (38, "normal", 3, 0, 1, "Snare"), (42, "cross", -1, 0, 1, "Hi-Hat"), (46, "xcircle", -1, 0, 1, "Open Hi-Hat")
+         , (49, "cross", -2, 0, 1, "Crash"), (41, "normal", 5, 0, 1, "Floor Tom"), (48, "normal", 1, 0, 1, "High Tom"), (44, "cross", 9, 1, 2, "Pedal Hi-Hat")]
+TABS = {"tab6StrSimple": (1, 0, 0, 0, 1), "tab6StrCommon": (0, 0, 0, 0, 1), "tab6StrFull": (0, 0, 1, 1, 0)}
 BAR_REST = "<Rest><durationType>measure</durationType><duration>4/4</duration></Rest>"
 
 
@@ -67,6 +73,45 @@ class Maker:
             if pitch % 12 in NATURAL: return pitch, NATURAL[pitch % 12]
             if self.some("accid", .5): return pitch, self.r.choice(ALTERED[pitch % 12])
 
+    def plucked(self, count, voice=0):
+        """Notes on strings beside each other, with what the file says of each."""
+        # Two voices have strings of their own.
+        low, high = (0, 6) if "voices" not in self.on else (3, 6) if voice else (0, 3)
+        first, hand = self.r.randrange(low, high), self.r.choice([0, 0, 2, 5, 7, 9])
+        out = []
+        for s in range(first, min(high, first + count)):
+            fret = self.r.randint(hand, hand + 4)
+            out.append(self.fretted(s, fret))
+        return out
+
+    def fretted(self, s, fret):
+        pitch = STRINGS[s] + fret
+        return pitch, NATURAL.get(pitch % 12) or ALTERED[pitch % 12][0], f"<fret>{fret}</fret><string>{s}</string>"
+
+    def hit(self, count, voice):
+        mine = [d for d in DRUMS if d[3] == voice]
+        return [(d[0], NATURAL.get(d[0] % 12) or ALTERED[d[0] % 12][0], f"<head>{d[1]}</head>") for d in self.r.sample(mine, min(count, len(mine)))]
+
+    def bend(self, chords):
+        """Bends between notes that follow each other, and slight ones."""
+        def line(kind, a, b):
+            return self.piece(f'<Spanner type="GuitarBend"><GuitarBend><guitarBendType>{kind}</guitarBendType></GuitarBend><next><location>{place(a, b)}</location></next></Spanner>'
+                              , f'<Spanner type="GuitarBend"><prev><location>{place(b, a)}</location></prev></Spanner>')
+        up = {}
+        for k, a in enumerate(chords):
+            if len(a.notes) > 1 and self.r.random() < .7: continue
+            n = self.r.randrange(len(a.notes))
+            if self.some("bends", .1) and not a.on_notes[n]:
+                x, y = line(3, a, a); a.on_notes[n] += x + y
+            elif k + 1 < len(chords) and self.some("bends", .4):
+                b = chords[k + 1]
+                if b.at != a.at + a.length or len(b.notes) > 1 or b.on_notes[0] or "Tie" in a.on_notes[n]: continue
+                by = self.r.choice([1, 2, 2, 3] if not up.get(k) else [-up[k], -up[k], 1])
+                pitch = a.notes[n][0] + by
+                b.notes = [(pitch, NATURAL.get(pitch % 12) or ALTERED[pitch % 12][0]) + a.notes[n][2:3]]
+                x, y = line(0, a, b); a.on_notes[n] += x; b.on_notes[0] += y
+                up[k + 1] = up.get(k, 0) + by
+
     def bar(self, at):
         end = at + 1
         while at < end:
@@ -99,6 +144,10 @@ class Maker:
         events = [e for b in range(bars) if not whole[b] for e in self.bar(F(b))]
         for e in events:
             if self.some("rests", .15): continue
+            if self.on & {"tab", "linked", "drums"}:
+                count = pick([1, 1, 2, 3, 4]) if "chords" in self.on else 1
+                e.notes = sorted(self.hit(count, voice) if "drums" in self.on else self.plucked(count, voice))
+                continue
             middle = r.randint(low, high)
             for _ in range(pick([1, 1, 2, 3, 4]) if "chords" in self.on else 1):
                 e.notes.append(self.note(max(low, middle - 8), min(high + 1, middle + 8), [n[0] for n in e.notes]))
@@ -112,6 +161,7 @@ class Maker:
                 x, y = self.piece(f'<Spanner type="Tie"><Tie/><next><location>{place(a, b)}</location></next></Spanner>'
                                   , f'<Spanner type="Tie"><prev><location>{place(b, a)}</location></prev></Spanner>')
                 a.on_notes[k] += x; b.on_notes[k] += y
+        if "bends" in self.on: self.bend(chords)
         k = 0
         while k + 1 < len(events):
             a, b = events[k], events[k + 1]
@@ -121,6 +171,11 @@ class Maker:
             a.pair, b.pair = 1, 2
             k += 1
         self.lines(chords, "slurs", .25, 6, "Slur", inside=True)
+        if "guitar" in self.on:
+            self.lines(chords, "guitar", .15, 3, "HammerOnPullOff", inside=True)
+            if first:
+                for kind in ["LetRing", "PalmMute"]: self.lines(events, "guitar", .06, 5, kind)
+                self.lines(events, "guitar", .06, 3, "Vibrato", lambda: f'<subtype>{pick(["guitarVibrato", "guitarVibratoWide", "vibratoSawtooth"])}</subtype>')
         if first:
             self.lines(events, "hairpin", .15, 5, "HairPin", lambda: f"<subtype>{r.randrange(4)}</subtype>")
             self.lines(events, "ottava", .06, 8, "Ottava", lambda: f'<subtype>{pick(["8va", "8vb", "15ma"])}</subtype>')
@@ -164,15 +219,15 @@ class Maker:
             top = e.notes[-1][0]
             if self.some("grace", .12):
                 kind, ty = pick([("acciaccatura", "eighth"), ("appoggiatura", "16th")])
-                graces = [self.note(top - 5, top + 5, []) for _ in range(pick([1, 1, 2, 3]))]
-                x += "".join(one(f"<Chord><durationType>{ty}</durationType><{kind}/><Note><pitch>{p}</pitch><tpc>{t}</tpc></Note></Chord>") for p, t in graces)
+                graces = [self.plucked(1, voice)[0] if self.on & {"tab", "linked"} else self.hit(1, voice)[0] if "drums" in self.on else self.note(top - 5, top + 5, []) for _ in range(pick([1, 1, 2, 3]))]
+                x += "".join(one(f"<Chord><durationType>{ty}</durationType><{kind}/><Note><pitch>{p}</pitch><tpc>{t}</tpc>{"".join(more)}</Note></Chord>") for p, t, *more in graces)
             move = one("<staffMove>-1</staffMove>") if staff and not voice and (e.value < F(1, 4) or e.pair) and self.some("cross", .3) else ""
             small = one("<small>1</small>") if self.some("small", .15) else ""
             x += f"<Chord>{small}{move}{value}{e.lyrics}{e.inside}"
-            for (pitch, tpc), on in zip(e.notes, e.on_notes):
+            for (pitch, tpc, *more), on in zip(e.notes, e.on_notes):
                 if self.some("fingering", .15): on += one(f"<Fingering><text>{self.r.randint(1, 5)}</text></Fingering>")
                 if self.some("small", .08): on += one("<small>1</small>")
-                x += f"<Note>{on}<pitch>{pitch}</pitch><tpc>{tpc}</tpc></Note>"
+                x += f"<Note>{on}<pitch>{pitch}</pitch><tpc>{tpc}</tpc>{''.join(more)}</Note>"
             if self.some("ornament", .1): x += one(f'<Ornament><subtype>ornament{pick(["Trill", "Turn", "Mordent"])}</subtype><intervalAbove>second,{pick(["minor", "major"])}</intervalAbove></Ornament>')
             if self.some("arpeggio", .12): x += one(f"<Arpeggio><subtype>{self.r.randrange(6)}</subtype></Arpeggio>")
             if e.pair == 1: x += f'<TremoloTwoChord><subtype>{pick(["c8", "c16", "c32"])}</subtype></TremoloTwoChord>'
@@ -189,6 +244,7 @@ class Maker:
         repeat = r.randrange(bars) if "repeat" in self.on else -1
         keys = {b: self.piece(*[f"<KeySig><concertKey>{r.randint(-5, 5)}</concertKey></KeySig>"])[0] for b in range(1, bars) if self.some("keys", .25)}
         parts, music = "", ""
+        if self.on & {"tab", "linked", "drums"}: staves = 1
         for staff in range(staves):
             low, high = (38, 64) if staff else (57, 84)
             ranges = [(low + 8, high), (low, high - 10)] if "voices" in self.on else [(low, high)]
@@ -202,9 +258,46 @@ class Maker:
                 music += "<Measure>" + ("<startRepeat/><endRepeat>2</endRepeat>" if b == repeat else "")
                 music += "".join(f'<voice>{"" if v else head}{x[b]}</voice>' for v, x in enumerate(voices)) + "</Measure>"
             music += "</Staff>"
+        if "drums" in self.on: return self.drums(music)
+        if self.on & {"tab", "linked"}: return self.guitar(music)
         clef = '<clef staff="2">F</clef>' if staves == 2 else ""
         return ('<?xml version="1.0"?><museScore version="4.70"><Score><Division>480</Division>'
                 f'<Part id="1">{parts}<trackName>Piano</trackName><Instrument id="piano"><trackName>Piano</trackName>{clef}</Instrument></Part>{music}</Score></museScore>')
+
+
+    def drums(self, music):
+        kit = "".join(f'<Drum pitch="{p}"><head>{h}</head><line>{l}</line><voice>{v}</voice><name>{n}</name><stem>{s}</stem></Drum>' for p, h, l, v, s, n in DRUMS)
+        return self.whole(f'<Staff id="1"><StaffType group="percussion"><name>perc5Line</name><keysig>0</keysig></StaffType><defaultClef>PERC</defaultClef></Staff><trackName>Drumset</trackName>'
+                          f'<Instrument id="drumset"><trackName>Drumset</trackName><useDrumset>1</useDrumset>{kit}<clef>PERC</clef></Instrument>', music)
+
+    def guitar(self, music):
+        name = self.r.choice(sorted(TABS))
+        stemless, durations, through, rests, above = TABS[name]
+        tab = (f'<StaffType group="tablature"><name>{name}</name><lines>6</lines><lineDistance>1.5</lineDistance><stemless>{stemless}</stemless><timesig>{1 - stemless}</timesig><durations>{durations}</durations>'
+               f'<fretUseTextStyle>0</fretUseTextStyle><fretPresetIdx>0</fretPresetIdx><fretFontSize>9</fretFontSize><linesThrough>0</linesThrough><minimStyle>{1 - stemless}</minimStyle><onLines>1</onLines>'
+               f'<showRests>{rests}</showRests><stemsDown>{above}</stemsDown><stemsThrough>{through}</stemsThrough><upsideDown>0</upsideDown><useNumbers>1</useNumbers></StaffType>')
+        staves = f'<Staff id="1">{tab}</Staff>'
+        if "linked" in self.on:
+            ids = iter(range(1, 100000))
+            def named(m):
+                k = next(ids)
+                return f"{m[0]}<eid>{self.eid(k)}</eid>"
+            top = re.sub(r"<(Chord|Note|Rest|Tie|Slur|GuitarBend|Articulation|StaffText|Tuplet)>", named, music.replace("<Tie/>", "<Tie></Tie>"))
+            low = re.sub(r"<eid>([^<]*)</eid>", r"<linkedTo>\1</linkedTo>", top).replace('<Staff id="1">', '<Staff id="2">')
+            music = top + low
+            staves = (f'<Staff id="1"><eid>{self.eid(100001)}</eid><StaffType group="pitched"><name>stdNormal</name></StaffType><defaultClef>G8vb</defaultClef></Staff>'
+                      f'<Staff id="2"><linkedTo>{self.eid(100001)}</linkedTo>{tab}<defaultClef>G8vb</defaultClef></Staff>')
+        strings = "".join(f"<string>{p}</string>" for p in reversed(STRINGS))
+        return self.whole(f'{staves}<trackName>Guitar</trackName><Instrument id="guitar-nylon"><trackName>Guitar</trackName><clef>G8vb</clef><StringData><frets>19</frets>{strings}</StringData></Instrument>', music)
+
+    def eid(self, k):
+        digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        x = ""
+        while k: x, k = x + digits[k % 64], k // 64
+        return f"{x}_{x}"
+
+    def whole(self, part, music):
+        return f'<?xml version="1.0"?><museScore version="4.70"><Score><Division>480</Division><Part id="1">{part}</Part>{music}</Score></museScore>'
 
 
 def draw(folder, reuse=False):
@@ -248,6 +341,7 @@ def shrink(text, folder):
         if shorter.count("<Measure>") and "Spanner" not in "".join(re.findall(r"<Measure>(?:(?!<Measure>).)*</Measure></Staff>", text)) and still([shorter]): text = shorter
         else: break
     while True:
+        if "<linkedTo>" in text: return text
         # Then whole bars of a voice.
         spots = [m.span(1) for m in re.finditer(r"<voice>(?:<TimeSig>.*?</TimeSig>)?((?:(?!</?voice>).)*)</voice>", text) if m[1] != BAR_REST and "Spanner" not in m[1]]
         found = still([text[:a] + BAR_REST + text[b:] for a, b in spots]) if spots else None
