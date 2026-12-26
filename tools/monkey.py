@@ -176,6 +176,7 @@ def main():
         error = run(score, steps, audit)
         if error:
             found.setdefault(kind(error), []).append((seed, score, steps))
+            print(f'seed {seed}: {error[:300]}', file=sys.stderr, flush=True)
     print(f'{last - first} runs, {sum(map(len, found.values()))} failed in {len(found)} ways', flush=True)
     for want, runs in found.items():
         seed, score, steps = min(runs, key=lambda x: len(x[2]))
