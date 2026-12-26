@@ -1636,9 +1636,13 @@ def generate(module, fonts, pack, signed):
     # CoreText cascades observed in Studio PDFs (not the standalone Qt
     # application's cascade). Only retain the selected blocks, not entire
     # fallback families or their unrelated OpenType features.
+    # Qt PDF ToUnicode omits supplementary scalars. Studio uses Apple
+    # Symbols for the ten nabla and partial differential signs in this
+    # block, then STIX for the styled letters and digits (e.g. 𝑚𝑓).
+    math_alphanumerics = (0x1d400, 0x1d7ff)
     fallbacks = {
-        supplemental.parent / 'Apple Symbols.ttf': [(0x1680, 0x169f), (0x1d100, 0x1d1ff)],
-        supplemental / 'STIXTwoMath.otf': [(0xe000, 0xf8ff)],
+        supplemental.parent / 'Apple Symbols.ttf': [(0x1680, 0x169f), (0x1d100, 0x1d1ff), math_alphanumerics],
+        supplemental / 'STIXTwoMath.otf': [(0xe000, 0xf8ff), math_alphanumerics],
     }
     first_fallback = len(paths)
     mscore = fonts.parent.parent / 'MuseScore 4.app/Contents/MacOS/mscore'
@@ -2227,7 +2231,8 @@ def generate(module, fonts, pack, signed):
               '        if row.0 != 0 { return row }', '    }']
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
         condition = ' || '.join(f'(code >= {hex(a)} && code <= {hex(b)})' for a, b in blocks)
-        lines.append(f'    if {condition} {{ return fallback_row(code, {i}, FACE_{i}, {faces[i][3]}) }}')
+        lines += [f'    if {condition} {{', f'        let row = outline_row({i}, code)',
+                  '        if row.0 != 0 { return row }', '    }']
     lines += ['    let engine = symbol_engine(primary, code)',
               '    if engine == 0 && emoji_candidate(code) { engine = emoji_text_face(primary, code) }',
               '    if engine == 0 { return (0, 0) }',
