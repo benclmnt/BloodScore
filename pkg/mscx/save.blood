@@ -363,6 +363,32 @@ priv fn is_meter_untold(s: ms_score.Score, m: ms_score.ItemId) -> bool {
     true
 }
 
+// Segment::add installs an instrument on the whole part, even when the
+// mark lives in an omitted voice. If its staff is missing, put it on the
+// first retained staff of that part, unless it already has a copy there.
+priv fn carries_change(cut: Cut, s: ms_score.Score, id: ms_score.ItemId, track: u64) -> bool {
+    let staff = s.staff_of(id)
+    if track % ms_score.VOICES != 0 || cut.has_staff(staff) || !changes_instrument(s, id) { return false }
+    let part = s.staves[staff].part
+    let dest = track / ms_score.VOICES
+    if s.staves[dest].part != part || dest != std.num.max(cut.staff, s.parts[part].staff) { return false }
+    let other = s.first_child(s.parent(id))
+    while other.ok() {
+        if !s.is_generated(other) && cut.has_staff(s.staff_of(other)) && changes_instrument(s, other) && s.staves[s.staff_of(other)].part == part { return false }
+        other = s.next(other)
+    }
+    true
+}
+
+priv fn next_annotation(s: ms_score.Score, first: ms_score.ItemId, track: u64, cut: Cut, selected: bool) -> ms_score.ItemId {
+    let id = first
+    while id.ok() {
+        if !s.is_generated(id) && (s.track(id) == track && (selected || changes_instrument(s, id)) || cut.some && carries_change(cut, s, id, track)) { return id }
+        id = s.next(id)
+    }
+    ms_score.NO_ITEM
+}
+
 /// `opening` for the first measure of a cut, which has to say its key and meter.
 priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staff: u64, opening: bool) {
     w.track = staff * ms_score.VOICES
@@ -420,9 +446,8 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
         let track = staff * ms_score.VOICES + voice
         let seg = bar.first_seg
         let cursor = ms_score.FRACTION_ZERO
-        // Key and meter belong to the staff even when voice one is filtered out.
+        // Staff signatures and part changes survive voice filtering.
         let selected = w.save.cut.voices[voice]
-        if !selected && voice != 0 { continue }
         if w.save.cut.some { seek(mut w.lines, bar, staff, voice) }
         let (keyed, metered) = (!opening || voice != 0, !opening || voice != 0)
         loop {
@@ -441,10 +466,6 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                     metered = true
                 }
             }
-            if !selected && seg.ok() && s.segment(seg).ty != ms_score.SEG_KEY_SIG && s.segment(seg).ty != ms_score.SEG_TIME_SIG {
-                seg = s.segment(seg).next
-                continue
-            }
             let event: Option<SpanEvent> = if selected { next_event(w.lines, bar, staff, voice) } else { .None }
             if event is .Some(e) && (!seg.ok() || e.here.fraction < s.segment(seg).rtick) {
                 move_voice(mut w, mut written, voice, mut cursor, e.here.fraction, starts_or_ends_at_tick(w.lines, s, e))
@@ -461,8 +482,8 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
             let replaced = s.segment(seg).ty == ms_score.SEG_END_BAR_LINE && w.save.plan.repeat_ends.contains(seg)
             if replaced && !bar.repeat_end { seg = s.segment(seg).next; continue }
             let id = s.el(seg, track)
-            let annotation = if selected { s.first_child(seg) } else { ms_score.NO_ITEM }
-            let element = id.ok() && !s.is_generated(id)
+            let annotation = next_annotation(s, s.first_child(seg), track, w.save.cut, selected)
+            let element = id.ok() && !s.is_generated(id) && (selected || s.kind(id) is .Clef | .Keysig | .Timesig)
             if element && !w.closed && (s.segment(seg).ty == ms_score.SEG_TIME_SIG_ANNOUNCE || s.segment(seg).ty == ms_score.SEG_KEY_SIG_ANNOUNCE) {
                 element = (w.save.plan.courtesies.lookup(id) ?? id).ok()
             }
@@ -475,7 +496,6 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                     w.save.main_ids.insert(link, eid_of(s, id))
                 }
             }
-            while annotation.ok() && (s.track(annotation) != track || s.is_generated(annotation)) { annotation = s.next(annotation) }
             let at = s.segment(seg).rtick
             // Lines end at chords and rests, or before the last bar line of the score (Segment::canWriteSpannerStartEnd): that
             // is after a clef, unless a part is closed and has no such line.
@@ -498,8 +518,8 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                     while w.lines.cursor < first && next_event(w.lines, bar, staff, voice) is .Some(e) { emit_event(mut w, s, e) }
                 }
                 while annotation.ok() {
-                    if s.track(annotation) == track && !s.is_generated(annotation) { write_item(mut w, s, annotation) }
-                    annotation = s.next(annotation)
+                    write_item(mut w, s, annotation)
+                    annotation = next_annotation(s, s.next(annotation), track, w.save.cut, selected)
                 }
                 if lines {
                     while w.lines.cursor < limit && next_event(w.lines, bar, staff, voice) is .Some(e) && e.here.fraction == at {
@@ -803,7 +823,7 @@ priv fn write_track(mut w: Writer, track: u64) {
     if track != w.track && track != ms_score.NO_TRACK.to_u64() {
         let from = w.save.cut.staff * ms_score.VOICES
         // What goes with a measure is on the first staff, which a selection may leave out. MuseScore counts below 0 then.
-        if track < from && w.save.mode.seed.is_some() { return }
+        if !w.save.cut.has_staff(track / ms_score.VOICES) && w.save.mode.seed.is_some() { return }
         w.int("track", track.to_i64() - from.to_i64())
     }
 }
@@ -1057,20 +1077,21 @@ pub fn write_item(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, look: O
             }
         },
         .StafftypeChange => write_staff_type(mut w, s.staff_type_changes[row]),
-        .StaffState => {
-            w.number("subtype", sub.to_i32())
-            if sub == ms_score.StaffStateType.Instrument.index() {
-                let part = s.staves[s.staff_of(id)].part
-                write_part_instrument(mut w, s.parts[part], .Some(s.tick(id)), .None)
-            }
-        },
         .HarpDiagram => write_pedals(mut w, s, id),
-        .InstrumentChange => {
-            let part = s.staves[s.staff_of(id)].part
-            let slot: u64 = 0
-            for i in 0..part { slot += s.parts[i].midi_channels() }
-            write_part_instrument(mut w, s.parts[part], .Some(s.tick(id)), .Some(slot))
-            if sub != 0 { w.int("init", 1) }
+        .StaffState | .InstrumentChange => {
+            if kind == .StaffState { w.number("subtype", sub.to_i32()) }
+            if changes_instrument(s, id) {
+                let part = s.staves[s.staff_of(id)].part
+                let index = ms_score.at_index(s.parts[part].instruments, s.tick(id)) ?? 0
+                let slot: Option<u64> = .None
+                if kind == .InstrumentChange {
+                    let first: u64 = 0
+                    for i in 0..part { first += s.parts[i].midi_channels() }
+                    slot = .Some(first)
+                }
+                write_part_instrument(mut w, s.parts[part], index, slot)
+            }
+            if kind == .InstrumentChange && sub != 0 { w.int("init", 1) }
         },
         .Dynamic => {
             w.tag("subtype", (ms_score.DynamicType.at(sub) ?? .Other).name())
