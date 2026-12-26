@@ -23,7 +23,9 @@ FEATURES = """accid arpeggio artic breath chords cross dots dyn fermata fingerin
 # Tremolos of two chords, those of eighths within beams as well, and small staves, chords and notes. Only by name, so that seeds
 # without them go on making the same scores. `tab` is a guitar's tablature, `linked` below its notes; `bends` and `guitar` lines go
 # with those. `drums` is a drum set.
-NAMED = ["pairs", "beamed-pairs", "small", "tab", "linked", "bends", "guitar", "drums"]
+# `barlines` go with `voltas` and line breaks, `moved` are elements that the user dragged, hid or let collide.
+NAMED = ["pairs", "beamed-pairs", "small", "tab", "linked", "bends", "guitar", "drums", "clefs", "voltas", "trills", "gliss", "figures", "marks", "jumps", "frets", "barlines"
+    , "moved", "textlines", "techniques"]
 NATURAL = {0: 14, 2: 16, 4: 18, 5: 13, 7: 15, 9: 17, 11: 19}
 ALTERED = {1: (21, 9), 3: (23, 11), 6: (20, 8), 8: (22, 10), 10: (24, 12)}
 LENGTHS = {F(1, 2): "half", F(1, 4): "quarter", F(1, 8): "eighth", F(1, 16): "16th"}
@@ -180,6 +182,14 @@ class Maker:
             self.lines(events, "hairpin", .15, 5, "HairPin", lambda: f"<subtype>{r.randrange(4)}</subtype>")
             self.lines(events, "ottava", .06, 8, "Ottava", lambda: f'<subtype>{pick(["8va", "8vb", "15ma"])}</subtype>')
             self.lines(events, "pedal", .08, 8, "Pedal", lambda: "<endHookType>1</endHookType><beginText>&lt;sym&gt;keyboardPedalPed&lt;/sym&gt;</beginText>")
+            self.lines(events, "trills", .1, 4, "Trill", lambda: f'<subtype>{pick(["trill", "upprall", "downprall", "prallprall"])}</subtype><Ornament><subtype>ornamentTrill</subtype></Ornament>')
+            self.lines(events, "textlines", .07, 6, "TextLine", lambda: f'{pick(["", "<placement>below</placement>"])}<endHookType>{r.randrange(3)}</endHookType><beginText>{pick(["VII", "sul G", ""])}</beginText>')
+            if staff == 0: self.lines(events, "textlines", .07, 8, "GradualTempoChange", lambda: pick(["<tempoChangeType>ritardando</tempoChangeType><beginText>rit.</beginText>", "<tempoChangeType>accelerando</tempoChangeType><beginText>accel.</beginText>"]))
+        for a, b in zip(chords, chords[1:]):
+            if b.at == a.at + a.length and not (a.on_notes[-1] or b.on_notes[-1]) and self.some("gliss", .25):
+                x, y = self.piece(f'<Spanner type="Glissando"><Glissando><subtype>{r.randrange(2)}</subtype><text>gliss.</text></Glissando><next><location>{place(a, b)}</location></next></Spanner>'
+                                  , f'<Spanner type="Glissando"><prev><location>{place(b, a)}</location></prev></Spanner>')
+                a.on_notes[-1] += x; b.on_notes[-1] += y
         for e in events: self.decorate(e, staff, first)
         if first:
             goes_on = False
@@ -201,11 +211,23 @@ class Maker:
             before("harmony", .15, lambda: f'<Harmony><harmonyInfo><name>{pick(["", "m7", "maj7", "7", "sus4"])}</name><root>{self.r.randint(9, 20)}</root></harmonyInfo></Harmony>')
             if staff == 0: before("tempo", .05, lambda: f'<Tempo><tempo>2</tempo><text>{pick(["Allegro", "a tempo", "Presto"])}</text></Tempo>')
         before("text", .08, lambda: f'<StaffText>{pick(["", "<placement>below</placement>"])}<text>{pick(["pizz.", "arco", "dolce cantabile"])}</text></StaffText>')
+        if first:
+            # At the start of a measure the program puts a clef before the bar line.
+            if e.at % 1: before("clefs", .08, lambda: (lambda c: f"<Clef><concertClefType>{c}</concertClefType><transposingClefType>{c}</transposingClefType></Clef>")(pick(["F", "G", "C3", "C4", "G8vb"])))
+            before("figures", .25, lambda: f"<FiguredBass><ticks>{e.length}</ticks><text>{pick(['6', '6 4', '#', '7 b5', '4 3'])}</text></FiguredBass>".replace(" 4", "\n4").replace(" 3", "\n3").replace(" b", "\nb"))
+            before("frets", .15, lambda: "<FretDiagram>" + pick(["", "<Harmony><harmonyInfo><root>14</root></harmonyInfo></Harmony>"]) + "<fretDiagram>"
+                   + "".join(f'<string no="{k}">{pick(["<marker>cross</marker>", "<marker>circle</marker>", f"""<dot fret="{self.r.randint(1, 4)}">normal</dot>"""])}</string>' for k in range(6)) + "</fretDiagram></FretDiagram>")
+            before("techniques", .1, lambda: pick(["<PlayTechAnnotation><text>pizz.</text></PlayTechAnnotation>", "<Expression><text><i>sub.</i></text></Expression>", "<Expression><text>espressivo</text></Expression>"
+                                                   , "<Sticking><text>R</text></Sticking>", "<Sticking><text>L</text></Sticking>"]))
+            if staff == 0:
+                before("marks", .06, lambda: f"<RehearsalMark><text>{pick('ABCDE')}</text></RehearsalMark>")
+                before("marks", .05, lambda: f"<SystemText><text>{pick(['Solo', 'with feeling'])}</text></SystemText>")
         before("fermata", .06, lambda: "<Fermata><subtype>fermataAbove</subtype></Fermata>")
         if not e.notes: return
         if self.some("artic", .3):
             sign = pick("articStaccato articAccent articTenuto articMarcato articStaccatissimo articTenutoStaccato".split()) + "Above"
             e.inside += one(f'<Articulation><subtype>{pick([sign] * 6 + ["stringsUpBow"])}</subtype></Articulation>')
+        if self.some("techniques", .06): e.inside += one(f"<ChordLine><subtype>{self.r.randint(1, 4)}</subtype>{pick(['', '<straight>1</straight>', '<straight>1</straight><wavy>1</wavy>'])}</ChordLine>")
         if self.some("stems", .1): e.inside += one(f'<StemDirection>{pick(["up", "down"])}</StemDirection>')
 
     def xml(self, e, staff, voice):
@@ -243,6 +265,19 @@ class Maker:
         bars, staves = r.choice([3, 4, 6, 8]), 2 if self.on & {"staves", "cross"} else 1
         repeat = r.randrange(bars) if "repeat" in self.on else -1
         keys = {b: self.piece(*[f"<KeySig><concertKey>{r.randint(-5, 5)}</concertKey></KeySig>"])[0] for b in range(1, bars) if self.some("keys", .25)}
+        signs, lines, voltas = {}, {}, []
+        for b in range(bars):
+            if self.some("jumps", .3): signs[b] = self.one(r.choice(["<Marker><style>repeat_left</style><text><sym>segno</sym></text><label>segno</label><markerType>segno</markerType></Marker>"
+                , "<Marker><style>repeat_left</style><text><sym>coda</sym></text><label>codab</label><markerType>codab</markerType></Marker>", "<Marker><style>repeat_right</style><text>Fine</text><label>fine</label><markerType>fine</markerType></Marker>"
+                , "<Jump><style>repeat_right</style><text>D.C. al Fine</text><jumpTo>start</jumpTo><playUntil>fine</playUntil><continueAt></continueAt></Jump>"
+                , "<Jump><style>repeat_right</style><text>D.S. al Coda</text><jumpTo>segno</jumpTo><playUntil>coda</playUntil><continueAt>codab</continueAt></Jump>"]))
+            if self.some("barlines", .2): signs[b] = signs.get(b, "") + self.one(f"<LayoutBreak><subtype>{r.choice(['line', 'line', 'page', 'section'])}</subtype></LayoutBreak>")
+            if b + 1 < bars and self.some("barlines", .3): lines[b] = self.one(f"<BarLine><subtype>{r.choice(['double', 'dashed', 'dotted', 'heavy', 'end', 'start-repeat', 'end-repeat'][:5])}</subtype></BarLine>")
+        if "voltas" in self.on and bars > 3:
+            b = r.randrange(1, bars - 2)
+            signs[b] = signs.get(b, "") + "<endRepeat>2</endRepeat>"
+            for k in range(2):
+                voltas.append((b + k, f'<Spanner type="Volta"><Volta><endHookType>{1 - k}</endHookType><beginText>{k + 1}.</beginText><endings>{k + 1}</endings></Volta><next><location><measures>1</measures></location></next></Spanner>'))
         parts, music = "", ""
         if self.on & {"tab", "linked", "drums"}: staves = 1
         for staff in range(staves):
@@ -255,15 +290,27 @@ class Maker:
             music += f'<Staff id="{staff + 1}">'
             for b in range(bars):
                 head = keys.get(b, "") + ("<TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>" if b == 0 else "")
-                music += "<Measure>" + ("<startRepeat/><endRepeat>2</endRepeat>" if b == repeat else "")
-                music += "".join(f'<voice>{"" if v else head}{x[b]}</voice>' for v, x in enumerate(voices)) + "</Measure>"
+                music += "<Measure>" + ("<startRepeat/><endRepeat>2</endRepeat>" if b == repeat else "") + (signs.get(b, "") if staff == 0 else "")
+                if staff == 0: head += "".join(f'<Spanner type="Volta"><prev><location><measures>-1</measures></location></prev></Spanner>' for a, _ in voltas if a + 1 == b) + "".join(x for a, x in voltas if a == b)
+                line = lines.get(b, "")
+                music += "".join(f'<voice>{"" if v else head}{x[b]}{"" if v else line}</voice>' for v, x in enumerate(voices)) + "</Measure>"
             music += "</Staff>"
+        if "moved" in self.on: music = self.moved(music)
         if "drums" in self.on: return self.drums(music)
         if self.on & {"tab", "linked"}: return self.guitar(music)
         clef = '<clef staff="2">F</clef>' if staves == 2 else ""
         return ('<?xml version="1.0"?><museScore version="4.70"><Score><Division>480</Division>'
                 f'<Part id="1">{parts}<trackName>Piano</trackName><Instrument id="piano"><trackName>Piano</trackName>{clef}</Instrument></Part>{music}</Score></museScore>')
 
+
+    def moved(self, music):
+        """Some elements where the user dragged them, hidden, or where they are without automatic placement."""
+        def change(m):
+            if not self.some("moved", .3): return m[0]
+            how = [f'<offset x="{self.r.randint(-20, 20) / 10}" y="{self.r.randint(-40, 40) / 10}"/>', "<visible>0</visible>", "<autoplace>0</autoplace>"]
+            return m[0] + self.r.choice(how[:1] * 3 + how[1:])
+        kinds = "Dynamic|StaffText|Tempo|Fermata|Articulation|Fingering|Harmony|Lyrics|RehearsalMark|SystemText|FiguredBass|Expression|Rest|Ornament|FretDiagram|Sticking"
+        return re.sub(rf"<({kinds})>", change, music)
 
     def drums(self, music):
         kit = "".join(f'<Drum pitch="{p}"><head>{h}</head><line>{l}</line><voice>{v}</voice><name>{n}</name><stem>{s}</stem></Drum>' for p, h, l, v, s, n in DRUMS)
