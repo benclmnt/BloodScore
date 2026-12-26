@@ -7,11 +7,15 @@ usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] S
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
 that undo and redo bring back what was there, and that a save reads back as it was (app/studio/audit.blood). --pairs opens two scores in
-each run, and goes from one to the other in the middle of drags. --dry draws no window, for a Mac at which nobody is logged in. --worst
+each run, and goes from one to the other in the middle of drags. Each run is an app of its own, so those that draw are at least two
+seconds apart, and one at a time however many of these scripts run (AGENTS.md, "Go easy on the window server"): prefer --dry, which draws no
+window and doesn't wait, also for a Mac at which nobody is logged in. --worst
 leaves out of an audit how the text of a save differs, as long as the save is not refused. Build app/studio/studio with --symbols for
 names in backtraces; STUDIO names another binary. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
+import contextlib
+import fcntl
 import os
 import random
 import re
@@ -27,8 +31,10 @@ DRY = '--dry' in sys.argv
 WORST = '--worst' in sys.argv
 # A run takes a fraction of a second, so while a hang is cut down this is long enough.
 HANGS = 10
-# How long one failure is cut down; what is left then is printed.
-SHRINK = 60
+# How long one failure is cut down; what is left then is printed. With pauses between the runs it takes longer.
+SHRINK = 60 if DRY else 240
+# Seconds between the starts of two apps that draw.
+PAUSE = 2
 OUTSIDE = re.compile(r'(file-|quit|restart|fullscreen|online|help|about|report|ask|play|stop|rewind|record|midi|check-update|print|manage|preference'
                      r'|revert|factory|open|dev|diagnostic|dock|show-cloud|leave|community|load-style|save-style|add-image|copy-lyrics|pause$|loop'
                      r'|metronome|countin|palette-search|find$)')
@@ -120,11 +126,24 @@ def between(steps, seed, score):
     return out
 
 
+@contextlib.contextmanager
+def turn():
+    """Waits until no other app of these scripts draws, and the last one started long enough ago."""
+    if DRY:
+        yield
+        return
+    with open(f'/tmp/studio-draws-{os.getuid()}', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        time.sleep(min(PAUSE, max(0, os.fstat(lock.fileno()).st_mtime + PAUSE - time.time())))
+        os.utime(lock.fileno())
+        yield
+
+
 def run(score, steps, audit, seconds=SECONDS):
     """What went wrong, or None."""
     if audit:
         steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 3 + ['audit']
-    with tempfile.TemporaryDirectory() as home:
+    with turn(), tempfile.TemporaryDirectory() as home:
         try:
             p = subprocess.run([STUDIO, *(['--dry'] if DRY else ['--shot', home + '/shot.png']), '--do', ','.join(steps), *score], capture_output=True, text=True, timeout=seconds
                                , env=dict(os.environ, HOME=home))
