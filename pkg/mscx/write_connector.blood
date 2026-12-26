@@ -27,6 +27,8 @@ priv struct SpanIndex {
     /// SLines without an end element, including a TimeTick shared
     /// with another staff but lacking an anchor on their own.
     priv missing_ends: Set<ms_score.ItemId> = Set.new()
+    /// SpannerWriter wrote the wrapper but neither location (diagnostics only).
+    priv empty_connectors: Set<ms_score.ItemId> = Set.new()
     /// Event sequences needing an extra TimeTick to preserve the connector on save.
     priv kept_ends: Set<u32> = Set.new()
 }
@@ -49,7 +51,8 @@ priv fn compare_event(a: SpanEvent, b: SpanEvent) -> Ordering {
 // overrides call startSegment and endSegment even on such a line.
 priv fn uses_segments(s: ms_score.Score, id: ms_score.ItemId) -> bool {
     let anchor = s.spanner(id).anchor
-    anchor == .Segment || anchor == .Measure && s.kind(id) is .Pedal | .Hairpin | .Trill | .Vibrato | .GradualTempoChange
+    anchor == .Segment || anchor == .Chord && !s.spanner(id).start.ok()
+        || anchor == .Measure && s.kind(id) is .Pedal | .Hairpin | .Trill | .Vibrato | .GradualTempoChange
 }
 
 // Ottava also avoids endSegment() in linePos.
@@ -79,8 +82,48 @@ priv fn starts_or_ends_at_tick(index: SpanIndex, s: ms_score.Score, e: SpanEvent
     index.kept_ends.contains(e.sequence) || uses_segments(s, e.id) && (e.sequence % 2 == 0 || s.kind(e.id) != .Ottava)
 }
 
-priv fn needs_end_anchor(s: ms_score.Score, id: ms_score.ItemId) -> bool {
-    uses_time_tick(s, id) && !(s.kind(id) is .Trill | .LetRing | .HarmonicMark | .WhammyBar | .PickScrape | .Rasgueado | .PalmMute)
+// SpannerWriter requires both elements on a CHORD line even when
+// SLine::linePos has made TimeTicks at both locations. The start can
+// refer back to an earlier chord or rest on the track (Score::findCR).
+priv fn has_chord_ends(s: ms_score.Score, id: ms_score.ItemId, first: ms_score.ItemId, last: ms_score.ItemId, track2: u64) -> bool {
+    let sp = s.spanner(id)
+    let cursor = DisplayCursor {}
+    let m = displayed_measure(mut cursor, s, first)
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    loop {
+        if !seg.ok() || s.tick(seg) > sp.tick { return false }
+        let cr = s.el(seg, s.track(id))
+        if cr.ok() && !(s.kind(cr) == .Rest && s.get_bool(cr, .Gap)) { break }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    let tick = sp.tick2()
+    if takes_end_at_tick(s, id) {
+        let bar = displayed_measure(mut cursor, s, last)
+        let rtick = tick.sub(s.measure(bar).tick)
+        let at = if bar != last && rtick != s.measure(bar).ticks { ms_score.FRACTION_ZERO } else { rtick }
+        let end = s.find_segment(bar, ms_score.SEG_CHORD_REST, at)
+        return end.ok() && s.el(end, track2).ok()
+    }
+    // findChordRestEndingBeforeTickInStaffAndVoice falls back to the
+    // first segment even when its rest overlaps the requested end.
+    if tick.is_zero() { return false }
+    let before = if tick == s.measure(last).tick { s.prev_measure(last) } else { last }
+    if !before.ok() { return false }
+    let bar = displayed_measure(mut cursor, s, before)
+    let top = track2 / ms_score.VOICES * ms_score.VOICES
+    let trill = s.kind(id) == .Trill
+    let start = if trill { track2 } else { top }
+    let stop = if trill { track2 + 1 } else { top + ms_score.VOICES }
+    seg = s.first_segment(bar, ms_score.SEG_CHORD_REST)
+    if seg.ok() && s.el(seg, start).ok() { return true }
+    while seg.ok() && s.tick(seg) < tick {
+        for t in start..stop {
+            let cr = s.el(seg, t)
+            if cr.ok() && s.tick(seg).checked_add(s.actual_ticks(cr)) is .Some(end) && end <= tick { return true }
+        }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    false
 }
 
 // Segment::canWriteSpannerStartEnd accepts the last actual segment, not
@@ -120,6 +163,9 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool) -> SpanInd
         let track = s.track(id)
         let track2 = if sp.track2 == ms_score.NO_TRACK { track } else { sp.track2.to_u64() }
         if !first.ok() || !last.ok() || track >= s.ntracks() || track2 >= s.ntracks() { continue }
+        if test_mode && sp.anchor == .Chord && !has_chord_ends(s, id, first, last, track2) {
+            let _ = index.empty_connectors.insert(id)
+        }
         let a = place(s, first, track, sp.tick.sub(s.measure(first).tick).reduced())
         let b = place(s, last, track2, sp.tick2().sub(s.measure(last).tick).reduced())
         // A 1.x line can outlast the score. No segment can receive
@@ -227,6 +273,7 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool) -> SpanInd
 
 priv fn write_connector(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, opening: bool, here: Location, there: Location) {
     w.start_attr("Spanner", "type", s.kind(id).name())
+    if w.lines.empty_connectors.contains(id) { w.end(); return }
     if opening { write_item(mut w, s, id) }
     w.start(if opening { "next" } else { "prev" })
     w.start("location")
