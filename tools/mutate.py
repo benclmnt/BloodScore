@@ -293,7 +293,7 @@ def line(s):
     i = s.r.randrange(len(at)); j = s.r.randint(i + 1, len(at))
     xml = s.r.choice(["<HairPin><subtype>0</subtype></HairPin>", "<HairPin><subtype>1</subtype></HairPin>", "<HairPin><subtype>2</subtype></HairPin>", "<HairPin><subtype>0</subtype><placement>above</placement></HairPin>",
         "<Ottava><subtype>8va</subtype></Ottava>", "<Ottava><subtype>8vb</subtype></Ottava>", "<Pedal><endHookType>1</endHookType></Pedal>",
-        "<Pedal><beginText><sym>keyboardPedalPed</sym></beginText><endText><sym>keyboardPedalUp</sym></endText><lineVisible>0</lineVisible></Pedal>",
+        "<Pedal><beginText>&lt;sym&gt;keyboardPedalPed&lt;/sym&gt;</beginText><endText>&lt;sym&gt;keyboardPedalUp&lt;/sym&gt;</endText><lineVisible>0</lineVisible></Pedal>",
         "<Trill><subtype>trill</subtype><Ornament><subtype>ornamentTrill</subtype></Ornament></Trill>", "<TextLine><beginText>rit.</beginText><endHookType>1</endHookType></TextLine>", "<PalmMute></PalmMute>"])
     kind = xml[1:].split(">")[0]; d = (at[j][0] if j < len(at) else end) - at[i][0]
     v.insert(list(v).index(at[i][1]), el('<Spanner type="%s">%s<next><location><fractions>%s</fractions></location></next></Spanner>' % (kind, xml, d)))
