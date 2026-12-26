@@ -43,8 +43,8 @@ class Score:
         return self.r.choice(found)
 
     def before(self, xml, first=False):
-        """Puts an element at the tick of a random chord (of the first voice, where MuseScore has all clefs)."""
-        own = {id(c) for m in self.measures if m.find("voice") is not None for c in m.find("voice")} if first else None
+        """Puts an element at the tick of a random chord (for clefs of the first voice, where MuseScore has them all, and not on tablature)."""
+        own = {id(c) for x in self.staves if x.find(".//fret") is None for m in x.findall("Measure") if m.find("voice") is not None for c in m.find("voice")} if first else None
         v, c = self.chord(lambda c: full(c) and (own is None or id(c) in own))
         v.insert(list(v).index(c), el(xml))
 
