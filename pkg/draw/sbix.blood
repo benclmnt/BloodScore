@@ -303,6 +303,19 @@ priv fn filtered(src: [u8], u: Sample, v: Sample, side: u64, j: u64, translated:
 priv struct Tap { pixel: u32, weight: i32 }
 
 priv fn reduction_filter(side: u64, size: u64) -> Vec<Tap> {
+    if size == 1 {
+        // With no distance between output centers Quartz takes a box
+        // average, distributing the fixed-point remainder in the middle.
+        let extra = 16384 % side
+        let first = (side - extra) / 2
+        let taps = Vec.with_capacity<Tap>(side)
+        for i in 0..side {
+            let weight = (16384 / side).to_i32()
+            if i >= first && i < first + extra { weight += 1 }
+            taps.push(Tap { pixel: i.to_u32(), weight })
+        }
+        return taps
+    }
     let scale = (size - 1).to_f64() / (side - 1).to_f64()
     let radius = 2.0 / scale
     let length = (2.0 * radius).to_u64() + 1
@@ -361,12 +374,17 @@ priv fn reduce_rows(src: [u8], mut dst: [u8], taps: [Tap], side: u64, size: u64,
     }
 }
 
-priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, width: u64, height: u64) {
+priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, width: u64, height: u64, flipped: bool = false) {
     let taps = reduction_filter(side, width)
+    // CoreText reflects the source before reducing, not the result. At
+    // half-pixel centers the largest tap is not symmetric under reversal.
+    if flipped {
+        for tap in mut taps { tap.pixel = side.to_u32() - 1 - tap.pixel }
+    }
     let tmp = Vec.filled<u8>(side * width * 4, 0)
     reduce_rows(pixels, mut tmp, taps, side, width, side)
     pixels.truncate(width * height * 4)
-    if width != height { taps = reduction_filter(side, height) }
+    if width != height || flipped { taps = reduction_filter(side, height) }
     reduce_rows(tmp, mut pixels, taps, side, height, width)
     // Negative lobes can put RGB above alpha. Quartz raises alpha after
     // the second pass rather than darkening the colour at these edges.
@@ -391,14 +409,17 @@ priv fn slanted_edge(height: f64) -> f64 {
 // CoreText first snaps the length of the transformed vertical edge.
 // Fit the square to that length, then snap its axis-aligned extent.
 // Rounding the extent directly can miss a pixel in either direction.
-priv fn shear_span(width: f64) -> f64 {
-    let fitted = slanted_edge(width).round() / slanted_edge(1.0)
-    (fitted * (1.0 + ITALIC_SKEW)).round() / (1.0 + ITALIC_SKEW)
+priv fn shear_fit(width: f64) -> f64 {
+    slanted_edge(width).round() / slanted_edge(1.0)
 }
 
-priv fn shear_row(box: ms_geom.Rect, span: f64, side: u64, y: u64, left: u64, flipped: bool) -> StrikeRow {
+priv fn shear_snap(x: f64) -> f64 {
+    (x * (1.0 + ITALIC_SKEW)).round() / (1.0 + ITALIC_SKEW)
+}
+
+priv fn shear_row(box: ms_geom.Rect, span: f64, side: u64, y: u64, left: f64, flipped: bool) -> StrikeRow {
     let scale = (span / side.to_f64()).to_f32().to_f64()
-    let x = left.to_f64() + (0.5 - box.y - y.to_f64()) * ITALIC_SKEW
+    let x = left + (0.5 - box.y - y.to_f64()) * ITALIC_SKEW
     let edge = ITALIC_SKEW * 0.5
     StrikeRow {
         first: std.num.max(0.0, (x - edge).floor()).to_u64(), end: (x + span + edge).ceil().to_u64(),
@@ -407,16 +428,24 @@ priv fn shear_row(box: ms_geom.Rect, span: f64, side: u64, y: u64, left: u64, fl
 }
 
 priv fn StrikeRow.sample(row: StrikeRow, x: u64, side: u64) -> Sample {
-    let origin = if row.step < 0.0 { row.right } else { row.left }
-    sample_axis(std.num.max(0.0, (x.to_f64() + 0.5 - origin) * row.step * 16.0).to_u64(), side)
+    // A pixel touching the sloping edge samples just the outermost
+    // column, even if its center is beyond the first texel's center.
+    let center = x.to_f64() + 0.5
+    let flipped = row.step < 0.0
+    let distance = if flipped { row.right - center } else { center - row.left }
+    let edge = 0.5 * (1.0 + ITALIC_SKEW)
+    if distance < edge { return Sample { a: 0, b: 0, weight: 0 } }
+    if row.right - row.left - distance < edge { return Sample { a: side - 1, b: side - 1, weight: 0 } }
+    sample_axis((distance * row.step.abs() * 16.0).to_u64(), side)
 }
 
-priv fn StrikeRow.coverage(row: StrikeRow, x: u64, alpha: u32) -> u32 {
+priv fn StrikeRow.coverage(row: StrikeRow, x: u64, alpha: u32, vertical: f64) -> u32 {
     let center = x.to_f64() + 0.5
     let distance = std.num.min(center - row.left, row.right - center)
     let ramp = 0.5 + distance / (1.0 + ITALIC_SKEW)
-    // Quartz biases the edge inward by half a 14-bit coverage unit.
-    std.num.min(alpha, std.num.clamp(ramp * 256.0 - 1.0 / 128.0, 0.0, 255.0).to_u32())
+    // At a corner Quartz multiplies the two ramps before quantizing.
+    if ramp >= 1.0 { return alpha }
+    std.num.clamp((ramp * 256.0 - 1.0 / 128.0) * vertical, 0.0, 255.0).to_u32()
 }
 
 priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = false, italic: bool = false) -> Pixmap fails { FontError } {
@@ -425,7 +454,9 @@ priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = f
     // while Qt reserves the whole outward-rounded cell. At small optical
     // sizes the three roundings can differ by a pixel.
     let cell = box.w.ceil().to_u64()
-    let size = box.w.round().to_u64()
+    let fitted = if italic { shear_fit(box.w) } else { box.w }
+    let size = fitted.round().to_u64()
+    if size == 0 { fail .Invalid }
     let phase = box.y + size.to_f64() - (box.bottom() + 0.5).floor()
     let side = src.w.to_u64()
     // Interpolate premultiplied channels. Transparent PNG pixels can
@@ -439,17 +470,16 @@ priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = f
     }
     // Quartz reduces each axis to the outward-rounded length of its
     // image vector. A shear can shrink just the horizontal axis.
-    let span = if italic { shear_span(box.w) } else { size.to_f64() }
+    let span = if italic { shear_snap(fitted) } else { size.to_f64() }
+    let reverse = flipped
     let width = std.num.min(side, span.ceil().to_u64())
     let height = std.num.min(side, if italic { slanted_edge(size.to_f64()).ceil().to_u64() } else { size })
-    if width >= 2 && height >= 2 && (width < side || height < side) {
-        reduce_strike(mut src.pixels, side, width, height)
-    } else {
-        width = side
-        height = side
+    if width < side || height < side {
+        reduce_strike(mut src.pixels, side, width, height, flipped)
+        reverse = false
     }
     let translated = phase != 0.0 || italic
-    let cols = if italic { [] } else { samples(width, size, 0.0, flipped) }
+    let cols = if italic { [] } else { samples(width, size, 0.0, reverse) }
     let rows = samples(height, size, phase)
     // alphaMapBoundingBox reserves a pixel on all sides and one more
     // column for horizontal subpixel positioning.
@@ -457,14 +487,17 @@ priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = f
     let h = cell + 2
     let rgba = Vec.filled<u8>(w * h * 4, 0)
     let left = 1 + (box.x.round() - box.x.floor()).to_u64()
+    let slanted_left = 1.0 - box.x.floor() + shear_snap(box.x)
     let top: u64 = if phase > 0.0 { 0 } else { 1 }
+    let fraction = phase + top.to_f64()
     for y in 0..rows.len() {
         let coverage = rows[y].coverage
-        let row = if italic { shear_row(box, span, width, y + top, left, flipped) } else { StrikeRow { first: left, end: left + size } }
+        let vertical = if coverage == 255 { 1.0 } else if y == 0 { fraction } else { 1.0 - fraction }
+        let row = if italic { shear_row(box, span, width, y + top, slanted_left, reverse) } else { StrikeRow { first: left, end: left + size } }
         for x in row.first..std.num.min(w, row.end) {
             let at = 4 * ((y + top) * w + x)
             let u = if italic { row.sample(x, width) } else { cols[x - left] }
-            let alpha = if italic { row.coverage(x, coverage) } else { coverage }
+            let alpha = if italic { row.coverage(x, coverage, vertical) } else { coverage }
             for j in 0..4 {
                 let value = filtered(src.pixels, u, rows[y], width, j, translated)
                 rgba[at + j] = div255(value * alpha).to_u8()
