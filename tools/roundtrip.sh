@@ -3,17 +3,19 @@
 # Whether edited scores can be saved, opened again and undone: every case of tools/edits/cases.edit and roundtrip.edit, at
 # two places in every score, also with parts and in a part (app/roundtrip says what is checked).
 #
-#   tools/roundtrip.sh [-n I/N] [-m EVERY] [-c CASE] [SCORE|DIR ...]
-#   (default: reference/src/vtest/scores; -n does every Nth score, from the Ith; MuseScore opens every EVERYth result, 0 for none, default 40)
+#   tools/roundtrip.sh [-b] [-n I/N] [-m EVERY] [-c CASE] [SCORE|DIR ...]
+#   (default: reference/src/vtest/scores; -n does every Nth score, from the Ith; MuseScore opens every EVERYth result, 0 for none: MuseScore isn't run at all, default 40;
+#   -b uses app/roundtrip/roundtrip as it was built last: build once, then run a few slices side by side)
 #
-# One at a time; the whole corpus takes about an hour, so take slices. The places follow from the names, so runs repeat.
-# Report, by kind of edit: reports/roundtrip-YYYYMMDD-HHMM.md. Exit 0 only if all went well.
+# The whole corpus takes about an hour, so take slices. The places follow from the names, so runs repeat.
+# Report, by kind of edit: reports/roundtrip-YYYYMMDD-HHMM.md, with -IofN before the .md for a slice (so slices can run side by side). Exit 0 only if all went well.
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-slice=1/1; every=40; only=""
-while getopts n:m:c: a; do case $a in n) slice="$OPTARG" ;; m) every="$OPTARG" ;; c) only="$OPTARG" ;; *) exit 2 ;; esac; done; shift $((OPTIND - 1))
+slice=1/1; every=40; only=""; build=1
+while getopts bn:m:c: a; do case $a in b) build="" ;; n) slice="$OPTARG" ;; m) every="$OPTARG" ;; c) only="$OPTARG" ;; *) exit 2 ;; esac; done; shift $((OPTIND - 1))
 [ $# -gt 0 ] || set -- "$REFERENCE/src/vtest/scores"
-cd "$ROOT" && blood build roundtrip.main -o app/roundtrip/roundtrip >/dev/null || exit 2
+cd "$ROOT" || exit 2
+[ -z "$build" ] || blood build roundtrip.main -o app/roundtrip/roundtrip >/dev/null || exit 2
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/ms" reports
 cat tools/edits/cases.edit tools/edits/roundtrip.edit | awk -v only="$only" 'only == "" || $1 == only' > "$work/spec"
@@ -57,7 +59,7 @@ for i, score in enumerate(scores):
         fail("hang" if code == "timeout" else "crash", " ".join(err.split())[:300], run)
 
 # MuseScore opens what was picked, in one go; if it dies the first file without a result is to blame.
-jobs = [(f"{work}/ms/{k}.mscz", k) for k in names if os.path.exists(f"{work}/ms/{k}.mscz")]
+jobs = [(f"{work}/ms/{k}.mscz", k) for k in names if os.path.exists(f"{work}/ms/{k}.mscz")] if every != "0" else []
 tally["MuseScore"] = len(jobs)
 while jobs:
     json.dump([{"in": f, "out": f + ".ms.mscz"} for f, _ in jobs], open(work + "/jobs.json", "w"))
@@ -82,11 +84,13 @@ for case in list(fails):
             fails[case].remove(x); tally["FAIL"] -= 1; tally["as MuseScore"] += 1
 
 where = {os.path.basename(s): s for s in scores}
-report = f"{root}/reports/roundtrip-{time.strftime('%Y%m%d-%H%M')}.md"
+part = "" if slice_ == "1/1" else "-" + slice_.replace("/", "of")
+report = f"{root}/reports/roundtrip-{time.strftime('%Y%m%d-%H%M')}{part}.md"
 with open(report, "w") as o:
     o.write(f"# Edit, save, open again: slice {slice_} of the scores\n\n{len(scores)} scores, {tally['RUN']} runs in {int(time.time() - start)} s: "
             f"{tally['SAME']} change nothing, {tally['REFUSED']} are refused, {tally['SKIP']} scores are unsound themselves, "
             f"MuseScore opened {tally['MuseScore']} results, {tally['as MuseScore']} change when saved again as in MuseScore. **{tally['FAIL']} failures.**\n\n"
+            + ("MuseScore wasn't run: nothing here says that it opens the results, and it may change some of `again` too.\n\n" if every == "0" else "") +
             "Repeat one: `tools/roundtrip.sh -c CASE SCORE`.\n")
     for case, list_ in sorted(((c, l) for c, l in fails.items() if l), key=lambda x: -len(x[1])):
         o.write(f"\n## {case} ({len(list_)})\n\n")
