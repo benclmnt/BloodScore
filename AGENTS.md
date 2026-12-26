@@ -75,6 +75,10 @@ Opening a score must take < 0.5 s (target: tens of ms even for Beethoven 9/IV).
 - **Honest benchmarks.** A timing only counts when the output is verified correct (`bench.sh` and `bench-edits.sh`
   check it): make sure the benchmark does the real work, not a no-op, a cached result or the wrong thing. Prefer the
   simple design; simple is usually fast. Never trade correctness for speed, in the code or in the test harness.
+- **Never corrupt or lose the user's data** (user: "the worst kind of dealbreaker"). A save replaces a file only after the new bytes
+  are verified to read back as the same score; writes are atomic; the previous file is kept; anything we can't read or write
+  faithfully is refused with a plain message, never "fixed" silently. A defect that can lose or corrupt a score outranks every
+  other item, including parity and speed: tag it `release` and do it first.
 - **Faithful.** The oracle is the reference binary. "Done" means `tools/compare.sh FORMAT` passes on the relevant corpus, plus ported MuseScore unit tests passing as Blood `test` blocks next to the code.
 - **Quiet, alone.** Work from `TASKS.md`. Don't message other agents and don't spawn subagents. If you need something from another workstream, add a `- [ ]` item under its section in `TASKS.md` with `(from W?)`, and work around it meanwhile.
 - **Stay in your lane.** Edit only your own packages, plus `TASKS.md` lines in your section. Small, obvious fixes elsewhere are fine if they unblock you; say so in the commit message.
