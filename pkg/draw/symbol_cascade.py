@@ -259,6 +259,16 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         alias_sources[key] = i
         for style in range(4):
             register(primary, i, style, alias, key)
+    # Songti maps parts of the SMuFL private-use range to empty full-width
+    # glyphs. A letter on either side keeps the probe printable even when
+    # the requested face and all its fallbacks have no ink for the sign.
+    songti = {}
+    for i, row in probe(mscore, primary, ([ord('A'), 0xe260, ord('B')],), ('Lu', 'Co')):
+        face = alias_sources.get(i // 4, i // 4)
+        blank = any(name.startswith('STSongti-SC-') for name in row.get(0xe260, ()))
+        # Synthetic styles and aliases share one FaceIndex.
+        assert face not in songti or songti[face] == blank, primary[i]
+        songti[face] = blank
     # Qt can reuse a previously opened engine. Probe letters separately
     # so Latin, Greek and Cyrillic runs don't affect symbol selection.
     # Likewise, probing compatibility jamo before fullwidth punctuation
@@ -709,4 +719,4 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             _, bold, italic, _ = primary[i]
             presentations[i] = primary[source_key][0], bool(bold), bool(italic), index.get(han)
     instances[optical] = base
-    return lines, sorted(index.values()), optical, instances, alias_sources, presentations
+    return lines, sorted(index.values()), optical, instances, alias_sources, presentations, songti

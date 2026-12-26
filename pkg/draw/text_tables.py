@@ -1648,7 +1648,7 @@ def generate(module, fonts, pack, signed):
     families = {name: i for i, (name, *_) in enumerate(paths[:bundled])}
     substitutions = {families[a]: families[b] for a, b in re.findall(
         r'insertSubstitution\(u"([^"\n]+)",\s*u"([^"\n]+)"\)', module) if a in families}
-    cascade_lines, outlines, optical, instances, alias_sources, presentations = cascade(
+    cascade_lines, outlines, optical, instances, alias_sources, presentations, songti = cascade(
         mscore, paths, fallbacks, members, regular_aliases, substitutions, pack)
     outlines = sorted(set(outlines) | set(substitutions.values()))
     cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
@@ -2021,7 +2021,7 @@ def generate(module, fonts, pack, signed):
         context = ''
         if bidi:
             context = f', rtl: {len(blob)}'
-            if name in ('FreeSerif', 'Petaluma Script'):
+            if songti.get(ident):
                 style = (bold == 'true') + 2 * (italic == 'true')
                 context += f', songti: {1 << style}'
             if name == 'Petaluma Script':
