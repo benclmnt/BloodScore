@@ -20,7 +20,10 @@ priv fn is_kept(k: ms_score.ElementType) -> bool {
 }
 
 /// What a score holds. Undoing takes items out of it without a mark, so what counts is what its measures and lines lead to.
-pub fn tally(s: ms_score.Score) -> Tally {
+pub fn tally(s: ms_score.Score) -> Tally { tally_of(s, .None) }
+
+/// The same, or only what is in the measures, staves and voices of `cut`.
+priv fn tally_of(s: ms_score.Score, cut: Option<Cutout>) -> Tally {
     let out = Tally.new()
     let listed: Vec<bool> = std.Vec.filled(s.items.len(), false)
     for m in s.measures {
@@ -35,9 +38,45 @@ pub fn tally(s: ms_score.Score) -> Tally {
     for i in 0..s.items.len() {
         let id = ms_score.ItemId { raw: i.to_u32() }
         // A slur put on the last note goes back to it. No file keeps that, and it is no reason to refuse to save.
+        if cut is .Some(c) && !c.has(s, id) { continue }
         if s.alive(id) && is_reached(s, listed, id) && !is_slur_to_itself(s, id) { out.counts[s.kind(id).to_int().to_u64()] += 1 }
     }
     out
+}
+
+/// Part of a score: the measures from `first` to before `until`, by their place among the measures and frames.
+@derive(Copy)
+priv struct Cutout {
+    first: u64
+    until: u64
+    cut: ms_mscx.Cut
+}
+
+priv fn Cutout.of(s: ms_score.Score, cut: ms_mscx.Cut) -> Cutout {
+    let c = Cutout { first: 0, until: s.measures.len(), cut }
+    for i in 0..s.measures.len() {
+        if s.measures[i] == cut.first { c.first = i }
+        if s.measures[i] == cut.until { c.until = i }
+    }
+    c
+}
+
+priv fn Cutout.has_track(c: Cutout, track: u64) -> bool {
+    let staff = track / ms_score.VOICES
+    staff >= c.cut.staff && staff < c.cut.staff_end && c.cut.voices[track % ms_score.VOICES]
+}
+
+/// Lines may start or end outside, and what holds for all staves may stand on another.
+priv fn Cutout.has(c: Cutout, s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    if s.kind(id).is_spanner() || s.kind(id).is_line_part() || !c.has_track(s.track(id)) { return false }
+    let x = id
+    while x.ok() {
+        if s.is_system_object(x) || s.kind(x).is_spanner() { return false }
+        if s.kind(x) is .Segment { x = s.segment(x).measure }
+        if s.kind(x) is .Measure { return for i in c.first..c.until { if s.measures[i] == x { break true } } else { false } }
+        x = s.parent(x)
+    }
+    false
 }
 
 /// Whether an item hangs on one of those `listed`, and nothing on the way is made by layout.
@@ -164,11 +203,14 @@ priv fn is_like(a: Sounding, b: Sounding) -> bool {
 }
 
 /// What the measures and notes of `after` have otherwise than those of `before`, for the user.
-pub fn changed_music(before: ms_score.Score, after: ms_score.Score) -> str {
-    let (a, b) = ([before.measure(m).ticks.ticks() for m in before.measures if before.kind(m) is .Measure], [after.measure(m).ticks.ticks() for m in after.measures if after.kind(m) is .Measure])
+pub fn changed_music(before: ms_score.Score, after: ms_score.Score) -> str { changed_from(before, before.measures, notes_of(before), after) }
+
+/// The same for the measures `bars` of a score, with those `notes`.
+priv fn changed_from(before: ms_score.Score, bars: [ms_score.ItemId], notes: [Sounding], after: ms_score.Score) -> str {
+    let (a, b) = ([before.measure(m).ticks.ticks() for m in bars if before.kind(m) is .Measure], [after.measure(m).ticks.ticks() for m in after.measures if after.kind(m) is .Measure])
     if a.len() != b.len() { return "${b.len()} measures for ${a.len()}" }
     for i in 0..a.len() { if (a[i] - b[i]).abs() > 2 { return "the length of measure ${i + 1}" } }
-    let (x, y) = (notes_of(before), notes_of(after))
+    let (x, y) = (notes, notes_of(after))
     for i in 0..std.num.min(x.len(), y.len()) { if !is_like(x[i], y[i]) { return "notes in measure ${std.num.min(x[i].bar, y[i].bar) + 1}" } }
     if x.len() == y.len() { "" } else { "notes at the end" }
 }
@@ -199,6 +241,25 @@ pub fn read_back(path: str, data: [u8]) -> Option<ms_score.Doc> {
         if ms_mscx.is_archive(data) { ms_mscx.load_excerpts(path, data, ms_mscx.LoadOptions { force: true }, mut d)? }
         .Some(move d)
     } catch { _ => .None }
+}
+
+/// Compares part of a score with the file `data` that was made of it.
+pub fn lost_in_cut(s: ms_score.Score, cut: ms_mscx.Cut, path: str, data: [u8]) -> Loss {
+    let .Some(back) = read_back(path, data) else { return Loss { text: "", sure: false } }
+    let c = Cutout.of(s, cut)
+    let gone = missing(tally_of(s, .Some(c)), tally(back.scores[0]))
+    if !gone.is_empty() { return Loss { text: gone, sure: true } }
+    let before: u32 = 0
+    for i in 0..c.first { if s.kind(s.measures[i]) is .Measure { before += 1 } }
+    let bars = s.measures.view_of()[c.first..c.until]
+    let count: u32 = 0
+    for m in bars { if s.kind(m) is .Measure { count += 1 } }
+    let notes: Vec<Sounding> = []
+    for n in notes_of(s) {
+        if n.bar < before || n.bar >= before + count || !c.has_track(n.track.to_u64()) { continue }
+        notes.push(Sounding { bar: n.bar - before, track: n.track - (cut.staff * ms_score.VOICES).to_u32(), ..n })
+    }
+    Loss { text: changed_from(s, bars, notes, back.scores[0]), sure: true }
 }
 
 /// Compares the scores with the file `data` that was made of them and is to be saved as `path`: the very bytes, as they would be
