@@ -376,7 +376,7 @@ def main():
         os.makedirs(folder + "/small", exist_ok=True)
         for i in rest[1:]:
             path = glob.glob(f"{folder}/s/{i}~*")[0]
-            text = shrink(open(path).read(), folder + "/try")
+            text = shrink(open(path).read(), f"{folder}/try-{i}")
             open(f"{folder}/small/{i}.mscx", "w").write(re.sub(r"<!--/?\d+-->", "", text))
             print("##", os.path.basename(path))
             print(brief(text), flush=True)
@@ -403,4 +403,4 @@ def main():
           + " ".join(f"{k} {bad[k]}/{total[k]}" for k in sorted(total, key=lambda k: -bad[k] / total[k]) if bad[k]))
 
 
-main()
+if __name__ == "__main__": main()
