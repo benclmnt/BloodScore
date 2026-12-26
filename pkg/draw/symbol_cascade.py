@@ -59,8 +59,13 @@ NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
                 range(0x2010, 0x2028), range(0x2030, 0x205f), range(0x2212, 0x2217),
                 range(0x221e, 0x221f), range(0x2248, 0x2249), range(0x2260, 0x2266),
                 range(0x22c5, 0x22c6), range(0x29f5, 0x29f6))
+# CJK Compatibility: keep the square katakana separate from the Common
+# signs. The units (including ㎐, ㎑ and ㏈) can also take the surrounding
+# script's engine, e.g. Korean rather than Japanese for 가㏈.
+SQUARE_UNITS = range(0x3380, 0x33de)
+CJK_COMPAT = (range(0x3300, 0x3358), range(0x3358, 0x3400))
 ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS,
-               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE, ARROWS, *BOXED)
+               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE, ARROWS, *BOXED, SQUARE_UNITS)
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -92,7 +97,7 @@ ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
 BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *ARMENIAN, *GEORGIAN, *ETHIOPIC, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
-                 range(0x3000, KANA.stop), COMPAT_JAMO, *ENCLOSED_CJK, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
+                 range(0x3000, KANA.stop), COMPAT_JAMO, *ENCLOSED_CJK, *CJK_COMPAT, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -354,6 +359,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         group = [c for c in labels if unicode_script(c) == script]
         for i, row in probe(mscore, primary, [group], ('No', 'So')):
             choices[i].update((c, names) for c, names in row.items() if c in group)
+    for block in CJK_COMPAT:
+        for i, row in probe(mscore, primary, (block,), ('So',)):
+            choices[i].update((c, names) for c, names in row.items() if c in block)
     # Glottal stop U+0294 and the click letters are uncased (Lo).
     for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
                                (PHONETIC, (*LETTERS, 'Lo', 'Lm', 'Sk')),
@@ -408,6 +416,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # Korean engine instead, depending on the item's script.
             for i, row in enclosed(letter):
                 rows[i].update(row)
+            for i, row in probe(mscore, primary, [[letter], SQUARE_UNITS], (unicodedata.category(chr(letter)), 'So')):
+                rows[i].update((c, names) for c, names in row.items() if c in SQUARE_UNITS)
         if script in ('GEORGIAN', 'ETHIOPIC'):
             # Arrows can stay in the item's fallback engine instead
             # of using the standalone sign (e.g. ሀ↗ in Bravura Text).
