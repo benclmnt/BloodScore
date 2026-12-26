@@ -365,16 +365,26 @@ priv fn is_meter_untold(s: ms_score.Score, m: ms_score.ItemId) -> bool {
 
 // Segment::add installs an instrument on the whole part, even when the
 // mark lives in an omitted voice. If its staff is missing, put it on the
-// first retained staff of that part, unless it already has a copy there.
+// first retained staff of that part. Tempos govern the whole score.
 priv fn carries_change(cut: Cut, s: ms_score.Score, id: ms_score.ItemId, track: u64) -> bool {
     let staff = s.staff_of(id)
-    if track % ms_score.VOICES != 0 || cut.has_staff(staff) || !changes_instrument(s, id) { return false }
-    let part = s.staves[staff].part
+    if track % ms_score.VOICES != 0 || cut.has_staff(staff) { return false }
+    let tempo = s.kind(id) == .TempoText
     let dest = track / ms_score.VOICES
-    if s.staves[dest].part != part || dest != std.num.max(cut.staff, s.parts[part].staff) { return false }
+    let part = s.staves[dest].part
+    if tempo {
+        if dest != cut.staff { return false }
+        if s.item(id).link == 0 { return true }
+    } else if !changes_instrument(s, id) || s.staves[staff].part != part || dest != std.num.max(cut.staff, s.parts[part].staff) { return false }
+    // Prefer any retained copy; otherwise take the first omitted one.
     let other = s.first_child(s.parent(id))
+    let earlier = true
     while other.ok() {
-        if !s.is_generated(other) && cut.has_staff(s.staff_of(other)) && changes_instrument(s, other) && s.staves[s.staff_of(other)].part == part { return false }
+        if other == id { earlier = false }
+        else if !s.is_generated(other) && (earlier || cut.has_staff(s.staff_of(other))) {
+            if tempo && s.item(other).link == s.item(id).link { return false }
+            if !tempo && changes_instrument(s, other) && s.staves[s.staff_of(other)].part == part { return false }
+        }
         other = s.next(other)
     }
     true
@@ -383,10 +393,54 @@ priv fn carries_change(cut: Cut, s: ms_score.Score, id: ms_score.ItemId, track: 
 priv fn next_annotation(s: ms_score.Score, first: ms_score.ItemId, track: u64, cut: Cut, selected: bool) -> ms_score.ItemId {
     let id = first
     while id.ok() {
-        if !s.is_generated(id) && (s.track(id) == track && (selected || changes_instrument(s, id)) || cut.some && carries_change(cut, s, id, track)) { return id }
+        if !s.is_generated(id) {
+            if s.track(id) == track && (selected || changes_instrument(s, id) || s.kind(id) == .TempoText) { return id }
+            if cut.some && carries_change(cut, s, id, track) { return id }
+        }
         id = s.next(id)
     }
     ms_score.NO_ITEM
+}
+
+// Score::rebuildTempoAndTimeSigMaps needs both the tempo in effect and,
+// for a later "tempo primo", the first normal marking. An unlabeled
+// Tempo is a playback-only mark in both readers. Put these before the
+// opening annotations so a change at the cut still takes precedence.
+priv fn opening_tempos(s: ms_score.Score, start: ms_score.ItemId, until: ms_score.ItemId) -> (Option<f64>, Option<f64>) {
+    let tick = s.measure(start).tick.ticks()
+    if tick <= 0 { return (.None, .None) }
+    // An accelerando may reach its final rate exactly on this beat.
+    // A fermata on the opening beat will apply its own stretch again.
+    let rate = s.tempo.tempo(tick)
+    let first: Option<f64> = .None
+    let before = true
+    let inherit = true
+    let returns = false
+    for m in s.measures {
+        if m == until { break }
+        if m == start { before = false }
+        if s.kind(m) != .Measure || before && first.is_some() { continue }
+        let seg = s.first_segment(m, ms_score.SEGS_TIMED)
+        while seg.ok() {
+            let id = s.first_child(seg)
+            while id.ok() {
+                let opening = m == start && s.segment(seg).rtick.is_zero()
+                if opening && s.kind(id) == .Fermata && s.get_bool(id, .Play) && s.get_real(id, .TimeStretch) > 0.0 { rate = s.tempo.tempo(tick - 1) }
+                if s.kind(id) == .TempoText && s.get_bool(id, .Play) {
+                    let ty = ms_score.TempoTextType.at(s.item(id).sub.to_u64()) ?? .Normal
+                    let follow = s.get_bool(id, .TempoFollowText)
+                    if before && ty == .Normal && first.is_none() { first = .Some(ms_score.round_tempo(s.get_real(id, .Tempo))) }
+                    if !before && ty == .TempoPrimo && follow { returns = true }
+                    if opening && !(ty == .ATempo && follow) { inherit = false }
+                }
+                id = s.next(id)
+            }
+            seg = s.next_segment(seg, ms_score.SEGS_TIMED)
+        }
+        if !before && (returns || first.is_none()) { break }
+    }
+    if !returns { first = .None }
+    (first, if inherit && rate != (first ?? ms_score.DEFAULT_TEMPO) { .Some(rate) } else { .None })
 }
 
 /// `opening` for the first measure of a cut, which has to say its key and meter.
@@ -446,6 +500,17 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
         let track = staff * ms_score.VOICES + voice
         let seg = bar.first_seg
         let cursor = ms_score.FRACTION_ZERO
+        if opening && top && voice == 0 && bar.mmrest_count == 0 && w.save.mode.seed.is_some() {
+            let (first, current) = opening_tempos(s, m, w.save.cut.until)
+            for rate in [first, current] {
+                if rate is .Some(beats) {
+                    move_voice(mut w, mut written, voice, mut cursor, ms_score.FRACTION_ZERO)
+                    w.start("Tempo")
+                    w.tag("tempo", number_text(beats, 6))
+                    w.end()
+                }
+            }
+        }
         // Staff signatures and part changes survive voice filtering.
         let selected = w.save.cut.voices[voice]
         if w.save.cut.some { seek(mut w.lines, bar, staff, voice) }
