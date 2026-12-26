@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Changes the content of vtest scores at random, lays them out by both programs and shows which differ.
 
-    tools/mutate.py SEED [COUNT] [KIND ...]      COUNT variants (default 200) of KINDs of changes (default all but `more`)
+    tools/mutate.py SEED [COUNT] [KIND ...]      COUNT variants (default 200) of KINDs of changes (default all but `more` and `extra`)
 
 A variant is one vtest score with K changes (K=1), each of a kind below, at a random place. The same seed makes the same
 variants. The two programs run side by side, each once over all variants. Those that differ stay in out/mut/SEED/s with
@@ -349,8 +349,93 @@ def measures(s):
     """What Format > Style says about measures and staves without music."""
     s.style(*s.r.choice([("createMultiMeasureRests", 1), ("hideEmptyStaves", 1), ("concertPitch", 1), ("showMeasureNumberOne", 1), ("measureNumberInterval", 1), ("lastSystemFillLimit", 0), ("enableVerticalSpread", 1)]))
 
-# Only by name, or all of them as `more`, so that seeds without them go on making the same scores.
+# Only by name, or all of them as `more` (and those below as `extra`), so that seeds without them go on making the same scores.
 MORE = {f.__name__: f for f in (flip, line, cross, repeat, jump, key, staff_size, tuplet_look, measures)}
+
+def next_chord(s, ok=lambda a, b: True):
+    """Two chords right after each other in a voice."""
+    found = []
+    for v in (v for m in s.measures for v in m.findall("voice") if v.find("Tuplet") is None):
+        row = [x for x in v if x.tag in ("Chord", "Rest")]
+        found += [(v, a, b) for a, b in zip(row, row[1:]) if all(c.tag == "Chord" and full(c) and plain(c) and c.find("Note") is not None for c in (a, b)) and ok(a, b)]
+    if not found: raise LookupError
+    return s.r.choice(found)
+def join(a, b, kind, xml, d):
+    """A spanner from one note to another that starts `d` later."""
+    a.insert(0, el('<Spanner type="%s">%s<next><location><fractions>%s</fractions></location></next></Spanner>' % (kind, xml, d)))
+    b.insert(0, el('<Spanner type="%s"><prev><location><fractions>-%s</fractions></location></prev></Spanner>' % (kind, d)))
+def length(c):
+    d = LENGTH.get(c.findtext("durationType"))
+    if d is None or c.find("duration") is not None: raise LookupError
+    return d * (2 - F(1, 2 ** int(c.findtext("dots", "0"))))
+def tie(s):
+    v, a, b = next_chord(s, lambda a, b: a.find("Note/fret") is None and b.find("Note/fret") is None)
+    d, n = length(a), s.r.choice(a.findall("Note"))
+    to = next((x for x in b.findall("Note") if x.findtext("pitch") == n.findtext("pitch")), None)
+    if to is None:
+        to = b.findall("Note")[0]
+        for x in b.findall("Note")[1:]: b.remove(x)
+        for x in list(to):
+            if x.tag != "eid": to.remove(x)
+        to.extend(copy.deepcopy(n.find(t)) for t in ("pitch", "tpc", "tpc2") if n.find(t) is not None)
+    join(n, to, "Tie", "<Tie/>", d)
+def glissando(s):
+    v, a, b = next_chord(s)
+    look = s.r.choice(["", "<subtype>1</subtype>", "<text>gliss.</text>"])
+    join(a.findall("Note")[-1], b.findall("Note")[-1], "Glissando", "<Glissando>%s<diagonal>1</diagonal><anchor>3</anchor></Glissando>" % look, length(a))
+def chordline(s): s.r.choice(s.chord(full)[1].findall("Note")).append(el("<ChordLine><subtype>%d</subtype></ChordLine>" % s.r.randint(1, 4)))
+def tuplet(s):
+    """A chord becomes a triplet or quintuplet of itself, half of them with a rest."""
+    v, c = s.chord(lambda c: plain(c) and full(c) and c.find("dots") is None and c.find("duration") is None and c.findtext("durationType") in ("half", "quarter", "eighth"))
+    if v.find("Tuplet") is not None: raise LookupError
+    names = list(LENGTH); actual, normal = s.r.choice([(3, 2), (5, 4)]); base = names[names.index(c.findtext("durationType")) + normal // 2]
+    at = list(v).index(c); v.remove(c); c.find("durationType").text = base; quiet = s.r.randrange(2 * actual)
+    parts = [el("<Tuplet><normalNotes>%d</normalNotes><actualNotes>%d</actualNotes><baseNote>%s</baseNote><Number><style>tuplet</style><text>%d</text></Number></Tuplet>" % (normal, actual, base, actual))]
+    for i in range(actual):
+        x = copy.deepcopy(c) if i != quiet else el("<Rest><durationType>%s</durationType></Rest>" % base)
+        for t in ("Lyrics", "Articulation", "Arpeggio", "Ornament") if i else ():
+            for y in x.findall(t): x.remove(y)
+        for y in list(x.iter()):
+            for z in y.findall("eid"): y.remove(z)
+        parts.append(x)
+    for i, x in enumerate(parts + [el("<endTuplet/>")]): v.insert(at + i, x)
+def tremolo2(s):
+    """A tremolo between two chords."""
+    v, a, b = next_chord(s, lambda a, b: a.findtext("durationType") == b.findtext("durationType") in ("half", "quarter", "eighth") and a.find("dots") is None and b.find("dots") is None)
+    d = length(a); names = list(LENGTH)
+    for c in (a, b):
+        t = c.find("durationType"); t.text = names[names.index(t.text) - 1]; c.insert(list(c).index(t) + 1, el("<duration>%s</duration>" % d))
+    a.append(el("<TremoloTwoChord><subtype>%s</subtype></TremoloTwoChord>" % s.r.choice(["c8", "c16", "c32"])))
+def fret_diagram(s):
+    root = "<harmonyInfo><root>19</root></harmonyInfo>" if float(s.root.get("version")) >= 4.6 else "<root>19</root>"
+    dots = lambda *x: "".join('<string no="%d">%s</string>' % (i, '<dot fret="%d">normal</dot>' % f if f else "<marker>circle</marker>") for i, f in x)
+    s.before(s.r.choice(["<FretDiagram><Harmony>" + root + "</Harmony><fretDiagram>%s<barre start=\"1\" end=\"5\">2</barre></fretDiagram></FretDiagram>" % dots((2, 4), (3, 4), (4, 4)),
+                         "<FretDiagram><fretOffset>2</fretOffset><fretDiagram>%s</fretDiagram></FretDiagram>" % dots((0, 3), (1, 2), (2, 0))]))
+def figures(s):
+    v, c = s.chord(full); rows = s.r.choice([["<digit>6</digit>"], ["<digit>6</digit>", "<digit>4</digit>"], ["<prefix>2</prefix><digit>7</digit>", "<digit>5</digit>"], ["<digit>4</digit><suffix>3</suffix>", "<digit>3</digit>"]])
+    v.insert(list(v).index(c), el("<FiguredBass><ticks>%s</ticks>%s</FiguredBass>" % (length(c), "".join('<FiguredBassItem><brackets b0="0" b1="0" b2="0" b3="0" b4="0"/>%s</FiguredBassItem>' % x for x in rows))))
+def frame(s):
+    x = s.staves[0]; at = s.r.choice([0] + [list(x).index(m) for m in x.findall("Measure")])
+    x.insert(at, el(s.r.choice(["<VBox><height>10</height><Text><style>title</style><text>Title</text></Text><Text><style>composer</style><text>Composer</text></Text></VBox>",
+        "<VBox><height>5</height></VBox>", "<HBox><width>8</width></HBox>", "<TBox><height>1</height><Text><style>frame</style><text>A few words about the next piece.</text></Text></TBox>"])))
+def section(s): s.r.choice(s.staves[0].findall("Measure")).insert(0, el("<LayoutBreak><subtype>section</subtype></LayoutBreak>"))
+def heads(s):
+    """Not on scores with tablature, whose linked staves have the heads of their notes in common."""
+    if s.root.find(".//fret") is not None: raise LookupError
+    look = s.r.choice(["slash", "cross", "diamond", "triangle-up"])
+    for n in s.chord()[1].findall("Note"):
+        if n.find("head") is None: n.append(el("<head>%s</head>" % look))
+def music_font(s):
+    name = s.r.choice(["Bravura", "Emmentaler", "Gonville", "MuseJazz", "Petaluma", "Finale Maestro", "Finale Broadway"])
+    s.style("musicalSymbolFont", name); s.style("musicalTextFont", name + " Text"); return "-" + name.replace(" ", "")
+def look(s):
+    """What else people change in Format > Style."""
+    k, x = s.r.choice([("spatium", 1.5), ("spatium", 2.2), ("useStraightNoteFlags", 1), ("frenchStyleBeams", 1), ("beamNoSlope", 1), ("lyricsPlacement", 0), ("harmonyPlacement", 1), ("dividerLeft", 1), ("genClef", 0), ("genKeysig", 0),
+        ("genTimesig", 0), ("useGermanNoteNames", 1), ("minSystemDistance", 14), ("staffDistance", 10), ("minNoteDistance", 1), ("measureSpacing", 1.2), ("slurMidWidth", .3), ("startBarlineSingle", 1),
+        ("graceNoteMag", .6), ("smallNoteMag", .6), ("tupletVHeadDistance", 1), ("tupletOutOfStaff", 0), ("articulationAnchorDefault", 2), ("articulationKeepTogether", 0), ("harmonyFretDist", 2), ("dynamicsPlacement", 0), ("hairpinPlacement", 0)])
+    s.style(k, x); return "-%s=%s" % (k, x)
+
+EXTRA = {f.__name__: f for f in (tie, glissando, chordline, tuplet, tremolo2, fret_diagram, figures, frame, section, heads, music_font, look)}
 
 def unreal(s):
     """What no user makes and MuseScore lays out by accident: arpeggios on grace chords, two tremolos or two lyrics of one verse on a
@@ -379,7 +464,7 @@ def variants(seed, count, kinds, out):
         s, did = Score(os.path.join(CORPUS, r.choice(names) + ".mscz"), r), []
         try:
             for _ in range(k):
-                kind = r.choice(kinds); detail = (KINDS.get(kind) or MORE[kind])(s); did.append(kind + (detail or ""))
+                kind = r.choice(kinds); detail = (KINDS.get(kind) or MORE.get(kind) or EXTRA[kind])(s); did.append(kind + (detail or ""))
         except (LookupError, AttributeError, ValueError, KeyError): continue
         if os.environ.get("REAL") == "1" and unreal(s): continue
         name = "%04d~%s~%s" % (made, "+".join(did), s.name[:-5])
@@ -418,7 +503,7 @@ def main():
     if not reuse:
         shutil.rmtree(base, True)
         for d in "src": os.makedirs(os.path.join(base, d))
-        variants(seed, count, [k for x in rest_ for k in (MORE if x == "more" else [x])] or list(KINDS), base + "/s")
+        variants(seed, count, [k for x in rest_ for k in {"more": MORE, "extra": EXTRA}.get(x, [x])] or list(KINDS), base + "/s")
     ps = [draw(p, base + "/s", base + "/" + o) for p, o in (((MSCORE, "r"),) if not reuse else ()) + ((dd.BSCORE, "c"),)]
     for p in ps: p.wait()
     if not reuse: resume(base)
