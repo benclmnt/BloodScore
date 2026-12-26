@@ -62,6 +62,10 @@ def actions(audit):
 def sequence(seed, length, codes, audit):
     r = random.Random(seed)
     out = ['parts', 'open-parts', 'tab/0'] if r.random() < .2 else []
+    # Of its own, so that the other steps of a seed stay as they were.
+    hidden = random.Random(-seed - 3)
+    if out and hidden.random() < .5:
+        out += [f'tab/{hidden.randrange(1, 3)}', f'show-voice/0/{hidden.randrange(4)}', 'tab/0']
     if r.random() < .5:
         out.append(r.choice(['view-mode-continuous', 'view-mode-single']))
     # What a panel shows depends on the selection. The one with palettes is there otherwise.
