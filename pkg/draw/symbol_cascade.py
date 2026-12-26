@@ -29,6 +29,7 @@ LATIN_EXTENDED_D = range(0xa720, 0xa800)
 PHONETIC = (range(0x1d00, 0x1dc0), range(0x2c60, 0x2c80), range(0xa700, LATIN_EXTENDED_D.start), LATIN_EXTENDED_D)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 LETTERLIKE = range(0x2100, 0x2150)
+ARROWS = range(0x2190, 0x2200)
 # Braille Patterns, arrows and operators, and Supplemental Punctuation.
 # Probe separately from the block above: the first engine Qt opens
 # for a sign can change its choice for the following ones.
@@ -53,7 +54,7 @@ NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
                 range(0x221e, 0x221f), range(0x2248, 0x2249), range(0x2260, 0x2266),
                 range(0x22c5, 0x22c6), range(0x29f5, 0x29f6))
 ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS,
-               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE)
+               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE, ARROWS)
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -69,13 +70,16 @@ KOREAN_MEMBER = '.AppleSDGothicNeoI-Regular'
 UI_NAMES = {KOREAN_MEMBER: KOREAN_UI, '.HiraKakuInterface-W4': '.AppleJapaneseFont-Regular'}
 ARMENIAN_UI = '.SFArmenian-Regular'
 ARMENIAN = (range(0x530, 0x590), range(0xfb13, 0xfb18))
+GEORGIAN_UI = '.SFGeorgian-Regular'
+MTAVRULI = range(0x1c90, 0x1cc0)
+GEORGIAN = (range(0x10a0, 0x1100), MTAVRULI)
 HEBREW = (range(0x591, 0x600),)
 LATIN_FORMS = (range(0xfb00, 0xfb07),)
 HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
-BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *ARMENIAN, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
+BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *ARMENIAN, *GEORGIAN, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
                  range(0x3000, KANA.stop), COMPAT_JAMO, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -126,7 +130,10 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
         text_input = symbols[1:3] + symbols[0] + symbols[3:]
     # Arabic Extended-A and Latin Extended-D have little or no
     # coverage in several cascades. Check the dense blocks.
-    sparse = ARABIC_EXTENDED_A if blocks == ARABIC else LATIN_EXTENDED_D if blocks == PHONETIC else ()
+    # Helvetica Oblique and Menlo map Mtavruli capitals to the same
+    # glyphs as Mkhedruli. recover_aliases restores these destinations.
+    sparse = next((part for group, part in ((ARABIC, ARABIC_EXTENDED_A), (PHONETIC, LATIN_EXTENDED_D),
+                                            (GEORGIAN, MTAVRULI)) if blocks == group), ())
     expected = sum(ord(c) not in sparse for c in symbols)
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
@@ -169,7 +176,7 @@ def system_faces(root):
                      'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc',
                      'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc', 'Supplemental/Thonburi.ttc', 'SFArabic.ttf',
                      'Supplemental/EuphemiaCAS.ttc', 'Hiragino Sans GB.ttc',
-                     'NotoSansArmenian.ttc', 'SFArmenian.ttf'):
+                     'NotoSansArmenian.ttc', 'SFArmenian.ttf', 'SFGeorgian.ttf'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -282,7 +289,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                                (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
                                # Number Forms: most are neither symbols nor letters.
                                ((range(0x2150, 0x2190),), ('No', 'Nl', 'Lu', 'Ll')),
-                               (ARMENIAN, (*SIGNS, *LETTERS)), (HEBREW, (*SIGNS, 'Lo', 'Mn')),
+                               (ARMENIAN, (*SIGNS, *LETTERS)), (GEORGIAN, (*SIGNS, *LETTERS)),
+                               (HEBREW, (*SIGNS, 'Lo', 'Mn')),
                                (LATIN_FORMS, LETTERS), (HEBREW_FORMS, (*SIGNS, 'Lo', 'Mn')),
                                (ARABIC, (*SIGNS, 'Lo', 'Mn', 'Nd')), (ARABIC_FORMS, (*SIGNS, 'Lo')),
                                ((KANA, WIDTH_FORMS), (*LETTERS, *SIGNS, 'Lo', 'Nd', 'Mn')), ((COMPAT_JAMO,), ('Lo',))]:
@@ -298,6 +306,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
             for code, names in row.items():
                 choices[i].setdefault(code, names)
+    # Georgian paragraph separator is Common. On its own Times uses
+    # regular Helvetica, but inside Georgian text it uses the item face.
+    for i, row in probe(mscore, primary, [[0x10fb]], ('Po',)):
+        choices[i].update(row)
     # Palatino supplies the fraction slash but borrows the division
     # slash from Times. ToUnicode calls both U+2044, so probing both
     # blocks together (or keeping the first destination) loses U+2215.
@@ -310,7 +322,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     script_items = {}
     for script, letter in [('ARABIC', 0x628), ('HEBREW', 0x5d0), ('HANGUL', 0xac00), ('HAN', 0x4e2d),
                            ('LATIN', ord('A')), ('COMMON', ord('1')), ('CYRILLIC', ord('Ж')), ('GREEK', ord('π')),
-                           ('ARMENIAN', 0x531)]:
+                           ('ARMENIAN', 0x531), ('GEORGIAN', 0x10d0)]:
         rows = defaultdict(dict)
         # Western music signs agree with Common, but even the thin spaces
         # can share an engine with adjacent Greek and Cyrillic letters.
@@ -320,15 +332,21 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         for group in ((SPACES[:-1],) if western else (MUSIC_SIGNS, SPACES)):
             for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, unicodedata.category(chr(letter)), 'Zs')):
                 rows[i].update((c, names) for c, names in row.items() if c in group)
-        if script in ('ARABIC', 'HEBREW', 'HANGUL', 'GREEK', 'CYRILLIC', 'ARMENIAN'):
+        if script in ('ARABIC', 'HEBREW', 'HANGUL', 'GREEK', 'CYRILLIC', 'ARMENIAN', 'GEORGIAN'):
             # A Common circled string number can use STIX or the
             # Korean engine instead, depending on the item's script.
             for i, row in enclosed(letter):
                 rows[i].update(row)
-        if script == 'ARMENIAN':
-            for i, row in probe(mscore, primary, [[letter], *NUMBER_SIGNS], ('Lu', *SIGNS)):
+        if script == 'GEORGIAN':
+            # The Georgian cascade chooses Menlo for arrows and can
+            # stay in Helvetica for signs such as the phonogram mark.
+            for group in (ARROWS, LETTERLIKE):
+                for i, row in probe(mscore, primary, [[letter], group], ('Ll', *SIGNS)):
+                    rows[i].update((c, names) for c, names in row.items() if c in group)
+        if script in ('ARMENIAN', 'GEORGIAN'):
+            for i, row in probe(mscore, primary, [[letter], *NUMBER_SIGNS], (unicodedata.category(chr(letter)), *SIGNS)):
                 rows[i].update((c, names) for c, names in row.items() if any(c in block for block in NUMBER_SIGNS))
-        if script in ('ARABIC', 'HEBREW', 'HANGUL', 'ARMENIAN'):
+        if script in ('ARABIC', 'HEBREW', 'HANGUL', 'ARMENIAN', 'GEORGIAN'):
             for i, row in probe(mscore, primary, [[letter], common_letters], letter_types):
                 rows[i].update((c, names) for c, names in row.items() if c in common_letters)
             # Resolve a number's punctuation in the same script cascade
@@ -336,7 +354,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # provide the slash, decimal separator and time delimiter.
             for i, row in probe(mscore, music, [[letter], DIGITS, *ASCII_SIGNS], (unicodedata.category(chr(letter)), 'Nd', *SIGNS)):
                 rows[i].update((c, names) for c, names in row.items() if c in ASCII)
-        if script in ('ARABIC', 'HEBREW', 'GREEK', 'CYRILLIC', 'ARMENIAN'):
+        if script in ('ARABIC', 'HEBREW', 'GREEK', 'CYRILLIC', 'ARMENIAN', 'GEORGIAN'):
             # A combining acute in Petaluma Script resolves to Apple
             # Chancery in Latin but to Snell Roundhand after Ω or И.
             for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
@@ -410,11 +428,12 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     available = set().union(*extra.values())
     additional = [c for block in MORE_SIGNS for c in block if c in available and unicode_script(c) == 'Zyyy']
     ascii_choices = {}
-    # The Times alias also resolves a new primary for CJK and Armenian
+    # The Times alias also resolves a new primary for CJK, Armenian and Georgian
     # items: even ASCII and signs in .TimesFB use the script cascade.
     for script, letter, ui in [('HANGUL', 0xac00, KOREAN_UI), ('HEBREW', 0x5d0, HEBREW_UI),
                                ('HANGUL', 0xac00, None), ('HAN', 0x4e2d, None), ('ARABIC', 0x628, ARABIC_UI),
-                               ('ARMENIAN', 0x531, ARMENIAN_UI), ('ARMENIAN', 0x531, None)]:
+                               ('ARMENIAN', 0x531, ARMENIAN_UI), ('ARMENIAN', 0x531, None),
+                               ('GEORGIAN', 0x10d0, GEORGIAN_UI), ('GEORGIAN', 0x10d0, None)]:
         if ui:
             keys = dense['hangul'][ui] if ui == KOREAN_UI else [i for i in primary if ui in choices[i][letter]]
             requests = {i: ('Missing UI Probe', *primary[i][1:]) for i in keys}
@@ -440,15 +459,16 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                 for code, names in mapped.items():
                     for name in names:
                         selected[name].add(code)
-        if ui in (HEBREW_UI, ARABIC_UI) or script == 'ARMENIAN':
+        if ui in (HEBREW_UI, ARABIC_UI) or script in ('ARMENIAN', 'GEORGIAN'):
             # Inherited accents aren't in the Common probe. An explicit
             # SFNS request covers them, but a missing family starts in
             # the script UI font and falls back to Menlo or Lucida.
             for i, row in probe(mscore, requests, DIACRITICS, ('Mn',), chr(letter)):
                 key = base + i % 4
                 for c, names in row.items():
-                    if c in DIACRITICS[0] and ui not in names:
-                        choices[key][c] = names
+                    if c in DIACRITICS[0]:
+                        if ui not in names:
+                            choices[key][c] = names
                         for name in names:
                             selected[name].add(c)
             # Unlike Gothic Neo, these faces need a second engine for

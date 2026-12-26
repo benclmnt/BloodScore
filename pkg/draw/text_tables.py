@@ -15,7 +15,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont, newTable
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ARMENIAN_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, LETTERLIKE,
+from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ARMENIAN_UI, ASSETS, DENSE_BLOCKS, GEORGIAN_UI, HEBREW_UI, KOREAN_UI, LETTERLIKE,
                             UI_NAMES, cascade, geeza_chain, is_text_face)
 
 
@@ -664,6 +664,7 @@ def script_runs(codes, pack):
              f'priv const SCRIPT_GREEK: u8 = {scripts["Grek"]}',
              f'priv const SCRIPT_CYRILLIC: u8 = {scripts["Cyrl"]}',
              f'priv const SCRIPT_ARMENIAN: u8 = {scripts["Armn"]}',
+             f'priv const SCRIPT_GEORGIAN: u8 = {scripts["Geor"]}',
              f'priv const SCRIPT_HANGUL: u8 = {scripts["Hang"]}',
              f'priv const SCRIPT_HAN: u8 = {scripts["Hani"]}',
              f'priv const SCRIPT_HEBREW: u8 = {scripts["Hebr"] | 128}',
@@ -1849,7 +1850,8 @@ def generate(module, fonts, pack, signed):
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         if western:
             western_faces.append(ident)
-        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or armenian or korean or postscript[-1] == HEBREW_UI
+        pairs_in_fallback = armenian or korean or western or ps_name == GEORGIAN_UI
+        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or pairs_in_fallback or postscript[-1] == HEBREW_UI
                                              else ([], set(), False, False))
         liga = {} if fallback else ligatures(font, cmap)
         if western:
@@ -2098,9 +2100,9 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         # Ordinary pair lookups in an outline engine use its own glyph
         # count to locate the packed rows, including a borrowed text face.
-        if armenian or korean or western or (ident in substitutions.values() and kern):
+        if pairs_in_fallback or (ident in substitutions.values() and kern):
             assert not consume
-            fallback_kern[ident] = len(entries)
+            fallback_kern[ident] = len(entries), skip_marks
         if postscript[-1] == HEBREW_UI:
             lines.append(f'priv const UI_HEBREW_GLYPHS: u64 = {len(entries)}')
             # SF Hebrew's RTL pairs apply XPlacement = XAdvance;
@@ -2185,11 +2187,15 @@ def generate(module, fonts, pack, signed):
     for rules, ids in hebrew_context.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')
     lines += ['        _ => ""', '    }', '}']
-    for feature, offsets in [('marks', fallback_marks), ('dotless', fallback_dotless), ('kern_glyphs', fallback_kern)]:
+    for feature, offsets in [('marks', fallback_marks), ('dotless', fallback_dotless)]:
         lines += [f'priv fn fallback_{feature}(index: u8) -> u64 {{', '    match index {']
         for ident, value in offsets.items():
             lines.append(f'        {ident} => {value},')
         lines += ['        _ => 0', '    }', '}']
+    lines += ['priv fn fallback_kern(index: u8) -> (u64, bool) {', '    match index {']
+    for ident, (glyphs, skip_marks) in fallback_kern.items():
+        lines.append(f'        {ident} => ({glyphs}, {str(skip_marks).lower()}),')
+    lines += ['        _ => (0, false)', '    }', '}']
     stack = ' | '.join(map(str, fallback_stacking))
     lines.append(f'priv fn fallback_stacking(index: u8) -> bool {{ index is {stack} }}')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
