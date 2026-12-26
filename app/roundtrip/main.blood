@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: MIT
+namespace roundtrip
+
+// `roundtrip SPEC KEEPS OUT SKIP EVERY SCORE`: whether edits can be saved, opened again and undone. Each case of SPEC is done
+// alone on the score, at two places that follow from the score's name and the case, on the score itself, on one with a part
+// for each instrument, and in a part. Run by tools/roundtrip.sh, which goes on after a crash (SKIP runs are left out) and
+// has MuseScore open every EVERYth file, put into OUT. Prints `RUN n CASE ...` before a run and `FAIL WHAT CASE ...` for what
+// goes wrong: open (it doesn't open again), lost (something isn't in the file), again (another file when saved again), undo,
+// redo, music (cases that KEEPS lists change no notes).
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { bscore.Machine, std.tasks.PoolTasks } { check(std.os.args()) }
+}
+
+/// How the parts of a score come into it.
+@derive(Copy, Eq)
+enum Where { Score, WithParts, InPart }
+
+struct Case { name: str, lines: Vec<str> }
+
+priv fn check(args: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    if args.len() != 6 {
+        std.sys.Stdio.eprintln("usage: roundtrip SPEC KEEPS OUT SKIP EVERY SCORE")
+        return 2
+    }
+    try {
+        let cases = cases_of(std.sys.Fs.read_text(args[0])?)
+        let keeps = std.text.split_whitespace(std.sys.Fs.read_text(args[1])?)
+        let (skip, every) = (std.num.parse_u64(args[3])?, std.num.parse_u64(args[4])?)
+        let path = args[5]
+        let params = bscore.OpenParams { test_mode: true }
+        let data = bscore.read_file(path)?
+        let plain = bscore.read_document(path, data, params)?
+        if !plain.scores[0].check().is_empty() {
+            say("SKIP $path")
+            return 0
+        }
+        // A file of an earlier version gets what it lacks when it is saved, which is no fault of the edit.
+        let steady = reads_back(plain)
+        let file = std.path.file_name(path) ?? ""
+        let run: u64 = 0
+        for c in cases {
+            for k in 0u64..2 {
+                let chance = std.hash.fnv1a(std.bytes.of_str("$file ${c.name} $k"))
+                // The first run is at the start of the score itself, the other somewhere, and mostly with parts.
+                let place: Where = if k == 0 { .Score } else { match chance % 4 { 0 => .Score, 1 | 2 => .WithParts, _ => .InPart } }
+                run += 1
+                if run <= skip { continue }
+                let name = "${c.name} $file ${if k == 0 { "start" } else { "later" }} ${match place { .Score => "score", .WithParts => "parts", .InPart => "in-part" }}"
+                say("RUN $run $name")
+                check_one(c, name, plain.clone(), place, if k == 0 { 0 } else { chance / 4 + 1 }, keeps.contains(c.name), steady, if every > 0 && chance / 7 % every == 0 { "${args[2]}/$run.mscz" } else { "" })
+            }
+        }
+        say("DONE $run")
+        0
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("${args[5]}: can't be checked")
+            1
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// Lines of the same name that follow each other are one case.
+priv fn cases_of(spec: str) -> Vec<Case> {
+    let out: Vec<Case> = []
+    for line in spec.lines() {
+        let words = bscore.words(line)
+        if words.len() < 2 || words[0].starts_with("#") { continue }
+        if out.is_empty() || out[out.len() - 1].name != words[0] { out.push(Case { name: words[0].clone(), lines: [] }) }
+        out[out.len() - 1].lines.push(line.clone())
+    }
+    out
+}
+
+/// Does a case and checks what comes of it. The project goes to `file`, if there is one, or if it fails to `OUT/failed`.
+priv fn check_one(c: Case, name: str, move d: ms_score.Doc, place: Where, by: u64, keeps: bool, steady: bool, file: str) needs { bscore.Machine, std.tasks.Tasks } {
+    let cur: u64 = 0
+    if place != .Score {
+        d.add_missing_excerpts()
+        if d.excerpts.is_empty() { return }
+        // As if all had been looked at.
+        for x in mut d.excerpts { x.open = true }
+        if place is .InPart { cur = d.excerpts[by % d.excerpts.len()].score }
+    }
+    let s = bscore.Session.open(move d, cur)
+    let first = saved(s.e.doc)
+    let played = [music(x) for x in s.e.doc.scores]
+    let count = s.e.s().measures.filter({ m => s.e.s().kind(m) is .Measure }).len()
+    let shift = shift_of(c.lines, by, count)
+    for line in c.lines {
+        let done = try s.run(moved(line, shift))
+        if done.is_err() { return say("REFUSED $name") }
+    }
+    let after = saved(s.e.doc)
+    if after == first { return say("SAME $name") }
+    let wrong: Vec<str> = []
+    let mode = try { ms_mscx.SaveMode.new(true)? } catch { _ => return say("FAIL save $name") }
+    mode.all_ends = true
+    let lost = bscore.lost_in_saving(s.e.doc, mode)
+    if !lost.sure { wrong.push("open") } else if !lost.text.is_empty() { wrong.push("lost (${lost.text})") }
+    let packed = pack(s.e.doc)
+    let back = try bscore.read_document("again.mscz", packed.clone(), bscore.OpenParams { test_mode: true })
+    match back {
+        .Ok(again) => {
+            let bad = again.scores[0].check()
+            if !bad.is_empty() { wrong.push("open (${bad[0].text()})") }
+            for i in 0..std.num.min(again.scores.len(), s.e.doc.scores.len()) {
+                if music(again.scores[i]) != music(s.e.doc.scores[i]) { wrong.push("lost (notes of score $i)") }
+            }
+        }
+        .Err(_) => wrong.push("open")
+    }
+    // Saved in one file with its parts and the ids that follow from it, it has to come out the same once more.
+    match try bscore.read_document("again.mscx", after.clone(), bscore.OpenParams { test_mode: true, force: true }) {
+        .Ok(again) => {
+            for i in 0..std.num.min(again.excerpts.len(), s.e.doc.excerpts.len()) { again.excerpts[i].open = s.e.doc.excerpts[i].open }
+            if steady && first_difference(after, saved(again)) is .Some(what) { wrong.push("again ($what)") }
+        }
+        .Err(_) => wrong.push("open (as one file)")
+    }
+    if keeps { for i in 0..std.num.min(played.len(), s.e.doc.scores.len()) { if music(s.e.doc.scores[i]) != played[i] { wrong.push("music (score $i)") } } }
+    let steps: u64 = 0
+    while s.e.can_undo() {
+        s.e.undo()
+        s.relayout()
+        steps += 1
+    }
+    let undone = saved(s.e.doc)
+    if undone != first { wrong.push("undo (${first_difference(first, undone) ?? "ids or order"})") }
+    for _ in 0..steps {
+        if !s.e.can_redo() { break }
+        s.e.redo()
+        s.relayout()
+    }
+    let redone = saved(s.e.doc)
+    if redone != after { wrong.push("redo (${first_difference(after, redone) ?? "ids or order"})") }
+    for w in wrong { say("FAIL $w: $name") }
+    if !file.is_empty() { let _ = try std.sys.Fs.write_atomic(file, packed) }
+}
+
+/// The document as a file, once more: multimeasure rests and what layout knows are brought up to date in a copy.
+priv fn saved(d: ms_score.Doc) -> Vec<u8> {
+    let copy = d.clone()
+    bscore.prepare_open_mmrests(mut copy)
+    bscore.saved_document(copy) ?? []
+}
+
+priv fn pack(d: ms_score.Doc) -> Vec<u8> needs { bscore.Machine } {
+    let copy = d.clone()
+    bscore.prepare_open_mmrests(mut copy)
+    bscore.saved_project("again.mscz", copy) ?? []
+}
+
+/// A note as it sounds.
+@derive(Copy, Eq)
+struct Sound { staff: u64, tick: ms_score.Fraction, ticks: ms_score.Fraction, pitch: i32, grace: bool }
+
+/// All notes of a score as they sound, in order.
+priv fn music(s: ms_score.Score) -> Vec<Sound> {
+    let out: Vec<Sound> = []
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) || s.measure(m).mmrest_count > 0 { continue }
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            for t in 0..s.ntracks() {
+                let x = s.el(seg, t)
+                if !x.ok() || !(s.kind(x) is .Chord) { continue }
+                let (tick, ticks) = (s.tick(x), s.global_ticks(x))
+                let chord: Vec<Sound> = []
+                let c = s.first_child(x)
+                while c.ok() {
+                    if s.kind(c) is .Note { chord.push(Sound { staff: t / ms_score.VOICES, tick, ticks, pitch: s.note(c).pitch, grace: false }) }
+                    if s.kind(c) is .Chord {
+                        let n = s.first_child(c)
+                        while n.ok() {
+                            if s.kind(n) is .Note { chord.push(Sound { staff: t / ms_score.VOICES, tick, ticks: ms_score.FRACTION_ZERO, pitch: s.note(n).pitch, grace: true }) }
+                            n = s.next(n)
+                        }
+                    }
+                    c = s.next(c)
+                }
+                chord.sort_by() { a, b => a.pitch.cmp(b.pitch) }
+                out.append_move(chord)
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    out
+}
+
+/// The words of a command that number measures.
+priv fn bar_words(w: [str]) -> Vec<u64> {
+    match w[1] {
+        "range-action" | "select-range" | "drop-articulation" => [2, 3]
+        "beats-action" => [2, 4]
+        "copy-paste" => [2, 3, 4]
+        "time-signature" => [2]
+        "notes" => [3]
+        "type-action" => [4]
+        _ => []
+    }
+}
+
+/// How many measures later a case can be done in a score of `count`, chosen by `by`; 0 is where it says.
+priv fn shift_of(lines: [str], by: u64, count: u64) -> u64 {
+    let last: u64 = 0
+    for line in lines {
+        let w = std.text.split_whitespace(line)
+        for i in bar_words(w) { last = std.num.max(last, std.num.parse_u64(w[i]) ?? 0) }
+    }
+    if by == 0 || last >= count { 0 } else { by % (count - last + 1) }
+}
+
+priv fn moved(line: str, shift: u64) -> Vec<str> {
+    let w = bscore.words(line)
+    for i in bar_words(w) { w[i] = "${(std.num.parse_u64(w[i]) ?? 0) + shift}" }
+    w
+}
+
+/// Whether an unedited score comes out the same when what was saved is opened and saved.
+priv fn reads_back(d: ms_score.Doc) -> bool needs { bscore.Machine, std.tasks.Tasks } {
+    let once = saved(d)
+    try { first_difference(once, saved(bscore.read_document("again.mscx", once.clone(), bscore.OpenParams { test_mode: true, force: true })?)).is_none() } catch { _ => false }
+}
+
+/// The first lines that differ in two files with not the same lines, but for ids; what starts at one place may come in another
+/// order once it was read.
+priv fn first_difference(a: [u8], b: [u8]) -> Option<str> {
+    let (x, y) = (lines_of(a), lines_of(b))
+    let (p, q) = (x.clone(), y.clone())
+    p.sort()
+    q.sort()
+    if p == q { return .None }
+    for i in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return .Some("${x[i]} | ${y[i]}") } }
+    .Some("one is longer")
+}
+
+priv fn lines_of(data: [u8]) -> Vec<str> {
+    let text = std.text.from_utf8(data.to_vec()) ?? ""
+    [l.trim().clone() for l in text.split("\n") if !l.contains("<eid>") && !l.contains("<linkedTo>")]
+}
