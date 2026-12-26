@@ -34,9 +34,10 @@ ARROWS = range(0x2190, 0x2200)
 # Probe separately from the block above: the first engine Qt opens
 # for a sign can change its choice for the following ones.
 MORE_SIGNS = (range(0x2800, 0x2c00), range(0x2e00, 0x2e80))
-# Enclosed Alphanumerics and the three sets of dingbat digits. The
-# digits are No, not So; the letters need the same fresh cascade.
-ENCLOSED = (range(0x2460, 0x2500), range(0x2776, 0x2794))
+# Enclosed Alphanumerics, dingbat digits and the two continuations of
+# ①–⑳ in Enclosed CJK Letters and Months. Digits are No, not So. In
+# a Hangul item, ㉑ can stay in the Korean face just like ①.
+ENCLOSED = (range(0x2460, 0x2500), range(0x2776, 0x2794), range(0x3251, 0x3260), range(0x32b1, 0x32c0))
 # Enclosed Alphanumeric Supplement: Apple Symbols covers squared,
 # negative circled and negative squared letters but not parenthesized
 # ones or DIGIT ZERO FULL STOP. Hiragino covers both groups.
@@ -66,6 +67,9 @@ PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
 KANA = range(0x3001, 0x3100)
 COMPAT_JAMO = range(0x3131, 0x318f)
+# Leave ㊗ and ㊙ to the existing emoji text-presentation probe. It
+# registers the downloaded Kaiti face that headless Studio may miss.
+ENCLOSED_CJK = (range(0x3200, 0x3297), range(0x3298, 0x3299), range(0x329a, 0x3300))
 WIDTH_FORMS = range(0xff01, 0xfff0)
 DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
 HEBREW_UI = '.SFHebrew-Regular'
@@ -88,7 +92,7 @@ ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
 BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *ARMENIAN, *GEORGIAN, *ETHIOPIC, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
-                 range(0x3000, KANA.stop), COMPAT_JAMO, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
+                 range(0x3000, KANA.stop), COMPAT_JAMO, *ENCLOSED_CJK, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -343,6 +347,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Keep this probe's aliases separate. FreeSerif has U+27A1 but
     # borrows U+2B95 from Hiragino, whose ToUnicode also says U+27A1.
     extra = dict(probe(mscore, primary, MORE_SIGNS, SIGNS))
+    # Keep Hangul and katakana out of the Common probe: otherwise the
+    # marks between them inherit a different script's fallback list.
+    labels = [c for block in ENCLOSED_CJK for c in block if not any(c in r for r in ENCLOSED)]
+    for script in ('Zyyy', 'Hang', 'Kana'):
+        group = [c for c in labels if unicode_script(c) == script]
+        for i, row in probe(mscore, primary, [group], ('No', 'So')):
+            choices[i].update((c, names) for c, names in row.items() if c in group)
     # Glottal stop U+0294 and the click letters are uncased (Lo).
     for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
                                (PHONETIC, (*LETTERS, 'Lo', 'Lm', 'Sk')),
