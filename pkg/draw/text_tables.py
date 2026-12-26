@@ -17,7 +17,7 @@ from fontTools.varLib.varStore import VarStoreInstancer
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
 from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ARMENIAN_UI, ASSETS, DENSE_BLOCKS, GEORGIAN_UI, HEBREW_UI, KOREAN_UI, LETTERLIKE,
-                            UI_NAMES, cascade, geeza_chain, is_text_face)
+                            UI_NAMES, cascade, geeza_chain, is_text_face, text_cmap)
 
 
 HEADER = ['// SPDX-License-Identifier: GPL-3.0-only', 'namespace ms_draw', '',
@@ -1743,12 +1743,7 @@ def generate(module, fonts, pack, signed):
         else:
             raw = QRawFont(str(file), units)
         assert raw.isValid(), file
-        cmap = font.getBestCmap()
-        if cmap is None:
-            # Windows symbol cmap: CoreText accepts both the encoded PUA
-            # scalar and its low byte, e.g. Wingdings '1' and U+F031.
-            symbol = font['cmap'].getcmap(3, 0).cmap
-            cmap = {**symbol, **{c - 0xf000: g for c, g in symbol.items() if 0xf000 <= c <= 0xf0ff}}
+        cmap = text_cmap(font)
         if name == system:
             # Plane 16 contains an Apple-private alias outside our 18-bit cmap.
             cmap = {c: g for c, g in cmap.items() if c < 0x100000}

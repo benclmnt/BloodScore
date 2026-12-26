@@ -190,6 +190,17 @@ def system_faces(root):
             yield path, member, font
 
 
+def text_cmap(font):
+    cmap = font.getBestCmap()
+    if cmap is not None:
+        return cmap
+    # CoreText exposes both Windows symbol codes and their low bytes
+    # (Wingdings U+F031 and '1'). Use the same coverage to decide
+    # which faces need fallback probes and to build the primary rows.
+    symbol = font['cmap'].getcmap(3, 0).cmap
+    return {**symbol, **{c - 0xf000: g for c, g in symbol.items() if 0xf000 <= c <= 0xf0ff}}
+
+
 def is_text_face(cmap):
     return all(c in cmap for c in range(65, 91))
 
@@ -235,8 +246,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     styles = {(name, b == 'true', i == 'true') for name, b, i, _ in paths}
     for i, face in enumerate(paths):
         name, bold, italic, _ = face
-        cmap = source(i).getBestCmap()
-        text = cmap and is_text_face(cmap)
+        text = is_text_face(text_cmap(source(i)))
         if text or name.endswith(' Text'):
             for style in range(4):
                 b, it = bool(style & 1), bool(style & 2)
@@ -522,7 +532,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # in old ScoreText labels. Probe separately: e.g. the '-' destination
     # from a figure dash above must not affect the literal ASCII hyphen.
     for i, row in probe(mscore, music, [ASCII], (*LETTERS, *SIGNS, 'Nd')):
-        cmap = source(i // 4).getBestCmap()
+        cmap = text_cmap(source(i // 4))
         ascii_choices[i] = {}
         for code in ASCII:
             if code in cmap or code not in row:
@@ -643,7 +653,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         # before fallback lookup, so there is no engine to select there.
         ambiguous = [c for c, names in options.items() if len(names) > 1]
         if ambiguous:
-            cmap = source(alias_sources.get(i // 4, i // 4)).getBestCmap()
+            cmap = text_cmap(source(alias_sources.get(i // 4, i // 4)))
             for c in ambiguous:
                 assert c in cmap, (i, c, options[c])
                 del options[c]
@@ -738,8 +748,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     presentations = {}
     for han, keys in dense['han'].items():
         installed = [i for i in keys if primary[i][3].is_relative_to('/System')]
+        # Wingdings has its own VS15 choices, but a Windows symbol cmap
+        # cannot stand in for a bundled Unicode face in the same cascade.
+        representatives = [i for i in installed if source(alias_sources.get(i // 4, i // 4)).getBestCmap()]
         for i in keys:
-            source_key = i if i in installed else next((k for k in installed if k % 4 == i % 4), installed[0])
+            source_key = i if i in installed else next((k for k in representatives if k % 4 == i % 4), representatives[0])
             _, bold, italic, _ = primary[i]
             presentations[i] = primary[source_key][0], bool(bold), bool(italic), index.get(han)
     instances[optical] = base
