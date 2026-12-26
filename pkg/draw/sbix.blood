@@ -113,7 +113,8 @@ priv fn FontBook.decode_bitmaps(mut book: FontBook, bytes: [u8], keys: [u64]) fa
             book.bitmaps.insert(key, outline_bitmap(face, id, box, ink, italic)?)
             continue
         }
-        let strike = color_strike(table, face.glyph_count.to_u64(), key & 65535, box.w.ceil().to_u64())?
+        let requested = if italic { slanted_edge(box.w).round() } else { box.w.ceil() }
+        let strike = color_strike(table, face.glyph_count.to_u64(), key & 65535, requested.to_u64())?
         let src = image.png_decode(strike.png.view(table), image.Caps { max_pixels: 1048576 }, .Libpng) ?? fail FontError.Invalid
         book.bitmaps.insert(key, color_bitmap(move src, box, strike.flipped, italic)?)
     }
@@ -360,15 +361,16 @@ priv fn reduce_rows(src: [u8], mut dst: [u8], taps: [Tap], side: u64, size: u64,
     }
 }
 
-priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, size: u64) {
-    let taps = reduction_filter(side, size)
-    let tmp = Vec.filled<u8>(side * size * 4, 0)
-    reduce_rows(pixels, mut tmp, taps, side, size, side)
-    pixels.truncate(size * size * 4)
-    reduce_rows(tmp, mut pixels, taps, side, size, size)
+priv fn reduce_strike(mut pixels: Vec<u8>, side: u64, width: u64, height: u64) {
+    let taps = reduction_filter(side, width)
+    let tmp = Vec.filled<u8>(side * width * 4, 0)
+    reduce_rows(pixels, mut tmp, taps, side, width, side)
+    pixels.truncate(width * height * 4)
+    if width != height { taps = reduction_filter(side, height) }
+    reduce_rows(tmp, mut pixels, taps, side, height, width)
     // Negative lobes can put RGB above alpha. Quartz raises alpha after
     // the second pass rather than darkening the colour at these edges.
-    for i in 0..size * size {
+    for i in 0..width * height {
         let at = 4 * i
         for j in 0..3 { pixels[at + 3] = std.num.max(pixels[at + 3], pixels[at + j]) }
     }
@@ -382,9 +384,19 @@ priv struct StrikeRow {
     first: u64, end: u64, left: f64 = 0.0, right: f64 = 0.0, step: f64 = 0.0
 }
 
-priv fn shear_row(box: ms_geom.Rect, size: u64, side: u64, y: u64, left: u64, flipped: bool, italic: bool) -> StrikeRow {
-    if !italic { return StrikeRow { first: left, end: left + size } }
-    let span = (box.w + box.h * ITALIC_SKEW).round() / (1.0 + ITALIC_SKEW)
+priv fn slanted_edge(height: f64) -> f64 {
+    height * (1.0 + ITALIC_SKEW * ITALIC_SKEW).sqrt()
+}
+
+// CoreText first snaps the length of the transformed vertical edge.
+// Fit the square to that length, then snap its axis-aligned extent.
+// Rounding the extent directly can miss a pixel in either direction.
+priv fn shear_span(width: f64) -> f64 {
+    let fitted = slanted_edge(width).round() / slanted_edge(1.0)
+    (fitted * (1.0 + ITALIC_SKEW)).round() / (1.0 + ITALIC_SKEW)
+}
+
+priv fn shear_row(box: ms_geom.Rect, span: f64, side: u64, y: u64, left: u64, flipped: bool) -> StrikeRow {
     let scale = (span / side.to_f64()).to_f32().to_f64()
     let x = left.to_f64() + (0.5 - box.y - y.to_f64()) * ITALIC_SKEW
     let edge = ITALIC_SKEW * 0.5
@@ -425,13 +437,20 @@ priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = f
             src.pixels[k] = ((src.pixels[k].to_u32() * a + 127) / 255).to_u8()
         }
     }
-    if size >= 2 && size < side {
-        reduce_strike(mut src.pixels, side, size)
-        side = size
+    // Quartz reduces each axis to the outward-rounded length of its
+    // image vector. A shear can shrink just the horizontal axis.
+    let span = if italic { shear_span(box.w) } else { size.to_f64() }
+    let width = std.num.min(side, span.ceil().to_u64())
+    let height = std.num.min(side, if italic { slanted_edge(size.to_f64()).ceil().to_u64() } else { size })
+    if width >= 2 && height >= 2 && (width < side || height < side) {
+        reduce_strike(mut src.pixels, side, width, height)
+    } else {
+        width = side
+        height = side
     }
     let translated = phase != 0.0 || italic
-    let cols = if italic { [] } else { samples(side, size, 0.0, flipped) }
-    let rows = samples(side, size, phase)
+    let cols = if italic { [] } else { samples(width, size, 0.0, flipped) }
+    let rows = samples(height, size, phase)
     // alphaMapBoundingBox reserves a pixel on all sides and one more
     // column for horizontal subpixel positioning.
     let w = color_width(box.w, box.h, italic).ceil().to_u64() + 3
@@ -441,13 +460,13 @@ priv fn color_bitmap(move src: image.Image, box: ms_geom.Rect, flipped: bool = f
     let top: u64 = if phase > 0.0 { 0 } else { 1 }
     for y in 0..rows.len() {
         let coverage = rows[y].coverage
-        let row = shear_row(box, size, side, y + top, left, flipped, italic)
+        let row = if italic { shear_row(box, span, width, y + top, left, flipped) } else { StrikeRow { first: left, end: left + size } }
         for x in row.first..std.num.min(w, row.end) {
             let at = 4 * ((y + top) * w + x)
-            let u = if italic { row.sample(x, side) } else { cols[x - left] }
+            let u = if italic { row.sample(x, width) } else { cols[x - left] }
             let alpha = if italic { row.coverage(x, coverage) } else { coverage }
             for j in 0..4 {
-                let value = filtered(src.pixels, u, rows[y], side, j, translated)
+                let value = filtered(src.pixels, u, rows[y], width, j, translated)
                 rgba[at + j] = div255(value * alpha).to_u8()
             }
             let a = rgba[at + 3].to_u32()
