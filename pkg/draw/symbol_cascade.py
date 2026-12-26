@@ -22,6 +22,11 @@ ASCII = range(0x21, 0x7f)
 # transcriptions in lyrics and vocal notes use both (e.g. ˈmjuːzɪk).
 LATIN = range(0xa1, 0x2b0)
 MODIFIERS = (range(LATIN.stop, 0x300),)
+# Phonetic Extensions and Supplement also supply octave suffixes
+# (8ᵛᵃ), ordinals and small capitals. Latin Extended-C and -D supply
+# more phonetic letters, including small capital F and S in -D.
+LATIN_EXTENDED_D = range(0xa720, 0xa800)
+PHONETIC = (range(0x1d00, 0x1dc0), range(0x2c60, 0x2c80), range(0xa700, LATIN_EXTENDED_D.start), LATIN_EXTENDED_D)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 # Braille Patterns, arrows and operators, and Supplemental Punctuation.
 # Probe separately from the block above: the first engine Qt opens
@@ -63,7 +68,7 @@ HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
-BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
+BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
                  range(0x3000, KANA.stop), COMPAT_JAMO, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -111,6 +116,10 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
     # resolve fi/fl there instead of Studio's Helvetica.
     if blocks == LATIN_FORMS:
         text_input = symbols[1:3] + symbols[0] + symbols[3:]
+    # Arabic Extended-A and Latin Extended-D have little or no
+    # coverage in several cascades. Check the dense blocks.
+    sparse = ARABIC_EXTENDED_A if blocks == ARABIC else LATIN_EXTENDED_D if blocks == PHONETIC else ()
+    expected = sum(ord(c) not in sparse for c in symbols)
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for i, (family, bold, italic, _) in primary.items():
@@ -139,9 +148,8 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
             for code, name in font_codes(Path(job['out']).read_bytes()):
                 if code:
                     choices[code].add(name)
-            # Extended-A has no coverage at all in several cascades.
-            expected = sum(ord(c) not in ARABIC_EXTENDED_A for c in symbols) if blocks == ARABIC else len(symbols)
-            assert len(choices) > min(1000, expected * 3 // 4), (i, len(choices))
+            covered = len(choices) if not sparse else sum(c not in sparse for c in choices)
+            assert covered > min(1000, expected * 3 // 4), (i, covered)
             yield i, choices
 
 
@@ -242,6 +250,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     extra = dict(probe(mscore, primary, MORE_SIGNS, SIGNS))
     # Glottal stop U+0294 and the click letters are uncased (Lo).
     for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
+                               (PHONETIC, (*LETTERS, 'Lo', 'Lm', 'Sk')),
                                (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
                                # Number Forms: most are neither symbols nor letters.
                                ((range(0x2150, 0x2190),), ('No', 'Nl', 'Lu', 'Ll')),
@@ -282,6 +291,12 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         for group in ((SPACES[:-1],) if western else (MUSIC_SIGNS, SPACES)):
             for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, unicodedata.category(chr(letter)), 'Zs')):
                 rows[i].update((c, names) for c, names in row.items() if c in group)
+        if script in ('ARABIC', 'HEBREW', 'HANGUL'):
+            # Resolve a number's punctuation in the same script cascade
+            # as its digits. Open the digit engine first: it can also
+            # provide the slash, decimal separator and time delimiter.
+            for i, row in probe(mscore, music, [[letter], DIGITS, *ASCII_SIGNS], ('Lo', 'Nd', *SIGNS)):
+                rows[i].update((c, names) for c, names in row.items() if c in ASCII)
         if script in ('ARABIC', 'HEBREW'):
             # The RTL cascade uses Menlo/Lucida in place of Hiragino
             # for text symbols such as a sun or snowman.
@@ -289,11 +304,6 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                 rows[i].update((c, names) for c, names in row.items() if c in WEATHER_SIGNS)
             for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
                 rows[i].update((c, names) for c, names in row.items() if c in DIACRITICS[0])
-            # Resolve a number's punctuation in the same script cascade
-            # as its digits. Open the digit engine first: it can also
-            # provide the slash, decimal separator and time delimiter.
-            for i, row in probe(mscore, music, [[letter], DIGITS, *ASCII_SIGNS], ('Lo', 'Nd', *SIGNS)):
-                rows[i].update((c, names) for c, names in row.items() if c in ASCII)
             # Keep U+2215 separate from U+2044: some fonts share one
             # fraction glyph. An RTL division slash can come back as
             # its mirror U+29F5 in fonts that supply the reverse solidus.
@@ -545,11 +555,18 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
     lines.append('priv fn item_symbol(code: u32) -> u64 {')
-    for group in ITEM_GROUPS:
-        if group == SPACES:
-            group = SPACE_WIDTHS
-        lo = hex(group.start)
-        lines.append(f'    if code >= {lo} && code < {hex(group.stop)} {{ return (code - {lo}).to_u64() + {ITEM_SYMBOLS.index(group.start)} }}')
+    # Resolve explicit script overrides first, then CoreText's ASCII
+    # aliases (e.g. MODIFIER LETTER COLON). Keep the original bidi class.
+    for scalar in ('code', 'ascii'):
+        if scalar == 'ascii':
+            lines.append('    let ascii = if code < 128 { code } else { coretext_alias(code) }')
+        for group in ITEM_GROUPS:
+            if group == SPACES:
+                group = SPACE_WIDTHS
+            if (group in ASCII_SIGNS) != (scalar == 'ascii'):
+                continue
+            lo = hex(group.start)
+            lines.append(f'    if {scalar} >= {lo} && {scalar} < {hex(group.stop)} {{ return ({scalar} - {lo}).to_u64() + {ITEM_SYMBOLS.index(group.start)} }}')
     lines.append('    match code {')
     for c in SPACES[len(SPACE_WIDTHS):]:
         lines.append(f'        {hex(c)} => {ITEM_SYMBOLS.index(c)},')

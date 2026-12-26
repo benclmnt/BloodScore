@@ -1610,7 +1610,9 @@ def generate(module, fonts, pack, signed):
         font = TTFont(file, fontNumber=member)
         ps_name = font['name'].getDebugName(6)
         postscript.append(UI_NAMES.get(ps_name, ps_name))
-        korean_ui = postscript[-1] == KOREAN_UI
+        # The public face and the UI member both kern punctuation
+        # and digits when they share the surrounding Hangul run.
+        korean = name == 'Apple SD Gothic Neo' or postscript[-1] == KOREAN_UI
         arabic_ui = postscript[-1] == ARABIC_UI
         # Apple Chancery has a slant in post but no italic style bit.
         # Qt requests the slanted trait and synthesizes it on this face.
@@ -1763,7 +1765,7 @@ def generate(module, fonts, pack, signed):
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         if western:
             western_faces.append(ident)
-        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or korean_ui or postscript[-1] == HEBREW_UI
+        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or korean or postscript[-1] == HEBREW_UI
                                              else ([], set(), False, False))
         liga = {} if fallback else ligatures(font, cmap)
         if western:
@@ -2003,7 +2005,7 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         # Ordinary pair lookups in an outline engine use its own glyph
         # count to locate the packed rows, including a borrowed text face.
-        if korean_ui or western or (ident in substitutions.values() and kern):
+        if korean or western or (ident in substitutions.values() and kern):
             assert not consume
             fallback_kern[ident] = len(entries)
         if postscript[-1] == HEBREW_UI:
@@ -2103,7 +2105,8 @@ def generate(module, fonts, pack, signed):
     lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
               'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {',
               '    if code < 128 { return ascii_fallback(primary, code) }',
-              '    if coretext_alias(code) == 45 && music_ascii(primary / 4) { return ascii_fallback(primary, 45) }',
+              '    let alias = coretext_alias(code)',
+              '    if alias != 0 && music_ascii(primary / 4) { return ascii_fallback(primary, alias) }',
               '    if (code >= 0x300 && code < 0x370) || (code >= 0xe000 && code < 0xff00) || (code >= 0x1d100 && code < 0x1d200) {',
               '        let substitute: u8 = match primary / 4 {']
     for i, target in substitutions.items():
