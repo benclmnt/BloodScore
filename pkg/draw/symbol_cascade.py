@@ -32,6 +32,9 @@ SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
 # Probe separately from the block above: the first engine Qt opens
 # for a sign can change its choice for the following ones.
 MORE_SIGNS = (range(0x2800, 0x2c00), range(0x2e00, 0x2e80))
+# Enclosed Alphanumerics and the three sets of dingbat digits. The
+# digits are No, not So; the letters need the same fresh cascade.
+ENCLOSED = (range(0x2460, 0x2500), range(0x2776, 0x2794))
 MUSIC_SIGNS = range(0x2669, 0x2670)
 WEATHER_SIGNS = range(0x2600, 0x260e)
 SPACE_WIDTHS = range(0x2000, 0x200b)
@@ -48,7 +51,8 @@ NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
                 range(0x2010, 0x2028), range(0x2030, 0x205f), range(0x2212, 0x2217),
                 range(0x221e, 0x221f), range(0x2248, 0x2249), range(0x2260, 0x2266),
                 range(0x22c5, 0x22c6), range(0x29f5, 0x29f6))
-ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS, HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS)
+ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS,
+               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED)
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -160,7 +164,7 @@ def system_faces(root):
                      'Supplemental/AppleMyungjo.ttf', 'Supplemental/SnellRoundhand.ttc',
                      'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc',
                      'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc', 'Supplemental/Thonburi.ttc', 'SFArabic.ttf',
-                     'Supplemental/EuphemiaCAS.ttc'):
+                     'Supplemental/EuphemiaCAS.ttc', 'Hiragino Sans GB.ttc'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -245,6 +249,18 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Likewise, probing compatibility jamo before fullwidth punctuation
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
+    # A broad symbol probe can reuse STIX for a circled letter instead
+    # of opening Hiragino. Leave out-of-block ToUnicode destinations
+    # (e.g. U+2117 for Lucida Grande's circled P) to recover_aliases.
+    def enclosed(letter=None):
+        blocks = ENCLOSED if letter is None else [[letter], *ENCLOSED]
+        categories = ('No', 'So', 'Lo')
+        if letter and unicodedata.category(chr(letter)) in LETTERS:
+            categories += ('Lu', 'Ll')
+        for i, row in probe(mscore, primary, blocks, categories):
+            yield i, {c: names for c, names in row.items() if any(c in block for block in ENCLOSED)}
+    for i, row in enclosed():
+        choices[i].update(row)
     # Keep this probe's aliases separate. FreeSerif has U+27A1 but
     # borrows U+2B95 from Hiragino, whose ToUnicode also says U+27A1.
     extra = dict(probe(mscore, primary, MORE_SIGNS, SIGNS))
@@ -291,6 +307,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         for group in ((SPACES[:-1],) if western else (MUSIC_SIGNS, SPACES)):
             for i, row in probe(mscore, primary, [[letter], group], (*SIGNS, unicodedata.category(chr(letter)), 'Zs')):
                 rows[i].update((c, names) for c, names in row.items() if c in group)
+        if script in ('ARABIC', 'HEBREW', 'HANGUL', 'GREEK', 'CYRILLIC'):
+            # A Common circled string number can use STIX or the
+            # Korean engine instead, depending on the item's script.
+            for i, row in enclosed(letter):
+                rows[i].update(row)
         if script in ('ARABIC', 'HEBREW', 'HANGUL'):
             # Resolve a number's punctuation in the same script cascade
             # as its digits. Open the digit engine first: it can also

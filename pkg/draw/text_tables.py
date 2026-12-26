@@ -1171,7 +1171,12 @@ def conic_winding(font, raw, pack, cmap):
             original = [(g.coordinates[j][0] + shift, g.coordinates[j][1])
                         for j in range(first, end+1) if not g.flags[j] & 1]
             if original != controls[i] and original[::-1] == controls[i]:
-                changes[i] = False
+                # With an implicit closing line CoreText can reverse
+                # the complete contour, including its initial point.
+                start = path.elementAt(starts[i])
+                x, y = g.coordinates[end]
+                changes[i] = bool(g.flags[first] & g.flags[end] & 1 and
+                                  (x + shift, y) == (start.x, -start.y) and g.coordinates[first] != (x, y))
             elif not original and end - first >= 2:
                 start = starts[i]
                 stop = starts[i+1] if i+1 < len(starts) else path.elementCount()
@@ -1183,8 +1188,8 @@ def conic_winding(font, raw, pack, cmap):
             first = end + 1
         # Sparse records: U+2592 reverses only contour 185, which
         # wouldn't fit a per-glyph bit mask.
-        for i, polygon in sorted(changes.items()):
-            rows.append(pack(gid, 3) + pack(2*i + polygon, 2))
+        for i, full in sorted(changes.items()):
+            rows.append(pack(gid, 3) + pack(2*i + full, 2))
     return ''.join(rows)
 
 
