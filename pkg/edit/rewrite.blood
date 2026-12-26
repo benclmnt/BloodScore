@@ -627,6 +627,14 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     e.retime_lines(moved)
     for v in voices { for x in v { if x.id.ok() { e.part_tremolo(x.id) } } }
     for x in loose {
+        if x.ty == ms_score.SEG_BAR_LINE && e.s().kind(x.id) is .BarLine {
+            e.end_with(ending_at(e.s(), new, x.tick), x.tick, x.id)
+            continue
+        }
+        if x.ty.within(ANNOUNCED) {
+            e.announce_again(new, end, x)
+            continue
+        }
         let m = ms_score.NO_ITEM
         let ty = x.ty
         let bar_line = ty.within(ms_score.SEG_BAR_LINE) || ty.within(ms_score.SEG_END_BAR_LINE) || ty.within(ms_score.SEG_START_REPEAT_BAR_LINE)
@@ -708,6 +716,57 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     e.settle()
     e.pair_staves(new)
     true
+}
+
+/// Keeps a bar line that stood inside a measure only where one ends now, which makes a repeat of one of that kind on all staves
+/// (`ScoreRange::insertBarLine`).
+priv fn Editor.end_with(mut e: Editor, m: ms_score.ItemId, tick: ms_score.Fraction, line: ms_score.ItemId) {
+    let bar = e.s().measure(m).to_owned()
+    if tick != bar.tick.add(bar.ticks) { return }
+    let next = e.s().next_measure(m)
+    let ty = e.s().bar_lines[e.s().at(line)].ty
+    if ty is .StartRepeat | .EndStartRepeat && next.ok() {
+        let id = if ty is .StartRepeat { line } else { e.copy_item(line, e.s().track(line)) }
+        e.set(id, .BarlineType, .Int(ms_score.BarLineType.StartRepeat.to_int()))
+        if e.hang_bar_line(next, ms_score.SEG_START_REPEAT_BAR_LINE, ms_score.FRACTION_ZERO, id) { e.edit_bar(next) { mut b => b.repeat_start = true } }
+    }
+    if ty is .StartRepeat { return }
+    if ty is .EndStartRepeat { e.set(line, .BarlineType, .Int(ms_score.BarLineType.EndRepeat.to_int())) }
+    if e.hang_bar_line(m, ms_score.SEG_END_BAR_LINE, bar.ticks, line) && ty is .EndRepeat | .EndStartRepeat { e.edit_bar(m) { mut b => b.repeat_end = true } }
+}
+
+/// Puts a bar line in its place. Returns whether all staves have one of its type there now.
+priv fn Editor.hang_bar_line(mut e: Editor, m: ms_score.ItemId, ty: ms_score.SegType, rtick: ms_score.Fraction, line: ms_score.ItemId) -> bool {
+    let seg = e.get_segment(m, ty, rtick)
+    if e.s().el(seg, e.s().track(line)).ok() { return false }
+    e.add(seg, line)
+    e.span_like_bars(seg, line)
+    let kind = e.s().bar_lines[e.s().at(line)].ty
+    for i in 0..e.s().staves.len() {
+        let x = e.s().el(seg, i * ms_score.VOICES)
+        if !x.ok() || e.s().bar_lines[e.s().at(x)].ty != kind { return false }
+    }
+    true
+}
+
+/// Keys and meters told at the end of a measure for the next one.
+priv const ANNOUNCED: ms_score.SegType = ms_score.SegType { bits: ms_score.SEG_KEY_SIG_ANNOUNCE.bits | ms_score.SEG_TIME_SIG_ANNOUNCE.bits }
+
+/// Puts a sign that tells the next key or meter at the end of a measure again: the last of the `new` ones if it stood at the old
+/// `end`, else the one before the measure that begins with the key now.
+priv fn Editor.announce_again(mut e: Editor, new: [ms_score.ItemId], end: ms_score.Fraction, x: Loose) {
+    let m = new[new.len() - 1]
+    if x.tick < end {
+        m = ending_at(e.s(), new, x.tick)
+        let bar = e.s().measure(m).to_owned()
+        if x.tick != bar.tick.add(bar.ticks) {
+            if m == new[0] { return }
+            m = e.s().prev_measure(m)
+        }
+    }
+    let rtick = e.s().measure(m).ticks
+    let seg = e.get_segment(m, x.ty, rtick)
+    if !e.s().el(seg, e.s().track(x.id)).ok() { e.add(seg, x.id) }
 }
 
 /// Keeps a volta of rewritten measures, which begin with `first`, only where it still starts with a measure and ends with
@@ -928,7 +987,23 @@ pub fn Editor.add_time_sig(mut e: Editor, m: ms_score.ItemId, staff: u64, ts: ms
         e.set(id, .ShowCourtesy, .Bool(true))
     }
     e.settle()
+    // Rests in the new measures of staves with a meter of their own, there or before, were made by that.
+    if !local && !same && e.has_local_meter() { for i in on { e.fit_rests(now, i) } }
     true
+}
+
+/// Gives the measure rests of a staff the length of their measures, up to its next time signature.
+priv fn Editor.fit_rests(mut e: Editor, m: ms_score.ItemId, staff: u64) {
+    let x = m
+    while x.ok() && (x == m || !start_item(e.s(), x, ms_score.SEG_TIME_SIG, staff).ok()) {
+        let long = e.s().measure(x).ticks.mul(e.s().time_stretch(staff, e.s().measure(x).tick))
+        for t in staff * ms_score.VOICES..(staff + 1) * ms_score.VOICES {
+            let seg = e.s().find_segment(x, ms_score.SEG_CHORD_REST, ms_score.FRACTION_ZERO)
+            let cr = if seg.ok() { e.s().el(seg, t) } else { seg }
+            if cr.ok() && e.s().kind(cr) is .Rest && e.s().chord_rest(cr).ty is .VMeasure && e.s().chord_rest(cr).ticks != long { e.edit_cr(cr) { mut c => c.ticks = long } }
+        }
+        x = e.s().next_measure(x)
+    }
 }
 
 /// Links the time signatures at `tick` in the parts to those of the score. Those of a linked staff that was added after
@@ -1138,9 +1213,7 @@ priv fn Editor.write_joined(mut e: Editor, first: ms_score.ItemId, last: ms_scor
         for i in 0..staves {
             let sig = start_item(e.s(), first, ms_score.SEG_TIME_SIG, i)
             if !before.ok() || !sig.ok() || start_item(e.s(), next, ms_score.SEG_TIME_SIG, i).ok() { continue }
-            // It may stand at the end already.
-            if sig_at(e.s(), last, ms_score.SEG_TIME_SIG, e.s().measure(last).ticks, i).ok() { continue }
-            if (for k in from + 1..to { if start_item(e.s(), e.s().measures[k], ms_score.SEG_TIME_SIG, i).ok() { break true } } else { false }) { continue }
+            if last_meter(e.s(), from, to, i, false).ok() { continue }
             let old = e.s().time_sig(i, e.s().measure(before).tick)
             if !old.ok() || e.s().time_sigs[e.s().at(old)].sig == e.s().time_sigs[e.s().at(sig)].sig { continue }
             let copy = e.copy_item(sig, i * ms_score.VOICES)
