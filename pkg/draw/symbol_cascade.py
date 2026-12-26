@@ -274,6 +274,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Likewise, probing compatibility jamo before fullwidth punctuation
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
+    # Songti and Kaiti encode the midline ellipsis as U+2026 in PDF.
+    # Only U+22EF was in this probe. Leave U+2026 for PUNCTUATION:
+    # Campania borrows its baseline ellipsis from Times, not Songti.
+    for row in choices.values():
+        if 0x2026 in row:
+            assert 0x22ef not in row
+            row[0x22ef] = row.pop(0x2026)
     # A broad symbol probe can reuse STIX for a circled letter instead
     # of opening Hiragino. Leave out-of-block ToUnicode destinations
     # (e.g. U+2117 for Lucida Grande's circled P) to recover_aliases.
