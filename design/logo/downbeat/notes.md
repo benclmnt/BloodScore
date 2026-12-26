@@ -1,4 +1,4 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Downbeat
 
-A single open notehead. The pen travels uphill, then sweeps back from the tip of the stem into a broad, heavy downstroke. The ink is still in motion when the beat lands.
+One drop, one beat. A fine point pulls the ink up and to the right. The cut through its belly follows the tilt of an open notehead.
