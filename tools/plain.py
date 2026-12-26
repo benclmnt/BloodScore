@@ -134,6 +134,8 @@ def references(scores, formats):
 
 def lines(text):
     text = re.sub(r"<(eid|linkedTo)>.*?</", r"<\1></", text)
+    # We keep a space between two tags readable, which MuseScore writes plain and loses.
+    text = text.replace("&#32;", " ").replace("&#9;", "\t").replace("<![CDATA[]]>", "")
     return re.sub(r'(creationDate">|encoding-date>)[\d-]+', r"\1", text).splitlines()
 
 
