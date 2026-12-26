@@ -16,6 +16,8 @@ if [ -e "$app" ] && [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/I
   echo "app.sh: $app is something else, not replaced" >&2; exit 2
 fi
 if [ ! -e "$app" ] && [ -e "${app%.app}.dmg" ]; then echo "app.sh: ${app%.app}.dmg is there without its app, not replaced" >&2; exit 2; fi
+# Neither `sips` nor the app itself, which has to show a score below, can draw then.
+[ "$(stat -f %Su /dev/console)" != root ] || { echo "app.sh: nobody is logged in at this Mac, so the app can't be tried; $app is as it was" >&2; exit 1; }
 share="$REFERENCE/src/share"
 work="$(mktemp -d "$(dirname "$app")/.app.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
