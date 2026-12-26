@@ -1586,6 +1586,7 @@ def generate(module, fonts, pack, signed):
     fallback_marks = {}
     fallback_dotless = {}
     fallback_stacking = []
+    late_marks = []
     western_faces = []
     fallback_kern = {}
     hebrew_context = defaultdict(list)
@@ -2069,6 +2070,10 @@ def generate(module, fonts, pack, signed):
                     context += ', aat: true'
             if classes_for_face and ident in outlines:
                 fallback_stacking.append(ident)
+                # Inferred marks without GPOS or AAT shaping lose their
+                # advances after positioning, even in a mark-only run.
+                if not classes and 'morx' not in font:
+                    late_marks.append(ident)
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
@@ -2206,8 +2211,9 @@ def generate(module, fonts, pack, signed):
     for ident, (glyphs, skip_marks) in fallback_kern.items():
         lines.append(f'        {ident} => ({glyphs}, {str(skip_marks).lower()}),')
     lines += ['        _ => (0, false)', '    }', '}']
-    stack = ' | '.join(map(str, fallback_stacking))
-    lines.append(f'priv fn fallback_stacking(index: u8) -> bool {{ index is {stack} }}')
+    for feature, indices in [('fallback_stacking', fallback_stacking), ('late_marks', late_marks)]:
+        ids = ' | '.join(map(str, indices))
+        lines.append(f'priv fn {feature}(index: u8) -> bool {{ index is {ids} }}')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
     lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])

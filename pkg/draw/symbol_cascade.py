@@ -49,6 +49,9 @@ SPACE_WIDTHS = range(0x2000, 0x200b)
 SPACES = (*SPACE_WIDTHS, 0x202f, 0x205f, 0x3000)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 DIACRITICS = (range(0x300, 0x370),)
+# Combining Diacritical Marks for Symbols. Keep the keycap U+20E3
+# with the emoji presentation probe; U+20E2 has no system fallback.
+SYMBOL_MARKS = (range(0x20d0, 0x20e2), range(0x20e4, 0x20f1))
 DIGITS = range(0x30, 0x3a)
 ASCII_SIGNS = (range(0x21, 0x30), range(0x3a, 0x41), range(0x5b, 0x61), range(0x7b, 0x7f))
 ARABIC_VOWELS = range(0x64b, 0x660)
@@ -136,7 +139,7 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
     # a letter: Z + dot below composes to U+1E92, losing the dot's
     # ToUnicode destination. A trailing letter sets the item's script
     # without opening a fallback engine before the points are resolved.
-    if blocks == DIACRITICS:
+    if blocks in (DIACRITICS, SYMBOL_MARKS):
         text_input = '\ue1d7' + '\ue1d7'.join(symbols) + script_anchor
     if blocks in ((ARABIC_VOWELS,), (HEBREW_POINTS,)):
         # Set the script *before* a point with its own script property.
@@ -204,7 +207,8 @@ def system_faces(root):
                      'Supplemental/Songti.ttc', 'NotoNastaliq.ttc', 'SFHebrew.ttf', 'GeezaPro.ttc',
                      'HelveticaNeue.ttc', 'ヒラギノ角ゴシック W4.ttc', 'Supplemental/Thonburi.ttc', 'SFArabic.ttf',
                      'Supplemental/EuphemiaCAS.ttc', 'Hiragino Sans GB.ttc',
-                     'NotoSansArmenian.ttc', 'SFArmenian.ttf', 'SFGeorgian.ttf', 'Supplemental/KefaIII.ttf'):
+                     'NotoSansArmenian.ttc', 'SFArmenian.ttf', 'SFGeorgian.ttf', 'Supplemental/KefaIII.ttf',
+                     'Supplemental/Tamil Sangam MN.ttc'):
         path = root / filename
         faces = TTCollection(path, lazy=True).fonts if path.suffix == '.ttc' else [TTFont(path, lazy=True)]
         for member, font in enumerate(faces):
@@ -365,7 +369,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Glottal stop U+0294 and the click letters are uncased (Lo).
     for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
                                (PHONETIC, (*LETTERS, 'Lo', 'Lm', 'Sk')),
-                               (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
+                               (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)), (SYMBOL_MARKS, ('Mn', 'Me')),
                                # Number Forms: most are neither symbols nor letters.
                                ((range(0x2150, 0x2190),), ('No', 'Nl', 'Lu', 'Ll')),
                                (ARMENIAN, (*SIGNS, *LETTERS)), (GEORGIAN, (*SIGNS, *LETTERS)),
