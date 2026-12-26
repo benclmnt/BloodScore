@@ -7,6 +7,7 @@
 A variant is one vtest score with K changes (K=1), each of a kind below, at a random place. The same seed makes the same
 variants. The two programs run side by side, each once over all variants. Those that differ stay in out/mut/SEED/s with
 drawdata in r (reference) and c (ours): `tools/drawdiff.py --check R C`. MATCH=regex picks the scores to start from,
+FROM=dir takes those of MuseScore's tests in that directory of its source (`src`: all) instead, VERSION=3 those of version 3.x,
 REAL=1 leaves out what nobody writes (see `unreal`), BSCORE the program to check, REUSE=1 keeps the reference's output of the last run with this seed.
 """
 import collections, copy, glob, importlib.util, io, json, os, random, re, shutil, subprocess, sys, time, zipfile
@@ -27,13 +28,17 @@ class Score:
     """A score file with what the changes look for: `chords` as (voice, index, chord)."""
     def __init__(self, path, r):
         self.r = r
-        with zipfile.ZipFile(path) as z:
-            self.files = {n: z.read(n) for n in z.namelist() if not n.startswith("Thumbnails/")}
+        if path.endswith(".mscx"):
+            inner = '<?xml version="1.0"?><container><rootfiles><rootfile full-path="x.mscx"/></rootfiles></container>'
+            self.files = {os.path.basename(path): open(path, "rb").read(), "META-INF/container.xml": inner.encode()}
+        else:
+            with zipfile.ZipFile(path) as z: self.files = {n: z.read(n) for n in z.namelist() if not n.startswith("Thumbnails/")}
         self.name = next(n for n in self.files if n.endswith(".mscx") and "/" not in n)
         self.root = ET.fromstring(self.files[self.name])
         self.staves = self.root.find("Score").findall("Staff")
         self.measures = [m for s in self.staves for m in s.findall("Measure")]
-        self.chords = [(v, c) for m in self.measures for v in m.findall("voice") for c in v.findall("Chord")
+        # Before 3.0 a measure has no voices of its own.
+        self.chords = [(v, c) for m in self.measures for v in m.findall("voice") or [m] for c in v.findall("Chord")
                        if c.find("Note") is not None]
 
     def chord(self, ok=lambda c: True):
@@ -50,6 +55,11 @@ class Score:
 
     def style(self, name, value):
         n = "score_style.mss"
+        if n not in self.files:
+            score = self.root.find("Score"); own = score.find("Style")
+            if own is None: own = ET.Element("Style"); score.insert(0, own)
+            for x in own.findall(name): own.remove(x)
+            own.append(el("<%s>%s</%s>" % (name, value, name))); return
         text = self.files[n].decode()
         tag = "<%s>%s</%s>" % (name, value, name)
         text, k = re.subn("<%s>.*?</%s>" % (name, name), tag, text, count=1)
@@ -461,12 +471,24 @@ def unreal(s):
     return False
 
 
+def starts():
+    """The scores to start from."""
+    found = glob.glob(CORPUS + "/*.mscz")
+    if "FROM" in os.environ:
+        found = []
+        for f in glob.glob(os.path.join(dd.REFERENCE, "src", os.environ["FROM"], "**/*.msc[xz]"), recursive=True):
+            try: s = Score(f, None)
+            except (ET.ParseError, zipfile.BadZipFile, StopIteration, AttributeError): continue
+            if s.chords and s.root.get("version", "").startswith(os.environ.get("VERSION", "")): found.append(f)
+    return sorted(f for f in found if re.search(os.environ.get("MATCH", ""), os.path.basename(f)))
+
+
 def variants(seed, count, kinds, out):
     r = random.Random(seed)
-    names = sorted(os.path.basename(f)[:-5] for f in glob.glob(CORPUS + "/*.mscz") if re.search(os.environ.get("MATCH", ""), os.path.basename(f)))
+    paths = starts()
     k, made = int(os.environ.get("K", "1")), 0
     while made < count:
-        s, did = Score(os.path.join(CORPUS, r.choice(names) + ".mscz"), r), []
+        s, did = Score(r.choice(paths), r), []
         try:
             for _ in range(k):
                 kind = r.choice(kinds); detail = (KINDS.get(kind) or MORE.get(kind) or EXTRA[kind])(s); did.append(kind + (detail or ""))
