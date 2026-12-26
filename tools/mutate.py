@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Changes the content of vtest scores at random, lays them out by both programs and shows which differ.
 
-    tools/mutate.py SEED [COUNT] [KIND ...]      COUNT variants (default 200) of KINDs of changes (default all but `more` and `extra`)
+    tools/mutate.py SEED [COUNT] [KIND ...]      COUNT variants (default 200) of KINDs of changes (default all but `more`, `extra` and `setup`)
 
 A variant is one vtest score with K changes (K=1), each of a kind below, at a random place. The same seed makes the same
 variants. The two programs run side by side, each once over all variants. Those that differ stay in out/mut/SEED/s with
@@ -359,7 +359,7 @@ def measures(s):
     """What Format > Style says about measures and staves without music."""
     s.style(*s.r.choice([("createMultiMeasureRests", 1), ("hideEmptyStaves", 1), ("concertPitch", 1), ("showMeasureNumberOne", 1), ("measureNumberInterval", 1), ("lastSystemFillLimit", 0), ("enableVerticalSpread", 1)]))
 
-# Only by name, or all of them as `more` (and those below as `extra`), so that seeds without them go on making the same scores.
+# Only by name, or all of them as `more` (and those below as `extra` and `setup`), so that seeds without them go on making the same scores.
 MORE = {f.__name__: f for f in (flip, line, cross, repeat, jump, key, staff_size, tuplet_look, measures)}
 
 def next_chord(s, ok=lambda a, b: True):
@@ -447,6 +447,48 @@ def look(s):
 
 EXTRA = {f.__name__: f for f in (tie, glissando, chordline, tuplet, tremolo2, fret_diagram, figures, frame, section, heads, music_font, look)}
 
+TYPE = ["<lines>1</lines>", "<lines>3</lines>", "<lineDistance>1.5</lineDistance>", "<yoffset>2</yoffset>", "<yoffset>-2</yoffset>", "<small>1</small>", "<mag>0.7</mag>", "<mag>1.3</mag>", "<stemless>1</stemless>", "<clef>0</clef>",
+    "<barlines>0</barlines>", "<timesig>0</timesig>", "<ledgerlines>0</ledgerlines>", "<invisible>1</invisible>", "<keysig>0</keysig>"]
+def types(s): return [x.find("StaffType") for p in s.root.find("Score").findall("Part") for x in p.findall("Staff")]
+def put(x, xml):
+    new = el(xml)
+    if x.find(new.tag) is not None: raise LookupError
+    x.append(new); return "-" + new.tag + (new.text or "")
+def staff_type(s):
+    """What Staff/Part properties say about a staff."""
+    return put(s.r.choice([t for t in types(s) if t is not None and t.get("group") == "pitched"]), s.r.choice(TYPE))
+def staff_change(s):
+    """The same from some measure on (the palette's Staff type change)."""
+    i = s.r.randrange(len(s.staves)); own = types(s)[i]; m = s.r.choice(s.staves[i].findall("Measure"))
+    if own is None or own.get("group") != "pitched" or m.find("StaffTypeChange") is not None: raise LookupError
+    x = copy.deepcopy(own); did = put(x, s.r.choice(TYPE)); change = ET.Element("StaffTypeChange"); change.append(x); m.insert(0, change); return did
+def staff_props(s):
+    x = s.r.choice([x for p in s.root.find("Score").findall("Part") for x in p.findall("Staff")])
+    return put(x, s.r.choice(["<cutaway>1</cutaway>", "<hideWhenEmpty>1</hideWhenEmpty>", "<hideSystemBarLine>1</hideSystemBarLine>", "<showIfEmpty>1</showIfEmpty>", '<color r="200" g="0" b="0" a="255"/>', "<barLineSpanFrom>2</barLineSpanFrom>",
+        "<distOffset>3</distOffset>", "<userDist>4</userDist>", "<visible>0</visible>"]))
+def spacer(s): return put(s.r.choice(s.measures), s.r.choice(["<vspacerDown>10</vspacerDown>", "<vspacerUp>10</vspacerUp>", "<vspacerFixed>8</vspacerFixed>"]))
+def measure_props(s): return put(s.r.choice(s.measures), s.r.choice(["<stemless>1</stemless>", "<visible>0</visible>", "<stretch>1.5</stretch>", "<stretch>0.7</stretch>", "<breakMultiMeasureRest>1</breakMultiMeasureRest>", "<irregular>1</irregular>",
+    "<noOffset>5</noOffset>", "<measureNumberMode>1</measureNumberMode>", "<measureNumberMode>2</measureNumberMode>"]))
+def bar_line(s):
+    row = [x.findall("Measure") for x in s.staves]; i = s.r.randrange(len(row[0])); k = s.r.choice(["double", "dashed", "dotted", "end", "heavy", "double-heavy", "reverse-end"]); vs = [r[i].find("voice") for r in row]
+    if any(v is None or v.find("BarLine") is not None for v in vs): raise LookupError
+    for v in vs: v.append(el("<BarLine><subtype>%s</subtype></BarLine>" % k))
+    return "-" + k
+def meter(s):
+    """A sign for the meter that changes nothing in the bars after it."""
+    row = [x.findall("Measure") for x in s.staves]; i = s.r.randrange(1, len(row[0])); vs = [r[i].find("voice") for r in row]
+    if any(v is None or v.find("TimeSig") is not None or v.find("KeySig") is not None or v.find("Clef") is not None for v in vs): raise LookupError
+    old = s.staves[0].findall(".//TimeSig")
+    if len(old) != 1: raise LookupError
+    for v in vs: v.insert(0, el("<TimeSig>%s<sigN>%s</sigN><sigD>%s</sigD></TimeSig>" % (s.r.choice(["", "<visible>0</visible>"]), old[0].findtext("sigN"), old[0].findtext("sigD"))))
+def instrument(s):
+    s.before("<InstrumentChange><Instrument id=\"%s\"><longName>Alto Saxophone</longName><shortName>A. Sax.</shortName><trackName>Alto Saxophone</trackName>"
+             "<instrumentId>wind.reed.saxophone.alto</instrumentId></Instrument><init>1</init><text>To Alto Sax.</text></InstrumentChange>" % "alto-saxophone")
+
+SETUP = {f.__name__: f for f in (staff_type, staff_change, staff_props, spacer, measure_props, bar_line, meter, instrument)}
+GROUPS = {"more": MORE, "extra": EXTRA, "setup": SETUP}
+ALL = {**KINDS, **MORE, **EXTRA, **SETUP}
+
 def unreal(s):
     """What no user makes and MuseScore lays out by accident: arpeggios on grace chords, two tremolos (also one beside its half
     of a two-chord tremolo) or two lyrics of one verse on a chord, two fermatas on one (a file keeps the last, see TASKS), notes without strings on tablature (scores without any strings aside)."""
@@ -491,7 +533,7 @@ def variants(seed, count, kinds, out):
         s, did = Score(r.choice(paths), r), []
         try:
             for _ in range(k):
-                kind = r.choice(kinds); detail = (KINDS.get(kind) or MORE.get(kind) or EXTRA[kind])(s); did.append(kind + (detail or ""))
+                kind = r.choice(kinds); detail = ALL[kind](s); did.append(kind + (detail or ""))
         except (LookupError, AttributeError, ValueError, KeyError): continue
         if os.environ.get("REAL") == "1" and unreal(s): continue
         name = "%04d~%s~%s" % (made, "+".join(did), s.name[:-5])
@@ -530,7 +572,7 @@ def main():
     if not reuse:
         shutil.rmtree(base, True)
         for d in "src": os.makedirs(os.path.join(base, d))
-        variants(seed, count, [k for x in rest_ for k in {"more": MORE, "extra": EXTRA}.get(x, [x])] or list(KINDS), base + "/s")
+        variants(seed, count, [k for x in rest_ for k in GROUPS.get(x, [x])] or list(KINDS), base + "/s")
     ps = [draw(p, base + "/s", base + "/" + o) for p, o in (((MSCORE, "r"),) if not reuse else ()) + ((dd.BSCORE, "c"),)]
     for p in ps: p.wait()
     if not reuse: resume(base)
