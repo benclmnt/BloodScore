@@ -37,6 +37,11 @@ MORE_SIGNS = (range(0x2800, 0x2c00), range(0x2e00, 0x2e80))
 # Enclosed Alphanumerics and the three sets of dingbat digits. The
 # digits are No, not So; the letters need the same fresh cascade.
 ENCLOSED = (range(0x2460, 0x2500), range(0x2776, 0x2794))
+# Enclosed Alphanumeric Supplement: Apple Symbols covers squared,
+# negative circled and negative squared letters but not parenthesized
+# ones or DIGIT ZERO FULL STOP. Hiragino covers both groups.
+PUNCTUATED = (range(0x1f110, 0x1f12a), range(0x1f100, 0x1f101))
+BOXED = tuple(range(first, first + 26) for first in (0x1f130, 0x1f150, 0x1f170))
 MUSIC_SIGNS = range(0x2669, 0x2670)
 WEATHER_SIGNS = range(0x2600, 0x260e)
 SPACE_WIDTHS = range(0x2000, 0x200b)
@@ -54,7 +59,7 @@ NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
                 range(0x221e, 0x221f), range(0x2248, 0x2249), range(0x2260, 0x2266),
                 range(0x22c5, 0x22c6), range(0x29f5, 0x29f6))
 ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS,
-               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE, ARROWS)
+               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE, ARROWS, *BOXED)
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -138,6 +143,7 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
     sparse = next((part for group, part in ((ARABIC, ARABIC_EXTENDED_A), (PHONETIC, LATIN_EXTENDED_D),
                                             (GEORGIAN, MTAVRULI)) if blocks == group), ())
     expected = sum(ord(c) not in sparse for c in symbols)
+    supplementary = [ord(c) for c in symbols if ord(c) > 0xffff]
     with tempfile.TemporaryDirectory() as tmp:
         jobs = []
         for i, (family, bold, italic, _) in primary.items():
@@ -163,9 +169,19 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
             # Two fonts can emit the same ToUnicode destination for different
             # inputs. Keep both until we recover their aliases from the cmap.
             choices = defaultdict(set)
+            engines = set()
             for code, name in font_codes(Path(job['out']).read_bytes()):
                 if code:
                     choices[code].add(name)
+                elif supplementary:
+                    engines.add(name)
+            # Qt emits only the glyph-zero destination for an engine
+            # drawing a supplementary scalar. Isolate one such sign per
+            # probe; any script anchor must be in a separate engine.
+            if supplementary:
+                code, = supplementary
+                name, = engines.difference(*choices.values())
+                choices[code].add(name)
             covered = len(choices) if not sparse else sum(c not in sparse for c in choices)
             assert covered > min(1000, expected * 3 // 4), (i, covered)
             yield i, choices
@@ -307,6 +323,16 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             yield i, {c: names for c, names in row.items() if any(c in block for block in ENCLOSED)}
     for i, row in enclosed():
         choices[i].update(row)
+
+    def rehearsal(requests, groups, anchor=None):
+        sample = groups[0].start
+        blocks = [[anchor], [sample]] if anchor else [[sample]]
+        for i, row in probe(mscore, requests, blocks, ('Lo', 'So')):
+            yield i, {c: row[sample] for group in groups for c in group}
+
+    for groups in (PUNCTUATED, BOXED):
+        for i, row in rehearsal(primary, groups):
+            choices[i].update(row)
     # Script capitals, double-struck letters, etc. are letters, not
     # symbols. Keep their PDF mappings separate from ordinary K, Å and
     # Ω, which are also the destinations of Kelvin, angstrom and ohm.
@@ -396,6 +422,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
                 rows[i].update((c, names) for c, names in row.items() if c in DIACRITICS[0])
         if script in ('ARABIC', 'HEBREW'):
+            for i, row in rehearsal(primary, BOXED, letter):
+                rows[i].update(row)
             # The RTL cascade uses Menlo/Lucida in place of Hiragino
             # for text symbols such as a sun or snowman.
             for i, row in probe(mscore, primary, [[letter], WEATHER_SIGNS], ('Lo', 'So')):
@@ -495,6 +523,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                 for code, names in mapped.items():
                     for name in names:
                         selected[name].add(code)
+        if ui in (HEBREW_UI, ARABIC_UI, KOREAN_UI):
+            for groups in (PUNCTUATED, BOXED):
+                for i, row in rehearsal(requests, groups, letter):
+                    choices[base + i % 4].update(row)
+                    for c, names in row.items():
+                        for name in names:
+                            selected[name].add(c)
         if ui in (HEBREW_UI, ARABIC_UI) or script in ('ARMENIAN', 'GEORGIAN'):
             # Inherited accents aren't in the Common probe. An explicit
             # SFNS request covers them, but a missing family starts in
@@ -645,6 +680,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     slots = {name: chr(bias + i) for i, name in enumerate(sorted(index), 1)}
     assert max(slots.values()) <= '~'
     engines = ''.join(pack(i, 2) for i in [0, *(index[name] + 1 for name in sorted(index))])
+    symbol_blocks = (*BLOCKS, *PUNCTUATED, *BOXED)
     rows = defaultdict(list)
     for i, options in choices.items():
         options.update((c, names) for c, names in extra[i].items() if any(c in block for block in MORE_SIGNS))
@@ -658,9 +694,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                 assert c in cmap, (i, c, options[c])
                 del options[c]
         choices_for_face = {c: name for c, (name,) in options.items()}
-        # Printable ASCII: one byte per BMP symbol. A zero means primary
+        # Printable ASCII: one byte per symbol. A zero means primary
         # coverage or an engine whose outlines we don't support yet.
-        row = ''.join(slots.get(choices_for_face.get(c), chr(bias)) for block in BLOCKS for c in block)
+        row = ''.join(slots.get(choices_for_face.get(c), chr(bias)) for block in symbol_blocks for c in block)
         rows[row].append(i)
     lines = [f'priv const UI_KOREAN: u8 = {index[KOREAN_UI]}',
              f'priv const UI_HEBREW: u8 = {index[HEBREW_UI]}',
@@ -678,7 +714,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
              f'    unpack(r"{engines}", (slot - {bias}).to_u64() * 2, 2).to_u8()', '}',
              'priv fn symbol_engine(primary: u8, code: u32) -> u8 {']
     offset = 0
-    for block in BLOCKS:
+    for block in symbol_blocks:
         prefix = 'let pos = ' if offset == 0 else 'else '
         lines.append(f'    {prefix}if code >= {hex(block.start)} && code < {hex(block.stop)} {{ code - {hex(block.start-offset)} }}')
         offset += len(block)
