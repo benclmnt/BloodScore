@@ -366,6 +366,26 @@ def chain_rules(sub):
         groups = [[c.glyphs for c in seq] for seq in
                   (sub.BacktrackCoverage, sub.InputCoverage, sub.LookAheadCoverage)]
         yield *groups, sub.SubstLookupRecord
+    elif sub.Format == 2:
+        # A class on the first input is also restricted by Coverage.
+        # SFNS uses only explicit (nonzero) classes in chaining rules.
+        def classes(definition, coverage=None):
+            groups = defaultdict(list)
+            for glyph, number in definition.classDefs.items():
+                if coverage is None or glyph in coverage:
+                    groups[number].append(glyph)
+            return groups
+        back = classes(sub.BacktrackClassDef)
+        first = classes(sub.InputClassDef, set(sub.Coverage.glyphs))
+        inputs = classes(sub.InputClassDef)
+        ahead = classes(sub.LookAheadClassDef)
+        for i, group in enumerate(sub.ChainSubClassSet):
+            if not group:
+                continue
+            for rule in group.ChainSubClassRule:
+                assert i and all(rule.Backtrack + rule.Input + rule.LookAhead)
+                yield ([back[n] for n in rule.Backtrack], [first[i]] + [inputs[n] for n in rule.Input],
+                       [ahead[n] for n in rule.LookAhead], rule.SubstLookupRecord)
     else:
         assert sub.Format == 1
         for first, group in zip(sub.Coverage.glyphs, sub.ChainSubRuleSet):
@@ -374,12 +394,40 @@ def chain_rules(sub):
                        [[g] for g in rule.LookAhead], rule.SubstLookupRecord)
 
 
+def system_alternates(font, cmap, fraction):
+    """SFNS calt: single substitutions in class or coverage contexts."""
+    # calt precedes numr/dnom in this face. The itemizer has already
+    # selected those unencoded variants, so include them with their digit.
+    variants = defaultdict(list)
+    for zero, rows in fraction[1].items():
+        for i, glyph in enumerate(rows):
+            if glyph:
+                variants[cmap[zero + i % 10]].append(glyph)
+    def expand(groups):
+        return [[g for base in group for g in (base, *variants[base])] for group in groups]
+    encoded = set(cmap.values())
+    for lookup in lookups(font, 'GSUB', {'calt'}, {'DFLT'}):
+        assert lookup.LookupType == 6 and not lookup.LookupFlag
+        rules = []
+        for sub in lookup.SubTable:
+            for back, inputs, ahead, records in chain_rules(sub):
+                group, = inputs
+                record, = records
+                child, = font['GSUB'].table.LookupList.Lookup[record.LookupListIndex].SubTable
+                assert not record.SequenceIndex and child.LookupType == 1
+                for g in group:
+                    if g in encoded:  # exclude Plane 16 placeholder text
+                        rules.append((g, expand(back), expand(ahead), child.mapping[g]))
+        if rules:
+            yield rules
+
+
 def mark_selector(index):
     # Kinds 0..3 are unconditional (base, mark, filtered mark, ligature).
     return 4 + index
 
 
-def contextual(font, idx, pack, hebrew=False, arabic=False):
+def contextual(font, idx, pack, hebrew=False, arabic=False, alternates=None, entries=None):
     """Compile chained lookups for Roman numerals, beamed tempo text and RTL faces.
 
     Keep the original lookup order and subtable priority, including ignore
@@ -405,6 +453,21 @@ def contextual(font, idx, pack, hebrew=False, arabic=False):
         coverage = ''.join(pack(len(g), 2) + ''.join(pack(i, 2) for i in sorted(idx[x] for x in g)) for g in groups)
         body = header + coverage + payload
         rules[idx[first]].append(pack(len(body) + 2, 2) + body)
+
+    if alternates:
+        for lookup in alternates:
+            rules = defaultdict(list)
+            for first, back, ahead, alt in lookup:
+                groups = [[g for g in group if g in idx] for group in back + ahead]
+                if all(groups):
+                    add(first, groups[:len(back)], [[first]], groups[len(back):], 1, pack(idx[alt], 2))
+            # The colon and modifier letter colon can share a glyph but
+            # occupy separate cmap rows. Keep both source ranges intact.
+            for row, (_, g) in enumerate(entries):
+                if g in idx and idx[g] in rules:
+                    rules[row] = rules[idx[g]]
+            result += serialize(rules)
+        return result
 
     if hebrew:
         # Times New Roman and Arial: the second ccmp lookup ligates a
@@ -1795,6 +1858,9 @@ def generate(module, fonts, pack, signed):
         fraction = None if fallback and not arabic_ui else fraction_features(font, cmap)
         if fraction:
             extra.update(g for rows in fraction[1].values() for g in rows if g)
+        if name == system:
+            calt = list(system_alternates(font, cmap, fraction))
+            extra.update(alt for lookup in calt for _, _, _, alt in lookup)
         if dotless:
             extra.update(dotless[0].values())
         if arabic_ui:
@@ -1981,7 +2047,10 @@ def generate(module, fonts, pack, signed):
         if classes_for_face:
             assert name not in ('Campania', 'Leland Text')
             context += f', first_mark: {min(classes_for_face)}, last_mark: {max(classes_for_face)}'
-        # substitute() walks the contextual lookups to the end of the blob.
+        # Contextual lookups run to the end of the blob.
+        if name == system:
+            context += f', calt: {len(blob)}'
+            blob += contextual(font, idx, pack, alternates=calt, entries=entries)
         if name in ('Campania', 'Leland Text'):
             offset = len(blob)
             if name == 'Leland Text':
