@@ -3,6 +3,7 @@
 // with soft shoulders to keep moving edges antialiased, never add a glow.
 import {render,png} from '../chrome.mjs';
 import {execFileSync} from 'node:child_process';
+import {hash} from 'node:crypto';
 import {readFileSync,writeFileSync,mkdirSync,rmSync} from 'node:fs';
 import assert from 'node:assert/strict';
 const out='out/drop';
@@ -42,8 +43,10 @@ for(const [name,w] of cuts){
   rmSync(scan,{recursive:true,force:true});mkdirSync(scan);
   ff('-xerror','-i',dest,'-fps_mode','passthrough','-start_number','0',scan+'/%03d.png');
   const result=run('bloodshot','qa','--frames',scan,'--fps','60','--flicker','--strict-small-patch','--json');
-  writeFileSync(scan+'.json',result);
   const qa=JSON.parse(result);assert(qa.passed && qa.picture.frames===255);
-  ff('-i',scan+'/064.png','-quality','93','downbeat-'+name+'.webp');
+  const poster=`downbeat-${name}.webp`;
+  ff('-i',scan+'/064.png','-quality','93',poster);
+  qa.sha256=Object.fromEntries([dest,poster].map(path=>[path,hash('sha256',readFileSync(path))]));
+  writeFileSync(scan+'.json',JSON.stringify(qa)+'\n');
   console.log(`${dest}: ${format.size} bytes; QA ${qa.picture.frames} frames, ${qa.picture.flash_violations} violations.`);
 }
