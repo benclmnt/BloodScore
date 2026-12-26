@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: MIT
 """Throws random actions at the studio (offscreen) and reports crashes and hangs, each cut down to the fewest steps.
 
-usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] SCORE...
+usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] SCORE...
 
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
 that undo and redo bring back what was there, and that a save reads back as it was (app/studio/audit.blood). --pairs opens two scores in
-each run, and goes from one to the other in the middle of drags. Build app/studio/studio with --symbols for
+each run, and goes from one to the other in the middle of drags. --dry draws no window, for a Mac at which nobody is logged in. --worst
+leaves out of an audit how the text of a save differs, as long as the save is not refused. Build app/studio/studio with --symbols for
 names in backtraces; STUDIO names another binary. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
@@ -22,6 +23,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STUDIO = os.environ.get('STUDIO', ROOT + '/app/studio/studio')
 SECONDS = 60
+DRY = '--dry' in sys.argv
+WORST = '--worst' in sys.argv
 # A run takes a fraction of a second, so while a hang is cut down this is long enough.
 HANGS = 10
 # How long one failure is cut down; what is left then is printed.
@@ -112,7 +115,7 @@ def run(score, steps, audit, seconds=SECONDS):
         steps = (steps if 'audit-start' in steps else ['audit-start'] + steps) + ['action://notation/cancel'] * 3 + ['audit']
     with tempfile.TemporaryDirectory() as home:
         try:
-            p = subprocess.run([STUDIO, '--shot', home + '/shot.png', '--do', ','.join(steps), *score], capture_output=True, text=True, timeout=seconds
+            p = subprocess.run([STUDIO, *(['--dry'] if DRY else ['--shot', home + '/shot.png']), '--do', ','.join(steps), *score], capture_output=True, text=True, timeout=seconds
                                , env=dict(os.environ, HOME=home))
         except subprocess.TimeoutExpired:
             return 'hangs'
@@ -120,6 +123,8 @@ def run(score, steps, audit, seconds=SECONDS):
         return p.stderr or f'exit status {p.returncode}'
     # A save that is refused comes first: that is what a user can't get around.
     found = sorted(re.findall(r'^audit: .*', p.stderr, re.M), key=lambda x: 'refused' not in x)
+    if WORST:
+        found = [x for x in found if not x.startswith('audit: save: score')]
     return '\n'.join(found) or None
 
 
@@ -150,7 +155,7 @@ def shrink(score, steps, want, audit):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs')]
+    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst')]
     audit = '--audit' in sys.argv
     # The audit compares a score with itself, and with two the other may be in front at the end.
     if len(args) < 4 or audit and '--pairs' in sys.argv:
