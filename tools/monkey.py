@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Throws random actions at the studio (offscreen) and reports crashes and hangs, each cut down to the fewest steps.
 
-usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] SCORE...
+usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] [--cuts] SCORE...
 
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
@@ -11,7 +11,7 @@ each run, and goes from one to the other in the middle of drags. Each run is an 
 seconds apart, and one at a time however many of these scripts run (AGENTS.md, "Go easy on the window server"): prefer --dry, which draws no
 window and doesn't wait, also for a Mac at which nobody is logged in. --worst
 leaves out of an audit how the text of a save differs, as long as the save is not refused. Build app/studio/studio with --symbols for
-names in backtraces; STUDIO names another binary. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
+names in backtraces; STUDIO names another binary. --cuts saves a few selected ranges as scores of their own after the steps, instead of an audit. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
 import contextlib
@@ -29,6 +29,7 @@ STUDIO = os.environ.get('STUDIO', ROOT + '/app/studio/studio')
 SECONDS = 60
 DRY = '--dry' in sys.argv
 WORST = '--worst' in sys.argv
+CUTS = '--cuts' in sys.argv
 # A run takes a fraction of a second, so while a hang is cut down this is long enough.
 HANGS = 10
 # How long one failure is cut down; what is left then is printed. With pauses between the runs it takes longer.
@@ -108,6 +109,16 @@ def sequence(seed, length, codes, audit):
     return out
 
 
+def cuts(seed):
+    """Selects ranges, near and far, and saves each."""
+    r = random.Random(-seed - 2)
+    out = ['action://notation/cancel'] * 3
+    for _ in range(4):
+        x, y = r.randrange(300, 900), r.randrange(150, 700)
+        out += [f'click/{x}/{y}', f'shift-click/{x + r.randrange(-300, 500)}/{y + r.randrange(-200, 200)}'] + ['select-next-measure'] * r.randrange(3) + ['save-selection']
+    return out + ['notation-select-all', 'save-selection']
+
+
 def between(steps, seed, score):
     """The steps with others among them that begin a drag, may show another score, and go on."""
     r = random.Random(-seed - 1)
@@ -155,6 +166,8 @@ def run(score, steps, audit, seconds=SECONDS):
     found = sorted(re.findall(r'^audit: .*', p.stderr, re.M), key=lambda x: 'refused' not in x)
     if WORST:
         found = [x for x in found if not x.startswith('audit: save: score')]
+    # A cut that a measure repeat doesn't survive is refused on purpose.
+    found = [x for x in found if 'a measure repeat needs its entire group' not in x]
     return '\n'.join(found) or None
 
 
@@ -185,7 +198,7 @@ def shrink(score, steps, want, audit):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst')]
+    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst', '--cuts')]
     audit = '--audit' in sys.argv
     # The audit compares a score with itself, and with two the other may be in front at the end.
     if len(args) < 4 or audit and '--pairs' in sys.argv:
@@ -203,6 +216,8 @@ def main():
         if '--pairs' in sys.argv:
             score.append(scores[(seed * 7 + 1) % len(scores)])
             steps = between(steps, seed, score)
+        if CUTS:
+            steps += cuts(seed)
         error = run(score, steps, audit)
         if error:
             found.setdefault(kind(error), []).append((seed, score, steps))
