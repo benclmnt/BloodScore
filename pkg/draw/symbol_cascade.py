@@ -259,11 +259,15 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         alias_sources[key] = i
         for style in range(4):
             register(primary, i, style, alias, key)
-    # Songti maps parts of the SMuFL private-use range to empty full-width
-    # glyphs. A letter on either side keeps the probe printable even when
-    # the requested face and all its fallbacks have no ink for the sign.
+    # Songti's full-width blanks and legacy CJK outlines both overlap
+    # the SMuFL range. U+E818 finds Arial Unicode MS, but is present
+    # in Bravura Text itself. U+E826 finds its fallback Hiragino Sans
+    # GB, where ToUnicode maps it to U+9FB5.
     songti = {}
-    for i, row in probe(mscore, primary, ([ord('A'), 0xe260, ord('B')],), ('Lu', 'Co')):
+    legacy = defaultdict(list)
+    for i, row in probe(mscore, primary, ([ord('A'), 0xe260, 0xe818, 0xe826, ord('B')],), ('Lu', 'Co')):
+        engine, = row.get(0xe826) or row.get(0x9fb5) or row[0xe818]
+        legacy[engine].append(i)
         face = alias_sources.get(i // 4, i // 4)
         blank = any(name.startswith('STSongti-SC-') for name in row.get(0xe260, ()))
         # Synthetic styles and aliases share one FaceIndex.
@@ -545,11 +549,17 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         members[len(paths)] = (0, selected[name] | {c for a, b in blocks for c in range(a, b + 1)})
         paths.append((font['name'].getBestFamilyName(), '', '', file))
     instances = {}
+    songti_ink = {}
     for file, member, font in system_faces(Path('/System/Library/Fonts')):
         name = font['name'].getDebugName(6)
         # CoreText names the internal UI faces after the script. Their
         # CFF and units-per-em differ from the public collection members.
         name = UI_NAMES.get(name, name)
+        if name in legacy and name.startswith('STSongti-SC-'):
+            # Only the bold member draws U+E72D–E733. Leave empty
+            # glyphs to spacing_index and exclude the Fxxx ligatures.
+            songti_ink[name] = {c for c, g in font.getBestCmap().items()
+                                if 0xe000 <= c < 0xf000 and font['glyf'][g].numberOfContours}
         if name in script_faces:
             # The script font also shapes Common characters in its
             # item, including spaces, digits and music symbols.
@@ -607,6 +617,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                     selected[name].update(selected[ps])
                     members[len(paths)] = members[index[name]]
                     paths.append((font['name'].getBestFamilyName(), 'true', '', file))
+    # Intersect these codes with each engine's actual cmap in text_tables.
+    # Hiragino's aliases need not have their own PDF destinations.
+    legacy_codes = set.union(*songti_ink.values())
+    for name in legacy:
+        selected[name].update(songti_ink.get(name, legacy_codes))
     # Italic UI text uses SFNS Regular's text optical master for missing
     # signs, even in bold italic. Keep it distinct from the display master.
     optical = len(paths)
@@ -709,12 +724,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     lines += ['        _ => return (0, 0)', '    }',
               f'    let engine = cascade_engine(row.byte((code - {ASCII.start}).to_u64()))',
               '    if engine == 0 { return (0, 0) }', '    outline_row(engine - 1, code)', '}']
-    for script, families in dense.items():
+    for script, families in {**dense, 'legacy_cjk': legacy}.items():
         lines += [f'priv fn {script}_engine(primary: u8) -> u8 {{', '    match primary {']
         for name, keys in families.items():
             if name in index:
                 lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
         lines += ['        _ => 0', '    }', '}']
+    lines += [f'priv const FIRST_LEGACY_CJK: u32 = {hex(min(legacy_codes))}',
+              f'priv const LAST_LEGACY_CJK: u32 = {hex(max(legacy_codes))}']
     # Application fonts registered directly in PySide use its private
     # UI cascade rather than Studio's. For the text-presentation probes
     # use a system family from the same Studio CJK cascade instead.

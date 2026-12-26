@@ -2226,7 +2226,10 @@ def generate(module, fonts, pack, signed):
               '            if row.0 != 0 { return row }', '        }', '    }']
     for family, block in DENSE_BLOCKS.items():
         lines.append(f'    if code >= {hex(block.start)} && code < {hex(block.stop)} {{ return dense_row({family}_engine(primary), code - {hex(block.start)}) }}')
-    lines.append('    if code >= 0x1100 && code < 0x1200 { return outline_row(hangul_engine(primary), code) }')
+    lines += ['    if code >= 0x1100 && code < 0x1200 { return outline_row(hangul_engine(primary), code) }',
+              '    if code >= FIRST_LEGACY_CJK && code <= LAST_LEGACY_CJK {',
+              '        let row = outline_row(legacy_cjk_engine(primary), code)',
+              '        if row.0 != 0 { return row }', '    }']
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
         condition = ' || '.join(f'(code >= {hex(a)} && code <= {hex(b)})' for a, b in blocks)
         lines.append(f'    if {condition} {{ return fallback_row(code, {i}, FACE_{i}, {faces[i][3]}) }}')
