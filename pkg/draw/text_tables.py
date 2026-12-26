@@ -1307,13 +1307,18 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
     requests = defaultdict(list)
     for key, request in presentations.items():
         requests[request].append(key)
-    for (family, bold, italic), keys in requests.items():
+    for (family, bold, italic, han), keys in requests.items():
         request = QFont(family)
         request.setPixelSize(200)
         request.setBold(bold)
         request.setItalic(italic)
         row = []
         for code in sorted(outlines):
+            # In a headless session the registered Han asset may not
+            # appear in CoreText's default cascade. Request Studio's
+            # family explicitly for Enclosed CJK Letters and Months.
+            if han is not None and paths[han][3].is_relative_to(ASSETS):
+                request.setFamilies([family, paths[han][0]] if 0x3200 <= code < 0x3300 else [family])
             # Look at the selected face, not the selector's own engine.
             # A keycap needs a base so that Qt draws the enclosing mark.
             runs = shape('1\u20e3' if code == 0x20e3 else chr(code) + '\ufe0e')
@@ -1591,6 +1596,10 @@ def generate(module, fonts, pack, signed):
     instance_rows = {}
     lines = [*HEADER,
              f'priv const COLOR_EMOJI: u8 = {emoji}', f'priv const UI_FALLBACK: u8 = {optical}']
+    # A headless session can see downloaded collections without the
+    # faces being active. Qt needs them for VS15 and blank metrics.
+    for file in dict.fromkeys(path for *_, path in paths if path.is_relative_to(ASSETS)):
+        assert QFontDatabase.addApplicationFont(str(file)) >= 0
     lines += emoji_glyphs(TTFont(emoji_file, fontNumber=0, lazy=True), pack, paths, members, presentations, emoji)
     by_family = defaultdict(dict)
     for ident, (name, bold, italic, file) in enumerate(paths):

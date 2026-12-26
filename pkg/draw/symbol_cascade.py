@@ -23,6 +23,10 @@ ASCII = range(0x21, 0x7f)
 LATIN = range(0xa1, 0x2b0)
 MODIFIERS = (range(LATIN.stop, 0x300),)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
+# Braille Patterns, arrows and operators, and Supplemental Punctuation.
+# Probe separately from the block above: the first engine Qt opens
+# for a sign can change its choice for the following ones.
+MORE_SIGNS = (range(0x2800, 0x2c00), range(0x2e00, 0x2e80))
 MUSIC_SIGNS = range(0x2669, 0x2670)
 WEATHER_SIGNS = range(0x2600, 0x260e)
 SPACE_WIDTHS = range(0x2000, 0x200b)
@@ -59,7 +63,7 @@ HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
-BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1],
+BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *DIACRITICS, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
                  range(0x3000, KANA.stop), COMPAT_JAMO, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -170,12 +174,12 @@ def geeza_chain(font):
     return active, final
 
 
-def recover_aliases(choices, font, name, selected):
+def recover_aliases(choices, font, name, selected, blocks=BLOCKS):
     # Qt maps a glyph to just one scalar: Kaiti's U+22EF becomes U+2026,
     # Lucida Grande's circled P becomes U+2117. In the latter case the real
     # U+2117 can be from another face (Helvetica for MuseJazz Text).
     cmap = font.getBestCmap()
-    symbols = [(c, cmap[c]) for block in BLOCKS for c in block if c in cmap]
+    symbols = [(c, cmap[c]) for block in blocks for c in block if c in cmap]
     for row in choices.values():
         codes = {cmap[c]: c for c, names in row.items() if name in names and c in cmap}
         for c, glyph in symbols:
@@ -233,6 +237,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Likewise, probing compatibility jamo before fullwidth punctuation
     # would make Apple SD Gothic Neo displace PingFang for e.g. U+FF08.
     choices = dict(probe(mscore, primary, SYMBOLS, ('So', 'Sm', 'Ps', 'Pe')))
+    # Keep this probe's aliases separate. FreeSerif has U+27A1 but
+    # borrows U+2B95 from Hiragino, whose ToUnicode also says U+27A1.
+    extra = dict(probe(mscore, primary, MORE_SIGNS, SIGNS))
     # Glottal stop U+0294 and the click letters are uncased (Lo).
     for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
                                (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)),
@@ -310,7 +317,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     known = {source(key // 4)['name'].getDebugName(6): key // 4 for key in primary if key // 4 not in alias_sources}
     borrowed = set()
     selected = defaultdict(set)
-    for group in (choices, *script_items.values()):
+    for group in (choices, extra, *script_items.values()):
         for i, row in group.items():
             for code, names in row.items():
                 # Palatino borrows the regular Times alias for missing
@@ -340,9 +347,12 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     next_key = (max(primary) // 4 + 1) * 4
     script_faces = set()
     script_keys = defaultdict(lambda: defaultdict(list))
-    common = [c for block in BLOCKS for c in block if unicode_script(c) == 'Zyyy'
-              and unicodedata.category(chr(c)) in (*SIGNS, 'Zs')]
-    requested = set(common)
+    common = [c for block in BLOCKS if block not in MORE_SIGNS for c in block
+              if unicode_script(c) == 'Zyyy' and unicodedata.category(chr(c)) in (*SIGNS, 'Zs')]
+    # Many assigned operators have no coverage on this system. Limit
+    # the UI probe to signs with a destination in the primary cascades.
+    available = set().union(*extra.values())
+    additional = [c for block in MORE_SIGNS for c in block if c in available and unicode_script(c) == 'Zyyy']
     ascii_choices = {}
     # The Times alias also resolves a new primary engine for CJK items:
     # even ASCII and signs present in .TimesFB use the CJK face instead.
@@ -356,16 +366,19 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         base = next_key
         next_key += 4
         assert next_key <= 256
-        for i, row in probe(mscore, requests, [[letter], common], (*SIGNS, 'Lo', 'Zs')):
-            key = base + i % 4
-            engine, = row[letter]
-            assert key not in choices and (not ui or engine == ui)
-            script_faces.add(engine)
-            script_keys[script][engine, base].append(i)
-            choices[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and engine not in names})
-            for code, names in choices[key].items():
-                for name in names:
-                    selected[name].add(code)
+        for group, signs in ((choices, common), (extra, additional)):
+            requested = set(signs)
+            for i, row in probe(mscore, requests, [[letter], signs], (*SIGNS, 'Lo', 'Zs')):
+                key = base + i % 4
+                engine, = row[letter]
+                assert key not in group and (not ui or engine == ui)
+                if group is choices:
+                    script_faces.add(engine)
+                    script_keys[script][engine, base].append(i)
+                group[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and engine not in names})
+                for code, names in group[key].items():
+                    for name in names:
+                        selected[name].add(code)
         if ui in (HEBREW_UI, ARABIC_UI):
             # Inherited accents aren't in the Common probe. An explicit
             # SFNS request covers them, but a missing family starts in
@@ -412,14 +425,19 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             selected[name].add(code)
             if name in known:
                 borrowed.add(name)
+
+    def aliases(font, name):
+        recover_aliases(choices, font, name, selected[name])
+        recover_aliases(extra, font, name, selected[name], MORE_SIGNS)
+
     index = {name: known[name] for name in sorted(borrowed)}
     for name, i in index.items():
         if paths[i][3].name == 'Helvetica.ttc':
-            recover_aliases(choices, source(i), name, selected[name])
+            aliases(source(i), name)
     for file, blocks in fallbacks.items():
         font = TTFont(file)
         name = font['name'].getDebugName(6)
-        recover_aliases(choices, font, name, selected[name])
+        aliases(font, name)
         index[name] = len(paths)
         members[len(paths)] = (0, selected[name] | {c for a, b in blocks for c in range(a, b + 1)})
         paths.append((font['name'].getBestFamilyName(), '', '', file))
@@ -464,7 +482,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # Hebrew presentation forms used by ccmp and the legacy
             # Unicode composition fallback in fonts without Hebrew GPOS.
             selected[name].update(range(0xfb1d, 0xfb50))
-        recover_aliases(choices, font, name, selected[name])
+        aliases(font, name)
         index[name] = len(paths)
         members[len(paths)] = (member, selected[name])
         # STKaiti's bold member advertises macStyle=0 and weight 400;
@@ -488,6 +506,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     engines = ''.join(pack(i, 2) for i in [0, *(index[name] + 1 for name in sorted(index))])
     rows = defaultdict(list)
     for i, options in choices.items():
+        options.update((c, names) for c, names in extra[i].items() if any(c in block for block in MORE_SIGNS))
         # A fallback alias can have the same PDF destination as a
         # primary glyph (SFNS Italic U+2219). The primary cmap wins
         # before fallback lookup, so there is no engine to select there.
@@ -576,10 +595,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # UI cascade rather than Studio's. For the text-presentation probes
     # use a system family from the same Studio CJK cascade instead.
     presentations = {}
-    for keys in dense['han'].values():
+    for han, keys in dense['han'].items():
         installed = [i for i in keys if primary[i][3].is_relative_to('/System')]
         for i in keys:
             source_key = i if i in installed else next((k for k in installed if k % 4 == i % 4), installed[0])
             _, bold, italic, _ = primary[i]
-            presentations[i] = primary[source_key][0], bool(bold), bool(italic)
+            presentations[i] = primary[source_key][0], bool(bold), bool(italic), index.get(han)
     return lines, sorted(index.values()), optical, base, alias_sources, presentations
