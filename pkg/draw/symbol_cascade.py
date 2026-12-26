@@ -28,6 +28,7 @@ MODIFIERS = (range(LATIN.stop, 0x300),)
 LATIN_EXTENDED_D = range(0xa720, 0xa800)
 PHONETIC = (range(0x1d00, 0x1dc0), range(0x2c60, 0x2c80), range(0xa700, LATIN_EXTENDED_D.start), LATIN_EXTENDED_D)
 SYMBOLS = (range(LATIN.start, 0x100), range(0x2100, 0x2800))
+LETTERLIKE = range(0x2100, 0x2150)
 # Braille Patterns, arrows and operators, and Supplemental Punctuation.
 # Probe separately from the block above: the first engine Qt opens
 # for a sign can change its choice for the following ones.
@@ -52,7 +53,7 @@ NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
                 range(0x221e, 0x221f), range(0x2248, 0x2249), range(0x2260, 0x2266),
                 range(0x22c5, 0x22c6), range(0x29f5, 0x29f6))
 ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS,
-               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED)
+               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE)
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
@@ -261,6 +262,13 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             yield i, {c: names for c, names in row.items() if any(c in block for block in ENCLOSED)}
     for i, row in enclosed():
         choices[i].update(row)
+    # Script capitals, double-struck letters, etc. are letters, not
+    # symbols. Keep their PDF mappings separate from ordinary K, Å and
+    # Ω, which are also the destinations of Kelvin, angstrom and ohm.
+    letter_types = (*LETTERS, 'Lo')
+    common_letters = [c for c in LETTERLIKE if unicode_script(c) == 'Zyyy' and unicodedata.category(chr(c)) in letter_types]
+    for i, row in probe(mscore, primary, (LETTERLIKE,), letter_types):
+        choices[i].update((c, names) for c, names in row.items() if c in LETTERLIKE)
     # Keep this probe's aliases separate. FreeSerif has U+27A1 but
     # borrows U+2B95 from Hiragino, whose ToUnicode also says U+27A1.
     extra = dict(probe(mscore, primary, MORE_SIGNS, SIGNS))
@@ -313,18 +321,23 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             for i, row in enclosed(letter):
                 rows[i].update(row)
         if script in ('ARABIC', 'HEBREW', 'HANGUL'):
+            for i, row in probe(mscore, primary, [[letter], common_letters], letter_types):
+                rows[i].update((c, names) for c, names in row.items() if c in common_letters)
             # Resolve a number's punctuation in the same script cascade
             # as its digits. Open the digit engine first: it can also
             # provide the slash, decimal separator and time delimiter.
             for i, row in probe(mscore, music, [[letter], DIGITS, *ASCII_SIGNS], ('Lo', 'Nd', *SIGNS)):
                 rows[i].update((c, names) for c, names in row.items() if c in ASCII)
+        if script in ('ARABIC', 'HEBREW', 'GREEK', 'CYRILLIC'):
+            # A combining acute in Petaluma Script resolves to Apple
+            # Chancery in Latin but to Snell Roundhand after Ω or И.
+            for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
+                rows[i].update((c, names) for c, names in row.items() if c in DIACRITICS[0])
         if script in ('ARABIC', 'HEBREW'):
             # The RTL cascade uses Menlo/Lucida in place of Hiragino
             # for text symbols such as a sun or snowman.
             for i, row in probe(mscore, primary, [[letter], WEATHER_SIGNS], ('Lo', 'So')):
                 rows[i].update((c, names) for c, names in row.items() if c in WEATHER_SIGNS)
-            for i, row in probe(mscore, primary, DIACRITICS, ('Mn',), chr(letter)):
-                rows[i].update((c, names) for c, names in row.items() if c in DIACRITICS[0])
             # Keep U+2215 separate from U+2044: some fonts share one
             # fraction glyph. An RTL division slash can come back as
             # its mirror U+29F5 in fonts that supply the reverse solidus.
@@ -397,17 +410,21 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         base = next_key
         next_key += 4
         assert next_key <= 256
-        for group, signs in ((choices, common), (extra, additional)):
+        sign_types = (*SIGNS, 'Lo', 'Zs')
+        for group, signs, categories in ((choices, common, sign_types), (extra, additional, sign_types),
+                                         (choices, common_letters, letter_types)):
             requested = set(signs)
-            for i, row in probe(mscore, requests, [[letter], signs], (*SIGNS, 'Lo', 'Zs')):
+            for i, row in probe(mscore, requests, [[letter], signs], categories):
                 key = base + i % 4
                 engine, = row[letter]
-                assert key not in group and (not ui or engine == ui)
-                if group is choices:
+                assert not ui or engine == ui
+                if signs is common:
+                    assert key not in group
                     script_faces.add(engine)
                     script_keys[script][engine, base].append(i)
-                group[key] = defaultdict(set, {c: names for c, names in row.items() if c in requested and engine not in names})
-                for code, names in group[key].items():
+                mapped = {c: names for c, names in row.items() if c in requested and engine not in names}
+                group.setdefault(key, defaultdict(set)).update(mapped)
+                for code, names in mapped.items():
                     for name in names:
                         selected[name].add(code)
         if ui in (HEBREW_UI, ARABIC_UI):

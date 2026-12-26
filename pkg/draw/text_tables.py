@@ -15,7 +15,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont, newTable
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI,
+from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, LETTERLIKE,
                             UI_NAMES, cascade, geeza_chain, is_text_face)
 
 
@@ -607,9 +607,10 @@ def decompositions(cmap):
     """Canonical Unicode pairs. Font coverage is checked again at shape time."""
     for c in cmap:
         parts = unicodedata.decomposition(chr(c)).split()
-        if len(parts) == 1 and unicodedata.combining(chr(c)):
+        if len(parts) == 1 and (unicodedata.combining(chr(c)) or c in LETTERLIKE):
             # U+0340/U+0341 canonically map to grave/acute even if the
             # font also encodes the deprecated tone marks separately.
+            # In a marked cluster, Å + acute also composes to Ǻ.
             a = int(parts[0], 16)
             if a in cmap:
                 yield c, a, 0
@@ -1749,6 +1750,13 @@ def generate(module, fonts, pack, signed):
             # Plane 16 contains an Apple-private alias outside our 18-bit cmap.
             cmap = {c: g for c, g in cmap.items() if c < 0x100000}
         if fallback:
+            # A marked letterlike starter may normalize through glyphs
+            # never selected independently in this fallback, e.g. Å →
+            # Å → A + ring before reordering a dot below in Snell.
+            for c in LETTERLIKE:
+                if c in selected and c in cmap and unicodedata.decomposition(chr(c)):
+                    for form in ('NFC', 'NFD'):
+                        selected.update(map(ord, unicodedata.normalize(form, chr(c))))
             cmap = {c: g for c, g in cmap.items() if c in selected}
             bidi_codes.update(cmap)
         # HarfBuzz composes within an engine run, then applies ccmp. A
