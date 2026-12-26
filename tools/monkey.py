@@ -118,8 +118,9 @@ def run(score, steps, audit, seconds=SECONDS):
             return 'hangs'
     if p.returncode:
         return p.stderr or f'exit status {p.returncode}'
-    found = re.search(r'^audit: .*', p.stderr, re.M | re.S)
-    return found[0] if found else None
+    # A save that is refused comes first: that is what a user can't get around.
+    found = sorted(re.findall(r'^audit: .*', p.stderr, re.M), key=lambda x: 'refused' not in x)
+    return '\n'.join(found) or None
 
 
 def kind(error):
