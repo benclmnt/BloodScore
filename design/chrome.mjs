@@ -7,13 +7,13 @@ import {join} from 'node:path';
 import {once} from 'node:events';
 import {pathToFileURL} from 'node:url';
 
-export async function render(html,run,proof){
+export async function render(html,run,proof,{requireGesture=false}={}){
   const dir=await mkdtemp(join(tmpdir(),'bloodscore-'));
   const proc=spawn(process.env.CHROME||'/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',[
     '--headless','--disable-background-networking','--no-first-run','--disable-extensions','--disable-gpu',
     ...(proof?['--hide-scrollbars','--num-raster-threads=1']:[]),
     '--font-render-hinting=none','--disable-lcd-text','--force-color-profile=srgb','--allow-file-access-from-files',
-    '--autoplay-policy=no-user-gesture-required','--remote-debugging-port=0','--user-data-dir='+dir,'about:blank'
+    '--autoplay-policy='+(requireGesture?'document-user-activation-required':'no-user-gesture-required'),'--remote-debugging-port=0','--user-data-dir='+dir,'about:blank'
   ]);
   let socket;
   const exit=once(proc,'exit');
