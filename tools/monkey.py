@@ -36,6 +36,11 @@ OUTSIDE = re.compile(r'(file-|quit|restart|fullscreen|online|help|about|report|a
 VIEWS = re.compile(r'show-|view-mode|parts$|concert|toggle-mmrest')
 COMMON = ['note-input', 'select-next-measure', 'select-next-chord', 'action://notation/undo', 'action://notation/undo', 'action://notation/redo'
           , 'next-element', 'notation-select-all', 'action://notation/copy', 'action://notation/paste']
+TEXTS = ['lyrics', 'chord-text', 'staff-text', 'tempo', 'figured-bass', 'rehearsalmark-text', 'fingering-text', 'expression-text', 'add-dynamic'
+         , 'roman-numeral-text', 'nashville-number-text', 'title-text', 'edit-element', 'edit-element', 'system-text', 'sticking-text']
+WORDS = ['a', 'la', 'C#m7b5/G', '6 4', 'mf', 'Allegro', '1', 'x y', 'ü', '%', 'II', '5#', 'p']
+GOES = ['next-syllable', 'next-word', 'add-melisma', 'next-text-element', 'prev-text-element', 'next-lyric-verse', 'select-next-chord', 'action://notation/cancel'
+        , 'next-beat-TEXT', 'prev-beat-TEXT', 'prev-lyric-verse', 'text-sup', 'advance-4', 'text-b', 'advance-longa', 'action://notation/undo']
 ARROWS = ['pitch-up', 'pitch-down', 'pitch-up-octave', 'pitch-down-octave', 'notation-move-left', 'notation-move-right', 'notation-move-left-quickly'
           , 'notation-move-right-quickly', 'next-handle']
 
@@ -84,7 +89,13 @@ def sequence(seed, length, codes, audit):
             out += ['hiding'] + [f'hiding/{r.randrange(8)}' for _ in range(r.randrange(1, 4))]
         elif x < .54:
             out += ['select-next-measure'] * r.randrange(3) + [f"{r.choice(['', 'alt-'])}shove/{r.randrange(-300, 600)}/{r.randrange(-100, 300)}"]
-        elif x < .55:
+        elif x < .6:
+            out += [f'set/{r.randrange(60)}/{r.randrange(8)}'] * r.randrange(1, 3)
+        elif x < .63:
+            out.append(r.choice(TEXTS))
+            for _ in range(r.randrange(4)):
+                out += [f'type/{r.choice(WORDS)}', r.choice(GOES)]
+        elif x < .64:
             out.append(f'alt-click/{r.randrange(300, 900)}/{r.randrange(150, 700)}')
         else:
             out.append(r.choice(codes))
