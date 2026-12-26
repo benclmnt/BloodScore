@@ -7,7 +7,8 @@
 #
 # Its draw data of the 838 vtest scores has the same primitives as that made with "cocoa" (834 the same bytes, 4 in another order).
 # The plugin isn't part of MuseScore: PySide6 of the same Qt (6.10.2) has it. It is kept in reference/offscreen/platforms.
-# Don't take timings with it.
+# Of 2094 other test files, 2092 have the same draw data. Chinese text comes in another font (Dawn.mscx, cond-*.ove), so don't keep such SVG,
+# PDF or PNG files; Japanese and the fonts Finale and Sibelius files name are the same. Don't take timings with it.
 set -euo pipefail
 unset MSCORE   # env.sh sets it to the program itself
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
