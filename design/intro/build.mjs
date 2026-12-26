@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Bake the same transparent plates and easing as the HTML proof. No player, fonts or movie in the native window.
 import {render,png} from '../chrome.mjs';
-import {writeFileSync} from 'node:fs';
+import {readFileSync,writeFileSync} from 'node:fs';
 const dir='app/studio/assets/intro';
 await render('design/intro/prototype.html',async ev=>{
   const {names,frames}=await ev(`prepared.then(()=>{
     cancelAnimationFrame(frame);return {names:Object.keys(layers),frames:Array.from({length:1+Math.round(duration*60)},(_,i)=>pose(i/60))}
   })`);
+  const native=readFileSync('app/studio/intro.blood','utf8');
+  if(!native.includes(`PLATES: u64 = ${names.length}\n`) || !native.includes(`STRIKE_FRAME: u64 = ${await ev('DownbeatPool.impact*60')}\n`))throw Error('Synchronise the native plate count and strike with the animation');
   const poses=Buffer.alloc(frames.length*12*10);
   for(const [i,name] of names.entries()){
     // Studio composites in linear light, canvas in encoded sRGB. Compensate the translucent falloff.

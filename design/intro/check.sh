@@ -10,7 +10,7 @@ mkdir -p "$work/assets/intro" "$work/home"
 cp app/studio/studio "$work/"
 cp app/studio/assets/MusescoreIcon.ttf "$work/assets/"
 cp app/studio/assets/intro/*.png "$work/assets/intro/"
-for i in 104 138 276; do
+for i in 36 74 104 138 276; do
   dd if=app/studio/assets/intro/welcome.poses bs=120 count=$((i+1)) of="$work/assets/intro/welcome.poses" 2>/dev/null
   HOME="$work/home" "$work/studio" --shot "$work/welcome-$i.png" --do show-welcome
   test -s "$work/welcome-$i.png"
