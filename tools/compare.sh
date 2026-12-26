@@ -8,7 +8,7 @@
 # Default corpus: reference/src/vtest/scores. Reference outputs are cached in reference/cache/ (shared by all worktrees).
 # FLAGS="--gp-linked" passes more flags to both; such references and outputs have folders of their own.
 # OURS="--raster gpu" passes more flags to bscore alone; the outputs have a folder of their own, the references are the usual ones.
-# Exit 0 only if every score matches. Report: out/report-FORMAT.txt, or the file REPORT, for two small sets at once. One score at a time, in this one shell: the workers
+# Exit 0 only if every score matches. Report: out/report-FORMAT.txt, or the file REPORT, for two sets at once (each with output folders of its own). One score at a time, in this one shell: the workers
 # are the parallelism, and a process per score cost more than our own conversions.
 # Byte-identical outputs pass directly. Otherwise DrawData must pass both MuseScore's comparator
 # and a comparison in page coordinates (DrawDataComp ignores the state transforms).
@@ -258,5 +258,5 @@ main() {
 }
 export DDCOMP="$ROOT/app/ddcomp/ddcomp" COMPARATOR="${COMPARATOR:-ddcomp}"
 TOL=0.001   # drawdata: coordinates may differ by this much in page units (a page is ~3000 wide), see one()
-set_dirs() { local d="$FMT${FLAGS// /}" o="$FMT${FLAGS// /}${OURS// /}"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$o"; DIFF="$ROOT/out/diff/$o"; }
+set_dirs() { local d="$FMT${FLAGS// /}" o="$FMT${FLAGS// /}${OURS// /}"; [ -z "${REPORT:-}" ] || o="$o@$(basename "$REPORT" .txt)"; REF="$REFERENCE/cache/$d"; CUR="$ROOT/out/cur/$o"; DIFF="$ROOT/out/diff/$o"; }
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main "$@"; exit; fi

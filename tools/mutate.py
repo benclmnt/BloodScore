@@ -9,7 +9,7 @@ variants. The two programs run side by side, each once over all variants. Those 
 drawdata in r (reference) and c (ours): `tools/drawdiff.py --check R C`. MATCH=regex picks the scores to start from,
 REAL=1 leaves out what nobody writes (see `unreal`), BSCORE the program to check, REUSE=1 keeps the reference's output of the last run with this seed.
 """
-import collections, copy, glob, importlib.util, io, json, os, random, re, shutil, subprocess, sys, zipfile
+import collections, copy, glob, importlib.util, io, json, os, random, re, shutil, subprocess, sys, time, zipfile
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -300,18 +300,23 @@ def draw(program, scores, out):
 
 
 def resume(base):
-    """Some changes crash the reference. Goes on after the score that did, the first in the directory's order without any drawing."""
+    """Some changes crash the reference. Goes on after the score that did, the first in the directory's order without any drawing.
+    Each launch of MuseScore connects to the window server, so they are at least 2 s apart (AGENTS.md), and ten in a row
+    that draw nothing mean that it doesn't run here at all (no GUI session), not that ten scores crash it."""
     rest = base + "/rest"; os.makedirs(rest)
     for e in os.scandir(base + "/s"):
         if not os.path.exists("%s/r/%s.json" % (base, e.name[:-5])): os.link(e.path, rest + "/" + e.name)
+    drawn, idle = len(os.listdir(base + "/r")), 0
     while True:
         left = []
         for e in os.scandir(rest):
             if os.path.exists("%s/r/%s.json" % (base, e.name[:-5])): os.remove(e.path)
             else: left.append(e)
         if not left: break
+        now = len(os.listdir(base + "/r")); idle = 0 if now > drawn else idle + 1; drawn = now
+        if idle == 10: sys.exit("mutate.py: MuseScore draws nothing (does it run in this session? try mscore --version); nothing compared")
         print("the reference crashes on " + left[0].name); os.remove(left[0].path)
-        if len(left) > 1: draw(MSCORE, rest, base + "/r").wait()
+        if len(left) > 1: time.sleep(2); draw(MSCORE, rest, base + "/r").wait()
     os.rmdir(rest)
 
 
