@@ -3,8 +3,8 @@
 // `pkg/ui` shows. Everything runs on the UI thread. That has no pool of its own between events: what touches objects opens one,
 // or all it ever let go of stays.
 #import <AppKit/AppKit.h>
-#import <CoreText/CoreText.h>
 #import <Metal/Metal.h>
+#include "faces.h"
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -31,24 +31,24 @@ static uint32_t font_id(CTFontRef font) {
 }
 
 uint64_t studio_ink_fonts(const uint8_t *dir, uint64_t len) {
-    @autoreleasepool {
-        NSURL *root = [NSURL fileURLWithPath:utf8(dir, len) isDirectory:YES];
-        NSMutableArray<NSURL *> *files = [NSMutableArray array];
-        for (NSURL *f in [NSFileManager.defaultManager contentsOfDirectoryAtURL:root includingPropertiesForKeys:nil options:0 error:nil])
-            if ([@[ @"otf", @"ttf" ] containsObject:f.pathExtension.lowercaseString]) [files addObject:f];
-        CTFontManagerRegisterFontURLs((__bridge CFArrayRef)files, kCTFontManagerScopeProcess, true, NULL);
-        return files.count;
-    }
+    @autoreleasepool { return faces_add([NSURL fileURLWithPath:utf8(dir, len) isDirectory:YES]); }
 }
 
 uint32_t studio_ink_font(const uint8_t *family, uint64_t len, uint64_t bold, uint64_t italic) {
     @autoreleasepool {
         CTFontSymbolicTraits traits = (bold ? kCTFontTraitBold : 0) | (italic ? kCTFontTraitItalic : 0);
-        NSDictionary *want = @{ (id)kCTFontFamilyNameAttribute : utf8(family, len),
+        NSString *name = utf8(family, len);
+        NSDictionary *want = @{ (id)kCTFontFamilyNameAttribute : name,
                                 (id)kCTFontTraitsAttribute : @{ (id)kCTFontSymbolicTrait : @(traits) } };
         CTFontDescriptorRef d = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)want);
         CTFontRef font = CTFontCreateWithFontDescriptor(d, 1000, NULL);
         CFRelease(d);
+        NSString *got = CFBridgingRelease(CTFontCopyFamilyName(font));
+        CTFontRef own = [got caseInsensitiveCompare:name] == NSOrderedSame && faces_draws(font) ? NULL : faces_make(name, traits);
+        if (own) {
+            CFRelease(font);
+            font = own;
+        }
         uint32_t num = font_id(font);
         CFRelease(font);
         return num;
@@ -59,18 +59,26 @@ uint64_t studio_ink_shape(uint32_t font, const uint8_t *text, uint64_t len, uint
     if (font >= g_fonts.count) return 0;
     @autoreleasepool {
         NSDictionary *attrs = @{ (id)kCTFontAttributeName : g_fonts[font] };
-        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:utf8(text, len) attributes:attrs]);
+        NSString *words = utf8(text, len);
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)[[NSAttributedString alloc] initWithString:words attributes:attrs]);
         uint64_t total = 0;
         for (id r in (__bridge NSArray *)CTLineGetGlyphRuns(line)) {
             CTRunRef run = (__bridge CTRunRef)r;
             CTFontRef used = (__bridge CTFontRef)((__bridge NSDictionary *)CTRunGetAttributes(run))[(id)kCTFontAttributeName];
             uint32_t num = font_id(used);
+            bool boxes = faces_is_box(used);
             for (CFIndex i = 0; i < CTRunGetGlyphCount(run); i++, total++) {
                 if (total * 4 + 4 > cap) continue;
                 CGGlyph glyph;
                 CGPoint at;
                 CTRunGetGlyphs(run, CFRangeMake(i, 1), &glyph);
                 CTRunGetPositions(run, CFRangeMake(i, 1), &at);
+                if (boxes) {
+                    CFIndex from;
+                    CTRunGetStringIndices(run, CFRangeMake(i, 1), &from);
+                    CTFontRef own = faces_with(words, from, &glyph);
+                    num = font_id(own ?: used);
+                }
                 float x = (float)(at.x / 1000), y = (float)(-at.y / 1000);
                 out[total * 4] = num;
                 out[total * 4 + 1] = glyph;
@@ -171,6 +179,10 @@ static bool start_gpu(void) {
     g_pipe_state = [g_dev newRenderPipelineStateWithDescriptor:d error:&err];
     if (!g_pipe_state) NSLog(@"studio: %@", err);
     return g_pipe_state != nil;
+}
+
+uint32_t studio_ink_ready(void) {
+    @autoreleasepool { return start_gpu(); }
 }
 
 static id<MTLBuffer> buffer(const void *p, uint64_t len) {

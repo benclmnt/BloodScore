@@ -16,8 +16,6 @@ if [ -e "$app" ] && [ "$(plutil -extract CFBundleIdentifier raw "$app/Contents/I
   echo "app.sh: $app is something else, not replaced" >&2; exit 2
 fi
 if [ ! -e "$app" ] && [ -e "${app%.app}.dmg" ]; then echo "app.sh: ${app%.app}.dmg is there without its app, not replaced" >&2; exit 2; fi
-# Neither `sips` nor the app itself, which has to show a score below, can draw then.
-[ "$(stat -f %Su /dev/console)" != root ] || { echo "app.sh: nobody is logged in at this Mac, so the app can't be tried; $app is as it was" >&2; exit 1; }
 share="$REFERENCE/src/share"
 work="$(mktemp -d "$(dirname "$app")/.app.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
@@ -32,17 +30,9 @@ cp -R app/studio/assets "$res/assets"
 cp -R pkg/draw/fonts "$res/fonts"
 cp LICENSE LICENSE-MIT NOTICE pkg/synth/OPUS-LICENSE "$res/"
 cp "$share/sound/MS Basic.sf3" "$share/sound/MS Basic_License.md" "$res/sound/"
-icon() { # SVG, name
-  local n set="$work/$2.iconset"
-  mkdir "$set"
-  for n in 16 32 128 256 512; do
-    sips -s format png -z $n $n "$1" --out "$set/icon_${n}x$n.png" >/dev/null
-    sips -s format png -z $((2 * n)) $((2 * n)) "$1" --out "$set/icon_${n}x$n@2x.png" >/dev/null
-  done
-  iconutil -c icns "$set" -o "$res/$2.icns"
-}
 cp design/logo/downbeat/AppIcon.icns "$res/AppIcon.icns"
-icon app/studio/document.svg Document
+# Made of `document.svg` with `sips -s format png -z N N` for each size and `iconutil -c icns`; the former can't draw while nobody is logged in.
+cp app/studio/document.icns "$res/Document.icns"
 version="$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/studio/state.blood)"
 [ -n "$version" ] || { echo "app.sh: no VERSION in app/studio/state.blood" >&2; exit 1; }
 
@@ -128,9 +118,11 @@ notarize() { # what to send, what to staple
 sign -i "$id.bscore" "$new/Contents/MacOS/bscore"
 sign "$new"
 codesign --verify --strict --deep "$new"
-# It opens a score, or the app that is there stays.
+# It shows a score, all of whose signs and those of the interface have a font, or the app that is there stays. That draws offscreen, also
+# while nobody is logged in; but in a session that has ended since it began, Metal doesn't work.
 try="$(find "$new/Contents/Resources/assets/templates" -name '*.msc[zx]' | sort | head -1)"
-"$new/Contents/MacOS/studio" --shot "$work/try.png" "$try" && [ -s "$work/try.png" ] || { echo "app.sh: the app can't show $try, $app is as it was" >&2; exit 1; }
+"$new/Contents/MacOS/studio" --shot "$work/try.png" "$try" 2> "$work/try.log" && [ -s "$work/try.png" ] && ! grep -q 'no font for' "$work/try.log" ||
+  { cat "$work/try.log" >&2; echo "app.sh: the app can't show $try, $app is as it was" >&2; exit 1; }
 if [ -n "${NOTARY_PROFILE:-}" ]; then ditto -c -k --keepParent "$new" "$work/app.zip"; fi
 notarize "$work/app.zip" "$new"
 
