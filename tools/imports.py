@@ -17,35 +17,51 @@ import drawdiff as dd
 MSCORE = os.environ.get("MSCORE", os.path.join(dd.REFERENCE, "MuseScore 4.app/Contents/MacOS/mscore"))
 BSCORE = os.environ.get("BSCORE", os.path.join(ROOT, "app/bscore/bscore"))
 CACHE = os.path.join(dd.REFERENCE, "cache/imports")
+SOME_FAILED = 23   # exit status after going on with the other files
+PATIENCE = 10   # seconds without a new page
 FORMATS = "gp gp3 gp4 gp5 gpx ptb tef ove cap capx bww mei mid sgu mgu xml musicxml mxl".split()
 
 
 def draw(program, paths, root):
-    """Draws every file into ROOT/<its place in the list>, many in one process. A program that dies or hangs on a file goes on after it."""
-    at = idle = 0
-    while at < len(paths):
-        jobs = []
-        for n in range(at, min(at + 100, len(paths))):
-            os.makedirs(f"{root}/{n}", exist_ok=True)
-            jobs.append({"in": paths[n], "out": f"{root}/{n}/p.svg"})
-        with open(root + "/jobs.json", "w") as f: json.dump(jobs, f)
-        # MuseScore needs about 30 ms for a file.
-        run = subprocess.Popen([program, "-F", "-t", "-j", root + "/jobs.json"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, QT_HASH_SEED="0"))
-        count, since = 0, time.monotonic()
-        while run.poll() is None:
-            time.sleep(0.1)
-            now = len(glob.glob(glob.escape(root) + "/*/p-*.svg"))
-            if now != count: count, since = now, time.monotonic()
-            # A file takes about 30 ms, and MuseScore 2 s to start: it hangs.
-            if time.monotonic() - since > 10: run.kill(); run.wait()
-        died = run.returncode < 0
-        drawn = [i for i in range(len(jobs)) if pages(f"{root}/{at + i}")]
-        last = drawn[-1] if drawn else -1
-        idle = idle + 1 if died and not drawn else 0
-        if idle == 3 and at == 2: sys.exit(f"{program} dies without drawing anything")
-        if not died: at += len(jobs)
-        elif last > 0: at += last   # drawn again, as it may be what the program was at when it died
-        else: at += last + 2
+    """Draws files into ROOT/<place in the list>, many in one process. Returns the places of those that are drawn whole: only a run that
+    ends well vouches for its pages, so after any other its files are drawn again without the one that failed. A failure leaves no pages."""
+    if paths and subprocess.run([program, "--version"], capture_output=True).returncode: sys.exit(f"{program} doesn't run here")
+    whole, batches = set(), [list(range(at, min(at + 100, len(paths)))) for at in range(0, len(paths), 100)]
+    while batches:
+        batch = batches.pop(0)
+        for n in batch: shutil.rmtree(f"{root}/{n}", ignore_errors=True); os.makedirs(f"{root}/{n}")
+        ended = run_jobs(program, [{"in": paths[n], "out": f"{root}/{n}/p.svg"} for n in batch], root)
+        drawn = [n for n in batch if pages(f"{root}/{n}")]
+        if ended == 0:
+            whole.update(drawn)
+            continue
+        if ended != SOME_FAILED:
+            # It hung or died at the last file with pages or at the one after that.
+            at = batch.index(drawn[-1]) if drawn else -1
+            parts = [batch[:max(at, 0)], batch[max(at, 0):at + 1], batch[at + 1:at + 2], batch[at + 2:]]
+        else:
+            # What has no pages failed.
+            parts = [drawn]
+        if parts[0] == batch: parts = [batch[:len(batch) // 2], batch[len(batch) // 2:]]
+        if len(batch) == 1: shutil.rmtree(f"{root}/{batch[0]}")
+        else: batches[:0] = [p for p in parts if p]
+    return whole
+
+
+def run_jobs(program, jobs, root):
+    """The exit status, or nothing if the program hung."""
+    with open(root + "/jobs.json", "w") as f: json.dump(jobs, f)
+    run = subprocess.Popen([program, "-F", "-t", "-j", root + "/jobs.json"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=dict(os.environ, QT_HASH_SEED="0"))
+    count, since = 0, time.monotonic()
+    while run.poll() is None:
+        time.sleep(0.05)
+        now = len(glob.glob(glob.escape(root) + "/*/p-*.svg"))
+        if now != count: count, since = now, time.monotonic()
+        # A file takes about 30 ms, and MuseScore 2 s to start.
+        if time.monotonic() - since > PATIENCE:
+            run.kill(); run.wait()
+            return None
+    return run.returncode
 
 
 def pages(folder):
@@ -63,10 +79,8 @@ def keep_references(paths):
     new = [p for p in paths if not os.path.isdir(kept(p))]
     os.makedirs(CACHE, exist_ok=True)
     with tempfile.TemporaryDirectory() as t:
-        draw(MSCORE, new, t)
         # Nothing is kept of a failure, which may be the machine's.
-        for n, path in enumerate(new):
-            if pages(f"{t}/{n}"): shutil.copytree(f"{t}/{n}", kept(path), dirs_exist_ok=True)
+        for n in draw(MSCORE, new, t): shutil.copytree(f"{t}/{n}", kept(new[n]), dirs_exist_ok=True)
 
 
 def kinds(lines):
@@ -89,10 +103,11 @@ def main():
     count = len(paths)
     keep_references(paths)
     with tempfile.TemporaryDirectory() as t:
-        draw(BSCORE, paths, t)
+        whole = draw(BSCORE, paths, t)
         for n, path in enumerate(paths):
             r, c = pages(kept(path)), pages(f"{t}/{n}")
             if not r: missing.append(os.path.basename(path))
+            elif n not in whole: print(f"{os.path.basename(path)}: ours failed", flush=True)
             elif r == c: same += 1
             else: print(f"{os.path.basename(path)}: only MuseScore's: {kinds(r - c)}; only ours: {kinds(c - r)}", flush=True)
     compared = count - len(missing)

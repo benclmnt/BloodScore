@@ -343,7 +343,7 @@ def shrink(text, folder):
     while True:
         if "<linkedTo>" in text: return text
         # Then whole bars of a voice.
-        spots = [m.span(1) for m in re.finditer(r"<voice>(?:<TimeSig>.*?</TimeSig>)?((?:(?!</?voice>).)*)</voice>", text) if m[1] != BAR_REST and "Spanner" not in m[1]]
+        spots = [m.span(1) for m in re.compile(r"<voice>(?:<TimeSig>.*?</TimeSig>)?((?:(?!</?voice>).)*)</voice>").finditer(text, text.index("<Measure>")) if m[1] != BAR_REST and "Spanner" not in m[1]]
         found = still([text[:a] + BAR_REST + text[b:] for a, b in spots]) if spots else None
         if not found: return text
         text = found
