@@ -1539,7 +1539,7 @@ def generate(module, fonts, pack, signed):
     supplemental = Path('/System/Library/Fonts/Supplemental')
     bundled = len(paths)
     files = ['Wingdings', 'Comic Sans MS', 'Comic Sans MS Bold']
-    for family in ('Arial', 'Times New Roman'):
+    for family in ('Arial', 'Times New Roman', 'Georgia', 'Verdana'):
         files.extend(family + suffix for suffix in ('', ' Bold', ' Italic', ' Bold Italic'))
     members = {}
     for file in [*(supplemental / (name + '.ttf') for name in files),
