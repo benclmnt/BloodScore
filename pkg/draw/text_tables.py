@@ -1347,7 +1347,20 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
     yield '}'
 
 
-def emoji_cells(raw, font, pack):
+def emoji_track(font, size, box):
+    # CoreText applies half the interpolated track on each side, in
+    # thousandths of the optical cell. Qt truncates only the reported
+    # bounding rect. The image transform still sees the real bearing.
+    track = font['trak'].horizData[-1]
+    lo = max((s for s in track if s <= size), default=min(track))
+    hi = min((s for s in track if s >= size), default=max(track))
+    units = track[lo] if lo == hi else (track[lo] * (hi - size) + track[hi] * (size - lo)) // (hi - lo)
+    x = box.width() * units / 2000
+    assert int(x * 64) / 64 == box.x(), (size, x, box.x())
+    return int(units)
+
+
+def emoji_cells(raw, font, ui_font, pack):
     # CoreText fits the entire strike into a square. Small pixel sizes
     # have optical tracking and an enlarged cell, shared by all emoji.
     gid = font.getGlyphID(font.getBestCmap()[0x1f3b5])
@@ -1377,23 +1390,25 @@ def emoji_cells(raw, font, pack):
         ui_box = ui.boundingRect(gid)
         ui_advance = ui.advancesForGlyphIndexes([gid])[0].x()
         assert ui_box.size() == box.size() and ui_box.y() == box.y()
+        ui_track = emoji_track(ui_font, size, ui_box)
         if size < 160:
-            ui_rows.append(pack(int(ui_advance) - size, 1) + pack(round(ui_box.x() * 64), 2))
+            ui_rows.append(pack(int(ui_advance) - size, 1) + pack(ui_track, 2))
         else:
             assert ui_advance == (size * advance_units + units // 2) // units
             assert ui_box.x() == (size * left_units * 64) // units / 64
         if (advance, box.x(), box.y(), box.width()) != (size, 0, -ratio * size, size):
-            rows.append((size, advance, box.x(), box.y(), box.width()))
+            x = box.width() * emoji_track(font, size, box) / 2000
+            rows.append((size, advance, x, box.y(), box.width()))
     raw.setPixelSize(units)
     yield f'priv const UI_EMOJI_CELLS: str = r"{"".join(ui_rows)}"'
     yield 'priv fn ui_emoji_cell(size: f64) -> (f64, ms_geom.Rect) {'
     yield '    let (_, box) = emoji_cell(size)'
     yield '    if size >= 1.0 && size <= (UI_EMOJI_CELLS.len() / 3).to_f64() {'
     yield '        let p = (size.to_u64() - 1) * 3'
-    yield '        box.x = unpack(UI_EMOJI_CELLS, p + 1, 2).to_f64() / 64.0'
+    yield '        box.x = box.w * unpack(UI_EMOJI_CELLS, p + 1, 2).to_f64() / 2000.0'
     yield '        return (size + unpack(UI_EMOJI_CELLS, p, 1).to_f64(), box)'
     yield '    }'
-    yield f'    box.x = fixed(size * {left_units}.0 / {units}.0)'
+    yield f'    box.x = size * {left_units}.0 / {units}.0'
     yield f'    ((size * {advance_units}.0 / {units}.0).round(), box)'
     yield '}'
     yield 'priv fn emoji_cell(size: f64) -> (f64, ms_geom.Rect) {'
@@ -1633,7 +1648,8 @@ def generate(module, fonts, pack, signed):
             request.setPixelSize(units)
             raw = QRawFont.fromFont(request)
             assert raw.familyName() == name and raw.pixelSize() == units
-            lines += emoji_cells(raw, font, pack)
+            with TTFont(file, fontNumber=1, lazy=True) as ui_font:
+                lines += emoji_cells(raw, font, ui_font, pack)
             bidi_codes.update(c for c in font.getBestCmap() if c < 0x40000)
         elif file.suffix == '.ttc':
             # QRawFont has no member selector. Extract just this member
