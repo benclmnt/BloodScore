@@ -10,9 +10,9 @@ engine=$root/out/drop-engine
 out=$root/out/drop
 mkdir -p "$out" "$engine"
 case "${1:-render}" in
-  proof|render) ;;
+  proof|render|rig) ;;
   print) exec node design/drop/print.mjs ;;
-  *) echo 'build.sh [proof|render|print]' >&2; exit 2;;
+  *) echo 'build.sh [proof|render|print|rig]' >&2; exit 2;;
 esac
 [[ $(git -C "$sdk" rev-parse HEAD) == 1ca33aca9fbf14abd09101b44e9251150b5f2fd5 ]]
 [[ $(bloodshot --version) == 'bloodshot 0.1.1' ]]
@@ -22,6 +22,10 @@ if [[ ! -d $engine/.toolchain ]]; then
 fi
 cp design/drop/downbeat.blood "$engine/src/examples/flagship/"
 (cd "$engine" && ./scripts/bloodshot build downbeat)
+if [[ ${1:-render} == rig ]]; then
+  node design/intro/plates.mjs
+  exec node design/intro/build.mjs
+fi
 cd "$out"
 film=("$engine/target/downbeat" --scale 1 --shutter-samples 1 --shutter-deg 144 --no-audio)
 "${film[@]}" --size 1920x1080 --lint --json > lint.json

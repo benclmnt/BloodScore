@@ -29,7 +29,7 @@ fi
 cp "$studio" "$work/studio"
 cp app/studio/assets/MusescoreIcon.ttf "$work/assets/"
 cp app/studio/assets/intro/*.png "$work/assets/intro/"
-samples=(36 74 104 138 276)
+samples=(36 48 64 74 92 104 138 150 276)
 for i in "${samples[@]}"; do
   dd if=app/studio/assets/intro/welcome.poses bs=120 count=$((i+1)) of="$work/assets/intro/welcome.poses" 2>/dev/null
   HOME="$work/home" "$work/studio" --shot "$work/welcome-$i.png" --do show-welcome

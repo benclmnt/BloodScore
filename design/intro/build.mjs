@@ -13,18 +13,7 @@ await render('design/intro/prototype.html',async ev=>{
   for(const [i,name] of names.entries()){
     // Studio composites in linear light, canvas in encoded sRGB. Compensate the translucent falloff.
     const data=await ev(`(()=>{const c=layers.${name},p=c.getContext('2d'),f=p.getImageData(0,0,c.width,c.height);
-      let seed=323;
-      for(let i=3;i<f.data.length;i+=4){
-        const a=f.data[i]/255;
-        if('${name}'==='heat'){
-          // The backmost glow never covers anything but black. Keep its low end in RGB;
-          // an 8-bit linear alpha otherwise shows visible rings near zero.
-          seed=(Math.imul(seed,1664525)+1013904223)>>>0;
-          const noise=a>0?seed/4294967296-.5:0;
-          for(let j=i-3;j<i;j++)f.data[j]=10+(f.data[j]-10)*a+noise;
-          f.data[i]=255;
-        }else f.data[i]=255*a**1.9;
-      }
+      for(let i=3;i<f.data.length;i+=4)f.data[i]=255*(f.data[i]/255)**1.9;
       p.putImageData(f,0,0);return c.toDataURL()})()`);
     writeFileSync(`${dir}/${i}.png`,png(data));
   }
