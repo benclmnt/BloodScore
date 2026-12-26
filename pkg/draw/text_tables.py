@@ -15,7 +15,7 @@ from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont, newTable
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
-from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, LETTERLIKE,
+from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ARMENIAN_UI, ASSETS, DENSE_BLOCKS, HEBREW_UI, KOREAN_UI, LETTERLIKE,
                             UI_NAMES, cascade, geeza_chain, is_text_face)
 
 
@@ -395,11 +395,11 @@ def chain_rules(sub):
 
 
 def system_alternates(font, cmap, fraction):
-    """SFNS calt: single substitutions in class or coverage contexts."""
+    """SF calt: single substitutions in class or coverage contexts."""
     # calt precedes numr/dnom in this face. The itemizer has already
     # selected those unencoded variants, so include them with their digit.
     variants = defaultdict(list)
-    for zero, rows in fraction[1].items():
+    for zero, rows in (fraction[1].items() if fraction else ()):
         for i, glyph in enumerate(rows):
             if glyph:
                 variants[cmap[zero + i % 10]].append(glyph)
@@ -663,6 +663,7 @@ def script_runs(codes, pack):
              f'priv const SCRIPT_LATIN: u8 = {scripts["Latn"]}',
              f'priv const SCRIPT_GREEK: u8 = {scripts["Grek"]}',
              f'priv const SCRIPT_CYRILLIC: u8 = {scripts["Cyrl"]}',
+             f'priv const SCRIPT_ARMENIAN: u8 = {scripts["Armn"]}',
              f'priv const SCRIPT_HANGUL: u8 = {scripts["Hang"]}',
              f'priv const SCRIPT_HAN: u8 = {scripts["Hani"]}',
              f'priv const SCRIPT_HEBREW: u8 = {scripts["Hebr"] | 128}',
@@ -1767,6 +1768,13 @@ def generate(module, fonts, pack, signed):
             for seq, glyph in ligatures(font, cmap, 'ccmp').items():
                 if len(seq) == 2 and seq[1] in (0x3099, 0x309a):
                     substitutions_by_code.setdefault(seq, glyph)
+        armenian = fallback and 0x531 in cmap
+        if armenian:
+            # Noto Sans Armenian enables the standard ligatures (մի,
+            # ու, ...); SF Armenian enables only required vowel pairs.
+            for feature in ('rlig', 'liga'):
+                for (a, b), glyph in ligatures(font, cmap, feature).items():
+                    substitutions_by_code[a, b] = glyph
         western = file.name == 'Helvetica.ttc'
         hebrew = ident in outlines and 0x5d0 in cmap
         compositions = {}
@@ -1841,7 +1849,7 @@ def generate(module, fonts, pack, signed):
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         if western:
             western_faces.append(ident)
-        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or korean or postscript[-1] == HEBREW_UI
+        kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or armenian or korean or postscript[-1] == HEBREW_UI
                                              else ([], set(), False, False))
         liga = {} if fallback else ligatures(font, cmap)
         if western:
@@ -1871,7 +1879,7 @@ def generate(module, fonts, pack, signed):
         fraction = None if fallback and not arabic_ui else fraction_features(font, cmap)
         if fraction:
             extra.update(g for rows in fraction[1].values() for g in rows if g)
-        if name == system:
+        if name == system or ps_name == ARMENIAN_UI:
             calt = list(system_alternates(font, cmap, fraction))
             extra.update(alt for lookup in calt for _, _, _, alt in lookup)
         if dotless:
@@ -2064,6 +2072,9 @@ def generate(module, fonts, pack, signed):
         if name == system:
             context += f', calt: {len(blob)}'
             blob += contextual(font, idx, pack, alternates=calt, entries=entries)
+        if ps_name == ARMENIAN_UI:
+            rules = contextual(font, idx, pack, alternates=calt, entries=entries)
+            lines.append(f'priv const ARMENIAN_CONTEXT: str = r"{rules}"')
         if name in ('Campania', 'Leland Text'):
             offset = len(blob)
             if name == 'Leland Text':
@@ -2087,7 +2098,7 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         # Ordinary pair lookups in an outline engine use its own glyph
         # count to locate the packed rows, including a borrowed text face.
-        if korean or western or (ident in substitutions.values() and kern):
+        if armenian or korean or western or (ident in substitutions.values() and kern):
             assert not consume
             fallback_kern[ident] = len(entries)
         if postscript[-1] == HEBREW_UI:
