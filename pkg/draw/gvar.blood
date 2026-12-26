@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 namespace ms_draw
 
-// The OS UI family's bold styles and text optical master are variations,
-// not separate fonts. Layout and PDF hmtx share a gid-indexed row: twice the advance
-// (these masters yield half units), then the four CoreText box metrics.
-priv const INSTANCE_ROW: u64 = 15
+// Layout and PDF hmtx share a gid-indexed row. Kefa III Bold needs
+// 14 fractional bits until scaling, then four CoreText box metrics.
+priv const INSTANCE_ADVANCE: u64 = 5
+priv const INSTANCE_ROW: u64 = INSTANCE_ADVANCE + 12
 
-priv fn instance_width(data: str, offset: u64) -> f64 { signed_metric(data, offset) * 0.5 }
+priv fn instance_width(data: str, offset: u64) -> f64 { unpack(data, offset, INSTANCE_ADVANCE).to_f64() / 16384.0 }
 
 fn FontFace.select_instance(mut face: FontFace, index: u8) fails { FontError } {
     let head = face_table(face, 0x68656164)?
@@ -27,27 +27,50 @@ priv fn variation_point(pt: ms_geom.Point, component: bool) -> ms_geom.Point {
 
 // OpenType gvar packed deltas. Each axis is independently run encoded;
 // e.g. a run of zeros consumes no bytes after its control byte.
-priv fn delta_runs(mut r: std.bytes.Reader, mut delta: Vec<ms_geom.Point>, weight: f64, vertical: bool) fails { FontError } {
+priv fn delta_runs(mut r: std.bytes.Reader, mut delta: Vec<ms_geom.Point>, points: [u64], weight: f64, vertical: bool) fails { FontError } {
+    let count = if points.is_empty() { delta.len() } else { points.len() }
     let first: u64 = 0
-    while first < delta.len() {
+    while first < count {
         let flags = r.u8() ?? fail .Invalid
         let end = first + (flags & 63).to_u64() + 1
-        if end > delta.len() { fail .Invalid }
+        if end > count { fail .Invalid }
         if flags & 128 == 0 {
             for i in first..end {
                 let d = if flags & 64 != 0 { (r.i16_be() ?? fail .Invalid).to_f64() }
                     else { (r.i8() ?? fail .Invalid).to_f64() }
-                if vertical { delta[i].y -= weight * d } else { delta[i].x += weight * d }
+                let at = if points.is_empty() { i } else { points[i] }
+                if vertical { delta[at].y -= weight * d } else { delta[at].x += weight * d }
             }
         }
         first = end
     }
 }
 
-// The selected SFNS masters store shared peaks and deltas for every
-// point, including the four phantom points. A composite has one point
-// per component, not one per vertex of its expanded outline.
-priv fn glyph_deltas(data: [u8], instance: u8, id: u64, count: u64) -> Vec<ms_geom.Point> fails { FontError } {
+// Packed point numbers are cumulative. A zero count selects every
+// point, including the four phantoms. Kefa III can share a sparse
+// list across tuples or override it for just one weight.
+priv fn point_numbers(mut r: std.bytes.Reader, limit: u64) -> Vec<u64> fails { FontError } {
+    let first = (r.u8() ?? fail .Invalid).to_u64()
+    let n = if first < 128 { first } else { (first - 128) * 256 + (r.u8() ?? fail .Invalid).to_u64() }
+    if n > limit { fail .Invalid }
+    let points = Vec.with_capacity<u64>(n)
+    let index: u64 = 0
+    while points.len() < n {
+        let flags = r.u8() ?? fail .Invalid
+        let run = (flags & 127).to_u64() + 1
+        if run > n - points.len() { fail .Invalid }
+        for _ in 0..run {
+            let step = if flags < 128 { (r.u8() ?? fail .Invalid).to_u64() } else { (r.u16_be() ?? fail .Invalid).to_u64() }
+            if step == 0 && !points.is_empty() { fail .Invalid }
+            index += step
+            if index >= limit { fail .Invalid }
+            points.push(index)
+        }
+    }
+    points
+}
+
+priv fn glyph_deltas(data: [u8], instance: u8, id: u64, count: u64, composite: bool = false) -> Vec<ms_geom.Point> fails { FontError } {
     if data.len() < 20 || word(data, 0) != 1 || id >= word(data, 12) { fail .Invalid }
     let long = word(data, 14) & 1 != 0
     let stride: u64 = if long { 4 } else { 2 }
@@ -65,7 +88,7 @@ priv fn glyph_deltas(data: [u8], instance: u8, id: u64, count: u64) -> Vec<ms_ge
     if split < 4 || split > block.len() { fail .Invalid }
     let headers = std.bytes.Reader.new(block[4..split])
     let values = std.bytes.Reader.new(block[split..])
-    if tuples & 0x8000 == 0 || (values.u8() ?? fail .Invalid) != 0 { fail .Unsupported }
+    let shared = if tuples & 0x8000 != 0 { point_numbers(mut values, count + 4)? } else { [] }
     let delta: Vec<ms_geom.Point> = []
     for _ in 0..(tuples & 4095) {
         let size = (headers.u16_be() ?? fail .Invalid).to_u64()
@@ -79,14 +102,19 @@ priv fn glyph_deltas(data: [u8], instance: u8, id: u64, count: u64) -> Vec<ms_ge
         let bytes = values.take(size) ?? fail .Invalid
         let weight = tuple_weight(instance, peak)
         if weight == 0.0 { continue }
-        if index & 0x6000 != 0 { fail .Unsupported }
+        if index & 0x4000 != 0 { fail .Unsupported }
         if delta.is_empty() {
             delta.reserve(count + 4)
             for _ in 0..(count + 4) { delta.push(ms_geom.Point {}) }
         }
         let packed = std.bytes.Reader.new(bytes)
-        delta_runs(mut packed, mut delta, weight, false)?
-        delta_runs(mut packed, mut delta, weight, true)?
+        let own = if index & 0x2000 != 0 { point_numbers(mut packed, count + 4)? } else { [] }
+        let points = if index & 0x2000 != 0 { own.view_of() } else { shared.view_of() }
+        // An omitted component has zero delta. Simple contours would
+        // require interpolation between referenced points.
+        if !composite && !points.is_empty() { fail .Unsupported }
+        delta_runs(mut packed, mut delta, points, weight, false)?
+        delta_runs(mut packed, mut delta, points, weight, true)?
         if !packed.is_empty() { fail .Invalid }
     }
     delta
@@ -102,6 +130,32 @@ priv fn component_count(cursor: std.bytes.Reader) -> u64 fails { FontError } {
         if flags & 32 == 0 { return i }
     }
     fail .Limit
+}
+
+test "gvar sparse component numbers can be shared or private, not applied to simple outlines" {
+    // Two components and four phantoms. Only the second component
+    // and the right side bearing move, as in Kefa III's U+124D.
+    let data: Vec<u8> = [
+        0, 1, 0, 0, 0, 1, 0, 6, 0, 0, 0, 24, 0, 1, 0, 0, 0, 0, 0, 36,
+        0, 0, 0, 11, 64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64, 0,
+        128, 1, 0, 8, 0, 8, 0, 0, 2, 1, 1, 2,
+        0, 13, 64, 0, 142, 0, 255, 128, 0, 0
+    ]
+    let index = system_face(Font { family: "Quicksand", bold: true, italic: true, point_size: 12.0 })
+    for private in [false, true] {
+        if private {
+            data[36] = 0
+            data[41] = 12
+            data[42] = 32
+        }
+        let d = glyph_deltas(data, index, 0, 2, true)?
+        assert d.len() == 6 && d[0].x == 0.0 && d[1].x == 6.5 && d[1].y == 0.5 && d[3].x == 71.0
+        assert (try glyph_deltas(data, index, 0, 2)).is_err()
+    }
+    data[47] = 5
+    assert (try glyph_deltas(data, index, 0, 2, true)).is_err()
+    data[47] = 0
+    assert (try glyph_deltas(data, index, 0, 2, true)).is_err()
 }
 
 test "gvar shared all-point tuples decode zero, byte and word runs, rejecting truncated deltas" {

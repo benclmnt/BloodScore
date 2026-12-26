@@ -13,6 +13,7 @@ import unicodedata
 from fontTools.unicodedata import Scripts, mirrored, script, script_horizontal_direction
 from fontTools.pens.recordingPen import RecordingPen
 from fontTools.ttLib import TTCollection, TTFont, newTable
+from fontTools.varLib.varStore import VarStoreInstancer
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
 from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ARMENIAN_UI, ASSETS, DENSE_BLOCKS, GEORGIAN_UI, HEBREW_UI, KOREAN_UI, LETTERLIKE,
@@ -665,6 +666,7 @@ def script_runs(codes, pack):
              f'priv const SCRIPT_CYRILLIC: u8 = {scripts["Cyrl"]}',
              f'priv const SCRIPT_ARMENIAN: u8 = {scripts["Armn"]}',
              f'priv const SCRIPT_GEORGIAN: u8 = {scripts["Geor"]}',
+             f'priv const SCRIPT_ETHIOPIC: u8 = {scripts["Ethi"]}',
              f'priv const SCRIPT_HANGUL: u8 = {scripts["Hang"]}',
              f'priv const SCRIPT_HAN: u8 = {scripts["Hani"]}',
              f'priv const SCRIPT_HEBREW: u8 = {scripts["Hebr"] | 128}',
@@ -1646,7 +1648,7 @@ def generate(module, fonts, pack, signed):
     families = {name: i for i, (name, *_) in enumerate(paths[:bundled])}
     substitutions = {families[a]: families[b] for a, b in re.findall(
         r'insertSubstitution\(u"([^"\n]+)",\s*u"([^"\n]+)"\)', module) if a in families}
-    cascade_lines, outlines, optical, ui_regular, alias_sources, presentations = cascade(
+    cascade_lines, outlines, optical, instances, alias_sources, presentations = cascade(
         mscore, paths, fallbacks, members, regular_aliases, substitutions, pack)
     outlines = sorted(set(outlines) | set(substitutions.values()))
     cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
@@ -1657,7 +1659,6 @@ def generate(module, fonts, pack, signed):
     members[emoji] = (0, ())
     # Named variations use the corresponding regular file's cascade
     # key for this style (already probed above), but distinct glyph caches.
-    instances = {optical: ui_regular}
     for base, (name, _, italic, file) in enumerate(paths[:first_fallback]):
         if name == system:
             instances[len(paths)] = base
@@ -1850,7 +1851,9 @@ def generate(module, fonts, pack, signed):
         classes_for_face = {c: v for c in cmap if (v := unicodedata.combining(chr(c)))}
         if western:
             western_faces.append(ident)
-        pairs_in_fallback = armenian or korean or western or ps_name == GEORGIAN_UI
+        # Qt applies Kefa III's weight to outlines and advances, but
+        # HarfBuzz still uses the default GPOS pairs (ዜማ: −55).
+        pairs_in_fallback = armenian or korean or western or ps_name == GEORGIAN_UI or (fallback and 0x1200 in cmap)
         kern, consume, skip_marks, legacy = (kern_pairs(font) if not fallback or pairs_in_fallback or postscript[-1] == HEBREW_UI
                                              else ([], set(), False, False))
         liga = {} if fallback else ligatures(font, cmap)
@@ -2125,17 +2128,25 @@ def generate(module, fonts, pack, signed):
             lines.append(f'priv const UI_HEBREW_PLACED: str = "{flags}"')
         if ident in weights:
             # Reuse cmap, glyph classes, GSUB and GPOS of the base face.
-            # Only advances (in half units) and boxes change. Index by gid
-            # so PDF subsets and the layout shaper read the same metrics.
+            # Index by gid so PDF and layout read the same metrics.
+            # For Kefa III retain the F2DOT14 weight until scaling to
+            # pixels: a 26.6 advance at one em loses a step at 8 pt.
             if ident in instances:
                 assert faces[instances[ident]][3:8] == faces[-1][3:8]
+            hvar = font['HVAR'].table if fallback and ident in instances else None
+            if hvar:
+                deltas = VarStoreInstancer(hvar.VarStore, font['fvar'].axes, font.normalizeLocation(coordinates))
             rows = []
-            for gid in range(len(font.getGlyphOrder())):
-                width = raw.advancesForGlyphIndexes([gid])[0].x() * 2
-                assert width.is_integer()
+            for gid, glyph in enumerate(font.getGlyphOrder()):
+                width = raw.advancesForGlyphIndexes([gid])[0].x()
+                if hvar:
+                    at = hvar.AdvWidthMap.mapping[glyph] if hvar.AdvWidthMap else gid
+                    exact = font['hmtx'][glyph][0] + deltas[at]
+                    assert int(exact * 64) == width * 64
+                    width = exact
                 box = raw.boundingRect(gid)
-                values = (width, box.x(), -box.bottom(), box.width(), box.height())
-                rows.append(''.join(signed(n, 3, 1) for n in values))
+                values = (box.x(), -box.bottom(), box.width(), box.height())
+                rows.append(pack(round(width * 16384), 5) + ''.join(signed(n, 3, 1) for n in values))
             instance_rows[ident] = ''.join(rows)
         if ident not in instances:
             lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
