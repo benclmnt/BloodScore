@@ -449,7 +449,7 @@ def unreal(s):
         for x in v:
             if x.tag != "Chord" or not full(x): continue
             if two and x.find("TremoloSingleChord") is not None: return True
-            two = x.find("TremoloTwoChord") is not None
+            two = x.find("TremoloTwoChord") is not None or x.findtext("Tremolo/subtype", "").startswith("c")
     for v, c in s.chords:
         if c.find("Arpeggio") is not None and not full(c): return True
         if sum(x.tag.startswith("Tremolo") for x in c) > 1: return True
