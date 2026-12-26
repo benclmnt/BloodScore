@@ -85,7 +85,12 @@ for case in list(fails):
 
 where = {os.path.basename(s): s for s in scores}
 part = "" if slice_ == "1/1" else "-" + slice_.replace("/", "of")
-report = f"{root}/reports/roundtrip-{time.strftime('%Y%m%d-%H%M')}{part}.md"
+report = base = f"{root}/reports/roundtrip-{time.strftime('%Y%m%d-%H%M')}{part}"
+# Runs that end in the same minute don't write over each other's reports.
+for n in range(1, 1000):
+    report = base + (f"-{n}" if n > 1 else "") + ".md"
+    try: open(report, "x").close(); break
+    except FileExistsError: pass
 with open(report, "w") as o:
     o.write(f"# Edit, save, open again: slice {slice_} of the scores\n\n{len(scores)} scores, {tally['RUN']} runs in {int(time.time() - start)} s: "
             f"{tally['SAME']} change nothing, {tally['REFUSED']} are refused, {tally['SKIP']} scores are unsound themselves, "
