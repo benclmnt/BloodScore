@@ -6,6 +6,7 @@ notehead for the dots. The cuts at the ends of the arcs are left exposed,
 like the ends of a slur. No imported outlines, metrics or font inputs.
 """
 from math import hypot
+from sys import argv
 from pathlib import Path
 from string import ascii_letters, digits, punctuation
 
@@ -22,11 +23,15 @@ from fontTools.ttLib import TTFont
 
 
 class Punches:
-    def __init__(self, bold):
+    def __init__(self, bold, light=False, scale=1, tilted=False):
         self.glyphs = {' ': []}
         self.stems = {}
         self.v, self.h = (126, 110) if bold else (76, 70)
+        if light:
+            # Match the finished vertical even when the cell narrows.
+            self.v, self.h = round(50/scale), 50
         self.bold = bold
+        self.tilted = tilted
         self.lower()
         self.upper()
         self.figures()
@@ -104,11 +109,37 @@ class Punches:
                  f'C535 {t-r*.35} 427 {t+r-lift} 310 {t+r} C216 {t+r+lift*.8} {77+w} {t*1.23} {77+w} {t*1.48} '
                  f'Q{77+w} {z-h} 310 {z-h} Q415 {z-h} {518-h*.46} {height-39-h}Z')
 
+    def head(self, chars, left, right, top=510):
+        # The four extremes stay on their alignment lines. Slide their
+        # tangents instead of rotating a glyph (the stems remain plumb).
+        for inset in (0,self.v):
+            l,r,b,t=left+inset,right-inset,-10+inset,top-inset
+            x,y=(r-l)/2,(t-b)/2
+            j,lift=.56*x,.56*y
+            self.ink(chars, f'M{l} {b+lift} C{l} {t-.67*y} {r-.67*x} {t} {r-j} {t} '
+                     f'C{r-.20*x} {t} {r} {t-.20*y} {r} {t-lift} '
+                     f'C{r} {b+.67*y} {l+.67*x} {b} {l+j} {b} '
+                     f'C{l+.20*x} {b} {l} {b+.20*y} {l} {b+lift}Z', bool(inset))
+
+    def heads(self):
+        self.head('o',46,554)
+        self.head('bp',72,554)
+        self.head('dqg',46,528)
+        self.head('a',54,517,330)
+        self.ink('a','M86 428Q196 510 327 510Q517 510 517 319V0H467V313Q467 460 326 460Q218 460 111 387Z')
+        self.ink('ce','M530 119C445 30 355 -10 217 -10C109 -10 49 49 49 153C49 345 235 510 397 510Q478 510 539 456L510 414Q457 460 397 460C253 460 99 309 99 153Q99 40 217 40Q375 40 498 157Z')
+        self.ink('e','M500 421L527 467Q586 402 543 278L76 199L92 252L502 322Q521 386 500 421Z')
+
     def lower(self):
+        if self.tilted:self.heads()
+        else:self.upright()
+        self.serpentine('s',500)
+        self.stems_and_tails()
+
+    def upright(self):
         w,h = self.v,self.h
         self.loop('o',53,-10,547,510)
         self.open_round('c',500)
-        self.serpentine('s',500)
         # A two-storey a, flat on the right and tucked into the bowl.
         self.ink('a', f'M96 454 Q196 510 319 510 Q518 510 518 331 V0 H{534-w} L{518-w} 60 '
                  f'Q365 -10 227 -10 Q54 -10 54 139 Q54 311 334 311 H{518-w} V329 '
@@ -120,11 +151,14 @@ class Punches:
                  f'Q542 510 542 259 V{278-h*.55}Z')
         self.ink('e', f'M{54+w} {277+h*.38} H{542-w} Q{535-w} {510-h} 300 {510-h} '
                  f'Q{80+w} {510-h} {54+w} {277+h*.38}Z', True)
+        self.loop('bp',72,-10,548,510,k=.62)
+        self.loop('dqg',52,-10,528,510,k=.62)
+
+    def stems_and_tails(self):
+        w,h = self.v,self.h
         # The stems of b/d and p/q overshoot the join, not the baseline.
         self.stem('b',72,0,740); self.stem('p',72,-211,500)
         self.stem('d',528-w,0,740); self.stem('q',528-w,-211,500)
-        self.loop('bp',72,-10,548,510,k=.62)
-        self.loop('dqg',52,-10,528,510,k=.62)
         self.ink('g',f'M528 500 V22 Q528 -220 276 -220 Q164 -220 79 -180 L{73+h*.4} {-181+h} '
                  f'Q179 {-220+h} 267 {-220+h} Q{528-w} {-220+h} {528-w} 8 V500Z')
         self.stem('h',74,0,740); self.stem('n',74,0,500)
@@ -133,7 +167,7 @@ class Punches:
         self.ink('u',f'M72 500 V166 Q72 -10 248 -10 Q410 -10 501 149 L{528-w} 177 '
                  f'Q{503-w} {h-10} 279 {h-10} Q{72+w} {h-10} {72+w} 183 V500Z')
         self.stem('u',526-w,0,500)
-        m=103 if self.bold else 68
+        m=103 if self.bold else min(w,68)
         self.stem('m',33,0,500,m)
         for a in (33,300-m/2):
             b=a+(267-m/2)
@@ -310,7 +344,10 @@ class Punches:
 
 def build(style):
     bold, italic = style=='Bold', style=='Italic'
-    face=Punches(bold)
+    study=style.startswith('Stem')
+    advance=508 if style=='StemNarrow' else 600
+    scale=advance/600
+    face=Punches(bold,study,scale,style=='StemHeads')
     family='BloodScore Mono'
     ps='BloodScoreMono-'+style
     chars=ascii_letters+digits+punctuation+' –—‘’“”×·©↗…'
@@ -322,13 +359,14 @@ def build(style):
     fb.setupGlyphOrder(list(order));fb.setupCharacterMap(cmap)
     charstrings,metrics={},{}
     for name,c in order.items():
-        pen=T2CharStringPen(600,None)
+        pen=T2CharStringPen(advance,None)
         bounds=BoundsPen(None)
         # Italic swings round the middle of the x-height, not the left sidebearing.
         for contour in face.glyphs[c]:
             for dest in (pen,bounds):
+                if scale!=1:dest=TransformPen(dest,(scale,0,0,1,0,0))
                 contour.replay(TransformPen(dest,(1,0,.16,1,-40,0)) if italic else dest)
-        metrics[name]=(600,round(bounds.bounds[0]) if bounds.bounds else 0)
+        metrics[name]=(advance,round(bounds.bounds[0]) if bounds.bounds else 0)
         cs=pen.getCharString()
         # Type 2 stem pairs are delta-coded from the preceding outer edge.
         # Explicitly align long uprights; blue zones align the unhinted curves.
@@ -336,8 +374,8 @@ def build(style):
         if not italic and c in face.stems:
             end=0
             for x,w in sorted(face.stems[c]):
-                hints.extend([round(x)-end,round(w)])
-                end=round(x)+round(w)
+                hints.extend([round(x*scale)-end,round(w*scale)])
+                end=round(x*scale)+round(w*scale)
             hints.append('vstem')
         cs.program[1:1]=hints
         charstrings[name]=cs
@@ -346,22 +384,24 @@ def build(style):
     fb.setupCFF(ps,dict(FullName=full,FamilyName=family,Weight='Bold' if bold else 'Regular',
                 isFixedPitch=True,ItalicAngle=-9 if italic else 0,Notice=copyright+'. SIL Open Font License 1.1.'),
                 charstrings,dict(BlueValues=[-10,0,500,510,700,710,740,750],OtherBlues=[-220,-211],
-                StdHW=face.h,StdVW=face.v))
+                StdHW=face.h,StdVW=round(face.v*scale)))
     fb.setupHorizontalMetrics(metrics)
     fb.setupHorizontalHeader(ascent=810,descent=-220,lineGap=0,caretSlopeRise=1000,caretSlopeRun=160 if italic else 0)
     fb.setupNameTable(dict(familyName=family,styleName=style,uniqueFontIdentifier=ps+':1.000',fullName=full,
                 psName=ps,version='Version 1.000',copyright=copyright,licenseDescription='SIL Open Font License, Version 1.1.',
                 licenseInfoURL='https://openfontlicense.org'))
     fb.setupOS2(sTypoAscender=810,sTypoDescender=-220,usWinAscent=810,usWinDescent=220,sCapHeight=700,sxHeight=500,
-                usWeightClass=700 if bold else 400,fsSelection=32 if bold else 1 if italic else 64,fsType=0)
+                usWeightClass=300 if study else 700 if bold else 400,fsSelection=32 if bold else 1 if italic else 64,fsType=0)
     fb.font['head'].macStyle=1 if bold else 2 if italic else 0
     fb.setupPost(isFixedPitch=1,italicAngle=-9 if italic else 0,underlinePosition=-105,underlineThickness=face.h)
     fb.font.recalcTimestamp=False
-    fb.save(ps+'.otf');fb.font.flavor='woff2';fb.save(ps+'.woff2')
-    for ext in ('.otf','.woff2'):
+    if study:ps='../review/'+ps
+    else:fb.save(ps+'.otf')
+    fb.font.flavor='woff2';fb.save(ps+'.woff2')
+    for ext in (['.woff2'] if study else ['.otf','.woff2']):
         font=TTFont(ps+ext)
         assert font.getBestCmap()==cmap and len(order)==len(chars)+1
-        assert {m[0] for m in font['hmtx'].metrics.values()}=={600}
+        assert {m[0] for m in font['hmtx'].metrics.values()}=={advance}
         assert font['post'].isFixedPitch and font['CFF '].cff.topDictIndex[0].isFixedPitch
         for name in order:
             if name=='space':continue
@@ -370,8 +410,8 @@ def build(style):
             assert -65<=x<r<=665 and -220<=y<t<=810,(name,p.bounds)
     size=Path(ps+'.woff2').stat().st_size
     assert size<40000
-    print(f'{full}: {len(order)} glyphs, advance 600, {size} bytes WOFF2')
+    print(f'{full}: {len(order)} glyphs, advance {advance}, {size} bytes WOFF2')
 
 
-for style in ('Regular','Bold','Italic'):
+for style in (('Stem','StemNarrow','StemHeads') if '--study' in argv else ('Regular','Bold','Italic')):
     build(style)
