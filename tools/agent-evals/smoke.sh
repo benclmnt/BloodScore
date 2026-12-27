@@ -95,6 +95,24 @@ test "$code" = 1
 grep -q '"line":3,"column":3.*part A, staff 1, bar 1, beat 3.0, voice 1' "$work/short"
 sed "3s|$|$half|" "$work/short.musicxml" > "$work/filled.musicxml"
 "$b" check "$work/filled.musicxml" --json
+# A rest already occupies beat 3. Replace it with a two-note chord.
+rest='<note><rest/><duration>2</duration><type>half</type></note>'
+cat > "$work/collision.musicxml" <<EOF
+<score-partwise><part-list><score-part id="A"/></part-list>
+<part id="A"><measure number="1">$attrs$half$rest
+<backup><duration>2</duration></backup>
+  <note><pitch><step>F</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>
+</measure></part></score-partwise>
+EOF
+code=0
+"$b" check "$work/collision.musicxml" --json 2>"$work/collision" || code=$?
+test "$code" = 1
+grep -q '"line":4,"column":3.*part A, staff 1, bar 1, beat 3.0, voice 1.*<chord/>' "$work/collision"
+sed "2s|$rest|$half|;3d;4s|<note>|<note><chord/>|" "$work/collision.musicxml" > "$work/chord.musicxml"
+"$b" check "$work/chord.musicxml" --json
+"$b" -o "$work/chord.mscz" "$work/chord.musicxml"
+"$b" --text "$work/chord.mscz" > "$work/chord"
+grep -Fxq '1.1.1 D4/2 D4+F4/2' "$work/chord"
 # Optional clean corpus, one score at a time.
 for score do
     "$b" check "$score" --json

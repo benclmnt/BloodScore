@@ -49,7 +49,7 @@ For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 a
 
 Read stderr even on success. JSON diagnostics have file, line, column, severity and message. Zero location means a score-level finding. Follow the part, bar, beat and voice in the message. A missing row names the address to insert before the reported line. For a short verse, count attacks again before adding a skip. Check isolated accidentals and vocal range warnings against the page before changing a pitch. In SA and TB, voice 1 is the higher singer and voice 2 the lower. Check returns 1 for findings. An import failure has its own nonzero status. Diff returns 1 for changed rows. Inspect the PNG and compare with the source, including rhythms, octave, lyric placement, ties and repeat signs. Silence from check cannot verify intent.
 
-Check MusicXML before conversion. Import can fill a short part with invisible rests. If a part ends early, inspect the event at the reported line and compare the next beat with the other parts. Restore any omitted note or rest, then check the original draft again.
+Check MusicXML before conversion. Import can fill a short part with invisible rests. If a part ends early, inspect the event at the reported line and compare the next beat with the other parts. Restore any omitted note or rest, then check the original draft again. A skipped note will be absent from the project. Check the cursor after `<backup>` and give independent lines different voice numbers. For a chord, put `<chord/>` before the next pitch in an adjacent note and remove the backup between the notes.
 
     bscore edit wind.mscz --dry-run 'set bar 1 beat 2 part 1 voice 1 to Eb4 quarter'
     bscore edit wind.mscz -o lower.mscz 'transpose bars 1-2 -2'
