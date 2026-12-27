@@ -11,7 +11,7 @@
 # runner.js it runs.
 # Edits MuseScore itself crashes on are skipped. Where an edit leaves MuseScore's score as it was, nobody says whether
 # MuseScore refused it, did nothing or doesn't know it: if ours is unchanged too, or refused, the pair counts as NOOP
-# and not as passed. Exit 0 only if there are passes, no failures and a verdict for every pair. Report: out/report-edits.txt (with -c, out/report-edits-CASE.txt); diffs: out/diff/edits/CASE/NAME.diff
+# and not as passed. Exit 0 only if there are passes, no failures and a verdict for every pair. Report: out/report-edits.txt (with -c, out/report-edits-CASE.txt; with another spec, its name comes first); diffs: out/diff/edits/CASE/NAME.diff
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 CACHE="$REFERENCE/cache/edits"; CUR="$ROOT/out/cur/edits"; DIFF="$ROOT/out/diff/edits"; RUNNER="$ROOT/tools/edits/runner.js"
@@ -102,7 +102,9 @@ main() {
   done
   printf '{ "uri": "musescore://extensions/%s", "type": "macros", "title": "muse edit cases", "version": "1", "apiversion": 1, "actions": [ %s ] }\n' \
     "$EXT" "$actions" > "$PROFILE/manifest.json"
-  local jobs="${JOBS:-1}" report="$ROOT/out/report-edits${only:+-$only}.txt" every=1
+  local jobs="${JOBS:-1}" part="$(basename "$spec" .edit)" report every=1
+  # Specs with other cases can run side by side, as each has a report of its own.
+  [ "$part" != cases ] || part=""; report="$ROOT/out/report-edits${part:+-$part}${only:+-$only}.txt"
   [ $# -gt 0 ] || { set -- "$REFERENCE/src/vtest/scores"; every="${EVERY:-8}"; }
   for a in "$@"; do
     if [ -d "$a" ]; then find "$a" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \); else echo "$a"; fi
