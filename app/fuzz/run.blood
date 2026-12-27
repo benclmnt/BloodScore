@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+namespace fuzz
+
+struct Finding {
+    action: str
+    detail: str
+    step: u64
+}
+
+fn Finding.key(f: Finding) -> str {
+    let words = std.text.split_whitespace(f.detail)
+    "${f.action} ${std.text.join(words.slice(0, std.num.min(3, words.len())), " ")}"
+}
+
+priv fn history(mut s: bscore.Session, first: [u8], after: [u8]) -> str needs { std.tasks.Tasks } {
+    let n = s.e.history_at()
+    // Bound every walk even if a damaged stack stops making progress.
+    let view_before = s.e.view.clone()
+    for _ in 0..2 {
+        for _ in 0..n {
+            if !s.e.can_undo() { return "undo depth" }
+            s.e.undo()
+            s.relayout()
+        }
+        if s.e.history_at() != 0 || saved(s.e.doc).view_of() != first { return "undo bytes" }
+        for _ in 0..n {
+            if !s.e.can_redo() { return "redo depth" }
+            s.e.redo()
+            s.relayout()
+        }
+        if s.e.history_at() != n || saved(s.e.doc).view_of() != after { return "redo bytes" }
+    }
+    s.e.view = view_before
+    ""
+}
+
+priv fn perform(mut s: bscore.Session, w: [str]) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    match w[1] {
+        "selection-save" => return selection(s.e.s(), number(w, 2), number(w, 3))
+        "add-excerpt" => {
+            if s.e.s().parts.is_empty() { return "" }
+            s.e.run("part") { mut e => { let _ = e.add_excerpt("Part", [0]) } }
+            s.relayout()
+        }
+        "realtime" => {
+            let staff = number(w, 3)
+            if staff >= s.e.s().staves.len() { return "" }
+            let (start, end) = window(s.e.s(), number(w, 2), number(w, 2))
+            let from = start.add(ms_score.Fraction.new(std.num.min(32, number(w, 4)).to_i32(), 4))
+            if from >= end { return "" }
+            let cr = ms_edit.cr_at(s.e.s(), from, staff * ms_score.VOICES)
+            if !cr.ok() && from != start {
+                s.e.run("beat") { mut e => { let _ = e.open_at(from, staff * ms_score.VOICES) } }
+                cr = ms_edit.cr_at(s.e.s(), from, staff * ms_score.VOICES)
+            }
+            if !cr.ok() { return "" }
+            s.e.select(cr)
+            let _ = ms_edit.run_edit(mut s.e, "note-input-realtime-manual")
+            if !s.e.view.input.active { return "" }
+            s.e.view.input.duration = ms_score.Duration.new(.VQuarter, 1)
+            s.e.run("enter") { mut e => { let _ = e.enter_pitch(60, false, false) } }
+            let entered = ms_edit.cr_at(s.e.s(), from, staff * ms_score.VOICES)
+            let sounded = entered.ok() && s.e.s().kind(entered) is .Chord
+            s.e.run("pedal") { mut e => e.realtime_advance([60], false) }
+            let held = ms_edit.cr_at(s.e.s(), from, staff * ms_score.VOICES)
+            if sounded && (!held.ok() || !(s.e.s().kind(held) is .Chord)) { return "pedal lost Note at ${from.num}/${from.den}" }
+            s.e.stop_input()
+            s.relayout()
+        }
+        _ => {
+            // Some command refusals happen between begin and end.
+            if (try s.run(w)).is_err() {
+                s.e.rollback()
+                s.relayout()
+                return "refused"
+            }
+        }
+    }
+    ""
+}
+
+fn run(d: ms_score.Doc, lines: [str], trace: bool) -> Option<Finding> needs { bscore.Machine, std.tasks.Tasks } {
+    let s = bscore.Session.open(d.clone())
+    let first = saved(s.e.doc)
+    if first.is_empty() { return .Some(Finding { action: "open", detail: "initial save", step: 0 }) }
+    let baseline = readback(s.e.doc)
+    if trace && !baseline.is_empty() { say("BASELINE $baseline") }
+    let links = linked(s.e.doc)
+    let snapshots: Vec<Vec<u8>> = [first.clone()]
+    for i in 0..lines.len() {
+        let w = bscore.words(lines[i])
+        if w.len() < 2 || w[0].starts_with("#") { continue }
+        if trace { say("STEP ${lines[i]}") }
+        let .Some(c) = contract(s.e.s(), w) else { return .Some(Finding { action: w[1].clone(), detail: "missing contract", step: i + 1 }) }
+        let before = ms_edit.inventory(s.e.doc)
+        let end = s.e.s().end_tick()
+        let depth = s.e.history_at()
+        let result = perform(mut s, w)
+        let bytes = saved(s.e.doc)
+        let after = ms_edit.inventory(s.e.doc)
+        let detail = ""
+        if result == "refused" {
+            if trace { say("REFUSED ${c.action}") }
+            if before != after || depth != s.e.history_at() { detail = "refusal changed score" }
+        } else if !result.is_empty() { detail = result }
+        else if w[1] == "undo" || w[1] == "redo" {
+            if s.e.history_at() >= snapshots.len() || snapshots[s.e.history_at()] != bytes { detail = "${w[1]} bytes" }
+        } else if before != after {
+            if c.effect is .Insert {
+                if end >= s.e.s().end_tick() { c.effect = .Preserve }
+                else { c.to = c.from.add(s.e.s().end_tick().sub(end)) }
+            }
+            if c.effect is .Delete && end == s.e.s().end_tick() { c.effect = .Preserve }
+            let bad = ms_edit.check(before, after, c)
+            if !bad.is_empty() { detail = bad[0].message() }
+        }
+        let now = s.e.history_at()
+        if now > depth {
+            while snapshots.len() > depth + 1 { let _ = try snapshots.pop() }
+            while snapshots.len() < now { snapshots.push([]) }
+            snapshots.push(bytes.clone())
+        }
+        if detail.is_empty() {
+            let faults = s.e.s().faults()
+            if !faults.is_empty() { detail = "invalid measure ${faults[0].text()}" }
+        }
+        if detail.is_empty() && bytes.is_empty() { detail = "save failed" }
+        if detail.is_empty() {
+            let wrong = linked(s.e.doc)
+            if wrong != links { detail = wrong }
+        }
+        if detail.is_empty() {
+            let loss = readback(s.e.doc)
+            if loss != baseline { detail = loss }
+        }
+        if detail.is_empty() { detail = history(mut s, first, bytes) }
+        if !detail.is_empty() { return .Some(Finding { action: c.action.clone(), detail, step: i + 1 }) }
+    }
+    .None
+}

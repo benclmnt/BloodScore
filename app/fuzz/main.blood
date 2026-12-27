@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: MIT
+namespace fuzz
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { bscore.Machine, std.tasks.Tasks.Deterministic } { batch(std.os.args()) }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: fuzz SEED COUNT [--about THEME] SCORE... | fuzz --replay SCRIPT SCORE")
+    2
+}
+
+priv fn open_score(path: str) -> Option<ms_score.Doc> needs { bscore.Machine, std.tasks.Tasks } {
+    let bytes = bscore.read_file(path) ?? return .None
+    let d = bscore.read_document(path, bytes, bscore.OpenParams {}) ?? return .None
+    if d.scores.is_empty() || !d.scores[0].faults().is_empty() { return .None }
+    .Some(d)
+}
+
+priv fn batch(args: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    if args.len() < 3 { return usage() }
+    if args[0] == "--replay" {
+        let text = std.sys.Fs.read_text(args[1]) ?? return usage()
+        let d = open_score(args[2]) ?? return usage()
+        if run(d, text.lines(), true) is .Some(f) {
+            say("FAIL ${f.action} ${f.detail}")
+            return 1
+        }
+        say("PASS ${args[1]}")
+        return 0
+    }
+    let seed = std.num.parse_u64(args[0]) ?? return usage()
+    let count = std.num.parse_u64(args[1]) ?? return usage()
+    let start: u64 = if args[2] == "--about" { 4 } else { 2 }
+    if args.len() <= start || count == 0 { return usage() }
+    let about = if start == 4 { args[3].clone() } else { "" }
+    let known = about.is_empty()
+    for name in THEMES { if name == about { known = true } }
+    if !known { return usage() }
+    let (tested, failed) = (0u64, 0u64)
+    let seen: Set<str> = Set.new()
+    for i in 0..count {
+        let x = std.rand.splitmix_word(seed, i)
+        let path = args[start + x % (args.len() - start)]
+        say("RUN $seed-$i $path")
+        let .Some(d) = open_score(path) else { say("SKIP open"); continue }
+        let script = generate(d.scores[0], std.rand.splitmix_word(x, 0), about)
+        if script.is_empty() { say("SKIP empty"); continue }
+        tested += 1
+        if run(d, script, true) is .Some(f) {
+            failed += 1
+            if seen.insert(f.key()) {
+                let dir = "out/fuzz/$seed-$i"
+                say("FAIL ${f.key()} $dir")
+                if (try reproduce(dir, path, d, script, f)).is_err() {
+                    std.sys.Stdio.eprintln("could not write $dir")
+                    return 2
+                }
+            }
+        }
+        say("DONE $seed-$i")
+    }
+    say("RESULT $tested tested $failed failed")
+    if tested == 0 { 2 } else if failed == 0 { 0 } else { 1 }
+}
+
+// Generated sequences have at most five lines. Try all subsequences
+// ending with the failing step, in order of increasing length.
+priv fn shortest(d: ms_score.Doc, script: [str], f: Finding) -> Vec<str> needs { bscore.Machine, std.tasks.Tasks } {
+    if f.step < 2 { return script[..f.step].to_vec() }
+    let last = f.step - 1
+    for n in 0..last {
+        for bits in 0u64..(1u64 << last) {
+            let lines = [script[i].clone() for i in 0..last if bits & (1u64 << i) != 0]
+            if lines.len() != n { continue }
+            lines.push(script[last].clone())
+            if run(d, lines, false) is .Some(g) && f.key() == g.key() { return lines }
+        }
+    }
+    script[..f.step].to_vec()
+}
+
+priv fn reproduce(dir: str, path: str, d: ms_score.Doc, script: [str], f: Finding) needs { bscore.Machine, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lines = shortest(d, script, f)
+    let bytes = smaller(d, lines, f)
+    let file = "$dir/score.mscx"
+    std.sys.Fs.make_dir_all(dir)?
+    // An old-format or compressed project may need its exact original
+    // bytes. Always replay the actual candidate before advertising it.
+    let verified = false
+    if !bytes.is_empty() {
+        std.sys.Fs.write_atomic(file, bytes)?
+        if open_score(file) is .Some(copy) && run(copy, lines, false) is .Some(g) { verified = g.key() == f.key() }
+    }
+    if !verified {
+        file = if path.ends_with(".mscz") { "$dir/original.mscz" } else { "$dir/original.mscx" }
+        std.sys.Fs.write_atomic(file, std.sys.Fs.read(path)?)?
+        if open_score(file) is .Some(copy) && run(copy, lines, false) is .Some(g) { verified = g.key() == f.key() }
+    }
+    let report = "${f.key()}\n${f.detail}\nsource $path\nverified $verified\nblood run fuzz.main -- --replay $dir/repro.edit $file\n"
+    std.sys.Fs.write_atomic("$dir/repro.edit", std.bytes.of_str("${std.text.join(lines, "\n")}\n"))?
+    std.sys.Fs.write_atomic("$dir/report.txt", std.bytes.of_str(report))?
+}
+
+// Discard contiguous blocks of measures in a copy only. A candidate
+// counts only after serialization and a fresh read reproduce the same
+// violation. Bound retries on large scores and on very slow failures.
+priv fn smaller(d: ms_score.Doc, lines: [str], f: Finding) -> Vec<u8> needs { bscore.Machine, std.tasks.Tasks } {
+    let best = saved(d)
+    let current = d.clone()
+    let size = bars(current.scores[0]).len() / 2
+    let probes: u64 = 0
+    while size > 0 && probes < 24 {
+        let start: u64 = 0
+        while start + size <= bars(current.scores[0]).len() && probes < 24 {
+            probes += 1
+            let ms = bars(current.scores[0])
+            if size == ms.len() { break }
+            let e = ms_edit.Editor.new(current.clone())
+            e.run("reduce") { mut e => e.remove_measures(ms[start], ms[start + size - 1]) }
+            let bytes = saved(e.doc)
+            if !bytes.is_empty() && bytes.len() < best.len() {
+                let candidate = try bscore.read_document("score.mscx", bytes.clone(), bscore.OpenParams {})
+                if candidate is .Ok(doc) && doc.scores[0].faults().is_empty() && run(doc, lines, false) is .Some(g) && g.key() == f.key() {
+                    current = doc
+                    best = bytes
+                    continue
+                }
+            }
+            start += size
+        }
+        size /= 2
+    }
+    best
+}

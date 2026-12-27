@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT
+namespace fuzz
+
+// Snapshot a copy. Preparing a file must not update what the next
+// operation in the sequence sees.
+fn saved(d: ms_score.Doc) -> Vec<u8> {
+    let copy = d.clone()
+    bscore.prepare_open_mmrests(mut copy)
+    bscore.saved_document(copy) ?? []
+}
+
+// Link numbers are local to a document. Compare the partition of the
+// sorted rows, not the numbers the reader assigned while opening it.
+priv fn canonical(move rows: Vec<ms_edit.Content>) -> Vec<ms_edit.Content> {
+    let links: Map<u32, u32> = Map.new()
+    for r in mut rows {
+        if r.link == 0 { continue }
+        let next = (links.len() + 1).to_u32()
+        if !links.contains(r.link) { links.insert(r.link, next) }
+        r.link = links.lookup(r.link) ?? 0
+    }
+    rows.sort()
+    rows
+}
+
+// Normal project saves mint random element ids. Use deterministic test
+// ids for the byte comparison, including the separate part XML files.
+priv fn archive(path: str, d: ms_score.Doc) -> Vec<u8> needs { bscore.Machine } {
+    let mode = ms_mscx.SaveMode.new(true) ?? return []
+    let plans = [if d.is_open(i) { bscore.engraving_plan(d.scores[i], true) } else { ms_mscx.EngravingPlan {} } for i in 0..d.scores.len()]
+    ms_mscx.write_doc(ms_mscx.Container.new(path), d, mode, plans) ?? []
+}
+
+// A save lays out articulation glyphs above or below their chords.
+// Compare the same mark on both sides without changing the editor.
+priv fn file_inventory(mut d: ms_score.Doc) -> Vec<ms_edit.Content> {
+    for s in mut d.scores {
+        for j in 1..s.items.len() {
+            if !(s.items[j].kind is .Articulation) { continue }
+            let id = ms_score.ItemId { raw: j.to_u32() }
+            let sym = s.sym(id).facing(true)
+            s.set_sym(id, sym)
+        }
+    }
+    canonical(ms_edit.inventory(d))
+}
+
+fn readback(d: ms_score.Doc) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let copy = d.clone()
+    bscore.prepare_open_mmrests(mut copy)
+    let path = "again.mscz"
+    let bytes = archive(path, copy)
+    if bytes.is_empty() { return "save failed" }
+    let back = bscore.read_document(path, bytes.clone(), bscore.OpenParams {}) ?? return "reopen failed"
+    for i in 0..std.num.min(d.excerpts.len(), back.excerpts.len()) { back.excerpts[i].open = d.excerpts[i].open }
+    bscore.prepare_open_mmrests(mut back)
+    let twice = archive(path, back)
+    if twice.is_empty() { return "second save failed" }
+    let bad = ms_edit.check(file_inventory(mut copy), file_inventory(mut back), ms_edit.Contract { action: "reopen" })
+    if !bad.is_empty() { return bad[0].message() }
+    if bytes != twice { return "save-load-save bytes" }
+    ""
+}
+
+// Compare whole tracks. Looking only at pairs with a link would miss
+// the case where the editor dropped one member of the pair altogether.
+@derive(Copy, Eq, Ord)
+priv struct PlayedNote {
+    at: ms_score.Fraction
+    length: ms_score.Fraction
+    pitch: i32
+    grace: u64
+    tied: bool
+    link: u32
+}
+
+priv fn voices(s: ms_score.Score) -> Vec<Vec<PlayedNote>> {
+    let tracks = Vec.filled<Vec<PlayedNote>>(s.ntracks(), [])
+    for j in 1..s.items.len() {
+        let item = s.items[j]
+        if !(item.kind is .Note) || item.track.to_u64() >= tracks.len() { continue }
+        let id = ms_score.ItemId { raw: j.to_u32() }
+        if !s.alive(id) || !item.parent.ok() || !(s.kind(item.parent) is .Chord) { continue }
+        let n = s.note(id)
+        tracks[item.track.to_u64()].push(PlayedNote {
+            at: s.tick(id), length: s.actual_ticks(item.parent), pitch: n.pitch,
+            grace: s.chord_rest(item.parent).grace.index(), tied: n.tie_for.ok(), link: item.link
+        })
+    }
+    for track in mut tracks { track.sort() }
+    tracks
+}
+
+fn linked(d: ms_score.Doc) -> str {
+    let master = voices(d.scores[0])
+    for i in 0..d.scores.len() {
+        if !d.is_used(i) { continue }
+        let staff = d.scores[i].primary_staves()
+        let part = if i == 0 { [] } else { voices(d.scores[i]) }
+        if d.excerpt_of(i) is .Some(ix) {
+            for (a, b) in d.excerpts[ix].tracks {
+                let (src, dst) = (a.to_u64(), b.to_u64())
+                if src >= master.len() || dst >= part.len() || master[src] != part[dst] {
+                    return "excerpt Note mismatch in score $i track $dst from master track $src"
+                }
+            }
+        }
+        for j in 0..staff.len() {
+            if j == staff[j] { continue }
+            for voice in 0..ms_score.VOICES {
+                let (src, dst) = (staff[j] * ms_score.VOICES + voice, j * ms_score.VOICES + voice)
+                if (if i == 0 { master[src] != master[dst] } else { part[src] != part[dst] }) {
+                    return "linked Note mismatch in score $i track $dst from track $src"
+                }
+            }
+        }
+    }
+    ""
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Sound {
+    track: u64
+    tick: i64
+    pitch: u8
+    velocity: u8
+    micros: i64
+}
+
+// Keep all visits to the written interval in playback order, skipping
+// the time spent outside it. Use the soundfont timeline before MIDI
+// pause bars are inserted, so inherited tempo affects the comparison.
+priv fn sounds(s: ms_score.Score, first: i32, until: i32) -> Vec<Sound> fails { ms_midi.Error } {
+    let (file, timeline) = ms_midi.render_timed(s, ms_midi.Options { soundfont: true })?
+    let out: Vec<Sound> = []
+    let (ticks, elapsed) = (0i64, 0.0f64)
+    for run in timeline.segments {
+        let a = std.num.max(first, run.tick)
+        let b = std.num.min(until, run.end_tick)
+        if a >= b { continue }
+        let from = run.utick + (a - run.tick)
+        let to = from + (b - a)
+        let start = timeline.seconds(s.tempo, from)
+        for i in 0..file.tracks.len() {
+            for event in file.tracks[i].events {
+                // Releases can coincide with the next attack, and grace
+                // notes may precede the bar. Keep the entire gesture of
+                // each selected chord, identified by its unrolled origin.
+                if event.origin.to_i64() < from.to_i64() || event.origin.to_i64() >= to.to_i64() { continue }
+                if !event.note_on() && !event.note_off() { continue }
+                let micros = event.score_timestamp(timeline, s.tempo)? + ((elapsed - start) * 1000000.0).to_i64()
+                out.push(Sound { track: i, tick: ticks + event.tick - from.to_i64(), pitch: event.a, velocity: if event.note_on() { event.b } else { 0 }, micros })
+            }
+        }
+        elapsed += timeline.seconds(s.tempo, to) - start
+        ticks += (b - a).to_i64()
+    }
+    out.sort()
+    out
+}
+
+fn selection(s: ms_score.Score, first: u64, last: u64) -> str {
+    let ms = bars(s)
+    if ms.is_empty() { return "" }
+    let a = std.num.clamp(first, 1, ms.len())
+    let b = std.num.clamp(last, a, ms.len())
+    let cut = ms_mscx.Cut { some: true, first: ms[a - 1], until: if b < ms.len() { ms[b] } else { ms_score.NO_ITEM } }
+    // A refused cut can't lose data.
+    if !cut.keeps_repeat_sources(s) { return "refused" }
+    let plan = bscore.selection_plan(s, false, cut) ?? return "refused"
+    // preview_cut uses the normal writer with a fixed EID seed.
+    let back = ms_mscx.preview_cut(s, plan, cut) ?? return "selection reopen"
+    let (from, to) = window(s, a, b)
+    compare_selection(s, from, to, back)
+}
+
+fn compare_selection(s: ms_score.Score, from: ms_score.Fraction, to: ms_score.Fraction, back: ms_score.Score) -> str {
+    let x = sounds(s, from.ticks(), to.ticks()) ?? return "source MIDI"
+    let y = sounds(back, 0, back.end_tick().ticks()) ?? return "selection MIDI"
+    if x.len() != y.len() { return "selection MIDI count ${x.len()} to ${y.len()}" }
+    for i in 0..x.len() {
+        let (p, q) = (x[i], y[i])
+        if p.track != q.track || p.tick != q.tick || p.pitch != q.pitch || p.velocity != q.velocity ||
+            p.micros > q.micros + 2 || q.micros > p.micros + 2 { return "selection MIDI event $i: track/tick/pitch/velocity/us ${p.track}/${p.tick}/${p.pitch}/${p.velocity}/${p.micros} to ${q.track}/${q.tick}/${q.pitch}/${q.velocity}/${q.micros}" }
+    }
+    ""
+}
