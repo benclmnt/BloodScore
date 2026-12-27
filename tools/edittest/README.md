@@ -103,3 +103,11 @@ The grace theme also selects individual trill cues. `case delete-cue 0 required`
 targets the first small note on an ornament or trill line. The score must
 stay unchanged and the selection must return to the principal note. Omit
 `required` to allow a previous step to have removed the target.
+
+## Editing through a part
+
+`case add-excerpt 1` adds a part for the second instrument. The default is
+the first. `case part-staccato 4 1` adds staccato in the last excerpt at
+the beginning of measure 1, on the voice corresponding to master track 4.
+The parts theme looks for chords without an articulation. Each mapped
+voice must gain one mark and all copies must share a new link.
