@@ -90,7 +90,10 @@ original {
         }
         lastverse = verse
         gsub(/ +/, " ")
-        sub(/ *[|]? *$/, "")
+        sub(/ +$/, "")
+        # Only an even number of backslashes leaves the final | free
+        # to close the bar. The match includes the | itself.
+        if (match($0, /\\*[|]$/) && RLENGTH % 2 == 1) sub(/ *[|]$/, "")
     }
     if (verse > verses[b]) verses[b] = verse
     row[file,b,verse] = substr($0, length($1) + 2)

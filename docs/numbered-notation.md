@@ -54,6 +54,8 @@ In [Pagi di Bukit](../pkg/angka/tests/hyphens.angka), the first verse starts wit
 
 ![Two verses with holds inside and between words](../pkg/angka/tests/hyphens.svg)
 
+In aligned lyrics, put a backslash before a symbol that belongs to the printed text. Write `\*`, `\_`, `\-`, `\~`, `\|` or `\\`. For example, `w1: Pa-gi\* * |` places `Pa` and `gi*` on the first two attacks and leaves the third blank. In `w1: la\| |` the first vertical line is printed beside **la** and the second checks the bar boundary. Copy plain `V` stanza lines and credits as printed, without escapes.
+
 ```sh
 app/bscore/bscore -T 30 -r 200 -o proof.png pkg/angka/tests/pagi.angka
 app/bscore/bscore -o proof.pdf pkg/angka/tests/pagi.angka

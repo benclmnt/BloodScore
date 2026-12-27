@@ -62,6 +62,8 @@ For two blank attacks in a row, follow the right end of the line up to the digit
 
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
+Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
+
 For a difficult page, hide the draft and make a second reading from the source alone. Keep the same bar positions in both drafts, using `| ? |` for a wholly unreadable bar. Compare them from the repository root.
 
 ```sh

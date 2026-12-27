@@ -328,6 +328,33 @@ grep -Fq 'bars 2/4' "$tmp/report"
 sed -e 's/| 1 /|   1  /' -e '/^w/s/$/ |/' "$tmp/senja.angka" > "$tmp/draft.angka"
 "$proof" "$tmp/senja.angka" "$tmp/draft.angka" | grep -q 'bars 4/4'
 
+# A final printed barline is part of the syllable. In a draft with
+# gaps it must survive with or without the optional checkpoint, even
+# after a printed backslash. An even run of backslashes ends in text.
+cat > "$tmp/quoted.angka" <<'EOF'
+do = c
+2 ketuk
+
+| 1 2 |
+w1: Pa-gi\|
+w2: La na\\
+w3: La na\\\|
+| 3 4 |
+w1: Si-ang\*
+EOF
+sed -e '/^w/s/$/|/' -e 's/| 3 4 |/| ? 4 |/' "$tmp/quoted.angka" > "$tmp/incomplete"
+status=0
+"$proof" "$tmp/quoted.angka" "$tmp/incomplete" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'bars 1/2' "$tmp/report"
+if grep -Fq 'verse ' "$tmp/report"; then exit 1; fi
+sed 's/gi\\||$/gi|/' "$tmp/incomplete" > "$tmp/change"
+status=0
+"$proof" "$tmp/quoted.angka" "$tmp/change" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'verse 1  <Pa-gi\|> vs <Pa-gi>' "$tmp/report"
+grep -Fq 'bars 0/2' "$tmp/report"
+
 # Compare bar numbers numerically even when their widths differ.
 status=0
 "$proof" "$tmp/senja.angka" "$tmp/draft.angka" 10 > "$tmp/report" || status=$?
