@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace bscore
+
+// A selection is an interval in written time, not necessarily in playback
+// time. Concatenate its visits in order. Keep a pause on the right boundary
+// and the tempo after the left one, just as PauseMap does.
+@derive(Copy)
+priv struct Visit { first: i64, end: i64, at: i64 }
+
+priv struct Itinerary {
+    visits: Vec<Visit> = []
+    bars: Vec<i32> = []
+    rates: Vec<(i64, f64)> = []
+    pauses: Vec<(i64, f64)> = []
+}
+
+priv fn Itinerary.rate(mut route: Itinerary, tick: i64, value: f64) {
+    if route.rates.is_empty() || route.rates[route.rates.len() - 1].1 != value { route.rates.push((tick, value)) }
+}
+
+priv fn itinerary(s: ms_score.Score, timeline: ms_score.RepeatList, first: i32, end: i32) -> Itinerary {
+    let route = Itinerary {}
+    let at: i64 = 0
+    for run in timeline.segments {
+        let lo = std.num.max(first, run.tick)
+        let hi = std.num.min(end, run.end_tick)
+        if lo >= hi { continue }
+        let start = run.utick.to_i64() + (lo - run.tick).to_i64()
+        let length = (hi - lo).to_i64()
+        route.visits.push(Visit { first: start, end: start + length, at })
+        for i in run.first..run.limit {
+            let tick = s.measure(timeline.measures[i]).tick.ticks()
+            if tick >= first && tick < end { route.bars.push(tick - first) }
+        }
+        route.rate(at, s.tempo.tempo(lo))
+        for e in s.tempo.events {
+            if e.tick <= lo { continue }
+            if e.tick > hi { break }
+            let tick = at + (e.tick - lo).to_i64()
+            if e.pause > 0.0 { route.pauses.push((tick, e.pause)) }
+            if e.tick < hi { route.rate(tick, e.tempo) }
+        }
+        at += length
+    }
+    route
+}
+
+// Lane numbers change when a preceding part is removed. Compare the sound
+// and articulation actually selected, not its index in the other document.
+@derive(Eq)
+priv struct SoundEvent {
+    tick: i64
+    subtick: u16
+    lead: u32
+    status: u8
+    a: u8
+    b: u8
+    tuning: u8
+    patch: ms_midi.SoundPatch = ms_midi.SoundPatch {}
+    layer: u16 = 0
+    midi: [u8; 5] = [255; 5]
+}
+
+// MIDI slots may be renumbered when earlier instruments are omitted.
+// Pair their patch and mixer setup with the messages sent to each slot.
+priv fn midi_setup(file: ms_midi.File) -> Vec<[u8; 5]> {
+    let setup: Vec<[u8; 5]> = []
+    for track in file.tracks {
+        for e in track.events {
+            if e.tick > 0 { break }
+            if e.tick < 0 || !(e.kind() == 0xc0 || e.kind() == 0xb0) { continue }
+            let lane = e.lane.to_u64()
+            while setup.len() <= lane { setup.push([255; 5]) }
+            if e.kind() == 0xc0 { setup[lane][0] = e.a; continue }
+            let index: u64 = match e.a { 7 => 1, 10 => 2, 91 => 3, 93 => 4, _ => continue }
+            setup[lane][index] = e.b
+        }
+    }
+    setup
+}
+
+priv fn staff_events(file: ms_midi.File, staff: u64, visits: [Visit], setup: [[u8; 5]], audio: bool) -> Vec<SoundEvent> {
+    let out: Vec<SoundEvent> = []
+    let i: u64 = 0
+    for e in file.tracks[staff].events {
+        // Setup messages live at tick zero even if the first note is much
+        // later. CC11 in the synth and pedals belong to the whole part.
+        let control = e.kind() == 0xb0 && (e.a == 1 || e.a == 2 || e.a == 4 || e.a == 11 && !audio || e.a == 66)
+        if !control && e.kind() != 0x90 && e.kind() != 0xe0 { continue }
+        // A release exactly on the boundary belongs to the preceding note.
+        let release = audio && e.note_off() && e.subtick == 0
+        while i < visits.len() && visits[i].end < e.tick { i += 1 }
+        let j = if i < visits.len() && visits[i].end == e.tick && !release { i + 1 } else { i }
+        if j == visits.len() || e.tick < visits[j].first || release && e.tick == visits[j].first { continue }
+        let event = SoundEvent { tick: visits[j].at + e.tick - visits[j].first, subtick: e.subtick, lead: e.pause_lead_us, status: e.kind(), a: e.a, b: e.b, tuning: e.tuning }
+        if audio {
+            let lane = e.lane.to_u64()
+            event.patch = file.patches[lane]
+            event.patch.source = .None
+            event.layer = file.layers[lane]
+        } else if e.lane.to_u64() < setup.len() { event.midi = setup[e.lane.to_u64()] }
+        // The preceding note may send the new value on the same tick as
+        // the attack which sends it again. Keep only the last such send.
+        if control {
+            let k = out.len()
+            while k > 0 && out[k - 1].tick == event.tick {
+                k -= 1
+                if out[k].status != event.status || out[k].a != event.a { continue }
+                if out[k] == event {
+                    while k + 1 < out.len() { out.swap(k, k + 1); k += 1 }
+                    let _ = try out.pop()
+                }
+                break
+            }
+        }
+        out.push(move event)
+    }
+    out
+}
+
+// CompatMidiRenderer presses two ticks after the tip and releases one
+// tick after the end (clamped at the last barline). Restrict the sounding
+// intervals, including a pedal carried by a staff outside the selection.
+priv fn pedal_events(file: ms_midi.File, part: ms_score.Part, visits: [Visit], audio: bool) -> Vec<(i64, i64, u8)> {
+    let spans: Vec<(i64, i64, u8)> = []
+    for staff in part.staff..part.staff + part.staves {
+        let down: [i64; 16] = [-1; 16]
+        for e in file.tracks[staff].events {
+            if e.kind() != 0xb0 || e.a != 64 { continue }
+            let ch = e.channel().to_u64()
+            if e.b != 0 { down[ch] = e.tick; continue }
+            if down[ch] < 0 { continue }
+            for v in visits {
+                let a = std.num.max(down[ch], v.first + (if audio { 0 } else { 2 }))
+                let b = std.num.min(e.tick, v.end)
+                if a < b { spans.push((v.at + a - v.first, v.at + b - v.first, e.channel())) }
+            }
+            down[ch] = -1
+        }
+    }
+    spans.sort()
+    spans
+}
+
+fn same_playback(s: ms_score.Score, copy: ms_score.Score, cut: ms_mscx.Cut, first: i32, end: i32) -> bool fails { ms_midi.Error } {
+    if copy.end_tick().ticks() != end - first || cut.staff + copy.staves.len() != std.num.min(cut.staff_end, s.staves.len()) { return false }
+    for audio in [false, true] {
+        let (source, full) = ms_midi.render_timed(s, ms_midi.Options { soundfont: audio, voices: cut.voices, staff: cut.staff, staff_end: cut.staff_end })?
+        let (saved, part) = ms_midi.render_timed(copy, ms_midi.Options { soundfont: audio })?
+        let a = itinerary(s, full, first, end)
+        let b = itinerary(copy, part, 0, end - first)
+        if a.bars != b.bars || a.rates != b.rates || a.pauses != b.pauses { return false }
+        let left = if audio { [] } else { midi_setup(source) }
+        let right = if audio { [] } else { midi_setup(saved) }
+        for staff in 0..copy.staves.len() {
+            let x = staff_events(source, staff + cut.staff, a.visits, left, audio)
+            let y = staff_events(saved, staff, b.visits, right, audio)
+            if x != y { return false }
+        }
+        for p in copy.parts {
+            if pedal_events(source, s.part_of(p.staff + cut.staff), a.visits, audio) != pedal_events(saved, p, b.visits, audio) { return false }
+        }
+    }
+    true
+}
