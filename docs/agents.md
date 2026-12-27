@@ -40,6 +40,14 @@ Check the MusicXML source as well. Two tempo directions written together with di
 
 In `--text` and `--diff`, read `C4+E4/4@hidden(E4)@hidden(w2)` as a quarter-note chord with a hidden E4 and a hidden syllable in verse 2. The lyric line retains the words. `@staff(2)` means the event belongs to the row’s voice but is written on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. These annotations describe the score and are read-only. Edit the original project and render the bar to check the page. Layout can hide a staff or cover a word even when the score marks each item as visible.
 
+A trailing `~` ties every pitch to the next event in that voice. To tie only some pitches, put their names in parentheses after `~`. Each named pitch must occur with the same spelling on both sides of the tie.
+
+    part Piano
+    1.1.1 C4+E4+G4/4~(C4+G4) C4+G4/4~ C4+E4+G4/4~(E4) E4/4
+    w1: Hold on |
+
+Only beats 1 and 3 have lyric slots. Beat 2 continues both notes, beat 3 adds a fresh E4, and beat 4 holds that E4. Compare `--text` before and after saving. In a range starting after the tie began, `@held(C4+G4)` identifies the pitches carried into view. A hidden tie appears as `@hidden(tie:C4)` on the starting note. Both annotations are read-only. For ties that skip notes or change voices, keep the original project.
+
 Write a dynamic before a note or rest. In this example, both singers start at piano. Only the soprano changes to forte on beat 3.
 
     part SA

@@ -34,7 +34,8 @@ Give the meter, key signature in fifths (negative for flats), and quarter notes 
 
 Put changes before the first row of the affected bar, one per line. `meter 3/4`, `key -2` and `tempo 84` apply to all staves from beat 1. A common key resets all staff keys. Put overrides like `key 1 staff 2` after it. Use `key 1 staff 2 beat 3` for a mid-bar change on one staff or `tempo 84.5 beat 3` for a tempo change on all staves. Count beats in units of the meter denominator. List keys in increasing beat order, then tempos in increasing beat order. Use 5 to 999 BPM with up to four decimal places. Keep any fifth decimal shown by `--text`. Diff labels changes by bar. Gradual changes can appear as steps.
 
-- Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Tie to the same pitch with a trailing ~. Append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
+- Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
+- A trailing `~` ties every pitch to the next event in that voice. Use `C4+E4/2~(C4) C4+E4/2` to hold C4 while playing E4 again. Both chords take lyric slots. For several held pitches use `~(C4+G4)`. Spell them identically at both ends.
 - Put dynamics before the note or rest where they start. For example, `1.1.1 !p C5/1` and `1.1.2 !f G4/1` give the upper and lower voices different levels. For one mark shared by all voices of the part, put `!mf@instrument` on voice 1. Leave the other rows unmarked at that beat.
 - Put one w1: line per bar under its voice. Use w2: for verse two. Give one slot per sung chord, skipping rests and tied continuations. A hyphen splits syllables, _ holds one more attack, * leaves one blank and ~ joins words on one attack. End with |. For a word across two bars, end the first line with `Win- |` and start the next with `w1: ter`. A leading _ continues the previous sung syllable in that voice and verse.
 - Use a richer input format when the page needs tuplets, slurs or pickups. Preserve uncertain readings as questions for the user.
@@ -51,7 +52,7 @@ For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 a
 
 If the crop crosses pages, repeat the render command for each suggested `--bars` range with a fresh PNG path.
 
-In a diff, `E4/4@hidden(E4)` means the notehead is hidden. `@hidden(w1)` marks a hidden verse 1 syllable on this note. `@staff(2)` means the event appears on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. These are read-only annotations. Check the source and render that bar before delivering.
+In a diff, `E4/4@hidden(E4)` means the notehead is hidden. `@hidden(w1)` marks a hidden verse 1 syllable on this note. `@staff(2)` means the event appears on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. `@held(C4)` continues a tie from before the selected bars. `@hidden(tie:C4)` hides the tie starting on C4. These are read-only annotations. Check the source and render that bar before delivering.
 
 Read `C4/1 !p@instrument@beat(3)` as a shared piano mark on beat 3 during the whole note. On dynamics, `@staff` applies to all voices of that staff, `@hidden` hides the print, `@play(off)` disables audition and `@velocity(57)` overrides the usual velocity. These details are read-only. MIDI export can still use hidden marks and marks with Play off.
 
