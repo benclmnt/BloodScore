@@ -3,19 +3,21 @@
 
 BloodScore does not accept external pull requests. Pull request creation is restricted to repository collaborators.
 
-You are welcome to open an issue for:
+You can open an issue for:
 
-- **Bug reports**: a crash, a hang, a wrong layout or sound, or a file BloodScore opens, saves or exports differently from
-  MuseScore Studio 4.7.8. Attach the smallest score that shows it, say what you did, and what you expected.
-- **Lost or damaged scores**: anything that saves a score that won't reopen or reopens with something changed. These come
-  first; please use the *Data loss* template.
-- **Feature suggestions**: describe the problem you're trying to solve and the behaviour you want.
+- **Bug reports:** a crash, a hang, incorrect layout or sound, or a file that BloodScore opens, saves or exports
+  differently from MuseScore Studio 4.7.8. Attach the smallest score that reproduces the issue, and state the steps taken
+  and the expected result.
+- **Data loss:** any case where a saved score will not reopen or reopens with changes. Data-loss reports take priority;
+  use the *Data loss* template.
+- **Feature suggestions:** describe the problem you want to solve and the behaviour you expect.
 
-Please do not include patches, diffs or proposed code changes in issues or comments. We only review reports,
-reproductions and feature suggestions, and we write fixes ourselves.
+Do not include patches, diffs or proposed code changes in issues or comments. Maintainers review only reports,
+reproductions and feature suggestions, and write all fixes directly.
 
-Attach only scores you have the right to share. If a score is private, cut it down to the few bars that show the problem.
+Attach only scores you have the right to share. For private scores, reduce the file to the few bars needed to reproduce
+the issue.
 
-For security vulnerabilities, do not open a public issue. Report them privately through
+Do not report security vulnerabilities in public issues. Submit them privately through
 [GitHub Security Advisories](https://github.com/benclmnt/BloodScore/security/advisories/new) (see
 [.github/SECURITY.md](.github/SECURITY.md)).

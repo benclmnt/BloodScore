@@ -1,24 +1,26 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Security Policy
 
-## Report a vulnerability
+## Reporting a vulnerability
 
-Report it privately through [GitHub Security Advisories](https://github.com/benclmnt/BloodScore/security/advisories/new).
-Please don't open a public issue. Include:
+Report vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/benclmnt/BloodScore/security/advisories/new). Do not open a public issue.
+Include:
 
 - The BloodScore version (`bscore --version`) or commit.
-- Your macOS version and Mac.
-- The smallest file or steps that show the problem, and what an attacker could do with it.
+- Your macOS version and Mac model.
+- The smallest file or steps that reproduce the issue, and what an attacker could do with it.
 
-We'll acknowledge your report, work on a fix and agree with you when to make it public. Only the latest release gets fixes.
+We will acknowledge the report, work on a fix and coordinate disclosure with you. Security fixes apply only to the latest
+release.
 
-## What's in scope
+## Scope
 
-- **Opening untrusted files:** a score or other file (`.mscz`, `.mscx`, MusicXML, MIDI, Guitar Pro, Capella, MEI, MNX and
-  the other formats BloodScore reads) that makes BloodScore crash in a way that corrupts memory, run code, read or write
-  files it shouldn't, or hang without end.
-- **Saving and exporting:** anything that makes BloodScore overwrite or damage a file other than the one being saved.
-- **The app and its download:** the `.app`, the `.dmg` and the `bscore` command.
+- **Opening untrusted files:** any score or supported input file (`.mscz`, `.mscx`, MusicXML, MIDI, Guitar Pro, Capella,
+  MEI, MNX and the other formats BloodScore reads) that causes memory corruption, unintended code execution, unauthorised
+  file reads or writes, or an indefinite hang.
+- **Saving and exporting:** any behaviour that causes BloodScore to overwrite or damage a file other than the target file.
+- **Distribution artefacts:** the `.app` bundle, the `.dmg` image and the `bscore` command.
 
-Releases are currently ad-hoc signed, not notarized: download BloodScore only from this repository's Releases page or
+Releases are currently ad-hoc signed and not notarised. Download BloodScore only from this repository's Releases page or
 bloodscore.org.
