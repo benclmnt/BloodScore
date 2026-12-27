@@ -185,3 +185,26 @@ after hiding the first or second voice in a newly created part.
 On reopen, secondary voices can divide a gap differently at beats.
 The tester compares the start and length of each uninterrupted gap.
 Written rests and rests inside tuplets are checked individually.
+
+## Nightly checks
+
+Run `tools/edittest.sh --nightly` with Python 3.12 or later. This is a
+report-only command for a scheduler. It runs normal verified conversions,
+the regression list, a fresh random edit sample and a layout sample in
+sequence. It finishes all four stages and returns a nonzero exit status
+if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
+samples and each batch's time limit. The conversion stage runs to completion.
+
+`tools/edittest.sh --plain` runs just the conversions. Both modes use
+`tools/plain.py` without test mode for MSCZ and MSCX across its default
+corpora plus the large native and MusicXML scores. A score that MuseScore
+writes and BloodScore refuses counts as a missing output and fails the run.
+The reference cache can take a long time to populate on the first run.
+Pass score paths to restrict the conversion stage. For example, to exercise
+page and system breaks with an existing build, run
+
+```sh
+BSCORE="$PWD/app/bscore/bscore" tools/edittest.sh --plain 'src/src/importexport/musicxml/tests/data/testBreaks*.xml'
+```
+
+Omit `BSCORE` to build the current checkout first.

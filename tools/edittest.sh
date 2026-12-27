@@ -2,10 +2,17 @@
 # SPDX-License-Identifier: MIT
 # Report only unless --file is supplied. Run corpus work serially.
 set -euo pipefail
+binary="${BSCORE:-}"
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 export BLOOD_THREADS=1 BLOOD_JOBS=1 JOBS=1 REFERENCE
 mkdir -p "$ROOT/out/edittest"
 export MSCORE BSCORE
+case "${1:-}" in
+  --plain|--nightly)
+    if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi
+    exec "$PYTHON" -IB "$ROOT/tools/edittest/nightly.py" "$@"
+    ;;
+esac
 case " $* " in
   *" --layout "*|*" --layout-replay "*)
     if [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi

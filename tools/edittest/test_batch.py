@@ -9,11 +9,14 @@ import shlex
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
+import nightly
 from findings import Finding, Reports, edit_finding
 
 
@@ -38,6 +41,27 @@ class Tests(unittest.TestCase):
             f"{key}\n{detail}\nsource input\nverified {str(verified).lower()}\n"
             "blood run edittest.main -- --replay repro.edit score.mscx\n")
         return edit_finding(self.case)
+
+    def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
+        with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
+                patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0)]
+            self.assertEqual(nightly.main(), 1)
+        plain, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        self.assertIn("mscz,mscx", plain)
+        self.assertNotIn("-t", plain)
+        self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
+        self.assertIn("big/*.musicxml", plain)
+        self.assertIn("--regress", regress)
+        self.assertIn("--layout", layout)
+        self.assertEqual(edit[-2:], layout[-2:])
+        self.assertEqual(edit[-2], "14")
+
+    def test_plain_slice_is_a_verified_conversion_only(self):
+        args = SimpleNamespace(scores=[str(self.score)], plain=True)
+        [(name, command)] = nightly.stages(args)
+        self.assertEqual(name, "plain")
+        self.assertEqual(command[-2:], ["--", str(self.score)])
 
     def test_only_verified_changes_and_report_only_by_default(self):
         self.assertIsNone(self.finding("reopen lost Note", False))
