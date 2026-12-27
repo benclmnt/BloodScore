@@ -210,6 +210,11 @@ pub struct SelectionDynamics {
     pub levels: Vec<EntryLevel> = []
     pub changes: Map<ms_score.ItemId, i32> = Map.new()
     pub midi: Vec<VelocityMap> = []
+    // A truncated line with no writable SoundFont endpoint needs the
+    // attacks themselves. Keep the same played maps used for its edges.
+    pub sampled: Set<ms_score.ItemId> = Set.new()
+    priv audio: Vec<VelocityMap> = []
+    priv route: ms_score.RepeatList = ms_score.RepeatList {}
     /// Hidden endpoint for a line losing its destination. The written
     /// velocity and the played level can come from different visits.
     pub targets: Map<ms_score.ItemId, (ms_score.DynamicType, i32)> = Map.new()
@@ -289,6 +294,22 @@ pub fn selection_dynamics(s: ms_score.Score, bar: ms_score.ItemId, limit: ms_sco
             if audio[s.track(id)].mark_at(played + 1) is .Some(ty) && ty != .Other {
                 let velocity = std.num.clamp(map.at(limit.ticks().to_i64()), 1, 127).to_i32()
                 result.targets.insert(id, (ty, velocity))
+            } else if sp.tick2() > limit {
+                // PlaybackContext treats even an explicit Natural target
+                // as missing and substitutes one step, not the midpoint.
+                result.sampled.insert(id)
+            }
+        }
+        if inherit && enabled(s, id) && !result.levels.is_empty() {
+            let (lo, hi) = affected(s, id)
+            for tr in lo..hi {
+                let entry = result.levels[tr]
+                if entry.ty.is_some() || entry.velocity == 0 { continue }
+                // Only this line's layers can defer their unspellable
+                // SoundFont level to an attack. Keep the SMF entry even
+                // on a rest, where there is no chord to carry a sample.
+                result.sampled.insert(id)
+                result.levels[tr] = EntryLevel { velocity: entry.velocity, ty: .Some(.Other) }
             }
         }
         let tick = (if inherit { first } else { sp.tick }).ticks().to_i64()
@@ -305,7 +326,63 @@ pub fn selection_dynamics(s: ms_score.Score, bar: ms_score.ItemId, limit: ms_sco
         let change = ramp.at(std.num.min(ramp.end, limit.ticks().to_i64())) - level
         result.changes.insert(id, change.abs().to_i32())
     }
-    result
+    if !result.sampled.is_empty() {
+        result.audio = move audio
+        result.route = move route
+    }
+    move result
+}
+
+/// An attack-only instrument reads one SoundFont sample at the chord.
+/// A linear step between adjacent ordinary markings spans 16 attack
+/// velocities in 24 samples, so every intermediate attack has a native
+/// representation. Use the same rounding as PlaybackContext above.
+pub fn SelectionDynamics.attack(state: SelectionDynamics, s: ms_score.Score, line: ms_score.ItemId, chord: ms_score.ItemId) -> Option<ms_mscx.CutAttack> {
+    let track = s.track(chord)
+    let tick = s.tick(chord).ticks()
+    let velocity = std.num.clamp(state.midi[track].at(tick.to_i64()), 1, 127).to_i32()
+    if !state.sampled.contains(line) { return .Some(.Mark(ms_mscx.CutLevel { velocity, play: false })) }
+    let rising = s.hairpin_type(line) is .CrescHairpin | .CrescLine
+    let at = s.segment(s.parent(chord)).rtick
+    let played = first_visit(state.route, tick) ?? return .None
+    let target = state.audio[track].at(played)
+    let first = ms_score.DynamicType.Ppp.index()
+    let last = ms_score.DynamicType.Fff.index()
+    for i in first..=last {
+        let ty = ms_score.DynamicType.at(i) ?? return .None
+        let value = expression_level(ordinary(ty))
+        if value == target { return .Some(.Mark(ms_mscx.CutLevel { ty, velocity })) }
+        if value < target || i == first { continue }
+        if at.is_zero() {
+            // No time before beat one for an interpolated sample. A note
+            // offset is absolute in FluidSequencer but a percentage for
+            // SMF. Use it only if the two integer velocities agree exactly.
+            let n = s.first_child(chord)
+            while n.ok() && s.kind(n) == .Note {
+                if s.is_set(n, .UserVelocity) || s.is_set(n, .VeloType) { return .None }
+                n = s.next(n)
+            }
+            let midi = velocity.to_i64()
+            let base = (midi * 100 + 99 + target) / (100 + target)
+            if base + base * target / 100 != midi { return .None }
+            return .Some(.Offset(base.to_i32(), target.to_i32()))
+        }
+        let lower = ms_score.DynamicType.at(i - 1) ?? return .None
+        let (a, b) = if rising { (lower, ty) } else { (ty, lower) }
+        for step in 1..MIN_HAIRPIN_STEPS {
+            let level = curve_point(ordinary(a), ordinary(b), .Normal, step, MIN_HAIRPIN_STEPS)
+            if expression_level(level.to_i64()) == target {
+                // Both TimeTicks must be strictly inside the same bar.
+                // Do not round a tuplet fraction to place either one.
+                let before = step.to_i32()
+                let after = (MIN_HAIRPIN_STEPS - step).to_i32()
+                let ticks = at.ticks()
+                if at != ms_score.Fraction.from_ticks(ticks) || ticks <= before || s.measure(s.measure_of(chord)).ticks.ticks() - ticks <= after { return .None }
+                return .Some(.Between(velocity, ms_mscx.AttackTransition { from: a, to: b, before, after }))
+            }
+        }
+    }
+    .None
 }
 
 priv fn VelocityMap.value_before(map: VelocityMap, next: u64, tick: i64) -> i64 {
