@@ -56,7 +56,9 @@ fn tonic(name: str) -> i32 {
 // A gap may hide either end of an arc. The next digit settles a tie,
 // but a slur stays unknown until its next visible start or stop.
 @derive(Copy)
-priv enum ArcState { Unknown, Clear, Open(Endpoint) }
+priv enum SlurState { Unknown, Clear, Open(Endpoint) }
+
+priv enum TieState { Unknown, Clear, Open(Tie) }
 
 // A visible arc may have an unreadable digit at its tip. Keep its
 // location for diagnostics without putting a guessed pitch in a bar.
@@ -65,16 +67,43 @@ priv struct Endpoint {
     line: u64
     column: u64
     bar: u64
-    mark: Option<ms_score.NumberMark>
+    degree: Option<i32>
+    alter: i32
+    octave: i32
 }
 
 priv fn Endpoint.digit(e: Endpoint) -> str {
-    if e.mark is .Some(m) { digit_text(m) } else { "?" }
+    marked_digit(if e.degree is .Some(d) { "$d" } else { "?" }, e.alter, e.octave)
+}
+
+priv fn Endpoint.unfinished(e: Endpoint, kind: str) -> Problem {
+    problem(e.line, e.column, "bar ${e.bar}: unfinished $kind from ${e.digit()}")
+}
+
+priv fn Endpoint.knows_stroke(e: Endpoint) -> bool { e.degree.is_some() || e.alter != 0 }
+priv fn Endpoint.knows_octave(e: Endpoint) -> bool { e.degree.is_some() || e.octave != 0 }
+
+// On a hidden digit, only explicit strokes and dots are known. They
+// can be legible at different places along a chain of tied notes.
+// Retain the actual sources so an error names the conflicting marks.
+priv struct Tie {
+    from: Endpoint
+    stroke: Option<Endpoint> = .None
+    dots: Option<Endpoint> = .None
+}
+
+priv fn Tie.conflict(tie: Tie, point: Endpoint) -> Option<Endpoint> {
+    if point.degree == .Some(0) || (point.degree.is_some() && tie.from.degree.is_some() && tie.from.degree != point.degree) {
+        return .Some(tie.from)
+    }
+    if tie.stroke is .Some(e) && point.knows_stroke() && e.alter != point.alter { return .Some(e) }
+    if tie.dots is .Some(e) && point.knows_octave() && e.octave != point.octave { return .Some(e) }
+    .None
 }
 
 priv struct Pending {
-    tie: ArcState = .Clear
-    slur: ArcState = .Clear
+    tie: TieState = .Clear
+    slur: SlurState = .Clear
 }
 
 priv fn Pending.gap() -> Pending { Pending { tie: .Unknown, slur: .Unknown } }
@@ -85,6 +114,19 @@ priv struct BeatReader {
     pending: Pending
     unknown_rhythm: bool = false
     attacks: Attacks = .Known
+}
+
+// Bound even a run of dots on a hidden digit without picking a pitch.
+priv fn possible_octave(scale: ms_score.NumberedScale, mark: ms_score.NumberMark) -> bool {
+    if mark.digit != 0 { return scale.resolve(mark).is_some() }
+    let strokes: [i32; 3] = [0, -1, 1]
+    for digit in 1..=7 {
+        for alter in strokes {
+            if mark.alter != 0 && mark.alter != alter { continue }
+            if scale.resolve(.{ digit: digit.to_i32(), alter, octave: mark.octave }).is_some() { return true }
+        }
+    }
+    false
 }
 
 priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, mut bar: Bar, mut issues: Vec<Problem>) fails { Problem } {
@@ -122,7 +164,7 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
     let mark = ms_score.NumberMark {}
     if !hidden { mark.digit = text.byte(pos).to_i32() - 48 }
     pos += 1
-    if !hidden && mark.digit != 0 {
+    if hidden || mark.digit != 0 {
         if pos < text.len() && (text.byte(pos) == '/' || text.byte(pos) == '\\') {
             mark.alter = if text.byte(pos) == '/' { 1 } else { -1 }
             pos += 1
@@ -131,15 +173,15 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         if octave == '^' || octave == '_' {
             while pos < text.len() && text.byte(pos) == octave {
                 mark.octave += if octave == '^' { 1 } else { -1 }
-                if r.scale.resolve(mark).is_none() { fail problem(line, pos + 1, "octave outside the score range") }
+                if !possible_octave(r.scale, mark) { fail problem(line, pos + 1, "octave outside the score range") }
                 pos += 1
             }
         }
-        let .Some((pitch, tpc)) = r.scale.resolve(mark) else { fail problem(line, column, "pitch outside the score range") }
-        t.pitch = pitch
-        t.tpc = tpc
-    }
-    if hidden || mark.digit != 0 {
+        if !hidden {
+            let .Some((pitch, tpc)) = r.scale.resolve(mark) else { fail problem(line, column, "pitch outside the score range") }
+            t.pitch = pitch
+            t.tpc = tpc
+        }
         if pos < text.len() && text.byte(pos) == ')' {
             t.stop = true
             pos += 1
@@ -159,12 +201,13 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         issues.push(problem(line, digit_column, "bar ${r.number}: expected music at beat $beat$part, found ?"))
         bar.tones.clear()
     }
-    if hidden && !t.start && !t.stop && !t.tie && !t.breath {
+    if hidden && mark.alter == 0 && mark.octave == 0 && !t.start && !t.stop && !t.tie && !t.breath {
         // A bare gap can stand for a rest or an entire group.
         r.unknown_rhythm = true
         r.pending = Pending.gap()
     } else {
-        let point = Endpoint { line, column, bar: r.number, mark: if hidden { .None } else { .Some(mark) } }
+        let point = Endpoint { line, column, bar: r.number, degree: if hidden { .None } else { .Some(mark.digit) },
+                               alter: mark.alter, octave: mark.octave }
         r.check_arcs(point, mut t, mut issues)
         // A marked gap is one note. Count its attack after resolving
         // the incoming tie, without creating a tone for a guessed pitch.
@@ -238,20 +281,29 @@ priv fn BeatReader.check_arcs(mut r: BeatReader, point: Endpoint, mut t: Tone, m
         }
         r.pending.slur = .Open(point)
     }
-    let rest = point.mark is .Some(m) && m.digit == 0
-    if r.pending.tie is .Unknown && !rest { r.attacks = .PossibleTie(.None) }
-    if r.pending.tie is .Open(from) {
-        if rest || (from.mark.is_some() && point.mark.is_some() && from.mark != point.mark) {
+    if r.pending.tie is .Unknown && point.degree != .Some(0) { r.attacks = .PossibleTie(.None) }
+    if r.pending.tie is .Open(tie) {
+        if tie.conflict(point) is .Some(from) {
             issues.push(problem(point.line, point.column, "bar $number: tie from ${from.digit()} in bar ${from.bar} to ${point.digit()} must join the same written pitch"))
             r.attacks = .Disputed
         } else {
             t.tied = true
-            // In 1~ ?~ 2 both ties are visible. The last digit must
-            // still agree with the first, even across several bars.
-            if t.tie && point.mark.is_none() && from.mark.is_some() { return }
         }
     }
-    r.pending.tie = if t.tie { .Open(point) } else { .Clear }
+    if !t.tie {
+        r.pending.tie = .Clear
+        return
+    }
+    let next = Tie { from: point }
+    if t.tied && r.pending.tie is .Open(previous) {
+        // Keep the last complete spelling across a hidden link.
+        if point.degree.is_none() && previous.from.degree.is_some() { return }
+        next.stroke = previous.stroke
+        next.dots = previous.dots
+    }
+    if point.knows_stroke() { next.stroke = .Some(point) }
+    if point.knows_octave() { next.dots = .Some(point) }
+    r.pending.tie = .Open(move next)
 }
 
 // All aligned rows must fit the same reading. Keep just a verse number
@@ -363,11 +415,8 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
             h.stanzas.push(row[2..].clone())
         } else { fail problem(line, 1, "unexpected line or duplicate header") }
     }
-    for (kind, state) in [("tie", pending.tie), ("slur", pending.slur)] {
-        if state is .Open(from) {
-            issues.push(problem(from.line, from.column, "bar ${from.bar}: unfinished $kind from ${from.digit()}"))
-        }
-    }
+    if pending.tie is .Open(tie) { issues.push(tie.from.unfinished("tie")) }
+    if pending.slur is .Open(from) { issues.push(from.unfinished("slur")) }
     if number == 0 || refrain { fail problem(line + 1, 1, "missing music") }
     h
 }
@@ -630,4 +679,44 @@ test "angka only checks counts supported by the visible arcs" {
     assert errors.issues[5].message.starts_with("bar 3, verse 1: 1 or 2 sung notes, 3 slots")
     assert errors.issues[6].message.starts_with("bar 3, verse 3: 2 slots, verse 2 has 1")
     assert errors.issues[8].message.starts_with("bar 5: tie from 1 in bar 4 to 2")
+}
+
+test "angka a stroke or octave dot identifies one hidden note under a duration line" {
+    for mark in ["?^", "?_", "?^^", "?/", "?\\", "?/^", "?\\_"] {
+        let text = "do = f\n2/4\n| 1 [2$mark] |\nw1: La la\nw2: La la la\n| 3 4 |\nw1: la\n"
+        let .Err(errors) = try decode(text) else { return assert false }
+        assert errors.issues.len() == 3
+        assert errors.issues[0].column == 7 && errors.issues[0].message.starts_with("bar 1: expected music at beat 2, subdivision 2/2")
+        assert errors.issues[1].message.starts_with("bar 1, verse 1: 3 sung notes, 2 slots")
+        assert errors.issues[2].message.starts_with("bar 2, verse 1: 2 sung notes, 1 slots")
+    }
+}
+
+test "angka checks independent stroke and octave evidence along a hidden tie chain" {
+    for (end, conflict) in [("4/^", ""), ("4^", "?/ in bar 1"), ("4/", "?^ in bar 2"), ("4/_", "?^ in bar 2")] {
+        let text = "do = bes\n2/4\n| 1 ?/~ |\n| ?^~ ?~ |\n| $end 5 |\nw1: la\n"
+        let .Err(errors) = try decode(text) else { return assert false }
+        if conflict.is_empty() {
+            assert errors.issues.len() == 3
+        } else {
+            assert errors.issues.len() == 4
+            assert errors.issues[3].message.starts_with("bar 3: tie from $conflict to $end")
+        }
+    }
+}
+
+test "angka ties compare only explicit marks on either hidden endpoint" {
+    for (start, end, clash) in [("4/^", "?^", false), ("4/^", "?/", false), ("4/^", "?_", true),
+                               ("4", "?/", true), ("?\\", "?/", true), ("?^^", "?^", true),
+                               ("?_", "?\\", false), ("?^", "0", true)] {
+        let .Err(errors) = try decode("do = c\n2/4\n| $start~ $end |\n") else { return assert false }
+        let ties = errors.issues.filter { e => e.message.starts_with("bar 1: tie from $start in bar 1 to $end") }
+        assert ties.len() == if clash { 1 } else { 0 }
+    }
+}
+
+test "angka a dot cannot make a hidden pitch exceed the score range" {
+    let .Err(errors) = try decode("do = c\n1/4\n| ?^^^^^^ |\n") else { return assert false }
+    assert errors.issues.len() == 1 && errors.issues[0].column == 9
+    assert errors.issues[0].message == "bar 1: octave outside the score range"
 }

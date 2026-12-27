@@ -163,6 +163,25 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# Glare hid a digit but left its octave dot and tie. Both the missing
+# syllable and the inconsistent tie should survive the gap.
+printf 'do = f\n2/4\n| 1 [2?^~] |\nw1: la la\n| 2 3 |\nw1: la\n' > "$tmp/dots.angka"
+status=0
+"$bin" --lyrics-check "$tmp/dots.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'dots.angka:' "$tmp/diagnostic")" -eq 3
+grep -Fq 'dots.angka:3:7: bar 1: expected music at beat 2, subdivision 2/2' "$tmp/diagnostic"
+grep -Fq 'dots.angka:4:5: bar 1, verse 1: 3 sung notes, 2 slots' "$tmp/diagnostic"
+grep -Fq 'dots.angka:5:3: bar 2: tie from ?^ in bar 1 to 2' "$tmp/diagnostic"
+# Even a matching tie and aligned verse cannot supply the missing digit.
+sed -e 's/la la$/la la la/' -e 's/| 2 3 |/| 2^ 3 |/' "$tmp/dots.angka" > "$tmp/gap.angka"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/gap.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+test "$(grep -c 'gap.angka:' "$tmp/diagnostic")" -eq 1
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A marking outside the transcription format must survive in the native
 # score. Do not overwrite a transcription with a lossy approximation.
 "$bin" -o "$tmp/original.mscx" "$root/pkg/angka/tests/pagi.angka"

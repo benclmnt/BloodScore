@@ -36,6 +36,8 @@ If glare hides a digit, keep its position in a working draft with `?`. Preserve 
 
 If you can trace every arc at a single obscured note, copy its visible marks onto the `?`. For example, `[2(?]` starts a slur on the second eighth, and `[6?~]` ties that eighth to the next note. Check that the next note has no new syllable. Write `?)` for a slur ending on the hidden note or `(?)` where two slurs meet. Keep a visible breath with `?'`. If an arc might be hidden too, use a bare `?` and record the possible marks separately.
 
+With the arcs clear, keep any legible accidental stroke and octave dots on the hidden digit. In `[2?^~]` the second eighth has one high dot and a tie. Check for the same dot on the next note. The checker allows a stroke on that note because the stroke on the hidden digit is unknown. If glare hides part of a stack of dots, leave the octave off and record the possible counts separately.
+
 Run `bscore --lyrics-check draft.angka`. Each gap prevents export. If only pitches are hidden and every `?` carries a mark, check the lyric counts in that bar too. Each marked gap counts as one note, so `[2?~]` takes two syllables and `[2~?']` takes one when the 2 is a fresh attack. If a breath might follow a rest, use a bare `?` and record the breath separately.
 
 A bare `?` defers that bar's lyrics. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
