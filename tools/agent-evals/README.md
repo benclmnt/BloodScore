@@ -16,6 +16,8 @@ The melody self-test also places a dynamic during a whole note. The grader compa
 
 The melody self-test also moves an extender while keeping pitches and syllables fixed. It treats `<extend/>` and `<extend type="start"/>` alike. In skill mode it checks the end of a line on a tied continuation in bar 2 and edits an earlier word without changing the line. A short hold and a longer one can export to the same MusicXML. Grading must reject the short version against the long target even after conversion. A lyric edit that would lengthen the hold on export must leave the previous file intact.
 
+One melody variant prints an asterisk next to an empty slot and uses each other lyric control character as printed text. The skill check reads the line back, verifies that an invalid escape leaves the project byte-identical, then changes the last word in place. The grader checks all eight beats against the original MusicXML with just that correction.
+
 The melody check compares lyric placement above or below the staff, color and emphasis within each syllable. In skill mode it changes one plain word, then one bold italic word, each time checking the saved result against the expected MusicXML. Replacing a word that changes style halfway through must produce one diagnostic at its beat and preserve the earlier output.
 
 For the melody crop check, skill mode recolors the first note, notehead, stem or syllable in bar 2 and reopens each project. The diff and grader must identify each change, including the separate stem and head colors inherited from a note. Each change must alter the bar 2 PNG and leave the bar 1 PNG byte-identical. Halving the resolution from 180 to 90 dpi must halve both image dimensions within pixel rounding.

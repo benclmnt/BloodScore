@@ -40,6 +40,8 @@ Put changes before the first row of the affected bar, one per line. `meter 3/4`,
 - Put one w1: line per bar under its voice. Use w2: for verse two. Give one slot per sung chord, skipping rests and tied continuations. A hyphen splits syllables, _ holds one more attack, * leaves one blank and ~ joins words on one attack. End with |. For a word across two bars, end the first line with `Win- |` and start the next with `w1: ter`. A leading _ continues the previous sung syllable in that voice and verse.
 - Use a richer input format when the page needs tuplets, slurs or pickups. Preserve uncertain readings as questions for the user.
 
+To print punctuation in a lyric, write `\*`, `\_`, `\-`, `\~`, `\|` or `\\`. For example, `w1: \* * Sing _ |` prints an asterisk, skips a note and holds “Sing” for two notes. Preserve the escapes when editing a line from `--lyrics`.
+
 For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 and K:G or another major key, write complete bars on each line, and separate lyric groups with | on a w: line.
 
 ## Verify and fix

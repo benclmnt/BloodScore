@@ -381,6 +381,40 @@ def check_lyric_styles(args, folder, plain):
     assert "bar 1, beat 2.0, voice 1, verse 1" in issue and "mixed formatting" in issue, issue
 
 
+def check_printed_lyrics(args, folder):
+    """Check every beat against the XML even if the proof and diff agree."""
+    root = ET.fromstring(score((S,), WORDS[:1]))
+    notes = root.findall(".//note")
+    for note, word in zip(notes, ("*", None, "_", "-", "|", "~", "\\", "mill")):
+        if word is None:
+            note.remove(note.find("lyric"))
+        else:
+            note.find("lyric/text").text = word
+    xml = ET.tostring(root)
+    notes[0].remove(notes[0].find("lyric"))
+    missing = ET.tostring(root)
+    assert signature(xml) != signature(missing)
+    if not args.skill:
+        return
+    path = folder / "printed.musicxml"
+    path.write_bytes(xml)
+    round_trip(args.binary, path.with_suffix(""))
+    saved = path.with_suffix(".mscz")
+    words = subprocess.check_output([args.binary, "--lyrics", "--verse", "1", saved], text=True)
+    assert words.strip() == r"w1: \* * \_ \- | \| \~ \\ mill |", words
+    line = folder / "printed.txt"
+    edit = [args.binary, "--set-lyrics", "1", line, "--json", "-o", saved, saved]
+    previous = saved.read_bytes()
+    line.write_text(words.replace("mill", "hill\\"))
+    refused = subprocess.run(edit, capture_output=True)
+    assert refused.returncode == 1 and saved.read_bytes() == previous, refused
+    assert "bar 2, verse 1" in json.loads(refused.stderr)["message"]
+    line.write_text(words.replace("mill", "hill"))
+    subprocess.run(edit, check=True)
+    assert check([saved], [xml.replace(b"mill", b"hill")], args.binary)
+    assert not check([saved], [missing.replace(b"mill", b"hill")], args.binary)
+
+
 def check_extenders(args, folder):
     """Keep the attacks and syllables fixed while moving only the lyric line."""
     for tied in (False, True):
@@ -756,6 +790,7 @@ def trial(args, name, prompt, source, answers, image):
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
             check_lyric_styles(args, folder, answers[0])
+            check_printed_lyrics(args, folder)
             check_extenders(args, folder)
             check_visibility(args, folder, answers)
             check_dynamics(args, folder)

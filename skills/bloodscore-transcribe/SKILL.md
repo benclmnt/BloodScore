@@ -32,4 +32,6 @@ For MusicXML or an existing project, write a separate UTF-8 line per voice and v
     bscore --lyrics --verse 1 --lyric-track 1 sung.mscz
     bscore --lyrics-check sung.mscz
 
+In a lyric row, `\*` prints an asterisk and `*` skips an attack. Prefix a literal underscore, hyphen, tilde, vertical bar or backslash with a backslash too. Copy the escapes from `--lyrics` when correcting another word.
+
 Inspect the crop beside the original. Repeat for all systems, splitting ranges at page breaks. Check every verse, pitch, accidental, stem direction, chord, rest, tie and repeat. Update the draft, convert to a fresh file and repeat the visual check. Use bscore --diff old.mscz new.mscz to verify the scope of corrections. Flag unclear symbols and missing pages explicitly.
