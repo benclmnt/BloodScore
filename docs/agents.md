@@ -38,6 +38,8 @@ Keep the MSCZ for mid-bar key changes and tempo changes during sustained notes. 
 
 Check the MusicXML source as well. Two tempo directions written together with different offsets can lose the second tempo on import. If check reports a skipped tempo, move that direction to the intended beat and remove its offset. For example, place a beat 3 direction between two half notes in 4/4. During a sustained note, use `<forward>` and a matching `<backup>` to move to that beat and back. Check the corrected source and inspect the reopened project with `--text`.
 
+In `--text` and `--diff`, read `C4+E4/4@hidden(E4)@hidden(w2)` as a quarter-note chord with a hidden E4 and a hidden syllable in verse 2. The lyric line retains the words. `@staff(2)` means the event belongs to the row’s voice but is written on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. These annotations describe the score and are read-only. Edit the original project and render the bar to check the page. Layout can hide a staff or cover a word even when the score marks each item as visible.
+
 A word or hold can continue on a later bar in the same voice and verse. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The ABC reader accepts one melody in a major key, explicit L:1/4 or L:1/8, whole bars per line, rests, ties and optional w: lyrics with bar checkpoints. Use ^ for sharp, _ for flat and = for natural. Accidentals apply to the letter through the bar. Fractional lengths must produce a supported plain or dotted note value. For example, save these lines as steps.abc and run `bscore --text steps.abc` to check the F sharps.
 
     X:1

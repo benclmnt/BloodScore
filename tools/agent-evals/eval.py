@@ -117,7 +117,8 @@ def signature(xml):
                     at += length
                 elif start is None:
                     raise ValueError("chord member before its first note")
-                words = sorted((x.get("number", "1"), x.get("print-object", "yes"), x.findtext("syllabic", "single"),
+                lyric_default = n.get("print-lyric", n.get("print-object", "yes"))
+                words = sorted((x.get("number", "1"), x.get("print-object", lyric_default), x.findtext("syllabic", "single"),
                                 tuple(t.text for t in x.findall("text"))) for x in n.findall("lyric"))
                 ties = sorted(t.get("type") for t in n.findall("tie") + n.findall("notations/tied"))
                 # All targets use plain quarters. A missing type lets the
@@ -212,6 +213,37 @@ def round_trip(binary, base):
     subprocess.run([binary, "-o", saved, text], check=True)
     subprocess.run([binary, "check", saved, "--json"], check=True)
     subprocess.run([binary, "--diff", text, saved], check=True)
+
+
+def check_visibility(args, folder, answers):
+    """Check hidden notes and words and changes to the staff or voice."""
+    source = answers[0]
+    override = source.replace("<note>", '<note print-lyric="no">', 1).replace(
+        "<lyric ", '<lyric print-object="yes" ', 1)
+    assert signature(override) == signature(source)
+    for tag, replacement, expected in [
+        ("<note>", '<note print-object="no">', ("@hidden(E4)", "@hidden(w1)")),
+        ("<lyric ", '<lyric print-object="no" ', ("@hidden(w1)",)),
+        ("<note>", '<note print-lyric="no">', ("@hidden(w1)",)),
+        ("</type>", "</type><notehead>none</notehead>", ("@hidden(E4)",)),
+        ("</time>", "</time><staves>2</staves>", ("+ 1.2.1 R/1",)),
+        ("</type>", "</type><staff>2</staff>", ("@staff(2)",)),
+        ("<type>", "<voice>2</voice><type>", ("+ 1.1.2 E4/4",)),
+    ]:
+        variant = source.replace(tag, replacement, 1)
+        assert signature(variant) != signature(source)
+        if not args.skill:
+            continue
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = Path(tmp) / "variant.musicxml"
+            saved = xml.with_suffix(".mscz")
+            xml.write_text(variant)
+            subprocess.run([args.binary, "-o", saved, xml], check=True)
+            subprocess.run([args.binary, "--diff", xml, saved], check=True)
+            delta = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved],
+                                   capture_output=True, text=True)
+            assert delta.returncode == 1 and all(mark in delta.stdout for mark in expected), delta
+            assert not check([saved], answers, args.binary), replacement
 
 
 def check_changes(binary, folder, name, source):
@@ -398,14 +430,8 @@ def trial(args, name, prompt, source, answers, image):
             explicit = answers[0].replace("<type>", "<voice>melody</voice><type>").replace(
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
-            # Unchanged pitch and word strings can still sound or read differently.
+            check_visibility(args, folder, answers)
             for tag, replacement in [
-                ("<note>", '<note print-object="no">'),
-                ("<lyric ", '<lyric print-object="no" '),
-                ("</type>", "</type><notehead>none</notehead>"),
-                ("</time>", "</time><staves>2</staves>"),
-                ("</type>", "</type><staff>2</staff>"),
-                ("<type>", "<voice>2</voice><type>"),
                 ("</attributes>", "<transpose><chromatic>2</chromatic></transpose></attributes>"),
                 ('<measure number="2">', '<measure number="2"><attributes><key><fifths>1</fifths></key></attributes>'),
                 ('<measure number="2">', '<measure number="2"><sound tempo="84"/>'),

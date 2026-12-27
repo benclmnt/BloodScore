@@ -51,6 +51,8 @@ For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 a
 
 If the crop crosses pages, repeat the render command for each suggested `--bars` range with a fresh PNG path.
 
+In a diff, `E4/4@hidden(E4)` means the notehead is hidden. `@hidden(w1)` marks a hidden verse 1 syllable on this note. `@staff(2)` means the event appears on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. These are read-only annotations. Check the source and render that bar before delivering.
+
 Keep the MSCZ and compare it with any MusicXML export using `--diff`. Check mid-bar keys and the beats of tempo changes during sustained notes. Export can omit a key or shift a tempo. If check reports a skipped tempo, place the direction at its beat between notes and remove the offset. Check the corrected source again.
 
 Read stderr even on success. JSON diagnostics have file, line, column, severity and message. Zero location means a score-level finding. Follow the part, bar, beat and voice in the message. A missing row names the address to insert before the reported line. For a short verse, count attacks again before adding a skip. Check isolated accidentals and vocal range warnings against the page before changing a pitch. In SA and TB, voice 1 is the higher singer and voice 2 the lower. Check returns 1 for findings. An import failure has its own nonzero status. Diff returns 1 for changed rows. Inspect the PNG and compare with the source, including rhythms, octave, lyric placement, ties and repeat signs. Silence from check cannot verify intent.
