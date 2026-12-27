@@ -641,6 +641,10 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                                   and unicodedata.category(chr(c)) not in ('Cc', 'Cf'))
         if name not in selected:
             continue
+        if file.name == 'HelveticaNeue.ttc':
+            # HarfBuzz substitutes the space glyph for covered controls
+            # within a run of fallback accents, in every style.
+            selected[name].add(32)
         if name in (HEBREW_UI, ARABIC_UI) or font['name'].getBestFamilyName() in ('Lucida Grande', 'Geeza Pro'):
             # Retain actual control coverage for the RTL cascade, and
             # the space HarfBuzz substitutes after joining and kerning.

@@ -966,7 +966,7 @@ def track_interpolation(track):
     yield f'return {float(track[-1][1])}'
 
 
-def fallback_metrics(pack, western_faces):
+def fallback_metrics(pack, western_faces, paths, outlines):
     """CoreText substitutes invisible controls too. Capture only the line
     metrics and bearings needed by QFontEngineMulti, never system outlines.
     Probe Edwin's four real faces; for SHY use MuseJazz Text, which lacks it.
@@ -1045,8 +1045,28 @@ def fallback_metrics(pack, western_faces):
         if supported:
             shared.append(key)
     lines += ['priv fn western_fallback(index: u8) -> bool { index is ' + ' | '.join(map(str, western_faces)) + ' }',
-              'priv fn western_control(index: u8, control: u8) -> bool {',
-              '    western_fallback(index) && (control is ' + ' | '.join(map(str, shared)) + ')', '}']
+              'priv fn western_control(index: u8, control: u8, code: u32) -> bool {']
+    # CGJ, ZWSP and word joiner can share a fallback with adjacent
+    # accents. ZWJ/ZWNJ are retried there even if the primary maps them.
+    # Probe the runs: .Times Fallback doesn't expose the full TNR cmap.
+    for primary, fallback, file in [('Georgia', '.Times Fallback', 'Times New Roman.ttf'),
+                                    ('.AppleSystemUIFont', 'Helvetica Neue', 'HelveticaNeue.ttc')]:
+        indices = [str(i) for i in outlines if paths[i][3].name == file]
+        f = QFont(primary)
+        f.setPixelSize(200)
+        f.setStyleStrategy(QFont.StyleStrategy.PreferTypoLineMetrics)
+        covered = []
+        for code in (0x34f, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff):
+            layout = QTextLayout('A\u030d' + chr(code) + '\u030dV', f)
+            layout.beginLayout()
+            layout.createLine()
+            layout.endLayout()
+            run, = [r for r in layout.glyphRuns() if r.rawFont().familyName() == fallback]
+            if len(run.glyphIndexes()) == 3:
+                covered.append(hex(code))
+        assert indices and covered
+        lines.append(f'    if index is {" | ".join(indices)} {{ return code is {" | ".join(covered)} }}')
+    lines += ['    western_fallback(index) && (control is ' + ' | '.join(map(str, shared)) + ')', '}']
     groups = defaultdict(list)
     for code in [*range(0x2000, 0x200b), 0x202f, 0x205f]:
         groups[blank(helvetica, code)].append(code)
@@ -2085,7 +2105,9 @@ def generate(module, fonts, pack, signed):
             blob += marks
         if not classes and bidi:
             context += ', infer_marks: true'
-        if 'GPOS' not in font:
+        # AAT kerx takes the place of GPOS in the shaping plan, even
+        # when it supplies no anchors (Helvetica Neue non-regular).
+        if 'GPOS' not in font and 'kerx' not in font:
             # The nominal cmap may not contain any points at all. The
             # fallback shaper positions inferred marks on .notdef too.
             if bidi and (classes_for_face or not classes):
@@ -2294,7 +2316,7 @@ def generate(module, fonts, pack, signed):
         lines.append(f'        {hex(code)} => {target},')
     lines += ['        _ => 0', '    }', '}']
     lines += alpha_rounding()
-    lines += fallback_metrics(pack, western_faces)
+    lines += fallback_metrics(pack, western_faces, paths, outlines)
     lines.extend(f'priv const BIDI_{name}: u8 = {i}' for i, name in enumerate(BIDI_KINDS))
     lines.append(f'priv const BIDI_DATA: str = r"{bidi_data(bidi_codes, pack)}"')
     lines += script_runs(bidi_codes, pack)
