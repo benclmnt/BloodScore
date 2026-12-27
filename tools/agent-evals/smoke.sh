@@ -281,6 +281,19 @@ for range in 1-1 2-2; do
     "$b" --render "$work/pages.musicxml" --bars "$range" -o "$work/$range.png"
     test -s "$work/$range.png"
 done
+# The chord on beat 2 only sustains. A fresh E4 on beat 3 takes
+# the second syllable and carries it through beat 4.
+sed -n '/^    part Piano$/,/^    w1: Hold on |$/s/^    //p' docs/agents.md > "$work/ties.bstext"
+"$b" check "$work/ties.bstext" --json
+"$b" -o "$work/ties.mscz" "$work/ties.bstext"
+"$b" --diff "$work/ties.bstext" "$work/ties.mscz"
+sed 's/~(E4) E4/~(E4) F4/' "$work/ties.bstext" > "$work/mismatch.bstext"
+code=0
+"$b" -o "$work/protected.mscz" "$work/mismatch.bstext" --json 2>"$work/refusal" || code=$?
+test "$code" = 40
+test "$(wc -l < "$work/refusal")" -eq 1
+grep -q 'mismatch.bstext","line":2,.*part 1, bar 1, voice 1, beat 4.*needs E4.*found F4' "$work/refusal"
+cmp "$work/song.mscz" "$work/protected.mscz"
 # Optional clean corpus, one score at a time.
 for score do
     "$b" check "$score" --json

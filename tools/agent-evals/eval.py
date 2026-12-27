@@ -124,7 +124,10 @@ def signature(xml):
                 lyric_default = n.get("print-lyric", n.get("print-object", "yes"))
                 words = sorted((x.get("number", "1"), x.get("print-object", lyric_default), x.findtext("syllabic", "single"),
                                 tuple(t.text for t in x.findall("text"))) for x in n.findall("lyric"))
-                ties = sorted(t.get("type") for t in n.findall("tie") + n.findall("notations/tied"))
+                sound_ties = sorted(t.get("type") for t in n.findall("tie"))
+                written_ties = sorted((t.get("type"), group.get("print-object", "yes"))
+                                      for group in n.findall("notations") for t in group.findall("tied"))
+                ties = sound_ties, written_ties
                 # All targets use plain quarters. A missing type lets the
                 # reader infer it, but an explicit different glyph matters.
                 # Voice labels are arbitrary. A switch to another voice, even
@@ -195,12 +198,12 @@ def check(paths, answers, binary):
             with tempfile.TemporaryDirectory() as tmp:
                 export = Path(tmp) / "score.musicxml"
                 subprocess.run([binary, "-o", export, path], check=True)
-                # Export can silently lose hidden dynamics or change which
-                # voices they affect. Reject changed rows containing marks
+                # Export can silently lose hidden marks or change which
+                # voices they affect. Reject changed rows with dynamics or ties
                 # before grading the remaining MusicXML independently.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
                 if diff.returncode not in (0, 1) or re.search(
-                        r"^[+-] (?:bar \d+: (?:key|tempo) |\d+\.\d+\.\d+ .*!)", diff.stdout, re.M):
+                        r"^[+-] (?:bar \d+: (?:key|tempo) |\d+\.\d+\.\d+ .*[!~])", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -251,6 +254,47 @@ def check_visibility(args, folder, answers):
                                    capture_output=True, text=True)
             assert delta.returncode == 1 and all(mark in delta.stdout for mark in expected), delta
             assert not check([saved], answers, args.binary), replacement
+
+
+def check_chord_ties(args, folder):
+    """Only the tie changes between the two chords across the barline."""
+    variants = {}
+    for name, pitches in (("lower", "C"), ("upper", "E"), ("both", "CE"), ("hidden", "C")):
+        root = ET.fromstring(score((("Piano", "E4 G4 F4 C4+E4 C4+E4 E4 D4 C4"),)))
+        for note, kind in zip(root.findall(".//note")[3:7], ("start", "start", "stop", "stop")):
+            if note.findtext("pitch/step") in pitches:
+                note.insert(-1, ET.Element("tie", type=kind))
+                group = ET.SubElement(note, "notations")
+                if name == "hidden":
+                    group.set("print-object", "no")
+                ET.SubElement(group, "tied", type=kind)
+        xml = ET.tostring(root)
+        assert all(signature(xml) != signature(other) for other in variants.values())
+        variants[name] = xml
+        if not args.skill:
+            continue
+        base = folder / name
+        path = base.with_suffix(".musicxml")
+        path.write_bytes(xml)
+        saved = base.with_suffix(".mscz")
+        if name == "hidden":
+            # Visibility is read-only in compact drafts.
+            subprocess.run([args.binary, "-o", saved, path], check=True)
+        else:
+            round_trip(args.binary, base)
+        subprocess.run([args.binary, "--diff", path, saved], check=True)
+        assert check([saved], [xml], args.binary)
+        if name != "lower":
+            assert not check([saved], [variants["lower"]], args.binary)
+    if args.skill:
+        for other, bars, marks in (
+                ("upper", "1-1", ("~(C4)", "~(E4)")),
+                ("upper", "2-2", ("@held(C4)", "@held(E4)")),
+                ("both", "1-2", ("~(C4)", "C4+E4/4~\n")),
+                ("hidden", "1-2", ("@hidden(tie:C4)",))):
+            delta = subprocess.run([args.binary, "--diff", folder / "lower.mscz", folder / f"{other}.mscz",
+                                    "--bars", bars], capture_output=True, text=True)
+            assert delta.returncode == 1 and all(mark in delta.stdout for mark in marks), delta
 
 
 def check_dynamics(args, folder):
@@ -470,6 +514,7 @@ def trial(args, name, prompt, source, answers, image):
             assert counts["recovered"] == counts["false_done"] == 1
             (folder / "out1.txt").write_text(answers[0])
         if name == "piano":
+            check_chord_ties(args, folder)
             split = answers[0].replace("<note><chord/>", "<backup><duration>1</duration></backup><note>", 1)
             assert signature(split) != signature(answers[0])
         if name == "satb":
