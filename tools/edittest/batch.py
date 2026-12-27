@@ -5,6 +5,8 @@ The child does all score work. A watchdog outside the process can still
 report the last command if the editor traps or never returns.
 """
 import argparse
+import itertools
+import shutil
 import os
 from pathlib import Path
 import random
@@ -15,6 +17,9 @@ import sys
 import time
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from findings import Finding, Reports, edit_finding
+
 ROOT = HERE.parents[1]
 REF = Path(os.environ["REFERENCE"])
 DRIVER = os.environ["EDITTEST_DRIVER"]
@@ -31,18 +36,60 @@ def corpus(seed):
     return files
 
 
-def crash(case, score, steps, reason):
+def crash(case, score, steps, reason, reports, deadline, timeout):
     folder = OUT / case
     folder.mkdir(parents=True, exist_ok=True)
+    source = Path(score)
+    score = folder / ("crash" + source.suffix)
+    if source.resolve() != score.resolve():
+        shutil.copyfile(source, score)
     script = folder / "crash.edit"
-    script.write_text("".join(x + "\n" for x in steps))
-    command = "blood run edittest.main -- --replay " + shlex.join([str(script.relative_to(ROOT)), str(score)])
-    report = f"CRASH {reason}\n{command}\n"
-    (folder / "crash.txt").write_text(report)
-    print(report, file=sys.stderr)
+
+    def save(lines, verified):
+        script.write_text("".join(x + "\n" for x in lines))
+        command = "blood run edittest.main -- --replay " + shlex.join([str(script), str(score)])
+        report = f"CRASH {reason}\nverified {verified}\n{command}\n"
+        (folder / "crash.txt").write_text(report)
+        return command
+
+    # Keep the full trace if the crash occurred during reduction or
+    # doesn't repeat. Never file a timeout just because a batch expired.
+    save(steps, False)
+    print(f"CRASH {case} {reason}", file=sys.stderr)
+    probe = folder / "probe.edit"
+
+    def repeats(lines):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        probe.write_text("".join(x + "\n" for x in lines))
+        try:
+            result = subprocess.run([DRIVER, "--replay", probe, score], cwd=ROOT,
+                                    capture_output=True, timeout=min(left, timeout))
+        except subprocess.TimeoutExpired:
+            return reason == "step timeout" and left >= timeout
+        trace = [x[5:] for x in result.stdout.decode(errors="replace").splitlines() if x.startswith("STEP ")]
+        return trace == list(lines) and reason == f"exit {result.returncode}"
+
+    try:
+        if not repeats(steps):
+            return
+        # Generated sequences contain at most five commands. Keep the
+        # failing action and don't switch to another crash in setup.
+        best = steps
+        if 1 < len(steps) <= 5 and reason != "step timeout":
+            candidates = (prefix + (steps[-1],) for n in range(len(steps) - 1)
+                          for prefix in itertools.combinations(steps[:-1], n))
+            best = next((lines for lines in candidates if repeats(lines)), steps)
+        command = save(best, True)
+        action = best[-1].split() if best else ["case", "open"]
+        code = action[-1] if action[1] in ("range-action", "each-note-action", "select-all-action") else action[1]
+        reports.add(Finding(8, "CRASH", f"{code} {reason}", f"{code} ({reason})", command))
+    finally:
+        probe.unlink(missing_ok=True)
 
 
-def watch(args, deadline, timeout, case=None, score=None):
+def watch(args, deadline, timeout, reports, case=None, score=None):
     steps, pending = [], b""
     with subprocess.Popen([DRIVER, *args], cwd=ROOT, stdout=subprocess.PIPE) as child, selectors.DefaultSelector() as sel:
         sel.register(child.stdout, selectors.EVENT_READ)
@@ -54,7 +101,9 @@ def watch(args, deadline, timeout, case=None, score=None):
                         print("BUDGET batch time elapsed")
                         return 124
                     if case:
-                        crash(case, score, steps, "step timeout")
+                        child.kill()
+                        child.wait()
+                        crash(case, score, steps, "step timeout", reports, deadline, timeout)
                     return 1
                 data = os.read(child.stdout.fileno(), 65536)
                 if not data:
@@ -68,11 +117,13 @@ def watch(args, deadline, timeout, case=None, score=None):
                         steps = []
                     elif line.startswith("STEP "):
                         steps.append(line[5:])
-                    elif line.startswith("DONE "):
+                    elif case and line == f"REPRO {case}":
+                        reports.add(edit_finding(OUT / case))
+                    elif line.startswith(("DONE ", "SKIP ")):
                         case = None
             status = child.wait()
             if case and status not in (0, 1, 2):
-                crash(case, score, steps, f"exit {status}")
+                crash(case, score, steps, f"exit {status}", reports, deadline, timeout)
             return status if status in (0, 1, 2) else 1
         finally:
             if child.poll() is None:
@@ -86,10 +137,13 @@ def main():
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--step", type=int, default=30)
     parser.add_argument("--about")
+    parser.add_argument("--file", type=Path, metavar="BOARD",
+                        help="opt in to writing verified findings to an existing task board")
     parser.add_argument("seed", type=int, nargs="?", default=42)
     parser.add_argument("count", type=int, nargs="?", default=20)
     parser.add_argument("scores", type=Path, nargs="*")
     opts = parser.parse_intermixed_args()
+    reports = Reports(opts.file)
     deadline = time.monotonic() + opts.seconds
     if opts.regress:
         status = 0
@@ -100,7 +154,7 @@ def main():
             name, path = line.split(" ", 1)
             score = directory / path if path.startswith("./") else REF / "src" / path
             print("REGRESS", name, path, flush=True)
-            status = max(status, watch(["--replay", directory / name, score], deadline, opts.step,
+            status = max(status, watch(["--replay", directory / name, score], deadline, opts.step, reports,
                                        f"regress-{score.stem}", score))
             if status == 124:
                 break
@@ -109,7 +163,7 @@ def main():
     args = [str(opts.seed), str(opts.count)]
     if opts.about:
         args += ["--about", opts.about]
-    return watch([*args, *paths], deadline, opts.step)
+    return watch([*args, *paths], deadline, opts.step, reports)
 
 
 if __name__ == "__main__":

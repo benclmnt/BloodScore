@@ -26,7 +26,9 @@ Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
-with a bounded number of probes. Crashes keep the last logged commands.
+with a bounded number of probes. On crashes the watchdog copies the input, replays the trace and tries
+shorter sequences ending with the same command. Timeouts keep the trace
+and are replayed only within the remaining batch budget.
 
 Use the differential script on a sequence of headless actions with cached
 unedited MSCX baselines. It reuses `compare-edits.sh` and its extension and
@@ -38,9 +40,13 @@ actions and driver-only commands need the in-process runner.
 The inventory describes musical content and links. It intentionally ignores
 generated layout items and display copies of multimeasure rests. The driver
 compares undo and redo with deterministic project snapshots and separately
-checks archive readback. It compares linked notes in concert pitch.
+checks archive readback. It compares linked notes in concert pitch and checks slurs by both
+anchors. Track permissions follow linked staves and the voice mapping of
+each part. Voice exchanges must move each master attack to its destination.
+A new XML difference fails the sequence even if every later step passes.
+The runner continues after that difference to check for lost content.
 
-This is a report-only tool. Inspect the original and reduced scripts before
+The default is report-only. Inspect the original and reduced scripts before
 classifying an unexpected change. A legitimate notation rewrite or a
 difference already present in an older seed can affect the verdict.
 
@@ -59,3 +65,19 @@ reopens with matching playback. That finding needs manual confirmation.
 The comparison follows the playing member of each selected link group.
 It matches sustain events by part and instrument lane, so dropping an
 earlier instrument can change the MIDI channel without changing the result.
+
+
+## Filing verified failures
+
+Use `--file BOARD` only when filing is enabled. The existing Markdown
+board must have numbered owner headings. The runner checks for an existing
+marker for the action and violation kind across the whole board, including
+closed items, and adds a single task to the owner's section. It copies
+the reduced pair under `out/edittest/filed` so another run with the same
+seed can reuse the numbered folder. Keep those files while tasks are open.
+The runner leaves the board uncommitted.
+
+Unverified failures, plain refusals and XML drift stay in the batch output
+for manual review. A crash must repeat on replay with the same exit status
+before filing. Test this flow against a temporary board with
+`python3 -IB tools/edittest/test_batch.py`.
