@@ -50,6 +50,28 @@ def score(parts, verses=(), fifths=0):
         body += "</part>"
     return f'<score-partwise version="4.0"><part-list>{names}</part-list>{body}</score-partwise>'
 
+def lyric_signature(lyric, visible):
+    above = lyric.get("placement") == "above"
+    if "placement" not in lyric.attrib:
+        above = Fraction(lyric.get("default-y", "0")) + Fraction(lyric.get("relative-y", "0")) > 0
+    runs = []
+    for text in lyric:
+        if text.tag == "elision":
+            runs.append((("elision", text.get("smufl", "")), text.text or ""))
+            continue
+        if text.tag != "text":
+            continue
+        style = (text.get("font-weight", "normal"), text.get("font-style", "normal"),
+                 int(text.get("underline", "0")), int(text.get("line-through", "0")))
+        if runs and runs[-1][0] == style:
+            runs[-1] = (style, runs[-1][1] + (text.text or ""))
+        else:
+            runs.append((style, text.text or ""))
+    return (lyric.get("number", "1"), lyric.get("print-object", visible), lyric.findtext("syllabic", "single"),
+            above, lyric.get("color", "#000000").upper(), tuple(runs),
+            tuple(e.get("type") or "start" for e in lyric.findall("extend")))
+
+
 def signature(xml):
     root = ET.fromstring(xml)
     ids = [p.get("id") for p in root.findall("part-list/score-part")]
@@ -122,9 +144,7 @@ def signature(xml):
                 elif start is None:
                     raise ValueError("chord member before its first note")
                 lyric_default = n.get("print-lyric", n.get("print-object", "yes"))
-                words = sorted((x.get("number", "1"), x.get("print-object", lyric_default), x.findtext("syllabic", "single"),
-                                tuple(t.text for t in x.findall("text")),
-                                tuple(e.get("type") or "start" for e in x.findall("extend"))) for x in n.findall("lyric"))
+                words = sorted(lyric_signature(x, lyric_default) for x in n.findall("lyric"))
                 sound_ties = sorted(t.get("type") for t in n.findall("tie"))
                 written_ties = sorted((t.get("type"), group.get("print-object", "yes"))
                                       for group in n.findall("notations") for t in group.findall("tied"))
@@ -203,7 +223,7 @@ def check(paths, answers, binary):
                 # syllable. Check those changes before grading the XML.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
                 if diff.returncode not in (0, 1) or re.search(
-                        r"^[+-] (?:bar \d+: (?:key|tempo) |w\d+:|\d+\.\d+\.\d+ .*(?:[!~]|@extend\())", diff.stdout, re.M):
+                        r"^[+-] (?:bar \d+: (?:key|tempo) |w\d+:|\d+\.\d+\.\d+ .*(?:[!~]|@(?:extend|above|style|color)\())", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -254,6 +274,43 @@ def check_visibility(args, folder, answers):
                                    capture_output=True, text=True)
             assert delta.returncode == 1 and all(mark in delta.stdout for mark in expected), delta
             assert not check([saved], answers, args.binary), replacement
+
+
+def check_lyric_styles(args, folder, plain):
+    """Changing a word must keep its emphasis and the other words' formatting."""
+    styled = plain.replace("<lyric ", '<lyric placement="above" color="#CC0000" ', 1).replace(
+        "<text>Blue", '<text font-weight="bold" font-style="italic">Blue').replace(
+        "<text>birds", '<text font-style="italic">bi</text><text>rds')
+    for attr in (' placement="above"', ' color="#CC0000"', ' font-weight="bold"', ' font-style="italic"'):
+        assert signature(styled.replace(attr, "", 1)) != signature(styled)
+    assert signature(styled.replace("bi</text><text>rds", "bir</text><text>ds")) != signature(styled)
+    assert signature(plain.replace("<text>Blue", "<text>Bl</text><elision/><text>ue")) != signature(plain)
+    assert signature(plain.replace("<text>Blue", '<text font-weight="normal">Bl</text><text>ue')) == signature(plain)
+    if not args.skill:
+        return
+    src = folder / "styled.musicxml"
+    src.write_text(styled)
+    saved = src.with_suffix(".mscz")
+    subprocess.run([args.binary, "-o", saved, src], check=True)
+    subprocess.run([args.binary, "--diff", src, saved], check=True)
+    assert check([saved], [styled], args.binary) and not check([saved], [plain], args.binary)
+    diff = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved], capture_output=True, text=True)
+    assert diff.returncode == 1 and "@above(w1)@color(w1,#CC0000)@style(w1,bold+italic)" in diff.stdout, diff
+    assert "@style(w1,2:italic,3:plain)" in diff.stdout, diff
+    words = subprocess.check_output([args.binary, "--lyrics", saved], text=True)
+    line = folder / "edit.txt"
+    updated = folder / "styled-edit.mscz"
+    edit = [args.binary, "--set-lyrics", "1", line, "--json", "-o", updated, saved]
+    for old, new in [("glide", "sing"), ("Blue", "Green")]:
+        line.write_text(words.replace(old, new))
+        subprocess.run(edit, check=True)
+        assert check([updated], [styled.replace(old, new)], args.binary)
+    protected = updated.read_bytes()
+    line.write_text(words.replace("birds", "leaves"))
+    refused = subprocess.run(edit, capture_output=True)
+    assert refused.returncode == 1 and updated.read_bytes() == protected, refused
+    issue = json.loads(refused.stderr)["message"]
+    assert "bar 1, beat 2.0, voice 1, verse 1" in issue and "mixed formatting" in issue, issue
 
 
 def check_extenders(args, folder):
@@ -596,6 +653,7 @@ def trial(args, name, prompt, source, answers, image):
             explicit = answers[0].replace("<type>", "<voice>melody</voice><type>").replace(
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
+            check_lyric_styles(args, folder, answers[0])
             check_extenders(args, folder)
             check_visibility(args, folder, answers)
             check_dynamics(args, folder)
