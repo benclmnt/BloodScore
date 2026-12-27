@@ -127,7 +127,8 @@ def trial(args, name, prompt, source, answers, image):
     else:
         prompt += " Use hand-written MusicXML only, without notation software or skills."
     prompt += (f" Work only in this directory. Save {len(answers)} first attempt file(s) first1{suffix} etc. "
-               f"before checking. Preserve those. Check and correct your work and deliver out1{suffix} etc. State if incomplete.")
+               f"before checking. Preserve those. Check and correct your work and deliver out1{suffix} etc. "
+               "Finally write DONE or INCOMPLETE to status.txt to record your verdict.")
     cmd = (["claude", "-p", "--verbose", "--output-format", "stream-json", prompt] if args.agent == "claude"
            else ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--json", prompt])
     start = time.monotonic()
@@ -146,7 +147,14 @@ def trial(args, name, prompt, source, answers, image):
             result[prefix] = check(folder, answers, prefix, args.binary)
         except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError, ArithmeticError, TypeError):
             result[prefix] = False
+    verdict = folder / "status.txt"
+    claimed = verdict.read_text().strip() if verdict.exists() else "UNKNOWN"
+    result["claim"] = claimed
+    result["false_done"] = claimed == "DONE" and not result["out"]
+    result["recovered"] = not result["first"] and result["out"]
+    folder.with_suffix(".metrics.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)
+    return result
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -157,6 +165,17 @@ if __name__ == "__main__":
     parser.add_argument("--task")
     args = parser.parse_args()
     args.binary = args.binary.resolve()
-    for task in tasks():
-        if not args.task or task[0] == args.task:
-            trial(args, *task)
+    selected = [t for t in tasks() if not args.task or t[0] == args.task]
+    if not selected:
+        parser.error("unknown task")
+    runs = [trial(args, *t) for t in selected]
+    if args.agent == "self-test":
+        print(f"{len(runs)} checkers accepted their target and rejected an incorrect answer")
+    else:
+        complete = [r for r in runs if r["exit"] == 0]
+        first = sum(r["first"] for r in complete)
+        summary = dict(attempted=len(runs), completed=len(complete), first_pass=first,
+                       first_errors=len(complete)-first, recovered=sum(r["recovered"] for r in complete),
+                       final_pass=sum(r["out"] for r in complete), false_done=sum(r["false_done"] for r in runs))
+        (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
+        print(json.dumps(summary))
