@@ -8,12 +8,13 @@ priv fn kept_track(cut: ms_mscx.Cut, tr: u64) -> bool {
     staff >= cut.staff && staff < cut.staff_end && cut.voices[tr % ms_score.VOICES]
 }
 
-fn crosses_dynamics(s: ms_score.Score, cut: ms_mscx.Cut) -> bool {
-    let (first, last) = cut.bars(s)
-    if !first.ok() || !last.ok() { return false }
+// PlaybackContext::updateDynamicMap and CompatMidiRender::fillScoreVelocities
+// are independent. A muted mark changes only MIDI. If it follows a playing
+// mark, carry that subtype with the muted mark's resolved velocity.
+fn selection_levels(s: ms_score.Score, cut: ms_mscx.Cut, first: ms_score.ItemId, end: ms_score.Fraction, velocities: [i32], test_mode: bool) -> Vec<ms_mscx.CutLevel> fails { Failure } {
     let start = s.measure(first).tick
-    let end = s.measure(last).tick.add(s.measure(last).ticks)
-    let inherited = Vec.filled(s.ntracks(), false)
+    let pending = Vec.filled(s.ntracks(), false)
+    let tail = Vec.filled(s.ntracks(), ms_score.FRACTION_ZERO)
     for id in s.spanners {
         if s.kind(id) != .Hairpin { continue }
         let sp = s.spanner(id)
@@ -21,11 +22,14 @@ fn crosses_dynamics(s: ms_score.Score, cut: ms_mscx.Cut) -> bool {
         let (lo, hi) = ms_midi.affected(s, id)
         for tr in lo..hi {
             if !kept_track(cut, tr) { continue }
-            if sp.tick2() <= start { inherited[tr] = true }
-            else if sp.tick < start || sp.tick2() > end || sp.tick2() == end && end < s.end_tick() { return true }
+            if sp.tick2() <= start {
+                pending[tr] = true
+                tail[tr] = std.num.max(tail[tr], sp.tick2())
+            } else if sp.tick < start || sp.tick2() > end || sp.tick2() == end && end < s.end_tick() { fail Failure.UnsafeDynamics }
         }
     }
-    if start.is_zero() { return false }
+    if start.is_zero() { return [] }
+    let marks = Vec.filled(s.ntracks(), ms_score.NO_ITEM)
     for m in s.measures {
         if s.kind(m) != .Measure { continue }
         let seg = s.measure(m).first_seg
@@ -34,9 +38,23 @@ fn crosses_dynamics(s: ms_score.Score, cut: ms_mscx.Cut) -> bool {
             while id.ok() {
                 if s.kind(id) == .Dynamic && !s.is_generated(id) {
                     let (lo, hi) = ms_midi.affected(s, id)
+                    let ty = ms_score.DynamicType.at(s.item(id).sub.to_u64()) ?? .Other
+                    let play = s.get_bool(id, .Play)
                     let before = s.tick(seg) < start
-                    if before || s.get_bool(id, .Play) && s.dynamic_velocity(id) > 0 {
-                        for tr in lo..hi { if kept_track(cut, tr) { inherited[tr] = before } }
+                    let steady = ty >= .Pppppp && ty <= .Ffffff && s.dynamic_change(id) == 0
+                    for tr in lo..hi {
+                        if !kept_track(cut, tr) || s.tick(seg) < tail[tr] { continue }
+                        let prior = marks[tr]
+                        let active = prior.ok() && s.get_bool(prior, .Play)
+                        if play && steady {
+                            // At a shared tick the narrower scope wins for
+                            // playback, even if MIDI uses the later mark.
+                            if active && s.tick(prior) == s.tick(seg) && s.voice_assignment(prior).index() > s.voice_assignment(id).index() { continue }
+                            marks[tr] = id
+                            pending[tr] = false
+                        } else if !play && steady && before {
+                            if !active { marks[tr] = id }
+                        } else if before || active { pending[tr] = true }
                     }
                 }
                 id = s.next(id)
@@ -45,5 +63,14 @@ fn crosses_dynamics(s: ms_score.Score, cut: ms_mscx.Cut) -> bool {
         }
         if m == first { break }
     }
-    inherited.contains(true)
+    if pending.contains(true) { fail Failure.UnsafeDynamics }
+    let levels = Vec.filled(s.ntracks(), ms_mscx.CutLevel {})
+    for tr in 0..levels.len() {
+        if !kept_track(cut, tr) || velocities[tr] == 0 { continue }
+        let id = marks[tr]
+        if test_mode || !id.ok() { fail Failure.UnsafeDynamics }
+        let ty = ms_score.DynamicType.at(s.item(id).sub.to_u64()) ?? .Other
+        levels[tr] = ms_mscx.CutLevel { ty, play: s.get_bool(id, .Play), velocity: velocities[tr] }
+    }
+    move levels
 }
