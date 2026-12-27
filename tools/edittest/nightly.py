@@ -23,6 +23,9 @@ def stages(args):
     sample = [str(args.seed), str(args.count)]
     yield "destinations", [sys.executable, "-IB", Path(__file__).with_name("destinations.py")]
     yield "mix", [sys.executable, "-IB", Path(__file__).with_name("mix.py")]
+    # Only Studio applies the element checkboxes. Run its real Save
+    # Selection against the fixture scores without launching a window.
+    yield "filters", ["blood", "test", "app/studio/save_selection_tests.blood"]
     yield "regress", [*runner, "--regress"]
     yield "edit", [*runner, *sample]
     yield "layout", [*runner, "--layout", *sample]
@@ -47,8 +50,10 @@ def main():
             # plain.py can retry a failed batch on smaller groups.
             env["EDITTEST_MSCORE"] = env["MSCORE"]
             env["MSCORE"] = str(Path(__file__).with_name("oracle.sh"))
+        if name == "filters":
+            env["STUDIO_SCORES"] = str(Path(env["REFERENCE"]).resolve() / "src/vtest/scores")
         print(f"BEGIN {name}", flush=True)
-        code = subprocess.run(command, env=env).returncode
+        code = subprocess.run(command, env=env, cwd=ROOT if name == "filters" else None).returncode
         print(f"END {name} exit {code}", flush=True)
         # A refusal with a reference output is 'missing' in plain.py.
         # Don't let a later clean batch erase this or a budget timeout.

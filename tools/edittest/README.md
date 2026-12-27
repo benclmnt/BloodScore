@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime`, `tempo` and `transpose`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose` and `drums`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -88,6 +88,19 @@ through the verified writer, omitting the archive thumbnail. It reopens
 each published file and compares the written key, pitch, spelling and
 visible accidental at each attack against the original import. The
 report includes the generated MIDI or MusicXML for direct CLI testing.
+
+## Drum fills
+
+`case proof-drums 49 480 81` plays a hi-hat, a tom and a crash on
+channel 10. Use 42 instead of 49 to end on the hi-hat again. The other
+numbers are the MIDI division (480, 960 or 1440 ticks per quarter) and
+first velocity (1 through 114). The `drums` theme varies all three.
+
+The driver imports the generated MIDI and uses the same verified saves
+as the transposition check. After reopening each file it exports MIDI
+and checks all three attacks against MuseScore's timing of 240, 280 and
+320 ticks at 480 ticks per quarter. Pitch, channel and velocity must
+also match. A reduced failure retains the original MIDI input.
 
 ## Selection scripts
 
@@ -268,8 +281,8 @@ Written rests and rests inside tuplets are checked individually.
 
 Run `tools/edittest.sh --nightly` with Python 3.12 or later. This is a
 report-only command for a scheduler. It runs normal verified conversions,
-the destination and audio checks, the regression list, a fresh edit sample
-and a layout sample in sequence. It finishes all six stages and returns a nonzero exit status
+the destination and audio checks, Studio selection tests, the regression
+list, a fresh edit sample and a layout sample in sequence. It finishes all seven stages and returns a nonzero exit status
 if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
 samples and each batch's time limit. The conversion stage runs to completion.
 
@@ -286,6 +299,13 @@ BSCORE="$PWD/app/bscore/bscore" tools/edittest.sh --plain 'src/src/importexport/
 ```
 
 Omit `BSCORE` to build the current checkout first.
+
+The Studio stage runs the Save Selection tests without opening a window.
+It sets `STUDIO_SCORES` so the real scores are exercised. The reopened
+selection from `dynamics2ndVoice.mscz` must respect both the Voice 2 and
+Dynamics checkboxes. The one from `mmrest-10.mscx` must omit chord
+symbols even while multimeasure rests are displayed. Run this stage alone
+with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood`.
 
 The nightly destination checks run the CLI against temporary copies of
 an unpacked four-part project. Metadata and track reports must leave

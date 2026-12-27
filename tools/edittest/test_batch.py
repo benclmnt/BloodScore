@@ -38,8 +38,8 @@ class Tests(unittest.TestCase):
         self.score = self.case / "score.mscx"
         self.score.write_text("seed")
 
-    def finding(self, detail, verified=True):
-        key = "undo " + " ".join(detail.split()[:3])
+    def finding(self, detail, verified=True, action="undo"):
+        key = action + " " + " ".join(detail.split()[:3])
         (self.case / "report.txt").write_text(
             f"{key}\n{detail}\nsource input\nverified {str(verified).lower()}\n"
             "blood run edittest.main -- --replay repro.edit score.mscx\n")
@@ -48,15 +48,18 @@ class Tests(unittest.TestCase):
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0)]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0)]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, audio, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, audio, filters, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
         self.assertIn("big/*.musicxml", plain)
         self.assertEqual(paths[-1].name, "destinations.py")
         self.assertEqual(audio[-1].name, "mix.py")
+        self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood"])
+        self.assertEqual(Path(run.call_args_list[3].kwargs["env"]["STUDIO_SCORES"]),
+                         Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
@@ -124,6 +127,11 @@ class Tests(unittest.TestCase):
             Reports().add(self.finding("reopen lost Note"))
         self.assertEqual(self.board.read_bytes(), before)
         self.assertIn("DATA LOSS", out.getvalue())
+
+    def test_drum_loss_distinguishes_import_from_save(self):
+        for phase, owner in (("import", 7), ("reopen mscz", 2)):
+            item = self.finding(f"{phase} changed score drum count 3 -> 2", action="proof-drums")
+            self.assertEqual(item.owner, owner)
 
     def test_owner_and_deduplication_across_processes(self):
         for detail in ["reopen lost Note at 1", "reopen lost Note at 2",

@@ -56,6 +56,8 @@ def edit_finding(folder):
         return None
     action = key.split()[0]
     owner = 2 if detail.startswith(("reopen ", "selection ")) else 8
+    if action == "proof-drums" and detail.startswith("import "):
+        owner = 7
     # Reports use checkout-relative paths. Other checkouts need to be
     # able to replay the exact reduced pair from the producing tree.
     score = folder / Path(shlex.split(lines[-1])[-1]).name
