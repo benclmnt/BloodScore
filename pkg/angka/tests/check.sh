@@ -144,6 +144,24 @@ grep -Fq 'slurs.angka:5:3: bar 2: expected music at beat 1' "$tmp/diagnostic"
 grep -Fq 'slurs.angka:6:3: bar 3: slur starting on 3 overlaps the slur from 3 in bar 2' "$tmp/diagnostic"
 grep -Fq 'slurs.angka:7:7: bar 4: unfinished slur from 4' "$tmp/diagnostic"
 
+# Retain just the visible arcs on three hidden digits. The tie into
+# bar 3 removes an attack. The stray slur end cannot hide a later tie.
+printf 'do = c\n3 ketuk\n| 1 [2(?] 3 |\n| 4) 5 [6?~] |\n| 2 3 4 |\nw1: Pa-gi ku\n| 1 [2?)] 3~ |\n| 3^ 4 5 |\n' > "$tmp/arcs.angka"
+status=0
+"$bin" --lyrics-check "$tmp/arcs.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'arcs.angka:' "$tmp/diagnostic")" -eq 6
+grep -Fq 'arcs.angka:3:8: bar 1: expected music at beat 2, subdivision 2/2' "$tmp/diagnostic"
+grep -Fq 'arcs.angka:4:10: bar 2: expected music at beat 3, subdivision 2/2' "$tmp/diagnostic"
+grep -Fq 'arcs.angka:6:11: bar 3, verse 1: 2 sung notes, 3 slots' "$tmp/diagnostic"
+grep -Fq 'arcs.angka:7:7: bar 4: slur ending on ? has no start' "$tmp/diagnostic"
+grep -Fq 'arcs.angka:8:3: bar 5: tie from 3 in bar 4 to 3^' "$tmp/diagnostic"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/arcs.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A marking outside the transcription format must survive in the native
 # score. Do not overwrite a transcription with a lossy approximation.
 "$bin" -o "$tmp/original.mscx" "$root/pkg/angka/tests/pagi.angka"

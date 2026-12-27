@@ -55,7 +55,21 @@ fn tonic(name: str) -> i32 {
 // A gap may hide either end of an arc. The next digit settles a tie,
 // but a slur stays unknown until its next visible start or stop.
 @derive(Copy)
-priv enum ArcState { Unknown, Clear, Open(Tone, u64, u64) }
+priv enum ArcState { Unknown, Clear, Open(Endpoint) }
+
+// A visible arc may have an unreadable digit at its tip. Keep its
+// location for diagnostics without putting a guessed pitch in a bar.
+@derive(Copy)
+priv struct Endpoint {
+    line: u64
+    column: u64
+    bar: u64
+    mark: Option<ms_score.NumberMark>
+}
+
+priv fn Endpoint.digit(e: Endpoint) -> str {
+    if e.mark is .Some(m) { digit_text(m) } else { "?" }
+}
 
 priv struct Pending {
     tie: ArcState = .Clear
@@ -69,6 +83,7 @@ priv struct BeatReader {
     scale: ms_score.NumberedScale
     pending: Pending
     gap: bool = false
+    attacks: Attacks = .Known
 }
 
 priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, mut bar: Bar, mut issues: Vec<Problem>) fails { Problem } {
@@ -81,20 +96,6 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         r.read(text, mut pos, size / 2, mut bar, mut issues)?
         r.read(text, mut pos, size / 2, mut bar, mut issues)?
         if pos >= text.len() || text.byte(pos) != ']' { fail problem(line, pos + 1, "expected ] after two subdivisions") }
-        pos += 1
-        return
-    }
-    if text.byte(pos) == '?' {
-        // End the visible run here, even inside nested duration lines.
-        // A gap fills just this slot and never produces a tone.
-        let _ = r.check_arcs(mut bar, mut issues)
-        let beat = bar.length / BEAT + 1
-        let part = if size == BEAT { "" } else { ", subdivision ${bar.length % BEAT / size + 1}/${BEAT / size}" }
-        issues.push(problem(line, column, "bar ${r.number}: expected music at beat $beat$part, found ?"))
-        r.pending = Pending.gap()
-        r.gap = true
-        bar.tones.clear()
-        bar.length += size
         pos += 1
         return
     }
@@ -112,13 +113,15 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         t.start = true
         pos += 1
     }
-    if pos >= text.len() || text.byte(pos) < '0' || text.byte(pos) > '7' {
+    let digit_column = pos + 1
+    let hidden = pos < text.len() && text.byte(pos) == '?'
+    if !hidden && (pos >= text.len() || text.byte(pos) < '0' || text.byte(pos) > '7') {
         fail problem(line, pos + 1, "expected 0–7, a continuation dot or a beat group")
     }
-    let degree = text.byte(pos).to_i32() - 48
+    let mark = ms_score.NumberMark {}
+    if !hidden { mark.digit = text.byte(pos).to_i32() - 48 }
     pos += 1
-    if degree != 0 {
-        let mark = ms_score.NumberMark { digit: degree }
+    if !hidden && mark.digit != 0 {
         if pos < text.len() && (text.byte(pos) == '/' || text.byte(pos) == '\\') {
             mark.alter = if text.byte(pos) == '/' { 1 } else { -1 }
             pos += 1
@@ -134,6 +137,8 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         let .Some((pitch, tpc)) = r.scale.resolve(mark) else { fail problem(line, column, "pitch outside the score range") }
         t.pitch = pitch
         t.tpc = tpc
+    }
+    if hidden || mark.digit != 0 {
         if pos < text.len() && text.byte(pos) == ')' {
             t.stop = true
             pos += 1
@@ -147,7 +152,20 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         t.breath = true
         pos += 1
     }
-    bar.tones.push(t)
+    if hidden {
+        let beat = bar.length / BEAT + 1
+        let part = if size == BEAT { "" } else { ", subdivision ${bar.length % BEAT / size + 1}/${BEAT / size}" }
+        issues.push(problem(line, digit_column, "bar ${r.number}: expected music at beat $beat$part, found ?"))
+        r.gap = true
+        bar.tones.clear()
+    }
+    if hidden && !t.start && !t.stop && !t.tie && !t.breath {
+        r.pending = Pending.gap()
+    } else {
+        let point = Endpoint { line, column, bar: r.number, mark: if hidden { .None } else { .Some(mark) } }
+        r.check_arcs(point, mut t, mut issues)
+        if !hidden { bar.tones.push(t) }
+    }
     bar.length += size
 }
 
@@ -169,10 +187,9 @@ priv fn read_bar(text: str, line: u64, key: i32, beats: i32, refrain: bool, numb
         if pos == text.len() { break }
         if text[pos..] == "|" || text[pos..] == ":|" {
             if b.length == 0 { fail problem(line, pos + 1, "empty bar") }
-            let attacks = reader.check_arcs(mut b, mut issues)
             pending = move reader.pending
             if reader.gap { return .None }
-            return .Some((move b, attacks))
+            return .Some((move b, reader.attacks))
         }
         if b.length >= beats * BEAT { fail problem(line, pos + 1, "too many beats in the bar") }
         reader.read(text, mut pos, BEAT, mut b, mut issues)?
@@ -199,43 +216,37 @@ priv fn can_hold(previous: [Bar], verse: u64, resumed: bool) -> bool {
     resumed
 }
 
-priv fn Tone.digit(t: Tone, scale: ms_score.NumberedScale) -> str {
-    if t.pitch < 0 { return "0" }
-    digit_text(scale.mark(t.pitch, t.tpc))
-}
-
-// Only a matching tie can remove an attack. If the marks disagree,
-// report both ends before checking any syllable counts for this bar.
-priv fn BeatReader.check_arcs(mut r: BeatReader, mut b: Bar, mut issues: Vec<Problem>) -> Attacks {
-    let number = r.number
-    let attacks = Attacks.Known
-    for t in mut b.tones {
-        // On a shared endpoint, close the first slur before opening
-        // the next. Slurs never remove an attack from the lyric row.
-        if t.stop {
-            if r.pending.slur is .Clear {
-                issues.push(problem(b.line, t.column, "bar $number: slur ending on ${t.digit(r.scale)} has no start"))
-            }
-            r.pending.slur = .Clear
+// Check each endpoint as it is read. A marked gap stands for just one
+// pitched note. Its arcs still constrain the visible notes on either side.
+priv fn BeatReader.check_arcs(mut r: BeatReader, point: Endpoint, mut t: Tone, mut issues: Vec<Problem>) {
+    let number = point.bar
+    // Adjacent slurs may share a note.
+    if t.stop {
+        if r.pending.slur is .Clear {
+            issues.push(problem(point.line, point.column, "bar $number: slur ending on ${point.digit()} has no start"))
         }
-        if t.start {
-            if r.pending.slur is .Open(from, _, source) {
-                issues.push(problem(b.line, t.column, "bar $number: slur starting on ${t.digit(r.scale)} overlaps the slur from ${from.digit(r.scale)} in bar $source"))
-            }
-            r.pending.slur = .Open(t, b.line, number)
-        }
-        if r.pending.tie is .Unknown && t.pitch >= 0 { attacks = .PossibleTie(.None) }
-        if r.pending.tie is .Open(from, _, source) {
-            if from.pitch == t.pitch && from.tpc == t.tpc {
-                t.tied = true
-            } else {
-                issues.push(problem(b.line, t.column, "bar $number: tie from ${from.digit(r.scale)} in bar $source to ${t.digit(r.scale)} must join the same written pitch"))
-                attacks = .Disputed
-            }
-        }
-        r.pending.tie = if t.tie { .Open(t, b.line, number) } else { .Clear }
+        r.pending.slur = .Clear
     }
-    attacks
+    if t.start {
+        if r.pending.slur is .Open(from) {
+            issues.push(problem(point.line, point.column, "bar $number: slur starting on ${point.digit()} overlaps the slur from ${from.digit()} in bar ${from.bar}"))
+        }
+        r.pending.slur = .Open(point)
+    }
+    let rest = point.mark is .Some(m) && m.digit == 0
+    if r.pending.tie is .Unknown && !rest { r.attacks = .PossibleTie(.None) }
+    if r.pending.tie is .Open(from) {
+        if rest || (from.mark.is_some() && point.mark.is_some() && from.mark != point.mark) {
+            issues.push(problem(point.line, point.column, "bar $number: tie from ${from.digit()} in bar ${from.bar} to ${point.digit()} must join the same written pitch"))
+            r.attacks = .Disputed
+        } else {
+            t.tied = true
+            // In 1~ ?~ 2 both ties are visible. The last digit must
+            // still agree with the first, even across several bars.
+            if t.tie && point.mark.is_none() && from.mark.is_some() { return }
+        }
+    }
+    r.pending.tie = if t.tie { .Open(point) } else { .Clear }
 }
 
 // All aligned rows must fit the same reading. Keep just a verse number
@@ -349,9 +360,8 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
         } else { fail problem(line, 1, "unexpected line or duplicate header") }
     }
     for (kind, state) in [("tie", pending.tie), ("slur", pending.slur)] {
-        if state is .Open(t, source_line, source) {
-            let scale = ms_score.NumberedScale.new(h.key, false)
-            issues.push(problem(source_line, t.column, "bar $source: unfinished $kind from ${t.digit(scale)}"))
+        if state is .Open(from) {
+            issues.push(problem(from.line, from.column, "bar ${from.bar}: unfinished $kind from ${from.digit()}"))
         }
     }
     if number == 0 || refrain { fail problem(line + 1, 1, "missing music") }
@@ -554,4 +564,37 @@ test "angka slurs can share a note across a bar line without losing either arc" 
     let text = "do = f\n2/4\n\n| (1 2 |\n| (3) 4) |\nw1: Pa-gi\n"
     let s = decode(text)?
     assert notation(s)? == text
+}
+
+test "angka a visible tie from an unreadable note still removes an attack" {
+    let text = "do = c\n3/4\n| 1 [2?~] . |\n| 4~ 4 5 |\nw1: La la\nw2: La\n| 1 2 3 |\nw2: _ la la\n"
+    let .Err(errors) = try decode(text) else { return assert false }
+    assert errors.issues.len() == 2
+    assert errors.issues[0].column == 7 && errors.issues[0].message.starts_with("bar 1: expected music at beat 2, subdivision 2/2")
+    assert errors.issues[1].line == 5 && errors.issues[1].message.starts_with("bar 2, verse 1: 1 sung notes, 2 slots")
+}
+
+test "angka marked gaps keep tie chains but bare gaps break the evidence" {
+    for (end, n) in [("4/", 1u64), ("4", 2), ("4/^", 2), ("0", 2)] {
+        let .Err(errors) = try decode("do = bes\n2/4\n| 1 4/~ |\n| ?~ . |\n| $end 5 |\n") else { return assert false }
+        assert errors.issues.len() == n
+        if n == 2 { assert errors.issues[1].message.starts_with("bar 3: tie from 4/ in bar 1 to $end") }
+    }
+    let .Err(errors) = try decode("do = c\n2/4\n| 1~ ? |\n| 2 ?~ |\n| 0 ?~ |\n") else { return assert false }
+    assert errors.issues.len() == 5
+    assert errors.issues[2].message.starts_with("bar 3: tie from ? in bar 2 to 0")
+    assert errors.issues[4].message == "bar 3: unfinished tie from ?"
+}
+
+test "angka visible slurs meet over unreadable digits and leave later notes checkable" {
+    let text = "do = g\n2/4\n| (1 [2(?)] |\n| ?)' 3) |\n| (? 4~ |\n| 4^ (5 |\n"
+    let .Err(errors) = try decode(text) else { return assert false }
+    assert errors.issues.len() == 7
+    assert errors.issues[0].column == 9 && errors.issues[0].message.starts_with("bar 1: expected music")
+    assert errors.issues[1].message.starts_with("bar 2: expected music")
+    assert errors.issues[2].message == "bar 2: slur ending on 3 has no start"
+    assert errors.issues[3].message.starts_with("bar 3: expected music")
+    assert errors.issues[4].message.starts_with("bar 4: tie from 4 in bar 3 to 4^")
+    assert errors.issues[5].message == "bar 4: slur starting on 5 overlaps the slur from ? in bar 3"
+    assert errors.issues[6].message == "bar 4: unfinished slur from 5"
 }
