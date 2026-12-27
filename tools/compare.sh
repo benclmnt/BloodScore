@@ -232,7 +232,7 @@ relaxed() {
       while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] && pdf_meta "$r" "$c" || return 1
         local ta tb n; ta="$(mktemp -d)"; tb="$(mktemp -d)"
         pdftoppm -r 200 -gray "$r" "$ta/p" && pdftoppm -r 200 -gray "$c" "$tb/p" &&
-          n="$("$WT_ROOT/pyenv/bin/python" -I "$ROOT/tools/pixdiff.py" "$ta" "$tb")"; local rc=$?; rm -rf "$ta" "$tb"
+          n="$("$PYTHON" -I "$ROOT/tools/pixdiff.py" "$ta" "$tb")"; local rc=$?; rm -rf "$ta" "$tb"
         [ $rc = 0 ] && [ -n "$n" ] && [ "$n" -le "${PIXELS:-16}" ] || return 1
       done <<< "$4"
       ( FMT=drawdata; set_dirs; one "$3" ) | grep -q '^PASS' ;;

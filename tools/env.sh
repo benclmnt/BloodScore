@@ -7,6 +7,7 @@ MSCORE="${MSCORE:-$REFERENCE/MuseScore 4.app/Contents/MacOS/mscore}"
 BSCORE="${BSCORE:-$ROOT/app/bscore/bscore}"
 WT_ROOT="$(dirname "$MAIN")/muse-wt"         # worker worktrees and logs
 export PATH="$HOME/.blood/bin:$PATH"
+PYTHON="${PYTHON:-python3}"                # with numpy, for tools/pixdiff.py
 # Fetched packages live apart from the default cache, which `blood cache prune` trims (it deleted them mid-build for everyone):
 # prune only with this unset (`env -u BLOOD_PKG_CACHE blood cache prune`), so it never touches these.
 export BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/bloodscore-pkgs}"
