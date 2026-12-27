@@ -66,6 +66,7 @@ def signature(xml):
         div = 1
         measures = part.findall("measure")
         keys = {}
+        voices = {}
         beats, unit, transpose = None, None, 0
         rows.append((p, len(measures)))
         for m, measure in enumerate(measures):
@@ -94,6 +95,8 @@ def signature(xml):
                             raise ValueError("conflicting playback tempos")
                 if n.tag == "attributes":
                     div = int(n.findtext("divisions", div))
+                    if int(n.findtext("staves", "1")) != 1:
+                        rows.append(("staves", p, m, at, n.findtext("staves")))
                     for key in n.findall("key"):
                         fifths = int(key.findtext("fifths"))
                         if keys.setdefault((m, at), fifths) != fifths:
@@ -114,12 +117,17 @@ def signature(xml):
                     at += length
                 elif start is None:
                     raise ValueError("chord member before its first note")
-                words = sorted((x.get("number", "1"), x.findtext("syllabic", "single"),
+                words = sorted((x.get("number", "1"), x.get("print-object", "yes"), x.findtext("syllabic", "single"),
                                 tuple(t.text for t in x.findall("text"))) for x in n.findall("lyric"))
                 ties = sorted(t.get("type") for t in n.findall("tie") + n.findall("notations/tied"))
                 # All targets use plain quarters. A missing type lets the
                 # reader infer it, but an explicit different glyph matters.
-                written = (n.findtext("type", "quarter"), len(n.findall("dot")))
+                # Voice labels are arbitrary. A switch to another voice, even
+                # with the right sounding pitch and onset, splits the line.
+                voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
+                visible = n.get("print-object", "yes") == "yes" and n.findtext("notehead") != "none"
+                written = (n.findtext("type", "quarter"), len(n.findall("dot")),
+                           int(n.findtext("staff", "1")), voice, visible)
                 marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
                 attacks[-1][1].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
                                        n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks))
@@ -387,8 +395,17 @@ def trial(args, name, prompt, source, answers, image):
             parts[:] = reversed(parts)
             assert signature(ET.tostring(root)) != signature(answers[0])
         if name == "melody":
+            explicit = answers[0].replace("<type>", "<voice>melody</voice><type>").replace(
+                "</type>", "</type><staff>1</staff>")
+            assert signature(explicit) == signature(answers[0])
             # Unchanged pitch and word strings can still sound or read differently.
             for tag, replacement in [
+                ("<note>", '<note print-object="no">'),
+                ("<lyric ", '<lyric print-object="no" '),
+                ("</type>", "</type><notehead>none</notehead>"),
+                ("</time>", "</time><staves>2</staves>"),
+                ("</type>", "</type><staff>2</staff>"),
+                ("<type>", "<voice>2</voice><type>"),
                 ("</attributes>", "<transpose><chromatic>2</chromatic></transpose></attributes>"),
                 ('<measure number="2">', '<measure number="2"><attributes><key><fifths>1</fifths></key></attributes>'),
                 ('<measure number="2">', '<measure number="2"><sound tempo="84"/>'),
