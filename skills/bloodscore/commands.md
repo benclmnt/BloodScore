@@ -8,7 +8,9 @@
       Show concert pitches by bar, staff and voice.
     bscore check FILE [--json]
       Report problems on stderr. Exit 0 clean, 1 findings.
-    bscore --lyrics-check FILE
+    bscore --lyrics FILE [--verse N]
+      Show lyric lines with bar checkpoints.
+    bscore --lyrics-check FILE [--verse N]
       Show each sung note with its verse text and check alignment.
     bscore --diff A B [--bars A-B] [--part P]
       Show changed rows. Exit 1 for differences.

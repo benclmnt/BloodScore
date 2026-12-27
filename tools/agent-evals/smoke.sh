@@ -13,7 +13,7 @@ cat "$work/out.bstext"
 "$b" --diff "$work/in.bstext" "$work/song.mscz"
 "$b" --diff "$work/in.bstext" "$work/out.bstext"
 "$b" --lyrics-check "$work/song.mscz" > "$work/chart"
-grep -q 'w2: Soft' "$work/chart"
+grep -q '2  Soft' "$work/chart"
 "$b" --text "$work/song.mscz" --part 2 --bars 2-2 > "$work/subset"
 grep -q '^2\.2\.1 ' "$work/subset"
 if grep -q '^1\.' "$work/subset"; then exit 1; fi
