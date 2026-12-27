@@ -25,4 +25,11 @@ Run bscore check draft.bstext after each system. Resolve every mismatch against 
     bscore --lyrics-check song.mscz
     bscore --render song.mscz --bars 1-1 -o proof.png
 
+For MusicXML or an existing project, write a separate UTF-8 line per voice and verse. Include every bar, for example `w1: Pa-gi | si~kecil _ * |`. Use `-` within a word, `~` between words sharing a note, `_` for another held attack and `*` for a skip. Count a chord once. Select tracks 1, 5, 9 and 13 for the first voices of four staves. Use the latest checked file as the input for each edit.
+
+    bscore --lyrics-check song.musicxml
+    bscore --set-lyrics 1 soprano.txt --lyric-track 1 -o sung.mscz song.musicxml
+    bscore --lyrics --verse 1 --lyric-track 1 sung.mscz
+    bscore --lyrics-check sung.mscz
+
 Inspect the crop beside the original. Repeat for all systems, splitting ranges at page breaks. Check every verse, pitch, accidental, stem direction, chord, rest, tie and repeat. Update the draft, convert to a fresh file and repeat the visual check. Use bscore --diff old.mscz new.mscz to verify the scope of corrections. Flag unclear symbols and missing pages explicitly.

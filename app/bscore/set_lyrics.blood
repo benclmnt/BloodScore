@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace bscore
+
+priv fn lyric_error(args: Args, path: str, message: str, line: u64 = 0, column: u64 = 0) -> Failure needs { std.sys.Stdio } {
+    tell_problems(path, [ms_musicxml.Problem { fatal: true, line, column, message: message.clone() }], args.telling())
+    Failure.EditRefused
+}
+
+fn lyric_command(args: Args) needs { Machine, std.tasks.Tasks } fails { Failure } {
+    let edit = args.has("set-lyrics")
+    let required: u64 = if edit { 2 } else { 1 }
+    if args.positional.len() != required || edit && (!args.has("export-to") || args.has("lyrics") || args.has("lyrics-check") || args.has("verse")) {
+        fail lyric_error(args, "lyrics", "use --lyrics FILE, --lyrics-check FILE or --set-lyrics N LINEFILE -o OUT FILE")
+    }
+    let input = args.positional[required - 1]
+    let key = if edit { "set-lyrics" } else { "verse" }
+    let verse = if args.has(key) { std.num.parse_i32(args.value(key)) ?? -1 } else { 0 }
+    if args.has(key) && (verse < 1 || verse > 256) { fail lyric_error(args, input, "choose a verse from 1 to 256") }
+    if edit && (args.has("unroll-repeats") || args.has("style") || args.has("edit-script") || args.has("test-mode")) {
+        fail lyric_error(args, input, "apply other score changes separately from lyric commands")
+    }
+    let params = args.open_params()
+    let raw = read_file(input)?
+    let p = read_project(input, raw.clone(), params)?
+    if !p.score.check().is_empty() { fail Failure.InFileLoad }
+    let only: Option<u64> = if args.has("lyric-track") {
+        let t = std.num.parse_u64(args.value("lyric-track")) ?? 0
+        if t < 1 || t > p.score.ntracks() { fail lyric_error(args, input, "choose a track from 1 to ${p.score.ntracks()}") }
+        .Some(t - 1)
+    } else { .None }
+    let check = args.has("lyrics-check")
+    let proof = ms_angka.lyric_lines(p.score, verse, check, only) catch { _ => fail Failure.NotSupported }
+    if !edit {
+        write_file("", proof)?
+        if check {
+            let issues = ms_angka.lyric_issues(p.score, verse, only)
+            if !issues.is_empty() {
+                tell_problems(input, [ms_musicxml.Problem { fatal: true, message: x.clone() } for x in issues], args.telling())
+                fail Failure.EditRefused
+            }
+        }
+        return
+    }
+    let file = args.positional[0]
+    let out = args.value("export-to")
+    let format = Format.of_path(out)?
+    if is_same_file(file, out) || is_same_file(input, out) && !(format is .Mscz) {
+        fail lyric_error(args, out, "choose a separate output to keep the source file")
+    }
+    if format is .Mscx && ((is_beside_project(out) ?? true) || (is_beside_project(input) ?? true)) {
+        fail lyric_error(args, out, "save an unpacked project as .mscz to keep its parts and settings")
+    }
+    let line = (std.sys.Fs.read_text(file) catch { _ => fail lyric_error(args, file, "cannot read the UTF-8 lyric line") }).trim()
+    // An unchanged proof also preserves formatting, archive metadata and
+    // other information that plain lyric lines do not contain.
+    let same = !line.is_empty() && line == proof.trim()
+    if !same && line.contains("\n") {
+        let all = ms_angka.lyric_lines(p.score, 0, false, only) catch { _ => fail Failure.NotSupported }
+        if line != all.trim() || proof.is_empty() { fail lyric_error(args, file, "supply one verse line for one voice") }
+        same = true
+    }
+    if same && format == Format.of_path(input)? {
+        if !is_same_file(input, out) { replace_file(out, raw)? }
+        return
+    }
+    let d = with_parts(input, move p.score, params, false)?
+    let opened = bad_places(d)
+    if !same {
+        let track = only ?? (ms_angka.lyric_track(d.scores[0], verse) catch { p => fail lyric_error(args, input, p.message) })
+        let words = ms_angka.verse_words(d.scores[0], track, verse.to_u64(), line) catch { p => fail lyric_error(args, file, p.message, p.line, p.column) }
+        if words.is_empty() { fail lyric_error(args, input, "the chosen track has no attacks") }
+        replace_verse(mut d, words, verse - 1)?
+        let errors = ms_angka.lyric_issues(d.scores[0], verse, .Some(track))
+        if !errors.is_empty() { fail lyric_error(args, input, errors[0]) }
+    }
+    let options = ExportOptions { source: file_id(input) }
+    if format is .Mscz | .Mscx {
+        if format is .Mscx && !d.excerpts.is_empty() { fail lyric_error(args, out, "save as .mscz to keep the parts") }
+        prepare_open_mmrests(mut d, true)
+    }
+    let data = if format is .Mscz { encode_project(out, d, p.settings, options)? }
+        else if format is .Mscx | .Angka | .MusicXml | .Mxl { encode_score(out, score_name(input, d.scores[0].version), d.scores[0], format, options)? }
+        else { fail lyric_error(args, out, "save the edited score as .mscz, .mscx, .angka or MusicXML") }
+    let copy = read_project(out, data.clone(), params)?
+    let expected = ms_angka.lyric_lines(d.scores[0], 0, false) catch { _ => fail Failure.NotSupported }
+    let actual = ms_angka.lyric_lines(copy.score, 0, false) catch { _ => fail Failure.NotVerified }
+    if actual != expected {
+        fail lyric_error(args, out, "lyric lines changed on readback")
+    }
+    if format is .Mscz | .Mscx {
+        return put_score(d, ms_mscx.Cut {}, out, data, opened, args.telling())?
+    }
+    let loss = lost_between(d.scores[0], copy.score)
+    if !loss.is_empty() { fail lyric_error(args, out, "score changed on readback: $loss") }
+    replace_file(out, data)?
+}
+
+priv fn replace_verse(mut d: ms_score.Doc, words: [ms_angka.Word], v: i32) fails { Failure } {
+    let before = ms_edit.inventory(d)
+    let e = ms_edit.Editor.new(std.mem.replace(mut d, ms_score.Doc {}))
+    e.begin("Set lyrics")
+    // Remove skips first. Removing a syllable can shorten a preceding
+    // melisma or end a word, so set the new lengths and hyphens last.
+    for word in words {
+        let id = e.s().syllable_at(word.chord, v, .None)
+        if word.text.is_empty() && id.ok() { e.remove(id) }
+    }
+    for word in words {
+        if word.text.is_empty() { continue }
+        let id = e.s().syllable_at(word.chord, v, .None)
+        if !id.ok() { id = e.add_lyrics(word.chord, v, ms_score.plain_markup(word.text)) }
+        else if word.text != e.s().plain_text(id) { e.set(id, .Text, .Str(ms_score.plain_markup(word.text))) }
+        if e.s().get_int(id, .Syllabic) != word.kind.to_int() { e.set(id, .Syllabic, .Int(word.kind.to_int())) }
+        let old = if e.s().get(id, .LyricTicks) is .Fraction(t) { t } else { ms_score.FRACTION_ZERO }
+        if old != word.ticks { e.set(id, .LyricTicks, .Fraction(word.ticks)) }
+    }
+    e.close()
+    let contract = ms_edit.Contract { action: "set-lyrics", effect: .Verse(v) }
+    if !ms_edit.check(before, ms_edit.inventory(e.doc), contract).is_empty() { fail Failure.EditRefused }
+    for word in words {
+        let id = e.s().syllable_at(word.chord, v, .None)
+        if word.text.is_empty() {
+            if id.ok() { fail Failure.EditRefused }
+            continue
+        }
+        if !id.ok() || e.s().plain_text(id) != word.text || e.s().get_int(id, .Syllabic) != word.kind.to_int() { fail Failure.EditRefused }
+        let ticks = if e.s().get(id, .LyricTicks) is .Fraction(t) { t } else { ms_score.FRACTION_ZERO }
+        if ticks != word.ticks { fail Failure.EditRefused }
+    }
+    d = std.mem.replace(mut e.doc, ms_score.Doc {})
+}

@@ -47,7 +47,7 @@ V    Burung kecil terbang
 | `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
 | `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last. |
-| `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by a note in that bar. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
+| `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by one attack. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
 
 ```sh
@@ -60,6 +60,23 @@ app/bscore/bscore -o check.angka pkg/angka/tests/pagi.angka
 ```
 
 Compare each rendered bar with the paper using the [transcription workflow](../skills/bloodscore-transcribe/angka.md). The importer gives line and column diagnostics. Text export rebuilds the beats from the current score and checks the result on reimport. Keep the native score for material beyond the text format.
+
+## Editing one verse
+
+Use the same lyric lines for numbered and staff notation. For example, change the second verse of [Senja](../pkg/angka/tests/senja.angka) and check both verses in the saved score.
+
+```sh
+bscore --lyrics --verse 2 pkg/angka/tests/senja.angka > verse.txt
+printf 'w2: Bu-mi te-rang | a-wan * pu-tih | Laut _ pun | diam |\n' > verse.txt
+bscore --set-lyrics 2 verse.txt -o edited.mscz pkg/angka/tests/senja.angka
+bscore --lyrics-check edited.mscz
+```
+
+Write one UTF-8 line covering the voice, optionally prefixed with its verse number as above. Put a `|` between bars, including empty ones. The final checkpoint is optional. Without checkpoints only the total count can be checked. A chord counts once if any note starts there. Words and holds can cross barlines, including in `.angka` rows.
+
+For a choir use `--lyric-track N` on all three commands. Count four tracks per staff, starting at 1. The first voices of the first and second staves are 1 and 5. Without a track the editor looks for the voice with that verse, then one with other lyrics, then the only voice with attacks. A tie between candidates requires an explicit choice.
+
+The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format. A changed verse uses plain text. Keep a copy of the original for rich text and other notation beyond the lyric syntax.
 
 ## Choosing a style
 

@@ -37,3 +37,37 @@ grep -q Dolce "$tmp/marked.mscx"
 cp "$root/pkg/angka/tests/senja.angka" "$tmp/keep.angka"
 if "$bin" -o "$tmp/keep.angka" "$tmp/marked.mscz" 2>"$tmp/diagnostic"; then exit 1; fi
 cmp "$root/pkg/angka/tests/senja.angka" "$tmp/keep.angka"
+
+# A proof that hasn't been edited is also a byte-exact copy, including
+# native archive metadata and MusicXML formatting.
+for ext in angka mscz musicxml; do
+    src="$tmp/senja.$ext"
+    "$bin" --lyrics --verse 2 "$src" > "$tmp/verse"
+    "$bin" --set-lyrics 2 "$tmp/verse" -o "$tmp/same.$ext" "$src"
+    cmp "$src" "$tmp/same.$ext"
+    "$bin" --lyrics --verse 1 "$src" > "$tmp/one"
+    printf 'w2: Bu-mi te-rang | a-wan * pu-tih | Laut _ pun | diam |\n' > "$tmp/verse"
+    "$bin" --set-lyrics 2 "$tmp/verse" -o "$tmp/edit-$ext.mscz" "$src"
+    "$bin" --lyrics --verse 2 "$tmp/edit-$ext.mscz" > "$tmp/new"
+    cmp "$tmp/verse" "$tmp/new"
+    "$bin" --lyrics --verse 1 "$tmp/edit-$ext.mscz" > "$tmp/other"
+    cmp "$tmp/one" "$tmp/other"
+    "$bin" --lyrics-check "$tmp/edit-$ext.mscz" > "$tmp/chart"
+done
+"$bin" --set-lyrics 2 "$tmp/verse" -o "$tmp/edit.angka" "$tmp/senja.angka"
+"$bin" --lyrics --verse 2 "$tmp/edit.angka" > "$tmp/new"
+cmp "$tmp/verse" "$tmp/new"
+printf 'w2: Bu-mi te-rang | a-wan * pu | tih Laut _ pun | diam |\n' > "$tmp/wrong"
+cp "$tmp/senja.mscz" "$tmp/keep.mscz"
+status=0
+"$bin" --set-lyrics 2 "$tmp/wrong" -o "$tmp/keep.mscz" "$tmp/senja.mscz" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+grep -q 'bar 2, verse 2.*5 sung notes.*4 slots' "$tmp/diagnostic"
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+"$bin" --set-lyrics 2 "$tmp/verse" -o "$tmp/edit.musicxml" "$tmp/senja.musicxml"
+"$bin" --lyrics --verse 2 "$tmp/edit.musicxml" > "$tmp/new"
+cmp "$tmp/verse" "$tmp/new"
+printf 'w1: Pa- | gi te-lah da-tang | _ si-ni | Ki-ta ber-nya-nyi | de-ngan ri- | ang |\n' > "$tmp/hold"
+"$bin" --set-lyrics 1 "$tmp/hold" -o "$tmp/cross.angka" "$tmp/pagi.angka"
+"$bin" --lyrics "$tmp/cross.angka" > "$tmp/new"
+cmp "$tmp/hold" "$tmp/new"
