@@ -2276,7 +2276,8 @@ def generate(module, fonts, pack, signed):
               '            if row.0 != 0 { return row }', '        }', '    }']
     for family, block in DENSE_BLOCKS.items():
         lines.append(f'    if code >= {hex(block.start)} && code < {hex(block.stop)} {{ return dense_row({family}_engine(primary), code - {hex(block.start)}) }}')
-    lines += ['    if code >= FIRST_LEGACY_CJK && code <= LAST_LEGACY_CJK {',
+    lines += ['    if han_plane(code) { return supplementary_han(primary, code) }',
+              '    if code >= FIRST_LEGACY_CJK && code <= LAST_LEGACY_CJK {',
               '        let row = outline_row(legacy_cjk_engine(primary), code)',
               '        if row.0 != 0 { return row }', '    }']
     for i, blocks in enumerate(fallbacks.values(), first_fallback):

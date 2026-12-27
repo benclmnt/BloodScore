@@ -103,6 +103,7 @@ ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_S
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 WIDTH_FORMS = range(0xff01, 0xfff0)
 DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
+HAN_PLANES = range(0x20000, 0x40000)
 HEBREW_UI = '.SFHebrew-Regular'
 ARABIC_UI = '.SFArabic-Regular'
 KOREAN_UI = '.AppleKoreanFont-Regular'
@@ -537,6 +538,17 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             name, = {n for c, names in row.items() if c in samples for n in names}
             dense[script][name].append(i)
             selected[name].update(block)
+    # Unlike the dense BMP block, supplementary Han is sparse. Probe
+    # one supplementary scalar per PDF: 𠀾 finds the first face, 𠀡 the
+    # Hong Kong fallback where PingFang SC has a hole, and 𠔿 the
+    # Japanese fallback. Songti covers the first two but not 𠮷.
+    han_chains = defaultdict(list)
+    for code in (0x2003e, 0x20021, 0x2053f):
+        for i, row in probe(mscore, primary, ([code],), ('Lo',)):
+            name, = row[code]
+            if name not in han_chains[i]:
+                han_chains[i].append(name)
+    han_coverage = {name: set() for chain in han_chains.values() for name in chain}
     # A missing family uses the script UI face and its own cascade for
     # Common characters. Start each probe with a strong letter; requesting
     # .AppleSystemUIFont by name instead keeps punctuation on SFNS.
@@ -657,11 +669,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         paths.append((font['name'].getBestFamilyName(), '', '', file))
     instances = {}
     songti_ink = {}
+    han_only = han_coverage.keys() - selected.keys()
     for file, member, font in system_faces(Path('/System/Library/Fonts')):
         name = font['name'].getDebugName(6)
         # CoreText names the internal UI faces after the script. Their
         # CFF and units-per-em differ from the public collection members.
         name = UI_NAMES.get(name, name)
+        if name in han_coverage:
+            han_coverage[name].update(c for c in font.getBestCmap() if c in HAN_PLANES)
         if name in legacy and name.startswith('STSongti-SC-'):
             # Only the bold member draws U+E72D–E733. Leave empty
             # glyphs to spacing_index and exclude the Fxxx ligatures.
@@ -672,7 +687,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # item, including spaces, digits and music symbols.
             selected[name].update(c for c in font.getBestCmap() if unicode_script(c) == 'Zyyy'
                                   and unicodedata.category(chr(c)) not in ('Cc', 'Cf'))
-        if name not in selected:
+        if name not in selected and name not in han_only:
             continue
         if file.name == 'HelveticaNeue.ttc':
             # HarfBuzz substitutes the space glyph for covered controls
@@ -728,6 +743,17 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                     selected[name].update(selected[ps])
                     members[len(paths)] = members[index[name]]
                     paths.append((font['name'].getBestFamilyName(), 'true', '', file))
+    # Only keep rows reachable through a supported chain. In particular
+    # most of PingFang HK duplicates the preceding SC coverage.
+    han_rows = defaultdict(list)
+    for i, chain in han_chains.items():
+        if all(name in index for name in chain):
+            han_rows[tuple(chain)].append(i)
+    for chain in han_rows:
+        covered = set()
+        for name in chain:
+            selected[name].update(han_coverage[name] - covered)
+            covered.update(han_coverage[name])
     # Intersect these codes with each engine's actual cmap in text_tables.
     # Hiragino's aliases need not have their own PDF destinations.
     legacy_codes = set.union(*songti_ink.values())
@@ -743,9 +769,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Only a subset of outline faces participate in the cascade. Give
     # them dense, printable ASCII slots independent of the face ids.
     bias = ord('#')
-    slots = {name: chr(bias + i) for i, name in enumerate(sorted(index), 1)}
+    slots = {name: chr(bias + i) for i, name in enumerate(sorted(index.keys() - han_only), 1)}
     assert max(slots.values()) <= '~'
-    engines = ''.join(pack(i, 2) for i in [0, *(index[name] + 1 for name in sorted(index))])
+    engines = ''.join(pack(i, 2) for i in [0, *(index[name] + 1 for name in slots)])
     symbol_blocks = (*BLOCKS, *PUNCTUATED, *BOXED)
     rows = defaultdict(list)
     for i, options in choices.items():
@@ -844,6 +870,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             if name in index:
                 lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
         lines += ['        _ => 0', '    }', '}']
+    lines += [f'priv fn han_plane(code: u32) -> bool {{ code >= {hex(HAN_PLANES.start)} && code < {hex(HAN_PLANES.stop)} }}',
+              'priv fn supplementary_han(primary: u8, code: u32) -> (u8, u16) {', '    match primary {']
+    for chain, keys in han_rows.items():
+        lines.append('        ' + ' | '.join(map(str, keys)) + ' => {')
+        for name in chain[:-1]:
+            lines += [f'            let row = outline_row({index[name]}, code)', '            if row.0 != 0 { return row }']
+        lines += [f'            outline_row({index[chain[-1]]}, code)', '        },']
+    lines += ['        _ => (0, 0)', '    }', '}']
     lines += [f'priv const FIRST_LEGACY_CJK: u32 = {hex(min(legacy_codes))}',
               f'priv const LAST_LEGACY_CJK: u32 = {hex(max(legacy_codes))}']
     # Application fonts registered directly in PySide use its private
