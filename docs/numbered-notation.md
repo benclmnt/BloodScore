@@ -100,11 +100,11 @@ The following examples are original exercises. The pictures are the SVG checks f
 | --- | --- |
 | **Notasi angka** uses overlines, a dot for each continuation and a diagonal through an altered digit. The heading uses the Dutch name of do and the beat count, as in *Kidung Jemaat*, no. 355. See [Seni Musik, Buku Panduan Guru, kelas VI, p. 102 ff.](https://static-sc.cloudapp.web.id/content/pdf/bukuteks/kurikulum21/Seni-Musik-BG-KLS-VI.pdf#page=102) and [Notasi Angka, §2.1.5.1](https://eprints.undip.ac.id/31661/5/631m99_chapter_II.pdf#page=7). | ![Notasi angka](../pkg/layout/tests/numbered/angka.svg) |
 | **Jianpu** uses underlines, dashes for whole extra beats, augmentation dots for fractions and prefix accidentals. The header gives 1. See [Numbered musical notation, Syntax](https://en.wikipedia.org/wiki/Numbered_musical_notation#Syntax) and [jianpu-ly, input guide](https://github.com/ssb22/jianpu-ly). | ![Jianpu](../pkg/layout/tests/numbered/jianpu.svg) |
-| **Galin–Paris–Chevé** groups subdivisions above the digits and uses thick continuation dots. The French heading names the key and adds *mineur* in minor. See [R. B. Litchfield, “Chevé”, Grove](https://en.wikisource.org/wiki/A_Dictionary_of_Music_and_Musicians/Chev%C3%A9) and [Manuel général de l’instruction primaire, 1905, “Partie scolaire”, II–IV](https://education.persee.fr/doc/magen_1257-5593_1905_num_72_41_43383?pageId=T51_258). The direction of the accidental strokes follows the Indonesian examples provisionally. | ![Chevé](../pkg/layout/tests/numbered/cheve.svg) |
+| **Galin–Paris–Chevé** groups subdivisions above the digits and uses thick continuation dots. The French heading names the key and adds *mineur* in minor. See [R. B. Litchfield, “Chevé”, Grove](https://en.wikisource.org/wiki/A_Dictionary_of_Music_and_Musicians/Chev%C3%A9) and [Manuel général de l’instruction primaire, 1905, “Partie scolaire”, II–IV](https://education.persee.fr/doc/magen_1257-5593_1905_num_72_41_43383?pageId=T51_258). As in notasi angka, the rising stroke raises and the falling stroke lowers. See the description of Galin’s notation in [Lippincott’s Magazine, August 1878](https://www.cyberlibrary.org/en/books/lippincott-s-magazine-of-popular-literature-and-science-vol-22-a91fe029/chapters/7/). | ![Chevé](../pkg/layout/tests/numbered/cheve.svg) |
 
 ### Pitch and meter
 
-The seven digits run from do through si. Higher octaves add dots above and lower ones add dots below. On a shared side, the dots sit outside the duration lines. See [Octaves](https://en.wikipedia.org/wiki/Numbered_musical_notation#Octaves) and [Dasar-Dasar Musik, p. 38 ff.](https://repository.lppm.unila.ac.id/39094/1/aproval-DASAR-DASAR%20MUSIK.pdf#page=38). For an absolute octave reference BloodScore puts the undotted 1 on the written tonic letter in octave 4.
+The seven digits run from do through si. Higher octaves add dots above and lower ones add dots below. On a shared side, the dots sit outside the duration lines. See [Octaves](https://en.wikipedia.org/wiki/Numbered_musical_notation#Octaves) and [Dasar-Dasar Musik, p. 38 ff.](https://repository.lppm.unila.ac.id/39094/1/aproval-DASAR-DASAR%20MUSIK.pdf#page=38). For an absolute octave reference BloodScore puts the undotted 1 on the written tonic letter in octave 4. This agrees with [Solmisasi’s register table in C](https://github.com/seltinusjulio/solmisasi-musescore/) and [Sekitar Musik’s F major example](https://www.sekitarmusik.com/2019/07/merubah-not-angka-ke-not-balok-nada-f.html), where undotted 5 is C5. Applying the same rule to every key is an editorial choice. If the page gives only a relative register, check the resulting vocal range before rehearsal.
 
 ![Degrees and register](../pkg/layout/tests/numbered/degrees.svg)
 
@@ -130,7 +130,11 @@ A continuation dot by itself occupies a full beat in angka and Chevé. A dot ins
 
 ![Whole and fractional continuations](../pkg/layout/tests/numbered/held.svg)
 
-Zero means silence. We repeat zero for each complete quarter of rest and shorten it with the same lines as a note. This follows [Jianpu rests](https://en.wikipedia.org/wiki/Numbered_musical_notation#Musical_rest) and the isolated zero in the French description. A single symbol for a measure of silence is another convention.
+In the [rhythm exercise](../pkg/angka/tests/ritme.angka), `[12] [.3]` places 2 on the second half of the first beat. It lasts a quarter, so its second half appears as a dot under the next beat’s line. At the next level, `[[12][.3]]` does the same in sixteenths. Each pair of brackets corresponds to one line.
+
+![Off-beat continuations and rest beats](../pkg/angka/tests/ritme.svg)
+
+Zero means silence. We repeat zero for each complete quarter of rest and shorten it with the same lines as a note. See [Seni Budaya XI, §6 Tanda Diam](https://repository.bbg.ac.id/bitstream/1876/1/Senbud_Sm1_Kelas_XI_BS_press.pdf#page=58) for four zeros in succession, [Jianpu rests](https://en.wikipedia.org/wiki/Numbered_musical_notation#Musical_rest) and the isolated zero in the French description. A single symbol for a measure of silence is another convention.
 
 ![Long and short rests](../pkg/layout/tests/numbered/rests.svg)
 

@@ -20,6 +20,10 @@ for file in "$root"/pkg/angka/tests/*.angka; do
         "$bin" -T 30 -r 150 -o "$tmp/$name.$ext" "$file"
     done
     for output in "$tmp/$name-1.png" "$tmp/$name.pdf" "$tmp/$name.musicxml"; do test -s "$output"; done
+    if test -f "${file%.angka}.svg"; then
+        "$bin" -T 30 -r 200 -o "$tmp/$name.svg" "$file"
+        cmp "${file%.angka}.svg" "$tmp/$name-1.svg"
+    fi
     echo "$name passed"
 done
 printf 'do = c\n4 ketuk\n| 1 2 3 4 |\nw1: Pa-gi\n' > "$tmp/bad.angka"
@@ -71,3 +75,15 @@ printf 'w1: Pa- | gi te-lah da-tang | _ si-ni | Ki-ta ber-nya-nyi | de-ngan ri- 
 "$bin" --set-lyrics 1 "$tmp/hold" -o "$tmp/cross.angka" "$tmp/pagi.angka"
 "$bin" --lyrics "$tmp/cross.angka" > "$tmp/new"
 cmp "$tmp/hold" "$tmp/new"
+
+# A readable but wrong dot or word, and even a correct guess, cost a bar.
+proof="$root/pkg/angka/tests/proof.sh"
+"$proof" "$tmp/pagi.angka" "$tmp/pagi-read.angka" | grep -q 'bars 6/6, header exact, stanza lines 2/2'
+sed -e 's/5_/5/' -e 's/gi te-lah/gi te-luh/' -e 's/Burung/Burang/' "$tmp/pagi.angka" > "$tmp/draft.angka"
+status=0
+"$proof" "$tmp/pagi.angka" "$tmp/draft.angka" 4 > "$tmp/report" || status=$?
+test "$status" -eq 1
+grep -q 'bar 1 differs in notation' "$tmp/report"
+grep -q 'bar 2 differs in lyrics' "$tmp/report"
+grep -q 'bar 4 unverified' "$tmp/report"
+grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"

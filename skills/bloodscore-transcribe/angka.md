@@ -9,6 +9,7 @@ First inventory the title and number, key, meter, pickup, bars per system, repea
 Then transcribe one bar at a time into UTF-8 `hymn.angka`. Use the [format guide](../../docs/numbered-notation.md) and the original [example](../../pkg/angka/tests/pagi.angka). Use the Dutch spelling in the heading, e.g. `do = bes`. Preserve punctuation and case. Read pitch first, then duration, then lyrics. Count up to the printed meter after each bar.
 
 - One digit or bracket group fills a quarter. Each pair of brackets splits its slot into two equal parts. `[56]` shares one line, `[[12][34]]` shares two. Copy each rest as `0`.
+- Check the depth of the lines against the meter. Two neighboring groups `[12] [.3]` take two beats. Adding one shared outer line gives `[[12][.3]]`, just one beat. In small print a narrow gap between the lines can disappear. Count the other beats before choosing.
 - Read vertical dots separately from horizontal ones. `1^` has a high octave dot, `1_` a low one. A dot to the right is a continuation. In `5 [.6]`, 5 lasts a beat and a half. A diagonal across a digit belongs to its pitch, e.g. `4/` or `7\`. A comma high beside a digit can be a breath, written `'`.
 - For each bar, number the aligned verse rows `w1:`, `w2:` and so on. Hyphenate divided words, use `_` to hold a syllable, `*` to skip a note and `~` between words on a single note. Rests, tied continuations and prolongation dots consume no syllables. Place `Refrein` on a line before its bar. Use `V ` rows at the end for later verses printed as paragraphs, including their numbers.
 - Check that a line break hasn't turned a continuation into an attack. A duration over a bar line needs a tie. Do not invent unreadable pitches or missing text. Record the bar, beat and alternatives for each uncertain mark and request a clearer crop when necessary.
@@ -24,6 +25,19 @@ bscore -o check.angka hymn.angka
 diff -u hymn.angka check.angka
 ```
 
-Resolve each line and column diagnostic and rerender. Never use force to pass a damaged bar. Inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. Recheck standalone verses and credits character by character. Correct the text, rerender and repeat until each readable mark agrees.
+Resolve each line and column diagnostic and rerender. Never use force to pass a damaged bar. Inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. Recheck standalone verses and credits character by character. Correct the text, rerender and repeat until each readable mark agrees.
 
 Report exact bars divided by total bars, before and after correction. An uncertain mark makes its bar unverified. List each remaining discrepancy and whether glare, curvature, small print or something else obscured the evidence. Score headers and stanza lines separately. Deliver the checked text and requested outputs. A round trip checks the encoding. Only comparison with the source checks the transcription.
+
+## Measuring a trial with an answer key
+
+Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Give the reader only the photo. Keep each first reading and the corrected reading in separate files. Freeze both before revealing the original. Record unresolved bar numbers for each reading, counting a pickup as bar 1.
+
+From the repository root, score each valid draft against the original. For example, if bar 2 was unclear on the first pass, run
+
+```sh
+pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka first.angka 2
+pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka corrected.angka
+```
+
+The script compares canonical notation including the refrain label and every aligned verse by printed bar position. It reports the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. If a draft cannot parse, preserve its diagnostics and report that failure separately. Keep digital render checks separate from camera trials.
