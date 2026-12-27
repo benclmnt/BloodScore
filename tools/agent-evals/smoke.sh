@@ -108,11 +108,40 @@ code=0
 "$b" check "$work/collision.musicxml" --json 2>"$work/collision" || code=$?
 test "$code" = 1
 grep -q '"line":4,"column":3.*part A, staff 1, bar 1, beat 3.0, voice 1.*<chord/>' "$work/collision"
+# A verified output could still be missing a note dropped at import.
+# Refuse before either kind of edit can touch an existing project.
+if "$b" edit "$work/collision.musicxml" --dry-run 'transpose bars 1-1 +2' 2>"$work/preview-error"; then exit 1; fi
+grep -q 'skipped this note' "$work/preview-error"
+if "$b" edit "$work/collision.musicxml" -o "$work/protected.mscz" 'transpose bars 1-1 +2' 2>"$work/edit-error"; then exit 1; fi
+grep -q 'skipped this note' "$work/edit-error"
+cmp "$work/song.mscz" "$work/protected.mscz"
+printf 'w1: Rain |\n' > "$work/line"
+if "$b" --set-lyrics 1 "$work/line" --lyric-track 1 -o "$work/protected.mscz" "$work/collision.musicxml" 2>"$work/verse-error"; then exit 1; fi
+grep -q 'skipped this note' "$work/verse-error"
+cmp "$work/song.mscz" "$work/protected.mscz"
 sed "2s|$rest|$half|;3d;4s|<note>|<note><chord/>|" "$work/collision.musicxml" > "$work/chord.musicxml"
 "$b" check "$work/chord.musicxml" --json
 "$b" -o "$work/chord.mscz" "$work/chord.musicxml"
 "$b" --text "$work/chord.mscz" > "$work/chord"
 grep -Fxq '1.1.1 D4/2 D4+F4/2' "$work/chord"
+# One diagnostic for a gap even when the missing part spans several bars.
+cell="<part id=\"A\">$attrs$half$half</part>"
+both="<measure number=\"1\">$cell<part id=\"B\">$attrs$half$half</part></measure>"
+cat > "$work/gap.musicxml" <<EOF2
+<score-timewise><part-list><score-part id="A"/><score-part id="B"/></part-list>$both
+  <measure number="2">$cell</measure>
+  <measure number="3">$cell</measure>
+$both</score-timewise>
+EOF2
+code=0
+"$b" check "$work/gap.musicxml" --json 2>"$work/gap" || code=$?
+test "$code" = 1
+test "$(wc -l < "$work/gap")" -eq 1
+grep -q '"line":2,"column":3,"severity":"error".*part B, bar 2, beat 1.*Restore 2 measures' "$work/gap"
+sed "2,3c\\
+$both$both
+" "$work/gap.musicxml" > "$work/restored.musicxml"
+"$b" check "$work/restored.musicxml" --json
 # Optional clean corpus, one score at a time.
 for score do
     "$b" check "$score" --json
