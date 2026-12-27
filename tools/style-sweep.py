@@ -5,7 +5,7 @@
 # EX=1 takes the other enum values, SEED=x other scores. BSCORE is the program to check.
 import collections,sys,os,re,glob,json,zipfile,random,subprocess,shutil,importlib.util,hashlib
 spec=importlib.util.spec_from_file_location('dd','tools/drawdiff.py'); dd=importlib.util.module_from_spec(spec); spec.loader.exec_module(dd)
-R='reference/'
+R=(os.environ.get('REFERENCE') or os.path.join(os.path.dirname(subprocess.run(['git','rev-parse','--path-format=absolute','--git-common-dir'],capture_output=True,text=True,check=True).stdout.strip()),'reference'))+'/'
 M=R+'MuseScore 4.app/Contents/MacOS/mscore'
 V=R+'src/vtest/scores/'; F=R+'src/src/engraving/tests/all_elements_data/'
 vals=collections.defaultdict(collections.Counter)

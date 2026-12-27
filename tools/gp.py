@@ -10,7 +10,7 @@ import collections, difflib, os, subprocess, sys
 import xml.etree.ElementTree as ET
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CACHE = "reference/cache"
+CACHE = os.path.join(os.environ.get("REFERENCE") or os.path.join(os.path.dirname(subprocess.run(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"], capture_output=True, text=True, check=True).stdout.strip()), "reference"), "cache")
 # Identities, versions, and what only the reference's layout makes: beams of notes that say nothing about them, and the
 # words over hammer-ons.
 DROP = {"eid", "programVersion", "programRevision", "LastEID", "Beam", "HammerOnPullOffSegment"}
