@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+/// A multiset, independent of arena slots and insertion order. Score 0 is
+/// the master, 1..n are in excerpt order (including closed parts). Whole
+/// note fractions keep differences smaller than a MIDI tick observable.
+@derive(Copy, Eq, Ord)
+pub struct Content {
+    pub score: u32
+    pub at: ms_score.Fraction = ms_score.FRACTION_ZERO
+    pub track: u16 = ms_score.NO_TRACK
+    pub kind: ms_score.ElementType
+    pub length: ms_score.Fraction = ms_score.FRACTION_ZERO
+    pub value: u64 = 0
+    pub link: u32 = 0
+    pub repeat: bool = false
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, n: u64) -> u64 { (h ^ n) * 1099511628211 }
+
+priv fn signed_word(n: i32) -> u64 { (n.to_i64() + 2147483648).to_u64() }
+
+priv fn pair_word(a: i32, b: i32) -> u64 { (signed_word(a) << 32) | signed_word(b) }
+
+priv fn meter_word(f: ms_score.Fraction) -> u64 { pair_word(f.num, f.den) }
+
+priv fn text_word(t: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..t.len() { h = mix(h, t.byte(i).to_u64()) }
+    h
+}
+
+// Read the property chain in place. An explicit property can change its
+// position on undo, so each contributes independently of its neighbours.
+priv fn written_property(p: ms_score.Prop) -> u64 {
+    if p.styled { return 0 }
+    match p.pid {
+        .Text | .Tempo | .TempoFollowText | .Play | .JumpTo | .PlayUntil | .ContinueAt | .Label | .PlayRepeats |
+        .VoltaEnding | .Verse | .Syllabic | .Velocity | .VeloChange | .VoiceAssignment | .CapoFretPosition |
+        .DynamicType | .OttavaType | .HairpinType | .UserVelocity | .Tuning | .Gap => ()
+        _ => return 0
+    }
+    let n: u64 = match p.value {
+        .Str(t) => text_word(t)
+        .Int(x) => signed_word(x)
+        .Bool(x) => if x { 1 } else { 0 }
+        .Real(x) => x.to_bits()
+        .Ints(xs) => {
+            let h: u64 = 0
+            for x in xs { h = mix(h, signed_word(x)) }
+            h
+        }
+        _ => return 0
+    }
+    mix(mix(1, p.pid.index()), n)
+}
+
+priv fn anchor_word(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
+    if !id.ok() { return 0 }
+    let t = s.track(id) + 1
+    if s.kind(id) is .Note { mix(t, signed_word(s.note(id).pitch)) } else { t }
+}
+
+priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Content {
+    let item = s.item(id)
+    let r = Content { score, at: s.tick(id), track: item.track, kind: item.kind, link: item.link, value: item.sub.to_u64() }
+    let p = item.props.to_u64()
+    while p != 0 {
+        r.value ^= written_property(s.props[p])
+        p = s.props[p].next.to_u64()
+    }
+    if r.kind is .Measure {
+        let m = s.measure(id)
+        r.length = m.ticks
+        r.repeat = m.repeat_start || m.repeat_end || m.repeat_jump
+        r.value = mix(meter_word(m.timesig), signed_word(m.repeat_count))
+        for bit in [m.repeat_start, m.repeat_end, m.repeat_jump, m.irregular] { r.value = mix(r.value, if bit { 1 } else { 0 }) }
+        for i in 0..s.staves.len() {
+            let n = s.measure_staves[m.row.to_u64() + i].repeat_count
+            if n != 0 { r.repeat = true; r.value = mix(mix(r.value, i), n.to_u64()) }
+        }
+    } else if r.kind is .Note {
+        let n = s.note(id)
+        r.value = mix(mix(r.value, signed_word(n.pitch)), pair_word(n.tpc1, n.tpc2))
+        let c = s.parent(id)
+        if c.ok() && s.kind(c) is .Chord { r.value = mix(r.value, s.chord_rest(c).grace.index()) }
+    } else if r.kind.is_chord_rest() {
+        let c = s.chord_rest(id)
+        r.length = c.ticks
+        r.value = mix(mix(mix(r.value, c.ty.index()), c.grace.index()), c.measures.to_u64())
+        if c.tuplet.ok() { r.value = mix(r.value, meter_word(s.tuplet(c.tuplet).ratio)) }
+    } else if r.kind.is_spanner() {
+        let sp = s.spanner(id)
+        r.length = sp.ticks
+        r.value = mix(mix(mix(r.value, sp.track2.to_u64()), anchor_word(s, sp.start)), anchor_word(s, sp.end))
+    } else if r.kind is .Tuplet {
+        r.length = s.tuplet(id).ticks
+        r.value = meter_word(s.tuplet(id).ratio)
+    } else if r.kind is .Timesig {
+        let t = s.time_sigs[s.at(id)]
+        r.value = mix(meter_word(t.sig), meter_word(t.stretch))
+    } else if r.kind is .Keysig {
+        let k = s.key_sigs[s.at(id)]
+        r.value = pair_word(k.concert, k.key)
+    } else if r.kind is .Clef {
+        let c = s.clefs[s.at(id)]
+        r.value = pair_word(c.concert.to_int(), c.transposing.to_int())
+    } else if r.kind is .StaffText | .SystemText | .PlaytechAnnotation | .Capo | .StringTunings | .TripletFeel | .SoundFlag {
+        let actions: view ms_score.TextActions = s.text_actions[s.at(id)]
+        r.value = mix(r.value, signed_word(actions.capo))
+        if actions.swing is .Some(sw) { r.value = mix(r.value, pair_word(sw.unit, sw.ratio)) }
+        for name in actions.channels { r.value = mix(r.value, text_word(name)) }
+    } else if r.kind is .BarLine {
+        let ty = s.bar_lines[s.at(id)].ty
+        r.value = signed_word(ty.to_int())
+        r.repeat = ty is .StartRepeat | .EndRepeat | .EndStartRepeat
+    }
+    r
+}
+
+priv fn inventory_score(mut out: Vec<Content>, s: ms_score.Score, score: u32) {
+    out.push(Content { score, kind: .Score })
+    for part in s.parts {
+        out.push(Content { score, kind: .Part, track: (part.staff * ms_score.VOICES).to_u16(), value: mix(part.id, part.staves) })
+    }
+    for i in 0..s.staves.len() {
+        let st = s.staves[i]
+        out.push(Content { score, kind: .Staff, track: (i * ms_score.VOICES).to_u16(), value: st.id, link: st.link })
+    }
+    for i in 1..s.items.len() {
+        let id = ms_score.ItemId { raw: i.to_u32() }
+        let k = s.kind(id)
+        if k is .Invalid | .Segment | .Mmrest | .MmrestRange | .MeasureNumber | .Notedot || k.is_line_part() || k.is_chord_part() { continue }
+        if !s.alive(id) || s.is_generated(id) { continue }
+        // Only the underlying bars are music. A second copy can come
+        // and go when the user changes the multimeasure rest style.
+        let m = s.measure_of(id)
+        if m.ok() && s.measure(m).mmrest_count > 0 { continue }
+        out.push(content_of(s, id, score))
+    }
+}
+
+pub fn inventory(d: ms_score.Doc) -> Vec<Content> {
+    let size: u64 = 0
+    for i in 0..d.scores.len() {
+        if !d.is_used(i) { continue }
+        let s: view ms_score.Score = d.scores[i]
+        size += s.items.len() + s.parts.len() + s.staves.len()
+    }
+    let out = Vec.with_capacity<Content>(size)
+    inventory_score(mut out, d.scores[0], 0)
+    for i in 0..d.excerpts.len() { inventory_score(mut out, d.scores[d.excerpts[i].score], (i + 1).to_u32()) }
+    out.sort()
+    out
+}
+
+/// A time interval is half open. Insertion and deletion move the
+/// unselected suffix, including the far ends of crossing lines.
+@derive(Copy)
+pub enum Effect {
+    Preserve
+    Trim
+    Insert
+    Delete
+    Range
+    Mark(ms_score.ElementType)
+    Pitch
+    Grace
+    Rhythm
+    Rebar
+    AddPart
+    AddExcerpt
+}
+
+pub struct Contract {
+    pub action: str
+    pub effect: Effect = .Preserve
+    pub from: ms_score.Fraction = ms_score.FRACTION_ZERO
+    pub to: ms_score.Fraction = ms_score.FRACTION_MAX
+    pub first_track: u64 = 0
+    pub end_track: u64 = std.u64.MAX
+}
+
+pub struct Violation {
+    pub action: str
+    pub row: Content
+    pub added: bool
+}
+
+pub fn Violation.message(v: Violation) -> str {
+    let r = v.row
+    "${v.action} ${if v.added { "added" } else { "lost" }} ${r.kind.name()} in score ${r.score} track ${r.track} at ${r.at.num}/${r.at.den}"
+}
+
+priv fn score_end(rows: [Content]) -> ms_score.Fraction {
+    let end = ms_score.FRACTION_ZERO
+    for r in rows { if r.score == 0 && r.kind is .Measure { end = std.num.max(end, r.at.add(r.length)) } }
+    end
+}
+
+priv fn structural(r: Content) -> bool { r.kind is .Score | .Staff | .Part }
+
+priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) -> bool {
+    if c.effect is .Trim {
+        return !added && r.at >= end && !r.repeat && r.kind is .Rest | .Measure
+    }
+    if c.effect is .AddPart { return added && r.kind is .Part | .Staff | .Rest | .Clef | .Timesig | .Keysig | .BarLine }
+    if c.effect is .AddExcerpt { return added && (r.score > 0 || r.kind is .Vbox) }
+    if structural(r) || r.at < c.from || r.at >= c.to { return false }
+    if c.effect is .Delete { return !added }
+    if c.effect is .Insert { return added && !r.repeat && r.kind is .Measure | .Rest | .Timesig | .Keysig | .Clef | .BarLine }
+    if r.track.to_u64() < c.first_track || r.track.to_u64() >= c.end_track { return false }
+    match c.effect {
+        .Range => !(r.kind is .Measure) && !r.kind.is_box()
+        .Mark(k) => r.kind == k
+        .Pitch => r.kind is .Note | .Accidental | .Tie
+        .Grace => added && r.kind is .Note | .Chord | .Accidental
+        .Rebar => !r.repeat && r.kind is .Measure | .BarLine | .Timesig | .Rest | .Tie | .Chord
+        .Rhythm => r.kind.is_chord_rest() || r.kind is .Tuplet | .Note | .Accidental | .Tie
+        _ => false
+    }
+}
+
+priv fn moved_time(t: ms_score.Fraction, c: Contract) -> ms_score.Fraction {
+    if t < c.from { return t }
+    if c.effect is .Delete { return std.num.max(t, c.to).sub(c.to).add(c.from) }
+    t.add(c.to.sub(c.from))
+}
+
+/// Compare sorted multisets, so two identical annotations count twice.
+/// No strings are built on the successful path.
+pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    let bad: Vec<Violation> = []
+    let end = score_end(after)
+    let expected = Vec.with_capacity<Content>(before.len())
+    for row in before {
+        let r = row
+        if c.effect is .Delete && permits(c, r, false, end) { continue }
+        if c.effect is .Insert | .Delete && !structural(r) {
+            let at = moved_time(r.at, c)
+            let last = r.at.add(r.length)
+            if r.kind.is_spanner() && last > c.from { r.length = moved_time(last, c).sub(at) }
+            r.at = at
+        }
+        expected.push(r)
+    }
+    if c.effect is .Insert | .Delete { expected.sort() }
+    if c.effect is .Trim {
+        for r in after {
+            if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
+        }
+    }
+    let (i, j) = (0u64, 0u64)
+    while i < expected.len() || j < after.len() {
+        if i < expected.len() && j < after.len() && expected[i] == after[j] {
+            i += 1
+            j += 1
+            continue
+        }
+        let added = i == expected.len() || j < after.len() && after[j] < expected[i]
+        let r = if added { after[j] } else { expected[i] }
+        if c.effect is .Delete || !permits(c, r, added, end) { bad.push(Violation { action: c.action.clone(), row: r, added }) }
+        if added { j += 1 } else { i += 1 }
+    }
+    bad
+}
