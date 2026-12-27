@@ -51,13 +51,15 @@ Check each lyric row separately, including the last syllable before a repeat. A 
 
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
-For a difficult page, hide the draft and make a second reading from the source alone. Compare the two valid files from the repository root.
+For a difficult page, hide the draft and make a second reading from the source alone. Keep the same bar positions in both drafts, using `| ? |` for a wholly unreadable bar. Compare them from the repository root.
 
 ```sh
-pkg/angka/tests/proof.sh first.angka second.angka
+pkg/angka/tests/proof.sh --readings first.angka second.angka
 ```
 
 Each difference shows the two readings in order. A beat includes its whole subdivision group. Each verse keeps its printed row number, with `<>` for an absent row. Recheck the disputed beat or row in the photo before changing either reading. The bar count here measures agreement between readings. Reserve accuracy claims for comparisons against a known original.
+
+If either draft fails to import, `--readings` compares the written rows and returns 40. A gap on either side leaves the bar unverified, even if both readers missed the same mark. List uncertain guesses from both readings after the filenames. Check the bar inventory before interpreting the counts. A missing row of music shifts every later comparison.
 
 Recheck standalone verses and credits character by character. Correct the text, rerender and repeat until each readable mark agrees.
 
@@ -86,7 +88,7 @@ Keep the visible lyrics in a draft with gaps. Use one row per known bar and stop
 pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.angka
 ```
 
-The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For uncertain lyrics, list the bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
+Leave off `--readings` when grading against a key. The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For uncertain lyrics, list the bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
 
 Read the differences under each `unverified` bar too. For example, glare over one eighth may leave a wrong octave dot on another beat and a misspelled syllable plainly visible. Record those mistakes separately from the gap. A whole-bar `| ? |` gets a single music comparison because the beat positions are unknown. Count each unverified bar once, even if it contains several errors or the guess matched exactly.
 

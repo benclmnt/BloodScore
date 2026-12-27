@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: MIT
 # Compare two readings or score a frozen draft against a printed fixture.
 set -euo pipefail
+readings=0
+if [[ ${1:-} == --readings ]]; then
+    readings=1
+    shift
+fi
 if (( $# < 2 )); then
-    echo 'usage: proof.sh first.angka second.angka|draft.txt [uncertain-bar ...]' >&2
+    echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -16,8 +21,11 @@ cp "$1" "$tmp/first.angka"
 cp "$2" "$tmp/second.angka"
 key="$tmp/key.angka"
 readback="$tmp/read.angka"
-"$bin" -o "$key" "$tmp/first.angka"
+# Never treat a rejected answer key as a source of correct bars. Two
+# independent readings can both have gaps, including in the same beat.
 status=0
+"$bin" -o "$key" "$tmp/first.angka" || status=$?
+if (( status && (!readings || status != 40) )); then exit "$status"; fi
 "$bin" -o "$readback" "$tmp/second.angka" || status=$?
 if (( status == 40 )); then
     # An unreadable beat can prevent import of an entire page. Compare
@@ -32,7 +40,7 @@ shift 2
 for n in "$@"; do
     [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad bar number: $n" >&2; exit 2; }
 done
-awk -v uncertain="$*" -v status="$status" '
+awk -v uncertain="$*" -v status="$status" -v readings="$readings" '
 function compare(label, a, b) {
     if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
 }
@@ -41,7 +49,7 @@ function notation(bar,    a,b,n,m,j) {
     m = split(notes[2,bar], b, " ")
     # A single placeholder can stand for the entire bar. There is
     # no evidence for aligning it to beat one and dropping the rest.
-    if (m == 3 && b[2] == "?") {
+    if ((n == 3 && a[2] == "?") || (m == 3 && b[2] == "?")) {
         compare("music", notes[1,bar], notes[2,bar])
         return
     }
@@ -51,6 +59,7 @@ function notation(bar,    a,b,n,m,j) {
     compare("end", a[n], b[m])
 }
 BEGIN {
+    if (readings) print "agreement between readings"
     if (status) print "draft failed to import, comparing written rows only"
     n = split(uncertain, list, " ")
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
@@ -63,16 +72,16 @@ original {
     }
     next
 }
-/^Refrein$/ { refrain = $0; next }
+/^Refrein$/ { refrain[file] = $0; next }
 /^[|]/ {
     b = ++bars[file]
-    if (status && file == 2 && index($0, "?")) obscured[b] = 1
+    if (status && index($0, "?")) obscured[b] = 1
     lastverse = 0
-    section[file,b] = refrain
-    refrain = ""
+    section[file,b] = refrain[file]
+    refrain[file] = ""
     next
 }
-/^w/ {
+/^w/ && bars[file] {
     verse = substr($1, 2) + 0
     if (status) {
         if (verse <= lastverse || verse > 256 || $0 !~ /^w[0-9]+: /) {
@@ -93,17 +102,19 @@ END {
     for (i = 1; i <= 2; i++) {
         if (!bars[i] || written[i] != bars[i]) { print "cannot match written bars in reading", i; exit 2 }
     }
-    for (i in unsure) if (i+0 > bars[1]) { print "unknown bar", i; exit 2 }
-    for (i = 1; i <= bars[1]; i++) {
+    total = readings && bars[2] > bars[1] ? bars[2] : bars[1]
+    for (i in unsure) if (i+0 > total) { print "unknown bar", i; exit 2 }
+    for (i = 1; i <= total; i++) {
         # Uncertainty prevents credit even for an exact guess. It must
         # not hide differences in readable beats or words in that bar.
         unverified = (i in unsure || i in obscured)
         label = "bar " i (unverified ? " unverified" : "")
-        if (i > bars[2]) { print label, "missing"; continue }
+        if (i > bars[1]) { print label, "missing from first reading"; continue }
+        if (i > bars[2]) { print label, (readings ? "missing from second reading" : "missing"); continue }
         music = notes[1,i] != notes[2,i] || section[1,i] != section[2,i]
         lyrics = 0
         for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
-        if (badrow[2,i]) print label, "invalid lyric row"
+        if (badrow[1,i] || badrow[2,i]) print label, "invalid lyric row"
         else if (unverified) print label
         else if (!music && !lyrics) { exact++; continue }
         else print label, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
@@ -113,19 +124,20 @@ END {
         }
         for (j = 1; j <= verses[i]; j++) compare("verse " j, row[1,i,j], row[2,i,j])
     }
-    if (bars[2] > bars[1]) print bars[2]-bars[1], "extra bars"
-    for (i = 1; i <= lines[1]; i++) {
+    if (!readings && bars[2] > bars[1]) print bars[2]-bars[1], "extra bars"
+    stanzas_total = readings && lines[2] > lines[1] ? lines[2] : lines[1]
+    for (i = 1; i <= stanzas_total; i++) {
         if (stanzas[1,i] == stanzas[2,i]) matched++
         else compare("stanza line " i, stanzas[1,i], stanzas[2,i])
     }
-    if (lines[2] > lines[1]) print lines[2]-lines[1], "extra stanza lines"
+    if (!readings && lines[2] > lines[1]) print lines[2]-lines[1], "extra stanza lines"
     same = header[1] == header[2]
     if (!same) {
         n = split(header[1], left, "\n")
         m = split(header[2], right, "\n")
         for (i = 1; i <= n || i <= m; i++) compare("header line " i, left[i], right[i])
     }
-    printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, bars[1], same ? "exact" : "differs", matched, lines[1]
+    printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, total, same ? "exact" : "differs", matched, stanzas_total
     if (status) exit status
     exit !(same && exact+0 == bars[1] && bars[1] == bars[2] && matched+0 == lines[1]+0 && lines[1]+0 == lines[2]+0)
 }' file=1 original=1 "$tmp/first.angka" original=0 "$key" \
