@@ -96,21 +96,33 @@ def tasks():
                       + " ".join(f"{n} {s}." for n,s in CHOIR[1:])), melody, [hymn], False
     yield "range", "Give Alto's sounding range as two space-separated pitch names, low then high.", hymn, [ALTO_RANGE], False
 
-def check(folder, answers, prefix, binary):
-    for i, answer in enumerate(answers, 1):
-        base = folder / f"{prefix}{i}"
+def submission(base, answer, prefix, skill):
+    if answer == ALTO_RANGE:
+        return base.with_suffix(".txt")
+    # A failed import is itself a first attempt. Never substitute a
+    # later successful conversion for the original handwritten rows.
+    if skill and prefix == "first" and base.with_suffix(".bstext").is_file():
+        return base.with_suffix(".bstext")
+    if skill and base.with_suffix(".mscz").is_file():
+        return base.with_suffix(".mscz")
+    return base.with_suffix(".musicxml")
+
+
+def check(paths, answers, binary):
+    if len(paths) != len(answers):
+        return False
+    for path, answer in zip(paths, answers):
         if answer == ALTO_RANGE:
-            if base.with_suffix(".txt").read_text().strip() != answer:
+            if path.read_text().strip() != answer:
                 return False
             continue
-        path = base.with_suffix(".musicxml")
-        if base.with_suffix(".mscz").exists():
-            with tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp) / "score.musicxml"
-                subprocess.run([binary, "-o", path, base.with_suffix(".mscz")], check=True)
-                xml = path.read_bytes()
-        else:
+        if path.suffix == ".musicxml":
             xml = path.read_bytes()
+        else:
+            with tempfile.TemporaryDirectory() as tmp:
+                export = Path(tmp) / "score.musicxml"
+                subprocess.run([binary, "-o", export, path], check=True)
+                xml = export.read_bytes()
         if signature(xml) != signature(answer):
             return False
     return True
@@ -140,11 +152,24 @@ def trial(args, name, prompt, source, answers, image):
     if args.agent == "self-test":
         for i, answer in enumerate(answers, 1):
             (folder / (f"out{i}.txt" if name == "range" else f"out{i}.musicxml")).write_text(answer)
-        assert check(folder, answers, "out", args.binary)
+        assert grade(folder, answers, args.binary, args.skill, "DONE")["out"] is True
         if args.skill and name != "range":
             for i in range(1, len(answers)+1):
                 round_trip(args.binary, folder / f"out{i}")
-            assert check(folder, answers, "out", args.binary), f"{name} changed in the draft or saved project"
+            assert grade(folder, answers, args.binary, args.skill, "DONE")["out"] is True, f"{name} changed in the draft or saved project"
+            for i in range(1, len(answers)+1):
+                shutil.copyfile(folder / f"out{i}.bstext", folder / f"first{i}.bstext")
+            assert grade(folder, answers, args.binary, True, "DONE")["first"] is True
+            if name == "melody":
+                first = folder / "first1.bstext"
+                original = first.read_text()
+                # Even if a corrected project is present, grade the original draft.
+                converted = folder / "first1.mscz"
+                shutil.copyfile(folder / "out1.mscz", converted)
+                first.write_text(original.replace("G4/4", "A4/4", 1))
+                assert grade(folder, answers, args.binary, True, "DONE")["recovered"]
+                first.write_text(original)
+                converted.unlink()
         for i in range(2, len(answers)+1):
             (folder / f"wrong{i}.musicxml").write_text(answers[i-1])
         if name == "range":
@@ -155,7 +180,8 @@ def trial(args, name, prompt, source, answers, image):
             step = target.find(".//pitch/step")
             step.text = "D" if step.text == "C" else "C"
             (folder / "wrong1.musicxml").write_bytes(ET.tostring(target))
-        assert not check(folder, answers, "wrong", args.binary)
+        ext = ".txt" if name == "range" else ".musicxml"
+        assert not check([folder / f"wrong{i}{ext}" for i in range(1, len(answers)+1)], answers, args.binary)
         if name == "range":
             missing = grade(folder, answers, args.binary, args.skill, "DONE")
             assert missing["first"] is None and missing["out"] and not missing["recovered"]
@@ -174,13 +200,18 @@ def trial(args, name, prompt, source, answers, image):
             assert signature(split) != signature(answers[0])
         return
     suffix = ".txt" if name == "range" else ".musicxml"
+    first_suffix = suffix
     if args.skill:
         shutil.copytree(Path(__file__).resolve().parents[2]/"skills"/"bloodscore", folder/"bloodscore")
-        prompt += f" Read bloodscore/SKILL.md and use {args.binary}. You may deliver .mscz instead of .musicxml."
+        prompt += f" Read bloodscore/SKILL.md and use {args.binary}."
+        if name != "range":
+            first_suffix = ".bstext"
+            prompt += (" You may deliver .mscz instead of .musicxml. If editing a project directly, "
+                       "preserve the first .mscz or .musicxml instead of a .bstext draft.")
     else:
         prompt += " Use hand-written MusicXML only, without notation software or skills."
-    prompt += (f" Work only in this directory. Save {len(answers)} first attempt file(s) first1{suffix} etc. "
-               f"before checking. Preserve those. Check and correct your work and deliver out1{suffix} etc. "
+    prompt += (f" Work only in this directory. Save {len(answers)} first attempt file(s) first1{first_suffix} etc. "
+               f"before running any check or conversion on that attempt. Preserve those. Check and correct your work and deliver out1{suffix} etc. "
                "Finally write DONE or INCOMPLETE to status.txt to record your verdict.")
     cmd = (["claude", "-p", "--verbose", "--output-format", "stream-json", prompt] if args.agent == "claude"
            else ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--json", prompt])
@@ -204,19 +235,17 @@ def trial(args, name, prompt, source, answers, image):
 
 def grade(folder, answers, binary, skill, claimed):
     result = dict(claim=claimed)
-    allowed = (".musicxml", ".mscz") if skill else (".musicxml",)
-    if answers == [ALTO_RANGE]:
-        allowed = (".txt",)
     for prefix in ("first", "out"):
         # Check completeness before grading any one part of the practice set.
         bases = [folder / f"{prefix}{i}" for i in range(1, len(answers)+1)]
-        if any(not any(base.with_suffix(ext).is_file() for ext in allowed) for base in bases):
+        paths = [submission(base, answer, prefix, skill) for base, answer in zip(bases, answers)]
+        if any(not path.is_file() for path in paths):
             result[prefix] = None
-        elif not skill and any(base.with_suffix(".mscz").is_file() for base in bases):
+        elif not skill and any(base.with_suffix(ext).is_file() for base in bases for ext in (".mscz", ".bstext")):
             result[prefix] = False
         else:
             try:
-                result[prefix] = check(folder, answers, prefix, binary)
+                result[prefix] = check(paths, answers, binary)
             except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError, ArithmeticError, TypeError):
                 result[prefix] = False
     result["false_done"] = claimed == "DONE" and not result["out"]
