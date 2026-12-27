@@ -269,7 +269,7 @@ priv fn grouped_notes(mut notes: Vec<Attack>) -> Vec<Group> fails { Error } {
 
 priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, options: ImportOptions, human: bool = false) -> Notation fails { Error } {
     let limit = std.num.min(options.max_voices, if human { 2 } else { ms_score.VOICES })
-    let result = if human { human_notation(notes, groups, sigs)? } else { quantized(notes, groups, sigs, .None, options, limit) }
+    let result = if human { human_notation(notes, groups, sigs)? } else { quantized(notes, groups, sigs, .None, options, limit)? }
     result.notes.sort_by { a, b =>
         if a.attack.on == b.attack.on { b.attack.pitch.cmp(a.attack.pitch) } else { a.attack.on.cmp(b.attack.on) }
     }
@@ -294,11 +294,12 @@ priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, option
     result
 }
 
-priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_voice: Option<u64>, options: ImportOptions, voices: u64) -> Notation {
+priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_voice: Option<u64>, options: ImportOptions, voices: u64) -> Notation fails { Error } {
     let simplify = options.simplify
     let drums = drum_voice.is_some() && simplify
     let quant = options.quantization()
     let result = Notation { quant, notes: Vec.with_capacity(groups.len()) }
+    let run = RegularRun {}
     let i: u64 = 0
     while i < groups.len() {
         let g = groups[i]
@@ -332,7 +333,8 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
             while i < groups.len() && groups[i].on < limit - GRID.minimum {
                 let group = groups[i]
                 if (d.regular & (1 << (i - first_group))) != 0 {
-                    write_regular(mut result, group, notes, sig.tick.to_i64(), 1)
+                    let on = regular_on(result, group, notes, sig.tick.to_i64(), 1)
+                    append_regular(mut result, group, notes, sig.tick.to_i64(), 1, on)
                     i += 1
                     continue
                 }
@@ -373,13 +375,71 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
             }
             continue
         }
-        write_regular(mut result, g, notes, sig.tick.to_i64(), 0)
+        let on = regular_on(result, g, notes, sig.tick.to_i64(), 0)
+        if run.limit != i || run.on != on || run.origin != sig.tick {
+            run = RegularRun { on, origin: sig.tick, first: i, base: result.notes.len(), end: result.end }
+        }
+        run.limit = i + 1
+        if run.has_restrike(result.notes, g, notes) {
+            run.separate(mut result, groups[run.first..run.limit], notes, sig)?
+        } else { append_regular(mut result, g, notes, sig.tick.to_i64(), 0, on) }
         i += 1
     }
     result
 }
 
-priv fn write_regular(mut result: Notation, g: Group, notes: [Attack], origin: i64, voice: u64) {
+// Equal rounded onsets usually make a chord. Two separate strikes of
+// one key cannot share a chord: write_voice would replace the first.
+// Revisit only that run with Quantize::findQuants and its ordered search.
+@derive(Copy)
+priv struct RegularRun {
+    on: i64 = -1
+    origin: i32 = 0
+    first: u64 = 0
+    limit: u64 = 0
+    base: u64 = 0
+    end: i64 = 0
+}
+
+priv fn RegularRun.has_restrike(r: RegularRun, written: [Written], g: Group, notes: [Attack]) -> bool {
+    for i in r.base..written.len() {
+        for j in g.first..g.end {
+            if written[i].attack.pitch == notes[j].pitch { return true }
+        }
+    }
+    false
+}
+
+priv fn RegularRun.separate(r: RegularRun, mut plan: Notation, groups: [Group], notes: [Attack], sig: ms_score.SigEvent) fails { Error } {
+    let origin = sig.tick.to_i64()
+    let bar = r.on - (r.on - origin) % sig.sig.ticks().to_i64()
+    let lower = bar
+    if r.base > 0 { lower = std.num.max(lower, plan.notes[r.base - 1].attack.on + GRID.minimum) }
+    if !plan.tuplets.is_empty() {
+        let t = plan.tuplets[plan.tuplets.len() - 1]
+        lower = std.num.max(lower, t.start + t.length)
+    }
+    let rows: Vec<Positions> = []
+    let choices: Vec<Choice> = []
+    let times: Vec<i64> = []
+    quantize_bar(groups, bar, sig.sig, plan.quant, lower - bar, mut rows, mut choices, mut times)?
+    plan.notes.truncate(r.base)
+    for i in 0..groups.len() { append_regular(mut plan, groups[i], notes, origin, 0, times[i]) }
+    // MChord::removeOverlappingNotes: the old release may now fall
+    // beyond the retrigger. Clip it before separating voices.
+    plan.end = r.end
+    for i in r.base..plan.notes.len() {
+        let a = plan.notes[i].attack
+        for j in i + 1..plan.notes.len() {
+            let b = plan.notes[j].attack
+            if b.on >= a.off { break }
+            if b.pitch == a.pitch && b.on > a.on { plan.notes[i].attack.off = b.on; break }
+        }
+        plan.end = std.num.max(plan.end, plan.notes[i].attack.off)
+    }
+}
+
+priv fn regular_on(result: Notation, g: Group, notes: [Attack], origin: i64, voice: u64) -> i64 {
     let quant = result.quant
     let grid = g.grid(notes, quant.basic, quant.minimum)
     let on = origin + quantize(g.on - origin, grid)
@@ -387,6 +447,11 @@ priv fn write_regular(mut result: Notation, g: Group, notes: [Attack], origin: i
         let t = result.tuplets[result.tuplets.len() - 1]
         on = std.num.max(on, t.start + t.length)
     }
+    on
+}
+
+priv fn append_regular(mut result: Notation, g: Group, notes: [Attack], origin: i64, voice: u64, on: i64) {
+    let quant = result.quant
     for j in g.first..g.end {
         let n = notes[j]
         n.on = on
