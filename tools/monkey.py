@@ -160,7 +160,7 @@ def hidden(steps, seed):
     r = random.Random(-seed - 4)
     tab = r.randrange(2)
     return (['parts', 'open-parts', 'tab/1', f'show-voice/0/{r.randrange(3)}', f'tab/{tab}', 'staff/0/0', 'audit-start']
-            + [x for x in steps if x not in ('parts', 'open-parts', 'audit-start')])
+            + [x for x in steps if x not in ('parts', 'open-parts')])
 
 
 def cuts(seed):
