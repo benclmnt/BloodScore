@@ -54,6 +54,8 @@ Use `-r 180` for a preview. Omit it to inspect fine details. Include both bars w
 
 In a diff, `E4/4@hidden(E4)` means the notehead is hidden. `@hidden(w1)` marks a hidden verse 1 syllable on this note. In `@color(E4,#FF0000)` only the E4 notehead is red. A shared stem uses `@color(stem,#FF0000)`. `@staff(2)` means the event appears on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. `@held(C4)` continues a tie from before the selected bars. `@hidden(tie:C4)` hides the tie starting on C4. These are read-only annotations. Check the source and render that bar before delivering.
 
+Read `E4+C5/4@head(C5,diamond)@stem(none)` as a stemless quarter chord with a diamond on C5. `cross` means X and `plus` means +. `@head(E4,normal,half)` changes the head to a hollow one while the duration stays the same. `@parens(E4)` puts E4 in parentheses. Keep these marks out of drafts.
+
 Read `C4/1 !p@instrument@beat(3)` as a shared piano mark on beat 3 during the whole note. On dynamics, `@staff` applies to all voices of that staff, `@hidden` hides the print, `@play(off)` disables audition and `@velocity(57)` overrides the usual velocity. These details are read-only. MIDI export can still use hidden marks and marks with Play off.
 
 Keep the MSCZ and compare it with any MusicXML export using `--diff`. Check mid-bar keys and the beats of tempo changes during sustained notes. Export can omit a key or a hidden dynamic, shift a tempo or turn a voice-specific dynamic into a shared one. If check reports a skipped tempo, place the direction at its beat between notes and remove the offset. Check the corrected source again.

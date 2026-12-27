@@ -78,6 +78,17 @@ def lyric_signature(lyric, visible):
             tuple(e.get("type") or "start" for e in lyric.findall("extend")))
 
 
+def head_signature(note):
+    head = note.find("notehead")
+    attrs = head.attrib if head is not None else {}
+    # An explicit filled normal head is the same as the default quarter.
+    hollow = note.findtext("type") in ("half", "whole", "breve", "long", "maxima")
+    text = tuple((child.tag, child.text) for child in note.findall("notehead-text/*"))
+    return (note.findtext("notehead", "normal"), attrs.get("smufl"), text,
+            attrs.get("filled", "no" if hollow else "yes"), attrs.get("parentheses", "no"),
+            ink(head, ink(note)))
+
+
 def signature(xml):
     root = ET.fromstring(xml)
     ids = [p.get("id") for p in root.findall("part-list/score-part")]
@@ -145,13 +156,14 @@ def signature(xml):
                 length = Fraction(int(n.findtext("duration")), div)
                 if n.find("chord") is None:
                     start = at
-                    # One stem per chord. Its color and each notehead color
-                    # independently override the note's default ink.
-                    rows.append(("stem", p, m, start, ink(n.find("stem"), ink(n))))
-                    attacks.append((start, []))
+                    attacks.append(dict(start=start, notes=[], color=ink(n.find("stem"), ink(n))))
                     at += length
                 elif start is None:
                     raise ValueError("chord member before its first note")
+                # Studio takes stem color from the first written member
+                # and suppression from the last, before sorting by pitch.
+                attack = attacks[-1]
+                attack["stemless"] = n.findtext("stem") == "none"
                 lyric_default = n.get("print-lyric", n.get("print-object", "yes"))
                 words = sorted(lyric_signature(x, lyric_default) for x in n.findall("lyric"))
                 sound_ties = sorted(t.get("type") for t in n.findall("tie"))
@@ -165,13 +177,13 @@ def signature(xml):
                 voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
                 visible = n.get("print-object", "yes") == "yes" and n.findtext("notehead") != "none"
                 written = (n.findtext("type", "quarter"), len(n.findall("dot")),
-                           int(n.findtext("staff", "1")), voice, visible, ink(n.find("notehead"), ink(n)))
+                           int(n.findtext("staff", "1")), voice, visible, head_signature(n))
                 marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
-                attacks[-1][1].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
-                                       n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks))
+                attack["notes"].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
+                                        n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks))
             # Simultaneous notes in separate voices do not form a written chord.
-            for start, notes in attacks:
-                rows.append((p, m, start, sorted(notes, key=str)))
+            for attack in attacks:
+                rows.append((p, m, attack["start"], attack["stemless"], attack["color"], sorted(attack["notes"], key=str)))
         # A key can change under a sustained note. Measure the actual
         # time, even if no attack falls between two different signatures.
         previous = 0
@@ -229,10 +241,10 @@ def check(paths, answers, binary):
                 export = Path(tmp) / "score.musicxml"
                 subprocess.run([binary, "-o", export, path], check=True)
                 # Export can lose marks or lengthen a hold to the next
-                # syllable. Check those changes before grading the XML.
+                # syllable. Require every musical row to survive, even
+                # when the exported XML alone matches the answer.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
-                if diff.returncode not in (0, 1) or re.search(
-                        r"^[+-] (?:bar \d+: (?:key|tempo) |w\d+:|\d+\.\d+\.\d+ .*(?:[!~]|@(?:extend|above|style|color)\())", diff.stdout, re.M):
+                if diff.returncode not in (0, 1) or re.search(r"^[+-] (?:bar |w\d+:|\d+\.\d+\.\d+ )", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -435,6 +447,39 @@ def check_extenders(args, folder):
             assert refused.returncode == 1 and other.read_bytes() == plain, refused
             problem = json.loads(refused.stderr)["message"]
             assert "bar 1, beat 4.0, voice 1, verse 1" in problem and "480 to 960 ticks" in problem, problem
+
+
+def check_heads(args, folder, plain):
+    """Identical pitches, rhythm and lyrics can still give a different printed chord."""
+    explicit = plain.replace("</type>", '</type><stem>up</stem><notehead filled="yes">normal</notehead>', 1)
+    assert signature(explicit) == signature(plain)
+    first_only = plain.replace("</type>", "</type><stem>none</stem>", 1)
+    assert signature(first_only) == signature(plain)
+    variants = [signature(plain)]
+    for name, member, tag, expected in (
+            ("x", 0, "<notehead>x</notehead>", "@head(E4,cross)"),
+            ("plus", 0, "<notehead>cross</notehead>", "@head(E4,plus)"),
+            ("diamond", 0, "<notehead>diamond</notehead>", "@head(E4,diamond)"),
+            ("upper-diamond", 1, "<notehead>diamond</notehead>", "@head(C5,diamond)"),
+            ("open", 0, '<notehead filled="no">normal</notehead>', "@head(E4,normal,half)"),
+            ("parens", 0, '<notehead parentheses="yes">normal</notehead>', "@parens(E4)"),
+            ("stemless", 1, "<stem>none</stem>", "@stem(none)")):
+        root = ET.fromstring(plain)
+        root.findall(".//note")[member].append(ET.fromstring(tag))
+        xml = ET.tostring(root)
+        candidate = signature(xml)
+        assert candidate not in variants, name
+        variants.append(candidate)
+        if not args.skill:
+            continue
+        source = folder / f"{name}.musicxml"
+        source.write_bytes(xml)
+        saved = source.with_suffix(".mscz")
+        subprocess.run([args.binary, "-o", saved, source], check=True)
+        subprocess.run([args.binary, "--diff", source, saved], check=True)
+        diff = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved], capture_output=True, text=True)
+        assert diff.returncode == 1 and f"+ 1.1.1 E4+C5/4{expected} G4/4" in diff.stdout, diff
+        assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
 
 
 def check_chord_ties(args, folder):
@@ -695,6 +740,7 @@ def trial(args, name, prompt, source, answers, image):
             assert counts["recovered"] == counts["false_done"] == 1
             (folder / "out1.txt").write_text(answers[0])
         if name == "piano":
+            check_heads(args, folder, answers[0])
             check_chord_ties(args, folder)
             split = answers[0].replace("<note><chord/>", "<backup><duration>1</duration></backup><note>", 1)
             assert signature(split) != signature(answers[0])

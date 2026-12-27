@@ -40,6 +40,8 @@ Check the MusicXML source as well. Two tempo directions written together with di
 
 In `--text` and `--diff`, read `C4+E4/4@hidden(E4)@hidden(w2)` as a quarter-note chord with a hidden E4 and a hidden syllable in verse 2. The lyric line retains the words. Read `@color(E4,#9437FF)@color(stem,#2468AC)` as a purple E4 notehead and a blue stem shared by the chord. A colored rest uses `@color(R,#FF0000)`. An optional last number gives opacity from 0 to 255. `@staff(2)` means the event belongs to the row’s voice but is written on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. These annotations describe the score and are read-only. Edit the original project and render the bar to check the page. Layout can hide a staff or cover a word even when the score marks each item as visible.
 
+In `E4+C5/4@head(C5,diamond)@stem(none)`, only C5 has a diamond head and the chord has no stem. Head names follow the native project. `cross` is an X (MusicXML `x`) and `plus` is a + (MusicXML `cross`). In `E4/4@head(E4,normal,half)@parens(E4)`, the quarter note has a hollow head in parentheses. Its duration stays one beat in 4/4. `@scheme(E4,name-pitch)` requests a pitch name in the head. Keep these read-only annotations out of drafts. When writing MusicXML, repeat `<stem>none</stem>` on every member of a stemless chord. Studio uses the last written member to decide whether to draw the stem and the first to set its color.
+
 A trailing `~` ties every pitch to the next event in that voice. To tie only some pitches, put their names in parentheses after `~`. Each named pitch must occur with the same spelling on both sides of the tie.
 
     part Piano
