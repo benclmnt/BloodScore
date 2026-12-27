@@ -80,6 +80,8 @@ Use the original score and a complete verse line. Track numbers are four times t
     bscore --lyrics-check sung.mscz --lyric-track 1
     bscore --diff wind.mscz sung.mscz
 
+Keep `@above(w1)`, `@color(w1,#CC0000)` and `@style(w1,italic)` out of the verse file. They describe the syllable at that beat. A replacement keeps its style. If one syllable contains several styles or a music symbol, leave it unchanged and edit it separately in the score editor.
+
 In a diff, `@extend(w1)` marks a verse 1 extender ending on its own chord or a tied continuation. Keep it in the original project. It takes no extra lyric slot. MusicXML can turn `_ *` into `_ _`. If an extender changes on readback, use MSCZ and check the line at the reported beat.
 
 For each additional verse, change both the number in the file and the command. Start from the latest verified output.
