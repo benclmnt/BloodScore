@@ -123,7 +123,8 @@ def signature(xml):
                     raise ValueError("chord member before its first note")
                 lyric_default = n.get("print-lyric", n.get("print-object", "yes"))
                 words = sorted((x.get("number", "1"), x.get("print-object", lyric_default), x.findtext("syllabic", "single"),
-                                tuple(t.text for t in x.findall("text"))) for x in n.findall("lyric"))
+                                tuple(t.text for t in x.findall("text")),
+                                tuple(e.get("type") or "start" for e in x.findall("extend"))) for x in n.findall("lyric"))
                 sound_ties = sorted(t.get("type") for t in n.findall("tie"))
                 written_ties = sorted((t.get("type"), group.get("print-object", "yes"))
                                       for group in n.findall("notations") for t in group.findall("tied"))
@@ -198,12 +199,11 @@ def check(paths, answers, binary):
             with tempfile.TemporaryDirectory() as tmp:
                 export = Path(tmp) / "score.musicxml"
                 subprocess.run([binary, "-o", export, path], check=True)
-                # Export can silently lose hidden marks or change which
-                # voices they affect. Reject changed rows with dynamics or ties
-                # before grading the remaining MusicXML independently.
+                # Export can lose marks or lengthen a hold to the next
+                # syllable. Check those changes before grading the XML.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
                 if diff.returncode not in (0, 1) or re.search(
-                        r"^[+-] (?:bar \d+: (?:key|tempo) |\d+\.\d+\.\d+ .*[!~])", diff.stdout, re.M):
+                        r"^[+-] (?:bar \d+: (?:key|tempo) |w\d+:|\d+\.\d+\.\d+ .*(?:[!~]|@extend\())", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -254,6 +254,74 @@ def check_visibility(args, folder, answers):
                                    capture_output=True, text=True)
             assert delta.returncode == 1 and all(mark in delta.stdout for mark in expected), delta
             assert not check([saved], answers, args.binary), replacement
+
+
+def check_extenders(args, folder):
+    """Keep the attacks and syllables fixed while moving only the lyric line."""
+    for tied in (False, True):
+        root = ET.fromstring(score((S,), WORDS[:1]))
+        notes = root.findall(".//note")
+        for k in ([4] if tied else [4, 5]):
+            notes[k].remove(notes[k].find("lyric"))
+        if tied:
+            notes[4].find("pitch/step").text = notes[3].findtext("pitch/step")
+            for n, kind in zip(notes[3:5], ("start", "stop")):
+                n.insert(n[:].index(n.find("type")), ET.Element("tie", type=kind))
+                group = ET.Element("notations")
+                ET.SubElement(group, "tied", type=kind)
+                n.insert(n[:].index(n.find("type")) + 1, group)
+        plain = ET.tostring(root)
+        mark = ET.SubElement(notes[3].find("lyric"), "extend")
+        held = ET.tostring(root)
+        assert signature(held) != signature(plain)
+        mark.set("type", "start")
+        assert signature(ET.tostring(root)) == signature(held)
+        notes[3].find("lyric").remove(mark)
+        notes[2].find("lyric").append(mark)
+        assert signature(ET.tostring(root)) != signature(held)
+        if not args.skill:
+            continue
+        base = folder / ("tied" if tied else "held")
+        src = base.with_suffix(".musicxml")
+        src.write_bytes(held)
+        saved = base.with_suffix(".mscz")
+        if tied:
+            subprocess.run([args.binary, "-o", saved, src], check=True)
+        else:
+            round_trip(args.binary, base)
+        subprocess.run([args.binary, "--diff", src, saved], check=True)
+        assert check([saved], [held], args.binary)
+        assert not check([saved], [plain], args.binary)
+        other = folder / "plain.musicxml"
+        other.write_bytes(plain)
+        delta = subprocess.run([args.binary, "--diff", other, saved, "--bars", "2-2"],
+                               capture_output=True, text=True)
+        expected = "@held(E4)@extend(w1)" if tied else "+ w1: _ _ old mill |"
+        assert delta.returncode == 1 and expected in delta.stdout, delta
+        words = subprocess.check_output([args.binary, "--lyrics", saved])
+        line = base.with_suffix(".txt")
+        edit = [args.binary, "--set-lyrics", "1", line, "--lyric-track", "1", "-o"]
+        updated = folder / f"{base.name}-edit.mscz"
+        line.write_bytes(words.replace(b"Blue", b"Red"))
+        subprocess.run([*edit, updated, saved], check=True)
+        assert check([updated], [held.replace(b"Blue", b"Red")], args.binary)
+        if not tied:
+            # A short hold exports as the same <extend/> as the long one.
+            # The reopened XML would give a false pass on either submission.
+            short = folder / "short.bstext"
+            short.write_text(base.with_suffix(".bstext").read_text().replace("_ _ old", "_ * old"))
+            project = short.with_suffix(".mscz")
+            subprocess.run([args.binary, "-o", project, short], check=True)
+            subprocess.run([args.binary, "--diff", short, project], check=True)
+            for path in (short, project):
+                assert not check([path], [held], args.binary)
+            line.write_bytes(words.replace(b"_ _ old", b"_ * old"))
+            subprocess.run([*edit, updated, saved], check=True)
+            subprocess.run([args.binary, "--diff", project, updated], check=True)
+            refused = subprocess.run([*edit, other, saved, "--json"], capture_output=True)
+            assert refused.returncode == 1 and other.read_bytes() == plain, refused
+            problem = json.loads(refused.stderr)["message"]
+            assert "bar 1, beat 4.0, voice 1, verse 1" in problem and "480 to 960 ticks" in problem, problem
 
 
 def check_chord_ties(args, folder):
@@ -528,6 +596,7 @@ def trial(args, name, prompt, source, answers, image):
             explicit = answers[0].replace("<type>", "<voice>melody</voice><type>").replace(
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
+            check_extenders(args, folder)
             check_visibility(args, folder, answers)
             check_dynamics(args, folder)
             for tag, replacement in [
