@@ -496,46 +496,35 @@ priv fn next_annotation(s: ms_score.Score, first: ms_score.ItemId, track: u64, s
     ms_score.NO_ITEM
 }
 
-// Score::rebuildTempoAndTimeSigMaps takes the greatest playable stretch
-// on the segment, not one stretch per track. Keep a surviving sign in
-// preference to importing a second one from a discarded voice.
-@derive(Copy)
-priv struct Hold {
-    longest: ms_score.ItemId = ms_score.NO_ITEM
-    kept: ms_score.ItemId = ms_score.NO_ITEM
-    stretch: f64 = 0.0
+priv fn Cut.keeps_sign(cut: Cut, s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    cut.has_staff(s.staff_of(id)) && cut.voices[s.voice(id)] && !s.is_generated(id)
 }
 
-priv fn Cut.hold(cut: Cut, s: ms_score.Score, seg: ms_score.ItemId) -> Hold {
-    let hold = Hold {}
-    let kept: f64 = 0.0
+// Playback has already chosen the sign. Only look for a substitute if
+// that sign is missing, so we don't add another over a retained fermata.
+priv fn Cut.kept_fermata(cut: Cut, s: ms_score.Score, seg: ms_score.ItemId, sign: ms_score.ItemId) -> ms_score.ItemId {
+    if cut.keeps_sign(s, sign) { return sign }
+    let kept = ms_score.NO_ITEM
     let id = s.first_child(seg)
     while id.ok() {
-        if s.kind(id) == .Fermata && s.get_bool(id, .Play) {
-            let stretch = s.get_real(id, .TimeStretch)
-            if stretch > hold.stretch { hold.longest = id; hold.stretch = stretch }
-            if stretch > kept && cut.has_staff(s.staff_of(id)) && cut.voices[s.voice(id)] && !s.is_generated(id) {
-                hold.kept = id
-                kept = stretch
-            }
-        }
+        if s.kind(id) == .Fermata && s.get_bool(id, .Play) && cut.keeps_sign(s, id)
+            && s.get_real(id, .TimeStretch) > (if kept.ok() { s.get_real(kept, .TimeStretch) } else { 0.0 }) { kept = id }
         id = s.next(id)
     }
-    hold
+    kept
 }
 
 // Score::rebuildTempoAndTimeSigMaps uses the maximum, including the
 // breaths at the previous bar's end. Keep a surviving sign if possible.
 priv fn Cut.breath(cut: Cut, s: ms_score.Score, seg: ms_score.ItemId) -> (ms_score.ItemId, ms_score.ItemId) {
-    let longest = ms_score.NO_ITEM
+    let longest = s.longest_breath(seg)
+    if !longest.ok() || cut.keeps_sign(s, longest) { return (longest, longest) }
     let kept = ms_score.NO_ITEM
     for tr in 0..s.ntracks() {
         let id = s.el(seg, tr)
         if !id.ok() || s.kind(id) != .Breath { continue }
         let pause = s.get_real(id, .Pause)
-        if pause > 0.0 && (!longest.ok() || pause > s.get_real(longest, .Pause)) { longest = id }
-        if cut.has_staff(s.staff_of(id)) && cut.voices[s.voice(id)] && !s.is_generated(id)
-            && (!kept.ok() || pause > s.get_real(kept, .Pause)) { kept = id }
+        if cut.keeps_sign(s, id) && (!kept.ok() || pause > s.get_real(kept, .Pause)) { kept = id }
     }
     (longest, kept)
 }
@@ -552,65 +541,33 @@ priv fn Cut.hold_host(cut: Cut, s: ms_score.Score, seg: ms_score.ItemId) -> Opti
     .None
 }
 
-// The sign to move to this track, or, without an anchor, whether to
-// write its two playback rates. The next active segment ends the hold;
-// keep that segment too if the filter removed its last chord.
-priv fn Cut.held_beat(cut: Cut, s: ms_score.Score, seg: ms_score.ItemId, track: u64, mut release: ms_score.ItemId) -> (ms_score.ItemId, bool) {
-    let hold = cut.hold(s, seg)
-    if !hold.longest.ok() { return (ms_score.NO_ITEM, false) }
+// The next active segment ends the hold. Replace it if the filter
+// removed its last chord, or the cut dropped the entire following bar.
+@derive(Copy, Eq)
+priv enum ReleaseAnchor { None, Segment(ms_score.ItemId), BarLine }
+
+// The sign to move to this track, or, without an anchor, the release
+// tick for the two explicit playback rates.
+priv fn Cut.held_beat(cut: Cut, s: ms_score.Score, seg: ms_score.ItemId, track: u64, mut release: ReleaseAnchor) -> (ms_score.ItemId, Option<i32>) {
+    let cue = s.tempo.cues.get(seg) ?? return (ms_score.NO_ITEM, .None)
+    let .Some(hold) = cue.hold else { return (ms_score.NO_ITEM, .None) }
     let top = track == cut.staff * ms_score.VOICES
     let carry = ms_score.NO_ITEM
-    if !hold.kept.ok() {
-        let .Some(host) = cut.hold_host(s, seg) else { return (ms_score.NO_ITEM, top) }
-        if track == host { carry = hold.longest }
+    if !cut.kept_fermata(s, seg, hold.sign).ok() {
+        let .Some(host) = cut.hold_host(s, seg) else { return (ms_score.NO_ITEM, if top { .Some(hold.release) } else { .None }) }
+        if track == host { carry = hold.sign }
     }
     if top {
-        let next = s.fermata_release(seg).0
-        // A clef or breath can precede the chord/rest at the same tick.
-        // Do not create a chord/rest segment past the end of the bar.
-        if next.ok() && s.measure_of(next) == s.measure_of(seg) && s.segment(next).rtick < s.measure(s.measure_of(seg)).ticks && cut.hold_host(s, next).is_none() { release = next }
+        let next = hold.next
+        let m = s.measure_of(seg)
+        let bar = s.measure(m)
+        if hold.release == bar.tick.add(bar.ticks).ticks() - 1 && m == cut.bars(s).1 && !bar.repeat_end {
+            // Without another bar the reader hasn't computed the last
+            // segment's duration yet. Give it the actual release anchor.
+            release = .BarLine
+        } else if next.ok() && s.measure_of(next) == m && s.segment(next).rtick < bar.ticks && cut.hold_host(s, next).is_none() { release = .Segment(next) }
     }
-    (carry, false)
-}
-
-// Score::rebuildTempoAndTimeSigMaps needs both the tempo in effect and,
-// for a later "tempo primo", the first normal marking. An unlabeled
-// Tempo is a playback-only mark in both readers. Put these before the
-// opening annotations so a change at the cut still takes precedence.
-priv fn opening_tempos(s: ms_score.Score, start: ms_score.ItemId, until: ms_score.ItemId) -> (Option<f64>, Option<f64>) {
-    let tick = s.measure(start).tick.ticks()
-    if tick <= 0 { return (.None, .None) }
-    // An accelerando may reach its final rate exactly on this beat.
-    // A fermata on the opening beat will apply its own stretch again.
-    let rate = s.tempo.tempo(tick)
-    let first: Option<f64> = .None
-    if s.tempo.primo is .Some(p) && p.0 < tick { first = .Some(p.1) }
-    let inherit = true
-    let returns = false
-    for i in s.measure(start).index.to_u64()..s.measures.len() {
-        let m = s.measures[i]
-        if m == until { break }
-        if s.kind(m) != .Measure { continue }
-        let seg = s.first_segment(m, ms_score.SEGS_TIMED)
-        while seg.ok() {
-            let id = s.first_child(seg)
-            while id.ok() {
-                let opening = m == start && s.segment(seg).rtick.is_zero()
-                if opening && s.kind(id) == .Fermata && s.get_bool(id, .Play) && s.get_real(id, .TimeStretch) > 0.0 { rate = s.tempo.before_lines(tick).0 }
-                if s.kind(id) == .TempoText && s.get_bool(id, .Play) {
-                    let ty = ms_score.TempoTextType.at(s.item(id).sub.to_u64()) ?? .Normal
-                    let follow = s.get_bool(id, .TempoFollowText)
-                    if ty == .TempoPrimo && follow { returns = true }
-                    if opening && !(ty == .ATempo && follow) { inherit = false }
-                }
-                id = s.next(id)
-            }
-            seg = s.next_segment(seg, ms_score.SEGS_TIMED)
-        }
-        if returns || first.is_none() { break }
-    }
-    if !returns { first = .None }
-    (first, if inherit && rate != (first ?? ms_score.DEFAULT_TEMPO) { .Some(rate) } else { .None })
+    (carry, .None)
 }
 
 /// SMF reads velocity even when Play is off. PlaybackContext uses the
@@ -704,23 +661,16 @@ priv fn write_rate(mut w: Writer, beats: f64, primo: bool) {
 // steps of a cut line become the rate a fermata stretches or a tempo
 // restores. A normal tempo on the same segment already sets that rate.
 priv fn restore_before_line(mut w: Writer, s: ms_score.Score, seg: ms_score.ItemId, carried: ms_score.ItemId) {
-    let need = ms_score.NO_ITEM
-    let id = s.first_child(seg)
-    while id.ok() {
-        if s.kind(id) == .TempoText && s.get_bool(id, .Play) {
-            if s.item(id).sub.to_u64() != ms_score.TempoTextType.ATempo.index() || !s.get_bool(id, .TempoFollowText) { return }
-            if !need.ok() { need = id }
-        }
-        if !need.ok() && s.kind(id) == .Fermata && s.get_bool(id, .Play) && w.save.cut.has_staff(s.staff_of(id)) && w.save.cut.voices[s.track(id) % ms_score.VOICES] {
-            let stretch = s.get_real(id, .TimeStretch)
-            if stretch > 0.0 && !ms_geom.real_eq(stretch, 1.0) { need = id }
-        }
-        id = s.next(id)
+    let cue = s.tempo.cues.get(seg) ?? return
+    let .Incoming(rate) = cue.input else { return }
+    let need = cue.text
+    if !need.ok() && cue.hold is .Some(hold) {
+        need = w.save.cut.kept_fermata(s, seg, hold.sign)
     }
     if !need.ok() && !carried.ok() { return }
     if need.ok() && s.track(need) != w.track && !carries_change(w.save, s, need, w.track) { return }
-    let tick = s.tick(seg).ticks()
-    let (rate, line) = s.tempo.before_lines(tick)
+    let tick = cue.tick
+    let line = s.tempo.previous_line(tick)
     if !line.ok() { return }
     let start = s.measure(w.save.cut.bars(s).0).tick
     if tick > start.ticks() && (s.spanner(line).tick < start || w.lines.printed_only.contains(line)) { write_rate(mut w, rate, false) }
@@ -820,7 +770,8 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
         let seg = bar.first_seg
         let cursor = ms_score.FRACTION_ZERO
         if opening && top && voice == 0 && bar.mmrest_count == 0 {
-            let (first, current) = opening_tempos(s, m, w.save.cut.until)
+            let last = s.measure(w.save.cut.bars(s).1)
+            let (first, current) = s.tempo.entry(bar.tick.ticks(), last.tick.add(last.ticks).ticks())
             for (rate, primo) in [(first, true), (current, false)] {
                 if rate is .Some(beats) {
                     move_voice(mut w, mut written, voice, mut cursor, ms_score.FRACTION_ZERO)
@@ -861,7 +812,7 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
         // Staff signatures and part changes survive voice filtering.
         let selected = w.save.cut.voices[voice]
         let holds = w.save.cut.some && w.save.mode.seed.is_some() && bar.mmrest_count == 0
-        let release = ms_score.NO_ITEM
+        let release = ReleaseAnchor.None
         if w.save.cut.some { seek(mut w.lines, bar, staff, voice) }
         let (keyed, metered) = (!opening || voice != 0, !needs_meter || voice != 0)
         loop {
@@ -919,15 +870,16 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
             let pending = ends && event is .Some(e) && e.here.fraction == at
             let limit = if pending && time_tick { time_tick_limit(mut w.lines, s, m, track, at) } else { w.lines.events.len() }
             let lines = pending && w.lines.cursor < limit
-            let anchor = release == seg
-            let (carry, rates) = if holds && s.segment(seg).ty == ms_score.SEG_CHORD_REST && s.first_child(seg).ok() {
+            let anchor = release == .Segment(seg)
+            let (carry, rates): (ms_score.ItemId, Option<i32>) = if holds && s.segment(seg).ty == ms_score.SEG_CHORD_REST && s.first_child(seg).ok() {
                 w.save.cut.held_beat(s, seg, track, mut release)
-            } else { (ms_score.NO_ITEM, false) }
+            } else { (ms_score.NO_ITEM, .None) }
+            if element && s.segment(seg).ty == ms_score.SEG_END_BAR_LINE { release = .None }
             if holds && top && voice == 0 && s.segment(seg).ty == ms_score.SEG_BREATH {
                 let (longest, kept) = w.save.cut.breath(s, seg)
                 if !kept.ok() { carry = longest }
             }
-            if annotation.ok() || element || lines || carry.ok() || anchor || rates {
+            if annotation.ok() || element || lines || carry.ok() || anchor || rates.is_some() {
                 if lines && !time_tick && at != cursor && event is .Some(e) && starts_or_ends_at_tick(w.lines, s, e) {
                     // Spanner::endSegment requires a chord/rest on this
                     // staff; a final barline on this track is not one.
@@ -963,10 +915,9 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                     annotation = next_annotation(s, s.next(annotation), track, w.save, selected)
                 }
                 if carry.ok() { write_item(mut w, s, carry) }
-                if rates {
+                if rates is .Some(end) {
                     // No retained attack at this beat. Preserve the hold
                     // and its release without marking a different note.
-                    let end = s.fermata_release(seg).1
                     let tick = s.tick(seg).ticks()
                     write_rate(mut w, s.tempo.tempo(tick), false)
                     if end > tick && end < bar.tick.add(bar.ticks).ticks() {
@@ -1008,6 +959,12 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                 }
             }
             seg = s.segment(seg).next
+        }
+        if release == .BarLine {
+            move_voice(mut w, mut written, voice, mut cursor, bar.ticks)
+            w.start("BarLine")
+            w.tag("subtype", "end")
+            w.end()
         }
         if written == voice + 1 { w.end() }
     }
@@ -1577,8 +1534,11 @@ pub fn write_item(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, look: O
         .Fermata => {
             let sym = if w.closed { s.sym(id) } else { laid_fermata(mut w.display, s, id) }
             w.tag("subtype", sym.name())
-            let hold = if w.save.cut.some && w.save.mode.seed.is_some() { w.save.cut.hold(s, s.parent(id)) } else { Hold {} }
-            if hold.kept == id && hold.stretch > s.get_real(id, .TimeStretch) { w.real("timeStretch", hold.stretch) }
+            let seg = s.parent(id)
+            if w.save.cut.some && w.save.mode.seed.is_some() && s.tempo.cues.lookup(seg) is .Some(cue)
+                && cue.hold is .Some(hold) && id != hold.sign && w.save.cut.kept_fermata(s, seg, hold.sign) == id {
+                w.real("timeStretch", s.get_real(hold.sign, .TimeStretch))
+            }
             else { write_override(mut w, s, id, .TimeStretch) }
             write_override(mut w, s, id, .Play)
             write_override(mut w, s, id, .MinDistance)
