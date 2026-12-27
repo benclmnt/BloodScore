@@ -200,6 +200,39 @@ sed "4s|^|$half|;4s|<offset.*</offset>||;5s|$half||" "$work/tempos.musicxml" > "
 "$b" --text "$work/placed.mscz" > "$work/rates"
 grep -Fxq 'tempo 90 beat 2' "$work/rates"
 grep -Fxq 'tempo 80.25 beat 3' "$work/rates"
+# A fermata halves 180 to 90 temporarily. Losing the requested 90 on
+# beat 3 would make beat 4 twice as fast, even though beat 3 plays at 90.
+fast='<direction><direction-type><words>Fast</words></direction-type><sound tempo="180"/></direction>'
+slow='<direction><direction-type><words>Slow</words></direction-type><sound tempo="90"/></direction>'
+quarter='<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note>'
+held="${quarter%</note>}<notations><fermata/></notations></note>"
+cat > "$work/lost.musicxml" <<EOF
+<score-partwise><part-list><score-part id="A"/></part-list>
+<part id="A"><measure number="1">$attrs$fast
+  <direction><direction-type><words>Slow</words></direction-type><offset sound="yes">2</offset><sound tempo="90"/></direction>
+$half$held$quarter</measure></part></score-partwise>
+EOF
+code=0
+"$b" check "$work/lost.musicxml" --json 2>"$work/tempo-error" || code=$?
+test "$code" = 1
+test "$(wc -l < "$work/tempo-error")" -eq 1
+grep -q '"line":3,"column":3.*beat 3.0.*skipped tempo 90.*180 BPM.*fermata' "$work/tempo-error"
+code=0
+"$b" edit "$work/lost.musicxml" -o "$work/protected.mscz" 'transpose bars 1-1 +2' 2>"$work/edit-error" || code=$?
+test "$code" = 25
+grep -q 'skipped tempo 90.*180 BPM' "$work/edit-error"
+cmp "$work/song.mscz" "$work/protected.mscz"
+# Place the mark between the notes and repeat it on a second staff.
+bar="<measure number=\"1\">$attrs$fast$half$slow$held$quarter</measure>"
+cat > "$work/shared.musicxml" <<EOF
+<score-partwise><part-list><score-part id="A"/><score-part id="B"/></part-list>
+<part id="A">$bar</part><part id="B">$bar</part></score-partwise>
+EOF
+"$b" check "$work/shared.musicxml" --json
+"$b" edit "$work/shared.musicxml" -o "$work/shared.mscz" 'transpose bars 1-1 +2' > "$work/edit"
+"$b" --text "$work/shared.mscz" > "$work/rates"
+grep -Fxq 'tempo 45 beat 3' "$work/rates"
+grep '^tempo ' "$work/rates" | tail -1 | grep -q '^tempo 90 beat 3\.99'
 # No new note starts at either tempo mark. Verify both beats in the
 # reopened native file against the original draft.
 cat > "$work/held.bstext" <<'EOF'
