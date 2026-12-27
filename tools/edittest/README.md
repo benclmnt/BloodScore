@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime` and `tempo`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime`, `tempo` and `transpose`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -72,6 +72,22 @@ change, check must warn and edit must refuse. Every accepted edit input
 is saved to MSCZ and reopened before comparing tempos. The `tempo` theme
 chooses one of these probes and its rate from the seed. The reduced
 report includes the generated MusicXML for direct CLI testing.
+
+## Transposing imports
+
+`case proof-transpose FORMAT WIND FIFTHS` builds a one-bar import. Use
+`mid` or `musicxml` with `trumpet`, `clarinet`, `horn` or `sax`. The
+`transpose` theme weights written C twice as often as either of two
+printed signatures. For example, `case proof-transpose mid trumpet 0`
+gives the trumpet its own key event and a single sounding A flat. The
+player should see B flat. Longer probes include repeated notes and
+a cancellation.
+
+The driver saves the import to both loose MSCX and an MSCZ project
+through the verified writer, omitting the archive thumbnail. It reopens
+each published file and compares the written key, pitch, spelling and
+visible accidental at each attack against the original import. The
+report includes the generated MIDI or MusicXML for direct CLI testing.
 
 ## Selection scripts
 

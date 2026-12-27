@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// Exercise the implicit C key as well as a printed signature. MIDI
+// names the sounding pitch, MusicXML names the player's written pitch.
+const WINDS: [str; 4] = ["trumpet", "clarinet", "horn", "sax"]
+
+fn transpose_step(x: u64) -> str {
+    let format = if x % 2 == 0 { "mid" } else { "musicxml" }
+    let wind = WINDS[x / 2 % WINDS.len()]
+    let key = [0i32, 0, 1, -2][x / 8 % 4]
+    "proof-transpose $format $wind $key"
+}
+
+fn transpose_source(w: [str]) -> Option<Vec<u8>> {
+    if w.len() != 5 { return .None }
+    let key = std.num.parse_i32(w[4]) ?? return .None
+    if key < -7 || key > 7 { return .None }
+    let (program, steps, semitones): (u8, i32, i32) = match w[3] {
+        "trumpet" => (56u8, -1, -2)
+        "clarinet" => (71, -1, -2)
+        "horn" => (60, -4, -7)
+        "sax" => (65, -5, -9)
+        _ => return .None
+    }
+    if w[2] == "mid" {
+        let t = ms_midi.Track.new()
+        t.message(0, 0xc0, program, 0)
+        t.meta(0, 0x59, [(if key < 0 { 256 + key } else { key }).to_u8(), 0])
+        // Keep the minimal instrumentChannels case. With an explicit
+        // signature also test repetition, cancellation and a sharp.
+        let pitches = [70i32, 70, 71, 66]
+        for i in 0..pitches.len() {
+            let pitch = (pitches[i] + semitones).to_u8()
+            t.message(480 * i.to_i64(), 0x90, pitch, 80)
+            t.message(480 * (i.to_i64() + 1), 0x90, pitch, 0)
+            if key == 0 { break }
+        }
+        return (try ms_midi.encode(ms_midi.File { division: 480, tracks: [move t] })).ok()
+    }
+    if w[2] != "musicxml" { return .None }
+    let part = "<part-name>${w[3]}</part-name><score-instrument id='I'><instrument-name>${w[3]}</instrument-name></score-instrument><midi-instrument id='I'><midi-program>${program + 1}</midi-program></midi-instrument>"
+    let trans = "<transpose><diatonic>$steps</diatonic><chromatic>$semitones</chromatic></transpose>"
+    let attrs = "<divisions>1</divisions><key><fifths>$key</fifths></key><time><beats>4</beats><beat-type>4</beat-type></time>$trans"
+    let notes = ""
+    for (step, alter) in [("B", -1i32), ("B", -1), ("B", 0), ("F", 1)] {
+        notes.push("<note><pitch><step>$step</step><alter>$alter</alter><octave>4</octave></pitch><duration>1</duration><type>quarter</type></note>")
+    }
+    let body = "<measure number='1'><attributes>$attrs</attributes>$notes</measure>"
+    .Some(std.bytes.of_str("<score-partwise version='4.0'><part-list><score-part id='P'>$part</score-part></part-list><part id='P'>$body</part></score-partwise>"))
+}
+
+@derive(Copy)
+struct WrittenNote {
+    tick: i32
+    pitch: i32
+    tpc: i32
+    key: i32
+    sign: ms_score.AccidentalType
+}
+
+// One monophonic bar. Inspect the visible accidental attached to each
+// notehead, including generated signs that have no item in the file.
+fn written_notes(s: ms_score.Score) -> Vec<WrittenNote> {
+    let layout = ms_layout.lay_out(s)
+    let notes: Vec<WrittenNote> = []
+    for bar in layout.bars {
+        let signs = Vec.filled(bar.els.len(), ms_score.AccidentalType.None)
+        for e in bar.els {
+            if e.kind is .Accidental && e.of != ms_layout.NONE && e.is(ms_layout.EL_VISIBLE) {
+                signs[e.of] = ms_score.AccidentalType.from_int(e.sub) ?? .None
+            }
+        }
+        for i in 0..bar.els.len() {
+            let head = bar.els[i]
+            if !(head.kind is .Note) || !head.is(ms_layout.EL_VISIBLE) { continue }
+            let id = head.item
+            let at = s.tick(id)
+            notes.push(WrittenNote {
+                tick: at.ticks(), pitch: s.written_pitch(id), tpc: s.written_tpc(s.note(id)),
+                key: s.key(s.staff_of(id), at), sign: signs[i]
+            })
+        }
+    }
+    notes
+}
+
+fn written_difference(before: [WrittenNote], after: [WrittenNote]) -> str {
+    if before.len() != after.len() { return "changed score note count ${before.len()} -> ${after.len()}" }
+    for i in 0..before.len() {
+        let (a, b) = (before[i], after[i])
+        if a.tick != b.tick || a.pitch != b.pitch || a.tpc != b.tpc { return "lost written note at ${a.tick} pitch ${a.pitch} tpc ${a.tpc}" }
+        if a.key != b.key || a.sign != b.sign {
+            return "changed score at ${a.tick} pitch ${a.pitch} key ${a.key} -> ${b.key} accidental ${a.sign.name()} -> ${b.sign.name()}"
+        }
+    }
+    ""
+}
+
+fn proof_transpose(w: [str]) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let data = transpose_source(w) ?? return "invalid transposition proof"
+    let dir = std.r#test.TempDir.with_prefix("edittest-transpose") ?? return "transpose temporary directory"
+    defer dir.close_quiet()
+    let source = bscore.read_document("source.${w[2]}", move data, bscore.OpenParams {}) ?? return "transpose import"
+    let s = source.scores[0]
+    if s.staves.len() != 1 || s.concert_pitch || s.instrument(0, ms_score.FRACTION_ZERO).transpose.chromatic == 0 { return "expected transposing instrument" }
+    let before = written_notes(s)
+    if before.is_empty() { return "missing written notes" }
+    let errors = ""
+    for ext in ["mscx", "mscz"] {
+        let path = std.path.join(dir.path(), "saved.$ext")
+        let detail = save_wind(source, before, path, ext)
+        if !detail.is_empty() { errors.push("reopen $ext $detail ") }
+    }
+    errors.trim()
+}
+
+// Use the normal writers and verified publication for both formats.
+// Skip only the archive thumbnail, which requires fonts beside the binary.
+priv fn save_wind(d: ms_score.Doc, before: [WrittenNote], path: str, ext: str) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let place = bscore.Place.find(path) ?? return "destination"
+    let data = if ext == "mscx" {
+        bscore.encode_score(path, "saved", d.scores[0], .Mscx) ?? return "encode"
+    } else { bscore.saved_project(path, d) ?? return "encode" }
+    let outcome = place.save(.Whole(d), data, []) ?? return "write failed"
+    match outcome {
+        .Written { bad } => if !bad.is_empty() { return "invalid measure" }
+        .Refused { loss, .. } => return "refused ${loss.text}"
+        .NoRoom | .NoBackup => return "destination unavailable"
+    }
+    let bytes = bscore.read_file(path) ?? return "missing file"
+    let back = bscore.read_document(path, move bytes, bscore.OpenParams {}) ?? return "read failed"
+    written_difference(before, written_notes(back.scores[0]))
+}
