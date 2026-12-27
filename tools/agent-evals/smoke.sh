@@ -32,6 +32,20 @@ grep -q 'Eb4/4' "$work/diff"
 "$b" check "$work/fixed.mscz"
 printf 'part Alto\n1.1.1 A3/4\n' > "$work/broken.bstext"
 cp "$work/song.mscz" "$work/protected.mscz"
+# No partial write or partial diff when a later command hits a rest.
+code=0
+"$b" edit "$work/in.bstext" -o "$work/protected.mscz" --json "$cmd" \
+    'set bar 2 beat 4 voice 1 to A4 quarter' >"$work/partial" 2>"$work/refusal" || code=$?
+test "$code" = 25
+test ! -s "$work/partial"
+test "$(wc -l < "$work/refusal")" -eq 1
+grep -q 'in.bstext","line":11,"column":18.*bar 2, beat 4, voice 1: found R/4 (a rest)' "$work/refusal"
+cmp "$work/song.mscz" "$work/protected.mscz"
+code=0
+"$b" edit "$work/song.mscz" --dry-run 'set bar 1 beat 4 voice 1 to A4 half' 2>"$work/refusal" || code=$?
+test "$code" = 25
+test "$(wc -l < "$work/refusal")" -eq 1
+grep -q 'song.mscz.*beat 4, voice 1: found E4/2 starting on beat 3' "$work/refusal"
 if "$b" -o "$work/protected.mscz" "$work/broken.bstext" --json 2>"$work/error"; then exit 1; fi
 cmp "$work/song.mscz" "$work/protected.mscz"
 test "$(wc -l < "$work/error")" -eq 1

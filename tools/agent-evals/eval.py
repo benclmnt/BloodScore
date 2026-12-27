@@ -280,8 +280,22 @@ def edit_inputs(binary, folder, name, answers):
             current = out
     else:
         repair = name == "repair"
-        command = "set bar 1 beat 2 part 1 voice 1 to G4 quarter" if repair else "transpose bars 1-2 +2"
         edited = folder / "pitch.mscz" if repair else outputs[0]
+        command = "transpose bars 1-2 +2"
+        if repair:
+            # Start with the wrong duration. The only retry must come from
+            # the diagnostic and must still pass independent export grading.
+            run("-o", edited, source)
+            protected = edited.read_bytes()
+            wrong = "set bar 1 beat 2 part 1 voice 1 to G4 half"
+            attempt = subprocess.run([binary, "edit", source, "--json", "-o", edited, wrong],
+                                     capture_output=True, text=True)
+            assert attempt.returncode == 25 and not attempt.stdout and edited.read_bytes() == protected, attempt
+            error = json.loads(attempt.stderr)
+            assert error["file"] == str(source) and error["severity"] == "error", error
+            assert "part 1, staff 1, bar 1, beat 2, voice 1: found A4/4" in error["message"], error
+            command, = re.findall(r"Use '(set [^']+)'", error["message"])
+            assert command == wrong.replace("half", "quarter")
         preview = run("edit", source, "--dry-run", command)
         report = run("edit", source, "-o", edited, command)
         assert report == preview

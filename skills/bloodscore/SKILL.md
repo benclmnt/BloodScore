@@ -62,7 +62,9 @@ Check MusicXML before conversion. Addressed edits and verse changes stop on sour
     bscore --diff wind.mscz lower.mscz
     bscore check lower.mscz
 
-A set command changes one untied note of the stated duration on the first staff of the chosen part. Beat units follow the meter denominator. Transpose takes signed semitones up to an octave and an optional trailing part number written as part 2. Only a whole-score transpose with no part filter also moves the key signature. Inspect every changed row. Report the output path, checks run and remaining uncertainty.
+Use `set` on a single untied note starting on a whole-number beat on the first staff of the chosen part. Count beats in units of the meter denominator. Give the existing length as whole, half, quarter, eighth or 16th. If the message shows `D4/4`, confirm that D4 is the intended note before retrying with the suggested quarter command. A refusal leaves the output untouched. Retry the full command list.
+
+Transpose takes signed semitones up to an octave and an optional trailing part number written as part 2. Only a whole-score transpose with no part filter also moves the key signature. Inspect every changed row. Report the output path, checks run and remaining uncertainty.
 
 ## Edit verses and make practice files
 

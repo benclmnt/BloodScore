@@ -15,6 +15,8 @@ Put bscore on PATH. Run sh skills/install.sh from the checkout to link the two s
 
 Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof.png with the source before reporting success. A crop covers a rectangle on one page, so it may include neighboring music. If the range crosses pages, run each suggested `--bars` range with a different output path.
 
+The duration in `set` checks that you found the intended note. For example, if you asked for `G4 half` and the diagnostic shows `A4/4`, check the address against the source. To change just that pitch, retry with `G4 quarter`. If a note spans the requested beat, the message gives its starting beat. Check the voice before moving the edit there. A failed command leaves the output untouched, even if earlier commands in the same invocation succeeded.
+
 ## Input limits
 
 The compact format handles regular bars, one staff per declared part and up to four voices. Put changes to meter, key or tempo before the first voice of a bar. This example moves the second staff to two flats in bar 2 and slows both parts on beat 3.

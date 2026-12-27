@@ -32,7 +32,84 @@ priv fn address_notes(s: ms_score.Score, first: u64, last: u64, staff: u64, limi
     expected
 }
 
-fn change_at(mut e: ms_edit.Editor, command: str, telling: Telling = .Lines) needs { std.sys.Stdio } fails { Failure } {
+struct EditProblem {
+    reason: Failure = .EditRefused
+    pos: ms_text.Location = ms_text.Location {}
+    message: str
+}
+
+// A segment in another voice may start in the middle of this voice's note.
+// Find the event covering the beat, then require its exact onset for set.
+priv fn covering(s: ms_score.Score, m: ms_score.ItemId, tr: u64, offset: ms_score.Fraction) -> ms_score.ItemId {
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() && s.segment(seg).rtick <= offset {
+        let cr = s.el(seg, tr)
+        let start = s.segment(seg).rtick
+        if cr.ok() && (start == offset || start.add(s.actual_ticks(cr)) > offset) { return cr }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn set_target(s: ms_score.Score, a: [str], staff: u64, i: u64, count: u64, sources: ms_text.Sources) -> (u64, ms_score.ItemId, i32, i32) fails { EditProblem } {
+    let syntax = EditProblem { reason: .NotSupported, message: "Use 'set bar 1 beat 2 part 1 voice 1 to E4 quarter' with whole numbers for bar, beat, part and voice." }
+    if a.len() != i+5 || a[0] != "set" || a[1] != "bar" || a[3] != "beat" || a[i] != "voice" || a[i+2] != "to" { fail syntax }
+    let bar = number(a, 2) ?? fail syntax
+    let beat = number(a, 4) ?? fail syntax
+    let voice = number(a, i+1) ?? fail syntax
+    if staff >= s.staves.len() { fail EditProblem { message: "No staff to edit. Check the part with --text." } }
+    let part = s.staves[staff].part + 1
+    let where = "part $part, staff ${staff+1}, bar $bar, beat $beat, voice $voice"
+    if bar == 0 || bar > count { fail EditProblem { message: "$where: choose a physical bar from 1 to $count, counting any pickup." } }
+    if voice == 0 || voice > ms_score.VOICES { fail EditProblem { message: "$where: choose a voice from 1 to ${ms_score.VOICES}." } }
+    let m = bar_no(s, bar)
+    let sig = s.measure(m).timesig
+    if beat == 0 || beat > sig.num.to_u64() {
+        fail EditProblem { message: "$where: count beats from 1 to ${sig.num} in units of 1/${sig.den}." }
+    }
+    let offset = ms_score.Fraction.new(beat.to_i32()-1, sig.den)
+    let tr = staff * ms_score.VOICES + voice - 1
+    let cr = covering(s, m, tr, offset)
+    if !cr.ok() {
+        fail EditProblem { message: "$where: no note or rest here. Check row $bar.${staff+1}.$voice with --text and choose a note onset." }
+    }
+    let start = s.tick(cr).sub(s.measure(m).tick)
+    let pos = sources.at(bar, tr, start.ticks())
+    let at = "$where: found ${ms_text.event_text(s, cr)}"
+    if start != offset {
+        let from = 1.0 + start.to_real() * sig.den.to_f64()
+        fail EditProblem { pos, message: "$at starting on beat $from. Set needs a note starting on the requested beat." }
+    }
+    if !(s.kind(cr) is .Chord) || s.chord_rest(cr).notes != 1 {
+        let kind = if s.kind(cr) is .Chord { "a chord" } else if s.kind(cr) is .MeasureRepeat { "a measure repeat" } else { "a rest" }
+        fail EditProblem { pos, message: "$at ($kind). Choose a single untied note with --text." }
+    }
+    let n = s.top_note(cr)
+    if s.note(n).tie_back.ok() || s.note(n).tie_for.ok() {
+        fail EditProblem { pos, message: "$at in a tie. Set needs a single untied note. Edit the whole tie in the source." }
+    }
+    let pitch = a[i+3]
+    let (midi, tpc) = ms_text.pitch(pitch) ?? fail EditProblem { pos, reason: .NotSupported, message: "$at. Replace '$pitch' with a concert pitch such as Eb4." }
+    let length = s.actual_ticks(cr)
+    let name = ""
+    let reason = Failure.NotSupported
+    for ty in [ms_score.DurationType.VWhole, .VHalf, .VQuarter, .VEighth, .V16th] {
+        if length == ty.fraction() { name = ty.name() }
+        if a[i+4] == ty.name() { reason = .EditRefused }
+    }
+    if name.is_empty() {
+        fail EditProblem { pos, message: "$at with an unsupported length. Set takes whole, half, quarter, eighth or 16th. Edit this note in the source." }
+    }
+    if s.note(n).pitch == midi && s.note(n).tpc1 == tpc {
+        fail EditProblem { pos, message: "$at. This note is already $pitch. Check the address or omit this command." }
+    }
+    if a[i+4] != name {
+        fail EditProblem { pos, reason, message: "$at. Set keeps the duration. Use 'set bar $bar beat $beat part $part voice $voice to $pitch $name'." }
+    }
+    (bar, cr, midi, tpc)
+}
+
+fn change_at(mut e: ms_edit.Editor, command: str, sources: ms_text.Sources = ms_text.Sources {}) fails { EditProblem } {
     let a = words(command)
     let trans = word(a, 0) == "transpose" && word(a, 1) == "bars"
     let count = bars(e.s()).len()
@@ -41,8 +118,9 @@ fn change_at(mut e: ms_edit.Editor, command: str, telling: Telling = .Lines) nee
     let first: u64 = 0
     let limit = e.s().staves.len()
     if named {
-        let part = number(a, part_at+1)?
-        if part == 0 || part > e.s().parts.len() { fail Failure.EditRefused }
+        let part = number(a, part_at+1) ?? fail EditProblem { reason: .NotSupported, message: "Give a part number starting at 1." }
+        if part == 0 || part > e.s().parts.len() { fail EditProblem { message: "Choose a part from 1 to ${e.s().parts.len()}." } }
+        if e.s().parts[part-1].staves == 0 { fail EditProblem { message: "Part $part has no staff. Check the part with --text." } }
         first = e.s().parts[part-1].staff
         limit = first + e.s().parts[part-1].staves
     }
@@ -50,52 +128,27 @@ fn change_at(mut e: ms_edit.Editor, command: str, telling: Telling = .Lines) nee
     let contract = ms_edit.Contract { action: command.clone(), effect: if trans { .Range } else { .Pitch } }
     let expected: Vec<Expected> = []
     if trans {
-        if a.len() != (if named { 6 } else { 4 }) { fail Failure.NotSupported }
-        let (start, end) = bar_range(a[2], count)?
+        let syntax = EditProblem { reason: .NotSupported, message: "Use 'transpose bars 1-2 +2' with a nonzero shift of at most 12 semitones and an optional trailing 'part 1'." }
+        if a.len() != (if named { 6 } else { 4 }) { fail syntax }
+        let (start, end) = bar_range(a[2], count) ?? fail EditProblem { reason: .InvalidScoreRegion, message: "Choose bars A-B in ascending order from 1 to $count." }
         let by = std.num.parse_i64(if a[3].starts_with("+") { a[3][1..].clone() } else { a[3].clone() }) ?? 0
-        if by < -12 || by > 12 || by == 0 { fail Failure.NotSupported }
+        if by < -12 || by > 12 || by == 0 { fail syntax }
         let interval = ms_score.Interval.from_semitones(by.abs().to_i32())
         let index: u32 = 0
         for i in 0..ms_score.INTERVALS.len() { if ms_score.INTERVALS[i] == interval { index = i.to_u32() } }
-        if index == 0 { fail Failure.EditRefused }
+        if index == 0 { fail EditProblem { message: "Cannot transpose by $by semitones." } }
         expected = address_notes(e.s(), start, end, first, limit, by.to_i32())
         contract.from = bar_tick(e.s(), start)
         contract.to = bar_tick(e.s(), end+1)
         contract.first_track = first * ms_score.VOICES
         contract.end_track = limit * ms_score.VOICES
-        select_bars(mut e, start, end, first, limit)?
+        select_bars(mut e, start, end, first, limit) catch { why => fail EditProblem { reason: why, message: why.message() } }
         e.begin(command)
         if !e.transpose(ms_edit.TransposeOptions { mode: .ByInterval, direction: if by > 0 { .Up } else { .Down }, interval: index,
-            keys: !named && start == 1 && end == count, chord_names: true }) { fail Failure.TransposeFailed }
+            keys: !named && start == 1 && end == count, chord_names: true }) { fail EditProblem { reason: .TransposeFailed, message: Failure.TransposeFailed.message() } }
     } else {
-        let i: u64 = if named { 7 } else { 5 }
-        if a.len() != i+5 || a[0] != "set" || a[1] != "bar" || a[3] != "beat" || a[i] != "voice" || a[i+2] != "to" { fail Failure.NotSupported }
-        let bar = number(a, 2)?
-        let beat = number(a, 4)?
-        let voice = number(a, i+1)?
-        if bar == 0 || bar > count || beat == 0 || voice == 0 || voice > ms_score.VOICES || first >= limit { fail Failure.EditRefused }
-        let m = bar_no(e.s(), bar)
-        let sig = e.s().measure(m).timesig
-        if beat > sig.num.to_u64() { fail Failure.EditRefused }
-        let offset = ms_score.Fraction.new(beat.to_i32()-1, sig.den)
-        let tr = first * ms_score.VOICES + voice - 1
-        let seg = first_of(e.s(), m, tr)
-        while seg.ok() && e.s().segment(seg).rtick < offset { seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST) }
-        if !seg.ok() || e.s().segment(seg).rtick != offset { fail Failure.EditRefused }
-        let cr = e.s().el(seg, tr)
-        if !cr.ok() || !(e.s().kind(cr) is .Chord) || e.s().chord_rest(cr).notes != 1 { fail Failure.EditRefused }
-        let den: i32 = match a[i+4] {
-            "whole" => 1
-            "half" => 2
-            "quarter" => 4
-            "eighth" => 8
-            "16th" => 16
-            _ => fail Failure.NotSupported
-        }
-        if e.s().actual_ticks(cr) != ms_score.Fraction.new(1, den) { fail Failure.EditRefused }
+        let (bar, cr, midi, tpc) = set_target(e.s(), a, first, if named { 7 } else { 5 }, count, sources)?
         let n = e.s().top_note(cr)
-        if e.s().note(n).tie_back.ok() || e.s().note(n).tie_for.ok() { fail Failure.EditRefused }
-        let (midi, tpc) = ms_text.pitch(a[i+3]) ?? fail Failure.NotSupported
         let other = ms_score.transpose_tpc(tpc, e.s().transposition(first, e.s().tick(cr)).flipped(), true)
         contract.from = e.s().tick(cr)
         // A changed accidental can require a natural later in the same
@@ -109,15 +162,23 @@ fn change_at(mut e: ms_edit.Editor, command: str, telling: Telling = .Lines) nee
         e.set_pitch(n, ms_edit.NoteVal { pitch: midi, tpc1: tpc, tpc2: other })
     }
     e.end()
-    if e.take_refusal().is_some() { fail Failure.RestsShut }
+    if e.take_refusal().is_some() { fail EditProblem { reason: .RestsShut, message: Failure.RestsShut.message() } }
     let violations = ms_edit.check(before, ms_edit.inventory(e.doc), contract)
     if !violations.is_empty() {
-        tell_failure("${violations[0].message()} outside the requested change. No score written.", telling)
-        fail Failure.EditRefused
+        fail EditProblem { message: "${violations[0].message()} outside the requested change." }
     }
     let actual = address_notes(e.s(), 0, 0, 0, 0, 0)
-    if actual.len() != expected.len() { fail Failure.EditRefused }
-    for x in expected { if !e.s().alive(x.id) || e.s().note(x.id).pitch != x.pitch { fail Failure.EditRefused } }
+    if actual.len() != expected.len() { fail EditProblem { message: "The edit changed the number of notes." } }
+    for x in expected {
+        if !e.s().alive(x.id) || e.s().note(x.id).pitch != x.pitch {
+            fail EditProblem { message: "The resulting pitches did not match the request. Check linked staves and ties." }
+        }
+    }
+}
+
+priv fn report_edit(path: str, cmd: str, why: EditProblem, telling: Telling) -> u8 needs { std.sys.Stdio } {
+    tell_problems(path, [ms_musicxml.Problem { fatal: true, line: why.pos.line, column: why.pos.column, message: "'$cmd' failed. ${why.message} No score written." }], telling)
+    why.reason.status()
 }
 
 fn address_edit(a: Args) -> u8 needs { Machine, std.tasks.Tasks } fails { Failure } {
@@ -135,13 +196,12 @@ fn address_edit(a: Args) -> u8 needs { Machine, std.tasks.Tasks } fails { Failur
     let before = ms_text.rows(e.s(), score_title(e.s()))
     let report = ""
     for cmd in args[2..] {
-        if (try change_at(mut e, cmd, params.telling)) is .Err(why) {
-            tell_failure("'$cmd' failed. Check --text for the part, bar and voice. Use 'transpose bars 1-2 +2' or 'set bar 1 beat 2 part 1 voice 1 to E4 quarter' on a single untied note of the stated length.", params.telling)
-            fail why
+        if (try change_at(mut e, cmd, p.sources)) is .Err(why) {
+            return report_edit(args[1], cmd, why, params.telling)
         }
         let after = ms_text.rows(e.s(), score_title(e.s()))
         let changes = ms_text.diff(before, after)
-        if changes.is_empty() { tell_failure("'$cmd' made no visible change", params.telling); fail Failure.EditRefused }
+        if changes.is_empty() { return report_edit(args[1], cmd, EditProblem { message: "No visible change. Check the selection with --text." }, params.telling) }
         report.push("$cmd\n$changes")
         before = move after
     }
