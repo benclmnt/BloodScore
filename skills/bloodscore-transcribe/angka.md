@@ -10,7 +10,7 @@ Then transcribe one bar at a time into UTF-8 `hymn.angka`. Use the [format guide
 
 - One digit or bracket group fills a quarter. Each pair of brackets splits its slot into two equal parts. `[56]` shares one line, `[[12][34]]` shares two. Copy each rest as `0`.
 - Read vertical dots separately from horizontal ones. `1^` has a high octave dot, `1_` a low one. A dot to the right is a continuation. In `5 [.6]`, 5 lasts a beat and a half. A diagonal across a digit belongs to its pitch, e.g. `4/` or `7\`. A comma high beside a digit can be a breath, written `'`.
-- For each bar, put one `w: ` row per aligned verse. Hyphenate divided words, use `_` to hold a syllable, `*` to skip a note and `~` between words on a single note. Rests, tied continuations and prolongation dots consume no syllables. Place `Refrein` on a line before its bar. Use `V ` rows at the end for later verses printed as paragraphs, including their numbers.
+- For each bar, number the aligned verse rows `w1:`, `w2:` and so on. Hyphenate divided words, use `_` to hold a syllable, `*` to skip a note and `~` between words on a single note. Rests, tied continuations and prolongation dots consume no syllables. Place `Refrein` on a line before its bar. Use `V ` rows at the end for later verses printed as paragraphs, including their numbers.
 - Check that a line break hasn't turned a continuation into an attack. A duration over a bar line needs a tie. Do not invent unreadable pitches or missing text. Record the bar, beat and alternatives for each uncertain mark and request a clearer crop when necessary.
 
 ## Render and compare

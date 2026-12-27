@@ -22,11 +22,11 @@ for file in "$root"/pkg/angka/tests/*.angka; do
     for output in "$tmp/$name-1.png" "$tmp/$name.pdf" "$tmp/$name.musicxml"; do test -s "$output"; done
     echo "$name passed"
 done
-printf 'do = c\n4 ketuk\n| 1 2 3 4 |\nw: Pa-gi\n' > "$tmp/bad.angka"
+printf 'do = c\n4 ketuk\n| 1 2 3 4 |\nw1: Pa-gi\n' > "$tmp/bad.angka"
 status=0
 "$bin" --lyrics-check "$tmp/bad.angka" 2>"$tmp/diagnostic" || status=$?
 test "$status" -eq 1
-grep -q 'bad.angka:4:4:.*bar 1, verse 1.*4 sung notes.*2 slots' "$tmp/diagnostic"
+grep -q 'bad.angka:4:5:.*bar 1, verse 1.*4 sung notes.*2 slots' "$tmp/diagnostic"
 
 # A marking outside the transcription format must survive in the native
 # score. Do not overwrite a transcription with a lossy approximation.

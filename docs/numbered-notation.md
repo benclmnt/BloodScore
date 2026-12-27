@@ -21,18 +21,18 @@ Judul Cahaya Pagi
 Kredit Latihan vokal
 
 | 5_ |
-w: Pa-
+w1: Pa-
 | 1 [23] 4 5 |
-w: gi te-lah da-tang
+w1: gi te-lah da-tang
 | 3 [.2] 1 0' |
-w: di si-ni
+w1: di si-ni
 Refrein
 |: (3 [45)] 6 5~ |
-w: Ki-ta ber-nya-nyi
+w1: Ki-ta ber-nya-nyi
 | 5 4/ 5 1^ :|
-w: de-ngan ri-
+w1: de-ngan ri-
 | 1^ . 0 |
-w: ang
+w1: ang
 
 V 2. Langit mulai terang
 V    Burung kecil terbang
@@ -47,7 +47,7 @@ V    Burung kecil terbang
 | `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
 | `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last. |
-| `w: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by a note in that bar. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use another w: row for another aligned verse on that bar. |
+| `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by a note in that bar. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
 
 ```sh
