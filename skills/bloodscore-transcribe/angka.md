@@ -25,13 +25,19 @@ bscore -o check.angka hymn.angka
 diff -u hymn.angka check.angka
 ```
 
-Resolve each line and column diagnostic and rerender. Never use force to pass a damaged bar. Inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a high dot touching the arc. Recheck standalone verses and credits character by character. Correct the text, rerender and repeat until each readable mark agrees.
+Resolve each line and column diagnostic and rerender. Never use force to pass a damaged bar. Inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a high dot touching the arc.
+
+For small print, compare an enlarged proof and a second proof at the source scale. Match the digit heights in the second proof. When two digits share duration lines, count the dots above the pair and check which digit each dot sits over.
+
+Recheck standalone verses and credits character by character. Correct the text, rerender and repeat until each readable mark agrees.
 
 Report exact bars divided by total bars, before and after correction. An uncertain mark makes its bar unverified. List each remaining discrepancy and whether glare, curvature, small print or something else obscured the evidence. Score headers and stanza lines separately. Deliver the checked text and requested outputs. A round trip checks the encoding. Only comparison with the source checks the transcription.
 
 ## Measuring a trial with an answer key
 
-Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Give the reader only the photo. Keep each first reading and the corrected reading in separate files. Freeze both before revealing the original. Record unresolved bar numbers for each reading, counting a pickup as bar 1.
+Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Use a different unfamiliar page for each condition so a clean reading cannot supply missing marks in the hard photos. Keep the same camera distance for the small-print test and print that page at half size. Include all four page edges and leave the original photo untouched.
+
+Give the reader only the photo. Keep each first reading and the corrected reading in separate files. Freeze both before revealing the original. Record unresolved bar numbers for each reading, counting a pickup as bar 1.
 
 From the repository root, score each valid draft against the original. For example, if bar 2 was unclear on the first pass, run
 
