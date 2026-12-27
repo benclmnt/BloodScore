@@ -50,6 +50,12 @@ def score(parts, verses=(), fifths=0):
         body += "</part>"
     return f'<score-partwise version="4.0"><part-list>{names}</part-list>{body}</score-partwise>'
 
+def ink(element, fallback="#000000"):
+    color = element.get("color", fallback).upper() if element is not None else fallback
+    # MusicXML's optional first byte is opacity.
+    return "#" + color[3:] if len(color) == 9 and color.startswith("#FF") else color
+
+
 def lyric_signature(lyric, visible):
     above = lyric.get("placement") == "above"
     if "placement" not in lyric.attrib:
@@ -68,7 +74,7 @@ def lyric_signature(lyric, visible):
         else:
             runs.append((style, text.text or ""))
     return (lyric.get("number", "1"), lyric.get("print-object", visible), lyric.findtext("syllabic", "single"),
-            above, lyric.get("color", "#000000").upper(), tuple(runs),
+            above, ink(lyric), tuple(runs),
             tuple(e.get("type") or "start" for e in lyric.findall("extend")))
 
 
@@ -139,6 +145,9 @@ def signature(xml):
                 length = Fraction(int(n.findtext("duration")), div)
                 if n.find("chord") is None:
                     start = at
+                    # One stem per chord. Its color and each notehead color
+                    # independently override the note's default ink.
+                    rows.append(("stem", p, m, start, ink(n.find("stem"), ink(n))))
                     attacks.append((start, []))
                     at += length
                 elif start is None:
@@ -156,7 +165,7 @@ def signature(xml):
                 voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
                 visible = n.get("print-object", "yes") == "yes" and n.findtext("notehead") != "none"
                 written = (n.findtext("type", "quarter"), len(n.findall("dot")),
-                           int(n.findtext("staff", "1")), voice, visible)
+                           int(n.findtext("staff", "1")), voice, visible, ink(n.find("notehead"), ink(n)))
                 marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
                 attacks[-1][1].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
                                        n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks))
@@ -293,13 +302,28 @@ def check_crops(args, folder, styled):
         full_size = int.from_bytes(left[offset:offset+4], "big")
         half_size = int.from_bytes(small[offset:offset+4], "big")
         assert abs(full_size - 2 * half_size) <= 1
-    for tag in ("note", "lyric"):
+    for tag in ("note", "lyric", "notehead", "stem"):
         root = ET.fromstring(styled)
-        root.find(f".//measure[@number='2']//{tag}").set("color", "#0000FF")
+        note = root.find(".//measure[@number='2']/note")
+        if tag in ("notehead", "stem"):
+            node = ET.Element(tag)
+            node.text = "normal" if tag == "notehead" else "up"
+            note.insert(list(note).index(note.find("lyric")), node)
+        else:
+            node = note if tag == "note" else note.find(tag)
+        node.set("color", "#0000FF")
         src = folder / f"blue-{tag}.musicxml"
         src.write_bytes(ET.tostring(root))
         project = src.with_suffix(".mscz")
         subprocess.run([args.binary, "-o", project, src], check=True)
+        changed = src.read_text()
+        assert signature(changed) != signature(styled)
+        assert check([project], [changed], args.binary) and not check([project], [styled], args.binary)
+        diff = subprocess.run([args.binary, "--diff", saved, project], capture_output=True, text=True)
+        assert diff.returncode == 1 and "+ 2.1.1 D4/4" in diff.stdout, diff
+        assert ("@color(D4,#0000FF)" in diff.stdout) == (tag in ("note", "notehead")), diff
+        assert ("@color(stem,#0000FF)" in diff.stdout) == (tag in ("note", "stem")), diff
+        assert ("@color(w1,#0000FF)" in diff.stdout) == (tag == "lyric"), diff
         assert proof(project, 1) == left, tag
         assert proof(project, 2) != right, tag
 
@@ -314,6 +338,9 @@ def check_lyric_styles(args, folder, plain):
     assert signature(styled.replace("bi</text><text>rds", "bir</text><text>ds")) != signature(styled)
     assert signature(plain.replace("<text>Blue", "<text>Bl</text><elision/><text>ue")) != signature(plain)
     assert signature(plain.replace("<text>Blue", '<text font-weight="normal">Bl</text><text>ue')) == signature(plain)
+    black = plain.replace("<note>", '<note color="#112233">', 1).replace(
+        "</type>", '</type><stem color="#FF000000">up</stem><notehead color="#000000">normal</notehead>', 1)
+    assert signature(black) == signature(plain)
     if not args.skill:
         return
     src = folder / "styled.musicxml"

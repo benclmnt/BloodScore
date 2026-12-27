@@ -18,7 +18,7 @@ The melody self-test also moves an extender while keeping pitches and syllables 
 
 The melody check compares lyric placement above or below the staff, color and emphasis within each syllable. In skill mode it changes one plain word, then one bold italic word, each time checking the saved result against the expected MusicXML. Replacing a word that changes style halfway through must produce one diagnostic at its beat and preserve the earlier output.
 
-For the melody crop check, skill mode recolors the first note or syllable in bar 2 and reopens each project. Each change must alter the bar 2 PNG and leave the bar 1 PNG byte-identical. Halving the resolution from 180 to 90 dpi must halve both image dimensions within pixel rounding.
+For the melody crop check, skill mode recolors the first note, notehead, stem or syllable in bar 2 and reopens each project. The diff and grader must identify each change, including the separate stem and head colors inherited from a note. Each change must alter the bar 2 PNG and leave the bar 1 PNG byte-identical. Halving the resolution from 180 to 90 dpi must halve both image dimensions within pixel rounding.
 
 The piano self-test repeats a C4 and E4 chord across a barline. Four versions tie the lower pitch, the upper pitch, both or the lower pitch with a hidden tie. The grader compares playback ties and written ties separately, including visibility. In skill mode the three visible ties pass through compact drafts. All four saved projects must match their own sources. Comparing just the second bar must identify the pitch held over from the first.
 
