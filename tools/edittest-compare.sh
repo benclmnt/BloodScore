@@ -10,7 +10,7 @@ trap 'rm -rf "$tmp"' EXIT
 spec="$tmp/edittest.edit"
 awk '
     /^ *#/ || NF == 0 {next}
-    $2 ~ /^(undo|redo|copy-paste|slurs|add-excerpt|selection-save|hide-voice|mmrest-text|realtime)$/ || $NF ~ /^(add-slur|action:\/\/notation\/(undo|redo))$/ {exit 2}
+    $2 ~ /^(undo|redo|copy-paste|slurs|add-excerpt|selection-save|hide-voice|delete-cue|mmrest-text|realtime)$/ || $NF ~ /^(add-slur|action:\/\/notation\/(undo|redo))$/ {exit 2}
     {$1="sequence"; print}
 ' "$1" > "$spec" || { echo "unsupported headless operation" >&2; exit 2; }
 shift

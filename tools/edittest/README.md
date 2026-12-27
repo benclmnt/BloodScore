@@ -96,3 +96,10 @@ object and primitive, using the SMuFL glyph when only the page is named.
 For unlabeled lines and paths the owner is an estimate. Recheck with
 `tools/edittest.sh --layout-replay SCORE`. Layout tasks use the same
 opt-in board as edit tasks and go at the end of the layout section.
+
+## Targeting a cue note
+
+The grace theme also selects individual trill cues. `case delete-cue 0 required`
+targets the first small note on an ornament or trill line. The score must
+stay unchanged and the selection must return to the principal note. Omit
+`required` to allow a previous step to have removed the target.
