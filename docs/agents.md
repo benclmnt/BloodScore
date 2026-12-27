@@ -27,4 +27,10 @@ The compact format handles regular bars, one staff per declared part, up to four
     F =F F/ F/ G | F2 G2 |]
     w: Up and on we go | back home
 
-Check flags structural issues and likely transcription errors. Vocal ranges are approximate. A missing syllable in an existing score may be an intentional skip. Compare the lyric chart with the page. Keep a separate source and verify the reopened project.
+## Interpret check results
+
+`bscore check FILE --json` writes one diagnostic per line to stderr. A clean score exits 0. Findings exit 1. An unreadable draft can fail during import, so inspect stderr on every nonzero exit. Line and column count characters from 1 in a draft. For imported scores, use the part, staff, bar, beat and voice when line and column are zero.
+
+For a missing row, insert the address the message names before the reported line. For a short bar, check for a missed note before filling the gap with rests. Check compares a pickup with a shortened final bar in the same meter. A complete final bar is allowed.
+
+Warnings are prompts to compare with the source. The accidental check looks for a written pitch at least two semitones from the key in an otherwise diatonic voice across the bar and its neighbors. Voice ranges come from the score or the corresponding MuseScore vocal template. For SA and TB the first two voices are checked separately. A semitone beyond the range and small excursions in a phrase are allowed. Verify chromatic passages, octave choices and intentional lyric skips against the page even with a clean result.

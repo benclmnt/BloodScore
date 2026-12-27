@@ -56,3 +56,21 @@ printf 'part SA\n1.1.1 C4/1\nw1: Win- |\nw2: Blue |\nmeter 3/4\n2.1.1 D4/2 E4/4\
 "$b" --text "$work/words.mscz" --bars 2-2 > "$work/clip"
 grep -q 'meter 3/4' "$work/clip"
 grep -q 'w2: _ sky |' "$work/clip"
+printf 'part SA\npart TB\n1.1.1 C4/1\n  2.1.1 D4/1\n2.2.1 D3/1\n' > "$work/missing.bstext"
+if "$b" check "$work/missing.bstext" --json 2>"$work/missing"; then exit 1; fi
+grep -q '"line":4,"column":3.*missing row 1.2.1' "$work/missing"
+sed '3a\
+1.2.1 C3/1
+' "$work/missing.bstext" > "$work/complete.bstext"
+"$b" check "$work/complete.bstext" --json
+printf 'key -1\npart Piano\n1.1.1 A4/4 B#4/4 C5/2\n' > "$work/odd.bstext"
+code=0
+"$b" check "$work/odd.bstext" --json 2>"$work/odd" || code=$?
+test "$code" = 1
+grep -q '"line":3,"column":12,"severity":"warning".*beat 2.*accidental' "$work/odd"
+sed 's/B#4/Bb4/' "$work/odd.bstext" > "$work/scale.bstext"
+"$b" check "$work/scale.bstext" --json
+# Optional clean corpus, one score at a time.
+for score do
+    "$b" check "$score" --json
+done

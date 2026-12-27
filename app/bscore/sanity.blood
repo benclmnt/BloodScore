@@ -1,19 +1,77 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace bscore
 
-priv fn range_for(name: str) -> (i32, i32) {
-    match std.text.ascii_lower_str(name) {
-        "soprano" => (60, 84)
-        "alto" => (53, 77)
-        "tenor" => (48, 72)
-        "bass" => (40, 64)
-        _ => (0, 127)
-    }
+// Use the ranges in instruments.xml for drafts with named parts, and the
+// score's own professional ranges for vocal instruments.
+priv struct SingingRange {
+    name: str = ""
+    low: i32 = 0
+    high: i32 = 127
 }
 
-priv fn inspect_voice(s: ms_score.Score, m: ms_score.ItemId, tr: u64, bar: u64, sources: ms_text.Sources, mut errors: Vec<ms_musicxml.Problem>, mut warnings: Vec<ms_musicxml.Problem>) {
+priv fn singing_range(s: ms_score.Score, tr: u64) -> SingingRange {
     let staff = tr / ms_score.VOICES
-    let (low, high) = range_for(s.part_of(staff).name)
+    let part = s.part_of(staff)
+    let name = std.text.ascii_lower_str(part.name)
+    let voice = tr % ms_score.VOICES
+    if name is "sa" | "tb" && voice < 2 {
+        name = if name == "sa" { if voice == 0 { "soprano" } else { "alto" } }
+            else { if voice == 0 { "tenor" } else { "bass" } }
+    } else if part.family is .Vocal {
+        let i = s.instrument(staff, ms_score.FRACTION_ZERO)
+        if i.min_pitch_p > 0 || i.max_pitch_p < 127 {
+            return SingingRange { name: part.name.clone(), low: i.min_pitch_p, high: i.max_pitch_p }
+        }
+    }
+    if name is "soprano" | "alto" | "tenor" | "bass" | "baritone" | "mezzo-soprano" | "contralto" {
+        if ms_score.InstrumentTemplate.find(name) is .Some(t) {
+            return SingingRange { name, low: t.instrument.min_pitch_p, high: t.instrument.max_pitch_p }
+        }
+    }
+    SingingRange {}
+}
+
+priv fn suspect_octave(s: ms_score.Score, cr: ms_score.ItemId, pitch: i32, limits: SingingRange) -> bool {
+    let outside = std.num.max(limits.low-pitch, pitch-limits.high)
+    // Ranges are approximate. Allow a semitone at either edge and
+    // excursions up to a major third within a stepwise phrase.
+    if outside <= 1 { return false }
+    if outside <= 4 {
+        for other in [s.prev_chord_rest(cr), s.next_chord_rest(cr)] {
+            if other.ok() && s.kind(other) is .Chord {
+                let n = s.top_note(other)
+                if n.ok() && (s.note(n).pitch-pitch).abs() <= 3 { return false }
+            }
+        }
+    }
+    true
+}
+
+// A lone sharp where the key specifies a flat is worth checking. In a
+// chromatic passage even double accidentals can be the expected spelling.
+priv fn isolated_alteration(s: ms_score.Score, m: ms_score.ItemId, tr: u64, note: ms_score.ItemId) -> bool {
+    let staff = tr / ms_score.VOICES
+    for bar in [s.prev_measure(m), m, s.next_measure(m)] {
+        if !bar.ok() { continue }
+        let seg = s.first_segment(bar, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let cr = s.el(seg, tr)
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+            if !cr.ok() || !(s.kind(cr) is .Chord) { continue }
+            let key = s.key(staff, s.tick(cr))
+            let n = s.first_child(cr)
+            while n.ok() && s.kind(n) is .Note {
+                let tpc = s.written_tpc(s.note(n))
+                if n != note && !s.note(n).tie_back.ok() && ms_score.tpc_valid(tpc) && ms_score.tpc_alter_in_key(tpc, key) != 0 { return false }
+                n = s.next(n)
+            }
+        }
+    }
+    true
+}
+
+priv fn inspect_voice(s: ms_score.Score, m: ms_score.ItemId, tr: u64, bar: u64, limits: SingingRange, sources: ms_text.Sources, mut errors: Vec<ms_musicxml.Problem>, mut warnings: Vec<ms_musicxml.Problem>) {
+    let staff = tr / ms_score.VOICES
     let end = ms_score.FRACTION_ZERO
     let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
     while seg.ok() {
@@ -39,11 +97,14 @@ priv fn inspect_voice(s: ms_score.Score, m: ms_score.ItemId, tr: u64, bar: u64, 
                         errors.push(ms_musicxml.Problem { fatal: true, line: pos.line, column: pos.column, message: "$where: tie from $name needs another $name, check the next pitch or use a slur" })
                     }
                 }
-                if n.pitch < low || n.pitch > high {
-                    warnings.push(ms_musicxml.Problem { line: pos.line, column: pos.column, message: "$where: $name outside usual ${s.part_of(staff).name} range (MIDI $low–$high), check the octave" })
+                if suspect_octave(s, cr, n.pitch, limits) {
+                    warnings.push(ms_musicxml.Problem { line: pos.line, column: pos.column, message: "$where: $name outside usual ${limits.name} range (MIDI ${limits.low}–${limits.high}), check the octave" })
                 }
-                if ms_score.tpc_valid(n.tpc1) && ms_score.tpc_alter_in_key(n.tpc1, s.concert_key(staff, s.tick(cr))).abs() >= 2 {
-                    warnings.push(ms_musicxml.Problem { line: pos.line, column: pos.column, message: "$where: $name differs from the key by at least two semitones, verify the accidental" })
+                let tpc = s.written_tpc(n)
+                let key = s.key(staff, s.tick(cr))
+                if !n.tie_back.ok() && ms_score.tpc_valid(tpc) && ms_score.tpc_alter_in_key(tpc, key).abs() >= 2 && isolated_alteration(s, m, tr, c) {
+                    let written = ms_score.tpc_user_name(tpc, s.written_pitch(c))
+                    warnings.push(ms_musicxml.Problem { line: pos.line, column: pos.column, message: "$where: written $written differs from the key by at least two semitones, verify the accidental against the page" })
                 }
             }
             c = s.next(c)
@@ -63,34 +124,62 @@ priv fn inspect_voice(s: ms_score.Score, m: ms_score.ItemId, tr: u64, bar: u64, 
     }
 }
 
-fn findings(s: ms_score.Score, mut lyrics: Vec<ms_musicxml.Problem>, sources: ms_text.Sources = ms_text.Sources {}) -> Vec<ms_musicxml.Problem> {
-    let errors: Vec<ms_musicxml.Problem> = [ms_musicxml.Problem { fatal: true, message: "${b.text()} Check the durations and fill gaps with rests." } for b in s.faults()]
+// Score.faults uses the same totals as MuseScore. For a short first
+// voice, point at the first uncovered beat, including a missing part.
+priv fn timing_problem(s: ms_score.Score, b: ms_score.BadMeasure) -> ms_musicxml.Problem {
+    let place = "part ${s.staves[b.staff].part+1}, staff ${b.staff+1}, bar ${b.index+1}"
+    let unit = s.measure(b.measure).timesig.den.to_f64()
+    let message = match b.fault {
+        .NoRepeatSign => "$place: repeated group has no measure repeat sign. Restore the sign or write out the music"
+        .Outside => "$place, beat ${1.0+b.found.to_real()*unit}: event outside bar of length ${b.length}. Move it to the adjacent bar"
+        .Incomplete | .TooLong(_) => {
+            let voice: u64 = if b.fault is .TooLong(v) { v } else { 0 }
+            let end = ms_score.FRACTION_ZERO
+            let seg = s.first_segment(b.measure, ms_score.SEG_CHORD_REST)
+            while seg.ok() {
+                let cr = s.el(seg, b.staff*ms_score.VOICES+voice)
+                let at = s.segment(seg).rtick
+                seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+                if !cr.ok() { continue }
+                if b.found < b.length && at > end { break }
+                let until = at.add(s.actual_ticks(cr))
+                if until > b.length { end = at; break }
+                end = until
+            }
+            let fix = if b.found < b.length { "Fill the gap with notes or rests" } else { "Shorten or split the overflowing event" }
+            "$place, beat ${1.0+end.to_real()*unit}, voice ${voice+1}: found ${b.found}, expected ${b.length}. $fix"
+        }
+    }
+    ms_musicxml.Problem { fatal: true, message }
+}
+
+fn findings(s: ms_score.Score, sources: ms_text.Sources = ms_text.Sources {}) -> Vec<ms_musicxml.Problem> {
+    let errors: Vec<ms_musicxml.Problem> = [timing_problem(s, b) for b in s.faults()]
     let warnings: Vec<ms_musicxml.Problem> = []
+    let ranges = [singing_range(s, tr) for tr in 0..s.ntracks()]
     let measures = bars(s)
     let repeat: u64 = 0
     for i in 0..measures.len() {
         let m = measures[i]
         if s.measure(m).repeat_start { repeat = i + 1 }
         if s.measure(m).repeat_end { repeat = 0 }
-        for tr in 0..s.ntracks() { inspect_voice(s, m, tr, i+1, sources, mut errors, mut warnings) }
+        for tr in 0..s.ntracks() { inspect_voice(s, m, tr, i+1, ranges[tr], sources, mut errors, mut warnings) }
     }
     if repeat > 0 { errors.push(ms_musicxml.Problem { fatal: true, message: "bar $repeat: repeat without end, add a closing repeat barline" }) }
     if measures.len() > 1 {
         let first = s.measure(measures[0])
         let last = s.measure(measures[measures.len()-1])
-        if first.ticks < first.timesig && first.timesig == last.timesig && first.ticks.add(last.ticks) != first.timesig {
-            warnings.push(ms_musicxml.Problem { message: "bar 1 pickup ${first.ticks} and last bar ${last.ticks} do not total ${first.timesig}, check the final rest" })
+        if first.ticks < first.timesig && last.ticks < last.timesig && first.timesig.identical(last.timesig) && first.ticks.add(last.ticks) != first.timesig {
+            warnings.push(ms_musicxml.Problem { message: "bar 1 pickup ${first.ticks} and bar ${measures.len()} length ${last.ticks} do not total ${first.timesig}, check the final rest" })
         }
     }
-    for msg in ms_angka.lyric_issues(s, 0, .None) { lyrics.push(ms_musicxml.Problem { fatal: true, message: msg.clone() }) }
-    for err in lyrics { errors.push(err.clone()) }
+    for msg in ms_angka.lyric_issues(s, 0, .None) { errors.push(ms_musicxml.Problem { fatal: true, message: msg.clone() }) }
     for w in warnings { errors.push(w.clone()) }
     errors
 }
 
 fn sanity(path: str, s: ms_score.Score, telling: Telling, sources: ms_text.Sources) -> u8 needs { Machine } {
-    let lyrics: Vec<ms_musicxml.Problem> = []
-    let issues = findings(s, mut lyrics, sources)
+    let issues = findings(s, sources)
     tell_problems(path, issues, telling)
     if issues.is_empty() { 0 } else { 1 }
 }

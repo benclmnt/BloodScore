@@ -46,7 +46,7 @@ For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 a
     bscore --render wind.mscz --bars 1-2 -o proof.png
     bscore --diff wind.bstext wind.mscz
 
-Read stderr even on success. JSON diagnostics have file, line, column, severity and message. Zero location means a score-level finding. Follow the part, bar, beat and voice in the message. For a short verse, count attacks again before adding a skip. Check returns 1 for findings. An import failure has its own nonzero status. Diff returns 1 for changed rows. Inspect the PNG and compare with the source, including rhythms, octave, lyric placement, ties and repeat signs. Silence from check cannot verify intent.
+Read stderr even on success. JSON diagnostics have file, line, column, severity and message. Zero location means a score-level finding. Follow the part, bar, beat and voice in the message. A missing row names the address to insert before the reported line. For a short verse, count attacks again before adding a skip. Check isolated accidentals and vocal range warnings against the page before changing a pitch. In SA and TB, voice 1 is the higher singer and voice 2 the lower. Check returns 1 for findings. An import failure has its own nonzero status. Diff returns 1 for changed rows. Inspect the PNG and compare with the source, including rhythms, octave, lyric placement, ties and repeat signs. Silence from check cannot verify intent.
 
     bscore edit wind.mscz --dry-run 'set bar 1 beat 2 part 1 voice 1 to Eb4 quarter'
     bscore edit wind.mscz -o lower.mscz 'transpose bars 1-2 -2'
