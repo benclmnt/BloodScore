@@ -1,12 +1,14 @@
 ---
 name: bloodscore-transcribe
-description: Transcribe sheet music from a PDF, scan or photo of paper into a MuseScore file (.mscz) using BloodScore's bscore command, verifying the rendered output visually against the original. Use when converting printed or handwritten music into an editable or playable score, especially choral music for practice tracks.
+description: Transcribe sheet music from a PDF, scan or photo of paper into a MuseScore file (.mscz) using BloodScore's bscore command, verifying the rendered output visually against the original. Use for Indonesian notasi angka hymnals (.angka), or when converting printed or handwritten music into an editable or playable score, especially choral music for practice tracks.
 ---
 <!-- SPDX-License-Identifier: MIT -->
 
 # Transcribe sheet music into .mscz with BloodScore
 
-Read the music visually and write it as MusicXML; `bscore` converts it to `.mscz` and renders it back so you can verify it
+For an Indonesian notasi angka hymnal, follow [the numbered transcription workflow](angka.md) and use `.angka`.
+
+For staff notation, read the music visually and write it as MusicXML; `bscore` converts it to `.mscz` and renders it back so you can verify it
 against the original. Required tools: `bscore` (and `pdftoppm` for PDFs).
 
 ## 1. Prepare page images
@@ -46,6 +48,7 @@ For choral music, start from `satb.musicxml` beside this file. Follow these rule
 
 ```sh
 bscore -o score.mscz score.musicxml        # fix what it reports and run again
+bscore --lyrics-check score.mscz          # review syllables beside pitches, bar by bar
 bscore --score-meta score.mscz             # JSON: measures, parts, key, time signatures, lyrics
 bscore -o check.pdf score.mscz && pdftoppm -r 150 -png check.pdf check
 ```

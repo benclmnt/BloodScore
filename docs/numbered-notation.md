@@ -1,0 +1,131 @@
+# Numbered notation
+
+A numbered staff shows the pitches and durations already on a pitched staff. For a first example, render the [four-part exercise](../pkg/layout/tests/numbered/hymn.mscx) in notasi angka.
+
+```sh
+blood build bscore.main -o app/bscore/bscore
+app/bscore/bscore -T 14 -o hymn.png pkg/layout/tests/numbered/hymn.mscx
+```
+
+![Four parts with two verses between alto and tenor](../pkg/layout/tests/numbered/hymn.svg)
+
+## Transcribing a hymnal with `.angka`
+
+Start from [Cahaya Pagi](../pkg/angka/tests/pagi.angka), an original melody. Write one bar per line. The file is UTF-8. A key and a meter are required. The number, title, credits, lyrics, refrain label and later verses are optional.
+
+```text
+do = bes
+4 ketuk
+Nomor 12
+Judul Cahaya Pagi
+Kredit Latihan vokal
+
+| 5_ |
+w: Pa-
+| 1 [23] 4 5 |
+w: gi te-lah da-tang
+| 3 [.2] 1 0' |
+w: di si-ni
+Refrein
+|: (3 [45)] 6 5~ |
+w: Ki-ta ber-nya-nyi
+| 5 4/ 5 1^ :|
+w: de-ngan ri-
+| 1^ . 0 |
+w: ang
+
+V 2. Langit mulai terang
+V    Burung kecil terbang
+```
+
+| Input | Reading |
+| --- | --- |
+| `do = bes` | B flat. Use lower-case Dutch names from ces through cis in circle-of-fifths order, including es, bes and fis. |
+| `4 ketuk` or `3/4` | Four or three quarter beats respectively. The initial format accepts quarter meters, one melody and one key per file. |
+| `\| 1 2 3 4 \|` | An ordinary bar. Leave spaces around each beat. Only the first and last bars may be shorter. Use `\|:` at a repeat start and `:\|` at its end. |
+| `0`, `1` through `7` | A rest or a scale degree. Append `/` to raise or `\` to lower, then `^` for each dot above or `_` for each below. |
+| `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
+| `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
+| `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last. |
+| `w: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by a note in that bar. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use another w: row for another aligned verse on that bar. |
+| `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
+
+```sh
+app/bscore/bscore -T 30 -r 200 -o proof.png pkg/angka/tests/pagi.angka
+app/bscore/bscore -o proof.pdf pkg/angka/tests/pagi.angka
+app/bscore/bscore -o hymn.mscz pkg/angka/tests/pagi.angka
+app/bscore/bscore --lyrics-check pkg/angka/tests/pagi.angka
+app/bscore/bscore --lyrics pkg/angka/tests/senja.angka --verse 2
+app/bscore/bscore -o check.angka pkg/angka/tests/pagi.angka
+```
+
+Compare each rendered bar with the paper using the [transcription workflow](../skills/bloodscore-transcribe/angka.md). The importer gives line and column diagnostics. Text export rebuilds the beats from the current score and checks the result on reimport. Keep the native score for material beyond the text format.
+
+## Choosing a style
+
+In an MSCX score, the choice belongs to the staff inside the part. Keep the instrument, notes, staff preset and all other staff properties. For example, the normal five-line pitched staff can use this entry.
+
+```xml
+<StaffType group="pitched" bloodscoreNumbered="angka">
+  <name>stdNormal</name>
+</StaffType>
+```
+
+The values are `angka` (Indonesian notasi angka), `jianpu` (Chinese 简谱) and `cheve` (French Galin–Paris–Chevé). Omission keeps ordinary notation. A linked pitched staff can have its own choice. The same setting works on a StaffTypeChange. Use a copy when trying a hand edit. Staff types for drums and tablature are outside this feature.
+
+MuseScore Studio 4.7.8 reads the group and staff properties and displays the standard staff. **Saving again in MuseScore removes the numbered display settings.** BloodScore stores them on its own native saves. See MuseScore's [StaffType reader](https://github.com/musescore/MuseScore/blob/v4.7.8/src/engraving/rw/read460/tread.cpp#L3972) and [writer](https://github.com/musescore/MuseScore/blob/v4.7.8/src/engraving/rw/write/twrite.cpp#L2891). The [integration test](../pkg/layout/tests/numbered/check.sh) compares the reimport of MuseScore saves against separate controls without the attributes.
+
+## Reading a part
+
+The following examples are original exercises. The pictures are the SVG checks for the same files.
+
+| Convention | Example |
+| --- | --- |
+| **Notasi angka** uses overlines, a dot for each continuation and a diagonal through an altered digit. The heading uses the Dutch name of do and the beat count, as in *Kidung Jemaat*, no. 355. See [Seni Musik, Buku Panduan Guru, kelas VI, p. 102 ff.](https://static-sc.cloudapp.web.id/content/pdf/bukuteks/kurikulum21/Seni-Musik-BG-KLS-VI.pdf#page=102) and [Notasi Angka, §2.1.5.1](https://eprints.undip.ac.id/31661/5/631m99_chapter_II.pdf#page=7). | ![Notasi angka](../pkg/layout/tests/numbered/angka.svg) |
+| **Jianpu** uses underlines, dashes for whole extra beats, augmentation dots for fractions and prefix accidentals. The header gives 1. See [Numbered musical notation, Syntax](https://en.wikipedia.org/wiki/Numbered_musical_notation#Syntax) and [jianpu-ly, input guide](https://github.com/ssb22/jianpu-ly). | ![Jianpu](../pkg/layout/tests/numbered/jianpu.svg) |
+| **Galin–Paris–Chevé** groups subdivisions above the digits and uses thick continuation dots. The French heading names the key and adds *mineur* in minor. See [R. B. Litchfield, “Chevé”, Grove](https://en.wikisource.org/wiki/A_Dictionary_of_Music_and_Musicians/Chev%C3%A9) and [Manuel général de l’instruction primaire, 1905, “Partie scolaire”, II–IV](https://education.persee.fr/doc/magen_1257-5593_1905_num_72_41_43383?pageId=T51_258). The direction of the accidental strokes follows the Indonesian examples provisionally. | ![Chevé](../pkg/layout/tests/numbered/cheve.svg) |
+
+### Pitch and meter
+
+The seven digits run from do through si. Higher octaves add dots above and lower ones add dots below. On a shared side, the dots sit outside the duration lines. See [Octaves](https://en.wikipedia.org/wiki/Numbered_musical_notation#Octaves) and [Dasar-Dasar Musik, p. 38 ff.](https://repository.lppm.unila.ac.id/39094/1/aproval-DASAR-DASAR%20MUSIK.pdf#page=38). For an absolute octave reference BloodScore puts the undotted 1 on the written tonic letter in octave 4.
+
+![Degrees and register](../pkg/layout/tests/numbered/degrees.svg)
+
+Alterations use the written spelling relative to the scale. In G major, F sharp is simply 7 and F natural is a lowered 7. In F major, B natural raises 4. Each digit carries its own alteration. The rising slash raises a semitone and the falling stroke lowers it ([Seni Musik, kelas VI](https://static-sc.cloudapp.web.id/content/pdf/bukuteks/kurikulum21/Seni-Musik-BG-KLS-VI.pdf#page=102)).
+
+![Alterations in sharp and flat keys](../pkg/layout/tests/numbered/accidentals.svg)
+
+For a quarter meter, notasi angka shows the beat count followed by *ketuk*. Other meters use a fraction. Key and time changes start new readings at their score positions. In minor the default tonic is 6, with 1 on the relative major. See [Seni Budaya XI, Tangga Nada Minor](https://repository.bbg.ac.id/bitstream/1876/1/Senbud_Sm1_Kelas_XI_BS_press.pdf#page=61), [Jianpu key and time signatures](https://en.wikipedia.org/wiki/Numbered_musical_notation#Accidentals_and_key_signature) and the French source above. Jianpu can also name the minor tonic as 6 in the header. Here the default heading keeps the equivalent 1.
+
+![Changes of key and meter](../pkg/layout/tests/numbered/changes.svg)
+
+As an editorial option, add `bloodscoreMinor="do"` to put 1 on the minor tonic. The degrees follow the natural minor scale, with alterations measured against that scale. The score must explicitly mark minor or Aeolian mode. A key signature alone cannot distinguish relative major and minor.
+
+![A minor starting on 1](../pkg/layout/tests/numbered/minor-do.svg)
+
+### Rhythm
+
+A plain digit lasts a quarter. One line halves it, two quarter it, and successive levels keep halving. Chords and simultaneous parts share the score's onset columns. See [Note length](https://en.wikipedia.org/wiki/Numbered_musical_notation#Note_length) and the Indonesian and French examples above.
+
+![Whole to thirty-second notes](../pkg/layout/tests/numbered/duration.svg)
+
+A continuation dot by itself occupies a full beat in angka and Chevé. A dot inside a subdivided group occupies only its share of the beat. For example, the dotted quarter below has an eighth-length continuation under the same line as the following eighth ([Notasi Angka, §2.1.5.1](https://eprints.undip.ac.id/31661/5/631m99_chapter_II.pdf#page=7)). In jianpu the augmentation dot stays close to the digit.
+
+![Whole and fractional continuations](../pkg/layout/tests/numbered/held.svg)
+
+Zero means silence. We repeat zero for each complete quarter of rest and shorten it with the same lines as a note. This follows [Jianpu rests](https://en.wikipedia.org/wiki/Numbered_musical_notation#Musical_rest) and the isolated zero in the French description. A single symbol for a measure of silence is another convention.
+
+![Long and short rests](../pkg/layout/tests/numbered/rests.svg)
+
+### Singing together
+
+[Numbered musical notation](https://en.wikipedia.org/wiki/Numbered_musical_notation#Chords) describes stacked pitches, grace notes, endings and expression marks. [Jianpu-ly](https://github.com/ssb22/jianpu-ly) also documents tuplets, ties, slurs, lyrics and repeats. We use these conventions across the three styles where the historical and Indonesian sources give no separate rule.
+
+| Rule | Example |
+| --- | --- |
+| Stack simultaneous pitches, lowest at the bottom. Each has its own register dots. | ![Chords](../pkg/layout/tests/numbered/chords.svg) |
+| A tie joins equal pitches, a slur groups different notes. Keep the arcs above the digits. | ![Ties and slurs](../pkg/layout/tests/numbered/arcs.svg) |
+| Use the written subdivision with a tuplet count above the group. | ![Triplet](../pkg/layout/tests/numbered/tuplets.svg) |
+| Place small raised grace digits beside their main note. | ![Grace notes](../pkg/layout/tests/numbered/grace.svg) |
+| Keep bar lines, repeats, voltas, jumps, tempo, dynamics, articulations and fermatas in their usual score positions. | ![Repeat and expression marks](../pkg/layout/tests/numbered/repeats.svg) |
+| Center syllables under their notes. In the hymn above, two verses sit below the alto with the verse numbers in the first syllables. That placement is an editorial choice. | ![Syllables](../pkg/layout/tests/numbered/lyrics.svg) |
