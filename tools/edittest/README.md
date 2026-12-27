@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose` and `drums`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums` and `save`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -67,6 +67,16 @@ relative to the seed. The `mmrest` theme sometimes expands the rests,
 edits a measure and collapses the rests again. Each toggle must actually
 change the setting. `case mmrest-text 4` edits a rehearsal mark in bar 4.
 Without the bar number, it edits the first mark shown on a multimeasure rest.
+
+## Save verification
+
+The `save` theme injects an overfull voice into a single measure.
+`case proof-save 0 1` tests a fault in voice 0 against another in voice 1
+(voices are zero-based). In MSCX and MSCZ, a new fault must leave a new
+path absent and a healthy destination unchanged. A fault in a different
+voice in the source or destination must never excuse the new one. A
+forced resave that keeps exactly the same fault must succeed. All files
+are created under a disposable directory.
 
 ## Tempo at a fermata
 
@@ -316,6 +326,11 @@ selection from `dynamics2ndVoice.mscz` must respect both the Voice 2 and
 Dynamics checkboxes. The one from `mmrest-10.mscx` must omit chord
 symbols even while multimeasure rests are displayed. Run this stage alone
 with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood`.
+
+The nightly writes stage runs the CLI verification and Studio backup tests.
+These include a cut over an unrelated faulty destination, a symlinked
+backup directory and a score linked to its own backup. Run them with
+`blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood`.
 
 The nightly destination checks run the CLI against temporary copies of
 an unpacked four-part project. Metadata and track reports must leave

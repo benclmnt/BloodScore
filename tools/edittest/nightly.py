@@ -26,6 +26,7 @@ def stages(args):
     # Only Studio applies the element checkboxes. Run its real Save
     # Selection against the fixture scores without launching a window.
     yield "filters", ["blood", "test", "app/studio/save_selection_tests.blood"]
+    yield "writes", ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood"]
     yield "regress", [*runner, "--regress"]
     yield "edit", [*runner, *sample]
     yield "layout", [*runner, "--layout", *sample]
@@ -53,7 +54,7 @@ def main():
         if name == "filters":
             env["STUDIO_SCORES"] = str(Path(env["REFERENCE"]).resolve() / "src/vtest/scores")
         print(f"BEGIN {name}", flush=True)
-        code = subprocess.run(command, env=env, cwd=ROOT if name == "filters" else None).returncode
+        code = subprocess.run(command, env=env, cwd=ROOT if name in ("filters", "writes") else None).returncode
         print(f"END {name} exit {code}", flush=True)
         # A refusal with a reference output is 'missing' in plain.py.
         # Don't let a later clean batch erase this or a budget timeout.

@@ -48,9 +48,9 @@ class Tests(unittest.TestCase):
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0)]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0, 0)]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, audio, filters, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, audio, filters, writes, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
@@ -60,6 +60,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood"])
         self.assertEqual(Path(run.call_args_list[3].kwargs["env"]["STUDIO_SCORES"]),
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
+        self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood"])
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
