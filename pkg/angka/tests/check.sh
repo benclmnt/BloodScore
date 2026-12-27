@@ -100,6 +100,32 @@ grep -Fq 'beat 2  <[6[54]]> vs <[6[54^]]>' "$tmp/report"
 grep -Fq 'verse 2  <ca-ha-ya be-ning> vs <>' "$tmp/report"
 grep -Fq 'bars 3/4' "$tmp/report"
 
+# Equal durations do not imply equal ink. Extra subdivisions and dots
+# count even when the checked writer produces the original score.
+sed -e 's/| 1 \[23\]/| [1.] [23]/' -e 's/\[6\[54\]\]/[[6.][54]]/' "$tmp/senja.angka" > "$tmp/draft.angka"
+status=0
+"$proof" "$tmp/senja.angka" "$tmp/draft.angka" > "$tmp/report" || status=$?
+test "$status" -eq 1
+grep -Fq 'beat 1  <1> vs <[1.]>' "$tmp/report"
+grep -Fq 'beat 2  <[6[54]]> vs <[[6.][54]]>' "$tmp/report"
+grep -Fq 'bars 2/4' "$tmp/report"
+sed -e 's/| 1 /|   1  /' -e '/^w/s/$/ |/' "$tmp/senja.angka" > "$tmp/draft.angka"
+"$proof" "$tmp/senja.angka" "$tmp/draft.angka" | grep -q 'bars 4/4'
+
+# Compare bar numbers numerically even when their widths differ.
+status=0
+"$proof" "$tmp/senja.angka" "$tmp/draft.angka" 10 > "$tmp/report" || status=$?
+test "$status" -eq 2
+grep -q 'unknown bar 10' "$tmp/report"
+{
+    head -4 "$tmp/senja.angka"
+    for _ in {1..3}; do tail -12 "$tmp/senja.angka"; done
+} > "$tmp/long.angka"
+status=0
+"$proof" "$tmp/long.angka" "$tmp/long.angka" 2 10 > "$tmp/report" || status=$?
+test "$status" -eq 1
+grep -q 'bars 10/12' "$tmp/report"
+
 # On adjacent sixteenths a wide syllable used to hide its extension.
 # With no hyphens on the page, the only lyric line must be the hold.
 printf 'do = f\n4 ketuk\n\n| 5 7_ 0 [1[2^4/]] |\nw1: Di te pi pantai _\n| 1 . . 0 |\nw1: biru\n' > "$tmp/hold.angka"

@@ -10,9 +10,12 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-# Normalize optional spaces and lyric checkpoints through the checked writer.
-"$bin" -o "$tmp/key.angka" "$1"
-"$bin" -o "$tmp/read.angka" "$2"
+# Validate each reading and normalize lyric spacing and checkpoints. Keep
+# the original beats too. Rebuilding a score turns [1.] into a plain 1.
+cp "$1" "$tmp/first.angka"
+cp "$2" "$tmp/second.angka"
+"$bin" -o "$tmp/key.angka" "$tmp/first.angka"
+"$bin" -o "$tmp/read.angka" "$tmp/second.angka"
 shift 2
 for n in "$@"; do
     [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad bar number: $n" >&2; exit 2; }
@@ -22,7 +25,6 @@ function compare(label, a, b) {
     if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
 }
 function notation(bar,    a,b,n,m,j) {
-    # The checked writer separates beats with spaces even for nested groups.
     n = split(notes[1,bar], a, " ")
     m = split(notes[2,bar], b, " ")
     compare("start", a[1], b[1])
@@ -34,11 +36,18 @@ BEGIN {
     n = split(uncertain, list, " ")
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
 }
-FNR == 1 { file++ }
+original {
+    if (/^[|]/) {
+        sub(/\r$/, "")
+        gsub(/ +/, " ")
+        notes[file,++written[file]] = $0
+    }
+    next
+}
 /^Refrein$/ { refrain = $0; next }
 /^[|]/ {
     b = ++bars[file]
-    notes[file,b] = refrain $0
+    notes[file,b] = refrain notes[file,b]
     refrain = ""
     next
 }
@@ -51,7 +60,10 @@ FNR == 1 { file++ }
 /^V / { stanzas[file,++lines[file]] = $0; next }
 NF { header[file] = header[file] $0 "\n" }
 END {
-    for (i in unsure) if (i > bars[1]) { print "unknown bar", i; exit 2 }
+    for (i = 1; i <= 2; i++) {
+        if (!bars[i] || written[i] != bars[i]) { print "cannot match written bars in reading", i; exit 2 }
+    }
+    for (i in unsure) if (i+0 > bars[1]) { print "unknown bar", i; exit 2 }
     for (i = 1; i <= bars[1]; i++) {
         if (i in unsure) print "bar", i, "unverified"
         else if (i > bars[2]) print "bar", i, "missing"
@@ -74,4 +86,5 @@ END {
     same = header[1] == header[2]
     printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, bars[1], same ? "exact" : "differs", matched, lines[1]
     exit !(same && exact+0 == bars[1] && bars[1] == bars[2] && matched+0 == lines[1]+0 && lines[1]+0 == lines[2]+0)
-}' "$tmp/key.angka" "$tmp/read.angka"
+}' file=1 original=1 "$tmp/first.angka" original=0 "$tmp/key.angka" \
+   file=2 original=1 "$tmp/second.angka" original=0 "$tmp/read.angka"

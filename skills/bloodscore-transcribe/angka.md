@@ -51,6 +51,8 @@ Report exact bars divided by total bars, before and after correction. An uncerta
 
 Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Use a different unfamiliar page for each condition so a clean reading cannot supply missing marks in the hard photos. Keep the same camera distance for the small-print test and print that page at half size. Include all four page edges and leave the original photo untouched.
 
+Before printing, export the exercise back to `.angka` and compare its beats with the source. Use the exported spelling for the key because the renderer groups slots by duration. For example, it prints `[1.]` as `1`. For whole beats of silence write a separate zero for each beat, as printed.
+
 Give the reader only the photo. Keep each first reading and the corrected reading in separate files. Freeze both before revealing the original. Record unresolved bar numbers for each reading, counting a pickup as bar 1.
 
 From the repository root, score each valid draft against the original. For example, if bar 2 was unclear on the first pass, run
@@ -60,4 +62,6 @@ pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka first.angka 2
 pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka corrected.angka
 ```
 
-The script compares canonical notation including the refrain label and every aligned verse by printed bar position. It reports the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. If a draft cannot parse, preserve its diagnostics and report that failure separately. Keep digital render checks separate from camera trials.
+The script compares the written beats, refrain label and every aligned verse by printed bar position. It ignores extra spaces between beats and optional lyric checkpoints. An extra line and dot in `[1.]` count as a difference from `1` even though they have the same duration. Score the frozen readings directly so conversion cannot erase these differences.
+
+The report counts the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. If a draft cannot parse, preserve its diagnostics and report that failure separately. Keep digital render checks separate from camera trials.
