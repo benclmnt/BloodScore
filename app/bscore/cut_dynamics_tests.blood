@@ -16,13 +16,6 @@ priv fn dynamic_bar(s: ms_score.Score, second: bool) -> ms_mscx.Cut {
     cut_of(s, m, m, 0, 1, [true, true, true, true])
 }
 
-// Keep testing the underlying writer where its output already plays correctly,
-// but verify that no such exception makes it through the release save path.
-priv fn refused_plan(s: ms_score.Score, cut: ms_mscx.Cut) -> ms_mscx.EngravingPlan needs { std.r#test.Asserts } fails { Failure } {
-    assert (try selection_plan(s, false, cut)).err() is .Some(.PriorDynamic)
-    range_plan(s, false, cut)?
-}
-
 test "selection preflight checks both violin channel switches and playing techniques" {
     let inst = "<trackName>Violin</trackName><Channel name='arco'><program value='40'/></Channel><Channel name='pizzicato'><program value='45'/></Channel>"
     let channel = "<StaffText><channelSwitch voice='0' name='pizzicato'/><text>pizz.</text></StaffText>"
@@ -91,16 +84,23 @@ test "two simultaneous shared dynamics must not exchange priority when filtering
     assert (try selection_plan(s, false, ms_mscx.Cut { some: true })).is_ok()
 }
 
-test "repeat06: a mark in a skipped ending still blocks a selection save" {
-    let rest = "<Rest><durationType>measure</durationType></Rest></voice></Measure>"
-    let start = "<Measure><startRepeat/><voice>$rest"
+test "repeat06: the second ending inherits the dynamic of the repeated bar, not the skipped ending" {
+    let note = "<Chord><durationType>whole</durationType><Note><pitch>65</pitch><tpc>13</tpc></Note></Chord></voice></Measure>"
     let volta = "<Spanner type='Volta'><Volta><endings>1</endings></Volta><next><location><measures>1</measures></location></next></Spanner>"
-    let end = "<Measure><voice><Spanner type='Volta'><prev><location><measures>-1</measures></location></prev></Spanner>$rest"
-    for ty in ["ppp", "fff"] {
-        let mark = "<Dynamic><subtype>$ty</subtype></Dynamic>"
-        let first = "<Measure><endRepeat>2</endRepeat><voice>$volta$mark$rest"
-        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff>$start$first$end</Staff></Score></museScore>")?
-        assert (try selection_plan(s, false, dynamic_bar(s, true))).err() is .Some(.PriorDynamic)
+    let end = "<Measure><voice><Spanner type='Volta'><prev><location><measures>-1</measures></location></prev></Spanner>$note"
+    for (ty, other) in [("ppp", "fff"), ("fff", "ppp")] {
+        let start = "<Measure><startRepeat/><voice><Dynamic><subtype>$ty</subtype></Dynamic>$note"
+        let first = "<Measure><endRepeat>2</endRepeat><voice>$volta<Dynamic><subtype>$other</subtype></Dynamic>$note"
+        // A sustained instrument sends an additional CC2 at the boundary
+        // from the previous note. Do not discard that event either.
+        let held = played_bars("$start$first$end")?
+        assert (try selection_plan(held, false, dynamic_bar(held, true))).err() is .Some(.ChangedSound)
+        let part = "<Part><Staff/><Instrument id='piano'><singleNoteDynamics>0</singleNoteDynamics></Instrument></Part>"
+        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score>$part<Staff>$start$first$end</Staff></Score></museScore>")?
+        let cut = dynamic_bar(s, true)
+        let plan = selection_plan(s, false, cut)?
+        assert plan.levels[0].ty.name() == ty
+        assert plan.levels[0].velocity == (if ty == "ppp" { 16 } else { 126 })
     }
 }
 
@@ -109,11 +109,14 @@ test "a voice filter cannot turn an inherited instrument dynamic into a voice ma
         let mark = "<Dynamic><subtype>$ty</subtype></Dynamic>"
         let violin = dynamic_pair(mark, "", "", "", "", "<trackName>Violin</trackName><singleNoteDynamics>1</singleNoteDynamics>")?
         let cut = ms_mscx.Cut { voices: [true, false, false, false], ..dynamic_bar(violin, true) }
-        assert (try selection_plan(violin, false, cut)).err() is .Some(.PriorDynamic)
+        let saved = ms_mscx.preview_cut(violin, selection_plan(violin, false, cut)?, cut)?
+        let id = saved.child(saved.first_segment(saved.first_measure(), ms_score.SEG_CHORD_REST), .Dynamic)
+        assert id.ok() && saved.voice_assignment(id) == .AllVoiceInInstrument
+        assert ms_midi.selection_sounds(violin, 1920, 3840).expression == ms_midi.selection_sounds(saved, 0, 1920).expression
     }
 }
 
-test "an omitted staff's earlier dynamic blocks a save but a mark on the cut does not" {
+test "the opening mark replaces an earlier instrument dynamic even on an omitted staff" {
     let rest = "<Rest><durationType>measure</durationType></Rest></voice></Measure>"
     let bar = "<Measure><voice>$rest"
     let loud = "<Measure><voice><Dynamic><subtype>f</subtype></Dynamic>$rest"
@@ -121,12 +124,8 @@ test "an omitted staff's earlier dynamic blocks a save but a mark on the cut doe
         let lower: view str = if prior { loud } else { bar }
         let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Staff/><Instrument/></Part><Staff id='1'>$bar$loud</Staff><Staff id='2'>$lower$bar</Staff></Score></museScore>")?
         let cut = dynamic_bar(s, true)
-        let result = try selection_plan(s, false, cut)
-        if prior { assert result is .Err(.PriorDynamic) }
-        else {
-            let mode = provide { Machine } { ms_mscx.SaveMode.new(false)? }
-            assert ms_mscx.write_mscx(s, mode, true, selection_plan(s, false, cut)?, cut) == ms_mscx.write_mscx(s, mode, true, range_plan(s, false, cut)?, cut)
-        }
+        let saved = ms_mscx.preview_cut(s, selection_plan(s, false, cut)?, cut)?
+        assert saved.items.filter({ item => item.kind is .Dynamic }).len() == 1
         assert (try selection_plan(s, false, ms_mscx.Cut {})).is_ok()
     }
 }
@@ -137,14 +136,14 @@ test "a region inherits Play and the written subtype independently of MIDI veloc
         let mark = "<Dynamic><subtype>ppp</subtype>$prop</Dynamic>"
         let s = dynamic_pair(mark, "")?
         let cut = dynamic_bar(s, true)
-        let data = ms_mscx.write_mscx(s, mode, true, refused_plan(s, cut)?, cut)
+        let data = ms_mscx.write_mscx(s, mode, true, selection_plan(s, false, cut)?, cut)
         let copy = ms_mscx.read_mscx(data)?
         let xml = std.text.from_utf8(data)?
         assert xml.contains("<subtype>ppp</subtype>") && (prop.is_empty() || xml.contains(prop))
         check_bar_attacks(s, copy)?
         assert (try selection_plan(s, false, dynamic_bar(s, false))).is_ok()
         let reset = dynamic_pair(mark, "", "", "<Dynamic><subtype>p</subtype></Dynamic>")?
-        assert (try selection_plan(reset, false, dynamic_bar(reset, true))).err() is .Some(.PriorDynamic)
+        assert (try selection_plan(reset, false, dynamic_bar(reset, true))).is_ok()
     }
 }
 
@@ -152,7 +151,7 @@ test "a muted mark following forte changes SMF but not SoundFont playback in the
     let mode = provide { Machine } { ms_mscx.SaveMode.new(false)? }
     let s = dynamic_pair("<Dynamic><subtype>f</subtype></Dynamic>", "", "<Dynamic><subtype>ppp</subtype><play>0</play></Dynamic>")?
     let cut = dynamic_bar(s, true)
-    let data = ms_mscx.write_mscx(s, mode, true, refused_plan(s, cut)?, cut)
+    let data = ms_mscx.write_mscx(s, mode, true, selection_plan(s, false, cut)?, cut)
     let copy = ms_mscx.read_mscx(data)?
     let xml = std.text.from_utf8(data)?
     assert xml.contains("<subtype>f</subtype>") && xml.contains("<velocity>16</velocity>")
@@ -172,7 +171,7 @@ priv fn check_bar_attacks(s: ms_score.Score, copy: ms_score.Score) needs { std.r
 test "a stopped crescendo stays at p until the retained fff, without flattening SoundFont's rise" {
     let s = dynamic_pair("<Dynamic><subtype>ppp</subtype></Dynamic>", "<subtype>0</subtype>", "<Dynamic><subtype>p</subtype></Dynamic>", "", "fff", "<trackName>Piano</trackName><singleNoteDynamics>0</singleNoteDynamics>")?
     let cut = dynamic_bar(s, true)
-    let plan = refused_plan(s, cut)?
+    let plan = selection_plan(s, false, cut)?
     let copy = ms_mscx.preview_cut(s, plan, cut)?
     assert copy.spanners.len() == 1 && copy.kind(copy.spanners[0]) == .Hairpin
     let played = ms_midi.performances(ms_midi.render(copy, ms_midi.Options {})?, 480)?
@@ -198,7 +197,7 @@ test "the omitted hairpin destination sounds on the barline, not the last note" 
     let s = piano_line("<subtype>0</subtype>")?
     for first in 0..2 {
         let cut = cut_of(s, s.measures[first], s.measures[1], 0, 1, [true, true, true, true])
-        let plan = if first == 0 { selection_plan(s, false, cut)? } else { refused_plan(s, cut)? }
+        let plan = selection_plan(s, false, cut)?
         let copy = ms_mscx.preview_cut(s, plan, cut)?
         let target = copy.hairpin_end(copy.spanners[0], false, true)
         assert target.ok() && copy.tick(target) == copy.end_tick()
@@ -210,7 +209,7 @@ test "a cut at the midpoint retains the second arc and samples the original SMF 
     let s = piano_line("<subtype>0</subtype><veloChangeMethod>ease-in-out</veloChangeMethod>")?
     for last in 1..3 {
         let cut = cut_of(s, s.measures[1], s.measures[last], 0, 1, [true, true, true, true])
-        let copy = ms_mscx.preview_cut(s, refused_plan(s, cut)?, cut)?
+        let copy = ms_mscx.preview_cut(s, selection_plan(s, false, cut)?, cut)?
         assert copy.get_int(copy.spanners[0], .VeloChangeMethod) == ms_score.ChangeMethod.EaseOut.to_int()
         let played = ms_midi.performances(ms_midi.render(copy, ms_midi.Options {})?, 480)?
         let expected = [70u8, 92, 109, 121]
@@ -223,7 +222,7 @@ test "a muted line keeps its original MIDI phase when the endpoint survives" {
     for (curve, expected) in [("exponential", [25u8, 33, 49, 76]), ("ease-in-out", [70u8, 92, 109, 121])] {
         let s = piano_line("<subtype>0</subtype><play>0</play><veloChangeMethod>$curve</veloChangeMethod>")?
         let cut = ms_mscx.Cut { some: true, first: s.measures[1] }
-        let plan = refused_plan(s, cut)?
+        let plan = selection_plan(s, false, cut)?
         let copy = ms_mscx.preview_cut(s, plan, cut)?
         let played = ms_midi.performances(ms_midi.render(copy, ms_midi.Options {})?, 480)?
         assert played[0].notes.len() == 8
@@ -237,7 +236,7 @@ test "a single-note accent cannot reset the level for later notes" {
         for accent in ["sfz", "sf", "rfz", "sff", "sffz", "f"] {
             let s = dynamic_pair(mark, "", "", "<Dynamic><subtype>$accent</subtype></Dynamic>", "")?
             let cut = dynamic_bar(s, true)
-            let copy = ms_mscx.preview_cut(s, refused_plan(s, cut)?, cut)?
+            let copy = ms_mscx.preview_cut(s, selection_plan(s, false, cut)?, cut)?
             check_bar_attacks(s, copy)?
         }
     }
@@ -288,7 +287,7 @@ test "region refuses unsupported edges and continuous playback of clipped hairpi
         let s = dynamic_pair(opening, line, inside)?
         assert s.spanners.len() == 1
         assert (try selection_plan(s, false, dynamic_bar(s, false))).err() is .Some(.UnsafeDynamics)
-        assert (try selection_plan(s, false, dynamic_bar(s, true))).err() is .Some(.PriorDynamic)
+        assert (try selection_plan(s, false, dynamic_bar(s, true))).err() is .Some(.UnsafeDynamics)
         assert (try selection_plan(s, false, ms_mscx.Cut { some: true })).is_ok()
     }
 }

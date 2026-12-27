@@ -1,60 +1,39 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace bscore
 
-/// Check the written score before filtering out voices, staves or markings.
-/// Even a skipped ending can contain the last written (but not played) mark.
-pub fn check_selection_start(s: ms_score.Score, first: ms_score.ItemId) fails { Failure } {
-    if !first.ok() || first == s.first_measure() { return }
+// Keep all four layers of each retained staff. PlaybackContext creates
+// Natural entries even on empty, filtered voices and FluidSequencer sends
+// them all to one CC11. Narrowing a shared mark changes the instrument.
+fn selection_levels(s: ms_score.Score, cut: ms_mscx.Cut, first: ms_score.ItemId, end: ms_score.Fraction, test_mode: bool, mut plan: ms_mscx.EngravingPlan) fails { Failure } {
+    let state = ms_midi.selection_dynamics(s, first, end)
+    plan.hairpins = move state.changes
     let start = s.measure(first).tick
-    // Includes both wedges and dashed cresc./dim. lines, ended or in progress.
-    for id in s.spanners {
-        if s.kind(id) == .Hairpin && s.spanner(id).tick < start { fail Failure.PriorDynamic }
+    let levels = Vec.filled(state.levels.len(), ms_mscx.CutLevel {})
+    for tr in 0..levels.len() {
+        let entry = state.levels[tr]
+        if entry.velocity == 0 || tr / ms_score.VOICES < cut.staff || tr / ms_score.VOICES >= cut.staff_end { continue }
+        if test_mode { fail Failure.UnsafeDynamics }
+        let ty = entry.ty ?? fail Failure.UnsafeDynamics
+        levels[tr] = ms_mscx.CutLevel { ty, play: entry.play, velocity: entry.velocity }
     }
-    for m in s.measures {
-        if m == first { break }
-        if s.kind(m) != .Measure { continue }
-        let seg = s.measure(m).first_seg
-        while seg.ok() && s.tick(seg) < start {
-            if s.child(seg, .Dynamic).ok() { fail Failure.PriorDynamic }
-            seg = s.segment(seg).next
-        }
-    }
-}
-
-// A region may omit the staff that carries an instrument-wide mark, or
-// include a staff but omit the only voice to which the mark applies.
-priv fn kept_track(cut: ms_mscx.Cut, tr: u64) -> bool {
-    let staff = tr / ms_score.VOICES
-    staff >= cut.staff && staff < cut.staff_end && cut.voices[tr % ms_score.VOICES]
-}
-
-// PlaybackContext::updateDynamicMap and CompatMidiRender::fillScoreVelocities
-// are independent. A muted mark changes only MIDI. If it follows a playing
-// mark, carry that subtype with the muted mark's resolved velocity.
-fn selection_levels(s: ms_score.Score, cut: ms_mscx.Cut, first: ms_score.ItemId, end: ms_score.Fraction, velocities: [i32], test_mode: bool, mut plan: ms_mscx.EngravingPlan) fails { Failure } {
+    plan.levels = move levels
     let clipped: Vec<ms_score.ItemId> = []
-    let start = s.measure(first).tick
-    let maps: Vec<ms_midi.VelocityMap> = []
-    let pending = Vec.filled(s.ntracks(), false)
-    let tail = Vec.filled(s.ntracks(), ms_score.FRACTION_ZERO)
     for id in s.spanners {
         if s.kind(id) != .Hairpin { continue }
         let sp = s.spanner(id)
-        if sp.tick >= end { continue }
+        if sp.tick >= end || sp.tick2() <= start { continue }
         let (lo, hi) = ms_midi.affected(s, id)
         let inferred: Option<i32> = .None
         for tr in lo..hi {
-            if !kept_track(cut, tr) { continue }
-            if sp.tick2() <= start {
-                pending[tr] = true
-                tail[tr] = std.num.max(tail[tr], sp.tick2())
-            } else if sp.tick < start || sp.tick2() > end || sp.tick2() == end && end < s.end_tick() {
+            let staff = tr / ms_score.VOICES
+            if staff < cut.staff || staff >= cut.staff_end || !cut.voices[tr % ms_score.VOICES] { continue }
+            if sp.tick < start || sp.tick2() > end || sp.tick2() == end && end < s.end_tick() {
                 if test_mode { fail Failure.UnsafeDynamics }
                 clipped.push(id)
                 break
-            } else if end < s.end_tick() && s.get_int(id, .VeloChange) == 0 {
-                if maps.is_empty() { maps = ms_midi.written_velocities(s, false) }
-                let change = maps[tr].omitted_target(sp.tick.ticks().to_i64(), sp.tick2().ticks().to_i64(), end.ticks().to_i64())
+            }
+            if end < s.end_tick() && s.get_int(id, .VeloChange) == 0 {
+                let change = state.midi[tr].omitted_target(sp.tick.ticks().to_i64(), sp.tick2().ticks().to_i64(), end.ticks().to_i64())
                 // One printed line has one change. Don't fix one voice
                 // by imposing a different ramp on another.
                 if inferred is .Some(other) && other != change { fail Failure.UnsafeDynamics }
@@ -63,59 +42,5 @@ fn selection_levels(s: ms_score.Score, cut: ms_mscx.Cut, first: ms_score.ItemId,
         }
         if inferred is .Some(delta) && delta != 0 { plan.hairpins.insert(id, delta) }
     }
-    if start.is_zero() && clipped.is_empty() { return }
-    let marks = Vec.filled(s.ntracks(), ms_score.NO_ITEM)
-    for m in s.measures {
-        if s.kind(m) != .Measure { continue }
-        let seg = s.measure(m).first_seg
-        while seg.ok() && s.tick(seg) <= start {
-            let id = s.first_child(seg)
-            while id.ok() {
-                if s.kind(id) == .Dynamic && !s.is_generated(id) {
-                    let (lo, hi) = ms_midi.affected(s, id)
-                    let ty = ms_score.DynamicType.at(s.item(id).sub.to_u64()) ?? .Other
-                    let play = s.get_bool(id, .Play)
-                    let before = s.tick(seg) < start
-                    let steady = ty >= .Pppppp && ty <= .Ffffff && s.dynamic_change(id) == 0
-                    for tr in lo..hi {
-                        if !kept_track(cut, tr) || s.tick(seg) < tail[tr] { continue }
-                        let prior = marks[tr]
-                        let active = prior.ok() && s.get_bool(prior, .Play)
-                        if play && steady {
-                            // At a shared tick the narrower scope wins for
-                            // playback, even if MIDI uses the later mark.
-                            if active && s.tick(prior) == s.tick(seg) && s.voice_assignment(prior).index() > s.voice_assignment(id).index() { continue }
-                            marks[tr] = id
-                            pending[tr] = false
-                        } else if !play && steady && before {
-                            if !active { marks[tr] = id }
-                        } else if !before && ms_midi.restores_dynamic(s, id) {
-                            // Write the hidden prior subtype before the accent,
-                            // with the accent's MIDI velocity, not the old one.
-                            continue
-                        } else if before || active { pending[tr] = true }
-                    }
-                }
-                id = s.next(id)
-            }
-            seg = s.segment(seg).next
-        }
-        if m == first { break }
-    }
-    if pending.contains(true) { fail Failure.UnsafeDynamics }
-    let levels = Vec.filled(s.ntracks(), ms_mscx.CutLevel {})
-    for tr in 0..levels.len() {
-        if velocities.is_empty() || !kept_track(cut, tr) || velocities[tr] == 0 { continue }
-        let id = marks[tr]
-        if test_mode { fail Failure.UnsafeDynamics }
-        if !id.ok() {
-            if clipped.is_empty() { fail Failure.UnsafeDynamics }
-            levels[tr].velocity = velocities[tr]
-            continue
-        }
-        let ty = ms_score.DynamicType.at(s.item(id).sub.to_u64()) ?? .Other
-        levels[tr] = ms_mscx.CutLevel { ty, play: s.get_bool(id, .Play), velocity: velocities[tr] }
-    }
-    plan.levels = move levels
-    if !clipped.is_empty() { sample_cut(s, cut, first, end, clipped, mut plan)? }
+    if !clipped.is_empty() { sample_cut(s, cut, first, end, clipped, state.midi, state.audio, mut plan)? }
 }

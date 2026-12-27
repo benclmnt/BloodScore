@@ -13,16 +13,17 @@ priv struct Ramp {
     start_value: i64 = 0
     end_value: i64 = 0
     curve: ms_score.ChangeMethod = .Normal
+    muted: ms_score.DynamicType = .Other
 }
 
 @derive(Copy)
 priv struct Wedge { tick: i64, end: i64, length: i64, change: i64, rising: bool, curve: ms_score.ChangeMethod, preceding: u64 }
 
 @derive(Copy)
-priv struct Marking { tick: i64, value: i64, order: u64 }
+priv struct Marking { tick: i64, value: i64, order: u64, muted: ms_score.DynamicType }
 
 priv fn Marking.point(m: Marking) -> Ramp {
-    Ramp { tick: m.tick, end: m.tick, start_value: m.value, end_value: m.value }
+    Ramp { tick: m.tick, end: m.tick, start_value: m.value, end_value: m.value, muted: m.muted }
 }
 
 pub struct Expression {
@@ -46,9 +47,9 @@ pub struct VelocityMap {
 
 pub fn Expression.new() -> Expression { Expression {} }
 
-pub fn Expression.dynamic(mut x: Expression, tick: i64, value: i64) {
+pub fn Expression.dynamic(mut x: Expression, tick: i64, value: i64, muted: ms_score.DynamicType = .Other) {
     let order = x.dynamics.len()
-    x.dynamics.push(Marking { tick, value, order })
+    x.dynamics.push(Marking { tick, value, order, muted })
 }
 
 pub fn Expression.hairpin(mut x: Expression, tick: i64, end: i64, rising: bool, change: i64, curve: ms_score.ChangeMethod) {
@@ -196,42 +197,80 @@ pub fn VelocityMap.omitted_target(map: VelocityMap, start: i64, end: i64, limit:
     (ramp.end_value - ramp.start_value).abs().to_i32()
 }
 
-/// PlaybackContext restores the previous level on the segment following
-/// a single-note dynamic. Only a playing accent needs that level.
-pub fn restores_dynamic(s: ms_score.Score, id: ms_score.ItemId) -> bool {
-    enabled(s, id) && shape_of(s, id).single
+/// SMF values and SoundFont levels have different clocks. A missing
+/// type means there is no ordinary marking for this point of the curve.
+@derive(Copy)
+pub struct EntryLevel {
+    pub velocity: i32 = 0
+    pub ty: Option<ms_score.DynamicType> = .None
+    pub play: bool = false
+}
+
+pub struct SelectionDynamics {
+    pub levels: Vec<EntryLevel> = []
+    pub changes: Map<ms_score.ItemId, i32> = Map.new()
+    pub midi: Vec<VelocityMap> = []
+    pub audio: Vec<VelocityMap> = []
+}
+
+// PlaybackContext::update walks the expanded segments. Seed the cut
+// from its first visit, not from the last dynamic in document order.
+// The save preflight checks every subsequent visit independently.
+priv fn first_visit(timeline: ms_score.RepeatList, tick: i32) -> Option<i64> {
+    for run in timeline.segments {
+        if run.tick <= tick && tick < run.end_tick { return .Some(tick.to_i64() + played_offset(run)) }
+    }
+    .None
+}
+
+priv fn entering_levels(s: ms_score.Score, bar: ms_score.ItemId, played: i64, midi: [VelocityMap], audio: [VelocityMap]) -> Vec<EntryLevel> {
+    let tick = s.measure(bar).tick.ticks().to_i64()
+    let levels = Vec.filled(midi.len(), EntryLevel {})
+    let replaced = Vec.filled(midi.len(), false)
+    let accent = Vec.filled(midi.len(), false)
+    let seg = s.measure(bar).first_seg
+    while seg.ok() && s.segment(seg).rtick.is_zero() {
+        let id = s.first_child(seg)
+        while id.ok() {
+            if s.kind(id) == .Dynamic && enabled(s, id) && !s.is_generated(id) {
+                let (lo, hi) = affected(s, id)
+                let shape = shape_of(s, id)
+                for tr in lo..hi {
+                    if shape.single { accent[tr] = true }
+                    else if shape.start != MPE_NATURAL && s.dynamic_velocity(id) > 0 { replaced[tr] = true }
+                }
+            }
+            id = s.next(id)
+        }
+        seg = s.segment(seg).next
+    }
+    for tr in 0..midi.len() {
+        if replaced[tr] { continue }
+        // A single-note accent restores the incoming dynamic on the next
+        // segment. Its own attack velocity still comes from written time.
+        let ty = audio[tr].mark_at(if accent[tr] { played - 1 } else { played })
+        let prev = midi[tr].upper(tick - 1)
+        let play = ty != .Some(.Other)
+        if !play {
+            if prev == 0 { continue }
+            ty = .Some(midi[tr].points[prev - 1].muted)
+        }
+        levels[tr] = EntryLevel { ty, play, velocity: std.num.clamp(midi[tr].at(tick), 1, 127).to_i32() }
+    }
+    levels
 }
 
 /// The change over each clipped hairpin and the levels already in force
 /// when the selection begins. Resolve once, before losing the dynamics
 /// outside the selection. A written endpoint can be a jump, not the
 /// hairpin's target. A zero change in the file means infer.
-pub fn selection_dynamics(s: ms_score.Score, bar: ms_score.ItemId, limit: ms_score.Fraction) -> (Map<ms_score.ItemId, i32>, Vec<i32>) {
+pub fn selection_dynamics(s: ms_score.Score, bar: ms_score.ItemId, limit: ms_score.Fraction) -> SelectionDynamics {
     let first = s.measure(bar).tick
-    let result: Map<ms_score.ItemId, i32> = Map.new()
-    let maps: Vec<TrackPlayback> = []
-    let levels: Vec<i32> = []
-    if !first.is_zero() {
-        maps = playback_maps(s)
-        let tick = first.ticks().to_i64()
-        for track in maps {
-            let map: view VelocityMap = track.velocity
-            levels.push(if map.upper(tick - 1) == 0 { 0 } else { std.num.clamp(map.at(tick), 1, 127).to_i32() })
-        }
-        // A mark at the opening replaces only its own voices. Don't put
-        // a second dynamic there, particularly not before an fp decay.
-        let seg = s.measure(bar).first_seg
-        while seg.ok() && s.segment(seg).rtick.is_zero() {
-            let id = s.first_child(seg)
-            while id.ok() {
-                if s.kind(id) == .Dynamic && s.dynamic_velocity(id) > 0 && !s.is_generated(id) && !restores_dynamic(s, id) {
-                    let (lo, hi) = affected(s, id)
-                    for tr in lo..hi { levels[tr] = 0 }
-                }
-                id = s.next(id)
-            }
-            seg = s.segment(seg).next
-        }
+    if !s.items.any({ item => item.kind is .Dynamic | .Hairpin }) { return SelectionDynamics {} }
+    let route = s.repeat_list(true)
+    let result = SelectionDynamics { midi: velocities(playback_maps(s)), audio: velocities(mpe_maps(s, route)) }
+    if !first.is_zero() && first_visit(route, first.ticks()) is .Some(played) {
+        result.levels = entering_levels(s, bar, played, result.midi, result.audio)
     }
     for id in s.spanners {
         if s.kind(id) != .Hairpin || s.track(id) >= s.ntracks() { continue }
@@ -239,8 +278,7 @@ pub fn selection_dynamics(s: ms_score.Score, bar: ms_score.ItemId, limit: ms_sco
         if sp.tick >= limit || sp.tick2() <= first { continue }
         let inherit = sp.tick < first
         if !inherit && (sp.tick2() < limit || sp.tick2() == limit && limit == s.end_tick()) { continue }
-        if maps.is_empty() { maps = playback_maps(s) }
-        let map: view VelocityMap = maps[s.track(id)].velocity
+        let map: view VelocityMap = result.midi[s.track(id)]
         let tick = (if inherit { first } else { sp.tick }).ticks().to_i64()
         let next = map.upper(tick)
         if next == 0 { continue }
@@ -248,14 +286,14 @@ pub fn selection_dynamics(s: ms_score.Score, bar: ms_score.ItemId, limit: ms_sco
         if ramp.tick != sp.tick.ticks().to_i64() || ramp.end <= tick {
             // A dynamic inside the line ended its ramp early. Carry the
             // new level unless the mark itself is at the opening beat.
-            if inherit && ramp.tick < tick && ramp.end <= tick { result.insert(id, 0) }
+            if inherit && ramp.tick < tick && ramp.end <= tick { result.changes.insert(id, 0) }
             continue
         }
         let level = ramp.at(tick)
         let change = ramp.at(std.num.min(ramp.end, limit.ticks().to_i64())) - level
-        result.insert(id, change.abs().to_i32())
+        result.changes.insert(id, change.abs().to_i32())
     }
-    (move result, move levels)
+    result
 }
 
 priv fn VelocityMap.value_before(map: VelocityMap, next: u64, tick: i64) -> i64 {
