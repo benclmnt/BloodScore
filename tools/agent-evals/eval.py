@@ -50,11 +50,21 @@ def score(parts, verses=(), fifths=0):
     return f'<score-partwise version="4.0"><part-list>{names}</part-list>{body}</score-partwise>'
 
 def signature(xml):
+    root = ET.fromstring(xml)
+    ids = [p.get("id") for p in root.findall("part-list/score-part")]
+    parts = root.findall("part")
+    by_id = {p.get("id"): p for p in parts}
+    if (root.tag != "score-partwise" or not all(ids) or not ids or len(set(ids)) != len(ids)
+            or len(parts) != len(ids) or set(ids) != by_id.keys()):
+        raise ValueError("expected one part body per declared part")
     rows = []
-    for p, part in enumerate(ET.fromstring(xml).findall("part")):
+    # The part list sets staff order even when the bodies are serialized differently.
+    for p, part_id in enumerate(ids):
+        part = by_id[part_id]
         div = 1
         measures = part.findall("measure")
-        rows.append((p, len(measures), part.findtext(".//fifths", "0"), part.findtext(".//beats"), part.findtext(".//beat-type")))
+        fifths, beats, unit, transpose = 0, None, None, 0
+        rows.append((p, len(measures)))
         for m, measure in enumerate(measures):
             at = 0
             attacks = []
@@ -62,6 +72,11 @@ def signature(xml):
             for n in measure:
                 if n.tag == "attributes":
                     div = int(n.findtext("divisions", div))
+                    fifths = int(n.findtext("key/fifths", fifths))
+                    beats = n.findtext("time/beats", beats)
+                    unit = n.findtext("time/beat-type", unit)
+                    if n.find("transpose") is not None:
+                        transpose = int(n.findtext("transpose/chromatic", "0")) + 12 * int(n.findtext("transpose/octave-change", "0"))
                 if n.tag in ("backup", "forward"):
                     at += Fraction(int(n.findtext("duration")), div) * (-1 if n.tag == "backup" else 1)
                     start = None
@@ -74,9 +89,11 @@ def signature(xml):
                     at += length
                 elif start is None:
                     raise ValueError("chord member before its first note")
-                words = sorted((x.get("number", "1"), x.findtext("text")) for x in n.findall("lyric"))
+                words = sorted((x.get("number", "1"), x.findtext("syllabic", "single"),
+                                tuple(t.text for t in x.findall("text"))) for x in n.findall("lyric"))
+                ties = sorted(t.get("type") for t in n.findall("tie") + n.findall("notations/tied"))
                 attacks[-1][1].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
-                                       n.findtext("pitch/octave"), words))
+                                       n.findtext("pitch/octave"), words, ties, fifths, beats, unit, transpose))
             # Simultaneous notes in separate voices do not form a written chord.
             for start, notes in attacks:
                 rows.append((p, m, start, sorted(notes, key=str)))
@@ -140,6 +157,50 @@ def round_trip(binary, base):
     subprocess.run([binary, "--diff", text, saved], check=True)
 
 
+def edit_inputs(binary, folder, name, answers):
+    """Run the worked edits on the supplied input, independently of round_trip."""
+    if name not in ("verses", "repair", "transpose", "practice", "extract"):
+        return
+    source = folder / "input.musicxml"
+    outputs = [folder / f"edited{i}.mscz" for i in range(1, len(answers)+1)]
+
+    def run(*args):
+        return subprocess.check_output([binary, *args])
+
+    def set_verse(score, number, line, out):
+        path = folder / f"verse{number}.txt"
+        path.write_text(line)
+        run("--set-lyrics", str(number), path, "--lyric-track", "1", "-o", out, score)
+        assert run("--lyrics", "--verse", str(number), "--lyric-track", "1", out).decode().strip() == line.strip()
+
+    run("check", source, "--json")
+    if name in ("practice", "extract"):
+        for staff, out in enumerate(outputs, 2 if name == "extract" else 1):
+            region = {"start": {"staff": staff}, "end": {"staff": staff}}
+            run("--region", json.dumps(region), "-o", out, source)
+    elif name == "verses":
+        current = source
+        for v, line in enumerate(WORDS[1:], 2):
+            out = outputs[0] if v == len(WORDS) else folder / f"verse{v}.mscz"
+            words = line.split()
+            set_verse(current, v, f"w{v}: {' '.join(words[:4])} | {' '.join(words[4:])} |", out)
+            current = out
+    else:
+        repair = name == "repair"
+        command = "set bar 1 beat 2 part 1 voice 1 to G4 quarter" if repair else "transpose bars 1-2 +2"
+        edited = folder / "pitch.mscz" if repair else outputs[0]
+        preview = run("edit", source, "--dry-run", command)
+        report = run("edit", source, "-o", edited, command)
+        assert report == preview
+        if repair:
+            line = run("--lyrics", "--verse", "1", "--lyric-track", "1", edited).decode()
+            set_verse(edited, 1, line.replace("home glide", "glide home"), outputs[0])
+    for out in outputs:
+        run("check", out, "--json")
+        run("--lyrics-check", out)
+    assert check(outputs, answers, binary), f"{name} edit did not survive saving and reopening"
+
+
 def trial(args, name, prompt, source, answers, image):
     folder = args.out.resolve() / name
     folder.mkdir(parents=True, exist_ok=False)
@@ -154,6 +215,7 @@ def trial(args, name, prompt, source, answers, image):
             (folder / (f"out{i}.txt" if name == "range" else f"out{i}.musicxml")).write_text(answer)
         assert grade(folder, answers, args.binary, args.skill, "DONE")["out"] is True
         if args.skill and name != "range":
+            edit_inputs(args.binary, folder, name, answers)
             for i in range(1, len(answers)+1):
                 round_trip(args.binary, folder / f"out{i}")
             assert grade(folder, answers, args.binary, args.skill, "DONE")["out"] is True, f"{name} changed in the draft or saved project"
@@ -198,6 +260,26 @@ def trial(args, name, prompt, source, answers, image):
         if name == "piano":
             split = answers[0].replace("<note><chord/>", "<backup><duration>1</duration></backup><note>", 1)
             assert signature(split) != signature(answers[0])
+        if name == "satb":
+            root = ET.fromstring(answers[0])
+            root[1:] = reversed(root[1:])
+            assert signature(ET.tostring(root)) == signature(answers[0])
+            parts = root.find("part-list")
+            parts[:] = reversed(parts)
+            assert signature(ET.tostring(root)) != signature(answers[0])
+        if name == "melody":
+            # Unchanged pitch and word strings can still sound or read differently.
+            for tag, replacement in [
+                ("</attributes>", "<transpose><chromatic>2</chromatic></transpose></attributes>"),
+                ('<measure number="2">', '<measure number="2"><attributes><key><fifths>1</fifths></key></attributes>'),
+                ("<type>", '<tie type="start"/><type>'),
+                ("<syllabic>single", "<syllabic>begin"),
+            ]:
+                assert signature(answers[0].replace(tag, replacement, 1)) != signature(answers[0])
+            with tempfile.TemporaryDirectory() as tmp:
+                wrong = Path(tmp) / "out1.musicxml"
+                wrong.write_text(answers[0].replace('part id="P1"><measure', 'part id="missing"><measure'))
+                assert grade(Path(tmp), answers, args.binary, False, "DONE")["false_done"]
         return
     suffix = ".txt" if name == "range" else ".musicxml"
     first_suffix = suffix
@@ -206,10 +288,10 @@ def trial(args, name, prompt, source, answers, image):
         prompt += f" Read bloodscore/SKILL.md and use {args.binary}."
         if name != "range":
             first_suffix = ".bstext"
-            prompt += (" You may deliver .mscz instead of .musicxml. If editing a project directly, "
+            prompt += (" You may deliver .mscz instead of partwise .musicxml. If editing a project directly, "
                        "preserve the first .mscz or .musicxml instead of a .bstext draft.")
     else:
-        prompt += " Use hand-written MusicXML only, without notation software or skills."
+        prompt += " Use hand-written partwise MusicXML only, without notation software or skills."
     prompt += (f" Work only in this directory. Save {len(answers)} first attempt file(s) first1{first_suffix} etc. "
                f"before running any check or conversion on that attempt. Preserve those. Check and correct your work and deliver out1{suffix} etc. "
                "Finally write DONE or INCOMPLETE to status.txt to record your verdict.")

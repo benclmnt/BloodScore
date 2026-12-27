@@ -56,4 +56,24 @@ Check MusicXML before conversion. Import can fill a short part with invisible re
     bscore --diff wind.mscz lower.mscz
     bscore check lower.mscz
 
-A set command changes one untied note of the stated duration on the first staff of the chosen part. Beat units follow the meter denominator. Transpose takes signed semitones up to an octave and an optional trailing part number written as part 2. Inspect every changed row. Report the output path, checks run and remaining uncertainty.
+A set command changes one untied note of the stated duration on the first staff of the chosen part. Beat units follow the meter denominator. Transpose takes signed semitones up to an octave and an optional trailing part number written as part 2. Only a whole-score transpose with no part filter also moves the key signature. Inspect every changed row. Report the output path, checks run and remaining uncertainty.
+
+## Edit verses and make practice files
+
+Use the original score and a complete verse line. Track numbers are four times the zero-based staff index plus the voice number. The first voices on four staves use 1, 5, 9 and 13. Read a verse before replacing it. For Wind, save `w2: Soft _ rain | falls |` in verse.txt to add a word to the second bar.
+
+    bscore --lyrics --verse 2 --lyric-track 1 wind.mscz
+    bscore --set-lyrics 2 verse.txt --lyric-track 1 -o sung.mscz wind.mscz
+    bscore --lyrics-check sung.mscz --lyric-track 1
+    bscore --diff wind.mscz sung.mscz
+
+For each additional verse, change both the number in the file and the command. Start from the latest verified output.
+
+To extract the alto from Wind, first confirm the staff number in the middle of each address. A filtered text view keeps the original staff numbers. Give both endpoints the same staff to save the whole staff across all measures.
+
+    bscore --text wind.mscz --part 2
+    bscore --region '{"start":{"staff":2},"end":{"staff":2}}' -o alto.mscz wind.mscz
+    bscore check alto.mscz
+    bscore --text alto.mscz
+
+Compare the notes and words with staff 2 of the original. The extracted staff is now staff 1. For practice scores with one staff per singer, repeat from the original for each singer.

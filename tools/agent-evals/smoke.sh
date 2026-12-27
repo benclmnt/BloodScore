@@ -5,6 +5,8 @@ cd "$(dirname "$0")/../.."
 b=${BSCORE:-app/bscore/bscore}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+sh skills/commands.sh "$work/commands.md"
+cmp skills/bloodscore/commands.md "$work/commands.md"
 sed -n '/^    title Wind$/,/^    2\.2\.1 /s/^    //p' skills/bloodscore/SKILL.md > "$work/in.bstext"
 "$b" check "$work/in.bstext" --json
 "$b" -o "$work/song.mscz" "$work/in.bstext"

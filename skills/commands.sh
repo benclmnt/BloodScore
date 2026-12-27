@@ -11,4 +11,4 @@ test -n "$commands"
     echo '# Score commands'
     echo
     printf '%s\n' "$commands" | sed 's/^/  /'
-} > skills/bloodscore/commands.md
+} > "${1:-skills/bloodscore/commands.md}"
