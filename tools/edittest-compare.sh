@@ -7,7 +7,7 @@ set -euo pipefail
 if [ "$#" -lt 2 ]; then echo "usage: $0 SCRIPT SCORE..." >&2; exit 2; fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-spec="$tmp/fuzz.edit"
+spec="$tmp/edittest.edit"
 awk '
     /^ *#/ || NF == 0 {next}
     $2 ~ /^(undo|redo|copy-paste|slurs|add-excerpt|selection-save|realtime)$/ || $NF ~ /^(add-slur|action:\/\/notation\/(undo|redo))$/ {exit 2}
@@ -27,12 +27,12 @@ done
 [ "${#scores[@]}" -gt 0 ] || exit 2
 # compare-edits can retry on a crash. Permit exactly one -j invocation,
 # no individual launches, even during its recovery checks.
-export FUZZ_ORACLE="$MSCORE" FUZZ_ONCE="$tmp/once"
+export EDITTEST_ORACLE="$MSCORE" EDITTEST_ONCE="$tmp/once"
 cat > "$tmp/oracle" <<'SH'
 #!/usr/bin/env bash
 case " $* " in *" -j "*) ;; *) exit 2 ;; esac
-mkdir "$FUZZ_ONCE" || exit 2
-exec "$FUZZ_ORACLE" "$@"
+mkdir "$EDITTEST_ONCE" || exit 2
+exec "$EDITTEST_ORACLE" "$@"
 SH
 chmod +x "$tmp/oracle"
 if [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi

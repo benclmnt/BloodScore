@@ -1,21 +1,21 @@
-# Edit fuzzing
+# Randomized edit testing
 
 Run from the checkout with the same reference directory as `tools/compare.sh`.
-The runner operates on in-memory documents and writes reports under `out/fuzz`.
+The runner operates on in-memory documents and writes reports under `out/edittest`.
 It never saves over a seed.
 
 ```sh
-tools/fuzz.sh --regress
-tools/fuzz.sh --seconds 120 42 100
-tools/fuzz.sh --about selection 7 8 path/to/score.mscz
-blood run fuzz.main -- 42 3 --about trim path/to/score.mscx
-blood run fuzz.main -- --replay tools/fuzz/regress/trim.edit path/to/score.mscx
-tools/fuzz-compare.sh tools/fuzz/regress/trim.edit path/to/score.mscx
+tools/edittest.sh --regress
+tools/edittest.sh --seconds 120 42 100
+tools/edittest.sh --about selection 7 8 path/to/score.mscz
+blood run edittest.main -- 42 3 --about trim path/to/score.mscx
+blood run edittest.main -- --replay tools/edittest/regress/trim.edit path/to/score.mscx
+tools/edittest-compare.sh tools/edittest/regress/trim.edit path/to/score.mscx
 ```
 
 The shell runner samples up to 128 files per corpus from vtest, import and
 export test data, and the edited MuseScore saves. Pass explicit score paths
-in a fixed order to repeat a sample across machines. Use `FUZZ_DRIVER` to
+in a fixed order to repeat a sample across machines. Use `EDITTEST_DRIVER` to
 reuse an existing build. The default timeout is 30 seconds without progress.
 Exit 0 means the batch finished without findings, 1 means a finding, 2 means
 a bad invocation or no usable inputs, and 124 means the batch ran out of time.

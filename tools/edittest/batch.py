@@ -17,8 +17,8 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 REF = Path(os.environ["REFERENCE"])
-DRIVER = os.environ["FUZZ_DRIVER"]
-OUT = ROOT / "out/fuzz"
+DRIVER = os.environ["EDITTEST_DRIVER"]
+OUT = ROOT / "out/edittest"
 
 
 def corpus(seed):
@@ -36,7 +36,7 @@ def crash(case, score, steps, reason):
     folder.mkdir(parents=True, exist_ok=True)
     script = folder / "crash.edit"
     script.write_text("".join(x + "\n" for x in steps))
-    command = "blood run fuzz.main -- --replay " + shlex.join([str(script.relative_to(ROOT)), str(score)])
+    command = "blood run edittest.main -- --replay " + shlex.join([str(script.relative_to(ROOT)), str(score)])
     report = f"CRASH {reason}\n{command}\n"
     (folder / "crash.txt").write_text(report)
     print(report, file=sys.stderr)
