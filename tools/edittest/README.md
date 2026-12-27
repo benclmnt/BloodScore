@@ -111,3 +111,17 @@ the first. `case part-staccato 4 1` adds staccato in the last excerpt at
 the beginning of measure 1, on the voice corresponding to master track 4.
 The parts theme looks for chords without an articulation. Each mapped
 voice must gain one mark and all copies must share a new link.
+
+## Checking rendered results
+
+Two regression instructions use the freshly reopened MSCZ from the archive
+check. The expectations live in the script so a mistake during import
+cannot also change the expected result.
+
+* `case proof-lyrics Day by day now` sets verse one on a single bar of
+  numbered notes. Each word in the lyric chart must match the input and
+  its digit, accidental and octave marks must match the engraved note.
+* `case proof-dynamics 72 p 49 67 f 96` checks one simultaneous attack
+  per voice in a text draft. Each group gives the pitch, voice-specific
+  dynamic and expected MIDI velocity. Use distinct pitches so the attacks
+  can be identified on a shared MIDI channel.

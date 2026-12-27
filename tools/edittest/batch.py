@@ -162,7 +162,8 @@ def main():
             if not line or line.startswith("#"):
                 continue
             name, path = line.split(" ", 1)
-            score = directory / path if path.startswith("./") else REF / "src" / path
+            base = directory if path.startswith("./") else ROOT if path.startswith("pkg/") else REF / "src"
+            score = base / path
             print("REGRESS", name, path, flush=True)
             status = max(status, watch(["--replay", directory / name, score], deadline, opts.step, reports,
                                        f"regress-{score.stem}", score))
