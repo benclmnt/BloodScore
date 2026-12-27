@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: GPL-3.0-only
+/// How files get written. A score only ever takes the place of anything through `Place.save`, which reads it back first;
+/// all else goes through an `Outlet`, which never leads to a score. Nothing else in the programs replaces a file of the user's.
+namespace bscore
+
+/// Where a score goes, found out once, before anything is read or written: what is there is what the save was meant for.
+pub struct Place {
+    /// The file itself, whatever links lead to it; of a project in a folder the main one.
+    priv path: str
+    /// What the user called it.
+    priv asked: str
+    /// Whether it is a project with its files around it.
+    priv folder: bool = false
+    /// Whether nobody picked the name, as for an automatic save: a link there gives way, and nothing is put next to it.
+    priv own: bool = false
+    /// The path that what is written is read back as.
+    priv name: str
+    priv was: Option<std.sys.Stat> = .None
+}
+
+/// Where what is saved as `path` goes. `folder`: as a project with files of its own around it.
+pub fn Place.find(path: str, folder: bool = false) -> Place needs { std.sys.Fs } fails { Failure } {
+    let to = if folder { main_of(path)? } else { end_of_links(path) catch { std.sys.IoError { .. } => fail .OutFileOpen } }
+    let was = (try std.sys.Fs.lstat(to)).ok()
+    if was is .Some(x) && x.kind is .Dir | .Symlink { fail .OutFileOpen }
+    Place { name: to.clone(), path: to, asked: path.clone(), folder, was }
+}
+
+/// A place whose name nobody picked: that of a backup or an automatic save of the score at `of`. If a link is there it goes, and what it leads to stays.
+pub fn Place.own(path: str, of: str) -> Place needs { std.sys.Fs } fails { Failure } {
+    let was = (try std.sys.Fs.lstat(path)).ok()
+    if was is .Some(x) && !(x.kind is .File | .Symlink) { fail .OutFileOpen }
+    Place { path: path.clone(), asked: path.clone(), own: true, name: of.clone(), was }
+}
+
+/// Where else a version goes that can't be verified, if not next to the place itself.
+pub fn Place.beside(move p: Place, asked: str) -> Place {
+    p.asked = asked.clone()
+    p
+}
+
+/// Whether there is something already.
+pub fn Place.is_taken(p: Place) -> bool { p.was.is_some() }
+
+/// Whether it is no file, such as `/dev/stdout`. A link at a name of our own is none: it is replaced.
+priv fn Place.is_stream(p: Place) -> bool { !p.own && (if p.was is .Some(x) { !(x.kind is .File) } else { false }) }
+
+/// Whether it still has what it had, or nothing: another program may have saved there meanwhile.
+priv fn Place.is_as_found(p: Place) -> bool needs { std.sys.Fs } {
+    let now = (try std.sys.Fs.lstat(p.path)).ok()
+    let .Some(a) = p.was else { return now.is_none() }
+    let .Some(b) = now else { return false }
+    a.file_id() == b.file_id() && a.modified == b.modified && a.len == b.len
+}
+
+/// How saving went.
+pub enum Outcome {
+    /// It is there. The measures at `bad` don't add up, as before.
+    Written { bad: Vec<BadPlace> }
+    /// What was there stays, as the new version isn't the score when it is read back. It is at `aside`, unless that is empty.
+    Refused { aside: str, loss: Loss }
+    /// What was there stays, as other files are where those of the project go.
+    NoRoom
+    /// What was there stays, as there is no safe place for a backup of it.
+    NoBackup
+}
+
+/// Saves `data`, which was made of the score `d` or of the `cut` of it. It is written next to its place and read back from there,
+/// as it would be opened again; only if it is the score, with all its parts, does it take the place, in one step. The faults
+/// that the score had when it was `opened` may stay. With `keep` what was there is kept as a backup, but not over that file, which
+/// may be a backup that is open.
+pub fn Place.save(p: Place, d: ms_score.Doc, cut: ms_mscx.Cut, data: [u8], opened: [BadPlace], keep: Option<str> = .None) -> Outcome needs { Machine } fails { Failure } {
+    let known = p.known(d, cut, opened)
+    if p.folder {
+        // Style and settings of something else may be next to it.
+        if !(has_room(p.path, data) ?? false) { return .NoRoom }
+        let x = StagedFolder.make(p.path, data)?
+        let loss = compared(d, cut, p.name, read_file(x.main_file()) ?? [])
+        if loss.stops(known) {
+            x.drop()
+            return p.refuse(data, loss)?
+        }
+        let kept = p.made_ready(keep) catch { e => {
+            x.drop()
+            fail e
+        } }
+        let .Some(backup) = kept else {
+            x.drop()
+            return .NoBackup
+        }
+        // Next to what else is there it has to be the same.
+        let done = x.put() { !compared(d, cut, p.name, read_file(p.path) ?? []).stops(known) } catch { e => {
+            backup.drop()
+            fail e
+        } }
+        if !done {
+            backup.drop()
+            fail .OutFileWrite
+        }
+        backup.settle()
+        return .Written { bad: loss.places }
+    }
+    if p.is_stream() {
+        // `/dev/stdout` and the like have no old version, and can't be read back.
+        let loss = compared(d, cut, p.name, data)
+        if loss.stops(known) { return p.refuse(data, loss)? }
+        write_stream(p.path, data)?
+        return .Written { bad: loss.places }
+    }
+    let file = p.staged()?
+    let there = file.fill(data) catch { e => {
+        file.abort()
+        fail e
+    } }
+    let loss = compared(d, cut, p.name, there)
+    if loss.stops(known) {
+        file.abort()
+        return p.refuse(data, loss)?
+    }
+    let kept = p.made_ready(keep) catch { e => {
+        file.abort()
+        fail e
+    } }
+    let .Some(backup) = kept else {
+        file.abort()
+        return .NoBackup
+    }
+    if (try file.commit(true)).is_err() {
+        backup.drop()
+        fail .OutFileWrite
+    }
+    backup.settle()
+    .Written { bad: loss.places }
+}
+
+/// The last thing before a new version takes the place: it has to be as it was found, and is kept if that is asked for.
+priv fn Place.made_ready(p: Place, keep: Option<str>) -> Option<Backup> needs { Machine } fails { Failure } {
+    if !p.is_as_found() { fail .FileChanged }
+    if keep is .Some(open) && p.is_taken() { p.keep_backup(open)? } else { .Some(Backup {}) }
+}
+
+/// What `data` lacks of the score, or of the `cut` of it.
+priv fn compared(d: ms_score.Doc, cut: ms_mscx.Cut, name: str, data: [u8]) -> Loss {
+    if cut.some { lost_in_cut(d.scores[0], cut, name, data) } else { lost_in_file(d, name, data) }
+}
+
+/// The faults that a new version may have. Where there is a file, only those that are in it too: a good one doesn't become
+/// a damaged one.
+priv fn Place.known(p: Place, d: ms_score.Doc, cut: ms_mscx.Cut, opened: [BadPlace]) -> Vec<BadPlace> needs { Machine } {
+    let known = opened.to_vec()
+    if !p.is_taken() || known.is_empty() { return known }
+    let was = read_file(p.path) ?? []
+    let old: Vec<BadPlace> = if read_back(p.path, was) is .Some(old) { places_in(d, cut, old) } else { [] }
+    known.retain { k => k.is_among(old) }
+    known
+}
+
+priv fn Place.refuse(p: Place, data: [u8], move loss: Loss) -> Outcome needs { std.sys.Fs } fails { Failure } {
+    .Refused { aside: if p.own { "" } else { put_aside(p.asked, data)? }, loss: move loss }
+}
+
+/// Writes a version that isn't what it should be next to the file it was for, under a name that no file has, and says where.
+priv fn put_aside(path: str, data: [u8]) -> str needs { std.sys.Fs } fails { Failure } {
+    let end = if ms_mscx.is_archive(data) { "mscz" } else { "mscx" }
+    let name = if std.path.extension_view(path) is .Some(own) { path[..path.len() - own.len() - 1].clone() } else { path.clone() }
+    for i in 1..1000 {
+        let to = "$name (could not verify${if i > 1 { " $i" } else { "" }}).$end"
+        let fd = std.sys.Fs.open(to, .CreateNew) catch { _ => {
+            if is_there(to) { continue }
+            fail .OutFileOpen
+        } }
+        errdefer { let _ = try std.sys.Fs.remove(to) }
+        let written = try std.sys.Fs.write_all(fd, data)
+        close_written(move fd, written.is_ok())?
+        return to
+    }
+    fail .OutFileOpen
+}
+
+/// A file next to the place it is for, under a name of its own until it is whole.
+priv linear struct Staged {
+    fd: std.os.Fd
+    at: std.path.OsPath
+    to: str
+}
+
+/// Opens an empty file next to the place, with the rights of the one that is there. One that may not be written to is left alone.
+priv fn Place.staged(p: Place) -> Staged needs { std.sys.Fs } fails { Failure } {
+    let mode: u32 = 0o644
+    // Those of a page in a browser have no rights.
+    let old = if p.was is .Some(s) && s.kind is .File && s.mode != 0 { (s.mode & 0o777).to_u32() } else { mode }
+    if p.is_taken() && !p.own {
+        let fd = std.sys.Fs.open(p.path, .WriteOnly) catch { std.sys.IoError { .. } => fail .OutFileOpen }
+        close_written(move fd, true)?
+    }
+    let file = std.sys.AtomicFile.create(p.path, old) catch { std.sys.IoError { .. } => fail .OutFileOpen }
+    let (at, fd) = std.sys.AtomicFile.into_parts(move file)
+    let x = Staged { fd: move fd, at: move at, to: p.path.clone() }
+    // New files don't get all rights that the old one may have.
+    if old != mode && (try std.sys.set_file_mode(x.fd, old)).is_err() {
+        x.abort()
+        fail .OutFileOpen
+    }
+    x
+}
+
+priv fn Staged.write(f: Staged, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_all(f.fd, data)? }
+
+/// Writes all there is to write, and reads it back.
+priv fn Staged.fill(f: Staged, data: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { Failure } {
+    let there: Option<Vec<u8>> = try {
+        f.write(data)?
+        std.sys.Fs.read_os(f.at)?
+    }
+    let .Some(there) = there else { fail .OutFileWrite }
+    if there != data { fail .OutFileWrite }
+    there
+}
+
+/// Puts the file where it belongs, in one step. If it is to be `safe` it is on the disk before that, whatever happens to the power.
+priv fn Staged.commit(move f: Staged, safe: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let Staged { fd, at, to } = move f
+    let synced: Result<(), std.sys.IoError> = if safe { try std.sys.Fs.sync(fd, .Stable) } else { .Ok(()) }
+    let closed = try std.sys.Fs.close(move fd)
+    let moved = try {
+        synced?
+        closed?
+        std.sys.Fs.rename_os(at, std.path.OsPath.from_str(to))?
+    }
+    if moved is .Err(e) {
+        let _ = try std.sys.Fs.remove_os(at)
+        fail e
+    }
+    // It is there by now, whatever comes of this.
+    if safe { let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(to) ?? "")) }
+}
+
+priv fn Staged.abort(move f: Staged) needs { std.sys.Fs } {
+    let Staged { fd, at, to: _ } = move f
+    let _ = try std.sys.Fs.close(move fd)
+    let _ = try std.sys.Fs.remove_os(at)
+}
+
+/// A backup that was made for a save under way.
+priv struct Backup {
+    /// Where it is, and where it belongs once the save is done. Empty if there is none.
+    at: str = ""
+    to: str = ""
+}
+
+/// The save is done: the backup takes the place of the older one, if it hasn't yet.
+priv fn Backup.settle(b: Backup) needs { std.sys.Fs } { if b.at != b.to { let _ = try std.sys.Fs.rename(b.at, b.to) } }
+
+/// The save failed: a backup that waits next to an older one goes.
+priv fn Backup.drop(b: Backup) needs { std.sys.Fs } { if b.at != b.to { let _ = try std.sys.Fs.remove(b.at) } }
+
+/// `dir/.mscbackup/.name.mscz~`
+pub fn backup_path(path: str) -> str { std.path.join(std.path.join(std.path.parent(path) ?? ".", ".mscbackup"), ".${std.path.file_name(path) ?? ""}~") }
+
+/// Whether a file is a backup of a project, `.Song.mscz~`.
+pub fn is_backup(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".mscz~") }
+
+/// Where the backup of what is there goes, and what it holds. A project in a folder is kept whole, as the archive it could have
+/// been.
+pub fn Place.backup(p: Place) -> (str, Vec<u8>) needs { Machine } fails { Failure } {
+    let old = read_file(p.path) catch { _ => std.sys.Fs.read(p.path) catch { std.sys.IoError { .. } => fail .InFileLoad } }
+    (backup_path(if ms_mscx.is_archive(old) { std.path.with_extension(p.asked, "mscz") ?? p.asked.clone() } else { p.asked.clone() }), move old)
+}
+
+/// Keeps what is there as its backup. If the one from before is `open` it may be the only copy, so the new one waits next to it until
+/// the save is done. None, and nothing is written, if that isn't safe: a folder that is a link may have what isn't ours, and
+/// a score that is a link to its own backup would take that along.
+priv fn Place.keep_backup(p: Place, open: str) -> Option<Backup> needs { Machine } fails { Failure } {
+    let (to, old) = p.backup()?
+    let dir = std.path.parent(to) ?? "."
+    if is_link(dir) || leads_to(p.asked, to) { return .None }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => fail .OutFileWrite }
+    let at = if is_same_file(to, open) { spare_backup(to) } else { to.clone() }
+    let x = Place.own(at, p.asked)?
+    let file = x.staged()?
+    if (try file.fill(old)).is_err() {
+        file.abort()
+        fail .OutFileWrite
+    }
+    file.commit(true) catch { std.sys.IoError { .. } => fail .OutFileWrite }
+    .Some(Backup { at, to })
+}
+
+/// A name next to the backup `path` that no file has: `.Song 1.mscz~`.
+priv fn spare_backup(path: str) -> str needs { std.sys.Fs } {
+    let i: u64 = 1
+    let stem = path[..path.len() - (std.path.extension_view(path) ?? "").len() - 1]
+    let end = path[stem.len()..]
+    while std.sys.Fs.exists("$stem $i$end") ?? false { i += 1 }
+    "$stem $i$end"
+}
+
+/// Whether the score at `path` is a link to a file that we write for it.
+pub fn leads_to(path: str, own: str) -> bool needs { std.sys.Fs } { is_link(path) && is_same_file(path, own) }
+
+pub fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.kind is .Symlink } catch { _ => false }
+}
+
+/// Whether something is at `path`, be it a link that leads nowhere.
+fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+/// What a path that may be of a link leads to in the end, be it there or not.
+priv fn end_of_links(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let to = path.clone()
+    // As many links as the system follows.
+    for _ in 0..32 {
+        if !is_link(to) { break }
+        to = std.path.join(std.path.parent(to) ?? "", std.sys.Fs.read_link(to)?)
+    }
+    to
+}
+
+/// Whether two paths are of one file, as they are for links to it and, on most volumes of a Mac, for names that differ in case
+/// only.
+pub fn is_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if a == b { return true }
+    let id = file_id(a)
+    id.is_some() && id == file_id(b)
+}
+
+/// What tells the file that a path leads to in the end from all others, or none if there isn't any.
+pub fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let to: Option<str> = try end_of_links(path)
+    let info = try std.sys.Fs.lstat(to?)
+    info.ok()?.file_id()
+}
+
+/// Where something goes that is made of a score, such as a page or a list, and isn't one: never to the file the score is from, nor,
+/// by way of a link or another name, to any other score. A file that is there stays until the new one is whole, and a link
+/// stays one.
+pub linear struct Outlet {
+    priv file: Option<Staged>
+    /// What is no file, such as `/dev/stdout`, is written to as it is.
+    priv stream: Option<std.os.Fd>
+}
+
+/// Whether the name is of a score of ours, or of what is kept of one.
+priv fn is_score_name(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    for end in [".mscz", ".mscx", ".mscz~", ".mscx~", ".autosave"] { if name.ends_with(end) { return true } }
+    false
+}
+
+/// `source`: the file that the score is from. `diagnostic`: it is a score, for comparisons only, and may go over one
+/// that the user named as such.
+fn Outlet.open(path: str, source: Option<std.sys.FileId>, diagnostic: bool = false) -> Outlet needs { std.sys.Fs } fails { Failure } {
+    let p = Place.find(path)?
+    if p.was is .Some(s) && (source.is_some() && s.file_id() == source || is_score_name(p.path) && !(diagnostic && is_score_name(path))) { fail .OutFileOpen }
+    if p.is_stream() { return Outlet { file: .None, stream: .Some(open_stream(p.path)?) } }
+    Outlet { file: .Some(p.staged()?), stream: .None }
+}
+
+fn Outlet.write(o: Outlet, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.file is .Some(f) { f.write(data)? }
+    if o.stream is .Some(fd) { std.sys.Fs.write_all(fd, data)? }
+}
+
+/// It is all there. What can be made again doesn't wait for the disk, which takes 10 ms for each page of an export.
+fn Outlet.finish(move o: Outlet) needs { std.sys.Fs } fails { Failure } {
+    let Outlet { file, stream } = move o
+    let good = match move file {
+        .Some(f) => (try f.commit(false)).is_ok()
+        .None => true
+    }
+    match move stream {
+        .Some(fd) => close_written(move fd, true)?
+        .None => {}
+    }
+    if !good { fail .OutFileWrite }
+}
+
+/// It isn't to be: what was there stays.
+fn Outlet.abort(move o: Outlet) needs { std.sys.Fs } {
+    let Outlet { file, stream } = move o
+    match move file {
+        .Some(f) => f.abort()
+        .None => {}
+    }
+    match move stream {
+        .Some(fd) => { let _ = try std.sys.Fs.close(move fd) }
+        .None => {}
+    }
+}
+
+/// Writes what is made of the score from the file `source` to a file, or to standard output without a path.
+pub fn write_export(source: Option<std.sys.FileId>, path: str, data: [u8], diagnostic: bool = false) needs { Machine } fails { Failure } {
+    if path.is_empty() {
+        std.sys.Stdio.write_out(data) catch { std.sys.IoError { .. } => fail .OutFileWrite }
+        return
+    }
+    let o = Outlet.open(path, source, diagnostic)?
+    if (try o.write(data)).is_err() {
+        o.abort()
+        fail .OutFileWrite
+    }
+    o.finish()?
+}
+
+priv fn open_stream(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Failure } {
+    std.sys.Fs.open(path, .Truncate) catch { std.sys.IoError { .. } => fail .OutFileOpen }
+}
+
+priv fn write_stream(path: str, data: [u8]) needs { std.sys.Fs } fails { Failure } {
+    let fd = open_stream(path)?
+    let written = try std.sys.Fs.write_all(fd, data)
+    close_written(move fd, written.is_ok())?
+}
+
+/// Closes a file after writing to it, which went well or didn't.
+priv fn close_written(move fd: std.os.Fd, good: bool) needs { std.sys.Fs } fails { Failure } {
+    let closed = try std.sys.Fs.close(move fd)
+    if !good || closed.is_err() { fail .OutFileWrite }
+}

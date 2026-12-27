@@ -407,7 +407,7 @@ priv fn App.run_job(mut s: App, move job: Job, hidden: bool, mut first: Option<(
                     let id = s.add_doc(path, score_title(path), move score)
                     if !bad.is_empty() { s.docs[s.active].bad = bscore.bad_places(s.docs[s.active].editor.doc) }
                     s.take_file(move file, move audio)
-                    if !hidden && is_project(path) && (std.sys.Fs.exists(autosave_path(path)) ?? false) && !leads_to(path, autosave_path(path)) {
+                    if !hidden && is_project(path) && (std.sys.Fs.exists(autosave_path(path)) ?? false) && !bscore.leads_to(path, autosave_path(path)) {
                         s.docs[s.active].rescue = true
                         s.recovering.push(id)
                         StudioHost.alert("“${file_title(path)}” has changes that were not saved. Do you want to restore them?", "They were kept automatically before the app closed unexpectedly.", "Restore\nDiscard them", 3)
@@ -578,7 +578,7 @@ priv fn App.run_job(mut s: App, move job: Job, hidden: bool, mut first: Option<(
                 .Err(e) => s.jobs.push(.Error { title: "Cannot restore the changes to “${file_title(path)}”", text: "${e.message()} They are kept in “${autosave_path(path)}”." })
             }
         }
-        .Forget { path } => if !leads_to(path, autosave_path(path)) { let _ = try std.sys.Fs.remove(autosave_path(path)) }
+        .Forget { path } => if !bscore.leads_to(path, autosave_path(path)) { let _ = try std.sys.Fs.remove(autosave_path(path)) }
         .Export { replace } => if std.mem.replace(mut s.exporting, .None) is .Some(form) {
             s.sending = form.title.clone()
             let order = ExportOrder { form: move form, set: s.export_set, replace }
@@ -647,7 +647,7 @@ fn load(path: str, how: Imports = Imports {}, base: Option<ms_score.Style> = .No
     if !(std.sys.Fs.exists(path) ?? false) { fail LoadError { text: "The file could not be opened." } }
     try {
         let file = bscore.read_file(path)?
-        let own = is_project(path) || is_backup(path)
+        let own = is_project(path) || bscore.is_backup(path)
         let project = bscore.read_project(project_name(path), file.clone(), bscore.OpenParams {
             style_path: if own { "" } else { how.style.clone() }
             base: if own { .None } else { base.clone() }
@@ -697,63 +697,25 @@ fn save(mut d: Doc, asked: str) -> Saved needs { bscore.Machine } fails { bscore
     let format = bscore.Format.of_path(asked)?
     if !(format is .Mscz | .Mscx) { fail bscore.Failure.NotSupported }
     let was: Vec<u8> = if is_project(d.path) && (std.sys.Fs.exists(d.path) ?? false) { bscore.read_file(d.path)? } else { [] }
-    let before: Option<ms_score.Doc> = if was.is_empty() { .None } else { bscore.read_back(d.path, was) }
-    let known = was.is_empty() || before.is_some()
     // The mixer of an `.mscx` is in a file next to it.
-    let whole = format is .Mscz || !d.mix().is_empty() || !d.editor.doc.excerpts.is_empty() || is_backup(d.path) || is_whole(d.editor.doc.scores[0], d.path, asked, was)
+    let whole = format is .Mscz || !d.mix().is_empty() || !d.editor.doc.excerpts.is_empty() || bscore.is_backup(d.path) || is_whole(d.editor.doc.scores[0], d.path, asked, was)
     let .Some(path) = place_for(asked, d.path, format, whole) else { return .NoRoom }
-    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
-    if there && !known { return .Unsure }
-    let same = bscore.is_same_file(path, d.path)
-    if same && d.parts_lost { return .Kept { lost: "its parts" } }
+    let place = bscore.Place.find(path, format is .Mscx && whole)?.beside(asked)
+    if place.is_taken() && !was.is_empty() && bscore.read_back(d.path, was).is_none() { return .Unsure }
+    // The backup being restored may be the only copy of the parts that couldn't be read.
+    if d.parts_lost && (bscore.is_same_file(path, d.path) || place.is_taken() && bscore.is_same_file(place.backup()?.0, d.path)) { return .Kept { lost: "its parts" } }
     let data = encoded(mut d, path, whole, was)?
-    // Style and settings of something else may be next to it.
-    if format is .Mscx && whole && !(bscore.has_room(path, data) catch { _ => false }) { return .NoRoom }
-    let lost = bscore.lost_in_file(d.editor.doc, path, data)
-    if !lost.sure || !lost.text.is_empty() { return put_aside(asked, data, lost.text)? }
-    if d.has_new_faults(lost) {
-        return .Corrupt { path: bscore.put_aside(asked, data)?, bad: lost.bad }
+    Saved.of(place.save(d.editor.doc, ms_mscx.Cut {}, data, d.bad, .Some(d.path.clone()))?, path)
+}
+
+/// How it went, told as the app does, for a score that goes to `path`.
+fn Saved.of(move x: bscore.Outcome, path: str) -> Saved {
+    match move x {
+        .Written { bad } => .Written { path: path.clone(), bad }
+        .NoRoom => .NoRoom
+        .NoBackup => .NoBackup
+        .Refused { aside, loss } => if loss.sure && loss.text.is_empty() { .Corrupt { path: aside, bad: loss.bad } } else { .Aside { path: aside, lost: loss.text } }
     }
-    if there {
-        // The backup being restored may be the only copy: it goes once all it has is in the new file. Until then what is
-        // there now has a backup of its own, which stays if it can't take the place of the other.
-        if d.parts_lost && bscore.is_same_file(backup_of(path)?.0, d.path) { return .Kept { lost: "its parts" } }
-        let .Some((aside, backup)) = keep_backup(path, d.path)? else { return .NoBackup }
-        errdefer { if aside != backup { let _ = try std.sys.Fs.remove(aside) } }
-        write_project(path, format, whole, data)?
-        if aside != backup { let _ = try std.sys.Fs.rename(aside, backup) }
-    } else { write_project(path, format, whole, data)? }
-    .Written { path, bad: lost.places }
-}
-
-/// Whether measures don't add up in what was read back that did before.
-fn Doc.has_new_faults(d: Doc, lost: bscore.Loss) -> bool { lost.has_new_faults(d.bad) }
-
-/// Where the backup of the file at `path` goes, and what it holds. A project in a folder is kept whole, as the archive it
-/// could have been.
-priv fn backup_of(path: str) -> (str, Vec<u8>) needs { bscore.Machine } fails { bscore.Failure } {
-    let old = bscore.read_file(path) catch { _ => read(path)? }
-    (backup_path(if ms_mscx.is_archive(old) { std.path.with_extension(path, "mscz") ?? path.clone() } else { path.clone() }), move old)
-}
-
-/// Keeps what is at `path` as its backup, before something takes its place. Returns where it is and where it belongs, which
-/// is another place if the backup there is `open`. None, and nothing is written, if that isn't safe: a folder that is a link may
-/// have what isn't ours, and a score that is a link to its own backup would take that along.
-fn keep_backup(path: str, open: str) -> Option<(str, str)> needs { bscore.Machine } fails { bscore.Failure } {
-    let (backup, old) = backup_of(path)?
-    if bscore.is_link(std.path.parent(backup) ?? ".") || leads_to(path, backup) { return .None }
-    std.sys.Fs.make_dir_all(std.path.parent(backup) ?? ".") catch { std.sys.IoError { .. } => fail bscore.Failure.OutFileWrite }
-    let aside = if bscore.is_same_file(backup, open) { spare_backup(backup) } else { backup.clone() }
-    write_own(aside, old)?
-    .Some((move aside, move backup))
-}
-
-/// Whether the score at `path` is a link to a file that we write for it.
-fn leads_to(path: str, own: str) -> bool needs { std.sys.Fs } { bscore.is_link(path) && bscore.is_same_file(path, own) }
-
-/// Writes what isn't to take the place of `path` next to it.
-fn put_aside(path: str, data: Vec<u8>, lost: str) -> Saved needs { std.sys.Fs } fails { bscore.Failure } {
-    .Aside { path: bscore.put_aside(path, data)?, lost: lost.clone() }
 }
 
 fn no_backup(path: str) -> Job {
@@ -773,10 +735,6 @@ fn not_autosaved(title: str, lost: str) -> Job {
 /// Whether a score needs more files than an `.mscx` at `path`: it has pictures, or it came with parts and settings.
 fn is_whole(s: ms_score.Score, from: str, path: str, was: [u8]) -> bool needs { std.sys.Fs } {
     ms_mscx.is_archive(was) || ms_mscx.needs_files(s) || path != from && (bscore.is_beside_project(path) ?? true)
-}
-
-fn write_project(path: str, format: bscore.Format, whole: bool, data: Vec<u8>) needs { std.sys.Fs } fails { bscore.Failure } {
-    if format is .Mscx && whole { bscore.unpack(path, data)? } else { write(path, data)? }
 }
 
 /// Where a score asked to be saved as `path` goes, if there is room for all its files.
@@ -831,15 +789,15 @@ fn autosave_path(path: str) -> str { "$path.autosave" }
 fn autosave(mut d: Doc) -> Option<str> needs { bscore.Machine } fails { bscore.Failure } {
     let was: Vec<u8> = if std.sys.Fs.exists(d.path) ?? false { bscore.read_file(d.path)? } else { [] }
     let path = d.path.clone()
+    let own = autosave_path(path)
     // It would take the place of the score.
-    if leads_to(path, autosave_path(path)) { fail bscore.Failure.OutFileWrite }
+    if bscore.leads_to(path, own) { fail bscore.Failure.OutFileWrite }
+    let place = bscore.Place.own(own, path)?
     let data = encoded(mut d, path, true, was)?
-    let lost = bscore.lost_in_file(d.editor.doc, path, data)
-    if !lost.sure { return .Some("") }
-    if !lost.text.is_empty() { return .Some(lost.text) }
-    if d.has_new_faults(lost) { return .Some(faults_text(lost.bad)) }
-    write_own(autosave_path(path), data)?
-    .None
+    match place.save(d.editor.doc, ms_mscx.Cut {}, data, d.bad)? {
+        .Refused { loss, .. } => .Some(if loss.sure && loss.text.is_empty() { faults_text(loss.bad) } else { loss.text.clone() })
+        _ => .None
+    }
 }
 
 /// Moves an automatic save that couldn't be restored out of the way of the next: `Song.mscz.autosave.1`.
@@ -860,18 +818,8 @@ fn recover(path: str) -> (ms_score.Doc, Vec<u8>) needs { bscore.Machine, std.tas
     (move book, move data)
 }
 
-/// Whether a file is a backup of a project, `.Song.mscz~`.
-fn is_backup(path: str) -> bool { std.text.ascii_lower_str(path).ends_with(".mscz~") }
-
-/// A name next to the backup `path` that no file has: `.Song 1.mscz~`.
-priv fn spare_backup(path: str) -> str needs { std.sys.Fs } {
-    let i: u64 = 1
-    while std.sys.Fs.exists("${path[..path.len() - 6]} $i.mscz~") ?? false { i += 1 }
-    "${path[..path.len() - 6]} $i.mscz~"
-}
-
 /// The path of a project, which for a backup is that of a project with its name.
-fn project_name(path: str) -> str { if is_backup(path) { path[..path.len() - 1].clone() } else { path.clone() } }
+fn project_name(path: str) -> str { if bscore.is_backup(path) { path[..path.len() - 1].clone() } else { path.clone() } }
 
 /// Copies a SoundFont; not if there is a file already, unless that may be replaced.
 fn place_font(path: str, to: str, replace: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -884,7 +832,7 @@ fn place_font(path: str, to: str, replace: bool) -> bool needs { std.sys.Fs } fa
 /// What a score is called by its file. Backups begin with a dot, to be hidden.
 fn score_title(path: str) -> str {
     let name = file_title(path)
-    if is_backup(path) && name.starts_with(".") { name[1..].clone() } else { name }
+    if bscore.is_backup(path) && name.starts_with(".") { name[1..].clone() } else { name }
 }
 
 fn is_sound_font(path: str) -> bool {
@@ -895,7 +843,7 @@ fn is_sound_font(path: str) -> bool {
 /// The folder a file belongs to: for a backup, the one of the score.
 fn own_folder(path: str) -> str {
     let dir = std.path.parent(path) ?? ""
-    if is_backup(path) && dir.ends_with("/.mscbackup") { std.path.parent(dir) ?? dir } else { dir }
+    if bscore.is_backup(path) && dir.ends_with("/.mscbackup") { std.path.parent(dir) ?? dir } else { dir }
 }
 
 fn is_project(path: str) -> bool { (try bscore.Format.of_path(path)).ok() is .Some(.Mscz | .Mscx) }
@@ -904,16 +852,8 @@ priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { bscore.Failure }
     std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail .InFileLoad }
 }
 
-fn write(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bscore.Failure } {
-    bscore.replace_file(path, data)?
-}
-
-/// Writes a file whose name nobody picked: a backup or an automatic save. If a link is there it goes, and what it leads to stays.
-priv fn write_own(path: str, data: Vec<u8>) needs { std.sys.Fs } fails { bscore.Failure } {
-    let there = try std.sys.Fs.lstat(path)
-    if there is .Ok(x) && x.kind is .Symlink { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail .OutFileWrite } }
-    write(path, data)?
-}
+/// Writes a file that isn't a score.
+fn write(path: str, data: [u8]) needs { bscore.Machine } fails { bscore.Failure } { bscore.write_export(.None, path, data)? }
 
 test "a failed check keeps the old file and leaves the score unsaved" {
     provide { bscore.Machine } {
@@ -1016,13 +956,8 @@ priv fn autosaves_in(dir: str) -> bool needs { bscore.Machine, std.tasks.Tasks }
     true
 }
 
-/// `dir/.mscbackup/.name.mscz~`
-fn backup_path(path: str) -> str {
-    std.path.join(std.path.join(std.path.parent(path) ?? ".", ".mscbackup"), ".${std.path.file_name(path) ?? ""}~")
-}
-
 test "backups go to a hidden folder next to the score" {
-    assert backup_path("/s/Song.mscz") == "/s/.mscbackup/.Song.mscz~"
+    assert bscore.backup_path("/s/Song.mscz") == "/s/.mscbackup/.Song.mscz~"
 }
 
 /// The engraving fonts: inside the app bundle, or in the checkout when run from it.
@@ -1068,14 +1003,14 @@ priv fn saves_in(dir: str) needs { bscore.Machine } fails { bscore.Failure, ms_m
     std.sys.Fs.write(path, ms_mscx.write_into(move c, d.editor.s())?)?
     assert save(mut d, path)? is .Written { .. }
     assert std.text.from_utf8(ms_mscx.Container.open(path, std.sys.Fs.read(path)?)?.read("Pictures/x.png")?)? == "png"
-    assert std.sys.Fs.exists(backup_path(path))?
+    assert std.sys.Fs.exists(bscore.backup_path(path))?
     // What is not read of a file, as in MuseScore, is still in the backup.
     let bare = std.path.join(dir, "b.mscx")
     let xml = std.text.from_utf8(ms_mscx.write_mscx(d.editor.s()))?.replace("</voice>", "<BagpipeEmbellishment><subtype>1</subtype></BagpipeEmbellishment></voice>")
     std.sys.write_text(bare, xml)?
     d.path = bare.clone()
     assert save(mut d, bare)? is .Written { .. }
-    assert std.sys.Fs.read_text(backup_path(bare))? == xml
+    assert std.sys.Fs.read_text(bscore.backup_path(bare))? == xml
 }
 
 test "options that there aren't, or that lack their value, are no scores" {
