@@ -100,6 +100,8 @@ Write one UTF-8 line covering the voice, optionally prefixed with its verse numb
 
 For a choir use `--lyric-track N` on all three commands. Count four tracks per staff, starting at 1. The first voices of the first and second staves are 1 and 5. Without a track the editor looks for the voice with that verse, then one with other lyrics, then the only voice with attacks. A tie between candidates requires an explicit choice.
 
+On a numbered staff, `--lyrics-check` shows the printed degree, accidental strokes and octave dots of the first untied note in each chord. For example, A4 through D5 in A minor with movable do on A appear as `1 2 3 4`. With do on C the same notes appear as `6 7 1^ 2^`.
+
 The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format. A changed verse uses plain text. Keep a copy of the original for rich text and other notation beyond the lyric syntax.
 
 ## Choosing a style

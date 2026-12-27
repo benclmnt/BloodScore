@@ -87,3 +87,11 @@ grep -q 'bar 1 differs in notation' "$tmp/report"
 grep -q 'bar 2 differs in lyrics' "$tmp/report"
 grep -q 'bar 4 unverified' "$tmp/report"
 grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
+
+# A minor with do on A. The syllables must follow the four undotted
+# degrees on the page, including the C across the octave boundary.
+printf 'w1: Day by day now |\n' > "$tmp/day"
+"$bin" --set-lyrics 1 "$tmp/day" -o "$tmp/day.mscz" "$root/pkg/layout/tests/numbered/minor-do.mscx"
+"$bin" --lyrics-check "$tmp/day.mscz" > "$tmp/chart"
+printf 'bar 1  staff 1  voice 1\n  1\t1  Day\n  2\t1  by\n  3\t1  day\n  4\t1  now\n' > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/chart"
