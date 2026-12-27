@@ -30,7 +30,9 @@ Save the following example as wind.bstext.
     w1: blows |
     2.2.1 A3/2 G3/2
 
-Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests. To change meter, key or tempo for all staves, put lines like `meter 3/4`, `key -2` or `tempo 84` before the first row of the new bar. Give one setting per line. Use whole tempos from 5 to 999. Diff labels changes by bar. The summary uses the first selected staff’s concert key and rounded tempo at each bar start. Check the source for changes within a bar.
+Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests.
+
+Put changes before the first row of the affected bar, one per line. `meter 3/4`, `key -2` and `tempo 84` apply to all staves from beat 1. A common key resets all staff keys. Put overrides like `key 1 staff 2` after it. Write `tempo 84 beat 3` to change tempo within a bar. Use increasing beat order and whole tempos from 5 to 999. Diff labels changes by bar. The summary rounds playback rates and can show gradual changes as steps.
 
 - Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Tie to the same pitch with a trailing ~. Append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
 - Put dynamics before the note or rest where they start. They apply only to that voice. For example, `1.1.1 !p C5/1` and `1.1.2 !f G4/1` give the upper and lower voices different levels. Write !mf on both rows if both sing mezzo forte.
@@ -46,6 +48,10 @@ For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 a
     bscore --lyrics-check wind.mscz
     bscore --render wind.mscz --bars 1-2 -o proof.png
     bscore --diff wind.bstext wind.mscz
+
+If the crop crosses pages, repeat the render command for each suggested `--bars` range with a fresh PNG path.
+
+Keep the MSCZ and compare it with any MusicXML export using `--diff`. Check the beats of tempo changes during sustained notes, which can shift on export.
 
 Read stderr even on success. JSON diagnostics have file, line, column, severity and message. Zero location means a score-level finding. Follow the part, bar, beat and voice in the message. A missing row names the address to insert before the reported line. For a short verse, count attacks again before adding a skip. Check isolated accidentals and vocal range warnings against the page before changing a pitch. In SA and TB, voice 1 is the higher singer and voice 2 the lower. Check returns 1 for findings. An import failure has its own nonzero status. Diff returns 1 for changed rows. Inspect the PNG and compare with the source, including rhythms, octave, lyric placement, ties and repeat signs. Silence from check cannot verify intent.
 

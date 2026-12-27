@@ -13,19 +13,26 @@ Put bscore on PATH. Run sh skills/install.sh from the checkout to link the two s
     bscore --lyrics-check fixed.mscz
     bscore --render fixed.mscz --bars 3-4 -o proof.png
 
-Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof.png with the source before reporting success. A crop covers a rectangle on one page, so it may include neighboring music. Use smaller ranges for page breaks.
+Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof.png with the source before reporting success. A crop covers a rectangle on one page, so it may include neighboring music. If the range crosses pages, run each suggested `--bars` range with a different output path.
 
 ## Input limits
 
-The compact format handles regular bars, one staff per declared part and up to four voices. Put changes to meter, key or tempo before the first voice of a bar. They apply to every staff until changed again. This example slows down and moves to two flats in bar 2.
+The compact format handles regular bars, one staff per declared part and up to four voices. Put changes to meter, key or tempo before the first voice of a bar. This example moves the second staff to two flats in bar 2 and slows both parts on beat 3.
 
+    part Soprano
     part Alto
     1.1.1 C4/1
-    key -2
-    tempo 84
-    2.1.1 Bb3/1
+    1.2.1 A3/1
+    key -2 staff 2
+    tempo 84 beat 3
+    2.1.1 D4/2 F4/2
+    2.2.1 Bb3/1
 
-`--diff` labels these changes with the bar number even if all notes stay the same. The text view samples the first selected staff’s concert key and the playback tempo at each bar start. It rounds the tempo to whole quarter notes per minute. Check the original for independent key signatures, gradual tempo changes and markings within a bar.
+`--diff` labels these changes with the bar number even if all notes stay the same. A common `key -2` resets every staff. Put any staff overrides after it. Each key lasts until that staff or the common key changes. The text view uses concert keys at bar starts.
+
+Tempo applies to all staves. Give one tempo per line in increasing beat order. Beat 1 is the default. Count beats in units of the meter denominator, so beat 2.5 in 6/8 is three sixteenths into the bar. The text view rounds playback rates to whole quarter notes per minute. It can show a gradual change or a hold as several tempo steps. Check the original for the printed markings.
+
+Keep the MSCZ when a tempo changes during a sustained note. MusicXML export can move the mark or merge two changes at one beat. For example, a change on beat 3.5 over a whole note in 4/4 can reopen on beat 2. Run `bscore --diff song.mscz song.musicxml` before delivering the export.
 
 A word or hold can continue on a later bar in the same voice and verse. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The ABC reader accepts one melody in a major key, explicit L:1/4 or L:1/8, whole bars per line, rests, ties and optional w: lyrics with bar checkpoints. Use ^ for sharp, _ for flat and = for natural. Accidentals apply to the letter through the bar. Fractional lengths must produce a supported plain or dotted note value. For example, save these lines as steps.abc and run `bscore --text steps.abc` to check the F sharps.
 

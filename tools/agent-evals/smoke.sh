@@ -142,6 +142,43 @@ sed "2,3c\\
 $both$both
 " "$work/gap.musicxml" > "$work/restored.musicxml"
 "$b" check "$work/restored.musicxml" --json
+# No new note starts at either tempo mark. Verify both beats in the
+# reopened native file against the original draft.
+cat > "$work/held.bstext" <<'EOF'
+meter 4/4
+key 0
+tempo 96
+tempo 80 beat 2
+tempo 90 beat 3.5
+part Violin
+1.1.1 C4/1
+2.1.1 D4/1
+EOF
+"$b" -o "$work/held.mscz" "$work/held.bstext"
+"$b" --text "$work/held.mscz" > "$work/held.txt"
+cmp "$work/held.bstext" "$work/held.txt"
+sed '/tempo 80/d;s/beat 3.5/beat 2/' "$work/held.bstext" > "$work/moved.bstext"
+code=0
+"$b" --diff "$work/held.mscz" "$work/moved.bstext" > "$work/moved" || code=$?
+test "$code" = 1
+grep -Fxq -- '- bar 1: tempo 90 beat 3.5' "$work/moved"
+grep -Fxq -- '+ bar 1: tempo 90 beat 2' "$work/moved"
+# A page break needs two separate proofs. A failed request leaves an
+# existing proof untouched and returns ranges that each render directly.
+cat > "$work/pages.musicxml" <<EOF
+<score-partwise><part-list><score-part id="A"/></part-list><part id="A">
+<measure number="1">$attrs$half$half</measure>
+<measure number="2"><print new-page="yes"/>$half$half</measure></part></score-partwise>
+EOF
+cp "$work/bars.png" "$work/keep.png"
+if "$b" --render "$work/pages.musicxml" --bars 1-2 --json -o "$work/keep.png" 2>"$work/pages"; then exit 1; fi
+cmp "$work/bars.png" "$work/keep.png"
+test "$(wc -l < "$work/pages")" -eq 1
+grep -q '"severity":"error".*page break.*--bars 1-1, --bars 2-2' "$work/pages"
+for range in 1-1 2-2; do
+    "$b" --render "$work/pages.musicxml" --bars "$range" -o "$work/$range.png"
+    test -s "$work/$range.png"
+done
 # Optional clean corpus, one score at a time.
 for score do
     "$b" check "$score" --json

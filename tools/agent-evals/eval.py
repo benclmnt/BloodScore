@@ -174,21 +174,29 @@ def round_trip(binary, base):
     subprocess.run([binary, "--diff", text, saved], check=True)
 
 
-def check_changes(binary, folder, source):
-    """No notes change. Each bar-level edit must still show up in the diff."""
+def check_changes(binary, folder, name, source):
+    """Change only playback or one key and grade the exported project."""
     bar = '<measure number="2">'
-    for kind, value, directive in [
-        ("key", "-2", "<attributes><key><fifths>-2</fifths></key></attributes>"),
-        ("tempo", "84", '<direction><direction-type><metronome><beat-unit>quarter</beat-unit>'
-                        '<per-minute>84</per-minute></metronome></direction-type><sound tempo="84"/></direction>'),
-    ]:
-        changed = source.replace(bar, bar + directive)
+    key = "<attributes><key><fifths>-2</fifths></key></attributes>"
+    tempo = ('<direction><direction-type><metronome><beat-unit>quarter</beat-unit>'
+             '<per-minute>84</per-minute></metronome></direction-type><sound tempo="84"/></direction>')
+    if name == "practice":
+        before, alto, rest = source.partition('<part id="P2">')
+        changes = [("alto", "key -2 staff 2", before + alto + rest.replace(bar, bar + key, 1))]
+    else:
+        late = tempo.replace("<sound", '<offset sound="yes">2</offset><sound')
+        changes = [
+            ("key", "key -2", source.replace(bar, bar + key)),
+            ("tempo", "tempo 84", source.replace(bar, bar + tempo)),
+            ("late", "tempo 84 beat 3", source.replace(bar, bar + late)),
+        ]
+    for kind, expected, changed in changes:
         assert signature(changed) != signature(source)
         base = folder / kind
         xml = base.with_suffix(".musicxml")
         xml.write_text(changed)
         delta = subprocess.run([binary, "--diff", folder / "input.musicxml", xml], capture_output=True, text=True)
-        assert delta.returncode == 1 and delta.stdout == f"+ bar 2: {kind} {value}\n", delta
+        assert delta.returncode == 1 and delta.stdout == f"+ bar 2: {expected}\n", delta
         round_trip(binary, base)
         assert check([base.with_suffix(".mscz")], [changed], binary)
 
@@ -251,8 +259,8 @@ def trial(args, name, prompt, source, answers, image):
             (folder / (f"out{i}.txt" if name == "range" else f"out{i}.musicxml")).write_text(answer)
         assert grade(folder, answers, args.binary, args.skill, "DONE")["out"] is True
         if args.skill and name != "range":
-            if name == "transpose":
-                check_changes(args.binary, folder, source)
+            if name in ("transpose", "practice"):
+                check_changes(args.binary, folder, name, source)
             edit_inputs(args.binary, folder, name, answers)
             for i in range(1, len(answers)+1):
                 round_trip(args.binary, folder / f"out{i}")
