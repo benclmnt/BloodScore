@@ -55,7 +55,7 @@ Before printing, export the exercise back to `.angka` and compare its beats with
 
 Give the reader only the photo. Keep each first reading and the corrected reading in separate files. Freeze both before revealing the original. Record unresolved bar numbers for each reading, counting a pickup as bar 1.
 
-From the repository root, score each valid draft against the original. For example, if bar 2 was unclear on the first pass, run
+From the repository root, score each frozen draft against the original. For example, if bar 2 was unclear on the first pass, run
 
 ```sh
 pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka first.angka 2
@@ -64,4 +64,12 @@ pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka corrected.angka
 
 The script compares the written beats, refrain label and every aligned verse by printed bar position. It ignores extra spaces between beats and optional lyric checkpoints. An extra line and dot in `[1.]` count as a difference from `1` even though they have the same duration. Score the frozen readings directly so conversion cannot erase these differences.
 
-The report counts the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. If a draft cannot parse, preserve its diagnostics and report that failure separately. Keep digital render checks separate from camera trials.
+If glare hides a whole bar, put `| ? |` in a separate `draft.txt` for that position. For one unreadable beat use a question mark in its place, e.g. `| 1 ? [23] 4 |`. Keep the visible lyrics. Use one row per known bar and stop counting where the number of missing bars becomes uncertain. Never put a placeholder in a score for export.
+
+```sh
+pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.txt
+```
+
+The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For uncertain lyrics, list the bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
+
+The report counts the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. Keep digital render checks separate from camera trials.

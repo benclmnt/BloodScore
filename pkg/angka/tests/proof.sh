@@ -3,7 +3,7 @@
 # Compare two readings or score a frozen draft against a printed fixture.
 set -euo pipefail
 if (( $# < 2 )); then
-    echo 'usage: proof.sh first.angka second.angka [uncertain-bar ...]' >&2
+    echo 'usage: proof.sh first.angka second.angka|draft.txt [uncertain-bar ...]' >&2
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -14,13 +14,25 @@ trap 'rm -rf "$tmp"' EXIT
 # the original beats too. Rebuilding a score turns [1.] into a plain 1.
 cp "$1" "$tmp/first.angka"
 cp "$2" "$tmp/second.angka"
-"$bin" -o "$tmp/key.angka" "$tmp/first.angka"
-"$bin" -o "$tmp/read.angka" "$tmp/second.angka"
+key="$tmp/key.angka"
+readback="$tmp/read.angka"
+"$bin" -o "$key" "$tmp/first.angka"
+status=0
+"$bin" -o "$readback" "$tmp/second.angka" || status=$?
+if (( status == 40 )); then
+    # An unreadable beat can prevent import of an entire page. Compare
+    # both texts as written and keep the failed import status. Never fill
+    # the gap with a guessed pitch, a rest or material from the key.
+    key="$tmp/first.angka"
+    readback="$tmp/second.angka"
+elif (( status != 0 )); then
+    exit "$status"
+fi
 shift 2
 for n in "$@"; do
     [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad bar number: $n" >&2; exit 2; }
 done
-awk -v uncertain="$*" '
+awk -v uncertain="$*" -v status="$status" '
 function compare(label, a, b) {
     if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
 }
@@ -33,12 +45,13 @@ function notation(bar,    a,b,n,m,j) {
     compare("end", a[n], b[m])
 }
 BEGIN {
+    if (status) print "draft failed to import, comparing written rows only"
     n = split(uncertain, list, " ")
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
 }
+{ sub(/\r$/, "") }
 original {
     if (/^[|]/) {
-        sub(/\r$/, "")
         gsub(/ +/, " ")
         notes[file,++written[file]] = $0
     }
@@ -47,12 +60,23 @@ original {
 /^Refrein$/ { refrain = $0; next }
 /^[|]/ {
     b = ++bars[file]
+    if (status && file == 2 && index($0, "?")) obscured[b] = 1
+    lastverse = 0
     notes[file,b] = refrain notes[file,b]
     refrain = ""
     next
 }
-/^w[0-9]+:/ {
+/^w/ {
     verse = substr($1, 2) + 0
+    if (status) {
+        if (verse <= lastverse || verse > 256 || $0 !~ /^w[0-9]+: /) {
+            badrow[file,b] = 1
+            next
+        }
+        lastverse = verse
+        gsub(/ +/, " ")
+        sub(/ *[|]? *$/, "")
+    }
     if (verse > verses[b]) verses[b] = verse
     row[file,b,verse] = substr($0, length($1) + 2)
     next
@@ -65,7 +89,8 @@ END {
     }
     for (i in unsure) if (i+0 > bars[1]) { print "unknown bar", i; exit 2 }
     for (i = 1; i <= bars[1]; i++) {
-        if (i in unsure) print "bar", i, "unverified"
+        if (i in unsure || i in obscured) print "bar", i, "unverified"
+        else if (badrow[2,i]) print "bar", i, "invalid lyric row"
         else if (i > bars[2]) print "bar", i, "missing"
         else {
             music = notes[1,i] != notes[2,i]
@@ -80,11 +105,17 @@ END {
     if (bars[2] > bars[1]) print bars[2]-bars[1], "extra bars"
     for (i = 1; i <= lines[1]; i++) {
         if (stanzas[1,i] == stanzas[2,i]) matched++
-        else print "stanza line", i, "differs"
+        else compare("stanza line " i, stanzas[1,i], stanzas[2,i])
     }
     if (lines[2] > lines[1]) print lines[2]-lines[1], "extra stanza lines"
     same = header[1] == header[2]
+    if (!same) {
+        n = split(header[1], left, "\n")
+        m = split(header[2], right, "\n")
+        for (i = 1; i <= n || i <= m; i++) compare("header line " i, left[i], right[i])
+    }
     printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, bars[1], same ? "exact" : "differs", matched, lines[1]
+    if (status) exit status
     exit !(same && exact+0 == bars[1] && bars[1] == bars[2] && matched+0 == lines[1]+0 && lines[1]+0 == lines[2]+0)
-}' file=1 original=1 "$tmp/first.angka" original=0 "$tmp/key.angka" \
-   file=2 original=1 "$tmp/second.angka" original=0 "$tmp/read.angka"
+}' file=1 original=1 "$tmp/first.angka" original=0 "$key" \
+   file=2 original=1 "$tmp/second.angka" original=0 "$readback"
