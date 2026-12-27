@@ -130,6 +130,8 @@ In an MSCX score, the choice belongs to the staff inside the part. Keep the inst
 
 The values are `angka` (Indonesian notasi angka), `jianpu` (Chinese 简谱) and `cheve` (French Galin–Paris–Chevé). Omission keeps ordinary notation. A linked pitched staff can have its own choice. The same setting works on a StaffTypeChange. Use a copy when trying a hand edit. Staff types for drums and tablature are outside this feature.
 
+In the app, 1 to 7 enter degrees of the key while notes are entered on such a staff, each in the octave nearest to the note before it, and 0 enters a rest. Lengths are typed with Shift (Shift+5 is a quarter). A sharp or flat chosen first raises or lowers the degree. An accidental earlier in the measure does not change what a digit means.
+
 MuseScore Studio 4.7.8 reads the group and staff properties and displays the standard staff. **Saving again in MuseScore removes the numbered display settings.** BloodScore stores them on its own native saves. See MuseScore's [StaffType reader](https://github.com/musescore/MuseScore/blob/v4.7.8/src/engraving/rw/read460/tread.cpp#L3972) and [writer](https://github.com/musescore/MuseScore/blob/v4.7.8/src/engraving/rw/write/twrite.cpp#L2891). The [integration test](../pkg/layout/tests/numbered/check.sh) compares the reimport of MuseScore saves against separate controls without the attributes.
 
 ## Reading a part

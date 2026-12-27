@@ -259,6 +259,9 @@ def theme(name):
 TITLES = {"about-musescore": "About BloodScore…", "online-handbook": "MuseScore Studio handbook"}
 # Ours alone, after all of MuseScore's.
 OWN = [{"code": "show-welcome", "title": "Show welcome", "desc": "Show the welcome screen again", "icon": 0, "check": False, "ctx": "CTX_ANY", "ui": "UiCtxAny"}]
+OWN += [{"code": f"degree-{n}", "title": f"Degree {n} (numbered)", "desc": f"Enter note: degree {n} of the key", "icon": 0, "check": False,
+         "ctx": "CTX_NOTATION_NOTE_INPUT_STAFF_NUMBERED", "ui": "UiCtxProjectOpened"} for n in range(1, 8)]
+OWN_KEYS = [(f"degree-{n}", str(n)) for n in range(1, 8)]
 # MuseScore's own online services, which the menu leaves out with the submenu that has nothing else.
 ONLINE = {"file-save-to-cloud", "file-publish", "file-share-audio"}
 
@@ -280,7 +283,7 @@ def main():
         if target in codes:
             codes[generic] = codes[target]
             actions[codes[target]]["ctx"] = generic_ctx
-    shortcuts = [(codes[c], s) for c, s in read_shortcuts() if c in codes]
+    shortcuts = [(codes[c], s) for c, s in read_shortcuts() + OWN_KEYS if c in codes]
     menu = offline(Menu().build()) + [(0, "menu", "", "Help"), (1, "item", "online-handbook", ""), (1, "item", "show-welcome", ""), (1, "sep", "", ""),
                              (1, "item", "about-musescore", ""), (1, "item", "about-musicxml", "")]
     missing = sorted({c for _, k, c, _ in menu if k == "item"} - set(codes))
