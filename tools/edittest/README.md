@@ -108,6 +108,14 @@ a pedal, hairpin or octave line. Other scripts keep a secondary voice
 that has notes while omitting the voice that usually carries these marks.
 
 
+Use `blood run edittest.main -- --check-cut SCORE SAVED FIRST LAST [STAFF END [VOICE]]`
+to compare an existing cut from another build with its source. The numbers
+and `-` follow the selection script conventions. This reads both files
+without editing them or asking the current writer to make another cut.
+For example, to check the second voice of the fifth bar on the first staff,
+run `blood run edittest.main -- --check-cut full.mscz part.mscz 5 5 0 0 1`.
+
+
 ## Filing verified failures
 
 Use `--file BOARD` only when filing is enabled. The existing Markdown
@@ -216,7 +224,13 @@ For `case copy-paste FIRST LAST TARGET`, the destination spans the copied
 duration. The tester compares notes, ties and words with the source
 snapshot, including overlapping copies. A voice absent from the source
 keeps its notes at the destination. A shorter paste must preserve the
-uncovered end of a chord.
+uncovered end of a chord. A hairpin, octave line, trill or vibrato crossing
+one edge of the replacement must keep the part outside it. The first
+copied event in each voice determines where the replacement starts.
+
+When measures are deleted, the tester checks which measure owns a clef
+or breath at the barline. A sign at the end of the previous measure
+must survive deletion of the following measure.
 
 When a note spans a new bar line, its fragments must sound for the
 original duration. Each join requires a tie between consecutive notes
