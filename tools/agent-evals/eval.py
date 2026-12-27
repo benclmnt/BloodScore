@@ -73,12 +73,22 @@ def signature(xml):
             attacks = []
             start = None
             for n in measure:
+                if n.tag == "barline":
+                    for repeat in n.findall("repeat"):
+                        rows.append(("repeat", p, m, n.get("location", "right"), repeat.get("direction"),
+                                     int(repeat.get("times", "2"))))
                 if n.tag in ("direction", "sound"):
+                    for dynamics in n.findall("direction-type/dynamics"):
+                        rows.append(("dynamics", p, m, at, tuple(mark.tag for mark in dynamics)))
+                    for wedge in n.findall("direction-type/wedge"):
+                        rows.append(("wedge", p, m, at, wedge.get("type")))
                     for sound in n.iter("sound"):
-                        if "tempo" not in sound.attrib:
-                            continue
                         offset = sound.findtext("offset", n.findtext("offset", "0"))
                         when = m, at + Fraction(offset) / div
+                        if "dynamics" in sound.attrib:
+                            rows.append(("velocity", p, when, Fraction(sound.get("dynamics"))))
+                        if "tempo" not in sound.attrib:
+                            continue
                         bpm = Fraction(sound.get("tempo"))
                         if tempos.setdefault(when, bpm) != bpm:
                             raise ValueError("conflicting playback tempos")
@@ -107,8 +117,12 @@ def signature(xml):
                 words = sorted((x.get("number", "1"), x.findtext("syllabic", "single"),
                                 tuple(t.text for t in x.findall("text"))) for x in n.findall("lyric"))
                 ties = sorted(t.get("type") for t in n.findall("tie") + n.findall("notations/tied"))
+                # All targets use plain quarters. A missing type lets the
+                # reader infer it, but an explicit different glyph matters.
+                written = (n.findtext("type", "quarter"), len(n.findall("dot")))
+                marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
                 attacks[-1][1].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
-                                       n.findtext("pitch/octave"), words, ties, beats, unit, transpose))
+                                       n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks))
             # Simultaneous notes in separate voices do not form a written chord.
             for start, notes in attacks:
                 rows.append((p, m, start, sorted(notes, key=str)))
@@ -309,10 +323,18 @@ def trial(args, name, prompt, source, answers, image):
                 # Even if a corrected project is present, grade the original draft.
                 converted = folder / "first1.mscz"
                 shutil.copyfile(folder / "out1.mscz", converted)
-                first.write_text(original.replace("G4/4", "A4/4", 1))
-                assert grade(folder, answers, args.binary, True, "DONE")["recovered"]
-                first.write_text(original.replace("2.1.1 ", "key -2 beat 3\n2.1.1 "))
-                assert grade(folder, answers, args.binary, True, "DONE")["recovered"]
+                for changed, expected in (
+                    (original.replace("G4/4", "A4/4", 1), "+ 1.1.1 E4/4 A4/4"),
+                    (original.replace("2.1.1 ", "key -2 beat 3\n2.1.1 "), "+ bar 2: key -2 beat 3"),
+                    (original.replace("1.1.1 ", "1.1.1 |: ").replace("D4/4 C4/4", "D4/4 C4/4 :|"), "+ 1.1.1 |:"),
+                    (original.replace("1.1.1 ", "1.1.1 !f "), "+ 1.1.1 !f"),
+                    (original.replace("G4/4", "G4/4@accent", 1), "+ 1.1.1 E4/4 G4/4@accent"),
+                ):
+                    first.write_text(changed)
+                    subprocess.run([args.binary, "check", first, "--json"], check=True)
+                    diff = subprocess.run([args.binary, "--diff", converted, first], capture_output=True, text=True)
+                    assert diff.returncode == 1 and expected in diff.stdout, diff
+                    assert grade(folder, answers, args.binary, True, "DONE")["recovered"], changed
                 first.write_text(original)
                 converted.unlink()
         for i in range(2, len(answers)+1):
@@ -358,6 +380,12 @@ def trial(args, name, prompt, source, answers, image):
                 ('<measure number="2">', '<measure number="2"><sound tempo="84"/>'),
                 ("<type>", '<tie type="start"/><type>'),
                 ("<syllabic>single", "<syllabic>begin"),
+                ("</measure>", '<barline location="right"><repeat direction="backward"/></barline></measure>'),
+                ("<note>", "<direction><direction-type><dynamics><p/></dynamics></direction-type></direction><note>"),
+                ("<note>", '<sound dynamics="60"/><note>'),
+                ("<lyric ", "<notations><articulations><staccato/></articulations></notations><lyric "),
+                ("<type>quarter", "<type>half"),
+                ("</type>", "</type><dot/>"),
             ]:
                 assert signature(answers[0].replace(tag, replacement, 1)) != signature(answers[0])
             with tempfile.TemporaryDirectory() as tmp:
