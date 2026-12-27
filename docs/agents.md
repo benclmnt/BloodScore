@@ -48,7 +48,7 @@ A word or hold can continue on a later bar in the same voice and verse. The text
 
 ## Interpret check results
 
-`bscore check FILE --json` writes one diagnostic per line to stderr. A clean score exits 0. Findings exit 1. An unreadable draft can fail during import, so inspect stderr on every nonzero exit. Line and column count characters from 1 in a draft. For imported scores, use the part, staff, bar, beat and voice when line and column are zero.
+`bscore check FILE --json` writes one diagnostic per line to stderr. A clean score exits 0. Findings exit 1. A read failure exits 40. Inspect stderr on every nonzero exit. A fatal JSON diagnostic can be the only record. For example, if the header asks for `tempo 120.00001`, use the suggested `tempo 120` and check the corrected draft again. Line and column count characters from 1 in a draft. For imported scores, use the part, staff, bar, beat and voice when line and column are zero.
 
 For a missing row, insert the address the message names before the reported line. For a short bar, check for a missed note before filling the gap with rests. Check compares a pickup with a shortened final bar in the same meter. A complete final bar is allowed.
 

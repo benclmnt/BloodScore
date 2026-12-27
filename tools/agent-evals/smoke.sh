@@ -34,7 +34,28 @@ printf 'part Alto\n1.1.1 A3/4\n' > "$work/broken.bstext"
 cp "$work/song.mscz" "$work/protected.mscz"
 if "$b" -o "$work/protected.mscz" "$work/broken.bstext" --json 2>"$work/error"; then exit 1; fi
 cmp "$work/song.mscz" "$work/protected.mscz"
+test "$(wc -l < "$work/error")" -eq 1
 grep -q '"line":2' "$work/error"
+# A fatal source diagnostic replaces the generic load error. Reads
+# without a source diagnostic must still fail with a JSON error.
+printf 'tempo 120.00001\npart Alto\n1.1.1 C4/1\n' > "$work/precision.bstext"
+printf 'M:6/8\nL:1/4\nK:F\nA/ B !\n' > "$work/token.abc"
+printf '<score-partwise>\n  <part-list></part>\n</score-partwise>\n' > "$work/tag.musicxml"
+printf 'broken' > "$work/unreadable.mscz"
+for input in precision.bstext token.abc tag.musicxml absent.abc unreadable.mscz; do
+    code=0
+    "$b" check "$work/$input" --json 2>"$work/$input.err" || code=$?
+    test "$code" = 40
+    test "$(wc -l < "$work/$input.err")" -eq 1
+    grep -q '"severity":"error"' "$work/$input.err"
+done
+grep -q 'precision.bstext","line":1,"column":1.*bar 1, beat 1.*Use tempo 120 ' "$work/precision.bstext.err"
+grep -q 'token.abc","line":4,"column":6.*beat 4.*expected ABC pitch' "$work/token.abc.err"
+grep -q 'tag.musicxml","line":2,.*part-list' "$work/tag.musicxml.err"
+grep -q 'absent.abc".*no such file' "$work/absent.abc.err"
+grep -q 'the score could not be read' "$work/unreadable.mscz.err"
+sed 's/120.00001/120/' "$work/precision.bstext" > "$work/rounded.bstext"
+"$b" check "$work/rounded.bstext" --json
 printf 'X:1\nT:Steps\nM:4/4\nL:1/4\nK:C\nCDEF|G2z2|]\nw: On we go now | home\n' > "$work/in.abc"
 "$b" --text "$work/in.abc" > "$work/abc"
 grep -q '2.1.1 G4/2 R/2' "$work/abc"
