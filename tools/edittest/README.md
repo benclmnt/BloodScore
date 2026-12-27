@@ -44,6 +44,13 @@ compares undo and redo with deterministic project snapshots and separately
 checks archive readback. It compares linked notes in concert pitch and checks slurs by both
 anchors. Track permissions follow linked staves and the voice mapping of
 each part. Voice exchanges must move each master attack to its destination.
+Changes to voice assignment keep each dynamic and expression on the
+first voice of its staff and preserve both ends of each hairpin. The
+checker follows linked marks into parts and checks effective velocities
+even when a save makes the default explicit. On archive readback, the
+checker compares the extent of implicit secondary-voice gaps. MSCX
+omits their link numbers. Links to written rests still count.
+
 A new XML difference fails the sequence even if every later step passes.
 The runner continues after that difference to check for lost content.
 
