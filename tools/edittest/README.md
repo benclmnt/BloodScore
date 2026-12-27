@@ -171,8 +171,17 @@ A moved note must reach the requested voice with the same pitch, spelling,
 start and duration. A merge must keep both voices' lyrics and arpeggios.
 
 For `case copy-paste FIRST LAST TARGET`, the destination spans the copied
-duration. When the bar boundaries match, the tester compares the pasted
-attacks and words with the source snapshot, including overlapping copies.
-A voice absent from the source must keep its notes at the destination.
-Across different bar lengths the checker protects structural items and
-surrounding music but does not predict how the editor splits chords.
+duration. The tester compares notes, ties and words with the source
+snapshot, including overlapping copies. A voice absent from the source
+keeps its notes at the destination. A shorter paste must preserve the
+uncovered end of a chord.
+
+When a note spans a new bar line, its fragments must sound for the
+original duration. Each join requires a tie between consecutive notes
+of the same pitch in the same voice. Pasting past the end extends every
+part by whole bars in the final meter. The paste theme also tries this
+after hiding the first or second voice in a newly created part.
+
+On reopen, secondary voices can divide a gap differently at beats.
+The tester compares the start and length of each uninterrupted gap.
+Written rests and rests inside tuplets are checked individually.

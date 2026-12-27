@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// The clipboard can extend a score past the last bar. Every live part
+// needs the same extension. A pickup's actual length isn't its meter.
+fn paste_bars(before: [Content], after: [Content], c: Contract, mut expected: Vec<Content>) -> Option<Violation> {
+    let last = Content { score: 0, kind: .Measure }
+    let old: Set<u32> = Set.new()
+    let scores: Vec<u32> = []
+    for r in before {
+        if r.kind is .Score { scores.push(r.score) }
+        if r.score == 0 && r.kind is .Measure { last = r }
+        if r.link != 0 { old.insert(r.link) }
+    }
+    if last.meter.num <= 0 || scores.is_empty() { return .None }
+    let at = last.at.add(last.length)
+    let value = bar_value(ms_score.Measure { timesig: last.meter })
+    // The number of the link is arbitrary. It must be new and shared
+    // by exactly the corresponding measure in each part.
+    let links: Map<u64, u32> = Map.new()
+    for r in after {
+        if r.score != 0 { break }
+        if r.at >= at && r.kind is .Measure { links.insert(meter_word(r.at.reduced()), r.link) }
+    }
+    let added: u64 = 0
+    while at < c.to && added <= after.len() {
+        let link = links.lookup(meter_word(at.reduced())) ?? 0
+        let bar = Content { score: 0, track: 0, kind: .Measure, at, length: last.meter, meter: last.meter, value, link }
+        if scores.len() > 1 && (link == 0 || !old.insert(link)) {
+            return .Some(Violation { action: c.action.clone(), row: bar, added: false })
+        }
+        for score in scores { expected.push(Content { score, ..bar }) }
+        added += scores.len()
+        at = at.add(last.meter)
+    }
+    .None
+}
+
+fn paste_rest(rows: [Content], c: Contract, r: Content) -> bool {
+    if !(c.effect is .Paste) || !(r.kind is .Rest) || r.at < c.to || !c.includes(r) { return false }
+    // An incomplete last bar can need several written rests, even in
+    // a newly opened voice. Don't grant permission in the next bar.
+    rows.any { x => x.score == r.score && x.kind is .Measure && x.at < c.to && x.at.add(x.length) > r.at }
+}
+
+// Written spelling can change across an instrument change. A tie
+// between consecutive fragments is identified by the join, since
+// splitting the first note changes where that tie starts.
+priv fn paste_item(r: Content, at: ms_score.Fraction) -> Content {
+    if r.kind is .Tie && r.track == r.track2 && r.pitch >= 0 {
+        return Content { score: 0, kind: .Tie, track: r.track, at: at.add(r.length), pitch: r.pitch }
+    }
+    Content { at, link: 0, spelling: r.spelling >> 32, ..r }
+}
+
+priv fn copied(r: Content, stop: ms_score.Fraction) -> bool {
+    r.kind is .Note | .Lyrics || r.kind is .Tie && r.at.add(r.length) < stop
+}
+
+// Only a reciprocal, contiguous tie can explain a split. Use the
+// observed joins to choose notation, never the total sounding length,
+// pitch, spelling, words, or the set of original attacks.
+priv fn fragments(notes: [Content], joins: Map<(u16, i32, u64), ms_score.Fraction>) -> Vec<Content> {
+    let out = Vec.with_capacity<Content>(notes.len() + joins.len() * 2)
+    for row in notes {
+        let r = row
+        if r.kind is .Note && r.pitch >= 0 {
+            while joins.lookup((r.track, r.pitch, meter_word(r.at.reduced()))) is .Some(len) && len < r.length {
+                out.push(Content { length: len, ..r })
+                r.at = r.at.add(len)
+                r.length = r.length.sub(len)
+                out.push(Content { score: 0, kind: .Tie, track: r.track, at: r.at, pitch: r.pitch })
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+// Compare against the source before any replacement, even for an
+// overlapping paste. A voice absent from the clipboard keeps its
+// destination music. Another voice may start partway into the range.
+fn pasted_music(before: [Content], after: [Content], c: Contract, source: ms_score.Fraction,
+        mut tails: Vec<Content>, mut split: Set<(u32, u16)>) -> Vec<Violation> {
+    let stop = source.add(c.to.sub(c.from))
+    let starts: Map<(u32, u16), ms_score.Fraction> = Map.new()
+    let notes: Vec<Content> = []
+    let actual: Vec<Content> = []
+    let joins: Map<(u16, i32, u64), ms_score.Fraction> = Map.new()
+    for r in before {
+        if r.at < source || r.at >= stop { continue }
+        let key = (r.score, r.track)
+        let at = c.from.add(r.at.sub(source))
+        if r.kind.is_chord_rest() && !starts.contains(key) { starts.insert(key, at) }
+        if r.score == 0 && copied(r, stop) { notes.push(paste_item(r, at)) }
+    }
+    let words: Set<(u32, u16, u64)> = Set.new()
+    for r in before {
+        if r.at < c.from || r.at >= c.to || !copied(r, c.to) { continue }
+        let key = (r.score, r.track)
+        if r.at < (starts.lookup(key) ?? ms_score.FRACTION_MAX) {
+            if r.score == 0 { notes.push(paste_item(r, r.at)) }
+        } else if r.kind is .Note && r.at.add(r.length) > c.to && c.includes(r) {
+            // A shorter paste leaves the tail of the destination chord
+            // outside the replaced range. Keep its notes and words.
+            split.insert(key)
+            words.insert((r.score, r.track, meter_word(r.at.reduced())))
+            tails.push(Content { at: c.to, length: r.at.add(r.length).sub(c.to), ..r })
+        }
+    }
+    if !words.is_empty() {
+        for r in before {
+            if r.kind is .Lyrics && words.contains((r.score, r.track, meter_word(r.at.reduced()))) {
+                tails.push(Content { at: c.to, ..r })
+            }
+        }
+    }
+    for r in after {
+        if r.score != 0 || r.at < c.from || r.at >= c.to || !copied(r, c.to) { continue }
+        actual.push(paste_item(r, r.at))
+        if r.kind is .Tie && r.track == r.track2 && r.pitch >= 0 && r.length.num > 0 {
+            joins.insert((r.track, r.pitch, meter_word(r.at.reduced())), r.length)
+        }
+    }
+    let expected = fragments(notes, joins)
+    expected.sort()
+    actual.sort()
+    check(expected, actual, Contract { action: c.action.clone() })
+}

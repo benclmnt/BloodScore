@@ -14,12 +14,17 @@ pub struct Content {
     pub value: u64 = 0
     pub verse: i32 = 0
     pub link: u32 = 0
+    pub gap: bool = false
     pub repeat: bool = false
     pub frame: bool = false
     pub system: bool = false
     pub common_meter: bool = false
     pub staves: u16 = 0
     pub spelling: u64 = 0
+    // A tie has a pitch here only when it joins consecutive fragments
+    // with both notes pointing back to it. The voices may differ.
+    pub pitch: i32 = -1
+    pub meter: ms_score.Fraction = ms_score.FRACTION_ZERO
     // Track numbers are addresses. Keep them out of the value hash so
     // a staff move can predict both ends independently.
     pub track2: u16 = ms_score.NO_TRACK
@@ -34,7 +39,7 @@ priv fn signed_word(n: i32) -> u64 { (n.to_i64() + 2147483648).to_u64() }
 
 priv fn pair_word(a: i32, b: i32) -> u64 { (signed_word(a) << 32) | signed_word(b) }
 
-priv fn meter_word(f: ms_score.Fraction) -> u64 { pair_word(f.num, f.den) }
+fn meter_word(f: ms_score.Fraction) -> u64 { pair_word(f.num, f.den) }
 
 priv fn text_word(t: str) -> u64 {
     let h: u64 = 14695981039346656037
@@ -73,6 +78,13 @@ priv fn anchor_word(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
     if s.kind(id) is .Note { signed_word(s.note(id).pitch) + 2 } else { 1 }
 }
 
+fn bar_value(m: ms_score.Measure) -> u64 {
+    let h = mix(meter_word(m.timesig), signed_word(m.repeat_count))
+    let flags: [bool; 4] = [m.repeat_start, m.repeat_end, m.repeat_jump, m.irregular]
+    for bit in flags { h = mix(h, if bit { 1 } else { 0 }) }
+    h
+}
+
 priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Content {
     let item = s.item(id)
     let r = Content { score, at: s.tick(id), track: item.track, kind: item.kind, link: item.link, value: item.sub.to_u64() }
@@ -92,12 +104,11 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
         let m = s.measure(id)
         r.length = m.ticks
         r.repeat = m.repeat_start || m.repeat_end || m.repeat_jump
-        r.value = mix(meter_word(m.timesig), signed_word(m.repeat_count))
-        let flags: [bool; 4] = [m.repeat_start, m.repeat_end, m.repeat_jump, m.irregular]
-        for bit in flags { r.value = mix(r.value, if bit { 1 } else { 0 }) }
+        r.meter = m.timesig
+        r.value = bar_value(m)
     } else if r.kind is .Note {
         let n = s.note(id)
-        r.value = mix(r.value, signed_word(n.pitch))
+        r.pitch = n.pitch
         r.spelling = pair_word(n.tpc1, n.tpc2)
         let c = s.parent(id)
         if c.ok() && s.kind(c) is .Chord {
@@ -107,6 +118,10 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
     } else if r.kind.is_chord_rest() {
         let c = s.chord_rest(id)
         r.length = c.ticks
+        if r.kind is .Rest && r.track.to_u64() % ms_score.VOICES != 0 && !c.tuplet.ok() && s.track(id) < s.ntracks() && s.get_bool(id, .Gap) {
+            r.gap = true
+            r.length = s.actual_ticks(id)
+        }
         r.value = mix(mix(mix(r.value, c.ty.index()), c.grace.index()), c.measures.to_u64())
         if c.tuplet.ok() { r.value = mix(r.value, meter_word(s.tuplet(c.tuplet).ratio)) }
     } else if r.kind.is_spanner() {
@@ -123,6 +138,15 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
         r.track2 = last.to_u16()
         if sp.start.ok() { r.start_anchor = s.item(sp.start).track }
         if sp.end.ok() { r.end_anchor = s.item(sp.end).track }
+        if r.kind is .Tie && r.length.num > 0 && r.track == r.start_anchor && r.track2 == r.end_anchor &&
+            sp.start.ok() && sp.end.ok() && s.kind(sp.start) is .Note && s.kind(sp.end) is .Note &&
+            s.note(sp.start).tie_for == id && s.note(sp.end).tie_back == id && s.note(sp.start).pitch == s.note(sp.end).pitch &&
+            s.tick(sp.start) == r.at && s.tick(sp.end) == r.at.add(r.length) {
+            let chord = s.parent(sp.start)
+            if chord.ok() && s.kind(chord) is .Chord && s.track(chord) < s.ntracks() && s.actual_ticks(chord) == r.length {
+                r.pitch = s.note(sp.start).pitch
+            }
+        }
         r.value = mix(mix(r.value, anchor_word(s, sp.start)), anchor_word(s, sp.end))
     } else if r.kind is .Tuplet {
         r.length = s.tuplet(id).ticks
@@ -278,7 +302,7 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
     }
 }
 
-priv fn Contract.includes(c: Contract, r: Content) -> bool {
+fn Contract.includes(c: Contract, r: Content) -> bool {
     let t = r.track.to_u64()
     let i = r.score.to_u64()
     if !c.tracks.is_empty() { return i < c.tracks.len() && t < c.tracks[i].len() && c.tracks[i][t] }
@@ -451,52 +475,6 @@ priv fn moved_voice(c: Contract, row: Content, added: bool) -> Content {
     r
 }
 
-// Concert spelling stays with a pasted note. Written spelling is
-// recomputed if an instrument change lies between source and target.
-priv fn paste_item(r: Content, at: ms_score.Fraction) -> Content {
-    Content { at, link: 0, spelling: r.spelling >> 32, ..r }
-}
-
-// A range paste starts at the first chord or rest of each copied
-// voice. An absent voice leaves its destination alone. When the bar
-// boundaries match, no attack needs splitting or tying across a new
-// boundary, so compare all notes and words with the original snapshot.
-// This also handles overlapping copies and catches a lost note even
-// when all linked staves and excerpts are missing it together.
-priv fn pasted_music(before: [Content], after: [Content], c: Contract, source: ms_score.Fraction) -> Vec<Violation> {
-    let stop = source.add(c.to.sub(c.from))
-    let starts: Map<u16, ms_score.Fraction> = Map.new()
-    let grid: Vec<(ms_score.Fraction, ms_score.Fraction)> = []
-    let target: Vec<(ms_score.Fraction, ms_score.Fraction)> = []
-    let expected: Vec<Content> = []
-    let actual: Vec<Content> = []
-    for r in before {
-        if r.score != 0 { break }
-        if r.kind is .Measure && r.at >= c.from && r.at < c.to { target.push((r.at.sub(c.from), r.length)) }
-        if r.at < source || r.at >= stop { continue }
-        if r.kind is .Measure { grid.push((r.at.sub(source), r.length)) }
-        if r.kind.is_chord_rest() && !starts.contains(r.track) { starts.insert(r.track, r.at.sub(source)) }
-        if r.kind is .Note | .Lyrics {
-            expected.push(paste_item(r, c.from.add(r.at.sub(source))))
-        }
-    }
-    if grid != target { return [] }
-    for r in before {
-        if r.score != 0 || r.at < c.from || r.at >= c.to || !(r.kind is .Note | .Lyrics) { continue }
-        if r.at.sub(c.from) < (starts.lookup(r.track) ?? ms_score.FRACTION_MAX) {
-            expected.push(paste_item(r, r.at))
-        }
-    }
-    for r in after {
-        if r.score == 0 && r.at >= c.from && r.at < c.to && r.kind is .Note | .Lyrics {
-            actual.push(paste_item(r, r.at))
-        }
-    }
-    expected.sort()
-    actual.sort()
-    compare_rows(expected, actual, Contract { action: c.action.clone() })
-}
-
 // Replacing the start of a tie can make the continuation need its
 // own accidental. Only allow the extra sign at the old endpoint.
 priv fn revealed_accidental(before: [Content], c: Contract, r: Content) -> bool {
@@ -520,11 +498,6 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
         return compare_rows(a, b, c)
     }
     if c.effect is .Staves(edit) { return check_staves(before, after, c, edit) }
-    if c.effect is .Paste(source) {
-        let bad = pasted_music(before, after, c, source)
-        for v in compare_rows(before, after, c) { bad.push(v.clone()) }
-        return bad
-    }
     compare_rows(before, after, c)
 }
 
@@ -554,9 +527,18 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
     let expected = Vec.with_capacity<Content>(before.len())
     let split: Set<(u32, u16)> = Set.new()
     if c.effect is .Delete && c.to < score_end(before) { carry_meters(before, c, mut expected) }
+    if c.effect is .Paste(source) { bad = pasted_music(before, after, c, source, mut expected, mut split) }
+    let heads: Set<(u32, u16, u64)> = Set.new()
     for row in before {
         let r = row
         if c.effect is .Delete && permits(c, r, false, end) { continue }
+        // Opening input partway through a chord leaves the prefix
+        // sounding with its old pitches until the entry point.
+        if c.effect is .NoteInput(entered, _) && c.action == "realtime" && r.kind is .Note &&
+            r.at >= c.from && r.at < entered && r.at.add(r.length) > entered && c.includes(r) {
+            heads.insert((r.score, r.track, meter_word(r.at.reduced())))
+            r.length = entered.sub(r.at)
+        }
         // When the pedal ends inside a later chord, the uncovered tail
         // returns at the new boundary with the same pitch and release.
         if c.effect is .NoteInput(entered, until) && c.action == "realtime" && r.kind is .Note &&
@@ -595,7 +577,10 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
             }
         }
     }
-    if !split.is_empty() || c.effect is .Insert | .Delete | .Exchange | .LinkedArticulation { expected.sort() }
+    if c.effect is .Paste && c.to > score_end(before) {
+        if paste_bars(before, after, c, mut expected) is .Some(v) { return [v] }
+    }
+    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Exchange | .LinkedArticulation { expected.sort() }
     if c.effect is .Trim {
         for r in after {
             if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
@@ -612,8 +597,9 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
         }
         let added = i == expected.len() || j < after.len() && after[j] < expected[i]
         let r = if added { after[j] } else { expected[i] }
-        if added && r.kind is .Chord && split.contains((r.score, r.track)) && c.effect is .NoteInput(_, until) && r.at == until {
-            j += 1
+        if r.kind is .Chord && (heads.contains((r.score, r.track, meter_word(r.at.reduced()))) ||
+            added && split.contains((r.score, r.track)) && (c.effect is .NoteInput(_, until) && r.at == until || c.effect is .Paste && r.at == c.to)) {
+            if added { j += 1 } else { i += 1 }
             continue
         }
         if c.effect is .Voice && r.score == 0 && voice_item(r.kind) &&
@@ -621,7 +607,7 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
             let moved = moved_voice(c, r, added)
             if added { arriving.push(moved) } else { leaving.push(moved) }
         } else if c.effect is .Delete || !permits(c, r, added, end) {
-            let allowed = if added { revealed_accidental(before, c, r) } else { group_cleared(expected, i, c) }
+            let allowed = if added { revealed_accidental(before, c, r) || paste_rest(expected, c, r) } else { group_cleared(expected, i, c) }
             if !allowed { bad.push(Violation { action: c.action.clone(), row: r, added }) }
         }
         if added { j += 1 } else { i += 1 }
