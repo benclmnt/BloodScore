@@ -33,6 +33,16 @@ For a 4, compare its diagonal with other 4s on the page. Check for a second stro
 
 Check each lyric row separately, including the last syllable before a repeat. A short horizontal line extending from the syllable's baseline holds it on the next attack (`_`). A hyphen sits higher and joins parts of a word. Use the lyric chart to check which note carries each syllable. Count the pickup as bar 1 for this chart and the accuracy report, even if the printed measure numbers exclude it.
 
+On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
+
+For a difficult page, hide the draft and make a second reading from the source alone. Compare the two valid files from the repository root.
+
+```sh
+pkg/angka/tests/proof.sh first.angka second.angka
+```
+
+Each difference shows the two readings in order. A beat includes its whole subdivision group. Each verse keeps its printed row number, with `<>` for an absent row. Recheck the disputed beat or row in the photo before changing either reading. The bar count here measures agreement between readings. Reserve accuracy claims for comparisons against a known original.
+
 Recheck standalone verses and credits character by character. Correct the text, rerender and repeat until each readable mark agrees.
 
 Report exact bars divided by total bars, before and after correction. An uncertain mark makes its bar unverified. List each remaining discrepancy and whether glare, curvature, small print or something else obscured the evidence. Score headers and stanza lines separately. Deliver the checked text and requested outputs. A round trip checks the encoding. Only comparison with the source checks the transcription.

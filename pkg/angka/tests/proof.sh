@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Score an independent reading of a printed fixture after the draft is frozen.
+# Compare two readings or score a frozen draft against a printed fixture.
 set -euo pipefail
 if (( $# < 2 )); then
-    echo 'usage: proof.sh original.angka draft.angka [uncertain-bar ...]' >&2
+    echo 'usage: proof.sh first.angka second.angka [uncertain-bar ...]' >&2
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -18,6 +18,18 @@ for n in "$@"; do
     [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad bar number: $n" >&2; exit 2; }
 done
 awk -v uncertain="$*" '
+function compare(label, a, b) {
+    if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
+}
+function notation(bar,    a,b,n,m,j) {
+    # The checked writer separates beats with spaces even for nested groups.
+    n = split(notes[1,bar], a, " ")
+    m = split(notes[2,bar], b, " ")
+    compare("start", a[1], b[1])
+    for (j = 2; j < n || j < m; j++)
+        compare("beat " (j-1), j < n ? a[j] : "", j < m ? b[j] : "")
+    compare("end", a[n], b[m])
+}
 BEGIN {
     n = split(uncertain, list, " ")
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
@@ -30,7 +42,12 @@ FNR == 1 { file++ }
     refrain = ""
     next
 }
-/^w[0-9]+:/ { words[file,b] = words[file,b] $0 "\n"; next }
+/^w[0-9]+:/ {
+    verse = substr($1, 2) + 0
+    if (verse > verses[b]) verses[b] = verse
+    row[file,b,verse] = substr($0, length($1) + 2)
+    next
+}
 /^V / { stanzas[file,++lines[file]] = $0; next }
 NF { header[file] = header[file] $0 "\n" }
 END {
@@ -38,9 +55,15 @@ END {
     for (i = 1; i <= bars[1]; i++) {
         if (i in unsure) print "bar", i, "unverified"
         else if (i > bars[2]) print "bar", i, "missing"
-        else if (notes[1,i] != notes[2,i] || words[1,i] != words[2,i]) {
-            print "bar", i, "differs in" (notes[1,i] != notes[2,i] ? " notation" : "") (words[1,i] != words[2,i] ? " lyrics" : "")
-        } else exact++
+        else {
+            music = notes[1,i] != notes[2,i]
+            lyrics = 0
+            for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
+            if (!music && !lyrics) { exact++; continue }
+            print "bar", i, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
+            if (music) notation(i)
+            for (j = 1; j <= verses[i]; j++) compare("verse " j, row[1,i,j], row[2,i,j])
+        }
     }
     if (bars[2] > bars[1]) print bars[2]-bars[1], "extra bars"
     for (i = 1; i <= lines[1]; i++) {

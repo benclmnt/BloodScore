@@ -84,9 +84,21 @@ status=0
 "$proof" "$tmp/pagi.angka" "$tmp/draft.angka" 4 > "$tmp/report" || status=$?
 test "$status" -eq 1
 grep -q 'bar 1 differs in notation' "$tmp/report"
+grep -Fq 'beat 1  <5_> vs <5>' "$tmp/report"
 grep -q 'bar 2 differs in lyrics' "$tmp/report"
+grep -Fq 'verse 1  <gi te-lah da-tang> vs <gi te-luh da-tang>' "$tmp/report"
 grep -q 'bar 4 unverified' "$tmp/report"
 grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
+
+# Compare whole beat groups and keep the verse number when a row is missing.
+sed -e 's/\[6\[54\]\]/[6[54^]]/' -e '/^w2: ca-ha/d' "$tmp/senja.angka" > "$tmp/draft.angka"
+status=0
+"$proof" "$tmp/senja.angka" "$tmp/draft.angka" > "$tmp/report" || status=$?
+test "$status" -eq 1
+grep -Fq 'bar 2 differs in notation lyrics' "$tmp/report"
+grep -Fq 'beat 2  <[6[54]]> vs <[6[54^]]>' "$tmp/report"
+grep -Fq 'verse 2  <ca-ha-ya be-ning> vs <>' "$tmp/report"
+grep -Fq 'bars 3/4' "$tmp/report"
 
 # On adjacent sixteenths a wide syllable used to hide its extension.
 # With no hyphens on the page, the only lyric line must be the hold.
