@@ -1,0 +1,15 @@
+# Agent trials
+
+Build app/bscore/bscore first. Run from the repository root with a fresh private directory for every invocation.
+
+```sh
+python3 tools/agent-evals/eval.py "$results/smoke"
+python3 tools/agent-evals/eval.py "$results/xml" --agent codex
+python3 tools/agent-evals/eval.py "$results/text" --agent codex --skill
+```
+
+Repeat the last two with claude. Use --task repair for one trial. The default smoke run renders three original pages and exercises each checker with a correct and an incorrect submission without invoking a model. Use isolated agent profiles without preinstalled skills for the baseline. Only run live trials when authorized. The trials save the prompt inputs and model transcripts outside the checkout. Keep them private.
+
+Record the CLI and model versions. Compare first and final passes on the same tasks. Count recovered initial failures, incomplete runs, and incorrect results claimed as complete separately. Read the transcript to distinguish a genuine diagnosis and fix from two submitted guesses. Review whether feedback located the error and led to a correction in one round. Report wall seconds, usage counters and tool calls alongside these counts. The trials have fixed inputs. Model sampling is uncontrolled.
+
+The checker compares ordered parts, initial key and meter, bar, onset, duration, pitch spelling, chord membership and verse text. It does not grade layout or timbre. The arrangement task fixes the voicing so a musically valid alternative cannot fail an open-ended prompt.

@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Serial, opt-in trials. Keep answers, transcripts and metrics outside the checkout."""
+import argparse
+import json
+import shutil
+import subprocess
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+from fractions import Fraction
+from pathlib import Path
+
+# Original two-bar exercises. One quarter per column.
+S = ("Soprano", "E4 G4 F4 E4 D4 E4 D4 C4")
+A = ("Alto", "C4 E4 C4 C4 B3 C4 B3 G3")
+T = ("Tenor", "G3 C4 A3 G3 G3 G3 G3 E3")
+B = ("Bass", "C3 C3 F3 C3 G2 C3 G2 C3")
+CHOIR = (S, A, T, B)
+WORDS = ["Blue birds glide home past our old mill", "White clouds drift low by the green hill",
+         "Rain falls soft now on the grey stone", "We sing one song then walk back home"]
+PIANO = (("Piano", "E4+C5 G4 F4+A4 E4 D4+B4 E4 D4 C4+E4"),)
+BAD = (("Soprano", S[1].replace("G4", "A4")),)
+UP = (("Soprano", "F#4 A4 G4 F#4 E4 F#4 E4 D4"),)
+
+def score(parts, verses=(), fifths=0):
+    names, body = "", ""
+    for i, (name, notes) in enumerate(parts, 1):
+        names += f'<score-part id="P{i}"><part-name>{name}</part-name></score-part>'
+        body += f'<part id="P{i}">'
+        for bar in range(2):
+            body += f'<measure number="{bar+1}">'
+            if not bar:
+                clef = ("F", 4) if name in ("Bass", "Tenor") else ("G", 2)
+                body += (f'<attributes><divisions>1</divisions><key><fifths>{fifths}</fifths></key>'
+                         f'<time><beats>4</beats><beat-type>4</beat-type></time>'
+                         f'<clef><sign>{clef[0]}</sign><line>{clef[1]}</line></clef></attributes>')
+            for k in range(4*bar, 4*bar+4):
+                for j, pitch in enumerate(notes.split()[k].split("+")):
+                    body += "<note>" + ("<chord/>" if j else "")
+                    body += (f"<pitch><step>{pitch[0]}</step><alter>{int('#' in pitch)}</alter>"
+                             f"<octave>{pitch[-1]}</octave></pitch><duration>1</duration><type>quarter</type>")
+                    if i == 1 and not j:
+                        for v, line in enumerate(verses, 1):
+                            body += f'<lyric number="{v}"><syllabic>single</syllabic><text>{line.split()[k]}</text></lyric>'
+                    body += "</note>"
+            body += "</measure>"
+        body += "</part>"
+    return f'<score-partwise version="4.0"><part-list>{names}</part-list>{body}</score-partwise>'
+
+def signature(xml):
+    rows = []
+    for p, part in enumerate(ET.fromstring(xml).findall("part")):
+        div = 1
+        rows.append((p, part.findtext(".//fifths", "0"), part.findtext(".//beats"), part.findtext(".//beat-type")))
+        for m, measure in enumerate(part.findall("measure")):
+            at = 0
+            for n in measure:
+                if n.tag == "attributes":
+                    div = int(n.findtext("divisions", div))
+                if n.tag in ("backup", "forward"):
+                    at += Fraction(int(n.findtext("duration")), div) * (-1 if n.tag == "backup" else 1)
+                if n.tag != "note":
+                    continue
+                length = Fraction(int(n.findtext("duration")), div)
+                if n.find("chord") is None:
+                    start = at
+                    at += length
+                words = sorted((x.get("number", "1"), x.findtext("text")) for x in n.findall("lyric"))
+                rows.append((p, m, start, length, n.findtext("pitch/step"), float(n.findtext("pitch/alter", 0)),
+                             n.findtext("pitch/octave"), words))
+    return sorted(rows, key=str)
+
+def tasks():
+    hymn = score(CHOIR, WORDS[:1])
+    melody = score((S,), WORDS[:1])
+    for name, xml in (("melody", melody), ("satb", hymn), ("piano", score(PIANO))):
+        yield name, "Transcribe page.png in staff order including words and chords.", xml, [xml], True
+    yield "verses", "Add verses 2-4 to the soprano. " + " / ".join(WORDS[1:]), hymn, [score(CHOIR, WORDS)], False
+    yield "transpose", "Transpose everything up a major second, including key.", melody, [score(UP, WORDS[:1], 2)], False
+    yield "repair", "Fix bar 1 beat 2 to G4 and put 'glide home' in that order on beats 3 and 4.", score(BAD, [WORDS[0].replace("glide home","home glide")]), [melody], False
+    yield "extract", "Extract just Alto.", hymn, [score((A,))], False
+    yield "practice", "Make separate practice scores, one isolated part each in SATB order. Keep words.", hymn, [melody] + [score((v,)) for v in CHOIR[1:]], False
+    yield "arrange", ("Make four separate SATB parts with this melody on top. Follow this voicing plan in quarter notes. "
+                      + " ".join(f"{n} {s}." for n,s in CHOIR[1:])), melody, [hymn], False
+    yield "range", "Give Alto's sounding range as two space-separated pitch names, low then high.", hymn, ["G3 E4"], False
+
+def check(folder, answers, prefix, binary):
+    for i, answer in enumerate(answers, 1):
+        base = folder / f"{prefix}{i}"
+        if answer == "G3 E4":
+            if base.with_suffix(".txt").read_text().strip() != answer:
+                return False
+            continue
+        path = base.with_suffix(".musicxml")
+        if base.with_suffix(".mscz").exists():
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "score.musicxml"
+                subprocess.run([binary, "-o", path, base.with_suffix(".mscz")], check=True)
+                xml = path.read_bytes()
+        else:
+            xml = path.read_bytes()
+        if signature(xml) != signature(answer):
+            return False
+    return True
+
+def trial(args, name, prompt, source, answers, image):
+    folder = args.out.resolve() / name
+    folder.mkdir(parents=True, exist_ok=False)
+    path = folder / "input.musicxml"
+    path.write_text(source)
+    if image:
+        subprocess.run([args.binary, "-o", folder/"page.png", path], check=True)
+        path.unlink()
+        next(folder.glob("page*.png")).rename(folder/"page.png")
+    if args.agent == "self-test":
+        for i, answer in enumerate(answers, 1):
+            (folder / (f"out{i}.txt" if name == "range" else f"out{i}.musicxml")).write_text(answer)
+        assert check(folder, answers, "out", args.binary)
+        (folder / ("out1.txt" if name == "range" else "out1.musicxml")).write_text("wrong" if name == "range" else score(BAD))
+        assert not check(folder, answers, "out", args.binary)
+        return
+    suffix = ".txt" if name == "range" else ".musicxml"
+    if args.skill:
+        shutil.copytree(Path(__file__).resolve().parents[2]/"skills"/"bloodscore", folder/"bloodscore")
+        prompt += f" Read bloodscore/SKILL.md and use {args.binary}. You may deliver .mscz instead of .musicxml."
+    else:
+        prompt += " Use hand-written MusicXML only, without notation software or skills."
+    prompt += (f" Work only in this directory. Save {len(answers)} first attempt file(s) first1{suffix} etc. "
+               f"before checking. Preserve those. Check and correct your work and deliver out1{suffix} etc. State if incomplete.")
+    cmd = (["claude", "-p", "--verbose", "--output-format", "stream-json", prompt] if args.agent == "claude"
+           else ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--json", prompt])
+    start = time.monotonic()
+    run = subprocess.run(cmd, cwd=folder, capture_output=True)
+    result = dict(task=name, agent=args.agent, skill=args.skill, seconds=round(time.monotonic()-start, 2), exit=run.returncode)
+    folder.with_suffix(".jsonl").write_bytes(run.stdout)
+    folder.with_suffix(".stderr").write_bytes(run.stderr)
+    events = [json.loads(line) for line in run.stdout.splitlines() if line.startswith(b"{")]
+    result["tools"] = sum(e.get("type")=="item.completed" and e["item"]["type"] in ("command_execution","mcp_tool_call","file_change") for e in events)
+    result["tools"] += sum(c.get("type")=="tool_use" for e in events if e.get("type")=="assistant" for c in e["message"]["content"])
+    for e in events:
+        if e.get("type") in ("turn.completed","result"):
+            result["usage"] = e.get("usage")
+    for prefix in ("first", "out"):
+        try:
+            result[prefix] = check(folder, answers, prefix, args.binary)
+        except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError, ArithmeticError, TypeError):
+            result[prefix] = False
+    print(json.dumps(result), flush=True)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--binary", default=Path("app/bscore/bscore"), type=Path)
+    parser.add_argument("--agent", choices=("self-test", "claude", "codex"), default="self-test")
+    parser.add_argument("--skill", action="store_true")
+    parser.add_argument("--task")
+    args = parser.parse_args()
+    args.binary = args.binary.resolve()
+    for task in tasks():
+        if not args.task or task[0] == args.task:
+            trial(args, *task)
