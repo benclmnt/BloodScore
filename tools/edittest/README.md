@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums` and `save`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -67,6 +67,21 @@ relative to the seed. The `mmrest` theme sometimes expands the rests,
 edits a measure and collapses the rests again. Each toggle must actually
 change the setting. `case mmrest-text 4` edits a rehearsal mark in bar 4.
 Without the bar number, it edits the first mark shown on a multimeasure rest.
+
+## Lyric corrections and numbered input
+
+`case proof-word * 1` puts a printed asterisk beside a skipped attack in
+verse one, exports that verse and corrects one other word through
+`--set-lyrics` in a temporary MSCZ. Only the thumbnail is omitted. The
+reopened score must have the new word at the intended beat and preserve
+everything else in the original inventory. The generator covers both
+verses and printed `*`, `_`, `-`, `~` and `|`.
+
+`case proof-degree -1 major 4 sharp` chooses degree four in F major and
+enters a quarter note by duration. The reopened pitch and spelling must
+agree for a sharp before or after the digit, and two toggles must restore
+the unaltered degree. The generator covers every degree in all major and
+minor key signatures with sharps and flats.
 
 ## Save verification
 

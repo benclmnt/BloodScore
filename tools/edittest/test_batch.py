@@ -148,6 +148,11 @@ class Tests(unittest.TestCase):
             item = self.finding(f"{phase} rest score 0 Rehearsal mark: text differs", action="toggle-mmrest")
             self.assertEqual(item.owner, owner)
 
+    def test_lyric_correction_and_selection_have_different_owners(self):
+        self.assertEqual(self.finding("set-lyrics lost Lyrics", action="proof-word").owner, 13)
+        self.assertEqual(self.finding("selection lost Lyrics", action="selection-save").owner, 2)
+        self.assertIsNone(self.finding("word correction refused", action="proof-word"))
+
     def test_drum_loss_distinguishes_import_from_save(self):
         for phase, owner in (("import", 7), ("reopen mscz", 2)):
             item = self.finding(f"{phase} changed score drum count 3 -> 2", action="proof-drums")
