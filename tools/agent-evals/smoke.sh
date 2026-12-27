@@ -77,6 +77,22 @@ printf 'part SA\n1.1.1 !p C5/1\n1.1.2 !f G4/1\n' > "$work/voices.bstext"
 "$b" --text "$work/voices.mscz" > "$work/voices.txt"
 sed -n '/^part /,$p' "$work/voices.txt" > "$work/rows"
 cmp "$work/voices.bstext" "$work/rows"
+# Check the original MusicXML before import supplies invisible rests.
+attrs='<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>'
+half='<note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>'
+cat > "$work/short.musicxml" <<EOF
+<score-partwise><part-list><score-part id="A"/><score-part id="B"/></part-list>
+<part id="A"><measure number="1">$attrs
+  $half
+</measure></part>
+<part id="B"><measure number="1">$attrs$half$half</measure></part></score-partwise>
+EOF
+code=0
+"$b" check "$work/short.musicxml" --json 2>"$work/short" || code=$?
+test "$code" = 1
+grep -q '"line":3,"column":3.*part A, staff 1, bar 1, beat 3.0, voice 1' "$work/short"
+sed "3s|$|$half|" "$work/short.musicxml" > "$work/filled.musicxml"
+"$b" check "$work/filled.musicxml" --json
 # Optional clean corpus, one score at a time.
 for score do
     "$b" check "$score" --json

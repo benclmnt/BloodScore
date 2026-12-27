@@ -33,4 +33,6 @@ The compact format handles regular bars, one staff per declared part, up to four
 
 For a missing row, insert the address the message names before the reported line. For a short bar, check for a missed note before filling the gap with rests. Check compares a pickup with a shortened final bar in the same meter. A complete final bar is allowed.
 
+Run check on the original MusicXML or MXL before saving a project. Import may fill a short part with invisible rests. The warning points at the event that reached furthest in the bar and gives the first uncovered beat. Compare the parts before adding a note or rest. Matching pickups and shortened final bars are allowed.
+
 Warnings are prompts to compare with the source. The accidental check looks for a written pitch at least two semitones from the key in an otherwise diatonic voice across the bar and its neighbors. Voice ranges come from the score or the corresponding MuseScore vocal template. For SA and TB the first two voices are checked separately. A semitone beyond the range and small excursions in a phrase are allowed. Verify chromatic passages, octave choices and intentional lyric skips against the page even with a clean result.

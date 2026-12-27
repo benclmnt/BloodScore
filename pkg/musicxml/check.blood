@@ -14,7 +14,14 @@ pub struct Problem {
 }
 
 /// What is found in a document, by the places of its bytes at first.
-priv struct Findings { list: Vec<Finding> = [] }
+priv struct Findings {
+    list: Vec<Finding> = []
+    // Only for the score checker. Compare the source cursors before
+    // fillGapsInFirstVoices can make a short part look complete.
+    compare_parts: bool = false
+    longest: Vec<ms_score.Fraction> = []
+    partial: Vec<(u64, i32, ShortBar)> = []
+}
 
 priv struct Finding { at: u64, fatal: bool, message: str }
 
@@ -52,7 +59,7 @@ priv fn Findings.placed(move f: Findings, text: [u8]) -> Vec<Problem> {
 }
 
 /// The same as `decode`, and finds what is wrong with the file, whether it can be imported or not.
-pub fn ImportOptions.decode_checked(options: ImportOptions, data: [u8], base: Option<ms_score.Style>, mut problems: Vec<Problem>) -> ms_score.Score fails { Error } {
+pub fn ImportOptions.decode_checked(options: ImportOptions, data: [u8], base: Option<ms_score.Style>, mut problems: Vec<Problem>, compare_parts: bool = false) -> ms_score.Score fails { Error } {
     let packed = is_packed(data)
     let bytes: Vec<u8> = if packed {
         try { unpack(data)? } catch { e => {
@@ -61,7 +68,7 @@ pub fn ImportOptions.decode_checked(options: ImportOptions, data: [u8], base: Op
         } }
     } else { [] }
     let text: [u8] = if packed { bytes } else { data }
-    let found = Findings {}
+    let found = Findings { compare_parts }
     let doc = try { parse_document(text)? } catch { e => {
         let all = xml.Scanner.new()
         explain(mut all, text, mut found)
@@ -178,7 +185,14 @@ priv fn check_document(d: Document, mut found: Findings) {
     check_parts(d, timewise, mut found)
     let sources = parts(d) ?? return
     let longest: u64 = 0
-    for p in sources { longest = std.num.max(longest, p.bars.len()) }
+    // A timewise part can skip a measure, so its last ordinal can
+    // exceed the number of measures it contains.
+    let slots: u64 = 0
+    for p in sources {
+        longest = std.num.max(longest, p.bars.len())
+        if !p.bars.is_empty() { slots = std.num.max(slots, p.bars[p.bars.len()-1].ordinal + 1) }
+    }
+    if found.compare_parts { found.longest = Vec.filled(slots, ms_score.FRACTION_ZERO) }
     for p in sources {
         if p.bars.is_empty() { continue }
         let id = d.attr(p.info, "id").trim()
@@ -187,6 +201,12 @@ priv fn check_document(d: Document, mut found: Findings) {
         }
         let c = PartCheck { id }
         c.go_through(d, p, mut found)
+    }
+    for (index, unit, b) in found.partial {
+        let expected = found.longest[index]
+        if exceeds(expected, b.length) {
+            found.warn(d, b.node, "${b.message}, another part reaches ${beats_text(expected, unit)}. Check for missing notes or rests")
+        }
     }
 }
 
@@ -357,14 +377,15 @@ priv struct PartCheck {
     short: Option<ShortBar> = .None
 }
 
-priv struct ShortBar { header: u64, length: ms_score.Fraction, message: str }
+priv struct ShortBar { node: u64, length: ms_score.Fraction, message: str }
 
 priv fn PartCheck.go_through(mut c: PartCheck, d: Document, p: PartSource, mut found: Findings) {
     for i in 0..p.bars.len() {
-        c.check_bar(d, p.bars[i], i == 0, i + 1 == p.bars.len(), mut found)
+        let previous = if i == 0 { 0 } else { p.bars[i-1].body }
+        c.check_bar(d, p.bars[i], previous, i + 1 == p.bars.len(), mut found)
         c.ties.match_ties(mut c.marks)
     }
-    if std.mem.replace(mut c.short, .None) is .Some(b) { found.warn(d, b.header, b.message) }
+    if std.mem.replace(mut c.short, .None) is .Some(b) { found.warn(d, b.node, b.message) }
     if c.jumps { return }
     for x in c.ties.starts { found.warn(d, x.node, "a tie with no end: no ${pitch_text(x.key)} after it in part ${c.id} has <tied type=\"stop\"/>") }
     for x in c.ties.ends { found.warn(d, x.node, "a tie with no start: no ${pitch_text(x.key)} before it in part ${c.id} has <tied type=\"start\"/>") }
@@ -372,9 +393,11 @@ priv fn PartCheck.go_through(mut c: PartCheck, d: Document, p: PartSource, mut f
     for x in c.slurs.ends { found.warn(d, x.node, "a slur with no start: part ${c.id} has no <slur type=\"start\" number=\"${x.key}\"/> for it") }
 }
 
-priv fn PartCheck.check_bar(mut c: PartCheck, d: Document, bar: BarSource, first: bool, last: bool, mut found: Findings) {
+priv fn PartCheck.check_bar(mut c: PartCheck, d: Document, bar: BarSource, previous: u64, last: bool, mut found: Findings) {
+    let prior_meter = c.clock.meter
     let at = ms_score.FRACTION_ZERO
     let extent = at
+    let end_node = bar.body
     let backs = false
     let after_note = false
     let onset = Onset {}
@@ -395,7 +418,7 @@ priv fn PartCheck.check_bar(mut c: PartCheck, d: Document, bar: BarSource, first
                 at = if at <= by { ms_score.FRACTION_ZERO } else { advance(at, by.neg()) ?? return }
                 backs = true
             } else { at = advance(at, by) ?? return }
-            extent = extent.max(at)
+            if at > extent { end_node = i; extent = at }
             after_note = false
         } else if d.named(i, "note") {
             let chord = d.child(i, "chord") != 0
@@ -409,23 +432,46 @@ priv fn PartCheck.check_bar(mut c: PartCheck, d: Document, bar: BarSource, first
             let v = voice_id(d, i)
             if !voices.contains(v) { voices.push(v) }
             at = advance(at, r.length) ?? return
-            extent = extent.max(at)
+            if at > extent { end_node = i; extent = at }
         }
     }
     let meter = c.clock.meter
-    if meter.is_zero() || extent.is_zero() { return }
+    if meter.is_zero() { return }
+    if found.compare_parts && !exceeds(extent, meter) {
+        found.longest[bar.ordinal] = found.longest[bar.ordinal].max(extent)
+    }
+    if extent.is_zero() { return }
     let name = d.attr(bar.header, "number")
     let has = "measure $name of part ${c.id} has"
     if std.mem.replace(mut c.short, .None) is .Some(b) {
         // The importer never has to represent the sum of two separate bars.
         if (advance(b.length, extent) ?? ms_score.FRACTION_ZERO) == meter { return }
-        found.warn(d, b.header, b.message)
+        found.warn(d, b.node, b.message)
     }
     if exceeds(extent, meter) {
         let why = if voices.len() > 1 && !backs { "; its ${voices.len()} voices need a <backup> between them to start together" } else { "" }
         found.warn(d, bar.header, "$has ${beats_text(extent, meter.den)} in ${meter.num}/${meter.den}$why")
-    } else if exceeds(meter, extent) && d.attr(bar.header, "implicit") != "yes" && !first && !last {
-        c.short = .Some(ShortBar { header: bar.header, length: extent, message: "$has only ${beats_text(extent, meter.den)} in ${meter.num}/${meter.den}" })
+    } else if exceeds(meter, extent) {
+        let partial = previous == 0 || last || d.attr(bar.header, "implicit") == "yes"
+        if found.compare_parts {
+            // A new section can have a pickup too. Require both a double
+            // barline and a new signature, then compare it across parts.
+            if !partial && !meter.identical(prior_meter) {
+                partial = d.value(d.child(previous, "barline"), "bar-style") is "light-light" | "light-heavy"
+            }
+            let voice = d.value(end_node, "voice")
+            let staff = d.number(end_node, "staff", 1)
+            let beat = 1.0 + extent.to_real() * meter.den.to_f64()
+            let where = "part ${c.id}, staff $staff, bar ${bar.ordinal+1}, beat $beat, voice ${if voice.is_empty() { "1" } else { voice }}"
+            let message = "$where: part ends after ${beats_text(extent, meter.den)}"
+            if partial {
+                found.partial.push((bar.ordinal, meter.den, ShortBar { node: end_node, length: extent, message }))
+                return
+            }
+            c.short = .Some(ShortBar { node: end_node, length: extent, message: "$message in ${meter.num}/${meter.den}. Check for missing notes or rests" })
+        } else if !partial {
+            c.short = .Some(ShortBar { node: bar.header, length: extent, message: "$has only ${beats_text(extent, meter.den)} in ${meter.num}/${meter.den}" })
+        }
     }
 }
 
