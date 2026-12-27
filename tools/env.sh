@@ -5,6 +5,7 @@ MAIN="$(cd "$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/
 REFERENCE="${REFERENCE:-$MAIN/reference}"   # MuseScore app, source, corpora, cached reference outputs (main only)
 MSCORE="${MSCORE:-$REFERENCE/MuseScore 4.app/Contents/MacOS/mscore}"
 BSCORE="${BSCORE:-$ROOT/app/bscore/bscore}"
+REPORTS="${REPORTS:-$ROOT/reports}"         # where parity.sh and roundtrip.sh write their reports
 export PATH="$HOME/.blood/bin:$PATH"
 PYTHON="${PYTHON:-python3}"                # with numpy, for tools/pixdiff.py
 # Fetched packages live apart from the default cache, which `blood cache prune` trims (it deleted them mid-build for everyone):

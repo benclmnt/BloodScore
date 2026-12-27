@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # tools/parity.sh [CORPUS]: the parity scoreboard. Builds bscore from this checkout (a failed build stops it: never
 # measure a stale binary), runs tools/compare.sh for every format over CORPUS (default: the vtest scores) and writes
-# reports/parity-LABEL-YYYYMMDD-HHMM.md (LABEL: vtest, or the corpus folder's name): passes per format, the change
+# $REPORTS/parity-LABEL-YYYYMMDD-HHMM.md (default reports/) (LABEL: vtest, or the corpus folder's name): passes per format, the change
 # since that corpus's last report, and every failing score. Corpora: reference/corpus/fixtures (MuseScore's unit-test
 # scores) and reference/corpus/big (large and demo scores).
 set -uo pipefail
@@ -18,8 +18,8 @@ main() {
   rm -f "$BSCORE"
   blood build bscore.main -o "$BSCORE" >/dev/null 2>&1 || { echo "build failed: no report" >&2; exit 1; }
   local n; n=$(find "$corpus" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \) | wc -l)
-  stamp="$(date +%Y%m%d-%H%M)"; mkdir -p reports; out="reports/parity-$label-$stamp.md"
-  prev="$(ls reports/parity-"$label"-*.md 2>/dev/null | grep -v "$out" | tail -1)"
+  stamp="$(date +%Y%m%d-%H%M)"; mkdir -p "$REPORTS"; out="$REPORTS/parity-$label-$stamp.md"
+  prev="$(ls "$REPORTS"/parity-"$label"-*.md 2>/dev/null | grep -v "$out" | tail -1)"
   {
     echo "# Parity $stamp ($(git rev-parse --short HEAD), $(find "$corpus" -maxdepth 1 \( -name '*.mscx' -o -name '*.mscz' \) | wc -l | tr -d ' ') scores in ${corpus#$REFERENCE/})"
     echo

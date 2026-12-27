@@ -8,7 +8,7 @@
 #   -b uses app/roundtrip/roundtrip as it was built last: build once, then run a few slices side by side)
 #
 # The whole corpus takes about an hour, so take slices. The places follow from the names, so runs repeat.
-# Report, by kind of edit: reports/roundtrip-YYYYMMDD-HHMM.md, with -IofN before the .md for a slice (so slices can run side by side). Exit 0 only if all went well.
+# Report, by kind of edit: $REPORTS/roundtrip-YYYYMMDD-HHMM.md, with -IofN before the .md for a slice (so slices can run side by side). Exit 0 only if all went well.
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 slice=1/1; every=40; only=""; build=1
@@ -17,12 +17,12 @@ while getopts bn:m:c: a; do case $a in b) build="" ;; n) slice="$OPTARG" ;; m) e
 cd "$ROOT" || exit 2
 [ -z "$build" ] || blood build roundtrip.main -o app/roundtrip/roundtrip >/dev/null || exit 2
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
-mkdir -p "$work/ms" reports
+mkdir -p "$work/ms" "$REPORTS"
 cat tools/edits/cases.edit tools/edits/roundtrip.edit | awk -v only="$only" 'only == "" || $1 == only' > "$work/spec"
 for a in "$@"; do if [ -d "$a" ]; then find "$a" -name '*.msc[xz]'; else echo "$a"; fi; done | sort | awk -v s="$slice" 'BEGIN {split(s, p, "/")} NR % p[2] == p[1] % p[2]' > "$work/scores"
-python3 -I - "$work" "$ROOT" "$MSCORE" "$every" "$slice" <<'PY'
+python3 -I - "$work" "$ROOT" "$MSCORE" "$every" "$slice" "$REPORTS" <<'PY'
 import collections, json, os, subprocess, sys, time, zipfile
-work, root, mscore, every, slice_ = sys.argv[1:]
+work, root, mscore, every, slice_, reports = sys.argv[1:]
 scores = open(work + "/scores").read().splitlines()
 fails, tally, names = collections.defaultdict(list), collections.Counter(), {}
 start = time.time()
@@ -85,7 +85,7 @@ for case in list(fails):
 
 where = {os.path.basename(s): s for s in scores}
 part = "" if slice_ == "1/1" else "-" + slice_.replace("/", "of")
-report = base = f"{root}/reports/roundtrip-{time.strftime('%Y%m%d-%H%M')}{part}"
+report = base = f"{reports}/roundtrip-{time.strftime('%Y%m%d-%H%M')}{part}"
 # Runs that end in the same minute don't write over each other's reports.
 for n in range(1, 1000):
     report = base + (f"-{n}" if n > 1 else "") + ".md"
