@@ -47,10 +47,10 @@ For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 a
     bscore check wind.bstext --json
     bscore -o wind.mscz wind.bstext
     bscore --lyrics-check wind.mscz
-    bscore --render wind.mscz --bars 1-2 -o proof.png
+    bscore --render wind.mscz --bars 1-2 -r 180 -o proof.png
     bscore --diff wind.bstext wind.mscz
 
-If the crop crosses pages, repeat the render command for each suggested `--bars` range with a fresh PNG path.
+Use `-r 180` for a preview. Omit it to inspect fine details. Include both bars when checking a tie or lyric line across a barline. If the crop crosses pages, repeat the render command for each suggested `--bars` range with a fresh PNG path.
 
 In a diff, `E4/4@hidden(E4)` means the notehead is hidden. `@hidden(w1)` marks a hidden verse 1 syllable on this note. `@staff(2)` means the event appears on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. `@held(C4)` continues a tie from before the selected bars. `@hidden(tie:C4)` hides the tie starting on C4. These are read-only annotations. Check the source and render that bar before delivering.
 

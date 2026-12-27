@@ -11,9 +11,9 @@ Put bscore on PATH. Run sh skills/install.sh from the checkout to link the two s
     bscore --diff song.mscz fixed.mscz
     bscore check fixed.mscz --json
     bscore --lyrics-check fixed.mscz
-    bscore --render fixed.mscz --bars 3-4 -o proof.png
+    bscore --render fixed.mscz --bars 3-4 -r 180 -o proof.png
 
-Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof.png with the source before reporting success. A crop covers a rectangle on one page, so it may include neighboring music. If the range crosses pages, run each suggested `--bars` range with a different output path.
+Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof.png with the source before reporting success. Use `-r 180` for a screen-sized preview or omit it for full resolution. The crop keeps the selected bars in their page positions, including lyrics that extend past the barline. Include both bars to check a tie, slur or lyric line that crosses the boundary. If the range crosses pages, run each suggested `--bars` range with a different output path.
 
 The duration in `set` checks that you found the intended note. For example, if you asked for `G4 half` and the diagnostic shows `A4/4`, check the address against the source. To change just that pitch, retry with `G4 quarter`. If a note spans the requested beat, the message gives its starting beat. Check the voice before moving the edit there. A failed command leaves the output untouched, even if earlier commands in the same invocation succeeded.
 

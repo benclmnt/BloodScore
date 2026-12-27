@@ -276,6 +276,34 @@ def check_visibility(args, folder, answers):
             assert not check([saved], answers, args.binary), replacement
 
 
+def check_crops(args, folder, styled):
+    """Only the proof containing a recolored note or syllable should change."""
+    def proof(source, bar, dpi=180):
+        path = folder / f"{source.stem}-{bar}-{dpi}.png"
+        subprocess.run([args.binary, "--render", source, "--bars", f"{bar}-{bar}",
+                        "-r", str(dpi), "-o", path], check=True)
+        data = path.read_bytes()
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        return data
+
+    saved = folder / "styled.mscz"
+    left, right = proof(saved, 1), proof(saved, 2)
+    small = proof(saved, 1, 90)
+    for offset in (16, 20):
+        full_size = int.from_bytes(left[offset:offset+4], "big")
+        half_size = int.from_bytes(small[offset:offset+4], "big")
+        assert abs(full_size - 2 * half_size) <= 1
+    for tag in ("note", "lyric"):
+        root = ET.fromstring(styled)
+        root.find(f".//measure[@number='2']//{tag}").set("color", "#0000FF")
+        src = folder / f"blue-{tag}.musicxml"
+        src.write_bytes(ET.tostring(root))
+        project = src.with_suffix(".mscz")
+        subprocess.run([args.binary, "-o", project, src], check=True)
+        assert proof(project, 1) == left, tag
+        assert proof(project, 2) != right, tag
+
+
 def check_lyric_styles(args, folder, plain):
     """Changing a word must keep its emphasis and the other words' formatting."""
     styled = plain.replace("<lyric ", '<lyric placement="above" color="#CC0000" ', 1).replace(
@@ -294,6 +322,7 @@ def check_lyric_styles(args, folder, plain):
     subprocess.run([args.binary, "-o", saved, src], check=True)
     subprocess.run([args.binary, "--diff", src, saved], check=True)
     assert check([saved], [styled], args.binary) and not check([saved], [plain], args.binary)
+    check_crops(args, folder, styled)
     diff = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved], capture_output=True, text=True)
     assert diff.returncode == 1 and "@above(w1)@color(w1,#CC0000)@style(w1,bold+italic)" in diff.stdout, diff
     assert "@style(w1,2:italic,3:plain)" in diff.stdout, diff

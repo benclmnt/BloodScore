@@ -16,7 +16,7 @@
       Show each sung note with its verse text and check alignment.
     bscore --diff A B [--bars A-B] [--part P]
       Show changed rows. Exit 1 for differences.
-    bscore --render FILE --bars A-B -o OUT.png
-      Crop a range on one page.
+    bscore --render FILE --bars A-B [-r DPI] -o OUT.png
+      Show the selected bars on one page.
     bscore edit FILE [-o OUT.mscz | --dry-run] COMMAND ...
       Apply quoted commands and show the changes.
