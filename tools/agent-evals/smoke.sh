@@ -142,6 +142,29 @@ sed "2,3c\\
 $both$both
 " "$work/gap.musicxml" > "$work/restored.musicxml"
 "$b" check "$work/restored.musicxml" --json
+# Imports can suppress a second tempo at the same source cursor even
+# when the two directions have different offsets.
+cat > "$work/tempos.musicxml" <<EOF
+<score-partwise><part-list><score-part id="A"/></part-list>
+<part id="A"><measure number="1">$attrs
+<direction><direction-type><words>Slow</words></direction-type><offset sound="yes">1</offset><sound tempo="90"/></direction>
+  <direction><direction-type><words>Slower</words></direction-type><offset sound="yes">2</offset><sound tempo="80.25"/></direction>
+$half$half</measure></part></score-partwise>
+EOF
+code=0
+"$b" check "$work/tempos.musicxml" --json 2>"$work/tempo-error" || code=$?
+test "$code" = 1
+test "$(wc -l < "$work/tempo-error")" -eq 1
+grep -q '"line":4,"column":3.*part A, staff 1, bar 1, beat 3.0.*skipped tempo 80.25.*plays 90 BPM.*<forward>' "$work/tempo-error"
+if "$b" edit "$work/tempos.musicxml" -o "$work/protected.mscz" 'transpose bars 1-1 +2' 2>"$work/edit-error"; then exit 1; fi
+grep -q 'skipped tempo' "$work/edit-error"
+cmp "$work/song.mscz" "$work/protected.mscz"
+sed "4s|^|$half|;4s|<offset.*</offset>||;5s|$half||" "$work/tempos.musicxml" > "$work/placed.musicxml"
+"$b" check "$work/placed.musicxml" --json
+"$b" -o "$work/placed.mscz" "$work/placed.musicxml"
+"$b" --text "$work/placed.mscz" > "$work/rates"
+grep -Fxq 'tempo 90 beat 2' "$work/rates"
+grep -Fxq 'tempo 80.25 beat 3' "$work/rates"
 # No new note starts at either tempo mark. Verify both beats in the
 # reopened native file against the original draft.
 cat > "$work/held.bstext" <<'EOF'

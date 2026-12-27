@@ -3,6 +3,7 @@
 """Serial, opt-in trials. Keep answers, transcripts and metrics outside the checkout."""
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -64,7 +65,8 @@ def signature(xml):
         part = by_id[part_id]
         div = 1
         measures = part.findall("measure")
-        fifths, beats, unit, transpose = 0, None, None, 0
+        keys = {}
+        beats, unit, transpose = None, None, 0
         rows.append((p, len(measures)))
         for m, measure in enumerate(measures):
             at = 0
@@ -82,7 +84,10 @@ def signature(xml):
                             raise ValueError("conflicting playback tempos")
                 if n.tag == "attributes":
                     div = int(n.findtext("divisions", div))
-                    fifths = int(n.findtext("key/fifths", fifths))
+                    for key in n.findall("key"):
+                        fifths = int(key.findtext("fifths"))
+                        if keys.setdefault((m, at), fifths) != fifths:
+                            raise ValueError("conflicting keys on a single staff")
                     beats = n.findtext("time/beats", beats)
                     unit = n.findtext("time/beat-type", unit)
                     if n.find("transpose") is not None:
@@ -103,10 +108,17 @@ def signature(xml):
                                 tuple(t.text for t in x.findall("text"))) for x in n.findall("lyric"))
                 ties = sorted(t.get("type") for t in n.findall("tie") + n.findall("notations/tied"))
                 attacks[-1][1].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
-                                       n.findtext("pitch/octave"), words, ties, fifths, beats, unit, transpose))
+                                       n.findtext("pitch/octave"), words, ties, beats, unit, transpose))
             # Simultaneous notes in separate voices do not form a written chord.
             for start, notes in attacks:
                 rows.append((p, m, start, sorted(notes, key=str)))
+        # A key can change under a sustained note. Measure the actual
+        # time, even if no attack falls between two different signatures.
+        previous = 0
+        for when, fifths in sorted(keys.items()):
+            if fifths != previous:
+                rows.append(("key", p, when, fifths))
+                previous = fifths
     # Drafts spell out the default quarter = 120. Multiple staves may
     # repeat the same direction. Compare only actual changes in playback.
     previous = 120
@@ -156,6 +168,12 @@ def check(paths, answers, binary):
             with tempfile.TemporaryDirectory() as tmp:
                 export = Path(tmp) / "score.musicxml"
                 subprocess.run([binary, "-o", export, path], check=True)
+                # All exercises have keys and tempos representable in
+                # MusicXML. A lost mark could turn a wrong draft into the
+                # right answer before the independent grader sees it.
+                diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
+                if diff.returncode not in (0, 1) or re.search(r"^[+-] bar [0-9]+: (key|tempo) ", diff.stdout, re.M):
+                    return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
             return False
@@ -189,6 +207,9 @@ def check_changes(binary, folder, name, source):
             ("key", "key -2", source.replace(bar, bar + key)),
             ("tempo", "tempo 84", source.replace(bar, bar + tempo)),
             ("late", "tempo 84 beat 3", source.replace(bar, bar + late)),
+            ("fraction", "tempo 120.25 beat 3", source.replace(bar, bar + late.replace("84", "120.25"))),
+            ("middle", "key -2 beat 3", source.replace(bar, bar +
+                "<forward><duration>2</duration></forward>" + key + "<backup><duration>2</duration></backup>")),
         ]
     for kind, expected, changed in changes:
         assert signature(changed) != signature(source)
@@ -198,7 +219,21 @@ def check_changes(binary, folder, name, source):
         delta = subprocess.run([binary, "--diff", folder / "input.musicxml", xml], capture_output=True, text=True)
         assert delta.returncode == 1 and delta.stdout == f"+ bar 2: {expected}\n", delta
         round_trip(binary, base)
-        assert check([base.with_suffix(".mscz")], [changed], binary)
+        saved = base.with_suffix(".mscz")
+        subprocess.run([binary, "--diff", xml, saved], check=True)
+        if kind != "middle":
+            assert check([saved], [changed], binary)
+        else:
+            # Some exporters omit mid-bar keys. An independent comparison
+            # must agree with the CLI even if the export loses that change.
+            exported = base.with_suffix(".export.musicxml")
+            subprocess.run([binary, "-o", exported, saved], check=True)
+            lost = signature(exported.read_bytes()) != signature(changed)
+            diff = subprocess.run([binary, "--diff", saved, exported], capture_output=True, text=True)
+            assert diff.returncode == int(lost), diff
+            if lost:
+                assert "- bar 2: key -2 beat 3" in diff.stdout, diff
+            assert not check([saved], [source], binary)
 
 
 def edit_inputs(binary, folder, name, answers):
@@ -275,6 +310,8 @@ def trial(args, name, prompt, source, answers, image):
                 converted = folder / "first1.mscz"
                 shutil.copyfile(folder / "out1.mscz", converted)
                 first.write_text(original.replace("G4/4", "A4/4", 1))
+                assert grade(folder, answers, args.binary, True, "DONE")["recovered"]
+                first.write_text(original.replace("2.1.1 ", "key -2 beat 3\n2.1.1 "))
                 assert grade(folder, answers, args.binary, True, "DONE")["recovered"]
                 first.write_text(original)
                 converted.unlink()

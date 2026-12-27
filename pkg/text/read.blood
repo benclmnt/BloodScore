@@ -31,7 +31,6 @@ priv struct Row {
     bar: u64
     part: u64
     voice: u64
-    key: i64 = 0
     notes: Vec<str> = []
     attacks: Vec<i32> = []
     before: u64 = 0
@@ -133,12 +132,22 @@ priv struct PendingTie {
 priv struct TempoMark {
     line: u64
     beat: f64
-    bpm: u64
+    bpm: f64
+}
+
+@derive(Copy)
+priv struct KeyMark {
+    line: u64
+    beat: f64
+    staff: u64
+    fifths: i64
 }
 
 priv struct BarSettings {
     meter: ms_score.Fraction
     directions: str
+    // Tick, staff (zero for all), fifths. Common key before overrides.
+    keys: Vec<(i32,u64,i64)> = []
 }
 
 priv struct Book {
@@ -146,8 +155,7 @@ priv struct Book {
     dynamics: Vec<Dynamic> = []
     title: str = ""
     meter: ms_score.Fraction = ms_score.Fraction { num: 4, den: 4 }
-    key: i64 = 0
-    staff_keys: Map<u64, (i64,u64)> = Map.new()
+    keys: Vec<KeyMark> = []
     tempos: Vec<TempoMark> = []
     bars: Vec<BarSettings> = []
     change: u64 = 0
@@ -177,31 +185,49 @@ fn length(token: str) -> Option<(i32, str)> {
     .Some((if dot { ticks + ticks / 2 } else { ticks }, "<type>$ty</type>${if dot { "<dot/>" } else { "" }}"))
 }
 
-priv fn tempo_direction(bpm: u64) -> str {
+// Native playback rounds to millionths of a quarter per second. Prefer
+// the short BPM spelling (80 instead of 79.99998), but keep the fifth
+// decimal when the shorter spelling would select a different rate.
+fn playback_bpm(rate: f64) -> str {
+    let bpm = rate * 60.0
+    let short = (bpm * 10000.0).round_ties_even() / 10000.0
+    if ms_score.round_tempo(short / 60.0) == rate { return ms_mscx.number_text(short, 4) }
+    ms_mscx.number_text(bpm, 5)
+}
+
+priv fn tempo_direction(rate: f64) -> str {
+    let bpm = ms_mscx.number_text(rate, 5)
     "<direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>$bpm</per-minute></metronome></direction-type><sound tempo=\"$bpm\"/></direction>"
 }
 
-// Resolve beat positions after all headers, including a possible meter change.
+// Resolve positions only after reading the meter for this bar.
+priv fn mark_tick(meter: ms_score.Fraction, bar: u64, beat: f64, line: u64, name: str) -> i32 fails { Problem } {
+    let tick = ((beat - 1.0) * (4 * ms_score.DIVISION / meter.den).to_f64()).round_ties_even().to_i32()
+    if tick >= meter.ticks() || beat_at(tick, meter.den) != beat {
+        fail Problem { line, column: 1, message: "bar $bar, beat $beat: $name must fall on a tick in ${meter.num}/${meter.den}. Count from beat 1 in units of 1/${meter.den}" }
+    }
+    tick
+}
+
 // Use a distinct MusicXML cursor per mark. Directions at the same cursor
 // with different offsets can be treated as duplicate tempos on import.
 priv fn Book.start_bar(mut b: Book, bar: u64) fails { Problem } {
-    for staff in b.new_keys.items_view() {
-        if staff > b.names.len() && b.staff_keys.lookup(staff) is .Some(entry) {
-            fail Problem { line: entry.1, column: 1, message: "bar $bar, beat 1: no staff $staff. Use staff 1 through ${b.names.len()} or declare another part" }
+    let keys: Vec<(i32,u64,i64)> = []
+    for k in b.keys {
+        if k.staff > b.names.len() {
+            fail Problem { line: k.line, column: 1, message: "bar $bar, beat ${k.beat}: no staff ${k.staff}. Use staff 1 through ${b.names.len()} or declare another part" }
         }
+        keys.push((mark_tick(b.meter, bar, k.beat, k.line, "key")?, k.staff, k.fifths))
     }
+    b.keys.clear()
     let xml = ""
-    if bar == 1 && (b.tempos.is_empty() || b.tempos[0].beat > 1.0) { xml.push(tempo_direction((ms_score.DEFAULT_TEMPO * 60.0).to_u64())) }
+    if bar == 1 && (b.tempos.is_empty() || b.tempos[0].beat > 1.0) { xml.push(tempo_direction(ms_score.DEFAULT_TEMPO * 60.0)) }
     let cursor: i32 = 0
     for mark in b.tempos {
-        let at = (mark.beat - 1.0) * (4 * ms_score.DIVISION / b.meter.den).to_f64()
-        let tick = at.round_ties_even()
-        if tick >= b.meter.ticks().to_f64() || beat_at(tick.to_i32(), b.meter.den) != mark.beat {
-            fail Problem { line: mark.line, column: 1, message: "bar $bar, beat ${mark.beat}: tempo must fall on a tick in ${b.meter.num}/${b.meter.den}. Count from beat 1 in units of 1/${b.meter.den}" }
-        }
-        if tick.to_i32() > cursor {
-            xml.push("<forward><duration>${tick.to_i32() - cursor}</duration></forward>")
-            cursor = tick.to_i32()
+        let tick = mark_tick(b.meter, bar, mark.beat, mark.line, "tempo")?
+        if tick > cursor {
+            xml.push("<forward><duration>${tick - cursor}</duration></forward>")
+            cursor = tick
         }
         xml.push(tempo_direction(mark.bpm))
     }
@@ -209,7 +235,7 @@ priv fn Book.start_bar(mut b: Book, bar: u64) fails { Problem } {
     b.tempos.clear()
     b.new_meter = false
     b.new_keys.clear()
-    b.bars.push(BarSettings { meter: b.meter, directions: move xml })
+    b.bars.push(BarSettings { meter: b.meter, directions: move xml, keys: move keys })
 }
 
 priv fn Book.header(mut b: Book, key: str, value: str, line: u64) fails { Problem } {
@@ -226,13 +252,21 @@ priv fn Book.header(mut b: Book, key: str, value: str, line: u64) fails { Proble
             }
             fail Problem { line, column: 1, message: "bar $bar, beat 1: invalid meter '$value', use 1..64 beats with denominator 1, 2, 4, 8, 16 or 32" }
         }
+        let fields = value.split(" beat ")
+        let beat = if fields.len() == 1 { 1.0 } else { std.num.parse_f64(fields[1]) ?? 0.0 }
+        if fields.len() > 2 || !(beat >= 1.0 && beat < 65.0) {
+            fail Problem { line, column: 1, message: "bar $bar: invalid $key '$value'. Count beats from 1, e.g. key -2 beat 3 or tempo 84 beat 3" }
+        }
         if key == "tempo" {
-            let fields = value.split(" beat ")
-            let beat = if fields.len() == 1 { 1.0 } else { std.num.parse_f64(fields[1]) ?? 0.0 }
-            let bpm = std.num.parse_u64(fields[0]) ?? 0
-            let rate = bpm.to_f64() / 60.0
-            if fields.len() > 2 || !(beat >= 1.0 && beat < 65.0) || ms_score.clamp_tempo(rate) != rate {
-                fail Problem { line, column: 1, message: "bar $bar: invalid tempo '$value', use 5..999 quarter notes per minute, e.g. tempo 84 or tempo 84 beat 3" }
+            let bpm = std.num.parse_f64(fields[0]) ?? 0.0
+            let rate = bpm / 60.0
+            if ms_score.clamp_tempo(rate) != rate {
+                fail Problem { line, column: 1, message: "bar $bar, beat $beat: invalid tempo '$value', use 5..999 quarter notes per minute, e.g. tempo 84.5 beat 3" }
+            }
+            let saved = ms_score.round_tempo(rate)
+            let exact = ms_mscx.number_text(saved * 60.0, 5)
+            if (std.num.parse_f64(exact) ?? 0.0) != bpm && (std.num.parse_f64(playback_bpm(saved)) ?? 0.0) != bpm {
+                fail Problem { line, column: 1, message: "bar $bar, beat $beat: tempo $bpm cannot be stored at that precision. Use tempo ${playback_bpm(saved)} or up to four decimal places" }
             }
             if !b.tempos.is_empty() && b.tempos[b.tempos.len()-1].beat >= beat {
                 fail Problem { line, column: 1, message: "bar $bar, beat $beat: repeated or out-of-order tempo. Give one tempo per beat in increasing order" }
@@ -240,17 +274,18 @@ priv fn Book.header(mut b: Book, key: str, value: str, line: u64) fails { Proble
             b.tempos.push(TempoMark { line, beat, bpm })
             return
         }
-        let fields = value.split(" staff ")
-        let fifths = std.num.parse_i64(fields[0]) ?? 99
-        let staff = if fields.len() == 1 { 0 } else { std.num.parse_u64(fields[1]) ?? 0 }
-        if fifths < -7 || fifths > 7 || fields.len() > 2 || fields.len() == 2 && staff == 0 {
-            fail Problem { line, column: 1, message: "bar $bar, beat 1: invalid key '$value', use -7..7 fifths, negative for flats, e.g. key -2 or key -2 staff 2" }
+        let parts = fields[0].split(" staff ")
+        let fifths = std.num.parse_i64(parts[0]) ?? 99
+        let staff = if parts.len() == 1 { 0 } else { std.num.parse_u64(parts[1]) ?? 0 }
+        if fifths < -7 || fifths > 7 || parts.len() > 2 || parts.len() == 2 && staff == 0 {
+            fail Problem { line, column: 1, message: "bar $bar, beat $beat: invalid key '$value', use -7..7 fifths, negative for flats, e.g. key -2 or key -2 staff 2 beat 3" }
         }
-        if staff == 0 && !b.new_keys.is_empty() || !b.new_keys.insert(staff) {
-            fail Problem { line, column: 1, message: "bar $bar, beat 1: repeated or out-of-order key. Give the common key first, then one override per staff" }
+        let last = if b.keys.is_empty() { 0.0 } else { b.keys[b.keys.len()-1].beat }
+        if beat > last { b.new_keys.clear() }
+        if beat < last || staff == 0 && !b.new_keys.is_empty() || !b.new_keys.insert(staff) {
+            fail Problem { line, column: 1, message: "bar $bar, beat $beat: repeated or out-of-order key. Use increasing beats. At each beat give the common key first, then one override per staff" }
         }
-        if staff == 0 { b.key = fifths; b.staff_keys.clear() }
-        else { b.staff_keys.insert(staff, (fifths, line)) }
+        b.keys.push(KeyMark { line, beat, staff, fifths })
         return
     }
     if !value.is_empty() && b.rows.is_empty() {
@@ -269,7 +304,7 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
     let prev = b.rows.len()
     let invalid = Problem { line: n, column: 1, message: "expected bar.part.voice in ascending order, e.g. 1.1.1, with one full voice 1 per part and bar" }
     if d.len() != 3 || d[0] == 0 || d[1] == 0 || d[1] > b.names.len() || d[2] == 0 || d[2] > 4 { fail invalid }
-    let r = Row { line: n, bar: d[0], part: d[1], voice: d[2], key: (b.staff_keys.get(d[1]) ?? (b.key, 0)).0 }
+    let r = Row { line: n, bar: d[0], part: d[1], voice: d[2] }
     let p = if prev == 0 { 0 } else { b.rows[prev - 1].part }
     let v = if prev == 0 { 0 } else { b.rows[prev - 1].voice }
     if b.change != 0 && r.bar != b.bars.len() + 1 {
@@ -367,6 +402,18 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
     b.rows.push(move r)
 }
 
+// Consume every key at one beat before emitting a signature. Otherwise
+// the common value could mask a simultaneous override on this staff.
+priv fn BarSettings.key_at(b: BarSettings, mut index: u64, tick: i32, staff: u64, previous: i64) -> i64 {
+    let key = previous
+    while index < b.keys.len() && b.keys[index].0 == tick {
+        let (_, target, fifths) = b.keys[index]
+        if target == 0 || target == staff { key = fifths }
+        index += 1
+    }
+    key
+}
+
 priv fn Book.xml(b: Book) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_str("<score-partwise version=\"4.0\">")
@@ -388,18 +435,30 @@ priv fn Book.xml(b: Book) -> Vec<u8> {
                 out.push_str("<measure number=\"${r.bar}\">")
                 if r.forward { out.push_str("<barline location=\"left\"><repeat direction=\"forward\"/></barline>") }
                 let time = !meter.identical(previous_meter)
-                let key = r.bar == 1 || r.key != previous_key
+                let index: u64 = 0
+                let initial = b.bars[r.bar-1].key_at(mut index, 0, r.part, previous_key)
+                let key = r.bar == 1 || initial != previous_key
                 if time || key {
                     out.push_str("<attributes>")
                     if r.bar == 1 { out.push_str("<divisions>${ms_score.DIVISION}</divisions>") }
-                    if key { out.push_str("<key><fifths>${r.key}</fifths></key>") }
+                    if key { out.push_str("<key><fifths>$initial</fifths></key>") }
                     if time { out.push_str("<time><beats>${meter.num}</beats><beat-type>${meter.den}</beat-type></time>") }
                     if r.bar == 1 { out.push_str("<clef>$clef</clef>") }
                     out.push_str("</attributes>")
                 }
                 if i == 0 { out.push_str(b.bars[r.bar-1].directions) }
                 previous_meter = meter
-                previous_key = r.key
+                previous_key = initial
+                let cursor: i32 = 0
+                while index < b.bars[r.bar-1].keys.len() {
+                    let tick = b.bars[r.bar-1].keys[index].0
+                    let next = b.bars[r.bar-1].key_at(mut index, tick, r.part, previous_key)
+                    if next == previous_key { continue }
+                    out.push_str("<forward><duration>${tick - cursor}</duration></forward><attributes><key><fifths>$next</fifths></key></attributes>")
+                    previous_key = next
+                    cursor = tick
+                }
+                if cursor > 0 { out.push_str("<backup><duration>$cursor</duration></backup>") }
             } else { out.push_str("<backup><duration>${meter.ticks()}</duration></backup>") }
             for note in r.notes { out.push_str(note); out.push_str("</note>") }
             if j + 1 == b.rows.len() || b.rows[j + 1].voice == 1 {
@@ -558,7 +617,9 @@ test "staff and beat overrides refuse a missing staff, duplicate address and off
         ("key -2 staff 2", 2u64), ("key 1 staff 0", 2), ("key 0 staff 1\nkey -1 staff 1", 3),
         ("key -3 staff 1\nkey 2", 3), ("tempo 84 beat 5", 2), ("tempo 84 beat 1.001", 2),
         ("tempo 80 beat 3\ntempo 90 beat 3.0", 3), ("tempo 80 beat 2\ntempo 120", 3),
-        ("tempo 80 beat 4\nmeter 3/4", 2)
+        ("tempo 80 beat 4\nmeter 3/4", 2), ("tempo 120.00001", 2), ("tempo nan", 2),
+        ("key 1 beat 4\nmeter 3/4", 2), ("key 1 beat 2.001", 2), ("key 1 beat 2\nkey 2", 3),
+        ("key 1 staff 1 beat 3\nkey 0 beat 3", 3), ("key 1 beat 3\nkey 2 beat 3", 3)
     ] {
         let .Err(p) = try parse("part SA\n$change\n1.1.1 E4/1") else { assert false; return }
         assert p.line == line && p.column == 1 && p.message.contains("bar 1")
