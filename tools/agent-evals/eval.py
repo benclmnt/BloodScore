@@ -176,8 +176,10 @@ def signature(xml):
                 # with the right sounding pitch and onset, splits the line.
                 voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
                 visible = n.get("print-object", "yes") == "yes" and n.findtext("notehead") != "none"
+                cue = n.find("cue") is not None and n.find("rest") is None
+                small = cue or n.find("type[@size='cue']") is not None or n.find("type[@size='grace-cue']") is not None
                 written = (n.findtext("type", "quarter"), len(n.findall("dot")),
-                           int(n.findtext("staff", "1")), voice, visible, head_signature(n))
+                           int(n.findtext("staff", "1")), voice, visible, small, cue, head_signature(n))
                 marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
                 attack["notes"].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
                                         n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks))
@@ -483,6 +485,59 @@ def check_extenders(args, folder):
             assert "bar 1, beat 4.0, voice 1, verse 1" in problem and "480 to 960 ticks" in problem, problem
 
 
+def check_muted_edit(binary, folder, plain):
+    """MusicXML can turn a muted full-size note back on during a lyric correction."""
+    native = folder / "muted.mscx"
+    subprocess.run([binary, "-o", native, folder / "out1.mscz"], check=True)
+    score = ET.parse(native)
+    ET.SubElement(score.find(".//Chord/Note"), "play").text = "0"
+    score.write(native, encoding="utf-8")
+    assert not check([native], [plain], binary)
+    line = folder / "correction.txt"
+    line.write_text(subprocess.check_output([binary, "--lyrics", native], text=True).replace("mill", "hill"))
+    edit = [binary, "--set-lyrics", "1", line, "--json", "-o"]
+    xml = folder / "protected.musicxml"
+    xml.write_text(plain)
+    refused = subprocess.run([*edit, xml, native], capture_output=True)
+    assert refused.returncode == 1 and xml.read_text() == plain, refused
+    issue = json.loads(refused.stderr)["message"]
+    assert "bar 1, beat 1" in issue and "muted note now plays" in issue and ".mscz" in issue, issue
+    saved = native.with_suffix(".mscz")
+    subprocess.run([*edit, saved, native], check=True)
+    text = subprocess.check_output([binary, "--text", saved], text=True)
+    assert "E4/4@play(E4,off)" in text and "past our old hill" in text, text
+
+
+def check_cues(args, folder, plain):
+    """A sounding small note can look exactly like a silent cue."""
+    variants = [signature(plain)]
+    for name, lower, upper in (("cue-low", "cue", ""), ("small-low", "small", ""),
+                               ("cue-high", "", "cue"), ("small-high", "", "small"),
+                               ("mixed", "small", "cue"), ("both", "cue", "cue")):
+        root = ET.fromstring(plain)
+        marks = ""
+        for note, form, pitch in zip(root.findall(".//note"), (lower, upper), ("E4", "C5")):
+            if form == "cue":
+                note.insert(0, ET.Element("cue"))
+            elif form == "small":
+                note.find("type").set("size", "cue")
+            if form:
+                marks += f"@{form}({pitch})"
+        xml = ET.tostring(root)
+        candidate = signature(xml)
+        assert candidate not in variants, name
+        variants.append(candidate)
+        if not args.skill:
+            continue
+        base = folder / name
+        base.with_suffix(".musicxml").write_bytes(xml)
+        round_trip(args.binary, base)
+        saved = base.with_suffix(".mscz")
+        diff = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved], capture_output=True, text=True)
+        assert diff.returncode == 1 and f"+ 1.1.1 E4+C5/4{marks} G4/4" in diff.stdout, diff
+        assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
+
+
 def check_heads(args, folder, plain):
     """Identical pitches, rhythm and lyrics can still give a different printed chord."""
     explicit = plain.replace("</type>", '</type><stem>up</stem><notehead filled="yes">normal</notehead>', 1)
@@ -740,6 +795,8 @@ def trial(args, name, prompt, source, answers, image):
                     (original.replace("1.1.1 ", "1.1.1 |: ").replace("D4/4 C4/4", "D4/4 C4/4 :|"), "+ 1.1.1 |:"),
                     (original.replace("1.1.1 ", "1.1.1 !f "), "+ 1.1.1 !f"),
                     (original.replace("G4/4", "G4/4@accent", 1), "+ 1.1.1 E4/4 G4/4@accent"),
+                    (original.replace("E4/4", "E4/4@cue(E4)", 1), "+ 1.1.1 E4/4@cue(E4)"),
+                    (original.replace("E4/4", "E4/4@small(E4)", 1), "+ 1.1.1 E4/4@small(E4)"),
                 ):
                     first.write_text(changed)
                     subprocess.run([args.binary, "check", first, "--json"], check=True)
@@ -774,6 +831,7 @@ def trial(args, name, prompt, source, answers, image):
             assert counts["recovered"] == counts["false_done"] == 1
             (folder / "out1.txt").write_text(answers[0])
         if name == "piano":
+            check_cues(args, folder, answers[0])
             check_heads(args, folder, answers[0])
             check_chord_ties(args, folder)
             split = answers[0].replace("<note><chord/>", "<backup><duration>1</duration></backup><note>", 1)
@@ -790,6 +848,8 @@ def trial(args, name, prompt, source, answers, image):
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
             check_lyric_styles(args, folder, answers[0])
+            if args.skill:
+                check_muted_edit(args.binary, folder, answers[0])
             check_printed_lyrics(args, folder)
             check_extenders(args, folder)
             check_visibility(args, folder, answers)
@@ -805,6 +865,8 @@ def trial(args, name, prompt, source, answers, image):
                 ("<note>", '<sound dynamics="60"/><note>'),
                 ("<lyric ", "<notations><articulations><staccato/></articulations></notations><lyric "),
                 ("<type>quarter", "<type>half"),
+                ("<note>", "<note><cue/>"),
+                ("<type>", '<type size="cue">'),
                 ("</type>", "</type><dot/>"),
             ]:
                 assert signature(answers[0].replace(tag, replacement, 1)) != signature(answers[0])

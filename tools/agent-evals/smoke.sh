@@ -281,6 +281,16 @@ for range in 1-1 2-2; do
     "$b" --render "$work/pages.musicxml" --bars "$range" -o "$work/$range.png"
     test -s "$work/$range.png"
 done
+sed -n '/^    part Violin$/,/^    .*@small(R)$/s/^    //p' docs/agents.md > "$work/cues.bstext"
+"$b" check "$work/cues.bstext" --json
+"$b" -o "$work/cues.mscz" "$work/cues.bstext"
+"$b" --text "$work/cues.mscz" | sed -n '/^part /,$p' > "$work/cues.txt"
+cmp "$work/cues.bstext" "$work/cues.txt"
+sed 's/@cue(E4)/@cue(G4)/' "$work/cues.bstext" > "$work/bad-cue.bstext"
+code=0
+"$b" check "$work/bad-cue.bstext" --json 2>"$work/cue-error" || code=$?
+test "$code" = 40
+grep -q '"line":2,"column":7.*beat 1.*@cue(G4).*@cue(E4)' "$work/cue-error"
 # The chord on beat 2 only sustains. A fresh E4 on beat 3 takes
 # the second syllable and carries it through beat 4.
 sed -n '/^    part Piano$/,/^    w1: Hold on |$/s/^    //p' docs/agents.md > "$work/ties.bstext"
