@@ -117,3 +117,65 @@ MS, including its bold face. Supply the exact files locally in
   the desktop session's PATH and install the files under `share` into
   the corresponding XDG data directories. Check Open With for MSCZ,
   MSCX and MusicXML without changing the user's preferred editor.
+## Windows
+
+Studio has one native interface. The declarations in [host.blood](../app/studio/host.blood),
+[playback.blood](../app/studio/playback.blood) and [ink.blood](../app/studio/ink.blood)
+are authoritative. Select the implementation with the platform Link in
+[package.blood](../app/studio/package.blood). Blood slices are pointer and count in
+elements. Copy anything needed after a call. Paths and text cross this boundary as UTF-8.
+
+## Native inventory
+
+There are 51 imports and two internal helpers on macOS. Each entry below has the
+`studio_` prefix. The last two helpers connect native translation units only.
+
+| Responsibility | Symbols | macOS | Windows plan |
+|---|---|---|---|
+| Startup and events | `take_files`, `host_start`, `host_waiting`, `host_next`, `host_text_focus`, `host_wake` | Finder queue and pipe | Explorer arguments and a synchronized queue. Blood's Windows UI has no fd watches |
+| Actions | `menu_build`, `menu_pop`, `menu_state`, `menu_recent` | AppKit menus | Window and popup menus. Keep tab-separated rows and numeric actions |
+| Dialogs | `open_panel`, `folder_panel`, `save_panel`, `alert`, `print` | AppKit and PDFKit | Common Item Dialogs, explicit button indices and printing the generated PDF |
+| Discovery | `resources`, `open_url`, `opens_elsewhere`, `open_here`, `reveal` | Bundle, Launch Services, Finder | Executable directory, Shell, Open With and user choice in Settings |
+| Window | `take_drops`, `title_bar`, `title_file`, `full_screen`, `reduce_motion` | NSWindow and trackpad | Shell drops, system frame, pointer gestures and animation preference |
+| Clipboard | `copy_text`, `paste_text` | Pasteboard | CF_UNICODETEXT with CRLF at the boundary |
+| Playback | `sound_open`, `sound_cut`, `sound_write`, `sound_played`, `sound_tell`, `sound_close` | CoreAudio | WASAPI shared stereo float at 48 kHz. Report frames for the current turn only |
+| MIDI | `midi`, `midi_out` | CoreMIDI | WinMM keyboard, controls and MIDI output |
+| Fonts | `ink_fonts`, `ink_font`, `ink_shape`, `ink_outline`, `boxes` | CoreText | DirectWrite including bundled faces. Positions and outlines in ems |
+| Score data | `ink_glyphs`, `ink_page`, `ink_picture`, `ink_tint`, `ink_drop` | Metal buffers | Retain the same Mark, picture and packed edge formats |
+| Sheets | `ink_ready`, `ink_resize`, `ink_target`, `ink_render`, `ink_settle`, `ink_gpu_us` | Metal textures | Upload external pixels to Blood UI's D3D12 renderer for both score and navigator |
+| Internal | `post`, `midi_send` | HostMsg producer and scheduled MIDI | Preserve the message tags in `mac/post.h` and the payloads in `HostMsg.decode` |
+
+The keyboard already comes through Blood UI. Its Windows backend maps Ctrl to
+`cmd`, Alt to `opt`, and the Windows key to `ctrl`. Keep the generated action
+bindings, translate labels, and test AltGr, text editing, key repeat and menu
+dispatch together. Pen contact should reach the same pointer actions as a mouse.
+Ink in this interface refers to the score renderer.
+
+## Windows files and distribution
+
+* Use an LF checkout as specified by `.gitattributes`. Keep score, job and export
+  bytes independent of console code pages. Test CRLF scripts and Unicode filenames.
+  Convert OS separators at path inputs only. Keep ZIP member names slash-delimited.
+  Account for drive roots, UNC shares, different-case aliases, reparse points,
+  reserved devices, alternate streams and paths longer than 260 characters.
+  Explicit device and verbatim namespaces need separate validation.
+* Keep the verified save in `app/bscore/place.blood`. A unique sibling from
+  `std.sys.AtomicFile` keeps staging on the destination volume even when TEMP is
+  elsewhere. Reopen and verify before sync, close and rename. Blood 0.0.23's
+  Windows rename tries FileRenameInfoEx then MoveFileExW with replace-existing.
+  Use file identity for aliases. Test locked and read-only destinations and
+  recovery of unpacked projects before entrusting originals to this build.
+* Studio settings go under APPDATA/BloodScore. USERPROFILE supplies default
+  document and SoundFont folders. The inherited MuseScore plist, Library folders
+  and Apple-specific preference import have no Windows equivalent here yet.
+  Test redirected Documents and missing environment variables.
+* Ship fonts, assets and sound beside the programs. Mac bundle paths,
+  /Applications and the generated /System/Library font fallbacks in
+  `pkg/draw/text_data.blood` cannot be relied on. Verify non-bundled fonts in
+  CLI exports independently from the Studio font host. MS_BASIC_SF3 overrides
+  the bundled bank. Bundle icons, UTI declarations, signing, notarization and
+  DMG creation in `tools/app.sh` apply to macOS only.
+* Start with an unsigned x64 ZIP and opt-in per-user associations. Signing and
+  installer policy are pending. Never set UserChoice or replace the user's
+  default editor. The shell scripts and MuseScore.app oracle in `tools/` remain
+  on the Mac. Transfer reference outputs alongside the exact input corpus.
