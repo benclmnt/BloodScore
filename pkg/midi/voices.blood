@@ -129,8 +129,20 @@ priv fn TupletSpan.better_grid(t: TupletSpan, g: Group, notes: [Attack], quant: 
 // or its unclaimed attacks fill half steps of a single dense clock. A
 // sustained downbeat that simplifies to the entire span doesn't require
 // a duplicate tuplet when split out (MidiVoice::splitTuplet).
-priv fn mixed_division(t: TupletSpan, fit: TupletFit, groups: [Group], notes: [Attack], quant: Quantization) -> Option<Division> {
-    if fit.chords.len() < 2 || fit.first_slot != 0 || fit.chords[0] != 0 || t.units() != 2 { return .None }
+priv fn mixed_division(t: TupletSpan, fit: TupletFit, groups: [Group], notes: [Attack], plan: Notation, origin: i64, drums: bool) -> Option<Division> {
+    if fit.chords.len() < 2 || t.units() != 2 { return .None }
+    if drums {
+        // shortenDrumNote discards the performed lengths. If the regular
+        // grids would reverse a fill, try the half steps before giving up
+        // the tuplet. All hits must fit in this one drum voice.
+        let previous: i64 = -1
+        let reversed = for g in groups {
+            let on = regular_on(plan, g, notes, origin, 0)
+            if on < previous { break true }
+            previous = on
+        } else { false }
+        if !reversed { return .None }
+    } else if fit.first_slot != 0 || fit.chords[0] != 0 { return .None }
     // Leave an intact regular first half alone: the next search can
     // represent the same off-grid attacks with a smaller tuplet.
     let mid = t.start + t.length / 2
@@ -141,11 +153,11 @@ priv fn mixed_division(t: TupletSpan, fit: TupletFit, groups: [Group], notes: [A
     let end = t.number * t.units()
     for i in 0..groups.len() {
         let g = groups[i]
-        if g.on + g.longest > t.start + t.length + GRID.minimum { return .None }
+        if !drums && g.on + g.longest > t.start + t.length + GRID.minimum { return .None }
         let slot = d.on_slot(g.on)
         if !fit.chords.contains(i) {
-            if !t.better_grid(g, notes, quant) {
-                if fit.chords.len() != t.number.to_u64() { return .None }
+            if !t.better_grid(g, notes, plan.quant) {
+                if drums || fit.chords.len() != t.number.to_u64() { return .None }
                 d.regular |= 1 << i
                 continue
             }
@@ -154,6 +166,7 @@ priv fn mixed_division(t: TupletSpan, fit: TupletFit, groups: [Group], notes: [A
         if slot <= last || slot >= end { return .None }
         last = slot
     }
+    if drums { return .Some(d) }
     if d.regular != 0 {
         if fit.error * 6 > t.length || extra { return .None }
     } else if !extra {
@@ -201,7 +214,9 @@ priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i
         let t = TupletSpan { start, length, number: fit.number, normal }
         if (!drums && fit.chords.len() != count) || !fits_span(t, range, notes, drums, quant) {
             // A later candidate covering every attack without a split wins.
-            if multiple && plan.end <= start && mixed.is_none() { mixed = mixed_division(t, fit, range, notes, quant) }
+            if (drums || multiple && plan.end <= start) && mixed.is_none() {
+                mixed = mixed_division(t, fit, range, notes, plan, origin, drums)
+            }
             continue
         }
         if !drums && plan.end > start {
@@ -381,24 +396,27 @@ priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_
             continue
         }
         let on = regular_on(result, g, notes, sig.tick.to_i64(), 0)
-        if run.limit != i || run.on != on || run.origin != sig.tick {
-            run = RegularRun { on, origin: sig.tick, first: i, base: result.notes.len(), end: result.end }
+        if run.limit != i || run.origin != sig.tick {
+            run = RegularRun { origin: sig.tick, first: i, base: result.notes.len(), end: result.end }
         }
         run.limit = i + 1
-        if run.has_restrike(result.notes, g, notes) {
-            run.separate(mut result, groups[run.first..run.limit], notes, sig)?
+        // A later chord can move back by at most half the coarsest grid.
+        // Keep that window open even when the rounded tick increases.
+        run.advance(groups, result.notes, i, g.on - quant.basic / 2)
+        if run.conflicts(result.notes, on, g, notes) {
+            let conflict = run
+            conflict.advance(groups, result.notes, i, on)
+            conflict.separate(mut result, groups[conflict.first..run.limit], notes, sig, on)?
         } else { append_regular(mut result, g, notes, sig.tick.to_i64(), 0, on) }
         i += 1
     }
     result
 }
 
-// Equal rounded onsets usually make a chord. Two separate strikes of
-// one key cannot share a chord: write_voice would replace the first.
-// Revisit only that run with Quantize::findQuants and its ordered search.
+// Keep the prefix maximum release so revisiting a run with Quantize's
+// ordered search can shorten notes without leaving a stale end time.
 @derive(Copy)
 priv struct RegularRun {
-    on: i64 = -1
     origin: i32 = 0
     first: u64 = 0
     limit: u64 = 0
@@ -406,8 +424,23 @@ priv struct RegularRun {
     end: i64 = 0
 }
 
-priv fn RegularRun.has_restrike(r: RegularRun, written: [Written], g: Group, notes: [Attack]) -> bool {
+priv fn RegularRun.advance(mut r: RegularRun, groups: [Group], written: [Written], limit: u64, before: i64) {
+    while r.first < limit && written[r.base].attack.on < before {
+        let g = groups[r.first]
+        for _ in g.first..g.end {
+            r.end = std.num.max(r.end, written[r.base].attack.off)
+            r.base += 1
+        }
+        r.first += 1
+    }
+}
+
+// Different grids can reverse two attacks. Equal rounded onsets make a
+// chord unless they repeat a key: write_voice would replace the first.
+priv fn RegularRun.conflicts(r: RegularRun, written: [Written], on: i64, g: Group, notes: [Attack]) -> bool {
     for i in r.base..written.len() {
+        if written[i].attack.on > on { return true }
+        if written[i].attack.on < on { continue }
         for j in g.first..g.end {
             if written[i].attack.pitch == notes[j].pitch { return true }
         }
@@ -415,9 +448,9 @@ priv fn RegularRun.has_restrike(r: RegularRun, written: [Written], g: Group, not
     false
 }
 
-priv fn RegularRun.separate(r: RegularRun, mut plan: Notation, groups: [Group], notes: [Attack], sig: ms_score.SigEvent) fails { Error } {
+priv fn RegularRun.separate(r: RegularRun, mut plan: Notation, groups: [Group], notes: [Attack], sig: ms_score.SigEvent, on: i64) fails { Error } {
     let origin = sig.tick.to_i64()
-    let bar = r.on - (r.on - origin) % sig.sig.ticks().to_i64()
+    let bar = on - (on - origin) % sig.sig.ticks().to_i64()
     let lower = bar
     if r.base > 0 { lower = std.num.max(lower, plan.notes[r.base - 1].attack.on + GRID.minimum) }
     if !plan.tuplets.is_empty() {
