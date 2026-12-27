@@ -70,9 +70,6 @@ NUMBER_SIGNS = (range(0xa1, 0xc0), range(0xd7, 0xd8), range(0xf7, 0xf8),
 # script's engine, e.g. Korean rather than Japanese for 가㏈.
 SQUARE_UNITS = range(0x3380, 0x33de)
 CJK_COMPAT = (range(0x3300, 0x3358), range(0x3358, 0x3400))
-ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS,
-               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE, ARROWS, *BOXED, SQUARE_UNITS)
-ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
@@ -83,6 +80,27 @@ COMPAT_JAMO = range(0x3131, 0x318f)
 # Leave ㊗ and ㊙ to the existing emoji text-presentation probe. It
 # registers the downloaded Kaiti face that headless Studio may miss.
 ENCLOSED_CJK = (range(0x3200, 0x3297), range(0x3298, 0x3299), range(0x329a, 0x3300))
+# Only Common labels inherit the surrounding script. Keep the circled
+# numbers in ENCLOSED: their probe must also cover the earlier ①–⑳.
+CJK_LABELS = {script: [c for block in ENCLOSED_CJK for c in block
+                       if unicode_script(c) == script and not any(c in r for r in ENCLOSED)]
+              for script in ('Zyyy', 'Hang', 'Kana')}
+
+
+def contiguous(codes):
+    start = prev = codes[0]
+    for code in codes[1:]:
+        if code != prev + 1:
+            yield range(start, prev + 1)
+            start = code
+        prev = code
+    yield range(start, prev + 1)
+
+
+ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_SIGNS,
+               HEBREW_POINTS, *NUMBER_SIGNS, WEATHER_SIGNS, *ENCLOSED, LETTERLIKE, ARROWS, *BOXED, SQUARE_UNITS,
+               *contiguous(CJK_LABELS['Zyyy']))
+ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 WIDTH_FORMS = range(0xff01, 0xfff0)
 DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
 HEBREW_UI = '.SFHebrew-Regular'
@@ -363,9 +381,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     extra = dict(probe(mscore, primary, MORE_SIGNS, SIGNS))
     # Keep Hangul and katakana out of the Common probe: otherwise the
     # marks between them inherit a different script's fallback list.
-    labels = [c for block in ENCLOSED_CJK for c in block if not any(c in r for r in ENCLOSED)]
-    for script in ('Zyyy', 'Hang', 'Kana'):
-        group = [c for c in labels if unicode_script(c) == script]
+    for group in CJK_LABELS.values():
         for i, row in probe(mscore, primary, [group], ('No', 'So')):
             choices[i].update((c, names) for c, names in row.items() if c in group)
     for block in CJK_COMPAT:
@@ -436,6 +452,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # Korean engine instead, depending on the item's script.
             for i, row in enclosed(letter):
                 rows[i].update(row)
+            # ㈠ in a Korean heading uses Arial Unicode MS, while ㈱
+            # can stay in Gothic Neo. Neither uses the isolated Han face.
+            labels = CJK_LABELS['Zyyy']
+            for i, row in probe(mscore, primary, [[letter], labels], (unicodedata.category(chr(letter)), 'No', 'So')):
+                rows[i].update((c, names) for c, names in row.items() if c in labels)
             for i, row in probe(mscore, primary, [[letter], SQUARE_UNITS], (unicodedata.category(chr(letter)), 'So')):
                 rows[i].update((c, names) for c, names in row.items() if c in SQUARE_UNITS)
         if script in ('GEORGIAN', 'ETHIOPIC'):
