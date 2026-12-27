@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Throws random actions at the studio (offscreen) and reports crashes and hangs, each cut down to the fewest steps.
 
-usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] [--cuts] SCORE...
+usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] [--cuts] [--about THEME] SCORE...
 
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
@@ -11,7 +11,8 @@ each run, and goes from one to the other in the middle of drags. Each run is an 
 seconds apart, and one at a time however many of these scripts run (AGENTS.md, "Go easy on the window server"): prefer --dry, which draws no
 window and doesn't wait, also for a Mac at which nobody is logged in. --worst
 leaves out of an audit how the text of a save differs, as long as the save is not refused. Build app/studio/studio with --symbols for
-names in backtraces; STUDIO names another binary. --cuts saves a few selected ranges as scores of their own after the steps, instead of an audit. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
+names in backtraces; STUDIO names another binary. --cuts saves a few selected ranges as scores of their own after the steps, instead of an audit. --about takes
+only actions that belong together (THEMES: input, time, grace, bars, cells), a few clicks and staves among them. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
 import contextlib
@@ -50,6 +51,28 @@ GOES = ['next-syllable', 'next-word', 'add-melisma', 'next-text-element', 'prev-
         , 'next-beat-TEXT', 'prev-beat-TEXT', 'prev-lyric-verse', 'text-sup', 'advance-4', 'text-b', 'advance-longa', 'action://notation/undo']
 ARROWS = ['pitch-up', 'pitch-down', 'pitch-up-octave', 'pitch-down-octave', 'notation-move-left', 'notation-move-right', 'notation-move-left-quickly'
           , 'notation-move-right-quickly', 'next-handle']
+
+MODES = ['note-input-' + m for m in ['by-note-name', 'by-duration', 'rhythm', 'repitch', 'realtime-auto', 'realtime-manual', 'timewise']] + ['note-input']
+PADS = ['pad-note-' + n for n in ['1', '2', '4', '8', '16', '32']] + ['pad-dot', 'pad-dot2', 'pad-rest']
+TUPLETS = ['duplet', 'triplet', 'quadruplet', 'quintuplet', 'sextuplet', 'septuplet', 'nonuplet']
+ENTER = ['note-' + c for c in 'abcdefg'] + ['chord-c', 'chord-g', 'rest', 'tie', 'chord-tie', 'realtime-advance', 'realtime-advance', 'insert-c', 'interval3', 'interval-5']
+UNDO = ['action://notation/undo', 'action://notation/undo', 'action://notation/redo', 'action://notation/cancel']
+VOICE = ['voice-1', 'voice-2', 'voice-3', 'voice-x12', 'voice-x13', 'voice-assignment-all-in-staff']
+MOVE = ['select-next-chord', 'select-prev-chord', 'select-next-measure', 'select-prev-measure', 'notation-select-all', 'next-element', 'first-element', 'staff/0/0', 'select-end-line', 'notation-move-right', 'notation-move-left']
+TIME = ['time-delete', 'insert-measure', 'append-measure', 'split-measure', 'join-measures', 'action://notation/delete', 'explode', 'implode', 'slash-fill', 'slash-rhythm', 'half-duration', 'double-duration'
+        , 'inc-duration-dotted', 'dec-duration-dotted', 'repeat-sel', 'action://notation/copy', 'action://notation/paste', 'action://notation/cut', 'notation-paste-half', 'notation-paste-double', 'notation-swap', 'reset-groupings', 'toggle-insert-mode', 'full-measure-rest']
+GRACE = ['acciaccatura', 'appoggiatura', 'grace4', 'grace16', 'grace32', 'grace8after', 'grace16after', 'grace-note-bend', 'pre-bend', 'slight-bend', 'standard-bend', 'dive', 'pre-dive', 'dip', 'scoop', 'add-trill', 'add-turn', 'add-mordent']
+LINES = ['add-slur', 'add-hairpin', 'add-hairpin-reverse', 'add-8va', 'add-8vb', 'add-noteline', 'lv', 'tie', 'chord-tie', 'hammer-on-pull-off', 'extend-to-next-note', 'add-fretboard-diagram', 'add-dynamic', 'pitch-up', 'pitch-down', 'pitch-up-octave', 'move-up', 'move-down', 'mirror-note', 'flip', 'string-above', 'string-below', 'transpose-up', 'transpose-down', 'cross-staff-beaming', 'beam-join', 'beam-none', 'fret-3', 'top-staff', 'select-staff-below', 'select-staff-above', 'select-similar', 'select-similar-range']
+BARS = ['insert-measures-at-start-of-score', 'insert-measures-after-selection', 'insert-measure', 'append-measures', 'split-measure', 'join-measures', 'del-empty-measures', 'empty-trailing-measure', 'insert-vbox', 'append-vbox', 'insert-hbox', 'insert-textframe', 'insert-staff-type-change', 'system-break', 'page-break', 'section-break', 'measures-per-system', 'make-into-system', 'toggle-system-lock', 'apply-system-lock', 'move-measure-to-next-system', 'move-measure-to-prev-system', 'toggle-mmrest', 'concert-pitch', 'instrument-change-text', 'change-instrument', 'clef-bass', 'clef-violin', 'repeat-sel', 'time-delete']
+CELLS = [f'cell/{i}/{j}' for i in range(24) for j in range(6)]
+# Actions that meet too rarely among all of them.
+THEMES = {
+    'input': MODES + PADS * 2 + TUPLETS + ENTER * 2 + UNDO + VOICE + MOVE
+    , 'time': PADS + TUPLETS + UNDO + VOICE + MOVE * 2 + TIME * 2
+    , 'grace': PADS[:5] + UNDO + VOICE[:3] + MOVE * 2 + GRACE * 2 + LINES + TIME + ENTER[:7] + ['note-input']
+    , 'bars': UNDO + MOVE * 2 + BARS * 2 + TIME + LINES[:5] + ['triplet', 'pad-note-4', 'note-input', 'note-c']
+    , 'cells': UNDO + MOVE * 3 + CELLS + TIME + BARS
+}
 
 
 def actions(audit):
@@ -110,6 +133,22 @@ def sequence(seed, length, codes, audit):
             out.append(f'alt-click/{r.randrange(300, 900)}/{r.randrange(150, 700)}')
         else:
             out.append(r.choice(codes))
+    return out
+
+
+def about(theme, seed, length, audit):
+    r = random.Random(seed)
+    out = ['parts', 'open-parts', f'tab/{r.randrange(3)}'] if r.random() < .3 else []
+    if audit:
+        out.append('audit-start')
+    for _ in range(length):
+        x = r.random()
+        if x < .08:
+            out.append(f"{r.choice(['click', 'click', 'shift-click'])}/{r.randrange(300, 900)}/{r.randrange(150, 700)}")
+        elif x < .1:
+            out.append(f'staff/{r.randrange(4)}/{r.randrange(5)}')
+        else:
+            out.append(r.choice(THEMES[theme]))
     return out
 
 
@@ -204,6 +243,10 @@ def shrink(score, steps, want, audit):
 def main():
     args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst', '--cuts')]
     audit = '--audit' in sys.argv
+    theme = args.pop(args.index('--about') + 1) if '--about' in args else None
+    args = [a for a in args if a != '--about']
+    if theme and theme not in THEMES:
+        sys.exit(f'no such theme: {theme}')
     # The audit compares a score with itself, and with two the other may be in front at the end.
     if len(args) < 4 or audit and '--pairs' in sys.argv:
         sys.exit(__doc__)
@@ -215,7 +258,7 @@ def main():
     codes = actions(audit)
     found = {}
     for seed in range(first, last):
-        score, steps = scores[seed % len(scores)], sequence(seed, length, codes, audit)
+        score, steps = scores[seed % len(scores)], about(theme, seed, length, audit) if theme else sequence(seed, length, codes, audit)
         score = [score]
         if '--pairs' in sys.argv:
             score.append(scores[(seed * 7 + 1) % len(scores)])
