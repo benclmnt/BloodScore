@@ -259,6 +259,13 @@ reopened archive must tie the fragments continuously from 1/6 to 5/8
 of a whole note after the bar starts. The attack at 5/8 is protected.
 The real-time theme also looks for this position on other staves and bars.
 
+## Holding drum keys
+
+`case realtime 1 0 snare 0 38` advances one beat from a quarter snare
+with keys 0 and 38 held. The drum kit in `pedal-drums.mscx` maps only
+the second of those keys. Check for a single tied snare in either key
+order and a rest with key 0 alone, both in memory and after reopening.
+
 ## Direct commands and staff order
 
 The contract tests read the command dispatcher and the actions used in
