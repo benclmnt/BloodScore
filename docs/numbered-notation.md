@@ -102,7 +102,9 @@ For a choir use `--lyric-track N` on all three commands. Count four tracks per s
 
 On a numbered staff, `--lyrics-check` shows the printed degree, accidental strokes and octave dots of the first untied note in each chord. For example, A4 through D5 in A minor with movable do on A appear as `1 2 3 4`. With do on C the same notes appear as `6 7 1^ 2^`.
 
-For an `.angka` draft, the checker reports each misaligned lyric row in source order, up to the first unreadable music line. If several verses disagree with the same bar, check the digits, ties and rests before changing the words. A rejected row can leave a hold at the start of the next row uncertain. Run the check again after correcting the draft to verify those holds and get the note chart.
+For an `.angka` draft, the checker reports misaligned rows in source order. If several verses disagree with the same bar, check the digits, ties and rests before changing the words. A tie requires the same digit, accidental and octave at both ends. If they differ, the checker shows both marks and defers the lyric count in the bar where the tie ends.
+
+Keep an unreadable beat in a working draft as `?`, or a whole missing bar as `| ? |`. The check fails and resumes at the next bar. It skips lyric counts in the damaged bar and, if the next bar begins with a note, in that bar too. A hidden tie could change the count. Run the check again after correcting the draft to verify holds across those bars and get the note chart.
 
 The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format. A changed verse uses plain text. Keep a copy of the original for rich text and other notation beyond the lyric syntax.
 

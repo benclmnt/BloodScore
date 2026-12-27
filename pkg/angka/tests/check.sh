@@ -67,6 +67,22 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# A suspected high dot at the end of a tie takes priority over the
+# resulting slot count. The next independent row is still checked.
+sed -e 's/^| 5 4\//| 5^ 4\//' -e 's/de-ngan ri-/ki de-ngan ri-/' \
+    -e 's/^w1: ang$/w1: a-ng/' "$tmp/pagi.angka" > "$tmp/tie.angka"
+status=0
+"$bin" --lyrics-check "$tmp/tie.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'tie.angka:' "$tmp/diagnostic")" -eq 2
+grep -Fq 'tie.angka:16:3: bar 5: tie from 5 in bar 4 to 5^' "$tmp/diagnostic"
+grep -Fq 'tie.angka:19:7: bar 6, verse 1: 1 sung notes, 2 slots' "$tmp/diagnostic"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/tie.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A marking outside the transcription format must survive in the native
 # score. Do not overwrite a transcription with a lossy approximation.
 "$bin" -o "$tmp/original.mscx" "$root/pkg/angka/tests/pagi.angka"

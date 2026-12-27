@@ -27,6 +27,8 @@ diff -u hymn.angka check.angka
 
 Group the `--lyrics-check` diagnostics by bar. If both verses have one more syllable than sung notes, first look for a missed attack or a spurious tie in that bar. Compare each row with the source before inserting a skip or hold. Rerun the check after fixing the rows, including any holds crossing into the next bar. Never use force to pass a damaged bar.
 
+For a tie mismatch, compare both printed digits, their octave dots and their accidental strokes. Check whether the arc is a slur. For example, `2~` followed by `2^` could indicate a missed dot, an extra dot or a misread arc. The checker defers the lyrics in the bar where the tie ends. Resolve the arc from the page before editing any syllables.
+
 If glare hides a beat, keep its position in a working draft with `?`, for example `| 1 ? [23] 4 |`. Use `| ? |` for a whole hidden bar. Run `bscore --lyrics-check draft.angka` to find independent errors farther down the page. The check fails on each gap and resumes at the next bar line. It defers the lyrics of the damaged bar and of a following bar starting with a note, since a tie might enter that note. A following rest rules out that tie. After reading the missing marks from a clearer photo, check the entire draft again before rendering.
 
 Rerender and inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a high dot touching the arc.
