@@ -103,7 +103,8 @@ ITEM_GROUPS = (MUSIC_SIGNS, SPACES, *DIACRITICS, DIGITS, ARABIC_VOWELS, *ASCII_S
 ITEM_SYMBOLS = tuple(c for group in ITEM_GROUPS for c in group)
 WIDTH_FORMS = range(0xff01, 0xfff0)
 DENSE_BLOCKS = {'han': range(0x4e00, 0xa000), 'hangul': range(0xac00, 0xd7a4)}
-HAN_PLANES = range(0x20000, 0x40000)
+# Kangxi radicals, compatibility ideographs and the supplementary Han planes.
+SPARSE_HAN = (range(0x2f00, 0x2fd6), range(0xf900, 0xfb00), range(0x20000, 0x40000))
 HEBREW_UI = '.SFHebrew-Regular'
 ARABIC_UI = '.SFArabic-Regular'
 KOREAN_UI = '.AppleKoreanFont-Regular'
@@ -538,7 +539,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             name, = {n for c, names in row.items() if c in samples for n in names}
             dense[script][name].append(i)
             selected[name].update(block)
-    # Unlike the dense BMP block, supplementary Han is sparse. Probe
+    # Unlike the main unified block, supplementary Han is sparse. Probe
     # one supplementary scalar per PDF: 𠀾 finds the first face, 𠀡 the
     # Hong Kong fallback where PingFang SC has a hole, and 𠔿 the
     # Japanese fallback. Songti covers the first two but not 𠮷.
@@ -548,6 +549,20 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             name, = row[code]
             if name not in han_chains[i]:
                 han_chains[i].append(name)
+    supplementary = {name for chain in han_chains.values() for name in chain}
+    # The same cascade covers compatibility ideographs. In serif text
+    # Songti has 﨑 and Mincho has 神, but neither has the Korean 羅.
+    # Probe that last engine separately: PingFang already covers it,
+    # and the music text faces can map the whole block to blank glyphs.
+    serif = {i: primary[i] for i, chain in han_chains.items() if chain[0].startswith('STSongti-')}
+    for i, row in probe(mscore, serif, ([0xf90f],), ('Lo',)):
+        name, = row[0xf90f]
+        han_chains[i].append(name)
+    # A script face can use Kaiti instead of Songti in the BMP only.
+    for name, keys in dense['han'].items():
+        for i in keys:
+            if name != han_chains[i][0]:
+                han_chains[i].insert(0, name)
     han_coverage = {name: set() for chain in han_chains.values() for name in chain}
     # A missing family uses the script UI face and its own cascade for
     # Common characters. Start each probe with a strong letter; requesting
@@ -676,7 +691,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         # CFF and units-per-em differ from the public collection members.
         name = UI_NAMES.get(name, name)
         if name in han_coverage:
-            han_coverage[name].update(c for c in font.getBestCmap() if c in HAN_PLANES)
+            blocks = SPARSE_HAN if name in supplementary else SPARSE_HAN[:-1]
+            han_coverage[name].update(c for c in font.getBestCmap() if any(c in block for block in blocks))
         if name in legacy and name.startswith('STSongti-SC-'):
             # Only the bold member draws U+E72D–E733. Leave empty
             # glyphs to spacing_index and exclude the Fxxx ligatures.
@@ -870,8 +886,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             if name in index:
                 lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
         lines += ['        _ => 0', '    }', '}']
-    lines += [f'priv fn han_plane(code: u32) -> bool {{ code >= {hex(HAN_PLANES.start)} && code < {hex(HAN_PLANES.stop)} }}',
-              'priv fn supplementary_han(primary: u8, code: u32) -> (u8, u16) {', '    match primary {']
+    sparse = ' || '.join(f'(code >= {hex(r.start)} && code < {hex(r.stop)})' for r in SPARSE_HAN)
+    lines += [f'priv fn sparse_han(code: u32) -> bool {{ {sparse} }}',
+              'priv fn han_fallback(primary: u8, code: u32) -> (u8, u16) {', '    match primary {']
     for chain, keys in han_rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + ' => {')
         for name in chain[:-1]:
