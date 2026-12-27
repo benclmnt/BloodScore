@@ -30,11 +30,11 @@ Save the following example as wind.bstext.
     w1: blows |
     2.2.1 A3/2 G3/2
 
-Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests.
+Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests. To change time signature, put a line like `meter 3/4` before the first row of the new bar.
 
 - Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Tie to the same pitch with a trailing ~. Place !mf before a note or append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
-- Put one w1: line per bar under its voice. Use w2: for verse two. Give one slot per sung chord, skipping rests and tied continuations. A hyphen splits syllables, _ holds one more attack, * leaves one blank and ~ joins words on one attack. End with |. Keep split words and holds within a bar.
-- Use a richer input format when the page needs tuplets, changing meter, slurs or pickups. Preserve uncertain readings as questions for the user.
+- Put one w1: line per bar under its voice. Use w2: for verse two. Give one slot per sung chord, skipping rests and tied continuations. A hyphen splits syllables, _ holds one more attack, * leaves one blank and ~ joins words on one attack. End with |. For a word across two bars, end the first line with `Win- |` and start the next with `w1: ter`. A leading _ continues the previous sung syllable in that voice and verse.
+- Use a richer input format when the page needs tuplets, slurs or pickups. Preserve uncertain readings as questions for the user.
 
 ## Verify and fix
 

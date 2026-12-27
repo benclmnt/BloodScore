@@ -17,6 +17,6 @@ Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof
 
 ## Input limits
 
-The compact format handles regular bars, one staff per declared part, up to four voices, and a fixed key, meter and tempo. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The initial ABC reader accepts one melody in C with explicit L:1/4 or L:1/8, integer note lengths, rests, ties and optional w: lyrics with bar checkpoints. It rejects unsupported tokens.
+The compact format handles regular bars, one staff per declared part, up to four voices, and a fixed key and tempo. A new meter line before the first row of a bar changes its time signature for every staff. A word or hold can continue on a later bar in the same voice and verse. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The initial ABC reader accepts one melody in C with explicit L:1/4 or L:1/8, integer note lengths, rests, ties and optional w: lyrics with bar checkpoints. It rejects unsupported tokens.
 
 Check flags structural issues and likely transcription errors. Vocal ranges are approximate. A missing syllable in an existing score may be an intentional skip. Compare the lyric chart with the page. Keep a separate source and verify the reopened project.
