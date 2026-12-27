@@ -52,16 +52,42 @@ fn tonic(name: str) -> i32 {
     ms_score.KEY_INVALID
 }
 
-priv fn read_beat(text: str, mut pos: u64, size: i32, scale: ms_score.NumberedScale, mut bar: Bar) fails { Problem } {
+// At a gap the preceding note may have a tie, no tie or be a rest.
+// The next visible digit (including zero) settles the outgoing state.
+@derive(Copy)
+priv enum TieState { Unknown, Clear, Open(Tone, u64) }
+
+priv struct BeatReader {
+    number: u64
+    scale: ms_score.NumberedScale
+    pending: TieState
+    gap: bool = false
+}
+
+priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, mut bar: Bar, mut issues: Vec<Problem>) fails { Problem } {
     let column = pos + 1
     let line = bar.line
     if pos >= text.len() { fail problem(line, column, "missing digit") }
     if text.byte(pos) == '[' {
         if size < 2 { fail problem(line, column, "too many duration lines") }
         pos += 1
-        read_beat(text, mut pos, size / 2, scale, mut bar)?
-        read_beat(text, mut pos, size / 2, scale, mut bar)?
+        r.read(text, mut pos, size / 2, mut bar, mut issues)?
+        r.read(text, mut pos, size / 2, mut bar, mut issues)?
         if pos >= text.len() || text.byte(pos) != ']' { fail problem(line, pos + 1, "expected ] after two subdivisions") }
+        pos += 1
+        return
+    }
+    if text.byte(pos) == '?' {
+        // End the visible run here, even inside nested duration lines.
+        // A gap fills just this slot and never produces a tone.
+        let _ = r.check_ties(mut bar, mut issues)
+        let beat = bar.length / BEAT + 1
+        let part = if size == BEAT { "" } else { ", subdivision ${bar.length % BEAT / size + 1}/${BEAT / size}" }
+        issues.push(problem(line, column, "bar ${r.number}: expected music at beat $beat$part, found ?"))
+        r.pending = .Unknown
+        r.gap = true
+        bar.tones.clear()
+        bar.length += size
         pos += 1
         return
     }
@@ -94,11 +120,11 @@ priv fn read_beat(text: str, mut pos: u64, size: i32, scale: ms_score.NumberedSc
         if octave == '^' || octave == '_' {
             while pos < text.len() && text.byte(pos) == octave {
                 mark.octave += if octave == '^' { 1 } else { -1 }
-                if scale.resolve(mark).is_none() { fail problem(line, pos + 1, "octave outside the score range") }
+                if r.scale.resolve(mark).is_none() { fail problem(line, pos + 1, "octave outside the score range") }
                 pos += 1
             }
         }
-        let .Some((pitch, tpc)) = scale.resolve(mark) else { fail problem(line, column, "pitch outside the score range") }
+        let .Some((pitch, tpc)) = r.scale.resolve(mark) else { fail problem(line, column, "pitch outside the score range") }
         t.pitch = pitch
         t.tpc = tpc
         if pos < text.len() && text.byte(pos) == ')' {
@@ -118,18 +144,12 @@ priv fn read_beat(text: str, mut pos: u64, size: i32, scale: ms_score.NumberedSc
     bar.length += size
 }
 
-// At a gap the preceding note may have a tie, no tie or be a rest.
-// The next visible digit (including zero) settles the outgoing state.
-@derive(Copy)
-priv enum TieState { Unknown, Clear, Open(Tone, u64) }
-
 // Only a complete bar can reach the hymn. The flag says whether the
 // attack count is known well enough to check this bar's lyric rows.
 priv fn read_bar(text: str, line: u64, key: i32, beats: i32, refrain: bool, number: u64,
                  mut pending: TieState, mut issues: Vec<Problem>) -> Option<(Bar, bool)> fails { Problem } {
-    let scale = ms_score.NumberedScale.new(key, false)
+    let reader = BeatReader { number, scale: ms_score.NumberedScale.new(key, false), pending }
     let b = Bar { line, refrain, repeat: text.starts_with("|:"), end_repeat: text.ends_with(":|") }
-    let gap = false
     let pos: u64 = if b.repeat { 2 } else { 1 }
     while pos < text.len() {
         if text.byte(pos) != ' ' { fail problem(line, pos + 1, "separate beats with a space") }
@@ -137,22 +157,13 @@ priv fn read_bar(text: str, line: u64, key: i32, beats: i32, refrain: bool, numb
         if pos == text.len() { break }
         if text[pos..] == "|" || text[pos..] == ":|" {
             if b.length == 0 { fail problem(line, pos + 1, "empty bar") }
-            let known = b.check_ties(key, number, mut pending, mut issues)
-            if gap { return .None }
+            let known = reader.check_ties(mut b, mut issues)
+            pending = reader.pending
+            if reader.gap { return .None }
             return .Some((move b, known))
         }
         if b.length >= beats * BEAT { fail problem(line, pos + 1, "too many beats in the bar") }
-        if text.byte(pos) == '?' && pos + 1 < text.len() && text.byte(pos + 1) == ' ' {
-            let _ = b.check_ties(key, number, mut pending, mut issues)
-            issues.push(problem(line, pos + 1, "bar $number: expected music at beat ${b.length / BEAT + 1}, found ?"))
-            pending = .Unknown
-            gap = true
-            b.tones.clear()
-            b.length += BEAT
-            pos += 1
-            continue
-        }
-        read_beat(text, mut pos, BEAT, scale, mut b)?
+        reader.read(text, mut pos, BEAT, mut b, mut issues)?
     }
     fail problem(line, pos + 1, "missing closing bar line")
 }
@@ -176,27 +187,28 @@ priv fn can_hold(previous: [Bar], verse: u64, resumed: bool) -> bool {
     resumed
 }
 
-priv fn Tone.digit(t: Tone, key: i32) -> str {
+priv fn Tone.digit(t: Tone, scale: ms_score.NumberedScale) -> str {
     if t.pitch < 0 { return "0" }
-    digit_text(ms_score.NumberedScale.new(key, false).mark(t.pitch, t.tpc))
+    digit_text(scale.mark(t.pitch, t.tpc))
 }
 
 // Only a matching tie can remove an attack. If the marks disagree,
 // report both ends before checking any syllable counts for this bar.
-priv fn Bar.check_ties(mut b: Bar, key: i32, number: u64, mut pending: TieState, mut issues: Vec<Problem>) -> bool {
+priv fn BeatReader.check_ties(mut r: BeatReader, mut b: Bar, mut issues: Vec<Problem>) -> bool {
+    let number = r.number
     let valid = true
     for t in mut b.tones {
-        if pending is .Unknown && t.pitch >= 0 { valid = false }
-        if pending is .Open(from, _) {
+        if r.pending is .Unknown && t.pitch >= 0 { valid = false }
+        if r.pending is .Open(from, _) {
             if from.pitch == t.pitch && from.tpc == t.tpc {
                 t.tied = true
             } else {
                 let source = if t.at == 0 { number - 1 } else { number }
-                issues.push(problem(b.line, t.column, "bar $number: tie from ${from.digit(key)} in bar $source to ${t.digit(key)} must join the same written pitch"))
+                issues.push(problem(b.line, t.column, "bar $number: tie from ${from.digit(r.scale)} in bar $source to ${t.digit(r.scale)} must join the same written pitch"))
                 valid = false
             }
         }
-        pending = if t.tie { .Open(t, b.line) } else { .Clear }
+        r.pending = if t.tie { .Open(t, b.line) } else { .Clear }
     }
     valid
 }
@@ -284,7 +296,8 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
         } else { fail problem(line, 1, "unexpected line or duplicate header") }
     }
     if pending is .Open(t, source_line) {
-        issues.push(problem(source_line, t.column, "bar $number: unfinished tie from ${t.digit(h.key)}"))
+        let scale = ms_score.NumberedScale.new(h.key, false)
+        issues.push(problem(source_line, t.column, "bar $number: unfinished tie from ${t.digit(scale)}"))
     }
     if number == 0 || refrain { fail problem(line + 1, 1, "missing music") }
     h
@@ -405,4 +418,29 @@ test "angka keeps an outgoing tie unknown through continuation dots only" {
     assert errors.issues.len() == 3
     assert errors.issues[0].line == 3 && errors.issues[1].line == 6
     assert errors.issues[2].message.starts_with("bar 4, verse 1: 3 sung notes, 4 slots")
+}
+
+test "angka checks both sides of gaps under shared duration lines" {
+    let text = "do = c\n2/4\n| 1 [?[32~]] |\nw1: omitted\n| 2^ 3 |\n| [[1~2][?4]] [??] |\n| 6 7 |\nw1: la\n"
+    let .Err(errors) = try decode(text) else { return assert false }
+    assert errors.issues.len() == 6
+    for (i, line, col, reason) in [(0u64, 3u64, 6u64, "bar 1: expected music at beat 2, subdivision 1/2"),
+                                  (1, 5, 3, "bar 2: tie from 2 in bar 1 to 2^"),
+                                  (2, 6, 7, "bar 3: tie from 1 in bar 3 to 2"),
+                                  (3, 6, 10, "bar 3: expected music at beat 1, subdivision 3/4"),
+                                  (4, 6, 16, "bar 3: expected music at beat 2, subdivision 1/2"),
+                                  (5, 6, 17, "bar 3: expected music at beat 2, subdivision 2/2")] {
+        let e = errors.issues[i]
+        assert e.line == line && e.column == col && e.message.starts_with(reason)
+    }
+}
+
+test "angka carries a hidden subdivision through dots until the next visible digit" {
+    for (group, count) in [("[1[?.]]", 1u64), ("[[1?].]", 1), ("[1?]", 1), ("[?[.0]]", 2), ("[?[.2]]", 2)] {
+        let text = "do = f\n2/4\n| $group . |\n| 2 3 |\nw1: la\n"
+        let .Err(errors) = try decode(text) else { return assert false }
+        assert errors.issues.len() == count
+        assert errors.issues[0].message.starts_with("bar 1: expected music at beat 1, subdivision")
+        if count == 2 { assert errors.issues[1].message.starts_with("bar 2, verse 1: 2 sung notes") }
+    }
 }

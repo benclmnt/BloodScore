@@ -84,6 +84,24 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# A missing sixteenth leaves the other end of the beat legible. The
+# visible tie still reaches bar 2. A rest after a gap settles bar 4.
+printf 'do = c\n2 ketuk\n| 1 [3[?2~]] |\n| 2^ 3 |\n| 4 [?0] |\n| 6 7 |\nw1: la\n' > "$tmp/slots.angka"
+status=0
+"$bin" --lyrics-check "$tmp/slots.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'slots.angka:' "$tmp/diagnostic")" -eq 4
+grep -Fq 'slots.angka:3:8: bar 1: expected music at beat 2, subdivision 3/4' "$tmp/diagnostic"
+grep -Fq 'slots.angka:4:3: bar 2: tie from 2 in bar 1 to 2^' "$tmp/diagnostic"
+grep -Fq 'slots.angka:5:6: bar 3: expected music at beat 2, subdivision 1/2' "$tmp/diagnostic"
+grep -Fq 'slots.angka:7:5: bar 4, verse 1: 2 sung notes, 1 slots' "$tmp/diagnostic"
+sed 's/\[23\]/[?3]/' "$tmp/senja.angka" > "$tmp/slots.angka"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/slots.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A suspected high dot at the end of a tie takes priority over the
 # resulting slot count. The next independent row is still checked.
 sed -e 's/^| 5 4\//| 5^ 4\//' -e 's/de-ngan ri-/ki de-ngan ri-/' \

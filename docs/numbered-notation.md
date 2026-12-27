@@ -104,7 +104,9 @@ On a numbered staff, `--lyrics-check` shows the printed degree, accidental strok
 
 For an `.angka` draft, the checker reports misaligned rows in source order. If several verses disagree with the same bar, check the digits, ties and rests before changing the words. A tie requires the same digit, accidental and octave at both ends. If they differ, the checker shows both marks and defers the lyric count in the bar where the tie ends.
 
-Use `?` for each unreadable beat in a working draft, or `| ? |` for a whole missing bar. The check fails and skips the damaged bar's lyric count. It still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. The checker defers that count if the bar starts with a note. A rest rules out the tie. Fill the gaps and check again to verify holds across those bars and get the note chart.
+Use `?` for an unreadable slot in a working draft. Keep the duration lines you can see. In `[3[?2~]]` the gap covers the third sixteenth of the beat, and the final 2 still starts a tie. Use a bare `?` for an unreadable beat or `| ? |` for a whole missing bar.
+
+The check fails and skips the damaged bar's lyric count. It still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. The checker defers that count if the bar starts with a note. A rest rules out the tie. Fill the gaps and check again to verify holds across those bars and get the note chart.
 
 The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format. A changed verse uses plain text. Keep a copy of the original for rich text and other notation beyond the lyric syntax.
 
