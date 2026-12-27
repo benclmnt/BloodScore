@@ -93,8 +93,19 @@ as Studio and checks playback from the file reopened at the destination.
 A refusal must leave the destination absent.
 
 The comparison follows the playing member of each selected link group.
-It matches sustain events by part and instrument lane, so dropping an
-earlier instrument can change the MIDI channel without changing the result.
+It compares sustain intervals by part, instrument lane and sound layer.
+A held pedal starts again at the left edge of a cut and lifts at the
+right edge. Dropping an earlier part can renumber the MIDI channels.
+
+The SoundFont check follows the expression controller (CC11) on each
+sounding lane. When several voices set a level on the same tick, the
+last value reaches the instrument. A silent voice can therefore change
+the volume of every remaining note. The check includes the level at
+entry and changes during held notes.
+
+The selection theme also samples both sides of a barline crossed by
+a pedal, hairpin or octave line. Other scripts keep a secondary voice
+that has notes while omitting the voice that usually carries these marks.
 
 
 ## Filing verified failures

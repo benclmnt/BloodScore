@@ -4,11 +4,11 @@ namespace edittest
 // A staff range can leave just one member of a linked group. Listen to
 // its original playing staff once, even when that staff wasn't selected.
 // Track identities are local to the cut and stable across a new allocation
-// of MIDI channels. Sustain is shared by all staves of the same part.
+// of MIDI channels. Sustain and expression are shared by all staves of the same part.
 @derive(Copy)
 priv struct Destination {
     notes: u64 = std.u64.MAX
-    pedal: u64 = std.u64.MAX
+    part: u64 = std.u64.MAX
     base: u64 = 0
 }
 
@@ -26,7 +26,7 @@ priv fn destinations(s: ms_score.Score, cut: ms_mscx.Cut) -> Vec<Destination> {
         let limit = p.staff + p.staves
         for i in p.staff..limit {
             routes[i].base = base
-            if start < end && start < limit { routes[i].pedal = start - cut.staff }
+            if start < end && start < limit { routes[i].part = start - cut.staff }
         }
         base += p.midi_channels()
     }
@@ -38,17 +38,61 @@ priv struct Sound {
     track: u64
     lane: i64
     kind: u8
+    layer: u16 = 0
+    tuning: u8 = 0
     tick: i64
     pitch: u8
     velocity: u8
     micros: i64
 }
 
+priv fn Sound.describe(e: Sound) -> str {
+    "${e.kind}/${e.track}/${e.lane}/${e.layer}/${e.tick}/${e.pitch}/${e.tuning}/${e.velocity}/${e.micros}"
+}
+
+// Read the actual CC11 stream from the SoundFont renderer. Every voice
+// can send a level, even one with no notes. The last send at a shared
+// tick wins before the next attack. Include the level at entry and
+// changes during held notes, even when the note velocities never change.
+priv fn expression(file: ms_midi.File, routes: [Destination], from: i64, to: i64, ticks: i64,
+    timeline: ms_score.RepeatList, tempo: ms_score.TempoMap, offset: f64, mut out: Vec<Sound>) {
+    let playing: Set<u16> = Set.new()
+    for track in file.tracks {
+        for e in track.events {
+            if e.note_on() && e.origin.to_i64() >= from && e.origin.to_i64() < to { let _ = playing.insert(e.lane) }
+        }
+    }
+    let points: Vec<Sound> = []
+    for i in 0..file.tracks.len() {
+        let route = routes[i]
+        if route.part == std.u64.MAX { continue }
+        for e in file.tracks[i].events {
+            if e.tick >= to { break }
+            if e.kind() != 0xb0 || e.a != 11 || !playing.contains(e.lane) { continue }
+            let slot = file.patches[e.lane.to_u64()].source ?? e.lane
+            let layer = file.layers[e.lane.to_u64()]
+            let tick = std.num.max(from, e.tick)
+            let micros = ((timeline.seconds(tempo, tick.to_i32()) + offset) * 1000000.0).to_i64()
+            points.push(Sound { track: route.part, lane: slot.to_i64() - route.base.to_i64(), layer,
+                kind: 0xb0, tick: ticks + tick - from, pitch: 11, velocity: e.b, micros })
+        }
+    }
+    points.sort_by { a, b => a.track.cmp(b.track).then(a.lane.cmp(b.lane)).then(a.layer.cmp(b.layer)).then(a.tick.cmp(b.tick)) }
+    let value = ms_synth.NATURAL_EXPRESSION
+    for i in 0..points.len() {
+        let e = points[i]
+        let more = i + 1 < points.len() && e.track == points[i + 1].track && e.lane == points[i + 1].lane && e.layer == points[i + 1].layer
+        if more && e.tick == points[i + 1].tick { continue }
+        if e.velocity != value { out.push(e) }
+        value = if more { e.velocity } else { ms_synth.NATURAL_EXPRESSION }
+    }
+}
+
 // Keep all visits to the written interval in playback order, skipping
 // the time spent outside it. Use the soundfont timeline before MIDI
 // pause bars are inserted, so inherited tempo affects the comparison.
 priv fn sounds(s: ms_score.Score, first: i32, until: i32, synth: bool, cut: ms_mscx.Cut) -> Vec<Sound> fails { ms_midi.Error } {
-    let (file, timeline) = ms_midi.render_timed(s, ms_midi.Options { soundfont: synth, voices: cut.voices })?
+    let (file, timeline) = ms_midi.render_timed(s, ms_midi.Options { soundfont: synth, voices: cut.voices, staff: cut.staff, staff_end: cut.staff_end })?
     let routes = destinations(s, cut)
     let out: Vec<Sound> = []
     let (ticks, elapsed) = (0i64, 0.0f64)
@@ -59,23 +103,45 @@ priv fn sounds(s: ms_score.Score, first: i32, until: i32, synth: bool, cut: ms_m
         let from = run.utick + (a - run.tick)
         let to = from + (b - a)
         let start = timeline.seconds(s.tempo, from)
+        if synth { expression(file, routes, from.to_i64(), to.to_i64(), ticks, timeline, s.tempo, elapsed - start, mut out) }
         for i in 0..file.tracks.len() {
             let route = routes[i]
-            if route.notes == std.u64.MAX && route.pedal == std.u64.MAX { continue }
+            if route.notes == std.u64.MAX && route.part == std.u64.MAX { continue }
+            let held: Map<u16, ms_midi.Event> = Map.new()
             for event in file.tracks[i].events {
+                // A pedal already down at entry needs a fresh press, and
+                // a pedal still down at exit lifts at the final barline.
+                // Pair before filtering. A cut can contain neither endpoint.
+                if event.kind() == 0xb0 && event.a == 64 {
+                    if route.part == std.u64.MAX { continue }
+                    if event.b != 0 { held.insert(event.lane, event); continue }
+                    let .Some(press) = held.remove(event.lane) else { continue }
+                    // The compatibility renderer presses two ticks after
+                    // the line starts. SoundFont presses at the line.
+                    let down = std.num.max(press.tick, from.to_i64() + (if synth { 0 } else { 2 }))
+                    let up = std.num.min(event.tick, to.to_i64())
+                    if down >= up { continue }
+                    let slot = if synth { file.patches[event.lane.to_u64()].source ?? event.lane } else { event.lane }
+                    let layer = if synth { file.layers[event.lane.to_u64()] } else { 0u16 }
+                    for tick in [down, up] {
+                        let seconds = elapsed + (timeline.seconds(s.tempo, tick.to_i32()) - start)
+                        out.push(Sound { track: route.part, lane: slot.to_i64() - route.base.to_i64(), layer,
+                            kind: 0xb0, tick: ticks + tick - from.to_i64(), pitch: 64,
+                            velocity: if tick == down { press.b } else { 0 }, micros: (seconds * 1000000.0).to_i64() })
+                    }
+                    continue
+                }
                 // Releases can coincide with the next attack, and grace
                 // notes may precede the bar. Keep the entire gesture of
                 // each selected chord, identified by its unrolled origin.
-                let control = !synth && event.kind() == 0xb0 && (event.a == 64 || event.a == 11)
-                if !control && !event.note_on() && !event.note_off() { continue }
-                let pedal = control && event.a == 64
-                let track = if pedal { route.pedal } else { route.notes }
-                if track == std.u64.MAX { continue }
-                let lane = if pedal { event.lane.to_i64() - route.base.to_i64() } else { 0 }
-                let origin = if synth { event.origin.to_i64() } else { event.tick }
+                let note = event.note_on() || event.note_off()
+                let control = event.kind() == 0xb0 && (event.a == 1 || event.a == 2 || event.a == 4 || event.a == 66 || !synth && event.a == 11)
+                if route.notes == std.u64.MAX || !note && !control && event.kind() != 0xe0 { continue }
+                let origin = if synth && note { event.origin.to_i64() } else { event.tick }
                 if origin < from.to_i64() || origin >= to.to_i64() { continue }
                 let micros = event.score_timestamp(timeline, s.tempo)? + ((elapsed - start) * 1000000.0).to_i64()
-                out.push(Sound { track, lane, kind: if control { 1 } else { 0 }, tick: ticks + event.tick - from.to_i64(),
+                out.push(Sound { track: route.notes, lane: 0, kind: event.kind(), tuning: event.tuning,
+                    tick: ticks + event.tick - from.to_i64(),
                     pitch: event.a, velocity: if event.note_off() { 0 } else { event.b }, micros })
             }
         }
@@ -184,8 +250,10 @@ fn compare_selection(s: ms_score.Score, cut: ms_mscx.Cut, back: ms_score.Score) 
         if x.len() != y.len() { return "selection MIDI count ${x.len()} to ${y.len()}" }
         for i in 0..x.len() {
             let (p, q) = (x[i], y[i])
-            if p.kind != q.kind || p.track != q.track || p.lane != q.lane || p.tick != q.tick || p.pitch != q.pitch || p.velocity != q.velocity ||
-                p.micros > q.micros + 2 || q.micros > p.micros + 2 { return "selection MIDI event $i: track/lane/tick/pitch/velocity/us ${p.track}/${p.lane}/${p.tick}/${p.pitch}/${p.velocity}/${p.micros} to ${q.track}/${q.lane}/${q.tick}/${q.pitch}/${q.velocity}/${q.micros}" }
+            let same_time = Sound { micros: p.micros, ..q }
+            if p != same_time || p.micros > q.micros + 2 || q.micros > p.micros + 2 {
+                return "selection MIDI event $i: kind/track/lane/layer/tick/pitch/tuning/velocity/us ${p.describe()} to ${q.describe()}"
+            }
         }
     }
     ""
