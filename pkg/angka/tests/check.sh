@@ -67,6 +67,23 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# A visible last note settles the next attack even after a missing beat.
+# A partial reading must never become a score or replace a saved file.
+printf 'do = c\n4 ketuk\n| 1 ? [23] 4 |\nw1: da\n| 2 3 4 5 |\nw1: da\n| ? 2 3 4~ |\n| 4^ 2 3 4 |\nw1: da\n' > "$tmp/partial.angka"
+status=0
+"$bin" --lyrics-check "$tmp/partial.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'partial.angka:' "$tmp/diagnostic")" -eq 4
+grep -Fq 'partial.angka:3:5: bar 1: expected music at beat 2' "$tmp/diagnostic"
+grep -Fq 'partial.angka:6:5: bar 2, verse 1: 4 sung notes, 1 slots' "$tmp/diagnostic"
+grep -Fq 'partial.angka:7:3: bar 3: expected music at beat 1' "$tmp/diagnostic"
+grep -Fq 'partial.angka:8:3: bar 4: tie from 4 in bar 3 to 4^' "$tmp/diagnostic"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/partial.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A suspected high dot at the end of a tie takes priority over the
 # resulting slot count. The next independent row is still checked.
 sed -e 's/^| 5 4\//| 5^ 4\//' -e 's/de-ngan ri-/ki de-ngan ri-/' \
