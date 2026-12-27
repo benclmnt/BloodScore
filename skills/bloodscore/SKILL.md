@@ -32,7 +32,8 @@ Save the following example as wind.bstext.
 
 Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests. To change time signature, put a line like `meter 3/4` before the first row of the new bar.
 
-- Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Tie to the same pitch with a trailing ~. Place !mf before a note or append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
+- Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Tie to the same pitch with a trailing ~. Append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
+- Put dynamics before the note or rest where they start. They apply only to that voice. For example, `1.1.1 !p C5/1` and `1.1.2 !f G4/1` give the upper and lower voices different levels. Write !mf on both rows if both sing mezzo forte.
 - Put one w1: line per bar under its voice. Use w2: for verse two. Give one slot per sung chord, skipping rests and tied continuations. A hyphen splits syllables, _ holds one more attack, * leaves one blank and ~ joins words on one attack. End with |. For a word across two bars, end the first line with `Win- |` and start the next with `w1: ter`. A leading _ continues the previous sung syllable in that voice and verse.
 - Use a richer input format when the page needs tuplets, slurs or pickups. Preserve uncertain readings as questions for the user.
 

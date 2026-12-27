@@ -70,6 +70,13 @@ test "$code" = 1
 grep -q '"line":3,"column":12,"severity":"warning".*beat 2.*accidental' "$work/odd"
 sed 's/B#4/Bb4/' "$work/odd.bstext" > "$work/scale.bstext"
 "$b" check "$work/scale.bstext" --json
+# Compare to the original rows. Both inputs to --diff pass through import.
+printf 'part SA\n1.1.1 !p C5/1\n1.1.2 !f G4/1\n' > "$work/voices.bstext"
+"$b" check "$work/voices.bstext" --json
+"$b" -o "$work/voices.mscz" "$work/voices.bstext"
+"$b" --text "$work/voices.mscz" > "$work/voices.txt"
+sed -n '/^part /,$p' "$work/voices.txt" > "$work/rows"
+cmp "$work/voices.bstext" "$work/rows"
 # Optional clean corpus, one score at a time.
 for score do
     "$b" check "$score" --json
