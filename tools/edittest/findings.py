@@ -52,7 +52,7 @@ def edit_finding(folder):
     # Leave both in the batch report for inspection.
     if detail.startswith(("save-load-save", "selection refused", "missing contract", "source MIDI")):
         return None
-    if not re.search(r"\b(lost|added|invalid measure|bytes|changed score|display-only)\b|^selection (MIDI|key|meter|duration|bar|staff count)", detail):
+    if not re.search(r"\b(lost|added|invalid measure|bytes|changed score|display-only)\b|^(edit|reopen) rest score |^selection (MIDI|key|meter|duration|bar|staff count)", detail):
         return None
     action = key.split()[0]
     owner = 2 if detail.startswith(("reopen ", "selection ")) else 8

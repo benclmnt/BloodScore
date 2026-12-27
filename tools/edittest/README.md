@@ -58,6 +58,16 @@ The default is report-only. Inspect the original and reduced scripts before
 classifying an unexpected change. A legitimate notation rewrite or a
 difference already present in an older seed can affect the verdict.
 
+## Multimeasure rests
+
+After each step the driver runs Studio’s multimeasure rest audit on the
+editor and the reopened MSCZ, including used parts. It compares each
+displayed mark with its linked original and reports new differences
+relative to the seed. The `mmrest` theme sometimes expands the rests,
+edits a measure and collapses the rests again. Each toggle must actually
+change the setting. `case mmrest-text 4` edits a rehearsal mark in bar 4.
+Without the bar number, it edits the first mark shown on a multimeasure rest.
+
 ## Tempo at a fermata
 
 `case proof-fermata MODE BPM` generates a one-bar MusicXML import inside

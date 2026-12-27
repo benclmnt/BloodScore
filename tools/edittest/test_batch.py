@@ -128,6 +128,11 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.board.read_bytes(), before)
         self.assertIn("DATA LOSS", out.getvalue())
 
+    def test_stale_rest_distinguishes_editor_from_save(self):
+        for phase, owner in (("edit", 8), ("reopen", 2)):
+            item = self.finding(f"{phase} rest score 0 Rehearsal mark: text differs", action="toggle-mmrest")
+            self.assertEqual(item.owner, owner)
+
     def test_drum_loss_distinguishes_import_from_save(self):
         for phase, owner in (("import", 7), ("reopen mscz", 2)):
             item = self.finding(f"{phase} changed score drum count 3 -> 2", action="proof-drums")
