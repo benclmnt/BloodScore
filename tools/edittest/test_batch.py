@@ -61,7 +61,8 @@ class Tests(unittest.TestCase):
         self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood"])
         self.assertEqual(Path(run.call_args_list[3].kwargs["env"]["STUDIO_SCORES"]),
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
-        self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood"])
+        self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood",
+                                  "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"])
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
