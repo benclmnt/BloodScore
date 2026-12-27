@@ -66,10 +66,24 @@ class Tests(unittest.TestCase):
         self.assertEqual(edit[-2:], layout[-2:])
         self.assertEqual(edit[-2], "14")
 
+    def test_archived_music_tracks_ties_on_individual_notes(self):
+        first = "<Note><pitch>60</pitch><Spanner type='Tie'/></Note>"
+        second = "<Note><pitch>62</pitch></Note>"
+
+        def music(notes):
+            return destinations.music(destinations.ET.fromstring(
+                f"<Score><Staff><Measure><voice><Chord>{notes}</Chord></voice></Measure></Staff></Score>"))
+
+        expected = music(first + second)
+        self.assertNotEqual(expected, music(first.replace("60", "61") + second))
+        self.assertNotEqual(expected, music(first.replace("Tie", "Slur") + second))
+        self.assertNotEqual(expected, music(second + first))
+
     def test_refusal_must_preserve_project_contents_and_links(self):
         link = self.case / "link.mscx"
         link.symlink_to(self.score.name)
-        for cmd in ("echo other >link.mscx", "rm link.mscx", "touch sibling.mscx"):
+        for cmd in ("echo other >link.mscx", "rm link.mscx", "touch sibling.mscx",
+                    "cp score.mscx copy && mv copy score.mscx", "ln -s score.mscx copy && mv copy link.mscx"):
             link.unlink(missing_ok=True)
             link.symlink_to(self.score.name)
             with self.assertRaisesRegex(ValueError, "changed"):

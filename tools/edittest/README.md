@@ -158,6 +158,12 @@ writer cannot reproduce in both streams. Its cut may refuse safely.
 In `quiet-entry.mscx` the opening rest leaves the later attacks
 representable. Saving that cut must succeed.
 
+The selection theme samples cuts starting on a meter change or just
+after a local time signature. On every staff, even in silent bars, it
+checks written and concert keys, mode, custom signs, meter, stretch,
+beam groups and meter text. The local 3/4 and 3/2 cases require a
+successful save with each voice selected alone.
+
 The selection theme also samples both sides of a barline crossed by
 a pedal, hairpin or octave line. Other scripts keep a secondary voice
 that has notes while omitting the voice that usually carries these marks.
@@ -329,17 +335,23 @@ with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_sel
 
 The nightly writes stage runs the CLI verification and Studio backup tests.
 These include a cut over an unrelated faulty destination, a symlinked
-backup directory and a score linked to its own backup. Run them with
+backup directory, links at backup and autosave filenames and a score
+linked to its own backup. Run them with
 `blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood`.
 
-The nightly destination checks run the CLI against temporary copies of
-an unpacked four-part project. Metadata and track reports must leave
+The nightly destination checks run the CLI against disposable copies.
+A loose file with an inline Flute part must survive an in-place export
+attempt. Saving a separate MSCZ must preserve both scores, including
+the pitches and ties on each staff. A page or region must export to a
+new file and leave a link to the original untouched, including with
+`-t`. Every refusal checks the exit code, file and link identities,
+contents and any extra files left behind.
+
+For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot
-replace the project's main XML or add a sibling. The checks compare the
-entire directory before and after refusal, including symbolic links
-and backups. Repacking a renamed XML by its bare filename must retain
-all four parts. To run these checks alone, set `REFERENCE` and `BSCORE`
-and run `python3 -IB tools/edittest/destinations.py`.
+replace the project's main XML or add a sibling. Repacking a renamed
+XML by its bare filename must retain all four parts. To run these checks
+alone, set `REFERENCE` and `BSCORE` and run `python3 -IB tools/edittest/destinations.py`.
 
 For conversions over 20,000 lines, the plain report shows the first
 mismatch and digests of both complete normalized files. A change beyond
