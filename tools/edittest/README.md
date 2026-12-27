@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices` and `realtime`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime` and `tempo`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -57,6 +57,21 @@ The runner continues after that difference to check for lost content.
 The default is report-only. Inspect the original and reduced scripts before
 classifying an unexpected change. A legitimate notation rewrite or a
 difference already present in an older seed can affect the verdict.
+
+## Tempo at a fermata
+
+`case proof-fermata MODE BPM` generates a one-bar MusicXML import inside
+the session. The beat before the fermata runs at twice the requested BPM.
+The next attack after the hold must resume at the requested BPM. The
+temporary playback speed on the held beat is excluded from both checks.
+
+`direct` puts the change at beat three. `duplicate` repeats it in a second
+part. Both must open for editing. `offset` places both directions before
+the first note and offsets the change to beat three. If import drops this
+change, check must warn and edit must refuse. Every accepted edit input
+is saved to MSCZ and reopened before comparing tempos. The `tempo` theme
+chooses one of these probes and its rate from the seed. The reduced
+report includes the generated MusicXML for direct CLI testing.
 
 ## Selection scripts
 
