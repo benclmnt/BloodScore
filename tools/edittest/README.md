@@ -38,10 +38,24 @@ actions and driver-only commands need the in-process runner.
 The inventory describes musical content and links. It intentionally ignores
 generated layout items and display copies of multimeasure rests. The driver
 compares undo and redo with deterministic project snapshots and separately
-checks archive readback. It compares linked notes in concert pitch. Playback
-checks operate on whole measures across all staves and voices. A declined
-selection export has no playback result.
+checks archive readback. It compares linked notes in concert pitch.
 
 This is a report-only tool. Inspect the original and reduced scripts before
 classifying an unexpected change. A legitimate notation rewrite or a
 difference already present in an older seed can affect the verdict.
+
+## Selection scripts
+
+`case selection-save FIRST LAST [STAFF END [VOICE [required]]]` selects
+whole measures, including a displayed multimeasure rest at either edge.
+Measure numbers start at one. Staff and voice numbers start at zero.
+Both ends are inclusive. Use `-` for the last measure, the last staff or
+all voices. For example, `case selection-save 1 - 1 1 - required` saves
+the second staff alone and requires a successful reopen. Use `required`
+on cases known to work in MuseScore. Ordinary refusals are logged, and a
+refused whole-length staff cut is reported if a separate in-memory write
+reopens with matching playback. That finding needs manual confirmation.
+
+The comparison follows the playing member of each selected link group.
+It matches sustain events by part and instrument lane, so dropping an
+earlier instrument can change the MIDI channel without changing the result.

@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// A staff range can leave just one member of a linked group. Listen to
+// its original playing staff once, even when that staff wasn't selected.
+// Track identities are local to the cut and stable across a new allocation
+// of MIDI channels. Sustain is shared by all staves of the same part.
+@derive(Copy)
+priv struct Destination {
+    notes: u64 = std.u64.MAX
+    pedal: u64 = std.u64.MAX
+    base: u64 = 0
+}
+
+priv fn destinations(s: ms_score.Score, cut: ms_mscx.Cut) -> Vec<Destination> {
+    let routes = Vec.filled(s.staves.len(), Destination {})
+    let primary = s.primary_staves()
+    let end = std.num.min(cut.staff_end, s.staves.len())
+    for i in cut.staff..end {
+        let source = primary[i]
+        if routes[source].notes == std.u64.MAX { routes[source].notes = i - cut.staff }
+    }
+    let base: u64 = 0
+    for p in s.parts {
+        let start = std.num.max(p.staff, cut.staff)
+        let limit = p.staff + p.staves
+        for i in p.staff..limit {
+            routes[i].base = base
+            if start < end && start < limit { routes[i].pedal = start - cut.staff }
+        }
+        base += p.midi_channels()
+    }
+    routes
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Sound {
+    track: u64
+    lane: i64
+    kind: u8
+    tick: i64
+    pitch: u8
+    velocity: u8
+    micros: i64
+}
+
+// Keep all visits to the written interval in playback order, skipping
+// the time spent outside it. Use the soundfont timeline before MIDI
+// pause bars are inserted, so inherited tempo affects the comparison.
+priv fn sounds(s: ms_score.Score, first: i32, until: i32, synth: bool, cut: ms_mscx.Cut) -> Vec<Sound> fails { ms_midi.Error } {
+    let (file, timeline) = ms_midi.render_timed(s, ms_midi.Options { soundfont: synth, voices: cut.voices })?
+    let routes = destinations(s, cut)
+    let out: Vec<Sound> = []
+    let (ticks, elapsed) = (0i64, 0.0f64)
+    for run in timeline.segments {
+        let a = std.num.max(first, run.tick)
+        let b = std.num.min(until, run.end_tick)
+        if a >= b { continue }
+        let from = run.utick + (a - run.tick)
+        let to = from + (b - a)
+        let start = timeline.seconds(s.tempo, from)
+        for i in 0..file.tracks.len() {
+            let route = routes[i]
+            if route.notes == std.u64.MAX && route.pedal == std.u64.MAX { continue }
+            for event in file.tracks[i].events {
+                // Releases can coincide with the next attack, and grace
+                // notes may precede the bar. Keep the entire gesture of
+                // each selected chord, identified by its unrolled origin.
+                let control = !synth && event.kind() == 0xb0 && (event.a == 64 || event.a == 11)
+                if !control && !event.note_on() && !event.note_off() { continue }
+                let pedal = control && event.a == 64
+                let track = if pedal { route.pedal } else { route.notes }
+                if track == std.u64.MAX { continue }
+                let lane = if pedal { event.lane.to_i64() - route.base.to_i64() } else { 0 }
+                let origin = if synth { event.origin.to_i64() } else { event.tick }
+                if origin < from.to_i64() || origin >= to.to_i64() { continue }
+                let micros = event.score_timestamp(timeline, s.tempo)? + ((elapsed - start) * 1000000.0).to_i64()
+                out.push(Sound { track, lane, kind: if control { 1 } else { 0 }, tick: ticks + event.tick - from.to_i64(),
+                    pitch: event.a, velocity: if event.note_off() { 0 } else { event.b }, micros })
+            }
+        }
+        elapsed += timeline.seconds(s.tempo, to) - start
+        ticks += (b - a).to_i64()
+    }
+    out.sort()
+    out
+}
+
+fn selection(s: ms_score.Score, w: [str]) -> str {
+    let ms = bars(s)
+    let required = w.len() == 8 && w[7] == "required"
+    let refusal = if required { "selection refused required save" } else { "refused" }
+    if ms.is_empty() || s.staves.is_empty() { return refusal }
+    let a = std.num.clamp(number(w, 2), 1, ms.len())
+    let b = if w.len() > 3 && w[3] == "-" { ms.len() } else { std.num.clamp(number(w, 3), a, ms.len()) }
+    let lo = number(w, 4)
+    let hi = if w.len() > 5 && w[5] != "-" { number(w, 5) + 1 } else { s.staves.len() }
+    if lo >= hi || hi > s.staves.len() { return "invalid selection staff" }
+    let voices = [true, true, true, true]
+    if w.len() > 6 && w[6] != "-" {
+        let voice = number(w, 6)
+        if voice >= ms_score.VOICES { return "invalid selection voice" }
+        for v in 0..ms_score.VOICES { voices[v] = v == voice }
+    }
+    let cut = bscore.cut_of(s, ms[a - 1], ms[b - 1], lo, hi, voices)
+    if !cut.keeps_repeat_sources(s) { return refusal }
+    let plan = bscore.selection_plan(s, false, cut) catch {
+        _ => {
+            // Random cuts can legitimately be unsafe (missing repeat
+            // sources, inherited tempo, etc.). For a whole-length staff
+            // cut there is no left boundary to reconstruct. Try the raw
+            // writer independently, in memory, before reporting a refusal.
+            if !required && a == 1 && b == ms.len() && hi - lo < s.staves.len() && voices == [true; 4] {
+                let candidate = ms_mscx.preview_cut(s, bscore.engraving_plan(s, false), cut) ?? return refusal
+                if candidate.faults().is_empty() && compare_selection(s, cut, candidate).is_empty() {
+                    return "selection refused matching playback"
+                }
+            }
+            return refusal
+        }
+    }
+    let back = ms_mscx.preview_cut(s, plan, cut) ?? return "selection reopen"
+    compare_selection(s, cut, back)
+}
+
+fn compare_selection(s: ms_score.Score, cut: ms_mscx.Cut, back: ms_score.Score) -> str {
+    let (first, last) = cut.bars(s)
+    let from = s.measure(first).tick
+    let to = s.measure(last).tick.add(s.measure(last).ticks)
+    if back.staves.len() + cut.staff != std.num.min(cut.staff_end, s.staves.len()) { return "selection staff count" }
+    if back.end_tick() != to.sub(from) { return "selection duration" }
+    // Meter and key can be wrong even if every sounding note agrees.
+    // Read each staff at the start of each bar, including silent bars.
+    let original = first
+    for m in bars(back) {
+        if !original.ok() { return "selection bar count" }
+        let left = s.measure(original)
+        let right = back.measure(m)
+        if left.tick.sub(from) != right.tick || left.ticks != right.ticks { return "selection bar length" }
+        for i in 0..back.staves.len() {
+            let staff = i + cut.staff
+            if s.key(staff, left.tick) != back.key(i, right.tick) || s.concert_key(staff, left.tick) != back.concert_key(i, right.tick) {
+                return "selection key staff $staff at ${left.tick.num}/${left.tick.den}"
+            }
+            if !meter(s, staff, left).identical(meter(back, i, right)) || s.time_stretch(staff, left.tick) != back.time_stretch(i, right.tick) {
+                return "selection meter staff $staff at ${left.tick.num}/${left.tick.den}"
+            }
+        }
+        original = if original == last { ms_score.NO_ITEM } else { s.next_measure(original) }
+    }
+    if original.ok() { return "selection bar count" }
+    // SMF carries the compatibility velocities and controllers. The
+    // synth uses note origins, elapsed releases and a separate profile.
+    for synth in [false, true] {
+        let x = sounds(s, from.ticks(), to.ticks(), synth, cut) ?? return "source MIDI"
+        let y = sounds(back, 0, back.end_tick().ticks(), synth, ms_mscx.Cut {}) ?? return "selection MIDI"
+        if x.len() != y.len() { return "selection MIDI count ${x.len()} to ${y.len()}" }
+        for i in 0..x.len() {
+            let (p, q) = (x[i], y[i])
+            if p.kind != q.kind || p.track != q.track || p.lane != q.lane || p.tick != q.tick || p.pitch != q.pitch || p.velocity != q.velocity ||
+                p.micros > q.micros + 2 || q.micros > p.micros + 2 { return "selection MIDI event $i: track/lane/tick/pitch/velocity/us ${p.track}/${p.lane}/${p.tick}/${p.pitch}/${p.velocity}/${p.micros} to ${q.track}/${q.lane}/${q.tick}/${q.pitch}/${q.velocity}/${q.micros}" }
+        }
+    }
+    ""
+}
+
+priv fn meter(s: ms_score.Score, staff: u64, bar: ms_score.Measure) -> ms_score.Fraction {
+    let id = s.time_sig(staff, bar.tick)
+    if id.ok() { s.time_sigs[s.at(id)].sig } else { bar.timesig }
+}
