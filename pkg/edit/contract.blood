@@ -16,6 +16,15 @@ pub struct Content {
     pub link: u32 = 0
     pub repeat: bool = false
     pub frame: bool = false
+    pub system: bool = false
+    pub common_meter: bool = false
+    pub staves: u16 = 0
+    pub spelling: u64 = 0
+    // Track numbers are addresses. Keep them out of the value hash so
+    // a staff move can predict both ends independently.
+    pub track2: u16 = ms_score.NO_TRACK
+    pub start_anchor: u16 = ms_score.NO_TRACK
+    pub end_anchor: u16 = ms_score.NO_TRACK
 }
 
 @overflow(wrap)
@@ -61,13 +70,13 @@ priv fn written_property(p: ms_score.Prop) -> u64 {
 
 priv fn anchor_word(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
     if !id.ok() { return 0 }
-    let t = s.track(id) + 1
-    if s.kind(id) is .Note { mix(t, signed_word(s.note(id).pitch)) } else { t }
+    if s.kind(id) is .Note { signed_word(s.note(id).pitch) + 2 } else { 1 }
 }
 
 priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Content {
     let item = s.item(id)
     let r = Content { score, at: s.tick(id), track: item.track, kind: item.kind, link: item.link, value: item.sub.to_u64() }
+    if item.track != ms_score.NO_TRACK { r.system = s.is_system_object(id) }
     if item.kind is .Lyrics { r.verse = s.get_int(id, .Verse) }
     let parent = id
     while parent.ok() && !(s.kind(parent) is .Measure | .Segment) {
@@ -88,7 +97,8 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
         for bit in flags { r.value = mix(r.value, if bit { 1 } else { 0 }) }
     } else if r.kind is .Note {
         let n = s.note(id)
-        r.value = mix(mix(r.value, signed_word(n.pitch)), pair_word(n.tpc1, n.tpc2))
+        r.value = mix(r.value, signed_word(n.pitch))
+        r.spelling = pair_word(n.tpc1, n.tpc2)
         let c = s.parent(id)
         if c.ok() && s.kind(c) is .Chord { r.value = mix(r.value, s.chord_rest(c).grace.index()) }
     } else if r.kind.is_chord_rest() {
@@ -107,12 +117,16 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
             if sp.start.ok() { r.track = s.track(sp.start).to_u16() }
             if sp.end.ok() { last = s.track(sp.end) }
         }
-        r.value = mix(mix(mix(r.value, last), anchor_word(s, sp.start)), anchor_word(s, sp.end))
+        r.track2 = last.to_u16()
+        if sp.start.ok() { r.start_anchor = s.item(sp.start).track }
+        if sp.end.ok() { r.end_anchor = s.item(sp.end).track }
+        r.value = mix(mix(r.value, anchor_word(s, sp.start)), anchor_word(s, sp.end))
     } else if r.kind is .Tuplet {
         r.length = s.tuplet(id).ticks
         r.value = meter_word(s.tuplet(id).ratio)
     } else if r.kind is .Timesig {
         let t = s.time_sigs[s.at(id)]
+        r.common_meter = t.stretch == ONE
         r.value = mix(meter_word(t.sig), meter_word(t.stretch))
     } else if r.kind is .Keysig {
         let k = s.key_sigs[s.at(id)]
@@ -136,7 +150,7 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
 priv fn inventory_score(mut out: Vec<Content>, s: ms_score.Score, score: u32) {
     out.push(Content { score, kind: .Score })
     for part in s.parts {
-        out.push(Content { score, kind: .Part, track: (part.staff * ms_score.VOICES).to_u16(), value: mix(part.id, part.staves) })
+        out.push(Content { score, kind: .Part, track: (part.staff * ms_score.VOICES).to_u16(), value: part.id, staves: part.staves.to_u16() })
     }
     for i in 0..s.staves.len() {
         let st = s.staves[i]
@@ -147,6 +161,9 @@ priv fn inventory_score(mut out: Vec<Content>, s: ms_score.Score, score: u32) {
         let k = s.kind(id)
         if k is .Invalid | .Segment | .Mmrest | .MmrestRange | .MeasureNumber | .Notedot || k.is_line_part() || k.is_chord_part() { continue }
         if !s.alive(id) || s.is_generated(id) { continue }
+        // Copying a staff can leave an empty shell alongside the
+        // populated tuplet. Only groups with members are written.
+        if k is .Tuplet && !s.tuplet(id).first_el.ok() && !s.tuplet(id).last_el.ok() { continue }
         // Only the underlying bars are music. A second copy can come
         // and go when the user changes the multimeasure rest style.
         let m = s.measure_of(id)
@@ -203,6 +220,11 @@ pub enum Effect {
     AddExcerpt
     HideVoice(u64)
     TitleFrame
+    TitleText
+    Remove(ms_score.ElementType)
+    Instrument
+    SystemObjects
+    Staves(StaffEdit)
 }
 
 pub struct Contract {
@@ -215,6 +237,7 @@ pub struct Contract {
     // In inventory order, so discarded scores kept for redo cannot
     // accidentally receive the permissions of a live part.
     tracks: Vec<Vec<bool>> = []
+    plans: Vec<StaffPlan> = []
 }
 
 /// Resolve a master selection before the edit. A linked TAB and its
@@ -280,7 +303,10 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         return !added && r.at >= end && !r.repeat && r.kind is .Rest | .Measure
     }
     if c.effect is .TitleFrame { return added && r.score == 0 && r.kind is .Vbox && r.at.is_zero() }
-    if c.effect is .AddPart { return added && r.kind is .Part | .Staff | .Rest | .Clef | .Timesig | .Keysig | .BarLine }
+    if c.effect is .TitleText { return added && r.at.is_zero() && (r.kind is .Vbox || r.frame && r.kind is .Text) }
+    if c.effect is .Remove(kind) { return !added && r.kind == kind }
+    if c.effect is .SystemObjects { return r.score == 0 && r.system && c.includes(r) }
+    if c.effect is .AddPart { return added && r.score == 0 && r.track.to_u64() >= c.first_track && r.kind is .Part | .Staff | .Rest | .Clef | .Timesig | .Keysig | .BarLine }
 
     if structural(r) || r.at < c.from || r.at >= c.to { return false }
     if c.effect is .Delete { return !added }
@@ -295,6 +321,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
             r.kind is .Rest | .Accidental | .Fermata | .Tie | .Slur | .Articulation | .Lyrics | .Ornament | .Arpeggio || r.kind.is_spanner()
         .Mark(k) => r.kind == k
         .Verse(v) => r.kind is .Lyrics && r.verse == v
+        .Instrument => r.kind is .Accidental | .Keysig | .Clef | .Harmony | .StafftypeChange
         .Pitch => r.kind is .Note | .Accidental | .Tie
         .Grace => added && r.kind is .Note | .Chord | .Accidental
         .Rebar => !r.repeat && r.kind is .Measure | .BarLine | .Timesig | .Rest | .Tie | .Chord
@@ -337,6 +364,22 @@ priv fn group_cleared(rows: [Content], i: u64, c: Contract) -> bool {
 /// Compare sorted multisets, so two identical annotations count twice.
 /// No strings are built on the successful path.
 pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    if c.effect is .Instrument {
+        // A new transposition can respell notes, but cannot take away
+        // a sounding pitch, change its properties or break a link.
+        let a = before.to_vec()
+        let b = after.to_vec()
+        for r in mut a { if r.kind is .Note && c.includes(r) { r.spelling = 0 } }
+        for r in mut b { if r.kind is .Note && c.includes(r) { r.spelling = 0 } }
+        a.sort()
+        b.sort()
+        return compare_rows(a, b, c)
+    }
+    if c.effect is .Staves(edit) { return check_staves(before, after, c, edit) }
+    compare_rows(before, after, c)
+}
+
+priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
     let bad: Vec<Violation> = []
     if c.effect is .AddExcerpt {
         // Only the new last part can introduce links. Its master's new

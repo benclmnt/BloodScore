@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+@derive(Copy)
+pub enum StaffEdit { Add, Link, Remove, Move, RemovePart, MovePart }
+
+// One destination for each old staff, in inventory order. Part scores
+// can omit instruments or have their own staff order. Removed parts can
+// take a whole excerpt with them, renumbering the following excerpts.
+struct StaffPlan {
+    score: u32
+    drop: bool = false
+    to: Vec<u64>
+    insert: u64 = ms_score.NEW_STAFF
+    top: u64 = 0
+    system: Vec<u64> = []
+}
+
+pub fn Contract.resolve_staves(mut c: Contract, d: ms_score.Doc, from: u64, to: u64) {
+    let .Staves(edit) = c.effect else { return }
+    let master = d.scores[0]
+    c.plans.clear()
+    if master.parts.is_empty() { c.effect = .Preserve; return }
+    let parts = [p.id for p in master.parts]
+    let n = master.parts[0].staves
+    if edit is .RemovePart {
+        let _ = parts.pop() ?? return
+    } else if edit is .MovePart {
+        if from >= parts.len() || to >= parts.len() { c.effect = .Preserve; return }
+        let id = parts[from]
+        parts = parts.filter { p => p != id }
+        if (try parts.insert(to, id)).is_err() { c.effect = .Preserve; return }
+    } else if edit is .Remove && (from >= n || n < 2) || edit is .Move && (from >= n || to >= n) {
+        c.effect = .Preserve
+        return
+    }
+    let next: u32 = 0
+    for i in 0..=d.excerpts.len() {
+        let index = if i == 0 { 0 } else { d.excerpts[i - 1].score }
+        let s = d.scores[index]
+        let plan = StaffPlan { score: next, to: Vec.filled(s.staves.len(), ms_score.NEW_STAFF) }
+        let order = [j for j in 0..s.staves.len()]
+        if edit is .MovePart | .RemovePart {
+            order.clear()
+            for id in parts {
+                for p in s.parts {
+                    if p.id == id { for k in 0..p.staves { order.push(p.staff + k) } }
+                }
+            }
+            plan.drop = i > 0 && order.is_empty() && !s.parts.is_empty()
+        } else if edit is .Remove {
+            let own = if i == 0 { from } else { d.staff_in(index, from) ?? ms_score.NEW_STAFF }
+            order.retain { j => j != own }
+        } else if i == 0 {
+            if edit is .Move {
+                order.retain { j => j != from }
+                if (try order.insert(to, from)).is_err() { c.effect = .Preserve; return }
+            } else {
+                plan.insert = n
+                if (try order.insert(n, ms_score.NEW_STAFF)).is_err() { c.effect = .Preserve; return }
+            }
+        }
+        if !order.is_empty() { plan.top = order[0] }
+        if order.len() == s.staves.len() { plan.system = s.system_object_staves.clone() }
+        for j in 0..order.len() { if order[j] != ms_score.NEW_STAFF { plan.to[order[j]] = j } }
+        if !plan.drop { next += 1 }
+        c.plans.push(move plan)
+    }
+}
+
+priv fn StaffPlan.track(p: StaffPlan, old: u16) -> u16 {
+    let staff = old.to_u64() / ms_score.VOICES
+    if staff >= p.to.len() { return old }
+    if p.to[staff] == ms_score.NEW_STAFF { return ms_score.NO_TRACK }
+    (p.to[staff] * ms_score.VOICES + old.to_u64() % ms_score.VOICES).to_u16()
+}
+
+priv fn StaffPlan.project(p: StaffPlan, row: Content) -> Option<Content> {
+    if p.drop { return .None }
+    let r = Content { score: p.score, ..row }
+    let staff = r.track.to_u64() / ms_score.VOICES
+    if r.kind is .Part {
+        let first = ms_score.NEW_STAFF
+        let count: u64 = 0
+        for k in staff..staff + r.staves.to_u64() {
+            if p.to[k] == ms_score.NEW_STAFF { continue }
+            first = std.num.min(first, p.to[k])
+            count += 1
+        }
+        if count == 0 { return .None }
+        if staff == 0 && p.insert != ms_score.NEW_STAFF { count += 1 }
+        r.track = (first * ms_score.VOICES).to_u16()
+        r.staves = count.to_u16()
+        return .Some(r)
+    }
+    if r.kind is .Measure || r.frame || r.system && (staff == 0 || p.system.contains(staff)) { return .Some(r) }
+    r.track = p.track(row.track)
+    if r.track == ms_score.NO_TRACK && row.track != ms_score.NO_TRACK { return .None }
+    r.track2 = p.track(row.track2)
+    r.start_anchor = p.track(row.start_anchor)
+    r.end_anchor = p.track(row.end_anchor)
+    // A cross-staff line with two real anchors cannot keep a deleted end.
+    if row.start_anchor != ms_score.NO_TRACK && row.end_anchor != ms_score.NO_TRACK &&
+        (r.start_anchor == ms_score.NO_TRACK || r.end_anchor == ms_score.NO_TRACK) { return .None }
+    if row.track2 != ms_score.NO_TRACK && r.track2 == ms_score.NO_TRACK { r.track2 = r.track }
+    .Some(r)
+}
+
+fn check_staves(before: [Content], after: [Content], c: Contract, edit: StaffEdit) -> Vec<Violation> {
+    let expected = Vec.with_capacity<Content>(before.len())
+    let top: Set<(u32, i32, i32)> = Set.new()
+    let old: Set<u32> = Set.new()
+    for r in before {
+        if r.score.to_u64() >= c.plans.len() { return [Violation { action: c.action.clone(), row: r, added: false }] }
+        if edit is .Link && r.link != 0 { old.insert(r.link) }
+        let plan = c.plans[r.score.to_u64()]
+        if plan.project(r) is .Some(item) {
+            if item.kind is .Timesig && item.track == 0 { top.insert((item.score, item.at.reduced().num, item.at.reduced().den)) }
+            expected.push(item)
+        }
+    }
+    // A staff moving to the top inherits the common meter if its own
+    // staff has no sign. A local meter never replaces the common one.
+    for r in before {
+        if !r.common_meter { continue }
+        let p = c.plans[r.score.to_u64()]
+        if !p.drop && p.top != 0 && p.top != ms_score.NEW_STAFF && top.insert((p.score, r.at.reduced().num, r.at.reduced().den)) {
+            expected.push(Content { score: p.score, track: 0, link: 0, ..r })
+        }
+    }
+    let actual = Vec.with_capacity<Content>(after.len())
+    let fresh: Set<u32> = Set.new()
+    let added = false
+    let source_link: u32 = 0
+    let copy_link: u32 = 0
+    for r in after {
+        if r.score == 0 && r.kind is .Staff && r.track == 0 { source_link = r.link }
+        if r.score == 0 && !c.plans.is_empty() && r.track.to_u64() / ms_score.VOICES == c.plans[0].insert {
+            if r.kind is .Staff { added = true; copy_link = r.link }
+            if edit is .Link && r.link != 0 && !old.contains(r.link) { fresh.insert(r.link) }
+            if edit is .Link || r.kind is .Staff | .Rest | .Clef | .Timesig | .Keysig | .BarLine { continue }
+        }
+        actual.push(r)
+    }
+    if edit is .Link && (source_link == 0 || copy_link != source_link) {
+        return [Violation { action: c.action.clone(), row: Content { score: 0, kind: .Staff, track: 0, link: source_link }, added: false }]
+    }
+    if edit is .Link | .Add && !added {
+        return [Violation { action: c.action.clone(), row: Content { score: 0, kind: .Staff }, added: false }]
+    }
+    for r in mut actual {
+        if r.score == 0 && r.track.to_u64() < ms_score.VOICES && fresh.contains(r.link) { r.link = 0 }
+    }
+    expected.sort()
+    actual.sort()
+    check(expected, actual, Contract { action: c.action.clone() })
+}

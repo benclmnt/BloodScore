@@ -133,3 +133,19 @@ opening eighth-note triplet and holds it for another quarter. The
 reopened archive must tie the fragments continuously from 1/6 to 5/8
 of a whole note after the bar starts. The attack at 5/8 is protected.
 The real-time theme also looks for this position on other staves and bars.
+
+## Direct commands and staff order
+
+The contract tests read the command dispatcher and the actions used in
+`tools/edits/cases.edit`. An unknown command fails the tests even if no
+generated sequence has used it. A script line is one checked step. In a
+multi-command `each-note-action`, all commands must be known and the final
+command supplies the effect for the line.
+
+The parts theme also inserts, links, moves and removes staves, moves
+instruments and removes the last instrument. For example, on a score
+with flute above piano, `case move-part 1 0` must carry both the piano
+chords and its pedal to the top. The checker plans the new staff numbers
+from the original score, including excerpts with a different instrument
+order. It checks both ends of cross-staff lines. A transposition from
+changing instruments may respell a note but must preserve its pitch.
