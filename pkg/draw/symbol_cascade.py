@@ -78,6 +78,7 @@ PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
 KANA = range(0x3001, 0x3100)
 HANGUL_TONES = range(0x302e, 0x3030)
+CONJOINING_JAMO = range(0x1100, 0x1200)
 COMPAT_JAMO = range(0x3131, 0x318f)
 # Leave ㊗ and ㊙ to the existing emoji text-presentation probe. It
 # registers the downloaded Kaiti face that headless Studio may miss.
@@ -104,7 +105,7 @@ ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
 BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *PHONETIC_MARKS, *ARMENIAN, *GEORGIAN, *ETHIOPIC, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
-                 range(0x3000, KANA.stop), COMPAT_JAMO, *ENCLOSED_CJK, *CJK_COMPAT, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
+                 range(0x3000, KANA.stop), CONJOINING_JAMO, COMPAT_JAMO, *ENCLOSED_CJK, *CJK_COMPAT, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
@@ -394,6 +395,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
             for code, names in row.items():
                 choices[i].setdefault(code, names)
+    # A face covering all modern syllables may lack archaic jamo.
+    # In code order the last L and V aren't modern, so the probe
+    # cannot accidentally compose a syllable across the boundaries.
+    for i, row in probe(mscore, primary, (CONJOINING_JAMO,), ('Lo',)):
+        choices[i].update((c, names) for c, names in row.items() if c in CONJOINING_JAMO)
     # Hangul tone marks are spacing marks (Mc). In a Hangul item the
     # shaper also inserts a dotted circle in the same engine. Its PDF
     # destination must not replace the cascade for an explicit U+25CC.
@@ -510,8 +516,6 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             name, = {n for c, names in row.items() if c in samples for n in names}
             dense[script][name].append(i)
             selected[name].update(block)
-            if script == 'hangul':
-                selected[name].update(range(0x1100, 0x1200))  # Conjoining jamo
     # A missing family uses the script UI face and its own cascade for
     # Common characters. Start each probe with a strong letter; requesting
     # .AppleSystemUIFont by name instead keeps punctuation on SFNS.
@@ -835,4 +839,5 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             _, bold, italic, _ = primary[i]
             presentations[i] = primary[source_key][0], bool(bold), bool(italic), index.get(han)
     instances[optical] = base
-    return lines, sorted(index.values()), optical, instances, alias_sources, presentations, songti
+    primaries = sorted(index[name] for name in script_faces)
+    return lines, sorted(index.values()), optical, instances, alias_sources, presentations, songti, primaries

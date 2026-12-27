@@ -1693,7 +1693,7 @@ def generate(module, fonts, pack, signed):
     families = {name: i for i, (name, *_) in enumerate(paths[:bundled])}
     substitutions = {families[a]: families[b] for a, b in re.findall(
         r'insertSubstitution\(u"([^"\n]+)",\s*u"([^"\n]+)"\)', module) if a in families}
-    cascade_lines, outlines, optical, instances, alias_sources, presentations, songti = cascade(
+    cascade_lines, outlines, optical, instances, alias_sources, presentations, songti, primaries = cascade(
         mscore, paths, fallbacks, members, regular_aliases, substitutions, pack)
     outlines = sorted(set(outlines) | set(substitutions.values()))
     cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
@@ -1977,7 +1977,6 @@ def generate(module, fonts, pack, signed):
             visible = set(font['GDEF'].table.MarkGlyphSetsDef.Coverage[only].glyphs)
             flags = ''.join('1' if g in visible else '0' for _, g in entries) + '0'  # .notdef
             lines += [f'priv const ARABIC_CONTEXT: str = r"{rules}"',
-                      f'priv const ARABIC_NOTDEF: u16 = {len(entries)}',
                       f'priv const ARABIC_MARK_SET: str = "{flags}"',
                       f'priv const ARABIC_PAIRS: str = r"{rtl_pairs(font, pack, signed)}"',
                       f'priv const ARABIC_GLYPHS: u64 = {len(font.getGlyphOrder())}']
@@ -2277,8 +2276,7 @@ def generate(module, fonts, pack, signed):
               '            if row.0 != 0 { return row }', '        }', '    }']
     for family, block in DENSE_BLOCKS.items():
         lines.append(f'    if code >= {hex(block.start)} && code < {hex(block.stop)} {{ return dense_row({family}_engine(primary), code - {hex(block.start)}) }}')
-    lines += ['    if code >= 0x1100 && code < 0x1200 { return outline_row(hangul_engine(primary), code) }',
-              '    if code >= FIRST_LEGACY_CJK && code <= LAST_LEGACY_CJK {',
+    lines += ['    if code >= FIRST_LEGACY_CJK && code <= LAST_LEGACY_CJK {',
               '        let row = outline_row(legacy_cjk_engine(primary), code)',
               '        if row.0 != 0 { return row }', '    }']
     for i, blocks in enumerate(fallbacks.values(), first_fallback):
@@ -2292,6 +2290,11 @@ def generate(module, fonts, pack, signed):
               'priv fn outline_row(index: u8, code: u32) -> (u8, u16) {', '    match index {']
     for i in outlines:
         lines.append(f'        {i} => fallback_row(code, index, FACE_{instances.get(i, i)}, {faces[i][3]}),')
+    # The last row is glyph zero even when the script face has no kern
+    # table. It follows any unencoded alternates, not just cmap entries.
+    lines += ['        _ => (0, 0)', '    }', '}', 'priv fn script_notdef(index: u8) -> (u8, u16) {', '    match index {']
+    for i in primaries:
+        lines.append(f'        {i} => (FIRST_OUTLINE + index, {faces[i][4] - 1}),')
     lines += ['        _ => (0, 0)', '    }', '}', 'priv fn outline_data(index: u8) -> str {', '    match index {']
     for i in outlines:
         lines.append(f'        {i} => FACE_{instances.get(i, i)},')
