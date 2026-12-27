@@ -114,6 +114,17 @@ printf 'part SA\n1.1.1 !p C5/1\n1.1.2 !f G4/1\n' > "$work/voices.bstext"
 "$b" --text "$work/voices.mscz" > "$work/voices.txt"
 sed -n '/^part /,$p' "$work/voices.txt" > "$work/rows"
 cmp "$work/voices.bstext" "$work/rows"
+# A shared mark and a separate level on the same beat overlap. Retry
+# with one shared mark and verify the later voice-specific change.
+printf 'part SA\n1.1.1 !p@instrument C5/2 !f D5/2\n1.1.2 !f E4/2 F4/2\n' > "$work/conflict.bstext"
+if "$b" -o "$work/protected.mscz" "$work/conflict.bstext" --json 2>"$work/conflict"; then exit 1; fi
+grep -q '"line":3,"column":7.*bar 1, voice 2, beat 1.*keep only the shared mark' "$work/conflict"
+cmp "$work/song.mscz" "$work/protected.mscz"
+sed '3s/!f //' "$work/conflict.bstext" > "$work/shared.bstext"
+"$b" check "$work/shared.bstext" --json
+"$b" -o "$work/shared.mscz" "$work/shared.bstext"
+"$b" --text "$work/shared.mscz" | sed -n '/^part /,$p' > "$work/shared.txt"
+cmp "$work/shared.bstext" "$work/shared.txt"
 # Check the original MusicXML before import supplies invisible rests.
 attrs='<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>'
 half='<note><pitch><step>D</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>'

@@ -79,10 +79,14 @@ def signature(xml):
                         rows.append(("repeat", p, m, n.get("location", "right"), repeat.get("direction"),
                                      int(repeat.get("times", "2"))))
                 if n.tag in ("direction", "sound"):
+                    # Studio anchors printed marks at tick + offset. A sound
+                    # child may have a separate offset of its own.
+                    anchor = at + Fraction(n.findtext("offset", "0")) / div
                     for dynamics in n.findall("direction-type/dynamics"):
-                        rows.append(("dynamics", p, m, at, tuple(mark.tag for mark in dynamics)))
+                        rows.append(("dynamics", p, m, anchor, dynamics.get("print-object", "yes"),
+                                     tuple((mark.tag, mark.text) for mark in dynamics)))
                     for wedge in n.findall("direction-type/wedge"):
-                        rows.append(("wedge", p, m, at, wedge.get("type")))
+                        rows.append(("wedge", p, m, anchor, wedge.get("type")))
                     for sound in n.iter("sound"):
                         offset = sound.findtext("offset", n.findtext("offset", "0"))
                         when = m, at + Fraction(offset) / div
@@ -191,11 +195,12 @@ def check(paths, answers, binary):
             with tempfile.TemporaryDirectory() as tmp:
                 export = Path(tmp) / "score.musicxml"
                 subprocess.run([binary, "-o", export, path], check=True)
-                # All exercises have keys and tempos representable in
-                # MusicXML. A lost mark could turn a wrong draft into the
-                # right answer before the independent grader sees it.
+                # Export can silently lose hidden dynamics or change which
+                # voices they affect. Reject changed rows containing marks
+                # before grading the remaining MusicXML independently.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
-                if diff.returncode not in (0, 1) or re.search(r"^[+-] bar [0-9]+: (key|tempo) ", diff.stdout, re.M):
+                if diff.returncode not in (0, 1) or re.search(
+                        r"^[+-] (?:bar \d+: (?:key|tempo) |\d+\.\d+\.\d+ .*!)", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -223,6 +228,8 @@ def check_visibility(args, folder, answers):
     assert signature(override) == signature(source)
     for tag, replacement, expected in [
         ("<note>", '<note print-object="no">', ("@hidden(E4)", "@hidden(w1)")),
+        ("<note>", '<direction><direction-type><dynamics print-object="no"><p/></dynamics>'
+                   '</direction-type></direction><note>', ("!p@instrument@hidden",)),
         ("<lyric ", '<lyric print-object="no" ', ("@hidden(w1)",)),
         ("<note>", '<note print-lyric="no">', ("@hidden(w1)",)),
         ("</type>", "</type><notehead>none</notehead>", ("@hidden(E4)",)),
@@ -244,6 +251,52 @@ def check_visibility(args, folder, answers):
                                    capture_output=True, text=True)
             assert delta.returncode == 1 and all(mark in delta.stdout for mark in expected), delta
             assert not check([saved], answers, args.binary), replacement
+
+
+def check_dynamics(args, folder):
+    """Compare equivalent forward/backward offsets and detect a moved mark."""
+    target = ET.fromstring(score((S,)))
+    bar = target.find("part/measure")
+    del bar[2:]
+    bar.find("note/type").text = "whole"
+    bar.find("note/duration").text = "4"
+    mark = ET.fromstring('<direction><direction-type><dynamics><p/></dynamics></direction-type>'
+                         '<offset sound="yes">1</offset><sound dynamics="54.44"/></direction>')
+    bar.insert(1, mark)
+    early = ET.tostring(target)
+    mark.find("offset").text = "2"
+    late = ET.tostring(target)
+    assert signature(early) != signature(late)
+    # Keep playback fixed. A check of only the sound timestamp would
+    # miss the moved direction, and comparing raw offsets misses equality.
+    fixed = ET.SubElement(mark.find("sound"), "offset")
+    fixed.text = "2"
+    mark.find("offset").text = "1"
+    assert signature(ET.tostring(target)) != signature(late)
+    mark.find("sound").remove(fixed)
+    bar.remove(mark)
+    bar.append(mark)
+    mark.find("offset").text = "-2"
+    back = ET.tostring(target)
+    assert signature(back) == signature(late)
+    mark.find("direction-type/dynamics").set("print-object", "no")
+    hidden = ET.tostring(target)
+    assert signature(hidden) != signature(late)
+    if not args.skill:
+        return
+    for name, source in (("early", early), ("late", late), ("back", back), ("hidden", hidden)):
+        xml = folder / f"{name}.musicxml"
+        saved = xml.with_suffix(".mscz")
+        xml.write_bytes(source)
+        subprocess.run([args.binary, "-o", saved, xml], check=True)
+        subprocess.run([args.binary, "--diff", xml, saved], check=True)
+    reference = folder / "late.mscz"
+    assert check([reference], [late], args.binary) and not check([reference], [early], args.binary)
+    for name, expected in (("back", ()), ("early", ("!p@instrument@beat(3)", "!p@instrument@beat(2)")),
+                           ("hidden", ("!p@instrument@hidden@beat(3)",))):
+        delta = subprocess.run([args.binary, "--diff", reference, folder / f"{name}.mscz"],
+                               capture_output=True, text=True)
+        assert delta.returncode == int(bool(expected)) and all(tag in delta.stdout for tag in expected), delta
 
 
 def check_changes(binary, folder, name, source):
@@ -431,6 +484,7 @@ def trial(args, name, prompt, source, answers, image):
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
             check_visibility(args, folder, answers)
+            check_dynamics(args, folder)
             for tag, replacement in [
                 ("</attributes>", "<transpose><chromatic>2</chromatic></transpose></attributes>"),
                 ('<measure number="2">', '<measure number="2"><attributes><key><fifths>1</fifths></key></attributes>'),
