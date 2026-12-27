@@ -17,6 +17,7 @@ os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
 import nightly
+import destinations
 from findings import Finding, Reports, edit_finding
 
 
@@ -45,17 +46,45 @@ class Tests(unittest.TestCase):
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0)]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0)]
             self.assertEqual(nightly.main(), 1)
-        plain, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
         self.assertIn("big/*.musicxml", plain)
+        self.assertEqual(paths[-1].name, "destinations.py")
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
         self.assertEqual(edit[-2], "14")
+
+    def test_refusal_must_preserve_project_contents_and_links(self):
+        link = self.case / "link.mscx"
+        link.symlink_to(self.score.name)
+        for cmd in ("echo other >link.mscx", "rm link.mscx", "touch sibling.mscx"):
+            link.unlink(missing_ok=True)
+            link.symlink_to(self.score.name)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                destinations.check("/bin/sh", self.case, ["-c", cmd + "; exit 4"], 4, self.case)
+        destinations.check("/bin/sh", self.case, ["-c", "exit 4"], 4, self.case)
+        with self.assertRaisesRegex(ValueError, "exit 0"):
+            destinations.check("/bin/sh", self.case, ["-c", "exit 0"], 4, self.case)
+
+    def test_large_plain_diff_includes_changes_beyond_the_preview(self):
+        a = ["<Note>"] * 100000
+        b = a.copy()
+        b[100] = "<Rest>"
+        with patch.object(nightly.plain.difflib, "unified_diff", side_effect=AssertionError):
+            self.assertEqual(nightly.plain.conversion_delta(a, a.copy()), [])
+            diff = nightly.plain.conversion_delta(a, b)
+            self.assertIn("line 101", diff)
+            self.assertIn("+<Rest>", diff)
+            with patch.object(nightly.plain, "KNOWN", {("score", nightly.plain.verdict("score", diff)[2][0])}):
+                self.assertEqual(nightly.plain.verdict("score", diff)[1], "known")
+                b[-1] = "<Chord>"
+                self.assertEqual(nightly.plain.verdict("score", nightly.plain.conversion_delta(a, b))[1], "differs")
+            self.assertIn("+<EOF>", nightly.plain.conversion_delta(a, a[:-1]))
 
     def test_plain_slice_is_a_verified_conversion_only(self):
         args = SimpleNamespace(scores=[str(self.score)], plain=True)

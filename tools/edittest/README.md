@@ -190,8 +190,8 @@ Written rests and rests inside tuplets are checked individually.
 
 Run `tools/edittest.sh --nightly` with Python 3.12 or later. This is a
 report-only command for a scheduler. It runs normal verified conversions,
-the regression list, a fresh random edit sample and a layout sample in
-sequence. It finishes all four stages and returns a nonzero exit status
+the destination checks, the regression list, a fresh edit sample and a layout sample in
+sequence. It finishes all five stages and returns a nonzero exit status
 if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
 samples and each batch's time limit. The conversion stage runs to completion.
 
@@ -208,3 +208,16 @@ BSCORE="$PWD/app/bscore/bscore" tools/edittest.sh --plain 'src/src/importexport/
 ```
 
 Omit `BSCORE` to build the current checkout first.
+
+The nightly destination checks run the CLI against temporary copies of
+an unpacked four-part project. Metadata and track reports must leave
+their source untouched, even through a link. A loose XML export cannot
+replace the project's main XML or add a sibling. The checks compare the
+entire directory before and after refusal, including symbolic links
+and backups. Repacking a renamed XML by its bare filename must retain
+all four parts. To run these checks alone, set `REFERENCE` and `BSCORE`
+and run `python3 -IB tools/edittest/destinations.py`.
+
+For conversions over 20,000 lines, the plain report shows the first
+mismatch and digests of both complete normalized files. A change beyond
+that preview still invalidates a known difference.

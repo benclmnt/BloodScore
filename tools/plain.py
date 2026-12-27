@@ -45,6 +45,23 @@ def delta(a, b):
     return [l[0] + l[1:].strip() for l in list(difflib.unified_diff(a, b, n=0, lineterm=""))[2:] if l[:2] != "@@"]
 
 
+def conversion_delta(a, b):
+    if a == b: return []
+    # Aligning repeated XML tags across an orchestral score can take hours.
+    # Once equality has failed, show the first mismatch and fingerprint both
+    # complete normalized outputs so a later change still invalidates a known diff.
+    if max(len(a), len(b)) > 20000:
+        i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        def side(sign, rows):
+            digest = hashlib.sha1()
+            for row in rows:
+                digest.update(row.encode())
+                digest.update(b"\n")
+            return [sign + (rows[i].strip() if i < len(rows) else "<EOF>"), f"{len(rows)} lines {digest.hexdigest()}"]
+        return [f"line {i + 1}", *side("-", a), *side("+", b)]
+    return delta(a, b)
+
+
 def verdict(name, diff):
     """Whether a difference is the one tools/known.txt has for this input. The digest comes first in what is printed."""
     if not diff: return (name, "same", [])
@@ -198,7 +215,7 @@ def compare(score, formats, folder):
             read = project if f == "mscz" else loose
             a, b = read(ref[0]), read(ours[0])
             if a != b and f != "musicxml" and idle_beams(path): a, b = without_beams(a), without_beams(b)
-            out.append(verdict(f"{name}.{f}", delta(a, b)))
+            out.append(verdict(f"{name}.{f}", conversion_delta(a, b)))
         else:
             out.append(verdict(f"{name}.{f}", [r.name for r, c in zip(ref, ours) if r.read_bytes() != c.read_bytes() and subprocess.run(
                 ["bash", "-c", '. "$1"; same "$2" "$3"', "same", ROOT / "tools/compare.sh", r, c], capture_output=True).returncode]))
