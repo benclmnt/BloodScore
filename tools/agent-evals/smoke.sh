@@ -40,3 +40,19 @@ HOME="$work" sh skills/install.sh
 HOME="$work" sh skills/install.sh
 test -f "$work/.claude/skills/bloodscore/SKILL.md"
 test -f "$work/.agents/skills/bloodscore-transcribe/SKILL.md"
+printf 'part Alto\n   1.1.1 C4/2 A6/2\n  w1: grüß why??? |\n' > "$work/warnings.bstext"
+code=0
+"$b" check "$work/warnings.bstext" --json 2>"$work/warnings" || code=$?
+test "$code" = 1
+grep -q '"line":2,"column":15.*bar 1, beat 3' "$work/warnings"
+grep -q '"line":3,"column":12.*verse 1' "$work/warnings"
+printf 'L:1/4\nK:G\nF =F F/ F/ G | F2 G2 |]\nw: Up and on we go | back home\n' > "$work/key.abc"
+"$b" --text "$work/key.abc" > "$work/key"
+grep -q 'F#4/4 F4/4 F4/8 F4/8 G4/4' "$work/key"
+grep -q '2.1.1 F#4/2 G4/2' "$work/key"
+printf 'part SA\n1.1.1 C4/1\nw1: Win- |\nw2: Blue |\nmeter 3/4\n2.1.1 D4/2 E4/4\nw1: ter rain |\nw2: _ sky |\n' > "$work/words.bstext"
+"$b" -o "$work/words.mscz" "$work/words.bstext"
+"$b" --diff "$work/words.bstext" "$work/words.mscz"
+"$b" --text "$work/words.mscz" --bars 2-2 > "$work/clip"
+grep -q 'meter 3/4' "$work/clip"
+grep -q 'w2: _ sky |' "$work/clip"

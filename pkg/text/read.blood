@@ -33,7 +33,7 @@ priv struct Row {
     voice: u64
     meter: ms_score.Fraction
     notes: Vec<str> = []
-    attacks: u64 = 0
+    attacks: Vec<i32> = []
     before: u64 = 0
     verses: Set<u64> = Set.new()
     lines: Vec<Verse> = []
@@ -55,11 +55,11 @@ priv fn Row.lyrics(mut r: Row, line: str, n: u64, mut states: Map<(u64,u64),Lyri
     let state = states.get(key) ?? LyricState {}
     if state.through != r.before { state.may_hold = false }
     let from = state.line
-    let slots = state.read(line[colon + 1..], r.attacks, n, colon + 1) catch { e => {
+    let slots = state.read(line[colon + 1..], r.attacks.len(), n, colon + 1) catch { e => {
         fail Problem { line: e.line, column: e.column, message: "${r.where_at()}, verse $v: ${e.message}" }
     } }
     if state.line != from { state.bar = r.bar }
-    state.through = r.before + r.attacks
+    state.through = r.before + r.attacks.len()
     states.insert(key, state)
     r.lines.push(Verse { line: n, bar: r.bar, staff: r.part, voice: r.voice, number: v, slots: move slots })
 }
@@ -75,12 +75,44 @@ pub struct Verse {
     pub slots: Vec<Syllable>
 }
 
+@derive(Copy)
+pub struct Location {
+    pub line: u64 = 0
+    pub column: u64 = 0
+}
+
+// Physical bar, track, offset in MIDI ticks and verse (zero for the note itself).
+@derive(Copy, Eq, Hash)
+struct Address {
+    bar: u64
+    track: u64
+    offset: i32
+    verse: i32 = 0
+}
+
+pub struct Sources {
+    entries: Map<Address,Location> = Map.new()
+}
+
+pub fn Sources.at(s: Sources, bar: u64, track: u64, offset: i32, verse: i32 = 0) -> Location {
+    s.entries.get(Address { bar, track, offset, verse }) ?? Location {}
+}
+
 pub struct Draft {
+    pub sources: Sources = Sources {}
     pub xml: Vec<u8>
     pub verses: Vec<Verse> = []
 }
 
+priv struct PendingTie {
+    pitch: str
+    bar: u64
+    beat: f64
+    start: Location
+}
+
 priv struct Book {
+    sources: Sources = Sources {}
     title: str = ""
     tempo: u64 = 120
     key: i64 = 0
@@ -89,7 +121,7 @@ priv struct Book {
     names: Vec<str> = []
     rows: Vec<Row> = []
     counts: Map<u64,u64> = Map.new()
-    ties: Map<u64, (str, u64)> = Map.new()
+    ties: Map<u64, PendingTie> = Map.new()
     bars: u64 = 0
     headers: Set<str> = Set.new()
 }
@@ -183,12 +215,14 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
         let pitches = pair[0].split("+")
         let rest = pair[0] == "R"
         let back = b.ties.remove(track)
-        if back is .Some(want) && (want.0 != pair[0] || r.bar > want.1 + 1) {
-            fail Problem { line: n, column: start + 1, message: "${r.where_at()}, beat $beat: tie to ${pair[0]}, expected ${want.0} immediately or remove ~" }
+        if back is .Some(want) && (want.pitch != pair[0] || r.bar > want.bar + 1) {
+            fail Problem { line: n, column: start + 1, message: "${r.where_at()}, beat $beat: tie to ${pair[0]}, expected ${want.pitch} immediately or remove ~" }
         }
         if rest && (tie || marks.len() > 1) { fail error }
-        if tie { b.ties.insert(track, (pair[0].clone(), r.bar)) }
-        if !rest && back.is_none() { r.attacks += 1 }
+        let pos = Location { line: n, column: start + 1 }
+        b.sources.entries.insert(Address { bar: r.bar, track, offset: ticks-count }, pos)
+        if tie { b.ties.insert(track, PendingTie { pitch: pair[0].clone(), bar: r.bar, beat, start: pos }) }
+        if !rest && back.is_none() { r.attacks.push(ticks-count) }
         let seen: Set<i32> = Set.new()
         for j in 0..pitches.len() {
             let note = ""
@@ -223,12 +257,14 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
         }
     }
     if ticks != b.meter.ticks() || !dyn.is_empty() {
-        fail Problem { line: n, column: line.len() + 1, message: "${r.where_at()}: got $ticks ticks, expected ${b.meter.ticks()} in ${b.meter.num}/${b.meter.den}. Complete the bar with notes or rests after any dynamic" }
+        let beat = 1.0 + ticks.to_f64() * b.meter.den.to_f64() / (ms_score.DIVISION * 4).to_f64()
+        let fix = if ticks == b.meter.ticks() { "Move !$dyn before its note" } else { "Add notes or rests for the missing ${b.meter.ticks()-ticks} ticks" }
+        fail Problem { line: n, column: line.len() + 1, message: "${r.where_at()}, beat $beat: got $ticks ticks, expected ${b.meter.ticks()} in ${b.meter.num}/${b.meter.den}. $fix" }
     }
     if prev > 0 && b.rows[prev - 1].bar == r.bar && (b.rows[prev - 1].forward != r.forward || b.rows[prev - 1].backward != r.backward) {
         fail Problem { line: n, column: 1, message: "${r.where_at()}: repeat |: and :| must agree across the bar" }
     }
-    b.counts.insert(track, r.before + r.attacks)
+    b.counts.insert(track, r.before + r.attacks.len())
     b.rows.push(move r)
 }
 
@@ -274,7 +310,34 @@ priv fn Book.xml(b: Book) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+// Token offsets count bytes on trimmed lines. Show the original character column.
+fn character(line: str, column: u64) -> u64 {
+    let result: u64 = 1
+    for i in 0..std.num.min(column-1, line.len()) { if line.byte(i) & 0xc0 != 0x80 { result += 1 } }
+    result
+}
+
+priv fn original(lines: [str], pos: Location) -> Location {
+    if pos.line == 0 || pos.line > lines.len() { return pos }
+    let raw = lines[pos.line-1]
+    let indent = raw.find(raw.trim()) ?? 0
+    Location { line: pos.line, column: character(raw, indent + pos.column) }
+}
+
 pub fn parse(text: str) -> Draft fails { Problem } {
+    let lines = text.lines()
+    let draft = read_rows(text) catch { e => {
+        let pos = original(lines, Location { line: e.line, column: e.column })
+        fail Problem { line: pos.line, column: pos.column, message: e.message.clone() }
+    } }
+    let old = std.mem.replace(mut draft.sources, Sources {})
+    for k in old.entries.keys_view() {
+        if old.entries.get_view(k) is .Some(pos) { draft.sources.entries.insert(k, original(lines, pos)) }
+    }
+    move draft
+}
+
+fn read_rows(text: str) -> Draft fails { Problem } {
     let b = Book {}
     let states: Map<(u64,u64),LyricState> = Map.new()
     let n: u64 = 0
@@ -302,7 +365,9 @@ pub fn parse(text: str) -> Draft fails { Problem } {
     }
     if !b.ties.is_empty() {
         let t = b.ties.keys_view()[0]
-        fail Problem { line: n + 1, column: 1, message: "part ${t/ms_score.VOICES+1}, voice ${t%ms_score.VOICES+1}: unfinished tie, supply the same pitch or remove ~" }
+        if b.ties.get_view(t) is .Some(tie) {
+            fail Problem { line: tie.start.line, column: tie.start.column, message: "part ${t/ms_score.VOICES+1}, bar ${tie.bar}, beat ${tie.beat}, voice ${t%ms_score.VOICES+1}: unfinished tie, supply ${tie.pitch} again or remove ~" }
+        }
     }
     let repeat: u64 = 0
     for r in b.rows {
@@ -314,8 +379,17 @@ pub fn parse(text: str) -> Draft fails { Problem } {
         if r.backward { repeat = 0 }
     }
     if repeat > 0 { fail Problem { line: repeat, column: 1, message: "unfinished repeat, add :| to the last repeated bar" } }
-    let draft = Draft { xml: b.xml() }
-    for r in b.rows { for line in r.lines { draft.verses.push(line.clone()) } }
+    let draft = Draft { xml: b.xml(), sources: move b.sources }
+    for r in b.rows {
+        for line in r.lines {
+            for i in 0..line.slots.len() {
+                if line.slots[i].text.is_empty() { continue }
+                let key = Address { bar: r.bar, track: r.track(), offset: r.attacks[i], verse: line.number.to_i32() }
+                draft.sources.entries.insert(key, Location { line: line.line, column: line.slots[i].column })
+            }
+            draft.verses.push(line.clone())
+        }
+    }
     draft
 }
 
