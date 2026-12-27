@@ -100,7 +100,10 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
         r.value = mix(r.value, signed_word(n.pitch))
         r.spelling = pair_word(n.tpc1, n.tpc2)
         let c = s.parent(id)
-        if c.ok() && s.kind(c) is .Chord { r.value = mix(r.value, s.chord_rest(c).grace.index()) }
+        if c.ok() && s.kind(c) is .Chord {
+            r.value = mix(r.value, s.chord_rest(c).grace.index())
+            if s.track(c) < s.ntracks() { r.length = s.actual_ticks(c) }
+        }
     } else if r.kind.is_chord_rest() {
         let c = s.chord_rest(id)
         r.length = c.ticks
@@ -154,12 +157,20 @@ priv fn inventory_score(mut out: Vec<Content>, s: ms_score.Score, score: u32) {
     }
     for i in 0..s.staves.len() {
         let st = s.staves[i]
-        out.push(Content { score, kind: .Staff, track: (i * ms_score.VOICES).to_u16(), value: st.id, link: st.link })
+        let track = (i * ms_score.VOICES).to_u16()
+        out.push(Content { score, kind: .Staff, track, value: st.id, link: st.link })
+        // Bracket slots include unused columns and detached items kept
+        // for undo. Only a staff's current nonempty brackets are written.
+        for id in st.brackets {
+            let b = s.brackets[s.at(id)]
+            if b.ty is .NoBracket || b.span == 0 { continue }
+            out.push(Content { score, track, kind: .BracketItem, value: b.ty.index(), staves: b.span.to_u16() })
+        }
     }
     for i in 1..s.items.len() {
         let id = ms_score.ItemId { raw: i.to_u32() }
         let k = s.kind(id)
-        if k is .Invalid | .Segment | .Mmrest | .MmrestRange | .MeasureNumber | .Notedot || k.is_line_part() || k.is_chord_part() { continue }
+        if k is .Invalid | .BracketItem | .Segment | .Mmrest | .MmrestRange | .MeasureNumber | .Notedot || k.is_line_part() || k.is_chord_part() { continue }
         if !s.alive(id) || s.is_generated(id) { continue }
         // Copying a staff can leave an empty shell alongside the
         // populated tuplet. Only groups with members are written.
@@ -207,6 +218,8 @@ pub enum Effect {
     Insert
     Delete
     Range
+    Voice(u64)
+    Paste(ms_score.Fraction)
     Exchange(u64, u64)
     Mark(ms_score.ElementType)
     LinkedArticulation(ms_score.SymId)
@@ -290,7 +303,7 @@ priv fn score_end(rows: [Content]) -> ms_score.Fraction {
     end
 }
 
-priv fn structural(r: Content) -> bool { r.kind is .Score | .Staff | .Part }
+priv fn structural(r: Content) -> bool { r.kind is .Score | .Staff | .Part | .BracketItem }
 
 priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) -> bool {
     if c.effect is .Trim {
@@ -314,11 +327,17 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
     if !c.includes(r) { return false }
     match c.effect {
         .HideVoice(score) => r.score.to_u64() == score && !(r.kind is .Measure) && !r.kind.is_box()
+        // A voice move can merge chords and split rests. Individual
+        // attacks, words and markings are checked separately below.
+        .Voice(_) => r.kind is .Chord | .Rest | .Accidental | .Tuplet || r.kind.has_voice_assignment() ||
+            r.score != 0 && voice_item(r.kind)
+        .Paste(_) => !r.frame && !(r.kind is .Measure | .Jump | .Marker | .Volta | .Keysig | .Timesig | .BarLine | .LayoutBreak) && !r.kind.is_box()
         .Range => !(r.kind is .Measure) && !r.kind.is_box()
         // The master attacks move exactly. Hidden part voices can
         // disappear or reappear, checked against the resulting master.
-        .Exchange(_, _) => (r.score != 0 && r.kind is .Note | .Chord | .Tuplet) ||
-            r.kind is .Rest | .Accidental | .Fermata | .Tie | .Slur | .Articulation | .Lyrics | .Ornament | .Arpeggio || r.kind.is_spanner()
+        .Exchange(_, _) => (r.score != 0 && r.kind is .Note | .Chord | .Tuplet | .Tie | .Slur) ||
+            r.kind is .Rest | .Accidental | .Fermata | .Articulation | .Lyrics | .Ornament | .Arpeggio ||
+            r.kind.is_spanner() && !(r.kind is .Tie | .Slur)
         .Mark(k) => r.kind == k
         .Verse(v) => r.kind is .Lyrics && r.verse == v
         .Instrument => r.kind is .Accidental | .Keysig | .Clef | .Harmony | .StafftypeChange
@@ -329,7 +348,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         // or glissando goes with the replaced attack, never with the
         // next one, even when both are in the same bar.
         .NoteInput(entered, until) => r.kind is .Rest || (r.at >= entered && r.at < until &&
-            (r.kind is .Chord | .Note | .Tie | .Accidental | .Tuplet || !added && r.kind is .GuitarBend | .Glissando))
+            (r.kind is .Chord | .Note | .Tie | .Accidental | .Tuplet || !added && r.kind is .GuitarBend | .Glissando | .Lyrics | .Arpeggio))
         .Rhythm => r.kind.is_chord_rest() || r.kind is .Tuplet | .Note | .Accidental | .Tie
         _ => false
     }
@@ -345,7 +364,7 @@ priv fn moved_time(t: ms_score.Fraction, c: Contract) -> ms_score.Fraction {
 // allow its membership flags to disappear outside the selected bars.
 priv fn group_cleared(rows: [Content], i: u64, c: Contract) -> bool {
     let r = rows[i]
-    if c.action != "action://notation/delete" || !(r.kind is .MeasureRepeat) || !r.repeat || r.value < 2 { return false }
+    if (c.action != "action://notation/delete" && !(c.effect is .Paste)) || !(r.kind is .MeasureRepeat) || !r.repeat || r.value < 2 { return false }
     if !c.includes(r) { return false }
     let position = r.value
     let j = i
@@ -359,6 +378,131 @@ priv fn group_cleared(rows: [Content], i: u64, c: Contract) -> bool {
         if position == 1 { return prev.at < c.to }
     }
     false
+}
+
+// Deleting a bar removes its attacks, but the first surviving bar
+// still needs the last meter in force on each staff. The inventory
+// value includes the written numerator and denominator and the stretch.
+// A sign on the survivor itself takes precedence.
+priv fn carry_meters(rows: [Content], c: Contract, mut expected: Vec<Content>) {
+    let prior: Map<(u32, u16), u64> = Map.new()
+    let inside: Map<(u32, u16), Content> = Map.new()
+    for r in rows {
+        if !(r.kind is .Timesig) || r.at > c.to { continue }
+        let key = (r.score, r.track)
+        if r.at < c.from { prior.insert(key, r.value) }
+        else if r.at < c.to { inside.insert(key, r) }
+        else { let _ = inside.remove(key) }
+    }
+    for key in inside.keys_view() {
+        let .Some(r) = inside.lookup(key) else { continue }
+        if prior.lookup(key) != .Some(r.value) { expected.push(Content { at: c.from, ..r }) }
+    }
+}
+
+priv fn voice_item(k: ms_score.ElementType) -> bool {
+    k is .Note | .Lyrics | .Arpeggio | .Articulation | .Ornament | .Tapping | .TremoloSinglechord | .Tie | .Slur
+}
+
+priv fn on_voice(track: u16, voice: u64) -> u16 {
+    if track == ms_score.NO_TRACK { return track }
+    (track.to_u64() / ms_score.VOICES * ms_score.VOICES + voice).to_u16()
+}
+
+// The end of a tie or slur can move even when its start was outside
+// the selection. Keep the two addresses independent. An exchange has
+// a unique destination for each endpoint. A blocked voice move may
+// leave either endpoint unchanged.
+priv fn Contract.selected(c: Contract, r: Content, last: bool) -> bool {
+    let at = if last { r.at.add(r.length) } else { r.at }
+    at >= c.from && at < c.to && c.includes(Content { track: if last { r.track2 } else { r.track }, ..r })
+}
+
+priv fn voice_track(track: u16, effect: Effect) -> u16 {
+    if track == ms_score.NO_TRACK { return track }
+    let v = track.to_u64() % ms_score.VOICES
+    if effect is .Exchange(a, b) { return on_voice(track, if v == a { b } else { a }) }
+    if effect is .Voice(voice) { return on_voice(track, voice) }
+    track
+}
+
+priv fn moved_line(c: Contract, row: Content) -> Content {
+    let r = row
+    if c.selected(row, false) {
+        r.track = voice_track(row.track, c.effect)
+        r.start_anchor = voice_track(row.start_anchor, c.effect)
+    }
+    if c.selected(row, true) {
+        r.track2 = voice_track(row.track2, c.effect)
+        r.end_anchor = voice_track(row.end_anchor, c.effect)
+    }
+    r
+}
+
+// Cancel unchanged items first. A note blocked by an overlapping chord
+// can stay in place. Every note which leaves must arrive in the requested
+// voice at its original tick, sounding for the same length. New copies
+// may receive fresh link numbers, checked against the actual parts by
+// the linked-track comparison. Hidden part voices can omit the attack.
+priv fn moved_voice(c: Contract, row: Content, added: bool) -> Content {
+    let r = Content { link: 0, ..row }
+    if r.kind.is_spanner() { return moved_line(c, r) }
+    if !added { r.track = voice_track(row.track, c.effect) }
+    r
+}
+
+// Concert spelling stays with a pasted note. Written spelling is
+// recomputed if an instrument change lies between source and target.
+priv fn paste_item(r: Content, at: ms_score.Fraction) -> Content {
+    Content { at, link: 0, spelling: r.spelling >> 32, ..r }
+}
+
+// A range paste starts at the first chord or rest of each copied
+// voice. An absent voice leaves its destination alone. When the bar
+// boundaries match, no attack needs splitting or tying across a new
+// boundary, so compare all notes and words with the original snapshot.
+// This also handles overlapping copies and catches a lost note even
+// when all linked staves and excerpts are missing it together.
+priv fn pasted_music(before: [Content], after: [Content], c: Contract, source: ms_score.Fraction) -> Vec<Violation> {
+    let stop = source.add(c.to.sub(c.from))
+    let starts: Map<u16, ms_score.Fraction> = Map.new()
+    let grid: Vec<(ms_score.Fraction, ms_score.Fraction)> = []
+    let target: Vec<(ms_score.Fraction, ms_score.Fraction)> = []
+    let expected: Vec<Content> = []
+    let actual: Vec<Content> = []
+    for r in before {
+        if r.score != 0 { break }
+        if r.kind is .Measure && r.at >= c.from && r.at < c.to { target.push((r.at.sub(c.from), r.length)) }
+        if r.at < source || r.at >= stop { continue }
+        if r.kind is .Measure { grid.push((r.at.sub(source), r.length)) }
+        if r.kind.is_chord_rest() && !starts.contains(r.track) { starts.insert(r.track, r.at.sub(source)) }
+        if r.kind is .Note | .Lyrics {
+            expected.push(paste_item(r, c.from.add(r.at.sub(source))))
+        }
+    }
+    if grid != target { return [] }
+    for r in before {
+        if r.score != 0 || r.at < c.from || r.at >= c.to || !(r.kind is .Note | .Lyrics) { continue }
+        if r.at.sub(c.from) < (starts.lookup(r.track) ?? ms_score.FRACTION_MAX) {
+            expected.push(paste_item(r, r.at))
+        }
+    }
+    for r in after {
+        if r.score == 0 && r.at >= c.from && r.at < c.to && r.kind is .Note | .Lyrics {
+            actual.push(paste_item(r, r.at))
+        }
+    }
+    expected.sort()
+    actual.sort()
+    compare_rows(expected, actual, Contract { action: c.action.clone() })
+}
+
+// Replacing the start of a tie can make the continuation need its
+// own accidental. Only allow the extra sign at the old endpoint.
+priv fn revealed_accidental(before: [Content], c: Contract, r: Content) -> bool {
+    if !(c.effect is .Paste) || !(r.kind is .Accidental) || r.at < c.to { return false }
+    before.any { x => x.score == r.score && x.kind is .Tie && x.at >= c.from && x.at < c.to &&
+        x.track2 == r.track && x.at.add(x.length) == r.at && c.includes(x) }
 }
 
 /// Compare sorted multisets, so two identical annotations count twice.
@@ -376,6 +520,11 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
         return compare_rows(a, b, c)
     }
     if c.effect is .Staves(edit) { return check_staves(before, after, c, edit) }
+    if c.effect is .Paste(source) {
+        let bad = pasted_music(before, after, c, source)
+        for v in compare_rows(before, after, c) { bad.push(v.clone()) }
+        return bad
+    }
     compare_rows(before, after, c)
 }
 
@@ -403,14 +552,21 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
     }
     let end = score_end(after)
     let expected = Vec.with_capacity<Content>(before.len())
+    let split: Set<(u32, u16)> = Set.new()
+    if c.effect is .Delete && c.to < score_end(before) { carry_meters(before, c, mut expected) }
     for row in before {
         let r = row
         if c.effect is .Delete && permits(c, r, false, end) { continue }
-        if c.effect is .Exchange(a, b) && r.score == 0 && r.at >= c.from && r.at < c.to && c.includes(r) &&
-            r.kind is .Note | .Chord | .Tuplet {
-            let t = r.track.to_u64()
-            let v = t % ms_score.VOICES
-            r.track = (t - v + (if v == a { b } else { a })).to_u16()
+        // When the pedal ends inside a later chord, the uncovered tail
+        // returns at the new boundary with the same pitch and release.
+        if c.effect is .NoteInput(entered, until) && c.action == "realtime" && r.kind is .Note &&
+            r.at > entered && r.at < until && r.at.add(r.length) > until && c.includes(r) {
+            split.insert((r.score, r.track))
+            expected.push(Content { at: until, length: r.at.add(r.length).sub(until), ..r })
+        }
+        if c.effect is .Exchange && r.score == 0 {
+            if r.kind is .Tie | .Slur { r = moved_line(c, row) }
+            else if r.kind is .Note | .Chord | .Tuplet && c.selected(r, false) { r.track = voice_track(r.track, c.effect) }
         }
         if c.effect is .Insert | .Delete && !structural(r) {
             // The opening signs stay ahead of an inserted measure.
@@ -439,12 +595,14 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
             }
         }
     }
-    if c.effect is .Insert | .Delete | .Exchange | .LinkedArticulation { expected.sort() }
+    if !split.is_empty() || c.effect is .Insert | .Delete | .Exchange | .LinkedArticulation { expected.sort() }
     if c.effect is .Trim {
         for r in after {
             if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
         }
     }
+    let leaving: Vec<Content> = []
+    let arriving: Vec<Content> = []
     let (i, j) = (0u64, 0u64)
     while i < expected.len() || j < after.len() {
         if i < expected.len() && j < after.len() && expected[i] == after[j] {
@@ -454,10 +612,24 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
         }
         let added = i == expected.len() || j < after.len() && after[j] < expected[i]
         let r = if added { after[j] } else { expected[i] }
-        if c.effect is .Delete || !permits(c, r, added, end) {
-            if added || !group_cleared(expected, i, c) { bad.push(Violation { action: c.action.clone(), row: r, added }) }
+        if added && r.kind is .Chord && split.contains((r.score, r.track)) && c.effect is .NoteInput(_, until) && r.at == until {
+            j += 1
+            continue
+        }
+        if c.effect is .Voice && r.score == 0 && voice_item(r.kind) &&
+            (c.selected(r, false) || r.kind.is_spanner() && c.selected(r, true)) {
+            let moved = moved_voice(c, r, added)
+            if added { arriving.push(moved) } else { leaving.push(moved) }
+        } else if c.effect is .Delete || !permits(c, r, added, end) {
+            let allowed = if added { revealed_accidental(before, c, r) } else { group_cleared(expected, i, c) }
+            if !allowed { bad.push(Violation { action: c.action.clone(), row: r, added }) }
         }
         if added { j += 1 } else { i += 1 }
+    }
+    if !leaving.is_empty() || !arriving.is_empty() {
+        leaving.sort()
+        arriving.sort()
+        for v in compare_rows(leaving, arriving, Contract { action: c.action.clone() }) { bad.push(v.clone()) }
     }
     bad
 }

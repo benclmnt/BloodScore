@@ -149,3 +149,22 @@ chords and its pedal to the top. The checker plans the new staff numbers
 from the original score, including excerpts with a different instrument
 order. It checks both ends of cross-staff lines. A transposition from
 changing instruments may respell a note but must preserve its pitch.
+
+## Meters, voices and range paste
+
+Deleting bars must carry the last change of meter onto the first surviving
+bar if that bar has no sign of its own. This is checked on each staff of
+each score. Equal bar lengths can still have different written meters,
+and an ordinary 4/4 can end a local 4/4 with a different stretch.
+
+The voices theme moves single notes and whole chords, exchanges voices
+and raises pitches across ties. A blocked move may keep a note in place.
+A moved note must reach the requested voice with the same pitch, spelling,
+start and duration. A merge must keep both voices' lyrics and arpeggios.
+
+For `case copy-paste FIRST LAST TARGET`, the destination spans the copied
+duration. When the bar boundaries match, the tester compares the pasted
+attacks and words with the source snapshot, including overlapping copies.
+A voice absent from the source must keep its notes at the destination.
+Across different bar lengths the checker protects structural items and
+surrounding music but does not predict how the editor splits chords.
