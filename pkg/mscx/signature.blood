@@ -269,10 +269,24 @@ pub fn EngravingPlan.prepare_courtesies(mut plan: EngravingPlan, s: ms_score.Sco
     true
 }
 
+// Layout can suppress a stored announcement and even replace the next
+// system's key with its predecessor. On a real save it may refresh an
+// announcement, but never erase it or rewrite an actual key change.
+fn Writer.signature_source(w: Writer, s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
+    if w.closed { return id }
+    let .Some(source) = w.save.plan.courtesies.lookup(id) else { return id }
+    if w.save.mode.seed.is_none() { return source }
+    if source.ok() && announces_signature(s.segment(s.parent(id)).ty) { source } else { id }
+}
+
+fn announces_signature(ty: ms_score.SegType) -> bool {
+    ty == ms_score.SEG_KEY_SIG_ANNOUNCE || ty == ms_score.SEG_TIME_SIG_ANNOUNCE
+}
+
 priv fn write_timesig(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     // TimeSig::setFrom updates the meter and its strings only. The
     // original item keeps its identity, appearance, groups and flags.
-    let source = if w.closed { id } else { w.save.plan.courtesies.lookup(id) ?? id }
+    let source = w.signature_source(s, id)
     write_time_event(mut w, s, id, source)
 }
 
@@ -325,7 +339,12 @@ test "TWrite TimeSig: keep both scale axes after courtesy flags and on an inheri
 
 priv fn write_courtesy(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     write_override(mut w, s, id, .ShowCourtesy)
-    write_override(mut w, s, id, .IsCourtesy)
+    // Before 4.50 placement, not the property, determines the role.
+    // Read460 needs the flag even if it was absent in the old file.
+    let seg = s.parent(id)
+    if w.save.mode.seed.is_some() && seg.ok() && s.kind(seg) == .Segment {
+        if announces_signature(s.segment(seg).ty) { w.flag("isCourtesy", true) }
+    } else { write_override(mut w, s, id, .IsCourtesy) }
 }
 
 test "Engraving_KeySigTests.keysigMode: change the initial signature to Dorian" {
@@ -617,7 +636,7 @@ priv fn correct_change_keys(mut s: ms_score.Score, m: ms_score.ItemId, ctx: Staf
 priv fn write_keysig(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     // MeasureLayout::setCourtesyKeySig copies the whole KeySigEvent,
     // not the item's visibility, position or identity.
-    let source = if w.closed { id } else { w.save.plan.courtesies.lookup(id) ?? id }
+    let source = w.signature_source(s, id)
     if source.ok() { write_key_event(mut w, s, id, s.key_sigs[s.at(source)]) }
     else { write_key_event(mut w, s, id, ms_score.KeySig { key: 0, concert: 0 }) }
 }
@@ -653,7 +672,7 @@ priv fn write_key_event(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, k
     // KeySig::propertyDelegate reads the real key's courtesy flags when
     // there is a key change at exactly this tick in the next measure.
     let delegate = id
-    if id.ok() && s.get_bool(id, .IsCourtesy) && s.parent(id).ok() {
+    if diagnostic && id.ok() && s.get_bool(id, .IsCourtesy) && s.parent(id).ok() {
         let next = s.next_segment_across(s.parent(id), ms_score.SEG_KEY_SIG)
         if next.ok() && s.tick(next) == s.tick(id) {
             let other = s.el(next, s.track(id))
@@ -1028,6 +1047,37 @@ test "TRead additive time signatures, reduced local stretch, beam groups and cus
     let second = s.create(.Keysig, 0)
     read_keysig(mut rd, mut s, second, ms_score.Interval {})?
     assert s.key_sigs[1] == s.key_sigs[0]
+}
+
+test "a hidden trailer stays an announcement and its removal in layout cannot reset the next key" {
+    let key = "<concertKey>2</concertKey>"
+    let meter = "<sigN>4</sigN><sigD>4</sigD>"
+    let rest = "<Rest><durationType>measure</durationType></Rest>"
+    for (version, flag) in [("4.10", ""), ("4.70", "<isCourtesy>1</isCourtesy>")] {
+        let first = "<Measure><voice><KeySig><concertKey>-1</concertKey></KeySig>$rest<KeySig>$key<visible>0</visible>$flag</KeySig><TimeSig>$meter<scale w='1.5' h='1'/>$flag</TimeSig></voice></Measure>"
+        let next = "<Measure><voice><KeySig>$key<showCourtesySig>0</showCourtesySig></KeySig><TimeSig>$meter</TimeSig>$rest</voice></Measure>"
+        let s = read_mscx("<museScore version='$version'><Score><Part><Staff/></Part><Staff>$first$next</Staff></Score></museScore>")?
+        let k = s.el(s.first_segment(s.first_measure(), ms_score.SEG_KEY_SIG_ANNOUNCE), 0)
+        let t = s.el(s.first_segment(s.first_measure(), ms_score.SEG_TIME_SIG_ANNOUNCE), 0)
+        let real = s.key_sig(0, s.measure(s.last_measure()).tick)
+        assert k.ok() && t.ok() && real.ok() && k != real
+        for prior in [real, ms_score.NO_ITEM, s.key_sig(0, ms_score.FRACTION_ZERO)] {
+            let plan = EngravingPlan {}
+            if prior != real {
+                plan.courtesies.insert(real, prior)
+                plan.courtesies.insert(k, ms_score.NO_ITEM)
+                plan.courtesies.insert(t, ms_score.NO_ITEM)
+            }
+            let copy = preview_cut(s, plan, Cut {})?
+            let bar = copy.first_measure()
+            let announcement = copy.el(copy.first_segment(bar, ms_score.SEG_KEY_SIG_ANNOUNCE), 0)
+            let time = copy.el(copy.first_segment(bar, ms_score.SEG_TIME_SIG_ANNOUNCE), 0)
+            assert !copy.is_visible(announcement) && copy.get_bool(announcement, .IsCourtesy)
+            assert copy.get_point(time, .Scale).x == 1.5 && copy.get_bool(time, .IsCourtesy)
+            let change = copy.key_sig(0, copy.measure(copy.last_measure()).tick)
+            assert !copy.get_bool(change, .ShowCourtesy) && copy.key_sigs[copy.at(change)].key == 2
+        }
+    }
 }
 
 test "MeasureRead: hidden courtesy signatures are announcements, and meters change nothing" {
