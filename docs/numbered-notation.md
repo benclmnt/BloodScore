@@ -50,6 +50,10 @@ V    Burung kecil terbang
 | `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by one attack. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
 
+In [Pagi di Bukit](../pkg/angka/tests/hyphens.angka), the first verse starts with `Pa-_ gi`. Sing **Pa** on the first two notes and **gi** on the third. The hyphen joins them into *Pagi*. The second verse starts with `A-wan _ pun`. The line extends **wan** through the third note and **pun** starts a new word. BloodScore prints the hyphen immediately before the extension line on numbered staves when a word continues. The same convention applies across the first barline in `ce-` followed by `_ rah`.
+
+![Two verses with holds inside and between words](../pkg/angka/tests/hyphens.svg)
+
 ```sh
 app/bscore/bscore -T 30 -r 200 -o proof.png pkg/angka/tests/pagi.angka
 app/bscore/bscore -o proof.pdf pkg/angka/tests/pagi.angka
