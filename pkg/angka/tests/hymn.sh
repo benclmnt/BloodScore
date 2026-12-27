@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Check presentation order, line limits, slide size and output safety.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/../../.." && pwd)"
+bin="${BSCORE:-$root/app/bscore/bscore}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+pagi="$root/pkg/angka/tests/pagi.angka"
+senja="$root/pkg/angka/tests/senja.angka"
+
+"$bin" --hymn words --order '1 R 2 R' -o words.png "$pagi"
+file words-1.png | grep -q '1920 x 1080'
+cmp words-2.png words-4.png
+test ! -e words-5.png
+"$bin" --hymn words --order '2' --lines 1 -o split.png "$pagi"
+test -s split-2.png
+test ! -e split-3.png
+"$bin" --hymn slides --order '2 1' --font-size 32 -o verses.pdf "$senja"
+pdfinfo verses.pdf > info
+grep -Eq '^Pages: +2$' info
+grep -Eq '^Page size: +1152 x 648 pts' info
+"$bin" --hymn slides --order '1 R' -o numbered.png "$pagi"
+test -s numbered-1.png
+test -s numbered-2.png
+"$bin" --hymn sheet -o words.pdf "$pagi"
+"$bin" --hymn hymnal -o stanzas.pdf "$senja"
+"$bin" --hymn aligned -o aligned.pdf "$senja"
+for f in words stanzas aligned; do pdfinfo "$f.pdf" > info; grep -Eq '^Pages: +1$' info; done
+# A stanza longer than the page width must continue on another line.
+{
+    head -4 "$senja"
+    for _ in {1..8}; do tail -12 "$senja"; done
+} > long.angka
+"$bin" --hymn hymnal -o long.pdf long.angka
+pdftotext -layout long.pdf long.txt
+test "$(grep -o 'Bulan' long.txt | wc -l)" -eq 8
+"$bin" --hymn slides --lines 1 --order 1 -o long-slides.pdf long.angka
+pdfinfo long-slides.pdf > info
+test "$(awk '/^Pages:/ {print $2}' info)" -gt 1
+cp words.pdf keep.pdf
+for layout in aligned slides; do
+    if "$bin" --hymn "$layout" -o keep.pdf "$pagi" 2>diagnostic; then exit 1; fi
+    grep -q 'align' diagnostic
+    cmp words.pdf keep.pdf
+done
+if "$bin" --hymn words --order '1 R 3' -o keep.pdf "$pagi" 2>diagnostic; then exit 1; fi
+grep -q 'unknown verse' diagnostic
+cmp words.pdf keep.pdf
+if "$bin" --hymn slides -o song.mscz "$senja" 2>diagnostic; then exit 1; fi
+test ! -e song.mscz
+echo 'hymn exports passed'

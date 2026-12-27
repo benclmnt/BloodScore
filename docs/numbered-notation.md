@@ -61,6 +61,30 @@ app/bscore/bscore -o check.angka pkg/angka/tests/pagi.angka
 
 Compare each rendered bar with the paper using the [transcription workflow](../skills/bloodscore-transcribe/angka.md). The importer gives line and column diagnostics. Text export rebuilds the beats from the current score and checks the result on reimport. Keep the native score for material beyond the text format.
 
+## Printing and projecting a hymn
+
+Use an `.angka` transcription as the source. Each layout writes PDF or PNG. For example, show the numbered music for two aligned verses of Senja, then make lyric slides for Cahaya Pagi including its separate second stanza.
+
+```sh
+bscore --hymn slides --order '1 2' --font-size 32 --lines 2 -o senja.pdf pkg/angka/tests/senja.angka
+bscore --hymn words --order '1 R 2 R' -o pagi.png pkg/angka/tests/pagi.angka
+bscore --hymn sheet -o lyrics.pdf pkg/angka/tests/pagi.angka
+bscore --hymn hymnal -o book.pdf pkg/angka/tests/senja.angka
+bscore --hymn aligned -o choir.pdf pkg/angka/tests/senja.angka
+```
+
+| Layout | Result |
+| --- | --- |
+| `slides` | Numbered 16∶9 slides, one selected lyric row under the melody. Starts at 32 points for the digits. |
+| `words` | Lyrics on 16∶9 slides, starting at 40 points. |
+| `sheet` | A4 lyrics sheet, starting at 16 points. |
+| `hymnal` | Verse 1 under the notes and the remaining verses as numbered stanzas below. |
+| `aligned` | Every aligned verse under the notes. |
+
+For slides or a sheet, `--order` takes space-separated verse numbers and `R` for the single shared refrain. The first bar marked `Refrein` through the end of the song forms that refrain. Without an order each verse appears once, followed by the refrain. Start a plain stanza with a number as in `V 2. Langit mulai terang`. Additional `V` lines continue it. The words and sheet layouts join divided syllables into words. To show a plain stanza with music, first enter its syllables as `wN:` rows in place of its `V` lines. BloodScore refuses to guess their alignment.
+
+Each new verse or refrain starts a new slide. Set `--lines` to cap the number of text lines or complete music systems per slide (default 4). Longer sections continue on another slide. Use `--font-size` for slides or a sheet. Music scales down further when needed to fit. A slide PNG defaults to 1920 × 1080 pixels. Use `-r` to set the resolution in dpi. A PDF contains the whole sequence. PNG files are numbered from `-1.png` in display order.
+
 ## Editing one verse
 
 Use the same lyric lines for numbered and staff notation. For example, change the second verse of [Senja](../pkg/angka/tests/senja.angka) and check both verses in the saved score.
