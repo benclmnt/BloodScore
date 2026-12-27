@@ -190,6 +190,7 @@ pub enum Effect {
     Insert
     Delete
     Range
+    Exchange(u64, u64)
     Mark(ms_score.ElementType)
     Verse(i32)
     Pitch
@@ -210,6 +211,42 @@ pub struct Contract {
     pub to: ms_score.Fraction = ms_score.FRACTION_MAX
     pub first_track: u64 = 0
     pub end_track: u64 = std.u64.MAX
+    // In inventory order, so discarded scores kept for redo cannot
+    // accidentally receive the permissions of a live part.
+    tracks: Vec<Vec<bool>> = []
+}
+
+/// Resolve a master selection before the edit. A linked TAB and its
+/// source share a voice, whereas part voices can be hidden or renumbered.
+pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
+    let s: view ms_score.Score = d.scores[0]
+    let primary = s.primary_staves()
+    let selected = Vec.filled(s.ntracks(), false)
+    for t in std.num.min(c.first_track, s.ntracks())..std.num.min(c.end_track, s.ntracks()) {
+        let v = t % ms_score.VOICES
+        let index = primary[t / ms_score.VOICES] * ms_score.VOICES + v
+        if c.effect is .Exchange(a, b) {
+            // Selecting both members exchanges the voices twice.
+            if v == a || v == b { selected[index] = !selected[index] }
+        } else { selected[index] = true }
+    }
+    let master = [selected[primary[t / ms_score.VOICES] * ms_score.VOICES + t % ms_score.VOICES] for t in 0..s.ntracks()]
+    c.tracks = [master]
+    for ex in d.excerpts {
+        let part = Vec.filled(d.scores[ex.score].ntracks(), false)
+        for (a, b) in ex.tracks {
+            if a.to_u64() < c.tracks[0].len() && b.to_u64() < part.len() && c.tracks[0][a.to_u64()] { part[b.to_u64()] = true }
+        }
+        c.tracks.push(part)
+    }
+}
+
+priv fn Contract.includes(c: Contract, r: Content) -> bool {
+    let t = r.track.to_u64()
+    let i = r.score.to_u64()
+    if !c.tracks.is_empty() { return i < c.tracks.len() && t < c.tracks[i].len() && c.tracks[i][t] }
+    if c.effect is .Exchange(a, b) && t % ms_score.VOICES != a && t % ms_score.VOICES != b { return false }
+    t >= c.first_track && t < c.end_track
 }
 
 pub struct Violation {
@@ -247,10 +284,14 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
     if structural(r) || r.at < c.from || r.at >= c.to { return false }
     if c.effect is .Delete { return !added }
     if c.effect is .Insert { return added && !r.repeat && r.kind is .Measure | .Rest | .Timesig | .Keysig | .Clef | .BarLine }
-    if r.track.to_u64() < c.first_track || r.track.to_u64() >= c.end_track { return false }
+    if !c.includes(r) { return false }
     match c.effect {
         .HideVoice(score) => r.score.to_u64() == score && !(r.kind is .Measure) && !r.kind.is_box()
         .Range => !(r.kind is .Measure) && !r.kind.is_box()
+        // The master attacks move exactly. Hidden part voices can
+        // disappear or reappear, checked against the resulting master.
+        .Exchange(_, _) => (r.score != 0 && r.kind is .Note | .Chord | .Tuplet) ||
+            r.kind is .Rest | .Accidental | .Fermata | .Tie | .Slur | .Articulation | .Lyrics | .Ornament | .Arpeggio || r.kind.is_spanner()
         .Mark(k) => r.kind == k
         .Verse(v) => r.kind is .Lyrics && r.verse == v
         .Pitch => r.kind is .Note | .Accidental | .Tie
@@ -276,7 +317,7 @@ priv fn moved_time(t: ms_score.Fraction, c: Contract) -> ms_score.Fraction {
 priv fn group_cleared(rows: [Content], i: u64, c: Contract) -> bool {
     let r = rows[i]
     if c.action != "action://notation/delete" || !(r.kind is .MeasureRepeat) || !r.repeat || r.value < 2 { return false }
-    if r.track.to_u64() < c.first_track || r.track.to_u64() >= c.end_track { return false }
+    if !c.includes(r) { return false }
     let position = r.value
     let j = i
     while j > 0 {
@@ -320,6 +361,12 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
     for row in before {
         let r = row
         if c.effect is .Delete && permits(c, r, false, end) { continue }
+        if c.effect is .Exchange(a, b) && r.score == 0 && r.at >= c.from && r.at < c.to && c.includes(r) &&
+            r.kind is .Note | .Chord | .Tuplet {
+            let t = r.track.to_u64()
+            let v = t % ms_score.VOICES
+            r.track = (t - v + (if v == a { b } else { a })).to_u16()
+        }
         if c.effect is .Insert | .Delete && !structural(r) {
             // The opening signs stay ahead of an inserted measure.
             // A written end barline belongs to the preceding measure.
@@ -331,7 +378,7 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
         }
         expected.push(r)
     }
-    if c.effect is .Insert | .Delete { expected.sort() }
+    if c.effect is .Insert | .Delete | .Exchange { expected.sort() }
     if c.effect is .Trim {
         for r in after {
             if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
