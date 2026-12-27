@@ -117,7 +117,13 @@ The SoundFont check follows the expression controller (CC11) on each
 sounding lane. When several voices set a level on the same tick, the
 last value reaches the instrument. A silent voice can therefore change
 the volume of every remaining note. The check includes the level at
-entry and changes during held notes.
+entry and changes during held notes. Reports name the stream that
+changed, SMF for the exported MIDI or SoundFont for the synth.
+
+The exponential hairpin in `exponent.mscx` has an opening attack the
+writer cannot reproduce in both streams. Its cut may refuse safely.
+In `quiet-entry.mscx` the opening rest leaves the later attacks
+representable. Saving that cut must succeed.
 
 The selection theme also samples both sides of a barline crossed by
 a pedal, hairpin or octave line. Other scripts keep a secondary voice
