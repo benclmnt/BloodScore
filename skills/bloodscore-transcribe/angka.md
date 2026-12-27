@@ -25,7 +25,9 @@ bscore -o check.angka hymn.angka
 diff -u hymn.angka check.angka
 ```
 
-Resolve each line and column diagnostic and rerender. Never use force to pass a damaged bar. Inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a high dot touching the arc.
+Group the `--lyrics-check` diagnostics by bar. If both verses have one more syllable than sung notes, first look for a missed attack or a spurious tie in that bar. Compare each row with the source before inserting a skip or hold. Rerun the check after fixing the rows, including any holds crossing into the next bar. Never use force to pass a damaged bar.
+
+Rerender and inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a high dot touching the arc.
 
 For small print, compare an enlarged proof and a second proof at the source scale. Match the digit heights in the second proof. When two digits share duration lines, count the dots above the pair and check which digit each dot sits over. For a suspected high dot, follow the top line to the end of the group. Look for a separate mark centered over the digit. In particular, compare a final 2 with other 2s on the page. A thick line ending or a breath just to its right can suggest a high dot. If still unsure, render both readings (`[1[12']]` and `[1[12^']]`, for example) and flag the bar if the source cannot distinguish them.
 

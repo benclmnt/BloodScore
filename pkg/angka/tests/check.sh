@@ -32,6 +32,24 @@ status=0
 test "$status" -eq 1
 grep -q 'bad.angka:4:5:.*bar 1, verse 1.*4 sung notes.*2 slots' "$tmp/diagnostic"
 
+# A single pass identifies all misaligned rows and cannot publish a
+# partial score. The third row has a checkpoint inside a word group.
+sed -e 's/Se-nja da-tang/Se-nja/' -e 's/Bu-lan ter-bit/Bu-lan ter-bit kini/' \
+    -e 's/La-ngit pun/La-ngit | pun/' "$tmp/senja.angka" > "$tmp/multiple.angka"
+status=0
+"$bin" --lyrics-check "$tmp/multiple.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'multiple.angka:' "$tmp/diagnostic")" -eq 3
+grep -q 'multiple.angka:6:5:.*bar 1, verse 1.*4 sung notes.*2 slots' "$tmp/diagnostic"
+grep -q 'multiple.angka:7:20:.*bar 1, verse 2.*4 sung notes.*5 slots' "$tmp/diagnostic"
+grep -q 'multiple.angka:12:5:.*bar 3, verse 1.*3 sung notes.*2 slots' "$tmp/diagnostic"
+cp "$tmp/senja.mscz" "$tmp/keep.mscz"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/multiple.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A marking outside the transcription format must survive in the native
 # score. Do not overwrite a transcription with a lossy approximation.
 "$bin" -o "$tmp/original.mscx" "$root/pkg/angka/tests/pagi.angka"
