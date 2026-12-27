@@ -1,0 +1,22 @@
+<!-- SPDX-License-Identifier: MIT -->
+# Scores with Claude Code or Codex
+
+Put bscore on PATH. Run sh skills/install.sh from the checkout to link the two skills for both clients. See the [worked example and format](../skills/bloodscore/SKILL.md) and [transcription workflow](../skills/bloodscore-transcribe/SKILL.md).
+
+## Check a correction
+
+    bscore --text song.mscz --part 1 --bars 3-4
+    bscore edit song.mscz --dry-run 'set bar 3 beat 2 part 1 voice 1 to E4 quarter'
+    bscore edit song.mscz -o fixed.mscz 'set bar 3 beat 2 part 1 voice 1 to E4 quarter'
+    bscore --diff song.mscz fixed.mscz
+    bscore check fixed.mscz --json
+    bscore --lyrics-check fixed.mscz
+    bscore --render fixed.mscz --bars 3-4 -o proof.png
+
+Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof.png with the source before reporting success. A crop covers a rectangle on one page, so it may include neighboring music. Use smaller ranges for page breaks.
+
+## Input limits
+
+The compact format handles regular bars, one staff per declared part, up to four voices, and a fixed key, meter and tempo. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The initial ABC reader accepts one melody in C with explicit L:1/4 or L:1/8, integer note lengths, rests, ties and optional w: lyrics with bar checkpoints. It rejects unsupported tokens.
+
+Check flags structural issues and likely transcription errors. Vocal ranges are approximate. A missing syllable in an existing score may be an intentional skip. Compare the lyric chart with the page. Keep a separate source and verify the reopened project.

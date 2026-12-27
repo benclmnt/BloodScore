@@ -1,0 +1,54 @@
+---
+name: bloodscore
+description: Read, draft, edit and verify sheet music with bscore. Use for MuseScore projects, MusicXML, simple ABC melodies, lyrics, score questions, and visual checks against sheet music.
+---
+<!-- SPDX-License-Identifier: MIT -->
+
+# Working with BloodScore
+
+Use the installed bscore or app/bscore/bscore in a checkout. See [the CLI reference](commands.md). Keep the source intact. Give each output a fresh path.
+
+## Read before editing
+
+Run bscore --text song.mscz to learn the parts, or narrow it with --part 2 --bars 1-4. Addresses count physical bars, staves and voices from 1. Pitches sound at concert pitch. The text view omits layout and advanced notation. For existing scores, edit the original project by address. Rebuilding it from a summary can discard music.
+
+## Draft a score
+
+Save the following example as wind.bstext.
+
+    title Wind
+    meter 4/4
+    key 0
+    tempo 96
+    part Soprano
+    part Alto
+    1.1.1 !mp C4/4 D4/4 E4/2
+    w1: Win-ter wind |
+    w2: Soft _ rain |
+    1.2.1 G3/2 A3/2
+    2.1.1 F4/2~ F4/4 R/4
+    w1: blows |
+    2.2.1 A3/2 G3/2
+
+Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests.
+
+- Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Tie to the same pitch with a trailing ~. Place !mf before a note or append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
+- Put one w1: line per bar under its voice. Use w2: for verse two. Give one slot per sung chord, skipping rests and tied continuations. A hyphen splits syllables, _ holds one more attack, * leaves one blank and ~ joins words on one attack. End with |. Keep split words and holds within a bar.
+- Use a richer input format when the page needs tuplets, changing meter, slurs or pickups. Preserve uncertain readings as questions for the user.
+
+## Verify and fix
+
+    bscore check wind.bstext --json
+    bscore -o wind.mscz wind.bstext
+    bscore --lyrics-check wind.mscz
+    bscore --render wind.mscz --bars 1-2 -o proof.png
+    bscore --diff wind.bstext wind.mscz
+
+Read stderr even on success. JSON diagnostics have file, line, column, severity and message. Zero location means a score-level finding. Follow the part, bar, beat and voice in the message. For a short verse, count attacks again before adding a skip. Check returns 1 for findings. An import failure has its own nonzero status. Diff returns 1 for changed rows. Inspect the PNG and compare with the source, including rhythms, octave, lyric placement, ties and repeat signs. Silence from check cannot verify intent.
+
+    bscore edit wind.mscz --dry-run 'set bar 1 beat 2 part 1 voice 1 to Eb4 quarter'
+    bscore edit wind.mscz -o lower.mscz 'transpose bars 1-2 -2'
+    bscore --diff wind.mscz lower.mscz
+    bscore check lower.mscz
+
+A set command changes one untied note of the stated duration on the first staff of the chosen part. Beat units follow the meter denominator. Transpose takes signed semitones up to an octave and an optional trailing part number written as part 2. Inspect every changed row. Report the output path, checks run and remaining uncertainty.
