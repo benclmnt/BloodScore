@@ -72,12 +72,13 @@ pub fn lyric_command(args: Args, with_thumbnail: bool = true) needs { Machine, s
     let opened = bad_places(d)
     if !same {
         let track = only ?? (ms_angka.lyric_track(d.scores[0], verse) catch { p => fail lyric_error(args, input, p.message) })
-        let words = ms_angka.verse_words(d.scores[0], track, verse.to_u64(), line) catch { p => fail lyric_error(args, file, p.message, p.line, p.column) }
-        if words.is_empty() { fail lyric_error(args, input, "the chosen track has no attacks") }
-        keep_extenders(d.scores[0], mut words, verse - 1)
-        replace_verse(mut d, words, verse - 1, args, input)?
-        let errors = ms_angka.lyric_issues(d.scores[0], verse, .Some(track))
-        if !errors.is_empty() { fail lyric_error(args, input, errors[0]) }
+        let issues = ms_angka.lyric_issues(d.scores[0], verse, .Some(track))
+        let changes = verse_changes(d.scores[0], track, verse - 1, line) catch { p => fail lyric_error(args, file, p.message, p.line, p.column) }
+        apply_verse(mut d, changes, args, input)?
+        // A text correction must not repair an unrelated existing dash.
+        for issue in ms_angka.lyric_issues(d.scores[0], verse, .Some(track)) {
+            if !issues.contains(issue) { fail lyric_error(args, input, issue) }
+        }
     }
     let options = ExportOptions { source: file_id(input) }
     if format is .Mscz | .Mscx {
@@ -109,24 +110,69 @@ priv fn lyric_ticks(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Fraction
     ms_score.FRACTION_ZERO
 }
 
-// A line specifies held attacks. Preserve any extra length on the
-// syllable itself or a tied continuation if no attack changed sides.
-priv fn keep_extenders(s: ms_score.Score, mut words: Vec<ms_angka.Word>, v: i32) {
-    for i in 0..words.len() {
-        if words[i].text.is_empty() { continue }
-        let cr = words[i].chord
-        let old = lyric_ticks(s, s.syllable_at(cr, v, .None))
-        if old <= words[i].ticks { continue }
-        let start = s.tick(cr)
-        let next = i + 1
-        while next < words.len() && s.tick(words[next].chord) <= start.add(words[i].ticks) { next += 1 }
-        if next == words.len() || s.tick(words[next].chord) > start.add(old) { words[i].ticks = old }
+// The editor and its contract consume the same sparse list. No full
+// verse parsed in file order can be passed to the editor as an edit.
+priv struct VersePatch {
+    track: u64
+    verse: i32
+    words: Vec<ms_angka.Word> = []
+}
+
+// A printed line encodes outgoing hyphens and held attacks. A score
+// can also have an incoming dash from another ending, or an extender
+// ending on a tie. Compare like projections before consulting the score.
+priv fn verse_changes(s: ms_score.Score, track: u64, v: i32, line: str) -> VersePatch fails { ms_angka.Problem } {
+    let verse = v + 1
+    let requested = ms_angka.verse_words(s, track, verse.to_u64(), line)?
+    if requested.is_empty() { fail ms_angka.Problem { line: 1, column: 1, message: "the chosen track has no attacks" } }
+    let proof = ms_angka.lyric_lines(s, verse, false, .Some(track))?.trim()
+    let original = if proof.is_empty() { [ms_angka.Word { chord: w.chord } for w in requested] } else { ms_angka.verse_words(s, track, verse.to_u64(), proof)? }
+    let repeated = original.any({ w => !w.text.is_empty() }) && (s.measures.any({ m => s.kind(m) is .Measure && (s.measure(m).repeat_end || s.measure(m).repeat_jump) })
+        || s.spanners.any({ id => s.kind(id) is .Volta || s.kind(id) is .PartialLyricsline && s.track(id) == track && s.get_int(id, .Verse) == v }))
+    let changes = VersePatch { track, verse: v }
+    for i in 0..requested.len() {
+        let old: view ms_angka.Word = original[i]
+        let next: view ms_angka.Word = requested[i]
+        let structural = old.text.is_empty() != next.text.is_empty() || old.kind != next.kind || old.ticks != next.ticks
+        if !structural && next.text == old.text { continue }
+        let word: ms_angka.Word = requested[i].clone()
+        let id = s.syllable_at(word.chord, v, .None)
+        let child = if id.ok() { s.next(id) } else { ms_score.NO_ITEM }
+        while child.ok() {
+            if s.kind(child) is .Lyrics && s.get_int(child, .Verse) == v { break }
+            child = s.next(child)
+        }
+        if child.ok() || id.ok() == old.text.is_empty() || id.ok() && s.plain_text(id) != old.text {
+            fail ms_angka.Problem { line: 1, column: word.column, message: "${lyric_beat(s, word.chord, v)}: cannot match this lyric to one syllable. Edit it in the score editor" }
+        }
+        if structural && repeated {
+            fail ms_angka.Problem { line: 1, column: word.column, message: "${lyric_beat(s, word.chord, v)}: cannot remap syllables across repeats or endings. Keep the slots, hyphens and holds from --lyrics or edit the score directly" }
+        }
+        if id.ok() && !word.text.is_empty() {
+            let saved = ms_score.LyricsSyllabic.from_int(s.get_int(id, .Syllabic)) ?? .Single
+            word.kind = changed_joins(saved, old.kind, word.kind)
+            if word.ticks == old.ticks { word.ticks = lyric_ticks(s, id) }
+        }
+        changes.words.push(move word)
     }
+    changes
+}
+
+// Each side of the syllable can change independently. Keep any side
+// the line did not change, even when the inferred join disagrees.
+priv fn changed_joins(saved: ms_score.LyricsSyllabic, old: ms_score.LyricsSyllabic, next: ms_score.LyricsSyllabic) -> ms_score.LyricsSyllabic {
+    let left = if (old is .Middle | .End) == (next is .Middle | .End) { saved } else { next }
+    let right = if (old is .Middle | .Begin) == (next is .Middle | .Begin) { saved } else { next }
+    if left is .Middle | .End { if right is .Middle | .Begin { .Middle } else { .End } }
+    else if right is .Middle | .Begin { .Begin } else { .Single }
 }
 
 priv fn lyric_place(s: ms_score.Score, id: ms_score.ItemId) -> str {
+    lyric_beat(s, id, s.get_int(id, .Verse))
+}
+
+priv fn lyric_beat(s: ms_score.Score, id: ms_score.ItemId, v: i32) -> str {
     let track = s.track(id)
-    let v = s.get_int(id, .Verse)
     let m = s.measure_of(id)
     let bar = (bars(s).find_index({ x => x == m }) ?? 0) + 1
     let beat = 1.0 + s.tick(id).sub(s.measure(m).tick).to_real() * s.measure(m).timesig.den.to_f64()
@@ -163,6 +209,7 @@ priv fn changed_lyric(s: ms_score.Score, copy: ms_score.Score) -> str {
             return "${lyric_place(s, id)}: lyric extender changed on readback from ${expected.ticks()} to ${actual.ticks()} ticks. Save as .mscz to keep the original length"
         }
         let problem = if !back.ok() { "syllable missing" }
+            else if s.get_int(id, .Syllabic) != copy.get_int(back, .Syllabic) { "lyric hyphen changed" }
             else if s.is_above(id) != copy.is_above(back) { "lyric placement changed" }
             else if s.is_visible(id) != copy.is_visible(back) { "lyric visibility changed" }
             else if s.color(id) != copy.color(back) { "lyric color changed" }
@@ -182,27 +229,25 @@ priv fn replacement_markup(s: ms_score.Score, id: ms_score.ItemId, word: str) ->
     .Some(ms_score.rich_text_xml(lines, ms_text.lyric_base(s, id)))
 }
 
-priv fn replace_verse(mut d: ms_score.Doc, words: [ms_angka.Word], v: i32, args: Args, input: str) needs { std.sys.Stdio } fails { Failure } {
+priv fn apply_verse(mut d: ms_score.Doc, patch: VersePatch, args: Args, input: str) needs { std.sys.Stdio } fails { Failure } {
+    let words = patch.words.view_of()
+    let v = patch.verse
+    if words.is_empty() { return }
     let before = ms_edit.inventory(d)
     let s: view ms_score.Score = d.scores[0]
-    let track = s.track(words[0].chord)
+    let track = patch.track
     let contract = ms_edit.Contract { action: "set-lyrics", effect: .Verse(v), first_track: track, end_track: track + 1 }
     contract.resolve_tracks(d)
+    let removed: Vec<ms_score.ItemId> = []
     for word in words {
-        let id = s.syllable_at(word.chord, v, .None)
-        let changed = if word.text.is_empty() { id.ok() } else {
-            !id.ok() || word.text != s.plain_text(id) || word.kind.to_int() != s.get_int(id, .Syllabic) || word.ticks != lyric_ticks(s, id)
-        }
-        if changed { contract.change_word(s.tick(word.chord)) }
+        contract.change_word(s.tick(word.chord))
+        if word.text.is_empty() { removed.push(s.syllable_at(word.chord, v, .None)) }
     }
     let e = ms_edit.Editor.new(std.mem.replace(mut d, ms_score.Doc {}))
     e.begin("Set lyrics")
     // Remove skips first. Removing a syllable can shorten a preceding
     // melisma or end a word, so set the new lengths and hyphens last.
-    for word in words {
-        let id = e.s().syllable_at(word.chord, v, .None)
-        if word.text.is_empty() && id.ok() { e.remove(id) }
-    }
+    e.remove_syllables(removed)
     for word in words {
         if word.text.is_empty() { continue }
         let id = e.s().syllable_at(word.chord, v, .None)
@@ -244,9 +289,8 @@ test "a verse replacement keeps the exact endpoint only while the held attacks a
         (ms_score.Fraction.new(3, 4), "Rain * *", ms_score.FRACTION_ZERO)
     ] {
         s.set(id, .LyricTicks, .Fraction(old))
-        let words = ms_angka.verse_words(s, 0, 1, line)?
-        keep_extenders(s, mut words, 0)
-        assert words[0].ticks == expected
+        let patch = verse_changes(s, 0, 0, line)?
+        assert patch.words[0].ticks == expected
         let copy = s.clone()
         copy.set(id, .LyricTicks, .Fraction(expected))
         assert changed_lyric(s, copy).is_empty() == (expected == old)
@@ -266,10 +310,11 @@ test "testLyricColor and testLyricPos survive correcting the word and a neighbor
         assert text.contains("C4/2@above(w1)@color(w1,#FF0000)@style(w1,bold+italic) C4/2@style(w1,1:italic,2:plain)")
         let .Err(why) = try ms_text.parse(text) else { assert false; return }
         assert why.message.contains("read-only") && why.message.contains("beat 1")
-        let words = ms_angka.verse_words(d.scores[0], 0, 1, "R&B été")?
-        let mixed = d.scores[0].syllable_at(words[1].chord, 0, .None)
+        let patch = verse_changes(d.scores[0], 0, 0, "R&B été")?
+        assert patch.words.len() == 1
+        let mixed = d.scores[0].syllable_at(d.scores[0].next_chord_rest(patch.words[0].chord), 0, .None)
         assert replacement_markup(d.scores[0], mixed, "rain").is_none()
-        replace_verse(mut d, words, 0, parse_args([]), "original.musicxml")?
+        apply_verse(mut d, patch, parse_args([]), "original.musicxml")?
         let bytes = encode_score("lyrics.mscz", "lyrics", d.scores[0], .Mscz)?
         let saved = read_project("lyrics.mscz", move bytes, OpenParams {})?.score
         assert changed_lyric(d.scores[0], saved).is_empty()
@@ -293,8 +338,9 @@ test "lyrics-2 correcting one word keeps printed symbols, skips and holds at eve
         let proof = ms_angka.lyric_lines(s, 1, false)?.trim()
         assert proof == line
         let d = ms_score.Doc.new(move s)
-        let words = ms_angka.verse_words(d.scores[0], 0, 1, proof.replace("Six", "End"))?
-        replace_verse(mut d, words, 0, parse_args([]), "lyrics.mscz")?
+        let patch = verse_changes(d.scores[0], 0, 0, proof.replace("Six", "End"))?
+        assert patch.words.len() == 1
+        apply_verse(mut d, patch, parse_args([]), "lyrics.mscz")?
         let bytes = encode_score("lyrics.mscz", "lyrics", d.scores[0], .Mscz)?
         let copy = read_project("lyrics.mscz", move bytes, OpenParams {})?.score
         let expected = read_project("lyrics.bstext", std.bytes.of_str(input.replace("Six", "End")), OpenParams {})?.score
@@ -308,5 +354,84 @@ test "lyrics-2 correcting one word keeps printed symbols, skips and holds at eve
         assert ms_text.display(ms_text.rows(copy, "")) == ms_text.display(original).replace("Six", "End")
         let skipped = read_project("lyrics.bstext", std.bytes.of_str(input.replace("w1: \\*", "w1: *")), OpenParams {})?.score
         assert ms_text.diff(original, ms_text.rows(skipped, "")).contains("- w1: \\* * \\_ \\- |")
+    }
+}
+
+test "Engraving_LyricsTests.PartialLyricsLineVerse keeps the incoming dash on the corrected verse" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let .Some(dir) = std.sys.Env.var("EDIT_TEST_DATA") else { return }
+        let s = ms_mscx.read_mscx(std.sys.Fs.read("$dir/lyrics_data/partialLyricsLineVerse.mscx")?)?
+        let d = ms_score.Doc.new(move s)
+        let change = verse_changes(d.scores[0], 0, 0, "w1: | * * * l3 |")?
+        assert change.words.len() == 1 && change.words[0].kind is .End
+        apply_verse(mut d, change, parse_args([]), "song.mscz")?
+        let bytes = encode_score("song.mscz", "song", d.scores[0], .Mscz)?
+        let copy = read_project("song.mscz", move bytes, OpenParams {})?.score
+        let last = ms_edit.cr_at(copy, ms_score.Fraction.new(7, 4), 0)
+        let first = copy.syllable_at(last, 0, .None)
+        let second = copy.syllable_at(last, 1, .None)
+        assert copy.plain_text(first) == "l3" && copy.plain_text(second) == "l2"
+        assert copy.get_int(first, .Syllabic) == ms_score.LyricsSyllabic.End.to_int()
+        let dash = [id for id in copy.spanners if copy.kind(id) is .PartialLyricsline]
+        assert dash.len() == 1 && copy.get_int(dash[0], .Verse) == 0 && copy.line_end(dash[0]) == last
+    }
+}
+
+test "the two endings of Sun preserve both word endings when now becomes day" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let head = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff id='1'>"
+        let whole = "<Chord><durationType>whole</durationType><Lyrics>WORD</Lyrics><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>"
+        let first = whole.replace("WORD", "<syllabic>begin</syllabic><text>Sun</text>")
+        let one = whole.replace("WORD", "<syllabic>end</syllabic><text>set</text>")
+        let two = whole.replace("whole", "quarter").replace("WORD", "<syllabic>end</syllabic><text>rise</text>")
+        let last = whole.replace("WORD", "<text>now</text>")
+        let q = "<Chord><durationType>quarter</durationType><Note><pitch>62</pitch><tpc>16</tpc></Note></Chord>"
+        let bar = "<Measure><startRepeat/><voice>$first</voice></Measure><Measure><endRepeat>2</endRepeat><voice>"
+        let left = "<Spanner type='Volta'><Volta><endings>1</endings></Volta><next><location><measures>1</measures></location></next></Spanner>"
+        let right = left.replace(">1</endings>", ">2</endings>")
+        let end = "<Spanner type='Volta'><prev><location><measures>-1</measures></location></prev></Spanner>"
+        let a = "<Spanner type='PartialLyricsLine'><PartialLyricsLine><isEndMelisma>0</isEndMelisma></PartialLyricsLine><next><location><fractions>3/4</fractions></location></next></Spanner>"
+        let b = "<Spanner type='PartialLyricsLine'><prev><location><fractions>-3/4</fractions></location></prev></Spanner>"
+        let xml = "$head$bar$left$one</voice></Measure><Measure><voice>$end$right$a$q$q$q$b$two</voice></Measure><Measure><voice>$end$last</voice></Measure></Staff></Score></museScore>"
+        let d = ms_score.Doc.new(ms_mscx.read_mscx(xml)?)
+        let line = ms_angka.lyric_lines(d.scores[0], 1, false)?.trim()
+        assert line == "w1: Sun- | set | * * * rise | now |"
+        for bad in [line.replace("rise", "*"), line.replace("* * *", "* * new")] {
+            let .Err(issue) = try verse_changes(d.scores[0], 0, 0, bad) else { assert false; return }
+            assert issue.message.contains("bar 3, beat") && issue.message.contains("endings") && issue.column > 1
+        }
+        let change = verse_changes(d.scores[0], 0, 0, line.replace("now", "day"))?
+        assert change.words.len() == 1 && d.scores[0].tick(change.words[0].chord) == ms_score.Fraction.new(3,1)
+        apply_verse(mut d, change, parse_args([]), "song.mscz")?
+        let bytes = encode_score("song.mscz", "song", d.scores[0], .Mscz)?
+        let copy = read_project("song.mscz", move bytes, OpenParams {})?.score
+        let expected = ms_mscx.read_mscx(xml.replace("now", "day"))?
+        assert changed_lyric(expected, copy).is_empty() && changed_lyric(copy, expected).is_empty()
+        let wrong = ms_mscx.read_mscx(xml.replace("<syllabic>end</syllabic>", ""))?
+        assert changed_lyric(copy, wrong).contains("hyphen")
+        let rows = ms_text.rows(copy, "")
+        assert ms_text.display(rows).split("@syllabic(w1,end)").len() == 2
+        assert ms_text.diff(rows, ms_text.rows(wrong, "")).contains("@syllabic(w1,end)")
+    }
+}
+
+test "correcting lyrics keeps the four numbered minor degrees and their exact beats" {
+    provide { Machine, std.tasks.PoolTasks } {
+        let d = ms_score.Doc.new(ms_mscx.read_mscx(std.sys.Fs.read("pkg/layout/tests/numbered/minor-do.mscx")?)?)
+        for line in ["Day by day now", "Day by day here"] {
+            let patch = verse_changes(d.scores[0], 0, 0, line)?
+            assert patch.words.len() == (if line.ends_with("now") { 4 } else { 1 })
+            apply_verse(mut d, patch, parse_args([]), "minor.mscz")?
+            let bytes = encode_score("minor.mscz", "minor", d.scores[0], .Mscz)?
+            let copy = read_project("minor.mscz", move bytes, OpenParams {})?.score
+            let proof = ms_angka.lyric_lines(copy, 1, true)?
+            let words = line.split(" ")
+            for i in 0..4 {
+                assert proof.contains("  ${i+1}\t1  ${words[i]}\n")
+                let cr = ms_edit.cr_at(copy, ms_score.Fraction.new(i.to_i32(), 4), 0)
+                assert copy.plain_text(copy.syllable_at(cr, 0, .None)) == words[i]
+            }
+            d = ms_score.Doc.new(move copy)
+        }
     }
 }

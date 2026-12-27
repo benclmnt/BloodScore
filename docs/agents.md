@@ -68,6 +68,10 @@ For example, `E4/4@above(w1)@color(w1,#CC0000)@style(w1,bold+italic)` places the
 
 In lyric lines, prefix a printed control character with a backslash. For example, `w1: \* * \_ \- | \| \~ \\ End |` prints an asterisk on beat 1, skips beat 2, then prints an underscore and a hyphen. The next bar starts with a printed bar, tilde and backslash. A plain `_` extends the previous syllable, `-` divides a word and `~` joins words on one note. For a correction, get a fresh line with `--lyrics --verse 1` and keep the backslashes on unchanged words.
 
+In `w1: Sun- | set | * * * rise | now |`, the first ending sings “Sun-set” and the second sings “Sun-rise”. To correct the last word, change only `now` to `day` in the line from `--lyrics`. The editor keeps each incoming hyphen and the exact length of every unchanged hold. For existing verses in scores with repeats or alternate endings, keep the slot pattern, hyphens and holds intact. Use the score editor to move syllables between endings.
+
+In `--text` or `--diff`, `@syllabic(w1,end)` on “rise” means it ends a word even though the preceding printed syllable has no trailing hyphen. This read-only mark shows where the stored syllable differs from reading the verse in file order. Leave it out of the verse file.
+
 Read `@extend(w1)` as the end of a verse 1 lyric extender. The marker is read-only and appears when the line ends on the syllable’s own chord or on a tied continuation. Neither takes a separate `_` slot. For example, `E4/4@held(E4)@extend(w1)` ends a line under a note tied from an earlier bar. Use `--set-lyrics` on the original project to change the words. It keeps that endpoint when the same attacks are held.
 
 Compare the reopened export with the project. MusicXML can lengthen `w1: sky _ * blue |` to `w1: sky _ _ blue |` because the next syllable determines the end of the line. If `--set-lyrics` reports a changed extender, retry with an MSCZ output. The reported beat locates the syllable where the line starts.

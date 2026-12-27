@@ -314,6 +314,20 @@ test "$code" = 40
 test "$(wc -l < "$work/refusal")" -eq 1
 grep -q 'mismatch.bstext","line":2,.*part 1, bar 1, voice 1, beat 4.*needs E4.*found F4' "$work/refusal"
 cmp "$work/song.mscz" "$work/protected.mscz"
+# A correction on a repeat has to keep the same printed slots.
+printf 'part Voice\n1.1.1 |: C4/4 D4/4 E4/2 :|\nw1: Sun-set now |\n' > "$work/repeat.bstext"
+"$b" -o "$work/repeat.mscz" "$work/repeat.bstext"
+cp "$work/repeat.mscz" "$work/original.mscz"
+printf 'w1: Sun-set * |\n' > "$work/repeat-line"
+code=0
+"$b" --set-lyrics 1 "$work/repeat-line" --json -o "$work/repeat.mscz" "$work/repeat.mscz" 2>"$work/repeat-error" || code=$?
+test "$code" = 1
+grep -q 'bar 1, beat 3.*verse 1.*repeats or endings' "$work/repeat-error"
+cmp "$work/original.mscz" "$work/repeat.mscz"
+"$b" --lyrics --verse 1 "$work/repeat.mscz" | sed 's/now/day/' > "$work/repeat-line"
+"$b" --set-lyrics 1 "$work/repeat-line" -o "$work/repeat.mscz" "$work/repeat.mscz"
+"$b" --lyrics --verse 1 "$work/repeat.mscz" > "$work/reopened-line"
+cmp "$work/repeat-line" "$work/reopened-line"
 # Optional clean corpus, one score at a time.
 for score do
     "$b" check "$score" --json
