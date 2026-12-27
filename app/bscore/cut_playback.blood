@@ -149,46 +149,71 @@ priv fn staff_events(file: ms_midi.File, staff: u64, visits: [Visit], setup: [[u
 // CompatMidiRenderer presses two ticks after the tip and releases one
 // tick after the end (clamped at the last barline). Restrict the sounding
 // intervals, including a pedal carried by a staff outside the selection.
-priv fn pedal_events(file: ms_midi.File, part: ms_score.Part, visits: [Visit], audio: bool) -> Vec<(i64, i64, u8)> {
-    let spans: Vec<(i64, i64, u8)> = []
+priv fn pedal_events(file: ms_midi.File, part: ms_score.Part, base: u64, visits: [Visit], audio: bool) -> Vec<(i64, i64, i64, u16)> {
+    let spans: Vec<(i64, i64, i64, u16)> = []
     for staff in part.staff..part.staff + part.staves {
-        let down: [i64; 16] = [-1; 16]
+        let down: Map<u16, i64> = Map.new()
         for e in file.tracks[staff].events {
             if e.kind() != 0xb0 || e.a != 64 { continue }
-            let ch = e.channel().to_u64()
-            if e.b != 0 { down[ch] = e.tick; continue }
-            if down[ch] < 0 { continue }
+            if e.b != 0 { down.insert(e.lane, e.tick); continue }
+            let .Some(start) = down.remove(e.lane) else { continue }
+            // A port and channel are allocated to a lane, not its identity.
+            // Match the instrument slot within this part and its sound layer.
+            let slot = if audio { file.patches[e.lane.to_u64()].source ?? e.lane } else { e.lane }
+            let layer = if audio { file.layers[e.lane.to_u64()] } else { 0u16 }
             for v in visits {
-                let a = std.num.max(down[ch], v.first + (if audio { 0 } else { 2 }))
+                let a = std.num.max(start, v.first + (if audio { 0 } else { 2 }))
                 let b = std.num.min(e.tick, v.end)
-                if a < b { spans.push((v.at + a - v.first, v.at + b - v.first, e.channel())) }
+                if a < b { spans.push((v.at + a - v.first, v.at + b - v.first, slot.to_i64() - base.to_i64(), layer)) }
             }
-            down[ch] = -1
         }
     }
     spans.sort()
     spans
 }
 
-fn same_playback(s: ms_score.Score, copy: ms_score.Score, cut: ms_mscx.Cut, first: i32, end: i32) -> bool fails { ms_midi.Error } {
-    if s.tempo.speed != copy.tempo.speed || copy.end_tick().ticks() != end - first || cut.staff + copy.staves.len() != std.num.min(cut.staff_end, s.staves.len()) { return false }
+// Only return a correspondence if both renderers agree. The caller uses
+// these same pairs for comparing the channel and technique maps.
+fn matched_playback(s: ms_score.Score, copy: ms_score.Score, cut: ms_mscx.Cut, first: i32, end: i32) -> Option<Vec<(u64, u64)>> fails { ms_midi.Error } {
+    if s.tempo.speed != copy.tempo.speed || copy.end_tick().ticks() != end - first || cut.staff + copy.staves.len() != std.num.min(cut.staff_end, s.staves.len()) { return .None }
+    // Pair the primary staves once per retained group. Reject either a
+    // split or a merge, even if both groups happen to be silent here.
+    let original = s.primary_staves()
+    let reopened = copy.primary_staves()
+    let groups: Vec<(u64, u64)> = []
+    let seen = Set.new<u64>()
+    for i in 0..reopened.len() {
+        let staff = original[cut.staff + i]
+        if reopened[i] != i {
+            if staff != original[cut.staff + reopened[i]] { return .None }
+            continue
+        }
+        if !seen.insert(staff) { return .None }
+        groups.push((staff, i))
+    }
+    let bases: Vec<u64> = []
+    let lane: u64 = 0
+    for p in s.parts { bases.push(lane); lane += p.midi_channels() }
     for audio in [false, true] {
         let (source, full) = ms_midi.render_timed(s, ms_midi.Options { soundfont: audio, voices: cut.voices, staff: cut.staff, staff_end: cut.staff_end })?
         let (saved, part) = ms_midi.render_timed(copy, ms_midi.Options { soundfont: audio })?
         let a = itinerary(s, full, first, end)
         let b = itinerary(copy, part, 0, end - first)
-        if a.bars != b.bars || a.rates != b.rates || a.pauses != b.pauses { return false }
-        if !audio && tempo_messages(source.tracks[0], a.visits) != tempo_messages(saved.tracks[0], b.visits) { return false }
+        if a.bars != b.bars || a.rates != b.rates || a.pauses != b.pauses { return .None }
+        if !audio && tempo_messages(source.tracks[0], a.visits) != tempo_messages(saved.tracks[0], b.visits) { return .None }
         let left = if audio { [] } else { midi_setup(source) }
         let right = if audio { [] } else { midi_setup(saved) }
-        for staff in 0..copy.staves.len() {
-            let x = staff_events(source, staff + cut.staff, a.visits, left, audio)
-            let y = staff_events(saved, staff, b.visits, right, audio)
-            if x != y { return false }
+        for (from, to) in groups {
+            let x = staff_events(source, from, a.visits, left, audio)
+            let y = staff_events(saved, to, b.visits, right, audio)
+            if x != y { return .None }
         }
+        let base: u64 = 0
         for p in copy.parts {
-            if pedal_events(source, s.part_of(p.staff + cut.staff), a.visits, audio) != pedal_events(saved, p, b.visits, audio) { return false }
+            let source_part = s.staves[p.staff + cut.staff].part
+            if pedal_events(source, s.parts[source_part], bases[source_part], a.visits, audio) != pedal_events(saved, p, base, b.visits, audio) { return .None }
+            base += p.midi_channels()
         }
     }
-    true
+    .Some(move groups)
 }
