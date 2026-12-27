@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Throws random actions at the studio (offscreen) and reports crashes and hangs, each cut down to the fewest steps.
 
-usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] [--cuts] [--hidden] [--about THEME] SCORE...
+usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] [--cuts] [--hidden] [--land] [--about THEME] SCORE...
 
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
@@ -13,7 +13,8 @@ window and doesn't wait, also for a Mac at which nobody is logged in. --worst
 leaves out of an audit how the text of a save differs, as long as the save is not refused. Build app/studio/studio with --symbols for
 names in backtraces; STUDIO names another binary. --cuts saves a few selected ranges as scores of their own after the steps, instead of an audit. --about takes
 only actions that belong together (THEMES: input, time, grace, bars, cells, voices), a few clicks and staves among them. --hidden starts each run with a
-voice hidden in a part and a staff linked. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
+voice hidden in a part and a staff linked. --land drops cells of the palettes on LENGTH things of the first page instead of the usual steps, some with an
+undo. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
 import contextlib
@@ -32,6 +33,7 @@ SECONDS = 60
 DRY = '--dry' in sys.argv
 WORST = '--worst' in sys.argv
 CUTS = '--cuts' in sys.argv
+LAND = '--land' in sys.argv
 # A run takes a fraction of a second, so while a hang is cut down this is long enough.
 HANGS = 10
 # How long one failure is cut down; what is left then is printed. With pauses between the runs it takes longer.
@@ -65,7 +67,9 @@ TIME = ['time-delete', 'insert-measure', 'append-measure', 'split-measure', 'joi
 GRACE = ['acciaccatura', 'appoggiatura', 'grace4', 'grace16', 'grace32', 'grace8after', 'grace16after', 'grace-note-bend', 'pre-bend', 'slight-bend', 'standard-bend', 'dive', 'pre-dive', 'dip', 'scoop', 'add-trill', 'add-turn', 'add-mordent']
 LINES = ['add-slur', 'add-hairpin', 'add-hairpin-reverse', 'add-8va', 'add-8vb', 'add-noteline', 'lv', 'tie', 'chord-tie', 'hammer-on-pull-off', 'extend-to-next-note', 'add-fretboard-diagram', 'add-dynamic', 'pitch-up', 'pitch-down', 'pitch-up-octave', 'move-up', 'move-down', 'mirror-note', 'flip', 'string-above', 'string-below', 'transpose-up', 'transpose-down', 'cross-staff-beaming', 'beam-join', 'beam-none', 'fret-3', 'top-staff', 'select-staff-below', 'select-staff-above', 'select-similar', 'select-similar-range']
 BARS = ['insert-measures-at-start-of-score', 'insert-measures-after-selection', 'insert-measure', 'append-measures', 'split-measure', 'join-measures', 'del-empty-measures', 'empty-trailing-measure', 'insert-vbox', 'append-vbox', 'insert-hbox', 'insert-textframe', 'insert-staff-type-change', 'system-break', 'page-break', 'section-break', 'measures-per-system', 'make-into-system', 'toggle-system-lock', 'apply-system-lock', 'move-measure-to-next-system', 'move-measure-to-prev-system', 'toggle-mmrest', 'concert-pitch', 'instrument-change-text', 'change-instrument', 'clef-bass', 'clef-violin', 'repeat-sel', 'time-delete']
-CELLS = [f'cell/{i}/{j}' for i in range(24) for j in range(6)]
+# All that the app starts with; the numbers of cells go round.
+PALETTES = 29
+CELLS = [f'cell/{i}/{j}' for i in range(PALETTES) for j in range(12)]
 # Actions that meet too rarely among all of them.
 THEMES = {
     'input': MODES + PADS * 2 + TUPLETS + ENTER * 2 + UNDO + VOICE + MOVE
@@ -111,7 +115,7 @@ def sequence(seed, length, codes, audit):
         elif x < .35:
             out.append(r.choice(COMMON))
         elif x < .42:
-            out.append(f'cell/{r.randrange(24)}/{r.randrange(12)}')
+            out.append(f'cell/{r.randrange(PALETTES)}/{r.randrange(1000)}')
         elif x < .46:
             out.append(f'tab/{r.randrange(3)}')
         elif x < .49:
@@ -163,6 +167,24 @@ def hidden(steps, seed):
             + [x for x in steps if x not in ('parts', 'open-parts')])
 
 
+def landings(seed, length, audit):
+    """Drops cells with the pointer, each on something."""
+    r = random.Random(seed)
+    out = ['parts', 'open-parts', f'tab/{r.randrange(3)}'] if r.random() < .3 else []
+    if r.random() < .2:
+        out.append(r.choice(['view-mode-continuous', 'view-mode-single']))
+    if audit:
+        out.append('audit-start')
+    for _ in range(length):
+        # Also into the middle of entering notes and text.
+        if r.random() < .25:
+            out += [r.choice(COMMON + TEXTS), f'type/{r.choice(WORDS)}']
+        out.append(f'land/{r.randrange(PALETTES)}/{r.randrange(1000)}/{r.randrange(100000)}')
+        if r.random() < .4:
+            out.append('action://notation/undo')
+    return out
+
+
 def cuts(seed):
     """Selects ranges, near and far, and saves each."""
     r = random.Random(-seed - 2)
@@ -181,13 +203,13 @@ def between(steps, seed, score):
     for s in steps:
         out.append(s)
         if r.random() < .25:
-            out.append(r.choice([f'press/{point()}', f'carry/{r.randrange(24)}/{r.randrange(12)}/{point()}', f'{r.choice(["shift-", "cmd-shift-"])}press/{point()}']))
+            out.append(r.choice([f'press/{point()}', f'carry/{r.randrange(PALETTES)}/{r.randrange(1000)}/{point()}', f'{r.choice(["shift-", "cmd-shift-"])}press/{point()}']))
             for _ in range(r.randrange(1, 5)):
                 out.append(r.choice([f'drag-to/{point()}', f'drag-to/{point()}', f'tab/{r.randrange(4)}', f'open/{r.choice(score)}', 'file-close', 'action://notation/undo']))
             # The window is drawn after the last step only, so some runs end during a drag.
             if r.random() < .15:
                 return out
-            out.append(r.choice(['release', 'release', f'drop/{r.randrange(24)}/{r.randrange(12)}/{point()}']))
+            out.append(r.choice(['release', 'release', f'drop/{r.randrange(PALETTES)}/{r.randrange(1000)}/{point()}']))
     return out
 
 
@@ -252,7 +274,7 @@ def shrink(score, steps, want, audit):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst', '--cuts', '--hidden')]
+    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst', '--cuts', '--hidden', '--land')]
     audit = '--audit' in sys.argv
     theme = args.pop(args.index('--about') + 1) if '--about' in args else None
     args = [a for a in args if a != '--about']
@@ -269,7 +291,7 @@ def main():
     codes = actions(audit)
     found = {}
     for seed in range(first, last):
-        score, steps = scores[seed % len(scores)], about(theme, seed, length, audit) if theme else sequence(seed, length, codes, audit)
+        score, steps = scores[seed % len(scores)], about(theme, seed, length, audit) if theme else landings(seed, length, audit) if LAND else sequence(seed, length, codes, audit)
         score = [score]
         if '--hidden' in sys.argv:
             steps = hidden(steps, seed)
