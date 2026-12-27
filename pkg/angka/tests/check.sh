@@ -88,6 +88,21 @@ grep -q 'bar 2 differs in lyrics' "$tmp/report"
 grep -q 'bar 4 unverified' "$tmp/report"
 grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
 
+# On adjacent sixteenths a wide syllable used to hide its extension.
+# With no hyphens on the page, the only lyric line must be the hold.
+printf 'do = f\n4 ketuk\n\n| 5 7_ 0 [1[2^4/]] |\nw1: Di te pi pantai _\n| 1 . . 0 |\nw1: biru\n' > "$tmp/hold.angka"
+sed 's/pantai _/pantai */' "$tmp/hold.angka" > "$tmp/skip.angka"
+for word in hold skip; do
+    "$bin" -o "$tmp/$word.mscz" "$tmp/$word.angka"
+    for ext in angka mscz; do
+        "$bin" -T 20 -r 150 -o "$tmp/$word-$ext.svg" "$tmp/$word.$ext"
+    done
+done
+for ext in angka mscz; do
+    test "$(grep -c 'class="LyricsLineSegment"' "$tmp/hold-$ext-1.svg")" -eq 1
+    if grep -q 'class="LyricsLineSegment"' "$tmp/skip-$ext-1.svg"; then exit 1; fi
+done
+
 # A minor with do on A. The syllables must follow the four undotted
 # degrees on the page, including the C across the octave boundary.
 printf 'w1: Day by day now |\n' > "$tmp/day"
