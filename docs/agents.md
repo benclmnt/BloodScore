@@ -17,7 +17,17 @@ Expect just one changed voice. Diff exits 1 when it shows changes. Compare proof
 
 ## Input limits
 
-The compact format handles regular bars, one staff per declared part, up to four voices, and a fixed key and tempo. A new meter line before the first row of a bar changes its time signature for every staff. A word or hold can continue on a later bar in the same voice and verse. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The ABC reader accepts one melody in a major key, explicit L:1/4 or L:1/8, whole bars per line, rests, ties and optional w: lyrics with bar checkpoints. Use ^ for sharp, _ for flat and = for natural. Accidentals apply to the letter through the bar. Fractional lengths must produce a supported plain or dotted note value. For example, save these lines as steps.abc and run `bscore --text steps.abc` to check the F sharps.
+The compact format handles regular bars, one staff per declared part and up to four voices. Put changes to meter, key or tempo before the first voice of a bar. They apply to every staff until changed again. This example slows down and moves to two flats in bar 2.
+
+    part Alto
+    1.1.1 C4/1
+    key -2
+    tempo 84
+    2.1.1 Bb3/1
+
+`--diff` labels these changes with the bar number even if all notes stay the same. The text view samples the first selected staff’s concert key and the playback tempo at each bar start. It rounds the tempo to whole quarter notes per minute. Check the original for independent key signatures, gradual tempo changes and markings within a bar.
+
+A word or hold can continue on a later bar in the same voice and verse. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The ABC reader accepts one melody in a major key, explicit L:1/4 or L:1/8, whole bars per line, rests, ties and optional w: lyrics with bar checkpoints. Use ^ for sharp, _ for flat and = for natural. Accidentals apply to the letter through the bar. Fractional lengths must produce a supported plain or dotted note value. For example, save these lines as steps.abc and run `bscore --text steps.abc` to check the F sharps.
 
     X:1
     T:Steps

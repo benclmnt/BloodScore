@@ -58,6 +58,7 @@ def signature(xml):
             or len(parts) != len(ids) or set(ids) != by_id.keys()):
         raise ValueError("expected one part body per declared part")
     rows = []
+    tempos = {}
     # The part list sets staff order even when the bodies are serialized differently.
     for p, part_id in enumerate(ids):
         part = by_id[part_id]
@@ -70,6 +71,15 @@ def signature(xml):
             attacks = []
             start = None
             for n in measure:
+                if n.tag in ("direction", "sound"):
+                    for sound in n.iter("sound"):
+                        if "tempo" not in sound.attrib:
+                            continue
+                        offset = sound.findtext("offset", n.findtext("offset", "0"))
+                        when = m, at + Fraction(offset) / div
+                        bpm = Fraction(sound.get("tempo"))
+                        if tempos.setdefault(when, bpm) != bpm:
+                            raise ValueError("conflicting playback tempos")
                 if n.tag == "attributes":
                     div = int(n.findtext("divisions", div))
                     fifths = int(n.findtext("key/fifths", fifths))
@@ -97,6 +107,13 @@ def signature(xml):
             # Simultaneous notes in separate voices do not form a written chord.
             for start, notes in attacks:
                 rows.append((p, m, start, sorted(notes, key=str)))
+    # Drafts spell out the default quarter = 120. Multiple staves may
+    # repeat the same direction. Compare only actual changes in playback.
+    previous = 120
+    for when, bpm in sorted(tempos.items()):
+        if bpm != previous:
+            rows.append(("tempo", when, bpm))
+            previous = bpm
     return sorted(rows, key=str)
 
 def tasks():
@@ -157,6 +174,25 @@ def round_trip(binary, base):
     subprocess.run([binary, "--diff", text, saved], check=True)
 
 
+def check_changes(binary, folder, source):
+    """No notes change. Each bar-level edit must still show up in the diff."""
+    bar = '<measure number="2">'
+    for kind, value, directive in [
+        ("key", "-2", "<attributes><key><fifths>-2</fifths></key></attributes>"),
+        ("tempo", "84", '<direction><direction-type><metronome><beat-unit>quarter</beat-unit>'
+                        '<per-minute>84</per-minute></metronome></direction-type><sound tempo="84"/></direction>'),
+    ]:
+        changed = source.replace(bar, bar + directive)
+        assert signature(changed) != signature(source)
+        base = folder / kind
+        xml = base.with_suffix(".musicxml")
+        xml.write_text(changed)
+        delta = subprocess.run([binary, "--diff", folder / "input.musicxml", xml], capture_output=True, text=True)
+        assert delta.returncode == 1 and delta.stdout == f"+ bar 2: {kind} {value}\n", delta
+        round_trip(binary, base)
+        assert check([base.with_suffix(".mscz")], [changed], binary)
+
+
 def edit_inputs(binary, folder, name, answers):
     """Run the worked edits on the supplied input, independently of round_trip."""
     if name not in ("verses", "repair", "transpose", "practice", "extract"):
@@ -215,6 +251,8 @@ def trial(args, name, prompt, source, answers, image):
             (folder / (f"out{i}.txt" if name == "range" else f"out{i}.musicxml")).write_text(answer)
         assert grade(folder, answers, args.binary, args.skill, "DONE")["out"] is True
         if args.skill and name != "range":
+            if name == "transpose":
+                check_changes(args.binary, folder, source)
             edit_inputs(args.binary, folder, name, answers)
             for i in range(1, len(answers)+1):
                 round_trip(args.binary, folder / f"out{i}")
@@ -272,6 +310,7 @@ def trial(args, name, prompt, source, answers, image):
             for tag, replacement in [
                 ("</attributes>", "<transpose><chromatic>2</chromatic></transpose></attributes>"),
                 ('<measure number="2">', '<measure number="2"><attributes><key><fifths>1</fifths></key></attributes>'),
+                ('<measure number="2">', '<measure number="2"><sound tempo="84"/>'),
                 ("<type>", '<tie type="start"/><type>'),
                 ("<syllabic>single", "<syllabic>begin"),
             ]:

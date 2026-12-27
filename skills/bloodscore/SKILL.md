@@ -30,7 +30,7 @@ Save the following example as wind.bstext.
     w1: blows |
     2.2.1 A3/2 G3/2
 
-Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests. To change time signature, put a line like `meter 3/4` before the first row of the new bar.
+Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests. To change meter, key or tempo for all staves, put lines like `meter 3/4`, `key -2` or `tempo 84` before the first row of the new bar. Give one setting per line. Use whole tempos from 5 to 999. Diff labels changes by bar. The summary uses the first selected staff’s concert key and rounded tempo at each bar start. Check the source for changes within a bar.
 
 - Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Tie to the same pitch with a trailing ~. Append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
 - Put dynamics before the note or rest where they start. They apply only to that voice. For example, `1.1.1 !p C5/1` and `1.1.2 !f G4/1` give the upper and lower voices different levels. Write !mf on both rows if both sing mezzo forte.
