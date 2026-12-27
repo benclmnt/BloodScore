@@ -77,6 +77,7 @@ PUNCTUATION = (SYMBOLS[0], range(0x2010, 0x2100))
 # Halfwidth Hangul follows halfwidth kana in the same Unicode block.
 # Imported titles can contain both (e.g. U+FFB4 in Guitar Pro 3).
 KANA = range(0x3001, 0x3100)
+HANGUL_TONES = range(0x302e, 0x3030)
 COMPAT_JAMO = range(0x3131, 0x318f)
 # Leave ㊗ and ㊙ to the existing emoji text-presentation probe. It
 # registers the downloaded Kaiti face that headless Studio may miss.
@@ -393,6 +394,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
             # Hiragino's figure dash, for example, comes back as ASCII '-'.
             for code, names in row.items():
                 choices[i].setdefault(code, names)
+    # Hangul tone marks are spacing marks (Mc). In a Hangul item the
+    # shaper also inserts a dotted circle in the same engine. Its PDF
+    # destination must not replace the cascade for an explicit U+25CC.
+    for i, row in probe(mscore, primary, (HANGUL_TONES,), ('Mc',)):
+        choices[i].update((c, names) for c, names in row.items() if c in HANGUL_TONES)
     # Georgian paragraph separator is Common. On its own Times uses
     # regular Helvetica, but inside Georgian text it uses the item face.
     for i, row in probe(mscore, primary, [[0x10fb]], ('Po',)):
@@ -492,6 +498,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
                     if name in known and known[name] != alias_sources.get(i // 4, i // 4) and any(code in block for block in BLOCKS):
                         borrowed.add(name)
                     selected[name].add(code)
+                    if code in HANGUL_TONES:
+                        selected[name].add(0x25cc)
     # Each dense block chooses a single fallback per primary/style. Probe
     # across the block; Songti and Kaiti only cover the original U+4E00–9FA5.
     dense = {}
