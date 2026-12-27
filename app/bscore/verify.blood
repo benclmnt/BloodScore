@@ -75,14 +75,21 @@ priv fn Cutout.bars_before(c: Cutout, s: ms_score.Score) -> u64 {
     n
 }
 
+/// When its first measure starts.
+priv fn Cutout.start(c: Cutout, s: ms_score.Score) -> ms_score.Fraction {
+    for i in c.first..c.until { if s.kind(s.measures[i]) is .Measure { return s.measure(s.measures[i]).tick } }
+    ms_score.FRACTION_ZERO
+}
+
 priv fn Cutout.has_track(c: Cutout, track: u64) -> bool {
     let staff = track / ms_score.VOICES
     staff >= c.cut.staff && staff < c.cut.staff_end && c.cut.voices[track % ms_score.VOICES]
 }
 
-/// Lines may start or end outside, and what holds for all staves may stand on another.
+/// Of the lines those that start and end in it: the others are cut short. What holds for all staves may stand on another.
 priv fn Cutout.has(c: Cutout, s: ms_score.Score, id: ms_score.ItemId) -> bool {
-    if s.kind(id).is_spanner() || s.kind(id).is_line_part() || !c.has_track(s.track(id)) { return false }
+    if s.kind(id).is_line_part() || !c.has_track(s.track(id)) { return false }
+    if s.kind(id).is_spanner() { return !s.is_system_object(id) && c.has_line(s, id) }
     let x = id
     while x.ok() {
         if s.is_system_object(x) || s.kind(x).is_spanner() { return false }
@@ -91,6 +98,52 @@ priv fn Cutout.has(c: Cutout, s: ms_score.Score, id: ms_score.ItemId) -> bool {
         x = s.parent(x)
     }
     false
+}
+
+priv fn Cutout.has_line(c: Cutout, s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    // Half a line goes on where the music jumps to. Without that repeat or jump both programs drop it on opening.
+    if s.kind(id) is .PartialTie | .PartialLyricsline || s.get_int(id, .PartialSpannerDirection) != ms_score.PartialSpannerDirection.None.to_int() { return false }
+    let line = line_of(s, id)
+    let end = s.spanner(id).end
+    if line.on.ok() { return c.has(s, line.on) && (!end.ok() || c.has(s, end)) }
+    let track2 = s.spanner(id).track2
+    if track2 != ms_score.NO_TRACK && !c.has_track(track2.to_u64()) { return false }
+    let (start, stop): (Option<ms_score.Fraction>, ms_score.Fraction) = (.None, ms_score.FRACTION_ZERO)
+    for i in c.first..c.until {
+        let m = s.measures[i]
+        if !(s.kind(m) is .Measure) { continue }
+        if start.is_none() { start = .Some(s.measure(m).tick) }
+        stop = s.measure(m).tick.add(s.measure(m).ticks)
+    }
+    start is .Some(from) && line.at >= from && line.at.add(line.len) <= stop
+}
+
+/// Where a line is. One between notes or chords is where those are: that is what files say, and what it says itself may be out
+/// of date.
+@derive(Copy)
+priv struct Line {
+    at: ms_score.Fraction
+    len: ms_score.Fraction
+    track: u64
+    /// The note, chord or rest it starts at, if it hangs on one.
+    on: ms_score.ItemId
+}
+
+priv fn line_of(s: ms_score.Score, id: ms_score.ItemId) -> Line {
+    let x = s.spanner(id)
+    // Half a tie hangs on the one note it has, which it may still call by an older one.
+    let half = s.kind(id) is .PartialTie | .LaissezVib
+    // The dashes or the line behind a syllable go by it, and have no time of their own in a file.
+    if s.kind(id) is .Lyricsline && s.kind(s.parent(id)) is .Lyrics {
+        let on = s.parent(s.parent(id))
+        return Line { at: s.tick(on), len: ms_score.FRACTION_ZERO, track: s.track(on), on }
+    }
+    let on = if half { s.parent(id) } else { x.start }
+    if !on.ok() || !(s.kind(on) is .Note || s.kind(on).is_chord_rest()) {
+        return Line { at: s.tick(id), len: if half { ms_score.FRACTION_ZERO } else { x.ticks }, track: s.track(id), on: ms_score.NO_ITEM }
+    }
+    let at = s.tick(on)
+    Line { at, len: if !half && x.end.ok() { s.tick(x.end).sub(at) } else { ms_score.FRACTION_ZERO }, track: s.track(on), on }
 }
 
 /// Whether an item hangs on one of those `listed`, and nothing on the way is made by layout.
@@ -353,19 +406,27 @@ priv struct Words {
 /// A text with one space for any number of them and for the end of a line.
 priv fn spaced(text: str) -> str { std.text.join(text.replace("\u{a0}", " ").split_whitespace(), " ") }
 
+/// The numbers of the measures and frames of a score from 1, or of the measures of a `cut`, by their items, with 0 for all else; and
+/// the track that the first of its staves begins with.
+priv fn numbered_bars(s: ms_score.Score, cut: Option<Cutout>) -> (Vec<u64>, u64) {
+    let out: Vec<u64> = std.Vec.filled(s.items.len(), 0)
+    let .Some(c) = cut else {
+        for i in 0..s.measures.len() { out[s.measures[i].index()] = i + 1 }
+        return (out, 0)
+    }
+    let n: u64 = 0
+    for i in c.first..c.until {
+        if !(s.kind(s.measures[i]) is .Measure) { continue }
+        n += 1
+        out[s.measures[i].index()] = n
+    }
+    (out, c.cut.staff * ms_score.VOICES)
+}
+
 /// The texts of a score by their places, without markup and with the spaces that count, as files may have others. Those of harp
 /// diagrams follow from the pedals. Of a `cut` only those on its staves, by the measures, staves and voices it has.
 priv fn texts_of(s: ms_score.Score, cut: Option<Cutout>) -> Vec<Words> {
-    let places: Vec<u64> = std.Vec.filled(s.items.len(), 0)
-    let (n, top) = (0u64, 0u64)
-    if cut is .Some(c) {
-        top = c.cut.staff * ms_score.VOICES
-        for i in c.first..c.until {
-            if !(s.kind(s.measures[i]) is .Measure) { continue }
-            n += 1
-            places[s.measures[i].index()] = n
-        }
-    } else { for i in 0..s.measures.len() { places[s.measures[i].index()] = i + 1 } }
+    let (places, top) = numbered_bars(s, cut)
     let out: Vec<Words> = []
     for id in held(s, cut) {
         let kind = s.kind(id)
@@ -434,26 +495,20 @@ priv struct Spotted {
     adrift: bool = false
 }
 
-/// Where all is that a file keeps, but for notes and words, which are compared by themselves.
-priv fn spots_of(s: ms_score.Score) -> Vec<Spotted> {
-    let bars: Vec<u64> = std.Vec.filled(s.items.len(), 0)
-    for i in 0..s.measures.len() { bars[s.measures[i].index()] = i + 1 }
+/// Where all is that a file keeps, but for notes and words, which are compared by themselves. Of a `cut` by the measures, staves
+/// and voices it has.
+priv fn spots_of(s: ms_score.Score, cut: Option<Cutout>) -> Vec<Spotted> {
+    let (bars, top) = numbered_bars(s, cut)
+    let start = if cut is .Some(c) { c.start(s) } else { ms_score.FRACTION_ZERO }
     let out: Vec<Spotted> = []
-    for id in held(s, .None) {
+    for id in held(s, cut) {
         let kind = s.kind(id)
         if !is_kept(kind) || kind is .Note || kind.is_text() { continue }
         // One like any other is there without being written, and where it stands in a measure whose tuplet isn't closed is a guess.
         if kind is .BarLine && s.bar_lines[s.at(id)].ty is .Normal { continue }
         if kind.is_spanner() {
-            let x = s.spanner(id)
-            // One between notes or chords is where those are: that is what files say, and what it says itself may be out of date.
-            // Half a tie hangs on the one note it has, which it may still call by an older one.
-            let half = kind is .PartialTie | .LaissezVib
-            let on = if half { s.parent(id) } else { x.start }
-            let held = on.ok() && (s.kind(on) is .Note || s.kind(on).is_chord_rest())
-            let at = if held { s.tick(on) } else { s.tick(id) }
-            let len = if half { ms_score.FRACTION_ZERO } else if !held { x.ticks } else if x.end.ok() { s.tick(x.end).sub(at) } else { ms_score.FRACTION_ZERO }
-            out.push(Spotted { bar: 0, at, len, track: if held { s.track(on) } else { s.track(id) }, kind })
+            let line = line_of(s, id)
+            out.push(Spotted { bar: 0, at: line.at.sub(start), len: line.len, track: line.track - top, kind })
             continue
         }
         let (bar, at, up) = (0u64, ms_score.FRACTION_ZERO, id)
@@ -462,7 +517,7 @@ priv fn spots_of(s: ms_score.Score) -> Vec<Spotted> {
                 at = s.segment(up).rtick
                 up = s.segment(up).measure
                 // At the end of a measure or the start of the next: files of before 4.5 don't tell these apart.
-                if kind is .Keysig | .Timesig && at == s.measure(up).ticks && s.next_measure(up).ok() {
+                if kind is .Keysig | .Timesig && at == s.measure(up).ticks && s.next_measure(up).ok() && bars[s.next_measure(up).index()] > 0 {
                     at = ms_score.FRACTION_ZERO
                     up = s.next_measure(up)
                 }
@@ -470,18 +525,15 @@ priv fn spots_of(s: ms_score.Score) -> Vec<Spotted> {
             bar = bars[up.index()]
             up = s.parent(up)
         }
-        out.push(Spotted { bar, at, len: ms_score.FRACTION_ZERO, track: s.track(id), kind, adrift: kind is .Fermata && s.kind(s.parent(id)) is .Segment && !s.el(s.parent(id), s.track(id)).ok() })
+        out.push(Spotted { bar, at, len: ms_score.FRACTION_ZERO, track: if s.track(id) == ms_score.NO_TRACK.to_u64() { s.track(id) } else { s.track(id) - top }, kind, adrift: kind is .Fermata && s.kind(s.parent(id)) is .Segment && !s.el(s.parent(id), s.track(id)).ok() })
     }
     out
 }
 
-/// The first element that `after` doesn't have in its place.
-priv fn moved_elements(before: ms_score.Score, after: ms_score.Score) -> str {
-    let slack = slack(before)
-    let there = spots_of(after)
-    let by_bar: Vec<Vec<u64>> = std.Vec.filled(after.measures.len() + 1, [])
+/// The first element that isn't in its place `there`, in a score with so many `measures`.
+priv fn moved_elements(here: [Spotted], there: [Spotted], measures: u64, slack: i32) -> str {
+    let by_bar: Vec<Vec<u64>> = std.Vec.filled(measures + 1, [])
     for i in 0..there.len() { by_bar[there[i].bar].push(i) }
-    let here = spots_of(before)
     // Those that are just where they were come first, as short notes are nearer to each other than what an old file may be off by; then
     // the others with a place of their own, or the rest could take it.
     let done = std.Vec.filled(here.len(), false)
@@ -504,7 +556,7 @@ pub fn lost_between(before: ms_score.Score, after: ms_score.Score) -> str {
     let words = if gone.is_empty() && music.is_empty() { changed_words(texts_of(before, .None), texts_of(after, .None), after.measures.len(), slack(before)) } else { "" }
     if !music.is_empty() || !words.is_empty() { return "$music$words" }
     if gone.is_empty() {
-        gone = moved_elements(before, after)
+        gone = moved_elements(spots_of(before, .None), spots_of(after, .None), after.measures.len(), slack(before))
         if gone.is_empty() { return "" }
     }
     // Ties and slurs that go on after a repeat or jump that is no longer there: both programs keep them while the score
@@ -578,7 +630,8 @@ pub fn lost_in_cut(x: Extract, path: str, data: [u8]) -> Loss {
     if !cut.keeps_repeat_sources(s) { return Loss { text: "a measure repeat needs its entire group and the bars it repeats", sure: true } }
     let .Some(back) = read_back(path, data) else { return Loss { text: "", sure: false } }
     let c = Cutout.of(s, cut)
-    let gone = missing(tally_of(s, .Some(c)), tally(back.scores[0]))
+    let all = Cutout.of(back.scores[0], ms_mscx.Cut {})
+    let gone = missing(tally_of(s, .Some(c)), tally_of(back.scores[0], .Some(all)))
     if !gone.is_empty() { return Loss { text: gone, sure: true } }
     let before = c.bars_before(s).to_u32()
     let bars = s.measures.view_of()[c.first..c.until]
@@ -592,7 +645,8 @@ pub fn lost_in_cut(x: Extract, path: str, data: [u8]) -> Loss {
     let b: view ms_score.Score = back.scores[0]
     let text = changed_from(s, bars, notes, b)
     if text.is_empty() { text = changed_timing(s, c, b) }
-    if text.is_empty() { text = changed_words(texts_of(s, .Some(c)), texts_of(b, .Some(Cutout.of(b, ms_mscx.Cut {}))), b.measures.len(), slack(s)) }
+    if text.is_empty() { text = changed_words(texts_of(s, .Some(c)), texts_of(b, .Some(all)), b.measures.len(), slack(s)) }
+    if text.is_empty() { text = moved_elements(spots_of(s, .Some(c)), spots_of(b, .Some(all)), b.measures.len(), slack(s)) }
     Loss { text, sure: true, bad: bad_measures(back), places: places_in_cut(x, back) }
 }
 
