@@ -50,4 +50,27 @@ grep -q 'unknown verse' diagnostic
 cmp words.pdf keep.pdf
 if "$bin" --hymn slides -o song.mscz "$senja" 2>diagnostic; then exit 1; fi
 test ! -e song.mscz
+
+# A word or extender crossing the cut is valid on a complete page.
+# Neither half can be projected independently. Verse 2 still can.
+printf 'do = c\n2/4\n| 1 2 |\nw1: Ya pa-\nw2: Ha-ri\nRefrein\n| 3 4 |\nw1: gi ini\n' > split.angka
+sed 's/pa-/la/;s/gi ini/_ ini/' split.angka > held.angka
+cp words-1.png keep-1.png
+for src in split held; do
+    "$bin" --lyrics-check "$src.angka" > chart
+    "$bin" --hymn aligned -o "$src.pdf" "$src.angka"
+    "$bin" --hymn slides --order 2 -o "$src-verse.pdf" "$src.angka"
+    for layout in words sheet slides; do
+        if "$bin" --hymn "$layout" --order '2 R' -o keep.pdf "$src.angka" 2>diagnostic; then exit 1; fi
+        grep -q 'crosses into Refrein' diagnostic
+        cmp words.pdf keep.pdf
+        if "$bin" --hymn "$layout" --order 1 -o keep.png "$src.angka" 2>diagnostic; then exit 1; fi
+        grep -q 'crosses into Refrein' diagnostic
+        cmp words-1.png keep-1.png
+    done
+done
+sed 's/Ha-ri/Ha-ri-/' split.angka > unfinished.angka
+if "$bin" --hymn hymnal -o keep.pdf unfinished.angka 2>diagnostic; then exit 1; fi
+grep -q 'bar 1, verse 2.*unfinished word' diagnostic
+cmp words.pdf keep.pdf
 echo 'hymn exports passed'

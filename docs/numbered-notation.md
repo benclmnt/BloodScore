@@ -85,6 +85,8 @@ For slides or a sheet, `--order` takes space-separated verse numbers and `R` for
 
 Each new verse or refrain starts a new slide. Set `--lines` to cap the number of text lines or complete music systems per slide (default 4). Longer sections continue on another slide. Use `--font-size` for slides or a sheet. Music scales down further when needed to fit. A slide PNG defaults to 1920 × 1080 pixels. Use `-r` to set the resolution in dpi. A PDF contains the whole sequence. PNG files are numbered from `-1.png` in display order.
 
+Check the last syllable before `Refrein` and the first one after it. If the verse ends in `pa-` and the refrain begins with `gi`, splitting the sections would divide the word *pagi*. A leading `_` in the refrain can also depend on the preceding verse. In either case, `slides`, `words` and `sheet` refuse to separate the affected sections. Use `hymnal` or `aligned` to keep the music together. Other independent verses can still be selected by number. Finish any trailing hyphenated word before exporting a hymn.
+
 ## Editing one verse
 
 Use the same lyric lines for numbered and staff notation. For example, change the second verse of [Senja](../pkg/angka/tests/senja.angka) and check both verses in the saved score.
