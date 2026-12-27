@@ -98,7 +98,7 @@ def main():
             if not line or line.startswith("#"):
                 continue
             name, path = line.split(" ", 1)
-            score = REF / "src" / path
+            score = directory / path if path.startswith("./") else REF / "src" / path
             print("REGRESS", name, path, flush=True)
             status = max(status, watch(["--replay", directory / name, score], deadline, opts.step,
                                        f"regress-{score.stem}", score))
