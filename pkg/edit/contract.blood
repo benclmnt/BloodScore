@@ -37,7 +37,7 @@ priv fn written_property(p: ms_score.Prop) -> u64 {
     if p.styled { return 0 }
     match p.pid {
         .Text | .Tempo | .TempoFollowText | .Play | .JumpTo | .PlayUntil | .ContinueAt | .Label | .PlayRepeats |
-        .VoltaEnding | .Verse | .Syllabic | .Velocity | .VeloChange | .VoiceAssignment | .CapoFretPosition |
+        .BeginText | .EndText | .ContinueText | .LyricTicks | .VeloType | .VoltaEnding | .Verse | .Syllabic | .Velocity | .VeloChange | .VoiceAssignment | .CapoFretPosition |
         .DynamicType | .OttavaType | .HairpinType | .UserVelocity | .Tuning | .Gap => ()
         _ => return 0
     }
@@ -46,6 +46,7 @@ priv fn written_property(p: ms_score.Prop) -> u64 {
         .Int(x) => signed_word(x)
         .Bool(x) => if x { 1 } else { 0 }
         .Real(x) => x.to_bits()
+        .Fraction(f) => meter_word(f)
         .Ints(xs) => {
             let h: u64 = 0
             for x in xs { h = mix(h, signed_word(x)) }
@@ -75,11 +76,8 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
         r.length = m.ticks
         r.repeat = m.repeat_start || m.repeat_end || m.repeat_jump
         r.value = mix(meter_word(m.timesig), signed_word(m.repeat_count))
-        for bit in [m.repeat_start, m.repeat_end, m.repeat_jump, m.irregular] { r.value = mix(r.value, if bit { 1 } else { 0 }) }
-        for i in 0..s.staves.len() {
-            let n = s.measure_staves[m.row.to_u64() + i].repeat_count
-            if n != 0 { r.repeat = true; r.value = mix(mix(r.value, i), n.to_u64()) }
-        }
+        let flags: [bool; 4] = [m.repeat_start, m.repeat_end, m.repeat_jump, m.irregular]
+        for bit in flags { r.value = mix(r.value, if bit { 1 } else { 0 }) }
     } else if r.kind is .Note {
         let n = s.note(id)
         r.value = mix(mix(r.value, signed_word(n.pitch)), pair_word(n.tpc1, n.tpc2))
@@ -137,6 +135,18 @@ priv fn inventory_score(mut out: Vec<Content>, s: ms_score.Score, score: u32) {
         // and go when the user changes the multimeasure rest style.
         let m = s.measure_of(id)
         if m.ok() && s.measure(m).mmrest_count > 0 { continue }
+        if k is .Measure {
+            // A repeat sign can cover neighbouring measures with only
+            // rests in them. Their membership belongs to one staff.
+            let bar = s.measure(id)
+            for staff in 0..s.staves.len() {
+                let n = s.measure_staves[bar.row.to_u64() + staff].repeat_count
+                if n != 0 {
+                    out.push(Content { score, at: bar.tick, track: (staff * ms_score.VOICES).to_u16(),
+                        kind: .MeasureRepeat, repeat: true, value: n.to_u64() })
+                }
+            }
+        }
         out.push(content_of(s, id, score))
     }
 }
@@ -171,6 +181,7 @@ pub enum Effect {
     Rebar
     AddPart
     AddExcerpt
+    TitleFrame
 }
 
 pub struct Contract {
@@ -203,10 +214,17 @@ priv fn structural(r: Content) -> bool { r.kind is .Score | .Staff | .Part }
 
 priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) -> bool {
     if c.effect is .Trim {
+        // With no bars left there is no place to write the implicit
+        // opening G clef and common 4/4. Keep non-default signs protected.
+        if !added && end.is_zero() && r.at.is_zero() && r.link == 0 {
+            if r.kind is .Timesig && r.value == mix(meter_word(ms_score.Fraction.new(4, 4)), meter_word(ms_score.Fraction.new(1, 1))) { return true }
+            if r.kind is .Clef && r.value == pair_word(ms_score.ClefType.G.to_int(), ms_score.ClefType.G.to_int()) { return true }
+        }
         return !added && r.at >= end && !r.repeat && r.kind is .Rest | .Measure
     }
+    if c.effect is .TitleFrame { return added && r.score == 0 && r.kind is .Vbox && r.at.is_zero() }
     if c.effect is .AddPart { return added && r.kind is .Part | .Staff | .Rest | .Clef | .Timesig | .Keysig | .BarLine }
-    if c.effect is .AddExcerpt { return added && (r.score > 0 || r.kind is .Vbox) }
+
     if structural(r) || r.at < c.from || r.at >= c.to { return false }
     if c.effect is .Delete { return !added }
     if c.effect is .Insert { return added && !r.repeat && r.kind is .Measure | .Rest | .Timesig | .Keysig | .Clef | .BarLine }
@@ -232,13 +250,36 @@ priv fn moved_time(t: ms_score.Fraction, c: Contract) -> ms_score.Fraction {
 /// No strings are built on the successful path.
 pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
     let bad: Vec<Violation> = []
+    if c.effect is .AddExcerpt {
+        // Only the new last part can introduce links. Its master's new
+        // link numbers are allowed, but old relationships must survive.
+        let last = if before.is_empty() { 0u32 } else { before[before.len() - 1].score }
+        let old: Set<u32> = Set.new()
+        let new: Set<u32> = Set.new()
+        for r in before { if r.link != 0 { old.insert(r.link) } }
+        for r in after {
+            if r.score == last + 1 && r.link != 0 && !old.contains(r.link) { new.insert(r.link) }
+        }
+        let kept: Vec<Content> = []
+        for row in after {
+            if row.score == last + 1 { continue }
+            let r = row
+            if r.score == 0 && new.contains(r.link) { r.link = 0 }
+            kept.push(r)
+        }
+        kept.sort()
+        return check(before, kept, Contract { action: c.action.clone(), effect: .TitleFrame })
+    }
     let end = score_end(after)
     let expected = Vec.with_capacity<Content>(before.len())
     for row in before {
         let r = row
         if c.effect is .Delete && permits(c, r, false, end) { continue }
         if c.effect is .Insert | .Delete && !structural(r) {
-            let at = moved_time(r.at, c)
+            // The opening signs stay ahead of an inserted measure.
+            // A written end barline belongs to the preceding measure.
+            let stays = c.effect is .Insert && r.at == c.from && r.kind is .Clef | .Keysig | .Timesig | .BarLine
+            let at = if stays { r.at } else { moved_time(r.at, c) }
             let last = r.at.add(r.length)
             if r.kind.is_spanner() && last > c.from { r.length = moved_time(last, c).sub(at) }
             r.at = at
