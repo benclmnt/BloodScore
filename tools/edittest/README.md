@@ -125,3 +125,11 @@ cannot also change the expected result.
   per voice in a text draft. Each group gives the pitch, voice-specific
   dynamic and expected MIDI velocity. Use distinct pitches so the attacks
   can be identified on a shared MIDI channel.
+
+## Holding a note through a triplet
+
+`case realtime 1 0 triplet` enters a quarter on the last rest of an
+opening eighth-note triplet and holds it for another quarter. The
+reopened archive must tie the fragments continuously from 1/6 to 5/8
+of a whole note after the bar starts. The attack at 5/8 is protected.
+The real-time theme also looks for this position on other staves and bars.
