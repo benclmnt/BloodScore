@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """Throws random actions at the studio (offscreen) and reports crashes and hangs, each cut down to the fewest steps.
 
-usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] [--cuts] [--about THEME] SCORE...
+usage: tools/monkey.py FIRST LAST LENGTH [--audit] [--pairs] [--dry] [--worst] [--cuts] [--hidden] [--about THEME] SCORE...
 
 Seeds FIRST..LAST make sequences of LENGTH steps, each run on one of the scores. The same seed gives the same steps
 as long as the actions stay the same. --audit also checks after each run that what is shown is what a new layout gives,
@@ -12,7 +12,8 @@ seconds apart, and one at a time however many of these scripts run (AGENTS.md, "
 window and doesn't wait, also for a Mac at which nobody is logged in. --worst
 leaves out of an audit how the text of a save differs, as long as the save is not refused. Build app/studio/studio with --symbols for
 names in backtraces; STUDIO names another binary. --cuts saves a few selected ranges as scores of their own after the steps, instead of an audit. --about takes
-only actions that belong together (THEMES: input, time, grace, bars, cells), a few clicks and staves among them. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
+only actions that belong together (THEMES: input, time, grace, bars, cells, voices), a few clicks and staves among them. --hidden starts each run with a
+voice hidden in a part and a staff linked. @FILE stands for the scores FILE lists, one a line. Runs one at a time, each with a new HOME, so that a sequence does the
 same wherever it comes. Leaves out actions that reach outside the app: files, the clipboard, sound and links.
 """
 import contextlib
@@ -72,6 +73,8 @@ THEMES = {
     , 'grace': PADS[:5] + UNDO + VOICE[:3] + MOVE * 2 + GRACE * 2 + LINES + TIME + ENTER[:7] + ['note-input']
     , 'bars': UNDO + MOVE * 2 + BARS * 2 + TIME + LINES[:5] + ['triplet', 'pad-note-4', 'note-input', 'note-c']
     , 'cells': UNDO + MOVE * 3 + CELLS + TIME + BARS
+    # The cells are measure repeats.
+    , 'voices': UNDO + MOVE * 2 + VOICE * 4 + ['voice-4', 'voice-x23', 'voice-x14'] + TIME + TUPLETS + [f'cell/10/{i}' for i in range(4)] * 3
 }
 
 
@@ -150,6 +153,14 @@ def about(theme, seed, length, audit):
         else:
             out.append(r.choice(THEMES[theme]))
     return out
+
+
+def hidden(steps, seed):
+    """The steps after a voice was hidden in a part and a staff linked, in the score or in that part."""
+    r = random.Random(-seed - 4)
+    tab = r.randrange(2)
+    return (['parts', 'open-parts', 'tab/1', f'show-voice/0/{r.randrange(3)}', f'tab/{tab}', 'staff/0/0', 'audit-start']
+            + [x for x in steps if x not in ('parts', 'open-parts', 'audit-start')])
 
 
 def cuts(seed):
@@ -241,7 +252,7 @@ def shrink(score, steps, want, audit):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst', '--cuts')]
+    args = [a for a in sys.argv[1:] if a not in ('--audit', '--pairs', '--dry', '--worst', '--cuts', '--hidden')]
     audit = '--audit' in sys.argv
     theme = args.pop(args.index('--about') + 1) if '--about' in args else None
     args = [a for a in args if a != '--about']
@@ -260,6 +271,8 @@ def main():
     for seed in range(first, last):
         score, steps = scores[seed % len(scores)], about(theme, seed, length, audit) if theme else sequence(seed, length, codes, audit)
         score = [score]
+        if '--hidden' in sys.argv:
+            steps = hidden(steps, seed)
         if '--pairs' in sys.argv:
             score.append(scores[(seed * 7 + 1) % len(scores)])
             steps = between(steps, seed, score)
