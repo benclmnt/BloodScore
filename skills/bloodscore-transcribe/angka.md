@@ -35,7 +35,9 @@ If glare hides a digit, keep its position in a working draft with `?`. Preserve 
 
 If you can trace every arc at a single obscured note, copy its visible marks onto the `?`. For example, `[2(?]` starts a slur on the second eighth, and `[6?~]` ties that eighth to the next note. Check that the next note has no new syllable. Write `?)` for a slur ending on the hidden note or `(?)` where two slurs meet. Keep a visible breath with `?'`. If an arc might be hidden too, use a bare `?` and record the possible marks separately.
 
-Run `bscore --lyrics-check draft.angka`. The check fails on each gap and defers the damaged bar's lyrics. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
+Run `bscore --lyrics-check draft.angka`. Each gap prevents export. If only pitches are hidden and every `?` carries a mark, check the lyric counts in that bar too. Each marked gap counts as one note, so `[2?~]` takes two syllables and `[2~?']` takes one when the 2 is a fresh attack. If a breath might follow a rest, use a bare `?` and record the breath separately.
+
+A bare `?` defers that bar's lyrics. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
 
 When the checker gives two possible counts, the smaller one assumes a tie and the larger one assumes a new attack. Look at the first column in every verse. A blank can mean a skip, a hold or a tied note. If the verse counts disagree, compare the printed rows vertically and check where each syllable begins. Even unanimous counts cannot prove a tie. Verify the arc in a clearer photo and check the entire draft again.
 

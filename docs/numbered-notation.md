@@ -112,7 +112,9 @@ Use `?` for an unreadable slot in a working draft. Keep the duration lines you c
 
 When just the pitch of one note is unreadable, keep any visible slur, tie or breath on the question mark. For example, `(?` starts a slur, `?)` ends one and `[6?~]` ends with a tied eighth. The checker treats these marks as a complete account of the arcs on that note. In `1~ ?~ 2` both ties are visible, so the two readable digits must agree. If you cannot see which arcs touch the note, leave the question mark bare. Every gap prevents export.
 
-The check fails and skips the damaged bar's lyric count. It still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. A rest at the start of that bar rules out the tie.
+A marked question mark stands for one pitched note. The checker can still count the syllables in that bar. For example, `| 1 [2(?] 3 |` has four attacks and `| 1 [2~?'] 3 |` has three because the unreadable note continues the 2. Use `?'` only when you can tell that the breath follows a note.
+
+A bare question mark could hide a rest or several notes. The checker skips that bar's lyric count but still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. A rest at the start of that bar rules out the tie.
 
 If the next bar is `| 4 5 [6~6] 7 |`, it has three sung notes if the 4 continues a tie and four otherwise. The checker flags any row outside those two counts. It also flags a three-slot verse alongside a four-slot verse because both must follow the same melody. Fill the gap and check again to verify the first attack and any holds across those bars before using the note chart.
 
