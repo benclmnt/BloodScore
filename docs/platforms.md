@@ -158,7 +158,8 @@ Ink in this interface refers to the score renderer.
   Convert OS separators at path inputs only. Keep ZIP member names slash-delimited.
   Account for drive roots, UNC shares, different-case aliases, reparse points,
   reserved devices, alternate streams and paths longer than 260 characters.
-  Explicit device and verbatim namespaces need separate validation.
+  The writer refuses device namespaces, drive-relative and explicitly verbatim
+  paths. Use ordinary absolute paths for long names.
 * Keep the verified save in `app/bscore/place.blood`. A unique sibling from
   `std.sys.AtomicFile` keeps staging on the destination volume even when TEMP is
   elsewhere. Reopen and verify before sync, close and rename. Blood 0.0.23's
@@ -179,3 +180,60 @@ Ink in this interface refers to the score renderer.
   installer policy are pending. Never set UserChoice or replace the user's
   default editor. The shell scripts and MuseScore.app oracle in `tools/` remain
   on the Mac. Transfer reference outputs alongside the exact input corpus.
+
+### Build and check Windows
+
+Blood 0.0.23 accepts `--target x86_64-pc-windows-msvc`. A Mac can check both
+entry points with `blood build bscore.main --target x86_64-pc-windows-msvc
+--emit ir -o out/cli-ir` and the same command with `studio.main` and a separate
+directory. A native link needs the Windows SDK and MSVC import libraries.
+The C++ translation units are confined to the SDK's DirectWrite and Direct2D
+COM interfaces. Windows uses one additional binding, `studio_ink_surface`, to
+associate each sheet with a Blood UI window and external pixel slot. The
+renderer completes synchronously and has no separate GPU timing.
+
+For an x64 machine with Windows 10 or 11, install Blood, LLVM with Clang and
+lld-link, Visual Studio C++ Build Tools and a Windows SDK including mt.exe.
+Use an x64 Developer PowerShell 7 in the checkout. The reference tree must
+contain `src/share/sound/MS Basic.sf3` and `MS Basic_License.md`. Start with
+`-CliOnly` on both scripts to isolate CLI problems. Use fresh output paths.
+
+```powershell
+./tools/app-windows.ps1 -Reference D:/reference
+Expand-Archive ./out/BloodScore-windows-x64.zip ./out/check
+./out/check/BloodScore/test-windows.ps1 -Scores D:/reference/src/vtest/scores -Out ./out/results -Baseline D:/mac-results/drawdata
+```
+
+Generate the baseline with the same revision, inputs and flags on a Mac.
+The PowerShell runner uses the filenames of `test-linux.sh` and preserves
+duplicate stems. Without `-Baseline` it checks that every score produced a
+drawing. Each other check runs even after a failure, and any failure makes
+the script fail. Inspect `differences.txt` when drawings differ.
+
+```sh
+blood build bscore.main -o app/bscore/bscore
+pwsh -File tools/test-windows.ps1 -CliOnly -Bin app/bscore -Scores reference/src/vtest/scores -Out mac-results
+```
+
+After extracting to a permanent location, run `./register-windows.ps1` there
+to offer MSCZ, MSCX and MusicXML in Open With. Run it with `-Remove` before
+moving the folder. The app opens Default Apps when asked to change the editor.
+
+### Checks that need a Windows session
+
+* Inspect `window.png` and `page.pdf` for both the music and interface fonts.
+  Compare paper, glyphs, pictures, clipped strips, zoom, tint and the navigator.
+  Repeat on two monitors at different scales, with pen, mouse and pinch input.
+  The primary pen maps to pointer actions. Pressure has no separate binding.
+* Check menus, recent files, Explorer launches, file drops, Unicode paths,
+  copying multiline text, modal pickers and every cancel path including quit
+  with edits. Verify the chosen associations survive an upgrade. Printing
+  requires the installed PDF application's print verb. Check print cancellation
+  and cleanup of the temporary PDF after the handler exits.
+* Listen to `sound.wav`, then test WASAPI playback separately with a 44.1 kHz
+  device and a 48 kHz device. Try seek, pause, resume, stop and device removal.
+  Check MIDI note on/off, controllers, machine control, unplug and output timing.
+  WinMM sends MIDI 1.0 and cannot carry MIDI 2.0 per-note pitch.
+* Check atomic replacement, refused writes, backups, recovery, long and UNC
+  paths, and case-only aliases on disposable scores. The script already checks
+  an open handle, a read-only target and reopening the saved file.
