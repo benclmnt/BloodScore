@@ -23,19 +23,23 @@ class Finding:
         return f"<!-- edittest-{sha256(identity).hexdigest()[:20]} -->"
 
     def line(self):
+        if self.category == "layout":
+            return f"- [ ] (edittest, layout) {self.detail}. `{self.command}` {self.marker()}"
         return f"- [ ] (edittest) ({self.category}) {self.detail}. `{self.command}` {self.marker()}"
 
     def archive(self):
         # Reusing a seed with another corpus can overwrite the numbered
         # case directory. A filed command must still use the old pair.
         args = shlex.split(self.command)
-        script, score = map(Path, args[-2:])
+        n = 1 if self.category == "layout" else 2
+        files = [Path(p) for p in args[-n:]]
+        script = files[0]
         folder = script.parent.parent / "filed"
         folder.mkdir(exist_ok=True)
         case = Path(tempfile.mkdtemp(prefix=script.parent.name + "-", dir=folder))
-        for source in (script, score):
+        for source in files:
             shutil.copyfile(source, case / source.name)
-        command = shlex.join([*args[:-2], str(case / script.name), str(case / score.name)])
+        command = shlex.join([*args[:-n], *(str(case / p.name) for p in files)])
         return Finding(self.owner, self.category, self.key, self.detail, command)
 
 
@@ -84,6 +88,10 @@ class Reports:
         if len(matches) != 1:
             raise ValueError(f"expected one section for W{finding.owner}")
         i = matches[0].end()
+        if finding.category == "layout":
+            # Leave higher-priority issues and their continuation lines together.
+            end = re.search(r"^## ", text[i:], re.M)
+            i = i + end.start() if end else len(text)
         new = text[:i] + "\n" + finding.archive().line() + "\n" + text[i:]
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
             tmp = Path(f.name)

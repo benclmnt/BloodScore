@@ -22,7 +22,7 @@ from findings import Finding, Reports, edit_finding
 
 ROOT = HERE.parents[1]
 REF = Path(os.environ["REFERENCE"])
-DRIVER = os.environ["EDITTEST_DRIVER"]
+DRIVER = os.environ.get("EDITTEST_DRIVER")
 OUT = ROOT / "out/edittest"
 
 
@@ -133,17 +133,27 @@ def watch(args, deadline, timeout, reports, case=None, score=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--regress", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--regress", action="store_true")
+    mode.add_argument("--layout", action="store_true")
+    mode.add_argument("--layout-replay", type=Path)
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--step", type=int, default=30)
     parser.add_argument("--about")
     parser.add_argument("--file", type=Path, metavar="BOARD",
                         help="opt in to writing verified findings to an existing task board")
-    parser.add_argument("seed", type=int, nargs="?", default=42)
+    parser.add_argument("seed", type=int, nargs="?")
     parser.add_argument("count", type=int, nargs="?", default=20)
     parser.add_argument("scores", type=Path, nargs="*")
     opts = parser.parse_intermixed_args()
+    if min(opts.seconds, opts.step, opts.count) < 1:
+        parser.error("budgets and count must be positive")
     reports = Reports(opts.file)
+    if opts.layout or opts.layout_replay:
+        import layout
+        return layout.run(OUT, opts, reports)
+    if opts.seed is None:
+        opts.seed = 42
     deadline = time.monotonic() + opts.seconds
     if opts.regress:
         status = 0

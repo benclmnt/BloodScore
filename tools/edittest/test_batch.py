@@ -5,6 +5,7 @@ import io
 from pathlib import Path
 import os
 import sys
+import shlex
 import tempfile
 import time
 import unittest
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
-from findings import Reports, edit_finding
+from findings import Finding, Reports, edit_finding
 
 
 class Tests(unittest.TestCase):
@@ -57,6 +58,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(files.count("DATA LOSS"), 2)
         self.assertEqual(editor.count("DATA LOSS"), 1)
         self.assertIn("undo bytes", editor)
+
+    def test_layout_is_separate_and_below_open_loss_items(self):
+        self.board.write_text("## W5 Elements\n- [ ] (DATA LOSS) keep\n  details\n## W8 Editor\n")
+        command = shlex.join(["tools/edittest.sh", "--layout-replay", str(self.score)])
+        item = Finding(5, "layout", "notehead noteheadBlack reference", "notehead", command)
+        for _ in range(2):
+            Reports(self.board).add(item)
+        section, other = self.board.read_text().split("## W8")
+        self.assertEqual(section.count("(edittest, layout)"), 1)
+        self.assertLess(section.index("details"), section.index("(edittest, layout)"))
+        self.assertEqual(section.count("DATA LOSS"), 1)
+        self.assertNotIn("layout", other)
+        copy = Path(shlex.split(section.split("`")[1])[-1])
+        self.score.write_text("changed")
+        self.assertEqual(copy.read_text(), "seed")
 
     def test_crash_is_replayed_before_filing_and_shrunk(self):
         driver = batch.OUT / "driver"

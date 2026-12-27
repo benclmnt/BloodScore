@@ -81,3 +81,18 @@ Unverified failures, plain refusals and XML drift stay in the batch output
 for manual review. A crash must repeat on replay with the same exit status
 before filing. Test this flow against a temporary board with
 `python3 -IB tools/edittest/test_batch.py`.
+
+## Layout batches
+
+`tools/edittest.sh --layout --seconds 120` samples both layout generators
+with a fresh seed. The generators require Python 3.12 or later (set `PYTHON` if needed). For a fixed seed and 20 scores per generator use
+`tools/edittest.sh --layout 42 20`. The layout mode uses the existing
+`BSCORE` binary or builds it if absent. Use a current build for comparisons.
+
+The runner draws both corpora together and compares absolute primitives at
+the same tolerance as the generators. A second batch tries smaller scores
+and checks that the first difference survives. It groups by the drawing
+object and primitive, using the SMuFL glyph when only the page is named.
+For unlabeled lines and paths the owner is an estimate. Recheck with
+`tools/edittest.sh --layout-replay SCORE`. Layout tasks use the same
+opt-in board as edit tasks and go at the end of the layout section.
