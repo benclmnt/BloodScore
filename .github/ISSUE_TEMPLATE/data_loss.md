@@ -8,7 +8,7 @@ labels: data-loss
 <!-- Thank you: these are the bugs we fix first. Keep your original file; BloodScore keeps the previous version next to it as a backup. -->
 
 **Version**
-BloodScore version (BloodScore > About, or `bscore --version`):
+BloodScore version (BloodScore > About BloodScore):
 
 **Platform**
 macOS version and Mac:

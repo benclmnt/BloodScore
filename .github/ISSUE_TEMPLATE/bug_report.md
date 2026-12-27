@@ -8,7 +8,7 @@ labels: bug
 <!-- A saved score that won't reopen or reopens changed? Use the "Data loss" template instead. Security issue? See .github/SECURITY.md. -->
 
 **Version**
-BloodScore version (BloodScore > About, or `bscore --version`):
+BloodScore version (BloodScore > About BloodScore):
 
 **Platform**
 macOS version and Mac (e.g. macOS 27.2, MacBook Air M4):
