@@ -55,6 +55,7 @@ def signature(xml):
         rows.append((p, part.findtext(".//fifths", "0"), part.findtext(".//beats"), part.findtext(".//beat-type")))
         for m, measure in enumerate(part.findall("measure")):
             at = 0
+            start = None
             for n in measure:
                 if n.tag == "attributes":
                     div = int(n.findtext("divisions", div))
@@ -66,6 +67,8 @@ def signature(xml):
                 if n.find("chord") is None:
                     start = at
                     at += length
+                elif start is None:
+                    raise ValueError("chord member before its first note")
                 words = sorted((x.get("number", "1"), x.findtext("text")) for x in n.findall("lyric"))
                 rows.append((p, m, start, length, n.findtext("pitch/step"), float(n.findtext("pitch/alter", 0)),
                              n.findtext("pitch/octave"), words))
@@ -104,6 +107,19 @@ def check(folder, answers, prefix, binary):
             return False
     return True
 
+
+def round_trip(binary, base):
+    """Exercise the checked draft and saved project paths with no model involved."""
+    xml = base.with_suffix(".musicxml")
+    text = base.with_suffix(".bstext")
+    saved = base.with_suffix(".mscz")
+    text.write_bytes(subprocess.check_output([binary, "--text", xml]))
+    subprocess.run([binary, "check", text, "--json"], check=True)
+    subprocess.run([binary, "-o", saved, text], check=True)
+    subprocess.run([binary, "check", saved, "--json"], check=True)
+    subprocess.run([binary, "--diff", text, saved], check=True)
+
+
 def trial(args, name, prompt, source, answers, image):
     folder = args.out.resolve() / name
     folder.mkdir(parents=True, exist_ok=False)
@@ -117,8 +133,21 @@ def trial(args, name, prompt, source, answers, image):
         for i, answer in enumerate(answers, 1):
             (folder / (f"out{i}.txt" if name == "range" else f"out{i}.musicxml")).write_text(answer)
         assert check(folder, answers, "out", args.binary)
-        (folder / ("out1.txt" if name == "range" else "out1.musicxml")).write_text("wrong" if name == "range" else score(BAD))
-        assert not check(folder, answers, "out", args.binary)
+        if args.skill and name != "range":
+            for i in range(1, len(answers)+1):
+                round_trip(args.binary, folder / f"out{i}")
+            assert check(folder, answers, "out", args.binary), f"{name} changed in the draft or saved project"
+        for i in range(2, len(answers)+1):
+            (folder / f"wrong{i}.musicxml").write_text(answers[i-1])
+        if name == "range":
+            (folder / "wrong1.txt").write_text("wrong")
+        else:
+            # A one-note error in an otherwise correct submission must fail.
+            target = ET.fromstring(answers[0])
+            step = target.find(".//pitch/step")
+            step.text = "D" if step.text == "C" else "C"
+            (folder / "wrong1.musicxml").write_bytes(ET.tostring(target))
+        assert not check(folder, answers, "wrong", args.binary)
         return
     suffix = ".txt" if name == "range" else ".musicxml"
     if args.skill:
