@@ -137,11 +137,11 @@ priv fn read_bar(text: str, line: u64, key: i32, beats: i32, refrain: bool) -> B
 
 // A hold can follow a syllable across rests and tied continuations, but
 // never across a skipped attack or a missing row with attacks.
-priv fn can_hold(h: Hymn, bar: u64, verse: u64) -> bool {
-    let i = bar
+priv fn can_hold(previous: [Bar], verse: u64, resumed: bool) -> bool {
+    let i = previous.len()
     while i > 0 {
         i -= 1
-        let b = h.bars[i]
+        let b = previous[i]
         if !b.tones.any({ t => t.pitch >= 0 && !t.tied }) { continue }
         if b.verses.len() <= verse { return false }
         let row = b.verses[verse]
@@ -150,15 +150,19 @@ priv fn can_hold(h: Hymn, bar: u64, verse: u64) -> bool {
         if row.is_empty() { return true }
         return row[row.len() - 1] != "*"
     }
-    false
+    // A syllable may have started before the first legible row.
+    resumed
 }
 
-// A lyric row cannot change the attack count of another row. Collect
-// independent errors until the music itself stops being readable.
+// Each bar has its own line. After a damaged one, keep the printed bar
+// count but start a fresh run for diagnostics. Never invent a rest,
+// pitch or lyric for the gap. Any issue prevents construction of a score.
 priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem } {
     let h = Hymn {}
     let refrain = false
     let tied = false
+    let number: u64 = 0
+    let first_row: u64 = 0
     let line: u64 = 0
     for row in text.lines() {
         line += 1
@@ -166,7 +170,7 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
         for ch in row.chars() {
             if ch < 32 { fail problem(line, 1, "unsupported control character") }
         }
-        if row.starts_with("do = ") && h.key == ms_score.KEY_INVALID && h.bars.is_empty() {
+        if row.starts_with("do = ") && h.key == ms_score.KEY_INVALID && number == 0 {
             h.key = tonic(row[5..])
             if h.key == ms_score.KEY_INVALID { fail problem(line, 6, "expected a Dutch key name such as bes") }
         } else if h.beats == 0 && (row.ends_with(" ketuk") || row.ends_with("/4")) {
@@ -175,64 +179,79 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
             if n.len() != 2 { fail problem(line, 1, "expected 4 ketuk or a quarter meter such as 3/4") }
             h.beats = std.num.parse_i32(n[0]) ?? 0
             if h.beats < 1 || h.beats > 32 { fail problem(line, 1, "expected 1 to 32 beats") }
-        } else if row.starts_with("Judul ") && h.title.is_empty() && h.bars.is_empty() {
+        } else if row.starts_with("Judul ") && h.title.is_empty() && number == 0 {
             h.title = row[6..].clone()
-        } else if row.starts_with("Nomor ") && h.number.is_empty() && h.bars.is_empty() {
+        } else if row.starts_with("Nomor ") && h.number.is_empty() && number == 0 {
             h.number = row[6..].clone()
-        } else if row.starts_with("Kredit ") && h.credits.is_empty() && h.bars.is_empty() {
+        } else if row.starts_with("Kredit ") && h.credits.is_empty() && number == 0 {
             h.credits = row[7..].clone()
         } else if row == "Refrein" && !refrain && h.stanzas.is_empty() {
             refrain = true
         } else if row.starts_with("|") && h.stanzas.is_empty() {
             if h.key == ms_score.KEY_INVALID || h.beats == 0 { fail problem(line, 1, "supply do and meter before the music") }
-            if h.bars.len() > 1 && h.bars[h.bars.len() - 1].length != h.beats * BEAT {
-                fail problem(h.bars[h.bars.len() - 1].line, 1, "short bar inside the music")
+            if number > 1 && !h.bars.is_empty() && h.bars[h.bars.len() - 1].length != h.beats * BEAT {
+                issues.push(problem(h.bars[h.bars.len() - 1].line, 1, "bar $number: short bar inside the music"))
             }
-            let bar = read_bar(row, line, h.key, h.beats, refrain)?
+            number += 1
+            let bar = read_bar(row, line, h.key, h.beats, refrain) catch { e => {
+                issues.push(problem(line, e.column, "bar $number: ${e.message}"))
+                h.bars.clear()
+                tied = false
+                refrain = false
+                continue
+            } }
+            // The first note after a gap might be tied from it. Its
+            // outgoing tie is known, so only this row needs deferring.
+            if h.bars.is_empty() && number > 1 {
+                first_row = if bar.tones[0].pitch >= 0 { 1 } else { 0 }
+            }
             for t in mut bar.tones {
                 t.tied = tied
                 tied = t.tie
             }
             h.bars.push(move bar)
             refrain = false
-        } else if row.starts_with("w") && !h.bars.is_empty() && !refrain && h.stanzas.is_empty() {
+        } else if row.starts_with("w") && number > 0 && !refrain && h.stanzas.is_empty() {
+            if h.bars.len() <= first_row { continue }
             let i = h.bars.len() - 1
             let at: u64 = 1
             while at < row.len() && row.byte(at) >= '0' && row.byte(at) <= '9' { at += 1 }
             let verse = std.num.parse_u64(row[1..at].clone()) ?? 0
             if verse == 0 || verse > 256 || !row[at..].starts_with(": ") {
-                issues.push(problem(line, 1, "bar ${i + 1}: expected a verse number from 1 to 256, as in w1: Pa-gi"))
+                issues.push(problem(line, 1, "bar $number: expected a verse number from 1 to 256, as in w1: Pa-gi"))
                 continue
             }
             if verse <= h.bars[i].verses.len() {
-                issues.push(problem(line, 2, "bar ${i + 1}, verse $verse: write each verse once in increasing order"))
+                issues.push(problem(line, 2, "bar $number, verse $verse: write each verse once in increasing order"))
                 continue
             }
             let count: u64 = 0
             for t in h.bars[i].tones { if t.pitch >= 0 && !t.tied { count += 1 } }
-            let words = slots(row, line, at + 2, i + 1, verse, [count], can_hold(h, i, verse - 1)) catch { e => {
+            let hold = can_hold(h.bars[first_row..i], verse - 1, number > h.bars.len())
+            let words = slots(row, line, at + 2, number, verse, [count], hold) catch { e => {
                 issues.push(move e)
                 []
             } }
             while h.bars[i].verses.len() + 1 < verse { h.bars[i].verses.push(["*" for _ in 0..count]) }
             h.bars[i].verses.push(move words)
-        } else if row.starts_with("V ") && !h.bars.is_empty() && !refrain {
+        } else if row.starts_with("V ") && number > 0 && !refrain {
             h.stanzas.push(row[2..].clone())
         } else { fail problem(line, 1, "unexpected line or duplicate header") }
     }
-    if h.bars.is_empty() || refrain { fail problem(line + 1, 1, "missing music") }
+    if number == 0 || refrain { fail problem(line + 1, 1, "missing music") }
     h
 }
 
 fn parse(data: [u8]) -> Hymn fails { ReadErrors } {
     let text = std.text.from_utf8_slice(data) catch { _ => fail ReadErrors { issues: [problem(1, 1, "expected UTF-8")] } }
     let issues: Vec<Problem> = []
-    let h = read_rows(text, mut issues) catch { e => {
-        issues.push(move e)
-        fail ReadErrors { issues: move issues }
-    } }
-    if !issues.is_empty() { fail ReadErrors { issues: move issues } }
-    h
+    match try read_rows(text, mut issues) {
+        .Ok(h) => if issues.is_empty() { return h }
+        .Err(e) => issues.push(move e)
+    }
+    // A short interior bar becomes apparent only after its lyric rows.
+    issues.sort_by { a, b => a.line.cmp(b.line) }
+    fail ReadErrors { issues: move issues }
 }
 
 test "angka dots reach the pitch limits and identify the first dot beyond them" {
@@ -262,4 +281,25 @@ test "angka reports bad rows in order without guessing a hold across a rejected 
     }
     let .Err(bad) = try decode("${text}| ? |\n") else { return assert false }
     assert bad.issues.len() == 5 && bad.issues[4].line == 11
+}
+
+test "angka resumes at a bar line without guessing a tie or a hold across a gap" {
+    let text = "do = c\n2/4\n| 1 2~ |\n| ? |\nw1: unknown\n| 3 4~ |\nw1: la\n| 4 5 |\nw1: _\nw2: a b\n| 5 6 |\nw1: la *\n| 7 1 |\nw1: _ do\n"
+    let .Err(errors) = try decode(text) else { return assert false }
+    assert errors.issues.len() == 3
+    assert errors.issues[0].line == 4 && errors.issues[0].column == 3
+    assert errors.issues[0].message.starts_with("bar 2: expected")
+    assert errors.issues[1].line == 10 && errors.issues[1].message.starts_with("bar 4, verse 2: 1 sung notes, 2 slots")
+    assert errors.issues[2].line == 14 && errors.issues[2].message.starts_with("bar 6, verse 1: put _ after")
+}
+
+test "angka diagnoses consecutive gaps, short interior bars and lyrics starting after a rest" {
+    let text = "do = g\n3/4\n| ? |\nRefrein\n| 1 [2] 3 |\n| 0 2 |\nw1: a b\n| 1 2 3 |\n| ? |\nV 2. Senja\n"
+    let .Err(errors) = try decode(text) else { return assert false }
+    assert errors.issues.len() == 5
+    for (i, line, reason) in [(0u64, 3u64, "bar 1: expected"), (1, 5, "bar 2: expected"),
+                             (2, 6, "bar 3: short bar"), (3, 7, "bar 3, verse 1: 1 sung notes"),
+                             (4, 9, "bar 5: expected")] {
+        assert errors.issues[i].line == line && errors.issues[i].message.starts_with(reason)
+    }
 }

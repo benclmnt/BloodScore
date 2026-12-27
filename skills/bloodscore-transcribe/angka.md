@@ -27,6 +27,8 @@ diff -u hymn.angka check.angka
 
 Group the `--lyrics-check` diagnostics by bar. If both verses have one more syllable than sung notes, first look for a missed attack or a spurious tie in that bar. Compare each row with the source before inserting a skip or hold. Rerun the check after fixing the rows, including any holds crossing into the next bar. Never use force to pass a damaged bar.
 
+If glare hides a beat, keep its position in a working draft with `?`, for example `| 1 ? [23] 4 |`. Use `| ? |` for a whole hidden bar. Run `bscore --lyrics-check draft.angka` to find independent errors farther down the page. The check fails on each gap and resumes at the next bar line. It defers the lyrics of the damaged bar and of a following bar starting with a note, since a tie might enter that note. A following rest rules out that tie. After reading the missing marks from a clearer photo, check the entire draft again before rendering.
+
 Rerender and inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a high dot touching the arc.
 
 For small print, compare an enlarged proof and a second proof at the source scale. Match the digit heights in the second proof. When two digits share duration lines, count the dots above the pair and check which digit each dot sits over. For a suspected high dot, follow the top line to the end of the group. Look for a separate mark centered over the digit. In particular, compare a final 2 with other 2s on the page. A thick line ending or a breath just to its right can suggest a high dot. If still unsure, render both readings (`[1[12']]` and `[1[12^']]`, for example) and flag the bar if the source cannot distinguish them.
@@ -66,10 +68,10 @@ pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka corrected.angka
 
 The script compares the written beats, refrain label and every aligned verse by printed bar position. It ignores extra spaces between beats and optional lyric checkpoints. An extra line and dot in `[1.]` count as a difference from `1` even though they have the same duration. Score the frozen readings directly so conversion cannot erase these differences.
 
-If glare hides a whole bar, put `| ? |` in a separate `draft.txt` for that position. For one unreadable beat use a question mark in its place, e.g. `| 1 ? [23] 4 |`. Keep the visible lyrics. Use one row per known bar and stop counting where the number of missing bars becomes uncertain. Never put a placeholder in a score for export.
+Keep the visible lyrics in a draft with gaps. Use one row per known bar and stop counting where the number of missing bars becomes uncertain. Never put a placeholder in a score for export.
 
 ```sh
-pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.txt
+pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.angka
 ```
 
 The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For uncertain lyrics, list the bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.

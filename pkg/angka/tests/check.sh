@@ -50,6 +50,23 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# Unreadable bars cannot erase later diagnostics or turn the readable
+# suffix into an export. The hidden beat could tie into bar 2.
+sed -e 's/^| 1 \[23\] 4 |/| ? |/' -e 's/^| 2 .*$/| 2 [3] 2 |/' \
+    -e 's/^| 1 \. \. |/| 0 1 . |/' -e 's/^w1: diam$/w1: di-am/' "$tmp/senja.angka" > "$tmp/gaps.angka"
+status=0
+"$bin" --lyrics-check "$tmp/gaps.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'gaps.angka:' "$tmp/diagnostic")" -eq 3
+grep -Fq 'gaps.angka:5:3: bar 1: expected' "$tmp/diagnostic"
+grep -Fq 'gaps.angka:11:7: bar 3: expected' "$tmp/diagnostic"
+grep -Fq 'gaps.angka:15:8: bar 4, verse 1: 1 sung notes, 2 slots' "$tmp/diagnostic"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/gaps.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A marking outside the transcription format must survive in the native
 # score. Do not overwrite a transcription with a lossy approximation.
 "$bin" -o "$tmp/original.mscx" "$root/pkg/angka/tests/pagi.angka"
