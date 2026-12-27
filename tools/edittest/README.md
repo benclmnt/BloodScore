@@ -164,6 +164,15 @@ Deleting bars must carry the last change of meter onto the first surviving
 bar if that bar has no sign of its own. This is checked on each staff of
 each score. Equal bar lengths can still have different written meters,
 and an ordinary 4/4 can end a local 4/4 with a different stretch.
+When deleting the opening bars, the new first bar keeps its own key
+or inherits the last key in force. An implicit key becomes an explicit
+sign, linked across the corresponding staves. Opening title frames stay
+with the score.
+
+For a complete typed tuplet such as `case type-action 0 0 1 1/4 t3:2 60 r 67`,
+the reopened MSCZ must contain the requested pitches and rests at the
+expected times in one tuplet with the requested ratio. The span comes
+from the original meter and any enclosing tuplet.
 
 The voices theme moves single notes and whole chords, exchanges voices
 and raises pitches across ties. A blocked move may keep a note in place.

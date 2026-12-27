@@ -85,6 +85,15 @@ fn bar_value(m: ms_score.Measure) -> u64 {
     h
 }
 
+priv fn key_word(k: ms_score.KeySig) -> u64 {
+    let h = mix(pair_word(k.concert, k.key), k.mode.index())
+    for sym in k.syms {
+        h = mix(mix(h, pair_word(sym.degree, sym.oct_alt)), sym.sym.index())
+        h = mix(h, sym.x_alt.to_bits())
+    }
+    h
+}
+
 priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Content {
     let item = s.item(id)
     let r = Content { score, at: s.tick(id), track: item.track, kind: item.kind, link: item.link, value: item.sub.to_u64() }
@@ -156,8 +165,7 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Conten
         r.common_meter = t.stretch == ONE
         r.value = mix(meter_word(t.sig), meter_word(t.stretch))
     } else if r.kind is .Keysig {
-        let k = s.key_sigs[s.at(id)]
-        r.value = pair_word(k.concert, k.key)
+        r.value = key_word(s.key_sigs[s.at(id)])
     } else if r.kind is .Clef {
         let c = s.clefs[s.at(id)]
         r.value = pair_word(c.concert.to_int(), c.transposing.to_int())
@@ -275,6 +283,29 @@ pub struct Contract {
     // accidentally receive the permissions of a live part.
     tracks: Vec<Vec<bool>> = []
     plans: Vec<StaffPlan> = []
+    opening: Vec<(Content, u32)> = []
+}
+
+// When the first bars go, a staff with no written key gets an explicit
+// opening sign. Derive its written pitch from the original instrument,
+// even if the editor subsequently loses an instrument change.
+pub fn Contract.resolve_opening(mut c: Contract, d: ms_score.Doc) {
+    c.opening.clear()
+    if !(c.effect is .Delete) || !c.from.is_zero() || c.to >= d.scores[0].end_tick() { return }
+    for i in 0..=d.excerpts.len() {
+        let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+        for staff in 0..s.staves.len() {
+            if s.key_sig(staff, c.to).ok() { continue }
+            let instrument = s.instrument(staff, c.from)
+            let key = ms_score.KeySig { concert: 0, key: 0 }
+            if instrument.use_drumset { key.mode = .None }
+            else if !s.concert_pitch {
+                key.key = ms_score.transpose_key(0, instrument.transpose.flipped(), s.part_of(staff).prefer_sharp_flat)
+            }
+            let row = Content { score: i.to_u32(), track: (staff * ms_score.VOICES).to_u16(), kind: .Keysig, value: key_word(key) }
+            c.opening.push((row, s.staves[staff].link))
+        }
+    }
 }
 
 /// Resolve a master selection before the edit. A linked TAB and its
@@ -346,7 +377,8 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
     if c.effect is .AddPart { return added && r.score == 0 && r.track.to_u64() >= c.first_track && r.kind is .Part | .Staff | .Rest | .Clef | .Timesig | .Keysig | .BarLine }
 
     if structural(r) || r.at < c.from || r.at >= c.to { return false }
-    if c.effect is .Delete { return !added }
+    // A frame at the first selected tick precedes the selected bar.
+    if c.effect is .Delete { return !added && !(r.frame && r.at == c.from) }
     if c.effect is .Insert { return added && !r.repeat && r.kind is .Measure | .Rest | .Timesig | .Keysig | .Clef | .BarLine }
     if !c.includes(r) { return false }
     match c.effect {
@@ -372,7 +404,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         // or glissando goes with the replaced attack, never with the
         // next one, even when both are in the same bar.
         .NoteInput(entered, until) => r.kind is .Rest || (r.at >= entered && r.at < until &&
-            (r.kind is .Chord | .Note | .Tie | .Accidental | .Tuplet || !added && r.kind is .GuitarBend | .Glissando | .Lyrics | .Arpeggio))
+            (r.kind is .Chord | .Note | .Tie | .Accidental | .Tuplet || !added && r.kind is .GuitarBend | .Glissando | .Lyrics | .Arpeggio | .Articulation))
         .Rhythm => r.kind.is_chord_rest() || r.kind is .Tuplet | .Note | .Accidental | .Tie
         _ => false
     }
@@ -404,19 +436,60 @@ priv fn group_cleared(rows: [Content], i: u64, c: Contract) -> bool {
     false
 }
 
+// A fresh key links the same set of staves as the staff group itself.
+// Its number is arbitrary, but cannot be reused by another group or
+// borrowed from any previous item.
+priv fn opening_keys(before: [Content], after: [Content], c: Contract, mut expected: Vec<Content>) -> Option<Violation> {
+    let used: Set<u32> = Set.new()
+    for r in before { if r.link != 0 { used.insert(r.link) } }
+    let fresh: Map<(u32, u16), u32> = Map.new()
+    for r in after {
+        if r.kind is .Keysig && r.at.is_zero() { fresh.insert((r.score, r.track), r.link) }
+    }
+    let count: Map<u32, u64> = Map.new()
+    let links: Map<u32, u32> = Map.new()
+    for (_, group) in c.opening {
+        let n = count.lookup(group) ?? 0
+        count.insert(group, n + 1)
+    }
+    for (row, group) in c.opening {
+        let r = row
+        if group != 0 && (count.lookup(group) ?? 0) > 1 {
+            if !links.contains(group) {
+                let link = fresh.lookup((r.score, r.track)) ?? 0
+                if link == 0 || !used.insert(link) { return .Some(Violation { action: c.action.clone(), row, added: false }) }
+                links.insert(group, link)
+            }
+            r.link = links.lookup(group) ?? 0
+        }
+        expected.push(r)
+    }
+    .None
+}
+
 // Deleting a bar removes its attacks, but the first surviving bar
 // still needs the last meter in force on each staff. The inventory
 // value includes the written numerator and denominator and the stretch.
 // A sign on the survivor itself takes precedence.
-priv fn carry_meters(rows: [Content], c: Contract, mut expected: Vec<Content>) {
+priv fn carry_signs(rows: [Content], c: Contract, mut expected: Vec<Content>) {
+    // MuseScore also restores the last key when deleting from the start.
+    // Keep each part's own spelling, mode and custom symbols.
+    let keys: Map<(u32, u16), Content> = Map.new()
     let prior: Map<(u32, u16), u64> = Map.new()
     let inside: Map<(u32, u16), Content> = Map.new()
     for r in rows {
-        if !(r.kind is .Timesig) || r.at > c.to { continue }
+        if r.at > c.to { continue }
         let key = (r.score, r.track)
+        if c.from.is_zero() && r.kind is .Keysig {
+            if r.at < c.to { keys.insert(key, r) } else { let _ = keys.remove(key) }
+        }
+        if !(r.kind is .Timesig) { continue }
         if r.at < c.from { prior.insert(key, r.value) }
         else if r.at < c.to { inside.insert(key, r) }
         else { let _ = inside.remove(key) }
+    }
+    for key in keys.keys_view() {
+        if keys.lookup(key) is .Some(r) { expected.push(Content { at: c.from, ..r }) }
     }
     for key in inside.keys_view() {
         let .Some(r) = inside.lookup(key) else { continue }
@@ -526,12 +599,21 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
     let end = score_end(after)
     let expected = Vec.with_capacity<Content>(before.len())
     let split: Set<(u32, u16)> = Set.new()
-    if c.effect is .Delete && c.to < score_end(before) { carry_meters(before, c, mut expected) }
+    if c.effect is .Delete && c.to < score_end(before) {
+        carry_signs(before, c, mut expected)
+        if !c.opening.is_empty() && opening_keys(before, after, c, mut expected) is .Some(v) { return [v] }
+    }
     if c.effect is .Paste(source) { bad = pasted_music(before, after, c, source, mut expected, mut split) }
     let heads: Set<(u32, u16, u64)> = Set.new()
     for row in before {
         let r = row
         if c.effect is .Delete && permits(c, r, false, end) { continue }
+        // Opening a chord breaks its outgoing tie when the second note
+        // is overwritten. Protect ties which end before entry, and ones
+        // leading to another voice or beyond the held interval.
+        if c.effect is .NoteInput(entered, until) && c.action == "realtime" && r.kind is .Tie &&
+            r.pitch >= 0 && r.track == r.track2 && r.at < entered && r.at.add(r.length) >= entered &&
+            r.at.add(r.length) < until && c.includes(r) { continue }
         // Opening input partway through a chord leaves the prefix
         // sounding with its old pitches until the entry point.
         if c.effect is .NoteInput(entered, _) && c.action == "realtime" && r.kind is .Note &&
