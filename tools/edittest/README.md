@@ -199,8 +199,8 @@ Written rests and rests inside tuplets are checked individually.
 
 Run `tools/edittest.sh --nightly` with Python 3.12 or later. This is a
 report-only command for a scheduler. It runs normal verified conversions,
-the destination checks, the regression list, a fresh edit sample and a layout sample in
-sequence. It finishes all five stages and returns a nonzero exit status
+the destination and audio checks, the regression list, a fresh edit sample
+and a layout sample in sequence. It finishes all six stages and returns a nonzero exit status
 if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
 samples and each batch's time limit. The conversion stage runs to completion.
 
@@ -230,3 +230,14 @@ and run `python3 -IB tools/edittest/destinations.py`.
 For conversions over 20,000 lines, the plain report shows the first
 mismatch and digests of both complete normalized files. A change beyond
 that preview still invalidates a known difference.
+
+
+`tools/edittest.sh --mix` checks the sound of loose MSCX 3.02 and 4.70
+scores and their verified MSCZ saves. BloodScore and MuseScore render
+both versions of each score. All reference WAVs share one batch.
+A muted piano must remain silent. The soloed piano must play at one
+second while an earlier attack on the other piano stays silent. An
+unmuted control checks that the renderer actually produces sound.
+The report gives peak amplitudes before and after 0.9 seconds, with
+full scale equal to 1. The silence limit is 0.00001 and a sounding
+attack must reach at least 0.001. All files are temporary.

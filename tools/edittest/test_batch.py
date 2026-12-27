@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import sys
 import shlex
+import struct
 import tempfile
 import time
 import unittest
@@ -18,6 +19,7 @@ os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
 import nightly
 import destinations
+import mix
 from findings import Finding, Reports, edit_finding
 
 
@@ -46,14 +48,15 @@ class Tests(unittest.TestCase):
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0)]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0)]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, audio, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
         self.assertIn("big/*.musicxml", plain)
         self.assertEqual(paths[-1].name, "destinations.py")
+        self.assertEqual(audio[-1].name, "mix.py")
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
@@ -70,6 +73,25 @@ class Tests(unittest.TestCase):
         destinations.check("/bin/sh", self.case, ["-c", "exit 4"], 4, self.case)
         with self.assertRaisesRegex(ValueError, "exit 0"):
             destinations.check("/bin/sh", self.case, ["-c", "exit 0"], 4, self.case)
+
+    def test_mix_needs_the_expected_sound_even_if_both_renderers_agree(self):
+        quiet, delayed, both = (0, 0), (0, 0.07), (0.07, 0.08)
+        self.assertTrue(mix.matches("4.70-mute", [quiet] * 4))
+        self.assertFalse(mix.matches("4.70-mute", [quiet, delayed] * 2))
+        self.assertFalse(mix.matches("3.02-play", [quiet] * 4))
+        self.assertTrue(mix.matches("3.02-solo", [delayed] * 4))
+        self.assertFalse(mix.matches("3.02-solo", [delayed, both] * 2))
+
+    def test_delayed_mix_reads_both_channels_and_rejects_truncation(self):
+        path = self.case / "piano.wav"
+        fmt = struct.pack("<HHIIHHH", 3, 2, 10, 80, 8, 32, 0)
+        samples = struct.pack("<40f", *([0.0] * 17 + [-0.5, 0.25] + [0.0] * 21))
+        data = b"WAVEfmt " + struct.pack("<I", len(fmt)) + fmt + b"data" + struct.pack("<I", len(samples)) + samples
+        path.write_bytes(b"RIFF" + struct.pack("<I", len(data)) + data)
+        self.assertEqual(mix.peaks(path), (0.5, 0.25))
+        path.write_bytes(path.read_bytes()[:-1])
+        with self.assertRaises(ValueError):
+            mix.peaks(path)
 
     def test_large_plain_diff_includes_changes_beyond_the_preview(self):
         a = ["<Note>"] * 100000

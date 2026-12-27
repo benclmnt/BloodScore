@@ -8,8 +8,9 @@ export BLOOD_THREADS=1 BLOOD_JOBS=1 JOBS=1 REFERENCE
 mkdir -p "$ROOT/out/edittest"
 export MSCORE BSCORE
 case "${1:-}" in
-  --plain|--nightly)
+  --plain|--nightly|--mix)
     if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi
+    if [ "$1" = --mix ]; then exec "$PYTHON" -IB "$ROOT/tools/edittest/mix.py"; fi
     exec "$PYTHON" -IB "$ROOT/tools/edittest/nightly.py" "$@"
     ;;
 esac

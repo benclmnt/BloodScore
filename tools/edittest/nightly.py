@@ -22,6 +22,7 @@ def stages(args):
     runner = [ROOT / "tools/edittest.sh", "--seconds", str(args.seconds)]
     sample = [str(args.seed), str(args.count)]
     yield "destinations", [sys.executable, "-IB", Path(__file__).with_name("destinations.py")]
+    yield "mix", [sys.executable, "-IB", Path(__file__).with_name("mix.py")]
     yield "regress", [*runner, "--regress"]
     yield "edit", [*runner, *sample]
     yield "layout", [*runner, "--layout", *sample]
