@@ -56,6 +56,8 @@ Check each lyric row separately, including the last syllable before a repeat. A 
 
 When the last attack is blank in two verses, count the extension lines and trace each one back to its syllable. One line at the upper baseline means `_` in the first row and `*` in the second. Check this even when the words end in the same column. Both readings can pass the lyric count.
 
+For two blank attacks in a row, follow the right end of the line up to the digit above it. On three short notes, `pagi _ _` reaches the third digit and `pagi _ *` stops at the second. A wide syllable can fill the space under the second digit, leaving only a short line visible. Count from the syllable's attack through the last held digit, skipping tied continuations.
+
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
 For a difficult page, hide the draft and make a second reading from the source alone. Keep the same bar positions in both drafts, using `| ? |` for a wholly unreadable bar. Compare them from the repository root.
