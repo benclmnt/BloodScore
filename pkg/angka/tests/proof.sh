@@ -39,6 +39,12 @@ function compare(label, a, b) {
 function notation(bar,    a,b,n,m,j) {
     n = split(notes[1,bar], a, " ")
     m = split(notes[2,bar], b, " ")
+    # A single placeholder can stand for the entire bar. There is
+    # no evidence for aligning it to beat one and dropping the rest.
+    if (m == 3 && b[2] == "?") {
+        compare("music", notes[1,bar], notes[2,bar])
+        return
+    }
     compare("start", a[1], b[1])
     for (j = 2; j < n || j < m; j++)
         compare("beat " (j-1), j < n ? a[j] : "", j < m ? b[j] : "")
@@ -62,7 +68,7 @@ original {
     b = ++bars[file]
     if (status && file == 2 && index($0, "?")) obscured[b] = 1
     lastverse = 0
-    notes[file,b] = refrain notes[file,b]
+    section[file,b] = refrain
     refrain = ""
     next
 }
@@ -89,18 +95,23 @@ END {
     }
     for (i in unsure) if (i+0 > bars[1]) { print "unknown bar", i; exit 2 }
     for (i = 1; i <= bars[1]; i++) {
-        if (i in unsure || i in obscured) print "bar", i, "unverified"
-        else if (badrow[2,i]) print "bar", i, "invalid lyric row"
-        else if (i > bars[2]) print "bar", i, "missing"
-        else {
-            music = notes[1,i] != notes[2,i]
-            lyrics = 0
-            for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
-            if (!music && !lyrics) { exact++; continue }
-            print "bar", i, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
-            if (music) notation(i)
-            for (j = 1; j <= verses[i]; j++) compare("verse " j, row[1,i,j], row[2,i,j])
+        # Uncertainty prevents credit even for an exact guess. It must
+        # not hide differences in readable beats or words in that bar.
+        unverified = (i in unsure || i in obscured)
+        label = "bar " i (unverified ? " unverified" : "")
+        if (i > bars[2]) { print label, "missing"; continue }
+        music = notes[1,i] != notes[2,i] || section[1,i] != section[2,i]
+        lyrics = 0
+        for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
+        if (badrow[2,i]) print label, "invalid lyric row"
+        else if (unverified) print label
+        else if (!music && !lyrics) { exact++; continue }
+        else print label, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
+        if (music) {
+            compare("section", section[1,i], section[2,i])
+            notation(i)
         }
+        for (j = 1; j <= verses[i]; j++) compare("verse " j, row[1,i,j], row[2,i,j])
     }
     if (bars[2] > bars[1]) print bars[2]-bars[1], "extra bars"
     for (i = 1; i <= lines[1]; i++) {

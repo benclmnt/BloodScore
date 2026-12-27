@@ -86,4 +86,6 @@ pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.angka
 
 The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For uncertain lyrics, list the bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
 
+Read the differences under each `unverified` bar too. For example, glare over one eighth may leave a wrong octave dot on another beat and a misspelled syllable plainly visible. Record those mistakes separately from the gap. A whole-bar `| ? |` gets a single music comparison because the beat positions are unknown. Count each unverified bar once, even if it contains several errors or the guess matched exactly.
+
 The report counts the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. Keep digital render checks separate from camera trials.

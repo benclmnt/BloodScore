@@ -192,7 +192,7 @@ grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
 
 # Keep bar positions through a gap. A tie crosses the obscured barline
 # here, so filling in a rest would break the next bar's lyric alignment.
-sed -e 's/^|: .*$/| ? |/' -e '/^w1: Ki-ta/d' -e '/^w/s/$/ |/' \
+sed -e 's/^|: .*$/| ? |/' -e 's/^Refrein$//' -e '/^w1: Ki-ta/d' -e '/^w/s/$/ |/' \
     -e 's/de-ngan/de-ngen/' -e 's/Cahaya/Cahya/' -e 's/Burung/Burang/' \
     "$tmp/pagi.angka" > "$tmp/partial.txt"
 status=0
@@ -201,11 +201,29 @@ test "$status" -eq 40
 grep -Fq 'second.angka:14:3:' "$tmp/diagnostic"
 grep -Fq 'draft failed to import' "$tmp/report"
 grep -Fq 'bar 4 unverified' "$tmp/report"
+grep -Fq 'section  <Refrein> vs <>' "$tmp/report"
+grep -Fq 'music  <|: (3 [45)] 6 5~ |> vs <| ? |>' "$tmp/report"
+grep -Fq 'verse 1  <Ki-ta ber-nya-nyi> vs <>' "$tmp/report"
 grep -Fq 'bar 5 differs in lyrics' "$tmp/report"
 grep -Fq 'verse 1  <de-ngan ri-> vs <de-ngen ri->' "$tmp/report"
 grep -Fq 'header line 4  <Judul Cahaya Pagi> vs <Judul Cahya Pagi>' "$tmp/report"
 grep -Fq 'stanza line 2  <V    Burung kecil terbang> vs <V    Burang kecil terbang>' "$tmp/report"
 grep -Fq 'bars 4/6, header differs, stanza lines 1/2' "$tmp/report"
+
+# A missing eighth or a manually flagged bar cannot hide a separate
+# misread digit or syllable. Neither bar earns credit.
+sed -e 's/1 \[23\] 4/1^ [?3] 4/' -e 's/Se-nja/Se-nya/' -e 's/La-ut/Le-ut/' \
+    "$tmp/senja.angka" > "$tmp/partial.txt"
+status=0
+"$proof" "$tmp/senja.angka" "$tmp/partial.txt" 3 > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'bar 1 unverified' "$tmp/report"
+grep -Fq 'beat 1  <1> vs <1^>' "$tmp/report"
+grep -Fq 'beat 2  <[23]> vs <[?3]>' "$tmp/report"
+grep -Fq 'verse 1  <Se-nja da-tang> vs <Se-nya da-tang>' "$tmp/report"
+grep -Fq 'bar 3 unverified' "$tmp/report"
+grep -Fq 'verse 2  <La-ut pun> vs <Le-ut pun>' "$tmp/report"
+grep -Fq 'bars 2/4, header exact, stanza lines 0/0' "$tmp/report"
 
 # A short bar and a bad verse number must not suppress or stall a report.
 sed -e 's/5 \[6\[54\]\] 3/[56] [[54]3]/' -e 's/w1: La-ngit/w999999999: La-ngit/' \
