@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_text
+
+// Import through the existing MusicXML reader. No editor state is touched until every row is valid.
+priv fn escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    ms_mscx.escaped(mut out, s)
+    out.to_str() ?? ""
+}
+
+pub fn pitch(text: str) -> Option<(i32, i32)> {
+    if text.len() < 2 || text.byte(0) < 'A' || text.byte(0) > 'G' { return .None }
+    let step = "CDEFGAB".find(text[..1]) ?? return .None
+    let at: u64 = 1
+    let alter: i32 = 0
+    while at < text.len() && (text.byte(at) == '#' || text.byte(at) == 'b') {
+        let delta: i32 = if text.byte(at) == '#' { 1 } else { -1 }
+        if alter * delta < 0 || alter.abs() >= 2 { return .None }
+        alter += delta
+        at += 1
+    }
+    let oct = std.num.parse_i64(text[at..]) ?? return .None
+    if oct < -1 || oct > 9 { return .None }
+    let tpc = ms_score.tpc_of_step(step.to_i32(), alter)
+    let midi = (oct.to_i32() + 1) * 12 + ms_score.tpc_pitch(tpc)
+    if ms_score.pitch_valid(midi) { .Some((midi, tpc)) } else { .None }
+}
+
+priv struct Row {
+    line: u64
+    bar: u64
+    part: u64
+    voice: u64
+    notes: Vec<str> = []
+    attacks: u64 = 0
+    verses: Set<u64> = Set.new()
+    lines: Vec<Verse> = []
+    forward: bool = false
+    backward: bool = false
+}
+
+priv fn Row.where_at(r: Row) -> str { "part ${r.part}, bar ${r.bar}, voice ${r.voice}" }
+
+priv fn Row.lyrics(mut r: Row, line: str, n: u64) fails { Problem } {
+    let colon = line.find(":") ?? 0
+    let v = if colon > 1 { std.num.parse_u64(line[1..colon]) ?? 0 } else { 0 }
+    if v == 0 || v > 99 || !r.verses.insert(v) {
+        fail Problem { line: n, column: 1, message: "${r.where_at()}: expected a new verse w1: through w99:" }
+    }
+    let slots = lyric_line(line[colon + 1..], r.attacks, n, colon + 1) catch { e => {
+        fail Problem { line: e.line, column: e.column, message: "${r.where_at()}, verse $v: ${e.message}" }
+    } }
+    r.lines.push(Verse { line: n, bar: r.bar, staff: r.part, voice: r.voice, number: v, slots: move slots })
+}
+
+/// Distinct verse numbers can have gaps. MusicXML import would renumber them
+/// and infer extender lengths. Keep explicit attack slots through import.
+pub struct Verse {
+    pub line: u64
+    pub bar: u64
+    pub staff: u64
+    pub voice: u64
+    pub number: u64
+    pub slots: Vec<Syllable>
+}
+
+pub struct Draft {
+    pub xml: Vec<u8>
+    pub verses: Vec<Verse> = []
+}
+
+priv struct Book {
+    title: str = ""
+    tempo: u64 = 120
+    key: i64 = 0
+    meter: ms_score.Fraction = ms_score.Fraction { num: 4, den: 4 }
+    names: Vec<str> = []
+    rows: Vec<Row> = []
+    ties: Map<u64, (str, u64)> = Map.new()
+    bars: u64 = 0
+    headers: Set<str> = Set.new()
+}
+
+priv fn length(token: str) -> Option<(i32, str)> {
+    let dot = token.ends_with(".")
+    let raw = if dot { token[..token.len() - 1].clone() } else { token.clone() }
+    let ty = match raw {
+        "1" => "whole"
+        "2" => "half"
+        "4" => "quarter"
+        "8" => "eighth"
+        "16" => "16th"
+        "32" => "32nd"
+        "64" => "64th"
+        _ => return .None
+    }
+    let den = std.num.parse_i64(raw) ?? return .None
+    let ticks = (4 * ms_score.DIVISION) / den.to_i32()
+    .Some((if dot { ticks + ticks / 2 } else { ticks }, "<type>$ty</type>${if dot { "<dot/>" } else { "" }}"))
+}
+
+priv fn Book.header(mut b: Book, key: str, value: str, line: u64) fails { Problem } {
+    let good = false
+    if !value.is_empty() && b.rows.is_empty() && (key == "part" || b.headers.insert(key.clone())) {
+        match key {
+            "title" => { b.title = value.clone(); good = true }
+            "meter" => {
+                if ms_score.Fraction.parse(value) is .Some(f) && f.num >= 1 && f.num <= 64 && (f.den is 1 | 2 | 4 | 8 | 16 | 32) {
+                    b.meter = f
+                    good = true
+                }
+            }
+            "tempo" => { b.tempo = std.num.parse_u64(value) ?? 0; good = b.tempo >= 1 && b.tempo <= 480 }
+            "key" => { b.key = std.num.parse_i64(value) ?? 99; good = b.key >= -7 && b.key <= 7 }
+            "part" => { b.names.push(value.clone()); good = true }
+            _ => ()
+        }
+    }
+    if !good { fail Problem { line, column: 1, message: "invalid or repeated '$key $value'. Before the bars use title, meter 4/4, key -7..7, tempo 1..480 and part NAME" } }
+}
+
+priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem } {
+    let d = [std.num.parse_u64(x) ?? 0 for x in address.split(".")]
+    let prev = b.rows.len()
+    let invalid = Problem { line: n, column: 1, message: "expected bar.part.voice in ascending order, e.g. 1.1.1, with one full voice 1 per part and bar" }
+    if d.len() != 3 || d[0] == 0 || d[1] == 0 || d[1] > b.names.len() || d[2] == 0 || d[2] > 4 { fail invalid }
+    let r = Row { line: n, bar: d[0], part: d[1], voice: d[2] }
+    let p = if prev == 0 { 0 } else { b.rows[prev - 1].part }
+    let v = if prev == 0 { 0 } else { b.rows[prev - 1].voice }
+    if r.bar == b.bars + 1 {
+        if p != 0 && p != b.names.len() || r.part != 1 || r.voice != 1 { fail invalid }
+        b.bars += 1
+    } else if r.bar != b.bars || !(r.part == p && r.voice == v + 1 || r.part == p + 1 && r.voice == 1) { fail invalid }
+    let track = r.part * 4 + r.voice
+    let at = address.len()
+    let ticks: i32 = 0
+    let dyn = ""
+    while at < line.len() {
+        if line.byte(at) == ' ' || line.byte(at) == '\t' { at += 1; continue }
+        let start = at
+        while at < line.len() && line.byte(at) != ' ' && line.byte(at) != '\t' { at += 1 }
+        let token = line[start..at].clone()
+        let beat = 1.0 + ticks.to_f64() * b.meter.den.to_f64() / (ms_score.DIVISION * 4).to_f64()
+        let error = Problem { line: n, column: start + 1, message: "${r.where_at()}, beat $beat: '$token', expected C4/4, C4+E4/2, R/8 or !mf" }
+        if token == "|:" && ticks == 0 && !r.forward { r.forward = true; continue }
+        if token == ":|" && !r.backward { r.backward = true; continue }
+        if r.backward { fail error }
+        if token.starts_with("!") && dyn.is_empty() && (token[1..] is "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff" | "sfz" | "fp") {
+            dyn = token[1..].clone()
+            continue
+        }
+        let marks = token.split("@")
+        let pair = marks[0].split("/")
+        if pair.len() != 2 { fail error }
+        let tie = pair[1].ends_with("~")
+        let dur = if tie { pair[1][..pair[1].len() - 1].clone() } else { pair[1].clone() }
+        let (count, ty) = length(dur) ?? fail error
+        ticks += count
+        if ticks > b.meter.ticks() { fail Problem { line: n, column: start + 1, message: "${r.where_at()}, beat $beat: $token exceeds ${b.meter.num}/${b.meter.den}, shorten or split it" } }
+        let pitches = pair[0].split("+")
+        let rest = pair[0] == "R"
+        let back = b.ties.remove(track)
+        if back is .Some(want) && (want.0 != pair[0] || r.bar > want.1 + 1) {
+            fail Problem { line: n, column: start + 1, message: "${r.where_at()}, beat $beat: tie to ${pair[0]}, expected ${want.0} immediately or remove ~" }
+        }
+        if rest && (tie || marks.len() > 1) { fail error }
+        if tie { b.ties.insert(track, (pair[0].clone(), r.bar)) }
+        if !rest && back.is_none() { r.attacks += 1 }
+        let seen: Set<i32> = Set.new()
+        for j in 0..pitches.len() {
+            let note = ""
+            if !dyn.is_empty() {
+                note.push("<direction><direction-type><dynamics><$dyn/></dynamics></direction-type><voice>${r.voice}</voice></direction>")
+                dyn = ""
+            }
+            note.push("<note>")
+            if j > 0 { note.push("<chord/>") }
+            if rest { note.push("<rest/>") }
+            else {
+                let (midi, tpc) = pitch(pitches[j]) ?? fail error
+                if !seen.insert(midi) { fail error }
+                note.push("<pitch><step>${ms_score.tpc_letter(tpc)}</step><alter>${ms_score.tpc_alter(tpc)}</alter><octave>${ms_score.playing_octave(midi,tpc)}</octave></pitch>")
+            }
+            note.push("<duration>$count</duration>")
+            let notation = ""
+            for (on, how) in [(back.is_some(), "stop"), (tie, "start")] {
+                if on { note.push("<tie type=\"$how\"/>"); notation.push("<tied type=\"$how\"/>") }
+            }
+            note.push("<voice>${r.voice}</voice>$ty")
+            if j == 0 && marks.len() > 1 {
+                notation.push("<articulations>")
+                for mark in marks[1..] {
+                    if !(mark is "staccato" | "accent" | "tenuto" | "staccatissimo") { fail error }
+                    notation.push("<$mark/>")
+                }
+                notation.push("</articulations>")
+            }
+            if !notation.is_empty() { note.push("<notations>$notation</notations>") }
+            r.notes.push(move note)
+        }
+    }
+    if ticks != b.meter.ticks() || !dyn.is_empty() {
+        fail Problem { line: n, column: line.len() + 1, message: "${r.where_at()}: got $ticks ticks, expected ${b.meter.ticks()} in ${b.meter.num}/${b.meter.den}. Complete the bar with notes or rests after any dynamic" }
+    }
+    if prev > 0 && b.rows[prev - 1].bar == r.bar && (b.rows[prev - 1].forward != r.forward || b.rows[prev - 1].backward != r.backward) {
+        fail Problem { line: n, column: 1, message: "${r.where_at()}: repeat |: and :| must agree across the bar" }
+    }
+    b.rows.push(move r)
+}
+
+priv fn Book.xml(b: Book) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<score-partwise version=\"4.0\">")
+    if !b.title.is_empty() { out.push_str("<work><work-title>${escape(b.title)}</work-title></work>") }
+    out.push_str("<part-list>")
+    for i in 0..b.names.len() { out.push_str("<score-part id=\"P${i+1}\"><part-name>${escape(b.names[i])}</part-name></score-part>") }
+    out.push_str("</part-list>")
+    for i in 0..b.names.len() {
+        out.push_str("<part id=\"P${i+1}\">")
+        let bass = b.names[i] is "Bass" | "Tenor" | "TB"
+        let clef = if bass { "<sign>F</sign><line>4</line>" } else { "<sign>G</sign><line>2</line>" }
+        for j in 0..b.rows.len() {
+            let r = b.rows[j]
+            if r.part != i + 1 { continue }
+            if r.voice == 1 {
+                out.push_str("<measure number=\"${r.bar}\">")
+                if r.forward { out.push_str("<barline location=\"left\"><repeat direction=\"forward\"/></barline>") }
+                if r.bar == 1 {
+                    out.push_str("<attributes><divisions>${ms_score.DIVISION}</divisions><key><fifths>${b.key}</fifths></key>")
+                    out.push_str("<time><beats>${b.meter.num}</beats><beat-type>${b.meter.den}</beat-type></time><clef>$clef</clef></attributes>")
+                    if i == 0 { out.push_str("<direction><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>${b.tempo}</per-minute></metronome></direction-type><sound tempo=\"${b.tempo}\"/></direction>") }
+                }
+            } else { out.push_str("<backup><duration>${b.meter.ticks()}</duration></backup>") }
+            for note in r.notes { out.push_str(note); out.push_str("</note>") }
+            if j + 1 == b.rows.len() || b.rows[j + 1].voice == 1 {
+                if r.backward { out.push_str("<barline location=\"right\"><repeat direction=\"backward\"/></barline>") }
+                out.push_str("</measure>")
+            }
+        }
+        out.push_str("</part>")
+    }
+    out.push_str("</score-partwise>")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn parse(text: str) -> Draft fails { Problem } {
+    let b = Book {}
+    let n: u64 = 0
+    for raw in text.lines() {
+        n += 1
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        let cut = std.num.min(line.find(" ") ?? line.len(), line.find("\t") ?? line.len())
+        let key = line[..cut].clone()
+        if key.starts_with("w") && !b.rows.is_empty() {
+            let i = b.rows.len() - 1
+            b.rows[i].lyrics(line, n)?
+        } else if key.contains(".") { b.row(key, line, n)? }
+        else { b.header(key, line[cut..].trim(), n)? }
+    }
+    if b.rows.is_empty() || b.rows[b.rows.len() - 1].part != b.names.len() {
+        fail Problem { line: n + 1, column: 1, message: "incomplete score, supply part NAME and a full row per part in each bar, e.g. 1.1.1 C4/1" }
+    }
+    if !b.ties.is_empty() {
+        let t = b.ties.keys_view()[0]
+        fail Problem { line: n + 1, column: 1, message: "part ${(t-1)/4}, voice ${(t-1)%4+1}: unfinished tie, supply the same pitch or remove ~" }
+    }
+    let repeat: u64 = 0
+    for r in b.rows {
+        if r.part != 1 || r.voice != 1 { continue }
+        if r.forward {
+            if repeat > 0 { fail Problem { line: r.line, column: 1, message: "bar ${r.bar}: close the earlier repeat with :| first" } }
+            repeat = r.line
+        }
+        if r.backward { repeat = 0 }
+    }
+    if repeat > 0 { fail Problem { line: repeat, column: 1, message: "unfinished repeat, add :| to the last repeated bar" } }
+    let draft = Draft { xml: b.xml() }
+    for r in b.rows { for line in r.lines { draft.verses.push(line.clone()) } }
+    draft
+}
+
+test "reject incomplete rows and mismatched ties before import" {
+    for body in ["1.1.1 C4/2", "1.1.1 C4/2~ D4/2", "1.1.1 R/1~", "1.1.1 |: R/1", "1.1.1 C4/1\nw1: too many", "1.1.2 C4/1"] {
+        assert (try parse("part Voice\n$body")).is_err()
+    }
+    let _ = parse("part SA\npart TB\n1.1.1 !mf C4/2~ C4/4 D4/4@accent\nw1: A-men |\n1.1.2 E4/1\n1.2.1 C3+E3/1")?
+}

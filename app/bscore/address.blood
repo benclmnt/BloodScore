@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace bscore
+
+// The expected pitches are recorded before calling the editor. Check the result after
+// spelling, ties and linked staves have settled, before allowing a save.
+priv struct Expected {
+    id: ms_score.ItemId
+    pitch: i32
+}
+
+priv fn address_notes(s: ms_score.Score, first: u64, last: u64, staff: u64, limit: u64, delta: i32) -> Vec<Expected> {
+    let expected: Vec<Expected> = []
+    let bar: u64 = 0
+    for m in bars(s) {
+        bar += 1
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            for tr in 0..s.ntracks() {
+                let cr = s.el(seg, tr)
+                if !cr.ok() || !(s.kind(cr) is .Chord) { continue }
+                let selected = bar >= first && bar <= last && tr / ms_score.VOICES >= staff && tr / ms_score.VOICES < limit
+                let n = s.first_child(cr)
+                while n.ok() && s.kind(n) is .Note {
+                    expected.push(Expected { id: n, pitch: s.note(n).pitch + if selected { delta } else { 0 } })
+                    n = s.next(n)
+                }
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+    }
+    expected
+}
+
+fn change_at(mut e: ms_edit.Editor, command: str) fails { Failure } {
+    let a = words(command)
+    let trans = word(a, 0) == "transpose" && word(a, 1) == "bars"
+    let count = bars(e.s()).len()
+    let part_at: u64 = if trans { 4 } else { 5 }
+    let named = word(a, part_at) == "part"
+    let first: u64 = 0
+    let limit = e.s().staves.len()
+    if named {
+        let part = number(a, part_at+1)?
+        if part == 0 || part > e.s().parts.len() { fail Failure.EditRefused }
+        first = e.s().parts[part-1].staff
+        limit = first + e.s().parts[part-1].staves
+    }
+    let expected: Vec<Expected> = []
+    if trans {
+        if a.len() != (if named { 6 } else { 4 }) { fail Failure.NotSupported }
+        let (start, end) = bar_range(a[2], count)?
+        let by = std.num.parse_i64(if a[3].starts_with("+") { a[3][1..].clone() } else { a[3].clone() }) ?? 0
+        if by < -12 || by > 12 || by == 0 { fail Failure.NotSupported }
+        let interval = ms_score.Interval.from_semitones(by.abs().to_i32())
+        let index: u32 = 0
+        for i in 0..ms_score.INTERVALS.len() { if ms_score.INTERVALS[i] == interval { index = i.to_u32() } }
+        if index == 0 { fail Failure.EditRefused }
+        expected = address_notes(e.s(), start, end, first, limit, by.to_i32())
+        select_bars(mut e, start, end, first, limit)?
+        e.begin(command)
+        if !e.transpose(ms_edit.TransposeOptions { mode: .ByInterval, direction: if by > 0 { .Up } else { .Down }, interval: index,
+            keys: !named && start == 1 && end == count, chord_names: true }) { fail Failure.TransposeFailed }
+    } else {
+        let i: u64 = if named { 7 } else { 5 }
+        if a.len() != i+5 || a[0] != "set" || a[1] != "bar" || a[3] != "beat" || a[i] != "voice" || a[i+2] != "to" { fail Failure.NotSupported }
+        let bar = number(a, 2)?
+        let beat = number(a, 4)?
+        let voice = number(a, i+1)?
+        if bar == 0 || bar > count || beat == 0 || voice == 0 || voice > ms_score.VOICES || first >= limit { fail Failure.EditRefused }
+        let m = bar_no(e.s(), bar)
+        let sig = e.s().measure(m).timesig
+        if beat > sig.num.to_u64() { fail Failure.EditRefused }
+        let offset = ms_score.Fraction.new(beat.to_i32()-1, sig.den)
+        let tr = first * ms_score.VOICES + voice - 1
+        let seg = first_of(e.s(), m, tr)
+        while seg.ok() && e.s().segment(seg).rtick < offset { seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST) }
+        if !seg.ok() || e.s().segment(seg).rtick != offset { fail Failure.EditRefused }
+        let cr = e.s().el(seg, tr)
+        if !cr.ok() || !(e.s().kind(cr) is .Chord) || e.s().chord_rest(cr).notes != 1 { fail Failure.EditRefused }
+        let den: i32 = match a[i+4] {
+            "whole" => 1
+            "half" => 2
+            "quarter" => 4
+            "eighth" => 8
+            "16th" => 16
+            _ => fail Failure.NotSupported
+        }
+        if e.s().actual_ticks(cr) != ms_score.Fraction.new(1, den) { fail Failure.EditRefused }
+        let n = e.s().top_note(cr)
+        if e.s().note(n).tie_back.ok() || e.s().note(n).tie_for.ok() { fail Failure.EditRefused }
+        let (midi, tpc) = ms_text.pitch(a[i+3]) ?? fail Failure.NotSupported
+        let other = ms_score.transpose_tpc(tpc, e.s().transposition(first, e.s().tick(cr)).flipped(), true)
+        expected = address_notes(e.s(), bar, bar, first, limit, 0)
+        for x in mut expected { if x.id == n { x.pitch = midi } }
+        e.begin(command)
+        e.set_pitch(n, ms_edit.NoteVal { pitch: midi, tpc1: tpc, tpc2: other })
+    }
+    e.end()
+    let actual = address_notes(e.s(), 0, 0, 0, 0, 0)
+    if actual.len() != expected.len() { fail Failure.EditRefused }
+    for x in expected { if !e.s().alive(x.id) || e.s().note(x.id).pitch != x.pitch { fail Failure.EditRefused } }
+}
+
+fn address_edit(a: Args) -> u8 needs { Machine, std.tasks.Tasks } fails { Failure } {
+    let args = a.positional
+    let out = a.value("export-to")
+    if args.len() < 3 || a.has("dry-run") && a.has("export-to") || !a.has("dry-run") && (!out.ends_with(".mscz") || is_same_file(args[1], out)) {
+        fail Failure.OutFileOpen
+    }
+    let params = a.open_params()
+    let p = open_sound(args[1], params)?
+    if p.import_warnings { fail Failure.EditRefused }
+    let e = ms_edit.Editor.new(with_parts(args[1], std.mem.replace(mut p.score, ms_score.Score.new()), params, false)?)
+    let opened = bad_places(e.doc)
+    let before = ms_text.rows(e.s(), score_title(e.s()))
+    let report = ""
+    for cmd in args[2..] {
+        if (try change_at(mut e, cmd)) is .Err(why) {
+            tell_failure("'$cmd' failed. Check --text for the part, bar and voice. Use 'transpose bars 1-2 +2' or 'set bar 1 beat 2 part 1 voice 1 to E4 quarter' on a single untied note of the stated length.", params.telling)
+            fail why
+        }
+        let after = ms_text.rows(e.s(), score_title(e.s()))
+        let changes = ms_text.diff(before, after)
+        if changes.is_empty() { tell_failure("'$cmd' made no visible change", params.telling); fail Failure.EditRefused }
+        report.push("$cmd\n$changes")
+        before = move after
+    }
+    if !a.has("dry-run") {
+        prepare_open_mmrests(mut e.doc, true)
+        let data = encode_project(out, e.doc, p.settings, ExportOptions {})?
+        put_score(e.doc, ms_mscx.Cut {}, out, data, opened, params.telling)?
+    }
+    write_file("", report)?
+    0
+}
