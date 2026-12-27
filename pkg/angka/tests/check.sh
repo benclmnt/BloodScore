@@ -118,6 +118,20 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# A gap can hide a slur endpoint. It cannot explain a stray end before
+# the gap or two visible starts after it. Check the lyric count as well.
+printf 'do = c\n3/4\n| 1) 2 3 |\nw1: La la\n| ? 2 (3 |\n| (3 2 1) |\n| 2 3 (4 |\n' > "$tmp/slurs.angka"
+status=0
+"$bin" --lyrics-check "$tmp/slurs.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'slurs.angka:' "$tmp/diagnostic")" -eq 5
+grep -Fq 'slurs.angka:3:3: bar 1: slur ending on 1 has no start' "$tmp/diagnostic"
+grep -Fq 'slurs.angka:4:5: bar 1, verse 1: 3 sung notes, 2 slots' "$tmp/diagnostic"
+grep -Fq 'slurs.angka:5:3: bar 2: expected music at beat 1' "$tmp/diagnostic"
+grep -Fq 'slurs.angka:6:3: bar 3: slur starting on 3 overlaps the slur from 3 in bar 2' "$tmp/diagnostic"
+grep -Fq 'slurs.angka:7:7: bar 4: unfinished slur from 4' "$tmp/diagnostic"
+
 # A marking outside the transcription format must survive in the native
 # score. Do not overwrite a transcription with a lossy approximation.
 "$bin" -o "$tmp/original.mscx" "$root/pkg/angka/tests/pagi.angka"
