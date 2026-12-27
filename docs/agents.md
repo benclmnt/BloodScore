@@ -48,6 +48,10 @@ A trailing `~` ties every pitch to the next event in that voice. To tie only som
 
 Only beats 1 and 3 have lyric slots. Beat 2 continues both notes, beat 3 adds a fresh E4, and beat 4 holds that E4. Compare `--text` before and after saving. In a range starting after the tie began, `@held(C4+G4)` identifies the pitches carried into view. A hidden tie appears as `@hidden(tie:C4)` on the starting note. Both annotations are read-only. For ties that skip notes or change voices, keep the original project.
 
+Read `@extend(w1)` as the end of a verse 1 lyric extender. The marker is read-only and appears when the line ends on the syllable’s own chord or on a tied continuation. Neither takes a separate `_` slot. For example, `E4/4@held(E4)@extend(w1)` ends a line under a note tied from an earlier bar. Use `--set-lyrics` on the original project to change the words. It keeps that endpoint when the same attacks are held.
+
+Compare the reopened export with the project. MusicXML can lengthen `w1: sky _ * blue |` to `w1: sky _ _ blue |` because the next syllable determines the end of the line. If `--set-lyrics` reports a changed extender, retry with an MSCZ output. The reported beat locates the syllable where the line starts.
+
 Write a dynamic before a note or rest. In this example, both singers start at piano. Only the soprano changes to forte on beat 3.
 
     part SA

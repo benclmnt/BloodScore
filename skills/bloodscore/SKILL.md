@@ -80,6 +80,8 @@ Use the original score and a complete verse line. Track numbers are four times t
     bscore --lyrics-check sung.mscz --lyric-track 1
     bscore --diff wind.mscz sung.mscz
 
+In a diff, `@extend(w1)` marks a verse 1 extender ending on its own chord or a tied continuation. Keep it in the original project. It takes no extra lyric slot. MusicXML can turn `_ *` into `_ _`. If an extender changes on readback, use MSCZ and check the line at the reported beat.
+
 For each additional verse, change both the number in the file and the command. Start from the latest verified output.
 
 To extract the alto from Wind, first confirm the staff number in the middle of each address. A filtered text view keeps the original staff numbers. Give both endpoints the same staff to save the whole staff across all measures.
