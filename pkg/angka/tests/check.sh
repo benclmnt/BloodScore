@@ -96,6 +96,18 @@ grep -Fq 'slots.angka:3:8: bar 1: expected music at beat 2, subdivision 3/4' "$t
 grep -Fq 'slots.angka:4:3: bar 2: tie from 2 in bar 1 to 2^' "$tmp/diagnostic"
 grep -Fq 'slots.angka:5:6: bar 3: expected music at beat 2, subdivision 1/2' "$tmp/diagnostic"
 grep -Fq 'slots.angka:7:5: bar 4, verse 1: 2 sung notes, 1 slots' "$tmp/diagnostic"
+
+# An unreadable outgoing tie leaves two possible counts. Neither
+# allows two or five slots. All verses share the same first attack.
+printf 'do = c\n4 ketuk\n| 1 2 [3?] . |\n| 4 5 [6~6] 7 |\nw1: da ta\nw2: da ta la\nw3: da ta la na\nw4: da ta la na ma\n' > "$tmp/hidden.angka"
+status=0
+"$bin" --lyrics-check "$tmp/hidden.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'hidden.angka:' "$tmp/diagnostic")" -eq 4
+grep -Fq 'hidden.angka:5:5: bar 2, verse 1: 3 or 4 sung notes, 2 slots' "$tmp/diagnostic"
+grep -Fq 'hidden.angka:7:5: bar 2, verse 3: 4 slots, verse 2 has 3' "$tmp/diagnostic"
+grep -Fq 'hidden.angka:8:17: bar 2, verse 4: 3 or 4 sung notes, 5 slots' "$tmp/diagnostic"
 sed 's/\[23\]/[?3]/' "$tmp/senja.angka" > "$tmp/slots.angka"
 status=0
 "$bin" -o "$tmp/keep.mscz" "$tmp/slots.angka" 2>"$tmp/diagnostic" || status=$?

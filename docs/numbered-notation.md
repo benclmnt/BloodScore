@@ -110,7 +110,9 @@ Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 an
 
 Use `?` for an unreadable slot in a working draft. Keep the duration lines you can see. In `[3[?2~]]` the gap covers the third sixteenth of the beat, and the final 2 still starts a tie. Use a bare `?` for an unreadable beat or `| ? |` for a whole missing bar.
 
-The check fails and skips the damaged bar's lyric count. It still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. The checker defers that count if the bar starts with a note. A rest rules out the tie. Fill the gaps and check again to verify holds across those bars and get the note chart.
+The check fails and skips the damaged bar's lyric count. It still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. A rest at the start of that bar rules out the tie.
+
+If the next bar is `| 4 5 [6~6] 7 |`, it has three sung notes if the 4 continues a tie and four otherwise. The checker flags any row outside those two counts. It also flags a three-slot verse alongside a four-slot verse because both must follow the same melody. Fill the gap and check again to verify the first attack and any holds across those bars before using the note chart.
 
 The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format. A changed verse uses plain text. Keep a copy of the original for rich text and other notation beyond the lyric syntax.
 
