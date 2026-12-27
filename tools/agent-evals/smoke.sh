@@ -291,6 +291,16 @@ code=0
 "$b" check "$work/bad-cue.bstext" --json 2>"$work/cue-error" || code=$?
 test "$code" = 40
 grep -q '"line":2,"column":7.*beat 1.*@cue(G4).*@cue(E4)' "$work/cue-error"
+sed -n '/^    part Harp$/,/^    .*@velocity(E4,27)/s/^    //p' docs/agents.md > "$work/velocity.bstext"
+"$b" check "$work/velocity.bstext" --json
+"$b" -o "$work/velocity.mscz" "$work/velocity.bstext"
+"$b" --text "$work/velocity.mscz" | sed -n '/^part /,$p' > "$work/velocity.txt"
+cmp "$work/velocity.bstext" "$work/velocity.txt"
+sed 's/@velocity(E4,27)/@velocity(E4,0)/' "$work/velocity.bstext" > "$work/bad-velocity.bstext"
+code=0
+"$b" check "$work/bad-velocity.bstext" --json 2>"$work/velocity-error" || code=$?
+test "$code" = 40
+grep -q '"line":2,"column":10.*beat 1.*@velocity(E4,0).*1 to 127' "$work/velocity-error"
 # The chord on beat 2 only sustains. A fresh E4 on beat 3 takes
 # the second syllable and carries it through beat 4.
 sed -n '/^    part Piano$/,/^    w1: Hold on |$/s/^    //p' docs/agents.md > "$work/ties.bstext"

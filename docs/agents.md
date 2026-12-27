@@ -47,6 +47,13 @@ Use `@cue(E4)` for a small silent E4 and `@small(E4)` for a small E4 that plays.
 
 Check the saved score with `--diff`. The page alone cannot show whether a cue plays. MusicXML uses `<cue/>` for a silent cue and `<type size="cue">quarter</type>` for a small sounding quarter. A full-size note with playback off appears as `@play(E4,off)`. This annotation is read-only. Keep the MSCZ for such notes because MusicXML export can switch playback back on.
 
+To set the MIDI velocity of one pitch, use an integer from 1 to 127. In this bar, only the first E4 plays at 27. C5 and the remaining notes follow the printed forte.
+
+    part Harp
+    1.1.1 !f E4+C5/4@velocity(E4,27) G4/4 E4/2
+
+MusicXML gives note dynamics as a percentage of forte, so `<note dynamics="30">` becomes `@velocity(E4,27)` on E4. Omit the override to follow dynamics. In a native project, `@velocity(E4,27%)` means MIDI export increases the current level by 27%. This relative form is read-only. Edit the original project and keep the result as MSCZ. A MusicXML export can turn the offset into a fixed strike.
+
 In `E4+C5/4@head(C5,diamond)@stem(none)`, only C5 has a diamond head and the chord has no stem. Head names follow the native project. `cross` is an X (MusicXML `x`) and `plus` is a + (MusicXML `cross`). In `E4/4@head(E4,normal,half)@parens(E4)`, the quarter note has a hollow head in parentheses. Its duration stays one beat in 4/4. `@scheme(E4,name-pitch)` requests a pitch name in the head. Keep these read-only annotations out of drafts. When writing MusicXML, repeat `<stem>none</stem>` on every member of a stemless chord. Studio uses the last written member to decide whether to draw the stem and the first to set its color.
 
 A trailing `~` ties every pitch to the next event in that voice. To tie only some pitches, put their names in parentheses after `~`. Each named pitch must occur with the same spelling on both sides of the tie.

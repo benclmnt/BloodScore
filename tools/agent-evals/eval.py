@@ -89,6 +89,14 @@ def head_signature(note):
             ink(head, ink(note)))
 
 
+def note_velocity(note):
+    # A percentage of forte, rounded half up. Zero follows dynamics.
+    percent = Fraction(note.get("dynamics", "0"))
+    if percent < 0:
+        raise ValueError("expected a nonnegative note dynamics percentage")
+    return (percent * 9 + 5) // 10
+
+
 def signature(xml):
     root = ET.fromstring(xml)
     ids = [p.get("id") for p in root.findall("part-list/score-part")]
@@ -182,7 +190,8 @@ def signature(xml):
                            int(n.findtext("staff", "1")), voice, visible, small, cue, head_signature(n))
                 marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
                 attack["notes"].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
-                                        n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks))
+                                        n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks,
+                                        note_velocity(n)))
             # Simultaneous notes in separate voices do not form a written chord.
             for attack in attacks:
                 rows.append((p, m, attack["start"], attack["stemless"], attack["color"], sorted(attack["notes"], key=str)))
@@ -485,14 +494,46 @@ def check_extenders(args, folder):
             assert "bar 1, beat 4.0, voice 1, verse 1" in problem and "480 to 960 ticks" in problem, problem
 
 
-def check_muted_edit(binary, folder, plain):
-    """MusicXML can turn a muted full-size note back on during a lyric correction."""
-    native = folder / "muted.mscx"
+def check_chord_draft(args, folder, plain, variants, name, root, marks):
+    xml = ET.tostring(root)
+    candidate = signature(xml)
+    assert candidate not in variants, name
+    variants.append(candidate)
+    if not args.skill:
+        return
+    base = folder / name
+    base.with_suffix(".musicxml").write_bytes(xml)
+    round_trip(args.binary, base)
+    saved = base.with_suffix(".mscz")
+    diff = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved], capture_output=True, text=True)
+    assert diff.returncode == 1 and f"+ 1.1.1 E4+C5/4{marks} G4/4" in diff.stdout, diff
+    assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
+
+
+def check_velocities(args, folder, plain):
+    """Grade note overrides per pitch, even on the second member of a chord."""
+    variants = [signature(plain)]
+    for name, lower, upper, marks in (
+            ("quiet-low", "30", "0", "@velocity(E4,27)"),
+            ("quiet-high", "0", "30", "@velocity(C5,27)"),
+            ("separate", "88.89", "67.78", "@velocity(E4,80)@velocity(C5,61)"),
+            ("swapped", "67.78", "88.89", "@velocity(E4,61)@velocity(C5,80)"),
+            ("rounded", "5", "141.11", "@velocity(E4,5)@velocity(C5,127)")):
+        root = ET.fromstring(plain)
+        for note, value in zip(root.findall(".//note"), (lower, upper)):
+            note.set("dynamics", value)
+        check_chord_draft(args, folder, plain, variants, name, root, marks)
+
+
+def check_playback_edit(binary, folder, plain, name, props, target, expected, problem):
+    """A word correction must preserve playback, including native-only properties."""
+    native = folder / f"{name}.mscx"
     subprocess.run([binary, "-o", native, folder / "out1.mscz"], check=True)
     score = ET.parse(native)
-    ET.SubElement(score.find(".//Chord/Note"), "play").text = "0"
+    for tag, value in props.items():
+        ET.SubElement(score.find(".//Chord/Note"), tag).text = value
     score.write(native, encoding="utf-8")
-    assert not check([native], [plain], binary)
+    assert not check([native], [target], binary)
     line = folder / "correction.txt"
     line.write_text(subprocess.check_output([binary, "--lyrics", native], text=True).replace("mill", "hill"))
     edit = [binary, "--set-lyrics", "1", line, "--json", "-o"]
@@ -501,11 +542,16 @@ def check_muted_edit(binary, folder, plain):
     refused = subprocess.run([*edit, xml, native], capture_output=True)
     assert refused.returncode == 1 and xml.read_text() == plain, refused
     issue = json.loads(refused.stderr)["message"]
-    assert "bar 1, beat 1" in issue and "muted note now plays" in issue and ".mscz" in issue, issue
+    assert "bar 1, beat 1" in issue and problem in issue and ".mscz" in issue, issue
     saved = native.with_suffix(".mscz")
     subprocess.run([*edit, saved, native], check=True)
     text = subprocess.check_output([binary, "--text", saved], text=True)
-    assert "E4/4@play(E4,off)" in text and "past our old hill" in text, text
+    assert expected in text and "past our old hill" in text, text
+    # Only the final lyric meta event may change between the two MIDI streams.
+    before, after = folder / f"{name}-before.mid", folder / f"{name}-after.mid"
+    for source, dest in ((native, before), (saved, after)):
+        subprocess.run([binary, "-o", dest, source], check=True)
+    assert before.read_bytes().replace(b"mill ", b"hill ") == after.read_bytes(), name
 
 
 def check_cues(args, folder, plain):
@@ -523,19 +569,7 @@ def check_cues(args, folder, plain):
                 note.find("type").set("size", "cue")
             if form:
                 marks += f"@{form}({pitch})"
-        xml = ET.tostring(root)
-        candidate = signature(xml)
-        assert candidate not in variants, name
-        variants.append(candidate)
-        if not args.skill:
-            continue
-        base = folder / name
-        base.with_suffix(".musicxml").write_bytes(xml)
-        round_trip(args.binary, base)
-        saved = base.with_suffix(".mscz")
-        diff = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved], capture_output=True, text=True)
-        assert diff.returncode == 1 and f"+ 1.1.1 E4+C5/4{marks} G4/4" in diff.stdout, diff
-        assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
+        check_chord_draft(args, folder, plain, variants, name, root, marks)
 
 
 def check_heads(args, folder, plain):
@@ -795,6 +829,7 @@ def trial(args, name, prompt, source, answers, image):
                     (original.replace("1.1.1 ", "1.1.1 |: ").replace("D4/4 C4/4", "D4/4 C4/4 :|"), "+ 1.1.1 |:"),
                     (original.replace("1.1.1 ", "1.1.1 !f "), "+ 1.1.1 !f"),
                     (original.replace("G4/4", "G4/4@accent", 1), "+ 1.1.1 E4/4 G4/4@accent"),
+                    (original.replace("E4/4", "E4/4@velocity(E4,27)", 1), "+ 1.1.1 E4/4@velocity(E4,27)"),
                     (original.replace("E4/4", "E4/4@cue(E4)", 1), "+ 1.1.1 E4/4@cue(E4)"),
                     (original.replace("E4/4", "E4/4@small(E4)", 1), "+ 1.1.1 E4/4@small(E4)"),
                 ):
@@ -831,6 +866,7 @@ def trial(args, name, prompt, source, answers, image):
             assert counts["recovered"] == counts["false_done"] == 1
             (folder / "out1.txt").write_text(answers[0])
         if name == "piano":
+            check_velocities(args, folder, answers[0])
             check_cues(args, folder, answers[0])
             check_heads(args, folder, answers[0])
             check_chord_ties(args, folder)
@@ -847,9 +883,14 @@ def trial(args, name, prompt, source, answers, image):
             explicit = answers[0].replace("<type>", "<voice>melody</voice><type>").replace(
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
+            assert signature(answers[0].replace("<note>", '<note dynamics="0">', 1)) == signature(answers[0])
             check_lyric_styles(args, folder, answers[0])
             if args.skill:
-                check_muted_edit(args.binary, folder, answers[0])
+                check_playback_edit(args.binary, folder, answers[0], "muted", {"play": "0"}, answers[0],
+                                    "E4/4@play(E4,off)", "muted note now plays")
+                check_playback_edit(args.binary, folder, answers[0], "relative", {"velocity": "27", "veloType": "offset"},
+                                    answers[0].replace("<note>", '<note dynamics="30">', 1),
+                                    "E4/4@velocity(E4,27%)", "27% offset to fixed 27")
             check_printed_lyrics(args, folder)
             check_extenders(args, folder)
             check_visibility(args, folder, answers)
@@ -865,6 +906,7 @@ def trial(args, name, prompt, source, answers, image):
                 ("<note>", '<sound dynamics="60"/><note>'),
                 ("<lyric ", "<notations><articulations><staccato/></articulations></notations><lyric "),
                 ("<type>quarter", "<type>half"),
+                ("<note>", '<note dynamics="30">'),
                 ("<note>", "<note><cue/>"),
                 ("<type>", '<type size="cue">'),
                 ("</type>", "</type><dot/>"),
