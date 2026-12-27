@@ -5,6 +5,7 @@ The child does all score work. A watchdog outside the process can still
 report the last command if the editor traps or never returns.
 """
 import argparse
+import hashlib
 import itertools
 import shutil
 import os
@@ -15,6 +16,7 @@ import shlex
 import subprocess
 import sys
 import time
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -34,6 +36,48 @@ def corpus(seed):
         pool = sorted(folder.glob(pattern))
         files.extend(random.Random(seed).sample(pool, min(len(pool), 128)))
     return files
+
+
+def lyric_scores(paths):
+    """Each distinct native score with lyrics, including edited saves."""
+    seen = set()
+    for path in paths:
+        data = path.read_bytes()
+        if data.startswith(b"PK"):
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    if not any(b"<Lyrics" in archive.read(name) for name in archive.namelist()
+                               if name.endswith(".mscx") and "/" not in name):
+                        continue
+            except (zipfile.BadZipFile, RuntimeError, OSError):
+                # Pass unreadable archives on to the normal open check.
+                pass
+        elif b"<Lyrics" not in data:
+            continue
+        key = hashlib.sha256(data).digest()
+        if key not in seen:
+            seen.add(key)
+            yield path
+
+
+def corrections(opts, deadline, reports):
+    paths = [p.resolve() for p in opts.scores] or itertools.chain(
+        sorted((REF / "src/vtest/scores").glob("*.msc[zx]")),
+        sorted((REF / "src/src").glob("**/tests/**/*.msc[zx]")),
+        sorted((REF / "cache/edits").glob("*/*.mscx")),
+        sorted((REF / "corpus/big").glob("*.msc[zx]")))
+    count, status = 0, 0
+    files = lyric_scores(paths)
+    while batch := list(itertools.islice(files, 128)):
+        seed = (opts.seed + count) % (1 << 64)
+        args = [str(seed), str(len(batch)), "--about", "corrections", *batch]
+        code = watch(args, deadline, opts.step, reports)
+        if code == 124:
+            return code
+        status = max(code, status)
+        count += len(batch)
+    print(f"CORPUS {count} distinct scores with lyrics")
+    return status if count else 2
 
 
 def crash(case, score, steps, reason, reports, deadline, timeout):
@@ -134,6 +178,7 @@ def watch(args, deadline, timeout, reports, case=None, score=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lyric-corpus", action="store_true")
     mode.add_argument("--regress", action="store_true")
     mode.add_argument("--layout", action="store_true")
     mode.add_argument("--layout-replay", type=Path)
@@ -155,6 +200,8 @@ def main():
     if opts.seed is None:
         opts.seed = 42
     deadline = time.monotonic() + opts.seconds
+    if opts.lyric_corpus:
+        return corrections(opts, deadline, reports)
     if opts.regress:
         status = 0
         directory = HERE / "regress"

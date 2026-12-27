@@ -56,7 +56,7 @@ def edit_finding(folder):
         return None
     action = key.split()[0]
     owner = 2 if detail.startswith(("reopen ", "selection ")) else 8
-    if action == "proof-word":
+    if action in ("proof-word", "proof-correction"):
         owner = 13
     if action == "proof-drums" and detail.startswith("import "):
         owner = 7

@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -82,6 +82,18 @@ enters a quarter note by duration. The reopened pitch and spelling must
 agree for a sharp before or after the digit, and two toggles must restore
 the unaltered degree. The generator covers every degree in all major and
 minor key signatures with sharps and flats.
+
+Run `tools/edittest.sh --lyric-corpus --seconds 3600 42` to try one
+seeded word correction in each distinct native score with lyrics from
+vtest, test fixtures, cached edited scores and the large corpus. The
+`corrections` theme cycles through explicit inputs in order. The seed
+selects a lyric within each score. The driver edits a temporary MSCZ
+through the lyric command. After reopening it checks the corrected text,
+including linked copies, and compares every other lyric property in the
+inventory. This includes joins across alternate endings and extender
+lengths even on the corrected note. A safe refusal leaves the original
+bytes intact. Add `required` to demand success, as in
+`case proof-correction 0 required`.
 
 ## Save verification
 

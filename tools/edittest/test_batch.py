@@ -10,6 +10,7 @@ import struct
 import tempfile
 import time
 import unittest
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -148,8 +149,22 @@ class Tests(unittest.TestCase):
             item = self.finding(f"{phase} rest score 0 Rehearsal mark: text differs", action="toggle-mmrest")
             self.assertEqual(item.owner, owner)
 
+    def test_lyric_corpus_visits_each_distinct_score_once(self):
+        root = self.case
+        song = root / "verse.mscx"
+        song.write_bytes(b"<Lyrics><text>Day</text></Lyrics>")
+        copy = root / "same.mscx"
+        copy.write_bytes(song.read_bytes())
+        packed = root / "packed.mscz"
+        with zipfile.ZipFile(packed, "w") as archive:
+            archive.writestr("score.mscx", song.read_bytes())
+        empty = root / "instrumental.mscx"
+        empty.write_bytes(b"<Rest/>")
+        self.assertEqual(list(batch.lyric_scores([song, empty, packed, copy])), [song, packed])
+
     def test_lyric_correction_and_selection_have_different_owners(self):
         self.assertEqual(self.finding("set-lyrics lost Lyrics", action="proof-word").owner, 13)
+        self.assertEqual(self.finding("set-lyrics lost Lyrics", action="proof-correction").owner, 13)
         self.assertEqual(self.finding("selection lost Lyrics", action="selection-save").owner, 2)
         self.assertIsNone(self.finding("word correction refused", action="proof-word"))
 
