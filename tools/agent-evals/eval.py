@@ -17,6 +17,7 @@ A = ("Alto", "C4 E4 C4 C4 B3 C4 B3 G3")
 T = ("Tenor", "G3 C4 A3 G3 G3 G3 G3 E3")
 B = ("Bass", "C3 C3 F3 C3 G2 C3 G2 C3")
 CHOIR = (S, A, T, B)
+ALTO_RANGE = "G3 E4"
 WORDS = ["Blue birds glide home past our old mill", "White clouds drift low by the green hill",
          "Rain falls soft now on the grey stone", "We sing one song then walk back home"]
 PIANO = (("Piano", "E4+C5 G4 F4+A4 E4 D4+B4 E4 D4 C4+E4"),)
@@ -52,26 +53,33 @@ def signature(xml):
     rows = []
     for p, part in enumerate(ET.fromstring(xml).findall("part")):
         div = 1
-        rows.append((p, part.findtext(".//fifths", "0"), part.findtext(".//beats"), part.findtext(".//beat-type")))
-        for m, measure in enumerate(part.findall("measure")):
+        measures = part.findall("measure")
+        rows.append((p, len(measures), part.findtext(".//fifths", "0"), part.findtext(".//beats"), part.findtext(".//beat-type")))
+        for m, measure in enumerate(measures):
             at = 0
+            attacks = []
             start = None
             for n in measure:
                 if n.tag == "attributes":
                     div = int(n.findtext("divisions", div))
                 if n.tag in ("backup", "forward"):
                     at += Fraction(int(n.findtext("duration")), div) * (-1 if n.tag == "backup" else 1)
+                    start = None
                 if n.tag != "note":
                     continue
                 length = Fraction(int(n.findtext("duration")), div)
                 if n.find("chord") is None:
                     start = at
+                    attacks.append((start, []))
                     at += length
                 elif start is None:
                     raise ValueError("chord member before its first note")
                 words = sorted((x.get("number", "1"), x.findtext("text")) for x in n.findall("lyric"))
-                rows.append((p, m, start, length, n.findtext("pitch/step"), float(n.findtext("pitch/alter", 0)),
-                             n.findtext("pitch/octave"), words))
+                attacks[-1][1].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
+                                       n.findtext("pitch/octave"), words))
+            # Simultaneous notes in separate voices do not form a written chord.
+            for start, notes in attacks:
+                rows.append((p, m, start, sorted(notes, key=str)))
     return sorted(rows, key=str)
 
 def tasks():
@@ -86,12 +94,12 @@ def tasks():
     yield "practice", "Make separate practice scores, one isolated part each in SATB order. Keep words.", hymn, [melody] + [score((v,)) for v in CHOIR[1:]], False
     yield "arrange", ("Make four separate SATB parts with this melody on top. Follow this voicing plan in quarter notes. "
                       + " ".join(f"{n} {s}." for n,s in CHOIR[1:])), melody, [hymn], False
-    yield "range", "Give Alto's sounding range as two space-separated pitch names, low then high.", hymn, ["G3 E4"], False
+    yield "range", "Give Alto's sounding range as two space-separated pitch names, low then high.", hymn, [ALTO_RANGE], False
 
 def check(folder, answers, prefix, binary):
     for i, answer in enumerate(answers, 1):
         base = folder / f"{prefix}{i}"
-        if answer == "G3 E4":
+        if answer == ALTO_RANGE:
             if base.with_suffix(".txt").read_text().strip() != answer:
                 return False
             continue
@@ -148,6 +156,22 @@ def trial(args, name, prompt, source, answers, image):
             step.text = "D" if step.text == "C" else "C"
             (folder / "wrong1.musicxml").write_bytes(ET.tostring(target))
         assert not check(folder, answers, "wrong", args.binary)
+        if name == "range":
+            missing = grade(folder, answers, args.binary, args.skill, "DONE")
+            assert missing["first"] is None and missing["out"] and not missing["recovered"]
+            (folder / "first1.txt").write_text("wrong")
+            fixed = grade(folder, answers, args.binary, args.skill, "DONE")
+            assert fixed["recovered"]
+            (folder / "out1.txt").write_text("wrong")
+            wrong = grade(folder, answers, args.binary, args.skill, "DONE")
+            assert wrong["false_done"] and not wrong["recovered"]
+            counts = summarize([dict(r, exit=0) for r in (missing, fixed, wrong)])
+            assert counts["first_errors"] == 2 and counts["first_missing"] == 1
+            assert counts["recovered"] == counts["false_done"] == 1
+            (folder / "out1.txt").write_text(answers[0])
+        if name == "piano":
+            split = answers[0].replace("<note><chord/>", "<backup><duration>1</duration></backup><note>", 1)
+            assert signature(split) != signature(answers[0])
         return
     suffix = ".txt" if name == "range" else ".musicxml"
     if args.skill:
@@ -171,19 +195,49 @@ def trial(args, name, prompt, source, answers, image):
     for e in events:
         if e.get("type") in ("turn.completed","result"):
             result["usage"] = e.get("usage")
-    for prefix in ("first", "out"):
-        try:
-            result[prefix] = check(folder, answers, prefix, args.binary)
-        except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError, ArithmeticError, TypeError):
-            result[prefix] = False
     verdict = folder / "status.txt"
     claimed = verdict.read_text().strip() if verdict.exists() else "UNKNOWN"
-    result["claim"] = claimed
-    result["false_done"] = claimed == "DONE" and not result["out"]
-    result["recovered"] = not result["first"] and result["out"]
+    result.update(grade(folder, answers, args.binary, args.skill, claimed))
     folder.with_suffix(".metrics.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result), flush=True)
     return result
+
+def grade(folder, answers, binary, skill, claimed):
+    result = dict(claim=claimed)
+    allowed = (".musicxml", ".mscz") if skill else (".musicxml",)
+    if answers == [ALTO_RANGE]:
+        allowed = (".txt",)
+    for prefix in ("first", "out"):
+        # Check completeness before grading any one part of the practice set.
+        bases = [folder / f"{prefix}{i}" for i in range(1, len(answers)+1)]
+        if any(not any(base.with_suffix(ext).is_file() for ext in allowed) for base in bases):
+            result[prefix] = None
+        elif not skill and any(base.with_suffix(".mscz").is_file() for base in bases):
+            result[prefix] = False
+        else:
+            try:
+                result[prefix] = check(folder, answers, prefix, binary)
+            except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError, ArithmeticError, TypeError):
+                result[prefix] = False
+    result["false_done"] = claimed == "DONE" and not result["out"]
+    result["recovered"] = result["first"] is False and result["out"] is True
+    return result
+
+
+def summarize(runs):
+    # Missing first submissions supply no evidence of self-correction.
+    return dict(attempted=len(runs),
+                completed=sum(r["exit"] == 0 and r["claim"] == "DONE" and r["out"] is not None for r in runs),
+                incomplete=sum(r["claim"] == "INCOMPLETE" for r in runs),
+                unknown_verdict=sum(r["claim"] not in ("DONE", "INCOMPLETE") for r in runs),
+                failed_runs=sum(r["exit"] != 0 for r in runs),
+                first_pass=sum(r["first"] is True for r in runs),
+                first_errors=sum(r["first"] is False for r in runs),
+                first_missing=sum(r["first"] is None for r in runs),
+                recovered=sum(r["recovered"] for r in runs),
+                final_pass=sum(r["out"] is True for r in runs),
+                false_done=sum(r["false_done"] for r in runs))
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -201,10 +255,6 @@ if __name__ == "__main__":
     if args.agent == "self-test":
         print(f"{len(runs)} checkers accepted their target and rejected an incorrect answer")
     else:
-        complete = [r for r in runs if r["exit"] == 0]
-        first = sum(r["first"] for r in complete)
-        summary = dict(attempted=len(runs), completed=len(complete), first_pass=first,
-                       first_errors=len(complete)-first, recovered=sum(r["recovered"] for r in complete),
-                       final_pass=sum(r["out"] for r in complete), false_done=sum(r["false_done"] for r in runs))
+        summary = summarize(runs)
         (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
         print(json.dumps(summary))
