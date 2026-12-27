@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+// SoundHost over the Linux PCM device ABI. Only the feeder opens, writes, cuts and
+// closes the device. The window can ask for the playback position at any time.
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
+#include <sound/asound.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int pcm = -1;
+static uint64_t turn, written;
+
+static void exact(struct snd_pcm_hw_params *hw, int field, unsigned value) {
+    hw->intervals[field - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL] =
+        (struct snd_interval){.min = value, .max = value, .integer = 1};
+}
+
+static int configure(int fd) {
+    struct snd_pcm_hw_params hw = {.rmask = UINT_MAX};
+    hw.masks[SNDRV_PCM_HW_PARAM_ACCESS].bits[0] = 1u << SNDRV_PCM_ACCESS_RW_INTERLEAVED;
+    hw.masks[SNDRV_PCM_HW_PARAM_FORMAT].bits[0] = 1u << SNDRV_PCM_FORMAT_S16_LE;
+    hw.masks[SNDRV_PCM_HW_PARAM_SUBFORMAT].bits[0] = 1u << SNDRV_PCM_SUBFORMAT_STD;
+    for (int i = 0; i <= SNDRV_PCM_HW_PARAM_LAST_INTERVAL - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL; i++)
+        hw.intervals[i].max = UINT_MAX;
+    exact(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
+    exact(&hw, SNDRV_PCM_HW_PARAM_RATE, 48000);
+    exact(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 256);
+    exact(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 8);
+    if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) return -1;
+    struct snd_pcm_sw_params sw = {
+        .period_step = 1, .avail_min = 256, .xfer_align = 1,
+        .start_threshold = 1, .stop_threshold = 2048, .boundary = 2048
+    };
+    while (sw.boundary <= (LONG_MAX - 2048) / 2) sw.boundary *= 2;
+    return ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw);
+}
+
+uint32_t studio_sound_open(void) {
+    for (int card = 0; card < 32; card++) {
+        for (int device = 0; device < 32; device++) {
+            char path[64];
+            snprintf(path, sizeof path, "/dev/snd/pcmC%dD%dp", card, device);
+            int fd = open(path, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+            if (fd < 0) continue;
+            if (configure(fd) == 0) {
+                pthread_mutex_lock(&lock);
+                pcm = fd;
+                written = 0;
+                pthread_mutex_unlock(&lock);
+                return 48000;
+            }
+            close(fd);
+        }
+    }
+    return 0;
+}
+
+void studio_sound_cut(uint64_t next, uint64_t playing) {
+    pthread_mutex_lock(&lock);
+    ioctl(pcm, SNDRV_PCM_IOCTL_DROP);
+    if (playing) ioctl(pcm, SNDRV_PCM_IOCTL_PREPARE);
+    turn = next;
+    written = 0;
+    pthread_mutex_unlock(&lock);
+}
+
+static uint64_t queued(void) {
+    snd_pcm_sframes_t frames = 0;
+    return ioctl(pcm, SNDRV_PCM_IOCTL_DELAY, &frames) == 0 && frames > 0 ? (uint64_t)frames : 0;
+}
+
+uint64_t studio_sound_played(uint64_t which) {
+    pthread_mutex_lock(&lock);
+    uint64_t delay = queued();
+    uint64_t result = which == turn && written > delay ? written - delay : 0;
+    pthread_mutex_unlock(&lock);
+    return result;
+}
+
+// A nonblocking write can accept a prefix. Never replay it, even after an underrun.
+uint32_t studio_sound_write(const float *samples, uint64_t len, uint64_t most) {
+    int16_t data[512];
+    if (len > 512 || len % 2 || len / 2 > most) return 0;
+    for (uint64_t i = 0; i < len; i++) {
+        float x = samples[i];
+        data[i] = x >= 1 ? 32767 : x <= -1 ? -32768 : x == x ? (int16_t)(x * 32767) : 0;
+    }
+    uint64_t at = 0;
+    for (int tries = 0; at < len && tries < 1000; tries++) {
+        pthread_mutex_lock(&lock);
+        ssize_t n = 0;
+        if (queued() <= most - (len - at) / 2) {
+            n = write(pcm, data + at, (len - at) * sizeof *data);
+            if (n > 0) {
+                written += n / 4;
+                at += n / 2;
+            } else if (n < 0) {
+                int err = errno;
+                if (err == EAGAIN || err == EINTR || (err == EPIPE && ioctl(pcm, SNDRV_PCM_IOCTL_PREPARE) == 0)) n = 0;
+            }
+        }
+        pthread_mutex_unlock(&lock);
+        if (n < 0) return 0;
+        if (!n) usleep(2000);
+    }
+    return at == len;
+}
+
+void studio_sound_close(void) {
+    pthread_mutex_lock(&lock);
+    close(pcm);
+    pcm = -1;
+    written = 0;
+    pthread_mutex_unlock(&lock);
+}
