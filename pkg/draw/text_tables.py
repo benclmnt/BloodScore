@@ -1976,7 +1976,11 @@ def generate(module, fonts, pack, signed):
             # Preserve both nominal hmtx (Qt bearings) and GDEF mark status.
             # Even a zero-width glyph may be a base, e.g. Hebrew shin dot.
             width = raw.advancesForGlyphIndexes([gid])[0].x() if arabic_ui else font['hmtx'][g][0]
-            if (classes and classes.classDefs.get(g) == 3) or ((not classes or hebrew) and unicodedata.category(chr(code)) == 'Mn'):
+            # The RTL shaper also positions points missing from GDEF.
+            # Don't apply that exception to unrelated Mn in the same
+            # font: Arial Unicode MS gives the combining halves advances.
+            infer = not classes or (hebrew and script(code) in ('Hebr', 'Arab'))
+            if (classes and classes.classDefs.get(g) == 3) or (infer and unicodedata.category(chr(code)) == 'Mn'):
                 width = -width - 1
             values = (width, box.x(), -box.bottom(), box.width(), box.height())
             row = ''.join(rows[gid])

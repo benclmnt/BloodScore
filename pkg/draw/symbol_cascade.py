@@ -49,6 +49,9 @@ SPACE_WIDTHS = range(0x2000, 0x200b)
 SPACES = (*SPACE_WIDTHS, 0x202f, 0x205f, 0x3000)
 ALPHABETS = (LATIN, range(0x370, 0x530), range(0x1e00, 0x2000))
 DIACRITICS = (range(0x300, 0x370),)
+# Supplementary accents with system coverage, including IPA contour
+# tones, plus the two pairs of combining halves for ties and tildes.
+PHONETIC_MARKS = (range(0x1dc0, 0x1dcb), range(0x1dfe, 0x1e00), range(0xfe20, 0xfe24))
 # Combining Diacritical Marks for Symbols. Keep the keycap U+20E3
 # with the emoji presentation probe; U+20E2 has no system fallback.
 SYMBOL_MARKS = (range(0x20d0, 0x20e2), range(0x20e4, 0x20f1))
@@ -99,7 +102,7 @@ HEBREW_FORMS = (range(0xfb1d, 0xfb50),)
 ARABIC_EXTENDED_A = range(0x8a0, 0x900)
 ARABIC = (range(0x600, 0x700), range(0x750, 0x780), ARABIC_EXTENDED_A)
 ARABIC_FORMS = (range(0xfb50, 0xfe00), range(0xfe70, 0xfefd))
-BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *ARMENIAN, *GEORGIAN, *ETHIOPIC, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
+BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *PHONETIC_MARKS, *ARMENIAN, *GEORGIAN, *ETHIOPIC, *HEBREW, *ARABIC, SPACE_WIDTHS, PUNCTUATION[1], SYMBOLS[1], *MORE_SIGNS,
                  range(0x3000, KANA.stop), COMPAT_JAMO, *ENCLOSED_CJK, *CJK_COMPAT, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
@@ -139,7 +142,7 @@ def probe(mscore, primary, blocks, categories, script_anchor=''):
     # a letter: Z + dot below composes to U+1E92, losing the dot's
     # ToUnicode destination. A trailing letter sets the item's script
     # without opening a fallback engine before the points are resolved.
-    if blocks in (DIACRITICS, SYMBOL_MARKS):
+    if blocks in (DIACRITICS, PHONETIC_MARKS, SYMBOL_MARKS):
         text_input = '\ue1d7' + '\ue1d7'.join(symbols) + script_anchor
     if blocks in ((ARABIC_VOWELS,), (HEBREW_POINTS,)):
         # Set the script *before* a point with its own script property.
@@ -369,7 +372,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     # Glottal stop U+0294 and the click letters are uncased (Lo).
     for blocks, categories in [(ALPHABETS, (*LETTERS, 'Lo')), (MODIFIERS, ('Lm', 'Sk')),
                                (PHONETIC, (*LETTERS, 'Lo', 'Lm', 'Sk')),
-                               (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)), (SYMBOL_MARKS, ('Mn', 'Me')),
+                               (PUNCTUATION, SIGNS), (DIACRITICS, ('Mn',)), (PHONETIC_MARKS, ('Mn',)),
+                               (SYMBOL_MARKS, ('Mn', 'Me')),
                                # Number Forms: most are neither symbols nor letters.
                                ((range(0x2150, 0x2190),), ('No', 'Nl', 'Lu', 'Ll')),
                                (ARMENIAN, (*SIGNS, *LETTERS)), (GEORGIAN, (*SIGNS, *LETTERS)),
@@ -747,6 +751,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     for row, keys in rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + f' => r"{row}",')
     lines += ['        _ => return 0', '    }', '    cascade_engine(row.byte(pos.to_u64()))', '}']
+    accents = ' || '.join(f'(code >= {hex(r.start)} && code < {hex(r.stop)})' for r in (*DIACRITICS, *PHONETIC_MARKS))
+    lines += ['priv fn western_accent(code: u32) -> bool {', f'    {accents}', '}']
     lines.append('priv fn item_symbol(code: u32) -> u64 {')
     # Resolve explicit script overrides first, then CoreText's ASCII
     # aliases (e.g. MODIFIER LETTER COLON). Keep the original bidi class.
