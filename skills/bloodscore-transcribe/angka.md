@@ -4,7 +4,7 @@ Use this workflow for a supplied page of movable-do digits. You read the image. 
 
 ## Read the page twice
 
-1. **Map the whole page.** Locate the requested hymn, especially if two hymn numbers are visible. Record the number, title, key, meter, credits and cross-references. List the bars on each system, counting a pickup as bar 1. Note repeat boundaries, returns, a final double bar, refrain, aligned verses and plain stanzas. A line break can fall inside a bar.
+1. **Map the whole page.** Locate the requested hymn, especially if two hymn numbers are visible. Record the number, title, key, meter, credits and cross-references. Record the [last bar on each system](angka-proof.md#system-ends), counting a pickup as bar 1. Note repeat boundaries, returns, a final double bar, refrain, aligned verses and plain stanzas. A line break can fall inside a bar.
 2. **Write the music.** In UTF-8 `hymn.angka`, enter one printed bar per line, then its lyric rows. Read pitch, duration and lyrics separately. Check each bar against the meter. Count a short pickup and closing bar independently. Never pad them to a full bar.
 
 If two hymns share a page, find the requested number and title **before cropping**. Keep the heading, credits and numbered stanzas together. For the lower hymn, look above its title for the end of the previous hymn's last verse. For the upper one, stop before the next title even if the words repeat. If the number is hidden and both titles fit, ask which hymn to use.
@@ -69,7 +69,7 @@ bscore -o check.angka hymn.angka
 diff -u hymn.angka check.angka
 ```
 
-Compare **every bar** on every PNG page beside the source by written bar index, even when systems wrap differently. Hide the draft and independently record [digits and marks](angka-proof.md#digits-and-octave-dots), [line depths and continuations](angka-proof.md#duration-lines-and-continuations), [arc endpoints](angka-proof.md#ties-and-slurs) and [syllable positions](angka-proof.md#syllables-and-word-joins). For a repeat or jump, [trace the playing order](angka-proof.md#repeats-and-returns) separately. Matching words on the page do not guarantee the same return destination.
+Compare `pkg/angka/tests/proof.sh --systems hymn.angka` with the line endings recorded from the source. Check for missing `Break` lines. Compare **every bar** on every PNG page beside the source by written bar index, even when systems wrap differently. Hide the draft and independently record [digits and marks](angka-proof.md#digits-and-octave-dots), [line depths and continuations](angka-proof.md#duration-lines-and-continuations), [arc endpoints](angka-proof.md#ties-and-slurs) and [syllable positions](angka-proof.md#syllables-and-word-joins). For a repeat or jump, [trace the playing order](angka-proof.md#repeats-and-returns) separately. Matching words on the page do not guarantee the same return destination.
 
 To compare independent readings from the repository root, run `pkg/angka/tests/proof.sh --readings first.angka second.angka`. It shows disputed beats and rows, with `<>` for an absent row. If a draft fails to import, it compares written rows and returns 40.
 

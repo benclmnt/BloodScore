@@ -5,7 +5,7 @@ set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
     echo '       proof.sh --photo key draft [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route complete.angka' >&2
+    echo '       proof.sh --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route|--systems complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -15,7 +15,7 @@ scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
     --photo) photo=1; shift ;;
-    --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
+    --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route|--systems) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -186,24 +186,30 @@ if [[ -n $scan ]]; then
         }' "$tmp/draft.angka" "$tmp/chart"
         exit
     fi
-    if [[ $scan == route ]]; then
-        # Follow the player, not the printed instruction. Measure IDs in
-        # its event list start at zero, including any pickup. Do not map
-        # the IDs onto written rows unless every bar has its own box.
+    if [[ $scan == route || $scan == systems ]]; then
+        # The boxes follow the written order, the events the playing
+        # order. Both use zero-based IDs, including any pickup.
         "$bin" -o "$tmp/play.mpos" "$tmp/draft.angka"
-        awk -F'"' '
+        awk -F'"' -v scan="$scan" '
         NR == FNR { if (/^[|]/) bars++; next }
-        /<element id=/ { boxes++ }
-        /<event elid=/ {
+        /<element id=/ {
+            if ($2 != boxes+0 || $6 == "" || $12 == "") bad = 1
+            # The y coordinate alone can repeat across a page turn.
+            if (boxes && ($6 != y || $12 != page)) ends = ends boxes " "
+            y = $6; page = $12
+            boxes++
+        }
+        scan == "route" && /<event elid=/ {
             if ($2 !~ /^[0-9]+$/ || $2 >= bars) bad = 1
             order = order (order ? " " : "") ($2 + 1)
         }
         END {
-            if (bad || !order || boxes != bars) {
-                print "cannot match playback to written bars" > "/dev/stderr"
+            if (bad || !bars || boxes != bars || (scan == "route" && !order)) {
+                print "cannot match " scan " to written bars" > "/dev/stderr"
                 exit 2
             }
-            print order
+            if (scan == "systems") print ends boxes
+            else print order
         }' "$tmp/draft.angka" "$tmp/play.mpos"
         exit
     fi

@@ -662,8 +662,17 @@ EOF
 test "$("$proof" --route "$tmp/signs.angka")" = '1 2 3 2 4'
 sed 's/^D\.S\./D.C./' "$tmp/signs.angka" > "$tmp/start.angka"
 test "$("$proof" --route "$tmp/start.angka")" = '1 2 3 1 2 4'
-if "$proof" --route "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
-test ! -s "$tmp/report"
+# Line endings count written bars once, including the pickup. Check
+# explicit breaks, automatic wrapping around Fine and a later refrain.
+test "$("$proof" --systems "$tmp/signs.angka")" = '3 4'
+sed '/^Break$/d' "$tmp/signs.angka" > "$tmp/joined.angka"
+test "$("$proof" --systems "$tmp/joined.angka")" = '4'
+test "$("$proof" --systems "$tmp/pulang.angka")" = '4 8 12 16'
+test "$("$proof" --systems "$tmp/pagi.angka")" = '3 6'
+for scan in route systems; do
+    if "$proof" --"$scan" "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+    test ! -s "$tmp/report"
+done
 
 # The text may be legible even though the destination is not. A guess
 # never establishes the route, even for two identical readings.

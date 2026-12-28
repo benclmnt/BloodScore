@@ -15,6 +15,8 @@ Read only `out/trial/photos/`. Each notation has a different exercise for each c
 
 For a blind set, run `pkg/angka/tests/camera.sh --pdf-sheet out/blind 8642197 varied` with a fresh seed. This deals eight different exercises without replacement from the original 23 exercises below. Identify the meter, section order, verse count and return signs from each photo independently. Don't assume the second verse holds the same syllables as the first. Keep `print/` hidden even if you only want to check the exercise types. To replay the original twelve-exercise selection use `9375116 mixed`. To practice one difficulty on all eight pages, choose a specific exercise instead.
 
+To practice [system ends](angka-proof.md#system-ends) alone, try `9832517 varied`. On the curved angka sheet the repeat continues onto the next line. Count the pickup and record the last bar on each line **before** following the repeat. Compare `proof.sh --systems` and `proof.sh --route` on your draft. Omitting the break after bar 4 leaves the route unchanged but puts all eight bars on one line. Use a fresh seed for grading. Count exact line endings separately from whole bars.
+
 ### Targeted exercises
 
 The default meter is 4/4. For a separate trial in 3/4, run `pkg/angka/tests/camera.sh out/triple 491385 3` with a fresh seed. This adds eighth rests on either side of sung notes. Count the last bar after the repeat carefully. With a two-beat pickup it can consist of just one note and an eighth rest sharing one line.

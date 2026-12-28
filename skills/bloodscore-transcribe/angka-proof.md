@@ -106,6 +106,16 @@ Trace slurs across barlines and around glare. In `| ? 2 3) 4) |` the gap could h
 - When an arc ends at the right margin, check the first digits of the next line for the rest of that arc. In `| … (7 |` followed by `Break` and `| 1 [2)2] 5 1^ |`, the first syllable on the new line belongs to the **second** 2. A pickup can also put the printed measure numbers one behind the bar numbers in the proof. Keep counting from the pickup.
 - Check that a line break hasn't turned a continuation into an attack. A duration over a bar line needs a tie. Do not invent unreadable pitches or missing text. Record the bar, beat and alternatives for each uncertain mark and request a clearer crop when necessary.
 
+## System ends
+
+Before transcribing, read down the right edge of the music. Record the index of the last bar on each line, including the final bar. Start at 1 for a pickup, count each written bar once and keep counting through *Refrein*. If a line wraps inside a bar, note the split separately. On a complete draft, compare your list with the actual layout:
+
+```sh
+pkg/angka/tests/proof.sh --systems hymn.angka
+```
+
+For example, `4 8` means two lines ending at bars 4 and 8. If the photo shows `2 4 6 8` with *Refrein* at bar 5, check for `Break` after the last lyric rows of bars 2 and 6. The refrain already forces a new line. Check again after correcting the words. The command counts automatic wraps too, so a match alone doesn't mean a break will survive a font change. It checks the default angka proof, not a restyled print or slide. Never change note lengths to fit a line.
+
 ## Repeats and returns
 
 For a return, trace the playing order on the photo before checking the draft. Number the written bars from 1, including the pickup. Follow the jump once and write down each bar you visit, including repeats. Compare this with the player’s order from the repository root:
