@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import struct
+import subprocess
 import tempfile
 import time
 import unittest
@@ -242,7 +243,7 @@ fn next() { pick(ix.to_u16()) }
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                                   "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                                   "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood",
-                                  "app/edittest/imports.blood", "app/edittest/properties.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
+                                  "app/edittest/imports.blood", "app/edittest/properties.blood", "app/edittest/isolated.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
                                   "app/edittest/pass_midi.blood", "app/edittest/span_tests.blood", "app/edittest/tie_grips_tests.blood",
                                   "app/edittest/chord_tests.blood", "app/edittest/cross_staff.blood", "app/edittest/repeat_tests.blood", "app/edittest/meter_tests.blood", "app/edittest/staff_types.blood"])
         self.assertEqual(run.call_args_list[5].kwargs["env"]["STUDIO_SCORES"],
@@ -380,14 +381,28 @@ fn next() { pick(ix.to_u16()) }
             for name in ('a.mscx', 'b.mscz', 'skip.xml'):
                 (root / name).touch()
         replies = [SimpleNamespace(returncode=-6, stdout=b'PASS a\nVARIED Harmony\nPAIRS Harmony.Pid.Color\n'),
-                   SimpleNamespace(returncode=1, stdout=b'REFUSED c\nFAIL d\nVARIED Harmony Note\nPAIRS Harmony.Pid.Color Note.Pid.Color\n')]
+                   SimpleNamespace(returncode=1, stdout=b'REFUSED c\nFAIL d\nVARIED Harmony Note\nPAIRS Harmony.Pid.Color Note.Pid.Color\n'),
+                   SimpleNamespace(returncode=0)]
         out = io.StringIO()
         with patch.dict(os.environ, REFERENCE=str(self.case)), contextlib.redirect_stdout(out), \
                 patch.object(nightly.subprocess, 'run', side_effect=replies) as run:
             self.assertEqual(nightly.properties([], 10), 1)
         self.assertEqual(run.call_args_list[0].args[0][1], '--check-properties')
-        self.assertEqual(run.call_args.kwargs['env']['EDITTEST_VARIED'], 'Harmony')
+        self.assertEqual(run.call_args_list[1].kwargs['env']['EDITTEST_VARIED'], 'Harmony')
+        self.assertEqual(run.call_args.args[0][1:], ['--check-properties', '--extra'])
         self.assertIn('1 passed, 1 refused, 2 failed of 4, 2 kind/property pairs, 2 kinds, 2 probed', out.getvalue())
+
+    def test_isolated_overrides_are_required_even_when_the_fixture_passes(self):
+        root = self.case.resolve() / 'src/vtest/scores'
+        root.mkdir(parents=True)
+        (root / 'a.mscx').touch()
+        replies = [SimpleNamespace(returncode=0, stdout=b'PASS a\nPAIRS Note.Pid.Color\n'),
+                   SimpleNamespace(returncode=1), subprocess.TimeoutExpired('edittest', 10)]
+        with patch.dict(os.environ, REFERENCE=str(self.case)), contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(nightly.subprocess, 'run', side_effect=replies) as run:
+            self.assertEqual(nightly.properties([], 10), 1)
+            self.assertEqual(nightly.properties([], 10, extra=True), 1)
+        self.assertEqual(run.call_args_list[1], run.call_args_list[2])
 
     def test_no_property_coverage_is_not_a_pass(self):
         reply = SimpleNamespace(returncode=0, stdout=b'PASS score\n')

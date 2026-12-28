@@ -37,7 +37,19 @@ def archives(scores, seconds, extra=False):
     return 1 if failed or missing else 0 if passed else 2
 
 
-def properties(scores, seconds):
+def isolated_properties(seconds):
+    command = [os.environ['EDITTEST_DRIVER'], '--check-properties', '--extra']
+    try:
+        result = subprocess.run(command, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        print('FAIL isolated property batch timed out', flush=True)
+        return 1
+    return int(result.returncode != 0)
+
+
+def properties(scores, seconds, extra=False):
+    if extra:
+        return isolated_properties(seconds)
     root = Path(os.environ["REFERENCE"]).resolve() / "src"
     paths = [os.path.abspath(p) for p in scores]
     if not paths:
@@ -49,8 +61,9 @@ def properties(scores, seconds):
     for kind in sorted(kinds):
         print('COVERAGE', kind, *sorted(p.split('.')[-1] for p in pairs if p.startswith(kind + '.')))
     print(f"PROPERTIES {passed} passed, {refused} refused, {failed} failed of {len(paths)}, "
-          f"{len(pairs)} kind/property pairs, {len(kinds)} kinds, {len(varied)} probed")
-    return 1 if failed else 0 if passed and pairs else 2
+          f"{len(pairs)} kind/property pairs, {len(kinds)} kinds, {len(varied)} probed", flush=True)
+    isolated = isolated_properties(seconds) if not scores else 0
+    return 1 if failed or isolated else 0 if passed and pairs else 2
 
 
 def archive_batch(paths, seconds, coverage=None, infer=False, *, pairs=None, varied=None):
@@ -127,7 +140,7 @@ def stages(args):
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                      "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                      "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood",
-                     "app/edittest/imports.blood", "app/edittest/properties.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
+                     "app/edittest/imports.blood", "app/edittest/properties.blood", "app/edittest/isolated.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
                      "app/edittest/pass_midi.blood", "app/edittest/span_tests.blood", "app/edittest/tie_grips_tests.blood",
                      "app/edittest/chord_tests.blood", "app/edittest/cross_staff.blood", "app/edittest/repeat_tests.blood", "app/edittest/meter_tests.blood", "app/edittest/staff_types.blood"]
     yield "narrow", [sys.executable, "-IB", Path(__file__).with_name("narrow.py")]
@@ -148,7 +161,7 @@ def main():
     mode.add_argument("--imports", action="store_true", help="verify the first native archive of every imported score")
     mode.add_argument("--properties", action="store_true", help="compare every read setting with the first native reopen")
     mode.add_argument("--nightly", action="store_true", help="run every stage in report-only mode")
-    parser.add_argument("--extra", action="store_true", help="with --imports, run just the supplemental element fixtures")
+    parser.add_argument("--extra", action="store_true", help="only supplemental imports or isolated native property probes")
     parser.add_argument("--seconds", type=int, default=120, help="budget per edit or layout batch")
     parser.add_argument("--seed", type=int, default=time.time_ns())
     parser.add_argument("--count", type=int, default=20)
@@ -156,12 +169,12 @@ def main():
     args = parser.parse_args()
     if min(args.seconds, args.count) < 1 or not 0 <= args.seed < 2**64:
         parser.error("use positive budgets and an unsigned 64-bit seed")
-    if args.extra and (not args.imports or args.scores):
-        parser.error("--extra requires --imports without scores")
+    if args.extra and (not (args.imports or args.properties) or args.scores):
+        parser.error("--extra requires --imports or --properties without scores")
     if args.imports:
         return archives(args.scores, args.seconds, args.extra)
     if args.properties:
-        return properties(args.scores, args.seconds)
+        return properties(args.scores, args.seconds, args.extra)
     with tempfile.TemporaryDirectory(prefix="edittest-chords-") as chords:
         return run(args, chords)
 

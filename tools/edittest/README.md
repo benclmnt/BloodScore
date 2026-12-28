@@ -11,6 +11,7 @@ tools/edittest.sh --regress --midi
 tools/edittest.sh --imports
 tools/edittest.sh --imports gp gpx mei
 tools/edittest.sh --properties
+tools/edittest.sh --properties --extra
 tools/edittest.sh --properties path/to/score.mscz
 tools/edittest.sh --seconds 120 42 100
 tools/edittest.sh --about selection 7 8 path/to/score.mscz
@@ -113,9 +114,22 @@ the kind's styles and the vertical alignment switches of chord symbols
 and fret diagrams. Only values actually read enter the comparison. Run
 the source file alone to probe all its kinds again. A difference reports
 the score index, kind, property, track, time and first pair of values.
-`styled` marks a stored value supplied by the style. These are leads for
-review, not automatic bug reports: for example, some old settings are
-recomputed by layout. No files are written to the source directory.
+`styled` marks a stored value supplied by the style. It is counted and
+reported separately so a style migration cannot mask a lost override
+of the same property. These are leads for review, not automatic bug
+reports. No files are written to the source directory.
+
+The full run ends with isolated probes (`--properties --extra` for just
+these). Each varies one XML tag against a control, checks that the reader
+accepted the intended nondefault value, then compares both that value
+and the drawing across the first native save. For example, the lyric sits
+across a bar line joining two staves, the repeat has a visible number,
+and the harmonic mark is on TAB. `reverted drawing` means the input drew
+differently but the reopened score looks exactly like the control, which
+itself survived saving unchanged. `unchanged drawing` still fails if the
+stored override disappeared; the setting may matter in another layout.
+`control drift` means the control itself changed on save, so the probe
+cannot attribute the drawing difference to the override.
 
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with

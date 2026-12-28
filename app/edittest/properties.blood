@@ -15,8 +15,10 @@ priv struct Survey {
     seen: Set<Setting> = Set.new()
     checked: u64 = 0
     changed: u64 = 0
+    styled: u64 = 0
     details: Vec<str> = []
     reported: Set<Setting> = Set.new()
+    reported_styled: Set<Setting> = Set.new()
 }
 
 // Payload fields (e.g. Note.pitch) never appear in Item.props. Ask the
@@ -82,7 +84,7 @@ priv fn setting_value(s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid)
     s.get(id, pid)
 }
 
-priv fn describe(v: ms_score.PropVal) -> str {
+fn describe(v: ms_score.PropVal) -> str {
     match v {
         .None => "unset"
         .Bool(x) => "$x"
@@ -127,10 +129,16 @@ priv fn Survey.inspect(mut survey: Survey, s: ms_score.Score, id: ms_score.ItemI
     // direction are separate properties and must still agree.
     if kind is .Articulation && pid is .Symbol && want is .Sym(a) && got is .Sym(b) && a.facing(true) == b.facing(true) { return }
     survey.changed += 1
-    if !survey.reported.insert(Setting { kind, pid }) { return }
+    // An older styled value must not hide a lost explicit override of
+    // the same property later in the score (or in one of its parts).
+    let styled = s.is_styled(id, pid)
+    if styled {
+        survey.styled += 1
+        if !survey.reported_styled.insert(Setting { kind, pid }) { return }
+    } else if !survey.reported.insert(Setting { kind, pid }) { return }
     let at = s.tick(id)
     let actual = if other.ok() { describe(got) } else { "missing item" }
-    let origin = if s.is_styled(id, pid) { "styled " } else { "" }
+    let origin = if styled { "styled " } else { "" }
     survey.details.push("score $score ${kind.name()}.$pid track ${s.track(id)} at ${at.num}/${at.den}: $origin${describe(want)} -> $actual")
 }
 
@@ -177,22 +185,28 @@ priv fn Survey.compare(mut survey: Survey, s: ms_score.Score, back: ms_score.Sco
     }
 }
 
-priv fn Survey.project(mut survey: Survey, mut d: ms_score.Doc) -> str needs { bscore.Machine, std.tasks.Tasks } {
-    // Use the editor save path. It records the new EIDs on the original
-    // items, so even old scores survive a change of serialization order.
-    let mode = ms_mscx.SaveMode.new(false) ?? return "save mode"
+// Use the editor save path. It records the new EIDs on the original
+// items, so even old scores survive a change of serialization order.
+fn property_reopen(mut d: ms_score.Doc) -> Result<ms_score.Doc, str> needs { bscore.Machine, std.tasks.Tasks } {
+    let mode = ms_mscx.SaveMode.new(false) ?? return .Err("save mode")
     let plans = [if d.is_open(i) { bscore.engraving_plan(d.scores[i], false) } else { ms_mscx.EngravingPlan {} } for i in 0..d.scores.len()]
-    let bytes = ms_mscx.save_doc(ms_mscx.Container.new("properties.mscz"), mut d, mode, move plans) ?? return "encode"
-    let back = bscore.read_document("properties.mscz", move bytes, bscore.OpenParams {}) ?? return "reopen"
+    let bytes = ms_mscx.save_doc(ms_mscx.Container.new("properties.mscz"), mut d, mode, move plans) ?? return .Err("encode")
+    .Ok(bscore.read_document("properties.mscz", move bytes, bscore.OpenParams {}) ?? return .Err("reopen"))
+}
+
+priv fn Survey.project(mut survey: Survey, mut d: ms_score.Doc) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let back = match property_reopen(mut d) { .Ok(doc) => doc, .Err(reason) => return reason }
     if d.excerpts.len() != back.excerpts.len() { return "part count" }
     let before = survey.changed
+    let styled = survey.styled
     survey.details.clear()
     survey.reported = Set.new()
+    survey.reported_styled = Set.new()
     survey.compare(d.scores[0], back.scores[0], 0)
     for i in 0..d.excerpts.len() {
         survey.compare(d.scores[d.excerpts[i].score], back.scores[back.excerpts[i].score], i + 1)
     }
-    if survey.changed == before { "" } else { "${survey.changed - before} changes: ${std.text.join(survey.details, "; ")}" }
+    if survey.changed == before { "" } else { "${survey.changed - before} changes (${survey.styled - styled} styled): ${std.text.join(survey.details, "; ")}" }
 }
 
 // Compare the standalone export before the editor save assigns IDs to
@@ -216,6 +230,7 @@ priv fn check_resave(path: str, first: Vec<u8>) -> str needs { bscore.Machine, s
 }
 
 fn check_properties(paths: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    if paths.len() == 1 && paths[0] == "--extra" { return isolated_properties() }
     let survey = Survey {}
     let varied: Set<ms_score.ElementType> = Set.new()
     for name in (std.sys.Env.var("EDITTEST_VARIED") ?? "").split(" ") {
@@ -301,6 +316,20 @@ test "a property belongs to its item, not to its position in a list of identical
     let swapped = xml.replace("B_B", "D_D").replace("C_C", "B_B").replace("D_D", "C_C")
     survey.compare(s, ms_mscx.read_mscx(swapped)?, 1)
     assert survey.changed == 1 && survey.details[0].contains("score 1 Harmony.Pid.ExcludeVerticalAlign")
+}
+
+test "a styled difference does not mask a lost explicit override of the same kind" {
+    let d = property_source()?
+    let s = d.scores[0]
+    let id = s.child(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), .Harmony)
+    let original = s.clone()
+    let survey = Survey {}
+    s.put_styled(id, .FontSize, .Real(23.0))
+    survey.compare(s, original, 0)
+    s.put(id, .FontSize, .Real(21.0))
+    survey.compare(s, original, 1)
+    assert survey.changed == 2 && survey.styled == 1 && survey.details.len() == 2
+    assert survey.details[0].contains("styled 23") && survey.details[1].contains("score 1 Harmony.Pid.FontSize")
 }
 
 test "native comparisons discover payload properties without consulting the writer" {
