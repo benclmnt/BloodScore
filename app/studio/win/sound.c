@@ -18,10 +18,12 @@ static UINT32 capacity;
 static int running, initialized;
 static SRWLOCK cursor = SRWLOCK_INIT;
 static uint64_t turn, played, written;
+static int failed;
 static struct due notes[4096];
 static size_t count;
 
 void studio_sound_close(void) {
+    running = 0;
     if (client) IAudioClient_Stop(client);
     if (render) IAudioRenderClient_Release(render);
     if (client) IAudioClient_Release(client);
@@ -31,10 +33,15 @@ void studio_sound_close(void) {
     initialized = 0;
 }
 
-uint32_t studio_sound_open(void) {
+// Keep the feeder and its loaded score alive without an endpoint. Each
+// playback attempt can reopen the default device at the same mix rate.
+enum { MIX_RATE = 48000 };
+uint32_t studio_sound_open(void) { return MIX_RATE; }
+
+static int open_endpoint(void) {
     IMMDeviceEnumerator *devices = NULL;
     IMMDevice *device = NULL;
-    WAVEFORMATEX fmt = { WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 48000 * 8, 8, 32, 0 };
+    WAVEFORMATEX fmt = { WAVE_FORMAT_IEEE_FLOAT, 2, MIX_RATE, MIX_RATE * 8, 8, 32, 0 };
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     initialized = SUCCEEDED(hr);
     if (!initialized && hr != RPC_E_CHANGED_MODE) return 0;
@@ -48,24 +55,30 @@ uint32_t studio_sound_open(void) {
     if (SUCCEEDED(hr)) hr = IAudioClient_GetBufferSize(client, &capacity);
     if (SUCCEEDED(hr)) hr = IAudioClient_GetService(client, &IID_IAudioRenderClient, (void **)&render);
     if (FAILED(hr)) { studio_sound_close(); return 0; }
-    return fmt.nSamplesPerSec;
+    return 1;
 }
 
 void studio_sound_cut(uint64_t next, uint64_t play) {
     running = 0;
     written = count = 0;
-    IAudioClient_Stop(client);
-    IAudioClient_Reset(client);
+    if (client && (FAILED(IAudioClient_Stop(client)) || FAILED(IAudioClient_Reset(client))))
+        studio_sound_close();
+    if (play && (client || open_endpoint())) {
+        running = SUCCEEDED(IAudioClient_Start(client));
+        if (!running) studio_sound_close();
+    }
     AcquireSRWLockExclusive(&cursor);
+    // The feeder immediately stops a failed write. Keep that failure visible
+    // until the UI consumes it or starts another turn.
+    if (play || next != turn) failed = play && !running;
     turn = next;
     played = 0;
     ReleaseSRWLockExclusive(&cursor);
-    if (play) running = SUCCEEDED(IAudioClient_Start(client));
 }
 
 uint64_t studio_sound_played(uint64_t which) {
     AcquireSRWLockShared(&cursor);
-    uint64_t n = which == turn ? played : 0;
+    uint64_t n = which != turn ? 0 : failed ? UINT64_MAX : played;
     ReleaseSRWLockShared(&cursor);
     return n;
 }
@@ -78,7 +91,7 @@ uint32_t studio_sound_tell(const uint32_t *rows, uint64_t len) {
     return 1;
 }
 
-uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
+static uint32_t write_frames(const float *stereo, uint64_t len, uint64_t most) {
     if (!running || len % 2 || len / 2 > capacity || len / 2 > most) return 0;
     UINT32 n = (UINT32)(len / 2);
     ULONGLONG until = GetTickCount64() + 2000;
@@ -106,4 +119,13 @@ uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
     if (FAILED(IAudioRenderClient_ReleaseBuffer(render, n, 0))) return 0;
     written += n;
     return 1;
+}
+
+uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
+    if (write_frames(stereo, len, most)) return 1;
+    AcquireSRWLockExclusive(&cursor);
+    failed = 1;
+    ReleaseSRWLockExclusive(&cursor);
+    studio_sound_close();
+    return 0;
 }
