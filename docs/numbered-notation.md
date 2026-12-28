@@ -112,6 +112,8 @@ On a numbered staff, `--lyrics-check` shows the printed degree, accidental strok
 
 For an `.angka` draft, the checker reports misaligned rows in source order. If several verses disagree with the same bar, check the digits, ties and rests before changing the words. A tie requires the same digit, accidental and octave at both ends. If they differ, the checker shows both marks and defers the lyric count in the bar where the tie ends.
 
+When a lyric row is uncertain, put `?` after its verse number in the draft. For example, `w2?: Pa-gi _` flags verse 2 for review while checking the proposed three slots against the music. The flag blocks export of the entire draft. Check the words, joins and holds against the page before changing the prefix back to `w2:`. A question mark **in the words** is ordinary printed punctuation and can be exported.
+
 Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. Each note under a slur still counts as an attack unless it continues a tie.
 
 Use `?` for an unreadable slot in a working draft. Keep the duration lines you can see. In `[3[?2~]]` the gap covers the third sixteenth of the beat, and the final 2 still starts a tie. Use a bare `?` for an unreadable beat or `| ? |` for a whole missing bar.

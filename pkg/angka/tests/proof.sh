@@ -97,6 +97,11 @@ original {
 /^w/ && bars[file] {
     verse = substr($1, 2) + 0
     if (status) {
+        if (/^w[0-9]+[?]: /) {
+            obscured[b] = 1
+            tentative[b,verse] = 1
+            sub(/[?]: /, ": ")
+        }
         if (verse <= lastverse || verse > 256 || $0 !~ /^w[0-9]+: /) {
             badrow[file,b] = 1
             next
@@ -140,7 +145,10 @@ END {
             compare("section", section[1,i], section[2,i])
             notation(i)
         }
-        for (j = 1; j <= verses[i]; j++) compare("verse " j, row[1,i,j], row[2,i,j])
+        for (j = 1; j <= verses[i]; j++) {
+            if ((i,j) in tentative) print "  verse " j " unverified"
+            compare("verse " j, row[1,i,j], row[2,i,j])
+        }
     }
     if (!readings && bars[2] > bars[1]) print bars[2]-bars[1], "extra bars"
     stanzas_total = readings && lines[2] > lines[1] ? lines[2] : lines[1]

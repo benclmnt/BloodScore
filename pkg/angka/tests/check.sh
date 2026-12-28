@@ -249,6 +249,32 @@ grep -q 'bar 4 unverified' "$tmp/report"
 grep -Fxq 'by bar ××✓?✓✓' "$tmp/report"
 grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
 
+# A plausible word or even an exact guess stays unverified. Keep
+# checking the number of attacks and don't publish a tentative row.
+sed -e 's/w2: Bu-/w2?: Bu-/' -e 's/w1: La-ngit pun/w1?: La-ngit/' \
+    "$tmp/senja.angka" > "$tmp/tentative.angka"
+status=0
+"$bin" --lyrics-check "$tmp/tentative.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+grep -Fq 'tentative.angka:7:3: bar 1, verse 2: unverified lyrics' "$tmp/diagnostic"
+grep -Fq 'tentative.angka:12:6: bar 3, verse 1: 3 sung notes, 2 slots' "$tmp/diagnostic"
+status=0
+"$proof" "$tmp/senja.angka" "$tmp/tentative.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fxq 'by bar ?✓?✓' "$tmp/report"
+grep -Fxq '  verse 2 unverified' "$tmp/report"
+grep -Fq 'verse 1  <La-ngit pun> vs <La-ngit>' "$tmp/report"
+sed 's/w2: Bu-/w2?: Bu-/' "$tmp/senja.angka" > "$tmp/guess.angka"
+status=0
+"$proof" --readings "$tmp/guess.angka" "$tmp/guess.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fxq 'by bar ?✓✓✓' "$tmp/report"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/guess.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # Keep bar positions through a gap. A tie crosses the obscured barline
 # here, so filling in a rest would break the next bar's lyric alignment.
 sed -e 's/^|: .*$/| ? |/' -e 's/^Refrein$//' -e '/^w1: Ki-ta/d' -e '/^w/s/$/ |/' \
