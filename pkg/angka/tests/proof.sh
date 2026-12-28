@@ -67,8 +67,10 @@ function notation(bar,    a,b,n,m,j) {
         return
     }
     compare("start", a[1], b[1])
-    for (j = 2; j < n || j < m; j++)
+    for (j = 2; j < n || j < m; j++) {
+        if ((bar,j) in proposed) print "  beat " (j-1) " unverified"
         compare("beat " (j-1), j < n ? a[j] : "", j < m ? b[j] : "")
+    }
     compare("end", a[n], b[m])
 }
 BEGIN {
@@ -81,7 +83,16 @@ BEGIN {
 original {
     if (/^[|]/) {
         gsub(/ +/, " ")
-        notes[file,++written[file]] = $0
+        b = ++written[file]
+        # A trailing flag on a proposed beat occupies no time. Keep
+        # every gap that stands for a digit, including (? and [1?].
+        for (j = 2; j < NF; j++) {
+            if ($j ~ /^[^?]+[?]$/ && $j != "(?") {
+                proposed[b,j] = 1
+                sub(/[?]$/, "", $j)
+            }
+        }
+        notes[file,b] = $0
     }
     next
 }
@@ -141,7 +152,7 @@ END {
         else if (unverified) print label
         else if (!music && !lyrics) { result[i] = "✓"; exact++; continue }
         else print label, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
-        if (music) {
+        if (music || unverified) {
             compare("section", section[1,i], section[2,i])
             notation(i)
         }

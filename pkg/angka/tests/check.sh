@@ -275,6 +275,33 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# A proposed beat is checked at its written duration. A matching guess
+# still costs a bar and the comparison shows the pitch of a wrong one.
+sed -e 's/\[23\]/[23]?/' -e 's/\[6\[54\]\]/[6[54^]]?/' \
+    "$tmp/senja.angka" > "$tmp/beats.angka"
+status=0
+"$bin" --lyrics-check "$tmp/beats.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'beats.angka:' "$tmp/diagnostic")" -eq 2
+grep -Fq 'beats.angka:5:9: bar 1: unverified music at beat 2' "$tmp/diagnostic"
+status=0
+"$proof" "$tmp/senja.angka" "$tmp/beats.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fxq 'by bar ??✓✓' "$tmp/report"
+test "$(grep -Fxc '  beat 2 unverified' "$tmp/report")" -eq 2
+test "$(grep -c ' vs ' "$tmp/report")" -eq 1
+grep -Fq 'beat 2  <[6[54]]> vs <[6[54^]]>' "$tmp/report"
+status=0
+"$proof" --readings "$tmp/beats.angka" "$tmp/senja.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fxq 'by bar ??✓✓' "$tmp/report"
+grep -Fq 'beat 2  <[6[54^]]> vs <[6[54]]>' "$tmp/report"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/beats.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # Keep bar positions through a gap. A tie crosses the obscured barline
 # here, so filling in a rest would break the next bar's lyric alignment.
 sed -e 's/^|: .*$/| ? |/' -e 's/^Refrein$//' -e '/^w1: Ki-ta/d' -e '/^w/s/$/ |/' \

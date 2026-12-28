@@ -116,6 +116,8 @@ When a lyric row is uncertain, put `?` after its verse number in the draft. For 
 
 Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. Each note under a slur still counts as an attack unless it continues a tie.
 
+For a tentative reading of a complete beat, append `?` to the beat. In `| 1 [23^]? 4/ 5 |`, the checker tests the two eighths as written, including their lyric slots, and reports beat 2 for review. It blocks export until you verify the reading and remove the flag. Check the proposed beat first if its ties or slurs cause errors in another bar.
+
 Use `?` for an unreadable slot in a working draft. Keep the duration lines you can see. In `[3[?2~]]` the gap covers the third sixteenth of the beat, and the final 2 still starts a tie. Use a bare `?` for an unreadable beat or `| ? |` for a whole missing bar.
 
 When just the pitch of one note is unreadable, keep any visible slur, tie or breath on the question mark. For example, `(?` starts a slur, `?)` ends one and `[6?~]` ends with a tied eighth. The checker treats these marks as a complete account of the arcs on that note. In `1~ ?~ 2` both ties are visible, so the two readable digits must agree. If you cannot see which arcs touch the note, leave the question mark bare. Every gap prevents export.
