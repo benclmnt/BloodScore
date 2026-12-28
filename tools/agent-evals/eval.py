@@ -253,13 +253,20 @@ def signature(xml):
                 written = (n.findtext("type", "quarter"), len(n.findall("dot")),
                            int(n.findtext("staff", "1")), voice, visible, small, cue, head_signature(n))
                 marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
+                # Repeated arpeggiate tags describe a single chord mark.
+                # Use the attack as the key so a different numbering or
+                # another ordering of its notes cannot change the grade.
+                for arc in n.findall("notations/arpeggiate") + n.findall("notations/non-arpeggiate"):
+                    roll = (arc.tag, arc.get("direction"), ink(arc))
+                    if attack.setdefault("roll", roll) != roll:
+                        raise ValueError("conflicting arpeggios on one chord")
                 attack["notes"].append((length, n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")),
                                         n.findtext("pitch/octave"), words, ties, beats, unit, transpose, written, marks,
                                         note_velocity(n)))
             # Simultaneous notes in separate voices do not form a written chord.
             for attack in attacks:
                 rows.append((p, m, attack["start"], attack["stemless"], attack["color"],
-                             attack["ornaments"], sorted(attack["notes"], key=str)))
+                             attack["ornaments"], attack.get("roll"), sorted(attack["notes"], key=str)))
         if spans:
             raise ValueError(f"unpaired {next(iter(spans))[0]} endpoint")
         # A key can change under a sustained note. Measure the actual
@@ -769,6 +776,44 @@ def save_line(binary, base, xml, plain):
     subprocess.run([binary, "--diff", source, saved], check=True)
     assert check([saved], [xml], binary) and not check([saved], [plain], binary), base.name
     return saved
+
+
+def check_rolls(args, folder):
+    plain = score((("Piano", "C4+E4+G4 G4 F4 E4 D4 E4 D4 C4"),))
+    variants = [signature(plain)]
+    images = set()
+    for name in ("arp", "arp-up", "arp-down", "non-arp"):
+        root = ET.fromstring(plain)
+        for i, note in enumerate(root.findall(".//note")[:3]):
+            if name == "non-arp" and i == 1:
+                continue
+            group = ET.SubElement(note, "notations")
+            if name == "non-arp":
+                ET.SubElement(group, "non-arpeggiate", type="top" if i else "bottom", number="7")
+            else:
+                mark = ET.SubElement(group, "arpeggiate", number="7")
+                if name != "arp":
+                    mark.set("direction", name[4:])
+        xml = ET.tostring(root)
+        candidate = signature(xml)
+        assert candidate not in variants, name
+        variants.append(candidate)
+        if not args.skill:
+            continue
+        base = folder / name
+        saved = save_line(args.binary, base, xml, plain)
+        source = base.with_suffix(".musicxml")
+        assert playback(args.binary, saved) == playback(args.binary, source), name
+        image = crop(args.binary, saved)
+        assert image == crop(args.binary, source) and image not in images, name
+        images.add(image)
+    if args.skill:
+        base = folder / "arp-up"
+        check_melody_repair(args.binary, base, ("@arp-up", "@arp-up@arp-down"), "Keep just one",
+                            ("@arp-up@arp-down", "@arp-up"))
+        repaired = base.with_suffix(".repaired.mscz")
+        assert crop(args.binary, repaired) == base.with_suffix(".png").read_bytes()
+        assert playback(args.binary, repaired) == base.with_suffix(".mid").read_bytes()
 
 
 def check_glissandi(args, folder):
@@ -1302,6 +1347,7 @@ def trial(args, name, prompt, source, answers, image):
             check_hairpins(args, folder, answers[0])
             check_pedals(args, folder, answers[0])
             check_glissandi(args, folder)
+            check_rolls(args, folder)
             for mark in ("slur", "trill-line"):
                 check_spans(args, folder, answers[0], mark)
             check_lyric_styles(args, folder, answers[0])

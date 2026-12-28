@@ -133,6 +133,8 @@ For a hairpin, put `@cresc` or `@dim` on the first event and `@end-hairpin` on t
 
 Use `@cresc-above` or `@dim-above` for a wedge above the staff. For a single event, use `G4/2@dim@end-hairpin`. A clipped view reports both endpoints, for example `hairpin @cresc staff 1 voice 1 from bar 1 beat 2 until bar 2 beat 4`. The last address is where the wedge stops. Include both bars for the editable pair. Keep overlapping lines, custom labels and lines that end inside a note in the original project.
 
+Mark a rolled chord once, as in `C4+E4+G4/2@arp`. Add an arrow with `@arp-up` or `@arp-down`. Use `@non-arp` for the bracket. Native projects can also show straight arrows with `@arp-up-straight` or `@arp-down-straight`. A mark that spans voices has a read-only `@span` annotation. Keep it in the original project.
+
 For a glissando, name the starting pitch and its destination in the **next event of the same voice**. In the first bar the line connects only the bottom two notes. In the second a wavy line carries the label “gliss.”.
 
     part Piano
