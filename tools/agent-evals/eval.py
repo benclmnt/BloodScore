@@ -139,6 +139,9 @@ def signature(xml):
                     # Studio anchors printed marks at tick + offset. A sound
                     # child may have a separate offset of its own.
                     anchor = at + Fraction(n.findtext("offset", "0")) / div
+                    for mark in n.findall("direction-type/metronome"):
+                        rows.append(("metronome", p, m, anchor, mark.get("parentheses", "no"),
+                                     tuple((x.tag, (x.text or "").strip()) for x in mark)))
                     for dynamics in n.findall("direction-type/dynamics"):
                         rows.append(("dynamics", p, m, anchor, dynamics.get("print-object", "yes"),
                                      tuple((mark.tag, mark.text) for mark in dynamics)))
@@ -238,8 +241,8 @@ def signature(xml):
             if fifths != previous:
                 rows.append(("key", p, when, fifths))
                 previous = fifths
-    # Drafts spell out the default quarter = 120. Multiple staves may
-    # repeat the same direction. Compare only actual changes in playback.
+    # A printed default changes the page but leaves playback alone.
+    # Multiple staves can supply the same playback direction.
     previous = 120
     for when, bpm in sorted(tempos.items()):
         if bpm != previous:
@@ -838,7 +841,7 @@ def check_dynamics(args, folder):
 
 
 def check_changes(binary, folder, name, source):
-    """Change only playback or one key and grade the exported project."""
+    """Change one tempo marking or key and grade the exported project."""
     bar = '<measure number="2">'
     key = "<attributes><key><fifths>-2</fifths></key></attributes>"
     tempo = ('<direction><direction-type><metronome><beat-unit>quarter</beat-unit>'
@@ -851,6 +854,7 @@ def check_changes(binary, folder, name, source):
         changes = [
             ("key", "key -2", source.replace(bar, bar + key)),
             ("tempo", "tempo 84", source.replace(bar, bar + tempo)),
+            ("printed", "tempo 120", source.replace(bar, bar + tempo.replace("84", "120"))),
             ("late", "tempo 84 beat 3", source.replace(bar, bar + late)),
             ("fraction", "tempo 120.25 beat 3", source.replace(bar, bar + late.replace("84", "120.25"))),
             ("middle", "key -2 beat 3", source.replace(bar, bar +
@@ -969,6 +973,7 @@ def trial(args, name, prompt, source, answers, image):
                 converted = folder / "first1.mscz"
                 shutil.copyfile(folder / "out1.mscz", converted)
                 for changed, expected in (
+                    (original.replace("tempo default", "tempo 120"), "+ bar 1: tempo 120"),
                     (original.replace("G4/4", "A4/4", 1), "+ 1.1.1 E4/4 A4/4"),
                     (original.replace("2.1.1 ", "key -2 beat 3\n2.1.1 "), "+ bar 2: key -2 beat 3"),
                     (original.replace("1.1.1 ", "1.1.1 |: ").replace("D4/4 C4/4", "D4/4 C4/4 :|"), "+ 1.1.1 |:"),

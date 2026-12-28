@@ -32,6 +32,8 @@ Save the following example as wind.bstext.
 
 Give the meter, key signature in fifths (negative for flats), and quarter notes per minute. Each part line starts one staff. For two-staff SATB use SA and TB with rows 1.1.1, 1.1.2, 1.2.1 and 1.2.2 in that order. Repeat for each bar. Each present voice fills its bar, including rests.
 
+When the page has no opening tempo mark, omit the tempo line or write `tempo default`. Playback starts at 120 BPM. Use `tempo 120` only when the page actually shows that mark. To print it first on beat 3, use `tempo 120 beat 3`.
+
 Put changes before the first row of the affected bar, one per line. `meter 3/4`, `key -2` and `tempo 84` apply to all staves from beat 1. A common key resets all staff keys. Put overrides like `key 1 staff 2` after it. Use `key 1 staff 2 beat 3` for a mid-bar change on one staff or `tempo 84.5 beat 3` for a tempo change on all staves. Count beats in units of the meter denominator. List keys in increasing beat order, then tempos in increasing beat order. Use 5 to 999 BPM with up to four decimal places. Keep any fifth decimal shown by `--text`. Diff labels changes by bar. Gradual changes can appear as steps.
 
 - Write explicit accidentals even in key. F#4/8. is a dotted eighth, Bb3/2 a half. Use C4+E4/4 for a chord. Append @accent, @staccato, @tenuto or @staccatissimo. Repeat |: and :| on all rows of the repeated boundary bars.
