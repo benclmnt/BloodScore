@@ -50,7 +50,7 @@ V    Burung kecil terbang
 | `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
 | `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. A slurred group takes one slot. Use `_` for an extra hold outside the slur. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
-| `Fine`, `D.C. al Fine` | A refrain printed first: write `Fine` after the lyric rows of its last bar, then the verse, then `D.C. al Fine` after the lyric rows of the last bar to return to the start. `Refrein` may label the first bar. The score gets MuseScore's Fine marker and D.C. al Fine jump. |
+| `Fine`, `D.C. al Fine` | A refrain printed first: write `Fine` after the lyric rows of its last bar, then the verse, then `D.C. al Fine` after the lyric rows of the last bar to return to the start. `Refrein` may label the first bar. The score gets MuseScore's Fine marker and D.C. al Fine jump. In notasi angka, a double bar marks Fine unless the score specifies its own barline. |
 
 ### One syllable on several notes
 
