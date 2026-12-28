@@ -26,10 +26,122 @@ priv fn save_import(d: ms_score.Doc, path: str, check: (ms_score.Score) -> str) 
     let outcome = place.save(.Whole(d), data, []) ?? return "write failed"
     match outcome {
         .Written { bad } => if !bad.is_empty() { return "invalid measure" }
-        .Refused { loss, .. } => return "refused ${loss.text}"
+        .Refused { loss, .. } => {
+            if !loss.bad.is_empty() { return "refused ${loss.bad[0].text()}" }
+            return if loss.text.is_empty() { "refused native save" } else { "refused ${loss.text}" }
+        }
         .NoRoom | .NoBackup => return "destination unavailable"
     }
     let bytes = bscore.read_file(path) ?? return "missing file"
     let back = bscore.read_document(path, move bytes, bscore.OpenParams {}) ?? return "read failed"
     check(back.scores[0])
+}
+
+// Compare the first import, not a normalized native baseline. Keep
+// sounding note lengths as well as written chord/rest durations and
+// tuplet ratios: the same total bar length can hide moved attacks.
+priv fn import_beats(s: ms_score.Score) -> Vec<ms_edit.Content> {
+    let beats = Vec.with_capacity<ms_edit.Content>(s.notes.len() + s.chord_rests.len() + s.measures.len())
+    let groups: Set<ms_score.ItemId> = Set.new()
+    for i in 1..s.items.len() {
+        let id = ms_score.ItemId.of(i)
+        let kind = s.kind(id)
+        if !(kind is .Measure || kind.is_chord_rest()) || !s.alive(id) { continue }
+        let m = s.measure_of(id)
+        if m.ok() && s.measure(m).mmrest_count > 0 { continue }
+        let at = s.tick(id)
+        if kind is .Measure {
+            let bar = s.measure(id)
+            beats.push(ms_edit.Content { score: 0, kind, at, track: 0, length: bar.ticks, meter: bar.timesig })
+            continue
+        }
+        // MSCX fills unwritten secondary-voice silence with gap rests.
+        if kind is .Rest && s.voice(id) != 0 && s.get_bool(id, .Gap) { continue }
+        let track = s.item(id).track
+        let cr = s.chord_rest(id)
+        let group = cr.tuplet
+        while group.ok() && groups.insert(group) {
+            let t = s.tuplet(group)
+            beats.push(ms_edit.Content { score: 0, kind: .Tuplet, track, at: t.tick, length: t.ticks, meter: t.ratio })
+            group = t.tuplet
+        }
+        let slot = if cr.grace is .Normal { 0 } else { s.grace_index(id) + 1 }
+        let row = ms_edit.Content { score: 0, kind, at, track, length: s.actual_ticks(id), meter: cr.ticks,
+            value: (slot.to_u64() << 32) | cr.grace.index() }
+        beats.push(row)
+        if kind is .Chord {
+            let note = s.first_child(id)
+            for _ in 0..cr.notes {
+                beats.push(ms_edit.Content { kind: .Note, pitch: s.note(note).pitch, ..row })
+                note = s.next(note)
+            }
+        }
+    }
+    beats.sort()
+    beats
+}
+
+priv fn check_archive(d: ms_score.Doc, path: str) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    for fault in d.scores[0].faults() { return "import ${fault.text()}" }
+    let before = import_beats(d.scores[0])
+    save_import(d, path) { back =>
+        for fault in back.faults() { return "reopen ${fault.text()}" }
+        let bad = ms_edit.check(before, import_beats(back), ms_edit.Contract { action: "reopen" })
+        if bad.is_empty() { return "" }
+        let r = bad[0].row
+        "${bad[0].message()} length ${r.length.num}/${r.length.den}, written ${r.meter.num}/${r.meter.den}"
+    }
+}
+
+// Do not use open_score here. It filters out exactly the overfull and
+// incomplete measures this sweep is meant to catch. Some reference
+// cases are intentionally unreadable; report refusals separately.
+fn check_imports(paths: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    let dir = std.r#test.TempDir.with_prefix("edittest-archives") ?? return 2
+    defer dir.close_quiet()
+    let status: u8 = 0
+    for i in 0..paths.len() {
+        let path = paths[i]
+        say("IMPORT $path")
+        let bytes = bscore.read_file(path) ?? { say("FAIL $path input unavailable"); status = 1; continue }
+        let project = bscore.read_project(path, move bytes, bscore.OpenParams { telling: .Lines }) ?? { say("REFUSED $path"); continue }
+        let detail = check_archive(ms_score.Doc.new(move project.score), std.path.join(dir.path(), "save-$i.mscz"))
+        if detail.is_empty() { say("PASS $path") }
+        else { say("FAIL $path $detail"); status = 1 }
+    }
+    status
+}
+
+test "equal bar totals do not hide an attack on the wrong beat after import" {
+    provide { std.sys.Host } { provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+        let source = hairpin_source(0)
+        let shifted = source.replace("pname='c' oct='4' dur='2'/>", "pname='c' oct='4' dur='4'/>")
+            .replace("pname='d' oct='4' dur='2'/>", "pname='d' oct='4' dur='2' dots='1'/>")
+        let a = bscore.read_document("a.mei", std.bytes.of_str(source), bscore.OpenParams {})?
+        let b = bscore.read_document("b.mei", std.bytes.of_str(shifted), bscore.OpenParams {})?
+        assert a.scores[0].end_tick() == b.scores[0].end_tick()
+        let bad = ms_edit.check(import_beats(a.scores[0]), import_beats(b.scores[0]), ms_edit.Contract { action: "reopen" })
+        assert bad.any { v => v.row.kind is .Note && v.row.pitch == 62 && v.added && v.row.at == ms_score.Fraction.new(1, 4) }
+    } }
+}
+
+test "MEI imports tell the location and value of each changed accidental before a native save" {
+    provide { std.sys.Host } { provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+        let dir = std.r#test.TempDir.with_prefix("edittest-mei")?
+        defer dir.close_quiet()
+        for (sign, expected) in [("s", 63i32), ("f", 61), ("1qs", 62), ("1qf", 62)] {
+            let source = hairpin_source(0).replace("pname='d' oct='4' dur='2'/>", "pname='d' oct='4' dur='2'>\n<accid accid='$sign'/></note>")
+            let path = "quarter.mei"
+            let p = bscore.read_project(path, std.bytes.of_str(source), bscore.OpenParams {})?
+            assert p.score.notes[1].pitch == expected
+            if expected == 62 {
+                assert p.import_problems.len() == 1
+                let problem = p.import_problems[0]
+                assert problem.line == 2 && problem.column == 1 && problem.message.contains(sign) && problem.message.contains("natural")
+                let edit = try bscore.read_project(path, std.bytes.of_str(source), bscore.OpenParams { xml_review: .Edit })
+                assert edit is .Err(.EditRefused)
+            } else { assert p.import_problems.is_empty() }
+            assert check_archive(ms_score.Doc.new(move p.score), std.path.join(dir.path(), "$sign.mscz")).is_empty()
+        }
+    } }
 }

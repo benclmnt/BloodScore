@@ -8,6 +8,8 @@ It never saves over a seed.
 ```sh
 tools/edittest.sh --regress
 tools/edittest.sh --regress --midi
+tools/edittest.sh --imports
+tools/edittest.sh --imports gp gpx mei
 tools/edittest.sh --seconds 120 42 100
 tools/edittest.sh --about selection 7 8 path/to/score.mscz
 blood run edittest.main -- 42 3 --about trim path/to/score.mscx
@@ -49,6 +51,16 @@ remaining attack in the score and its part. For focused runs use
 A `chord-action` step names a track, a whole-note fraction from the
 start of the score and an action. Insert `range` before the action to
 select the duration of that chord across all staves.
+
+`--imports` checks the first native save of every foreign fixture under
+`src/src/importexport`. Pass extensions or individual paths to narrow the
+run. It reports unreadable inputs separately. Each accepted import must
+have valid measures, pass the verified MSCZ writer and reopen with the
+same bars, tuplets, voices, written durations and sounding beats, down to
+the pitches and order of grace notes. Only unwritten gap rests in secondary
+voices are ignored. Input diagnostics go to stderr. Nightly also checks
+that unsupported MEI accidentals which became naturals report the source
+position and changed value and cannot enter a silent agent edit.
 
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
