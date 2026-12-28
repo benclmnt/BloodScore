@@ -129,8 +129,20 @@ original {
     row[file,b,verse] = substr($0, length($1) + 2)
     next
 }
-/^V / { stanzas[file,++lines[file]] = $0; next }
-NF { header[file] = header[file] $0 "\n" }
+/^V[?]? / {
+    i = ++lines[file]
+    if (sub(/^V[?] /, "V ")) pending_stanza[i] = 1
+    stanzas[file,i] = $0
+    next
+}
+NF {
+    i = ++headings[file]
+    if (/^(Nomor|Judul|Kredit)[?] /) {
+        pending_header[i] = 1
+        sub(/[?] /, " ")
+    }
+    header[file,i] = $0
+}
 END {
     for (i = 1; i <= 2; i++) {
         if (!bars[i] || written[i] != bars[i]) { print "cannot match written bars in reading", i; exit 2 }
@@ -164,20 +176,24 @@ END {
     if (!readings && bars[2] > bars[1]) print bars[2]-bars[1], "extra bars"
     stanzas_total = readings && lines[2] > lines[1] ? lines[2] : lines[1]
     for (i = 1; i <= stanzas_total; i++) {
-        if (stanzas[1,i] == stanzas[2,i]) matched++
-        else compare("stanza line " i, stanzas[1,i], stanzas[2,i])
+        if (i in pending_stanza) print "stanza line " i " unverified"
+        else if (stanzas[1,i] == stanzas[2,i]) matched++
+        compare("stanza line " i, stanzas[1,i], stanzas[2,i])
     }
     if (!readings && lines[2] > lines[1]) print lines[2]-lines[1], "extra stanza lines"
-    same = header[1] == header[2]
-    if (!same) {
-        n = split(header[1], left, "\n")
-        m = split(header[2], right, "\n")
-        for (i = 1; i <= n || i <= m; i++) compare("header line " i, left[i], right[i])
+    same = 1
+    for (i = 1; i <= headings[1] || i <= headings[2]; i++) {
+        if (i in pending_header) {
+            print "header line " i " unverified"
+            pending = 1
+        }
+        if (header[1,i] != header[2,i]) same = 0
+        compare("header line " i, header[1,i], header[2,i])
     }
     printf "by bar "
     for (i = 1; i <= total; i++) printf "%s", result[i]
     print ""
-    printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, total, same ? "exact" : "differs", matched, stanzas_total
+    printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, total, pending ? "unverified" : (same ? "exact" : "differs"), matched, stanzas_total
     if (status) exit status
     exit !(same && exact+0 == bars[1] && bars[1] == bars[2] && matched+0 == lines[1]+0 && lines[1]+0 == lines[2]+0)
 }' file=1 original=1 "$tmp/first.angka" original=0 "$key" \

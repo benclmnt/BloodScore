@@ -114,6 +114,8 @@ For an `.angka` draft, the checker reports misaligned rows in source order. If s
 
 When a lyric row is uncertain, put `?` after its verse number in the draft. For example, `w2?: Pa-gi _` flags verse 2 for review while checking the proposed three slots against the music. The flag blocks export of the entire draft. Check the words, joins and holds against the page before changing the prefix back to `w2:`. A question mark **in the words** is ordinary printed punctuation and can be exported.
 
+For a doubtful number, title, credit or plain stanza line, put the flag on its label (`Nomor?`, `Judul?`, `Kredit?` or `V?`). For example, `V?    Di mana?` keeps a proposed reading of an indented line while you check the rest of the page. After verifying the line, remove only the first question mark. The final question mark prints as written. Each flagged line blocks export.
+
 Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. Each note under a slur still counts as an attack unless it continues a tie.
 
 For a tentative reading of a complete beat, append `?` to the beat. In `| 1 [23^]? 4/ 5 |`, the checker tests the two eighths as written, including their lyric slots, and reports beat 2 for review. It blocks export until you verify the reading and remove the flag. Check the proposed beat first if its ties or slurs cause errors in another bar.

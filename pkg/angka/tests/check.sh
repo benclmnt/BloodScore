@@ -249,6 +249,25 @@ grep -q 'bar 4 unverified' "$tmp/report"
 grep -Fxq 'by bar ××✓?✓✓' "$tmp/report"
 grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
 
+# A doubtful credit and stanza ending leave all bars available
+# for comparison, including when both readers guessed identically.
+sed -e 's/^Kredit /Kredit? /' -e 's/^V    /V?    /' "$tmp/pagi.angka" > "$tmp/text.angka"
+status=0
+"$proof" "$tmp/pagi.angka" "$tmp/text.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'second.angka:5:7: unverified Kredit text' "$tmp/diagnostic"
+grep -Fxq 'header line 5 unverified' "$tmp/report"
+grep -Fxq 'stanza line 2 unverified' "$tmp/report"
+grep -Fxq 'bars 6/6, header unverified, stanza lines 1/2' "$tmp/report"
+if grep -Fq ' vs ' "$tmp/report"; then exit 1; fi
+sed -e 's/vokal/suara/' -e 's/terbang/terbang!/' "$tmp/text.angka" > "$tmp/other.angka"
+status=0
+"$proof" --readings "$tmp/text.angka" "$tmp/other.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'header line 5  <Kredit Latihan vokal> vs <Kredit Latihan suara>' "$tmp/report"
+grep -Fq 'stanza line 2  <V    Burung kecil terbang> vs <V    Burung kecil terbang!>' "$tmp/report"
+grep -Fxq 'bars 6/6, header unverified, stanza lines 1/2' "$tmp/report"
+
 # A plausible word or even an exact guess stays unverified. Keep
 # checking the number of attacks and don't publish a tentative row.
 sed -e 's/w2: Bu-/w2?: Bu-/' -e 's/w1: La-ngit pun/w1?: La-ngit/' \

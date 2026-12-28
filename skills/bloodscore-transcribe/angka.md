@@ -84,7 +84,9 @@ Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a
 
 For a long tie, count the continuation marks on each side of the barline. In `| 1 2 3~ . | 3' . . . |`, the 3 lasts six beats. Write the tie and breath on their digits even when the printed breath comes after the last dot. The second bar takes no lyric row. A bar of four zeros also takes no row. If only the outer zeros are visible, keep the middle beats unknown until you can check them.
 
-Check above each closing repeat for a breath. The two repeat dots sit beside the barline at digit height. A comma higher up, just before the barline, belongs to the last note. In `[61'] :|` write it inside the brackets. After a retake, check the unobscured ends of the system again too.
+Scan above every barline for a breath, including single lines in the middle of a system. Follow the curve of the page. A comma just before a barline can sit much higher than the last digit. At a closing repeat, the two repeat dots sit beside the barline at digit height. In `[61'] :|` write the breath inside the brackets. After a retake, check the unobscured ends of the system again too.
+
+Read each lyric row as whole words across barlines before grading. If a word looks odd, check the letter shapes against the page. For example, `ber-la-han` and `per-la-han` take the same three slots. Look for the stem above or below the line before choosing. Keep the printed spelling even if it is unfamiliar.
 
 Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
 
@@ -99,6 +101,8 @@ Each difference shows the two readings in order. A beat includes its whole subdi
 If either draft fails to import, `--readings` compares the written rows and returns 40. A gap on either side leaves the bar unverified, even if both readers missed the same mark. List uncertain guesses from both readings after the filenames. Check the bar inventory before interpreting the counts. A missing row of music shifts every later comparison.
 
 Finish with a full-page proof. A crop around the music and stanzas can leave the credits outside the review. Enlarge the credit separately and copy it again with the draft hidden. Compare the two readings, especially similar openings such as *Lagu dan* and *Syair dan*. Recheck standalone verses and credits character by character, including initials, years and cross-references. Follow a wrapped credit to its last line, even if only the reference number appears there. Keep the entire credit on one `Kredit` line in the transcription. Check the first and last words of the title and credit again on the exported page. Correct the text, rerender and repeat until each readable mark agrees.
+
+Keep doubtful text outside the music in the draft too. Flag the label of each affected line, for example `Kredit? Lagu dan nada` or `V?    Di mana?`. Use `Nomor?` and `Judul?` for the hymn number and title. Preserve indentation and punctuation. The flags block export while allowing lyric checks. Verify each line separately before removing the flag.
 
 Report exact bars divided by total bars, before and after correction. An uncertain mark makes its bar unverified. List each remaining discrepancy and whether glare, curvature, small print or something else obscured the evidence. Score headers and stanza lines separately. Deliver the checked text and requested outputs. A round trip checks the encoding. Only comparison with the source checks the transcription.
 
@@ -172,4 +176,4 @@ Read the differences under each `unverified` bar too. For example, glare over on
 
 The `by bar` line gives one mark per bar in order, starting with the pickup if present. A ✓ means a match, × a difference or missing bar, and ? an unverified bar. A flagged beat such as `[26_]?` or a flagged verse such as `w2?:` automatically marks its bar unverified, even if the reading matches. With `--readings`, ✓ only means the drafts agree. When grading, the line follows the answer key and the report lists extra bars separately.
 
-The report counts the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. Keep digital render checks separate from camera trials.
+The report counts the header and unaligned stanza lines separately. A flag on a heading leaves the header unverified. A flag on a stanza line withholds credit for just that line. The report still shows differences between proposed readings. Any difference, extra material or uncertainty fails the check. Keep digital render checks separate from camera trials.
