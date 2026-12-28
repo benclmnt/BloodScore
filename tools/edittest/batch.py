@@ -20,7 +20,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from findings import Finding, Reports, edit_finding
+from findings import Finding, Reports, checked_regression, edit_finding
 
 ROOT = HERE.parents[1]
 REF = Path(os.environ["REFERENCE"])
@@ -248,6 +248,8 @@ def main():
     parser.add_argument("--step", type=int, default=30)
     parser.add_argument("--about")
     parser.add_argument("--midi", action="store_true", help="compare note-on ticks with Studio after relevant edits")
+    parser.add_argument("--local-regressions", action="store_true",
+                        help="keep verified edit findings locally, or include those cases in --regress")
     parser.add_argument("--file", action="store_true",
                         help="file verified findings as public GitHub issues")
     parser.add_argument("seed", type=int, nargs="?")
@@ -256,7 +258,7 @@ def main():
     opts = parser.parse_intermixed_args()
     if min(opts.seconds, opts.step, opts.count) < 1:
         parser.error("budgets and count must be positive")
-    reports = Reports(opts.file)
+    reports = Reports(opts.file, OUT / "regressions" if opts.local_regressions else None)
     if opts.midi and (opts.layout or opts.layout_replay or opts.lyric_corpus):
         parser.error("--midi applies to edit and regression batches")
     if opts.layout or opts.layout_replay:
@@ -282,6 +284,14 @@ def main():
 def edits(opts, deadline, reports, midi=None):
     if opts.regress:
         status = 0
+        if reports.regressions:
+            for folder in sorted(reports.regressions.glob("edittest-*")):
+                item = checked_regression(folder)
+                print("REGRESS", folder.name, item.detail, flush=True)
+                status = max(status, watch(["--replay", item.script, item.score], deadline, opts.step, reports,
+                                           folder.name, item.score, midi / folder.name if midi else None))
+                if status == 124:
+                    return status
         directory = HERE / "regress"
         for index, line in enumerate((directory / "cases").read_text().splitlines(), 1):
             if not line or line.startswith("#"):

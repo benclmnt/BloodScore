@@ -149,8 +149,8 @@ def stages(args):
     yield "hymns", [ROOT / "tools/edittest.sh", "--check-hymns"]
     yield "imports", [ROOT / "tools/edittest.sh", "--imports", "--seconds", str(args.seconds)]
     yield "properties", [ROOT / "tools/edittest.sh", "--properties", "--seconds", str(args.seconds)]
-    yield "regress", [*runner, "--midi", "--regress"]
-    yield "edit", [*runner, "--midi", *sample]
+    yield "regress", [*runner, "--midi", "--local-regressions", "--regress"]
+    yield "edit", [*runner, "--midi", "--local-regressions", *sample]
     yield "layout", [*runner, "--layout", *sample]
 
 

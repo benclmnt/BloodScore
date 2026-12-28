@@ -729,6 +729,17 @@ arpeggios and brackets must retain the surviving endpoint chords and
 the corresponding span in the master and its part after deletion or
 a triplet, undo, redo and archive reopen.
 
+Nightly edit batches use `--local-regressions`. As soon as the driver
+verifies a data-loss or contract finding, the runner copies its reduced
+score, script and report to `out/edittest/regressions/`, independently of
+the reusable seed directory. Publication is atomic and the runner checks
+the saved case immediately. Identical cases share a directory; different
+scripts remain separate even when they would file the same issue. Replay
+these cases before the committed ones with `tools/edittest.sh --regress
+--local-regressions`, as the next nightly does. A changed or incomplete
+case fails the run. These files stay local: review them before moving a
+shareable regression into `tools/edittest/regress/`. No issue is filed.
+
 Single-selection bar line tests use palette and paste on each note and
 rest of a mixed-duration measure, on one staff and on either of two
 independent staves. The drawing must put a double stroke after the

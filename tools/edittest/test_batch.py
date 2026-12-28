@@ -259,6 +259,9 @@ fn next() { pick(ix.to_u16()) }
         self.assertIn("--regress", regress)
         self.assertIn("--midi", regress)
         self.assertIn("--midi", edit)
+        self.assertIn("--local-regressions", regress)
+        self.assertIn("--local-regressions", edit)
+        self.assertNotIn("--file", edit)
         self.assertNotIn("--midi", layout)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
@@ -473,6 +476,44 @@ fn next() { pick(ix.to_u16()) }
         self.assertFalse(self.issues())
         self.assertFalse((batch.OUT / "filed").exists())
         self.assertIn("DATA LOSS", out.getvalue())
+
+    def test_nightly_contract_failure_is_a_replay_before_the_seed_can_be_reused(self):
+        script = self.case / "repro.edit"
+        script.write_text("case add-linked-staff\n")
+        runner = batch.OUT / "driver"
+        runner.write_text("#!/bin/sh\necho 'RUN 1-0 source.mscx'\necho 'STEP case add-linked-staff'\n"
+                          "echo 'FAIL add-linked-staff lost BracketItem'\necho 'REPRO 1-0'\nexit 1\n")
+        runner.chmod(0o700)
+        self.finding("add-linked-staff lost BracketItem", action="add-linked-staff")
+        root = batch.OUT / "regressions"
+        args = ["batch", "--local-regressions", "1", "1", str(self.score)]
+        with patch.object(batch, "DRIVER", runner), patch.object(sys, "argv", args):
+            self.assertEqual(batch.main(), 1)
+            self.assertEqual(batch.main(), 1)
+        [folder] = root.iterdir()
+        self.assertFalse(self.issues())
+        self.score.write_text("different score")
+        script.write_text("case undo\n")
+        self.assertEqual((folder / "score.mscx").read_text(), "seed")
+        self.assertEqual((folder / "repro.edit").read_text(), "case add-linked-staff\n")
+        with patch.object(sys, "argv", ["batch", "--local-regressions", "--regress"]), \
+                patch.object(batch, "watch", return_value=124) as replay:
+            self.assertEqual(batch.main(), 124)
+            self.assertEqual(replay.call_args.args[0], ["--replay", folder / "repro.edit", folder / "score.mscx"])
+            (folder / "repro.edit").write_text("case undo\n")
+            with self.assertRaisesRegex(ValueError, "changed edit regression"):
+                batch.main()
+
+    def test_local_cases_distinguish_scripts_even_when_issue_keys_match(self):
+        root = batch.OUT / "regressions"
+        reports = Reports(regressions=root)
+        reports.add(self.finding("reopen lost Rest", False))
+        self.assertFalse(root.exists())
+        reports.add(self.finding("reopen lost Rest"))
+        (self.case / "repro.edit").write_text("case add-staff\ncase undo\n")
+        reports.add(self.finding("reopen lost Rest"))
+        self.assertEqual(len(list(root.iterdir())), 2)
+        self.assertEqual(len(reports.seen), 1)
 
     def test_stale_rest_distinguishes_editor_from_save(self):
         for phase, owner in (("edit", 8), ("reopen", 2)):

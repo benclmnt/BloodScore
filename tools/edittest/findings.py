@@ -60,6 +60,28 @@ class Finding:
             shutil.copyfile(self.script, case / self.script.name)
         return case
 
+    def regression_key(self):
+        # Different scripts can trigger the same check on the same score.
+        script = sha256(self.script.read_bytes()).hexdigest()[:16]
+        return f"{self.fingerprint()}-{script}"
+
+    def keep(self, root):
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / self.regression_key()
+        if not target.exists():
+            # A stopped run must never leave a half-written regression.
+            with tempfile.TemporaryDirectory(dir=root) as scratch:
+                case = Path(scratch) / "case"
+                case.mkdir()
+                shutil.copyfile(self.score, case / self.score.name)
+                shutil.copyfile(self.script, case / self.script.name)
+                report = (self.score.parent / "report.txt").read_text().splitlines()
+                report[-1] = self.replay(target)
+                (case / "report.txt").write_text("\n".join(report) + "\n")
+                case.rename(target)
+        checked_regression(target)
+        print(f"REGRESSION {target.name} {self.replay(target)}", flush=True)
+
     def issue(self, case):
         data_loss = self.category == "DATA LOSS"
         labels, expected = {
@@ -107,14 +129,24 @@ def edit_finding(folder):
     return Finding(owner, "DATA LOSS", key, message, source, score, script)
 
 
+def checked_regression(folder):
+    item = edit_finding(folder)
+    if not item or item.regression_key() != folder.name:
+        raise ValueError(f"Incomplete or changed edit regression: {folder}")
+    return item
+
+
 class Reports:
-    def __init__(self, file=False):
+    def __init__(self, file=False, regressions=None):
         self.file = file
+        self.regressions = regressions
         self.seen = set()
 
     def add(self, finding):
         if not finding:
             return
+        if self.regressions and finding.category == "DATA LOSS":
+            finding.keep(self.regressions)
         key = finding.fingerprint()
         if key in self.seen:
             return
