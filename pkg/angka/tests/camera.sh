@@ -17,7 +17,7 @@ drafts=
 # Keep the mixed deck stable for replay. Run targeted controls
 # separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs"
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs|short-rests"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -309,6 +309,23 @@ exercise() {
         if (k==7) quick=a " [[" b c "].]"
         return pick("1 2")==1 ? slow " " quick : quick " " slow
     }
+    # Two beats each split between a note and a rest. Moving the dot
+    # or reversing the order changes the silence but not the words.
+    function short_rests(    at,k,a,b,shape,row) {
+        at=pick("12 13 14 23 24 34")
+        for (k=1; k<=4; k++) {
+            if (k>1) row=row " "
+            a=d()
+            if (!index(at,k)) { row=row a; continue }
+            b="0"
+            if (pick("1 2")==1) { b=a; a="0" }
+            shape=pick("1 2 3")
+            if (shape==1) row=row "[" a b "]"
+            if (shape==2) row=row "[[" a b "].]"
+            if (shape==3) row=row "[" a "[." b "]]"
+        }
+        return row
+    }
     # Keep four attacks whether a fermata belongs to a rest, a note,
     # both or neither. Check its dot against octave dots on the pair.
     function fermatas(    a,b,c,e,r,k) {
@@ -378,7 +395,7 @@ exercise() {
         if (profile=="two-slurs") {
             aligned=2
             two_slurs()
-        } else if (profile~/^(unison|strokes|syncopation|fermatas)$/) {
+        } else if (profile~/^(unison|strokes|syncopation|short-rests|fermatas)$/) {
             for (j=1; j<=8; j++) slots[j]=4
         } else if (profile=="octaves") {
             split("6 2 6 2 6 2 6 2", slots, " ")
@@ -406,6 +423,7 @@ exercise() {
             else if (profile=="fermatas") row=fermatas()
             else if (profile=="strokes") row=strokes()
             else if (profile=="syncopation") row=syncopation()
+            else if (profile=="short-rests") row=short_rests()
             else if (profile=="octaves") row=octaves(j)
             else if (profile=="two-slurs" || (profile!="hymnal" && j>1 && j<8)) row=sung(j)
             else {
@@ -595,15 +613,16 @@ for condition in clean glare curved small; do
         "$bin" --lyrics-check "$source" > "$base.chart"
         "$bin" --lyrics-check "$base-print.mscx" > "$base-print.chart"
         cmp "$base.chart" "$base-print.chart"
-        if [[ -z $drafts && $profile == syncopation ]]; then
+        if [[ -z $drafts && ( $profile == syncopation || $profile == short-rests ) ]]; then
             # The chart is identical for every rhythm on these four
-            # digits. Check the attacks of the print score against the
+            # pitches. Check every onset (including rests) against the
             # proof scan in sixteenths (125 ms at the default tempo).
             "$bin" -o "$base.spos" "$base-print.mscx"
             pkg/angka/tests/proof.sh --rhythm jianpu "$input" | awk '
             BEGIN { len["x"]=4; len["x1"]=2; len["x1."]=3; len["x2"]=1; len["-"]=4 }
             {
                 for (i=2; i<=NF; i++) {
+                    sub(/^r/, "x", $i)
                     if (!($i in len)) exit 1
                     if ($i!="-") print at*125
                     at+=len[$i]

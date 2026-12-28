@@ -25,6 +25,8 @@ To practice deciding whether the refrain can stand alone, run `pkg/angka/tests/c
 
 For rhythms that all pass the same lyric check, run `pkg/angka/tests/camera.sh --pdf-sheet out/offbeat 5281731 syncopation` with a fresh seed. Each bar has four attacks. Hide the words and [trace the lines and dots](angka-proof.md#duration-lines-and-continuations). In particular, distinguish `[[45].] 3` from `[4[.5]] 3` and `[45] [.3]`. Check the two ends of the line even when glare leaves both digits readable. The trial checks the attack times in the print score against `proof.sh --rhythm jianpu` for both notations. Use the style on the photo for your own scan.
 
+For silence within a beat, run `pkg/angka/tests/camera.sh --pdf-sheet out/rests 6285137 short-rests` with a fresh seed. Each bar has four sung notes and two short rests. Write down which beats contain zeros, then check whether each rest lasts one, two or three sixteenths. [Check adjacent zeros](angka-proof.md#duration-lines-and-continuations) separately. The trial compares every note and rest onset with the playback positions of the print score.
+
 Use `pkg/angka/tests/camera.sh out/long 827306 sustain` to practice long notes in 4/4. Each page includes a tie through an entire bar, a different tie ending partway through a bar and four beats of silence.
 
 Use `pkg/angka/tests/camera.sh out/book 913457 hymnal` for a single aligned verse, a refrain and three numbered stanzas. Record both lines of each later verse as printed, including the indentation on the second line. Similar endings can appear under different verse numbers. Check each opening against its number, then check the final punctuation separately.
