@@ -103,7 +103,7 @@ Report exact bars divided by total bars, before and after correction. An uncerta
 For a repeatable **simulated** trial, build the CLI and generate eight original pages from a fresh seed. Use a new output directory for each run.
 
 ```sh
-blood build bscore.main -o app/bscore/bscore
+blood build --frozen bscore.main -o app/bscore/bscore
 pkg/angka/tests/camera.sh out/trial 82487
 ```
 
@@ -121,7 +121,7 @@ For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 paralle
 
 To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credit below the stanzas. Then zoom in on the notation. Check the dots under the ends of beams and the hyphens above lyric extensions at full resolution.
 
-To read from a simulated photograph of the **PDF** sent to the printer, run `pkg/angka/tests/camera.sh --pdf-sheet out/paper 701346 parallel`. This uses `pdftoppm` at 300 dpi. Review with `--sheet` so the proof uses the independent PNG renderer. Expect small differences in the edges of letters and lines. Compare the positions and shapes of marks by eye. After grading, check reproduction with `pkg/angka/tests/camera.sh --pdf-sheet out/replay --readings out/corrected`.
+To read from a simulated photograph of the **PDF** sent to the printer, run `pkg/angka/tests/camera.sh --pdf-sheet out/paper 701346 parallel`. This uses `pdftoppm` at 300 dpi. Review with `--sheet` so the proof uses the independent PNG renderer. Expect small differences in the edges of letters and lines. Compare the positions and shapes of marks by eye. After grading, check reproduction with `pkg/angka/tests/camera.sh --pdf-sheet out/replay --readings out/corrected`. For byte comparisons, use the same CLI build and check both trials’ `versions.txt` files. Changes in JPEG rounding can affect the photos even when the print inputs match.
 
 After reviewing the music, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read each aligned verse and the refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. Compare the two lines of each plain stanza with its odd-numbered slide (verse 3 on page 5, for example). Score those lines separately from the music.
 

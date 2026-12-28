@@ -31,7 +31,13 @@ out="$(cd "$1" && pwd)"
 mkdir "$out"/{photos,retakes,print}
 if [[ -z $drafts ]]; then mkdir "$out/keys"; fi
 cd "$root"
-blood build angkacamera.main -o "$out/angkacamera"
+blood build --frozen angkacamera.main -o "$out/angkacamera"
+# The image package ships with Blood. Its JPEG rounding and the PDF
+# rasterizer can both change between releases.
+blood --version > "$out/versions.txt"
+if [[ $source_format == pdf ]]; then
+    pdftoppm -v 2>&1 | sed -n '1p' >> "$out/versions.txt"
+fi
 
 # Use a fixed integer generator instead of awk rand(), which varies by
 # host. Count attacks after joining the bars. A tie across a barline
