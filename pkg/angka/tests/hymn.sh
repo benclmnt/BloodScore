@@ -83,6 +83,38 @@ test "$(grep -o 'Bulan' long.txt | wc -l)" -eq 8
 pdfinfo long-slides.pdf > info
 test "$(awk '/^Pages:/ {print $2}' info)" -gt 1
 cp words.pdf keep.pdf
+# Only a refrain-first D.C. al Fine is replaced by the slide order.
+# Other returns need all of their printed signs, even across slides.
+cat > coda.angka <<'EOF'
+do = c
+2 ketuk
+Segno: Awal
+| 1 2 |
+w1: Pa-gi
+To Coda: Lanjut
+| 3 4 |
+w1: Da-un
+D.S. al Coda: Kembali
+Coda: Akhir
+| 5 6 |
+w1: bi-ru
+EOF
+sed -e 's/To Coda: Lanjut/Fine: Tamat/' -e 's/D.S. al Coda/D.S. al Fine/' -e '/^Coda:/,$d' coda.angka > fine.angka
+for src in coda fine; do
+    "$bin" --hymn slides --lines 1 -o "$src.pdf" "$src.angka"
+    pdftotext -layout "$src.pdf" "$src.txt"
+    grep -q Awal "$src.txt"
+    grep -q Kembali "$src.txt"
+done
+grep -q Lanjut coda.txt
+grep -q Akhir coda.txt
+grep -q Tamat fine.txt
+sed '/^| 3 4 |/i\
+Refrein
+' coda.angka > cut.angka
+if "$bin" --hymn slides -o keep.pdf cut.angka 2>diagnostic; then exit 1; fi
+grep -q 'crosses into Refrein.*--hymn hymnal' diagnostic
+cmp words.pdf keep.pdf
 for layout in aligned slides; do
     if "$bin" --hymn "$layout" -o keep.pdf "$pagi" 2>diagnostic; then exit 1; fi
     grep -q 'align' diagnostic
