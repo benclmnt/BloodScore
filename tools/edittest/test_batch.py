@@ -10,6 +10,7 @@ import struct
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
+import beams
 import nightly
 import narrow
 import destinations
@@ -385,6 +387,27 @@ fn next() { pick(ix.to_u16()) }
         archive = Path(first["--body-file"]).parent
         self.assertEqual((archive / "score.mscx").read_text(), "seed")
         self.assertEqual((archive / "repro.edit").read_text(), "case undo\n")
+
+    def test_beam_sample_moves_one_member_of_each_tremolo_pair(self):
+        seen = set()
+        for _, xml in beams.cases(87):
+            chords = ET.fromstring(xml).findall('./Score/Staff/Measure/voice/Chord')
+            pair, = [i for i, c in enumerate(chords) if c.find('TremoloTwoChord') is not None]
+            moved, = [i for i, c in enumerate(chords) if c.findtext('staffMove') == '1']
+            self.assertEqual([c.findtext('BeamMode') for c in chords], ['begin'] + ['mid'] * (len(chords)-2) + ['end'])
+            self.assertEqual([i for i, c in enumerate(chords) if c.findtext('durationType') == 'eighth'], [pair, pair+1])
+            seen.add((len(chords), chords[pair].findtext('TremoloTwoChord/subtype'), moved-pair))
+        self.assertEqual(seen, {(n, stroke, moved) for n in (2, 3, 4) for stroke in ('c8', 'c16', 'c32') for moved in (0, 1)})
+
+    def test_beam_spacing_ignores_only_the_tremolo_paths(self):
+        beam = b'<path class="Beam" d="M1,2"/>\n'
+        tremolo = b'<path class="TremoloTwoChord" d="M1,2"/>\n'
+        staff = b'<polyline class="StaffLines" points="0,3 4,3"/>\n'
+        base = beams.spacing(beam + staff)
+        self.assertEqual(beams.spacing(beam + tremolo * 3 + staff), base)
+        for other in [staff + beam, beam + staff.replace(b'3', b'4'), beam.replace(b'2', b'3') + staff,
+                      beam + tremolo.replace(b'path', b'polyline') + staff, beam + tremolo.rstrip() + staff]:
+            self.assertNotEqual(beams.spacing(other), base)
 
     def test_layout_uses_the_same_helper_and_ignores_zip_metadata(self):
         packed = self.case / "score.mscz"

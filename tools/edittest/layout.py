@@ -5,10 +5,12 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
 
+import beams
 from findings import Finding
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -141,11 +143,19 @@ def run(out, opts, reports):
     signal.alarm(opts.seconds)
     try:
         with tempfile.TemporaryDirectory(dir=out) as tmp:
-            return batch(Path(tmp), seed, opts.count, opts.layout_replay, reports)
+            replay = opts.layout_replay
+            if replay:
+                with replay.open('rb') as f:
+                    if beams.MARK.encode() in f.read(128):
+                        return beams.batch(Path(tmp), seed, replay, reports)
+                return batch(Path(tmp), seed, opts.count, replay, reports)
+            status = batch(Path(tmp), seed, opts.count, None, reports)
+            time.sleep(2)
+            return max(status, beams.batch(Path(tmp), seed, None, reports))
     except TimeoutError:
         print("BUDGET layout batch time elapsed")
         return 124
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         return 2
     finally:

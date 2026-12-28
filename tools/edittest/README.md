@@ -388,6 +388,14 @@ For unlabeled lines and paths the owner is an estimate. Recheck with
 `tools/edittest.sh --layout-replay SCORE`. Layout findings use the same
 opt-in issue helper. The key includes the drawing difference and score.
 
+Each layout run also draws 18 one-bar SVGs in a separate batch. A shared
+beam covers two to four chords, with one to three tremolo strokes between
+two neighbours. Either member can move to the other staff. The seed picks
+their pitches and where they sit in the beam. Studio sometimes omits the
+strokes or draws them at their previous positions. Only the paths named
+`TremoloTwoChord` are excluded. The beam, stems, staff positions and every
+other byte must match. `--layout-replay` recognizes these generated scores.
+
 ## Targeting a cue note
 
 The grace theme also selects individual trill cues. `case delete-cue 0 required`
