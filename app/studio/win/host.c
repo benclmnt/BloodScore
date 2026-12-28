@@ -187,18 +187,23 @@ static BOOL CALLBACK find_window(HWND w, LPARAM unused) {
 int32_t studio_host_start(void) {
     EnumThreadWindows(GetCurrentThreadId(), find_window, 0);
     if (!studio_window || !SetWindowSubclass(studio_window, events, 1, 0)) return -1;
+    changed_theme();
+    return 0;
+}
+
+void studio_take_drops(void) { DragAcceptFiles(studio_window, TRUE); }
+void studio_title_bar(void) {
+    // The first-launch welcome can show the window before the editor starts.
+    if (!studio_window) EnumThreadWindows(GetCurrentThreadId(), find_window, 0);
+    if (!studio_window) return;
     HINSTANCE app = GetModuleHandleW(NULL);
     HICON icon = LoadIconW(app, MAKEINTRESOURCEW(1));
     if (icon) SendMessageW(studio_window, WM_SETICON, ICON_BIG, (LPARAM)icon);
     HICON small_icon = LoadImageW(app, MAKEINTRESOURCEW(1), IMAGE_ICON,
                                   GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
     if (small_icon) SendMessageW(studio_window, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
-    changed_theme();
-    return 0;
 }
 
-void studio_take_drops(void) { DragAcceptFiles(studio_window, TRUE); }
-void studio_title_bar(void) { /* Standard windows already have a caption. */ }
 void studio_title_file(const uint8_t *path, uint64_t n, uint64_t changed) {
     // The runner sets the visible document title and dirty indicator.
     (void)changed;
