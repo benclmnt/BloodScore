@@ -6,6 +6,8 @@ Use these checks with the [transcription workflow](angka.md). Compare an indepen
 
 Rerender and inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a low dot touching the arc in angka or a high dot in jianpu.
 
+If pale, backwards words show through thin paper, follow the **reversed** line of text to see which dots might be part of a letter on the back. Check for a dark dot centered over or under each digit even where the other side prints a word. For example, the high dot on the first digit of a slurred `1^ 5` can disappear into the upright of a backwards letter. Don't discard all light marks by thresholding the image: a real dot may be just as faint. Ask for a second shot with an opaque sheet behind the page and light from the front.
+
 For small print, hide the draft and record just the digits and their marks in `photo.marks`. Write one line per bar with the bar number, all printed digits together, then each marked position in order. Count from 1 in each bar, including zeros and both ends of ties. Skip continuation dots and dashes. For example, bar 8 with a 2, a lowered 7 and a high 2 gives `8 272 2:\ 3:^`. The final dot belongs to the third digit. Keep a breath with its digit, even if it follows a continuation.
 
 Once the draft is complete, compare the two scans from the repository root.
@@ -105,6 +107,8 @@ A named destination uses `Label A` before the target bar and `Ulang A: Ulang dar
 Keep an uncertain marker or jump in the draft with a leading `? `, as in `? Segno` or `? D.S. al Coda: Kembali`. This blocks export without losing the words or the lyric checks. A visible segno alone does not settle the jump. Check the **end** of the instruction: *dari awal* sends the singer to the beginning, *dari tanda* to the sign. If glare hides the words, leave the proposed meaning flagged without a colon and request the right margin. Verify the words and trace the route before clearing the flags. Check the breath below each instruction too.
 
 Scan above every barline for a breath, including single lines in the middle of a system. Follow the curve of the page. A comma just before a barline can sit much higher than the last digit. At a closing repeat, the two repeat dots sit beside the barline at digit height. In `[61'] :|` write the breath inside the brackets. After a retake, check the unobscured ends of the system again too.
+
+For a separate breath check, hide the draft and list the bars where you see the comma. Check the space just **before** the top of each barline. Ignore a pale, backwards comma beside a mirrored barline. Mark any doubtful locations separately. Compare the list with `pkg/angka/tests/proof.sh --marks hymn.angka | grep "'"` and check any differences against the page. For example, `3 477122 3:_ 4:^ 5:^` has three octave dots but no breath. A breath after the last 2 would add `6:'`.
 
 ## Unreadable notes and text
 

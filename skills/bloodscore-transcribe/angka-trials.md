@@ -57,6 +57,20 @@ To read from a simulated photograph of the **PDF** sent to the printer, run `pkg
 
 For a page with four verses followed by a shared refrain, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read each aligned verse and the refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. Compare the two lines of each plain stanza with its odd-numbered slide (verse 3 on page 5, for example). Score those lines separately from the music.
 
+### Print showing through thin paper
+
+Use two different full-page prints of the same dimensions. `--duplex` mirrors the back about the binding and lets its darkest ink block 45% of the light before applying the camera angle, curl and blur. This is a simulated challenge, not a measured paper opacity.
+
+```sh
+pkg/angka/tests/camera.sh --pdf-sheet out/front 3725614 octaves
+pkg/angka/tests/camera.sh --pdf-sheet out/back 5281731 syncopation
+name=jianpu-curved
+out/front/angkacamera --duplex curved "out/front/print/$name-1.png" \
+    "out/back/print/$name-1.png" > out/thin.jpg
+```
+
+Read only `out/thin.jpg` until the first and reviewed drafts are frozen. Check the [octave dots](angka-proof.md#digits-and-octave-dots) and [breaths](angka-proof.md#repeats-and-returns) separately. Review with a proof **without** the reverse print. Use `out/front/photos/jianpu-curved.jpg` for a second shot with no show-through. For glare, use `out/front/retakes/jianpu-glare.jpg` instead so the light moves too. Grade against the front only. For a fresh trial change the seeds and use the same profile on both sides.
+
 ## Review and retakes
 
 To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
