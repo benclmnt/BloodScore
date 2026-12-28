@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,12 +37,17 @@ static int auth(int fd, const char *line, const char *expected) {
 
 int32_t studio_bus_open(uint64_t print) {
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    socklen_t length = sizeof addr;
     const char *path = getenv("DBUS_SESSION_BUS_ADDRESS");
-    if (path && !strncmp(path, "unix:path=", 10)) {
-        path += 10;
+    int abstract = path && !strncmp(path, "unix:abstract=", 14);
+    if (abstract || (path && !strncmp(path, "unix:path=", 10))) {
+        path += abstract ? 14 : 10;
         size_t n = strcspn(path, ",;");
         if (!n || n >= sizeof addr.sun_path) return -1;
-        memcpy(addr.sun_path, path, n);
+        // The leading NUL selects the abstract namespace. Trailing padding
+        // would become part of the socket name, unlike a filesystem path.
+        memcpy(addr.sun_path + (abstract ? 1 : 0), path, n);
+        if (abstract) length = offsetof(struct sockaddr_un, sun_path) + 1 + n;
     } else {
         const char *dir = getenv("XDG_RUNTIME_DIR");
         if (!dir || dir[0] != '/' || snprintf(addr.sun_path, sizeof addr.sun_path, "%s/bus", dir) >= (int)sizeof addr.sun_path) return -1;
@@ -52,7 +58,7 @@ int32_t studio_bus_open(uint64_t print) {
     snprintf(uid, sizeof uid, "%u", getuid());
     for (size_t i = 0; uid[i]; i++) snprintf(line + strlen(line), 3, "%02x", (unsigned char)uid[i]);
     strcat(line, "\r\n");
-    if (connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0 &&
+    if (connect(fd, (struct sockaddr *)&addr, length) == 0 &&
         send_all(fd, "", 1) && auth(fd, line, "OK ") &&
         (!print || auth(fd, "NEGOTIATE_UNIX_FD\r\n", "AGREE_UNIX_FD")) &&
         send_all(fd, "BEGIN\r\n", 7)) return fd;
