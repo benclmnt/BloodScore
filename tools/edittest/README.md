@@ -214,6 +214,11 @@ each published file and compares the written key, pitch, spelling and
 visible accidental at each attack against the original import. The
 report includes the generated MIDI or MusicXML for direct CLI testing.
 
+With `mscx` and zero fifths the probe uses MuseScore 2.00 spellings
+for a B-flat instrument. Clarinet and trumpet should round-trip. Horn
+and alto sax have different transpositions, so the probe expects a
+warning before export and checks that the original pitches survive.
+
 ## Drum fills
 
 `case proof-drums 49 480 81` plays a hi-hat, a tom and a crash on
