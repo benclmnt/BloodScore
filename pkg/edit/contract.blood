@@ -18,6 +18,7 @@ pub struct Content {
     pub link: u32 = 0
     pub gap: bool = false
     pub auto_sign: bool = false
+    pub ornament_sign: bool = false
     pub repeat: bool = false
     pub end_bar: bool = false
     pub frame: bool = false
@@ -112,14 +113,15 @@ priv fn written_property(p: ms_score.Prop) -> u64 {
     mix(mix(1, p.pid.index()), n)
 }
 
-// Position on each side of the beat, independent of grace chords on
-// the other side. After-graces are stored in reverse playing order.
+// Count outwards from the beat on each side. Before-graces are stored
+// in playing order and after-graces in reverse, so prepending a grace
+// to the stored list leaves every existing note and line anchor in place.
 priv fn grace_slot(s: ms_score.Score, chord: ms_score.ItemId) -> u64 {
     if !chord.ok() || !(s.kind(chord) is .Chord) || !is_grace(s, chord) { return 0 }
     let after = s.chord_rest(chord).grace.is_after()
-    let g = s.after_notes(s.parent(chord))
+    let g = s.next(chord)
     let slot: u64 = if after { 2 } else { 1 }
-    while g.ok() && g != chord && s.kind(g) is .Chord {
+    while g.ok() && s.kind(g) is .Chord {
         if s.chord_rest(g).grace.is_after() == after { slot += 2 }
         g = s.next(g)
     }
@@ -169,8 +171,15 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Option
         if note.ok() && s.kind(note) is .Note { r.pitch = s.note(note).pitch }
     }
     if item.kind is .Accidental {
-        let note = s.parent(id)
-        r.auto_sign = note.ok() && s.kind(note) is .Note && !is_users(s, id)
+        let owner = s.parent(id)
+        r.auto_sign = owner.ok() && s.kind(owner) is .Note && !is_users(s, id)
+        // Ornament signs can inherit their track on read and acquire
+        // it explicitly on a move. Keep both sides of a turn distinct.
+        if owner.ok() && s.kind(owner) is .Ornament {
+            r.ornament_sign = true
+            if r.track == ms_score.NO_TRACK { r.track = s.item(owner).track }
+            r.value = mix(r.value, if s.is_above(id) { 1 } else { 0 })
+        }
     }
     let parent = id
     while parent.ok() && !(s.kind(parent) is .Measure | .Segment) {
@@ -251,7 +260,10 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Option
             if sp.end.ok() { last = s.track(sp.end) }
         }
         r.track2 = last.to_u16()
-        if sp.start.ok() { r.start_anchor = s.item(sp.start).track }
+        // A ringing tie is written on its note. A move also fills in
+        // the span's start, which is implicit again after reopening.
+        let start = if r.kind is .LaissezVib && !sp.start.ok() { s.parent(id) } else { sp.start }
+        if start.ok() { r.start_anchor = s.item(start).track }
         if sp.end.ok() { r.end_anchor = s.item(sp.end).track }
         if r.kind is .PartialTie {
             let n = s.parent(id)
@@ -266,7 +278,7 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Option
                 r.pitch = s.note(sp.start).pitch
             }
         }
-        r.value = mix(mix(r.value, anchor_word(s, sp.start)), anchor_word(s, sp.end))
+        r.value = mix(mix(r.value, anchor_word(s, start)), anchor_word(s, sp.end))
     } else if r.kind is .Tuplet {
         r.length = s.tuplet(id).ticks
         r.value = meter_word(s.tuplet(id).ratio)
@@ -586,7 +598,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         // A voice move can merge chords and split rests. Individual
         // attacks, words and markings are checked separately below.
         .Voice(_) => r.kind is .Chord | .Rest | .Accidental | .Tuplet || r.kind.has_voice_assignment() ||
-            r.score != 0 && voice_item(r.kind)
+            r.score != 0 && voice_item(r)
         .Paste(_) => !r.frame && !(r.kind is .Measure | .Jump | .Marker | .Volta | .Keysig | .Timesig | .BarLine | .LayoutBreak) && !r.kind.is_box()
         // Single-note deletion replaces a chord with a rest. It cannot
         // clear a phrase the way deleting a range can.
@@ -739,11 +751,12 @@ priv fn carry_signs(rows: [Content], c: Contract, mut expected: Vec<Content>) {
 }
 
 priv fn voice_line(k: ms_score.ElementType) -> bool {
-    k is .Tie | .Slur || note_connector(k)
+    k is .Tie | .HammerOnPullOffText || k.is_slur() || note_connector(k)
 }
 
-priv fn voice_item(k: ms_score.ElementType) -> bool {
-    k is .Note | .Fingering | .Lyrics | .Arpeggio | .Articulation | .Ornament | .Tapping | .TremoloSinglechord || voice_line(k)
+priv fn voice_item(r: Content) -> bool {
+    r.kind is .Note | .Fingering | .Lyrics | .Arpeggio | .Articulation | .Ornament | .Tapping | .TremoloSinglechord |
+        .Symbol | .LaissezVib || r.ornament_sign || voice_line(r.kind)
 }
 
 // A written repeat travels with the voice. Its separate membership
@@ -793,10 +806,27 @@ priv fn moved_line(c: Contract, row: Content) -> Content {
 // voice at its original tick, sounding for the same length. New copies
 // may receive fresh link numbers, checked against the actual parts by
 // the linked-track comparison. Hidden part voices can omit the attack.
-priv fn moved_voice(c: Contract, row: Content, added: bool) -> Content {
+priv fn moved_voice(c: Contract, row: Content, added: bool, after: [Content]) -> Content {
     let r = Content { link: 0, ..row }
-    if r.kind.is_spanner() { return moved_line(c, r) }
-    if !added { r.track = voice_track(row.track, c.effect) }
+    // Predict only the source. Remapping the actual endpoints too
+    // would hide a line that went to the wrong voice.
+    if added { return r }
+    if voice_line(r.kind) || r.kind is .LaissezVib {
+        let moved = moved_line(c, r)
+        // Individual notes can be unselected or blocked within the
+        // range. Either end may stay, but only at its original address.
+        if moved.track != r.track && moved.track2 != r.track2 {
+            let first = Content { track: moved.track, start_anchor: moved.start_anchor, ..r }
+            let last = Content { track2: moved.track2, end_anchor: moved.end_anchor, ..r }
+            for i in at_position(after, r.score, r.at)..after.len() {
+                if after[i].score != r.score || after[i].at != r.at { break }
+                let line = Content { link: 0, ..after[i] }
+                if line == first || line == last { return line }
+            }
+        }
+        return moved
+    }
+    r.track = voice_track(row.track, c.effect)
     r
 }
 
@@ -921,16 +951,36 @@ priv fn same_link(before: [Content], after: [Content], a: Content, b: Content) -
     old.len() > 1 && old == [Content { link: a.link, ..r } for r in after if r.link == b.link]
 }
 
-// Moving the last note out of either tremolo chord leaves a rest.
-// The two-chord sign cannot span voices. Keep checking it whenever
-// both chords remain, including edits to individual pitches.
-priv fn replaced_by_rest(rows: [Content], mark: Content, at: ms_score.Fraction) -> bool {
+priv fn has_at(rows: [Content], mark: Content, at: ms_score.Fraction, kind: ms_score.ElementType) -> bool {
     for i in at_position(rows, mark.score, at)..rows.len() {
         let row = rows[i]
         if row.score != mark.score || row.at != at { break }
-        if row.track == mark.track && row.kind is .Rest { return true }
+        if row.track == mark.track && row.kind == kind { return true }
     }
     false
+}
+
+// Moving the last chord of an extender leaves a rest in the singing
+// voice. A syllable before the selection holds to the preceding chord.
+// With none, the line disappears unless the next attack is a chord.
+priv fn voice_extender(c: Contract, before: [Content], after: [Content], word: Content) -> ms_score.Fraction {
+    let end = word.at.add(word.length)
+    if word.at >= c.from || end < c.from || end >= c.to || word.length == ms_score.OWN_CHORD ||
+        !c.includes(word) || !has_at(before, word, end, .Chord) || !has_at(after, word, end, .Rest) { return word.length }
+    let target = Content { track: voice_track(word.track, c.effect), ..word }
+    if !has_at(after, target, end, .Chord) { return word.length }
+    let last = word.at
+    for i in at_position(after, word.score, word.at)..after.len() {
+        let r = after[i]
+        if r.score != word.score { break }
+        if r.track != word.track || !(r.kind is .Chord | .Rest) { continue }
+        if r.at > end {
+            if last == word.at && r.kind is .Chord { return word.length }
+            break
+        }
+        if r.kind is .Chord { last = r.at }
+    }
+    last.sub(word.at)
 }
 
 fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
@@ -1165,10 +1215,14 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if c.selected(row, false) { r.at = remaining_attack(before, after, r.score, r.track, r.at) }
             r.length = last.sub(r.at)
         }
+        if c.effect is .Voice && r.kind is .Lyrics && r.length.num > 0 {
+            r.length = voice_extender(c, before, after, r)
+        }
         if c.effect is .Voice && r.kind is .TremoloTwochord && c.includes(r) {
             let end = r.at.add(r.length)
-            if r.at >= c.from && r.at < c.to && replaced_by_rest(after, r, r.at) ||
-                end >= c.from && end < c.to && replaced_by_rest(after, r, end) { continue }
+            // The tremolo cannot span voices. Keep checking it if both chords remain.
+            if r.at >= c.from && r.at < c.to && has_at(after, r, r.at, .Rest) ||
+                end >= c.from && end < c.to && has_at(after, r, end, .Rest) { continue }
         }
         if c.effect is .Exchange && r.score == 0 {
             if voice_line(r.kind) { r = moved_line(c, row) }
@@ -1206,7 +1260,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     if extended || c.effect is .Paste && c.to > old_end {
         if appended_bars(before, after, c, mut expected) is .Some(v) { return [v] }
     }
-    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Clear | .Paste | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation { expected.sort() }
+    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Clear | .Paste | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation { expected.sort() }
     if c.effect is .Trim {
         for r in after {
             if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
@@ -1231,9 +1285,9 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if added { j += 1 } else { i += 1 }
             continue
         }
-        if c.effect is .Voice && r.score == 0 && voice_item(r.kind) &&
-            (c.selected(r, false) || r.kind.is_spanner() && c.selected(r, true)) {
-            let moved = moved_voice(c, r, added)
+        if c.effect is .Voice && r.score == 0 && voice_item(r) &&
+            (c.selected(r, false) || voice_line(r.kind) && c.selected(r, true)) {
+            let moved = moved_voice(c, r, added, after)
             if added { arriving.push(moved) } else { leaving.push(moved) }
         } else if c.effect is .Delete || !permits(c, r, added, end) {
             let allowed = if added {
