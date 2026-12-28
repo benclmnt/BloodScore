@@ -10,15 +10,15 @@ drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain)$ ]]; then
-    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal)$ ]]; then
+    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain|hymnal] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
     profile=${3-4}
 fi
-beats=$profile
-if [[ $profile == sustain ]]; then beats=4; fi
+beats=4
+if [[ $profile == 3 ]]; then beats=3; fi
 mkdir "$1"
 out="$(cd "$1" && pwd)"
 mkdir "$out"/{photos,retakes,print}
@@ -116,6 +116,63 @@ exercise() {
         if (k==2) return a " . . " b
         return b " " a " . ."
     }
+    # Original eight-syllable lines. Draw without replacement so that
+    # similar openings and endings must be read separately on each page.
+    function phrase(    j) {
+        j=pick(indices)
+        sub(" " j " ", " ", indices)
+        return phrases[j]
+    }
+    function hymnal(    j,k,n,row,words,slots,t,a,b,c,e,f,g) {
+        n=split("Pa-gi me-nya-pa du-ni-a|Bu-rung ber-nya-nyi di da-han|" \
+            "Em-bun me-ne-tes per-la-han|Men-ta-ri mu-lai ber-si-nar|" \
+            "A-wan ber-a-rak di la-ngit|A-ngin ber-em-bus di ta-man|" \
+            "Da-un me-na-ri di da-han|Su-ngai me-nga-lir per-la-han|" \
+            "La-ngit bi-ru te-rang ki-ni|Bu-nga me-kar di ha-la-man|" \
+            "Ma-ri ber-nya-nyi ber-sa-ma|Ma-ri me-na-ri ber-sa-ma|" \
+            "Ki-ta sam-but pa-gi i-ni|Ki-ta sam-but ha-ri ba-ru", phrases, /[|]/)
+        indices=" "
+        for (j=1; j<=n; j++) {
+            if (split(phrases[j],t,/[- ]/)!=8) {
+                print "expected eight syllables in " phrases[j] > "/dev/stderr"
+                exit 1
+            }
+            indices=indices j " "
+        }
+        split("1 6 4 5 5 4 4 3", slots, " ")
+        for (j=1; j<=8; j++) {
+            if (j==1 || j==5) {
+                if (j==5) print "Refrein"
+                words=phrase() ", "
+                words=words phrase()
+                words=words pick(". !")
+                gsub(/-/, "- ", words)
+                split(words,t," ")
+                n=0
+            }
+            a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
+            if (slots[j]==1) row=a
+            if (slots[j]==6) row="[" a b "] " c " [" e f "] " g
+            if (slots[j]==4) row=pick("1 2")==1 ? a " [." b "] " c " " e : "[" a b "] " c "~ " c " " e
+            if (slots[j]==5) row="(" a " [" b c ")] " e " " f
+            if (slots[j]==3) row=a " " b " " c
+            if (j==4 || j==7) row=row "\047"
+            print "| " row " |"
+            row=""
+            for (k=1; k<=slots[j]; k++) row=row " " t[++n]
+            gsub(/- /,"-",row)
+            print "w1:" row
+        }
+        print ""
+        for (j=2; j<=4; j++) {
+            row=phrase() ","
+            gsub(/-/,"",row)
+            print "V " j ". " row
+            row=phrase()
+            gsub(/-/,"",row)
+            print "V    " row pick(". !")
+        }
+    }
     BEGIN {
         print "do = " pick("g d bes es fis f")
         print meter
@@ -123,6 +180,7 @@ exercise() {
         print "Judul " pick("Senja Pagi Petang") " " pick("Cerah Baru")
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
         print ""
+        if (profile=="hymnal") { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")

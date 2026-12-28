@@ -112,6 +112,10 @@ The default meter is 4/4. For a separate trial in 3/4, run `pkg/angka/tests/came
 
 Use `pkg/angka/tests/camera.sh out/long 827306 sustain` to practice long notes in 4/4. Each page includes a tie through an entire bar, a different tie ending partway through a bar and four beats of silence.
 
+Use `pkg/angka/tests/camera.sh out/book 913457 hymnal` for a single aligned verse, a refrain and three numbered stanzas. Record both lines of each later verse as printed, including the indentation on the second line. Similar endings can appear under different verse numbers. Check each opening against its number, then check the final punctuation separately.
+
+After reviewing the music, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read the first verse and refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. On pages 3, 5 and 7 compare both lines with the corresponding stanza in the photo. Score those six lines separately from the music.
+
 To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
 
 ```sh
