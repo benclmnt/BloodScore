@@ -273,6 +273,19 @@ are ignored. Match the failing filename to the `MIDI` line for the
 command and step, then replay the same seed or regression with `--midi`.
 Playback differences are reported locally.
 
+## Hymn playback order
+
+`tools/edittest.sh --check-hymns` compares the default `slides`, `words`
+and `sheet` presentations with unrolled MIDI. One distinct pitch and lyric
+identify each bar. For numbered slides the checker reads the printed
+instructions beside those lyrics and plays the route they describe. It
+varies the segno, Fine and To Coda positions with both D.C. and D.S.
+An explicit refusal is safe. A silent straight-through presentation is
+reported even if the default is documented as printed order. This is a
+nightly diagnostic, not a release gate. The separate Blood test checks
+straight-through controls and the explicit `--order 'R 1 R'` for an
+opening refrain.
+
 ## Drum fills
 
 `case proof-drums 49 480 81` plays a hi-hat, a tom and a crash on

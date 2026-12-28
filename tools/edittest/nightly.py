@@ -38,6 +38,7 @@ def stages(args):
     yield "narrow", [sys.executable, "-IB", Path(__file__).with_name("narrow.py")]
     yield "studio", [sys.executable, "-IB", Path(__file__).with_name("studio.py")]
     yield "marks", [ROOT / "tools/edittest.sh", "--marks", "--seed", str(args.seed), "--count", str(args.count)]
+    yield "hymns", [ROOT / "tools/edittest.sh", "--check-hymns"]
     yield "regress", [*runner, "--midi", "--regress"]
     yield "edit", [*runner, "--midi", *sample]
     yield "layout", [*runner, "--layout", *sample]
