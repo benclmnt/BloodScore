@@ -27,6 +27,8 @@ When a slur ends at a pair of beamed digits, check the final digit of the pair a
 
 For small print, compare an enlarged proof and a second proof at the source scale. Match the digit heights in the second proof. When two digits share duration lines, count the dots above the pair and check which digit each dot sits over. For a suspected high dot, follow the top line to the end of the group. Look for a separate mark centered over the digit. In particular, compare a final 2 with other 2s on the page. A thick line ending or a breath just to its right can suggest a high dot. If still unsure, render both readings (`[1[12']]` and `[1[12^']]`, for example) and flag the bar if the source cannot distinguish them.
 
+When two fermatas sit over a pair, check for a second dot directly on top of either digit. In angka `[0@2^@]` has two dots inside the arcs **above** the line and one dot **below** it, above the 2. Compare the spacing with a pair of plain digits. In `[11]` a dark spot where the line ends almost on the second 1 can look like an octave dot. For `[11^]` the whole line would sit higher. Confirm from a clearer pair in the same book before relying on line height.
+
 For a 4, compare its diagonal with other 4s on the page. Check for a second stroke crossing the figure before adding `/`. Then check just above the tip of the stroke for an octave dot. In small angka print a high dot can touch the underside of a duration line. Compare `[[4/^4/]6_]` with `[[4/^4/^]6_]` at the photo's scale. The lines are at the same height in both readings. Enlarge the crops and look directly above the second 4 for a dark spot hanging below the lower line. Flag the beat if the two readings still look alike.
 
 ## Duration lines and continuations

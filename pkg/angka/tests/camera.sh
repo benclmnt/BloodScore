@@ -17,7 +17,7 @@ drafts=
 # Keep the mixed deck stable for replay. Run targeted controls
 # separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation"
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -265,6 +265,21 @@ exercise() {
         if (k==7) quick=a " [[" b c "].]"
         return pick("1 2")==1 ? slow " " quick : quick " " slow
     }
+    # Keep four attacks whether a fermata belongs to a rest, a note,
+    # both or neither. Check its dot against octave dots on the pair.
+    function fermatas(    a,b,c,e,r,k) {
+        a=d(); b=d(); c=d(); e=d(); r="0"
+        if (pick("1 2")==1) r=r "@"
+        k=pick("1 2 3 4")
+        if (k==1) b=b "@"
+        if (k==2) c=c "@"
+        if (k==3) e=e "@"
+        k=pick("1 2 3 4")
+        if (k==1) return a " [" b c "] " e " " r
+        if (k==2) return "[" a b "] " r " " c " " e
+        if (k==3) return a " [" b r "] " c " " e
+        return a " " b " " c " [" r e "]"
+    }
     # A repeated digit does not inherit the previous stroke. Mix plain,
     # raised and lowered copies in the same register, with four attacks
     # per bar even when the pair shares a duration line.
@@ -316,7 +331,7 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile=="unison" || profile=="strokes" || profile=="syncopation") {
+        if (profile~/^(unison|strokes|syncopation|fermatas)$/) {
             for (j=1; j<=8; j++) slots[j]=4
         } else if (profile=="octaves") {
             split("6 2 6 2 6 2 6 2", slots, " ")
@@ -341,6 +356,7 @@ exercise() {
             if (profile=="coda" && j==3) print "Segno"
             if (profile=="coda" && j==7) print "Coda"
             if (profile=="unison") row=unison()
+            else if (profile=="fermatas") row=fermatas()
             else if (profile=="strokes") row=strokes()
             else if (profile=="syncopation") row=syncopation()
             else if (profile=="octaves") row=octaves(j)
@@ -354,7 +370,7 @@ exercise() {
                 if (slots[j]==3) row=a " " b " " c
             }
             if (profile=="fine" && j==8) row=row "@"
-            breath=(profile=="octaves" ? pick("1 2")==1 : (j==4 && profile!="fine") || j==7)
+            breath=(profile=="octaves" || profile=="fermatas" ? pick("1 2")==1 : (j==4 && profile!="fine") || j==7)
             if (breath) sub(/[] .]*$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=rows; v++) print lines[v,j]
@@ -481,6 +497,19 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
+            elif [[ $profile == fermatas ]]; then
+                # Obscure the pitched digits under fermatas but keep
+                # the zeros. A short lyric row must still be detected
+                # in every bar, even just after a hidden final note.
+                awk '/^[|]/ { gsub(/[1-7][\/\\^_]*@/, "?@") }
+                     /^w1:/ { $0="w1: * * *" }
+                     { print }' "$input" > "$base-gaps.angka"
+                status=0
+                "$bin" --lyrics-check "$base-gaps.angka" > "$base-gaps.chart" 2> "$base-gaps.log" || status=$?
+                test "$status" -eq 1
+                test ! -s "$base-gaps.chart"
+                awk '/verse 1: 4 sung notes, 3 slots/ { if (!index($0, "bar " (++n) ",")) exit 1 }
+                    END { if (n!=8) exit 1 }' "$base-gaps.log"
             elif [[ $profile == unison ]]; then
                 pkg/angka/tests/proof.sh --unison "$base.angka" |
                     awk -F '[: ]' '$2 != NR || $4 != NR || $5 != $3+1 { bad=1 } END { exit bad || NR!=8 }'
