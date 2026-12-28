@@ -232,7 +232,18 @@ priv fn write_capo(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
 }
 
 priv fn read_sound_flag(mut r: Reader, mut s: ms_score.Score, parent: ms_score.ItemId) fails { Error } {
-    let id = s.create(.SoundFlag, s.track(parent))
+    // StaffText::setSoundFlag replaces the whole flag. Keep a single child
+    // so playback and the writer always consult the same settings.
+    let id = s.child(parent, .SoundFlag)
+    if id.ok() {
+        let row = s.at(id)
+        s.text_actions[row] = ms_score.TextActions {}
+        s.unset(id, .Play)
+        s.unset(id, .ApplyToAllStaves)
+    } else {
+        id = s.create(.SoundFlag, s.track(parent))
+        s.add(parent, id)
+    }
     let at = s.at(id)
     while r.child()? {
         match r.name() {
@@ -243,12 +254,11 @@ priv fn read_sound_flag(mut r: Reader, mut s: ms_score.Score, parent: ms_score.I
             _ => r.skip()?,
         }
     }
-    s.add(parent, id)
 }
 
 priv fn write_sound_flag(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     let at = s.at(id)
-    if s.text_actions[at].presets.is_empty() && s.text_actions[at].technique.is_empty() { return }
+    if !w.complete_lines() && s.text_actions[at].presets.is_empty() && s.text_actions[at].technique.is_empty() { return }
     w.start("SoundFlag")
     write_override(mut w, s, id, .Play)
     if !s.text_actions[at].presets.is_empty() { w.tag("presets", std.text.join(s.text_actions[at].presets, ",")) }
@@ -374,6 +384,110 @@ test "StaffTextBase: group actions by channel, expand legacy switches and keep S
     let tech = copy.child(seg, .PlaytechAnnotation)
     assert copy.get_int(tech, .PlayTechType) == ms_score.PlayingTechniqueType.Distortion.to_int() && !copy.get_bool(tech, .Play)
     assert copy.get_str(copy.child(seg, .Sticking), .Text) == "R"
+}
+
+test "PlayTechAnnotation keeps StaffTextBase actions on native saves" {
+    let fields = "<MidiAction channel='2' name='mute'/><articulationChange name='arco'/><channelSwitch voice='0' name='pizzicato'/><aeolus group='1'>7</aeolus><swing unit='eighth' ratio='66'/>"
+    let s = read_mscx("<museScore version='4.10'><Score><Part><Staff/></Part><Staff><Measure><voice><PlayTechAnnotation>$fields<text>sound</text></PlayTechAnnotation><Rest/></voice></Measure></Staff></Score></museScore>")?
+    assert !std.text.from_utf8(write_mscx(s))?.contains("channelSwitch")
+    let mode = SaveMode { seed: .Some(12) }
+    let bytes = write_mscx(s, mode)
+    let back = read_mscx(bytes)?
+    let tech = back.child(back.first_segment(back.first_measure(), ms_score.SEG_CHORD_REST), .PlaytechAnnotation)
+    let a = back.text_actions[back.at(tech)]
+    assert a.channels[0] == "pizzicato" && a.channels[3] == "arco"
+    assert a.actions.len() == 1 && a.actions[0].channel == 2 && a.actions[0].names == ["mute"]
+    assert a.aeolus is .Some(stops) && stops[1] == 7
+    assert a.swing is .Some(swing) && swing.ratio == 66
+    assert write_mscx(back, mode) == bytes
+}
+
+test "A cut carries the technique across staves but its channel switch only across voices" {
+    let voice = "<voice><Rest><durationType>whole</durationType></Rest></voice>"
+    let mark = "<PlayTechAnnotation><playTechType>mute</playTechType><channelSwitch voice='1' name='pizzicato'/><text>mute</text></PlayTechAnnotation>"
+    let body = "<Staff><Measure><voice>$mark<Rest/></voice>$voice</Measure></Staff><Staff id='2'><Measure>$voice$voice</Measure></Staff>"
+    let s = read_mscx("<museScore version='4.70'><Score><Part><Staff/><Staff/></Part>$body</Score></museScore>")?
+    for staff in 0..2 {
+        let cut = Cut { some: true, staff, staff_end: staff + 1, voices: [false, true, false, false] }
+        let back = preview_cut(s, EngravingPlan {}, cut)?
+        let tech = back.child(back.first_segment(back.first_measure(), ms_score.SEG_CHORD_REST), .PlaytechAnnotation)
+        assert tech.ok() && back.get_int(tech, .PlayTechType) == ms_score.PlayingTechniqueType.Mute.to_int()
+        assert back.text_actions[back.at(tech)].channels[1] == (if staff == 0 { "pizzicato" } else { "" })
+    }
+    // Disabling the technique does not disable Score::updateChannel.
+    let id = s.child(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), .PlaytechAnnotation)
+    s.put(id, .Play, .Bool(false))
+    let back = preview_cut(s, EngravingPlan {}, Cut { some: true, voices: [false, true, false, false] })?
+    let tech = back.child(back.first_segment(back.first_measure(), ms_score.SEG_CHORD_REST), .PlaytechAnnotation)
+    assert tech.ok() && !back.get_bool(tech, .Play) && back.text_actions[back.at(tech)].channels[1] == "pizzicato"
+}
+
+test "TRead PlayTechAnnotation: only Read460 takes play, unknown types reset to Natural" {
+    for v in ["4.00", "4.10", "4.50", "4.60", "4.70"] {
+        for name in ["3", "unknown", "undefined", "pizzicato"] {
+            let a = "<PlayTechAnnotation><playTechType>$name</playTechType><play>0</play><text>sound</text></PlayTechAnnotation>"
+            let s = read_mscx("<museScore version='$v'><Score><Part><Staff/></Part><Staff><Measure><voice>$a<Rest/></voice></Measure></Staff></Score></museScore>")?
+            let back = read_mscx(write_mscx(s, SaveMode { seed: .Some(12) }))?
+            let tech = back.child(back.first_segment(back.first_measure(), ms_score.SEG_CHORD_REST), .PlaytechAnnotation)
+            assert back.get_bool(tech, .Play) == (s.version < 460)
+            let expected: ms_score.PlayingTechniqueType = match name { "pizzicato" => .Pizzicato, "undefined" => .Undefined, _ => .Natural }
+            assert back.get_int(tech, .PlayTechType) == expected.to_int()
+        }
+    }
+}
+
+test "StaffText has one SoundFlag since Read410, including when no sound is selected yet" {
+    let first = "<SoundFlag><presets>one</presets><playingTechnique>ordinary_technique</playingTechnique><applyToAllStaves>0</applyToAllStaves></SoundFlag>"
+    for v in ["4.00", "4.10", "4.70"] {
+        let fields = "$first<SoundFlag><play>0</play></SoundFlag>"
+        let s = read_mscx("<museScore version='$v'><Score><Part><Staff/></Part><Staff><Measure><voice><StaffText>$fields<text>sound</text></StaffText><Rest/></voice></Measure></Staff></Score></museScore>")?
+        assert !std.text.from_utf8(write_mscx(s))?.contains("<SoundFlag>")
+        let mode = SaveMode { seed: .Some(12) }
+        let bytes = write_mscx(s, mode)
+        let back = read_mscx(bytes)?
+        let text = back.child(back.first_segment(back.first_measure(), ms_score.SEG_CHORD_REST), .StaffText)
+        let flag = back.child(text, .SoundFlag)
+        assert flag.ok() == (s.version >= 410)
+        if flag.ok() {
+            assert !back.next(flag).ok() && !back.get_bool(flag, .Play) && back.get_bool(flag, .ApplyToAllStaves)
+            assert back.text_actions[back.at(flag)].presets.is_empty() && back.text_actions[back.at(flag)].technique.is_empty()
+        }
+        assert write_mscx(back, mode) == bytes
+    }
+}
+
+test "PlaybackContext SoundFlags_TextArticulations: native saves preserve the staff scope of each technique" {
+    provide { std.sys.Host } {
+        let s = if std.sys.Env.var("MSCX_ENGRAVING_TESTS") is .Some(root) {
+            read_mscx(std.sys.Fs.read("$root/playback/playbackcontext_data/sound_flags/sound_flags.mscx")?)?
+        } else {
+            let body = "<Part><Staff/><Staff/></Part>"
+            for staff in 1..=2 {
+                body.push("<Staff id='$staff'>")
+                let names = if staff == 1 { ["", "Sul Tasto", "bartok", "", ""] } else { ["", "", "pizzicato", "", "Espressivo"] }
+                for name in names {
+                    body.push("<Measure><voice>")
+                    if !name.is_empty() {
+                        let scope = if name is "bartok" | "Espressivo" { "<applyToAllStaves>0</applyToAllStaves>" } else { "" }
+                        body.push("<StaffText><text>$name</text><SoundFlag><playingTechnique>$name</playingTechnique>$scope</SoundFlag></StaffText>")
+                    }
+                    body.push("<Rest><durationType>whole</durationType></Rest></voice></Measure>")
+                }
+                body.push("</Staff>")
+            }
+            read_mscx("<museScore version='4.70'><Score>$body</Score></museScore>")?
+        }
+        let back = read_mscx(write_mscx(s, SaveMode { seed: .Some(12) }))?
+        let flags: Vec<(str, u64, i32, bool)> = []
+        for i in 1..back.items.len() {
+            let id = ms_score.ItemId { raw: i.to_u32() }
+            if back.kind(id) != .SoundFlag { continue }
+            let text = back.parent(id)
+            assert back.get_bool(id, .Play)
+            flags.push((back.text_actions[back.at(id)].technique.clone(), back.track(text), back.tick(text).ticks(), back.get_bool(id, .ApplyToAllStaves)))
+        }
+        assert flags == [("Sul Tasto", 0, 1920, true), ("bartok", 0, 3840, false), ("pizzicato", 4, 3840, true), ("Espressivo", 4, 7680, false)]
+    }
 }
 
 test "MeasureRead ignores literal TripletFeel but keeps supported swing text and its track" {
