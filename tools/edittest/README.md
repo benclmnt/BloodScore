@@ -29,7 +29,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `swaps`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -54,6 +54,14 @@ remaining attack in the score and its part. For focused runs use
 A `chord-action` step names a track, a whole-note fraction from the
 start of the score and an action. Insert `range` before the action to
 select the duration of that chord across all staves.
+
+`--about swaps` tries input-mode moves in both directions, sometimes
+adding a linked staff or part first. `case chord-action 0 1/4 move-left`
+swaps the chord a quarter into the score with its left neighbour, if
+allowed. The check projects notes, graces and words onto the other beat,
+keeps segment marks in place and follows both ends of ties and lines.
+A refused swap must leave the score unchanged. With `each-note-action`,
+each key press is checked against the order just before that press.
 
 `--imports` checks the first native save of every foreign fixture under
 `src/src/importexport`. Pass extensions or individual paths to narrow the

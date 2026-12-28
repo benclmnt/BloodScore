@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// One pair per selected voice and its linked copies. Resolve ownership
+// while the chords are still in place: a lyric travels with its chord,
+// a dynamic at exactly the same time belongs to the segment and stays.
+struct Swap {
+    moves: Vec<(ms_score.ItemId, ms_score.Fraction)> = []
+    joins: Vec<(ms_score.ItemId, ms_score.ItemId, ms_score.ItemId)> = []
+}
+
+fn Swap.tick(p: Swap, s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Fraction {
+    if !p.moves.is_empty() {
+        let cr = main_cr(s, cr_of(s, id))
+        for (owner, at) in p.moves { if owner == cr { return at } }
+    }
+    s.tick(id)
+}
+
+// The crossing tie stays between the two groups, not between the
+// same two notes in reverse time. The inner ties of each group stay
+// on its graces. Follow only reciprocal ties within this attack.
+priv fn edge(s: ms_score.Score, n: ms_score.ItemId, forward: bool) -> ms_score.ItemId {
+    let chord = s.parent(n)
+    let current = n
+    for _ in graces_of(s, chord) {
+        let tie = if forward { s.note(current).tie_for } else { s.note(current).tie_back }
+        if !tie.ok() || !(s.kind(tie) is .Tie) { break }
+        let other = if forward { s.spanner(tie).end } else { s.spanner(tie).start }
+        if !other.ok() || s.parent(s.parent(other)) != chord { break }
+        if (if forward { s.note(other).tie_back } else { s.note(other).tie_for }) != tie { break }
+        current = other
+    }
+    current
+}
+
+priv fn Swap.pair(mut p: Swap, s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) {
+    p.moves.push((a, s.tick(b)))
+    p.moves.push((b, s.tick(a)))
+    if !(s.kind(a) is .Chord && s.kind(b) is .Chord) { return }
+    for n in notes_of(s, a) {
+        let tie = s.note(n).tie_for
+        if !tie.ok() || !(s.kind(tie) is .Tie) { continue }
+        let next = s.spanner(tie).end
+        if !next.ok() || s.parent(next) != b { continue }
+        let first = edge(s, n, false)
+        let last = edge(s, next, true)
+        p.joins.push((tie, last, first))
+        let back = s.note(first).tie_back
+        if back.ok() {
+            if s.kind(back) is .Tie { p.joins.push((back, s.spanner(back).start, next)) }
+            else { p.joins.push((back, next, ms_score.NO_ITEM)) }
+        }
+        let on = s.note(last).tie_for
+        if on.ok() { p.joins.push((on, n, s.spanner(on).end)) }
+    }
+}
+
+fn Swap.line(p: Swap, s: ms_score.Score, id: ms_score.ItemId, mut r: Content, mut start: ms_score.ItemId, mut end: ms_score.ItemId) {
+    if r.kind is .Tie || r.kind.is_loose_tie() {
+        for (tie, a, b) in p.joins {
+            if tie != id { continue }
+            start = a
+            end = b
+            break
+        }
+    }
+    if r.kind.is_loose_tie() {
+        r.at = p.tick(s, if start.ok() { start } else { s.parent(id) })
+        return
+    }
+    let slur = s.kind(id).is_slur()
+    if !(r.kind is .Tie || slur || note_connector(r.kind)) || !start.ok() { return }
+    let from = p.tick(s, start)
+    let to = if end.ok() { p.tick(s, end) } else { r.at.add(r.length) }
+    if from == s.tick(start) && (!end.ok() || to == s.tick(end)) { return }
+    if slur && from > to {
+        let temp = start
+        start = end
+        end = temp
+        r.at = to
+        r.length = from.sub(to)
+    } else {
+        r.at = from
+        r.length = to.sub(from)
+    }
+}
+
+fn Swap.item(p: Swap, s: ms_score.Score, id: ms_score.ItemId, mut r: Content) {
+    if r.kind is .HammerOnPullOffText {
+        let line = s.ancestor(id, .HammerOnPullOff)
+        if line.ok() {
+            let span = s.spanner(line)
+            let (a, b) = (span.start, span.end)
+            p.line(s, line, mut r, mut a, mut b)
+        }
+    } else { r.at = p.tick(s, id) }
+}
+
+/// Project a single input-mode move. Resolve each successive key press
+/// against its own selection, not against the initial order of the bar.
+pub fn Contract.resolve_swap(mut c: Contract, d: ms_score.Doc, selected: ms_score.ItemId) {
+    c.swapped.clear()
+    let source: view ms_score.Score = d.scores[0]
+    let cr = main_cr(source, cr_of(source, selected))
+    if !cr.ok() { return }
+    let (a, b) = if c.action == "move-left" { (source.prev_chord_rest(cr), cr) } else { (cr, source.next_chord_rest(cr)) }
+    if !a.ok() || !b.ok() || source.measure_of(a) != source.measure_of(b) { return }
+    let (x, y) = (source.chord_rest(a), source.chord_rest(b))
+    if x.tuplet.ok() || y.tuplet.ok() || x.ty != y.ty || x.dots != y.dots || x.ticks != y.ticks { return }
+    c.first_track = source.track(cr)
+    c.end_track = c.first_track + 1
+    c.resolve_tracks(d)
+    c.from = source.tick(a)
+    let second = source.tick(b)
+    let bar = source.measure(source.measure_of(a))
+    c.to = bar.tick.add(bar.ticks)
+    let display: Set<u32> = Set.new()
+    for i in 0..c.tracks.len() {
+        let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+        let plan = Swap {}
+        for track in 0..c.tracks[i].len() {
+            if !c.tracks[i][track] { continue }
+            let left = cr_at(s, c.from, track)
+            let right = cr_at(s, second, track)
+            if left.ok() && right.ok() { plan.pair(s, left, right) }
+        }
+        inventory_score(mut c.swapped, mut display, s, i.to_u32(), .Edit, true, [], plan)
+    }
+    if !display.is_empty() { strip_single_links(mut c.swapped, display) }
+    c.swapped.sort()
+}

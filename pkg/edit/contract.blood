@@ -158,7 +158,7 @@ fn duration_word(value: u64, ty: ms_score.DurationType, grace: ms_score.GraceTyp
     mix(mix(mix(value, ty.index()), grace.index()), measures)
 }
 
-fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool = false, pitches: [ProjectedPitch] = []) -> Option<Content> {
+fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool = false, pitches: [ProjectedPitch] = [], swap: Swap = Swap {}) -> Option<Content> {
     let item = s.item(id)
     // A triplet feel becomes system text. The subtype belongs to the
     // original kind; keep checking its label and swing on both sides.
@@ -283,8 +283,10 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
         // A ringing tie is written on its note. A move also fills in
         // the span's start, which is implicit again after reopening.
         let start = if r.kind is .LaissezVib && !sp.start.ok() { s.parent(id) } else { sp.start }
+        let end = sp.end
+        if !swap.moves.is_empty() { swap.line(s, id, mut r, mut start, mut end) }
         if start.ok() { r.start_anchor = s.item(start).track }
-        if sp.end.ok() { r.end_anchor = s.item(sp.end).track }
+        if end.ok() { r.end_anchor = s.item(end).track }
         if r.kind is .PartialTie {
             let n = s.parent(id)
             if n.ok() && s.kind(n) is .Note && s.note(n).tie_for == id { r.pitch = pitch_at(s, n, pitches).pitch }
@@ -292,13 +294,13 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
         if r.kind is .Tie && r.length.num > 0 && r.track == r.start_anchor && r.track2 == r.end_anchor &&
             sp.start.ok() && sp.end.ok() && s.kind(sp.start) is .Note && s.kind(sp.end) is .Note &&
             s.note(sp.start).tie_for == id && s.note(sp.end).tie_back == id && pitch_at(s, sp.start, pitches).pitch == pitch_at(s, sp.end, pitches).pitch &&
-            s.tick(sp.start) == r.at && s.tick(sp.end) == r.at.add(r.length) {
-            let chord = s.parent(sp.start)
+            swap.tick(s, start) == r.at && swap.tick(s, end) == r.at.add(r.length) {
+            let chord = s.parent(start)
             if chord.ok() && s.kind(chord) is .Chord && s.track(chord) < s.ntracks() && s.actual_ticks(chord) == r.length {
                 r.pitch = pitch_at(s, sp.start, pitches).pitch
             }
         }
-        r.value = mix(mix(r.value, anchor_word(s, start, pitches)), anchor_word(s, sp.end, pitches))
+        r.value = mix(mix(r.value, anchor_word(s, start, pitches)), anchor_word(s, end, pitches))
     } else if r.kind is .Tuplet {
         r.length = s.tuplet(id).ticks
         r.value = meter_word(s.tuplet(id).ratio)
@@ -341,7 +343,7 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
 @derive(Copy, Eq)
 pub enum InventoryStage { Edit, Save, Reopen }
 
-fn inventory_score(mut out: Vec<Content>, mut display: Set<u32>, s: ms_score.Score, score: u32, stage: InventoryStage, open: bool, pitches: [ProjectedPitch] = []) {
+fn inventory_score(mut out: Vec<Content>, mut display: Set<u32>, s: ms_score.Score, score: u32, stage: InventoryStage, open: bool, pitches: [ProjectedPitch] = [], swap: Swap = Swap {}) {
     let for_save = stage != .Edit
     out.push(Content { score, kind: .Score })
     for part in s.parts {
@@ -399,7 +401,8 @@ fn inventory_score(mut out: Vec<Content>, mut display: Set<u32>, s: ms_score.Sco
                 t = s.tuplet(t).tuplet
             }
         }
-        let .Some(row) = content_of(s, id, score, for_save, pitches) else { continue }
+        let .Some(row) = content_of(s, id, score, for_save, pitches, swap) else { continue }
+        if !swap.moves.is_empty() && !k.is_spanner() { swap.item(s, id, mut row) }
         // On shown staves the native writer materializes a hold for
         // a bend even if the pasted line had no stored child.
         if stage == .Save && open && k is .GuitarBend && !s.child(id, .GuitarBendHold).ok() &&
@@ -476,6 +479,7 @@ pub enum Effect {
     Insert
     Delete
     Range
+    Swap
     Explode
     Implode
     Clear
@@ -517,6 +521,7 @@ pub struct Contract {
     // accidentally receive the permissions of a live part.
     tracks: Vec<Vec<bool>> = []
     plans: Vec<StaffPlan> = []
+    swapped: Vec<Content> = []
     spread: Spread = Spread {}
     repeated: Repetitions = Repetitions {}
     transposed: TransposePlan = TransposePlan {}
@@ -744,7 +749,8 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
     if c.effect is .Insert { return added && !r.repeat && r.kind is .Measure | .Rest | .Timesig | .Keysig | .Clef | .BarLine }
     // An altered step carries across voices until the barline. A later
     // cancellation can appear or disappear without a change of pitch.
-    if c.effect is .NoteInput(entered, _) && r.kind is .Accidental && r.auto_sign && r.at >= entered && r.track != ms_score.NO_TRACK {
+    if r.auto_sign && r.track != ms_score.NO_TRACK &&
+        (c.effect is .NoteInput(entered, _) && r.at >= entered || c.effect is .Swap && !c.swapped.is_empty()) {
         let staff = r.track.to_u64() / ms_score.VOICES
         for v in 0..ms_score.VOICES {
             if c.includes(Content { track: (staff * ms_score.VOICES + v).to_u16(), ..r }) { return true }
@@ -1048,11 +1054,7 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
     if c.action == "triplet-entry" && c.effect is .NoteInput {
         return compare_rows(before, paired_members(before, after), c)
     }
-    if c.effect is .Range && (c.action == "move-left" || c.action == "move-right") {
-        let moved = Contract { action: c.action.clone() }
-        let lost = compare_rows(swap_lines(before), swap_lines(after), moved)
-        if !lost.is_empty() { return lost }
-    }
+    if c.effect is .Swap && !c.swapped.is_empty() { return compare_rows(c.swapped, after, c) }
     if c.effect is .Assign(scope) {
         // A range takes every hairpin it crosses, even when the start
         // is in a previous measure. Only actual linked copies follow.
@@ -1548,14 +1550,6 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
 /// Lines between individual notes whose two pitches matter even in a chord.
 pub fn note_connector(kind: ms_score.ElementType) -> bool {
     kind is .Glissando | .Noteline | .GuitarBend
-}
-
-// A swap can move either endpoint in time. Keep the pitches, tracks,
-// links and line properties, including the placement of a note line.
-priv fn swap_lines(rows: [Content]) -> Vec<Content> {
-    let lines = [Content { at: ms_score.FRACTION_ZERO, length: ms_score.FRACTION_ZERO, ..r } for r in rows if note_connector(r.kind)]
-    lines.sort()
-    lines
 }
 
 // Entering a note can also pair a legacy triplet and its matching
