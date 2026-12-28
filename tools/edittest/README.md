@@ -95,7 +95,12 @@ for shared constructors and data-driven choices, update the list by hand.
 `src/src`, or just the supplied files. It compares the first read with
 the first ordinary MSCZ save and reopen, including closed parts. The
 editor save path assigns IDs to older items, so coincident objects can
-be reordered without trading settings. Items without IDs are matched
+be reordered without trading settings. The nightly publication tests also
+edit the frame of a part with and without a staff. A successful save must
+keep its words, attached image and image bytes. A refusal must leave an
+existing project untouched and must not create a new destination.
+
+Items without IDs are matched
 by parent, kind, track, beat and occurrence. The check visits both the
 reader's property lists and the fields the score model stores directly.
 `COVERAGE` lists the distinct properties actually checked by kind.
