@@ -144,6 +144,8 @@ Ask for a new photo from a different angle, not an enlargement of the washed-out
 
 Match the overlap before filling any gap. Use both a musical landmark and a word, not the location in the frame. For example, two lines can end with the same *ma* under a slurred pair of 3 and 7. Look for the credit above the first line or the double bar below the second. Read the octave dots, punctuation and breath on each line independently. If you can't tell which line the close-up shows, leave the flags in place.
 
+If two close-ups fit, compare **where they differ** against the wide shot. Look on both sides of the nearest barline. For example, two settings can end in *la-ngit!* on `6_ 6` and `6_ 7`. If the reflection covers the last digit, a different octave dot on the preceding *di* might identify the setting. The same words, credit and fermatas in both crops cannot. If neither crop shows a unique match, keep the shared reading and write `6_ ?` for the disputed ending. Ask for one shot showing the hymn number and the ending together, with the light moved off the ending.
+
 If a line starts or ends outside the new photo, go back to the wide shot to finish the beat and word. Check the entire bar again. Don't infer a pickup, a repeat boundary or the end of a slur from the edge of the close-up.
 
 ## Syllables and word joins

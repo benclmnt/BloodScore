@@ -135,6 +135,19 @@ out/strokes/angkacamera --detail small out/strokes/print/angka-small-1.png > out
 
 Use the original print PNG, not a reduced copy. The tool halves the print dimensions in both shots. Compare the close-up with the original by bar, especially the two ends of each duration line. Repeat for `jianpu-small` and grade the combined readings separately.
 
+### Two possible close-ups
+
+To test matching when two settings have the same words and rhythm, use fresh seeds for the pages and the deal:
+
+```sh
+pkg/angka/tests/retakes.sh out/match 7153492 4319378
+```
+
+1. Read only `wide/`. All eight shots have glare on the right. The filenames identify the original print profiles, not the lighting. Freeze the first and reviewed drafts before opening `pairs/`.
+2. For each page, compare its two numbered close-ups. One belongs to this print. [Find a difference visible in the overlap](angka-proof.md#matching-a-close-up) and record the syllable and mark that settle the choice. If you can't, record `?` and leave disputed notes flagged. Freeze these drafts separately.
+3. Open `wider/` to check the ending on the same sheet as the title. Scan [punctuation](angka-proof.md#punctuation) again at every phrase end. Freeze the final drafts.
+4. Check `answers.txt` and grade each pass against `keys/` with `proof.sh --photo`. A `?` in the answer means **both settings gave byte-identical wide shots**. Withholding the disputed note is correct even though the bar remains unverified. A number gives the matching crop, not a guarantee the difference is legible. Count supported choices, unresolved pairs and wrong choices separately.
+
 ## Physical photos
 
 Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Use a different unfamiliar page for each condition so a clean reading cannot supply missing marks in the hard photos. Keep the same camera distance for the small-print test and print that page at half size. Include all four page edges and leave the original photo untouched.
