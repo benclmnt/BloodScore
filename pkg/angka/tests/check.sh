@@ -383,6 +383,26 @@ diff -u "$tmp/expected" "$tmp/report"
 if "$proof" --blanks "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 
+# A written skip before a verse starts still needs checking. The
+# chart has no verse columns at first, then only verse 1. Never
+# fill in the missing second row, or list the end of a slur.
+cat > "$tmp/lead.angka" <<'EOF'
+do = c
+2 ketuk
+| 1 2 |
+w1: * *
+| 3 4 |
+w1: Pa-gi
+w3: * *
+| (5 6) |
+w3: *
+| 6 7 |
+w3: Da-un
+EOF
+printf '1 w1:1*,2*\n2 w3:1*,2*\n3 w3:1*\n' > "$tmp/expected"
+"$proof" --blanks "$tmp/lead.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+
 # Identical digits and syllable counts can hide a shifted attack.
 cat > "$tmp/rhythm.angka" <<'EOF'
 do = c

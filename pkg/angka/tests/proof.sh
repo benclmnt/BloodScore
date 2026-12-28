@@ -46,7 +46,11 @@ if [[ -n $scan ]]; then
         NR == FNR {
             # The chart pads missing rows (e.g. verse 2 in a shared
             # refrain) with skips. They are not readings to check.
-            if (/^w[0-9]+:/) written[bars,substr($0,2)+0] = 1
+            if (/^w[0-9]+:/) {
+                v = substr($0,2)+0
+                written[bars,v] = 1
+                if (v > last[bars]) last[bars] = v
+            }
             if (!/^[|]/) next
             bars++
             digits = marks = ""
@@ -85,22 +89,24 @@ if [[ -n $scan ]]; then
         /^  / {
             if (scan == "marks" || scan == "arcs") next
             pos = column[bar,++seen[bar]]
-            for (i = 2; i <= NF; i++) {
-                if ($i !~ /^[0-9]+  .+/) bad = 1
-                v = $i + 0
-                blank = $i ~ /  [_*]$/
+            # Until a verse has its first syllable the chart has no
+            # column for it. An explicit row can only skip those attacks.
+            for (v = 1; v < NF || (scan == "blanks" && v <= last[bar]); v++) {
+                cell = v < NF ? $(v+1) : v "  *"
+                if (cell !~ /^[0-9]+  .+/ || cell+0 != v) bad = 1
+                blank = cell ~ /  [_*]$/
                 if (scan == "unison") {
                     if (!blank) sung[bar ":" pos] = 1
                     continue
                 }
                 if (scan == "blanks") {
                     if (!blank || !written[bar,v] || covered[bar,pos]) continue
-                    mark = substr($i,length($i))
+                    mark = substr(cell,length(cell))
                 } else {
                     if (blank) continue
                     # The token ends in a join only if an even number of
                     # backslashes precedes the hyphen. Keep it across holds.
-                    mark = match($i, /\\*-$/) && RLENGTH % 2 == 1 ? "-" : ""
+                    mark = match(cell, /\\*-$/) && RLENGTH % 2 == 1 ? "-" : ""
                 }
                 if (v > verses[bar]) verses[bar] = v
                 prior = cells[bar,v]
