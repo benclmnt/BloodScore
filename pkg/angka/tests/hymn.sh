@@ -28,6 +28,27 @@ test -s numbered-2.png
 "$bin" --hymn hymnal -o stanzas.pdf "$senja"
 "$bin" --hymn aligned -o aligned.pdf "$senja"
 for f in words stanzas aligned; do pdfinfo "$f.pdf" > info; grep -Eq '^Pages: +1$' info; done
+# Plain proofs and both hymn layouts must show both ends of a long
+# attribution. Soft breaks within a heading never enter the source.
+sed -e 's/^Judul .*/Judul Senja di tepi danau sambil memandang langit merah setelah hujan turun di pegunungan/' \
+    -e '/^Judul /a\
+Kredit Syair dan lagu oleh kelompok pemuda dan pemudi, dengan iringan gitar dan piano. Terjemahan oleh panitia kegiatan sekolah tahun 2014. Buku Biru 123
+' "$senja" > credits.angka
+"$bin" -o credits.mscz credits.angka
+"$bin" -o reopened.angka credits.mscz
+cmp credits.angka reopened.angka
+"$bin" -o proof.pdf credits.angka
+"$bin" -o native.pdf credits.mscz
+for layout in aligned hymnal; do
+    "$bin" --hymn "$layout" -o "$layout.pdf" credits.angka
+done
+for f in proof native aligned hymnal; do
+    pdftotext -layout "$f.pdf" "$f.txt"
+    grep -q 'Senja di' "$f.txt"
+    grep -q 'pegunungan' "$f.txt"
+    grep -q 'Syair dan' "$f.txt"
+    grep -q 'Biru 123' "$f.txt"
+done
 # A stanza longer than the page width must continue on another line.
 {
     head -4 "$senja"

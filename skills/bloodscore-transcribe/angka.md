@@ -66,6 +66,8 @@ For two blank attacks in a row, follow the right end of the line up to the digit
 
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
+Check above each closing repeat for a breath. The two repeat dots sit beside the barline at digit height. A comma higher up, just before the barline, belongs to the last note. In `[61'] :|` write it inside the brackets. After a retake, check the unobscured ends of the system again too.
+
 Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
 
 For a difficult page, hide the draft and make a second reading from the source alone. Keep the same bar positions in both drafts, using `| ? |` for a wholly unreadable bar. Compare them from the repository root.
@@ -78,7 +80,7 @@ Each difference shows the two readings in order. A beat includes its whole subdi
 
 If either draft fails to import, `--readings` compares the written rows and returns 40. A gap on either side leaves the bar unverified, even if both readers missed the same mark. List uncertain guesses from both readings after the filenames. Check the bar inventory before interpreting the counts. A missing row of music shifts every later comparison.
 
-Finish with a full-page proof. A crop around the music and stanzas can leave the credits outside the review. Recheck standalone verses and credits character by character, including initials, years and cross-references. Correct the text, rerender and repeat until each readable mark agrees.
+Finish with a full-page proof. A crop around the music and stanzas can leave the credits outside the review. Recheck standalone verses and credits character by character, including initials, years and cross-references. Follow a wrapped credit to its last line, even if only the reference number appears there. Keep the entire credit on one `Kredit` line in the transcription. Check the first and last words of the title and credit again on the exported page. Correct the text, rerender and repeat until each readable mark agrees.
 
 Report exact bars divided by total bars, before and after correction. An uncertain mark makes its bar unverified. List each remaining discrepancy and whether glare, curvature, small print or something else obscured the evidence. Score headers and stanza lines separately. Deliver the checked text and requested outputs. A round trip checks the encoding. Only comparison with the source checks the transcription.
 
