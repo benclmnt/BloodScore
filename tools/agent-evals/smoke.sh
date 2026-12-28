@@ -242,8 +242,8 @@ EOF
 "$b" check "$work/shared.musicxml" --json
 "$b" edit "$work/shared.musicxml" -o "$work/shared.mscz" 'transpose bars 1-1 +2' > "$work/edit"
 "$b" --text "$work/shared.mscz" > "$work/rates"
-grep -Fxq 'tempo 45 beat 3' "$work/rates"
-grep '^tempo ' "$work/rates" | tail -1 | grep -q '^tempo 90 beat 3\.99'
+grep -Fxq 'tempo 90 held 45 beat 3' "$work/rates"
+grep '^tempo ' "$work/rates" | tail -1 | grep -q '^tempo 90 hidden beat 3\.99'
 # No new note starts at either tempo mark. Verify both beats in the
 # reopened native file against the original draft.
 cat > "$work/held.bstext" <<'EOF'

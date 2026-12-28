@@ -936,6 +936,7 @@ def check_changes(binary, folder, name, source):
         changes = [
             ("key", "key -2", source.replace(bar, bar + key)),
             ("tempo", "tempo 84", source.replace(bar, bar + tempo)),
+            ("hidden", "tempo 84 hidden", source.replace(bar, bar + '<sound tempo="84"/>')),
             ("printed", "tempo 120", source.replace(bar, bar + tempo.replace("84", "120"))),
             ("late", "tempo 84 beat 3", source.replace(bar, bar + late)),
             ("fraction", "tempo 120.25 beat 3", source.replace(bar, bar + late.replace("84", "120.25"))),
@@ -965,6 +966,30 @@ def check_changes(binary, folder, name, source):
             if lost:
                 assert "- bar 2: key -2 beat 3" in diff.stdout, diff
             assert not check([saved], [source], binary)
+
+    if name == "transpose":
+        # The same playback rate can accompany three different pages.
+        first = source.replace("</attributes>", "</attributes>" + tempo, 1)
+        plain = folder / "once.musicxml"
+        plain.write_text(first)
+        images = set()
+        for kind, mark, expected in (("once", "", ""), ("repeat", tempo, "tempo 84"),
+                                     ("reminder", late, "tempo 84 beat 3")):
+            base = folder / kind
+            xml = base.with_suffix(".musicxml")
+            changed = first.replace(bar, bar + mark)
+            xml.write_text(changed)
+            round_trip(binary, base)
+            saved = base.with_suffix(".mscz")
+            assert check([saved], [changed], binary)
+            assert check([saved], [first], binary) == (not mark)
+            delta = subprocess.run([binary, "--diff", plain, saved], capture_output=True, text=True)
+            assert delta.returncode == int(bool(mark)), delta
+            assert delta.stdout == (f"+ bar 2: {expected}\n" if mark else ""), delta
+            crop = base.with_suffix(".png")
+            subprocess.run([binary, "--render", saved, "--bars", "2-2", "-o", crop], check=True)
+            images.add(crop.read_bytes())
+        assert len(images) == 3
 
 
 def edit_inputs(binary, folder, name, answers):

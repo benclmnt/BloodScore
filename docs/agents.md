@@ -32,7 +32,9 @@ The compact format handles regular bars, one staff per declared part and up to f
 
 `--diff` labels these changes with the bar number even if all notes stay the same. A common `key -2` resets every staff. Put any staff overrides after it. Each key lasts until that staff or the common key changes. The text view uses concert keys. A key can change within a bar. For example, `key -2 staff 2 beat 3` delays the alto change above until beat 3. List keys in beat order. At each beat put the common key before staff overrides.
 
-When the page has no opening tempo mark, omit the tempo line or write `tempo default`. Playback starts at 120 BPM. Use `tempo 120` only when the page actually shows that mark. To print it first on beat 3, use `tempo 120 beat 3`.
+When the page has no opening tempo mark, omit the tempo line or write `tempo default`. Playback starts at 120 BPM. Use `tempo 120` only when the page actually shows that mark. To print it first on beat 3, use `tempo 120 beat 3`. Repeat the line wherever the page repeats the mark, even at the same speed. For playback without a printed mark, use `tempo 84 hidden` or `tempo 84 hidden beat 3`.
+
+In a bar selection, `tempo 84 inherited` means an earlier rate continues here. A mark on a fermata can read `tempo 90 held 45 beat 3`. The mark sets 90 BPM and the hold temporarily plays at 45. Both descriptions are read-only. Edit the original project to keep the surrounding music and holds.
 
 Tempo applies to all staves. Give one tempo per line in increasing beat order. Beat 1 is the default. Count beats in units of the meter denominator, so beat 2.5 in 6/8 is three sixteenths into the bar. Use 5 to 999 quarter notes per minute with up to four decimal places, for example `tempo 84.25 beat 2.5`. Keep a fifth decimal if it appears in `--text`. It distinguishes playback rates that round to the same four decimals. If a draft asks for more precision than a project can store, check suggests a tempo that will survive saving. A gradual change or a hold can appear as several tempo steps. Check the original for the printed markings.
 
