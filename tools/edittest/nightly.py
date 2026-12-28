@@ -30,6 +30,7 @@ def stages(args):
     yield "writes", ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood",
                      "app/studio/edittest_tests.blood",
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"]
+    yield "studio", [sys.executable, "-IB", Path(__file__).with_name("studio.py")]
     yield "marks", [ROOT / "tools/edittest.sh", "--marks"]
     yield "regress", [*runner, "--regress"]
     yield "edit", [*runner, *sample]

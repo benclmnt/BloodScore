@@ -493,3 +493,9 @@ of bar two, both printed and hidden. It checks the tempo rows from
 again after an MSCZ save. Removing the reminder must produce exactly
 one deletion in `--diff`. Run it alone with
 `BSCORE="$PWD/app/bscore/bscore" python3 -IB tools/edittest/directions.py`.
+
+The nightly Studio stage builds the desktop entry point and runs three
+save audits in a single dry session. Rehearsal marks, bold sticking and
+slur segments on a linked staff must appear in the edited XML. Any
+`audit:` line on stderr fails the stage even on a successful exit.
+Set `REFERENCE` and run `python3 -IB tools/edittest/studio.py` to repeat it.

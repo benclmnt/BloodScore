@@ -21,6 +21,7 @@ import batch
 import nightly
 import destinations
 import mix
+import studio
 import marks as musicxml
 from findings import Finding, Reports, edit_finding
 
@@ -79,9 +80,9 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in [1] + [0] * 10]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, directions, audio, filters, writes, marks, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, directions, audio, filters, writes, desktop, marks, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
@@ -94,11 +95,22 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
         self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood", "app/studio/edittest_tests.blood",
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"])
+        self.assertEqual(desktop[-1].name, "studio.py")
         self.assertIn("--marks", marks)
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
         self.assertEqual(edit[-2], "14")
+
+    def test_studio_reports_audit_on_stderr_even_when_the_script_succeeds(self):
+        result = SimpleNamespace(returncode=0, stderr="audit: save: score 0 changed\n")
+        with patch.object(studio.subprocess, "run", return_value=result) as call:
+            with self.assertRaisesRegex(ValueError, "score 0 changed"):
+                studio.run(self.case, self.case)
+        call.assert_called_once()
+        args = call.call_args.args[0]
+        self.assertIn("--dry", args)
+        self.assertEqual(args[args.index("--do") + 1].split(",").count("audit"), 3)
 
     def test_archived_music_tracks_ties_on_individual_notes(self):
         first = "<Note><pitch>60</pitch><Spanner type='Tie'/></Note>"
