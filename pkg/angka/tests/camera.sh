@@ -14,11 +14,12 @@ if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
     shift
 fi
 drafts=
+profiles='3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($profiles)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$profiles] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
@@ -203,7 +204,24 @@ exercise() {
             exit 1
         }
     }
-    function hymnal(    j,n,row,t,a,b,c,e,f,g,v,rows,aligned) {
+    # Compare neighboring copies of a digit with independent octave dots.
+    # Six syllables lead into a two-syllable ending on each system.
+    function octaves(j,    a,b,c,x,y,z,k) {
+        a=d(); b=d(); c=d()
+        x=pick("1 2 3 4/")
+        y=pick(x " " x "^")
+        z=pick(x " " x "^")
+        if (j%2==0) {
+            if (pick("1 2")==1) return a " . . [(" y b ")]"
+            return "0 " y " [." z "] 0"
+        }
+        k=pick("1 2 3 4")
+        if (k==1) return "[" a b "] " c " " d() " [" y z "]"
+        if (k==2) return a " . [[" y z "]" b "] [" c d() "]"
+        if (k==3) return a " [." b "] " c " [" d() "[" y z "]]"
+        return "[" a "[" y z "]] " b " " c " " d()
+    }
+    function hymnal(    j,n,row,t,a,b,c,e,f,g,v,rows,aligned,breath) {
         n=split("Pa-gi me-nya-pa du-ni-a|Bu-rung ber-nya-nyi di da-han|" \
             "Em-bun me-ne-tes per-la-han|Men-ta-ri mu-lai ber-si-nar|" \
             "A-wan ber-a-rak di la-ngit|A-ngin ber-em-bus di ta-man|" \
@@ -221,7 +239,9 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile=="coda") {
+        if (profile=="octaves") {
+            split("6 2 6 2 6 2 6 2", slots, " ")
+        } else if (profile=="coda") {
             # One eight-syllable phrase per system. No divided word
             # or slur may cross either end of the return path.
             split("1 7 5 5 5 5 6 3", slots, " ")
@@ -241,7 +261,8 @@ exercise() {
             }
             if (profile=="coda" && j==3) print "Segno"
             if (profile=="coda" && j==7) print "Coda"
-            if (profile!="hymnal" && j>1 && j<8) row=sung(j)
+            if (profile=="octaves") row=octaves(j)
+            else if (profile!="hymnal" && j>1 && j<8) row=sung(j)
             else {
                 a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
                 if (slots[j]==1) row=a
@@ -251,7 +272,8 @@ exercise() {
                 if (slots[j]==3) row=a " " b " " c
             }
             if (profile=="fine" && j==8) row=row "@"
-            if ((j==4 && profile!="fine") || j==7) sub(/]?$/, "\047&", row)
+            breath=(profile=="octaves" ? pick("1 2")==1 : (j==4 && profile!="fine") || j==7)
+            if (breath) sub(/]*$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=rows; v++) print lines[v,j]
             if (profile=="coda") {
@@ -259,7 +281,7 @@ exercise() {
                 if (j==6) print "D.S. al Coda: " pick("Kembali Ulang") " dari tanda"
                 if (j==2 || j==4 || j==6) print "Break"
             }
-            if (phrased && (j==2 || j==6)) print "Break"
+            if ((phrased || profile=="octaves") && (j==2 || j==6)) print "Break"
             if (profile=="fine" && j==4) print (phrased ? "Fine: " pick("Selesai Tamat Akhir") : "Fine")
             if (profile=="fine" && j==8) print (phrased ? "D.C. al Fine: " pick("Refrain Kembali Ulang") : "D.C. al Fine")
         }
@@ -287,7 +309,7 @@ exercise() {
             print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
         }
         print ""
-        if (profile~/^(hymnal|melisma|parallel|arcs|fine|coda)$/) { hymnal(); exit }
+        if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")
