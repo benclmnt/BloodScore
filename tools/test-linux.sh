@@ -60,6 +60,7 @@ exec 3<&-
 echo 'Replaced and reopened a score, rendered PDF and WAV'
 if ! $only; then
   "$studio" --dry --do notation-select-all,action://notation/cancel "$file"
+  sleep 2
   "$studio" --shot "$out/window.png" "$file"
   [[ $(od -An -tx1 -N8 "$out/window.png" | tr -d ' \n') == 89504e470d0a1a0a ]]
   echo 'Studio ran the script and saved the window'
