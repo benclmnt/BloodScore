@@ -71,6 +71,8 @@ On a page with several aligned verses, read the final column of each bar vertica
 
 When two rows end with the same word, cover the first row and read the second from its beginning again. For instance, `Da-un se-juk` and `Pa-gi se-juk` have identical slot counts and endings. Check the letters under the first two attacks separately. A tie from the preceding bar can shift both starts one column to the right.
 
+Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5 6 7 |` the second 4 has no lyric slot. For a syllable `Pa-` on the first 4, check whether `gi` sits under 5 or 6. If the line from `Pa-` reaches 5 and `gi` sits under 6, start the new lyric row with `_ gi`. A blank under 5 with no extension takes `* gi`. Check the pickup too. A word can cross the first barline in only one of the two verses.
+
 Check above each closing repeat for a breath. The two repeat dots sit beside the barline at digit height. A comma higher up, just before the barline, belongs to the last note. In `[61'] :|` write it inside the brackets. After a retake, check the unobscured ends of the system again too.
 
 Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
@@ -98,7 +100,7 @@ blood build bscore.main -o app/bscore/bscore
 pkg/angka/tests/camera.sh out/trial 82487
 ```
 
-Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the pickup length, ties across barlines, lyric font, size and number of sung notes per bar. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
+Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the pickup length, ties across barlines, lyric font, size and number of sung notes per bar. It splits words across barlines and varies holds and skips after ties. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
 
 For the glare pages, freeze both readings from the original shots before opening `retakes/`. These show the same pages with the light moved to the other side. Make a third copy of the reviewed draft. Match each obscured region by system, bar and verse, then fill it from the second shot. Keep the first shot for any regions the new reflection covers. Run `--lyrics-check` again and report the retake score separately.
 

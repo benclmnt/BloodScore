@@ -41,15 +41,41 @@ exercise() {
         if (k==9) return "[" a b "] [" c e "]"
         return a " [" b c "]"
     }
+    function two_syllables() { return pick("Pa-gi Sa-tu Da-un Bu-mi") }
     function verse(n,    row,word) {
+        if (n==0) return ""
         if (n==1) return pick("Di Ke Dan Pun")
-        row=pick("Pa-gi Sa-tu Da-un Bu-mi")
+        row=two_syllables()
         n-=2
         while (n>0) {
             word=(n==1 ? pick("pun la na ku _") : pick("bi-ru te-rang se-juk du-a dan~ku _"))
             row=row " " word
             n-=(index(word,"-") ? 2 : 1)
         }
+        return row
+    }
+    # Split one verse at the pickup. At a tie, the next bar starts
+    # with a blank column in every verse. Vary what follows that
+    # column independently, including a hold on the first new attack.
+    function lyrics(v,n,    start,end,kind,word,row) {
+        start=carry[v]
+        carry[v]=""
+        if (start!="") n-=split(start,word," ")
+        if ((i==1 && v==pickupVerse) || tied!="") {
+            kind=(i==1 ? "join" : pick("join extend hold skip"))
+            if (kind=="join" || kind=="extend") {
+                split(two_syllables(),word,"-")
+                end=word[1] "-"
+                carry[v]=(kind=="extend" ? "_ " : "") word[2]
+            } else {
+                end=pick("ku pun la na")
+                carry[v]=(kind=="hold" ? "_" : "*")
+            }
+            n--
+        }
+        row=start " " verse(n) " " end
+        gsub(/^ +| +$/,"",row)
+        gsub(/ +/," ",row)
         return row
     }
     BEGIN {
@@ -60,6 +86,7 @@ exercise() {
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
         print ""
         pickup=pick("1 2")
+        pickupVerse=pick("1 2")
         verseTie=pick("2 3")
         refrainTie=pick("5 6")
         for (i=1; i<=8; i++) {
@@ -88,8 +115,8 @@ exercise() {
             attacks=gsub(/[1-7]/,"",line)
             attacks-=gsub(/~/,"",line)
             attacks+=(tied!="")-(incoming!="")
-            print "w1: " verse(attacks)
-            if (i<5) print "w2: " verse(attacks)
+            print "w1: " lyrics(1,attacks)
+            if (i<5) print "w2: " lyrics(2,attacks)
         }
         print "\nV 3. " pick("Air Utara Awan") " " pick("senja pagi malam")
         print "V    " pick("Langit Laut Bukit") " " pick("biru hijau luas")
