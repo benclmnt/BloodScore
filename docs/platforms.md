@@ -33,7 +33,11 @@ Each tarball in `out/` unpacks to its own directory. Keep `bin/` and
 executable, even when started elsewhere. Paths are case-sensitive. Keep
 the staging file beside the destination and use the shared verified save
 in `Place.save`. CLI exports that need an unbundled font require the
-exact face in `Resources/fonts`. Apple system font paths are unavailable.
+exact face. BloodScore checks `Resources/fonts` first, then user and system
+font directories (XDG data directories and `~/.fonts`). It recognizes the
+generated filenames and common Microsoft filenames such as `comicbd.ttf`.
+A missing font error names the file and PostScript face. Fontconfig
+substitutes can have different glyph numbers.
 
 ### Checking a build
 
@@ -170,9 +174,10 @@ Ink in this interface refers to the score renderer.
   document and SoundFont folders. The inherited MuseScore plist, Library folders
   and Apple-specific preference import have no Windows equivalent here yet.
   Test redirected Documents and missing environment variables.
-* Ship fonts, assets and sound beside the programs. Mac bundle paths,
-  /Applications and the generated /System/Library font fallbacks in
-  `pkg/draw/text_data.blood` cannot be relied on. Verify non-bundled fonts in
+* Ship fonts, assets and sound beside the programs. For unbundled faces, the
+  CLI checks `fonts` beside the executable, then `%LOCALAPPDATA%\Microsoft\Windows\Fonts`
+  and `%SystemRoot%\Fonts`. Some export tests require Apple fonts such as
+  Helvetica and SFNS. The tests report the missing file and face. Verify non-bundled fonts in
   CLI exports independently from the Studio font host. MS_BASIC_SF3 overrides
   the bundled bank. Bundle icons, UTI declarations, signing, notarization and
   DMG creation in `tools/app.sh` apply to macOS only.
