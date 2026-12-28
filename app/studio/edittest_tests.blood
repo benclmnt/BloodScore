@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT
+namespace studio
+
+// The expected target comes from the question shown to the user. Neither
+// the active tab nor the current close state tells us which answer arrived.
+priv fn close_trace(seed: u64) -> str {
+    let s = App {}
+    for i in 0..4 {
+        let _ = s.add_doc("/s/$i.mscz", "$i", ms_score.Score.new())
+        s.docs[i].touched = true
+        s.docs[i].automatic = .Current
+    }
+    let shown: Option<ClosePrompt> = .None
+    let previous: Option<ClosePrompt> = .None
+    for step in 0..48 {
+        if s.docs.is_empty() { break }
+        let x = std.rand.splitmix_word(seed, step)
+        let before = [(d.id, d.path.clone()) for d in s.docs]
+        let ix = x / 17 % before.len()
+        let removed: Option<u64> = .None
+        let write = false
+        match x % 8 {
+            0 | 1 => s.on(.CloseTab { ix })
+            2 => s.on(.Do { action: studio.tables.action_ix("quit") })
+            3 => s.on(.Tab { ix })
+            4 => if previous is .Some(old) { s.on(.Answer { button: 2, close: .Some(old) }) }
+            n => if shown is .Some(p) {
+                let button = n - 5
+                if button != 1 { removed = .Some(p.doc) }
+                write = button == 0
+                previous = shown
+                shown = .None
+                s.on(.Answer { button, close: .Some(p) })
+            }
+        }
+        let forgotten: Vec<str> = []
+        let jobs = std.mem.take(mut s.jobs)
+        for job in move jobs {
+            match move job {
+                .Write { doc, path, purpose } => {
+                    if !write || removed != .Some(doc) { return "step $step saved another document" }
+                    let .Some(i) = s.find_doc(doc) else { return "step $step missing save target" }
+                    if path != s.docs[i].path { return "step $step wrong destination" }
+                    write = false
+                    s.saved(i, path, purpose)
+                }
+                other => s.jobs.push(move other)
+            }
+        }
+        if write { return "step $step missing save" }
+        let pending = std.mem.take(mut s.jobs)
+        for job in move pending {
+            match move job {
+                .AskClose { title, prompt } => {
+                    let .Some(i) = s.find_doc(prompt.doc) else { return "step $step missing target" }
+                    if shown.is_some() || title != s.docs[i].title { return "step $step replaced question" }
+                    shown = .Some(prompt)
+                    s.prompts.push(Prompt { title, text: "", buttons: ["Save", "Cancel", "Discard"], close: shown })
+                }
+                .Forget { path } => forgotten.push(path)
+                _ => return "step $step unexpected job"
+            }
+        }
+        if forgotten != [path.clone() for (id, path) in before if removed == .Some(id)] { return "step $step wrong autosave $forgotten" }
+        if [d.id for d in s.docs] != [id for (id, _) in before if removed != .Some(id)] { return "step $step wrong tab" }
+        for d in s.docs {
+            if !d.dirty() || !(d.automatic is .Current) || s.quit { return "step $step unanswered document" }
+        }
+        if s.prompts.len() != (if shown.is_some() { 1 } else { 0 }) { return "step $step question count" }
+    }
+    ""
+}
+
+test "random close, quit and delayed answers affect only the named dirty document" {
+    for seed in 0..64 { std.test.assert_eq("seed $seed", close_trace(seed), "") }
+}
+
+test "a queued alias selects the edited tab and its newest recovery survives closing without saving" {
+    let canvas = std.hot.box_new(LinuxCanvas {})
+    defer std.hot.box_drop<LinuxCanvas>(canvas)
+    provide { StudioHost, LinuxInk(canvas), bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("studio-recovery")?
+        defer dir.close_quiet()
+        let path = "${dir.path()}/Song.mscz"
+        let other = "${dir.path()}/Other.mscz"
+        let alias = "${dir.path()}/Link.mscz"
+        let original = ms_mscx.write_mscz(path, NewScore { instruments: ["flute"], measures: 2 }.build())?
+        std.sys.Fs.write(path, original.clone())?
+        std.sys.Fs.write(other, original.clone())?
+        std.sys.Fs.symlink(path, alias)?
+        let g = Stage.new(true, false)
+        g.load(path)
+        g.load(other)
+        g.load(alias)
+        assert g.run_jobs() && g.app.docs.len() == 2 && g.app.active == 0
+        let id = g.app.docs[0].id
+        g.app.step("append-measure")
+        g.app.host(.Open { path: other.clone() })
+        g.app.host(.Open { path: alias.clone() })
+        assert g.run_jobs() && g.app.docs.len() == 2 && g.app.docs[g.app.active].id == id
+        assert g.app.docs[0].dirty() && g.app.docs[0].editor.s().measures.len() == 3
+        let _ = g.engrave()
+        g.app.on(.Autosave)
+        assert g.run_jobs()
+        for count in [3u64, 4] {
+            let t = Stage.new(true, false)
+            t.load(path)
+            assert t.run_jobs() && t.app.docs.len() == 1
+            // Hidden windows skip the recovery alert. Supply its pending
+            // document and dispatch Restore through the host callback.
+            t.app.docs[0].automatic = .Pending
+            t.app.recovering.push(t.app.docs[0].id)
+            t.app.host(.Alert { tag: 3, button: 0 })
+            assert t.run_jobs() && t.app.docs[0].dirty()
+            assert t.app.docs[0].editor.s().measures.len() == count
+            if count == 3 {
+                t.app.step("append-measure")
+                let _ = t.engrave()
+                t.app.on(.Autosave)
+                assert t.run_jobs()
+                t.app.on(.CloseTab { ix: 0 })
+                answer_sheet(mut t.app, 2)
+                let _ = t.run_jobs()
+                assert t.app.docs.is_empty() && std.sys.Fs.exists(autosave_path(path))?
+            }
+            assert std.sys.Fs.read(path)? == original && std.sys.Fs.read(other)? == original
+        }
+    }
+}
+
+test "legacy pan and overriding project balance survive an unrelated fader change" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("studio-pan")?
+        defer dir.close_quiet()
+        let source = std.sys.Fs.read_text("tools/edittest/regress/legacy-pan.mscx")?
+        for (pan, percent) in [(0i32, -100.0f32), (1, -98.0), (32, -50.0), (63, -2.0), (64, 0.0), (65, 2.0), (96, 51.0), (127, 100.0)] {
+            let xml = source.replace("value=\"0\"", "value=\"$pan\"")
+            for project in [false, true] {
+                let path = "${dir.path()}/input.mscz"
+                let c = ms_mscx.Container.new(path)
+                c.put_score(std.bytes.of_str(xml))?
+                if project {
+                    c.put(ms_mscx.AUDIO_SETTINGS, b"{\"tracks\":[{\"partId\":\"1\",\"instrumentId\":\"piano\",\"out\":{\"balance\":0.25}}]}")?
+                }
+                std.sys.Fs.write(path, ms_mscx.Container.finish(move c)?)?
+                let s = with_mix(path)?
+                let expected = if project { 25.0f32 } else { percent }
+                assert s.docs[0].strips[0].balance == expected
+                s.on(.Fader { strip: 1, to: -6.0 })
+                let out = "${dir.path()}/saved-$pan-$project.mscz"
+                assert save(mut s.docs[0], out)? is .Written { .. }
+                let back = with_mix(out)?
+                assert back.docs[0].strips[1].volume == -6.0
+                std.test.assert_eq("pan $pan override $project", back.docs[0].strips[0].balance, expected)
+            }
+        }
+    }
+}
