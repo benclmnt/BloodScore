@@ -96,8 +96,9 @@ priv struct SaveContext {
     priv snapshot: bool = false
     priv last: u64 = 0
     priv main_ids: Map<u32, ms_score.Eid> = Map.new()
-    // Chord::removeStem also removes linked components from closed parts.
-    priv removed_stem_links: Set<u32> = Set.new()
+    // Removing a stem assembly or surplus dot in layout also removes
+    // its linked copies, even in closed parts. Diagnostic output only.
+    priv removed_child_links: Set<u32> = Set.new()
     /// Link and owning part's staff count by master staff ID (Excerpt::nstaves).
     priv master_staves: Map<u64, (u32, u64)> = Map.new()
     // Live saves commit just the newly serialized identities to the editor.
@@ -872,10 +873,7 @@ priv fn write_measure(mut w: Writer, s: ms_score.Score, m: ms_score.ItemId, staf
                 element = false
                 // The display clone is the unwritten link target. Do not
                 // assign an identity to a generated element.
-                let link = s.item(id).link
-                if link != 0 && bar.mmrest_count > 0 && !w.save.main_ids.contains(link) {
-                    w.save.main_ids.insert(link, eid_of(s, id))
-                }
+                if bar.mmrest_count > 0 { w.unwritten_main(s, id) }
             }
             let at = s.segment(seg).rtick
             // Lines end at chords and rests, or before the last bar line of the score (Segment::canWriteSpannerStartEnd): that
@@ -1177,47 +1175,62 @@ priv fn write_tuplet_end(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) 
     if !parent.ok() { return }
     let next = s.tuplet_next(el)
     if !next.ok() || s.kind(next) != .Rest { return }
-    let link = s.item(next).link
     let seg = s.parent(next)
-    if link != 0 && seg.ok() && s.kind(seg) == .Segment && s.el(seg, s.track(next)) != next && !w.save.main_ids.contains(link) {
-        w.save.main_ids.insert(link, eid_of(s, next))
-    }
+    if seg.ok() && s.kind(seg) == .Segment && s.el(seg, s.track(next)) != next { w.unwritten_main(s, next) }
 }
 
-// Dots are positional: one edit makes the entire set explicit, including
-// any unchanged siblings. This rule is shared by Note and Rest.
+// An omitted but still attached main remains a link target in TWrite.
+// Do not allocate a new identity for an element we didn't write.
+priv fn Writer.unwritten_main(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    let link = s.item(id).link
+    if link != 0 && !w.save.main_ids.contains(link) { w.save.main_ids.insert(link, eid_of(s, id)) }
+}
+
+// TWrite(Note/Rest) makes the whole set explicit if any surviving
+// dot is hidden, moved or recolored, or the parent itself is hidden.
+priv fn Writer.changed_dot(w: Writer, s: ms_score.Score, first: ms_score.ItemId, limit: u64) -> bool {
+    let n: u64 = 0
+    let c = first
+    while c.ok() && n < limit {
+        if s.kind(c) == .Notedot && !w.save.removed_child_links.contains(s.item(c).link) {
+            if !s.is_visible(c) || !s.get_point(c, .Offset).is_null() || s.color(c) != ms_score.BLACK { return true }
+            n += 1
+        }
+        c = s.next(c)
+    }
+    false
+}
+
 priv fn write_dots(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     let note = s.kind(id) == .Note
     let cr = if note { s.parent(id) } else { id }
     let count = s.chord_rest(cr).dots.to_u64()
     if count == 0 && !s.first_child(id).ok() { return }
     let visible = s.is_visible(id)
-    let explicit = !visible
     let first = s.child(id, .Notedot)
-    if !first.ok() && (!explicit || count == 0) { return }
-    // Only Note::setDotRelativeLine and Rest::checkDots resize the list.
-    // When skipped, keep *all* stored dots, even on an undotted duration.
+    if !first.ok() && (visible || count == 0) { return }
     let resize = w.layout_measures && s.fits_dots(id)
-    let c = first
+    // Native files and snapshots keep the stored list, including IDs,
+    // independent properties and adjustments beyond today's duration.
+    // Only diagnostics simulate Note::setDotRelativeLine / Rest::checkDots.
+    let limit = if resize && !w.complete_lines() { count } else { std.u64.MAX }
+    let explicit = w.complete_lines() || !visible || w.changed_dot(s, first, limit)
     let n: u64 = 0
-    while c.ok() && (!resize || n < count) && !explicit {
+    let c = first
+    while c.ok() {
         if s.kind(c) == .Notedot {
-            explicit = !s.is_visible(c) || !s.get_point(c, .Offset).is_null() || s.color(c) != ms_score.BLACK
-            n += 1
+            let link = s.item(c).link
+            if n >= limit {
+                if link != 0 { let _ = w.save.removed_child_links.insert(link) }
+            } else if link == 0 || !w.save.removed_child_links.contains(link) {
+                if explicit { write_item(mut w, s, c) }
+                else { w.unwritten_main(s, c) }
+                n += 1
+            }
         }
         c = s.next(c)
     }
-    if !explicit { return }
-    n = 0
-    c = first
-    while c.ok() && (!resize || n < count) {
-        if s.kind(c) == .Notedot {
-            write_item(mut w, s, c)
-            n += 1
-        }
-        c = s.next(c)
-    }
-    if !resize { return }
+    if !explicit || !resize || n >= count { return }
     for i in n..count {
         w.start("NoteDot")
         // Slots 0 and 1 belong to the parent's two parentheses.
@@ -1233,7 +1246,7 @@ priv fn write_dots(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
 priv fn write_stored_part(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     if !w.complete_lines() {
         let link = s.item(id).link
-        if link != 0 && w.save.removed_stem_links.contains(link) { return }
+        if link != 0 && w.save.removed_child_links.contains(link) { return }
         let stem = s.kind(id) == .Stem
         let lost = w.save.plan.lost_stem_parts.contains(id)
         // ModifyDom::createStems removes the whole assembly across
@@ -1242,14 +1255,14 @@ priv fn write_stored_part(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId)
         if lost && link != 0 {
             let chord = s.parent(id)
             if !s.has_stem(chord, s.chord_rest(chord).ty, s.measure_of(chord), s.staff_of(chord), s.tick(chord)) {
-                let _ = w.save.removed_stem_links.insert(link)
+                let _ = w.save.removed_child_links.insert(link)
                 return
             }
         }
         let hidden = lost || stem && s.get_bool(s.parent(id), .NoStem)
         let resized = stem && !ms_geom.real_null(s.get_real(id, .UserLen))
         if hidden || !resized && !modified_item(s, id) {
-            if link != 0 && !w.save.main_ids.contains(link) { w.save.main_ids.insert(link, eid_of(s, id)) }
+            w.unwritten_main(s, id)
             return
         }
     }
