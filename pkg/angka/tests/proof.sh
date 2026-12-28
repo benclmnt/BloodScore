@@ -4,7 +4,7 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks complete.angka' >&2
+    echo '       proof.sh --marks|--arcs complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -12,7 +12,7 @@ readings=0
 scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
-    --marks) [[ $# == 2 ]] || usage; scan=marks; shift ;;
+    --marks|--arcs) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -26,7 +26,7 @@ if [[ -n $scan ]]; then
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" >/dev/null
-    if [[ $scan != marks ]]; then
+    if [[ $scan == angka || $scan == jianpu ]]; then
         # Read written slots directly, including redundant dots. For
         # jianpu the lines belong to the duration of each note:
         # [17] [.4] has two single underlines and no printed dot.
@@ -68,20 +68,30 @@ if [[ -n $scan ]]; then
         END { if (!bar) exit 2 }' "$tmp/draft.angka"
         exit
     fi
-    awk '/^[|]/ {
+    awk -v scan="$scan" '/^[|]/ {
+        bar++
         digits = marks = ""
         for (i = 1; i <= length($0); i++) {
             c = substr($0,i,1)
             if (c ~ /[0-7]/) {
                 digits = digits c
                 marked = 0
+                at = bar ":" length(digits)
+                if (tie) print "tie", tie, at
+                tie = ""
+            } else if (scan == "arcs") {
+                # Output in endpoint order. In (1 (2) 3) the second
+                # opening precedes the first closing in the text.
+                if (c == "~") tie = at
+                if (c == "(") starts[++opened] = bar ":" (length(digits)+1)
+                if (c == ")") print "slur", starts[++closed], at
             } else if (index("/\\^_\047",c)) {
                 if (!marked) marks = marks " " length(digits) ":"
                 marks = marks c
                 marked = 1
             }
         }
-        print ++bar, digits marks
+        if (scan == "marks") print bar, digits marks
     }
     END { if (!bar) exit 2 }' "$tmp/draft.angka"
     exit

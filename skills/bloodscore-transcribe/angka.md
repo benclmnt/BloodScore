@@ -44,6 +44,22 @@ On two tied eighths in small angka print, check the thin space between the arc a
 
 An arc over identical digits can also be a slur. Look under the second digit for a fresh syllable in **any** aligned verse. For example, two syllables under a pair of 3s support `(3 3)`. The reading `3~ 3` has only one attack. If the second column is blank, check for a hold or skip before deciding.
 
+For a page with repeated notes, trace the arcs on the photo with the draft hidden. Write one line per arc in `photo.arcs`, in the order the arcs **end**. Use `bar:digit` for each endpoint. Start both counts at 1, count the pickup as bar 1, include zeros and tied digits, and skip continuation dots and dashes. For `| 0 [3~3] 4 (5 | 5) 6 7 1^ |` the scan is
+
+```text
+tie 1:2 1:3
+slur 1:5 2:1
+```
+
+When two arcs end together, list the tie first. Compare with the complete reading from the repository root.
+
+```sh
+pkg/angka/tests/proof.sh --arcs hymn.angka > draft.arcs
+diff -u photo.arcs draft.arcs
+```
+
+If the endpoints match but the arc type differs, check which digits get lyric slots before changing the words. For example, `2 [4~4] 6 4` with `ri ber-nya-nyi` and `2 [(44)] 6 4` with `ri ber-_ nya-nyi` both pass the lyric check. Enlarge the space just after **ber**. A short baseline stroke below the hyphen and reaching the second 4 supports the slur and hold. If the source leaves both readings possible, keep the affected beats flagged.
+
 If you can read the beat but doubt a mark, append `?` to the **complete beat**, e.g. `7\?` for a possible flat or `[26_]?` for a possible low dot. This keeps the proposed rhythm, ties and lyric count available for checking and blocks export. If a tie crosses the barline, check both ends before changing any words in the next bar. Clear each flag only after verifying the beat against the page.
 
 If glare hides a digit, keep its position in a working draft with `?`. Preserve the visible duration lines. For example, in `[3[?2~]]` the third sixteenth is hidden and the last 2 starts a tie. If you cannot see the subdivision, mark the entire beat as unreadable, as in `| 1 ? [23] 4 |`. Use `| ? |` for a whole hidden bar.
@@ -155,6 +171,8 @@ Use `pkg/angka/tests/camera.sh out/book 913457 hymnal` for a single aligned vers
 For the same page format with varying rhythms and extended syllables, run `pkg/angka/tests/camera.sh out/singing 596237 melisma`. Trace each arc and lyric extension independently. With `| … (5 | 5) 6 … |`, a line from **pa** to the second 5 means the second 5 needs a slot. If the next syllable finishes the word, write `pa-` at the end of the first row and `_ gi` at the start of the next. A tie would leave that 5 without a slot. Check the hyphen beside **pa** and the start of **gi** as well as the shape of the arc.
 
 For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 parallel`. The verses hold syllables across different barlines. Read the second row without using the slurs above the melody as a guide. One verse can start a new syllable under the end of a slur while the other holds. Check the first syllable after each barline against the digit above it in both rows.
+
+Use `pkg/angka/tests/camera.sh --pdf-sheet out/arcs 638251 arcs` to practice distinguishing slurs from ties on identical digits. The first verse holds through a slur. Check the second verse independently, then trace the extension lines in the single-row refrain.
 
 To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credit below the stanzas. Then zoom in on the notation. Check the dots under the ends of beams and the hyphens above lyric extensions at full resolution.
 

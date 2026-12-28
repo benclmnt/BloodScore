@@ -17,8 +17,8 @@ drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
@@ -167,9 +167,14 @@ exercise() {
             if (m==2) row=row "["
             for (r=1; r<=m; r++) {
                 k++
-                mark=d()
+                # Same-pitch slurs keep the second lyric slot. Split
+                # other quarters into tied eighths without adding one.
+                if (profile=="arcs" && held(1,j,k)) mark=previous
+                else mark=d()
+                previous=mark
                 if (k==extend[1,j]) mark="(" mark
-                if (held(1,j,k)) mark=mark ")"
+                else if (held(1,j,k)) mark=mark ")"
+                else if (profile=="arcs" && m==1 && pick("1 2")==1) mark="[" mark "~" mark "]"
                 row=row mark
             }
             if (m==2) row=row "]"
@@ -210,7 +215,7 @@ exercise() {
             indices=indices j " "
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
-        aligned=(profile=="parallel" ? 2 : 1)
+        aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
         if (profile!="hymnal") {
             plan(2,pick("656 746 575 665 647 566"),aligned)
             plan(5,pick("456 645 555 564 654 465"),1)
@@ -251,7 +256,7 @@ exercise() {
         print "Judul " pick("Senja Pagi Petang") " " pick("Cerah Baru")
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
         print ""
-        if (profile=="hymnal" || profile=="melisma" || profile=="parallel") { hymnal(); exit }
+        if (profile~/^(hymnal|melisma|parallel|arcs)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")

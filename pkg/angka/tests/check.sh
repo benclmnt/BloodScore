@@ -258,6 +258,29 @@ if "$proof" --marks "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; the
 test ! -s "$tmp/report"
 grep -Fq 'expected music at beat 2' "$tmp/diagnostic"
 
+# Count repeated digits separately, even at a shared endpoint. A tie
+# ends on the next digit, skipping all the dots in between.
+cat > "$tmp/arcs.angka" <<'EOF'
+do = c
+4 ketuk
+| 0 [(1^1^)] 2~ . |
+| 2~ [2(4/] (4/) 0 |
+| [4/)0] (5~ 5) 6 |
+EOF
+cat > "$tmp/expected" <<'EOF'
+slur 1:2 1:3
+tie 1:4 2:1
+tie 2:1 2:2
+slur 2:3 2:4
+slur 2:4 3:1
+tie 3:3 3:4
+slur 3:3 3:4
+EOF
+"$proof" --arcs "$tmp/arcs.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+if "$proof" --arcs "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+
 # Identical digits and syllable counts can hide a shifted attack.
 cat > "$tmp/rhythm.angka" <<'EOF'
 do = c
