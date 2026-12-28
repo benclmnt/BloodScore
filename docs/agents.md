@@ -133,6 +133,14 @@ For a hairpin, put `@cresc` or `@dim` on the first event and `@end-hairpin` on t
 
 Use `@cresc-above` or `@dim-above` for a wedge above the staff. For a single event, use `G4/2@dim@end-hairpin`. A clipped view reports both endpoints, for example `hairpin @cresc staff 1 voice 1 from bar 1 beat 2 until bar 2 beat 4`. The last address is where the wedge stops. Include both bars for the editable pair. Keep overlapping lines, custom labels and lines that end inside a note in the original project.
 
+For a glissando, name the starting pitch and its destination in the **next event of the same voice**. In the first bar the line connects only the bottom two notes. In the second a wavy line carries the label “gliss.”.
+
+    part Piano
+    1.1.1 C4+E4/2@gliss(C4,G4) G4+C5/2
+    2.1.1 E4/2@gliss(E4,C5,wavy,gliss.) C5/2
+
+The third field is `solid` (default), `dashed`, `dotted` or `wavy`. After the stroke you can specify playback (`chromatic`, `whitekeys`, `blackkeys`, `diatonic` or `portamento`). Add `gliss.` last for a printed label, as in `@gliss(G4,D5,wavy,portamento,gliss.)`. Use at most one line per starting pitch. A bar line can separate the two events. If you see `@from` and `@to`, expand the range to include both endpoints. Keep longer lines, grace notes, custom labels and easing overrides in the original score. Check a native conversion with `--diff` before relying on its line styles.
+
 For sustain pedal, put `@pedal` on the first event in voice 1. Put `@change-pedal` on the attack where the player lifts and immediately presses the pedal again. Put `@end-pedal` on the **last event covered**. Here the change falls on A5 at beat 3 and the release follows E5 in the next bar.
 
     part Piano

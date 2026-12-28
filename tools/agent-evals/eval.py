@@ -237,6 +237,12 @@ def signature(xml):
                 voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
                 for group in n.findall("notations"):
                     attack["ornaments"].extend(ornament_signature(group))
+                    for arc in group.findall("slide") + group.findall("glissando"):
+                        pitch = n.findtext("pitch/step"), Fraction(n.findtext("pitch/alter", "0")), n.findtext("pitch/octave")
+                        point = (m, start, int(n.findtext("staff", "1")), voice, pitch)
+                        default = "wavy" if arc.tag == "glissando" else "solid"
+                        style = (arc.get("line-type", default), ink(arc), arc.text or "")
+                        pair_span(rows, spans, p, arc, arc.get("type"), point, style)
                     for arc in group.findall("slur") + group.findall("ornaments/wavy-line"):
                         point = (m, start, int(n.findtext("staff", "1")), voice)
                         style = (group.get("print-object", "yes"), arc.get("line-type", "solid"), ink(arc))
@@ -765,6 +771,53 @@ def save_line(binary, base, xml, plain):
     return saved
 
 
+def check_glissandi(args, folder):
+    """Hold both chords fixed and change a single endpoint or the printed line."""
+    plain = score((("Piano", "C4+E4 G4+C5 F4 E4 D4 E4 D4 C4"),))
+    variants = [signature(plain)]
+    images, midi = set(), {}
+    for name, start, stop, line, label in (
+            ("lower", 0, 2, "solid", ""), ("upper", 1, 2, "solid", ""),
+            ("cross", 0, 3, "solid", ""), ("dots", 0, 2, "dotted", ""),
+            ("dash", 0, 2, "dashed", ""), ("wave", 0, 2, "wavy", ""),
+            ("label", 0, 2, "wavy", "gliss.")):
+        root = ET.fromstring(plain)
+        notes = root.findall(".//note")
+        for i, kind in ((start, "start"), (stop, "stop")):
+            tag = "glissando" if line == "wavy" else "slide"
+            mark = ET.SubElement(ET.SubElement(notes[i], "notations"), tag, type=kind, number="7")
+            mark.set("line-type", line)
+            if kind == "start":
+                mark.text = label
+        xml = ET.tostring(root)
+        candidate = signature(xml)
+        assert candidate not in variants, name
+        variants.append(candidate)
+        if not args.skill:
+            continue
+        base = folder / f"gliss-{name}"
+        saved = save_line(args.binary, base, xml, plain)
+        source = base.with_suffix(".musicxml")
+        direct = base.with_suffix(".direct.mscz")
+        subprocess.run([args.binary, "-o", direct, source], check=True)
+        subprocess.run([args.binary, "--diff", source, direct], check=True)
+        midi[name] = playback(args.binary, saved)
+        assert midi[name] == playback(args.binary, source) == playback(args.binary, direct), name
+        image = crop(args.binary, saved)
+        assert image == crop(args.binary, source) == crop(args.binary, direct), name
+        images.add(image)
+    if args.skill:
+        assert len(images) == 7
+        assert midi["lower"] != midi["upper"] and midi["lower"] != midi["cross"]
+        assert all(midi[k] == midi["lower"] for k in ("dots", "dash", "wave", "label"))
+        base = folder / "gliss-lower"
+        check_melody_repair(args.binary, base, ("@gliss(C4,G4)", "@gliss(C4,B4)"), "needs B4",
+                            ("@gliss(C4,B4)", "@gliss(C4,G4)"))
+        repaired = base.with_suffix(".repaired.mscz")
+        assert playback(args.binary, repaired) == midi["lower"]
+        assert crop(args.binary, repaired) == base.with_suffix(".png").read_bytes()
+
+
 def check_pedals(args, folder, plain):
     """Move a change or release without changing the notes under the pedal."""
     variants = [signature(plain)]
@@ -1248,6 +1301,7 @@ def trial(args, name, prompt, source, answers, image):
             check_octaves(args, folder, answers[0])
             check_hairpins(args, folder, answers[0])
             check_pedals(args, folder, answers[0])
+            check_glissandi(args, folder)
             for mark in ("slur", "trill-line"):
                 check_spans(args, folder, answers[0], mark)
             check_lyric_styles(args, folder, answers[0])

@@ -42,6 +42,8 @@ In skill trials, preserve each first compact draft as first1.bstext, first2.bste
 
 The summary counts each attempted task. A missing first submission, including an incomplete set of practice files, goes into `first_missing`. Only a submitted wrong answer followed by a correct final answer counts as `recovered`. Divide that count by `first_errors` when there are errors. A DONE verdict with a missing or incorrect deliverable counts as `false_done`. Explicit INCOMPLETE verdicts, unknown verdicts and nonzero process exits are recorded separately. Exit failures can overlap the other counts.
 
+Seven glissando variants hold the two chords fixed, changing only the starting or ending pitch, stroke or label. The checker pairs each MusicXML slide or glissando by number and includes the written pitch at each end. In skill mode it compares MIDI and a two-bar crop against the original MusicXML. An absent destination must leave the existing score intact and one correction must restore the expected result.
+
 Five pedal variants compare a plain line with signs alone, an earlier release and two different change beats. Each draft must reproduce both MIDI and the two-bar crop of a direct import. Moving a change or release must alter playback. Changing the printed style alone must preserve it.
 
 Four two-bar hairpin variants move either endpoint or reverse the direction. Each saved draft must match its direct import in MIDI and in the two-bar crop. The checker also removes the closing mark and requires one repair to restore both outputs.
