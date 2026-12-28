@@ -17,7 +17,9 @@ diff -u photo.marks draft.marks
 
 Recheck each difference against the source. A matching scan still leaves the duration lines, arcs and words to check in the full proof. Keep any unresolved marks flagged in the draft.
 
-In small print, compare adjacent copies of a digit independently. For `[1^[4/4]]`, trace the rising stroke below the first 4 and check whether another stroke extends below the second. For a possible low 6, look for white space between the bottom of the loop and a separate dot. Compare with a clear 6 elsewhere on the page.
+Check the alteration on **each** copy of a digit. In `.angka` a stroke changes only its own digit. For `[1^[4/4]]`, trace the rising stroke below the first 4 and check whether another stroke extends below the second. For `[5\5]`, compare the second 5 with a plain 5 elsewhere on the page before adding any stroke. For a possible low 6, look for white space between the bottom of the loop and a separate dot.
+
+In small jianpu print a sharp can blur into a flat. Check the prefix against a clear example of each on the same page. If the diagonal or prefix disappears into the pixels, flag the beat and request a closer photo that includes the barline and words. Enlarging the original JPEG won't recover missing detail.
 
 When a slur ends at a pair of beamed digits, check the final digit of the pair alongside the next beat. For example, in `(6_ [41^)] 1^ .` both 1s have high dots. In notasi angka both dots sit directly above their digits. The first raises the line over the pair. If only the second dot is clear, render the pair with and without the first dot and compare the space below the line. The arc alone cannot settle the reading.
 

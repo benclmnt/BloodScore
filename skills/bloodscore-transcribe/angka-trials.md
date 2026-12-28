@@ -35,6 +35,8 @@ To isolate the tie versus slur decision, run `pkg/angka/tests/camera.sh --pdf-sh
 
 For octave dots on repeated digits, run `pkg/angka/tests/camera.sh --pdf-sheet out/dots 563298 octaves`. Scan the dots with `--marks` and the lines with `--rhythm` separately. Check for a breath at **every** barline, even after a zero or a group ending in a pair of sixteenths.
 
+For repeated accidentals, run `pkg/angka/tests/camera.sh --pdf-sheet out/strokes 6843219 strokes` with a fresh seed. Each bar has two copies of one degree in the same octave. Read their alterations independently. Compare [digits and marks](angka-proof.md#digits-and-octave-dots) before checking the lyrics. On both small-print pages, compare enlarging the first photo with taking a [closer shot](#close-up-retakes).
+
 For a refrain printed first, run `pkg/angka/tests/camera.sh --pdf-sheet out/return 976241 fine`. Check the dot inside each fermata separately from any octave dots. Follow each long slur across the barline to its last digit. In `| … (3 | [45)] 6 … |`, the syllable under 3 carries through both 4 and 5. Start the next lyric row under 6. Check the double bar at Fine in angka and the return at the end. Export with `--hymn words --order 'R 1 R 2 R 3 R 4 R'` and check the pickup and final word on all five refrain slides.
 
 To practice copying a printed return, run `pkg/angka/tests/camera.sh --pdf-sheet out/phrases 482357 phrases`. Record both credit lines independently, including initials and year. Read the words at the ends of the refrain and verse before choosing the return instructions. Copy the system boundaries with `Break` except for the automatic break after Fine. If an arc runs off the right edge, follow it onto the next line before counting the first syllable there.
@@ -82,6 +84,14 @@ out/paper/angkacamera --detail return "$page" > out/close.jpg
 ```
 
 Use the same profile twice: `heading` for the key, `glare` for the middle of a line or `return` for the right margin. The second exposure zooms in on the reflection from the opposite angle with the light moved away. Freeze both wide-shot readings before opening the close-up. Score the combined reading separately. Even if the combined draft reproduces both JPEGs, count a wrong hold or skip as a difference from the key.
+
+For half-size print, first read `out/strokes/photos/angka-small.jpg`, then review an enlarged crop of that JPEG. Freeze both readings. To simulate moving the camera closer to the **same** half-size print, run:
+
+```sh
+out/strokes/angkacamera --detail small out/strokes/print/angka-small-1.png > out/close.jpg
+```
+
+Use the original print PNG, not a reduced copy. The tool halves the print dimensions in both shots. Compare the close-up with the original by bar, especially the two ends of each duration line. Repeat for `jianpu-small` and grade the combined readings separately.
 
 ## Physical photos
 

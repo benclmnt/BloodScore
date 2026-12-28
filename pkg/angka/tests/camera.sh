@@ -14,10 +14,10 @@ if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
     shift
 fi
 drafts=
-# Keep the mixed deck stable for replay. The unison control deliberately
-# has the same rhythm on every page, so run it separately.
+# Keep the mixed deck stable for replay. Run the repeated-digit
+# controls separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison"
+profiles="$deck_profiles|unison|strokes"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -248,6 +248,22 @@ exercise() {
         }
         return row
     }
+    # A repeated digit does not inherit the previous stroke. Mix plain,
+    # raised and lowered copies in the same register, with four attacks
+    # per bar even when the pair shares a duration line.
+    function strokes(    x,octave,a,b,c,e,k) {
+        x=pick("1 2 3 4 5 6 7")
+        octave=pick("- - ^ _")
+        if (octave=="-") octave=""
+        a=pick(x " " x "/ " x "\\") octave
+        b=pick(x " " x "/ " x "\\") octave
+        c=d(); e=d()
+        k=pick("1 2 3 4")
+        if (k==1) return a " " b " [" c e "] 0"
+        if (k==2) return c " . [" a b "] " e
+        if (k==3) return "[" c e "] " a " [." b "] 0"
+        return c " " e " . [" a b "]"
+    }
     # Compare neighboring copies of a digit with independent octave dots.
     # Six syllables lead into a two-syllable ending on each system.
     function octaves(j,    a,b,c,x,y,z,k) {
@@ -283,7 +299,7 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile=="unison") {
+        if (profile=="unison" || profile=="strokes") {
             for (j=1; j<=8; j++) slots[j]=4
         } else if (profile=="octaves") {
             split("6 2 6 2 6 2 6 2", slots, " ")
@@ -308,6 +324,7 @@ exercise() {
             if (profile=="coda" && j==3) print "Segno"
             if (profile=="coda" && j==7) print "Coda"
             if (profile=="unison") row=unison()
+            else if (profile=="strokes") row=strokes()
             else if (profile=="octaves") row=octaves(j)
             else if (profile!="hymnal" && j>1 && j<8) row=sung(j)
             else {
