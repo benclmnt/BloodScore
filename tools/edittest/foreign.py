@@ -41,10 +41,10 @@ KINDS = {
     'mnx': '''Accidental Articulation BarLine BracketItem Breath Clef Dynamic Jump KeySig LaissezVib Lyrics Marker
         Ottava PartialTie Rest Slur Tempo Tie TimeSig TremoloSingleChord TremoloTwoChord Tuplet Volta''',
     'midi': 'Articulation BracketItem Clef KeySig Lyrics Rest StaffText Tempo Text Tie TimeSig Tuplet VBox',
-    'musicxml': '''Accidental Arpeggio Articulation BarLine Beam BracketItem Breath ChordLine Clef Dynamic Expression
+    'musicxml': '''Accidental Arpeggio Articulation BarLine Beam BracketItem Breath Capo ChordLine Clef Dynamic Expression
         Fermata FiguredBass FiguredBassItem Fingering FretDiagram Glissando GradualTempoChange HBox HairPin HammerOnPullOff
         Harmony HarpPedalDiagram InstrumentChange Jump KeySig LaissezVib LayoutBreak Lyrics Marker MeasureRepeat Ornament
-        Ottava Pedal PlayTechAnnotation RehearsalMark Rest Slur StaffText Stem Sticking Symbol SystemText Tapping Tempo
+        Ottava PartialTie Pedal PlayTechAnnotation RehearsalMark Rest Slur StaffText Stem Sticking Symbol SystemText Tapping Tempo
         Text TextLine Tie TimeSig TremoloSingleChord TremoloTwoChord Trill Tuplet VBox Volta''',
     'angka': 'Breath Fermata Jump KeySig LayoutBreak Lyrics Marker Rest Slur StaffText Text Tie TimeSig VBox',
     'abc': 'Clef KeySig Lyrics Rest Text Tie TimeSig VBox',
@@ -258,8 +258,28 @@ def tied_drums():
             + instruments + midi + '</score-part></part-list><part id="P1">' + ''.join(bars) + '</part></score-partwise>').encode()
 
 
+def repeat_tie():
+    # The stop precedes its start in file order. Each half belongs to
+    # one end of the jump, on the same fret counted from the capo.
+    tuning = ''.join(f'<staff-tuning line="{i}"><tuning-step>{step}</tuning-step>'
+                     f'<tuning-octave>{octave}</tuning-octave></staff-tuning>'
+                     for i, (step, octave) in enumerate(zip('EADGBE', '223334'), 1))
+
+    def note(side):
+        return ('<note><pitch><step>B</step><octave>2</octave></pitch><duration>4</duration><type>whole</type>'
+                f'<notations><tied type="{side}"/><technical><string>6</string><fret>3</fret></technical></notations></note>')
+
+    return f'''<score-partwise version="4.0"><part-list><score-part id="P1"><part-name>Guitar</part-name>
+</score-part></part-list><part id="P1"><measure number="1"><attributes><divisions>1</divisions>
+<time><beats>4</beats><beat-type>4</beat-type></time><clef><sign>TAB</sign></clef>
+<staff-details><staff-lines>6</staff-lines>{tuning}<capo>4</capo></staff-details></attributes>
+{note('stop')}</measure><measure number="2">{note('start')}<barline location="right"><repeat direction="backward"/>
+</barline></measure></part></score-partwise>'''.encode()
+
+
 EXTRA = {
     'tied-drums.musicxml': tied_drums,
+    'repeat-tie.musicxml': repeat_tie,
     'marks.ove': overture,
     'mute.ptb': lambda: powertab(muted=True),
     'signs.capx': capella,
