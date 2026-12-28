@@ -461,6 +461,7 @@ pub struct Contract {
     first_cut: Option<ms_score.Fraction> = .None
     cross_signs: Vec<Content> = []
     moved_rolls: Vec<Content> = []
+    jump_ties: Vec<Content> = []
     tail: Option<InputTail> = .None
     opening: Vec<(Content, u32)> = []
     words: Set<u64> = Set.new()
@@ -517,6 +518,13 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
         }
         c.tracks.push(part)
     }
+    if c.effect is .Clear {
+        c.jump_ties.clear()
+        for i in 0..=d.excerpts.len() {
+            let score: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+            c.resolve_jump_ties(score, i.to_u32())
+        }
+    }
     // The new first chord takes only the notes. A shared arpeggio
     // must remain on the next covered chord, even on another staff.
     if c.action == "type-action" && c.effect is .NoteInput(at, until) {
@@ -536,6 +544,30 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
                     c.moved_rolls.push(Content { track: score.item(next).track, ..row })
                 }
             }
+        }
+    }
+}
+
+// A tie can have both a written destination and one across a jump.
+// Clearing only the written destination leaves an outgoing partial at
+// the original pitch. Find the surviving jump before any notes go.
+priv fn Contract.resolve_jump_ties(mut c: Contract, s: ms_score.Score, score: u32) {
+    if !s.notes.any({ n => n.tie_back.ok() && s.kind(n.tie_back) is .PartialTie }) { return }
+    let playing = ms_score.Playing.of(s)
+    for n in s.notes {
+        let tie = n.tie_for
+        if !tie.ok() || !(s.kind(tie) is .Tie) || !s.alive(tie) { continue }
+        let .Some(row) = content_of(s, tie, score) else { continue }
+        if c.selected(row, false) || !c.selected(row, true) { continue }
+        for point in playing.points(s, s.parent(tie)) {
+            if point.follows { continue }
+            let back = s.note(point.note).tie_back
+            if !back.ok() || !(s.kind(back) is .PartialTie) { continue }
+            let .Some(incoming) = content_of(s, back, score) else { continue }
+            if c.selected(incoming, false) { continue }
+            let value = mix(mix(ms_score.PartialSpannerDirection.Outgoing.index(), 0), 0)
+            c.jump_ties.push(Content { score, kind: .PartialTie, at: row.at, track: row.track, pitch: n.pitch, value })
+            break
         }
     }
 }
@@ -683,6 +715,35 @@ priv fn cleared_line(c: Contract, r: Content, from: ms_score.Fraction) -> Option
         if end > from && end <= c.to { return .Some(Content { length: from.sub(r.at), ..r }) }
     }
     .Some(r)
+}
+
+// A cut slur continues to the next written chord or rest in the same
+// voice, searching inward from the cut. Lyrics can only end on chords.
+priv fn surviving_attack(rows: [Content], r: Content, edge: ms_score.Fraction, forward: bool) -> Option<ms_score.Fraction> {
+    let track = if forward || r.kind is .Lyrics { r.track } else { r.track2 }
+    let i = at_position(rows, r.score, edge)
+    while (forward && i < rows.len()) || (!forward && i > 0) {
+        if !forward { i -= 1 }
+        let x = rows[i]
+        if forward { i += 1 }
+        if x.score != r.score { break }
+        if x.track != track || x.gap { continue }
+        if x.kind is .Chord || x.kind is .Rest && !(r.kind is .Lyrics) { return .Some(x.at) }
+    }
+    .None
+}
+
+priv fn cut_slur(rows: [Content], r: Content, c: Contract) -> Option<Content> {
+    let (a, b) = (r.at, r.at.add(r.length))
+    let start = a >= c.from && a < c.to
+    let end = b >= c.from && b < c.to
+    if !start && !end { return .Some(r) }
+    if start && end { return .None }
+    let edge = if start { c.to } else { c.from }
+    let .Some(at) = surviving_attack(rows, r, edge, start) else { return .None }
+    if start { a = at } else { b = at }
+    if a >= b { return .None }
+    .Some(Content { at: a, length: b.sub(a), ..r })
 }
 
 priv fn moved_time(t: ms_score.Fraction, c: Contract) -> ms_score.Fraction {
@@ -1031,8 +1092,10 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     let expected = Vec.with_capacity<Content>(before.len())
     for sign in c.cross_signs { expected.push(sign) }
     for roll in c.moved_rolls { expected.push(roll) }
+    for tie in c.jump_ties { expected.push(tie) }
     let split: Set<(u32, u16)> = Set.new()
-    if c.effect is .Delete && c.to < score_end(before) {
+    let original_end = if c.effect is .Delete { score_end(before) } else { c.to }
+    if c.effect is .Delete && c.to < original_end {
         carry_signs(before, c, mut expected)
         if !c.opening.is_empty() && opening_keys(before, after, c, mut expected) is .Some(v) { return [v] }
     }
@@ -1069,6 +1132,10 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     for row in before {
         let r = row
         if c.effect is .Delete {
+            if !partial && r.kind is .Slur {
+                let .Some(line) = cut_slur(before, r, c) else { continue }
+                r = line
+            }
             if permits(c, r, false, end) { continue }
             // A tie or note line cannot end on a deleted note. Lines
             // spanning the whole cut keep both anchors and close up.
@@ -1265,7 +1332,19 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             let stays = c.effect is .Insert && r.at == c.from && (r.frame || r.end_bar || r.kind is .Clef | .Keysig | .Timesig | .BarLine)
             let at = if stays { r.at } else { moved_time(r.at, c) }
             let last = r.at.add(r.length)
-            if r.kind.is_spanner() && last > c.from { r.length = moved_time(last, c).sub(at) }
+            // An attack on the insertion beat moves with its slur.
+            // Timed lines reaching only up to that beat stay put.
+            if r.kind.is_spanner() && (last > c.from || r.kind.is_slur() && last == c.from) {
+                r.length = moved_time(last, c).sub(at)
+            }
+            if r.kind is .Lyrics && r.length.num > 0 && r.length != ms_score.OWN_CHORD && r.at < c.from {
+                if c.effect is .Delete && c.to == original_end && last >= c.from && last < c.to {
+                    let sung = surviving_attack(before, r, c.from, false) ?? r.at
+                    r.length = std.num.max(r.at, sung).sub(r.at)
+                } else if last > c.from && (c.effect is .Insert || last >= c.to) {
+                    r.length = moved_time(last, c).sub(at)
+                }
+            }
             r.at = at
         }
         expected.push(r)
