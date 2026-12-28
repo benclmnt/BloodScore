@@ -116,6 +116,8 @@ When a lyric row is uncertain, put `?` after its verse number in the draft. For 
 
 For a doubtful number, title, credit or plain stanza line, put the flag on its label (`Nomor?`, `Judul?`, `Kredit?` or `V?`). For example, `V?    Di mana?` keeps a proposed reading of an indented line while you check the rest of the page. After verifying the line, remove only the first question mark. The final question mark prints as written. Each flagged line blocks export.
 
+If the key or beat count is unreadable, write `do = ?` or `? ketuk` (or `?/4` for a fraction). The checker can still compare written tie ends and count lyric slots. Without a key it defers pitch resolution. Without a beat count it allows bars of 1 to 32 beats and defers length checks against the meter. Supply both values from the page and run the check again before exporting.
+
 Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. Each note under a slur still counts as an attack unless it continues a tie.
 
 For a tentative reading of a complete beat, append `?` to the beat. In `| 1 [23^]? 4/ 5 |`, the checker tests the two eighths as written, including their lyric slots, and reports beat 2 for review. It blocks export until you verify the reading and remove the flag. Check the proposed beat first if its ties or slurs cause errors in another bar.

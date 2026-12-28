@@ -32,6 +32,8 @@ diff -u hymn.angka check.angka
 
 Group the `--lyrics-check` diagnostics by bar. If both verses have one more syllable than sung notes, first look for a missed attack or a spurious tie in that bar. Compare each row with the source before inserting a skip or hold. Rerun the check after fixing the rows, including any holds crossing into the next bar. Never use force to pass a damaged bar.
 
+When glare covers the start of the first system, use `do = ?` for a hidden key and `? ketuk` or `?/4` for a hidden beat count. Keep the readable field if only one is missing. Check the lyric slots and written ties now. A run of four-beat bars cannot establish what was printed. Read the heading from a clearer shot and check the draft again for pitch limits and bar lengths. Either gap blocks export and leaves the header unverified in the report.
+
 For an uncertain aligned lyric row, mark the **verse number** in the draft, e.g. `w2?: Pa-gi _`. Keep the readable text and flag each affected row on both sides of a barline. The checker reports the row and still checks its slots wherever the music allows. The flag blocks export. A question mark in the words alone will print as punctuation. Recheck the entire row against a clear shot before removing the flag.
 
 For a tie mismatch, compare both printed digits, their octave dots and their accidental strokes. Check whether the arc is a slur. For example, `2~` followed by `2^` could indicate a missed dot, an extra dot or a misread arc. The checker defers the lyrics in the bar where the tie ends. Resolve the arc from the page before editing any syllables.
@@ -146,6 +148,8 @@ For a full-sheet trial use `pkg/angka/tests/camera.sh --sheet out/proofs --readi
 Check the right edge of each stanza again before grading. For an exclamation mark, look for a separate vertical stroke above the dot. Compare it with one in the same typeface and size. If glare obscures the ending in the retake, use the first shot for that line. Record unresolved punctuation separately from uncertain bars.
 
 For the glare pages, freeze both readings from the original shots before opening `retakes/`. These show the same pages with the light moved to the other side. Make a third copy of the reviewed draft. Match each obscured region by system, bar and verse, then fill it from the second shot. Keep the first shot for any regions the new reflection covers. Run `--lyrics-check` again and report the retake score separately.
+
+To test a reflection over the heading, use a fresh full-sheet trial and prepare the first exposure before looking at any pages. For example, run `out/paper/angkacamera --sheet heading out/paper/print/angka-glare-1.png > out/heading.jpg`. Read only `out/heading.jpg` until both drafts are frozen. Then use `out/paper/photos/angka-glare.jpg` as the second exposure. The two views share the same tilt. Check both the pickup and the first word of each stanza when the light moves.
 
 For jianpu, write the heading as Dutch `do =` and a fraction, e.g. `1 = E♭` becomes `do = es` with the printed meter on the next line. Convert prefix accidentals to strokes and underline groups to subdivisions. Locate each dash before filling beats. For example, `7 1 –` gives `7 1 .`, while `7 – 1` gives `7 . 1`. Score the normalized text with the same procedure as for angka. Report simulations separately from physical photos.
 

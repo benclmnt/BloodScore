@@ -249,6 +249,25 @@ grep -q 'bar 4 unverified' "$tmp/report"
 grep -Fxq 'by bar ××✓?✓✓' "$tmp/report"
 grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
 
+# Glare at the start of the first system can hide the key and meter.
+# Neither a matching gap nor a correct bar earns credit for the header.
+sed -e 's/^do = bes$/do = ?/' -e 's/^4 ketuk$/? ketuk/' "$tmp/pagi.angka" > "$tmp/heading.angka"
+for source in pagi heading; do
+    status=0
+    "$proof" --readings "$tmp/$source.angka" "$tmp/heading.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+    test "$status" -eq 40
+    grep -Fxq 'header line 1 unverified' "$tmp/report"
+    grep -Fxq 'header line 2 unverified' "$tmp/report"
+    grep -Fxq 'bars 6/6, header unverified, stanza lines 2/2' "$tmp/report"
+done
+cp "$tmp/pagi.angka" "$tmp/protected.angka"
+status=0
+"$bin" -o "$tmp/protected.angka" "$tmp/heading.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/pagi.angka" "$tmp/protected.angka"
+grep -Fq 'heading.angka:1:6: unverified key' "$tmp/diagnostic"
+grep -Fq 'heading.angka:2:1: unverified meter' "$tmp/diagnostic"
+
 # A doubtful credit and stanza ending leave all bars available
 # for comparison, including when both readers guessed identically.
 sed -e 's/^Kredit /Kredit? /' -e 's/^V    /V?    /' "$tmp/pagi.angka" > "$tmp/text.angka"
