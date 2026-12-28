@@ -686,6 +686,11 @@ selection or a forward repeat before it. Only edges affect the other
 staff. Check the drawing and repeat flags through undo, redo and MSCZ
 reopen with `blood test --frozen app/edittest/barlines.blood`.
 
+The meter tests paste two-chord tremolos on every eighth of eight
+meters, checking that both attacks keep their full sounding lengths
+and that a tremolo stays only if neither chord crosses the bar and both
+fit in the same measure. Undo must restore the original inventory.
+
 The tie tests vary the visibility of each half across a system break.
 They compare stored segment visibility with the visible arcs on each
 system. They also join the systems or hide tied frets on tablature,
