@@ -5,6 +5,10 @@
 [Blood](https://blood-lang.org/). It opens and saves the same files, produces the same engraving and accepts the same
 command-line flags.
 
+[![Watch the BloodScore launch film](site/poster-og.jpg)](https://bloodscore.org/bloodscore.mp4)
+
+▶ [Watch the launch film](https://bloodscore.org/bloodscore.mp4) (50 s)
+
 | Score | Open (BloodScore) | Open (MuseScore 4.7.8) | Memory (BloodScore) | Memory (MuseScore 4.7.8) |
 |---|---|---|---|---|
 | Beethoven 9 / IV | 0.14 s | 7.25 s | 183 MiB | 865 MiB |
