@@ -24,6 +24,13 @@ for score in "$scores"/*.mscx; do
         sep=,
     done
 done
+# Include a two-verse melisma in the same MuseScore batch.
+hymn="$ROOT/pkg/angka/tests/melisma.angka"
+for ext in mscx musicxml; do
+    "$BSCORE" -F -t -o "melisma.$ext" "$hymn"
+    mkdir "from-$ext"
+    printf ',{"in":"melisma.%s","out":"from-%s/score.mscx"}' "$ext" "$ext" >> jobs.json
+done
 printf ']\n' >> jobs.json
 "$MSCORE" -F -t -j jobs.json
 for score in "$scores"/*.mscx; do
@@ -38,3 +45,14 @@ for score in "$scores"/*.mscx; do
     cmp "$name-1.svg" "$scores/$name.svg"
     echo "$name passed"
 done
+
+# MuseScore keeps every hold in MSCX. Its MusicXML reader only starts
+# an extender at a single or final syllable. Compare every attack in
+# both verses, including blanks and the hold at the end of "hati".
+"$BSCORE" --lyrics "$hymn" > expected
+"$BSCORE" --lyrics from-mscx/score.mscx > actual
+cmp expected actual
+sed 's/_/*/g;s/ti \*/ti _/' expected > expected-xml
+"$BSCORE" --lyrics from-musicxml/score.mscx > actual-xml
+cmp expected-xml actual-xml
+echo "melisma passed"

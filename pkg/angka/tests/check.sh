@@ -146,7 +146,7 @@ grep -Fq 'slurs.angka:7:7: bar 4: unfinished slur from 4' "$tmp/diagnostic"
 
 # Each hidden digit is one note. The tie starts on the fourth attack
 # of bar 2 and removes the first attack in bar 3.
-printf 'do = c\n3 ketuk\n| 1 [2(?] 3 |\n| 4) 5 [6?~] |\nw1: Pa-gi ku\n| 2 3 4 |\nw1: Pa-gi ku\n| 1 [2?)] 3~ |\n| 3^ 4 5 |\n' > "$tmp/arcs.angka"
+printf 'do = c\n3 ketuk\n| 1 [2(?] 3 |\n| 4) 5 [6?~] |\nw1: Pa-gi\n| 2 3 4 |\nw1: Pa-gi ku\n| 1 [2?)] 3~ |\n| 3^ 4 5 |\n' > "$tmp/arcs.angka"
 status=0
 "$bin" --lyrics-check "$tmp/arcs.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
 test "$status" -eq 1
@@ -154,7 +154,8 @@ test ! -s "$tmp/chart"
 test "$(grep -c 'arcs.angka:' "$tmp/diagnostic")" -eq 7
 grep -Fq 'arcs.angka:3:8: bar 1: expected music at beat 2, subdivision 2/2' "$tmp/diagnostic"
 grep -Fq 'arcs.angka:4:10: bar 2: expected music at beat 3, subdivision 2/2' "$tmp/diagnostic"
-grep -Fq 'arcs.angka:5:5: bar 2, verse 1: 4 sung notes, 3 slots' "$tmp/diagnostic"
+grep -Fq 'arcs.angka:5:5: bar 2, verse 1: 4 sung notes, 2 slots' "$tmp/diagnostic"
+grep -Fq '3 slots with slurs or 4 for separate attacks' "$tmp/diagnostic"
 grep -Fq 'arcs.angka:7:11: bar 3, verse 1: 2 sung notes, 3 slots' "$tmp/diagnostic"
 grep -Fq 'arcs.angka:8:7: bar 4: slur ending on ? has no start' "$tmp/diagnostic"
 grep -Fq 'arcs.angka:9:3: bar 5: tie from 3 in bar 4 to 3^' "$tmp/diagnostic"
@@ -599,8 +600,8 @@ test "$status" -eq 1
 grep -q 'bars 10/12' "$tmp/report"
 grep -Fxq 'by bar ✓?✓✓✓✓✓✓✓?✓✓' "$tmp/report"
 
-# On adjacent sixteenths a wide syllable used to hide its extension.
-# With no hyphens on the page, the only lyric line must be the hold.
+# Holds still differ from skips in the file. Neither prints a baseline
+# extender on numbered staves, even for a wide syllable on sixteenths.
 printf 'do = f\n4 ketuk\n\n| 5 7_ 0 [1[2^4/]] |\nw1: Di te pi pantai _\n| 1 . . 0 |\nw1: biru\n' > "$tmp/hold.angka"
 sed 's/pantai _/pantai */' "$tmp/hold.angka" > "$tmp/skip.angka"
 for word in hold skip; do
@@ -610,9 +611,25 @@ for word in hold skip; do
     done
 done
 for ext in angka mscz; do
-    test "$(grep -c 'class="LyricsLineSegment"' "$tmp/hold-$ext-1.svg")" -eq 1
+    if grep -q 'class="LyricsLineSegment"' "$tmp/hold-$ext-1.svg"; then exit 1; fi
+    "$bin" --lyrics "$tmp/hold.$ext" | grep -Fq 'pantai _'
+    "$bin" --lyrics "$tmp/skip.$ext" | grep -Fq 'pantai *'
     if grep -q 'class="LyricsLineSegment"' "$tmp/skip-$ext-1.svg"; then exit 1; fi
 done
+
+# The two opening slurs cover eighths. Both syllables continue a
+# word. Keep both holds when exporting standard notation.
+"$bin" -o "$tmp/melisma.mscx" "$tmp/melisma.mscz"
+test "$(grep -c '<ticks_f>1/8</ticks_f>' "$tmp/melisma.mscx")" -eq 4
+test "$(grep -c '<extend/>' "$tmp/melisma.musicxml")" -eq 8
+"$bin" --lyrics-check "$tmp/melisma.mscz" > "$tmp/chart"
+grep -Fq 'verse 1: 5 attacks, 3 slots with slurs' "$tmp/chart"
+grep -Fq 'verse 2: 5 attacks, 5 separate slots' "$tmp/chart"
+printf 'w1: Se-mu-a | ber- | nya-nyi ri- | ang |\n' > "$tmp/slurred"
+"$bin" --set-lyrics 1 "$tmp/slurred" -o "$tmp/sung.mscz" "$tmp/melisma.mscz"
+"$bin" -o "$tmp/sung.angka" "$tmp/sung.mscz"
+sed 's/Se-mes-ta/Se-mu-a/' "$tmp/melisma.angka" > "$tmp/expected"
+cmp "$tmp/expected" "$tmp/sung.angka"
 
 # A minor with do on A. The syllables must follow the four undotted
 # degrees on the page, including the C across the octave boundary.

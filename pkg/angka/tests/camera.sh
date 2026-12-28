@@ -189,7 +189,10 @@ exercise() {
         total=split(words,t," ")
         for (j=first; j<first+4; j++) {
             row=""
-            for (k=1; k<=slots[j]; k++) row=row " " (held(v,j,k) ? "_" : t[++n])
+            for (k=1; k<=slots[j]; k++) {
+                if (v==1 && held(v,j,k)) continue
+                row=row " " (held(v,j,k) ? "_" : t[++n])
+            }
             gsub(/- /,"-",row)
             lines[v,j]="w" v ":" row
         }

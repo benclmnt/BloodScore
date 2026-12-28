@@ -48,11 +48,27 @@ V    Burung kecil terbang
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
 | `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last. |
 | `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
-| `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by one attack. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
+| `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. A slurred group takes one slot. Use `_` for an extra hold outside the slur. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
 | `Fine`, `D.C. al Fine` | A refrain printed first: write `Fine` after the lyric rows of its last bar, then the verse, then `D.C. al Fine` after the lyric rows of the last bar to return to the start. `Refrein` may label the first bar. The score gets MuseScore's Fine marker and D.C. al Fine jump. |
 
-In [Pagi di Bukit](../pkg/angka/tests/hyphens.angka), the first verse starts with `Pa-_ gi`. Sing **Pa** on the first two notes and **gi** on the third. The hyphen joins them into *Pagi*. The second verse starts with `A-wan _ pun`. The line extends **wan** through the third note and **pun** starts a new word. BloodScore prints the hyphen immediately before the extension line on numbered staves when a word continues. The same convention applies across the first barline in `ce-` followed by `_ rah`.
+### One syllable on several notes
+
+In [Nyanyian pagi](../pkg/angka/tests/melisma.angka), sing **Se** through the low 7, **mes** through the next 3 and **ta** on the last 3. The second verse gives each of the five notes its own syllable.
+
+```text
+| [(17_)] [(13)] 3 |
+w1: Se-mes-ta
+w2: Pa-gi di si-ni
+```
+
+![Two verses sharing the same slurs](../pkg/angka/tests/melisma.svg)
+
+Each verse can count one slot per slurred group or one per attack. Use the full count for a verse whose syllables break differently. The checker reports the count and shows the expanded placement, including `_` on held attacks. A slur can continue into the next bar. Start that row with the first new syllable, or write `w1: |` if every attack continues the group. An omitted verse row leaves that bar silent for the verse. Use `*` to skip a group.
+
+Numbered staves put the syllable under the first digit and space hyphens along the arc when the word continues. Whole words need only the arc. In [Pagi di Bukit](../pkg/angka/tests/hyphens.angka) there are no slurs, so write `Pa-_ gi` to sustain **Pa** through the second note. In `A-wan _ pun`, **wan** ends the word. Neither row prints a baseline extender. The score keeps the duration for standard notation.
+
+Use MSCZ or MSCX to keep all holds when opening a hymn in MuseScore Studio 4.7.8. MusicXML export includes `<extend/>` on held syllables. [MuseScore’s MusicXML reader](https://github.com/musescore/MuseScore/blob/v4.7.8/src/importexport/musicxml/internal/import/importmusicxmlpass2.cpp#L8293-L8297) preserves syllable placement but only imports extenders for one-syllable words and final syllables.
 
 ![Two verses with holds inside and between words](../pkg/angka/tests/hyphens.svg)
 
@@ -120,7 +136,7 @@ For a doubtful number, title, credit or plain stanza line, put the flag on its l
 
 If the key or beat count is unreadable, write `do = ?` or `? ketuk` (or `?/4` for a fraction). The checker can still compare written tie ends and count lyric slots. Without a key it defers pitch resolution. Without a beat count it allows bars of 1 to 32 beats and defers length checks against the meter. Supply both values from the page and run the check again before exporting.
 
-Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. Each note under a slur still counts as an attack unless it continues a tie.
+Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. A chain of slurs sharing a note can take one syllable. Tied continuations take no slot in either reading.
 
 For a tentative reading of a complete beat, append `?` to the beat. In `| 1 [23^]? 4/ 5 |`, the checker tests the two eighths as written, including their lyric slots, and reports beat 2 for review. It blocks export until you verify the reading and remove the flag. Check the proposed beat first if its ties or slurs cause errors in another bar.
 
@@ -164,9 +180,9 @@ The following examples are original exercises. The pictures are the SVG checks f
 
 | Convention | Example |
 | --- | --- |
-| **Notasi angka** uses overlines, a dot for each continuation and a diagonal through an altered digit. The heading uses the Dutch name of do and the beat count, as in *Kidung Jemaat*, no. 355. See [Seni Musik, Buku Panduan Guru, kelas VI, p. 102 ff.](https://static-sc.cloudapp.web.id/content/pdf/bukuteks/kurikulum21/Seni-Musik-BG-KLS-VI.pdf#page=102) and [Notasi Angka, §2.1.5.1](https://eprints.undip.ac.id/31661/5/631m99_chapter_II.pdf#page=7). | ![Notasi angka](../pkg/layout/tests/numbered/angka.svg) |
-| **Jianpu** uses underlines, dashes for whole extra beats, augmentation dots for fractions and prefix accidentals. The header gives 1. See [Numbered musical notation, Syntax](https://en.wikipedia.org/wiki/Numbered_musical_notation#Syntax) and [jianpu-ly, input guide](https://github.com/ssb22/jianpu-ly). | ![Jianpu](../pkg/layout/tests/numbered/jianpu.svg) |
-| **Galin–Paris–Chevé** groups subdivisions above the digits and uses thick continuation dots. The French heading names the key and adds *mineur* in minor. See [R. B. Litchfield, “Chevé”, Grove](https://en.wikisource.org/wiki/A_Dictionary_of_Music_and_Musicians/Chev%C3%A9) and [Manuel général de l’instruction primaire, 1905, “Partie scolaire”, II–IV](https://education.persee.fr/doc/magen_1257-5593_1905_num_72_41_43383?pageId=T51_258). As in notasi angka, the rising stroke raises and the falling stroke lowers. See the description of Galin’s notation in [Lippincott’s Magazine, August 1878](https://www.cyberlibrary.org/en/books/lippincott-s-magazine-of-popular-literature-and-science-vol-22-a91fe029/chapters/7/). | ![Chevé](../pkg/layout/tests/numbered/cheve.svg) |
+| **Notasi angka** uses overlines, a dot for each continuation and a diagonal through an altered digit. Slurs and ties curve below the digits and low dots, above the words, as in the *Kidung Jemaat* vocal arrangements (nos. 29 and 101). The heading uses the Dutch name of do and the beat count, as in *Kidung Jemaat*, no. 355. See [Seni Musik, Buku Panduan Guru, kelas VI, p. 102 ff.](https://static-sc.cloudapp.web.id/content/pdf/bukuteks/kurikulum21/Seni-Musik-BG-KLS-VI.pdf#page=102) and [Notasi Angka, §2.1.5.1](https://eprints.undip.ac.id/31661/5/631m99_chapter_II.pdf#page=7). | ![Notasi angka](../pkg/layout/tests/numbered/angka.svg) |
+| **Jianpu** uses underlines, dashes for whole extra beats, augmentation dots for fractions and prefix accidentals. Ties and slurs curve above the digits. The header gives 1. See [Numbered musical notation, Syntax](https://en.wikipedia.org/wiki/Numbered_musical_notation#Syntax) and [jianpu-ly, input guide](https://github.com/ssb22/jianpu-ly). | ![Jianpu](../pkg/layout/tests/numbered/jianpu.svg) |
+| **Galin–Paris–Chevé** groups subdivisions above the digits and uses thick continuation dots. We keep arcs above as an editorial choice. The French heading names the key and adds *mineur* in minor. See [R. B. Litchfield, “Chevé”, Grove](https://en.wikisource.org/wiki/A_Dictionary_of_Music_and_Musicians/Chev%C3%A9) and [Manuel général de l’instruction primaire, 1905, “Partie scolaire”, II–IV](https://education.persee.fr/doc/magen_1257-5593_1905_num_72_41_43383?pageId=T51_258). As in notasi angka, the rising stroke raises and the falling stroke lowers. See the description of Galin’s notation in [Lippincott’s Magazine, August 1878](https://www.cyberlibrary.org/en/books/lippincott-s-magazine-of-popular-literature-and-science-vol-22-a91fe029/chapters/7/). | ![Chevé](../pkg/layout/tests/numbered/cheve.svg) |
 
 ### Pitch and meter
 
@@ -211,7 +227,7 @@ Zero means silence. We repeat zero for each complete quarter of rest and shorten
 | Rule | Example |
 | --- | --- |
 | Stack simultaneous pitches, lowest at the bottom. Each has its own register dots. | ![Chords](../pkg/layout/tests/numbered/chords.svg) |
-| A tie joins equal pitches, a slur groups different notes. Keep the arcs above the digits. | ![Ties and slurs](../pkg/layout/tests/numbered/arcs.svg) |
+| A tie joins equal pitches. A slur can group equal or different pitches. Here the arcs sit below the digits in notasi angka. | ![Ties and slurs](../pkg/layout/tests/numbered/arcs.svg) |
 | Use the written subdivision with a tuplet count above the group. | ![Triplet](../pkg/layout/tests/numbered/tuplets.svg) |
 | Place small raised grace digits beside their main note. | ![Grace notes](../pkg/layout/tests/numbered/grace.svg) |
 | Keep bar lines, repeats, voltas, jumps, tempo, dynamics, articulations and fermatas in their usual score positions. | ![Repeat and expression marks](../pkg/layout/tests/numbered/repeats.svg) |
