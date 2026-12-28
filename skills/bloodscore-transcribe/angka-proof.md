@@ -119,7 +119,7 @@ Run `bscore --lyrics-check draft.angka`. Each gap prevents export. If only pitch
 
 A bare `?` defers that bar's lyrics. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
 
-When the checker gives two possible counts, the smaller one assumes a tie and the larger one assumes a new attack. Look at the first column in every verse. A blank can mean a skip, a hold or a tied note. If the verse counts disagree, compare the printed rows vertically and check where each syllable begins. Even unanimous counts cannot prove a tie. Verify the arc in a clearer photo and check the entire draft again.
+When the checker gives two possible attack counts, the smaller one assumes a tie and the larger one assumes a new attack. Look at the first column in every verse. A blank can mean a skip, a hold or a tied note. Compare the rows vertically. In `| 1 (2 3) 4 |`, three syllables under 1, 2 and 4 fit a fresh 1 and a slur. The same words under 2, 3 and 4 fit a tied 1 and separate attacks. Another verse can sing all four digits in the first reading. Even unanimous counts cannot prove a tie. Verify the arc in a clearer photo and check the entire draft again.
 
 ## Matching a close-up
 

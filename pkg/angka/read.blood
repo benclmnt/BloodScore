@@ -231,7 +231,13 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
     } else {
         let point = Endpoint { line, column, bar: r.number, degree: if hidden { .None } else { .Some(mark.digit) },
                                alter: mark.alter, octave: mark.octave }
-        let slurred = r.pending.slur is .Open(_)
+        // A visible ending proves that a slur crossed the gap, even
+        // when its start was hidden. It covers the whole visible prefix.
+        let closes_gap = t.stop && r.pending.slur is .Unknown
+        if closes_gap && !r.unknown_rhythm {
+            for inside in mut bar.slurred { inside = true }
+        }
+        let slurred = closes_gap || r.pending.slur is .Open(_)
         r.check_arcs(point, mut t, mut issues)
         // A marked gap is one note. Count its attack after resolving
         // the incoming tie, without creating a tone for a guessed pitch.
@@ -244,7 +250,11 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
 // A hidden incoming tie can remove just the first attack. A visible
 // disagreement between tie endpoints needs a new reading of the notes.
 @derive(Copy)
-priv enum Attacks { Known, PossibleTie(Option<(u64, u64)>), Disputed }
+priv enum Attacks { Known, PossibleTie(Option<TieEvidence>), Disputed }
+
+// Only a row that fits exactly one reading constrains the other verses.
+@derive(Copy)
+priv struct TieEvidence { verse: u64, slots: u64, tied: bool }
 
 priv fn read_bar(text: str, line: u64, scale: Option<ms_score.NumberedScale>, beats: i32, refrain: bool, number: u64,
                  mut pending: Pending, mut issues: Vec<Problem>) -> Option<(Bar, Attacks)> fails { Problem } {
@@ -348,23 +358,33 @@ priv fn BeatReader.check_arcs(mut r: BeatReader, point: Endpoint, mut t: Tone, m
     r.pending.tie = .Open(move next)
 }
 
-// All aligned rows must fit the same reading. Keep just a verse number
-// and slot count for comparison, never a guessed alignment or hold.
-priv fn check_after_gap(row: str, line: u64, first: u64, bar: u64, verse: u64, count: u64,
-                        previous: Option<(u64, u64)>) -> Attacks fails { Problem } {
+// Verses share the incoming tie, but can articulate a slur differently.
+// For each reading accept the same two row lengths as slots(), without
+// expanding any words or inferring a hold across the gap.
+priv fn check_after_gap(row: str, line: u64, first: u64, bar: u64, verse: u64, slurred: [bool],
+                        previous: Option<TieEvidence>) -> Attacks fails { Problem } {
     let label = "bar $bar, verse $verse"
     let words = ms_text.draft_lyrics(row[first..], line, first) catch { e =>
         fail problem(line, e.column, "$label: ${e.message}")
     }
     let n = words.len()
-    if n < count - 1 || n > count {
+    let count = slurred.len()
+    let tied_groups = group_count(slurred[1..])
+    let groups = tied_groups + (if slurred[0] { 0 } else { 1 })
+    let fresh = n == count || n == groups
+    let tied = n == count - 1 || n == tied_groups
+    if !fresh && !tied {
         let column = if n > count { words[count].column } else { first + 1 }
-        fail problem(line, column, "$label: ${count - 1} or $count sung notes, $n slots. Check the tie across the gap and the lyric row")
+        let hint = if groups == count { "" } else if groups == tied_groups {
+            ". Count ${slot_count(groups)} with slurs"
+        } else { ". Count $tied_groups or $groups slots with slurs" }
+        fail problem(line, column, "$label: ${count - 1} or $count sung notes, $n slots$hint. Check the tie across the gap and the lyric row")
     }
-    if previous is .Some((other, size)) && n != size {
-        fail problem(line, first + 1, "$label: $n slots, verse $other has $size. Both verses must agree on the first attack after the gap")
+    if fresh && tied { return .PossibleTie(previous) }
+    if previous is .Some(other) && tied != other.tied {
+        fail problem(line, first + 1, "$label: $n slots, verse ${other.verse} has ${other.slots}. Both verses must agree on the first attack after the gap")
     }
-    .PossibleTie(.Some((verse, n)))
+    .PossibleTie(.Some(TieEvidence { verse, slots: n, tied }))
 }
 
 // Each bar has its own line. After a damaged one, keep the printed bar
@@ -490,7 +510,7 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
             let count = h.bars[i].slurred.len()
             if attacks is .PossibleTie(previous) {
                 while h.bars[i].verses.len() < verse { h.bars[i].verses.push([]) }
-                match try check_after_gap(row, line, at + 2, number, verse, count, previous) {
+                match try check_after_gap(row, line, at + 2, number, verse, h.bars[i].slurred, previous) {
                     .Ok(next) => if !uncertain { attacks = next }
                     .Err(e) => issues.push(move e)
                 }
@@ -672,6 +692,38 @@ test "angka checks both possible counts after a gap without choosing a tie or in
     }
 }
 
+test "angka verses can articulate slurs independently after an unreadable pickup" {
+    // Compare the draft with both completions for every pair of rows.
+    let rows = ["|", "la", "Pa-gi", "Pa-gi ku", "Pa-gi da-tang", "Pa-gi da-tang ku"]
+    for (start, bar) in [("1", "1 (2 3) 4"), ("1", "(1 2) (3 4)"), ("1", "(1 2 3 4)"),
+                         ("(1", "1 2) (3 4)"), ("(1", "1 2 3~ 3)")] {
+        for a in rows {
+            for b in rows {
+                let rest = "| $bar |\nw1: $a\nw2: $b\n"
+                let fresh = (try parse("do = c\n4 ketuk\n| $start |\n$rest")).is_ok()
+                let tied = (try parse("do = c\n4 ketuk\n| $start~ |\n$rest")).is_ok()
+                let .Err(errors) = try parse("do = c\n4 ketuk\n| ? |\n$rest") else { return assert false }
+                assert errors.issues[0].line == 3
+                assert (errors.issues.len() == 1) == (fresh || tied)
+            }
+        }
+    }
+    // The ambiguous middle row must not erase the evidence from verse 1.
+    let text = "do = c\n4 ketuk\n| ? |\n| 1 (2 3) 4 |\n"
+    let .Err(errors) = try decode("${text}w1: Pa-gi\nw2: Pa-gi ku\nw3: Pa-gi da-tang\nw4: la\n") else { return assert false }
+    assert errors.issues.len() == 3
+    assert errors.issues[1].message.starts_with("bar 2, verse 3: 4 slots, verse 1 has 2")
+    assert errors.issues[2].message.contains("Count 2 or 3 slots with slurs")
+}
+
+test "angka a slur ending after a gap covers even a possibly tied first digit" {
+    let text = "do = c\n4 ketuk\n| ? |\n| 1 2) (3 4) |\nw1: la\nw2: Pa-gi ku\nw3: la\nw4: Pa-gi da-tang\nw5: Pa-gi\n"
+    let .Err(errors) = try decode(text) else { return assert false }
+    assert errors.issues.len() == 3
+    assert errors.issues[1].message.starts_with("bar 2, verse 4: 4 slots, verse 2 has 3")
+    assert errors.issues[2].message.contains("Count 1 slot with slurs")
+}
+
 test "angka a possible tie through a full bar can leave no attacks" {
     let text = "do = c\n2/4\n| ? |\n| 4~ 4~ |\nw1: |\nw2: da |\nw3: da ta |\n| 4 5 |\nw1: da ta |\n"
     let .Err(errors) = try decode(text) else { return assert false }
@@ -794,10 +846,10 @@ test "angka keeps a marked attack across dots for holds and interior bar lengths
 test "angka only checks counts supported by the visible arcs" {
     let text = "do = f\n2/4\n| ? ?~ |\nw1: la la la\n| ?' ? |\nw1: a b c\n| (? 4) |\nw1: a b c\nw2: a\nw3: a b\n| 1~ ?~ |\nw1: a\n| 2 3 |\nw1: a b c\n"
     let .Err(errors) = try decode(text) else { return assert false }
-    assert errors.issues.len() == 9
+    // Verse 2 sings through the slur in bar 3, verse 3 articulates it.
+    assert errors.issues.len() == 8
     assert errors.issues[5].message.starts_with("bar 3, verse 1: 1 or 2 sung notes, 3 slots")
-    assert errors.issues[6].message.starts_with("bar 3, verse 3: 2 slots, verse 2 has 1")
-    assert errors.issues[8].message.starts_with("bar 5: tie from 1 in bar 4 to 2")
+    assert errors.issues[7].message.starts_with("bar 5: tie from 1 in bar 4 to 2")
 }
 
 test "angka a stroke or octave dot identifies one hidden note under a duration line" {

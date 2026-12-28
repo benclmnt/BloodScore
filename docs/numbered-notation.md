@@ -176,7 +176,9 @@ A marked question mark stands for one pitched note. The checker can still count 
 
 A bare question mark could hide a rest or several notes. The checker skips that bar's lyric count but still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. A rest at the start of that bar rules out the tie.
 
-If the next bar is `| 4 5 [6~6] 7 |`, it has three sung notes if the 4 continues a tie and four otherwise. The checker flags any row outside those two counts. It also flags a three-slot verse alongside a four-slot verse because both must follow the same melody. Fill the gap and check again to verify the first attack and any holds across those bars before using the note chart.
+If the next bar is `| 4 5 [6~6] 7 |`, it has three sung notes if the 4 continues a tie and four otherwise. The checker flags any row outside those two counts. It also flags a three-slot verse alongside a four-slot verse because both must follow the same melody.
+
+With a slur, different slot counts can agree. In `| 1 (2 3) 4 |` after a gap, `w1: Pa-gi ku` and `w2: Pa-gi da-tang` both fit a fresh 1. Verse 1 sings *gi* across 2 and 3 while verse 2 sings them separately. The three slots alone could also fit a tied 1 and separate syllables on 2, 3 and 4. Fill the gap and check again to verify the first attack and any holds before using the note chart.
 
 The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format.
 
