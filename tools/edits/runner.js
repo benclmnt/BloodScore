@@ -276,6 +276,19 @@ var OPS = {
         }
         cmd("paste")
     },
+    // Measures FIRST to LAST of a staff (from 0) are copied and pasted on measure TO of staff ON. Only as copy-one-action.
+    "copy-bars-action": function(a) {
+        function range(first, last, staff) {
+            var r = measureRange(first, last)
+            staff = Math.min(staff, curScore.nstaves - 1)
+            curScore.startCmd(); curScore.selection.selectRange(r[0], r[1], staff, staff + 1); curScore.endCmd()
+        }
+        range(parseInt(a[0]), parseInt(a[1]), parseInt(a[2]))
+        // Nothing is, in a multimeasure rest. The clipboard still has what was copied in the score before.
+        if (!curScore.selection.elements.length) return
+        cmd("copy")
+        range(parseInt(a[3]), parseInt(a[3]), parseInt(a[4])); cmd("paste")
+    },
     "copy-paste": function(a) {
         selectMeasures(parseInt(a[0]), parseInt(a[1])); cmd("copy")
         selectMeasures(parseInt(a[2]), parseInt(a[2])); cmd("paste")
