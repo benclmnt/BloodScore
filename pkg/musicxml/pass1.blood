@@ -29,8 +29,8 @@ priv struct PartPlan {
     hide_individually: bool = false
     hide_when_empty: Set<u64> = Set.new()
     repeats: Vec<(u64, u64)> = []
-    // Nonempty only when the source has more than MAX_STAVES.
-    visible_numbers: Vec<i64> = []
+    // Numbers of hidden staves without notes that aren't made, see `map_staves`.
+    dropped: Vec<i64> = []
     voices: Vec<Assignment> = []
     verses: Vec<str> = []
     tags: Vec<TimedTag> = []
@@ -38,8 +38,6 @@ priv struct PartPlan {
     pedals: Vec<DirectionPoint> = []
     wedges: Vec<DirectionPoint> = []
     text_lines: Vec<DirectionPoint> = []
-    // Notes on staves beyond the voice mapper, which are left out.
-    lost: Vec<u64> = []
     // One range in tags per entry of PartSource.bars, plus the end sentinel.
     offsets: Vec<u64> = []
 }
@@ -55,8 +53,8 @@ priv struct BarTiming {
     start: Option<ms_score.LayoutBreakType> = .None
 }
 
-// engraving/dom/mscore.h: maximum staves in the MusicXML voice mapper.
-priv const MAX_STAVES: i64 = 4
+// More staves than MuseScore reads for a part (`MAX_STAVES`).
+priv const MANY_STAVES: i64 = 4
 
 // setNumberOfStavesForPart: grow, never shrink. A change after a
 // multistaff declaration indicates that some staves are sometimes hidden.
@@ -66,9 +64,11 @@ priv fn set_staves(mut plan: PartPlan, count: u64) {
     plan.staves = std.num.max(plan.staves, count)
 }
 
-priv fn map_staves(mut plan: PartPlan, d: Document, attrs: u64) fails { Error } {
+/// `opening`: before any note of the part. MuseScore reads the notes of four staves at most and leaves the others empty; we read all.
+priv fn map_staves(mut plan: PartPlan, d: Document, part: PartSource, attrs: u64, opening: bool) fails { Error } {
     let n = d.number(attrs, "staves", 0)
     if n < 0 { return }
+    if n > std.u8.MAX.to_i64() + 1 { fail .TooLarge }
     let hidden = Set.new<i64>()
     let it = d.children(attrs)
     while it.next(d) is .Some(i) {
@@ -77,37 +77,34 @@ priv fn map_staves(mut plan: PartPlan, d: Document, attrs: u64) fails { Error } 
             if number > 0 && (n == 0 || number <= n) { let _ = hidden.insert(number) }
         }
     }
-    // Too many even after discarding hidden staves: as in pass 1, ignore
-    // this declaration and let in-range note staff numbers grow the part.
-    if n - hidden.len().to_i64() > MAX_STAVES { return }
-    if n > MAX_STAVES && plan.visible_numbers.is_empty() {
-        for i in 1..=n {
-            if !hidden.contains(i) { plan.visible_numbers.push(i) }
-        }
-        let count = plan.visible_numbers.len()
-        set_staves(mut plan, count)
-        return
+    // Some programs write a great many staves and hide all but the few in use. As in MuseScore, those that are hidden at the
+    // start aren't made in such a part, but only if they have no notes.
+    if opening && n > MANY_STAVES && !hidden.is_empty() && plan.dropped.is_empty() {
+        let played = staves_with_notes(d, part)
+        for number in hidden.items_view() { if !played.contains(number) { plan.dropped.push(number) } }
+        if plan.dropped.len() == n.to_u64() { let _ = plan.dropped.try_pop() }
     }
-    // Only the block that builds the number map discards hidden staves.
-    // Resolve all other blocks now, even those without a new <staves>,
-    // against the mapping in effect at that point in pass 1.
-    if n > std.u8.MAX.to_i64() + 1 { fail .TooLarge }
-    set_staves(mut plan, n.to_u64())
+    set_staves(mut plan, n.to_u64() - [x for x in plan.dropped if x <= n].len())
     for number in hidden.items_view() {
         let index = staff_index(plan, number) ?? continue
         if index < plan.staves { let _ = plan.hide_when_empty.insert(index) }
     }
 }
 
+priv fn staves_with_notes(d: Document, part: PartSource) -> Set<i64> {
+    let out = Set.new<i64>()
+    for bar in part.bars {
+        let it = d.children(bar.body)
+        while it.next(d) is .Some(i) {
+            if d.named(i, "note") && d.child(i, "rest") == 0 { let _ = out.insert(d.number(i, "staff", 1)) }
+        }
+    }
+    out
+}
+
 priv fn staff_index(plan: PartPlan, number: i64) -> Option<u64> {
-    if plan.visible_numbers.is_empty() {
-        if number < 1 { return .None }
-        return .Some((number - 1).to_u64())
-    }
-    for i in 0..plan.visible_numbers.len() {
-        if number == plan.visible_numbers[i] { return .Some(i) }
-    }
-    .None
+    if number < 1 || plan.dropped.contains(number) { return .None }
+    .Some((number - 1).to_u64() - [x for x in plan.dropped if x < number].len())
 }
 
 priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarTiming>) -> PartPlan fails { Error } {
@@ -140,7 +137,7 @@ priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarT
         while it.next(d) is .Some(i) {
             if d.named(i, "attributes") {
                 update_clock(mut clock, d, i)?
-                map_staves(mut plan, d, i)?
+                map_staves(mut plan, d, part, i, plan.offsets.len() == 1 && stats.is_empty())?
                 plan_repeats(mut plan, d, i, bar.ordinal)
             } else if d.named(i, "print") {
                 // Pass 1 collects starts across all parts. A page break
@@ -190,20 +187,16 @@ priv fn plan_part(d: Document, part: PartSource, first: bool, mut bars: Vec<BarT
                 // an explicit staff number goes through the compact map.
                 let staff_node = d.child(i, "staff")
                 let mapped: Option<u64> = if staff_node == 0 { .Some(0) }
-                    else { staff_index(plan, integer_text(d, staff_node, 0)) }
+                    else { staff_index(plan, std.num.max(integer_text(d, staff_node, 1), 1)) }
                 if staff_node != 0 && mapped is .Some(index) { used_staves = std.num.max(used_staves, index + 1) }
                 // Some writers omit voice on subsequent notes of a chord.
                 if !chord {
                     onset = cursor
                     voice = voice_id(d, i)
-                    // setMaxStaff is independent of the four voice slots:
-                    // oversized parts keep their extra staves, but the voice
-                    // mapper drops their notes, leaving invisible gap rests.
                     staff = mapped ?? 0
                     if staff > std.u8.MAX.to_u64() { fail .TooLarge }
-                    hidden = mapped.is_none() || staff >= MAX_STAVES.to_u64()
+                    hidden = mapped.is_none()
                 }
-                if hidden && d.child(i, "rest") == 0 { plan.lost.push(i) }
                 let index = plan.tags.len()
                 if !hidden {
                     let tag = TimedTag { node: i, at: onset, rhythm: r, voice, staff: staff.to_u8(), chord, grace }
@@ -320,13 +313,26 @@ test "testLocalTimesig1: last part supplies the nominal meter, longest supplies 
     assert bar.timesig.identical(ms_score.Fraction.new(3, 4)) && bar.ticks.identical(ms_score.Fraction.new(9, 8))
 }
 
-test "testMaxNumberLevel_ref: keep staves beyond the voice mapper without aliasing voice one" {
+test "notes on any staff of a part are read, also of hidden staves" {
+    // MuseScore issue 16543, where those from the fifth on are lost.
+    for hidden in ["", "<staff-details number='2' print-object='no'/><staff-details number='6' print-object='no'/>"] {
+        let attrs = "<attributes><divisions>1</divisions><staves>16</staves>$hidden</attributes>"
+        let bar = std.text.join(["<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>$i</voice><staff>$i</staff></note>" for i in 1..=16 if i != 2], "<backup><duration>4</duration></backup>")
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$attrs$bar</measure></part></score-partwise>")?
+        let gone: u64 = if hidden.is_empty() { 0 } else { 1 }
+        assert s.staves.len() == 16 - gone && s.notes.len() == 15
+        let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+        for i in 0..s.staves.len() { assert (s.kind(s.el(seg, i * ms_score.VOICES)) is .Chord) == (i != 1 || gone == 1) }
+        if gone == 1 { assert s.staves[4].hide_when_empty is .On }
+    }
+}
+
+test "testMaxNumberLevel_ref: a note on the last of many staves is on that staff" {
     let attrs = "<attributes><divisions>1</divisions><staves>16</staves></attributes>"
     let note = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><staff>16</staff></note>"
     let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$attrs$note</measure></part></score-partwise>")?
-    assert s.staves.len() == 16 && s.notes.is_empty()
-    let rest = s.el(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), 15 * ms_score.VOICES)
-    assert rest.ok() && !s.is_visible(rest) && s.chord_rest(rest).ty is .VMeasure
+    let chord = s.el(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), 15 * ms_score.VOICES)
+    assert s.staves.len() == 16 && s.notes.len() == 1 && s.kind(chord) is .Chord
 }
 
 priv fn plan_score(d: Document, sources: Vec<PartSource>) -> (Vec<PartPlan>, Vec<BarTiming>) fails { Error } {
