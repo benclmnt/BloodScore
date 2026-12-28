@@ -524,7 +524,11 @@ after hiding the first or second voice in a newly created part.
 
 On reopen, secondary voices can divide a gap differently at beats.
 The tester compares the start and length of each uninterrupted gap.
-Written rests and rests inside tuplets are checked individually.
+Written rests and rests inside tuplets are checked individually. Splitting
+an implicit gap can add a positive cursor move just before a secondary
+voice closes. The tester accepts that insertion only if nothing else in
+the XML changed, the reopened inventory matches and the next save is
+byte-identical to the second.
 
 ## Nightly checks
 
