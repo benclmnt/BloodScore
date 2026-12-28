@@ -51,6 +51,89 @@ def score(parts, verses=(), fifths=0):
         body += "</part>"
     return f'<score-partwise version="4.0"><part-list>{names}</part-list>{body}</score-partwise>'
 
+# Harder exercises. Bars split by |, each note PITCH/LENGTH in sixteenths
+# (r for a rest, + joins chord pitches, a trailing ~ ties into the next note).
+# Lyric lines give one slot per attack: a trailing - continues the word,
+# a trailing _ holds it over the following notes, and * leaves a slot empty.
+LENGTHS = {1: ("16th", 0), 2: ("eighth", 0), 3: ("eighth", 1), 4: ("quarter", 0), 6: ("quarter", 1),
+           8: ("half", 0), 12: ("half", 1), 16: ("whole", 0)}
+HYMN34 = dict(
+    meter=(3, 4), fifths=2, tempo=96, dynamic="mf", pickup=True,
+    parts=(("Soprano", "A4/4 | D5/6 C#5/2 B4/4 | A4/8 F#4/4 | G4/4 B4/4 A4/2 G4/2 | D4/8"),
+           ("Alto", "F#4/4 | F#4/8 F#4/4 | E4/8 D4/4 | D4/4 D4/4 C#4/4 | D4/8"),
+           ("Tenor", "D4/4 | A3/8 B3/4 | C#4/8 A3/4 | B3/4 G3/4 A3/4~ | A3/8"),
+           ("Bass", "D3/4 | D3/8 B2/4 | A2/8 D3/4 | G2/4 G3/4 A2/4 | D3/8")),
+    verses=("The | morn- ing light | comes o- | ver the hills_ * | bright",
+            "And | eve- ning falls | so qui- | et on the_ * | land"))
+RHYTHM = dict(
+    meter=(4, 4), fifths=-1, tempo=None, dynamic=None, pickup=False,
+    parts=(("Voice", "F4/4 A4/2 C5/2 D5/6 C5/2 | Bb4/3 A4/1 G4/4 r/4 C5/4 | A4/2 G4/2 F4/2 E4/2 F4/8"),),
+    verses=("Sing a mer- ry song | while the sun is | high a- bove the town",))
+
+
+# MuseScore's default velocity for each dynamic mark.
+MARK_VELOCITY = dict(ppp=16, pp=33, p=49, mp=64, mf=80, f=96, ff=112, fff=126)
+
+
+def rich_score(meter, fifths, tempo, dynamic, pickup, parts, verses):
+    names, body = "", ""
+    for i, (name, line) in enumerate(parts, 1):
+        names += f'<score-part id="P{i}"><part-name>{name}</part-name></score-part>'
+        body += f'<part id="P{i}">'
+        syllables = [v.replace("|", " ").split() for v in verses] if i == 1 else []
+        attack, tied = 0, False
+        for bar, notes in enumerate(line.split("|")):
+            number = bar if pickup else bar + 1
+            body += f'<measure number="{number}"' + (' implicit="yes">' if pickup and not bar else ">")
+            if not bar:
+                clef = ("F", 4) if name == "Bass" else ("G", 2)
+                octave = "<clef-octave-change>-1</clef-octave-change>" if name == "Tenor" else ""
+                body += (f'<attributes><divisions>4</divisions><key><fifths>{fifths}</fifths></key>'
+                         f'<time><beats>{meter[0]}</beats><beat-type>{meter[1]}</beat-type></time>'
+                         f'<clef><sign>{clef[0]}</sign><line>{clef[1]}</line>{octave}</clef></attributes>')
+                if tempo and i == 1:
+                    body += (f'<direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit>'
+                             f'<per-minute>{tempo}</per-minute></metronome></direction-type><sound tempo="{tempo}"/></direction>')
+                if dynamic:
+                    body += (f'<direction placement="below"><direction-type><dynamics><{dynamic}/></dynamics>'
+                             f'</direction-type></direction>')
+            for token in notes.split():
+                pitches, length = token.rstrip("~").split("/")
+                kind, dots = LENGTHS[int(length)]
+                held, tied = tied, token.endswith("~")
+                for j, pitch in enumerate(pitches.split("+")):
+                    body += "<note>" + ("<chord/>" if j else "")
+                    if pitch == "r":
+                        body += "<rest/>"
+                    else:
+                        alter = pitch.count("#") - pitch[1:].count("b")
+                        body += (f"<pitch><step>{pitch[0]}</step>" + (f"<alter>{alter}</alter>" if alter else "")
+                                 + f"<octave>{pitch[-1]}</octave></pitch>")
+                    body += f"<duration>{length}</duration>"
+                    body += ('<tie type="stop"/>' if held else "") + ('<tie type="start"/>' if tied else "")
+                    body += f"<voice>1</voice><type>{kind}</type>" + "<dot/>" * dots
+                    ties = ('<tied type="stop"/>' if held else "") + ('<tied type="start"/>' if tied else "")
+                    if ties:
+                        body += f"<notations>{ties}</notations>"
+                    if pitch != "r" and not held and not j:
+                        for v, words in enumerate(syllables, 1):
+                            word = words[attack]
+                            if word == "*":
+                                continue
+                            text = word.rstrip("-_")
+                            starts = attack == 0 or not words[attack-1].endswith("-")
+                            ends = not word.endswith("-")
+                            syllabic = ("single" if ends else "begin") if starts else ("end" if ends else "middle")
+                            body += (f'<lyric number="{v}"><syllabic>{syllabic}</syllabic><text>{text}</text>'
+                                     + ("<extend/>" if word.endswith("_") else "") + "</lyric>")
+                    body += "</note>"
+                if pitches != "r" and not held:
+                    attack += 1
+            body += "</measure>"
+        body += "</part>"
+    return f'<score-partwise version="4.0"><part-list>{names}</part-list>{body}</score-partwise>'
+
+
 def ink(element, fallback="#000000"):
     color = element.get("color", fallback).upper() if element is not None else fallback
     # MusicXML's optional first byte is opacity.
@@ -190,8 +273,13 @@ def signature(xml):
                     for sound in n.iter("sound"):
                         offset = sound.findtext("offset", n.findtext("offset", "0"))
                         when = m, at + Fraction(offset) / div
-                        if "dynamics" in sound.attrib:
-                            rows.append(("velocity", p, when, Fraction(sound.get("dynamics"))))
+                        # A level equal to its mark's default velocity adds nothing:
+                        # exporters write it, hand-written files usually omit it.
+                        marks = [x.tag for d in n.findall("direction-type/dynamics") for x in d]
+                        level = Fraction(sound.get("dynamics", "-1"))
+                        implied = len(marks) == 1 and (level * 9 + 5) // 10 == MARK_VELOCITY.get(marks[0])
+                        if "dynamics" in sound.attrib and not implied:
+                            rows.append(("velocity", p, when, level))
                         if "tempo" not in sound.attrib:
                             continue
                         bpm = Fraction(sound.get("tempo"))
@@ -291,6 +379,9 @@ def tasks():
     melody = score((S,), WORDS[:1])
     for name, xml in (("melody", melody), ("satb", hymn), ("piano", score(PIANO))):
         yield name, "Transcribe page.png in staff order including words and chords.", xml, [xml], True
+    for name, spec in (("hymn34", HYMN34), ("rhythm", RHYTHM)):
+        xml = rich_score(**spec)
+        yield name, "Transcribe page.png in staff order including every verse, tempo and dynamic.", xml, [xml], True
     yield "verses", "Add verses 2-4 to the soprano. " + " / ".join(WORDS[1:]), hymn, [score(CHOIR, WORDS)], False
     yield "transpose", "Transpose everything up a major second, including key.", melody, [score(UP, WORDS[:1], 2)], False
     yield "repair", "Fix bar 1 beat 2 to G4 and put 'glide home' in that order on beats 3 and 4.", score(BAD, [WORDS[0].replace("glide home","home glide")]), [melody], False
@@ -1331,6 +1422,20 @@ def trial(args, name, prompt, source, answers, image):
             check_chord_ties(args, folder)
             split = answers[0].replace("<note><chord/>", "<backup><duration>1</duration></backup><note>", 1)
             assert signature(split) != signature(answers[0])
+        if name == "hymn34":
+            plain = signature(answers[0])
+            mf = "<dynamics><mf/></dynamics></direction-type>"
+            assert signature(answers[0].replace(mf, mf + '<sound dynamics="88.89"/>')) == plain
+            for wrong in (
+                # A pickup padded to a full bar with rests.
+                answers[0].replace('<measure number="0" implicit="yes">', '<measure number="0">'
+                                   '<note><rest/><duration>8</duration><voice>1</voice><type>half</type></note>', 1),
+                answers[0].replace('<tie type="start"/>', "", 1),
+                answers[0].replace("<extend/>", "", 1),
+                answers[0].replace(mf, mf + '<sound dynamics="60"/>', 1),
+                answers[0].replace("<dot/>", "", 1).replace("<duration>6</duration>", "<duration>4</duration>", 1),
+            ):
+                assert signature(wrong) != plain
         if name == "satb":
             root = ET.fromstring(answers[0])
             root[1:] = reversed(root[1:])

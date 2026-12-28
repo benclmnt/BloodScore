@@ -19,7 +19,7 @@ The duration in `set` checks that you found the intended note. For example, if y
 
 ## Input limits
 
-The compact format handles regular bars, one staff per declared part and up to four voices. Put changes to meter, key or tempo before the first voice of a bar. This example moves the second staff to two flats in bar 2 and slows both parts on beat 3.
+The compact format handles one staff per declared part and up to four voices. A bar whose actual length differs from its meter, such as a pickup or a short last bar, takes a `length` line: `length 1/4` before a one-beat pickup in 3/4. Its rows fill only that length. A pickup without one gets a check error that suggests the line. Put changes to meter, key or tempo before the first voice of a bar. This example moves the second staff to two flats in bar 2 and slows both parts on beat 3.
 
     part Soprano
     part Alto
