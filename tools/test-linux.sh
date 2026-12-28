@@ -9,6 +9,12 @@ if [[ -d $root/bin ]]; then
 else
   cli=$root/../app/bscore/bscore
   studio=$root/../app/studio/studio
+  # Linked checkouts share the reference tree in the main checkout.
+  if [[ -z ${MS_BASIC_SF3:-} && -e $root/../.git ]]; then
+    . "$root/env.sh"
+    bank="$REFERENCE/src/share/sound/MS Basic.sf3"
+    if [[ -f $bank ]]; then export MS_BASIC_SF3="$bank"; fi
+  fi
 fi
 cli=${BSCORE:-$cli}
 studio=${STUDIO:-$studio}

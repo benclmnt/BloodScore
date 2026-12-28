@@ -52,6 +52,25 @@ replacement through a symlink with the old file open, reopens the result
 and writes PDF and WAV. Omit `--cli` for a Studio build to run the dry
 selection script and save a screenshot. Use a short playable first score.
 
+For wider checks, compare exports from the same revision on two hosts.
+Run the first command on the Mac, transfer the JSON file and the same
+scores, then run the second from the unpacked archive. This optional
+check uses Python 3 and keeps temporary exports for one format at a time.
+
+```sh
+python3 tools/linux-exports.py reference/src/vtest/scores --record mac-exports.json
+python3 linux-exports.py /path/to/scores --check mac-exports.json
+```
+
+The file records SHA-256 hashes of the inputs and every output, including
+project sidecars and numbered pages. The check covers MSCX, MSCZ, MusicXML,
+MXL, MEI, MIDI, SVG, PNG, PDF, metadata and elements. It ignores only the MEI
+publication timestamp. Run both hosts on the same date for scores without a
+creation date. Use `--formats mid pdf` to limit the check. For the full
+vtest corpus the two tablature font cases require Wingdings and Comic Sans
+MS, including its bold face. Supply the exact files locally in
+`Resources/fonts` for page exports. These fonts are absent from the archive.
+
 ### Studio status
 
 * The Linux host watches an eventfd and the ALSA sequencer with epoll.
@@ -75,7 +94,9 @@ selection script and save a screenshot. Use a short playable first score.
 * FileChooser, OpenURI and Print use the XDG desktop portal over the
   session bus. The call waits for a response. Printing passes a PDF as
   a file descriptor. Check cancellation, Unicode filenames and the
-  unsaved-changes prompt before using real scores.
+  unsaved-changes prompt before using real scores. On the GTK portal,
+  the Cancel button returns a cancellation. Escape can return a general
+  failure instead, which Studio reports as an error.
 * The `--studio` tarball includes
   an application entry, icon and shared MIME definitions. Put `bin` on
   the desktop session's PATH and install the files under `share` into

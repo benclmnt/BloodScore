@@ -50,7 +50,7 @@ build_linux bscore bscore
 cp -R pkg/draw/fonts "$res/"
 cp LICENSE LICENSE-MIT NOTICE pkg/synth/OPUS-LICENSE "$res/"
 cp "$REFERENCE/src/share/sound/MS Basic"{.sf3,_License.md} "$res/sound/"
-cp tools/test-linux.sh "$app/"
+cp tools/test-linux.sh tools/linux-exports.py "$app/"
 if [[ $kind == studio ]]; then
   # Blood 0.0.23 disables GNU assembly in dependency sources. Its first-party
   # UI emits ELF .deplibs directives to declare the desktop libraries. Allow
