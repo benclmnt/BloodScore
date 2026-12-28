@@ -70,6 +70,8 @@ For a return, trace the playing order on the photo before checking the draft. Nu
 pkg/angka/tests/proof.sh --route hymn.angka
 ```
 
+At a repeat, look for two vertically aligned dots beside the double bar. Dots on the right start the **next** bar with `|:`. Dots on the left end the **preceding** bar with `:|`. If glare obscures them, mark the proposed barline `|:?`, `:|?` or `|?` until you can verify it. Keep the question mark attached. In `|:? 1 2 |` both digits are clear. The flag blocks export and the route check but preserves the lyric check. A breath above the line belongs to the previous note or rest even at a repeat start.
+
 For example, a pickup, a bar starting at the segno and ending at *Ke Coda*, a bar ending at *Kembali*, then a coda can give `1 2 3 2 4`. Write `Segno` before bar 2, `To Coda: Ke Coda` after it, `D.S. al Coda: Kembali` after bar 3 and `Coda` before bar 4. With `D.C. al Coda: Kembali` the same printed word sends the singer back through the pickup: `1 2 3 1 2 4`. An identical picture cannot settle this difference. If the return point is unclear, ask before choosing it.
 
 Keep an uncertain marker or jump in the draft with a leading `? `, as in `? Segno` or `? D.S. al Coda: Kembali`. This blocks export without losing the words or the lyric checks. A visible segno alone does not settle the jump. Check the **end** of the instruction: *dari awal* sends the singer to the beginning, *dari tanda* to the sign. If glare hides the words, leave the proposed meaning flagged without a colon and request the right margin. Verify the words and trace the route before clearing the flags. Check the breath below each instruction too.
@@ -182,6 +184,8 @@ pkg/angka/tests/camera.sh out/trial 82487
 Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the pickup length, ties across barlines, lyric font, size and number of sung notes per bar. It splits words across barlines and varies holds and skips after ties. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
 
 The default meter is 4/4. For a separate trial in 3/4, run `pkg/angka/tests/camera.sh out/triple 491385 3` with a fresh seed. This adds eighth rests on either side of sung notes. Count the last bar after the repeat carefully. With a two-beat pickup it can consist of just one note and an eighth rest sharing one line.
+
+For repeats across a line break in 2/4, run `pkg/angka/tests/camera.sh --pdf-sheet out/repeats 4198537 2`. Include the pickup when tracing the route. Check the first digit on the second system separately from the repeated key heading. A jianpu `1` can have both a high dot and an augmentation dot, as in `1^ [.7_]`. Look directly above the 1 before looking to its right.
 
 Use `pkg/angka/tests/camera.sh out/long 827306 sustain` to practice long notes in 4/4. Each page includes a tie through an entire bar, a different tie ending partway through a bar and four beats of silence.
 

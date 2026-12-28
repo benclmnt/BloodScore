@@ -233,6 +233,16 @@ original {
     if (/^[|]/) {
         gsub(/ +/, " ")
         b = ++written[file]
+        # Keep each proposed barline for comparison, even when the
+        # repeat dots were on the other side of the line.
+        if ($1 ~ /^[|]:?[?]$/) {
+            pending_start[b] = 1
+            sub(/[?]$/, "", $1)
+        }
+        if ($NF ~ /^:?[|][?]$/) {
+            pending_end[b] = 1
+            sub(/[?]$/, "", $NF)
+        }
         # A trailing flag on a proposed beat occupies no time. Keep
         # every gap that stands for a digit, including (? and [1?].
         for (j = 2; j < NF; j++) {
@@ -329,6 +339,8 @@ END {
         if (music || unverified) {
             if (i in pending_open) print "  opening sign unverified"
             if (i in pending_close) print "  closing sign unverified"
+            if (i in pending_start) print "  opening barline unverified"
+            if (i in pending_end) print "  closing barline unverified"
             compare("section", section[1,i], section[2,i])
             compare("sign", sign[1,i], sign[2,i])
             notation(i)

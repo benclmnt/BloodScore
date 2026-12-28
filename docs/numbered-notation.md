@@ -162,6 +162,8 @@ If the key or beat count is unreadable, write `do = ?` or `? ketuk` (or `?/4` fo
 
 Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. A chain of slurs sharing a note can take one syllable. Tied continuations take no slot in either reading.
 
+If the repeat dots are unclear, append `?` to the barline itself: `|:?` for a possible repeat start, `:|?` for a possible end, or `|?` for a proposed plain barline. In `|:? 1 2 |` both beats are known. In `| ? 2 |` the first beat is missing. A doubtful barline blocks export but leaves the beats and lyric slots available for checking.
+
 For a tentative reading of a complete beat, append `?` to the beat. In `| 1 [23^]? 4/ 5 |`, the checker tests the two eighths as written, including their lyric slots, and reports beat 2 for review. It blocks export until you verify the reading and remove the flag. Check the proposed beat first if its ties or slurs cause errors in another bar.
 
 Use `?` for an unreadable slot in a working draft. Keep the duration lines you can see. In `[3[?2~]]` the gap covers the third sixteenth of the beat, and the final 2 still starts a tie. Use a bare `?` for an unreadable beat or `| ? |` for a whole missing bar.

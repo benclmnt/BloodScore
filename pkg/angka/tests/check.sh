@@ -405,6 +405,28 @@ status=0
 test "$status" -eq 40
 cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 
+# Repeat dots belong to the bar they point into. Keep the proposed
+# barlines in the comparison, but never play or save a guess.
+sed -e 's/^|:/|:?/' -e 's/:|$/|?/' "$tmp/pagi.angka" > "$tmp/dots.angka"
+for source in pagi dots; do
+    status=0
+    "$proof" --readings "$tmp/$source.angka" "$tmp/dots.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+    test "$status" -eq 40
+    grep -Fxq 'by bar ✓✓✓??✓' "$tmp/report"
+    grep -Fxq '  opening barline unverified' "$tmp/report"
+    grep -Fxq '  closing barline unverified' "$tmp/report"
+    if grep -Fq 'start  <' "$tmp/report"; then exit 1; fi
+    if [[ $source == pagi ]]; then grep -Fxq '  end  <:|> vs <|>' "$tmp/report"; fi
+done
+if "$proof" --route "$tmp/dots.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+grep -Fq 'bar 4: unverified opening barline' "$tmp/diagnostic"
+grep -Fq 'bar 5: unverified closing barline' "$tmp/diagnostic"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/dots.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A missing return invalidates the draft. Keep the other written bars
 # gradable and charge each missing sign to the bar before it.
 sed '/^Fine$/d; /^D\.C\. al Fine$/d' "$tmp/kembali.angka" > "$tmp/no-signs.angka"

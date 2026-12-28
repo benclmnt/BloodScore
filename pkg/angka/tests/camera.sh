@@ -14,7 +14,7 @@ if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
     shift
 fi
 drafts=
-profiles='3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
+profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
@@ -26,7 +26,7 @@ else
     profile=${3-4}
 fi
 beats=4
-if [[ $profile == 3 ]]; then beats=3; fi
+if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
 mkdir "$1"
 out="$(cd "$1" && pwd)"
 mkdir "$out"/{photos,retakes,print}
@@ -110,6 +110,28 @@ exercise() {
         gsub(/^ +| +$/,"",row)
         gsub(/ +/," ",row)
         return row
+    }
+    # A repeat spanning a system break. Vary both boundaries independently
+    # of breaths and keep each word inside one two-beat bar.
+    function repeats(    start,stop,j,a,b,k,row) {
+        row=d()
+        start=pick("2 3 4")
+        stop=pick("5 6 7")
+        for (j=1; j<=8; j++) {
+            if (j==8) row=d() "@"
+            else if (j>1) {
+                k=pick("1 2 3 4")
+                if (k==4) { a=single(); b=single() }
+                else { a=d(); b=d() }
+                if (k==1) row=a " [." b "]"
+                else if (k==2) row="[" a b "] 0"
+                else row=a " " b
+            }
+            if (j<8 && pick("1 2 3")==1) sub(/]*$/, "\047&", row)
+            print (j==start ? "|: " : "| ") row (j==stop ? " :|" : " |")
+            print "w1: " verse(j==1 || j==8 ? 1 : 2)
+            if (j==4) print "Break"
+        }
     }
     # One tie takes the whole next bar. The other leaves room
     # for a new syllable after two beats.
@@ -309,6 +331,7 @@ exercise() {
             print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
         }
         print ""
+        if (profile==2) { repeats(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
