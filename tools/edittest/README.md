@@ -95,7 +95,11 @@ The `legacy` theme generates MuseScore 3.02 scores with an ornament written
 as an articulation and staff text split across style runs. Each
 `case proof-legacy N` checks symbol, visibility, offset, automatic placement
 and the exact spaces between words immediately after import and again
-after verified MSCX and MSCZ saves. The report includes the 3.02 input.
+after verified MSCX and MSCZ saves. The same theme generates 1.14 signature lists with a change
+after one to three bars. `case proof-old-meter N` checks the meter and
+duration of every bar with and without a sign on the first staff. It
+checks both first saves independently of any existing XML differences.
+The report includes the original generated input.
 
 ## Multimeasure rests
 
@@ -437,11 +441,16 @@ with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_sel
 
 The nightly writes stage runs the CLI verification, Studio backup and
 document state tests. These interleave tab close and quit with save,
-discard, cancel and stale prompt answers.
+discard, cancel and stale prompt answers across four dirty documents.
+The generated sequences check the destination of each write and autosave
+deletion against the displayed question. A separate test queues an alias
+at startup, reopens it through the OS and checks recovery after a second
+edit, autosave and close without saving. The mixer test varies controller
+10 and checks project overrides after moving a different fader.
 These include a cut over an unrelated faulty destination, a symlinked
 backup directory, links at backup and autosave filenames and a score
 linked to its own backup. Run them with
-`blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood app/studio/state_tests.blood`.
+`blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood app/studio/state_tests.blood app/studio/edittest_tests.blood`.
 
 The nightly destination checks run the CLI against disposable copies.
 A loose file with an inline Flute part must survive an in-place export
