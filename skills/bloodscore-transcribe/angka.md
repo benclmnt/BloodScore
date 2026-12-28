@@ -44,7 +44,7 @@ For a tie mismatch, compare both printed digits, their octave dots and their acc
 
 Even a matching pair can be an octave off. Inspect both ends of every tie at full size, especially across a line break. In angka, look for a low dot between each digit and the arc below it. In jianpu, look for a high dot between each digit and the arc above it. Compare with an untied copy of the same digit. Flag both bars when a tie across a barline leaves the register uncertain.
 
-On two tied eighths in small angka print, the tips of the arc can look like low dots. Render `[2~2]` and `[2_~2_]` at the same size. Look for two separate round marks centered under the digits. Check for high dots above the duration line separately.
+On two tied eighths in small angka print, the tips of the arc can look like low dots. Render `[2~2]` and `[2_~2_]` at the same size. Look for two separate round marks centered under the digits. Check for high dots between each digit and the duration line separately.
 
 An arc joining identical digits can also be a slur. Look under the second digit for a fresh syllable in **any** aligned verse. For example, two syllables under a pair of 3s support `(3 3)`. The reading `3~ 3` has only one attack. If the second column is blank, check for a hold or skip before deciding.
 
@@ -117,11 +117,11 @@ For example, in small jianpu print the last two digits of `[1[54]]` share a seco
 
 Trace slurs across barlines and around glare. In `| ? 2 3) 4) |` the gap could hide the start of a slur ending on 3. The checker flags the second ending on 4. Recheck both curves once the hidden note is visible. Two slurs can meet at one digit, as in `(1 (2) 3)`.
 
-When a slur ends at a pair of beamed digits, check the final digit of the pair alongside the next beat. For example, in `(6_ [41^)] 1^ .` both 1s have high dots. The first sits above a duration line and the second sits directly above its digit. If only the second dot is clear, render the pair with and without the first dot and compare the space above the line. The arc alone cannot settle the reading.
+When a slur ends at a pair of beamed digits, check the final digit of the pair alongside the next beat. For example, in `(6_ [41^)] 1^ .` both 1s have high dots. In notasi angka both dots sit directly above their digits. The first raises the line over the pair. If only the second dot is clear, render the pair with and without the first dot and compare the space below the line. The arc alone cannot settle the reading.
 
 For small print, compare an enlarged proof and a second proof at the source scale. Match the digit heights in the second proof. When two digits share duration lines, count the dots above the pair and check which digit each dot sits over. For a suspected high dot, follow the top line to the end of the group. Look for a separate mark centered over the digit. In particular, compare a final 2 with other 2s on the page. A thick line ending or a breath just to its right can suggest a high dot. If still unsure, render both readings (`[1[12']]` and `[1[12^']]`, for example) and flag the bar if the source cannot distinguish them.
 
-For a 4, compare its diagonal with other 4s on the page. Check for a second stroke crossing the figure before adding `/`. Then check just above the tip of the stroke for a separate octave dot. In `[1[1^1^]] 4/^` the third high dot sits lower than the first two because the 4 has no duration line.
+For a 4, compare its diagonal with other 4s on the page. Check for a second stroke crossing the figure before adding `/`. Then check just above the tip of the stroke for a separate octave dot. In `[1[1^1^]] 4/^` all three high dots should be level even though the 4 has no duration line.
 
 Check each verse independently. A slurred syllable sits under the first digit. A centered hyphen means the word continues. A long gap may have several. Count the syllables, not the hyphens. A whole word can have a blank space below the rest of the arc. BloodScore prints no baseline extenders on numbered staves. For a source that uses them, follow each line to the last held digit. Without a slur, `Pa-_ gi` holds **Pa** through the next attack and joins it to **gi**. Use the expanded chart to tell holds from skips. Flag a doubtful reading with `w1?:`. Count the pickup as bar 1.
 
