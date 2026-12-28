@@ -362,12 +362,14 @@ BSCORE="$PWD/app/bscore/bscore" tools/edittest.sh --plain 'src/src/importexport/
 
 Omit `BSCORE` to build the current checkout first.
 
-The Studio stage runs the Save Selection tests without opening a window.
+The Studio stage runs the Save Selection and text entry tests without opening
+a window. Space after an underscore must cancel the new lyric extender,
+while a line that reaches the next chord must survive.
 It sets `STUDIO_SCORES` so the real scores are exercised. The reopened
 selection from `dynamics2ndVoice.mscz` must respect both the Voice 2 and
 Dynamics checkboxes. The one from `mmrest-10.mscx` must omit chord
 symbols even while multimeasure rests are displayed. Run this stage alone
-with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood`.
+with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood app/studio/writing_tests.blood`.
 
 The nightly writes stage runs the CLI verification and Studio backup tests.
 These include a cut over an unrelated faulty destination, a symlinked

@@ -58,7 +58,7 @@ class Tests(unittest.TestCase):
         self.assertIn("big/*.musicxml", plain)
         self.assertEqual(paths[-1].name, "destinations.py")
         self.assertEqual(audio[-1].name, "mix.py")
-        self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood"])
+        self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"])
         self.assertEqual(Path(run.call_args_list[3].kwargs["env"]["STUDIO_SCORES"]),
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
         self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood",

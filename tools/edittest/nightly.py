@@ -25,7 +25,7 @@ def stages(args):
     yield "mix", [sys.executable, "-IB", Path(__file__).with_name("mix.py")]
     # Only Studio applies the element checkboxes. Run its real Save
     # Selection against the fixture scores without launching a window.
-    yield "filters", ["blood", "test", "app/studio/save_selection_tests.blood"]
+    yield "filters", ["blood", "test", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"]
     yield "writes", ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood",
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"]
     yield "regress", [*runner, "--regress"]
