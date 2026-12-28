@@ -19,6 +19,7 @@ os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
 import nightly
+import narrow
 import destinations
 import mix
 import studio
@@ -117,12 +118,50 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertTrue(all(p.suffix == ".musicxml" for p in first[3::2]))
         self.assertTrue(all(p.suffix == ".mscx" for p in second[3::2]))
 
+    def test_menu_offsets_are_checked_even_when_the_old_limit_drops_rows(self):
+        source = """priv fn push_sound() {
+    let ix = SOUND_ITEMS + m.voices.len()
+    if ix >= studio.tables.NO_ACTION.to_u64() { return }
+    push_menu_row(ix.to_u16())
+    for i in 0..fonts.len() { pick(i.to_u8()) }
+    pick(bank.presets.len().to_u16())
+    pick((OFFSET + rows.len()).to_u8())
+    pick(studio.tables.ACTIONS.len().to_u16())
+    // pick(rows.len().to_u16())
+}
+fn next() { pick(ix.to_u16()) }
+"""
+        problems = list(narrow.findings("sounds.blood", source))
+        self.assertEqual([line.split(":")[1] for line in problems], ["4", "5", "6", "7"])
+        fixed = source.replace("to_u8", "to_u32").replace("to_u16", "to_u32")
+        self.assertEqual(list(narrow.findings("sounds.blood", fixed)), [])
+
+    def test_typed_projects_and_exports_join_the_same_reference_batch(self):
+        project = batch.OUT / "0-alias.mscz"
+        xml = project.with_suffix(".musicxml")
+        with patch.dict(os.environ, MSCORE="studio", BSCORE="bscore", EDITTEST_DRIVER="driver",
+                        EDITTEST_CHORDS=str(batch.OUT)), patch.object(musicxml, "render") as render, \
+                patch.object(musicxml.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
+                contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "missing typed chord projects"):
+                musicxml.run(batch.OUT, count=0)
+            project.touch()
+            with self.assertRaisesRegex(ValueError, "missing typed chord export"):
+                musicxml.run(batch.OUT, count=0)
+            xml.touch()
+            render.reset_mock()
+            self.assertEqual(musicxml.run(batch.OUT, count=0), 0)
+            self.assertEqual(render.call_count, 2)
+            jobs = render.call_args.args[1]
+            self.assertEqual([src for src, _ in jobs[-2:]], [project, xml])
+            self.assertEqual(run.call_args.args[0][-4:], [project, jobs[-2][1], project, jobs[-1][1]])
+
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in [1] + [0] * 10]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in [1] + [0] * 11]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, directions, audio, filters, writes, desktop, marks, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, directions, audio, filters, writes, narrowing, desktop, marks, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
@@ -139,6 +178,9 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
                                   "app/edittest/chord_tests.blood", "app/edittest/cross_staff.blood", "app/edittest/repeat_tests.blood", "app/edittest/meter_tests.blood", "app/edittest/staff_types.blood"])
         self.assertEqual(run.call_args_list[5].kwargs["env"]["STUDIO_SCORES"],
                          run.call_args_list[4].kwargs["env"]["STUDIO_SCORES"])
+        self.assertEqual(run.call_args_list[5].kwargs["env"]["EDITTEST_CHORDS"],
+                         run.call_args_list[8].kwargs["env"]["EDITTEST_CHORDS"])
+        self.assertEqual(narrowing[-1].name, "narrow.py")
         self.assertEqual(desktop[-1].name, "studio.py")
         self.assertEqual(marks[1:], ["--marks", "--seed", "14", "--count", "20"])
         self.assertIn("--regress", regress)

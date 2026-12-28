@@ -131,7 +131,25 @@ def run(root, seed=0, count=20):
     exported = [root / f"{p.stem}.musicxml" for p in inputs]
     reopened = [root / f"{p.stem}-studio.mscx" for p in inputs]
     render(os.environ["BSCORE"], zip(inputs, exported), root)
-    render(os.environ["MSCORE"], zip(exported, reopened), root)
+    # Studio's typing test checks both outputs against the live score.
+    # Reopen both in MuseScore in the same job as the other marks.
+    jobs = list(zip(exported, reopened))
+    if os.environ.get("EDITTEST_CHORDS"):
+        chords = Path(os.environ["EDITTEST_CHORDS"])
+        projects = sorted(chords.glob("*-alias.mscz"))
+        if not projects:
+            raise ValueError("missing typed chord projects from Studio")
+        for project in projects:
+            xml = project.with_suffix(".musicxml")
+            if not xml.is_file():
+                raise ValueError(f"missing typed chord export for {project.name}")
+            for path in (project, xml):
+                result = root / f"{path.name}-studio.mscz"
+                jobs.append((path, result))
+                inputs.append(project)
+                exported.append(path)
+                reopened.append(result)
+    render(os.environ["MSCORE"], jobs, root)
     # Compare the same source against both results, even when one fails.
     status = 0
     for name, results in (("BloodScore", exported), ("Studio", reopened)):

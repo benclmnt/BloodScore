@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +33,7 @@ def stages(args):
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                      "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                      "app/edittest/chord_tests.blood", "app/edittest/cross_staff.blood", "app/edittest/repeat_tests.blood", "app/edittest/meter_tests.blood", "app/edittest/staff_types.blood"]
+    yield "narrow", [sys.executable, "-IB", Path(__file__).with_name("narrow.py")]
     yield "studio", [sys.executable, "-IB", Path(__file__).with_name("studio.py")]
     yield "marks", [ROOT / "tools/edittest.sh", "--marks", "--seed", str(args.seed), "--count", str(args.count)]
     yield "regress", [*runner, "--regress"]
@@ -51,9 +53,18 @@ def main():
     args = parser.parse_args()
     if min(args.seconds, args.count) < 1 or not 0 <= args.seed < 2**64:
         parser.error("use positive budgets and an unsigned 64-bit seed")
+    with tempfile.TemporaryDirectory(prefix="edittest-chords-") as chords:
+        return run(args, chords)
+
+
+def run(args, chords):
     status = 0
     for name, command in stages(args):
         env = os.environ.copy()
+        if name in ("writes", "marks"):
+            env["EDITTEST_CHORDS"] = chords
+        if name == "writes":
+            env["BLOOD_NO_VERDICT_CACHE"] = "1"
         if name == "plain":
             # plain.py can retry a failed batch on smaller groups.
             env["EDITTEST_MSCORE"] = env["MSCORE"]

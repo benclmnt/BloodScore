@@ -124,6 +124,25 @@ the fragments meet exactly on the same staff. A failure in
 either reader fails the stage. To compare an individual pair, use
 `blood run edittest.main -- --check-marks SOURCE REOPENED`.
 
+Nightly runs include the MSCZ and MusicXML files from the Studio
+typing test in this batch. The test types every name of each generated
+chord list, including collisions, slash chords, polychords and a duplicate
+of an imported symbol. It compares both files with the live symbols.
+The reference batch reopens each file and saves an MSCZ. The comparison
+keeps the staff, onset, root, bass, kind, degrees and voicing of each
+layer in order. To replay this part with the other marks, run
+
+```sh
+(
+    set -e
+    EDITTEST_CHORDS="$(mktemp -d)"
+    export EDITTEST_CHORDS
+    trap 'rm -rf "$EDITTEST_CHORDS"' EXIT
+    BLOOD_NO_VERDICT_CACHE=1 blood test --frozen app/studio/edittest_tests.blood -k 'typed aliases'
+    tools/edittest.sh --marks --seed 33 --count 20
+)
+```
+
 ## Older scores
 
 The `legacy` theme generates MuseScore 3.02 scores with an ornament written
@@ -503,6 +522,23 @@ These include a cut over an unrelated faulty destination, a symlinked
 backup directory, links at backup and autosave filenames and a score
 linked to its own backup. Run them with
 `blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood app/studio/state_tests.blood app/studio/edittest_tests.blood`.
+
+The forward repeat test clicks either staff of a two-staff score with
+a generated or stored sign, including a three-measure rest. It checks
+the preceding bar line and both edges of every measure in the run after
+the click, replacement, undo and redo, live and reopened. The Layout
+panel test varies the visibility of an instrument and its two staves
+independently. After toggling each eye it compares the effective state
+with a system containing music on all three staves, including a separate
+instrument that must stay visible.
+
+The popup tests send the last row through the host decoder at sound
+IDs 65535 and 65536. They also check a large palette index, the oldest
+of twenty recent scores and the last pitch of a full kit. Run
+`python3 tools/edittest/narrow.py` for the nightly check of Studio
+lengths and indices narrowed to 8 or 16 bits. This source check covers
+direct lengths, named offsets and loop indices in a function. It cannot
+prove bounds or follow a value through arbitrary expressions or calls.
 
 The nightly destination checks run the CLI against disposable copies.
 A loose file with an inline Flute part must survive an in-place export
