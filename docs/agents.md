@@ -56,6 +56,16 @@ MusicXML gives note dynamics as a percentage of forte, so `<note dynamics="30">`
 
 In `E4+C5/4@head(C5,diamond)@stem(none)`, only C5 has a diamond head and the chord has no stem. Head names follow the native project. `cross` is an X (MusicXML `x`) and `plus` is a + (MusicXML `cross`). In `E4/4@head(E4,normal,half)@parens(E4)`, the quarter note has a hollow head in parentheses. Its duration stays one beat in 4/4. `@scheme(E4,name-pitch)` requests a pitch name in the head. Keep these read-only annotations out of drafts. When writing MusicXML, repeat `<stem>none</stem>` on every member of a stemless chord. Studio uses the last written member to decide whether to draw the stem and the first to set its color.
 
+Put a standalone ornament on the chord at the beat where it should print. The following bar has a trill on beat 1 and a turn on beat 3. Each chord takes one lyric slot.
+
+    part Soprano
+    1.1.1 E4/4@trill G4/4 F4/4@turn E4/4
+    w1: Blue birds glide home |
+
+For turns, use `@turn`, `@inverted-turn` or `@slashed-turn`. For mordents, use `@mordent`, `@inverted-mordent`, `@long-mordent` or `@long-inverted-mordent`. You can combine a mark with an articulation, as in `C4+E4/2@staccato@trill`. Use the original project for a trill with a wavy line. Check its span in the rendered bars.
+
+A hidden trill appears as `@trill@hidden(trill)`. A silent one has `@play(trill,off)`. Keep these read-only annotations, `@interval(...)`, `@style(trill,baroque)` and unfamiliar symbols shown as `@ornament(...)` in the native project.
+
 Put `@slur` on the first note of a phrase and `@end-slur` on the last. Use one open slur per voice. A slur can cross a barline, and the last note can start another slur. Each fresh attack still takes a lyric slot.
 
     part Soprano

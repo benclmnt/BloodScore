@@ -97,6 +97,15 @@ def note_velocity(note):
     return (percent * 9 + 5) // 10
 
 
+def ornament_signature(group):
+    # The mark belongs to the entire chord. Keep signs after their
+    # ornament and ignore the exporter's page coordinates.
+    for mark in group.findall("ornaments/*"):
+        yield (mark.tag, group.get("print-object", "yes"), ink(mark), (mark.text or "").strip(),
+               mark.get("long", "no"), mark.get("slash", "no"), mark.get("approach"),
+               mark.get("departure"), mark.get("smufl"), mark.get("type"), mark.get("placement"))
+
+
 def signature(xml):
     root = ET.fromstring(xml)
     ids = [p.get("id") for p in root.findall("part-list/score-part")]
@@ -165,7 +174,7 @@ def signature(xml):
                 length = Fraction(int(n.findtext("duration")), div)
                 if n.find("chord") is None:
                     start = at
-                    attacks.append(dict(start=start, notes=[], color=ink(n.find("stem"), ink(n))))
+                    attacks.append(dict(start=start, notes=[], ornaments=[], color=ink(n.find("stem"), ink(n))))
                     at += length
                 elif start is None:
                     raise ValueError("chord member before its first note")
@@ -188,6 +197,7 @@ def signature(xml):
                 # stop can be written first when voices cross. Compare pairs
                 # of addresses, never the exporter's choice of number.
                 for group in n.findall("notations"):
+                    attack["ornaments"].extend(ornament_signature(group))
                     for arc in group.findall("slur"):
                         kind = arc.get("type")
                         if kind == "continue":
@@ -217,7 +227,8 @@ def signature(xml):
                                         note_velocity(n)))
             # Simultaneous notes in separate voices do not form a written chord.
             for attack in attacks:
-                rows.append((p, m, attack["start"], attack["stemless"], attack["color"], sorted(attack["notes"], key=str)))
+                rows.append((p, m, attack["start"], attack["stemless"], attack["color"],
+                             attack["ornaments"], sorted(attack["notes"], key=str)))
         if slurs:
             raise ValueError("unpaired slur endpoint")
         # A key can change under a sustained note. Measure the actual
@@ -630,6 +641,66 @@ def check_heads(args, folder, plain):
         assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
 
 
+def check_melody_repair(binary, base, mistake, hint, repair):
+    """An error on the first E4 must leave the old project intact and take one fix."""
+    draft = base.with_suffix(".bstext")
+    bad = base.with_suffix(".bad.bstext")
+    bad.write_text(draft.read_text().replace(*mistake, 1))
+    output = base.with_suffix(".repaired.mscz")
+    before = (base.parent / "out1.mscz").read_bytes()
+    output.write_bytes(before)
+    write = [binary, "-o", output, bad, "--json"]
+    failed = subprocess.run(write, capture_output=True)
+    assert failed.returncode == 40 and output.read_bytes() == before, failed
+    error = json.loads(failed.stderr)
+    assert (error["line"], error["column"]) == (5, 7) and hint in error["message"], error
+    bad.write_text(bad.read_text().replace(*repair, 1))
+    subprocess.run(write, check=True)
+    assert check([output], [base.with_suffix(".musicxml").read_bytes()], binary)
+
+
+def check_ornaments(args, folder, plain):
+    """A new, moved, hidden or differently shaped ornament changes the answer."""
+    variants = [signature(plain)]
+    for name, index, tag, expected in (
+            ("trill", 0, "<trill-mark/>", "E4/4@trill G4/4"),
+            ("later", 1, "<trill-mark/>", "E4/4 G4/4@trill"),
+            ("hidden", 0, "<trill-mark/>", "E4/4@trill@hidden(trill)"),
+            ("turn", 0, "<turn/>", "E4/4@turn"),
+            ("slash", 0, '<turn slash="yes"/>', "E4/4@slashed-turn"),
+            ("mordent", 0, "<mordent/>", "E4/4@mordent"),
+            ("long", 0, '<mordent long="yes"/>', "E4/4@long-mordent"),
+            ("inverted", 0, "<inverted-mordent/>", "E4/4@inverted-mordent")):
+        root = ET.fromstring(plain)
+        group = ET.fromstring(f"<notations><ornaments>{tag}</ornaments></notations>")
+        if name == "hidden":
+            group.set("print-object", "no")
+        root.findall(".//note")[index].insert(3, group)
+        xml = ET.tostring(root)
+        candidate = signature(xml)
+        assert candidate not in variants, name
+        variants.append(candidate)
+        if not args.skill:
+            continue
+        base = folder / f"ornament-{name}"
+        source = base.with_suffix(".musicxml")
+        source.write_bytes(xml)
+        saved = base.with_suffix(".mscz")
+        if name == "hidden":
+            subprocess.run([args.binary, "-o", saved, source], check=True)
+        else:
+            round_trip(args.binary, base)
+        subprocess.run([args.binary, "--diff", source, saved], check=True)
+        delta = subprocess.run([args.binary, "--diff", folder / "out1.mscz", saved,
+                                "--bars", "1-1"], capture_output=True, text=True)
+        assert delta.returncode == 1 and f"+ 1.1.1 {expected}" in delta.stdout, delta
+        assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
+
+    if args.skill:
+        check_melody_repair(args.binary, folder / "ornament-trill", ("@trill", "@trill@trill"),
+                            "Keep one @trill", ("@trill@trill", "@trill"))
+
+
 def check_slurs(args, folder, plain):
     """Check both ends and the pairing, independent of note or lyric changes."""
     def phrased(*pairs, number=1):
@@ -668,22 +739,8 @@ def check_slurs(args, folder, plain):
         assert delta.returncode == 1 and all(mark in delta.stdout for mark in marks), delta
         assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
     if args.skill:
-        # An unfinished phrase must point back to its start, preserve the
-        # previous project and accept the suggested repair in one round.
-        draft = folder / "slur-short.bstext"
-        incomplete = folder / "unfinished.bstext"
-        incomplete.write_text(draft.read_text().replace("@end-slur", ""))
-        output = folder / "slur-repair.mscz"
-        before = (folder / "out1.mscz").read_bytes()
-        output.write_bytes(before)
-        write = [args.binary, "-o", output, incomplete, "--json"]
-        failed = subprocess.run(write, capture_output=True)
-        assert failed.returncode == 40 and output.read_bytes() == before, failed
-        error = json.loads(failed.stderr)
-        assert (error["line"], error["column"]) == (5, 7) and "Add @end-slur" in error["message"], error
-        incomplete.write_text(incomplete.read_text().replace("G4/4", "G4/4@end-slur", 1))
-        subprocess.run(write, check=True)
-        assert check([output], [phrased((0, 1))], args.binary)
+        check_melody_repair(args.binary, folder / "slur-short", ("@end-slur", ""),
+                            "Add @end-slur", ("G4/4", "G4/4@end-slur"))
         for left, right, bars, mark in (("short", "long", "1-1", "@slur-to(2.1.1,2)"),
                                         ("long", "late", "2-2", "@slur-from(1.1.1,2)"),
                                         ("nested", "crossed", "2-2", "D4/4@slur-from(1.1.1,1)")):
@@ -955,6 +1012,15 @@ def trial(args, name, prompt, source, answers, image):
             assert counts["recovered"] == counts["false_done"] == 1
             (folder / "out1.txt").write_text(answers[0])
         if name == "piano":
+            # A MusicXML chord can carry one ornament on either member.
+            first = ET.fromstring(answers[0])
+            notes = first.findall(".//note")
+            group = ET.fromstring("<notations><ornaments><turn/></ornaments></notations>")
+            notes[0].append(group)
+            marked = signature(ET.tostring(first))
+            notes[0].remove(group)
+            notes[1].append(group)
+            assert signature(ET.tostring(first)) == marked != signature(answers[0])
             check_velocities(args, folder, answers[0])
             check_cues(args, folder, answers[0])
             check_heads(args, folder, answers[0])
@@ -973,6 +1039,7 @@ def trial(args, name, prompt, source, answers, image):
                 "</type>", "</type><staff>1</staff>")
             assert signature(explicit) == signature(answers[0])
             assert signature(answers[0].replace("<note>", '<note dynamics="0">', 1)) == signature(answers[0])
+            check_ornaments(args, folder, answers[0])
             check_slurs(args, folder, answers[0])
             check_lyric_styles(args, folder, answers[0])
             if args.skill:
