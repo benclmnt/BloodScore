@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_musicxml
+
+// Tuplets in tuplets. MuseScore writes them, but reads them one after the other, which changes the rhythm. They are read only
+// where the marks, ratios and lengths of the whole group agree; others are still told of and imported as MuseScore does.
+
+@derive(Copy)
+priv struct NestGroup {
+    /// The group it stands in, counting from 1; 0 for the outermost.
+    parent: u32
+    /// Its `<tuplet type="start">`.
+    mark: u64
+    /// Of the group itself, without those around it, upside down as in the score: 3/2.
+    ratio: ms_score.Fraction = ms_score.FRACTION_ZERO
+    base: ms_score.Duration = ms_score.NO_DURATION
+    /// The length within the group around it.
+    ticks: ms_score.Fraction = ms_score.FRACTION_ZERO
+}
+
+@derive(Copy)
+priv struct NestNote {
+    node: u64
+    /// The innermost group, counting from 1.
+    group: u32
+    written: ms_score.Fraction
+    /// Of all groups around it, upside down.
+    ratio: ms_score.Fraction
+}
+
+priv struct Nest {
+    groups: Vec<NestGroup> = []
+    notes: Vec<NestNote> = []
+}
+
+/// Whether a tuplet is marked to start at a note.
+priv fn starts_tuplet(d: Document, node: u64) -> bool {
+    let groups = d.children(node)
+    while groups.next(d) is .Some(g) {
+        if !d.named(g, "notations") { continue }
+        let marks = d.children(g)
+        while marks.next(d) is .Some(i) { if d.named(i, "tuplet") && d.attr(i, "type") == "start" { return true } }
+    }
+    false
+}
+
+priv fn written_length(d: Document, node: u64) -> ms_score.Fraction {
+    let ty = ms_score.DurationType.from_name(d.value(node, "type")) ?? return ms_score.FRACTION_ZERO
+    if ty is .VZero | .VMeasure | .VInvalid { return ms_score.FRACTION_ZERO }
+    let dots: i32 = 0
+    let it = d.children(node)
+    while it.next(d) is .Some(i) { if d.named(i, "dot") && dots < ms_score.MAX_DOTS { dots += 1 } }
+    ms_score.Duration.new(ty, dots).fraction()
+}
+
+/// The whole numbers in `<actual>` and `<normal>` as a ratio, zero without them.
+priv fn read_ratio(actual: i64, normal: i64) -> ms_score.Fraction {
+    if actual < 1 || normal < 1 || actual > 65535 || normal > 65535 { return ms_score.FRACTION_ZERO }
+    ms_score.Fraction { num: actual.to_i32(), den: normal.to_i32() }
+}
+
+/// The tuplets in tuplets that start with the note `first`; none if it is a plain one. `after` is what follows in the measure.
+priv fn find_nest(d: Document, after: Children, first: u64) -> Nest {
+    let rest = after
+    let n = Nest {}
+    if !collect_nest(d, mut rest, first, mut n) || !solve_nest(d, mut n) { return Nest {} }
+    n
+}
+
+/// Follows the marks until every group has ended. False if there is just one, or something else comes between.
+priv fn collect_nest(d: Document, mut rest: Children, first: u64, mut n: Nest) -> bool {
+    let voice = voice_id(d, first)
+    let staff = d.value(first, "staff")
+    // Groups still open, with their numbers.
+    let open: Vec<(u32, str)> = []
+    let deep = false
+    let node = first
+    loop {
+        if d.named(node, "backup") || d.named(node, "forward") { return false }
+        if d.named(node, "note") && d.child(node, "chord") == 0 && d.child(node, "grace") == 0 {
+            if voice_id(d, node) != voice || d.value(node, "staff") != staff || d.attr(node, "print-spacing") == "no" { return false }
+            let stops: Vec<str> = []
+            let groups = d.children(node)
+            while groups.next(d) is .Some(g) {
+                if !d.named(g, "notations") { continue }
+                let marks = d.children(g)
+                while marks.next(d) is .Some(i) {
+                    if !d.named(i, "tuplet") { continue }
+                    let number = d.attr(i, "number")
+                    if d.attr(i, "type") == "start" {
+                        n.groups.push(NestGroup { parent: if open.is_empty() { 0 } else { open[open.len() - 1].0 }, mark: i })
+                        open.push((n.groups.len().to_u32(), move number))
+                    } else { stops.push(move number) }
+                }
+            }
+            if open.is_empty() { return false }
+            if open.len() > 1 { deep = true }
+            let mod = d.child(node, "time-modification")
+            let ratio = if mod == 0 { ms_score.FRACTION_ZERO } else { read_ratio(d.number(mod, "actual-notes", 0), d.number(mod, "normal-notes", 0)) }
+            let written = written_length(d, node)
+            if ratio.is_zero() || written.is_zero() { return false }
+            n.notes.push(NestNote { node, group: open[open.len() - 1].0, written, ratio })
+            // They end from the inside, in whatever order the marks come.
+            let left = open.len() - std.num.min(stops.len(), open.len())
+            for k in left..open.len() { if !stops.contains(open[k].1) { return false } }
+            while open.len() > left { let _ = open.pop() ?? return false }
+            if open.is_empty() { return deep }
+        }
+        node = rest.next(d) ?? return false
+    }
+}
+
+/// Finds the ratio and the length of each group. False if they don't fit together.
+priv fn solve_nest(d: Document, mut n: Nest) -> bool {
+    // Of all groups around, and of the group itself.
+    let whole: Vec<(i64, i64)> = [(1, 1)]
+    for g in 0..n.groups.len() {
+        let group = n.groups[g]
+        let around = whole[group.parent.to_u64()]
+        let ratio = read_ratio(d.number(d.child(group.mark, "tuplet-actual"), "tuplet-number", 0), d.number(d.child(group.mark, "tuplet-normal"), "tuplet-number", 0))
+        if ratio.is_zero() {
+            // The marks may leave it out. A note that stands in this group alone has it.
+            for note in n.notes {
+                if note.group.to_u64() != g + 1 { continue }
+                let (num, den) = (note.ratio.num.to_i64(), note.ratio.den.to_i64())
+                if num % around.0 != 0 || den % around.1 != 0 { return false }
+                ratio = read_ratio(num / around.0, den / around.1)
+                break
+            }
+        }
+        if ratio.is_zero() || ratio.num == ratio.den { return false }
+        n.groups[g].ratio = ratio
+        let product = (around.0 * ratio.num.to_i64(), around.1 * ratio.den.to_i64())
+        if product.0 > 65535 || product.1 > 65535 { return false }
+        whole.push(product)
+    }
+    let filled: Vec<ms_score.Fraction> = Vec.filled(n.groups.len() + 1, ms_score.FRACTION_ZERO)
+    for note in n.notes {
+        let product = whole[note.group.to_u64()]
+        if note.ratio.num.to_i64() * product.1 != note.ratio.den.to_i64() * product.0 { return false }
+        filled[note.group.to_u64()] = (filled[note.group.to_u64()].checked_add(note.written) ?? return false).reduced()
+    }
+    // Inner groups come after those around them.
+    let g = n.groups.len()
+    while g > 0 {
+        let group = n.groups[g - 1]
+        let unit = filled[g].div_int(group.ratio.num).reduced()
+        group.base = ms_score.Duration.fit(unit, ms_score.MAX_DOTS, .VLong)
+        if !group.base.is_valid() || group.base.fraction() != unit { return false }
+        group.ticks = unit.mul_int(group.ratio.den).reduced()
+        n.groups[g - 1] = group
+        let outer = group.parent.to_u64()
+        filled[outer] = (filled[outer].checked_add(group.ticks) ?? return false).reduced()
+        g -= 1
+    }
+    true
+}
+
+/// The tuplet of a group, made with its first member. `made` has those of all groups that are there already.
+priv fn nested_tuplet(mut s: ms_score.Score, groups: [NestGroup], mut made: Vec<ms_score.ItemId>, group: u32, id: ms_score.ItemId, d: Document) -> ms_score.ItemId {
+    if made.is_empty() { made = Vec.filled(groups.len(), ms_score.NO_ITEM) }
+    let at = (group - 1).to_u64()
+    if made[at].ok() { return made[at] }
+    let g = groups[at]
+    let outer = if g.parent == 0 { ms_score.NO_ITEM } else { nested_tuplet(mut s, groups, mut made, g.parent, id, d) }
+    let tuplet = s.create(.Tuplet, s.track(id))
+    s.items[tuplet.index()].flags |= ms_score.UNCOUNTED_STYLE
+    let row = s.at(tuplet)
+    s.tuplets[row] = ms_score.Tuplet { ratio: g.ratio, tick: s.tick(id), base: g.base.ty, base_dots: g.base.dots.to_u8(), ticks: g.ticks }
+    read_tuplet_style(mut s, tuplet, d, g.mark)
+    s.add(s.measure_of(id), tuplet)
+    if outer.ok() { s.add_to_tuplet(outer, tuplet) }
+    made[at] = tuplet
+    tuplet
+}
+
+test "tuplets in tuplets come back as they were, also where the marks leave out their ratios" {
+    let tuplet = "<Tuplet><normalNotes>2</normalNotes><actualNotes>3</actualNotes><baseNote>BASE</baseNote></Tuplet>"
+    let note = "<Chord><durationType>BASE</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>"
+    let outer = tuplet.replace("BASE", "quarter")
+    let inner = "${tuplet.replace("BASE", "eighth")}${std.text.repeat(note.replace("BASE", "eighth"), 3)}<endTuplet/>"
+    let quarter = note.replace("BASE", "quarter")
+    let end = "<endTuplet/><Rest><durationType>half</durationType></Rest>"
+    for (music, notes) in [("$outer$quarter$inner$quarter$end", 5u64), ("$outer$inner$quarter$inner$end", 7), ("$outer$inner$inner$inner$end", 9)] {
+        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice><TimeSig><sigN>4</sigN><sigD>4</sigD></TimeSig>$music</voice></Measure></Staff></Score></museScore>")?
+        let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+        // Another program's file without the details, where they can be told from the notes.
+        let bare: Vec<str> = []
+        let inside = false
+        for line in xml.lines() {
+            if line.contains("<tuplet-actual>") || line.contains("<tuplet-normal>") { inside = true }
+            if !inside { bare.push(line.clone()) }
+            if line.contains("</tuplet-actual>") || line.contains("</tuplet-normal>") { inside = false }
+        }
+        // The last has no note that stands in the outer one alone.
+        let files: Vec<str> = [xml.clone()]
+        if notes != 9 { files.push(std.text.join(bare, "\n")) }
+        for file in files {
+            let copy = decode(file)?
+            assert copy.check().is_empty() && copy.notes.len() == notes && copy.first_measure() == copy.last_measure()
+            std.test.assert_eq("ticks", copy.measure(copy.first_measure()).ticks, ms_score.Fraction.new(1, 1))
+            assert copy.tuplets.len() == s.tuplets.len()
+            for i in 0..s.tuplets.len() {
+                let (a, b) = (s.tuplets[i], copy.tuplets[i])
+                assert a.ratio.identical(b.ratio) && a.ticks == b.ticks && a.base == b.base && a.tuplet.ok() == b.tuplet.ok() && a.tick == b.tick
+            }
+            assert std.text.from_utf8(encode(copy, ExportOptions { debug: true })?)?.contains("<actual-notes>9</actual-notes>")
+        }
+    }
+}
