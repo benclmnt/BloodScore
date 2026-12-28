@@ -18,6 +18,8 @@ pub struct Content {
     pub link: u32 = 0
     pub gap: bool = false
     pub auto_sign: bool = false
+    // The small chord inside an ornament is not a voice attack.
+    pub cue: bool = false
     pub ornament_sign: bool = false
     pub note_side: bool = false
     pub repeat: bool = false
@@ -46,7 +48,7 @@ priv fn mix(h: u64, n: u64) -> u64 { (h ^ n) * 1099511628211 }
 
 fn signed_word(n: i32) -> u64 { (n.to_i64() + 2147483648).to_u64() }
 
-priv fn pair_word(a: i32, b: i32) -> u64 { (signed_word(a) << 32) | signed_word(b) }
+fn pair_word(a: i32, b: i32) -> u64 { (signed_word(a) << 32) | signed_word(b) }
 
 fn meter_word(f: ms_score.Fraction) -> u64 { pair_word(f.num, f.den) }
 
@@ -242,12 +244,14 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
         r.spelling = pair_word(n.tpc1, n.tpc2)
         let c = s.parent(id)
         if c.ok() && s.kind(c) is .Chord {
+            r.cue = is_cue(s, c)
             r.value = mix(r.value, s.chord_rest(c).grace.index())
             if is_grace(s, c) { r.value = mix(r.value, grace_slot(s, c)) }
             if s.track(c) < s.ntracks() { r.length = s.actual_ticks(c) }
         }
     } else if r.kind.is_chord_rest() {
         let c = s.chord_rest(id)
+        r.cue = r.kind is .Chord && is_cue(s, id)
         r.length = c.ticks
         if r.kind is .Rest && r.track.to_u64() % ms_score.VOICES != 0 && !c.tuplet.ok() && s.track(id) < s.ntracks() && s.get_bool(id, .Gap) {
             r.gap = true
@@ -800,7 +804,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
             // Each real-time stroke leaves its own segment in place.
             // Brackets belong to chords, fermatas to segments.
             if c.pedal is .Some(pedal) {
-                return r.kind is .ChordBracket | .Bend | .Ornament || r.kind is .Fermata && r.at != entered && r.at != pedal
+                return r.kind is .ChordBracket | .Bend | .Ornament | .TremoloSinglechord || r.kind is .Fermata && r.at != entered && r.at != pedal
             }
             // The first attack keeps its slur and fermata. Only the
             // following attacks disappear as the new tuplet takes shape.
@@ -961,7 +965,7 @@ priv fn voice_item(r: Content) -> bool {
 // A written repeat travels with the voice. Its separate membership
 // record describes the entire staff and stays on the first track.
 priv fn exchange_item(r: Content) -> bool {
-    r.kind is .Note | .Chord | .Tuplet | .Fingering | .TremoloTwochord ||
+    r.kind is .Note | .Chord | .Tuplet | .Fingering | .TremoloSinglechord | .TremoloTwochord ||
         r.kind is .MeasureRepeat && !r.repeat
 }
 
@@ -1189,6 +1193,14 @@ fn extender_on(after: [Content], word: Content) -> ms_score.Fraction {
     last.sub(word.at)
 }
 
+// A two-chord tremolo is written at double the value of each attack.
+// When entry cuts the pair, keep the surviving chord at exactly its
+// sounding duration, not the longer value shown under the tremolo.
+priv fn Contract.overwrites(c: Contract, r: Content, tick: ms_score.Fraction) -> bool {
+    if c.effect is .RepeatNotes { return c.repeated.replaces(r.score, r.track, tick) }
+    c.effect is .NoteInput(start, stop) && tick >= start && tick < stop && c.includes(r)
+}
+
 fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
     let bad: Vec<Violation> = []
     if c.effect is .AddExcerpt {
@@ -1261,6 +1273,18 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             for r in before {
                 if r.legend_name != 0 && !r.frame && (r.at < c.from || r.at >= c.to) { gone.remove((r.score, r.legend_name)) }
             }
+        }
+    }
+    let entry = c.effect is .RepeatNotes || c.effect is .NoteInput && c.action is "realtime" | "type-action"
+    let plain: Set<(u32, u16, u64)> = Set.new()
+    if entry {
+        for r in before {
+            if !(r.kind is .TremoloTwochord) { continue }
+            let second = r.at.add(r.length)
+            let first_cut = c.overwrites(r, r.at)
+            if first_cut == c.overwrites(r, second) { continue }
+            let kept = if first_cut { second } else { r.at }
+            plain.insert((r.score, r.track, meter_word(kept.reduced())))
         }
     }
     let heads: Set<(u32, u16, u64)> = Set.new()
@@ -1339,26 +1363,14 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             // an unrelated hold nor one left without its bend can pass.
             if r.kind is .GuitarBendHold && r.at >= entered && r.at < until &&
                 before.any({ x => x.kind is .GuitarBend && x.score == r.score && x.track == r.track && x.at == r.at }) { continue }
-            // Replacing either end dissolves a tremolo. The surviving
-            // chord is written at its sounding duration again.
-            if r.kind is .TremoloTwochord {
-                let second = r.at.add(r.length)
-                if r.at >= entered && r.at < until || second >= entered && second < until { continue }
-            }
-            if r.kind is .Chord && (r.at < entered || r.at >= until) && r.at >= c.from && r.at < c.to &&
-                ms_score.Duration.exact(r.length) is .Some(d) && r.value == duration_word(0, d.shifted(-1).ty) {
-                let from = std.num.min(r.at, entered)
-                for i in at_position(before, r.score, from)..before.len() {
-                    let x = before[i]
-                    if x.score != r.score || x.at > from && (r.at < entered || x.at >= until) { break }
-                    if x.track != r.track || !(x.kind is .TremoloTwochord) { continue }
-                    let second = x.at.add(x.length)
-                    if x.at == r.at && second >= entered && second < until || second == r.at && x.at >= entered && x.at < until {
-                        r.value = duration_word(0, d.ty)
-                        break
-                    }
-                }
-            }
+        }
+        if r.cue && c.effect is .RepeatNotes {
+            for (old, next) in c.repeated.cues { if old == r { r = next; break } }
+        }
+        if entry && r.kind is .TremoloTwochord && (c.overwrites(r, r.at) || c.overwrites(r, r.at.add(r.length))) { continue }
+        if !plain.is_empty() && r.kind is .Chord && plain.contains((r.score, r.track, meter_word(r.at.reduced()))) &&
+            ms_score.Duration.exact(r.length) is .Some(d) && r.value == duration_word(0, d.shifted(-1).ty) {
+            r.value = duration_word(0, d.ty)
         }
         // A shortened first note no longer reaches its continuation,
         // even when the latter has moved to another voice. Require the
