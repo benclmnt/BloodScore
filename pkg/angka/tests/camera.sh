@@ -17,8 +17,8 @@ drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs|fine)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs|fine] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
@@ -136,8 +136,9 @@ exercise() {
         sub(" " j " ", " ", indices)
         return phrases[j]
     }
-    # Fit sixteen syllables to eighteen notes in each section. Extend
-    # one syllable over a barline and another within a different bar.
+    # Extend one syllable over a barline and another within a different
+    # bar. In the Fine exercise the slur reaches two notes into the
+    # next bar, so fit sixteen syllables to nineteen notes.
     function plan(first,counts,rows,    j,cross,inside,v) {
         for (j=first; j<first+3; j++) slots[j]=substr(counts,j-first+1,1)+0
         cross=first+pick("0 1")
@@ -146,13 +147,13 @@ exercise() {
         for (v=1; v<=rows; v++) {
             inside=(cross==first ? first+2 : first)
             extend[v,cross]=slots[cross]
+            incomingHolds[v,cross+1]=(profile=="fine" ? 2 : 1)
             extend[v,inside]=pick("1 2 3")
             cross=(cross==first ? first+1 : first)
         }
     }
     function held(v,j,k) {
-        if (k==1) return j>1 && extend[v,j-1]==slots[j-1]
-        return extend[v,j]==k-1
+        return k<=incomingHolds[v,j] || (k>1 && extend[v,j]==k-1)
     }
     function sung(j,    positions,k,b,m,r,row,mark) {
         positions=" 1 2 3 4 "
@@ -172,8 +173,9 @@ exercise() {
                 if (profile=="arcs" && held(1,j,k)) mark=previous
                 else mark=d()
                 previous=mark
+                if (profile=="fine" && j==4 && k==slots[j]) mark=mark "@"
                 if (k==extend[1,j]) mark="(" mark
-                else if (held(1,j,k)) mark=mark ")"
+                else if (held(1,j,k) && k>=incomingHolds[1,j]) mark=mark ")"
                 else if (profile=="arcs" && m==1 && pick("1 2")==1) mark="[" mark "~" mark "]"
                 row=row mark
             }
@@ -219,13 +221,16 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile!="hymnal") {
+        if (profile=="fine") {
+            plan(2,pick("666 756 675 567 747 657"),1)
+            plan(5,pick("655 646 565 556 745 574"),1)
+        } else if (profile!="hymnal") {
             plan(2,pick("656 746 575 665 647 566"),aligned)
             plan(5,pick("456 645 555 564 654 465"),1)
         }
         for (j=1; j<=8; j++) {
             if (j==1 || j==5) {
-                if (j==5) print "Refrein"
+                if (j==(profile=="fine" ? 1 : 5)) print "Refrein"
                 rows=(j==1 ? aligned : 1)
                 for (v=1; v<=rows; v++) align(j,v)
             }
@@ -238,9 +243,12 @@ exercise() {
                 if (slots[j]==5) row="(" a " [" b c ")] " e " " f
                 if (slots[j]==3) row=a " " b " " c
             }
-            if (j==4 || j==7) sub(/]?$/, "\047&", row)
+            if (profile=="fine" && j==8) row=row "@"
+            if ((j==4 && profile!="fine") || j==7) sub(/]?$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=rows; v++) print lines[v,j]
+            if (profile=="fine" && j==4) print "Fine"
+            if (profile=="fine" && j==8) print "D.C. al Fine"
         }
         print ""
         for (j=aligned+1; j<=4; j++) {
@@ -259,7 +267,7 @@ exercise() {
         print "Judul " pick("Senja Pagi Petang") " " pick("Cerah Baru")
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
         print ""
-        if (profile~/^(hymnal|melisma|parallel|arcs)$/) { hymnal(); exit }
+        if (profile~/^(hymnal|melisma|parallel|arcs|fine)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")

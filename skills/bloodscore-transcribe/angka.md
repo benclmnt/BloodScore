@@ -39,11 +39,11 @@ For an uncertain aligned lyric row, mark the **verse number** in the draft, e.g.
 
 For a tie mismatch, compare both printed digits, their octave dots and their accidental strokes. Check whether the arc is a slur. For example, `2~` followed by `2^` could indicate a missed dot, an extra dot or a misread arc. The checker defers the lyrics in the bar where the tie ends. Resolve the arc from the page before editing any syllables.
 
-Even a matching pair can be an octave off. Inspect both ends of every tie at full size, especially across a line break. Look for a round dot just under each tip and check below both digits for low dots. Compare with an untied copy of the same digit. If only the curve is visible, its height alone cannot tell you the octave. Flag both bars when a tie across a barline leaves the register uncertain.
+Even a matching pair can be an octave off. Inspect both ends of every tie at full size, especially across a line break. In angka, look for a low dot between each digit and the arc below it. In jianpu, look for a high dot between each digit and the arc above it. Compare with an untied copy of the same digit. Flag both bars when a tie across a barline leaves the register uncertain.
 
-On two tied eighths in small angka print, check the thin space between the arc and the duration line. In `[2~2]` the two tips can look like dots. Render that reading and `[2^~2^]` at the same size. Look for two separate marks centered above the digits, with space for the tie above them.
+On two tied eighths in small angka print, the tips of the arc can look like low dots. Render `[2~2]` and `[2_~2_]` at the same size. Look for two separate round marks centered under the digits. Check for high dots above the duration line separately.
 
-An arc over identical digits can also be a slur. Look under the second digit for a fresh syllable in **any** aligned verse. For example, two syllables under a pair of 3s support `(3 3)`. The reading `3~ 3` has only one attack. If the second column is blank, check for a hold or skip before deciding.
+An arc joining identical digits can also be a slur. Look under the second digit for a fresh syllable in **any** aligned verse. For example, two syllables under a pair of 3s support `(3 3)`. The reading `3~ 3` has only one attack. If the second column is blank, check for a hold or skip before deciding.
 
 For a page with repeated notes, trace the arcs on the photo with the draft hidden. Write one line per arc in `photo.arcs`, in the order the arcs **end**. Use `bar:digit` for each endpoint. Start both counts at 1, count the pickup as bar 1, include zeros and tied digits, and skip continuation dots and dashes. For `| 0 [3~3] 4 (5 | 5) 6 7 1^ |` the scan is
 
@@ -118,9 +118,9 @@ On a page with several aligned verses, read the final column of each bar vertica
 
 When two rows end with the same word, cover the first row and read the second from its beginning again. For instance, `Da-un se-juk` and `Pa-gi se-juk` have identical slot counts and endings. Check the letters under the first two attacks separately. A tie from the preceding bar can shift both starts one column to the right.
 
-Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5 6 7 |` the second 4 has no lyric slot. For a syllable `Pa-` on the first 4, check whether `gi` sits under 5 or 6. If the line from `Pa-` reaches 5 and `gi` sits under 6, start the new lyric row with `_ gi`. A blank under 5 with no extension takes `* gi`. Check the pickup too. A word can cross the first barline in only one of the two verses.
+Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5 6 7 |` the second 4 has no lyric slot. For a syllable `Pa-` on the first 4, check whether `gi` sits under 5 or 6. If the line from `Pa-` reaches 5 and `gi` sits under 6, start the new lyric row with `_ gi`. On pages that omit extenders, a blank under 5 alone cannot distinguish `_ gi` from `* gi`. Flag the row if the phrasing is unclear. Check the pickup too. A word can cross the first barline in only one of the two verses.
 
-Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a tie into 4, both 6s take syllable slots. The first falls on beat two, the second halfway through beat three. A single syllable under the last 6 with no extension from the previous bar gives `* Pun` for the word *Pun*. Neither zero needs a skip.
+Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a tie into 4, both 6s take syllable slots. The first falls on beat two, the second halfway through beat three. If the singer skips the first 6 and sings only on the last 6, write `* Pun` for the word *Pun*. Neither zero needs a skip.
 
 For a long tie, count the continuation marks on each side of the barline. In `| 1 2 3~ . | 3' . . . |`, the 3 lasts six beats. Write the tie and breath on their digits even when the printed breath comes after the last dot. The second bar takes no lyric row. A bar of four zeros also takes no row. If only the outer zeros are visible, keep the middle beats unknown until you can check them.
 
@@ -168,6 +168,8 @@ For the same page format with varying rhythms and extended syllables, run `pkg/a
 For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 parallel`. The verses hold syllables across different barlines. Read the second row independently of the first. One verse can start a new syllable under the end of a slur while the other holds. Check the first syllable after each barline against the digit above it in both rows.
 
 Use `pkg/angka/tests/camera.sh --pdf-sheet out/arcs 638251 arcs` to practice distinguishing slurs from ties on identical digits. The first verse holds through a slur. Check the second verse independently, then flag any ambiguous arcs in the single-row refrain.
+
+For a refrain printed first, run `pkg/angka/tests/camera.sh --pdf-sheet out/return 976241 fine`. Check the dot inside each fermata separately from any octave dots. Follow each long slur across the barline to its last digit. In `| … (3 | [45)] 6 … |`, the syllable under 3 carries through both 4 and 5. Start the next lyric row under 6. Check the double bar at Fine in angka and the return at the end. Export with `--hymn words --order 'R 1 R 2 R 3 R 4 R'` and check the pickup and final word on all five refrain slides.
 
 To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credit below the stanzas. Then zoom in on the notation. Check the dots under the ends of beams and the spacing of hyphens at full resolution.
 

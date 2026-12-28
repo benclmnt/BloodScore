@@ -14,6 +14,28 @@ senja="$root/pkg/angka/tests/senja.angka"
 file words-1.png | grep -q '1920 x 1080'
 cmp words-2.png words-4.png
 test ! -e words-5.png
+# The printed refrain ends at Fine. Repeating it after each verse must
+# include the pickup and stop before either aligned verse begins.
+"$bin" --hymn words --order 'R 1 R 2 R 3 R' -o return.pdf "$root/pkg/angka/tests/kembali.angka"
+pdftotext -layout return.pdf return.txt
+awk 'BEGIN { RS="\f" }
+    {
+        gsub(/[[:space:]]+/, " ")
+        sub(/^ /, "")
+        sub(/ $/, "")
+        print
+    }' return.txt > pages
+refrain='3. Pujilah Selalu · Refrein Pujilah Tuhan selalu hati berseru Latihan vokal'
+cat > expected <<EOF
+$refrain
+3. Pujilah Selalu · Bait 1 Pagi hingga malam tiba kasihNya tak putus Latihan vokal
+$refrain
+3. Pujilah Selalu · Bait 2 Dalam suka dan dukaku Tuhan menjagaku Latihan vokal
+$refrain
+3. Pujilah Selalu · Bait 3 Sampai akhir hidupku Ia tetap setia Latihan vokal
+$refrain
+EOF
+diff -u expected pages
 "$bin" --hymn words --order '2' --lines 1 -o split.png "$pagi"
 test -s split-2.png
 test ! -e split-3.png

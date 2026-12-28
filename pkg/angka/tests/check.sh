@@ -319,6 +319,21 @@ for style in angka jianpu; do
 done
 
 "$proof" "$tmp/pagi.angka" "$tmp/pagi-read.angka" | grep -q 'bars 6/6, header exact, stanza lines 2/2'
+# A missing return invalidates the draft. Keep the other written bars
+# gradable and charge each missing sign to the bar before it.
+sed '/^Fine$/d; /^D\.C\. al Fine$/d' "$tmp/kembali.angka" > "$tmp/no-signs.angka"
+status=0
+"$proof" "$tmp/kembali.angka" "$tmp/no-signs.angka" > "$tmp/report" || status=$?
+test "$status" -eq 1
+grep -Fq 'by bar ✓✓✓✓×✓✓✓×' "$tmp/report"
+grep -Fq 'sign  <Fine> vs <>' "$tmp/report"
+grep -Fq 'sign  <D.C. al Fine> vs <>' "$tmp/report"
+sed '/^D\.C\. al Fine$/d' "$tmp/kembali.angka" > "$tmp/no-return.angka"
+status=0
+"$proof" "$tmp/kembali.angka" "$tmp/no-return.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'by bar ✓✓✓✓✓✓✓✓×' "$tmp/report"
+grep -Fq 'sign  <D.C. al Fine> vs <>' "$tmp/report"
 sed -e 's/5_/5/' -e 's/gi te-lah/gi te-luh/' -e 's/Burung/Burang/' "$tmp/pagi.angka" > "$tmp/draft.angka"
 status=0
 "$proof" "$tmp/pagi.angka" "$tmp/draft.angka" 4 > "$tmp/report" || status=$?
