@@ -541,6 +541,12 @@ uncovered end of a chord. A hairpin, octave line, trill or vibrato crossing
 one edge of the replacement must keep the part outside it. The first
 copied event in each voice determines where the replacement starts.
 
+The `paste` and `repeats` themes also repeat a range on one or more
+staves. `repeat-sel` pastes immediately after the selection, unless it
+already ends at the end of the score. Other staves keep their music and
+get measure rests in any new bars. Copied breaths and closing clefs must
+link to their new counterparts in the parts, not to the originals.
+
 When measures are deleted, the tester checks which measure owns a clef
 or breath at the barline. A sign at the end of the previous measure
 must survive deletion of the following measure.

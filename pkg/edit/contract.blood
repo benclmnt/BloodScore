@@ -475,6 +475,7 @@ pub enum Effect {
     Assign(ms_score.VoiceAssignment)
     ConcertPitch
     Voice(u64)
+    RepeatNotes
     Paste(ms_score.Fraction)
     Exchange(u64, u64)
     Mark(ms_score.ElementType)
@@ -515,6 +516,7 @@ pub struct Contract {
     jump_ties: Vec<Content> = []
     tail: Option<InputTail> = .None
     opening: Vec<(Content, u32)> = []
+    silent: Vec<(Content, u32)> = []
     words: Set<u64> = Set.new()
 }
 
@@ -569,6 +571,7 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
         }
         c.tracks.push(part)
     }
+    if c.effect is .Paste { c.resolve_silent_staves(d) }
     if c.effect is .Clear {
         c.jump_ties.clear()
         for i in 0..=d.excerpts.len() {
@@ -704,6 +707,8 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         // attacks, words and markings are checked separately below.
         .Voice(_) => r.kind is .Chord | .Rest | .Accidental | .Tuplet || r.kind.has_voice_assignment() ||
             r.score != 0 && voice_item(r)
+        .RepeatNotes => r.kind.is_chord_rest() || r.kind is .Note | .Accidental | .Tie | .Tuplet | .Parenthesis |
+            .Articulation | .Ornament | .TremoloSinglechord || !added && r.kind is .Lyrics | .Slur | .GuitarBend | .Glissando
         .Paste(_) => !r.frame && !(r.kind is .Measure | .Jump | .Marker | .Volta | .Keysig | .Timesig | .BarLine | .LayoutBreak) && !r.kind.is_box()
         // Single-note deletion replaces a chord with a rest. It cannot
         // clear a phrase the way deleting a range can.
@@ -823,28 +828,28 @@ priv fn group_cleared(rows: [Content], i: u64, c: Contract) -> bool {
     false
 }
 
-// A fresh key links the same set of staves as the staff group itself.
-// Its number is arbitrary, but cannot be reused by another group or
-// borrowed from any previous item.
-priv fn opening_keys(before: [Content], after: [Content], c: Contract, mut expected: Vec<Content>) -> Option<Violation> {
-    let used: Set<u32> = Set.new()
-    for r in before { if r.link != 0 { used.insert(r.link) } }
-    let fresh: Map<(u32, u16), u32> = Map.new()
-    for r in after {
-        if r.kind is .Keysig && r.at.is_zero() { fresh.insert((r.score, r.track), r.link) }
-    }
+// Each new key or measure rest follows a staff group, and a pasted
+// sign follows its source group. The new number is arbitrary, but
+// cannot be reused by another group or borrowed from a previous item.
+fn fresh_groups(after: [Content], action: str, rows: [(Content, u32)], offset: ms_score.Fraction,
+        mut used: Set<u32>, mut expected: Vec<Content>) -> Option<Violation> {
     let count: Map<u32, u64> = Map.new()
     let links: Map<u32, u32> = Map.new()
-    for (_, group) in c.opening {
+    for (_, group) in rows {
         let n = count.lookup(group) ?? 0
         count.insert(group, n + 1)
     }
-    for (row, group) in c.opening {
-        let r = row
+    for (row, group) in rows {
+        let at = row.at.add(offset)
+        let r = Content { at, ..row }
         if group != 0 && (count.lookup(group) ?? 0) > 1 {
             if !links.contains(group) {
-                let link = fresh.lookup((r.score, r.track)) ?? 0
-                if link == 0 || !used.insert(link) { return .Some(Violation { action: c.action.clone(), row, added: false }) }
+                let link = for i in at_position(after, r.score, at)..after.len() {
+                    let x = after[i]
+                    if x.score != r.score || x.at != at { break 0u32 }
+                    if x.kind == r.kind && x.track == r.track { break x.link }
+                } else { 0u32 }
+                if link == 0 || !used.insert(link) { return .Some(Violation { action: action.clone(), row: r, added: false }) }
                 links.insert(group, link)
             }
             r.link = links.lookup(group) ?? 0
@@ -1145,10 +1150,11 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     for roll in c.moved_rolls { expected.push(roll) }
     for tie in c.jump_ties { expected.push(tie) }
     let split: Set<(u32, u16)> = Set.new()
+    let signs: Vec<(Content, u32)> = []
     let original_end = if c.effect is .Delete { score_end(before) } else { c.to }
     if c.effect is .Delete && c.to < original_end {
         carry_signs(before, c, mut expected)
-        if !c.opening.is_empty() && opening_keys(before, after, c, mut expected) is .Some(v) { return [v] }
+        signs = c.opening.clone()
     }
     let starts: Map<(u32, u16), ms_score.Fraction> = Map.new()
     if c.effect is .Paste(source) { bad = pasted_music(before, after, c, source, mut expected, mut split, mut starts) }
@@ -1171,7 +1177,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         let stop = source.add(c.to.sub(c.from))
         for row in before {
             if row.end_bar && row.at == stop && row.kind is .Clef && c.includes(row) {
-                expected.push(Content { at: c.to, link: 0, ..row })
+                signs.push((Content { at: c.to, link: 0, ..row }, row.link))
                 closing.insert((row.score, row.track))
             }
         }
@@ -1216,7 +1222,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if r.at > source && r.at <= source.add(c.to.sub(c.from)) {
                 let at = c.from.add(r.at.sub(source))
                 let bar = after.any { b => b.score == r.score && b.kind is .Measure && b.at.add(b.length) == at }
-                expected.push(Content { at, end_bar: bar, link: 0, ..r })
+                signs.push((Content { at, end_bar: bar, link: 0, ..r }, r.link))
             }
             if r.at > (starts.lookup((r.score, r.track)) ?? c.to) && r.at <= c.to { continue }
         }
@@ -1413,6 +1419,11 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
                 if c.tracks[i][t] { expected.push(Content { score: i.to_u32(), track: t.to_u16(), ..mark }) }
             }
         }
+    }
+    if !signs.is_empty() {
+        let used: Set<u32> = Set.new()
+        for r in before { if r.link != 0 { used.insert(r.link) } }
+        if fresh_groups(after, c.action, signs, ms_score.FRACTION_ZERO, mut used, mut expected) is .Some(v) { return [v] }
     }
     let old_end = if c.pedal.is_some() || c.effect is .Paste { score_end(before) } else { c.to }
     let extended = c.pedal == .Some(old_end) && c.to > old_end
