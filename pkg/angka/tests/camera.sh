@@ -17,8 +17,8 @@ cd "$root"
 blood build angkacamera.main -o "$out/angkacamera"
 
 # Use a fixed integer generator instead of awk rand(), which varies by
-# host. Combine two independent half-bars. Count sung notes from the
-# finished music so that rests, dots and ties can vary freely.
+# host. Count attacks after joining the bars. A tie across a barline
+# takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
     awk -v seed="$1" -v meter="$2" '
     function pick(values,   n,a) {
@@ -41,9 +41,8 @@ exercise() {
         if (k==9) return "[" a b "] [" c e "]"
         return a " [" b c "]"
     }
-    function verse(line,    n,row,word) {
-        n=gsub(/[1-7]/,"",line)
-        n-=gsub(/~/,"",line)
+    function verse(n,    row,word) {
+        if (n==1) return pick("Di Ke Dan Pun")
         row=pick("Pa-gi Sa-tu Da-un Bu-mi")
         n-=2
         while (n>0) {
@@ -60,16 +59,37 @@ exercise() {
         print "Judul " pick("Senja Pagi Petang") " " pick("Cerah Baru")
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
         print ""
+        pickup=pick("1 2")
+        verseTie=pick("2 3")
+        refrainTie=pick("5 6")
         for (i=1; i<=8; i++) {
             if (i==5) print "Refrein"
-            first=pair()
-            line=first " " pair()
+            incoming=tied
+            tied=""
+            if (i==1) line=(pickup==1 ? d() : pair())
+            else if (i==8) {
+                line=pair()
+                if (pickup==1) line=line " " d()
+            } else if (i==verseTie || i==refrainTie) {
+                tied=d()
+                first=pair()
+                line=first " " d() " " tied "~"
+            } else if (incoming!="") {
+                first=incoming " " d()
+                line=first " " pair()
+            } else {
+                first=pair()
+                line=first " " pair()
+            }
             # Attach a breath to the last note or rest, before a closing
             # bracket or continuation dot.
-            if (pick("1 2 3 4")==1) sub(/(]| [.])?$/, "\047&", line)
-            print (i==5 ? "|: " : "| ") line (i==8 ? " :|" : " |")
-            print "w1: " verse(line)
-            if (i<5) print "w2: " verse(line)
+            if (tied=="" && pick("1 2 3")==1) sub(/(]| [.])?$/, "\047&", line)
+            print (i==5 ? "|: " : "| ") line (i==7 ? " :|" : " |")
+            attacks=gsub(/[1-7]/,"",line)
+            attacks-=gsub(/~/,"",line)
+            attacks+=(tied!="")-(incoming!="")
+            print "w1: " verse(attacks)
+            if (i<5) print "w2: " verse(attacks)
         }
         print "\nV 3. " pick("Air Utara Awan") " " pick("senja pagi malam")
         print "V    " pick("Langit Laut Bukit") " " pick("biru hijau luas")

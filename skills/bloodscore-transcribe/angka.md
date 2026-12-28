@@ -16,6 +16,7 @@ Then transcribe one bar at a time into UTF-8 `hymn.angka`. Use the [format guide
 - In small print, compare adjacent copies of a digit independently. For `[1^[4/4]]`, trace the rising stroke below the first 4 and check whether another stroke extends below the second. For a possible low 6, look for white space between the bottom of the loop and a separate dot. Compare with a clear 6 elsewhere on the page.
 - For each bar, number the aligned verse rows `w1:`, `w2:` and so on. Hyphenate divided words, use `_` to hold a syllable, `*` to skip a note and `~` between words on a single note. Rests, tied continuations and prolongation dots consume no syllables. Place `Refrein` on a line before its bar. Use `V ` rows at the end for later verses printed as paragraphs, including their numbers.
 - Check that a line break hasn't turned a continuation into an attack. A duration over a bar line needs a tie. Do not invent unreadable pitches or missing text. Record the bar, beat and alternatives for each uncertain mark and request a clearer crop when necessary.
+- Count the pickup and the closing bar independently. A short pickup may be balanced by a short ending after a repeat. In four beats, a one-beat pickup and a three-beat ending can both be complete as printed. Check the barlines before adding any rest or continuation.
 
 ## Render and compare
 
@@ -33,6 +34,8 @@ Group the `--lyrics-check` diagnostics by bar. If both verses have one more syll
 For a tie mismatch, compare both printed digits, their octave dots and their accidental strokes. Check whether the arc is a slur. For example, `2~` followed by `2^` could indicate a missed dot, an extra dot or a misread arc. The checker defers the lyrics in the bar where the tie ends. Resolve the arc from the page before editing any syllables.
 
 Even a matching pair can be an octave off. Inspect both ends of every tie at full size, especially across a line break. Look for a round dot just under each tip and check below both digits for low dots. Compare with an untied copy of the same digit. If only the curve is visible, its height alone cannot tell you the octave. Flag both bars when a tie across a barline leaves the register uncertain.
+
+An arc over identical digits can also be a slur. Look under the second digit for a fresh syllable in **any** aligned verse. For example, two syllables under a pair of 3s support `(3 3)`. The reading `3~ 3` has only one attack. If the second column is blank, check for a hold or skip before deciding.
 
 If glare hides a digit, keep its position in a working draft with `?`. Preserve the visible duration lines. For example, in `[3[?2~]]` the third sixteenth is hidden and the last 2 starts a tie. If you cannot see the subdivision, mark the entire beat as unreadable, as in `| 1 ? [23] 4 |`. Use `| ? |` for a whole hidden bar.
 
@@ -66,6 +69,8 @@ For two blank attacks in a row, follow the right end of the line up to the digit
 
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
+When two rows end with the same word, cover the first row and read the second from its beginning again. For instance, `Da-un se-juk` and `Pa-gi se-juk` have identical slot counts and endings. Check the letters under the first two attacks separately. A tie from the preceding bar can shift both starts one column to the right.
+
 Check above each closing repeat for a breath. The two repeat dots sit beside the barline at digit height. A comma higher up, just before the barline, belongs to the last note. In `[61'] :|` write it inside the brackets. After a retake, check the unobscured ends of the system again too.
 
 Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
@@ -93,7 +98,7 @@ blood build bscore.main -o app/bscore/bscore
 pkg/angka/tests/camera.sh out/trial 82487
 ```
 
-Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the lyric font, size and number of sung notes per bar. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
+Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the pickup length, ties across barlines, lyric font, size and number of sung notes per bar. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
 
 For the glare pages, freeze both readings from the original shots before opening `retakes/`. These show the same pages with the light moved to the other side. Make a third copy of the reviewed draft. Match each obscured region by system, bar and verse, then fill it from the second shot. Keep the first shot for any regions the new reflection covers. Run `--lyrics-check` again and report the retake score separately.
 
