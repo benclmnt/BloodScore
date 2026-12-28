@@ -32,14 +32,22 @@ priv fn grace_micros(s: ms_score.Score, id: ms_score.ItemId, rate: f64) -> i64 {
 priv struct GraceGroup {
     mark: u64
     rate: f64
-    scale: f64
-    at: i64
+    lead: GraceTurn
+    trail: GraceTurn
     principal: NoteWindow
 }
 
-// ChordArticulationsRenderer::renderChordWithGraceChords selects one
-// group. For mixed groups Studio visits the last distinct inserted
-// grace mark first. Only grace notes retain the selected pattern.
+// The grace notes before a chord, or those after it: the share of their
+// written length that they get, and where the next one is.
+@derive(Copy)
+priv struct GraceTurn { scale: f64 = 0.0, at: i64 = 0 }
+
+// ChordArticulationsRenderer::renderChordWithGraceChords. For mixed
+// groups Studio visits the last distinct inserted grace mark first.
+// Only grace notes retain the selected pattern. Known difference: of
+// grace notes before and after one chord MuseScore plays one group and
+// leaves the other out. Ours plays both; those after the chord share
+// what the others have left.
 priv fn grace_group(s: ms_score.Score, chord: ms_score.ItemId, tick: i32, ticks: i64, family: u64) -> Option<GraceGroup> {
     let rate = s.tempo.tempo(tick) * s.tempo.speed * ms_score.DIVISION.to_f64()
     let marks: u64 = 0
@@ -51,7 +59,7 @@ priv fn grace_group(s: ms_score.Score, chord: ms_score.ItemId, tick: i32, ticks:
     while id.ok() && s.kind(id) is .Chord {
         if playable_grace(s, id) {
             let mark = grace_mark(s.chord_rest(id))
-            if marks & mark == 0 && PROFILES[family].supported & mark != 0 { selected = mark }
+            if marks & mark == 0 && mark != MPE_POSTAPPOGGIATURA && PROFILES[family].supported & mark != 0 { selected = mark }
             marks |= mark
             let duration = grace_micros(s, id, rate)
             if mark == MPE_POSTAPPOGGIATURA { after += duration }
@@ -59,37 +67,60 @@ priv fn grace_group(s: ms_score.Score, chord: ms_score.ItemId, tick: i32, ticks:
         }
         id = s.next(id)
     }
-    if selected == 0 { return .None }
-    let trailing = selected == MPE_POSTAPPOGGIATURA
-    let total = if trailing { after } else { before }
-    if total == 0 { return .None }
+    if selected == 0 { before = 0 }
+    if PROFILES[family].supported & MPE_POSTAPPOGGIATURA == 0 { after = 0 }
+    if before == 0 && after == 0 { return .None }
     let duration = (chord_seconds(s, tick, ticks) * 1000000.0).round().to_i64()
     let meter = ms_score.Meter.new(s.sigs.sig(tick).nominal)
-    let taken = std.num.min(total, grace_limit(selected, count, duration, ticks, meter.compound, rate))
-    if taken == 0 { return .None }
-    let principal = NoteWindow { start: if trailing { 0.0 } else { taken.to_f64() / 1000000.0 }, duration: (duration - taken).to_f64() / 1000000.0 }
-    .Some(GraceGroup { mark: selected, rate, scale: taken.to_f64() / total.to_f64(), at: if trailing { duration } else { 0 }, principal })
+    let mark: u64 = 0
+    let (lead, trail) = (GraceTurn {}, GraceTurn { at: duration })
+    let taken: i64 = 0
+    if before != 0 {
+        taken = std.num.min(before, grace_limit(selected, count, duration, ticks, meter.compound, rate))
+        lead.scale = taken.to_f64() / before.to_f64()
+        if taken != 0 { mark |= selected }
+    }
+    let left = duration - taken
+    if after != 0 {
+        let last = std.num.min(after, grace_limit(MPE_POSTAPPOGGIATURA, count, left, ticks, meter.compound, rate))
+        trail.scale = last.to_f64() / after.to_f64()
+        if last != 0 { mark |= MPE_POSTAPPOGGIATURA }
+        left -= last
+    }
+    if mark == 0 { return .None }
+    let principal = NoteWindow { start: taken.to_f64() / 1000000.0, duration: left.to_f64() / 1000000.0 }
+    .Some(GraceGroup { mark, rate, lead, trail, principal })
 }
 
 priv fn grace_window(mut group: GraceGroup, s: ms_score.Score, id: ms_score.ItemId) -> Option<NoteWindow> {
-    let trailing = group.mark == MPE_POSTAPPOGGIATURA
-    if s.chord_rest(id).grace.is_after() != trailing || !playable_grace(s, id) { return .None }
+    let trailing = s.chord_rest(id).grace.is_after()
+    if group.mark & (if trailing { MPE_POSTAPPOGGIATURA } else { ~MPE_POSTAPPOGGIATURA }) == 0 || !playable_grace(s, id) { return .None }
+    let scale = if trailing { group.trail.scale } else { group.lead.scale }
+    let length = (scale * grace_micros(s, id, group.rate).to_f64()).round().to_i64()
+    let start = group.lead.at
     // Chord::graceNotesAfter reverses the stored order.
-    let length = (group.scale * grace_micros(s, id, group.rate).to_f64()).round().to_i64()
-    if trailing { group.at -= length }
-    let start = group.at
-    if !trailing { group.at += length }
+    if trailing { group.trail.at -= length; start = group.trail.at }
+    else { group.lead.at += length }
     .Some(NoteWindow { start: start.to_f64() / 1000000.0, duration: length.to_f64() / 1000000.0 })
 }
 
 priv fn mpe_graces(s: ms_score.Score, chord: ms_score.ItemId, track: TrackPlayback, timeline: ms_score.RepeatList, pass: u64, family: u64, decoration: Decoration, default_swing: ms_score.Swing, mut g: Gesture, mut lane: Lane) {
     let .Some(group) = grace_group(s, chord, g.tick.to_i32(), g.ticks, family) else { return }
+    // Those before the chord aren't marked by those after it, nor the other way round.
+    let (leading, trailing) = (g.clone(), g.clone())
+    if group.mark & MPE_POSTAPPOGGIATURA != 0 && group.mark != MPE_POSTAPPOGGIATURA {
+        leading.marks &= ~MPE_POSTAPPOGGIATURA
+        trailing.marks &= ~(group.mark & ~MPE_POSTAPPOGGIATURA)
+        leading.pattern = .Some(leading.average(family))
+        trailing.pattern = .Some(trailing.average(family))
+    }
     let id = s.after_notes(chord)
     while id.ok() && s.kind(id) is .Chord {
         let cr = s.chord_rest(id)
         if grace_window(mut group, s, id) is .Some(window) {
+            let own_g = if cr.grace.is_after() { trailing.clone() } else { leading.clone() }
             if decoration.kind != .None {
-                let grace = g.clone()
+                let grace = own_g.clone()
                 grace.window = .Some(window)
                 mpe_ornament(s, id, decoration, grace, timeline, pass, track, mut lane)
             } else {
@@ -100,7 +131,7 @@ priv fn mpe_graces(s: ms_score.Score, chord: ms_score.ItemId, track: TrackPlayba
                 let swung = swing_window(s, timeline, g, stroke, .Some(window))
                 let note = s.first_child(id)
                 for _ in 0..cr.notes.to_u64() {
-                    play_mpe_note(s, note, g, swung, track, timeline, pass, family, mut lane)
+                    play_mpe_note(s, note, own_g, swung, track, timeline, pass, family, mut lane)
                     note = s.next(note)
                 }
             }
@@ -108,6 +139,6 @@ priv fn mpe_graces(s: ms_score.Score, chord: ms_score.ItemId, track: TrackPlayba
         id = s.next(id)
     }
     g.marks &= ~group.mark
-    g.pattern = .Some(average_pattern(PROFILES[family], g.marks, 0, g.more_ornaments, g.plain))
+    g.pattern = .Some(g.average(family))
     g.window = .Some(group.principal)
 }
