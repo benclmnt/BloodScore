@@ -14,7 +14,7 @@ Run bscore --text song.mscz to learn the parts, or narrow it with --part 2 --bar
 
 ## Draft a score
 
-Save the following example as wind.bstext.
+Save the following example as wind.bstext. Number rows `bar.part.voice`. Finish every part of bar 1 before starting bar 2. For example, `1.2.1` is the second part in bar 1. Omit the title line for an untitled score.
 
     title Wind
     meter 4/4
@@ -66,7 +66,7 @@ For a single melody in a major key, simple ABC also works. Give L:1/4 or L:1/8 a
     bscore --render wind.mscz --bars 1-2 -r 180 -o proof.png
     bscore --diff wind.bstext wind.mscz
 
-Without `--bars` the crop covers the whole score. Use `-r 180` for a preview. Omit it to inspect fine details. Include both bars when checking a tie or lyric line across a barline. If the crop crosses pages, repeat the render command for each suggested `--bars` range with a fresh PNG path.
+Open the exact output path (`proof.png` above) in the working directory. Without `--bars` the crop covers the whole score. Use `-r 180` for a preview. Omit it to inspect fine details. Include both bars when checking a tie or lyric line across a barline. If the crop crosses pages, repeat the render command for each suggested `--bars` range with a fresh PNG path.
 
 In a diff, `E4/4@hidden(E4)` means the notehead is hidden. `@hidden(w1)` marks a hidden verse 1 syllable on this note. In `@color(E4,#FF0000)` only the E4 notehead is red. A shared stem uses `@color(stem,#FF0000)`. `@staff(2)` means the event appears on staff 2. After a gap, `@beat(3)` locates the next event on beat 3. `@held(C4)` continues a tie from before the selected bars. `@hidden(tie:C4)` hides the tie starting on C4. These are read-only annotations. Check the source and render that bar before delivering.
 
