@@ -56,6 +56,16 @@ MusicXML gives note dynamics as a percentage of forte, so `<note dynamics="30">`
 
 In `E4+C5/4@head(C5,diamond)@stem(none)`, only C5 has a diamond head and the chord has no stem. Head names follow the native project. `cross` is an X (MusicXML `x`) and `plus` is a + (MusicXML `cross`). In `E4/4@head(E4,normal,half)@parens(E4)`, the quarter note has a hollow head in parentheses. Its duration stays one beat in 4/4. `@scheme(E4,name-pitch)` requests a pitch name in the head. Keep these read-only annotations out of drafts. When writing MusicXML, repeat `<stem>none</stem>` on every member of a stemless chord. Studio uses the last written member to decide whether to draw the stem and the first to set its color.
 
+Put `@slur` on the first note of a phrase and `@end-slur` on the last. Use one open slur per voice. A slur can cross a barline, and the last note can start another slur. Each fresh attack still takes a lyric slot.
+
+    part Soprano
+    1.1.1 E4/4@slur G4/4@end-slur@slur F4/4 E4/4
+    w1: Blue birds glide home |
+    2.1.1 D4/4@end-slur E4/4 D4/4 C4/4
+    w1: past our old mill |
+
+With `--bars 1-1`, the G4 shows `@slur-to(2.1.1,1)`. Its other end is in bar 2, staff 1, voice 1, beat 1. Selecting only bar 2 shows `@slur-from(1.1.1,2)` on D4. These addresses also distinguish overlapping slurs and slurs between voices. Keep explicit addresses, `@hidden(slur)` and line styles such as `@line(slur,dashed)` in the original project. They are read-only.
+
 A trailing `~` ties every pitch to the next event in that voice. To tie only some pitches, put their names in parentheses after `~`. Each named pitch must occur with the same spelling on both sides of the tie.
 
     part Piano
