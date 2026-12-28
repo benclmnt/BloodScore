@@ -27,6 +27,18 @@ priv fn single_overrides() -> Vec<OverrideCase> {
     let cases: Vec<OverrideCase> = []
     let note = "<Note><pitch>60</pitch><tpc>14</tpc></Note>"
     let chord = "<Chord><durationType>whole</durationType>$note</Chord>"
+    // A parent offset, not an adjustment to the first segment (moonlight).
+    cases.push(OverrideCase { kind: .Hairpin, pid: .Offset, template: line_template(.Hairpin, false),
+        tag: "<offset x='0' y='12'/>", want: .Point(.{ x: 0.0, y: 12.0 }) })
+    // testSingleNoteDynamics sets a change on a plain forte. Sample
+    // attacks inside its ramp so changing only the speed is audible.
+    let attacks = ""
+    for _ in 0..8 { attacks.push("<Chord><durationType>eighth</durationType>$note</Chord>") }
+    let forte = "<Dynamic><subtype>f</subtype><velocity>60</velocity>@</Dynamic>$attacks"
+    let change = "<veloChange>40</veloChange>"
+    cases.push(OverrideCase { kind: .Dynamic, pid: .VeloChange, template: forte.clone(), tag: change.clone(), want: .Int(40) })
+    cases.push(OverrideCase { kind: .Dynamic, pid: .VeloChangeSpeed, template: forte.replace("@", "$change@"),
+        tag: "<veloChangeSpeed>slow</veloChangeSpeed>", want: .Int(ms_score.DynamicSpeed.Slow.to_int()) })
     let repeat = "$chord</voice></Measure><Measure><measureRepeatCount>1</measureRepeatCount><voice><MeasureRepeat><subtype>1</subtype>@</MeasureRepeat>"
     cases.push(OverrideCase { kind: .MeasureRepeat, pid: .MeasureRepeatNumberPos, template: repeat, tag: "<measureRepeatNumberPos>-2.5</measureRepeatNumberPos>", want: .Sp(-2.5) })
     let lyric = "<Chord><durationType>whole</durationType><Lyrics>@<text>intercontinental</text></Lyrics>$note</Chord>"
@@ -79,7 +91,34 @@ priv fn OverrideCase.value(c: OverrideCase, s: ms_score.Score) -> ms_score.PropV
         if found.ok() { return .None }
         found = id
     }
-    if found.ok() { s.get(found, c.pid) } else { .None }
+    if found.ok() { setting_value(s, found, c.pid) } else { .None }
+}
+
+priv fn OverrideCase.output(c: OverrideCase, s: ms_score.Score) -> Vec<u8> {
+    if !(c.kind is .Dynamic) { return ms_layout.draw_data(s) }
+    // Compare the velocities, not SMF metadata that can change on save.
+    let file = ms_midi.decode(ms_midi.export_midi(s) ?? return []) ?? return []
+    let levels: Vec<u8> = []
+    for track in file.tracks {
+        for e in track.events {
+            if !e.note_on() { continue }
+            if e.tick * 2 != levels.len().to_i64() * file.division.to_i64() || e.a != 60 { return [] }
+            levels.push(e.b)
+        }
+    }
+    if levels.len() == 8 { move levels } else { [] }
+}
+
+priv fn OverrideCase.difference(c: OverrideCase, back: ms_score.Score, before: Vec<u8>, control: Vec<u8>) -> str {
+    let got = c.value(back)
+    let after = c.output(back)
+    let what = if c.kind is .Dynamic { "MIDI" } else { "drawing" }
+    if after.is_empty() { return "empty $what" }
+    if got == c.want && before == after { return "" }
+    let effect = if before == after { "unchanged" } else if after == control { "reverted" } else { "changed" }
+    let detail = if got == c.want { "retained value" } else { "${describe(c.want)} -> ${describe(got)}" }
+    if c.kind is .Dynamic && before != after { detail.push(" velocities $before -> $after") }
+    "$detail; $effect $what"
 }
 
 priv fn OverrideCase.check(c: OverrideCase) -> str needs { bscore.Machine, std.tasks.Tasks } {
@@ -89,20 +128,26 @@ priv fn OverrideCase.check(c: OverrideCase) -> str needs { bscore.Machine, std.t
     let actual = c.value(d.scores[0])
     if base is .None || base == c.want { return "no contrasting control (${describe(base)})" }
     if actual != c.want { return "read ${describe(actual)}, expected ${describe(c.want)}" }
-    let control = ms_layout.draw_data(plain.scores[0])
-    let ink = ms_layout.draw_data(d.scores[0])
-    let back = match property_reopen(mut d) { .Ok(doc) => doc, .Err(reason) => return reason }
-    let got = c.value(back.scores[0])
-    let after = ms_layout.draw_data(back.scores[0])
-    if got == c.want && ink == after { return "" }
-    // Distinguish a reset to the unmodified drawing from a control
-    // which itself changes on save, or a stored-only difference.
-    let baseline = match property_reopen(mut plain) { .Ok(doc) => doc, .Err(reason) => return "control $reason" }
-    let drawing = if ms_layout.draw_data(baseline.scores[0]) != control { "control drift" }
-        else if ink == after { "unchanged drawing" }
-        else if after == control { "reverted drawing" } else { "changed drawing" }
-    let detail = if got == c.want { "retained value" } else { "${describe(c.want)} -> ${describe(got)}" }
-    "${c.tag} $detail; $drawing"
+    let control = c.output(plain.scores[0])
+    let before = c.output(d.scores[0])
+    if control.is_empty() || before.is_empty() { return "empty output" }
+    // Publication must start from the original model, before the editor
+    // save assigns IDs. Inspect the files on disk, not the proposed bytes.
+    let published = check_import(d) { s => c.difference(s, before, control) }
+    let editor = match property_reopen(mut d) {
+        .Ok(back) => c.difference(back.scores[0], before, control)
+        .Err(reason) => reason
+    }
+    if editor.is_empty() && published.is_empty() { return "" }
+    let result = c.tag.clone()
+    if !editor.is_empty() { result.push(" editor $editor") }
+    if !published.is_empty() { result.push(" verified $published") }
+    // A changed control means the difference may not be due to the tag.
+    let drift = check_import(plain) { s => if c.output(s) == control { "" } else { "control drift" } }
+    if !drift.is_empty() { result.push(" verified control: $drift") }
+    let baseline = match property_reopen(mut plain) { .Ok(doc) => doc, .Err(reason) => return "$result editor control: $reason" }
+    if c.output(baseline.scores[0]) != control { result.push(" editor control drift") }
+    result
 }
 
 fn isolated_properties() -> u8 needs { bscore.Machine, std.tasks.Tasks } {
@@ -130,16 +175,35 @@ test "every isolated override is read on exactly one item and differs from its c
         std.test.assert_eq("$name control ${describe(base)}", !(base is .None) && base != c.want, true)
         let actual = c.value(probe.scores[0])
         std.test.assert_eq("$name read ${describe(actual)}", actual == c.want, true)
-        // The segment can draw in the parent colour, and a lone symbol
-        // has no neighbour to align with. All other probes need visible ink.
-        if !c.kind.is_line_part() && !(c.pid is .ExcludeVerticalAlign) {
-            std.test.assert_eq("$name drawing", ms_layout.draw_data(plain.scores[0]) != ms_layout.draw_data(probe.scores[0]), true)
+        // Segments may use the parent's colour but not its offset.
+        // A lone symbol has no neighbour to align with.
+        if !c.kind.is_line_part() && !(c.pid is .ExcludeVerticalAlign | .Offset) {
+            let before = c.output(probe.scores[0])
+            let control = c.output(plain.scores[0])
+            std.test.assert_eq("$name output", !before.is_empty() && !control.is_empty() && before != control, true)
         }
     }
-    assert seen.len() == 48
+    assert seen.len() == 51
 }
 
-test "isolated font sizes and vertical alignment switches survive an ordinary archive save" {
+test "a reset to the unmodified dynamic changes the velocities even when the first attack agrees" {
+    let checked = 0u64
+    for c in single_overrides() {
+        if !(c.kind is .Dynamic) { continue }
+        let plain = c.input(false)?
+        let probe = c.input(true)?
+        let control = c.output(plain.scores[0])
+        let before = c.output(probe.scores[0])
+        assert before.len() == 8 && control.len() == 8
+        assert before[0] == control[0] && before[1] != control[1]
+        assert c.difference(probe.scores[0], before, control).is_empty()
+        assert c.difference(plain.scores[0], before, control).ends_with("reverted MIDI")
+        checked += 1
+    }
+    assert checked == 2
+}
+
+test "isolated font sizes and vertical alignment switches survive editor and verified saves" {
     provide { std.sys.Host } { provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
         let checked = 0u64
         for c in single_overrides() {

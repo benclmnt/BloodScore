@@ -122,14 +122,18 @@ reports. No files are written to the source directory.
 The full run ends with isolated probes (`--properties --extra` for just
 these). Each varies one XML tag against a control, checks that the reader
 accepted the intended nondefault value, then compares both that value
-and the drawing across the first native save. For example, the lyric sits
+and the drawing across the first native save. `editor` checks the editor
+archive; `verified` reopens the files actually written to temporary MSCX
+and MSCZ destinations, or reports a refusal. All three start from the
+original model. For example, the lyric sits
 across a bar line joining two staves, the repeat has a visible number,
 and the harmonic mark is on TAB. `reverted drawing` means the input drew
-differently but the reopened score looks exactly like the control, which
-itself survived saving unchanged. `unchanged drawing` still fails if the
-stored override disappeared; the setting may matter in another layout.
+differently but the reopened score looks exactly like the original control.
+`unchanged drawing` still fails if the stored override disappeared; the
+setting may matter in another layout. Dynamics compare the MIDI velocities
+of eight successive attacks instead, including attacks during the ramp.
 `control drift` means the control itself changed on save, so the probe
-cannot attribute the drawing difference to the override.
+cannot attribute the output difference to the override alone.
 
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
