@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_mscx
+
+// The music that Studio puts on the clipboard when a range is copied (Selection::staffMimeData, Read460::pasteStaff). It is the
+// inside of the measures of a file, but as one stream over all staves and voices: no <Measure> and no <voice>, the way from a voice
+// or staff to the next is a <location>, and places count from the start of the score. Here it is a score of a single measure, as long
+// as the range, so that nothing but the way between the voices has a reader or writer of its own.
+
+priv const MOST_STAVES: i32 = 1000
+
+/// Where <location> leads: along the voice as in a measure, and to other voices and staves.
+priv fn read_way(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead) fails { Error } {
+    let by = ms_score.FRACTION_ZERO
+    let time_tick = false
+    let track = ctx.track.to_i64()
+    while r.child()? {
+        match r.name() {
+            "fractions" => by = r.any_fraction()?,
+            "timeTick" => time_tick = r.int()? != 0,
+            "voices" => track += r.number_within(ms_score.VOICES.to_i32())?.to_i64(),
+            "staves" => track += r.number_within(MOST_STAVES)?.to_i64() * ms_score.VOICES.to_i64(),
+            _ => r.skip()?,
+        }
+    }
+    if track != ctx.track.to_i64() {
+        if track < 0 || track >= s.ntracks().to_i64() { fail r.invalid() }
+        leave_voice(mut s, m, mut ctx)
+        ctx.track = track.to_u64()
+        ctx.staff = ctx.track / ms_score.VOICES
+    }
+    StaffRead.advance(mut ctx, r, by, true)?
+    if time_tick {
+        let seg = s.get_segment(m, ms_score.SEG_TIME_TICK, ctx.rtick)
+        s.add_time_anchor(seg, ctx.staff)
+    }
+}
+
+/// What a voice leaves open doesn't go on in the next one. The place in time does.
+priv fn leave_voice(mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead) {
+    finish_voice(mut s, m, mut ctx)
+    ctx.tuplet = ms_score.NO_ITEM
+    ctx.beam = ms_score.NO_ITEM
+    ctx.segment = ms_score.NO_ITEM
+    ctx.grace.clear()
+}
+
+/// How long a copied range is, and on how many staves.
+@derive(Copy)
+pub struct StaffListSize {
+    pub len: ms_score.Fraction
+    pub staves: u64
+}
+
+@derive(Copy)
+priv struct StaffListHead {
+    priv size: StaffListSize
+    /// Where it began in the score it came from.
+    priv from: ms_score.Fraction
+    priv version: i64
+}
+
+priv fn read_head(mut r: Reader) -> StaffListHead fails { Error } {
+    if !r.child()? || r.name() != "StaffList" { fail r.invalid() }
+    let version = version_number(r.attr("version"))
+    if version < 400 { fail .TooOld }
+    if version > version_number(VERSION_TEXT) { fail .TooNew }
+    let from = ms_score.Fraction.parse(r.attr("tick")) ?? fail r.invalid()
+    let len = ms_score.Fraction.parse(r.attr("len")) ?? fail r.invalid()
+    r.check_time(from)?
+    r.check_time(len)?
+    let staves = r.int_attr("staves", 0)
+    if len.num <= 0 || staves < 1 || staves > MOST_STAVES { fail r.invalid() }
+    // Lengths in a stretched time are meant for a staff with the same local meter.
+    let stretch = r.attr("timeStretch")
+    if !stretch.is_empty() && ms_score.Fraction.parse(stretch) != Option.Some(ms_score.Fraction.new(1, 1)) { fail r.invalid() }
+    StaffListHead { size: StaffListSize { len, staves: staves.to_u64() }, from, version }
+}
+
+pub fn stafflist_size(data: [u8]) -> StaffListSize fails { Error } {
+    let r = Reader.new(data)
+    let head = read_head(mut r)?
+    head.size
+}
+
+/// Reads a copied range into the one measure of `s`, which is empty and has the size of the range (`stafflist_size`). What a file
+/// leaves out follows from the style and instruments of the score, so they are those of where the range goes. Chord symbols
+/// are those that sound: `s` has to be in concert pitch.
+pub fn read_stafflist(data: [u8], mut s: ms_score.Score) fails { Error } {
+    let r = Reader.new(data)
+    let head = read_head(mut r)?
+    let (len, staves) = (head.size.len, head.size.staves)
+    let m = s.first_measure()
+    if !m.ok() || s.measure(m).ticks != len || s.staves.len() != staves { fail r.invalid() }
+    s.version = head.version.to_i32()
+    // Places count from the start of the score the range came from.
+    let ctx = StaffRead { staff: 0, last_measure: m, copied: true }
+    StaffRead.go(mut ctx, head.from.neg())
+    let staff: u64 = 0
+    while r.child()? {
+        if r.name() != "Staff" || staff >= staves { fail r.invalid() }
+        ctx.staff = staff
+        ctx.track = staff * ms_score.VOICES
+        while r.child()? {
+            match r.name() {
+                "transposeChromatic" | "transposeDiatonic" | "voiceOffset" => r.skip()?,
+                "location" => read_way(mut r, mut s, m, mut ctx)?,
+                tag => {
+                    if ctx.rtick.num < 0 || ctx.rtick > len { fail r.invalid() }
+                    let at = ctx.rtick
+                    let repeat = tag == "MeasureRepeat"
+                    read_voice_item(mut r, mut s, m, mut ctx, true)?
+                    // One takes the measure it is in, which here is the whole range.
+                    if repeat {
+                        let sign = s.el(s.find_segment(m, ms_score.SEG_CHORD_REST, at), ctx.track)
+                        if sign.ok() { StaffRead.advance(mut ctx, r, s.chord_rest(sign).ticks.sub(len), false)? }
+                    }
+                },
+            }
+        }
+        leave_voice(mut s, m, mut ctx)
+        for tremolo in ctx.tremolos { connect_tremolo(mut s, tremolo) }
+        ctx.tremolos.clear()
+        staff += 1
+    }
+    if r.child()? { fail r.invalid() }
+    let refs = join_up(mut r, mut s)?
+    connect_master(mut s, refs, LoadOptions {}, .Copied)
+}
+
+/// A place in the stream of a copied range.
+@derive(Copy)
+priv struct StreamPlace {
+    priv track: u64 = 0
+    priv at: ms_score.Fraction = ms_score.FRACTION_ZERO
+}
+
+/// The way from the end of a voice to where another one of the staff starts (writeVoiceMove).
+fn write_way(mut w: Writer, from: StreamPlace, to: StreamPlace, time_tick: bool) {
+    if from.track == to.track && from.at == to.at { return }
+    let voices = ms_score.VOICES
+    w.start("location")
+    if from.track % voices != to.track % voices { w.int("voices", (to.track % voices).to_i64() - (from.track % voices).to_i64()) }
+    if from.at != to.at { w.tag("fractions", "${to.at.sub(from.at).reduced()}") }
+    if time_tick { w.int("timeTick", 1) }
+    w.end()
+}
+
+/// Writes a score of one measure, all staves of it, as Studio copies a range. Chord symbols have to be those that sound.
+/// With `test_mode`, only what Studio writes too.
+pub fn write_stafflist(s: ms_score.Score, test_mode: bool = false) -> Vec<u8> {
+    let w = Writer.new()
+    // Nothing here has an id to be made with it.
+    if !test_mode { w.save.mode.seed = .Some(0) }
+    w.save.standalone = true
+    w.stream = .Some(StreamPlace {})
+    w.lines = index_spans(s, !w.complete_lines(), false)
+    // Lines that end with a file are ended twice there, before the last bar line and at it.
+    w.lines.events.retain { e => e.sequence < barline_sequence(s) }
+    if !w.complete_lines() { w.tie_starts = s.tie_starts() }
+    w.parens = w.generated_parens(s)
+    let m = s.first_measure()
+    w.begin("StaffList")
+    w.attr("version", VERSION_TEXT)
+    w.attr("tick", "0/1")
+    w.attr("len", "${s.measure(m).ticks}")
+    w.attr("staff", "0")
+    w.attr("staves", "${s.staves.len()}")
+    w.opened("StaffList")
+    let spaced: Set<ms_score.ItemId> = Set.new()
+    for staff in 0..s.staves.len() {
+        w.start_attr("Staff", "id", "$staff")
+        let transpose = s.instrument(staff, ms_score.FRACTION_ZERO).transpose
+        if transpose.chromatic != 0 { w.number("transposeChromatic", transpose.chromatic) }
+        if transpose.diatonic != 0 { w.number("transposeDiatonic", transpose.diatonic) }
+        w.start("voiceOffset")
+        for voice in 0..ms_score.VOICES {
+            let seg = s.first_segment(m, ms_score.SEGS_ALL)
+            while seg.ok() && !s.el(seg, staff * ms_score.VOICES + voice).ok() { seg = s.next_segment(seg, ms_score.SEGS_ALL) }
+            if !seg.ok() { continue }
+            w.begin("voice")
+            w.attr("id", "$voice")
+            w.text_body("voice", "${s.segment(seg).rtick.ticks()}")
+        }
+        w.end()
+        w.track = staff * ms_score.VOICES
+        // The id has named the staff. The time goes on from the last one.
+        if w.stream is .Some(p) { w.stream = .Some(StreamPlace { track: w.track, at: p.at }) }
+        let _ = write_voices(mut w, s, m, staff, false, false, mut spaced)
+        w.end()
+    }
+    Writer.finish(move w)
+}

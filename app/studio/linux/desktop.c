@@ -40,6 +40,9 @@ uint64_t studio_portal_parent(uint8_t *out, uint64_t cap) {
 }
 void studio_copy_text(const uint8_t *text, uint64_t n) { blood_ui_clipboard_write(window, text, n); }
 uint64_t studio_paste_text(uint8_t *out, uint64_t cap) { return blood_ui_clipboard_read(window, out, cap); }
+// Music is only exchanged with MuseScore on the Mac so far.
+void studio_copy_music(const uint8_t *music, uint64_t len) { (void)music; (void)len; }
+uint64_t studio_paste_music(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
 void studio_full_screen(void) { blood_ui_toggle_fullscreen(window); }
 
 // The shell supplies argv, decorations, title and key bindings. There is

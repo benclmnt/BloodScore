@@ -367,6 +367,29 @@ void studio_copy_text(const uint8_t *text, uint64_t len) {
     }
 }
 
+// The name Qt gives MuseScore's application/musescore/stafflist on the pasteboard (QMacMimeAny).
+static NSPasteboardType const music_type = @"com.trolltech.anymime.application--musescore--stafflist";
+static NSInteger own_music = -1;
+
+void studio_copy_music(const uint8_t *music, uint64_t len) {
+    @autoreleasepool {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        [board clearContents];
+        if (len) [board setData:[NSData dataWithBytes:music length:len] forType:music_type];
+        own_music = board.changeCount;
+    }
+}
+
+uint64_t studio_paste_music(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        NSPasteboard *board = NSPasteboard.generalPasteboard;
+        if (board.changeCount == own_music) return 0;
+        NSData *d = [board dataForType:music_type];
+        if (d.length <= cap) memcpy(out, d.bytes, d.length);
+        return d.length;
+    }
+}
+
 uint64_t studio_paste_text(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
         NSData *d = [[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString] dataUsingEncoding:NSUTF8StringEncoding];

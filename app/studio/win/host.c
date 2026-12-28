@@ -303,6 +303,10 @@ void studio_copy_text(const uint8_t *text, uint64_t len) {
     free(s);
 }
 
+// Music is only exchanged with MuseScore on the Mac so far.
+void studio_copy_music(const uint8_t *music, uint64_t len) { (void)music; (void)len; }
+uint64_t studio_paste_music(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
+
 uint64_t studio_paste_text(uint8_t *out, uint64_t cap) {
     if (!OpenClipboard(studio_window)) return 0;
     HANDLE h = GetClipboardData(CF_UNICODETEXT);

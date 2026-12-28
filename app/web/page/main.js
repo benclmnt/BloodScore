@@ -250,6 +250,8 @@ const imports = () => ({
   studio_reveal: () => {},
   studio_copy_text: (p, n) => copy(textAt(p, n)),
   studio_paste_text: (p, n) => answer(clipboard, p, n),
+  studio_copy_music: () => {},
+  studio_paste_music: () => 0n,
   studio_take_drops: () => {},
   studio_title_bar: () => {},
   studio_title_file: () => {},
