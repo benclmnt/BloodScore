@@ -22,6 +22,7 @@ def stages(args):
     runner = [ROOT / "tools/edittest.sh", "--seconds", str(args.seconds)]
     sample = [str(args.seed), str(args.count)]
     yield "destinations", [sys.executable, "-IB", Path(__file__).with_name("destinations.py")]
+    yield "directions", [sys.executable, "-IB", Path(__file__).with_name("directions.py")]
     yield "mix", [sys.executable, "-IB", Path(__file__).with_name("mix.py")]
     # Only Studio applies the element checkboxes. Run its real Save
     # Selection against the fixture scores without launching a window.

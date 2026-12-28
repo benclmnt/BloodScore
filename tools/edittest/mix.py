@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 
 
 def score(version, case):
@@ -29,7 +30,7 @@ def score(version, case):
     return f'<museScore version="{version}"><Score>{"".join(parts + staves)}</Score></museScore>'
 
 
-def peaks(path):
+def samples_of(path):
     data = path.read_bytes()
     if data[:4] != b"RIFF" or data[8:12] != b"WAVE":
         raise ValueError(f"{path.name} is not a WAV")
@@ -52,6 +53,11 @@ def peaks(path):
         samples.byteswap()
     if len(samples) < 4 * rate or len(samples) % 2 or not all(map(math.isfinite, samples)):
         raise ValueError(f"incomplete or invalid samples in {path.name}")
+    return rate, samples
+
+
+def peaks(path):
+    rate, samples = samples_of(path)
     split = 2 * (rate * 9 // 10)
     return max(map(abs, samples[:split])), max(map(abs, samples[split:]))
 
@@ -67,6 +73,85 @@ def matches(name, values):
     # expected silence or delayed sound independently on every render.
     return all(early <= 1e-5 and (late <= 1e-5 if name.endswith("-mute") else late >= 1e-3)
                for early, late in values)
+
+
+def legacy_tracks(fixtures):
+    # Isolate one track per render. Two parts at opposite pans playing
+    # the same notes can sound unchanged when both are reset to centre.
+    for name, fixture in (("2", "compat206_data/ambitus.mscx"), ("3", "split_data/split01.mscx")):
+        source = (fixtures / fixture).read_text()
+        if source.count("<Channel>") != 1 or f'<museScore version="{name}.' not in source:
+            raise ValueError(f"unexpected legacy fixture {fixture}")
+        # Mute can let an attack through in the first audio buffer.
+        # Start every case with the same quarter rest.
+        head, first = source.split("<Chord>", 1)
+        chord, tail = first.split("</Chord>", 1)
+        if "<durationType>quarter</durationType>" not in chord:
+            raise ValueError(f"expected a quarter note in {fixture}")
+        source = head + "<Rest><durationType>quarter</durationType></Rest>" + tail
+        for state, setting in (("left", '<controller ctrl="10" value="0"/>'),
+                               ("right", '<controller ctrl="10" value="127"/>'),
+                               ("mute", "<mute>1</mute>"), ("play", "")):
+            yield f"{name}-{state}", source.replace("<Channel>", "<Channel>" + setting)
+
+
+def levels(path):
+    _, samples = samples_of(path)
+    return tuple(max(map(abs, samples[channel::2])) for channel in (0, 1))
+
+
+def same_track(name, before, after):
+    # A silent renderer cannot establish a successful round trip.
+    if name.endswith("-mute"):
+        return max(before + after) <= 1e-5
+    if max(before) < 1e-3:
+        return False
+    # Reverb can reach the other channel even at the pan limits.
+    if (name == "3-left" and before[0] <= before[1]) or (name == "3-right" and before[1] <= before[0]):
+        return False
+    return all(math.isclose(a, b, rel_tol=1e-5, abs_tol=1e-6) for a, b in zip(before, after))
+
+
+def resave(binary, path):
+    original = path.read_bytes()
+    result = subprocess.run([binary, "-o", path, path], capture_output=True, timeout=30)
+    if result.returncode == 0:
+        return "saved"
+    if not path.is_file() or path.read_bytes() != original:
+        raise ValueError(f"{path.name} changed on refusal")
+    if result.returncode not in (4, 1333 % 256):
+        raise ValueError(f"{path.name} exit {result.returncode}: {result.stderr[:200]}")
+    return "refused"
+
+
+def in_place(root):
+    binary = os.environ["BSCORE"]
+    fixtures = Path(os.environ["REFERENCE"]) / "src/src/engraving/tests"
+    cases = []
+    for name, xml in legacy_tracks(fixtures):
+        for fmt in ("mscx", "mscz"):
+            folder = root / f"{name}-{fmt}"
+            folder.mkdir()
+            path = folder / f"{name}.{fmt}"
+            if fmt == "mscx":
+                path.write_text(xml)
+            else:
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr(f"{name}.mscx", xml)
+            cases.append((name, path))
+    for phase in ("before", "after"):
+        jobs = [(p, p.parent / f"{phase}.wav") for _, p in cases]
+        render(binary, jobs, root)
+        if phase == "before":
+            results = [resave(binary, p) for _, p in cases]
+    status = 0
+    for (name, path), result in zip(cases, results):
+        before, after = (levels(path.parent / f"{phase}.wav") for phase in ("before", "after"))
+        ok = same_track(name, before, after)
+        print("PASS" if ok else "FAIL", "in-place", path.name, result, "L/R", before, after)
+        if not ok:
+            status = 1
+    return status
 
 
 def run(root):
@@ -95,7 +180,7 @@ def run(root):
               *(f"{label}={a:.5f}/{b:.5f}" for label, (a, b) in values.items()))
         if bad:
             status = 1
-    return status
+    return max(status, in_place(root))
 
 
 if __name__ == "__main__":

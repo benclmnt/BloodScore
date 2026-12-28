@@ -480,3 +480,16 @@ unmuted control checks that the renderer actually produces sound.
 The report gives peak amplitudes before and after 0.9 seconds, with
 full scale equal to 1. The silence limit is 0.00001 and a sounding
 attack must reach at least 0.001. All files are temporary.
+
+The same stage checks in-place saves of MSCX and MSCZ using copies of
+two single-part fixtures from MuseScore 2 and 3. It renders each track
+in isolation before and after the save, then compares left and right
+peak levels for mute, hard pan and unmodified controls. A refused save
+must leave the input bytes intact. Use a release build for WAV batches.
+
+The nightly directions stage places a second tempo of 90 on each beat
+of bar two, both printed and hidden. It checks the tempo rows from
+`--text`, reimports them as part of the complete draft and checks them
+again after an MSCZ save. Removing the reminder must produce exactly
+one deletion in `--diff`. Run it alone with
+`BSCORE="$PWD/app/bscore/bscore" python3 -IB tools/edittest/directions.py`.

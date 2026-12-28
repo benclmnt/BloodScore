@@ -79,17 +79,18 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0, 0, 0)]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, audio, filters, writes, marks, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, directions, audio, filters, writes, marks, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
         self.assertIn("big/*.musicxml", plain)
         self.assertEqual(paths[-1].name, "destinations.py")
+        self.assertEqual(directions[-1].name, "directions.py")
         self.assertEqual(audio[-1].name, "mix.py")
         self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"])
-        self.assertEqual(Path(run.call_args_list[3].kwargs["env"]["STUDIO_SCORES"]),
+        self.assertEqual(Path(run.call_args_list[4].kwargs["env"]["STUDIO_SCORES"]),
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
         self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood", "app/studio/edittest_tests.blood",
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"])
@@ -132,6 +133,23 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertFalse(mix.matches("3.02-play", [quiet] * 4))
         self.assertTrue(mix.matches("3.02-solo", [delayed] * 4))
         self.assertFalse(mix.matches("3.02-solo", [delayed, both] * 2))
+
+    def test_in_place_mix_distinguishes_position_level_and_silence(self):
+        left, right, quiet = (0.1, 0.0), (0.0, 0.1), (0.0, 0.0)
+        self.assertTrue(mix.same_track("3-left", left, left))
+        self.assertTrue(mix.same_track("3-mute", quiet, quiet))
+        self.assertFalse(mix.same_track("3-left", left, right))
+        self.assertFalse(mix.same_track("3-right", left, left))
+        self.assertFalse(mix.same_track("2-play", right, (0.0, 0.08)))
+        self.assertFalse(mix.same_track("3-mute", quiet, left))
+        self.assertFalse(mix.same_track("3-play", quiet, quiet))
+
+    def test_in_place_refusal_with_changed_bytes_fails(self):
+        with patch.object(mix.subprocess, "run", return_value=SimpleNamespace(returncode=4)) as call:
+            self.assertEqual(mix.resave("driver", self.score), "refused")
+            call.side_effect = lambda *a, **kw: (self.score.write_bytes(b"bad"), call.return_value)[1]
+            with self.assertRaisesRegex(ValueError, "changed on refusal"):
+                mix.resave("driver", self.score)
 
     def test_delayed_mix_reads_both_channels_and_rejects_truncation(self):
         path = self.case / "piano.wav"
