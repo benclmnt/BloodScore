@@ -295,7 +295,7 @@ def tasks():
     yield "transpose", "Transpose everything up a major second, including key.", melody, [score(UP, WORDS[:1], 2)], False
     yield "repair", "Fix bar 1 beat 2 to G4 and put 'glide home' in that order on beats 3 and 4.", score(BAD, [WORDS[0].replace("glide home","home glide")]), [melody], False
     yield "extract", "Extract just Alto.", hymn, [score((A,))], False
-    yield "practice", "Make separate practice scores, one isolated part each in SATB order. Keep words.", hymn, [melody] + [score((v,)) for v in CHOIR[1:]], False
+    yield "practice", "Make separate practice scores, one isolated part each in SATB order. Keep the soprano's words on the soprano only.", hymn, [melody] + [score((v,)) for v in CHOIR[1:]], False
     yield "arrange", ("Make four separate SATB parts with this melody on top. Follow this voicing plan in quarter notes. "
                       + " ".join(f"{n} {s}." for n,s in CHOIR[1:])), melody, [hymn], False
     yield "range", "Give Alto's sounding range as two space-separated pitch names, low then high.", hymn, [ALTO_RANGE], False
