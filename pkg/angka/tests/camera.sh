@@ -17,7 +17,7 @@ drafts=
 # Keep the mixed deck stable for replay. Run the repeated-digit
 # controls separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes"
+profiles="$deck_profiles|unison|strokes|refrain"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -122,13 +122,16 @@ exercise() {
         gsub(/ +/," ",row)
         return row
     }
-    # A repeat spanning a system break. Vary both boundaries independently
-    # of breaths and keep each word inside one two-beat bar.
+    # Vary both repeat boundaries independently of breaths and keep
+    # each word inside one two-beat bar.
     function repeats(    start,stop,j,a,b,k,row) {
         row=d()
-        start=pick("2 3 4")
-        stop=pick("5 6 7")
+        # The opening dots can fall on either side of Refrein.
+        # Do not let the system boundary give away the destination.
+        start=pick(profile=="refrain" ? "2 3 4 5 6" : "2 3 4")
+        stop=pick(start>=5 ? "6 7" : "5 6 7")
         for (j=1; j<=8; j++) {
+            if (profile=="refrain" && j==5) print "Refrein"
             if (j==8) row=d() "@"
             else if (j>1) {
                 k=pick("1 2 3 4")
@@ -141,7 +144,7 @@ exercise() {
             if (j<8 && pick("1 2 3")==1) sub(/]*$/, "\047&", row)
             print (j==start ? "|: " : "| ") row (j==stop ? " :|" : " |")
             print "w1: " verse(j==1 || j==8 ? 1 : 2)
-            if (j==4) print "Break"
+            if (profile!="refrain" && j==4) print "Break"
         }
     }
     # One tie takes the whole next bar. The other leaves room
@@ -373,7 +376,7 @@ exercise() {
             print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
         }
         print ""
-        if (profile==2) { repeats(); exit }
+        if (profile==2 || profile=="refrain") { repeats(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
@@ -447,6 +450,7 @@ for condition in clean glare curved small; do
             if [[ $profile == mixed ]]; then profile=${deck[n]}; fi
             beats=4
             if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
+            if [[ $profile == refrain ]]; then beats=2; fi
             meter="$beats ketuk"
             if [[ $style == jianpu ]]; then meter="$beats/4"; fi
             # A generated hold can coincide with a slur. Use the

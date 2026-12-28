@@ -21,6 +21,8 @@ The default meter is 4/4. For a separate trial in 3/4, run `pkg/angka/tests/came
 
 For repeats across a line break in 2/4, run `pkg/angka/tests/camera.sh --pdf-sheet out/repeats 4198537 2`. Include the pickup when tracing the route. Check the first digit on the second system separately from the repeated key heading. A jianpu `1` can have both a high dot and an augmentation dot, as in `1^ [.7_]`. Look directly above the 1 before looking to its right.
 
+To practice deciding whether the refrain can stand alone, run `pkg/angka/tests/camera.sh --pdf-sheet out/cuts 9362517 refrain` with a fresh seed. Write down the route and which bars you would show on a refrain slide before exporting. Compare with `proof.sh --route` on each complete reading. If the closing repeat sends the singer back into the verse, `--hymn slides --order R` must refuse the cut. Verify both repeat signs in `--hymn hymnal` instead. On the remaining pages check the dots and first sung syllable of the repeat on the slide itself.
+
 Use `pkg/angka/tests/camera.sh out/long 827306 sustain` to practice long notes in 4/4. Each page includes a tie through an entire bar, a different tie ending partway through a bar and four beats of silence.
 
 Use `pkg/angka/tests/camera.sh out/book 913457 hymnal` for a single aligned verse, a refrain and three numbered stanzas. Record both lines of each later verse as printed, including the indentation on the second line. Similar endings can appear under different verse numbers. Check each opening against its number, then check the final punctuation separately.
