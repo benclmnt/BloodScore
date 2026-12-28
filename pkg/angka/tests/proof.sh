@@ -5,7 +5,7 @@ set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
     echo '       proof.sh --photo key draft [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--route complete.angka' >&2
+    echo '       proof.sh --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -15,7 +15,7 @@ scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
     --photo) photo=1; shift ;;
-    --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
+    --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -29,7 +29,7 @@ if [[ -n $scan ]]; then
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" > "$tmp/chart"
-    if [[ $scan =~ ^(positions|syllables|punctuation|blanks|marks|arcs|unison)$ ]]; then
+    if [[ $scan =~ ^(positions|syllables|punctuation|blanks|cues|marks|arcs|unison)$ ]]; then
         # Map attacks in the expanded chart back to written columns.
         # Only the importer decides which verses sing through a slur.
         awk -F '\t' -v scan="$scan" '
@@ -43,6 +43,9 @@ if [[ -n $scan ]]; then
                 text = text token
             }
             return text
+        }
+        function neighbor(v, i) {
+            return (v,i) in syllable ? syllable[v,i] : "-"
         }
         function arc(kind, start) {
             if (scan == "arcs") print kind, start, at
@@ -105,10 +108,12 @@ if [[ -n $scan ]]; then
             pos = column[bar,++seen[bar]]
             # Until a verse has its first syllable the chart has no
             # column for it. An explicit row can only skip those attacks.
-            for (v = 1; v < NF || (scan == "blanks" && v <= last[bar]); v++) {
+            gaps = scan == "blanks" || scan == "cues"
+            for (v = 1; v < NF || (gaps && v <= last[bar]); v++) {
                 cell = v < NF ? $(v+1) : v "  *"
                 if (cell !~ /^[0-9]+  .+/ || cell+0 != v) bad = 1
-                blank = cell ~ /  [_*]$/
+                sub(/^[0-9]+  /, "", cell)
+                blank = cell == "_" || cell == "*"
                 if (scan == "unison") {
                     if (!blank) sung[bar ":" pos] = 1
                     continue
@@ -117,23 +122,35 @@ if [[ -n $scan ]]; then
                     if (blank) continue
                     # Keep the chart spelling, including hyphens and
                     # escaped lyric controls. A lone 0 is text too.
-                    sub(/^[0-9]+  /, "", cell)
                     mark = scan == "syllables" ? cell : punctuation(cell)
                     if (mark == "") continue
                     if (v > verses[bar]) verses[bar] = v
                     cells[bar,v] = cells[bar,v] " " pos ":" mark
                     continue
                 }
-                if (scan == "blanks") {
+                if (gaps) {
+                    if (scan == "cues" && !blank) {
+                        syllable[v,++count[v]] = bar ":" pos " " cell
+                    }
                     if (!blank || !written[bar,v] || covered[bar,pos]) continue
-                    mark = substr(cell,length(cell))
+                    if (scan == "cues") {
+                        # Neither a tie nor another gap advances the
+                        # syllable index. Do not suggest a hold or skip.
+                        note = $1
+                        gsub(/[ ()~]/, "", note)
+                        cue[++nc] = "w" v " " bar ":" pos " " note
+                        verse[nc] = v
+                        left[nc] = count[v]+0
+                        continue
+                    }
+                    mark = cell
                 } else {
                     if (blank) continue
                     # Mask escaped punctuation first. Repeat the digit
                     # for each word sung there, even before a hyphen.
                     gsub(/\\./, "x", cell)
                     mark = sub(/-$/, "", cell) ? "-" : ""
-                    sub(/^[0-9]+  ~*/, "", cell)
+                    sub(/^~+/, "", cell)
                     sub(/~+$/, "", cell)
                     for (j = gsub(/~+/, "", cell); j > 0; j--) mark = "~" pos mark
                 }
@@ -148,6 +165,13 @@ if [[ -n $scan ]]; then
             if (!bars || bad) {
                 print "cannot match lyric chart to written digits" > "/dev/stderr"
                 exit 2
+            }
+            if (scan == "cues") {
+                for (i = 1; i <= nc; i++) {
+                    v = verse[i]
+                    print cue[i], "|", neighbor(v,left[i]), "|", neighbor(v,left[i]+1)
+                }
+                exit
             }
             if (scan == "unison") {
                 for (i = 1; i <= pairs; i++) if (!sung[ending[i]]) print pair[i]

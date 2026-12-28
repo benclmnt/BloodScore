@@ -54,7 +54,7 @@ For a difficult page or a request for two independent readings, hide the draft a
 On a complete draft, check two kinds of blank columns before exporting:
 
 - `pkg/angka/tests/proof.sh --unison hymn.angka` lists [repeated pitches joined by an arc](angka-proof.md#ties-and-slurs) with no new syllable. Ask whether the singer holds the pitch or sings it twice. Flag both beats if unclear.
-- `pkg/angka/tests/proof.sh --blanks hymn.angka` lists [holds and skips outside slurs](angka-proof.md#blank-lyric-columns). A matching image cannot settle them. If the source gives no clue, flag the row with `w1?:` (or its verse number) and ask the singer.
+- `pkg/angka/tests/proof.sh --blanks hymn.angka` lists [holds and skips outside slurs](angka-proof.md#blank-lyric-columns). A matching image cannot settle them. Use `proof.sh --cues hymn.angka` to find the words on either side in each verse. If the source gives no clue, flag the row with `w1?:` (or its verse number) and ask the singer.
 
 ## Render and compare
 

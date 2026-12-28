@@ -204,7 +204,14 @@ Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5
 
 On a complete reading, run `pkg/angka/tests/proof.sh --blanks hymn.angka`. It lists proposed holds (`_`) and skips (`*`) where no slur from a preceding digit explains the blank. The numbers are written digit positions, as in `--positions`. For example, `3 w1:2_,5_ w2:2*` means check the second digit of bar 3 in **both** verses and its fifth digit in verse 1. Check the preceding syllable even when it's in another bar. The report omits missing rows, tied continuations, zeros and digits inside a slur after its start. It includes a written row of skips such as `w2: * *` even before verse 2 starts. Check the arcs and verse inventory separately.
 
-A sharper image cannot settle a distinction the page doesn't print. If the blank follows a tied note, ask about the **last syllable before the tie**. For example, in `| … 6_~ | 6_ 5 7\ [4/4/] |` with *pun* under the first low 6, `w1: _ Sa-tu ku` and `w1: * Sa-tu ku` both put *Sa* under the lowered 7. Keep `w1?:` and ask whether *pun* continues on 5 or stops before it. Two verses with identical blank columns can have different answers.
+A sharper image cannot settle a distinction the page doesn't print. If the blank follows a tied note, ask about the **last syllable before the tie**. Run `pkg/angka/tests/proof.sh --cues hymn.angka` to locate it without showing the singer your guess. For example, for `| 2^ . 7\~ | 7\ [6_0] 7 |` the report might say:
+
+```text
+w1 2:2 6_ | 1:2 ku | 2:4 Di
+w2 2:2 6_ | 1:2 Sa- | 2:4 tu
+```
+
+Each line gives the verse, blank position (`bar:digit`) and pitch, then the nearest printed syllables before and after it in that verse. A lone `-` means no syllable on that side. These are landmarks in page order, not a claim that the singer holds through a rest or follows a particular repeat. Ask: “In verse 1, do you sing *ku* on the low 6 too, or wait for *Di*? In verse 2, what happens between *Sa* and *tu*?” The zero takes no syllable. The verses can have different answers. Keep the affected rows flagged until confirmed.
 
 Even a rest after the blank doesn't settle it. In `| … 1^~ | 1^ 3 0 2^' |`, both `* Ke` and `_ Ke` put *Ke* under the high 2. Ask whether the singer sounds the 3 on the preceding syllable or waits until *Ke*.
 

@@ -422,6 +422,14 @@ cat > "$tmp/expected" <<'EOF'
 EOF
 "$proof" --blanks "$tmp/positions.angka" > "$tmp/report"
 diff -u "$tmp/expected" "$tmp/report"
+cat > "$tmp/expected" <<'EOF'
+w2 1:4 3 | 1:3 gi | 1:5 ku
+w2 3:4 3 | 3:3 \* | 3:5 \_
+w1 4:3 3 | 4:2 na- | 4:4 ri
+w2 4:3 3 | 4:2 na\- | 4:4 ri
+EOF
+"$proof" --cues "$tmp/positions.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
 cat > "$tmp/blanks.angka" <<'EOF'
 do = g
 4 ketuk
@@ -444,6 +452,39 @@ diff -u "$tmp/expected" "$tmp/report"
 if "$proof" --blanks "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 
+# Ask about the last printed syllable before the tie in each verse,
+# even for two consecutive blanks. Do not give the singer our guess.
+cat > "$tmp/expected" <<'EOF'
+w1 2:2 4 | 1:4 ku | 3:2 Sa-
+w2 2:2 4 | 1:4 la | -
+w1 2:3 5 | 1:4 ku | 3:2 Sa-
+w2 2:3 5 | 1:4 la | -
+w1 3:4 3 | 3:3 tu | -
+EOF
+"$proof" --cues "$tmp/blanks.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+cat > "$tmp/cues.angka" <<'EOF'
+do = g
+3 ketuk
+| 2^ . 7\~ |
+w1: Dan ku
+w2: Ke Sa-
+| 7\ [6_0] 7 |
+w1: * Di
+w2: _ tu
+EOF
+cat > "$tmp/expected" <<'EOF'
+w1 2:2 6_ | 1:2 ku | 2:4 Di
+w2 2:2 6_ | 1:2 Sa- | 2:4 tu
+EOF
+"$proof" --cues "$tmp/cues.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+sed 's/\* Di/_ Di/' "$tmp/cues.angka" > "$tmp/held.angka"
+"$proof" --cues "$tmp/held.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+if "$proof" --cues "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+
 # A written skip before a verse starts still needs checking. The
 # chart has no verse columns at first, then only verse 1. Never
 # fill in the missing second row, or list the end of a slur.
@@ -462,6 +503,15 @@ w3: Da-un
 EOF
 printf '1 w1:1*,2*\n2 w3:1*,2*\n3 w3:1*\n' > "$tmp/expected"
 "$proof" --blanks "$tmp/lead.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+cat > "$tmp/expected" <<'EOF'
+w1 1:1 1 | - | 2:1 Pa-
+w1 1:2 2 | - | 2:1 Pa-
+w3 2:1 3 | - | 4:1 Da-
+w3 2:2 4 | - | 4:1 Da-
+w3 3:1 5 | - | 4:1 Da-
+EOF
+"$proof" --cues "$tmp/lead.angka" > "$tmp/report"
 diff -u "$tmp/expected" "$tmp/report"
 
 # A matching guess is not a verified reading. Withhold both bars of

@@ -120,6 +120,8 @@ Compare `out/proofs/photos/` with the original shots. This uses only the drafts 
 
 To test for differences even a perfect picture cannot resolve, run `pkg/angka/tests/proof.sh --blanks out/drafts/angka-clean.angka` on each complete reading. Record the [blank columns](angka-proof.md#blank-lyric-columns) before opening the keys. Count disputed bars as unverified, even if the proposed choices turn out to be right. For a separate diagnostic, compare the proposed choices to `--blanks` on the key after grading. Never count a matching photo as confirmation of a hold or a skip.
 
+To practice asking the singer, run `pkg/angka/tests/camera.sh --pdf-sheet out/cues 8147936 3`. On the clean angka sheet, locate the low 6 after the tie and write down the surrounding syllables in each verse. Check against `proof.sh --cues` on your draft. After grading, compare cues with the key separately from the proposed holds and skips. Switching a hold to a skip leaves the cue unchanged. Use fresh seeds for blind trials.
+
 For a full-sheet trial use `pkg/angka/tests/camera.sh --sheet out/proofs --readings out/drafts` to keep the same framing.
 
 Check the [credits and stanza endings](angka-proof.md#credits-and-stanza-endings) separately. For jianpu, [normalize the printed signs](angka.md#read-the-page-twice) and score the resulting text by the same procedure as for angka.
