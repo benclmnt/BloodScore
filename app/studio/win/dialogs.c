@@ -107,9 +107,14 @@ void studio_alert(const uint8_t *title, uint64_t n, const uint8_t *text, uint64_
         choices[d.cButtons] = (TASKDIALOG_BUTTON){ 100 + (int)d.cButtons, p };
         ++d.cButtons;
     }
+    // Only the packaged app activates Common Controls v6. Importing its
+    // TaskDialogIndirect ordinal at load time prevents test hosts from starting.
+    typedef HRESULT (WINAPI *TaskDialogFn)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
+    HMODULE controls = GetModuleHandleW(L"comctl32.dll");
+    TaskDialogFn show = controls ? (TaskDialogFn)GetProcAddress(controls, "TaskDialogIndirect") : NULL;
     int selected;
     // No implicit answer on failure or dismissal. A recovery prompt can discard a file.
-    if (caption && body && d.cButtons && SUCCEEDED(TaskDialogIndirect(&d, &selected, NULL, NULL))
+    if (caption && body && d.cButtons && show && SUCCEEDED(show(&d, &selected, NULL, NULL))
             && selected >= 100 && selected < 100 + (int)d.cButtons) {
         uint8_t reply[] = { (uint8_t)tag, (uint8_t)(selected - 100) };
         studio_post(MSG_ALERT, reply, 2);
