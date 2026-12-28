@@ -123,6 +123,19 @@ For a return to a sign rather than the beginning, run `pkg/angka/tests/camera.sh
 
 To cover the return instructions with glare, run `out/route/angkacamera --sheet return out/route/print/angka-glare-1.png > out/return.jpg` before looking at the page. Use only this shot until both readings are frozen. Then combine it with `out/route/retakes/angka-glare.jpg`. Reread the entire affected bars, even the beats outside the reflection. For example, in `[1^(2^] 5)` look for the two dots under the shared line before following the slur from 2 to 5.
 
+### Isolated lines
+
+To distinguish a single short line from the foot of a 4 just before a beamed pair, repeat the `low-one` half-size procedure above with `3951784 short-lines` and `shake` instead of `small` in both shots. Each bar trades an eighth between the second and third digits without changing the pitches, meter or lyric slots. The trial checks onsets, spelling, durations and syllables through the same exports as `syncopation`.
+
+Compare the third digit in bars 2, 3 and 4 of the jianpu curved print:
+
+```sh
+out/low/angkacamera --pair out/low/wide/jianpu-curved.jpg out/low/close/jianpu-curved.jpg \
+    565,643 483,750 675,638 751,763 787,637 1023,783 > out/lines.png
+```
+
+The right column shows a sharp 4 with an underline, a sharp 4 without one and a low 4 with both an underline and a dot. On the left, check whether a [line reaches the preceding 7](angka-proof.md#duration-lines-and-continuations). The low dot alone doesn't tell you the length. With a fresh seed, record the third digit's length in every bar before enlarging, then freeze the review before opening `close/`. Compare with `proof.sh --rhythm jianpu` on the key. In angka look for a continuation dot sharing the overline with that 4. Grade the 64 rhythm decisions separately from complete bars.
+
 ### Repeated fours
 
 To test both the diagonal on 4 and the dot over it, repeat the `low-one` half-size procedure with `5594816 high-fours` and `shake` instead of `small` in both shots. Each bar has four 4s. The stroke and octave vary independently, including at either end of the shared line. Record both for each digit, then check the line endpoints. Compare with `proof.sh --marks` and `proof.sh --rhythm` on your draft. The trial also checks the spelled pitches, durations and syllables through MusicXML.

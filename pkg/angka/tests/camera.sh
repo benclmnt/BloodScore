@@ -22,12 +22,12 @@ ones='high-one|low-one'
 sections="split|$ones"
 pairs='low-pairs|high-fours'
 triple="$sections|$pairs"
-singles="pickup|$triple|sparse-stops"
+singles="pickup|$triple|sparse-stops|short-lines"
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 deck_four='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$deck_four"
 four_attacks="$deck_four|$pairs|sparse-stops"
-rhythms='syncopation|short-rests'
+rhythms='syncopation|short-rests|short-lines'
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|$singles)$ ]]; then
@@ -67,7 +67,8 @@ fi
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
     awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" \
-        -v four="^($four_attacks)$" -v divided="^($sections)$" -v ones="^($ones)$" -v pairs="^($pairs)$" '
+        -v four="^($four_attacks)$" -v divided="^($sections)$" -v ones="^($ones)$" -v pairs="^($pairs)$" \
+        -v four_slots="^(unison|strokes|fermatas|$rhythms)$" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -449,6 +450,19 @@ exercise() {
         if (k==7) quick=a " [[" b c "].]"
         return pick("1 2")==1 ? slow " " quick : quick " " slow
     }
+    # The third digit immediately precedes a shared line. Trade an
+    # eighth with its left neighbor without changing any lyric slot.
+    # Low dots and repeated 4s on both sides vary independently.
+    function short_lines(    a,b,c,next_four,e,k) {
+        a=d(); e=d()
+        if (pick("1 2")==1) a="0"
+        else e="0"
+        b=pick("6 6_ 7 7_")
+        c=pick("4 4_ 4/ 4/_")
+        next_four=pick("4 4_ 4/ 4/_")
+        k=pick("1 2")
+        return "[" a b "] " (k==1 ? "[." c "]" : c) " [" next_four e "] 0"
+    }
     # Two beats each split between a note and a rest. Moving the dot
     # or reversing the order changes the silence but not the words.
     function short_rests(    at,k,a,b,shape,row) {
@@ -535,7 +549,7 @@ exercise() {
         if (profile=="two-slurs") {
             aligned=2
             two_slurs()
-        } else if (profile~/^(unison|strokes|syncopation|short-rests|fermatas)$/) {
+        } else if (profile~four_slots) {
             for (j=1; j<=8; j++) slots[j]=4
         } else if (profile=="octaves") {
             split("6 2 6 2 6 2 6 2", slots, " ")
@@ -564,6 +578,7 @@ exercise() {
             else if (profile=="strokes") row=strokes()
             else if (profile=="syncopation") row=syncopation()
             else if (profile=="short-rests") row=short_rests()
+            else if (profile=="short-lines") row=short_lines()
             else if (profile=="octaves") row=octaves(j)
             else if (profile=="two-slurs" || (profile!="hymnal" && j>1 && j<8)) row=sung(j)
             else {
