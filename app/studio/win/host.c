@@ -325,6 +325,23 @@ uint64_t studio_paste_text(uint8_t *out, uint64_t cap) {
     return n;
 }
 
+// Win32 treats a single ampersand as a mnemonic, including in filenames.
+static WCHAR *menu_label(const WCHAR *title, const WCHAR *shortcut) {
+    size_t length = wcslen(title) + wcslen(shortcut);
+    WCHAR *label = calloc(2 * length + 2, sizeof(WCHAR));
+    if (!label) return NULL;
+    WCHAR *to = label;
+    const WCHAR *parts[] = { title, shortcut };
+    for (int i = 0; i < 2; ++i) {
+        if (i && *shortcut) *to++ = L'\t';
+        for (const WCHAR *c = parts[i]; *c; ++c) {
+            if (*c == L'&') *to++ = L'&';
+            *to++ = *c;
+        }
+    }
+    return label;
+}
+
 static HMENU menu(const uint8_t *rows, uint64_t len, int popup) {
     WCHAR *text = wide(rows, len);
     if (!text) return NULL;
@@ -356,22 +373,8 @@ static HMENU menu(const uint8_t *rows, uint64_t len, int popup) {
         }
         if (kind == 'g') flags |= MF_GRAYED;
         if (kind == 't') flags |= MF_CHECKED;
-        WCHAR *label = calloc(2 * wcslen(field[5]) + 32, sizeof(WCHAR));
+        WCHAR *label = menu_label(field[5], field[3]);
         if (!label) continue;
-        WCHAR *to = label;
-        for (WCHAR *c = field[5]; *c; c++) {
-            if (*c == '&') *to++ = '&';
-            *to++ = *c;
-        }
-        if (*field[3]) {
-            unsigned bits = wcstoul(field[4], NULL, 10);
-            wcscat(label, L"\t");
-            if (bits & 1) wcscat(label, L"Ctrl+");
-            if (bits & 2) wcscat(label, L"Shift+");
-            if (bits & 4) wcscat(label, L"Alt+");
-            if (bits & 8) wcscat(label, L"Win+");
-            wcsncat(label, field[3], 2);
-        }
         AppendMenuW(parent, flags, command, label);
         free(label);
     }
@@ -425,9 +428,11 @@ void studio_menu_recent(const uint8_t *paths, uint64_t len) {
         if (next) *next++ = 0;
         WCHAR *path = _wcsdup(p);
         if (!path) break;
-        recent_paths[recent_count] = path;
-        InsertMenuW(recent, recent_count, MF_BYPOSITION | MF_STRING, RECENT_ID + recent_count, PathFindFileNameW(path));
-        ++recent_count;
+        WCHAR *label = menu_label(PathFindFileNameW(path), L"");
+        if (label && InsertMenuW(recent, recent_count, MF_BYPOSITION | MF_STRING, RECENT_ID + recent_count, label))
+            recent_paths[recent_count++] = path;
+        else free(path);
+        free(label);
     }
     free(text);
 }
