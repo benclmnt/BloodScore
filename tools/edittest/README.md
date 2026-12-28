@@ -41,8 +41,10 @@ actions and driver-only commands need the in-process runner.
 The inventory describes musical content and links. It intentionally ignores
 generated layout items and display copies of multimeasure rests. The driver
 compares undo and redo with deterministic project snapshots and separately
-checks archive readback. It compares linked notes in concert pitch and checks slurs by both
-anchors. Track permissions follow linked staves and the voice mapping of
+checks archive readback. It compares linked notes in concert pitch and
+checks both anchors of slurs, glissandos, bends and note lines. Note
+lines must keep their endpoint placement in parts and on reopen.
+Track permissions follow linked staves and the voice mapping of
 each part. Voice exchanges must move each master attack to its destination.
 Changes to voice assignment keep each dynamic and expression on the
 first voice of its staff and preserve both ends of each hairpin. The
@@ -206,17 +208,21 @@ run `blood run edittest.main -- --check-cut full.mscz part.mscz 5 5 0 0 1`.
 
 ## Filing verified failures
 
-Use `--file BOARD` only when filing is enabled. The existing Markdown
-board must have numbered owner headings. The runner checks for an existing
-marker for the action and violation kind across the whole board, including
-closed items, and adds a single task to the owner's section. It copies
-the reduced pair under `out/edittest/filed` so another run with the same
-seed can reuse the numbered folder. Keep those files while tasks are open.
-The runner leaves the board uncommitted.
+Runs are report-only by default. Use `--file` only for a corpus cleared for
+public issue reporting. The issue helper receives the source score name,
+the reduced edit script, the failing check and a replay command. The
+runner keeps the score, script and issue body under `out/edittest/filed`
+even if the helper refuses a submission. Copy the reduced files into the
+checkout root to run the command in the issue.
+
+Set `EDITTEST_ISSUE` to the issue helper executable for a custom installation.
+It receives `--section`, `--title`, `--labels`, `--key` and `--body-file`.
+The key identifies the action, check and reduced score across seeds and
+runs. The helper reuses the issue for that key even if it is closed.
 
 Unverified failures, plain refusals and XML drift stay in the batch output
 for manual review. A crash must repeat on replay with the same exit status
-before filing. Test this flow against a temporary board with
+before filing. Test this flow with an isolated local recorder using
 `python3 -IB tools/edittest/test_batch.py`.
 
 ## Layout batches
@@ -231,8 +237,8 @@ the same tolerance as the generators. A second batch tries smaller scores
 and checks that the first difference survives. It groups by the drawing
 object and primitive, using the SMuFL glyph when only the page is named.
 For unlabeled lines and paths the owner is an estimate. Recheck with
-`tools/edittest.sh --layout-replay SCORE`. Layout tasks use the same
-opt-in board as edit tasks and go at the end of the layout section.
+`tools/edittest.sh --layout-replay SCORE`. Layout findings use the same
+opt-in issue helper. The key includes the drawing difference and score.
 
 ## Targeting a cue note
 
@@ -265,6 +271,14 @@ cannot also change the expected result.
   dynamic and expected MIDI velocity. Use distinct pitches so the attacks
   can be identified on a shared MIDI channel.
 
+## Entering a note from a linked part
+
+In `part-slots.mscx` the last triplet member is a note in the score
+and a rest in the part. `case triplet-entry 1 0` enters B from the
+part at the first slot. `case triplet-entry 0 1` edits the second slot
+from the master. After either edit, both reopened scores must contain
+the new pitch in a complete triplet and retain the original last member.
+
 ## Holding a note through a triplet
 
 `case realtime 1 0 triplet` enters a quarter on the last rest of an
@@ -279,6 +293,12 @@ eighth and end at 3/8. In `case realtime 1 0 stagger 64`, key 64
 joins the held 60 at 1/4 in an ordinary bar. Check that it is absent
 before that beat and that both keys end at 1/2. The generator varies
 the second key. The checker follows both ends of each tie after reopening.
+
+A numbered pedal step spends each dotted quarter in written time.
+The checker uses the tuplet ratio up to the group boundary, then the
+new rate. When entry ends inside a chord, it checks the remaining
+fragments against the original meter. Entry from a rest across a tuplet
+boundary leaves rests in the remaining time of the chord at that boundary.
 
 ## Holding drum keys
 

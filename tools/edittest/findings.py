@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Classify only verified reproducers. The default destination is stdout."""
+from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -7,7 +8,9 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import tempfile
+import zipfile
 
 
 @dataclass(frozen=True)
@@ -16,31 +19,66 @@ class Finding:
     category: str
     key: str
     detail: str
-    command: str
+    source: str
+    score: Path
+    script: Path | None = None
 
-    def marker(self):
-        identity = f"{self.category}\n{self.key}".encode()
-        return f"<!-- edittest-{sha256(identity).hexdigest()[:20]} -->"
+    def fingerprint(self):
+        # The driver key contains the failing action and check, without
+        # incidental bar numbers. Hash the reduced score, never its seed
+        # directory. Repacking an MSCZ can change its ZIP timestamps.
+        digest = sha256(f"{self.category}\n{self.key}\n".encode())
+        if self.score.suffix == ".mscz" and zipfile.is_zipfile(self.score):
+            with zipfile.ZipFile(self.score) as archive:
+                for info in sorted(archive.infolist(), key=lambda i: i.filename):
+                    digest.update(info.filename.encode() + b"\0")
+                    digest.update(info.file_size.to_bytes(8, "big"))
+                    with archive.open(info) as stream:
+                        for block in iter(lambda: stream.read(65536), b""):
+                            digest.update(block)
+        else:
+            with self.score.open("rb") as stream:
+                for block in iter(lambda: stream.read(65536), b""):
+                    digest.update(block)
+        return "edittest-" + digest.hexdigest()[:24]
 
-    def line(self):
-        if self.category == "layout":
-            return f"- [ ] (edittest, layout) {self.detail}. `{self.command}` {self.marker()}"
-        return f"- [ ] (edittest) ({self.category}) {self.detail}. `{self.command}` {self.marker()}"
+    def replay(self, folder):
+        score = str(folder / self.score.name)
+        if self.script is None:
+            return shlex.join(["tools/edittest.sh", "--layout-replay", score])
+        return shlex.join(["blood", "run", "edittest.main", "--", "--replay",
+                           str(folder / self.script.name), score])
 
-    def archive(self):
-        # Reusing a seed with another corpus can overwrite the numbered
-        # case directory. A filed command must still use the old pair.
-        args = shlex.split(self.command)
-        n = 1 if self.category == "layout" else 2
-        files = [Path(p) for p in args[-n:]]
-        script = files[0]
-        folder = script.parent.parent / "filed"
+    def archive(self, key):
+        # Numbered case directories get reused. Keep the exact reduced
+        # artifacts, even when the issue helper declines a submission.
+        folder = self.score.parent.parent / "filed"
         folder.mkdir(exist_ok=True)
-        case = Path(tempfile.mkdtemp(prefix=script.parent.name + "-", dir=folder))
-        for source in files:
-            shutil.copyfile(source, case / source.name)
-        command = shlex.join([*args[:-n], *(str(case / p.name) for p in files)])
-        return Finding(self.owner, self.category, self.key, self.detail, command)
+        case = Path(tempfile.mkdtemp(prefix=key + "-", dir=folder))
+        shutil.copyfile(self.score, case / self.score.name)
+        if self.script is not None:
+            shutil.copyfile(self.script, case / self.script.name)
+        return case
+
+    def issue(self, case):
+        data_loss = self.category == "DATA LOSS"
+        labels, expected = {
+            "DATA LOSS": ("edittest,data-loss,P0", "The edit and save should preserve all unaffected score content."),
+            "CRASH": ("edittest,crash,P0", "The edit should finish or be refused without crashing or hanging."),
+            "layout": ("edittest,bug", "The drawing should match MuseScore Studio 4.7.8."),
+        }[self.category]
+        title = f"{self.detail} on {self.source}"[:180]
+        files, steps, result = (("Files", "Steps", "Differences observed") if data_loss else
+                                ("Score", "Steps to reproduce", "Expected vs actual"))
+        body = [f"**{files}**", f"Source score `{self.source}`. Use the reduced file `{self.score.name}`.",
+                f"**{steps}**"]
+        if self.script is not None:
+            script = (case / self.script.name).read_text().removesuffix("\n")
+            body.append(f"Save the following as `{self.script.name}`.\n\n```text\n{script}\n```")
+        body.extend(["Run from the checkout root with the reduced files in that directory.",
+                     f"```sh\n{self.replay(Path('.'))}\n```", f"**{result}**",
+                     expected, f"The failing check was `{self.key}`.\n\n{self.detail}"])
+        return title, labels, "\n\n".join(body) + "\n"
 
 
 def edit_finding(folder):
@@ -60,51 +98,34 @@ def edit_finding(folder):
         owner = 13
     if action == "proof-drums" and detail.startswith("import "):
         owner = 7
-    # Reports use checkout-relative paths. Other checkouts need to be
-    # able to replay the exact reduced pair from the producing tree.
+    source = Path(lines[2].removeprefix("source ")).name
     score = folder / Path(shlex.split(lines[-1])[-1]).name
     script = folder / "repro.edit"
     if not score.is_file() or not script.is_file():
         return None
-    command = "blood run edittest.main -- --replay " + shlex.join([str(script), str(score)])
-    return Finding(owner, "DATA LOSS", key, f"{action} — {detail}" if not detail.startswith(action + " ") else detail, command)
+    message = detail if detail.startswith(action + " ") else f"{action} — {detail}"
+    return Finding(owner, "DATA LOSS", key, message, source, score, script)
 
 
 class Reports:
-    def __init__(self, path=None):
-        self.path = path
+    def __init__(self, file=False):
+        self.file = file
         self.seen = set()
 
     def add(self, finding):
-        if not finding or finding.marker() in self.seen:
+        if not finding:
             return
-        self.seen.add(finding.marker())
-        if self.path is None:
-            print(f"REPORT W{finding.owner} {finding.line()}", flush=True)
+        key = finding.fingerprint()
+        if key in self.seen:
             return
-        path = self.path.resolve(strict=True)
-        with path.open("rb") as f:
-            original = f.read()
-        text = original.decode()
-        if finding.marker() in text:
-            return
-        matches = list(re.finditer(rf"^## W{finding.owner} .*\n", text, re.M))
-        if len(matches) != 1:
-            raise ValueError(f"expected one section for W{finding.owner}")
-        i = matches[0].end()
-        if finding.category == "layout":
-            # Leave higher-priority issues and their continuation lines together.
-            end = re.search(r"^## ", text[i:], re.M)
-            i = i + end.start() if end else len(text)
-        new = text[:i] + "\n" + finding.archive().line() + "\n" + text[i:]
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-            tmp = Path(f.name)
-            f.write(new.encode())
-        try:
-            tmp.chmod(path.stat().st_mode)
-            if path.read_bytes() != original:
-                raise RuntimeError(f"{path} changed while preparing a finding")
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
-        print(f"FILED W{finding.owner} {finding.key}", flush=True)
+        print(f"REPORT {finding.category} {key} {finding.detail} {finding.replay(finding.score.parent)}", flush=True)
+        if self.file:
+            case = finding.archive(key)
+            title, labels, body = finding.issue(case)
+            path = case / "issue.md"
+            path.write_text(body)
+            print(f"ARCHIVE {case}", flush=True)
+            subprocess.run([os.environ.get("EDITTEST_ISSUE", "issue.sh"),
+                            "--section", f"W{finding.owner}", "--title", title, "--labels", labels,
+                            "--key", key, "--body-file", str(path)], check=True)
+        self.seen.add(key)

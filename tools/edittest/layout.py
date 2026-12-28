@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 import re
-import shlex
 import shutil
 import signal
 import sys
@@ -125,8 +124,7 @@ def batch(base, seed, count, replay, reports):
                 case.mkdir(exist_ok=True)
                 path = case / ("score" + score.suffix)
                 shutil.copyfile(score, path)
-                command = shlex.join(["tools/edittest.sh", "--layout-replay", str(path)])
-                reports.add(Finding(owner, "layout", key, f"{key} — {detail}", command))
+                reports.add(Finding(owner, "layout", key, f"{key} — {detail}", choices[0].name, path))
                 break
         else:
             print(f"UNVERIFIED {key}", flush=True)

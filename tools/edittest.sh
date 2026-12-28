@@ -7,6 +7,7 @@ binary="${BSCORE:-}"
 export BLOOD_THREADS=1 BLOOD_JOBS=1 JOBS=1 REFERENCE
 mkdir -p "$ROOT/out/edittest"
 export MSCORE BSCORE
+export EDITTEST_ISSUE="${EDITTEST_ISSUE:-${OPS:-$MAIN-ops}/tools/issue.sh}"
 case "${1:-}" in
   --plain|--nightly|--mix)
     if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi

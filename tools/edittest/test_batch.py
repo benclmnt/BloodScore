@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
-"""Exercise the batch runner with a local board and a stand-in driver."""
+"""Exercise the batch runner with a local issue recorder and a stand-in driver."""
 import contextlib
 import io
+import json
 from pathlib import Path
 import os
 import sys
-import shlex
 import struct
 import tempfile
 import time
@@ -31,18 +31,33 @@ class Tests(unittest.TestCase):
         root = Path(tmp.name) / "with spaces"
         root.mkdir()
         batch.OUT = root
-        self.board = root / "board.md"
-        self.board.write_text("## W2 Files\n\n## W8 Editor\n")
+        self.helper = root / "issue.sh"
+        self.helper.write_text("""#!/usr/bin/env python3
+import json, pathlib, sys
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+path = pathlib.Path(args["--body-file"])
+args["body"] = path.read_text()
+with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
+    print(json.dumps(args), file=log)
+""")
+        self.helper.chmod(0o700)
+        env = patch.dict(os.environ, EDITTEST_ISSUE=str(self.helper))
+        env.start()
+        self.addCleanup(env.stop)
         self.case = root / "1-0"
         self.case.mkdir()
         (self.case / "repro.edit").write_text("case undo\n")
         self.score = self.case / "score.mscx"
         self.score.write_text("seed")
 
+    def issues(self):
+        log = self.helper.with_suffix(".log")
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
     def finding(self, detail, verified=True, action="undo"):
         key = action + " " + " ".join(detail.split()[:3])
         (self.case / "report.txt").write_text(
-            f"{key}\n{detail}\nsource input\nverified {str(verified).lower()}\n"
+            f"{key}\n{detail}\nsource /private/directory/a song.mscx\nverified {str(verified).lower()}\n"
             "blood run edittest.main -- --replay repro.edit score.mscx\n")
         return edit_finding(self.case)
 
@@ -138,11 +153,11 @@ class Tests(unittest.TestCase):
         self.assertIsNone(self.finding("reopen lost Note", False))
         self.assertIsNone(self.finding("save-load-save bytes <Style>"))
         self.assertIsNone(self.finding("selection refused required save"))
-        before = self.board.read_bytes()
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             Reports().add(self.finding("reopen lost Note"))
-        self.assertEqual(self.board.read_bytes(), before)
+        self.assertFalse(self.issues())
+        self.assertFalse((batch.OUT / "filed").exists())
         self.assertIn("DATA LOSS", out.getvalue())
 
     def test_stale_rest_distinguishes_editor_from_save(self):
@@ -174,29 +189,68 @@ class Tests(unittest.TestCase):
             item = self.finding(f"{phase} changed score drum count 3 -> 2", action="proof-drums")
             self.assertEqual(item.owner, owner)
 
-    def test_owner_and_deduplication_across_processes(self):
-        for detail in ["reopen lost Note at 1", "reopen lost Note at 2",
-                       "reopen lost Tie at 1", "undo bytes"]:
-            Reports(self.board).add(self.finding(detail))
-        files, editor = self.board.read_text().split("## W8")
-        self.assertEqual(files.count("DATA LOSS"), 2)
-        self.assertEqual(editor.count("DATA LOSS"), 1)
-        self.assertIn("undo bytes", editor)
+    def test_file_flag_selects_the_issue_helper_without_consuming_the_seed(self):
+        def watch(args, deadline, timeout, reports):
+            self.assertEqual(args[:2], ["89", "1"])
+            reports.add(self.finding("reopen lost Note"))
+            return 1
 
-    def test_layout_is_separate_and_below_open_loss_items(self):
-        self.board.write_text("## W5 Elements\n- [ ] (DATA LOSS) keep\n  details\n## W8 Editor\n")
-        command = shlex.join(["tools/edittest.sh", "--layout-replay", str(self.score)])
-        item = Finding(5, "layout", "notehead noteheadBlack reference", "notehead", command)
-        for _ in range(2):
-            Reports(self.board).add(item)
-        section, other = self.board.read_text().split("## W8")
-        self.assertEqual(section.count("(edittest, layout)"), 1)
-        self.assertLess(section.index("details"), section.index("(edittest, layout)"))
-        self.assertEqual(section.count("DATA LOSS"), 1)
-        self.assertNotIn("layout", other)
-        copy = Path(shlex.split(section.split("`")[1])[-1])
-        self.score.write_text("changed")
-        self.assertEqual(copy.read_text(), "seed")
+        with patch.object(batch, "watch", watch):
+            for flag in ([], ["--file"]):
+                with patch.object(sys, "argv", ["batch", *flag, "89", "1", str(self.score)]):
+                    self.assertEqual(batch.main(), 1)
+                self.assertEqual(len(self.issues()), len(flag))
+
+    def test_same_check_and_score_share_a_key_across_runs(self):
+        reports = Reports(file=True)
+        reports.add(self.finding("reopen lost Note at 1"))
+        reports.add(self.finding("reopen lost Note at 2"))
+        Reports(file=True).add(self.finding("reopen lost Note at 2"))
+        reports.add(self.finding("reopen lost Tie at 1"))
+        reports.add(self.finding("reopen lost Note at 1", action="type-action"))
+        self.score.write_text("another score")
+        reports.add(self.finding("reopen lost Note at 1"))
+        first, repeat, check, action, score = self.issues()
+        self.assertEqual(first["--section"], "W2")
+        self.assertEqual(first["--labels"], "edittest,data-loss,P0")
+        self.assertEqual(first["--key"], repeat["--key"])
+        self.assertEqual(len({x["--key"] for x in (first, check, action, score)}), 4)
+        public = first["--title"] + first["body"]
+        for text in ["**Files**", "**Steps**", "**Differences observed**", "a song.mscx",
+                     "case undo", "reopen lost Note at 1", "blood run edittest.main -- --replay repro.edit score.mscx"]:
+            self.assertIn(text, public)
+        self.assertNotIn("/private/", public)
+        self.assertNotIn(str(batch.OUT), public)
+        archive = Path(first["--body-file"]).parent
+        self.assertEqual((archive / "score.mscx").read_text(), "seed")
+        self.assertEqual((archive / "repro.edit").read_text(), "case undo\n")
+
+    def test_layout_uses_the_same_helper_and_ignores_zip_metadata(self):
+        packed = self.case / "score.mscz"
+        item = Finding(5, "layout", "notehead noteheadBlack reference", "notehead", "random-4.mscz", packed)
+        reports = Reports(file=True)
+        for year in (2000, 2020):
+            with zipfile.ZipFile(packed, "w") as archive:
+                archive.writestr(zipfile.ZipInfo("score.mscx", (year, 1, 1, 0, 0, 0)), "music")
+            reports.add(item)
+        issue, = self.issues()
+        self.assertEqual(issue["--section"], "W5")
+        self.assertEqual(issue["--labels"], "edittest,bug")
+        for text in ("**Score**", "**Steps to reproduce**", "**Expected vs actual**", "random-4.mscz",
+                     "tools/edittest.sh --layout-replay score.mscz", item.key):
+            self.assertIn(text, issue["body"])
+        self.assertNotIn(".edit", issue["body"])
+
+    def test_failed_submission_keeps_the_body_and_can_retry(self):
+        item = self.finding("undo bytes")
+        reports = Reports(file=True)
+        self.helper.chmod(0o600)
+        with self.assertRaises(PermissionError):
+            reports.add(item)
+        self.assertEqual(len(list((batch.OUT / "filed").glob("*/issue.md"))), 1)
+        self.helper.chmod(0o700)
+        reports.add(item)
+        self.assertEqual(len(self.issues()), 1)
 
     def test_crash_is_replayed_before_filing_and_shrunk(self):
         driver = batch.OUT / "driver"
@@ -209,13 +263,18 @@ done < "$2"
         driver.chmod(0o700)
         batch.DRIVER = str(driver)
         steps = ["case good", "case bad"]
-        reports = Reports(self.board)
+        reports = Reports(file=True)
         for reason in ["exit 10", "exit 9"]:
             batch.crash("1-0", self.score, steps, reason, reports, time.monotonic() + 5, 1)
             if reason == "exit 10":
-                self.assertNotIn("CRASH", self.board.read_text())
+                self.assertFalse(self.issues())
         self.assertEqual((self.case / "crash.edit").read_text(), "case bad\n")
-        self.assertEqual(self.board.read_text().count("(CRASH)"), 1)
+        issue, = self.issues()
+        self.assertEqual(issue["--section"], "W8")
+        self.assertEqual(issue["--labels"], "edittest,crash,P0")
+        self.assertIn("case bad", issue["body"])
+        self.assertNotIn("case good", issue["body"])
+        self.assertIn("--replay crash.edit crash.mscx", issue["body"])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 import random
 import selectors
-import shlex
 import subprocess
 import sys
 import time
@@ -90,11 +89,14 @@ def crash(case, score, steps, reason, reports, deadline, timeout):
     script = folder / "crash.edit"
 
     def save(lines, verified):
+        action = lines[-1].split() if lines else ["case", "open"]
+        code = action[-1] if action[1] in ("range-action", "beats-action", "each-note-action", "select-all-action") else action[1]
         script.write_text("".join(x + "\n" for x in lines))
-        command = "blood run edittest.main -- --replay " + shlex.join([str(script), str(score)])
+        finding = Finding(8, "CRASH", f"{code} {reason}", f"{code} ({reason})", source.name, score, script)
+        command = finding.replay(folder)
         report = f"CRASH {reason}\nverified {verified}\n{command}\n"
         (folder / "crash.txt").write_text(report)
-        return command
+        return finding
 
     # Keep the full trace if the crash occurred during reduction or
     # doesn't repeat. Never file a timeout just because a batch expired.
@@ -125,10 +127,7 @@ def crash(case, score, steps, reason, reports, deadline, timeout):
             candidates = (prefix + (steps[-1],) for n in range(len(steps) - 1)
                           for prefix in itertools.combinations(steps[:-1], n))
             best = next((lines for lines in candidates if repeats(lines)), steps)
-        command = save(best, True)
-        action = best[-1].split() if best else ["case", "open"]
-        code = action[-1] if action[1] in ("range-action", "each-note-action", "select-all-action") else action[1]
-        reports.add(Finding(8, "CRASH", f"{code} {reason}", f"{code} ({reason})", command))
+        reports.add(save(best, True))
     finally:
         probe.unlink(missing_ok=True)
 
@@ -185,8 +184,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--step", type=int, default=30)
     parser.add_argument("--about")
-    parser.add_argument("--file", type=Path, metavar="BOARD",
-                        help="opt in to writing verified findings to an existing task board")
+    parser.add_argument("--file", action="store_true",
+                        help="file verified findings as public GitHub issues")
     parser.add_argument("seed", type=int, nargs="?")
     parser.add_argument("count", type=int, nargs="?", default=20)
     parser.add_argument("scores", type=Path, nargs="*")
