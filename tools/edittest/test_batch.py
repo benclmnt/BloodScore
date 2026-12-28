@@ -24,6 +24,7 @@ import beams
 import nightly
 import narrow
 import destinations
+import import_marks
 import mix
 import studio
 import marks as musicxml
@@ -103,12 +104,17 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
 
     def test_musicxml_marks_reopens_all_exports_in_one_studio_batch(self):
         with patch.dict(os.environ, MSCORE="studio", BSCORE="bscore", EDITTEST_DRIVER="driver"), \
+                patch.object(import_marks, "compare", return_value=0) as compare, \
                 patch.object(musicxml.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
             run.side_effect = [SimpleNamespace(returncode=n) for n in (0, 0, 1, 0)]
             self.assertEqual(musicxml.run(batch.OUT), 1)
         export, studio, first, second = [call.args[0] for call in run.call_args_list]
         self.assertEqual([export[0], studio[0]], ["bscore", "studio"])
         self.assertIn("-j", studio)
+        imports = compare.call_args.args[0]
+        self.assertEqual(len(imports), 53)
+        jobs = json.loads((batch.OUT / "jobs.json").read_text())
+        self.assertEqual(jobs[-53:], [{"in": str(p), "out": str(ref)} for p, _, ref in imports])
         self.assertEqual(first[:2], ["driver", "--check-marks"])
         self.assertEqual(first[2::2], second[2::2])
         self.assertEqual(len(first[2::2]), 43)
@@ -120,6 +126,40 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertIn(batch.OUT / "cross-half.mscx", first[2::2])
         self.assertTrue(all(p.suffix == ".musicxml" for p in first[3::2]))
         self.assertTrue(all(p.suffix == ".mscx" for p in second[3::2]))
+
+    def test_import_marks_cover_each_percussion_patch_and_credit_role(self):
+        programs, credits = set(), set()
+        for path in import_marks.sources(batch.OUT, 151):
+            if path.name.startswith('program-'):
+                data = path.read_bytes()
+                program, ch = path.stem.split('-')[1:3]
+                channel = int(ch[2:])
+                self.assertNotIn(channel, (1, 10))
+                self.assertIn(bytes((0xc0 + channel - 1, int(program) - 1)), data)
+                for pitch in (60, 61):
+                    self.assertIn(bytes((0x90 + channel - 1, pitch, 80)), data)
+                programs.add((int(program), b'\xff\x59' in data))
+            elif path.suffix == '.musicxml':
+                xml = ET.parse(path)
+                words = xml.find('.//credit-words')
+                self.assertGreater(int(words.get('font-size')), 12)
+                credits.add((xml.findtext('.//credit-type'), words.text, words.get('font-weight'), words.get('font-style')))
+        self.assertEqual(programs, {(n, key) for n in (116, 117, 119, *range(120, 129)) for key in (False, True)})
+        self.assertEqual(len(credits), 27)
+        self.assertEqual({x[0] for x in credits}, {'composer', 'arranger', None})
+
+    def test_import_marks_detect_the_second_staff_and_inline_formatting(self):
+        ours, studio = batch.OUT / 'ours.mscx', batch.OUT / 'studio.mscx'
+        for ext, template, extra in [
+            ('mid', '<Staff/><Staff><Measure><voice>{}</voice></Measure></Staff>', '<KeySig><concertKey>3</concertKey></KeySig>'),
+            ('musicxml', '<Staff><VBox><Text><style>composer</style><text>{}Ada Lake</text></Text></VBox></Staff>', '<font size="20"/>')
+        ]:
+            source = batch.OUT / f'probe.{ext}'
+            for path, change in [(ours, extra), (studio, '')]:
+                path.write_text('<museScore><Score>' + template.format(change) + '</Score></museScore>')
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(import_marks.compare([(source, ours, studio)]), 1)
+                self.assertEqual(import_marks.compare([(source, studio, studio)]), 0)
 
     def test_menu_offsets_are_checked_even_when_the_old_limit_drops_rows(self):
         source = """priv fn push_sound() {
@@ -144,6 +184,7 @@ fn next() { pick(ix.to_u16()) }
         xml = project.with_suffix(".musicxml")
         with patch.dict(os.environ, MSCORE="studio", BSCORE="bscore", EDITTEST_DRIVER="driver",
                         EDITTEST_CHORDS=str(batch.OUT)), patch.object(musicxml, "render") as render, \
+                patch.object(import_marks, "compare", return_value=0), \
                 patch.object(musicxml.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run, \
                 contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(ValueError, "missing typed chord projects"):

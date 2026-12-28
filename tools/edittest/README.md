@@ -155,7 +155,7 @@ and the one at the far edge belongs to the replaced passage.
 `case proof-leading TRACK written` and `case proof-leading TRACK gap` check
 the first quarter rest and the next attack in `leading-rest.mscx`.
 
-## MusicXML marks
+## MusicXML marks and import checks
 
 Run `tools/edittest.sh --marks --seed 33 --count 20` to replay the nightly
 MusicXML check. Fixed cases include changes after bar lines, repeated
@@ -174,6 +174,15 @@ of start, continuation and stop fragments counts as one figure when
 the fragments meet exactly on the same staff. A failure in
 either reader fails the stage. To compare an individual pair, use
 `blood run edittest.main -- --check-marks SOURCE REOPENED`.
+
+The same batch imports 53 files directly in both programs. MIDI programs
+116, 117, 119 and 120–128 on a channel other than 10 alternate semitones
+against a piano scale, with and without a key event. Two channel 10 controls
+vary the drum track's own key. The check compares written key signatures
+on both staves, including absent signs. MusicXML credits vary the role,
+size, bold and italic settings for “Music by” and “Arranged by”, with an
+initial instead of a first name as a control. Compare the text style and
+inline formatting in MSCX. The seed determines channels, keys and sizes.
 
 Nightly runs include the MSCZ and MusicXML files from the Studio
 typing test in this batch. The test types every name of each generated

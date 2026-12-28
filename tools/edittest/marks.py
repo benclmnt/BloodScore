@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 
+import import_marks
 from mix import render
 
 CASES = Path(__file__).with_name("regress")
@@ -130,10 +131,12 @@ def run(root, seed=0, count=20):
     inputs = list(sources(root, seed, count))
     exported = [root / f"{p.stem}.musicxml" for p in inputs]
     reopened = [root / f"{p.stem}-studio.mscx" for p in inputs]
-    render(os.environ["BSCORE"], zip(inputs, exported), root)
+    probes = [(p, root / f"{p.stem}-ours.mscx", root / f"{p.stem}-studio.mscx")
+              for p in import_marks.sources(root, seed)]
+    render(os.environ["BSCORE"], [*zip(inputs, exported), *((p, ours) for p, ours, _ in probes)], root)
     # Studio's typing test checks both outputs against the live score.
     # Reopen both in MuseScore in the same job as the other marks.
-    jobs = list(zip(exported, reopened))
+    jobs = [*zip(exported, reopened), *((p, studio) for p, _, studio in probes)]
     if os.environ.get("EDITTEST_CHORDS"):
         chords = Path(os.environ["EDITTEST_CHORDS"])
         projects = sorted(chords.glob("*-alias.mscz"))
@@ -151,7 +154,7 @@ def run(root, seed=0, count=20):
                 reopened.append(result)
     render(os.environ["MSCORE"], jobs, root)
     # Compare the same source against both results, even when one fails.
-    status = 0
+    status = import_marks.compare(probes)
     for name, results in (("BloodScore", exported), ("Studio", reopened)):
         print(f"Reading exports in {name}", flush=True)
         pairs = [path for pair in zip(inputs, results) for path in pair]
