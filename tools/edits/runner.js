@@ -156,6 +156,12 @@ var OPS = {
             for (var i = 0; i < s.annotations.length; i++)
                 if (s.annotations[i].type === type) s.annotations[i][a[1]] = a[1] === "fontFace" ? a[2] : parseFloat(a[2])
     },
+    // a property of every line of a type
+    "line": function(a) {
+        var type = Element[a[0].toUpperCase()], list = curScore.spanners, value = parseInt(a[2])
+        for (var i = 0; i < list.length; i++)
+            if (list[i].type === type) list[i][a[1]] = a[1] === "lineVisible" ? value !== 0 : value
+    },
     "select-range": function(a) { selectMeasures(parseInt(a[0]), parseInt(a[1])) },
     // a range of measures and of staves (0-based, "-" for the last), then an action
     "range-action": function(a) {
