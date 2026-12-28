@@ -81,6 +81,18 @@ voices are ignored. Input diagnostics go to stderr. Nightly also checks
 that unsupported MEI accidentals which became naturals report the source
 position and changed value and cannot enter a silent agent edit.
 
+The MusicXML regression test also runs the CLI's ordinary verified
+`.mscx` conversion on all MusicXML inputs in MuseScore's import tests.
+Only `testBackupRoundingError.xml` and `testTuplets8_ref.xml` may be
+refused at verification for malformed bars. They still have to import.
+Without fixtures it runs a two-part control with a rest before the first
+divisions. To reproduce the full check:
+
+```sh
+EDIT_TEST_DATA="$REFERENCE/src/src/engraving/tests" BLOOD_NO_VERDICT_CACHE=1 \
+  blood test --frozen app/edittest/musicxml_tests.blood --show-output
+```
+
 The nightly writes tests generate 96 more MIDI inputs: one to twelve
 independent lines on one channel, two to nine subdivisions, four meters,
 loose timing and a sustained chord entering on another line's tuplet.

@@ -43,7 +43,7 @@ KINDS = {
     'midi': 'Articulation BracketItem Clef KeySig Lyrics Rest StaffText Tempo Text Tie TimeSig Tuplet VBox',
     'musicxml': '''Accidental Arpeggio Articulation BarLine Beam BracketItem Breath Capo ChordLine Clef Dynamic Expression
         Fermata FiguredBass FiguredBassItem Fingering FretDiagram Glissando GradualTempoChange HBox HairPin HammerOnPullOff
-        Harmony HarpPedalDiagram InstrumentChange Jump KeySig LaissezVib LayoutBreak Lyrics Marker MeasureRepeat Ornament
+        Harmony HarpPedalDiagram InstrumentChange Jump KeySig LaissezVib LayoutBreak Lyrics Marker MeasureRepeat NoteDot Ornament
         Ottava PartialTie Pedal PlayTechAnnotation RehearsalMark Rest Slur StaffText Stem Sticking Symbol SystemText Tapping Tempo
         Text TextLine Tie TimeSig TremoloSingleChord TremoloTwoChord Trill Tuplet VBox Volta''',
     'angka': 'Breath Fermata Jump KeySig LayoutBreak Lyrics Marker Rest Slur StaffText Text Tie TimeSig VBox',
