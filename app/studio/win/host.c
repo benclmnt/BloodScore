@@ -304,7 +304,7 @@ void studio_copy_text(const uint8_t *text, uint64_t len) {
 }
 
 // Music is only exchanged with MuseScore on the Mac so far.
-void studio_copy_music(const uint8_t *music, uint64_t len) { (void)music; (void)len; }
+void studio_copy_music(uint64_t kind, const uint8_t *music, uint64_t len) { (void)kind; (void)music; (void)len; }
 uint64_t studio_paste_music(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
 
 uint64_t studio_paste_text(uint8_t *out, uint64_t cap) {

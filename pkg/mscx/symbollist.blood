@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_mscx
+
+// What Studio puts on the clipboard for a single note, sign or text (EngravingItem::mimeData), and for several marks without their
+// notes (Selection::symbolListMimeData, Read460::pasteSymbols). Each thing is written as in a file, but alone. Here it is read into
+// a score of a single measure with one note, for it to be on.
+
+/// The form that something copied has, which its first tag tells.
+@derive(Copy, Eq, std.Enum)
+pub enum CopyKind { Range, List, Single }
+
+/// None if Studio didn't copy it, or it can't be read at all.
+pub fn copy_kind(data: [u8]) -> Option<CopyKind> {
+    let r = Reader.new(data)
+    let .Ok(true) = (try r.child()) else { return .None }
+    match r.name() {
+        "StaffList" => .Some(.Range)
+        "SymbolList" => .Some(.List)
+        "EngravingItem" => .Some(.Single)
+        _ => .None
+    }
+}
+
+/// One of the things copied, and its place from the first of them.
+@derive(Copy)
+pub struct CopiedItem {
+    pub id: ms_score.ItemId
+    pub track: u64 = 0
+    pub at: ms_score.Fraction = ms_score.FRACTION_ZERO
+    /// Chords and rests from the one before in the track, or from the start.
+    pub steps: u64 = 0
+}
+
+priv const MOST_STEPS: i32 = 1000000
+
+/// Reads what isn't a range into `s`, which has an empty measure and is in concert pitch: chord symbols are those that sound. A note
+/// has its written length with it. Things that nobody copies are left out.
+pub fn read_symbols(data: [u8], mut s: ms_score.Score) -> (Vec<CopiedItem>, ms_score.Fraction) fails { Error } {
+    let r = Reader.new(data)
+    r.copied = true
+    let list = r.child()? && r.name() == "SymbolList"
+    if !list && r.name() != "EngravingItem" { fail r.invalid() }
+    // A single thing doesn't tell its version.
+    s.version = (if list { check_copy_version(r)? } else { version_number(VERSION_TEXT) }).to_i32()
+    let m = s.first_measure()
+    if !m.ok() { fail r.invalid() }
+    let host = Reader.new("<Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>")
+    let ctx = StaffRead { staff: 0, last_measure: m, copied: true }
+    if !host.child()? { fail r.invalid() }
+    read_voice_item(mut host, mut s, m, mut ctx, true)?
+    let chord = s.el(s.find_segment(m, ms_score.SEG_CHORD_REST, ms_score.FRACTION_ZERO), 0)
+    let out: Vec<CopiedItem> = []
+    let len = ms_score.Fraction.new(1, 4)
+    let place = CopiedItem { id: ms_score.NO_ITEM }
+    while r.child()? {
+        match r.name() {
+            "trackOffset" if list => {
+                place.track = copied_count(mut r, MOST_STAVES * ms_score.VOICES.to_i32())?
+                place.steps = 0
+            },
+            "tickOffset" if list => {
+                place.at = ms_score.Fraction.from_ticks(copied_count(mut r, std.i32.MAX)?.to_i32())
+                r.check_time(place.at)?
+            },
+            // Those of what is left out count for the next one.
+            "segDelta" if list => place.steps += copied_count(mut r, MOST_STEPS)?,
+            "duration" if !list => len = r.fraction()?,
+            "dragOffset" if !list => r.skip()?,
+            _ => {
+                place.id = read_alone(mut r, mut s, m, chord)?
+                if !place.id.ok() { continue }
+                out.push(place)
+                place.steps = 0
+            },
+        }
+    }
+    finish_score(mut s, .Copied, false, true)
+    (move out, len)
+}
+
+priv fn copied_count(mut r: Reader, most: i32) -> u64 fails { Error } {
+    let n = r.number()?
+    if n < 0 || n > most { fail r.invalid() }
+    n.to_u64()
+}
+
+/// Reads one thing onto `chord`, its note, or the measure. None if it isn't one that is copied, or has no place there.
+priv fn read_alone(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, chord: ms_score.ItemId) -> ms_score.ItemId fails { Error } {
+    let tag = r.name()
+    let kind = ms_score.ElementType.from_name(tag) ?? .Invalid
+    // What it consists of comes after it.
+    let id = ms_score.ItemId { raw: s.items.len().to_u32() }
+    let ctx = StaffRead { staff: 0, last_measure: m, copied: true }
+    match kind {
+        .Note => read_note(mut r, mut s, ctx, chord)?,
+        .Fingering | .Symbol => {
+            let note = s.top_note(chord)
+            item_property(mut r, mut s, note, tag)?
+        },
+        .Articulation | .Ornament | .Tapping | .Arpeggio | .ChordBracket | .TremoloSinglechord | .Lyrics | .Chordline => {
+            item_property(mut r, mut s, chord, tag)?
+        },
+        .LayoutBreak => read_break(mut r, mut s, m)?,
+        .Marker | .Jump => {
+            let _ = s.create(kind, 0)
+            read_item(mut r, mut s, id)?
+            s.add(m, id)
+        },
+        .Spacer => {
+            let _ = s.create(kind, 0)
+            while r.child()? {
+                match r.name() {
+                    "subtype" => {
+                        let ty = ms_score.SpacerType.at(r.int()?.to_u64()) ?? fail r.invalid()
+                        s.items[id.index()].sub = ty.index().to_u16()
+                    },
+                    "space" => s.put(id, .Space, .Sp(r.coordinate()?)),
+                    field => read_base_item(mut r, mut s, id, field)?,
+                }
+            }
+            s.add(m, id)
+        },
+        .Slur | .HammerOnPullOff | .Hairpin | .Ottava | .Trill | .LetRing | .Vibrato | .PalmMute | .WhammyBar | .Rasgueado
+        | .HarmonicMark | .PickScrape | .Textline | .Pedal | .Volta | .GradualTempoChange | .Glissando => {
+            let _ = s.create(kind, 0)
+            read_item(mut r, mut s, id)?
+            let at = s.at(id)
+            if s.spans[at].ticks.num < 0 { fail r.invalid() }
+            match kind {
+                .Volta => s.spans[at].anchor = .Measure
+                .Slur | .HammerOnPullOff => s.spans[at].anchor = .Chord
+                .Glissando => s.spans[at].anchor = .Note
+                _ => ()
+            }
+            s.spanners.push(id)
+        },
+        .Clef | .Keysig | .Timesig | .BarLine | .Fermata | .Breath | .TempoText | .RehearsalMark | .SystemText | .StaffText
+        | .Expression | .Sticking | .PlaytechAnnotation | .Capo | .StringTunings | .Dynamic | .Harmony | .FretDiagram | .HarpDiagram
+        | .FiguredBass => {
+            read_voice_item(mut r, mut s, m, mut ctx, true)?
+            finish_voice(mut s, m, mut ctx)
+        },
+        _ => r.skip()?,
+    }
+    let there = id.index() < s.items.len() && s.kind(id) == kind && s.item(id).flags & ms_score.REMOVED == 0
+    if there { id } else { ms_score.NO_ITEM }
+}
+
+/// Writes things of a score as Studio copies them, a single one with nothing around it. Chord symbols become those that sound.
+/// With `test_mode`, only what Studio writes too.
+pub fn write_symbols(s: ms_score.Score, items: [CopiedItem], kind: CopyKind, test_mode: bool = false) -> Vec<u8> {
+    let w = Writer.new()
+    if !test_mode { w.save.mode.seed = .Some(0) }
+    w.save.standalone = true
+    // Nothing here has an id or a link.
+    w.stream = .Some(StreamPlace {})
+    let list = kind is .List
+    let track = std.u64.MAX
+    if list {
+        let last: u64 = 0
+        let first = std.u64.MAX
+        for x in items {
+            last = std.num.max(last, s.track(x.id))
+            first = std.num.min(first, s.track(x.id))
+        }
+        w.begin("SymbolList")
+        w.attr("version", VERSION_TEXT)
+        w.attr("fromtrack", "$first")
+        w.attr("totrack", "$last")
+        w.opened("SymbolList")
+    } else { w.start("EngravingItem") }
+    for x in items {
+        if list {
+            if x.track != track { w.int("trackOffset", x.track.to_i64()) }
+            track = x.track
+            w.int("tickOffset", x.at.ticks().to_i64())
+            w.int("segDelta", x.steps.to_i64())
+        } else if s.kind(x.id) is .Note { w.tag("duration", "${s.chord_rest(s.parent(x.id)).ticks}") }
+        w.track = s.track(x.id)
+        let named = s.kind(x.id) is .Harmony | .FretDiagram && !s.concert_pitch
+        w.sounding = if named { s.transposition(s.staff_of(x.id), s.tick(x.id)) } else { ms_score.Interval {} }
+        write_item(mut w, s, x.id)
+    }
+    Writer.finish(move w)
+}

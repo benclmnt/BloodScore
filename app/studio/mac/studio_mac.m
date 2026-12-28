@@ -367,15 +367,21 @@ void studio_copy_text(const uint8_t *text, uint64_t len) {
     }
 }
 
-// The name Qt gives MuseScore's application/musescore/stafflist on the pasteboard (QMacMimeAny).
-static NSPasteboardType const music_type = @"com.trolltech.anymime.application--musescore--stafflist";
+// The names Qt gives MuseScore's application/musescore/stafflist, symbollist and symbol on the pasteboard (QMacMimeAny), in the
+// order of ms_mscx.CopyKind.
+static NSPasteboardType const music_types[] = {
+    @"com.trolltech.anymime.application--musescore--stafflist",
+    @"com.trolltech.anymime.application--musescore--symbollist",
+    @"com.trolltech.anymime.application--musescore--symbol",
+};
+enum { MUSIC_TYPES = sizeof music_types / sizeof *music_types };
 static NSInteger own_music = -1;
 
-void studio_copy_music(const uint8_t *music, uint64_t len) {
+void studio_copy_music(uint64_t kind, const uint8_t *music, uint64_t len) {
     @autoreleasepool {
         NSPasteboard *board = NSPasteboard.generalPasteboard;
         [board clearContents];
-        if (len) [board setData:[NSData dataWithBytes:music length:len] forType:music_type];
+        if (len && kind < MUSIC_TYPES) [board setData:[NSData dataWithBytes:music length:len] forType:music_types[kind]];
         own_music = board.changeCount;
     }
 }
@@ -384,7 +390,8 @@ uint64_t studio_paste_music(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
         NSPasteboard *board = NSPasteboard.generalPasteboard;
         if (board.changeCount == own_music) return 0;
-        NSData *d = [board dataForType:music_type];
+        NSData *d = nil;
+        for (int i = 0; !d && i < MUSIC_TYPES; i++) d = [board dataForType:music_types[i]];
         if (d.length <= cap) memcpy(out, d.bytes, d.length);
         return d.length;
     }
