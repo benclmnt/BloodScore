@@ -29,9 +29,12 @@ any score, Beethoven 9/IV included, open in well under half a second.
 - **Never corrupt or lose a score.** Replace a file only after the written bytes read back as the same score. Use atomic
   writes. Refuse anything that cannot be read or written faithfully with a plain message; never silently alter it. A
   refusal or crash is preferable to a wrong file.
-- **Faithful.** MuseScore 4.7.8 is the oracle. Work is done only when `tools/compare.sh FORMAT` passes on the relevant
-  corpus and MuseScore's unit tests are ported as Blood `test` blocks alongside the code. Port from MuseScore's C++ and
-  tests.
+- **Faithful, and sensible.** MuseScore 4.7.8 is the reference, not a spec to copy bug for bug. Work is done when
+  `tools/compare.sh FORMAT` passes on the relevant corpus and MuseScore's unit tests are ported as Blood `test` blocks
+  alongside the code. Port from MuseScore's C++ and tests. Where MuseScore is clearly wrong (it loses or changes content,
+  crashes, or gives a result no musician would want, such as counting drum hits as pitches when guessing a key), do the
+  sensible thing instead: say why in the commit, cover it with a test, and record the difference with its reason in
+  `tools/known.txt`. Files we write must still open correctly in MuseScore.
 - **DRY.** Keep one definition per fact. Model types live in `ms_score`; move shared helpers to the lowest package that
   needs them. Generate tables (style defaults, SMuFL names, instruments) from reference data rather than typing them.
 - **Fix forward.** Do not add compatibility shims, deprecated aliases or deprecated flags; update callers. Reading old
