@@ -17,7 +17,7 @@ drafts=
 # Keep the mixed deck stable for replay. Run targeted controls
 # separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs|short-rests"
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs|short-rests|punctuation"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -147,10 +147,14 @@ exercise() {
             if (profile!="refrain" && j==4) print "Break"
         }
     }
-    # Five syllables, four attacks. One word boundary falls inside
-    # a note. Vary it independently in the second verse.
-    function elisions(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p) {
-        n=split("Di pa-gi i-ni|Di ta-man i-ni|Ku li-hat a-wan|Ku de-ngar ki-cau|" \
+    # Four attacks. Either vary which two words share a note, or
+    # vary written stops independently of breaths and the other verse.
+    function four_attacks(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p,stops) {
+        stops=(profile=="punctuation")
+        if (stops) n=split("Pa-gi ti-ba|T\047lah ke-ma-ri|T\047lah ku-li-hat|Ku-de-ngar pun|" \
+            "A-wan la-lu|T\047lah ber-si-nar|S\047la-lu ri-ang|Di si-ni pun|" \
+            "A-ngin la-lu|S\047la-lu da-tang|Bu-nga me-kar|Da-un ja-tuh",phrases,/[|]/)
+        else n=split("Di pa-gi i-ni|Di ta-man i-ni|Ku li-hat a-wan|Ku de-ngar ki-cau|" \
             "Bu-rung pun tu-run|Da-un pun ja-tuh|A-wan pun la-lu|Pa-gi pun ti-ba|" \
             "Ku dan kau ri-ang|Kau dan a-ku pun|Di si-ni ku pun|Ku sam-but pa-gi",phrases,/[|]/)
         indices=" "
@@ -162,9 +166,14 @@ exercise() {
             if (k==1) row=a " " b " " c " " e
             if (k==2) row="[" a b "] " c " . " e
             if (k==3) row=a " " b " . [" c e "]"
+            if (stops && pick("1 2")==1) sub(/]*$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=(j<=4 ? 2 : 1); v++) {
                 words=phrase()
+                if (stops) {
+                    print "w" v ": " words pick(", . ! ?")
+                    continue
+                }
                 count=split(words,t," ")
                 if (split(words,syllables,/[- ]/)!=5) exit 1
                 k=pick(count==3 ? "1 2" : "1 2 3")
@@ -473,7 +482,7 @@ exercise() {
         }
         print ""
         if (profile==2 || profile=="refrain") { repeats(); exit }
-        if (profile=="elisions") { elisions(); exit }
+        if (profile=="elisions" || profile=="punctuation") { four_attacks(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
@@ -522,7 +531,7 @@ exercise() {
 
 # Studio's MusicXML reader can change a hold to a skip mid-word or
 # prolong a final hold into the refrain. Compare syllable starts in
-# that exercise, but keep the full lyric check for elisions.
+# that exercise, but keep the full check for elisions and punctuation.
 lyric_rows() {
     if [[ $profile == two-slurs ]]; then "$bin" --lyrics "$1" | tr _ '*'
     else "$bin" --lyrics "$1"; fi
@@ -571,9 +580,9 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile == elisions || $profile == two-slurs ]]; then
-                # Check all twelve holds on export as well as syllable
-                # placement after reading the file back.
+            elif [[ $profile == elisions || $profile == punctuation || $profile == two-slurs ]]; then
+                # Check words and placement on readback. For two slurs,
+                # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"
                 if [[ $profile == two-slurs ]]; then
                     test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12

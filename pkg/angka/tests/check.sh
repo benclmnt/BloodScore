@@ -359,6 +359,32 @@ diff -u "$tmp/expected" "$tmp/report"
 if "$proof" --positions "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 
+# Stops belong to written digits, not attack numbers. Ignore a
+# breath above the barline and keep quoted punctuation in the lyric.
+cat > "$tmp/stops.angka" <<'EOF'
+do = c
+4 ketuk
+| 0 [(34)] 4 5~ |
+w1: T'lah ti-ba?
+w2: “Di si-ni,” pun!
+| 5' . . . |
+| 0 2 3 4 |
+w1: S’la-lu… _
+w2: a\- la~la, \*
+| 1 2 3 4 |
+w2: 春， 夏？ 秋、 冬。
+EOF
+cat > "$tmp/expected" <<'EOF'
+1 w1: 2:' 5:? w2: 2:“ 4:,” 5:!
+2
+3 w1: 2:’ 3:… w2: 2:- 3:, 4:*
+4 w2: 1:， 2:？ 3:、 4:。
+EOF
+"$proof" --punctuation "$tmp/stops.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+if "$proof" --punctuation "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+
 # Without extenders identical gaps can mean different things in two
 # verses. List the proposed readings but not slur continuations, tied
 # digits, literal symbols or the missing second verse of the refrain.

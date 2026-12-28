@@ -146,6 +146,8 @@ Match the overlap before filling any gap. Use both a musical landmark and a word
 
 If two close-ups fit, compare **where they differ** against the wide shot. Look on both sides of the nearest barline. For example, two settings can end in *la-ngit!* on `6_ 6` and `6_ 7`. If the reflection covers the last digit, a different octave dot on the preceding *di* might identify the setting. The same words, credit and fermatas in both crops cannot. If neither crop shows a unique match, keep the shared reading and write `6_ ?` for the disputed ending. Ask for one shot showing the hymn number and the ending together, with the light moved off the ending.
 
+Before editing the draft, copy the newly visible syllables into a separate list by bar and verse. For example, if two rows read *A-… la-lu*, look for *ngin* and *wan* in the new photo. In *A-ngin* the g drops below the line. Swapping the two words preserves the syllable counts, joins and punctuation. Don't just fill in the missing digits.
+
 If a line starts or ends outside the new photo, go back to the wide shot to finish the beat and word. Check the entire bar again. Don't infer a pickup, a repeat boundary or the end of a slur from the edge of the close-up.
 
 ## Syllables and word joins
@@ -194,6 +196,10 @@ Read each lyric row as whole words across barlines before grading. If a word loo
 ### Punctuation
 
 Check punctuation separately after a retake, even on words you could read in the first shot. With the draft hidden, enlarge the last syllable of each phrase and write down its bar and punctuation. Compare the mark with a comma and a period in the same typeface. Follow the local baseline on a tilted page: the comma’s tail drops below it. For example, *per-la-han.* can look like *per-la-han,* at the edge of glare. A breath over the barline doesn't imply a comma after the word. Keep `w1?:` if the tail is unclear.
+
+For a separate scan, record the punctuation on the photo by bar, verse and written digit (including zeros and tied digits in the count). For example, *A-wan la-lu.* above *T'lah ke-ma-ri,* in bar 2 gives `2 w1: 4:. w2: 1:' 4:,`. Compare your list with `pkg/angka/tests/proof.sh --punctuation hymn.angka` on a complete draft. A bare bar number means no marks found. The scan includes common stops, quotes and escaped lyric symbols, not syllable joins or breaths. Check the words and any unusual symbols directly against the photo.
+
+When the stops look alike, compare both rows in the same crop. Check the tail below the second row against the dot in the first. On small print, a stray pixel below a period can look like a comma even at high zoom. Ask for a closer shot before clearing the flag.
 
 A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
 
