@@ -144,6 +144,20 @@ grep -Fq 'slurs.angka:5:3: bar 2: expected music at beat 1' "$tmp/diagnostic"
 grep -Fq 'slurs.angka:6:3: bar 3: slur starting on 3 overlaps the slur from 3 in bar 2' "$tmp/diagnostic"
 grep -Fq 'slurs.angka:7:7: bar 4: unfinished slur from 4' "$tmp/diagnostic"
 
+# A visible slur end can settle an empty lyric row a whole bar back.
+# Keep the second verse independent, even across a system break.
+printf 'do = c\n3/4\n| 1 2 ? |\nw1: La la la\n| 4 5 6 |\nw1: |\nw2: Pa-gi ku\nBreak\n| 5) 4 3 |\nw1: di du\n' > "$tmp/bridge.angka"
+status=0
+"$bin" --lyrics-check "$tmp/bridge.angka" > "$tmp/chart" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 1
+test ! -s "$tmp/chart"
+test "$(grep -c 'bridge.angka:' "$tmp/diagnostic")" -eq 1
+grep -Fq 'bridge.angka:3:7: bar 1: expected music at beat 3' "$tmp/diagnostic"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/bridge.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # Each hidden digit is one note. The tie starts on the fourth attack
 # of bar 2 and removes the first attack in bar 3.
 printf 'do = c\n3 ketuk\n| 1 [2(?] 3 |\n| 4) 5 [6?~] |\nw1: Pa-gi\n| 2 3 4 |\nw1: Pa-gi ku\n| 1 [2?)] 3~ |\n| 3^ 4 5 |\n' > "$tmp/arcs.angka"

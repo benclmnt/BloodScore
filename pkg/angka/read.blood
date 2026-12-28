@@ -31,6 +31,7 @@ struct Bar {
     length: i32 = 0
     // One entry per attack. True after the first note of a slur.
     slurred: Vec<bool> = []
+    attacks: Attacks = .Known
     repeat: bool = false
     end_repeat: bool = false
     refrain: bool = false
@@ -119,7 +120,7 @@ priv struct BeatReader {
     scale: Option<ms_score.NumberedScale>
     pending: Pending
     unknown_rhythm: bool = false
-    attacks: Attacks = .Known
+    covers_previous: bool = false
 }
 
 // With no visible key, reject only dot counts impossible in every key.
@@ -225,7 +226,8 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         bar.tones.clear()
     }
     if hidden && mark.alter == 0 && mark.octave == 0 && !t.start && !t.stop && !t.tie && !t.breath {
-        // A bare gap can stand for a rest or an entire group.
+        // A second gap could hide the end of the slur from the first.
+        if !r.unknown_rhythm && r.pending.slur is .Unknown { r.covers_previous = true }
         r.unknown_rhythm = true
         r.pending = Pending.gap()
     } else {
@@ -235,10 +237,11 @@ priv fn BeatReader.read(mut r: BeatReader, text: str, mut pos: u64, size: i32, m
         // when its start was hidden. It covers the whole visible prefix.
         let closes_gap = t.stop && r.pending.slur is .Unknown
         if closes_gap && !r.unknown_rhythm {
+            r.covers_previous = true
             for inside in mut bar.slurred { inside = true }
         }
         let slurred = closes_gap || r.pending.slur is .Open(_)
-        r.check_arcs(point, mut t, mut issues)
+        r.check_arcs(point, mut t, mut bar.attacks, mut issues)
         // A marked gap is one note. Count its attack after resolving
         // the incoming tie, without creating a tone for a guessed pitch.
         if !t.tied && (hidden || mark.digit != 0) { bar.slurred.push(slurred) }
@@ -257,7 +260,7 @@ priv enum Attacks { Known, PossibleTie(Option<TieEvidence>), Disputed }
 priv struct TieEvidence { verse: u64, slots: u64, tied: bool }
 
 priv fn read_bar(text: str, line: u64, scale: Option<ms_score.NumberedScale>, beats: i32, refrain: bool, number: u64,
-                 mut pending: Pending, mut issues: Vec<Problem>) -> Option<(Bar, Attacks)> fails { Problem } {
+                 mut pending: Pending, mut previous: Vec<Bar>, mut issues: Vec<Problem>) -> Option<Bar> fails { Problem } {
     // A malformed bar leaves both arcs unknown. Restore what we can
     // establish only after reading the closing barline.
     let reader = BeatReader { number, scale, pending: std.mem.replace(mut pending, Pending.gap()) }
@@ -281,8 +284,15 @@ priv fn read_bar(text: str, line: u64, scale: Option<ms_score.NumberedScale>, be
             b.end_repeat = end.starts_with(":")
             if b.length == 0 { fail problem(line, pos + 1, "empty bar") }
             pending = move reader.pending
+            // The run starts just after the last gap. Its first visible
+            // slur end reaches back across every intervening whole bar.
+            if reader.covers_previous {
+                for prior in mut previous {
+                    for inside in mut prior.slurred { inside = true }
+                }
+            }
             if reader.unknown_rhythm { return .None }
-            return .Some((move b, reader.attacks))
+            return .Some(move b)
         }
         if b.length >= beats * BEAT { fail problem(line, pos + 1, "too many beats in the bar") }
         let start = pos
@@ -318,7 +328,7 @@ priv fn can_hold(previous: [Bar], verse: u64, resumed: bool) -> bool {
 
 // Check each endpoint as it is read. A marked gap stands for just one
 // pitched note. Its arcs still constrain the visible notes on either side.
-priv fn BeatReader.check_arcs(mut r: BeatReader, point: Endpoint, mut t: Tone, mut issues: Vec<Problem>) {
+priv fn BeatReader.check_arcs(mut r: BeatReader, point: Endpoint, mut t: Tone, mut attacks: Attacks, mut issues: Vec<Problem>) {
     let number = point.bar
     // Adjacent slurs may share a note.
     if t.stop {
@@ -333,11 +343,11 @@ priv fn BeatReader.check_arcs(mut r: BeatReader, point: Endpoint, mut t: Tone, m
         }
         r.pending.slur = .Open(point)
     }
-    if r.pending.tie is .Unknown && point.degree != .Some(0) { r.attacks = .PossibleTie(.None) }
+    if r.pending.tie is .Unknown && point.degree != .Some(0) { attacks = .PossibleTie(.None) }
     if r.pending.tie is .Open(tie) {
         if tie.conflict(point) is .Some(from) {
             issues.push(problem(point.line, point.column, "bar $number: tie from ${from.digit()} in bar ${from.bar} to ${point.digit()} must join the same written pitch"))
-            r.attacks = .Disputed
+            attacks = .Disputed
         } else {
             t.tied = true
         }
@@ -387,6 +397,50 @@ priv fn check_after_gap(row: str, line: u64, first: u64, bar: u64, verse: u64, s
     .PossibleTie(.Some(TieEvidence { verse, slots: n, tied }))
 }
 
+// After a gap the first visible arc can settle the lyric count for
+// several earlier bars. Keep only those rows pending, in printed order.
+priv struct VerseLine {
+    row: str
+    line: u64
+    number: u64
+    index: u64
+    first_row: u64
+    verse: u64
+    first: u64
+    uncertain: bool
+}
+
+priv fn VerseLine.check(v: VerseLine, mut bars: Vec<Bar>, mut issues: Vec<Problem>) {
+    let i = v.index
+    let verse = v.verse
+    if verse <= bars[i].verses.len() {
+        issues.push(problem(v.line, 2, "bar ${v.number}, verse $verse: write each verse once in increasing order"))
+        return
+    }
+    let count = bars[i].slurred.len()
+    if bars[i].attacks is .PossibleTie(previous) {
+        while bars[i].verses.len() < verse { bars[i].verses.push([]) }
+        match try check_after_gap(v.row, v.line, v.first, v.number, verse, bars[i].slurred, previous) {
+            .Ok(next) => if !v.uncertain { bars[i].attacks = next }
+            .Err(e) => issues.push(move e)
+        }
+        return
+    }
+    let hold = can_hold(bars[v.first_row..i], verse - 1, v.first_row > 0 || v.number > i + 1)
+    let words = slots(v.row, v.line, v.first, v.number, verse, [count], bars[i].slurred, hold) catch { e => {
+        issues.push(move e)
+        []
+    } }
+    while bars[i].verses.len() + 1 < verse { bars[i].verses.push([ms_text.Syllable {} for _ in 0..count]) }
+    // A tentative final skip is not evidence against a later hold.
+    bars[i].verses.push(if v.uncertain { [] } else { move words })
+}
+
+priv fn check_waiting(mut waiting: Vec<VerseLine>, mut bars: Vec<Bar>, mut issues: Vec<Problem>) {
+    for v in waiting { v.check(mut bars, mut issues) }
+    waiting.clear()
+}
+
 // Each bar has its own line. After a damaged one, keep the printed bar
 // count but start a fresh run for diagnostics. Never invent a rest,
 // pitch or lyric for the gap. Any issue prevents construction of a score.
@@ -402,7 +456,8 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
     let fine_line: u64 = 0
     let returned = false
     let pending = Pending {}
-    let attacks = Attacks.Known
+    let waiting: Vec<VerseLine> = []
+    errdefer { check_waiting(mut waiting, mut h.bars, mut issues) }
     let number: u64 = 0
     let first_row: u64 = 0
     let line: u64 = 0
@@ -471,17 +526,19 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
             let limit = if hidden_meter { MAX_BEATS } else { h.beats }
             // A sign belongs to this written bar even if its notes are unreadable.
             let sign = std.mem.take(mut opening)
-            let read = read_bar(row, line, scale, limit, refrain, number, mut pending, mut issues) catch { e => {
+            let read = read_bar(row, line, scale, limit, refrain, number, mut pending, mut h.bars, mut issues) catch { e => {
                 issues.push(problem(line, e.column, "bar $number: ${e.message}"))
                 .None
             } }
             refrain = false
-            let .Some((bar, entry)) = read else {
+            if !waiting.is_empty() && (read.is_none() || !(pending.slur is .Unknown)) {
+                check_waiting(mut waiting, mut h.bars, mut issues)
+            }
+            let .Some(bar) = read else {
                 h.bars.clear()
                 continue
             }
-            attacks = entry
-            if !(attacks is .Known) {
+            if !(bar.attacks is .Known) {
                 first_row = h.bars.len() + 1
             } else if h.bars.is_empty() {
                 first_row = 0
@@ -499,34 +556,16 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
                 issues.push(problem(line, at + 1, "bar $number, verse $verse: unverified lyrics, check the row before removing ?"))
                 at += 1
             }
-            if h.bars.is_empty() || attacks is .Disputed { continue }
+            if h.bars.is_empty() { continue }
             let i = h.bars.len() - 1
+            if h.bars[i].attacks is .Disputed { continue }
             if verse == 0 || verse > 256 || !row[at..].starts_with(": ") {
                 issues.push(problem(line, 1, "bar $number: expected a verse number from 1 to 256, as in w1: Pa-gi"))
                 continue
             }
-            if verse <= h.bars[i].verses.len() {
-                issues.push(problem(line, 2, "bar $number, verse $verse: write each verse once in increasing order"))
-                continue
-            }
-            let count = h.bars[i].slurred.len()
-            if attacks is .PossibleTie(previous) {
-                while h.bars[i].verses.len() < verse { h.bars[i].verses.push([]) }
-                match try check_after_gap(row, line, at + 2, number, verse, h.bars[i].slurred, previous) {
-                    .Ok(next) => if !uncertain { attacks = next }
-                    .Err(e) => issues.push(move e)
-                }
-                continue
-            }
-            let hold = can_hold(h.bars[first_row..i], verse - 1, first_row > 0 || number > h.bars.len())
-            let words = slots(row, line, at + 2, number, verse, [count], h.bars[i].slurred, hold) catch { e => {
-                issues.push(move e)
-                []
-            } }
-            while h.bars[i].verses.len() + 1 < verse { h.bars[i].verses.push([ms_text.Syllable {} for _ in 0..count]) }
-            // Check the proposed slots but never use a tentative final
-            // skip as evidence against a hold in the following bar.
-            h.bars[i].verses.push(if uncertain { [] } else { move words })
+            let v = VerseLine { row: std.mem.take(mut row), line, number, index: i, first_row, verse, first: at + 2, uncertain }
+            if pending.slur is .Unknown { waiting.push(move v) }
+            else { v.check(mut h.bars, mut issues) }
         } else if row.starts_with("V ") && number > 0 && !refrain {
             h.stanzas.push(row[2..].clone())
         } else if h.stanzas.is_empty() && instruction(row, line, number, mut issues)? is .Some(sign) {
@@ -547,6 +586,7 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
             } else { fail problem(line, 1, "misplaced or duplicate instruction") }
         } else { fail problem(line, 1, "unexpected line or duplicate header") }
     }
+    check_waiting(mut waiting, mut h.bars, mut issues)
     if pending.tie is .Open(tie) { issues.push(tie.from.unfinished("tie")) }
     if pending.slur is .Open(from) { issues.push(from.unfinished("slur")) }
     if number == 0 || refrain || opening.is_some() { fail problem(line + 1, 1, "missing music") }
@@ -724,6 +764,35 @@ test "angka a slur ending after a gap covers even a possibly tied first digit" {
     assert errors.issues.len() == 3
     assert errors.issues[1].message.starts_with("bar 2, verse 4: 4 slots, verse 2 has 3")
     assert errors.issues[2].message.contains("Count 1 slot with slurs")
+}
+
+test "angka a slur from a gap covers intervening bars before its visible end" {
+    let prefix = "do = c\n3/4\n| 1 2 ? |\nw1: La la la\n| 4 5 6 |\nw1: |\n"
+    for end in ["| 5) 4 3 |\nw1: di du\n", "Break\n| 5 (4) 3) |\nw1: |\n",
+                "| 5 4 3 |\nw1: |\nw2: di da du\n| [2)3] 4 5 |\nw1: di da du\n"] {
+        let draft = "$prefix$end"
+        let _ = parse(draft.replace("?", "(3"))?
+        let .Err(errors) = try parse(draft) else { return assert false }
+        assert errors.issues.len() == 1 && errors.issues[0].line == 3
+    }
+    // A start without a stop, or the end of the page, rules out the
+    // hidden slur. Another gap could hide the other end instead.
+    for end in ["", "unexpected\n", "| (5 4 3) |\n", "| (5 4 3) |\n| ? |\n"] {
+        let .Err(errors) = try parse("$prefix$end") else { return assert false }
+        assert errors.issues[1].line == 6 && errors.issues[1].message.contains("0 slots")
+    }
+    let .Err(gaps) = try parse("${prefix}| 5 ? 3 |\n") else { return assert false }
+    assert gaps.issues.len() == 2 && gaps.issues[1].line == 7
+}
+
+test "angka checking a deferred slur keeps evidence per bar and verse" {
+    let text = "do = c\n3/4\n| ? |\n| 1 2 3 |\nw1: |\nw2: la la\nw3: la la la\n| 4 5 6 |\nw1: la\nw2: |\nw2: |\n| 5) 4 3 |\nw1: la\n"
+    let .Err(errors) = try parse(text) else { return assert false }
+    assert errors.issues.len() == 5
+    for (i, line, detail) in [(1u64, 7u64, "verse 2 has 2"), (2, 9, "0 slots with slurs"),
+                              (3, 11, "write each verse once"), (4, 13, "2 slots with slurs")] {
+        assert errors.issues[i].line == line && errors.issues[i].message.contains(detail)
+    }
 }
 
 test "angka a possible tie through a full bar can leave no attacks" {

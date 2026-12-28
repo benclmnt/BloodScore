@@ -121,6 +121,8 @@ Run `bscore --lyrics-check draft.angka`. Each gap prevents export. If only pitch
 
 A bare `?` defers that bar's lyrics. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
 
+If an arc disappears into glare, follow its other end even across a whole bar. In `| 1 2 ? |` followed by `| 4 5 6 |` and `| 5) 4 3 |`, a verse with no new syllable in the middle bar can have `w1: |` there. Check the other verses separately. If a retake shows the arc did not cover the whole bar, recheck the slur endpoints and the blank columns before changing the lyrics.
+
 When the checker gives two possible attack counts, the smaller one assumes a tie and the larger one assumes a new attack. Look at the first column in every verse. A blank can mean a skip, a hold or a tied note. Compare the rows vertically. In `| 1 (2 3) 4 |`, three syllables under 1, 2 and 4 fit a fresh 1 and a slur. The same words under 2, 3 and 4 fit a tied 1 and separate attacks. Another verse can sing all four digits in the first reading. Even unanimous counts cannot prove a tie. Verify the arc in a clearer photo and check the entire draft again.
 
 ## Matching a close-up
@@ -147,6 +149,8 @@ diff -u photo.positions draft.positions
 A rest can push the hyphen across a barline. For `| … 3 | 0 3 [.3^] 0' |` with *ber-si-nar!* look under the first zero. A hyphen there belongs to `ber-` in the preceding bar. If glare covers the zero, recheck the preceding lyric row on the retake too.
 
 Check a hyphen over a blank column against the **preceding** syllable. Under four digits, `me-na-_ ri` gives `1-2-4`, while `me-na _ ri` gives `1-2,4`. Both put the syllables in the same places. This scan cannot distinguish a skip from a hold, a slur from a tie, or a wrong letter. Check the arcs, words and breaths separately.
+
+When only one of two verses sings new syllables for a whole bar, trace its baseline from a nearby column where **both** verses have words. On a tilted page, the lower row on the left can look level with the upper row on the right. For example, in a full bar under a long slur, swapping `w1: |` and `w2: Da-un ma-in` still passes the slot check. Compare the height of *Da* relative to the nearest syllables on both sides in the proof.
 
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
