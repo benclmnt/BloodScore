@@ -235,6 +235,47 @@ var OPS = {
             curScore.endCmd()
         }
     },
+    // TYPE, then "note" or "bar", then a measure: copies the last written element of the type and pastes it on the first note
+    // of the measure's first staff, or on the measure as a range of all staves. Only where the clipboard is the program's own
+    // (tools/mscore-offscreen.sh): it would replace what the user copied.
+    "copy-one-action": function(a) {
+        var type = Element[a[0].replace(/([a-z])([A-Z])/g, "$1_$2").toUpperCase()], last = null
+        function take(list) { for (var i = 0; list && i < list.length; i++) if (list[i].type === type && !list[i].generated) last = list[i] }
+        take(curScore.spanners)
+        for (var m = curScore.firstMeasure; m; m = m.nextMeasure) take(m.elements)
+        for (var s = curScore.firstSegment(); s; s = s.next) {
+            take(s.annotations)
+            for (var t = 0; t < curScore.ntracks; t++) {
+                var e = s.elementAt(t)
+                take([e].filter(Boolean))
+                if (!e || e.type !== Element.CHORD) continue
+                for (var n = 0; n < e.notes.length; n++) { take(e.notes[n].elements); take(e.notes[n].spannerForward) }
+            }
+        }
+        if (!last) return
+        // Scripts may only select notes, rests and some texts, so go to it as the keyboard does. Of a line, a piece is selected.
+        var pieces = last.spannerSegments && last.spannerSegments.length ? last.spannerSegments : [last]
+        function there() {
+            var at = curScore.selection.elements[0]
+            for (var i = 0; at && i < pieces.length; i++) if (at.is(pieces[i])) return true
+            return false
+        }
+        cmd("first-element")
+        for (var steps = 0; !there(); steps++) {
+            if (steps === 5000) throw new Error("no way to the " + a[0])
+            cmd("next-element")
+        }
+        cmd("copy")
+        var r = measureRange(parseInt(a[2]), parseInt(a[2]))
+        if (a[1] === "bar") { curScore.startCmd(); curScore.selection.selectRange(r[0], r[1], 0, curScore.nstaves); curScore.endCmd() }
+        else {
+            var c = cursorAt(0); c.rewindToTick(r[0])
+            while (c.element && c.element.type !== Element.CHORD && c.next()) {}
+            if (!c.element || c.element.type !== Element.CHORD) return
+            curScore.selection.select(c.element.notes[0], false)
+        }
+        cmd("paste")
+    },
     "copy-paste": function(a) {
         selectMeasures(parseInt(a[0]), parseInt(a[1])); cmd("copy")
         selectMeasures(parseInt(a[2]), parseInt(a[2])); cmd("paste")
