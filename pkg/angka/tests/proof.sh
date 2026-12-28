@@ -178,6 +178,8 @@ original {
     next
 }
 /^Refrein$/ { refrain[file] = $0; next }
+# Fine and the closing jump belong to the bar they follow.
+/^(Fine|D[.]C[.] al Fine)$/ && bars[file] { sign[file,bars[file]] = $0; next }
 /^[|]/ {
     b = ++bars[file]
     if (status && index($0, "?")) obscured[b] = 1
@@ -239,7 +241,7 @@ END {
         label = "bar " i (unverified ? " unverified" : "")
         if (i > bars[1]) { print label, "missing from first reading"; continue }
         if (i > bars[2]) { print label, (readings ? "missing from second reading" : "missing"); continue }
-        music = notes[1,i] != notes[2,i] || section[1,i] != section[2,i]
+        music = notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
         lyrics = 0
         for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
         if (badrow[1,i] || badrow[2,i]) print label, "invalid lyric row"
@@ -248,6 +250,7 @@ END {
         else print label, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
         if (music || unverified) {
             compare("section", section[1,i], section[2,i])
+            compare("sign", sign[1,i], sign[2,i])
             notation(i)
         }
         for (j = 1; j <= verses[i]; j++) {
