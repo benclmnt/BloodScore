@@ -108,6 +108,19 @@ For a return to a sign rather than the beginning, run `pkg/angka/tests/camera.sh
 
 To cover the return instructions with glare, run `out/route/angkacamera --sheet return out/route/print/angka-glare-1.png > out/return.jpg` before looking at the page. Use only this shot until both readings are frozen. Then combine it with `out/route/retakes/angka-glare.jpg`. Reread the entire affected bars, even the beats outside the reflection. For example, in `[1^(2^] 5)` look for the two dots under the shared line before following the slur from 2 to 5.
 
+### Repeated fours
+
+To test both the diagonal on 4 and the dot over it, repeat the `low-one` half-size procedure with `5594816 high-fours` and `shake` instead of `small` in both shots. Each bar has four 4s. The stroke and octave vary independently, including at either end of the shared line. Record both for each digit, then check the line endpoints. Compare with `proof.sh --marks` and `proof.sh --rhythm` on your draft. The trial also checks the spelled pitches, durations and syllables through MusicXML.
+
+For a prefix-only check, compare the four digits in the first bar of this seed’s jianpu clean print:
+
+```sh
+out/low/angkacamera --compare out/low/wide/jianpu-clean.jpg \
+    426,642 489,641 531,640 573,639 > out/low/fours.png
+```
+
+The first prefix is a flat, the second digit has no prefix, and the last two are **both sharps**. The last looks more like the first in the wide shot. Check `close/jianpu-clean.jpg` to see the crossbars. For grading use a fresh seed, freeze the enlarged reading before opening the close-up and count exact prefix decisions out of 32 per page separately from complete bars.
+
 ## Simulating print and glare
 
 To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credits beside the key. Then zoom in on the notation. Check the dots under the ends of beams and the spacing of hyphens at full resolution.

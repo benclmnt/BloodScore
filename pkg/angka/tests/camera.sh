@@ -20,12 +20,13 @@ deck=()
 decks='mixed|varied'
 ones='high-one|low-one'
 sections="split|$ones"
-triple="$sections|low-pairs"
+pairs='low-pairs|high-fours'
+triple="$sections|$pairs"
 singles="pickup|$triple|sparse-stops"
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 deck_four='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$deck_four"
-four_attacks="$deck_four|low-pairs|sparse-stops"
+four_attacks="$deck_four|$pairs|sparse-stops"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|$singles)$ ]]; then
@@ -65,7 +66,7 @@ fi
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
     awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" \
-        -v four="^($four_attacks)$" -v divided="^($sections)$" -v ones="^($ones)$" '
+        -v four="^($four_attacks)$" -v divided="^($sections)$" -v ones="^($ones)$" -v pairs="^($pairs)$" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -218,15 +219,22 @@ exercise() {
             if (first==1 && j==8) print "D.C. al Fine: " pick("Refrain Kembali")
         }
     }
-    # A shared line can hide either low dot. Compare the ends with
-    # unlined copies of the same digits, each in its own register.
-    function low(x) { return pick(x " " x "_") }
-    function low_pair(    x,y,pair,left,right,k) {
-        x=pick("6 7"); y=pick("1 6 7")
-        if (pick("1 2")==1) { k=x; x=y; y=k }
-        left=low(x); right=low(y)
-        pair="[" low(x)
-        pair=pair low(y) "]"
+    # Compare each end of a shared line with an unlined copy. A
+    # rising stroke on 4 can disappear into the diagonal of the digit.
+    # Vary the dot independently so line height cannot settle pitch.
+    function pair_digit(x,    a) {
+        if (profile!="high-fours") return pick(x " " x "_")
+        a=pick("4 4/ 4\\")
+        return pick(a " " a "^")
+    }
+    function marked_pair(    x,y,pair,left,right,k) {
+        if (profile=="low-pairs") {
+            x=pick("6 7"); y=pick("1 6 7")
+            if (pick("1 2")==1) { k=x; x=y; y=k }
+        }
+        left=pair_digit(x); right=pair_digit(y)
+        pair="[" pair_digit(x)
+        pair=pair pair_digit(y) "]"
         k=pick("1 2 3")
         if (k==1) return pair " " left " " right
         if (k==2) return left " " pair " " right
@@ -244,7 +252,7 @@ exercise() {
     # prints just one of the two alternatives. A zero can shift the
     # written position without moving the syllable to another beat.
     function echo_bar(j,    k,v,stop,row,a,b,c,e) {
-        if (profile=="low-pairs") row=low_pair()
+        if (profile~pairs) row=marked_pair()
         else {
             a=d(); b=d(); c=d(); e=d()
             k=pick("1 2 3 4")
@@ -713,7 +721,7 @@ for condition in clean glare curved small; do
                 "$bin" -o "$base.musicxml" "$input"
                 if [[ $profile == two-slurs ]]; then
                     test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12
-                elif [[ $profile =~ ^($ones|low-pairs)$ ]]; then
+                elif [[ $profile =~ ^($ones|$pairs)$ ]]; then
                     # Compare the spelled pitches and their syllables
                     # through MusicXML, which has no numbered display.
                     sed 's/ bloodscoreNumbered="angka"//' "$base.mscx" > "$base-staff.mscx"
