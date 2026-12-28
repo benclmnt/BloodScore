@@ -218,29 +218,57 @@ priv fn put_note(mut s: ms_score.Score, chord: ms_score.ItemId, mut n: Written, 
     n.previous = note
 }
 
+// processPendingNotes: where a chord strikes, the mark comes from the chord
+// that sounds the longest already, and of its tones from the longest.
+priv fn staccato_at(notes: [Written], active: [u64], tick: i64) -> bool {
+    if active.is_empty() { return false }
+    let first = notes[active[0]]
+    let struck = false
+    for i in active {
+        let n = notes[i]
+        if n.attack.on == tick { struck = true }
+        if n.attack.on < first.attack.on || (n.attack.on == first.attack.on && n.attack.off > first.attack.off) { first = n }
+    }
+    struck && first.staccato
+}
+
 priv fn write_interval(mut s: ms_score.Score, m: ms_score.ItemId, track: u64, start: i64, end: i64,
                        mut notes: Vec<Written>, active: [u64], tuplet: ms_score.ItemId) fails { Error } {
     let tick = ms_score.Fraction.from_ticks(start.to_i32())
-    let length = ms_score.Fraction.from_ticks((end - start).to_i32())
+    let stop = ms_score.Fraction.from_ticks(end.to_i32())
+    let origin = s.measure(m).tick
+    let base = origin.ticks().to_i64()
+    let from = (start - base) * TICK
+    let to = (end - base) * TICK
+    let clocks: Vec<Clock> = []
     if tuplet.ok() {
+        // The ticks are rounded: go back to the subdivisions, halved as
+        // often as they remain apart. A time from the tuplet of another
+        // voice goes to the nearest, for the notes on both sides of it.
         let t = s.tuplet(tuplet)
         let span = t.ticks.ticks().to_i64()
-        let divisions = 2 * t.ratio.num
-        let slot = ((start - t.tick.ticks().to_i64()) * divisions.to_i64() + span / 2) / span
-        let last = ((end - t.tick.ticks().to_i64()) * divisions.to_i64() + span / 2) / span
-        let step = t.ticks.div_int(divisions)
-        tick = t.tick.add(step.mul_int(slot.to_i32()))
-        length = step.mul_int((last - slot).to_i32())
+        let on = t.tick.ticks().to_i64()
+        let divisions = t.ratio.num.to_i64()
+        while span >= 8 * divisions { divisions *= 2 }
+        let slot = ((start - on) * divisions + span / 2) / span
+        let last = ((end - on) * divisions + span / 2) / span
+        if last <= slot { fail .InvalidTime }
+        let part = t.ticks.div_int(divisions.to_i32())
+        tick = t.tick.add(part.mul_int(slot.to_i32()))
+        stop = t.tick.add(part.mul_int(last.to_i32()))
+        from = (on - base) * TICK + slot * span * TICK / divisions
+        to = (on - base) * TICK + last * span * TICK / divisions
+        clocks.push(Clock { on: (on - base) * TICK, length: span * TICK, number: t.ratio.num.to_i64(), voice: 0 })
     }
-    let origin = s.measure(m).tick
+    let metric = metric_in(s.measure(m).timesig, TICK, clocks)
     let rest = active.is_empty()
-    let durations: Vec<ms_score.Duration> = if tuplet.ok() { ms_score.split_duration(length.mul(s.tuplet(tuplet).ratio), 1) }
-        else if rest && length == s.measure(m).ticks { [ms_score.Duration.new(.VMeasure, 0)] }
-        else {
-            let base = origin.ticks().to_i64()
-            metric_durations(metric_for(s.measure(m).timesig), start - base, end - base, rest)
-        }
-    for d in durations {
+    let durations: Vec<ms_score.Duration> = if rest && end - start == s.measure(m).ticks.ticks().to_i64() { [ms_score.Duration.new(.VMeasure, 0)] }
+        else { metric_durations(metric, from, to, rest) }
+    let next: u64 = 0
+    let struck = true
+    while next < durations.len() {
+        let d = durations[next]
+        next += 1
         if s.tracks.len() > 32000000 || s.items.len() > 8000000 { fail .TooLarge }
         let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, tick.sub(origin))
         let id = s.create(if rest { .Rest } else { .Chord }, track)
@@ -260,16 +288,21 @@ priv fn write_interval(mut s: ms_score.Score, m: ms_score.ItemId, track: u64, st
             s.chord_rests[row].stem_dir = stem
             s.update_percussion_notes(id, tick)
         }
-        for j in active {
-            if !notes[j].staccato || notes[j].attack.on != tick.ticks().to_i64() { continue }
+        if struck && staccato_at(notes, active, start) {
             let mark = s.create(.Articulation, track)
             s.items[mark.index()].sub = ms_score.SymId.ArticStaccatoAbove.index().to_u16()
             s.add(id, mark)
-            break
         }
-        tick = tick.add(s.actual_ticks(id))
+        struck = false
+        let length = s.actual_ticks(id)
+        tick = tick.add(length)
+        if rest { continue }
+        // processPendingNotes divides what is left of a note anew.
+        from += length.num.to_i64() * ms_score.DIVISION.to_i64() * 4 * TICK / length.den.to_i64()
+        durations = metric_durations(metric, from, to, false)
+        next = 0
     }
-    if tick.ticks().to_i64() != end { fail .InvalidTime }
+    if tick.cmp(stop) != .Equal { fail .InvalidTime }
 }
 
 priv fn write_voice(mut s: ms_score.Score, track: u64, mut notes: Vec<Written>, first: u64, limit: u64, tuplets: [TupletSpan]) fails { Error } {
@@ -308,7 +341,7 @@ priv fn write_voice(mut s: ms_score.Score, track: u64, mut notes: Vec<Written>, 
                     let ticks = ms_score.Fraction.from_ticks(t.length.to_i32())
                     let base = ms_score.Duration.exact(ticks.div_int(t.normal)) ?? fail .InvalidTime
                     let ratio = ms_score.Fraction.new(t.number.to_i32(), t.normal)
-                    s.tuplets[row] = ms_score.Tuplet { tick: ms_score.Fraction.from_ticks(pos.to_i32()), ticks, ratio, base: base.ty }
+                    s.tuplets[row] = ms_score.Tuplet { tick: ms_score.Fraction.from_ticks(pos.to_i32()), ticks, ratio, base: base.ty, base_dots: base.dots.to_u8() }
                     s.add(m, tuplet)
                 }
                 if tuplet.ok() { stop = std.num.min(stop, t.start + t.length) }
@@ -374,13 +407,13 @@ pub fn import_with_options(bytes: [u8], options: ImportOptions, base: Option<ms_
     if tracks.len() * ms_score.VOICES >= ms_score.NO_TRACK.to_u64() { fail .TooLarge }
     let s = ms_score.Score.on_style(base)
     let meta = conductor(file, tracks, mut s)?
+    // createMTrackList: 4/4 by default, and a signature inside a bar counts
+    // from the start of that bar.
+    let common = ms_score.Fraction.new(4, 4)
+    s.sigs.push(0, common, common)
     for mark in meta.marks {
-        if mark.tag == 0x58 {
-            let sig = mark.sig
-            let tick = quantize(mark.tick.to_i64(), GRID.minimum)
-            if tick > std.i32.MAX.to_i64() { fail .TooLarge }
-            s.sigs.push(tick.to_i32(), sig, sig)
-        }
+        if mark.tag != 0x58 { continue }
+        s.sigs.push(s.sigs.tick(s.sigs.position(mark.tick).0, 0), mark.sig, mark.sig)
     }
     let single: Vec<Group> = []
     let timing = detect_human(mut tracks, s.sigs, mut single, file)?
@@ -408,7 +441,7 @@ pub fn import_with_options(bytes: [u8], options: ImportOptions, base: Option<ms_
         let part = part_for(tracks[i], name, move template.instrument)
         if tracks[i].drums {
             let groups = staff_groups(mut tracks[i].notes, mut single, human, grid.beats, mut end)?
-            add_drums(mut s, move part, tracks[i].notes, groups, options, mut plans)?
+            add_drums(mut s, move part, tracks[i].notes, groups, options, human, mut plans)?
             for staff in first..plans.len() {
                 if template.staff_type.is_drum() { s.staves[staff].types[0].value = template.staff_type.clone() }
                 sources.push(i)

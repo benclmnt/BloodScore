@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_midi
+
+// The chords of one staff on their way from a performance to notation, as
+// importmidi_*.cpp has them. Times count in parts of a tick, so that every
+// subdivision of a tuplet is exact: 504 is a multiple of 7, 8 and 9.
+priv const TICK: i64 = 504
+priv const SHORTEST: i64 = GRID.minimum * TICK
+priv const NONE: u64 = std.u64.MAX
+
+@derive(Copy)
+struct PlayedTone {
+    off: i64
+    pitch: u8
+    velocity: u8
+    staccato: bool = false
+    /// Where the file has the attack, in ticks.
+    source: i32 = 0
+    /// The grid that gave the release.
+    step: i64 = 0
+    tuplet: u64 = NONE
+}
+
+/// A chord owns `count` tones from `first` on.
+@derive(Copy)
+struct PlayedChord {
+    on: i64
+    first: u64
+    count: u64
+    voice: u64 = 0
+    bar: i32 = 0
+    tuplet: u64 = NONE
+}
+
+@derive(Copy)
+struct Clock {
+    on: i64
+    length: i64
+    number: i64
+    voice: u64
+    live: bool = true
+}
+
+fn Clock.end(c: Clock) -> i64 { c.on + c.length }
+
+// Rows never move: an index into `strikes` or `clocks` stays valid, like
+// an iterator of MuseScore's maps. `order` and `turns` sort the live rows
+// by time. A later row of the same time goes last.
+struct Passage {
+    sigs: ms_score.SigMap
+    quant: Quantization
+    voices: u64
+    simplify: bool
+    drums: bool = false
+    tones: Vec<PlayedTone> = []
+    strikes: Vec<PlayedChord> = []
+    order: Vec<u64> = []
+    clocks: Vec<Clock> = []
+    turns: Vec<u64> = []
+    /// No chord sounds longer, and no tuplet lasts longer.
+    longest: i64 = 0
+    widest: i64 = 0
+}
+
+// quantValueToFraction on the option, which accepts only powers of two from
+// a quarter to a 128th.
+fn Passage.new(sigs: ms_score.SigMap, options: ImportOptions, human: bool, drums: bool) -> Passage {
+    let quant = if human { Quantization { basic: HUMAN_GRID, minimum: GRID.minimum, human: true } } else { options.quantization() }
+    quant.basic *= TICK
+    quant.minimum *= TICK
+    let voices = if drums { 1 } else { std.num.min(options.max_voices, if human { 2 } else { ms_score.VOICES }) }
+    let bars = sigs.clone()
+    if bars.events.is_empty() { bars.push(0, ms_score.Fraction.new(4, 4), ms_score.Fraction.new(4, 4)) }
+    Passage { sigs: move bars, quant, voices: std.num.max(1, voices), simplify: options.simplify, drums }
+}
+
+fn Passage.add(mut p: Passage, notes: [Attack], groups: [Group], voice: u64) {
+    for g in groups {
+        let first = p.tones.len()
+        for i in g.first..g.end {
+            let n = notes[i]
+            p.tones.push(PlayedTone { off: n.off * TICK, pitch: n.pitch, velocity: n.velocity, source: n.performed() })
+        }
+        p.order.push(p.strikes.len())
+        p.strikes.push(PlayedChord { on: g.on * TICK, first, count: g.end - g.first, voice })
+    }
+}
+
+/// The place of the first chord from `time` on.
+fn Passage.lower(p: Passage, time: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.order.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.strikes[p.order[mid]].on < time { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn Passage.place(p: Passage, strike: u64) -> u64 {
+    let i = p.lower(p.strikes[strike].on)
+    while p.order[i] != strike { i += 1 }
+    i
+}
+
+/// Add a chord after the others of its time. Returns its place.
+fn Passage.enter(mut p: Passage, strike: u64) -> u64 fails { Error } {
+    let i = p.lower(p.strikes[strike].on + 1)
+    p.order.insert_copy(i, strike) catch { std.NotFound => fail .InvalidTime }
+    i
+}
+
+/// Take the tones from `first` on away from a chord, into a new one.
+fn Passage.cut(mut p: Passage, strike: u64, first: u64) -> u64 {
+    let part = p.strikes[strike]
+    part.first += first
+    part.count -= first
+    p.strikes[strike].count = first
+    p.strikes.push(part)
+    p.strikes.len() - 1
+}
+
+/// Put the tones of the second chord behind those of the first.
+fn Passage.join(mut p: Passage, into: u64, from: u64) {
+    let a = p.strikes[into]
+    let b = p.strikes[from]
+    if a.first + a.count != b.first {
+        p.strikes[into].first = p.tones.len()
+        for i in a.first..a.first + a.count { let t = p.tones[i]; p.tones.push(t) }
+        for i in b.first..b.first + b.count { let t = p.tones[i]; p.tones.push(t) }
+    }
+    p.strikes[into].count += b.count
+}
+
+fn Passage.earliest_release(p: Passage, s: PlayedChord) -> i64 {
+    let off = p.tones[s.first].off
+    for i in s.first + 1..s.first + s.count { off = std.num.min(off, p.tones[i].off) }
+    off
+}
+
+fn Passage.latest_release(p: Passage, s: PlayedChord) -> i64 {
+    let off: i64 = 0
+    for i in s.first..s.first + s.count { off = std.num.max(off, p.tones[i].off) }
+    off
+}
+
+fn Passage.measure_longest(mut p: Passage) {
+    p.longest = 0
+    for id in p.order { p.longest = std.num.max(p.longest, p.latest_release(p.strikes[id]) - p.strikes[id].on) }
+}
+
+/// The rounded mean pitch of `count` tones.
+priv fn mean_pitch(tones: [PlayedTone]) -> i64 {
+    let sum: i64 = 0
+    for t in tones { sum += t.pitch.to_i64() }
+    let n = tones.len().to_i64()
+    (2 * sum + n) / (2 * n)
+}
+
+priv fn to_tick(time: i64) -> i64 { (time + TICK / 2) / TICK }
+
+fn Passage.bar_start(p: Passage, bar: i32) -> i64 { p.sigs.tick(bar, 0).to_i64() * TICK }
+fn Passage.bar_at(p: Passage, time: i64) -> i32 { p.sigs.position(to_tick(time).to_i32()).0 }
+fn Passage.sig_at(p: Passage, time: i64) -> ms_score.Fraction { p.sigs.sig(to_tick(time).to_i32()).nominal }
+
+/// The grid for the shortest tone of a chord.
+fn Passage.grid(p: Passage, s: PlayedChord) -> i64 {
+    let grid = std.i64.MAX
+    for i in s.first..s.first + s.count {
+        grid = std.num.min(grid, quant_for_length(p.tones[i].off - s.on, p.quant.basic, SHORTEST))
+    }
+    grid
+}
+
+fn Passage.regular_on(p: Passage, s: PlayedChord) -> i64 { quantize(s.on, p.grid(s)) }
+fn Passage.on_error(p: Passage, s: PlayedChord) -> i64 { (s.on - p.regular_on(s)).abs() }
+
+fn Passage.regular_off(p: Passage, s: PlayedChord, off: i64) -> i64 { quantize_release(s.on, off, p.quant.basic, SHORTEST) }
+
+fn Passage.latest_regular_off(p: Passage, s: PlayedChord) -> i64 {
+    let last: i64 = 0
+    for i in s.first..s.first + s.count { last = std.num.max(last, p.regular_off(s, p.tones[i].off)) }
+    last
+}
+
+// Quantize::quantForTuplet: half a subdivision, unless that is too short.
+priv fn tuplet_grid(length: i64, number: i64) -> i64 {
+    let step = length / number
+    if step >= 2 * SHORTEST { step / 2 } else { step }
+}
+
+// findQuantizedTupletChordOnTime. `origin` is the start of the bar.
+priv fn tuplet_on(on: i64, length: i64, number: i64, origin: i64) -> i64 {
+    if on <= origin { origin } else { origin + quantize(on - origin, tuplet_grid(length, number)) }
+}
+
+priv fn tuplet_off(on: i64, off: i64, length: i64, number: i64, origin: i64) -> (i64, i64) {
+    if off <= origin { return (origin, length) }
+    let grid = tuplet_grid(length, number)
+    loop {
+        let end = origin + quantize(off - origin, grid)
+        if end > on { return (end, grid) }
+        if grid < 2 * SHORTEST { return (on + grid, grid) }
+        grid /= 2
+    }
+}
+
+// MChord::setBarIndexes: by the rounded attacks. A chord never goes back.
+fn Passage.set_bars(mut p: Passage) {
+    let bar: i32 = 0
+    let end = p.bar_start(1)
+    for id in p.order {
+        let at = p.regular_on(p.strikes[id])
+        if at >= end {
+            bar = p.bar_at(at)
+            end = p.bar_start(bar + 1)
+        }
+        p.strikes[id].bar = bar
+    }
+}
+
+// MChord::collectChords for the second time, now that some chords are in
+// tuplets. A chord with a pitch of the one before is dropped.
+fn Passage.collect(mut p: Passage) {
+    let threshold = if p.quant.human { 2 * SHORTEST } else { SHORTEST / 3 * 4 }
+    let start = -std.i64.MAX / 2
+    let window: i64 = 0
+    let latest: i64 = 0
+    let kept: u64 = 0
+    for i in 0..p.order.len() {
+        let id = p.order[i]
+        let s = p.strikes[id]
+        if s.tuplet != NONE {
+            start = -std.i64.MAX / 2
+            p.order[kept] = id
+            kept += 1
+            continue
+        }
+        let off = p.latest_release(s)
+        if s.on < start + window && s.on <= latest - SHORTEST {
+            let into = p.order[kept - 1]
+            if p.strikes[into].voice != s.voice {
+                start = -std.i64.MAX / 2
+                p.order[kept] = id
+                kept += 1
+                continue
+            }
+            if !p.share_pitch(into, id) {
+                p.join(into, id)
+                latest = std.num.max(latest, off)
+            }
+            if window == threshold && s.on >= start + window - threshold / 4 { window += threshold / 2 }
+            continue
+        }
+        start = s.on
+        latest = off
+        window = threshold
+        p.order[kept] = id
+        kept += 1
+    }
+    p.order.truncate(kept)
+}
+
+fn Passage.share_pitch(p: Passage, a: u64, b: u64) -> bool {
+    let s = p.strikes[a]
+    let t = p.strikes[b]
+    for i in s.first..s.first + s.count {
+        for j in t.first..t.first + t.count { if p.tones[i].pitch == p.tones[j].pitch { return true } }
+    }
+    false
+}
+
+// mergeChordsWithEqualOnTimeAndVoice.
+fn Passage.merge(mut p: Passage) {
+    let kept: u64 = 0
+    for i in 0..p.order.len() {
+        let id = p.order[i]
+        let into = NONE
+        let j = kept
+        while j > 0 && p.strikes[p.order[j - 1]].on == p.strikes[id].on {
+            j -= 1
+            if p.strikes[p.order[j]].voice == p.strikes[id].voice { into = p.order[j] }
+        }
+        if into != NONE { p.join(into, id); continue }
+        p.order[kept] = id
+        kept += 1
+    }
+    p.order.truncate(kept)
+}
+
+// MChord::removeOverlappingNotes: one tone for a pitch in a chord, and an
+// end to a tone where its voice strikes the pitch again.
+fn Passage.remove_overlaps(mut p: Passage) {
+    let kept: u64 = 0
+    for i in 0..p.order.len() {
+        let id = p.order[i]
+        let s = p.strikes[id]
+        let count: u64 = 0
+        for j in s.first..s.first + s.count {
+            let t = p.tones[j]
+            let same = for k in s.first..s.first + count { if p.tones[k].pitch == t.pitch { break k } } else { NONE }
+            if same == NONE {
+                p.tones[s.first + count] = t
+                count += 1
+            } else { p.tones[same].off = std.num.max(p.tones[same].off, t.off) }
+        }
+        let left: u64 = 0
+        for j in s.first..s.first + count {
+            let t = p.tones[j]
+            for k in i + 1..p.order.len() {
+                let next = p.strikes[p.order[k]]
+                if next.on >= t.off { break }
+                if next.voice != s.voice { continue }
+                let again = for m in next.first..next.first + next.count { if p.tones[m].pitch == t.pitch { break true } } else { false }
+                if !again { continue }
+                t.off = next.on
+                if t.tuplet == NONE && next.tuplet != NONE {
+                    if t.off > p.clocks[next.tuplet].on { t.tuplet = next.tuplet }
+                } else if t.tuplet != NONE && next.tuplet == NONE { t.tuplet = NONE }
+                break
+            }
+            if t.off - s.on < SHORTEST { continue }
+            p.tones[s.first + left] = t
+            left += 1
+        }
+        p.strikes[id].count = left
+        if left == 0 { continue }
+        p.order[kept] = id
+        kept += 1
+    }
+    p.order.truncate(kept)
+    p.remove_empty_clocks()
+}
+
+fn Passage.start_clock(mut p: Passage, c: Clock) -> u64 fails { Error } {
+    let id = p.clocks.len()
+    p.clocks.push(c)
+    p.widest = std.num.max(p.widest, c.length)
+    p.turns.insert_copy(p.turn(c.on + 1), id) catch { std.NotFound => fail .InvalidTime }
+    id
+}
+
+/// The place of the first tuplet from `time` on.
+fn Passage.turn(p: Passage, time: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.turns.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.clocks[p.turns[mid]].on < time { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+// hasNonTrivialChord: does something in the tuplet need its clock?
+fn Passage.needs_clock(p: Passage, on: i64, first: u64, count: u64, c: Clock) -> bool {
+    if on > c.on { return on < c.end() }
+    for i in first..first + count {
+        if on == c.on { if p.tones[i].off - on < c.length { return true } }
+        else if p.tones[i].off < c.end() { return true }
+    }
+    false
+}
+
+// isTupletUseless.
+fn Passage.useless(p: Passage, c: Clock) -> bool {
+    let i = p.lower(c.end())
+    while i > 0 {
+        i -= 1
+        let s = p.strikes[p.order[i]]
+        if s.on + p.longest <= c.on { break }
+        if s.voice == c.voice && p.latest_release(s) > c.on && p.needs_clock(s.on, s.first, s.count, c) { return false }
+    }
+    true
+}
+
+fn Passage.stop_clock(mut p: Passage, clock: u64) {
+    let c = p.clocks[clock]
+    if !c.live { return }
+    let i = p.lower(c.end())
+    while i > 0 {
+        i -= 1
+        let id = p.order[i]
+        let s = p.strikes[id]
+        if s.on + p.longest <= c.on { break }
+        if s.tuplet == clock { p.strikes[id].tuplet = NONE }
+        for j in s.first..s.first + s.count { if p.tones[j].tuplet == clock { p.tones[j].tuplet = NONE } }
+    }
+    p.clocks[clock].live = false
+    let at = p.turn(c.on)
+    while p.turns[at] != clock { at += 1 }
+    let count = p.turns.len() - at - 1
+    p.turns.copy_within(at, at + 1, count)
+    p.turns.truncate(at + count)
+}
+
+fn Passage.remove_empty_clocks(mut p: Passage) {
+    if p.turns.is_empty() { return }
+    p.measure_longest()
+    let i: u64 = 0
+    while i < p.turns.len() {
+        let id = p.turns[i]
+        if p.useless(p.clocks[id]) { p.stop_clock(id) } else { i += 1 }
+    }
+}
+
+fn Passage.count_semitones(p: Passage, last: (u64, i64), next: (u64, i64), mut counts: [u64; 12]) {
+    if last.0 == NONE { return }
+    let s = p.strikes[last.0]
+    let t = p.strikes[next.0]
+    for i in s.first..s.first + s.count {
+        if p.tones[i].off != last.1 { continue }
+        for j in t.first..t.first + t.count {
+            if p.tones[j].off != next.1 { continue }
+            let a = p.tones[i].pitch.to_i32()
+            let b = p.tones[j].pitch.to_i32()
+            if (a - b).abs() == 1 { counts[(std.num.min(a, b) % 12).to_u64()] += 1 }
+        }
+    }
+}
+
+// MidiKey::findKey compares each chord with the next in the list, where
+// splitUnequalChords has put the shorter tones of all chords of one time
+// after the longest tones of each.
+fn Passage.semitones(p: Passage) -> [u64; 12] {
+    let counts: [u64; 12] = [0; 12]
+    let last = (NONE, 0i64)
+    let shorter: Vec<(u64, i64)> = []
+    let i: u64 = 0
+    while i < p.order.len() {
+        let on = p.strikes[p.order[i]].on
+        shorter.clear()
+        while i < p.order.len() && p.strikes[p.order[i]].on == on {
+            let id = p.order[i]
+            let s = p.strikes[id]
+            let longest = p.latest_release(s)
+            p.count_semitones(last, (id, longest), mut counts)
+            last = (id, longest)
+            let first = shorter.len()
+            for j in s.first..s.first + s.count {
+                let off = p.tones[j].off
+                if off == longest || (for k in first..shorter.len() { if shorter[k].1 == off { break true } } else { false }) { continue }
+                shorter.push((id, off))
+                let k = shorter.len() - 1
+                while k > first && shorter[k - 1].1 > off { shorter[k] = shorter[k - 1]; k -= 1 }
+                shorter[k] = (id, off)
+            }
+            i += 1
+        }
+        for next in shorter { p.count_semitones(last, next, mut counts); last = next }
+    }
+    counts
+}
+
+// quantizeAllTracks and the rest of convertMidi for one staff.
+fn Passage.write(mut p: Passage) -> Notation fails { Error } {
+    p.collect()
+    p.quantize_chords()?
+    p.remove_empty_clocks()
+    p.remove_overlaps()
+    p.merge()
+    if p.simplify { p.simplify_lengths() }
+    if !p.drums && p.voices > 1 && p.separate_voices()? && p.simplify { p.simplify_lengths() }
+    let out = Notation { notes: Vec.with_capacity(p.tones.len()), tuplets: Vec.with_capacity(p.turns.len()), semitones: p.semitones() }
+    for id in p.order {
+        let s = p.strikes[id]
+        let on = to_tick(s.on)
+        for i in s.first..s.first + s.count {
+            let t = p.tones[i]
+            // splitUnequalChords: tones of one length make one chord.
+            let staccato = for j in s.first..s.first + s.count { if p.tones[j].staccato && p.tones[j].off == t.off { break true } } else { false }
+            let attack = Attack { on, off: to_tick(t.off), pitch: t.pitch, velocity: t.velocity }
+            out.end = std.num.max(out.end, attack.off)
+            out.notes.push(Written { attack, original_on: t.source, staccato, voice: s.voice })
+        }
+    }
+    out.notes.sort_by { a, b =>
+        if a.voice != b.voice { a.voice.cmp(b.voice) }
+        else if a.attack.on != b.attack.on { a.attack.on.cmp(b.attack.on) }
+        else { b.attack.pitch.cmp(a.attack.pitch) }
+    }
+    for id in p.turns {
+        let c = p.clocks[id]
+        out.tuplets.push(TupletSpan { start: to_tick(c.on), length: to_tick(c.length), number: c.number, normal: tuplet_limits(c.number).normal, voice: c.voice })
+    }
+    out
+}
+
+priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, options: ImportOptions, human: bool = false) -> Notation fails { Error } {
+    let p = Passage.new(sigs, options, human, false)
+    p.add(notes, groups, 0)
+    p.remove_overlaps()
+    p.find_tuplets()?
+    p.write()?
+}
+
+// findAllTupletsForDrums: a tuplet has the hits of one voice only.
+priv fn drum_notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, kit: ms_score.Drumset, options: ImportOptions, human: bool) -> Notation fails { Error } {
+    let p = Passage.new(sigs, options, human, true)
+    let hits: Vec<Attack> = []
+    let chords: Vec<Group> = []
+    for voice in 0..2 {
+        hits.clear()
+        chords.clear()
+        for g in groups {
+            let first = hits.len()
+            for j in g.first..g.end {
+                let pitch = notes[j].pitch
+                let lower = kit.has(pitch.to_i32()) && kit.drums[pitch.to_u64()].voice == 1
+                if lower == (voice == 1) { hits.push(notes[j]) }
+            }
+            if hits.len() > first { chords.push(Group { on: g.on, first, end: hits.len(), shortest: 0, longest: 0 }) }
+        }
+        let q = Passage.new(sigs, options, human, true)
+        q.add(hits, chords, voice)
+        q.remove_overlaps()
+        q.find_tuplets()?
+        let tones = p.tones.len()
+        let clocks = p.clocks.len()
+        for t in mut q.tones {
+            if t.tuplet != NONE { t.tuplet += clocks }
+            p.tones.push(t)
+        }
+        for id in q.turns { q.clocks[id].voice = voice }
+        for c in q.clocks { p.clocks.push(c) }
+        for id in q.turns { p.turns.push(id + clocks) }
+        for id in q.order {
+            let s = q.strikes[id]
+            s.first += tones
+            s.voice = voice
+            if s.tuplet != NONE { s.tuplet += clocks }
+            p.order.push(p.strikes.len())
+            p.strikes.push(s)
+        }
+        p.widest = std.num.max(p.widest, q.widest)
+    }
+    let strikes = p.strikes.view_of()
+    p.order.sort_by { a, b => strikes[a].on.cmp(strikes[b].on) }
+    let clocks = p.clocks.view_of()
+    p.turns.sort_by { a, b => clocks[a].on.cmp(clocks[b].on) }
+    p.write()?
+}

@@ -1,201 +1,585 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace ms_midi
 
-// importmidi_tuplet_detect.cpp. Evaluate candidates in units of 1/N ticks:
-// sevenths/ninths stay exact even when division is not a multiple of N.
-pub struct TupletFit {
-    start: i64
+// importmidi_tuplet_detect.cpp and importmidi_tuplet.cpp.
+
+// TupletLimits: the least number of chords for a tuplet, for one in a
+// further voice, for one with staccato notes and for one that a person
+// played.
+@derive(Copy)
+priv struct TupletLimits {
+    normal: i32
+    least: u64
+    beside: u64
+    staccato: u64
+    human: u64
+}
+
+priv fn tuplet_limits(number: i64) -> TupletLimits {
+    match number {
+        2 => TupletLimits { normal: 3, least: 1, beside: 2, staccato: 2, human: 2 }
+        3 => TupletLimits { normal: 2, least: 1, beside: 3, staccato: 3, human: 2 }
+        4 => TupletLimits { normal: 3, least: 3, beside: 4, staccato: 3, human: 3 }
+        5 => TupletLimits { normal: 4, least: 3, beside: 4, staccato: 4, human: 4 }
+        7 => TupletLimits { normal: 8, least: 4, beside: 6, staccato: 5, human: 6 }
+        _ => TupletLimits { normal: 8, least: 6, beside: 7, staccato: 7, human: 8 }
+    }
+}
+
+// TupletInfo: a possible tuplet, before it has a voice.
+struct Fit {
+    id: u64 = 0
+    on: i64
     length: i64
     number: i64
-    first_slot: i64 = 0
+    /// Its chords in time.
     chords: Vec<u64> = []
+    /// Chords with a staccato tone, and the first such tone in each.
+    short: Vec<(u64, u64)> = []
+    /// The subdivision of the first chord.
+    slot: i64 = 0
     error: i64 = 0
     regular_error: i64 = 0
+    rests: i64 = 0
 }
+
+fn Fit.end(f: Fit) -> i64 { f.on + f.length }
 
 @derive(Copy)
 priv struct Candidate {
     chord: u64
     slot: i64
     error: i64
+    gain: i64
     regular_error: i64
 }
 
-@derive(Copy)
-pub struct Quantization {
-    basic: i64
-    minimum: i64
-    human: bool = false
-    duplets: bool = false
-}
-
-// importmidi_tuplet.cpp: minNoteCount and minNoteCountHuman.
-priv fn min_count(number: i64, human: bool) -> u64 {
-    let limits: (u64, u64) = match number {
-        2 => (1, 2)
-        3 => (1, 2)
-        4 => (3, 3)
-        5 => (3, 4)
-        7 => (4, 6)
-        9 => (6, 8)
-        _ => (std.u64.MAX, std.u64.MAX)
-    }
-    if human { limits.1 } else { limits.0 }
-}
-
-priv fn TupletFit.allowed(fit: TupletFit, groups: [Group], human: bool) -> bool {
-    let n = fit.number
-    if fit.chords.len() < min_count(n, human) { return false }
-    // Equal error favors duplets and quadruplets, never odd tuplets.
-    if fit.error > fit.regular_error || (fit.error == fit.regular_error && n != 2 && n != 4) { return false }
-    let half = (fit.length + 2 * n - 1) / (2 * n)
-    if (n == 2 || n == 3) && fit.chords.len() == 1 && fit.first_slot == 0 {
-        // One isolated first chord must sound for about one subdivision.
-        let g = groups[fit.chords[0]]
-        return g.shortest >= half && g.longest <= 3 * fit.length / (2 * n)
-    }
-    for index in fit.chords {
-        if groups[index].longest >= half { return true }
-    }
-    false
-}
-
-priv fn approximate(mut fit: TupletFit, mut candidates: Vec<Candidate>, groups: [Group], notes: [Attack], quant: Quantization) {
-    candidates.clear()
-    fit.chords.clear()
-    fit.error = 0
-    fit.regular_error = 0
-    fit.first_slot = 0
-    let number = fit.number
-    for slot in 0..number {
-        let position = fit.length * slot
-        for i in 0..groups.len() {
-            let offset = groups[i].on - fit.start
-            if offset < -fit.length { continue }
-            if offset >= fit.length { break }
-            let delta = offset * number - position
-            if delta > fit.length / 2 { break }
-            if delta < -(fit.length / 2) { continue }
-            let regular_error = groups[i].on_error(notes, quant.basic, quant.minimum) * number
-            candidates.push(Candidate { chord: i, slot, error: delta.abs(), regular_error })
+// findTupletApproximation, for the chords at the places from..to.
+fn Passage.approximate(p: Passage, mut fit: Fit, from: u64, to: u64) {
+    let step = fit.length / fit.number
+    let candidates: Vec<Candidate> = []
+    for slot in 0..fit.number {
+        let at = fit.on + step * slot
+        for i in from..to {
+            let s = p.strikes[p.order[i]]
+            if s.on < at - step / 2 { continue }
+            if s.on > at + step / 2 { break }
+            let error = (s.on - at).abs()
+            let regular_error = p.on_error(s)
+            candidates.push(Candidate { chord: i, slot, error, gain: error - regular_error, regular_error })
         }
     }
-    // Stable: lower error first; at equal error prefer the greater
-    // improvement over the regular grid, then earlier slots/chords.
-    candidates.sort_by { a, b =>
-        if a.error == b.error { b.regular_error.cmp(a.regular_error) } else { a.error.cmp(b.error) }
-    }
+    candidates.sort_by { a, b => if a.error == b.error { a.gain.cmp(b.gain) } else { a.error.cmp(b.error) } }
     let used: u64 = 0
-    let first = std.u64.MAX
+    let gain: i64 = 0
+    let first = NONE
     for c in candidates {
-        if fit.error + c.error > fit.regular_error + c.regular_error { break }
+        if gain + c.gain > 0 { break }
         let mask: u64 = 1 << c.slot.to_u64()
         if (used & mask) != 0 || fit.chords.contains(c.chord) { continue }
         used |= mask
+        gain += c.gain
         if c.chord < first {
-            fit.first_slot = c.slot
+            fit.slot = c.slot
             first = c.chord
         }
         fit.error += c.error
         fit.regular_error += c.regular_error
         fit.chords.push(c.chord)
     }
+    // A place grows with the time.
     fit.chords.sort()
+    for i in 0..fit.chords.len() { fit.chords[i] = p.order[fit.chords[i]] }
 }
 
-priv fn numbers(compound_beat: bool, duplets: bool) -> Vec<i64> {
-    if !compound_beat { return [3,5,7,9] }
-    if duplets { [2,4] } else { [4] }
-}
-
-/// Find admissible (possibly conflicting) tuplets in one metric division.
-/// `groups` is the sorted range in [start - tolerance, start + length).
-/// Indexes in each fit refer to this slice, not to a copied note list.
-pub fn tuplet_candidates(groups: [Group], notes: [Attack], start: i64, length: i64, compound_beat: bool, quant: Quantization) -> Vec<TupletFit> {
-    let result: Vec<TupletFit> = []
-    if groups.is_empty() { return result }
-    let shortest = quant.basic
-    for g in groups { shortest = std.num.min(shortest, g.shortest) }
-    let regular = quant_for_length(shortest, quant.basic, quant.minimum)
-    let scratch: Vec<Candidate> = []
-    let fit = TupletFit { start, length, number: 0 }
-    for n in numbers(compound_beat, quant.duplets) {
-        if length < regular * n { break }
-        fit.number = n
-        approximate(mut fit, mut scratch, groups, notes, quant)
-        if fit.allowed(groups, quant.human) {
-            result.push(std.mem.replace(mut fit, TupletFit { start, length, number: 0 }))
+// haveChordsInTheMiddleBetweenTupletChords.
+fn Passage.between_slots(p: Passage, fit: Fit, from: u64, to: u64) -> bool {
+    let step = fit.length / fit.number
+    for i in from..to {
+        if fit.chords.contains(p.order[i]) { continue }
+        for slot in 0..fit.number {
+            let middle = fit.on + step * slot + step / 2
+            if (middle - p.strikes[p.order[i]].on).abs() < step / 2 { return true }
         }
     }
-    result
+    false
+}
+
+fn Passage.find_staccato(p: Passage, mut fit: Fit) {
+    if fit.chords.len() < tuplet_limits(fit.number).staccato { return }
+    for id in fit.chords {
+        let s = p.strikes[id]
+        for i in 0..s.count {
+            if p.tones[s.first + i].off - s.on < fit.length / fit.number / 2 { fit.short.push((id, i)); break }
+        }
+    }
+}
+
+// findSumLengthOfRests.
+fn Passage.rests_in(p: Passage, fit: Fit, bar: i64) -> i64 {
+    let sum: i64 = 0
+    let at = fit.on
+    for id in fit.chords {
+        let s = p.strikes[id]
+        let on = tuplet_on(s.on, fit.length, fit.number, bar)
+        if at < on { sum += on - at }
+        let short = for x in fit.short { if x.0 == id { break x.1 } } else { NONE }
+        let last: i64 = 0
+        for i in 0..s.count {
+            last = std.num.max(last, if i == short { on + fit.length / fit.number } else { p.tones[s.first + i].off })
+        }
+        at = tuplet_off(s.on, last, fit.length, fit.number, bar).0
+        if at >= fit.end() { return sum }
+    }
+    sum + fit.end() - at
+}
+
+// isTupletAllowed.
+fn Passage.allowed(p: Passage, fit: Fit) -> bool {
+    let n = fit.number
+    let limits = tuplet_limits(n)
+    let step = fit.length / n
+    if (n == 2 || n == 3) && fit.chords.len() == 1 && fit.slot == 0 {
+        // One isolated first chord must sound for about one subdivision.
+        let s = p.strikes[fit.chords[0]]
+        for i in s.first..s.first + s.count { if (p.tones[i].off - s.on - step).abs() > step / 2 { return false } }
+    }
+    if fit.chords.len() < (if p.quant.human { limits.human } else { limits.least }) { return false }
+    // Equal error favors duplets and quadruplets, never odd tuplets.
+    if fit.error > fit.regular_error || (fit.error == fit.regular_error && n != 2 && n != 4) { return false }
+    for id in fit.chords {
+        let s = p.strikes[id]
+        if p.latest_release(s) - s.on >= step / 2 { return true }
+    }
+    false
+}
+
+// findQuantForRange.
+fn Passage.range_grid(p: Passage, from: u64, to: u64) -> i64 {
+    let least = ms_score.DIVISION.to_i64() * TICK
+    let grid = least
+    for i in from..to {
+        let s = p.strikes[p.order[i]]
+        least = std.num.min(least, p.earliest_release(s) - s.on)
+    }
+    while grid > SHORTEST && grid > least { grid /= 2 }
+    quant_for_length(grid, p.quant.basic, SHORTEST)
+}
+
+// isNextBarOwnershipOk: of the next bar, only one chord that is early.
+fn Passage.owns(p: Passage, from: u64, to: u64, bar: i32) -> bool {
+    if to <= from { return false }
+    if p.strikes[p.order[to - 1]].bar == bar { return true }
+    let later: u64 = 0
+    for i in from..to { if p.strikes[p.order[i]].bar > bar { later += 1 } }
+    later == 1
+}
+
+// detectTuplets, for the chords at the places from..to of a bar.
+fn Passage.detect(p: Passage, from: u64, to: u64, bar: i32) -> Vec<Fit> {
+    let fits: Vec<Fit> = []
+    let origin = p.bar_start(bar)
+    let sig = p.sig_at(origin)
+    let metric = metric_in(sig, TICK, [])
+    let beat = import_beat(sig) * TICK
+    let whole = metric.compound || sig.num == 5 || sig.num == 7
+    let threes: [i64; 4] = [3, 5, 7, 9]
+    let four: [i64; 1] = [4]
+    for level in 0..metric.count {
+        let length = metric.steps[level]
+        if length <= 0 || whole && length > beat { continue }
+        let numbers = if metric.compound && length == beat { four[0..1] } else { threes[0..4] }
+        for i in 0..metric.steps[0] / length {
+            let on = origin + length * i
+            let first = std.num.max(from, p.lower(std.num.max(origin, on - p.quant.basic / 2)))
+            if first >= to || p.strikes[p.order[first]].on >= on + length { continue }
+            let last = p.lower(on + length)
+            if !p.owns(first, last, bar) { continue }
+            let grid = p.range_grid(first, last)
+            for number in numbers {
+                if length / number < grid { continue }
+                let fit = Fit { on, length, number }
+                p.approximate(mut fit, first, last)
+                if fit.chords.is_empty() || !p.allowed(fit) { continue }
+                if p.simplify && !p.between_slots(fit, first, last) { p.find_staccato(mut fit) }
+                fit.rests = p.rests_in(fit, origin)
+                fit.id = fits.len()
+                fits.push(fit)
+            }
+        }
+    }
+    fits
+}
+
+// findOnTimeBetweenChords: the rounded attack, on a grid so fine that the
+// chords of a voice stay in order.
+fn Passage.ordered_on(p: Passage, strike: u64, origin: i64) -> i64 {
+    let s = p.strikes[strike]
+    if s.on < origin { return origin }
+    let reach = 2 * p.quant.basic
+    let place = p.place(strike)
+    let before = NONE
+    let i = place
+    while i > 0 {
+        i -= 1
+        let t = p.strikes[p.order[i]]
+        if t.on < s.on && t.voice == s.voice { before = p.order[i]; break }
+        if t.on < s.on - reach { break }
+    }
+    let after = NONE
+    i = place + 1
+    while i < p.order.len() && p.strikes[p.order[i]].on < s.on + reach {
+        let t = p.strikes[p.order[i]]
+        if t.on != s.on && t.voice == s.voice { after = p.order[i]; break }
+        i += 1
+    }
+    let basic = p.quant.basic
+    loop {
+        let on = p.earliest_on(s, basic)
+        if basic < 2 * SHORTEST { return on }
+        let early = before != NONE && on < p.earliest_on(p.strikes[before], basic)
+        if early { basic /= 2 }
+        else if after != NONE && on > p.earliest_on(p.strikes[after], basic) { basic /= 2 }
+        else { return on }
+    }
+}
+
+// findMinQuantizedOnTime.
+fn Passage.earliest_on(p: Passage, s: PlayedChord, basic: i64) -> i64 {
+    let on = std.i64.MAX
+    for i in s.first..s.first + s.count { on = std.num.min(on, quantize(s.on, quant_for_length(p.tones[i].off - s.on, basic, SHORTEST))) }
+    on
+}
+
+// chordInterval.
+fn Passage.interval(p: Passage, strike: u64, origin: i64) -> (i64, i64) {
+    let s = p.strikes[strike]
+    let on = p.ordered_on(strike, origin)
+    let off = std.num.max(on, p.latest_regular_off(s))
+    if off == on { off += quant_for_length(p.earliest_release(s) - s.on, p.quant.basic, SHORTEST) }
+    (on, off)
+}
+
+// tupletInterval.
+fn Passage.fit_end(p: Passage, fit: Fit) -> i64 {
+    let end = fit.end()
+    for id in fit.chords { end = std.num.max(end, p.latest_regular_off(p.strikes[id])) }
+    end
+}
+
+// addChordsBetweenTupletNotes: chords that are nearer to half subdivisions
+// than to the regular grid.
+fn Passage.add_between(p: Passage, mut fits: Vec<Fit>, mut others: Vec<u64>, origin: i64) {
+    for f in 0..fits.len() {
+        let (on, length, number) = (fits[f].on, fits[f].length, fits[f].number)
+        let kept: u64 = 0
+        for k in 0..others.len() {
+            let id = others[k]
+            let s = p.strikes[id]
+            if s.on > on {
+                let (from, to) = p.interval(id, origin)
+                if to > on && from < on + length {
+                    let error = (s.on - tuplet_on(s.on, length, number, origin)).abs()
+                    let regular = p.on_error(s)
+                    let off = p.latest_release(s)
+                    if off < on + length {
+                        error += (off - tuplet_off(s.on, off, length, number, origin).0).abs()
+                        regular += (off - p.regular_off(s, off)).abs()
+                    }
+                    if error < regular {
+                        let at = fits[f].chords.len()
+                        fits[f].chords.push(id)
+                        while at > 0 && p.strikes[fits[f].chords[at - 1]].on > s.on {
+                            fits[f].chords[at] = fits[f].chords[at - 1]
+                            at -= 1
+                        }
+                        fits[f].chords[at] = id
+                        continue
+                    }
+                }
+            }
+            others[kept] = id
+            kept += 1
+        }
+        others.truncate(kept)
+    }
+}
+
+fn Passage.fit_pitch(p: Passage, fit: Fit) -> i64 {
+    let sum: i64 = 0
+    let n: i64 = 0
+    for id in fit.chords {
+        let s = p.strikes[id]
+        for i in s.first..s.first + s.count { sum += p.tones[i].pitch.to_i64(); n += 1 }
+    }
+    (2 * sum + n) / (2 * n)
+}
+
+// splitFirstTupletChords: tuplets that begin with the same chord each take
+// a note of it, the higher ones the higher notes.
+fn Passage.split_first(mut p: Passage, mut fits: Vec<Fit>) fails { Error } {
+    for now in 0..fits.len() {
+        if fits[now].slot != 0 { continue }
+        let match_ = NONE
+        for i in 0..now { if fits[i].slot == 0 && fits[i].chords[0] == fits[now].chords[0] { match_ = i } }
+        if match_ == NONE { continue }
+        let old = fits[now].chords[0]
+        let s = p.strikes[old]
+        p.strikes[old].first += 1
+        p.strikes[old].count -= 1
+        s.count = 1
+        p.strikes.push(s)
+        fits[match_].chords[0] = p.strikes.len() - 1
+        p.enter(p.strikes.len() - 1)?
+    }
+}
+
+// minimizeOffTimeError: notes of a first chord whose release is no nearer
+// to the tuplet than to the regular grid leave the tuplet.
+fn Passage.free_long_notes(mut p: Passage, mut fits: Vec<Fit>, mut others: Vec<u64>, origin: i64) fails { Error } {
+    let out: Vec<PlayedTone> = []
+    let kept: Vec<PlayedTone> = []
+    let f: u64 = 0
+    while f < fits.len() {
+        if fits[f].slot != 0 { f += 1; continue }
+        let id = fits[f].chords[0]
+        let s = p.strikes[id]
+        let on = std.num.max(origin, s.on)
+        let (length, number) = (fits[f].length, fits[f].number)
+        let single = fits[f].chords.len() == 1
+        out.clear()
+        kept.clear()
+        for i in s.first..s.first + s.count {
+            let t = p.tones[i]
+            let long = t.off - on
+            if long <= length && long > length / number && (single || s.count > out.len() + 1) {
+                let error = (t.off - tuplet_off(on, t.off, length, number, origin).0).abs()
+                if error >= (t.off - p.regular_off(s, t.off)).abs() { out.push(t); continue }
+            }
+            kept.push(t)
+        }
+        if out.is_empty() { f += 1; continue }
+        for i in 0..out.len() { p.tones[s.first + i] = out[i] }
+        for i in 0..kept.len() { p.tones[s.first + out.len() + i] = kept[i] }
+        others.push(id)
+        if !kept.is_empty() {
+            let part = p.cut(id, out.len())
+            p.enter(part)?
+            fits[f].chords[0] = part
+        } else if single {
+            fits.remove(f) catch { std.NotFound => fail .InvalidTime }
+            continue
+        } else { fits[f].chords.remove(0) catch { std.NotFound => fail .InvalidTime } }
+        f += 1
+    }
+}
+
+// findTuplets, for the chords at the places from..to of one bar.
+fn Passage.tuplets_in(mut p: Passage, from: u64, to: u64) -> bool fails { Error } {
+    let bar = p.strikes[p.order[from]].bar
+    let origin = p.bar_start(bar)
+    let fits = p.detect(from, to, bar)
+    if fits.is_empty() { return false }
+    p.filter(mut fits)
+    if p.simplify {
+        for fit in fits { for x in fit.short { p.tones[p.strikes[x.0].first + x.1].staccato = true } }
+    }
+    let others: Vec<u64> = []
+    for i in from..to {
+        let id = p.order[i]
+        if !(for fit in fits { if fit.chords.contains(id) { break true } } else { false }) { others.push(id) }
+    }
+    p.add_between(mut fits, mut others, origin)
+    for i in from..to {
+        let s = p.strikes[p.order[i]]
+        for j in s.first + 1..s.first + s.count {
+            let t = p.tones[j]
+            let k = j
+            while k > s.first && p.tones[k - 1].pitch < t.pitch { p.tones[k] = p.tones[k - 1]; k -= 1 }
+            p.tones[k] = t
+        }
+    }
+    fits.sort_by { a, b => p.fit_pitch(b).cmp(p.fit_pitch(a)) }
+    if p.tuplet_voices() > 1 {
+        p.split_first(mut fits)?
+        p.free_long_notes(mut fits, mut others, origin)?
+    }
+    if p.simplify {
+        for id in others {
+            let s = p.strikes[id]
+            for i in s.first..s.first + s.count { p.tones[i].staccato = false }
+        }
+    }
+    let ties = p.back_ties(fits, bar)
+    p.assign_voices(mut fits, mut others, mut ties, bar)
+    // addTupletEvents
+    for fit in fits {
+        let clock = p.start_clock(Clock { on: fit.on, length: fit.length, number: fit.number, voice: p.strikes[fit.chords[0]].voice })?
+        for id in fit.chords {
+            p.strikes[id].tuplet = clock
+            let s = p.strikes[id]
+            for i in s.first..s.first + s.count { if p.tones[i].off <= fit.end() { p.tones[i].tuplet = clock } }
+            p.strikes[id].bar = std.num.min(s.bar, bar)
+        }
+        for tie in ties {
+            if tie.fit != fit.id { continue }
+            let s = p.strikes[tie.chord]
+            for i in tie.tones { p.tones[s.first + i].tuplet = clock }
+            break
+        }
+    }
+    for id in others { p.strikes[id].bar = std.num.min(p.strikes[id].bar, bar) }
+    !fits.is_empty()
+}
+
+// findAllTuplets.
+fn Passage.find_tuplets(mut p: Passage) fails { Error } {
+    if p.order.is_empty() { return }
+    p.set_bars()
+    let from: u64 = 0
+    while from < p.order.len() {
+        let bar = p.strikes[p.order[from]].bar
+        let to = from + 1
+        while to < p.order.len() && p.strikes[p.order[to]].bar <= bar { to += 1 }
+        // The search splits chords, so that `to` moves.
+        let next = if to < p.order.len() { p.order[to] } else { NONE }
+        let found = p.tuplets_in(from, to)?
+        to = if next == NONE { p.order.len() } else { p.place(next) }
+        // A tuplet can take chords from the next bar.
+        if found { while to < p.order.len() && p.strikes[p.order[to]].bar == bar { to += 1 } }
+        from = to
+    }
+    // setAllTupletOffTimes: releases in a tuplet of a later bar.
+    for id in p.order {
+        let s = p.strikes[id]
+        let end = p.bar_start(s.bar + 1)
+        for i in s.first..s.first + s.count {
+            if p.tones[i].tuplet == NONE && p.tones[i].off > end { p.tones[i].tuplet = p.clock_at(s.voice, p.tones[i].off) }
+        }
+    }
+}
+
+// findTupletContainingTime.
+fn Passage.clock_at(p: Passage, voice: u64, time: i64) -> u64 {
+    let i = p.turn(time)
+    while i > 0 {
+        i -= 1
+        let c = p.clocks[p.turns[i]]
+        if c.on + p.widest <= time { break }
+        if c.voice == voice && c.end() > time { return p.turns[i] }
+    }
+    NONE
+}
+
+priv fn passage_of(mut notes: Vec<Attack>, human: bool = false) -> Passage fails { Error } {
+    let groups = grouped_notes(mut notes)?
+    let p = Passage.new(ms_score.SigMap {}, ImportOptions {}, human, false)
+    p.add(notes, groups, 0)
+    p.set_bars()
+    p
 }
 
 test "MidiImportTests findTupletNumbers" {
-    let simple: Vec<i64> = [3,5,7,9]
-    let compound: Vec<i64> = [4]
-    assert numbers(false, false) == simple
-    assert numbers(true, false) == compound
-    assert numbers(true, true)[0] == 2
+    // Every kind for a beat of 4/4, and only quadruplets for one of 6/8.
+    for (num, den, length, numbers) in [(4i32, 4i32, 480i64, [3i64, 5, 7, 9]), (6, 8, 720, [4i64, 4, 4, 4])] {
+        for n in numbers {
+            let notes: Vec<Attack> = []
+            for i in 0..n { notes.push(Attack { on: length * i / n, off: length * (i + 1) / n, pitch: 60, velocity: 80 }) }
+            let p = passage_of(mut notes)?
+            p.sigs.events[0].sig = ms_score.Fraction.new(num, den)
+            p.sigs.events[0].nominal = p.sigs.events[0].sig
+            p.set_bars()
+            let fits = p.detect(0, p.order.len(), 0)
+            let exact = for f in fits { if f.number == n && f.length == length * TICK && f.chords.len().to_i64() == n { break true } } else { false }
+            assert exact
+            for f in fits { if f.length == length * TICK { assert (for n in numbers { if n == f.number { break true } } else { false }) } }
+        }
+    }
 }
 
 test "MidiImportTests findTupletApproximation" {
     let times: [i64; 8] = [0,160,320,480,1480,2000,3201,4000]
     let notes: Vec<Attack> = []
-    for i in 0..7 {
-        notes.push(Attack { on: times[i], off: times[i+1], pitch: 60, velocity: 80 })
+    for i in 0..7 { notes.push(Attack { on: times[i], off: times[i + 1], pitch: 60, velocity: 80 }) }
+    let p = passage_of(mut notes)?
+    for (on, chords, error, regular) in [(0i64, 3u64, 0i64, 80i64), (960, 0, 0, 0), (1440, 1, 40, 40)] {
+        let fit = Fit { on: on * TICK, length: 480 * TICK, number: 3 }
+        p.approximate(mut fit, 0, p.order.len())
+        assert fit.chords.len() == chords && fit.error == error * TICK && fit.regular_error == regular * TICK
+        for id in fit.chords { assert p.strikes[id].on >= on * TICK && p.strikes[id].on < (on + 480) * TICK }
     }
-    let quant = Quantization { basic: 120, minimum: 15 }
-    let groups = collect_chords(mut notes, quant.minimum, .Initial)
-    let fit = TupletFit { start: 0, length: 480, number: 3 }
-    let scratch: Vec<Candidate> = []
-    approximate(mut fit, mut scratch, groups, notes, quant)
-    assert fit.chords.len() == 3
-    assert fit.error == 0 && fit.regular_error == 80 * fit.number
-    for i in 0..3 { assert fit.chords[i] == i }
-    assert fit.allowed(groups, false)
-    fit.start = 960
-    approximate(mut fit, mut scratch, groups, notes, quant)
-    assert fit.chords.is_empty()
-    fit.start = 1440
-    approximate(mut fit, mut scratch, groups, notes, quant)
-    assert fit.chords.len() == 1 && fit.chords[0] == 4
-    assert fit.error == 40 * fit.number && fit.regular_error == 40 * fit.number
-    assert !fit.allowed(groups, false)
-    let matches = tuplet_candidates(groups[0..3], notes, 0, 480, false, quant)
-    assert matches.len() == 1 && matches[0].number == 3
 }
 
-test "MidiImportTests isTupletAllowed: lone notes, subdivisions and error ties" {
-    let groups: Vec<Group> = []
-    for i in 0..10 {
-        groups.push(Group { on: i.to_i64() * 160, first: i, end: i + 1, shortest: 160, longest: 160 })
-    }
-    let single: [i64; 3] = [2,3,5]
-    for n in single {
-        for pos in 0..2 {
-            let fit = TupletFit { start: 0, length: 480, number: n, chords: [0], first_slot: pos.to_i64(), regular_error: 1 }
-            for len in [480 / n, 960 / n, 480] {
-                groups[0].shortest = len
-                groups[0].longest = len
-                assert fit.allowed(groups, false) == (n != 5 && (pos == 1 || len == 480 / n))
+test "MidiImportTests isTupletAllowed" {
+    let notes: Vec<Attack> = []
+    for i in 0..10 { notes.push(Attack { on: i.to_i64() * 160, off: i.to_i64() * 160 + 160, pitch: 60, velocity: 80 }) }
+    let p = passage_of(mut notes)?
+    let first = p.strikes[p.order[0]].first
+    // A lone note at the start of a tuplet has to last for a subdivision.
+    for n in [2i64, 3, 5] {
+        for slot in 0..2 {
+            for part in [1i64, 2, n] {
+                p.tones[first].off = 480 * TICK * part / n
+                let fit = Fit { on: 0, length: 480 * TICK, number: n, chords: [p.order[0]], slot: slot.to_i64(), regular_error: 1 }
+                assert p.allowed(fit) == (n != 5 && (slot == 1 || part == 1))
             }
         }
     }
-    let limits: [(i64,u64); 6] = [(2,1),(3,1),(4,3),(5,3),(7,4),(9,6)]
-    for pair in limits {
-        let n = pair.0
-        let fit = TupletFit { start: 0, length: 480, number: n, regular_error: 5 }
-        groups[0].shortest = 480 / n
-        groups[0].longest = 480 / n
+    let limits: [(i64, u64, u64); 6] = [(2, 1, 2), (3, 1, 2), (4, 3, 3), (5, 3, 4), (7, 4, 6), (9, 6, 8)]
+    for (n, least, human) in limits {
+        p.tones[first].off = 480 * TICK / n
+        let fit = Fit { on: 0, length: 480 * TICK, number: n, regular_error: 5 }
         for i in 0..(n + 1).to_u64() {
-            fit.chords.push(i)
-            assert fit.allowed(groups, false) == (i + 1 >= pair.1)
+            fit.chords.push(p.order[i])
+            assert p.allowed(fit) == (i + 1 >= least)
+            p.quant.human = true
+            assert p.allowed(fit) == (i + 1 >= human)
+            p.quant.human = false
         }
-        fit.error = 4
-        assert fit.allowed(groups, false)
-        fit.error = 5
-        assert fit.allowed(groups, false) == (n == 2 || n == 4)
-        fit.error = 6
-        assert !fit.allowed(groups, false)
+        for (error, better) in [(4i64, true), (5, n == 2 || n == 4), (6, false)] {
+            fit.error = error
+            assert p.allowed(fit) == better
+        }
     }
+}
+
+test "MidiImportTests separateTupletVoices" {
+    // Three tuplets with one first chord: each gets a note of it.
+    let notes = attacks([0,0,0], [160,160,160])
+    for i in 0..3 { notes[i].pitch = [76u8,71,67][i] }
+    for (n, length, pitches) in [(3i64, 480i64, [74u8,77,0,0,0,0]), (5, 480, [60u8,62,58,60,0,0]), (7, 960, [50u8,52,48,51,47,47])] {
+        for i in 1..n { notes.push(Attack { on: length * i / n, off: length * (i + 1) / n, pitch: pitches[(i - 1).to_u64()], velocity: 80 }) }
+    }
+    notes.sort_by { a, b => a.on.cmp(b.on) }
+    let p = Passage.new(ms_score.SigMap {}, ImportOptions {}, false, false)
+    let groups: Vec<Group> = [Group { on: 0, first: 0, end: 3, shortest: 0, longest: 0 }]
+    for i in 3..notes.len() { groups.push(Group { on: notes[i].on, first: i, end: i + 1, shortest: 0, longest: 0 }) }
+    p.add(notes, groups, 0)
+    assert p.order.len() == 13
+    let fits: Vec<Fit> = []
+    for (n, length) in [(3i64, 480i64), (5, 480), (7, 960)] {
+        let fit = Fit { on: 0, length: length * TICK, number: n, chords: [p.order[0]] }
+        for id in p.order { if p.strikes[id].on > 0 && p.strikes[id].on * n % fit.length == 0 { fit.chords.push(id) } }
+        fits.push(move fit)
+    }
+    p.split_first(mut fits)?
+    assert p.order.len() == 15
+    for i in 0..3 {
+        let s = p.strikes[fits[i].chords[0]]
+        assert s.count == 1 && p.tones[s.first].pitch == [76u8,71,67][i]
+    }
+}
+
+test "MidiImportTests findLongestUncommonGroup" {
+    let p = Passage.new(ms_score.SigMap {}, ImportOptions {}, false, false)
+    let fits: Vec<Fit> = []
+    // In eighths of a bar.
+    for (on, length) in [(5i64, 1i64), (6, 1), (7, 1), (4, 2), (6, 2), (4, 4), (0, 8)] {
+        fits.push(Fit { on: on * 240 * TICK, length: length * 240 * TICK, number: 3 })
+    }
+    let set = p.apart(fits)
+    assert set == 0b0111 || set == 0b1110
+    let nested: Vec<Fit> = []
+    for (on, length) in [(5i64, 1i64), (4, 4), (0, 8)] { nested.push(Fit { on: on * 240 * TICK, length: length * 240 * TICK, number: 3 }) }
+    assert p.apart(nested).popcount() == 1
 }

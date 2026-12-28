@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_midi
+
+// importmidi_tuplet_voice.cpp.
+
+// TiedTuplet: a chord before a tuplet with tones that end in it.
+struct BackTie {
+    fit: u64
+    chord: u64
+    /// The voice, once known.
+    voice: Option<u64> = .None
+    tones: Vec<u64> = []
+    live: bool = true
+}
+
+// findTiedNotes.
+fn Passage.tied_tones(p: Passage, fit: Fit, chord: u64, origin: i64) -> Vec<u64> {
+    let tied: Vec<u64> = []
+    let s = p.strikes[chord]
+    let last: i64 = 0
+    for i in s.first..s.first + s.count {
+        if p.tones[i].off <= origin { continue }
+        last = std.num.max(last, tuplet_off(s.on, p.tones[i].off, fit.length, fit.number, origin).0)
+    }
+    if last > tuplet_on(p.strikes[fit.chords[0]].on, fit.length, fit.number, origin) { return tied }
+    if p.ordered_on(chord, origin) >= fit.on { return tied }
+    for i in 0..s.count {
+        let off = p.tones[s.first + i].off
+        let end = tuplet_off(s.on, off, fit.length, fit.number, origin).0
+        if end < origin || end <= fit.on { continue }
+        if (off - end).abs() <= (off - p.regular_off(s, off)).abs() { tied.push(i) }
+    }
+    tied
+}
+
+// findBackTiedTuplets.
+fn Passage.back_ties(p: Passage, fits: [Fit], bar: i32) -> Vec<BackTie> {
+    let ties: Vec<BackTie> = []
+    let origin = p.bar_start(bar)
+    let earliest = std.num.max(0, origin - (p.bar_start(bar + 1) - origin))
+    let busy: Vec<Busy> = []
+    for f in 0..fits.len() {
+        let (on, length) = (fits[f].on, fits[f].length)
+        let i = p.place(fits[f].chords[0])
+        while i > 0 && p.strikes[p.order[i]].on >= earliest {
+            i -= 1
+            let id = p.order[i]
+            let owner = for k in 0..fits.len() { if fits[k].chords.contains(id) { break k } } else { NONE }
+            // areTupletsIntersect, which measures both from one start.
+            if owner != NONE && fits[owner].end() > on && length > 0 { continue }
+            let voice = if p.strikes[id].bar < bar { p.strikes[id].voice } else { NONE }
+            if voice != NONE && is_busy(busy, voice, on, on + length) { continue }
+            let tones = p.tied_tones(fits[f], id, origin)
+            if tones.is_empty() { continue }
+            // One tie for a chord, one from a tuplet and one from all the
+            // chords outside the tuplets.
+            let used = for t in ties {
+                let other = for k in 0..fits.len() { if fits[k].chords.contains(t.chord) { break k } } else { NONE }
+                if t.chord == id || other == owner { break true }
+            } else { false }
+            if used { continue }
+            ties.push(BackTie { fit: fits[f].id, chord: id, voice: if voice == NONE { .None } else { .Some(voice) }, tones })
+            busy.push(Busy { voice, on, off: on + length })
+            break
+        }
+    }
+    ties
+}
+
+struct Voicing {
+    /// By tuplet: does it still need a voice?
+    pending: Vec<bool> = []
+    /// Chords outside the tuplets that already have one.
+    settled: Vec<u64> = []
+    /// Where tuplets and tied chords sound, and where tuplets with a back
+    /// tie do.
+    busy: Vec<Busy> = []
+    back: Vec<Busy> = []
+}
+
+fn Passage.set_voice(mut p: Passage, fit: Fit, voice: u64) { for id in fit.chords { p.strikes[id].voice = voice } }
+
+// setBackTiedVoices. MuseScore drops every tie from a chord of an earlier
+// bar, whose voice is known: it finds the tuplet's own time busy.
+fn Passage.tie_voices(mut p: Passage, mut v: Voicing, fits: [Fit], others: Vec<u64>, mut ties: Vec<BackTie>, origin: i64) {
+    for i in 0..ties.len() {
+        if ties[i].voice is .Some(voice) {
+            let f = fit_of(fits, ties[i].fit)
+            v.back.push(Busy { voice, on: fits[f].on, off: fits[f].end() })
+            ties[i].live = false
+        }
+    }
+    let limit = p.tuplet_voices()
+    for i in 0..ties.len() {
+        let f = fit_of(fits, ties[i].fit)
+        if !ties[i].live || !v.pending[f] { continue }
+        let chord = ties[i].chord
+        let (on, off) = (fits[f].on, fits[f].end())
+        let outside = others.contains(chord) && !v.settled.contains(chord)
+        let (from, to) = if outside { p.interval(chord, origin) } else { (0i64, 0i64) }
+        let known = ties[i].voice
+        let first = known ?? 0
+        let last = if known is .Some(x) { x + 1 } else { limit }
+        let voice = for x in first..last {
+            if !is_busy(v.back, x, on, off) && !(outside && is_busy(v.back, x, from, to)) { break x }
+        } else { NONE }
+        if voice == NONE {
+            // eraseBackTiedTuplet: also the ties from this tuplet.
+            ties[i].live = false
+            for j in 0..ties.len() { if fits[f].chords.contains(ties[j].chord) { ties[j].live = false } }
+            continue
+        }
+        ties[i].voice = .Some(voice)
+        // setVoiceOfConnectedBackTied
+        for id in fits[f].chords {
+            for j in i + 1..ties.len() {
+                if ties[j].live && ties[j].chord == id && ties[j].voice.is_none() && v.pending[fit_of(fits, ties[j].fit)] {
+                    ties[j].voice = .Some(voice)
+                    break
+                }
+            }
+        }
+        p.set_voice(fits[f], voice)
+        v.back.push(Busy { voice, on, off })
+        v.busy.push(Busy { voice, on, off: p.fit_end(fits[f]) })
+        v.pending[f] = false
+        // setTiedChordVoice
+        if outside {
+            v.back.push(Busy { voice, on: from, off: to })
+            p.strikes[chord].voice = voice
+            if limit > 1 { v.busy.push(Busy { voice, on: from, off: to }) }
+            v.settled.push(chord)
+            continue
+        }
+        let owner = for k in 0..fits.len() { if fits[k].chords.contains(chord) { break k } } else { NONE }
+        if owner == NONE { continue }
+        let next = for j in i + 1..ties.len() { if ties[j].live && ties[j].fit == fits[owner].id { break j } } else { NONE }
+        if next != NONE {
+            if ties[next].voice.is_none() { ties[next].voice = .Some(voice) }
+        } else {
+            p.set_voice(fits[owner], voice)
+            let row = Busy { voice, on: fits[owner].on, off: p.fit_end(fits[owner]) }
+            v.busy.push(row)
+            v.back.push(row)
+            v.pending[owner] = false
+        }
+    }
+}
+
+priv fn fit_of(fits: [Fit], id: u64) -> u64 {
+    for i in 0..fits.len() { if fits[i].id == id { return i } }
+    NONE
+}
+
+priv fn drop_ties(mut ties: Vec<BackTie>, fit: u64) {
+    for i in 0..ties.len() { if ties[i].live && ties[i].fit == fit { ties[i].live = false; return } }
+}
+
+// findPitchDist: from the first tuplet in the voice.
+fn Passage.pitch_distance(p: Passage, s: PlayedChord, fits: [Fit], voice: u64) -> i64 {
+    for fit in fits {
+        if p.strikes[fit.chords[0]].voice != voice { continue }
+        let sum: i64 = 0
+        for id in fit.chords { let t = p.strikes[id]; sum += mean_pitch(p.tones.view_of()[t.first..t.first + t.count]) }
+        let n = fit.chords.len().to_i64()
+        let mean = (2 * sum + n) / (2 * n)
+        if mean == 0 { break }
+        return (mean_pitch(p.tones.view_of()[s.first..s.first + s.count]) - mean).abs()
+    }
+    std.i64.MAX
+}
+
+// excludeExtraVoiceTuplets: with one voice for tuplets, no other chord can
+// sound during them, unless it is tied into them.
+fn Passage.exclude_overlapped(p: Passage, mut fits: Vec<Fit>, mut others: Vec<u64>, mut ties: Vec<BackTie>, bar: i32) -> bool {
+    let origin = p.bar_start(bar)
+    let size = fits.len()
+    let first: u64 = 0
+    let excluded = false
+    while first < others.len() {
+        let last = others.len()
+        let i: u64 = 0
+        while i < size {
+            let (on, off) = (fits[i].on, p.fit_end(fits[i]))
+            let crossed = for k in first..last {
+                let (from, to) = p.interval(others[k], origin)
+                if off <= from || on >= to { continue }
+                if !(for t in ties { if t.live && t.fit == fits[i].id && t.chord == others[k] { break true } } else { false }) { break true }
+            } else { false }
+            if !crossed { i += 1; continue }
+            for id in fits[i].chords { if p.strikes[id].bar == bar { others.push(id) } }
+            drop_ties(mut ties, fits[i].id)
+            size -= 1
+            excluded = true
+            if i < size { fits[i] = fits[size].clone() }
+        }
+        first = last
+    }
+    fits.truncate(size)
+    excluded
+}
+
+// assignVoices.
+fn Passage.assign_voices(mut p: Passage, mut fits: Vec<Fit>, mut others: Vec<u64>, mut ties: Vec<BackTie>, bar: i32) {
+    let origin = p.bar_start(bar)
+    let v = Voicing { pending: Vec.filled(fits.len(), true) }
+    p.tie_voices(mut v, fits, others, mut ties, origin)
+    // setTupletVoices, in the order in which the tuplets were found.
+    let ids: Vec<u64> = []
+    for i in 0..fits.len() { ids.push(i) }
+    let found = fits.view_of()
+    ids.sort_by { a, b => found[a].id.cmp(found[b].id) }
+    for voice in 0..p.tuplet_voices() {
+        for i in ids {
+            if !v.pending[i] { continue }
+            let (on, off) = (fits[i].on, p.fit_end(fits[i]))
+            if is_busy(v.busy, voice, on, off) { continue }
+            p.set_voice(fits[i], voice)
+            v.busy.push(Busy { voice, on, off })
+            v.pending[i] = false
+        }
+    }
+    // removeUnusedTuplets
+    let kept: u64 = 0
+    for i in 0..fits.len() {
+        if v.pending[i] {
+            drop_ties(mut ties, fits[i].id)
+            for id in fits[i].chords { if p.strikes[id].bar == bar { others.push(id) } }
+            continue
+        }
+        if kept != i { fits[kept] = fits[i].clone() }
+        kept += 1
+    }
+    fits.truncate(kept)
+    // Chords of a tuplet that is excluded now keep its voice.
+    let loose = others.len()
+    if p.tuplet_voices() == 1 && p.exclude_overlapped(mut fits, mut others, mut ties, bar) {
+        v.busy.clear()
+        for fit in fits { v.busy.push(Busy { voice: p.strikes[fit.chords[0]].voice, on: fit.on, off: p.fit_end(fit) }) }
+    }
+    // setNonTupletVoices: the voice whose tuplet is nearest in pitch.
+    for k in 0..loose {
+        let id = others[k]
+        if v.settled.contains(id) { continue }
+        let (on, off) = p.interval(id, origin)
+        let best = NONE
+        let least: i64 = 0
+        for voice in 0..p.voices {
+            if is_busy(v.busy, voice, on, off) { continue }
+            let distance = p.pitch_distance(p.strikes[id], fits, voice)
+            if best == NONE || distance < least { best = voice; least = distance }
+        }
+        p.strikes[id].voice = if best == NONE { 0 } else { best }
+    }
+    ties.retain { t => t.live }
+}

@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace ms_midi
 
-// A quantized performance sorted into non-overlapping runs of chords.
-// The track owns the attacks; equal (on, off, voice) shares a chord.
+// Notes ready to be written: in a chord, by voice and time.
 @derive(Copy)
-priv struct Written {
+struct Written {
     attack: Attack
     original_on: i32
-    // Retain the performed release until the next bar's grid is known.
-    original_off: i32 = -1
     first_segment: ms_score.ItemId = ms_score.NO_ITEM
     staccato: bool = false
-    back_tied: bool = false
-    release_step: i64 = 0
     voice: u64 = 0
     previous: ms_score.ItemId = ms_score.NO_ITEM
 }
 
 @derive(Copy)
-priv struct TupletSpan {
+struct TupletSpan {
     start: i64
     length: i64
     number: i64
@@ -26,33 +21,12 @@ priv struct TupletSpan {
     voice: u64 = 0
 }
 
-// Quantize::quantForTuplet allows half subdivisions down to minAllowedDuration.
-// Round absolute boundaries, never successive steps (especially sevenths).
-priv fn TupletSpan.units(t: TupletSpan) -> i64 {
-    if t.length >= 2 * GRID.minimum * t.number { 2 } else { 1 }
-}
-
-priv fn TupletSpan.slot(t: TupletSpan, tick: i64) -> i64 {
-    (std.num.max(0, tick - t.start) * t.number * t.units() + t.length / 2) / t.length
-}
-
-priv fn TupletSpan.boundary(t: TupletSpan, slot: i64) -> i64 {
-    let n = t.number * t.units()
-    t.start + (slot * t.length + n / 2) / n
-}
-
-priv fn subdivision(t: TupletSpan, index: i64) -> i64 { t.boundary(index * t.units()) }
-
-priv struct Notation {
-    quant: Quantization = GRID
+struct Notation {
     notes: Vec<Written> = []
     tuplets: Vec<TupletSpan> = []
-    parallel: bool = false
     end: i64 = 0
-}
-
-priv fn normal_notes(number: i64) -> i32 {
-    match number { 3 => 2, 4 => 3, 5 => 4, _ => 8 }
+    /// Semitones between a chord and the next, by the lower pitch class.
+    semitones: [u64; 12] = [0; 12]
 }
 
 priv const DEFAULT_SHORTEST: i32 = ms_score.DIVISION / 4
@@ -61,218 +35,13 @@ priv const GRID: Quantization = Quantization { basic: DEFAULT_SHORTEST.to_i64(),
 // Quantize::defaultQuantValueFromPreferences accepts only exact powers
 // of two from quarter through 128th in integer score ticks. Human
 // detection always tests sixteenths, then uses its own eighth-note grid.
-priv fn ImportOptions.quantization(options: ImportOptions) -> Quantization {
+fn ImportOptions.quantization(options: ImportOptions) -> Quantization {
     let step = ms_score.DIVISION.to_i64()
     while step >= GRID.minimum {
         if options.shortest_note.to_i64() == step { return Quantization { basic: step, minimum: GRID.minimum } }
         step /= 2
     }
     GRID
-}
-
-// A single voice may enter on a rest or a tied continuation. Do not admit
-// an independent regular attack inside the division into this voice.
-priv fn fits_span(t: TupletSpan, groups: [Group], notes: [Attack], drums: bool, quant: Quantization) -> bool {
-    let next = t.number * t.units()
-    for j in 0..groups.len() {
-        let g = groups[groups.len() - 1 - j]
-        let slot = t.slot(g.on)
-        if slot >= next || (g.on - t.boundary(slot)).abs() * 6 * t.number > t.length { return false }
-        if slot % t.units() != 0 {
-            // MidiTuplet::addChordsBetweenTupletNotes: don't steal notes
-            // which fit the regular grid at least as well.
-            if !drums || (g.on - t.boundary(slot)).abs() >= g.on_error(notes, quant.basic, quant.minimum) { return false }
-        }
-        if !drums {
-            if j != 0 && g.on + g.longest > t.boundary(next) + t.length / (4 * t.number) { return false }
-            if t.slot(g.on + g.longest) != t.slot(g.on + g.shortest) { return false }
-        }
-        next = slot
-    }
-    true
-}
-
-@derive(Copy)
-priv struct Division {
-    span: TupletSpan
-    regular: u64 = 0
-    interleaved: bool = false
-}
-
-// Quantize::applyDynamicProgramming: a half subdivision is one metric
-// level weaker and costs twice the timing error. Accept the independent
-// minima only when they preserve the ordering of all the attacks.
-priv fn Division.on_slot(d: Division, tick: i64) -> i64 {
-    let t = d.span
-    let slot = t.slot(tick)
-    if !d.interleaved || slot % t.units() == 0 { return slot }
-    let delta = (tick - t.start) * t.number * t.units() - slot * t.length
-    if 3 * delta.abs() < t.length { return slot }
-    if delta < 0 { slot - 1 } else { slot + 1 }
-}
-
-// MidiTuplet::addChordsBetweenTupletNotes compares both attack and
-// release. An attack near a half subdivision alone isn't sufficient.
-priv fn TupletSpan.better_grid(t: TupletSpan, g: Group, notes: [Attack], quant: Quantization) -> bool {
-    let scale = t.number * t.units()
-    let error = ((g.on - t.start) * scale - t.slot(g.on) * t.length).abs()
-    let regular = g.on_error(notes, quant.basic, quant.minimum)
-    let off = g.on + g.longest
-    if off < t.start + t.length {
-        error += ((off - t.start) * scale - t.slot(off) * t.length).abs()
-        regular += (off - quantize_release(g.on, off, quant.basic, quant.minimum)).abs()
-    }
-    error < regular * scale
-}
-
-// A mixed division either has a complete clock alongside regular notes,
-// or its unclaimed attacks fill half steps of a single dense clock. A
-// sustained downbeat that simplifies to the entire span doesn't require
-// a duplicate tuplet when split out (MidiVoice::splitTuplet).
-priv fn mixed_division(t: TupletSpan, fit: TupletFit, groups: [Group], notes: [Attack], plan: Notation, origin: i64, drums: bool) -> Option<Division> {
-    if fit.chords.len() < 2 || t.units() != 2 { return .None }
-    if drums {
-        // shortenDrumNote discards the performed lengths. If the regular
-        // grids would reverse a fill, try the half steps before giving up
-        // the tuplet. All hits must fit in this one drum voice.
-        let previous: i64 = -1
-        let reversed = for g in groups {
-            let on = regular_on(plan, g, notes, origin, 0)
-            if on < previous { break true }
-            previous = on
-        } else { false }
-        if !reversed { return .None }
-    } else if fit.first_slot != 0 || fit.chords[0] != 0 { return .None }
-    // Leave an intact regular first half alone: the next search can
-    // represent the same off-grid attacks with a smaller tuplet.
-    let mid = t.start + t.length / 2
-    if groups[1].on >= mid && quantize(groups[0].on + groups[0].longest, GRID.minimum) == mid { return .None }
-    let d = Division { span: t, interleaved: true }
-    let last: i64 = -1
-    let extra = false
-    let end = t.number * t.units()
-    for i in 0..groups.len() {
-        let g = groups[i]
-        if !drums && g.on + g.longest > t.start + t.length + GRID.minimum { return .None }
-        let slot = d.on_slot(g.on)
-        if !fit.chords.contains(i) {
-            if !t.better_grid(g, notes, plan.quant) {
-                if drums || fit.chords.len() != t.number.to_u64() { return .None }
-                d.regular |= 1 << i
-                continue
-            }
-            extra = true
-        }
-        if slot <= last || slot >= end { return .None }
-        last = slot
-    }
-    if drums { return .Some(d) }
-    if d.regular != 0 {
-        if fit.error * 6 > t.length || extra { return .None }
-    } else if !extra {
-        let first = groups[0]
-        let next = d.on_slot(groups[1].on)
-        if next == 0 || t.slot(first.on + first.shortest) < end - 1 || next + t.units() >= end
-            || (first.on - t.start).abs() * 6 * t.number > t.length { return .None }
-        d.regular = 1
-    }
-    .Some(d)
-}
-
-// Quantize::preserveLegato trims only overlaps shorter than one full
-// subdivision. Longer ones are written with ties inside the same tuplet.
-priv fn TupletSpan.mixed_release(t: TupletSpan, slot: i64, next: i64, tick: i64) -> (i64, bool) {
-    let release = std.num.clamp(t.slot(tick), slot + 1, t.number * t.units())
-    if release > next && release - next < t.units() { release = next }
-    if release % t.units() != 0 && release != next {
-        let length = release + 1 - slot
-        if length <= 4 { return (t.boundary(release + 1), length <= 3) }
-    }
-    (t.boundary(release), false)
-}
-
-priv fn division_tuplet(groups: [Group], notes: [Attack], origin: i64, length: i64, compound: bool, plan: Notation, drums: bool, multiple: bool) -> Option<Division> {
-    let quant = plan.quant
-    let tolerance = std.num.min(quant.basic / 2, length / 12)
-    let start = origin + (groups[0].on - origin + tolerance) / length * length
-    if !plan.tuplets.is_empty() {
-        let last = plan.tuplets[plan.tuplets.len() - 1]
-        if last.start + last.length > start { return .None }
-    }
-    if !plan.notes.is_empty() && plan.notes[plan.notes.len() - 1].attack.on >= start { return .None }
-    let count: u64 = 0
-    while count < groups.len() && count <= 9 && groups[count].on < start + length - GRID.minimum { count += 1 }
-    if count == 0 || count > 9 { return .None }
-    // A single chord can prove a triplet only away from the start.
-    // An on-grid attack already has zero regular quantization error.
-    if count == 1 && (compound || groups[0].on == start || groups[0].on_error(notes, quant.basic, quant.minimum) == 0) { return .None }
-    let range = groups[0..count]
-    let mixed: Option<Division> = .None
-    for fit in tuplet_candidates(range, notes, start, length, compound, quant) {
-        let normal = normal_notes(fit.number)
-        if length % normal.to_i64() != 0 { continue }
-        let t = TupletSpan { start, length, number: fit.number, normal }
-        if (!drums && fit.chords.len() != count) || !fits_span(t, range, notes, drums, quant) {
-            // A later candidate covering every attack without a split wins.
-            if (drums || multiple && plan.end <= start) && mixed.is_none() {
-                mixed = mixed_division(t, fit, range, notes, plan, origin, drums)
-            }
-            continue
-        }
-        if !drums && plan.end > start {
-            let first = t.boundary(t.slot(groups[0].on))
-            // findTiedNotes checks the preceding chord, not the latest
-            // release in the staff. A separate voice may sustain under it.
-            let previous = plan.notes[plan.notes.len() - 1].attack
-            if first == start || previous.off <= start || (previous.off - first).abs() > quant.basic / 2 { continue }
-            if previous.off != plan.end {
-                if !multiple { continue }
-                // findMaxQuantizedTupletOffTime bounds every note of this
-                // chord, even if its longest note wasn't the last event.
-                let longer = for k in 1..plan.notes.len() {
-                    let n = plan.notes[plan.notes.len() - 1 - k].attack
-                    if n.on != previous.on { break false }
-                    if n.off > previous.off { break true }
-                } else { false }
-                if longer { continue }
-            }
-        }
-        return .Some(Division { span: t })
-    }
-    mixed
-}
-
-priv fn find_division(groups: [Group], notes: [Attack], sig: ms_score.SigEvent, plan: Notation, drums: bool, multiple: bool) -> Option<Division> {
-    let meter = ms_score.Meter.new(sig.nominal)
-    let beat = meter.beat().to_i64()
-    let length = beat
-    if !meter.compound && (meter.num == 2 || meter.num == 4) { length *= meter.num.to_i64() }
-    while length >= 3 * GRID.minimum {
-        if division_tuplet(groups, notes, sig.tick.to_i64(), length, meter.compound, plan, drums, multiple && length <= beat) is .Some(found) {
-            let d = found
-            // MidiTuplet::removeUselessTuplets prefers the smaller clock
-            // when it covers the same attacks at the same tuplet ratio.
-            while !meter.compound && length % 2 == 0 && length >= 6 * GRID.minimum && !d.interleaved {
-                let half = length / 2
-                let mid = d.span.start + half
-                if groups[0].on < mid {
-                    let crosses = for g in groups {
-                        if g.on >= d.span.start + length - GRID.minimum { break false }
-                        if g.on >= mid - GRID.minimum || g.on + g.longest > mid + GRID.minimum { break true }
-                    } else { false }
-                    if crosses { break }
-                }
-                let .Some(smaller) = division_tuplet(groups, notes, sig.tick.to_i64(), half, false, plan, drums, false) else { break }
-                if smaller.span.number != d.span.number { break }
-                length = half
-                d = smaller
-            }
-            return .Some(d)
-        }
-        if meter.compound || length % 2 != 0 { break }
-        length /= 2
-    }
-    .None
 }
 
 priv fn grouped_notes(mut notes: Vec<Attack>) -> Vec<Group> fails { Error } {
@@ -282,228 +51,7 @@ priv fn grouped_notes(mut notes: Vec<Attack>) -> Vec<Group> fails { Error } {
     collect_chords(mut notes, GRID.minimum, .Initial)
 }
 
-priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, options: ImportOptions, human: bool = false) -> Notation fails { Error } {
-    let limit = std.num.min(options.max_voices, if human { 2 } else { ms_score.VOICES })
-    let result = if human { human_notation(notes, groups, sigs)? } else { quantized(notes, groups, sigs, .None, options, limit)? }
-    let ties_first = !result.parallel && limit > 1
-    result.notes.sort_by { a, b =>
-        if a.attack.on != b.attack.on { a.attack.on.cmp(b.attack.on) }
-        // setTiedChordVoice precedes setNonTupletVoices. Give the tie
-        // the free voice before other chord tones can exhaust the limit.
-        else if ties_first && a.back_tied != b.back_tied { if a.back_tied { .Less } else { .Greater } }
-        else { b.attack.pitch.cmp(a.attack.pitch) }
-    }
-    if result.parallel {
-        assign_parallel(mut result, sigs, limit)
-        reserve_back_ties(mut result.notes, result.tuplets, sigs, options.simplify)
-        sort_voices(mut result.notes, mut result.tuplets, sigs)
-        if options.simplify { simplify_pitched(mut result, sigs) }
-        return result
-    }
-    if options.simplify { simplify_pitched(mut result, sigs) }
-    if limit > 1 {
-        if result.tuplets.is_empty() {
-            let end = result.notes.len()
-            split_releases(mut result.notes, limit, 0, end, sigs)
-        } else { separate_tuplets(mut result.notes, mut result.tuplets, limit, sigs, options.simplify) }
-        sort_voices(mut result.notes, mut result.tuplets, sigs)
-        if options.simplify && !result.notes.is_empty() && result.notes[result.notes.len() - 1].voice > 0 {
-            simplify_pitched(mut result, sigs)
-        }
-    }
-    result
-}
-
-priv fn quantized(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, drum_voice: Option<u64>, options: ImportOptions, voices: u64) -> Notation fails { Error } {
-    let simplify = options.simplify
-    let drums = drum_voice.is_some() && simplify
-    let quant = options.quantization()
-    let result = Notation { quant, notes: Vec.with_capacity(groups.len()) }
-    let run = RegularRun {}
-    let i: u64 = 0
-    while i < groups.len() {
-        let g = groups[i]
-        let sig = sigs.sig(g.on.to_i32())
-        if voices > 1 && g.end - g.first > 1 && g.shortest != g.longest {
-            let used = parallel_division(mut result, groups[i..groups.len()], notes, sigs, voices)
-            if used > 0 { i += used; continue }
-        }
-        if find_division(groups[i..groups.len()], notes, sig, result, drums, voices > 1 && simplify) is .Some(d)
-            && sigs.sig((d.span.start + d.span.length - 1).to_i32()).tick == sig.tick {
-            let t = d.span
-            t.voice = drum_voice ?? 0
-            if !drums && result.end > t.start {
-                let first = t.boundary(t.slot(g.on))
-                // findBackTiedTuplets ties only the preceding chord. A
-                // different voice can have the same regular release.
-                let previous = result.notes[result.notes.len() - 1].attack
-                for k in 0..result.notes.len() {
-                    let index = result.notes.len() - 1 - k
-                    if result.notes[index].attack.off != previous.off { break }
-                    if voices > 1 && result.notes[index].attack.on != previous.on { break }
-                    result.notes[index].attack.off = first
-                    result.notes[index].back_tied = true
-                }
-            }
-            result.tuplets.push(t)
-            let limit = t.start + t.length
-            result.end = std.num.max(result.end, limit)
-            let first_group = i
-            if d.interleaved { result.parallel = true }
-            while i < groups.len() && groups[i].on < limit - GRID.minimum {
-                let group = groups[i]
-                if (d.regular & (1 << (i - first_group))) != 0 {
-                    let on = regular_on(result, group, notes, sig.tick.to_i64(), 1)
-                    append_regular(mut result, group, notes, sig.tick.to_i64(), 1, on)
-                    i += 1
-                    continue
-                }
-                i += 1
-                let slot = d.on_slot(group.on)
-                let on = t.boundary(slot)
-                let next_group = i
-                while next_group < groups.len() && groups[next_group].on < limit - GRID.minimum && (d.regular & (1 << (next_group - first_group))) != 0 { next_group += 1 }
-                let next = if next_group < groups.len() && groups[next_group].on < limit - GRID.minimum { d.on_slot(groups[next_group].on) } else { t.number * t.units() }
-                for j in group.first..group.end {
-                    let n = notes[j]
-                    n.on = on
-                    let staccato = false
-                    if drums {
-                        // shortenDrumNote, then fill whole subdivisions only.
-                        let steps = std.num.max(1, (next - slot) / t.units())
-                        n.off = t.boundary(std.num.min(next, slot + steps * t.units()))
-                    } else if d.interleaved {
-                        let (off, short) = t.mixed_release(slot, next, n.off)
-                        n.off = off
-                        staccato = short
-                    } else if next == t.number * t.units() && n.off > limit {
-                        let origin = sig.tick.to_i64()
-                        n.off = std.num.max(limit, origin + quantize_release(on - origin, n.off - origin, quant.basic, quant.minimum))
-                        result.end = std.num.max(result.end, n.off)
-                    } else {
-                        let release = std.num.max(slot + 1, t.slot(n.off))
-                        // Simplify::minimizeNumberOfRests extends a half-step
-                        // release to its subdivision, never to the next beat.
-                        if simplify && release < next && release < slot + t.units() {
-                            release = slot + t.units()
-                            staccato = true
-                        }
-                        n.off = t.boundary(std.num.min(next, release))
-                    }
-                    result.notes.push(Written { attack: n, original_on: notes[j].on.to_i32(), staccato })
-                }
-            }
-            continue
-        }
-        let on = regular_on(result, g, notes, sig.tick.to_i64(), 0)
-        // MChord::setBarIndexes uses rounded attacks. A group played
-        // before a meter change may belong to the new bar, so only a
-        // break in the regular groups (a tuplet) closes the run.
-        if run.limit != i {
-            run = RegularRun { first: i, base: result.notes.len(), end: result.end }
-        }
-        run.limit = i + 1
-        // A later chord can move back by at most half the coarsest grid.
-        // Keep that window open even when the rounded tick increases.
-        run.advance(groups, result.notes, i, g.on - quant.basic / 2)
-        if run.conflicts(result.notes, on, g, notes) {
-            let conflict = run
-            conflict.advance(groups, result.notes, i, on)
-            conflict.separate(mut result, groups[conflict.first..run.limit], notes, sig, on)?
-        } else { append_regular(mut result, g, notes, sig.tick.to_i64(), 0, on) }
-        i += 1
-    }
-    result
-}
-
-// Keep the prefix maximum release so revisiting a run with Quantize's
-// ordered search can shorten notes without leaving a stale end time.
-@derive(Copy)
-priv struct RegularRun {
-    first: u64 = 0
-    limit: u64 = 0
-    base: u64 = 0
-    end: i64 = 0
-}
-
-priv fn RegularRun.advance(mut r: RegularRun, groups: [Group], written: [Written], limit: u64, before: i64) {
-    while r.first < limit && written[r.base].attack.on < before {
-        let g = groups[r.first]
-        for _ in g.first..g.end {
-            r.end = std.num.max(r.end, written[r.base].attack.off)
-            r.base += 1
-        }
-        r.first += 1
-    }
-}
-
-// Different grids can reverse two attacks. Equal rounded onsets make a
-// chord unless they repeat a key: write_voice would replace the first.
-priv fn RegularRun.conflicts(r: RegularRun, written: [Written], on: i64, g: Group, notes: [Attack]) -> bool {
-    for i in r.base..written.len() {
-        if written[i].attack.on > on { return true }
-        if written[i].attack.on < on { continue }
-        for j in g.first..g.end {
-            if written[i].attack.pitch == notes[j].pitch { return true }
-        }
-    }
-    false
-}
-
-priv fn RegularRun.separate(r: RegularRun, mut plan: Notation, groups: [Group], notes: [Attack], sig: ms_score.SigEvent, on: i64) fails { Error } {
-    let origin = sig.tick.to_i64()
-    let bar = on - (on - origin) % sig.sig.ticks().to_i64()
-    let lower = bar
-    if r.base > 0 { lower = std.num.max(lower, plan.notes[r.base - 1].attack.on + GRID.minimum) }
-    if !plan.tuplets.is_empty() {
-        let t = plan.tuplets[plan.tuplets.len() - 1]
-        lower = std.num.max(lower, t.start + t.length)
-    }
-    let rows: Vec<Positions> = []
-    let choices: Vec<Choice> = []
-    let times: Vec<i64> = []
-    quantize_bar(groups, bar, sig.sig, plan.quant, lower - bar, mut rows, mut choices, mut times)?
-    plan.notes.truncate(r.base)
-    for i in 0..groups.len() { append_regular(mut plan, groups[i], notes, origin, 0, times[i]) }
-    // MChord::removeOverlappingNotes: the old release may now fall
-    // beyond the retrigger. Clip it before separating voices.
-    plan.end = r.end
-    for i in r.base..plan.notes.len() {
-        let a = plan.notes[i].attack
-        for j in i + 1..plan.notes.len() {
-            let b = plan.notes[j].attack
-            if b.on >= a.off { break }
-            if b.pitch == a.pitch && b.on > a.on { plan.notes[i].attack.off = b.on; break }
-        }
-        plan.end = std.num.max(plan.end, plan.notes[i].attack.off)
-    }
-}
-
-priv fn regular_on(result: Notation, g: Group, notes: [Attack], origin: i64, voice: u64) -> i64 {
-    let quant = result.quant
-    let grid = g.grid(notes, quant.basic, quant.minimum)
-    let on = origin + quantize(g.on - origin, grid)
-    if voice == 0 && !result.tuplets.is_empty() {
-        let t = result.tuplets[result.tuplets.len() - 1]
-        on = std.num.max(on, t.start + t.length)
-    }
-    on
-}
-
-priv fn append_regular(mut result: Notation, g: Group, notes: [Attack], origin: i64, voice: u64, on: i64) {
-    let quant = result.quant
-    for j in g.first..g.end {
-        let n = notes[j]
-        n.on = on
-        let (off, release_step) = release_grid(on - origin, n.off - origin, quant.basic, quant.minimum)
-        n.off = origin + off
-        result.end = std.num.max(result.end, n.off)
-        result.notes.push(Written { attack: n, original_on: notes[j].on.to_i32(), original_off: notes[j].off.to_i32(), release_step, voice })
-    }
-}
-
-// MidiVoice::findMinPitchDist. An interval larger than an octave doesn't
-// establish continuity.
+// importmidi_voice.cpp. A distance over an octave doesn't make a melody.
 priv const APART: i64 = 1000
 
 priv fn neighbour_distance(pitch: i64, before: i64, after: i64) -> i64 {
@@ -511,259 +59,338 @@ priv fn neighbour_distance(pitch: i64, before: i64, after: i64) -> i64 {
     if distance <= 12 { distance } else { APART }
 }
 
-// The rounded mean pitch of the notes released after `low` and by `high`.
-priv fn mean_pitch(notes: [Written], low: i64, high: i64) -> i64 {
-    let sum: i64 = 0
+// findDurationCountInGroup, in whole symbols: each stretch drops the half
+// that a dot adds. A stretch over more than one barline doesn't fit in a
+// bar and counts for nothing, as MuseScore has it.
+fn Passage.release_symbols(p: Passage, s: PlayedChord, first: u64, last: u64) -> i64 {
     let count: i64 = 0
-    for n in notes {
-        if n.attack.off <= low || n.attack.off > high { continue }
-        sum += n.attack.pitch.to_i64()
-        count += 1
-    }
-    if count == 0 { -APART } else { (sum + count / 2) / count }
-}
-
-priv fn next_release(notes: [Written], after: i64) -> i64 {
-    let next = std.i64.MAX
-    for n in notes { if n.attack.off > after { next = std.num.min(next, n.attack.off) } }
-    next
-}
-
-// MidiVoice::findDurationCountInGroup, in whole symbols: each stretch
-// drops the half a dot adds. A stretch over more than one barline doesn't
-// fit in a bar and counts for nothing, as MuseScore has it.
-priv fn release_symbols(notes: [Written], on: i64, low: i64, high: i64, sigs: ms_score.SigMap) -> i64 {
-    let count: i64 = 0
-    let from = on
-    let (bar, _) = bar_at(sigs, from)
-    let off = next_release(notes, low)
-    while off <= high {
-        let (start, sig) = bar_at(sigs, off)
+    let from = s.on
+    let bar = p.bar_start(p.bar_at(from))
+    for i in first..last {
+        let off = p.tones[i].off
+        if off == from { continue }
+        let start = p.bar_start(p.bar_at(off))
         if start != bar {
-            count += stretch_symbols(sig, from - bar, start - bar)
+            // The bar's own tuplets, in the meter of the next one.
+            let metric = p.metric(s.voice, bar, from, start)
+            if p.sig_at(start) != p.sig_at(bar) { metric = metric_in(p.sig_at(start), TICK, p.clocks_in(s.voice, bar, from, start)) }
+            count += rhythm_cost(metric, from - bar, start - bar, false).units / 2
             from = start
             bar = start
         }
-        count += stretch_symbols(sig, from - bar, off - bar)
+        count += rhythm_cost(p.metric(s.voice, bar, from, off), from - bar, off - bar, false).units / 2
         from = off
-        off = next_release(notes, off)
     }
     count
 }
 
-priv fn bar_at(sigs: ms_score.SigMap, tick: i64) -> (i64, ms_score.Fraction) {
-    let e = sigs.sig(tick.to_i32())
-    let origin = e.tick.to_i64()
-    (tick - (tick - origin) % e.sig.ticks().to_i64(), e.sig)
-}
-
-priv fn stretch_symbols(sig: ms_score.Fraction, from: i64, to: i64) -> i64 {
-    if to <= from || to > sig.ticks().to_i64() { return 0 }
-    rhythm_cost(metric_for(sig), from, to, false).units / 2
-}
-
-// MidiVoice::findOptimalSplitPoint: the last release of the shorter group,
-// where the two groups together take the fewest symbols.
-priv fn split_release(notes: [Written], on: i64, shortest: i64, longest: i64, sigs: ms_score.SigMap) -> i64 {
-    let best = shortest
-    let at = next_release(notes, shortest)
-    if at == longest { return best }
+// findOptimalSplitPoint: after how many of its tones, by length, to split
+// the chord at a place. All of it moves if the voice goes on before it ends.
+fn Passage.split_point(p: Passage, place: u64) -> Option<u64> {
+    let s = p.strikes[p.order[place]]
+    let end = s.first + s.count
+    let last = p.tones[end - 1].off
+    if p.tones[s.first].off == last {
+        for i in place + 1..p.order.len() {
+            let next = p.strikes[p.order[i]]
+            if next.on >= last { break }
+            if next.voice == s.voice { return .Some(0) }
+        }
+        return .None
+    }
+    let best: u64 = 0
+    let only = true
     let fewest = std.i64.MAX
-    at = shortest
-    while at < longest {
-        let count = release_symbols(notes, on, on - 1, at, sigs) + release_symbols(notes, on, at, longest, sigs)
-        if count < fewest { fewest = count; best = at }
-        at = next_release(notes, at)
+    for i in s.first + 1..end {
+        if p.tones[i - 1].off == p.tones[i].off { continue }
+        // The count matters only for a choice.
+        if best != 0 && only {
+            fewest = p.release_symbols(s, s.first, s.first + best) + p.release_symbols(s, s.first + best, end)
+            only = false
+        }
+        if best == 0 { best = i - s.first; continue }
+        let count = p.release_symbols(s, s.first, i) + p.release_symbols(s, i, end)
+        if count < fewest { fewest = count; best = i - s.first }
     }
-    best
+    .Some(best)
 }
 
-// MidiVoice::doVoiceSeparation without tuplets. Every chord starts in the
-// first voice; one group of releases, or a whole chord that a later attack
-// interrupts, moves to the free voice whose melody it continues best.
-priv fn split_releases(mut notes: Vec<Written>, limit: u64, first: u64, last: u64, sigs: ms_score.SigMap) {
-    let occupied = Vec.filled(ms_score.VOICES, 0i64)
-    let before = Vec.filled(ms_score.VOICES, -APART)
-    let bar: i64 = -1
-    let highest: u64 = 0
-    let i = first
-    while i < last {
-        let on = notes[i].attack.on
-        let shortest = notes[i].attack.off
-        let longest = shortest
-        let end = i + 1
-        while end < last && notes[end].attack.on == on {
-            shortest = std.num.min(shortest, notes[end].attack.off)
-            longest = std.num.max(longest, notes[end].attack.off)
-            end += 1
-        }
-        let whole = shortest == longest
-        if whole && (end == last || notes[end].attack.on >= shortest) {
-            before[0] = mean_pitch(notes[i..end], on - 1, longest)
-            i = end
-            continue
-        }
-        let (start, _) = bar_at(sigs, on)
-        if start != bar { bar = start; highest = 0 }
-        let next = end
-        while next < last && notes[next].attack.on == notes[end].attack.on { next += 1 }
-        let after = mean_pitch(notes[end..next], -1, std.i64.MAX)
-        let cut = if whole { on - 1 } else { split_release(notes[i..end], on, shortest, longest, sigs) }
-        let low = mean_pitch(notes[i..end], on - 1, cut)
-        let high = mean_pitch(notes[i..end], cut, longest)
-        let voice: u64 = 0
-        let move_low = false
-        let least = std.i64.MAX
-        // addGroupSplits offers the first free voice, and further ones only
-        // if the bar already uses them. findBestSplit takes the smallest
-        // distance, then the lowest voice, then the shorter group.
-        let offered = false
-        for v in 1..limit {
-            if occupied[v] > on { continue }
-            if offered && v > highest { break }
-            offered = true
-            if !whole {
-                let distance = neighbour_distance(low, before[v], -APART) + neighbour_distance(high, before[0], after)
-                if distance < least { least = distance; voice = v; move_low = true }
-            }
-            let distance = neighbour_distance(high, before[v], -APART)
-            if !whole { distance += neighbour_distance(low, before[0], after) }
-            if distance < least { least = distance; voice = v; move_low = false }
-        }
-        if voice == 0 {
-            before[0] = mean_pitch(notes[i..end], on - 1, longest)
-            i = end
-            continue
-        }
-        for k in i..end {
-            if (notes[k].attack.off <= cut) == move_low { notes[k].voice = voice }
-        }
-        highest = std.num.max(highest, voice)
-        occupied[voice] = if move_low { cut } else { longest }
-        before[voice] = if move_low { low } else { high }
-        if !whole { before[0] = if move_low { high } else { low } }
-        i = end
-    }
+// Tuplets that voice separation put into another voice.
+struct Moves { clocks: Vec<u64> = [] }
+
+// findInsertedTuplet.
+fn Moves.find(m: Moves, p: Passage, on: i64, voice: u64) -> u64 {
+    for id in m.clocks { if p.clocks[id].live && p.clocks[id].on == on && p.clocks[id].voice == voice { return id } }
+    NONE
 }
 
-// MidiTuplet::setBackTiedVoices fixes a previous bar's voice before
-// separating the new bar. Re-quantize any other releases carried into
-// the same span from the performance, not from the regular grid. A half
-// step lengthens to the next subdivision; a note that fills the entire
-// span can stay in an independent voice (MidiVoice::splitTuplet).
-priv fn carry_into(mut n: Written, span: TupletSpan, sigs: ms_score.SigMap) -> bool {
-    // Only a back tie has already been rounded on this tuplet's grid.
-    // A regular release rounded to the barline can still carry into it.
-    let off = if n.back_tied { n.attack.off } else { n.original_off.to_i64() }
-    if off <= span.start || off >= span.start + span.length { return false }
-    let (_, beat, tick) = sigs.position(span.start.to_i32())
-    if beat != 0 || tick != 0 { return false }
-    if n.back_tied { return true }
-    let unit = span.units()
-    let step = (span.slot(off) + unit - 1) / unit
-    if step == 0 || step >= span.number { return false }
-    n.attack.off = subdivision(span, step)
+// addGroupSplits: is a voice free for a group of tones? `clock` is the
+// start of the chord's own tuplet, or -1.
+fn Passage.is_free(p: Passage, m: Moves, voice: u64, on: i64, off: i64, clock: i64) -> bool {
+    let i = p.turn(off)
+    while i > 0 {
+        i -= 1
+        let c = p.clocks[p.turns[i]]
+        if c.on + p.widest <= on { break }
+        if c.voice == voice && c.end() > on && (c.on != clock || m.find(p, c.on, voice) == NONE) { return false }
+    }
+    i = p.lower(off)
+    while i > 0 {
+        i -= 1
+        let s = p.strikes[p.order[i]]
+        if s.on + p.longest <= on { break }
+        if s.voice == voice && p.latest_release(s) > on { return false }
+    }
     true
 }
 
-priv fn separate_tuplets(mut notes: Vec<Written>, mut spans: Vec<TupletSpan>, limit: u64, sigs: ms_score.SigMap, simplify: bool) {
-    let from = Vec.filled(ms_score.VOICES, -1i64)
-    let until = Vec.filled(ms_score.VOICES, 0i64)
-    let ti: u64 = 0
-    let assigned = false
-    for n in mut notes {
-        while ti < spans.len() && spans[ti].start + spans[ti].length <= n.attack.on {
-            ti += 1
-            assigned = false
-        }
-        let voice = limit
-        for v in 0..limit {
-            if from[v] == n.attack.on && until[v] == n.attack.off { voice = v; break }
-            if voice == limit && until[v] <= n.attack.on { voice = v }
-        }
-        let full = voice == limit
-        if full { voice -= 1 }
-        // MidiTuplet::setBackTiedVoices: a note tied into the first
-        // subdivision and all attacks in the span use one voice. Otherwise
-        // its release would have to be written on the regular grid.
-        if ti < spans.len() {
-            let span = spans[ti]
-            let inside = span.start <= n.attack.on
-            let carries = !inside && simplify && carry_into(mut n, span, sigs)
-            // findVoiceForBackTied: when every voice is busy, share one
-            // that has no regular release inside the division. Reserve it
-            // now: until[] will remember the longest note in the chord,
-            // not necessarily the one tied to the first tuplet attack.
-            let reserve = full && !inside && n.back_tied
-            if reserve && !assigned {
-                for v in 0..limit {
-                    if until[v] <= span.start || until[v] >= span.start + span.length { voice = v; break }
-                }
-            }
-            if inside && !assigned {
-                let latest: i64 = -1
-                for v in 0..limit {
-                    if until[v] == n.attack.on && until[v] > spans[ti].start && from[v] > latest {
-                        voice = v
-                        latest = from[v]
-                    }
-                }
-            }
-            if inside || carries || reserve {
-                if !assigned { spans[ti].voice = voice; assigned = true }
-                voice = spans[ti].voice
-            }
-        }
-        n.voice = voice
-        from[voice] = n.attack.on
-        until[voice] = std.num.max(until[voice], n.attack.off)
+// maximizeOffTime.
+fn Passage.group_end(p: Passage, s: PlayedChord, first: u64, last: u64) -> i64 {
+    let end: i64 = if s.tuplet != NONE { p.clocks[s.tuplet].end() } else { 0 }
+    for i in first..last {
+        end = std.num.max(end, p.tones[i].off)
+        if p.tones[i].tuplet != NONE { end = std.num.max(end, p.clocks[p.tones[i].tuplet].end()) }
     }
+    end
 }
 
-// MidiVoice::sortVoices: rank by rounded mean pitch in each bar, not
-// globally. A tie across the barline joins both bars into one ranking.
-priv fn sort_voices(mut notes: Vec<Written>, mut tuplets: Vec<TupletSpan>, sigs: ms_score.SigMap) {
-    if !(for n in notes { if n.voice != 0 { break true } } else { false }) { return }
+// canSplitTuplet: tuplets in two voices at a time aren't pretty, so a new
+// one has to replace the old one.
+fn Passage.can_move(p: Passage, m: Moves, clock: u64, voice: u64, on: i64, first: u64, count: u64) -> bool {
+    let c = p.clocks[clock]
+    m.find(p, c.on, voice) != NONE || !p.needs_clock(on, first, count, c) || p.useless(c)
+}
+
+// splitTuplet: the tuplet of a moved chord or tone in its new voice.
+fn Passage.move_clock(mut p: Passage, mut m: Moves, clock: u64, voice: u64, on: i64, first: u64, count: u64, chord: bool) -> u64 fails { Error } {
+    let c = p.clocks[clock]
+    let moved = m.find(p, c.on, voice)
+    let insert = moved == NONE && p.needs_clock(on, first, count, c)
+    if !p.useless(c) { return if insert { clock } else { moved } }
+    if insert {
+        c.voice = voice
+        moved = p.start_clock(c)?
+        m.clocks.push(moved)
+        let i = p.lower(c.on)
+        while i < p.order.len() && p.strikes[p.order[i]].on == c.on {
+            let id = p.order[i]
+            if p.strikes[id].voice == voice && p.strikes[id].tuplet == NONE { p.strikes[id].tuplet = moved; break }
+            i += 1
+        }
+    }
+    // The tones of a chord let go of the old tuplet themselves.
+    let held = chord && (for i in first..first + count { if p.tones[i].tuplet == clock { break true } } else { false })
+    if !held { p.stop_clock(clock) }
+    moved
+}
+
+// updateChordTuplets.
+fn Passage.move_clocks(mut p: Passage, mut m: Moves, chord: u64) -> bool fails { Error } {
+    let s = p.strikes[chord]
+    if s.tuplet != NONE && !p.can_move(m, s.tuplet, s.voice, s.on, s.first, s.count) { return false }
+    for i in s.first..s.first + s.count {
+        let clock = p.tones[i].tuplet
+        if clock != NONE && !p.can_move(m, clock, s.voice, s.on, i, 1) { return false }
+    }
+    if s.tuplet != NONE {
+        let clock = p.move_clock(mut m, s.tuplet, s.voice, s.on, s.first, s.count, true)?
+        p.strikes[chord].tuplet = clock
+    }
+    for i in s.first..s.first + s.count {
+        if p.tones[i].tuplet == NONE { continue }
+        let clock = p.move_clock(mut m, p.tones[i].tuplet, s.voice, s.on, i, 1, false)?
+        p.tones[i].tuplet = clock
+    }
+    true
+}
+
+// findMaxOccupiedVoiceInBar.
+fn Passage.highest_voice(p: Passage, place: u64) -> u64 {
+    let bar = p.strikes[p.order[place]].bar
+    let voice: u64 = 0
+    let i = place
+    while i < p.order.len() && p.strikes[p.order[i]].bar <= bar { voice = std.num.max(voice, p.strikes[p.order[i]].voice); i += 1 }
+    i = place
+    while i > 0 && p.strikes[p.order[i - 1]].bar >= bar { i -= 1; voice = std.num.max(voice, p.strikes[p.order[i]].voice) }
+    voice
+}
+
+// The pitches around a place in each voice, for findMinPitchDist. `ahead`
+// is a place from which to look for the next chord of a voice.
+struct Melody {
+    before: Vec<i64>
+    ahead: Vec<u64>
+}
+
+fn Passage.pitch_of(p: Passage, s: PlayedChord) -> i64 { mean_pitch(p.tones.view_of()[s.first..s.first + s.count]) }
+
+fn Passage.next_pitch(p: Passage, mut m: Melody, voice: u64, place: u64) -> i64 {
+    let i = std.num.max(m.ahead[voice], place + 1)
+    while i < p.order.len() && p.strikes[p.order[i]].voice != voice { i += 1 }
+    m.ahead[voice] = i
+    if i < p.order.len() { p.pitch_of(p.strikes[p.order[i]]) } else { -APART }
+}
+
+// doVoiceSeparation and sortVoices.
+fn Passage.separate_voices(mut p: Passage) -> bool fails { Error } {
+    p.measure_longest()
+    for id in p.order {
+        let s = p.strikes[id]
+        for i in s.first + 1..s.first + s.count {
+            let t = p.tones[i]
+            let j = i
+            while j > s.first && t.off < p.tones[j - 1].off { p.tones[j] = p.tones[j - 1]; j -= 1 }
+            p.tones[j] = t
+        }
+    }
+    let moves = Moves {}
+    let melody = Melody { before: Vec.filled(ms_score.VOICES, -APART), ahead: Vec.filled(ms_score.VOICES, 0) }
+    let changed = false
+    let bar: i32 = -1
+    let highest: u64 = 0
+    let place: u64 = 0
+    while place < p.order.len() {
+        let next = place + 1
+        if p.split_point(place) is .Some(cut) {
+            let id = p.order[place]
+            let s = p.strikes[id]
+            if s.bar != bar { bar = s.bar; highest = p.highest_voice(place) }
+            let (on, clock) = if s.tuplet == NONE { (s.on, -1i64) } else { (std.num.min(s.on, p.clocks[s.tuplet].on), p.clocks[s.tuplet].on) }
+            let tones = p.tones.view_of()
+            let low = if cut > 0 { mean_pitch(tones[s.first..s.first + cut]) } else { 0 }
+            let high = mean_pitch(tones[s.first + cut..s.first + s.count])
+            let low_end = p.group_end(s, s.first, s.first + cut)
+            let high_end = p.group_end(s, s.first + cut, s.first + s.count)
+            let stay = p.next_pitch(mut melody, s.voice, place)
+            let best = NONE
+            let least = std.i64.MAX
+            let move_low = false
+            // findPossibleVoiceSplits offers the first free voice, and
+            // further ones only if the bar already uses them. findBestSplit
+            // takes the shortest distance, then the lowest voice.
+            for lower in [true, false] {
+                if lower && cut == 0 { continue }
+                let offered = false
+                for voice in 0..p.voices {
+                    if voice == s.voice { continue }
+                    if voice > highest && offered { break }
+                    if !p.is_free(moves, voice, on, if lower { low_end } else { high_end }, clock) { continue }
+                    offered = true
+                    let go = p.next_pitch(mut melody, voice, place)
+                    let distance = neighbour_distance(if lower { low } else { high }, melody.before[voice], go)
+                    if cut > 0 { distance += neighbour_distance(if lower { high } else { low }, melody.before[s.voice], stay) }
+                    if distance < least || distance == least && voice < best { least = distance; best = voice; move_low = lower }
+                }
+            }
+            if best != NONE {
+                changed = true
+                let old = s
+                let part = id
+                if cut == 0 { p.strikes[id].voice = best }
+                else {
+                    // The moved tones go into a new chord.
+                    part = p.cut(id, cut)
+                    if move_low {
+                        let a = p.strikes[id]
+                        let b = p.strikes[part]
+                        p.strikes[id].first = b.first
+                        p.strikes[id].count = b.count
+                        p.strikes[part].first = a.first
+                        p.strikes[part].count = a.count
+                    }
+                    p.strikes[part].voice = best
+                }
+                if p.move_clocks(mut moves, part)? {
+                    highest = std.num.max(highest, best)
+                    if part != id {
+                        // Go on after the new chord, past others of its time.
+                        next = p.enter(part)? + 1
+                        for v in 0..ms_score.VOICES { if melody.ahead[v] >= next - 1 { melody.ahead[v] += 1 } }
+                    }
+                } else { p.strikes[id] = old }
+            }
+        }
+        while place < next {
+            let s = p.strikes[p.order[place]]
+            melody.before[s.voice] = p.pitch_of(s)
+            place += 1
+        }
+    }
+    p.sort_voices()
+    changed
+}
+
+// sortVoices: the higher voice first, in each run of bars that a sounding
+// chord joins.
+fn Passage.sort_voices(mut p: Passage) {
     let sum = Vec.filled(ms_score.VOICES, 0i64)
     let count = Vec.filled(ms_score.VOICES, 0i64)
     let rank = Vec.filled(ms_score.VOICES, 0u64)
     let order: Vec<u64> = []
+    let last: i32 = 0
     let first: u64 = 0
-    let ti: u64 = 0
-    while first < notes.len() {
-        let end = first
-        let bar = sigs.position(notes[first].attack.on.to_i32()).0
+    while first < p.order.len() {
         for v in 0..ms_score.VOICES { sum[v] = 0; count[v] = 0 }
-        while end < notes.len() && sigs.position(notes[end].attack.on.to_i32()).0 <= bar {
-            let n = notes[end]
-            bar = std.num.max(bar, sigs.position((n.attack.off - 1).to_i32()).0)
-            sum[n.voice] += n.attack.pitch.to_i64()
-            count[n.voice] += 1
+        let end = first
+        loop {
+            let s = p.strikes[p.order[end]]
+            for i in s.first..s.first + s.count { sum[s.voice] += p.tones[i].pitch.to_i64() }
+            count[s.voice] += s.count.to_i64()
+            let (bar, beat, tick) = p.sigs.position(to_tick(p.latest_release(s)).to_i32())
+            last = std.num.max(last, if beat == 0 && tick == 0 { bar - 1 } else { bar })
             end += 1
+            if end == p.order.len() || p.strikes[p.order[end]].bar > last { break }
         }
         order.clear()
         for v in 0..ms_score.VOICES {
             if count[v] == 0 { continue }
-            sum[v] = (sum[v] + count[v] / 2) / count[v]
+            sum[v] = (2 * sum[v] + count[v]) / (2 * count[v])
             order.push(v)
         }
         order.sort_by { a, b => sum[b].cmp(sum[a]) }
         for j in 0..order.len() { rank[order[j]] = j }
-        for i in first..end { notes[i].voice = rank[notes[i].voice] }
-        while ti < tuplets.len() && sigs.position(tuplets[ti].start.to_i32()).0 <= bar {
-            tuplets[ti].voice = rank[tuplets[ti].voice]
-            ti += 1
+        for i in first..end {
+            let id = p.order[i]
+            let s = p.strikes[id]
+            let voice = rank[s.voice]
+            if voice == s.voice { continue }
+            p.strikes[id].voice = voice
+            if s.tuplet != NONE { p.clocks[s.tuplet].voice = voice }
+            for j in s.first..s.first + s.count { if p.tones[j].tuplet != NONE { p.clocks[p.tones[j].tuplet].voice = voice } }
         }
         first = end
     }
-    notes.sort_by { a, b => a.voice.cmp(b.voice) }
+}
+
+test "MidiVoice sorts bars independently unless a voice sustains across the boundary" {
+    for tied in [false,true] {
+        let p = Passage.new(ms_score.SigMap {}, ImportOptions {}, false, false)
+        for i in 0..4 {
+            let on: i64 = if i < 2 { 0 } else { 2160 }
+            let off: i64 = if i == 0 { if tied { 2040 } else { 1920 } } else { on + 480 }
+            let note = Attack { on, off, pitch: [72u8,48,60,65][i], velocity: 80 }
+            p.add([note], [Group { on, first: 0, end: 1, shortest: 0, longest: 0 }], i % 2)
+        }
+        p.set_bars()
+        let clock = p.start_clock(Clock { on: 1920 * TICK, length: 480 * TICK, number: 3, voice: 0 })?
+        for id in p.order { if p.strikes[id].on == 2160 * TICK && p.strikes[id].voice == 0 { p.strikes[id].tuplet = clock } }
+        p.sort_voices()
+        for id in p.order {
+            let s = p.strikes[id]
+            let pitch = p.tones[s.first].pitch
+            if s.voice == 0 { assert pitch == 72 || pitch == (if tied { 60 } else { 65 }) }
+        }
+        assert p.clocks[clock].voice == (if tied { 0 } else { 1 })
+    }
 }
 
 test "MidiTuplet findTiedNotes: a longer note of the same chord vetoes the back tie" {
     let notes = attacks([0,240,240,640,800], [480,720,635,795,955])
     let groups = grouped_notes(mut notes)?
     let plan = notation(notes, groups, ms_score.SigMap {}, ImportOptions {})?
-    assert plan.tuplets.is_empty()
+    // The tuplet begins with a rest, and the chord is in the other voice.
+    assert plan.tuplets.len() == 1 && plan.tuplets[0].start == 480 && plan.tuplets[0].voice == 0
+    for n in plan.notes { assert n.voice == (if n.attack.on == 240 { 1 } else { 0 }) }
 }
 
 test "MidiVoice: simultaneous releases stay together and upper voices sort first" {
@@ -786,20 +413,4 @@ test "MidiVoice findOptimalSplitPoint: a chord splits where it takes the fewest 
     let plan = notation(notes, groups, sigs, ImportOptions {})?
     assert plan.notes.len() == 5
     for n in plan.notes { assert n.voice == (if n.attack.pitch == 48 { 1 } else { 0 }) }
-}
-
-test "MidiVoice sorts bars independently unless a voice sustains across the boundary" {
-    for tied in [false,true] {
-        let notes: Vec<Written> = []
-        for i in 0..4 {
-            let on: i64 = if i < 2 { 0 } else { 2160 }
-            let off: i64 = if i == 0 { if tied { 2040 } else { 1920 } } else { on + 480 }
-            let pitch: u8 = [72u8,48,60,65][i]
-            notes.push(Written { attack: Attack { on, off, pitch, velocity: 80 }, original_on: on.to_i32(), voice: i % 2 })
-        }
-        let spans: Vec<TupletSpan> = [TupletSpan { start: 1920, length: 480, number: 3, normal: 2 }]
-        sort_voices(mut notes, mut spans, ms_score.SigMap {})
-        assert notes[0].attack.pitch == 72 && notes[1].attack.pitch == (if tied { 60 } else { 65 })
-        assert spans[0].voice == (if tied { 0 } else { 1 })
-    }
 }

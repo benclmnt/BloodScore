@@ -3,18 +3,35 @@ namespace ms_midi
 
 // importmidi_meter.cpp. MIDI import grades a split by *both* edges of a
 // gap, unlike the engraving engine's rules for rewriting existing notes.
-// Tuplet boundaries have already cut the voice into separate intervals.
-priv struct Metric {
+struct Metric {
     num: i32
     compound: bool
+    /// Parts of a tick in which times count.
+    unit: i64
     steps: [i64; 20] = [0; 20]
     count: u64 = 1
+    tuplets: Vec<MetricTuplet> = []
 }
 
-priv fn metric_for(sig: ms_score.Fraction) -> Metric {
-    let bar = sig.ticks().to_i64()
+// metricDivisionsOfTuplet: subdivisions, then halves of them. `level` is
+// that of the subdivisions.
+@derive(Copy)
+struct MetricTuplet {
+    on: i64
+    length: i64
+    number: i64
+    level: i64
+}
+
+/// The level of both ends of a tuplet (TUPLET_BOUNDARY_LEVEL).
+priv const BOUNDARY: i64 = 10
+
+priv fn metric_for(sig: ms_score.Fraction) -> Metric { metric_in(sig, 1, []) }
+
+priv fn metric_in(sig: ms_score.Fraction, unit: i64, clocks: [Clock]) -> Metric {
+    let bar = sig.ticks().to_i64() * unit
     let n = sig.num
-    let metric = Metric { num: n, compound: ms_score.Meter.new(sig).compound }
+    let metric = Metric { num: n, compound: ms_score.Meter.new(sig).compound, unit }
     metric.steps[0] = bar
     let pulses = if n == 2 || n == 6 { 2 } else if n == 3 || n == 9 { 3 }
         else if n % 4 == 0 { 4 } else if n % 5 == 0 { 5 } else if n % 7 == 0 { 7 } else { n.to_i64() }
@@ -29,10 +46,14 @@ priv fn metric_for(sig: ms_score.Fraction) -> Metric {
         metric.steps[metric.count] = step
         metric.count += 1
     }
-    while step >= 2 * GRID.minimum && step % 2 == 0 {
+    while step >= 2 * GRID.minimum * unit && step % 2 == 0 {
         step /= 2
         metric.steps[metric.count] = step
         metric.count += 1
+    }
+    for c in clocks {
+        let level = for i in 0..metric.count { if metric.steps[i] == c.length { break -i.to_i64() } } else { 0 }
+        metric.tuplets.push(MetricTuplet { on: c.on, length: c.length, number: c.number, level: level - 1 })
     }
     metric
 }
@@ -47,19 +68,55 @@ priv fn import_beat(sig: ms_score.Fraction) -> i64 {
 @derive(Copy)
 priv struct PointInBar { tick: i64, edge: i64, mid: i64 }
 
+// levelOfTick. A time in a tuplet but not on its clock is looked up in the
+// bar, and one that is on no level at all counts as the strongest.
 priv fn metric_level(m: Metric, tick: i64) -> i64 {
+    for t in m.tuplets {
+        let at = tick - t.on
+        if at < 0 || at > t.length { continue }
+        if at == 0 || at == t.length { return BOUNDARY }
+        let step = t.length / t.number
+        let level = t.level
+        loop {
+            if at % step == 0 { return level }
+            if step < 2 * GRID.minimum * m.unit { break }
+            step /= 2
+            level -= 1
+        }
+    }
+    bar_level(m, tick)
+}
+
+priv fn bar_level(m: Metric, tick: i64) -> i64 {
     for i in 0..m.count {
         if m.steps[i] > 0 && tick % m.steps[i] == 0 { return -i.to_i64() }
     }
     0
 }
 
-priv fn Metric.point(m: Metric, tick: i64) -> PointInBar {
+fn Metric.point(m: Metric, tick: i64) -> PointInBar {
     let level = metric_level(m, tick)
     PointInBar { tick, edge: level, mid: level }
 }
 
-priv fn Metric.strongest(m: Metric, first: i64, end: i64) -> Option<PointInBar> {
+// findMaxLevelBetween. Outside the tuplet that it splits off, an edge has
+// the level of the bar.
+fn Metric.strongest(m: Metric, first: i64, end: i64) -> Option<PointInBar> {
+    for t in m.tuplets {
+        let stop = t.on + t.length
+        if first < stop && end > stop { return .Some(PointInBar { tick: stop, edge: bar_level(m, stop), mid: BOUNDARY }) }
+        if first < t.on && end > t.on { return .Some(PointInBar { tick: t.on, edge: bar_level(m, t.on), mid: BOUNDARY }) }
+        if first < t.on || end > stop { continue }
+        let step = t.length / t.number
+        let level = t.level
+        loop {
+            let count = (end - t.on - 1) / step - (first - t.on) / step
+            if count > 0 { return .Some(PointInBar { tick: t.on + ((first - t.on) / step + 1) * step, edge: level, mid: level + count - 1 }) }
+            if step < 2 * GRID.minimum * m.unit { return .None }
+            step /= 2
+            level -= 1
+        }
+    }
     for i in 0..m.count {
         let step = m.steps[i]
         if step <= 0 { continue }
@@ -93,8 +150,26 @@ priv struct Cost {
     complex: bool = false
 }
 
-priv fn Durations.gap(mut out: Durations, ticks: i64) {
-    let remaining = ms_score.Fraction.from_ticks(ticks.to_i32())
+// A written length: `time` in parts, times the ratio of a tuplet around it.
+fn Metric.written(m: Metric, time: i64, ratio: (i64, i64)) -> ms_score.Fraction {
+    let num = time * ratio.0
+    let den = 4 * ms_score.DIVISION.to_i64() * m.unit * ratio.1
+    let a = num
+    let b = den
+    while b != 0 { let c = a % b; a = b; b = c }
+    ms_score.Fraction.new((num / a).to_i32(), (den / a).to_i32())
+}
+
+// findTupletRatio.
+fn Metric.ratio(m: Metric, first: i64, end: i64) -> (i64, i64) {
+    for t in m.tuplets {
+        if first >= t.on && end <= t.on + t.length { return (t.number, tuplet_limits(t.number).normal.to_i64()) }
+    }
+    (1, 1)
+}
+
+priv fn Durations.gap(mut out: Durations, length: ms_score.Fraction) {
+    let remaining = length
     let longest = ms_score.DurationType.VLong
     while remaining.num > 0 {
         let d = ms_score.Duration.fit(remaining, 1, longest)
@@ -108,33 +183,32 @@ priv fn Durations.gap(mut out: Durations, ticks: i64) {
     }
 }
 
-priv fn duration_count(ticks: i64) -> i64 {
+fn Metric.duration_count(m: Metric, time: i64) -> i64 {
     let out = Durations { rest: false, first: PointInBar { tick: 0, edge: 0, mid: 0 } }
-    out.gap(ticks)
+    out.gap(m.written(time, (1, 1)))
     out.cost.symbols
 }
 
-priv fn Durations.emit(mut out: Durations, end: PointInBar) {
-    let length = end.tick - out.first.tick
-    out.gap(length)
+priv fn Durations.emit(mut out: Durations, m: Metric, end: PointInBar) {
+    out.gap(m.written(end.tick - out.first.tick, m.ratio(out.first.tick, end.tick)))
     out.first = end
 }
 
-priv fn Durations.append(mut out: Durations, end: PointInBar) {
-    if out.rest { out.emit(end); return }
+priv fn Durations.append(mut out: Durations, m: Metric, end: PointInBar) {
+    if out.rest { out.emit(m, end); return }
     if out.middle is .Some(mid) {
         let first = out.first
         if mid.mid - first.edge > 1 || mid.mid - end.edge > 1
-            || duration_count(end.tick - first.tick) >= duration_count(mid.tick - first.tick) + duration_count(end.tick - mid.tick) {
-            out.emit(mid)
+            || m.duration_count(end.tick - first.tick) >= m.duration_count(mid.tick - first.tick) + m.duration_count(end.tick - mid.tick) {
+            out.emit(m, mid)
         }
     }
     out.middle = .Some(end)
 }
 
-priv fn Metric.divide(m: Metric, a: PointInBar, b: PointInBar, mut out: Durations) {
+fn Metric.divide(m: Metric, a: PointInBar, b: PointInBar, mut out: Durations) {
     let length = b.tick - a.tick
-    if length >= 2 * GRID.minimum && m.strongest(a.tick, b.tick) is .Some(p) {
+    if length >= 2 * GRID.minimum * m.unit && m.strongest(a.tick, b.tick) is .Some(p) {
         let triple = (m.num == 3 || m.num == 9) && (a.tick == 0 || b.tick == m.steps[0]) && length * 3 == m.steps[0] * 2
         let beat = m.steps[if m.num % 4 == 0 { 2 } else { 1 }]
         let tail = out.rest && m.compound && a.tick % beat * 3 == beat && b.tick % beat == 0
@@ -144,7 +218,7 @@ priv fn Metric.divide(m: Metric, a: PointInBar, b: PointInBar, mut out: Duration
             return
         }
     }
-    out.append(b)
+    out.append(m, b)
 }
 
 priv fn subdivide(m: Metric, start: i64, end: i64, rest: bool, collect: bool) -> Durations {
@@ -152,7 +226,7 @@ priv fn subdivide(m: Metric, start: i64, end: i64, rest: bool, collect: bool) ->
     let out = Durations { rest, first, collect }
     let last = m.point(end)
     m.divide(first, last, mut out)
-    if !rest { out.emit(last) }
+    if !rest { out.emit(m, last) }
     out
 }
 
@@ -161,8 +235,32 @@ priv fn metric_durations(m: Metric, start: i64, end: i64, rest: bool) -> Vec<ms_
 }
 
 priv fn rhythm_cost(metric: Metric, on: i64, off: i64, rest: bool) -> Cost {
-    if on == off { return Cost {} }
+    if on < 0 || off <= on || off > metric.steps[0] { return Cost {} }
     subdivide(metric, on, off, rest, false).cost
+}
+
+test "MidiImportTests metricDivisionsOfTuplet and findMaxLevelBetween" {
+    let four = ms_score.Fraction.new(4, 4)
+    let m = metric_in(four, 1, [Clock { on: 480, length: 480, number: 3, voice: 0 }])
+    assert m.tuplets[0].level == -3
+    // Between two times: where the strongest one is, and its level, with
+    // one more for each further time of that level.
+    let cases: [(i64, i64, i64, i64); 10] = [
+        (0, 240, 120, -4), (0, 480, 240, -3), (0, 720, 480, BOUNDARY), (0, 960, 480, BOUNDARY), (0, 1600, 960, BOUNDARY),
+        (480, 720, 640, -3), (480, 960, 640, -2), (480, 1440, 960, BOUNDARY), (640, 800, 720, -4), (640, 960, 800, -3)
+    ]
+    for (start, end, tick, level) in cases {
+        let .Some(p) = m.strongest(start, end) else { assert false; return }
+        assert p.tick == tick && p.mid == level
+    }
+    for (start, end) in [(960i64, 1600i64), (1600, 1919)] {
+        let .Some(p) = m.strongest(start, end) else { assert false; return }
+        assert p.mid != BOUNDARY
+    }
+    // A whole quintuplet but for its first fifth: 1/5 tied to 3/5.
+    let five = metric_in(four, TICK, [Clock { on: 0, length: 480 * TICK, number: 5, voice: 0 }])
+    let step = 96 * TICK
+    assert metric_durations(five, step, 5 * step, false).len() == 2
 }
 
 test "MidiImportTests maxLevelBetween and excludeNodes" {

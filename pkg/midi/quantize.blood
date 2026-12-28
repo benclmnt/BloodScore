@@ -1,0 +1,286 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_midi
+
+// importmidi_quant.cpp: place all chords of a bar or tuplet at once, so
+// that they stay in order and prefer the strong beats.
+@derive(Copy)
+struct Positions {
+    grid: i64
+    length_grid: i64
+    start: i64
+    end: i64
+    can_merge: bool
+}
+
+@derive(Copy)
+struct Choice { time: i64, penalty: f64, previous: u64 }
+
+// Chords that share a range, and where they can go. All times are from the
+// start of the bar.
+struct Range {
+    bar: i64
+    start: i64
+    end: i64
+    sig: ms_score.Fraction
+    tuplet: u64
+    chords: Vec<u64> = []
+    rows: Vec<Positions> = []
+    choices: Vec<Choice> = []
+}
+
+// findQuants, findChordRangeStarts and findChordRangeEnds. A chord has its
+// own grid and stays within a beat of its attack.
+fn Passage.positions(p: Passage, mut r: Range) {
+    r.rows.clear()
+    let beat = import_beat(r.sig) * TICK
+    let whole = p.quant.basic
+    while whole < r.sig.ticks().to_i64() * TICK { whole *= 2 }
+    for i in 0..r.chords.len() {
+        let s = p.strikes[r.chords[i]]
+        let duration = std.num.min(p.earliest_release(s) - s.on, r.end - r.start)
+        let span = if i == 0 { duration } else { std.num.min(duration, s.on - p.strikes[r.chords[i - 1]].on) }
+        let step = quant_for_length(span, p.quant.basic, SHORTEST)
+        let length_grid = quant_for_length(duration, whole, SHORTEST)
+        if r.tuplet != NONE {
+            let c = p.clocks[r.tuplet]
+            step = tuplet_grid(c.length, c.number)
+            length_grid = c.length / c.number
+        }
+        let merge = i != 0 && span < SHORTEST
+        let first = std.num.max(r.start, s.on - r.bar - beat)
+        if i != 0 { first = std.num.max(first, r.rows[i - 1].start) }
+        let start = loop {
+            let pos = round_up(first, step)
+            if i != 0 && !merge && pos == r.rows[i - 1].start { pos += step }
+            if pos < r.end { break pos }
+            if step >= 2 * SHORTEST { step /= 2 }
+            else { merge = true; first = std.num.min(first, r.end - 1) / step * step }
+        }
+        r.rows.push(Positions { grid: step, length_grid, start, end: std.num.min(r.end, s.on - r.bar + beat), can_merge: merge })
+    }
+    for k in 0..r.rows.len() {
+        let i = r.rows.len() - 1 - k
+        let row = r.rows[i]
+        let end = (row.end - 1) / row.grid * row.grid
+        if i + 1 < r.rows.len() {
+            let next = r.rows[i + 1]
+            if next.end < end { end = (next.end - 1) / row.grid * row.grid }
+            if !next.can_merge && end == next.end { end -= row.grid }
+        }
+        r.rows[i].end = std.num.max(row.start, end)
+    }
+}
+
+// quantizeOnTimesInRange. The predecessor set is a growing prefix of the
+// preceding row, plus an optional equal-time merge. Store only the best
+// predecessor as we sweep each row from left to right.
+fn Passage.place_chords(p: Passage, mut r: Range, mut found: Vec<Choice>) fails { Error } {
+    if r.chords.is_empty() { return }
+    p.positions(mut r)
+    // findMetricalLevels compares times from the start of the bar with a
+    // tuplet's own time in the score, so that a tuplet has its levels in the
+    // first bar only. In other bars its times are looked up in the bar.
+    let clocks: Vec<Clock> = if r.tuplet == NONE { [] } else { [p.clocks[r.tuplet]] }
+    let metric = metric_in(r.sig, TICK, clocks)
+    r.choices.clear()
+    let prev: u64 = 0
+    for i in 0..r.rows.len() {
+        let row = r.rows[i]
+        let first = r.choices.len()
+        if first + ((row.end - row.start) / row.grid).to_u64() >= 4000000 { fail .TooLarge }
+        let min_level = std.i64.MAX
+        let grid = row.length_grid
+        loop {
+            let at = round_up(row.start, row.grid)
+            while at <= row.end {
+                if at % grid == 0 { min_level = std.num.min(min_level, metric_level(metric, at)) }
+                at += row.grid
+            }
+            if min_level != std.i64.MAX { break }
+            if grid % 2 != 0 { fail .InvalidTime }
+            grid /= 2
+        }
+        let best = prev
+        let pos = row.start
+        while pos <= row.end {
+            let level = metric_level(metric, pos)
+            let diff = (min_level - level).abs().to_f64()
+            let error = (p.strikes[r.chords[i]].on - r.bar - pos).abs().to_f64()
+            let cost = if p.quant.human {
+                if level <= min_level { error + diff * grid.to_f64() } else { error / (1.0 + diff) }
+            } else if level <= min_level { error * (1.0 + diff) } else { error }
+            let prior: u64 = 0
+            if i != 0 {
+                while prev < first && r.choices[prev].time < pos {
+                    if r.choices[prev].penalty < r.choices[best].penalty { best = prev }
+                    prev += 1
+                }
+                let base = if r.choices[best].time < pos { r.choices[best].penalty } else { std.f64.MAX }
+                prior = best
+                if row.can_merge && prev < first && r.choices[prev].time == pos {
+                    let merged = r.choices[prev].penalty + 5.0 * row.grid.to_f64()
+                    if merged < base { base = merged; prior = prev }
+                }
+                cost += base
+            }
+            r.choices.push(Choice { time: pos, penalty: cost, previous: prior })
+            pos += row.grid
+        }
+        prev = first
+    }
+    let best = prev
+    for j in prev..r.choices.len() { if r.choices[j].penalty < r.choices[best].penalty { best = j } }
+    for k in 0..r.chords.len() {
+        let id = r.chords[r.chords.len() - 1 - k]
+        let c = r.choices[best]
+        if c.penalty < found[id].penalty { found[id] = Choice { time: r.bar + c.time, penalty: c.penalty, previous: 0 } }
+        best = c.previous
+    }
+}
+
+// quantizeOnTimes: in each voice, a range ends at a barline or a tuplet.
+fn Passage.place_all(p: Passage) -> Vec<Choice> fails { Error } {
+    let found = Vec.filled(p.strikes.len(), Choice { time: 0, penalty: std.f64.MAX, previous: 0 })
+    let r = Range { bar: 0, start: 0, end: 0, sig: ms_score.Fraction.new(4, 4), tuplet: NONE }
+    let line: Vec<u64> = []
+    for voice in 0..ms_score.VOICES {
+        line.clear()
+        for id in p.order { if p.strikes[id].voice == voice { line.push(id) } }
+        let bar: i32 = -1
+        let end: i64 = 0
+        let i: u64 = 0
+        while i < line.len() {
+            let s = p.strikes[line[i]]
+            let start = end
+            if s.bar != bar {
+                bar = s.bar
+                start = p.bar_start(bar)
+                r.bar = start
+                r.sig = p.sig_at(start)
+            }
+            r.tuplet = s.tuplet
+            let first = i
+            while i < line.len() && p.strikes[line[i]].bar == bar && p.strikes[line[i]].tuplet == s.tuplet { i += 1 }
+            r.chords.clear()
+            if s.tuplet != NONE {
+                start = p.clocks[s.tuplet].on
+                end = p.clocks[s.tuplet].end()
+            } else {
+                end = p.bar_start(bar + 1)
+                if i < line.len() && p.strikes[line[i]].bar == bar { end = p.clocks[p.strikes[line[i]].tuplet].on }
+                // addChordsFromPrevRange: chords just before the range, which
+                // go where the penalty is lower.
+                if start != r.bar {
+                    let k = first
+                    while k > 0 && p.strikes[line[k - 1]].on > start - p.quant.basic / 2 { k -= 1 }
+                    for j in k..first { if p.strikes[line[j]].tuplet == NONE { r.chords.push(line[j]) } }
+                }
+            }
+            for j in first..i { r.chords.push(line[j]) }
+            r.start = start - r.bar
+            r.end = end - r.bar
+            if r.end <= r.start { fail .InvalidTime }
+            p.place_chords(mut r, mut found)?
+        }
+    }
+    found
+}
+
+// preserveLegato: remove a small overlap with the next chord of the voice.
+fn Passage.keep_legato(p: Passage, place: u64, off: i64, inside: bool) -> i64 {
+    let s = p.strikes[p.order[place]]
+    for i in place + 1..p.order.len() {
+        let next = p.strikes[p.order[i]]
+        if next.on >= off { break }
+        if next.voice != s.voice { continue }
+        let cross = off - next.on
+        if (next.tuplet != NONE) != inside { return off }
+        let small = if inside {
+            let c = p.clocks[next.tuplet]
+            cross < c.length / c.number
+        } else { 2 * cross < next.on - s.on && 2 * cross < p.quant.basic }
+        return if small { next.on } else { off }
+    }
+    off
+}
+
+// quantizeOffTimeForTuplet and quantizeOffTimeForNonTuplet.
+fn Passage.place_release(p: Passage, place: u64, t: PlayedTone) -> (i64, i64) {
+    let s = p.strikes[p.order[place]]
+    if t.tuplet != NONE {
+        let c = p.clocks[t.tuplet]
+        let (off, grid) = tuplet_off(s.on, t.off, c.length, c.number, c.on)
+        off = p.keep_legato(place, off, true)
+        return if off < c.on { (c.on, c.length) } else if off > c.end() { (c.end(), c.length) } else { (off, grid) }
+    }
+    let (off, grid) = release_grid(s.on, t.off, p.quant.basic, SHORTEST)
+    off = p.keep_legato(place, off, false)
+    if s.tuplet != NONE && off < p.clocks[s.tuplet].end() { return (p.clocks[s.tuplet].end(), p.clocks[s.tuplet].length) }
+    for i in place + 1..p.order.len() {
+        let next = p.strikes[p.order[i]]
+        if next.on >= off + p.widest { break }
+        if next.tuplet == NONE || next.voice != s.voice || next.tuplet == s.tuplet { continue }
+        let c = p.clocks[next.tuplet]
+        if c.end() <= off { continue }
+        return if off > c.on { (c.on, c.length) } else { (off, grid) }
+    }
+    (off, grid)
+}
+
+// quantizeChords.
+fn Passage.quantize_chords(mut p: Passage) fails { Error } {
+    // applyTupletStaccato
+    for id in p.order {
+        let s = p.strikes[id]
+        for i in s.first..s.first + s.count {
+            let t = p.tones[i]
+            if t.staccato && t.tuplet != NONE { p.tones[i].off = s.on + p.clocks[t.tuplet].length / p.clocks[t.tuplet].number }
+        }
+    }
+    let found = p.place_all()?
+    p.order.sort_by { a, b => found[a].time.cmp(found[b].time) }
+    // findQuantizedChords: chords of a voice that meet become one. A tone
+    // that would end before its new attack keeps its length.
+    let kept: u64 = 0
+    for i in 0..p.order.len() {
+        let id = p.order[i]
+        let on = found[id].time
+        let delta = on - p.strikes[id].on
+        let into = id
+        let j = kept
+        while j > 0 && p.strikes[p.order[j - 1]].on == on {
+            j -= 1
+            if p.strikes[p.order[j]].voice == p.strikes[id].voice { into = p.order[j] }
+        }
+        if into != id {
+            p.join(into, id)
+            if p.strikes[into].tuplet == NONE { p.strikes[into].tuplet = p.strikes[id].tuplet }
+        } else {
+            p.strikes[id].on = on
+            p.order[kept] = id
+            kept += 1
+        }
+        let s = p.strikes[into]
+        for k in s.first..s.first + s.count { if on >= p.tones[k].off { p.tones[k].off += delta } }
+    }
+    p.order.truncate(kept)
+    for i in 0..p.order.len() {
+        let s = p.strikes[p.order[i]]
+        for j in s.first..s.first + s.count {
+            let t = p.tones[j]
+            if t.tuplet != NONE && s.on >= p.clocks[t.tuplet].end() { t.tuplet = NONE }
+            let (off, step) = p.place_release(i, t)
+            t.off = off
+            t.step = step
+            p.tones[j] = t
+        }
+    }
+    // removeUselessTupletReferences
+    for id in p.order {
+        let s = p.strikes[id]
+        if s.tuplet != NONE && s.on >= p.clocks[s.tuplet].end() { p.strikes[id].tuplet = NONE }
+        for j in s.first..s.first + s.count {
+            if p.tones[j].tuplet != NONE && p.tones[j].off <= p.clocks[p.tones[j].tuplet].on { p.tones[j].tuplet = NONE }
+        }
+    }
+}

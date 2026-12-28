@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_midi
+
+// importmidi_tuplet_filter.cpp: which of the possible tuplets of a bar to
+// write. At most 17 take part, so that a set of them is a mask.
+priv const MAX_FITS: u64 = 17
+
+// TupletErrorResult.
+@derive(Copy)
+struct FitError {
+    error: f64 = 0.0
+    filled: f64 = 0.0
+    rests: f64 = 0.0
+    voices: u64 = 0
+    count: u64 = 0
+}
+
+// Two choices are often equal but for the last bit of these values, so they
+// must count in whole notes, as in MuseScore.
+priv fn in_wholes(time: i64, parts: u64 = 1) -> f64 {
+    time.to_f64() / (4 * ms_score.DIVISION.to_i64() * TICK * parts.to_i64()).to_f64()
+}
+
+priv fn relative(a: f64, b: f64) -> f64 { if a == b { 0.0 } else { (a - b) / (if a > b { a } else { b }) } }
+
+fn FitError.better(a: FitError, b: FitError) -> bool {
+    let value = relative(a.error, b.error) - relative(a.filled, b.filled) + relative(a.rests, b.rests)
+    if value == 0.0 { value = relative(a.voices.to_f64(), b.voices.to_f64()) + relative(a.count.to_f64(), b.count.to_f64()) }
+    value < 0.0
+}
+
+// The times a voice is busy, for a few voices.
+@derive(Copy)
+struct Busy { voice: u64, on: i64, off: i64 }
+
+priv fn is_busy(rows: [Busy], voice: u64, on: i64, off: i64) -> bool {
+    for r in rows { if r.voice == voice && r.off > on && r.on < off { return true } }
+    false
+}
+
+priv fn free_voice(rows: [Busy], on: i64, off: i64) -> u64 {
+    let voice: u64 = 0
+    while is_busy(rows, voice, on, off) { voice += 1 }
+    voice
+}
+
+// tupletVoiceLimit: with several voices, one is for the other chords.
+fn Passage.tuplet_voices(p: Passage) -> u64 { if p.voices == 1 { 1 } else { p.voices - 1 } }
+
+// isMoreTupletVoicesAllowed.
+fn Passage.may_share(p: Passage, used: u64, tones: u64) -> bool { used < tones && used < p.tuplet_voices() }
+
+// removeUselessTuplets: of two tuplets with one ratio, where the longer has
+// chords only inside the shorter, keep the shorter.
+fn Passage.remove_longer(p: Passage, mut fits: Vec<Fit>) {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..fits.len() { order.push((fits[i].number.to_u64() << 48 | fits[i].length.to_u64(), i)) }
+    // Many are equal, and which of them comes first matters later.
+    ms_score.sort_like_libcxx(mut order) { x => x.0 }
+    let sorted: Vec<Fit> = Vec.with_capacity(fits.len())
+    for x in order { sorted.push(fits[x.1].clone()) }
+    fits = move sorted
+    let gone = Vec.filled(fits.len(), false)
+    for i in 0..fits.len() {
+        if gone[i] { continue }
+        for j in i + 1..fits.len() {
+            if fits[j].number != fits[i].number { break }
+            if gone[j] || fits[i].on < fits[j].on || fits[i].end() > fits[j].end() { continue }
+            let chords = fits[j].chords.view_of()
+            if p.strikes[chords[chords.len() - 1]].on < fits[i].end() && p.strikes[chords[0]].on >= fits[i].on { gone[j] = true }
+        }
+    }
+    let i: u64 = 0
+    fits.retain { _ => i += 1; !gone[i - 1] }
+}
+
+// A red-black tree of errors, like libc++'s std::map. FitError.better isn't
+// transitive, so that the order of the rows, and which of them counts as
+// equal to another and is left out, depend on the comparisons on the way.
+struct ErrorTree {
+    keys: Vec<FitError> = []
+    fits: Vec<u64> = []
+    up: Vec<u64> = []
+    /// The left and the right child of each row.
+    down: Vec<[u64; 2]> = []
+    red: Vec<bool> = []
+    root: u64 = NONE
+}
+
+fn ErrorTree.side(t: ErrorTree, x: u64) -> u64 { if t.down[t.up[x]][0] == x { 0 } else { 1 } }
+
+/// Moves a row down to one side; its child on the other side takes its place.
+fn ErrorTree.rotate(mut t: ErrorTree, x: u64, side: u64) {
+    let y = t.down[x][1 - side]
+    let inner = t.down[y][side]
+    t.down[x][1 - side] = inner
+    if inner != NONE { t.up[inner] = x }
+    t.up[y] = t.up[x]
+    if t.up[x] == NONE { t.root = y } else {
+        let at = t.side(x)
+        t.down[t.up[x]][at] = y
+    }
+    t.down[y][side] = x
+    t.up[x] = y
+}
+
+fn ErrorTree.insert(mut t: ErrorTree, key: FitError, fit: u64) {
+    let up = NONE
+    let side: u64 = 0
+    let at = t.root
+    while at != NONE {
+        up = at
+        if key.better(t.keys[at]) { side = 0 } else if t.keys[at].better(key) { side = 1 } else { return }
+        at = t.down[at][side]
+    }
+    let x = t.keys.len()
+    t.keys.push(key)
+    t.fits.push(fit)
+    t.up.push(up)
+    t.down.push([NONE, NONE])
+    t.red.push(up != NONE)
+    if up == NONE { t.root = x; return }
+    t.down[up][side] = x
+    while x != t.root && t.red[t.up[x]] {
+        let parent = t.up[x]
+        let grand = t.up[parent]
+        let half = t.side(parent)
+        let uncle = t.down[grand][1 - half]
+        if uncle != NONE && t.red[uncle] {
+            t.red[parent] = false
+            t.red[uncle] = false
+            t.red[grand] = grand != t.root
+            x = grand
+            continue
+        }
+        if t.side(x) != half { t.rotate(parent, half); parent = x }
+        t.red[parent] = false
+        t.red[grand] = true
+        t.rotate(grand, 1 - half)
+        return
+    }
+}
+
+/// The tuplets from the least error on.
+fn ErrorTree.in_order(t: ErrorTree) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(t.keys.len())
+    let path: Vec<u64> = []
+    let at = t.root
+    loop {
+        while at != NONE { path.push(at); at = t.down[at][0] }
+        let x = path.pop() ?? NONE
+        if x == NONE { return out }
+        out.push(t.fits[x])
+        at = t.down[x][1]
+    }
+}
+
+// removeExtraTuplets.
+priv fn remove_worst(mut fits: Vec<Fit>) {
+    if fits.len() <= MAX_FITS { return }
+    let errors = ErrorTree {}
+    for i in 0..fits.len() {
+        let n = fits[i].chords.len()
+        errors.insert(FitError {
+            error: in_wholes(fits[i].error, n), filled: n.to_f64() / fits[i].number.to_f64(), rests: in_wholes(fits[i].rests), voices: 1, count: 1
+        }, i)
+    }
+    let order = errors.in_order()
+    let kept: Vec<Fit> = []
+    for k in 0..std.num.min(MAX_FITS, order.len()) { kept.push(fits[order[k]].clone()) }
+    fits = kept
+}
+
+test "a tree of errors keeps the order of consistent ones, and one of equals" {
+    let tree = ErrorTree {}
+    let expected: Vec<u64> = []
+    for i in 0..200 {
+        // 7 and 200 have no common factor: each of 0..200 once.
+        let value = i * 7 % 200
+        tree.insert(FitError { error: (value + 1).to_f64(), filled: 1.0, rests: 1.0, voices: 1, count: 1 }, value)
+        tree.insert(FitError { error: (value + 1).to_f64(), filled: 1.0, rests: 1.0, voices: 1, count: 1 }, 1000)
+        expected.push(i)
+    }
+    assert tree.in_order() == expected
+    // Balanced: no way down has more than 2 * log2(201) rows.
+    for i in 0..tree.keys.len() {
+        let depth: u64 = 0
+        let x = i
+        while x != NONE { x = tree.up[x]; depth += 1 }
+        assert depth <= 15
+    }
+}
+
+// findLongestUncommonGroup. MuseScore compares the first tuplet with
+// itself, so that it is never in the group.
+fn Passage.apart(p: Passage, fits: [Fit]) -> u64 {
+    let rows: Vec<(i64, i64, u64)> = []
+    for i in 0..fits.len() { rows.push((p.fit_end(fits[i]), fits[i].on, i)) }
+    rows.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { b.1.cmp(a.1) } }
+    let set: u64 = 0
+    let last = rows[0]
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if i > 0 && (r.0 == rows[i - 1].0 || r.1 < last.0) { continue }
+        if for id in fits[r.2].chords { if fits[last.2].chords.contains(id) { break true } } else { false } { continue }
+        last = r
+        set |= 1 << r.2
+    }
+    set
+}
+
+// areInCommons: two tuplets can share only their first chord.
+fn Passage.exclude(p: Passage, a: Fit, b: Fit) -> bool {
+    for i in 0..a.chords.len() {
+        for j in 0..b.chords.len() {
+            if a.chords[i] != b.chords[j] { continue }
+            if a.slot != 0 || b.slot != 0 || i != 0 || j != 0 || !p.may_share(1, p.strikes[a.chords[i]].count) { return true }
+        }
+    }
+    false
+}
+
+struct FitSearch {
+    /// For each tuplet, those that it cannot be written with.
+    against: Vec<u64> = []
+    ends: Vec<i64> = []
+    /// Tuplets from here on are all compatible.
+    commons: u64
+    picked: Vec<u64> = []
+    busy: Vec<Busy> = []
+    voices: u64 = 0
+    best: Vec<u64> = []
+    error: FitError = FitError {}
+}
+
+// prepareVoiceIntervals.
+fn FitSearch.place(mut f: FitSearch, fits: [Fit]) {
+    f.busy.clear()
+    f.voices = 0
+    for i in f.picked {
+        let voice = free_voice(f.busy, fits[i].on, f.ends[i])
+        f.busy.push(Busy { voice, on: fits[i].on, off: f.ends[i] })
+        f.voices = std.num.max(f.voices, voice + 1)
+    }
+}
+
+// canUseIndex and isInCommonIndexes.
+fn Passage.can_add(p: Passage, f: FitSearch, fits: [Fit], i: u64) -> bool {
+    if fits[i].slot == 0 {
+        let first = fits[i].chords[0]
+        let used: u64 = 0
+        for k in f.picked { if fits[k].slot == 0 && fits[k].chords[0] == first { used += 1 } }
+        if used > 0 && !p.may_share(used, p.strikes[first].count) { return false }
+    }
+    let voices = std.num.max(f.voices, free_voice(f.busy, fits[i].on, f.ends[i]) + 1)
+    voices == 1 || fits[i].chords.len() >= tuplet_limits(fits[i].number).beside
+}
+
+fn FitSearch.excluded(f: FitSearch, i: u64) -> bool {
+    for k in f.picked { if (f.against[k] & (1 << i)) != 0 { return true } }
+    false
+}
+
+// tryUpdateBestIndexes and findTupletError.
+fn Passage.try_picked(p: Passage, mut f: FitSearch, fits: [Fit]) {
+    let error: i64 = 0
+    let rests: i64 = 0
+    let chords: u64 = 0
+    let places: i64 = 0
+    for i in f.picked {
+        error += fits[i].error
+        rests += fits[i].rests
+        chords += fits[i].chords.len()
+        places += fits[i].number
+    }
+    for i in 0..fits.len() {
+        if f.picked.contains(i) { continue }
+        for id in fits[i].chords {
+            if !(for k in f.picked { if fits[k].chords.contains(id) { break true } } else { false }) { error += p.on_error(p.strikes[id]) }
+        }
+    }
+    let e = FitError {
+        error: in_wholes(error, chords), filled: chords.to_f64() / places.to_f64(), rests: in_wholes(rests), voices: f.voices, count: f.picked.len()
+    }
+    if f.error.count != 0 && !e.better(f.error) { return }
+    f.error = e
+    f.best = f.picked.clone()
+}
+
+// findNextTuplet. `addable` is the set of tuplets that can still be added.
+fn Passage.search(p: Passage, mut f: FitSearch, fits: [Fit], addable: u64) {
+    let valid = addable
+    while valid != 0 {
+        let index = valid.trailing_zeros()
+        let rest = f.picked.is_empty() && index == f.commons
+        if rest { for i in index..fits.len() { f.picked.push(i) } } else { f.picked.push(index) }
+        f.place(fits)
+        let limit = if rest { f.commons } else { index }
+        if !rest {
+            valid &= ~(1 << index)
+            let left = valid & ~f.against[index]
+            for i in index + 1..fits.len() { if (left & (1 << i)) != 0 && !p.can_add(f, fits, i) { left &= ~(1 << i) } }
+            if left != 0 {
+                p.search(mut f, fits, left)
+                f.picked.truncate(f.picked.len() - 1)
+                continue
+            }
+        }
+        let more = for i in 0..limit {
+            if !f.picked.contains(i) && !f.excluded(i) && p.can_add(f, fits, i) { break true }
+        } else { false }
+        if !more { p.try_picked(mut f, fits) }
+        if rest { return }
+        f.picked.truncate(f.picked.len() - 1)
+    }
+}
+
+// filterTuplets.
+fn Passage.filter(p: Passage, mut fits: Vec<Fit>) {
+    p.remove_longer(mut fits)
+    remove_worst(mut fits)
+    let apart = p.apart(fits)
+    let commons = fits.len()
+    let size = apart.popcount()
+    if size > 1 {
+        // moveUncommonTupletsToEnd
+        commons -= size
+        let to = fits.len() - 1
+        for k in 0..fits.len() {
+            let i = fits.len() - 1 - k
+            if (apart & (1 << i)) == 0 { continue }
+            if i != to {
+                let a = fits[i].clone()
+                fits[i] = fits[to].clone()
+                fits[to] = a
+            }
+            if to > 0 { to -= 1 }
+        }
+    }
+    let f = FitSearch { commons, against: Vec.filled(fits.len(), 0) }
+    for i in 0..fits.len() {
+        f.ends.push(p.fit_end(fits[i]))
+        for j in 0..i {
+            if p.exclude(fits[i], fits[j]) { f.against[i] |= 1 << j; f.against[j] |= 1 << i }
+        }
+    }
+    p.search(mut f, fits, (1 << fits.len()) - 1)
+    let kept: Vec<Fit> = []
+    for i in f.best { kept.push(fits[i].clone()) }
+    fits = kept
+}

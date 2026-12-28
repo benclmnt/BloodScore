@@ -1,79 +1,119 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace ms_midi
 
-// Simplify::lengthenNote. Ties from another bar may only change the
-// duration in their final bar; never add staccato to such a continuation.
-priv fn lengthen(on: i64, off: i64, stop: i64, step: i64, meter: ms_score.SigEvent, drums: bool, human: bool = false) -> (i64, bool) {
+// Simplify::lengthenNote: the release, from `off` to `stop` in steps, that
+// takes the fewest note and rest values. `on` is where the last bar or
+// tuplet begins for a tone that is `tied` into it: it never gets staccato.
+// All times are from the start of the bar.
+priv fn lengthen(metric: Metric, on: i64, off: i64, stop: i64, step: i64, tied: bool, quant: Quantization, drums: bool) -> (i64, bool) {
     if step <= 0 || off + step > stop { return (off, false) }
-    let sig = meter.nominal
-    let bar = off - (off - meter.tick.to_i64()) % sig.ticks().to_i64()
-    let start = std.num.max(on, bar)
-    let metric = metric_for(sig)
-    let orig = rhythm_cost(metric, start - bar, off - bar, false)
-    let rest = rhythm_cost(metric, off - bar, stop - bar, true)
+    let orig = rhythm_cost(metric, on, off, false)
+    let rest = rhythm_cost(metric, off, stop, true)
     let best = orig.units + rest.units
     let release = off
-    let simple = true
+    let units: i64 = 0
     let candidate = off + step
     while candidate <= stop {
-        let note = rhythm_cost(metric, start - bar, candidate - bar, false)
-        if note.units < best && (drums || human || note.units <= 3) {
-            let total = note.units + rhythm_cost(metric, candidate - bar, stop - bar, true).units
-            if total < best { best = total; release = candidate; simple = note.units <= 3 }
+        let note = rhythm_cost(metric, on, candidate, false).units
+        if note < best && (drums || quant.human || note <= 3) {
+            let total = note + rhythm_cost(metric, candidate, stop, true).units
+            if total < best { best = total; release = candidate; units = note }
         }
         candidate += step
     }
-    if drums || (release - off) * 10 < (release - start) * 3 { return (release, false) }
-    if start == on && simple { return (release, true) }
-    if !human && (orig.symbols + rest.symbols) * 2 - best <= 2 && !orig.complex && !rest.complex { return (off, false) }
+    if drums || (release - off) * 10 < (release - on) * 3 { return (release, false) }
+    if !tied && units <= 3 { return (release, true) }
+    if !quant.human && (orig.symbols + rest.symbols) * 2 - best <= 2 && !orig.complex && !rest.complex { return (off, false) }
     (release, false)
 }
 
-// Quantize::quantizeToLarge on the release: a note already ending on
-// a beat cannot extend into the following one.
-priv fn release_beat(off: i64, meter: ms_score.SigEvent) -> i64 {
-    let beat = import_beat(meter.nominal)
-    off + (beat - (off - meter.tick.to_i64()) % beat) % beat
+// findTupletsInBarForDuration, from the start of the bar.
+fn Passage.clocks_in(p: Passage, voice: u64, bar: i64, from: i64, to: i64) -> Vec<Clock> {
+    let clocks: Vec<Clock> = []
+    let i = p.turn(bar)
+    while i < p.turns.len() && p.clocks[p.turns[i]].on < to {
+        let c = p.clocks[p.turns[i]]
+        if c.voice == voice && from < c.end() { c.on -= bar; clocks.push(c) }
+        i += 1
+    }
+    clocks
 }
 
-// minimizeNumberOfRests runs before and after separation. Skip attacks
-// inside this note, but do not extend past the first following attack of
-// its own voice, the next tuplet, a meter change or the end of the beat.
-priv fn simplify_pitched(mut plan: Notation, sigs: ms_score.SigMap) {
-    let i: u64 = 0
-    let group: u64 = 0
-    while i < plan.notes.len() {
-        let n = plan.notes[i]
-        let on = n.attack.on
-        let off = n.attack.off
-        if i > 0 && n.voice != plan.notes[i - 1].voice { group = 0 }
-        while group < plan.tuplets.len() && (plan.tuplets[group].voice != n.voice
-            || plan.tuplets[group].start + plan.tuplets[group].length <= on) { group += 1 }
-        let j = i + 1
-        while j < plan.notes.len() && plan.notes[j].voice == n.voice && plan.notes[j].attack.on == on
-            && plan.notes[j].attack.off == off && plan.notes[j].release_step == n.release_step { j += 1 }
-        if n.release_step == 0 { i = j; continue }
-        let meter = sigs.sig(off.to_i32())
-        let stop = release_beat(off, meter)
-        if group < plan.tuplets.len() { stop = std.num.min(stop, plan.tuplets[group].start) }
-        if stop > off && sigs.sig((stop - 1).to_i32()).tick != meter.tick { i = j; continue }
-        if stop > off {
-            let next = j
-            while next < plan.notes.len() && plan.notes[next].voice == n.voice {
-                let tick = plan.notes[next].attack.on
-                if tick >= off { stop = std.num.min(stop, tick); break }
-                next += 1
+/// The metric of a bar with the tuplets of a voice that sound in a range.
+fn Passage.metric(p: Passage, voice: u64, bar: i64, from: i64, to: i64) -> Metric {
+    metric_in(p.sig_at(bar), TICK, p.clocks_in(voice, bar, from, to))
+}
+
+// minimizeNumberOfRests: a tone can fill up its beat or its subdivision of
+// a tuplet, but not meet the next chord of its voice or enter a tuplet.
+fn Passage.simplify_lengths(mut p: Passage) {
+    for i in 0..p.order.len() {
+        let s = p.strikes[p.order[i]]
+        for j in s.first..s.first + s.count {
+            if p.drums { p.shorten_hit(i, j) }
+            let t = p.tones[j]
+            let bar = p.bar_start(p.bar_at(t.off))
+            if bar == t.off { continue }
+            let sig = p.sig_at(bar)
+            let on = std.num.max(s.on, bar)
+            if s.tuplet != NONE && t.off >= p.clocks[s.tuplet].end() { on = p.clocks[s.tuplet].end() }
+            let stop = bar + sig.ticks().to_i64() * TICK
+            if t.tuplet != NONE {
+                let c = p.clocks[t.tuplet]
+                if t.off == c.end() { continue }
+                stop = if p.drums { c.end() } else { bar + round_up(t.off - bar, c.length / c.number) }
             }
-            let (release, staccato) = lengthen(on, off, stop, n.release_step, meter, false, plan.quant.human)
-            if release > off {
-                for k in i..j {
-                    plan.notes[k].attack.off = release
-                    plan.notes[k].staccato = n.staccato || staccato
+            stop = std.num.min(stop, bar + round_up(t.off - bar, import_beat(sig) * TICK))
+            let k = i + 1
+            while k < p.order.len() {
+                let next = p.strikes[p.order[k]]
+                if next.on >= stop + p.widest { break }
+                if next.voice == s.voice && next.on >= t.off {
+                    stop = std.num.min(stop, next.on)
+                    if next.tuplet != NONE && t.tuplet == NONE { stop = std.num.min(stop, p.clocks[next.tuplet].on) }
+                    break
                 }
-                plan.end = std.num.max(plan.end, release)
+                k += 1
             }
+            if stop <= t.off { continue }
+            let metric = p.metric(s.voice, bar, t.off, stop)
+            let (off, staccato) = lengthen(metric, on - bar, t.off - bar, stop - bar, t.step, on != s.on, p.quant, p.drums)
+            if off == t.off - bar { continue }
+            p.tones[j].off = bar + off
+            if staccato { p.tones[j].staccato = true }
         }
-        i = j
+    }
+    p.remove_empty_clocks()
+}
+
+priv fn round_up(time: i64, grid: i64) -> i64 { (time + grid - 1) / grid * grid }
+
+// shortenDrumNote: a hit has no length of its own.
+fn Passage.shorten_hit(mut p: Passage, place: u64, tone: u64) {
+    let s = p.strikes[p.order[place]]
+    if s.tuplet != NONE {
+        let c = p.clocks[s.tuplet]
+        let step = c.length / c.number
+        let off = std.num.min(s.on + step, c.end())
+        if p.tones[tone].off > off {
+            p.tones[tone].off = off
+            p.tones[tone].tuplet = s.tuplet
+            p.tones[tone].step = step
+        }
+        return
+    }
+    for k in place + 1..p.order.len() {
+        let next = p.strikes[p.order[k]]
+        if next.voice != s.voice { continue }
+        let step = ms_score.DIVISION.to_i64() * TICK / 8
+        let off = s.on + step
+        if next.tuplet != NONE { off = std.num.min(off, p.clocks[next.tuplet].on) }
+        if off < p.tones[tone].off {
+            p.tones[tone].off = off
+            p.tones[tone].tuplet = NONE
+            p.tones[tone].step = step
+        }
+        return
     }
 }
 
