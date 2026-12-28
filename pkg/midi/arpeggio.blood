@@ -6,6 +6,67 @@ priv fn played_arpeggio(s: ms_score.Score, id: ms_score.ItemId) -> bool {
     id.ok() && enabled(s, id) && s.get_int(id, .ArpeggioType) != ms_score.ArpeggioType.Bracket.to_int()
 }
 
+/// The arpeggio of a chord above in the part that goes down over `chord`, which has none of its own. MuseScore 4.7.8
+/// draws it over both chords, and rolls the upper one alone (MuseScore issue 14362).
+priv fn arpeggio_above(s: ms_score.Score, chord: ms_score.ItemId) -> ms_score.ItemId {
+    let seg = s.parent(chord)
+    if !seg.ok() || !(s.kind(seg) is .Segment) { return ms_score.NO_ITEM }
+    let track = s.track(chord)
+    let first = s.part_of(s.staff_of(chord)).staff * ms_score.VOICES
+    for i in 0..track - first {
+        // The nearest one, as in layout.
+        let cr = s.el(seg, track - 1 - i)
+        if !cr.ok() || !(s.kind(cr) is .Chord) { continue }
+        let arp = s.child(cr, .Arpeggio)
+        if arp.ok() && s.track(arp).to_i64() + s.get_int(arp, .ArpeggioSpan).to_i64() > track.to_i64() {
+            return if played_arpeggio(s, arp) { arp } else { ms_score.NO_ITEM }
+        }
+    }
+    ms_score.NO_ITEM
+}
+
+/// What an arpeggio over several chords rolls: the keys of all, how many notes they have, and the length of the shortest.
+struct Spread { keys: [bool; 128] = [false; 128], count: i64 = 0, ticks: i64 = std.i64.MAX, chords: u64 = 0 }
+
+fn rolled(s: ms_score.Score, arp: ms_score.ItemId) -> Spread {
+    let roll = Spread {}
+    let top = s.parent(arp)
+    let part = s.part_of(s.staff_of(top))
+    let seg = s.parent(top)
+    let first = s.track(top)
+    let end = if seg.ok() && s.kind(seg) is .Segment && s.get_int(arp, .ArpeggioSpan) > 1 { (part.staff + part.staves) * ms_score.VOICES } else { first + 1 }
+    for track in first..end {
+        let cr = if track == first { top } else { s.el(seg, track) }
+        if !cr.ok() || !(s.kind(cr) is .Chord) || track != first && (s.child(cr, .Arpeggio).ok() || arpeggio_above(s, cr) != arp) { continue }
+        roll.chords += 1
+        roll.ticks = std.num.min(roll.ticks, s.actual_ticks(cr).ticks().to_i64())
+        let note = s.first_child(cr)
+        for _ in 0..s.chord_rest(cr).notes.to_u64() {
+            roll.keys[written_key(s, note)] = true
+            roll.count += 1
+            note = s.next(note)
+        }
+    }
+    roll
+}
+
+/// Whether a glissando leaves `chord`: a MIDI file has either that or the roll.
+priv fn slid(s: ms_score.Score, chord: ms_score.ItemId) -> bool {
+    let note = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes.to_u64() {
+        if s.child(note, .Glissando).ok() { return true }
+        note = s.next(note)
+    }
+    false
+}
+
+/// How many keys come before `key`.
+fn Spread.before(roll: Spread, key: u64, down: bool) -> i64 {
+    let n: i64 = 0
+    for k in 0..128u64 { if roll.keys[k] && (if down { k > key } else { k < key }) { n += 1 } }
+    n
+}
+
 // ArpeggioRenderer::arpeggioNotes keeps the first note per written MIDI
 // pitch. Its offset step uses the full chord size (including unisons and
 // muted notes), even though only unique pitches advance the step number.
@@ -23,13 +84,15 @@ priv fn mpe_arpeggio(s: ms_score.Score, chord: ms_score.ItemId, arp: ms_score.It
     let stretch = s.get_real(arp, .TimeStretch)
     let start = if g.window is .Some(w) { w.start } else { 0.0 }
     let micros = (nominal_seconds(s, g) * 1000000.0).round().to_i64()
-    let step = std.num.min(60000, micros / count.to_i64())
-    let rank: i64 = 0
+    // Chords rolled together keep the pace of the shortest.
+    let roll = rolled(s, arp)
+    let shortest = if roll.chords > 1 { micros * roll.ticks / std.num.max(1, s.actual_ticks(chord).ticks().to_i64()) } else { micros }
+    let step = std.num.min(60000, shortest / roll.count)
     for i in 0..128u64 {
-        note = by_pitch[if down { 127 - i } else { i }]
+        let key = if down { 127 - i } else { i }
+        note = by_pitch[key]
         if !note.ok() { continue }
-        let shift = ((step * rank).to_f64() * stretch).to_i64()
-        rank += 1
+        let shift = ((step * roll.before(key, down)).to_f64() * stretch).to_i64()
         let window = NoteWindow { start: start + shift.to_f64() / 1000000.0, duration: (micros - shift).to_f64() / 1000000.0 }
         // ArpeggioRenderer shortens the raw duration first. NoteRenderer
         // then delays this note by a fraction of its own remaining time.
