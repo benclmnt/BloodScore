@@ -96,9 +96,11 @@ priv struct SaveContext {
     priv snapshot: bool = false
     priv last: u64 = 0
     priv main_ids: Map<u32, ms_score.Eid> = Map.new()
-    // Removing a stem assembly or surplus dot in layout also removes
-    // its linked copies, even in closed parts. Diagnostic output only.
+    // Removing a stem assembly, surplus dot or automatic sign in layout
+    // also removes its linked copies in closed parts. Diagnostics only.
     priv removed_child_links: Set<u32> = Set.new()
+    // Score::undoChangeElement replaces a whole linked group at once.
+    priv replaced_signs: Map<u32, SignCopy> = Map.new()
     /// Link and owning part's staff count by master staff ID (Excerpt::nstaves).
     priv master_staves: Map<u64, (u32, u64)> = Map.new()
     // Live saves commit just the newly serialized identities to the editor.
@@ -1278,13 +1280,14 @@ priv fn modified_item(s: ms_score.Score, id: ms_score.ItemId) -> bool {
 }
 
 priv fn write_offset(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
-    if s.is_set(id, .Offset) {
-        let p = s.get_point(id, .Offset)
-        w.begin("offset")
-        w.real_attr("x", p.x)
-        w.real_attr("y", p.y)
-        w.empty_end()
-    }
+    if s.is_set(id, .Offset) { write_offset_point(mut w, s.get_point(id, .Offset)) }
+}
+
+priv fn write_offset_point(mut w: Writer, p: ms_geom.Point) {
+    w.begin("offset")
+    w.real_attr("x", p.x)
+    w.real_attr("y", p.y)
+    w.empty_end()
 }
 
 /// In spaces of the staff, though read in those of the score.
@@ -1416,11 +1419,32 @@ priv fn write_int_list(mut w: Writer, tag: str, values: [i32]) {
 // may add one, remove an automatic one or respell an existing sign.
 priv fn write_note_sign(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     let old = s.note(id).accidental
-    let .Some(sign) = w.save.plan.signs.lookup(id) else {
+    let link = if old.ok() { s.item(old).link } else { 0 }
+    let change = w.save.plan.signs.lookup(id)
+    if link != 0 {
+        if w.save.removed_child_links.contains(link) { return }
+        if w.save.replaced_signs.lookup(link) is .Some(source) {
+            if !w.complete_lines() { return source.write_linked(mut w, s.track(old), link) }
+            // An unopened part has no plan. Follow the correction only
+            // for the same written spelling, never across a transposition.
+            if change.is_none() && s.accidental_type(old) == source.original && s.written_tpc(s.note(id)) == source.tpc {
+                change = .Some(source.kind)
+            }
+        }
+    }
+    let .Some(sign) = change else {
         if old.ok() { write_item(mut w, s, old) }
         return
     }
-    if sign == .None { return }
+    if sign == .None {
+        // A redundant automatic sign can still own overrides and links.
+        if w.complete_lines() && old.ok() { write_item(mut w, s, old) }
+        else if link != 0 { let _ = w.save.removed_child_links.insert(link) }
+        return
+    }
+    if link != 0 && !w.save.replaced_signs.contains(link) {
+        w.save.replaced_signs.insert(link, SignCopy.of(w, s, old, sign))
+    }
     w.start("Accidental")
     write_sign_fields(mut w, s, old, sign.index())
     // Note::updateAccidental clones the formatting, not the original EID.
@@ -1431,7 +1455,9 @@ priv fn write_note_sign(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
     }
     let actual = w.eid(saved)
     if w.save.live && saved == ms_score.NO_EID { w.save.new_signs.push((w.save.score, id, sign, actual)) }
-    if old.ok() { write_after_eid(mut w, s, old, true, .None) }
+    if old.ok() && !w.complete_lines() {
+        write_sign_look(mut w, SignLook.of(s, old), .Some((actual, link, s.track(old))))
+    } else if old.ok() { write_after_eid(mut w, s, old, true, .None, .Some(actual)) }
     else if !s.is_visible(id) { w.flag("visible", false) }
     w.end()
 }
@@ -1455,20 +1481,86 @@ priv fn write_ornament_sign(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
     w.end()
 }
 
-priv fn write_sign_fields(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, sub: u64) {
-    if id.ok() {
-        if s.get_int(id, .AccidentalBracket) != 0 { w.number("bracket", s.get_int(id, .AccidentalBracket)) }
-        if s.get_int(id, .AccidentalRole) != 0 { w.number("role", s.get_int(id, .AccidentalRole)) }
-        if s.get_bool(id, .Small) { w.int("small", 1) }
-    }
+@derive(Copy)
+priv struct SignFields {
+    priv bracket: i32 = 0
+    priv role: i32 = 0
+    priv small: bool = false
+    priv stacking: i32 = 0
+}
+
+priv fn SignFields.of(w: Writer, s: ms_score.Score, id: ms_score.ItemId) -> SignFields {
+    if !id.ok() { return SignFields {} }
+    // A smaller group only limits today's drawing. The full adjustment
+    // applies again when more signs join the stack.
+    let stored = s.get_int(id, .AccidentalStackingOrderOffset)
+    let stacking = if w.complete_lines() { stored } else { w.save.plan.stacking.lookup(id) ?? stored }
+    SignFields { bracket: s.get_int(id, .AccidentalBracket), role: s.get_int(id, .AccidentalRole), small: s.get_bool(id, .Small), stacking }
+}
+
+priv fn SignFields.write(f: SignFields, mut w: Writer, sub: u64) {
+    if f.bracket != 0 { w.number("bracket", f.bracket) }
+    if f.role != 0 { w.number("role", f.role) }
+    if f.small { w.int("small", 1) }
     if sub < ms_score.ACCIDENTALS.len() { w.tag("subtype", ms_score.ACCIDENTALS[sub].sym.name()) }
-    if id.ok() {
-        // A smaller group only limits today's drawing. The full adjustment
-        // applies again when more signs join the stack.
-        let stored = s.get_int(id, .AccidentalStackingOrderOffset)
-        let offset = if w.complete_lines() { stored } else { w.save.plan.stacking.lookup(id) ?? stored }
-        if offset != 0 { w.number(ms_score.Pid.AccidentalStackingOrderOffset.name(), offset) }
+    if f.stacking != 0 { w.number(ms_score.Pid.AccidentalStackingOrderOffset.name(), f.stacking) }
+}
+
+priv fn write_sign_fields(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, sub: u64) {
+    SignFields.of(w, s, id).write(mut w, sub)
+}
+
+// An Accidental::clone keeps its appearance, not its identity or the
+// independent position/appearance switches of the original part.
+@derive(Copy)
+priv struct SignLook {
+    priv autoplace: bool = true
+    priv offset: Option<ms_geom.Point> = .None
+    priv color: ms_score.Color = ms_score.BLACK
+    priv visible: bool = true
+    priv z: Option<i32> = .None
+    priv above: bool = false
+}
+
+priv fn SignLook.of(s: ms_score.Score, id: ms_score.ItemId) -> SignLook {
+    let look = SignLook { autoplace: s.get_bool(id, .Autoplace), color: s.color(id), visible: s.is_visible(id), above: s.is_above(id) }
+    if s.is_set(id, .Offset) { look.offset = .Some(s.get_point(id, .Offset)) }
+    if s.is_set(id, .Z) && s.get(id, .Z) != s.default(id, .Z) { look.z = .Some(s.get_int(id, .Z)) }
+    look
+}
+
+priv fn write_sign_look(mut w: Writer, look: SignLook, note: Option<(ms_score.Eid, u32, u64)>) {
+    if !look.autoplace { w.flag("autoplace", false) }
+    if note is .Some((eid, link, track)) {
+        write_item_link(mut w, eid, link)
+        write_track(mut w, track)
     }
+    if look.offset is .Some(p) { write_offset_point(mut w, p) }
+    if look.color != ms_score.BLACK { write_color(mut w, "color", look.color) }
+    if !look.visible { w.flag("visible", false) }
+    if look.z is .Some(z) { w.number("z", z) }
+    if look.above { w.tag("placement", "above") }
+}
+
+@derive(Copy)
+priv struct SignCopy {
+    priv original: ms_score.AccidentalType
+    priv tpc: i32
+    priv kind: ms_score.AccidentalType
+    priv fields: SignFields
+    priv look: SignLook
+}
+
+priv fn SignCopy.of(w: Writer, s: ms_score.Score, id: ms_score.ItemId, kind: ms_score.AccidentalType) -> SignCopy {
+    SignCopy { original: s.accidental_type(id), tpc: s.written_tpc(s.note(s.parent(id))), kind, fields: SignFields.of(w, s, id), look: SignLook.of(s, id) }
+}
+
+priv fn SignCopy.write_linked(c: SignCopy, mut w: Writer, track: u64, link: u32) {
+    w.start("Accidental")
+    c.fields.write(mut w, c.kind.index())
+    let eid = w.eid(ms_score.NO_EID)
+    write_sign_look(mut w, c.look, .Some((eid, link, track)))
+    w.end()
 }
 
 priv fn write_children(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
