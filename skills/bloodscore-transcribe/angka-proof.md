@@ -157,6 +157,8 @@ pkg/angka/tests/proof.sh --positions hymn.angka > draft.positions
 diff -u photo.positions draft.positions
 ```
 
+When a verse holds only **some** slurred pairs, use one slot per attack. Under `| [(12)] 3 (4 5) |`, `w1: A-_ wan la-lu` holds the first pair (`1-3,4-5`), while `w2: Da-un ja-tuh _` holds the last (`1-2,3-4`). Both have four syllables. Without `_` the row fits neither three groups nor five attacks. Check which **end** of a slur has no new syllable in each row. A hyphen under a digit isn't a new syllable. Don't copy the first verse's hold into the second just because the slurs are the same.
+
 For two words on one note, look for the center of the **whole group** under a digit. Compare `Kau~dan a-ku pun` (`1~1,2-3,4`) with `Kau dan~a-ku pun` (`1,2~2-3,4`). In the first, *Kau dan* sits under digit 1. In the second, *dan a* sits under digit 2. Both readings put the hyphen between digits 2 and 3 and print identical words on a lyrics-only slide. Check the numbered proof instead. A literal `\~` prints a tilde, not a space.
 
 A rest can push the hyphen across a barline. For `| … 3 | 0 3 [.3^] 0' |` with *ber-si-nar!* look under the first zero. A hyphen there belongs to `ber-` in the preceding bar. If glare covers the zero, recheck the preceding lyric row on the retake too.

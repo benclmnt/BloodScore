@@ -33,6 +33,8 @@ For the same page format with varying rhythms and extended syllables, run `pkg/a
 
 For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 parallel`. The verses hold syllables across different barlines. Read the second row independently of the first. One verse can start a new syllable under the end of a slur while the other holds. Check the first syllable after each barline against the digit above it in both rows.
 
+For two slurs with four syllables on five attacks, run `pkg/angka/tests/camera.sh --pdf-sheet out/pairs 7915623 two-slurs` with a fresh seed. Mark the digit where each arc ends and check which of those two columns has no new syllable, separately for each verse and the refrain. Compare [the positions](angka-proof.md#syllables-and-word-joins) with `proof.sh --positions`. Switching the hold to the other arc keeps the syllable count and words unchanged. The trial checks syllable placement through MusicXML, not hold lengths on reimport. Use MSCZ to preserve those.
+
 To practice reading two words on one note, run `pkg/angka/tests/camera.sh --pdf-sheet out/paired-words 5138249 elisions` with a fresh seed. Each row fits five syllables into four attacks. Record [where the words share a digit](angka-proof.md#syllables-and-word-joins) separately in each verse. Compare with `proof.sh --positions` before grading. The trial checks that `--lyrics` returns the same alignment after a MusicXML round trip.
 
 Use `pkg/angka/tests/camera.sh --pdf-sheet out/arcs 638251 arcs` to practice distinguishing slurs from ties on identical digits. The first verse holds through a slur. Check the second verse independently, then flag any ambiguous arcs in the single-row refrain.

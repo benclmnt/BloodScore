@@ -46,7 +46,7 @@ V    Burung kecil terbang
 | `0`, `1` through `7` | A rest or a scale degree. Append `/` to raise or `\` to lower, then `^` for each dot above or `_` for each below. |
 | `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
-| `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last. |
+| `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last on the digit, inside any brackets: `[(12)']`. |
 | `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
 | `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. A slurred group takes one slot. Use `_` for an extra hold outside the slur. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
@@ -84,11 +84,11 @@ w2: Pa-gi di si-ni
 
 ![Two verses sharing the same slurs](../pkg/angka/tests/melisma.svg)
 
-Each verse can count one slot per slurred group or one per attack. Use the full count for a verse whose syllables break differently. The checker reports the count and shows the expanded placement, including `_` on held attacks. A slur can continue into the next bar. Start that row with the first new syllable, or write `w1: |` if every attack continues the group. An omitted verse row leaves that bar silent for the verse. Use `*` to skip a group.
+Each verse can count one slot per slurred group or one per attack. Use the full count for a verse whose syllables break differently. Under `[(12)] 3 (4 5)`, write `A-_ wan la-lu` to hold just the first pair or `A-wan la-lu _` to hold just the last. The checker reports the count and shows the expanded placement, including `_` on held attacks. A slur can continue into the next bar. Start that row with the first new syllable, or write `w1: |` if every attack continues the group. An omitted verse row leaves that bar silent for the verse. Use `*` to skip a group.
 
 Numbered staves put the syllable under the first digit and center one hyphen in the gap when the word continues. Hyphens repeat only across wide gaps, at a distance of up to 24 staff spaces by default. Whole words need only the arc. In [Pagi di Bukit](../pkg/angka/tests/hyphens.angka) there are no slurs, so write `Pa-_ gi` to sustain **Pa** through the second note. In `A-wan _ pun`, **wan** ends the word. Neither row prints a baseline extender. The score keeps the duration for standard notation.
 
-Use MSCZ or MSCX to keep all holds when opening a hymn in MuseScore Studio 4.7.8. MusicXML export includes `<extend/>` on held syllables. [MuseScore’s MusicXML reader](https://github.com/musescore/MuseScore/blob/v4.7.8/src/importexport/musicxml/internal/import/importmusicxmlpass2.cpp#L8293-L8297) preserves syllable placement but only imports extenders for one-syllable words and final syllables.
+Use MSCZ or MSCX to keep all holds when opening a hymn in MuseScore Studio 4.7.8. MusicXML export includes `<extend/>` on held syllables. [MuseScore’s MusicXML reader](https://github.com/musescore/MuseScore/blob/v4.7.8/src/importexport/musicxml/internal/import/importmusicxmlpass2.cpp#L8293-L8297) preserves syllable placement but only imports extenders for one-syllable words and final syllables. A final hold in verse 2 can also run through a shared refrain if no rest or new verse 2 syllable stops it. Check `--lyrics` on the reopened file, not just the printed page.
 
 ![Two verses with holds inside and between words](../pkg/angka/tests/hyphens.svg)
 

@@ -17,7 +17,7 @@ drafts=
 # Keep the mixed deck stable for replay. Run targeted controls
 # separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions"
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -217,10 +217,25 @@ exercise() {
             cross=(cross==first ? first+1 : first)
         }
     }
+    # Two disjoint pairs among five attacks. Both verses sing four
+    # syllables, but they hold opposite pairs. The shared refrain
+    # still prints both arcs, so its single row must choose too.
+    function two_slurs(    j,a,b,shape,v) {
+        for (j=1; j<=8; j++) {
+            slots[j]=5
+            shape=pick("1 2 3")
+            a=(shape==1 ? 2 : 1)
+            b=(shape==3 ? 3 : 4)
+            v=pick("1 2")
+            extend[v,j]=a
+            extend[3-v,j]=b
+        }
+    }
     function held(v,j,k) {
         return k<=incomingHolds[v,j] || (k>1 && extend[v,j]==k-1)
     }
-    function sung(j,    positions,k,b,m,r,row,mark) {
+    function sung(j,    positions,k,b,m,r,row,mark,both) {
+        both=(profile=="two-slurs")
         positions=" 1 2 3 4 "
         for (k=4; k<slots[j]; k++) {
             b=pick(positions)
@@ -237,10 +252,11 @@ exercise() {
                 # other quarters into tied eighths without adding one.
                 if (profile=="arcs" && held(1,j,k)) mark=previous
                 else mark=d()
+                while (both && mark==previous) mark=d()
                 previous=mark
                 if (profile=="fine" && j==4 && k==slots[j]) mark=mark "@"
-                if (k==extend[1,j]) mark="(" mark
-                else if (held(1,j,k) && k>=incomingHolds[1,j]) mark=mark ")"
+                if (k==extend[1,j] || (both && k==extend[2,j])) mark="(" mark
+                else if ((held(1,j,k) && k>=incomingHolds[1,j]) || (both && held(2,j,k))) mark=mark ")"
                 else if (profile=="arcs" && m==1 && pick("1 2")==1) mark="[" mark "~" mark "]"
                 row=row mark
             }
@@ -257,7 +273,7 @@ exercise() {
         for (j=first; j<first+4; j++) {
             row=""
             for (k=1; k<=slots[j]; k++) {
-                if (v==1 && held(v,j,k)) continue
+                if (v==1 && profile!="two-slurs" && held(v,j,k)) continue
                 row=row " " (held(v,j,k) ? "_" : t[++n])
             }
             gsub(/- /,"-",row)
@@ -359,7 +375,10 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile~/^(unison|strokes|syncopation|fermatas)$/) {
+        if (profile=="two-slurs") {
+            aligned=2
+            two_slurs()
+        } else if (profile~/^(unison|strokes|syncopation|fermatas)$/) {
             for (j=1; j<=8; j++) slots[j]=4
         } else if (profile=="octaves") {
             split("6 2 6 2 6 2 6 2", slots, " ")
@@ -388,7 +407,7 @@ exercise() {
             else if (profile=="strokes") row=strokes()
             else if (profile=="syncopation") row=syncopation()
             else if (profile=="octaves") row=octaves(j)
-            else if (profile!="hymnal" && j>1 && j<8) row=sung(j)
+            else if (profile=="two-slurs" || (profile!="hymnal" && j>1 && j<8)) row=sung(j)
             else {
                 a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
                 if (slots[j]==1) row=a
@@ -483,6 +502,14 @@ exercise() {
     }'
 }
 
+# Studio's MusicXML reader can change a hold to a skip mid-word or
+# prolong a final hold into the refrain. Compare syllable starts in
+# that exercise, but keep the full lyric check for elisions.
+lyric_rows() {
+    if [[ $profile == two-slurs ]]; then "$bin" --lyrics "$1" | tr _ '*'
+    else "$bin" --lyrics "$1"; fi
+}
+
 n=0
 for condition in clean glare curved small; do
     case "$condition" in
@@ -526,12 +553,15 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile == elisions ]]; then
-                # The plain verse text cannot tell us where two words
-                # share a note. Check the aligned rows through MusicXML.
+            elif [[ $profile == elisions || $profile == two-slurs ]]; then
+                # Check all twelve holds on export as well as syllable
+                # placement after reading the file back.
                 "$bin" -o "$base.musicxml" "$input"
-                "$bin" --lyrics "$input" > "$base.rows"
-                "$bin" --lyrics "$base.musicxml" | diff -u "$base.rows" -
+                if [[ $profile == two-slurs ]]; then
+                    test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12
+                fi
+                lyric_rows "$input" > "$base.rows"
+                lyric_rows "$base.musicxml" | diff -u "$base.rows" -
             elif [[ $profile == fermatas ]]; then
                 # Obscure the pitched digits under fermatas but keep
                 # the zeros. A short lyric row must still be detected
