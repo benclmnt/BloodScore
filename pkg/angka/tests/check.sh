@@ -236,6 +236,28 @@ cmp "$tmp/hold" "$tmp/new"
 
 # A readable but wrong dot or word, and even a correct guess, cost a bar.
 proof="$root/pkg/angka/tests/proof.sh"
+# Check the marks against digit positions, even when a note is silent,
+# tied in, or repeated in a different octave. Ignore the lyric holds.
+cat > "$tmp/marks.angka" <<'EOF'
+do = c
+4 ketuk
+Nomor 37
+| 0 [4/4] 7\_ 1^^~ |
+w1: Pa-gi di _ |
+| 1^^ . [6[6_(6]] 2^)' |
+w1: Da-un bi-ru |
+EOF
+cat > "$tmp/expected" <<'EOF'
+1 04471 2:/ 4:\_ 5:^^
+2 16662 1:^^ 3:_ 5:^'
+EOF
+"$proof" --marks "$tmp/marks.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+sed 's/4\/4/4\/?/' "$tmp/marks.angka" > "$tmp/hidden.angka"
+if "$proof" --marks "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+grep -Fq 'expected music at beat 2' "$tmp/diagnostic"
+
 "$proof" "$tmp/pagi.angka" "$tmp/pagi-read.angka" | grep -q 'bars 6/6, header exact, stanza lines 2/2'
 sed -e 's/5_/5/' -e 's/gi te-lah/gi te-luh/' -e 's/Burung/Burang/' "$tmp/pagi.angka" > "$tmp/draft.angka"
 status=0

@@ -60,6 +60,17 @@ When the checker gives two possible counts, the smaller one assumes a tie and th
 
 Rerender and inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a high dot touching the arc.
 
+For small print, hide the draft and record just the digits and their marks in `photo.marks`. Write one line per bar with the bar number, all printed digits together, then each marked position in order. Count from 1 in each bar, including zeros and both ends of ties. Skip continuation dots and dashes. For example, bar 8 with a 2, a lowered 7 and a high 2 gives `8 272 2:\ 3:^`. The final dot belongs to the third digit. Keep a breath with its digit, even if it follows a continuation.
+
+Once the draft is complete, compare the two scans from the repository root.
+
+```sh
+pkg/angka/tests/proof.sh --marks hymn.angka > draft.marks
+diff -u photo.marks draft.marks
+```
+
+Recheck each difference against the source. A matching scan still leaves the duration lines, arcs and words to check in the full proof. Keep any unresolved marks flagged in the draft.
+
 Trace slurs across barlines and around glare. In `| ? 2 3) 4) |` the gap could hide the start of a slur ending on 3. The checker flags the second ending on 4. Recheck both curves once the hidden note is visible. Two slurs can meet at one digit, as in `(1 (2) 3)`.
 
 When a slur ends over a pair of beamed digits, check the final digit of the pair alongside the next beat. For example, in `(6_ [41^)] 1^ .` both 1s have high dots. The first sits above a duration line and the second sits directly above its digit. If only the second dot is clear, render the pair with and without the first dot and compare the space between the line and the slur tip. The arc alone cannot settle the reading.

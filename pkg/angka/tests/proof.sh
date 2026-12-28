@@ -7,14 +7,39 @@ if [[ ${1:-} == --readings ]]; then
     readings=1
     shift
 fi
-if (( $# < 2 )); then
+if (( $# < 2 )) || [[ $1 == --marks && ( $# != 2 || $readings == 1 ) ]]; then
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
+    echo '       proof.sh --marks complete.angka' >&2
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
+if [[ $1 == --marks ]]; then
+    # Compare with a separate scan of the marks on the photo. The lyric
+    # chart validates the draft but skips rests and tied continuations.
+    # Count every written digit so repeated digits stay distinguishable.
+    cp "$2" "$tmp/draft.angka"
+    "$bin" --lyrics-check "$tmp/draft.angka" >/dev/null
+    awk '/^[|]/ {
+        digits = marks = ""
+        for (i = 1; i <= length($0); i++) {
+            c = substr($0,i,1)
+            if (c ~ /[0-7]/) {
+                digits = digits c
+                marked = 0
+            } else if (index("/\\^_\047",c)) {
+                if (!marked) marks = marks " " length(digits) ":"
+                marks = marks c
+                marked = 1
+            }
+        }
+        print ++bar, digits marks
+    }
+    END { if (!bar) exit 2 }' "$tmp/draft.angka"
+    exit
+fi
 # Validate each reading and normalize lyric spacing and checkpoints. Keep
 # the original beats too. Rebuilding a score turns [1.] into a plain 1.
 cp "$1" "$tmp/first.angka"
