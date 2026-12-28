@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 namespace ms_edit
 
-/// A multiset, independent of arena slots and insertion order. Score 0 is
+/// A multiset, independent of insertion order. Only Repitch binds a
+/// mark to a live note ID, never across saves or scores. Score 0 is
 /// the master, 1..n are in excerpt order (including closed parts). Whole
 /// note fractions keep differences smaller than a MIDI tick observable.
 @derive(Copy, Eq, Ord)
@@ -134,10 +135,13 @@ pub fn grace_slot(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
     slot
 }
 
-priv fn anchor_word(s: ms_score.Score, id: ms_score.ItemId, pitches: [ProjectedPitch]) -> u64 {
+priv fn anchor_word(s: ms_score.Score, id: ms_score.ItemId, pitches: [ProjectedPitch], stage: InventoryStage) -> u64 {
     if !id.ok() { return 0 }
     let note = s.kind(id) is .Note
     let slot = grace_slot(s, id)
+    // Within a pitch edit a note keeps its identity, not its pitch.
+    // This also catches reattachment to another note of a unison.
+    if note && stage is .Repitch { return mix(id.index() + 2, slot) }
     mix(if note { signed_word(pitch_at(s, id, pitches).pitch) + 2 } else { 1 }, slot)
 }
 
@@ -161,7 +165,8 @@ fn duration_word(value: u64, ty: ms_score.DurationType, grace: ms_score.GraceTyp
     mix(mix(mix(value, ty.index()), grace.index()), measures)
 }
 
-fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool = false, pitches: [ProjectedPitch] = [], swap: Swap = Swap {}) -> Option<Content> {
+fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: InventoryStage = .Edit, pitches: [ProjectedPitch] = [], swap: Swap = Swap {}) -> Option<Content> {
+    let for_save = stage is .Save | .Reopen
     let item = s.item(id)
     // A triplet feel becomes system text. The subtype belongs to the
     // original kind; keep checking its label and swing on both sides.
@@ -187,7 +192,8 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
     if item.kind is .Chordline {
         r.value = mix(r.value, signed_word(s.get_int(id, .ChordLineType)))
         let note = s.parent(id)
-        if note.ok() && s.kind(note) is .Note { r.pitch = pitch_at(s, note, pitches).pitch }
+        if stage is .Repitch { r.value = mix(r.value, anchor_word(s, note, pitches, stage)) }
+        else if note.ok() && s.kind(note) is .Note { r.pitch = pitch_at(s, note, pitches).pitch }
     }
     if item.kind is .Accidental {
         let owner = s.parent(id)
@@ -303,7 +309,8 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
         if end.ok() { r.end_anchor = s.item(end).track }
         if r.kind is .PartialTie {
             let n = s.parent(id)
-            if n.ok() && s.kind(n) is .Note && s.note(n).tie_for == id { r.pitch = pitch_at(s, n, pitches).pitch }
+            if stage is .Repitch { r.value = mix(r.value, anchor_word(s, n, pitches, stage)) }
+            else if n.ok() && s.kind(n) is .Note && s.note(n).tie_for == id { r.pitch = pitch_at(s, n, pitches).pitch }
         }
         if r.kind is .Tie && r.length.num > 0 && r.track == r.start_anchor && r.track2 == r.end_anchor &&
             sp.start.ok() && sp.end.ok() && s.kind(sp.start) is .Note && s.kind(sp.end) is .Note &&
@@ -314,7 +321,7 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
                 r.pitch = pitch_at(s, sp.start, pitches).pitch
             }
         }
-        r.value = mix(mix(r.value, anchor_word(s, start, pitches)), anchor_word(s, end, pitches))
+        r.value = mix(mix(r.value, anchor_word(s, start, pitches, stage)), anchor_word(s, end, pitches, stage))
     } else if r.kind is .Tuplet {
         r.length = s.tuplet(id).ticks
         r.value = meter_word(s.tuplet(id).ratio)
@@ -352,13 +359,13 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, for_save: bool
     .Some(r)
 }
 
-/// An edit compares live members. A save predicts generated holds,
+/// Repitch compares anchors in one live editor only. A save predicts generated holds,
 /// while a reopened file must contain those holds on its own.
 @derive(Copy, Eq)
-pub enum InventoryStage { Edit, Save, Reopen }
+pub enum InventoryStage { Edit, Repitch, Save, Reopen }
 
 fn inventory_score(mut out: Vec<Content>, mut display: Set<u32>, s: ms_score.Score, score: u32, stage: InventoryStage, open: bool, pitches: [ProjectedPitch] = [], swap: Swap = Swap {}) {
-    let for_save = stage != .Edit
+    let for_save = stage is .Save | .Reopen
     out.push(Content { score, kind: .Score })
     for part in s.parts {
         out.push(Content { score, kind: .Part, track: (part.staff * ms_score.VOICES).to_u16(), value: part.id, staves: part.staves.to_u16() })
@@ -383,7 +390,7 @@ fn inventory_score(mut out: Vec<Content>, mut display: Set<u32>, s: ms_score.Sco
         let m = s.measure_of(id)
         if m.ok() && s.measure(m).mmrest_count > 0 {
             // A generated key still shares its original's link.
-            if stage == .Edit && s.item(id).link != 0 { display.insert(s.item(id).link) }
+            if !for_save && s.item(id).link != 0 { display.insert(s.item(id).link) }
             continue
         }
         if s.is_generated(id) { continue }
@@ -409,7 +416,7 @@ fn inventory_score(mut out: Vec<Content>, mut display: Set<u32>, s: ms_score.Sco
                 t = s.tuplet(t).tuplet
             }
         }
-        let .Some(row) = content_of(s, id, score, for_save, pitches, swap) else { continue }
+        let .Some(row) = content_of(s, id, score, stage, pitches, swap) else { continue }
         if !swap.moves.is_empty() && !k.is_spanner() { swap.item(s, id, mut row) }
         // On shown staves the native writer materializes a hold for
         // a bend even if the pasted line had no stored child.
@@ -976,7 +983,7 @@ priv fn voice_item(r: Content) -> bool {
 // A written repeat travels with the voice. Its separate membership
 // record describes the entire staff and stays on the first track.
 priv fn exchange_item(r: Content) -> bool {
-    r.kind is .Note | .Chord | .Tuplet | .Fingering | .Chordline | .Bend | .Tapping | .TremoloSinglechord | .TremoloTwochord ||
+    r.kind is .Note | .Chord | .Tuplet | .Fingering | .Chordline | .ChordBracket | .Bend | .Tapping | .TremoloSinglechord | .TremoloTwochord ||
         r.kind is .Parenthesis && r.note_side ||
         r.kind is .MeasureRepeat && !r.repeat
 }
