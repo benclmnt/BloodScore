@@ -173,7 +173,13 @@ def signature(xml):
                         point = m, anchor, int(n.findtext("staff", "1"))
                         pair_span(rows, spans, p, shift, kind, point, style)
                     for wedge in n.findall("direction-type/wedge"):
-                        rows.append(("wedge", p, m, anchor, wedge.get("type")))
+                        direction = wedge.get("type")
+                        kind = "start" if direction in ("crescendo", "diminuendo") else direction
+                        point = m, anchor, int(n.findtext("staff", "1"))
+                        style = direction, n.get("placement"), wedge.get("line-type", "solid"), ink(wedge)
+                        pair_span(rows, spans, p, wedge, kind, point, style)
+                        if wedge.get("niente") == "yes":
+                            rows.append(("niente", p, point))
                     for sound in n.iter("sound"):
                         offset = sound.findtext("offset", n.findtext("offset", "0"))
                         when = m, at + Fraction(offset) / div
@@ -304,7 +310,7 @@ def check(paths, answers, binary):
                 # syllable. Require every musical row to survive, even
                 # when the exported XML alone matches the answer.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
-                if diff.returncode not in (0, 1) or re.search(r"^[+-] (?:bar |ottava |w\d+:|\d+\.\d+\.\d+ )", diff.stdout, re.M):
+                if diff.returncode not in (0, 1) or re.search(r"^[+-] (?:bar |ottava |hairpin |w\d+:|\d+\.\d+\.\d+ )", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -714,22 +720,76 @@ def check_ornaments(args, folder, plain):
                             "Keep one @trill", ("@trill@trill", "@trill"))
 
 
+def playback(binary, source):
+    path = source.with_suffix(".mid")
+    subprocess.run([binary, "-F", "-t", "-o", path, source], check=True)
+    return path.read_bytes()
+
+
+def crop(binary, source):
+    path = source.with_suffix(".png")
+    subprocess.run([binary, "--render", source, "--bars", "1-2", "-r", "180", "-o", path], check=True)
+    return path.read_bytes()
+
+
+def direction_line(plain, start, stop, kind, tag, placement=None, **attrs):
+    root = ET.fromstring(plain)
+    for index, direction in ((start, kind), (stop, "stop")):
+        bar = root.findall(".//measure")[index // 4]
+        pos = list(bar).index(bar.findall("note")[index % 4])
+        node = ET.Element("direction")
+        if placement:
+            node.set("placement", placement)
+        ET.SubElement(ET.SubElement(node, "direction-type"), tag, type=direction, **attrs)
+        bar.insert(pos, node)
+    return ET.tostring(root)
+
+
+def save_line(binary, base, xml, plain):
+    source = base.with_suffix(".musicxml")
+    source.write_bytes(xml)
+    round_trip(binary, base)
+    saved = base.with_suffix(".mscz")
+    subprocess.run([binary, "--diff", source, saved], check=True)
+    assert check([saved], [xml], binary) and not check([saved], [plain], binary), base.name
+    return saved
+
+
+def check_hairpins(args, folder, plain):
+    """Move just one boundary or reverse the wedge without changing any notes."""
+    variants = [signature(plain)]
+    images = set()
+    for name, kind, start, stop in (
+            ("rise", "crescendo", 0, 6), ("fall", "diminuendo", 0, 6),
+            ("late", "crescendo", 1, 6), ("short", "crescendo", 0, 5)):
+        xml = direction_line(plain, start, stop, kind, "wedge", placement="above", number="2")
+        assert signature(xml) not in variants
+        variants.append(signature(xml))
+        if not args.skill:
+            continue
+        base = folder / f"hairpin-{name}"
+        saved = save_line(args.binary, base, xml, plain)
+        direct = base.with_suffix(".direct.mscz")
+        subprocess.run([args.binary, "-o", direct, base.with_suffix(".musicxml")], check=True)
+        assert playback(args.binary, direct) == playback(args.binary, saved), name
+        image = crop(args.binary, saved)
+        assert image == crop(args.binary, direct) and image not in images, name
+        images.add(image)
+    if args.skill:
+        base = folder / "hairpin-rise"
+        check_melody_repair(args.binary, base, ("@end-hairpin", ""), "Add @end-hairpin",
+                            ("D4/4 E4/4 D4/4", "D4/4 E4/4@end-hairpin D4/4"))
+        repaired = base.with_suffix(".repaired.mscz")
+        assert crop(args.binary, repaired) == base.with_suffix(".png").read_bytes()
+        assert playback(args.binary, repaired) == base.with_suffix(".mid").read_bytes()
+
+
 def check_octaves(args, folder, plain):
     """Move the octave line without changing any sounding pitch."""
-    def playback(source):
-        path = source.with_suffix(".mid")
-        subprocess.run([args.binary, "-F", "-t", "-o", path, source], check=True)
-        return path.read_bytes()
-
-    def crop(source):
-        path = source.with_suffix(".png")
-        subprocess.run([args.binary, "--render", source, "--bars", "1-2", "-r", "180", "-o", path], check=True)
-        return path.read_bytes()
-
     variants = [signature(plain)]
     images = set()
     if args.skill:
-        original = playback(folder / "out1.mscz")
+        original = playback(args.binary, folder / "out1.mscz")
     for name, kind, size, start, stop, first, last in (
             ("high", "down", 8, 0, 6, "E3/4@8va", "E3/4@end-8va"),
             ("late", "down", 8, 1, 6, "G3/4@8va", "E3/4@end-8va"),
@@ -737,30 +797,17 @@ def check_octaves(args, folder, plain):
             ("low", "up", 8, 0, 6, "E5/4@8vb", "E5/4@end-8vb"),
             ("double", "up", 15, 0, 6, "E6/4@15mb", "E6/4@end-15mb"),
             ("single", "down", 8, 0, 1, "E3/4@8va@end-8va", "G4/4")):
-        root = ET.fromstring(plain)
-        for index, direction in ((start, kind), (stop, "stop")):
-            bar = root.findall(".//measure")[index // 4]
-            pos = list(bar).index(bar.findall("note")[index % 4])
-            node = ET.Element("direction")
-            ET.SubElement(ET.SubElement(node, "direction-type"), "octave-shift",
-                          type=direction, size=str(size), number="3")
-            bar.insert(pos, node)
-        xml = ET.tostring(root)
+        xml = direction_line(plain, start, stop, kind, "octave-shift", size=str(size), number="3")
         assert signature(xml) not in variants
         variants.append(signature(xml))
         if not args.skill:
             continue
         base = folder / f"octave-{name}"
-        source = base.with_suffix(".musicxml")
-        source.write_bytes(xml)
-        round_trip(args.binary, base)
-        saved = base.with_suffix(".mscz")
-        subprocess.run([args.binary, "--diff", source, saved], check=True)
+        saved = save_line(args.binary, base, xml, plain)
         text = base.with_suffix(".bstext").read_text()
         assert first in text and last in text, text
-        assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
-        assert playback(saved) == original, name
-        image = crop(saved)
+        assert playback(args.binary, saved) == original, name
+        image = crop(args.binary, saved)
         assert image not in images, name
         images.add(image)
     if args.skill:
@@ -771,8 +818,8 @@ def check_octaves(args, folder, plain):
         check_melody_repair(args.binary, folder / "octave-high", ("@end-8va", ""), "Add @end-8va",
                             ("E3/4 D4/4", "E3/4@end-8va D4/4"))
         repaired = folder / "octave-high.repaired.mscz"
-        assert playback(repaired) == original
-        assert crop(repaired) == (folder / "octave-high.png").read_bytes()
+        assert playback(args.binary, repaired) == original
+        assert crop(args.binary, repaired) == (folder / "octave-high.png").read_bytes()
 
 
 def check_spans(args, folder, plain, mark):
@@ -1153,6 +1200,7 @@ def trial(args, name, prompt, source, answers, image):
             assert signature(answers[0].replace("<note>", '<note dynamics="0">', 1)) == signature(answers[0])
             check_ornaments(args, folder, answers[0])
             check_octaves(args, folder, answers[0])
+            check_hairpins(args, folder, answers[0])
             for mark in ("slur", "trill-line"):
                 check_spans(args, folder, answers[0], mark)
             check_lyric_styles(args, folder, answers[0])
