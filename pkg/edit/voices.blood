@@ -243,6 +243,14 @@ pub fn Editor.change_voice(mut e: Editor, voice: u64) {
         let link = e.s().item(id).link
         if !(e.s().kind(id) is .Note) || link == 0 || seen.insert(link) { items.push(id) }
     }
+    // Chords that go with all their notes, and those that did so far.
+    let whole: Set<ms_score.ItemId> = Set.new()
+    for id in items {
+        if !(e.s().kind(id) is .Note) || !e.alive(id) { continue }
+        let chord = e.s().parent(id)
+        if notes_of(e.s(), chord).all({ n => items.contains(n) }) { let _ = whole.insert(chord) }
+    }
+    let went: Set<ms_score.ItemId> = Set.new()
     let pairs: Vec<Bracketed> = []
     for id in items {
         if !e.alive(id) || !(e.s().kind(id) is .Note) || !e.s().is_joined(id) || pairs.any({ p => p.like.notes.contains(id) }) { continue }
@@ -256,8 +264,13 @@ pub fn Editor.change_voice(mut e: Editor, voice: u64) {
         if !e.alive(id) { continue }
         let k = e.s().kind(id)
         if k is .Note {
+            let chord = e.s().parent(id)
+            if went.contains(chord) { continue }
             let at = made.len()
-            e.note_to_voice(id, voice, mut made)
+            if e.note_to_voice(id, voice, whole.contains(chord), mut made) {
+                let _ = went.insert(chord)
+                continue
+            }
             if at == made.len() { continue }
             for i in 0..pairs.len() { if pairs[i].like.notes.contains(id) { pairs[i].notes.push(made[at]) } }
         } else if k.has_voice_assignment() {
@@ -345,10 +358,55 @@ priv fn Editor.look_like(mut e: Editor, from: ms_score.ItemId, to: ms_score.Item
     }
 }
 
-priv fn Editor.note_to_voice(mut e: Editor, note: ms_score.ItemId, voice: u64, mut made: Vec<ms_score.ItemId>) {
+/// Gives a chord and what is in it other ids, but for its marks and lines, as files have them once MuseScore moved it.
+priv fn Editor.new_ids(mut e: Editor, id: ms_score.ItemId) {
+    let kind = e.s().kind(id)
+    if kind.is_spanner() || kind is .Articulation | .Ornament | .Tapping { return }
+    let old = ms_mscx.swap_eid(mut e.doc.scores[e.view.cur], id, ms_score.NO_EID)
+    if old != ms_score.NO_EID { e.note_change(.Eid { id, eid: old }) }
+    if e.s().item(id).link != 0 { e.renewed.push(id) }
+    let c = e.s().first_child(id)
+    while c.ok() {
+        e.new_ids(c)
+        c = e.s().next(c)
+    }
+}
+
+/// Moves a chord, all in one, to another voice where room was made for it, and leaves a rest. In linked staves and parts its
+/// counterparts go the same way, each with its own looks.
+priv fn Editor.chord_to_voice(mut e: Editor, chord: ms_score.ItemId, track: u64, slot: ms_score.ChordRest, mut made: Vec<ms_score.ItemId>) {
+    let from = e.s().track(chord)
+    let old = e.s().chord_rest(chord).to_owned()
+    let tick = e.s().tick(chord)
+    e.leave_tuplet(chord)
+    e.take_out(chord)
+    let rest = e.new_cr(.Rest, from, ms_score.Duration.new(old.ty, old.dots.to_i32()), old.ticks)
+    e.place(rest, tick, old.tuplet)
+    e.set_track(chord, track)
+    e.edit_cr(chord) { mut c =>
+        c.ty = slot.ty
+        c.dots = slot.dots
+        c.ticks = slot.ticks
+        c.stem_dir = .Auto
+        c.tuplet = ms_score.NO_ITEM
+    }
+    e.place(chord, tick, slot.tuplet)
+    e.move_slurs(chord, chord)
+    e.leave_beam(chord)
+    e.new_ids(chord)
+    for n in notes_of(e.s(), chord) { made.push(n) }
+    let c = e.s().after_notes(chord)
+    while c.ok() {
+        if e.s().kind(c) is .Lyrics { made.push(c) }
+        c = e.s().next(c)
+    }
+}
+
+/// Moves a note to another voice, or its chord if `whole` and nothing is in the way; says whether it did that.
+priv fn Editor.note_to_voice(mut e: Editor, note: ms_score.ItemId, voice: u64, whole: bool, mut made: Vec<ms_score.ItemId>) -> bool {
     let chord = e.s().parent(note)
     let from = e.s().track(chord)
-    if is_grace(e.s(), chord) || is_cue(e.s(), chord) || from % ms_score.VOICES == voice { return }
+    if is_grace(e.s(), chord) || is_cue(e.s(), chord) || from % ms_score.VOICES == voice { return false }
     let track = from - from % ms_score.VOICES + voice
     let old = e.s().chord_rest(chord).to_owned()
     // Holes in the voice are gaps, so what is left of them is not made to show.
@@ -357,14 +415,20 @@ priv fn Editor.note_to_voice(mut e: Editor, note: ms_score.ItemId, voice: u64, m
     let tick = e.s().tick(chord)
     let there = e.s().el(seg, track)
     let to = ms_score.NO_ITEM
+    // One that others are joined to, by a tremolo or an arpeggio over voices, is made anew.
+    let all = whole && !tremolo_of(e.s(), chord).ok() && !arpeggio_of(e.s(), chord).ok()
     if there.ok() && end_tick(e.s(), there) == end_tick(e.s(), chord) {
         to = there
         if !(e.s().kind(there) is .Chord) {
             // Just as long, but written otherwise if only one of them is in a tuplet, where MuseScore keeps the value.
             let rest = e.s().chord_rest(there).to_owned()
             let like = if rest.ticks == old.ticks { old } else { rest }
-            if like.ty is .VMeasure { return }
+            if like.ty is .VMeasure { return false }
             e.remove(there)
+            if all {
+                e.chord_to_voice(chord, track, ms_score.ChordRest { tuplet: rest.tuplet, ..like }, mut made)
+                return true
+            }
             to = e.new_cr(.Chord, track, ms_score.Duration.new(like.ty, like.dots.to_i32()), like.ticks)
             e.place(to, tick, rest.tuplet)
         }
@@ -372,10 +436,14 @@ priv fn Editor.note_to_voice(mut e: Editor, note: ms_score.ItemId, voice: u64, m
         e.leading_rests(chord, track)
         let at = e.cut_at(tick, track)
         let _ = e.make_gap(at, track, old.ticks, ms_score.NO_ITEM, false)
+        if all {
+            e.chord_to_voice(chord, track, old, mut made)
+            return true
+        }
         to = e.new_cr(.Chord, track, ms_score.Duration.new(old.ty, old.dots.to_i32()), old.ticks)
         e.place(to, tick, ms_score.NO_ITEM)
     }
-    if !to.ok() { return }
+    if !to.ok() { return false }
     if to != there {
         e.look_like(chord, to)
         e.remade.push((chord, to))
@@ -403,7 +471,10 @@ priv fn Editor.note_to_voice(mut e: Editor, note: ms_score.ItemId, voice: u64, m
         }
         c = next
     }
-    if old.notes > 1 { return e.remove(note) }
+    if old.notes > 1 {
+        e.remove(note)
+        return false
+    }
     // The last note takes the rest of the chord with it.
     e.move_slurs(chord, to)
     let kids: Vec<ms_score.ItemId> = []
@@ -442,6 +513,7 @@ priv fn Editor.note_to_voice(mut e: Editor, note: ms_score.ItemId, voice: u64, m
         c.ty = old.ty
         c.dots = old.dots
     }
+    false
 }
 
 /// The parentheses a note stands in, if they were put there.
