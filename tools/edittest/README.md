@@ -331,6 +331,11 @@ the beginning of measure 1, on the voice corresponding to master track 4.
 The parts theme looks for chords without an articulation. Each mapped
 voice must gain one mark and all copies must share a new link.
 
+The `plain-repeat.edit` case uses `case proof-plain-repeat` to replace
+the opening repeat of the second measure with a normal barline. Undo
+restores the repeat. After redo and MSCZ reopen the measure must still
+end with its original double barline.
+
 ## Checking rendered results
 
 These regression instructions use the freshly reopened MSCZ from the archive
