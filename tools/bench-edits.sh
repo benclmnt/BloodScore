@@ -13,7 +13,9 @@ set -uo pipefail
 SPEC="$ROOT/tools/edits/standard.edit"; [ "${1:-}" = "-s" ] && { SPEC=$2; shift 2; }
 [ $# -gt 0 ] || { echo "usage: bench-edits.sh [-s SPEC] SCORE..." >&2; exit 2; }
 PROFILE="$HOME/Library/Application Support/MuseScore/MuseScore4"
-EXT="$PROFILE/extensions/musebench"; OUT="$ROOT/out/edits"; mkdir -p "$EXT" "$OUT"
+EXT="$PROFILE/extensions/musebench"; OUT="$ROOT/out/edits"
+# Apart, as MuseScore writes an .mscx with the rest of its project around it, and bscore won't add a score to that.
+mkdir -p "$EXT" "$OUT/ref" "$OUT/cur"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
 cat > "$EXT/manifest.json" <<'EOF'
@@ -36,14 +38,14 @@ timed() {
 for s in "$@"; do
   name="$(basename "${s%.*}")"
   touch "$TMP/start"
-  read -r mt mr <<<"$(timed "$MSCORE" "$OUT/$name.ref.mscx" --extension "musescore://extensions/musebench?action=run" "$s")"
+  read -r mt mr <<<"$(timed "$MSCORE" "$OUT/ref/$name.mscx" --extension "musescore://extensions/musebench?action=run" "$s")"
   # this run's log: the newest one written since the start that holds BENCH lines (other tools write logs too)
   log="$(find "$PROFILE/logs" -newer "$TMP/start" -name '*.log' -exec grep -l 'BENCH ' {} + 2>/dev/null | sort | tail -1)"
   grep -ah 'BENCH ' "$log" 2>/dev/null | sed -E 's/.*"BENCH ([^ ]+) ([0-9]+|n\/a).*/\1 \2/' > "$TMP/ref"
-  read -r bt br <<<"$(timed "$BSCORE" "$OUT/$name.cur.mscx" --edit-script "$SPEC" "$s")"
+  read -r bt br <<<"$(timed "$BSCORE" "$OUT/cur/$name.mscx" --edit-script "$SPEC" "$s")"
   grep -ah '^BENCH ' "$TMP/time" "$TMP/stdout" | awk '{print $2, $3}' > "$TMP/cur"
   if [ "$mt" = FAILED ] || [ "$bt" = FAILED ]; then same="not compared (a run failed)"
-  elif cmp -s "$OUT/$name.ref.mscx" "$OUT/$name.cur.mscx"; then same=identical; else same=DIFFERENT; fi
+  elif cmp -s "$OUT/ref/$name.mscx" "$OUT/cur/$name.mscx"; then same=identical; else same=DIFFERENT; fi
   echo "== $name  mscore ${mt}s ${mr}MB | bscore ${bt}s ${br}MB | edited score: $same"
   awk 'FILENAME==ARGV[1]{c[$1]=$2; next} {printf "  %-18s %8s ms %8s ms %8s\n", $1, $2, (($1 in c)?c[$1]:"-"), (($1 in c) && c[$1]>0 ? sprintf("%.0fx", $2/c[$1]) : "")}' \
     "$TMP/cur" "$TMP/ref" | sed '1i\
