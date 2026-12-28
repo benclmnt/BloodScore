@@ -273,6 +273,13 @@ reopened archive must tie the fragments continuously from 1/6 to 5/8
 of a whole note after the bar starts. The attack at 5/8 is protected.
 The real-time theme also looks for this position on other staves and bars.
 
+`case realtime 1 0 split-chord 64` starts keys 60 and 64 together on
+the first triplet note. Both must continue through the last triplet
+eighth and end at 3/8. In `case realtime 1 0 stagger 64`, key 64
+joins the held 60 at 1/4 in an ordinary bar. Check that it is absent
+before that beat and that both keys end at 1/2. The generator varies
+the second key. The checker follows both ends of each tie after reopening.
+
 ## Holding drum keys
 
 `case realtime 1 0 snare 0 38` advances one beat from a quarter snare
