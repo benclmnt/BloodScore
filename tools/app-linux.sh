@@ -59,12 +59,15 @@ if [[ $kind == studio ]]; then
   fi
   cp -R app/studio/assets "$res/"
   cp tools/test-linux-wayland.sh "$app/"
-  id=org.bloodscore.studio
-  icons=share/icons/hicolor/256x256/apps
-  mkdir -p "$app/share/applications" "$app/share/mime/packages" "$app/$icons"
-  cp "app/studio/linux/$id.desktop" "$app/share/applications/"
-  cp "app/studio/linux/$id.xml" "$app/share/mime/packages/"
-  cp design/logo/downbeat/icon-256.png "$app/$icons/$id.png"
+  # Blood UI advertises bloodscore on Wayland and Bloodscore as the X11 class.
+  mkdir -p "$app/share/applications" "$app/share/mime/packages"
+  cp app/studio/linux/bloodscore.desktop "$app/share/applications/"
+  cp app/studio/linux/org.bloodscore.studio.xml "$app/share/mime/packages/"
+  for size in 16 32 64 128 256 512; do
+    icons="$app/share/icons/hicolor/${size}x$size/apps"
+    mkdir -p "$icons"
+    cp "design/logo/downbeat/icon-$size.png" "$icons/bloodscore.png"
+  done
 fi
 COPYFILE_DISABLE=1 tar -C "$work" -czf "$work/$name.tar.gz" "$name"
 mv -f "$work/$name.tar.gz" "out/$name.tar.gz"
