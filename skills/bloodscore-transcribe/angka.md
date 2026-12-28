@@ -12,6 +12,7 @@ Then transcribe one bar at a time into UTF-8 `hymn.angka`. Use the [format guide
 - Check the depth of the lines against the meter. Two neighboring groups `[12] [.3]` take two beats. Adding one shared outer line gives `[[12][.3]]`, just one beat. In small print a narrow gap between the lines can disappear. Count the other beats before choosing.
 - If two lines look like one thick stroke, trace each edge from left to right. In `[6_[2^5_]]` the second line starts over the 2. In `[[6_2^][.5_]]` it starts over the low 6 and there is a continuation dot between 2 and 5. Both readings take one beat and three syllables. Check the line endpoints and the dot separately in the proof.
 - Read vertical dots separately from horizontal ones. `1^` has a high octave dot, `1_` a low one. A dot to the right is a continuation. In `5 [.6]`, 5 lasts a beat and a half. A diagonal across a digit belongs to its pitch, e.g. `4/` or `7\`. A comma high beside a digit can be a breath, written `'`.
+- In small print, compare adjacent copies of a digit independently. For `[1^[4/4]]`, trace the rising stroke below the first 4 and check whether another stroke extends below the second. For a possible low 6, look for white space between the bottom of the loop and a separate dot. Compare with a clear 6 elsewhere on the page.
 - For each bar, number the aligned verse rows `w1:`, `w2:` and so on. Hyphenate divided words, use `_` to hold a syllable, `*` to skip a note and `~` between words on a single note. Rests, tied continuations and prolongation dots consume no syllables. Place `Refrein` on a line before its bar. Use `V ` rows at the end for later verses printed as paragraphs, including their numbers.
 - Check that a line break hasn't turned a continuation into an attack. A duration over a bar line needs a tie. Do not invent unreadable pitches or missing text. Record the bar, beat and alternatives for each uncertain mark and request a clearer crop when necessary.
 
@@ -81,6 +82,17 @@ Finish with a full-page proof. A crop around the music and stanzas can leave the
 Report exact bars divided by total bars, before and after correction. An uncertain mark makes its bar unverified. List each remaining discrepancy and whether glare, curvature, small print or something else obscured the evidence. Score headers and stanza lines separately. Deliver the checked text and requested outputs. A round trip checks the encoding. Only comparison with the source checks the transcription.
 
 ## Measuring a trial with an answer key
+
+For a repeatable **simulated** trial, build the CLI and generate eight original pages from a fresh seed. Use a new output directory for each run.
+
+```sh
+blood build bscore.main -o app/bscore/bscore
+pkg/angka/tests/camera.sh out/trial 82487
+```
+
+Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the lyric font and size. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
+
+For jianpu, write the heading as Dutch `do =` and a fraction, e.g. `1 = E♭` becomes `do = es` with the printed meter on the next line. Convert prefix accidentals to strokes and underline groups to subdivisions. Locate each dash before filling beats. For example, `7 1 –` gives `7 1 .`, while `7 – 1` gives `7 . 1`. Score the normalized text with the same procedure as for angka. Report simulations separately from physical photos.
 
 Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Use a different unfamiliar page for each condition so a clean reading cannot supply missing marks in the hard photos. Keep the same camera distance for the small-print test and print that page at half size. Include all four page edges and leave the original photo untouched.
 
