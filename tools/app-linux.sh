@@ -73,6 +73,7 @@ CLANG
     exit 1
   fi
   cp -R app/studio/assets "$res/"
+  cp tools/test-linux-wayland.sh "$app/"
   id=org.bloodscore.studio
   icons=share/icons/hicolor/256x256/apps
   mkdir -p "$app/share/applications" "$app/share/mime/packages" "$app/$icons"

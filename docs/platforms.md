@@ -52,6 +52,16 @@ replacement through a symlink with the old file open, reopens the result
 and writes PDF and WAV. Omit `--cli` for a Studio build to run the dry
 selection script and save a screenshot. Use a short playable first score.
 
+To check the live Wayland clipboard, run this as a regular user with Sway,
+wl-clipboard, wtype and GNU timeout installed. The script starts a private
+headless compositor, edits a temporary copy of the fixture and checks that
+the text copied out of Studio includes both the pasted UTF-8 text and a
+typed character. It leaves the desktop session and its clipboard alone.
+
+```sh
+./test-linux-wayland.sh /path/to/vtest/scores/accidental-1.mscx
+```
+
 For wider checks, compare exports from the same revision on two hosts.
 Run the first command on the Mac, transfer the JSON file and the same
 scores, then run the second from the unpacked archive. This optional
