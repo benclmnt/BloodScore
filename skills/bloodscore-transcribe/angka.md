@@ -121,6 +121,8 @@ For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 paralle
 
 To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credit below the stanzas. Then zoom in on the notation. Check the dots under the ends of beams and the hyphens above lyric extensions at full resolution.
 
+To read from a simulated photograph of the **PDF** sent to the printer, run `pkg/angka/tests/camera.sh --pdf-sheet out/paper 701346 parallel`. This uses `pdftoppm` at 300 dpi. Review with `--sheet` so the proof uses the independent PNG renderer. Expect small differences in the edges of letters and lines. Compare the positions and shapes of marks by eye. After grading, check reproduction with `pkg/angka/tests/camera.sh --pdf-sheet out/replay --readings out/corrected`.
+
 After reviewing the music, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read each aligned verse and the refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. Compare the two lines of each plain stanza with its odd-numbered slide (verse 3 on page 5, for example). Score those lines separately from the music.
 
 To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
@@ -160,8 +162,10 @@ Keep the visible lyrics in a draft with gaps. Use one row per known bar and stop
 pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.angka
 ```
 
-Leave off `--readings` when grading against a key. The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For uncertain lyrics, list the bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
+Leave off `--readings` when grading against a key. The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For uncertain lyrics, list the bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Spaces after a word join are optional, so `Pa- _ gi` matches `Pa-_ gi`. A printed hyphen in `Pa\- gi` keeps the following word boundary. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
 
 Read the differences under each `unverified` bar too. For example, glare over one eighth may leave a wrong octave dot on another beat and a misspelled syllable plainly visible. Record those mistakes separately from the gap. A whole-bar `| ? |` gets a single music comparison because the beat positions are unknown. Count each unverified bar once, even if it contains several errors or the guess matched exactly.
+
+The `by bar` line gives one mark per bar in order, starting with the pickup if present. A ✓ means a match, × a difference or missing bar, and ? an unverified bar. With `--readings`, ✓ only means the drafts agree. When grading, the line follows the answer key and the report lists extra bars separately.
 
 The report counts the header and unaligned stanza lines separately. Any difference, extra material or uncertain bar fails the check. Keep digital render checks separate from camera trials.

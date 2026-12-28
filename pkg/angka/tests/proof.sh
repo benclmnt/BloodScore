@@ -44,6 +44,19 @@ awk -v uncertain="$*" -v status="$status" -v readings="$readings" '
 function compare(label, a, b) {
     if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
 }
+# With a gap elsewhere on the page, the writer cannot canonicalize
+# Pa- _ gi to Pa-_ gi. Ignore spaces after a join here too, but keep
+# the word boundary after a printed hyphen (Pa\- gi).
+function close_joins(s,    out,i,c) {
+    if (!index(s, "- ")) return s
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s,i,1)
+        out = out c
+        if (c == "\\") out = out substr(s,++i,1)
+        else if (c == "-" && substr(s,i+1,1) == " ") i++
+    }
+    return out
+}
 function notation(bar,    a,b,n,m,j) {
     n = split(notes[1,bar], a, " ")
     m = split(notes[2,bar], b, " ")
@@ -89,8 +102,9 @@ original {
             next
         }
         lastverse = verse
-        gsub(/ +/, " ")
+        gsub(/[ \t]+/, " ")
         sub(/ +$/, "")
+        $0 = close_joins($0)
         # Only an even number of backslashes leaves the final | free
         # to close the bar. The match includes the | itself.
         if (match($0, /\\*[|]$/) && RLENGTH % 2 == 1) sub(/ *[|]$/, "")
@@ -111,6 +125,7 @@ END {
         # Uncertainty prevents credit even for an exact guess. It must
         # not hide differences in readable beats or words in that bar.
         unverified = (i in unsure || i in obscured)
+        result[i] = unverified ? "?" : "×"
         label = "bar " i (unverified ? " unverified" : "")
         if (i > bars[1]) { print label, "missing from first reading"; continue }
         if (i > bars[2]) { print label, (readings ? "missing from second reading" : "missing"); continue }
@@ -119,7 +134,7 @@ END {
         for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
         if (badrow[1,i] || badrow[2,i]) print label, "invalid lyric row"
         else if (unverified) print label
-        else if (!music && !lyrics) { exact++; continue }
+        else if (!music && !lyrics) { result[i] = "✓"; exact++; continue }
         else print label, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
         if (music) {
             compare("section", section[1,i], section[2,i])
@@ -140,6 +155,9 @@ END {
         m = split(header[2], right, "\n")
         for (i = 1; i <= n || i <= m; i++) compare("header line " i, left[i], right[i])
     }
+    printf "by bar "
+    for (i = 1; i <= total; i++) printf "%s", result[i]
+    print ""
     printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, total, same ? "exact" : "differs", matched, stanzas_total
     if (status) exit status
     exit !(same && exact+0 == bars[1] && bars[1] == bars[2] && matched+0 == lines[1]+0 && lines[1]+0 == lines[2]+0)

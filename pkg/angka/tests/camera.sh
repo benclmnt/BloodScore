@@ -7,7 +7,9 @@ export LC_ALL=C
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
 sheet=
-if [[ ${1:-} == --sheet ]]; then
+source_format=png
+if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
+    if [[ $1 == --pdf-sheet ]]; then source_format=pdf; fi
     sheet=--sheet
     shift
 fi
@@ -16,8 +18,8 @@ profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel)$ ]]; then
-    echo "usage: camera.sh [--sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel] (seed has 1 to 9 digits)" >&2
-    echo "       camera.sh [--sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel] (seed has 1 to 9 digits)" >&2
+    echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
     profile=${3-4}
@@ -334,7 +336,11 @@ for condition in clean glare curved small; do
         "$bin" --lyrics-check "$base-print.mscx" > "$base-print.chart"
         cmp "$base.chart" "$base-print.chart"
         "$bin" -o "$base.pdf" "$base-print.mscx"
-        if [[ -n $sheet ]]; then
+        if [[ $source_format == pdf ]]; then
+            # Exercise the same file a reader sends to the printer. Use
+            # --sheet for independent proofs from the native PNG renderer.
+            pdftoppm -r "$dpi" -png "$base.pdf" "$base"
+        elif [[ -n $sheet ]]; then
             "$bin" -r "$dpi" -o "$base.png" "$base-print.mscx"
         else
             "$bin" -T 56 -r "$dpi" -o "$base.png" "$base-print.mscx"

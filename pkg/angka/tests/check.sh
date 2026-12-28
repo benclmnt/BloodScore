@@ -246,6 +246,7 @@ grep -Fq 'beat 1  <5_> vs <5>' "$tmp/report"
 grep -q 'bar 2 differs in lyrics' "$tmp/report"
 grep -Fq 'verse 1  <gi te-lah da-tang> vs <gi te-luh da-tang>' "$tmp/report"
 grep -q 'bar 4 unverified' "$tmp/report"
+grep -Fxq 'by bar ××✓?✓✓' "$tmp/report"
 grep -q 'bars 3/6, header exact, stanza lines 1/2' "$tmp/report"
 
 # Keep bar positions through a gap. A tie crosses the obscured barline
@@ -282,6 +283,7 @@ grep -Fq 'verse 1  <Se-nja da-tang> vs <Se-nya da-tang>' "$tmp/report"
 grep -Fq 'bar 3 unverified' "$tmp/report"
 grep -Fq 'verse 2  <La-ut pun> vs <Le-ut pun>' "$tmp/report"
 grep -Fq 'bars 2/4, header exact, stanza lines 0/0' "$tmp/report"
+grep -Fxq 'by bar ?✓?✓' "$tmp/report"
 
 # Keep both blind readings independent. Neither the same guess nor
 # the same missing beat proves agreement. An answer key must import.
@@ -315,6 +317,7 @@ for order in short full; do
     "$proof" --readings "$left" "$right" > "$tmp/report" || status=$?
     test "$status" -eq 1
     grep -Fq 'bar 6 missing' "$tmp/report"
+    grep -Fxq 'by bar ✓✓✓✓✓×' "$tmp/report"
     grep -Fq 'bars 5/6, header exact, stanza lines 0/2' "$tmp/report"
 done
 status=0
@@ -382,6 +385,33 @@ test "$status" -eq 40
 grep -Fq 'verse 1  <Pa-gi\|> vs <Pa-gi>' "$tmp/report"
 grep -Fq 'bars 0/2' "$tmp/report"
 
+# A gap in bar two leaves the spelling of bar one unnormalized.
+# Allow the same space after a join as the importer, even before
+# a hold. A printed hyphen must still preserve the word boundary.
+cat > "$tmp/joins.angka" <<'EOF'
+do = c
+3 ketuk
+
+| 1 2 3 |
+w1: Pa- _ gi
+w2: Pa\- gi na
+w3: Pa\\- _ gi
+| 4 5 6 |
+EOF
+"$bin" -o "$tmp/canonical.angka" "$tmp/joins.angka"
+grep -Fxq 'w1: Pa-_ gi' "$tmp/canonical.angka"
+sed 's/| 4 5 6 |/| ? |/' "$tmp/joins.angka" > "$tmp/incomplete"
+status=0
+"$proof" "$tmp/canonical.angka" "$tmp/incomplete" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fxq 'by bar ✓?' "$tmp/report"
+sed 's/\\- gi/\\-gi/' "$tmp/incomplete" > "$tmp/change"
+status=0
+"$proof" --readings "$tmp/change" "$tmp/canonical.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'verse 2  <Pa\-gi na> vs <Pa\- gi na>' "$tmp/report"
+grep -Fxq 'by bar ×?' "$tmp/report"
+
 # Compare bar numbers numerically even when their widths differ.
 status=0
 "$proof" "$tmp/senja.angka" "$tmp/draft.angka" 10 > "$tmp/report" || status=$?
@@ -395,6 +425,7 @@ status=0
 "$proof" "$tmp/long.angka" "$tmp/long.angka" 2 10 > "$tmp/report" || status=$?
 test "$status" -eq 1
 grep -q 'bars 10/12' "$tmp/report"
+grep -Fxq 'by bar ✓?✓✓✓✓✓✓✓?✓✓' "$tmp/report"
 
 # On adjacent sixteenths a wide syllable used to hide its extension.
 # With no hyphens on the page, the only lyric line must be the hold.
