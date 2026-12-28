@@ -405,6 +405,14 @@ stay unchanged and the selection must return to the principal note. Omit
 
 ## Editing through a part
 
+`case proof-filler N` hides the first voice of a generated flute part.
+The low two bits choose a missing beat in voice two, whose promoted
+rest starts or ends a slur. Add 4 to move an existing endpoint rather
+than drawing a new slur, and 8 to remove the gap from the master first.
+The part and master must each contain one linked slur at the requested
+anchors, including after undo, redo and MSCZ reopen. The parts theme
+samples all 16 combinations.
+
 `case add-excerpt 1` adds a part for the second instrument. The default is
 the first. `case part-staccato 4 1` adds staccato in the last excerpt at
 the beginning of measure 1, on the voice corresponding to master track 4.
