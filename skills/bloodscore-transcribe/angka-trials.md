@@ -25,6 +25,16 @@ For a separate exercise with half beats, run `pkg/angka/tests/camera.sh --pdf-sh
 
 For a pickup at the start of the second section, use `pkg/angka/tests/camera.sh --pdf-sheet out/split 8531614 split` with a fresh seed. Check the last note before `Refrein` or `Fine` and the first after it. Write the two lengths independently before checking that they add up to six eighths. Check the outer bars too: their lengths are independent. On the small angka sheet for this seed, compare the isolated high 1 at the start with both high 1s in bar 3. Count the short line separately from the dot.
 
+To isolate a [short line and a high dot](angka-proof.md#duration-lines-and-continuations), use `high-one`. The full bars contain a high 1 with a shared line and another without a line. Read the pickups and endings against those examples. The trial checks every note length against MusicXML, including the final note. For a half-size control, prepare this shot before reading any pages:
+
+```sh
+pkg/angka/tests/camera.sh --pdf-sheet out/ones 4218691 high-one
+out/ones/angkacamera --sheet small out/ones/print/angka-curved-1.png > out/tiny.jpg
+out/ones/angkacamera --compare out/tiny.jpg 402,692 511,635 825,630 822,683 > out/ones.png
+```
+
+Read the last digit in bars 1, 4, 5 and 8 from `tiny.jpg` first. Then compare the crops: an unlined high 1, a high 1 starting a pair, a plain 1 ending a pair and the isolated 1 at the end. Record octave and line separately. Use fresh seeds and coordinates for grading. Report this as four marks per sheet, not four complete bars.
+
 To practice deciding whether the refrain can stand alone, run `pkg/angka/tests/camera.sh --pdf-sheet out/cuts 9362517 refrain` with a fresh seed. Write down the route and which bars you would show on a refrain slide before exporting. Compare with `proof.sh --route` on each complete reading. If the closing repeat sends the singer back into the verse, `--hymn slides --order R` must refuse the cut. Verify both repeat signs in `--hymn hymnal` instead. On the remaining pages check the dots and first sung syllable of the repeat on the slide itself.
 
 For rhythms that all pass the same lyric check, run `pkg/angka/tests/camera.sh --pdf-sheet out/offbeat 5281731 syncopation` with a fresh seed. Each bar has four attacks. Hide the words and [trace the lines and dots](angka-proof.md#duration-lines-and-continuations). In particular, distinguish `[[45].] 3` from `[4[.5]] 3` and `[45] [.3]`. Check the two ends of the line even when glare leaves both digits readable. The trial checks the attack times in the print score against `proof.sh --rhythm jianpu` for both notations. Use the style on the photo for your own scan.

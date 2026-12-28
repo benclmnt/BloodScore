@@ -18,13 +18,15 @@ drafts=
 # samples the single-difficulty exercises without naming them.
 deck=()
 decks='mixed|varied'
+sections='split|high-one'
+singles="pickup|$sections"
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 four_attacks='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$four_attacks"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|pickup|split)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$decks|$profiles|pickup|split] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|$singles)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$decks|$profiles|$singles] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 elif [[ ${3-4} =~ ^($decks)$ ]]; then
@@ -59,7 +61,8 @@ fi
 # host. Count attacks after joining the bars. A tie across a barline
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
-    awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" -v four="^($four_attacks)$" '
+    awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" \
+        -v four="^($four_attacks)$" -v divided="^($sections)$" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -169,14 +172,31 @@ exercise() {
     # A 3/4 measure shared between the last line of one section and
     # the pickup to the next. The outer bars are independent. Every
     # split fits the same words, so the chart cannot supply the rhythm.
-    function sections(    first,j,lead,k,row,a,b,c,n) {
+    function sections(    first,j,lead,k,row,a,b,c,n,high,choices) {
         first=pick("1 5")
-        lead=pick("1 2 3")
+        high=(profile=="high-one")
+        choices=(high ? "1 2" : "1 2 3")
+        lead=pick(choices)
         for (j=1; j<=8; j++) {
             if (j==first) print "Refrein"
             a=d(); b=d(); c=d()
-            k=(j==4 || j==5 ? lead : pick("1 2 3"))
-            if (j==1 || j==5) {
+            k=(j==4 || j==5 ? lead : pick(choices))
+            # Compare isolated 1s with both a quarter and a beamed
+            # eighth at the same octave. Neither the words nor the
+            # number of attacks gives away the length of a short bar.
+            if (high) {
+                c=pick("1 1^ 1^")
+                if (j==1 || j==5) {
+                    row=(k==1 ? "[" c ":]" : c)
+                    n=1
+                } else if (j==4 || j==8) {
+                    row=a " " (k==1 ? b " [" c ":]" : "[" b c "]")
+                    n=3
+                } else {
+                    row=(k==1 ? "1^ [1^" a "] 1" : "1 [" a "1^] 1^")
+                    n=4
+                }
+            } else if (j==1 || j==5) {
                 row=(k==1 ? "[" a ":]" : k==2 ? a : pick("1 2")==1 ? a " [.:]" : "0 [" a ":]")
                 n=1
             } else if (j==4 || j==8) {
@@ -188,7 +208,9 @@ exercise() {
                 n=3
             }
             print "| " row " |"
-            print "w1: " (n==3 ? two_syllables() " " pick("pun la na ku") : verse(n))
+            if (n==4) print "w1: " two_syllables() " " two_syllables()
+            else if (n==3) print "w1: " two_syllables() " " pick("pun la na ku")
+            else print "w1: " verse(n)
             if (first==1 && j==4) print "Fine: " pick("Tamat Akhir")
             if (first==1 && j==8) print "D.C. al Fine: " pick("Refrain Kembali")
         }
@@ -554,7 +576,7 @@ exercise() {
             print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
         }
         print ""
-        if (profile=="split") { sections(); exit }
+        if (profile~divided) { sections(); exit }
         if (beats==2) { repeats(); exit }
         if (profile~four) { four_attacks(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
@@ -638,7 +660,7 @@ for condition in clean glare curved small; do
             beats=4
             if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
             if [[ $profile == refrain || $profile == pickup ]]; then beats=2; fi
-            if [[ $profile == split ]]; then beats=3; fi
+            if [[ $profile =~ ^($sections)$ ]]; then beats=3; fi
             meter="$beats ketuk"
             if [[ $style == jianpu ]]; then meter="$beats/4"; fi
             # A generated hold can coincide with a slur. Use the
@@ -654,12 +676,25 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile =~ ^($four_attacks)$ || $profile == two-slurs || $profile == split ]]; then
+            elif [[ $profile =~ ^($four_attacks|two-slurs|$sections)$ ]]; then
                 # Check words and placement on readback. For two slurs,
                 # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"
                 if [[ $profile == two-slurs ]]; then
                     test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12
+                elif [[ $profile == high-one ]]; then
+                    # A lost line changes the length of a short bar but
+                    # not the lyrics. Include the very last note, whose
+                    # duration cannot be checked from successive onsets.
+                    pkg/angka/tests/proof.sh --rhythm jianpu "$input" > "$base.rhythm"
+                    awk -F '[<>]' '
+                        /<measure / { row=++bar }
+                        /<divisions>/ { quarter=$3 }
+                        /<duration>/ {
+                            if (!quarter || ($3!=quarter && 2*$3!=quarter)) exit 1
+                            row=row ($3==quarter ? " x" : " x1")
+                        }
+                        /<\/measure>/ { print row }' "$base.musicxml" | diff -u "$base.rhythm" -
                 fi
                 lyric_rows "$input" > "$base.rows"
                 lyric_rows "$base.musicxml" | diff -u "$base.rows" -
