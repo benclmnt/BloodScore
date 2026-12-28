@@ -47,6 +47,7 @@ V    Burung kecil terbang
 | `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
 | `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last. |
+| `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
 | `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. An underscore extends the preceding syllable by one attack. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
 

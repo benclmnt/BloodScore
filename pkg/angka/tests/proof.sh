@@ -85,7 +85,7 @@ if [[ -n $scan ]]; then
                 if (c == "~") tie = at
                 if (c == "(") starts[++opened] = bar ":" (length(digits)+1)
                 if (c == ")") print "slur", starts[++closed], at
-            } else if (index("/\\^_\047",c)) {
+            } else if (index("/\\^_@\047",c)) {
                 if (!marked) marks = marks " " length(digits) ":"
                 marks = marks c
                 marked = 1
