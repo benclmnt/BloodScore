@@ -282,6 +282,33 @@ diff -u "$tmp/expected" "$tmp/report"
 if "$proof" --arcs "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 
+# The same words in both rows, but the second verse sings through
+# the slur and holds the next syllable instead. Count both ends of
+# ties and literal punctuation, even after a bar without attacks.
+cat > "$tmp/positions.angka" <<'EOF'
+do = c
+4 ketuk
+| 0 (3 3) [33~] |
+w1: Pa-gi ku
+w2: Pa-gi _ ku
+| 3~ . . . |
+| 3 [03] [33] 0 |
+w2: \* * \_
+| 3 3 3 3 |
+w1: me-na-_ ri
+w2: me-na\- _ ri
+EOF
+cat > "$tmp/expected" <<'EOF'
+1 w1:2-4,5 w2:2-3,5
+2
+3 w2:3,5
+4 w1:1-2-4 w2:1-2,4
+EOF
+"$proof" --positions "$tmp/positions.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+if "$proof" --positions "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+
 # Identical digits and syllable counts can hide a shifted attack.
 cat > "$tmp/rhythm.angka" <<'EOF'
 do = c

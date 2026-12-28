@@ -125,6 +125,17 @@ For a 4, compare its diagonal with other 4s on the page. Check for a second stro
 
 Check each verse independently. A slurred syllable sits under the first digit. A centered hyphen means the word continues. A long gap may have several. Count the syllables, not the hyphens. A whole word can have a blank space below the rest of the arc. BloodScore prints no baseline extenders on numbered staves. For a source that uses them, follow each line to the last held digit. Without a slur, `Pa-_ gi` holds **Pa** through the next attack and joins it to **gi**. Use the expanded chart to tell holds from skips. Flag a doubtful reading with `w1?:`. Count the pickup as bar 1.
 
+For two rows with similar words, hide the draft and write the **digit positions where syllables start** in `photo.positions`. Count written digits from 1 in each bar, including zeros and tied digits but not dots or dashes. Use `-` between syllables of one word and `,` between words. Leave a trailing `-` if the word continues into the next bar. Omit rows with no starts. Keep the bar number even for a silent bar.
+
+For example, under `| 0 (3 3) [33] |`, the rows `w1: Pa-gi ku` and `w2: Pa-gi _ ku` both have three syllables. Only the second verse sings on the second 3. The scan for bar 1 is `1 w1:2-4,5 w2:2-3,5`. Compare with the expanded lyric chart of a complete draft:
+
+```sh
+pkg/angka/tests/proof.sh --positions hymn.angka > draft.positions
+diff -u photo.positions draft.positions
+```
+
+Check a hyphen over a blank column against the **preceding** syllable. Under four digits, `me-na-_ ri` gives `1-2-4`, while `me-na _ ri` gives `1-2,4`. Both put the syllables in the same places. This scan cannot distinguish a skip from a hold, a slur from a tie, or a wrong letter. Check the arcs, words and breaths separately.
+
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
 When two rows end with the same word, cover the first row and read the second from its beginning again. For instance, `Da-un se-juk` and `Pa-gi se-juk` have identical slot counts and endings. Check the letters under the first two attacks separately. A tie from the preceding bar can shift both starts one column to the right.

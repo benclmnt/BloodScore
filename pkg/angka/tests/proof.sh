@@ -4,7 +4,7 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks|--arcs|--route complete.angka' >&2
+    echo '       proof.sh --marks|--arcs|--positions|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -12,7 +12,7 @@ readings=0
 scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
-    --marks|--arcs|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
+    --marks|--arcs|--positions|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -25,7 +25,54 @@ if [[ -n $scan ]]; then
     # chart validates the draft but skips rests and tied continuations.
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
-    "$bin" --lyrics-check "$tmp/draft.angka" >/dev/null
+    "$bin" --lyrics-check "$tmp/draft.angka" > "$tmp/chart"
+    if [[ $scan == positions ]]; then
+        # Map attacks in the expanded chart back to written columns.
+        # Only the importer decides which verses sing through a slur.
+        awk -F '\t' '
+        NR == FNR {
+            if (!/^[|]/) next
+            bars++
+            digit = 0
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0,i,1)
+                if (c == "~") tied = 1
+                if (c !~ /[0-7]/) continue
+                digit++
+                if (c != "0" && !tied) column[bars,++attacks[bars]] = digit
+                tied = 0
+            }
+            next
+        }
+        /^bar / { bar = substr($1,5) + 0; next }
+        /^  / {
+            pos = column[bar,++seen[bar]]
+            for (i = 2; i <= NF; i++) {
+                if ($i !~ /^[0-9]+  .+/) bad = 1
+                if ($i ~ /  [_*]$/) continue
+                v = $i + 0
+                if (v > verses[bar]) verses[bar] = v
+                # The token ends in a join only if an even number of
+                # backslashes precedes the hyphen. Keep it across holds.
+                join = match($i, /\\*-$/) && RLENGTH % 2 == 1
+                prior = starts[bar,v]
+                starts[bar,v] = prior (prior && prior !~ /-$/ ? "," : "") pos (join ? "-" : "")
+            }
+        }
+        END {
+            for (b = 1; b <= bars; b++) if (seen[b]+0 != attacks[b]+0) bad = 1
+            if (!bars || bad) {
+                print "cannot match lyric chart to written digits" > "/dev/stderr"
+                exit 2
+            }
+            for (b = 1; b <= bars; b++) {
+                printf "%d", b
+                for (v = 1; v <= verses[b]; v++) if (starts[b,v]) printf " w%d:%s", v, starts[b,v]
+                print ""
+            }
+        }' "$tmp/draft.angka" "$tmp/chart"
+        exit
+    fi
     if [[ $scan == route ]]; then
         # Follow the player, not the printed instruction. Measure IDs in
         # its event list start at zero, including any pickup. Do not map
