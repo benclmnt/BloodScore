@@ -543,6 +543,13 @@ arpeggios and brackets must retain the surviving endpoint chords and
 the corresponding span in the master and its part after deletion or
 a triplet, undo, redo and archive reopen.
 
+The tie tests vary the visibility of each half across a system break.
+They compare stored segment visibility with the visible arcs on each
+system. They also join the systems or hide tied frets on tablature,
+reopen the archive, restore the break or style and reopen again. All
+four points of each full and partial tie segment must match the source
+at both saves, even while the segment is out of layout.
+
 The runner finishes every stage and returns a nonzero exit status if
 any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
 samples and each batch's time limit. The conversion stage runs to completion.
