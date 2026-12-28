@@ -136,6 +136,8 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertEqual(writes, ["blood", "test", "--frozen", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood", "app/studio/edittest_tests.blood",
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                                   "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood"])
+        self.assertEqual(run.call_args_list[5].kwargs["env"]["STUDIO_SCORES"],
+                         run.call_args_list[4].kwargs["env"]["STUDIO_SCORES"])
         self.assertEqual(desktop[-1].name, "studio.py")
         self.assertEqual(marks[1:], ["--marks", "--seed", "14", "--count", "20"])
         self.assertIn("--regress", regress)
