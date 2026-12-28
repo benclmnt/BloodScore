@@ -187,6 +187,12 @@ static BOOL CALLBACK find_window(HWND w, LPARAM unused) {
 int32_t studio_host_start(void) {
     EnumThreadWindows(GetCurrentThreadId(), find_window, 0);
     if (!studio_window || !SetWindowSubclass(studio_window, events, 1, 0)) return -1;
+    HINSTANCE app = GetModuleHandleW(NULL);
+    HICON icon = LoadIconW(app, MAKEINTRESOURCEW(1));
+    if (icon) SendMessageW(studio_window, WM_SETICON, ICON_BIG, (LPARAM)icon);
+    HICON small_icon = LoadImageW(app, MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+    if (small_icon) SendMessageW(studio_window, WM_SETICON, ICON_SMALL, (LPARAM)small_icon);
     changed_theme();
     return 0;
 }

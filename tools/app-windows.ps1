@@ -28,6 +28,7 @@ try {
         if ($LASTEXITCODE) { throw 'Studio build failed' }
         & mt.exe -nologo -manifest app/studio/win/studio.manifest "-outputresource:$bin/studio.exe;#1"
         if ($LASTEXITCODE) { throw 'Could not embed the common controls and DPI manifest' }
+        & "$PSScriptRoot/icon-windows.ps1" "$bin/studio.exe"
         Copy-Item -LiteralPath app/studio/assets -Destination $bin -Recurse
         Copy-Item -LiteralPath tools/register-windows.ps1 -Destination $bin
     }
