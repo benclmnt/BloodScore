@@ -69,6 +69,12 @@ RHYTHM = dict(
     meter=(4, 4), fifths=-1, tempo=None, dynamic=None, pickup=False,
     parts=(("Voice", "F4/4 A4/2 C5/2 D5/6 C5/2 | Bb4/3 A4/1 G4/4 r/4 C5/4 | A4/2 G4/2 F4/2 E4/2 F4/8"),),
     verses=("Sing a mer- ry song | while the sun is | high a- bove the town",))
+STUDY = dict(
+    meter=(4, 4), fifths=1, tempo=108, dynamic="mp", pickup=False, verses=(),
+    parts=(("Piano", "G4+B4/4 D5/2 B4/2 G4+C5/6 E5/2 | F#4+A4/4 B4/2 C5/2 D4+F#4+A4/8 | "
+                     "E4+G4/4 r/4 G4+B4/4 A4+C5/4~ | A4+C5/4 B4/2 A4/2 D4+F#4/4 r/4 | "
+                     "G4+B4/4 D5/2 B4/2 G4+C5/6 D5/2 | E4+G4/4 F#4/2 G4/2 C4+E4+A4/8 | "
+                     "D4+F#4/4 A4/2 C5/2 B4/4 A4/2 F#4/2 | G4+B4/8 D4+G4+B4/8"),))
 
 
 # MuseScore's default velocity for each dynamic mark.
@@ -319,8 +325,6 @@ def signature(xml):
                 written_ties = sorted((t.get("type"), group.get("print-object", "yes"))
                                       for group in n.findall("notations") for t in group.findall("tied"))
                 ties = sound_ties, written_ties
-                # All targets use plain quarters. A missing type lets the
-                # reader infer it, but an explicit different glyph matters.
                 # Voice labels are arbitrary. A switch to another voice, even
                 # with the right sounding pitch and onset, splits the line.
                 voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
@@ -339,7 +343,13 @@ def signature(xml):
                 visible = n.get("print-object", "yes") == "yes" and n.findtext("notehead") != "none"
                 cue = n.find("cue") is not None and n.find("rest") is None
                 small = cue or n.find("type[@size='cue']") is not None or n.find("type[@size='grace-cue']") is not None
-                written = (n.findtext("type", "quarter"), len(n.findall("dot")),
+                # Without a written rhythm, infer the glyph and dots from
+                # duration. Explicit contradictory notation must still fail.
+                kind, dots = n.findtext("type"), len(n.findall("dot"))
+                if kind is None:
+                    kind, inferred = LENGTHS.get(length * 4, (None, 0))
+                    dots = dots or inferred
+                written = (kind, dots,
                            int(n.findtext("staff", "1")), voice, visible, small, cue, head_signature(n))
                 marks = sorted(x.tag for x in n.findall("notations/articulations/*") + n.findall("notations/dynamics/*"))
                 # Repeated arpeggiate tags describe a single chord mark.
@@ -379,15 +389,17 @@ def tasks():
     melody = score((S,), WORDS[:1])
     for name, xml in (("melody", melody), ("satb", hymn), ("piano", score(PIANO))):
         yield name, "Transcribe page.png in staff order including words and chords.", xml, [xml], True
-    for name, spec in (("hymn34", HYMN34), ("rhythm", RHYTHM)):
+    for name, spec in (("hymn34", HYMN34), ("rhythm", RHYTHM), ("study", STUDY)):
         xml = rich_score(**spec)
-        yield name, "Transcribe page.png in staff order including every verse, tempo and dynamic.", xml, [xml], True
+        yield name, ("Transcribe page.png in staff order, one part per staff. Include every chord, rest, tie, "
+                     "verse, tempo and dynamic."), xml, [xml], True
     yield "verses", "Add verses 2-4 to the soprano. " + " / ".join(WORDS[1:]), hymn, [score(CHOIR, WORDS)], False
     yield "transpose", "Transpose everything up a major second, including key.", melody, [score(UP, WORDS[:1], 2)], False
     yield "repair", "Fix bar 1 beat 2 to G4 and put 'glide home' in that order on beats 3 and 4.", score(BAD, [WORDS[0].replace("glide home","home glide")]), [melody], False
     yield "extract", "Extract just Alto.", hymn, [score((A,))], False
     yield "practice", "Make separate practice scores, one isolated part each in SATB order. Keep the soprano's words on the soprano only.", hymn, [melody] + [score((v,)) for v in CHOIR[1:]], False
-    yield "arrange", ("Make four separate SATB parts with this melody on top. Follow this voicing plan in quarter notes. "
+    yield "arrange", ("Make four separate SATB parts with this melody and its words on top, the words on the soprano only. "
+                      "Follow this voicing plan in quarter notes. "
                       + " ".join(f"{n} {s}." for n,s in CHOIR[1:])), melody, [hymn], False
     yield "range", "Give Alto's sounding range as two space-separated pitch names, low then high.", hymn, [ALTO_RANGE], False
 
@@ -1333,15 +1345,21 @@ def edit_inputs(binary, folder, name, answers):
     assert check(outputs, answers, binary), f"{name} edit did not survive saving and reopening"
 
 
-def trial(args, name, prompt, source, answers, image):
-    folder = args.out.resolve() / name
+def trial(args, name, prompt, source, answers, image, *, repetition):
+    parent = args.out.resolve()
+    if args.repeat > 1:
+        parent = parent / f"run-{repetition}"
+    folder = parent / name
     folder.mkdir(parents=True, exist_ok=False)
     path = folder / "input.musicxml"
     path.write_text(source)
     if image:
-        subprocess.run([args.binary, "-o", folder/"page.png", path], check=True)
+        # Keep the whole printed page readable without an external image
+        # resizer. A second page would leave the prompt incomplete.
+        subprocess.run([args.binary, "-r", "180", "-o", folder/"page.png", path], check=True)
+        page, = folder.glob("page*.png")
+        page.rename(folder/"page.png")
         path.unlink()
-        next(folder.glob("page*.png")).rename(folder/"page.png")
     if args.agent == "self-test":
         for i, answer in enumerate(answers, 1):
             (folder / (f"out{i}.txt" if name == "range" else f"out{i}.musicxml")).write_text(answer)
@@ -1405,6 +1423,9 @@ def trial(args, name, prompt, source, answers, image):
             counts = summarize([dict(r, exit=0) for r in (missing, fixed, wrong)])
             assert counts["first_errors"] == 2 and counts["first_missing"] == 1
             assert counts["recovered"] == counts["false_done"] == 1
+            denied = summarize([dict(r, exit=0, denied=1) for r in (fixed, wrong)])
+            assert denied["attempted"] == denied["denied_runs"] == 2
+            assert denied["graded_runs"] == denied["recovered"] == denied["false_done"] == 0
             (folder / "out1.txt").write_text(answers[0])
         if name == "piano":
             # A MusicXML chord can carry one ornament on either member.
@@ -1422,8 +1443,18 @@ def trial(args, name, prompt, source, answers, image):
             check_chord_ties(args, folder)
             split = answers[0].replace("<note><chord/>", "<backup><duration>1</duration></backup><note>", 1)
             assert signature(split) != signature(answers[0])
+        if name == "study":
+            plain = signature(answers[0])
+            # Bars 1 and 5 differ only in their last eighth. Copying the
+            # first phrase verbatim or tying only one chord member fails.
+            copy = ET.fromstring(answers[0])
+            bars = copy.findall("part/measure")
+            bars[4][-1] = bars[0][-1]
+            assert signature(ET.tostring(copy)) != plain
+            assert signature(answers[0].replace('<tied type="stop"/>', "", 1)) != plain
         if name == "hymn34":
             plain = signature(answers[0])
+            assert signature(answers[0].replace("<type>quarter</type><dot/>", "", 1)) == plain
             mf = "<dynamics><mf/></dynamics></direction-type>"
             assert signature(answers[0].replace(mf, mf + '<sound dynamics="88.89"/>')) == plain
             for wrong in (
@@ -1432,6 +1463,7 @@ def trial(args, name, prompt, source, answers, image):
                                    '<note><rest/><duration>8</duration><voice>1</voice><type>half</type></note>', 1),
                 answers[0].replace('<tie type="start"/>', "", 1),
                 answers[0].replace("<extend/>", "", 1),
+                answers[0].replace("<dot/>", "", 1),
                 answers[0].replace(mf, mf + '<sound dynamics="60"/>', 1),
                 answers[0].replace("<dot/>", "", 1).replace("<duration>6</duration>", "<duration>4</duration>", 1),
             ):
@@ -1493,7 +1525,9 @@ def trial(args, name, prompt, source, answers, image):
     first_suffix = suffix
     if args.skill:
         shutil.copytree(Path(__file__).resolve().parents[2]/"skills"/"bloodscore", folder/"bloodscore")
-        prompt += f" Read bloodscore/SKILL.md and use {args.binary}."
+        prompt += (f" Read bloodscore/SKILL.md and use {args.binary}."
+                   " For a preview, render to ./proof.png in this directory and open that exact file."
+                   " Keep all scratch files here too, never in a shared temporary directory.")
         if name != "range":
             first_suffix = ".bstext"
             prompt += (" You may deliver .mscz instead of partwise .musicxml. If editing a project directly, "
@@ -1513,7 +1547,8 @@ def trial(args, name, prompt, source, answers, image):
            else ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--json", prompt])
     start = time.monotonic()
     run = subprocess.run(cmd, cwd=folder, capture_output=True)
-    result = dict(task=name, agent=args.agent, skill=args.skill, seconds=round(time.monotonic()-start, 2), exit=run.returncode)
+    result = dict(task=name, repetition=repetition, agent=args.agent, skill=args.skill,
+                  seconds=round(time.monotonic()-start, 2), exit=run.returncode)
     folder.with_suffix(".jsonl").write_bytes(run.stdout)
     folder.with_suffix(".stderr").write_bytes(run.stderr)
     events = [json.loads(line) for line in run.stdout.splitlines() if line.startswith(b"{")]
@@ -1556,13 +1591,15 @@ def grade(folder, answers, binary, skill, claimed):
 
 
 def summarize(runs):
-    # Missing first submissions supply no evidence of self-correction.
-    return dict(attempted=len(runs),
+    # A refused tool call invalidates the entire trial, even when its
+    # deliverable passed. Keep the raw grades for transcript review.
+    attempted = len(runs)
+    runs = [r for r in runs if not r.get("denied")]
+    return dict(attempted=attempted, graded_runs=len(runs), denied_runs=attempted-len(runs),
                 completed=sum(r["exit"] == 0 and r["claim"] == "DONE" and r["out"] is not None for r in runs),
                 incomplete=sum(r["claim"] == "INCOMPLETE" for r in runs),
                 unknown_verdict=sum(r["claim"] not in ("DONE", "INCOMPLETE") for r in runs),
                 failed_runs=sum(r["exit"] != 0 for r in runs),
-                denied_runs=sum(r.get("denied", 0) > 0 for r in runs),
                 first_pass=sum(r["first"] is True for r in runs),
                 first_errors=sum(r["first"] is False for r in runs),
                 first_missing=sum(r["first"] is None for r in runs),
@@ -1578,14 +1615,17 @@ if __name__ == "__main__":
     parser.add_argument("--agent", choices=("self-test", "claude", "codex"), default="self-test")
     parser.add_argument("--skill", action="store_true")
     parser.add_argument("--task")
+    parser.add_argument("--repeat", type=int, default=1, help="serial repetitions in separate trial folders")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be positive")
     args.binary = args.binary.resolve()
     selected = [t for t in tasks() if not args.task or t[0] == args.task]
     if not selected:
         parser.error("unknown task")
-    runs = [trial(args, *t) for t in selected]
+    runs = [trial(args, *t, repetition=i) for i in range(1, args.repeat+1) for t in selected]
     if args.agent == "self-test":
-        print(f"{len(runs)} checkers accepted their target and rejected an incorrect answer")
+        print(f"{len(runs)} checks accepted their target and rejected an incorrect answer")
     else:
         summary = summarize(runs)
         (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
