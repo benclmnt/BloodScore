@@ -107,6 +107,15 @@ batch enables MusicXML text inference and MIDI swing recognition. To keep
 a generated input, for example the Power Tab palm mute, run
 `uv run python -c 'from tools.edittest.foreign import EXTRA, Path; Path("out/mute.ptb").write_bytes(EXTRA["mute.ptb"]())'`.
 
+`PLAYED` checks the timed SoundFont events of ten MusicXML inputs before
+and after the first native save. Both slashed and unslashed graces precede
+quarters, with late divisions like Logic and tiny durations like Noteflight.
+Every pitch must sound once for at least 20 ms. Compare neighbouring
+quarters with quarters and graces with graces: velocity gain squared times
+duration must agree within a factor of two (about 3 dB), independently of
+the installed sound bank. Run just the sound check with
+`blood run --frozen edittest.main -- --check-imports --extra`.
+
 `KINDS` lists live, non-generated elements before the first save. Normal
 bar lines can be implicit. A triplet feel must come back as system text
 with the same swing map. `COVERAGE` counts distinct kinds by reader, not

@@ -34,22 +34,23 @@ def archives(scores, seconds, extra=False):
             paths.extend(more)
     missing = coverage.report(full=not scores and not extra)
     print(f"IMPORTS {passed} passed, {refused} refused, {failed} failed of {len(paths)}, {missing} missing kinds")
-    return 1 if failed or missing else 0 if passed else 2
+    played = isolated_checks('imports', seconds) if not scores else 0
+    return 1 if failed or missing or played else 0 if passed else 2
 
 
-def isolated_properties(seconds):
-    command = [os.environ['EDITTEST_DRIVER'], '--check-properties', '--extra']
+def isolated_checks(mode, seconds):
+    command = [os.environ['EDITTEST_DRIVER'], f'--check-{mode}', '--extra']
     try:
         result = subprocess.run(command, timeout=seconds)
     except subprocess.TimeoutExpired:
-        print('FAIL isolated property batch timed out', flush=True)
+        print(f'FAIL isolated {mode} batch timed out', flush=True)
         return 1
     return int(result.returncode != 0)
 
 
 def properties(scores, seconds, extra=False):
     if extra:
-        return isolated_properties(seconds)
+        return isolated_checks('properties', seconds)
     root = Path(os.environ["REFERENCE"]).resolve() / "src"
     paths = [os.path.abspath(p) for p in scores]
     if not paths:
@@ -62,7 +63,7 @@ def properties(scores, seconds, extra=False):
         print('COVERAGE', kind, *sorted(p.split('.')[-1] for p in pairs if p.startswith(kind + '.')))
     print(f"PROPERTIES {passed} passed, {refused} refused, {failed} failed of {len(paths)}, "
           f"{len(pairs)} kind/property pairs, {len(kinds)} kinds, {len(varied)} probed", flush=True)
-    isolated = isolated_properties(seconds) if not scores else 0
+    isolated = isolated_checks('properties', seconds) if not scores else 0
     return 1 if failed or isolated else 0 if passed and pairs else 2
 
 

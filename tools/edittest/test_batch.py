@@ -458,9 +458,16 @@ fn next() { pick(ix.to_u16()) }
         with contextlib.redirect_stdout(out), patch.object(foreign, 'supplements', return_value=['a.gp', 'b.mei']), \
                 patch.object(nightly.subprocess, 'run', return_value=reply) as run:
             self.assertEqual(nightly.archives([], 10, extra=True), 1)
-        self.assertEqual(run.call_args.args[0][1:], ['--check-imports', '--infer', 'a.gp', 'b.mei'])
+        self.assertEqual(run.call_args_list[0].args[0][1:], ['--check-imports', '--infer', 'a.gp', 'b.mei'])
+        self.assertEqual(run.call_args_list[1].args[0][1:], ['--check-imports', '--extra'])
         self.assertIn('1 passed, 0 refused, 1 failed of 2', out.getvalue())
         self.assertIn('COVERAGE mei 1/1 verified: Note', out.getvalue())
+
+    def test_silent_music_fails_the_sweep_even_after_a_verified_archive(self):
+        ok = SimpleNamespace(returncode=0, stdout=b'IMPORT a\nKINDS Note\nPASS a\n')
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(nightly.foreign, 'supplements', return_value=['a.xml']), \
+                patch.object(nightly.subprocess, 'run', side_effect=[ok, SimpleNamespace(returncode=1)]):
+            self.assertEqual(nightly.archives([], 10, extra=True), 1)
 
     def test_unreadable_inputs_are_not_passing_archives(self):
         reply = SimpleNamespace(returncode=0, stdout=b"REFUSED file\n")
