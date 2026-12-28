@@ -74,7 +74,9 @@ pkg/angka/tests/proof.sh --arcs hymn.angka > draft.arcs
 diff -u photo.arcs draft.arcs
 ```
 
-If the endpoints match but the arc type differs, check the other verse before changing the words. For example, `2 [4~4] 6 4` and `2 [(44)] 6 4` both accept `ri ber-nya-nyi`. A fresh syllable on the second 4 in another row supports the slur. If both readings remain possible, keep the affected beats flagged.
+Run `pkg/angka/tests/proof.sh --unison hymn.angka` even if the scans agree. This shows the subset of arcs to check for **a second attack on the same pitch**. It looks for adjacent digits with matching strokes and dots, no new syllable in any verse on the second digit and no other slur covering the pair. It reports what the draft says, not which reading is right.
+
+For example, `2 [4~4] 6 4` and `2 [(44)] 6 4` both accept `ri ber-nya-nyi`. The first gives `tie 1:2 1:3` in bar 1. The second gives `slur 1:2 1:3` unless another verse sings a new syllable on the second 4. Listen for whether the singer holds the 4 through *ber* or sounds it twice on that syllable. Check a staff version if available. Don't decide from the height of the curve alone. Even a clean photo can leave the two readings almost indistinguishable. If unclear, keep `[4~4]?` or `[(44)]?` and ask. Across a barline, flag the beats in **both** bars.
 
 Trace slurs across barlines and around glare. In `| ? 2 3) 4) |` the gap could hide the start of a slur ending on 3. The checker flags the second ending on 4. Recheck both curves once the hidden note is visible. Two slurs can meet at one digit, as in `(1 (2) 3)`.
 

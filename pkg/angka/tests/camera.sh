@@ -14,7 +14,10 @@ if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
     shift
 fi
 drafts=
-profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
+# Keep the mixed deck stable for replay. The unison control deliberately
+# has the same rhythm on every page, so run it separately.
+deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
+profiles="$deck_profiles|unison"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -25,7 +28,7 @@ elif [[ ${3-4} == mixed ]]; then
     # Draw without replacement. A clean sheet must not give away the
     # rhythm, repeat boundaries or verse count of a harder sheet.
     # Shuffle independently so the single-profile seeds stay reproducible.
-    IFS='|' read -r -a deck <<< "$profiles"
+    IFS='|' read -r -a deck <<< "$deck_profiles"
     state=$2
     for ((i=${#deck[@]}-1; i>0; i--)); do
         state=$((16807 * state % 2147483647))
@@ -234,6 +237,17 @@ exercise() {
             exit 1
         }
     }
+    # Isolate the arc: same register, rhythm and syllable count for
+    # either reading. Only the curve distinguishes a new attack.
+    function unison(    beat,k,row,a) {
+        beat=pick("1 2 3 4")
+        for (k=1; k<=4; k++) {
+            a=d()
+            if (k==beat) a=(pick("1 2")==1 ? "[" a "~" a "]" : "[(" a a ")]")
+            row=row (k==1 ? "" : " ") a
+        }
+        return row
+    }
     # Compare neighboring copies of a digit with independent octave dots.
     # Six syllables lead into a two-syllable ending on each system.
     function octaves(j,    a,b,c,x,y,z,k) {
@@ -269,7 +283,9 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile=="octaves") {
+        if (profile=="unison") {
+            for (j=1; j<=8; j++) slots[j]=4
+        } else if (profile=="octaves") {
             split("6 2 6 2 6 2 6 2", slots, " ")
         } else if (profile=="coda") {
             # One eight-syllable phrase per system. No divided word
@@ -291,7 +307,8 @@ exercise() {
             }
             if (profile=="coda" && j==3) print "Segno"
             if (profile=="coda" && j==7) print "Coda"
-            if (profile=="octaves") row=octaves(j)
+            if (profile=="unison") row=unison()
+            else if (profile=="octaves") row=octaves(j)
             else if (profile!="hymnal" && j>1 && j<8) row=sung(j)
             else {
                 a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
@@ -428,6 +445,9 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
+            elif [[ $profile == unison ]]; then
+                pkg/angka/tests/proof.sh --unison "$base.angka" |
+                    awk -F '[: ]' '$2 != NR || $4 != NR || $5 != $3+1 { bad=1 } END { exit bad || NR!=8 }'
             fi
         fi
         n=$((n+1))

@@ -4,7 +4,7 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks|--arcs|--positions|--blanks|--route complete.angka' >&2
+    echo '       proof.sh --marks|--arcs|--unison|--positions|--blanks|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -12,7 +12,7 @@ readings=0
 scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
-    --marks|--arcs|--positions|--blanks|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
+    --marks|--arcs|--unison|--positions|--blanks|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -26,40 +26,73 @@ if [[ -n $scan ]]; then
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" > "$tmp/chart"
-    if [[ $scan == positions || $scan == blanks ]]; then
+    if [[ $scan =~ ^(positions|blanks|marks|arcs|unison)$ ]]; then
         # Map attacks in the expanded chart back to written columns.
         # Only the importer decides which verses sing through a slur.
         awk -F '\t' -v scan="$scan" '
+        function arc(kind, start) {
+            if (scan == "arcs") print kind, start, at
+            # An arc between adjacent identical pitches might be either
+            # kind. Do not suggest a second slur inside an existing one,
+            # or a tie between digits already tied as well as slurred.
+            if (scan != "unison" || start != prev) return
+            # The importer checked both ends of each tie. For a slur
+            # compare the strokes and dots once we reach the closing ).
+            if (kind == "tie" && opened > closed) return
+            if (kind == "slur" && (tied_in || previous_pitch != pitch)) return
+            pair[++pairs] = kind " " start " " at
+            ending[pairs] = at
+        }
         NR == FNR {
             # The chart pads missing rows (e.g. verse 2 in a shared
             # refrain) with skips. They are not readings to check.
             if (/^w[0-9]+:/) written[bars,substr($0,2)+0] = 1
             if (!/^[|]/) next
             bars++
-            digit = 0
+            digits = marks = ""
             for (i = 1; i <= length($0); i++) {
                 c = substr($0,i,1)
                 if (c == "~") tied = 1
                 if (c == "(") opening = 1
-                if (c == ")") slurs--
+                if (c == ")") arc("slur", starts[++closed])
+                if (index("/\\^_@\047",c)) {
+                    if (!marked) marks = marks " " digit ":"
+                    marks = marks c
+                    marked = 1
+                    if (index("/\\^_",c)) pitch = pitch c
+                }
                 if (c !~ /[0-7]/) continue
-                digit++
+                digits = digits c
+                digit = length(digits)
+                marked = 0
+                prev = at
+                at = bars ":" digit
+                previous_pitch = pitch
+                pitch = c
+                tied_in = tied
+                if (tied) arc("tie", prev)
                 # A slur covers the last digit, not its first. A new
                 # slur can start on that same last digit: (1 (2) 3).
-                if (slurs) covered[bars,digit] = 1
-                if (opening) { slurs++; opening = 0 }
+                if (opened > closed) covered[bars,digit] = 1
+                if (opening) { starts[++opened] = at; opening = 0 }
                 if (c != "0" && !tied) column[bars,++attacks[bars]] = digit
                 tied = 0
             }
+            if (scan == "marks") print bars, digits marks
             next
         }
         /^bar / { bar = substr($1,5) + 0; next }
         /^  / {
+            if (scan == "marks" || scan == "arcs") next
             pos = column[bar,++seen[bar]]
             for (i = 2; i <= NF; i++) {
                 if ($i !~ /^[0-9]+  .+/) bad = 1
                 v = $i + 0
                 blank = $i ~ /  [_*]$/
+                if (scan == "unison") {
+                    if (!blank) sung[bar ":" pos] = 1
+                    continue
+                }
                 if (scan == "blanks") {
                     if (!blank || !written[bar,v] || covered[bar,pos]) continue
                     mark = substr($i,length($i))
@@ -75,10 +108,15 @@ if [[ -n $scan ]]; then
             }
         }
         END {
+            if (scan == "marks" || scan == "arcs") exit !bars
             for (b = 1; b <= bars; b++) if (seen[b]+0 != attacks[b]+0) bad = 1
             if (!bars || bad) {
                 print "cannot match lyric chart to written digits" > "/dev/stderr"
                 exit 2
+            }
+            if (scan == "unison") {
+                for (i = 1; i <= pairs; i++) if (!sung[ending[i]]) print pair[i]
+                exit
             }
             for (b = 1; b <= bars; b++) {
                 if (scan == "blanks" && !verses[b]) continue
@@ -152,33 +190,7 @@ if [[ -n $scan ]]; then
         END { if (!bar) exit 2 }' "$tmp/draft.angka"
         exit
     fi
-    awk -v scan="$scan" '/^[|]/ {
-        bar++
-        digits = marks = ""
-        for (i = 1; i <= length($0); i++) {
-            c = substr($0,i,1)
-            if (c ~ /[0-7]/) {
-                digits = digits c
-                marked = 0
-                at = bar ":" length(digits)
-                if (tie) print "tie", tie, at
-                tie = ""
-            } else if (scan == "arcs") {
-                # Output in endpoint order. In (1 (2) 3) the second
-                # opening precedes the first closing in the text.
-                if (c == "~") tie = at
-                if (c == "(") starts[++opened] = bar ":" (length(digits)+1)
-                if (c == ")") print "slur", starts[++closed], at
-            } else if (index("/\\^_@\047",c)) {
-                if (!marked) marks = marks " " length(digits) ":"
-                marks = marks c
-                marked = 1
-            }
-        }
-        if (scan == "marks") print bar, digits marks
-    }
-    END { if (!bar) exit 2 }' "$tmp/draft.angka"
-    exit
+    usage
 fi
 # Validate each reading and normalize lyric spacing and checkpoints. Keep
 # the original beats too. Rebuilding a score turns [1.] into a plain 1.
