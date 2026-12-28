@@ -107,9 +107,13 @@ if [[ -n $scan ]]; then
                     mark = substr(cell,length(cell))
                 } else {
                     if (blank) continue
-                    # The token ends in a join only if an even number of
-                    # backslashes precedes the hyphen. Keep it across holds.
-                    mark = match(cell, /\\*-$/) && RLENGTH % 2 == 1 ? "-" : ""
+                    # Mask escaped punctuation first. Repeat the digit
+                    # for each word sung there, even before a hyphen.
+                    gsub(/\\./, "x", cell)
+                    mark = sub(/-$/, "", cell) ? "-" : ""
+                    sub(/^[0-9]+  ~*/, "", cell)
+                    sub(/~+$/, "", cell)
+                    for (j = gsub(/~+/, "", cell); j > 0; j--) mark = "~" pos mark
                 }
                 if (v > verses[bar]) verses[bar] = v
                 prior = cells[bar,v]

@@ -148,7 +148,7 @@ If a line starts or ends outside the new photo, go back to the wide shot to fini
 
 Check each verse independently. A slurred syllable sits under the first digit. A centered hyphen means the word continues. A long gap may have several. Count the syllables, not the hyphens. A whole word can have a blank space below the rest of the arc. BloodScore prints no baseline extenders on numbered staves. For a source that uses them, follow each line to the last held digit. Without a slur, `Pa-_ gi` holds **Pa** through the next attack and joins it to **gi**. Use the expanded chart to tell holds from skips. Flag a doubtful reading with `w1?:`. Count the pickup as bar 1.
 
-For two rows with similar words, hide the draft and write the **digit positions where syllables start** in `photo.positions`. Count written digits from 1 in each bar, including zeros and tied digits but not dots or dashes. Use `-` between syllables of one word and `,` between words. Leave a trailing `-` if the word continues into the next bar. Omit rows with no starts. Keep the bar number even for a silent bar.
+For two rows with similar words, hide the draft and write the **digit positions where syllables start** in `photo.positions`. Count written digits from 1 in each bar, including zeros and tied digits but not dots or dashes. Use `-` between syllables of one word and `,` between words on different digits. When two words share a digit, repeat its position with `~`. Leave a trailing `-` if the word continues into the next bar. Omit rows with no starts. Keep the bar number even for a silent bar.
 
 For example, under `| 0 (3 3) [33] |`, the rows `w1: Pa-gi ku` and `w2: Pa-gi _ ku` both have three syllables. Only the second verse sings on the second 3. The scan for bar 1 is `1 w1:2-4,5 w2:2-3,5`. Compare with the expanded lyric chart of a complete draft:
 
@@ -156,6 +156,8 @@ For example, under `| 0 (3 3) [33] |`, the rows `w1: Pa-gi ku` and `w2: Pa-gi _ 
 pkg/angka/tests/proof.sh --positions hymn.angka > draft.positions
 diff -u photo.positions draft.positions
 ```
+
+For two words on one note, look for the center of the **whole group** under a digit. Compare `Kau~dan a-ku pun` (`1~1,2-3,4`) with `Kau dan~a-ku pun` (`1,2~2-3,4`). In the first, *Kau dan* sits under digit 1. In the second, *dan a* sits under digit 2. Both readings put the hyphen between digits 2 and 3 and print identical words on a lyrics-only slide. Check the numbered proof instead. A literal `\~` prints a tilde, not a space.
 
 A rest can push the hyphen across a barline. For `| … 3 | 0 3 [.3^] 0' |` with *ber-si-nar!* look under the first zero. A hyphen there belongs to `ber-` in the preceding bar. If glare covers the zero, recheck the preceding lyric row on the retake too.
 

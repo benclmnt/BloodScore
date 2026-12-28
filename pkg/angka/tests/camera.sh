@@ -17,7 +17,7 @@ drafts=
 # Keep the mixed deck stable for replay. Run targeted controls
 # separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas"
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -147,6 +147,34 @@ exercise() {
             if (profile!="refrain" && j==4) print "Break"
         }
     }
+    # Five syllables, four attacks. One word boundary falls inside
+    # a note. Vary it independently in the second verse.
+    function elisions(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p) {
+        n=split("Di pa-gi i-ni|Di ta-man i-ni|Ku li-hat a-wan|Ku de-ngar ki-cau|" \
+            "Bu-rung pun tu-run|Da-un pun ja-tuh|A-wan pun la-lu|Pa-gi pun ti-ba|" \
+            "Ku dan kau ri-ang|Kau dan a-ku pun|Di si-ni ku pun|Ku sam-but pa-gi",phrases,/[|]/)
+        indices=" "
+        for (j=1; j<=n; j++) indices=indices j " "
+        for (j=1; j<=8; j++) {
+            if (j==5) print "Refrein"
+            a=d(); b=d(); c=d(); e=d()
+            k=pick("1 2 3")
+            if (k==1) row=a " " b " " c " " e
+            if (k==2) row="[" a b "] " c " . " e
+            if (k==3) row=a " " b " . [" c e "]"
+            print "| " row " |"
+            for (v=1; v<=(j<=4 ? 2 : 1); v++) {
+                words=phrase()
+                count=split(words,t," ")
+                if (split(words,syllables,/[- ]/)!=5) exit 1
+                k=pick(count==3 ? "1 2" : "1 2 3")
+                row=t[1]
+                for (p=1; p<count; p++) row=row (p==k ? "~" : " ") t[p+1]
+                print "w" v ": " row
+            }
+            if (j==2 || j==6) print "Break"
+        }
+    }
     # One tie takes the whole next bar. The other leaves room
     # for a new syllable after two beats.
     function sustain(    a,b,k) {
@@ -166,7 +194,7 @@ exercise() {
         if (k==2) return a " . . " b
         return b " " a " . ."
     }
-    # Original eight-syllable lines. Draw without replacement so that
+    # Draw original lines without replacement so that
     # similar openings and endings must be read separately on each page.
     function phrase(    j) {
         j=pick(indices)
@@ -408,6 +436,7 @@ exercise() {
         }
         print ""
         if (profile==2 || profile=="refrain") { repeats(); exit }
+        if (profile=="elisions") { elisions(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
@@ -497,6 +526,12 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
+            elif [[ $profile == elisions ]]; then
+                # The plain verse text cannot tell us where two words
+                # share a note. Check the aligned rows through MusicXML.
+                "$bin" -o "$base.musicxml" "$input"
+                "$bin" --lyrics "$input" > "$base.rows"
+                "$bin" --lyrics "$base.musicxml" | diff -u "$base.rows" -
             elif [[ $profile == fermatas ]]; then
                 # Obscure the pitched digits under fermatas but keep
                 # the zeros. A short lyric row must still be detected

@@ -335,12 +335,20 @@ w2: \* * \_
 | 3 3 3 3 |
 w1: me-na-_ ri
 w2: me-na\- _ ri
+| 1 2 3 4 |
+w1: Kau~dan a-ku pun
+w2: Kau dan~a-ku pun
+| 1 2 3 4 |
+w1: la\~ la\\~la la~la~la la
+w2: ~Ku~~dan kau~ ri~-ang
 EOF
 cat > "$tmp/expected" <<'EOF'
 1 w1:2-4,5 w2:2-3,5
 2
 3 w2:3,5
 4 w1:1-2-4 w2:1-2,4
+5 w1:1~1,2-3,4 w2:1,2~2-3,4
+6 w1:1,2~2,3~3~3,4 w2:1~1,2,3-4
 EOF
 # Verse 2 sings through the opening pair, ruling out a tie there.
 printf 'tie 1:5 2:1\ntie 2:1 3:1\n' > "$tmp/unisons"

@@ -46,6 +46,18 @@ grep -Eq '^Page size: +1152 x 648 pts' info
 "$bin" --hymn slides --order '1 R' -o numbered.png "$pagi"
 test -s numbered-1.png
 test -s numbered-2.png
+# Same words, attacks and hyphen. Only a numbered slide shows
+# whether the second word shares the first or the second note.
+printf 'do = c\n4 ketuk\n| 1 2 3 4 |\nw1: Kau~dan a-ku pun\n' > first.angka
+printf 'do = c\n4 ketuk\n| 1 2 3 4 |\nw1: Kau dan~a-ku pun\n' > second.angka
+for layout in words slides; do
+    for n in first second; do
+        "$bin" --hymn "$layout" -o "$layout-$n.png" "$n.angka"
+        test -s "$layout-$n-1.png"
+    done
+done
+cmp words-first-1.png words-second-1.png
+if cmp -s slides-first-1.png slides-second-1.png; then exit 1; fi
 "$bin" --hymn sheet -o words.pdf "$pagi"
 "$bin" --hymn hymnal -o stanzas.pdf "$senja"
 "$bin" --hymn aligned -o aligned.pdf "$senja"
