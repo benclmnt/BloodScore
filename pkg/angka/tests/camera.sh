@@ -18,7 +18,8 @@ drafts=
 # samples the single-difficulty exercises without naming them.
 deck=()
 decks='mixed|varied'
-sections='split|high-one'
+ones='high-one|low-one'
+sections="split|$ones"
 singles="pickup|$sections"
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 four_attacks='echoes|endings|elisions|punctuation'
@@ -62,7 +63,7 @@ fi
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
     awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" \
-        -v four="^($four_attacks)$" -v divided="^($sections)$" '
+        -v four="^($four_attacks)$" -v divided="^($sections)$" -v ones="^($ones)$" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -172,10 +173,10 @@ exercise() {
     # A 3/4 measure shared between the last line of one section and
     # the pickup to the next. The outer bars are independent. Every
     # split fits the same words, so the chart cannot supply the rhythm.
-    function sections(    first,j,lead,k,row,a,b,c,n,high,choices) {
+    function sections(    first,j,lead,k,row,a,b,c,n,marked,choices) {
         first=pick("1 5")
-        high=(profile=="high-one")
-        choices=(high ? "1 2" : "1 2 3")
+        if (profile~ones) marked=(profile=="high-one" ? "1^" : "1_")
+        choices=(marked!="" ? "1 2" : "1 2 3")
         lead=pick(choices)
         for (j=1; j<=8; j++) {
             if (j==first) print "Refrein"
@@ -184,8 +185,8 @@ exercise() {
             # Compare isolated 1s with both a quarter and a beamed
             # eighth at the same octave. Neither the words nor the
             # number of attacks gives away the length of a short bar.
-            if (high) {
-                c=pick("1 1^ 1^")
+            if (marked!="") {
+                c=pick("1 " marked " " marked)
                 if (j==1 || j==5) {
                     row=(k==1 ? "[" c ":]" : c)
                     n=1
@@ -193,7 +194,7 @@ exercise() {
                     row=a " " (k==1 ? b " [" c ":]" : "[" b c "]")
                     n=3
                 } else {
-                    row=(k==1 ? "1^ [1^" a "] 1" : "1 [" a "1^] 1^")
+                    row=(k==1 ? marked " [" marked a "] 1" : "1 [" a marked "] " marked)
                     n=4
                 }
             } else if (j==1 || j==5) {
@@ -682,7 +683,7 @@ for condition in clean glare curved small; do
                 "$bin" -o "$base.musicxml" "$input"
                 if [[ $profile == two-slurs ]]; then
                     test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12
-                elif [[ $profile == high-one ]]; then
+                elif [[ $profile =~ ^($ones)$ ]]; then
                     # A lost line changes the length of a short bar but
                     # not the lyrics. Include the very last note, whose
                     # duration cannot be checked from successive onsets.

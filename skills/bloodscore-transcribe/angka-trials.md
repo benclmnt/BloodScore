@@ -35,6 +35,20 @@ out/ones/angkacamera --compare out/tiny.jpg 402,692 511,635 825,630 822,683 > ou
 
 Read the last digit in bars 1, 4, 5 and 8 from `tiny.jpg` first. Then compare the crops: an unlined high 1, a high 1 starting a pair, a plain 1 ending a pair and the isolated 1 at the end. Record octave and line separately. Use fresh seeds and coordinates for grading. Report this as four marks per sheet, not four complete bars.
 
+For low dots under jianpu lines, try `low-one`. Photograph each print twice at half size, first as a full sheet and then at close range:
+
+```sh
+pkg/angka/tests/camera.sh --pdf-sheet out/low 8536291 low-one
+mkdir out/low/wide out/low/close
+for page in out/low/print/*-1.png; do
+    name=$(basename "$page" -1.png)
+    out/low/angkacamera --sheet small "$page" > "out/low/wide/$name.jpg"
+    out/low/angkacamera --detail small "$page" > "out/low/close/$name.jpg"
+done
+```
+
+Use only `wide/` until both readings are frozen. Here the filenames identify the print, **not** different lighting. Compare the two low 1s on *Pun* and *Dan* in `jianpu-clean.jpg`. Check both dots in bar 6 of `jianpu-small.jpg` again on the close-up. Record the combined reading separately. Use a fresh seed for grading.
+
 To practice deciding whether the refrain can stand alone, run `pkg/angka/tests/camera.sh --pdf-sheet out/cuts 9362517 refrain` with a fresh seed. Write down the route and which bars you would show on a refrain slide before exporting. Compare with `proof.sh --route` on each complete reading. If the closing repeat sends the singer back into the verse, `--hymn slides --order R` must refuse the cut. Verify both repeat signs in `--hymn hymnal` instead. On the remaining pages check the dots and first sung syllable of the repeat on the slide itself.
 
 For rhythms that all pass the same lyric check, run `pkg/angka/tests/camera.sh --pdf-sheet out/offbeat 5281731 syncopation` with a fresh seed. Each bar has four attacks. Hide the words and [trace the lines and dots](angka-proof.md#duration-lines-and-continuations). In particular, distinguish `[[45].] 3` from `[4[.5]] 3` and `[45] [.3]`. Check the two ends of the line even when glare leaves both digits readable. The trial checks the attack times in the print score against `proof.sh --rhythm jianpu` for both notations. Use the style on the photo for your own scan.
