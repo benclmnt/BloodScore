@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -56,6 +56,11 @@ expected pitches, voices and durations on import and after verified MSCX
 and MSCZ saves. `case proof-onset 0` adds G4 to the second half note.
 Add 1 to 3 to change voice, 4 for the first half note or 8 for an
 explicit chord.
+
+With `--about cross-staff`, both staves play triplets under one slur.
+The low six bits choose staff order, starting staff, bracket, number,
+tuplet placement and slur direction. Compare with the explicit MusicXML
+attributes on import and after an MSCZ save.
 
 ## Interpreting findings
 
