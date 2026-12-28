@@ -172,6 +172,12 @@ def signature(xml):
                         style = direction, int(shift.get("size", "8")), ink(shift)
                         point = m, anchor, int(n.findtext("staff", "1"))
                         pair_span(rows, spans, p, shift, kind, point, style)
+                    for pedal in n.findall("direction-type/pedal"):
+                        kind = pedal.get("type")
+                        line = pedal.get("line", "no")
+                        sign = pedal.get("sign", "yes" if line == "no" or kind == "start" else "no")
+                        rows.append(("pedal", p, m, anchor, int(n.findtext("staff", "1")),
+                                     kind, line, sign, ink(pedal), pedal.get("print-object", "yes")))
                     for wedge in n.findall("direction-type/wedge"):
                         direction = wedge.get("type")
                         kind = "start" if direction in ("crescendo", "diminuendo") else direction
@@ -310,7 +316,7 @@ def check(paths, answers, binary):
                 # syllable. Require every musical row to survive, even
                 # when the exported XML alone matches the answer.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
-                if diff.returncode not in (0, 1) or re.search(r"^[+-] (?:bar |ottava |hairpin |w\d+:|\d+\.\d+\.\d+ )", diff.stdout, re.M):
+                if diff.returncode not in (0, 1) or re.search(r"^[+-] (?:bar |ottava |hairpin |pedal |w\d+:|\d+\.\d+\.\d+ )", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -733,8 +739,12 @@ def crop(binary, source):
 
 
 def direction_line(plain, start, stop, kind, tag, placement=None, **attrs):
+    return directions(plain, ((start, kind), (stop, "stop")), tag, placement, **attrs)
+
+
+def directions(plain, points, tag, placement=None, **attrs):
     root = ET.fromstring(plain)
-    for index, direction in ((start, kind), (stop, "stop")):
+    for index, direction in points:
         bar = root.findall(".//measure")[index // 4]
         pos = list(bar).index(bar.findall("note")[index % 4])
         node = ET.Element("direction")
@@ -753,6 +763,42 @@ def save_line(binary, base, xml, plain):
     subprocess.run([binary, "--diff", source, saved], check=True)
     assert check([saved], [xml], binary) and not check([saved], [plain], binary), base.name
     return saved
+
+
+def check_pedals(args, folder, plain):
+    """Move a change or release without changing the notes under the pedal."""
+    variants = [signature(plain)]
+    images, midi = set(), {}
+    for name, change, stop in (("line", None, 6), ("sign", None, 6), ("early", None, 5),
+                               ("change", 2, 6), ("later", 3, 6)):
+        line, sign = ("no", "yes") if name == "sign" else ("yes", "no")
+        points = [(0, "start"), (stop, "stop")]
+        if change is not None:
+            points.insert(1, (change, "change"))
+        xml = directions(plain, points, "pedal", line=line, sign=sign)
+        candidate = signature(xml)
+        assert candidate not in variants, name
+        variants.append(candidate)
+        if not args.skill:
+            continue
+        base = folder / f"pedal-{name}"
+        saved = save_line(args.binary, base, xml, plain)
+        direct = base.with_suffix(".direct.mscz")
+        subprocess.run([args.binary, "-o", direct, base.with_suffix(".musicxml")], check=True)
+        midi[name] = playback(args.binary, saved)
+        assert midi[name] == playback(args.binary, direct), name
+        image = crop(args.binary, saved)
+        assert image == crop(args.binary, direct) and image not in images, name
+        images.add(image)
+    if args.skill:
+        assert midi["sign"] == midi["line"] != midi["early"]
+        assert midi["change"] != midi["later"]
+        base = folder / "pedal-change"
+        check_melody_repair(args.binary, base, ("@end-pedal", ""), "Add @end-pedal",
+                            ("D4/4 E4/4 D4/4", "D4/4 E4/4@end-pedal D4/4"))
+        repaired = base.with_suffix(".repaired.mscz")
+        assert crop(args.binary, repaired) == base.with_suffix(".png").read_bytes()
+        assert playback(args.binary, repaired) == midi["change"]
 
 
 def check_hairpins(args, folder, plain):
@@ -1201,6 +1247,7 @@ def trial(args, name, prompt, source, answers, image):
             check_ornaments(args, folder, answers[0])
             check_octaves(args, folder, answers[0])
             check_hairpins(args, folder, answers[0])
+            check_pedals(args, folder, answers[0])
             for mark in ("slur", "trill-line"):
                 check_spans(args, folder, answers[0], mark)
             check_lyric_styles(args, folder, answers[0])

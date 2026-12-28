@@ -133,9 +133,17 @@ For a hairpin, put `@cresc` or `@dim` on the first event and `@end-hairpin` on t
 
 Use `@cresc-above` or `@dim-above` for a wedge above the staff. For a single event, use `G4/2@dim@end-hairpin`. A clipped view reports both endpoints, for example `hairpin @cresc staff 1 voice 1 from bar 1 beat 2 until bar 2 beat 4`. The last address is where the wedge stops. Include both bars for the editable pair. Keep overlapping lines, custom labels and lines that end inside a note in the original project.
 
+For sustain pedal, put `@pedal` on the first event in voice 1. Put `@change-pedal` on the attack where the player lifts and immediately presses the pedal again. Put `@end-pedal` on the **last event covered**. Here the change falls on A5 at beat 3 and the release follows E5 in the next bar.
+
+    part Piano
+    1.1.1 A5/4@pedal B5/4 A5/4@change-pedal G5/4
+    2.1.1 F5/4 E5/4@end-pedal D5/4 C5/4
+
+Use `@pedal-sign` in place of `@pedal` for a printed “Ped.” and release sign without a line. Changes require a line. A rest can carry either endpoint. For a clipped line or a change inside a held note, a separate `pedal` row gives the exact beats. Keep those rows, sostenuto and custom hook or text annotations in the original score. Compare the saved project with the source using `--diff` and inspect the crop for missing signs.
+
 In `--text`, a dynamic with its own beat can fall during a sustained note. For example, `C4/1 !p@instrument@beat(2.5)` places the mark halfway between beats 2 and 3. It consumes no time or lyric slot. On a dynamic, `@staff` shares the mark across one staff, `@hidden` hides the mark on the page, `@play(off)` disables audition and `@velocity(57)` sets a custom velocity. These annotations are read-only. Check print and playback separately. MIDI export still uses hidden marks and can use marks with Play off.
 
-A word or hold can continue on a later bar in the same voice and verse. The text view is a summary. Multi-staff parts appear as separate staff rows. Do not use it to reconstruct arbitrary projects. The ABC reader accepts one melody in a major key, explicit L:1/4 or L:1/8, whole bars per line, rests, ties and optional w: lyrics with bar checkpoints. Use ^ for sharp, _ for flat and = for natural. Accidentals apply to the letter through the bar. Fractional lengths must produce a supported plain or dotted note value. For example, save these lines as steps.abc and run `bscore --text steps.abc` to check the F sharps.
+A word or hold can continue on a later bar in the same voice and verse. The text view summarizes the music. Multi-staff parts appear as separate staff rows. An empty `--diff` can still hide differences in instrument settings, note lengths in playback, credits and layout. Edit existing projects in place by address or save an edited copy. The ABC reader accepts one melody in a major key, explicit L:1/4 or L:1/8, whole bars per line, rests, ties and optional w: lyrics with bar checkpoints. Use ^ for sharp, _ for flat and = for natural. Accidentals apply to the letter through the bar. Fractional lengths must produce a supported plain or dotted note value. For example, save these lines as steps.abc and run `bscore --text steps.abc` to check the F sharps.
 
     X:1
     T:Steps
