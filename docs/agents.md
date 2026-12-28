@@ -64,7 +64,14 @@ Put a standalone ornament on the chord at the beat where it should print. The fo
     1.1.1 E4/4@trill G4/4 F4/4@turn E4/4
     w1: Blue birds glide home |
 
-For turns, use `@turn`, `@inverted-turn` or `@slashed-turn`. For mordents, use `@mordent`, `@inverted-mordent`, `@long-mordent` or `@long-inverted-mordent`. You can combine a mark with an articulation, as in `C4+E4/2@staccato@trill`. Use the original project for a trill with a wavy line. Check its span in the rendered bars.
+For turns, use `@turn`, `@inverted-turn` or `@slashed-turn`. For mordents, use `@mordent`, `@inverted-mordent`, `@long-mordent` or `@long-inverted-mordent`. You can combine a mark with an articulation, as in `C4+E4/2@staccato@trill`.
+
+For a trill with a wavy line, put `@trill-line` on the first chord and `@end-trill-line` on the **last event covered** in that voice. The symbol is included. For one note, use `E4/2@trill-line@end-trill-line`. Here the line runs through the first quarter note of bar 2.
+
+    1.1.1 C4/2 E4/2@trill-line
+    2.1.1 F4/4@end-trill-line G4/4 C4/2
+
+With `--bars 1-1`, E4 shows `@trill-line-to(2.1.1,1)`. With `--bars 2-2`, F4 shows `@trill-line-from(1.1.1,3)`. Include both bars to check the span. Explicit addresses, overlapping lines, custom shapes and lines ending partway through a note are read-only. Edit those in the original project.
 
 A hidden trill appears as `@trill@hidden(trill)`. A silent one has `@play(trill,off)`. Keep these read-only annotations, `@interval(...)`, `@style(trill,baroque)` and unfamiliar symbols shown as `@ornament(...)` in the native project.
 

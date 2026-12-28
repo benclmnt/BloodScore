@@ -123,7 +123,7 @@ def signature(xml):
         measures = part.findall("measure")
         keys = {}
         voices = {}
-        slurs = {}
+        spans = {}
         beats, unit, transpose = None, None, 0
         rows.append((p, len(measures)))
         for m, measure in enumerate(measures):
@@ -196,29 +196,29 @@ def signature(xml):
                 # Voice labels are arbitrary. A switch to another voice, even
                 # with the right sounding pitch and onset, splits the line.
                 voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
-                # A slur joins chords. Numbering is local to a part and a
+                # Slurs and wavy lines join chords. Numbering is local to a part and a
                 # stop can be written first when voices cross. Compare pairs
                 # of addresses, never the exporter's choice of number.
                 for group in n.findall("notations"):
                     attack["ornaments"].extend(ornament_signature(group))
-                    for arc in group.findall("slur"):
+                    for arc in group.findall("slur") + group.findall("ornaments/wavy-line"):
                         kind = arc.get("type")
                         if kind == "continue":
                             continue
                         if kind not in ("start", "stop"):
-                            raise ValueError("expected a slur start or stop")
-                        key = int(arc.get("number", "1"))
+                            raise ValueError(f"expected a {arc.tag} start or stop")
+                        key = arc.tag, int(arc.get("number", "1"))
                         point = (m, start, int(n.findtext("staff", "1")), voice)
                         style = (group.get("print-object", "yes"), arc.get("line-type", "solid"), ink(arc))
-                        if key not in slurs:
-                            slurs[key] = kind, point, style
+                        if key not in spans:
+                            spans[key] = kind, point, style
                             continue
-                        prev, other, first_style = slurs.pop(key)
+                        prev, other, first_style = spans.pop(key)
                         if prev == kind:
-                            raise ValueError("duplicate slur endpoint")
+                            raise ValueError(f"duplicate {arc.tag} endpoint")
                         if kind == "start":
                             point, other, first_style = other, point, style
-                        rows.append(("slur", p, other, point, first_style))
+                        rows.append((arc.tag, p, other, point, first_style))
                 visible = n.get("print-object", "yes") == "yes" and n.findtext("notehead") != "none"
                 cue = n.find("cue") is not None and n.find("rest") is None
                 small = cue or n.find("type[@size='cue']") is not None or n.find("type[@size='grace-cue']") is not None
@@ -232,8 +232,8 @@ def signature(xml):
             for attack in attacks:
                 rows.append((p, m, attack["start"], attack["stemless"], attack["color"],
                              attack["ornaments"], sorted(attack["notes"], key=str)))
-        if slurs:
-            raise ValueError("unpaired slur endpoint")
+        if spans:
+            raise ValueError("unpaired slur or wavy-line endpoint")
         # A key can change under a sustained note. Measure the actual
         # time, even if no attack falls between two different signatures.
         previous = 0
@@ -704,7 +704,7 @@ def check_ornaments(args, folder, plain):
                             "Keep one @trill", ("@trill@trill", "@trill"))
 
 
-def check_slurs(args, folder, plain):
+def check_spans(args, folder, plain, mark):
     """Check both ends and the pairing, independent of note or lyric changes."""
     def phrased(*pairs, number=1):
         root = ET.fromstring(plain)
@@ -712,24 +712,34 @@ def check_slurs(args, folder, plain):
         for i, (start, end) in enumerate(pairs, number):
             for index, kind in ((start, "start"), (end, "stop")):
                 group = ET.Element("notations")
-                notes[index].insert(3, group)
-                ET.SubElement(group, "slur", type=kind, number=str(i))
+                notes[index].insert(3 + len(notes[index].findall("notations")), group)
+                if mark == "trill-line":
+                    group = ET.SubElement(group, "ornaments")
+                    if kind == "start":
+                        ET.SubElement(group, "trill-mark")
+                    ET.SubElement(group, "wavy-line", type=kind, number=str(i))
+                else:
+                    ET.SubElement(group, "slur", type=kind, number=str(i))
         return ET.tostring(root)
 
     assert signature(phrased((0, 1))) == signature(phrased((0, 1), number=7))
     variants = [signature(plain)]
-    for name, pairs, marks in (
-            ("short", [(0, 1)], ("E4/4@slur G4/4@end-slur",)),
-            ("long", [(0, 5)], ("E4/4@slur G4/4", "D4/4 E4/4@end-slur")),
-            ("late", [(1, 5)], ("E4/4 G4/4@slur", "D4/4 E4/4@end-slur")),
-            ("nested", [(0, 5), (1, 4)], ("E4/4@slur-to(2.1.1,2)", "G4/4@slur-to(2.1.1,1)")),
-            ("crossed", [(0, 4), (1, 5)], ("E4/4@slur-to(2.1.1,1)", "G4/4@slur-to(2.1.1,2)"))):
+    cases = [
+        ("short", [(0, 1)], (f"E4/4@{mark} G4/4@end-{mark}",)),
+        ("long", [(0, 5)], (f"E4/4@{mark} G4/4", f"D4/4 E4/4@end-{mark}")),
+        ("late", [(1, 5)], (f"E4/4 G4/4@{mark}", f"D4/4 E4/4@end-{mark}")),
+        ("nested", [(0, 5), (1, 4)], (f"E4/4@{mark}-to(2.1.1,2)", f"G4/4@{mark}-to(2.1.1,1)")),
+        ("crossed", [(0, 4), (1, 5)], (f"E4/4@{mark}-to(2.1.1,1)", f"G4/4@{mark}-to(2.1.1,2)")),
+    ]
+    if mark == "trill-line":
+        cases.append(("single", [(0, 0)], ("E4/4@trill-line@end-trill-line",)))
+    for name, pairs, marks in cases:
         xml = phrased(*pairs)
         assert signature(xml) not in variants
         variants.append(signature(xml))
         if not args.skill:
             continue
-        base = folder / f"slur-{name}"
+        base = folder / f"{mark}-{name}"
         path = base.with_suffix(".musicxml")
         path.write_bytes(xml)
         saved = base.with_suffix(".mscz")
@@ -742,15 +752,16 @@ def check_slurs(args, folder, plain):
         assert delta.returncode == 1 and all(mark in delta.stdout for mark in marks), delta
         assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
     if args.skill:
-        check_melody_repair(args.binary, folder / "slur-short", ("@end-slur", ""),
-                            "Add @end-slur", ("G4/4", "G4/4@end-slur"))
-        for left, right, bars, mark in (("short", "long", "1-1", "@slur-to(2.1.1,2)"),
-                                        ("long", "late", "2-2", "@slur-from(1.1.1,2)"),
-                                        ("nested", "crossed", "2-2", "D4/4@slur-from(1.1.1,1)")):
-            delta = subprocess.run([args.binary, "--diff", folder / f"slur-{left}.mscz",
-                                    folder / f"slur-{right}.mscz",
+        check_melody_repair(args.binary, folder / f"{mark}-short", (f"@end-{mark}", ""),
+                            f"Add @end-{mark}", ("G4/4", f"G4/4@end-{mark}"))
+        for left, right, bars, expected in (
+                ("short", "long", "1-1", f"@{mark}-to(2.1.1,2)"),
+                ("long", "late", "2-2", f"@{mark}-from(1.1.1,2)"),
+                ("nested", "crossed", "2-2", f"D4/4@{mark}-from(1.1.1,1)")):
+            delta = subprocess.run([args.binary, "--diff", folder / f"{mark}-{left}.mscz",
+                                    folder / f"{mark}-{right}.mscz",
                                     "--bars", bars], capture_output=True, text=True)
-            assert delta.returncode == 1 and mark in delta.stdout, delta
+            assert delta.returncode == 1 and expected in delta.stdout, delta
 
 
 def check_chord_ties(args, folder):
@@ -1045,7 +1056,8 @@ def trial(args, name, prompt, source, answers, image):
             assert signature(explicit) == signature(answers[0])
             assert signature(answers[0].replace("<note>", '<note dynamics="0">', 1)) == signature(answers[0])
             check_ornaments(args, folder, answers[0])
-            check_slurs(args, folder, answers[0])
+            for mark in ("slur", "trill-line"):
+                check_spans(args, folder, answers[0], mark)
             check_lyric_styles(args, folder, answers[0])
             if args.skill:
                 check_playback_edit(args.binary, folder, answers[0], "muted", {"play": "0"}, answers[0],

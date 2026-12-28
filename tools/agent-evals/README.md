@@ -14,7 +14,7 @@ Repeat the last two Python commands with claude. Use --task repair for one trial
 
 The melody check adds a trill on beat 1, moves it to beat 2 or hides it. It also compares plain and slashed turns, and short, long and inverted mordents. In skill mode the saved projects must match their individual sources, differ from the unmarked melody and locate the change on the correct chord in a one-bar diff.
 
-The melody check adds a slur, moves its start or end, then compares nested and crossing pairs that use the same four beats. The grader pairs MusicXML endpoints by number within each part and compares their locations, so renumbering alone cannot fail a correct answer. In skill mode a one-bar diff must still locate a changed endpoint outside that bar.
+The melody check adds a slur or a wavy trill line, moves its start or end, then compares nested and crossing pairs that use the same four beats. A separate case starts and stops a trill line on one note. The grader pairs MusicXML endpoints by kind and number within each part and compares their locations, so renumbering alone cannot fail a correct answer. In skill mode a one-bar diff must still locate a changed endpoint outside that bar.
 
 The melody self-test also places a dynamic during a whole note. The grader compares its beat independently of any sound offset. A change from beat 2 to 3 must be detected, even with playback held fixed. An offset of two quarters from the start and minus two from the end must agree. In skill mode the four variants, including a hidden mark, are compared again after native save.
 

@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_text
+
+// A grace chord has no row token of its own. Name its position in
+// playback order relative to the main chord that carries the mark.
+priv fn anchor(s: ms_score.Score, cr: ms_score.ItemId) -> (ms_score.ItemId, str) {
+    if !s.kind(cr).is_chord_rest() { return (ms_score.NO_ITEM, "") }
+    let grace = s.chord_rest(cr).grace
+    if grace is .Normal { return (cr, "") }
+    let parent = s.parent(cr)
+    if !parent.ok() { return (ms_score.NO_ITEM, "") }
+    let group = s.graces(parent, grace.is_after())
+    for i in 0..group.len() {
+        if group[i] == cr { return (parent, if grace.is_after() { ",after${i+1}" } else { ",before${i+1}" }) }
+    }
+    (ms_score.NO_ITEM, "")
+}
+
+priv fn endpoint(s: ms_score.Score, cr: ms_score.ItemId, bar: u64, grace: str) -> str {
+    let m = s.measure(s.measure_of(cr))
+    let beat = beat_label(s.tick(cr).sub(m.tick).ticks(), m.timesig.den)
+    "$bar.${s.staff_of(cr)+1}.${s.voice(cr)+1},$beat$grace"
+}
+
+// The MusicXML stop includes the entire event. Only use an editable
+// endpoint when its end is exactly the native line's exclusive tick.
+priv fn trill_stop(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
+    let end = s.spanner(id).tick2()
+    let m = s.measure_at(end)
+    if m.ok() && s.measure(m).tick == end { m = s.prev_measure(m) }
+    if !m.ok() { return ms_score.NO_ITEM }
+    let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+    while seg.ok() && s.tick(seg) < end {
+        let cr = s.el(seg, s.track(id))
+        if cr.ok() && s.tick(seg).add(s.actual_ticks(cr)) == end { return cr }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    ms_score.NO_ITEM
+}
+
+priv fn trill_settings(mut out: str, s: ms_score.Score, id: ms_score.ItemId) {
+    let ty = ms_score.TrillType.from_int(s.get_int(id, .TrillType)) ?? .TrillLine
+    if !(ty is .TrillLine) { out.push("@type(trill-line,${ty.name()})") }
+    if !s.get_bool(id, .Play) { out.push("@play(trill-line,off)") }
+    if s.get_int(id, .OrnamentStyle) == ms_score.OrnamentStyle.Baroque.to_int() { out.push("@style(trill-line,baroque)") }
+    let child = s.child(id, .Ornament)
+    if child.ok() { ornament_settings(mut out, s, child, "trill-line") }
+}
+
+// Plain pairs are unambiguous while the voice has only one open span
+// of that kind. Give overlapping spans explicit addresses so swapped
+// ends can't compare equal. A slur can share a chord with the next
+// slur, but the last chord of a trill still belongs to that trill.
+fn span_marks(s: ms_score.Score, w: Window) -> Map<ms_score.ItemId,str> {
+    let out: Map<ms_score.ItemId,str> = Map.new()
+    let spans: Vec<(ms_score.ItemId,ms_score.ItemId,ms_score.ItemId)> = []
+    let latest: Map<(u64,bool),u64> = Map.new()
+    let overlaps: Set<ms_score.ItemId> = Set.new()
+    for id in s.spanners {
+        if !(s.kind(id) is .Slur | .Trill) || !s.alive(id) || s.is_generated(id) { continue }
+        let trill = s.kind(id) is .Trill
+        let x = s.spanner(id)
+        let a = if trill { s.trill_chord(id) } else { x.start }
+        let b = if trill { trill_stop(s, id) } else { x.end }
+        if !a.ok() || !trill && !b.ok() { continue }
+        spans.push((id, a, b))
+        if !b.ok() || s.track(a) != s.track(b) { continue }
+        let key = (s.track(a), trill)
+        if latest.lookup(key) is .Some(i) {
+            let (prev, _, stop) = spans[i]
+            if s.tick(stop) > s.tick(a) || trill && stop == a {
+                let _ = overlaps.insert(prev)
+                let _ = overlaps.insert(id)
+                if s.tick(stop) > s.tick(b) { continue }
+            }
+        }
+        latest.insert(key, spans.len()-1)
+    }
+    if spans.is_empty() { return out }
+    let bars: Map<ms_score.ItemId,u64> = Map.new()
+    for m in s.measures {
+        if s.kind(m) is .Measure { bars.insert(m, bars.len()+1) }
+    }
+    let marks: Vec<(ms_score.ItemId,bool,str)> = []
+    for (id, from, to) in spans {
+        let trill = s.kind(id) is .Trill
+        let name = if trill { "trill-line" } else { "slur" }
+        let (a, ga) = anchor(s, from)
+        let (b, gb) = anchor(s, if to.ok() { to } else { from })
+        if !a.ok() || !b.ok() { continue }
+        let first = bars.lookup(s.measure_of(a)) ?? continue
+        let last = bars.lookup(s.measure_of(b)) ?? continue
+        if last < w.first || first > w.last { continue }
+        let plain = first >= w.first && last <= w.last && !overlaps.contains(id) && s.track(a) == s.track(b) &&
+            ga.is_empty() && gb.is_empty() && s.kind(a) is .Chord && (trill || s.kind(b) is .Chord && s.tick(a) < s.tick(b))
+        let start = if !to.ok() { "@trill-line(ticks,${s.spanner(id).ticks.ticks()})" }
+            else if plain { "@$name" } else { "@$name-to(${endpoint(s,b,last,gb)})" }
+        if !s.is_visible(id) { start.push("@hidden($name)") }
+        if trill { trill_settings(mut start, s, id) }
+        else {
+            let style = ms_score.SlurStyleType.from_int(s.get_int(id, .SlurStyleType)) ?? .Solid
+            if style is .Dashed | .Dotted | .WideDashed { start.push("@line(slur,${style.name()})") }
+        }
+        color_mark(mut start, s.color(id), name)
+        if to.ok() {
+            let stop = if plain { "@end-$name" } else { "@$name-from(${endpoint(s,a,first,ga)})" }
+            if a == b { start.push(stop) }
+            else { marks.push((b, false, move stop)) }
+        }
+        marks.push((a, true, move start))
+    }
+    // End the old slur before opening another on the same chord.
+    marks.sort()
+    for (id, _, mark) in marks {
+        let text = out.remove(id) ?? ""
+        text.push(mark)
+        out.insert(id, move text)
+    }
+    out
+}
