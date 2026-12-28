@@ -148,6 +148,14 @@ If two close-ups fit, compare **where they differ** against the wide shot. Look 
 
 Before editing the draft, copy the newly visible syllables into a separate list by bar and verse. For example, if two rows read *A-… la-lu*, look for *ngin* and *wan* in the new photo. In *A-ngin* the g drops below the line. Swapping the two words preserves the syllable counts, joins and punctuation. Don't just fill in the missing digits.
 
+For a direct comparison, record **which written digit** carries each syllable. Count zeros and tied digits but not continuation dots or dashes. Omit columns without a syllable. Keep the lyric line spelling, including trailing `-`, `~` and escaped symbols. For example, a retake showing `1 [2^0] 5 7_` in bar 2 might give:
+
+```text
+2 w1: 1:Di 2:ta- 4:man- 5:ku, w2: 1:Di 2:ta- 4:nah- 5:ku,
+```
+
+Check the syllables **vertically** under the 5. *man* and *nah* are on written digit 4, not 3, because of the zero. Another bar with the same ending can have them reversed. After filling the gaps, compare this list with `pkg/angka/tests/proof.sh --syllables hymn.angka` on the complete draft. The scan uses the expanded lyric chart, so an automatic slur hold leaves the same gap as an explicit one. A bare bar number means no new syllable in any verse. Check [unmarked holds and skips](#blank-lyric-columns) separately.
+
 If a line starts or ends outside the new photo, go back to the wide shot to finish the beat and word. Check the entire bar again. Don't infer a pickup, a repeat boundary or the end of a slur from the edge of the close-up.
 
 ## Syllables and word joins

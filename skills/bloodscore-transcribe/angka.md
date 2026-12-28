@@ -47,7 +47,7 @@ Run `bscore --lyrics-check hymn.angka` even on incomplete drafts. Never guess to
 - `w2?: Pa-gi _` for a doubtful aligned row. A question mark in the words alone is punctuation.
 - `|:?`, `:|?` or `|?` for uncertain repeat dots. Prefix a doubtful sign with `? `, as in `? Segno` or `? D.S. al Coda: Kembali`.
 
-Group diagnostics by bar. If two verses both have an extra syllable, look for a missed attack or a spurious tie before changing any words. Check the expanded holds and slur counts. For obscured notes, see [what the checker can infer](angka-proof.md#unreadable-notes-and-text). If glare hides a passage, ask for [a close-up with some overlap](angka-proof.md#matching-a-close-up). Clear flags only after checking the source.
+Group diagnostics by bar. If two verses both have an extra syllable, look for a missed attack or a spurious tie before changing any words. Check the expanded holds and slur counts. For obscured notes, see [what the checker can infer](angka-proof.md#unreadable-notes-and-text). If glare hides a passage, ask for [a close-up with some overlap](angka-proof.md#matching-a-close-up). Before editing, copy newly visible syllables separately by bar, verse and digit. Check them against `pkg/angka/tests/proof.sh --syllables hymn.angka` once the draft is complete. Clear flags only after checking the source.
 
 For a difficult page or a request for two independent readings, hide the draft and transcribe again from the source alone. Keep the same bar positions, retaining gaps. Check the inventory first: a missing bar shifts all later comparisons. If the user asked for a draft only, compare the readings as text and stop before export. List unresolved marks by bar and beat.
 

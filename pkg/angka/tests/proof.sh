@@ -5,7 +5,7 @@ set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
     echo '       proof.sh --photo key draft [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks|--arcs|--unison|--positions|--punctuation|--blanks|--route complete.angka' >&2
+    echo '       proof.sh --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -15,7 +15,7 @@ scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
     --photo) photo=1; shift ;;
-    --marks|--arcs|--unison|--positions|--punctuation|--blanks|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
+    --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -29,7 +29,7 @@ if [[ -n $scan ]]; then
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" > "$tmp/chart"
-    if [[ $scan =~ ^(positions|punctuation|blanks|marks|arcs|unison)$ ]]; then
+    if [[ $scan =~ ^(positions|syllables|punctuation|blanks|marks|arcs|unison)$ ]]; then
         # Map attacks in the expanded chart back to written columns.
         # Only the importer decides which verses sing through a slur.
         awk -F '\t' -v scan="$scan" '
@@ -113,9 +113,13 @@ if [[ -n $scan ]]; then
                     if (!blank) sung[bar ":" pos] = 1
                     continue
                 }
-                if (scan == "punctuation") {
-                    mark = punctuation(cell)
-                    if (!mark) continue
+                if (scan == "syllables" || scan == "punctuation") {
+                    if (blank) continue
+                    # Keep the chart spelling, including hyphens and
+                    # escaped lyric controls. A lone 0 is text too.
+                    sub(/^[0-9]+  /, "", cell)
+                    mark = scan == "syllables" ? cell : punctuation(cell)
+                    if (mark == "") continue
                     if (v > verses[bar]) verses[bar] = v
                     cells[bar,v] = cells[bar,v] " " pos ":" mark
                     continue

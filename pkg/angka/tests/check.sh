@@ -359,6 +359,33 @@ diff -u "$tmp/expected" "$tmp/report"
 if "$proof" --positions "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 
+# Keep the actual syllables in their printed columns when proofing
+# a retake, including the difference between a join and a literal -.
+cat > "$tmp/expected" <<'EOF'
+1 w1: 2:Pa- 4:gi 5:ku w2: 2:Pa- 3:gi 5:ku
+2
+3 w2: 3:\* 5:\_
+4 w1: 1:me- 2:na- 4:ri w2: 1:me- 2:na\- 4:ri
+5 w1: 1:Kau~dan 2:a- 3:ku 4:pun w2: 1:Kau 2:dan~a- 3:ku 4:pun
+6 w1: 1:la\~ 2:la\\~la 3:la~la~la 4:la w2: 1:~Ku~~dan 2:kau~ 3:ri~- 4:ang
+EOF
+"$proof" --syllables "$tmp/positions.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+if "$proof" --syllables "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+
+# A verse swap changes neither the punctuation nor the word joins.
+cat > "$tmp/similar.angka" <<'EOF'
+do = f
+4 ketuk
+| 1 [2^0] 5 7_ |
+w1: Di ta-man-ku,
+w2: Di ta-nah-ku,
+EOF
+printf '1 w1: 1:Di 2:ta- 4:man- 5:ku, w2: 1:Di 2:ta- 4:nah- 5:ku,\n' > "$tmp/expected"
+"$proof" --syllables "$tmp/similar.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+
 # Stops belong to written digits, not attack numbers. Ignore a
 # breath above the barline and keep quoted punctuation in the lyric.
 cat > "$tmp/stops.angka" <<'EOF'

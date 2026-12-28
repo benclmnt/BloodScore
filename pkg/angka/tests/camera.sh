@@ -17,7 +17,7 @@ drafts=
 # Keep the mixed deck stable for replay. Run targeted controls
 # separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs|short-rests|punctuation"
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs|short-rests|punctuation|echoes"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -147,20 +147,45 @@ exercise() {
             if (profile!="refrain" && j==4) print "Break"
         }
     }
-    # Four attacks. Either vary which two words share a note, or
-    # vary written stops independently of breaths and the other verse.
-    function four_attacks(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p,stops) {
+    # Almost identical rows. Read the differing syllable even when
+    # both verses have the same joins and punctuation. The refrain
+    # prints just one of the two alternatives. A zero can shift the
+    # written position without moving the syllable to another beat.
+    function echo_bar(j,    k,v,stop,row,a,b,c,e) {
+        a=d(); b=d(); c=d(); e=d()
+        k=pick("1 2 3 4")
+        if (k==1) row="[0" a "] " b " " c " " e
+        if (k==2) row=a " [0" b "] " c " " e
+        if (k==3) row=a " [" b "0] " c " " e
+        if (k==4) row=a " " b " " c " [" e "0]"
+        if (pick("1 2")==1) sub(/]*$/, "\047&", row)
+        print "| " row " |"
+        k=pick(indices)
+        v=pick("0 1")
+        stop=pick(", . ! ?")
+        print "w1: " phrases[k+v] stop
+        if (j<=4) print "w2: " phrases[k+1-v] stop
+    }
+    # Four attacks. Compare almost identical verses, vary which two
+    # words share a note, or vary written stops independently of breaths.
+    function four_attacks(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p,stops,echoes) {
         stops=(profile=="punctuation")
-        if (stops) n=split("Pa-gi ti-ba|T\047lah ke-ma-ri|T\047lah ku-li-hat|Ku-de-ngar pun|" \
+        echoes=(profile=="echoes")
+        if (echoes) n=split("A-wan la-lu|A-ngin la-lu|Bu-lan te-rang|Ja-lan te-rang|" \
+            "Bu-mi da-mai|Ka-mi da-mai|Ha-ri i-ni|Ha-ti i-ni|" \
+            "Ku ber-nya-nyi|Kau ber-nya-nyi|Di ta-man-ku|Di ta-nah-ku",phrases,/[|]/)
+        else if (stops) n=split("Pa-gi ti-ba|T\047lah ke-ma-ri|T\047lah ku-li-hat|Ku-de-ngar pun|" \
             "A-wan la-lu|T\047lah ber-si-nar|S\047la-lu ri-ang|Di si-ni pun|" \
             "A-ngin la-lu|S\047la-lu da-tang|Bu-nga me-kar|Da-un ja-tuh",phrases,/[|]/)
         else n=split("Di pa-gi i-ni|Di ta-man i-ni|Ku li-hat a-wan|Ku de-ngar ki-cau|" \
             "Bu-rung pun tu-run|Da-un pun ja-tuh|A-wan pun la-lu|Pa-gi pun ti-ba|" \
             "Ku dan kau ri-ang|Kau dan a-ku pun|Di si-ni ku pun|Ku sam-but pa-gi",phrases,/[|]/)
         indices=" "
-        for (j=1; j<=n; j++) indices=indices j " "
+        for (j=1; j<=n; j+=(echoes ? 2 : 1)) indices=indices j " "
         for (j=1; j<=8; j++) {
+            if (j==3 || j==7) print "Break"
             if (j==5) print "Refrein"
+            if (echoes) { echo_bar(j); continue }
             a=d(); b=d(); c=d(); e=d()
             k=pick("1 2 3")
             if (k==1) row=a " " b " " c " " e
@@ -181,7 +206,6 @@ exercise() {
                 for (p=1; p<count; p++) row=row (p==k ? "~" : " ") t[p+1]
                 print "w" v ": " row
             }
-            if (j==2 || j==6) print "Break"
         }
     }
     # One tie takes the whole next bar. The other leaves room
@@ -482,7 +506,7 @@ exercise() {
         }
         print ""
         if (profile==2 || profile=="refrain") { repeats(); exit }
-        if (profile=="elisions" || profile=="punctuation") { four_attacks(); exit }
+        if (profile~/^(echoes|elisions|punctuation)$/) { four_attacks(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
@@ -531,7 +555,7 @@ exercise() {
 
 # Studio's MusicXML reader can change a hold to a skip mid-word or
 # prolong a final hold into the refrain. Compare syllable starts in
-# that exercise, but keep the full check for elisions and punctuation.
+# that exercise, but keep the full check for the four-attack pages.
 lyric_rows() {
     if [[ $profile == two-slurs ]]; then "$bin" --lyrics "$1" | tr _ '*'
     else "$bin" --lyrics "$1"; fi
@@ -580,7 +604,7 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile == elisions || $profile == punctuation || $profile == two-slurs ]]; then
+            elif [[ $profile == elisions || $profile == punctuation || $profile == echoes || $profile == two-slurs ]]; then
                 # Check words and placement on readback. For two slurs,
                 # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"
