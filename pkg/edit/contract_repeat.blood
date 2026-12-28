@@ -2,8 +2,8 @@
 namespace ms_edit
 
 // Repeating a note list and repeating a range are different operations.
-// Each selection is a subset of one chord, in score order on one track.
-// A later selected note may already have been overwritten by an earlier one.
+// Simultaneous notes can land on different beats. Keep a separate
+// sequence per voice, shared by all of that voice's linked copies.
 @derive(Copy)
 struct RepeatWindow {
     from: ms_score.Fraction
@@ -12,11 +12,23 @@ struct RepeatWindow {
 }
 
 struct Repetitions {
+    tracks: Vec<Vec<Option<u64>>> = []
+    voices: Vec<RepeatVoice> = []
+}
+
+struct RepeatVoice {
     windows: Vec<RepeatWindow> = []
     attacks: Vec<Content> = []
 }
 
-fn Repetitions.at(p: Repetitions, tick: ms_score.Fraction) -> Option<RepeatWindow> {
+priv fn Repetitions.voice(p: Repetitions, score: u32, track: u16) -> Option<u64> {
+    let i = score.to_u64()
+    let t = track.to_u64()
+    if i >= p.tracks.len() || t >= p.tracks[i].len() { return .None }
+    p.tracks[i][t]
+}
+
+priv fn RepeatVoice.at(p: RepeatVoice, tick: ms_score.Fraction) -> Option<RepeatWindow> {
     let lo = 0u64
     let hi = p.windows.len()
     while lo < hi {
@@ -29,6 +41,19 @@ fn Repetitions.at(p: Repetitions, tick: ms_score.Fraction) -> Option<RepeatWindo
     .None
 }
 
+fn Repetitions.permits(p: Repetitions, r: Content, added: bool) -> bool {
+    if !added && r.kind is .Tie && p.voice(r.score, r.track2) is .Some(to) {
+        let end = r.at.add(r.length)
+        if p.voices[to].at(end) is .Some(span) && end < span.until { return true }
+    }
+    let .Some(i) = p.voice(r.score, r.track) else { return false }
+    let voice: view RepeatVoice = p.voices[i]
+    if r.auto_sign && !voice.windows.is_empty() && r.at >= voice.windows[0].from { return true }
+    let .Some(span) = voice.at(r.at) else { return false }
+    r.kind.is_chord_rest() || r.kind is .Note | .Accidental | .Tie | .Tuplet | .Parenthesis |
+        .Articulation | .Ornament | .TremoloSinglechord || !added && r.at < span.until && r.kind is .Lyrics | .Slur | .GuitarBend | .Glissando
+}
+
 // Compare sounding durations and concert spellings. A written spelling
 // can change across an instrument change and new notes get fresh links.
 priv fn attack(at: ms_score.Fraction, length: ms_score.Fraction, pitch: i32, concert: u64) -> Content {
@@ -39,37 +64,58 @@ priv fn joined(at: ms_score.Fraction, length: ms_score.Fraction, pitch: i32) -> 
     Content { score: 0, kind: .Tie, at, length, pitch }
 }
 
-priv fn Repetitions.keep(mut p: Repetitions, s: ms_score.Score, chord: ms_score.ItemId, at: ms_score.Fraction, length: ms_score.Fraction) {
+priv fn RepeatVoice.keep(mut p: RepeatVoice, s: ms_score.Score, chord: ms_score.ItemId, at: ms_score.Fraction, length: ms_score.Fraction) {
     for n in notes_of(s, chord) {
         let note = s.note(n)
         p.attacks.push(attack(at, length, note.pitch, signed_word(note.tpc1)))
     }
 }
 
-/// Resolve the original note IDs before any action in the batch. Use
-/// the written duration of the source but the destination's time scale.
+/// Resolve the original note IDs before any action in the batch. A
+/// list can come in any track order; a stride visits attacks in order.
 pub fn Contract.resolve_repetitions(mut c: Contract, d: ms_score.Doc, notes: [ms_score.ItemId]) {
-    c.repeated = Repetitions {}
-    c.resolve_tracks(d)
     let s: view ms_score.Score = d.scores[0]
-    let track = c.first_track
+    let primary = s.primary_staves()
+    let selected: Vec<Option<u64>> = Vec.filled(s.ntracks(), .None)
+    let voices: Vec<RepeatVoice> = []
+    let by_track: Vec<ms_score.ItemId> = []
+    for n in notes {
+        if !n.ok() || !(s.kind(n) is .Note) || is_grace(s, s.parent(n)) || s.child(n, .PartialTie).ok() { continue }
+        let track = s.track(n)
+        if track >= c.first_track && track < c.end_track && track < s.ntracks() { by_track.push(n) }
+    }
+    by_track.sort_by { a, b => if s.track(a) == s.track(b) { s.tick(a).cmp(s.tick(b)) } else { s.track(a).cmp(s.track(b)) } }
+    let i = 0u64
+    while i < by_track.len() {
+        let first = i
+        let track = s.track(by_track[i])
+        while i < by_track.len() && s.track(by_track[i]) == track { i += 1 }
+        let source = primary[track / ms_score.VOICES] * ms_score.VOICES + track % ms_score.VOICES
+        selected[source] = .Some(voices.len())
+        voices.push(c.repeat_voice(s, track, by_track[first..i]))
+    }
+    c.repeated = Repetitions { tracks: project_tracks(d, primary, selected, .None), voices }
+}
+
+// Use the written duration of the source but the destination's time
+// scale. A later selected note may already have been overwritten.
+priv fn Contract.repeat_voice(c: Contract, s: ms_score.Score, track: u64, notes: [ms_score.ItemId]) -> RepeatVoice {
+    let plan = RepeatVoice {}
     let staff = track / ms_score.VOICES
-    if track >= s.ntracks() || c.end_track != track + 1 { return }
     let stop = ms_score.FRACTION_ZERO
     let i = 0u64
     while i < notes.len() {
         let n = notes[i]
         let first = i
         i += 1
-        if !n.ok() || !(s.kind(n) is .Note) || s.track(n) != track || s.tick(n) < stop || s.child(n, .PartialTie).ok() { continue }
+        if s.tick(n) < stop { continue }
         let chord = s.parent(n)
-        if is_grace(s, chord) { continue }
-        while i < notes.len() && notes[i].ok() && s.kind(notes[i]) is .Note && s.parent(notes[i]) == chord { i += 1 }
+        while i < notes.len() && s.parent(notes[i]) == chord { i += 1 }
         let start = next_tick(s, chord)
         if start >= s.end_tick() { continue }
         let target = cr_at(s, start, track)
         if target.ok() && s.kind(target) is .Chord {
-            for g in graces_of(s, target) { c.repeated.keep(s, g, start, s.actual_ticks(g)) }
+            for g in graces_of(s, target) { plan.keep(s, g, start, s.actual_ticks(g)) }
         }
         let left = s.duration(chord).fraction()
         let at = start
@@ -88,10 +134,9 @@ pub fn Contract.resolve_repetitions(mut c: Contract, d: ms_score.Doc, notes: [ms
             for duration in ms_score.split_duration(written, ms_score.MAX_DOTS) {
                 let length = duration.fraction().mul(unit)
                 for id in notes[first..i] {
-                    if s.child(id, .PartialTie).ok() { continue }
                     let note = s.note(id)
-                    if at > start { c.repeated.attacks.push(joined(previous, at.sub(previous), note.pitch)) }
-                    c.repeated.attacks.push(attack(at, length, note.pitch, signed_word(note.tpc1)))
+                    if at > start { plan.attacks.push(joined(previous, at.sub(previous), note.pitch)) }
+                    plan.attacks.push(attack(at, length, note.pitch, signed_word(note.tpc1)))
                 }
                 previous = at
                 at = at.add(length)
@@ -103,11 +148,11 @@ pub fn Contract.resolve_repetitions(mut c: Contract, d: ms_score.Doc, notes: [ms
         // A shorter replacement does not erase the rest of the chord it
         // landed on. The remaining notes are written in the local meter.
         let end = at
-        if c.input_tail(s, section, at) is .Some(t) && !t.rest {
+        if c.input_tail(s, track, section, at) is .Some(t) && !t.rest {
             let cut = cr_at(s, t.attack, track)
             if cut.ok() {
                 for length in t.lengths {
-                    c.repeated.keep(s, cut, end, length)
+                    plan.keep(s, cut, end, length)
                     end = end.add(length)
                 }
             }
@@ -115,9 +160,10 @@ pub fn Contract.resolve_repetitions(mut c: Contract, d: ms_score.Doc, notes: [ms
             let cut = last_cr_by(s, at, track)
             if cut.ok() && s.kind(cut) is .Rest && s.tick(cut) < at { end = std.num.max(end, end_tick(s, cut)) }
         }
-        c.repeated.windows.push(RepeatWindow { from: start, until: at, end })
+        plan.windows.push(RepeatWindow { from: start, until: at, end })
         stop = at
     }
+    plan
 }
 
 // Check the selected notes independently of the surrounding rests and
@@ -125,16 +171,18 @@ pub fn Contract.resolve_repetitions(mut c: Contract, d: ms_score.Doc, notes: [ms
 // a reciprocal tie at each split, not just a note at the original pitch.
 fn check_repetitions(after: [Content], c: Contract) -> Vec<Violation> {
     let expected: Vec<Content> = []
-    for i in 0..c.tracks.len() {
-        for t in 0..c.tracks[i].len() {
-            if !c.tracks[i][t] { continue }
-            for r in c.repeated.attacks { expected.push(Content { score: i.to_u32(), track: t.to_u16(), ..r }) }
+    let plan: view Repetitions = c.repeated
+    for i in 0..plan.tracks.len() {
+        for t in 0..plan.tracks[i].len() {
+            let .Some(v) = plan.tracks[i][t] else { continue }
+            for r in plan.voices[v].attacks { expected.push(Content { score: i.to_u32(), track: t.to_u16(), ..r }) }
         }
     }
     let actual: Vec<Content> = []
     for r in after {
-        if !(r.kind is .Note | .Tie) || !c.includes(r) { continue }
-        let .Some(span) = c.repeated.at(r.at) else { continue }
+        if !(r.kind is .Note | .Tie) { continue }
+        let .Some(v) = plan.voice(r.score, r.track) else { continue }
+        let .Some(span) = plan.voices[v].at(r.at) else { continue }
         let item = if r.kind is .Note { attack(r.at, r.length, r.pitch, r.spelling >> 32) }
             // Ties between two graces have no duration. Only a tie
             // between distinct attacks can join parts of a repeated note.
