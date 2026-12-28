@@ -304,7 +304,7 @@ priv fn notation(notes: [Attack], groups: [Group], sigs: ms_score.SigMap, option
     if limit > 1 {
         if result.tuplets.is_empty() {
             let end = result.notes.len()
-            split_releases(mut result.notes, limit, 0, end)
+            split_releases(mut result.notes, limit, 0, end, sigs)
         } else { separate_tuplets(mut result.notes, mut result.tuplets, limit, sigs, options.simplify) }
         sort_voices(mut result.notes, mut result.tuplets, sigs)
         if options.simplify && !result.notes.is_empty() && result.notes[result.notes.len() - 1].voice > 0 {
@@ -502,17 +502,90 @@ priv fn append_regular(mut result: Notation, g: Group, notes: [Attack], origin: 
     }
 }
 
-// MidiVoice::findBestSplit: keep the release group closest to the
-// neighbouring melody in the original voice. An interval larger than an
-// octave doesn't establish continuity. Ties move the shorter group.
+// MidiVoice::findMinPitchDist. An interval larger than an octave doesn't
+// establish continuity.
+priv const APART: i64 = 1000
+
 priv fn neighbour_distance(pitch: i64, before: i64, after: i64) -> i64 {
     let distance = std.num.min((pitch - before).abs(), (pitch - after).abs())
-    if distance <= 12 { distance } else { 1000 }
+    if distance <= 12 { distance } else { APART }
 }
 
-priv fn split_releases(mut notes: Vec<Written>, limit: u64, first: u64, last: u64) {
+// The rounded mean pitch of the notes released after `low` and by `high`.
+priv fn mean_pitch(notes: [Written], low: i64, high: i64) -> i64 {
+    let sum: i64 = 0
+    let count: i64 = 0
+    for n in notes {
+        if n.attack.off <= low || n.attack.off > high { continue }
+        sum += n.attack.pitch.to_i64()
+        count += 1
+    }
+    if count == 0 { -APART } else { (sum + count / 2) / count }
+}
+
+priv fn next_release(notes: [Written], after: i64) -> i64 {
+    let next = std.i64.MAX
+    for n in notes { if n.attack.off > after { next = std.num.min(next, n.attack.off) } }
+    next
+}
+
+// MidiVoice::findDurationCountInGroup, in whole symbols: each stretch
+// drops the half a dot adds. A stretch over more than one barline doesn't
+// fit in a bar and counts for nothing, as MuseScore has it.
+priv fn release_symbols(notes: [Written], on: i64, low: i64, high: i64, sigs: ms_score.SigMap) -> i64 {
+    let count: i64 = 0
+    let from = on
+    let (bar, _) = bar_at(sigs, from)
+    let off = next_release(notes, low)
+    while off <= high {
+        let (start, sig) = bar_at(sigs, off)
+        if start != bar {
+            count += stretch_symbols(sig, from - bar, start - bar)
+            from = start
+            bar = start
+        }
+        count += stretch_symbols(sig, from - bar, off - bar)
+        from = off
+        off = next_release(notes, off)
+    }
+    count
+}
+
+priv fn bar_at(sigs: ms_score.SigMap, tick: i64) -> (i64, ms_score.Fraction) {
+    let e = sigs.sig(tick.to_i32())
+    let origin = e.tick.to_i64()
+    (tick - (tick - origin) % e.sig.ticks().to_i64(), e.sig)
+}
+
+priv fn stretch_symbols(sig: ms_score.Fraction, from: i64, to: i64) -> i64 {
+    if to <= from || to > sig.ticks().to_i64() { return 0 }
+    rhythm_cost(metric_for(sig), from, to, false).units / 2
+}
+
+// MidiVoice::findOptimalSplitPoint: the last release of the shorter group,
+// where the two groups together take the fewest symbols.
+priv fn split_release(notes: [Written], on: i64, shortest: i64, longest: i64, sigs: ms_score.SigMap) -> i64 {
+    let best = shortest
+    let at = next_release(notes, shortest)
+    if at == longest { return best }
+    let fewest = std.i64.MAX
+    at = shortest
+    while at < longest {
+        let count = release_symbols(notes, on, on - 1, at, sigs) + release_symbols(notes, on, at, longest, sigs)
+        if count < fewest { fewest = count; best = at }
+        at = next_release(notes, at)
+    }
+    best
+}
+
+// MidiVoice::doVoiceSeparation without tuplets. Every chord starts in the
+// first voice; one group of releases, or a whole chord that a later attack
+// interrupts, moves to the free voice whose melody it continues best.
+priv fn split_releases(mut notes: Vec<Written>, limit: u64, first: u64, last: u64, sigs: ms_score.SigMap) {
     let occupied = Vec.filled(ms_score.VOICES, 0i64)
-    let before: i64 = -1000
+    let before = Vec.filled(ms_score.VOICES, -APART)
+    let bar: i64 = -1
+    let highest: u64 = 0
     let i = first
     while i < last {
         let on = notes[i].attack.on
@@ -524,53 +597,51 @@ priv fn split_releases(mut notes: Vec<Written>, limit: u64, first: u64, last: u6
             longest = std.num.max(longest, notes[end].attack.off)
             end += 1
         }
-        if shortest == longest {
-            // findOptimalSplitPoint returns zero: move the whole chord
-            // if a later attack interrupts it in the original voice.
-            if end < last && notes[end].attack.on < shortest {
-                for v in 1..limit {
-                    if occupied[v] > on { continue }
-                    for k in i..end { notes[k].voice = v }
-                    occupied[v] = shortest
-                    break
-                }
-            }
-            if notes[i].voice != 0 { i = end; continue }
-            let sum: i64 = 0
-            for k in i..end { sum += notes[k].attack.pitch.to_i64() }
-            let count = (end - i).to_i64()
-            before = (sum + count / 2) / count
+        let whole = shortest == longest
+        if whole && (end == last || notes[end].attack.on >= shortest) {
+            before[0] = mean_pitch(notes[i..end], on - 1, longest)
             i = end
             continue
         }
+        let (start, _) = bar_at(sigs, on)
+        if start != bar { bar = start; highest = 0 }
         let next = end
-        let after: i64 = 0
-        while next < last && notes[next].attack.on == notes[end].attack.on {
-            after += notes[next].attack.pitch.to_i64()
-            next += 1
-        }
-        let count = (next - end).to_i64()
-        after = if count == 0 { -1000 } else { (after + count / 2) / count }
-        let low: i64 = 0
-        let high: i64 = 0
-        let n: i64 = 0
-        for k in i..end {
-            if notes[k].attack.off == shortest { low += notes[k].attack.pitch.to_i64(); n += 1 }
-            else { high += notes[k].attack.pitch.to_i64() }
-        }
-        let m = (end - i).to_i64() - n
-        low = (low + n / 2) / n
-        high = (high + m / 2) / m
+        while next < last && notes[next].attack.on == notes[end].attack.on { next += 1 }
+        let after = mean_pitch(notes[end..next], -1, std.i64.MAX)
+        let cut = if whole { on - 1 } else { split_release(notes[i..end], on, shortest, longest, sigs) }
+        let low = mean_pitch(notes[i..end], on - 1, cut)
+        let high = mean_pitch(notes[i..end], cut, longest)
+        let voice: u64 = 0
+        let move_low = false
+        let least = std.i64.MAX
+        // addGroupSplits offers the first free voice, and further ones only
+        // if the bar already uses them. findBestSplit takes the smallest
+        // distance, then the lowest voice, then the shorter group.
+        let offered = false
         for v in 1..limit {
             if occupied[v] > on { continue }
-            let move_short = neighbour_distance(low, before, after) >= neighbour_distance(high, before, after)
-            for k in i..end {
-                if (notes[k].attack.off == shortest) == move_short { notes[k].voice = v }
+            if offered && v > highest { break }
+            offered = true
+            if !whole {
+                let distance = neighbour_distance(low, before[v], -APART) + neighbour_distance(high, before[0], after)
+                if distance < least { least = distance; voice = v; move_low = true }
             }
-            occupied[v] = if move_short { shortest } else { longest }
-            before = if move_short { high } else { low }
-            break
+            let distance = neighbour_distance(high, before[v], -APART)
+            if !whole { distance += neighbour_distance(low, before[0], after) }
+            if distance < least { least = distance; voice = v; move_low = false }
         }
+        if voice == 0 {
+            before[0] = mean_pitch(notes[i..end], on - 1, longest)
+            i = end
+            continue
+        }
+        for k in i..end {
+            if (notes[k].attack.off <= cut) == move_low { notes[k].voice = voice }
+        }
+        highest = std.num.max(highest, voice)
+        occupied[voice] = if move_low { cut } else { longest }
+        before[voice] = if move_low { low } else { high }
+        if !whole { before[0] = if move_low { high } else { low } }
         i = end
     }
 }
@@ -702,6 +773,19 @@ test "MidiVoice: simultaneous releases stay together and upper voices sort first
     let plan = notation(notes, groups, ms_score.SigMap {}, ImportOptions {})?
     assert plan.notes.len() == 4 && plan.notes[2].voice == 0 && plan.notes[2].attack.on == 480
     assert plan.notes[3].voice == 1 && plan.notes[3].attack.pitch == 36
+}
+
+test "MidiVoice findOptimalSplitPoint: a chord splits where it takes the fewest symbols" {
+    // In 5/4 the 60 ends within the bar, 55 and 57 with it, and 48 with the
+    // next one. MuseScore 4.7.8 keeps the melody and its chord together.
+    let notes = attacks([0,0,0,0,1440], [4800,2400,2400,1440,2400])
+    for i in 0..5 { notes[i].pitch = [48u8,55,57,60,62][i] }
+    let sigs = ms_score.SigMap {}
+    sigs.push(0, ms_score.Fraction.new(5, 4), ms_score.Fraction.new(5, 4))
+    let groups = grouped_notes(mut notes)?
+    let plan = notation(notes, groups, sigs, ImportOptions {})?
+    assert plan.notes.len() == 5
+    for n in plan.notes { assert n.voice == (if n.attack.pitch == 48 { 1 } else { 0 }) }
 }
 
 test "MidiVoice sorts bars independently unless a voice sustains across the boundary" {
