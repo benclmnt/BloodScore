@@ -45,6 +45,7 @@ V    Burung kecil terbang
 | `\| 1 2 3 4 \|` | An ordinary bar. Leave spaces around each beat. Only the first and last bars may be shorter. Use `\|:` at a repeat start and `:\|` at its end. |
 | `0`, `1` through `7` | A rest or a scale degree. Append `/` to raise or `\` to lower, then `^` for each dot above or `_` for each below. |
 | `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
+| `[5:]`, `[[56]:]` | End the first or last bar after half a beat. The colon replaces the absent second half. These examples last one eighth, as one note or two sixteenths. |
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
 | `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last on the digit, inside any brackets: `[(12)']`. |
 | `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
@@ -52,6 +53,14 @@ V    Burung kecil terbang
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
 | `Kredit ...` | One line per credit before the music. The first appears to the right of the opening key and meter, with further lines underneath. A section label such as *Refrein* follows the heading. |
 | `Break` | Start a new system after the preceding bar. Write it on a separate line after the lyrics and any closing sign. A break before a later `Refrein` or after `Fine` is automatic. |
+
+### Eighth-note pickups and endings
+
+In [Ayun](../pkg/angka/tests/ayun.angka), the low 5 with a short line above it is a single eighth (`[5_:]`). The last bar in 3/4 is `2 1 [.:]`: a quarter followed by a dotted quarter. The short line over the dot adds just an eighth. Count both ends as printed, even if their lengths don't add up to a full bar.
+
+![Ayun with an eighth pickup and a five-eighth ending](../pkg/angka/tests/ayun.svg)
+
+Write `:` only before the outer `]` at the end of the bar. It takes no time and prints nothing. `[5]` is still an error: `[50]` includes a rest, `[5?]` leaves an eighth unreadable, and `[5:]` ends the bar immediately after 5. This doesn't change the unit of the meter.
 
 ### Printed words and returns
 

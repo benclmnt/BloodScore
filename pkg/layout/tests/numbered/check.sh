@@ -24,15 +24,14 @@ for score in "$scores"/*.mscx; do
         sep=,
     done
 done
-# Include a two-verse melisma in the same MuseScore batch.
-hymn="$ROOT/pkg/angka/tests/melisma.angka"
-for ext in mscx musicxml; do
-    "$BSCORE" -F -t -o "melisma.$ext" "$hymn"
-    "$BSCORE" -F -t -o "pulang.$ext" "$ROOT/pkg/angka/tests/pulang.angka"
-    mkdir "pulang-$ext"
-    printf ',{"in":"pulang.%s","out":"pulang-%s/score.mscx"}' "$ext" "$ext" >> jobs.json
-    mkdir "from-$ext"
-    printf ',{"in":"melisma.%s","out":"from-%s/score.mscx"}' "$ext" "$ext" >> jobs.json
+# Include the transcription exercises in the same MuseScore batch.
+exercises="$ROOT/pkg/angka/tests"
+for name in melisma pulang ayun; do
+    for ext in mscx musicxml; do
+        "$BSCORE" -F -t -o "$name.$ext" "$exercises/$name.angka"
+        mkdir "$name-$ext"
+        printf ',{"in":"%s.%s","out":"%s-%s/score.mscx"}' "$name" "$ext" "$name" "$ext" >> jobs.json
+    done
 done
 printf ']\n' >> jobs.json
 "$MSCORE" -F -t -j jobs.json
@@ -52,13 +51,24 @@ done
 # MuseScore keeps every hold in MSCX. Its MusicXML reader only starts
 # an extender at a single or final syllable. Compare every attack in
 # both verses, including blanks and the hold at the end of "hati".
-"$BSCORE" --lyrics "$hymn" > expected
-"$BSCORE" --lyrics from-mscx/score.mscx > actual
+"$BSCORE" --lyrics "$exercises/melisma.angka" > expected
+"$BSCORE" --lyrics melisma-mscx/score.mscx > actual
 cmp expected actual
 sed 's/_/*/g;s/ti \*/ti _/' expected > expected-xml
-"$BSCORE" --lyrics from-musicxml/score.mscx > actual-xml
+"$BSCORE" --lyrics melisma-musicxml/score.mscx > actual-xml
 cmp expected-xml actual-xml
 echo "melisma passed"
+
+# A missing eighth at either end must not turn into a rest. Check
+# the lengths as well as the word placement after both imports.
+"$BSCORE" --lyrics "$exercises/ayun.angka" > expected
+for src in ayun-{mscx,musicxml}/score.mscx; do
+    grep -Fq '<Measure len="1/8"' "$src"
+    grep -Fq '<Measure len="5/8"' "$src"
+    "$BSCORE" --lyrics "$src" > actual
+    cmp expected actual
+done
+echo "eighth pickup passed"
 
 # The native return retains its playback route. The MusicXML reader
 # may import translated words as plain text. Check both printed signs.

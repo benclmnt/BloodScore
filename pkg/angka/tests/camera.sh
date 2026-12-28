@@ -23,8 +23,8 @@ four_attacks='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$four_attacks"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$decks|$profiles] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|pickup)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$decks|$profiles|pickup] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 elif [[ ${3-4} =~ ^($decks)$ ]]; then
@@ -130,13 +130,28 @@ exercise() {
     # each word inside one two-beat bar.
     function repeats(    start,stop,j,a,b,k,row) {
         row=d()
+        # Both ends have one syllable. Vary them independently: the
+        # pickup need not supply the time missing from the last bar.
+        if (profile=="pickup") {
+            k=pick("1 2 3 4")
+            if (k<=2) row="[" row ":]"
+            if (k==3) row="[[0" row "]:]"
+        }
         # The opening dots can fall on either side of Refrein.
         # Do not let the system boundary give away the destination.
         start=pick(profile=="refrain" ? "2 3 4 5 6" : "2 3 4")
         stop=pick(start>=5 ? "6 7" : "5 6 7")
         for (j=1; j<=8; j++) {
             if (profile=="refrain" && j==5) print "Refrein"
-            if (j==8) row=d() "@"
+            if (j==8) {
+                row=d() "@"
+                if (profile=="pickup") {
+                    k=pick("1 2 3 4")
+                    if (k==1) row=row " [.:]"
+                    if (k==2) row="0 [" row ":]"
+                    if (k==3) row="[" row ":]"
+                }
+            }
             else if (j>1) {
                 k=pick("1 2 3 4")
                 if (k==4) { a=single(); b=single() }
@@ -145,7 +160,7 @@ exercise() {
                 else if (k==2) row="[" a b "] 0"
                 else row=a " " b
             }
-            if (j<8 && pick("1 2 3")==1) sub(/]*$/, "\047&", row)
+            if (j<8 && pick("1 2 3")==1) sub(/[]:]*$/, "\047&", row)
             print (j==start ? "|: " : "| ") row (j==stop ? " :|" : " |")
             print "w1: " verse(j==1 || j==8 ? 1 : 2)
             if (profile!="refrain" && j==4) print "Break"
@@ -512,7 +527,7 @@ exercise() {
             print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
         }
         print ""
-        if (profile==2 || profile=="refrain") { repeats(); exit }
+        if (beats==2) { repeats(); exit }
         if (profile~four) { four_attacks(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
@@ -594,7 +609,7 @@ for condition in clean glare curved small; do
             profile=${deck[n]:-${3-4}}
             beats=4
             if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
-            if [[ $profile == refrain ]]; then beats=2; fi
+            if [[ $profile == refrain || $profile == pickup ]]; then beats=2; fi
             meter="$beats ketuk"
             if [[ $style == jianpu ]]; then meter="$beats/4"; fi
             # A generated hold can coincide with a slur. Use the
