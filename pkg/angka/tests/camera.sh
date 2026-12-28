@@ -17,8 +17,8 @@ drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs|fine)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs|fine] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs|fine|phrases)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
@@ -247,8 +247,9 @@ exercise() {
             if ((j==4 && profile!="fine") || j==7) sub(/]?$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=rows; v++) print lines[v,j]
-            if (profile=="fine" && j==4) print "Fine"
-            if (profile=="fine" && j==8) print "D.C. al Fine"
+            if (phrased && (j==2 || j==6)) print "Break"
+            if (profile=="fine" && j==4) print (phrased ? "Fine: " pick("Selesai Tamat Akhir") : "Fine")
+            if (profile=="fine" && j==8) print (phrased ? "D.C. al Fine: " pick("Refrain Kembali Ulang") : "D.C. al Fine")
         }
         print ""
         for (j=aligned+1; j<=4; j++) {
@@ -266,6 +267,13 @@ exercise() {
         print "Nomor " pick("12 21 32 43 56 67 72 89")
         print "Judul " pick("Senja Pagi Petang") " " pick("Cerah Baru")
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
+        # Two lines of credits, a printed return and a forced break
+        # inside each section, sometimes crossing a three-note slur.
+        phrased=(profile=="phrases")
+        if (phrased) {
+            profile="fine"
+            print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
+        }
         print ""
         if (profile~/^(hymnal|melisma|parallel|arcs|fine)$/) { hymnal(); exit }
         pickup=pick("1 2")
