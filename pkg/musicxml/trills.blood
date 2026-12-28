@@ -16,20 +16,25 @@ priv fn read_wavy_line(mut s: ms_score.Score, mut state: NotationState, d: Docum
     state.trills[slot] = .None
     let end = advance(tick, s.chord_rest(chord).ticks)?
     if end <= start { return }
-    add_trill(mut s, track, start, end)?
+    add_trill(mut s, mut state, track, start, end)?
 }
 
 // findIncompleteSpannersAtPartEnd does not discard unclosed trills.
 // Their pending stop (-1 tick) becomes -1/1; Spanner::setTick2 swaps
 // the inverted endpoints. The resulting time anchor fails the normal
 // measure sanity check, but the line still exists when opened with -f.
-priv fn finish_trills(mut s: ms_score.Score, state: NotationState) fails { Error } {
-    for open in state.trills {
-        if open is .Some((start, track)) { add_trill(mut s, track, ms_score.Fraction.from_ticks(-1), start)? }
+priv fn finish_trills(mut s: ms_score.Score, mut state: NotationState) fails { Error } {
+    for i in 0..state.trills.len() {
+        if state.trills[i] is .Some((start, track)) { add_trill(mut s, mut state, track, ms_score.Fraction.from_ticks(-1), start)? }
+    }
+    for (tick, track, node) in state.line_signs {
+        for (start, from, ornament) in state.trill_lines {
+            if tick == start && from == track { state.signs.push((ornament, node)) }
+        }
     }
 }
 
-priv fn add_trill(mut s: ms_score.Score, track: u64, start: ms_score.Fraction, end: ms_score.Fraction) fails { Error } {
+priv fn add_trill(mut s: ms_score.Score, mut state: NotationState, track: u64, start: ms_score.Fraction, end: ms_score.Fraction) fails { Error } {
     let ticks = advance(end, start.neg())?
     let id = s.create(.Trill, track)
     let row = s.at(id)
@@ -40,6 +45,58 @@ priv fn add_trill(mut s: ms_score.Score, track: u64, start: ms_score.Fraction, e
     s.set_sym(ornament, .NoSym)
     s.add(id, ornament)
     s.add_spanner(id)
+    state.trill_lines.push((start, track, ornament))
+}
+
+// Known difference: MuseScore leaves out the accidentals of trills, turns and mordents.
+priv fn read_ornament_sign(mut s: ms_score.Score, d: Document, id: ms_score.ItemId, node: u64) {
+    let owner = s.parent(id)
+    let line = owner.ok() && s.kind(owner) is .Trill
+    let chord = if line { s.trill_chord(owner) } else { owner }
+    if !chord.ok() || !(s.kind(chord) is .Chord) || !s.segment_of(chord).ok() { return }
+    let main = s.top_note(chord)
+    let ty = accidental_type(d.text(node), d.attr(node, "smufl"))
+    if !main.ok() || ty is .None || ty.is_microtonal() { return }
+    let sym = if line { ms_score.TrillType.TrillLine.sym() } else { s.sym(id) }
+    let above = d.attr(node, "placement") != "below"
+    // The sign of a mordent can be printed above it. A line that plays the lower note is read as a plain trill, which has none.
+    if !line && !sym.has_ornament_note(above) { above = !above }
+    if !sym.has_ornament_note(above) { return }
+    let step = s.set_ornament_alter(id, main, above, ty.semitones()) ?? return
+    if line { s.set_sym(id, sym) }
+    // The file shows it, even if the key has it already. This goes for both sides.
+    let keys = ms_score.AccidentalState.at_key(s, s.staff_of(main), s.tick(main))
+    if keys.at(step) == ty.semitones() && !sym.has_ornament_note(!above) {
+        s.put(id, .OrnamentShowAccidental, .Int(ms_score.OrnamentShowAccidental.Always.to_int()))
+    }
+    let own = s.create(.Accidental, s.track(main))
+    accidental_look(mut s, own, d, node, ty)
+    if above { s.put_styled(own, .Placement, .Int(ms_score.PlacementV.Above.to_int())) }
+    s.add(id, own)
+}
+
+priv fn marked_bar(marks: str) -> str { "<measure><attributes><divisions>1</divisions><key><fifths>1</fifths></key></attributes><note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><type>whole</type><notations><ornaments>$marks</ornaments></notations></note></measure>" }
+
+test "the accidentals of ornaments are read and written" {
+    let sharp = "<accidental-mark placement='above'>sharp</accidental-mark>"
+    let natural = "<accidental-mark placement='above'>natural</accidental-mark>"
+    let below = "<accidental-mark placement='below'>sharp</accidental-mark>"
+    let stop = "<wavy-line type='stop'/>"
+    for (marks, upper, lower) in [
+        ("<trill-mark/>$natural", "natural", ""), ("<trill-mark/>$sharp", "sharp", ""), ("<trill-mark/>", "", ""),
+        ("<mordent/>$below", "", "sharp"), ("<turn/>$natural$below", "natural", "sharp"),
+        ("<trill-mark/><wavy-line type='start'/>$natural$stop", "natural", ""), ("<trill-mark/><wavy-line type='start'/>$below$stop", "", ""), ("<trill-mark/>$natural<wavy-line type='start'/>$stop", "natural", "")
+    ] {
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'>${marked_bar(marks)}</part></score-partwise>")?
+        for round in 0..2 {
+            let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true, layout: true })?)?
+            let count = if upper.is_empty() { 0u64 } else { 1 } + if lower.is_empty() { 0 } else { 1 }
+            assert xml.split("<accidental-mark ").len() - 1 == count
+            if !upper.is_empty() { assert xml.contains("placement=\"above\">$upper</accidental-mark>") }
+            if !lower.is_empty() { assert xml.contains("placement=\"below\">$lower</accidental-mark>") }
+            if round == 0 { s = decode(xml)? }
+        }
+    }
 }
 
 // Trill::doComputeEndElement uses the last complete chord/rest in the
@@ -191,9 +248,10 @@ test "every trill line has its start and its stop with one number, also where se
     let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$note$note</measure></part></score-partwise>")?
     let half = ms_score.Fraction.new(1, 2)
     // Two on the first note, of which one goes on to the second, where another starts.
-    add_trill(mut s, 0, ms_score.FRACTION_ZERO, half)?
-    add_trill(mut s, 0, ms_score.FRACTION_ZERO, ms_score.Fraction.new(1, 1))?
-    add_trill(mut s, 0, half, ms_score.Fraction.new(1, 1))?
+    let state = NotationState {}
+    add_trill(mut s, mut state, 0, ms_score.FRACTION_ZERO, half)?
+    add_trill(mut s, mut state, 0, ms_score.FRACTION_ZERO, ms_score.Fraction.new(1, 1))?
+    add_trill(mut s, mut state, 0, half, ms_score.Fraction.new(1, 1))?
     let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
     assert xml.split("<wavy-line type=").len() == 7
     let open: Vec<str> = []

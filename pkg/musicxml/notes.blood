@@ -135,6 +135,36 @@ priv fn ends_grace_after(d: Document, node: u64, slur_stop: bool) -> bool {
     d.attr(d.child(ornaments, "wavy-line"), "type") == "stop"
 }
 
+// A grace note that has been read but not its chord.
+@derive(Copy)
+priv struct PendingGrace {
+    chord: ms_score.ItemId
+    at: ms_score.Fraction
+    voice: i32
+    /// Its place among the voices of the part.
+    slot: u64
+    /// Belongs to the chord before it.
+    trailing: bool = false
+}
+
+// Known difference: MuseScore gives graces to the next chord it reads, though it can be in another voice after a <backup>.
+// `last` has the last chord of each voice in the measure.
+priv fn attach_graces(mut s: ms_score.Score, mut graces: Vec<PendingGrace>, last: [ms_score.ItemId], chord: ms_score.ItemId, tag: TimedTag, slot: u64, small: bool, silent: bool) {
+    let kept: u64 = 0
+    for i in 0..graces.len() {
+        let g = graces[i]
+        let own = g.slot == slot
+        let prev = last[g.slot]
+        let mine = if own { tag.at >= g.at } else { tag.at == g.at && (g.voice == tag.voice || !prev.ok()) }
+        if !mine { graces[kept] = g; kept += 1; continue }
+        if own && g.trailing && prev.ok() && prev != chord { add_grace_after(mut s, prev, g.chord); continue }
+        coerce_grace_cue(mut s, g.chord, small, silent)
+        attach_grace_fermatas(mut s, chord, g.chord)
+        s.add_grace(chord, g.chord)
+    }
+    graces.truncate(kept)
+}
+
 priv fn add_grace_after(mut s: ms_score.Score, chord: ms_score.ItemId, grace: ms_score.ItemId) {
     let row = s.at(grace)
     s.chord_rests[row].grace = match s.chord_rests[row].grace {
@@ -166,6 +196,42 @@ test "graces before a backup end their voice; with no note before them they go t
         let chord = s.el(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), voice)
         let group = s.graces(chord, after)
         assert group.len() == 1 && s.track(group[0]) == voice && s.track(s.first_child(group[0])) == voice
+    }
+}
+
+priv fn grace_test_note(step: str, voice: i32, rest: str) -> str { "<note><pitch><step>$step</step><octave>4</octave></pitch><duration>1</duration><voice>$voice</voice><type>quarter</type>$rest</note>" }
+priv fn grace_test_grace(rest: str) -> str { "<note><grace/><pitch><step>D</step><octave>4</octave></pitch><voice>1</voice><type>16th</type>$rest</note>" }
+
+test "graces go to the right voice and side of their chord" {
+    let open = "<notations><slur type='start'/></notations>"
+    let close = "<notations><slur type='stop'/></notations>"
+    let back = "<backup><duration>1</duration></backup>"
+    // The notes, then the voice and first pitch of the chord that has the graces, and whether they follow it.
+    for (notes, voice, pitch, after) in [
+        // At the end of voice 1.
+        ("${grace_test_note("C", 1, "")}${grace_test_grace("")}$back${grace_test_note("A", 2, "")}", 0u64, 60i32, true),
+        // A slur of their own doesn't tell which note they belong to.
+        ("${grace_test_note("C", 1, "")}${grace_test_grace(open)}${grace_test_grace(close)}${grace_test_note("E", 1, "")}", 0, 64, false),
+        ("${grace_test_note("C", 1, open)}${grace_test_grace("")}${grace_test_grace(close)}${grace_test_note("E", 1, "")}", 0, 60, true),
+        // Without a chord of their own voice they go to that at their beat.
+        ("${grace_test_grace("")}${grace_test_note("A", 2, "")}$back<note><rest/><duration>1</duration><voice>1</voice><type>quarter</type></note>", 1, 69, false)
+    ] {
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$notes</measure></part></score-partwise>")?
+        let count = notes.split("<grace/>").len() - 1
+        for again in [false, true] {
+            if again { s = decode(std.text.from_utf8(encode(s, ExportOptions {})?)?)? }
+            let found: u64 = 0
+            for seg in [ms_score.FRACTION_ZERO, ms_score.Fraction.new(1, 4)] {
+                let at = s.find_segment(s.first_measure(), ms_score.SEG_CHORD_REST, seg)
+                let chord = if at.ok() { s.el(at, voice) } else { ms_score.NO_ITEM }
+                if !chord.ok() || !(s.kind(chord) is .Chord) { continue }
+                let group = s.graces(chord, after)
+                if group.is_empty() { continue }
+                found += group.len()
+                assert s.note(s.first_child(chord)).pitch == pitch && s.track(s.first_child(group[0])) == voice
+            }
+            assert found == count
+        }
     }
 }
 
@@ -499,6 +565,8 @@ priv struct NoteContext {
     fret: i32 = -1
     hidden_head: bool = false
     parentheses: bool = false
+    /// The part of the note before it in percent that a grace takes, if others follow in the measure: that tells they go together.
+    steal: i64 = 0
     hidden: bool = false
     color: ms_score.Color = ms_score.BLACK
     accidental: AccidentalAttrs = AccidentalAttrs {}
@@ -518,7 +586,10 @@ priv fn write_note(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, n: ms_
     // only rests use print-object on the note itself.
     enter(mut w)
     if !(cr.grace is .Normal) {
-        empty(mut w, if s.get_bool(id, .ShowStemSlash) { "grace slash=\"yes\"" } else { "grace" })
+        opening(mut w, "grace")
+        if ctx.steal > 0 { attribute(mut w, "steal-time-previous", "${ctx.steal}") }
+        if s.get_bool(id, .ShowStemSlash) { attribute(mut w, "slash", "yes") }
+        w.buf.push_str("/>\n")
     }
     if ctx.cue { empty(mut w, "cue") }
     if chord { empty(mut w, "chord") }

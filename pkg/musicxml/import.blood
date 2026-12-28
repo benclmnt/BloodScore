@@ -107,6 +107,8 @@ fn ImportOptions.import_document(options: ImportOptions, mut doc: Document, base
     // Clef changes are indexed only once all parts have been read.
     for (id, step) in pending.rests { place_rest(mut s, id, step) }
     for i in 0..drums.len() { finish_drums(mut drums[i], mut s, i) }
+    for (id, node) in pending.signs { read_ornament_sign(mut s, doc, id, node) }
+    join_jump_ties(mut s, pending.leaving, pending.arriving)
     // Chord::cmdUpdateNotes validates TAB strings and frets against the
     // sounding pitch once all tunings and instrument changes are known.
     s.fit_frets()
@@ -124,6 +126,10 @@ priv struct DeferredItems {
     codas: Vec<u64> = []
     header: Vec<(ms_score.TextStyleType, str)> = []
     rests: Vec<(ms_score.ItemId, i32)> = []
+    signs: Vec<(ms_score.ItemId, u64)> = []
+    /// Notes with only one end of a tie.
+    leaving: Vec<ms_score.ItemId> = []
+    arriving: Vec<ms_score.ItemId> = []
 }
 
 priv fn import_attributes(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, plan: PartPlan, base: u64, trans: ms_score.Interval, mut keys: Vec<i32>, mut rests: i64, mut slash: Option<bool>) {
@@ -317,7 +323,8 @@ priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan
     let figures: Vec<u64> = []
     let keys = Vec.with_capacity<i32>(plan.staves)
     for _ in 0..plan.staves { keys.push(0) }
-    let graces: Vec<ms_score.ItemId> = []
+    let graces: Vec<PendingGrace> = []
+    let last = [ms_score.NO_ITEM for _ in 0..plan.staves * ms_score.VOICES]
     let beams = [BeamRun {} for _ in 0..plan.staves * ms_score.VOICES]
     let runs = [ms_score.NO_ITEM for _ in 0..plan.staves * ms_score.VOICES]
     let tremolos = [ms_score.NO_ITEM for _ in 0..plan.staves * ms_score.VOICES]
@@ -346,13 +353,13 @@ priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan
         let length = s.measure(m).ticks
         let chord = ms_score.NO_ITEM
         let previous = ms_score.NO_ITEM
-        let after: u64 = 0
         let accidentals = false
         reset_directions(mut directions)
         figures.clear()
         notations.arps.clear()
         notations.delayed.clear()
         for beam in mut beams { beam.members.clear() }
+        for chord in mut last { chord = ms_score.NO_ITEM }
         for j in plan.offsets[i]..plan.offsets[i + 1] {
             let tag = plan.tags[j]
             if d.named(tag.node, "attributes") { import_attributes(mut s, d, m, tag, plan, base, key_trans, mut keys, mut rests, mut slash) }
@@ -427,7 +434,7 @@ priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan
                         if display_step(d, rest_node) is .Some(step) { pending.rests.push((chord, step)) }
                     }
                     if small || (cue && !rest) { s.put(chord, .Small, .Bool(true)) }
-                    if tag.grace { graces.push(chord) } else { s.add(seg, chord) }
+                    if tag.grace { graces.push(PendingGrace { chord, at: tag.at, voice: tag.voice, slot: local }) } else { s.add(seg, chord) }
                     if tag.detail != 0 { import_tremolo(mut s, d, tag, chord, mut tremolos[local]) }
                     if !tag.grace {
                         if rest { import_beam(mut s, mut beams[local], chord, d, tag.node) }
@@ -435,22 +442,8 @@ priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan
                     }
                 }
                 if !tag.grace && !rest {
-                    if !graces.is_empty() {
-                        if !previous.ok() || previous == chord || s.track(previous) != track { after = 0 }
-                        // Those of another voice end that one, before a backup. MuseScore puts them on this chord, at
-                        // the start of the bar (musescore/MuseScore#32877).
-                        if previous.ok() && s.track(previous) != track && s.track(previous) == s.track(graces[0]) { after = graces.len() }
-                        for k in 0..graces.len() {
-                            if k < after { add_grace_after(mut s, previous, graces[k]) }
-                            else {
-                                coerce_grace_cue(mut s, graces[k], cue || small, cue)
-                                attach_grace_fermatas(mut s, chord, graces[k])
-                                s.add_grace(chord, graces[k])
-                            }
-                        }
-                        graces.clear()
-                        after = 0
-                    }
+                    if !graces.is_empty() { attach_graces(mut s, mut graces, last, chord, tag, local, cue || small, cue) }
+                    last[local] = chord
                     previous = chord
                 }
             }
@@ -460,8 +453,10 @@ priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan
             if d.value(tag.node, "stem") == "none" { s.put(chord, .NoStem, .Bool(true)) }
             else if tag.chord { s.unset(chord, .NoStem) }
             let tick = advance(s.measure(m).tick, tag.at)?
-            let (stop, lv) = read_slurs(mut slurs, d, tag, chord, tick)
-            if tag.grace && ends_grace_after(d, tag.node, stop) { after = graces.len() }
+            let (stop, lv) = read_slurs(mut slurs, s, d, tag, chord, tick)
+            if tag.grace && ends_grace_after(d, tag.node, stop) {
+                for g in mut graces { if g.slot == local { g.trailing = true } }
+            }
             if !plan.verses.is_empty() { import_lyrics(mut s, mut lyrics, d, plan.verses, tag, chord) }
             if !(s.kind(chord) is .Chord) {
                 read_marks(mut s, d, tag.node, chord, ms_score.NO_ITEM, tick, mut notations)?
@@ -537,8 +532,11 @@ priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan
             record_tie(mut ties, d, tag.node, TiePoint { id, track: track.to_u16(), pitch: s.notes[row].pitch,
                 measure: ordinal, tick, length: tag.rhythm.length, bar_length: length })
         }
-        // Pass 2 treats any grace group left at the barline as a suffix.
-        if previous.ok() { for grace in graces { add_grace_after(mut s, previous, grace) } }
+        // Those left at the bar line follow the last chord of their voice.
+        for g in graces {
+            let owner = if last[g.slot].ok() { last[g.slot] } else { previous }
+            if owner.ok() { add_grace_after(mut s, owner, g.chord) }
+        }
         graces.clear()
         lyrics.grace.clear()
         for run in mut runs { finish_tuplet(mut s, mut run) }
@@ -558,9 +556,12 @@ priv fn import_part(mut s: ms_score.Score, d: Document, source: PartSource, plan
         // A wavy bracket also created a child ornament.
         if s.items[i].kind.is_line() { s.add_spanner(ms_score.ItemId { raw: i.to_u32() }) }
     }
-    finish_trills(mut s, notations)?
+    finish_trills(mut s, mut notations)?
+    pending.signs.append_move(move notations.signs)
     finish_lyrics(mut s, lyrics)
     add_ties(mut s, d, mut ties)
+    pending.leaving.append_move(move ties.leaving)
+    pending.arriving.append_move(move ties.arriving)
 }
 
 test "clefPosition: an after-barline opening clef replaces the first header" {
