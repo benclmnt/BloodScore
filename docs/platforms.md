@@ -6,8 +6,12 @@ Linux uses the same host messages, score marks and playback interface.
 The extra native calls attach the window and transport session bus messages. The CLI works independently of the desktop.
 Build from the checkout with Blood, Clang and LLD. Set `REFERENCE` to the
 reference tree containing `src/share/sound/MS Basic.sf3` and its license.
+Packaging uses `blood build --frozen`. Fetch the locked packages once
+with the same cache that the build scripts use.
 
 ```sh
+export BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/bloodscore-pkgs}"
+blood pkg fetch
 tools/app-linux.sh aarch64-linux-gnu
 tools/app-linux.sh x86_64-linux-gnu
 ```
@@ -21,11 +25,20 @@ Build Studio natively on Linux. Install Clang 19 or newer, LLD, Linux
 kernel headers, a Vulkan driver, wgpu-native v29 in `/usr/local` and the
 development files for Wayland, XCB, XCB RandR, xkbcommon, HarfBuzz,
 FreeType and Fontconfig. Blood UI owns those desktop dependencies.
-Blood 0.0.23 disables GNU assembly in dependencies. The packaging script
-enables the ELF dependency directives in the Linux UI sources.
 
 ```sh
 tools/app-linux.sh --studio
+```
+
+For a Debian multiarch build, install the target development packages
+and keep each `libwgpu_native.so` in its architecture's library directory.
+A host copy in `/usr/local/lib` can take precedence over the target copy.
+Blood loads LLVM into the compiler process, so select the host library
+when both architectures are installed. For example, on arm64 Debian
+with LLVM 19 and amd64 development packages, run
+
+```sh
+BLOOD_LIBLLVM=/usr/lib/aarch64-linux-gnu/libLLVM.so.19.1 tools/app-linux.sh --studio x86_64-linux-gnu
 ```
 
 Each tarball in `out/` unpacks to its own directory. Keep `bin/` and

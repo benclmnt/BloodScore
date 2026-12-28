@@ -38,7 +38,7 @@ res="$app/Resources"
 mkdir -p "$app/bin" "$res/sound"
 build_linux() {
   local exe="$app/bin/$2"
-  blood build "$1.main" --opt "${LINUX_OPT:-3}" --target "$target" -o "$exe"
+  blood build --frozen "$1.main" --opt "${LINUX_OPT:-3}" --target "$target" -o "$exe"
   # ELF64, little endian, with the requested e_machine.
   if [[ $(od -An -tx1 -N6 "$exe" | tr -d ' \n') != 7f454c460201 ||
         $(od -An -tx1 -j18 -N2 "$exe" | tr -d ' \n') != "$machine" ]]; then
@@ -52,21 +52,6 @@ cp LICENSE LICENSE-MIT NOTICE pkg/synth/OPUS-LICENSE "$res/"
 cp "$REFERENCE/src/share/sound/MS Basic"{.sf3,_License.md} "$res/sound/"
 cp tools/test-linux.sh tools/linux-exports.py "$app/"
 if [[ $kind == studio ]]; then
-  # Blood 0.0.23 disables GNU assembly in dependency sources. Its first-party
-  # UI emits ELF .deplibs directives to declare the desktop libraries. Allow
-  # those directives only when Clang compiles the UI Linux translation units.
-  export STUDIO_CLANG="${BLOOD_CC:-clang}"
-  cat > "$work/studio-clang" <<'CLANG'
-#!/usr/bin/env bash
-args=()
-for arg in "$@"; do
-  if [[ $arg == -- && "$*" == */linux/*_linux.c* ]]; then args+=(-fgnu-inline-asm); fi
-  args+=("$arg")
-done
-exec "$STUDIO_CLANG" "${args[@]}"
-CLANG
-  chmod +x "$work/studio-clang"
-  export BLOOD_CC="$work/studio-clang"
   build_linux studio bloodscore
   if ! LC_ALL=C grep -aq 'libwgpu_native.so' "$app/bin/bloodscore"; then
     echo 'app-linux: Blood UI built without its Linux renderer. Install the wgpu-native v29 headers and library.' >&2
