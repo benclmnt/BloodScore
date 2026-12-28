@@ -189,8 +189,9 @@ Ink in this interface refers to the score renderer.
   Test redirected Documents and missing environment variables.
 * Ship fonts, assets and sound beside the programs. For unbundled faces, the
   CLI checks `fonts` beside the executable, then `%LOCALAPPDATA%\Microsoft\Windows\Fonts`
-  and `%SystemRoot%\Fonts`. Some export tests require Apple fonts such as
-  Helvetica and SFNS. The tests report the missing file and face. Verify non-bundled fonts in
+  and `%SystemRoot%\Fonts`. The native tests check
+  script face selection with bundled stand-ins when platform fonts are
+  missing. Exact SVG outline checks require the original faces. Verify non-bundled fonts in
   CLI exports independently from the Studio font host. MS_BASIC_SF3 overrides
   the bundled bank. Bundle icons, UTI declarations, signing, notarization and
   DMG creation in `tools/app.sh` apply to macOS only.
@@ -212,6 +213,10 @@ renderer completes synchronously and has no separate GPU timing.
 
 For an x64 machine with Windows 10 or 11, install Blood, LLVM with Clang and
 lld-link, Visual Studio C++ Build Tools and a Windows SDK including mt.exe.
+For native symlink tests, put PowerShell 7.4+ (`pwsh.exe`) on PATH and
+enable Developer Mode or run with permission to create symbolic links.
+The fixtures use PowerShell when Blood reports ENOSYS.
+
 Use an x64 Developer PowerShell 7 in the checkout. The reference tree must
 contain `src/share/sound/MS Basic.sf3` and `MS Basic_License.md`. Start with
 `-CliOnly` on both scripts to isolate CLI problems. Use fresh output paths.
