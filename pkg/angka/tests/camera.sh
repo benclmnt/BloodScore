@@ -406,6 +406,7 @@ for condition in clean glare curved small; do
             # needed to recover the type, scale and lighting of a shot.
             input="$drafts/$name.angka"
             [[ -f $input ]] || continue
+            source=$input
         else
             input="$out/keys/$name.angka"
             profile=${3-4}
@@ -414,7 +415,14 @@ for condition in clean glare curved small; do
             if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
             meter="$beats ketuk"
             if [[ $style == jianpu ]]; then meter="$beats/4"; fi
-            exercise "$(($2+n+1))" "$meter" > "$input"
+            # A generated hold can coincide with a slur. Use the
+            # writer's compact lyric spelling for the key, but check
+            # the original slots against the actual print input below.
+            source="$base-source.angka"
+            exercise "$(($2+n+1))" "$meter" > "$source"
+            "$bin" -o "$input" "$source"
+            grep -v '^w[0-9]*:' "$source" > "$base.written"
+            grep -v '^w[0-9]*:' "$input" | diff -u "$base.written" -
             "$bin" -o "$base.mscz" "$input"
             "$bin" -o "$base.angka" "$base.mscz"
             cmp "$input" "$base.angka"
@@ -434,7 +442,7 @@ for condition in clean glare curved small; do
         done
         # Jianpu is a display choice. Check the digits, octave dots,
         # accidentals and lyric slots again on the actual print input.
-        "$bin" --lyrics-check "$input" > "$base.chart"
+        "$bin" --lyrics-check "$source" > "$base.chart"
         "$bin" --lyrics-check "$base-print.mscx" > "$base-print.chart"
         cmp "$base.chart" "$base-print.chart"
         "$bin" -o "$base.pdf" "$base-print.mscx"
