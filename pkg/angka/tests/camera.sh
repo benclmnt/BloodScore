@@ -14,10 +14,10 @@ if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
     shift
 fi
 drafts=
-# Keep the mixed deck stable for replay. Run the repeated-digit
-# controls separately so the other pages cannot supply the pattern.
+# Keep the mixed deck stable for replay. Run targeted controls
+# separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain"
+profiles="$deck_profiles|unison|strokes|refrain|syncopation"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -251,6 +251,20 @@ exercise() {
         }
         return row
     }
+    # Every reading has four sung attacks. Only the line endpoints
+    # and dots say which of the three quick notes falls on a beat.
+    function syncopation(    a,b,c,slow,k,quick) {
+        a=d(); b=d(); c=d(); slow=d() " ."
+        k=pick("1 2 3 4 5 6 7")
+        if (k==1) quick="[" a b "] [." c "]"
+        if (k==2) quick="[" a b "] " c
+        if (k==3) quick=a " [" b c "]"
+        if (k==4) quick="[" a "[." b "]] " c
+        if (k==5) quick="[[" a b "].] " c
+        if (k==6) quick=a " [" b "[." c "]]"
+        if (k==7) quick=a " [[" b c "].]"
+        return pick("1 2")==1 ? slow " " quick : quick " " slow
+    }
     # A repeated digit does not inherit the previous stroke. Mix plain,
     # raised and lowered copies in the same register, with four attacks
     # per bar even when the pair shares a duration line.
@@ -302,7 +316,7 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile=="unison" || profile=="strokes") {
+        if (profile=="unison" || profile=="strokes" || profile=="syncopation") {
             for (j=1; j<=8; j++) slots[j]=4
         } else if (profile=="octaves") {
             split("6 2 6 2 6 2 6 2", slots, " ")
@@ -328,6 +342,7 @@ exercise() {
             if (profile=="coda" && j==7) print "Coda"
             if (profile=="unison") row=unison()
             else if (profile=="strokes") row=strokes()
+            else if (profile=="syncopation") row=syncopation()
             else if (profile=="octaves") row=octaves(j)
             else if (profile!="hymnal" && j>1 && j<8) row=sung(j)
             else {
@@ -340,7 +355,7 @@ exercise() {
             }
             if (profile=="fine" && j==8) row=row "@"
             breath=(profile=="octaves" ? pick("1 2")==1 : (j==4 && profile!="fine") || j==7)
-            if (breath) sub(/]*$/, "\047&", row)
+            if (breath) sub(/[] .]*$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=rows; v++) print lines[v,j]
             if (profile=="coda") {
@@ -486,6 +501,23 @@ for condition in clean glare curved small; do
         "$bin" --lyrics-check "$source" > "$base.chart"
         "$bin" --lyrics-check "$base-print.mscx" > "$base-print.chart"
         cmp "$base.chart" "$base-print.chart"
+        if [[ -z $drafts && $profile == syncopation ]]; then
+            # The chart is identical for every rhythm on these four
+            # digits. Check the attacks of the print score against the
+            # proof scan in sixteenths (125 ms at the default tempo).
+            "$bin" -o "$base.spos" "$base-print.mscx"
+            pkg/angka/tests/proof.sh --rhythm jianpu "$input" | awk '
+            BEGIN { len["x"]=4; len["x1"]=2; len["x1."]=3; len["x2"]=1; len["-"]=4 }
+            {
+                for (i=2; i<=NF; i++) {
+                    if (!($i in len)) exit 1
+                    if ($i!="-") print at*125
+                    at+=len[$i]
+                }
+                if (at!=16*NR) exit 1
+            }' > "$base.onsets"
+            awk -F'"' '/<event elid=/ {print $4}' "$base.spos" | diff -u "$base.onsets" -
+        fi
         "$bin" -o "$base.pdf" "$base-print.mscx"
         if [[ $source_format == pdf ]]; then
             # Exercise the same file a reader sends to the printer. Use

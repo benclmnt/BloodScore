@@ -447,6 +447,8 @@ w1: Sa-tu la Sa-tu la
 | 0 . 1 [.2] |
 | [1~1] [2[.3]] [[4[.5]]6] 0 |
 | [1.] 2 [.[.3]] 4 |
+| [[45].] 3 [4[.5]] 3 |
+w1: Sa-tu la Sa-tu la
 EOF
 cat > "$tmp/angka" <<'EOF'
 1 x1 x1 .1 x1 x x1 x1
@@ -455,6 +457,7 @@ cat > "$tmp/angka" <<'EOF'
 4 r . x .1 x1
 5 x1 x1 x1 .2 x2 x2 .3 x3 x1 r
 6 x1 .1 x .1 .2 x2 x
+7 x2 x2 .1 x x1 .2 x2 x
 EOF
 cat > "$tmp/jianpu" <<'EOF'
 1 x1 x x1 x x1 x1
@@ -463,6 +466,7 @@ cat > "$tmp/jianpu" <<'EOF'
 4 r r x. x1
 5 x1 x1 x1. x2 x2. x3 x1 r
 6 x x.. x2 x
+7 x2 x1. x x1. x2 x
 EOF
 for style in angka jianpu; do
     "$proof" --rhythm "$style" "$tmp/rhythm.angka" > "$tmp/report"
