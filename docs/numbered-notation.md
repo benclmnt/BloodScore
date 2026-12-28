@@ -42,10 +42,10 @@ V    Burung kecil terbang
 | --- | --- |
 | `do = bes` | B flat. Use lower-case Dutch names from ces through cis in circle-of-fifths order, including es, bes and fis. |
 | `4 ketuk` or `3/4` | Four or three quarter beats respectively. The initial format accepts quarter meters, one melody and one key per file. |
-| `\| 1 2 3 4 \|` | An ordinary bar. Leave spaces around each beat. Only the first and last bars may be shorter. Use `\|:` at a repeat start and `:\|` at its end. |
+| `\| 1 2 3 4 \|` | An ordinary bar. Leave spaces around each beat. The first and last bars may be shorter, as may [two parts of a bar at a section boundary](#eighth-note-pickups-and-endings). Use `\|:` at a repeat start and `:\|` at its end. |
 | `0`, `1` through `7` | A rest or a scale degree. Append `/` to raise or `\` to lower, then `^` for each dot above or `_` for each below. |
 | `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
-| `[5:]`, `[[56]:]` | End the first or last bar after half a beat. The colon replaces the absent second half. These examples last one eighth, as one note or two sixteenths. |
+| `[5:]`, `[[56]:]` | End a pickup or closing bar after half a beat. The colon replaces the absent second half. These examples last one eighth, as one note or two sixteenths. |
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
 | `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last on the digit, inside any brackets: `[(12)']`. |
 | `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
@@ -61,6 +61,10 @@ In [Ayun](../pkg/angka/tests/ayun.angka), the low 5 with a short line above it i
 ![Ayun with an eighth pickup and a five-eighth ending](../pkg/angka/tests/ayun.svg)
 
 Write `:` only before the outer `]` at the end of the bar. It takes no time and prints nothing. `[5]` is still an error: `[50]` includes a rest, `[5?]` leaves an eighth unreadable, and `[5:]` ends the bar immediately after 5. This doesn't change the unit of the meter.
+
+A verse can end early to leave room for the refrain's pickup. In [Di Danau](../pkg/angka/tests/danau.angka), `4 2' [.:]` takes five eighths and `[5_:]` takes the remaining eighth of the 3/4 measure. Write them as **two bars**, each with its own lyric row, separated by `Refrein`. If the refrain comes first, put `Fine` between its closing bar and the verse pickup instead. The two short bars must add up to one full measure. A plain `Break` doesn't divide a measure. Neither the score nor the separate slides add rests.
+
+![Di Danau with a five-eighth verse ending and an eighth pickup to the refrain](../pkg/angka/tests/danau.svg)
 
 ### Printed words and returns
 

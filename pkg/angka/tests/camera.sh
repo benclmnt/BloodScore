@@ -23,8 +23,8 @@ four_attacks='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$four_attacks"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|pickup)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$decks|$profiles|pickup] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|pickup|split)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$decks|$profiles|pickup|split] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 elif [[ ${3-4} =~ ^($decks)$ ]]; then
@@ -164,6 +164,33 @@ exercise() {
             print (j==start ? "|: " : "| ") row (j==stop ? " :|" : " |")
             print "w1: " verse(j==1 || j==8 ? 1 : 2)
             if (profile!="refrain" && j==4) print "Break"
+        }
+    }
+    # A 3/4 measure shared between the last line of one section and
+    # the pickup to the next. The outer bars are independent. Every
+    # split fits the same words, so the chart cannot supply the rhythm.
+    function sections(    first,j,lead,k,row,a,b,c,n) {
+        first=pick("1 5")
+        lead=pick("1 2 3")
+        for (j=1; j<=8; j++) {
+            if (j==first) print "Refrein"
+            a=d(); b=d(); c=d()
+            k=(j==4 || j==5 ? lead : pick("1 2 3"))
+            if (j==1 || j==5) {
+                row=(k==1 ? "[" a ":]" : k==2 ? a : pick("1 2")==1 ? a " [.:]" : "0 [" a ":]")
+                n=1
+            } else if (j==4 || j==8) {
+                b=b "@"
+                row=a " " (k==1 ? b " [.:]" : k==2 ? b : "[" b ":]")
+                n=2
+            } else {
+                row=(k==1 ? a " [." b "] " c : k==2 ? "[" a b "] " c " ." : a " " b " " single())
+                n=3
+            }
+            print "| " row " |"
+            print "w1: " (n==3 ? two_syllables() " " pick("pun la na ku") : verse(n))
+            if (first==1 && j==4) print "Fine: " pick("Tamat Akhir")
+            if (first==1 && j==8) print "D.C. al Fine: " pick("Refrain Kembali")
         }
     }
     # Almost identical rows. Read the differing syllable even when
@@ -527,6 +554,7 @@ exercise() {
             print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
         }
         print ""
+        if (profile=="split") { sections(); exit }
         if (beats==2) { repeats(); exit }
         if (profile~four) { four_attacks(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
@@ -610,6 +638,7 @@ for condition in clean glare curved small; do
             beats=4
             if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
             if [[ $profile == refrain || $profile == pickup ]]; then beats=2; fi
+            if [[ $profile == split ]]; then beats=3; fi
             meter="$beats ketuk"
             if [[ $style == jianpu ]]; then meter="$beats/4"; fi
             # A generated hold can coincide with a slur. Use the
@@ -625,7 +654,7 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile =~ ^($four_attacks)$ || $profile == two-slurs ]]; then
+            elif [[ $profile =~ ^($four_attacks)$ || $profile == two-slurs || $profile == split ]]; then
                 # Check words and placement on readback. For two slurs,
                 # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"

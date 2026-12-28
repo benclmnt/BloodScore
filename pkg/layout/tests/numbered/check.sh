@@ -26,7 +26,7 @@ for score in "$scores"/*.mscx; do
 done
 # Include the transcription exercises in the same MuseScore batch.
 exercises="$ROOT/pkg/angka/tests"
-for name in melisma pulang ayun; do
+for name in melisma pulang ayun danau; do
     for ext in mscx musicxml; do
         "$BSCORE" -F -t -o "$name.$ext" "$exercises/$name.angka"
         mkdir "$name-$ext"
@@ -59,16 +59,26 @@ sed 's/_/*/g;s/ti \*/ti _/' expected > expected-xml
 cmp expected-xml actual-xml
 echo "melisma passed"
 
-# A missing eighth at either end must not turn into a rest. Check
-# the lengths as well as the word placement after both imports.
-"$BSCORE" --lyrics "$exercises/ayun.angka" > expected
-for src in ayun-{mscx,musicxml}/score.mscx; do
-    grep -Fq '<Measure len="1/8"' "$src"
-    grep -Fq '<Measure len="5/8"' "$src"
-    "$BSCORE" --lyrics "$src" > actual
-    cmp expected actual
+# The 1/8 pickup and 5/8 ending are at the outer edges in Ayun,
+# adjacent across the refrain in Danau. Check the position of every
+# bar as well as the words, so a padding rest cannot go unnoticed.
+timing() {
+    "$BSCORE" -o times.mpos "$1"
+    awk -F'"' '/<event elid=/ { print $4; n++ } END { exit !n }' times.mpos
+}
+for name in ayun danau; do
+    "$BSCORE" --lyrics "$exercises/$name.angka" > expected
+    timing "$exercises/$name.angka" > expected-times
+    for src in "$name-mscx/score.mscx" "$name-musicxml/score.mscx"; do
+        grep -Fq '<Measure len="1/8"' "$src"
+        grep -Fq '<Measure len="5/8"' "$src"
+        "$BSCORE" --lyrics "$src" > actual
+        cmp expected actual
+        timing "$src" > actual-times
+        cmp expected-times actual-times
+    done
+    echo "$name pickup passed"
 done
-echo "eighth pickup passed"
 
 # The native return retains its playback route. The MusicXML reader
 # may import translated words as plain text. Check both printed signs.
