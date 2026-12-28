@@ -119,6 +119,8 @@ For the same page format with varying rhythms and extended syllables, run `pkg/a
 
 For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 parallel`. The verses hold syllables across different barlines. Read the second row without using the slurs above the melody as a guide. One verse can start a new syllable under the end of a slur while the other holds. Check the first syllable after each barline against the digit above it in both rows.
 
+To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credit below the stanzas. Then zoom in on the notation. Check the dots under the ends of beams and the hyphens above lyric extensions at full resolution.
+
 After reviewing the music, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read each aligned verse and the refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. Compare the two lines of each plain stanza with its odd-numbered slide (verse 3 on page 5, for example). Score those lines separately from the music.
 
 To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
@@ -128,6 +130,10 @@ pkg/angka/tests/camera.sh out/proofs --readings out/drafts
 ```
 
 Compare `out/proofs/photos/` with the original shots. This uses only the drafts and the filenames. Matching pictures can still hide different readings under glare. Freeze the reviews and list uncertain bars before grading.
+
+For a full-sheet trial use `pkg/angka/tests/camera.sh --sheet out/proofs --readings out/drafts` to keep the same framing.
+
+Check the right edge of each stanza again before grading. For an exclamation mark, look for a separate vertical stroke above the dot. Compare it with one in the same typeface and size. If glare obscures the ending in the retake, use the first shot for that line. Record unresolved punctuation separately from uncertain bars.
 
 For the glare pages, freeze both readings from the original shots before opening `retakes/`. These show the same pages with the light moved to the other side. Make a third copy of the reviewed draft. Match each obscured region by system, bar and verse, then fill it from the second shot. Keep the first shot for any regions the new reflection covers. Run `--lyrics-check` again and report the retake score separately.
 

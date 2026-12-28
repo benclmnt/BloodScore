@@ -6,13 +6,18 @@ set -euo pipefail
 export LC_ALL=C
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
+sheet=
+if [[ ${1:-} == --sheet ]]; then
+    sheet=--sheet
+    shift
+fi
 drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel)$ ]]; then
-    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel] (seed has 1 to 9 digits)" >&2
-    echo "       camera.sh NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
+    echo "usage: camera.sh [--sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel] (seed has 1 to 9 digits)" >&2
+    echo "       camera.sh [--sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
     profile=${3-4}
@@ -292,6 +297,10 @@ for condition in clean glare curved small; do
         curved) face=FreeSerif size=11 dpi=260 ;;
         small)  face=Edwin     size=9  dpi=155 ;;
     esac
+    if [[ -n $sheet ]]; then
+        dpi=300
+        if [[ $condition == small ]]; then size=11; fi
+    fi
     for style in angka jianpu; do
         name="$style-$condition"
         base="$out/print/$name"
@@ -325,11 +334,15 @@ for condition in clean glare curved small; do
         "$bin" --lyrics-check "$base-print.mscx" > "$base-print.chart"
         cmp "$base.chart" "$base-print.chart"
         "$bin" -o "$base.pdf" "$base-print.mscx"
-        "$bin" -T 56 -r "$dpi" -o "$base.png" "$base-print.mscx"
+        if [[ -n $sheet ]]; then
+            "$bin" -r "$dpi" -o "$base.png" "$base-print.mscx"
+        else
+            "$bin" -T 56 -r "$dpi" -o "$base.png" "$base-print.mscx"
+        fi
         test ! -e "$base-2.png"
-        "$out/angkacamera" "$condition" "$base-1.png" > "$out/photos/$name.jpg"
+        "$out/angkacamera" ${sheet:+"$sheet"} "$condition" "$base-1.png" > "$out/photos/$name.jpg"
         if [[ $condition == glare ]]; then
-            "$out/angkacamera" retake "$base-1.png" > "$out/retakes/$name.jpg"
+            "$out/angkacamera" ${sheet:+"$sheet"} retake "$base-1.png" > "$out/retakes/$name.jpg"
         fi
     done
 done
