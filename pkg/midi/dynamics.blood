@@ -42,18 +42,42 @@ priv fn curve_point(from: i64, to: i64, curve: ms_score.ChangeMethod, i: i64, st
     from.to_i32() + change.to_i32()
 }
 
+/// The played ticks of a passage. A hairpin that a repeat enters or leaves midway says nothing about the bars played
+/// before or after it; MuseScore writes the rest of it over them.
+@derive(Copy)
+priv struct Cut {
+    from: i64 = std.i64.MIN
+    to: i64 = std.i64.MAX
+}
+
 // TConv::buildEasedValueCurve uses float products truncated to integer
 // ticks and levels. std::map::emplace keeps the first sample on a tick.
-priv fn level_curve(s: ms_score.Score, id: ms_score.ItemId, mut maps: Vec<TrackPlayback>, tick: i64, duration: i64, steps: i64, from: i64, to: i64, curve: ms_score.ChangeMethod) {
+//
+// `within` cuts the curve.
+priv fn level_curve(
+    s: ms_score.Score, id: ms_score.ItemId, mut maps: Vec<TrackPlayback>, tick: i64, duration: i64, steps: i64, from: i64, to: i64
+    , curve: ms_score.ChangeMethod, within: Cut = Cut {}
+) {
     let range = affected(s, id)
     let priority = s.get_int(id, .VoiceAssignment)
     let step = if steps > 0 { duration.to_f32() / steps.to_f32() } else { 0.0f32 }
     let previous = tick - 1
+    let entered: Option<i32> = .None
     for i in 0..=steps {
         let at = tick + (i.to_f32() * step).to_i64()
         if at == previous { continue }
         previous = at
+        if at > within.to { break }
         let point = Change { tick: at, value: curve_point(from, to, curve, i, steps), priority }
+        if at < within.from {
+            entered = .Some(point.value)
+            continue
+        }
+        if entered is .Some(value) && at > within.from {
+            let first = Change { tick: within.from, value, priority }
+            for tr in range.0..range.1 { put_change(mut maps[tr].velocity.levels, first) }
+        }
+        entered = .None
         for tr in range.0..range.1 { put_change(mut maps[tr].velocity.levels, point) }
     }
 }
@@ -114,7 +138,12 @@ priv fn hairpin_text(text: str) -> DynamicShape {
     dynamic_shape(.Other)
 }
 
-priv fn hairpin_levels(s: ms_score.Score, id: ms_score.ItemId, offset: i64, mut maps: Vec<TrackPlayback>) {
+priv fn hairpin_levels(
+    s: ms_score.Score, id: ms_score.ItemId, runs: [ms_score.RepeatSegment], index: u64, mut maps: Vec<TrackPlayback>
+) {
+    let run = runs[index]
+    let offset = played_offset(run)
+    let within = Cut { from: run.utick.to_i64(), to: run.end_tick.to_i64() + offset }
     let span = s.spanner(id)
     let tr = s.track(id)
     let start = span.tick.ticks().to_i64() + offset
@@ -130,7 +159,21 @@ priv fn hairpin_levels(s: ms_score.Score, id: ms_score.ItemId, offset: i64, mut 
     let from = if circled && ty is .CrescHairpin { 0i64 } else {
         hairpin_text(s.get_str(id, .BeginText)).end
     }
-    if from == MPE_NATURAL { from = level_at(maps[tr].velocity.levels, start) }
+    if from == MPE_NATURAL {
+        let at = start
+        if start < within.from {
+            // Midway into the hairpin: it goes on from where it started when that was last played.
+            for i in 0..index {
+                let r = runs[index - 1 - i]
+                let written = start - offset
+                if written >= r.tick.to_i64() && written < r.end_tick.to_i64() {
+                    at = written + played_offset(r)
+                    break
+                }
+            }
+        }
+        from = level_at(maps[tr].velocity.levels, at)
+    }
     let nominal = if circled && ty is .DimHairpin { 0i64 } else {
         hairpin_text(s.get_str(id, .EndText)).start
     }
@@ -140,36 +183,81 @@ priv fn hairpin_levels(s: ms_score.Score, id: ms_score.ItemId, offset: i64, mut 
     }
     let use_end = nominal != MPE_NATURAL && (if rising { nominal > from } else { nominal < from })
     let to = if use_end { nominal } else if rising { from + MPE_STEP } else { from - MPE_STEP }
-    let existing = level_at(maps[tr].velocity.levels, end, true)
+    let existing = if end > within.to { MPE_NATURAL } else { level_at(maps[tr].velocity.levels, end, true) }
     if existing != MPE_NATURAL && existing != to { end -= 1 }
     let duration = end - start
     if duration <= 0 { return }
     let steps = std.num.max(MIN_HAIRPIN_STEPS, duration / (ms_score.DIVISION.to_i64() / 4))
     let method = ms_score.ChangeMethod.from_int(s.get_int(id, .VeloChangeMethod)) ?? .Normal
-    level_curve(s, id, mut maps, start, duration, steps, from, to, method)
-    if nominal != MPE_NATURAL && !use_end && existing == MPE_NATURAL {
+    level_curve(s, id, mut maps, start, duration, steps, from, to, method, within)
+    if end <= within.to && nominal != MPE_NATURAL && !use_end && existing == MPE_NATURAL {
         level_curve(s, id, mut maps, end, 0, 0, nominal, nominal, .Normal)
     }
 }
 
 // PlaybackContext::copyItemsInRange copies changes, not a snapshot
 // of the incoming dynamic or technique. Existing marks win.
-priv fn repeat_changes<T: std.Copy>(mut points: Vec<Change<T>>, start: i64, limit: i64, delta: i64) {
+// They end where the repeat signs get marks of their own: MuseScore keeps no more than the first moment of those.
+priv fn repeat_changes<T: std.Copy>(mut points: Vec<Change<T>>, start: i64, limit: i64, delta: i64, own: i64) {
     let begin = change_upper(points, start - 1)
     let end = change_upper(points, limit - 1)
     for j in begin..end {
         let copy = points[j].clone()
         copy.tick += delta
+        if copy.tick >= own { break }
         put_change(mut points, copy, false)
     }
 }
 
-priv fn repeated_changes(s: ms_score.Score, run: ms_score.RepeatSegment, measures: [ms_score.ItemId], mut maps: Vec<TrackPlayback>) {
+/// Where the first dynamic and playing technique written on a row of repeat signs come, in played time.
+@derive(Copy)
+priv struct OwnMarks { level: i64 = std.i64.MAX, technique: i64 = std.i64.MAX }
+
+priv fn own_marks(s: ms_score.Score, m: ms_score.ItemId, offset: i64, hairpins: [ms_score.ItemId], mut own: Vec<OwnMarks>) {
+    let (from, to) = (s.measure(m).tick, s.measure(m).tick.add(s.measure(m).ticks))
+    let seg = s.measure(m).first_seg
+    while seg.ok() {
+        let tick = s.tick(seg).ticks().to_i64() + offset
+        let id = s.first_child(seg)
+        while id.ok() {
+            if s.track(id) < own.len() && enabled(s, id) {
+                if s.kind(id) is .Dynamic && shape_of(s, id).start != MPE_NATURAL {
+                    let range = affected(s, id)
+                    for tr in range.0..range.1 { own[tr].level = std.num.min(own[tr].level, tick) }
+                }
+                if s.kind(id) is .PlaytechAnnotation {
+                    let part = s.part_of(s.staff_of(id))
+                    for tr in part.staff * ms_score.VOICES..(part.staff + part.staves) * ms_score.VOICES {
+                        own[tr].technique = std.num.min(own[tr].technique, tick)
+                    }
+                }
+            }
+            id = s.next(id)
+        }
+        seg = s.segment(seg).next
+    }
+    for id in hairpins {
+        let at = s.spanner(id).tick
+        if at < from || at >= to { continue }
+        let range = affected(s, id)
+        for tr in range.0..range.1 { own[tr].level = std.num.min(own[tr].level, at.ticks().to_i64() + offset) }
+    }
+}
+
+priv fn repeated_changes(s: ms_score.Score, run: ms_score.RepeatSegment, measures: [ms_score.ItemId], hairpins: [ms_score.ItemId], mut maps: Vec<TrackPlayback>) {
     let offset = played_offset(run)
+    let own = Vec.filled(maps.len(), OwnMarks {})
     for staff in 0..s.staves.len() {
+        let part = s.part_of(staff)
+        let tracks = part.staff * ms_score.VOICES..(part.staff + part.staves) * ms_score.VOICES
+        for tr in tracks { own[tr] = OwnMarks {} }
         for i in run.first..run.limit {
             let m = measures[i]
-            if s.repeat_position(m, staff) == 0 { continue }
+            if s.repeat_position(m, staff) == 0 {
+                for tr in tracks { own[tr] = OwnMarks {} }
+                continue
+            }
+            own_marks(s, m, offset, hairpins, mut own)
             // Unlike note traversal, copy one level at a time: a source
             // repeat already contains its copied changes and local marks.
             let source = referring_bar(s, m, staff)
@@ -178,10 +266,9 @@ priv fn repeated_changes(s: ms_score.Score, run: ms_score.RepeatSegment, measure
             let limit = start + s.measure(source).ticks.ticks().to_i64()
             let delta = s.measure(m).tick.ticks().to_i64() + offset - start
             if delta <= 0 { continue }
-            let part = s.part_of(staff)
-            for tr in part.staff * ms_score.VOICES..(part.staff + part.staves) * ms_score.VOICES {
-                repeat_changes(mut maps[tr].velocity.levels, start, limit, delta)
-                repeat_changes(mut maps[tr].techniques, start, limit, delta)
+            for tr in tracks {
+                repeat_changes(mut maps[tr].velocity.levels, start, limit, delta, own[tr].level)
+                repeat_changes(mut maps[tr].techniques, start, limit, delta, own[tr].technique)
             }
         }
     }
@@ -241,7 +328,8 @@ priv fn mpe_layers(s: ms_score.Score, timeline: ms_score.RepeatList, primary: [u
         let staff = s.staff_of(id)
         if primary[staff] == staff { hairpins.push(id) }
     }
-    for run in timeline.segments {
+    for r in 0..timeline.segments.len() {
+        let run = timeline.segments[r]
         let offset = played_offset(run)
         for i in run.first..run.limit {
             let seg = s.measure(timeline.measures[i]).first_seg
@@ -259,9 +347,9 @@ priv fn mpe_layers(s: ms_score.Score, timeline: ms_score.RepeatList, primary: [u
         }
         for id in hairpins {
             if s.spanner(id).tick.ticks() >= run.end_tick { continue }
-            if s.spanner(id).tick2().ticks() > run.tick { hairpin_levels(s, id, offset, mut maps) }
+            if s.spanner(id).tick2().ticks() > run.tick { hairpin_levels(s, id, timeline.segments, r, mut maps) }
         }
-        repeated_changes(s, run, timeline.measures, mut maps)
+        repeated_changes(s, run, timeline.measures, hairpins, mut maps)
     }
     for map in mut maps {
         put_change(mut map.velocity.levels, Change { tick: 0, value: MPE_NATURAL.to_i32(), priority: 0 }, false)
