@@ -136,7 +136,8 @@ def stages(args):
     # Selection against the fixture scores without launching a window.
     yield "filters", ["blood", "test", "--frozen", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"]
     yield "writes", ["blood", "test", "--frozen", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood",
-                     "app/studio/edittest_tests.blood",
+                     "app/studio/edittest_tests.blood", "app/studio/edittest_properties_tests.blood",
+                     "--timeout", "studio.every offered setting fits the element and saves on single and mixed selections of each kind=300",
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                      "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                      "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood",

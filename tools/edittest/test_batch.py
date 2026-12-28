@@ -240,6 +240,7 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(Path(run.call_args_list[4].kwargs["env"]["STUDIO_SCORES"]),
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
         self.assertEqual(writes, ["blood", "test", "--frozen", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood", "app/studio/edittest_tests.blood",
+                                  "app/studio/edittest_properties_tests.blood", "--timeout", "studio.every offered setting fits the element and saves on single and mixed selections of each kind=300",
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                                   "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                                   "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood",

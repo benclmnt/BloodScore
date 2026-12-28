@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+namespace studio
+
+// Exercise the rows Studio actually offers, not the settings table in
+// isolation. In particular, a mixed row might fit only its first target.
+priv struct PanelSweep {
+    mode: ms_mscx.SaveMode
+    seen: Set<u64> = Set.new()
+    mixed: Set<u64> = Set.new()
+    writes: u64 = 0
+    problems: Vec<str> = []
+}
+
+priv enum Trial {
+    Press(PropertyMsg)
+    Type(str)
+}
+
+priv fn trials(control: Control, at: u64, now: ms_score.PropVal) -> Vec<Trial> {
+    match control {
+        .Choice { names, .. } => [Trial.Press(.Pick { at, ix }) for ix in 0..names.len()]
+        .Check { .. } | .Bit { .. } => [.Press(.Check { at, on: true }), .Press(.Check { at, on: false })]
+        .Number { min, max, .. } => [.Press(.Step { at, up: true }), .Press(.Step { at, up: false }), .Type(plain_number(min)), .Type(plain_number(max))]
+        .Color => [.Type("#2060A0")]
+        .Words => [.Type(if now is .Ints(_) { "1, 2" } else { "Test" }), .Type("")]
+    }
+}
+
+priv fn Trial.apply(t: Trial, mut s: App, at: u64) -> str {
+    match t {
+        .Press(msg) => {
+            s.on_property(msg.clone())
+            match msg {
+                .Pick { ix, .. } => "choice $ix"
+                .Step { up, .. } => if up { "+" } else { "-" }
+                .Check { on, .. } => "$on"
+                _ => "reset"
+            }
+        }
+        .Type(text) => {
+            s.start_typing(at, text)
+            s.finish_typing(true)
+            std.json.encode(text)
+        }
+    }
+}
+
+priv fn PanelSweep.selection(mut sweep: PanelSweep, score: ms_score.Score, ids: Vec<ms_score.ItemId>, name: str) {
+    let s = App { props: Properties { settings: default_settings() } }
+    let _ = s.add_doc("panel.mscz", "panel", score.clone())
+    s.docs[0].editor.select_list(ids.clone())
+    s.on(.Side { side: .Properties })
+    s.look_up()
+    let where = "$name ${std.text.join([score.kind(id).name() for id in ids], "+")}"
+    let original = s.docs[0].editor.clone()
+    for row in s.props.rows.clone() {
+        let at = row.at
+        let x = s.props.settings[at].clone()
+        let place = "$where ${x.section}/${x.title}"
+        let list = targets(original, x.on)
+        if list.is_empty() { sweep.problems.push("$place: no target"); continue }
+        for id in list {
+            let value = original.s().get(id, x.pid)
+            if !fits(x.control, value) { sweep.problems.push("$place: does not fit ${original.s().kind(id).name()}") }
+            if x.pid is .OrnamentShowCueNote && !original.s().has_cue_note(id) { sweep.problems.push("$place: cue on ${original.s().sym(id).name()}") }
+        }
+        let cases = trials(x.control, at, original.s().get(list[0], x.pid))
+        if cases.is_empty() { sweep.problems.push("$place: no values") }
+        if row.set && !(x.control is .Check { .. } | .Bit { .. }) { cases.push(.Press(.Reset { at })) }
+        for trial in cases {
+            // Never let a previous choice change the selection, hide the
+            // next control, or leave newly assigned file IDs behind.
+            s.docs[0].editor = original.clone()
+            let value = trial.apply(mut s, at)
+            if s.docs[0].editor.revision() != original.revision() && !(trial is .Press(.Reset { .. })) {
+                if ids.len() > 1 { let _ = sweep.mixed.insert(at) } else { let _ = sweep.seen.insert(at) }
+            }
+            let bytes = ms_mscx.save_score(mut s.docs[0].editor.doc.scores[0], sweep.mode)
+            sweep.writes += 1
+            let back = try ms_mscx.read_mscx(bytes)
+            if back.is_err() { sweep.problems.push("$place $value: unreadable save") }
+        }
+    }
+}
+
+priv fn ornament_pair() -> ms_score.Score fails { ms_mscx.Error } {
+    let voice = ""
+    for sym in ["ornamentTrill", "ornamentMordent"] {
+        voice.push("<Chord><durationType>half</durationType><Ornament><subtype>$sym</subtype></Ornament><Note><pitch>60</pitch></Note></Chord>")
+    }
+    ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$voice</voice></Measure></Staff></Score></museScore>")?
+}
+
+test "every offered setting fits the element and saves on trills, mordents and both together" {
+    let score = ornament_pair()?
+    let ids = [ms_score.ItemId.of(i) for i in 1..score.items.len() if score.kind(ms_score.ItemId.of(i)) is .Ornament]
+    assert ids.len() == 2
+    let mode = provide { bscore.Machine } { ms_mscx.SaveMode.new(false)? }
+    let sweep = PanelSweep { mode }
+    for i in 0..2 {
+        sweep.selection(score, [ids[i]], "ornaments")
+        sweep.selection(score, [ids[i], ids[1 - i]], "ornaments")
+    }
+    std.test.assert_eq(std.text.join(sweep.problems, "\n"), sweep.problems.len(), 0)
+    let settings = default_settings()
+    let cue = settings.find_index({ x => x.pid is .OrnamentShowCueNote }) ?? settings.len()
+    assert sweep.seen.contains(cue) && !sweep.mixed.contains(cue)
+}
+
+priv fn panel_items(score: ms_score.Score) -> Vec<ms_score.ItemId> {
+    let ids: Vec<ms_score.ItemId> = []
+    for i in 1..score.items.len() {
+        let id = ms_score.ItemId.of(i)
+        let kind = score.kind(id)
+        if kind is .Segment | .Measure | .RootItem | .TimeTickAnchor || kind.is_line_part() { continue }
+        if !score.is_generated(id) && score.alive(id) && score.real(id) == id { ids.push(id) }
+    }
+    ids
+}
+
+// Prefer a second element from the same section, then another kind.
+priv fn companion(score: ms_score.Score, ids: [ms_score.ItemId], id: ms_score.ItemId) -> ms_score.ItemId {
+    let kind = score.kind(id)
+    let best = ms_score.NO_ITEM
+    for other in ids {
+        let k = score.kind(other)
+        if k == kind { continue }
+        if k.is_text() && kind.is_text() || k.is_line() && kind.is_line() || k.is_box() && kind.is_box() || k is .Tie | .Slur && kind is .Tie | .Slur { return other }
+        if !best.ok() || k is .Rest { best = other }
+    }
+    best
+}
+
+// The corpus has no tremolo bar and its capo generates its own words.
+priv fn extra_settings(mut sweep: PanelSweep) fails { ms_mscx.Error } {
+    let capo = "<Capo><generateText>0</generateText><text>custom</text></Capo>"
+    let bar = "<TremoloBar><point time='0' pitch='0'/><point time='30' pitch='-100'/><point time='60' pitch='0'/></TremoloBar>"
+    let score = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$capo$bar<Rest><durationType>whole</durationType></Rest></voice></Measure></Staff></Score></museScore>")?
+    let ids = panel_items(score)
+    for id in ids {
+        if !(score.kind(id) is .Tremolobar | .Capo) { continue }
+        sweep.selection(score, [id], "supplement")
+        sweep.selection(score, [id, companion(score, ids, id)], "supplement")
+    }
+}
+
+priv fn panel_scores(mut sweep: PanelSweep, dir: str) needs { bscore.Machine, std.tasks.Tasks } fails { std.sys.IoError } {
+    let names = [f.name.clone() for f in std.sys.Fs.list(dir)? if f.name.ends_with(".mscx") || f.name.ends_with(".mscz")]
+    names.sort()
+    // The smallest score of each kind makes thousands of independent
+    // saves cheap. Ties are resolved by file name, not directory order.
+    let files: Map<ms_score.ElementType, (u64, str)> = Map.new()
+    for name in names {
+        let .Ok(Opened { score, .. }) = try load(std.path.join(dir, name)) else { continue }
+        for id in panel_items(score) {
+            let kind = score.kind(id)
+            if files.get_view(kind) is .Some(old) && old.0 <= score.items.len() { continue }
+            files.insert(kind, (score.items.len(), name.clone()))
+        }
+    }
+    for kind in files.keys_view() {
+        let (_, name) = files.get_cloned(kind) ?? continue
+        let .Ok(Opened { score, .. }) = try load(std.path.join(dir, name)) else { sweep.problems.push("$name: cannot load $kind"); continue }
+        let ids = panel_items(score)
+        let id = for id in ids { if score.kind(id) == kind { break id } } else { sweep.problems.push("$name: missing $kind"); continue }
+        sweep.selection(score, [id], name)
+        let other = companion(score, ids, id)
+        if other.ok() { sweep.selection(score, [id, other], name) } else { sweep.problems.push("$name: no mixed selection for $kind") }
+    }
+    let settings = default_settings()
+    for at in 0..settings.len() {
+        if !sweep.seen.contains(at) || !sweep.mixed.contains(at) { sweep.problems.push("${settings[at].section}/${settings[at].title}: changed single ${sweep.seen.contains(at)}, mixed ${sweep.mixed.contains(at)}") }
+    }
+    std.sys.Stdio.eprintln("Panel: ${files.len()} kinds, ${sweep.seen.len()} settings, ${sweep.mixed.len()} mixed, ${sweep.writes} writes")
+}
+
+test "every offered setting fits the element and saves on single and mixed selections of each kind" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let sweep = PanelSweep { mode: ms_mscx.SaveMode.new(false)? }
+        extra_settings(mut sweep)?
+        assert !sweep.seen.is_empty() && !sweep.mixed.is_empty()
+        if std.sys.Env.var("STUDIO_SCORES") is .Some(dir) { panel_scores(mut sweep, dir)? }
+        std.test.assert_eq(std.text.join(sweep.problems, "\n"), sweep.problems.len(), 0)
+    }
+}

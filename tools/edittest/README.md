@@ -799,6 +799,23 @@ backup directory, links at backup and autosave filenames and a score
 linked to its own backup. Run them with
 `blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood app/studio/state_tests.blood app/studio/edittest_tests.blood`.
 
+The Properties sweep in this stage takes the smallest vtest score by
+item count for each element kind, plus a tremolo bar and a capo with
+manual text. It selects each kind alone and with another kind, checks
+each offered control against **all** its targets, and starts from the
+same untouched selection for every value. It tries every menu choice,
+both checkbox states, both steps and bounds of numeric fields, sample
+colors, blank and nonblank words and lists, and available resets. Each
+trial saves through the editor's native score writer and reads the bytes
+back. Every row must cause an edit at least once in both selection modes.
+The separate trill/mordent test also runs without a corpus and tries both
+selection orders. To run the full sweep:
+
+```sh
+STUDIO_SCORES="$REFERENCE/src/vtest/scores" BLOOD_NO_VERDICT_CACHE=1 \
+  blood test --frozen app/studio/edittest_properties_tests.blood --timeout 300 --show-output
+```
+
 The forward repeat test clicks either staff of a two-staff score with
 a generated or stored sign, including a three-measure rest. It checks
 the preceding bar line and both edges of every measure in the run after
