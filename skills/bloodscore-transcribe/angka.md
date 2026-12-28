@@ -64,6 +64,14 @@ diff -u photo.arcs draft.arcs
 
 If the endpoints match but the arc type differs, check the other verse before changing the words. For example, `2 [4~4] 6 4` and `2 [(44)] 6 4` both accept `ri ber-nya-nyi`. A fresh syllable on the second 4 in another row supports the slur. If both readings remain possible, keep the affected beats flagged.
 
+For a return, trace the playing order on the photo before checking the draft. Number the written bars from 1, including the pickup. Follow the jump once and write down each bar you visit, including repeats. Compare this with the player’s order from the repository root:
+
+```sh
+pkg/angka/tests/proof.sh --route hymn.angka
+```
+
+For example, a pickup, a bar starting at the segno and ending at *Ke Coda*, a bar ending at *Kembali*, then a coda can give `1 2 3 2 4`. Write `Segno` before bar 2, `To Coda: Ke Coda` after it, `D.S. al Coda: Kembali` after bar 3 and `Coda` before bar 4. With `D.C. al Coda: Kembali` the same printed word sends the singer back through the pickup: `1 2 3 1 2 4`. An identical picture cannot settle this difference. If the return point is unclear, ask before choosing it.
+
 If you can read the beat but doubt a mark, append `?` to the **complete beat**, e.g. `7\?` for a possible flat or `[26_]?` for a possible low dot. This keeps the proposed rhythm, ties and lyric count available for checking and blocks export. If a tie crosses the barline, check both ends before changing any words in the next bar. Clear each flag only after verifying the beat against the page.
 
 If glare hides a digit, keep its position in a working draft with `?`. Preserve the visible duration lines. For example, in `[3[?2~]]` the third sixteenth is hidden and the last 2 starts a tie. If you cannot see the subdivision, mark the entire beat as unreadable, as in `| 1 ? [23] 4 |`. Use `| ? |` for a whole hidden bar.
@@ -175,6 +183,8 @@ Use `pkg/angka/tests/camera.sh --pdf-sheet out/arcs 638251 arcs` to practice dis
 For a refrain printed first, run `pkg/angka/tests/camera.sh --pdf-sheet out/return 976241 fine`. Check the dot inside each fermata separately from any octave dots. Follow each long slur across the barline to its last digit. In `| … (3 | [45)] 6 … |`, the syllable under 3 carries through both 4 and 5. Start the next lyric row under 6. Check the double bar at Fine in angka and the return at the end. Export with `--hymn words --order 'R 1 R 2 R 3 R 4 R'` and check the pickup and final word on all five refrain slides.
 
 To practice copying a printed return, run `pkg/angka/tests/camera.sh --pdf-sheet out/phrases 482357 phrases`. Record both credit lines independently, including initials and year. Read the words at the ends of the refrain and verse before choosing the return instructions. Copy the system boundaries with `Break` except for the automatic break after Fine. If an arc runs off the right edge, follow it onto the next line before counting the first syllable there.
+
+For a return to a sign rather than the beginning, run `pkg/angka/tests/camera.sh --pdf-sheet out/route 836421 coda` with a fresh seed. Read both left margins for the segno and coda. Check the words above the rightmost barlines separately from the breaths just below them. Record the playing order independently and compare with `proof.sh --route`. Score each written bar once, even if sung twice.
 
 To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credits beside the key. Then zoom in on the notation. Check the dots under the ends of beams and the spacing of hyphens at full resolution.
 

@@ -4,7 +4,7 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks|--arcs complete.angka' >&2
+    echo '       proof.sh --marks|--arcs|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -12,7 +12,7 @@ readings=0
 scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
-    --marks|--arcs) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
+    --marks|--arcs|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -26,6 +26,27 @@ if [[ -n $scan ]]; then
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" >/dev/null
+    if [[ $scan == route ]]; then
+        # Follow the player, not the printed instruction. Measure IDs in
+        # its event list start at zero, including any pickup. Do not map
+        # the IDs onto written rows unless every bar has its own box.
+        "$bin" -o "$tmp/play.mpos" "$tmp/draft.angka"
+        awk -F'"' '
+        NR == FNR { if (/^[|]/) bars++; next }
+        /<element id=/ { boxes++ }
+        /<event elid=/ {
+            if ($2 !~ /^[0-9]+$/ || $2 >= bars) bad = 1
+            order = order (order ? " " : "") ($2 + 1)
+        }
+        END {
+            if (bad || !order || boxes != bars) {
+                print "cannot match playback to written bars" > "/dev/stderr"
+                exit 2
+            }
+            print order
+        }' "$tmp/draft.angka" "$tmp/play.mpos"
+        exit
+    fi
     if [[ $scan == angka || $scan == jianpu ]]; then
         # Read written slots directly, including redundant dots. For
         # jianpu the lines belong to the duration of each note:

@@ -17,8 +17,8 @@ drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs|fine|phrases)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
@@ -221,7 +221,12 @@ exercise() {
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
         aligned=(profile=="parallel" || profile=="arcs" ? 2 : 1)
-        if (profile=="fine") {
+        if (profile=="coda") {
+            # One eight-syllable phrase per system. No divided word
+            # or slur may cross either end of the return path.
+            split("1 7 5 5 5 5 6 3", slots, " ")
+            for (j=3; j<=7; j++) extend[1,j]=pick("1 2 3 4")
+        } else if (profile=="fine") {
             plan(2,pick("666 756 675 567 747 657"),1)
             plan(5,pick("655 646 565 556 745 574"),1)
         } else if (profile!="hymnal") {
@@ -230,10 +235,12 @@ exercise() {
         }
         for (j=1; j<=8; j++) {
             if (j==1 || j==5) {
-                if (j==(profile=="fine" ? 1 : 5)) print "Refrein"
+                if (profile!="coda" && j==(profile=="fine" ? 1 : 5)) print "Refrein"
                 rows=(j==1 ? aligned : 1)
                 for (v=1; v<=rows; v++) align(j,v)
             }
+            if (profile=="coda" && j==3) print "Segno"
+            if (profile=="coda" && j==7) print "Coda"
             if (profile!="hymnal" && j>1 && j<8) row=sung(j)
             else {
                 a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
@@ -247,6 +254,11 @@ exercise() {
             if ((j==4 && profile!="fine") || j==7) sub(/]?$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=rows; v++) print lines[v,j]
+            if (profile=="coda") {
+                if (j==4) print "To Coda: " pick("Lanjut Ke Menuju") " Coda"
+                if (j==6) print "D.S. al Coda: " pick("Kembali Ulang") " dari tanda"
+                if (j==2 || j==4 || j==6) print "Break"
+            }
             if (phrased && (j==2 || j==6)) print "Break"
             if (profile=="fine" && j==4) print (phrased ? "Fine: " pick("Selesai Tamat Akhir") : "Fine")
             if (profile=="fine" && j==8) print (phrased ? "D.C. al Fine: " pick("Refrain Kembali Ulang") : "D.C. al Fine")
@@ -275,7 +287,7 @@ exercise() {
             print "Kredit " pick("Terj. Arr.") " " pick("A. D. R.") " " pick("Sari Rini Rani") ", " pick("1986 1968 1988")
         }
         print ""
-        if (profile~/^(hymnal|melisma|parallel|arcs|fine)$/) { hymnal(); exit }
+        if (profile~/^(hymnal|melisma|parallel|arcs|fine|coda)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")
@@ -349,6 +361,9 @@ for condition in clean glare curved small; do
             "$bin" -o "$base.mscz" "$input"
             "$bin" -o "$base.angka" "$base.mscz"
             cmp "$input" "$base.angka"
+            if [[ $profile == coda ]]; then
+                test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
+            fi
         fi
         n=$((n+1))
         "$bin" -o "$base.mscx" "$input"

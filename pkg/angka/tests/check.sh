@@ -329,6 +329,30 @@ test "$status" -eq 1
 grep -Fq 'by bar ✓✓✓✓✓✓✓×✓✓✓✓✓✓✓×' "$tmp/report"
 grep -Fq 'sign  <D.C. al Fine: Refrain> vs <D.C. al Fine: Kembali>' "$tmp/report"
 
+# A text change alone leaves the route intact. The same word on a
+# different return can send the singer to the pickup instead of the sign.
+for name in pulang labels; do
+    test "$("$proof" --route "$tmp/$name.angka")" = '1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 1 2 3 4 5 6 7 8'
+done
+cat > "$tmp/signs.angka" <<'EOF'
+do = d
+2 ketuk
+| 5 |
+Segno
+| 1 2 |
+To Coda: Ke Coda
+| 3 4 |
+D.S. al Coda: Kembali
+Break
+Coda
+| 1 |
+EOF
+test "$("$proof" --route "$tmp/signs.angka")" = '1 2 3 2 4'
+sed 's/^D\.S\./D.C./' "$tmp/signs.angka" > "$tmp/start.angka"
+test "$("$proof" --route "$tmp/start.angka")" = '1 2 3 1 2 4'
+if "$proof" --route "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+
 # A missing return invalidates the draft. Keep the other written bars
 # gradable and charge each missing sign to the bar before it.
 sed '/^Fine$/d; /^D\.C\. al Fine$/d' "$tmp/kembali.angka" > "$tmp/no-signs.angka"
