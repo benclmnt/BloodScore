@@ -319,6 +319,16 @@ for style in angka jianpu; do
 done
 
 "$proof" "$tmp/pagi.angka" "$tmp/pagi-read.angka" | grep -q 'bars 6/6, header exact, stanza lines 2/2'
+# Preserve the words on both signs, independently of their playback.
+grep -Fq '<sound dacapo="yes"/>' "$tmp/pulang.musicxml"
+grep -Fq '<sound fine="yes"/>' "$tmp/pulang.musicxml"
+sed 's/: Selesai/: Stop/;s/: Refrain/: Kembali/' "$tmp/pulang.angka" > "$tmp/labels.angka"
+status=0
+"$proof" "$tmp/pulang.angka" "$tmp/labels.angka" > "$tmp/report" || status=$?
+test "$status" -eq 1
+grep -Fq 'by bar ✓✓✓✓✓✓✓×✓✓✓✓✓✓✓×' "$tmp/report"
+grep -Fq 'sign  <D.C. al Fine: Refrain> vs <D.C. al Fine: Kembali>' "$tmp/report"
+
 # A missing return invalidates the draft. Keep the other written bars
 # gradable and charge each missing sign to the bar before it.
 sed '/^Fine$/d; /^D\.C\. al Fine$/d' "$tmp/kembali.angka" > "$tmp/no-signs.angka"

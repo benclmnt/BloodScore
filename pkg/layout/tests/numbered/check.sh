@@ -28,6 +28,9 @@ done
 hymn="$ROOT/pkg/angka/tests/melisma.angka"
 for ext in mscx musicxml; do
     "$BSCORE" -F -t -o "melisma.$ext" "$hymn"
+    "$BSCORE" -F -t -o "pulang.$ext" "$ROOT/pkg/angka/tests/pulang.angka"
+    mkdir "pulang-$ext"
+    printf ',{"in":"pulang.%s","out":"pulang-%s/score.mscx"}' "$ext" "$ext" >> jobs.json
     mkdir "from-$ext"
     printf ',{"in":"melisma.%s","out":"from-%s/score.mscx"}' "$ext" "$ext" >> jobs.json
 done
@@ -56,6 +59,17 @@ sed 's/_/*/g;s/ti \*/ti _/' expected > expected-xml
 "$BSCORE" --lyrics from-musicxml/score.mscx > actual-xml
 cmp expected-xml actual-xml
 echo "melisma passed"
+
+# The native return retains its playback route. The MusicXML reader
+# may import translated words as plain text. Check both printed signs.
+for src in pulang-{mscx,musicxml}/score.mscx; do
+    grep -Fq '<text>Selesai</text>' "$src"
+    grep -Fq '<text>Refrain</text>' "$src"
+done
+grep -Fq '<label>fine</label>' pulang-mscx/score.mscx
+grep -Fq '<jumpTo>start</jumpTo>' pulang-mscx/score.mscx
+grep -Fq '<playUntil>fine</playUntil>' pulang-mscx/score.mscx
+echo "printed returns passed"
 
 # changes has two later keys and two later meters. A combined heading
 # adds two paths on the key, a lone sign adds one on its own element.

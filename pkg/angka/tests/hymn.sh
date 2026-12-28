@@ -25,14 +25,14 @@ awk 'BEGIN { RS="\f" }
         sub(/ $/, "")
         print
     }' return.txt > pages
-refrain='3. Pujilah Selalu · Refrein Pujilah Tuhan selalu hati berseru Latihan vokal'
+refrain='3. Pujilah Selalu · Refrein Latihan vokal Pujilah Tuhan selalu hati berseru'
 cat > expected <<EOF
 $refrain
-3. Pujilah Selalu · Bait 1 Pagi hingga malam tiba kasihNya tak putus Latihan vokal
+3. Pujilah Selalu · Bait 1 Latihan vokal Pagi hingga malam tiba kasihNya tak putus
 $refrain
-3. Pujilah Selalu · Bait 2 Dalam suka dan dukaku Tuhan menjagaku Latihan vokal
+3. Pujilah Selalu · Bait 2 Latihan vokal Dalam suka dan dukaku Tuhan menjagaku
 $refrain
-3. Pujilah Selalu · Bait 3 Sampai akhir hidupku Ia tetap setia Latihan vokal
+3. Pujilah Selalu · Bait 3 Latihan vokal Sampai akhir hidupku Ia tetap setia
 $refrain
 EOF
 diff -u expected pages
@@ -116,4 +116,19 @@ sed 's/Ha-ri/Ha-ri-/' split.angka > unfinished.angka
 if "$bin" --hymn hymnal -o keep.pdf unfinished.angka 2>diagnostic; then exit 1; fi
 grep -q 'bar 1, verse 2.*unfinished word' diagnostic
 cmp words.pdf keep.pdf
+# Two stacked credits start at the key and meter, before the section
+# label. On a music slide the section name is already in the title.
+for layout in aligned hymnal slides; do
+    "$bin" --hymn "$layout" -o heading.pdf "$root/pkg/angka/tests/pulang.angka"
+    pdftotext -f 1 -l 1 -layout heading.pdf heading.txt
+    grep -Eq 'do = f +4 ketuk +Syair dan lagu untuk latihan' heading.txt
+    test "$(grep -c 'Aransemen untuk paduan suara' heading.txt)" -eq 1
+    if [[ $layout != slides ]]; then
+        awk '/Jalan Pulang/ { title=NR }
+             /do = f/ { key=NR }
+             /Aransemen/ { author=NR }
+             /Refrein/ { label=NR }
+             END { exit !(title && title < key && key < author && author < label) }' heading.txt
+    fi
+done
 echo 'hymn exports passed'

@@ -50,7 +50,27 @@ V    Burung kecil terbang
 | `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
 | `w1: Pa-gi *` | Align to three pitched attacks. The star skips a note. A slurred group takes one slot. Use `_` for an extra hold outside the slur. Join words on one note with `~`. Skip rests and tied continuations. A final `\|` checks the bar boundary. Use `w2:`, `w3:` and so on for later aligned verses in ascending order. |
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
-| `Fine`, `D.C. al Fine` | A refrain printed first: write `Fine` after the lyric rows of its last bar, then the verse, then `D.C. al Fine` after the lyric rows of the last bar to return to the start. `Refrein` may label the first bar. The score gets MuseScore's Fine marker and D.C. al Fine jump. In notasi angka, a double bar marks Fine unless the score specifies its own barline. |
+| `Kredit ...` | One line per credit before the music. The first appears to the right of the opening key and meter, with further lines underneath. A section label such as *Refrein* follows the heading. |
+| `Break` | Start a new system after the preceding bar. Write it on a separate line after the lyrics and any closing sign. A break before a later `Refrein` or after `Fine` is automatic. |
+
+### Printed words and returns
+
+Write the meaning first. To copy different printed words, add a colon and a space followed by the exact text. In [Jalan Pulang](../pkg/angka/tests/pulang.angka), `Fine: Selesai` ends the opening refrain. The last instruction, `D.C. al Fine: Refrain`, prints *Refrain* and sends the singer to the beginning. The same instructions without alternate words print *Fine* and *D.C. al Fine*. A double bar marks Fine in notasi angka unless the score specifies another barline.
+
+| Where to write it | Meaning |
+| --- | --- |
+| `Segno`, `Coda` before a bar | The return point and the start of the coda. Each defaults to its musical symbol. |
+| `Fine`, `To Coda` after the lyric rows | On the return, stop here or go to the coda. |
+| `D.C.`, `D.S.` after the last bar | Return to the beginning or the segno and sing to the end. |
+| `D.C. al Fine`, `D.S. al Fine` after the last bar | Return to the beginning or the segno and stop at Fine. |
+| `D.C. al Coda`, `D.S. al Coda` before the coda | Return to the beginning or the segno. At `To Coda`, continue at the bar marked `Coda` immediately after the jump. |
+| `Label A: Bait` before a bar, `Ulang A: Ulang dari A` after the last bar | Return to the named bar and sing through the end. The label defaults to *A*. |
+
+Use one return per hymn. Its destinations must be present. MSCX and MSCZ preserve MuseScore markers, jumps and their display text. MusicXML writes the instructions as words or symbols with playback directions. MuseScore 4.7.8 can read custom words as plain text and lose the jump on MusicXML import. Use MSCZ to keep the playback route.
+
+### Fitting phrases on the page
+
+Use `Break` to keep a printed system boundary or mark the end of a sung phrase. A long passage can still wrap to fit. The writer omits breaks already implied by Fine or a refrain. Blank lines have no effect. Without explicit breaks, the single numbered melody uses digit durations and lyric widths to balance systems between required breaks. Breaths, final rests, punctuation and repeats favour a break. Splitting a word or slur costs more. The last line may be shorter. The score retains only the requested and automatic section breaks.
 
 ### One syllable on several notes
 
@@ -66,7 +86,7 @@ w2: Pa-gi di si-ni
 
 Each verse can count one slot per slurred group or one per attack. Use the full count for a verse whose syllables break differently. The checker reports the count and shows the expanded placement, including `_` on held attacks. A slur can continue into the next bar. Start that row with the first new syllable, or write `w1: |` if every attack continues the group. An omitted verse row leaves that bar silent for the verse. Use `*` to skip a group.
 
-Numbered staves put the syllable under the first digit and space hyphens along the arc when the word continues. Whole words need only the arc. In [Pagi di Bukit](../pkg/angka/tests/hyphens.angka) there are no slurs, so write `Pa-_ gi` to sustain **Pa** through the second note. In `A-wan _ pun`, **wan** ends the word. Neither row prints a baseline extender. The score keeps the duration for standard notation.
+Numbered staves put the syllable under the first digit and center one hyphen in the gap when the word continues. Hyphens repeat only across wide gaps, at a distance of up to 24 staff spaces by default. Whole words need only the arc. In [Pagi di Bukit](../pkg/angka/tests/hyphens.angka) there are no slurs, so write `Pa-_ gi` to sustain **Pa** through the second note. In `A-wan _ pun`, **wan** ends the word. Neither row prints a baseline extender. The score keeps the duration for standard notation.
 
 Use MSCZ or MSCX to keep all holds when opening a hymn in MuseScore Studio 4.7.8. MusicXML export includes `<extend/>` on held syllables. [MuseScore’s MusicXML reader](https://github.com/musescore/MuseScore/blob/v4.7.8/src/importexport/musicxml/internal/import/importmusicxmlpass2.cpp#L8293-L8297) preserves syllable placement but only imports extenders for one-syllable words and final syllables.
 

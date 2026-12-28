@@ -177,9 +177,17 @@ original {
     }
     next
 }
-/^Refrein$/ { refrain[file] = $0; next }
-# Fine and the closing jump belong to the bar they follow.
-/^(Fine|D[.]C[.] al Fine)$/ && bars[file] { sign[file,bars[file]] = $0; next }
+# Opening labels belong to the bar ahead. A return, stop or requested
+# system break belongs to the previous bar, including its printed text.
+/^(Refrein|Segno|Coda|Label .+)(: .*)?$/ {
+    refrain[file] = (refrain[file] ? refrain[file] " / " : "") $0
+    next
+}
+/^(Break|Fine|To Coda|D[.][CS][.]( al (Fine|Coda))?|Ulang .+)(: .*)?$/ && bars[file] {
+    b = bars[file]
+    sign[file,b] = (sign[file,b] ? sign[file,b] " / " : "") $0
+    next
+}
 /^[|]/ {
     b = ++bars[file]
     if (status && index($0, "?")) obscured[b] = 1
