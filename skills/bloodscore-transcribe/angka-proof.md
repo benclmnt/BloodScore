@@ -230,6 +230,8 @@ For a separate scan, record the punctuation on the photo by bar, verse and writt
 
 When the stops look alike, [compare crops](#comparing-small-marks) of the last syllable in several bars. Center between the two verses if both fit. After *rang*, check how far the mark drops toward the bottom of the **g**. A comma can look like a period in both verses on a curved page. On small print, a stray pixel below a period can look like a comma even at high zoom. Ask for a closer shot before clearing the flag. Check the **first** syllables again too: *Bu-mi da-mai,* and *Ka-mi da-mai.* can swap places even when the stops are right.
 
+If all the letters have vertical streaks, check **whether there is ink after the word** before deciding whether it has a tail. Read *lu*, *lu.* and *lu,* separately on each baseline. Compare the smear below the last **u** with the smear below the mark. Enlarging the same shot can make a period look more like a comma. If in doubt, ask for a steady close-up showing both rows and the digit above them. Don't add a stop just because the other verse has one.
+
 A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
 
 ## Credits and stanza endings

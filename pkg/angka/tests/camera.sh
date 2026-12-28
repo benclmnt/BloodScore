@@ -21,10 +21,11 @@ decks='mixed|varied'
 ones='high-one|low-one'
 sections="split|$ones"
 triple="$sections|low-pairs"
-singles="pickup|$triple"
+singles="pickup|$triple|sparse-stops"
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-four_attacks='echoes|endings|elisions|punctuation'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$four_attacks"
+deck_four='echoes|endings|elisions|punctuation'
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$deck_four"
+four_attacks="$deck_four|low-pairs|sparse-stops"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|$singles)$ ]]; then
@@ -64,7 +65,7 @@ fi
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
     awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" \
-        -v four="^($four_attacks|low-pairs)$" -v divided="^($sections)$" -v ones="^($ones)$" '
+        -v four="^($four_attacks)$" -v divided="^($sections)$" -v ones="^($ones)$" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -231,6 +232,13 @@ exercise() {
         if (k==2) return left " " pair " " right
         return left " " right " " pair
     }
+    function ending(    mark) {
+        if (profile=="endings") return pick(", .")
+        if (profile!="sparse-stops") return pick(", . ! ?")
+        # A speck on the baseline could be a period or just paper.
+        mark=pick(", . -")
+        return mark=="-" ? "" : mark
+    }
     # Almost identical rows. Read the differing syllable even when
     # both verses have the same joins and punctuation. The refrain
     # prints just one of the two alternatives. A zero can shift the
@@ -251,16 +259,16 @@ exercise() {
         v=pick("0 1")
         # In endings, compare the same final syllable on two baselines.
         # A comma and a period fit the same space. Either can repeat.
-        stop=pick(profile=="endings" ? ", ." : ", . ! ?")
+        stop=ending()
         print "w1: " phrases[k+v] stop
-        if (profile=="endings" && j<=4) stop=pick(", .")
+        if (j<=4 && (profile=="endings" || profile=="sparse-stops")) stop=ending()
         if (j<=4) print "w2: " phrases[k+1-v] stop
     }
     # Four attacks. Compare almost identical verses, vary which two
     # words share a note, or vary written stops independently of breaths.
     function four_attacks(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p,stops,echoes) {
         stops=(profile=="punctuation")
-        echoes=(profile=="echoes" || profile=="endings" || profile=="low-pairs")
+        echoes=(!stops && profile!="elisions")
         if (echoes) n=split("A-wan la-lu|A-ngin la-lu|Bu-lan te-rang|Ja-lan te-rang|" \
             "Bu-mi da-mai|Ka-mi da-mai|Ha-ri i-ni|Ha-ti i-ni|" \
             "Ku ber-nya-nyi|Kau ber-nya-nyi|Di ta-man-ku|Di ta-nah-ku",phrases,/[|]/)
@@ -699,7 +707,7 @@ for condition in clean glare curved small; do
         if [[ -z $drafts ]]; then
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile =~ ^($four_attacks|two-slurs|$triple)$ ]]; then
+            elif [[ $profile =~ ^($four_attacks|two-slurs|$sections)$ ]]; then
                 # Check words and placement on readback. For two slurs,
                 # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"
