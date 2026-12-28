@@ -53,7 +53,10 @@ static bool same(struct snd_seq_addr a, struct snd_seq_addr b) {
 }
 
 // The saved port wins, then the current keyboard, then the first one.
-static void keyboards(void) {
+// ALSA can reuse an address before we read PORT_EXIT. Honor that removal
+// even if the replacement is already visible. This releases held keys and
+// lets PORT_START create a new subscription at the same address.
+static void keyboards(const struct snd_seq_addr *removed) {
     devices[0] = MSG_DEVICES;
     pending = 1;
     if (seq < 0) return;
@@ -64,6 +67,7 @@ static void keyboards(void) {
         if (client.client == input.dest.client) continue;
         struct snd_seq_port_info port = {.addr = {client.client, 255}};
         while (ioctl(seq, SNDRV_SEQ_IOCTL_QUERY_NEXT_PORT, &port) == 0) {
+            if (removed && same(port.addr, *removed)) continue;
             unsigned need = SNDRV_SEQ_PORT_CAP_READ | SNDRV_SEQ_PORT_CAP_SUBS_READ;
             if ((port.capability & need) != need || (port.capability & SNDRV_SEQ_PORT_CAP_NO_EXPORT)) continue;
             char id[16], row[96];
@@ -92,7 +96,7 @@ void studio_midi(uint64_t on, const uint8_t *device, uint64_t len) {
     if (len) memcpy(wanted, device, len);
     wanted[len] = 0;
     enabled = on && strcmp(wanted, "none");
-    keyboards();
+    keyboards(NULL);
     studio_host_wake();
 }
 
@@ -126,7 +130,7 @@ int32_t studio_host_start(void) {
             ioctl(seq, SNDRV_SEQ_IOCTL_SUBSCRIBE_PORT, &changes);
         }
     }
-    keyboards();
+    keyboards(NULL);
     studio_host_wake();
     return events;
 }
@@ -187,7 +191,8 @@ uint64_t studio_host_next(uint8_t *out, uint64_t cap) {
         if (len > end - pos) { pos = end; continue; }
         pos += len;
         if (e.source.client == SNDRV_SEQ_CLIENT_SYSTEM) {
-            if (e.type >= SNDRV_SEQ_EVENT_PORT_START && e.type <= SNDRV_SEQ_EVENT_PORT_CHANGE) keyboards();
+            if (e.type == SNDRV_SEQ_EVENT_PORT_EXIT) keyboards(&e.data.addr);
+            else if (e.type == SNDRV_SEQ_EVENT_PORT_START || e.type == SNDRV_SEQ_EVENT_PORT_CHANGE) keyboards(NULL);
             continue;
         }
         size_t n = midi_message(&e, batch + pos - len, len, out, cap);

@@ -84,8 +84,13 @@ MS, including its bold face. Supply the exact files locally in
 ### Studio status
 
 * The Linux host watches an eventfd and the ALSA sequencer with epoll.
-  Check hotplug, input selection, note release, pedal and machine control
-  on a keyboard. The PCM adapter needs a free ALSA playback device with
+  Select the keyboard explicitly if Midi Through appears first. On a
+  disposable score, hold a note and unplug the keyboard. The note should
+  stop. Reconnect and hold another note. Open a file dialog, unplug and
+  reconnect before cancelling the dialog, then play a different note. It
+  should start a new chord even if ALSA reused the keyboard's address.
+  Also check the pedal and machine control.
+  The PCM adapter needs a free ALSA playback device with
   stereo 48 kHz S16_LE. Test start, seek, stop, underrun and device removal.
   A desktop sound server can hold the device exclusively. MIDI output
   and shared audio through PipeWire are outstanding.
