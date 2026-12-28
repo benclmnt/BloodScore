@@ -115,6 +115,16 @@ Refrein
 if "$bin" --hymn slides -o keep.pdf cut.angka 2>diagnostic; then exit 1; fi
 grep -q 'crosses into Refrein.*--hymn hymnal' diagnostic
 cmp words.pdf keep.pdf
+# Move the opening repeat of Cahaya Pagi back one bar. The closing
+# repeat on the refrain slide would now point at the wrong syllable.
+sed 's/^|: /| /;s/^| 3 /|: 3 /' "$pagi" > repeat.angka
+for order in 1 R '1 R'; do
+    if "$bin" --hymn slides --order "$order" -o keep.pdf repeat.angka 2>diagnostic; then exit 1; fi
+    grep -q 'repeat crosses into Refrein.*--hymn hymnal' diagnostic
+    cmp words.pdf keep.pdf
+done
+"$bin" --hymn hymnal -o repeat.pdf repeat.angka
+"$bin" --hymn words --order '1 R' -o words-only.pdf repeat.angka
 for layout in aligned slides; do
     if "$bin" --hymn "$layout" -o keep.pdf "$pagi" 2>diagnostic; then exit 1; fi
     grep -q 'align' diagnostic

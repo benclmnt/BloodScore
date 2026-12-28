@@ -95,6 +95,8 @@ pkg/angka/tests/proof.sh --route hymn.angka
 
 At a repeat, look for two vertically aligned dots beside the double bar. Dots on the right start the **next** bar with `|:`. Dots on the left end the **preceding** bar with `:|`. If glare obscures them, mark the proposed barline `|:?`, `:|?` or `|?` until you can verify it. Keep the question mark attached. In `|:? 1 2 |` both digits are clear. The flag blocks export and the route check but preserves the lyric check. A breath above the line belongs to the previous note or rest even at a repeat start.
 
+Check where each closing repeat sends the singer. A new system or a *Refrein* label does not start a repeat. In `| 1 2 |`, `|: 3 4 |`, *Refrein*, `| 5 6 :|`, `| 7 1 |` the route is `1 2 3 2 3 4`. Look for the right-hand repeat dots in the preceding system, not just at the start of the refrain. If a repeat crosses this boundary, keep the music together with `--hymn hymnal` rather than moving the repeat dots to fit a slide.
+
 For example, a pickup, a bar starting at the segno and ending at *Ke Coda*, a bar ending at *Kembali*, then a coda can give `1 2 3 2 4`. Write `Segno` before bar 2, `To Coda: Ke Coda` after it, `D.S. al Coda: Kembali` after bar 3 and `Coda` before bar 4. With `D.C. al Coda: Kembali` the same printed word sends the singer back through the pickup: `1 2 3 1 2 4`. An identical picture cannot settle this difference. If the return point is unclear, ask before choosing it.
 
 A named destination uses `Label A` before the target bar and `Ulang A: Ulang dari A` after the return bar. A translated stop can be `Fine: Selesai`. Keep the printed words after the colon.
