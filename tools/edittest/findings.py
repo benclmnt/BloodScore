@@ -103,17 +103,20 @@ class Finding:
         return title, labels, "\n\n".join(body) + "\n"
 
 
-def edit_finding(folder):
+def edit_finding(folder, *, local=False):
     lines = (folder / "report.txt").read_text().splitlines()
     key, detail = lines[:2]
     if lines[-2] != "verified true":
         return None
     # Byte differences can be layout, and a declined edit may be correct.
-    # Leave both in the batch report for inspection.
-    if detail.startswith(("save-load-save", "selection refused", "missing contract", "source MIDI")):
-        return None
-    if not re.search(r"\b(lost|added|invalid measure|bytes|changed score|display-only)\b|^(edit|reopen) rest score |^selection (MIDI|key|meter|duration|bar|staff count)", detail):
-        return None
+    # Keep verified replays locally even when a check (such as a tie
+    # pitch mismatch) isn't classified for public issue filing.
+    category = "DATA LOSS"
+    if detail.startswith(("save-load-save", "selection refused", "missing contract", "source MIDI")) or not re.search(
+            r"\b(lost|added|invalid measure|bytes|changed score|display-only)\b|^(edit|reopen) rest score |^selection (MIDI|key|meter|duration|bar|staff count)", detail):
+        if not local:
+            return None
+        category = "REPLAY"
     action = key.split()[0]
     owner = 2 if detail.startswith(("reopen ", "selection ")) else 8
     if action in ("proof-word", "proof-correction"):
@@ -126,11 +129,11 @@ def edit_finding(folder):
     if not score.is_file() or not script.is_file():
         return None
     message = detail if detail.startswith(action + " ") else f"{action} — {detail}"
-    return Finding(owner, "DATA LOSS", key, message, source, score, script)
+    return Finding(owner, category, key, message, source, score, script)
 
 
 def checked_regression(folder):
-    item = edit_finding(folder)
+    item = edit_finding(folder, local=True)
     if not item or item.regression_key() != folder.name:
         raise ValueError(f"Incomplete or changed edit regression: {folder}")
     return item
@@ -145,8 +148,10 @@ class Reports:
     def add(self, finding):
         if not finding:
             return
-        if self.regressions and finding.category == "DATA LOSS":
+        if self.regressions and finding.category in ("DATA LOSS", "REPLAY"):
             finding.keep(self.regressions)
+        if finding.category == "REPLAY":
+            return
         key = finding.fingerprint()
         if key in self.seen:
             return

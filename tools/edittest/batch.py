@@ -205,7 +205,7 @@ def watch(args, deadline, timeout, reports, case=None, score=None, midi=None):
                     elif line.startswith("STEP "):
                         steps.append(line[5:])
                     elif case and line == f"REPRO {case}":
-                        reports.add(edit_finding(OUT / case))
+                        reports.add(edit_finding(OUT / case, local=reports.regressions is not None))
                     elif line.startswith(("DONE ", "SKIP ")):
                         case = None
             status = child.wait()

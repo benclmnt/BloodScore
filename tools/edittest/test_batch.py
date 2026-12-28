@@ -504,6 +504,15 @@ fn next() { pick(ix.to_u16()) }
             with self.assertRaisesRegex(ValueError, "changed edit regression"):
                 batch.main()
 
+    def test_local_contract_checks_do_not_require_an_issue_classifier(self):
+        root = batch.OUT / "regressions"
+        reports = Reports(file=True, regressions=root)
+        for detail in ["reopen Tie pitch 74 -> 76", "save-load-save bytes <size>16</size> ->"]:
+            self.assertIsNone(self.finding(detail))
+            reports.add(edit_finding(self.case, local=True))
+        self.assertEqual(len(list(root.iterdir())), 2)
+        self.assertFalse(self.issues())
+
     def test_local_cases_distinguish_scripts_even_when_issue_keys_match(self):
         root = batch.OUT / "regressions"
         reports = Reports(regressions=root)

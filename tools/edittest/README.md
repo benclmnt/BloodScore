@@ -730,7 +730,7 @@ the corresponding span in the master and its part after deletion or
 a triplet, undo, redo and archive reopen.
 
 Nightly edit batches use `--local-regressions`. As soon as the driver
-verifies a data-loss or contract finding, the runner copies its reduced
+verifies an edit failure, even one not classified for issue filing, the runner copies its reduced
 score, script and report to `out/edittest/regressions/`, independently of
 the reusable seed directory. Publication is atomic and the runner checks
 the saved case immediately. Identical cases share a directory; different
