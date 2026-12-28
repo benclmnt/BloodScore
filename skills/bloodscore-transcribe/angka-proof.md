@@ -152,6 +152,8 @@ A rest can push the hyphen across a barline. For `| … 3 | 0 3 [.3^] 0' |` with
 
 Check a hyphen over a blank column against the **preceding** syllable. Under four digits, `me-na-_ ri` gives `1-2-4`, while `me-na _ ri` gives `1-2,4`. Both put the syllables in the same places. This scan cannot distinguish a skip from a hold, a slur from a tie, or a wrong letter. Check the arcs, words and breaths separately.
 
+When the first two syllables of a row look shifted after a slur, check the next blank too. Under `| [3)1^] [2^~2^] [54] [2^~2^'] |` the row `kar di ha-la-man.` puts *kar* under the high 1 and *di* under the first high 2. If *kar* is under 3 and *di* under the high 1 instead, the verse sings through the slur and leaves the first high 2 blank. Try `kar di _ ha-la-man.` and ask whether the blank means a hold or a skip. Both versions pass the syllable count.
+
 When only one of two verses sings new syllables for a whole bar, trace its baseline from a nearby column where **both** verses have words. On a tilted page, the lower row on the left can look level with the upper row on the right. For example, in a full bar under a long slur, swapping `w1: |` and `w2: Da-un ma-in` still passes the slot check. Compare the height of *Da* relative to the nearest syllables on both sides in the proof.
 
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
@@ -162,7 +164,7 @@ Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5
 
 ### Blank lyric columns
 
-On a complete reading, run `pkg/angka/tests/proof.sh --blanks hymn.angka`. It lists proposed holds (`_`) and skips (`*`) where no slur from a preceding digit explains the blank. The numbers are written digit positions, as in `--positions`. For example, `3 w1:2_,5_ w2:2*` means check the second digit of bar 3 in **both** verses and its fifth digit in verse 1. Check the preceding syllable even when it's in another bar. The report omits missing rows, tied continuations, zeros and digits inside a slur after its start. Check the arcs and verse inventory separately.
+On a complete reading, run `pkg/angka/tests/proof.sh --blanks hymn.angka`. It lists proposed holds (`_`) and skips (`*`) where no slur from a preceding digit explains the blank. The numbers are written digit positions, as in `--positions`. For example, `3 w1:2_,5_ w2:2*` means check the second digit of bar 3 in **both** verses and its fifth digit in verse 1. Check the preceding syllable even when it's in another bar. The report omits missing rows, tied continuations, zeros and digits inside a slur after its start. It includes a written row of skips such as `w2: * *` even before verse 2 starts. Check the arcs and verse inventory separately.
 
 A sharper image cannot settle a distinction the page doesn't print. For example, in `| … 3~ | 3 4 [7_[47]] 0 |` the first 3 after the barline continues the tie. If the 4 has no syllable and *Da* starts under the low 7, `w1: _ Da-un la` and `w1: * Da-un la` can produce identical pages. Keep `w1?:` and ask whether the singer holds the preceding syllable on 4 or skips that note. Two verses with identical blank columns can have different answers.
 

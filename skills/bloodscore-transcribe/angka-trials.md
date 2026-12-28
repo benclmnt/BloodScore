@@ -103,7 +103,15 @@ Give the reader only the photo. Keep each first reading and the corrected readin
 
 ## Grading
 
-From the repository root, score each frozen draft against the original. For example, if bar 2 was unclear on the first pass, run
+Score each frozen draft against the original **after** the review. For a complete draft based on the photo alone, run from the repository root:
+
+```sh
+pkg/angka/tests/proof.sh --photo key.angka corrected.angka
+```
+
+This runs `--blanks` and `--unison` on the draft and withholds each affected bar, even for an exact guess. An arc across a barline withholds both bars. For example, `confirm arc tie 2:5 3:1` asks about the last digit of bar 2 and the first of bar 3. A blank lyric column in bar 2 won't cost that bar twice. Append any other uncertain bar numbers. The scans require a complete, importable draft. Never remove flags just to get a score.
+
+For a draft with gaps, list any additional ambiguous bars by hand. For a separate count of **tentative** matches, omit `--photo`. For example, if bar 2 was unclear on the first pass, run
 
 ```sh
 pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka first.angka 2

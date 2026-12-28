@@ -4,14 +4,17 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
+    echo '       proof.sh --photo key complete-draft [uncertain-bar ...]' >&2
     echo '       proof.sh --marks|--arcs|--unison|--positions|--blanks|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
 readings=0
+photo=0
 scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
+    --photo) photo=1; shift ;;
     --marks|--arcs|--unison|--positions|--blanks|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
@@ -204,6 +207,13 @@ cp "$1" "$tmp/first.angka"
 cp "$2" "$tmp/second.angka"
 key="$tmp/key.angka"
 readback="$tmp/read.angka"
+# With only the photo as evidence, withhold ambiguous bars even if
+# they happen to match the key. Scan the original draft, not a rewrite
+# that may omit explicit skips. Neither scan can grade a partial page.
+if (( photo )); then
+    "$0" --blanks "$tmp/second.angka"
+    "$0" --unison "$tmp/second.angka"
+fi > "$tmp/confirm"
 # Never treat a rejected answer key as a source of correct bars. Two
 # independent readings can both have gaps, including in the same beat.
 status=0
@@ -261,6 +271,17 @@ BEGIN {
     if (status) print "draft failed to import, comparing written rows only"
     n = split(uncertain, list, " ")
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
+}
+!file {
+    if ($1 == "tie" || $1 == "slur") {
+        # Both ends need confirmation when an arc crosses a barline.
+        obscured[$2+0] = obscured[$3+0] = 1
+        print "confirm arc", $0
+    } else {
+        obscured[$1] = 1
+        print "confirm blanks in bar", $0
+    }
+    next
 }
 { sub(/\r$/, "") }
 original {
@@ -407,5 +428,5 @@ END {
     printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, total, pending ? "unverified" : (same ? "exact" : "differs"), matched, stanzas_total
     if (status) exit status
     exit !(same && exact+0 == bars[1] && bars[1] == bars[2] && matched+0 == lines[1]+0 && lines[1]+0 == lines[2]+0)
-}' file=1 original=1 "$tmp/first.angka" original=0 "$key" \
+}' "$tmp/confirm" file=1 original=1 "$tmp/first.angka" original=0 "$key" \
    file=2 original=1 "$tmp/second.angka" original=0 "$readback"

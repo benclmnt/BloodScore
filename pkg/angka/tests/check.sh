@@ -403,6 +403,39 @@ printf '1 w1:1*,2*\n2 w3:1*,2*\n3 w3:1*\n' > "$tmp/expected"
 "$proof" --blanks "$tmp/lead.angka" > "$tmp/report"
 diff -u "$tmp/expected" "$tmp/report"
 
+# A matching guess is not a verified reading. Withhold both bars of
+# a repeated pitch, but not a pair with a new syllable in verse 2.
+cat > "$tmp/photo.angka" <<'EOF'
+do = c
+2 ketuk
+| (1 1) |
+w1: Pa
+w2: Pa-gi
+| 2 3~ |
+w1: gi _
+| 3 4 |
+w1: Da
+| (5 5) |
+w1: un
+| 0 0 |
+EOF
+"$proof" "$tmp/photo.angka" "$tmp/photo.angka" > "$tmp/report"
+grep -Fq 'bars 5/5' "$tmp/report"
+if "$proof" --photo "$tmp/photo.angka" "$tmp/photo.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq 'confirm blanks in bar 2 w1:2_' "$tmp/report"
+grep -Fxq 'confirm arc tie 2:2 3:1' "$tmp/report"
+grep -Fxq 'confirm arc slur 4:1 4:2' "$tmp/report"
+grep -Fxq 'by bar ✓???✓' "$tmp/report"
+# The scans use the draft, not the key. An extra uncertain bar is
+# counted only once, and a failed scan must not produce a score.
+grep -v '^w[13]: [*]' "$tmp/lead.angka" > "$tmp/sung.angka"
+if "$proof" --photo "$tmp/sung.angka" "$tmp/lead.angka" 3 4 > "$tmp/report"; then exit 1; fi
+grep -Fxq 'by bar ????' "$tmp/report"
+if "$proof" --photo "$tmp/photo.angka" "$tmp/hidden.angka" > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+"$proof" --photo "$tmp/lead.angka" "$tmp/sung.angka" > "$tmp/report"
+grep -Fq 'bars 4/4' "$tmp/report"
+
 # Identical digits and syllable counts can hide a shifted attack.
 cat > "$tmp/rhythm.angka" <<'EOF'
 do = c
