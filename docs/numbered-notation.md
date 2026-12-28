@@ -83,7 +83,7 @@ Use one return per hymn. Its destinations must be present. MSCX and MSCZ preserv
 
 ### Fitting phrases on the page
 
-Use `Break` to keep a printed system boundary or mark the end of a sung phrase. A long passage can still wrap to fit. The writer omits breaks already implied by Fine or a refrain. Blank lines have no effect. Without explicit breaks, the single numbered melody uses digit durations and lyric widths to balance systems between required breaks. Breaths, final rests, punctuation and repeats favour a break. Splitting a word or slur costs more. The last line may be shorter. The score retains only the requested and automatic section breaks.
+Use `Break` to keep a printed system boundary or mark the end of a sung phrase. A long passage can still wrap to fit. The writer omits breaks already implied by Fine or a refrain. Blank lines have no effect. Without explicit breaks, the single numbered melody uses digit durations and lyric widths to balance systems between required breaks. Breaths, final rests, punctuation and repeats favour a break. Splitting a word or slur costs more. A final phrase at least as long in musical time as the preceding line fills the width even if its syllables are short. A shorter ending can leave room on the right. The score retains only the requested and automatic section breaks.
 
 ### One syllable on several notes
 
