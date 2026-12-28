@@ -216,6 +216,10 @@ relaxed() {
         cmp -s <(LC_ALL=C grep ' class="' "$r" | LC_ALL=C sort) <(LC_ALL=C grep ' class="' "$c" | LC_ALL=C sort) || return 1
         cmp -s <(LC_ALL=C sed '/ class="/s/.*/@drawn@/' "$r") <(LC_ALL=C sed '/ class="/s/.*/@drawn@/' "$c") || return 1
       done <<< "$4" ;;
+    innerbeams)    # MusicXML: which beams after the first break at a note (its <beam number="2"> and up) may differ
+      while IFS= read -r r; do c="$CUR/$(basename "$r")"; [ -f "$c" ] || return 1
+        cmp -s <(norm "$r" | sed -E '/^ *<beam number="[2-9]"/d') <(norm "$c" | sed -E '/^ *<beam number="[2-9]"/d') || return 1
+      done <<< "$4" ;;
     anyrun)
       for k in $(seq 1 $RUNS); do
         d="$REF/.runs/$2/$k"

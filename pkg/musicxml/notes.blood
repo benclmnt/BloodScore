@@ -154,20 +154,25 @@ priv fn add_grace_after(mut s: ms_score.Score, chord: ms_score.ItemId, grace: ms
     s.add_grace(chord, grace, true)
 }
 
-test "grace-9: a pending group across a backup adopts the receiving chord's voice" {
+test "graces before a backup end their voice; with no note before them they go to the next, of whatever voice" {
     let pitch = "<pitch><step>C</step><octave>4</octave></pitch>"
     let first = "<note>$pitch<duration>1</duration><voice>1</voice><type>quarter</type></note>"
     let grace = "<note><grace/>$pitch<voice>1</voice><type>eighth</type></note>"
     let last = "<note>$pitch<duration>1</duration><voice>2</voice><type>quarter</type></note>"
-    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$first$grace<backup><duration>1</duration></backup>$last</measure></part></score-partwise>")?
-    let chord = s.el(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), 1)
-    let group = s.graces(chord, false)
-    assert group.len() == 1 && s.track(group[0]) == 1 && s.track(s.first_child(group[0])) == 1
+    let back = "<backup><duration>1</duration></backup>"
+    let cases: [(str, u64, bool); 2] = [("$first$grace$back$last", 0, true), ("$grace$last$back$first", 1, false)]
+    for (notes, voice, after) in cases {
+        let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$notes</measure></part></score-partwise>")?
+        let chord = s.el(s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST), voice)
+        let group = s.graces(chord, after)
+        assert group.len() == 1 && s.track(group[0]) == voice && s.track(s.first_child(group[0])) == voice
+    }
 }
 
 // computeBeamMode: a new secondary or tertiary beam does not interrupt
 // the beam above it. Levels are numbered, not necessarily in source order.
-priv fn read_beams(d: Document, node: u64) -> (ms_score.BeamMode, u64) {
+// `lines` is how many the chord before has.
+priv fn read_beams(d: Document, node: u64, lines: i32) -> (ms_score.BeamMode, u64) {
     let last: u64 = 0
     let primary: u64 = 0
     let secondary: u64 = 0
@@ -188,6 +193,8 @@ priv fn read_beams(d: Document, node: u64) -> (ms_score.BeamMode, u64) {
         "end" => .End
         "continue" => match d.text(secondary) {
             "begin" => .Begin16
+            // A short line of its own though the chord before has as many is broken off too.
+            "forward hook" | "backward hook" if lines > 1 => .Begin16
             "continue" if d.text(tertiary) == "begin" => .Begin32
             _ => .Mid
         }
@@ -203,12 +210,14 @@ priv struct BeamRun {
     beam: u64 = 0
     direction: ms_score.DirectionV = .Auto
     members: Vec<(ms_score.ItemId, ms_score.BeamMode)> = []
+    /// Beams of the last member; none at a rest.
+    lines: i32 = 0
 }
 
 priv fn import_beam(mut s: ms_score.Score, mut run: BeamRun, chord: ms_score.ItemId, d: Document, node: u64) {
     let row = s.at(chord)
     let rest = s.kind(chord) is .Rest
-    let (mode, beam): (ms_score.BeamMode, u64) = if rest { (.Mid, 0) } else { read_beams(d, node) }
+    let (mode, beam): (ms_score.BeamMode, u64) = if rest { (.Mid, 0) } else { read_beams(d, node, run.lines) }
     if mode is .Begin | .Auto { run.members.clear() }
     if mode is .Begin {
         run.beam = beam
@@ -240,6 +249,7 @@ priv fn import_beam(mut s: ms_score.Score, mut run: BeamRun, chord: ms_score.Ite
     } else {
         s.chord_rests[row].beam_mode = .None
         run.members.push((chord, mode))
+        run.lines = if rest { 0 } else { s.chord_rests[row].ty.hooks() }
     }
 }
 
@@ -290,17 +300,18 @@ priv fn write_markings(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, ct
     let cr = s.chord_rest(id)
     if first {
         for level in 1..=cr.ty.hooks() {
-            let before = ctx.previous >= level
-            let after = ctx.following >= level
-            let beam = if (!before && after) || breaks_beam(cr.beam_mode, level) { "begin" }
-                else if !before && !after {
-                    if ctx.following > 0 { "forward hook" } else if ctx.previous > 0 { "backward hook" } else { "" }
-                } else if !after || breaks_beam(ctx.next_mode, level) { "end" } else { "continue" }
+            // As drawn: MuseScore only looks at breaks the user has set, and never ends a line it starts again on
+            // the next chord (musescore/MuseScore#33513).
+            let bit: u8 = 1 << (level - 1).to_u8()
+            let before = ctx.previous >= level && ctx.breaks & bit == 0
+            let after = ctx.following >= level && ctx.next_breaks & bit == 0
+            let beam = if before && after { "continue" } else if after { "begin" } else if before { "end" }
+                else if ctx.following > 0 { "forward hook" } else if ctx.previous > 0 { "backward hook" } else { "" }
             if !beam.is_empty() {
                 opening(mut w, "beam")
                 integer_attribute(mut w, "number", level.to_i64())
                 if beam == "begin" {
-                    if ctx.growth.abs() > 0.1 { attribute(mut w, "fan", if ctx.growth > 0.0 { "accel" } else { "rit" }) }
+                    if ctx.previous < level && ctx.growth.abs() > 0.1 { attribute(mut w, "fan", if ctx.growth > 0.0 { "accel" } else { "rit" }) }
                     write_color(mut w, ctx.beam_color)
                 }
                 keyword(mut w, "beam", beam)
@@ -380,10 +391,6 @@ priv fn write_markings(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, ct
         line = s.spanner(line).next_back
     }
     close_notations(mut state, mut w)
-}
-
-priv fn breaks_beam(mode: ms_score.BeamMode, level: i32) -> bool {
-    (mode is .Begin16 && level > 1) || (mode is .Begin32 && level > 2)
 }
 
 /// `owner` is a note of the chord or rest `cr_id`, or that rest.
@@ -473,7 +480,8 @@ priv struct NoteContext {
     end_tuplet: bool = false
     previous: i32 = 0
     following: i32 = 0
-    next_mode: ms_score.BeamMode = .Auto
+    breaks: u8 = 0
+    next_breaks: u8 = 0
     growth: f64 = 0.0
     beam_color: ms_score.Color = ms_score.BLACK
     direction: ms_score.DirectionV = .Auto
@@ -849,9 +857,9 @@ test "beams-15: the last level of the opening note sets or clears feathering and
 
 test "beam levels follow number, not document order" {
     let a = parse_document("<note><beam number='2'>begin</beam><beam>continue</beam></note>")?
-    assert read_beams(a, 1).0 is .Begin16
+    assert read_beams(a, 1, 0).0 is .Begin16
     let b = parse_document("<note><beam number='3'>begin</beam><beam>continue</beam><beam number='2'>continue</beam></note>")?
-    assert read_beams(b, 1).0 is .Begin32
+    assert read_beams(b, 1, 0).0 is .Begin32
 }
 
 test "missing beam information permits automatic grouping; explicit support suppresses it" {
@@ -924,4 +932,27 @@ test "testDivisionsDuration: minimal integral units for mixed denominators" {
     let w = Writer {}
     write_move(mut w, ms_score.Fraction.new(1, 4), ms_score.Fraction.new(1, 12), div)
     assert w.buf.to_str()? == "<backup>\n  <duration>8</duration>\n  </backup>\n"
+}
+
+/// The texts of the beams of each note.
+fn beam_texts(xml: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for note in xml.split("<note")[1..] {
+        let texts: Vec<str> = []
+        for beam in note.split("<beam number=")[1..] { texts.push(beam.split(">")[1].split("<")[0].clone()) }
+        out.push(std.text.join(texts, " "))
+    }
+    out
+}
+
+test "beams break where they are drawn broken, and are read so" {
+    let short = "<Chord><durationType>32nd</durationType><Note><pitch>71</pitch><tpc>19</tpc></Note></Chord>"
+    let bar = std.text.join([short.clone() for _ in 0..32], "")
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$bar</voice></Measure></Staff></Score></museScore>")?
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    let beams = beam_texts(xml)
+    // As drawn in 4/4: the inner beams break after each eighth.
+    assert beams[0..5] == ["begin begin begin", "continue continue continue", "continue continue continue", "continue end end", "continue begin begin"]
+    let again = decode(xml)?
+    assert beam_texts(std.text.from_utf8(encode(again, ExportOptions { debug: true })?)?) == beams
 }

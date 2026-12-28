@@ -65,28 +65,35 @@ priv fn ending_chord(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId 
     last
 }
 
+/// A trill line that starts or stops on a chord, or both.
 @derive(Copy)
 priv struct TrillEnds {
-    start: ms_score.ItemId = ms_score.NO_ITEM
-    stop: ms_score.ItemId = ms_score.NO_ITEM
+    line: ms_score.ItemId
+    start: bool = false
+    stop: bool = false
 }
 
+/// Called for the last line first, so each goes before those already there.
 priv fn index_trill(mut g: Geometry, s: ms_score.Score, id: ms_score.ItemId) {
     let a = s.trill_chord(id)
     let b = ending_chord(s, id)
     if !a.ok() || !b.ok() { return }
-    let from = g.trills.lookup(a) ?? TrillEnds {}
-    // index_notation_lines walks backwards, so overwriting a shared
-    // endpoint keeps the first insertion as in findTrills (musejazz-8).
-    from.start = id
-    g.trills.insert(a, from)
     // findTrills inserts both endpoints when entering the start measure.
     // A zero-length line on a barline can end on the previous chord, but
     // that measure has already been written; it cannot reserve a slot.
-    if s.tick(b) < s.measure(s.measure_of(a)).tick { return }
-    let to = g.trills.lookup(b) ?? TrillEnds {}
-    to.stop = id
-    g.trills.insert(b, to)
+    let stops = s.tick(b) >= s.measure(s.measure_of(a)).tick
+    trill_ends(mut g, a, TrillEnds { line: id, start: true, stop: stops && a == b })
+    if stops && a != b { trill_ends(mut g, b, TrillEnds { line: id, stop: true }) }
+}
+
+/// Lines that come from before a chord stop before others start there. MuseScore keeps one start and one stop for each chord,
+/// taken from different lines, so that others are lost and ends don't match (musescore/MuseScore#33081).
+priv fn trill_ends(mut g: Geometry, chord: ms_score.ItemId, x: TrillEnds) {
+    let list = g.trills.remove(chord) ?? []
+    let at: u64 = 0
+    if x.start { while at < list.len() && !list[at].start { at += 1 } }
+    let _ = try list.insert(at, x)
+    g.trills.insert(chord, list)
 }
 
 priv fn write_ornament_signs(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
@@ -109,26 +116,12 @@ priv fn write_ornament_signs(mut w: Writer, s: ms_score.Score, id: ms_score.Item
     }
 }
 
-// wavyLineStartStop: a stop in an earlier voice reserves its slot. A
-// simultaneous start and stop only borrows a free slot for this chord.
-priv fn trill_slot(mut w: Writer, ends: TrillEnds) -> Option<u64> {
-    if !ends.start.ok() { return line_number(mut w.trills, ends.stop) }
-    let free = w.trills.len()
-    for i in 0..w.trills.len() {
-        if !ends.stop.ok() && w.trills[i] == ends.start { return .None }
-        if !w.trills[i].ok() && free == w.trills.len() { free = i }
-    }
-    if free == w.trills.len() { return .None }
-    if !ends.stop.ok() { w.trills[free] = ends.start }
-    .Some(free + 1)
-}
-
 priv fn write_trill(mut w: Writer, s: ms_score.Score, ends: TrillEnds, mut state: Notations) {
-    let id = if ends.start.ok() { ends.start } else { ends.stop }
-    if !id.ok() { return }
-    let slot = trill_slot(mut w, ends) ?? return
+    let id = ends.line
+    // The other end finds the number that the first one met took, also a stop in an earlier voice.
+    let slot = line_number(mut w.trills, id) ?? return
     open_notations(mut state, mut w, s.is_visible(id), "ornaments")
-    if ends.start.ok() {
+    if ends.start {
         let kind = ms_score.TrillType.from_int(s.get_int(id, .TrillType)) ?? .TrillLine
         if !(kind is .PrallprallLine) {
             if kind is .TrillLine { opening(mut w, "trill-mark") }
@@ -146,7 +139,8 @@ priv fn write_trill(mut w: Writer, s: ms_score.Score, ends: TrillEnds, mut state
         w.buf.push_str("/>\n")
         write_ornament_signs(mut w, s, s.child(id, .Ornament))
     }
-    if ends.stop.ok() {
+    if ends.stop {
+        if ends.start { let _ = line_number(mut w.trills, id) }
         opening(mut w, "wavy-line type=\"stop\"")
         attribute(mut w, "number", "$slot")
         line_position(mut w, s, id, false)
@@ -192,15 +186,31 @@ test "testBeforeAfterGraceTrill: a zero-length trill cannot stop in an already w
     assert xml.contains("<wavy-line type=\"start\" number=\"1\"") && !xml.contains("<wavy-line type=\"stop\"")
 }
 
-test "musejazz-8: a stop before a start holds the first slot across single-chord trills" {
-    let w = Writer {}
-    let a = ms_score.ItemId { raw: 1 }
-    let b = ms_score.ItemId { raw: 2 }
-    assert trill_slot(mut w, TrillEnds { stop: a }) == .Some(1)
-    assert trill_slot(mut w, TrillEnds { start: b, stop: b }) == .Some(2)
-    assert trill_slot(mut w, TrillEnds { start: b }) == .Some(2)
-    assert trill_slot(mut w, TrillEnds { start: a }).is_none()
-    assert trill_slot(mut w, TrillEnds { stop: b }) == .Some(2)
+test "every trill line has its start and its stop with one number, also where several meet" {
+    let note = "<note><pitch><step>F</step><octave>4</octave></pitch><duration>2</duration><type>half</type></note>"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure><attributes><divisions>1</divisions></attributes>$note$note</measure></part></score-partwise>")?
+    let half = ms_score.Fraction.new(1, 2)
+    // Two on the first note, of which one goes on to the second, where another starts.
+    add_trill(mut s, 0, ms_score.FRACTION_ZERO, half)?
+    add_trill(mut s, 0, ms_score.FRACTION_ZERO, ms_score.Fraction.new(1, 1))?
+    add_trill(mut s, 0, half, ms_score.Fraction.new(1, 1))?
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert xml.split("<wavy-line type=").len() == 7
+    let open: Vec<str> = []
+    for x in xml.split("<wavy-line type=\"") {
+        if !x.contains("number=\"") || !(x.starts_with("start") || x.starts_with("stop")) { continue }
+        let at = x.find("number=\"")? + 8
+        let number = x[at..at + 1].clone()
+        if x.starts_with("start") {
+            assert !open.contains(number)
+            open.push(number)
+        } else {
+            assert open.contains(number)
+            open.retain { n => n != number }
+        }
+    }
+    assert open.is_empty()
+    assert decode(xml)?.spanners.len() == 3
 }
 
 test "ornament-4: explicit accidentals keep their bracket and placement" {
