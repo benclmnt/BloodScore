@@ -10,35 +10,62 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-import imports
+from edittest import foreign
 import plain
 
 
-def archives(scores, seconds):
-    # Use the same foreign fixtures as the SVG comparison. Resume after
-    # the last announced file if an importer traps or times out.
-    if scores:
-        paths = [os.path.abspath(p) for p in imports.files(scores)]
-    else:
-        # Also cover MNX, alternate suffixes and upper-case fixtures on
-        # case-sensitive hosts. Only the format determines the reader.
-        extensions = {*imports.FORMATS, "mnx", "gtp", "midi", "kar", "bmw", "scw"}
-        root = Path(os.environ["REFERENCE"]).resolve() / "src/src/importexport"
-        paths = sorted(str(p) for p in root.rglob("*.*") if p.suffix[1:].lower() in extensions and p.is_file())
+def archives(scores, seconds, extra=False):
+    root = Path(os.environ["REFERENCE"]).resolve() / "src/src/importexport"
+    paths = [os.path.abspath(p) for p in scores if Path(p).is_file()]
+    extensions = {p.lower() for p in scores if not Path(p).is_file()}
+    if not scores and not extra:
+        # The MNX fixtures use .mnx. Don't feed unrelated JSON to that reader.
+        extensions = set(foreign.READER) - {"json"}
+    if extensions:
+        paths.extend(sorted(str(p) for p in root.rglob("*.*") if p.suffix[1:].lower() in extensions and p.is_file()))
+    coverage = foreign.Coverage()
+    passed, refused, failed = archive_batch(paths, seconds, coverage)
+    if not scores:
+        with tempfile.TemporaryDirectory(prefix="edittest-imports-") as tmp:
+            more = list(foreign.supplements(Path(tmp), root))
+            good, rejected, bad = archive_batch(more, seconds, coverage, infer=True)
+            passed += good
+            failed += rejected + bad
+            paths.extend(more)
+    missing = coverage.report(full=not scores and not extra)
+    print(f"IMPORTS {passed} passed, {refused} refused, {failed} failed of {len(paths)}, {missing} missing kinds")
+    return 1 if failed or missing else 0 if passed else 2
+
+
+def archive_batch(paths, seconds, coverage, infer=False):
+    # Resume after the last announced file if an importer traps or times out.
+    command = [os.environ["EDITTEST_DRIVER"], "--check-imports"]
+    if infer:
+        command.append("--infer")
     passed = refused = failed = 0
     start = 0
     while start < len(paths):
         batch = paths[start:start + 64]
         try:
-            result = subprocess.run([os.environ["EDITTEST_DRIVER"], "--check-imports", *batch],
+            result = subprocess.run([*command, *batch],
                                     stdout=subprocess.PIPE, timeout=seconds)
             output, code = result.stdout, result.returncode
         except subprocess.TimeoutExpired as error:
             output, code = error.stdout or b"", 124
         lines = output.decode(errors="replace").splitlines()
+        done = []
+        kinds = []
         for line in lines:
             print(line, flush=True)
-        done = [line for line in lines if line.startswith(("PASS ", "REFUSED ", "FAIL "))]
+            if line.startswith("KINDS "):
+                kinds = line.split()[1:]
+            if line.startswith(("PASS ", "REFUSED ", "FAIL ")):
+                if not line.startswith("REFUSED "):
+                    coverage.record(batch[len(done)], kinds, line.startswith("PASS "))
+                elif infer:
+                    print(f"FAIL required import {batch[len(done)]} refused", flush=True)
+                done.append(line)
+                kinds = []
         passed += sum(line.startswith("PASS ") for line in done)
         refused += sum(line.startswith("REFUSED ") for line in done)
         errors = sum(line.startswith("FAIL ") for line in done)
@@ -51,8 +78,7 @@ def archives(scores, seconds):
         elif code != int(errors > 0):
             failed += 1
             print(f"FAIL unexpected import exit {code}", flush=True)
-    print(f"IMPORTS {passed} passed, {refused} refused, {failed} failed of {len(paths)}")
-    return 1 if failed else 0 if passed else 2
+    return passed, refused, failed
 
 
 def stages(args):
@@ -94,6 +120,7 @@ def main():
     mode.add_argument("--plain", action="store_true", help="only run verified conversions")
     mode.add_argument("--imports", action="store_true", help="verify the first native archive of every imported score")
     mode.add_argument("--nightly", action="store_true", help="run every stage in report-only mode")
+    parser.add_argument("--extra", action="store_true", help="with --imports, run just the supplemental element fixtures")
     parser.add_argument("--seconds", type=int, default=120, help="budget per edit or layout batch")
     parser.add_argument("--seed", type=int, default=time.time_ns())
     parser.add_argument("--count", type=int, default=20)
@@ -101,8 +128,10 @@ def main():
     args = parser.parse_args()
     if min(args.seconds, args.count) < 1 or not 0 <= args.seed < 2**64:
         parser.error("use positive budgets and an unsigned 64-bit seed")
+    if args.extra and (not args.imports or args.scores):
+        parser.error("--extra requires --imports without scores")
     if args.imports:
-        return archives(args.scores, args.seconds)
+        return archives(args.scores, args.seconds, args.extra)
     with tempfile.TemporaryDirectory(prefix="edittest-chords-") as chords:
         return run(args, chords)
 

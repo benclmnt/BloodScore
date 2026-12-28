@@ -65,6 +65,23 @@ voices are ignored. Input diagnostics go to stderr. Nightly also checks
 that unsupported MEI accidentals which became naturals report the source
 position and changed value and cannot enter a silent agent edit.
 
+The full sweep also runs `tools/edittest.sh --imports --extra`: small
+supplemental scores for marks the upstream fixtures don't exercise, plus
+numbered, ABC and BloodScore text inputs. These are required reads. This
+batch enables MusicXML text inference and MIDI swing recognition. To keep
+a generated input, for example the Power Tab palm mute, run
+`uv run python -c 'from tools.edittest.foreign import EXTRA, Path; Path("out/mute.ptb").write_bytes(EXTRA["mute.ptb"]())'`.
+
+`KINDS` lists live, non-generated elements before the first save. Normal
+bar lines can be implicit. A triplet feel must come back as system text
+with the same swing map. `COVERAGE` counts distinct kinds by reader, not
+by file extension. `UNVERIFIED` means the only inputs with that kind failed
+verification. `MISSING` means no input produced an expected kind; this
+fails the full sweep even if every save matched. A focused run only
+reports the kinds seen. Add new kinds to `tools/edittest/foreign.py`
+with a fixture. The runner tests check direct `.create(.Kind, …)` calls;
+for shared constructors and data-driven choices, update the list by hand.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose

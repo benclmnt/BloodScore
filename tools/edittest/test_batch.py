@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import os
+import re
 import sys
 import struct
 import tempfile
@@ -324,11 +325,60 @@ fn next() { pick(ix.to_u16()) }
         out = io.StringIO()
         with patch.dict(os.environ, REFERENCE=str(self.case)), contextlib.redirect_stdout(out), \
                 patch.object(nightly.subprocess, "run", side_effect=replies) as run:
-            self.assertEqual(nightly.archives([], 10), 1)
+            self.assertEqual(nightly.archives(['sgu', 'mnx', 'gpx', 'mei'], 10), 1)
         self.assertEqual(run.call_args_list[0].args[0][1:], ["--check-imports", *map(str, files)])
         self.assertEqual(run.call_args_list[1].args[0][2:], list(map(str, files[2:])))
         self.assertIn(f"FAIL {files[1]}", out.getvalue())
         self.assertIn("2 passed, 1 refused, 1 failed of 4", out.getvalue())
+
+    def test_each_direct_import_constructor_is_in_the_element_inventory(self):
+        # Catch newly introduced kinds even when no current file exercises them.
+        # Shared helpers and data-driven kinds still need explicit coverage.
+        foreign = nightly.foreign
+        self.assertEqual(set(foreign.READER.values()), set(foreign.EXPECTED))
+        pkg = nightly.ROOT / 'pkg'
+        enum = (pkg / 'score/gen_enums.blood').read_text().split('pub enum ElementType {')[1].split('}')[0]
+        names = {kind: name for name, kind in re.findall(r'@std.Name\(text: "(\w+)"\)\s+(\w+)', enum)}
+        self.assertEqual(names['TempoText'], 'Tempo')
+        for reader, expected in foreign.EXPECTED.items():
+            self.assertFalse(expected - set(names.values()), reader)
+            if reader in ('abc', 'bstext', 'powertab', 'tabledit'):
+                continue
+            for path in (pkg / reader).glob('*.blood'):
+                if path.stem.endswith('_tests') or path.stem.startswith(('export', 'gen_')):
+                    continue
+                owner = path.stem if path.stem in ('powertab', 'tabledit') else reader
+                code = re.sub(r'(?ms)^test .*?^}', '', path.read_text())
+                for kind in re.findall(r'\.create\(\.(\w+)', code):
+                    self.assertIn(names[kind], foreign.EXPECTED[owner], f'{path}: {kind}')
+
+    def test_missing_and_unverified_kinds_remain_distinct_per_reader(self):
+        foreign = nightly.foreign
+        coverage = foreign.Coverage()
+        coverage.record('score.GP', ['Chord', 'Note'], True)
+        coverage.record('score.gp5', ['TripletFeel'], False)
+        coverage.record('score.ptb', ['PalmMute'], True)
+        wanted = {'guitarpro': {'Chord', 'Note', 'TripletFeel', 'PalmMute'}, 'powertab': {'PalmMute'}}
+        out = io.StringIO()
+        with patch.object(foreign, 'EXPECTED', wanted), contextlib.redirect_stdout(out):
+            self.assertEqual(coverage.report(full=False), 0)
+            self.assertEqual(coverage.report(full=True), 1)
+        self.assertIn('UNVERIFIED guitarpro TripletFeel', out.getvalue())
+        self.assertEqual(out.getvalue().count('MISSING guitarpro PalmMute'), 1)
+
+    def test_generated_imports_are_repeatable_and_not_optional(self):
+        foreign = nightly.foreign
+        for name, make in foreign.EXTRA.items():
+            self.assertIn(Path(name).suffix[1:], foreign.READER)
+            self.assertEqual(make(), make(), name)
+        reply = SimpleNamespace(returncode=0, stdout=b'IMPORT a\nREFUSED a\nIMPORT b\nKINDS Note\nPASS b\n')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(foreign, 'supplements', return_value=['a.gp', 'b.mei']), \
+                patch.object(nightly.subprocess, 'run', return_value=reply) as run:
+            self.assertEqual(nightly.archives([], 10, extra=True), 1)
+        self.assertEqual(run.call_args.args[0][1:], ['--check-imports', '--infer', 'a.gp', 'b.mei'])
+        self.assertIn('1 passed, 0 refused, 1 failed of 2', out.getvalue())
+        self.assertIn('COVERAGE mei 1/1 verified: Note', out.getvalue())
 
     def test_unreadable_inputs_are_not_passing_archives(self):
         reply = SimpleNamespace(returncode=0, stdout=b"REFUSED file\n")
