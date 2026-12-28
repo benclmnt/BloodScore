@@ -59,6 +59,8 @@ pkg/angka/tests/camera.sh out/proofs --readings out/drafts
 
 Compare `out/proofs/photos/` with the original shots. This uses only the drafts and the filenames. Matching pictures can still hide different readings under glare. Freeze the reviews and list uncertain bars before grading.
 
+To test for differences even a perfect picture cannot resolve, run `pkg/angka/tests/proof.sh --blanks out/drafts/angka-clean.angka` on each complete reading. Record the [blank columns](angka-proof.md#blank-lyric-columns) before opening the keys. Count disputed bars as unverified, even if the proposed choices turn out to be right. For a separate diagnostic, compare the proposed choices to `--blanks` on the key after grading. Never count a matching photo as confirmation of a hold or a skip.
+
 For a full-sheet trial use `pkg/angka/tests/camera.sh --sheet out/proofs --readings out/drafts` to keep the same framing.
 
 Check the [credits and stanza endings](angka-proof.md#credits-and-stanza-endings) separately. For jianpu, [normalize the printed signs](angka.md#read-the-page-twice) and score the resulting text by the same procedure as for angka.

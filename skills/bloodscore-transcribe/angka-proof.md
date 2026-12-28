@@ -152,6 +152,10 @@ When two rows end with the same word, cover the first row and read the second fr
 
 Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5 6 7 |` the second 4 has no lyric slot. For a syllable `Pa-` on the first 4, check whether `gi` sits under 5 or 6. If the line from `Pa-` reaches 5 and `gi` sits under 6, start the new lyric row with `_ gi`. On pages that omit extenders, a blank under 5 alone cannot distinguish `_ gi` from `* gi`. Flag the row if the phrasing is unclear. Check the pickup too. A word can cross the first barline in only one of the two verses.
 
+### Blank lyric columns
+
+On a complete reading, run `pkg/angka/tests/proof.sh --blanks hymn.angka`. It lists proposed holds (`_`) and skips (`*`) where no slur from a preceding digit explains the blank. The numbers are written digit positions, as in `--positions`. For example, `3 w1:2_,5_ w2:2*` means check the second digit of bar 3 in **both** verses and its fifth digit in verse 1. Check the preceding syllable even when it's in another bar. The report omits missing rows, tied continuations, zeros and digits inside a slur after its start. Check the arcs and verse inventory separately.
+
 A sharper image cannot settle a distinction the page doesn't print. For example, in `| … 3~ | 3 4 [7_[47]] 0 |` the first 3 after the barline continues the tie. If the 4 has no syllable and *Da* starts under the low 7, `w1: _ Da-un la` and `w1: * Da-un la` can produce identical pages. Keep `w1?:` and ask whether the singer holds the preceding syllable on 4 or skips that note. Two verses with identical blank columns can have different answers.
 
 Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a tie into 4, both 6s take syllable slots. The first falls on beat two, the second halfway through beat three. If the singer skips the first 6 and sings only on the last 6, write `* Pun` for the word *Pun*. Neither zero needs a skip.

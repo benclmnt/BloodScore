@@ -309,6 +309,38 @@ diff -u "$tmp/expected" "$tmp/report"
 if "$proof" --positions "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 
+# Without extenders identical gaps can mean different things in two
+# verses. List the proposed readings but not slur continuations, tied
+# digits, literal symbols or the missing second verse of the refrain.
+cat > "$tmp/expected" <<'EOF'
+1 w2:4_
+3 w2:4*
+4 w1:3_ w2:3_
+EOF
+"$proof" --blanks "$tmp/positions.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+cat > "$tmp/blanks.angka" <<'EOF'
+do = g
+4 ketuk
+| 1 2 0 3~ |
+w1: Pa-gi ku
+w2: Da-un la
+| 3 4 (5 (6) |
+w1: _ _ _
+w2: * * *
+Refrein
+| 7) 1 2 3 |
+w1: _ Sa-tu _
+EOF
+cat > "$tmp/expected" <<'EOF'
+2 w1:2_,3_ w2:2*,3*
+3 w1:4_
+EOF
+"$proof" --blanks "$tmp/blanks.angka" > "$tmp/report"
+diff -u "$tmp/expected" "$tmp/report"
+if "$proof" --blanks "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+
 # Identical digits and syllable counts can hide a shifted attack.
 cat > "$tmp/rhythm.angka" <<'EOF'
 do = c

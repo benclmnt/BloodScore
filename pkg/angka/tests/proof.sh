@@ -4,7 +4,7 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
-    echo '       proof.sh --marks|--arcs|--positions|--route complete.angka' >&2
+    echo '       proof.sh --marks|--arcs|--positions|--blanks|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
 }
@@ -12,7 +12,7 @@ readings=0
 scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
-    --marks|--arcs|--positions|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
+    --marks|--arcs|--positions|--blanks|--route) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
@@ -26,19 +26,28 @@ if [[ -n $scan ]]; then
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" > "$tmp/chart"
-    if [[ $scan == positions ]]; then
+    if [[ $scan == positions || $scan == blanks ]]; then
         # Map attacks in the expanded chart back to written columns.
         # Only the importer decides which verses sing through a slur.
-        awk -F '\t' '
+        awk -F '\t' -v scan="$scan" '
         NR == FNR {
+            # The chart pads missing rows (e.g. verse 2 in a shared
+            # refrain) with skips. They are not readings to check.
+            if (/^w[0-9]+:/) written[bars,substr($0,2)+0] = 1
             if (!/^[|]/) next
             bars++
             digit = 0
             for (i = 1; i <= length($0); i++) {
                 c = substr($0,i,1)
                 if (c == "~") tied = 1
+                if (c == "(") opening = 1
+                if (c == ")") slurs--
                 if (c !~ /[0-7]/) continue
                 digit++
+                # A slur covers the last digit, not its first. A new
+                # slur can start on that same last digit: (1 (2) 3).
+                if (slurs) covered[bars,digit] = 1
+                if (opening) { slurs++; opening = 0 }
                 if (c != "0" && !tied) column[bars,++attacks[bars]] = digit
                 tied = 0
             }
@@ -49,14 +58,20 @@ if [[ -n $scan ]]; then
             pos = column[bar,++seen[bar]]
             for (i = 2; i <= NF; i++) {
                 if ($i !~ /^[0-9]+  .+/) bad = 1
-                if ($i ~ /  [_*]$/) continue
                 v = $i + 0
+                blank = $i ~ /  [_*]$/
+                if (scan == "blanks") {
+                    if (!blank || !written[bar,v] || covered[bar,pos]) continue
+                    mark = substr($i,length($i))
+                } else {
+                    if (blank) continue
+                    # The token ends in a join only if an even number of
+                    # backslashes precedes the hyphen. Keep it across holds.
+                    mark = match($i, /\\*-$/) && RLENGTH % 2 == 1 ? "-" : ""
+                }
                 if (v > verses[bar]) verses[bar] = v
-                # The token ends in a join only if an even number of
-                # backslashes precedes the hyphen. Keep it across holds.
-                join = match($i, /\\*-$/) && RLENGTH % 2 == 1
-                prior = starts[bar,v]
-                starts[bar,v] = prior (prior && prior !~ /-$/ ? "," : "") pos (join ? "-" : "")
+                prior = cells[bar,v]
+                cells[bar,v] = prior (prior && prior !~ /-$/ ? "," : "") pos mark
             }
         }
         END {
@@ -66,8 +81,9 @@ if [[ -n $scan ]]; then
                 exit 2
             }
             for (b = 1; b <= bars; b++) {
+                if (scan == "blanks" && !verses[b]) continue
                 printf "%d", b
-                for (v = 1; v <= verses[b]; v++) if (starts[b,v]) printf " w%d:%s", v, starts[b,v]
+                for (v = 1; v <= verses[b]; v++) if (cells[b,v]) printf " w%d:%s", v, cells[b,v]
                 print ""
             }
         }' "$tmp/draft.angka" "$tmp/chart"
