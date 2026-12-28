@@ -672,6 +672,13 @@ arpeggios and brackets must retain the surviving endpoint chords and
 the corresponding span in the master and its part after deletion or
 a triplet, undo, redo and archive reopen.
 
+Single-selection bar line tests use palette and paste on each note and
+rest of a mixed-duration measure, on one staff and on either of two
+independent staves. The drawing must put a double stroke after the
+selection or a forward repeat before it. Only edges affect the other
+staff. Check the drawing and repeat flags through undo, redo and MSCZ
+reopen with `blood test --frozen app/edittest/barlines.blood`.
+
 The tie tests vary the visibility of each half across a system break.
 They compare stored segment visibility with the visible arcs on each
 system. They also join the systems or hide tied frets on tablature,
