@@ -156,6 +156,28 @@ fn next() { pick(ix.to_u16()) }
             self.assertEqual([src for src, _ in jobs[-2:]], [project, xml])
             self.assertEqual(run.call_args.args[0][-4:], [project, jobs[-2][1], project, jobs[-1][1]])
 
+    def test_midi_random_batch_stages_the_seed_and_reports_playback_failures(self):
+        with patch.object(batch, "watch", return_value=0) as watch, \
+                patch.object(batch, "compare_midi", return_value=1) as compare, \
+                patch.object(sys, "argv", ["batch", "--midi", "81", "1", str(self.score)]):
+            self.assertEqual(batch.main(), 1)
+        self.assertEqual(watch.call_args.kwargs["midi"], compare.call_args.args[0] / "seed")
+        self.assertEqual(watch.call_args.args[0][:2], ["81", "1"])
+
+    def test_midi_comparison_uses_one_session_and_keeps_late_pass_failure(self):
+        for i in range(129):
+            (self.case.parent / f"step-{i}.mscz").touch()
+        with patch.dict(os.environ, MSCORE="reference"), patch.object(mix, "render") as render, \
+                patch.object(batch.subprocess, "run") as run:
+            run.side_effect = [SimpleNamespace(returncode=0), SimpleNamespace(returncode=1)]
+            self.assertEqual(batch.compare_midi(self.case.parent), 1)
+        render.assert_called_once()
+        self.assertEqual(len(list(render.call_args.args[1])), 129)
+        self.assertEqual(run.call_count, 2)
+        last = run.call_args_list[-1].args[0]
+        self.assertEqual(last[1], "--check-midi")
+        self.assertEqual(last[2].with_suffix(".studio.mid"), last[3])
+
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
@@ -175,6 +197,7 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(writes, ["blood", "test", "--frozen", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood", "app/studio/edittest_tests.blood",
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                                   "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
+                                  "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood", "app/edittest/pass_midi.blood", "app/edittest/span_tests.blood",
                                   "app/edittest/chord_tests.blood", "app/edittest/cross_staff.blood", "app/edittest/repeat_tests.blood", "app/edittest/meter_tests.blood", "app/edittest/staff_types.blood"])
         self.assertEqual(run.call_args_list[5].kwargs["env"]["STUDIO_SCORES"],
                          run.call_args_list[4].kwargs["env"]["STUDIO_SCORES"])
@@ -184,6 +207,9 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(desktop[-1].name, "studio.py")
         self.assertEqual(marks[1:], ["--marks", "--seed", "14", "--count", "20"])
         self.assertIn("--regress", regress)
+        self.assertIn("--midi", regress)
+        self.assertIn("--midi", edit)
+        self.assertNotIn("--midi", layout)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
         self.assertEqual(edit[-2], "14")
@@ -322,7 +348,8 @@ fn next() { pick(ix.to_u16()) }
             self.assertEqual(item.owner, owner)
 
     def test_file_flag_selects_the_issue_helper_without_consuming_the_seed(self):
-        def watch(args, deadline, timeout, reports):
+        def watch(args, deadline, timeout, reports, midi):
+            self.assertIsNone(midi)
             self.assertEqual(args[:2], ["89", "1"])
             reports.add(self.finding("reopen lost Note"))
             return 1

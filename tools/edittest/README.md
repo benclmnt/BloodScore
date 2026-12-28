@@ -538,9 +538,13 @@ style change. They vary empty and inferred hairpin words and hidden
 harmonic marks. They move each end of a trill independently, including
 fragments on either side of a system break. They also check all 64
 combinations of visible keys and meters across three measures in Angka,
-Jianpu and Chevé, both live and after reopening the archive. The runner
-finishes every stage and returns a nonzero
-exit status if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
+Jianpu and Chevé, both live and after reopening the archive. Shared
+arpeggios and brackets must retain the surviving endpoint chords and
+the corresponding span in the master and its part after deletion or
+a triplet, undo, redo and archive reopen.
+
+The runner finishes every stage and returns a nonzero exit status if
+any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
 samples and each batch's time limit. The conversion stage runs to completion.
 
 `tools/edittest.sh --plain` runs just the conversions. Both modes use
