@@ -21,6 +21,7 @@ pub struct Content {
     pub frame: bool = false
     pub system: bool = false
     pub common_meter: bool = false
+    pub instrument_change: bool = false
     pub staves: u16 = 0
     pub spelling: u64 = 0
     // A tie has a pitch here only when it joins consecutive fragments
@@ -194,6 +195,14 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Option
         r.value = mix(r.value, signed_word(actions.capo))
         if actions.swing is .Some(sw) { r.value = mix(r.value, pair_word(sw.unit, sw.ratio)) }
         for name in actions.channels { r.value = mix(r.value, text_word(name)) }
+    } else if (r.kind is .InstrumentChange || r.kind is .StaffState && item.sub.to_u64() == ms_score.StaffStateType.Instrument.index()) &&
+        s.track(id) < s.ntracks() {
+        // The mark owns its words, but the instrument actually played
+        // comes from the part's timed instrument map.
+        r.instrument_change = true
+        let inst = s.instrument(s.staff_of(id), r.at)
+        r.value = mix(mix(r.value, text_word(inst.id)), text_word(inst.track_name))
+        for ch in inst.channels { r.value = mix(r.value, pair_word(ch.bank, ch.program)) }
     } else if r.kind is .BarLine {
         let seg = s.segment_of(id)
         r.end_bar = seg.ok() && s.segment(seg).ty == ms_score.SEG_END_BAR_LINE
@@ -320,6 +329,7 @@ pub struct Contract {
     // accidentally receive the permissions of a live part.
     tracks: Vec<Vec<bool>> = []
     plans: Vec<StaffPlan> = []
+    tail: Option<PedalTail> = .None
     opening: Vec<(Content, u32)> = []
     words: Set<u64> = Set.new()
 }
@@ -639,6 +649,9 @@ priv fn moved_voice(c: Contract, row: Content, added: bool) -> Content {
 // Replacing the start of a tie can make the continuation need its
 // own accidental. Only allow the extra sign at the old endpoint.
 priv fn revealed_accidental(before: [Content], c: Contract, r: Content) -> bool {
+    if r.kind is .Accidental && c.tail is .Some(t) && !t.rest && r.at == t.from && c.includes(r) {
+        return before.any { x => x.score == r.score && x.track == r.track && x.at == t.attack && x.kind is .Accidental && x.value == r.value }
+    }
     if !(c.effect is .Paste) || !(r.kind is .Accidental) || r.at < c.to { return false }
     before.any { x => x.score == r.score && x.kind is .Tie && x.at >= c.from && x.at < c.to &&
         x.track2 == r.track && x.at.add(x.length) == r.at && c.includes(x) }
@@ -647,6 +660,14 @@ priv fn revealed_accidental(before: [Content], c: Contract, r: Content) -> bool 
 /// Compare sorted multisets, so two identical annotations count twice.
 /// No strings are built on the successful path.
 pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    if c.action == "triplet-entry" && c.effect is .NoteInput {
+        return compare_rows(before, paired_members(before, after), c)
+    }
+    if c.effect is .Range && (c.action == "move-left" || c.action == "move-right") {
+        let moved = Contract { action: c.action.clone() }
+        let lost = compare_rows(swap_lines(before), swap_lines(after), moved)
+        if !lost.is_empty() { return lost }
+    }
     if c.effect is .Assign(scope) {
         // A range takes every hairpin it crosses, even when the start
         // is in a previous measure. Only actual linked copies follow.
@@ -752,10 +773,26 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
     }
     let starts: Map<(u32, u16), ms_score.Fraction> = Map.new()
     if c.effect is .Paste(source) { bad = pasted_music(before, after, c, source, mut expected, mut split, mut starts) }
+    // Inside one bar the remaining attacks close up. A change on a
+    // removed beat goes to the first surviving attack. The last change
+    // wins, including one already at the destination.
+    let partial = c.effect is .Delete && before.any({ r => r.kind is .Measure && r.score == 0 && r.at < c.from && r.at.add(r.length) > c.to })
+    let changes: Map<(u32, u16), Content> = Map.new()
+    if partial {
+        for r in before {
+            if r.instrument_change && r.at >= c.from && r.at <= c.to { changes.insert((r.score, r.track), r) }
+        }
+        for key in changes.keys_view() {
+            if changes.lookup(key) is .Some(r) && r.at < c.to { expected.push(Content { at: c.from, ..r }) }
+        }
+    }
     let heads: Set<(u32, u16, u64)> = Set.new()
     for row in before {
         let r = row
         if c.effect is .Delete && permits(c, r, false, end) { continue }
+        if partial && r.kind is .Measure && r.at < c.from && r.at.add(r.length) > c.to {
+            r.length = r.length.sub(c.to.sub(c.from))
+        }
         // Paste clears each voice only from its first copied event.
         // A line crossing the replacement still owns its uncovered end.
         if c.effect is .Clear | .Paste && projected_line(r.kind) {
@@ -782,8 +819,23 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
         // returns at the new boundary with the same pitch and release.
         if c.effect is .NoteInput(entered, until) && c.action == "realtime" && r.kind is .Note &&
             r.at > entered && r.at < until && r.at.add(r.length) > until && c.includes(r) {
-            split.insert((r.score, r.track))
-            expected.push(Content { at: until, length: r.at.add(r.length).sub(until), ..r })
+            if c.tail is .Some(t) && t.attack == r.at && t.end == r.at.add(r.length) {
+                let at = until
+                for len in t.lengths {
+                    if t.rest {
+                        if !after.any({ x => x.score == r.score && x.track == r.track && x.at == at && x.kind is .Rest && x.length == len.mul(t.stretch) }) {
+                            bad.push(Violation { action: c.action.clone(), row: Content { score: r.score, track: r.track, at, kind: .Rest }, added: false })
+                        }
+                    } else {
+                        heads.insert((r.score, r.track, meter_word(at.reduced())))
+                        expected.push(Content { at, length: len, ..r })
+                    }
+                    at = at.add(len)
+                }
+            } else {
+                split.insert((r.score, r.track))
+                expected.push(Content { at: until, length: r.at.add(r.length).sub(until), ..r })
+            }
         }
         if c.effect is .Rhythm && r.kind is .Slur {
             let end = r.at.add(r.length)
@@ -863,4 +915,43 @@ priv fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Vi
         for v in compare_rows(leaving, arriving, Contract { action: c.action.clone() }) { bad.push(v.clone()) }
     }
     bad
+}
+
+/// Lines between individual notes whose two pitches matter even in a chord.
+pub fn note_connector(kind: ms_score.ElementType) -> bool {
+    kind is .Glissando | .Noteline | .GuitarBend
+}
+
+// A swap can move either endpoint in time. Keep the pitches, tracks,
+// links and line properties, including the placement of a note line.
+priv fn swap_lines(rows: [Content]) -> Vec<Content> {
+    let lines = [Content { at: ms_score.FRACTION_ZERO, length: ms_score.FRACTION_ZERO, ..r } for r in rows if note_connector(r.kind)]
+    lines.sort()
+    lines
+}
+
+// Entering a note can also pair a legacy triplet and its matching
+// members. Only forget a fresh link joining exactly the same item in
+// master and part. Existing links, singleton links and mismatches count.
+priv fn paired_members(before: [Content], after: [Content]) -> Vec<Content> {
+    let used: Set<u32> = Set.new()
+    for r in before { if r.link != 0 { used.insert(r.link) } }
+    let first: Map<u32, u64> = Map.new()
+    let pairs: Set<u32> = Set.new()
+    for i in 0..after.len() {
+        let r = after[i]
+        if r.link == 0 || used.contains(r.link) { continue }
+        if first.lookup(r.link) is .Some(k) {
+            if pairs.contains(r.link) || r.score != 1 || after[k] != (Content { score: 0, ..r }) {
+                used.insert(r.link)
+            } else { pairs.insert(r.link) }
+        } else if r.score == 0 && r.track == 0 && r.at < ms_score.Fraction.new(1, 4) &&
+            r.kind is .Tuplet | .Note | .Chord | .Rest {
+            first.insert(r.link, i)
+        } else { used.insert(r.link) }
+    }
+    let out = after.to_vec()
+    for r in mut out { if pairs.contains(r.link) && !used.contains(r.link) { r.link = 0 } }
+    out.sort()
+    out
 }
