@@ -196,9 +196,9 @@ pair({
 <h2>Notasi angka, jianpu and Chevé</h2>
 <p>BloodScore prints the same two bars in three styles of numeric notation. Notice how each one shows a four-beat hold on the last note.</p>
 ${styles([
-  '<strong>Notasi angka</strong> uses lines above the numbers to divide a beat. Dots extend notes. A diagonal stroke raises or lowers a note.',
+  '<strong>Notasi angka</strong> divides a beat with lines above the numbers. A high octave dot sits between the number and the line. A diagonal stroke raises or lowers a note.',
   '<strong>Chinese jianpu (简谱)</strong> puts the lines below the numbers. A dash adds a beat. Sharps and flats come before the number.',
-  '<strong>French Galin–Paris–Chevé</strong> divides beats with lines above the numbers and extends notes with heavy dots. BloodScore draws the curves above the numbers.'
+  '<strong>French Galin–Paris–Chevé</strong> also uses lines above the numbers. BloodScore puts high octave dots above those lines. Heavy dots extend a note.'
 ])}
 <p><a href="/write-notasi-angka/">Write a verse</a> or <a href="/angka-to-staff/">switch the same part to staff notation</a>.</p>`,
   faq: [['Does 1 always mean C?', 'No. Check the key at the start of the song and again at each key change.'], ['Can a choir use numbered notation?', 'Yes. In BloodScore, soprano, alto, tenor and bass can each have their own line and notation style. A plain `.angka` file holds one melody.']]
@@ -210,9 +210,9 @@ ${styles([
 <h2>Bedanya dengan jianpu dan Chevé</h2>
 <p>Berikut dua birama yang sama dalam tiga gaya penulisan di BloodScore. Perhatikan nada terakhir yang ditahan empat ketuk.</p>
 ${styles([
-  '<strong>Notasi angka</strong> memakai garis di atas angka untuk membagi ketukan, titik untuk memperpanjang nada, dan coretan miring untuk menaikkan atau menurunkan nada.',
+  '<strong>Notasi angka</strong> memakai garis di atas angka untuk membagi ketukan. Titik untuk oktaf atas berada di antara angka dan garis. Coretan miring menaikkan atau menurunkan nada.',
   '<strong>Jianpu</strong> memakai garis di bawah angka. Garis mendatar di samping angka memperpanjang nada satu ketuk. Tanda kres atau mol mendahului angka.',
-  '<strong>Galin–Paris–Chevé</strong> memakai garis pembagi di atas angka dan titik tebal untuk memperpanjang nada. BloodScore menempatkan garis lengkung di atas angka.'
+  '<strong>Galin–Paris–Chevé</strong> juga memakai garis pembagi di atas angka. Di BloodScore, titik untuk oktaf atas berada di atas garis itu. Titik tebal memperpanjang nada.'
 ])}
 <p>Mulai dengan <a href="/id/menulis-not-angka/">menulis satu bait</a> atau <a href="/id/not-angka-ke-not-balok/">ubah tampilan ke not balok</a> untuk pengiring.</p>`,
   faq: [['Apakah do selalu C?', 'Tidak. Ikuti nada dasar di awal lagu dan perhatikan jika nada dasar berubah di tengah lagu.'], ['Bisa untuk paduan suara SATB?', 'Bisa. Di BloodScore, sopran, alto, tenor, dan bas bisa ditulis di baris terpisah. Satu berkas teks `.angka` hanya memuat satu melodi.']]
