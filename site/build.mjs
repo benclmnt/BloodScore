@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+// node site/build.mjs [--check] • no network or dependencies
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { pages, examples, build, code, download, escape, os, read, repo, source, version } from './content.mjs';
+
+const origin = 'https://bloodscore.org';
+const home = {
+  path: '/', title: 'BloodScore · Music notation for Mac',
+  answer: 'Write, play and print your scores. Open MuseScore, MusicXML, Guitar Pro and MIDI files without the wait.'
+};
+const all = [home, ...pages];
+const organization = { '@type': 'Organization', '@id': origin + '/#project', name: 'BloodScore',
+  url: origin, logo: origin + '/logo/downbeat/icon-180.png', sameAs: repo };
+const website = { '@type': 'WebSite', '@id': origin + '/#website', name: 'BloodScore', url: origin,
+  inLanguage: ['en', 'id'], publisher: { '@id': organization['@id'] }, sameAs: repo };
+function schema(page) {
+  const url = origin + page.path;
+  const common = {name: page.title, description: page.answer, url, inLanguage: page.lang || 'en'};
+  if (page === home) return [organization, website, {
+    '@type': 'SoftwareApplication', name: 'BloodScore', description: page.answer, url,
+    operatingSystem: os, applicationCategory: 'MultimediaApplication',
+    softwareVersion: version, downloadUrl: download, screenshot: origin + '/hero.webp',
+    offers: {'@type': 'Offer', price: 0, priceCurrency: 'USD', url: download},
+    publisher: {'@id': organization['@id']}
+  }];
+  if (page.path === '/faq/') return [{
+    '@type': 'FAQPage', ...common, mainEntity: page.faq.map(([name, text]) => ({
+      '@type': 'Question', name, acceptedAnswer: {'@type': 'Answer', text}
+    }))
+  }];
+  if (page.steps) return [{
+    '@type': 'HowTo', ...common, step: page.steps.map(([name, text], i) => ({
+      '@type': 'HowToStep', name, text, url: url + '#step-' + (i+1), position: i+1
+    }))
+  }];
+  return [{'@type': 'WebPage', ...common}];
+}
+
+function metadata(page) {
+  const url = origin + page.path;
+  const title = escape(page.title + (page.title.includes('BloodScore') ? '' : ' · BloodScore'));
+  const desc = escape(page.answer);
+  const image = origin + '/poster-og.jpg';
+  const alt = page.lang === 'id' ? 'Partitur Dies irae karya Verdi di BloodScore' : 'Verdi’s Dies irae open in BloodScore';
+  const alternates = page.paths ? Object.entries({...page.paths, 'x-default': page.paths.en})
+    .map(([lang,path]) => `<link rel="alternate" hreflang="${lang}" href="${origin + path}">\n`).join('') : '';
+  const graph = JSON.stringify({'@context': 'https://schema.org', '@graph': schema(page)}).replaceAll('<','\\u003c');
+  return `<title>${title}</title>
+<meta name="description" content="${desc}">
+<link rel="canonical" href="${url}">
+${alternates}<meta property="og:url" content="${url}">
+<meta property="og:type" content="${page === home ? 'website' : 'article'}">
+<meta property="og:site_name" content="BloodScore">
+<meta property="og:title" content="${title}">
+<meta property="og:description" content="${desc}">
+<meta property="og:image" content="${image}">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="${alt}">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${title}">
+<meta name="twitter:description" content="${desc}">
+<meta name="twitter:image" content="${image}">
+<meta name="twitter:image:alt" content="${alt}">
+<script type="application/ld+json">${graph}</script>\n`;
+}
+
+function listing(page) {
+  const id = page.lang === 'id';
+  const links = pages.filter(p => p !== page && (id ? p.lang === 'id' : page.toc ? p.lang !== 'id' : p.lang === page.lang));
+  return `<nav class="contents"><h2>${id ? 'Panduan lain' : page.toc ? 'Guides' : 'More guides'}</h2>
+${links.map(p => `<a href="${p.path}">${escape(p.title)}</a>`).join('\n')}
+</nav>`;
+}
+
+function guide(page) {
+  const id = page.lang === 'id';
+  const other = id ? 'en' : 'id';
+  const alternate = page.paths ? `<a lang="${other}" hreflang="${other}" href="${page.paths[other]}">${id ? 'English' : 'Bahasa Indonesia'}</a>` : '';
+  const intro = id
+    ? `Gunakan <a href="${repo}">kode sumber BloodScore</a> terbaru. Fitur ini belum ada di aplikasi Mac 0.1.0. Pasang <a href="https://blood-lang.org/">Blood</a>, lalu jalankan perintah ini dari folder utama proyek. Pilih nama berkas baru untuk setiap hasil.`
+    : `Use the latest <a href="${repo}">BloodScore source</a>. The Mac 0.1.0 release predates these features. Install <a href="https://blood-lang.org/">Blood</a>, then run these commands in the repository root. Use fresh output names.`;
+  const steps = (page.steps || []).map(([title, text, extra = ''], i) =>
+    `<section id="step-${i+1}"><h2><span>${i+1}.</span> ${escape(title)}</h2><p>${escape(text)}</p>${extra}</section>`).join('\n');
+  return `<!doctype html>
+<!-- SPDX-License-Identifier: MIT · generated by site/build.mjs -->
+<html lang="${page.lang || 'en'}"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+${metadata(page)}<link rel="icon" href="/favicon.ico">
+<link rel="stylesheet" href="/font/mono.css"><link rel="stylesheet" href="/guide.css">
+</head><body>
+<header><nav><a class="brand" href="/"><img src="/logo/downbeat/black.svg" alt="" width="36" height="36">BloodScore</a>
+${alternate}<a href="${download}">${id ? 'Unduh untuk Mac' : 'Mac download'} ↗</a></nav></header>
+<main>
+<div class="lead"><h1>${escape(page.title)}</h1>
+<p>${escape(page.answer)}</p></div>
+<article${page.toc ? ' class="directory"' : ''}>
+${page.dev ? `<aside><strong>${id ? 'Sebelum mulai' : 'Build from source'}</strong><p>${intro}</p>${code(build)}</aside>` : ''}
+${steps}
+${page.body}
+${page.toc ? listing(page) : ''}
+${page.doc ? `<p class="source"><a href="${source(page.doc)}">${id ? 'Dokumentasi sumber' : 'Source documentation'} ↗</a></p>` : ''}
+<section class="faq"><h2>${id ? 'Tanya jawab' : 'Frequently asked questions'}</h2>
+${page.faq.map(([q,a]) => `<h3>${escape(q)}</h3><p>${escape(a)}</p>`).join('\n')}
+</section>
+</article>
+${!page.toc ? listing(page) : ''}
+</main>
+<footer><a href="/guides/">BloodScore guides</a><a href="/id/notasi-angka/" lang="id">Notasi angka</a><a href="/faq/">FAQ</a><a href="${repo}">GitHub ↗</a></footer>
+</body></html>\n`;
+}
+
+// The launch poster is maintained as HTML. Replace just the managed head
+// and footer links, preserving the artwork, media player and signup form.
+function poster() {
+  const html = read('index.html').replace(/<p id="guides">.*?<\/p>/, '');
+  const links = '<p id="guides"><a href="/guides/">Guides</a> · <a href="/bloodscore-vs-musescore/">BloodScore vs MuseScore</a> · <a href="/numbered-notation/">Numbered notation</a> · <a href="/id/notasi-angka/" lang="id">Notasi angka</a> · <a href="/faq/">FAQ</a></p>';
+  if (!html.includes('<footer>') || !html.includes('<link rel="icon"')) throw Error('Launch template changed');
+  return html.replace(/<title>.*?(?=<link rel="icon")/s, () => metadata(home))
+    .replace(/<footer><p>.*?<\/p>/, first => first + links);
+}
+
+const files = {
+  ...examples,
+  'index.html': poster(),
+  'sitemap.xml': `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${all.map(p => '  <url><loc>' + origin + p.path + '</loc></url>').join('\n')}
+</urlset>\n`,
+  'robots.txt': ['*','Googlebot','Bingbot','GPTBot','OAI-SearchBot','ClaudeBot','PerplexityBot','Google-Extended']
+    .map(bot => 'User-agent: ' + bot + '\nAllow: /\n').join('\n') + '\nSitemap: ' + origin + '/sitemap.xml\n',
+  'llms.txt': `# BloodScore
+
+> ${pages[0].answer}
+
+Version ${version} requires ${os}. MuseScore Studio 4.7.8 is the compatibility reference. The benchmarks measure command-line loading and layout on four scores. BloodScore is independent of MuseScore.
+
+Numbered notation, hymn slides and agent editing use the current source build. Photo transcription requires an AI agent with the BloodScore transcription skill and human checking.
+
+## Guides
+${pages.map(p => '- [' + p.title + '](' + origin + p.path + ')').join('\n')}
+
+## Project
+- [Home](${origin}/)
+- [Source](${repo})
+- [Mac releases](${download})\n`
+};
+for (const p of pages) files[p.path.slice(1) + 'index.html'] = guide(p);
+for (const [name, data] of Object.entries(files)) {
+  const file = new URL(name, import.meta.url);
+  if (process.argv.includes('--check')) {
+    if (read(name) !== data) throw Error('Run node site/build.mjs to refresh ' + name);
+  } else {
+    mkdirSync(new URL('.', file), {recursive: true});
+    writeFileSync(file, data);
+  }
+}
+console.log(all.length + ' pages including the launch poster');
