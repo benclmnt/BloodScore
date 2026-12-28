@@ -26,7 +26,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `explode`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -269,6 +269,14 @@ chooses one of these probes and its rate from the seed. The reduced
 report includes the generated MusicXML for direct CLI testing.
 
 ## Transposing imports
+
+`--about pitch` edits the loaded score. It transposes by one semitone
+or one scale step with alterations, in both directions. It selects the
+whole score, a staff, a beat range or individual notes, sometimes after
+adding a part. The check predicts sounding pitch and both spellings from
+the old key, follows note links and both endpoints of lines, and protects
+words, timing and explicit cautionary signs. Automatic signs can change
+beyond the selection until the barline or the next written key.
 
 `case proof-transpose FORMAT WIND FIFTHS` builds a one-bar import. Use
 `mid` or `musicxml` with `trumpet`, `clarinet`, `horn` or `sax`. The

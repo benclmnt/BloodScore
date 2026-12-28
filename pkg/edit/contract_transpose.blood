@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// Index by note storage, not voice or pitch. Two unisons on the same
+// beat can have different spellings and different lines hanging on them.
+@derive(Copy)
+struct ProjectedPitch {
+    pitch: i32
+    tpc1: i32
+    tpc2: i32
+}
+
+fn pitch_at(s: ms_score.Score, id: ms_score.ItemId, pitches: [ProjectedPitch]) -> ProjectedPitch {
+    if !pitches.is_empty() { return pitches[s.at(id)] }
+    let n = s.note(id)
+    ProjectedPitch { pitch: n.pitch, tpc1: n.tpc1, tpc2: n.tpc2 }
+}
+
+// The chromatic shortcuts are augmented unisons, not minor seconds.
+// The diatonic ones preserve the alteration relative to the *old* key.
+priv fn projected_pitch(s: ms_score.Score, id: ms_score.ItemId, step: i32, diatonic: bool) -> Option<ProjectedPitch> {
+    let staff = s.staff_of(id)
+    let at = s.tick(id)
+    let n = s.note(id)
+    let by = s.transposition(staff, at)
+    if !diatonic {
+        let pitch = n.pitch + step
+        if !ms_score.pitch_valid(pitch) { return .None }
+        let tpc1 = ms_score.transpose_tpc(n.tpc1, ms_score.Interval.new(0, step), false)
+        let tpc2 = ms_score.transpose_tpc(tpc1, by.flipped(), false)
+        return .Some(ProjectedPitch { pitch, tpc1, tpc2 })
+    }
+    let key = s.key(staff, at)
+    let written = s.written_tpc(n)
+    let (degree, alter) = ms_score.note_step(s.written_pitch(id), written, key)
+    let natural = ms_score.step_pitch(degree + step, key)
+    if !ms_score.pitch_valid(natural) { return .None }
+    let spelling = ms_score.transpose_tpc_in_key(written, step, key, true, true)
+    let (tpc1, tpc2) = with_spellings(s, staff, at, spelling)
+    let pitch = ms_score.clamp_pitch(natural + alter + (if s.concert_pitch { 0 } else { by.chromatic }), true)
+    .Some(ProjectedPitch { pitch, tpc1, tpc2 })
+}
+
+struct TransposePlan {
+    rows: Vec<Content> = []
+    // Accidental state carries to the end of the bar. A changed key
+    // can affect subsequent bars too, up to the next explicit sign.
+    until: Vec<Vec<ms_score.Fraction>> = []
+    unnamed: Map<(u32, u16, u64), u64> = Map.new()
+    keys: bool = false
+}
+
+priv fn Contract.inherited_signs(c: Contract, s: ms_score.Score, staff: u64) -> ms_score.Fraction {
+    if c.to >= s.end_tick() { return s.end_tick() }
+    let m = s.measure_at(c.to)
+    if !m.ok() { return c.to }
+    let bar = s.measure(m)
+    let end = if bar.tick == c.to { c.to } else { bar.tick.add(bar.ticks) }
+    if !c.transposed.keys { return end }
+    let changed = c.from.is_zero()
+    for key in s.staves[staff].keys {
+        if key.tick < c.from { continue }
+        if key.tick >= c.to { return if changed { std.num.max(key.tick, end) } else { end } }
+        changed = true
+    }
+    if changed { s.end_tick() } else { end }
+}
+
+// A range includes every note of the beat and its graces, but not cue
+// notes inside an ornament. A list command instead visits the selected
+// note of each chord separately, so one refusal can't cancel the rest.
+pub fn Contract.resolve_transpose(mut c: Contract, d: ms_score.Doc, list: Option<Vec<ms_score.ItemId>> = .None) {
+    let .Transpose(step, diatonic) = c.effect else { return }
+    c.resolve_tracks(d)
+    c.transposed = TransposePlan { keys: list.is_none() && !diatonic }
+    c.opening.clear()
+    if c.from >= c.to { c.effect = .Preserve; return }
+    let source: view ms_score.Score = d.scores[0]
+    let selected: Set<ms_score.ItemId> = Set.new()
+    if list is .Some(notes) { for id in notes { selected.insert(id) } }
+    let targets: Map<ms_score.ItemId, ProjectedPitch> = Map.new()
+    let linked: Map<u32, ProjectedPitch> = Map.new()
+    for i in 1..source.items.len() {
+        let id = ms_score.ItemId.of(i)
+        if !(source.kind(id) is .Note) || !source.alive(id) || source.track(id) >= source.ntracks() { continue }
+        let at = source.tick(id)
+        let staff = source.staff_of(id)
+        if list.is_some() {
+            if !selected.contains(id) { continue }
+        } else {
+            let t = source.track(id)
+            if at < c.from || at >= c.to || t < c.first_track || t >= c.end_track { continue }
+            let chord = source.parent(id)
+            if !chord.ok() || !(source.kind(chord) is .Chord) || is_cue(source, chord) { continue }
+        }
+        if is_drums(source, staff, ms_score.FRACTION_ZERO) || is_drums(source, staff, if list.is_some() { at } else { c.from }) { continue }
+        let .Some(p) = projected_pitch(source, id, step, diatonic) else {
+            if list.is_some() { continue }
+            // One impossible pitch rolls back the entire range.
+            c.effect = .Preserve
+            return
+        }
+        let link = source.item(id).link
+        if link == 0 { targets.insert(id, p) } else { linked.insert(link, p) }
+    }
+    let display: Set<u32> = Set.new()
+    for score in 0..=d.excerpts.len() {
+        let s: view ms_score.Score = d.scores[if score == 0 { 0 } else { d.excerpts[score - 1].score }]
+        let until = [c.inherited_signs(s, staff) for staff in 0..s.staves.len()]
+        c.transposed.until.push(until)
+        if c.transposed.keys && c.from.is_zero() {
+            // An implicit C needs a written key after the change. Give
+            // each expected sign the link group of its source staff.
+            let concert = ms_score.transpose_key(0, ms_score.Interval.new(0, step), .None)
+            for staff in 0..s.staves.len() {
+                let t = staff * ms_score.VOICES
+                if !c.tracks[score][t] || s.key_sig(staff, c.from).ok() || is_drums(s, staff, c.from) { continue }
+                let by = s.instrument(staff, c.from).transpose
+                let key = if s.concert_pitch != source.concert_pitch && !s.concert_pitch && by.chromatic != 0 {
+                    ms_score.transpose_key(concert, by.flipped(), s.part_of(staff).prefer_sharp_flat)
+                } else { concert }
+                let value = key_word(ms_score.KeySig { concert, key })
+                c.opening.push((Content { score: score.to_u32(), track: t.to_u16(), kind: .Keysig, value }, s.staves[staff].link))
+            }
+        }
+        let pitches = [ProjectedPitch { pitch: n.pitch, tpc1: n.tpc1, tpc2: n.tpc2 } for n in s.notes]
+        for i in 1..s.items.len() {
+            let id = ms_score.ItemId.of(i)
+            // A transposed fretboard with no symbol may acquire one
+            // when there is no diagram for its new chord.
+            if list.is_none() && s.kind(id) is .FretDiagram && s.alive(id) && !s.child(id, .Harmony).ok() &&
+                s.parent(id).ok() && s.kind(s.parent(id)) is .Segment {
+                let key = (score.to_u32(), s.item(id).track, meter_word(s.tick(id).reduced()))
+                let n = c.transposed.unnamed.lookup(key) ?? 0
+                c.transposed.unnamed.insert(key, n + 1)
+            }
+            if !(s.kind(id) is .Note) { continue }
+            let link = s.item(id).link
+            let target: Option<ProjectedPitch> = if link != 0 { linked.lookup(link) } else if score == 0 { targets.lookup(id) } else { .None }
+            if target is .Some(p) { pitches[s.at(id)] = p }
+        }
+        // Use the same projected pitches at both ends of every line,
+        // including ties which start outside the selection.
+        inventory_score(mut c.transposed.rows, mut display, s, score.to_u32(), .Edit, true, pitches)
+    }
+    if !display.is_empty() { strip_single_links(mut c.transposed.rows, display) }
+    if c.transposed.keys {
+        for row in mut c.transposed.rows {
+            if !(row.kind is .Keysig) || row.at < c.from || row.at >= c.to { continue }
+            let i = row.score.to_u64()
+            let t = row.track.to_u64()
+            if t >= c.tracks[i].len() || !c.tracks[i][t] { continue }
+            let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+            let staff = t / ms_score.VOICES
+            let id = s.key_sig(staff, row.at)
+            if !id.ok() || is_drums(s, staff, c.from) || is_drums(s, staff, ms_score.FRACTION_ZERO) { continue }
+            let k = s.key_sigs[s.at(id)].clone()
+            if k.is_atonal() || k.for_instrument_change { continue }
+            k.concert = ms_score.transpose_key(k.concert, ms_score.Interval.new(0, step), .None)
+            let by = s.instrument(staff, row.at).transpose
+            k.key = if s.concert_pitch || by.chromatic == 0 { k.concert } else {
+                ms_score.transpose_key(k.concert, by.flipped(), s.part_of(staff).prefer_sharp_flat)
+            }
+            row.value = key_word(k)
+        }
+    }
+    c.transposed.rows.sort()
+}
+
+fn check_transpose(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    if c.transposed.rows.is_empty() { return compare_rows(before, after, Contract { action: c.action.clone() }) }
+    let unnamed = c.transposed.unnamed.clone()
+    let bad: Vec<Violation> = []
+    for v in compare_rows(c.transposed.rows, after, c) {
+        let r = v.row
+        let key = (r.score, r.track, meter_word(r.at.reduced()))
+        if v.added && r.kind is .Harmony && c.selected(r, false) && unnamed.lookup(key) is .Some(n) && n > 0 {
+            unnamed.insert(key, n - 1)
+            continue
+        }
+        bad.push(v.clone())
+    }
+    bad
+}
