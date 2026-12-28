@@ -10,8 +10,8 @@ drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma)$ ]]; then
-    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma|parallel)$ ]]; then
+    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma|parallel] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
@@ -125,16 +125,21 @@ exercise() {
     }
     # Fit sixteen syllables to eighteen notes in each section. Extend
     # one syllable over a barline and another within a different bar.
-    function plan(first,counts,    j,cross,inside) {
+    function plan(first,counts,rows,    j,cross,inside,v) {
         for (j=first; j<first+3; j++) slots[j]=substr(counts,j-first+1,1)+0
         cross=first+pick("0 1")
-        inside=(cross==first ? first+2 : first)
-        extend[cross]=slots[cross]
-        extend[inside]=pick("1 2 3")
+        # The second verse crosses the other barline. Only the first
+        # verse determines the printed slurs over the shared melody.
+        for (v=1; v<=rows; v++) {
+            inside=(cross==first ? first+2 : first)
+            extend[v,cross]=slots[cross]
+            extend[v,inside]=pick("1 2 3")
+            cross=(cross==first ? first+1 : first)
+        }
     }
-    function held(j,k) {
-        if (k==1) return j>1 && extend[j-1]==slots[j-1]
-        return extend[j]==k-1
+    function held(v,j,k) {
+        if (k==1) return j>1 && extend[v,j-1]==slots[j-1]
+        return extend[v,j]==k-1
     }
     function sung(j,    positions,k,b,m,r,row,mark) {
         positions=" 1 2 3 4 "
@@ -150,15 +155,32 @@ exercise() {
             for (r=1; r<=m; r++) {
                 k++
                 mark=d()
-                if (k==extend[j]) mark="(" mark
-                if (held(j,k)) mark=mark ")"
+                if (k==extend[1,j]) mark="(" mark
+                if (held(1,j,k)) mark=mark ")"
                 row=row mark
             }
             if (m==2) row=row "]"
         }
         return row
     }
-    function hymnal(    j,k,n,row,words,t,total,a,b,c,e,f,g) {
+    function align(first,v,    words,t,total,n,j,k,row) {
+        words=phrase() ", "
+        words=words phrase()
+        words=words pick(". !")
+        gsub(/-/, "- ", words)
+        total=split(words,t," ")
+        for (j=first; j<first+4; j++) {
+            row=""
+            for (k=1; k<=slots[j]; k++) row=row " " (held(v,j,k) ? "_" : t[++n])
+            gsub(/- /,"-",row)
+            lines[v,j]="w" v ":" row
+        }
+        if (n!=total) {
+            print "used " n " of " total " syllables starting at bar " first > "/dev/stderr"
+            exit 1
+        }
+    }
+    function hymnal(    j,n,row,t,a,b,c,e,f,g,v,rows,aligned) {
         n=split("Pa-gi me-nya-pa du-ni-a|Bu-rung ber-nya-nyi di da-han|" \
             "Em-bun me-ne-tes per-la-han|Men-ta-ri mu-lai ber-si-nar|" \
             "A-wan ber-a-rak di la-ngit|A-ngin ber-em-bus di ta-man|" \
@@ -175,21 +197,18 @@ exercise() {
             indices=indices j " "
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
-        if (profile=="melisma") {
-            plan(2,pick("656 746 575 665 647 566"))
-            plan(5,pick("456 645 555 564 654 465"))
+        aligned=(profile=="parallel" ? 2 : 1)
+        if (profile!="hymnal") {
+            plan(2,pick("656 746 575 665 647 566"),aligned)
+            plan(5,pick("456 645 555 564 654 465"),1)
         }
         for (j=1; j<=8; j++) {
             if (j==1 || j==5) {
                 if (j==5) print "Refrein"
-                words=phrase() ", "
-                words=words phrase()
-                words=words pick(". !")
-                gsub(/-/, "- ", words)
-                total=split(words,t," ")
-                n=0
+                rows=(j==1 ? aligned : 1)
+                for (v=1; v<=rows; v++) align(j,v)
             }
-            if (profile=="melisma" && j>1 && j<8) row=sung(j)
+            if (profile!="hymnal" && j>1 && j<8) row=sung(j)
             else {
                 a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
                 if (slots[j]==1) row=a
@@ -200,17 +219,10 @@ exercise() {
             }
             if (j==4 || j==7) sub(/]?$/, "\047&", row)
             print "| " row " |"
-            row=""
-            for (k=1; k<=slots[j]; k++) row=row " " (held(j,k) ? "_" : t[++n])
-            if (j%4==0 && n!=total) {
-                print "used " n " of " total " syllables by bar " j > "/dev/stderr"
-                exit 1
-            }
-            gsub(/- /,"-",row)
-            print "w1:" row
+            for (v=1; v<=rows; v++) print lines[v,j]
         }
         print ""
-        for (j=2; j<=4; j++) {
+        for (j=aligned+1; j<=4; j++) {
             row=phrase() ","
             gsub(/-/,"",row)
             print "V " j ". " row
@@ -226,7 +238,7 @@ exercise() {
         print "Judul " pick("Senja Pagi Petang") " " pick("Cerah Baru")
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
         print ""
-        if (profile=="hymnal" || profile=="melisma") { hymnal(); exit }
+        if (profile=="hymnal" || profile=="melisma" || profile=="parallel") { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")

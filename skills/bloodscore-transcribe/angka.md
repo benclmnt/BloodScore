@@ -117,7 +117,9 @@ Use `pkg/angka/tests/camera.sh out/book 913457 hymnal` for a single aligned vers
 
 For the same page format with varying rhythms and extended syllables, run `pkg/angka/tests/camera.sh out/singing 596237 melisma`. Trace each arc and lyric extension independently. With `| … (5 | 5) 6 … |`, a line from **pa** to the second 5 means the second 5 needs a slot. If the next syllable finishes the word, write `pa-` at the end of the first row and `_ gi` at the start of the next. A tie would leave that 5 without a slot. Check the hyphen beside **pa** and the start of **gi** as well as the shape of the arc.
 
-After reviewing the music, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read the first verse and refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. On pages 3, 5 and 7 compare both lines with the corresponding stanza in the photo. Score those six lines separately from the music.
+For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 parallel`. The verses hold syllables across different barlines. Read the second row without using the slurs above the melody as a guide. One verse can start a new syllable under the end of a slur while the other holds. Check the first syllable after each barline against the digit above it in both rows.
+
+After reviewing the music, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read each aligned verse and the refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. Compare the two lines of each plain stanza with its odd-numbered slide (verse 3 on page 5, for example). Score those lines separately from the music.
 
 To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
 
