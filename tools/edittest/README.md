@@ -373,10 +373,14 @@ boundary leaves rests in the remaining time of the chord at that boundary.
 
 ## Holding drum keys
 
-`case realtime 1 0 snare 0 38` advances one beat from a quarter snare
+`case realtime 1 0 kit 38 0 38` advances one beat from a quarter snare
 with keys 0 and 38 held. The drum kit in `pedal-drums.mscx` maps only
 the second of those keys. Check for a single tied snare in either key
 order and a rest with key 0 alone, both in memory and after reopening.
+The first number after `kit` names the previous attack. With
+`--about realtime`, the runner samples unmapped keys and mapped
+first-voice pitches from the active kit. A second mapped pitch must
+start on the new beat without borrowing the held note's tie.
 
 ## Direct commands and staff order
 
