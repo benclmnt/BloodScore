@@ -30,7 +30,15 @@ blood build --frozen angkacamera.main -o out/angkacamera
 out/angkacamera --compare photo.jpg 891,365 526,481 318,609 315,704 634,700 943,693 > marks.png
 ```
 
-Replace the coordinates with yours. Each pair gives one 56 × 40 pixel crop, enlarged six times without smoothing, in rows of four from left to right. Supply one to twelve pairs. If any crop would run off the edge, move its center inward. Use a fresh output path. The tool reads only the image, not the draft or key. It can't recover detail lost in the photo.
+Replace the coordinates with yours. Each `x,y` gives one 56 × 40 pixel crop, enlarged six times without smoothing, in rows of four from left to right. Supply one to twelve centers. If any crop would run off the edge, move its center inward. Use a fresh output path. The tool reads only the images, not the draft or key. It can't recover detail lost in a photo.
+
+For **two photos**, [match the passage](#matching-a-close-up) first. Then give `--pair` the center on the original followed by the center on the retake, once per mark (up to six marks). Each row shows the original on the left and the retake on the right:
+
+```sh
+out/angkacamera --pair photo.jpg closer.jpg 596,714 549,932 596,714 549,961 > pairs.png
+```
+
+Here both verses fit in the first crop. The retake needs separate centers for verse 1 and verse 2. Check that the bottom of the letter or comma is in the crop before deciding. [Backwards letters](angka-trials.md#print-showing-through-thin-paper) can add an apparent consonant to a syllable or turn a period into an exclamation mark. Compare the letters and the stop separately. A clearer dot won't resolve whether a blank column is a hold or a skip.
 
 In small jianpu print a sharp can blur into a flat. Compare the prefixes **before** checking octave dots. Look for two crossbars on ♯ versus a single stem with a loop at the foot on ♭. A dark patch leaning into the digit is not enough to tell them apart: [even two consecutive sharps](angka-trials.md#repeated-fours) can look different in one photo. If the strokes disappear into the pixels, flag the beat and request a closer photo that includes the barline and words.
 

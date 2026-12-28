@@ -161,6 +161,20 @@ out/front/angkacamera --duplex curved "out/front/print/$name-1.png" \
 
 Read only `out/thin.jpg` until the first and reviewed drafts are frozen. Check the [octave dots](angka-proof.md#digits-and-octave-dots) and [breaths](angka-proof.md#repeats-and-returns) separately. Review with a proof **without** the reverse print. Use `out/front/photos/jianpu-curved.jpg` for a second shot with no show-through. For glare, use `out/front/retakes/jianpu-glare.jpg` instead so the light moves too. Grade against the front only. For a fresh trial change the seeds and use the same profile on both sides.
 
+To isolate the last syllable and its stop, compare half-size print with a closer shot taken with an opaque sheet behind the page:
+
+```sh
+pkg/angka/tests/camera.sh --pdf-sheet out/words 8316492 echoes
+pkg/angka/tests/camera.sh --pdf-sheet out/reverse 2619738 endings
+page=jianpu-curved-1.png
+out/words/angkacamera --duplex small "out/words/print/$page" "out/reverse/print/$page" > out/thin.jpg
+out/words/angkacamera --detail small "out/words/print/$page" > out/closer.jpg
+out/words/angkacamera --pair out/thin.jpg out/closer.jpg \
+    596,714 549,932 596,714 549,961 807,710 1072,948 807,710 1072,977 > out/pairs.png
+```
+
+Here *curved* identifies the print, not the camera angle. On the left, a backwards letter after *ku* in bar 3 looks like an exclamation mark. Compare the right column, one crop per verse. Both *ku* and *mai* in the next bar end in periods in both verses. For grading, use fresh seeds and choose new centers. Freeze the distinguishing syllable in each row separately from its final stop before opening the retake. Report both counts out of twelve rows, not whole bars.
+
 ## Review and retakes
 
 To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
