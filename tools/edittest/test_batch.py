@@ -460,6 +460,47 @@ done < "$2"
         self.assertNotIn("case good", issue["body"])
         self.assertIn("--replay crash.edit crash.mscx", issue["body"])
 
+    def test_crash_reduces_score_only_after_reaching_the_same_step_and_exit(self):
+        # Reject a crash on open and a different crash at the right
+        # step. Restart at the largest cut after each accepted replay.
+        driver = batch.OUT / "driver"
+        driver.write_text('''#!/bin/sh
+if [ "$1" = --shrink ]; then
+  case "$(cat "$2"):$3" in
+    seed:0) printf 'CUT\\nopen' ;;
+    seed:1) printf 'CUT\\nwrong' ;;
+    seed:2) printf 'CUT\\nmid' ;;
+    mid:0) printf 'CUT\\nmin' ;;
+    min:0) exit 9 ;;
+    *) echo DONE ;;
+  esac
+  exit 0
+fi
+case "$(cat "$3")" in
+  open) exit 9 ;;
+  wrong) echo 'STEP case bad'; exit 11 ;;
+  *) echo 'STEP case bad'; exit 9 ;;
+esac
+''')
+        driver.chmod(0o700)
+        reports = Reports(file=True)
+        with patch.object(batch, "DRIVER", str(driver)):
+            batch.crash("1-0", self.score, ["case bad"], "exit 9", reports, time.monotonic() + 5, 1)
+        self.assertEqual(self.score.read_text(), "seed")
+        self.assertEqual((self.case / "crash.mscx").read_text(), "seed")
+        self.assertEqual((self.case / "reduced.mscx").read_text(), "min")
+        issue, = self.issues()
+        self.assertIn("--replay crash.edit reduced.mscx", issue["body"])
+
+    def test_timeout_in_setup_does_not_verify_a_later_step(self):
+        error = batch.subprocess.TimeoutExpired("driver", 1, output=b"STEP case first\n")
+        found = []
+        with patch.object(batch.subprocess, "run", side_effect=error):
+            batch.crash("1-0", self.score, ["case first", "case bad"], "step timeout",
+                        SimpleNamespace(add=found.append), time.monotonic() + 5, 1)
+        self.assertFalse(found)
+        self.assertIn("verified False", (self.case / "crash.txt").read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

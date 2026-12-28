@@ -28,8 +28,11 @@ Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
-with a bounded number of probes. On crashes the watchdog copies the input, replays the trace and tries
-shorter sequences ending with the same command. Timeouts keep the trace
+with a bounded number of probes. On crashes the watchdog keeps the original
+as `crash.*`, replays the trace and tries shorter sequences ending with the
+same command. It then requests up to 24 block cuts from the same reducer,
+one per process. Only a fresh replay reaching the same step and exit code
+can replace the reported score with `reduced.mscx`. Timeouts keep the trace
 and are replayed only within the remaining batch budget.
 
 Use the differential script on a sequence of headless actions with cached

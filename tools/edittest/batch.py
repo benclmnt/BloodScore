@@ -80,6 +80,38 @@ def corrections(opts, deadline, reports):
     return status if count else 2
 
 
+def shrink_crash(score, repeats, deadline, timeout):
+    """Try the same block cuts as the in-process reducer, in isolation."""
+    original = score
+    reduced = score.with_name("reduced.mscx")
+    index = 0
+    with tempfile.TemporaryDirectory(dir=score.parent) as tmp:
+        probe = Path(tmp) / reduced.name
+        for _ in range(24):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            try:
+                result = subprocess.run([DRIVER, "--shrink", score, str(index)], cwd=ROOT,
+                                        capture_output=True, timeout=min(left, timeout))
+            except subprocess.TimeoutExpired:
+                break
+            # Failure during generation isn't a replay of the crash.
+            if result.returncode or not result.stdout.startswith(b"CUT\n"):
+                break
+            index += 1
+            data = result.stdout[4:]
+            if not data:
+                continue
+            probe.write_bytes(data)
+            if repeats(probe):
+                score = probe.replace(reduced)
+                index = 0
+    # The archived path must work too. Keep the verified source when
+    # the budget runs out or a crash depends on a relative file path.
+    return reduced if score == reduced and repeats(reduced) else original
+
+
 def crash(case, score, steps, reason, reports, deadline, timeout):
     folder = OUT / case
     folder.mkdir(parents=True, exist_ok=True)
@@ -105,21 +137,26 @@ def crash(case, score, steps, reason, reports, deadline, timeout):
     print(f"CRASH {case} {reason}", file=sys.stderr)
     probe = folder / "probe.edit"
 
-    def repeats(lines):
+    def repeats(lines, path):
         left = deadline - time.monotonic()
         if left <= 0:
             return False
         probe.write_text("".join(x + "\n" for x in lines))
         try:
-            result = subprocess.run([DRIVER, "--replay", probe, score], cwd=ROOT,
+            result = subprocess.run([DRIVER, "--replay", probe, path], cwd=ROOT,
                                     capture_output=True, timeout=min(left, timeout))
-        except subprocess.TimeoutExpired:
-            return reason == "step timeout" and left >= timeout
-        trace = [x[5:] for x in result.stdout.decode(errors="replace").splitlines() if x.startswith("STEP ")]
-        return trace == list(lines) and reason == f"exit {result.returncode}"
+            if reason != f"exit {result.returncode}":
+                return False
+            output = result.stdout
+        except subprocess.TimeoutExpired as exc:
+            if reason != "step timeout" or left < timeout:
+                return False
+            output = exc.stdout or b""
+        trace = [x[5:] for x in output.decode(errors="replace").splitlines() if x.startswith("STEP ")]
+        return trace == list(lines)
 
     try:
-        if not repeats(steps):
+        if not repeats(steps, score):
             return
         # Generated sequences contain at most five commands. Keep the
         # failing action and don't switch to another crash in setup.
@@ -127,7 +164,9 @@ def crash(case, score, steps, reason, reports, deadline, timeout):
         if 1 < len(steps) <= 5 and reason != "step timeout":
             candidates = (prefix + (steps[-1],) for n in range(len(steps) - 1)
                           for prefix in itertools.combinations(steps[:-1], n))
-            best = next((lines for lines in candidates if repeats(lines)), steps)
+            best = next((lines for lines in candidates if repeats(lines, score)), steps)
+        if best and reason != "step timeout" and source.resolve() != (folder / "reduced.mscx").resolve():
+            score = shrink_crash(score, lambda path: repeats(best, path), deadline, timeout)
         reports.add(save(best, True))
     finally:
         probe.unlink(missing_ok=True)

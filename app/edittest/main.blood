@@ -10,7 +10,7 @@ fn say(line: str) needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: edittest SEED COUNT [--about THEME] SCORE... | edittest --replay SCRIPT SCORE | edittest --check-hymns | edittest --check-midi LIVE REFERENCE ... | edittest --check-marks SOURCE REOPENED ... | edittest --check-cut SCORE SAVED FIRST LAST [STAFF END [VOICE]]")
+    std.sys.Stdio.eprintln("usage: edittest SEED COUNT [--about THEME] SCORE... | edittest --replay SCRIPT SCORE | edittest --shrink SCORE PROBE | edittest --check-hymns | edittest --check-midi LIVE REFERENCE ... | edittest --check-marks SOURCE REOPENED ... | edittest --check-cut SCORE SAVED FIRST LAST [STAFF END [VOICE]]")
     2
 }
 
@@ -24,6 +24,17 @@ priv fn open_score(path: str) -> Option<ms_score.Doc> needs { bscore.Machine, st
 priv fn batch(args: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } {
     if args.len() == 1 && args[0] == "--check-hymns" { return check_hymns() }
     if args.len() < 3 { return usage() }
+    // A crash cannot be replayed in this process. Give the watchdog
+    // one candidate on stdout, never write to a supplied score path.
+    if args[0] == "--shrink" {
+        if args.len() != 3 { return usage() }
+        let probe = std.num.parse_u64(args[2]) ?? return usage()
+        let d = open_score(args[1]) ?? return usage()
+        let .Some(bytes) = reduction(d, probe) else { say("DONE"); return 0 }
+        say("CUT")
+        std.sys.Stdio.write_out(bytes) ?? return 2
+        return 0
+    }
     if args[0] is "--check-marks" | "--check-midi" {
         if args.len() % 2 != 1 { return usage() }
         let status: u8 = 0
@@ -187,34 +198,56 @@ priv fn reproduce(dir: str, path: str, d: ms_score.Doc, script: [str], f: Findin
     std.sys.Fs.write_atomic("$dir/report.txt", std.bytes.of_str(report))?
 }
 
-// Discard contiguous blocks of measures in a copy only. A candidate
-// counts only after serialization and a fresh read reproduce the same
-// violation. Bound retries on large scores and on very slow failures.
+// Number the nonoverlapping blocks from largest to smallest. A probe
+// index lets the external watchdog resume after a rejected candidate
+// without keeping another copy of the score reduction algorithm.
+priv fn block(count: u64, probe: u64) -> Option<(u64, u64)> {
+    let size = count / 2
+    let index = probe
+    while size > 0 {
+        let blocks = count / size
+        if index < blocks { return .Some((index * size, size)) }
+        index -= blocks
+        size /= 2
+    }
+    .None
+}
+
+// None means exhausted. An empty candidate means the cut was refused
+// or cannot be saved. Neither is a reason to touch the original.
+fn reduction(d: ms_score.Doc, probe: u64) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    let ms = bars(d.scores[0])
+    let .Some((start, size)) = block(ms.len(), probe) else { return .None }
+    let e = ms_edit.Editor.new(d.clone())
+    e.run("reduce") { mut e => e.remove_measures(ms[start], ms[start + size - 1]) }
+    if bars(e.s()).len() >= ms.len() { return .Some([]) }
+    .Some(saved(e.doc))
+}
+
+// A candidate counts only after serialization and a fresh read
+// reproduce the same violation. Restart with the largest block that
+// fits each smaller score, within the same overall probe budget.
 priv fn smaller(d: ms_score.Doc, lines: [str], f: Finding) -> Vec<u8> needs { bscore.Machine, std.tasks.Tasks } {
     let best = saved(d)
     let current = d.clone()
-    let size = bars(current.scores[0]).len() / 2
-    let probes: u64 = 0
-    while size > 0 && probes < 24 {
-        let start: u64 = 0
-        while start + size <= bars(current.scores[0]).len() && probes < 24 {
-            probes += 1
-            let ms = bars(current.scores[0])
-            if size == ms.len() { break }
-            let e = ms_edit.Editor.new(current.clone())
-            e.run("reduce") { mut e => e.remove_measures(ms[start], ms[start + size - 1]) }
-            let bytes = saved(e.doc)
-            if !bytes.is_empty() && bytes.len() < best.len() {
-                let candidate = try bscore.read_document("score.mscx", bytes.clone(), bscore.OpenParams {})
-                if candidate is .Ok(doc) && doc.scores[0].faults().is_empty() && run(doc, lines, false) is .Some(g) && g.key() == f.key() {
-                    current = doc
-                    best = bytes
-                    continue
-                }
-            }
-            start += size
+    let probe: u64 = 0
+    for _ in 0..24 {
+        let .Some(bytes) = reduction(current, probe) else { break }
+        probe += 1
+        if bytes.is_empty() || bytes.len() >= best.len() { continue }
+        let candidate = try bscore.read_document("score.mscx", bytes.clone(), bscore.OpenParams {})
+        if candidate is .Ok(doc) && doc.scores[0].faults().is_empty() && run(doc, lines, false) is .Some(g) && g.key() == f.key() {
+            current = doc
+            best = bytes
+            probe = 0
         }
-        size /= 2
     }
     best
+}
+
+test "score probes finish at one bar and enumerate both ends of an odd score" {
+    assert block(0, 0).is_none() && block(1, 0).is_none()
+    assert block(5, 0) == .Some((0, 2)) && block(5, 1) == .Some((2, 2))
+    assert block(5, 2) == .Some((0, 1)) && block(5, 6) == .Some((4, 1))
+    assert block(5, 7).is_none() && block(5, std.u64.MAX).is_none()
 }
