@@ -67,6 +67,13 @@ voices are ignored. Input diagnostics go to stderr. Nightly also checks
 that unsupported MEI accidentals which became naturals report the source
 position and changed value and cannot enter a silent agent edit.
 
+The nightly writes tests generate 96 more MIDI inputs: one to twelve
+independent lines on one channel, two to nine subdivisions, four meters,
+loose timing and a sustained chord entering on another line's tuplet.
+A leap must move the clef inside the septuplet at exactly 1/7. Each bar
+must fill its meter before and after a verified MSCZ save. Repeat with
+`blood test --frozen app/edittest/imports.blood -k 'loose overlapping'`.
+
 The full sweep also runs `tools/edittest.sh --imports --extra`: small
 supplemental scores for marks the upstream fixtures don't exercise, plus
 numbered, ABC and BloodScore text inputs. These are required reads. This
