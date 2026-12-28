@@ -247,12 +247,14 @@ original {
 }
 # Opening labels belong to the bar ahead. A return, stop or requested
 # system break belongs to the previous bar, including its printed text.
-/^(Refrein|Segno|Coda|Label .+)(: .*)?$/ {
+/^Refrein$/ || /^([?] )?(Segno|Coda|Label .+)(: .*)?$/ {
+    if (sub(/^[?] /, "")) obscured[bars[file]+1] = pending_open[bars[file]+1] = 1
     refrain[file] = (refrain[file] ? refrain[file] " / " : "") $0
     next
 }
-/^(Break|Fine|To Coda|D[.][CS][.]( al (Fine|Coda))?|Ulang .+)(: .*)?$/ && bars[file] {
+(/^Break$/ || /^([?] )?(Fine|To Coda|D[.][CS][.]( al (Fine|Coda))?|Ulang .+)(: .*)?$/) && bars[file] {
     b = bars[file]
+    if (sub(/^[?] /, "")) obscured[b] = pending_close[b] = 1
     sign[file,b] = (sign[file,b] ? sign[file,b] " / " : "") $0
     next
 }
@@ -325,6 +327,8 @@ END {
         else if (!music && !lyrics) { result[i] = "✓"; exact++; continue }
         else print label, "differs in" (music ? " notation" : "") (lyrics ? " lyrics" : "")
         if (music || unverified) {
+            if (i in pending_open) print "  opening sign unverified"
+            if (i in pending_close) print "  closing sign unverified"
             compare("section", section[1,i], section[2,i])
             compare("sign", sign[1,i], sign[2,i])
             notation(i)

@@ -156,6 +156,8 @@ When a lyric row is uncertain, put `?` after its verse number in the draft. For 
 
 For a doubtful number, title, credit or plain stanza line, put the flag on its label (`Nomor?`, `Judul?`, `Kredit?` or `V?`). For example, `V?    Di mana?` keeps a proposed reading of an indented line while you check the rest of the page. After verifying the line, remove only the first question mark. The final question mark prints as written. Each flagged line blocks export.
 
+For an uncertain marker or jump, put `? ` **before** the instruction. For example, `? D.S. al Coda: Kembali` keeps the printed word while you verify whether to return to the sign or to the beginning. `? Segno` flags the following bar. `? To Coda` flags the preceding bar. The checker still checks lyric slots, but you cannot export the draft. Confirm the printed words and the whole return path before removing the prefix. A question mark inside a label or its printed text is literal.
+
 If the key or beat count is unreadable, write `do = ?` or `? ketuk` (or `?/4` for a fraction). The checker can still compare written tie ends and count lyric slots. Without a key it defers pitch resolution. Without a beat count it allows bars of 1 to 32 beats and defers length checks against the meter. Supply both values from the page and run the check again before exporting.
 
 Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. A chain of slurs sharing a note can take one syllable. Tied continuations take no slot in either reading.

@@ -380,6 +380,31 @@ test "$("$proof" --route "$tmp/start.angka")" = '1 2 3 1 2 4'
 if "$proof" --route "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 
+# The text may be legible even though the destination is not. A guess
+# never establishes the route, even for two identical readings.
+sed -e '/^Segno/s/^/? /' -e '/^D\.S\./s/^/? /' "$tmp/signs.angka" > "$tmp/guess.angka"
+for source in signs guess; do
+    status=0
+    "$proof" --readings "$tmp/$source.angka" "$tmp/guess.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+    test "$status" -eq 40
+    grep -Fxq 'by bar ✓??✓' "$tmp/report"
+    grep -Fxq '  opening sign unverified' "$tmp/report"
+    grep -Fxq '  closing sign unverified' "$tmp/report"
+    if grep -Fq ' vs ' "$tmp/report"; then exit 1; fi
+done
+status=0
+"$proof" "$tmp/start.angka" "$tmp/guess.angka" > "$tmp/report" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'sign  <D.C. al Coda: Kembali / Break> vs <D.S. al Coda: Kembali / Break>' "$tmp/report"
+if "$proof" --route "$tmp/guess.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+grep -Fq 'draft.angka:4:1: bar 2: unverified Segno' "$tmp/diagnostic"
+grep -Fq 'draft.angka:8:1: bar 3: unverified D.S. al Coda' "$tmp/diagnostic"
+status=0
+"$bin" -o "$tmp/keep.mscz" "$tmp/guess.angka" 2>"$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
+
 # A missing return invalidates the draft. Keep the other written bars
 # gradable and charge each missing sign to the bar before it.
 sed '/^Fine$/d; /^D\.C\. al Fine$/d' "$tmp/kembali.angka" > "$tmp/no-signs.angka"
