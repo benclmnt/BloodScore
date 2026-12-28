@@ -36,6 +36,16 @@ unedited MSCX baselines. It reuses `compare-edits.sh` and its extension and
 allows at most one batched MuseScore launch. Undo, redo, clipboard, slur
 actions and driver-only commands need the in-process runner.
 
+With `--about tuplets`, the runner can divide the destination of a tie,
+then divide it again across linked staves. The source keeps its outgoing
+tie unless the edit divides that chord too. With `--about voices`, the
+runner can dot the chord before either end of a slur and check the
+remaining attack in the score and its part. For focused runs use
+`tools/edittest/regress/anchor-tie.mscx` and `anchor-slur.mscx`.
+A `chord-action` step names a track, a whole-note fraction from the
+start of the score and an action. Insert `range` before the action to
+select the duration of that chord across all staves.
+
 ## Interpreting findings
 
 The inventory describes musical content and links. It intentionally ignores
