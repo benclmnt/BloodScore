@@ -86,6 +86,16 @@ priv fn shape_of(s: ms_score.Score, id: ms_score.ItemId) -> DynamicShape {
     dynamic_shape(ms_score.DynamicType.at(s.item(id).sub.to_u64()) ?? .Other)
 }
 
+// Where the level from before a dynamic for one note, such as sf, is back.
+priv fn single_end(s: ms_score.Score, seg: ms_score.ItemId) -> i64 {
+    let next = s.segment(seg).next
+    let m = s.measure_of(seg)
+    // Studio's layout supplies an end-barline segment even when it
+    // wasn't serialized. Restore single-note dynamics there as well.
+    let at = if next.ok() { s.tick(next) } else { s.measure(m).tick.add(s.measure(m).ticks) }
+    at.ticks().to_i64()
+}
+
 priv fn mark_levels(s: ms_score.Score, id: ms_score.ItemId, seg: ms_score.ItemId, offset: i64, mut maps: Vec<TrackPlayback>) {
     let shape = shape_of(s, id)
     if shape.start == MPE_NATURAL { return }
@@ -98,12 +108,7 @@ priv fn mark_levels(s: ms_score.Score, id: ms_score.ItemId, seg: ms_score.ItemId
     let prior = if shape.single { level_at(maps[s.track(id)].velocity.levels, tick) } else { MPE_NATURAL }
     level_curve(s, id, mut maps, tick, 0, 0, shape.start, shape.start, .Normal)
     if shape.single {
-        let next = s.segment(seg).next
-        let m = s.measure_of(seg)
-        // Studio's layout supplies an end-barline segment even when it
-        // wasn't serialized. Restore single-note dynamics there as well.
-        let at = if next.ok() { s.tick(next) } else { s.measure(m).tick.add(s.measure(m).ticks) }
-        level_curve(s, id, mut maps, at.ticks().to_i64() + offset, 0, 0, prior, prior, .Normal)
+        level_curve(s, id, mut maps, single_end(s, seg) + offset, 0, 0, prior, prior, .Normal)
     }
 }
 
@@ -138,6 +143,14 @@ priv fn hairpin_text(text: str) -> DynamicShape {
     dynamic_shape(.Other)
 }
 
+// Takes the sample at `tick` away for the voices of a hairpin, unless another mark has set it.
+priv fn drop_level(s: ms_score.Score, id: ms_score.ItemId, mut maps: Vec<TrackPlayback>, tick: i64, level: i64) {
+    let range = affected(s, id)
+    for tr in range.0..range.1 {
+        if level_at(maps[tr].velocity.levels, tick, true) == level { maps[tr].velocity.levels.retain { p => p.tick != tick } }
+    }
+}
+
 priv fn hairpin_levels(
     s: ms_score.Score, id: ms_score.ItemId, runs: [ms_score.RepeatSegment], index: u64, mut maps: Vec<TrackPlayback>
 ) {
@@ -148,13 +161,26 @@ priv fn hairpin_levels(
     let tr = s.track(id)
     let start = span.tick.ticks().to_i64() + offset
     let end = start + span.ticks.ticks().to_i64().abs()
+    let ty = ms_score.HairpinType.from_int(s.get_int(id, .HairpinType)) ?? .CrescHairpin
+    let rising = ty is .CrescHairpin | .CrescLine
     let first = start_dynamic(s, id)
+    // Known difference: the level from before an sf is a sample within the
+    // hairpin that starts at it in MuseScore, so one note drops out of a
+    // decrescendo and the next one jumps back. Ours starts a crescendo from
+    // that level, and leads a decrescendo without a target back to it.
+    let back = MPE_NATURAL
     if first.ok() && enabled(s, first) {
         let shape = shape_of(s, first)
         if shape.start != shape.end { start += change_length(s, first, start - offset) }
+        if shape.single && start >= within.from {
+            let at = single_end(s, s.segment_of(first)) + offset
+            if at < end {
+                back = level_at(maps[tr].velocity.levels, at, true)
+                if rising { start = at }
+                else { drop_level(s, id, mut maps, at, back) }
+            }
+        }
     }
-    let ty = ms_score.HairpinType.from_int(s.get_int(id, .HairpinType)) ?? .CrescHairpin
-    let rising = ty is .CrescHairpin | .CrescLine
     let circled = s.get_bool(id, .HairpinCircledtip)
     let from = if circled && ty is .CrescHairpin { 0i64 } else {
         hairpin_text(s.get_str(id, .BeginText)).end
@@ -181,9 +207,13 @@ priv fn hairpin_levels(
         let last = s.hairpin_end(id, false, true)
         if last.ok() { nominal = shape_of(s, last).start }
     }
+    let existing = if end > within.to { MPE_NATURAL } else { level_at(maps[tr].velocity.levels, end, true) }
+    // Known difference: MuseScore ignores a dynamic there that is for other
+    // voices too, or on the other side of the staff, and stops one step up.
+    if nominal == MPE_NATURAL { nominal = existing }
+    if !rising && (nominal == MPE_NATURAL || nominal >= from) && back < from { nominal = back }
     let use_end = nominal != MPE_NATURAL && (if rising { nominal > from } else { nominal < from })
     let to = if use_end { nominal } else if rising { from + MPE_STEP } else { from - MPE_STEP }
-    let existing = if end > within.to { MPE_NATURAL } else { level_at(maps[tr].velocity.levels, end, true) }
     if existing != MPE_NATURAL && existing != to { end -= 1 }
     let duration = end - start
     if duration <= 0 { return }
