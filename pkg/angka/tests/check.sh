@@ -439,8 +439,25 @@ grep -Fxq 'by bar ✓???✓' "$tmp/report"
 grep -v '^w[13]: [*]' "$tmp/lead.angka" > "$tmp/sung.angka"
 if "$proof" --photo "$tmp/sung.angka" "$tmp/lead.angka" 3 4 > "$tmp/report"; then exit 1; fi
 grep -Fxq 'by bar ????' "$tmp/report"
+# Keep gaps in a frozen draft. Even without a chart for the draft,
+# an exact guess on a different bar still needs confirmation. A tie
+# into the gap costs both bars. Keep showing errors in the clear beats.
+sed 's/| 3 4 |/| ? 5 |/' "$tmp/photo.angka" > "$tmp/glare.angka"
+status=0
+"$proof" --photo "$tmp/photo.angka" "$tmp/glare.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+test "$status" = 40
+grep -Fq 'expected music at beat 1' "$tmp/diagnostic"
+grep -Fxq 'key blanks in bar 2 w1:2_' "$tmp/report"
+grep -Fxq 'key arc tie 2:2 3:1' "$tmp/report"
+grep -Fxq 'key arc slur 4:1 4:2' "$tmp/report"
+grep -Fxq '  beat 2  <4> vs <5>' "$tmp/report"
+grep -Fxq 'by bar ✓???✓' "$tmp/report"
+# The mask needs a valid original and matching bar inventory.
+if "$proof" --photo "$tmp/glare.angka" "$tmp/photo.angka" > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
 if "$proof" --photo "$tmp/photo.angka" "$tmp/hidden.angka" > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
+grep -Fq 'cannot match bars to the key' "$tmp/diagnostic"
 "$proof" --photo "$tmp/lead.angka" "$tmp/sung.angka" > "$tmp/report"
 grep -Fq 'bars 4/4' "$tmp/report"
 

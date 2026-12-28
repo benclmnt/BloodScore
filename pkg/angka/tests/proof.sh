@@ -4,7 +4,7 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
-    echo '       proof.sh --photo key complete-draft [uncertain-bar ...]' >&2
+    echo '       proof.sh --photo key draft [uncertain-bar ...]' >&2
     echo '       proof.sh --marks|--arcs|--unison|--positions|--blanks|--route complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
@@ -211,13 +211,6 @@ cp "$1" "$tmp/first.angka"
 cp "$2" "$tmp/second.angka"
 key="$tmp/key.angka"
 readback="$tmp/read.angka"
-# With only the photo as evidence, withhold ambiguous bars even if
-# they happen to match the key. Scan the original draft, not a rewrite
-# that may omit explicit skips. Neither scan can grade a partial page.
-if (( photo )); then
-    "$0" --blanks "$tmp/second.angka"
-    "$0" --unison "$tmp/second.angka"
-fi > "$tmp/confirm"
 # Never treat a rejected answer key as a source of correct bars. Two
 # independent readings can both have gaps, including in the same beat.
 status=0
@@ -233,6 +226,21 @@ if (( status == 40 )); then
 elif (( status != 0 )); then
     exit "$status"
 fi
+# Scan the written rows, not a rewrite that may omit explicit skips.
+# A partial draft has no lyric chart. At grading time we can still
+# exclude ambiguous bars of the original, never fill in the gaps.
+if (( photo )); then
+    scan_input="$tmp/second.angka"
+    if (( status )); then
+        if [[ $(grep -c '^[|]' "$key") != $(grep -c '^[|]' "$readback") ]]; then
+            echo 'cannot match bars to the key; keep one row per bar, using | ? | for a gap' >&2
+            exit "$status"
+        fi
+        scan_input="$key"
+    fi
+    "$0" --blanks "$scan_input"
+    "$0" --unison "$scan_input"
+fi > "$tmp/confirm"
 shift 2
 for n in "$@"; do
     [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad bar number: $n" >&2; exit 2; }
@@ -280,10 +288,10 @@ BEGIN {
     if ($1 == "tie" || $1 == "slur") {
         # Both ends need confirmation when an arc crosses a barline.
         obscured[$2+0] = obscured[$3+0] = 1
-        print "confirm arc", $0
+        print (status ? "key arc" : "confirm arc"), $0
     } else {
         obscured[$1] = 1
-        print "confirm blanks in bar", $0
+        print (status ? "key blanks in bar" : "confirm blanks in bar"), $0
     }
     next
 }

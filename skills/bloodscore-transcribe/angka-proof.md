@@ -183,6 +183,8 @@ On a complete reading, run `pkg/angka/tests/proof.sh --blanks hymn.angka`. It li
 
 A sharper image cannot settle a distinction the page doesn't print. For example, in `| … 3~ | 3 4 [7_[47]] 0 |` the first 3 after the barline continues the tie. If the 4 has no syllable and *Da* starts under the low 7, `w1: _ Da-un la` and `w1: * Da-un la` can produce identical pages. Keep `w1?:` and ask whether the singer holds the preceding syllable on 4 or skips that note. Two verses with identical blank columns can have different answers.
 
+Even a rest after the blank doesn't settle it. In `| … 1^~ | 1^ 3 0 2^' |`, both `* Ke` and `_ Ke` put *Ke* under the high 2. Ask whether the singer sounds the 3 on the preceding syllable or waits until *Ke*.
+
 Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a tie into 4, both 6s take syllable slots. The first falls on beat two, the second halfway through beat three. If the singer skips the first 6 and sings only on the last 6, write `* Pun` for the word *Pun*. Neither zero needs a skip.
 
 Read each lyric row as whole words across barlines before grading. If a word looks odd, check the letter shapes against the page. For example, `ber-la-han` and `per-la-han` take the same three slots. Look for the stem above or below the line before choosing. Keep the printed spelling even if it is unfamiliar.
