@@ -17,6 +17,19 @@ For a blind set, run `pkg/angka/tests/camera.sh --pdf-sheet out/blind 8642197 va
 
 To practice [system ends](angka-proof.md#system-ends) alone, try `9832517 varied`. On the curved angka sheet the repeat continues onto the next line. Count the pickup and record the last bar on each line **before** following the repeat. Compare `proof.sh --systems` and `proof.sh --route` on your draft. Omitting the break after bar 4 leaves the route unchanged but puts all eight bars on one line. Use a fresh seed for grading. Count exact line endings separately from whole bars.
 
+For a clean control, photograph **all eight** prints in the same light at full size. Here the filenames refer to the original typefaces and print settings, not the camera conditions:
+
+```sh
+pkg/angka/tests/camera.sh --pdf-sheet out/control 4387159 varied
+mkdir out/control/clear
+for page in out/control/print/*-1.png; do
+    name=$(basename "$page" -1.png)
+    out/control/angkacamera --sheet clean "$page" > "out/control/clear/$name.jpg"
+done
+```
+
+Read only `clear/`. Make a [margin inventory](angka-proof.md#system-ends) with `| ? |` for each bar. Record the breaths at the right edge, including any just below a credit. On the jianpu curved print, compare the two sharps in bar 4: count the lines under **each** 4, even if the bar already adds up. Use fresh seeds for grading.
+
 ### Targeted exercises
 
 The default meter is 4/4. For a separate trial in 3/4, run `pkg/angka/tests/camera.sh out/triple 491385 3` with a fresh seed. This adds eighth rests on either side of sung notes. Count the last bar after the repeat carefully. With a two-beat pickup it can consist of just one note and an eighth rest sharing one line.
@@ -267,6 +280,15 @@ pkg/angka/tests/proof.sh --photo key.angka corrected.angka
 ```
 
 On a complete draft this runs `--blanks` and `--unison` and withholds each affected bar, even for an exact guess. An arc across a barline withholds both bars. For example, `confirm arc tie 2:5 3:1` asks about the last digit of bar 2 and the first of bar 3. A blank lyric column in bar 2 won't cost that bar twice. Append any other uncertain bar numbers.
+
+To grade the **visible line ends** instead of the key's literal `Break` instructions, supply the `.systems` file from the original print, not a replay:
+
+```sh
+pkg/angka/tests/proof.sh --photo --print out/control/print/angka-curved.systems \
+    out/control/keys/angka-curved.angka corrected.angka
+```
+
+This compares the [ends copied into the draft](angka-proof.md#system-ends) with the actual print, including its automatic wraps and last bar. A missing or extra line end counts against the preceding bar. Return signs, labels and words are still checked separately. For example, on the angka curved page of `7259684 varied`, the print wraps after bar 2 without a `Break` in the key. Copying that wrap is correct. Don't use the default `--systems` layout as a substitute: changing the lyric font can move the wrap. Report the line-end count separately from exact written bars, even when grading an inventory with unreadable notes.
 
 For complete readings with the same bar count, `--photo` also compares [syllables by written digit](angka-proof.md#matching-a-close-up). This counts bars with at least one new syllable in either reading. For example, moving the zero in `0 2` to make `2 0` shifts *Ku* from digit 2 to digit 1 despite an identical lyric row. Conversely, a hold and a skip can put all the words in the same places. Report this count separately. It includes unverified bars and doesn't settle the music or blanks.
 

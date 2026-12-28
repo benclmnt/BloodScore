@@ -683,6 +683,26 @@ test "$("$proof" --systems "$tmp/pagi.angka")" = '3 6'
 test "$("$proof" --breaks "$tmp/pulang.angka")" = '8 16'
 test "$("$proof" --breaks "$tmp/pagi.angka")" = '3 6'
 test "$("$proof" --breaks "$tmp/signs.angka")" = '3 4'
+# The observed print wrapped after bar 3. Copying that line ending is
+# correct even when the key has no Break. It cannot excuse a wrong jump.
+"${scan_mpos[@]}" "$tmp/print.mpos" > "$tmp/page.systems"
+grade=("$proof" --photo --print "$tmp/page.systems" "$tmp/joined.angka")
+"${grade[@]}" "$tmp/signs.angka" > "$tmp/report"
+grep -Fq 'copied line ends 2/2, 0 extra' "$tmp/report"
+grep -Fxq 'by bar ✓✓✓✓' "$tmp/report"
+if "${grade[@]}" "$tmp/start.angka" > "$tmp/report"; then exit 1; fi
+grep -Fq 'sign  <D.S. al Coda: Kembali> vs <D.C. al Coda: Kembali>' "$tmp/report"
+awk '/^Segno$/ {print "Break"} {print}' "$tmp/joined.angka" > "$tmp/moved.angka"
+if "${grade[@]}" "$tmp/moved.angka" > "$tmp/report"; then exit 1; fi
+grep -Fq 'copied line ends 1/2, 1 extra' "$tmp/report"
+grep -Fxq 'by bar ×✓×✓' "$tmp/report"
+for wrong in '' '4' '3 3 4' '3 5' '3? 4'; do
+    echo "$wrong" > "$tmp/wrong.systems"
+    status=0
+    "$proof" --photo --print "$tmp/wrong.systems" "$tmp/signs.angka" "$tmp/signs.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+    test "$status" -eq 2
+    grep -Fq 'cannot match printed line ends' "$tmp/diagnostic"
+done
 cat > "$tmp/margins.angka" <<'EOF'
 do = ?
 ?/4
@@ -698,6 +718,11 @@ D.C. al Fine: Refrain
 V 2. Fine
 EOF
 test "$("$proof" --breaks "$tmp/margins.angka")" = '2? 3 4'
+status=0
+"${grade[@]}" "$tmp/margins.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+test "$status" -eq 40
+grep -Fq 'copied line ends 2/2, 1 extra' "$tmp/report"
+grep -Fq 'line end  <> vs <?>' "$tmp/report"
 if "$proof" --breaks /dev/null > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 grep -Fq 'no written bars' "$tmp/diagnostic"

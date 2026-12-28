@@ -4,7 +4,7 @@
 set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
-    echo '       proof.sh --photo key draft [uncertain-bar ...]' >&2
+    echo '       proof.sh --photo [--print page.systems] key draft [uncertain-bar ...]' >&2
     echo '       proof.sh --breaks draft.angka' >&2
     echo '       proof.sh --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route|--systems complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
@@ -12,10 +12,16 @@ usage() {
 }
 readings=0
 photo=0
+print_map=
 scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
-    --photo) photo=1; shift ;;
+    --photo)
+        photo=1; shift
+        if [[ ${1:-} == --print ]]; then
+            [[ $# -ge 4 && -f $2 ]] || usage
+            print_map=$2; shift 2
+        fi ;;
     --breaks)
         [[ $# == 2 ]] || usage
         # Inventory the line ends copied from the page before the notes
@@ -280,6 +286,14 @@ fi
 # A partial draft has no lyric chart. At grading time we can still
 # exclude ambiguous bars of the original, never fill in the gaps.
 reports=("$tmp/confirm")
+if [[ -n $print_map ]]; then
+    # The reader sees line ends, not which of them were forced. Never
+    # infer the source layout by reflowing either text at default size.
+    "$0" --breaks "$tmp/first.angka" > "$tmp/required"
+    "$0" --breaks "$tmp/second.angka" > "$tmp/copied"
+    cp "$print_map" "$tmp/printed"
+    reports+=(margin=1 "$tmp/required" margin=2 "$tmp/copied" margin=3 "$tmp/printed" margin=0)
+fi
 if (( photo )); then
     scan_input="$tmp/second.angka"
     if (( status )); then
@@ -347,6 +361,19 @@ words {
     if (NF > 1) sung[words,$1] = substr($0, length($1)+2)
     next
 }
+margin {
+    for (i = 1; i <= NF; i++) {
+        if (margin == 1) required[$i] = grading_print = 1
+        if (margin == 2) copied[$i+0] = ($i ~ /[?]$/ ? "?" : "yes")
+        if (margin == 3) {
+            if ($i !~ /^[1-9][0-9]*$/ || $i+0 <= last+0) invalid = 1
+            last = $i+0
+            printed[last] = "yes"
+            ends++
+        }
+    }
+    next
+}
 !file {
     if ($1 == "tie" || $1 == "slur") {
         # Both ends need confirmation when an arc crosses a barline.
@@ -393,6 +420,7 @@ original {
     next
 }
 (/^Break$/ || /^([?] )?(Fine|To Coda|D[.][CS][.]( al (Fine|Coda))?|Ulang .+)(: .*)?$/) && bars[file] {
+    if (ends && $0 == "Break") next
     b = bars[file]
     if (sub(/^[?] /, "")) obscured[b] = pending_close[b] = 1
     sign[file,b] = (sign[file,b] ? sign[file,b] " / " : "") $0
@@ -450,6 +478,13 @@ END {
         if (!bars[i] || written[i] != bars[i]) { print "cannot match written bars in reading", i; exit 2 }
     }
     total = readings && bars[2] > bars[1] ? bars[2] : bars[1]
+    if (grading_print) {
+        for (i in required) if (!(i in printed)) invalid = 1
+        if (invalid || last != bars[1] || bars[1] != bars[2]) {
+            print "cannot match printed line ends to written bars" > "/dev/stderr"
+            exit 2
+        }
+    }
     for (i in unsure) if (i+0 > total) { print "unknown bar", i; exit 2 }
     for (i = 1; i <= total; i++) {
         # Uncertainty prevents credit even for an exact guess. It must
@@ -459,7 +494,10 @@ END {
         label = "bar " i (unverified ? " unverified" : "")
         if (i > bars[1]) { print label, "missing from first reading"; continue }
         if (i > bars[2]) { print label, (readings ? "missing from second reading" : "missing"); continue }
-        music = notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
+        wrap = ends && printed[i] != copied[i]
+        if (ends && printed[i] && !wrap) correct_ends++
+        if (wrap && !printed[i]) extra_ends++
+        music = wrap || notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
         # No alignment across a missing bar. Never count silence or
         # a bar with only held syllables as a successful word check.
         shifted = 0
@@ -481,6 +519,7 @@ END {
             if (i in pending_end) print "  closing barline unverified"
             compare("section", section[1,i], section[2,i])
             compare("sign", sign[1,i], sign[2,i])
+            if (wrap) compare("line end", printed[i], copied[i])
             notation(i)
         }
         if (shifted) compare("syllables by digit", sung[1,i], sung[2,i])
@@ -506,6 +545,7 @@ END {
         if (header[1,i] != header[2,i]) same = 0
         compare("header line " i, header[1,i], header[2,i])
     }
+    if (ends) printf "copied line ends %d/%d, %d extra (including unverified bars)\n", correct_ends, ends, extra_ends
     if (with_words) printf "syllables by digit match in %d/%d bars with words (including unverified bars)\n", placed, with_words
     printf "by bar "
     for (i = 1; i <= total; i++) printf "%s", result[i]
