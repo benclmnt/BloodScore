@@ -225,9 +225,9 @@ fn next() { pick(ix.to_u16()) }
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in [1] + [0] * 13]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in [1] + [0] * 14]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, directions, audio, filters, writes, narrowing, desktop, marks, hymns, archives, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, directions, audio, filters, writes, narrowing, desktop, marks, hymns, archives, properties, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
@@ -242,7 +242,7 @@ fn next() { pick(ix.to_u16()) }
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                                   "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                                   "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood",
-                                  "app/edittest/imports.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
+                                  "app/edittest/imports.blood", "app/edittest/properties.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
                                   "app/edittest/pass_midi.blood", "app/edittest/span_tests.blood", "app/edittest/tie_grips_tests.blood",
                                   "app/edittest/chord_tests.blood", "app/edittest/cross_staff.blood", "app/edittest/repeat_tests.blood", "app/edittest/meter_tests.blood", "app/edittest/staff_types.blood"])
         self.assertEqual(run.call_args_list[5].kwargs["env"]["STUDIO_SCORES"],
@@ -254,6 +254,7 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(marks[1:], ["--marks", "--seed", "14", "--count", "20"])
         self.assertEqual(hymns[1:], ["--check-hymns"])
         self.assertEqual(archives[1:], ["--imports", "--seconds", "120"])
+        self.assertEqual(properties[1:], ["--properties", "--seconds", "120"])
         self.assertIn("--regress", regress)
         self.assertIn("--midi", regress)
         self.assertIn("--midi", edit)
@@ -371,6 +372,27 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(run.call_args_list[1].args[0][2:], list(map(str, files[2:])))
         self.assertIn(f"FAIL {files[1]}", out.getvalue())
         self.assertIn("2 passed, 1 refused, 1 failed of 4", out.getvalue())
+
+    def test_native_properties_union_by_kind_and_resume_without_repeating_probes(self):
+        for folder in ('src/vtest/scores', 'src/src/engraving/tests/all_elements_data'):
+            root = self.case.resolve() / folder
+            root.mkdir(parents=True)
+            for name in ('a.mscx', 'b.mscz', 'skip.xml'):
+                (root / name).touch()
+        replies = [SimpleNamespace(returncode=-6, stdout=b'PASS a\nVARIED Harmony\nPAIRS Harmony.Pid.Color\n'),
+                   SimpleNamespace(returncode=1, stdout=b'REFUSED c\nFAIL d\nVARIED Harmony Note\nPAIRS Harmony.Pid.Color Note.Pid.Color\n')]
+        out = io.StringIO()
+        with patch.dict(os.environ, REFERENCE=str(self.case)), contextlib.redirect_stdout(out), \
+                patch.object(nightly.subprocess, 'run', side_effect=replies) as run:
+            self.assertEqual(nightly.properties([], 10), 1)
+        self.assertEqual(run.call_args_list[0].args[0][1], '--check-properties')
+        self.assertEqual(run.call_args.kwargs['env']['EDITTEST_VARIED'], 'Harmony')
+        self.assertIn('1 passed, 1 refused, 2 failed of 4, 2 kind/property pairs, 2 kinds, 2 probed', out.getvalue())
+
+    def test_no_property_coverage_is_not_a_pass(self):
+        reply = SimpleNamespace(returncode=0, stdout=b'PASS score\n')
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(nightly.subprocess, 'run', return_value=reply):
+            self.assertEqual(nightly.properties([self.score], 10), 2)
 
     def test_each_direct_import_constructor_is_in_the_element_inventory(self):
         # Catch newly introduced kinds even when no current file exercises them.

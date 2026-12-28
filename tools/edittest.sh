@@ -27,7 +27,7 @@ case " $* " in
     ;;
 esac
 if [ "${1:-}" = --check-hymns ]; then exec "$EDITTEST_DRIVER" "$@"; fi
-if [ "${1:-}" = --imports ]; then exec "$PYTHON" -IB "$ROOT/tools/edittest/nightly.py" "$@"; fi
+if [ "${1:-}" = --imports ] || [ "${1:-}" = --properties ]; then exec "$PYTHON" -IB "$ROOT/tools/edittest/nightly.py" "$@"; fi
 if [ "${1:-}" = --marks ]; then
     if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build --frozen bscore.main -o "$BSCORE"); fi
     exec "$PYTHON" -B "$ROOT/tools/edittest/marks.py" "${@:2}"

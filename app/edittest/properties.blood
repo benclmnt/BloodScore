@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// Unlike the edit inventory, this check starts at the first read, before
+// even one normalization pass. Discover the property domain from the
+// reader's output, not the writer: a missing write must not shrink it.
+@derive(Copy, Eq, Hash)
+priv struct Setting {
+    kind: ms_score.ElementType
+    pid: ms_score.Pid
+}
+
+priv struct Survey {
+    fields: Map<ms_score.ElementType, Vec<ms_score.Pid>> = Map.new()
+    seen: Set<Setting> = Set.new()
+    checked: u64 = 0
+    changed: u64 = 0
+    details: Vec<str> = []
+    reported: Set<Setting> = Set.new()
+}
+
+// Payload fields (e.g. Note.pitch) never appear in Item.props. Ask the
+// model once per kind which Pids have storage there.
+priv fn payload(s: ms_score.Score, id: ms_score.ItemId) -> Vec<ms_score.Pid> {
+    let list: Vec<ms_score.Pid> = []
+    for p in 0..ms_score.PROPS.len() {
+        let pid: ms_score.Pid = std.arena.Ordinal.of(p)
+        if !(pid is .Generated) && s.keeps(id, pid) { list.push(pid) }
+    }
+    list
+}
+
+// Some nested items have no EID. Count anonymous occurrences at the
+// same place independently of arena indices and other element kinds.
+@derive(Copy, Eq, Hash)
+priv struct Site {
+    kind: ms_score.ElementType
+    track: u16
+    num: i32
+    den: i32
+    parent: ms_score.Eid
+}
+
+priv fn site(s: ms_score.Score, id: ms_score.ItemId) -> Site {
+    let at = s.tick(id).reduced()
+    Site { kind: s.kind(id), track: s.item(id).track, num: at.num, den: at.den, parent: ms_mscx.eid_of(s, s.parent(id)) }
+}
+
+fn authored(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    if s.is_generated(id) || !s.alive(id) { return false }
+    let parent = s.parent(id)
+    // A second element read into the same slot supersedes the first.
+    if s.kind(id).has_slot() && s.kind(parent) is .Segment && (s.track(id) >= s.ntracks() || s.el(parent, s.track(id)) != id) { return false }
+    // Old key lists can leave redundant entries behind after the
+    // inline signatures have replaced them on the staff.
+    if s.kind(id) is .Keysig && !parent.ok() && s.staff_of(id) < s.staves.len() {
+        for key in s.staves[s.staff_of(id)].keys { if key.value == id { return true } }
+        return false
+    }
+    let m = s.measure_of(id)
+    if m.ok() && s.measure(m).mmrest_count > 0 { return false }
+    if s.kind(id) is .Rest && s.get_bool(id, .Gap) { return false }
+    if s.kind(id) is .BracketItem {
+        let b = s.brackets[s.at(id)]
+        if b.ty is .NoBracket || b.span == 0 { return false }
+    }
+    true
+}
+
+priv fn setting_value(s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid) -> ms_score.PropVal {
+    let kind = s.kind(id)
+    // The file can name the velocity explicitly or use the dynamic's
+    // own value. Compare the result heard in playback in both cases.
+    if kind is .Dynamic {
+        if pid is .Velocity { return .Int(s.dynamic_velocity(id)) }
+        if pid is .VeloChange { return .Int(s.dynamic_change(id)) }
+    }
+    if kind is .SystemDivider && pid is .ScoreFont && s.get_str(id, pid).is_empty() { return .Str(s.style.str(.MusicalSymbolFont)) }
+    // Read206 sets Small on mid-bar changes. Layout always draws a
+    // change small, including when modern XML omits that flag.
+    if kind is .Clef && pid is .Small && s.kind(s.parent(id)) is .Segment && s.segment(s.parent(id)).ty == ms_score.SEG_CLEF { return .Bool(true) }
+    s.get(id, pid)
+}
+
+priv fn describe(v: ms_score.PropVal) -> str {
+    match v {
+        .None => "unset"
+        .Bool(x) => "$x"
+        .Int(x) => "$x"
+        .Real(x) | .Sp(x) => "$x"
+        .Point(p) => "(${p.x},${p.y})"
+        .Fraction(f) => "${f.num}/${f.den}"
+        .Str(x) => std.json.encode(x)
+        .Sym(x) => x.name()
+        .Color(c) => "${c.to_hex()} alpha ${c.a()}"
+        .Duration { ty, dots } => "$ty dots $dots"
+        .Interval { step, ty } => "$step $ty"
+        .Align(a) => "${a.h} ${a.v}"
+        _ => "compound"
+    }
+}
+
+priv fn Survey.inspect(mut survey: Survey, s: ms_score.Score, id: ms_score.ItemId, back: ms_score.Score, other: ms_score.ItemId,
+                       pid: ms_score.Pid, score: u64) {
+    let kind = s.kind(id)
+    // A missing synthetic fragment does not itself lose a track. Check
+    // its actual settings below; compare track assignments on survivors.
+    if pid is .Track && (!other.ok() || s.item(id).track == ms_score.NO_TRACK) { return }
+    let _ = survey.seen.insert(Setting { kind, pid })
+    survey.checked += 1
+    let want = setting_value(s, id, pid)
+    let got = if other.ok() { setting_value(back, other, pid) } else { ms_score.PropVal.None }
+    // Equal fractions can describe different written meters.
+    let same = if pid is .Timesig | .TimesigNominal && want is .Fraction(a) && got is .Fraction(b) { a.identical(b) } else { want == got }
+    if other.ok() && same { return }
+    // An untouched segment has no stored end displacement, and the
+    // writer can omit it entirely. An explicit start of zero does matter.
+    if !other.ok() && kind.is_line_part() && pid is .Offset2 && want is .Point(p) && p.is_null() { return }
+    if kind is .Note && pid is .HasParentheses && other.ok() && s.paren_mode(id) == back.paren_mode(other) && s.sign_pair(id) == back.sign_pair(other) { return }
+    if kind is .Tuplet && other.ok() {
+        // Before 3.0, Number is plain Text. Layout creates today's
+        // tuplet label from the ratio if the old number was empty.
+        if pid is .TextStyle && s.version <= 207 && want == .Int(ms_score.TextStyleType.Default.to_int()) && got == .Int(ms_score.TextStyleType.Tuplet.to_int()) { return }
+        if pid is .Text && want == .Str("") && got == .Str(s.tuplet_text(id)) { return }
+    }
+    // Layout picks the matching glyph for the side. Anchor and
+    // direction are separate properties and must still agree.
+    if kind is .Articulation && pid is .Symbol && want is .Sym(a) && got is .Sym(b) && a.facing(true) == b.facing(true) { return }
+    survey.changed += 1
+    if !survey.reported.insert(Setting { kind, pid }) { return }
+    let at = s.tick(id)
+    let actual = if other.ok() { describe(got) } else { "missing item" }
+    let origin = if s.is_styled(id, pid) { "styled " } else { "" }
+    survey.details.push("score $score ${kind.name()}.$pid track ${s.track(id)} at ${at.num}/${at.den}: $origin${describe(want)} -> $actual")
+}
+
+priv fn Survey.compare(mut survey: Survey, s: ms_score.Score, back: ms_score.Score, score: u64) {
+    let ids: Map<ms_score.Eid, ms_score.ItemId> = Map.new()
+    let places: Map<(Site, u64), ms_score.ItemId> = Map.new()
+    let counts: Map<Site, u64> = Map.new()
+    for i in 1..back.items.len() {
+        let id = ms_score.ItemId.of(i)
+        if !authored(back, id) { continue }
+        let eid = ms_mscx.eid_of(back, id)
+        if eid != ms_score.NO_EID { ids.insert(eid, id); continue }
+        let key = site(back, id)
+        let n = counts.get(key) ?? 0
+        counts.insert(key, n + 1)
+        places.insert((key, n), id)
+    }
+    counts = Map.new()
+    for i in 1..s.items.len() {
+        let id = ms_score.ItemId.of(i)
+        if !authored(s, id) { continue }
+        let eid = ms_mscx.eid_of(s, id)
+        let kind = s.kind(id)
+        let other = if eid != ms_score.NO_EID {
+            let match_id = ids.remove(eid) ?? ms_score.NO_ITEM
+            if match_id.ok() && back.kind(match_id) == kind { match_id } else { ms_score.NO_ITEM }
+        } else {
+            let key = site(s, id)
+            let n = counts.get(key) ?? 0
+            counts.insert(key, n + 1)
+            places.get((key, n)) ?? ms_score.NO_ITEM
+        }
+        if !survey.fields.contains(kind) { survey.fields.insert(kind, payload(s, id)) }
+        if survey.fields.get_view(kind) is .Some(fields) {
+            for pid in fields { survey.inspect(s, id, back, other, pid, score) }
+        }
+        let p = s.item(id).props.to_u64()
+        while p != 0 {
+            let pid = s.props[p].pid
+            // A legacy selection is session state, not a score setting.
+            if !(pid is .Selected) && !s.keeps(id, pid) { survey.inspect(s, id, back, other, pid, score) }
+            p = s.props[p].next.to_u64()
+        }
+    }
+}
+
+priv fn Survey.project(mut survey: Survey, mut d: ms_score.Doc) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    // Use the editor save path. It records the new EIDs on the original
+    // items, so even old scores survive a change of serialization order.
+    let mode = ms_mscx.SaveMode.new(false) ?? return "save mode"
+    let plans = [if d.is_open(i) { bscore.engraving_plan(d.scores[i], false) } else { ms_mscx.EngravingPlan {} } for i in 0..d.scores.len()]
+    let bytes = ms_mscx.save_doc(ms_mscx.Container.new("properties.mscz"), mut d, mode, move plans) ?? return "encode"
+    let back = bscore.read_document("properties.mscz", move bytes, bscore.OpenParams {}) ?? return "reopen"
+    if d.excerpts.len() != back.excerpts.len() { return "part count" }
+    let before = survey.changed
+    survey.details.clear()
+    survey.reported = Set.new()
+    survey.compare(d.scores[0], back.scores[0], 0)
+    for i in 0..d.excerpts.len() {
+        survey.compare(d.scores[d.excerpts[i].score], back.scores[back.excerpts[i].score], i + 1)
+    }
+    if survey.changed == before { "" } else { "${survey.changed - before} changes: ${std.text.join(survey.details, "; ")}" }
+}
+
+fn check_properties(paths: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    let survey = Survey {}
+    let varied: Set<ms_score.ElementType> = Set.new()
+    for name in (std.sys.Env.var("EDITTEST_VARIED") ?? "").split(" ") {
+        if ms_score.ElementType.from_name(name) is .Some(kind) { let _ = varied.insert(kind) }
+    }
+    let status: u8 = 0
+    for path in paths {
+        say("PROPERTIES $path")
+        let bytes = bscore.read_file(path) ?? { say("FAIL $path input unavailable"); status = 1; continue }
+        let d = bscore.read_document(path, move bytes, bscore.OpenParams {}) ?? { say("REFUSED $path"); continue }
+        let detail = survey.project(mut d)
+        let extra = vary_properties(d.scores[0], mut varied) ?? { detail.push(" read probe"); .None }
+        if extra is .Some(probe) {
+            let changed = survey.project(mut probe)
+            if !changed.is_empty() { detail.push(" probe $changed") }
+        }
+        if detail.is_empty() { say("PASS $path") }
+        else { say("FAIL $path ${detail.trim()}"); status = 1 }
+    }
+    say("VARIED ${std.text.join([k.name() for k in varied.items_view()], " ")}")
+    say("PAIRS ${std.text.join(["${x.kind.name()}.${x.pid}" for x in survey.seen.items_view()], " ")}")
+    say("CHECKED ${survey.checked} settings, ${survey.changed} changed, ${survey.seen.len()} pairs")
+    status
+}
+
+priv fn property_source() -> ms_score.Doc fails { ms_mscx.Error } {
+    let symbol = "<Harmony><harmonyInfo><root>14</root></harmonyInfo></Harmony>"
+    let board = "<FretDiagram><strings>5</strings><fretOffset>2</fretOffset></FretDiagram>"
+    let voice = "$symbol$board<Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$voice</voice></Measure></Staff></Score></museScore>"
+    ms_score.Doc.new(ms_mscx.read_mscx(xml)?)
+}
+
+test "native property probes cover both vertical alignment switches even when neither was set in the fixture" {
+    provide { std.sys.Host } { provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+        let survey = Survey {}
+        let seed = property_source()?
+        assert survey.project(mut seed).is_empty()
+        let varied: Set<ms_score.ElementType> = Set.new()
+        let .Some(d) = vary_properties(seed.scores[0], mut varied)? else { assert false; return }
+        assert vary_properties(seed.scores[0], mut varied)?.is_none()
+        let problem = survey.project(mut d)
+        std.test.assert_eq(problem, problem, "")
+        let s = d.scores[0]
+        let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+        for k in [ms_score.ElementType.Harmony, .FretDiagram] {
+            let id = s.child(seg, k)
+            assert s.get_bool(id, .ExcludeVerticalAlign)
+            for pid in [ms_score.Pid.ExcludeVerticalAlign, .Autoplace, .Color] { assert survey.seen.contains(Setting { kind: k, pid }) }
+        }
+        // Diagnostic XML follows 4.7.8: the board keeps the flag but
+        // the symbol loses it. Two diagnostic saves would agree.
+        let diagnostic = ms_mscx.read_mscx(ms_mscx.write_mscx(s))?
+        survey.compare(s, diagnostic, 0)
+        assert survey.reported.contains(Setting { kind: .Harmony, pid: .ExcludeVerticalAlign })
+        assert !survey.reported.contains(Setting { kind: .FretDiagram, pid: .ExcludeVerticalAlign })
+    } }
+}
+
+test "a property belongs to its item, not to its position in a list of identical marks" {
+    let a = "<Harmony><eid>B_B</eid><excludeVerticalAlign>1</excludeVerticalAlign><harmonyInfo><root>14</root></harmonyInfo></Harmony>"
+    let b = "<Harmony><eid>C_C</eid><harmonyInfo><root>14</root></harmonyInfo></Harmony>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>$a$b<Rest><durationType>whole</durationType></Rest></voice></Measure></Staff></Score></museScore>"
+    let s = ms_mscx.read_mscx(xml)?
+    let survey = Survey {}
+    survey.compare(s, ms_mscx.read_mscx(xml.replace("$a$b", "$b$a"))?, 1)
+    assert survey.changed == 0
+    let swapped = xml.replace("B_B", "D_D").replace("C_C", "B_B").replace("D_D", "C_C")
+    survey.compare(s, ms_mscx.read_mscx(swapped)?, 1)
+    assert survey.changed == 1 && survey.details[0].contains("score 1 Harmony.Pid.ExcludeVerticalAlign")
+}
+
+test "native comparisons discover payload properties without consulting the writer" {
+    let d = property_source()?
+    let s = d.scores[0]
+    let other = s.clone()
+    other.notes[0].pitch += 1
+    other.fret_diagrams[0].fret_offset += 1
+    let survey = Survey {}
+    survey.compare(s, other, 0)
+    assert survey.changed == 2
+    assert survey.reported.contains(Setting { kind: .Note, pid: .Pitch })
+    assert survey.reported.contains(Setting { kind: .FretDiagram, pid: .FretOffset })
+}

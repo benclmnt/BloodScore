@@ -37,18 +37,38 @@ def archives(scores, seconds, extra=False):
     return 1 if failed or missing else 0 if passed else 2
 
 
-def archive_batch(paths, seconds, coverage, infer=False):
-    # Resume after the last announced file if an importer traps or times out.
-    command = [os.environ["EDITTEST_DRIVER"], "--check-imports"]
+def properties(scores, seconds):
+    root = Path(os.environ["REFERENCE"]).resolve() / "src"
+    paths = [os.path.abspath(p) for p in scores]
+    if not paths:
+        paths = sorted(str(p) for folder in (root / "vtest/scores", root / "src")
+                       for p in folder.rglob("*.msc[xz]") if p.is_file())
+    pairs, varied = set(), set()
+    passed, refused, failed = archive_batch(paths, seconds, pairs=pairs, varied=varied)
+    kinds = {p.split('.')[0] for p in pairs}
+    for kind in sorted(kinds):
+        print('COVERAGE', kind, *sorted(p.split('.')[-1] for p in pairs if p.startswith(kind + '.')))
+    print(f"PROPERTIES {passed} passed, {refused} refused, {failed} failed of {len(paths)}, "
+          f"{len(pairs)} kind/property pairs, {len(kinds)} kinds, {len(varied)} probed")
+    return 1 if failed else 0 if passed and pairs else 2
+
+
+def archive_batch(paths, seconds, coverage=None, infer=False, *, pairs=None, varied=None):
+    # Resume after the last announced file if a reader or writer traps or times out.
+    mode = "properties" if pairs is not None else "imports"
+    command = [os.environ["EDITTEST_DRIVER"], f"--check-{mode}"]
     if infer:
         command.append("--infer")
     passed = refused = failed = 0
     start = 0
     while start < len(paths):
         batch = paths[start:start + 64]
+        env = os.environ.copy()
+        if varied is not None:
+            env['EDITTEST_VARIED'] = ' '.join(sorted(varied))
         try:
             result = subprocess.run([*command, *batch],
-                                    stdout=subprocess.PIPE, timeout=seconds)
+                                    stdout=subprocess.PIPE, timeout=seconds, env=env)
             output, code = result.stdout, result.returncode
         except subprocess.TimeoutExpired as error:
             output, code = error.stdout or b"", 124
@@ -56,11 +76,17 @@ def archive_batch(paths, seconds, coverage, infer=False):
         done = []
         kinds = []
         for line in lines:
+            if pairs is not None and line.startswith('PAIRS '):
+                pairs.update(line.split()[1:])
+                continue
+            if varied is not None and line.startswith('VARIED '):
+                varied.update(line.split()[1:])
+                continue
             print(line, flush=True)
             if line.startswith("KINDS "):
                 kinds = line.split()[1:]
             if line.startswith(("PASS ", "REFUSED ", "FAIL ")):
-                if not line.startswith("REFUSED "):
+                if coverage is not None and not line.startswith("REFUSED "):
                     coverage.record(batch[len(done)], kinds, line.startswith("PASS "))
                 elif infer:
                     print(f"FAIL required import {batch[len(done)]} refused", flush=True)
@@ -73,11 +99,11 @@ def archive_batch(paths, seconds, coverage, infer=False):
         start += len(done)
         if len(done) < len(batch):
             failed += 1
-            print(f"FAIL {paths[start]} import batch stopped (exit {code})", flush=True)
+            print(f"FAIL {paths[start]} {mode} batch stopped (exit {code})", flush=True)
             start += 1
         elif code != int(errors > 0):
             failed += 1
-            print(f"FAIL unexpected import exit {code}", flush=True)
+            print(f"FAIL unexpected {mode} exit {code}", flush=True)
     return passed, refused, failed
 
 
@@ -101,7 +127,7 @@ def stages(args):
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                      "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                      "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood",
-                     "app/edittest/imports.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
+                     "app/edittest/imports.blood", "app/edittest/properties.blood", "pkg/mei/import_tests.blood", "pkg/guitarpro/import_tests.blood", "pkg/musicxml/check_tests.blood",
                      "app/edittest/pass_midi.blood", "app/edittest/span_tests.blood", "app/edittest/tie_grips_tests.blood",
                      "app/edittest/chord_tests.blood", "app/edittest/cross_staff.blood", "app/edittest/repeat_tests.blood", "app/edittest/meter_tests.blood", "app/edittest/staff_types.blood"]
     yield "narrow", [sys.executable, "-IB", Path(__file__).with_name("narrow.py")]
@@ -109,6 +135,7 @@ def stages(args):
     yield "marks", [ROOT / "tools/edittest.sh", "--marks", "--seed", str(args.seed), "--count", str(args.count)]
     yield "hymns", [ROOT / "tools/edittest.sh", "--check-hymns"]
     yield "imports", [ROOT / "tools/edittest.sh", "--imports", "--seconds", str(args.seconds)]
+    yield "properties", [ROOT / "tools/edittest.sh", "--properties", "--seconds", str(args.seconds)]
     yield "regress", [*runner, "--midi", "--regress"]
     yield "edit", [*runner, "--midi", *sample]
     yield "layout", [*runner, "--layout", *sample]
@@ -119,6 +146,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plain", action="store_true", help="only run verified conversions")
     mode.add_argument("--imports", action="store_true", help="verify the first native archive of every imported score")
+    mode.add_argument("--properties", action="store_true", help="compare every read setting with the first native reopen")
     mode.add_argument("--nightly", action="store_true", help="run every stage in report-only mode")
     parser.add_argument("--extra", action="store_true", help="with --imports, run just the supplemental element fixtures")
     parser.add_argument("--seconds", type=int, default=120, help="budget per edit or layout batch")
@@ -132,6 +160,8 @@ def main():
         parser.error("--extra requires --imports without scores")
     if args.imports:
         return archives(args.scores, args.seconds, args.extra)
+    if args.properties:
+        return properties(args.scores, args.seconds)
     with tempfile.TemporaryDirectory(prefix="edittest-chords-") as chords:
         return run(args, chords)
 

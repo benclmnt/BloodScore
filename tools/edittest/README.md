@@ -10,6 +10,8 @@ tools/edittest.sh --regress
 tools/edittest.sh --regress --midi
 tools/edittest.sh --imports
 tools/edittest.sh --imports gp gpx mei
+tools/edittest.sh --properties
+tools/edittest.sh --properties path/to/score.mscz
 tools/edittest.sh --seconds 120 42 100
 tools/edittest.sh --about selection 7 8 path/to/score.mscz
 blood run edittest.main -- 42 3 --about trim path/to/score.mscx
@@ -81,6 +83,25 @@ fails the full sweep even if every save matched. A focused run only
 reports the kinds seen. Add new kinds to `tools/edittest/foreign.py`
 with a fixture. The runner tests check direct `.create(.Kind, …)` calls;
 for shared constructors and data-driven choices, update the list by hand.
+
+`--properties` reads every native fixture in `src/vtest/scores` and
+`src/src`, or just the supplied files. It compares the first read with
+the first ordinary MSCZ save and reopen, including closed parts. The
+editor save path assigns IDs to older items, so coincident objects can
+be reordered without trading settings. Items without IDs are matched
+by parent, kind, track, beat and occurrence. The check visits both the
+reader's property lists and the fields the score model stores directly.
+`COVERAGE` lists the distinct properties actually checked by kind.
+
+`probe` identifies a separate synthetic input. Once per kind with an
+item ID, the runner inserts XML overrides for common appearance settings,
+the kind's styles and the vertical alignment switches of chord symbols
+and fret diagrams. Only values actually read enter the comparison. Run
+the source file alone to probe all its kinds again. A difference reports
+the score index, kind, property, track, time and first pair of values.
+`styled` marks a stored value supplied by the style. These are leads for
+review, not automatic bug reports: for example, some old settings are
+recomputed by layout. No files are written to the source directory.
 
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
@@ -638,7 +659,8 @@ byte-identical to the second.
 Run `tools/edittest.sh --nightly` with Python 3.12 or later. This is a
 report-only command for a scheduler. It runs normal verified conversions,
 destination, direction and audio checks, Studio selection tests, save
-and reopen tests, the Studio save audit, MusicXML marks, the regression
+and reopen tests, the Studio save audit, MusicXML marks, foreign import
+and native property sweeps, the regression
 list, a fresh edit sample and a layout sample in sequence. The save tests
 include pedal labels after MusicXML import, native saves and an unrelated
 style change. They vary empty and inferred hairpin words and hidden
