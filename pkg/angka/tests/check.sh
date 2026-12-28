@@ -487,11 +487,28 @@ grep -Fxq 'confirm blanks in bar 2 w1:2_' "$tmp/report"
 grep -Fxq 'confirm arc tie 2:2 3:1' "$tmp/report"
 grep -Fxq 'confirm arc slur 4:1 4:2' "$tmp/report"
 grep -Fxq 'by bar ✓???✓' "$tmp/report"
+grep -Fq 'syllables by digit match in 4/4 bars with words' "$tmp/report"
+# A skip looks like a hold. Moving a rest shifts a syllable even
+# though the lyric row stays the same. Do not credit the silent bar.
+sed 's/gi _/gi */' "$tmp/photo.angka" > "$tmp/skip.angka"
+if "$proof" --photo "$tmp/photo.angka" "$tmp/skip.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq 'by bar ✓???✓' "$tmp/report"
+grep -Fq 'syllables by digit match in 4/4 bars with words' "$tmp/report"
+printf 'do = c\n2 ketuk\n| 0 2 |\nw1: Ku\n| 0 0 |\n' > "$tmp/before.angka"
+sed 's/| 0 2 |/| 2 0 |/' "$tmp/before.angka" > "$tmp/after.angka"
+if "$proof" --photo "$tmp/before.angka" "$tmp/after.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq 'bar 1 differs in notation lyrics' "$tmp/report"
+grep -Fxq '  syllables by digit  <w1: 2:Ku> vs <w1: 1:Ku>' "$tmp/report"
+grep -Fq 'syllables by digit match in 0/1 bars with words' "$tmp/report"
+grep -Fxq 'by bar ×✓' "$tmp/report"
 # The scans use the draft, not the key. An extra uncertain bar is
 # counted only once, and a failed scan must not produce a score.
 grep -v '^w[13]: [*]' "$tmp/lead.angka" > "$tmp/sung.angka"
 if "$proof" --photo "$tmp/sung.angka" "$tmp/lead.angka" 3 4 > "$tmp/report"; then exit 1; fi
 grep -Fxq 'by bar ????' "$tmp/report"
+if "$proof" --photo "$tmp/before.angka" "$tmp/lead.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq '2 extra bars' "$tmp/report"
+if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
 # Keep gaps in a frozen draft. Even without a chart for the draft,
 # an exact guess on a different bar still needs confirmation. A tie
 # into the gap costs both bars. Keep showing errors in the clear beats.
@@ -503,6 +520,7 @@ grep -Fq 'expected music at beat 1' "$tmp/diagnostic"
 grep -Fxq 'key blanks in bar 2 w1:2_' "$tmp/report"
 grep -Fxq 'key arc tie 2:2 3:1' "$tmp/report"
 grep -Fxq 'key arc slur 4:1 4:2' "$tmp/report"
+if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
 grep -Fxq '  beat 2  <4> vs <5>' "$tmp/report"
 grep -Fxq 'by bar ✓???✓' "$tmp/report"
 # The mask needs a valid original and matching bar inventory.

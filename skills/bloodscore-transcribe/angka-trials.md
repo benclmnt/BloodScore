@@ -13,7 +13,7 @@ pkg/angka/tests/camera.sh out/trial 82487
 
 Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the pickup length, ties across barlines, lyric font, size and number of sung notes per bar. It splits words across barlines and varies holds and skips after ties. It writes the key in the exporter's compact spelling, checks it byte for byte through MSCZ and compares the original lyric chart with the print input. For example, seed `8327145` in 4/4 generates `Bu-mi _` under `7 . (6 6)` on the curved jianpu sheet. The key says `Bu-mi` because the slur already carries the second syllable across both 6s. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
 
-For a blind set, run `pkg/angka/tests/camera.sh --pdf-sheet out/blind 9375116 mixed` with a fresh seed. This deals eight different exercises without replacement. Identify the meter, section order, verse count and return signs from each photo independently. To practice one difficulty on all eight pages, choose a specific exercise instead.
+For a blind set, run `pkg/angka/tests/camera.sh --pdf-sheet out/blind 8642197 varied` with a fresh seed. This deals eight different exercises without replacement from the full list below. Identify the meter, section order, verse count and return signs from each photo independently. Don't assume the second verse holds the same syllables as the first. Keep `print/` hidden even if you only want to check the exercise types. To replay the original twelve-exercise selection use `9375116 mixed`. To practice one difficulty on all eight pages, choose a specific exercise instead.
 
 ### Targeted exercises
 
@@ -178,6 +178,8 @@ pkg/angka/tests/proof.sh --photo key.angka corrected.angka
 ```
 
 On a complete draft this runs `--blanks` and `--unison` and withholds each affected bar, even for an exact guess. An arc across a barline withholds both bars. For example, `confirm arc tie 2:5 3:1` asks about the last digit of bar 2 and the first of bar 3. A blank lyric column in bar 2 won't cost that bar twice. Append any other uncertain bar numbers.
+
+For complete readings with the same bar count, `--photo` also compares [syllables by written digit](angka-proof.md#matching-a-close-up). This counts bars with at least one new syllable in either reading. For example, moving the zero in `0 2` to make `2 0` shifts *Ku* from digit 2 to digit 1 despite an identical lyric row. Conversely, a hold and a skip can put all the words in the same places. Report this count separately. It includes unverified bars and doesn't settle the music or blanks.
 
 Keep flags and gaps in incomplete drafts. They have no lyric chart, so `--photo` scans the **key** instead to exclude ambiguous bars. `key arc` and `key blanks` describe the original, not a reconstruction of your reading. For instance, a hidden first digit in bar 3 can leave an unconfirmed tie at the end of bar 2 even when you copied bar 2 exactly. The report compares written rows, retains exit status 40 and refuses to grade if the bar counts differ. Keep one music row per bar, using `| ? |` for a completely obscured bar. Never fill a gap from the key.
 

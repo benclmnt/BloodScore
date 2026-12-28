@@ -14,21 +14,24 @@ if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
     shift
 fi
 drafts=
-# Keep the mixed deck stable for replay. Run targeted controls
-# separately so the other pages cannot supply the pattern.
+# Freeze the original mixed deck for replay. The varied deck also
+# samples the single-difficulty exercises without naming them.
+deck=()
+decks='mixed|varied'
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 four_attacks='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$four_attacks"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [mixed|$profiles] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$decks|$profiles] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
-elif [[ ${3-4} == mixed ]]; then
+elif [[ ${3-4} =~ ^($decks)$ ]]; then
     # Draw without replacement. A clean sheet must not give away the
     # rhythm, repeat boundaries or verse count of a harder sheet.
     # Shuffle independently so the single-profile seeds stay reproducible.
+    if [[ $3 == varied ]]; then deck_profiles=$profiles; fi
     IFS='|' read -r -a deck <<< "$deck_profiles"
     state=$2
     for ((i=${#deck[@]}-1; i>0; i--)); do
@@ -588,8 +591,7 @@ for condition in clean glare curved small; do
             source=$input
         else
             input="$out/keys/$name.angka"
-            profile=${3-4}
-            if [[ $profile == mixed ]]; then profile=${deck[n]}; fi
+            profile=${deck[n]:-${3-4}}
             beats=4
             if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
             if [[ $profile == refrain ]]; then beats=2; fi

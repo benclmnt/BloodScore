@@ -251,6 +251,7 @@ fi
 # Scan the written rows, not a rewrite that may omit explicit skips.
 # A partial draft has no lyric chart. At grading time we can still
 # exclude ambiguous bars of the original, never fill in the gaps.
+reports=("$tmp/confirm")
 if (( photo )); then
     scan_input="$tmp/second.angka"
     if (( status )); then
@@ -262,6 +263,14 @@ if (( photo )); then
     fi
     "$0" --blanks "$scan_input"
     "$0" --unison "$scan_input"
+    # The same lyric row can land on different digits after a rest
+    # moves. Conversely a hold and a skip can look exactly alike.
+    # Compare the printed syllables only when both charts exist.
+    if (( !status )); then
+        "$0" --syllables "$tmp/first.angka" > "$tmp/original.words"
+        "$0" --syllables "$tmp/second.angka" > "$tmp/draft.words"
+        reports+=(words=1 "$tmp/original.words" words=2 "$tmp/draft.words" words=0)
+    fi
 fi > "$tmp/confirm"
 shift 2
 for n in "$@"; do
@@ -305,6 +314,10 @@ BEGIN {
     if (status) print "draft failed to import, comparing written rows only"
     n = split(uncertain, list, " ")
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
+}
+words {
+    if (NF > 1) sung[words,$1] = substr($0, length($1)+2)
+    next
 }
 !file {
     if ($1 == "tie" || $1 == "slur") {
@@ -419,7 +432,15 @@ END {
         if (i > bars[1]) { print label, "missing from first reading"; continue }
         if (i > bars[2]) { print label, (readings ? "missing from second reading" : "missing"); continue }
         music = notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
-        lyrics = 0
+        # No alignment across a missing bar. Never count silence or
+        # a bar with only held syllables as a successful word check.
+        shifted = 0
+        if (bars[1] == bars[2] && ((1,i) in sung || (2,i) in sung)) {
+            with_words++
+            shifted = sung[1,i] != sung[2,i]
+            if (!shifted) placed++
+        }
+        lyrics = shifted
         for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
         if (badrow[1,i] || badrow[2,i]) print label, "invalid lyric row"
         else if (unverified) print label
@@ -434,6 +455,7 @@ END {
             compare("sign", sign[1,i], sign[2,i])
             notation(i)
         }
+        if (shifted) compare("syllables by digit", sung[1,i], sung[2,i])
         for (j = 1; j <= verses[i]; j++) {
             if ((i,j) in tentative) print "  verse " j " unverified"
             compare("verse " j, row[1,i,j], row[2,i,j])
@@ -456,11 +478,13 @@ END {
         if (header[1,i] != header[2,i]) same = 0
         compare("header line " i, header[1,i], header[2,i])
     }
+    if (with_words) printf "syllables by digit match in %d/%d bars with words (including unverified bars)\n", placed, with_words
     printf "by bar "
     for (i = 1; i <= total; i++) printf "%s", result[i]
     print ""
     printf "bars %d/%d, header %s, stanza lines %d/%d\n", exact, total, pending ? "unverified" : (same ? "exact" : "differs"), matched, stanzas_total
     if (status) exit status
     exit !(same && exact+0 == bars[1] && bars[1] == bars[2] && matched+0 == lines[1]+0 && lines[1]+0 == lines[2]+0)
-}' "$tmp/confirm" file=1 original=1 "$tmp/first.angka" original=0 "$key" \
+}' "${reports[@]}" \
+   file=1 original=1 "$tmp/first.angka" original=0 "$key" \
    file=2 original=1 "$tmp/second.angka" original=0 "$readback"
