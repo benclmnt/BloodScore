@@ -222,7 +222,15 @@ cmp "$tmp/senja.mscz" "$tmp/keep.mscz"
 "$bin" --lyrics --verse 2 "$tmp/edit.musicxml" > "$tmp/new"
 cmp "$tmp/verse" "$tmp/new"
 printf 'w1: Pa- | gi te-lah da-tang | _ si-ni | Ki-ta ber-nya-nyi | de-ngan ri- | ang |\n' > "$tmp/hold"
-"$bin" --set-lyrics 1 "$tmp/hold" -o "$tmp/cross.angka" "$tmp/pagi.angka"
+# Remapping an existing verse on a repeated score is ambiguous. Refuse
+# without replacing the output, then check the same cross-bar hold on
+# the through-composed version.
+cp "$tmp/pagi.angka" "$tmp/cross.angka"
+if "$bin" --set-lyrics 1 "$tmp/hold" -o "$tmp/cross.angka" "$tmp/pagi.angka" 2>"$tmp/diagnostic"; then exit 1; fi
+grep -q 'cannot remap syllables across repeats' "$tmp/diagnostic"
+cmp "$tmp/pagi.angka" "$tmp/cross.angka"
+sed -e 's/^|:/|/' -e 's/:|$/|/' "$tmp/pagi.angka" > "$tmp/linear.angka"
+"$bin" --set-lyrics 1 "$tmp/hold" -o "$tmp/cross.angka" "$tmp/linear.angka"
 "$bin" --lyrics "$tmp/cross.angka" > "$tmp/new"
 cmp "$tmp/hold" "$tmp/new"
 

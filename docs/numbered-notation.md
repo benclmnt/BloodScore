@@ -126,7 +126,9 @@ A bare question mark could hide a rest or several notes. The checker skips that 
 
 If the next bar is `| 4 5 [6~6] 7 |`, it has three sung notes if the 4 continues a tie and four otherwise. The checker flags any row outside those two counts. It also flags a three-slot verse alongside a four-slot verse because both must follow the same melody. Fill the gap and check again to verify the first attack and any holds across those bars before using the note chart.
 
-The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format. A changed verse uses plain text. Keep a copy of the original for rich text and other notation beyond the lyric syntax.
+The checker reports conflicting syllables, broken hyphens and overlaps with held syllables. In an existing score a missing lyric can be an intentional skip. Review each `*` against the source. Also check hyphens manually in verses with partial lyric lines across repeat jumps. An unchanged line exported for the same verse and voice preserves the original file bytes when saved to the same format.
+
+When correcting an existing verse in a score with repeats or alternate endings, keep the slots, hyphens and holds from `--lyrics`. A hold or word can continue into a different ending on each pass. To move syllables, edit the source `.angka` rows or use the score editor. See [editing lyrics across endings](agents.md) for an example.
 
 ## Choosing a style
 
