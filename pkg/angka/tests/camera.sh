@@ -6,8 +6,9 @@ set -euo pipefail
 export LC_ALL=C
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
-if [[ $# != 2 || ! $2 =~ ^[1-9][0-9]{0,8}$ ]]; then
-    echo "usage: camera.sh NEW-DIRECTORY SEED (1 to 9 digits)" >&2
+beats=${3-4}
+if [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! $beats =~ ^[34]$ ]]; then
+    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4] (seed has 1 to 9 digits)" >&2
     exit 2
 fi
 mkdir "$1"
@@ -20,13 +21,22 @@ blood build angkacamera.main -o "$out/angkacamera"
 # host. Count attacks after joining the bars. A tie across a barline
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
-    awk -v seed="$1" -v meter="$2" '
+    awk -v seed="$1" -v meter="$2" -v beats="$beats" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
         return a[1 + seed % n]
     }
     function d() { return pick("1 2 3 4 5 6 7 1^ 2^ 6_ 7_ 4/ 7\\") }
+    # One sung attack, sometimes off the beat. A rest in the other
+    # half of the beat takes no lyric slot in either verse.
+    function single(    a,k) {
+        a=d()
+        k=pick("1 2 3")
+        if (k==1) return "[0" a "]"
+        if (k==2) return "[" a "0]"
+        return a
+    }
     function pair(    a,b,c,e,k) {
         a=d(); b=d(); c=d(); e=d()
         k=pick("1 2 3 4 5 6 7 8 9 10")
@@ -95,17 +105,21 @@ exercise() {
             tied=""
             if (i==1) line=(pickup==1 ? d() : pair())
             else if (i==8) {
-                line=pair()
-                if (pickup==1) line=line " " d()
+                closing=beats-pickup
+                line=(closing==1 ? single() : pair())
+                if (closing==3) line=line " " d()
             } else if (i==verseTie || i==refrainTie) {
                 tied=d()
                 first=pair()
-                line=first " " d() " " tied "~"
+                if (beats==4) first=first " " d()
+                line=first " " tied "~"
             } else if (incoming!="") {
-                first=incoming " " d()
-                line=first " " pair()
+                # Leave at least two attacks after the tie for a
+                # divided word with a hold before its second syllable.
+                first=(beats==3 ? single() : d())
+                line=incoming " " first " " (beats==3 ? single() : pair())
             } else {
-                first=pair()
+                first=(beats==3 ? single() : pair())
                 line=first " " pair()
             }
             # Attach a breath to the last note or rest, before a closing
@@ -136,8 +150,8 @@ for condition in clean glare curved small; do
         name="$style-$condition"
         base="$out/print/$name"
         key="$out/keys/$name.angka"
-        meter="4 ketuk"
-        if [[ $style == jianpu ]]; then meter="4/4"; fi
+        meter="$beats ketuk"
+        if [[ $style == jianpu ]]; then meter="$beats/4"; fi
         exercise "$(($2+n))" "$meter" > "$key"
         "$bin" -o "$base.mscz" "$key"
         "$bin" -o "$base.angka" "$base.mscz"
