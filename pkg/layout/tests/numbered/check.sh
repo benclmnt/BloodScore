@@ -56,3 +56,26 @@ sed 's/_/*/g;s/ti \*/ti _/' expected > expected-xml
 "$BSCORE" --lyrics from-musicxml/score.mscx > actual-xml
 cmp expected-xml actual-xml
 echo "melisma passed"
+
+# changes has two later keys and two later meters. A combined heading
+# adds two paths on the key, a lone sign adds one on its own element.
+for signs in both key meter neither; do
+    case "$signs" in
+        both)    keys=4; meters=2 ;;
+        key)     keys=3; meters=2 ;;
+        meter)   keys=2; meters=3 ;;
+        neither) keys=2; meters=2 ;;
+    esac
+    awk -v signs="$signs" '
+        !seen && /<KeySig>/ {
+            if (signs=="meter" || signs=="neither") sub(/<KeySig>/,"<KeySig><visible>0</visible>")
+            if (signs=="key" || signs=="neither") sub(/<TimeSig>/,"<TimeSig><visible>0</visible>")
+            seen=1
+        }
+        { print }
+    ' "$scores/changes.mscx" > "$signs.mscx"
+    "$BSCORE" -F -t -T 14 -r 180 -o "$signs.svg" "$signs.mscx"
+    test "$(grep -c 'class="KeySig"' "$signs-1.svg")" -eq "$keys"
+    test "$(grep -c 'class="TimeSig"' "$signs-1.svg")" -eq "$meters"
+done
+echo "heading visibility passed"
