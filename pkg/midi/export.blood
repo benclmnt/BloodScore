@@ -118,6 +118,98 @@ priv struct Active { staff: u64 = 0, count: u64 = 0 }
 @derive(Copy)
 priv struct Restrike { lane: u64, index: u64, staff: u64, tick: i64, pitch: u8 }
 
+/// Keeps the pitch wheel of a channel where it is while its last note rings out, until something else happens there. MuseScore
+/// centers it as the note is released, so that a bent note jumps back to its first pitch.
+priv fn ring_out(mut played: Vec<Played>) {
+    let bent = false
+    for e in played { if e.kind == 0xe0 { bent = true; break } }
+    if !bent { return }
+    let sounding = Vec.filled(256, 0i32)
+    let waiting = Vec.filled(256, std.u64.MAX)
+    let released = Vec.filled(256, false)
+    for i in 0..played.len() {
+        let e = played[i]
+        let v = e.variant.to_u64()
+        let attack = e.kind == 0x90 && e.b != 0
+        if attack || e.kind == 0xe0 {
+            if waiting[v] != std.u64.MAX {
+                let center = played[waiting[v]]
+                center.tick = e.tick
+                center.subtick = e.subtick
+                center.pause_lead_us = e.pause_lead_us
+                center.clock_delta_us = e.clock_delta_us
+                played[waiting[v]] = center
+                waiting[v] = std.u64.MAX
+            }
+        }
+        if attack { sounding[v] += 1; released[v] = false }
+        else if e.kind == 0x90 { sounding[v] -= 1; released[v] = sounding[v] <= 0 }
+        else if e.kind == 0xe0 && e.a == 0 && e.b == 64 && released[v] { waiting[v] = i }
+    }
+    // Nothing follows: playing starts with the wheel centered again.
+    for i in waiting { if i != std.u64.MAX { played[i].kind = 0 } }
+    played.retain { e => e.kind != 0 }
+    played.sort_by { a, b => a.tick.cmp(b.tick).then(a.subtick.cmp(b.subtick)) }
+}
+
+/// Strikes a key once where two staves of an instrument begin it together, such as a tablature with the notes of the staff
+/// above it. The longer of the notes is heard. Bent notes and other ways of playing keep their own strike, and so do the
+/// voices of a staff, as in MuseScore.
+priv fn strike_once(mut lane: Lane) {
+    if lane.variants.is_empty() { return }
+    let bent = [false; 256]
+    for e in lane.played { if e.kind == 0xe0 { bent[e.variant.to_u64()] = true } }
+    let count = lane.played.len()
+    let dropped = false
+    let i: u64 = 0
+    while i < count {
+        let first = lane.played[i]
+        i += 1
+        if first.kind != 0x90 || first.b == 0 || bent[first.variant.to_u64()] { continue }
+        for j in i..count {
+            let other = lane.played[j]
+            if other.tick != first.tick || other.subtick != first.subtick { break }
+            if other.kind != 0x90 || other.b == 0 || other.a != first.a || other.tuning != first.tuning || other.variant == first.variant { continue }
+            if bent[other.variant.to_u64()] || !lane.same_sound(first.variant, other.variant) { continue }
+            let (.Some(end), .Some(stop)) = (lane.release_of(i - 1), lane.release_of(j)) else { continue }
+            if stop > end {
+                let struck = false
+                for k in end + 1..stop {
+                    let e = lane.played[k]
+                    if e.kind == 0x90 && e.b != 0 && e.a == first.a && e.variant == first.variant { struck = true; break }
+                }
+                if struck { continue }
+                lane.played[stop].variant = first.variant
+                lane.played[stop].staff = first.staff
+                lane.played[end].kind = 0
+            } else { lane.played[stop].kind = 0 }
+            lane.played[i - 1].b = std.num.max(lane.played[i - 1].b, other.b)
+            lane.played[j].kind = 0
+            dropped = true
+        }
+    }
+    if dropped { lane.played.retain { e => e.kind != 0 } }
+}
+
+/// Whether two variants are the same voice on different staves, played the same way.
+priv fn Lane.same_sound(lane: Lane, a: u8, b: u8) -> bool {
+    let plain = VoicePatch { voice: 0, articulation: .None }
+    let x = if a == 0 { plain } else { lane.variants[a.to_u64() - 1] }
+    let y = if b == 0 { plain } else { lane.variants[b.to_u64() - 1] }
+    let voices = ms_score.VOICES.to_u8()
+    x.articulation == y.articulation && x.voice != y.voice && x.voice % voices == y.voice % voices
+}
+
+/// Where the note that an event starts ends, unless its key is struck again before.
+priv fn Lane.release_of(lane: Lane, at: u64) -> Option<u64> {
+    let first = lane.played[at]
+    for i in at + 1..lane.played.len() {
+        let e = lane.played[i]
+        if e.kind == 0x90 && e.a == first.a && e.variant == first.variant { return if e.b == 0 { .Some(i) } else { .None } }
+    }
+    .None
+}
+
 // A restrike cuts off the previous attack on its own staff. Ignore
 // intermediate releases; route the last release to the newest attack.
 priv fn fixup_lane(mut lane: Lane, number: u64, mut cuts: Vec<Restrike>) {
@@ -125,7 +217,11 @@ priv fn fixup_lane(mut lane: Lane, number: u64, mut cuts: Vec<Restrike>) {
     lane.played.sort_by { a, b => a.tick.cmp(b.tick).then(a.subtick.cmp(b.subtick)) }
     // FluidSequencer::addNoteEvent schedules every release. Its synth
     // handles restrikes, without ExportMidi cuts on unrelated lanes.
-    if lane.profile.is_some() { return }
+    if lane.profile.is_some() {
+        strike_once(mut lane)
+        ring_out(mut lane.played)
+        return
+    }
     let active = Vec.filled(128, Active {})
     let count: u64 = 0
     for i in 0..lane.played.len() {
