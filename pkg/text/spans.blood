@@ -24,7 +24,7 @@ priv fn endpoint(s: ms_score.Score, cr: ms_score.ItemId, bar: u64, grace: str) -
 
 // The MusicXML stop includes the entire event. Only use an editable
 // endpoint when its end is exactly the native line's exclusive tick.
-priv fn trill_stop(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
+priv fn last_covered(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
     let end = s.spanner(id).tick2()
     let m = s.measure_at(end)
     if m.ok() && s.measure(m).tick == end { m = s.prev_measure(m) }
@@ -51,17 +51,20 @@ priv fn trill_settings(mut out: str, s: ms_score.Score, id: ms_score.ItemId) {
 // of that kind. Give overlapping spans explicit addresses so swapped
 // ends can't compare equal. A slur can share a chord with the next
 // slur, but the last chord of a trill still belongs to that trill.
-fn span_marks(s: ms_score.Score, w: Window) -> Map<ms_score.ItemId,str> {
+fn span_marks(s: ms_score.Score, w: Window, mut rows: Map<str,str>) -> Map<ms_score.ItemId,str> {
     let out: Map<ms_score.ItemId,str> = Map.new()
+    let octaves: Vec<ms_score.ItemId> = []
     let spans: Vec<(ms_score.ItemId,ms_score.ItemId,ms_score.ItemId)> = []
     let latest: Map<(u64,bool),u64> = Map.new()
     let overlaps: Set<ms_score.ItemId> = Set.new()
     for id in s.spanners {
-        if !(s.kind(id) is .Slur | .Trill) || !s.alive(id) || s.is_generated(id) { continue }
+        if !s.alive(id) || s.is_generated(id) { continue }
+        if s.kind(id) is .Ottava { octaves.push(id); continue }
+        if !(s.kind(id) is .Slur | .Trill) { continue }
         let trill = s.kind(id) is .Trill
         let x = s.spanner(id)
         let a = if trill { s.trill_chord(id) } else { x.start }
-        let b = if trill { trill_stop(s, id) } else { x.end }
+        let b = if trill { last_covered(s, id) } else { x.end }
         if !a.ok() || !trill && !b.ok() { continue }
         spans.push((id, a, b))
         if !b.ok() || s.track(a) != s.track(b) { continue }
@@ -76,12 +79,13 @@ fn span_marks(s: ms_score.Score, w: Window) -> Map<ms_score.ItemId,str> {
         }
         latest.insert(key, spans.len()-1)
     }
-    if spans.is_empty() { return out }
+    if spans.is_empty() && octaves.is_empty() { return out }
     let bars: Map<ms_score.ItemId,u64> = Map.new()
     for m in s.measures {
         if s.kind(m) is .Measure { bars.insert(m, bars.len()+1) }
     }
     let marks: Vec<(ms_score.ItemId,bool,str)> = []
+    if !octaves.is_empty() { octave_marks(s, w, bars, octaves, mut marks, mut rows) }
     for (id, from, to) in spans {
         let trill = s.kind(id) is .Trill
         let name = if trill { "trill-line" } else { "slur" }
@@ -117,4 +121,61 @@ fn span_marks(s: ms_score.Score, w: Window) -> Map<ms_score.ItemId,str> {
         out.insert(id, move text)
     }
     out
+}
+
+// An ottava applies to every voice. Only use paired draft tokens when
+// both boundaries match whole events in voice one. Keep the exact
+// interval even when a window shows neither end of the line.
+priv fn octave_marks(s: ms_score.Score, w: Window, bars: Map<ms_score.ItemId,u64>, ids: [ms_score.ItemId],
+                     mut marks: Vec<(ms_score.ItemId,bool,str)>, mut rows: Map<str,str>) {
+    let latest: Map<u64,ms_score.ItemId> = Map.new()
+    let overlaps: Set<ms_score.ItemId> = Set.new()
+    for id in ids {
+        let staff = s.staff_of(id)
+        if latest.lookup(staff) is .Some(prev) && s.spanner(prev).tick2() > s.spanner(id).tick {
+            let _ = overlaps.insert(prev)
+            let _ = overlaps.insert(id)
+            if s.spanner(prev).tick2() >= s.spanner(id).tick2() { continue }
+        }
+        latest.insert(staff, id)
+    }
+    for id in ids {
+        let staff = s.staff_of(id)
+        if w.part != 0 && w.part != s.staves[staff].part + 1 { continue }
+        let x = s.spanner(id)
+        let m = s.measure_at(x.tick)
+        let n = s.measure_at(x.tick2())
+        if s.tick(n) == x.tick2() { n = s.prev_measure(n) }
+        let first = bars.lookup(m) ?? continue
+        let last = bars.lookup(n) ?? continue
+        if first > w.last || last < w.first { continue }
+        let ty = ms_score.OttavaType.at(s.item(id).sub.to_u64()) ?? .Ottava8va
+        let name = ms_mscx.OTTAVA_NAMES[ty.index()]
+        let start = "@$name"
+        if !s.is_visible(id) { start.push("@hidden($name)") }
+        if !s.get_bool(id, .Play) { start.push("@play($name,off)") }
+        if s.is_above(id) != (ty.shift() > 0) {
+            let side = if s.is_above(id) { "above" } else { "below" }
+            start.push("@placement($name,$side)")
+        }
+        color_mark(mut start, s.color(id), name)
+        let offset = x.tick.sub(s.tick(m))
+        let seg = s.find_segment(m, ms_score.SEG_CHORD_REST, offset)
+        let a = if seg.ok() { s.el(seg, s.track(id)) } else { ms_score.NO_ITEM }
+        let b = last_covered(s, id)
+        if first >= w.first && last <= w.last && !overlaps.contains(id) && s.voice(id) == 0 &&
+            a.ok() && b.ok() && !s.get_bool(a, .Gap) && !s.get_bool(b, .Gap) {
+            if a == b { start.push("@end-$name") }
+            else { marks.push((b, false, "@end-$name")) }
+            marks.push((a, true, move start))
+        } else {
+            let from = beat_label(offset.ticks(), s.measure(m).timesig.den)
+            let end = x.tick2().sub(s.tick(n))
+            let until = if end == s.measure(n).ticks { "end" } else { "beat ${beat_label(end.ticks(),s.measure(n).timesig.den)}" }
+            let key = "ottava $first ${s.track(id)} $from"
+            let line = "ottava $start staff ${staff+1} voice ${s.voice(id)+1} from bar $first beat $from until bar $last $until"
+            if rows.remove(key) is .Some(other) { line = "$other\n$line" }
+            rows.insert(key.clone(), move line)
+        }
+    }
 }

@@ -58,6 +58,16 @@ MusicXML gives note dynamics as a percentage of forte, so `<note dynamics="30">`
 
 In `E4+C5/4@head(C5,diamond)@stem(none)`, only C5 has a diamond head and the chord has no stem. Head names follow the native project. `cross` is an X (MusicXML `x`) and `plus` is a + (MusicXML `cross`). In `E4/4@head(E4,normal,half)@parens(E4)`, the quarter note has a hollow head in parentheses. Its duration stays one beat in 4/4. `@scheme(E4,name-pitch)` requests a pitch name in the head. Keep these read-only annotations out of drafts. When writing MusicXML, repeat `<stem>none</stem>` on every member of a stemless chord. Studio uses the last written member to decide whether to draw the stem and the first to set its color.
 
+For an octave line, enter pitches at the octave shown by the noteheads. Put the start and end on voice 1. Every voice on that staff shifts through the **whole last event**. Here the printed E4 and F4 sound E5 and F5. The G4 after the line sounds G4.
+
+    part Piano
+    1.1.1 C4/2 E4/2@8va
+    2.1.1 F4/4@end-8va G4/4 C4/2
+
+Use `@8va`, `@15ma` or `@22ma` to sound one, two or three octaves higher. Use `@8vb`, `@15mb` or `@22mb` to sound lower. Match the end to the start, as in `B6/1@15mb@end-15mb` for a single printed B6 that sounds B4. MusicXML stores the sounding octave and uses `type="down"` for 8va.
+
+With just bar 1 in view, `ottava @8va staff 1 voice 1 from bar 1 beat 3 until bar 2 beat 2` gives the exact boundaries. The first unshifted beat is bar 2 beat 2. Include both bars to see the editable pair. Overlaps, lines anchored in another voice and lines stopping inside a note also use this read-only form. Keep those in the original project.
+
 Put a standalone ornament on the chord at the beat where it should print. The following bar has a trill on beat 1 and a turn on beat 3. Each chord takes one lyric slot.
 
     part Soprano

@@ -16,6 +16,8 @@ The melody check adds a trill on beat 1, moves it to beat 2 or hides it. It also
 
 The melody check adds a slur or a wavy trill line, moves its start or end, then compares nested and crossing pairs that use the same four beats. A separate case starts and stops a trill line on one note. The grader pairs MusicXML endpoints by kind and number within each part and compares their locations, so renumbering alone cannot fail a correct answer. In skill mode a one-bar diff must still locate a changed endpoint outside that bar.
 
+The octave-line check holds the sounding pitches fixed across six versions of the melody. It changes the printed octave and moves each endpoint separately. In skill mode the two-bar crops must differ, a one-bar diff must locate the change outside the window and a missing end must take one correction with the old project intact.
+
 The melody self-test also places a dynamic during a whole note. The grader compares its beat independently of any sound offset. A change from beat 2 to 3 must be detected, even with playback held fixed. An offset of two quarters from the start and minus two from the end must agree. In skill mode the four variants, including a hidden mark, are compared again after native save.
 
 The melody self-test also moves an extender while keeping pitches and syllables fixed. It treats `<extend/>` and `<extend type="start"/>` alike. In skill mode it checks the end of a line on a tied continuation in bar 2 and edits an earlier word without changing the line. A short hold and a longer one can export to the same MusicXML. Grading must reject the short version against the long target even after conversion. A lyric edit that would lengthen the hold on export must leave the previous file intact.

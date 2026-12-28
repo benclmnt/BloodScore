@@ -115,7 +115,24 @@ pub struct Dynamic {
     pub instrument: bool
 }
 
+// Both ends are event onsets in voice one. The editor includes the
+// whole final event and applies the line to every voice on the staff.
+@derive(Copy)
+pub struct OctaveLine {
+    pub track: u64
+    pub ty: ms_score.OttavaType
+    pub first: (u64,i32)
+    pub last: (u64,i32)
+}
+
+priv struct OpenOctave {
+    ty: ms_score.OttavaType
+    first: (u64,i32)
+    missing: Problem
+}
+
 pub struct Draft {
+    pub octaves: Vec<OctaveLine> = []
     pub sources: Sources = Sources {}
     pub xml: Vec<u8>
     pub dynamics: Vec<Dynamic> = []
@@ -170,6 +187,10 @@ priv struct Book {
     // One open phrase per voice. Retain its source for a missing end.
     slurs: Map<u64, Problem> = Map.new()
     trills: Map<u64, Problem> = Map.new()
+    open_octaves: Map<u64,OpenOctave> = Map.new()
+    // Voice one supplies the playback shifts for all voices of this bar.
+    shifts: Vec<(i32,i32)> = []
+    octaves: Vec<OctaveLine> = []
     new_meter: bool = false
     new_keys: Set<u64> = Set.new()
 }
@@ -246,6 +267,9 @@ priv fn Book.start_bar(mut b: Book, bar: u64) fails { Problem } {
 }
 
 priv fn Book.header(mut b: Book, key: str, value: str, line: u64) fails { Problem } {
+    if key == "ottava" {
+        fail Problem { line, column: 1, message: "ottava $value is read-only. Include both endpoints in --text or edit the original score" }
+    }
     if key is "meter" | "tempo" | "key" {
         let bar = b.bars.len()+1
         if b.change == 0 { b.change = line }
@@ -363,6 +387,41 @@ priv fn Book.trill(mut b: Book, r: Row, beat: f64, column: u64, mark: str, rest:
     }
 }
 
+priv fn Book.octave(mut b: Book, r: Row, tick: i32, end: i32, column: u64, mark: str) -> bool fails { Problem } {
+    let stop = mark.starts_with("end-")
+    let name = mark[(if stop { 4 } else { 0 })..]
+    for i in 0..ms_mscx.OTTAVA_NAMES.len() {
+        if name != ms_mscx.OTTAVA_NAMES[i] { continue }
+        let ty = ms_score.OttavaType.at(i) ?? return false
+        let where = "${r.where_at()}, beat ${beat_at(tick,b.meter.den)}"
+        let line = r.line
+        if r.voice != 1 {
+            fail Problem { line, column, message: "$where: @$mark affects the entire staff. Put both ends on voice 1" }
+        }
+        let track = r.track()
+        let here = (r.bar,tick)
+        if stop {
+            let .Some(open) = b.open_octaves.remove(track) else {
+                fail Problem { line, column, message: "$where: @$mark needs @$name on the first event covered in this staff" }
+            }
+            if open.ty != ty {
+                fail Problem { line, column, message: "$where: @$mark does not match the octave line on line ${open.missing.line}. Use @end-${ms_mscx.OTTAVA_NAMES[open.ty.index()]}" }
+            }
+            b.shifts.push((end, 0))
+            b.octaves.push(OctaveLine { track, ty, first: open.first, last: here })
+        } else {
+            if b.open_octaves.contains(track) || !b.shifts.is_empty() && b.shifts[b.shifts.len()-1].0 > tick {
+                fail Problem { line, column, message: "$where: overlapping octave lines. End the previous line on an earlier event or remove @$name" }
+            }
+            let missing = Problem { line, column, message: "$where: unfinished @$name. Add @end-$name on the last event covered in voice 1, including for a single note" }
+            b.shifts.push((tick, ty.shift()))
+            b.open_octaves.insert(track, OpenOctave { ty, first: here, missing: move missing })
+        }
+        return true
+    }
+    false
+}
+
 priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem } {
     let d = [std.num.parse_u64(x) ?? 0 for x in address.split(".")]
     let prev = b.rows.len()
@@ -386,7 +445,13 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
         if r.voice != v+1 { fail missing_row(n, r.bar, p, v+1) }
     } else if r.part != p+1 || r.voice != 1 { fail missing_row(n, r.bar, p+1, 1) }
     let track = r.track()
-    if r.voice == 1 { b.shared_marks.clear() }
+    if r.voice == 1 {
+        b.shared_marks.clear()
+        b.shifts.clear()
+        if b.open_octaves.get_view(track) is .Some(previous) { b.shifts.push((0, previous.ty.shift())) }
+    }
+    let shift: i32 = 0
+    let change: u64 = 0
     r.before = b.counts.get(track) ?? 0
     let at = address.len()
     let ticks: i32 = 0
@@ -465,6 +530,7 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
         let slurs = ""
         let trill = ""
         for mark in marks[1..] {
+            if b.octave(r, ticks-count, ticks, start+1, mark)? { continue }
             if mark is "trill-line" | "end-trill-line" {
                 b.trill(r, beat, start+1, mark, rest, mut trill)?
                 continue
@@ -515,6 +581,10 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
         // Each stop names a distinct member. One fresh pitch makes the
         // entire chord a lyric attack, even if all other members sustain.
         if !rest && stops.len() < pitches.len() { r.attacks.push(ticks-count) }
+        while change < b.shifts.len() && b.shifts[change].0 <= ticks-count {
+            shift = b.shifts[change].1
+            change += 1
+        }
         let seen: Set<i32> = Set.new()
         dyn = ""
         for j in 0..pitches.len() {
@@ -530,6 +600,9 @@ priv fn Book.row(mut b: Book, address: str, line: str, n: u64) fails { Problem }
             else {
                 let (midi, tpc) = pitch(pitches[j]) ?? fail error
                 if !seen.insert(midi) { fail error }
+                if !ms_score.pitch_valid(midi + shift) {
+                    fail Problem { line: n, column: start+1, message: "${r.where_at()}, beat $beat: ${pitches[j]} under the octave line sounds outside MIDI 0–127. Change the printed octave or shorten the line in voice 1" }
+                }
                 note.push("<pitch><step>${ms_score.tpc_letter(tpc)}</step><alter>${ms_score.tpc_alter(tpc)}</alter><octave>${ms_score.playing_octave(midi,tpc)}</octave></pitch>")
             }
             note.push("<duration>$count</duration>")
@@ -689,6 +762,10 @@ fn read_rows(text: str) -> Draft fails { Problem } {
             fail Problem { line: e.line, column: e.column, message: "part ${key.0/ms_score.VOICES+1}, bar ${state.bar}, voice ${key.0%ms_score.VOICES+1}, verse ${key.1}: ${e.message}" }
         }
     }
+    if !b.open_octaves.is_empty() {
+        let first = b.open_octaves.keys_view()[0]
+        if b.open_octaves.remove(first) is .Some(open) { fail move open.missing }
+    }
     if !b.slurs.is_empty() {
         let first = b.slurs.keys_view()[0]
         if b.slurs.remove(first) is .Some(e) { fail e }
@@ -715,7 +792,7 @@ fn read_rows(text: str) -> Draft fails { Problem } {
         if r.backward { repeat = 0 }
     }
     if repeat > 0 { fail Problem { line: repeat, column: 1, message: "bar $start, beat 1: unfinished repeat, add :| to the last repeated bar" } }
-    let draft = Draft { xml: b.xml(), sources: move b.sources, dynamics: move b.dynamics }
+    let draft = Draft { xml: b.xml(), octaves: move b.octaves, sources: move b.sources, dynamics: move b.dynamics }
     for r in b.rows {
         for line in r.lines {
             for i in 0..line.slots.len() {
@@ -887,5 +964,20 @@ test "a trill line must close in its own voice and cannot share its last chord" 
         let .Err(e) = try parse("part Duo\n1.1.1 $notes") else { assert false; return }
         assert e.line == (if detail == "voice 2" { 3 } else { 2 }) && e.column == col
         assert e.message.contains("part 1, bar 1") && e.message.contains(detail) && e.message.contains("beat ")
+    }
+}
+
+test "octave lines need a matching end and cannot overlap on the same staff" {
+    for (row, hint) in [
+        ("C4/1@8va", "Add @end-8va"),
+        ("C4/1@end-8vb", "needs @8vb"),
+        ("C4/1@8va@end-15ma", "Use @end-8va"),
+        ("C4/1@15mb@8vb", "overlapping"),
+        ("C4/1@8va@end-8va@8vb", "overlapping"),
+        ("C4/1\n1.1.2 G3/1@8va", "voice 1"),
+        ("C4/1@22mb@end-22mb\n1.1.2 C1/1", "outside MIDI")
+    ] {
+        let .Err(e) = try parse("part Piano\n1.1.1 $row") else { assert false; return }
+        assert e.column == 7 && e.message.contains(hint) && e.message.contains("bar 1") && e.message.contains("beat 1")
     }
 }

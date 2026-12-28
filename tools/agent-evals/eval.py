@@ -106,6 +106,25 @@ def ornament_signature(group):
                mark.get("departure"), mark.get("smufl"), mark.get("type"), mark.get("placement"))
 
 
+def pair_span(rows, spans, part, arc, kind, point, style):
+    # MusicXML numbers pair endpoints locally. A stop can precede
+    # its start in file order when the two are in different voices.
+    if kind == "continue":
+        return
+    if kind not in ("start", "stop"):
+        raise ValueError(f"expected a {arc.tag} start or stop")
+    key = arc.tag, int(arc.get("number", "1"))
+    if key not in spans:
+        spans[key] = kind, point, style
+        return
+    prev, other, first_style = spans.pop(key)
+    if prev == kind:
+        raise ValueError(f"duplicate {arc.tag} endpoint")
+    if kind == "start":
+        point, other, first_style = other, point, style
+    rows.append((arc.tag, part, other, point, first_style))
+
+
 def signature(xml):
     root = ET.fromstring(xml)
     ids = [p.get("id") for p in root.findall("part-list/score-part")]
@@ -145,6 +164,14 @@ def signature(xml):
                     for dynamics in n.findall("direction-type/dynamics"):
                         rows.append(("dynamics", p, m, anchor, dynamics.get("print-object", "yes"),
                                      tuple((mark.tag, mark.text) for mark in dynamics)))
+                    for shift in n.findall("direction-type/octave-shift"):
+                        # MusicXML keeps the sounding octave in the pitch.
+                        # Both the octave line and its interval matter.
+                        direction = shift.get("type")
+                        kind = "start" if direction in ("up", "down") else direction
+                        style = direction, int(shift.get("size", "8")), ink(shift)
+                        point = m, anchor, int(n.findtext("staff", "1"))
+                        pair_span(rows, spans, p, shift, kind, point, style)
                     for wedge in n.findall("direction-type/wedge"):
                         rows.append(("wedge", p, m, anchor, wedge.get("type")))
                     for sound in n.iter("sound"):
@@ -196,29 +223,12 @@ def signature(xml):
                 # Voice labels are arbitrary. A switch to another voice, even
                 # with the right sounding pitch and onset, splits the line.
                 voice = voices.setdefault(n.findtext("voice", "1"), len(voices))
-                # Slurs and wavy lines join chords. Numbering is local to a part and a
-                # stop can be written first when voices cross. Compare pairs
-                # of addresses, never the exporter's choice of number.
                 for group in n.findall("notations"):
                     attack["ornaments"].extend(ornament_signature(group))
                     for arc in group.findall("slur") + group.findall("ornaments/wavy-line"):
-                        kind = arc.get("type")
-                        if kind == "continue":
-                            continue
-                        if kind not in ("start", "stop"):
-                            raise ValueError(f"expected a {arc.tag} start or stop")
-                        key = arc.tag, int(arc.get("number", "1"))
                         point = (m, start, int(n.findtext("staff", "1")), voice)
                         style = (group.get("print-object", "yes"), arc.get("line-type", "solid"), ink(arc))
-                        if key not in spans:
-                            spans[key] = kind, point, style
-                            continue
-                        prev, other, first_style = spans.pop(key)
-                        if prev == kind:
-                            raise ValueError(f"duplicate {arc.tag} endpoint")
-                        if kind == "start":
-                            point, other, first_style = other, point, style
-                        rows.append((arc.tag, p, other, point, first_style))
+                        pair_span(rows, spans, p, arc, arc.get("type"), point, style)
                 visible = n.get("print-object", "yes") == "yes" and n.findtext("notehead") != "none"
                 cue = n.find("cue") is not None and n.find("rest") is None
                 small = cue or n.find("type[@size='cue']") is not None or n.find("type[@size='grace-cue']") is not None
@@ -233,7 +243,7 @@ def signature(xml):
                 rows.append((p, m, attack["start"], attack["stemless"], attack["color"],
                              attack["ornaments"], sorted(attack["notes"], key=str)))
         if spans:
-            raise ValueError("unpaired slur or wavy-line endpoint")
+            raise ValueError(f"unpaired {next(iter(spans))[0]} endpoint")
         # A key can change under a sustained note. Measure the actual
         # time, even if no attack falls between two different signatures.
         previous = 0
@@ -294,7 +304,7 @@ def check(paths, answers, binary):
                 # syllable. Require every musical row to survive, even
                 # when the exported XML alone matches the answer.
                 diff = subprocess.run([binary, "--diff", path, export], capture_output=True, text=True)
-                if diff.returncode not in (0, 1) or re.search(r"^[+-] (?:bar |w\d+:|\d+\.\d+\.\d+ )", diff.stdout, re.M):
+                if diff.returncode not in (0, 1) or re.search(r"^[+-] (?:bar |ottava |w\d+:|\d+\.\d+\.\d+ )", diff.stdout, re.M):
                     return False
                 xml = export.read_bytes()
         if signature(xml) != signature(answer):
@@ -704,6 +714,52 @@ def check_ornaments(args, folder, plain):
                             "Keep one @trill", ("@trill@trill", "@trill"))
 
 
+def check_octaves(args, folder, plain):
+    """Move the octave line without changing any sounding pitch."""
+    variants = [signature(plain)]
+    images = set()
+    for name, kind, size, start, stop, first, last in (
+            ("high", "down", 8, 0, 6, "E3/4@8va", "E3/4@end-8va"),
+            ("late", "down", 8, 1, 6, "G3/4@8va", "E3/4@end-8va"),
+            ("short", "down", 8, 0, 5, "E3/4@8va", "D3/4@end-8va"),
+            ("low", "up", 8, 0, 6, "E5/4@8vb", "E5/4@end-8vb"),
+            ("double", "up", 15, 0, 6, "E6/4@15mb", "E6/4@end-15mb"),
+            ("single", "down", 8, 0, 1, "E3/4@8va@end-8va", "G4/4")):
+        root = ET.fromstring(plain)
+        for index, direction in ((start, kind), (stop, "stop")):
+            bar = root.findall(".//measure")[index // 4]
+            pos = list(bar).index(bar.findall("note")[index % 4])
+            node = ET.Element("direction")
+            ET.SubElement(ET.SubElement(node, "direction-type"), "octave-shift",
+                          type=direction, size=str(size), number="3")
+            bar.insert(pos, node)
+        xml = ET.tostring(root)
+        assert signature(xml) not in variants
+        variants.append(signature(xml))
+        if not args.skill:
+            continue
+        base = folder / f"octave-{name}"
+        source = base.with_suffix(".musicxml")
+        source.write_bytes(xml)
+        round_trip(args.binary, base)
+        saved = base.with_suffix(".mscz")
+        subprocess.run([args.binary, "--diff", source, saved], check=True)
+        text = base.with_suffix(".bstext").read_text()
+        assert first in text and last in text, text
+        assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
+        png = base.with_suffix(".png")
+        subprocess.run([args.binary, "--render", saved, "--bars", "1-2", "-r", "180", "-o", png], check=True)
+        assert png.read_bytes() not in images
+        images.add(png.read_bytes())
+    if args.skill:
+        for name, bars, expected in (("late", "2-2", "from bar 1 beat 2"), ("short", "1-1", "until bar 2 beat 2")):
+            delta = subprocess.run([args.binary, "--diff", folder / "octave-high.mscz",
+                                    folder / f"octave-{name}.mscz", "--bars", bars], capture_output=True, text=True)
+            assert delta.returncode == 1 and expected in delta.stdout, delta
+        check_melody_repair(args.binary, folder / "octave-high", ("@end-8va", ""), "Add @end-8va",
+                            ("E3/4 D4/4", "E3/4@end-8va D4/4"))
+
+
 def check_spans(args, folder, plain, mark):
     """Check both ends and the pairing, independent of note or lyric changes."""
     def phrased(*pairs, number=1):
@@ -1056,6 +1112,7 @@ def trial(args, name, prompt, source, answers, image):
             assert signature(explicit) == signature(answers[0])
             assert signature(answers[0].replace("<note>", '<note dynamics="0">', 1)) == signature(answers[0])
             check_ornaments(args, folder, answers[0])
+            check_octaves(args, folder, answers[0])
             for mark in ("slur", "trill-line"):
                 check_spans(args, folder, answers[0], mark)
             check_lyric_styles(args, folder, answers[0])

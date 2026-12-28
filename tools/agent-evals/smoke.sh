@@ -281,7 +281,13 @@ for range in 1-1 2-2; do
     "$b" --render "$work/pages.musicxml" --bars "$range" -o "$work/$range.png"
     test -s "$work/$range.png"
 done
-sed -n '/^    part Violin$/,/^    .*@small(R)$/s/^    //p' docs/agents.md > "$work/cues.bstext"
+# Select a whole indented example by its notation. Several examples
+# can have the same part name.
+draft_example() {
+    awk -v token="$1" 'BEGIN { RS = "" }
+        /^    part / && index($0, token) { print }' docs/agents.md | sed 's/^    //'
+}
+draft_example '@small(R)' > "$work/cues.bstext"
 "$b" check "$work/cues.bstext" --json
 "$b" -o "$work/cues.mscz" "$work/cues.bstext"
 "$b" --text "$work/cues.mscz" | sed -n '/^part /,$p' > "$work/cues.txt"
@@ -291,7 +297,7 @@ code=0
 "$b" check "$work/bad-cue.bstext" --json 2>"$work/cue-error" || code=$?
 test "$code" = 40
 grep -q '"line":2,"column":7.*beat 1.*@cue(G4).*@cue(E4)' "$work/cue-error"
-sed -n '/^    part Harp$/,/^    .*@velocity(E4,27)/s/^    //p' docs/agents.md > "$work/velocity.bstext"
+draft_example '@velocity(E4,27)' > "$work/velocity.bstext"
 "$b" check "$work/velocity.bstext" --json
 "$b" -o "$work/velocity.mscz" "$work/velocity.bstext"
 "$b" --text "$work/velocity.mscz" | sed -n '/^part /,$p' > "$work/velocity.txt"
@@ -301,9 +307,14 @@ code=0
 "$b" check "$work/bad-velocity.bstext" --json 2>"$work/velocity-error" || code=$?
 test "$code" = 40
 grep -q '"line":2,"column":10.*beat 1.*@velocity(E4,0).*1 to 127' "$work/velocity-error"
+draft_example '@end-8va' > "$work/octaves.bstext"
+"$b" check "$work/octaves.bstext" --json
+"$b" -o "$work/octaves.mscz" "$work/octaves.bstext"
+"$b" --diff "$work/octaves.bstext" "$work/octaves.mscz"
+"$b" --text "$work/octaves.mscz" --bars 1-1 | grep -q 'ottava @8va staff 1 voice 1 from bar 1 beat 3 until bar 2 beat 2'
 # The chord on beat 2 only sustains. A fresh E4 on beat 3 takes
 # the second syllable and carries it through beat 4.
-sed -n '/^    part Piano$/,/^    w1: Hold on |$/s/^    //p' docs/agents.md > "$work/ties.bstext"
+draft_example 'w1: Hold on |' > "$work/ties.bstext"
 "$b" check "$work/ties.bstext" --json
 "$b" -o "$work/ties.mscz" "$work/ties.bstext"
 "$b" --diff "$work/ties.bstext" "$work/ties.mscz"
