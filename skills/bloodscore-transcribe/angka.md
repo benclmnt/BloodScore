@@ -77,6 +77,8 @@ Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5
 
 Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a tie into 4, both 6s take syllable slots. The first falls on beat two, the second halfway through beat three. A single syllable under the last 6 with no extension from the previous bar gives `* Pun` for the word *Pun*. Neither zero needs a skip.
 
+For a long tie, count the continuation marks on each side of the barline. In `| 1 2 3~ . | 3' . . . |`, the 3 lasts six beats. Write the tie and breath on their digits even when the printed breath comes after the last dot. The second bar takes no lyric row. A bar of four zeros also takes no row. If only the outer zeros are visible, keep the middle beats unknown until you can check them.
+
 Check above each closing repeat for a breath. The two repeat dots sit beside the barline at digit height. A comma higher up, just before the barline, belongs to the last note. In `[61'] :|` write it inside the brackets. After a retake, check the unobscured ends of the system again too.
 
 Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
@@ -107,6 +109,16 @@ pkg/angka/tests/camera.sh out/trial 82487
 Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the pickup length, ties across barlines, lyric font, size and number of sung notes per bar. It splits words across barlines and varies holds and skips after ties. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
 
 The default meter is 4/4. For a separate trial in 3/4, run `pkg/angka/tests/camera.sh out/triple 491385 3` with a fresh seed. This adds eighth rests on either side of sung notes. Count the last bar after the repeat carefully. With a two-beat pickup it can consist of just one note and an eighth rest sharing one line.
+
+Use `pkg/angka/tests/camera.sh out/long 827306 sustain` to practice long notes in 4/4. Each page includes a tie through an entire bar, a different tie ending partway through a bar and four beats of silence.
+
+To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
+
+```sh
+pkg/angka/tests/camera.sh out/proofs --readings out/drafts
+```
+
+Compare `out/proofs/photos/` with the original shots. This uses only the drafts and the filenames. Matching pictures can still hide different readings under glare. Freeze the reviews and list uncertain bars before grading.
 
 For the glare pages, freeze both readings from the original shots before opening `retakes/`. These show the same pages with the light moved to the other side. Make a third copy of the reviewed draft. Match each obscured region by system, bar and verse, then fill it from the second shot. Keep the first shot for any regions the new reflection covers. Run `--lyrics-check` again and report the retake score separately.
 

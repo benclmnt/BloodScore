@@ -6,14 +6,23 @@ set -euo pipefail
 export LC_ALL=C
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
-beats=${3-4}
-if [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! $beats =~ ^[34]$ ]]; then
-    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4] (seed has 1 to 9 digits)" >&2
+drafts=
+profile=4
+if [[ $# == 3 && $2 == --readings ]]; then
+    drafts="$(cd "$3" && pwd)"
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain)$ ]]; then
+    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain] (seed has 1 to 9 digits)" >&2
+    echo "       camera.sh NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
+else
+    profile=${3-4}
 fi
+beats=$profile
+if [[ $profile == sustain ]]; then beats=4; fi
 mkdir "$1"
 out="$(cd "$1" && pwd)"
-mkdir "$out"/{photos,retakes,keys,print}
+mkdir "$out"/{photos,retakes,print}
+if [[ -z $drafts ]]; then mkdir "$out/keys"; fi
 cd "$root"
 blood build angkacamera.main -o "$out/angkacamera"
 
@@ -21,7 +30,7 @@ blood build angkacamera.main -o "$out/angkacamera"
 # host. Count attacks after joining the bars. A tie across a barline
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
-    awk -v seed="$1" -v meter="$2" -v beats="$beats" '
+    awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -71,7 +80,7 @@ exercise() {
         start=carry[v]
         carry[v]=""
         if (start!="") n-=split(start,word," ")
-        if ((i==1 && v==pickupVerse) || tied!="") {
+        if ((i==1 && v==pickupVerse) || (tied!="" && profile!="sustain")) {
             kind=(i==1 ? "join" : pick("join extend hold skip"))
             if (kind=="join" || kind=="extend") {
                 split(two_syllables(),word,"-")
@@ -88,6 +97,25 @@ exercise() {
         gsub(/ +/," ",row)
         return row
     }
+    # One tie takes the whole next bar. The other leaves room
+    # for a new syllable after two beats.
+    function sustain(    a,b,k) {
+        a=d(); b=d()
+        if (i==8) return a (pickup==1 ? " . ." : " .")
+        if (i==verseTie || i==refrainTie) {
+            tied=a
+            return pair() " " tied "~ ."
+        }
+        if (incoming!="") {
+            if (i==longTie+1) return incoming " . . ."
+            return incoming " . " pair()
+        }
+        if (i>=5) return "0 0 0 0"
+        k=pick("1 2 3")
+        if (k==1) return a " . . [." b "]"
+        if (k==2) return a " . . " b
+        return b " " a " . ."
+    }
     BEGIN {
         print "do = " pick("g d bes es fis f")
         print meter
@@ -99,11 +127,13 @@ exercise() {
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")
         refrainTie=pick("5 6")
+        if (profile=="sustain") longTie=pick(verseTie " " refrainTie)
         for (i=1; i<=8; i++) {
             if (i==5) print "Refrein"
             incoming=tied
             tied=""
             if (i==1) line=(pickup==1 ? d() : pair())
+            else if (profile=="sustain") line=sustain()
             else if (i==8) {
                 closing=beats-pickup
                 line=(closing==1 ? single() : pair())
@@ -124,11 +154,12 @@ exercise() {
             }
             # Attach a breath to the last note or rest, before a closing
             # bracket or continuation dot.
-            if (tied=="" && pick("1 2 3")==1) sub(/(]| [.])?$/, "\047&", line)
+            if (tied=="" && pick("1 2 3")==1) sub(/(]|( [.])+)?$/, "\047&", line)
             print (i==5 ? "|: " : "| ") line (i==7 ? " :|" : " |")
             attacks=gsub(/[1-7]/,"",line)
             attacks-=gsub(/~/,"",line)
             attacks+=(tied!="")-(incoming!="")
+            if (!attacks) continue
             print "w1: " lyrics(1,attacks)
             if (i<5) print "w2: " lyrics(2,attacks)
         }
@@ -146,17 +177,24 @@ for condition in clean glare curved small; do
         small)  face=Edwin     size=9  dpi=155 ;;
     esac
     for style in angka jianpu; do
-        n=$((n+1))
         name="$style-$condition"
         base="$out/print/$name"
-        key="$out/keys/$name.angka"
-        meter="$beats ketuk"
-        if [[ $style == jianpu ]]; then meter="$beats/4"; fi
-        exercise "$(($2+n))" "$meter" > "$key"
-        "$bin" -o "$base.mscz" "$key"
-        "$bin" -o "$base.angka" "$base.mscz"
-        cmp "$key" "$base.angka"
-        "$bin" -o "$base.mscx" "$key"
+        if [[ -n $drafts ]]; then
+            # Render only supplied readings. No seed or answer key is
+            # needed to recover the type, scale and lighting of a shot.
+            input="$drafts/$name.angka"
+            [[ -f $input ]] || continue
+        else
+            input="$out/keys/$name.angka"
+            meter="$beats ketuk"
+            if [[ $style == jianpu ]]; then meter="$beats/4"; fi
+            exercise "$(($2+n+1))" "$meter" > "$input"
+            "$bin" -o "$base.mscz" "$input"
+            "$bin" -o "$base.angka" "$base.mscz"
+            cmp "$input" "$base.angka"
+        fi
+        n=$((n+1))
+        "$bin" -o "$base.mscx" "$input"
         sed -E "s/bloodscoreNumbered=\"angka\"/bloodscoreNumbered=\"$style\"/;
             s/(<lyrics(Odd|Even)FontFace>)Edwin/\\1$face/;
             s/(<lyrics(Odd|Even)FontSize>)10/\\1$size/" "$base.mscx" > "$base-print.mscx"
@@ -167,7 +205,7 @@ for condition in clean glare curved small; do
         done
         # Jianpu is a display choice. Check the digits, octave dots,
         # accidentals and lyric slots again on the actual print input.
-        "$bin" --lyrics-check "$key" > "$base.chart"
+        "$bin" --lyrics-check "$input" > "$base.chart"
         "$bin" --lyrics-check "$base-print.mscx" > "$base-print.chart"
         cmp "$base.chart" "$base-print.chart"
         "$bin" -o "$base.pdf" "$base-print.mscx"
@@ -179,3 +217,7 @@ for condition in clean glare curved small; do
         fi
     done
 done
+if (( !n )); then
+    echo "no readings found (expected names such as angka-clean.angka)" >&2
+    exit 2
+fi
