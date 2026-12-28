@@ -90,6 +90,33 @@ Test-ScoreStep 'Replace and reopen a private copy' {
     Assert-ScoreHeader "$Out/page.pdf" '255044462D' 64
 }
 if ($IsWindows) {
+    foreach ($case in @('tabfont-1', 'tabfont-4')) {
+        $score = Join-Path $Scores "$case.mscz"
+        if (!(Test-Path -LiteralPath $score)) { continue }
+        Test-ScoreStep "Tablature PDF $case" {
+            Invoke-ScoreProgram $cli @('-F','-t','-o',"$Out/$case.pdf",$score)
+            Assert-ScoreHeader "$Out/$case.pdf" '255044462D' 64
+        }
+    }
+    # Blood cannot create Windows links yet. Exercise the packaged program
+    # with a real NTFS link when the current account can create one.
+    $target = "$Out/link-target.mscz"
+    $link = "$Out/linked.mscz"
+    [IO.File]::WriteAllText($target, 'previous contents')
+    try {
+        $null = [IO.File]::CreateSymbolicLink($link, 'link-target.mscz')
+    } catch [IO.IOException], [UnauthorizedAccessException] {
+        "SKIP Symbolic link creation unavailable - $_"
+    }
+    if ([IO.File]::Exists($link)) {
+        Test-ScoreStep 'Replace and reopen through a symbolic link' {
+            Invoke-ScoreProgram $cli @('-F','-t','-o',$link,$sample)
+            if ([IO.FileInfo]::new($link).LinkTarget -cne 'link-target.mscz') { throw 'Symbolic link changed' }
+            Assert-ScoreHeader $target '504B0304' 32
+            Invoke-ScoreProgram $cli @('-F','-t','-o',"$Out/linked.pdf",$link)
+            Assert-ScoreHeader "$Out/linked.pdf" '255044462D' 64
+        }
+    }
     Test-ScoreStep 'Long Unicode path with mixed separators' {
         $deep = $Out
         while ($deep.Length -lt 270) { $deep = Join-Path $deep 'long path to a score' }
