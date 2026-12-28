@@ -53,6 +53,50 @@ priv fn close_tuplet(mut tags: Vec<TimedTag>, t: TupletClock, fill: bool, staff:
     missing
 }
 
+// An implicit run may enter partway through its first group after a
+// backup. If it already reaches the barline, appending the missing rest
+// would overrun the measure. Work back from the known end, but only when
+// the values are uniform and the rest fits the gap before the run.
+priv fn align_pickup(mut tags: Vec<TimedTag>, start: u64, t: TupletClock, missing: ms_score.Fraction, extent: ms_score.Fraction, d: Document) {
+    let rest = tags[t.last].tuplet_rest
+    let r = tags[t.last].rhythm
+    let unit = r.length
+    if !rest.is_valid() || unit.num <= 0 || rest.fraction().checked_div(t.ratio) != .Some(missing) { return }
+    let count = (missing.checked_div(unit) ?? return).reduced()
+    if count.den != 1 || count.num >= t.ratio.num { return }
+    let members: Vec<u64> = []
+    let from = ms_score.FRACTION_ZERO
+    let at = extent
+    let i = t.last + 1
+    while i > start {
+        i -= 1
+        let tag = tags[i]
+        if tag.voice != t.voice || tag.chord || tag.grace || !d.named(tag.node, "note") { continue }
+        let end = tag.at.checked_add(tag.rhythm.length) ?? return
+        if end < at {
+            from = end
+            break
+        }
+        if end != at || tag.rhythm.length != unit || tag.rhythm.written != r.written || !tag.rhythm.ratio.identical(r.ratio)
+            || d.child(d.child(tag.node, "notations"), "tuplet") != 0 || (i != t.last && tag.tuplet_rest.is_valid()) { return }
+        members.push(i)
+        at = tag.at
+    }
+    let size = t.ratio.num.to_u64()
+    if members.is_empty() || (members.len() + count.num.to_u64()) % size != 0 { return }
+    let onset = at.checked_add(missing.neg()) ?? return
+    if onset < from { return }
+    if onset != from {
+        let beats = (onset.checked_div(unit) ?? return).reduced()
+        if beats.den != 1 || beats.num % t.ratio.num != 0 { return }
+    }
+    for j in 0..members.len() { tags[members[j]].tuplet_end = j % size == 0 }
+    let first = members[members.len() - 1]
+    tags[t.last].tuplet_rest = ms_score.NO_DURATION
+    tags[first].tuplet_rest = rest
+    tags[first].tuplet_pickup = true
+}
+
 priv fn plan_tuplet(mut clocks: Vec<TupletClock>, mut tags: Vec<TimedTag>, d: Document) -> (ms_score.Fraction, ms_score.Fraction) fails { Error } {
     let current = tags.len() - 1
     let r = tags[current].rhythm
@@ -142,13 +186,17 @@ priv fn import_tuplet(mut s: ms_score.Score, mut group: ms_score.ItemId, id: ms_
         let measure = s.measure_of(id)
         s.add(measure, group)
     }
-    s.add_to_tuplet(group, id)
+    if !tag.tuplet_pickup { s.add_to_tuplet(group, id) }
     let row = s.at(group)
     let length = advance(s.tuplets[row].ticks, tag.rhythm.length)?
     let rest = tag.tuplet_rest
     if rest.is_valid() {
         let m = s.measure_of(id)
-        let at = advance(s.tuplets[row].tick.sub(s.measure(m).tick), length)?
+        let at = if tag.tuplet_pickup {
+            let onset = advance(tag.at, rest.fraction().div(ratio).neg())?
+            s.tuplets[row].tick = advance(s.measure(m).tick, onset)?
+            onset
+        } else { advance(s.tuplets[row].tick.sub(s.measure(m).tick), length)? }
         let seg = s.get_segment(m, ms_score.SEG_CHORD_REST, at)
         if !s.el(seg, track).ok() {
             let extra = s.create(.Rest, track)
@@ -159,11 +207,13 @@ priv fn import_tuplet(mut s: ms_score.Score, mut group: ms_score.ItemId, id: ms_
                 s.chord_rest(id).staff_move + staff.to_i32() - tag.staff.to_i32()
             } else { 0 }
             s.chord_rests[cr] = ms_score.ChordRest { ticks: rest.fraction(), ty: rest.ty, dots: rest.dots.to_u8(), beam_mode: .None, staff_move }
+            if tag.tuplet_pickup { s.put(extra, .Visible, .Bool(false)) }
             s.add(seg, extra)
             s.add_to_tuplet(group, extra)
             length = advance(length, rest.fraction().div(ratio))?
         }
     }
+    if tag.tuplet_pickup { s.add_to_tuplet(group, id) }
     s.tuplets[row].ticks = length
     if tag.tuplet_end { finish_tuplet(mut s, mut group) }
 }
@@ -355,4 +405,26 @@ test "native save keeps explicit tuplet brackets, hidden numbers and placement" 
     assert back.get_int(groups[0], .NumberType) == ms_score.TupletNumberType.NoText.to_int()
     assert back.get_int(groups[3], .BracketType) == ms_score.TupletBracketType.ShowNoBracket.to_int()
     assert back.get_int(groups[3], .Direction) == ms_score.DirectionV.Down.to_int()
+}
+
+test "MusicXML: an implicit triplet voice entering late ends at the barline" {
+    let note = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>16th</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>"
+    let upper = std.text.repeat(note, 6)
+    let lower = std.text.repeat(note.replace("<voice>1", "<voice>2"), 5)
+    let start = "<attributes><divisions>24</divisions><time><beats>1</beats><beat-type>4</beat-type></time></attributes>"
+    let clef = "<attributes><clef><sign>C</sign><line>3</line></clef></attributes>"
+    let bar = "$start$upper<backup><duration>20</duration></backup>$clef$lower"
+    let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$bar</measure></part></score-partwise>")?
+    for score in [s, ms_mscx.read_mscx(ms_mscx.write_mscx(s))?] {
+        assert score.faults().is_empty() && score.notes.len() == 11
+        let m = score.first_measure()
+        assert score.measure(m).ticks == ms_score.Fraction.new(1, 4)
+        for i in 0i32..6 {
+            let seg = score.find_segment(m, ms_score.SEG_CHORD_REST, ms_score.Fraction.new(i, 24))
+            assert seg.ok()
+            let id = score.el(seg, 1)
+            assert id.ok() && (if i == 0 { score.kind(id) is .Rest && !score.is_visible(id) } else { score.kind(id) is .Chord })
+            assert score.tuplet(score.chord_rest(id).tuplet).tick == ms_score.Fraction.new(i / 3, 8)
+        }
+    }
 }
