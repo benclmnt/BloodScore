@@ -716,8 +716,20 @@ def check_ornaments(args, folder, plain):
 
 def check_octaves(args, folder, plain):
     """Move the octave line without changing any sounding pitch."""
+    def playback(source):
+        path = source.with_suffix(".mid")
+        subprocess.run([args.binary, "-F", "-t", "-o", path, source], check=True)
+        return path.read_bytes()
+
+    def crop(source):
+        path = source.with_suffix(".png")
+        subprocess.run([args.binary, "--render", source, "--bars", "1-2", "-r", "180", "-o", path], check=True)
+        return path.read_bytes()
+
     variants = [signature(plain)]
     images = set()
+    if args.skill:
+        original = playback(folder / "out1.mscz")
     for name, kind, size, start, stop, first, last in (
             ("high", "down", 8, 0, 6, "E3/4@8va", "E3/4@end-8va"),
             ("late", "down", 8, 1, 6, "G3/4@8va", "E3/4@end-8va"),
@@ -747,10 +759,10 @@ def check_octaves(args, folder, plain):
         text = base.with_suffix(".bstext").read_text()
         assert first in text and last in text, text
         assert check([saved], [xml], args.binary) and not check([saved], [plain], args.binary), name
-        png = base.with_suffix(".png")
-        subprocess.run([args.binary, "--render", saved, "--bars", "1-2", "-r", "180", "-o", png], check=True)
-        assert png.read_bytes() not in images
-        images.add(png.read_bytes())
+        assert playback(saved) == original, name
+        image = crop(saved)
+        assert image not in images, name
+        images.add(image)
     if args.skill:
         for name, bars, expected in (("late", "2-2", "from bar 1 beat 2"), ("short", "1-1", "until bar 2 beat 2")):
             delta = subprocess.run([args.binary, "--diff", folder / "octave-high.mscz",
@@ -758,6 +770,9 @@ def check_octaves(args, folder, plain):
             assert delta.returncode == 1 and expected in delta.stdout, delta
         check_melody_repair(args.binary, folder / "octave-high", ("@end-8va", ""), "Add @end-8va",
                             ("E3/4 D4/4", "E3/4@end-8va D4/4"))
+        repaired = folder / "octave-high.repaired.mscz"
+        assert playback(repaired) == original
+        assert crop(repaired) == (folder / "octave-high.png").read_bytes()
 
 
 def check_spans(args, folder, plain, mark):
