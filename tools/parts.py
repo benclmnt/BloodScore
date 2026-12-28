@@ -59,6 +59,13 @@ def reference(score):
     return n if isinstance(n, int) or first == n else "broken"
 
 
+def part_lines(path):
+    """The lines of a file of a part. We write numbers with all their digits, MuseScore with six, and the usual pause
+    after a section, which MuseScore leaves out."""
+    return [re.sub(r"(?<=[>\"])-?\d+\.\d+(?=[<\"])", lambda m: f"{float(m[0]):g}", l) for l in lines(path.read_text(errors="replace"))
+            if l.strip() != "<sectionPause>3</sectionPause>"]
+
+
 def compare(score):
     """The verdict on each part of a score, and what differs."""
     name, want = key(score), reference(score)
@@ -71,7 +78,7 @@ def compare(score):
     for i in range(want):
         diff = []
         for ext in ("mscx", "mss"):
-            a, b = (lines((folder / f"{name}@{i}.{ext}").read_text(errors="replace")) for folder in (CACHE, OUT))
+            a, b = (part_lines(folder / f"{name}@{i}.{ext}") for folder in (CACHE, OUT))
             if a != b and idle_beams(score): a, b = without_beams(a), without_beams(b)
             diff += delta(a, b)
         out.append(verdict(f"{name}@{i}", diff))
