@@ -57,7 +57,10 @@ select the duration of that chord across all staves.
 run. It reports unreadable inputs separately. Each accepted import must
 have valid measures, pass the verified MSCZ writer and reopen with the
 same bars, tuplets, voices, written durations and sounding beats, down to
-the pitches and order of grace notes. Only unwritten gap rests in secondary
+the pitches and order of grace notes. The staff swing map must also match,
+including every change of unit, ratio and return to straight time. Nightly
+builds a Guitar Pro archive with all six feels even when none of the input
+fixtures uses one. Only unwritten gap rests in secondary
 voices are ignored. Input diagnostics go to stderr. Nightly also checks
 that unsupported MEI accidentals which became naturals report the source
 position and changed value and cannot enter a silent agent edit.
@@ -94,6 +97,11 @@ checker follows linked marks into parts and checks effective velocities
 even when a save makes the default explicit. On archive readback, the
 checker compares the extent of implicit secondary-voice gaps. MSCX
 omits their link numbers. Links to written rests still count.
+
+Linked note groups can acquire implicit parenthesis sides on reopen. The
+checker predicts them only for matching chord and note links. Removing
+just the reader-created sides must recover the original XML bytes; the
+archive inventory must match the prediction and the next save must be stable.
 
 On the first ordinary MSCZ reopen and after each edit, the driver compares
 the effective beginning, continuation and ending text of each line in the
