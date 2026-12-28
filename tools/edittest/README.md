@@ -104,8 +104,10 @@ The inventory describes musical content and links. It intentionally ignores
 generated layout items and display copies of multimeasure rests. The driver
 compares undo and redo with deterministic project snapshots and separately
 checks archive readback. It compares linked notes in concert pitch and
-checks both anchors of slurs, glissandos, bends and note lines. Note
-lines must keep their endpoint placement in parts and on reopen.
+checks both anchors of ties, slurs, glissandos, bends and note lines,
+including each anchor's position among the grace notes. A tie with both
+notes mapped into a part must connect them in both directions, live and
+on reopen. Note lines must also keep their endpoint placement.
 Track permissions follow linked staves and the voice mapping of
 each part. Voice exchanges must move each master attack to its destination.
 Changes to voice assignment keep each dynamic and expression on the
