@@ -7,6 +7,7 @@ It never saves over a seed.
 
 ```sh
 tools/edittest.sh --regress
+tools/edittest.sh --regress --midi
 tools/edittest.sh --seconds 120 42 100
 tools/edittest.sh --about selection 7 8 path/to/score.mscz
 blood run edittest.main -- 42 3 --about trim path/to/score.mscx
@@ -245,6 +246,32 @@ With `mscx` and zero fifths the probe uses MuseScore 2.00 spellings
 for a B-flat instrument. Clarinet and trumpet should round-trip. Horn
 and alto sax have different transpositions, so the probe expects a
 warning before export and checks that the original pitches survive.
+
+`case proof-transpose mscx change VOICE VARIANT` switches a 2.06 score
+from clarinet to alto saxophone on beat three. Use voice 0 through 3.
+With `note` or `grace`, only that note keeps its clarinet spelling.
+The check requires a transposition fault at that beat in that voice.
+With `valid`, the driver checks the written pitches, instrument IDs and
+transpose intervals in MusicXML and all three sounding attacks in MIDI.
+It also reopens MusicXML for voice 0. When that voice rests at the change,
+both readers use the rest's empty instrument ID before they reach the
+secondary voice. They currently reopen the saxophone seven semitones high.
+
+## Playback across repeat passes
+
+Add `--midi` to an edit or regression batch to compare the live master
+with MuseScore 4.7.8 playing its ordinary MSCZ save. Nightly edit and
+regression batches include this check. Every history step, including
+undo and redo, qualifies if either side has a tie, grace or repeat.
+The runner stages temporary files and sends all projects to MuseScore
+in one process after the edit loop. The edit budget covers staging.
+The reference batch has its own 120 second timeout.
+
+The comparison uses the unrolled tick and pitch of each note-on.
+Simultaneous duplicates count separately. Channels and note releases
+are ignored. Match the failing filename to the `MIDI` line for the
+command and step, then replay the same seed or regression with `--midi`.
+Playback differences are reported locally.
 
 ## Drum fills
 

@@ -14,6 +14,7 @@ import random
 import selectors
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 
@@ -132,9 +133,13 @@ def crash(case, score, steps, reason, reports, deadline, timeout):
         probe.unlink(missing_ok=True)
 
 
-def watch(args, deadline, timeout, reports, case=None, score=None):
+def watch(args, deadline, timeout, reports, case=None, score=None, midi=None):
     steps, pending = [], b""
-    with subprocess.Popen([DRIVER, *args], cwd=ROOT, stdout=subprocess.PIPE) as child, selectors.DefaultSelector() as sel:
+    env = os.environ.copy()
+    env.pop("EDITTEST_MIDI_PREFIX", None)
+    if midi:
+        env["EDITTEST_MIDI_PREFIX"] = str(midi)
+    with subprocess.Popen([DRIVER, *args], cwd=ROOT, stdout=subprocess.PIPE, env=env) as child, selectors.DefaultSelector() as sel:
         sel.register(child.stdout, selectors.EVENT_READ)
         try:
             while True:
@@ -174,6 +179,25 @@ def watch(args, deadline, timeout, reports, case=None, score=None):
                 child.wait()
 
 
+def compare_midi(root):
+    # All edited archives go through one Studio session, including undo
+    # and redo. The unrolled note-on times retain every repeat pass.
+    from mix import render
+    projects = sorted(root.glob("*.mscz"))
+    if not projects:
+        print("No MIDI edit steps in this batch")
+        return 0
+    targets = [path.with_suffix(".studio.mid") for path in projects]
+    render(os.environ["MSCORE"], zip(projects, targets), root)
+    status = 0
+    for i in range(0, len(projects), 128):
+        pairs = [file for src, dst in zip(projects[i:i+128], targets[i:i+128])
+                 for file in (src.with_suffix(".mid"), dst)]
+        code = subprocess.run([DRIVER, "--check-midi", *pairs], timeout=120).returncode
+        status = max(status, code if code >= 0 else 1)
+    return status
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
@@ -184,6 +208,7 @@ def main():
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--step", type=int, default=30)
     parser.add_argument("--about")
+    parser.add_argument("--midi", action="store_true", help="compare note-on ticks with Studio after relevant edits")
     parser.add_argument("--file", action="store_true",
                         help="file verified findings as public GitHub issues")
     parser.add_argument("seed", type=int, nargs="?")
@@ -193,6 +218,8 @@ def main():
     if min(opts.seconds, opts.step, opts.count) < 1:
         parser.error("budgets and count must be positive")
     reports = Reports(opts.file)
+    if opts.midi and (opts.layout or opts.layout_replay or opts.lyric_corpus):
+        parser.error("--midi applies to edit and regression batches")
     if opts.layout or opts.layout_replay:
         import layout
         return layout.run(OUT, opts, reports)
@@ -201,10 +228,23 @@ def main():
     deadline = time.monotonic() + opts.seconds
     if opts.lyric_corpus:
         return corrections(opts, deadline, reports)
+    if opts.midi:
+        with tempfile.TemporaryDirectory(prefix="edittest-midi-") as directory:
+            root = Path(directory)
+            result = edits(opts, deadline, reports, root)
+            try:
+                return max(result, compare_midi(root))
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"FAIL MIDI comparison {error}", file=sys.stderr)
+                return max(1, result)
+    return edits(opts, deadline, reports)
+
+
+def edits(opts, deadline, reports, midi=None):
     if opts.regress:
         status = 0
         directory = HERE / "regress"
-        for line in (directory / "cases").read_text().splitlines():
+        for index, line in enumerate((directory / "cases").read_text().splitlines(), 1):
             if not line or line.startswith("#"):
                 continue
             name, path = line.split(" ", 1)
@@ -212,7 +252,7 @@ def main():
             score = base / path
             print("REGRESS", name, path, flush=True)
             status = max(status, watch(["--replay", directory / name, score], deadline, opts.step, reports,
-                                       f"regress-{score.stem}", score))
+                                       f"regress-{score.stem}", score, midi / f"{index}-{name}" if midi else None))
             if status == 124:
                 break
         return status
@@ -220,7 +260,7 @@ def main():
     args = [str(opts.seed), str(opts.count)]
     if opts.about:
         args += ["--about", opts.about]
-    return watch([*args, *paths], deadline, opts.step, reports)
+    return watch([*args, *paths], deadline, opts.step, reports, midi=midi / "seed" if midi else None)
 
 
 if __name__ == "__main__":
