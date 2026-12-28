@@ -28,6 +28,8 @@ def sources(root):
         tail = tail.replace("-7/8", f"-{8 - eighth}/8").replace("3/8", f"{4 - eighth}/8")
         path.write_text(head + "<location>" + tail)
         yield path
+    # Only the other voice attacks where the extension should stop.
+    yield CASES / "cross-bar-figure.mscx"
     yield CASES / "late-clefs.mscx"
 
 

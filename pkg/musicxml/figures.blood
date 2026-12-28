@@ -129,15 +129,19 @@ priv fn figure_on(s: ms_score.Score, item: ms_score.ItemId, staff: u64) -> bool 
     s.kind(item) is .FiguredBass && s.staff_of(item) == staff && s.child(item, .FiguredBassItem).ok()
 }
 
-// A continuation covers the whole final note. When the figure stops
-// inside it, preserve the exact duration on the original group, even
-// if there is no segment at that tick because the next figure is later.
-priv fn ends_on_boundary(s: ms_score.Score, staff: u64, at: ms_score.Fraction) -> bool {
-    let m = s.measure_at(at)
-    let offset = at.sub(s.measure(m).tick)
-    if offset.is_zero() || offset == s.measure(m).ticks { return true }
-    let seg = s.find_segment(m, ms_score.SEG_CHORD_REST, offset)
-    seg.ok() && first_voice_at(s, seg, staff).ok()
+// Each continuation takes the duration of its note. Only split the
+// figure if consecutive notes in the writing voice cover it exactly.
+// Otherwise keep the full duration on the original figure.
+priv fn can_extend(s: ms_score.Score, cr: ms_score.ItemId, note_end: ms_score.Fraction, stop: ms_score.Fraction) -> bool {
+    let at = note_end
+    let next = cr
+    while at < stop {
+        next = s.next_chord_rest(next)
+        if !next.ok() || s.tick(next) != at || first_voice_at(s, s.parent(next), s.staff_of(cr)) != next { return false }
+        if s.kind(next) is .MeasureRepeat || s.kind(next) is .Rest && s.get_bool(next, .Gap) { return false }
+        at = at.add(s.actual_ticks(next))
+    }
+    at == stop
 }
 
 // Studio queues figures until a note and drops groups with empty text.
@@ -153,11 +157,12 @@ priv fn anchor_figures(mut w: Writer, voice: u64, staff: u64) {
     end(mut w, "note")
 }
 
-// Studio's fbMap is keyed by the staff's first track, not the part.
-// Continuation groups copy the original figure count across measures.
+// Tracks are written one at a time. A second voice must not consume
+// a continuation waiting for the first voice in the following bar.
 priv fn write_figures(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, divisions: i32, voice: u64, part_staff: u64, stretch: ms_score.Fraction) {
     let seg = s.parent(cr)
     let staff = s.staff_of(cr)
+    let track = s.track(cr)
     if first_voice_at(s, seg, staff) != cr { return }
     let start = s.tick(cr)
     let note_end = start.add(s.actual_ticks(cr))
@@ -167,13 +172,13 @@ priv fn write_figures(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, div
     while next.ok() && s.tick(next) < note_end {
         // A run of figures under a sustained note stays with that voice,
         // even if a second voice attacks at one of the changes.
-        if next != seg && s.el(next, s.track(cr)).ok() { break }
+        if next != seg && s.el(next, track).ok() { break }
         let item = s.first_child(next)
         while item.ok() {
             let id = item
             item = s.next(item)
             if !figure_on(s, id, staff) { continue }
-            if next != seg && s.track(id) != s.track(cr) { continue }
+            if next != seg && s.track(id) != track { continue }
             let at = s.tick(next)
             // Prefer an attack to padding a gap under a held note. A
             // contiguous run already written with that note must not
@@ -189,8 +194,8 @@ priv fn write_figures(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, div
                 anchor = at
             }
             cursor = at.add(s.figured_basses[s.at(id)].ticks)
-            let extend = next == seg && cursor > note_end && ends_on_boundary(s, staff, cursor)
-            w.figures[staff] = if extend { id } else { ms_score.NO_ITEM }
+            let extend = next == seg && cursor > note_end && can_extend(s, cr, note_end, cursor)
+            w.figures[track] = if extend { id } else { ms_score.NO_ITEM }
             write_figure_group(mut w, s, id, true, extend, next != seg || !extend && cursor != note_end, divisions)
         }
         next = s.segment(next).next
@@ -199,12 +204,11 @@ priv fn write_figures(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, div
         anchor_figures(mut w, voice, part_staff)
         write_move(mut w, anchor.sub(start).mul(stretch), ms_score.FRACTION_ZERO, divisions)
     }
-    let fb = w.figures[staff]
+    let fb = w.figures[track]
     if !fb.ok() || s.tick(fb) == start { return }
-    let ticks = s.figured_basses[s.at(fb)].ticks
-    let stop = s.tick(fb).add(ticks)
-    if start < stop { write_figure_group(mut w, s, fb, false, stop.ticks() > note_end.ticks(), ticks < s.actual_ticks(cr), divisions) }
-    if stop <= note_end { w.figures[staff] = ms_score.NO_ITEM }
+    let stop = s.tick(fb).add(s.figured_basses[s.at(fb)].ticks)
+    if start < stop { write_figure_group(mut w, s, fb, false, stop > note_end, false, divisions) }
+    if stop <= note_end { w.figures[track] = ms_score.NO_ITEM }
 }
 
 test "two-staff figured bass: lower rests neither continue nor cancel an upper figure" {
@@ -322,4 +326,39 @@ test "a figure crossing a bar line ends inside the next note even before a gap" 
         assert back.figured_basses[1].ticks == ms_score.Fraction.new(remaining, 8)
         assert back.figured_bass_items[0].text() == "6"
     }
+}
+
+test "an attack in the other voice cannot end a figured bass under a whole note" {
+    let beat = "<Rest><durationType>quarter</durationType></Rest>"
+    let half = "<Rest><durationType>half</durationType></Rest>"
+    let six = "<FiguredBass><ticks>3/4</ticks><FiguredBassItem><digit>6</digit><continuationLine>1</continuationLine></FiguredBassItem></FiguredBass>"
+    let five = "<FiguredBass><ticks>1/2</ticks><FiguredBassItem><digit>5</digit></FiguredBassItem></FiguredBass>"
+    let first = "<Measure><voice>$half$beat$six$beat</voice></Measure>"
+    let held = "<voice><Rest><durationType>whole</durationType></Rest><location><fractions>-1/2</fractions></location>$five</voice>"
+    for other in ["", "<voice>$half$half</voice>"] {
+        let bars = "$first<Measure>$held$other</Measure>"
+        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff>$bars</Staff></Score></museScore>")?
+        let back = decode(encode(s, ExportOptions { debug: true })?)?
+        assert back.figured_basses.len() == 2
+        assert back.figured_basses[0].ticks == ms_score.Fraction.new(3, 4)
+        assert back.figured_bass_items[0].text() == "6_"
+        let seg = back.find_segment(back.last_measure(), ms_score.SEG_CHORD_REST, ms_score.Fraction.new(1, 2))
+        assert seg.ok()
+        let fb = back.child(seg, .FiguredBass)
+        assert fb.ok() && back.get_str(fb, .Text) == "5"
+    }
+}
+
+test "a second voice in the opening bar cannot consume a pending figured bass continuation" {
+    let beat = "<Rest><durationType>quarter</durationType></Rest>"
+    let held = "<Rest><durationType>whole</durationType></Rest>"
+    let six = "<FiguredBass><ticks>2/1</ticks><FiguredBassItem><digit>6</digit></FiguredBassItem></FiguredBass>"
+    let a = "<Measure><voice>$six$held</voice><voice>$beat$beat$beat$beat</voice></Measure>"
+    let b = "<Measure><voice>$held</voice></Measure>"
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff>$a$b</Staff></Score></museScore>")?
+    let back = decode(encode(s, ExportOptions { debug: true })?)?
+    assert back.figured_basses.len() == 2
+    assert back.figured_bass_items[0].text() == "6__"
+    assert back.figured_bass_items[1].text() == "_"
+    for f in back.figured_basses { assert f.ticks == ms_score.Fraction.new(1, 1) }
 }
