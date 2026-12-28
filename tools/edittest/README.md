@@ -79,6 +79,14 @@ even when a save makes the default explicit. On archive readback, the
 checker compares the extent of implicit secondary-voice gaps. MSCX
 omits their link numbers. Links to written rests still count.
 
+On the first ordinary MSCZ reopen and after each edit, the driver compares
+the effective beginning, continuation and ending text of each line in the
+master and its parts, including hidden lines and styled words. It also
+compares the start and end offsets on each modified segment of text
+lines, trills and vibrato lines. A start pinned to zero must stay distinct
+from a start that follows the style. A change fails immediately, even
+if diagnostic XML already differs on the seed.
+
 A new XML difference fails the sequence even if every later step passes.
 The runner continues after that difference to check for lost content.
 
@@ -360,6 +368,13 @@ the opening repeat of the second measure with a normal barline. Undo
 restores the repeat. After redo and MSCZ reopen the measure must still
 end with its original double barline.
 
+`case proof-plain-repeat end-repeat start` generates a system break
+with a backward repeat on the first system and a forward repeat on the
+second. The last argument selects the opening (`start`) or closing
+(`end`) line. The first argument names the closing line in MSCX.
+Each phase checks the engraved strokes and repeat flags on both systems
+before and after reopening an MSCZ.
+
 ## Checking rendered results
 
 These regression instructions use the freshly reopened MSCZ from the archive
@@ -492,7 +507,12 @@ destination, direction and audio checks, Studio selection tests, save
 and reopen tests, the Studio save audit, MusicXML marks, the regression
 list, a fresh edit sample and a layout sample in sequence. The save tests
 include pedal labels after MusicXML import, native saves and an unrelated
-style change. The runner finishes every stage and returns a nonzero
+style change. They vary empty and inferred hairpin words and hidden
+harmonic marks. They move each end of a trill independently, including
+fragments on either side of a system break. They also check all 64
+combinations of visible keys and meters across three measures in Angka,
+Jianpu and Chevé, both live and after reopening the archive. The runner
+finishes every stage and returns a nonzero
 exit status if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
 samples and each batch's time limit. The conversion stage runs to completion.
 
