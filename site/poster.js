@@ -2,39 +2,6 @@
 // The preview carries the film's two excerpts in the same MP4 as the Studio
 // frames. One media clock, including on pause, a slow connection and repeat.
 (()=>{
-  // Follow the real fragment on open, including deep links and the platform
-  // stamps left behind if notify.js is blocked. Only Privacy toggles it shut.
-  const note=document.querySelector('#privacy');
-  const anchors=[...document.querySelectorAll('a[href="#privacy"]')];
-  const links=anchors.filter(a=>!a.hasAttribute('data-platform'));
-  let opener;
-  function privacy(open){
-    // replaceState can leave :target matching until the next navigation.
-    note.classList.toggle('closed',!open && note.matches(':target'));
-    for(const link of links)link.setAttribute('aria-expanded',open);
-  }
-  function closePrivacy(){
-    privacy(false);
-    if(location.hash==='#privacy')history.replaceState(history.state,'',location.href.split('#')[0]);
-  }
-  for(const link of links)link.setAttribute('aria-controls',note.id);
-  for(const link of anchors)link.addEventListener('click',event=>{
-    if(event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)return;
-    if(links.includes(link) && note.offsetHeight){
-      event.preventDefault();closePrivacy();
-    }else{
-      opener=link;privacy(true);
-    }
-  });
-  window.addEventListener('keydown',event=>{
-    if(event.key!=='Escape' || !note.offsetHeight)return;
-    event.stopPropagation();closePrivacy();
-    (opener?.offsetHeight?opener:links.at(-1)).focus();
-  },true);
-  const followHash=()=>privacy(location.hash==='#privacy');
-  window.addEventListener('hashchange',followHash);
-  followHash();
-
   const still=matchMedia('(prefers-reduced-motion: reduce)');
   const video=document.querySelector('.stage video'),button=document.querySelector('.motion');
   // Safari probes MP4s with Range: bytes=0-1. Static hosts including local

@@ -3,7 +3,11 @@
 import { readFileSync } from 'node:fs';
 
 export const repo = 'https://github.com/benclmnt/BloodScore';
-export const download = repo + '/releases/latest';
+// Pin every download to the release these instructions describe, not the latest tag.
+export const version = '0.1.1';
+export const release = `${repo}/releases/tag/v${version}`;
+export const lineage = 'Based on MuseScore Studio (GPL-3.0). Not affiliated with MuseScore.';
+const skillsZip = `${repo}/archive/refs/tags/v${version}.zip`;
 export const source = path => repo + '/blob/main/' + path;
 export const read = path => readFileSync(new URL(path, import.meta.url), 'utf8');
 export const escape = s => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
@@ -18,21 +22,40 @@ function pick(text, pattern) {
   return value.trim();
 }
 // Only the inline syntax used by the selected paragraphs.
-function inline(s) {
+export function inline(s) {
   return escape(s.replace(/\n */g, ' ')).replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
     .replace(/\[([^\]]+)\]\((https:\/\/[^)]+)\)/g, '<a href="$2">$1</a>');
 }
-const install = pick(readme, /\n(BloodScore [\d.]+ requires .*?to Applications\.)/s)
-  .replace(/\[Releases\]\([^)]+\)/, 'GitHub Releases').replaceAll('\n', ' ').replaceAll('`', '');
-const release = pick(install, /^(.*?)\. Download/);
-export const version = pick(release, /BloodScore ([\d.]+)/);
-if (version !== '0.1.0') throw Error('Review platform and source-only guidance for ' + version);
-export const os = pick(release, /requires (.*)/);
+const macBin = '/Applications/BloodScore.app/Contents/MacOS';
+const archive = arch => `BloodScore-studio-${version}-${arch}-linux-gnu.tar.gz`;
+export const platforms = [
+  {
+    name: 'macOS', files: [['macOS', 'BloodScore.dmg']],
+    requirements: 'Apple silicon, macOS 15 or later.',
+    install: 'Open the disk image and drag BloodScore to Applications. If macOS blocks the app, see the release notes.',
+    shell: 'In Terminal, with BloodScore in Applications:',
+    command: `export PATH="${macBin}:$PATH"`
+  },
+  {
+    name: 'Windows', preview: true, files: [['Windows', 'BloodScore-windows-x64.zip']],
+    requirements: 'Windows 10 or 11, x64.',
+    install: 'Extract the ZIP and open studio.exe in the BloodScore folder. The app is unsigned, so SmartScreen may show a warning.',
+    shell: 'Open PowerShell in the folder that contains bscore.exe:',
+    command: '$env:Path = "$PWD;$env:Path"'
+  },
+  {
+    name: 'Linux', preview: true, files: [['Linux x86-64', archive('x86_64')], ['Linux ARM64', archive('aarch64')]],
+    requirements: 'Wayland or X11, Vulkan and wgpu-native 29.',
+    install: 'Extract the archive and run bin/bloodscore. Keep bin and Resources together.',
+    shell: 'Open a terminal in the extracted folder that contains bin and Resources:',
+    command: 'export PATH="$PWD/bin:$PATH"'
+  }
+];
+const cliSetup = platforms.map(p => `<h3>${p.name}</h3><p>${p.shell}</p>${code(p.command)}`).join('\n');
 const feature = name => inline(pick(readme, new RegExp('^- (\\*\\*' + name + '[^]*?)(?=\\n-|\\n\\n)', 'm'))).replace(name, name.toLowerCase());
 const pdf = pick(readme, /  (bscore -o score\.pdf .*)/);
-const cli = pick(readme, /ships inside the app at `([^`]+)`/);
-const bench = pick(readme, /(\| Score \| Open .*?)\n\n/s).split('\n').map(line => line.split('|').slice(1,-1).map(v => v.trim()));
+export const bench = pick(readme, /(\| Score \| Open .*?)\n\n/s).split('\n').map(line => line.split('|').slice(1,-1).map(v => v.trim()));
 const row = (cells, tag) => '<tr>' + cells.map(c => '<' + tag + '>' + escape(c) + '</' + tag + '>').join('') + '</tr>';
 const table = '<div class="scroll" tabindex="0" role="region" aria-label="Benchmark results"><table><thead>' +
   row(bench[0], 'th') + '</thead><tbody>' + bench.slice(2).map(c => row(c, 'td')).join('\n') + '</tbody></table></div>';
@@ -42,106 +65,109 @@ const docs = 'docs/numbered-notation.md';
 const transcribe = 'skills/bloodscore-transcribe/angka.md';
 const checkEdit = pick(agents, /## Check a correction\n\n(.*?)\n\n/s).replace(/^    /gm, '');
 const slideCommands = pick(numbers, /## Printing and projecting.*?```sh\n(.*?)\n```/s);
-const hymn = layout => pick(slideCommands, new RegExp('^(bscore --hymn ' + layout + ' .*)$', 'm'));
-const proof = pick(skill, /## Render and compare\n\n```sh\n(.*?)\n```/s);
+const hymn = layout => pick(slideCommands, new RegExp('^(bscore --hymn ' + layout + ' .*)$', 'm')).replace('pkg/angka/tests/', '');
+const proof = pick(skill, /## Render and compare\n\n```sh\n(.*?)\n```/s).replace(/\ndiff -u .*$/, '');
 const staff = pick(numbers, /```xml\n(.*?)\n```/s);
-const exercise = read('../pkg/angka/tests/senja.angka');
+export const examples = {};
+function exerciseLink(name) {
+  const path = `examples/${name}.angka`;
+  examples[path] = read(`../pkg/angka/tests/${name}.angka`);
+  return `<a href="/${path}" download>${name}.angka</a>`;
+}
+const samples = [exerciseLink('senja'), exerciseLink('pagi')].join(' · ');
+const exercise = examples['examples/senja.angka'];
 const sample = pick(exercise, /^(do = g\n3\/4\nJudul Senja\n\n.*\nw1: .*\nw2: .*)/);
 const styleRows = numbers.split('\n').filter(line => line.startsWith('| **') && line.includes(' | !['));
-const conventions = ['angka','jianpu','cheve'].map((name, i) => {
-  if (!styleRows[i]?.includes('/' + name + '.svg')) throw Error('Missing style ' + name);
-  return inline(styleRows[i].slice(2).split(' See [')[0].split(', as in')[0].split(' The French heading')[0].replace(/\.$/, '') + '.');
-});
 const setup = pick(agents, /Run (sh skills\/install\.sh) from/);
-export const build = pick(numbers, /```sh\n(blood build .*)/).replace('blood build ', 'blood build --frozen ') +
-  '\nexport PATH="$PWD/app/bscore:$PATH"';
-const mac = ['Which Macs can run the download?', release + '.'];
-const backup = ['Should I overwrite my original?', 'Keep a backup. Save under a new name, reopen the copy and check the parts and page breaks before using it for rehearsal.'];
-const cost = ['Is BloodScore free?', 'Yes. The app is free and the source is on GitHub. BloodScore is an independent port of MuseScore Studio.'];
-const edit = ['Can I edit the score?', 'Yes. You can enter notes, work with parts and play the score back.'];
-const sourceOnly = ['Does the Mac download include these commands?', 'These examples use the current source build. The 0.1.0 download predates them.'];
+const linkSkills = ['Install the skills', 'Download and unzip the BloodScore source files. In the folder that contains `skills`, run the command below to link the skills to Claude Code and Codex. Keep that folder in place.',
+  `<p><a href="${skillsZip}">Download the source ZIP</a></p>` + code(setup) +
+  '<p>Without <code>sh</code>, copy the two folders inside <code>skills</code> to <code>.claude/skills</code> (Claude Code) or <code>.agents/skills</code> (Codex) in your home folder. Don’t replace existing files.</p>'];
+const backup = ['Should I overwrite my original?', 'No. Save a copy under a new name. Reopen it and check the parts and page breaks before rehearsal.'];
+const cost = ['Is BloodScore free?', 'Yes. The app is free and the source code is on GitHub.'];
+const edit = ['Can I edit the score?', 'Yes. You can enter notes, edit parts and play the score back.'];
+const system = ['Where does BloodScore run?', 'On macOS, Windows and Linux. See Download for system requirements.'];
+const origin = ['How is BloodScore related to MuseScore?', lineage];
 
 export const pages = [
   {
     path: '/guides/', title: 'What is BloodScore?',
-    answer: 'BloodScore is a free, open-source MuseScore alternative for writing music on Mac. You can open a MuseScore project, edit the parts, listen to the score and print a PDF.',
+    answer: 'BloodScore is a free, open-source MuseScore alternative for macOS, Windows and Linux. Open a MuseScore file, edit the parts, play the score and export a PDF or audio file. You can also write numbered notation and make worship slides.',
     body: `<h2>Start with a score</h2>
-<p>BloodScore ${feature('Edits')}</p><p>${release}. <a href="${download}">Download BloodScore.dmg</a>.</p>`,
-    toc: true, doc: 'README.md', faq: [cost, backup]
+<p><a href="/#download">Download BloodScore</a>, then <a href="/open-musescore-files/">open a copy of your score</a>. Use the mixer to listen to one part at a time.</p>
+<p>For choir music, compare <a href="/numbered-notation/">notasi angka, jianpu and Chevé</a>. Prefer Indonesian? <a href="/id/notasi-angka/" lang="id">Baca panduan not angka</a>.</p>`,
+    toc: true, doc: 'README.md', faq: [cost, origin]
   },
   {
     path: '/bloodscore-vs-musescore/', title: 'BloodScore vs MuseScore',
-    answer: 'BloodScore opens MuseScore projects directly and targets the engraving of MuseScore Studio 4.7.8. In a Mac benchmark it loaded four large scores faster than MuseScore. Keep MuseScore for plug-ins and online publishing.',
+    answer: 'BloodScore opens MSCZ and MSCX files directly and aims to match the printed pages of MuseScore Studio 4.7.8. In a command-line test on macOS, BloodScore loaded four large scores faster. Keep MuseScore if you rely on its plug-ins or online publishing.',
     body: `<h2>What carries over?</h2>
-<p>Both use MSCZ and MSCX projects. For exchange with other editors, BloodScore reads and writes MusicXML, MIDI and MEI. See the <a href="/file-formats/">format list</a>.</p>
+<p>BloodScore reads and writes MusicXML, MIDI and MEI for use with other editors. See the <a href="/file-formats/">format list</a>.</p>
 <p>${parity} These tests cover a fixed set of scores. Check your own layout before printing.</p>
-<h2>How fast does a score open?</h2>${table}
-<p>${method} The <a href="${source('tools/bench.sh')}">benchmark script</a> runs each command with <code>--score-meta</code>. It measures loading and layout through metadata output. Editor startup and drawing the first window are outside this measurement.</p>
-<h2>When to keep MuseScore</h2>
-<p>Keep MuseScore for workflows that depend on its plug-ins or online publishing. ${release}. BloodScore can refuse a save if it cannot verify the result. Keep the native project and check a separate copy in both apps.</p>`,
-    doc: 'README.md', faq: [cost, ['Is the speedup the same on every score?', 'No. The table reports the best verified time for each application on each score. File size, layout and hardware all matter.']]
+<h2>How long does loading take?</h2>${table}
+<p>${method}</p><p>The <a href="${source('tools/bench.sh')}">test</a> runs <code>--score-meta</code> in both programs. It measures how long each takes to load the score, lay it out and write its metadata. It excludes editor startup and drawing the first window.</p>
+<h2>Before switching</h2>
+<p>Keep your original MuseScore file and check a copy in both apps. BloodScore refuses to save if it can’t verify the result.</p>`,
+    doc: 'README.md', faq: [origin, ['Will I see the same speedup?', 'Not necessarily. For each score, the table shows each program’s fastest run with matching metadata. The score and your computer both matter.']]
   },
   {
-    path: '/open-musescore-files-mac/', title: 'Open MuseScore files on Mac',
-    answer: 'Open an .mscz or .mscx file directly in BloodScore on Mac. There is no MusicXML conversion step, so you can start with a copy of the original project.',
+    path: '/open-musescore-files/', title: 'Open MuseScore files',
+    answer: 'In BloodScore, choose File → Open and select your .mscz or .mscx file. You don’t need to convert it to MusicXML first.',
     steps: [
-      ['Install BloodScore', install, `<p><a href="${download}">Mac download and release notes</a> · <a href="${source('README.md')}#download">First launch instructions for the ad-hoc signed build</a></p>`],
-      ['Open the copy', 'In BloodScore choose File → Open and select your copy. For an unpacked score, copy the entire project folder so that its images and parts stay with it.'],
-      ['Check the result', 'Compare the first and last systems and any separate parts. Play a repeat and use Save As to give the edited project a new name. Reopen it before sharing.']
+      ['Install BloodScore', 'Choose the version for your computer.', '<p><a href="/#download">Downloads and system requirements</a></p>'],
+      ['Open a copy', 'Make a copy of your score. For an uncompressed `.mscx` file, copy the whole folder so the images and parts stay together. Open the copy in BloodScore.'],
+      ['Check the result', 'Compare the first and last pages, line breaks and individual parts with the original. Play through a repeat. After editing, choose Save As and reopen the new file before sharing it.']
     ],
-    body: '<h2>Need a printout?</h2><p>With the app in Applications, run this in Terminal from a folder containing score.mscz. Choose an unused output name.</p>' + code(pdf.replace(/^bscore/, cli)),
-    doc: 'README.md', faq: [edit, ['Can I open a PDF this way?', 'PDF is a print output. For editable notes, ask for the MSCZ or MusicXML file.']]
+    body: '<h2>Export a PDF from the command line</h2><p><a href="/cli/">Set up bscore</a>, then run this in the folder that contains <code>score.mscz</code>. Choose a new name if <code>score.pdf</code> already exists.</p>' + code(pdf),
+    doc: 'README.md', faq: [edit, ['Can I open a PDF this way?', 'No. Ask for the MSCZ or MusicXML file if you want to edit the notes.']]
   },
   {
     path: '/file-formats/', title: 'BloodScore file formats',
-    answer: 'Use MSCZ for a working score and MusicXML for exchange with other notation software. BloodScore also imports Guitar Pro and MIDI files and exports sheet music and audio.',
+    answer: 'Use MSCZ while you edit and MusicXML (.musicxml or .mxl) to share scores with other notation programs. BloodScore also imports Guitar Pro and MIDI files and exports PDF sheet music and MP3 audio.',
     body: `<h2>What can I open?</h2><p>BloodScore ${feature('Opens')}</p>
-<h2>What can I save or export?</h2><p>Save editable MuseScore projects as compressed MSCZ or uncompressed MSCX. Keep any companion files with the MSCX.</p>
-<p>BloodScore ${feature('Exports')}</p><p>For a choir, send PDF for printing and MP3 for listening. Send the MSCZ separately if the conductor needs to change a note.</p>
-<h2>What about numbered notation?</h2><p>The <a href="/write-notasi-angka/">source build</a> also reads and writes .angka for a single melody. Keep a native project for richer scores.</p>`,
-    doc: 'README.md', faq: [['Can I export Guitar Pro?', 'Guitar Pro is an input format. Save the imported music as MSCZ or export MusicXML.'], ['Will MIDI keep the printed page?', 'MIDI carries performance events. Send a PDF as well if the layout matters.']]
+<h2>What can I save or export?</h2><p>Save MuseScore files as compressed MSCZ or uncompressed MSCX. Keep the images and parts in the same folder as the MSCX file.</p>
+<p>BloodScore ${feature('Exports')}</p><p>Send the choir a PDF to print and an MP3 to rehearse with. Send the conductor the MSCZ file to edit.</p>
+<h2>What about numbered notation?</h2><p>BloodScore reads and writes <a href="/write-notasi-angka/">.angka files</a> for a single melody. Use MSCZ for music with several parts.</p>`,
+    doc: 'README.md', faq: [['Can I export Guitar Pro?', 'No. You can import a Guitar Pro file, then save it as MSCZ or export MusicXML.'], ['Will MIDI keep the printed page?', 'No. MIDI stores notes and timing, not page layout. Send a PDF too if the printed page matters.']]
   },
   {
     path: '/cli/', title: 'Convert scores with bscore',
-    answer: 'Use bscore in Terminal to convert a MuseScore file to PDF or another supported output. The Mac app includes the command-line tool and accepts familiar mscore flags.',
+    answer: 'Use bscore to convert MuseScore files to PDF, audio and other formats from the command line. BloodScore includes bscore on macOS, Windows and Linux.',
     steps: [
-      ['Find the executable', 'With BloodScore in Applications, add its MacOS directory to PATH for this Terminal session.', code('export PATH="' + cli.replace(/\/bscore$/, '') + ':$PATH"')],
-      ['Export a PDF', 'In a fresh folder with a copy named score.mscz, run the command below. The extension selects the output format.', code(pdf)],
-      ['Inspect the output', 'Check the command succeeded and open score.pdf. Compare the page count and final bar with the project before distributing it.']
+      ['Set up bscore', 'After installing BloodScore, run the command for your system. It lets you use `bscore` from any folder in this terminal session.', cliSetup],
+      ['Export a PDF', 'Put a copy named `score.mscz` in a new folder. Use `cd` to switch to that folder in the same terminal. The output filename tells bscore which format to use.', code(pdf)],
+      ['Check the PDF', 'If the command finished without errors, open `score.pdf`. Compare the page count and last bar with the original before sharing it.']
     ],
-    body: `<h2>Other commands</h2><p>BloodScore ${feature('Converts').replace(/:$/, '.')}</p><p>Read score metadata without requesting a PDF.</p>${code('bscore --score-meta score.mscz')}
+    body: `<h2>Other commands</h2><p>Use MuseScore’s <code>mscore</code> options, such as <code>-o</code> for an export or <code>--score-meta</code> to read details about a score:</p>${code('bscore --score-meta score.mscz')}
 <p>For edits by bar and beat, see <a href="/agents/">working with an AI agent</a>.</p>`,
-    doc: 'README.md', faq: [['Does this need an AI agent?', 'No. You can run bscore yourself in Terminal.'], mac]
+    doc: 'README.md', faq: [['Do I need an AI agent?', 'No. Run bscore directly in your terminal.'], ['What if the terminal can’t find bscore?', 'Check where you installed BloodScore. Repeat the first step each time you open a new terminal.']]
   },
   {
-    path: '/agents/', title: 'Edit a score with Claude Code or Codex', dev: true,
-    answer: 'An AI agent can use a source build of bscore to inspect a passage and propose a correction by bar, beat, part and voice. Preview the change, save a separate copy and compare it with the original.',
+    path: '/agents/', title: 'Edit a score with Claude Code or Codex', cli: true,
+    answer: 'Claude Code or Codex can use bscore to find a note by bar, beat, part and voice. Ask the agent to preview the change, save a separate copy and compare it with the original.',
     steps: [
-      ['Link the skills', 'From the checkout, link the BloodScore editing and transcription skills for both clients.', code(setup)],
-      ['Check a correction', 'Try the original exercise Nyanyian pagi. It has a quarter note in part 1, voice 1 at bar 3, beat 2. Run one line at a time and check the dry run before writing.', code('bscore -o song.mscz pkg/angka/tests/melisma.angka\n' + checkEdit)],
-      ['Read the proof', pick(agents, /\n(Expect just one changed voice\..*?reporting success\.)/)]
+      linkSkills,
+      ['Try a correction', 'Use the sample score Nyanyian pagi in the same folder. Change the quarter note in part 1, voice 1 at bar 3, beat 2 to E4. Run one line at a time and check the preview before saving.', code('bscore -o song.mscz pkg/angka/tests/melisma.angka\n' + checkEdit)],
+      ['Check the result', 'Only one voice should change. A status of 1 from `--diff` means it found a difference. Compare `proof.png` with the original bars.']
     ],
-    body: `<h2>Reading diagnostics</h2><p>${inline(pick(agents, /## Interpret check results\n\n(.*)/))}</p>
+    body: `<h2>What if the check fails?</h2><p>Read the message from <code>bscore check</code>. For a text draft, look at the line and column. For an imported score, look up the part, bar and beat.</p>
 <p>For a photo of a numbered hymn, use the <a href="/transcribe-hymn/">transcription skill</a>.</p>`,
-    doc: 'docs/agents.md', faq: [sourceOnly, ['Does an empty diff prove the files are identical?', 'No. The text view can miss differences in layout, credits, playback and instrument settings. Compare a rendering too.']]
+    doc: 'docs/agents.md', faq: [['Do I need to compile BloodScore?', 'No. The download includes bscore. The source ZIP contains the skills and sample scores.'], ['Does an empty comparison mean the files are identical?', 'No. The text comparison can miss changes in layout, credits, playback and instrument settings. Check the printed music too.']]
   },
   {
     path: '/faq/', title: 'BloodScore FAQ',
-    answer: 'BloodScore is a free Mac editor for MuseScore files. The downloadable app and the latest source build have different features.',
-    body: '<h2>Which version should I use?</h2><p>For staff notation start with the <a href="/open-musescore-files-mac/">Mac download</a>. For <a href="/numbered-notation/">numbered notation</a> or <a href="/agents/">agent editing</a>, follow the source build instructions in those guides.</p>',
-    faq: [cost, mac, edit, backup, ['Can BloodScore read a hymn photo?', 'An AI agent with the BloodScore transcription skill can draft a score from a supplied photo. The app has no photo import button. Check every bar against the page.']]
+    answer: 'BloodScore is a free, open-source music notation editor for macOS, Windows and Linux. It opens and saves MuseScore files, imports Guitar Pro and supports numbered notation and worship slides.',
+    body: '<h2>Where do I start?</h2><p><a href="/open-musescore-files/">Open a MuseScore file</a>, <a href="/write-notasi-angka/">write a melody in notasi angka</a> or <a href="/worship-slides/">make slides for a service</a>.</p>',
+    faq: [cost, system, origin, edit, backup, ['Can BloodScore read a hymn photo?', 'An AI agent with the BloodScore transcription skill can draft a score from a photo. The app has no photo import button. Check every bar against the page.']]
   }
 ];
 
 // Each pair shares the same examples, canonical paths and source links.
-const sourceID = ['Apakah bisa memakai aplikasi Mac versi 0.1.0?', 'Untuk panduan ini, gunakan bscore yang dibuat dari kode sumber terbaru. Fitur ini belum ada di versi 0.1.0.'];
 const write = 'bscore --lyrics-check latihan.angka\nbscore -o latihan.pdf latihan.angka';
-const convert = 'bscore -o senja.mscx pkg/angka/tests/senja.angka';
+const convert = 'bscore -o senja.mscx senja.angka';
 const compare = 'bscore --diff senja.mscx staff.mscx\nbscore -o staff.pdf staff.mscx\nbscore -o angka.pdf senja.mscx';
 const add = 'bloodscoreNumbered="angka"';
 const prompt = 'Use bloodscore-transcribe to read this page twice. Write hymn.angka, mark uncertain beats with ? and list the bars I need to check. Stop before export.';
 const promptID = 'Pakai bloodscore-transcribe untuk membaca halaman ini dua kali. Tulis hasilnya di hymn.angka. Tandai ketukan yang meragukan dengan ? dan sebutkan birama mana yang perlu saya periksa. Tunggu sebelum mengekspor.';
-export const examples = {};
 function score(name, alt) {
   const path = name === 'melisma' ? 'angka/tests' : 'layout/tests/numbered';
   const svg = read('../pkg/' + path + '/' + name + '.svg');
@@ -150,132 +176,138 @@ function score(name, alt) {
   return `<figure><a href="/examples/${name}.svg"><img src="/examples/${name}.svg" width="${Math.round(width)}" height="${Math.round(height)}" alt="${escape(alt)}"></a></figure>`;
 }
 function styles(rows) {
-  return ['angka', 'jianpu', 'cheve'].map((name, i) =>
-    '<p>' + rows[i] + '</p>' + score(name, ['Notasi angka', 'Jianpu', 'Chevé'][i])).join('\n');
+  return ['angka', 'jianpu', 'cheve'].map((name, i) => {
+    if (!styleRows[i]?.includes('/' + name + '.svg')) throw Error('Missing style ' + name);
+    return '<p>' + rows[i] + '</p>' + score(name, ['Notasi angka', 'Jianpu', 'Chevé'][i]);
+  }).join('\n');
 }
 const lesson = pick(numbers, /### One syllable on several notes.*?```text\n(.*?)\n```/s);
 function pair(en, id, doc = docs) {
   const paths = { en: '/' + en.slug + '/', id: '/id/' + id.slug + '/' };
   for (const [lang, page] of Object.entries({en, id})) {
-    pages.push({doc, paths, lang, path: paths[lang], dev: !!page.steps, ...page});
+    pages.push({doc, paths, lang, path: paths[lang], cli: !!page.steps, ...page});
   }
 }
 pair({
   slug: 'numbered-notation', title: 'What is notasi angka?',
-  answer: 'Notasi angka is an Indonesian system of numbered music notation, also called numeric notation. The digits 1 to 7 stand for do through si, and 0 means a rest. The heading tells a singer which pitch to sing for do and how many beats to count.',
+  answer: 'Notasi angka is an Indonesian form of numbered music notation used by church choirs. Like jianpu and Chevé, it uses 1 to 7 for do through si and 0 for a rest. The heading gives the key and the number of beats per bar.',
   body: `<h2>How do I read the dots?</h2>
-<p>In <code>do = g</code>, 1 is G. A dot above a digit takes it up an octave. A dot below takes it down an octave. A dot to the right keeps the sound going.</p>
+<p>If the heading says <code>do = g</code>, sing G for 1. A dot above a number raises the note an octave. A dot below lowers it an octave. A dot to the right means to hold the note.</p>
 <h2>Notasi angka, jianpu and Chevé</h2>
-<p>BloodScore’s source build prints these two bars in Indonesian notasi angka, Chinese jianpu (简谱) and French Chevé. Watch how the last note lasts four beats.</p>
-${styles(conventions)}
-<p>Try <a href="/write-notasi-angka/">writing a verse</a> or <a href="/angka-to-staff/">switch the same part to staff notation</a>.</p>`,
-  faq: [['Does 1 always mean C?', 'No. Check the key at the start of the song and again at each key change.'], ['Can a choir use numbered notation?', 'Yes. Each pitched staff can have its own display style in a BloodScore project. A plain .angka file carries one melody.']]
+<p>BloodScore prints the same two bars in three styles of numeric notation. Notice how each one shows a four-beat hold on the last note.</p>
+${styles([
+  '<strong>Notasi angka</strong> uses lines above the numbers to divide a beat. Dots extend notes. A diagonal stroke raises or lowers a note.',
+  '<strong>Chinese jianpu (简谱)</strong> puts the lines below the numbers. A dash adds a beat. Sharps and flats come before the number.',
+  '<strong>French Galin–Paris–Chevé</strong> divides beats with lines above the numbers and extends notes with heavy dots. BloodScore draws the curves above the numbers.'
+])}
+<p><a href="/write-notasi-angka/">Write a verse</a> or <a href="/angka-to-staff/">switch the same part to staff notation</a>.</p>`,
+  faq: [['Does 1 always mean C?', 'No. Check the key at the start of the song and again at each key change.'], ['Can a choir use numbered notation?', 'Yes. In BloodScore, soprano, alto, tenor and bass can each have their own line and notation style. A plain `.angka` file holds one melody.']]
 }, {
   slug: 'notasi-angka', title: 'Apa itu notasi angka?',
-  answer: 'Notasi angka adalah cara menulis melodi dengan angka 1 sampai 7 untuk do sampai si. Angka 0 berarti istirahat. Sebelum paduan suara mulai bernyanyi, lihat nada dasar dan jumlah ketukan di awal lagu.',
+  answer: 'Notasi angka, atau not angka, memakai angka 1 sampai 7 untuk nada do sampai si. Angka 0 adalah tanda diam. Sebelum paduan suara mulai bernyanyi, perhatikan nada dasar dan tanda birama di awal lagu.',
   body: `<h2>Di mana letak titiknya?</h2>
-<p>Kalau tertulis <code>do = g</code>, bunyikan G untuk angka 1. Titik di atas angka menaikkan nada satu oktaf. Titik di bawah menurunkannya satu oktaf. Kalau titiknya di sebelah kanan, tahan nada tadi.</p>
+<p>Jika tertulis <code>do = g</code>, nyanyikan nada G untuk angka 1. Titik di atas angka menaikkan nada satu oktaf, sedangkan titik di bawah menurunkannya satu oktaf. Titik di sebelah kanan berarti nada ditahan.</p>
 <h2>Bedanya dengan jianpu dan Chevé</h2>
-<p>Berikut dua birama yang sama dalam tiga gaya penulisan di BloodScore versi pengembangan. Perhatikan nada terakhir yang ditahan empat ketuk.</p>
+<p>Berikut dua birama yang sama dalam tiga gaya penulisan di BloodScore. Perhatikan nada terakhir yang ditahan empat ketuk.</p>
 ${styles([
   '<strong>Notasi angka</strong> memakai garis di atas angka untuk membagi ketukan, titik untuk memperpanjang nada, dan coretan miring untuk menaikkan atau menurunkan nada.',
   '<strong>Jianpu</strong> memakai garis di bawah angka. Garis mendatar di samping angka memperpanjang nada satu ketuk. Tanda kres atau mol mendahului angka.',
   '<strong>Galin–Paris–Chevé</strong> memakai garis pembagi di atas angka dan titik tebal untuk memperpanjang nada. BloodScore menempatkan garis lengkung di atas angka.'
 ])}
 <p>Mulai dengan <a href="/id/menulis-not-angka/">menulis satu bait</a> atau <a href="/id/not-angka-ke-not-balok/">ubah tampilan ke not balok</a> untuk pengiring.</p>`,
-  faq: [['Apakah do selalu C?', 'Tidak. Ikuti nada dasar di awal lagu dan perhatikan kalau ada perpindahan nada dasar di tengah lagu.'], ['Bisa untuk paduan suara empat suara?', 'Dalam proyek BloodScore, sopran, alto, tenor, dan bas bisa memakai paranada tersendiri. Satu berkas teks .angka hanya memuat satu melodi.']]
+  faq: [['Apakah do selalu C?', 'Tidak. Ikuti nada dasar di awal lagu dan perhatikan jika nada dasar berubah di tengah lagu.'], ['Bisa untuk paduan suara SATB?', 'Bisa. Di BloodScore, sopran, alto, tenor, dan bas bisa ditulis di baris terpisah. Satu berkas teks `.angka` hanya memuat satu melodi.']]
 });
 
 pair({
   slug: 'write-notasi-angka', title: 'How to write notasi angka',
-  answer: 'Write a melody in a UTF-8 .angka file with the key and meter at the top. Give each bar its own line and put the words for each verse immediately below it.',
+  answer: 'To write notasi angka for BloodScore, start a plain text .angka file with the key and time signature. Give each bar its own line and put the lyrics for each verse directly below it.',
   steps: [
-    ['Start with one bar', 'Save this excerpt from the original exercise Senja as latihan.angka. The two notes in brackets share beat two. Each verse has four syllables.', code(sample)],
-    ['Count the beats', 'Here 3/4 means three quarter-note beats per full bar. Leave spaces between beats. Use 0 for a rest, ^ after a digit for the upper octave and _ for the lower octave.'],
-    ['Check the words and print', 'Check each syllable against the note chart before running the second command. Open latihan.pdf and sing both verses.', code(write)]
+    ['Start with one bar', 'Save this bar from the sample melody Senja as `latihan.angka` in plain text (UTF-8). The notes in brackets share beat two. Each verse has four syllables in this bar.', code(sample)],
+    ['Count the beats', 'Here 3/4 means three quarter-note beats per full bar. Leave spaces between beats. Use `0` for a rest. After a number, write `^` to go up an octave or `_` to go down one.'],
+    ['Check the words and print', 'Run the first command and check which note each syllable falls on. Run the second to make a PDF. Open `latihan.pdf` and sing both verses.', code(write)]
   ],
-  body: `<h2>One syllable, two notes</h2><p>Compare this bar from Nyanyian pagi with the print below. In verse one, sing “Se” over the first pair of notes. Verse two gives each note its own syllable.</p>${code(lesson)}${score('melisma','Two verses with different syllable counts under the same notes')}
+  body: `<h2>One syllable on two notes</h2><p>In the first verse of Nyanyian pagi, sing “Se” over the first two notes. In the second verse, sing “Pa” and “gi” on those same notes.</p>${code(lesson)}${score('melisma','Two verses with different syllable counts under the same notes')}
 <p><a href="${source('pkg/angka/tests/senja.angka')}">Read all four bars of Senja</a>.</p>`,
-  faq: [sourceOnly, ['Can the file change key?', 'Use one key and one quarter-note meter per .angka file. Keep changes of key in the native score.']]
+  faq: [['What do `w1:` and `w2:` mean?', 'They mark the lyrics for verses one and two. Use hyphens to split a word into syllables.'], ['Can the song change key?', 'Each `.angka` file uses one key and one time signature with a quarter-note beat, such as 2/4, 3/4 or 4/4. Use MSCZ for a song that changes key.']]
 }, {
   slug: 'menulis-not-angka', title: 'Cara menulis not angka',
-  answer: 'Tulis nada dasar dan birama di awal berkas .angka, lalu ketik satu birama per baris. Letakkan syair tiap bait tepat di bawah baris nadanya supaya mudah diperiksa saat latihan.',
+  answer: 'Untuk menulis not angka di BloodScore, awali berkas teks .angka dengan nada dasar dan tanda birama. Ketik satu birama per baris. Letakkan syair tiap bait tepat di bawah baris nadanya supaya mudah diperiksa saat latihan.',
   steps: [
-    ['Coba satu birama', 'Salin penggalan latihan Senja ini ke berkas teks UTF-8 bernama latihan.angka. Angka 2 dan 3 berbagi ketukan kedua. Setiap bait punya empat suku kata.', code(sample)],
-    ['Ketuk sambil menyanyi', 'Hitung tiga ketuk per birama. Pisahkan ketukan dengan spasi. Tulis 0 untuk istirahat, ^ sesudah angka untuk oktaf atas, dan _ untuk oktaf bawah.'],
+    ['Coba satu birama', 'Salin penggalan lagu Senja ini ke berkas teks `latihan.angka` (UTF-8). Nyanyikan angka 2 dan 3 dalam satu ketuk, yaitu ketukan kedua. Dalam birama ini, tiap bait punya empat suku kata.', code(sample)],
+    ['Ketuk sambil menyanyi', 'Hitung tiga ketuk per birama. Pisahkan ketukan dengan spasi. Tulis `0` untuk tanda diam. Setelah angka, tulis `^` untuk naik satu oktaf atau `_` untuk turun satu oktaf.'],
     ['Periksa lalu cetak', 'Jalankan perintah pertama dan cocokkan setiap suku kata dengan nadanya. Setelah pas, jalankan perintah kedua. Buka latihan.pdf dan nyanyikan kedua bait.', code(write)]
   ],
   body: `<h2>Satu suku kata, dua nada</h2><p>Di awal latihan Nyanyian pagi, nyanyikan “Se” pada dua nada pertama. Pada bait kedua, nyanyikan “Pa” dan “gi” pada dua nada yang sama.</p>${code(lesson)}${score('melisma','Dua bait dengan pembagian suku kata yang berbeda')}
 <p><a href="${source('pkg/angka/tests/senja.angka')}">Lihat keempat birama Senja</a>.</p>`,
-  faq: [sourceID, ['Bisa pindah nada dasar?', 'Satu berkas .angka memakai satu nada dasar dan satu birama dengan satuan ketuk seperempat. Untuk lagu yang berganti nada dasar, gunakan proyek MSCZ.']]
+  faq: [['Apa arti `w1:` dan `w2:`?', 'Keduanya menandai syair bait pertama dan kedua. Pisahkan suku kata dengan tanda hubung.'], ['Bisa pindah nada dasar?', 'Satu berkas `.angka` hanya memakai satu nada dasar dan satu tanda birama dengan satuan ketuk seperempat, misalnya 2/4, 3/4, atau 4/4. Jika nada dasar berubah di tengah lagu, gunakan MSCZ.']]
 });
 
 pair({
   slug: 'angka-to-staff', title: 'Convert notasi angka to staff notation and back',
-  answer: 'The BloodScore source build can show the same pitched part in staff notation or numbered notation. Change the display setting on a copy of the MSCX file to switch between the two without entering the notes again.',
+  answer: 'BloodScore can show the same melody in staff notation or numbered notation (notasi angka). Change one setting in a copy of the MSCX file to switch between them without typing the notes again.',
   steps: [
-    ['Make a numbered score', 'Convert the Senja exercise and copy senja.mscx to staff.mscx. Use a plain text editor for the next step.', code(convert)],
-    ['Show the staff', 'In staff.mscx find StaffType inside the part. Remove only ' + add + ' from its opening tag. Keep the name and other properties. The original looks like this.', code(staff)],
-    ['Compare the two parts', 'Run the text comparison, then make both PDFs. Check octaves, words and the opening key in each print.', code(compare)],
-    ['Go from staff to numbers', 'To reverse the change, add the attribute back to that pitched StaffType in a fresh copy. Render the copy to PDF. Use one setting per staff for a choir.']
+    ['Make a numbered score', 'Download the sample melody and run the command below. Copy `senja.mscx` to `staff.mscx` and open the copy in a plain text editor.', exerciseLink('senja') + code(convert)],
+    ['Show the staff', 'In `staff.mscx`, find `StaffType` inside `Part`. Remove only `' + add + '` from the first line shown below. Save the file.', code(staff)],
+    ['Compare the two versions', 'Compare the notes, then make both PDFs. Check the octaves, lyrics and key in each copy.', code(compare)],
+    ['Switch back to numbers', 'In a fresh copy, put `' + add + '` back on the `StaffType` line for the melody. Make another PDF. For choir music, repeat this for each part that needs numbers.']
   ],
-  body: '<h2>Sharing with MuseScore</h2><p>' + inline(pick(numbers, /(MuseScore Studio 4\.7\.8 reads the group.*?own native saves\.)/)) + ' Send a PDF to preserve the printed digits.</p>',
-  faq: [sourceOnly, ['Does this work on drum or tab staves?', 'No. Use a pitched staff. Keep the full project for chords or multiple voices.']]
+  body: '<h2>Sharing with MuseScore</h2><p>MuseScore Studio 4.7.8 shows staff notation. ' + inline(pick(numbers, /(\*\*Saving again in MuseScore.*?\*\*)/)) + ' Keep the BloodScore file and send singers a PDF.</p>',
+  faq: [['Does this transpose the music?', 'No. It changes how the same notes appear on the page.'], ['Does this work for drums or guitar tabs?', 'No. Use it for voices or instruments that play a melody.']]
 }, {
   slug: 'not-angka-ke-not-balok', title: 'Mengubah not angka ke not balok dan sebaliknya',
-  answer: 'Pengiring bisa membaca not balok sementara paduan suara memakai not angka dari melodi yang sama. Di BloodScore, ubah tampilan paranada pada salinan berkas MSCX tanpa mengetik ulang lagunya.',
+  answer: 'Pengiring bisa membaca not balok sementara paduan suara memakai not angka untuk lagu yang sama. Di BloodScore, cukup ubah tampilan notasi pada salinan berkas MSCX tanpa mengetik ulang nadanya.',
   steps: [
-    ['Siapkan dua salinan', 'Buat senja.mscx dari latihan Senja. Salin berkas itu dengan nama staff.mscx, lalu buka salinannya di penyunting teks biasa.', code(convert)],
-    ['Tampilkan not balok', 'Di dalam Part, cari StaffType seperti contoh ini. Hapus hanya ' + add + ' pada tag pembuka di staff.mscx. Biarkan nama dan pengaturan lainnya tetap sama.', code(staff)],
-    ['Cocokkan hasilnya', 'Bandingkan isi kedua berkas, lalu cetak masing-masing ke PDF. Periksa nada dasar, tinggi rendah nada dan letak suku kata sebelum dibagikan.', code(compare)],
-    ['Kembali ke not angka', 'Pada salinan baru, pasang kembali atribut tadi pada StaffType untuk paranada melodi. Buat PDF lagi. Ulangi untuk tiap kelompok suara yang memerlukan not angka.']
+    ['Siapkan dua salinan', 'Unduh contoh lagu Senja, lalu jalankan perintah berikut. Salin `senja.mscx` dengan nama `staff.mscx`. Buka salinannya di editor teks seperti Notepad atau TextEdit.', exerciseLink('senja') + code(convert)],
+    ['Tampilkan not balok', 'Di bagian `Part` dalam `staff.mscx`, cari `StaffType` seperti contoh ini. Hapus `' + add + '` saja dari baris pertama, lalu simpan.', code(staff)],
+    ['Cocokkan hasilnya', 'Bandingkan isi kedua berkas, lalu buat PDF masing-masing. Periksa nada dasar, tinggi rendahnya nada, dan letak suku kata sebelum membagikan partitur.', code(compare)],
+    ['Kembali ke not angka', 'Pada salinan baru, tambahkan kembali `' + add + '` pada baris `StaffType` untuk melodi. Buat PDF lagi. Ulangi untuk tiap kelompok suara yang memerlukan not angka.']
   ],
   body: '<h2>Berbagi partitur dengan pengiring</h2><p>MuseScore Studio 4.7.8 menampilkan not balok. Jika disimpan lagi di MuseScore, pengaturan not angka akan hilang. Simpan berkas asli BloodScore dan bagikan PDF kepada penyanyi.</p>',
-  faq: [sourceID, ['Bisa untuk drum atau tab gitar?', 'Tidak. Pilih paranada bernada. Untuk aransemen beberapa suara, simpan proyek lengkapnya.']]
+  faq: [['Apakah nada dasarnya ikut berubah?', 'Tidak. Yang berubah hanya tampilan notasinya.'], ['Bisa untuk drum atau tab gitar?', 'Tidak. Fitur ini hanya untuk vokal atau alat musik bernada.']]
 });
 
 pair({
   slug: 'worship-slides', title: 'Make worship slides from a hymn',
-  answer: 'Use a source build of bscore to turn a .angka hymn into 16∶9 worship slides with numbers and lyrics or words alone. Export a single PDF for the service or one PNG per slide.',
+  answer: 'BloodScore turns a hymn in .angka format into 16:9 worship slides with numbered notation and lyrics, or lyrics alone. Export one PDF for the service or one PNG image per slide.',
   steps: [
-    ['Choose the verses', 'For numbered slides, align the words to the notes in a w row for each verse. Start with Senja, an original exercise with two aligned verses.', code(hymn('slides'))],
-    ['Plan the refrain', 'For lyrics only, use words. In Cahaya Pagi, R repeats the shared refrain after each verse. The second verse can stay as a plain stanza.', code(hymn('words'))],
-    ['Rehearse the transitions', 'Open senja.pdf or step through pagi-1.png and the following images in numerical order. Check the last word of each verse, the first word of the refrain and the view from the back row.']
+    ['Choose the verses', 'Download both songs. In Senja, the `w1:` and `w2:` lines place each syllable under its note. This command shows both verses with up to two lines of music per slide.', samples + code(hymn('slides'))],
+    ['Plan the refrain', 'Use `words` for lyrics alone. In Cahaya Pagi, `1 R 2 R` puts the refrain after each verse. Verse two can stay as plain text on `V` lines.', code(hymn('words'))],
+    ['Rehearse the transitions', 'Open `senja.pdf` or show the images in order, starting with `pagi-1.png`. Check the last word of each verse, the first word of the refrain and the view from the back row.']
   ],
-  body: `<h2>Copies for the choir</h2><p>Use sheet for A4 lyrics or aligned to put all aligned verses below the music.</p>${code([hymn('sheet'), hymn('aligned')].join('\n'))}`,
-  faq: [sourceOnly, ['Why did a verse fail to export?', 'Check for a word or held syllable split at the refrain. A plain V stanza also needs syllable alignment before you can show it with the notes.']]
+  body: `<h2>Copies for the choir</h2><p>Use <code>sheet</code> for A4 lyric sheets or <code>aligned</code> to print all the verses under the notes.</p>${code([hymn('sheet'), hymn('aligned')].join('\n'))}`,
+  faq: [['How do I show verse two with the notes?', 'Split the words on the `V` lines into syllables. Replace those lines with a `w2:` line under each bar.'], ['Why won’t a verse export?', 'Check whether a word or held syllable crosses into the refrain. BloodScore won’t split it between slides.']]
 }, {
   slug: 'slide-ibadah', title: 'Membuat slide ibadah dari not angka',
-  answer: 'Dari satu berkas .angka, tim multimedia bisa membuat slide ibadah 16∶9 berisi not angka dan syair atau syair saja. Pilih PDF untuk menayangkan seluruh lagu atau PNG jika ingin menyisipkan tiap slide ke dalam tata ibadah.',
+  answer: 'Dengan BloodScore, tim multimedia bisa membuat slide ibadah 16:9 dari satu berkas .angka. Tampilkan not angka dan syair, atau syair saja. Pilih PDF untuk menayangkan satu lagu utuh atau PNG untuk menyisipkan tiap slide ke dalam tata ibadah.',
   steps: [
-    ['Pilih bait yang dinyanyikan', 'Coba latihan Senja dengan dua bait. Baris w1 dan w2 menempatkan tiap suku kata di bawah nadanya. Perintah ini menampilkan paling banyak dua baris not per slide.', code(hymn('slides'))],
-    ['Atur kapan jemaat menyanyikan refrein', 'Untuk syair saja, gunakan words. Dalam contoh Cahaya Pagi, urutannya bait pertama, refrein, bait kedua, lalu refrein lagi. Huruf R berarti refrein.', code(hymn('words'))],
-    ['Coba sebelum ibadah', 'Buka senja.pdf atau tayangkan mulai dari pagi-1.png sesuai urutan nomor. Bersama pemimpin pujian, periksa perpindahan dari bait ke refrein. Coba baca syair dari bangku paling belakang.']
+    ['Pilih bait yang dinyanyikan', 'Unduh kedua contoh lagu. Dalam lagu Senja, baris `w1:` dan `w2:` menempatkan tiap suku kata di bawah nadanya. Perintah ini menampilkan paling banyak dua baris not per slide.', samples + code(hymn('slides'))],
+    ['Atur kapan jemaat menyanyikan refrein', 'Untuk syair saja, gunakan `words`. Dalam lagu Cahaya Pagi, urutan `1 R 2 R` berarti bait pertama, refrein, bait kedua, lalu refrein lagi.', code(hymn('words'))],
+    ['Coba sebelum ibadah', 'Buka `senja.pdf` atau tayangkan gambar sesuai urutan nomor, mulai dari `pagi-1.png`. Bersama pemimpin pujian, periksa perpindahan dari bait ke refrein. Coba baca syair dari bangku paling belakang.']
   ],
-  body: `<h2>Bahan latihan paduan suara</h2><p>Pilih sheet untuk mencetak syair di kertas A4. Pilih aligned jika semua bait yang sudah dipasangkan dengan nada perlu tercetak di bawah melodi.</p>${code([hymn('sheet'), hymn('aligned')].join('\n'))}`,
-  faq: [sourceID, ['Mengapa bait kedua tidak bisa tampil dengan not?', 'Kalau syairnya masih berupa paragraf V, pecah menjadi suku kata dan tulis pada baris w2 di tiap birama. Periksa juga apakah ada kata yang terpotong saat masuk refrein.']]
+  body: `<h2>Bahan latihan paduan suara</h2><p>Pilih <code>sheet</code> untuk mencetak syair di kertas A4. Pilih <code>aligned</code> untuk mencetak semua bait di bawah not sesuai letak suku katanya.</p>${code([hymn('sheet'), hymn('aligned')].join('\n'))}`,
+  faq: [['Bagaimana cara menampilkan bait kedua dengan not?', 'Jika syairnya masih berupa paragraf `V`, pisahkan menjadi suku kata. Ganti paragraf itu dengan baris `w2:` di bawah tiap birama.'], ['Mengapa ekspor gagal?', 'Periksa apakah ada kata yang terpotong atau suku kata yang masih ditahan saat masuk refrein.']]
 });
 
 pair({
   slug: 'transcribe-hymn', title: 'Transcribe a hymn photo with an AI agent',
-  answer: 'An AI agent that can read images can draft a .angka melody from a numbered hymn page using the BloodScore transcription skill. The Mac app has no photo import button. Check every bar against the page before sharing the result.',
+  answer: 'An AI agent that reads images can use the BloodScore transcription skill to draft a .angka file from a photo of a hymn in numbered notation. BloodScore has no photo import button. Check every bar against the page before sharing.',
   steps: [
-    ['Link the skills', 'From the checkout, link the skills for Codex and Claude Code. Use an original or permitted page and keep the original image separate from the draft.', code(setup)],
-    ['Ask for two readings', 'In a fresh directory give the agent the full page, including its key and meter. Try this request.', code(prompt)],
+    linkSkills,
+    ['Ask for two readings', 'In a new folder, give Claude Code or Codex a photo you have permission to share. Include the full page with the key, time signature and all verses. Try this request:', code(prompt)],
     ['Resolve uncertain marks', 'Run the first command even on an incomplete draft. Compare each beat, octave dot, tie and syllable against the photo. If a mark is unclear, ask for a closer image. A question mark on a beat blocks export.', code(proof.split('\n')[0])],
-    ['Proofread the result', 'After resolving every flag, check again and export. Compare the PDF with the page bar by bar. Review the text differences for changed beats or missing words.', code(proof)]
+    ['Proofread the result', 'After checking every uncertain beat, run the check again and export. Compare the PDF with the page bar by bar. Compare `hymn.angka` with `check.angka` for changed beats or missing words.', code(proof)]
   ],
-  body: '<h2>Try a practice page</h2><p>Use this original exercise. Cover the <a href="' + source('pkg/angka/tests/melisma.angka') + '">answer key</a> until you have checked both verses.</p>' + score('melisma','Nyanyian pagi, original two-verse transcription exercise'),
-  faq: [sourceOnly, ['Can the check catch a wrong pitch?', 'A wrong digit can still fit the rhythm and lyric count. Sing the line and compare it with the original.']]
+  body: '<h2>Try a practice page</h2><p>Try both verses of Nyanyian pagi before looking at the <a href="' + source('pkg/angka/tests/melisma.angka') + '">answer key</a>.</p>' + score('melisma','Nyanyian pagi, two-verse transcription exercise'),
+  faq: [['Which skill reads the photo?', 'Use `bloodscore-transcribe` with Claude Code or Codex. The agent reads the image, not bscore.'], ['Can the check catch a wrong pitch?', 'Not always. A wrong digit can still fit the rhythm and lyric count. Sing the line and compare it with the original.']]
 }, {
   slug: 'salin-foto-lagu', title: 'Menyalin not angka dari foto buku nyanyian',
-  answer: 'Agen AI yang bisa membaca gambar dapat membantu mengetik not angka dari foto dengan skill bloodscore-transcribe. Aplikasi Mac belum punya tombol impor foto. Mintalah pemimpin paduan suara memeriksa hasilnya sebelum latihan.',
+  answer: 'Agen AI yang bisa membaca gambar dapat membantu menyalin not angka dari foto buku nyanyian dengan panduan bloodscore-transcribe. Aplikasi BloodScore belum punya tombol impor foto. Mintalah dirigen atau pelatih paduan suara memeriksa hasilnya sebelum latihan.',
   steps: [
-    ['Siapkan bahan', 'Jalankan perintah ini di folder kode sumber untuk memasang tautan skill bagi Codex dan Claude Code. Gunakan lagu sendiri atau halaman yang boleh dibagikan. Simpan foto asli secara terpisah.', code(setup)],
-    ['Minta dua kali pembacaan', 'Buka folder kerja baru dan sertakan foto satu halaman penuh. Pastikan nada dasar, jumlah ketukan dan semua bait terlihat. Coba minta seperti ini.', code(promptID)],
-    ['Periksa bagian yang meragukan', 'Jalankan pemeriksaan ini meski salinan belum lengkap. Cocokkan ketukan, titik oktaf, garis lengkung dan suku kata dengan foto. Minta foto jarak dekat bila perlu. Tanda tanya pada ketukan akan menghentikan ekspor.', code(proof.split('\n')[0])],
-    ['Koreksi sebelum dibagikan', 'Setelah semua keraguan terjawab, periksa lagi dan ekspor. Sandingkan PDF dengan buku, birama demi birama. Telusuri perbedaan teks untuk mencari ketukan yang berubah atau kata yang terlewat.', code(proof)]
+    ['Siapkan Codex atau Claude Code', 'Ekstrak ZIP kode sumber BloodScore. Di folder yang berisi `skills`, jalankan perintah ini untuk menghubungkan panduan BloodScore ke Codex dan Claude Code. Jangan pindahkan folder itu setelahnya.', `<p><a href="${skillsZip}">Unduh kode sumber (ZIP)</a></p>` + code(setup) + '<p>Jika tidak ada <code>sh</code>, salin kedua folder di dalam <code>skills</code> ke <code>.claude/skills</code> (Claude Code) atau <code>.agents/skills</code> (Codex) di folder pengguna. Jangan timpa berkas yang sudah ada.</p>'],
+    ['Minta agen membaca dua kali', 'Gunakan lagu sendiri atau halaman yang boleh dibagikan. Buka folder baru dan sertakan foto satu halaman penuh. Pastikan nada dasar, tanda birama, dan semua bait terlihat jelas. Contoh permintaan:', code(promptID)],
+    ['Periksa bagian yang meragukan', 'Jalankan pemeriksaan ini meski salinan belum lengkap. Cocokkan ketukan, titik oktaf, garis lengkung, dan suku kata dengan foto. Minta foto jarak dekat bila perlu. Tanda tanya pada ketukan akan menghentikan ekspor.', code(proof.split('\n')[0])],
+    ['Koreksi sebelum dibagikan', 'Setelah semua ketukan jelas, periksa lagi dan ekspor. Bandingkan PDF dengan buku, birama demi birama. Cocokkan `hymn.angka` dengan `check.angka` untuk menemukan ketukan yang berubah atau kata yang terlewat.', code(proof)]
   ],
   body: '<h2>Coba dengan lagu latihan</h2><p>Salin kedua bait Nyanyian pagi ini, lalu buka <a href="' + source('pkg/angka/tests/melisma.angka') + '">contoh berkas yang benar</a> untuk membandingkan hasilnya.</p>' + score('melisma','Nyanyian pagi, latihan menyalin dua bait'),
-  faq: [sourceID, ['Kalau jumlah suku katanya pas, apakah nadanya pasti benar?', 'Belum tentu. Salah satu titik oktaf bisa terlewat meski jumlah suku katanya pas. Nyanyikan tiap baris sambil mengikuti buku.']]
+  faq: [['Bisakah bscore membaca foto sendiri?', 'Tidak. Agen AI membaca fotonya. Gunakan `bscore` untuk memeriksa dan mencetak hasil salinan.'], ['Kalau jumlah suku katanya pas, apakah nadanya pasti benar?', 'Belum tentu. Angka atau titik oktaf masih bisa salah. Nyanyikan tiap baris sambil mencocokkannya dengan buku.']]
 }, transcribe);
