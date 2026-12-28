@@ -15,18 +15,26 @@ if [[ ${1:-} == --sheet || ${1:-} == --pdf-sheet ]]; then
 fi
 drafts=
 profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($profiles)$ ]]; then
-    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [$profiles] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
+    echo "usage: camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY SEED [mixed|$profiles] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh [--sheet|--pdf-sheet] NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
-else
-    profile=${3-4}
+elif [[ ${3-4} == mixed ]]; then
+    # Draw without replacement. A clean sheet must not give away the
+    # rhythm, repeat boundaries or verse count of a harder sheet.
+    # Shuffle independently so the single-profile seeds stay reproducible.
+    IFS='|' read -r -a deck <<< "$profiles"
+    state=$2
+    for ((i=${#deck[@]}-1; i>0; i--)); do
+        state=$((16807 * state % 2147483647))
+        j=$((state % (i+1)))
+        swap=${deck[i]}
+        deck[i]=${deck[j]}
+        deck[j]=$swap
+    done
 fi
-beats=4
-if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
 mkdir "$1"
 out="$(cd "$1" && pwd)"
 mkdir "$out"/{photos,retakes,print}
@@ -400,6 +408,10 @@ for condition in clean glare curved small; do
             [[ -f $input ]] || continue
         else
             input="$out/keys/$name.angka"
+            profile=${3-4}
+            if [[ $profile == mixed ]]; then profile=${deck[n]}; fi
+            beats=4
+            if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
             meter="$beats ketuk"
             if [[ $style == jianpu ]]; then meter="$beats/4"; fi
             exercise "$(($2+n+1))" "$meter" > "$input"

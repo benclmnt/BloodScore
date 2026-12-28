@@ -1,0 +1,157 @@
+# Proofreading a numbered page
+
+Use these checks with the [transcription workflow](angka.md). Compare an independent scan of the source with a complete draft, not with a re-export. Run `pkg/angka/tests/proof.sh` from the repository root with the built CLI or set `BSCORE` to its absolute path.
+
+## Digits and octave dots
+
+Rerender and inspect every numbered PNG page beside the source. Compare by bar index even when line breaks differ. For each bar independently record the sequence of digits, accidental strokes, register dots, subdivision levels, continuations, phrase marks and syllables. For repeated digits, scan along the lower edge and then the upper edge of the row separately. A lone low dot is easy to miss among identical neighbors. At either end of a slur check for a low dot touching the arc in angka or a high dot in jianpu.
+
+For small print, hide the draft and record just the digits and their marks in `photo.marks`. Write one line per bar with the bar number, all printed digits together, then each marked position in order. Count from 1 in each bar, including zeros and both ends of ties. Skip continuation dots and dashes. For example, bar 8 with a 2, a lowered 7 and a high 2 gives `8 272 2:\ 3:^`. The final dot belongs to the third digit. Keep a breath with its digit, even if it follows a continuation.
+
+Once the draft is complete, compare the two scans from the repository root.
+
+```sh
+pkg/angka/tests/proof.sh --marks hymn.angka > draft.marks
+diff -u photo.marks draft.marks
+```
+
+Recheck each difference against the source. A matching scan still leaves the duration lines, arcs and words to check in the full proof. Keep any unresolved marks flagged in the draft.
+
+In small print, compare adjacent copies of a digit independently. For `[1^[4/4]]`, trace the rising stroke below the first 4 and check whether another stroke extends below the second. For a possible low 6, look for white space between the bottom of the loop and a separate dot. Compare with a clear 6 elsewhere on the page.
+
+When a slur ends at a pair of beamed digits, check the final digit of the pair alongside the next beat. For example, in `(6_ [41^)] 1^ .` both 1s have high dots. In notasi angka both dots sit directly above their digits. The first raises the line over the pair. If only the second dot is clear, render the pair with and without the first dot and compare the space below the line. The arc alone cannot settle the reading.
+
+For small print, compare an enlarged proof and a second proof at the source scale. Match the digit heights in the second proof. When two digits share duration lines, count the dots above the pair and check which digit each dot sits over. For a suspected high dot, follow the top line to the end of the group. Look for a separate mark centered over the digit. In particular, compare a final 2 with other 2s on the page. A thick line ending or a breath just to its right can suggest a high dot. If still unsure, render both readings (`[1[12']]` and `[1[12^']]`, for example) and flag the bar if the source cannot distinguish them.
+
+For a 4, compare its diagonal with other 4s on the page. Check for a second stroke crossing the figure before adding `/`. Then check just above the tip of the stroke for an octave dot. In small angka print a high dot can touch the underside of a duration line. Compare `[[4/^4/]6_]` with `[[4/^4/^]6_]` at the photo's scale. The lines are at the same height in both readings. Enlarge the crops and look directly above the second 4 for a dark spot hanging below the lower line. Flag the beat if the two readings still look alike.
+
+## Duration lines and continuations
+
+For a rhythm check, hide both readings and trace the duration lines alone. Write one line per bar in `photo.rhythm`, starting with its bar number. Use `x` for each pitched digit and `r` for each zero. Include both ends of a tie. Append the number of lines crossing each digit, omitting zero. Count the lines at the center of the digit, even if a stroke continues to its neighbor.
+
+- In angka, give each horizontal continuation dot its own space and count the lines over it too. The first bar `[17] [.4]` gives `1 x1 x1 .1 x1`.
+- In jianpu, count underlines. The same bar gives `1 x1 x x1`. The middle digit lasts a full beat. For `1 [74]` the scan gives `1 x x1 x1`. A dash gets its own space, as in `2 x - x x`. Attach augmentation dots to their digits, as in `3 x. x1` for `5 [.6]`.
+
+Choose the style on the photo and run the check on a complete `.angka` draft.
+
+```sh
+pkg/angka/tests/proof.sh --rhythm angka hymn.angka > draft.rhythm
+diff -u photo.rhythm draft.rhythm
+```
+
+For a jianpu source use `--rhythm jianpu`. Compare the first difference with the source before changing any bracket. In angka this checks the draft as written, so `[1.]` retains its line and dot even if the exported page simplifies it to `1`. Check the beam endpoints, barlines and arcs in the rendered proof.
+
+For example, in small jianpu print the last two digits of `[1[54]]` share a second underline. If the ink runs together under 5, check the underside of 1 too. One line under 1 and two under both 5 and 4 give `x1 x2 x2`. Two short second lines at opposite ends give `x2 x1 x2`, written `[[15][.4]]`. The pitches and three lyric slots agree in both readings.
+
+- Check the depth of the lines against the meter. Two neighboring groups `[12] [.3]` take two beats. Adding one shared outer line gives `[[12][.3]]`, just one beat. In small print a narrow gap between the lines can disappear. Count the other beats before choosing.
+- If two lines look like one thick stroke, trace each edge from left to right. In `[6_[2^5_]]` the second line starts over the 2. In `[[6_2^][.5_]]` it starts over the low 6 and there is a continuation dot between 2 and 5. Both readings take one beat and three syllables. Check the line endpoints and the dot separately in the proof.
+- In jianpu, check which digits have underlines, especially short lines under a single digit. For three digits spanning two beats, separate underlines on the first and last give `[17] [.4]`. A shared line under the last two gives `1 [74]`. Both take three syllables. In the first reading the 7 starts half a beat earlier and lasts a full beat, so the transcription needs a continuation even though there is no printed dot.
+- Follow the underside of each shared underline from end to end. In `[7_6_]` there is a dot below **each** end. In small print the dot under 6 can look like the tip of the line. Check it against `[7_6]` in a proof at the same scale. Both readings pass the lyric count.
+
+For a long tie, count the continuation marks on each side of the barline. In `| 1 2 3~ . | 3' . . . |`, the 3 lasts six beats. Write the tie and breath on their digits even when the printed breath comes after the last dot. The second bar takes no lyric row. A bar of four zeros also takes no row. If only the outer zeros are visible, keep the middle beats unknown until you can check them.
+
+## Ties and slurs
+
+For a tie mismatch, compare both printed digits, their octave dots and their accidental strokes. Check whether the arc is a slur. For example, `2~` followed by `2^` could indicate a missed dot, an extra dot or a misread arc. The checker defers the lyrics in the bar where the tie ends. Resolve the arc from the page before editing any syllables.
+
+Even a matching pair can be an octave off. Inspect both ends of every tie at full size, especially across a line break. In angka, look for a low dot between each digit and the arc below it. In jianpu, look for a high dot between each digit and the arc above it. Compare with an untied copy of the same digit. Flag both bars when a tie across a barline leaves the register uncertain.
+
+On two tied eighths in small angka print, the tips of the arc can look like low dots. Render `[2~2]` and `[2_~2_]` at the same size. Look for two separate round marks centered under the digits. Check for high dots between each digit and the duration line separately.
+
+An arc joining identical digits can also be a slur. Look under the second digit for a fresh syllable in **any** aligned verse. For example, two syllables under a pair of 3s support `(3 3)`. The reading `3~ 3` has only one attack. If the second column is blank, check for a hold or skip before deciding.
+
+For a page with repeated notes, trace the arcs on the photo with the draft hidden. Write one line per arc in `photo.arcs`, in the order the arcs **end**. Use `bar:digit` for each endpoint. Start both counts at 1, count the pickup as bar 1, include zeros and tied digits, and skip continuation dots and dashes. For `| 0 [3~3] 4 (5 | 5) 6 7 1^ |` the scan is
+
+```text
+tie 1:2 1:3
+slur 1:5 2:1
+```
+
+When two arcs end together, list the tie first. Compare with the complete reading from the repository root.
+
+```sh
+pkg/angka/tests/proof.sh --arcs hymn.angka > draft.arcs
+diff -u photo.arcs draft.arcs
+```
+
+If the endpoints match but the arc type differs, check the other verse before changing the words. For example, `2 [4~4] 6 4` and `2 [(44)] 6 4` both accept `ri ber-nya-nyi`. A fresh syllable on the second 4 in another row supports the slur. If both readings remain possible, keep the affected beats flagged.
+
+Trace slurs across barlines and around glare. In `| ? 2 3) 4) |` the gap could hide the start of a slur ending on 3. The checker flags the second ending on 4. Recheck both curves once the hidden note is visible. Two slurs can meet at one digit, as in `(1 (2) 3)`.
+
+- When an arc ends at the right margin, check the first digits of the next line for the rest of that arc. In `| … (7 |` followed by `Break` and `| 1 [2)2] 5 1^ |`, the first syllable on the new line belongs to the **second** 2. A pickup can also put the printed measure numbers one behind the bar numbers in the proof. Keep counting from the pickup.
+- Check that a line break hasn't turned a continuation into an attack. A duration over a bar line needs a tie. Do not invent unreadable pitches or missing text. Record the bar, beat and alternatives for each uncertain mark and request a clearer crop when necessary.
+
+## Repeats and returns
+
+For a return, trace the playing order on the photo before checking the draft. Number the written bars from 1, including the pickup. Follow the jump once and write down each bar you visit, including repeats. Compare this with the player’s order from the repository root:
+
+```sh
+pkg/angka/tests/proof.sh --route hymn.angka
+```
+
+At a repeat, look for two vertically aligned dots beside the double bar. Dots on the right start the **next** bar with `|:`. Dots on the left end the **preceding** bar with `:|`. If glare obscures them, mark the proposed barline `|:?`, `:|?` or `|?` until you can verify it. Keep the question mark attached. In `|:? 1 2 |` both digits are clear. The flag blocks export and the route check but preserves the lyric check. A breath above the line belongs to the previous note or rest even at a repeat start.
+
+For example, a pickup, a bar starting at the segno and ending at *Ke Coda*, a bar ending at *Kembali*, then a coda can give `1 2 3 2 4`. Write `Segno` before bar 2, `To Coda: Ke Coda` after it, `D.S. al Coda: Kembali` after bar 3 and `Coda` before bar 4. With `D.C. al Coda: Kembali` the same printed word sends the singer back through the pickup: `1 2 3 1 2 4`. An identical picture cannot settle this difference. If the return point is unclear, ask before choosing it.
+
+A named destination uses `Label A` before the target bar and `Ulang A: Ulang dari A` after the return bar. A translated stop can be `Fine: Selesai`. Keep the printed words after the colon.
+
+Keep an uncertain marker or jump in the draft with a leading `? `, as in `? Segno` or `? D.S. al Coda: Kembali`. This blocks export without losing the words or the lyric checks. A visible segno alone does not settle the jump. Check the **end** of the instruction: *dari awal* sends the singer to the beginning, *dari tanda* to the sign. If glare hides the words, leave the proposed meaning flagged without a colon and request the right margin. Verify the words and trace the route before clearing the flags. Check the breath below each instruction too.
+
+Scan above every barline for a breath, including single lines in the middle of a system. Follow the curve of the page. A comma just before a barline can sit much higher than the last digit. At a closing repeat, the two repeat dots sit beside the barline at digit height. In `[61'] :|` write the breath inside the brackets. After a retake, check the unobscured ends of the system again too.
+
+## Unreadable notes and text
+
+When glare covers the start of the first system, use `do = ?` for a hidden key and `? ketuk` or `?/4` for a hidden beat count. Keep the readable field if only one is missing. Check the lyric slots and written ties now. A run of four-beat bars cannot establish what was printed. Read the heading from a clearer shot and check the draft again for pitch limits and bar lengths. Either gap blocks export and leaves the header unverified in the report.
+
+For an uncertain aligned lyric row, mark the **verse number** in the draft, e.g. `w2?: Pa-gi _`. Keep the readable text and flag each affected row on both sides of a barline. The checker reports the row and still checks its slots wherever the music allows. The flag blocks export. A question mark in the words alone will print as punctuation. Recheck the entire row against a clear shot before removing the flag.
+
+Keep doubtful text outside the music in the draft too. Flag the label of each affected line, for example `Kredit? Lagu dan nada` or `V?    Di mana?`. Use `Nomor?` and `Judul?` for the hymn number and title. Preserve indentation and punctuation. The flags block export while allowing lyric checks. Verify each line separately before removing the flag.
+
+If you can read the beat but doubt a mark, append `?` to the **complete beat**, e.g. `7\?` for a possible flat or `[26_]?` for a possible low dot. This keeps the proposed rhythm, ties and lyric count available for checking and blocks export. If a tie crosses the barline, check both ends before changing any words in the next bar. Clear each flag only after verifying the beat against the page.
+
+If glare hides a digit, keep its position in a working draft with `?`. Preserve the visible duration lines. For example, in `[3[?2~]]` the third sixteenth is hidden and the last 2 starts a tie. If you cannot see the subdivision, mark the entire beat as unreadable, as in `| 1 ? [23] 4 |`. Use `| ? |` for a whole hidden bar.
+
+If you can trace every arc at a single obscured note, copy its visible marks onto the `?`. For example, `[2(?]` starts a slur on the second eighth, and `[6?~]` ties that eighth to the next note. Check that the next note has no new syllable. Write `?)` for a slur ending on the hidden note or `(?)` where two slurs meet. Keep a visible breath with `?'`. If an arc might be hidden too, use a bare `?` and record the possible marks separately.
+
+With the arcs clear, keep any legible accidental stroke and octave dots on the hidden digit. In `[2?^~]` the second eighth has one high dot and a tie. Check for the same dot on the next note. The checker allows a stroke on that note because the stroke on the hidden digit is unknown. If glare hides part of a stack of dots, leave the octave off and record the possible counts separately.
+
+Run `bscore --lyrics-check draft.angka`. Each gap prevents export. If only pitches are hidden and every `?` carries a mark, check the lyric counts in that bar too. Each marked gap counts as one note, so `[2?~]` takes two syllables and `[2~?']` takes one when the 2 is a fresh attack. If a breath might follow a rest, use a bare `?` and record the breath separately.
+
+A bare `?` defers that bar's lyrics. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
+
+When the checker gives two possible counts, the smaller one assumes a tie and the larger one assumes a new attack. Look at the first column in every verse. A blank can mean a skip, a hold or a tied note. If the verse counts disagree, compare the printed rows vertically and check where each syllable begins. Even unanimous counts cannot prove a tie. Verify the arc in a clearer photo and check the entire draft again.
+
+## Syllables and word joins
+
+Check each verse independently. A slurred syllable sits under the first digit. A centered hyphen means the word continues. A long gap may have several. Count the syllables, not the hyphens. A whole word can have a blank space below the rest of the arc. BloodScore prints no baseline extenders on numbered staves. For a source that uses them, follow each line to the last held digit. Without a slur, `Pa-_ gi` holds **Pa** through the next attack and joins it to **gi**. Use the expanded chart to tell holds from skips. Flag a doubtful reading with `w1?:`. Count the pickup as bar 1.
+
+For two rows with similar words, hide the draft and write the **digit positions where syllables start** in `photo.positions`. Count written digits from 1 in each bar, including zeros and tied digits but not dots or dashes. Use `-` between syllables of one word and `,` between words. Leave a trailing `-` if the word continues into the next bar. Omit rows with no starts. Keep the bar number even for a silent bar.
+
+For example, under `| 0 (3 3) [33] |`, the rows `w1: Pa-gi ku` and `w2: Pa-gi _ ku` both have three syllables. Only the second verse sings on the second 3. The scan for bar 1 is `1 w1:2-4,5 w2:2-3,5`. Compare with the expanded lyric chart of a complete draft:
+
+```sh
+pkg/angka/tests/proof.sh --positions hymn.angka > draft.positions
+diff -u photo.positions draft.positions
+```
+
+A rest can push the hyphen across a barline. For `| … 3 | 0 3 [.3^] 0' |` with *ber-si-nar!* look under the first zero. A hyphen there belongs to `ber-` in the preceding bar. If glare covers the zero, recheck the preceding lyric row on the retake too.
+
+Check a hyphen over a blank column against the **preceding** syllable. Under four digits, `me-na-_ ri` gives `1-2-4`, while `me-na _ ri` gives `1-2,4`. Both put the syllables in the same places. This scan cannot distinguish a skip from a hold, a slur from a tie, or a wrong letter. Check the arcs, words and breaths separately.
+
+On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
+
+When two rows end with the same word, cover the first row and read the second from its beginning again. For instance, `Da-un se-juk` and `Pa-gi se-juk` have identical slot counts and endings. Check the letters under the first two attacks separately. A tie from the preceding bar can shift both starts one column to the right.
+
+Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5 6 7 |` the second 4 has no lyric slot. For a syllable `Pa-` on the first 4, check whether `gi` sits under 5 or 6. If the line from `Pa-` reaches 5 and `gi` sits under 6, start the new lyric row with `_ gi`. On pages that omit extenders, a blank under 5 alone cannot distinguish `_ gi` from `* gi`. Flag the row if the phrasing is unclear. Check the pickup too. A word can cross the first barline in only one of the two verses.
+
+Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a tie into 4, both 6s take syllable slots. The first falls on beat two, the second halfway through beat three. If the singer skips the first 6 and sings only on the last 6, write `* Pun` for the word *Pun*. Neither zero needs a skip.
+
+Read each lyric row as whole words across barlines before grading. If a word looks odd, check the letter shapes against the page. For example, `ber-la-han` and `per-la-han` take the same three slots. Look for the stem above or below the line before choosing. Keep the printed spelling even if it is unfamiliar.
+
+Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
+
+## Credits and stanza endings
+
+Finish with a full-page proof. A crop around the music and stanzas can leave the credits outside the review. Enlarge the credit separately and copy it again with the draft hidden. Compare the two readings, especially similar openings such as *Lagu dan* and *Syair dan*. Recheck standalone verses and credits character by character, including initials, years and cross-references. Follow a wrapped credit to its last line, even if only the reference number appears there. Use one `Kredit` line per credit. Check the top right beside the key and meter, above the refrain label. Check the first and last words of the title and credit again on the exported page. Correct the text, rerender and repeat until each readable mark agrees.
+
+Check the right edge of each stanza again before grading. Hide the draft and read just the final word and punctuation of each line from the full-resolution photo, including the last line at the foot of the page. Compare your list with `awk '/^V / {print $NF}' hymn.angka`. In *ini.* the last vertical stroke belongs to the i. For *ini!* look for another stroke above the final dot. Compare it with one in the same typeface and size. If glare obscures the ending in the retake, use the first shot for that line. Record unresolved punctuation separately from uncertain bars.

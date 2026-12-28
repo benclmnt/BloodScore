@@ -1,0 +1,101 @@
+# Camera trials for numbered notation
+
+For a supplied photo, use the [transcription workflow](angka.md). Use this protocol only for measuring accuracy with a known answer.
+
+## Simulated photos
+
+For a repeatable **simulated** trial, build the CLI and generate eight original pages from a fresh seed. Use a new output directory for each run.
+
+```sh
+blood build --frozen bscore.main -o app/bscore/bscore
+pkg/angka/tests/camera.sh out/trial 82487
+```
+
+Read only `out/trial/photos/`. Each notation has a different exercise for each condition. The JPEGs simulate a tilted camera, tinted paper, uneven light and blur. The harder shots add glare, page curl or smaller type. The generator varies the pickup length, ties across barlines, lyric font, size and number of sung notes per bar. It splits words across barlines and varies holds and skips after ties. It checks every answer through MSCZ and compares the lyric chart with the print input. Keep `print/` (including the PDFs and PNGs) and `keys/` hidden until grading.
+
+For a blind set, run `pkg/angka/tests/camera.sh --pdf-sheet out/blind 9375116 mixed` with a fresh seed. This deals eight different exercises without replacement. Identify the meter, section order, verse count and return signs from each photo independently. To practice one difficulty on all eight pages, choose a specific exercise instead.
+
+### Targeted exercises
+
+The default meter is 4/4. For a separate trial in 3/4, run `pkg/angka/tests/camera.sh out/triple 491385 3` with a fresh seed. This adds eighth rests on either side of sung notes. Count the last bar after the repeat carefully. With a two-beat pickup it can consist of just one note and an eighth rest sharing one line.
+
+For repeats across a line break in 2/4, run `pkg/angka/tests/camera.sh --pdf-sheet out/repeats 4198537 2`. Include the pickup when tracing the route. Check the first digit on the second system separately from the repeated key heading. A jianpu `1` can have both a high dot and an augmentation dot, as in `1^ [.7_]`. Look directly above the 1 before looking to its right.
+
+Use `pkg/angka/tests/camera.sh out/long 827306 sustain` to practice long notes in 4/4. Each page includes a tie through an entire bar, a different tie ending partway through a bar and four beats of silence.
+
+Use `pkg/angka/tests/camera.sh out/book 913457 hymnal` for a single aligned verse, a refrain and three numbered stanzas. Record both lines of each later verse as printed, including the indentation on the second line. Similar endings can appear under different verse numbers. Check each opening against its number, then check the final punctuation separately.
+
+For the same page format with varying rhythms and extended syllables, run `pkg/angka/tests/camera.sh out/singing 596237 melisma`. Trace each arc independently. In `| … (5 | 6) 7 … |`, write `pa-` at the end of the first row and `gi` under 7 at the start of the next. If the entire bar continues the slur, write `w1: |`.
+
+For two aligned verses, run `pkg/angka/tests/camera.sh out/paired 379821 parallel`. The verses hold syllables across different barlines. Read the second row independently of the first. One verse can start a new syllable under the end of a slur while the other holds. Check the first syllable after each barline against the digit above it in both rows.
+
+Use `pkg/angka/tests/camera.sh --pdf-sheet out/arcs 638251 arcs` to practice distinguishing slurs from ties on identical digits. The first verse holds through a slur. Check the second verse independently, then flag any ambiguous arcs in the single-row refrain.
+
+For octave dots on repeated digits, run `pkg/angka/tests/camera.sh --pdf-sheet out/dots 563298 octaves`. Scan the dots with `--marks` and the lines with `--rhythm` separately. Check for a breath at **every** barline, even after a zero or a group ending in a pair of sixteenths.
+
+For a refrain printed first, run `pkg/angka/tests/camera.sh --pdf-sheet out/return 976241 fine`. Check the dot inside each fermata separately from any octave dots. Follow each long slur across the barline to its last digit. In `| … (3 | [45)] 6 … |`, the syllable under 3 carries through both 4 and 5. Start the next lyric row under 6. Check the double bar at Fine in angka and the return at the end. Export with `--hymn words --order 'R 1 R 2 R 3 R 4 R'` and check the pickup and final word on all five refrain slides.
+
+To practice copying a printed return, run `pkg/angka/tests/camera.sh --pdf-sheet out/phrases 482357 phrases`. Record both credit lines independently, including initials and year. Read the words at the ends of the refrain and verse before choosing the return instructions. Copy the system boundaries with `Break` except for the automatic break after Fine. If an arc runs off the right edge, follow it onto the next line before counting the first syllable there.
+
+For a return to a sign rather than the beginning, run `pkg/angka/tests/camera.sh --pdf-sheet out/route 836421 coda` with a fresh seed. Read both left margins for the segno and coda. Check the words above the rightmost barlines separately from the breaths just below them. Record the playing order independently and compare with `proof.sh --route`. Score each written bar once, even if sung twice.
+
+To cover the return instructions with glare, run `out/route/angkacamera --sheet return out/route/print/angka-glare-1.png > out/return.jpg` before looking at the page. Use only this shot until both readings are frozen. Then combine it with `out/route/retakes/angka-glare.jpg`. Reread the entire affected bars, even the beats outside the reflection. For example, in `[1^(2^] 5)` look for the two dots under the shared line before following the slur from 2 to 5.
+
+## Simulating print and glare
+
+To simulate the full A4 print trial, use `pkg/angka/tests/camera.sh --sheet out/sheets 264873 parallel`. This keeps all four edges in view. The small-print page uses the clean shot's camera settings and type size with the page content centered at half scale. Inspect the whole sheet first, including the credits beside the key. Then zoom in on the notation. Check the dots under the ends of beams and the spacing of hyphens at full resolution.
+
+To read from a simulated photograph of the **PDF** sent to the printer, run `pkg/angka/tests/camera.sh --pdf-sheet out/paper 701346 parallel`. This uses `pdftoppm` at 300 dpi. Review with `--sheet` so the proof uses the independent PNG renderer. Expect small differences in the edges of letters and lines. Compare the positions and shapes of marks by eye. After grading, check reproduction with `pkg/angka/tests/camera.sh --pdf-sheet out/replay --readings out/corrected`. For byte comparisons, use the same CLI build and check both trials’ `versions.txt` files. Changes in JPEG rounding can affect the photos even when the print inputs match.
+
+For a page with four verses followed by a shared refrain, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read each aligned verse and the refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. Compare the two lines of each plain stanza with its odd-numbered slide (verse 3 on page 5, for example). Score those lines separately from the music.
+
+## Review and retakes
+
+To review complete drafts at the same scale and lighting, put them in a separate directory with the same basenames as the shots, for example `out/drafts/angka-clean.angka` and `out/drafts/jianpu-small.angka`. Leave incomplete drafts out. Run this from the repository root.
+
+```sh
+pkg/angka/tests/camera.sh out/proofs --readings out/drafts
+```
+
+Compare `out/proofs/photos/` with the original shots. This uses only the drafts and the filenames. Matching pictures can still hide different readings under glare. Freeze the reviews and list uncertain bars before grading.
+
+For a full-sheet trial use `pkg/angka/tests/camera.sh --sheet out/proofs --readings out/drafts` to keep the same framing.
+
+Check the [credits and stanza endings](angka-proof.md#credits-and-stanza-endings) separately. For jianpu, [normalize the printed signs](angka.md#read-the-page-twice) and score the resulting text by the same procedure as for angka.
+
+For the glare pages, freeze both readings from the original shots before opening `retakes/`. These show the same pages with the light moved to the other side. Make a third copy of the reviewed draft. Match each obscured region by system, bar and verse, then fill it from the second shot. Keep the first shot for any regions the new reflection covers. Run `--lyrics-check` again and report the retake score separately.
+
+To test a reflection over the heading, use a fresh full-sheet trial and prepare the first exposure before looking at any pages. For example, run `out/paper/angkacamera --sheet heading out/paper/print/angka-glare-1.png > out/heading.jpg`. Read only `out/heading.jpg` until both drafts are frozen. Then use `out/paper/photos/angka-glare.jpg` as the second exposure. The two views share the same tilt. Check both the pickup and the first word of each stanza when the light moves.
+
+## Physical photos
+
+Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Use a different unfamiliar page for each condition so a clean reading cannot supply missing marks in the hard photos. Keep the same camera distance for the small-print test and print that page at half size. Include all four page edges and leave the original photo untouched.
+
+Before printing, export the exercise back to `.angka` and compare its beats with the source. Use the exported spelling for the key because the renderer groups slots by duration. For example, it prints `[1.]` as `1`. For whole beats of silence write a separate zero for each beat, as printed.
+
+Give the reader only the photo. Keep each first reading and the corrected reading in separate files. Freeze both before revealing the original. Record unresolved bar numbers for each reading, counting a pickup as bar 1.
+
+## Grading
+
+From the repository root, score each frozen draft against the original. For example, if bar 2 was unclear on the first pass, run
+
+```sh
+pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka first.angka 2
+pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka corrected.angka
+```
+
+The script compares the written beats, refrain label and every aligned verse by printed bar position. It ignores extra spaces between beats and optional lyric checkpoints. An extra line and dot in `[1.]` count as a difference from `1` even though they have the same duration. Score the frozen readings directly so conversion cannot erase these differences.
+
+Keep the visible lyrics in a draft with gaps. Use one row per known bar and stop counting where the number of missing bars becomes uncertain. Never put a placeholder in a score for export.
+
+```sh
+pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.angka
+```
+
+Leave off `--readings` when grading against a key. The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For existing drafts without verse flags, list the uncertain bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Spaces after a word join are optional, so `Pa- _ gi` matches `Pa-_ gi`. A printed hyphen in `Pa\- gi` keeps the following word boundary. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
+
+Read the differences under each `unverified` bar too. For example, glare over one eighth may leave a wrong octave dot on another beat and a misspelled syllable plainly visible. Record those mistakes separately from the gap. A whole-bar `| ? |` gets a single music comparison because the beat positions are unknown. Count each unverified bar once, even if it contains several errors or the guess matched exactly.
+
+The `by bar` line gives one mark per bar in order, starting with the pickup if present. A ✓ means a match, × a difference or missing bar, and ? an unverified bar. A flagged beat such as `[26_]?` or a flagged verse such as `w2?:` automatically marks its bar unverified, even if the reading matches. With `--readings`, ✓ only means the drafts agree. When grading, the line follows the answer key and the report lists extra bars separately.
+
+The report counts the header and unaligned stanza lines separately. A flag on a heading leaves the header unverified. A flag on a stanza line withholds credit for just that line. The report still shows differences between proposed readings. Any difference, extra material or uncertainty fails the check. Report exact bars divided by total bars for the first, reviewed and combined readings. List what went wrong by bar and condition. Keep digital renders, simulated shots and physical photos separate.
