@@ -10,8 +10,8 @@ drafts=
 profile=4
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
-elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal)$ ]]; then
-    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain|hymnal] (seed has 1 to 9 digits)" >&2
+elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^([34]|sustain|hymnal|melisma)$ ]]; then
+    echo "usage: camera.sh NEW-DIRECTORY SEED [3|4|sustain|hymnal|melisma] (seed has 1 to 9 digits)" >&2
     echo "       camera.sh NEW-DIRECTORY --readings DRAFT-DIRECTORY" >&2
     exit 2
 else
@@ -123,7 +123,42 @@ exercise() {
         sub(" " j " ", " ", indices)
         return phrases[j]
     }
-    function hymnal(    j,k,n,row,words,slots,t,a,b,c,e,f,g) {
+    # Fit sixteen syllables to eighteen notes in each section. Extend
+    # one syllable over a barline and another within a different bar.
+    function plan(first,counts,    j,cross,inside) {
+        for (j=first; j<first+3; j++) slots[j]=substr(counts,j-first+1,1)+0
+        cross=first+pick("0 1")
+        inside=(cross==first ? first+2 : first)
+        extend[cross]=slots[cross]
+        extend[inside]=pick("1 2 3")
+    }
+    function held(j,k) {
+        if (k==1) return j>1 && extend[j-1]==slots[j-1]
+        return extend[j]==k-1
+    }
+    function sung(j,    positions,k,b,m,r,row,mark) {
+        positions=" 1 2 3 4 "
+        for (k=4; k<slots[j]; k++) {
+            b=pick(positions)
+            sub(" " b " "," ",positions)
+        }
+        k=0
+        for (b=1; b<=4; b++) {
+            m=index(positions," " b " ") ? 1 : 2
+            if (b>1) row=row " "
+            if (m==2) row=row "["
+            for (r=1; r<=m; r++) {
+                k++
+                mark=d()
+                if (k==extend[j]) mark="(" mark
+                if (held(j,k)) mark=mark ")"
+                row=row mark
+            }
+            if (m==2) row=row "]"
+        }
+        return row
+    }
+    function hymnal(    j,k,n,row,words,t,total,a,b,c,e,f,g) {
         n=split("Pa-gi me-nya-pa du-ni-a|Bu-rung ber-nya-nyi di da-han|" \
             "Em-bun me-ne-tes per-la-han|Men-ta-ri mu-lai ber-si-nar|" \
             "A-wan ber-a-rak di la-ngit|A-ngin ber-em-bus di ta-man|" \
@@ -140,6 +175,10 @@ exercise() {
             indices=indices j " "
         }
         split("1 6 4 5 5 4 4 3", slots, " ")
+        if (profile=="melisma") {
+            plan(2,pick("656 746 575 665 647 566"))
+            plan(5,pick("456 645 555 564 654 465"))
+        }
         for (j=1; j<=8; j++) {
             if (j==1 || j==5) {
                 if (j==5) print "Refrein"
@@ -147,19 +186,26 @@ exercise() {
                 words=words phrase()
                 words=words pick(". !")
                 gsub(/-/, "- ", words)
-                split(words,t," ")
+                total=split(words,t," ")
                 n=0
             }
-            a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
-            if (slots[j]==1) row=a
-            if (slots[j]==6) row="[" a b "] " c " [" e f "] " g
-            if (slots[j]==4) row=pick("1 2")==1 ? a " [." b "] " c " " e : "[" a b "] " c "~ " c " " e
-            if (slots[j]==5) row="(" a " [" b c ")] " e " " f
-            if (slots[j]==3) row=a " " b " " c
-            if (j==4 || j==7) row=row "\047"
+            if (profile=="melisma" && j>1 && j<8) row=sung(j)
+            else {
+                a=d(); b=d(); c=d(); e=d(); f=d(); g=d()
+                if (slots[j]==1) row=a
+                if (slots[j]==6) row="[" a b "] " c " [" e f "] " g
+                if (slots[j]==4) row=pick("1 2")==1 ? a " [." b "] " c " " e : "[" a b "] " c "~ " c " " e
+                if (slots[j]==5) row="(" a " [" b c ")] " e " " f
+                if (slots[j]==3) row=a " " b " " c
+            }
+            if (j==4 || j==7) sub(/]?$/, "\047&", row)
             print "| " row " |"
             row=""
-            for (k=1; k<=slots[j]; k++) row=row " " t[++n]
+            for (k=1; k<=slots[j]; k++) row=row " " (held(j,k) ? "_" : t[++n])
+            if (j%4==0 && n!=total) {
+                print "used " n " of " total " syllables by bar " j > "/dev/stderr"
+                exit 1
+            }
             gsub(/- /,"-",row)
             print "w1:" row
         }
@@ -180,7 +226,7 @@ exercise() {
         print "Judul " pick("Senja Pagi Petang") " " pick("Cerah Baru")
         print "Kredit " pick("Syair Lagu") " dan " pick("nada angka")
         print ""
-        if (profile=="hymnal") { hymnal(); exit }
+        if (profile=="hymnal" || profile=="melisma") { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
         verseTie=pick("2 3")
