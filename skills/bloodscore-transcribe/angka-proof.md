@@ -118,7 +118,17 @@ Trace slurs across barlines and around glare. In `| ? 2 3) 4) |` the gap could h
 
 ## System ends
 
-Before transcribing, read down the right edge of the music. Record the index of the last bar on each line, including the final bar. Start at 1 for a pickup, count each written bar once and keep counting through *Refrein*. If a line wraps inside a bar, note the split separately. On a complete draft, compare your list with the actual layout:
+Before transcribing, read down the right edge of the music. Record the index of the last bar on each line, including the final bar. Start at 1 for a pickup, count each written bar once and keep counting through *Refrein*. If a line wraps inside a bar, note the split separately.
+
+Put one `| ? |` per unreadable bar in the draft. Compare your list with the **written** line ends before filling the gaps, even if the heading is missing:
+
+```sh
+pkg/angka/tests/proof.sh --breaks hymn.angka
+```
+
+This counts `Break`, a later `Refrein`, `Fine` and the last bar. `2?` means only a tentative `? Fine` puts a break after bar 2. Check the left margin of the next line for a hidden refrain or return sign before adding `Break`. This scan counts rows only. It neither validates the draft nor predicts automatic wrapping.
+
+On a complete draft, compare the same list with the **rendered** line ends:
 
 ```sh
 pkg/angka/tests/proof.sh --systems hymn.angka

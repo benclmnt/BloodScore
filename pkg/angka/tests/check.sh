@@ -678,6 +678,29 @@ test ! -s "$tmp/report"
 grep -Fq 'cannot match systems to written bars' "$tmp/diagnostic"
 test "$("$proof" --systems "$tmp/pulang.angka")" = '4 8 12 16'
 test "$("$proof" --systems "$tmp/pagi.angka")" = '3 6'
+# The written inventory survives gaps, but never invents automatic
+# wraps, follows a jump or treats a tentative Fine as confirmed.
+test "$("$proof" --breaks "$tmp/pulang.angka")" = '8 16'
+test "$("$proof" --breaks "$tmp/pagi.angka")" = '3 6'
+test "$("$proof" --breaks "$tmp/signs.angka")" = '3 4'
+cat > "$tmp/margins.angka" <<'EOF'
+do = ?
+?/4
+Refrein
+| ? |
+w1?: Break
+|: ? :|
+? Fine: Tamat
+| ? |
+Break
+| ? |
+D.C. al Fine: Refrain
+V 2. Fine
+EOF
+test "$("$proof" --breaks "$tmp/margins.angka")" = '2? 3 4'
+if "$proof" --breaks /dev/null > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+grep -Fq 'no written bars' "$tmp/diagnostic"
 for scan in route systems; do
     if "$proof" --"$scan" "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
     test ! -s "$tmp/report"

@@ -206,7 +206,16 @@ Check the [credits and stanza endings](angka-proof.md#credits-and-stanza-endings
 
 For the glare pages, freeze both readings from the original shots before opening `retakes/`. These show the same pages with the light moved to the other side. Make a third copy of the reviewed draft. Match each obscured region by system, bar and verse, then fill it from the second shot. Keep the first shot for any regions the new reflection covers. Run `--lyrics-check` again and report the retake score separately.
 
-To test a reflection over the heading, use a fresh full-sheet trial and prepare the first exposure before looking at any pages. For example, run `out/paper/angkacamera --sheet heading out/paper/print/angka-glare-1.png > out/heading.jpg`. Read only `out/heading.jpg` until both drafts are frozen. Then use `out/paper/photos/angka-glare.jpg` as the second exposure. The two views share the same tilt. Check both the pickup and the first word of each stanza when the light moves.
+To test a reflection over the heading, prepare both exposures before looking at any pages. The filename identifies the print, not the lighting:
+
+```sh
+pkg/angka/tests/camera.sh --pdf-sheet out/headings 7259684 varied
+page=out/headings/print/angka-curved-1.png
+out/headings/angkacamera --sheet heading "$page" > out/heading.jpg
+out/headings/angkacamera --sheet glare "$page" > out/moved.jpg
+```
+
+Read only `out/heading.jpg` until both drafts are frozen. Record the [system ends](angka-proof.md#system-ends) even if the key and meter are lost. Then use `out/moved.jpg` to check the heading, pickup, section labels and first word of each stanza. The two views share the same tilt. Here the first two lines have two bars each and the last has four. Copying `Break` after bar 2 preserves the printed line even though it wrapped automatically in the original. Grade **visible line ends** against `print/angka-curved.systems` separately from exact written bars. Use a fresh seed for grading.
 
 ### Close-up retakes
 

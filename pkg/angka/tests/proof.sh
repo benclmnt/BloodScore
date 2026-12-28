@@ -5,6 +5,7 @@ set -euo pipefail
 usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
     echo '       proof.sh --photo key draft [uncertain-bar ...]' >&2
+    echo '       proof.sh --breaks draft.angka' >&2
     echo '       proof.sh --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route|--systems complete.angka' >&2
     echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
@@ -15,6 +16,25 @@ scan=
 case ${1:-} in
     --readings) readings=1; shift ;;
     --photo) photo=1; shift ;;
+    --breaks)
+        [[ $# == 2 ]] || usage
+        # Inventory the line ends copied from the page before the notes
+        # are readable. No import, layout or guesses about missing bars.
+        # A proposed Fine alone is not a confirmed line ending.
+        awk '
+        { sub(/\r$/, "") }
+        /^[|]/ {
+            if (bar && boundary) printf "%d%s ", bar, (boundary == "maybe" ? "?" : "")
+            bar++
+            boundary = ""
+        }
+        /^(Break|Refrein|Fine(: .*)?)$/ { boundary = "yes" }
+        /^[?] Fine(: .*)?$/ && !boundary { boundary = "maybe" }
+        END {
+            if (!bar) { print "no written bars" > "/dev/stderr"; exit 2 }
+            print bar
+        }' < "$2"
+        exit ;;
     --marks|--arcs|--unison|--positions|--syllables|--punctuation|--blanks|--cues|--route|--systems) [[ $# == 2 ]] || usage; scan=${1#--}; shift ;;
     --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
 esac
