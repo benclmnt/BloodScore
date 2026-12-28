@@ -33,7 +33,7 @@ priv fn save_import(d: ms_score.Doc, path: str, check: (ms_score.Score) -> str) 
         .NoRoom | .NoBackup => return "destination unavailable"
     }
     let bytes = bscore.read_file(path) ?? return "missing file"
-    let back = bscore.read_document(path, move bytes, bscore.OpenParams {}) ?? return "read failed"
+    let back = match reopen_native(path, move bytes) { .Ok(doc) => doc, .Err(reason) => return reason }
     check(back.scores[0])
 }
 
@@ -56,10 +56,21 @@ priv fn import_beats(s: ms_score.Score) -> Vec<ms_edit.Content> {
     for i in 1..s.items.len() {
         let id = ms_score.ItemId.of(i)
         let kind = s.kind(id)
-        if !(kind is .Measure || kind.is_chord_rest()) || !s.alive(id) { continue }
+        if !(kind is .Measure | .Tie || kind.is_chord_rest()) || !s.alive(id) { continue }
         let m = s.measure_of(id)
         if m.ok() && s.measure(m).mmrest_count > 0 { continue }
         let at = s.tick(id)
+        if kind is .Tie {
+            // Validating surviving edges alone cannot catch a dropped
+            // tie. Include the actual notes at both ends, even on graces.
+            let sp = s.spanner(id)
+            if sp.start.ok() && sp.end.ok() && s.kind(sp.start) is .Note && s.kind(sp.end) is .Note {
+                beats.push(ms_edit.Content { score: 0, kind, at: s.tick(sp.start), length: s.tick(sp.end).sub(s.tick(sp.start)),
+                    pitch: s.note(sp.start).pitch, track: s.item(sp.start).track, track2: s.item(sp.end).track,
+                    value: (ms_edit.grace_slot(s, sp.start) << 32) | ms_edit.grace_slot(s, sp.end) })
+            }
+            continue
+        }
         if kind is .Measure {
             let bar = s.measure(id)
             beats.push(ms_edit.Content { score: 0, kind, at, track: 0, length: bar.ticks, meter: bar.timesig })
@@ -110,6 +121,8 @@ priv fn check_archive(d: ms_score.Doc, path: str, report: bool = false) -> str n
     let kinds = import_kinds(d.scores[0])
     if report { say("KINDS ${std.text.join([k.name() for k in kinds], " ")}") }
     for fault in d.scores[0].faults() { return "import ${fault.text()}" }
+    let ties = tie_fault(d.scores[0])
+    if !ties.is_empty() { return "import $ties" }
     let before = import_beats(d.scores[0])
     save_import(d, path) { back =>
         for fault in back.faults() { return "reopen ${fault.text()}" }
@@ -144,6 +157,75 @@ fn check_imports(paths: [str], infer: bool) -> u8 needs { bscore.Machine, std.ta
         else { say("FAIL $path $detail"); status = 1 }
     }
     status
+}
+
+// Build the ties in memory, not with the same XML endpoint matcher
+// under test. A new drum on just one side changes the sort order by
+// staff line differently from the order by pitch.
+priv fn tied_drums(pitches: [i32], extra: i32, first: bool) -> ms_score.Score fails { ms_mscx.Error } {
+    let voice = ""
+    for left in [true, false] {
+        voice.push("<Chord><durationType>half</durationType>")
+        if first == left { voice.push("<Note><pitch>$extra</pitch></Note>") }
+        for pitch in pitches { voice.push("<Note><pitch>$pitch</pitch></Note>") }
+        voice.push("</Chord>")
+    }
+    let staff = "<Staff><StaffType group='percussion'><name>perc5Line</name></StaffType></Staff>"
+    let part = "<Part>$staff<Instrument id='drumset'><useDrumset>1</useDrumset></Instrument></Part>"
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score>$part<Staff><Measure><voice>$voice</voice></Measure></Staff></Score></museScore>")?
+    let a = ms_edit.cr_at(s, ms_score.FRACTION_ZERO, 0)
+    let b = ms_edit.cr_at(s, ms_score.Fraction.new(1, 2), 0)
+    for pitch in pitches {
+        let start = s.nth_of_pitch(a, pitch, 0)
+        let end = s.nth_of_pitch(b, pitch, 0)
+        s.put_tie(start, end)
+    }
+    move s
+}
+
+test "two or three drum ties survive an extra drum on either side of the bar's middle beat" {
+    provide { std.sys.Host } { provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+        for three in [false, true] {
+            let pitches: Vec<i32> = if three { [38, 41, 49] } else { [38, 41] }
+            for p in [36i32, 40, 44, 46, 51] {
+                for first in [true, false] {
+                    let s = tied_drums(pitches, p, first)?
+                    assert tie_fault(s).is_empty()
+                    let beats = import_beats(s)
+                    assert beats.filter({ r => r.kind is .Tie }).len() == pitches.len()
+                    let result = check_import(ms_score.Doc.new(move s)) { back =>
+                        if beats == import_beats(back) { "" } else { "changed drum tie" }
+                    }
+                    std.test.assert_eq("extra $p first=$first tied=$pitches", result, "")
+                }
+            }
+        }
+    } }
+}
+
+test "swapped drum tie ends cannot hide behind matching beats and reciprocal pointers" {
+    let s = tied_drums([38, 41], 44, true)?
+    let before = import_beats(s)
+    let chord = ms_edit.cr_at(s, ms_score.Fraction.new(1, 2), 0)
+    let a = s.nth_of_pitch(chord, 38, 0)
+    let b = s.nth_of_pitch(chord, 41, 0)
+    let (x, y) = (s.note(a).tie_back, s.note(b).tie_back)
+    s.spans[s.at(x)].end = b
+    s.spans[s.at(y)].end = a
+    s.notes[s.at(a)].tie_back = y
+    s.notes[s.at(b)].tie_back = x
+    assert before == import_beats(s)
+    assert tie_fault(s).starts_with("Tie pitch")
+}
+
+test "a tie cannot connect two kit sounds on the same MIDI key" {
+    let s = tied_drums([38, 41], 44, false)?
+    let other = s.parts[0].instruments[0].value.clone()
+    let kit = other.drumset.clone() ?? ms_score.Drumset { drums: Vec.filled(128, ms_score.Drum {}) }
+    kit.drums[38].name = "Hand clap"
+    other.drumset = .Some(move kit)
+    s.parts[0].instruments.push(.{ tick: ms_score.Fraction.new(1, 2), value: move other })
+    assert tie_fault(s).starts_with("Tie drum")
 }
 
 test "only authored, live items count toward an importer's coverage" {

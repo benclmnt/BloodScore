@@ -230,7 +230,36 @@ def overture():
     return data + cell() * 2 + bytes(4)
 
 
+def tied_drums():
+    # Pedal hi-hat sorts above the other two by pitch, below them on
+    # the staff. Alternate the chord containing that untied note.
+    kit = {38: ('Acoustic Snare', 'C5'), 41: ('Low Floor Tom', 'F4'), 44: ('Pedal Hi-Hat', 'D4')}
+    instruments = ''.join(f'<score-instrument id="P1-I{p}"><instrument-name>{name}</instrument-name>'
+                          f'</score-instrument>' for p, (name, _) in kit.items())
+    midi = ''.join(f'<midi-instrument id="P1-I{p}"><midi-channel>10</midi-channel>'
+                   f'<midi-unpitched>{p + 1}</midi-unpitched></midi-instrument>' for p in kit)
+    bars = []
+    for bar, extra in enumerate(('start', 'stop'), 1):
+        notes = []
+        for side in ('start', 'stop'):
+            for p, (_, (step, octave)) in kit.items():
+                if p == 44 and side != extra:
+                    continue
+                chord = '' if p == 38 else '<chord/>'
+                tie = '' if p == 44 else f'<tie type="{side}"/>'
+                mark = '' if p == 44 else f'<notations><tied type="{side}"/></notations>'
+                notes.append(f'<note>{chord}<unpitched><display-step>{step}</display-step>'
+                             f'<display-octave>{octave}</display-octave></unpitched><duration>2</duration>'
+                             f'{tie}<instrument id="P1-I{p}"/><type>half</type>{mark}</note>')
+        bars.append(f'<measure number="{bar}"><attributes><divisions>1</divisions>'
+                    '<time><beats>4</beats><beat-type>4</beat-type></time>'
+                    '<clef><sign>percussion</sign><line>2</line></clef></attributes>' + ''.join(notes) + '</measure>')
+    return ('<score-partwise version="4.0"><part-list><score-part id="P1"><part-name>Drums</part-name>'
+            + instruments + midi + '</score-part></part-list><part id="P1">' + ''.join(bars) + '</part></score-partwise>').encode()
+
+
 EXTRA = {
+    'tied-drums.musicxml': tied_drums,
     'marks.ove': overture,
     'mute.ptb': lambda: powertab(muted=True),
     'signs.capx': capella,

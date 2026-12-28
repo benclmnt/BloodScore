@@ -60,7 +60,12 @@ select the duration of that chord across all staves.
 run. It reports unreadable inputs separately. Each accepted import must
 have valid measures, pass the verified MSCZ writer and reopen with the
 same bars, tuplets, voices, written durations and sounding beats, down to
-the pitches and order of grace notes. The staff swing map must also match,
+the pitches and order of grace notes. The import inventory also keeps
+both anchors of each full tie. Every native reopen checks that the two
+notes point back to that tie and agree in pitch and drum instrument,
+including in closed parts. The supplemental drum score alternates a
+pedal hi-hat between chords with a tied snare and floor tom, so pitch
+order and staff order disagree on just one side. The staff swing map must also match,
 including every change of unit, ratio and return to straight time. Nightly
 builds a Guitar Pro archive with all six feels even when none of the input
 fixtures uses one. Only unwritten gap rests in secondary
