@@ -12,9 +12,58 @@ struct StaffPlan {
     drop: bool = false
     to: Vec<u64>
     insert: u64 = ms_score.NEW_STAFF
-    bracket: ms_score.BracketType = .NoBracket
+    ordered: bool = false
+    brackets: Vec<Content> = []
     top: u64 = 0
     system: Vec<u64> = []
+}
+
+// Bracket slots include unused columns and detached items kept for
+// undo. Only a staff's current nonempty brackets are written.
+fn inventory_brackets(mut out: Vec<Content>, s: ms_score.Score, score: u32) {
+    for i in 0..s.staves.len() {
+        for id in s.staves[i].brackets {
+            let b = s.brackets[s.at(id)]
+            if b.ty is .NoBracket || b.span == 0 { continue }
+            out.push(Content { score, track: (i * ms_score.VOICES).to_u16(), kind: .BracketItem, value: b.ty.index(), staves: b.span.to_u16() })
+        }
+    }
+}
+
+// A staff addition can regroup whole sections. Apply the score order
+// to the intended instrumentation, never to what the edit left behind.
+// Only the opening instruments, staff counts and bracket slots matter.
+priv fn StaffPlan.added_brackets(mut p: StaffPlan, s: ms_score.Score) {
+    p.ordered = s.follows_order()
+    if !p.ordered {
+        // A one-staff instrument without brackets can acquire its
+        // template's brace. User groups move with their members below.
+        if p.insert == 1 && s.staves[0].brackets.is_empty() &&
+            ms_score.InstrumentTemplate.find(s.parts[0].instrument_at(ms_score.FRACTION_ZERO).id) is .Some(t) &&
+            !t.staves.is_empty() && !(t.staves[0].bracket is .NoBracket) {
+            p.brackets.push(Content { score: p.score, track: 0, kind: .BracketItem, value: t.staves[0].bracket.index(), staves: 2 })
+        }
+        return
+    }
+    let outline = ms_score.Score.new()
+    for i in 0..s.parts.len() {
+        let part = s.parts[i]
+        let id = part.instrument_at(ms_score.FRACTION_ZERO).id.clone()
+        let count = part.staves + (if i == 0 { 1 } else { 0 })
+        outline.parts.push(ms_score.Part { staff: outline.staves.len(), staves: count, soloist: part.soloist,
+            instruments: [ms_score.At { tick: ms_score.FRACTION_ZERO, value: ms_score.Instrument { id } }] })
+        for _ in 0..count { outline.staves.push(ms_score.Staff { part: i }) }
+    }
+    for i in 0..s.staves.len() {
+        let to = if i < p.insert { i } else { i + 1 }
+        for old in s.staves[i].brackets {
+            let b = s.brackets[s.at(old)]
+            outline.add_bracket(to, b.column.to_u64(), b.ty, b.span.to_u64())
+        }
+    }
+    outline.brace_new_staff(0, p.insert)
+    if s.order is .Some(order) { let _ = outline.set_order_brackets(order) }
+    inventory_brackets(mut p.brackets, outline, p.score)
 }
 
 pub fn Contract.resolve_staves(mut c: Contract, d: ms_score.Doc, from: u64, to: u64) {
@@ -58,13 +107,7 @@ pub fn Contract.resolve_staves(mut c: Contract, d: ms_score.Doc, from: u64, to: 
                 if (try order.insert(to, from)).is_err() { c.effect = .Preserve; return }
             } else {
                 plan.insert = n
-                // Adding the second staff can introduce the instrument
-                // template's brace on the existing first staff.
-                if n == 1 && s.staves[0].brackets.is_empty() {
-                    if ms_score.InstrumentTemplate.find(s.parts[0].instrument_at(ms_score.FRACTION_ZERO).id) is .Some(t) && !t.staves.is_empty() {
-                        plan.bracket = t.staves[0].bracket
-                    }
-                }
+                plan.added_brackets(s)
                 if (try order.insert(n, ms_score.NEW_STAFF)).is_err() { c.effect = .Preserve; return }
             }
         }
@@ -101,8 +144,13 @@ priv fn StaffPlan.project(p: StaffPlan, row: Content) -> Option<Content> {
         r.staves = count.to_u16()
         return .Some(r)
     }
-    if r.kind is .BracketItem && p.insert != ms_score.NEW_STAFF && r.value == ms_score.BracketType.Brace.index() &&
-        staff <= p.insert && staff + r.staves.to_u64() >= p.insert { r.staves += 1 }
+    if r.kind is .BracketItem && p.insert != ms_score.NEW_STAFF {
+        if p.ordered { return .None }
+        // A new staff joins a user group if it lands between the
+        // endpoints or if the group covered the entire instrument.
+        let end = staff + r.staves.to_u64()
+        if staff < p.insert && end > p.insert || staff == 0 && end == p.insert { r.staves += 1 }
+    }
     if r.kind is .Measure || r.frame || r.system && (staff == 0 || p.system.contains(staff)) { return .Some(r) }
     r.track = p.track(row.track)
     if r.track == ms_score.NO_TRACK && row.track != ms_score.NO_TRACK { return .None }
@@ -120,11 +168,7 @@ fn check_staves(before: [Content], after: [Content], c: Contract, edit: StaffEdi
     let expected = Vec.with_capacity<Content>(before.len())
     let top: Set<(u32, i32, i32)> = Set.new()
     let old: Set<u32> = Set.new()
-    for plan in c.plans {
-        if !(plan.bracket is .NoBracket) {
-            expected.push(Content { score: plan.score, track: 0, kind: .BracketItem, value: plan.bracket.index(), staves: 2 })
-        }
-    }
+    for plan in c.plans { for r in plan.brackets { expected.push(r) } }
     for r in before {
         if r.score.to_u64() >= c.plans.len() { return [Violation { action: c.action.clone(), row: r, added: false }] }
         if edit is .Link && r.link != 0 { old.insert(r.link) }
@@ -150,7 +194,7 @@ fn check_staves(before: [Content], after: [Content], c: Contract, edit: StaffEdi
     let copy_link: u32 = 0
     for r in after {
         if r.score == 0 && r.kind is .Staff && r.track == 0 { source_link = r.link }
-        if r.score == 0 && !c.plans.is_empty() && r.track.to_u64() / ms_score.VOICES == c.plans[0].insert {
+        if r.score == 0 && !(r.kind is .BracketItem) && !c.plans.is_empty() && r.track.to_u64() / ms_score.VOICES == c.plans[0].insert {
             if r.kind is .Staff { added = true; copy_link = r.link }
             if edit is .Link && r.link != 0 && !old.contains(r.link) { fresh.insert(r.link) }
             if edit is .Link || r.kind is .Staff | .Rest | .Clef | .Timesig | .Keysig | .BarLine { continue }
