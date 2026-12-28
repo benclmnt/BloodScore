@@ -270,14 +270,48 @@ priv fn read_beams(d: Document, node: u64, lines: i32) -> (ms_score.BeamMode, u6
 }
 
 // handleBeamAndStemDir / removeBeam. Only a completed group contributes
-// manual breaks. An interrupted beam (including at a barline) leaves all
-// its members unbeamed. Keep pending rows per voice, not per segment.
+// manual breaks. An interrupted beam leaves all its members unbeamed. Keep
+// pending rows per voice, not per segment.
 priv struct BeamRun {
     beam: u64 = 0
     direction: ms_score.DirectionV = .Auto
     members: Vec<(ms_score.ItemId, ms_score.BeamMode)> = []
     /// Beams of the last member; none at a rest.
     lines: i32 = 0
+    /// The last chords of the beams so far, with the one before each.
+    ends: Vec<(ms_score.ItemId, ms_score.ItemId)> = []
+}
+
+/// Joins the last chord of each beam to it where the meter would begin a new one. MuseScore 4.7.8 leaves that to the meter,
+/// and so loses beams of two notes and those over a barline (MuseScore issue 34997).
+priv fn finish_beams(mut s: ms_score.Score, run: BeamRun) {
+    for (before, last) in run.ends {
+        let row = s.at(last)
+        if !(s.chord_rests[row].beam_mode is .Auto) { continue }
+        let over = ms_score.OverBars {}
+        let least = s.beat_minimums(over, s.measure_of(last), s.track(last))
+        let mode = s.beam_mode(over, last, before, s.groups(s.staff_of(last), s.tick(last)), least)
+        if !(mode is .Mid) { s.chord_rests[row].beam_mode = .Mid }
+    }
+}
+
+/// The colors of the dots, if any has one. MuseScore 4.7.8 leaves them out (MuseScore issue 34992).
+priv fn read_dots(mut s: ms_score.Score, owner: ms_score.ItemId, d: Document, node: u64) {
+    let colors: Vec<ms_score.Color> = []
+    let any = false
+    let it = d.children(node)
+    while it.next(d) is .Some(i) {
+        if !d.named(i, "dot") || colors.len() == ms_score.MAX_DOTS.to_u64() { continue }
+        let c = parse_color(d.attr(i, "color")) ?? ms_score.BLACK
+        if c != ms_score.BLACK { any = true }
+        colors.push(c)
+    }
+    if !any { return }
+    for c in colors {
+        let dot = s.create(.Notedot, s.track(owner))
+        if c != ms_score.BLACK { s.put(dot, .Color, .Color(c)) }
+        s.add(owner, dot)
+    }
 }
 
 priv fn import_beam(mut s: ms_score.Score, mut run: BeamRun, chord: ms_score.ItemId, d: Document, node: u64) {
@@ -311,6 +345,7 @@ priv fn import_beam(mut s: ms_score.Score, mut run: BeamRun, chord: ms_score.Ite
         // If a two-note group splits, removing the first calls layout1
         // on the remaining note. computeUp ignores a one-member beam.
         if run.members.len() > 1 { s.chord_rests[row].initial_beam_dir = initial }
+        run.ends.push((run.members[run.members.len() - 1].0, chord))
         run.members.clear()
     } else {
         s.chord_rests[row].beam_mode = .None
@@ -895,7 +930,8 @@ test "handleBeamAndStemDir: only the beam owns the completed group's stem direct
     assert s.chord_rests[0].stem_dir is .Auto && s.chord_rests[1].stem_dir is .Auto
 }
 
-test "Beethoven 9/IV mm. 23 and 278: a beam cut by the meter leaves the original stem except on a lone remaining member" {
+// MuseScore 4.7.8 cuts the first of these by the meter, and then turns the stem of the note it leaves alone.
+test "Beethoven 9/IV mm. 23 and 278: a beam over a beat stays, with its stems" {
     let meter = "<attributes><divisions>2</divisions><time><beats>3</beats><beat-type>4</beat-type></time></attributes>"
     let note = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><type>eighth</type><stem>down</stem>"
     let start = "$note<beam>begin</beam></note>"
@@ -906,9 +942,9 @@ test "Beethoven 9/IV mm. 23 and 278: a beam cut by the meter leaves the original
         let group = if three { "$start$note<beam>continue</beam></note>$end" } else { "$rest$start$end" }
         let s = decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'><measure>$meter$group$tail</measure></part></score-partwise>")?
         let xml = std.text.from_utf8(encode(s, ExportOptions { layout: true })?)?
-        assert xml.contains("<beam ") == three
-        assert xml.split("<stem>down</stem>").len() == if three { 4 } else { 2 }
-        assert xml.contains("<stem>up</stem>") != three
+        assert xml.contains("<beam ")
+        assert xml.split("<stem>down</stem>").len() == if three { 4 } else { 3 }
+        assert !xml.contains("<stem>up</stem>")
         assert s.chord_rests[1].stem_dir is .Auto && s.chord_rests[2].stem_dir is .Auto
     }
 }
@@ -1026,4 +1062,38 @@ test "beams break where they are drawn broken, and are read so" {
     assert beams[0..5] == ["begin begin begin", "continue continue continue", "continue continue continue", "continue end end", "continue begin begin"]
     let again = decode(xml)?
     assert beam_texts(std.text.from_utf8(encode(again, ExportOptions { debug: true })?)?) == beams
+}
+
+priv fn beamed(bars: [str]) -> ms_score.Score fails { Error } {
+    let text = ""
+    for bar in bars { text.push("<measure>$bar</measure>") }
+    decode("<score-partwise><part-list><score-part id='p'/></part-list><part id='p'>${text.replace("<measure>", "<measure><attributes><divisions>2</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>")}</part></score-partwise>")?
+}
+
+priv fn eighth_note(beam: str) -> str {
+    let mark = if beam.is_empty() { "" } else { "<beam number='1'>$beam</beam>" }
+    "<note><pitch><step>C</step><octave>5</octave></pitch><duration>1</duration><voice>1</voice><type>eighth</type>$mark</note>"
+}
+
+// MuseScore issue 34997.
+test "beams stay where the meter would begin another, and over a barline" {
+    let half = "<note><rest/><duration>4</duration><voice>1</voice></note>"
+    let across = eighth_note("begin")
+    // Off the beat, and from the last eighth of a bar to the first of the next.
+    let s = beamed(["${eighth_note("")}${eighth_note("begin")}${eighth_note("end")}${eighth_note("")}$half", "$half${eighth_note("")}${eighth_note("")}${eighth_note("")}$across", "${eighth_note("end")}${eighth_note("")}${eighth_note("begin")}${eighth_note("end")}$half"])?
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    let kinds: Vec<str> = []
+    for part in xml.split("</beam>") { if (try part.find("<beam number=\"1\">")) is .Ok(at) { kinds.push(part[at + 17..].clone()) } }
+    assert std.text.join(kinds, " ") == "begin end begin end begin end"
+    // A beam that isn't finished in the next bar is none.
+    let open = beamed(["$half${eighth_note("")}${eighth_note("")}${eighth_note("")}$across", "$half$half", "${eighth_note("end")}${eighth_note("")}${eighth_note("")}${eighth_note("")}$half"])?
+    assert !std.text.from_utf8(encode(open, ExportOptions { debug: true })?)?.contains("<beam")
+}
+
+// MuseScore issue 34992.
+test "dots keep their colors" {
+    let dotted = "<note><pitch><step>C</step><octave>5</octave></pitch><duration>7</duration><voice>1</voice><type>half</type><dot color='#FF0000'/><dot/></note>"
+    let s = beamed(["$dotted${eighth_note("")}"])?
+    let xml = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
+    assert xml.contains("<dot color=\"#FF0000\"/>") && xml.contains("<dot/>")
 }
