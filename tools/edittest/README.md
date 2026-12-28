@@ -668,6 +668,15 @@ already ends at the end of the score. Other staves keep their music and
 get measure rests in any new bars. Copied breaths and closing clefs must
 link to their new counterparts in the parts, not to the originals.
 
+For note lists, `case chord-action 0 1/2 outer repeat-sel` repeats the
+lowest and highest notes together. Use `all` for every note, or omit the
+modifier for just the top one. `case each-note-action 2 repeat-sel`
+repeats the first note of every other chord, skipping selected notes
+already overwritten by an earlier repetition. Both run outside input
+mode. The `repeats` theme tries both with an inventory of expected
+attacks per linked track: pitch, concert spelling, sounding duration,
+ties across splits, destination graces and any uncovered chord tail.
+
 When measures are deleted, the tester checks which measure owns a clef
 or breath at the barline. A sign at the end of the previous measure
 must survive deletion of the following measure.

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// Repeating a note list and repeating a range are different operations.
+// Each selection is a subset of one chord, in score order on one track.
+// A later selected note may already have been overwritten by an earlier one.
+@derive(Copy)
+struct RepeatWindow {
+    from: ms_score.Fraction
+    until: ms_score.Fraction
+    end: ms_score.Fraction
+}
+
+struct Repetitions {
+    windows: Vec<RepeatWindow> = []
+    attacks: Vec<Content> = []
+}
+
+fn Repetitions.at(p: Repetitions, tick: ms_score.Fraction) -> Option<RepeatWindow> {
+    let lo = 0u64
+    let hi = p.windows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let span = p.windows[mid]
+        if tick < span.from { hi = mid }
+        else if tick >= span.end { lo = mid + 1 }
+        else { return .Some(span) }
+    }
+    .None
+}
+
+// Compare sounding durations and concert spellings. A written spelling
+// can change across an instrument change and new notes get fresh links.
+priv fn attack(at: ms_score.Fraction, length: ms_score.Fraction, pitch: i32, concert: u64) -> Content {
+    Content { score: 0, kind: .Note, at, length, pitch, spelling: concert }
+}
+
+priv fn joined(at: ms_score.Fraction, length: ms_score.Fraction, pitch: i32) -> Content {
+    Content { score: 0, kind: .Tie, at, length, pitch }
+}
+
+priv fn Repetitions.keep(mut p: Repetitions, s: ms_score.Score, chord: ms_score.ItemId, at: ms_score.Fraction, length: ms_score.Fraction) {
+    for n in notes_of(s, chord) {
+        let note = s.note(n)
+        p.attacks.push(attack(at, length, note.pitch, signed_word(note.tpc1)))
+    }
+}
+
+/// Resolve the original note IDs before any action in the batch. Use
+/// the written duration of the source but the destination's time scale.
+pub fn Contract.resolve_repetitions(mut c: Contract, d: ms_score.Doc, notes: [ms_score.ItemId]) {
+    c.repeated = Repetitions {}
+    c.resolve_tracks(d)
+    let s: view ms_score.Score = d.scores[0]
+    let track = c.first_track
+    let staff = track / ms_score.VOICES
+    if track >= s.ntracks() || c.end_track != track + 1 { return }
+    let stop = ms_score.FRACTION_ZERO
+    let i = 0u64
+    while i < notes.len() {
+        let n = notes[i]
+        let first = i
+        i += 1
+        if !n.ok() || !(s.kind(n) is .Note) || s.track(n) != track || s.tick(n) < stop || s.child(n, .PartialTie).ok() { continue }
+        let chord = s.parent(n)
+        if is_grace(s, chord) { continue }
+        while i < notes.len() && notes[i].ok() && s.kind(notes[i]) is .Note && s.parent(notes[i]) == chord { i += 1 }
+        let start = next_tick(s, chord)
+        if start >= s.end_tick() { continue }
+        let target = cr_at(s, start, track)
+        if target.ok() && s.kind(target) is .Chord {
+            for g in graces_of(s, target) { c.repeated.keep(s, g, start, s.actual_ticks(g)) }
+        }
+        let left = s.duration(chord).fraction()
+        let at = start
+        let previous = start
+        let section = start
+        while left.num > 0 && at < s.end_tick() {
+            let m = s.measure_at(at)
+            if !m.ok() { break }
+            let cr = cr_at(s, at, track)
+            let group = if cr.ok() { s.chord_rest(cr).tuplet } else { ms_score.NO_ITEM }
+            let unit = actual(s, ONE, group, s.time_stretch(staff, at))
+            let limit = if group.ok() { end_tick(s, group) } else { s.tick(m).add(s.measure(m).ticks) }
+            if limit <= at || unit.num <= 0 { break }
+            let written = left.min(limit.sub(at).div(unit))
+            section = at
+            for duration in ms_score.split_duration(written, ms_score.MAX_DOTS) {
+                let length = duration.fraction().mul(unit)
+                for id in notes[first..i] {
+                    if s.child(id, .PartialTie).ok() { continue }
+                    let note = s.note(id)
+                    if at > start { c.repeated.attacks.push(joined(previous, at.sub(previous), note.pitch)) }
+                    c.repeated.attacks.push(attack(at, length, note.pitch, signed_word(note.tpc1)))
+                }
+                previous = at
+                at = at.add(length)
+            }
+            if at <= section { break }
+            left = left.sub(written)
+        }
+        if at <= start { continue }
+        // A shorter replacement does not erase the rest of the chord it
+        // landed on. The remaining notes are written in the local meter.
+        let end = at
+        if c.input_tail(s, section, at) is .Some(t) && !t.rest {
+            let cut = cr_at(s, t.attack, track)
+            if cut.ok() {
+                for length in t.lengths {
+                    c.repeated.keep(s, cut, end, length)
+                    end = end.add(length)
+                }
+            }
+        } else if at < s.end_tick() {
+            let cut = last_cr_by(s, at, track)
+            if cut.ok() && s.kind(cut) is .Rest && s.tick(cut) < at { end = std.num.max(end, end_tick(s, cut)) }
+        }
+        c.repeated.windows.push(RepeatWindow { from: start, until: at, end })
+        stop = at
+    }
+}
+
+// Check the selected notes independently of the surrounding rests and
+// marks. Each visible voice mapping must get the whole sequence, including
+// a reciprocal tie at each split, not just a note at the original pitch.
+fn check_repetitions(after: [Content], c: Contract) -> Vec<Violation> {
+    let expected: Vec<Content> = []
+    for i in 0..c.tracks.len() {
+        for t in 0..c.tracks[i].len() {
+            if !c.tracks[i][t] { continue }
+            for r in c.repeated.attacks { expected.push(Content { score: i.to_u32(), track: t.to_u16(), ..r }) }
+        }
+    }
+    let actual: Vec<Content> = []
+    for r in after {
+        if !(r.kind is .Note | .Tie) || !c.includes(r) { continue }
+        let .Some(span) = c.repeated.at(r.at) else { continue }
+        let item = if r.kind is .Note { attack(r.at, r.length, r.pitch, r.spelling >> 32) }
+            // Ties between two graces have no duration. Only a tie
+            // between distinct attacks can join parts of a repeated note.
+            else if r.at < span.until && r.length.num > 0 { joined(r.at, r.length, if r.track == r.track2 { r.pitch } else { -1 }) }
+            else { continue }
+        actual.push(Content { score: r.score, track: r.track, ..item })
+    }
+    expected.sort()
+    actual.sort()
+    compare_rows(expected, actual, Contract { action: c.action.clone() })
+}
