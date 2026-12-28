@@ -163,6 +163,8 @@ static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR 
         break;
     }
     case WM_NCDESTROY:
+        if (bar) DestroyMenu(bar);
+        bar = recent = NULL;
         midi_close();
         RemoveWindowSubclass(w, events, id);
         InterlockedExchange64(&host, 0);
@@ -369,10 +371,19 @@ static HMENU menu(const uint8_t *rows, uint64_t len, int popup) {
 void studio_menu_build(const uint8_t *rows, uint64_t len) {
     recent = NULL;
     HMENU made = menu(rows, len, 0);
-    if (!made || !SetMenu(studio_window, made)) { if (made) DestroyMenu(made); return; }
+    if (!made) return;
     if (bar) DestroyMenu(bar);
     bar = made;
-    DrawMenuBar(studio_window);
+}
+
+// DirectComposition windows lack the redirection bitmap for a native menu
+// bar. Studio draws the labels and Windows tracks each submenu as usual.
+void studio_menu_open(uint64_t index, double x, double y) {
+    HMENU sub = GetSubMenu(bar, (int)index);
+    if (!sub) return;
+    POINT at = { (LONG)(x * density()), (LONG)(y * density()) };
+    ClientToScreen(studio_window, &at);
+    TrackPopupMenu(sub, TPM_LEFTALIGN, at.x, at.y, 0, studio_window, NULL);
 }
 
 void studio_menu_pop(const uint8_t *rows, uint64_t len, double x, double y) {
