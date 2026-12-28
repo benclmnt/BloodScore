@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Read a batch of BloodScore MusicXML exports in both readers."""
+import argparse
 import os
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -11,7 +13,55 @@ from mix import render
 CASES = Path(__file__).with_name("regress")
 
 
-def sources(root):
+def figure(digit, eighths):
+    return (f"<FiguredBass><ticks>{eighths}/8</ticks><FiguredBassItem>"
+            f"<digit>{digit}</digit></FiguredBassItem></FiguredBass>")
+
+
+def note_xml(step, pitch):
+    duration = {1: "eighth", 2: "quarter", 4: "half", 8: "whole"}[step]
+    return (f"<Chord><durationType>{duration}</durationType>"
+            f"<Note><pitch>{pitch}</pitch><tpc>14</tpc></Note></Chord>")
+
+
+def crossing(lead, step, stop, moving, digits):
+    # Durations in eighths. Exactly one voice attacks at the second
+    # figure. Its onset is the required end of the first figure.
+    start = note_xml(lead, 60) * (8 // lead - 1) + figure(digits[0], lead + stop) + note_xml(lead, 60)
+    voices = []
+    for voice in (1, 2):
+        stride = step if voice == moving else 8
+        note = note_xml(stride, 60 if voice == 1 else 48)
+        body = note * (8 // stride)
+        if voice == moving:
+            body = note * (stop // stride) + figure(digits[1], 8 - stop) + note * ((8 - stop) // stride)
+        voices.append(f"<voice>{body}</voice>")
+    return ('<museScore version="4.70"><Score><Part><Staff/><Instrument/></Part><Staff id="1">'
+            f'<Measure><voice>{start}</voice></Measure><Measure>{"".join(voices)}</Measure>'
+            '</Staff></Score></museScore>')
+
+
+def clefs(count, offset):
+    def clef(kind, header=False):
+        flag = "<isHeader>1</isHeader>" if header else ""
+        return (f"<Clef><concertClefType>{kind}</concertClefType>"
+                f"<transposingClefType>{kind}</transposingClefType>{flag}</Clef>")
+
+    rest = "<Rest><durationType>measure</durationType><duration>4/4</duration></Rest>"
+    staves = []
+    for i in range(count):
+        header = clef(("C3", "C4", "F")[(i + offset) % 3], True)
+        final = clef(("F8va", "G8vb", "C3")[(i + offset) % 3])
+        bars = [rest, header + rest, header + rest + final]
+        if (i + offset) % 2:
+            bars[0], bars[1] = bars[1], bars[0]
+        body = "".join(f"<Measure><voice>{bar}</voice></Measure>" for bar in bars)
+        staves.append(f'<Staff id="{i + 1}">{body}</Staff>')
+    return (f'<museScore version="4.70"><Score><Part>{"<Staff/>" * count}<Instrument/></Part>'
+            f'{"".join(staves)}</Score></museScore>')
+
+
+def sources(root, seed=0, count=20):
     # Exercise every position under a held note that coincides with an
     # attack on the other voice, and offsets with no attack at all.
     held = (CASES / "held-figure.mscx").read_text()
@@ -31,10 +81,26 @@ def sources(root):
     # Only the other voice attacks where the extension should stop.
     yield CASES / "cross-bar-figure.mscx"
     yield CASES / "late-clefs.mscx"
+    for count_staves in (2, 3):
+        for offset in range(3):
+            path = root / f"clefs-{count_staves}-{offset}.mscx"
+            path.write_text(clefs(count_staves, offset))
+            yield path
+    path = root / "cross-half.mscx"
+    path.write_text(crossing(2, 4, 4, 2, (6, 5)))
+    yield path
+    rng = random.Random(seed)
+    for i in range(count):
+        step = rng.choice((1, 2, 4))
+        stop = rng.randrange(step, 8, step)
+        path = root / f"cross-{seed}-{i}.mscx"
+        path.write_text(crossing(rng.choice((1, 2, 4)), step, stop, rng.choice((1, 2)),
+                                 rng.sample(range(2, 10), 2)))
+        yield path
 
 
-def run(root):
-    inputs = list(sources(root))
+def run(root, seed=0, count=20):
+    inputs = list(sources(root, seed, count))
     exported = [root / f"{p.stem}.musicxml" for p in inputs]
     reopened = [root / f"{p.stem}-studio.mscx" for p in inputs]
     render(os.environ["BSCORE"], zip(inputs, exported), root)
@@ -50,8 +116,14 @@ def run(root):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--count", type=int, default=20)
+    args = parser.parse_args()
+    if args.count < 0 or not 0 <= args.seed < 2**64:
+        parser.error("use a nonnegative count and an unsigned 64-bit seed")
     try:
         with tempfile.TemporaryDirectory(prefix="edittest-marks-") as tmp:
-            sys.exit(run(Path(tmp)))
+            sys.exit(run(Path(tmp), args.seed, args.count))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"FAIL marks: {error}")

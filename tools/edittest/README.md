@@ -90,12 +90,18 @@ the first quarter rest and the next attack in `leading-rest.mscx`.
 
 ## MusicXML marks
 
-Run `tools/edittest.sh --marks` for the nightly MusicXML check. It exports
-held notes over a moving second voice, figures crossing a bar line and
-late clefs. One Studio batch reads all exports. The driver compares
+Run `tools/edittest.sh --marks --seed 33 --count 20` to replay the nightly
+MusicXML check. Fixed cases include changes after bar lines, repeated
+headers and final clefs on up to three staves. The seeded cases move
+either voice under held notes. The first figure starts before the bar
+line and must end exactly where the next figure begins. The filename
+records the seed and index. Use `--count 0` for just the fixed cases.
+One Studio batch reads all exports. The driver compares
 each native source with both the MusicXML opened in BloodScore and
 the MSCX saved by Studio. Every occurrence counts, including duplicate
-figures with the same staff, onset, length and text. A failure in
+figures with the same staff, onset, length and text. A complete chain
+of start, continuation and stop fragments counts as one figure when
+the fragments meet exactly on the same staff. A failure in
 either reader fails the stage. To compare an individual pair, use
 `blood run edittest.main -- --check-marks SOURCE REOPENED`.
 
@@ -421,9 +427,12 @@ Written rests and rests inside tuplets are checked individually.
 
 Run `tools/edittest.sh --nightly` with Python 3.12 or later. This is a
 report-only command for a scheduler. It runs normal verified conversions,
-the destination and audio checks, Studio selection tests, the regression
-list, a fresh edit sample and a layout sample in sequence. It finishes all seven stages and returns a nonzero exit status
-if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
+destination, direction and audio checks, Studio selection tests, save
+and reopen tests, the Studio save audit, MusicXML marks, the regression
+list, a fresh edit sample and a layout sample in sequence. The save tests
+include pedal labels after MusicXML import, native saves and an unrelated
+style change. The runner finishes every stage and returns a nonzero
+exit status if any failed. Use `--seed 42 --count 20 --seconds 120` to set the random
 samples and each batch's time limit. The conversion stage runs to completion.
 
 `tools/edittest.sh --plain` runs just the conversions. Both modes use

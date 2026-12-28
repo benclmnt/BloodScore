@@ -35,5 +35,5 @@ mkdir "$EDITTEST_ONCE" || exit 2
 exec "$EDITTEST_ORACLE" "$@"
 SH
 chmod +x "$tmp/oracle"
-if [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi
+if [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build --frozen bscore.main -o "$BSCORE"); fi
 JOBS=1 MSCORE="$tmp/oracle" "$ROOT/tools/compare-edits.sh" -s "$spec" -c sequence "${scores[@]}"

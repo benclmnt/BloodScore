@@ -63,6 +63,34 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
             "blood run edittest.main -- --replay repro.edit score.mscx\n")
         return edit_finding(self.case)
 
+    def test_cross_bar_figures_end_at_the_next_attack_in_either_voice(self):
+        from xml.etree import ElementTree
+        steps = {"whole": 8, "half": 4, "quarter": 2, "eighth": 1}
+        moving = set()
+        for path in musicxml.sources(batch.OUT, seed=33, count=24):
+            if path.parent != batch.OUT or not path.name.startswith("cross-"):
+                continue
+            figures = []
+            for bar, measure in enumerate(ElementTree.parse(path).findall(".//Measure")):
+                for voice, row in enumerate(measure.findall("voice"), 1):
+                    at = bar * 8
+                    for element in row:
+                        if element.tag == "Chord":
+                            at += steps[element.findtext("durationType")]
+                        elif element.tag == "FiguredBass":
+                            duration = int(element.findtext("ticks").split("/")[0])
+                            figures.append((at, at + duration, voice))
+                    self.assertEqual(at, 8 * (bar + 1))
+            self.assertEqual(len(figures), 2)
+            self.assertLess(figures[0][0], 8)
+            self.assertGreater(figures[0][1], 8)
+            self.assertEqual(figures[0][1], figures[1][0])
+            self.assertEqual(figures[1][1], 16)
+            moving.add(figures[1][2])
+            if path.stem == "cross-half":
+                self.assertEqual(figures, [(6, 12, 1), (12, 16, 2)])
+        self.assertEqual(moving, {1, 2})
+
     def test_musicxml_marks_reopens_all_exports_in_one_studio_batch(self):
         with patch.dict(os.environ, MSCORE="studio", BSCORE="bscore", EDITTEST_DRIVER="driver"), \
                 patch.object(musicxml.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
@@ -73,7 +101,9 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertIn("-j", studio)
         self.assertEqual(first[:2], ["driver", "--check-marks"])
         self.assertEqual(first[2::2], second[2::2])
-        self.assertEqual(len(first[2::2]), 10)
+        self.assertEqual(len(first[2::2]), 38)
+        self.assertIn(musicxml.CASES / "cross-bar-figure.mscx", first[2::2])
+        self.assertIn(batch.OUT / "cross-half.mscx", first[2::2])
         self.assertTrue(all(p.suffix == ".musicxml" for p in first[3::2]))
         self.assertTrue(all(p.suffix == ".mscx" for p in second[3::2]))
 
@@ -90,13 +120,13 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertEqual(paths[-1].name, "destinations.py")
         self.assertEqual(directions[-1].name, "directions.py")
         self.assertEqual(audio[-1].name, "mix.py")
-        self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"])
+        self.assertEqual(filters, ["blood", "test", "--frozen", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"])
         self.assertEqual(Path(run.call_args_list[4].kwargs["env"]["STUDIO_SCORES"]),
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
-        self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood", "app/studio/edittest_tests.blood",
-                                  "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"])
+        self.assertEqual(writes, ["blood", "test", "--frozen", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood", "app/studio/edittest_tests.blood",
+                                  "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood", "pkg/mscx/chords.blood"])
         self.assertEqual(desktop[-1].name, "studio.py")
-        self.assertIn("--marks", marks)
+        self.assertEqual(marks[1:], ["--marks", "--seed", "14", "--count", "20"])
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])

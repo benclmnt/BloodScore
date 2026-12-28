@@ -41,7 +41,7 @@ def run(scores, home):
 
 
 def main():
-    subprocess.run(["blood", "build", "studio.main", "--dev", "-o", STUDIO], cwd=ROOT, check=True)
+    subprocess.run(["blood", "build", "--frozen", "studio.main", "--dev", "-o", STUDIO], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory(prefix="edittest-studio-") as tmp:
         run(Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores", Path(tmp))
     print("PASS Studio save audits", *CASES)

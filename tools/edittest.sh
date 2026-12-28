@@ -10,24 +10,24 @@ export MSCORE BSCORE
 export EDITTEST_ISSUE="${EDITTEST_ISSUE:-${OPS:-$MAIN-ops}/tools/issue.sh}"
 case "${1:-}" in
   --plain|--nightly|--mix)
-    if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi
+    if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build --frozen bscore.main -o "$BSCORE"); fi
     if [ "$1" = --mix ]; then exec "$PYTHON" -IB "$ROOT/tools/edittest/mix.py"; fi
     exec "$PYTHON" -IB "$ROOT/tools/edittest/nightly.py" "$@"
     ;;
 esac
 case " $* " in
   *" --layout "*|*" --layout-replay "*)
-    if [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi
+    if [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build --frozen bscore.main -o "$BSCORE"); fi
     ;;
   *)
     if [ -z "${EDITTEST_DRIVER:-}" ]; then
         export EDITTEST_DRIVER="$ROOT/out/edittest-driver"
-        (cd "$ROOT" && blood build edittest.main --dev -o "$EDITTEST_DRIVER")
+        (cd "$ROOT" && blood build --frozen edittest.main --dev -o "$EDITTEST_DRIVER")
     fi
     ;;
 esac
 if [ "${1:-}" = --marks ]; then
-    if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi
-    exec "$PYTHON" -B "$ROOT/tools/edittest/marks.py"
+    if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build --frozen bscore.main -o "$BSCORE"); fi
+    exec "$PYTHON" -B "$ROOT/tools/edittest/marks.py" "${@:2}"
 fi
 exec "$PYTHON" -IB "$ROOT/tools/edittest/batch.py" "$@"
