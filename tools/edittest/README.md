@@ -24,7 +24,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `explode`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -530,6 +530,15 @@ its pitch, start and duration. A two-chord tremolo loses its partner
 when one attack is replaced. The remaining chord must keep sounding
 for its original length. A shared arpeggio moves to the next covered
 chord when its upper chord is replaced.
+
+`--about explode` selects the whole score, a single staff, several staves
+or part of a bar, sometimes after creating a part. The contract expands
+the selection to whole measures. It predicts each staff's note from the
+original chord order, including grace notes and ties. With multiple
+voices it uses the first measure of each voice and the last occupied
+measure of each destination track instead. It checks lyrics, shared and
+voice-specific dynamics, copied breaths and the surviving owner of a
+shared arpeggio. Unrelated voices stay outside the edit.
 
 The voices theme moves single notes and whole chords, exchanges voices
 and raises pitches across ties. A blocked move may keep a note in place.

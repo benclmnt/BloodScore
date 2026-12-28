@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// The output selection is not evidence of where the music should have
+// gone. Freeze the routes (and chord ranks, before notes are removed)
+// while the original staff and all the potential destinations exist.
+struct Spread {
+    voices: bool = false
+    routes: Vec<(u16, u16)> = []
+    heads: Vec<Content> = []
+    breaths: Vec<(Content, u32)> = []
+}
+
+fn Spread.touches(p: Spread, track: u64) -> bool {
+    p.routes.any { pair => pair.0.to_u64() == track || pair.1.to_u64() == track }
+}
+
+fn Spread.replaces(p: Spread, r: Content) -> bool {
+    p.breaths.any { pair => pair.0.score == r.score && pair.0.track == r.track && pair.0.at == r.at }
+}
+
+// Splitting chords copies the breaths in (from, to] but unlike a range
+// paste does not clear any others below. Each destination has its own
+// link group, even when the source breath was not linked at all.
+fn Contract.resolve_spread_marks(mut c: Contract, d: ms_score.Doc, primary: [u64]) {
+    if c.spread.routes.is_empty() { return }
+    if c.spread.voices {
+        for i in 0..c.tracks.len() {
+            let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+            for j in 1..s.items.len() {
+                if !(s.items[j].kind is .Arpeggio) { continue }
+                let id = ms_score.ItemId.of(j)
+                if !s.alive(id) || s.is_generated(id) { continue }
+                let .Some(row) = content_of(s, id, i.to_u32()) else { continue }
+                if !c.selected(row, false) { continue }
+                // The copy follows the moved voice. The original roll
+                // still belongs to the first surviving chord it covered.
+                let t = s.track(id)
+                let next = chord_without_arpeggio(s, s.segment_of(id), t + 1, arpeggio_end(s, id, t))
+                if next.ok() {
+                    let moved = Content { track: s.item(next).track, ..row }
+                    if !c.includes(moved) { c.moved_rolls.push(moved) }
+                }
+            }
+        }
+        return
+    }
+    let s: view ms_score.Score = d.scores[0]
+    for j in 1..s.items.len() {
+        if !(s.items[j].kind is .Breath) || s.items[j].track.to_u64() != c.first_track { continue }
+        let id = ms_score.ItemId.of(j)
+        if !s.alive(id) || s.is_generated(id) || s.tick(id) <= c.from || s.tick(id) > c.to { continue }
+        let .Some(row) = content_of(s, id, 0) else { continue }
+        for (src, dst) in c.spread.routes {
+            if src == dst { continue }
+            let group = (c.spread.breaths.len() + 1).to_u32()
+            for staff in 0..primary.len() {
+                if primary[staff] != primary[dst.to_u64() / ms_score.VOICES] { continue }
+                let track = (staff * ms_score.VOICES).to_u16()
+                c.spread.breaths.push((Content { track, link: 0, ..row }, group))
+                for i in 0..d.excerpts.len() {
+                    for (a, b) in d.excerpts[i].tracks {
+                        if a == track { c.spread.breaths.push((Content { score: (i + 1).to_u32(), track: b, link: 0, ..row }, group)) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn Contract.resolve_spread(mut c: Contract, s: ms_score.Score) {
+    c.spread = Spread {}
+    if c.first_track >= s.ntracks() || c.from >= c.to { return }
+    let first = s.measure_at(c.from)
+    if !first.ok() { return }
+    c.from = s.tick(first)
+    let stop = c.to
+    let m = first
+    while m.ok() && s.tick(m) < stop {
+        let bar = s.measure(m)
+        c.to = bar.tick.add(bar.ticks)
+        if s.has_voices(m, c.first_track / ms_score.VOICES, bar.tick, bar.ticks) { c.spread.voices = true }
+        m = s.next_measure(m)
+    }
+    c.end_track = std.num.min(c.end_track, s.ntracks())
+    if c.spread.voices { c.voice_routes(s, first) } else { c.chord_routes(s, first) }
+}
+
+// A voice gets a staff in order of first *measure*, then voice number.
+// A destination is free only if its last sounding measure precedes
+// that entry. Calculate occupancy once, without simulating any moves.
+priv fn Contract.voice_routes(mut c: Contract, s: ms_score.Score, first: ms_score.ItemId) {
+    let top = c.first_track
+    if c.end_track == top + ms_score.VOICES { c.end_track = std.num.min(s.ntracks(), top + ms_score.VOICES * ms_score.VOICES) }
+    let starts = Vec.filled(ms_score.VOICES, std.u64.MAX)
+    let ends = Vec.filled(c.end_track, 0u64)
+    let m = first
+    while m.ok() && s.tick(m) < c.to {
+        let bar = s.measure(m).ordinal.to_u64() + 1
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            for t in top..c.end_track {
+                let cr = s.el(seg, t)
+                if !cr.ok() || s.kind(cr) is .Rest { continue }
+                ends[t] = bar
+                if t - top < ms_score.VOICES { starts[t - top] = std.num.min(starts[t - top], bar) }
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        m = s.next_measure(m)
+    }
+    let order = [(starts[v], top + v) for v in 0..ms_score.VOICES if starts[v] != std.u64.MAX]
+    order.sort()
+    for i in 0..order.len() {
+        let (bar, src) = order[i]
+        for dst in top + i * ms_score.VOICES..c.end_track {
+            if dst != src && ends[dst] >= bar { continue }
+            if src != dst { c.spread.routes.push((src.to_u16(), dst.to_u16())) }
+            break
+        }
+    }
+}
+
+// A single selected staff expands to fit the largest chord, including
+// grace chords. Read notes in the score's chord order, not inventory
+// order (which also sorts by properties, spelling and link number).
+priv fn Contract.chord_routes(mut c: Contract, s: ms_score.Score, first: ms_score.ItemId) {
+    let top = c.first_track
+    let chords: Vec<ms_score.ItemId> = []
+    let width: u64 = 1
+    let m = first
+    while m.ok() && s.tick(m) < c.to {
+        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
+        while seg.ok() {
+            let cr = s.el(seg, top)
+            if cr.ok() && s.kind(cr) is .Chord {
+                chords.push(cr)
+                width = std.num.max(width, s.chord_rest(cr).notes.to_u64())
+                let g = s.first_child(cr)
+                while g.ok() {
+                    if s.kind(g) is .Chord {
+                        chords.push(g)
+                        width = std.num.max(width, s.chord_rest(g).notes.to_u64())
+                    }
+                    g = s.next(g)
+                }
+            }
+            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+        }
+        m = s.next_measure(m)
+    }
+    if c.end_track == top + ms_score.VOICES { c.end_track = std.num.min(s.ntracks(), top + width * ms_score.VOICES) }
+    let count = (c.end_track - top) / ms_score.VOICES
+    for i in 0..count { c.spread.routes.push((top.to_u16(), (top + i * ms_score.VOICES).to_u16())) }
+    let pending: Set<(ms_score.ItemId, u16)> = Set.new()
+    for chord in chords {
+        let n = s.chord_rest(chord).notes.to_u64()
+        if n == 0 { continue }
+        let copies = std.num.max(count / n, 1)
+        let note = s.first_child(chord)
+        let rank: u64 = 0
+        // Low to high. Any leftover staves share the bottom note.
+        for j in 0..count {
+            let i = count - j - 1
+            let keep = n - 1 - std.num.min(i / copies, n - 1)
+            while rank < keep { note = s.next(note); rank += 1 }
+            let dst = c.spread.routes[i].1
+            if content_of(s, note, 0) is .Some(row) { c.spread.heads.push(spread_item(row, dst)) }
+            // Keep a tie only where both of its precise noteheads land.
+            // At either boundary the unselected end remains on top.
+            let back = s.note(note).tie_back
+            if back.ok() && s.kind(back) is .Tie && (pending.contains((back, dst)) || dst.to_u64() == top && s.spanner(back).tick < c.from) {
+                c.spread.tie(s, back, dst)
+            }
+            let tie = s.note(note).tie_for
+            if tie.ok() && s.kind(tie) is .Tie {
+                if s.spanner(tie).tick2() < c.to { pending.insert((tie, dst)) }
+                else if dst.to_u64() == top { c.spread.tie(s, tie, dst) }
+            }
+        }
+    }
+}
+
+priv fn Spread.tie(mut p: Spread, s: ms_score.Score, tie: ms_score.ItemId, dst: u16) {
+    if content_of(s, tie, 0) is .Some(row) && row.pitch >= 0 && row.track == row.track2 {
+        p.heads.push(spread_item(row, dst))
+    }
+}
+
+// A pasted note can acquire a fresh link and a different written
+// spelling on a transposing staff. Keep the sounding spelling, pitch,
+// grace position, properties and actual duration.
+priv fn spread_item(r: Content, track: u16) -> Content {
+    if r.kind is .Tie { return Content { track, track2: track, start_anchor: track, end_anchor: track, link: 0, ..r } }
+    Content { track, link: 0, spelling: r.spelling >> 32, ..r }
+}
+
+priv fn spread_music(r: Content, c: Contract) -> bool {
+    if r.score != 0 || r.at >= c.to { return false }
+    let t = r.track.to_u64()
+    if r.kind is .Tie && r.pitch >= 0 && r.track == r.track2 {
+        return c.spread.touches(t) && (r.at >= c.from || r.at.add(r.length) >= c.from && r.at.add(r.length) < c.to)
+    }
+    if r.at < c.from { return false }
+    if c.spread.voices && r.kind is .Dynamic | .Expression && !(r.assignment is .CurrentVoiceOnly) && t / ms_score.VOICES == c.first_track / ms_score.VOICES { return true }
+    r.kind is .Note | .Lyrics | .Dynamic | .Expression && c.spread.touches(t)
+}
+
+fn check_explode(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    let strict = Contract { action: c.action.clone() }
+    if c.spread.routes.is_empty() { return compare_rows(before, after, strict) }
+    let expected = c.spread.heads.clone()
+    for r in before {
+        if !spread_music(r, c) { continue }
+        if !c.spread.voices && r.kind is .Note | .Tie { continue }
+        if r.kind is .Tie && (r.at < c.from || r.at.add(r.length) >= c.to) { continue }
+        // A voice clone copies shared dynamics to each new staff, but
+        // leaves existing annotations at the destination. A chord split
+        // replaces the destination, including its old dynamics.
+        let mark = r.kind is .Dynamic | .Expression
+        let shared = mark && !(r.assignment is .CurrentVoiceOnly)
+        let keep = c.spread.voices && mark
+        for (src, dst) in c.spread.routes {
+            if r.track == src || shared && r.track.to_u64() / ms_score.VOICES == src.to_u64() / ms_score.VOICES {
+                expected.push(spread_item(r, dst))
+                if r.track == src && !shared { keep = false }
+            }
+        }
+        if keep { expected.push(spread_item(r, r.track)) }
+    }
+    let actual = [spread_item(r, r.track) for r in after if spread_music(r, c)]
+    expected.sort()
+    actual.sort()
+    let lost = compare_rows(expected, actual, strict)
+    if !lost.is_empty() { return lost }
+    compare_rows(before, after, c)
+}

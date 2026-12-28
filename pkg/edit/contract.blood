@@ -156,7 +156,7 @@ fn duration_word(value: u64, ty: ms_score.DurationType, grace: ms_score.GraceTyp
     mix(mix(mix(value, ty.index()), grace.index()), measures)
 }
 
-priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Option<Content> {
+fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Option<Content> {
     let item = s.item(id)
     let r = Content { score, at: s.tick(id), track: item.track, kind: item.kind, link: item.link, value: item.sub.to_u64() }
     if item.track != ms_score.NO_TRACK { r.system = s.is_system_object(id) }
@@ -260,7 +260,9 @@ priv fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32) -> Option
             if sp.start.ok() { r.track = s.track(sp.start).to_u16() }
             if sp.end.ok() { last = s.track(sp.end) }
         }
-        r.track2 = last.to_u16()
+        // A ringing tie has no destination. A clipboard offset applied
+        // to the unused track is not a second note in the saved file.
+        r.track2 = if r.kind is .LaissezVib && !sp.end.ok() { ms_score.NO_TRACK } else { last.to_u16() }
         // A ringing tie is written on its note. A move also fills in
         // the span's start, which is implicit again after reopening.
         let start = if r.kind is .LaissezVib && !sp.start.ok() { s.parent(id) } else { sp.start }
@@ -470,6 +472,7 @@ pub enum Effect {
     Insert
     Delete
     Range
+    Explode
     Implode
     Clear
     Assign(ms_score.VoiceAssignment)
@@ -509,6 +512,7 @@ pub struct Contract {
     // accidentally receive the permissions of a live part.
     tracks: Vec<Vec<bool>> = []
     plans: Vec<StaffPlan> = []
+    spread: Spread = Spread {}
     pedal: Option<ms_score.Fraction> = .None
     first_cut: Option<ms_score.Fraction> = .None
     cross_signs: Vec<Content> = []
@@ -554,7 +558,9 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
     let s: view ms_score.Score = d.scores[0]
     let primary = s.primary_staves()
     let selected = Vec.filled(s.ntracks(), false)
+    if c.effect is .Explode { c.resolve_spread(s) }
     for t in std.num.min(c.first_track, s.ntracks())..std.num.min(c.end_track, s.ntracks()) {
+        if c.effect is .Explode && !c.spread.touches(t) { continue }
         let v = t % ms_score.VOICES
         let index = primary[t / ms_score.VOICES] * ms_score.VOICES + v
         if c.effect is .Exchange(a, b) {
@@ -571,6 +577,7 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
         }
         c.tracks.push(part)
     }
+    if c.effect is .Explode { c.resolve_spread_marks(d, primary) }
     if c.effect is .Paste { c.resolve_silent_staves(d) }
     if c.effect is .Clear {
         c.jump_ties.clear()
@@ -685,6 +692,9 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         return r.at >= c.from && r.at < c.to && (!added || r.kind is .Rest | .Accidental)
     }
     if c.effect is .Paste && r.kind is .Breath { return false }
+    // An incoming tie can lose its second note during a split. The
+    // spread projection checks which exact pairs must remain.
+    if c.effect is .Explode && r.kind is .Tie && r.pitch >= 0 && r.track == r.track2 && c.selected(r, true) { return !added || r.at >= c.from }
     // Closing signs belong to the measure on their left, even when
     // the entire score goes.
     if c.effect is .Delete && r.end_bar { return !added && r.at > c.from && r.at <= c.to }
@@ -707,6 +717,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         // attacks, words and markings are checked separately below.
         .Voice(_) => r.kind is .Chord | .Rest | .Accidental | .Tuplet || r.kind.has_voice_assignment() ||
             r.score != 0 && voice_item(r)
+        .Explode => !r.frame && !r.system && !(r.kind is .Measure | .Jump | .Marker | .Volta | .Keysig | .Timesig | .BarLine | .LayoutBreak | .Breath) && !r.kind.is_box()
         .RepeatNotes => r.kind.is_chord_rest() || r.kind is .Note | .Accidental | .Tie | .Tuplet | .Parenthesis |
             .Articulation | .Ornament | .TremoloSinglechord || !added && r.kind is .Lyrics | .Slur | .GuitarBend | .Glissando
         .Paste(_) => !r.frame && !(r.kind is .Measure | .Jump | .Marker | .Volta | .Keysig | .Timesig | .BarLine | .LayoutBreak) && !r.kind.is_box()
@@ -984,6 +995,7 @@ priv fn revealed_accidental(before: [Content], c: Contract, r: Content) -> bool 
 /// No strings are built on the successful path.
 pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
     if c.effect is .Implode { return check_implode(before, after, c) }
+    if c.effect is .Explode { return check_explode(before, after, c) }
     if c.action == "triplet-entry" && c.effect is .NoteInput {
         return compare_rows(before, paired_members(before, after), c)
     }
@@ -1150,7 +1162,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     for roll in c.moved_rolls { expected.push(roll) }
     for tie in c.jump_ties { expected.push(tie) }
     let split: Set<(u32, u16)> = Set.new()
-    let signs: Vec<(Content, u32)> = []
+    let signs = c.spread.breaths.clone()
     let original_end = if c.effect is .Delete { score_end(before) } else { c.to }
     if c.effect is .Delete && c.to < original_end {
         carry_signs(before, c, mut expected)
@@ -1216,6 +1228,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         if partial && r.kind is .Measure && r.at < c.from && r.at.add(r.length) > c.to {
             r.length = r.length.sub(c.to.sub(c.from))
         }
+        if c.effect is .Explode && r.kind is .Breath && c.spread.replaces(r) { continue }
         // A breath belongs to the preceding beat. Replace (start, end],
         // including a breath on the last barline, independently per voice.
         if c.effect is .Paste(source) && r.kind is .Breath && c.includes(r) {
@@ -1430,7 +1443,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     if extended || c.effect is .Paste && c.to > old_end {
         if appended_bars(before, after, c, mut expected) is .Some(v) { return [v] }
     }
-    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Clear | .Paste | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation { expected.sort() }
+    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Clear | .Paste | .Explode | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation { expected.sort() }
     if c.effect is .Trim {
         for r in after {
             if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
