@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT
+namespace studio
+
+struct LinuxCanvas {
+    folder: str = ""
+    book: ms_draw.FontBook = ms_draw.FontBook.new()
+    fonts: Vec<ms_draw.FontMetrics> = []
+    missing: u64 = 0
+    system: Map<str, str> = Map.new()
+    indexed: bool = false
+    glyphs: Vec<u32> = []
+    pages: Map<u64, LinuxPage> = Map.new()
+    pictures: Map<u64, LinuxPixels> = Map.new()
+    sheets: Vec<LinuxPixels> = [LinuxPixels {}, LinuxPixels {}]
+}
+
+struct LinuxPage { marks: Vec<Mark>, words: Vec<u32> }
+struct LinuxPixels { w: u64 = 0, h: u64 = 0, pixels: Vec<u8> = [] }
+
+layer LinuxInk(handle: u64): InkHost needs { std.sys.Fs, std.sys.Env } {
+    fn fonts(dir: [u8]) -> u64 {
+        std.hot.with_box_mut<LinuxCanvas, u64>(handle) { mut c =>
+            if c.folder.is_empty() { c.folder = std.text.from_utf8_lossy(dir) }
+            1
+        }
+    }
+    fn font(family: [u8], bold: u64, italic: u64) -> u32 {
+        std.hot.with_box_mut<LinuxCanvas, u32>(handle) { mut c =>
+            let f = ms_draw.Font { family: std.text.from_utf8_lossy(family), point_size: 1000.0, bold: bold != 0, italic: italic != 0 }
+            c.fonts.push(f.metrics())
+            (c.fonts.len() - 1).to_u32()
+        }
+    }
+    fn shape(font: u32, text: [u8], mut out: [u32]) -> u64 {
+        let run = std.hot.with_box_mut<LinuxCanvas, Vec<ms_draw.EmGlyph>>(handle) { mut c =>
+            c.fonts[font.to_u64()].em_glyphs(std.text.from_utf8_lossy(text))
+        }
+        glyph_words(run, mut out)
+    }
+    fn outline(font: u32, glyph: u32, mut out: [f32]) -> u64 {
+        let path = std.hot.with_box_mut<LinuxCanvas, ms_draw.Path>(handle) { mut c =>
+            let g = ms_draw.EmGlyph { face: (font & 255).to_u8(), slanted: font >= 256, id: glyph.to_u16(), x: 0.0, y: 0.0 }
+            c.outline(g)
+        }
+        outline_words(path, mut out)
+    }
+    fn glyphs(words: [u32]) {
+        std.hot.with_box_mut<LinuxCanvas, ()>(handle) { mut c => c.glyphs = words.to_vec() }
+    }
+    fn page(id: u64, marks: [Mark], words: [u32]) {
+        std.hot.with_box_mut<LinuxCanvas, ()>(handle) { mut c =>
+            c.pages.insert(id, LinuxPage { marks: marks.to_vec(), words: words.to_vec() })
+        }
+    }
+    fn picture(id: u64, w: u32, h: u32, rgba: [u8]) {
+        std.hot.with_box_mut<LinuxCanvas, ()>(handle) { mut c =>
+            c.pictures.insert(id, LinuxPixels { w: w.to_u64(), h: h.to_u64(), pixels: rgba.to_vec() })
+        }
+    }
+    fn tint(id: u64, first: u64, count: u64, color: u32) {
+        std.hot.with_box_mut<LinuxCanvas, ()>(handle) { mut c =>
+            if c.pages.remove(id) is .Some(p) {
+                for i in first..std.num.min(first + count, p.marks.len()) { p.marks[i].color = color }
+                c.pages.insert(id, move p)
+            }
+        }
+    }
+    fn drop_page(id: u64) {
+        std.hot.with_box_mut<LinuxCanvas, ()>(handle) { mut c =>
+            let _ = c.pages.remove(id)
+            let _ = c.pictures.remove(id)
+        }
+    }
+    fn resize(sheet: u32, w: u32, h: u32) -> u32 {
+        if w.to_u64() * h.to_u64() > 67108864 { return 0 }
+        std.hot.with_box_mut<LinuxCanvas, ()>(handle) { mut c =>
+            c.sheets[sheet.to_u64()] = LinuxPixels { w: w.to_u64(), h: h.to_u64(), pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 0) }
+        }
+        1
+    }
+    fn target(sheet: u32, slot: u32) -> u64 { handle }
+    fn render(sheet: u32, scale: f32, density: f32, corner: [f32], colors: [u32], tiles: [u64], ids: [u64], places: [f32], over: [Mark]) -> u32 {
+        std.hot.with_box_mut<LinuxCanvas, ()>(handle) { mut c =>
+            linux_paint(mut c.sheets[sheet.to_u64()], c.pages, c.glyphs, c.pictures, scale, density, corner, colors, tiles, ids, places, over)
+        }
+        1
+    }
+    fn settle() {}
+    fn gpu_us() -> u32 { 0 }
+    fn ready() -> u32 { 1 }
+    fn boxes() -> u64 { std.hot.with_box_mut<LinuxCanvas, u64>(handle) { mut c => c.missing } }
+}
+
+test "Linux ink keeps the page tint separate from the shared glyphs" {
+    let h = std.hot.box_new(LinuxCanvas {})
+    defer std.hot.box_drop<LinuxCanvas>(h)
+    provide { std.sys.Host, LinuxInk(h) } {
+        InkHost.glyphs([12])
+        InkHost.page(3, [Mark { x: 0.0, y: 0.0, u: 1.0, v: 0.0, b: 1.0, kind: LINE_FLAT, shape: 0, color: 1 }], [])
+        InkHost.tint(3, 0, 1, 9)
+        assert InkHost.target(0, 1) == h
+    }
+    std.hot.with_box_mut<LinuxCanvas, ()>(h) { mut c =>
+        assert c.glyphs[0] == 12
+        assert c.pages.get_view(3) is .Some(p) && p.marks[0].color == 9
+    }
+}
+
+/// Linux UI does not expose external texture slots. Reuse one ordinary image per sheet.
+fn linux_upload(mut w: ui.Window, index: u32, slot: u32, mut sheet: Sheet) needs { InkHost, ui.WindowHost } {
+    if slot == 0 {
+        w.release_image(sheet.image)
+        sheet.image = ui.ImageId.none()
+        return
+    }
+    let h = InkHost.target(index, 1)
+    let p = std.hot.with_box_mut<LinuxCanvas, LinuxPixels>(h) { mut c =>
+        std.mem.replace(mut c.sheets[index.to_u64()], LinuxPixels {})
+    }
+    sheet.image = w.replace_image(sheet.image, p.pixels, p.w, p.h)
+    std.hot.with_box_mut<LinuxCanvas, ()>(h) { mut c => c.sheets[index.to_u64()] = move p }
+}
+
+/// Find unbundled faces in the standard fontconfig directories. Match the
+/// exact file, since a glyph number is meaningful only in the face that shaped it.
+priv fn index_fonts(mut index: Map<str, str>, dir: str, depth: u64) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        if e.kind is .Dir {
+            if depth < 12 { index_fonts(mut index, std.path.join(dir, e.name), depth + 1) }
+        } else if !index.contains(e.name) {
+            index.insert(e.name.clone(), dir.clone())
+        }
+    }
+}
+
+priv fn LinuxCanvas.outline(mut c: LinuxCanvas, g: ms_draw.EmGlyph) -> ms_draw.Path needs { std.sys.Fs, std.sys.Env } {
+    if (try c.book.em_outline(g, c.folder)).ok() is .Some(path) { return move path }
+    if !c.indexed {
+        let dirs: Map<str, str> = Map.new()
+        let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+        let home = std.sys.Env.var("HOME") ?? ""
+        if data.starts_with("/") { index_fonts(mut dirs, "$data/fonts", 0) }
+        if home.starts_with("/") {
+            index_fonts(mut dirs, "$home/.local/share/fonts", 0)
+            index_fonts(mut dirs, "$home/.fonts", 0)
+        }
+        for dir in ["/usr/local/share/fonts", "/usr/share/fonts"] { index_fonts(mut dirs, dir, 0) }
+        c.system = move dirs
+        c.indexed = true
+    }
+    if c.system.lookup(g.file_name()) is .Some(dir) {
+        if (try c.book.em_outline(g, dir)).ok() is .Some(path) { return move path }
+    }
+    c.missing += 1
+    ms_draw.Path.new()
+}

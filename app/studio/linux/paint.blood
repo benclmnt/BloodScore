@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+/// Blood UI on Linux accepts ordinary RGBA images. Evaluate the score shader on
+/// the CPU, retaining the same banded outlines for both sheets and all zooms.
+namespace studio
+
+@derive(Copy)
+priv struct Scissor { left: u64, top: u64, right: u64, bottom: u64 }
+
+priv fn Scissor.cut(s: Scissor, x: f32, y: f32, r: f32, b: f32) -> Scissor {
+    Scissor {
+        left: std.num.clamp(x.floor(), s.left.to_f32(), s.right.to_f32()).to_u64()
+        top: std.num.clamp(y.floor(), s.top.to_f32(), s.bottom.to_f32()).to_u64()
+        right: std.num.clamp(r.ceil(), s.left.to_f32(), s.right.to_f32()).to_u64()
+        bottom: std.num.clamp(b.ceil(), s.top.to_f32(), s.bottom.to_f32()).to_u64()
+    }
+}
+
+priv fn LinuxPixels.mix(mut p: LinuxPixels, at: u64, color: u32, cover: f32) {
+    if cover <= 0.0 { return }
+    let a = ((color >> 24).to_f32() * cover).round().to_u32()
+    for i in 0..3 {
+        let c = (color >> (i * 8).to_u32()) & 255
+        p.pixels[at + i] = ((c * a + p.pixels[at + i].to_u32() * (255 - a) + 127) / 255).to_u8()
+    }
+    p.pixels[at + 3] = 255
+}
+
+priv fn LinuxPixels.sample(p: LinuxPixels, x: u64, y: u64) -> u32 {
+    let i = (y * p.w + x) * 4
+    p.pixels[i].to_u32() | p.pixels[i + 1].to_u32() << 8 | p.pixels[i + 2].to_u32() << 16 | p.pixels[i + 3].to_u32() << 24
+}
+
+priv fn repeat_at(x: f32, scale: f32, n: u64) -> u64 {
+    let a = x / scale / n.to_f32()
+    std.num.min(((a - a.floor()) * n.to_f32()).to_u64(), n - 1)
+}
+
+priv fn LinuxPixels.paper(mut p: LinuxPixels, clip: Scissor, color: u32, tile: u64, pictures: Map<u64, LinuxPixels>, x: f32, y: f32, scale: f32) {
+    if clip.left >= clip.right || clip.top >= clip.bottom { return }
+    for j in clip.top..clip.bottom {
+        let at = (j * p.w + clip.left) * 4
+        for _ in clip.left..clip.right {
+            p.pixels[at] = (color & 255).to_u8()
+            p.pixels[at + 1] = ((color >> 8) & 255).to_u8()
+            p.pixels[at + 2] = ((color >> 16) & 255).to_u8()
+            p.pixels[at + 3] = 255
+            at += 4
+        }
+    }
+    if tile != 0 && pictures.get_view(tile) is .Some(t) && t.w > 0 && t.h > 0 {
+        for j in clip.top..clip.bottom {
+            let v = repeat_at(j.to_f32() - y, scale, t.h)
+            for i in clip.left..clip.right {
+                p.mix((j * p.w + i) * 4, t.sample(repeat_at(i.to_f32() - x, scale, t.w), v), 1.0)
+            }
+        }
+    }
+}
+
+priv fn slab(t: f32, h: f32) -> f32 { std.num.clamp(std.num.min(t + 0.5, h) - std.num.max(t - 0.5, -h), 0.0, 1.0) }
+priv fn real(words: [u32], at: u64) -> f32 { std.f32.from_bits(words[at]) }
+
+priv fn LinuxPixels.stroke(mut p: LinuxPixels, m: Mark, clip: Scissor, x: f32, y: f32, k: f32) {
+    let u = (m.u - m.x) * k
+    let v = (m.v - m.y) * k
+    let length = (u * u + v * v).sqrt()
+    let h = if m.b > 0.0 { m.b * k * 0.5 } else { 0.5 }
+    let extra = h * 1.5 + 1.0
+    let r = clip.cut(x + std.num.min(0.0, u) - extra, y + std.num.min(0.0, v) - extra, x + std.num.max(0.0, u) + extra, y + std.num.max(0.0, v) + extra)
+    let cos = if length > 0.0 { u / length } else { 1.0 }
+    let sin = if length > 0.0 { v / length } else { 0.0 }
+    let half = length * 0.5 + (if m.kind == LINE_SQUARE { h } else { 0.0 })
+    for j in r.top..r.bottom {
+        for i in r.left..r.right {
+            let a = i.to_f32() + 0.5 - x - u * 0.5
+            let b = j.to_f32() + 0.5 - y - v * 0.5
+            let along = a * cos + b * sin
+            let across = b * cos - a * sin
+            let c = if m.kind == LINE_ROUND {
+                let past = std.num.max(along.abs() - half, 0.0)
+                std.num.clamp(h + 0.5 - (past * past + across * across).sqrt(), 0.0, 1.0) * std.num.min(1.0, h * 2.0)
+            } else { slab(along, half) * slab(across, h) }
+            p.mix((j * p.w + i) * 4, m.color, c)
+        }
+    }
+}
+
+priv fn LinuxPixels.marks(mut p: LinuxPixels, clip: Scissor, ox: f32, oy: f32, k: f32, id: u64, marks: [Mark], local: [u32], glyphs: [u32], pictures: Map<u64, LinuxPixels>) {
+    for m in marks {
+        let x = m.x * k + ox
+        let y = m.y * k + oy
+        if m.kind < GLYPH {
+            p.stroke(m, clip, x, y, k)
+            continue
+        }
+        let words = if m.kind == GLYPH { glyphs } else { local }
+        let s = m.shape.to_u64()
+        let u = m.u * k
+        let v = m.v * k
+        let d = u * u + v * v
+        if d == 0.0 || m.b == 0.0 { continue }
+        let dx = 1.0 / d.sqrt()
+        let dy = dx / m.b.abs()
+        let picture = m.kind == PICTURE
+        if !picture && s + 5 > words.len { continue }
+        let left: f32 = if picture { 0.0 } else { real(words, s) }
+        let top: f32 = if picture { 0.0 } else { real(words, s + 1) }
+        let right: f32 = if picture { 1.0 } else { real(words, s + 2) }
+        let bottom: f32 = if picture { 1.0 } else { real(words, s + 3) }
+        let cx = x + (u * (left + right) - v * m.b * (top + bottom)) * 0.5
+        let cy = y + (v * (left + right) + u * m.b * (top + bottom)) * 0.5
+        let w = (u.abs() * (right - left) + (v * m.b).abs() * (bottom - top)) * 0.5 + 1.0
+        let h = (v.abs() * (right - left) + (u * m.b).abs() * (bottom - top)) * 0.5 + 1.0
+        let r = clip.cut(cx - w, cy - h, cx + w, cy + h)
+        if r.left >= r.right || r.top >= r.bottom { continue }
+        let image = pictures.get_view((id & 0xffffffff00000000) | s)
+        for j in r.top..r.bottom {
+            for i in r.left..r.right {
+                let a = i.to_f32() + 0.5 - x
+                let b = j.to_f32() + 0.5 - y
+                let px = (a * u + b * v) / d
+                let py = (b * u - a * v) / (d * m.b)
+                let at = (j * p.w + i) * 4
+                if !picture {
+                    p.mix(at, m.color, coverage(words, s, px, py, dx, dy, m.kind == SHAPE_ODD))
+                } else if px >= 0.0 && px < 1.0 && py >= 0.0 && py < 1.0 && image is .Some(t) {
+                    p.mix(at, t.sample((px * t.w.to_f32()).to_u64(), (py * t.h.to_f32()).to_u64()), 1.0)
+                }
+            }
+        }
+    }
+}
+
+fn linux_paint(mut dst: LinuxPixels, pages: Map<u64, LinuxPage>, glyphs: [u32], pictures: Map<u64, LinuxPixels>, scale: f32, density: f32, corner: [f32], colors: [u32], tiles: [u64], ids: [u64], places: [f32], over: [Mark]) {
+    let all = Scissor { left: 0, top: 0, right: dst.w, bottom: dst.h }
+    dst.paper(all, colors[0], tiles[0], pictures, corner[0], corner[1], density)
+    for i in 0..ids.len {
+        let k = i * 7
+        let x = places[k + 2]
+        let y = places[k + 3]
+        let strip = places[k + 6] != 0.0
+        let paper = all.cut(x, y, x + places[k + 4], y + places[k + 5])
+        dst.paper(paper, colors[1], tiles[1], pictures, if strip { corner[0] } else { x }, if strip { corner[1] } else { y }, scale)
+        if pages.get_view(ids[i]) is .Some(p) {
+            dst.marks(if strip { paper } else { all }, places[k], places[k + 1], scale, ids[i], p.marks, p.words, glyphs, pictures)
+        }
+    }
+    dst.marks(all, 0.0, 0.0, 1.0, 0, over, [], glyphs, pictures)
+}
+
+test "Linux paints strips clipped to paper and overlays above them" {
+    let pages: Map<u64, LinuxPage> = Map.new()
+    let bar = Mark { x: 0.0, y: 1.5, u: 4.0, v: 1.5, b: 1.0, kind: LINE_FLAT, shape: 0, color: 0xff0000ff }
+    pages.insert(1, LinuxPage { marks: [bar], words: [] })
+    let pixels = LinuxPixels { w: 4, h: 4, pixels: Vec.filled(64, 0) }
+    linux_paint(mut pixels, pages, [], Map.new(), 1.0, 1.0, [0.0, 0.0], [0xff404040, 0xffffffff], [0, 0], [1], [0.0, 0.0, 1.0, 0.0, 2.0, 4.0, 1.0], [Mark { x: 2.0, color: 0xffff0000, ..bar }])
+    assert pixels.sample(0, 1) == 0xff404040
+    assert pixels.sample(1, 0) == 0xffffffff
+    assert pixels.sample(1, 1) == 0xff0000ff
+    assert pixels.sample(2, 1) == 0xffff0000
+}

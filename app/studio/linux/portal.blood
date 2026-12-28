@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT
+/// XDG desktop portal over a private session bus connection for one dialog.
+namespace studio
+
+priv const DESKTOP: str = "org.freedesktop.portal.Desktop"
+priv const DBUS: str = "org.freedesktop.DBus"
+priv const REQUEST: str = "org.freedesktop.portal.Request"
+
+priv struct WireData { b: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn WireData.pad(mut x: WireData, alignment: u64) {
+    while x.b.len() % alignment != 0 { x.b.push_byte(0) }
+}
+
+priv fn WireData.number(mut x: WireData, n: u64) {
+    x.pad(4)
+    x.b.push_u32_le(n.to_u32())
+}
+
+priv fn WireData.string(mut x: WireData, text: str) {
+    x.number(text.len())
+    x.b.push_str(text)
+    x.b.push_byte(0)
+}
+
+priv fn WireData.sig(mut x: WireData, text: str) {
+    x.b.push_byte(text.len().to_u8())
+    x.b.push_str(text)
+    x.b.push_byte(0)
+}
+
+priv fn WireData.field(mut x: WireData, tag: u8, kind: str, text: str) {
+    x.pad(8)
+    x.b.push_byte(tag)
+    x.sig(kind)
+    if kind == "g" { x.sig(text) } else { x.string(text) }
+}
+
+priv fn WireData.option(mut x: WireData, name: str, kind: str) {
+    x.pad(8)
+    x.string(name)
+    x.sig(kind)
+}
+
+priv fn WireData.array(mut x: WireData, items: WireData) {
+    x.number(items.b.len())
+    x.pad(8)
+    x.b.push_bytes(items.b)
+}
+
+priv fn method(serial: u64, interface: str, member: str, signature: str, body: WireData, file: bool) -> WireData {
+    let h = WireData {}
+    h.b.push_bytes([108, 1, 0, 1])
+    h.number(body.b.len())
+    h.number(serial)
+    let fields = WireData {}
+    let bus = interface == DBUS
+    fields.field(1, "o", if bus { "/org/freedesktop/DBus" } else { "/org/freedesktop/portal/desktop" })
+    fields.field(2, "s", interface)
+    fields.field(3, "s", member)
+    fields.field(6, "s", if bus { DBUS } else { DESKTOP })
+    if !signature.is_empty() { fields.field(8, "g", signature) }
+    if file {
+        fields.pad(8)
+        fields.b.push_byte(9)
+        fields.sig("u")
+        fields.number(1)
+    }
+    h.array(fields)
+    h.pad(8)
+    h.b.push_bytes(body.b)
+    move h
+}
+
+priv fn word(b: [u8], pos: u64) -> u64 {
+    b[pos].to_u64() | b[pos + 1].to_u64() << 8 | b[pos + 2].to_u64() << 16 | b[pos + 3].to_u64() << 24
+}
+
+priv struct Reader { data: Vec<u8>, at: u64 = 0 }
+
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { std.Malformed } {
+    let pos = r.at
+    if pos + n > r.data.len() { fail std.Malformed { at: 0 } }
+    r.at += n
+    pos
+}
+
+priv fn Reader.byte(mut r: Reader) -> u8 fails { std.Malformed } {
+    let i = r.take(1)?
+    r.data[i]
+}
+
+priv fn Reader.number(mut r: Reader) -> u64 fails { std.Malformed } {
+    r.at = (r.at + 3) / 4 * 4
+    let i = r.take(4)?
+    word(r.data, i)
+}
+
+priv fn Reader.string(mut r: Reader, signature: bool = false) -> str fails { std.Malformed } {
+    let len = if signature { r.byte()?.to_u64() } else { r.number()? }
+    let i = r.take(len + 1)?
+    if r.data[i + len] != 0 { fail std.Malformed { at: 0 } }
+    std.text.from_utf8_slice(r.data.view_of()[i..i + len])?
+}
+
+priv fn packet(fd: i32, size: u64) -> Reader needs { StudioHost } fails { std.Malformed } {
+    if size > 4194304 { fail std.Malformed { at: 0 } }
+    let data: Vec<u8> = Vec.filled(size, 0)
+    if StudioHost.bus_read(fd, mut data) != 1 { fail std.Malformed { at: 0 } }
+    Reader { data: move data }
+}
+
+/// Signals can be interleaved with method returns. Accept only the response
+/// on the request object the portal returned for this call.
+priv fn reply(fd: i32, serial: u64, request: str = "") -> Reader needs { StudioHost } fails { std.Malformed } {
+    loop {
+        let header = packet(fd, 16)?
+        let h = header.data.view_of()
+        if h[0] != 108 || h[3] != 1 { fail std.Malformed { at: 0 } }
+        let n = word(h, 12)
+        let fields = packet(fd, (n + 7) / 8 * 8)?
+        let body = packet(fd, word(h, 4))?
+        let id: u64 = 0
+        let path = ""
+        let iface = ""
+        let member = ""
+        while fields.at < n {
+            fields.at = (fields.at + 7) / 8 * 8
+            let tag = fields.byte()?
+            let sig = fields.string(true)?
+            if sig == "u" {
+                let value = fields.number()?
+                if tag == 5 { id = value }
+            } else if sig == "o" || sig == "s" || sig == "g" {
+                let value = fields.string(sig == "g")?
+                match tag { 1 => path = move value, 2 => iface = move value, 3 => member = move value, _ => {} }
+            } else { fail std.Malformed { at: 0 } }
+        }
+        if request.is_empty() && id == serial {
+            if h[1] != 2 { fail std.Malformed { at: 0 } }
+            return move body
+        }
+        if !request.is_empty() && h[1] == 4 && path == request && iface == REQUEST && member == "Response" { return move body }
+    }
+}
+
+priv fn hex_digit(c: u8) -> u8 fails { std.Malformed } {
+    if c >= 48 && c <= 57 { return c - 48 }
+    let lower = c | 32
+    if lower >= 97 && lower <= 102 { return lower - 87 }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn local_uri(uri: str) -> str fails { std.Malformed } {
+    let i: u64 = if uri.starts_with("file:///") { 7 } else if uri.starts_with("file://localhost/") { 16 } else { fail std.Malformed { at: 0 } }
+    let bytes = std.bytes.Bytes.new()
+    while i < uri.len() {
+        let c = uri.byte(i)
+        if c == 37 {
+            if i + 2 >= uri.len() { fail std.Malformed { at: 0 } }
+            c = hex_digit(uri.byte(i + 1))? * 16 + hex_digit(uri.byte(i + 2))?
+            i += 2
+        } else if c == 35 || c == 63 { fail std.Malformed { at: 0 } }
+        if c == 0 { fail std.Malformed { at: 0 } }
+        bytes.push_byte(c)
+        i += 1
+    }
+    bytes.to_str()?
+}
+
+priv fn Reader.paths(mut r: Reader) -> Vec<str> fails { std.Malformed } {
+    let len = r.number()?
+    let end = 8 + len
+    if end > r.data.len() { fail std.Malformed { at: 0 } }
+    r.at = 8
+    while r.at < end {
+        r.at = (r.at + 7) / 8 * 8
+        let name = r.string()?
+        let sig = r.string(true)?
+        if name == "uris" && sig == "as" {
+            let size = r.number()?
+            let limit = r.at + size
+            if limit > end { fail std.Malformed { at: 0 } }
+            let paths: Vec<str> = []
+            while r.at < limit { paths.push(local_uri(r.string()?)?) }
+            if r.at != limit { fail std.Malformed { at: 0 } }
+            return move paths
+        }
+        if sig == "b" || sig == "u" { let _ = r.number()? }
+        else if sig == "s" { let _ = r.string()? }
+        else if sig.starts_with("a(") {
+            let size = r.number()?
+            r.at = (r.at + 7) / 8 * 8 + size
+        } else { fail std.Malformed { at: 0 } }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+priv fn send_call(fd: i32, serial: u64, interface: str, member: str, signature: str, body: WireData, pdf: [u8]) -> Reader needs { StudioHost } fails { std.Malformed } {
+    let message = method(serial, interface, member, signature, body, pdf.len > 0)
+    if StudioHost.bus_send(fd, message.b, pdf) == 0 { fail std.Malformed { at: 0 } }
+    reply(fd, serial)?
+}
+
+enum Portal { Open, Folder, Save, Print, Url }
+
+fn portal(kind: Portal, value: str, pdf: [u8], extensions: str) -> Vec<str> needs { StudioHost } fails { std.Malformed } {
+    let print = kind is .Print
+    let fd = StudioHost.bus_open(if print { 1 } else { 0 })
+    if fd < 0 { fail std.Malformed { at: 0 } }
+    defer StudioHost.bus_close(fd)
+    let _ = send_call(fd, 1, DBUS, "Hello", "", WireData {}, [])?
+    let rule = WireData {}
+    rule.string("type='signal',sender='$DESKTOP',interface='$REQUEST',member='Response'")
+    let _ = send_call(fd, 2, DBUS, "AddMatch", "s", rule, [])?
+    let body = WireData {}
+    body.string("")
+    let options = WireData {}
+    let method_name = match kind {
+        .Print => "Print", .Save => "SaveFile", .Url => "OpenURI", _ => "OpenFile"
+    }
+    body.string(match kind { .Open => "Open", .Save => "Save", .Folder => "Choose folder", _ => value.clone() })
+    if print {
+        if pdf.len == 0 { fail std.Malformed { at: 0 } }
+        body.number(0)
+    } else if !(kind is .Url) {
+        if kind is .Save {
+            options.option("current_name", "s")
+            options.string(file_name(value))
+        } else {
+            options.option(if kind is .Folder { "directory" } else { "multiple" }, "b")
+            options.number(1)
+        }
+        if !extensions.is_empty() {
+            let patterns = WireData {}
+            for ext in extensions.split(" ") {
+                if ext.is_empty() { continue }
+                patterns.pad(8)
+                patterns.number(0)
+                patterns.string("*.$ext")
+            }
+            let filters = WireData {}
+            filters.string("Supported files")
+            filters.array(patterns)
+            options.option("filters", "a(sa(us))")
+            options.array(filters)
+        }
+        let dir = if kind is .Save { std.path.parent(value) ?? "" } else { value.clone() }
+        if dir.starts_with("/") {
+            options.option("current_folder", "ay")
+            options.number(dir.len() + 1)
+            options.b.push_str(dir)
+            options.b.push_byte(0)
+        }
+    }
+    body.array(options)
+    let iface = if print { "Print" } else if kind is .Url { "OpenURI" } else { "FileChooser" }
+    let answer = send_call(fd, 3, "org.freedesktop.portal.$iface", method_name, if print { "ssha{sv}" } else { "ssa{sv}" }, body, pdf)?
+    let path = answer.string()?
+    if !path.starts_with("/org/freedesktop/portal/desktop/request/") { fail std.Malformed { at: 0 } }
+    let response = reply(fd, 0, path)?
+    let code = response.number()?
+    if code == 1 { return [] }
+    if code != 0 { fail std.Malformed { at: 0 } }
+    if print || kind is .Url { [] } else { response.paths()? }
+}
+
+test "portal accepts UTF-8 local filenames and rejects remote or truncated paths" {
+    assert local_uri("file:///tmp/%C3%89tude%201%23.mscz")? == "/tmp/Étude 1#.mscz"
+    assert local_uri("file://localhost/a+b")? == "/a+b"
+    for s in ["file://other/a", "file:///a%", "file:///a%GG", "file:///a%00", "file:///a%ff"] {
+        assert (try local_uri(s)).is_err()
+    }
+}
+
+priv fn escape_path(path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let uri = "file://"
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == 47 || c == 45 || c == 46 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 {
+            std.text.push_scalar(mut uri, c.to_u32())
+        } else {
+            uri.push("%")
+            std.text.push_scalar(mut uri, hex.byte((c / 16).to_u64()).to_u32())
+            std.text.push_scalar(mut uri, hex.byte((c % 16).to_u64()).to_u32())
+        }
+    }
+    move uri
+}
+
+fn App.show_folder(mut s: App, path: str) needs { StudioHost } {
+    if !(std.os.target() is .Linux) { return StudioHost.reveal(path) }
+    let dir = std.path.parent(path) ?? ""
+    if dir.starts_with("/") { s.panel(.Url, escape_path(dir)) }
+}
+
+test "portal replies respect aligned arrays and preserve spaces, percent signs and non-ASCII" {
+    let paths = WireData {}
+    paths.string(escape_path("/tmp/50% #1/É.mscz"))
+    paths.string("file:///tmp/a.mscx")
+    let data = WireData {}
+    data.option("writable", "b")
+    data.number(1)
+    data.option("uris", "as")
+    data.number(paths.b.len())
+    data.b.push_bytes(paths.b)
+    let body = WireData {}
+    body.number(0)
+    body.array(data)
+    let response = Reader { data: body.b.view_of().to_vec(), at: 4 }
+    assert response.paths()? == ["/tmp/50% #1/É.mscz", "/tmp/a.mscx"]
+    let cut = Reader { data: body.b.view_of()[..body.b.len() - 1].to_vec(), at: 4 }
+    assert (try cut.paths()).is_err()
+}

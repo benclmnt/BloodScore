@@ -2,8 +2,8 @@
 
 ## Linux
 
-Keep the 51 native imports in `host.blood`, `ink.blood` and `playback.blood`
-as the platform boundary. The CLI works independently of the desktop.
+Linux uses the same host messages, score marks and playback interface.
+The extra native calls attach the window and transport session bus messages. The CLI works independently of the desktop.
 Build from the checkout with Blood, Clang and LLD. Set `REFERENCE` to the
 reference tree containing `src/share/sound/MS Basic.sf3` and its license.
 
@@ -12,16 +12,27 @@ tools/app-linux.sh aarch64-linux-gnu
 tools/app-linux.sh x86_64-linux-gnu
 ```
 
-For cross-compilation set `LINUX_SYSROOT` for each invocation. Use a glibc
+For CLI cross-compilation set `LINUX_SYSROOT` for each invocation. Use a glibc
 sysroot with Linux headers, startup objects, the target's GCC runtime and
 relative loader symlinks. The script passes it to Clang for Blood's linker
 probe too. `LINUX_OPT=0` shortens a first test build. The default is 3.
+
+Build Studio natively on Linux. Install Clang 19 or newer, LLD, Linux
+kernel headers, a Vulkan driver, wgpu-native v29 in `/usr/local` and the
+development files for Wayland, XCB, XCB RandR, xkbcommon, HarfBuzz,
+FreeType and Fontconfig. Blood UI owns those desktop dependencies.
+Blood 0.0.23 disables GNU assembly in dependencies. The packaging script
+enables the ELF dependency directives in the Linux UI sources.
+
+```sh
+tools/app-linux.sh --studio
+```
 
 Each tarball in `out/` unpacks to its own directory. Keep `bin/` and
 `Resources/` together. The CLI locates fonts and MS Basic relative to its
 executable, even when started elsewhere. Paths are case-sensitive. Keep
 the staging file beside the destination and use the shared verified save
-in `Place.save`. Linux exports that need an unbundled font require the
+in `Place.save`. CLI exports that need an unbundled font require the
 exact face in `Resources/fonts`. Apple system font paths are unavailable.
 
 ### Checking a build
@@ -49,20 +60,23 @@ selection script and save a screenshot. Use a short playable first score.
   stereo 48 kHz S16_LE. Test start, seek, stop, underrun and device removal.
   A desktop sound server can hold the device exclusively. MIDI output
   and shared audio through PipeWire are outstanding.
-* Blood 0.0.23's Linux UI uses Wayland/XCB, xkbcommon, wgpu-native,
-  HarfBuzz, FreeType and Fontconfig. Without the headers the backend
-  reports unavailable. A working Studio build needs a decision on these
-  dependencies and a replacement for the Metal texture binding in
-  `fit_sheet`. Test both page and navigator textures, the headless
-  screenshot, Ctrl shortcuts, pen contact and pointer scaling.
-* Resolve faces from bundled fonts first, then the user and system font
-  directories with the existing font parser. Use XDG config and data
-  directories for preferences and imports. Use the session bus for
-  FileChooser and Print portals, passing the generated PDF by descriptor.
-  Check cancellation, non-ASCII file URIs and close-with-unsaved-edits.
-  Serve clipboard text, drag and drop, window state and menus through
-  the desktop backend. Preserve the existing host message tags.
-* The `--studio` packaging path requires the finished host. It includes
+* Blood UI presents the window on Wayland or X11. The score and navigator
+  use ordinary RGBA images. The CPU rasterizer reads the same banded edges
+  as the Metal shader. Test zoom, scrolling, Ctrl shortcuts and pen contact
+  through the desktop pointer. Pressure and tilt have no separate input.
+* The menu and confirmation buttons live in the window. Clipboard and
+  fullscreen use the UI host. The desktop entry accepts files on the
+  command line. Drag and drop and automatic file association changes
+  are unavailable.
+* Preferences use `$XDG_CONFIG_HOME/bloodscore/studio.json`, falling back
+  to `$HOME/.config/bloodscore/studio.json`. The score renderer tries
+  bundled faces first and looks for exact filenames under the user and
+  system font directories. Check a score using an unbundled font.
+* FileChooser, OpenURI and Print use the XDG desktop portal over the
+  session bus. The call waits for a response. Printing passes a PDF as
+  a file descriptor. Check cancellation, Unicode filenames and the
+  unsaved-changes prompt before using real scores.
+* The `--studio` tarball includes
   an application entry, icon and shared MIME definitions. Put `bin` on
   the desktop session's PATH and install the files under `share` into
   the corresponding XDG data directories. Check Open With for MSCZ,

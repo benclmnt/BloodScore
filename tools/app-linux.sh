@@ -52,7 +52,26 @@ cp LICENSE LICENSE-MIT NOTICE pkg/synth/OPUS-LICENSE "$res/"
 cp "$REFERENCE/src/share/sound/MS Basic"{.sf3,_License.md} "$res/sound/"
 cp tools/test-linux.sh "$app/"
 if [[ $kind == studio ]]; then
+  # Blood 0.0.23 disables GNU assembly in dependency sources. Its first-party
+  # UI emits ELF .deplibs directives to declare the desktop libraries. Allow
+  # those directives only when Clang compiles the UI Linux translation units.
+  export STUDIO_CLANG="${BLOOD_CC:-clang}"
+  cat > "$work/studio-clang" <<'CLANG'
+#!/usr/bin/env bash
+args=()
+for arg in "$@"; do
+  if [[ $arg == -- && "$*" == */linux/*_linux.c* ]]; then args+=(-fgnu-inline-asm); fi
+  args+=("$arg")
+done
+exec "$STUDIO_CLANG" "${args[@]}"
+CLANG
+  chmod +x "$work/studio-clang"
+  export BLOOD_CC="$work/studio-clang"
   build_linux studio bloodscore
+  if ! LC_ALL=C grep -aq 'libwgpu_native.so' "$app/bin/bloodscore"; then
+    echo 'app-linux: Blood UI built without its Linux renderer. Install the wgpu-native v29 headers and library.' >&2
+    exit 1
+  fi
   cp -R app/studio/assets "$res/"
   id=org.bloodscore.studio
   icons=share/icons/hicolor/256x256/apps
