@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -1397,7 +1398,13 @@ def trial(args, name, prompt, source, answers, image):
     prompt += (f" Work only in this directory. Save {len(answers)} first attempt file(s) first1{first_suffix} etc. "
                f"before running any check or conversion on that attempt. Preserve those. Check and correct your work and deliver out1{suffix} etc. "
                "Finally write DONE or INCOMPLETE to status.txt to record your verdict.")
-    cmd = (["claude", "-p", "--verbose", "--output-format", "stream-json", prompt] if args.agent == "claude"
+    # Both agents may write and run commands in the trial folder only: Codex through its workspace-write sandbox,
+    # Claude by accepting edits and running Bash in its sandbox, which refuses writes outside the folder. Without
+    # these, headless Claude is refused every write and the trial measures nothing.
+    claude_sandbox = json.dumps({"sandbox": {"enabled": True, "autoAllowBashIfSandboxed": True,
+                                             "allowUnsandboxedCommands": False}})
+    cmd = (["claude", "-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "acceptEdits",
+            "--allowedTools", "Bash", "--settings", claude_sandbox, prompt] if args.agent == "claude"
            else ["codex", "exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "--json", prompt])
     start = time.monotonic()
     run = subprocess.run(cmd, cwd=folder, capture_output=True)
@@ -1407,9 +1414,15 @@ def trial(args, name, prompt, source, answers, image):
     events = [json.loads(line) for line in run.stdout.splitlines() if line.startswith(b"{")]
     result["tools"] = sum(e.get("type")=="item.completed" and e["item"]["type"] in ("command_execution","mcp_tool_call","file_change") for e in events)
     result["tools"] += sum(c.get("type")=="tool_use" for e in events if e.get("type")=="assistant" for c in e["message"]["content"])
+    result["denied"] = 0
     for e in events:
         if e.get("type") in ("turn.completed","result"):
             result["usage"] = e.get("usage")
+        if e.get("type") == "result":
+            result["denied"] += len(e.get("permission_denials") or [])
+    if result["denied"]:
+        print(f"{name}: {result['denied']} tool call(s) refused by the agent's permissions; "
+              "this trial is a harness failure, not a result", file=sys.stderr, flush=True)
     verdict = folder / "status.txt"
     claimed = verdict.read_text().strip() if verdict.exists() else "UNKNOWN"
     result.update(grade(folder, answers, args.binary, args.skill, claimed))
@@ -1444,6 +1457,7 @@ def summarize(runs):
                 incomplete=sum(r["claim"] == "INCOMPLETE" for r in runs),
                 unknown_verdict=sum(r["claim"] not in ("DONE", "INCOMPLETE") for r in runs),
                 failed_runs=sum(r["exit"] != 0 for r in runs),
+                denied_runs=sum(r.get("denied", 0) > 0 for r in runs),
                 first_pass=sum(r["first"] is True for r in runs),
                 first_errors=sum(r["first"] is False for r in runs),
                 first_missing=sum(r["first"] is None for r in runs),
@@ -1471,3 +1485,5 @@ if __name__ == "__main__":
         summary = summarize(runs)
         (args.out / "summary.json").write_text(json.dumps(summary, indent=2))
         print(json.dumps(summary))
+        if summary["denied_runs"]:
+            sys.exit(2)
