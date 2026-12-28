@@ -45,9 +45,11 @@ static NSString *str(const uint8_t *p, uint64_t n) {
     uint16_t action = (uint16_t)item.tag;
     studio_post(MSG_ACTION, &action, 2);
 }
+// Items of menus that pop up are numbered in 32 bits, little-endian: a menu of sounds holds more than 16 would number.
 - (void)popped:(NSMenuItem *)item {
-    uint16_t action = (uint16_t)item.tag;
-    studio_post(MSG_PICK, &action, 2);
+    uint32_t n = (uint32_t)item.tag;
+    uint8_t m[4] = { (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24) };
+    studio_post(MSG_PICK, m, 4);
 }
 // Whether the system is dark. The appearance of a window is the app's own, and that of `NSApp` would follow it.
 - (void)night:(NSNotification *)n {

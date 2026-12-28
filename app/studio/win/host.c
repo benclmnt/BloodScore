@@ -407,7 +407,12 @@ void studio_menu_pop(const uint8_t *rows, uint64_t len, double x, double y) {
     ClientToScreen(studio_window, &at);
     UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, studio_window, NULL);
     DestroyMenu(m);
-    if (cmd) { uint16_t action = (uint16_t)(cmd - 1); studio_post(MSG_PICK, &action, 2); }
+    // Numbered in 32 bits, little-endian: TPM_RETURNCMD returns the whole id, unlike WM_COMMAND.
+    if (cmd) {
+        uint32_t n = (uint32_t)(cmd - 1);
+        uint8_t b[4] = { (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)(n >> 16), (uint8_t)(n >> 24) };
+        studio_post(MSG_PICK, b, 4);
+    }
 }
 
 void studio_menu_state(uint64_t action, uint64_t enabled, uint64_t checked) {
