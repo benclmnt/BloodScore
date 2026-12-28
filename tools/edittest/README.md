@@ -92,9 +92,12 @@ the first quarter rest and the next attack in `leading-rest.mscx`.
 
 Run `tools/edittest.sh --marks --seed 33 --count 20` to replay the nightly
 MusicXML check. Fixed cases include changes after bar lines, repeated
-headers and final clefs on up to three staves. The seeded cases move
-either voice under held notes. The first figure starts before the bar
-line and must end exactly where the next figure begins. The filename
+headers and final clefs on up to three staves. They also cover figures
+on time anchors in 4.50 and 4.70 files and a grace before a single
+figure or either end of a split line. The seeded cases move either
+voice under held notes and add graces at random attacks. The first
+figure starts before the bar line and must end exactly where the
+next figure begins. The filename
 records the seed and index. Use `--count 0` for just the fixed cases.
 One Studio batch reads all exports. The driver compares
 each native source with both the MusicXML opened in BloodScore and

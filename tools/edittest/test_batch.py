@@ -81,7 +81,7 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
                 for voice, row in enumerate(measure.findall("voice"), 1):
                     at = bar * 8
                     for element in row:
-                        if element.tag == "Chord":
+                        if element.tag == "Chord" and element.find("acciaccatura") is None:
                             at += steps[element.findtext("durationType")]
                         elif element.tag == "FiguredBass":
                             duration = int(element.findtext("ticks").split("/")[0])
@@ -107,7 +107,11 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertIn("-j", studio)
         self.assertEqual(first[:2], ["driver", "--check-marks"])
         self.assertEqual(first[2::2], second[2::2])
-        self.assertEqual(len(first[2::2]), 38)
+        self.assertEqual(len(first[2::2]), 43)
+        for version in ("4.50", "4.70"):
+            self.assertIn(batch.OUT / f"anchored-{version}.mscx", first[2::2])
+        for case in ("single", "start", "stop"):
+            self.assertIn(batch.OUT / f"grace-{case}.mscx", first[2::2])
         self.assertIn(musicxml.CASES / "cross-bar-figure.mscx", first[2::2])
         self.assertIn(batch.OUT / "cross-half.mscx", first[2::2])
         self.assertTrue(all(p.suffix == ".musicxml" for p in first[3::2]))

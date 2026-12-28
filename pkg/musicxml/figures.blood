@@ -101,7 +101,10 @@ priv fn write_figure(mut w: Writer, f: ms_score.FiguredBassItem, original: bool,
     end(mut w, "figure")
 }
 
-priv fn write_figure_group(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, original: bool, longer: bool, duration: bool, divisions: i32) {
+priv fn write_figure_group(mut w: Writer, s: ms_score.Score, piece: FigurePiece, stretch: ms_score.Fraction, divisions: i32) {
+    let id = piece.line.source
+    let original = piece.start == piece.line.start
+    let longer = piece.stop < piece.line.stop
     opening(mut w, "figured-bass")
     let item = s.first_child(id)
     while item.ok() {
@@ -121,27 +124,118 @@ priv fn write_figure_group(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId
         if s.kind(item) is .FiguredBassItem { write_figure(mut w, s.figured_bass_items[s.at(item)], original, longer) }
         item = s.next(item)
     }
-    if duration { integer(mut w, "duration", units(s.figured_basses[s.at(id)].ticks, divisions)) }
+    if !piece.implicit { integer(mut w, "duration", units(piece.stop.sub(piece.start).mul(stretch), divisions)) }
     end(mut w, "figured-bass")
 }
 
-priv fn figure_on(s: ms_score.Score, item: ms_score.ItemId, staff: u64) -> bool {
-    s.kind(item) is .FiguredBass && s.staff_of(item) == staff && s.child(item, .FiguredBassItem).ok()
+// A line borrows its rows (text, brackets and appearance) from one score
+// item. Its pieces partition [start, stop) in score time. A grace takes
+// no time but consumes the reader's queue, so cannot supply a duration.
+@derive(Copy)
+priv struct FigureLine {
+    source: ms_score.ItemId
+    start: ms_score.Fraction
+    stop: ms_score.Fraction
 }
 
-// Each continuation takes the duration of its note. Only split the
-// figure if consecutive notes in the writing voice cover it exactly.
-// Otherwise keep the full duration on the original figure.
-priv fn can_extend(s: ms_score.Score, cr: ms_score.ItemId, note_end: ms_score.Fraction, stop: ms_score.Fraction) -> bool {
-    let at = note_end
-    let next = cr
-    while at < stop {
-        next = s.next_chord_rest(next)
-        if !next.ok() || s.tick(next) != at || first_voice_at(s, s.parent(next), s.staff_of(cr)) != next { return false }
-        if s.kind(next) is .MeasureRepeat || s.kind(next) is .Rest && s.get_bool(next, .Gap) { return false }
-        at = at.add(s.actual_ticks(next))
+@derive(Copy)
+priv struct FigurePiece {
+    line: FigureLine
+    carrier: ms_score.ItemId
+    start: ms_score.Fraction
+    stop: ms_score.Fraction
+    implicit: bool = false
+}
+
+priv fn figure_note(s: ms_score.Score, cr: ms_score.ItemId) -> bool {
+    cr.ok() && (s.kind(cr) is .Chord || s.kind(cr) is .Rest && !s.get_bool(cr, .Gap))
+}
+
+// Choose once in score order, before the writer visits separate voices.
+// Keep contiguous changes together under a held note. After a gap prefer
+// a real attack in any voice to a synthetic anchor inside a note.
+priv fn figure_carrier(s: ms_score.Score, seg: ms_score.ItemId, staff: u64, prior: ms_score.ItemId) -> ms_score.ItemId {
+    let at = s.tick(seg)
+    if prior.ok() && at < s.tick(prior).add(s.actual_ticks(prior)) { return prior }
+    let base = staff * ms_score.VOICES
+    let p = seg
+    if s.segment(seg).ty == ms_score.SEG_TIME_TICK {
+        // Another voice can acquire a note here after the anchor was read.
+        let attack = s.find_segment(s.segment(seg).measure, ms_score.SEG_CHORD_REST, s.segment(seg).rtick)
+        if attack.ok() { p = attack }
     }
-    at == stop
+    while p.ok() {
+        for track in base..base + ms_score.VOICES {
+            let cr = s.el(p, track)
+            if figure_note(s, cr) && (p == seg || at < s.tick(cr).add(s.actual_ticks(cr))) { return cr }
+        }
+        p = s.prev_segment(p, ms_score.SEG_CHORD_REST)
+    }
+    ms_score.NO_ITEM
+}
+
+// Only a complete chain of notes in one voice can stand in for a single
+// duration. If a note is missing or the last note would overshoot, keep
+// the original span intact, including any portion across a bar line.
+priv fn split_figure(mut pieces: Vec<FigurePiece>, s: ms_score.Score, line: FigureLine, first: ms_score.ItemId) fails { Error } {
+    let base = pieces.len()
+    let cr = first
+    let start = line.start
+    while figure_note(s, cr) && s.tick(cr) == start {
+        let stop = advance(start, s.actual_ticks(cr))?
+        if stop <= start || stop > line.stop { break }
+        pieces.push(FigurePiece { line, carrier: cr, start, stop })
+        if stop == line.stop { return }
+        start = stop
+        cr = s.next_chord_rest(cr)
+    }
+    pieces.truncate(base)
+    pieces.push(FigurePiece { line, carrier: first, start: line.start, stop: line.stop })
+}
+
+priv fn plan_figures(s: ms_score.Score, mut divisions: i32) -> Vec<FigurePiece> fails { Error } {
+    let pieces: Vec<FigurePiece> = []
+    if s.figured_basses.is_empty() { return pieces }
+    let last = Vec.filled(s.staves.len(), std.u64.MAX)
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) { continue }
+        // Since 4.60 a time anchor may own the annotation itself.
+        let seg = s.first_segment(m, ms_score.SEGS_TIMED)
+        while seg.ok() {
+            let start = s.tick(seg)
+            let id = s.first_child(seg)
+            while id.ok() {
+                let fb = id
+                id = s.next(id)
+                if !(s.kind(fb) is .FiguredBass) || !s.child(fb, .FiguredBassItem).ok() { continue }
+                let staff = s.staff_of(fb)
+                let index = last[staff]
+                let prior = if index < pieces.len() && pieces[index].stop == start { pieces[index].carrier } else { ms_score.NO_ITEM }
+                let cr = figure_carrier(s, seg, staff, prior)
+                if !cr.ok() { fail .BadPart }
+                let ticks = s.figured_basses[s.at(fb)].ticks
+                let stop = advance(start, if ticks.is_zero() { s.actual_ticks(cr) } else { ticks })?
+                split_figure(mut pieces, s, FigureLine { source: fb, start, stop }, cr)?
+                last[staff] = pieces.len() - 1
+            }
+            seg = s.next_segment(seg, ms_score.SEGS_TIMED)
+        }
+    }
+    pieces.sort_by { a, b => if a.carrier == b.carrier { a.start.cmp(b.start) } else { a.carrier.cmp(b.carrier) } }
+    for i in 0..pieces.len() {
+        let piece = pieces[i]
+        let cr = piece.carrier
+        let at = s.tick(cr)
+        let stretch = s.time_stretch(s.staff_of(cr), at)
+        let length = piece.stop.sub(piece.start)
+        divisions = include_length(divisions, piece.start.sub(at).mul(stretch))?
+        divisions = include_length(divisions, length.mul(stretch))?
+        // Earlier runs end on hidden anchors. Only the final group at
+        // the attack can inherit the principal note's duration.
+        pieces[i].implicit = piece.start == at && length == s.actual_ticks(cr)
+            && (i + 1 == pieces.len() || pieces[i + 1].carrier != cr) && s.graces(cr, false).is_empty()
+    }
+    pieces
 }
 
 // Studio queues figures until a note and drops groups with empty text.
@@ -157,58 +251,30 @@ priv fn anchor_figures(mut w: Writer, voice: u64, staff: u64) {
     end(mut w, "note")
 }
 
-// Tracks are written one at a time. A second voice must not consume
-// a continuation waiting for the first voice in the following bar.
+// A group advances the figure queue, not the MusicXML cursor. Flush the
+// queue before moving to a separate run, then restore the note's onset.
 priv fn write_figures(mut w: Writer, s: ms_score.Score, cr: ms_score.ItemId, divisions: i32, voice: u64, part_staff: u64, stretch: ms_score.Fraction) {
-    let seg = s.parent(cr)
-    let staff = s.staff_of(cr)
-    let track = s.track(cr)
-    if first_voice_at(s, seg, staff) != cr { return }
+    let i = std.slice.partition_point(w.figures) { piece => piece.carrier < cr }
+    if i == w.figures.len() || w.figures[i].carrier != cr { return }
     let start = s.tick(cr)
-    let note_end = start.add(s.actual_ticks(cr))
-    let cursor = start
     let anchor = start
-    let next = seg
-    while next.ok() && s.tick(next) < note_end {
-        // A run of figures under a sustained note stays with that voice,
-        // even if a second voice attacks at one of the changes.
-        if next != seg && s.el(next, track).ok() { break }
-        let item = s.first_child(next)
-        while item.ok() {
-            let id = item
-            item = s.next(item)
-            if !figure_on(s, id, staff) { continue }
-            if next != seg && s.track(id) != track { continue }
-            let at = s.tick(next)
-            // Prefer an attack to padding a gap under a held note. A
-            // contiguous run already written with that note must not
-            // appear again when we reach the attacking voice.
-            if cursor < at && first_voice_at(s, next, staff).ok() { continue }
-            if w.written_figures.contains(id) { continue }
-            w.written_figures.insert(id)
-            if cursor < at {
-                // Figure durations advance only within a contiguous run.
-                // Start the next run at its own position in the measure.
-                if cursor != start { anchor_figures(mut w, voice, part_staff) }
-                write_move(mut w, ms_score.FRACTION_ZERO, at.sub(anchor).mul(stretch), divisions)
-                anchor = at
-            }
-            cursor = at.add(s.figured_basses[s.at(id)].ticks)
-            let extend = next == seg && cursor > note_end && can_extend(s, cr, note_end, cursor)
-            w.figures[track] = if extend { id } else { ms_score.NO_ITEM }
-            write_figure_group(mut w, s, id, true, extend, next != seg || !extend && cursor != note_end, divisions)
+    let cursor = start
+    let first = i
+    while i < w.figures.len() && w.figures[i].carrier == cr {
+        let piece = w.figures[i]
+        if cursor != piece.start {
+            if i != first { anchor_figures(mut w, voice, part_staff) }
+            write_move(mut w, anchor.sub(start).mul(stretch), piece.start.sub(start).mul(stretch), divisions)
+            anchor = piece.start
         }
-        next = s.segment(next).next
+        write_figure_group(mut w, s, piece, stretch, divisions)
+        cursor = piece.stop
+        i += 1
     }
     if anchor != start {
         anchor_figures(mut w, voice, part_staff)
         write_move(mut w, anchor.sub(start).mul(stretch), ms_score.FRACTION_ZERO, divisions)
     }
-    let fb = w.figures[track]
-    if !fb.ok() || s.tick(fb) == start { return }
-    let stop = s.tick(fb).add(s.figured_basses[s.at(fb)].ticks)
-    if start < stop { write_figure_group(mut w, s, fb, false, stop > note_end, false, divisions) }
-    if stop <= note_end { w.figures[track] = ms_score.NO_ITEM }
 }
 
 test "two-staff figured bass: lower rests neither continue nor cancel an upper figure" {
@@ -361,4 +427,55 @@ test "a second voice in the opening bar cannot consume a pending figured bass co
     assert back.figured_bass_items[0].text() == "6__"
     assert back.figured_bass_items[1].text() == "_"
     for f in back.figured_basses { assert f.ticks == ms_score.Fraction.new(1, 1) }
+}
+
+test "graces before the start or stop of a figured bass never supply its duration" {
+    let grace = "<Chord><acciaccatura/><durationType>eighth</durationType><Note><pitch>50</pitch><tpc>16</tpc></Note></Chord>"
+    let half = "<Chord><durationType>half</durationType><Note><pitch>48</pitch><tpc>14</tpc></Note></Chord>"
+    let six = "<FiguredBass><ticks>1/1</ticks><FiguredBassItem><digit>6</digit><continuationLine>1</continuationLine></FiguredBassItem></FiguredBass>"
+    for notes in ["$grace$half$half", "$half$grace$half", "$grace$half$grace$half", "$half$half"] {
+        let bar = "<Measure><voice>$six$notes</voice></Measure>"
+        let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff>$bar</Staff></Score></museScore>")?
+        let back = decode(encode(s, ExportOptions { debug: true })?)?
+        assert back.figured_basses.len() == 2
+        assert back.chord_rests.len() == s.chord_rests.len()
+        for i in 0..2 {
+            let seg = back.find_segment(back.first_measure(), ms_score.SEG_CHORD_REST, ms_score.Fraction.new(i.to_i32(), 2))
+            let fb = back.child(seg, .FiguredBass)
+            assert fb.ok() && back.get_str(fb, .Text) == if i == 0 { "6__" } else { "_" }
+            assert back.figured_basses[back.at(fb)].ticks == ms_score.Fraction.new(1, 2)
+        }
+    }
+}
+
+test "simultaneous equal bass figures each keep the full beat on a single carrier" {
+    let six = "<FiguredBass><ticks>1/2</ticks><FiguredBassItem><digit>6</digit></FiguredBassItem></FiguredBass>"
+    let half = "<Rest><durationType>half</durationType></Rest>"
+    let bar = "<Measure><voice>$six$six$half$half</voice></Measure>"
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff>$bar</Staff></Score></museScore>")?
+    let back = decode(encode(s, ExportOptions { debug: true })?)?
+    let seg = back.find_segment(back.first_measure(), ms_score.SEG_CHORD_REST, ms_score.FRACTION_ZERO)
+    assert back.figured_basses.len() == 2
+    assert back.chord_rests.len() == 2
+    let fb = back.child(seg, .FiguredBass)
+    for _ in 0..2 {
+        assert fb.ok() && back.get_str(fb, .Text) == "6"
+        assert back.figured_basses[back.at(fb)].ticks == ms_score.Fraction.new(1, 2)
+        fb = back.next(fb)
+    }
+}
+
+test "copypastesymbollist-figuredbass: the 4 and 3 at a time anchor follow the 6 and 5" {
+    let first = "<FiguredBass><ticks>1/4</ticks><FiguredBassItem><digit>6</digit></FiguredBassItem><FiguredBassItem><digit>5</digit></FiguredBassItem></FiguredBass>"
+    let second = "<FiguredBass><onNote>0</onNote><ticks>1/4</ticks><FiguredBassItem><digit>4</digit></FiguredBassItem><FiguredBassItem><digit>3</digit></FiguredBassItem></FiguredBass>"
+    let half = "<Rest><durationType>half</durationType></Rest>"
+    let shift = "<location><fractions>-1/4</fractions><timeTick>1</timeTick></location>"
+    let bar = "<Measure><voice>$first$half$shift$second<location><fractions>1/4</fractions></location>$half</voice></Measure>"
+    for version in ["4.50", "4.70"] {
+        let s = ms_mscx.read_mscx("<museScore version='$version'><Score><Part><Staff/><Instrument/></Part><Staff>$bar</Staff></Score></museScore>")?
+        let back = decode(encode(s, ExportOptions { debug: true })?)?
+        assert back.figured_basses.len() == 2
+        let seg = back.find_segment(back.first_measure(), ms_score.SEG_CHORD_REST, ms_score.Fraction.new(1, 4))
+        assert seg.ok() && back.get_str(back.child(seg, .FiguredBass), .Text) == "4\n3"
+    }
 }

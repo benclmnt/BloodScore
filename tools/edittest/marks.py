@@ -24,17 +24,26 @@ def note_xml(step, pitch):
             f"<Note><pitch>{pitch}</pitch><tpc>14</tpc></Note></Chord>")
 
 
-def crossing(lead, step, stop, moving, digits):
+GRACE = ('<Chord><acciaccatura/><durationType>eighth</durationType>'
+         '<Note><pitch>50</pitch><tpc>16</tpc></Note></Chord>')
+
+
+def crossing(lead, step, stop, moving, digits, rng=None):
     # Durations in eighths. Exactly one voice attacks at the second
     # figure. Its onset is the required end of the first figure.
-    start = note_xml(lead, 60) * (8 // lead - 1) + figure(digits[0], lead + stop) + note_xml(lead, 60)
+    def chord(length, pitch):
+        grace = GRACE if rng and rng.randrange(3) == 0 else ""
+        return grace + note_xml(length, pitch)
+
+    start = note_xml(lead, 60) * (8 // lead - 1) + figure(digits[0], lead + stop) + chord(lead, 60)
     voices = []
     for voice in (1, 2):
         stride = step if voice == moving else 8
-        note = note_xml(stride, 60 if voice == 1 else 48)
-        body = note * (8 // stride)
-        if voice == moving:
-            body = note * (stop // stride) + figure(digits[1], 8 - stop) + note * ((8 - stop) // stride)
+        body = ""
+        for at in range(0, 8, stride):
+            if voice == moving and at == stop:
+                body += figure(digits[1], 8 - stop)
+            body += chord(stride, 60 if voice == 1 else 48)
         voices.append(f"<voice>{body}</voice>")
     return ('<museScore version="4.70"><Score><Part><Staff/><Instrument/></Part><Staff id="1">'
             f'<Measure><voice>{start}</voice></Measure><Measure>{"".join(voices)}</Measure>'
@@ -78,6 +87,13 @@ def sources(root, seed=0, count=20):
         tail = tail.replace("-7/8", f"-{8 - eighth}/8").replace("3/8", f"{4 - eighth}/8")
         path.write_text(head + "<location>" + tail)
         yield path
+    # Before 4.60 the figure and the time anchor live on separate
+    # segments. Newer files can put the figure on the anchor itself.
+    for version in ("4.50", "4.70"):
+        path = root / f"anchored-{version}.mscx"
+        path.write_text(late.replace("4.70", version).replace(
+            "</location>", "<timeTick>1</timeTick></location>"))
+        yield path
     # Only the other voice attacks where the extension should stop.
     yield CASES / "cross-bar-figure.mscx"
     yield CASES / "late-clefs.mscx"
@@ -89,13 +105,24 @@ def sources(root, seed=0, count=20):
     path = root / "cross-half.mscx"
     path.write_text(crossing(2, 4, 4, 2, (6, 5)))
     yield path
+    # Check a single group and both pieces of a split line. A grace
+    # consumes the pending groups in both readers without advancing time.
+    half = note_xml(4, 48)
+    for name, length, notes in (("single", 4, GRACE + half + half),
+                                ("start", 8, GRACE + half + half),
+                                ("stop", 8, half + GRACE + half)):
+        path = root / f"grace-{name}.mscx"
+        path.write_text('<museScore version="4.70"><Score><Part><Staff/><Instrument/></Part>'
+                        f'<Staff id="1"><Measure><voice>{figure(6, length)}{notes}</voice>'
+                        '</Measure></Staff></Score></museScore>')
+        yield path
     rng = random.Random(seed)
     for i in range(count):
         step = rng.choice((1, 2, 4))
         stop = rng.randrange(step, 8, step)
         path = root / f"cross-{seed}-{i}.mscx"
         path.write_text(crossing(rng.choice((1, 2, 4)), step, stop, rng.choice((1, 2)),
-                                 rng.sample(range(2, 10), 2)))
+                                 rng.sample(range(2, 10), 2), rng))
         yield path
 
 
