@@ -20,7 +20,8 @@ deck=()
 decks='mixed|varied'
 ones='high-one|low-one'
 sections="split|$ones"
-singles="pickup|$sections"
+triple="$sections|low-pairs"
+singles="pickup|$triple"
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 four_attacks='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$four_attacks"
@@ -63,7 +64,7 @@ fi
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
     awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" \
-        -v four="^($four_attacks)$" -v divided="^($sections)$" -v ones="^($ones)$" '
+        -v four="^($four_attacks|low-pairs)$" -v divided="^($sections)$" -v ones="^($ones)$" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -216,17 +217,34 @@ exercise() {
             if (first==1 && j==8) print "D.C. al Fine: " pick("Refrain Kembali")
         }
     }
+    # A shared line can hide either low dot. Compare the ends with
+    # unlined copies of the same digits, each in its own register.
+    function low(x) { return pick(x " " x "_") }
+    function low_pair(    x,y,pair,left,right,k) {
+        x=pick("6 7"); y=pick("1 6 7")
+        if (pick("1 2")==1) { k=x; x=y; y=k }
+        left=low(x); right=low(y)
+        pair="[" low(x)
+        pair=pair low(y) "]"
+        k=pick("1 2 3")
+        if (k==1) return pair " " left " " right
+        if (k==2) return left " " pair " " right
+        return left " " right " " pair
+    }
     # Almost identical rows. Read the differing syllable even when
     # both verses have the same joins and punctuation. The refrain
     # prints just one of the two alternatives. A zero can shift the
     # written position without moving the syllable to another beat.
     function echo_bar(j,    k,v,stop,row,a,b,c,e) {
-        a=d(); b=d(); c=d(); e=d()
-        k=pick("1 2 3 4")
-        if (k==1) row="[0" a "] " b " " c " " e
-        if (k==2) row=a " [0" b "] " c " " e
-        if (k==3) row=a " [" b "0] " c " " e
-        if (k==4) row=a " " b " " c " [" e "0]"
+        if (profile=="low-pairs") row=low_pair()
+        else {
+            a=d(); b=d(); c=d(); e=d()
+            k=pick("1 2 3 4")
+            if (k==1) row="[0" a "] " b " " c " " e
+            if (k==2) row=a " [0" b "] " c " " e
+            if (k==3) row=a " [" b "0] " c " " e
+            if (k==4) row=a " " b " " c " [" e "0]"
+        }
         if (pick("1 2")==1) sub(/]*$/, "\047&", row)
         print "| " row " |"
         k=pick(indices)
@@ -242,7 +260,7 @@ exercise() {
     # words share a note, or vary written stops independently of breaths.
     function four_attacks(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p,stops,echoes) {
         stops=(profile=="punctuation")
-        echoes=(profile=="echoes" || profile=="endings")
+        echoes=(profile=="echoes" || profile=="endings" || profile=="low-pairs")
         if (echoes) n=split("A-wan la-lu|A-ngin la-lu|Bu-lan te-rang|Ja-lan te-rang|" \
             "Bu-mi da-mai|Ka-mi da-mai|Ha-ri i-ni|Ha-ti i-ni|" \
             "Ku ber-nya-nyi|Kau ber-nya-nyi|Di ta-man-ku|Di ta-nah-ku",phrases,/[|]/)
@@ -661,7 +679,7 @@ for condition in clean glare curved small; do
             beats=4
             if [[ $profile == 2 || $profile == 3 ]]; then beats=$profile; fi
             if [[ $profile == refrain || $profile == pickup ]]; then beats=2; fi
-            if [[ $profile =~ ^($sections)$ ]]; then beats=3; fi
+            if [[ $profile =~ ^($triple)$ ]]; then beats=3; fi
             meter="$beats ketuk"
             if [[ $style == jianpu ]]; then meter="$beats/4"; fi
             # A generated hold can coincide with a slur. Use the
@@ -675,15 +693,24 @@ for condition in clean glare curved small; do
             "$bin" -o "$base.mscz" "$input"
             "$bin" -o "$base.angka" "$base.mscz"
             cmp "$input" "$base.angka"
+        fi
+        n=$((n+1))
+        "$bin" -o "$base.mscx" "$input"
+        if [[ -z $drafts ]]; then
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile =~ ^($four_attacks|two-slurs|$sections)$ ]]; then
+            elif [[ $profile =~ ^($four_attacks|two-slurs|$triple)$ ]]; then
                 # Check words and placement on readback. For two slurs,
                 # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"
                 if [[ $profile == two-slurs ]]; then
                     test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12
-                elif [[ $profile =~ ^($ones)$ ]]; then
+                elif [[ $profile =~ ^($ones|low-pairs)$ ]]; then
+                    # Compare the spelled pitches and their syllables
+                    # through MusicXML, which has no numbered display.
+                    sed 's/ bloodscoreNumbered="angka"//' "$base.mscx" > "$base-staff.mscx"
+                    "$bin" --lyrics-check "$base-staff.mscx" > "$base-staff.chart"
+                    "$bin" --lyrics-check "$base.musicxml" | diff -u "$base-staff.chart" -
                     # A lost line changes the length of a short bar but
                     # not the lyrics. Include the very last note, whose
                     # duration cannot be checked from successive onsets.
@@ -717,8 +744,6 @@ for condition in clean glare curved small; do
                     awk -F '[: ]' '$2 != NR || $4 != NR || $5 != $3+1 { bad=1 } END { exit bad || NR!=8 }'
             fi
         fi
-        n=$((n+1))
-        "$bin" -o "$base.mscx" "$input"
         sed -E "s/bloodscoreNumbered=\"angka\"/bloodscoreNumbered=\"$style\"/;
             s/(<lyrics(Odd|Even)FontFace>)Edwin/\\1$face/;
             s/(<lyrics(Odd|Even)FontSize>)10/\\1$size/" "$base.mscx" > "$base-print.mscx"

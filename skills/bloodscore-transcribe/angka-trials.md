@@ -49,6 +49,14 @@ done
 
 Use only `wide/` until both readings are frozen. Here the filenames identify the print, **not** different lighting. Compare the two low 1s on *Pun* and *Dan* in `jianpu-clean.jpg`. Check both dots in bar 6 of `jianpu-small.jpg` again on the close-up. Record the combined reading separately. Use a fresh seed for grading.
 
+To compare low dots at **both ends of a shared line**, repeat the half-size trial above with `7139681 low-pairs`. Each bar has one pair of eighths and two unlined digits. The same digit can change octave within a bar. The trial checks spelled notes, durations and syllables through MusicXML. On `jianpu-clean.jpg`, compare the four pairs in the first two systems:
+
+```sh
+out/low/angkacamera --compare out/low/wide/jianpu-clean.jpg 450,643 727,639 512,694 727,690 > out/low/pairs.png
+```
+
+For a harder control, use a fresh seed and replace `small` with `shake` in both camera commands. This keeps the same print size and simulates a short downward movement during the wide exposure. The close-up is steady. Record the two digits sharing each line and whether the left, right, both or neither have a low dot. Freeze this scan before enlarging, and the enlarged scan before the close-up. If checking just the pairs, report exact pairs, not whole bars. With seed `5128739`, compare the 6s in bars 5 and 7 of `jianpu-clean.jpg`.
+
 To practice deciding whether the refrain can stand alone, run `pkg/angka/tests/camera.sh --pdf-sheet out/cuts 9362517 refrain` with a fresh seed. Write down the route and which bars you would show on a refrain slide before exporting. Compare with `proof.sh --route` on each complete reading. If the closing repeat sends the singer back into the verse, `--hymn slides --order R` must refuse the cut. Verify both repeat signs in `--hymn hymnal` instead. On the remaining pages check the dots and first sung syllable of the repeat on the slide itself.
 
 For rhythms that all pass the same lyric check, run `pkg/angka/tests/camera.sh --pdf-sheet out/offbeat 5281731 syncopation` with a fresh seed. Each bar has four attacks. Hide the words and [trace the lines and dots](angka-proof.md#duration-lines-and-continuations). In particular, distinguish `[[45].] 3` from `[4[.5]] 3` and `[45] [.3]`. Check the two ends of the line even when glare leaves both digits readable. The trial checks the attack times in the print score against `proof.sh --rhythm jianpu` for both notations. Use the style on the photo for your own scan.
