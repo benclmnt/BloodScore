@@ -7,6 +7,8 @@ Use this workflow for a supplied page of movable-do digits. You read the image. 
 1. **Map the whole page.** Locate the requested hymn, especially if two hymn numbers are visible. Record the number, title, key, meter, credits and cross-references. List the bars on each system, counting a pickup as bar 1. Note repeat boundaries, returns, a final double bar, refrain, aligned verses and plain stanzas. A line break can fall inside a bar.
 2. **Write the music.** In UTF-8 `hymn.angka`, enter one printed bar per line, then its lyric rows. Read pitch, duration and lyrics separately. Check each bar against the meter. Count a short pickup and closing bar independently. Never pad them to a full bar.
 
+If two hymns share a page, find the requested number and title **before cropping**. Keep the heading, credits and numbered stanzas together. For the lower hymn, look above its title for the end of the previous hymn's last verse. For the upper one, stop before the next title even if the words repeat. If the number is hidden and both titles fit, ask which hymn to use.
+
 The [text format](../../docs/numbered-notation.md) takes a single melody in a quarter-note meter. For a page with other units such as 6/8, or several independent parts, keep the source meter and voices. Use the [staff transcription workflow](SKILL.md) for an editable score only if the durations are clear. Don't silently change the meter or drop parts.
 
 Here is the opening of [Cahaya Pagi](../../pkg/angka/tests/pagi.angka), an original example:

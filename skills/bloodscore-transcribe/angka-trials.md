@@ -65,6 +65,22 @@ To read from a simulated photograph of the **PDF** sent to the printer, run `pkg
 
 For a page with four verses followed by a shared refrain, export the reading with `bscore --hymn words --order '1 R 2 R 3 R 4 R' -o verses.pdf hymn.angka`. Read each aligned verse and the refrain as whole words. Check the joins across barlines, especially the pickup and the last syllable before a breath. Compare the two lines of each plain stanza with its odd-numbered slide (verse 3 on page 5, for example). Score those lines separately from the music.
 
+### Two hymns on one page
+
+Use `--stack` to test choosing a hymn by number. Give the reader only the number and the combined JPEG. For example, ask for **43** on this page:
+
+```sh
+pkg/angka/tests/camera.sh --pdf-sheet out/first 4851322 fermatas
+pkg/angka/tests/camera.sh --pdf-sheet out/second 6789261 fermatas
+name=jianpu-clean
+out/first/angkacamera --stack clean "out/first/print/$name-1.png" \
+    "out/second/print/$name-1.png" > out/pair.jpg
+```
+
+The tool keeps the top print in place and puts the second title below the last stanza, at the original type size. It refuses empty prints, unequal sheet dimensions and pairs that won't fit. Use the same renderer and resolution for both prints. For glare over the requested hymn put it first, then make the second shot with `--stack retake` in the same order.
+
+Use fresh seeds for grading. Check that the hymn numbers differ, vary which hymn is requested and keep the individual shots hidden. Grade only against the requested key (`out/second/keys/jianpu-clean.angka` above). Check the title, credit and all stanza lines separately from bars. Recheck [punctuation](angka-proof.md#punctuation) at the ends of phrases even if the syllable positions agree.
+
 ### Print showing through thin paper
 
 Use two different full-page prints of the same dimensions. `--duplex` mirrors the back about the binding and lets its darkest ink block 45% of the light before applying the camera angle, curl and blur. This is a simulated challenge, not a measured paper opacity.

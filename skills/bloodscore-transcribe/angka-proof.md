@@ -189,7 +189,11 @@ Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a
 
 Read each lyric row as whole words across barlines before grading. If a word looks odd, check the letter shapes against the page. For example, `ber-la-han` and `per-la-han` take the same three slots. Look for the stem above or below the line before choosing. Keep the printed spelling even if it is unfamiliar.
 
-Check punctuation separately on each row. For a small comma, look for the tail below the baseline and compare with a period elsewhere on the page. A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
+### Punctuation
+
+Check punctuation separately after a retake, even on words you could read in the first shot. With the draft hidden, enlarge the last syllable of each phrase and write down its bar and punctuation. Compare the mark with a comma and a period in the same typeface. Follow the local baseline on a tilted page: the comma’s tail drops below it. For example, *per-la-han.* can look like *per-la-han,* at the edge of glare. A breath over the barline doesn't imply a comma after the word. Keep `w1?:` if the tail is unclear.
+
+A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
 
 ## Credits and stanza endings
 
