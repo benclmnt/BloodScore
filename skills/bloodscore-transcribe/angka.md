@@ -71,6 +71,22 @@ diff -u photo.marks draft.marks
 
 Recheck each difference against the source. A matching scan still leaves the duration lines, arcs and words to check in the full proof. Keep any unresolved marks flagged in the draft.
 
+For a rhythm check, hide both readings and trace the duration lines alone. Write one line per bar in `photo.rhythm`, starting with its bar number. Use `x` for each pitched digit and `r` for each zero. Include both ends of a tie. Append the number of lines crossing each digit, omitting zero. Count the lines at the center of the digit, even if a stroke continues to its neighbor.
+
+- In angka, give each horizontal continuation dot its own space and count the lines over it too. The first bar `[17] [.4]` gives `1 x1 x1 .1 x1`.
+- In jianpu, count underlines. The same bar gives `1 x1 x x1`. The middle digit lasts a full beat. For `1 [74]` the scan gives `1 x x1 x1`. A dash gets its own space, as in `2 x - x x`. Attach augmentation dots to their digits, as in `3 x. x1` for `5 [.6]`.
+
+Choose the style on the photo and run the check on a complete `.angka` draft.
+
+```sh
+pkg/angka/tests/proof.sh --rhythm angka hymn.angka > draft.rhythm
+diff -u photo.rhythm draft.rhythm
+```
+
+For a jianpu source use `--rhythm jianpu`. Compare the first difference with the source before changing any bracket. In angka this checks the draft as written, so `[1.]` retains its line and dot even if the exported page simplifies it to `1`. Check the beam endpoints, barlines and arcs in the rendered proof.
+
+For example, in small jianpu print the last two digits of `[1[54]]` share a second underline. If the ink runs together under 5, check the underside of 1 too. One line under 1 and two under both 5 and 4 give `x1 x2 x2`. Two short second lines at opposite ends give `x2 x1 x2`, written `[[15][.4]]`. The pitches and three lyric slots agree in both readings.
+
 Trace slurs across barlines and around glare. In `| ? 2 3) 4) |` the gap could hide the start of a slur ending on 3. The checker flags the second ending on 4. Recheck both curves once the hidden note is visible. Two slurs can meet at one digit, as in `(1 (2) 3)`.
 
 When a slur ends over a pair of beamed digits, check the final digit of the pair alongside the next beat. For example, in `(6_ [41^)] 1^ .` both 1s have high dots. The first sits above a duration line and the second sits directly above its digit. If only the second dot is clear, render the pair with and without the first dot and compare the space between the line and the slur tip. The arc alone cannot settle the reading.

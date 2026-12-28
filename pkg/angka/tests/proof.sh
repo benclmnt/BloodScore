@@ -2,26 +2,72 @@
 # SPDX-License-Identifier: MIT
 # Compare two readings or score a frozen draft against a printed fixture.
 set -euo pipefail
-readings=0
-if [[ ${1:-} == --readings ]]; then
-    readings=1
-    shift
-fi
-if (( $# < 2 )) || [[ $1 == --marks && ( $# != 2 || $readings == 1 ) ]]; then
+usage() {
     echo 'usage: proof.sh [--readings] first second [uncertain-bar ...]' >&2
     echo '       proof.sh --marks complete.angka' >&2
+    echo '       proof.sh --rhythm angka|jianpu complete.angka' >&2
     exit 2
-fi
+}
+readings=0
+scan=
+case ${1:-} in
+    --readings) readings=1; shift ;;
+    --marks) [[ $# == 2 ]] || usage; scan=marks; shift ;;
+    --rhythm) [[ $# == 3 && $2 =~ ^(angka|jianpu)$ ]] || usage; scan=$2; shift 2 ;;
+esac
+[[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-if [[ $1 == --marks ]]; then
+if [[ -n $scan ]]; then
     # Compare with a separate scan of the marks on the photo. The lyric
     # chart validates the draft but skips rests and tied continuations.
     # Count every written digit so repeated digits stay distinguishable.
-    cp "$2" "$tmp/draft.angka"
+    cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" >/dev/null
+    if [[ $scan != marks ]]; then
+        # Read written slots directly, including redundant dots. For
+        # jianpu the lines belong to the duration of each note:
+        # [17] [.4] has two single underlines and no printed dot.
+        awk -v style="$scan" '
+        function put(symbol, lines) {
+            row = row " " symbol (lines ? lines : "")
+        }
+        function underline(symbol, beats,    lines) {
+            if (!beats) return
+            while (beats < 1) { beats *= 2; lines++ }
+            put(symbol, lines)
+            while (beats >= 2) { put(symbol == "r" ? "r" : "-", 0); beats-- }
+            # Validated durations have only augmentation dots left.
+            while (beats > 1) { row = row "."; beats = (beats - 1) * 2 }
+        }
+        /^[|]/ {
+            row = ++bar
+            depth = beats = 0
+            for (i = 1; i <= length($0); i++) {
+                c = substr($0,i,1)
+                if (c == "[") depth++
+                if (c == "]") depth--
+                if (c !~ /[0-7.]/) continue
+                if (c ~ /[1-7]/) c = "x"
+                if (c == "0") c = "r"
+                if (style == "angka") put(c, depth)
+                else {
+                    if (c != ".") {
+                        underline(symbol, beats)
+                        symbol = c
+                        beats = 0
+                    }
+                    beats += 1 / (2 ^ depth)
+                }
+            }
+            if (style == "jianpu") underline(symbol, beats)
+            print row
+        }
+        END { if (!bar) exit 2 }' "$tmp/draft.angka"
+        exit
+    fi
     awk '/^[|]/ {
         digits = marks = ""
         for (i = 1; i <= length($0); i++) {

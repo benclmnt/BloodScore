@@ -258,6 +258,42 @@ if "$proof" --marks "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; the
 test ! -s "$tmp/report"
 grep -Fq 'expected music at beat 2' "$tmp/diagnostic"
 
+# Identical digits and syllable counts can hide a shifted attack.
+cat > "$tmp/rhythm.angka" <<'EOF'
+do = c
+4 ketuk
+| [17] [.4] 1 [74] |
+w1: Sa-tu la Sa-tu la
+| [6_[2^5_]] [[6_2^][.5_]] [0(2] 3)' |
+| 1 . . . |
+| 0 . 1 [.2] |
+| [1~1] [2[.3]] [[4[.5]]6] 0 |
+| [1.] 2 [.[.3]] 4 |
+EOF
+cat > "$tmp/angka" <<'EOF'
+1 x1 x1 .1 x1 x x1 x1
+2 x1 x2 x2 x2 x2 .2 x2 r1 x1 x
+3 x . . .
+4 r . x .1 x1
+5 x1 x1 x1 .2 x2 x2 .3 x3 x1 r
+6 x1 .1 x .1 .2 x2 x
+EOF
+cat > "$tmp/jianpu" <<'EOF'
+1 x1 x x1 x x1 x1
+2 x1 x2 x2 x2 x1 x2 r1 x1 x
+3 x - - -
+4 r r x. x1
+5 x1 x1 x1. x2 x2. x3 x1 r
+6 x x.. x2 x
+EOF
+for style in angka jianpu; do
+    "$proof" --rhythm "$style" "$tmp/rhythm.angka" > "$tmp/report"
+    diff -u "$tmp/$style" "$tmp/report"
+    if "$proof" --rhythm "$style" "$tmp/hidden.angka" > "$tmp/report" 2>"$tmp/diagnostic"; then exit 1; fi
+    test ! -s "$tmp/report"
+    grep -Fq 'expected music at beat 2' "$tmp/diagnostic"
+done
+
 "$proof" "$tmp/pagi.angka" "$tmp/pagi-read.angka" | grep -q 'bars 6/6, header exact, stanza lines 2/2'
 sed -e 's/5_/5/' -e 's/gi te-lah/gi te-luh/' -e 's/Burung/Burang/' "$tmp/pagi.angka" > "$tmp/draft.angka"
 status=0
