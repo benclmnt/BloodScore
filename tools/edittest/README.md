@@ -92,8 +92,10 @@ with a fixture. The runner tests check direct `.create(.Kind, …)` calls;
 for shared constructors and data-driven choices, update the list by hand.
 
 `--properties` reads every native fixture in `src/vtest/scores` and
-`src/src`, or just the supplied files. It compares the first read with
-the first ordinary MSCZ save and reopen, including closed parts. The
+`src/src`, or just the supplied files. It saves the master as native MSCX,
+reopens it and requires a byte-identical second export, including IDs and
+item order. It also compares the first read with the first ordinary MSCZ
+save and reopen, including closed parts. The
 editor save path assigns IDs to older items, so coincident objects can
 be reordered without trading settings. The nightly publication tests also
 edit the frame of a part with and without a staff. A successful save must
