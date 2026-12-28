@@ -264,6 +264,48 @@ test "TWrite(Fingering) always writes text but an empty block has no character o
     }
 }
 
+test "native saves keep the initial font even before the first text is entered" {
+    let font = "<family>FreeSerif</family><size>17</size><italic>1</italic>"
+    for words in ["", "<text/>"] {
+        let marks = "<StaffText>$font$words</StaffText><SystemText>$font$words</SystemText>"
+        let note = "<Note><pitch>60</pitch><tpc>14</tpc><Fingering>$font$words</Fingering></Note>"
+        let voice = "$marks<Chord><durationType>whole</durationType>$note</Chord>"
+        let s = read_mscx("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>$voice</voice></Measure></Staff></Score></museScore>")?
+        let mode = SaveMode { seed: .Some(23) }
+        let saved = save_score(mut s, mode)
+        let copy = read_mscx(saved)?
+        let seg = copy.first_segment(copy.first_measure(), ms_score.SEG_CHORD_REST)
+        let finger = copy.child(copy.top_note(copy.el(seg, 0)), .Fingering)
+        for id in [copy.child(seg, .StaffText), copy.child(seg, .SystemText), finger] {
+            assert id.ok() && copy.get_str(id, .FontFace) == "FreeSerif"
+            assert copy.get_real(id, .FontSize) == 17.0 && copy.get_int(id, .FontStyle) == ms_score.FONT_ITALIC
+        }
+        assert save_score(mut copy, mode) == saved
+    }
+}
+
+test "a hidden repeat count and the source of a display count keep their font without cached words" {
+    let font = "<family>FreeSerif</family><size>17</size><italic>1</italic>"
+    for setting in ["hide", "auto", "custom"] {
+        let label = "<PlayCountText><playCountTextSetting>$setting</playCountTextSetting>$font</PlayCountText>"
+        let voice = "<Rest><durationType>measure</durationType></Rest>$label<BarLine><subtype>end-repeat</subtype></BarLine>"
+        let s = read_mscx("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><endRepeat>5</endRepeat><voice>$voice</voice></Measure></Staff></Score></museScore>")?
+        let id = s.child(s.first_segment(s.first_measure(), ms_score.SEG_END_BAR_LINE), .PlayCountText)
+        let plan = EngravingPlan {}
+        // A hidden count gets a blank label. Under a multimeasure rest
+        // only the display copy is in the plan, not the source count.
+        if setting == "hide" { plan.measure_labels.insert(id, "") }
+        assert !std.text.from_utf8(write_mscx(s, SaveMode {}, true, plan.clone()))?.contains("<size>17</size>")
+        let mode = SaveMode { seed: .Some(23) }
+        let saved = write_mscx(s, mode, true, plan.clone())
+        let copy = read_mscx(saved)?
+        let back = copy.child(copy.first_segment(copy.first_measure(), ms_score.SEG_END_BAR_LINE), .PlayCountText)
+        assert copy.get_str(back, .FontFace) == "FreeSerif" && copy.get_real(back, .FontSize) == 17.0
+        assert copy.get_int(back, .FontStyle) == ms_score.FONT_ITALIC
+        assert write_mscx(copy, mode, true, move plan) == saved
+    }
+}
+
 test "TWrite(PlayCountText) writes empty text even on an unlaid underlying measure" {
     let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><endRepeat>5</endRepeat><voice><Rest/><PlayCountText/><BarLine><subtype>end-repeat</subtype></BarLine></voice></Measure></Staff></Score></museScore>"
     let output = std.text.from_utf8(write_mscx(read_mscx(xml)?))?
@@ -543,10 +585,11 @@ priv fn write_text_format(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId,
         write_override(mut w, s, id, .AvoidBarlines)
     }
     if s.kind(id) == .Dynamic { write_override(mut w, s, id, .CenterOnNotehead) }
-    // TextCursor::selectedFragmentsFormat returns the text style's
-    // defaults for empty blocks. Dormant parts have not populated those
-    // blocks from the markup; pre-4.0 migrations can already have done so.
-    let empty_blocks = if s.kind(id) == .GuitarBendText {
+    // Only diagnostics query TextCursor::selectedFragmentsFormat. A
+    // native file stores the base font separately from any inline changes,
+    // even before the first keystroke or when layout generates the words.
+    let keep_base = w.complete_lines() || w.save.live
+    let empty_blocks = if keep_base { false } else if s.kind(id) == .GuitarBendText {
         // Only the dip and TAB layouts populate the generated label's
         // character blocks. Angular bends on a pitched staff have none.
         let bend = s.parent(s.parent(id))
@@ -556,15 +599,6 @@ priv fn write_text_format(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId,
             s.item(id).flags & ms_score.EMPTY_TEXT_BLOCKS != 0
         }
         else { text.is_empty() && (s.kind(id) is .StringTunings | .PlayCountText || s.kind(id) == .Dynamic && s.is_set(id, .Text)) }
-    // In both native exports and editor saves the initial format and the markup are
-    // separate. A mixed selection has no shared font, and an unopened
-    // part may have no selection at all. Neither cancels the base font
-    // used by runs before the first inline change.
-    // A generated bend label and a standard dynamic need their base
-    // font even without stored words. Selecting just the dynamic's
-    // implicit symbols would replace the user's family with ScoreText.
-    let keep_base = (w.save.live || w.save.mode.seed.is_some()) && s.is_set(id, .Text)
-        || w.complete_lines() && s.kind(id) is .GuitarBendText | .Dynamic | .MeasureNumber | .MmrestRange
     let inline = if keep_base || empty_blocks { ms_score.InlineFormat {} }
         else if w.closed && s.dormant_formats.lookup(id) is .Some(previous) { previous }
         else { label_format(s, id, text) }
@@ -578,7 +612,7 @@ priv fn write_text_format(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId,
             else if !w.matches_real(s.get_real(id, pid), s.style.real(.SystemTextFontSize)) { w.real(pid.name(), s.get_real(id, pid)) }
             continue
         }
-        if empty_blocks && !keep_base && pid is .FontFace | .FontSize | .FontStyle { continue }
+        if empty_blocks && pid is .FontFace | .FontSize | .FontStyle { continue }
         if inline.shared is .Some(f) {
             match pid {
                 .FontFace if inline.face => {
