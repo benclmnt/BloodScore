@@ -26,8 +26,9 @@ def stages(args):
     # Only Studio applies the element checkboxes. Run its real Save
     # Selection against the fixture scores without launching a window.
     yield "filters", ["blood", "test", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"]
-    yield "writes", ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood",
+    yield "writes", ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood",
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"]
+    yield "marks", [ROOT / "tools/edittest.sh", "--marks"]
     yield "regress", [*runner, "--regress"]
     yield "edit", [*runner, *sample]
     yield "layout", [*runner, "--layout", *sample]

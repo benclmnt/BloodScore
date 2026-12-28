@@ -26,4 +26,8 @@ case " $* " in
     fi
     ;;
 esac
+if [ "${1:-}" = --marks ]; then
+    if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build bscore.main -o "$BSCORE"); fi
+    exec "$PYTHON" -B "$ROOT/tools/edittest/marks.py"
+fi
 exec "$PYTHON" -IB "$ROOT/tools/edittest/batch.py" "$@"

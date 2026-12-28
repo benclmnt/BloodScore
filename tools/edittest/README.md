@@ -23,7 +23,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `realtime`, `tempo`, `transpose`, `drums`, `save`, `lyrics`, `corrections`, `legacy` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
@@ -59,6 +59,43 @@ The runner continues after that difference to check for lost content.
 The default is report-only. Inspect the original and reduced scripts before
 classifying an unexpected change. A legitimate notation rewrite or a
 difference already present in an older seed can affect the verdict.
+
+## Grace notes, repeats and breaths
+
+The `grace` theme includes `case proof-merge N`. Cases 0 through 17 combine
+two to four voices with one to three grace chords before or after the beat.
+The script checks the pitches in playing order on the merged staff after
+save and again after undo and redo. The single-staff Implode contract also
+checks each note by tick and grace position and compares both ends of ties
+and slurs. The `proof-attack PITCH COUNT` command counts MIDI attacks of one
+pitch after reopening. Use it on an isolated tied pair to catch a second
+attack. If one staff repeats a measure where another has notes, Implode
+must leave the entire inventory unchanged.
+
+Paste compares the copied slurs whose endpoints lie inside the source.
+A breath follows the note to its left. The one at the paste start stays,
+and the one at the far edge belongs to the replaced passage.
+`case proof-leading TRACK written` and `case proof-leading TRACK gap` check
+the first quarter rest and the next attack in `leading-rest.mscx`.
+
+## MusicXML marks
+
+Run `tools/edittest.sh --marks` for the nightly MusicXML check. It exports
+held notes over a moving second voice, figures crossing a bar line and
+late clefs. One Studio batch reads all exports. The driver compares
+each native source with both the MusicXML opened in BloodScore and
+the MSCX saved by Studio. Every occurrence counts, including duplicate
+figures with the same staff, onset, length and text. A failure in
+either reader fails the stage. To compare an individual pair, use
+`blood run edittest.main -- --check-marks SOURCE REOPENED`.
+
+## Older scores
+
+The `legacy` theme generates MuseScore 3.02 scores with an ornament written
+as an articulation and staff text split across style runs. Each
+`case proof-legacy N` checks symbol, visibility, offset, automatic placement
+and the exact spaces between words immediately after import and again
+after verified MSCX and MSCZ saves. The report includes the 3.02 input.
 
 ## Multimeasure rests
 
@@ -398,11 +435,13 @@ Dynamics checkboxes. The one from `mmrest-10.mscx` must omit chord
 symbols even while multimeasure rests are displayed. Run this stage alone
 with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood app/studio/writing_tests.blood`.
 
-The nightly writes stage runs the CLI verification and Studio backup tests.
+The nightly writes stage runs the CLI verification, Studio backup and
+document state tests. These interleave tab close and quit with save,
+discard, cancel and stale prompt answers.
 These include a cut over an unrelated faulty destination, a symlinked
 backup directory, links at backup and autosave filenames and a score
 linked to its own backup. Run them with
-`blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood`.
+`blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood app/studio/state_tests.blood`.
 
 The nightly destination checks run the CLI against disposable copies.
 A loose file with an inline Flute part must survive an in-place export

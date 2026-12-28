@@ -21,6 +21,7 @@ import batch
 import nightly
 import destinations
 import mix
+import marks as musicxml
 from findings import Finding, Reports, edit_finding
 
 
@@ -61,12 +62,26 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
             "blood run edittest.main -- --replay repro.edit score.mscx\n")
         return edit_finding(self.case)
 
+    def test_musicxml_marks_reopens_all_exports_in_one_studio_batch(self):
+        with patch.dict(os.environ, MSCORE="studio", BSCORE="bscore", EDITTEST_DRIVER="driver"), \
+                patch.object(musicxml.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
+            run.side_effect = [SimpleNamespace(returncode=n) for n in (0, 0, 1, 0)]
+            self.assertEqual(musicxml.run(batch.OUT), 1)
+        export, studio, first, second = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([export[0], studio[0]], ["bscore", "studio"])
+        self.assertIn("-j", studio)
+        self.assertEqual(first[:2], ["driver", "--check-marks"])
+        self.assertEqual(first[2::2], second[2::2])
+        self.assertEqual(len(first[2::2]), 10)
+        self.assertTrue(all(p.suffix == ".musicxml" for p in first[3::2]))
+        self.assertTrue(all(p.suffix == ".mscx" for p in second[3::2]))
+
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0, 0)]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in (1, 0, 0, 0, 0, 0, 0, 0, 0)]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, audio, filters, writes, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, audio, filters, writes, marks, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
@@ -76,8 +91,9 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertEqual(filters, ["blood", "test", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"])
         self.assertEqual(Path(run.call_args_list[3].kwargs["env"]["STUDIO_SCORES"]),
                          Path(os.environ["REFERENCE"]).resolve() / "src/vtest/scores")
-        self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood",
+        self.assertEqual(writes, ["blood", "test", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood",
                                   "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/mscx/chords.blood"])
+        self.assertIn("--marks", marks)
         self.assertIn("--regress", regress)
         self.assertIn("--layout", layout)
         self.assertEqual(edit[-2:], layout[-2:])
