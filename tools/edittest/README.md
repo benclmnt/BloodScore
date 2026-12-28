@@ -446,7 +446,16 @@ with the score.
 For a complete typed tuplet such as `case type-action 0 0 1 1/4 t3:2 60 r 67`,
 the reopened MSCZ must contain the requested pitches and rests at the
 expected times in one tuplet with the requested ratio. The span comes
-from the original meter and any enclosing tuplet.
+from the original meter and any enclosing tuplet. On a drum staff,
+generated pitches come from the active kit in the requested voice.
+When typing over a rest, unmapped keys leave the cursor in place
+and unused slots remain rests.
+
+If entry cuts into a later chord, each surviving fragment must keep
+its pitch, start and duration. A two-chord tremolo loses its partner
+when one attack is replaced. The remaining chord must keep sounding
+for its original length. A shared arpeggio moves to the next covered
+chord when its upper chord is replaced.
 
 The voices theme moves single notes and whole chords, exchanges voices
 and raises pitches across ties. A blocked move may keep a note in place.
