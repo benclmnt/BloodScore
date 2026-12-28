@@ -21,6 +21,12 @@ grep -q '^2\.2\.1 ' "$work/subset"
 if grep -q '^1\.' "$work/subset"; then exit 1; fi
 "$b" --render "$work/song.mscz" --bars 1-1 -o "$work/bars.png"
 test -s "$work/bars.png"
+# Without --bars the crop covers the whole score. A wrong output type says so.
+"$b" --render "$work/song.mscz" -o "$work/whole.png"
+test -s "$work/whole.png"
+if "$b" --render "$work/song.mscz" --json -o "$work/whole.pdf" 2>"$work/type"; then exit 1; fi
+grep -q 'ending in .png' "$work/type"
+test ! -e "$work/whole.pdf"
 cmd='set bar 1 beat 2 part 1 voice 1 to Eb4 quarter'
 "$b" edit "$work/song.mscz" --dry-run "$cmd" > "$work/preview"
 "$b" edit "$work/song.mscz" -o "$work/fixed.mscz" "$cmd" > "$work/result"
@@ -276,6 +282,9 @@ cp "$work/bars.png" "$work/keep.png"
 if "$b" --render "$work/pages.musicxml" --bars 1-2 --json -o "$work/keep.png" 2>"$work/pages"; then exit 1; fi
 cmp "$work/bars.png" "$work/keep.png"
 test "$(wc -l < "$work/pages")" -eq 1
+grep -q '"severity":"error".*page break.*--bars 1-1, --bars 2-2' "$work/pages"
+if "$b" --render "$work/pages.musicxml" --json -o "$work/keep.png" 2>"$work/pages"; then exit 1; fi
+cmp "$work/bars.png" "$work/keep.png"
 grep -q '"severity":"error".*page break.*--bars 1-1, --bars 2-2' "$work/pages"
 for range in 1-1 2-2; do
     "$b" --render "$work/pages.musicxml" --bars "$range" -o "$work/$range.png"
