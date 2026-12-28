@@ -29,7 +29,8 @@ def stages(args):
     yield "filters", ["blood", "test", "--frozen", "app/studio/save_selection_tests.blood", "app/studio/writing_tests.blood"]
     yield "writes", ["blood", "test", "--frozen", "app/bscore/verify_tests.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood",
                      "app/studio/edittest_tests.blood",
-                     "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood", "pkg/mscx/chords.blood"]
+                     "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
+                     "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood"]
     yield "studio", [sys.executable, "-IB", Path(__file__).with_name("studio.py")]
     yield "marks", [ROOT / "tools/edittest.sh", "--marks", "--seed", str(args.seed), "--count", str(args.count)]
     yield "regress", [*runner, "--regress"]
@@ -56,7 +57,7 @@ def main():
             # plain.py can retry a failed batch on smaller groups.
             env["EDITTEST_MSCORE"] = env["MSCORE"]
             env["MSCORE"] = str(Path(__file__).with_name("oracle.sh"))
-        if name == "filters":
+        if name in ("filters", "writes"):
             env["STUDIO_SCORES"] = str(Path(env["REFERENCE"]).resolve() / "src/vtest/scores")
         print(f"BEGIN {name}", flush=True)
         code = subprocess.run(command, env=env, cwd=ROOT if name in ("filters", "writes") else None).returncode
