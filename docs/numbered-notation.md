@@ -177,7 +177,7 @@ Alterations use the written spelling relative to the scale. In G major, F sharp 
 
 ![Alterations in sharp and flat keys](../pkg/layout/tests/numbered/accidentals.svg)
 
-For a quarter meter, notasi angka shows the beat count followed by *ketuk*. Other meters use a fraction. Key and time changes start new readings at their score positions. In minor the default tonic is 6, with 1 on the relative major. See [Seni Budaya XI, Tangga Nada Minor](https://repository.bbg.ac.id/bitstream/1876/1/Senbud_Sm1_Kelas_XI_BS_press.pdf#page=61), [Jianpu key and time signatures](https://en.wikipedia.org/wiki/Numbered_musical_notation#Accidentals_and_key_signature) and the French source above. Jianpu can also name the minor tonic as 6 in the header. Here the default heading keeps the equivalent 1.
+For a quarter meter, notasi angka shows the beat count followed by *ketuk*. Other meters use a fraction. The opening key and meter form one heading above the first system, at its left, as in *Kidung Jemaat*, so the first digit starts the bar. In a score of several numbered staves only the top one prints a heading that the others share. Key and time changes start new readings at their score positions. In minor the default tonic is 6, with 1 on the relative major. See [Seni Budaya XI, Tangga Nada Minor](https://repository.bbg.ac.id/bitstream/1876/1/Senbud_Sm1_Kelas_XI_BS_press.pdf#page=61), [Jianpu key and time signatures](https://en.wikipedia.org/wiki/Numbered_musical_notation#Accidentals_and_key_signature) and the French source above. Jianpu can also name the minor tonic as 6 in the header. Here the default heading keeps the equivalent 1.
 
 ![Changes of key and meter](../pkg/layout/tests/numbered/changes.svg)
 
