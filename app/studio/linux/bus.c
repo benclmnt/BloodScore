@@ -35,6 +35,13 @@ static int auth(int fd, const char *line, const char *expected) {
     return 0;
 }
 
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 int32_t studio_bus_open(uint64_t print) {
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     socklen_t length = sizeof addr;
@@ -42,11 +49,24 @@ int32_t studio_bus_open(uint64_t print) {
     int abstract = path && !strncmp(path, "unix:abstract=", 14);
     if (abstract || (path && !strncmp(path, "unix:path=", 10))) {
         path += abstract ? 14 : 10;
-        size_t n = strcspn(path, ",;");
-        if (!n || n >= sizeof addr.sun_path) return -1;
+        size_t n = 0;
+        char *name = addr.sun_path + (abstract ? 1 : 0);
+        while (*path && *path != ',' && *path != ';') {
+            if (n >= sizeof addr.sun_path - 1) return -1;
+            char c = *path++;
+            if (c == '%') {
+                int hi = hex_digit(*path++);
+                if (hi < 0) return -1;
+                int lo = hex_digit(*path++);
+                if (lo < 0) return -1;
+                c = (char)(hi * 16 + lo);
+                if (!c) return -1;
+            }
+            name[n++] = c;
+        }
+        if (!n) return -1;
         // The leading NUL selects the abstract namespace. Trailing padding
         // would become part of the socket name, unlike a filesystem path.
-        memcpy(addr.sun_path + (abstract ? 1 : 0), path, n);
         if (abstract) length = offsetof(struct sockaddr_un, sun_path) + 1 + n;
     } else {
         const char *dir = getenv("XDG_RUNTIME_DIR");
