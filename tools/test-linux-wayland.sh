@@ -60,9 +60,14 @@ printf %s 'Étude' > "$work/input"
 wl-copy --foreground --type 'text/plain;charset=utf-8' < "$work/input" &
 pids+=("$!")
 sleep .5
-timeout 10 wtype -M ctrl -k a -s 300 -k t -m ctrl -s 800 -M ctrl -k v -m ctrl \
+# On a headless seat wtype creates the first keyboard. Allow Studio to
+# receive wl_keyboard.enter even when software rendering slows the first frames.
+timeout 10 wtype -s 1500 -M ctrl -k a -s 300 -k t -m ctrl -s 800 -M ctrl -k v -m ctrl \
   -s 500 -k x -s 500 -M ctrl -k a -s 300 -k c -m ctrl
-sleep .5
-timeout 3 wl-paste --no-newline > "$work/output"
+for ((i=0; i<30; i++)); do
+  sleep .1
+  timeout 3 wl-paste --no-newline > "$work/output"
+  if printf %s 'Étudex' | cmp -s - "$work/output"; then break; fi
+done
 printf %s 'Étudex' | cmp - "$work/output"
 echo 'Wayland clipboard passed UTF-8 paste, editing and copy'
