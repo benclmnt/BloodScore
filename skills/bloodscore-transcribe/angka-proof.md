@@ -121,6 +121,14 @@ A bare `?` defers that bar's lyrics. Keep every visible note and rest after the 
 
 When the checker gives two possible counts, the smaller one assumes a tie and the larger one assumes a new attack. Look at the first column in every verse. A blank can mean a skip, a hold or a tied note. If the verse counts disagree, compare the printed rows vertically and check where each syllable begins. Even unanimous counts cannot prove a tie. Verify the arc in a clearer photo and check the entire draft again.
 
+## Matching a close-up
+
+Ask for a new photo from a different angle, not an enlargement of the washed-out area. Name the passage by its visible words. Ask for the digits, the lyrics below them and at least one clear barline and neighboring word already visible in the first shot. For a missing heading include the pickup. For a line ending include the page margin above the last digit.
+
+Match the overlap before filling any gap. Use both a musical landmark and a word, not the location in the frame. For example, two lines can end with the same *ma* under a slurred pair of 3 and 7. Look for the credit above the first line or the double bar below the second. Read the octave dots, punctuation and breath on each line independently. If you can't tell which line the close-up shows, leave the flags in place.
+
+If a line starts or ends outside the new photo, go back to the wide shot to finish the beat and word. Check the entire bar again. Don't infer a pickup, a repeat boundary or the end of a slur from the edge of the close-up.
+
 ## Syllables and word joins
 
 Check each verse independently. A slurred syllable sits under the first digit. A centered hyphen means the word continues. A long gap may have several. Count the syllables, not the hyphens. A whole word can have a blank space below the rest of the arc. BloodScore prints no baseline extenders on numbered staves. For a source that uses them, follow each line to the last held digit. Without a slur, `Pa-_ gi` holds **Pa** through the next attack and joins it to **gi**. Use the expanded chart to tell holds from skips. Flag a doubtful reading with `w1?:`. Count the pickup as bar 1.
@@ -143,6 +151,8 @@ On a page with several aligned verses, read the final column of each bar vertica
 When two rows end with the same word, cover the first row and read the second from its beginning again. For instance, `Da-un se-juk` and `Pa-gi se-juk` have identical slot counts and endings. Check the letters under the first two attacks separately. A tie from the preceding bar can shift both starts one column to the right.
 
 Follow a divided word across a barline one verse at a time. In `| 1 2 3 4~ | 4 5 6 7 |` the second 4 has no lyric slot. For a syllable `Pa-` on the first 4, check whether `gi` sits under 5 or 6. If the line from `Pa-` reaches 5 and `gi` sits under 6, start the new lyric row with `_ gi`. On pages that omit extenders, a blank under 5 alone cannot distinguish `_ gi` from `* gi`. Flag the row if the phrasing is unclear. Check the pickup too. A word can cross the first barline in only one of the two verses.
+
+A sharper image cannot settle a distinction the page doesn't print. For example, in `| … 3~ | 3 4 [7_[47]] 0 |` the first 3 after the barline continues the tie. If the 4 has no syllable and *Da* starts under the low 7, `w1: _ Da-un la` and `w1: * Da-un la` can produce identical pages. Keep `w1?:` and ask whether the singer holds the preceding syllable on 4 or skips that note. Two verses with identical blank columns can have different answers.
 
 Check the position of short rests inside each beat. In `| 4 [60] [06] |` after a tie into 4, both 6s take syllable slots. The first falls on beat two, the second halfway through beat three. If the singer skips the first 6 and sings only on the last 6, write `* Pun` for the word *Pun*. Neither zero needs a skip.
 

@@ -67,6 +67,18 @@ For the glare pages, freeze both readings from the original shots before opening
 
 To test a reflection over the heading, use a fresh full-sheet trial and prepare the first exposure before looking at any pages. For example, run `out/paper/angkacamera --sheet heading out/paper/print/angka-glare-1.png > out/heading.jpg`. Read only `out/heading.jpg` until both drafts are frozen. Then use `out/paper/photos/angka-glare.jpg` as the second exposure. The two views share the same tilt. Check both the pickup and the first word of each stanza when the light moves.
 
+### Close-up retakes
+
+To practice [matching a partial view](angka-proof.md#matching-a-close-up), use the same full-size print for both shots. For example, after a `--pdf-sheet` trial in `out/paper`, use the following pair **instead of** the usual glare shot and retake:
+
+```sh
+page=out/paper/print/angka-glare-1.png
+out/paper/angkacamera --sheet return "$page" > out/wide.jpg
+out/paper/angkacamera --detail return "$page" > out/close.jpg
+```
+
+Use the same profile twice: `heading` for the key, `glare` for the middle of a line or `return` for the right margin. The second exposure zooms in on the reflection from the opposite angle with the light moved away. Freeze both wide-shot readings before opening the close-up. Score the combined reading separately. Even if the combined draft reproduces both JPEGs, count a wrong hold or skip as a difference from the key.
+
 ## Physical photos
 
 Use an original exercise such as `ritme.angka` in [the fixture directory](../../pkg/angka/tests/). Render the PDF, print it and take a straight, well-lit photo and separate shots with glare, page curvature and small print. Use a different unfamiliar page for each condition so a clean reading cannot supply missing marks in the hard photos. Keep the same camera distance for the small-print test and print that page at half size. Include all four page edges and leave the original photo untouched.
