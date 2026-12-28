@@ -251,10 +251,12 @@ voice must gain one mark and all copies must share a new link.
 
 ## Checking rendered results
 
-Two regression instructions use the freshly reopened MSCZ from the archive
+These regression instructions use the freshly reopened MSCZ from the archive
 check. The expectations live in the script so a mistake during import
 cannot also change the expected result.
 
+* `case proof-braille >/l%%#d4` checks that the treble clef, two sharps and
+  common meter survive a line break in Braille export.
 * `case proof-lyrics Day by day now` sets verse one on a single bar of
   numbered notes. Each word in the lyric chart must match the input and
   its digit, accidental and octave marks must match the engraved note.
