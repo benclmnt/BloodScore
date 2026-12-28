@@ -154,7 +154,8 @@ uint64_t studio_print(const uint8_t *pdf, uint64_t len, const uint8_t *title, ui
     CloseHandle(file);
     SHELLEXECUTEINFOW launch = { .cbSize = sizeof launch, .hwnd = studio_window, .lpVerb = L"print",
         .lpFile = job->path, .fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI, .nShow = SW_HIDE };
-    if (!ok || bytes != len || !ShellExecuteExW(&launch)) { finish_print(job); return 0; }
+    if (!ok || bytes != len) { finish_print(job); return 0; }
+    if (!ShellExecuteExW(&launch)) { finish_print(job); return 2; }
     job->process = launch.hProcess;
     HANDLE thread = CreateThread(NULL, 0, finish_print, job, 0, NULL);
     if (thread) CloseHandle(thread); else finish_print(job);
