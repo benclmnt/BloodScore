@@ -63,6 +63,12 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
             "blood run edittest.main -- --replay repro.edit score.mscx\n")
         return edit_finding(self.case)
 
+    def test_every_regression_script_is_in_the_batch(self):
+        root = batch.HERE / "regress"
+        rows = (root / "cases").read_text().splitlines()
+        scripts = {line.split()[0] for line in rows if line.strip() and not line.startswith("#")}
+        self.assertEqual(scripts, {path.name for path in root.glob("*.edit")})
+
     def test_cross_bar_figures_end_at_the_next_attack_in_either_voice(self):
         from xml.etree import ElementTree
         steps = {"whole": 8, "half": 4, "quarter": 2, "eighth": 1}
