@@ -123,6 +123,19 @@ For a return to a sign rather than the beginning, run `pkg/angka/tests/camera.sh
 
 To cover the return instructions with glare, run `out/route/angkacamera --sheet return out/route/print/angka-glare-1.png > out/return.jpg` before looking at the page. Use only this shot until both readings are frozen. Then combine it with `out/route/retakes/angka-glare.jpg`. Reread the entire affected bars, even the beats outside the reflection. For example, in `[1^(2^] 5)` look for the two dots under the shared line before following the slur from 2 to 5.
 
+### Lyric hyphens
+
+Repeat the `low-one` half-size procedure with `6485132 joins` and `shake` instead of `small` for both shots. Every lyric row has the same four syllables. Record the [word joins](angka-proof.md#syllables-and-word-joins) in each of the three gaps separately. Don't count a jianpu dash on the digit row as a lyric hyphen.
+
+For this seed, compare all three gaps in bar 1, centering each crop between verses:
+
+```sh
+out/low/angkacamera --pair out/low/wide/angka-clean.jpg out/low/close/angka-clean.jpg \
+    451,653 183,758 518,652 358,766 575,651 509,774 > out/gaps.png
+```
+
+The first gap has a hyphen in the lower row only, the second in the upper row only and the third in both. That gives `1 w1:1,2-3-4 w2:1-2,3-4`. The lower hyphen in the last gap is easy to miss even though it's darker than the upper one. For grading, use a fresh seed. Freeze the wide, enlarged and close-up scans separately before comparing with `proof.sh --positions` on the keys. Report exact rows out of 96 and gaps out of 288, not whole bars. The trial checks that the position scan recovers the original joins and that the lyric lines survive MusicXML export and import.
+
 ### Isolated lines
 
 To distinguish a single short line from the foot of a 4 just before a beamed pair, repeat the `low-one` half-size procedure above with `3951784 short-lines` and `shake` instead of `small` in both shots. Each bar trades an eighth between the second and third digits without changing the pitches, meter or lyric slots. The trial checks onsets, spelling, durations and syllables through the same exports as `syncopation`.

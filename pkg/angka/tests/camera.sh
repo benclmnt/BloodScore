@@ -22,11 +22,12 @@ ones='high-one|low-one'
 sections="split|$ones"
 pairs='low-pairs|high-fours'
 triple="$sections|$pairs"
-singles="pickup|$triple|sparse-stops|short-lines"
+extra_four='sparse-stops|joins'
+singles="pickup|$triple|$extra_four|short-lines"
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
 deck_four='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$deck_four"
-four_attacks="$deck_four|$pairs|sparse-stops"
+four_attacks="$deck_four|$pairs|$extra_four"
 rhythms='syncopation|short-rests|short-lines'
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
@@ -274,18 +275,25 @@ exercise() {
         if (j<=4 && (profile=="endings" || profile=="sparse-stops")) stop=ending()
         if (j<=4) print "w2: " phrases[k+1-v] stop
     }
+    # Identical vocal syllables in both rows. Only the three printed
+    # gaps vary, independently even when the baselines are close.
+    function joins(    row,i) {
+        row="La"
+        for (i=1; i<=3; i++) row=row (pick("1 2")==1 ? "-" : " ") "la"
+        return row
+    }
     # Four attacks. Compare almost identical verses, vary which two
     # words share a note, or vary written stops independently of breaths.
     function four_attacks(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p,stops,echoes) {
         stops=(profile=="punctuation")
-        echoes=(!stops && profile!="elisions")
+        echoes=(!stops && profile!="elisions" && profile!="joins")
         if (echoes) n=split("A-wan la-lu|A-ngin la-lu|Bu-lan te-rang|Ja-lan te-rang|" \
             "Bu-mi da-mai|Ka-mi da-mai|Ha-ri i-ni|Ha-ti i-ni|" \
             "Ku ber-nya-nyi|Kau ber-nya-nyi|Di ta-man-ku|Di ta-nah-ku",phrases,/[|]/)
         else if (stops) n=split("Pa-gi ti-ba|T\047lah ke-ma-ri|T\047lah ku-li-hat|Ku-de-ngar pun|" \
             "A-wan la-lu|T\047lah ber-si-nar|S\047la-lu ri-ang|Di si-ni pun|" \
             "A-ngin la-lu|S\047la-lu da-tang|Bu-nga me-kar|Da-un ja-tuh",phrases,/[|]/)
-        else n=split("Di pa-gi i-ni|Di ta-man i-ni|Ku li-hat a-wan|Ku de-ngar ki-cau|" \
+        else if (profile=="elisions") n=split("Di pa-gi i-ni|Di ta-man i-ni|Ku li-hat a-wan|Ku de-ngar ki-cau|" \
             "Bu-rung pun tu-run|Da-un pun ja-tuh|A-wan pun la-lu|Pa-gi pun ti-ba|" \
             "Ku dan kau ri-ang|Kau dan a-ku pun|Di si-ni ku pun|Ku sam-but pa-gi",phrases,/[|]/)
         indices=" "
@@ -302,6 +310,10 @@ exercise() {
             if (stops && pick("1 2")==1) sub(/]*$/, "\047&", row)
             print "| " row " |"
             for (v=1; v<=(j<=4 ? 2 : 1); v++) {
+                if (profile=="joins") {
+                    print "w" v ": " joins()
+                    continue
+                }
                 words=phrase()
                 if (stops) {
                     print "w" v ": " words pick(", . ! ?")
@@ -737,6 +749,14 @@ for condition in clean glare curved small; do
                 "$bin" -o "$base.musicxml" "$input"
                 if [[ $profile == two-slurs ]]; then
                     test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12
+                elif [[ $profile == joins ]]; then
+                    # Every column starts the same syllable. The proof
+                    # must recover the original gaps, not just the count.
+                    grep '^w' "$source" > "$base.joins"
+                    pkg/angka/tests/proof.sh --positions "$input" |
+                        awk '{ for (i=2; i<=NF; i++) print $i }' |
+                        sed -E 's/:1([,-])2([,-])3([,-])4$/: La\1la\2la\3la/; s/,/ /g' |
+                        diff -u "$base.joins" -
                 elif [[ $profile =~ ^($ones|$pairs|$rhythms)$ ]]; then
                     # Compare the spelled pitches and their syllables
                     # through MusicXML, which has no numbered display.

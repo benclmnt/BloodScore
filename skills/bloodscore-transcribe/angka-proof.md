@@ -217,6 +217,8 @@ pkg/angka/tests/proof.sh --positions hymn.angka > draft.positions
 diff -u photo.positions draft.positions
 ```
 
+Check the **gaps** between printed syllables too. In `Ku-de-ngar pun!` above `T'lah ku-li-hat,`, the first gap has a hyphen only in verse 1, the second in both verses and the last only in verse 2. Scan each gap vertically, then read along each baseline. A missing hyphen in `ku li-hat` leaves all four starts correct but changes `1,2-3-4` to `1,2,3-4`. Don't normalize the spelling from memory. On a shaky photo a hyphen can shrink to a faint dot. [Compare both rows with a steady close-up](angka-trials.md#lyric-hyphens).
+
 When a verse holds only **some** slurred pairs, use one slot per attack. Under `| [(12)] 3 (4 5) |`, `w1: A-_ wan la-lu` holds the first pair (`1-3,4-5`), while `w2: Da-un ja-tuh _` holds the last (`1-2,3-4`). Both have four syllables. Without `_` the row fits neither three groups nor five attacks. Check which **end** of a slur has no new syllable in each row. A hyphen under a digit isn't a new syllable. Don't copy the first verse's hold into the second just because the slurs are the same.
 
 For two words on one note, look for the center of the **whole group** under a digit. Compare `Kau~dan a-ku pun` (`1~1,2-3,4`) with `Kau dan~a-ku pun` (`1,2~2-3,4`). In the first, *Kau dan* sits under digit 1. In the second, *dan a* sits under digit 2. Both readings put the hyphen between digits 2 and 3 and print identical words on a lyrics-only slide. Check the numbered proof instead. A literal `\~` prints a tilde, not a space.
