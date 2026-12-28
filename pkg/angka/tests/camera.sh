@@ -27,6 +27,7 @@ deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octa
 deck_four='echoes|endings|elisions|punctuation'
 profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$deck_four"
 four_attacks="$deck_four|$pairs|sparse-stops"
+rhythms='syncopation|short-rests'
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^($decks|$profiles|$singles)$ ]]; then
@@ -715,28 +716,37 @@ for condition in clean glare curved small; do
         if [[ -z $drafts ]]; then
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile =~ ^($four_attacks|two-slurs|$sections)$ ]]; then
+            elif [[ $profile =~ ^($four_attacks|two-slurs|$sections|$rhythms)$ ]]; then
                 # Check words and placement on readback. For two slurs,
                 # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"
                 if [[ $profile == two-slurs ]]; then
                     test "$(grep -c '<extend/>' "$base.musicxml")" -eq 12
-                elif [[ $profile =~ ^($ones|$pairs)$ ]]; then
+                elif [[ $profile =~ ^($ones|$pairs|$rhythms)$ ]]; then
                     # Compare the spelled pitches and their syllables
                     # through MusicXML, which has no numbered display.
                     sed 's/ bloodscoreNumbered="angka"//' "$base.mscx" > "$base-staff.mscx"
                     "$bin" --lyrics-check "$base-staff.mscx" > "$base-staff.chart"
                     "$bin" --lyrics-check "$base.musicxml" | diff -u "$base-staff.chart" -
-                    # A lost line changes the length of a short bar but
-                    # not the lyrics. Include the very last note, whose
-                    # duration cannot be checked from successive onsets.
+                    # Onsets alone check neither the last duration nor
+                    # which side of a short line is silent. Check both
+                    # playback length and the written type and dot.
                     pkg/angka/tests/proof.sh --rhythm jianpu "$input" > "$base.rhythm"
                     awk -F '[<>]' '
                         /<measure / { row=++bar }
                         /<divisions>/ { quarter=$3 }
-                        /<duration>/ {
-                            if (!quarter || ($3!=quarter && 2*$3!=quarter)) exit 1
-                            row=row ($3==quarter ? " x" : " x1")
+                        /<note[ >]/ { mark="x"; length16=dots=0; type="" }
+                        /<rest[ \/>]/ { mark="r" }
+                        /<duration>/ { if (!quarter) exit 1; length16=4*$3/quarter }
+                        /<type>/ { type=$3 }
+                        /<dot[ \/>]/ { dots++ }
+                        /<\/note>/ {
+                            if (type=="half" && !dots && length16==8 && mark=="x") suffix=" -"
+                            else if (type=="quarter" && !dots && length16==4) suffix=""
+                            else if (type=="eighth" && dots<=1 && length16==2+dots) suffix=(dots ? "1." : "1")
+                            else if (type=="16th" && !dots && length16==1) suffix="2"
+                            else exit 1
+                            row=row " " mark suffix
                         }
                         /<\/measure>/ { print row }' "$base.musicxml" | diff -u "$base.rhythm" -
                 fi
@@ -773,12 +783,16 @@ for condition in clean glare curved small; do
         "$bin" --lyrics-check "$source" > "$base.chart"
         "$bin" --lyrics-check "$base-print.mscx" > "$base-print.chart"
         cmp "$base.chart" "$base-print.chart"
-        if [[ -z $drafts && ( $profile == syncopation || $profile == short-rests ) ]]; then
+        # Automatic wraps depend on the typeface, size and notation.
+        # Record the actual print, not the default layout of the key.
+        "$bin" -o "$base.mpos" "$base-print.mscx"
+        awk -v scan=systems -f pkg/angka/tests/mpos.awk "$input" "$base.mpos" > "$base.systems"
+        if [[ -z $drafts && $profile =~ ^($rhythms)$ ]]; then
             # The chart is identical for every rhythm on these four
             # pitches. Check every onset (including rests) against the
             # proof scan in sixteenths (125 ms at the default tempo).
             "$bin" -o "$base.spos" "$base-print.mscx"
-            pkg/angka/tests/proof.sh --rhythm jianpu "$input" | awk '
+            awk '
             BEGIN { len["x"]=4; len["x1"]=2; len["x1."]=3; len["x2"]=1; len["-"]=4 }
             {
                 for (i=2; i<=NF; i++) {
@@ -788,7 +802,7 @@ for condition in clean glare curved small; do
                     at+=len[$i]
                 }
                 if (at!=16*NR) exit 1
-            }' > "$base.onsets"
+            }' "$base.rhythm" > "$base.onsets"
             awk -F'"' '/<event elid=/ {print $4}' "$base.spos" | diff -u "$base.onsets" -
         fi
         "$bin" -o "$base.pdf" "$base-print.mscx"

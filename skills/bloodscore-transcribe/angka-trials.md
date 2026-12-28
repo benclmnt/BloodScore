@@ -61,9 +61,9 @@ For a harder control, use a fresh seed and replace `small` with `shake` in both 
 
 To practice deciding whether the refrain can stand alone, run `pkg/angka/tests/camera.sh --pdf-sheet out/cuts 9362517 refrain` with a fresh seed. Write down the route and which bars you would show on a refrain slide before exporting. Compare with `proof.sh --route` on each complete reading. If the closing repeat sends the singer back into the verse, `--hymn slides --order R` must refuse the cut. Verify both repeat signs in `--hymn hymnal` instead. On the remaining pages check the dots and first sung syllable of the repeat on the slide itself.
 
-For rhythms that all pass the same lyric check, run `pkg/angka/tests/camera.sh --pdf-sheet out/offbeat 5281731 syncopation` with a fresh seed. Each bar has four attacks. Hide the words and [trace the lines and dots](angka-proof.md#duration-lines-and-continuations). In particular, distinguish `[[45].] 3` from `[4[.5]] 3` and `[45] [.3]`. Check the two ends of the line even when glare leaves both digits readable. The trial checks the attack times in the print score against `proof.sh --rhythm jianpu` for both notations. Use the style on the photo for your own scan.
+For rhythms that all pass the same lyric check, run `pkg/angka/tests/camera.sh --pdf-sheet out/offbeat 5281731 syncopation` with a fresh seed. Each bar has four attacks. Hide the words and [trace the lines and dots](angka-proof.md#duration-lines-and-continuations). In particular, distinguish `[[45].] 3` from `[4[.5]] 3` and `[45] [.3]`. Check the two ends of the line even when glare leaves both digits readable. For both this exercise and `short-rests`, the trial checks every onset in the print score and every note or rest in MusicXML (duration, written type and dot) against `proof.sh --rhythm jianpu`. Use the style on the photo for your own scan.
 
-For silence within a beat, run `pkg/angka/tests/camera.sh --pdf-sheet out/rests 6285137 short-rests` with a fresh seed. Each bar has four sung notes and two short rests. Write down which beats contain zeros, then check whether each rest lasts one, two or three sixteenths. [Check adjacent zeros](angka-proof.md#duration-lines-and-continuations) separately. The trial compares every note and rest onset with the playback positions of the print score.
+For silence within a beat, run `pkg/angka/tests/camera.sh --pdf-sheet out/rests 6285137 short-rests` with a fresh seed. Each bar has four sung notes and two short rests. Write down which beats contain zeros, then check whether each rest lasts one, two or three sixteenths. [Check adjacent zeros](angka-proof.md#duration-lines-and-continuations) separately.
 
 Use `pkg/angka/tests/camera.sh out/long 827306 sustain` to practice long notes in 4/4. Each page includes a tie through an entire bar, a different tie ending partway through a bar and four beats of silence.
 
@@ -159,7 +159,16 @@ out/front/angkacamera --duplex curved "out/front/print/$name-1.png" \
     "out/back/print/$name-1.png" > out/thin.jpg
 ```
 
-Read only `out/thin.jpg` until the first and reviewed drafts are frozen. Check the [octave dots](angka-proof.md#digits-and-octave-dots) and [breaths](angka-proof.md#repeats-and-returns) separately. Review with a proof **without** the reverse print. Use `out/front/photos/jianpu-curved.jpg` for a second shot with no show-through. For glare, use `out/front/retakes/jianpu-glare.jpg` instead so the light moves too. Grade against the front only. For a fresh trial change the seeds and use the same profile on both sides.
+Read only `out/thin.jpg` until the first and reviewed drafts are frozen. Check the [octave dots](angka-proof.md#digits-and-octave-dots) and [breaths](angka-proof.md#repeats-and-returns) separately. Review with a proof **without** the reverse print. Use `out/front/photos/jianpu-curved.jpg` for a second shot with no show-through. For glare, use `out/front/retakes/jianpu-glare.jpg` instead so the light moves too. Grade against the front only. For a fresh trial change both seeds and keep the print dimensions the same.
+
+To practice [short rests](angka-proof.md#duration-lines-and-continuations), repeat the example above with `9486217 short-rests` in front and `5317894 syncopation` on the reverse. Compare the zeros in bars 4 and 7:
+
+```sh
+out/front/angkacamera --pair out/thin.jpg out/front/photos/jianpu-curved.jpg \
+    945,456 945,456 675,562 675,562 > out/zeros.png
+```
+
+In the first pair the faint second line under 2 disappears on the retake. The zero has no dot on its right: `[02]`, not `[0[.2]]`. In the second pair (bar 7), the dot **above** the zero disappears, but the dot to its **right** remains. Trace the second underline back to the low 7. Neither correction changes the words.
 
 To isolate the last syllable and its stop, compare half-size print with a closer shot taken with an opaque sheet behind the page:
 
@@ -184,6 +193,8 @@ pkg/angka/tests/camera.sh out/proofs --readings out/drafts
 ```
 
 Compare `out/proofs/photos/` with the original shots. This uses only the drafts and the filenames. Matching pictures can still hide different readings under glare. Freeze the reviews and list uncertain bars before grading.
+
+Check the line endings you recorded from the photo against `out/proofs/print/NAME.systems` from **your draft**. This counts the bars on the actual restyled print. For example, with `9486217 short-rests` the jianpu glare sheet ends its lines at `4 8`, while `proof.sh --systems` on the same text in default angka layout gives `2 4 6 8`. Check the left margin for the first bar number of the next line before adding a `Break`. Copy the meter as printed: `4/4` on a jianpu page, not `4 ketuk`. The two headers can replay to identical photos. Keep the original `print/` closed until grading.
 
 To test for differences even a perfect picture cannot resolve, run `pkg/angka/tests/proof.sh --blanks out/drafts/angka-clean.angka` on each complete reading. Record the [blank columns](angka-proof.md#blank-lyric-columns) before opening the keys. Count disputed bars as unverified, even if the proposed choices turn out to be right. For a separate diagnostic, compare the proposed choices to `--blanks` on the key after grading. Never count a matching photo as confirmation of a hold or a skip.
 

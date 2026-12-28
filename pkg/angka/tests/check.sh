@@ -667,6 +667,15 @@ test "$("$proof" --route "$tmp/start.angka")" = '1 2 3 1 2 4'
 test "$("$proof" --systems "$tmp/signs.angka")" = '3 4'
 sed '/^Break$/d' "$tmp/signs.angka" > "$tmp/joined.angka"
 test "$("$proof" --systems "$tmp/joined.angka")" = '4'
+# Camera proofs use the layout of the print. The same written bars
+# can wrap differently there, but a missing box invalidates the scan.
+"$bin" -o "$tmp/print.mpos" "$tmp/signs.angka"
+scan_mpos=(awk -v scan=systems -f "$root/pkg/angka/tests/mpos.awk" "$tmp/joined.angka")
+test "$("${scan_mpos[@]}" "$tmp/print.mpos")" = '3 4'
+sed '/<element id="3"/d' "$tmp/print.mpos" > "$tmp/short.mpos"
+if "${scan_mpos[@]}" "$tmp/short.mpos" > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
+test ! -s "$tmp/report"
+grep -Fq 'cannot match systems to written bars' "$tmp/diagnostic"
 test "$("$proof" --systems "$tmp/pulang.angka")" = '4 8 12 16'
 test "$("$proof" --systems "$tmp/pagi.angka")" = '3 6'
 for scan in route systems; do

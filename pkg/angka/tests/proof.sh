@@ -187,30 +187,8 @@ if [[ -n $scan ]]; then
         exit
     fi
     if [[ $scan == route || $scan == systems ]]; then
-        # The boxes follow the written order, the events the playing
-        # order. Both use zero-based IDs, including any pickup.
         "$bin" -o "$tmp/play.mpos" "$tmp/draft.angka"
-        awk -F'"' -v scan="$scan" '
-        NR == FNR { if (/^[|]/) bars++; next }
-        /<element id=/ {
-            if ($2 != boxes+0 || $6 == "" || $12 == "") bad = 1
-            # The y coordinate alone can repeat across a page turn.
-            if (boxes && ($6 != y || $12 != page)) ends = ends boxes " "
-            y = $6; page = $12
-            boxes++
-        }
-        scan == "route" && /<event elid=/ {
-            if ($2 !~ /^[0-9]+$/ || $2 >= bars) bad = 1
-            order = order (order ? " " : "") ($2 + 1)
-        }
-        END {
-            if (bad || !bars || boxes != bars || (scan == "route" && !order)) {
-                print "cannot match " scan " to written bars" > "/dev/stderr"
-                exit 2
-            }
-            if (scan == "systems") print ends boxes
-            else print order
-        }' "$tmp/draft.angka" "$tmp/play.mpos"
+        awk -v scan="$scan" -f "$root/pkg/angka/tests/mpos.awk" "$tmp/draft.angka" "$tmp/play.mpos"
         exit
     fi
     if [[ $scan == angka || $scan == jianpu ]]; then
