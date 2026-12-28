@@ -19,7 +19,18 @@ diff -u photo.marks draft.marks
 
 Recheck each difference against the source. A matching scan still leaves the duration lines, arcs and words to check in the full proof. Keep any unresolved marks flagged in the draft.
 
-Check the alteration on **each** copy of a digit. In `.angka` a stroke changes only its own digit. For `[1^[4/4]]`, trace the rising stroke below the first 4 and check whether another stroke extends below the second. For `[5\5]`, compare the second 5 with a plain 5 elsewhere on the page before adding any stroke. For a possible low 6, look for white space between the bottom of the loop and a separate dot.
+Check the alteration on **each** copy of a digit. In `.angka` a stroke changes only its own digit. For `[1^[4/4]]`, trace the rising stroke below the first 4 and check whether another stroke extends below the second. For `[5\5]`, compare the second 5 with a plain 5 elsewhere on the page before adding any stroke. For a possible low 6, look for white space between the bottom of the loop and a separate dot. [Compare all the 6s](#comparing-small-marks) in reading order, including the first digit after each barline. In `6_ 2^ 5 [60']` it's easy to notice the high 2 and read both 6s alike.
+
+### Comparing small marks
+
+To see several marks from **one photo** at the same scale, choose their centers in pixels from the top left of the original image. From the repository root, for example:
+
+```sh
+blood build --frozen angkacamera.main -o out/angkacamera
+out/angkacamera --compare photo.jpg 891,365 526,481 318,609 315,704 634,700 943,693 > marks.png
+```
+
+Replace the coordinates with yours. Each pair gives one 56 × 40 pixel crop, enlarged six times without smoothing, in rows of four from left to right. Supply one to twelve pairs. If any crop would run off the edge, move its center inward. Use a fresh output path. The tool reads only the image, not the draft or key. It can't recover detail lost in the photo.
 
 In small jianpu print a sharp can blur into a flat. Check the prefix against a clear example of each on the same page. If the diagonal or prefix disappears into the pixels, flag the beat and request a closer photo that includes the barline and words. Enlarging the original JPEG won't recover missing detail.
 
@@ -207,7 +218,7 @@ Check punctuation separately after a retake, even on words you could read in the
 
 For a separate scan, record the punctuation on the photo by bar, verse and written digit (including zeros and tied digits in the count). For example, *A-wan la-lu.* above *T'lah ke-ma-ri,* in bar 2 gives `2 w1: 4:. w2: 1:' 4:,`. Compare your list with `pkg/angka/tests/proof.sh --punctuation hymn.angka` on a complete draft. A bare bar number means no marks found. The scan includes common stops, quotes and escaped lyric symbols, not syllable joins or breaths. Check the words and any unusual symbols directly against the photo.
 
-When the stops look alike, compare both rows in the same crop. Check the tail below the second row against the dot in the first. On small print, a stray pixel below a period can look like a comma even at high zoom. Ask for a closer shot before clearing the flag.
+When the stops look alike, [compare crops](#comparing-small-marks) of the last syllable in several bars. Center between the two verses if both fit. After *rang*, check how far the mark drops toward the bottom of the **g**. A comma can look like a period in both verses on a curved page. On small print, a stray pixel below a period can look like a comma even at high zoom. Ask for a closer shot before clearing the flag. Check the **first** syllables again too: *Bu-mi da-mai,* and *Ka-mi da-mai.* can swap places even when the stops are right.
 
 A printed asterisk can sit against the preceding syllable or under a digit of its own. Write `la\* *` for a marked syllable followed by a blank attack and `la \*` for a separate printed star on the second attack. Keep escapes even in incomplete drafts. In `w1: La na\| |` only the last vertical line is a checkpoint.
 

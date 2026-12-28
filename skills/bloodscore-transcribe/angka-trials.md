@@ -43,6 +43,15 @@ For a [punctuation check](angka-proof.md#punctuation), run `pkg/angka/tests/came
 
 For two verses differing by just one syllable, run `pkg/angka/tests/camera.sh --pdf-sheet out/echoes 7832145 echoes` with a fresh seed. Count the short rest when numbering columns. On each retake, [record the syllables by digit](angka-proof.md#matching-a-close-up) before changing the draft. After filling the gaps compare with `proof.sh --syllables`. Swapping the verses in any of the first four bars still passes the lyric count, position and punctuation checks. In the refrain read each ending on its own. For a lyrics-only trial, freeze the scans before opening the keys and count exact rows out of twelve per page, including the printed stops and digit numbers.
 
+To isolate commas and periods, use `pkg/angka/tests/camera.sh --pdf-sheet out/ends 9162438 endings`. Each verse gets its own stop even when the final syllables are identical. For this seed, [compare the endings](angka-proof.md#comparing-small-marks) of all eight bars on the half-size angka page:
+
+```sh
+out/ends/angkacamera --compare out/ends/photos/angka-small.jpg \
+    585,650 789,645 574,702 788,698 555,757 802,752 571,808 782,805 > out/ends/stops.png
+```
+
+Check the four copies of *rang* in bars 3 and 4 separately. For grading, use a fresh seed and choose new centers from the photo. Keep the enlarged reading separate from the [closer shot](#close-up-retakes). Count exact bars and exact stops out of twelve per sheet. Compare octave dots on 6 and 7 independently of the words.
+
 Use `pkg/angka/tests/camera.sh --pdf-sheet out/arcs 638251 arcs` to practice distinguishing slurs from ties on identical digits. The first verse holds through a slur. Check the second verse independently, then flag any ambiguous arcs in the single-row refrain.
 
 To isolate the tie versus slur decision, run `pkg/angka/tests/camera.sh --pdf-sheet out/unison 3196184 unison` with a fresh seed. Each bar has one pair of identical eighths under one syllable. Either arc fits the rhythm and lyrics. Record the arc type as a **tentative** reading. Run `proof.sh --unison` on each complete draft and compare the endpoints with your independent scan. Grade tentative matches separately from verified bars. If the curve is your only clue, keep the beat flagged for confirmation. After grading, compare `--marks`, `--rhythm` and `--positions` against the key to see which errors remain even when all three checks agree.

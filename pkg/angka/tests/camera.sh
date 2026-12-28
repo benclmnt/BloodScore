@@ -17,7 +17,8 @@ drafts=
 # Keep the mixed deck stable for replay. Run targeted controls
 # separately so the other pages cannot supply the pattern.
 deck_profiles='2|3|4|sustain|hymnal|melisma|parallel|arcs|fine|phrases|coda|octaves'
-profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|elisions|two-slurs|short-rests|punctuation|echoes"
+four_attacks='echoes|endings|elisions|punctuation'
+profiles="$deck_profiles|unison|strokes|refrain|syncopation|fermatas|two-slurs|short-rests|$four_attacks"
 if [[ $# == 3 && $2 == --readings ]]; then
     drafts="$(cd "$3" && pwd)"
 elif [[ $# -lt 2 || $# -gt 3 || ! $2 =~ ^[1-9][0-9]{0,8}$ || ! ${3-4} =~ ^(mixed|$profiles)$ ]]; then
@@ -55,7 +56,7 @@ fi
 # host. Count attacks after joining the bars. A tie across a barline
 # takes a slot at its start and leaves the next bar's first column blank.
 exercise() {
-    awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" '
+    awk -v seed="$1" -v meter="$2" -v beats="$beats" -v profile="$profile" -v four="^($four_attacks)$" '
     function pick(values,   n,a) {
         seed = (16807 * seed) % 2147483647
         n = split(values,a," ")
@@ -162,15 +163,18 @@ exercise() {
         print "| " row " |"
         k=pick(indices)
         v=pick("0 1")
-        stop=pick(", . ! ?")
+        # In endings, compare the same final syllable on two baselines.
+        # A comma and a period fit the same space. Either can repeat.
+        stop=pick(profile=="endings" ? ", ." : ", . ! ?")
         print "w1: " phrases[k+v] stop
+        if (profile=="endings" && j<=4) stop=pick(", .")
         if (j<=4) print "w2: " phrases[k+1-v] stop
     }
     # Four attacks. Compare almost identical verses, vary which two
     # words share a note, or vary written stops independently of breaths.
     function four_attacks(    j,a,b,c,e,k,row,v,t,n,words,count,syllables,p,stops,echoes) {
         stops=(profile=="punctuation")
-        echoes=(profile=="echoes")
+        echoes=(profile=="echoes" || profile=="endings")
         if (echoes) n=split("A-wan la-lu|A-ngin la-lu|Bu-lan te-rang|Ja-lan te-rang|" \
             "Bu-mi da-mai|Ka-mi da-mai|Ha-ri i-ni|Ha-ti i-ni|" \
             "Ku ber-nya-nyi|Kau ber-nya-nyi|Di ta-man-ku|Di ta-nah-ku",phrases,/[|]/)
@@ -506,7 +510,7 @@ exercise() {
         }
         print ""
         if (profile==2 || profile=="refrain") { repeats(); exit }
-        if (profile~/^(echoes|elisions|punctuation)$/) { four_attacks(); exit }
+        if (profile~four) { four_attacks(); exit }
         if (profile!~/^([34]|sustain)$/) { hymnal(); exit }
         pickup=pick("1 2")
         pickupVerse=pick("1 2")
@@ -604,7 +608,7 @@ for condition in clean glare curved small; do
             cmp "$input" "$base.angka"
             if [[ $profile == coda ]]; then
                 test "$(pkg/angka/tests/proof.sh --route "$base.angka")" = '1 2 3 4 5 6 3 4 7 8'
-            elif [[ $profile == elisions || $profile == punctuation || $profile == echoes || $profile == two-slurs ]]; then
+            elif [[ $profile =~ ^($four_attacks)$ || $profile == two-slurs ]]; then
                 # Check words and placement on readback. For two slurs,
                 # check all twelve holds on export too.
                 "$bin" -o "$base.musicxml" "$input"
