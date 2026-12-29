@@ -680,31 +680,63 @@ test "retirement never sweeps additions or deletes a replacement after verificat
     }
 }
 
+/// Rehearse exactly what the signer does with the flat Windows build.
+/// All files come from this test workspace.
+priv fn probe_zip(v: Version, name: str) -> CheckedDownload
+    needs { std.sys.Fs } fails { std.sys.IoError, zip.Error, Rejection } {
+    let binary = std.sys.Fs.read("$name.exe")?
+    let archive = zip.Archive.new()
+    let list = std.bytes.Bytes.new()
+    list.push_u64_le(5)
+    let expanded: u64 = 0
+    for path in ["bscore.exe", "font", "register-windows.ps1", "studio.exe", "test-windows.ps1"] {
+        let resource = std.bytes.of_str(name)
+        let bytes = if path.ends_with(".exe") { binary.view_of() } else { resource.view_of() }
+        archive.put("BloodScore/$path", bytes, .Deflated)?
+        probe_file(mut list, path, 0, bytes)
+        expanded += bytes.len()
+    }
+    let flat = trial_download(.Windows, archive.to_bytes(), move list, expanded)?
+    let launcher = std.sys.Fs.read_regular_bounded_nofollow("launcher.exe", MAX_FILE)?
+    let pin = std.crypto.sha256(launcher)
+    let draft = flat.windows_draft(v, move launcher, pin)?
+    let seed = [17u8; 32]
+    let signature = std.crypto.ed25519_sign_bytes(seed, draft.message)
+    draft.seal(std.crypto.ed25519_public(seed), v, signature)?
+}
+
+/// ZIP has no POSIX execution bits. Only give these local probes
+/// permission to run after checking their complete signed installation.
+priv fn allow_probes(dir: str) needs { std.os.Libc, std.sys.Fs } fails { std.os.Errno, std.sys.IoError } {
+    if std.os.target() is .Windows { return }
+    for p in [Program.Studio, .Cli] {
+        let fd = std.sys.Fs.open(std.path.join(dir, p.windows_name()), .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.os.fchmod(fd.borrow().raw_fd(), 0o700)?
+    }
+}
+
 /// Use ordinary local executables with the Windows folder layout on
 /// each host. Neither the caller nor a forwarded argument picks a tree.
 test "stable launchers preserve file arguments, working directory and CLI output across recovery" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         let d = std.r#test.TempDir.with_prefix("entry")?
         defer d.close_quiet()
         let root = std.path.join(d.path(), "Études 测试")
-        std.sys.Fs.create_dir(root)?
-        let ids: Vec<Tree> = []
-        for name in ["old", "new"] {
-            let path = std.path.join(root, name)
-            std.sys.Fs.create_dir(path)?
-            for program in [Program.Studio, .Cli] {
-                let binary = std.sys.Fs.read("$name.exe")?
-                put_program(std.path.join(path, program.windows_name()), binary)?
-            }
-            std.sys.write_text(std.path.join(path, "font"), name)?
-            ids.push(Storage.Launchers.identify(path)?)
-        }
-        let (launcher, t) = launcher_pair(root, ids[0], ids[1])?
+        let key = std.crypto.ed25519_public([17u8; 32])
+        let v = example().version
+        let previous = Version { patch: 9, ..v }
+        let old = probe_zip(previous, "old")?.certified_windows(key, previous, .None)?
+        let tree = old.files.stage(d.path())?
+        std.sys.Fs.rename(std.path.join(d.path(), tree.name()), root)?
+        let launcher = Launcher { root: root.clone(), key }
+        let new = probe_zip(v, "new")?
+        let t = launcher.stage_version(new, v, [7u8; 32])?
+        assert t.previous == old.version_tree && t.selected()? == .Some(.Previous)
+        assert std.sys.Fs.read_text(std.path.join(root, "register-windows.ps1"))? == "old"
+        for path in [root.clone(), t.location(.Previous), t.location(.Candidate)] { allow_probes(path)? }
         let file = "Étude 1 乐曲.mscz"
         std.sys.write_text(std.path.join(d.path(), file), "untouched")?
-        for program in [Program.Studio, .Cli] {
-            put_program(std.path.join(root, program.windows_name()), std.sys.Fs.read("launcher.exe")?)?
-        }
         for step in 0..3 {
             if step == 1 {
                 t.prepare()?
@@ -729,5 +761,44 @@ test "stable launchers preserve file arguments, working directory and CLI output
             }
         }
         assert std.sys.Fs.read_text(std.path.join(d.path(), file))? == "untouched"
+    }
+}
+
+test "a changed launcher or an occupied candidate path blocks Windows staging without replacing files" {
+    provide { std.sys.Host, std.os.Libc } {
+        let d = std.r#test.TempDir.with_prefix("refused")?
+        defer d.close_quiet()
+        let key = std.crypto.ed25519_public([17u8; 32])
+        let v = example().version
+        let previous = Version { patch: 9, ..v }
+        let old = probe_zip(previous, "old")?.certified_windows(key, previous, .None)?
+        let tree = old.files.stage(d.path())?
+        let root = std.path.join(d.path(), tree.name())
+        let launcher = Launcher { root: root.clone(), key }
+        let new = probe_zip(v, "new")?
+        let id = new.certified_windows(key, v, .None)?.version_tree
+        let candidate = std.path.join(root, id.name())
+        let nonce = [8u8; 32]
+        let entry = std.path.join(root, "bscore.exe")
+        let original = std.sys.Fs.read(entry)?
+        std.sys.write_text(entry, "replacement")?
+        let wrong: Option<Switch> = try launcher.stage_version(new, v, nonce)
+        assert wrong.is_none() && !std.sys.Fs.exists(candidate)?
+        assert std.sys.Fs.read_text(entry)? == "replacement"
+        std.sys.Fs.write(entry, original)?
+        let proof = launcher.proof(id)
+        std.sys.write_text(proof, "unrelated")?
+        let stale: Option<Switch> = try launcher.stage_version(new, v, nonce)
+        assert stale.is_none() && !std.sys.Fs.exists(candidate)?
+        assert std.sys.Fs.read_text(proof)? == "unrelated"
+        std.sys.Fs.remove(proof)?
+        std.sys.Fs.create_dir(candidate)?
+        let score = std.path.join(candidate, "score.mscz")
+        std.sys.write_text(score, "keep")?
+        let occupied: Option<Switch> = try launcher.stage_version(new, v, nonce)
+        assert occupied.is_none() && !std.sys.Fs.exists(proof)?
+        assert std.sys.Fs.read_text(score)? == "keep"
+        assert read_record(std.path.join(root, "current"))? == old.version_tree.name()
+        let _ = launcher.resolve(.Studio)?
     }
 }

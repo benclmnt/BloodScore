@@ -33,8 +33,8 @@ Workspace {
 BLOOD
 # Build a standalone launcher for an offline ZIP rehearsal on this host.
 # The public key is fixed at build time. No signing seed enters this tree.
-if [[ $# != 0 ]]; then
-    printf 'namespace update\nconst LAUNCH_KEY: str = "%s"\n' "$2" >update/key.blood
+build_launcher() {
+    printf 'namespace update\nconst LAUNCH_KEY: str = "%s"\n' "$1" >update/key.blood
     cat >update/main.blood <<'BLOOD'
 namespace update
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
@@ -46,6 +46,9 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
 }
 BLOOD
     blood build --frozen update.main -o launcher.exe
+}
+if [[ $# != 0 ]]; then
+    build_launcher "$2"
     cp -n launcher.exe "$output"
     exit
 fi
@@ -60,5 +63,7 @@ build_probe() {
 }
 build_probe old 9
 build_probe new 10
-build_probe launcher 0
+key=$(./old.exe fixture-key)
+[[ $key =~ ^[0-9a-f]{64}$ ]]
+build_launcher "$key"
 blood test --frozen update
