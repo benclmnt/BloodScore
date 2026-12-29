@@ -76,7 +76,7 @@ The trial waits for the helper’s answer. A missing or incorrect receipt stops 
 
 The script tests a successful trial, a failed startup, a stale reply and an abrupt helper exit immediately after exchange. It removes the discovery cache before starting a fresh recovery process. Recovery checks both signed inventories and reconstructs their order by version. It refuses a changed journal identity or an extra score in the backup. Running recovery twice must keep the same choice. Both desktop and CLI probes must still load their own resource.
 
-The successful probe exits after verifying the helper’s confirmation. Studio will need to restore scores read-only before replying and keep the window open after confirmation. The test entry point, signing fixture and interruption controls are confined to the disposable workspace. No release ships the helper yet.
+The successful probe exits after verifying the helper’s confirmation. The desktop host still needs to connect the read-only session restore and keep the window open after confirmation. The test entry point, signing fixture and interruption controls are confined to the disposable workspace. No release ships the helper yet.
 
 ## Check concurrent launches
 
@@ -96,7 +96,7 @@ The isolated programs also rehearse ordinary startup with the fixture public key
 
 The trial reports installation verification, resource loading, each restored score and the first window in order. Only completion of an expected step renews the 30-second deadline. The helper gets the number of scores without their paths. It rejects skipped steps, repeats beyond that count and incomplete replies. Save prompts belong before handoff and prompts to locate missing files come after confirmation, so this timer only covers unattended startup.
 
-The disposable programs simulate the no-score path. One repeats a step and another stops responding after it loads the resource. The stall test uses a two-second deadline. In both cases the helper must stop the read-only trial and reopen the old version once. Tests with a simulated clock cover multiple scores and fragmented replies.
+The disposable programs report two project steps. One repeats a step and another stops responding after it loads the resource. The stall test uses a two-second deadline. In both cases the helper must stop the read-only trial and reopen the old version once. Tests with a simulated clock cover multiple scores and fragmented replies.
 
 ## Check the initiating editor
 
@@ -105,3 +105,13 @@ In the Linux x86-64 rehearsal the installed desktop probe starts the recovery co
 A second CLI already running must defer the update. A new CLI must be unable to start while the helper awaits shutdown. Cancelling at that point must leave the journal absent and allow another ordinary launch. Only a complete shutdown message for this transaction followed by EOF allows the helper to take exclusive locks and recheck the trees. Closing the pipe alone leaves the old version selected.
 
 The initiating probe releases its installation lock after simulated shutdown and stays alive to collect the result of the test. The production Studio shutdown and session restore paths still need integration.
+
+## Rehearse a Studio session
+
+Run `blood test --frozen app/studio -k "restart session"`. The headless tests use temporary projects and a private temporary settings directory. The desktop and the process tests are separate. Neither enables updating an installed application.
+
+Studio checks each clean native project against its saved bytes before recording the file identity, digest, tab order and reading positions. A session contains neither project data nor undo history. A new record cannot overwrite an existing file. A trial checks the session and opens each project from the same bytes it compared. Reading a session leaves the recent files list and the record alone.
+
+If an unchanged project fails to open, the previous version can retry the entire session. A moved or changed file stays pending while the other projects reopen. Even an identical copy at the original path requires a decision if its file identity changed. Acknowledgement retires the exact record used by this trial and keeps only unresolved entries for a later choice. Replacing a record before acknowledgement must leave the replacement untouched.
+
+The Linux process test uses a marker in place of the private session. Both versions derive its identity from the installation location, both signed trees and the private transaction token. The helper gets only the token and project count. Interrupted or unsuccessful restarts leave the marker for recovery. The selected desktop removes it only after it can continue under its own lock.
