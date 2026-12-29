@@ -283,10 +283,11 @@ def native_hits(path, project):
         if pitch not in drums:
             raise ValueError(f"missing drum {pitch}")
         drum = drums[pitch]
-        line = note.findtext("fixedLine") if note.findtext("fixed") == "1" else drum.findtext("line")
+        fixed = note.findtext("fixed") == "1"
+        line = note.findtext("fixedLine") if fixed else drum.findtext("line")
         if line is None:
             raise ValueError(f"missing line for drum {pitch}")
-        head = note.findtext("head", drum.findtext("head", "normal"))
+        head = (note if fixed else drum).findtext("head", "normal")
         return project(int(pitch), drum.findtext("name"), int(line), head)
 
     return [[[identity(n) for n in bar.findall(".//Chord/Note")] for bar in staff.findall("Measure")]]
@@ -299,32 +300,52 @@ def native_identity(path):
 def musicxml_drums(part, kit, hits):
     definitions = "".join(
         f'<score-instrument id="{key}"><instrument-name>{name}</instrument-name></score-instrument>'
-        f'<midi-instrument id="{key}"><midi-unpitched>{pitch + 1}</midi-unpitched></midi-instrument>'
+        + (f'<midi-instrument id="{key}"><midi-unpitched>{pitch + 1}</midi-unpitched></midi-instrument>'
+           if pitch is not None else "")
         for key, name, pitch in kit)
     notes = ""
     for key, step, head in hits:
         octave = 5 if step == "C" else 4
+        tag = f'<instrument id="{key}"/>' if key else ""
         shape = f"<notehead>{head}</notehead>" if head else ""
         notes += (f'<note><unpitched><display-step>{step}</display-step><display-octave>{octave}</display-octave>'
-                  f'</unpitched><duration>1</duration><instrument id="{key}"/><type>quarter</type>{shape}</note>')
+                  f'</unpitched><duration>1</duration>{tag}<type>quarter</type>{shape}</note>')
     return (f'<score-partwise><part-list><score-part id="P1"><part-name>{part}</part-name>'
             f'{definitions}</score-part></part-list><part id="P1"><measure number="1">'
             '<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>'
             f'{notes}</measure></part></score-partwise>')
 
 
-def tagged_heads(binary, root):
+HEAD_CASES = {
+    # Instrument reference, MIDI number, written steps.
+    "tagged-heads": ("a", True, "CFCF"),
+    "same-line-heads": ("a", True, "CCCC"),
+    "untagged-heads": (None, True, "CFCF"),
+    "unassigned-heads": ("a", False, "CFCF"),
+}
+
+
+def drum_heads(binary, root, key, numbered, steps):
     song, first, back = root / "hits.musicxml", root / "first.mscx", root / "back.mscx"
-    hits = [("a", "C", "x"), ("a", "F", "normal")] * 2
-    for part, pitch in (("Snare", 38), ("Tambourine", 54)):
-        song.write_text(musicxml_drums(part, [("a", part, pitch)], hits))
+    hits = [(key, step, head) for step, head in zip(steps, ["x", "normal"] * 2, strict=True)]
+    for part, pitch in (("Tambourine", 54), ("Snare", 38)):
+        kit = [("a", part, pitch if numbered else None)]
+        song.write_text(musicxml_drums(part, kit, hits))
         check(binary, root, ["-o", first, song], 0, root, first)
         check(binary, root, ["-o", back, first], 0, root, back)
-        expected = [(pitch, 3, "cross"), (pitch, 7, "normal")] * 2
+        expected = [(3 if step == "C" else 7, "cross" if head == "x" else head) for _, step, head in hits]
+        # Without an explicit mapping the importer chooses the sound.
+        # It must be in the written kit and survive the next native save.
+        pitches = [pitch] * len(hits) if numbered and key else None
         for path in (first, back):
             ((actual,),) = native_hits(path, lambda number, name, line, head: (number, line, head))
-            if actual != expected:
-                raise ValueError(f"{part} {path.name} expected {expected}, got {actual}")
+            written = [(line, head) for _, line, head in actual]
+            if written != expected:
+                raise ValueError(f"{part} {path.name} expected {expected}, got {written}")
+            sounds = [number for number, _, _ in actual]
+            if pitches is not None and sounds != pitches:
+                raise ValueError(f"{part} {path.name} expected pitches {pitches}, got {sounds}")
+            pitches = sounds
 
 
 def drum_lines(binary, root):
@@ -554,8 +575,8 @@ def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
     if case.startswith("parts."):
         return part_files(binary, root, Path(case).suffix)
-    if case == "tagged-heads":
-        return tagged_heads(binary, root)
+    if case in HEAD_CASES:
+        return drum_heads(binary, root, *HEAD_CASES[case])
     if case in ("figure-numbers", "figure-rest"):
         return figure_numbers(binary, root, case == "figure-rest")
     if case.startswith("figures."):
@@ -632,7 +653,7 @@ def main():
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
                  "figure-numbers", "figure-rest", "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
-                 "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", "tagged-heads"):
+                 "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", *HEAD_CASES):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()

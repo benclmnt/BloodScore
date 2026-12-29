@@ -345,7 +345,9 @@ fn next() { pick(ix.to_u16()) }
         song = self.case / "drums.mscx"
         drum = '<Drum pitch="38"><name>Snare</name><line>3</line><head>cross</head></Drum>'
         note = '<Chord><Note><pitch>38</pitch><fixedLine>7</fixedLine><fixed>{}</fixed>{}</Note></Chord>'
-        hits = note.format(0, "") + note.format(1, "<head>normal</head>")
+        # A non-fixed hit takes its head from the kit, even with a
+        # stored head. An omitted head on a fixed hit means normal.
+        hits = note.format(0, "<head>normal</head>") + note.format(1, "")
         song.write_text(f'<museScore><Score><Part><Instrument>{drum}</Instrument></Part><Staff><Measure><voice>'
                         f'{hits}</voice></Measure></Staff></Score></museScore>')
         self.assertEqual(destinations.native_identity(song), [[[(38, "Snare", 3), (38, "Snare", 7)]]])
