@@ -313,11 +313,18 @@ def drum_lines(binary, root):
             check(binary, root, ["-o", back, first], 0, root, back)
             expected = [(38, 3 if step == "C" else 7) for step in steps]
             for path in (first, back):
-                (bars,) = native_identity(path)
-                (hits,) = bars
+                native = native_identity(path)
+                ((hits,),) = native
                 actual = [(pitch, line) for pitch, _, line in hits]
                 if actual != expected:
                     raise ValueError(f"{path.name} {keys} {steps} expected {expected}, got {actual}")
+            # Export the fixed lines from an independent importer. This
+            # catches an exporter using only the default line of the kit.
+            exported = root / "from-xml.mnx"
+            check(binary, root, ["-o", exported, back], 0, root, exported)
+            resolved = mnx_identity(json.loads(exported.read_bytes()))
+            if resolved != native:
+                raise ValueError(f"{keys} {steps} MNX export changed drum hits to {resolved}")
 
 
 def shared_drums(binary, root):
@@ -329,23 +336,25 @@ def shared_drums(binary, root):
         {"duration": {"base": "quarter"}, "kitNotes": [{"kitComponent": key}]} for key in "abba"]}]
     sounds = {"first": {"midiNumber": 38}, "second": {"midiNumber": 40}}
     doc["global"]["sounds"] = sounds
-    for alias in (False, True):
-        if alias:
-            kit["b"] = dict(kit["a"], sound="second")
-            sounds["second"]["midiNumber"] = 38
+    # Component IDs may describe the same drum on different lines.
+    # Only different drums sharing a MIDI pitch need a refusal.
+    for pitch, name, position in ((40, "Snare B", -3), (38, "Snare A", 1), (38, "Snare A", -3)):
+        sounds["second"]["midiNumber"] = pitch
+        kit["b"].update(name=name, staffPosition=position)
         song.write_text(json.dumps(doc))
         expected = mnx_identity(doc)
         check(binary, root, ["-o", saved, song], 0, root, saved)
         actual = native_identity(saved)
         check(binary, root, ["-o", exported, saved], 0, root, exported)
         back = mnx_identity(json.loads(exported.read_bytes()))
-        if actual != expected or back != expected:
-            raise ValueError(f"drums by hit {expected} -> {actual} -> {back}")
+        reopened = root / "back.mscx"
+        check(binary, root, ["-o", reopened, exported], 0, root, reopened)
+        final = native_identity(reopened)
+        if actual != expected or back != expected or final != expected:
+            raise ValueError(f"drums by hit {expected} -> {actual} -> {back} -> {final}")
 
-    # Change just the name or just the position of the alias. Neither
-    # collision may replace the valid two-component edition.
-    for change in ({"name": "Snare B"}, {"staffPosition": -3}):
-        kit["b"] = dict(kit["a"], sound="second", **change)
+    for position in (1, -3):
+        kit["b"].update(name="Snare B", staffPosition=position)
         song.write_text(json.dumps(doc))
         check(binary, root, ["-o", saved, song], INPUT_REFUSED, root)
 

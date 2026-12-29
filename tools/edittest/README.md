@@ -1047,13 +1047,15 @@ that drum must leave the good export intact.
 
 A second kit plays four hits in a known order. Compare each hit's
 MIDI number, drum name and staff position in MNX, native XML and the
-re-exported MNX. Two component IDs can refer to the same drum. Giving
-one a different name or position on the same MIDI number must refuse
-the import and leave the previous score and its neighbours untouched.
+re-exported MNX and the following native import. Two component IDs
+can refer to the same drum on different lines. Different names on the
+same MIDI number must cause a refusal that leaves the previous score
+and its neighbours untouched.
 
 On MusicXML import, the same drum may be written on several lines.
 Check the sounding pitch and written line of every hit after import
 and native reopen, with one instrument ID and with two sharing a pitch.
+Export that score as MNX and resolve each hit against its kit again.
 
 For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot
