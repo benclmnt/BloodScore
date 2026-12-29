@@ -621,6 +621,16 @@ strokes or draws them at their previous positions. Only the paths named
 `TremoloTwoChord` are excluded. The beam, stems, staff positions and every
 other byte must match. `--layout-replay` recognizes these generated scores.
 
+Run `tools/edittest.sh --bagpipes` after `tools/compare.sh mscx` on the
+BWW fixtures. It uses Studio's cached conversions of testTieTriplet,
+testTriplets and testDuration. Each forced save with empty tuplet bases
+must refuse the file and leave a valid MSCZ and all neighbours intact.
+The original BWW files and a copy with explicit eighths must save with
+a thumbnail and reopen with the same notes and ties. Each process has a
+five-second deadline and is stopped if sampled RSS exceeds 192 MiB.
+This check uses POSIX `ps`. It stays separate from nightly tests while
+the forced save can still exhaust memory.
+
 Run `tools/edittest.sh --brass` to check 84 plops and scoops against
 flats on the same beat. The line belongs to C5. The flat moves by
 staff steps out to an octave on the same chord or in the other voice.

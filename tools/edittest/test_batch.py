@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
+import bagpipes
 import beams
 import brass
 import manual_beams
@@ -668,6 +669,26 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(manual_beams.contacts(page, "Accidental"), (1, []))
         ET.SubElement(page, "polyline", {"class": "Stem", "points": "10,0 10,8", "stroke-width": "0.5"})
         self.assertEqual(manual_beams.contacts(page, "Accidental"), (1, [(0, 0)]))
+
+    def test_forced_refusal_protects_both_the_score_and_neighbouring_files(self):
+        root = self.helper.parent
+        song = root / "broken.mscx"
+        song.write_text("<baseNote/>")
+        saved = root / "saved.mscz"
+        saved.write_bytes(b"good")
+
+        def refuse(args):
+            self.assertEqual(args[1:], ["-f", "-o", saved, song])
+            return destinations.INPUT_REFUSED, "empty base"
+
+        with patch.object(bagpipes, "bounded", refuse):
+            bagpipes.save("bscore", song, saved, refuse=True)
+        for changed in (saved, root / "unverified.mscz"):
+            def write(args):
+                changed.write_bytes(b"bad")
+                return refuse(args)
+            with patch.object(bagpipes, "bounded", write), self.assertRaisesRegex(ValueError, changed.name):
+                bagpipes.save("bscore", song, saved, refuse=True)
 
     def test_brass_curve_has_a_width_but_no_closing_stroke_between_its_ends(self):
         page = ET.fromstring('''<svg>
