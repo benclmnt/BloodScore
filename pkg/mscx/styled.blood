@@ -19,24 +19,6 @@ priv fn read_style_font_flag(mut r: Reader, mut style: ms_score.Style, tag: str)
     false
 }
 
-// TRead::readStyledProperty resolves names in the item's own style. In
-// particular, <size> means a font size here, not Pid::SIZE (width, height).
-priv fn read_styled_property(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, style: ms_score.ElementStyle, tag: str) -> bool fails { Error } {
-    let i: u64 = 0
-    while style.property_at(i) is .Some(prop) {
-        let pid = prop.pid
-        if pid.name() == tag {
-            s.put(id, pid, read_prop(mut r, pid.ty())?)
-            return true
-        }
-        // Tuplets also read individual flags. Bend only accepts fontStyle
-        // on project open, but TWrite emits separate flags in stored XML.
-        if pid == .FontStyle && (style == .Tuplet || r.optimized) && read_font_flag(mut r, mut s, id, tag)? { return true }
-        i += 1
-    }
-    false
-}
-
 priv fn font_flag_mask(tag: str) -> i32 {
     for (name, _, mask) in FONT_BITS { if tag == name { return mask } }
     0
@@ -65,6 +47,7 @@ fn write_flags_beside(mut w: Writer, flags: i32, base: i32) {
 // A tuplet delegates to its number; an unpopulated text selection has
 // no character overrides, but can still have its own alignment.
 priv fn write_styled_properties(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, style: ms_score.ElementStyle, number: NumberState = .LaidOut) {
+    if w.complete_lines() { return write_props(mut w, s, id, .Element(style)) }
     let i: u64 = 0
     while style.property_at(i) is .Some(prop) {
         i += 1
@@ -73,11 +56,6 @@ priv fn write_styled_properties(mut w: Writer, s: ms_score.Score, id: ms_score.I
         // fontStyle. Delegated tuplet settings already went inside Number.
         let delegated = style == .Tuplet && number_property(pid)
         if delegated && number == .NoOuterProperties { continue }
-        if w.complete_lines() {
-            // The common item writer owns spacing and placement.
-            if !(pid is .MinDistance | .Placement) { write_override(mut w, s, id, pid) }
-            continue
-        }
         if !s.is_set(id, pid) { continue }
         if number == .Empty && pid is .FontFace | .FontSize | .FontStyle { continue }
         // The selection of a regenerated symbol-only label has the
@@ -88,7 +66,7 @@ priv fn write_styled_properties(mut w: Writer, s: ms_score.Score, id: ms_score.I
             let bits = s.get_int(id, pid)
             if number == .Stored && s.shared_format(id, s.get_str(id, .Text)) is .Some(format) { bits = format.style }
             write_font_flags(mut w, s, id, bits)
-        } else { write_override(mut w, s, id, pid) }
+        } else { write_props(mut w, s, id, .One(pid)) }
     }
 }
 
@@ -373,7 +351,7 @@ test "native item settings survive a style change even when pinned at the curren
     let voice = "$words$harmony$start$chord$end<Rest><durationType>half</durationType></Rest>"
     let source = read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$voice</voice></Measure></Staff></Score></museScore>")?
     let kinds = [ms_score.ElementType.StaffText, .Dynamic, .TempoText, .Harmony, .Fingering, .Lyrics, .Hairpin, .Fermata, .Arpeggio, .Stem]
-    for fixed in [false, true] {
+    for (fixed, change) in [(false, false), (true, false), (true, true)] {
         let s = source.clone()
         let settings: Vec<(ms_score.ItemId, ms_score.Pid)> = []
         for kind in kinds {
@@ -389,7 +367,8 @@ test "native item settings survive a style change even when pinned at the curren
                 }
             }
             if kind.is_text() {
-                for pid in TEXT_FORMAT {
+                for row in 0..Group.Text.len() {
+                    let pid = Group.Text.pid(row)
                     if !pids.contains(pid) && s.style_of(id, pid).is_some() { pids.push(pid) }
                 }
             }
@@ -397,7 +376,9 @@ test "native item settings survive a style change even when pinned at the curren
                 if s.is_set(id, pid) { continue }
                 let value = s.default(id, pid)
                 if value == .None { continue }
-                if fixed { s.put(id, pid, move value) }
+                if change { value = different_setting(pid, value) }
+                assert value != .None
+                if fixed { apply_setting(mut s, id, pid, .Set(move value)) }
                 settings.push((id, pid))
             }
         }
@@ -422,44 +403,85 @@ test "native item settings survive a style change even when pinned at the curren
                 let kind = s.kind(before)
                 let after = marks.get(kind)?
                 std.test.assert_eq("${kind.name()} ${pid.name()} explicit", copy.is_set(after, pid), fixed)
-                assert copy.get(after, pid) == s.get(before, pid)
+                std.test.assert_eq("${kind.name()} ${pid.name()} value", copy.get(after, pid) == s.get(before, pid), true)
             }
         }
     }
 }
 
-test "every element style property keeps an explicit default through the native property codec" {
-    // Use a neutral owner to exercise the codec even when a conversion
-    // changed the element type, or the target has no such style setting.
+// Use exact binary fractions so the test compares ownership and the type
+// codec independently of display rounding.
+priv fn different_setting(pid: ms_score.Pid, value: ms_score.PropVal) -> ms_score.PropVal {
+    if pid is .FretStrings | .FretFrets { return .Int(7) }
+    match value {
+        .Bool(b) => .Bool(!b)
+        .Int(n) => .Int(if n == 0 { 1 } else { 0 })
+        .Real(n) => .Real(if n == 1.25 { 2.5 } else { 1.25 })
+        .Sp(n) => .Sp(if n == 0.625 { 1.5 } else { 0.625 })
+        .Str(t) => .Str(if t == "Bravura" { "Leland" } else { "Bravura" })
+        .Color(c) => .Color(ms_score.Color { rgba: c.rgba ^ 0x10203000 })
+        .Point(p) => .Point(ms_geom.Point { x: p.x + 0.5, y: p.y - 1.0 })
+        .Align(a) => .Align(ms_score.Align { h: if a.h == .Left { .Right } else { .Left }, v: a.v })
+        _ => .None
+    }
+}
+
+test "native settings keep both explicit choices and omit inherited values for every kind and style" {
     let s = ms_score.Score.new()
-    let id = s.create(.StaffText, 0)
-    let w = Writer.document(SaveMode { seed: .Some(7) })
-    let rows: Vec<(ms_score.ElementStyle, ms_score.StyledProp)> = []
+    let tables: Vec<(ms_score.ElementType, Rows)> = []
+    for n in 0..ms_score.ElementType.count() {
+        let kind = ms_score.ElementType.at(n) ?? continue
+        let id = s.create(kind, 0)
+        if s.element_style(id) is .Some(style) { tables.push((kind, .Element(style))) }
+        if kind.is_text() { tables.push((kind, .TextStyle(s.text_style(id)))) }
+    }
+    // Include alternate presentations (e.g. both harp modes), segment
+    // styles and all named text styles, even if no item starts with them.
     for n in 0..ms_score.ElementStyle.count() {
-        let table: ms_score.ElementStyle = std.arena.Ordinal.of(n)
+        tables.push((.StaffText, .Element(std.arena.Ordinal.of(n))))
+    }
+    for n in 0..ms_score.TextStyleType.count() {
+        if ms_score.TextStyleType.at(n) is .Some(style) { tables.push((.StaffText, .TextStyle(style))) }
+    }
+    for (kind, rows) in tables {
+        let id = s.create(kind, 0)
+        let copy = s.create(kind, 0)
+        let w = Writer.document(SaveMode { seed: .Some(7) })
+        let fields: Vec<ms_score.StyledProp> = []
         let i: u64 = 0
-        while table.property_at(i) is .Some(prop) {
-            rows.push((table, prop))
-            s.put(id, prop.pid, prop.sid.default())
-            write_override(mut w, s, id, prop.pid)
+        while rows.at(i) is .Some(pid) {
+            let prop = match rows {
+                .Element(style) => style.property_at(i) ?? fail Error.Archive
+                .TextStyle(style) => style.property_at(i) ?? fail Error.Archive
+                _ => fail Error.Archive
+            }
             i += 1
+            fields.push(prop)
+            apply_setting(mut s, id, pid, .Styled)
+            write_props(mut w, s, id, .One(pid))
+            for v in [prop.sid.default(), different_setting(pid, prop.sid.default())] {
+                assert v != .None
+                apply_setting(mut s, id, pid, .Set(v.clone()))
+                write_props(mut w, s, id, .One(pid))
+            }
         }
-    }
-    let data = Writer.finish(move w)
-    let r = Reader.new(data)
-    assert r.child()?
-    let back = ms_score.Score.new()
-    let copy = back.create(.StaffText, 0)
-    for (table, prop) in rows {
-        let name = prop.pid.name()
+        let r = Reader.new(Writer.finish(move w))
         assert r.child()?
-        std.test.assert_eq(prop.sid.name(), r.name(), name)
-        back.unset(copy, prop.pid)
-        assert read_styled_property(mut r, mut back, copy, table, name)?
-        assert back.is_set(copy, prop.pid)
-        std.test.assert_eq(prop.sid.name(), back.get(copy, prop.pid) == prop.sid.default(), true)
+        for prop in fields {
+            let pid = prop.pid
+            let label = "${kind.name()} ${prop.sid.name()}"
+            for v in [prop.sid.default(), different_setting(pid, prop.sid.default())] {
+                assert r.child()?
+                let tag = r.name()
+                std.test.assert_eq(label, tag, pid.name())
+                apply_setting(mut s, copy, pid, .Styled)
+                assert read_props(mut r, mut s, copy, rows, tag)?
+                std.test.assert_eq("$label explicit", s.is_set(copy, pid), true)
+                std.test.assert_eq("$label value", s.get(copy, pid) == v, true)
+            }
+        }
+        assert !r.child()?
     }
-    assert !r.child()?
 }
 
 test "an explicit automatic placement switch and link flags survive native saves" {

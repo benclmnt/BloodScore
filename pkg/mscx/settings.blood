@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: MIT
+namespace ms_mscx
+
+// A run is either a range in the file-order table or a projection of
+// an existing score table. Preserve the model's style and property IDs.
+@derive(Copy, Eq)
+enum Rows {
+    One(ms_score.Pid)
+    Element(ms_score.ElementStyle)
+    TextStyle(ms_score.TextStyleType)
+    Number
+    Group(Group)
+}
+
+fn Group.len(g: Group) -> u64 {
+    let (start, end) = GROUP_RANGES[g.index()]
+    (end - start).to_u64()
+}
+
+fn Group.pid(g: Group, i: u64) -> ms_score.Pid { FILE_FIELDS[GROUP_RANGES[g.index()].0.to_u64() + i] }
+
+fn Group.has(g: Group, pid: ms_score.Pid) -> bool {
+    for i in 0..g.len() { if g.pid(i) == pid { return true } }
+    false
+}
+
+fn Rows.at(rows: Rows, i: u64) -> Option<ms_score.Pid> {
+    match rows {
+        .One(pid) => if i == 0 { .Some(pid) } else { .None }
+        .Element(style) => style.property_at(i).map { move p => p.pid }
+        .TextStyle(style) => style.property_at(i).map { move p => p.pid }
+        .Number => if i < ms_score.TUPLET_NUMBER_PROPS.len() { .Some(ms_score.TUPLET_NUMBER_PROPS[i]) } else { .None }
+        .Group(g) => if i < g.len() { .Some(g.pid(i)) } else { .None }
+    }
+}
+
+// A file has no value for a setting left to the style. In particular,
+// the default in the *current* score is never evidence of inheritance.
+enum Setting {
+    Styled
+    Set(ms_score.PropVal)
+}
+
+@derive(Copy)
+enum SettingOwner {
+    All
+    Text
+    Voice
+    Symbol
+    Kind(ms_score.ElementType)
+}
+
+@derive(Copy)
+struct Release {
+    owner: SettingOwner
+    pid: ms_score.Pid
+    first: i32
+}
+
+fn SettingOwner.includes(owner: SettingOwner, kind: ms_score.ElementType) -> bool {
+    match owner {
+        .All => true
+        .Text => kind.is_text()
+        .Voice => kind.is_text() || kind.has_voice_assignment()
+        .Symbol => symbol_base(kind)
+        .Kind(k) => kind == k
+    }
+}
+
+priv fn defined_in(kind: ms_score.ElementType, tag: str, version: i32) -> bool {
+    if version >= ms_score.MSC_VERSION { return true }
+    let (first, end) = release_range(tag)
+    for i in first..end {
+        let row = RELEASES[i]
+        if version < row.first && row.owner.includes(kind) { return false }
+    }
+    true
+}
+
+// Style entries in the score may cache an older constructor value.
+// Materialize a migration only when omitting it would change the score.
+// Ordinary payload fields also have values without a property entry.
+priv fn file_setting(w: Writer, s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid) -> Setting {
+    let native = w.complete_lines()
+    let value = if s.stored(id, pid) is .Some(entry) {
+        if !entry.styled && native { return .Set(move entry.value) }
+        if entry.styled && !native && !s.keeps(id, pid) { return .Styled }
+        move entry.value
+    } else {
+        if !s.keeps(id, pid) { return .Styled }
+        if native && s.is_set(id, pid) { return .Set(s.get(id, pid)) }
+        s.get(id, pid)
+    }
+    let base = s.default(id, pid)
+    if value is .Real(a) && base is .Real(b) {
+        if w.matches_real(a, b) { return .Styled }
+    } else if value == base { return .Styled }
+    .Set(move value)
+}
+
+priv fn write_setting(mut w: Writer, pid: ms_score.Pid, setting: Setting) {
+    if setting is .Set(value) { write_item_value(mut w, pid, value) }
+}
+
+// A few XML containers split one style over multiple runs or store a
+// different style on reopen. Resolve delegation and conversions before
+// the writer sees a setting, so it has no value-based omission rule.
+priv fn Rows.setting(rows: Rows, w: Writer, s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid) -> Setting {
+    match rows {
+        .Element(style) => {
+            if pid is .MinDistance | .Placement { return .Styled }
+            if style == .Tuplet && number_property(pid) { return .Styled }
+            if style == .Glissando {
+                if pid is .GlissText | .LineWidth | .LineStyle | .DashLineLen | .DashGapLen { return .Styled }
+                if pid == .GlissShowText && s.get_bool(id, pid) != s.style.bool(.GlissandoShowText) { return .Set(s.get(id, pid)) }
+            }
+        }
+        .Number => {
+            if pid == .FontStyle {
+                let bits = s.number_style(id)
+                if bits != s.get_int(id, pid) { return .Set(.Int(bits)) }
+            }
+            if !s.is_set(id, pid) { return .Styled }
+        }
+        .Group(.Spacing) => {
+            if pid == .MinDistance || s.style_of(id, pid).is_none() || !s.is_set(id, pid) { return .Styled }
+        }
+        .Group(.Label) | .Group(.TempoLine) => if !s.is_set(id, pid) { return .Styled }
+        .Group(.Text) => {
+            if pid == .Offset && s.kind(id) == .GuitarBendText { return .Styled }
+            if pid == .Align && diagram_alignment(s, id) { return .Set(s.get(id, pid)) }
+            if s.kind(id).filed_as() != s.kind(id) && converted_setting(s.element_style(id), pid) { return .Set(s.get(id, pid)) }
+        }
+        .Group(.Labels) => {
+            if s.element_style(id) is .Some(.SystemTextLine) && !s.is_set(id, pid) && !s.is_styled(id, pid) {
+                let initial = system_line_initial(pid)
+                if initial == .None || initial == s.default(id, pid) { return .Styled }
+                return .Set(move initial)
+            }
+        }
+        _ => ()
+    }
+    file_setting(w, s, id, pid)
+}
+
+priv fn write_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, rows: Rows) {
+    let i: u64 = 0
+    while rows.at(i) is .Some(pid) {
+        write_setting(mut w, pid, rows.setting(w, s, id, pid))
+        i += 1
+    }
+}
+
+priv fn read_setting(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid, numeric: bool = false) fails { Error } {
+    let setting: Setting = match pid {
+        .Direction | .Position if numeric => Setting.Set(read_style_value(mut r, pid.ty())?)
+        .FretStrings | .FretFrets => Setting.Set(.Int(r.number_within(MOST_FRET_LINES)?))
+        .ScoreFont if symbol_base(s.kind(id)) => .Set(.Str(score_font(r.text()?, s.version)))
+        _ => {
+            let value = read_prop(mut r, pid.ty())?
+            if value == .None { return }
+            .Set(move value)
+        }
+    }
+    apply_setting(mut s, id, pid, move setting)
+}
+
+priv fn read_props(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, rows: Rows, tag: str) -> bool fails { Error } {
+    let i: u64 = 0
+    while rows.at(i) is .Some(pid) {
+        i += 1
+        if pid == .FontStyle && (rows == .Element(.Tuplet) || rows == .Number || r.optimized) && read_font_flag(mut r, mut s, id, tag)? { return true }
+        if pid.name() != tag { continue }
+        if defined_in(s.kind(id), tag, s.version) { read_setting(mut r, mut s, id, pid)? }
+        else { r.skip()? }
+        return true
+    }
+    false
+}
+
+// Structural tags stay in their original order. Resolve their intervening
+// settings in the same table on either side of the file boundary.
+priv fn item_rows(s: ms_score.Score, id: ms_score.ItemId) -> Option<Rows> {
+    if settings_for(s.kind(id)) is .Some(rows) { return .Some(rows) }
+    s.element_style(id).map { move style => Rows.Element(style) }
+}
+
+priv fn write_item_settings(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId) {
+    if item_rows(s, id) is .Some(rows) { write_props(mut w, s, id, rows) }
+}
+
+priv fn read_item_setting(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) -> bool fails { Error } {
+    let rows = item_rows(s, id) ?? return false
+    read_props(mut r, mut s, id, rows, tag)?
+}
+
+// The grid dimensions own payload fields. Changing the number of strings
+// also moves any marks already read. Other properties use sparse entries.
+priv fn apply_setting(mut s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid, move setting: Setting) {
+    match move setting {
+        .Styled => s.reset(id, pid)
+        .Set(value) => {
+            if s.kind(id) == .FretDiagram && pid is .FretStrings | .FretFrets { s.set(id, pid, move value) }
+            else { s.put(id, pid, move value) }
+        }
+    }
+}
+
+test "every versioned setting starts at the declared reader on each owner" {
+    for row in RELEASES {
+        let name = row.pid.name()
+        let checked = false
+        for i in 0..ms_score.ElementType.count() {
+            let kind = ms_score.ElementType.at(i) ?? continue
+            if !row.owner.includes(kind) { continue }
+            checked = true
+            std.test.assert_eq(name, defined_in(kind, name, row.first - 1), false)
+            std.test.assert_eq(name, defined_in(kind, name, row.first), true)
+        }
+        assert checked
+    }
+    assert defined_in(.Tuplet, "direction", 400)
+    assert defined_in(.Image, "size", 206)
+    assert !defined_in(.Dynamic, "size", 206)
+}
+
+test "a typed XML setting never carries a style value after reset" {
+    let s = ms_score.Score.new()
+    let id = s.create(.Stem, 0)
+    let w = Writer.document(SaveMode { seed: .Some(7) })
+    let width = s.default(id, .LineWidth)
+    apply_setting(mut s, id, .LineWidth, .Set(width.clone()))
+    write_item_settings(mut w, s, id)
+    apply_setting(mut s, id, .LineWidth, .Styled)
+    write_item_settings(mut w, s, id)
+    let r = Reader.new(Writer.finish(move w))
+    assert r.child()? && r.child()?
+    let tag = r.name()
+    assert tag == "lineWidth" && read_item_setting(mut r, mut s, id, tag)?
+    assert s.is_set(id, .LineWidth) && s.get(id, .LineWidth) == width
+    assert !r.child()?
+}
