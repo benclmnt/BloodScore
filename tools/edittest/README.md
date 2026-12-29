@@ -146,7 +146,14 @@ the installed sound bank.
 4.7.8's SVG. Alternate each quarter-tone alteration of C with sharp,
 flat, explicit zero or omitted alter. No note specifies an accidental.
 Both quarter tones in each bar must show their signs, even when the
-intervening ordinary sign exists only in layout. Run these two probes with
+intervening ordinary sign exists only in layout.
+
+`NAVIGATION` gives each bar a distinct pitch. Two identical segnos and
+two identical codas share the names A and B. Change only the named
+destinations, or toggle Da Capo under the same printed words. Compare
+the expanded bars and every exported MIDI attack with the intended
+route on import and after MSCZ reopen. Test both directions and barline
+signs with text inference on and off. Run all three probes with
 `blood run --frozen edittest.main -- --check-imports --extra`.
 
 `KINDS` lists live, non-generated elements before the first save. Normal

@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// One whole note per bar. The two signs of each kind look identical.
+// Even the printed jump stays fixed when its sound target changes.
+@derive(Copy)
+priv enum MarkerPlace { Direction, Barline }
+
+priv fn MarkerPlace.sign(place: MarkerPlace, role: str, name: str) -> str {
+    match place {
+        .Direction => "<direction><direction-type><$role/></direction-type><sound $role='$name'/></direction>"
+        .Barline => "<barline location='left' $role='$name'><$role/></barline>"
+    }
+}
+
+priv fn instruction(words: str, sound: str) -> str {
+    "<direction><direction-type><words>$words</words></direction-type><sound $sound/></direction>"
+}
+
+priv fn journey(bars: [(str, str)]) -> str {
+    let xml = "<score-partwise version='4.0'><part-list><score-part id='p'><part-name>Piano</part-name></score-part></part-list><part id='p'>"
+    for i in 0..bars.len() {
+        let step = "CDEFGA"[i..i + 1]
+        xml.push("<measure number='${i + 1}'>")
+        if i == 0 { xml.push("<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>") }
+        xml.push("${bars[i].0}<note><pitch><step>$step</step><octave>4</octave></pitch><duration>4</duration><type>whole</type></note>${bars[i].1}</measure>")
+    }
+    xml.push("</part></score-partwise>")
+    xml
+}
+
+// Both observations use the route chosen by the generator. Deriving
+// the MIDI expectation from the score would accept a misread jump.
+priv fn route_difference(s: ms_score.Score, expected: [u64]) -> str {
+    let list = s.repeat_list(true)
+    let whole = ms_score.DIVISION * 4
+    let played: Vec<u64> = []
+    for segment in list.segments {
+        for i in segment.first..segment.limit { played.push(i + 1) }
+    }
+    let problems: Vec<str> = []
+    if played.view_of() != expected || list.ticks() != whole * expected.len().to_i32() {
+        problems.push("bars $played expected ${expected.to_vec()}")
+    }
+    let bytes = ms_midi.export_midi(s) ?? return "route MIDI export failed"
+    let file = ms_midi.decode(bytes) ?? return "route MIDI decode failed"
+    let pitch = [60u8, 62, 64, 65, 67, 69]
+    let wanted = [(i.to_i64() * 4 * file.division.to_i64(), pitch[expected[i] - 1]) for i in 0..expected.len()]
+    let actual = playback_onsets(file)
+    if actual != wanted { problems.push("MIDI $actual expected $wanted") }
+    std.text.join(problems, ", ")
+}
+
+priv fn route_case(xml: str, order: [u64], infer: bool) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let opts = bscore.OpenParams {}
+    opts.music_xml.infer_text_type = infer
+    let d = bscore.read_document("route.musicxml", std.bytes.of_str(xml), opts) ?? return "MusicXML import failed"
+    let live = route_difference(d.scores[0], order)
+    let archive = bscore.saved_project("route.mscz", d) ?? return "archive save failed"
+    let back = match reopen_native("route.mscz", move archive) { .Ok(doc) => doc, .Err(reason) => return reason }
+    let saved = route_difference(back.scores[0], order)
+    if live.is_empty() && saved.is_empty() { return "" }
+    "import [$live] reopen [$saved]"
+}
+
+fn navigation_imports() -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    let cases: Vec<(str, str, Vec<u64>)> = []
+    for setting in ["yes", "no"] {
+        let order: Vec<u64> = if setting == "yes" { [1, 2, 3, 1, 2, 3] } else { [1, 2, 3] }
+        let xml = journey([("", ""), ("", ""), ("", instruction("D.C.", "dacapo='$setting'"))])
+        cases.push(("Da Capo $setting", move xml, move order))
+    }
+    // Reuse A and B for both roles. To Coda ends bar 3 on the second
+    // visit. Bar 4 sends playback back before it can reach either coda.
+    for (label, place) in [("direction", MarkerPlace.Direction), ("barline", .Barline)] {
+        for start in ["A", "B"] {
+            for finish in ["A", "B"] {
+                let to = instruction("To Coda", "tocoda='$finish'")
+                let back = instruction("D.S. al Coda", "dalsegno='$start'")
+                let xml = journey([(place.sign("segno", "A"), ""), (place.sign("segno", "B"), ""),
+                    ("", move to), ("", move back), (place.sign("coda", "A"), ""), (place.sign("coda", "B"), "")])
+                let order: Vec<u64> = [1, 2, 3, 4]
+                if start == "A" { order.push(1) }
+                order.push(2)
+                order.push(3)
+                if finish == "A" { order.push(5) }
+                order.push(6)
+                cases.push(("$label segno $start coda $finish", move xml, move order))
+            }
+        }
+    }
+    let failures = 0u64
+    for (label, xml, order) in cases {
+        for infer in [false, true] {
+            let detail = route_case(xml, order, infer)
+            if detail.is_empty() { continue }
+            failures += 1
+            say("FAIL navigation $label infer=$infer $detail")
+        }
+    }
+    let count = cases.len() * 2
+    say("NAVIGATION ${count - failures} passed, $failures failed of $count")
+    if failures == 0 { 0 } else { 1 }
+}
+
+test "a wrong return changes both the expanded bars and the timed MIDI attacks" {
+    provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+        let xml = journey([("", ""), ("", instruction("D.C.", "dacapo='yes'"))])
+        let d = bscore.read_document("route.musicxml", std.bytes.of_str(xml), bscore.OpenParams {})?
+        let right = route_difference(d.scores[0], [1, 2, 1, 2])
+        std.test.assert_eq("return $right", right, "")
+        let wrong = route_difference(d.scores[0], [1, 2, 2, 1])
+        assert wrong.contains("bars") && wrong.contains("MIDI")
+    }
+}
+
+test "MusicXML returns follow the named signs and Da Capo switch through MSCZ reopen" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            assert navigation_imports() == 0
+        }
+    }
+}
