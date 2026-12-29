@@ -273,22 +273,24 @@ def mnx_identity(doc):
     return mnx_hits(doc, identity)
 
 
-def native_hits(path, project):
+def native_hits(path, project, *, inferred=False):
     score = ET.parse(path).find("Score")
     staff, = score.findall("Staff")
     drums = {d.get("pitch"): d for d in score.findall("Part/Instrument/Drum")}
 
     def identity(note):
         pitch = note.findtext("pitch")
-        if pitch not in drums:
-            raise ValueError(f"missing drum {pitch}")
-        drum = drums[pitch]
         fixed = note.findtext("fixed") == "1"
+        drum = drums.get(pitch)
+        # Without a mapped instrument, a hit can have a playback pitch
+        # outside the kit. A fixed note carries both written properties.
+        if drum is None and not (inferred and fixed):
+            raise ValueError(f"missing drum {pitch}")
         line = note.findtext("fixedLine") if fixed else drum.findtext("line")
         if line is None:
             raise ValueError(f"missing line for drum {pitch}")
         head = (note if fixed else drum).findtext("head", "normal")
-        return project(int(pitch), drum.findtext("name"), int(line), head)
+        return project(int(pitch), drum.findtext("name") if drum is not None else None, int(line), head)
 
     return [[[identity(n) for n in bar.findall(".//Chord/Note")] for bar in staff.findall("Measure")]]
 
@@ -333,12 +335,22 @@ def drum_heads(binary, root, key, numbered, steps):
         song.write_text(musicxml_drums(part, kit, hits))
         check(binary, root, ["-o", first, song], 0, root, first)
         check(binary, root, ["-o", back, first], 0, root, back)
+        # A pitched substitute can keep the MIDI number and notehead.
+        # Check the unpitched spelling on a real export as well.
+        exported = root / "back.musicxml"
+        check(binary, root, ["-o", exported, back], 0, root, exported)
+        spelling = [(step, "5" if step == "C" else "4", head) for _, step, head in hits]
+        found = [(n.findtext("unpitched/display-step"), n.findtext("unpitched/display-octave"),
+                  n.findtext("notehead", "normal")) for n in ET.parse(exported).findall("./part/measure/note")]
+        if found != spelling:
+            raise ValueError(f"{part} expected unpitched hits {spelling}, got {found}")
         expected = [(3 if step == "C" else 7, "cross" if head == "x" else head) for _, step, head in hits]
         # Without an explicit mapping the importer chooses the sound.
-        # It must be in the written kit and survive the next native save.
-        pitches = [pitch] * len(hits) if numbered and key else None
+        # That choice must survive the next native save.
+        inferred = not (numbered and key)
+        pitches = None if inferred else [pitch] * len(hits)
         for path in (first, back):
-            ((actual,),) = native_hits(path, lambda number, name, line, head: (number, line, head))
+            ((actual,),) = native_hits(path, lambda number, name, line, head: (number, line, head), inferred=inferred)
             written = [(line, head) for _, line, head in actual]
             if written != expected:
                 raise ValueError(f"{part} {path.name} expected {expected}, got {written}")
