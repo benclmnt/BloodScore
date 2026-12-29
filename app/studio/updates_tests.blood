@@ -15,7 +15,7 @@ priv fn update_cycle(mut s: App, mut c: update.Client, now: u64) -> update.Actio
             }
         }
     }
-    let (action, news) = c.poll(s.update_work(), now)?
+    let (action, news) = c.poll(s.check_work(), now)?
     s.update_reply(c.settings()?, move news)
     action
 }
@@ -64,7 +64,7 @@ test "Studio updates ask first, wait for playback, then show only signed notes a
         s.play.playing = true
         s.act(action)
         assert update_cycle(mut s, mut c, 3)? is .Wait
-        assert s.updates is .Some(u) && u.news is .Waiting
+        assert s.updates is .Some(u) && u.state is .News(.Waiting)
         scene.invalidate()
         let _ = scene.step_with(s, mut sh, glyphs, update_draw)
         assert Result.ok(log.try_recv()).is_none()
@@ -72,11 +72,11 @@ test "Studio updates ask first, wait for playback, then show only signed notes a
         let .Start(check) = update_cycle(mut s, mut c, 4)? else { assert false; return }
         let reply = c.finish(check.run(), 5)?
         s.update_reply(c.settings()?, move reply)
-        assert s.updates is .Some(u) && u.sheet is .Details && u.news is .Available(n) && n.changes == ["Parts open faster."]
+        assert s.updates is .Some(u) && u.sheet is .Details && u.state is .News(.Available(n)) && n.changes == ["Parts open faster."]
         scene.invalidate()
         let _ = scene.step_with(s, mut sh, glyphs, update_draw)
         scene.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, update_draw, update_input)
-        assert s.updates is .Some(u) && !u.open() && u.news is .Quiet
+        assert s.updates is .Some(u) && !u.open() && u.state is .News(.Quiet)
         assert s.jobs.is_empty()
         s.act(action)
         let .Start(again) = update_cycle(mut s, mut c, 6)? else { assert false; return }
@@ -170,7 +170,7 @@ test "Studio updates keep a daily notice on Home until it is opened and skipped"
         let .Start(daily) = update_cycle(mut s, mut c, 3)? else { assert false; return }
         let reply = c.finish(daily.run(), 4)?
         s.update_reply(c.settings()?, move reply)
-        assert s.updates is .Some(u) && !u.open() && u.news is .Available(_) && !u.last.is_empty()
+        assert s.updates is .Some(u) && !u.open() && u.state is .News(.Available(_)) && !u.last.is_empty()
         assert s.page is .Home && s.jobs.is_empty()
         let sh = ui.Window.headless(.Light)
         let scene = ui.Scene.open<Msg>(WINDOW_NODES, 960.0, 640.0)
@@ -202,4 +202,97 @@ test "restart waits for playback and blocks edits behind its save question" {
     strike(mut s, 60, 0)
     assert s.docs[0].editor.revision() == before && s.jobs.is_empty()
     assert s.restart is .Some(p) && p.step is .Ask(_)
+}
+
+test "Studio updates stage only the visible offer and never restart on download completion" {
+    provide { std.sys.Clock.Fixed } {
+        let s = ready("flute")
+        let gauge = DownloadGauge.new()
+        let prefs = update.Settings { daily: .Some(true), last: .None }
+        let (notice, staged) = update.recorded_install()?
+        s.update_reply(prefs, .Available(notice.clone()))
+        s.on(.Updates { msg: .Install(1) })
+        assert s.download_job(gauge).is_none()
+        s.on(.Updates { msg: .Details })
+        s.update_reply(prefs, .Available(move notice))
+        s.on(.Updates { msg: .Install(1) })
+        assert s.download_job(gauge).is_none() && s.updates_open()
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(WINDOW_NODES, 1000.0, 700.0)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, update_draw)
+        s.play.playing = true
+        s.on(.Updates { msg: .Install(2) })
+        assert s.download_job(gauge).is_none() && s.updates_open()
+        s.play.playing = false
+        s.on(.Updates { msg: .Install(2) })
+        assert !s.updates_open() && s.notation_tab().is_some()
+        let .Some(first) = s.download_job(gauge) else { assert false; return }
+        assert first.offer.size() == 4 && s.download_job(gauge).is_none()
+        s.update_reply(prefs, .Current)
+        s.play.playing = true
+        assert s.download_job(gauge).is_none()
+        assert gauge.direction() is .Pause
+        s.download_reply(DownloadReply { id: first.id, result: .Paused })
+        assert s.download_job(gauge).is_none()
+        s.play.playing = false
+        let .Some(second) = s.download_job(gauge) else { assert false; return }
+        s.download_reply(DownloadReply { id: first.id, result: .Cancelled })
+        gauge.received.store(2, .Relaxed)
+        assert s.download_job(gauge).is_none()
+        assert s.updates is .Some(u) && u.state is .Download(d) && d.status().contains("50%")
+        s.on(.Updates { msg: .Details })
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, update_draw)
+        s.download_reply(DownloadReply { id: second.id, result: .Offline })
+        assert s.download_job(gauge).is_none()
+        s.on(.Updates { msg: .Resume })
+        let .Some(last) = s.download_job(gauge) else { assert false; return }
+        s.download_reply(DownloadReply { id: last.id, result: .Ready(move staged) })
+        s.on(.Updates { msg: .Restart })
+        assert s.restart.is_none() && !s.quit && !s.updates_open()
+        s.on(.Updates { msg: .Manual })
+        assert s.updates is .Some(u) && u.state is .Ready(r) && r.number() == last.offer.number()
+        s.on(.Updates { msg: .Restart })
+        assert s.restart.is_some() && !s.quit
+    }
+}
+
+test "Studio updates cancel a paused transfer without accepting a late install click" {
+    provide { std.sys.Clock.Fixed } {
+        let s = App {}
+        let gauge = DownloadGauge.new()
+        s.update_reply(update.Settings { daily: .Some(true), last: .None }, .Available(update.recorded_install()?.0.clone()))
+        s.on(.Updates { msg: .Details })
+        s.on(.Updates { msg: .Install(1) })
+        let .Some(first) = s.download_job(gauge) else { assert false; return }
+        s.download_reply(DownloadReply { id: first.id, result: .Offline })
+        s.on(.Updates { msg: .Manual })
+        s.on(.Updates { msg: .CancelDownload })
+        let .Some(cancel) = s.download_job(gauge) else { assert false; return }
+        assert gauge.direction() is .Cancel
+        s.download_reply(DownloadReply { id: cancel.id, result: .Cancelled })
+        s.on(.Updates { msg: .Install(1) })
+        assert !s.updates_open() && s.download_job(gauge).is_none()
+        assert s.restart.is_none() && s.jobs.is_empty()
+    }
+}
+
+test "Studio updates fall back to the release page if the installation changed before dispatch" {
+    let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, std.os.Libc, WakeHost, update.Recorded(log) } {
+        let s = App {}
+        let gauge = DownloadGauge.new()
+        s.update_reply(update.Settings { daily: .Some(true), last: .None }, .Available(update.recorded_install()?.0.clone()))
+        s.on(.Updates { msg: .Details })
+        s.on(.Updates { msg: .Install(1) })
+        let .Some(job) = s.download_job(gauge) else { assert false; return }
+        s.download_reply(job.run(gauge))
+        assert Result.ok(log.try_recv()).is_none()
+        assert s.updates is .Some(u) && u.state is .Download(d) && d.step is .Manual
+        s.on(.Updates { msg: .Manual })
+        s.on(.Updates { msg: .Downloads })
+        assert s.jobs.len() == 1 && s.jobs[0] is .Url { url } && url.ends_with("/tag/v0.1.10")
+        assert s.restart.is_none() && !s.quit
+    }
 }

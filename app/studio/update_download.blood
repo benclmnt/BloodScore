@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT
+/// The window owns the accepted offer. A worker may only stage that
+/// offer, and cannot start the separate save and restart flow.
+namespace studio
+
+enum UpdateState {
+    News(update.News)
+    Download(Delivery)
+    Ready(update.Ready)
+}
+
+@derive(Copy)
+enum TransferStep {
+    Queued
+    Running(u64)
+    Stopping(u64)
+    Discard
+    Paused
+    NoSpace(u64)
+    InUse
+    Unverified
+    Manual
+}
+
+struct Delivery {
+    offer: update.LinuxUpgrade
+    received: u64 = 0
+    step: TransferStep = .Queued
+}
+
+fn Delivery.verifying(d: Delivery) -> bool { d.step is .Running(_) && d.received == d.offer.size() }
+
+fn Delivery.cancel(mut d: Delivery) {
+    if d.verifying() { return }
+    d.step = match d.step {
+        .Running(id) | .Stopping(id) => .Stopping(id)
+        _ => .Discard
+    }
+}
+
+/// The UI never waits for the worker. Cancellation takes priority over
+/// pausing, including when discarding an already paused checkpoint.
+struct DownloadGauge {
+    received: std.sync.Atomic<u64>
+    pause: std.sync.Atomic<bool>
+    cancel: std.sync.Atomic<bool>
+}
+
+fn DownloadGauge.new() -> DownloadGauge {
+    DownloadGauge { received: std.sync.Atomic.new(0u64), pause: std.sync.Atomic.new(false), cancel: std.sync.Atomic.new(false) }
+}
+
+fn DownloadGauge.direction(g: DownloadGauge) -> update.Direction {
+    if g.cancel.load(.Relaxed) { return .Cancel }
+    if g.pause.load(.Relaxed) { return .Pause }
+    .Continue
+}
+
+layer Progress(gauge: DownloadGauge): update.DownloadControl needs { WakeHost } {
+    fn checkpoint(received: u64, total: u64) -> update.Direction {
+        if gauge.received.swap(received, .Relaxed) != received { WakeHost.wake() }
+        gauge.direction()
+    }
+}
+
+struct DownloadJob {
+    id: u64
+    offer: update.LinuxUpgrade
+}
+
+struct DownloadReply {
+    id: u64
+    result: update.DownloadResult
+}
+
+fn DownloadJob.run(move job: DownloadJob, gauge: DownloadGauge) -> DownloadReply
+    needs { WakeHost, update.ReleaseTransport, std.sys.Fs, std.os.Libc } {
+    provide { Progress(gauge) } {
+        DownloadReply { id: job.id, result: job.offer.run() }
+    }
+}
+
+/// Called on activity changes and worker wakes. A paused connection
+/// needs Resume, while a pause for playback resumes on the next idle wake.
+fn App.download_job(mut s: App, gauge: DownloadGauge) -> Option<DownloadJob> {
+    let busy = s.update_work() is .Busy
+    let .Some(u) = std.mem.replace(mut s.updates, .None) else { return .None }
+    defer { s.updates = .Some(move u) }
+    if !(u.state is .Download(_)) { return .None }
+    let .Download(d) = std.mem.replace(mut u.state, .News(.Quiet)) else {
+        return .None
+    }
+    defer { u.state = .Download(move d) }
+    gauge.pause.store(busy, .Relaxed)
+    gauge.cancel.store(d.step is .Discard | .Stopping(_), .Relaxed)
+    if d.step is .Running(_) | .Stopping(_) {
+        d.received = gauge.received.load(.Relaxed)
+        return .None
+    }
+    if busy || !(d.step is .Queued | .Discard) { return .None }
+    u.attempt += 1
+    d.step = if d.step is .Discard { .Stopping(u.attempt) } else { .Running(u.attempt) }
+    gauge.received.store(d.received, .Relaxed)
+    .Some(DownloadJob { id: u.attempt, offer: d.offer.clone() })
+}
+
+fn App.download_reply(mut s: App, move reply: DownloadReply) {
+    let .Some(u) = std.mem.replace(mut s.updates, .None) else { return }
+    defer { s.updates = .Some(move u) }
+    if !(u.state is .Download(current) && (current.step is .Running(id) | .Stopping(id) && id == reply.id)) { return }
+    let .Download(d) = std.mem.replace(mut u.state, .News(.Quiet)) else { return }
+    match move reply.result {
+        .Ready(ready) => {
+            u.state = .Ready(move ready)
+            u.sheet = .Closed
+            return
+        }
+        .Cancelled => { u.sheet = .Closed; return }
+        .Paused => d.step = if d.step is .Stopping(_) { .Discard } else { .Queued }
+        .Offline => d.step = if d.step is .Stopping(_) { .Discard } else { .Paused }
+        .NoSpace(bytes) => d.step = .NoSpace(bytes)
+        .InUse => d.step = .InUse
+        .Unverified => d.step = .Unverified
+        .Manual => d.step = .Manual
+    }
+    u.state = .Download(move d)
+}
+
+fn megabytes(bytes: u64) -> u64 { (bytes + 999999) / 1000000 }
+
+fn Delivery.status(d: Delivery) -> str {
+    match d.step {
+        .Paused => "Download paused"
+        .Stopping(_) | .Discard => "Stopping…"
+        .Unverified | .Manual | .NoSpace(_) | .InUse => "Couldn’t download the update"
+        .Running(_) | .Queued => {
+            if d.verifying() { return "Verifying download…" }
+            let total = d.offer.size()
+            "Downloading BloodScore ${d.offer.number()}  •  ${d.received * 100 / total}%"
+        }
+    }
+}
+
+fn draw_delivery(d: Delivery, k: Look, mut v: ui.View<Msg>) {
+    let plain = v.style(k.push_button(false))
+    let accent = v.style(k.push_button(true))
+    let words = v.style(k.words(15.0, ui.FACE_REGULAR))
+    v.text_box("title", d.status(), .Fill, .Hug, v.style(k.words(24.0, ui.FACE_SEMIBOLD)))
+    let text = match d.step {
+        .NoSpace(bytes) => "Not enough disk space. Free up ${megabytes(bytes)} MB and try again."
+        .Manual => "This copy of BloodScore can’t update itself."
+        .InUse => "Close the other copy of BloodScore and try again."
+        .Unverified => "Couldn’t verify the update. Nothing was installed. You still have BloodScore $VERSION."
+        _ => "${d.received} of ${d.offer.size()} bytes"
+    }
+    v.text_box("status", text, .Fill, .Hug, words)
+    v.row("buttons", ui.Box { gap: 8.0, h: .Fixed { pt: 34.0 } }) { mut v =>
+        v.button_box("close", "Close", .Fixed { pt: 80.0 }, .Fill, plain, .Updates { msg: .Later })
+        v.space()
+        if !d.verifying() && d.step is .Running(_) | .Queued | .Paused | .NoSpace(_) | .InUse {
+            v.button_box("cancel", "Cancel download", .Fixed { pt: 160.0 }, .Fill, plain, .Updates { msg: .CancelDownload })
+        }
+        if d.step is .Paused | .NoSpace(_) | .InUse {
+            v.button_box("resume", if d.step is .Paused { "Resume" } else { "Try again" }, .Fixed { pt: 116.0 }, .Fill, accent, .Updates { msg: .Resume })
+        }
+        if d.step is .Manual {
+            v.button_box("downloads", "View downloads", .Fixed { pt: 144.0 }, .Fill, accent, .Updates { msg: .Downloads })
+        }
+    }
+}

@@ -6,17 +6,18 @@ namespace studio
 const UPDATE_ACTION: str = "check-for-updates"
 
 @derive(Copy)
-pub enum UpdateMsg { Manual, Toggle, Confirm, Details, Later, Skip, Downloads, Restart }
+pub enum UpdateMsg { Manual, Toggle, Confirm, Details, Later, Skip, Downloads, Install(u64), Resume, CancelDownload, Restart }
 
 @derive(Copy)
 enum UpdateSheet { Closed, First(bool), Details }
 
 struct Updates {
     daily: bool
-    ready: Option<str> = .None
+    attempt: u64 = 0
+    offer_id: u64 = 0
     last: str
     sheet: UpdateSheet = .Closed
-    news: update.News = .Quiet
+    state: UpdateState = .News(.Quiet)
     commands: Vec<update.Command> = []
 }
 
@@ -27,6 +28,13 @@ fn App.updates_open(s: App) -> bool { s.restart.is_some() || s.updates is .Some(
 fn App.update_work(s: App) -> update.Work {
     if s.restart.is_some() { return .Busy }
     s.other_work()
+}
+
+/// A newly discovered release must not supersede a download or a
+/// pending restart in this window.
+fn App.check_work(s: App) -> update.Work {
+    if s.updates is .Some(u) && !(u.state is .News(_)) { return .Busy }
+    s.update_work()
 }
 
 fn App.other_work(s: App) -> update.Work {
@@ -57,8 +65,13 @@ fn App.update_reply(mut s: App, prefs: update.Settings, move news: update.News) 
     if std.mem.replace(mut s.updates, .None) is .Some(u) {
         u.last = move last
         u.daily = prefs.daily ?? true
-        if !u.daily && !u.open() { u.news = .Quiet }
-        else if !(news is .Quiet) { u.news = move news }
+        if u.state is .News(_) {
+            if !u.daily && !u.open() { u.state = .News(.Quiet) }
+            else if !(news is .Quiet) {
+                if news is .Available(_) { u.offer_id += 1 }
+                u.state = .News(move news)
+            }
+        }
         s.updates = .Some(move u)
         s.settle_pace()
     }
@@ -66,9 +79,9 @@ fn App.update_reply(mut s: App, prefs: update.Settings, move news: update.News) 
 
 /// An already staged version remains available offline. Dismissing
 /// the sheet or quitting normally never grants permission to install.
-fn App.offer_restart(mut s: App, move version: str) {
+fn App.offer_restart(mut s: App, move ready: update.Ready) {
     let u = std.mem.replace(mut s.updates, .None) ?? Updates { daily: true, last: "" }
-    u.ready = .Some(move version)
+    u.state = .Ready(move ready)
     s.updates = .Some(move u)
 }
 
@@ -87,7 +100,7 @@ fn App.on_updates(mut s: App, choice: UpdateMsg) {
             s.updates = .Some(move u)
             return
         }
-        if u.ready.is_some() {
+        if u.state is .Ready(_) {
             let restart = choice is .Restart && u.sheet is .Details && !busy
             if choice is .Manual | .Details && !busy { u.sheet = .Details }
             if restart || choice is .Later { u.sheet = .Closed }
@@ -96,23 +109,57 @@ fn App.on_updates(mut s: App, choice: UpdateMsg) {
             s.settle_pace()
             return
         }
+        if u.state is .Download(_) {
+            let .Download(d) = std.mem.replace(mut u.state, .News(.Quiet)) else { return }
+            let keep = true
+            if choice is .Details | .Manual && !busy { u.sheet = .Details }
+            else if u.sheet is .Details {
+                match choice {
+                    .Later => {
+                        if d.step is .Unverified | .Manual { keep = false }
+                        u.sheet = .Closed
+                    }
+                    .Resume => if !busy && d.step is .Paused | .NoSpace(_) | .InUse {
+                        d.step = .Queued
+                        u.sheet = .Closed
+                    }
+                    .CancelDownload => d.cancel()
+                    .Downloads => if d.step is .Manual {
+                        s.jobs.push(.Url { url: d.offer.link() })
+                        u.sheet = .Closed
+                        keep = false
+                    }
+                    _ => {}
+                }
+            }
+            if keep { u.state = .Download(move d) }
+            s.updates = .Some(move u)
+            s.settle_pace()
+            return
+        }
         match choice {
+            .Install(id) => if !busy && u.sheet is .Details && id == u.offer_id && u.state is .News(.Available(n)) {
+                if n.clone().download() is .Some(offer) {
+                    u.state = .Download(Delivery { offer })
+                    u.sheet = .Closed
+                }
+            }
             .Manual => {
                 u.sheet = .Details
-                u.news = if busy { .Waiting } else { .Checking }
+                u.state = .News(if busy { .Waiting } else { .Checking })
                 u.commands.push(.Manual)
             }
-            .Details => if !busy && u.news is .Available(_) { u.sheet = .Details }
+            .Details => if !busy && u.state is .News(.Available(_)) { u.sheet = .Details }
             .Later | .Skip | .Downloads => if u.sheet is .Details {
-                if u.news is .Available(n) {
+                if u.state is .News(.Available(n)) {
                     if choice is .Skip { u.commands.push(.Skip(n.clone())) }
                     if choice is .Downloads { s.jobs.push(.Url { url: n.link() }) }
                 }
-                if u.news is .Checking | .Waiting | .Limited { u.commands.push(.Dismiss) }
+                if u.state is .News(.Checking | .Waiting | .Limited) { u.commands.push(.Dismiss) }
                 u.sheet = .Closed
-                u.news = .Quiet
+                u.state = .News(.Quiet)
             }
-            .Confirm | .Toggle | .Restart => {}
+            .Confirm | .Toggle | .Restart | .Resume | .CancelDownload => {}
         }
         s.updates = .Some(move u)
         s.settle_pace()
@@ -120,9 +167,13 @@ fn App.on_updates(mut s: App, choice: UpdateMsg) {
 }
 
 fn draw_update_badge(s: App, k: Look, mut v: ui.View<Msg>) {
-    if s.updates is .Some(u) && u.ready is .Some(version) && s.update_work() is .Idle {
+    if s.update_work() is .Busy { return }
+    if s.updates is .Some(u) && u.state is .Download(d) {
+        v.button_box("transfer", d.status(), .Hug, .Fixed { pt: 28.0 }, v.style(k.push_button(false)), .Updates { msg: .Details })
+    } else if s.updates is .Some(u) && u.state is .Ready(r) {
+        let version = r.number()
         v.button_box("ready", "BloodScore $version is ready", .Hug, .Fixed { pt: 30.0 }, v.style(k.push_button(false)), .Updates { msg: .Details })
-    } else if s.updates is .Some(u) && u.news is .Available(n) && s.update_work() is .Idle {
+    } else if s.updates is .Some(u) && u.state is .News(.Available(n)) && s.page is .Home {
         v.button_box("news", "BloodScore ${n.number()} is available", .Hug, .Fixed { pt: 30.0 }, v.style(k.push_button(false)), .Updates { msg: .Details })
     }
 }
@@ -155,7 +206,9 @@ fn draw_updates(s: App, u: Updates, k: Look, mut v: ui.View<Msg>) {
             return
         }
         v.key(.Escape, ui.Mods {}, .Updates { msg: .Later })
-        if u.ready is .Some(version) {
+        if u.state is .Download(d) { return draw_delivery(d, k, mut v) }
+        if u.state is .Ready(r) {
+            let version = r.number()
             v.text_box("title", "BloodScore $version is ready to install", .Fill, .Hug, title)
             v.text_box("status", "We’ll ask you to save changes. Your scores will reopen after restarting, but undo history will be cleared.", .Fill, .Hug, words)
             v.row("buttons", ui.Box { gap: 8.0, h: .Fixed { pt: 34.0 } }) { mut v =>
@@ -165,22 +218,31 @@ fn draw_updates(s: App, u: Updates, k: Look, mut v: ui.View<Msg>) {
             }
             return
         }
-        if u.news is .Available(n) {
+        if u.state is .News(.Available(n)) {
             v.text_box("title", "BloodScore ${n.number()} is available", .Fill, .Hug, title)
-            v.text("version", "You have BloodScore $VERSION.", words)
+            let size = if n.size() is .Some(bytes) { "  •  ${megabytes(bytes)} MB" } else { "" }
+            v.text("version", "You have BloodScore $VERSION.$size", words)
             v.text("new", "What’s new", v.style(k.words(17.0, ui.FACE_SEMIBOLD)))
             v.scroll("notes", ui.Box { gap: 12.0, ..ui.Box.fill() }) { mut v =>
                 for i in 0..n.changes.len() { v.text_box("note$i", "•  ${n.changes[i]}", .Fill, .Hug, words) }
+            }
+            if n.size().is_some() {
+                v.text_box("note", "Keep working while the update downloads. We’ll ask before restarting.", .Fill, .Hug, words)
             }
             v.row("buttons", ui.Box { gap: 8.0, h: .Fixed { pt: 34.0 } }) { mut v =>
                 v.button_box("skip", "Skip this version", .Fixed { pt: 138.0 }, .Fill, plain, .Updates { msg: .Skip })
                 v.space()
                 v.button_box("later", "Later", .Fixed { pt: 80.0 }, .Fill, plain, .Updates { msg: .Later })
-                v.button_box("downloads", "View downloads", .Fixed { pt: 144.0 }, .Fill, accent, .Updates { msg: .Downloads })
+                if n.size().is_some() {
+                    v.button_box("install", "Install now", .Fixed { pt: 144.0 }, .Fill, accent, .Updates { msg: .Install(u.offer_id) })
+                } else {
+                    v.button_box("downloads", "View downloads", .Fixed { pt: 144.0 }, .Fill, accent, .Updates { msg: .Downloads })
+                }
             }
             return
         }
-        let text = match u.news {
+        let .News(news) = u.state else { return }
+        let text = match news {
             .Waiting => if s.play.playing { "BloodScore will check when playback stops." } else { "BloodScore will check when you’re done." }
             .Current => "You’re up to date. You have BloodScore $VERSION."
             .Unverified => "Couldn’t verify the update. Try again later."
@@ -192,7 +254,7 @@ fn draw_updates(s: App, u: Updates, k: Look, mut v: ui.View<Msg>) {
         v.text_box("status", text, .Fill, .Hug, words)
         v.row("buttons", ui.Box { gap: 8.0, h: .Fixed { pt: 32.0 } }) { mut v =>
             v.button_box("close", "Close", .Fixed { pt: 100.0 }, .Fill, plain, .Updates { msg: .Later })
-            if u.news is .Offline | .Unverified { v.button_box("retry", "Try again", .Fixed { pt: 110.0 }, .Fill, accent, .Updates { msg: .Manual }) }
+            if news is .Offline | .Unverified { v.button_box("retry", "Try again", .Fixed { pt: 110.0 }, .Fill, accent, .Updates { msg: .Manual }) }
         }
     }
 }

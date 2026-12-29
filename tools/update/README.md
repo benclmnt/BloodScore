@@ -66,7 +66,15 @@ The test workspace keeps Blood 0.0.25’s experimental HTTP and TLS packages out
 
 Run `tools/test-update.sh` in a disposable directory. The transfer tests use local fixtures. Each checkpoint belongs to a single installation and signed archive digest and size. No delivery URL is persisted. On a new attempt, the worker starts at the asset ID, requests at most 1 MiB per range and checks the returned start, end, total and body length. A full response replaces the prefix from byte zero. An unusable partial response gets one ordinary request. A lost connection preserves the last completed block.
 
-The Linux x86-64 rehearsal cancels a partial file, resumes a second attempt with twelve bytes missing and pauses before verification. A fresh offer for the same release rechecks the inventory and entire local archive before staging. Check that no transaction folder exists while paused and that the partial disappears after cancellation or successful verification. A changed prefix must fail verification and be discarded. Unexpected files and links must remain untouched. Studio still has no live download controls.
+The Linux x86-64 rehearsal cancels a partial file, resumes a second attempt with twelve bytes missing and pauses before verification. Resuming the accepted offer rechecks the inventory and entire local archive before staging. Check that no transaction folder exists while paused and that the partial disappears after cancellation or successful verification. A changed prefix must fail verification and be discarded. Unexpected files and links must remain untouched.
+
+## Check Studio download controls
+
+Run `blood test --frozen app/studio/updates_tests.blood app/studio/restart_tests.blood`. The headless window uses recorded notices and simulated worker replies. It also runs the download worker with an ineligible destination to check that no request leaves Studio. The installed app still has no live feed.
+
+For a notice alone, expect **View downloads**. For an eligible offer, check the size and select **Install now**. Keep editing and reopen the progress details from Home or the score status bar. Playback pauses the worker at a checkpoint. A lost connection waits for **Resume**. Cancel a paused attempt and confirm that its old replies cannot restart the transfer. A completed download stays ready when the sheet closes. Only **Restart and install** starts the save prompts.
+
+The isolated Linux test in `tools/test-update.sh` exercises the other side of this boundary with signed fixture packages. It checks the accepted release and previous installation in the ready result, then replaces the signed record and verifies that the old offer cannot start another transfer or authorize a switch.
 
 ## Rehearse the Windows launchers
 
