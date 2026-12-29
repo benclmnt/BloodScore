@@ -291,6 +291,33 @@ fn next() { pick(ix.to_u16()) }
         self.assertNotEqual(expected, music(first.replace("Tie", "Slur") + second))
         self.assertNotEqual(expected, music(second + first))
 
+    def test_mei_checks_the_active_kit_and_the_head_of_each_chord_and_grace(self):
+        cases = {name: source for name, source, _ in destinations.mei_cases()}
+
+        def notes(name):
+            return destinations.mei_notes(destinations.ET.fromstring(cases[name]).find("Score"))
+
+        pitched = (False, [("38", "normal", False, None)])
+        hit = (False, [("38", "normal", True, "Concert snare")])
+        self.assertEqual(notes("mei-timpani"), [pitched, pitched])
+        self.assertEqual(notes("mei-snare"), [hit, hit])
+        self.assertEqual(notes("mei-kit-change"), [pitched, hit])
+        for shape in ("diamond", "cross", "slash"):
+            marked = ("45", shape, False, None)
+            self.assertEqual(notes(f"mei-chord-{shape}"), [pitched, (False, [*pitched[1], marked])])
+            self.assertEqual(notes(f"mei-grace-{shape}"), [pitched, (True, [marked]), pitched])
+
+    def test_mei_refusal_cannot_change_the_destination_or_its_neighbours(self):
+        out = self.case / "song.mei"
+        out.write_bytes(b"previous")
+        refused = destinations.MEI_REFUSED
+        for cmd in ("echo other >song.mei", "rm song.mei", "touch backup"):
+            with self.assertRaisesRegex(ValueError, "changed"):
+                destinations.check("/bin/sh", self.case, ["-c", cmd + f"; exit {refused}"], refused, self.case, out)
+            out.write_bytes(b"previous")
+        with self.assertRaisesRegex(ValueError, "expected just"):
+            destinations.check("/bin/sh", self.case, ["-c", "exit 0"], refused, self.case, out)
+
     def test_refusal_must_preserve_project_contents_and_links(self):
         link = self.case / "link.mscx"
         link.symlink_to(self.score.name)

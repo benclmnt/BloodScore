@@ -24,19 +24,26 @@ def tree(root):
     return result
 
 
-# Failure.NotSupported and Failure.OutFileOpen as process exit statuses.
+# Failure.NotSupported, OutFileOpen and MeiExport as process exit statuses.
 PARTS_REFUSED = 4
 OUTPUT_REFUSED = 1330 % 256
+MEI_REFUSED = 1333 % 256
 
 
-def check(binary, cwd, args, expected, protected):
+def check(binary, cwd, args, expected, protected, output=None):
     before = tree(protected)
     result = subprocess.run([binary, *args], cwd=cwd, capture_output=True, timeout=30)
     after = tree(protected)
     changed = [str(k) for k in sorted(before.keys() | after.keys()) if before.get(k) != after.get(k)]
+    if output is not None and result.returncode == 0:
+        if changed != [str(output.relative_to(protected))]:
+            raise ValueError(f"expected just {output.name} to change, changed {changed}")
+        return result
     if changed or result.returncode != expected:
         raise ValueError(f"exit {result.returncode}, expected {expected}, changed {changed}, "
                          + result.stderr.decode(errors="replace")[:250])
+    if output is not None:
+        return result
 
 
 REGION = '{"start":{"staff":1,"measure":1},"end":{"staff":1,"measure":1}}'
@@ -90,6 +97,71 @@ def inline_parts(binary, source, root, case):
         return
     flags = ["-t"] if case == "in-place-test" else []
     check(binary, root, [*flags, "-o", song, song], OUTPUT_REFUSED if flags else PARTS_REFUSED, root)
+
+
+# The same written D belongs to timpani or to a named snare in a kit.
+# Check assignments at the attack, including a change in the middle of a bar.
+def mei_cases():
+    pitched = ('<Instrument id="timpani"><trackName>Timpani</trackName>'
+               '<instrumentId>percussion.timpani</instrumentId><Channel><program value="47"/></Channel></Instrument>')
+    kit = ('<Instrument id="drumset"><useDrumset>1</useDrumset><Drum pitch="38">'
+           '<head>0</head><line>3</line><voice>0</voice><name>Concert snare</name><stem>1</stem></Drum></Instrument>')
+    change = f'<InstrumentChange>{kit}<init>1</init><text>Kit</text></InstrumentChange>'
+    hit = "<Note><pitch>38</pitch><tpc>16</tpc></Note>"
+    half = f"<Chord><durationType>half</durationType>{hit}</Chord>"
+
+    def source(voice, instrument=pitched):
+        return (f'<museScore version="4.70"><Score><Part><Staff/>{instrument}</Part>'
+                f'<Staff><Measure><voice>{voice}</voice></Measure></Staff></Score></museScore>')
+
+    yield "mei-timpani", source(half + half), None
+    yield "mei-snare", source(half + half, kit), b"drum assignments"
+    yield "mei-kit-change", source(half + change + half), b"drum assignments"
+    for head in ("diamond", "cross", "slash"):
+        marked = f"<Note><pitch>45</pitch><tpc>17</tpc><head>{head}</head></Note>"
+        chord = f"<Chord><durationType>half</durationType>{hit}{marked}</Chord>"
+        grace = f"<Chord><acciaccatura/><durationType>eighth</durationType>{marked}</Chord>"
+        yield f"mei-chord-{head}", source(half + chord), b"noteheads"
+        yield f"mei-grace-{head}", source(half + grace + half), b"noteheads"
+
+
+def mei_notes(score):
+    """Group the notes of these single-voice probes by attack and active drum map."""
+    if score is None:
+        raise ValueError("missing percussion score")
+    instrument = score.find("./Part/Instrument")
+    attacks = []
+    for item in score.findall("./Staff/Measure/voice/*"):
+        if item.tag == "InstrumentChange":
+            instrument = item.find("Instrument")
+        if item.tag != "Chord":
+            continue
+        kit = instrument is not None and instrument.findtext("useDrumset") == "1"
+        drums = {d.get("pitch"): d.findtext("name") for d in instrument.findall("Drum")} if kit else {}
+        notes = []
+        for note in item.findall("Note"):
+            pitch = note.findtext("pitch")
+            notes.append((pitch, note.findtext("head", "normal"), kit, drums.get(pitch)))
+        attacks.append((item.find("acciaccatura") is not None, sorted(notes)))
+    return attacks
+
+
+def mei_export(binary, root, source, reason):
+    song, output = root / "song.mscx", root / "out.mei"
+    song.write_text(source)
+    output.write_bytes(b"previous edition")
+    # An unsupported export must leave the whole directory intact.
+    result = check(binary, root, ["-o", output, song], MEI_REFUSED if reason else 0, root, output)
+    if result.returncode:
+        if reason not in result.stderr:
+            raise ValueError(f"wrong refusal: {result.stderr[:250]}")
+        return
+    back = root / "back.mscx"
+    check(binary, root, ["-o", back, output], 0, root, back)
+    expected = mei_notes(ET.parse(song).find("Score"))
+    actual = mei_notes(ET.parse(back).find("Score"))
+    if not expected or expected != actual:
+        raise ValueError(f"MEI changed percussion or noteheads {expected} -> {actual}")
 
 
 def exercise(binary, fixtures, root, case):
@@ -146,11 +218,16 @@ def main():
     fixtures = Path(os.environ["REFERENCE"]) / "src/src/engraving/tests/parts_data"
     status = 0
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
+    mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", *cuts):
+                 "in-place", "in-place-test", "archive", *cuts, *mei):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
-                skipped = exercise(binary, fixtures, Path(tmp).resolve(), case)
+                root = Path(tmp).resolve()
+                if case in mei:
+                    skipped = mei_export(binary, root, *mei[case])
+                else:
+                    skipped = exercise(binary, fixtures, root, case)
                 print(f"SKIP {case} {skipped}" if skipped else f"PASS {case}")
             except (OSError, ValueError, ET.ParseError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
                 print(f"FAIL {case} {error}")
