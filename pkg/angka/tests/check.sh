@@ -549,6 +549,39 @@ grep -Fxq 'key arc tie 1:2 2:1' "$tmp/report"
 grep -Fxq '  beat 2  <2~> vs <2>' "$tmp/report"
 grep -Fxq 'by bar ??✓' "$tmp/report"
 grep -Fq 'digits and marks 3/3, written rhythm 3/3' "$tmp/report"
+# A tie inside a longer slur is not ambiguous. Check the incoming
+# attack even if every syllable and both slur endpoints still match.
+printf 'do = c\n2 ketuk\n| (1 2~ |\nw1: Pa\n| 2 3) |\nw1: |\n| 4 5 |\nw1: gi ku\n' > "$tmp/bridge.angka"
+tr -d '~' < "$tmp/bridge.angka" > "$tmp/extra.angka"
+"$proof" --photo "$tmp/bridge.angka" "$tmp/bridge.angka" > "$tmp/report"
+grep -Fxq 'by bar ✓✓✓' "$tmp/report"
+if "$proof" --photo "$tmp/bridge.angka" "$tmp/extra.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq '  incoming tie  <yes> vs <no>' "$tmp/report"
+grep -Fxq 'by bar ××✓' "$tmp/report"
+if "$proof" --photo "$tmp/extra.angka" "$tmp/bridge.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq '  incoming tie  <no> vs <yes>' "$tmp/report"
+grep -Fxq 'by bar ××✓' "$tmp/report"
+# A continuation carries the tie; a later digit in the group ends it.
+# A gap elsewhere blocks the draft chart, not the written comparison.
+printf "do = c\n2 ketuk\n| [(12~'] . |\n| 2 3) |\n| 4 5 |\n" > "$tmp/bridge.angka"
+printf 'do = c\n2 ketuk\n| [(12~] [2.] |\n| 2 3) |\n| ? |\n' > "$tmp/extra.angka"
+status=0
+"$proof" --photo "$tmp/bridge.angka" "$tmp/extra.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+test "$status" = 40
+grep -Fxq '  incoming tie  <yes> vs <no>' "$tmp/report"
+grep -Fxq 'by bar ××?' "$tmp/report"
+# Only a bare gap leaves the tie unknown. Never infer a new attack.
+for mark in '?' '?@' '?@~'; do
+    printf 'do = c\n2 ketuk\n| [(1%s] . |\n| 2 3) |\n| 4 5 |\n' "$mark" > "$tmp/gap.angka"
+    status=0
+    "$proof" --photo "$tmp/bridge.angka" "$tmp/gap.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+    test "$status" = 40
+    case $mark in
+        '?') grep -Fxq 'by bar ??✓' "$tmp/report"; grep -Fxq '  incoming tie unverified' "$tmp/report" ;;
+        '?@') grep -Fxq 'by bar ?×✓' "$tmp/report" ;;
+        '?@~') grep -Fxq 'by bar ?✓✓' "$tmp/report" ;;
+    esac
+done
 # Swapping a single underline for a double changes no pitches or
 # words. Losing an octave dot or a breath leaves the rhythm intact.
 cat > "$tmp/scans.angka" <<'EOF'

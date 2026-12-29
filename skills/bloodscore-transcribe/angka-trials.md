@@ -318,6 +318,8 @@ pkg/angka/tests/proof.sh --photo key.angka corrected.angka
 
 On a complete draft this runs `--blanks` and `--unison` and withholds each affected bar, even for an exact guess. An ambiguous arc across a barline withholds both bars. The report also lists `key arc` for an ambiguous pair missing from the draft. For example, if you miss the tie in `| 1 2~ |` followed by `| 2 3 |`, the second bar starts with a new attack. Its digits match but it earns no credit. For example, `confirm arc tie 2:5 3:1` asks about the last digit of bar 2 and the first of bar 3. A blank lyric column in bar 2 won't cost that bar twice. Append any other uncertain bar numbers.
 
+An `incoming tie` difference changes the first attack of the bar, even inside a longer slur. For example, dropping the tie in `| (1 2~ |` followed by `| 2 3) |` costs both bars. The digits, rhythm and syllable positions can still match. If a gap hides the start of that tie, the second bar stays unverified until you can see the arc.
+
 To grade the **visible line ends** instead of the key's literal `Break` instructions, supply the `.systems` file from the original print, not a replay:
 
 ```sh

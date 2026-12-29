@@ -282,7 +282,7 @@ shift 2
 for n in "$@"; do
     [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad bar number: $n" >&2; exit 2; }
 done
-awk -v uncertain="$*" -v status="$status" -v readings="$readings" '
+awk -v uncertain="$*" -v status="$status" -v readings="$readings" -v photo="$photo" '
 function compare(label, a, b) {
     if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
 }
@@ -402,6 +402,15 @@ original {
         # Remaining question marks stand for missing music, not flags.
         # A hidden digit must not disappear from either diagnostic.
         if (index($0, "?")) missing[b] = 1
+        # A tie changes the first attack of the next bar even inside a
+        # longer slur, where --unison correctly finds no ambiguity.
+        # Look past continuation dots and the barline. Only a bare
+        # gap can hide the outgoing tie; a marked gap shows its arcs.
+        tail = $0
+        sub(/(\[|\]|[.: |])+$/, "", tail)
+        if (tail ~ /~\047?$/) incoming[file,b+1] = "yes"
+        else if (tail !~ /[^(][?]$/) incoming[file,b+1] = "no"
+        else if (photo && file == 2 && incoming[1,b+1] == "yes") obscured[b+1] = pending_tie[b+1] = 1
         notes[file,b] = $0
     }
     next
@@ -491,7 +500,8 @@ END {
         wrap = ends && printed[i] != copied[i]
         if (ends && printed[i] && !wrap) correct_ends++
         if (wrap && !printed[i]) extra_ends++
-        music = wrap || notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
+        tie = (1,i) in incoming && (2,i) in incoming && incoming[1,i] != incoming[2,i]
+        music = tie || wrap || notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
         # No alignment across a missing bar.
         if ((1,i) in digits && bars[1] == bars[2]) {
             scanned++
@@ -519,6 +529,8 @@ END {
             if (i in pending_end) print "  closing barline unverified"
             compare("section", section[1,i], section[2,i])
             compare("sign", sign[1,i], sign[2,i])
+            if (i in pending_tie) print "  incoming tie unverified"
+            if (tie) compare("incoming tie", incoming[1,i], incoming[2,i])
             if (wrap) compare("line end", printed[i], copied[i])
             notation(i)
         }
