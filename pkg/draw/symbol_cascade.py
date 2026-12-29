@@ -133,6 +133,10 @@ SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm',
 # from a single face in every style: Helvetica for Leland, else SFNS Regular.
 ENGRAVED_UI, ENGRAVED_SANS = 60, 61
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
+# The Chinese face of the system font keeps its outlines in Apple's hvgl table.
+# The public face has the same design, 2.7% larger. Studio uses the regular
+# weight for bold text too.
+READABLE_HAN = {'.AppleSimplifiedChineseFont-Regular': 'PingFangSC-Regular'}
 
 
 def font_codes(pdf):
@@ -546,6 +550,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         dense[script] = defaultdict(list)
         for i, row in probe(mscore, primary, [samples], ('Lo',)):
             name, = {n for c, names in row.items() if c in samples for n in names}
+            name = READABLE_HAN.get(name, name)
             dense[script][name].append(i)
             selected[name].update(block)
     # Unlike the main unified block, supplementary Han is sparse. Probe
@@ -556,6 +561,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     for code in (0x2003e, 0x20021, 0x2053f):
         for i, row in probe(mscore, primary, ([code],), ('Lo',)):
             name, = row[code]
+            name = READABLE_HAN.get(name, name)
             if name not in han_chains[i]:
                 han_chains[i].append(name)
     supplementary = {name for chain in han_chains.values() for name in chain}
