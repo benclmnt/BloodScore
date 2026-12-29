@@ -298,15 +298,20 @@ fn next() { pick(ix.to_u16()) }
         def notes(name):
             return destinations.mei_notes(destinations.ET.fromstring(cases[name]).find("Score"))
 
-        pitched = (False, [("38", "normal", False, None)])
-        hit = (False, [("38", "normal", True, "Concert snare")])
+        plain = ["", "", ""]
+        pitched = (False, [("38", "normal", plain, False, None)])
+        hit = (False, [("38", "normal", plain, True, "Concert snare")])
         self.assertEqual(notes("mei-timpani"), [pitched, pitched])
         self.assertEqual(notes("mei-snare"), [hit, hit])
         self.assertEqual(notes("mei-kit-change"), [pitched, hit])
         for shape in ("diamond", "cross", "slash"):
-            marked = ("45", shape, False, None)
+            marked = ("45", shape, plain, False, None)
             self.assertEqual(notes(f"mei-chord-{shape}"), [pitched, (False, [*pitched[1], marked])])
             self.assertEqual(notes(f"mei-grace-{shape}"), [pitched, (True, [marked]), pitched])
+        for name, looks in (("dead", ["1", "", ""]), ("name", ["", "name-pitch", ""]),
+                            ("length", ["", "", "whole"])):
+            marked = ("45", "normal", looks, False, None)
+            self.assertEqual(notes(f"mei-{name}"), [pitched, (False, [marked])])
 
     def test_mei_refusal_cannot_change_the_destination_or_its_neighbours(self):
         out = self.case / "song.mei"
