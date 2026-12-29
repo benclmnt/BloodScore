@@ -227,6 +227,12 @@ master after the edit, undo and redo, both live and after MSCZ reopen.
 Random pitch and transpose edits also compare surviving noteheads in
 every view by their live item IDs.
 
+Run `EDITTEST_GLISS_CAPS=1 blood test --frozen --dev app/edittest/gliss_caps_tests.blood`
+to compare the two ends of each straight glissando with the painted
+staff strokes. The sweep varies direction, staff size, line distance,
+printable width and a system break. Slant, continuity across the break
+and the effect of dragging the end are checked even without the flag.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose
