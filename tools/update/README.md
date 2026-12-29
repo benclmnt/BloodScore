@@ -104,14 +104,18 @@ In the Linux x86-64 rehearsal the installed desktop probe starts the recovery co
 
 A second CLI already running must defer the update. A new CLI must be unable to start while the helper awaits shutdown. Cancelling at that point must leave the journal absent and allow another ordinary launch. Only a complete shutdown message for this transaction followed by EOF allows the helper to take exclusive locks and recheck the trees. Closing the pipe alone leaves the old version selected.
 
-The initiating probe releases its installation lock after simulated shutdown and stays alive to collect the result of the test. The production Studio shutdown and session restore paths still need integration.
+The initiating probe releases its installation lock after simulated shutdown and stays alive to collect the result of the test. An additional pair of runs uses Studio’s private launch arguments. The editor derives its location from the running executable. The helper accepts only the name of its sibling installation. Check both acceptance and a failed candidate followed by a successful fallback. These runs still use the small probe executables.
 
 ## Rehearse a Studio session
 
-Run `blood test --frozen app/studio -k "restart session"`. The headless tests use temporary projects and a private temporary settings directory. The desktop and the process tests are separate. Neither enables updating an installed application.
+Run `blood test --frozen app/studio -k "restart"`. The headless tests use temporary projects and a private temporary settings directory. The desktop and the process tests are separate. Neither enables updating an installed application.
 
 Studio checks each clean native project against its saved bytes before recording the file identity, digest, tab order and reading positions. A session contains neither project data nor undo history. A new record cannot overwrite an existing file. A trial checks the session and opens each project from the same bytes it compared. Reading a session leaves the recent files list and the record alone.
 
 If an unchanged project fails to open, the previous version can retry the entire session. A moved or changed file stays pending while the other projects reopen. Even an identical copy at the original path requires a decision if its file identity changed. Acknowledgement retires the exact record used by this trial and keeps only unresolved entries for a later choice. Replacing a record before acknowledgement must leave the replacement untouched.
 
 The Linux process test uses a marker in place of the private session. Both versions derive its identity from the installation location, both signed trees and the private transaction token. The helper gets only the token and project count. Interrupted or unsuccessful restarts leave the marker for recovery. The selected desktop removes it only after it can continue under its own lock.
+
+A Studio build with no update identity ignores the private protocol and rejects its switches as unknown options. Only a disposable Linux rehearsal build can supply a client and system version in `update_build`. There is no runtime override. A staged release must match the signed record again after the save prompts. Studio publishes the session after helper preflight and sends shutdown permission only after joining the sound, export and reader workers. During the first window turn only resize events reach the editor. Settings reads, prompts for missing files and parts, and editing wait for confirmation.
+
+The synthetic process tests and the headless score tests do not qualify a platform for release. Rehearse the complete packaged desktop with a disposable home and installation, including the real window, helper exit, changed files and rollback, before enabling installation.

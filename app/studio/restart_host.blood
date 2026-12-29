@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: MIT
+/// The real event loop and the offline rehearsal share this boundary.
+/// A build without a release identity has no private command-line modes.
+namespace studio
+
+struct UpdateBuild {
+    client: update.Client
+    system: str
+}
+
+// Only a disposable rehearsal build supplies these values. No environment
+// variable, preference or command-line option can opt a release into it.
+fn update_build() -> Option<UpdateBuild> { .None }
+
+fn session_file(binding: [u8; 32]) -> SessionFile needs { std.sys.Env } fails { RestartError } {
+    let parent = std.path.parent(settings_path()) ?? fail RestartError.NotReady
+    if !bscore.absolute_path(parent) { fail .NotReady }
+    SessionFile { directory: std.path.join(parent, "sessions"), binding }
+}
+
+fn leave_running(move child: std.sys.IoChild) -> u8 needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => 0
+        .Err(e) => {
+            let std.sys.IoDetachError { child: live, error: _ } = move e
+            if (try live.close_exit()) is .Ok(.Code { code }) { return code }
+            1
+        }
+    }
+}
+
+/// Keep the lock outside the UI loop until all workers have joined.
+/// A trial acquires it only through the helper's durable decision.
+linear struct EditorLifetime {
+    editor: Option<update.Running>
+    waiting: Option<update.Waiting>
+}
+
+fn EditorLifetime.finish(move life: EditorLifetime, status: u8) -> u8 needs { bscore.Machine } {
+    let EditorLifetime { editor, waiting } = move life
+    if move waiting is .Some(w) {
+        let .Some(app) = move editor else { w.cancel(); return 1 }
+        if status != 0 { w.cancel(); app.release(); return status }
+        let helper = w.finish(move app) ?? return 1
+        return leave_running(move helper)
+    }
+    if move editor is .Some(app) { app.release() }
+    status
+}
+
+fn EditorLifetime.accept(mut life: EditorLifetime, launch: update.Launch) -> bool needs { bscore.Machine, std.os.Libc } {
+    let editor = launch.confirm() ?? return false
+    if std.mem.replace(mut life.editor, .Some(move editor)) is .Some(old) { old.release(); return false }
+    true
+}
+
+fn App.ready_for_handoff(s: App) -> bool {
+    s.restart is .Some(p) && p.step is .Ready(_) && s.jobs.is_empty()
+}
+
+fn App.handoff(mut s: App, mut life: EditorLifetime, ready: update.Ready)
+    needs { bscore.Machine, std.os.Libc } fails { RestartError, update.Problem, update.Rejection, std.os.Errno, std.sys.IoError } {
+    if !s.ready_for_handoff() || s.other_work() is .Busy { fail .NotReady }
+    let .Some(editor) = life.editor else { fail .NotReady }
+    let waiting = ready.prepare(editor, s.docs.len())?
+    errdefer waiting.cancel()
+    let file = session_file(waiting.binding())?
+    if !std.sys.Fs.exists(file.directory)? { std.sys.Fs.create_dir_mode(file.directory, 0o700)? }
+    let _ = s.publish_restart(file)?
+    if std.mem.replace(mut life.waiting, .Some(move waiting)) is .Some(old) { old.cancel() }
+}
+
+fn App.restart_failed(mut s: App) {
+    s.restart = .None
+    s.jobs.push(.Error { title: "The update was not installed", text: "BloodScore couldn’t prepare to restart. Your scores are still open." })
+}
+
+fn App.after_confirmation(mut s: App, restored: RestoredSession, rollback: bool) needs { std.sys.Fs } {
+    let consumed: Option<()> = try restored.acknowledge()
+    if consumed.is_none() {
+        s.jobs.push(.Error { title: "BloodScore couldn’t clear the restart record", text: "Your saved scores are unchanged." })
+    }
+    if rollback {
+        s.prompts.push(Prompt { title: "The update was not installed", text: "The new version didn’t start. BloodScore $VERSION was put back.", buttons: ["Close"], tag: 1 })
+    }
+    for (path, folder) in restored.missing {
+        s.prompts.push(Prompt { title: "Couldn’t find the part “$folder”", text: "The full score “${file_name(path)}” is open.", buttons: ["Close"], tag: 1 })
+    }
+    for p in restored.pending.projects {
+        s.prompts.push(Prompt { title: "Couldn’t reopen “${file_name(p.path)}”", text: "The file changed or is no longer at ${p.path}.", buttons: ["Locate score…", "Later"], tag: 13 })
+    }
+}
+
+/// Only settings reads can precede a trial. Keep them queued for the
+/// ordinary event loop, including custom page or background pictures.
+fn App.restore_startup(mut s: App, file: SessionFile, progress: bool)
+    -> RestoredSession needs { bscore.Machine, std.tasks.Tasks } fails { RestartError, std.sys.IoError } {
+    if s.jobs.any({ j => !(j is .ReadTiles | .ReadHouse { tell: false }) }) { fail .NotReady }
+    s.show_welcome = false
+    let later = std.mem.take(mut s.jobs)
+    defer { for job in move later { s.jobs.push(move job) } }
+    s.restore_session(file, progress)?
+}

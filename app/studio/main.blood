@@ -6,8 +6,29 @@ namespace studio
 pub enum Win { Main }
 
 pub fn main() -> u8 {
-    let args = provide { bscore.Machine, std.sys.FsSys } {
-        let a = read_args(std.os.args())
+    let args = provide { bscore.Machine, std.sys.FsSys, std.os.Libc } {
+        let argv = std.os.args()
+        let a = read_args(argv)
+        if std.os.target() is .Linux && update_build() is .Some(build) {
+            if argv.len() == 2 && argv[0] == update.INSTALL {
+                let child = build.client.install(argv[1], build.system) ?? return 1
+                return leave_running(move child)
+            }
+            if argv == [update.PROBE] {
+                return provide { StudioHost } {
+                    for (_, name) in FACES {
+                        if !(std.sys.Fs.exists(face_file(name)) ?? false) { return 1 }
+                    }
+                    0u8
+                }
+            }
+            if argv == [update.TRIAL] || argv == [update.RESTORE] {
+                let launch = build.client.launch(argv[0]) ?? return 1
+                a = Args { launch: .Some(move launch) }
+            } else if !a.help && a.unknown.is_empty() && !a.dry && !a.latency && a.shot.is_empty() {
+                a.ready = build.client.staged(build.system) ?? .None
+            }
+        }
         let here = std.sys.cwd() catch { _ => "" }
         a.paths = [full_path(here, p) for p in a.paths]
         a
@@ -18,9 +39,9 @@ pub fn main() -> u8 {
         }
         return if args.help { 0 } else { 2 }
     }
-    provide { ui.WindowHost, ui.MacUnsafeHost, StudioHost, WakeHost, SoundHost, bscore.Machine, std.tasks.PoolTasks } {
-        let installation = update.running() ?? return 1
-        defer installation.release()
+    provide { ui.WindowHost, ui.MacUnsafeHost, StudioHost, WakeHost, SoundHost, bscore.Machine, std.tasks.PoolTasks, std.os.Libc } {
+        let editor: Option<update.Running> = if args.launch.is_some() { .None } else { .Some(update.running() ?? return 1) }
+        let life = EditorLifetime { editor: move editor, waiting: .None }
         let sounds: std.sync.Channel<Sound> = std.sync.Channel.new(0)
         let orders: std.sync.Channel<Option<ExportOrder>> = std.sync.Channel.new(0)
         let done: std.sync.Channel<ExportResult> = std.sync.Channel.new(0)
@@ -39,9 +60,9 @@ pub fn main() -> u8 {
             status = if std.os.target() is .Linux {
                 let h = std.hot.box_new(LinuxCanvas {})
                 defer std.hot.box_drop<LinuxCanvas>(h)
-                provide { LinuxInk(h) } { run(args, early, ahead.clone(), sounds, orders, done, gauge) }
+                provide { LinuxInk(h) } { run(args, early, ahead.clone(), sounds, orders, done, gauge, mut life) }
             } else {
-                provide { InkDevice, NativeInk } { run(args, early, ahead.clone(), sounds, orders, done, gauge) }
+                provide { InkDevice, NativeInk } { run(args, early, ahead.clone(), sounds, orders, done, gauge, mut life) }
             }
             let _ = orders.send(.None)
             let _ = sounds.send(.Quit)
@@ -53,7 +74,7 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move orders)
         std.sync.Channel.release(move done)
         std.sync.Channel.release(move early)
-        status
+        life.finish(status)
     }
 }
 
@@ -62,6 +83,8 @@ pub fn main() -> u8 {
 /// `--dry` runs the steps without any window or picture, also while nobody is logged in at the Mac.
 /// `--latency` times interactions with the score instead, after those steps, and fails if one takes longer than a frame.
 struct Args {
+    launch: Option<update.Launch> = .None
+    ready: Option<update.Ready> = .None
     paths: Vec<str> = []
     shot: str = ""
     /// Earlier --shot paths and the exclusive end of their steps in actions.
@@ -143,7 +166,7 @@ priv const SHOT_TURNS: u64 = 8
 /// `ahead` is the score being read already, which will come through `early`.
 /// One turn of the loop of the window: takes what came in, draws, and hands on what the app wants done; false once the window is gone.
 /// Waits for events unless something is due.
-priv fn Stage.turn(mut g: Stage, mut r: ui.app.Runner<Win, Msg>, width: f32) -> bool needs { ui.WindowHost, StudioHost, InkHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn Stage.turn(mut g: Stage, mut r: ui.app.Runner<Win, Msg>, width: f32, trial: bool = false) -> bool needs { ui.WindowHost, StudioHost, InkHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     // A write in keep_up can finish quitting after the last input message.
     if g.app.ready_to_exit() { return false }
     r.next(
@@ -159,19 +182,22 @@ priv fn Stage.turn(mut g: Stage, mut r: ui.app.Runner<Win, Msg>, width: f32) -> 
             sh.on_change { info => .Resized { info } }
             sh.on_close(.Do { action: studio.tables.action_ix("quit") })
             sh.on_quit(.Do { action: studio.tables.action_ix("quit") })
-            for (key, wait, msg) in move s.clocks() { sh.every(key, wait, msg) }
+            if !trial { for (key, wait, msg) in move s.clocks() { sh.every(key, wait, msg) } }
             if s.watches_host() { sh.fd(s.host_fd, .HostWake) }
         },
         { _, g, mut v => g.draw(mut v) },
-        { mut g, move m, mut cmds => g.take(move m, mut cmds) },
+        { mut g, move m, mut cmds =>
+            if !trial || m is .Resized { .. } { g.take(move m, mut cmds) }
+        },
     )
 }
 
-priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sounds: std.sync.Channel<Sound>, orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge) -> u8 needs { ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, SoundHost, bscore.Machine, std.tasks.Tasks } {
+priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sounds: std.sync.Channel<Sound>, orders: std.sync.Channel<Option<ExportOrder>>, done: std.sync.Channel<ExportResult>, gauge: ExportGauge, mut life: EditorLifetime) -> u8 needs { std.os.Libc, ui.WindowHost, ui.MacUnsafeHost, StudioHost, InkHost, SoundHost, bscore.Machine, std.tasks.Tasks } {
     let began = std.perf.now_ns()
     let shooting = !args.shot.is_empty()
     let hidden = shooting || args.latency || args.dry
     let g = Stage.new(hidden, args.trace)
+    if args.ready is .Some(ready) { g.app.offer_restart(ready.number()) }
     g.app.shares_clips = !hidden
     for path in args.paths { g.load(path) }
     let latency: Option<Latency> = .None
@@ -188,7 +214,7 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
         if g.app.shows_scores() { g.run_steps(args.actions) }
         return if g.app.shows_scores() { 0 } else { 1 }
     }
-    if !hidden { StudioHost.take_files() }
+    if !hidden && args.launch.is_none() { StudioHost.take_files() }
     // `ui` would try again for ever, with nobody to see it.
     if hidden && InkHost.ready() == 0 {
         std.sys.Stdio.eprintln("studio: can't draw here, as the renderer is unavailable in this session; --dry needs none")
@@ -205,6 +231,19 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
     g.dress()
     for (face, file) in FACES { r.font(face, face_file(file)) }
     mark(args.trace, began, "fonts registered")
+    if args.launch is .Some(launch) {
+        // A trial runs no jobs, menus, autosaves, timers or sound commands.
+        // Only resize can reach the editor before the first window opens.
+        update.Milestone.Resources.report() ?? return 1
+        let file = session_file(launch.binding()) ?? return 1
+        let restored = g.app.restore_startup(file, true) ?? return 1
+        r.wake_now()
+        if !g.turn(mut r, args.width, true) || !r.is_open(.Main) { return 1 }
+        if !life.accept(launch) { return 1 }
+        g.app.after_confirmation(restored, launch.rolled_back())
+        StudioHost.take_files()
+        r.invalidate(.Main)
+    }
     // The first turn opens the window and would then wait two seconds for an event before scores are loaded.
     r.wake_now()
     while (shooting || g.welcome(mut r, args, sounds, mut frame)) && g.turn(mut r, args.width) {
@@ -226,6 +265,15 @@ priv fn run(args: Args, early: std.sync.Channel<FirstRead>, move ahead: str, sou
         g.await_first(early, mut ahead)
         let up = Upkeep {}
         r.with_window(.Main) { mut w => up = g.keep_up(mut w) }
+        if g.app.ready_for_handoff() {
+            if args.ready is .Some(ready) {
+                let published: Option<()> = try g.app.handoff(mut life, ready)
+                if published.is_some() { return 0 }
+            }
+            g.app.restart_failed()
+            up.draw = true
+            up.again = true
+        }
         if up.fitted { mark(args.trace, began, "window open") }
         if up.draw { r.invalidate(.Main) }
         if up.again { r.wake_now() }
