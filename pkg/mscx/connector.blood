@@ -196,13 +196,17 @@ priv fn connect_spanners(mut s: ms_score.Score, r: Reader) fails { Error } {
             let prev = s.prev_measure(start.receiver)
             if prev.ok() { s.items[prev.index()].flags |= ms_score.END_TIME_ANCHOR }
         }
-        bind_span(mut s, start.id, start.receiver, start.offset, end.receiver, end.offset, end.track)
+        let _ = bind_span(mut s, start.id, start.receiver, start.offset, end.receiver, end.offset, end.track)
         done[head] = true
         done[i] = true
     }
     let left: Vec<u64> = []
     for i in 0..connectors.len() { if !done[i] { left.push(i) } }
-    if left.len() > 1 { reconnect(mut s, connectors, left) }
+    // MuseScore drops a line whose end is missing. Its start still says where that is.
+    for i in reconnect(mut s, connectors, left) {
+        let c = connectors[i]
+        if c.id.ok() && !complete(mut s, c) { s.lost_lines.push((c.receiver, c.kind)) }
+    }
     // Files start over with every staff: sort once instead of putting each in its place.
     s.sort_spanners()
 }
@@ -222,8 +226,8 @@ priv fn takes_end_at_tick(s: ms_score.Score, id: ms_score.ItemId) -> bool {
 }
 
 /// Joins the ends that no other points back at with those as far away as they say, the nearest first
-/// (`ReadContext::reconnectBrokenConnectors`).
-priv fn reconnect(mut s: ms_score.Score, connectors: [Connector], left: [u64]) {
+/// (`ReadContext::reconnectBrokenConnectors`). Returns those that are still alone.
+priv fn reconnect(mut s: ms_score.Score, connectors: [Connector], left: [u64]) -> Vec<u64> {
     let places: Vec<Option<Location>> = []
     for i in left { places.push(connector_place(s, connectors[i])) }
     let pairs: Vec<Pair> = []
@@ -244,8 +248,54 @@ priv fn reconnect(mut s: ms_score.Score, connectors: [Connector], left: [u64]) {
         used[p.from] = true
         used[p.to] = true
         let (c, dest) = (connectors[left[p.from]], connectors[left[p.to]])
-        bind_span(mut s, c.id, c.receiver, c.offset, dest.receiver, dest.offset, dest.track)
+        let _ = bind_span(mut s, c.id, c.receiver, c.offset, dest.receiver, dest.offset, dest.track)
     }
+    [left[i] for i in 0..left.len() if !used[i]]
+}
+
+/// Ends the line that starts at `c` where it says, if something is there that it can end on.
+priv fn complete(mut s: ms_score.Score, c: Connector) -> bool {
+    let from = connector_place(s, c) ?? return false
+    let to = address(from, c.delta) ?? return false
+    let rtick = ms_score.Fraction.new(to.num, to.den)
+    if to.track < 0 || to.track >= (s.staves.len() * ms_score.VOICES).to_i64() || rtick < ms_score.FRACTION_ZERO { return false }
+    let track = to.track.to_u64()
+    let bar = ms_score.NO_ITEM
+    for m in s.measures { if s.kind(m) is .Measure && s.measure(m).ordinal.to_i64() == to.bar { bar = m; break } }
+    // The start of a bar after the last is the end of that.
+    if !bar.ok() && rtick.is_zero() && s.kind(c.receiver) is .Measure {
+        for m in s.measures { if s.kind(m) is .Measure && s.measure(m).ordinal.to_i64() + 1 == to.bar { bar = m; rtick = s.measure(m).ticks } }
+    }
+    if !bar.ok() || rtick > s.measure(bar).ticks { return false }
+    if s.kind(c.receiver) is .Measure {
+        let start = s.tick(c.receiver).checked_add(c.offset) ?? return false
+        let end = s.tick(bar).checked_add(rtick) ?? return false
+        return start < end && bind_span(mut s, c.id, c.receiver, c.offset, bar, rtick, track)
+    }
+    let seg = s.find_segment(bar, ms_score.SEG_CHORD_REST, rtick)
+    if !seg.ok() { return false }
+    let end = s.el(seg, track)
+    if to.grace >= 0 && end.ok() {
+        if !(s.kind(end) is .Chord) { return false }
+        end = s.after_notes(end)
+        for _ in 0..to.grace { if end.ok() { end = s.next(end) } }
+        if !end.ok() || !(s.kind(end) is .Chord) { return false }
+    }
+    if !end.ok() { return false }
+    if s.kind(c.receiver) is .Note {
+        if !(s.kind(end) is .Chord) || to.note < 0 || to.note >= s.chord_rest(end).notes.to_i64() { return false }
+        end = s.first_child(end)
+        if c.kind == .Tie {
+            // The numbers of drum notes differ between saving and opening.
+            let pitch = s.note(c.receiver).pitch
+            let chord = s.parent(end)
+            for _ in 1..s.chord_rest(chord).notes { if s.note(end).pitch != pitch { end = s.next(end) } }
+            if s.note(end).pitch != pitch { return false }
+        } else {
+            for _ in 0..to.note { end = s.next(end) }
+        }
+    }
+    end != c.receiver && bind_span(mut s, c.id, c.receiver, c.offset, end, ms_score.FRACTION_ZERO, track)
 }
 
 @derive(Copy)
@@ -271,17 +321,17 @@ priv fn miss(p: Location, d: Location, to: Location) -> Option<i64> {
     .Some(1000 * ticks + 100 * tracks + 10 * (p.note + d.note - to.note).to_i64().abs() + (d.grace - to.grace).to_i64().abs())
 }
 
-/// Gives a line its ends. Call `sort_spanners` when all are bound: this only appends to `Score.spanners`.
+/// Gives a line its ends. Call `sort_spanners` when all are bound: this only appends to `Score.spanners`. False if it can't have them.
 priv fn bind_span(mut s: ms_score.Score, id: ms_score.ItemId, from: ms_score.ItemId, offset: ms_score.Fraction,
-                  to: ms_score.ItemId, offset2: ms_score.Fraction, track2: u64) {
-    let start = (s.tick(from).checked_add(offset) ?? return).reduced()
-    let end = (s.tick(to).checked_add(offset2) ?? return).reduced()
-    if end < start { return }
+                  to: ms_score.ItemId, offset2: ms_score.Fraction, track2: u64) -> bool {
+    let start = (s.tick(from).checked_add(offset) ?? return false).reduced()
+    let end = (s.tick(to).checked_add(offset2) ?? return false).reduced()
+    if end < start { return false }
     let kind = s.kind(id)
-    let length = end.checked_add(start.neg()) ?? return
+    let length = end.checked_add(start.neg()) ?? return false
     let sp = ms_score.Spanner { tick: start, ticks: length.reduced(), track2: (if kind.crosses_staves() { track2 } else { s.track(id) }).to_u16() }
     if s.kind(from) == .Measure {
-        if s.kind(to) != .Measure { return }
+        if s.kind(to) != .Measure { return false }
         // A measure receiver gives the line its ticks, not its anchor.
         // CHORD here has no chord objects. NOTE requires note receivers.
         let anchor = s.spanner(id).anchor
@@ -291,12 +341,12 @@ priv fn bind_span(mut s: ms_score.Score, id: ms_score.ItemId, from: ms_score.Ite
         sp.start = from
         sp.end = to
         if s.kind(from) == .Note {
-            if s.kind(to) != .Note || from == to && kind != .GuitarBend { return }
+            if s.kind(to) != .Note || from == to && kind != .GuitarBend { return false }
             sp.anchor = .Note
             let back = s.at(to)
-            if kind is .Tie | .GuitarBend && start == end && from != to && s.leads_to(to, from) { return }
+            if kind is .Tie | .GuitarBend && start == end && from != to && s.leads_to(to, from) { return false }
             if kind == .Tie {
-                if s.note(from).tie_for.ok() || s.notes[back].tie_back.ok() { return }
+                if s.note(from).tie_for.ok() || s.notes[back].tie_back.ok() { return false }
                 s.notes[back].tie_back = id
             } else {
                 sp.next_back = s.notes[back].spanners_back
@@ -313,13 +363,14 @@ priv fn bind_span(mut s: ms_score.Score, id: ms_score.ItemId, from: ms_score.Ite
             }
             s.add(from, id)
         } else {
-            if !s.kind(to).is_chord_rest() { return }
+            if !s.kind(to).is_chord_rest() { return false }
             sp.anchor = .Chord
         }
     }
     let at = s.at(id)
     s.spans[at] = move sp
     if s.spans[at].anchor != .Note { s.spanners.push(id) }
+    true
 }
 
 /// Lines between notes were text lines before 4.5 (`createNoteLineFromTextLine`).
