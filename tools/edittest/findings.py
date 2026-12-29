@@ -42,6 +42,25 @@ class Finding:
                     digest.update(block)
         return "edittest-" + digest.hexdigest()[:24]
 
+    def kind(self):
+        # Describe the effect independently of the triggering command.
+        # Only the fingerprint belongs in archive paths and replay IDs.
+        if self.category == "layout":
+            kind = "layout-" + self.key.split()[0]
+        elif self.category == "CRASH":
+            kind = "edit-timeout" if "timeout" in self.key else "edit-crash"
+        else:
+            check = self.detail.removeprefix(self.key.split()[0] + " ").removeprefix("— ")
+            stage = next((s for s in ("linked", "reopen", "selection", "import")
+                          if s in check.split()[:2]), "edit")
+            effect = re.search(r"\b(lost|added|changed score) ([A-Za-z][A-Za-z-]*)", check)
+            if effect:
+                kind = f"{stage}-{effect[2]}-{effect[1].split()[0]}"
+            else:
+                kind = stage + "-" + check.removeprefix(stage + " ").split()[0]
+        slug = re.sub(r"[^a-z0-9]+", "-", kind.lower())[:60].rstrip("-")
+        return slug
+
     def replay(self, folder):
         score = str(folder / self.score.name)
         if self.script is None:
@@ -152,12 +171,13 @@ class Reports:
             finding.keep(self.regressions)
         if finding.category == "REPLAY":
             return
-        key = finding.fingerprint()
+        fingerprint = finding.fingerprint()
+        key = f"kind:{finding.kind()}/{fingerprint}"
         if key in self.seen:
             return
         print(f"REPORT {finding.category} {key} {finding.detail} {finding.replay(finding.score.parent)}", flush=True)
         if self.file:
-            case = finding.archive(key)
+            case = finding.archive(fingerprint)
             title, labels, body = finding.issue(case)
             path = case / "issue.md"
             path.write_text(body)

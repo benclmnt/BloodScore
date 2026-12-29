@@ -586,6 +586,9 @@ fn next() { pick(ix.to_u16()) }
         first, repeat, check, action, score = self.issues()
         self.assertEqual(first["--section"], "W2")
         self.assertEqual(first["--labels"], "edittest,data-loss,P0")
+        self.assertRegex(first["--key"], r"^kind:reopen-note-lost/edittest-[a-f0-9]{24}$")
+        self.assertEqual(action["--key"].split("/")[0], "kind:reopen-note-lost")
+        self.assertEqual(check["--key"].split("/")[0], "kind:reopen-tie-lost")
         self.assertEqual(first["--key"], repeat["--key"])
         self.assertEqual(len({x["--key"] for x in (first, check, action, score)}), 4)
         public = first["--title"] + first["body"]
@@ -597,6 +600,12 @@ fn next() { pick(ix.to_u16()) }
         archive = Path(first["--body-file"]).parent
         self.assertEqual((archive / "score.mscx").read_text(), "seed")
         self.assertEqual((archive / "repro.edit").read_text(), "case undo\n")
+
+    def test_linked_kind_follows_the_mark_across_actions_and_reopen(self):
+        for action, stage in [("voice-1", "linked"), ("repeat-sel", "reopen linked")]:
+            item = self.finding(f"{stage} lost GuitarBend in score 1", action=action)
+            self.assertEqual(item.kind(), "linked-guitarbend-lost")
+            self.assertRegex(item.regression_key(), r"^edittest-[a-f0-9]{24}-[a-f0-9]{16}$")
 
     def test_beam_sample_moves_one_member_of_each_tremolo_pair(self):
         seen = set()
@@ -628,6 +637,7 @@ fn next() { pick(ix.to_u16()) }
                 archive.writestr(zipfile.ZipInfo("score.mscx", (year, 1, 1, 0, 0, 0)), "music")
             reports.add(item)
         issue, = self.issues()
+        self.assertTrue(issue["--key"].startswith("kind:layout-notehead/"))
         self.assertEqual(issue["--section"], "W5")
         self.assertEqual(issue["--labels"], "edittest,bug")
         for text in ("**Score**", "**Steps to reproduce**", "**Expected vs actual**", "random-4.mscz",

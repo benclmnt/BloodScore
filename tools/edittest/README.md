@@ -531,8 +531,9 @@ checkout root to run the command in the issue.
 
 Set `EDITTEST_ISSUE` to the issue helper executable for a custom installation.
 It receives `--section`, `--title`, `--labels`, `--key` and `--body-file`.
-The key identifies the action, check and reduced score across seeds and
-runs. The helper reuses the issue for that key even if it is closed.
+Keys such as `kind:linked-lyrics-lost/edittest-…` group related effects
+across commands. The suffix identifies the action, check and reduced score
+across seeds and runs. Local replay IDs use the same suffix as before.
 
 Unverified failures, plain refusals and XML drift stay in the batch output
 for manual review. A crash must repeat on replay with the same exit status
