@@ -17,7 +17,7 @@ from fontTools.varLib.varStore import VarStoreInstancer
 from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QFont, QFontDatabase, QImage, QRawFont, QTextLayout
 from symbol_cascade import (ARABIC, ARABIC_EXTENDED_A, ARABIC_UI, ARMENIAN_UI, ASSETS, DENSE_BLOCKS, GEORGIAN_UI, HEBREW_UI, KOREAN_UI, LETTERLIKE,
-                            UI_NAMES, cascade, geeza_chain, is_text_face, text_cmap)
+                            ENGRAVED_SANS, ENGRAVED_UI, UI_NAMES, cascade, geeza_chain, is_music_face, is_text_face, text_cmap)
 
 
 HEADER = ['// SPDX-License-Identifier: GPL-3.0-only', 'namespace ms_draw', '',
@@ -1589,7 +1589,7 @@ def instance_weights(font, coordinates):
     return weights
 
 
-def alias_coverage(paths, alias_sources, aliases):
+def alias_coverage(paths, alias_sources, aliases, engraved):
     """A CoreText alias can hide parts of the same physical cmap.
     Probe the raw face, without Qt's fallback or shaping, once at build time.
     """
@@ -1617,6 +1617,9 @@ def alias_coverage(paths, alias_sources, aliases):
             test = f'code == {a}' if a == b else f'code >= {a} && code <= {b}'
             masks.append(f'        if {test} {{ return true }}')
         masks.append('    }')
+    for key, names in ((ENGRAVED_SANS, ('Leland',)), (ENGRAVED_UI, engraved - {'Leland'})):
+        ids = ' | '.join(str(i) for i, (name, *_) in enumerate(paths) if name in names)
+        lines.append(f'    if index is {ids} {{ return {key} }}')
     return lines + ['    instance_base(index)', '}'] + masks + ['    false', '}']
 
 
@@ -1695,8 +1698,12 @@ def generate(module, fonts, pack, signed):
         r'insertSubstitution\(u"([^"\n]+)",\s*u"([^"\n]+)"\)', module) if a in families}
     cascade_lines, outlines, optical, instances, alias_sources, presentations, songti, primaries = cascade(
         mscore, paths, fallbacks, members, regular_aliases, substitutions, pack)
-    outlines = sorted(set(outlines) | set(substitutions.values()))
-    cascade_lines += alias_coverage(paths, alias_sources, regular_aliases)
+    # The display cut also stands in for the letters that music fonts lack.
+    display, = (i for i, (name, bold, italic, _) in enumerate(paths[:first_fallback]) if name == system and not bold and not italic)
+    outlines = sorted({*outlines, *substitutions.values(), display})
+    engraved = {name for name, _, _, file in paths[:bundled] if not name.endswith(' Text')
+                and is_music_face(name, text_cmap(TTFont(file, lazy=True)))}
+    cascade_lines += alias_coverage(paths, alias_sources, regular_aliases, engraved)
     # Color glyphs use a direct gid and share optical cell metrics.
     emoji = len(paths)
     emoji_file = supplemental.parent / 'Apple Color Emoji.ttc'
@@ -1712,7 +1719,8 @@ def generate(module, fonts, pack, signed):
     weights = {}
     instance_rows = {}
     lines = [*HEADER,
-             f'priv const COLOR_EMOJI: u8 = {emoji}', f'priv const UI_FALLBACK: u8 = {optical}']
+             f'priv const COLOR_EMOJI: u8 = {emoji}', f'priv const UI_FALLBACK: u8 = {optical}',
+             f'priv const FIRST_ENGRAVED: u8 = {4 * ENGRAVED_UI}']
     # A headless session can see downloaded collections without the
     # faces being active. Qt needs them for VS15 and blank metrics.
     for file in dict.fromkeys(path for *_, path in paths if path.is_relative_to(ASSETS)):
@@ -1934,10 +1942,10 @@ def generate(module, fonts, pack, signed):
             extra.update(font.getGlyphOrder()[1:])
         # A direction override or RLM can reorder even a purely Latin
         # face. Contextual rules stay within the matching engine's item.
-        bidi = not fallback and (any(features) or is_text_face(cmap) or name.endswith(' Text'))
+        bidi = not fallback and (any(features) or is_text_face(cmap) or is_music_face(name, cmap))
         if bidi:
             # Invisible fallback runs use this face's space.
-            assert raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
+            assert 32 not in cmap or raw.boundingRect(font.getGlyphID(cmap[32])).isNull()
             bidi_codes.update(cmap)
         if bidi or arabic:
             forms, split, ligs = arabic or features
@@ -2152,7 +2160,7 @@ def generate(module, fonts, pack, signed):
         faces.append((file.name, units, args, len(cmap), len(entries), len(pairs), len(groups), context, decoration))
         # Ordinary pair lookups in an outline engine use its own glyph
         # count to locate the packed rows, including a borrowed text face.
-        if pairs_in_fallback or (ident in substitutions.values() and kern):
+        if pairs_in_fallback or (kern and (ident in substitutions.values() or ident == display)):
             assert not consume
             fallback_kern[ident] = len(entries), skip_marks
         if postscript[-1] == HEBREW_UI:
@@ -2262,8 +2270,15 @@ def generate(module, fonts, pack, signed):
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
     lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])
+    sans, = (i for i, (name, bold, italic, _) in enumerate(paths[:first_fallback]) if name == 'Helvetica' and not bold and not italic)
     lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
               'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {',
+              '    if primary >= FIRST_ENGRAVED {',
+              f'        let sans = primary >= {4 * ENGRAVED_SANS}',
+              f'        let row = outline_row(if sans {{ {sans} }} else {{ {display} }}, code)',
+              '        if row.0 != 0 { return row }',
+              f'        return outline_fallback((if sans {{ {4 * sans} }} else {{ {4 * display} }}) + (primary & 3), code)',
+              '    }',
               '    if code < 128 { return ascii_fallback(primary, code) }',
               '    let alias = coretext_alias(code)',
               '    if alias != 0 && music_ascii(primary / 4) { return ascii_fallback(primary, alias) }',

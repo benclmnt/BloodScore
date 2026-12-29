@@ -128,6 +128,10 @@ BLOCKS = sorted((*ALPHABETS, *MODIFIERS, *PHONETIC, *DIACRITICS, *PHONETIC_MARKS
                  range(0x3000, KANA.stop), CONJOINING_JAMO, COMPAT_JAMO, *ENCLOSED_CJK, *CJK_COMPAT, *LATIN_FORMS, *HEBREW_FORMS, *ARABIC_FORMS, WIDTH_FORMS), key=lambda r: r.start)
 LETTERS = ('Lu', 'Ll', 'Lt')
 SIGNS = ('Pd', 'Pc', 'Ps', 'Pe', 'Pi', 'Pf', 'Po', 'Sc', 'Sk', 'No', 'Lm', 'Sm', 'So')
+# Cascades of the music fonts themselves (Leland, not Leland Text), after
+# all those probed. In 4.7.8's PDFs their letters, digits and signs are all
+# from a single face in every style: Helvetica for Leland, else SFNS Regular.
+ENGRAVED_UI, ENGRAVED_SANS = 60, 61
 ASSETS = Path('/System/Library/AssetsV2/com_apple_MobileAsset_Font8')
 
 
@@ -257,6 +261,11 @@ def text_cmap(font):
 
 def is_text_face(cmap):
     return all(c in cmap for c in range(65, 91))
+
+
+def is_music_face(name, cmap):
+    # A font of music signs, or its variant for text (LelandText has no clefs).
+    return name.endswith(' Text') or (0xe050 in cmap and not is_text_face(cmap))
 
 
 def geeza_chain(font):
@@ -871,6 +880,8 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         row = ''.join(slots.get(options.get(c), chr(bias)) for c in ASCII)
         ascii_rows[row].append(i)
     keys = ' | '.join(str(key) for key in sorted({i // 4 for i in music}))
+    keys += f' | {ENGRAVED_UI} | {ENGRAVED_SANS}'
+    assert max(i // 4 for i in {*choices, *ascii_choices}) < ENGRAVED_UI
     lines += [f'priv fn music_ascii(index: u8) -> bool {{ match index {{ {keys} => true, _ => false }} }}',
               'priv fn ascii_fallback(primary: u8, code: u32) -> (u8, u16) {',
               f'    if code < {ASCII.start} || code >= {ASCII.stop} {{ return (0, 0) }}',
