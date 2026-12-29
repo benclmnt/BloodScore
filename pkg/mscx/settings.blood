@@ -5,10 +5,10 @@ namespace ms_mscx
 // an existing score table. Preserve the model's style and property IDs.
 @derive(Copy, Eq)
 enum Rows {
-    One(ms_score.Pid)
     Element(ms_score.ElementStyle)
     TextStyle(ms_score.TextStyleType)
     Number
+    Appearance(Option<ms_score.BentLook>, bool)
     Group(Group)
 }
 
@@ -19,17 +19,12 @@ fn Group.len(g: Group) -> u64 {
 
 fn Group.pid(g: Group, i: u64) -> ms_score.Pid { FILE_FIELDS[GROUP_RANGES[g.index()].0.to_u64() + i] }
 
-fn Group.has(g: Group, pid: ms_score.Pid) -> bool {
-    for i in 0..g.len() { if g.pid(i) == pid { return true } }
-    false
-}
-
 fn Rows.at(rows: Rows, i: u64) -> Option<ms_score.Pid> {
     match rows {
-        .One(pid) => if i == 0 { .Some(pid) } else { .None }
         .Element(style) => style.property_at(i).map { move p => p.pid }
         .TextStyle(style) => style.property_at(i).map { move p => p.pid }
         .Number => if i < ms_score.TUPLET_NUMBER_PROPS.len() { .Some(ms_score.TUPLET_NUMBER_PROPS[i]) } else { .None }
+        .Appearance(_, _) => if i < Group.Appearance.len() { .Some(Group.Appearance.pid(i)) } else { .None }
         .Group(g) => if i < g.len() { .Some(g.pid(i)) } else { .None }
     }
 }
@@ -47,6 +42,7 @@ enum SettingOwner {
     Text
     Voice
     Symbol
+    Box
     Kind(ms_score.ElementType)
 }
 
@@ -63,6 +59,7 @@ fn SettingOwner.includes(owner: SettingOwner, kind: ms_score.ElementType) -> boo
         .Text => kind.is_text()
         .Voice => kind.is_text() || kind.has_voice_assignment()
         .Symbol => symbol_base(kind)
+        .Box => kind.is_box()
         .Kind(k) => kind == k
     }
 }
@@ -102,6 +99,46 @@ priv fn write_setting(mut w: Writer, pid: ms_score.Pid, setting: Setting) {
     if setting is .Set(value) { write_item_value(mut w, pid, value) }
 }
 
+// A placement occurs once: on the line before its labels, in the chord
+// symbol, after the text style name, or with ordinary item attributes.
+// Native files put all lines in the first group, even unstyled ones.
+priv fn placement_group(kind: ms_score.ElementType) -> Group {
+    if kind is .Trill | .Vibrato | .Ottava | .Pedal | .Textline | .GradualTempoChange { return .LinePosition }
+    if kind == .Harmony { return .Harmony }
+    if staff_text_base(kind) || measure_label(kind) || kind is .Fingering | .Lyrics | .Jump | .Marker | .RehearsalMark
+        | .InstrumentChange | .Sticking | .TempoText { return .TextPlacement }
+    .Appearance
+}
+
+priv fn explicit_offset(s: ms_score.Score, id: ms_score.ItemId) -> Setting {
+    if s.is_set(id, .Offset) { .Set(s.get(id, .Offset)) } else { .Styled }
+}
+
+priv fn appearance_setting(w: Writer, s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid) -> Setting {
+    let kind = s.kind(id)
+    match pid {
+        .Color => {
+            // Text has its own run, except parsed figures in diagnostics.
+            // Studio leaves the ink of a tempo line styled (#614).
+            if kind.is_text() && (w.complete_lines() || !has_figures(s, id)) || !w.complete_lines() && kind == .GradualTempoChange { return .Styled }
+        }
+        .Z => if writes_attachment_order(w, s, id) { return .Styled }
+        .Placement => if placement_group(kind) != .Appearance
+            || kind.is_line() && (w.complete_lines() || kind != .WhammyBar && s.style_of(id, pid).is_some()) { return .Styled }
+        .PositionLinkedToMaster | .AppearanceLinkedToMaster => {
+            // A note follows both link flags of its chord. Only Studio's
+            // diagnostic XML delegates the stem's appearance to it too.
+            let chord = s.parent(id)
+            if chord.ok() && (kind == .Note && s.is_set(chord, pid) && !s.get_bool(chord, pid)
+                || kind == .Stem && !w.complete_lines() && pid == .AppearanceLinkedToMaster) {
+                return file_setting(w, s, chord, pid)
+            }
+        }
+        _ => ()
+    }
+    file_setting(w, s, id, pid)
+}
+
 // A few XML containers split one style over multiple runs or store a
 // different style on reopen. Resolve delegation and conversions before
 // the writer sees a setting, so it has no value-based omission rule.
@@ -121,6 +158,50 @@ priv fn Rows.setting(rows: Rows, w: Writer, s: ms_score.Score, id: ms_score.Item
                 if bits != s.get_int(id, pid) { return .Set(.Int(bits)) }
             }
             if !s.is_set(id, pid) { return .Styled }
+        }
+        .Group(.Common) => if pid == .MinDistance && !w.complete_lines() { return .Styled }
+        .Appearance(look, fragment) => {
+            if pid == .Visible { return visibility(w, s, id, look) }
+            if pid == .Color && fragment && w.complete_lines() { return .Styled }
+            return appearance_setting(w, s, id, pid)
+        }
+        .Group(.System) => if !w.complete_lines() || !s.is_set(id, pid) { return .Styled }
+        .Group(.Displacement) => {
+            let kind = s.kind(id)
+            if kind is .Hairpin | .Volta | .PalmMute || w.complete_lines() && kind.is_line() { return .Styled }
+            if !kind.is_line() && !(kind is .GuitarBendText | .Beam | .Arpeggio | .ChordBracket) { return explicit_offset(s, id) }
+        }
+        .Group(.LinePosition) => {
+            let kind = s.kind(id)
+            if pid == .Offset {
+                if w.complete_lines() { return explicit_offset(s, id) }
+                if !(kind is .Vibrato | .Pedal | .Textline) { return .Styled }
+            } else if !w.complete_lines() {
+                // A laid-out trill takes its placement from its ornament.
+                if placement_group(kind) != .LinePosition || kind == .Trill && line_laid_out(w, s, id) && s.child(id, .Ornament).ok() { return .Styled }
+            }
+        }
+        .Group(.LineScale) => if !w.complete_lines() && s.kind(id) != .Pedal { return .Styled }
+        .Group(.NoteLine) => if w.save.mode.seed.is_none() { return .Styled }
+        .Group(.Stroke) => if pid == .LineStyle && s.kind(id) == .Glissando && w.omit_imported_style(s, id) { return .Styled }
+        .Group(.Fermata) => {
+            if pid == .MinDistance && w.complete_lines() { return .Styled }
+            if pid == .Offset { return explicit_offset(s, id) }
+        }
+        .Group(.HairpinSound) => {
+            if pid == .VeloChange && w.save.plan.hairpins.lookup(id) is .Some(change) { return .Set(.Int(change)) }
+            if pid == .HairpinCircledtip && lost_circle(s, w.save.cut, id) { return .Styled }
+            if pid == .VeloChangeMethod && w.save.plan.curves.lookup(id) is .Some(curve) { return .Set(.Int(curve.to_int())) }
+        }
+        // Without the type, Note::customizeVelocity interprets a percentage as an absolute.
+        .Group(.Velocity) => if pid == .VeloType && !w.complete_lines() { return .Styled }
+        .Group(.Frame) => {
+            let kind = s.kind(id)
+            if pid == .BoxHeight && kind is .Vbox | .Fbox || pid == .BoxWidth && kind == .Hbox { return .Set(s.get(id, pid)) }
+            if kind == .Fbox && pid is .LeftMargin | .RightMargin {
+                let edge: ms_score.AlignH = if pid == .LeftMargin { .Left } else { .Right }
+                if s.get_int(id, .FretFrameHAlign) != edge.to_int() { return .Styled }
+            }
         }
         .Group(.Spacing) => {
             if pid == .MinDistance || s.style_of(id, pid).is_none() || !s.is_set(id, pid) { return .Styled }
@@ -143,8 +224,8 @@ priv fn Rows.setting(rows: Rows, w: Writer, s: ms_score.Score, id: ms_score.Item
     file_setting(w, s, id, pid)
 }
 
-priv fn write_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, rows: Rows) {
-    let i: u64 = 0
+priv fn write_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, rows: Rows, start: u64 = 0) {
+    let i = start
     while rows.at(i) is .Some(pid) {
         write_setting(mut w, pid, rows.setting(w, s, id, pid))
         i += 1
@@ -154,6 +235,10 @@ priv fn write_props(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, rows:
 priv fn read_setting(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid, numeric: bool = false) fails { Error } {
     let setting: Setting = match pid {
         .Direction | .Position if numeric => Setting.Set(read_style_value(mut r, pid.ty())?)
+        .UserVelocity | .MeasureNumberMode | .GlissEasein | .GlissEaseout | .ClefToBarlinePos => .Set(.Int(r.number()?))
+        .UserStretch => .Set(.Real(std.num.max(0.0, r.coordinate()?)))
+        .CentOffset | .Tuning if s.kind(id) == .Note => .Set(.Real(r.real_within(MOST_TUNING_CENTS)?))
+        .FixedLine if s.kind(id) == .Note => .Set(.Int(r.number_within(1000)?))
         .FretStrings | .FretFrets => Setting.Set(.Int(r.number_within(MOST_FRET_LINES)?))
         .ScoreFont if symbol_base(s.kind(id)) => .Set(.Str(score_font(r.text()?, s.version)))
         _ => {
@@ -190,18 +275,22 @@ priv fn write_item_settings(mut w: Writer, s: ms_score.Score, id: ms_score.ItemI
 }
 
 priv fn read_item_setting(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId, tag: str) -> bool fails { Error } {
-    let rows = item_rows(s, id) ?? return false
-    read_props(mut r, mut s, id, rows, tag)?
+    if item_rows(s, id) is .Some(rows) && read_props(mut r, mut s, id, rows, tag)? { return true }
+    let pid = extra_setting(s.kind(id), tag) ?? return false
+    if defined_in(s.kind(id), tag, s.version) { read_setting(mut r, mut s, id, pid)? }
+    else { r.skip()? }
+    true
 }
 
-// The grid dimensions own payload fields. Changing the number of strings
+// The grid and capo have payload fields. Changing the number of strings
 // also moves any marks already read. Other properties use sparse entries.
 priv fn apply_setting(mut s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.Pid, move setting: Setting) {
     match move setting {
         .Styled => s.reset(id, pid)
-        .Set(value) => {
-            if s.kind(id) == .FretDiagram && pid is .FretStrings | .FretFrets { s.set(id, pid, move value) }
-            else { s.put(id, pid, move value) }
+        .Set(value) => match (s.kind(id), pid) {
+            (.FretDiagram, .FretStrings) | (.FretDiagram, .FretFrets)
+            | (.Capo, .Active) | (.Capo, .CapoTransposeMode) => s.set(id, pid, move value)
+            _ => s.put(id, pid, move value)
         }
     }
 }

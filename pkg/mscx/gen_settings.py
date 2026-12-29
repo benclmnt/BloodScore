@@ -27,7 +27,7 @@ runs = {
     'Voice': 'VoiceAssignment Direction CenterBetweenStaves',
     'Snap': 'SnapBefore SnapAfter',
     'Harmony': 'Placement HarmonyBassScale HarmonyVoiceLiteral HarmonyVoicing HarmonyDuration',
-    'Frame': 'TopGap BottomGap LeftMargin RightMargin TopMargin BottomMargin BoxAutosize SizeSpatiumDependent',
+    'Frame': order('rw/write/twrite.cpp', 'void TWrite::writeProperties(const Box*', '})'),
     'Padding': 'PaddingToNotationAbove PaddingToNotationBelow',
     'FretFrame': 'FretFrameTextScale FretFrameDiagramScale FretFrameColumnGap FretFrameRowGap FretFrameChordsPerRow FretFrameHAlign',
     'Stem': 'UserLen LineWidth',
@@ -51,6 +51,53 @@ runs = {
     'Capo': 'CapoGenerateText CapoTransposeMode',
     'Divider': 'ScoreFont SymbolsSize SymbolAngle',
     'Common': 'MinDistance Autoplace',
+    'Appearance': 'Color Visible Z Placement PositionLinkedToMaster AppearanceLinkedToMaster ExcludeFromOtherParts',
+    'LinePosition': 'Placement Offset',
+    'TextPlacement': 'Placement',
+    'Displacement': 'Offset',
+    'System': 'SystemFlag',
+    'Fermata': 'Play MinDistance Offset',
+    'Slur': 'SlurDirection SlurStyleType',
+    'HairpinSound': 'VeloChange HairpinCircledtip SingleNoteDynamics VeloChangeMethod',
+    'Velocity': 'UserVelocity VeloType',
+    'Measure': 'BreakMmr UserStretch',
+    'LineScale': 'TextSizeSpatiumDependent',
+    'TempoCurve': 'TempoEasingMethod',
+    'TempoSnap': 'SnapAfter',
+    'NoteLine': 'NotelinePlacement',
+    'Octave': 'NumbersOnly',
+    'TextLink': 'TextLinkedToMaster',
+    'Playback': 'Play',
+    'Length': 'MinLength',
+    'Stretch': 'TimeStretch',
+    'HorizontalFrame': 'CreateSystemHeader',
+    'Figures': 'SizeSpatiumDependent',
+    'BarNumber': 'MeasureNumberMode',
+    'RestAlignment': 'AlignWithOtherRests',
+    'StemSlash': 'ShowStemSlash',
+    'ChordVoice': 'CombineVoice',
+    'RepeatCount': 'PlayCountTextSetting',
+    'Side': 'HorizontalDirection',
+    'Tremolo': 'TremoloStyle',
+    'Clef': 'ClefToBarlinePos',
+    'Courtesy': 'ShowCourtesy',
+    'Announcement': 'IsCourtesy',
+    'MeterScale': 'Scale',
+    'Syllable': 'Verse',
+    'Jump': 'PlayRepeats',
+    'Marker': 'MarkerCenterOnSymbol',
+    'Cents': 'CentOffset',
+    'Ghost': 'Ghost',
+    'Dead': 'Dead',
+    'Parentheses': 'HideGeneratedParentheses',
+    'Vertex': 'BendVertexOff',
+    'Modifiers': 'HarmonyDoNotStackModifiers',
+    'VerticalAlign': 'ExcludeVerticalAlign',
+    'Harp': 'HarpIsDiagram',
+    'Width': 'LineWidth',
+    'CapoSwitch': 'Active',
+    'SoundScope': 'ApplyToAllStaves',
+    'ImageScale': 'Autoscale',
     'NoteHead': 'MirrorHead DotPosition HeadScheme',
     'NoteSound': 'Play Tuning',
     'Fixed': 'Fixed FixedLine',
@@ -60,7 +107,8 @@ runs = {
     'Label': 'Hplacement MmrestRangeBracketType',
     'Spacing': 'MinDistance SnapToDynamics AvoidBarlines CenterOnNotehead',
 }
-assert len(runs['Text']) == 17 and len(runs['Labels']) == 44
+assert len(runs['Text']) == 17 and len(runs['Labels']) == 44 and len(runs['Frame']) == 10
+runs = {key: value.split() if isinstance(value, str) else value for key, value in runs.items()}
 
 # First file reader accepting each tag. Different owners can use a
 # spelling at different times (e.g. direction on a tuplet vs hairpin).
@@ -71,6 +119,15 @@ since = [
     ('Text', 460, 'Position MusicSymbolSize MusicalSymbolsScale'),
     ('Voice', 410, runs['Voice']),
     ('Stem', 400, 'UserLen'),
+    ('Measure', 400, 'UserStretch'),
+    ('Note', 208, 'HeadScheme Dead'),
+    ('Note', 460, 'CentOffset HideGeneratedParentheses'),
+    ('Rest', 460, 'AlignWithOtherRests'),
+    ('Chord', 410, 'ShowStemSlash CombineVoice'),
+    ('Mmrest', 410, 'MmrestNumberOffset'),
+    ('Glissando', 410, 'GlissShift'),
+    ('Fbox', 410, runs['FretFrame']),
+    ('Box', 460, runs['Padding']),
     ('Dynamic', 400, 'FontSize'),
     ('Dynamic', 410, 'Play AnchorToEndOfPrevious'),
     ('Chordline', 410, 'Play'),
@@ -99,6 +156,10 @@ owners = {
     'Timesig': 'Time', 'Ambitus': 'Ambitus', 'Symbol': 'Symbol', 'Hook': 'Symbol',
     'Fbox': 'FretFrame', 'Hairpin': 'Wedge', 'GradualTempoChange': 'TempoLine',
     'MeasureNumber': 'Label', 'MmrestRange': 'Label',
+    'Hbox': 'HorizontalFrame', 'Parenthesis': 'Side', 'TremoloTwochord': 'Tremolo',
+    'PlayCountText': 'RepeatCount', 'HarpDiagram': 'Harp', 'Marker': 'Marker',
+    'Jump': 'Jump', 'Measure': 'Measure', 'Rest': 'RestAlignment', 'Clef': 'Clef',
+    'Noteline': 'NoteLine', 'Ottava': 'Octave', 'SoundFlag': 'SoundScope',
 }
 out += ['@derive(Copy, Eq, std.arena.Ordinal)', 'enum Group {']
 out += ['    ' + name for name in runs] + ['}', '']
@@ -110,8 +171,7 @@ for name in runs:
 out += ['        _ => .None', '    }', '}', '']
 flat = []
 out.append(f'const GROUP_RANGES: [(u16, u16); {len(runs)}] = [')
-for name, fields in runs.items():
-    rows = fields.split() if isinstance(fields, str) else fields
+for name, rows in runs.items():
     assert all(tags[p] for p in rows), name
     assert len(set(rows)) == len(rows)
     out.append(f'    ({len(flat)}, {len(flat) + len(rows)}), // {name}')
@@ -125,9 +185,9 @@ out.append(']')
 # different first release on each. Group the rows without losing that.
 releases = {}
 for scope, version, fields in since:
-    for pid in fields.split():
+    for pid in fields.split() if isinstance(fields, str) else fields:
         assert tags[pid]
-        owner = '.' + scope if scope in ('All', 'Text', 'Voice', 'Symbol') else f'.Kind(.{scope})'
+        owner = '.' + scope if scope in ('All', 'Text', 'Voice', 'Symbol', 'Box') else f'.Kind(.{scope})'
         releases.setdefault(tags[pid], []).append((owner, pid, version))
 out += ['', 'const RELEASES: [Release; %d] = [' % sum(map(len, releases.values()))]
 index = []
@@ -140,16 +200,55 @@ for tag, rows in releases.items():
 out += [']', '', 'priv fn release_range(tag: str) -> (u64, u64) {', '    match tag {',
         *index, '        _ => (0, 0)', '    }', '}', '']
 
+# Subclasses that read only EngravingItem properties still accept these
+# groups. Identity, child marks and the old pos alias remain structural.
+base = runs['Common'] + runs['Displacement'] + runs['Appearance'] + runs['Figures']
+out += ['priv fn base_setting(tag: str) -> bool {',
+        '    tag is ' + ' | '.join(f'"{tags[pid]}"' for pid in base[:7]),
+        '        | ' + ' | '.join(f'"{tags[pid]}"' for pid in base[7:]), '}', '']
+
 # Items also accept these settings independently of the selected text
 # style. Keep size (font or image), placement, alignment and offset with
 # the readers that know the owner and units at that point in the file.
 direct = set('AnchorToEndOfPrevious TempoAlignRightOfRehearsalMark ExcludeVerticalAlign Play Small'.split())
-for key in ('Common', 'Spacing', 'Voice', 'Snap', 'Text'):
-    group = runs[key]
-    direct.update(group.split() if isinstance(group, str) else group)
-direct -= {'FontSize', 'Align', 'Offset', 'Position'}
+for key in ('Common', 'Appearance', 'Spacing', 'Voice', 'Snap', 'Text'):
+    direct.update(runs[key])
+direct -= {'FontSize', 'Align', 'Offset', 'Position', 'Visible', 'Placement', 'Z'}
 out += ['priv fn direct_setting(tag: str) -> Option<ms_score.Pid> {', '    match tag {']
 for pid in sorted(direct):
     out.append(f'        "{tags[pid]}" => .Some(.{pid})')
 out += ['        _ => .None', '    }', '}']
+# Invert the other runs for readers that encounter their tags interleaved
+# with children. Look up by spelling *and owner*, before trying the model's
+# legacy aliases. Structural fields are handled first by the item reader.
+extra = {
+    'kind.is_spanner()': 'Labels Wedge Octave TempoCurve Stroke Dashes Slur Length LineScale',
+    'kind == .Note': 'Cents NoteHead Velocity NoteSound Ghost Dead Fixed Parentheses',
+    'kind == .Capo': 'CapoSwitch',
+    'kind == .Chord': 'StemSlash ChordVoice',
+    'kind == .Hairpin': 'HairpinSound Snap',
+    'kind == .GradualTempoChange': 'TempoSnap',
+    'kind == .GuitarBendSegment': 'Vertex',
+    'kind == .Harmony': 'Modifiers VerticalAlign',
+    'kind == .FretDiagram': 'VerticalAlign',
+    'kind == .Ambitus': 'Width',
+    'kind == .Timesig': 'MeterScale',
+    'kind == .PartialLyricsline': 'Syllable',
+    'kind.is_text()': 'TextLink',
+    'kind == .FiguredBass': 'Figures',
+    'kind is .Fermata | .Arpeggio | .ChordBracket': 'Stretch',
+}
+by_pid = {}
+for condition, groups in extra.items():
+    for g in groups.split():
+        for pid in runs[g]:
+            by_pid.setdefault(pid, []).append(condition)
+out += ['', 'priv fn extra_setting(kind: ms_score.ElementType, tag: str) -> Option<ms_score.Pid> {',
+        '    match tag {']
+for pid, conditions in by_pid.items():
+    if pid in direct:
+        continue
+    out.append(f'        "{tags[pid]}" if {" || ".join(conditions)} => .Some(.{pid})')
+out += ['        _ => .None', '    }', '}']
+
 (here / 'file_settings.blood').write_text('\n'.join(out) + '\n')
