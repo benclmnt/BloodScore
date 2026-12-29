@@ -608,6 +608,15 @@ strokes or draws them at their previous positions. Only the paths named
 `TremoloTwoChord` are excluded. The beam, stems, staff positions and every
 other byte must match. `--layout-replay` recognizes these generated scores.
 
+Run `tools/edittest.sh --brass` to check 84 plops and scoops against
+flats on the same beat. The line belongs to C5. The flat moves by
+staff steps out to an octave on the same chord or in the other voice.
+The checker follows both edges of the straight or curved stroke,
+including its square caps, against the flat's SVG outline before and
+after MSCZ reopen. It approximates each cubic with 32 straight segments.
+The case name gives the direction, shape, voice carrying the line
+(`same` for a single chord) and number of steps.
+
 Run `tools/edittest.sh --manual-beams flipped.mscz test.mscz` on the two
 marked examples from MuseScore issue 33708. The first marks stems in
 red, the second marks the flats that follow rising beams. Supply the

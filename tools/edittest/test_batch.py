@@ -22,6 +22,7 @@ os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
 import beams
+import brass
 import manual_beams
 import nightly
 import narrow
@@ -667,6 +668,19 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(manual_beams.contacts(page, "Accidental"), (1, []))
         ET.SubElement(page, "polyline", {"class": "Stem", "points": "10,0 10,8", "stroke-width": "0.5"})
         self.assertEqual(manual_beams.contacts(page, "Accidental"), (1, [(0, 0)]))
+
+    def test_brass_curve_has_a_width_but_no_closing_stroke_between_its_ends(self):
+        page = ET.fromstring('''<svg>
+          <path class="Accidental" d="M4,6.6 L6,6.6 L6,7 L4,7 L4,6.6"/>
+          <path class="ChordLine" stroke-width="2" d="M0,0 C0,10 10,10 10,0"/>
+        </svg>''')
+        self.assertTrue(brass.collision(page))
+        page[1].set("stroke-width", "0.1")
+        self.assertFalse(brass.collision(page))
+        page[0].set("d", "M4,-1 L6,-1 L6,1 L4,1 L4,-1")
+        self.assertFalse(brass.collision(page))
+        page[1].set("d", "M0,-3 L10,3")
+        self.assertTrue(brass.collision(page))
 
     def test_bar_positions_keep_duplicate_lines_but_ignore_drawing_order(self):
         page = ET.fromstring('''<svg>
