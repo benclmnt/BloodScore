@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: MIT
+namespace update
+
+test "identity covers paths, empty folders and bytes" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("package")?
+        defer d.close_quiet()
+        let x = identify(d.path())?
+        std.sys.Fs.create_dir(std.path.join(d.path(), "empty"))?
+        let y = identify(d.path())?
+        assert x != y
+        let f = std.path.join(d.path(), "studio.exe")
+        std.sys.Fs.write(f, b"old")?
+        let z = identify(d.path())?
+        assert z != y
+        std.sys.Fs.write(f, b"new")?
+        assert z != identify(d.path())?
+    }
+}
+
+priv fn stage(root: str, move storage: Storage) -> Switch needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let ids: Vec<Tree> = []
+    for version in ["old", "new"] {
+        let dir = std.path.join(root, version)
+        std.sys.Fs.create_dir(dir)?
+        let bin = std.path.join(dir, "bin")
+        std.sys.Fs.create_dir(bin)?
+        for file in ["studio", "bscore"] { std.sys.write_text(std.path.join(bin, file), "$file $version")? }
+        std.sys.write_text(std.path.join(dir, "font"), version)?
+        ids.push(identify(dir)?)
+    }
+    let t = plan(root, move storage, ids[0], ids[1], [7u8; 32])?
+    std.sys.Fs.create_dir(std.path.join(root, t.state))?
+    std.sys.Fs.rename(std.path.join(root, "old"), t.location(.Previous))?
+    std.sys.Fs.rename(std.path.join(root, "new"), t.location(.Candidate))?
+    if t.storage is .Launchers { publish(std.path.join(root, "current"), t.previous.name())? }
+    t
+}
+
+test "an interrupted trial restores the previous selection exactly once" {
+    provide { std.sys.Host, std.os.Libc, Linux, std.mem.Arena } {
+        for layout in layouts() {
+            let d = std.r#test.TempDir.with_prefix("switch")?
+            defer d.close_quiet()
+            let t = stage(d.path(), layout.clone())?
+            t.prepare()?
+            t.select(.Candidate)?
+            assert t.selected()? == .Some(.Candidate)
+            assert t.recover()? == .Previous
+            assert t.phase()? == .Restored
+            assert t.recover()? == .Previous
+            assert t.selected()? == .Some(.Previous)
+        }
+    }
+}
+
+priv fn layouts() -> Vec<Storage> {
+    let out = [Storage.Launchers]
+    if std.os.target() is .Linux { out.push(.Tarball("Piano Études")) }
+    out
+}
+
+test "a commit needs the right package and this trial's receipt" {
+    provide { std.sys.Host, std.os.Libc, Linux, std.mem.Arena } {
+        for layout in layouts() {
+            for attempt in 0..4 {
+                let d = std.r#test.TempDir.with_prefix("receipt")?
+                defer d.close_quiet()
+                let t = stage(d.path(), layout.clone())?
+                let r = Receipt { nonce: if attempt == 1 { [6u8; 32] } else { t.nonce }, tree: if attempt == 2 { t.previous } else { t.candidate } }
+                let outcome = t.run() { live =>
+                    assert (std.sys.Fs.read_text(std.path.join(live, "font")) ?? "") == "new"
+                    for file in ["studio", "bscore"] {
+                        let path = std.path.join(std.path.join(live, "bin"), file)
+                        assert (std.sys.Fs.read_text(path) ?? "") == "$file new"
+                    }
+                    if attempt == 0 { .None } else { .Some(r) }
+                }?
+                let expected: Choice = if attempt == 3 { .Candidate } else { .Previous }
+                assert outcome == expected
+                assert t.phase()? == (if attempt == 3 { .Committed } else { .Restored })
+                assert t.recover()? == expected
+                assert t.recover()? == expected
+                assert t.selected()? == .Some(expected)
+                assert blocked(t, .BadJournal)
+            }
+        }
+    }
+}
+
+test "an interruption on either side of cutover or rollback converges to the last durable decision" {
+    provide { std.sys.Host, std.os.Libc, Linux, std.mem.Arena } {
+        for layout in layouts() {
+            for step in 0..4 {
+                let d = std.r#test.TempDir.with_prefix("interrupt")?
+                defer d.close_quiet()
+                let t = stage(d.path(), layout.clone())?
+                t.prepare()?
+                if step > 0 { t.select(.Candidate)? }
+                if step == 2 { t.select(.Previous)? }
+                if step == 3 { publish(t.private_path("journal"), t.record(.Committed))? }
+                let expected: Choice = if step == 3 { .Candidate } else { .Previous }
+                assert t.recover()? == expected
+                assert t.selected()? == .Some(expected)
+                assert t.recover()? == expected
+            }
+        }
+    }
+}
+
+test "a missing or truncated launcher selection needs both the journal and the backup" {
+    provide { std.sys.Host, std.os.Libc, Linux, std.mem.Arena } {
+        for commit in [false, true] {
+            let d = std.r#test.TempDir.with_prefix("selection")?
+            defer d.close_quiet()
+            let t = stage(d.path(), .Launchers)?
+            t.prepare()?
+            t.select(.Candidate)?
+            if commit { publish(t.private_path("journal"), t.record(.Committed))? }
+            let current = std.path.join(t.root, "current")
+            std.sys.Fs.remove(current)?
+            let selected: Choice = if commit { .Candidate } else { .Previous }
+            assert t.recover()? == selected
+            std.sys.write_text(current, "../wrong")?
+            assert t.recover()? == selected
+            std.sys.write_text(current, "wrong")?
+            std.sys.write_text(t.private_path("previous"), "wrong")?
+            assert recovery_blocked(t, .BadSelection)
+            assert std.sys.Fs.read_text(current)? == "wrong"
+        }
+    }
+}
+
+test "neither another user of the package nor unexpected files allow cutover" {
+    provide { std.sys.Host, std.os.Libc, Linux, std.mem.Arena } {
+        for layout in layouts() {
+            let d = std.r#test.TempDir.with_prefix("in-use")?
+            defer d.close_quiet()
+            let t = stage(d.path(), layout.clone())?
+            let lock = std.sys.Fs.lock_path(t.private_path("use"), .Shared)?
+            let busy = blocked(t, .InUse)
+            lock.release()
+            assert busy
+            assert !std.sys.Fs.exists(t.private_path("journal"))?
+            let score = std.path.join(t.location(.Previous), "untitled.mscz")
+            std.sys.write_text(score, "keep")?
+            assert blocked(t, .UnexpectedTree)
+            assert !std.sys.Fs.exists(t.private_path("journal"))?
+            assert std.sys.Fs.read_text(score)? == "keep"
+            std.sys.Fs.remove(score)?
+            std.sys.write_text(std.path.join(t.location(.Candidate), "font"), "bad")?
+            assert blocked(t, .UnexpectedTree)
+            assert identify(t.location(.Previous))? == t.previous
+        }
+    }
+}
+
+test "a stale or corrupt record cannot direct recovery" {
+    provide { std.sys.Host, std.os.Libc, Linux, std.mem.Arena } {
+        for layout in layouts() {
+            let d = std.r#test.TempDir.with_prefix("record")?
+            defer d.close_quiet()
+            let t = stage(d.path(), layout.clone())?
+            t.prepare()?
+            t.select(.Candidate)?
+            let stale = plan(t.root, t.storage.clone(), t.previous, t.candidate, [0u8; 32])?
+            assert recovery_blocked(stale, .BadJournal)
+            assert t.selected()? == .Some(.Candidate)
+            std.sys.write_text(t.private_path("journal"), "committed")?
+            assert recovery_blocked(t, .BadJournal)
+            assert t.selected()? == .Some(.Candidate)
+        }
+    }
+}
+
+priv fn blocked(t: Switch, expected: Problem) -> bool needs { std.sys.Fs, Linux, std.os.Libc, std.mem.Arena } {
+    try {
+        t.run() { _ => .None }?
+        false
+    } catch { std.sys.IoError { .. } => false, std.os.Errno { .. } => false, e => e == expected }
+}
+
+priv fn recovery_blocked(t: Switch, expected: Problem) -> bool needs { std.sys.Fs, Linux, std.os.Libc, std.mem.Arena } {
+    try {
+        t.recover()?
+        false
+    } catch { std.sys.IoError { .. } => false, std.os.Errno { .. } => false, e => e == expected }
+}
