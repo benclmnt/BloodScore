@@ -1,6 +1,6 @@
 # Preparing a signed BloodScore update
 
-The draft workflow builds three packages and prints their SHA-256 digests. The release owner signs the final packages offline. No key, signing operation or publication belongs in the build job. Studio does not yet check for updates.
+The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds a signed inventory to the Linux tarball and signs the final manifest offline. No key, signing operation or publication belongs in the build job. Studio does not yet check for updates.
 
 ## Rehearsal
 
@@ -11,12 +11,12 @@ blood build --frozen updatesign.main -o out/updatesign
 tools/test-update-release.sh out/updatesign packages SHA256SUMS "$tag"
 ```
 
-The rehearsal creates a temporary key and records, verifies them, and stages both the Windows ZIP and the Linux tarball. It then changes one inventory and requires verification to fail. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+The rehearsal creates a temporary key, checks that signing refuses the original tarball, embeds a signed Linux inventory, verifies the final release and stages both the Windows ZIP and the Linux tarball. It then changes one inventory and requires verification to fail. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
 
 To repeat the staging check with a signed draft, use a new directory in a private test area.
 
 ```sh
-updatesign rehearse packages records "$public" "$new_directory"
+updatesign rehearse final final "$public" "$new_directory"
 ```
 
 The command checks the detached signature before opening either archive. It compares every file with its signed inventory in memory, writes a fresh tree and checks the files again on disk. Windows stages only its ZIP. A POSIX host can stage both packages. The ZIP uses the inventory digest as its folder name. The Linux folder is named `other`, as in the exchange rehearsal. An existing destination stops the check. On a failed write, inspect the disposable directory before removing it. This command never switches versions.
@@ -35,14 +35,22 @@ tools/prepare-update.sh out/updatesign packages SHA256SUMS records "$tag" "$seri
   "$mac_min" "$windows_min" "$linux_min" "$first_change" "$second_change"
 ```
 
-3. Review `records/update-v1.json` including all package and inventory hashes, version, serial, platform requirements and changes. Keep the manifest SHA-256 printed by the preparation step separately as `reviewed`. Copy the packages and records to the offline signing machine. Use its trusted copy of the tool. It checks the reviewed digest and all six files before opening the key. It refuses to overwrite a signature.
+3. Review `records/update-v1.json` including all package and inventory hashes, version, serial, platform requirements and changes. Keep the preparation step’s manifest SHA-256 separately as `reviewed`. Copy the packages and records to the offline signing machine. Use its trusted copy of the tool. It checks the reviewed digest, all six files and the Linux archive contents before opening the key.
 
 ```sh
-updatesign sign packages records "$reviewed" "$public" "$keydir/seed"
-updatesign verify packages records "$public"
+final_digest=$(updatesign seal-linux packages records "$reviewed" "$public" "$keydir/seed" final)
 ```
 
-4. Only after both commands succeed, take the five public files from `records` back to the draft. These are `update-v1.json`, the raw 64-byte `update-v1.sig` and each package's filename followed by `.inventory`. Keep the three original packages unchanged. On each platform download all eight files to a fresh directory and run `updatesign verify downloaded downloaded "$public"`. Check the tag and reviewed manifest digest again. Complete the platform launch and rollback rehearsals before enabling installation.
+The new directory contains copies of the Mac and Windows downloads, the repacked Linux tarball, three inventories and the final manifest. The tarball now includes `.bloodscore-install` at its root. Its signature covers a Linux x64 stable release identifier, the version and the original file list. This lets a manual installation verify itself offline, even in a renamed folder. The final inventory covers that file too. The release owner should expect a different Linux package checksum.
+
+4. Review `final/update-v1.json` against the original. Only the Linux package size, expanded size, checksum and inventory digest should change. Confirm the final digest independently. Sign and verify the exact final files.
+
+```sh
+updatesign sign final final "$final_digest" "$public" "$keydir/seed"
+updatesign verify final final "$public"
+```
+
+5. Only after both commands succeed, take the eight public files in `final` back to the draft. Replace the draft Linux tarball with the certified copy. Leave the original Mac and Windows packages unchanged. Add `update-v1.json`, the raw 64-byte `update-v1.sig` and each package's filename followed by `.inventory`. On each platform download all eight files to a fresh directory and run `updatesign verify downloaded downloaded "$public"`. Check the tag and final manifest digest again. Complete the platform launch and rollback rehearsals before enabling installation.
 
 If a check fails, keep the draft unpublished. Investigate and prepare a fresh set of records. Never reuse a serial for different signed bytes.
 

@@ -12,8 +12,17 @@ trap 'rm -rf "$work"' EXIT
 records="$work/records"
 # These versions and the serial are test inputs only.
 digest=$("$(dirname "$0")/prepare-update.sh" "$signer" "$packages" "$hashes" "$records" "$tag" 1 15.0.0 10.0.0 6.0.0 "Offline signing rehearsal.")
-echo "Manifest SHA-256 $digest"
+echo "Original manifest SHA-256 $digest"
 key=$("$signer" keygen "$work/key")
+if "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed" 2>"$work/rejection"; then
+  echo 'Signed an uncertified tarball' >&2
+  exit 1
+fi
+final="$work/final"
+digest=$("$signer" seal-linux "$packages" "$records" "$digest" "$key" "$work/key/seed" "$final")
+echo "Final manifest SHA-256 $digest"
+packages=$final
+records=$final
 "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed"
 "$signer" verify "$packages" "$records" "$key"
 "$signer" rehearse "$packages" "$records" "$key" "$work/rehearsal"

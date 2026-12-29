@@ -45,10 +45,14 @@ pub fn Files.prepare(f: Files, tag: str, serial: u64, minimum: [str], move chang
         schema: 1, product: "BloodScore", channel: "stable", tag: tag.clone(), version: v, serial, changes: move changes
         , mac_arm64: mac, windows_x64: windows, linux_x64: linux
     }
+    save_manifest(f.records, manifest)?
+}
+
+priv fn save_manifest(dir: str, manifest: Manifest) -> str needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
     let text = std.json.encode(manifest)
     let data = std.bytes.of_str(text)
     let release = decode_manifest(data)?
-    write_private(std.path.join(f.records, "update-v1.json"), data)?
+    write_private(std.path.join(dir, "update-v1.json"), data)?
     std.enc.hex_32(release.accepted.digest)
 }
 
@@ -60,21 +64,30 @@ priv fn Archive.download(a: Archive, f: Files) -> CheckedDownload needs { std.sy
 
 /// Before signing, pin the reviewed manifest by digest. After signing or
 /// downloading the draft, authenticate the same bytes with the public key.
-pub enum Evidence { Reviewed(str), Signed([u8; 32]) }
+enum Evidence { Reviewed(str), Signed([u8; 32]) }
 
-pub fn Files.checked_manifest(f: Files, evidence: Evidence) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+struct ReviewedFiles {
+    data: std.bytes.Bytes
+    manifest: Manifest
+    linux: CheckedDownload
+}
+
+fn Files.checked(f: Files, evidence: Evidence) -> ReviewedFiles needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
     let data = read_asset(f.records, "update-v1.json", MAX_MANIFEST)?
-    let release = match evidence {
-        .Reviewed(expected) => {
-            if std.enc.hex_32(std.crypto.sha256(data)) != expected { fail .Content }
-            decode_manifest(data)?
-        }
-        .Signed(key) => authenticated(key, data, read_asset(f.records, "update-v1.sig", SIGNATURE_SIZE)?)?
+    match evidence {
+        .Reviewed(expected) => if std.enc.hex_32(std.crypto.sha256(data)) != expected { fail .Content }
+        .Signed(key) => check_signature(key, data, read_asset(f.records, "update-v1.sig", SIGNATURE_SIZE)?)?
     }
+    let manifest = std.json.decode_bytes<Manifest>(data) ?? fail .Format
+    let release = manifest.release(data)?
     let _ = release.mac.download(f)?
     let _ = release.windows.download(f)?
-    let _ = release.linux.download(f)?
-    data
+    let linux = release.linux.download(f)?
+    ReviewedFiles { data, manifest, linux }
+}
+
+pub fn Files.verify(f: Files, key: [u8; 32]) needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let _ = f.checked(.Signed(key))?.linux.certified_linux(key)?
 }
 
 /// Offline rehearsal in a new disposable directory. No code from either
@@ -85,5 +98,57 @@ pub fn Files.rehearse(f: Files, key: [u8; 32], parent: str)
     let release = authenticated(key, data, read_asset(f.records, "update-v1.sig", SIGNATURE_SIZE)?)?
     std.sys.Fs.create_dir_mode(parent, 0o700)?
     let _ = release.windows.download(f)?.unpack()?.stage(parent)?
-    if !(std.os.target() is .Windows) { let _ = release.linux.download(f)?.unpack()?.stage(parent)? }
+    if !(std.os.target() is .Windows) { let _ = release.linux.download(f)?.certified_linux(key)?.stage(parent)? }
+}
+
+/// The signing machine needs no extractor or mount. Validate the original
+/// GNU archive against the reviewed inventory before opening the key.
+pub struct LinuxDraft {
+    source: Files
+    manifest: Manifest
+    raw: Vec<u8>
+    pub message: Vec<u8>
+}
+
+pub fn Files.linux_draft(f: Files, reviewed: str) -> LinuxDraft needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let reviewed_files = f.checked(.Reviewed(reviewed.clone()))?
+    let manifest = reviewed_files.manifest
+    let package = reviewed_files.linux
+    let files = package.unpack()?
+    if files.items.is_empty() || files.items[0].name <= INSTALL_FILE { fail .Content }
+    let message = installation_message(manifest.version, package.inventory)
+    LinuxDraft { source: f.clone(), manifest, raw: files.bytes, message }
+}
+
+pub fn Files.signable(f: Files, reviewed: str, key: [u8; 32]) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let files = f.checked(.Reviewed(reviewed.clone()))?
+    let _ = files.linux.certified_linux(key)?
+    files.data
+}
+
+/// Write the seven unsigned release assets into a new private directory.
+/// Review the final digest separately before authorizing the release.
+pub fn LinuxDraft.finish(move d: LinuxDraft, key: [u8; 32], signature: [u8; 64], dir: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let m = d.manifest
+    let proof = certificate(signature, d.message)
+    let list = certified_inventory(key, m.version, proof)?
+    let tar = insert_certificate(m.version, d.raw, proof)?
+    m.linux_x64.inventory = std.enc.hex_32(std.crypto.sha256(list))
+    m.linux_x64.sha256 = std.enc.hex_32(std.crypto.sha256(tar))
+    m.linux_x64.size = tar.len()
+    m.linux_x64.expanded += proof.len()
+    let linux = archive(m.linux_x64, .Linux(m.version))?
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    for asset in [archive(m.mac_arm64, .Mac)?, archive(m.windows_x64, .Windows)?] {
+        let files = asset.download(d.source)?
+        write_private(std.path.join(dir, asset.name), files.archive)?
+        write_private(std.path.join(dir, "${asset.name}.inventory"), files.inventory)?
+    }
+    write_private(std.path.join(dir, linux.name), tar)?
+    write_private(std.path.join(dir, "${linux.name}.inventory"), list)?
+    let hash = save_manifest(dir, m)?
+    let result = Files { packages: dir.clone(), records: dir.clone() }
+    let _ = result.signable(hash, key)?
+    hash
 }
