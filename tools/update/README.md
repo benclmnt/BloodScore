@@ -155,3 +155,11 @@ Ordinary Studio keeps a private list of pending session IDs for this installatio
 The backup stays in place through trial confirmation and the next ordinary Studio launch. After a window has opened and Studio has shut down cleanly, the last editor can retire the transaction. The CLI never retires it. The Linux process rehearsal checks that another running CLI, an extra score or a changed helper prevents cleanup. After either a commit or a rollback, verify that both programs still start and staging is available again.
 
 Retirement moves the entire checked staging directory into a fresh private folder and flushes the move before removing any verified entries. A crash during removal can leave a partial folder named `.retired-…` beside the installation. Startup ignores that folder. No later update sweeps its contents.
+
+## Rehearse two desktop versions on Linux
+
+Run `tools/test-update-desktop.sh` as a regular user in a disposable x86-64 Linux environment with the desktop CI dependencies, the pinned packages and the local reference checkout. Use an offline machine or container. The script makes its own workspace and starts Xvfb. It never uses the running desktop. It needs room for a Blood build store, two installations, two copies of the archive and the restart trials.
+
+The temporary build uses the public test seed and two compiled identities. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
+
+The first run should report `installed 0.1.10`. A second run starts with a fresh home and exits the candidate after opening its window, before confirmation. Expect `restored 0.1.9`. Both runs check the selected installation against the complete reference directory and compare both projects with the original files. Each trial checks the reopened tabs before reporting success. These test builds must never be published.
