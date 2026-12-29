@@ -38,6 +38,14 @@ def corpus(seed):
     return files
 
 
+def shard(text):
+    """K/N, with K from 1 to N."""
+    k, n = map(int, text.split("/"))
+    if not 1 <= k <= n:
+        raise ValueError(text)
+    return k, n
+
+
 def lyric_scores(paths):
     """Each distinct native score with lyrics, including edited saves."""
     seen = set()
@@ -247,6 +255,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=120)
     parser.add_argument("--step", type=int, default=30)
     parser.add_argument("--about")
+    parser.add_argument("--shard", type=shard, default=(1, 1), metavar="K/N",
+                        help="every Nth case of --regress from the Kth on; run all N for the whole batch")
     parser.add_argument("--midi", action="store_true", help="compare note-on ticks with Studio after relevant edits")
     parser.add_argument("--local-regressions", action="store_true",
                         help="keep verified edit findings locally, or include those cases in --regress")
@@ -293,8 +303,12 @@ def edits(opts, deadline, reports, midi=None):
                 if status == 124:
                     return status
         directory = HERE / "regress"
+        seen = 0
         for index, line in enumerate((directory / "cases").read_text().splitlines(), 1):
             if not line or line.startswith("#"):
+                continue
+            seen += 1
+            if seen % opts.shard[1] != opts.shard[0] % opts.shard[1]:
                 continue
             name, path = line.split(" ", 1)
             base = directory if path.startswith("./") else ROOT if path.startswith("pkg/") else REF / "src"
