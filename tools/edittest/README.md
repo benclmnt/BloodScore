@@ -955,6 +955,14 @@ new file and leave a link to the original untouched, including with
 `-t`. Every refusal checks the exit code, file and link identities,
 contents and any extra files left behind.
 
+The MNX probes save four sequences and then try a fifth over that
+edition, with and without a silent second voice. They also remove one
+of two kit definitions used by a chord. Either invalid import must
+leave the valid score untouched. In a copy of `slash-2` with the slash
+drum declared, each hit must resolve in its own part's kit. Counts per
+bar must match on export and reimport. Exporting the original without
+that drum must leave the good export intact.
+
 For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot
 replace the project's main XML or add a sibling. Repacking a renamed

@@ -292,6 +292,16 @@ fn next() { pick(ix.to_u16()) }
         self.assertNotEqual(expected, music(first.replace("Tie", "Slur") + second))
         self.assertNotEqual(expected, music(second + first))
 
+    def test_mnx_hits_resolve_inside_their_own_part_even_in_nested_groups(self):
+        chord = {"kitNotes": [{"kitComponent": "snare"}, {"kitComponent": "kick"}]}
+        grace = {"type": "grace", "content": [chord]}
+        score = destinations.mnx_bar([{"type": "tuplet", "content": [grace, chord]}],
+                                     kit={"snare": {}, "kick": {}})
+        self.assertEqual(destinations.mnx_hits(score), [[4]])
+        score["parts"].append({"id": "P2", "kit": {"snare": {}}, "measures": score["parts"][0]["measures"]})
+        with self.assertRaisesRegex(ValueError, "kick.*P2"):
+            destinations.mnx_hits(score)
+
     def test_mei_checks_the_active_kit_and_the_head_of_each_chord_and_grace(self):
         cases = {name: source for name, source, _ in destinations.mei_cases()}
 
@@ -316,7 +326,7 @@ fn next() { pick(ix.to_u16()) }
     def test_mei_refusal_cannot_change_the_destination_or_its_neighbours(self):
         out = self.case / "song.mei"
         out.write_bytes(b"previous")
-        refused = destinations.MEI_REFUSED
+        refused = destinations.EXPORT_REFUSED
         for cmd in ("echo other >song.mei", "rm song.mei", "touch backup"):
             with self.assertRaisesRegex(ValueError, "changed"):
                 destinations.check("/bin/sh", self.case, ["-c", cmd + f"; exit {refused}"], refused, self.case, out)

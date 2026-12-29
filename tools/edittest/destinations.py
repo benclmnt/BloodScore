@@ -25,11 +25,11 @@ def tree(root):
     return result
 
 
-# Failure.NotSupported, InFileLoad, OutFileOpen and MeiExport as process exit statuses.
+# Failure.NotSupported, InFileLoad, OutFileOpen and format export refusals as process exit statuses.
 PARTS_REFUSED = 4
 INPUT_REFUSED = 1320 % 256
 OUTPUT_REFUSED = 1330 % 256
-MEI_REFUSED = 1333 % 256
+EXPORT_REFUSED = 1333 % 256
 
 
 def check(binary, cwd, args, expected, protected, output=None):
@@ -161,7 +161,7 @@ def mei_export(binary, root, source, reason):
     song.write_text(source)
     output.write_bytes(b"previous edition")
     # An unsupported export must leave the whole directory intact.
-    result = check(binary, root, ["-o", output, song], MEI_REFUSED if reason else 0, root, output)
+    result = check(binary, root, ["-o", output, song], EXPORT_REFUSED if reason else 0, root, output)
     if result.returncode:
         if reason not in result.stderr:
             raise ValueError(f"wrong refusal: {result.stderr[:250]}")
@@ -196,8 +196,69 @@ def mnx_overflow(binary, root, silent):
     check(binary, root, ["-o", output, song], INPUT_REFUSED, root)
 
 
+def mnx_hits(doc):
+    """Count drum notes at each bar, including nested grace groups and tuplets."""
+    def count(group, kit, part_id):
+        hits = 0
+        for note in group.get("kitNotes", []):
+            key = note.get("kitComponent")
+            if key not in kit:
+                raise ValueError(f"undeclared kitComponent {key!r} in part {part_id}")
+            hits += 1
+        return hits + sum(count(child, kit, part_id) for child in group.get("content", []))
+
+    return [[sum(count(seq, part.get("kit", {}), part.get("id")) for seq in bar.get("sequences", []))
+             for bar in part["measures"]] for part in doc["parts"]]
+
+
+def mnx_drums(binary, root, source):
+    # The source is a single drum staff. Its older MSCX has no voice wrappers.
+    def hits(path):
+        return [[len(bar.findall(".//Chord/Note")) for bar in staff.findall("Measure")]
+                for staff in ET.parse(path).findall("./Score/Staff")]
+
+    song, output, back = root / "song.mscx", root / "out.mnx", root / "back.mscx"
+    # slash-2 uses pitch zero for twelve slashes without declaring it.
+    # Give it a drum for the positive control, then try the original
+    # over the good export. A refusal alone cannot pass both cases.
+    declared = ET.parse(source)
+    instrument = declared.find("./Score/Part/Instrument")
+    if instrument is None or instrument.find("Drum[@pitch='0']") is not None:
+        raise ValueError("expected a kit without pitch zero")
+    instrument.append(ET.fromstring('<Drum pitch="0"><head>5</head><line>4</line><name>Slash</name></Drum>'))
+    declared.write(song, encoding="utf-8")
+    expected = hits(song)
+    if not expected or not sum(expected[0]):
+        raise ValueError("missing drum staff")
+    check(binary, root, ["-o", output, song], 0, root, output)
+    exported = mnx_hits(json.loads(output.read_bytes()))
+    check(binary, root, ["-o", back, output], 0, root, back)
+    actual = hits(back)
+    if expected != exported or exported != actual:
+        raise ValueError(f"drum hits by bar {expected} -> {exported} -> {actual}")
+    shutil.copyfile(source, song)
+    check(binary, root, ["-o", output, song], EXPORT_REFUSED, root)
+
+
+def mnx_missing(binary, root):
+    song, output = root / "kit.mnx", root / "out.mscx"
+    chord = {"duration": {"base": "whole"}, "kitNotes": [{"kitComponent": "s"}, {"kitComponent": "k"}]}
+    doc = mnx_bar([chord], kit={"s": {"staffPosition": 1}, "k": {"staffPosition": -3}})
+    song.write_text(json.dumps(doc))
+    check(binary, root, ["-o", output, song], 0, root, output)
+    if len(ET.parse(output).findall("./Score/Staff/Measure/voice/Chord/Note")) != 2:
+        raise ValueError("expected both drum hits in one chord")
+    del doc["parts"][0]["kit"]["k"]
+    song.write_text(json.dumps(doc))
+    check(binary, root, ["-o", output, song], INPUT_REFUSED, root)
+
+
 def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
+    if case == "mnx-slash":
+        return mnx_drums(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/slash-2.mscx")
+    if case == "mnx-kit":
+        return mnx_missing(binary, root)
     if case in ("mnx-five", "mnx-silent"):
         return mnx_overflow(binary, root, case == "mnx-silent")
     if case in ("in-place", "in-place-test", "archive"):
@@ -254,7 +315,7 @@ def main():
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", *cuts, *mei, "mnx-five", "mnx-silent"):
+                 "in-place", "in-place-test", "archive", *cuts, *mei, "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
