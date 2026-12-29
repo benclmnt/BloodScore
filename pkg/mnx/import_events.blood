@@ -13,12 +13,19 @@ struct Place {
     staff: i32
 }
 
+/// The boundary in measure time that the members must reach exactly.
+@derive(Copy)
+struct TupletSpan {
+    id: ms_score.ItemId
+    end: ms_score.Fraction
+}
+
 /// The time of contents, how much of its length each takes, and the tuplet they are in.
 @derive(Copy)
 struct Beat {
     at: ms_score.Fraction = ms_score.FRACTION_ZERO
     ratio: ms_score.Fraction = ms_score.Fraction { num: 1, den: 1 }
-    tuplet: ms_score.ItemId = ms_score.NO_ITEM
+    group: Option<TupletSpan> = .None
     grace: bool = false
 }
 
@@ -110,14 +117,12 @@ fn Importer.skip(mut x: Importer, list: [Content]) {
     }
 }
 
-/// Whether a tuplet has nothing but spaces and grace notes.
-fn is_empty_tuplet(list: [Content]) -> bool {
-    for i in 0..list.len {
-        if list[i].kind is .Space | .Grace { continue }
-        if !(list[i].kind is .Tuplet) { return false }
-        if list[i].content is .Some(more) && !is_empty_tuplet(more) { return false }
-    }
-    true
+/// Advance in the current group's units, including the ratios of its ancestors.
+fn Beat.after(b: Beat, written: ms_score.Fraction) -> ms_score.Fraction fails { ms_score.ImportError } {
+    let step = written.checked_div(b.ratio.inverse()) ?? fail .Invalid
+    let end = checked((b.at.checked_add(step) ?? fail .Invalid).reduced())?
+    if b.group is .Some(g) && end > g.end { fail .Invalid }
+    end
 }
 
 fn Importer.read_content(mut x: Importer, list: [Content], w: Place, mut b: Beat) fails { ms_score.ImportError } {
@@ -133,12 +138,14 @@ fn Importer.read_content(mut x: Importer, list: [Content], w: Place, mut b: Beat
             if id.ok() {
                 x.put_graces(id)
                 x.last = id
+                b.at = b.after(x.s.chord_rest(id).ticks)?
+            } else {
+                if b.group.is_some() { fail .Invalid }
+                b.at = b.after(value_of(n)?)?
             }
-            b.at = checked(b.at.add(value_of(n)?.mul(b.ratio)).reduced())?
         } else if c.kind is .Space {
             let f = checked((c.duration ?? Length {}).space)?
-            x.put_gap(w, b, f)
-            b.at = checked(b.at.add(f.mul(b.ratio)).reduced())?
+            x.put_space(w, mut b, f)?
         } else if c.content is .Some(inside) { x.read_group(c, inside, w, mut b)? }
     }
 }
@@ -157,68 +164,88 @@ fn Importer.read_group(mut x: Importer, c: Content, inside: [Content], w: Place,
     }
     if c.kind is .Tuplet { return x.read_tuplet(c, inside, w, mut b)? }
     let q = c.outer ?? fail .BadFormat
-    let ticks = length_of(q)?.mul(b.ratio).reduced()
-    if inside.len != 2 || q.multiple < 1 { x.skip(inside) } else {
+    let end = b.after(length_of(q)?)?
+    if inside.len != 2 || q.multiple < 1 {
+        if b.group.is_some() { fail .Invalid }
+        x.skip(inside)
+    } else {
         let half = Beat { ratio: checked(b.ratio.div_int(q.multiple))?, ..b }
         let from = x.events.len()
         x.read_content(inside, w, mut half)?
-        x.put_tremolo(x.events[from], x.events[from + 1], c.marks ?? 0, ticks)
+        let ticks = end.sub(b.at).reduced()
+        let made = x.put_tremolo(x.events[from], x.events[from + 1], c.marks ?? 0, ticks)
+        if b.group.is_some() && (!made || x.s.global_ticks(x.events[from]) != ticks.div_int(2)) { fail .Invalid }
     }
-    b.at = checked(b.at.add(ticks).reduced())?
+    b.at = end
 }
 
-/// Puts a hidden rest where there is a space.
-fn Importer.put_gap(mut x: Importer, w: Place, b: Beat, ticks: ms_score.Fraction) {
-    let d = ms_score.Duration.fit(ticks, ms_score.MAX_DOTS, .VLong)
-    if !d.is_valid() || ticks.is_zero() { return }
-    let id = x.s.put_rest(w.m, w.track, b.at, d, d.fraction())
-    x.s.set(id, .Gap, .Bool(true))
-    if b.tuplet.ok() { x.s.add_to_tuplet(b.tuplet, id) }
+/// Only secondary voices outside tuplets can regenerate a space from a
+/// cursor jump. The first voice would gain a visible rest, and a tuplet
+/// needs every member, including the first and last rests.
+fn Importer.put_space(mut x: Importer, w: Place, mut b: Beat, ticks: ms_score.Fraction) fails { ms_score.ImportError } {
+    let end = b.after(ticks)?
+    if b.group.is_none() && w.track % ms_score.VOICES != 0 {
+        let d = ms_score.Duration.fit(ticks, ms_score.MAX_DOTS, .VLong)
+        if d.is_valid() {
+            let id = x.s.put_rest(w.m, w.track, b.at, d, d.fraction())
+            x.s.set(id, .Gap, .Bool(true))
+        }
+        b.at = end
+        return
+    }
+    // Bound expansion of a single space just like a repeated note value.
+    if ticks > ms_score.DurationType.VLong.fraction().mul_int(MAX_MULTIPLE) { fail .Invalid }
+    for d in ms_score.split_duration(ticks, ms_score.MAX_DOTS) {
+        let id = x.s.put_rest(w.m, w.track, b.at, d, d.fraction())
+        x.s.set(id, .Visible, .Bool(false))
+        if b.group is .Some(group) { x.s.add_to_tuplet(group.id, id) }
+        b.at = b.after(d.fraction())?
+    }
+    if b.at != end { fail .Invalid }
+}
+
+/// Both counts refer to the inner note value, even when the file gives the
+/// outside length as a different unit (three eighths in one quarter).
+fn tuplet_of(c: Content, tick: ms_score.Fraction) -> ms_score.Tuplet fails { ms_score.ImportError } {
+    let (outer, inner) = (c.outer ?? fail .BadFormat, c.inner ?? fail .BadFormat)
+    let (ticks, written) = (length_of(outer)?, length_of(inner)?)
+    let base = duration_of(inner.duration)
+    if !base.is_valid() || ticks.is_zero() || written.is_zero() { fail .Invalid }
+    let normal = ticks.div(base.fraction()).reduced()
+    if normal.den != 1 { fail .Invalid }
+    ms_score.Tuplet {
+        tick, ticks, base: base.ty, base_dots: base.dots.to_u8(),
+        ratio: ms_score.Fraction.new(inner.multiple, normal.num)
+    }
 }
 
 fn Importer.read_tuplet(mut x: Importer, c: Content, more: [Content], w: Place, mut b: Beat) fails { ms_score.ImportError } {
-    let (outer, inner) = (c.outer ?? fail .BadFormat, c.inner ?? fail .BadFormat)
-    let (long, short) = (length_of(outer)?, length_of(inner)?)
-    if is_empty_tuplet(more) {
-        // One space instead of what would be a tuplet of nothing.
-        x.put_gap(w, Beat { at: b.at }, long)
-        x.skip(more)
-        b.at = checked(b.at.add(long.mul(b.ratio)).reduced())?
-        return
-    }
-    let base = duration_of(outer.duration)
-    let one = value_of(inner.duration)?
-    if !base.is_valid() || long.is_zero() || short.is_zero() { fail .Invalid }
-    // How many of the inner note value fill the outer length.
-    let den = long.div(one).reduced()
-    if den.den != 1 { fail .Invalid }
+    let t = tuplet_of(c, x.s.measure(w.m).tick.add(b.at).reduced())?
+    let end = b.after(t.ticks)?
+    let ratio = checked((b.ratio.checked_div(t.ratio) ?? fail .Invalid).reduced())?
     let id = x.s.create(.Tuplet, w.track)
     let row = x.s.at(id)
-    x.s.tuplets[row].ratio = ms_score.Fraction { num: inner.multiple, den: den.num }
-    x.s.tuplets[row].base = base.ty
-    x.s.tuplets[row].base_dots = base.dots.to_u8()
-    x.s.tuplets[row].tick = x.s.measure(w.m).tick.add(b.at).reduced()
-    x.s.tuplets[row].ticks = checked(base.fraction().mul_int(den.num).reduced())?
+    x.s.tuplets[row] = t
     let number: ms_score.TupletNumberType = match c.show_number { .Inner => .ShowNumber, .NoNumber => .NoText, .Both => .ShowRelation }
     let bracket: ms_score.TupletBracketType = match c.bracket { .Auto => .AutoBracket, .Yes => .ShowBracket, .No => .ShowNoBracket }
     x.fit(id, .NumberType, number.to_int())
     x.fit(id, .BracketType, bracket.to_int())
     x.s.items[id.index()].flags |= ms_score.UNCOUNTED_STYLE
     x.s.add(w.m, id)
-    if b.tuplet.ok() { x.s.add_to_tuplet(b.tuplet, id) }
-    let inside = Beat { at: b.at, ratio: checked(b.ratio.mul(long.div(short)).reduced())?, tuplet: id }
+    if b.group is .Some(parent) { x.s.add_to_tuplet(parent.id, id) }
+    let inside = Beat { at: b.at, ratio, group: .Some(TupletSpan { id, end }) }
     x.read_content(more, w, mut inside)?
-    b.at = inside.at
-    if !x.s.tuplet(id).first_el.ok() { fail .Invalid }
+    if inside.at != end { fail .Invalid }
+    b.at = end
 }
 
 /// Makes two chords a tremolo, if the second stands halfway through its length.
-fn Importer.put_tremolo(mut x: Importer, a: ms_score.ItemId, b: ms_score.ItemId, marks: i32, ticks: ms_score.Fraction) {
-    if !a.ok() || !b.ok() || !(x.s.kind(a) is .Chord) || !(x.s.kind(b) is .Chord) || x.s.chord_rest(a).ticks != x.s.chord_rest(b).ticks { return }
-    if x.s.tick(b) != x.s.tick(a).add(ticks.div_int(2)) { return }
+fn Importer.put_tremolo(mut x: Importer, a: ms_score.ItemId, b: ms_score.ItemId, marks: i32, ticks: ms_score.Fraction) -> bool {
+    if !a.ok() || !b.ok() || !(x.s.kind(a) is .Chord) || !(x.s.kind(b) is .Chord) || x.s.chord_rest(a).ticks != x.s.chord_rest(b).ticks { return false }
+    if x.s.tick(b) != x.s.tick(a).add(ticks.div_int(2)) { return false }
     let strokes = std.num.clamp(marks, 1, 4)
     let d = ms_score.Duration.fit(x.s.chord_rest(a).ticks.div_int(2).reduced(), ms_score.MAX_DOTS, .VLong)
-    if !d.is_valid() { return }
+    if !d.is_valid() { return false }
     // They are written as long as both together, but each takes half (Chord::setTremoloTwoChord).
     let written = d.shifted(-1)
     for id in [a, b] { x.s.set_duration(id, written, d.fraction()) }
@@ -236,6 +263,7 @@ fn Importer.put_tremolo(mut x: Importer, a: ms_score.ItemId, b: ms_score.ItemId,
         start: a, end: b, tick: start, ticks: x.s.tick(b).sub(start).reduced(), anchor: .Chord, track2: x.s.track(b).to_u16()
     }
     x.s.add(a, id)
+    true
 }
 
 /// Puts a chord or rest, a grace note without its chord. What we can't write is left out.
@@ -264,7 +292,7 @@ fn Importer.put_event(mut x: Importer, c: Content, n: NoteValue, w: Place, b: Be
         let old = x.s.el(seg, w.track)
         if old.ok() { x.replace(old)? }
         x.s.add(seg, id)
-        if b.tuplet.ok() { x.s.add_to_tuplet(b.tuplet, id) }
+        if b.group is .Some(g) { x.s.add_to_tuplet(g.id, id) }
     }
     if rest {
         for _ in 0..c.notes.len() + c.kit_notes.len() { x.notes.push(ms_score.NO_ITEM) }
