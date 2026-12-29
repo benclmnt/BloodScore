@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+/// Offline only. The signing key never belongs in an app build or a CI job.
+namespace updatesign
+
+@derive(Copy)
+enum Failure { Usage, Key, Signature }
+
+priv fn public_key(text: str) -> [u8; 32] fails { Failure } {
+    let key = [0u8; 32]
+    if text.len() != 64 || !std.enc.is_lower_hex(text) { fail .Key }
+    std.enc.hex_decode(text, mut key) ?? fail .Key
+    key
+}
+
+priv fn sign(path: str, public: [u8; 32], data: [u8]) -> [u8; 64] needs { std.sys.Fs } fails { std.sys.IoError, Failure } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.len != 32 || info.nlink != 1 || info.mode & 0o077 != 0 { fail .Key }
+    let seed = std.bytes.Bytes.with_capacity(32)
+    defer seed.truncate_zeroize(0)
+    if std.sys.Fs.read_at(fd, 0, 32, mut seed)? != 32 || std.sys.Fs.stat_fd(fd)? != info { fail .Key }
+    if std.crypto.ed25519_public_slice(seed) != public { fail .Key }
+    let signature = std.crypto.ed25519_sign_slice(seed, data)
+    if std.crypto.ed25519_verify_bytes(public, data, signature) != .Valid { fail .Signature }
+    signature
+}
+
+priv fn keygen(directory: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.os.Errno, Failure } {
+    if std.os.target() is .Windows || !directory.starts_with("/") { fail .Key }
+    std.sys.Fs.create_dir_mode(directory, 0o700)?
+    let secret = std.crypto.Secret.ed25519_keygen()?
+    defer secret.wipe()
+    let file = std.sys.AtomicFile.create(std.path.join(directory, "seed"), 0o600)?
+    file.write_all(secret.expose_bytes()) catch { e => {
+        file.abort()
+        fail e
+    } }
+    file.commit_durable(.Stable)?
+    std.enc.hex_32(secret.ed25519_public())
+}
+
+priv fn save(records: str, signature: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(records, "update-v1.sig"), .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, signature)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+fn run(args: [str]) -> str needs { std.sys.Host } fails { Failure, std.sys.IoError, std.os.Errno, update.Rejection, update.Problem } {
+    if args.len() == 2 && args[0] == "keygen" { return keygen(args[1])? }
+    if args.len() < 3 { fail .Usage }
+    let files = update.Files { packages: args[1].clone(), records: args[2].clone() }
+    match args[0] {
+        "prepare" if args.len() >= 9 && args.len() <= 11 => {
+            let serial = std.num.parse_u64(args[4]) ?? fail .Usage
+            let changes = [line.clone() for line in args[8..]]
+            files.prepare(args[3], serial, args[5..8], move changes)?
+        }
+        "sign" if args.len() == 6 => {
+            let key = public_key(args[4])?
+            let data = files.checked_manifest(.Reviewed(args[3].clone()))?
+            let signature = sign(args[5], key, data)?
+            save(files.records, signature)?
+            let _ = files.checked_manifest(.Signed(key))?
+            "Signed and verified all three packages."
+        }
+        "verify" if args.len() == 4 => {
+            let _ = files.checked_manifest(.Signed(public_key(args[3])?))?
+            "Verified the signature, packages and inventories."
+        }
+        _ => fail .Usage
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let result = run(std.os.args()) catch {
+        Failure.Usage => {
+            std.sys.Stdio.eprintln("Use prepare ROOT OUTPUT TAG SERIAL MAC_MIN WINDOWS_MIN LINUX_MIN CHANGE...\n    keygen NEW_PRIVATE_DIRECTORY\n    sign PACKAGES RECORDS REVIEWED_SHA256 PUBLIC_KEY PRIVATE_FILE\n    verify PACKAGES RECORDS PUBLIC_KEY")
+            return 2
+        }
+        Failure.Key => {
+            std.sys.Stdio.eprintln("Check the public key and the private file’s size, permissions and identity.")
+            return 1
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Could not prepare or verify this release. Check the metadata, packages, inventories and output paths.")
+            return 1
+        }
+    }
+    std.sys.Stdio.write_out("$result\n") ?? return 1
+    0
+}

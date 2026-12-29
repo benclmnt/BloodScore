@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+/// Offline release preparation. Derive each installed size and digest from
+/// the same walk used at cutover. No signing key enters this package.
+namespace update
+
+const MAX_PACKAGE: u64 = 512 * 1024 * 1024
+
+priv fn read_asset(directory: str, name: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded_nofollow(std.path.join(directory, name), limit)?
+}
+
+pub struct Files {
+    pub packages: str
+    pub records: str
+}
+
+priv fn Files.record(f: Files, name: str, root: str, permissions: Permissions, minimum: str, required: [str]) -> AssetRecord
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    for file in required {
+        let info = std.sys.Fs.lstat(std.path.join(root, file))?
+        if info.kind != .File || info.len == 0 { fail .UnexpectedTree }
+    }
+    let list = inventory(root, permissions)?
+    if list.bytes.len() > MAX_INVENTORY { fail .UnexpectedTree }
+    let bytes = read_asset(f.packages, name, MAX_PACKAGE)?
+    write_private(std.path.join(f.records, "$name.inventory"), list.bytes)?
+    AssetRecord {
+        name: name.clone(), size: bytes.len(), expanded: list.expanded, sha256: std.enc.hex_32(std.crypto.sha256(bytes))
+        , inventory: std.enc.hex_32(std.crypto.sha256(list.bytes)), minimum: tag_version("v$minimum")?, protocol: 1
+    }
+}
+
+pub fn Files.prepare(f: Files, tag: str, serial: u64, minimum: [str], move changes: Vec<str>) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    let v = tag_version(tag)?
+    if minimum.len() != 3 { fail .Format }
+    std.sys.Fs.create_dir_mode(f.records, 0o700)?
+    let mac = f.record(MAC_NAME, std.path.join(f.packages, "mac/BloodScore.app"), .Posix, minimum[0],
+        ["Contents/MacOS/studio", "Contents/MacOS/bscore", "Contents/Resources/sound/MS Basic.sf3"])?
+    let windows = f.record(WINDOWS_NAME, std.path.join(f.packages, "windows/BloodScore"), .Windows, minimum[1],
+        ["studio.exe", "bscore.exe", "sound/MS Basic.sf3"])?
+    let linux = f.record(linux_name(v.text()), std.path.join(f.packages, "linux/${linux_root(v.text())}"), .Posix, minimum[2],
+        ["bin/bloodscore", "bin/bscore", "Resources/sound/MS Basic.sf3"])?
+    let manifest = Manifest {
+        schema: 1, product: "BloodScore", channel: "stable", tag: tag.clone(), version: v, serial, changes: move changes
+        , mac_arm64: mac, windows_x64: windows, linux_x64: linux
+    }
+    let text = std.json.encode(manifest)
+    let data = std.bytes.of_str(text)
+    let release = decode_manifest(data)?
+    write_private(std.path.join(f.records, "update-v1.json"), data)?
+    std.enc.hex_32(release.accepted.digest)
+}
+
+priv fn Archive.check_files(a: Archive, f: Files) needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let bytes = read_asset(f.packages, a.name, MAX_PACKAGE)?
+    let list = read_asset(f.records, "${a.name}.inventory", MAX_INVENTORY)?
+    let _ = a.verify(std.bytes.Bytes.into_vec(move bytes), std.bytes.Bytes.into_vec(move list))?
+}
+
+/// Before signing, pin the reviewed manifest by digest. After signing or
+/// downloading the draft, authenticate the same bytes with the public key.
+pub enum Evidence { Reviewed(str), Signed([u8; 32]) }
+
+pub fn Files.checked_manifest(f: Files, evidence: Evidence) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let data = read_asset(f.records, "update-v1.json", MAX_MANIFEST)?
+    let release = match evidence {
+        .Reviewed(expected) => {
+            if std.enc.hex_32(std.crypto.sha256(data)) != expected { fail .Content }
+            decode_manifest(data)?
+        }
+        .Signed(key) => authenticated(key, data, read_asset(f.records, "update-v1.sig", SIGNATURE_SIZE)?)?
+    }
+    release.mac.check_files(f)?
+    release.windows.check_files(f)?
+    release.linux.check_files(f)?
+    data
+}

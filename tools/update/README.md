@@ -1,0 +1,37 @@
+# Preparing a signed BloodScore update
+
+The draft workflow builds three packages and prints their SHA-256 digests. The release owner signs the final packages offline. No key, signing operation or publication belongs in the build job. Studio does not yet check for updates.
+
+## Rehearsal
+
+Use a disposable macOS machine. Build the tool from a reviewed checkout with Blood 0.0.25. Copy the three reviewed packages to a directory named `packages` and the three checksum lines from the draft summary to `SHA256SUMS`. The file uses the output format of `shasum -a 256` with bare filenames. Review the build and release contents independently before trusting these hashes.
+
+```sh
+blood build --frozen updatesign.main -o out/updatesign
+tools/test-update-release.sh out/updatesign packages SHA256SUMS "$tag"
+```
+
+The rehearsal creates a temporary key and records, verifies them, changes one inventory and requires verification to fail. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+
+## Release owner
+
+Keep the private key on an offline signing machine, separate from the packages, every repository and CI. When first provisioning a release identity, `updatesign keygen "$keydir"` creates a **new** absolute directory with a private file named `seed` and prints only the public key as lowercase hex. Protect the backup separately. Pin the public key in the application before shipping an update-capable build. Use that same public key for verification on each platform. Never generate a replacement key as part of an ordinary release.
+
+1. After final packaging and any platform signing, test the exact binaries and confirm the version, architecture and supported operating systems. Choose a positive serial higher than every previous signed release. Record it in the release log. Choose one to three plain-text changes, each up to 320 UTF-8 bytes. Use a tag like `v0.1.3` and three-component minimum OS versions in Mac, Windows, Linux order.
+2. On a Mac without the key, prepare the records in a new directory. This step accepts only trusted release products. It checks all three hashes before opening any package, mounts the DMG read-only and extracts the ZIP and tarball into private temporary directories. The Mac inventory covers the app bundle only. POSIX inventories include modes. Windows inventories use zero in the mode field. The expanded size is the sum of regular file lengths.
+
+```sh
+tools/prepare-update.sh out/updatesign packages SHA256SUMS records "$tag" "$serial" \
+  "$mac_min" "$windows_min" "$linux_min" "$first_change" "$second_change"
+```
+
+3. Review `records/update-v1.json` including all package and inventory hashes, version, serial, platform requirements and changes. Keep the manifest SHA-256 printed by the preparation step separately as `reviewed`. Copy the packages and records to the offline signing machine. Use its trusted copy of the tool. It checks the reviewed digest and all six files before opening the key. It refuses to overwrite a signature.
+
+```sh
+updatesign sign packages records "$reviewed" "$public" "$keydir/seed"
+updatesign verify packages records "$public"
+```
+
+4. Only after both commands succeed, take the five public files from `records` back to the draft. These are `update-v1.json`, the raw 64-byte `update-v1.sig` and each package's filename followed by `.inventory`. Keep the three original packages unchanged. On each platform download all eight files to a fresh directory and run `updatesign verify downloaded downloaded "$public"`. Check the tag and reviewed manifest digest again. Complete the platform launch and rollback rehearsals before enabling installation.
+
+If a check fails, keep the draft unpublished. Investigate and prepare a fresh set of records. Never reuse a serial for different signed bytes.
