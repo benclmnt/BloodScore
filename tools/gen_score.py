@@ -205,7 +205,7 @@ def gen_symbols():
     out += [f"    {camel(k)}\n" for k in rows]
     out.append(f"}}\n\npub const SYM_COUNT: u64 = {len(rows)}\n\n/// SMuFL name by `SymId` index.\npub const SYM_NAMES: [str; {len(rows)}] = [\n")
     out += [f'    "{n}",\n' for n in names]
-    out.append("]\n\n" + by_name("`SymId` indices sorted by name", "SYM_BY_NAME", names))
+    out.append("]\n")
     write("gen_symbols.blood", "".join(out))
 
 
