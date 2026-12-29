@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// Deliberately disagree about one linked note. A second, unambiguous
+// note shares the same staves and must remain independently editable.
+@derive(Copy)
+priv enum CopySite { Staff, Part }
+
+priv fn divided_input(site: CopySite) -> str {
+    let a = "<Staff><eid>B_B</eid></Staff>"
+    let b = "<Staff><linkedTo>B_B</linkedTo></Staff>"
+    let xml = "<museScore version='4.70'><Score><Part id='1'>$a"
+    if site is .Staff { xml.push(b) }
+    xml.push("<Instrument id='flute'/></Part>")
+    for copy in [false, true] {
+        let tag = if copy { "linkedTo" } else { "eid" }
+        if copy && site is .Part {
+            xml.push("<Score><name>Flute</name><Tracklist sTrack='0' dstTrack='0'/><Part id='1'>$b<Instrument id='flute'/></Part>")
+        }
+        let staff: u64 = if copy && site is .Staff { 2 } else { 1 }
+        xml.push("<Staff id='$staff'>")
+        let (pitch, tpc) = if copy { (63i32, 23i32) } else { (61i32, 21i32) }
+        for (chord, note, p, spelling) in [("C_C", "D_D", pitch, tpc), ("E_E", "F_F", 66, 20)] {
+            xml.push("<Measure><voice><Chord><$tag>$chord</$tag><durationType>whole</durationType><Note><$tag>$note</$tag><pitch>$p</pitch><tpc>$spelling</tpc></Note></Chord></voice></Measure>")
+        }
+        xml.push("</Staff>")
+    }
+    if site is .Part { xml.push("</Score>") }
+    xml.push("</Score></museScore>")
+    xml
+}
+
+@derive(Copy)
+priv struct Reading {
+    cur: u64
+    track: u64
+    conflict: ms_score.ItemId
+    control: ms_score.ItemId
+}
+
+priv fn reading(d: ms_score.Doc, cur: u64, track: u64) -> Option<Reading> {
+    if cur >= d.scores.len() { return .None }
+    let s: view ms_score.Score = d.scores[cur]
+    if track >= s.ntracks() { return .None }
+    let a = ms_edit.cr_at(s, ms_score.FRACTION_ZERO, track)
+    let b = ms_edit.cr_at(s, ms_score.Fraction.new(1, 1), track)
+    if !a.ok() || !b.ok() || !(s.kind(a) is .Chord) || !(s.kind(b) is .Chord) { return .None }
+    let conflict = s.top_note(a)
+    let control = s.top_note(b)
+    if !conflict.ok() || !control.ok() { return .None }
+    .Some(Reading { cur, track, conflict, control })
+}
+
+priv fn readings_match(d: ms_score.Doc, rows: [Reading], clean_pitch: i32) -> bool {
+    let first = rows[0]
+    let a = d.scores[first.cur].item(first.conflict).link
+    let b = d.scores[first.cur].item(first.control).link
+    if a == 0 || b == 0 || a == b { return false }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let s: view ms_score.Score = d.scores[r.cur]
+        if s.item(r.conflict).link != a || s.item(r.control).link != b { return false }
+        let n = s.note(r.conflict)
+        if n.pitch != [61i32, 63][i] || n.tpc1 != [21i32, 23][i] || s.note(r.control).pitch != clean_pitch { return false }
+    }
+    true
+}
+
+priv fn try_conflict(d: ms_score.Doc, rows: [Reading], at: Reading, action: str) -> str needs { std.tasks.Tasks } {
+    let e = ms_edit.Editor.new(d.clone())
+    for s in mut e.doc.scores { s.rebuild_timeline() }
+    e.show(ms_edit.View { cur: at.cur })
+    // Leave a real redo entry. An edit that rolls back its music but
+    // discards the user's redo stack is still a failed refusal.
+    e.select(at.control)
+    if !ms_edit.run_edit(mut e, "pitch-up-octave") || e.refusal.is_some() { return "blocked neighbour" }
+    if !readings_match(e.doc, rows, 78) {
+        let got = [(e.doc.scores[r.cur].note(r.conflict).pitch, e.doc.scores[r.cur].note(r.control).pitch) for r in rows]
+        return "neighbour edit gave $got"
+    }
+    e.undo()
+    if !readings_match(e.doc, rows, 66) || !e.can_redo() { return "neighbour undo" }
+    e.select(at.conflict)
+    let sel = e.view.sel.clone()
+    let bytes = saved(e.doc)
+    let names = e.history_names()
+    let revision = e.revision()
+    let _ = ms_edit.run_edit(mut e, action)
+    if !readings_match(e.doc, rows, 66) { return "overwrote a conflicting pitch or spelling" }
+    if !(e.refusal is .Some(.LinkedPitch { .. })) { return "missing linked pitch refusal" }
+    if e.view.cur != at.cur || e.view.sel != sel { return "refusal changed selection" }
+    if e.history_at() != 0 || e.revision() != revision || e.history_names() != names || !e.can_redo() { return "refusal changed history" }
+    if bytes.is_empty() || bytes != saved(e.doc) { return "refusal changed score" }
+    e.redo()
+    if !readings_match(e.doc, rows, 78) { return "lost neighbour redo" }
+    ""
+}
+
+fn conflicting_heads() -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    let (count, failed) = (0u64, 0u64)
+    for (label, site) in [("part", CopySite.Part), ("staff", .Staff)] {
+        let xml = divided_input(site)
+        let d = bscore.read_document("linked.mscx", std.bytes.of_str(xml), bscore.OpenParams {}) ?? { say("FAIL $label read"); return 1 }
+        if site is .Part {
+            if d.excerpts.len() != 1 { say("FAIL expected one part"); return 1 }
+            d.excerpts[0].open = false
+        }
+        let master = reading(d, 0, 0) ?? { say("FAIL $label missing master"); return 1 }
+        let other = if site is .Part { reading(d, d.excerpts[0].score, 0) } else { reading(d, 0, ms_score.VOICES) }
+        let .Some(copy) = other else { say("FAIL $label missing copy"); return 1 }
+        let rows = [master, copy]
+        if !readings_match(d, rows, 66) { say("FAIL $label lost input readings"); return 1 }
+        for at in rows {
+            for action in ["pitch-up-octave", "enh-both", "pitch-spell-flats"] {
+                count += 1
+                let detail = try_conflict(d, rows, at, action)
+                if detail.is_empty() { continue }
+                failed += 1
+                say("FAIL conflicting $label from ${at.cur} track ${at.track} $action $detail")
+            }
+        }
+    }
+    say("CONFLICTS ${count - failed} passed, $failed failed of $count")
+    if failed == 0 { 0 } else { 1 }
+}
+
+test "a disagreement in linked pitches refuses the edit without disturbing redo or another note" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            assert conflicting_heads() == 0
+        }
+    }
+}

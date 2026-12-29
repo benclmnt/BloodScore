@@ -227,6 +227,12 @@ master after the edit, undo and redo, both live and after MSCZ reopen.
 Random pitch and transpose edits also compare surviving noteheads in
 every view by their live item IDs.
 
+`CONFLICTS` puts different pitches on the same explicit link in a closed
+part or on a second staff. Try an octave shift and two respellings from
+each side. The command must refuse without changing the readings,
+selection or history. An edit on the neighbouring note must still work
+and remain available to redo after the refusal.
+
 Run `EDITTEST_GLISS_CAPS=1 blood test --frozen --dev app/edittest/gliss_caps_tests.blood`
 to compare the two ends of each straight glissando with the painted
 staff strokes. The sweep varies direction, staff size, line distance,
