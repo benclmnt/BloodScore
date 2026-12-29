@@ -22,10 +22,12 @@ if (!$Remove) {
 foreach ($extension in 'mscz','mscx','musicxml') {
     $list = "$classes\.$extension\OpenWithProgids"
     if ($Remove) {
-        if (Test-Path -LiteralPath $list) { (Get-Item -LiteralPath $list).DeleteValue($id, $false) }
+        if ((Test-Path -LiteralPath $list) -and (Get-Item -LiteralPath $list).GetValueNames().Contains($id)) {
+            Remove-ItemProperty -LiteralPath $list -Name $id
+        }
     } else {
         if (!(Test-Path -LiteralPath $list)) { $null = New-Item -Path $list -Force }
-        (Get-Item -LiteralPath $list).SetValue($id, [byte[]]@(), [Microsoft.Win32.RegistryValueKind]::None)
+        $null = New-ItemProperty -LiteralPath $list -Name $id -Value ([byte[]]@()) -PropertyType None -Force
     }
 }
 if ($Remove) { Remove-Item -LiteralPath "$classes\$id" -Recurse }
