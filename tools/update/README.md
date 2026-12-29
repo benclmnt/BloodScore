@@ -97,3 +97,11 @@ The isolated programs also rehearse ordinary startup with the fixture public key
 The trial reports installation verification, resource loading, each restored score and the first window in order. Only completion of an expected step renews the 30-second deadline. The helper gets the number of scores without their paths. It rejects skipped steps, repeats beyond that count and incomplete replies. Save prompts belong before handoff and prompts to locate missing files come after confirmation, so this timer only covers unattended startup.
 
 The disposable programs simulate the no-score path. One repeats a step and another stops responding after it loads the resource. The stall test uses a two-second deadline. In both cases the helper must stop the read-only trial and reopen the old version once. Tests with a simulated clock cover multiple scores and fragmented replies.
+
+## Check the initiating editor
+
+In the Linux x86-64 rehearsal the installed desktop probe starts the recovery copy with two private pipes. It sends the transaction token and the number of scores through the pipe. The helper rechecks the release and tries both staged programs while the editor is still running. It then blocks new launches at the installed bin directory and reports both expected application identities. Before shutting down, the editor checks for another user of this installation without releasing its own lock.
+
+A second CLI already running must defer the update. A new CLI must be unable to start while the helper awaits shutdown. Cancelling at that point must leave the journal absent and allow another ordinary launch. Only a complete shutdown message for this transaction followed by EOF allows the helper to take exclusive locks and recheck the trees. Closing the pipe alone leaves the old version selected.
+
+The initiating probe releases its installation lock after simulated shutdown and stays alive to collect the result of the test. The production Studio shutdown and session restore paths still need integration.

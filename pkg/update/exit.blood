@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT
+/// Both peers reconstruct the same handoff. EOF is never permission to
+/// install, even if the editor crashed after the helper finished preflight.
+namespace update
+
+fn score_count() -> u64 needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let data = read_field(8)?
+    let reader = std.bytes.Reader.new(data)
+    reader.u64_le() ?? fail .BadJournal
+}
+
+fn Switch.preflight(t: Switch, scores: u64) -> str {
+    "BloodScore ready 1 ${std.enc.hex_32(t.nonce)} ${t.previous.name()} ${t.candidate.name()} $scores\n"
+}
+
+fn Switch.clean_exit(t: Switch) -> str {
+    "BloodScore closed 1 ${std.enc.hex_32(t.nonce)}\n"
+}
+
+fn Switch.await_exit(t: Switch, scores: u64) needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    exchange_messages(t.preflight(scores), t.clean_exit())?
+}
+
+linear struct Waiting {
+    helper: std.sys.IoChild
+    reply: str
+}
+
+/// Ask the verified helper to check both trees before the editor closes.
+/// It holds the admission gate until cutover. An existing peer prevents
+/// shutdown without surrendering our lock, even for an instant.
+fn Handoff.start(h: Handoff, editor: Running, scores: u64, move args: Vec<str>) -> Waiting
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Problem } {
+    let .Some(dir) = editor.directory else { fail .Unsupported }
+    let t = h.transaction
+    if std.sys.Fs.stat_fd(dir)?.file_id() != std.sys.Fs.lstat(t.location(.Previous))?.file_id() { fail .BadSelection }
+    let cmd = std.sys.command(h.helper)
+    std.sys.in_dir(mut cmd, std.path.join(t.root, t.state))
+    cmd.args = move args
+    let child = private_child(cmd)?
+    errdefer child.abort()
+    let challenge = std.bytes.Bytes.new()
+    challenge.push_bytes(t.nonce)
+    challenge.push_u64_le(scores)
+    child.write_all(challenge)?
+    let watch = Watch { next: .None, scores: 0, reply: t.preflight(scores), since: std.sys.Clock.now(), idle_ns: 120000000000 }
+    if !watch.receive(mut child)? { fail .BadSelection }
+    std.sys.Fs.lock(dir, .RangeTestExclusive { start: 0, len: 1 }) catch { _ => fail Problem.InUse }
+    Waiting { helper: move child, reply: t.clean_exit() }
+}
+
+/// Only after the editor has shut down and joined its workers. The helper
+/// must still obtain exclusive use and recheck both trees before exchange.
+fn Waiting.finish(move w: Waiting, move editor: Running) -> std.sys.IoChild
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let Waiting { helper, reply } = move w
+    errdefer helper.abort()
+    editor.release()
+    helper.write_all(std.bytes.of_str(reply))?
+    helper.close_stdin()
+    move helper
+}
