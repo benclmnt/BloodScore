@@ -692,6 +692,9 @@ generated pitches come from the active kit in the requested voice.
 When typing over a rest, unmapped keys leave the cursor in place
 and unused slots remain rests.
 
+The first slur anchor stays. A later one can disappear only with its
+attack, including the end of a slur from the preceding bar. A fall or
+scoop on the first note follows that pitch, not its replacement.
 If entry cuts into a later chord, each surviving fragment must keep
 its pitch, start and duration. A two-chord tremolo loses its partner
 when one attack is replaced. The remaining chord must keep sounding

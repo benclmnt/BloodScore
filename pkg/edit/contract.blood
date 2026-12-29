@@ -60,6 +60,9 @@ fn pair_word(a: i32, b: i32) -> u64 { (signed_word(a) << 32) | signed_word(b) }
 
 fn meter_word(f: ms_score.Fraction) -> u64 { pair_word(f.num, f.den) }
 
+/// An upper and a lower ornament sign are separate written alterations.
+pub fn ornament_sign_word(kind: u64, above: bool) -> u64 { mix(kind, if above { 1 } else { 0 }) }
+
 /// The value of a partial tie, by where it leads.
 fn partial_way(way: ms_score.PartialSpannerDirection) -> u64 { mix(mix(way.index(), 0), 0) }
 
@@ -234,11 +237,18 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
         if item.kind is .Image && !for_save { r.value = mix(r.value, text_word(s.images[s.at(id)].path)) }
         let note = s.parent(id)
         if stage is .Repitch { r.value = mix(r.value, anchor_word(s, note, pitches, stage)) }
-        else if note.ok() && s.kind(note) is .Note { r.pitch = pitch_at(s, note, pitches).pitch }
+        else if note.ok() && s.kind(note) is .Note {
+            r.pitch = pitch_at(s, note, pitches).pitch
+            r.grace = grace_slot(s, note)
+        }
     }
     if item.kind is .Accidental {
         let owner = s.parent(id)
         r.auto_sign = owner.ok() && s.kind(owner) is .Note && !is_users(s, id)
+        if for_save && owner.ok() && s.kind(owner) is .Note {
+            r.pitch = s.note(owner).pitch
+            r.grace = grace_slot(s, owner)
+        }
         // A cautionary sign remains explicit, but follows the note's
         // new written alteration. A microtonal sign keeps its symbol.
         if !pitches.is_empty() && !r.auto_sign && owner.ok() && s.kind(owner) is .Note && !s.accidental_type(id).is_microtonal() {
@@ -255,7 +265,7 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
         if owner.ok() && s.kind(owner) is .Ornament {
             r.ornament_sign = true
             if r.track == ms_score.NO_TRACK { r.track = s.item(owner).track }
-            r.value = mix(r.value, if s.is_above(id) { 1 } else { 0 })
+            r.value = ornament_sign_word(r.value, s.is_above(id))
         }
     }
     let parent = id
@@ -589,6 +599,7 @@ pub struct Contract {
     // accidentally receive the permissions of a live part.
     tracks: Vec<Vec<bool>> = []
     settings: Vec<StaffSettings> = []
+    hide_source: Option<u16> = .None
     looks: Vec<VoiceLook> = []
     spans: Vec<Content> = []
     plans: Vec<StaffPlan> = []
@@ -768,6 +779,17 @@ fn project_tracks<T: std.Copy + std.Eq>(d: ms_score.Doc, primary: [u64], selecte
 
 /// Resolve a master selection before the edit.
 pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
+    if c.effect is .HideVoice(part) {
+        c.settings = c.protected_settings(d)
+        c.hide_source = .None
+        if part == 0 || part > d.excerpts.len() { return }
+        let score = d.excerpts[part - 1].score
+        let staff = c.first_track / ms_score.VOICES
+        if staff < d.scores[score].staves.len() && d.master_staff(score, staff) is .Some(source) {
+            c.hide_source = .Some((source * ms_score.VOICES).to_u16())
+        }
+        return
+    }
     let s: view ms_score.Score = d.scores[0]
     let primary = s.primary_staves()
     let selected = Vec.filled(s.ntracks(), false)
@@ -980,7 +1002,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
             // The first attack keeps its slur and fermata. Only the
             // following attacks disappear as the new tuplet takes shape.
             c.action == "type-action" && (r.kind is .ChordBracket | .Ornament | .TremoloSinglechord | .PartialTie | .LaissezVib ||
-                r.kind is .Fermata | .Slur && r.at > entered || r.kind is .MeasureRepeat && r.at == entered)
+                r.kind is .Fermata && r.at > entered || r.kind is .MeasureRepeat && r.at == entered)
         }
         .Rhythm | .Divide => r.kind.is_chord_rest() || r.kind is .Tuplet | .Note | .Accidental || c.effect is .Rhythm && r.kind is .Tie
         _ => false
@@ -1340,6 +1362,15 @@ priv fn same_link(before: [Content], after: [Content], a: Content, b: Content) -
     old.len() > 1 && old == [Content { link: a.link, ..r } for r in after if r.link == b.link]
 }
 
+priv fn has_attack(rows: [Content], mark: Content) -> bool {
+    for i in at_position(rows, mark.score, mark.at)..rows.len() {
+        let x = rows[i]
+        if x.score != mark.score || x.at != mark.at { break }
+        if x.track == mark.track && x.kind is .Note && x.pitch == mark.pitch && x.grace == mark.grace && !x.cue { return true }
+    }
+    false
+}
+
 priv fn has_at(rows: [Content], mark: Content, at: ms_score.Fraction, kind: ms_score.ElementType) -> bool {
     for i in at_position(rows, mark.score, at)..rows.len() {
         let row = rows[i]
@@ -1635,7 +1666,20 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if r.kind is .GuitarBend | .Glissando && r.at < entered && c.selected(r, true) &&
                 r.at.add(r.length) >= entered && r.at.add(r.length) < until { continue }
         }
+        // A typed tuplet keeps its first anchor, but replaces later
+        // attacks. Check both ends, even for a slur from the previous bar.
+        if c.action == "type-action" && c.effect is .NoteInput(entered, until) && r.kind is .Slur {
+            let last = r.at.add(r.length)
+            let tail = Content { track: r.track2, ..r }
+            if r.at > entered && r.at < until && c.includes(r) && has_at(before, r, r.at, .Chord) && !has_at(after, r, r.at, .Chord) ||
+                last > entered && last < until && c.includes(tail) && has_at(before, tail, last, .Chord) && !has_at(after, tail, last, .Chord) { continue }
+        }
         if (c.action == "realtime" || c.action == "type-action") && c.effect is .NoteInput(entered, until) && c.includes(r) {
+            // A scoop or fall on the opening note goes with that note,
+            // not the new first note of a different pitch. A sign on a
+            // grace note or a chord as a whole has no such permission.
+            if c.action == "type-action" && r.kind is .Chordline && r.at == entered && r.pitch >= 0 && r.grace == 0 &&
+                has_attack(before, r) && !has_attack(after, r) { continue }
             // A written hold belongs to the bend at this attack. Neither
             // an unrelated hold nor one left without its bend can pass.
             if r.kind is .GuitarBendHold && r.at >= entered && r.at < until &&
@@ -1754,6 +1798,9 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if c.selected(row, false) { r.at = remaining_attack(before, after, r.score, r.track, r.at) }
             r.length = last.sub(r.at)
         }
+        if c.effect is .HideVoice(part) && r.score == 0 && r.kind is .StafftypeChange && r.link == 0 && c.hide_source == .Some(r.track) {
+            r.link = c.restored_type_link(before, after, r, part)
+        }
         if c.effect is .Voice && r.score == 0 {
             if r.grace != 0 { r.grace = c.merged_slot(before, after, r.track, r.at, r.grace) }
             if r.grace2 != 0 { r.grace2 = c.merged_slot(before, after, r.track2, r.at.add(r.length), r.grace2) }
@@ -1851,7 +1898,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         expected = move left
         expected.sort()
     }
-    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Clear | .Paste | .RepeatNotes | .Explode | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation { expected.sort() }
+    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Clear | .Paste | .RepeatNotes | .Explode | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation | .HideVoice { expected.sort() }
     if c.effect is .Trim {
         for r in after {
             if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
