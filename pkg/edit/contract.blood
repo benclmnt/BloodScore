@@ -21,6 +21,9 @@ pub struct Content {
     pub auto_sign: bool = false
     // The small chord inside an ornament is not a voice attack.
     pub cue: bool = false
+    // A grace has a written duration, but does not occupy that much
+    // of the interval being overwritten by note input.
+    pub grace: bool = false
     pub ornament_sign: bool = false
     pub note_side: bool = false
     pub repeat: bool = false
@@ -288,7 +291,8 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
         if c.ok() && s.kind(c) is .Chord {
             r.cue = is_cue(s, c)
             r.value = mix(r.value, s.chord_rest(c).grace.index())
-            if is_grace(s, c) { r.value = mix(r.value, grace_slot(s, c)) }
+            r.grace = is_grace(s, c)
+            if r.grace { r.value = mix(r.value, grace_slot(s, c)) }
             if s.track(c) < s.ntracks() { r.length = s.actual_ticks(c) }
         }
     } else if r.kind.is_chord_rest() {
@@ -585,6 +589,8 @@ pub struct Contract {
     repeated: Repetitions = Repetitions {}
     transposed: TransposePlan = TransposePlan {}
     pedal: Option<ms_score.Fraction> = .None
+    // Sustaining an existing drum hit writes only the following beat.
+    pub held_from: Option<ms_score.Fraction> = .None
     first_cut: Option<ms_score.Fraction> = .None
     cross_signs: Vec<Content> = []
     moved_rolls: Vec<(Content, u16)> = []
@@ -655,11 +661,21 @@ fn project_tracks<T: std.Copy + std.Eq>(d: ms_score.Doc, primary: [u64], selecte
     let master = [selected[primary[t / ms_score.VOICES] * ms_score.VOICES + t % ms_score.VOICES].clone() for t in 0..selected.len()]
     let tracks = [master]
     for ex in d.excerpts {
-        let part = Vec.filled(d.scores[ex.score].ntracks(), empty.clone())
+        let s: view ms_score.Score = d.scores[ex.score]
+        let part = Vec.filled(s.ntracks(), empty.clone())
         for (a, b) in ex.tracks {
             if a.to_u64() < tracks[0].len() && b.to_u64() < part.len() && tracks[0][a.to_u64()] != empty {
                 part[b.to_u64()] = tracks[0][a.to_u64()].clone()
             }
+        }
+        // A Guitar Pro part can have its own linked TAB staff with
+        // no master staff number. It mirrors all four source voices,
+        // not just the ones displayed on the part's standard staff.
+        for k in 0..s.staves.len() {
+            let link = s.staves[k].link
+            if link == 0 || has_staff(ex.tracks, k) || d.master_staff(ex.score, k).is_some() { continue }
+            let .Some(i) = d.scores[0].staves.find_index({ x => x.link == link }) else { continue }
+            for v in 0..ms_score.VOICES { part[k * ms_score.VOICES + v] = tracks[0][i * ms_score.VOICES + v].clone() }
         }
         tracks.push(part)
     }
@@ -686,7 +702,7 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
         c.settings = c.protected_settings(d)
     }
     if c.effect is .Explode { c.resolve_spread_marks(d, primary) }
-    if c.effect is .Paste {
+    if c.effect is .Paste || c.pedal.is_some() {
         c.resolve_silent_staves(d)
         c.resolve_replaced_rolls(d)
     }
@@ -864,6 +880,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         // or glissando goes with the replaced attack, never with the
         // next one, even when both are in the same bar.
         .NoteInput(entered, until) => {
+            if r.kind is .Tie && c.held_from == .Some(r.at) && r.at.add(r.length) == entered && r.track == r.track2 { return true }
             if r.kind is .Rest { return true }
             if r.at < entered || r.at >= until { return false }
             if r.kind is .Chord | .Note | .Tie | .Accidental | .Tuplet { return true }
@@ -1272,7 +1289,7 @@ fn extender_on(after: [Content], word: Content) -> ms_score.Fraction {
 // A two-chord tremolo is written at double the value of each attack.
 // When entry cuts the pair, keep the surviving chord at exactly its
 // sounding duration, not the longer value shown under the tremolo.
-priv fn Contract.overwrites(c: Contract, r: Content, tick: ms_score.Fraction) -> bool {
+fn Contract.overwrites(c: Contract, r: Content, tick: ms_score.Fraction) -> bool {
     if c.effect is .RepeatNotes { return c.repeated.replaces(r.score, r.track, tick) }
     c.effect is .NoteInput(start, stop) && tick >= start && tick < stop && c.includes(r)
 }
@@ -1304,6 +1321,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     for sign in c.cross_signs { expected.push(sign) }
     for tie in c.jump_ties { expected.push(tie) }
     let split: Set<(u32, u16)> = Set.new()
+    let tails: Vec<Vec<(Content, u32)>> = []
     let signs = if c.effect is .Transpose { c.opening.clone() } else { c.spread.breaths.clone() }
     let original_end = if c.effect is .Delete { score_end(before) } else { c.to }
     if c.effect is .Delete && c.to < original_end {
@@ -1455,14 +1473,18 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
                 x.value == partial_way(.Outgoing) && c.includes(x) && x.at < entered && (x == r || r.value == partial_way(.Incoming)) &&
                 before.any({ n => n.kind is .Note && n.score == x.score && n.track == x.track && n.pitch == x.pitch && n.at == x.at &&
                     n.at.add(n.length) > entered }) }) { continue }
-            // Images on a frame or segment stay. Only the decoration
-            // of a note entirely swallowed by the pedal goes with it.
-            if r.kind is .Image | .Fingering && r.pitch >= 0 && r.at >= entered && c.includes(r) && before.any({ x =>
-                x.score == r.score && x.track == r.track && x.kind is .Note && x.pitch == r.pitch && x.at == r.at && x.at.add(x.length) <= until
-            }) { continue }
-            // A bend belongs to its two pitches. Replacing the target
-            // breaks the bend even when the source precedes entry.
-            if r.kind is .GuitarBend && r.at < entered && c.selected(r, true) &&
+            // Decorations on an overwritten note follow its surviving
+            // fragments. A frame or segment image has no note pitch.
+            if r.kind is .Image | .Fingering | .Chordline && r.pitch >= 0 && c.overwrites(r, r.at) && before.any({ x =>
+                x.score == r.score && x.track == r.track && x.kind is .Note && !x.grace && x.pitch == r.pitch && x.at == r.at &&
+                    (x.at.add(x.length) <= until || c.tail is .Some(t) && t.attack == x.at && t.end == x.at.add(x.length))
+            }) {
+                if c.tail is .Some(t) && t.attack == r.at { t.carry(r, mut expected) }
+                continue
+            }
+            // A bend or slide belongs to its two pitches. Replacing
+            // the target breaks it even when the source precedes entry.
+            if r.kind is .GuitarBend | .Glissando && r.at < entered && c.selected(r, true) &&
                 r.at.add(r.length) >= entered && r.at.add(r.length) < until { continue }
         }
         if (c.action == "realtime" || c.action == "type-action") && c.effect is .NoteInput(entered, until) && c.includes(r) {
@@ -1510,7 +1532,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         }
         // Opening input partway through a chord leaves the prefix
         // sounding with its old pitches until the entry point.
-        if c.effect is .NoteInput(entered, _) && c.action == "realtime" && r.kind is .Note &&
+        if c.effect is .NoteInput(entered, _) && c.action == "realtime" && r.kind is .Note && !r.grace &&
             r.at >= c.from && r.at < entered && r.at.add(r.length) > entered && c.includes(r) {
             heads.insert((r.score, r.track, meter_word(r.at.reduced())))
             r.length = entered.sub(r.at)
@@ -1519,11 +1541,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         // Cloning a surviving tail also carries its words and markings.
         if c.effect is .NoteInput(entered, until) && c.pedal is .Some(pedal) && (r.kind is .Lyrics | .Articulation || r.note_side || jumps_on(r)) && c.includes(r) {
             if c.tail is .Some(t) && r.at == t.attack && r.at >= entered {
-                let at = t.from
-                for len in t.lengths {
-                    expected.push(Content { at, ..r })
-                    at = at.add(len)
-                }
+                t.carry(r, mut expected)
                 if r.note_side || jumps_on(r) { continue }
             }
             // Parentheses and ringing ties on a fully overwritten chord disappear with
@@ -1541,13 +1559,21 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         }
         // When entry ends inside a chord, the uncovered tail
         // returns at the new boundary with the same pitch and release.
-        if c.effect is .NoteInput(entered, until) && (c.action == "realtime" || c.tail.is_some()) && r.kind is .Note &&
+        if c.effect is .NoteInput(entered, until) && (c.action == "realtime" || c.tail.is_some()) && r.kind is .Note && !r.grace &&
             (r.at > entered || r.at == entered && c.tail.is_some()) && r.at < until && r.at.add(r.length) > until && c.includes(r) {
             if c.tail is .Some(t) && t.attack == r.at && t.end == r.at.add(r.length) {
                 let at = until
-                for len in t.lengths {
+                for k in 0..t.lengths.len() {
+                    let len = t.lengths[k]
                     heads.insert((r.score, r.track, meter_word(at.reduced())))
-                    expected.push(Content { at, length: len, ..r })
+                    let note = Content { at, length: len, link: 0, ..r }
+                    if r.link == 0 { expected.push(note) }
+                    else {
+                        // Each fragment is a copy. Require a distinct new
+                        // link joining precisely the same staves and parts.
+                        if tails.len() == k { tails.push([]) }
+                        tails[k].push((note, r.link))
+                    }
                     at = at.add(len)
                 }
             } else {
@@ -1642,10 +1668,13 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             }
         }
     }
-    if !signs.is_empty() {
+    if !signs.is_empty() || !tails.is_empty() {
         let used: Set<u32> = Set.new()
         for r in before { if r.link != 0 { used.insert(r.link) } }
         if fresh_groups(after, c.action, signs, ms_score.FRACTION_ZERO, mut used, mut expected) is .Some(v) { return [v] }
+        for rows in tails {
+            if fresh_groups(after, c.action, rows, ms_score.FRACTION_ZERO, mut used, mut expected) is .Some(v) { return [v] }
+        }
     }
     let old_end = if c.pedal.is_some() || c.effect is .Paste { score_end(before) } else { c.to }
     let extended = c.pedal == .Some(old_end) && c.to > old_end
@@ -1689,9 +1718,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             else if added { arriving.push(moved) } else { leaving.push(moved) }
         } else if c.effect is .Delete || !permits(c, r, added, end) {
             let allowed = if added {
-                // Other staves get one full rest at the start of the added bar.
-                extended && r.kind is .Rest && c.pedal == .Some(r.at) && r.at.add(r.length) == c.to &&
-                    r.track.to_u64() % ms_score.VOICES == 0 || revealed_accidental(before, c, r) || paste_rest(expected, c, r)
+                revealed_accidental(before, c, r) || paste_rest(expected, c, r)
             } else { group_cleared(expected, i, c) }
             if !allowed { bad.push(Violation { action: c.action.clone(), row: r, added }) }
         }
