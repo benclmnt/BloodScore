@@ -200,6 +200,12 @@ and MSCZ saves. `case proof-onset 0` adds G4 to the second half note.
 Add 1 to 3 to change voice, 4 for the first half note or 8 for an
 explicit chord.
 
+Run `--about heads 0 12` to set each pitch-name and solfège scheme
+on a staff and then on individual notes in a separate run. Respell
+two notes with double signs and inspect the foreground glyph and
+white backing on each beat through undo, redo and native reopen.
+Cases 0 and 1 use fixed do, which keeps names on the respelled notes.
+
 Run `tools/edittest.sh --about desks 0 6 tools/edittest/regress/linear.mscx`
 to change the words, font or both in the first of three parts for the
 same instrument. The second has its own marking. Close either the
