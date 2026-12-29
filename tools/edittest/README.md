@@ -221,6 +221,11 @@ face before and after MSCZ reopen. Jazz specifies MuseJazz Text in its
 chord list. Standard uses the score's musical text setting and should
 fall back only if neither code has a glyph there.
 
+Run `--about offsets 0 20` to move either a note or its chord
+vertically. For each of five accidentals in both directions, check the
+sign follows the head and keeps its original horizontal clearance
+before and after reopening. Odd cases move the individual note.
+
 Run `--about heads 0 12` to set each pitch-name and solfège scheme
 on a staff and then on individual notes in a separate run. Respell
 two notes with double signs and inspect the foreground glyph and
