@@ -239,14 +239,22 @@ fn CapFile.slots(f: CapFile, voices: [Span]) -> Vec<u64> fails { ms_score.Import
     out
 }
 
-/// Whether a voice puts any chord or rest into the score, wherever it is but first.
+/// Whether a voice puts anything of its own into the score, wherever it is but first.
 fn CapFile.shows(f: CapFile, voice: Span) -> bool {
     for i in voice.from..voice.to {
         let o = f.objects[i.to_u64()]
-        if !o.is_beat() || o.invisible && o.timeless { continue }
+        if !o.is_beat() { continue }
+        if f.draws_something(o) { return true }
+        if o.invisible && o.timeless { continue }
         if o.kind is .Chord && o.notes.from != o.notes.to { return true }
         if !o.invisible && (!o.timeless || o.measures > 0) { return true }
     }
+    false
+}
+
+/// Whether a chord or rest has words, signs or lines that are imported.
+fn CapFile.draws_something(f: CapFile, o: Object) -> bool {
+    for i in o.draws.from..o.draws.to { if !(f.draws[i.to_u64()].kind is .Other) { return true } }
     false
 }
 
@@ -256,6 +264,9 @@ fn Convert.put_voice(mut k: Convert, voice: Span, track: u64, start: ms_score.Fr
     let tick = start
     let tuplet = Tuplet {}
     let graces: Vec<ms_score.ItemId> = []
+    // What is drawn at objects that aren't in the score themselves, and when.
+    let loose: Vec<(Span, ms_score.Fraction)> = []
+    let last = ms_score.NO_ITEM
     // Clefs that change nothing aren't shown, but each system starts anew.
     let clef: ms_score.ClefType = .G
     for i in voice.from..voice.to {
@@ -263,12 +274,17 @@ fn Convert.put_voice(mut k: Convert, voice: Span, track: u64, start: ms_score.Fr
         match o.kind {
             .Rest | .Chord => {
                 // Only there to hold drawings.
-                if o.invisible && o.timeless { continue }
+                if o.invisible && o.timeless {
+                    loose.push((o.draws, tick))
+                    continue
+                }
                 let m = k.measure_for(tick)?
                 if o.count != 0 && !tuplet.open { tuplet = open_tuplet(o, tick) }
                 if o.measures.to_u64() > MAX_MEASURES { fail .Invalid }
                 let ticks = if o.measures > 0 { k.s.measure(m).ticks.mul_int(o.measures.to_i32()) } else { o.ticks() }
-                if o.kind == .Rest { k.put_rests(o, track, tick, mut tuplet)? } else { k.put_chord(o, track, tick, mut tuplet, mut graces)? }
+                let cr = if o.kind == .Rest { k.put_rests(o, track, tick, mut tuplet)? } else { k.put_chord(o, track, tick, mut tuplet, mut graces)? }
+                if cr.ok() { k.put_draws(o.draws, k.s.segment_of(cr), track, cr) } else { loose.push((o.draws, tick)) }
+                if cr.ok() && !o.timeless { last = cr }
                 if !tuplet.open {
                     tick = place(tick.add(ticks))?
                 } else if o.ends_tuplet || tuplet.left <= 0 {
@@ -284,6 +300,16 @@ fn Convert.put_voice(mut k: Convert, voice: Span, track: u64, start: ms_score.Fr
             .Key => k.put_key(std.num.clamp(o.key, -7, 7), staff, tick)?
             .Meter => k.put_meter(o.meter, staff, tick)?
             .BarLine => k.put_bar_line(o.bar_line, tick)?
+        }
+    }
+    for (draws, at) in loose {
+        if draws.from == draws.to { continue }
+        if at == tick && last.ok() {
+            // After the last note there is nothing else to be at.
+            k.put_draws(draws, k.s.segment_of(last), track, last)
+        } else {
+            let seg = k.segment_for(ms_score.SEG_CHORD_REST, at)?
+            k.put_draws(draws, seg, track, k.s.el(seg, track))
         }
     }
     tick
@@ -321,11 +347,13 @@ fn Convert.add_to(mut k: Convert, mut t: Tuplet, cr: ms_score.ItemId) {
     k.s.add_to_tuplet(t.id, cr)
 }
 
-fn Convert.put_rests(mut k: Convert, o: Object, track: u64, tick: ms_score.Fraction, mut tuplet: Tuplet) fails { ms_score.ImportError } {
+/// Returns the first of them, or none if nothing is put there.
+fn Convert.put_rests(mut k: Convert, o: Object, track: u64, tick: ms_score.Fraction, mut tuplet: Tuplet) -> ms_score.ItemId fails { ms_score.ImportError } {
     let voice = track % ms_score.VOICES
-    if o.invisible && voice != 0 { return }
+    // It has to be there for what is drawn at it, but alone it can't fill a tuplet.
+    if o.invisible && voice != 0 && (tuplet.open || !k.f.draws_something(o)) { return ms_score.NO_ITEM }
     let whole = o.measures > 0
-    if o.timeless && !whole { return }
+    if o.timeless && !whole { return ms_score.NO_ITEM }
     let first = ms_score.NO_ITEM
     let length = k.s.measure(k.measure_for(tick)?).ticks
     for i in 0..(if whole && !o.invisible { o.measures.to_u64() } else { 1 }) {
@@ -339,21 +367,18 @@ fn Convert.put_rests(mut k: Convert, o: Object, track: u64, tick: ms_score.Fract
         let id = k.s.put_rest(m, track, rtick, d, ticks)
         if i == 0 { first = id }
     }
-    if !first.ok() { return }
+    if !first.ok() { return first }
     if o.invisible { k.s.set(first, .Visible, .Bool(false)) }
     k.add_to(mut tuplet, first)
-    k.put_draws(o.draws, k.s.parent(first), first)
+    first
 }
 
-fn Convert.put_chord(mut k: Convert, o: Object, track: u64, tick: ms_score.Fraction, mut tuplet: Tuplet, mut graces: Vec<ms_score.ItemId>) fails { ms_score.ImportError } {
+fn Convert.put_chord(mut k: Convert, o: Object, track: u64, tick: ms_score.Fraction, mut tuplet: Tuplet, mut graces: Vec<ms_score.ItemId>) -> ms_score.ItemId fails { ms_score.ImportError } {
     let seg = k.segment_for(ms_score.SEG_CHORD_REST, tick)?
-    if k.s.el(seg, track).ok() { return }
+    if k.s.el(seg, track).ok() { return ms_score.NO_ITEM }
     if o.notes.from == o.notes.to {
         // Nothing to show but the time it takes.
-        if !o.timeless {
-            k.put_rests(Object { kind: .Rest, ..o }, track, tick, mut tuplet)?
-        }
-        return
+        return if o.timeless { ms_score.NO_ITEM } else { k.put_rests(Object { kind: .Rest, ..o }, track, tick, mut tuplet)? }
     }
     let chord = k.s.create(.Chord, track)
     let row = k.s.at(chord)
@@ -389,7 +414,7 @@ fn Convert.put_chord(mut k: Convert, o: Object, track: u64, tick: ms_score.Fract
         if v.hyphen { k.s.set(id, .Syllabic, .Int(ms_score.LyricsSyllabic.Begin.to_int())) }
         k.s.put(id, .Text, .Str(ms_score.plain_markup(v.text)))
     }
-    k.put_draws(o.draws, seg, chord)
+    chord
 }
 
 fn Convert.put_notes(mut k: Convert, o: Object, chord: ms_score.ItemId, tick: ms_score.Fraction) {
@@ -561,9 +586,8 @@ fn dynamic_of(c: std.text.Char) -> Option<ms_score.DynamicType> {
     }
 }
 
-/// Puts what is drawn at a chord or rest alone (processBasicDrawObj).
-fn Convert.put_draws(mut k: Convert, draws: Span, seg: ms_score.ItemId, cr: ms_score.ItemId) {
-    let track = k.s.track(cr)
+/// Puts the words and signs at a place in a track (processBasicDrawObj). There may be no chord or rest.
+fn Convert.put_draws(mut k: Convert, draws: Span, seg: ms_score.ItemId, track: u64, cr: ms_score.ItemId) {
     for i in draws.from..draws.to {
         let d = k.f.draws[i.to_u64()]
         if d.kind == .Symbol { k.s.put_harmony(seg, track, d.text) }
@@ -575,20 +599,20 @@ fn Convert.put_draws(mut k: Convert, draws: Span, seg: ms_score.ItemId, cr: ms_s
             count += 1
         }
         if d.font.signs && count == 1 {
-            k.put_sign(first, seg, cr)
+            k.put_sign(first, seg, track, cr)
         } else { put_words(mut k.s, seg, .StaffText, track, d.text) }
     }
 }
 
 /// Puts a letter of the font with musical signs.
-fn Convert.put_sign(mut k: Convert, c: std.text.Char, seg: ms_score.ItemId, cr: ms_score.ItemId) {
-    let track = k.s.track(cr)
+fn Convert.put_sign(mut k: Convert, c: std.text.Char, seg: ms_score.ItemId, track: u64, cr: ms_score.ItemId) {
     if dynamic_of(c) is .Some(ty) {
         let id = k.s.create(.Dynamic, track)
         k.s.items[id.index()].sub = ty.index().to_u16()
         k.s.add(seg, id)
         return
     }
+    if !cr.ok() { return }
     match c {
         // Fermatas, below or above, which the layout decides anew. Rests can't have one.
         'k' | 'u' => if k.s.kind(cr) == .Chord { let _ = k.s.put_mark(cr, .FermataAbove) }
