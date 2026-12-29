@@ -246,6 +246,12 @@ other and check the new direction. The ordinary run permits level
 strokes on three- and four-stroke pairs while checking unisons, manual
 placement and the slope inside a beam.
 
+Run `EDITTEST_CREDIT_ROW=1 blood test --frozen --dev app/edittest/credit_tests.blood`
+to replace the last name on either side of a title frame with one
+containing a descender. Compare the last baselines after subtracting
+the two offsets, live and after MSCZ reopen. The ordinary run checks
+names without descenders, including a hidden or nested neighbour.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose

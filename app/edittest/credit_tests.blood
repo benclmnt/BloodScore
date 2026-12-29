@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+priv fn title_frame() -> ms_score.Score fails { ms_mscx.Error } {
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><VBox/><Measure><voice><Rest><durationType>measure</durationType><duration>1/1</duration></Rest></voice></Measure></Staff></Score></museScore>")?
+    let frame = s.measures[0]
+    s.put(frame, .BoxAutosize, .Bool(false))
+    s.put(frame, .BoxHeight, .Sp(18.0))
+    s.put(frame, .TopMargin, .Real(2.0))
+    s.put(frame, .BottomMargin, .Real(1.0))
+    move s
+}
+
+priv fn credit(mut s: ms_score.Score, frame: ms_score.ItemId, words: str, style: ms_score.TextStyleType, shift: f64) -> ms_score.ItemId {
+    let id = s.create(.Text, ms_score.NO_TRACK.to_u64())
+    s.put(id, .TextStyle, .Int(style.to_int()))
+    s.put(id, .Text, .Str(words.clone()))
+    s.put(id, .Offset, .Point(.{ x: 0.0, y: shift }))
+    s.append(frame, id)
+    id
+}
+
+priv fn inner_frame(mut s: ms_score.Score) -> ms_score.ItemId {
+    let frame = s.measures[0]
+    let inner = s.create(.Hbox, ms_score.NO_TRACK.to_u64())
+    s.put(inner, .BoxWidth, .Sp(25.0))
+    s.append(frame, inner)
+    inner
+}
+
+priv fn reopen_credits(d: ms_score.Doc) -> ms_score.Doc needs { bscore.Machine, std.tasks.Tasks } fails { bscore.Failure } {
+    let bytes = bscore.saved_project("credits.mscz", d)?
+    bscore.read_document("credits.mscz", move bytes, bscore.OpenParams {})?
+}
+
+@derive(Copy)
+priv struct CreditInk {
+    baseline: f64
+    top: f64
+    bottom: f64
+}
+
+// Use the final system placement and subtract only the displacement
+// requested by the user. Item IDs may change on archive reopen.
+priv fn credit_ink(s: ms_score.Score, sys: ms_layout.System, words: str, shift: f64) -> Option<CreditInk> {
+    for mark in sys.marks.list {
+        let .Text(k) = mark.ink else { continue }
+        if !mark.is(ms_layout.EL_VISIBLE) || s.get_str(mark.item, .Text) != words { continue }
+        let t: view ms_layout.TextBox = sys.marks.texts[k]
+        if t.lines.len() != words.split("\n").len() { return .None }
+        let offset = shift * s.own_offset_unit(mark.item)
+        if (offset - mark.offset.y).abs() > 0.01 { return .None }
+        let y = sys.mark_origin(mark).y - sys.y - offset
+        let ink = t.bbox()
+        return .Some(CreditInk { baseline: y + t.lines[t.lines.len() - 1].y, top: y + ink.top(), bottom: y + ink.bottom() })
+    }
+    .None
+}
+
+@derive(Copy, Show)
+priv enum ExtraCredit { None, Hidden, Nested }
+
+priv fn credit_row(s: ms_score.Score, left: str, right: str, extra: ExtraCredit) -> str {
+    let layout = ms_layout.lay_out(s)
+    if layout.systems.is_empty() || !layout.systems[0].frame { return "missing frame" }
+    let sys: view ms_layout.System = layout.systems[0]
+    if !(extra is .None) {
+        let nested = extra is .Nested
+        let found = false
+        for mark in sys.marks.list {
+            if s.get_str(mark.item, .Text) != "Peggy" { continue }
+            if mark.is(ms_layout.EL_VISIBLE) != nested || (s.kind(s.parent(mark.item)) is .Hbox) != nested { return "changed extra credit" }
+            found = true
+        }
+        if !found { return "missing extra credit" }
+    }
+    let .Some(a) = credit_ink(s, sys, left, -0.5) else { return "missing or displaced left credit" }
+    let .Some(b) = credit_ink(s, sys, right, 0.75) else { return "missing or displaced right credit" }
+    let gap = sys.height - ms_score.DPMM - a.bottom.max(b.bottom)
+    if gap.abs() > 0.01 { return "row lifted by $gap" }
+    let diff = a.baseline - b.baseline
+    if diff.abs() > 0.01 { return "last baselines differ by $diff" }
+    ""
+}
+
+test "editing one name keeps the last baselines of bottom credits together through archive reopen" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let strict = std.sys.Env.var("EDITTEST_CREDIT_ROW") == .Some("1")
+            let faults: Vec<str> = []
+            for side in [ms_score.TextStyleType.Lyricist, .Composer] {
+                for prefix in ["", "Music and words\n"] {
+                    for extra in [ExtraCredit.None, .Hidden, .Nested] {
+                        let s = title_frame()?
+                        let frame = s.measures[0]
+                        let change_left = side is .Lyricist
+                        let before = "${prefix}Ava"
+                        // Equal-depth controls also exercise hidden and nested
+                        // descenders before the shared baseline fix is available.
+                        let other = if strict { "Lee" } else { "Ava Eve" }
+                        let left = if change_left { before.clone() } else { other.clone() }
+                        let right = if change_left { other.clone() } else { before.clone() }
+                        let a = credit(mut s, frame, left, .Lyricist, -0.5)
+                        let b = credit(mut s, frame, right, .Composer, 0.75)
+                        if !(extra is .None) {
+                            let parent = if extra is .Nested { inner_frame(mut s) } else { frame }
+                            let id = credit(mut s, parent, "Peggy", .Composer, 0.0)
+                            if extra is .Hidden { s.put(id, .Visible, .Bool(false)) }
+                        }
+                        let e = ms_edit.Editor.new(ms_score.Doc.new(move s))
+                        for name in ["Ava", "Eve", "Amy"] {
+                            if name == "Amy" && !strict { continue }
+                            if name != "Ava" {
+                                let after = "$prefix$name"
+                                e.begin("Replace surname")
+                                e.set(if change_left { a } else { b }, .Text, .Str(after.clone()))
+                                e.end()
+                                if change_left { left = after } else { right = after }
+                            }
+                            let back = reopen_credits(e.doc)?
+                            for reopened in [false, true] {
+                                let why = if reopened { credit_row(back.scores[0], left, right, extra) } else { credit_row(e.s(), left, right, extra) }
+                                if !why.is_empty() { faults.push("$side lines=${prefix.len() > 0} $name $extra reopened=$reopened $why") }
+                            }
+                        }
+                    }
+                }
+            }
+            let detail = std.text.join(faults, "\n")
+            std.test.assert_eq("credit rows $detail", detail, "")
+        }
+    }
+}
