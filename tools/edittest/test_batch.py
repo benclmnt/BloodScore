@@ -353,6 +353,14 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(destinations.native_identity(song), [[[(38, "Snare", 3), (38, "Snare", 7)]]])
         self.assertEqual(destinations.native_hits(song, lambda pitch, name, line, head: head), [[["cross", "normal"]]])
 
+    def test_fixed_line_cannot_supply_a_missing_drum_sound(self):
+        song = self.case / "whistle.mscx"
+        song.write_text('<museScore><Score><Part><Instrument><Drum pitch="54"><name>Tambourine</name>'
+                        '</Drum></Instrument></Part><Staff><Measure><voice><Chord><Note><pitch>72</pitch>'
+                        '<fixed>1</fixed><fixedLine>3</fixedLine></Note></Chord></voice></Measure></Staff></Score></museScore>')
+        with self.assertRaisesRegex(ValueError, "missing drum 72"):
+            destinations.native_identity(song)
+
     def test_mei_checks_the_active_kit_and_the_head_of_each_chord_and_grace(self):
         cases = {name: source for name, source, _ in destinations.mei_cases()}
 

@@ -1092,11 +1092,11 @@ Export that score as MNX and resolve each hit against its kit again.
 For a single snare or tambourine, alternate a cross on C5 with a
 normal head on F4. Check both head and line against each written hit.
 Repeat on a single line, then vary the lines with the instrument
-reference or MIDI number omitted. In these cases the importer may
-choose a pitch outside the kit. Check the line and head on the fixed
-note itself and require the same pitch after native reopen. Export
-to MusicXML and check that every hit is still unpitched, with its
-original display step, octave and notehead.
+reference, MIDI number or both omitted. Each note must still sound
+the sole drum of the part. Check the pitch against the native kit
+and the written line and head against the fixed note. On MusicXML
+export, resolve each hit to its MIDI instrument and check its original
+unpitched display step, octave and notehead.
 
 For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot

@@ -273,7 +273,7 @@ def mnx_identity(doc):
     return mnx_hits(doc, identity)
 
 
-def native_hits(path, project, *, inferred=False):
+def native_hits(path, project):
     score = ET.parse(path).find("Score")
     staff, = score.findall("Staff")
     drums = {d.get("pitch"): d for d in score.findall("Part/Instrument/Drum")}
@@ -282,15 +282,14 @@ def native_hits(path, project, *, inferred=False):
         pitch = note.findtext("pitch")
         fixed = note.findtext("fixed") == "1"
         drum = drums.get(pitch)
-        # Without a mapped instrument, a hit can have a playback pitch
-        # outside the kit. A fixed note carries both written properties.
-        if drum is None and not (inferred and fixed):
+        # Fixing a note on the staff never supplies a missing sound.
+        if drum is None:
             raise ValueError(f"missing drum {pitch}")
         line = note.findtext("fixedLine") if fixed else drum.findtext("line")
         if line is None:
             raise ValueError(f"missing line for drum {pitch}")
         head = (note if fixed else drum).findtext("head", "normal")
-        return project(int(pitch), drum.findtext("name") if drum is not None else None, int(line), head)
+        return project(int(pitch), drum.findtext("name"), int(line), head)
 
     return [[[identity(n) for n in bar.findall(".//Chord/Note")] for bar in staff.findall("Measure")]]
 
@@ -324,6 +323,7 @@ HEAD_CASES = {
     "same-line-heads": ("a", True, "CCCC"),
     "untagged-heads": (None, True, "CFCF"),
     "unassigned-heads": ("a", False, "CFCF"),
+    "implicit-heads": (None, False, "CFCF"),
 }
 
 
@@ -339,25 +339,26 @@ def drum_heads(binary, root, key, numbered, steps):
         # Check the unpitched spelling on a real export as well.
         exported = root / "back.musicxml"
         check(binary, root, ["-o", exported, back], 0, root, exported)
+        xml = ET.parse(exported)
+        notes = xml.findall("./part/measure/note")
         spelling = [(step, "5" if step == "C" else "4", head) for _, step, head in hits]
         found = [(n.findtext("unpitched/display-step"), n.findtext("unpitched/display-octave"),
-                  n.findtext("notehead", "normal")) for n in ET.parse(exported).findall("./part/measure/note")]
+                  n.findtext("notehead", "normal")) for n in notes]
         if found != spelling:
             raise ValueError(f"{part} expected unpitched hits {spelling}, got {found}")
-        expected = [(3 if step == "C" else 7, "cross" if head == "x" else head) for _, step, head in hits]
-        # Without an explicit mapping the importer chooses the sound.
-        # That choice must survive the next native save.
-        inferred = not (numbered and key)
-        pitches = None if inferred else [pitch] * len(hits)
+        # MusicXML numbers the unpitched sounds from 1. Resolve each
+        # note via its instrument, independently of the displayed line.
+        sounds = {i.get("id"): i.findtext("midi-unpitched")
+                  for i in xml.findall("./part-list/score-part/midi-instrument")}
+        sole = next(iter(sounds.values())) if len(sounds) == 1 else None
+        played = [sole if (tag := n.find("instrument")) is None else sounds.get(tag.get("id")) for n in notes]
+        if played != [str(pitch + 1)] * len(hits):
+            raise ValueError(f"{part} expected midi-unpitched {pitch + 1} on every hit, got {played}")
+        expected = [(pitch, 3 if step == "C" else 7, "cross" if head == "x" else head) for _, step, head in hits]
         for path in (first, back):
-            ((actual,),) = native_hits(path, lambda number, name, line, head: (number, line, head), inferred=inferred)
-            written = [(line, head) for _, line, head in actual]
-            if written != expected:
-                raise ValueError(f"{part} {path.name} expected {expected}, got {written}")
-            sounds = [number for number, _, _ in actual]
-            if pitches is not None and sounds != pitches:
-                raise ValueError(f"{part} {path.name} expected pitches {pitches}, got {sounds}")
-            pitches = sounds
+            ((actual,),) = native_hits(path, lambda number, name, line, head: (number, line, head))
+            if actual != expected:
+                raise ValueError(f"{part} {path.name} expected {expected}, got {actual}")
 
 
 def drum_lines(binary, root):
