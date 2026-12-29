@@ -175,10 +175,12 @@ priv fn add_excerpt(mut d: ms_score.Doc, mut ids: LinkRegister, move s: ms_score
     // score: ReadScoreTag goes by their local IDs there. A part with one
     // voice of a lower staff then counts as showing all of them, and what
     // is done to another voice goes over its notes.
-    excerpt_links(mut s, mut d.scores[0], mut ids, refs, mut d.last_link, options.test_mode)
-    if about.tracks.is_empty() && s.version >= 300 && s.version < 400 && !options.test_mode {
-        linked_voices(mut s, refs.locations)?
-    } else { visible_voices(mut s, d.scores[0], about.tracks)? }
+    let infer = about.tracks.is_empty() && s.version >= 300 && !options.test_mode
+    let voices = VoiceSources {}
+    if infer { voices.rows = Vec.filled(s.ntracks(), VoiceSource.Unknown) }
+    excerpt_links(mut s, mut d.scores[0], mut ids, refs, mut d.last_link, options.test_mode, mut voices)
+    if infer { voices.apply(mut s, ids.music)? }
+    else { visible_voices(mut s, d.scores[0], about.tracks)? }
     // Score::autoLayoutEnabled is false for a closed excerpt. Preserve
     // its saved display measures until it actually gets laid out.
     if about.open { restore_mmrest_links(mut s, 0, mut d.last_link) }
@@ -205,31 +207,60 @@ pub fn open_excerpt(mut d: ms_score.Doc, score: u64) {
     d.excerpts[index].open = true
 }
 
-// Some 3.x parts omit Tracklist even though they compress the visible
-// voices. A resolved chord/rest link still tells which master voice each
-// part voice came from. Hide only skipped voices, not silent trailing ones.
-priv fn linked_voices(mut part: ms_score.Score, links: [LocationLink]) fails { Error } {
-    let sources = Vec.filled(part.ntracks(), -1i32)
-    for req in links {
-        if req.role != .ViaStaff || req.delta.staff != 0 || !(part.kind(req.id) is .Chord | .Rest) { continue }
-        let track = part.track(req.id)
-        if track >= sources.len() || part.item(req.id).link == 0 || part.staves[part.staff_of(req.id)].link == 0 { continue }
-        let source = part.voice(req.id).to_i32() + req.delta.voice
-        if source < 0 || source >= ms_score.VOICES.to_i32() { continue }
-        if sources[track] >= 0 && sources[track] != source { fail .Archive }
-        sources[track] = source
+// Without a Tracklist the actual links are the only evidence of voices
+// skipped when packing a part. Collect it as each link resolves, whether
+// by location or by EID. Local copies and links to other staves say nothing
+// about which voice of this staff to edit.
+@derive(Copy, Eq)
+priv enum VoiceSource { Unknown, From(u64), Conflict }
+
+priv struct VoiceSources {
+    priv rows: Vec<VoiceSource> = []
+}
+
+priv fn record_voice(mut sources: VoiceSources, part: ms_score.Score, id: ms_score.ItemId, master: [ms_score.Staff], from: u64) {
+    let track = part.track(id)
+    if track >= sources.rows.len() || from / ms_score.VOICES >= master.len() { return }
+    if !part.kind(id).is_chord_rest() && part.kind(id) != .Note { return }
+    let link = part.staves[track / ms_score.VOICES].link
+    if link == 0 || master[from / ms_score.VOICES].link != link { return }
+    let source = VoiceSource.From(from % ms_score.VOICES)
+    if sources.rows[track] == .Unknown { sources.rows[track] = source }
+    else if sources.rows[track] != source { sources.rows[track] = .Conflict }
+}
+
+// Hide only skipped voices, not silent trailing ones.
+priv fn VoiceSources.apply(sources: VoiceSources, mut part: ms_score.Score, music: Set<(u64, u64)>) fails { Error } {
+    // An unlinked voice with written music still occupies its place.
+    let last = Vec.filled(part.staves.len(), 0u64)
+    if !music.is_empty() {
+        for id in part.tracks {
+            if !id.ok() || !part.kind(id).is_chord_rest() || part.staff_of(id) >= last.len() { continue }
+            let staff = part.staff_of(id)
+            last[staff] = std.num.max(last[staff], part.voice(id))
+        }
     }
     for i in 0..part.staves.len() {
         let next: u64 = 0
         let unknown = false
         for voice in 0..ms_score.VOICES {
-            let from = sources[i * ms_score.VOICES + voice]
-            if from < 0 { next += 1; unknown = true; continue }
+            let source = match sources.rows[i * ms_score.VOICES + voice] {
+                .Unknown => { next += 1; unknown = true; continue }
+                .Conflict => fail .PartVoices
+                .From(v) => v
+            }
             // A skip after an unlinked voice could go on either side of
             // it. Don't guess where the editor should send its notes.
-            let source = from.to_u64()
-            if source < next || source > next && unknown { fail .Archive }
+            if source < next || source > next && unknown { fail .PartVoices }
             for skipped in next..source { part.staves[i].visible_voices[skipped] = false }
+            // With no later music, a sounding master voice beyond this
+            // one was left out. Silent voices have no such evidence.
+            if !music.is_empty() && voice == last[i] {
+                for v in source + 1..ms_score.VOICES {
+                    if music.contains((part.staves[i].id, v)) { part.staves[i].visible_voices[v] = false }
+                }
+                break
+            }
             next = source + 1
             unknown = false
         }
