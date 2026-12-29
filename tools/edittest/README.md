@@ -1031,6 +1031,9 @@ Wildcard PDF and PNG exports must produce two distinct files on the
 destination volume. Exercise a slash that becomes a hyphen and both
 Unicode spellings of the circumflex in Flûte.
 
+Import a MusicXML figured-bass stack with 9 or 10 above 8 and 5.
+All three numbers must stay in one stack in order on native reopen.
+
 For linked notation and TAB, the runner swaps the first two voices of
 bar one in `tablature-2`. It selects the upper staff, the lower staff
 or both. Each edit must make the same single exchange in both views
