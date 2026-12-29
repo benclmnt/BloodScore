@@ -21,9 +21,10 @@ pub struct Content {
     pub auto_sign: bool = false
     // The small chord inside an ornament is not a voice attack.
     pub cue: bool = false
-    // A grace has a written duration, but does not occupy that much
-    // of the interval being overwritten by note input.
-    pub grace: bool = false
+    // Position within a grace group, independent of pitch and duration.
+    // A line can join any two slots, even on the same beat.
+    pub grace: u64 = 0
+    pub grace2: u64 = 0
     pub ornament_sign: bool = false
     pub note_side: bool = false
     pub repeat: bool = false
@@ -159,11 +160,10 @@ pub fn grace_slot(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
 priv fn anchor_word(s: ms_score.Score, id: ms_score.ItemId, pitches: [ProjectedPitch], stage: InventoryStage) -> u64 {
     if !id.ok() { return 0 }
     let note = s.kind(id) is .Note
-    let slot = grace_slot(s, id)
     // Within a pitch edit a note keeps its identity, not its pitch.
     // This also catches reattachment to another note of a unison.
-    if note && stage is .Repitch { return mix(id.index() + 2, slot) }
-    mix(if note { signed_word(pitch_at(s, id, pitches).pitch) + 2 } else { 1 }, slot)
+    if note && stage is .Repitch { return mix(id.index() + 2, grace_slot(s, id)) }
+    if note { signed_word(pitch_at(s, id, pitches).pitch) + 2 } else { 1 }
 }
 
 fn bar_value(m: ms_score.Measure) -> u64 {
@@ -291,8 +291,7 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
         if c.ok() && s.kind(c) is .Chord {
             r.cue = is_cue(s, c)
             r.value = mix(r.value, s.chord_rest(c).grace.index())
-            r.grace = is_grace(s, c)
-            if r.grace { r.value = mix(r.value, grace_slot(s, c)) }
+            r.grace = grace_slot(s, c)
             if s.track(c) < s.ntracks() { r.length = s.actual_ticks(c) }
         }
     } else if r.kind.is_chord_rest() {
@@ -340,8 +339,8 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
         let start = if r.kind is .LaissezVib && !sp.start.ok() { s.parent(id) } else { sp.start }
         let end = sp.end
         if !swap.moves.is_empty() { swap.line(s, id, mut r, mut start, mut end) }
-        if start.ok() { r.start_anchor = s.item(start).track }
-        if end.ok() { r.end_anchor = s.item(end).track }
+        if start.ok() { r.start_anchor = s.item(start).track; r.grace = grace_slot(s, start) }
+        if end.ok() { r.end_anchor = s.item(end).track; r.grace2 = grace_slot(s, end) }
         if r.kind is .LaissezVib | .PartialTie {
             // Half ties are where their note is. One that comes in has no
             // time of its own when it is read, and one that rings on
@@ -1258,6 +1257,32 @@ priv fn has_at(rows: [Content], mark: Content, at: ms_score.Fraction, kind: ms_s
     false
 }
 
+// A merged chord keeps its own graces first in storage, then receives
+// whole groups in voice order. Slots count back from the end, separately
+// for each side of the beat. A blocked or partial move leaves the group
+// with its old principal chord. Count slots, not pitches in a grace chord.
+priv fn Contract.merged_slot(c: Contract, before: [Content], after: [Content], track: u16, at: ms_score.Fraction, slot: u64) -> u64 {
+    if at < c.from || at >= c.to || track == ms_score.NO_TRACK { return slot }
+    let target = voice_track(track, c.effect)
+    let mark = Content { score: 0, track, at, kind: .Note }
+    if track != target && (!c.includes(mark) || has_at(after, mark, at, .Chord)) { return slot }
+    let result = slot
+    let (last, width) = (ms_score.NO_TRACK, 0u64)
+    for i in at_position(before, 0, at)..before.len() {
+        let x = before[i]
+        if x.score != 0 || x.at != at { break }
+        if !(x.kind is .Note) || x.grace == 0 || x.grace % 2 != slot % 2 || x.track == target ||
+            track != target && x.track <= track || voice_track(x.track, c.effect) != target || !c.includes(x) { continue }
+        if x.track != last {
+            result += width
+            last = x.track
+            width = 0
+        }
+        if !has_at(after, x, at, .Chord) { width = std.num.max(width, x.grace + x.grace % 2) }
+    }
+    result + width
+}
+
 // Joining two staccato chords makes one staccato chord. The receiving
 // voice keeps its mark. When both sources move to a third voice, count
 // the first one there and require that the other actually joined it.
@@ -1501,7 +1526,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             // Decorations on an overwritten note follow its surviving
             // fragments. A frame or segment image has no note pitch.
             if r.kind is .Image | .Fingering | .Chordline && r.pitch >= 0 && c.overwrites(r, r.at) && before.any({ x =>
-                x.score == r.score && x.track == r.track && x.kind is .Note && !x.grace && x.pitch == r.pitch && x.at == r.at &&
+                x.score == r.score && x.track == r.track && x.kind is .Note && x.grace == 0 && x.pitch == r.pitch && x.at == r.at &&
                     (x.at.add(x.length) <= until || c.tail is .Some(t) && t.attack == x.at && t.end == x.at.add(x.length))
             }) {
                 if c.tail is .Some(t) && t.attack == r.at { t.carry(r, mut expected) }
@@ -1557,7 +1582,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         }
         // Opening input partway through a chord leaves the prefix
         // sounding with its old pitches until the entry point.
-        if c.effect is .NoteInput(entered, _) && c.action == "realtime" && r.kind is .Note && !r.grace &&
+        if c.effect is .NoteInput(entered, _) && c.action == "realtime" && r.kind is .Note && r.grace == 0 &&
             r.at >= c.from && r.at < entered && r.at.add(r.length) > entered && c.includes(r) {
             heads.insert((r.score, r.track, meter_word(r.at.reduced())))
             r.length = entered.sub(r.at)
@@ -1584,7 +1609,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         }
         // When entry ends inside a chord, the uncovered tail
         // returns at the new boundary with the same pitch and release.
-        if c.effect is .NoteInput(entered, until) && (c.action == "realtime" || c.tail.is_some()) && r.kind is .Note && !r.grace &&
+        if c.effect is .NoteInput(entered, until) && (c.action == "realtime" || c.tail.is_some()) && r.kind is .Note && r.grace == 0 &&
             (r.at > entered || r.at == entered && c.tail.is_some()) && r.at < until && r.at.add(r.length) > until && c.includes(r) {
             if c.tail is .Some(t) && t.attack == r.at && t.end == r.at.add(r.length) {
                 let at = until
@@ -1630,6 +1655,10 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             let last = if c.selected(row, true) { remaining_attack(before, after, r.score, r.track2, end) } else { end }
             if c.selected(row, false) { r.at = remaining_attack(before, after, r.score, r.track, r.at) }
             r.length = last.sub(r.at)
+        }
+        if c.effect is .Voice && r.score == 0 {
+            if r.grace != 0 { r.grace = c.merged_slot(before, after, r.track, r.at, r.grace) }
+            if r.grace2 != 0 { r.grace2 = c.merged_slot(before, after, r.track2, r.at.add(r.length), r.grace2) }
         }
         if c.effect is .Voice && r.kind is .Lyrics && r.length.num > 0 {
             r.length = voice_extender(c, before, after, r)
