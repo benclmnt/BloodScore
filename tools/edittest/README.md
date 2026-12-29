@@ -258,6 +258,13 @@ against the lower margin and the centre of the text against the centre
 between margins, also inside a horizontal frame. The ordinary run
 checks both alignments in a frame with room to spare.
 
+Run `EDITTEST_STACK_WIDTH=1 blood test --frozen --dev app/edittest/stacked_frame_tests.blood`
+to check rectangular frames around plain text, styled text and stacked
+chords. Compare two and three rows against their unframed sizes with
+two padding settings, live and after MSCZ reopen. Only the height should
+grow when the new row is narrower. The ordinary run checks the circular
+frames, which need room for the taller stack in both directions.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose
