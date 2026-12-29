@@ -876,6 +876,11 @@ string control in all three views, run
 A string must be present on both sides of every fret. The line may
 cross its center only when continuous strings are selected.
 
+Run `EDITTEST_CHORD_SIGNS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --dev app/studio/edittest_tests.blood -k "typed chord signs"`
+to pair keyboard spellings with Unicode and music-font signs on
+consecutive beats. Check the root, slash bass, chord kind and voicing
+at the end of typing and after calling the native writer and reader.
+
 The nightly writes stage runs the CLI verification, Studio backup and
 document state tests. These interleave tab close and quit with save,
 discard, cancel and stale prompt answers across four dirty documents.
