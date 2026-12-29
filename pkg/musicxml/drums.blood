@@ -9,6 +9,8 @@ priv struct DrumHit {
     stem: ms_score.DirectionV
     /// The note names a drum with a MIDI number, so it says how the kit writes that drum.
     names: bool
+    /// The note names no instrument: in the part of a single drum it is the one held at that time.
+    untagged: bool
 }
 
 // Each midi-unpitched definition is one pitch of the same instrument.
@@ -121,8 +123,8 @@ priv fn number_for(kit: ms_score.Drumset, name: str) -> i32 {
 /// The notes of a part whose one instrument is a single drum are that drum, whether or not they name it.
 priv fn sole_drum(mut drums: DrumImport, id: str, number: i32) {
     let known: Vec<i32> = [i.to_i32() for i in 0..drums.template.drums.len() if drums.template.has(i.to_i32())]
-    // In a whole drum set the line says which drum it is, and words like "To Claves" can bring in others.
-    if drums.infer_names || known.len() > 1 || known.is_empty() && !drums.named { return }
+    // In a whole drum set the line says which drum it is.
+    if known.len() > 1 || known.is_empty() && !drums.named { return }
     let pitch = if number >= 0 { number } else { drums.pitches.lookup(id) ?? known[0] }
     if !drums.named {
         drums.kit = drums.template.clone()
@@ -135,9 +137,10 @@ priv fn sole_drum(mut drums: DrumImport, id: str, number: i32) {
 priv fn assign_drum(mut drums: DrumImport, d: Document, node: u64, id: ms_score.ItemId, dir: ms_score.DirectionV, mut note: ms_score.Head) {
     let unpitched = d.child(node, "unpitched")
     if unpitched == 0 { return }
-    let drum = drums.pitches.lookup(d.attr(d.child(node, "instrument"), "id"))
+    let name = d.attr(d.child(node, "instrument"), "id")
+    let drum = drums.pitches.lookup(name)
     if drum is .Some(pitch) { set_drum_pitch(mut note, pitch) }
-    if display_step(d, unpitched) is .Some(step) { drums.hits.push(DrumHit { note: id, step, stem: dir, names: drum.is_some() }) }
+    if display_step(d, unpitched) is .Some(step) { drums.hits.push(DrumHit { note: id, step, stem: dir, names: drum.is_some(), untagged: name.is_empty() }) }
 }
 
 priv fn set_drum_pitch(mut note: ms_score.Head, pitch: i32) {
@@ -191,9 +194,30 @@ priv fn written_line(s: ms_score.Score, hit: DrumHit) -> i32 {
     display_clef(s, hit.note).step_at(0) - 7 - hit.step - drum_offset(s.staff_type(s.staff_of(hit.note), ms_score.FRACTION_ZERO).lines)
 }
 
+/// Words like "To Claves" in the part of a single drum: untagged notes from there on are the new drum.
+priv fn change_sole_drum(mut drums: DrumImport, mut s: ms_score.Score) {
+    if !drums.pitches.contains("") { return }
+    for hit in drums.hits {
+        if !hit.untagged { continue }
+        let tick = s.tick(hit.note)
+        let held: Option<u64> = .None
+        for i in 0..drums.changes.len() {
+            if drums.changes[i].pitch <= 0 || drums.changes[i].tick > tick { continue }
+            if held is .Some(j) && drums.changes[i].tick < drums.changes[j].tick { continue }
+            held = .Some(i)
+        }
+        let .Some(i) = held else { continue }
+        let pitch = drums.changes[i].pitch
+        if !drums.kit.has(pitch) { drums.kit.drums[pitch.to_u64()] = ms_score.Drum { name: drums.changes[i].name.clone(), head: .HeadNormal } }
+        let row = s.at(hit.note)
+        set_drum_pitch(mut s.notes[row], pitch)
+    }
+}
+
 priv fn finish_drums(mut drums: DrumImport, mut s: ms_score.Score, part: u64) {
     if !drums.named { drums.kit = std.mem.replace(mut drums.template, ms_score.Drumset {}) }
     if drums.kit.drums.is_empty() { return }
+    change_sole_drum(mut drums, mut s)
     // The last note of each pitch says how the kit writes it. The kit of a single drum leaves the stems of new notes automatic.
     let single = !drums.template.drums.is_empty()
     let lines: Vec<i32> = [written_line(s, hit) for hit in drums.hits]
@@ -343,6 +367,36 @@ test "drums without MIDI numbers that no template knows stay drums, by their nam
                 seg = t.next_segment(seg, ms_score.SEG_CHORD_REST)
             }
             assert hits == [(pitches[0], 7), (pitches[1], 3)]
+        }
+    }
+}
+
+test "text inference leaves a single drum as it is until words change it" {
+    let named = "<score-instrument id='T'><instrument-name>Tambourine</instrument-name></score-instrument>"
+    let midi = "<midi-instrument id='T'><midi-unpitched>55</midi-unpitched></midi-instrument>"
+    let words = "<direction placement='above'><direction-type><words>To Claves</words></direction-type></direction>"
+    let back = "<direction placement='above'><direction-type><words>To Tambourine</words></direction-type></direction>"
+    let cases: Vec<(str, str, Vec<i32>)> = [("", "", [54, 54, 54, 54]), (words.clone(), "", [54, 75, 75, 75]), (words, back, [54, 75, 75, 54])]
+    for info in [named.clone(), "$named$midi"] {
+        for infer in [false, true] {
+            for (first, last, pitches) in cases {
+                let notes = ""
+                for i in 0..4 {
+                    notes.push(if i == 1 { first } else if i == 3 { last } else { "" })
+                    notes.push("<note><unpitched><display-step>${if i % 2 == 0 { "C" } else { "F" }}</display-step><display-octave>${5 - i % 2}</display-octave></unpitched><duration>1</duration><type>quarter</type></note>")
+                }
+                let attributes = "<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>"
+                let s = ImportOptions { infer_text_type: infer }.decode("<score-partwise><part-list><score-part id='p'><part-name>Tambourine</part-name>$info</score-part></part-list><part id='p'><measure>$attributes$notes</measure></part></score-partwise>")?
+                let inst = s.instrument(0, ms_score.FRACTION_ZERO)
+                let hits: Vec<(i32, i32)> = []
+                let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+                while seg.ok() {
+                    let note = s.first_child(s.el(seg, 0))
+                    hits.push((s.note(note).pitch, s.percussion_line(note, inst)))
+                    seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+                }
+                assert hits == [(if infer { pitches[i] } else { 54 }, if i % 2 == 0 { 3 } else { 7 }) for i in 0..4]
+            }
         }
     }
 }
