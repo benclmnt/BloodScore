@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 static int send_all(int fd, const void *data, size_t n) {
@@ -39,6 +40,24 @@ static int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
     if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+uint32_t studio_process_id(void) { return (uint32_t)getpid(); }
+
+// Optional Sway IPC transport. A stale compositor socket must not block a dialog.
+int32_t studio_sway_open(void) {
+    const char *path = getenv("SWAYSOCK");
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (!path || *path != '/' || strlen(path) >= sizeof addr.sun_path) return -1;
+    strcpy(addr.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    struct timeval limit = {.tv_usec = 500000};
+    if (!setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) &&
+        !setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) &&
+        !connect(fd, (struct sockaddr *)&addr, sizeof addr)) return fd;
+    close(fd);
     return -1;
 }
 
