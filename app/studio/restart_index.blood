@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+/// Keep only settled transaction identities here. A scan of restart files
+/// would include cancelled handoffs and sessions from other installations.
+namespace studio
+
+struct SessionIndex {
+    directory: str
+    scope: [u8; 32]
+}
+
+fn SessionIndex.path(i: SessionIndex) -> str {
+    std.path.join(i.directory, "pending-${std.enc.hex_32(i.scope)}")
+}
+
+priv fn SessionIndex.decode(i: SessionIndex, data: [u8]) -> Vec<[u8; 32]> fails { RestartError } {
+    if data.len() < 64 || data.len() % 32 != 0 || data[..32] != i.scope[0..32] { fail .InvalidRecord }
+    let end = data.len() - 32
+    let check = std.crypto.sha256(data[..end])
+    if check[0..32] != data[end..] { fail .InvalidRecord }
+    let ids: Vec<[u8; 32]> = []
+    let at = 32u64
+    while at < end {
+        let id = [0u8; 32]
+        for n in 0..32 { id[n] = data[at + n] }
+        ids.push(id)
+        at += 32
+    }
+    ids
+}
+
+/// Publish and read back the list before the updater can retire the
+/// journal. A crash on either side of publication is safe to repeat.
+/// An acknowledged session disappears from the list on the next launch.
+fn SessionIndex.pending(i: SessionIndex, current: Option<[u8; 32]>) -> Vec<SessionFile>
+    needs { std.sys.Fs } fails { RestartError, std.sys.IoError } {
+    if current.is_none() && !std.sys.Fs.exists(i.directory)? { return [] }
+    session_storage(i.directory)?
+    let path = i.path()
+    let .Some(lock) = std.sys.Fs.try_lock_path(path)? else { fail .NotReady }
+    defer lock.release()
+    let old = if std.sys.Fs.exists(path)? { i.decode(private_record(path)?)? } else { [] }
+    let ids = old.clone()
+    if current is .Some(binding) && !ids.contains(binding) { ids.push(binding) }
+    let pending: Vec<SessionFile> = []
+    for binding in ids {
+        let file = SessionFile { directory: i.directory.clone(), binding }
+        if std.sys.Fs.exists(file.path())? { pending.push(move file) }
+    }
+    let kept = [file.binding for file in pending]
+    if kept != old {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(i.scope)
+        for id in kept { b.push_bytes(id) }
+        let sum = std.crypto.sha256(b)
+        b.push_bytes(sum)
+        if b.len() > SESSION_LIMIT { fail .InvalidRecord }
+        let file = std.sys.AtomicFile.create(path, 0o600)?
+        file.write_all(b) catch { e => { file.abort(); fail e } }
+        file.commit_durable(.Stable)?
+        if private_record(path)?.view_of() != b.view_of() { fail .InvalidRecord }
+    }
+    pending
+}
+
+fn App.next_session(mut s: App, mut pending: Vec<SessionFile>) -> bool needs { std.sys.Fs } {
+    if !s.prompts.is_empty() || s.quit || s.quitting { return false }
+    while !pending.is_empty() {
+        let file = pending.pop() ?? return false
+        let saved: Option<SessionRecord> = try file.read_session()
+        let .Some(record) = move saved else { s.session_error(); return true }
+        // A whole-session restore requires an empty editor. Locate can
+        // append individual projects even after another session reopened.
+        if record.saved.purpose == .Reopen && !s.docs.is_empty() { continue }
+        s.offer_record(move record)
+        return true
+    }
+    false
+}
