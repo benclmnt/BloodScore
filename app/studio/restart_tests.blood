@@ -38,7 +38,7 @@ test "restart session reopens every saved tab once from disk and keeps the recor
         for _ in 0..2 {
             let t = App { win: s.win, recent: ["Another score"] }
             let restored = t.restore_session(file)?
-            assert restored.pending.projects.is_empty() && restored.missing.is_empty()
+            assert restored.remaining.saved.projects.is_empty() && restored.missing.is_empty()
             assert !t.unstored && t.recent == ["Another score"]
             assert t.docs.len() == 2 && t.tab_count() == 4 && t.tab_ix() == 1
             t.lay_out(0)
@@ -47,10 +47,8 @@ test "restart session reopens every saved tab once from disk and keeps the recor
         }
         let u = App { win: s.win }
         let final = u.restore_session(file)?
-        final.acknowledge()?
-        let retry: Option<std.bytes.Bytes> = try file.read_record(true)
-        assert retry.is_none()
-        let consumed: Option<std.bytes.Bytes> = try file.read_record(false)
+        final.remaining.acknowledge()?
+        let consumed: Option<std.bytes.Bytes> = try file.read_record()
         assert consumed.is_none()
     }
 }
@@ -75,11 +73,10 @@ test "restart session defers moved, replaced and edited files while restoring un
         let t = App {}
         let restored = t.restore_session(file)?
         assert t.docs.len() == 2 && t.active == 1 && t.docs[0].path == s.docs[3].path
-        assert restored.pending.projects.len() == 3
-        restored.acknowledge()?
-        let consumed: Option<std.bytes.Bytes> = try file.read_record(false)
-        assert consumed.is_none()
-        let pending = decode_session(file.read_record(true)?, file.binding)?
+        assert restored.remaining.saved.projects.len() == 3
+        restored.remaining.acknowledge()?
+        let pending = file.read_session()?.saved
+        assert pending.purpose == .Locate
         assert pending.projects.len() == 3 && pending.projects[2].path == same
         assert std.sys.Fs.read(edited)? == b"new work"
         assert (try s.snapshot_session()).is_err()
@@ -106,7 +103,7 @@ test "restart session refuses dirty work and fails a trial on an unchanged unrea
         file.store(saved)?
         let t = App {}
         let rejected = try { let _ = t.restore_session(file)?; false } catch { RestartError.CannotReopen => true, e => fail e }
-        assert file.read_record(false)?.view_of() == saved.encode_session(file.binding).view_of()
+        assert file.read_record()?.view_of() == saved.encode_session(file.binding).view_of()
         assert rejected
         assert t.docs.is_empty() && std.sys.Fs.read(path)? == b"unsupported"
     }
@@ -122,9 +119,9 @@ test "restart session acknowledgement cannot consume a replaced record" {
         let t = App {}
         let result = t.restore_session(file)?
         assert t.docs.is_empty() && t.page == .Home
-        let path = std.path.join(dir.path(), "restart-${std.enc.hex_32(file.binding)}")
+        let path = file.path()
         std.sys.Fs.write(path, b"unrecognized")?
-        let accepted: Option<()> = try result.acknowledge()
+        let accepted: Option<()> = try result.remaining.acknowledge()
         assert accepted.is_none() && std.sys.Fs.read(path)? == b"unrecognized"
     }
 }
@@ -215,7 +212,7 @@ test "restart uses final Save As paths and part names and leaves the imported so
         file.store(saved)?
         let t = App {}
         let restored = t.restore_session(file)?
-        assert restored.missing.is_empty() && restored.pending.projects.is_empty()
+        assert restored.missing.is_empty() && restored.remaining.saved.projects.is_empty()
         assert t.tab_count() == s.tab_count() && t.tab_ix() == 1
     }
 }
@@ -296,13 +293,13 @@ test "restart cannot publish after cancellation or publish twice and a failed re
         assert s.publish_restart(file)? == 1
         let twice: Option<u64> = try s.publish_restart(file)
         assert twice.is_none()
-        let data = file.read_record(false)?
+        let data = file.read_record()?
         let other = App {}
         session_project(mut other, dir.path(), "Other.mscz")?
         other.begin_restart()?
         let occupied: Option<u64> = try other.publish_restart(file)
         assert occupied.is_none()
-        assert file.read_record(false)?.view_of() == data.view_of()
+        assert file.read_record()?.view_of() == data.view_of()
         assert other.restart.is_none() && !other.quit && other.notation_tab().is_some()
     }
 }
@@ -385,16 +382,115 @@ test "restart prompts to locate a changed score only after confirmation and reta
         restored.missing.push((s.docs[2].path.clone(), "Flute"))
         assert !t.show_welcome && t.prompts.is_empty() && t.jobs.len() == 2 && t.docs.len() == 1
         t.after_confirmation(restored, true)
-        assert t.prompts.len() == 4 && t.prompts[0].title.contains("not installed")
+        assert t.prompts.len() == 3 && t.prompts[0].title.contains("not installed")
         assert t.prompts[1].title.contains("Flute") && t.prompts[1].text.contains("C.mscz")
         assert t.jobs.pop()? is .ReadHouse { .. } && t.jobs.pop()? is .ReadTiles
         for _ in 0..2 { t.answer(0, .None) }
         assert t.prompts[0].title.contains("A.mscz")
-        t.answer(1, .None)
+        let first = t.prompts[0].session_serial()
+        t.answer(1, .None, first)
+        t.answer(0, .None, first)
         assert t.jobs.is_empty() && t.prompts[0].title.contains("B.mscz")
-        t.answer(0, .None)
-        assert t.prompts.is_empty() && t.jobs.pop()? is .AskOpen
-        assert decode_session(file.read_record(true)?, file.binding)?.projects.len() == 2
+        let choice = take_session(mut t)?
+        t.located(move choice, [])
+        assert t.prompts.is_empty() && t.jobs.is_empty()
+        assert file.read_session()?.saved.projects.len() == 2
         assert t.docs.len() == 1 && std.sys.Fs.read(s.docs[1].path)? == b"changed"
+    }
+}
+
+priv fn take_session(mut s: App) -> SessionChoice fails { std.NotFound, RestartError } {
+    let serial = s.prompts[0].session_serial()
+    assert serial != 0
+    s.on(.Answer { button: 0, close: .None, session: serial })
+    let .ResumeSession { choice } = s.jobs.pop()? else { fail RestartError.NotReady }
+    choice
+}
+
+test "restart after interruption needs a decision before reading any project and restores all or none" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-offer")?
+        defer dir.close_quiet()
+        let s = App {}
+        session_project(mut s, dir.path(), "A.mscz", true)?
+        session_project(mut s, dir.path(), "B.mscz")?
+        s.show_tab(1)
+        let file = SessionFile { directory: dir.path().clone(), binding: [46u8; 32] }
+        file.store(s.snapshot_session()?)?
+        let t = App { show_welcome: true }
+        t.offer_session(SessionFile { binding: [47u8; 32], ..file.clone() })
+        assert t.prompts.is_empty() && t.show_welcome
+        t.offer_session(file)
+        assert t.docs.is_empty() && !t.show_welcome && t.prompts[0].text.contains("A.mscz")
+        t.answer(1, .None, t.prompts[0].session_serial())
+        assert t.docs.is_empty() && t.jobs.is_empty() && t.prompts.is_empty()
+        t.offer_session(file)
+        let choice = take_session(mut t)?
+        let autosave = autosave_path(s.docs[0].path)
+        std.sys.Fs.write(autosave, b"newer")?
+        t.resume_projects(choice.record)?
+        assert t.docs.len() == 2 && t.tab_ix() == 1 && t.tab_count() == 4
+        assert t.recovering == [t.docs[0].id] && t.prompts[0].tag == 3
+        assert std.sys.Fs.read(autosave)? == b"newer" && !std.sys.Fs.exists(file.path())?
+        let u = App {}
+        u.offer_session(file)
+        assert u.prompts.is_empty()
+
+        let saved = s.snapshot_session()?
+        let last = s.docs[1].path.clone()
+        std.sys.Fs.write(last, b"unsupported")?
+        saved.projects[1].digest = std.crypto.sha256(b"unsupported")
+        saved.projects[1].id = bscore.file_id(last) ?? fail RestartError.NotReady
+        file.store(saved)?
+        u.offer_session(file)
+        let attempt = take_session(mut u)?
+        let failed: Option<()> = try u.resume_projects(attempt.record)
+        assert failed.is_none() && u.docs.is_empty() && u.jobs.is_empty() && u.page == .Home
+        assert file.read_record()?.view_of() == saved.encode_session(file.binding).view_of()
+    }
+}
+
+test "restart Locate retires only a successfully reopened project and leaves stale replies harmless" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-locate")?
+        defer dir.close_quiet()
+        let s = App {}
+        session_project(mut s, dir.path(), "A.mscz", true)?
+        session_project(mut s, dir.path(), "B.mscz")?
+        session_project(mut s, dir.path(), "C.mscz")?
+        s.show_tab(1)
+        let file = SessionFile { directory: dir.path().clone(), binding: [29u8; 32] }
+        file.store(s.snapshot_session()?)?
+        let a = std.path.join(dir.path(), "Moved A.mscz")
+        let b = std.path.join(dir.path(), "Moved B.mscz")
+        std.sys.Fs.rename(s.docs[0].path, a)?
+        std.sys.Fs.rename(s.docs[1].path, b)?
+        let t = App {}
+        let result = t.restore_session(file)?
+        t.after_confirmation(result, false)
+        assert t.docs.len() == 1 && file.read_session()?.saved.projects.len() == 2
+        let u = App {}
+        u.offer_session(file)
+        let stale = take_session(mut u)?
+        let first = take_session(mut t)?
+        t.located(move first, [a.clone()])
+        assert t.docs.len() == 2 && t.docs[1].path == a && t.docs[1].tab == 1
+        let rest = file.read_session()?
+        assert rest.saved.projects.len() == 1 && rest.saved.projects[0].path == s.docs[1].path
+        u.located(move stale, [a.clone()])
+        assert u.docs.is_empty() && u.jobs.pop()? is .Error { .. }
+        let second = take_session(mut t)?
+        t.located(move second, [a.clone()])
+        assert t.docs.len() == 2 && t.jobs.pop()? is .Error { .. }
+        assert file.read_session()?.source == rest.source
+        u.offer_session(file)
+        let missing = take_session(mut u)?
+        u.located(move missing, [s.docs[1].path.clone()])
+        assert u.docs.is_empty() && u.jobs.pop()? is .Error { .. }
+        assert file.read_session()?.source == rest.source
+        u.offer_session(file)
+        let final = take_session(mut u)?
+        u.located(move final, [b.clone()])
+        assert u.docs.len() == 1 && u.docs[0].path == b && !std.sys.Fs.exists(file.path())?
     }
 }
