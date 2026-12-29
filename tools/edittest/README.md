@@ -252,6 +252,12 @@ containing a descender. Compare the last baselines after subtracting
 the two offsets, live and after MSCZ reopen. The ordinary run checks
 names without descenders, including a hidden or nested neighbour.
 
+Set `EDITTEST_FRAME_HEIGHT=1` on the same command to sweep across
+the measured text height and include automatic sizing. Check the last baseline
+against the lower margin and the centre of the text against the centre
+between margins, also inside a horizontal frame. The ordinary run
+checks both alignments in a frame with room to spare.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose
