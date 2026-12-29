@@ -25,6 +25,7 @@ import bagpipes
 import beams
 import brass
 import manual_beams
+import print_checks as printed
 import nightly
 import narrow
 import destinations
@@ -689,6 +690,32 @@ fn next() { pick(ix.to_u16()) }
                 return refuse(args)
             with patch.object(bagpipes, "bounded", write), self.assertRaisesRegex(ValueError, changed.name):
                 bagpipes.save("bscore", song, saved, refuse=True)
+
+    def test_print_cases_have_unique_filenames_and_registered_checks(self):
+        cases = list(printed.cases())
+        self.assertEqual(len({c.name for c in cases}), len(cases))
+        self.assertEqual(set(printed.CHECKS), {c.group for c in cases})
+        for c in cases:
+            self.assertIsNotNone(ET.fromstring(c.xml).find("Score/Staff/Measure"))
+
+    def test_glyph_comparison_ignores_position_but_keeps_counters(self):
+        def letter(d):
+            return printed.Ink(ET.Element("path", d=d))
+        square = letter("M0,0 L4,0 L4,4 L0,4")
+        moved = "M8,3 L12,3 L12,7 L8,7"
+        self.assertTrue(printed.same_shape(square, letter(moved)))
+        self.assertFalse(printed.same_shape(square, letter(moved + " M9,4 L11,4 L11,6 L9,6")))
+
+    def test_hyphen_height_and_crossbar_gaps_use_only_ink_in_the_band(self):
+        path = ET.Element("path", d="M0,0 L2,0 L2,5 L6,5 L6,0 L8,0 L8,10 L0,10")
+        path.set("class", "Dynamic")
+        self.assertEqual(printed.crossbars(path), [(0, 2), (6, 8)])
+        wedge = printed.Ink(ET.Element("path", d="M0,0 L0,10 L10,10"))
+        self.assertEqual(printed.band(wedge, 2, 4), (0, 4))
+
+    def test_brace_bounds_follow_the_matrix_into_the_page_margin(self):
+        brace = ET.Element("path", d="M0,0 L3,0 L3,5 L0,5", transform="matrix(2,0,0,3,-4,8)")
+        self.assertEqual(printed.bounds(brace), (-4, 8, 2, 23))
 
     def test_brass_curve_has_a_width_but_no_closing_stroke_between_its_ends(self):
         page = ET.fromstring('''<svg>

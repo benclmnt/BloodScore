@@ -631,6 +631,24 @@ five-second deadline and is stopped if sampled RSS exceeds 192 MiB.
 This check uses POSIX `ps`. It stays separate from nightly tests while
 the forced save can still exhaust memory.
 
+Run `tools/edittest.sh --print-checks` for 138 generated scores. Two
+batches render the input and its MSCZ save. This is an opt-in diagnostic
+that exits nonzero for any failure, including existing engraving issues.
+
+* Verse colours identify the four baselines independently of paint order.
+  Check adjacent verses and the clearance across a bar line. Compare both
+  sides of elisions and measure the hyphen gaps through the height of the
+  actual stroke. A gap more than twice its neighbour flags uneven spacing.
+  The four Han characters need distinct outlines as well as correct text
+  on reopening.
+* Check that a hidden expression leaves its dynamic at the same height
+  as removing it. Scan through the forte crossbar in Bravura and Leland
+  to find breaks between letters, including inside a single SVG path.
+* Use the printed staff lines to locate measure numbers, multimeasure
+  rest counts, instrument names and the ends of transformed braces.
+  Change the visible staves within the bar and across system breaks.
+  Check every brace against the page even at zero margin.
+
 Run `tools/edittest.sh --brass` to check 84 plops and scoops against
 flats on the same beat. The line belongs to C5. The flat moves by
 staff steps out to an octave on the same chord or in the other voice.
