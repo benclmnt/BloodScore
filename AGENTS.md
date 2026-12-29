@@ -40,6 +40,12 @@ any score, Beethoven 9/IV included, open in well under half a second.
   file shows it. The user reviews them afterwards from before/after pictures and audio. One behaviour per commit, so
   a rejected one can be reverted alone. If you can't tell what Dorico does or whether a musician would want it, keep
   MuseScore's behaviour and ask in your `TASKS.md` section.
+- **Our own design: port behaviour, not structure.** Match what MuseScore does as seen from outside (its files, its output,
+  what an edit does to the score), not how its C++ is built. File formats are serialization only: `.mscx`, MusicXML and the
+  rest are read into our own model and written back from it, and the model is shaped for correctness and speed, not like the
+  file. Where MuseScore's structure invites a class of bugs, design it away instead of porting it. For example, a mark that a
+  view doesn't show is hidden there, never deleted (#409: store the music once, with linked staves and parts as views). Rewrite
+  MuseScore's code freely; only the observable result has to match, within the departures rule below.
 - **DRY.** Keep one definition per fact. Model types live in `ms_score`; move shared helpers to the lowest package that
   needs them. Generate tables (style defaults, SMuFL names, instruments) from reference data rather than typing them.
 - **Fix forward.** Do not add compatibility shims, deprecated aliases or deprecated flags; update callers. Reading old
