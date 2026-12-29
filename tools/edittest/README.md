@@ -996,6 +996,13 @@ Dynamics checkboxes. The one from `mmrest-10.mscx` must omit chord
 symbols even while multimeasure rests are displayed. Run this stage alone
 with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood app/studio/writing_tests.blood`.
 
+Run `EDITTEST_LYRIC_PASTE=1 blood test --frozen --dev app/studio/edittest_tests.blood -k "repeated lyric separators"`
+to paste two or three hyphens or underscores between syllables. The
+default test starts with an empty verse. The flag adds cases that replace
+selected words, checking empty clipboard input first. Each beat has an
+expected syllable, connection and extension length, including unchanged
+words before and after the paste.
+
 The headless Studio checks use real note entry, the page painter and
 the display list. To check broken TAB strings alongside the continuous
 string control in all three views, run
