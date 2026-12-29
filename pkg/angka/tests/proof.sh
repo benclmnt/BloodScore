@@ -313,9 +313,15 @@ if (( photo )); then
         # a tie is written only on its first note but affects both bars.
         "$0" --unison "$tmp/first.angka" > "$tmp/original.arcs"
         reports+=(key_arcs=1 "$tmp/original.arcs" key_arcs=0)
-        "$0" --syllables "$tmp/first.angka" > "$tmp/original.words"
-        "$0" --syllables "$tmp/second.angka" > "$tmp/draft.words"
-        reports+=(words=1 "$tmp/original.words" words=2 "$tmp/draft.words" words=0)
+        # Compare the written beats separately from the arc reading.
+        # Use the bracket depths in both texts, not a guessed print style.
+        for part in marks rhythm syllables; do
+            args=("--$part")
+            if [[ $part == rhythm ]]; then args+=(angka); fi
+            "$0" "${args[@]}" "$tmp/first.angka" > "$tmp/original.$part"
+            "$0" "${args[@]}" "$tmp/second.angka" > "$tmp/draft.$part"
+            reports+=(part="$part" side=1 "$tmp/original.$part" side=2 "$tmp/draft.$part" side=0)
+        done
     fi
 fi > "$tmp/confirm"
 shift 2
@@ -361,8 +367,10 @@ BEGIN {
     n = split(uncertain, list, " ")
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
 }
-words {
-    if (NF > 1) sung[words,$1] = substr($0, length($1)+2)
+side {
+    if (part == "marks") digits[side,$1] = $0
+    if (part == "rhythm") rhythm[side,$1] = $0
+    if (part == "syllables" && NF > 1) sung[side,$1] = substr($0, length($1)+2)
     next
 }
 margin {
@@ -503,8 +511,14 @@ END {
         if (ends && printed[i] && !wrap) correct_ends++
         if (wrap && !printed[i]) extra_ends++
         music = wrap || notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
-        # No alignment across a missing bar. Never count silence or
-        # a bar with only held syllables as a successful word check.
+        # No alignment across a missing bar.
+        if ((1,i) in digits && bars[1] == bars[2]) {
+            scanned++
+            if (digits[1,i] == digits[2,i]) pitches++
+            if (rhythm[1,i] == rhythm[2,i]) lengths++
+        }
+        # Never count silence or a bar with only held syllables as
+        # a successful word check.
         shifted = 0
         if (bars[1] == bars[2] && ((1,i) in sung || (2,i) in sung)) {
             with_words++
@@ -551,6 +565,7 @@ END {
         compare("header line " i, header[1,i], header[2,i])
     }
     if (ends) printf "copied line ends %d/%d, %d extra (including unverified bars)\n", correct_ends, ends, extra_ends
+    if (scanned) printf "digits and marks %d/%d, written rhythm %d/%d (including unverified bars)\n", pitches, scanned, lengths, scanned
     if (with_words) printf "syllables by digit match in %d/%d bars with words (including unverified bars)\n", placed, with_words
     printf "by bar "
     for (i = 1; i <= total; i++) printf "%s", result[i]

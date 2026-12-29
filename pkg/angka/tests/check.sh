@@ -548,6 +548,29 @@ if "$proof" --photo "$tmp/tied.angka" "$tmp/untied.angka" > "$tmp/report"; then 
 grep -Fxq 'key arc tie 1:2 2:1' "$tmp/report"
 grep -Fxq '  beat 2  <2~> vs <2>' "$tmp/report"
 grep -Fxq 'by bar ??✓' "$tmp/report"
+grep -Fq 'digits and marks 3/3, written rhythm 3/3' "$tmp/report"
+# Swapping a single underline for a double changes no pitches or
+# words. Losing an octave dot or a breath leaves the rhythm intact.
+cat > "$tmp/scans.angka" <<'EOF'
+do = f
+2/4
+| [6_2^] [.7_'] |
+w1: Di si-ni
+| 1^ 2 |
+| 2 3' |
+EOF
+cat > "$tmp/changed.angka" <<'EOF'
+do = f
+2/4
+| [[6_2^].] 7_' |
+w1: Di si-ni
+| 1 2 |
+| 2 3 |
+EOF
+if "$proof" --photo "$tmp/scans.angka" "$tmp/changed.angka" > "$tmp/report"; then exit 1; fi
+grep -Fq 'digits and marks 1/3, written rhythm 2/3' "$tmp/report"
+grep -Fq 'syllables by digit match in 1/1 bars' "$tmp/report"
+grep -Fxq 'by bar ×××' "$tmp/report"
 # A skip looks like a hold. Moving a rest shifts a syllable even
 # though the lyric row stays the same. Do not credit the silent bar.
 sed 's/gi _/gi */' "$tmp/photo.angka" > "$tmp/skip.angka"
@@ -568,7 +591,7 @@ if "$proof" --photo "$tmp/sung.angka" "$tmp/lead.angka" 3 4 > "$tmp/report"; the
 grep -Fxq 'by bar ????' "$tmp/report"
 if "$proof" --photo "$tmp/before.angka" "$tmp/lead.angka" > "$tmp/report"; then exit 1; fi
 grep -Fxq '2 extra bars' "$tmp/report"
-if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
+if grep -Eq 'syllables by digit|digits and marks' "$tmp/report"; then exit 1; fi
 # Keep gaps in a frozen draft. Even without a chart for the draft,
 # an exact guess on a different bar still needs confirmation. A tie
 # into the gap costs both bars. Keep showing errors in the clear beats.
@@ -580,7 +603,7 @@ grep -Fq 'expected music at beat 1' "$tmp/diagnostic"
 grep -Fxq 'key blanks in bar 2 w1:2_' "$tmp/report"
 grep -Fxq 'key arc tie 2:2 3:1' "$tmp/report"
 grep -Fxq 'key arc slur 4:1 4:2' "$tmp/report"
-if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
+if grep -Eq 'syllables by digit|digits and marks' "$tmp/report"; then exit 1; fi
 grep -Fxq '  beat 2  <4> vs <5>' "$tmp/report"
 grep -Fxq 'by bar ✓???✓' "$tmp/report"
 # The mask needs a valid original and matching bar inventory.
