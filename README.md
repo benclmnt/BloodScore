@@ -22,26 +22,13 @@ Website: [bloodscore.org](https://bloodscore.org)
 
 ## Download
 
-**macOS** (15 or later, Apple silicon): download `BloodScore.dmg` from
-[Releases](https://github.com/benclmnt/BloodScore/releases/latest) and drag BloodScore to Applications.
+Get the latest build from [Releases](https://github.com/benclmnt/BloodScore/releases/latest).
 
-The app is ad-hoc signed rather than notarised by Apple, so macOS blocks it on first launch. To open it:
+**macOS** (15+, Apple silicon) — Open `BloodScore.dmg` and drag BloodScore to Applications. On first launch, macOS will block the unsigned app: click **Done**, then open **System Settings → Privacy & Security** and click **Open Anyway** (or run `xattr -dr com.apple.quarantine /Applications/BloodScore.app` in Terminal).
 
-1. Open BloodScore once; when macOS states it cannot verify the developer, click **Done**.
-2. Open **System Settings → Privacy & Security**, scroll to *BloodScore was blocked*, and click **Open Anyway**.
+**Windows** (x64, preview) — Extract `BloodScore-windows-x64.zip` and open `studio.exe`. If SmartScreen warns that the app is unsigned, click **More info** → **Run anyway**.
 
-Alternatively, run in Terminal:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/BloodScore.app
-```
-
-**Windows** (x64, preview): download `BloodScore-windows-x64.zip`, extract it and open `studio.exe`. The app is unsigned,
-so SmartScreen may warn on first launch: choose *More info*, then *Run anyway*. Checked by automated tests on Windows
-Server; not yet on Windows 11 or with real audio and MIDI hardware.
-
-**Linux** (x86-64, preview): download `BloodScore-studio-0.1.1-x86_64-linux-gnu.tar.gz`, extract it and run
-`bin/bloodscore`. Checked on Ubuntu 22.04 and 24.04 under X11 and Wayland. No Flatpak yet.
+**Linux** (x86-64, preview) — Extract `BloodScore-studio-0.1.1-x86_64-linux-gnu.tar.gz` and run `bin/bloodscore`.
 
 ## Features
 

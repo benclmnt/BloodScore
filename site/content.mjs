@@ -32,22 +32,22 @@ const archive = arch => `BloodScore-studio-${version}-${arch}-linux-gnu.tar.gz`;
 export const platforms = [
   {
     name: 'macOS', files: [['macOS', 'BloodScore.dmg']],
-    requirements: 'Apple silicon, macOS 15 or later.',
-    install: 'Open the disk image and drag BloodScore to Applications. If macOS blocks the app, see the release notes.',
+    requirements: 'macOS 15+, Apple silicon.',
+    install: 'Open the DMG and drag BloodScore to Applications. On first launch, macOS blocks the unsigned app: click Done, then open System Settings → Privacy & Security and click Open Anyway.',
     shell: 'In Terminal, with BloodScore in Applications:',
     command: `export PATH="${macBin}:$PATH"`
   },
   {
     name: 'Windows', preview: true, files: [['Windows', 'BloodScore-windows-x64.zip']],
-    requirements: 'Windows 10 or 11, x64.',
-    install: 'Extract the ZIP and open studio.exe in the BloodScore folder. The app is unsigned, so SmartScreen may show a warning.',
+    requirements: 'Windows 10/11, x64.',
+    install: 'Extract the ZIP and open studio.exe. If SmartScreen warns that the app is unsigned, click More info → Run anyway.',
     shell: 'Open PowerShell in the folder that contains bscore.exe:',
     command: '$env:Path = "$PWD;$env:Path"'
   },
   {
     name: 'Linux', preview: true, files: [['Linux x86-64', archive('x86_64')]],
-    requirements: 'Wayland or X11, Vulkan and wgpu-native 29.',
-    install: 'Extract the archive and run bin/bloodscore. Keep bin and Resources together.',
+    requirements: 'Wayland or X11, Vulkan, wgpu-native 29.',
+    install: 'Extract the archive and run bin/bloodscore (keep bin and Resources together).',
     shell: 'Open a terminal in the extracted folder that contains bin and Resources:',
     command: 'export PATH="$PWD/bin:$PATH"'
   }
