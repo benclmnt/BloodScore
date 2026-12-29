@@ -33,9 +33,13 @@ any score, Beethoven 9/IV included, open in well under half a second.
   `tools/compare.sh FORMAT` passes on the relevant corpus and MuseScore's unit tests are ported as Blood `test` blocks
   alongside the code. Port from MuseScore's C++ and tests. Where MuseScore is clearly wrong (it loses or changes content,
   crashes, or gives a result no musician would want, such as counting drum hits as pitches when guessing a key), do the
-  sensible thing instead, but only with the user's approval: propose the difference (MuseScore's result, ours, why) in
-  your `TASKS.md` section and wait. Fixes for data loss and crashes don't wait. Each approved difference goes in
-  `tools/known.txt` with its reason. Files we write must still open correctly in MuseScore.
+  sensible thing instead, without waiting. The user's baselines, in order: never lose or change the user's content;
+  files we write still open correctly in MuseScore; for notation, drawing and editing, do what Dorico does; for sound,
+  aim for what NotePerformer would play. Each difference goes in `tools/known.txt` with MuseScore's result, ours and
+  why (name the Dorico behaviour when you followed it), and in the `known-defects.txt` entry as `pending` when a corpus
+  file shows it. The user reviews them afterwards from before/after pictures and audio. One behaviour per commit, so
+  a rejected one can be reverted alone. If you can't tell what Dorico does or whether a musician would want it, keep
+  MuseScore's behaviour and ask in your `TASKS.md` section.
 - **DRY.** Keep one definition per fact. Model types live in `ms_score`; move shared helpers to the lowest package that
   needs them. Generate tables (style defaults, SMuFL names, instruments) from reference data rather than typing them.
 - **Fix forward.** Do not add compatibility shims, deprecated aliases or deprecated flags; update callers. Reading old
