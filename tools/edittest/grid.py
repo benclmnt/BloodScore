@@ -30,7 +30,9 @@ def plans():
     yield "delete-measures-last 1"
     yield "select-all-action del-empty-measures"
     yield "copy-paste 1 1 2"
-    yield "range-action 1 1 0 0 repeat-sel"
+    # As with copy-paste, select every source staff. A staff-local
+    # mark on an unselected linked staff is outside the clipboard.
+    yield "range-action 1 1 0 - repeat-sel"
 
 
 class Grid:

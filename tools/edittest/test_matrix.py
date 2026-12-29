@@ -43,6 +43,9 @@ class Tests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(matrix.run("previous", "candidate"), 1)
 
+    def test_repeat_selects_both_sources_of_staff_specific_marks(self):
+        self.assertIn("range-action 1 1 0 - repeat-sel", list(matrix.plans()))
+
     def test_fuzz_grid_includes_fixed_actions_without_a_sample(self):
         grid = Grid()
         grid.include_fixed_actions()
