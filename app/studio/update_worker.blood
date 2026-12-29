@@ -26,17 +26,18 @@ struct UpdatePipe {
     events: std.sync.Channel<UpdateEvent>
     gauge: DownloadGauge
     blocked: std.sync.Atomic<bool>
+    closed: std.sync.Atomic<bool>
 }
 
 fn UpdatePipe.new() -> UpdatePipe {
     UpdatePipe {
         orders: std.sync.Channel.new(0), events: std.sync.Channel.new(0)
-        , gauge: DownloadGauge.new(), blocked: std.sync.Atomic.new(false)
+        , gauge: DownloadGauge.new(), blocked: std.sync.Atomic.new(false), closed: std.sync.Atomic.new(false)
     }
 }
 
 fn UpdatePipe.stop(p: UpdatePipe) {
-    p.blocked.store(true, .Relaxed)
+    p.closed.store(true, .Relaxed)
     p.gauge.pause.store(true, .Relaxed)
     let _ = p.orders.send(.Stop)
 }
@@ -57,30 +58,52 @@ priv fn CheckTurn.resolve(move turn: CheckTurn, mut client: update.Client) -> (U
     (.Display { revision: turn.revision, settings: client.settings()?, news: move news }, move action)
 }
 
+/// A check may span an index, redirects and signed assets. Close the
+/// window's transport for every request, including retries within a
+/// transfer. A late response cannot authorize another GET or acceptance.
+/// A live transport must also interrupt its own in-flight I/O.
+priv layer WindowRequests(closed: std.sync.Atomic<bool>): update.ReleaseTransport needs { update.ReleaseTransport } {
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<update.ByteRange>) -> update.Response fails { update.Unavailable } {
+        if closed.load(.Relaxed) { fail .Offline }
+        let reply = update.ReleaseTransport.get(url, accept, agent, limit, span)?
+        if closed.load(.Relaxed) { fail .Offline }
+        move reply
+    }
+}
+
 fn UpdatePipe.serve(p: UpdatePipe, move client: update.Client, destination: Option<update.Destination>, wake: () -> ())
+    needs { std.sys.Fs, std.os.Libc, update.ReleaseTransport, WakeHost } {
+    provide { WindowRequests(p.closed) } {
+        p.work(move client, destination, wake)
+    }
+}
+
+priv fn UpdatePipe.post(p: UpdatePipe, move event: UpdateEvent, wake: () -> ()) {
+    if p.closed.load(.Relaxed) { return }
+    let _ = p.events.send(move event)
+    wake()
+}
+
+priv fn UpdatePipe.work(p: UpdatePipe, move client: update.Client, destination: Option<update.Destination>, wake: () -> ())
     needs { std.sys.Fs, std.os.Libc, update.ReleaseTransport, WakeHost } {
     loop {
         let order = p.orders.recv() catch { std.sync.ChannelClosed { .. } => return }
         match move order {
             .Stop => return
-            .Download(job) => {
-                let _ = p.events.send(.Download(job.run(p.gauge)))
-                wake()
-            }
+            .Download(job) => p.post(.Download(job.run(p.gauge)), wake)
             .Check(turn) => {
                 // A newer activity wake may already be queued behind
                 // this turn. Persist choices, but defer its request.
-                if p.blocked.load(.Relaxed) { turn.work = .Busy }
+                if p.closed.load(.Relaxed) || p.blocked.load(.Relaxed) { turn.work = .Busy }
                 let revision = turn.revision
                 let reply: Option<(UpdateEvent, update.Action)> = try turn.resolve(mut client)
                 let (display, action) = move reply ?? (UpdateEvent.Failed(revision), update.Action.Wait)
-                let _ = p.events.send(move display)
-                wake()
+                p.post(move display, wake)
                 if move action is .Start(check) {
                     let report = check.run()
+                    if p.closed.load(.Relaxed) { continue }
                     if destination is .Some(d) { report = report.for_editor(d) }
-                    let _ = p.events.send(.Report(move report))
-                    wake()
+                    p.post(.Report(move report), wake)
                 }
             }
         }
