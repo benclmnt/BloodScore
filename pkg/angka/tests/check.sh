@@ -676,8 +676,8 @@ grep -Fxq '  w1 lyric cells: 3 of 4 exact, 1 changed, 0 missing, 0 extra' "$tmp/
 grep -Fxq '  w2 lyric cells: 3 of 4 exact, 1 changed, 0 missing, 0 extra' "$tmp/report"
 grep -Fxq '  w3 lyric cells: 0 of 0 exact, 0 changed, 0 missing, 4 extra' "$tmp/report"
 grep -Fxq '  w4 lyric cells: 0 of 4 exact, 0 changed, 4 missing, 0 extra' "$tmp/report"
-# The scans use the draft, not the key. An extra uncertain bar is
-# counted only once, and a failed scan must not produce a score.
+# Keep draft-only blanks too. An extra uncertain bar is counted
+# only once, and a failed scan must not produce a score.
 grep -v '^w[13]: [*]' "$tmp/lead.angka" > "$tmp/sung.angka"
 if "$proof" --photo "$tmp/sung.angka" "$tmp/lead.angka" 3 4 > "$tmp/report"; then exit 1; fi
 grep -Fxq 'by bar ????' "$tmp/report"
@@ -731,8 +731,19 @@ test ! -s "$tmp/report"
 if "$proof" --photo "$tmp/photo.angka" "$tmp/hidden.angka" > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"
 grep -Fq 'cannot match bars to the key' "$tmp/diagnostic"
-"$proof" --photo "$tmp/lead.angka" "$tmp/sung.angka" > "$tmp/report"
+# Dropping every all-skip row gives the same score on readback. It
+# cannot settle a blank before the first sung word of either verse.
+"$proof" "$tmp/lead.angka" "$tmp/sung.angka" > "$tmp/report"
 grep -Fq 'bars 4/4' "$tmp/report"
+if "$proof" --photo "$tmp/lead.angka" "$tmp/sung.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq 'key blanks in bar 1 w1:1*,2*' "$tmp/report"
+grep -Fxq 'key blanks in bar 2 w3:1*,2*' "$tmp/report"
+grep -Fxq 'key blanks in bar 3 w3:1*' "$tmp/report"
+grep -Fxq 'by bar ???✓' "$tmp/report"
+# A matching blank gets one question, not one per scan.
+if "$proof" --photo "$tmp/lead.angka" "$tmp/lead.angka" > "$tmp/report"; then exit 1; fi
+test "$(grep -c 'blanks in bar' "$tmp/report")" = 3
+grep -Fxq 'by bar ???✓' "$tmp/report"
 
 # Identical digits and syllable counts can hide a shifted attack.
 cat > "$tmp/rhythm.angka" <<'EOF'

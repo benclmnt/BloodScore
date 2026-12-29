@@ -238,9 +238,12 @@ elif (( status != 0 )); then
     exit "$status"
 fi
 # Scan the written rows, not a rewrite that may omit explicit skips.
-# A partial draft has no lyric chart. At grading time we can still
-# exclude ambiguous bars of the original, never fill in the gaps.
-reports=("$tmp/confirm")
+# A missing row or arc must not earn more credit than a copied one.
+confirm() {
+    "$0" --blanks "$1"
+    "$0" --unison "$1"
+}
+reports=(key_scan=0)
 if [[ -n $print_map ]]; then
     # The reader sees line ends, not which of them were forced. Never
     # infer the source layout by reflowing either text at default size.
@@ -250,16 +253,19 @@ if [[ -n $print_map ]]; then
     reports+=(margin=1 "$tmp/required" margin=2 "$tmp/copied" margin=3 "$tmp/printed" margin=0)
 fi
 if (( photo )); then
-    scan_input="$tmp/second.angka"
     if (( status )); then
+        # A partial draft has no chart. Withhold ambiguous bars of
+        # the original without supplying any missing notes or words.
         if [[ $(grep -c '^[|]' "$key") != $(grep -c '^[|]' "$readback") ]]; then
             echo 'cannot match bars to the key; keep one row per bar, using | ? | for a gap' >&2
             exit "$status"
         fi
-        scan_input="$key"
+    else
+        confirm "$tmp/second.angka" > "$tmp/draft.confirm"
+        reports+=("$tmp/draft.confirm")
     fi
-    "$0" --blanks "$scan_input"
-    "$0" --unison "$scan_input"
+    confirm "$tmp/first.angka" > "$tmp/original.confirm"
+    reports+=(key_scan=1 "$tmp/original.confirm" key_scan=0)
     # A gap blocks the chart, not a comparison of the other written
     # rows. Always use bracket depths, never infer the print style.
     awk -v scan=photo -f "$notation" "$tmp/first.angka" > "$tmp/original.notes"
@@ -269,15 +275,11 @@ if (( photo )); then
     # moves. Conversely a hold and a skip can look exactly alike.
     # Compare the printed syllables only when both charts exist.
     if (( !status )); then
-        # Missed arcs have no endpoints in the draft scan. In particular,
-        # a tie is written only on its first note but affects both bars.
-        "$0" --unison "$tmp/first.angka" > "$tmp/original.arcs"
-        reports+=(key_arcs=1 "$tmp/original.arcs" key_arcs=0)
         "$0" --syllables "$tmp/first.angka" > "$tmp/original.syllables"
         "$0" --syllables "$tmp/second.angka" > "$tmp/draft.syllables"
         reports+=(chart=1 "$tmp/original.syllables" chart=2 "$tmp/draft.syllables" chart=0)
     fi
-fi > "$tmp/confirm"
+fi
 shift 2
 for n in "$@"; do
     [[ "$n" =~ ^[1-9][0-9]*$ ]] || { echo "bad bar number: $n" >&2; exit 2; }
@@ -395,10 +397,14 @@ margin {
         # Both ends need confirmation when an arc crosses a barline.
         if (checked[$2,$3]++) next
         obscured[$2+0] = obscured[$3+0] = 1
-        print (status || key_arcs ? "key arc" : "confirm arc"), $0
+        print (key_scan ? "key arc" : "confirm arc"), $0
     } else {
+        # A hold and a skip ask about the same blank position.
+        positions = $0
+        gsub(/[_*]/, "", positions)
+        if (checked_blanks[positions]++) next
         obscured[$1] = 1
-        print (status ? "key blanks in bar" : "confirm blanks in bar"), $0
+        print (key_scan ? "key blanks in bar" : "confirm blanks in bar"), $0
     }
     next
 }

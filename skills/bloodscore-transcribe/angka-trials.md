@@ -316,7 +316,11 @@ Score each frozen draft against the original **after** the review and any retake
 pkg/angka/tests/proof.sh --photo key.angka corrected.angka
 ```
 
-On a complete draft this runs `--blanks` and `--unison` and withholds each affected bar, even for an exact guess. An ambiguous arc across a barline withholds both bars. The report also lists `key arc` for an ambiguous pair missing from the draft. For example, if you miss the tie in `| 1 2~ |` followed by `| 2 3 |`, the second bar starts with a new attack. Its digits match but it earns no credit. For example, `confirm arc tie 2:5 3:1` asks about the last digit of bar 2 and the first of bar 3. A blank lyric column in bar 2 won't cost that bar twice. Append any other uncertain bar numbers.
+For a complete reading, the script runs `--blanks` and `--unison` on both the draft and the key. It withholds each affected bar once, even for an exact guess. Append any other uncertain bar numbers.
+
+An ambiguous arc across a barline withholds both bars. For example, `confirm arc tie 2:5 3:1` asks about the fifth digit of bar 2 and the first of bar 3. A `key arc` marks a pair missing from the draft scan. If you miss the tie in `| 1 2~ |` followed by `| 2 3 |`, the second bar starts with a new attack. Its digits match but it earns no credit.
+
+Check `key blanks` for blank positions missing from the draft scan. For example, omitting `w2: * *` before the first words of verse 2 gives the same printed page as copying the skips. Neither reading confirms what to sing. The bar stays unverified in both cases.
 
 An `incoming tie` difference changes the first attack of the bar, even inside a longer slur. For example, dropping the tie in `| (1 2~ |` followed by `| 2 3) |` costs both bars. The digits, rhythm and syllable positions can still match. If a gap hides the start of that tie, the second bar stays unverified until you can see the arc.
 
