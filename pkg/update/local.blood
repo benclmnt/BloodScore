@@ -7,7 +7,7 @@ struct LinuxHome {
     parent: str
     folder: Folder
     version: Version
-    key: [u8; 32]
+    feed: Feed
 }
 
 fn require_owner(dir: std.os.DirFd, user: u32, device: u64) needs { std.os.Libc } fails { std.os.Errno, Problem } {
@@ -42,7 +42,7 @@ fn LinuxHome.installed(h: LinuxHome) -> Tree needs { std.sys.Fs, std.os.Libc }
     let info = std.sys.Fs.stat(pinned)?
     if std.sys.Fs.lstat(live)? != info { fail .UnexpectedTree }
     let proof = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(pinned, INSTALL_FILE), MAX_PROOF)?
-    let expected = certified_inventory(h.key, h.version, proof)?
+    let expected = certified_inventory(h.feed.key, h.version, proof)?
     if tree_inventory(pinned)?.view_of() != expected.view_of() || std.sys.Fs.lstat(live)? != info { fail .UnexpectedTree }
     Tree { digest: std.crypto.sha256(expected) }
 }
@@ -61,37 +61,52 @@ priv fn probe(state: std.os.DirFd) needs { std.sys.Fs, std.os.Libc } fails { std
 
 struct LinuxUpgrade {
     home: LinuxHome
-    switch: Switch
+    previous: Tree
+    accepted: Accepted
     package: Archive
     requests: Transfer
 }
 
-/// Failure leaves the verified notice available. Never derive an expected
-/// identity from the observed contents of either installation.
-fn Found.linux_upgrade(f: Found, parent: str, name: str, os: Version, nonce: [u8; 32]) -> LinuxUpgrade
+priv fn LinuxHome.eligible(h: LinuxHome, r: Release, os: Version) -> Tree
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
-    let package = f.release.linux
-    if std.os.host_arch_raw() != .Some(.X86_64) || !package.supports(os) { fail .Unsupported }
-    let home = LinuxHome { parent: parent.clone(), folder: folder(name)?, version: f.listing.installed, key: f.key }
-    let previous = home.installed()?
-    let switch = plan(parent, .Tarball(home.folder.clone()), previous, package.tree, nonce)?
-    let requests = f.listing.transfer(package)?
-    LinuxUpgrade { home, switch, package: package.clone(), requests }
+    if std.os.host_arch_raw() != .Some(.X86_64) || !r.linux.supports(os) { fail .Unsupported }
+    if !r.version.newer(h.version) { fail .WrongRelease }
+    let previous = h.installed()?
+    if previous == r.linux.tree { fail .UnexpectedTree }
+    previous
 }
 
-struct StagedLinux {
-    home: LinuxHome
-    switch: Switch
+/// Failure leaves the verified notice available. Never derive an expected
+/// identity from the observed contents of either installation.
+fn Found.linux_upgrade(f: Found, parent: str, name: str, os: Version) -> LinuxUpgrade
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let home = LinuxHome { parent: parent.clone(), folder: folder(name)?, version: f.listing.installed, feed: f.feed.clone() }
+    let previous = home.eligible(f.release, os)?
+    let requests = f.listing.transfer(f.release.linux)?
+    LinuxUpgrade { home, previous, accepted: f.release.accepted, package: f.release.linux.clone(), requests }
+}
+
+priv fn LinuxUpgrade.recheck(u: LinuxUpgrade) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    if u.home.installed()? != u.previous { fail .UnexpectedTree }
+    let .Some(latest) = u.home.feed.cached()? else { fail .Replay }
+    if latest.accepted != u.accepted { fail .Replay }
+}
+
+/// A completion marker binds both versions to the exact release accepted
+/// by the user. It is never a source of paths or trusted identities.
+priv fn ready(previous: Tree, accepted: Accepted) -> str {
+    "BloodScore ready 1 ${previous.name()} ${std.enc.hex_32(accepted.digest)}\n"
 }
 
 /// Called only on explicit download. Recheck after the offer and after
 /// the transfer. Never merge with a previous attempt or delete a backup.
-fn LinuxUpgrade.stage(move u: LinuxUpgrade) -> StagedLinux
+fn LinuxUpgrade.stage(move u: LinuxUpgrade)
     needs { ReleaseTransport, std.sys.Fs, std.os.Libc } fails { Unavailable, std.sys.IoError, std.os.Errno, Problem, Rejection } {
-    if u.home.installed()? != u.switch.previous { fail .UnexpectedTree }
-    let root = std.os.DirFd.open_dir_nofollow(u.switch.root)?
+    u.recheck()?
+    let root = std.os.DirFd.open_dir_nofollow(u.home.parent)?
     defer root.close_quiet()
-    let name = u.switch.state.clone()
+    let name = u.home.folder.state.clone()
     root.mkdir_at_bytes(std.bytes.of_str(name), 0o700)?
     // Empty only. Never remove a partially written tree or a backup.
     defer { let _ = try root.unlink_at(name, std.os.AT_REMOVEDIR) }
@@ -106,21 +121,29 @@ fn LinuxUpgrade.stage(move u: LinuxUpgrade) -> StagedLinux
     if std.crypto.sha256(list) != u.package.tree.digest { fail .Content }
     let data = u.requests.archive.fetch()?
     let download = u.package.verify(move data, move list)?
-    let files = download.certified_linux(u.home.key)?
-    if u.home.installed()? != u.switch.previous { fail .UnexpectedTree }
-    if files.stage(base)? != u.switch.candidate { fail .UnexpectedTree }
-    if std.sys.Fs.lstat(std.path.join(u.switch.root, name))? != std.sys.Fs.stat(base)? { fail .UnexpectedTree }
-    StagedLinux { home: u.home, switch: u.switch }
+    let files = download.certified_linux(u.home.feed.key)?
+    u.recheck()?
+    if files.stage(base)? != u.package.tree { fail .UnexpectedTree }
+    if std.sys.Fs.lstat(std.path.join(u.home.parent, name))? != std.sys.Fs.stat(base)? { fail .UnexpectedTree }
+    let marker = state.open_at_bytes(b"ready", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
+    defer std.os.close_quiet(move marker)
+    std.os.write_all(marker, std.bytes.of_str(ready(u.previous, u.accepted)))?
+    std.os.sync(marker)?
+    state.sync()?
 }
 
-/// Recheck ownership and rights at the second confirmation. The switch
-/// independently compares both complete inventories under its lock.
-fn StagedLinux.handoff(s: StagedLinux) -> Switch needs { std.sys.Fs, std.os.Libc }
+/// Rebuild the plan offline at the second confirmation, even after the
+/// original process is gone. A new trial nonce is supplied only now.
+fn LinuxHome.handoff(h: LinuxHome, os: Version, nonce: [u8; 32]) -> Switch needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
-    if s.home.installed()? != s.switch.previous { fail .UnexpectedTree }
-    let dir = std.os.DirFd.open_dir_nofollow(s.switch.root)?
+    let .Some(feed_lock) = std.sys.Fs.try_lock_path(h.feed.path())? else { fail .InUse }
+    defer feed_lock.release()
+    let .Some(latest) = h.feed.cached()? else { fail .Replay }
+    let previous = h.eligible(latest, os)?
+    let t = plan(h.parent, .Tarball(h.folder.clone()), previous, latest.linux.tree, nonce)?
+    let dir = std.os.DirFd.open_dir_nofollow(t.root)?
     defer dir.close_quiet()
-    let state = dir.open_dir_at_nofollow(s.switch.state)?
+    let state = dir.open_dir_at_nofollow(t.state)?
     defer state.close_quiet()
     let other = state.open_dir_at_nofollow(EXCHANGE_SLOT)?
     defer other.close_quiet()
@@ -128,5 +151,11 @@ fn StagedLinux.handoff(s: StagedLinux) -> Switch needs { std.sys.Fs, std.os.Libc
     let user = std.os.current_euid() ?? fail .Unsupported
     require_owner(state, user, device)?
     require_owner(other, user, device)?
-    s.switch.clone()
+    let lock = t.reserve()?
+    defer lock.release()
+    if std.sys.Fs.exists(t.private_path("journal"))? { fail .BadJournal }
+    if read_record(t.private_path("ready"))? != ready(previous, latest.accepted) { fail .Replay }
+    if identify(t.location(.Candidate))? != t.candidate { fail .UnexpectedTree }
+    probe(state)?
+    t
 }
