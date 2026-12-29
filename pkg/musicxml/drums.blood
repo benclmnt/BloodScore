@@ -1,8 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace ms_musicxml
 
+/// A note of a named drum, with where it is written. Its line depends on the clef, which is known only once all parts are read.
+@derive(Copy)
+priv struct DrumHit {
+    note: ms_score.ItemId
+    step: i32
+    stem: ms_score.DirectionV
+}
+
 // Each midi-unpitched definition is one pitch of the same instrument.
-// Keep just the last occurrence of each pitch until clefs are indexed.
 priv struct DrumImport {
     pitches: Map<str, i32> = Map.new()
     kit: ms_score.Drumset = ms_score.Drumset {}
@@ -13,7 +20,9 @@ priv struct DrumImport {
     changes: Vec<DrumChange> = []
     // setDrumset sees the note's direction, not the chord's eventual
     // direction after a beam takes ownership of its stems.
-    last: Vec<(ms_score.ItemId, i32, ms_score.DirectionV)> = []
+    hits: Vec<DrumHit> = []
+    /// The part defines drums by their MIDI numbers.
+    named: bool = false
 }
 
 priv struct DrumChange {
@@ -55,10 +64,8 @@ priv fn drum_direction(mut drums: DrumImport, words: str, tick: ms_score.Fractio
 }
 
 priv fn define_drum(mut drums: DrumImport, d: Document, source: InstrumentSource, name: str) {
-    if drums.last.is_empty() {
-        drums.kit = ms_score.Drumset.empty()
-        drums.last = Vec.filled(128, (ms_score.NO_ITEM, 0, .Auto))
-    }
+    if !drums.named { drums.kit = ms_score.Drumset.empty() }
+    drums.named = true
     let pitch = source.unpitched
     drums.pitches.insert(d.attr(source.info, "id"), pitch)
     drums.kit.drums[pitch.to_u64()] = ms_score.Drum { name: name.clone(), head: .HeadNormal }
@@ -72,7 +79,7 @@ priv fn assign_drum(mut drums: DrumImport, d: Document, node: u64, id: ms_score.
     // Pass 2 still assigns a tagged single-kit pitch, but skips setDrumset:
     // its explicit map keeps the default head, line and automatic stem.
     if !drums.template.drums.is_empty() { return }
-    if display_step(d, unpitched) is .Some(step) { drums.last[pitch.to_u64()] = (id, step, dir) }
+    if display_step(d, unpitched) is .Some(step) { drums.hits.push(DrumHit { note: id, step, stem: dir }) }
 }
 
 priv fn set_drum_pitch(mut note: ms_score.Head, pitch: i32) {
@@ -122,17 +129,29 @@ priv fn infer_drum(mut drums: DrumImport, mut s: ms_score.Score, d: Document, no
     set_drum_pitch(mut s.notes[row], pitch)
 }
 
+priv fn written_line(s: ms_score.Score, hit: DrumHit) -> i32 {
+    display_clef(s, hit.note).step_at(0) - 7 - hit.step - drum_offset(s.staff_type(s.staff_of(hit.note), ms_score.FRACTION_ZERO).lines)
+}
+
 priv fn finish_drums(mut drums: DrumImport, mut s: ms_score.Score, part: u64) {
-    if drums.last.is_empty() { drums.kit = std.mem.replace(mut drums.template, ms_score.Drumset {}) }
+    if !drums.named { drums.kit = std.mem.replace(mut drums.template, ms_score.Drumset {}) }
     if drums.kit.drums.is_empty() { return }
-    for pitch in 0..drums.last.len() {
-        let (id, step, dir) = drums.last[pitch]
-        if !id.ok() { continue }
-        let lines = s.staff_type(s.staff_of(id), ms_score.FRACTION_ZERO).lines
-        let line = display_clef(s, id).step_at(0) - 7 - step - drum_offset(lines)
-        drums.kit.drums[pitch].head = s.note(id).head
-        drums.kit.drums[pitch].line = line
-        drums.kit.drums[pitch].stem = if dir is .Auto { drum_stem(line) } else { dir }
+    // The last note of each pitch says how the kit writes it.
+    let lines: Vec<i32> = [written_line(s, hit) for hit in drums.hits]
+    for i in 0..lines.len() {
+        let hit = drums.hits[i]
+        let pitch = s.note(hit.note).pitch.to_u64()
+        drums.kit.drums[pitch].head = s.note(hit.note).head
+        drums.kit.drums[pitch].line = lines[i]
+        drums.kit.drums[pitch].stem = if hit.stem is .Auto { drum_stem(lines[i]) } else { hit.stem }
+    }
+    // A kit has one line for each pitch, but a file can write one drum in several places, or give several drums one MIDI
+    // number. A note written elsewhere stays there, and sounds as the file says.
+    for i in 0..lines.len() {
+        let note = drums.hits[i].note
+        if drums.kit.drums[s.note(note).pitch.to_u64()].line == lines[i] { continue }
+        s.put(note, .Fixed, .Bool(true))
+        s.put(note, .FixedLine, .Int(lines[i]))
     }
     s.parts[part].instruments[0].value.drumset = .Some(std.mem.replace(mut drums.kit, ms_score.Drumset {}))
     // A later occurrence can change an earlier note's head and line. Only
@@ -172,6 +191,31 @@ test "slash-2: the last named drum head applies to earlier notes of that pitch" 
     let note = "<note><unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched><duration>1</duration><instrument id='s'/><type>quarter</type>"
     let s = decode("<score-partwise><part-list>$part</part-list><part id='p'><measure><attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>$note<notehead>slash</notehead></note>$note</note></measure></part></score-partwise>")?
     assert s.notes[0].head is .HeadNormal && s.notes[1].head is .HeadNormal
+}
+
+test "drums that share a MIDI number, and a drum written in two places, keep their lines and their sound" {
+    let drum = "<score-instrument id='a'><instrument-name>Snare A</instrument-name></score-instrument><midi-instrument id='a'><midi-unpitched>39</midi-unpitched></midi-instrument>"
+    let define = "$drum${drum.replace("'a'", "'b'").replace("Snare A", "Snare B")}"
+    let note = "<note><unpitched><display-step>C</display-step><display-octave>5</display-octave></unpitched><duration>1</duration><instrument id='a'/><type>quarter</type><notehead>x</notehead></note>"
+    let low = note.replace(">C<", ">F<").replace(">5<", ">4<").replace(">x<", ">normal<")
+    for id in ["a", "b"] {
+        let second = low.replace("'a'", "'$id'")
+        let s = decode("<score-partwise><part-list><score-part id='p'><part-name>Drumset</part-name>$define</score-part></part-list><part id='p'><measure><attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>$note$second$second</measure></part></score-partwise>")?
+        let native = ms_mscx.read_mscx(ms_mscx.write_mscx(s))?
+        let back = decode(std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?)?
+        for t in [s, native, back] {
+            let inst = t.instrument(0, ms_score.FRACTION_ZERO)
+            let ids: Vec<ms_score.ItemId> = []
+            let seg = t.first_segment(t.first_measure(), ms_score.SEG_CHORD_REST)
+            while seg.ok() {
+                if t.el(seg, 0).ok() && t.kind(t.el(seg, 0)) is .Chord { ids.push(t.first_child(t.el(seg, 0))) }
+                seg = t.next_segment(seg, ms_score.SEG_CHORD_REST)
+            }
+            assert [t.note(n).pitch for n in ids] == [38, 38, 38]
+            assert [t.percussion_line(n, inst) for n in ids] == [3, 7, 7]
+            assert t.note(ids[0]).head is .HeadCross && t.note(ids[1]).head is .HeadNormal
+        }
+    }
 }
 
 test "testInferredPercStemDir: match by tick and voice and keep the new kit mapping" {
