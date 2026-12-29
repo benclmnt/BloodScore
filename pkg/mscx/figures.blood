@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace ms_mscx
 
-// Each line is an item, with five independent bracket positions. It lives
-// on the same track as the annotation but doesn't get an eid on write.
+// Each line is an engraving item, with five independent bracket positions.
+// It starts on the annotation's current track, before reading its own fields.
 priv fn read_figure(mut r: Reader, mut s: ms_score.Score, parent: ms_score.ItemId) fails { Error } {
     let id = s.create(.FiguredBassItem, s.track(parent))
+    s.add(parent, id)
     let f = ms_score.FiguredBassItem {}
     while r.child()? {
         let tag = r.name()
@@ -17,12 +18,11 @@ priv fn read_figure(mut r: Reader, mut s: ms_score.Score, parent: ms_score.ItemI
             "digit" => f.digit = r.number()?,
             "suffix" => f.suffix = ms_score.FiguredBassModifier.from_int(r.number()?) ?? .None,
             "continuationLine" => f.cont_line = ms_score.FiguredBassContLine.from_int(r.number()?) ?? .None,
-            _ => item_property(mut r, mut s, id, tag)?,
+            _ => read_base_item(mut r, mut s, id, tag)?,
         }
     }
     let at = s.at(id)
     s.figured_bass_items[at] = f
-    s.add(parent, id)
 }
 
 priv fn has_figures(s: ms_score.Score, id: ms_score.ItemId) -> bool {
@@ -42,10 +42,68 @@ priv fn write_figures(mut w: Writer, s: ms_score.Score, parent: ms_score.ItemId)
             if f.digit != -1 { w.number("digit", f.digit) }
             if f.suffix != .None { w.number("suffix", f.suffix.to_int()) }
             if f.cont_line != .None { w.number("continuationLine", f.cont_line.to_int()) }
+            // TRead reads item properties that TWrite omits. Keep them
+            // on the row, not on the entire stack of figures.
+            if w.complete_lines() {
+                write_item_props(mut w, s, id, true)
+                write_override(mut w, s, id, .SizeSpatiumDependent)
+                write_override(mut w, s, id, .MinDistance)
+            }
             w.end()
         }
         id = s.next(id)
     }
+}
+
+test "TRead(FiguredBassItem): linked rows retain their own appearance and position on native saves" {
+    let staves = "<Part><Staff><eid>B_B</eid></Staff><Staff><linkedTo>B_B</linkedTo></Staff><Instrument/></Part>"
+    let start = "<Measure><voice><FiguredBass><FiguredBassItem><digit>6</digit>"
+    let end = "</FiguredBassItem></FiguredBass><Rest><durationType>measure</durationType></Rest></voice></Measure></Staff>"
+    let first = "<Staff id='1'>$start<eid>G_G</eid>$end"
+    let props = "<offset x='3' y='1'/><minDistance>2</minDistance><visible>0</visible><color r='55' g='66' b='77' a='255'/>"
+    let second = "<Staff id='2'>$start<eid>H_H</eid><linkedTo>G_G</linkedTo><positionLinkedToMaster>0</positionLinkedToMaster>$props$end"
+    let s = read_mscx("<museScore version='4.70'><Score>$staves$first$second</Score></museScore>")?
+    let diagnostic = std.text.from_utf8(write_mscx(s))?
+    assert !diagnostic.contains("<eid>H_H</eid>") && !diagnostic.contains("<offset ")
+    let snapshot = write_test_document(ms_score.Doc.new(s.clone()), true, [], true)?
+    for data in [snapshot, save_score(mut s, SaveMode { seed: .Some(41) })] {
+        let back = read_mscx(data)?
+        let seg = back.first_segment(back.first_measure(), ms_score.SEG_CHORD_REST)
+        let bass = back.child(seg, .FiguredBass)
+        let a = back.child(bass, .FiguredBassItem)
+        let b = back.child(back.next(bass), .FiguredBassItem)
+        assert back.item(a).link != 0 && back.item(a).link == back.item(b).link
+        assert eid_text(eid_of(back, b)) == "H_H" && !back.get_bool(b, .PositionLinkedToMaster)
+        assert back.is_visible(a) && !back.is_visible(b) && back.get_point(b, .Offset) == ms_geom.Point { x: 3.0, y: 1.0 }
+        assert back.get(b, .MinDistance) == .Sp(2.0) && back.get(b, .Color) == .Color(.{ rgba: 0x37424dff })
+    }
+}
+
+test "a figured bass track change affects only the following rows" {
+    let six = "<FiguredBassItem><digit>6</digit><voice>2</voice></FiguredBassItem>"
+    let four = "<FiguredBassItem><digit>4</digit></FiguredBassItem>"
+    let bass = "<FiguredBass>$six<track>1</track>$four</FiguredBass>"
+    let s = read_mscx("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>$bass<Rest/></voice></Measure></Staff></Score></museScore>")?
+    let copy = read_mscx(save_score(mut s, SaveMode { seed: .Some(41) }))?
+    for score in [move s, move copy] {
+        let seg = score.first_segment(score.first_measure(), ms_score.SEG_CHORD_REST)
+        let id = score.child(seg, .FiguredBass)
+        let row = score.child(id, .FiguredBassItem)
+        assert score.track(id) == 1 && score.track(row) == 2 && score.track(score.next(row)) == 1
+    }
+}
+
+test "unparsed figured bass reports an empty selection without words or layout" {
+    let bar = "<Measure><voice><FiguredBass><size>17</size></FiguredBass><Rest><durationType>measure</durationType></Rest></voice></Measure>"
+    let words = bar.replace("</FiguredBass>", "<text>?</text></FiguredBass>")
+    let style = "<Style><createMultiMeasureRests>1</createMultiMeasureRests></Style>"
+    let s = read_mscx("<museScore version='4.70'><Score>$style<Part><Staff/></Part><Staff>$bar$words</Staff></Score></museScore>")?
+    let last: u32 = 0
+    update_mmrests(mut s, [(s.measures[0], s.measures[1])], mut last)
+    let diagnostic = std.text.from_utf8(write_mscx(s))?
+    assert diagnostic.contains("<text/>") && diagnostic.contains("<text>?</text>") && !diagnostic.contains("<size>17</size>")
+    let saved = std.text.from_utf8(save_score(mut s, SaveMode { seed: .Some(7) }))?
+    assert saved.split("<size>17</size>").len() == 3
 }
 
 test "TRead(FiguredBass): parsed figures replace the words but not their formatting" {
