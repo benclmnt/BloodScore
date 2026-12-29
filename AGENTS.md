@@ -46,6 +46,17 @@ any score, Beethoven 9/IV included, open in well under half a second.
   file. Where MuseScore's structure invites a class of bugs, design it away instead of porting it. For example, a mark that a
   view doesn't show is hidden there, never deleted (#409: store the music once, with linked staves and parts as views). Rewrite
   MuseScore's code freely; only the observable result has to match, within the departures rule below.
+  Rewriting also lets more of the code be MIT: a file written from our own design and from MuseScore's observable behaviour
+  (files, output, documented formats), not by translating its C++, is ours (`SPDX-License-Identifier: MIT`). Translated
+  logic and ported MuseScore tests stay GPL-3.0-only. When you replace translated code with your own design, change the
+  header, and say in the commit that the new code wasn't translated from MuseScore.
+- **Parse, don't validate; parse once, at the edges (user: very important).** Every input is turned into typed values that can
+  only hold valid states, exactly once, where it enters: file readers (`.mscx`, MusicXML, MIDI, ...), the CLI, the clipboard,
+  MIDI in, UI events, edit scripts. Past that edge, code takes the parsed types and never re-checks, re-parses strings or carries
+  "maybe invalid" states. Make invalid states unrepresentable (enums over strings and flags, ids that can't dangle, durations
+  and pitches as their own types). Anything an edge can't parse into the model faithfully is refused there with a plain
+  message, never half-read or "fixed" later (see the data rule). Writers serialize from the model, so we never write a file we
+  couldn't parse back.
 - **DRY.** Keep one definition per fact. Model types live in `ms_score`; move shared helpers to the lowest package that
   needs them. Generate tables (style defaults, SMuFL names, instruments) from reference data rather than typing them.
 - **Fix forward.** Do not add compatibility shims, deprecated aliases or deprecated flags; update callers. Reading old
