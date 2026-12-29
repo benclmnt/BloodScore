@@ -265,6 +265,12 @@ two padding settings, live and after MSCZ reopen. Only the height should
 grow when the new row is narrower. The ordinary run checks the circular
 frames, which need room for the taller stack in both directions.
 
+Run `EDITTEST_VERSE_COLUMNS=1 blood test --frozen --dev app/edittest/verse_columns_tests.blood`
+to measure verse numbers and words in the painted text runs before
+and after MSCZ reopen. The second verse starts with an opening quote.
+The ordinary run covers unquoted words, styled two-digit numbers,
+nonbreaking spaces and a hidden verse above and below the staff.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose
