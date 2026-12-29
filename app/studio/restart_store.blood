@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+/// Studio owns these records in its private settings directory. The
+/// installer sees only the transaction and the number of projects.
+namespace studio
+
+struct SessionFile {
+    directory: str
+    binding: [u8; 32]
+}
+
+priv fn SessionFile.path(f: SessionFile, retry: bool) -> str {
+    let action = if retry { "locate" } else { "restart" }
+    std.path.join(f.directory, "$action-${std.enc.hex_32(f.binding)}")
+}
+
+priv fn SessionFile.storage(f: SessionFile) needs { std.sys.Fs } fails { RestartError, std.sys.IoError } {
+    let dir = std.sys.Fs.lstat(f.directory)?
+    if dir.kind != .Dir || !(std.os.target() is .Windows) && dir.mode & 0o077 != 0 { fail .InvalidRecord }
+}
+
+fn SessionFile.read_record(f: SessionFile, retry: bool) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { RestartError, std.sys.IoError } {
+    f.storage()?
+    let path = f.path(retry)
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind != .File || st.nlink != 1 || !(std.os.target() is .Windows) && st.mode & 0o077 != 0 { fail .InvalidRecord }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, SESSION_LIMIT)?
+    if std.sys.Fs.lstat(path)? != st { fail .InvalidRecord }
+    data
+}
+
+/// Publish without replacing a previous record or any unknown file. A
+/// link from the completed temporary file makes creation exclusive.
+fn SessionFile.store(f: SessionFile, saved: RestartSession, retry: bool = false)
+    needs { std.sys.Fs } fails { RestartError, std.sys.IoError } {
+    f.storage()?
+    let bytes = saved.encode_session(f.binding)
+    let _ = decode_session(bytes, f.binding)?
+    let path = f.path(retry)
+    publish_session(path, bytes)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.directory))?
+    if f.read_record(retry)?.view_of() != bytes.view_of() { fail .InvalidRecord }
+}
+
+priv fn publish_session(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    file.write_all(bytes) catch { e => { file.abort(); fail e } }
+    let (at, fd) = std.sys.AtomicFile.into_parts(move file)
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    let closed = try std.sys.Fs.close(move fd)
+    errdefer { let _ = try std.sys.Fs.remove_os(at) }
+    synced?
+    closed?
+    std.sys.Fs.link_os(at, std.path.OsPath.from_str(path))?
+    std.sys.Fs.remove_os(at)?
+}
+
+/// Neither a trial nor a failed fallback consumes anything. After
+/// confirmation only the unresolved projects survive for explicit retry.
+fn RestoredSession.acknowledge(result: RestoredSession)
+    needs { std.sys.Fs } fails { RestartError, std.sys.IoError } {
+    let f: view SessionFile = result.file
+    if std.crypto.sha256(f.read_record(false)?) != result.source { fail .InvalidRecord }
+    if !result.pending.projects.is_empty() {
+        if std.sys.Fs.exists(f.path(true))? {
+            if f.read_record(true)?.view_of() != result.pending.encode_session(f.binding).view_of() { fail .InvalidRecord }
+        } else {
+            f.store(result.pending, true)?
+        }
+    }
+    if std.crypto.sha256(f.read_record(false)?) != result.source { fail .InvalidRecord }
+    std.sys.Fs.remove(f.path(false))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.directory))?
+}

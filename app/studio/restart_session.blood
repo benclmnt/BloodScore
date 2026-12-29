@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: MIT
+/// A restart remembers saved projects. No document contents or commands
+/// travel in this record. A failed trial leaves it for the previous build.
+namespace studio
+
+struct SavedProject {
+    path: str
+    id: std.sys.FileId
+    digest: [u8; 32]
+    views: ProjectViews
+}
+
+struct RestartSession {
+    projects: Vec<SavedProject> = []
+    active: u64 = 0
+}
+
+@derive(Copy, Show)
+enum RestartError { NotReady, InvalidRecord, CannotReopen }
+
+/// Compare the complete project, including the companions of an unpacked
+/// MSCX, before closing anything. The user's verified Save As has already
+/// committed the final names of the project and each part at this point.
+fn App.snapshot_session(s: App) -> RestartSession needs { bscore.Machine } fails { RestartError } {
+    if s.update_work() is .Busy || s.writing.is_some() || s.dialog.is_some() { fail .NotReady }
+    let saved = RestartSession { active: if s.docs.is_empty() { 0 } else { s.active } }
+    for d in s.docs {
+        let views = d.project_views() ?? fail .NotReady
+        if !d.bad.is_empty() || !is_project(d.path) || !bscore.absolute_path(d.path) { fail .NotReady }
+        let id = bscore.file_id(d.path) ?? fail .NotReady
+        if saved.projects.any({ p => p.id == id }) { fail .NotReady }
+        let data = bscore.read_file(d.path) ?? fail .NotReady
+        if bscore.file_id(d.path) != .Some(id) || bscore.lost_in_file(d.editor.doc, d.path, data).stops([]) { fail .NotReady }
+        saved.projects.push(SavedProject { path: d.path.clone(), id, digest: std.crypto.sha256(data), views })
+    }
+    saved
+}
+
+struct RestoredSession {
+    file: SessionFile
+    source: [u8; 32]
+    pending: RestartSession = RestartSession {}
+    missing: Vec<(str, str)> = []
+}
+
+/// A changed file requires the musician's choice after confirmation. A
+/// reader failure on unchanged bytes instead fails the entire trial.
+/// Parse the very buffer we checked, never a second read of the path.
+priv fn SavedProject.unchanged(p: SavedProject) -> Option<Vec<u8>> needs { bscore.Machine } {
+    if bscore.file_id(p.path) != .Some(p.id) { return .None }
+    let data = bscore.read_file(p.path) ?? return .None
+    if bscore.file_id(p.path) != .Some(p.id) || std.crypto.sha256(data) != p.digest { return .None }
+    .Some(move data)
+}
+
+/// Only run in a fresh, read-only trial. Report one completed step for
+/// each project, even if the drive needs to be reconnected later.
+fn App.restore_session(mut s: App, file: SessionFile, progress: bool = false) -> RestoredSession
+    needs { bscore.Machine, std.tasks.Tasks } fails { RestartError, std.sys.IoError } {
+    if !s.docs.is_empty() || s.update_work() is .Busy { fail .NotReady }
+    let bytes = file.read_record(false)?
+    let saved = decode_session(bytes, file.binding)?
+    let result = RestoredSession { file: file.clone(), source: std.crypto.sha256(bytes) }
+    let front: u64 = 0
+    for i in 0..saved.projects.len() {
+        let p: view SavedProject = saved.projects[i]
+        if p.unchanged() is .Some(data) {
+            let opened = open_bytes(p.path, move data, Imports {}, .None) ?? fail .CannotReopen
+            if i == saved.active { front = s.docs.len() }
+            let missing = s.restore_views(p.path, move opened, p.views) ?? fail .CannotReopen
+            for folder in move missing { result.missing.push((p.path.clone(), move folder)) }
+        } else {
+            if i == saved.active { result.pending.active = result.pending.projects.len() }
+            result.pending.projects.push(p.to_owned())
+        }
+        if progress { update.Milestone.Score.report()? }
+    }
+    if !s.docs.is_empty() { s.show_doc(front) }
+    result
+}

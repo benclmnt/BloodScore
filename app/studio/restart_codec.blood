@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: MIT
+/// Version 1. Length-prefixed UTF-8, little-endian integers and exact
+/// double coordinates. Each record belongs to one installation switch.
+namespace studio
+
+priv const SESSION_HEADER: str = "BloodScore session 1\n"
+const SESSION_LIMIT: u64 = 4194304
+
+priv fn write_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_u64_le(name.len())
+    b.push_str(name)
+}
+
+priv fn read_name(mut r: std.bytes.Reader) -> str fails { RestartError } {
+    let n = r.u64_le() ?? fail .InvalidRecord
+    let raw = r.take(n) ?? fail .InvalidRecord
+    let name = std.text.from_utf8_slice(raw) ?? fail .InvalidRecord
+    if name.is_empty() || name.contains("\0") { fail .InvalidRecord }
+    name
+}
+
+priv fn write_point(mut b: std.bytes.Bytes, p: ms_geom.Point) {
+    b.push_u64_le(p.x.to_bits())
+    b.push_u64_le(p.y.to_bits())
+}
+
+priv fn read_point(mut r: std.bytes.Reader) -> ms_geom.Point fails { RestartError } {
+    let x = std.f64.from_bits(r.u64_le() ?? fail .InvalidRecord)
+    let y = std.f64.from_bits(r.u64_le() ?? fail .InvalidRecord)
+    if !(x.abs() <= 1.0e15 && y.abs() <= 1.0e15) { fail .InvalidRecord }
+    ms_geom.Point { x, y }
+}
+
+priv fn write_view(mut b: std.bytes.Bytes, saved: Option<ReadingPosition>) {
+    let .Some(v) = saved else { b.push_byte(0); return }
+    b.push_byte((zoom_ix(v.zoom) + 1).to_u8())
+    b.push_u64_le(v.scale.to_bits())
+    write_point(mut b, v.scroll)
+    let .Some(bar) = v.anchor else { b.push_byte(0); return }
+    b.push_byte(1)
+    b.push_u32_le(bar.tick.num.to_u32())
+    b.push_u32_le(bar.tick.den.to_u32())
+    write_point(mut b, bar.origin)
+}
+
+priv fn read_view(mut r: std.bytes.Reader) -> Option<ReadingPosition> fails { RestartError } {
+    let mode = (r.u8() ?? fail .InvalidRecord).to_u64()
+    if mode == 0 { return .None }
+    if mode > ZOOM_TYPES.len() { fail .InvalidRecord }
+    let scale = std.f64.from_bits(r.u64_le() ?? fail .InvalidRecord)
+    if !(scale > 0.0 && scale <= 1.0) { fail .InvalidRecord }
+    let scroll = read_point(mut r)?
+    let anchor: Option<BarPosition> = .None
+    if (r.bool() ?? fail .InvalidRecord) {
+        let num = r.i32_le() ?? fail .InvalidRecord
+        let den = r.i32_le() ?? fail .InvalidRecord
+        if num < 0 || den <= 0 { fail .InvalidRecord }
+        anchor = .Some(BarPosition { tick: ms_score.Fraction.new(num, den), origin: read_point(mut r)? })
+    }
+    .Some(ReadingPosition { scroll, zoom: ZOOM_TYPES[mode - 1].1, scale, anchor })
+}
+
+fn RestartSession.encode_session(s: RestartSession, binding: [u8; 32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(SESSION_HEADER)
+    b.push_bytes(binding)
+    b.push_u64_le(s.projects.len())
+    b.push_u64_le(s.active)
+    for p in s.projects {
+        write_name(mut b, p.path)
+        b.push_u64_le(p.id.dev)
+        b.push_u64_le(p.id.low)
+        b.push_u64_le(p.id.high)
+        b.push_bytes(p.digest)
+        write_view(mut b, p.views.score)
+        b.push_u64_le(p.views.parts.len())
+        for part in p.views.parts {
+            write_name(mut b, part.folder)
+            b.push_byte(if p.views.front is .Some(name) && name == part.folder { 1 } else { 0 })
+            write_view(mut b, part.position)
+        }
+    }
+    let sum = std.crypto.sha256(b)
+    b.push_bytes(sum)
+    b
+}
+
+priv fn read_project_views(mut r: std.bytes.Reader) -> ProjectViews fails { RestartError } {
+    let views = ProjectViews { score: read_view(mut r)? }
+    let n = r.u64_le() ?? fail .InvalidRecord
+    let folders: Set<str> = Set.new()
+    for _ in 0..n {
+        let folder = read_name(mut r)?
+        if folders.contains(folder) { fail .InvalidRecord }
+        folders.insert(folder.clone())
+        if (r.bool() ?? fail .InvalidRecord) {
+            if views.front.is_some() { fail .InvalidRecord }
+            views.front = .Some(folder.clone())
+        }
+        views.parts.push(PartView { folder, position: read_view(mut r)? })
+    }
+    views
+}
+
+fn decode_session(bytes: [u8], binding: [u8; 32]) -> RestartSession fails { RestartError } {
+    if bytes.len() < 32 || bytes.len() > SESSION_LIMIT { fail .InvalidRecord }
+    let end = bytes.len() - 32
+    let body = bytes[..end]
+    let sum = std.crypto.sha256(body)
+    if bytes[end..] != sum[0..32] { fail .InvalidRecord }
+    let r = std.bytes.Reader.new(body)
+    if (r.take(SESSION_HEADER.len()) ?? fail .InvalidRecord) != std.bytes.of_str(SESSION_HEADER) { fail .InvalidRecord }
+    if (r.take(32) ?? fail .InvalidRecord) != binding[0..32] { fail .InvalidRecord }
+    let n = r.u64_le() ?? fail .InvalidRecord
+    let active = r.u64_le() ?? fail .InvalidRecord
+    if active >= std.num.max(1, n) { fail .InvalidRecord }
+    let saved = RestartSession { active }
+    let paths: Set<str> = Set.new()
+    for _ in 0..n {
+        let path = read_name(mut r)?
+        if !bscore.absolute_path(path) || !is_project(path) || paths.contains(path) { fail .InvalidRecord }
+        paths.insert(path.clone())
+        let dev = r.u64_le() ?? fail .InvalidRecord
+        let low = r.u64_le() ?? fail .InvalidRecord
+        let high = r.u64_le() ?? fail .InvalidRecord
+        let id = std.sys.FileId { dev, low, high }
+        if saved.projects.any({ p => p.id == id }) { fail .InvalidRecord }
+        let digest = [0u8; 32]
+        for i in 0..32 { digest[i] = r.u8() ?? fail .InvalidRecord }
+        saved.projects.push(SavedProject { path, id, digest, views: read_project_views(mut r)? })
+    }
+    if !r.is_empty() { fail .InvalidRecord }
+    saved
+}

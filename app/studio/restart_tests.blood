@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+namespace studio
+
+priv fn session_project(mut s: App, dir: str, name: str, parts: bool = false)
+    needs { bscore.Machine, std.tasks.Tasks } fails { bscore.Failure } {
+    let path = std.path.join(dir, name)
+    let _ = s.add_doc("", name, NewScore { instruments: ["flute", "violoncello"], measures: 4 }.build())
+    if parts {
+        do_it(mut s, "parts")
+        s.on(.Parts { msg: .Open { all: true } })
+    }
+    let ix = s.active
+    assert save(mut s.docs[ix], path)? is .Written { .. }
+    s.saved(ix, path, .SaveAs)
+    s.lay_out(ix)
+}
+
+test "restart session reopens every saved tab once from disk and keeps the record until acknowledgement" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart")?
+        defer dir.close_quiet()
+        let s = App { bindings: default_bindings() }
+        s.on(.Resized { info: ui.WindowInfo { w: 1400.0, h: 900.0, scale: 2.0, focused: true } })
+        session_project(mut s, dir.path(), "Étude.mscz", true)?
+        session_project(mut s, dir.path(), "Other.mscz")?
+        s.show_tab(1)
+        s.lay_out(0)
+        s.docs[0].view.set_percent(175, 0.0, 0.0)
+        let saved = s.snapshot_session()?
+        assert saved.projects.len() == 2 && saved.active == 0
+        let file = SessionFile { directory: dir.path().clone(), binding: [7u8; 32] }
+        file.store(saved)?
+        let again: Option<()> = try file.store(saved)
+        assert again.is_none()
+        let data = saved.encode_session(file.binding)
+        assert (try decode_session(data, [8u8; 32])).is_err()
+        for i in 0..data.len() { assert (try decode_session(data.view_of()[..i], file.binding)).is_err() }
+        for _ in 0..2 {
+            let t = App { win: s.win, recent: ["Another score"] }
+            let restored = t.restore_session(file)?
+            assert restored.pending.projects.is_empty() && restored.missing.is_empty()
+            assert !t.unstored && t.recent == ["Another score"]
+            assert t.docs.len() == 2 && t.tab_count() == 4 && t.tab_ix() == 1
+            t.lay_out(0)
+            assert t.docs[0].view.percent() == 175
+            assert !t.docs[0].dirty() && !t.docs[1].dirty() && !t.play.playing
+        }
+        let u = App { win: s.win }
+        let final = u.restore_session(file)?
+        final.acknowledge()?
+        let retry: Option<std.bytes.Bytes> = try file.read_record(true)
+        assert retry.is_none()
+        let consumed: Option<std.bytes.Bytes> = try file.read_record(false)
+        assert consumed.is_none()
+    }
+}
+
+test "restart session defers moved, replaced and edited files while restoring unchanged projects" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart")?
+        defer dir.close_quiet()
+        let s = App {}
+        for name in ["Gone.mscz", "Edited.mscz", "Same.mscz", "Here.mscz", "Front.mscz"] {
+            session_project(mut s, dir.path(), name)?
+        }
+        let file = SessionFile { directory: dir.path().clone(), binding: [3u8; 32] }
+        let saved = s.snapshot_session()?
+        file.store(saved)?
+        let gone = s.docs[0].path.clone()
+        std.sys.Fs.rename(gone, "$gone-away")?
+        let edited = s.docs[1].path.clone()
+        std.sys.Fs.write(edited, b"new work")?
+        let same = s.docs[2].path.clone()
+        std.sys.Fs.write_atomic(same, std.sys.Fs.read(same)?)?
+        let t = App {}
+        let restored = t.restore_session(file)?
+        assert t.docs.len() == 2 && t.active == 1 && t.docs[0].path == s.docs[3].path
+        assert restored.pending.projects.len() == 3
+        restored.acknowledge()?
+        let consumed: Option<std.bytes.Bytes> = try file.read_record(false)
+        assert consumed.is_none()
+        let pending = decode_session(file.read_record(true)?, file.binding)?
+        assert pending.projects.len() == 3 && pending.projects[2].path == same
+        assert std.sys.Fs.read(edited)? == b"new work"
+        assert (try s.snapshot_session()).is_err()
+    }
+}
+
+test "restart session refuses dirty work and fails a trial on an unchanged unreadable score" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart")?
+        defer dir.close_quiet()
+        let s = App {}
+        let home = s.snapshot_session()?
+        assert home.projects.is_empty()
+        session_project(mut s, dir.path(), "A.mscz")?
+        let saved = s.snapshot_session()?
+        s.docs[0].touched = true
+        assert (try s.snapshot_session()).is_err()
+        // Simulate an older version that understood a different file.
+        let path = s.docs[0].path.clone()
+        std.sys.Fs.write(path, b"unsupported")?
+        saved.projects[0].digest = std.crypto.sha256(b"unsupported")
+        saved.projects[0].id = bscore.file_id(path) ?? fail RestartError.NotReady
+        let file = SessionFile { directory: dir.path().clone(), binding: [9u8; 32] }
+        file.store(saved)?
+        let t = App {}
+        let rejected = try { let _ = t.restore_session(file)?; false } catch { RestartError.CannotReopen => true, e => fail e }
+        assert file.read_record(false)?.view_of() == saved.encode_session(file.binding).view_of()
+        assert rejected
+        assert t.docs.is_empty() && std.sys.Fs.read(path)? == b"unsupported"
+    }
+}
+
+test "restart session acknowledgement cannot consume a replaced record" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart")?
+        defer dir.close_quiet()
+        let file = SessionFile { directory: dir.path().clone(), binding: [5u8; 32] }
+        let s = App {}
+        file.store(s.snapshot_session()?)?
+        let t = App {}
+        let result = t.restore_session(file)?
+        assert t.docs.is_empty() && t.page == .Home
+        let path = std.path.join(dir.path(), "restart-${std.enc.hex_32(file.binding)}")
+        std.sys.Fs.write(path, b"unrecognized")?
+        let accepted: Option<()> = try result.acknowledge()
+        assert accepted.is_none() && std.sys.Fs.read(path)? == b"unrecognized"
+    }
+}
