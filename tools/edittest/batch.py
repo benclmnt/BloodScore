@@ -323,6 +323,11 @@ def edits(opts, deadline, reports, midi=None):
     args = [str(opts.seed), str(opts.count)]
     if opts.about:
         args += ["--about", opts.about]
+    if opts.about == "voices" and not opts.scores:
+        data = REF / "src/src/importexport/tabledit/tests/data"
+        marked = [HERE / "regress/linked-lyrics.mscx", data / "fingerings_1.mscx",
+                  data / "chord_C_D.mscx", data / "dynamic.mscx", data / "tie_1.mscx"]
+        args += ["--marked", str(len(marked)), *marked]
     return watch([*args, *paths], deadline, opts.step, reports, midi=midi / "seed" if midi else None)
 
 
