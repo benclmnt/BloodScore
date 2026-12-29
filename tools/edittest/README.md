@@ -207,6 +207,11 @@ Vary the diagram, slash bass and added degree. Check both beats against
 the intended chord on import and after MSCX and MSCZ reopen. Compare the
 two MusicXML harmony elements at each step.
 
+Run `--about suffix 0 8` on a seed score to compare the start of MI
+and MA after a single or double sharp or flat. The gap starts at the
+end of the sign's advance. Even cases use Standard, odd cases Jazz.
+Check both pairs again after MSCZ reopen.
+
 Run `--about heads 0 12` to set each pitch-name and solfège scheme
 on a staff and then on individual notes in a separate run. Respell
 two notes with double signs and inspect the foreground glyph and
