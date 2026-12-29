@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+/// Check the anchors themselves in both views. Item numbers and the order of
+/// allocation may change on reopen, and two views can agree on a wrong edit.
+priv fn attachment_history(mut e: Editor, before: str, mode: ms_mscx.SaveMode, check: (ms_score.Score, bool) -> ()) fails { ms_mscx.Error } {
+    assert e.doc.scores.len() == 2
+    let after = dump_doc(e.doc)
+    for s in e.doc.scores { check(s, true) }
+    e.undo()
+    assert dump_doc(e.doc) == before
+    for s in e.doc.scores { check(s, false) }
+    e.redo()
+    assert dump_doc(e.doc) == after
+    for s in e.doc.scores { check(s, true) }
+
+    let path = "attachments.mscz"
+    let bytes = ms_mscx.write_doc(ms_mscx.Container.new(path), e.doc, mode)?
+    let back = ms_score.Doc.new(ms_mscx.load(path, bytes, false)?)
+    ms_mscx.load_excerpts(path, bytes, ms_mscx.LoadOptions {}, mut back)?
+    assert back.scores.len() == 2
+    for s in back.scores { check(s, true) }
+}
+
+priv fn add_part_view(mut e: Editor, cur: u64) {
+    e.run("part") { mut e => let _ = e.add_excerpt("Part", [0]) }
+    e.show(View { cur })
+}
+
+/// Only count live children. A detached copy in the undo history is not an attachment.
+priv fn attached(s: ms_score.Score, kind: ms_score.ElementType) -> Vec<ms_score.ItemId> {
+    let all: Vec<ms_score.ItemId> = []
+    for i in 1..s.items.len() {
+        let id = ms_score.ItemId.of(i)
+        if s.kind(id) == kind && alive_in(s, id) {
+            assert s.track(id) == s.track(s.parent(id))
+            all.push(id)
+        }
+    }
+    all
+}
+
+test "a whole chord takes its lyric and its note takes its fingering on both linked staves" {
+    let mode = provide { std.sys.Host } { ms_mscx.SaveMode.new(false)? }
+    for cur in 0u64..2 {
+        let e = Editor.new(ms_score.Doc.new(ms_mscx.read_mscx(linked_marks(false))?))
+        add_part_view(mut e, cur)
+        let before = dump_doc(e.doc)
+        e.select_range(quarter(0), quarter(2), 0, 2)
+        assert run_edit(mut e, "voice-3")
+        attachment_history(mut e, before, mode) { s, changed =>
+            assert s.staves.len() == 2
+            let lyrics = attached(s, .Lyrics)
+            let fingers = attached(s, .Fingering)
+            assert lyrics.len() == 2 && fingers.len() == 2
+            for staff in 0..s.staves.len() {
+                let track = staff * ms_score.VOICES + if changed { 2 } else { 0 }
+                let chord = cr_at(s, quarter(0), track)
+                let notes = notes_of(s, chord)
+                assert notes.len() == 1 && s.note(notes[0]).pitch == 60
+                assert lyrics.any { x => s.parent(x) == chord && s.get_str(x, .Text) == "la" }
+                assert fingers.any { x => s.parent(x) == notes[0] && s.get_str(x, .Text) == "1" }
+            }
+        }?
+    }
+}
+
+test "a split and a merge keep each fingering on its own pitch across linked staves" {
+    let mode = provide { std.sys.Host } { ms_mscx.SaveMode.new(false)? }
+    let low = "<Note><pitch>60</pitch><tpc>14</tpc><Fingering><text>1</text></Fingering></Note>"
+    let high = "<Note><pitch>64</pitch><tpc>18</tpc><Fingering><text>3</text></Fingering></Note>"
+    let start = "<voice><Chord><durationType>whole</durationType>"
+    let end = "</Chord></voice>"
+    for merge in [false, true] {
+        let mark = "<Articulation><subtype>articStaccatoAbove</subtype></Articulation>"
+        let voices = if merge { "$start$low$mark$end$start$high$end" } else { "$start$low$high$mark$end" }
+        let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument id='piano'/></Part><Staff id='1'><Measure>$voices</Measure></Staff></Score></museScore>"
+        for cur in 0u64..2 {
+            let e = Editor.new(ms_score.Doc.new(ms_mscx.read_mscx(xml)?))
+            e.run("link") { mut e => e.add_linked_staff(0, ms_score.Staff {}) }
+            add_part_view(mut e, cur)
+            let before = dump_doc(e.doc)
+            if merge {
+                e.select_range(quarter(0), ONE, 0, 1)
+            } else {
+                let chord = cr_at(e.s(), quarter(0), ms_score.VOICES)
+                e.select(notes_of(e.s(), chord)[1])
+            }
+            assert run_edit(mut e, "voice-4")
+            attachment_history(mut e, before, mode) { s, changed =>
+                assert s.staves.len() == 2
+                let fingers = attached(s, .Fingering)
+                let dots = attached(s, .Articulation)
+                assert fingers.len() == 4 && dots.len() == 2
+                for staff in 0..s.staves.len() {
+                    let base = staff * ms_score.VOICES
+                    let bass = base + if merge && changed { 3 } else { 0 }
+                    let top = base + if changed { 3 } else if merge { 1 } else { 0 }
+                    // The dot belongs to the chord. Splitting off E leaves it on C.
+                    let owner = cr_at(s, quarter(0), bass)
+                    assert dots.any { dot => s.parent(dot) == owner && s.sym(dot) is .ArticStaccatoAbove }
+                    for (track, pitch, digit) in [(bass, 60i32, "1"), (top, 64, "3")] {
+                        let chord = cr_at(s, quarter(0), track)
+                        let notes = notes_of(s, chord)
+                        assert notes.len() == if bass == top { 2u64 } else { 1 }
+                        assert notes.any { n => s.note(n).pitch == pitch && fingers.any({ x => s.parent(x) == n && s.get_str(x, .Text) == digit }) }
+                    }
+                }
+            }?
+        }
+    }
+}
+
+/// Resolve both ends against the music, including the stored tracks used to
+/// write the connectors. An incoming line and an outgoing one can move separately.
+priv fn check_slurs(s: ms_score.Score, ends: Vec<(ms_score.ItemId, ms_score.ItemId)>) {
+    let slurs = [id for id in s.spanners if s.kind(id) is .Slur && s.alive(id)]
+    assert slurs.len() == ends.len()
+    for (a, b) in ends {
+        assert a.ok() && b.ok() && alive_in(s, a) && alive_in(s, b)
+        let matches = [id for id in slurs if s.spanner(id).start == a && s.spanner(id).end == b]
+        assert matches.len() == 1
+        let id = matches[0]
+        assert s.track(id) == s.track(a) && s.spanner(id).track2.to_u64() == s.track(b)
+    }
+}
+
+test "moving either end of a slur to another voice keeps the other end on its own staff" {
+    let mode = provide { std.sys.Host } { ms_mscx.SaveMode.new(false)? }
+    for cur in 0u64..2 {
+        for across in [false, true] {
+            for first in [false, true] {
+                let e = tune()
+                let end = if across { ms_score.VOICES } else { 0 }
+                e.run("slur") { mut e =>
+                    if across { put(mut e, quarter(2), end, 55, quarter(1)) }
+                    let _ = e.add_slur(.Slur, cr_at(e.s(), quarter(0), 0), cr_at(e.s(), quarter(2), end))
+                }
+                add_part_view(mut e, cur)
+                let before = dump_doc(e.doc)
+                let chord = if first { cr_at(e.s(), quarter(0), 0) } else { cr_at(e.s(), quarter(2), end) }
+                e.select(face_of(e.s(), chord))
+                assert run_edit(mut e, "voice-2")
+                attachment_history(mut e, before, mode) { s, changed =>
+                    let start = if changed && first { 1u64 } else { 0 }
+                    let stop = if changed && !first { end + 1 } else { end }
+                    check_slurs(s, [(cr_at(s, quarter(0), start), cr_at(s, quarter(2), stop))])
+                }?
+            }
+        }
+    }
+}
+
+test "a longer chord keeps the slurs between its graces and out to a later beat" {
+    let mode = provide { std.sys.Host } { ms_mscx.SaveMode.new(false)? }
+    for cur in 0u64..2 {
+        let e = tune()
+        for code in ["grace16", "grace16after"] {
+            e.select(face_of(e.s(), cr_at(e.s(), quarter(0), 0)))
+            assert run_edit(mut e, code)
+        }
+        let anchor = cr_at(e.s(), quarter(0), 0)
+        let start = e.s().graces(anchor, false)[0]
+        let stop = e.s().graces(anchor, true)[0]
+        e.run("slurs") { mut e =>
+            let _ = e.add_slur(.Slur, start, stop)
+            let _ = e.add_slur(.Slur, start, cr_at(e.s(), quarter(3), 0))
+        }
+        add_part_view(mut e, cur)
+        let before = dump_doc(e.doc)
+        e.select(face_of(e.s(), cr_at(e.s(), quarter(0), 0)))
+        assert run_edit(mut e, "pad-note-2")
+        attachment_history(mut e, before, mode) { s, changed =>
+            let chord = cr_at(s, quarter(0), 0)
+            assert s.chord_rest(chord).ticks == quarter(if changed { 2 } else { 1 })
+            let leading = s.graces(chord, false)
+            let trailing = s.graces(chord, true)
+            assert leading.len() == 1 && trailing.len() == 1
+            check_slurs(s, [(leading[0], trailing[0]), (leading[0], cr_at(s, quarter(3), 0))])
+        }?
+    }
+}
+
+test "overwriting a word ending leaves the same first syllable attached in both views" {
+    let mode = provide { std.sys.Host } { ms_mscx.SaveMode.new(false)? }
+    for cur in 0u64..2 {
+        let e = tune()
+        e.run("lyrics") { mut e =>
+            let a = e.add_lyrics(cr_at(e.s(), quarter(0), 0), 0, "sun")
+            let b = e.add_lyrics(cr_at(e.s(), quarter(1), 0), 0, "rise")
+            e.set(a, .Syllabic, .Int(ms_score.LyricsSyllabic.Begin.to_int()))
+            e.set(b, .Syllabic, .Int(ms_score.LyricsSyllabic.End.to_int()))
+        }
+        add_part_view(mut e, cur)
+        let before = dump_doc(e.doc)
+        e.select(face_of(e.s(), cr_at(e.s(), quarter(1), 0)))
+        assert run_edit(mut e, "quintuplet")
+        attachment_history(mut e, before, mode) { s, changed =>
+            let words = attached(s, .Lyrics)
+            assert words.len() == if changed { 1u64 } else { 2 }
+            let a = s.child(cr_at(s, quarter(0), 0), .Lyrics)
+            assert words.contains(a) && s.get_str(a, .Text) == "sun"
+            assert s.get_int(a, .Syllabic) == ms_score.LyricsSyllabic.Begin.to_int()
+            if !changed {
+                let b = s.child(cr_at(s, quarter(1), 0), .Lyrics)
+                assert words.contains(b) && s.get_str(b, .Text) == "rise"
+                assert s.get_int(b, .Syllabic) == ms_score.LyricsSyllabic.End.to_int()
+            }
+        }?
+    }
+}
+
+// The clipboard currently copies the clef but omits the instrument change itself (#197).
+test "pasting over an instrument change keeps its clef at the preceding barline in both views" {
+    let mode = provide { std.sys.Host } { ms_mscx.SaveMode.new(false)? }
+    let music = "<Chord><durationType>whole</durationType><Note><pitch>60</pitch><tpc>14</tpc></Note></Chord>"
+    let clef = "<Clef><concertClefType>PERC</concertClefType><transposingClefType>PERC</transposingClefType><forInstrumentChange>1</forInstrumentChange></Clef>"
+    let change = "<InstrumentChange><Instrument id='cymbal'><trackName>Cymbal</trackName></Instrument><init>1</init><text>Cymbal</text></InstrumentChange>"
+    let bars = "<Measure><voice>$music$clef</voice></Measure><Measure><voice>$change$music</voice></Measure>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument id='marimba-single'/></Part><Staff id='1'>$bars</Staff></Score></museScore>"
+    for cur in 0u64..2 {
+        let e = Editor.new(ms_score.Doc.new(ms_mscx.read_mscx(xml)?))
+        add_part_view(mut e, cur)
+        let before = dump_doc(e.doc)
+        e.select_range(quarter(0), e.s().end_tick(), 0, 1)
+        let clip = e.copy_selection()
+        e.select_measure(e.s().first_measure(), 0)
+        e.run("paste") { mut e => assert e.paste(clip, ONE) }
+        attachment_history(mut e, before, mode) { s, _ =>
+            let seg = s.find_segment(s.first_measure(), ms_score.SEG_CLEF, ONE)
+            assert seg.ok()
+            let id = s.el(seg, 0)
+            assert id.ok() && s.kind(id) is .Clef
+            let pair = s.clefs[s.at(id)]
+            assert pair.concert is .Perc && pair.transposing is .Perc && pair.for_instrument_change
+            assert s.track(id) == 0 && s.tick(id) == ONE
+        }?
+    }
+}
