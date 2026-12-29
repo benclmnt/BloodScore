@@ -305,7 +305,7 @@ Score each frozen draft against the original **after** the review and any retake
 pkg/angka/tests/proof.sh --photo key.angka corrected.angka
 ```
 
-On a complete draft this runs `--blanks` and `--unison` and withholds each affected bar, even for an exact guess. An arc across a barline withholds both bars. For example, `confirm arc tie 2:5 3:1` asks about the last digit of bar 2 and the first of bar 3. A blank lyric column in bar 2 won't cost that bar twice. Append any other uncertain bar numbers.
+On a complete draft this runs `--blanks` and `--unison` and withholds each affected bar, even for an exact guess. An ambiguous arc across a barline withholds both bars. The report also lists `key arc` for an ambiguous pair missing from the draft. For example, if you miss the tie in `| 1 2~ |` followed by `| 2 3 |`, the second bar starts with a new attack. Its digits match but it earns no credit. For example, `confirm arc tie 2:5 3:1` asks about the last digit of bar 2 and the first of bar 3. A blank lyric column in bar 2 won't cost that bar twice. Append any other uncertain bar numbers.
 
 To grade the **visible line ends** instead of the key's literal `Break` instructions, supply the `.systems` file from the original print, not a replay:
 

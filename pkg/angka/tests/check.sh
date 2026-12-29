@@ -538,6 +538,16 @@ grep -Fxq 'confirm arc tie 2:2 3:1' "$tmp/report"
 grep -Fxq 'confirm arc slur 4:1 4:2' "$tmp/report"
 grep -Fxq 'by bar ✓???✓' "$tmp/report"
 grep -Fq 'syllables by digit match in 4/4 bars with words' "$tmp/report"
+# A missed tie gives the next bar a new attack, even though the
+# written digits and words there are unchanged. Dropping the arc
+# must not score better than seeing it and asking the singer.
+if grep -q '^key arc' "$tmp/report"; then exit 1; fi
+printf 'do = c\n2 ketuk\n| 1 2~ |\n| 2 3 |\n| 4 5 |\n' > "$tmp/tied.angka"
+tr -d '~' < "$tmp/tied.angka" > "$tmp/untied.angka"
+if "$proof" --photo "$tmp/tied.angka" "$tmp/untied.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq 'key arc tie 1:2 2:1' "$tmp/report"
+grep -Fxq '  beat 2  <2~> vs <2>' "$tmp/report"
+grep -Fxq 'by bar ??✓' "$tmp/report"
 # A skip looks like a hold. Moving a rest shifts a syllable even
 # though the lyric row stays the same. Do not credit the silent bar.
 sed 's/gi _/gi */' "$tmp/photo.angka" > "$tmp/skip.angka"

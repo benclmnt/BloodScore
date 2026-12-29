@@ -309,6 +309,10 @@ if (( photo )); then
     # moves. Conversely a hold and a skip can look exactly alike.
     # Compare the printed syllables only when both charts exist.
     if (( !status )); then
+        # Missed arcs have no endpoints in the draft scan. In particular,
+        # a tie is written only on its first note but affects both bars.
+        "$0" --unison "$tmp/first.angka" > "$tmp/original.arcs"
+        reports+=(key_arcs=1 "$tmp/original.arcs" key_arcs=0)
         "$0" --syllables "$tmp/first.angka" > "$tmp/original.words"
         "$0" --syllables "$tmp/second.angka" > "$tmp/draft.words"
         reports+=(words=1 "$tmp/original.words" words=2 "$tmp/draft.words" words=0)
@@ -377,8 +381,9 @@ margin {
 !file {
     if ($1 == "tie" || $1 == "slur") {
         # Both ends need confirmation when an arc crosses a barline.
+        if (checked[$2,$3]++) next
         obscured[$2+0] = obscured[$3+0] = 1
-        print (status ? "key arc" : "confirm arc"), $0
+        print (status || key_arcs ? "key arc" : "confirm arc"), $0
     } else {
         obscured[$1] = 1
         print (status ? "key blanks in bar" : "confirm blanks in bar"), $0
