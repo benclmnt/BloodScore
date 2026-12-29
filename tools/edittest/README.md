@@ -31,6 +31,8 @@ The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
 `selection`, `mmrest`, `voices`, `swaps`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
+Prefix it with `EDITTEST_DETAILS=1` to see each new difference at the
+failing step, including duplicate counts, link numbers and both ends of lines.
 A report says whether a fresh read of the saved reproducer gave the same
 failure. Reduction tries shorter subsequences and removes blocks of measures
 with a bounded number of probes. On crashes the watchdog keeps the original
