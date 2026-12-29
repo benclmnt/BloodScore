@@ -130,9 +130,14 @@ one() {
   local s="$1" name rc ro co mrc=0; [ -f "$s" ] || { echo "FAIL $s (no such score)"; return; }
   [[ "$s" = /* ]] || s="$PWD/$s"   # absolute: drawdata stages it behind a symlink
   name="$(key "$s")"
-  # A known MuseScore defect (tools/known-defects.txt): skipped, or compared with the one leeway its entry names.
-  local why relax=""; why="$(defect "${name##*_}")"
-  if [ -n "$why" ]; then relax="${why%%$'\t'*}"; why="${why#*$'\t'}"; [ -n "$relax" ] || { echo "SKIP $name (MuseScore defect: $why)"; return; }; fi
+  # A known MuseScore defect (tools/known-defects.txt) that the user approved: skipped, or compared with the one leeway its
+  # entry names. One still pending is compared like any score, and its reason only explains the failure.
+  local why relax="" pending=""; why="$(defect "${name##*_}")"
+  if [ -n "$why" ]; then
+    [ "${why%%$'\t'*}" = approved ] || pending=1
+    why="${why#*$'\t'}"; relax="${why%%$'\t'*}"; why="${why#*$'\t'}"
+    [ -n "$relax$pending" ] || { echo "SKIP $name (MuseScore defect: $why)"; return; }
+  fi
   ro="$(outputs "$REF" "$name")"
   # Warm the shared cache. Rendering every page takes MuseScore long on big scores (goldberg's 119 PNG pages: 12 min), so
   # it gets 30 minutes for those; 5 for the rest, where only a hang (a corrupt file) runs that long.
@@ -184,14 +189,19 @@ one() {
       done <<< "$ro"
       [ $ok = 0 ] && [ -n "$relax" ] && relaxed "$relax" "$name" "$s" "$ro" && ok=3 ;;
   esac
+  case $ok$pending in 01) echo "FAIL $name (difference without the user's approval${relax:+, and more than its leeway $relax}: $why)"; return ;;
+    31) echo "FAIL $name (difference without the user's approval, $relax: $why)"; return ;; esac
   case $ok in 1) echo "PASS $name" ;; 2) echo "PASS $name (within $TOL)" ;; 3) echo "PASS $name (MuseScore defect, $relax: $why)" ;;
     *) echo "FAIL $name" ;; esac
 }
 
-# defect DIGEST: "LEEWAY<tab>REASON" if tools/known-defects.txt lists the score for this format (LEEWAY empty: skip it).
+# defect DIGEST: "DECISION<tab>LEEWAY<tab>REASON" if the list (tools/known-defects.txt) has the score for this format. DECISION is
+# approved only for exactly "approved (user, YYYY-MM-DD)", else pending. LEEWAY empty: nothing of the format is compared once approved.
+DEFECTS="${DEFECTS:-$ROOT/tools/known-defects.txt}"
 defect() {
   awk -F'\t' -v h="$1" -v t="$FMT" '$1 == h { n = split($2, e, ","); for (i = 1; i <= n; i++) {
-    split(e[i], f, ":"); if (f[1] == "*" || f[1] == t) { print f[2] "\t" $4; exit } } }' "$ROOT/tools/known-defects.txt"
+    split(e[i], f, ":"); if (f[1] == "*" || f[1] == t) {
+    print ($4 ~ /^approved \(user, 20[0-9][0-9]-[01][0-9]-[0-3][0-9]\)$/ ? "approved" : "pending") "\t" f[2] "\t" $5; exit } } }' "$DEFECTS"
 }
 
 # relaxed LEEWAY NAME SCORE REF_OUTPUTS: the outputs match but for the one documented defect.

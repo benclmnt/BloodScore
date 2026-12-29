@@ -38,7 +38,7 @@ main() {
     echo "| $f | $(owner $f) | $pass | $total | $( [ -n "$was" ] && printf '%+d' $((pass - was)) ) |" >> "$out"
   done
   local skipped; skipped="$(grep -h '^SKIP' out/parity-$label-*.txt | sort -u | sed 's/^SKIP /- /')"
-  [ -z "$skipped" ] || printf '\nNot counted, known MuseScore defects (tools/known-defects.txt):\n\n%s\n' "$skipped" >> "$out"
+  [ -z "$skipped" ] || printf '\nNot counted, MuseScore defects where the user approved our difference (tools/known-defects.txt; the pending ones count as failures):\n\n%s\n' "$skipped" >> "$out"
   for f in meta mscx musicxml mid drawdata svg pdf png; do
     grep -q '^FAIL' "out/parity-$label-$f.txt" || continue
     printf '\n## %s failures (%s; diffs in out/diff/%s)\n\n' "$f" "$(owner $f)" "$f" >> "$out"
