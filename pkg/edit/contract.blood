@@ -183,6 +183,17 @@ fn duration_word(value: u64, ty: ms_score.DurationType, grace: ms_score.GraceTyp
     mix(mix(mix(value, ty.index()), grace.index()), measures)
 }
 
+// A bend or hammer-on is written with two connectors. On read the
+// second voice is on the actual end note/chord; the span's track2
+// defaults to its start. Do not discard the voice or accept a third one.
+priv fn connector_tail(s: ms_score.Score, line: ms_score.ItemId, for_save: bool) -> u16 {
+    let sp = s.spanner(line)
+    if for_save && s.kind(line) is .GuitarBend | .HammerOnPullOff && sp.end.ok() && sp.track2 == s.item(line).track {
+        return s.item(sp.end).track
+    }
+    sp.track2
+}
+
 fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: InventoryStage = .Edit, pitches: [ProjectedPitch] = [], swap: Swap = Swap {}) -> Option<Content> {
     let for_save = stage is .Save | .Reopen
     let item = s.item(id)
@@ -207,8 +218,10 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
             r.value = mix(mix(r.value, pair_word(point.time, point.pitch)), if point.vibrato { 1 } else { 0 })
         }
     }
-    if item.kind is .Chordline {
-        r.value = mix(r.value, signed_word(s.get_int(id, .ChordLineType)))
+    if for_save && item.kind is .ChordBracket | .Arpeggio { r.value = mix(r.value, signed_word(s.get_int(id, .ArpeggioSpan))) }
+    if item.kind is .Chordline | .Image | .Fingering {
+        if item.kind is .Chordline { r.value = mix(r.value, signed_word(s.get_int(id, .ChordLineType))) }
+        if item.kind is .Image && !for_save { r.value = mix(r.value, text_word(s.images[s.at(id)].path)) }
         let note = s.parent(id)
         if stage is .Repitch { r.value = mix(r.value, anchor_word(s, note, pitches, stage)) }
         else if note.ok() && s.kind(note) is .Note { r.pitch = pitch_at(s, note, pitches).pitch }
@@ -297,7 +310,7 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
                 let sp = s.spanner(line)
                 r.at = sp.tick
                 r.length = sp.ticks
-                r.track2 = sp.track2
+                r.track2 = connector_tail(s, line, for_save)
             }
         }
     } else if r.kind is .TremoloTwochord {
@@ -310,7 +323,7 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
         // A slur follows its current chords when notes change voice.
         // Its stored tracks can still refer to the original voice until
         // the next save. Keep both anchors in the comparison.
-        let last = sp.track2.to_u64()
+        let last = connector_tail(s, id, for_save).to_u64()
         if r.kind is .Slur {
             if sp.start.ok() { r.track = s.track(sp.start).to_u16() }
             if sp.end.ok() { last = s.track(sp.end) }
@@ -565,6 +578,7 @@ pub struct Contract {
     tracks: Vec<Vec<bool>> = []
     settings: Vec<StaffSettings> = []
     looks: Vec<VoiceLook> = []
+    spans: Vec<Content> = []
     plans: Vec<StaffPlan> = []
     swapped: Vec<Content> = []
     spread: Spread = Spread {}
@@ -677,7 +691,10 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
         c.resolve_replaced_rolls(d)
     }
     if c.effect is .Voice { c.resolve_bare_sides(s) }
-    if c.effect is .Voice | .Exchange { c.looks = c.voice_looks(d) }
+    if c.effect is .Voice | .Exchange {
+        c.looks = c.voice_looks(d)
+        c.resolve_voice_spans(d)
+    }
     if c.effect is .Clear {
         c.jump_ties.clear()
         for i in 0..=d.excerpts.len() {
@@ -1011,14 +1028,14 @@ priv fn voice_line(k: ms_score.ElementType) -> bool {
 
 priv fn voice_item(r: Content) -> bool {
     r.kind is .Note | .Fingering | .Bend | .GuitarBendHold | .Lyrics | .Arpeggio | .Articulation | .Ornament | .Tapping | .TremoloSinglechord | .Chordline |
-        .Symbol | .LaissezVib | .PartialTie | .Parenthesis || r.ornament_sign || voice_line(r.kind)
+        .Symbol | .LaissezVib | .PartialTie | .Parenthesis | .ChordBracket || r.kind is .Image && r.pitch >= 0 || r.ornament_sign || voice_line(r.kind)
 }
 
 // A written repeat travels with the voice. Its separate membership
 // record describes the entire staff and stays on the first track.
 priv fn exchange_item(r: Content) -> bool {
     r.kind is .Note | .Chord | .Tuplet | .Fingering | .Chordline | .ChordBracket | .Bend | .Tapping | .TremoloSinglechord | .TremoloTwochord ||
-        r.kind is .Parenthesis && r.note_side ||
+        r.kind is .Image && r.pitch >= 0 || r.kind is .Parenthesis && r.note_side ||
         r.kind is .MeasureRepeat && !r.repeat
 }
 
@@ -1438,6 +1455,11 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
                 x.value == partial_way(.Outgoing) && c.includes(x) && x.at < entered && (x == r || r.value == partial_way(.Incoming)) &&
                 before.any({ n => n.kind is .Note && n.score == x.score && n.track == x.track && n.pitch == x.pitch && n.at == x.at &&
                     n.at.add(n.length) > entered }) }) { continue }
+            // Images on a frame or segment stay. Only the decoration
+            // of a note entirely swallowed by the pedal goes with it.
+            if r.kind is .Image | .Fingering && r.pitch >= 0 && r.at >= entered && c.includes(r) && before.any({ x =>
+                x.score == r.score && x.track == r.track && x.kind is .Note && x.pitch == r.pitch && x.at == r.at && x.at.add(x.length) <= until
+            }) { continue }
             // A bend belongs to its two pitches. Replacing the target
             // breaks the bend even when the source precedes entry.
             if r.kind is .GuitarBend && r.at < entered && c.selected(r, true) &&
