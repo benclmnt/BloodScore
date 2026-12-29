@@ -582,6 +582,40 @@ for mark in '?' '?@' '?@~'; do
         '?@~') grep -Fxq 'by bar ?✓✓' "$tmp/report" ;;
     esac
 done
+# A slur crossing a whole system prints there, even though neither
+# endpoint and no change of syllable placement identifies it locally.
+cat > "$tmp/through.angka" <<'EOF'
+do = c
+2 ketuk
+| 1 (2 |
+w1: Pa-gi
+Break
+| 3 4 |
+w1: di si-
+Break
+| 5) 6 |
+w1: ni ya.
+EOF
+tr -d '()' < "$tmp/through.angka" > "$tmp/straight.angka"
+if "$proof" --photo "$tmp/through.angka" "$tmp/straight.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq '  slur through bar  <yes> vs <no>' "$tmp/report"
+grep -Fxq 'by bar ×××' "$tmp/report"
+grep -Fq 'digits and marks 3/3, written rhythm 3/3' "$tmp/report"
+grep -Fq 'syllables by digit match in 3/3 bars' "$tmp/report"
+if "$proof" --photo "$tmp/straight.angka" "$tmp/through.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq '  slur through bar  <no> vs <yes>' "$tmp/report"
+grep -Fxq 'by bar ×××' "$tmp/report"
+# Either endpoint suffices, even on an unreadable digit. With neither
+# endpoint visible, do not give the middle bar credit for the arc.
+for ends in '1 ?|5) 6|?✓✓' '1 (?|? 6|?✓?' '1 ?|? 6|???' '(1 (2)|5) 6|×✓✓'; do
+    IFS='|' read -r first last grade <<< "$ends"
+    sed -e "s/1 (2 /$first /" -e "s/5) 6 /$last /" "$tmp/through.angka" > "$tmp/partial.angka"
+    status=0
+    "$proof" --photo "$tmp/through.angka" "$tmp/partial.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+    grep -Fxq "by bar $grade" "$tmp/report"
+    if [[ $grade == *'?'* ]]; then test "$status" = 40; else test "$status" = 1; fi
+    if [[ $grade == '???' ]]; then grep -Fxq '  slur through bar unverified' "$tmp/report"; fi
+done
 # Swapping a single underline for a double changes no pitches or
 # words. Losing an octave dot or a breath leaves the rhythm intact.
 cat > "$tmp/scans.angka" <<'EOF'

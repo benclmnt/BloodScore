@@ -320,6 +320,8 @@ On a complete draft this runs `--blanks` and `--unison` and withholds each affec
 
 An `incoming tie` difference changes the first attack of the bar, even inside a longer slur. For example, dropping the tie in `| (1 2~ |` followed by `| 2 3) |` costs both bars. The digits, rhythm and syllable positions can still match. If a gap hides the start of that tie, the second bar stays unverified until you can see the arc.
 
+A `slur through bar` difference means the arc crosses the entire bar. In `| 1 (2 | 3 4 | 5) 6 |`, dropping both parentheses costs all three bars, even if a verse sings every digit separately. Trace the arc across system breaks. If glare hides both endpoints, the middle bar stays unverified. A visible ending on 5 can confirm the arc across `3 4` even when its start is hidden.
+
 To grade the **visible line ends** instead of the key's literal `Break` instructions, supply the `.systems` file from the original print, not a replay:
 
 ```sh

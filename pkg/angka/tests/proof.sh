@@ -299,6 +299,31 @@ function close_joins(s,    out,i,c) {
     }
     return out
 }
+# A slur also prints on every whole bar between its endpoints. Resolve
+# each run without endpoints from either side: a close after a gap can
+# establish the slur even when its opening digit was unreadable.
+function boundary(f,b,before,after,    state,i) {
+    state = leaving[f]
+    if (state == "?") state = before
+    for (i = edge[f]+1; i < b; i++) through[f,i] = state
+    edge[f] = b
+    leaving[f] = after
+}
+function arcs(f,b,text,    note,start,stop) {
+    while (match(text, /[(]?[0-7?][\/\\^_@]*[)]?~?\047?/)) {
+        note = substr(text,RSTART,RLENGTH)
+        text = substr(text,RSTART+RLENGTH)
+        if (note == "?") boundary(f,b,"?","?")
+        # At a shared endpoint (2) the old slur ends before the new one starts.
+        start = index(note,"(")
+        stop = index(note,")")
+        if (start || stop) boundary(f,b,stop ? "yes" : "no",start ? "yes" : "no")
+    }
+    # Only the last digit can tie into the next bar, regardless of
+    # continuation dots or a longer slur. Only a bare gap hides the tie.
+    if (note != "?") incoming[f,b+1] = index(note,"~") ? "yes" : "no"
+    else if (photo && f == 2 && incoming[1,b+1] == "yes") obscured[b+1] = pending_tie[b+1] = 1
+}
 function notation(bar,    a,b,n,m,j) {
     n = split(notes[1,bar], a, " ")
     m = split(notes[2,bar], b, " ")
@@ -316,6 +341,7 @@ function notation(bar,    a,b,n,m,j) {
     compare("end", a[n], b[m])
 }
 BEGIN {
+    leaving[1] = leaving[2] = "no"
     if (readings) print "agreement between readings"
     if (status) print "draft failed to import, comparing written rows only"
     n = split(uncertain, list, " ")
@@ -402,15 +428,7 @@ original {
         # Remaining question marks stand for missing music, not flags.
         # A hidden digit must not disappear from either diagnostic.
         if (index($0, "?")) missing[b] = 1
-        # A tie changes the first attack of the next bar even inside a
-        # longer slur, where --unison correctly finds no ambiguity.
-        # Look past continuation dots and the barline. Only a bare
-        # gap can hide the outgoing tie; a marked gap shows its arcs.
-        tail = $0
-        sub(/(\[|\]|[.: |])+$/, "", tail)
-        if (tail ~ /~\047?$/) incoming[file,b+1] = "yes"
-        else if (tail !~ /[^(][?]$/) incoming[file,b+1] = "no"
-        else if (photo && file == 2 && incoming[1,b+1] == "yes") obscured[b+1] = pending_tie[b+1] = 1
+        arcs(file,b,$0)
         notes[file,b] = $0
     }
     next
@@ -479,6 +497,7 @@ NF {
 END {
     for (i = 1; i <= 2; i++) {
         if (!bars[i] || written[i] != bars[i]) { print "cannot match written bars in reading", i; exit 2 }
+        boundary(i,bars[i]+1,"no","no")
     }
     total = readings && bars[2] > bars[1] ? bars[2] : bars[1]
     if (grading_print) {
@@ -492,7 +511,9 @@ END {
     for (i = 1; i <= total; i++) {
         # Uncertainty prevents credit even for an exact guess. It must
         # not hide differences in readable beats or words in that bar.
-        unverified = (i in unsure || i in obscured)
+        span = (1,i) in through && (2,i) in through && ((through[1,i] == "yes") != (through[2,i] == "yes"))
+        unclear = span && (through[1,i] == "?" || through[2,i] == "?")
+        unverified = (i in unsure || i in obscured || unclear)
         result[i] = unverified ? "?" : "×"
         label = "bar " i (unverified ? " unverified" : "")
         if (i > bars[1]) { print label, "missing from first reading"; continue }
@@ -501,7 +522,7 @@ END {
         if (ends && printed[i] && !wrap) correct_ends++
         if (wrap && !printed[i]) extra_ends++
         tie = (1,i) in incoming && (2,i) in incoming && incoming[1,i] != incoming[2,i]
-        music = tie || wrap || notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
+        music = tie || span || wrap || notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
         # No alignment across a missing bar.
         if ((1,i) in digits && bars[1] == bars[2]) {
             scanned++
@@ -531,6 +552,8 @@ END {
             compare("sign", sign[1,i], sign[2,i])
             if (i in pending_tie) print "  incoming tie unverified"
             if (tie) compare("incoming tie", incoming[1,i], incoming[2,i])
+            if (unclear) print "  slur through bar unverified"
+            else if (span) compare("slur through bar", through[1,i], through[2,i])
             if (wrap) compare("line end", printed[i], copied[i])
             notation(i)
         }
