@@ -393,6 +393,9 @@ adding a part. The check predicts sounding pitch and both spellings from
 the old key, follows note links and both endpoints of lines, and protects
 words, timing and explicit cautionary signs. Automatic signs can change
 beyond the selection until the barline or the next written key.
+A range moves each tie chain once. For `each-note-action` the checker
+keeps the original note IDs and checks each shortcut in sequence, so
+visiting two notes in one chain moves that chain twice.
 
 `case proof-transpose FORMAT WIND FIFTHS` builds a one-bar import. Use
 `mid` or `musicxml` with `trumpet`, `clarinet`, `horn` or `sax`. The
