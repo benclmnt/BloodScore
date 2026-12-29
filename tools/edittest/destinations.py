@@ -123,6 +123,13 @@ def mei_cases():
         grace = f"<Chord><acciaccatura/><durationType>eighth</durationType>{marked}</Chord>"
         yield f"mei-chord-{head}", source(half + chord), b"noteheads"
         yield f"mei-grace-{head}", source(half + grace + half), b"noteheads"
+    # The head group is ordinary here. The cross, the name or the forced
+    # length comes from another setting of the note.
+    for name, mark, reason in (("dead", "<dead>1</dead>", b"dead notes"),
+                               ("name", "<headScheme>name-pitch</headScheme>", b"noteheads"),
+                               ("length", "<headType>whole</headType>", b"noteheads")):
+        marked = f"<Note>{mark}<pitch>45</pitch><tpc>17</tpc></Note>"
+        yield f"mei-{name}", source(half + f"<Chord><durationType>half</durationType>{marked}</Chord>"), reason
 
 
 def mei_notes(score):
@@ -141,7 +148,8 @@ def mei_notes(score):
         notes = []
         for note in item.findall("Note"):
             pitch = note.findtext("pitch")
-            notes.append((pitch, note.findtext("head", "normal"), kit, drums.get(pitch)))
+            looks = [note.findtext(tag, "") for tag in ("dead", "headScheme", "headType")]
+            notes.append((pitch, note.findtext("head", "normal"), looks, kit, drums.get(pitch)))
         attacks.append((item.find("acciaccatura") is not None, sorted(notes)))
     return attacks
 
