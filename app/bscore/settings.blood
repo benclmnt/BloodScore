@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MIT
+/// Check a native save by matching persistent identities when available, and by musical
+/// position for new items and scores without persistent ids.
+namespace bscore
+
+/// Where an item is, as exactly as a file says it.
+@derive(Copy, Eq)
+priv struct Site {
+    bar: u64
+    at: ms_score.Fraction
+    track: u64
+    kind: ms_score.ElementType
+    /// How long it is, if it is or belongs to a line.
+    len: ms_score.Fraction = ms_score.FRACTION_ZERO
+    /// What it hangs on there: which grace chord, which note of the chord, which piece of a line.
+    on: u64 = 0
+}
+
+@overflow(wrap)
+priv fn also(on: u64, n: u64) -> u64 { (on ^ (n + 1)) * 1099511628211 }
+
+/// What an item hangs on, up to the measure, frame or beat that it is found by.
+priv fn hold_of(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
+    let on: u64 = 0
+    let x = id
+    while x.ok() && !(s.kind(x) is .Segment | .Measure) && !s.kind(x).is_box() {
+        let kind = s.kind(x)
+        if kind is .Note { on = also(on, std.num.max(s.note(x).pitch, 0).to_u64()) }
+        if kind is .Chord { on = also(on, ms_edit.grace_slot(s, x)) }
+        if kind.is_line_part() { on = also(on, place_in_line(s, x)) }
+        if x != id { on = also(on, kind.index()) }
+        x = s.parent(x)
+    }
+    on
+}
+
+/// Which of the pieces of its line one is.
+priv fn place_in_line(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
+    let (n, x): (u64, ms_score.ItemId) = (0, s.first_child(s.parent(id)))
+    while x.ok() && x != id {
+        if s.kind(x) == s.kind(id) { n += 1 }
+        x = s.next(x)
+    }
+    n
+}
+
+/// The line an item is or belongs to, if any.
+priv fn line_above(s: ms_score.Score, id: ms_score.ItemId) -> ms_score.ItemId {
+    let x = id
+    while x.ok() && !s.kind(x).is_spanner() { x = s.parent(x) }
+    x
+}
+
+/// The voice of an item, which is that of the outermost thing it hangs on: the sign of an ornament may name another, and what is in a
+/// frame has none.
+priv fn track_above(s: ms_score.Score, id: ms_score.ItemId) -> u64 {
+    let x = id
+    loop {
+        let up = s.parent(x)
+        if s.kind(x).is_box() || up.ok() && s.kind(up).is_box() { return 0 }
+        if !up.ok() || s.kind(up) is .Segment | .Measure { return if s.item(x).track == ms_score.NO_TRACK { ms_score.NO_TRACK.to_u64() } else { s.track(x) } }
+        x = up
+    }
+}
+
+priv fn site_of(s: ms_score.Score, id: ms_score.ItemId, bars: [u64]) -> Site {
+    if s.kind(id) is .Tuplet {
+        // It is where its first note or rest is, so many tuplets further out.
+        let (x, on) = (leaf_of(s, id), 0u64)
+        let up = s.tuplet(id).tuplet
+        while up.ok() {
+            on += 1
+            up = s.tuplet(up).tuplet
+        }
+        if x.ok() { return Site { kind: .Tuplet, on, ..site_of(s, x, bars) } }
+    }
+    let (kind, on) = (s.kind(id).filed_as(), hold_of(s, id))
+    let line = line_above(s, id)
+    if line.ok() {
+        let l = line_of(s, line)
+        return Site { bar: 0, at: l.at, len: l.len, track: l.track, kind, on }
+    }
+    let (at, up, bar) = (ms_score.FRACTION_ZERO, id, 0u64)
+    while up.ok() && bar == 0 {
+        if s.kind(up) is .Segment {
+            at = s.segment(up).rtick
+            up = s.segment(up).measure
+        }
+        bar = bars[up.index()]
+        up = s.parent(up)
+    }
+    Site { bar, at, track: track_above(s, id), kind, on }
+}
+
+/// All that a score holds, by voice and measure.
+priv struct Sites {
+    rows: Vec<(ms_score.ItemId, Site)>
+    /// Voice, measure and row of each, in that order.
+    by_place: Vec<(u64, u64, u64)>
+}
+
+priv fn Sites.put(mut x: Sites, id: ms_score.ItemId, site: Site) {
+    x.by_place.push((site.track, site.bar, x.rows.len()))
+    x.rows.push((id, site))
+}
+
+priv fn Sites.of(s: ms_score.Score) -> Sites {
+    let (bars, _) = numbered_bars(s, .None)
+    let out = Sites { rows: [], by_place: [] }
+    let beams: Set<ms_score.ItemId> = Set.new()
+    for id in held(s, .None) {
+        // A beam that a chord has let go of is gone, though undoing may bring it back.
+        if s.kind(id) is .Beam { continue }
+        if s.kind(id) is .Segment && !s.is_set(id, .LeadingSpace) { continue }
+        // The rests that fill a voice up are neither drawn nor in files.
+        if s.kind(id) is .Rest && s.get_bool(id, .Gap) { continue }
+        let site = site_of(s, id, bars)
+        out.put(id, site)
+        if !s.kind(id).is_chord_rest() { continue }
+        // A beam has no place but that of its first chord or rest.
+        let beam = s.chord_rest(id).beam
+        if beam.ok() && s.alive(beam) && beams.insert(beam) { out.put(beam, Site { kind: .Beam, ..site }) }
+    }
+    for i in 0..s.staves.len() {
+        for n in 0..s.staves[i].brackets.len() {
+            let id = s.staves[i].brackets[n]
+            // Empty columns reserve space in the table but have no bracket in a file.
+            if id.ok() && s.brackets[s.at(id)].span > 0 && !(s.brackets[s.at(id)].ty is .NoBracket) { out.put(id, Site { bar: 0, at: ms_score.FRACTION_ZERO, track: i * ms_score.VOICES, kind: .BracketItem, on: n }) }
+        }
+    }
+    for d in s.dividers {
+        if s.is_generated(d.item) { continue }
+        out.put(d.item, Site { bar: 0, at: ms_score.FRACTION_ZERO, track: d.system.to_u64(), kind: .SystemDivider, on: s.item(d.item).sub.to_u64() })
+    }
+    out.by_place.sort()
+    out
+}
+
+/// The same row number names the same place and settings on both sides. Two indistinguishable items
+/// share a number. Link numbers, on the other hand, only have meaning within one document.
+priv struct LinkRows {
+    base: u64 = 0
+    was: Vec<(u32, u64)> = []
+    now: Vec<(u32, u64)> = []
+    names: Map<u64, str> = Map.new()
+}
+
+priv fn LinkRows.put(mut r: LinkRows, key: u64, was: u32, now: u32, move name: str) {
+    if was != 0 { r.was.push((was, key)) }
+    if now != 0 { r.now.push((now, key)) }
+    r.names.insert(key, move name)
+}
+
+priv fn place_name(s: ms_score.Score, id: ms_score.ItemId, a: Site) -> str {
+    let bar = a.bar
+    if bar == 0 {
+        // Lines go by the time they start at.
+        for i in 0..s.measures.len() { if s.kind(s.measures[i]) is .Measure && s.measure(s.measures[i]).tick <= a.at { bar = i + 1 } }
+    }
+    "a ${s.kind(id).name()} in measure or frame $bar"
+}
+
+/// The first row with the same settings in the same place. The file can reorder
+/// identical items, but the groups of places that they link must stay the same.
+priv fn first_equal(x: Sites, at: u64, s: ms_score.Score, mut fields: ms_score.Fields) -> u64 {
+    let (track, bar, i) = x.by_place[at]
+    let (id, site): (ms_score.ItemId, Site) = x.rows[i]
+    for k in std.slice.partition_point(x.by_place, { p => (p.0, p.1) < (track, bar) })..at {
+        let j = x.by_place[k].2
+        let (other, place) = x.rows[j]
+        if place == site && fields.differing(s, id, s, other).is_none() { return j }
+    }
+    i
+}
+
+/// What `after` has set otherwise than `before`, at most so many. Those found again are added to `found`.
+priv fn changed_settings(before: ms_score.Score, after: ms_score.Score, most: u64, mut found: LinkRows) -> Vec<str> {
+    let (here, there) = (Sites.of(before), Sites.of(after))
+    let fields = ms_score.Fields.new()
+    // Match persistent identities first. New items have none, and old files can reuse a number.
+    let ids: Map<ms_score.Eid, u64> = Map.new()
+    for i in 0..there.rows.len() {
+        let eid = ms_mscx.eid_of(after, there.rows[i].0)
+        if eid != ms_score.NO_EID { ids.insert(eid, if ids.contains(eid) { std.u64.MAX } else { i }) }
+    }
+    let ordered: Vec<(bool, u64, u64)> = []
+    for i in 0..here.rows.len() {
+        let known = ids.lookup(ms_mscx.eid_of(before, here.rows[i].0)) ?? std.u64.MAX
+        ordered.push((known == std.u64.MAX, i, known))
+    }
+    ordered.sort()
+    let off = slack(before)
+    let used: Vec<bool> = std.Vec.filled(there.rows.len(), false)
+    let out: Vec<str> = []
+    if before.differing_frame(after) is .Some(what) { out.push(move what) }
+    let base = found.base
+    found.base += there.rows.len()
+    for (unnamed, index, known) in ordered {
+        let (x, a) = here.rows[index]
+        if out.len() >= most { break }
+        let wrong: Option<str> = .None
+        let (is_there, same) = (false, false)
+        for at in std.slice.partition_point(there.by_place, { p => (p.0, p.1) < (a.track, a.bar) })..there.by_place.len() {
+            let (track, bar, i) = there.by_place[at]
+            if track != a.track || bar != a.bar { break }
+            let (y, b) = there.rows[i]
+            if !unnamed && known != i || used[i] || b.kind != a.kind || b.on != a.on || !is_time(a.at, b.at, off) || !is_time(a.len, b.len, off) { continue }
+            let what = fields.differing(before, x, after, y)
+            if what.is_none() {
+                used[i] = true
+                same = true
+                let (was, now) = (before.item(x).link, after.item(y).link)
+                if was != 0 || now != 0 {
+                    let key = base + if unnamed { first_equal(there, at, after, mut fields) } else { i }
+                    found.put(key, was, now, place_name(before, x, a))
+                }
+                break
+            }
+            if !is_there { wrong = move what }
+            is_there = true
+        }
+        if same { continue }
+        // What isn't there at all counts elsewhere, unless something was set on it that would be lost unnoticed. Files leave out pieces of
+        // lines and the like that nothing is set on, and another there isn't the same one.
+        if before.item(x).link != 0 {
+            found.put(found.base, before.item(x).link, 0, place_name(before, x, a))
+            found.base += 1
+        }
+        let own = before.first_setting(x)
+        if !is_there && own.is_none() && unnamed { continue }
+        // A text without words is dropped, however it was set.
+        if !is_there && a.kind.is_text() && ms_score.spaced(before.plain_text(x)).is_empty() { continue }
+        out.push("the ${wrong ?? own ?? "settings"} of ${place_name(before, x, a)}")
+    }
+    out
+}
+
+/// The first thing that a score has set otherwise `after` it was read back by itself, or nothing.
+fn changed_setting(before: ms_score.Score, after: ms_score.Score) -> str {
+    let out = changed_alone(before, after)
+    if out.is_empty() { return "" }
+    let opened: ms_score.Score = before.clone()
+    ms_mscx.reset_stale_lines(mut opened)
+    changed_alone(opened, after)
+}
+
+priv fn changed_alone(before: ms_score.Score, after: ms_score.Score) -> str {
+    let found = LinkRows {}
+    let out = changed_settings(before, after, 1, mut found)
+    if out.is_empty() { out = changed_links(mut found, 1) }
+    if out.is_empty() { "" } else { out[0].clone() }
+}
+
+/// Each nontrivial group is a sorted slice of place numbers. Index by the first member
+/// so that checking groups stays linear after sorting, apart from identical items.
+priv fn groups(mut rows: Vec<(u32, u64)>) -> Vec<(u64, u64, u64)> {
+    rows.sort()
+    let out: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let end = i + 1
+        while end < rows.len() && rows[end].0 == rows[i].0 { end += 1 }
+        if end > i + 1 { out.push((rows[i].1, end - i, i)) }
+        i = end
+    }
+    out.sort()
+    out
+}
+
+/// Compare membership, including split and merged groups and links across parts.
+priv fn changed_links(mut found: LinkRows, most: u64) -> Vec<str> {
+    let was = groups(mut found.was)
+    let now = groups(mut found.now)
+    let used = std.Vec.filled(now.len(), false)
+    let out: Vec<str> = []
+    for (first, count, i) in was {
+        let same = false
+        for k in std.slice.partition_point(now, { p => p.0 < first })..now.len() {
+            let (key, n, j) = now[k]
+            if key != first { break }
+            if used[k] || n != count { continue }
+            if for x in 0..count { if found.was[i + x].1 != found.now[j + x].1 { break true } } else { false } { continue }
+            used[k] = true
+            same = true
+            break
+        }
+        if !same { out.push("the link of ${found.names.lookup(first) ?? "an item"}") }
+        if out.len() >= most { return out }
+    }
+    for i in 0..now.len() {
+        if !used[i] { out.push("a new link of ${found.names.lookup(now[i].0) ?? "an item"}") }
+        if out.len() >= most { break }
+    }
+    out
+}
+
+/// The kinds of the items with settings that no save is checked for, for tools.
+pub fn unseen_settings(s: ms_score.Score) -> Vec<str> {
+    let seen: Vec<bool> = std.Vec.filled(s.items.len(), false)
+    for (id, _) in Sites.of(s).rows { seen[id.index()] = true }
+    let out: Vec<str> = []
+    for i in 1..s.items.len() {
+        let id = ms_score.ItemId.of(i)
+        if !seen[i] && s.alive(id) && s.first_setting(id).is_some() { out.push(s.kind(id).name()) }
+    }
+    out
+}
+
+/// Reflow can remove a system gap or the beam starting on a chord. Only compare
+/// settings on the dividers and beams that still have a place in that layout.
+priv fn keep_drawn_groups(mut s: ms_score.Score) {
+    let plan = save_plan(s, ms_layout.lay_out(s))
+    s.dividers = plan.dividers.clone()
+    let lost = plan.lost_beams
+    for cr in mut s.chord_rests { if lost.contains(cr.beam) { cr.beam = ms_score.NO_ITEM } }
+}
+
+/// What a document has set or linked otherwise `after` it was read back, at most `most` for each score.
+pub fn changed_in_doc(before: ms_score.Doc, after: ms_score.Doc, most: u64) -> Vec<str> {
+    let out = changed_as_is(before, after, most)
+    if out.is_empty() { return out }
+    // Lines over a repeat that is gone are only dropped on opening (`lost_between`).
+    let opened = before.clone()
+    for i in 0..opened.scores.len() {
+        ms_mscx.reset_stale_lines(mut opened.scores[i])
+        if before.is_open(i) { keep_drawn_groups(mut opened.scores[i]) }
+    }
+    changed_as_is(opened, after, most)
+}
+
+priv fn changed_as_is(before: ms_score.Doc, after: ms_score.Doc, most: u64) -> Vec<str> {
+    let found = LinkRows {}
+    let out = changed_settings(before.scores[0], after.scores[0], most, mut found)
+    for i in 0..std.num.min(before.excerpts.len(), after.excerpts.len()) {
+        let (a, b): (view ms_score.Score, view ms_score.Score) = (before.scores[before.excerpts[i].score], after.scores[after.excerpts[i].score])
+        if a.staves.is_empty() { continue }
+        for x in changed_settings(a, b, most, mut found) { out.push("$x in the part “${before.excerpts[i].name}”") }
+    }
+    for x in changed_links(mut found, most) { out.push(x.clone()) }
+    out
+}
+
+test "two identical items can trade places but their links cannot disappear or merge" {
+    let links = LinkRows {}
+    links.put(0, 1, 3, "first")
+    links.put(0, 2, 4, "first")
+    links.put(1, 1, 4, "second")
+    links.put(2, 2, 3, "third")
+    assert changed_links(mut links, 1).is_empty()
+    links.now = [(5, 0), (5, 0), (5, 1), (5, 2)]
+    assert !changed_links(mut links, 1).is_empty()
+    links.now = [(4, 0), (4, 1)]
+    assert !changed_links(mut links, 1).is_empty()
+}

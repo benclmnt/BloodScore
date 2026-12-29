@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MIT
+/// How an item, a staff or a part differs from what it was, for saves that are read back.
+namespace ms_score
+
+/// The properties that are fields of each kind of item, found once per kind: `Score.field` answers for one of them at a time.
+pub struct Fields { priv by_kind: Vec<Option<Vec<Pid>>> }
+
+pub fn Fields.new() -> Fields { Fields { by_kind: std.Vec.filled(KINDS, .None) } }
+
+/// More than there are element types.
+const KINDS: u64 = 256
+
+/// Whether a property of items of a kind is something that the user set. The others say where an item is, which is compared by
+/// itself, follow from something else or are of the window that a file was saved from.
+priv fn is_setting(kind: ElementType, pid: Pid) -> bool {
+    match pid {
+        .Generated | .Selected | .Track | .SpannerTick | .SpannerTicks | .SpannerTrack2 | .Anchor => false
+        // Written anew from the pedals or figures.
+        .Text => !(kind is .HarpDiagram | .FiguredBass)
+        // Its notes, stem and hook have their own (`TRead::read(Chord)` skips it).
+        .Visible => !(kind is .Chord)
+        // Files have none for a tremolo between chords, only for these.
+        .StemDirection => !(kind is .TremoloTwochord)
+        // It has neither stem nor beam.
+        .BeamMode => !(kind is .MeasureRepeat)
+        // Only frames and marks can be left out of parts.
+        .ExcludeFromOtherParts => !(kind is .Measure)
+        // The heights for the side that the beam isn't on. Files only have those that are in use.
+        .BeamPosAside => false
+        // How a file fills a voice up.
+        .Gap => false
+        // As its place says.
+        .IsCourtesy => !(kind is .Keysig | .Timesig)
+        _ => true
+    }
+}
+
+/// A text with one space for any number of them and for the end of a line.
+pub fn spaced(text: str) -> str { std.text.join(text.replace("\u{a0}", " ").split_whitespace(), " ") }
+
+/// What a property comes to, where it can be said in several ways.
+priv fn Score.meaning(s: Score, id: ItemId, pid: Pid) -> PropVal {
+    match (s.kind(id), pid) {
+        // A repeat count belongs to the closing barline. Importers may also set it on the opening one.
+        (.Measure, .RepeatCount) => if s.measure(id).repeat_end { s.get(id, pid) } else { .None }
+        (.Dynamic, .Velocity) => .Int(s.dynamic_velocity(id))
+        (.Dynamic, .VeloChange) => .Int(s.dynamic_change(id))
+        // The number as it is drawn, and in the style that it is drawn in where none is said.
+        (.Tuplet, .Text) => .Str(s.tuplet_text(id))
+        (.Tuplet, .TextStyle) => .Int((if s.text_style(id) is .Default { TextStyleType.Tuplet } else { s.text_style(id) }).to_int())
+        (_, .Text) => match s.get(id, pid) {
+            .Str(text) => .Str(spaced(text))
+            v => v
+        }
+        // A note goes by its chord, too.
+        (.Note, .PositionLinkedToMaster) | (.Note, .AppearanceLinkedToMaster) => .Bool(s.get_bool(id, pid) && s.get_bool(s.parent(id), pid))
+        (.Note, .HasParentheses) | (.Parenthesis, .HasParentheses) => .Ints([s.paren_mode(id).to_int(), s.notes_in_pair(id)])
+        // The sign of the side it is on, which is a setting of its own.
+        (.Fermata, .Symbol) | (.Articulation, .Symbol) => .Sym(s.sym(id).facing(true))
+        // Where a bend leads to follows from its pitch and is looked up again when the score is opened.
+        (.Note, .Fret) | (.Note, .String) => if s.bend_to(id).ok() { .None } else { s.get(id, pid) }
+        // No further than there are staves that it can go to.
+        (.Chord, .StaffMove) | (.Rest, .StaffMove) => .Int(s.staff_move(id))
+        // A save tells where a beam lies that was moved by hand, by the stems as they are drawn.
+        (.Beam, .BeamCrossStaffMove) => if s.get_bool(id, .UserModified) { .None } else { s.get(id, pid) }
+        _ => if s.is_set(id, pid) { s.get(id, pid) } else { s.inherited(id, pid) }
+    }
+}
+
+/// What holds where an item sets nothing: pieces of a line are shown as the line is.
+priv fn Score.inherited(s: Score, id: ItemId, pid: Pid) -> PropVal {
+    if pid is .Visible && s.kind(id).is_line_part() { return s.get(s.parent(id), pid) }
+    s.get(id, pid)
+}
+
+/// How many notes share the parentheses around a note, or that a parenthesis is one of; the number of a pair is only good while the score is open.
+priv fn Score.notes_in_pair(s: Score, note: ItemId) -> i32 {
+    if !s.is_joined(note) { return 0 }
+    let n: i32 = 0
+    let x = s.first_child(s.parent(note))
+    while x.ok() {
+        if s.kind(x) is .Note && s.shares_pair(x, note) { n += 1 }
+        x = s.next(x)
+    }
+    n
+}
+
+priv fn is_zero(v: PropVal) -> bool { v is .None || v is .Point(p) && p.x == 0.0 && p.y == 0.0 }
+
+priv fn says_same(a: PropVal, b: PropVal) -> bool {
+    // Some numbers are only kept with the digits of a float, as they are in MuseScore.
+    if a is .Real(_) | .Sp(_) && b is .Real(_) | .Sp(_) { return real_of(a).to_f32() == real_of(b).to_f32() }
+    a == b || is_zero(a) && is_zero(b)
+}
+
+/// What a property is called in files, or in words if it has no tag of its own.
+priv fn Pid.shown(p: Pid) -> str { if p is .Duration | .DurationTypeWithDots { "length" } else if p.name().is_empty() { "setting" } else { p.name() } }
+
+priv fn Fields.learn(mut f: Fields, s: Score, id: ItemId) {
+    let at = s.kind(id).index()
+    if f.by_kind[at].is_some() { return }
+    let out: Vec<Pid> = []
+    for i in 0..PROPS.len() {
+        let pid: Pid = std.arena.Ordinal.of(i)
+        if is_setting(s.kind(id), pid) && s.keeps(id, pid) { out.push(pid) }
+    }
+    f.by_kind[at] = .Some(move out)
+}
+
+/// The first thing that `y` in the score `t` has otherwise than `x` of the same kind in `s`, by its name in files: a field, or what either
+/// sets itself. A setting that says what holds without it, and that no style can change, is as good as none.
+pub fn Fields.differing(mut f: Fields, s: Score, x: ItemId, t: Score, y: ItemId) -> Option<str> {
+    let kind = s.kind(x)
+    f.learn(s, x)
+    if f.by_kind[kind.index()] is .Some(pids) {
+        for pid in pids { if !says_same(s.meaning(x, pid), t.meaning(y, pid)) { return .Some(pid.shown()) } }
+    }
+    for pid in s.own_pids(x) {
+        if !is_setting(kind, pid) { continue }
+        let pinned = !t.is_set(y, pid) && s.style_of(x, pid).is_some()
+        if pinned || !says_same(s.meaning(x, pid), t.meaning(y, pid)) { return .Some(pid.shown()) }
+    }
+    for pid in t.own_pids(y) {
+        if !is_setting(kind, pid) || s.is_set(x, pid) { continue }
+        // Where nothing was known, there is nothing to lose.
+        let was = s.meaning(x, pid)
+        if !(was is .None) && !says_same(was, t.meaning(y, pid)) { return .Some(pid.shown()) }
+    }
+    s.differing_row(x, t, y)
+}
+
+/// The first setting of an item that would be missed.
+pub fn Score.first_setting(s: Score, id: ItemId) -> Option<str> {
+    for pid in s.own_pids(id) {
+        if is_setting(s.kind(id), pid) && !says_same(s.get(id, pid), if pid is .Visible && s.kind(id).is_line_part() { s.inherited(id, pid) } else { s.default(id, pid) }) { return .Some(pid.shown()) }
+    }
+    .None
+}
+
+/// What is in tables of its own and no property.
+priv fn Score.differing_row(s: Score, x: ItemId, t: Score, y: ItemId) -> Option<str> {
+    match payload_of(s.kind(x)) {
+        .Measure if s.kind(x) is .Measure => {
+            let (a, b) = (s.measure(x).row.to_u64(), t.measure(y).row.to_u64())
+            for i in 0..std.num.min(s.staves.len(), t.staves.len()) {
+                let (u, v) = (s.measure_staves[a + i], t.measure_staves[b + i])
+                if u.visible != v.visible || u.stemless != v.stemless || u.hide_if_empty != v.hide_if_empty { return .Some("display of staff ${i + 1}") }
+                if u.repeat_count != v.repeat_count { return .Some("repeat group") }
+            }
+        }
+        .ChordRest => {
+            let (a, b): (view ChordRest, view ChordRest) = (s.chord_rest(x), t.chord_rest(y))
+            if a.grace != b.grace { return .Some("grace type") }
+            if a.measures != b.measures { return .Some("number of measures") }
+        }
+        .Tuplet => {
+            let (a, b): (view Tuplet, view Tuplet) = (s.tuplet(x), t.tuplet(y))
+            if a.base != b.base || a.base_dots != b.base_dots { return .Some("base duration") }
+        }
+        .KeySig => {
+            let (a, b): (view KeySig, view KeySig) = (s.key_sigs[s.at(x)], t.key_sigs[t.at(y)])
+            if a.custom != b.custom || a.syms != b.syms { return .Some("custom key") }
+            if a.for_instrument_change != b.for_instrument_change { return .Some("change of instrument") }
+        }
+        .Clef => {
+            if s.clefs[s.at(x)].for_instrument_change != t.clefs[t.at(y)].for_instrument_change { return .Some("change of instrument") }
+        }
+        .TimeSig => {
+            if !s.time_sigs[s.at(x)].sig.identical(t.time_sigs[t.at(y)].sig) { return .Some("meter") }
+        }
+        .FiguredBass => {
+            let (a, b) = (s.figured_basses[s.at(x)], t.figured_basses[t.at(y)])
+            if a.on_note != b.on_note || a.ticks != b.ticks { return .Some("position or duration") }
+        }
+        .Note => {
+            let (a, b): (view Note, view Note) = (s.note(x), t.note(y))
+            // `Note.harmonic` has no place in files.
+            if a.override_bend_visibility != b.override_bend_visibility { return .Some("bend visibility") }
+            if s.note_events.lookup(x) != t.note_events.lookup(y) { return .Some("playback") }
+        }
+        .FretDiagram => {
+            let (a, b): (view FretDiagram, view FretDiagram) = (s.fret_diagrams[s.at(x)], t.fret_diagrams[t.at(y)])
+            if a.fixed_strings && !b.fixed_strings || a.fixed_frets && !b.fixed_frets { return .Some("grid size") }
+            if a.barres != b.barres { return .Some("barres") }
+            if a.markers.len() != b.markers.len() || a.markers.any({ m => !b.markers.contains(m) }) { return .Some("markers") }
+            if a.dots.len() != b.dots.len() || a.dots.any({ d => !b.dots.contains(d) }) { return .Some("dots") }
+        }
+        .Harmony => {
+            let (a, b): (view Harmony, view Harmony) = (s.harmonies[s.at(x)], t.harmonies[t.at(y)])
+            if a.ty != b.ty || a.chords.len() != b.chords.len() || a.left_paren != b.left_paren || a.right_paren != b.right_paren { return .Some("chord") }
+            for i in 0..a.chords.len() { if !a.chords[i].says(b.chords[i]) { return .Some("chord") } }
+            if a.degrees != b.degrees { return .Some("degrees") }
+        }
+        .TextActions => {
+            let (a, b): (view TextActions, view TextActions) = (s.text_actions[s.at(x)], t.text_actions[t.at(y)])
+            if a.swing != b.swing { return .Some("swing") }
+            if a.channels != b.channels || a.actions != b.actions || a.aeolus != b.aeolus { return .Some("playback") }
+            if a.strings != b.strings { return .Some("strings") }
+            if a.presets != b.presets || a.technique != b.technique { return .Some("sound") }
+        }
+        .Image => {
+            if s.picture_of(x) != t.picture_of(y) { return .Some("picture") }
+        }
+        _ => ()
+    }
+    if s.beam_continuations.lookup(x) != t.beam_continuations.lookup(y) { return .Some("beam heights") }
+    if s.articulation_channels.lookup(x) != t.articulation_channels.lookup(y) { return .Some("channel") }
+    .None
+}
+
+/// Whether two chords read the same. Which entry of the chord list that is gets looked up anew, and a note is written large unless said otherwise.
+priv fn Chordal.says(a: Chordal, b: Chordal) -> bool {
+    a.root == b.root && a.bass == b.bass && a.name == b.name && std.num.max(a.root_case, 0) == std.num.max(b.root_case, 0) && std.num.max(a.bass_case, 0) == std.num.max(b.bass_case, 0)
+}
+
+priv fn Score.picture_of(s: Score, id: ItemId) -> Vec<u8> {
+    let row = s.images[s.at(id)].image
+    if row.to_u64() < s.pictures.len() { s.pictures[row.to_u64()].1.clone() } else { [] }
+}
+
+/// What differs of two staff types.
+fn StaffType.differing(a: StaffType, b: StaffType) -> Option<str> {
+    if a.numbered != b.numbered || a.minor_do != b.minor_do { return .Some("numbers") }
+    if a.group != b.group || a.xml_name != b.xml_name { return .Some("type") }
+    if a.mag != b.mag || a.small != b.small { return .Some("size") }
+    if a.invisible != b.invisible { return .Some("visibility") }
+    if a.color != b.color { return .Some("color") }
+    if a.lines != b.lines || a.line_distance != b.line_distance || a.y_offset != b.y_offset || a.step_offset != b.step_offset { return .Some("lines") }
+    // Files have the short name of a preset, from which the other follows.
+    if a == (StaffType { name: a.name.clone(), ..b.clone() }) { .None } else { .Some("look") }
+}
+
+/// Names that say nothing aren't in files.
+priv fn same_names(a: [StaffName], b: [StaffName]) -> bool { [x.clone() for x in a if !x.text.is_empty()] == [x.clone() for x in b if !x.text.is_empty()] }
+
+/// What differs of two channels but for the ports, which are given out anew with each save.
+priv fn Channel.differing(a: Channel, b: Channel) -> Option<str> {
+    // Without a program it gets one when it is opened.
+    if a.program >= 0 && (a.program != b.program || a.bank != b.bank) { return .Some("program") }
+    if a.volume != b.volume { return .Some("volume") }
+    if a.pan != b.pan { return .Some("balance") }
+    if a.chorus != b.chorus || a.reverb != b.reverb { return .Some("effects") }
+    if a.mute != b.mute || a.solo != b.solo { return .Some("muting") }
+    if !is_said(a.synti, b.synti) { return .Some("synthesizer") }
+    if a.init != b.init || a.actions != b.actions || a.articulations != b.articulations { return .Some("actions") }
+    if !is_said(a.name, b.name) || !is_said(a.descr, b.descr) || a.color != b.color { return .Some("channel names") }
+    .None
+}
+
+/// Whether a kit still has all its drums; those without a name aren't any.
+priv fn Drumset.is_kept_in(a: Drumset, b: Drumset) -> bool {
+    for i in 0..a.drums.len() { if a.has(i.to_i32()) && !(b.has(i.to_i32()) && a.drums[i].is_like(b.drums[i])) { return false } }
+    a.panel_columns == b.panel_columns
+}
+
+/// Whether two drums are written and played the same. The heads of each length only count where they aren't those of a group.
+priv fn Drum.is_like(a: Drum, b: Drum) -> bool {
+    a.name == b.name && a.head == b.head && (!(a.head is .HeadCustom) || a.heads == b.heads) && a.line == b.line && a.stem == b.stem && a.voice == b.voice
+        && a.shortcut == b.shortcut && a.variants == b.variants && (a.panel_row < 0 || a.panel_column < 0 || (a.panel_row, a.panel_column) == (b.panel_row, b.panel_column))
+}
+
+/// Whether two instruments have the same strings. Where a banjo's short one starts follows from them.
+priv fn StringData.is_like(a: StringData, b: StringData) -> bool {
+    if a.frets != b.frets || a.strings.len() != b.strings.len() { return false }
+    for i in 0..a.strings.len() { if a.strings[i] != (InstrString { start_fret: a.strings[i].start_fret, ..b.strings[i] }) { return false } }
+    true
+}
+
+/// Whether what an instrument says of itself is still said. Opening a file makes up for what isn't.
+priv fn is_said(a: str, b: str) -> bool { a.is_empty() || a == b }
+
+/// What differs of two instruments.
+fn Instrument.differing(a: Instrument, b: Instrument) -> Option<str> {
+    if !same_names(a.long_names, b.long_names) || !same_names(a.short_names, b.short_names) { return .Some("names") }
+    // Opening a score gives an instrument one for its chord symbols.
+    if a.channels.len() > b.channels.len() { return .Some("channels") }
+    for i in 0..a.channels.len() {
+        let what = a.channels[i].differing(b.channels[i])
+        if what.is_some() { return what }
+    }
+    if a.use_drumset != b.use_drumset { return .Some("drums") }
+    if a.drumset is .Some(kit) && !(b.drumset is .Some(other) && kit.is_kept_in(other)) { return .Some("drums") }
+    if !a.strings.is_like(b.strings) { return .Some("strings") }
+    if a.transpose != b.transpose { return .Some("transposition") }
+    if (a.min_pitch_a, a.max_pitch_a, a.min_pitch_p, a.max_pitch_p) != (b.min_pitch_a, b.max_pitch_a, b.min_pitch_p, b.max_pitch_p) { return .Some("range") }
+    if a.actions != b.actions || a.articulations != b.articulations { return .Some("playback") }
+    for i in 0..std.num.max(a.clefs.len(), b.clefs.len()) { if a.clef(i) != b.clef(i) { return .Some("clefs") } }
+    if !is_said(a.id, b.id) || !is_said(a.sound_id, b.sound_id) || !is_said(a.music_xml_id, b.music_xml_id) || !is_said(a.track_name, b.track_name) { return .Some("sound") }
+    if a.single_note_dynamics != b.single_note_dynamics || a.glissando != b.glissando { return .Some("settings") }
+    .None
+}
+
+/// What differs of two lists of what holds from some time on.
+priv fn differing_list<T>(a: [At<T>], b: [At<T>], differing: fn(T, T) -> Option<str>) -> Option<str> {
+    if a.len() != b.len() { return .Some("changes") }
+    for i in 0..a.len() {
+        // The first holds from the start, whatever it says.
+        if i > 0 && a[i].tick != b[i].tick { return .Some("changes") }
+        let what = differing(a[i].value, b[i].value)
+        if what.is_some() { return what }
+    }
+    .None
+}
+
+/// The first thing that a staff, an instrument, a measure or the style has otherwise in `t`.
+pub fn Score.differing_frame(s: Score, t: Score) -> Option<str> {
+    if s.staves.len() != t.staves.len() { return .Some("the staves") }
+    for i in 0..s.staves.len() {
+        let (a, b): (view Staff, view Staff) = (s.staves[i], t.staves[i])
+        let what = if a.part != b.part { "instrument" }
+            else if differing_list(a.types, b.types, { x, y => x.differing(y) }) is .Some(own) { own }
+            else if a.default_clef != b.default_clef { "clef" }
+            else if (a.bar_line_span, a.bar_line_from, a.bar_line_to) != (b.bar_line_span, b.bar_line_from, b.bar_line_to) { "bar lines" }
+            else if (a.visible, a.cutaway, a.show_if_system_empty, a.hide_system_bar_line) != (b.visible, b.cutaway, b.show_if_system_empty, b.hide_system_bar_line) { "visibility" }
+            else if a.merge_rests != b.merge_rests || a.hide_when_empty != b.hide_when_empty || a.show_measure_numbers != b.show_measure_numbers { "switches" }
+            else if a.reflect_transposition != b.reflect_transposition { "transposition" }
+            else if a.user_dist != b.user_dist { "distance" }
+            else if a.playback_voices != b.playback_voices || a.visible_voices != b.visible_voices { "voices" }
+            else { "" }
+        if !what.is_empty() { return .Some("the $what of staff ${i + 1}") }
+    }
+    if s.parts.len() != t.parts.len() { return .Some("the instruments") }
+    for i in 0..s.parts.len() {
+        let (a, b): (view Part, view Part) = (s.parts[i], t.parts[i])
+        if differing_list(a.instruments, b.instruments, { x, y => x.differing(y) }) is .Some(what) { return .Some("the $what of the instrument ${a.name}") }
+        if !is_said(a.name, b.name) || a.show != b.show || a.soloist != b.soloist || a.color != b.color || a.hide_when_empty != b.hide_when_empty
+            || a.hide_staves_individually != b.hide_staves_individually || !(a.prefer_sharp_flat is .Auto) && a.prefer_sharp_flat != b.prefer_sharp_flat { return .Some("the settings of the instrument ${a.name}") }
+    }
+    for (key, value) in s.meta {
+        if !value.is_empty() && t.meta_tag(key) != .Some(value.clone()) { return .Some("the metadata field ${key}") }
+    }
+    if s.page_offset != t.page_offset { return .Some("the page numbering") }
+    if s.show_invisible != t.show_invisible || s.show_unprintable != t.show_unprintable || s.show_frames != t.show_frames
+        || s.show_page_borders != t.show_page_borders || s.show_sound_flags != t.show_sound_flags || s.mark_irregular != t.mark_irregular { return .Some("the display settings") }
+    if s.synthesizer != t.synthesizer { return .Some("the synthesizer settings") }
+    if s.system_object_staves != t.system_object_staves { return .Some("the staves showing system markings") }
+    if s.order is .Some(order) {
+        let .Some(other) = t.order else { return .Some("the instrument order") }
+        if order.id != other.id || order.name != other.name || order.groups != other.groups { return .Some("the instrument order") }
+        if order.families(s.parts) != other.families(t.parts) { return .Some("the instrument families") }
+    } else if t.order.is_some() { return .Some("the instrument order") }
+    if [l.places(s) for l in s.locks] != [l.places(t) for l in t.locks] { return .Some("the system locks") }
+    for i in 0..SID_COUNT {
+        let sid: Sid = std.arena.Ordinal.of(i)
+        if s.style.get(sid) != t.style.get(sid) { return .Some("the style setting ${sid.name()}") }
+    }
+    .None
+}
