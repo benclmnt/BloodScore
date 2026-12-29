@@ -528,14 +528,14 @@ fn next() { pick(ix.to_u16()) }
         foreign = nightly.foreign
         coverage = foreign.Coverage()
         coverage.record('score.GP', ['Chord', 'Note'], True)
-        coverage.record('score.gp5', ['TripletFeel'], False)
+        coverage.record('score.gp5', ['SystemText'], False)
         coverage.record('score.ptb', ['PalmMute'], True)
-        wanted = {'guitarpro': {'Chord', 'Note', 'TripletFeel', 'PalmMute'}, 'powertab': {'PalmMute'}}
+        wanted = {'guitarpro': {'Chord', 'Note', 'SystemText', 'PalmMute'}, 'powertab': {'PalmMute'}}
         out = io.StringIO()
         with patch.object(foreign, 'EXPECTED', wanted), contextlib.redirect_stdout(out):
             self.assertEqual(coverage.report(full=False), 0)
             self.assertEqual(coverage.report(full=True), 1)
-        self.assertIn('UNVERIFIED guitarpro TripletFeel', out.getvalue())
+        self.assertIn('UNVERIFIED guitarpro SystemText', out.getvalue())
         self.assertEqual(out.getvalue().count('MISSING guitarpro PalmMute'), 1)
 
     def test_generated_imports_are_repeatable_and_not_optional(self):

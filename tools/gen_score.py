@@ -46,7 +46,7 @@ def write(name, body):
 
 # (header, C++ name, Blood name, sentinels to drop)
 ENUMS = [("types/types.h", n, n, s) for n, s in [
-    ("ElementType", "MAXTYPE"), ("OrnamentStyle", ""), ("GlissandoStyle", ""), ("AlignV", ""), ("AlignH", ""),
+    ("ElementType", "MAXTYPE TRIPLET_FEEL"), ("OrnamentStyle", ""), ("GlissandoStyle", ""), ("AlignV", ""), ("AlignH", ""),
     ("PlacementV", ""), ("PlacementH", ""), ("TextPlace", ""), ("DirectionV", ""), ("DirectionH", ""),
     ("Orientation", ""), ("AutoOnOff", ""), ("AutoCustomHide", ""), ("VoiceAssignment", ""), ("BeamMode", ""),
     ("DurationType", ""), ("LayoutBreakType", ""), ("VeloType", ""), ("BarLineType", ""),
@@ -160,6 +160,9 @@ def gen_enums():
         VALUES[name] = {k: (camel(k), v) for k, v in rows}
         first = values[0]
         dense = values == list(range(first, first + len(values)))
+        # Keep drawing layers and file values stable when the model omits one
+        # reference type. Both directions still have a constant-time mapping.
+        gap = next((i for i, v in enumerate(values) if i != v), None) if first == 0 and values[-1] == len(values) else None
         texts, body = set(), []
         for k, v in rows:
             xml = XML.get((cname, k))
@@ -174,6 +177,8 @@ def gen_enums():
         out.append(f"/// The integer MuseScore stores for this value.\npub fn {name}.to_int(x: {name}) -> i32 {{\n")
         if dense:
             out.append("    x.index().to_i32()" + (f" - {-first}" if first < 0 else f" + {first}" if first > 0 else "") + "\n}\n\n")
+        elif gap is not None:
+            out.append(f"    let i = x.index().to_i32()\n    if i < {gap} {{ i }} else {{ i + 1 }}\n}}\n\n")
         else:
             out.append(f"    {name.upper()}_INTS[x.index()]\n}}\n\nconst {name.upper()}_INTS: [i32; {len(values)}] = [{', '.join(map(str, values))}]\n\n")
         out.append(f"pub fn {name}.from_int(v: i32) -> Option<{name}> {{\n")
@@ -181,6 +186,8 @@ def gen_enums():
             lo = f"v < {first}" if first >= 0 else f"v < -{-first}"
             shift = f" + {-first}" if first < 0 else f" - {first}" if first > 0 else ""
             out.append(f"    if {lo} {{ return .None }}\n    {name}.at((v{".to_i64()" if first < 0 else ""}{shift}).to_u64())\n}}\n\n")
+        elif gap is not None:
+            out.append(f"    if v < 0 || v == {gap} {{ return .None }}\n    {name}.at((if v < {gap} {{ v }} else {{ v - 1 }}).to_u64())\n}}\n\n")
         else:
             out.append(f"    for i in 0..{len(values)} {{\n        if {name.upper()}_INTS[i] == v {{ return {name}.at(i) }}\n    }}\n    .None\n}}\n\n")
     write("gen_enums.blood", "".join(out))
@@ -231,10 +238,13 @@ def gen_user_names():
         names.setdefault(t, {}).setdefault(v, name)
     # Elements have a second name with a capital, which is the one shown by itself.
     kinds = re.search(r"ELEMENT_TYPES \{(.*?)\n\};", conv, re.S).group(1)
+    names["ElementType"] = {}
     alike = []
     for item in kinds.split("Item{")[1:]:
         kind, name = re.search(r"ElementType::(\w+)", item)[1], re.findall(TR, item)[-1]
-        names.setdefault("ElementType", {})[kind] = name.replace("(s)", "").replace("(es)", "")
+        if kind not in VALUES["ElementType"]:
+            continue
+        names["ElementType"][kind] = name.replace("(s)", "").replace("(es)", "")
         if "(s)" not in name:
             alike.append((kind, name.replace("(es)", "es")))
     for v, name in re.findall(r"\{ DynamicType::(\w+),\s*\"[^\"]*\",\s*SymId::\w+,\s*muse::" + TR, conv):

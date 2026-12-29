@@ -28,7 +28,7 @@ KINDS = {
     'guitarpro': '''Accidental Arpeggio Articulation BarLine BracketItem Capo ChordLine Clef Dynamic Fermata Fingering
         Glissando GradualTempoChange GuitarBend HairPin HammerOnPullOff HarmonicMark Harmony InstrumentChange Jump
         KeySig LetRing Lyrics Marker MeasureRepeat Ornament Ottava PalmMute PickScrape Rasgueado RehearsalMark Rest
-        Slur StaffText Symbol Tapping Tempo Text Tie TimeSig TremoloSingleChord Trill TripletFeel Tuplet VBox Vibrato
+        Slur StaffText Symbol SystemText Tapping Tempo Text Tie TimeSig TremoloSingleChord Trill Tuplet VBox Vibrato
         Volta WhammyBar''',
     'powertab': 'Articulation Bend Clef KeySig PalmMute RehearsalMark Rest Slur Tempo Text Tie TimeSig Tuplet VBox',
     'tabledit': 'BarLine Fingering KeySig NoteDot PlayCountText Rest StaffText TBox Tempo Text Tie TimeSig Tuplet VBox Volta',
