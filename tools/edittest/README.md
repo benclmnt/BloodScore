@@ -397,6 +397,12 @@ A range moves each tie chain once. For `each-note-action` the checker
 keeps the original note IDs and checks each shortcut in sequence, so
 visiting two notes in one chain moves that chain twice.
 
+A different voice or a cross-staff note can need a new automatic sign
+when an edit changes the key or an earlier note. The tester compares
+the accidental drawn on each unchanged notehead before and after the
+edit. Both drawings must agree with the stored signs. A linked, custom
+or microtonal sign cannot explain a difference this way.
+
 `case proof-transpose FORMAT WIND FIFTHS` builds a one-bar import. Use
 `mid` or `musicxml` with `trumpet`, `clarinet`, `horn` or `sax`. The
 `transpose` theme weights written C twice as often as either of two
