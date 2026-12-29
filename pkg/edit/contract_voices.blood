@@ -126,6 +126,87 @@ fn Contract.voice_looks(c: Contract, d: ms_score.Doc) -> Vec<VoiceLook> {
     out
 }
 
+// A link comparison cannot see a setting lost by every copy, or by a
+// chord with no link. Keep the written overrides of each attack in its
+// own view. A split or a merge has no single owner for the old stem.
+struct VoiceChord {
+    score: u64
+    at: ms_score.Fraction
+    from: u16
+    to: u16
+    notes: u64
+    settings: Vec<(ms_score.ElementType, ms_score.Pid, ms_score.PropVal)> = []
+    times: Vec<(i32, u64, Vec<ms_score.NoteEvent>)> = []
+}
+
+priv fn VoiceChord.remember(mut a: VoiceChord, s: ms_score.Score, id: ms_score.ItemId, pids: [ms_score.Pid]) {
+    if !id.ok() { return }
+    for pid in pids {
+        if s.is_set(id, pid) && s.get(id, pid) != s.default(id, pid) {
+            a.settings.push((s.kind(id), pid, s.get(id, pid)))
+        }
+    }
+}
+
+// Both ends must be displayed for a part to have the same move. Its
+// second visible voice, for example, may be the master's third.
+priv fn destination_track(d: ms_score.Doc, score: u64, track: u16, effect: Effect) -> Option<u16> {
+    if score == 0 { return .Some(voice_track(track, effect)) }
+    let ex: view ms_score.Excerpt = d.excerpts[score - 1]
+    for (source, copy) in ex.tracks {
+        if copy != track { continue }
+        let target = voice_track(source, effect)
+        for (master, part) in ex.tracks {
+            if master == target && part.to_u64() / ms_score.VOICES == track.to_u64() / ms_score.VOICES { return .Some(part) }
+        }
+    }
+    .None
+}
+
+fn Contract.resolve_voice_chords(mut c: Contract, d: ms_score.Doc) {
+    c.chords.clear()
+    for i in 0..c.tracks.len() {
+        let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+        for j in 1..s.items.len() {
+            let item = s.items[j]
+            if !(item.kind is .Chord) || item.track.to_u64() >= s.ntracks() || !c.tracks[i][item.track] { continue }
+            let id = ms_score.ItemId.of(j)
+            if !s.alive(id) || is_grace(s, id) || is_cue(s, id) { continue }
+            let at = s.tick(id)
+            if at < c.from || at >= c.to { continue }
+            let a = VoiceChord { score: i, at, from: item.track, to: item.track, notes: s.chord_rest(id).notes.to_u64() }
+            a.remember(s, id, [.Color, .Visible, .Offset, .Small, .NoStem])
+            a.remember(s, s.child(id, .Stem), [.UserLen, .Color, .Visible])
+            if s.has_user_events(id) {
+                for n in notes_of(s, id) {
+                    if s.note_events.get_view(n) is .Some(events) {
+                        a.times.push((s.note(n).pitch, s.unison_index(n), events.to_owned()))
+                    }
+                }
+            }
+            if a.settings.is_empty() && a.times.is_empty() { continue }
+            a.to = destination_track(d, i, item.track, c.effect) ?? continue
+            c.chords.push(move a)
+        }
+    }
+}
+
+priv fn VoiceChord.difference(a: VoiceChord, s: ms_score.Score, exchange: bool) -> str {
+    let chord = cr_at(s, a.at, a.from.to_u64())
+    if exchange || !chord.ok() || !(s.kind(chord) is .Chord) { chord = cr_at(s, a.at, a.to.to_u64()) }
+    if !chord.ok() || !(s.kind(chord) is .Chord) { return "lost chord" }
+    if s.chord_rest(chord).notes.to_u64() != a.notes { return "" }
+    for (kind, pid, value) in a.settings {
+        let id = if kind is .Chord { chord } else { s.child(chord, kind) }
+        if !id.ok() || s.get(id, pid) != value { return "changed ${kind.name()}.${pid.name()}" }
+    }
+    for (pitch, unison, events) in a.times {
+        let n = s.nth_of_pitch(chord, pitch, unison)
+        if !n.ok() || s.note_events.get_view(n) != .Some(events) { return "changed playback events pitch $pitch unison $unison" }
+    }
+    ""
+}
+
 // A cross-staff bracket still reaches the other hand when either
 // endpoint changes voice. Remember the two actual chords, not just
 // the span: changing one hand alone must change the written span.
@@ -185,6 +266,12 @@ pub fn Contract.voice_difference(c: Contract, d: ms_score.Doc) -> str {
             return "linked ${r.kind.name()}.${r.pid.name()} differs in score ${n.target.0} staff ${n.target.1} from score ${n.source.0} staff ${n.source.1} at ${n.at.num}/${n.at.den} pitch ${n.pitch}"
         }
         i += 1
+    }
+    for a in c.chords {
+        if a.score > d.excerpts.len() { return "lost part ${a.score}" }
+        let s: view ms_score.Score = d.scores[if a.score == 0 { 0 } else { d.excerpts[a.score - 1].score }]
+        let why = a.difference(s, c.effect is .Exchange)
+        if !why.is_empty() { return "$why in score ${a.score} track ${a.from} at ${a.at.num}/${a.at.den}" }
     }
     ""
 }
@@ -246,4 +333,32 @@ test "voice checks require a cross-staff move exactly where the destination can 
     copy.scores[0].set(last, .StaffMove, .Int(-1))
     check_look(mut diff, attack, d.scores[0], first, copy.scores[0], last, [.StaffMove])
     assert diff.len() == 2
+}
+
+test "moving a single unlinked chord keeps each stem setting and each note's playback events" {
+    let events = "<Events><Event><ontime>125</ontime><len>500</len></Event><Event><ontime>625</ontime><len>375</len></Event></Events>"
+    let chord = "<Chord><durationType>quarter</durationType><Stem><userLen>1.5</userLen></Stem><color r='255' g='0' b='0' a='255'/><Note>$events<pitch>60</pitch></Note><Note><pitch>64</pitch></Note></Chord>"
+    let bar = "<Rest><durationType>measure</durationType><duration>4/4</duration></Rest>"
+    let body = "$chord<Rest><durationType>quarter</durationType></Rest><Rest><durationType>half</durationType></Rest>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>FIRST</voice><voice>SECOND</voice></Measure></Staff></Score></museScore>"
+    let before = ms_score.Doc.new(ms_mscx.read_mscx(xml.replace("FIRST", body).replace("SECOND", bar))?)
+    let moved = ms_score.Doc.new(ms_mscx.read_mscx(xml.replace("FIRST", bar).replace("SECOND", body))?)
+    let id = cr_at(moved.scores[0], ms_score.FRACTION_ZERO, 1)
+    let stem = moved.scores[0].child(id, .Stem)
+    let note = moved.scores[0].nth_of_pitch(id, 60, 0)
+    for effect in [Effect.Voice(1, .Range), .Exchange(.V12)] {
+        let c = Contract { action: "voice", effect }
+        c.resolve_tracks(before)
+        std.test.assert_eq("intact attack", c.voice_difference(moved), "")
+        for (owner, pid) in [(id, ms_score.Pid.Color), (stem, .UserLen)] {
+            let changed = moved.clone()
+            changed.scores[0].unset(owner, pid)
+            assert c.voice_difference(changed).contains(pid.name())
+        }
+        let changed = moved.clone()
+        changed.scores[0].note_events.insert(note, [ms_score.NoteEvent { ontime: 125, len: 500 }, ms_score.NoteEvent { ontime: 625, len: 374 }])
+        assert c.voice_difference(changed).contains("playback events pitch 60")
+        let _ = changed.scores[0].note_events.remove(note)
+        assert c.voice_difference(changed).contains("playback events pitch 60")
+    }
 }

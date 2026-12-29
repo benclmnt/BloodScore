@@ -832,6 +832,9 @@ The voices theme moves single notes and whole chords, exchanges voices
 and raises pitches across ties. A blocked move may keep a note in place.
 A moved note must reach the requested voice with the same pitch, spelling,
 start and duration. A merge must keep both voices' lyrics and arpeggios.
+For intact chords, the checker follows each view's chord and stem
+settings and the playback events of each note through the edit and
+native reopen. The destination rest can carry its own lyrics.
 
 For `case copy-paste FIRST LAST TARGET`, the destination spans the copied
 duration. The tester compares notes, ties and words with the source
