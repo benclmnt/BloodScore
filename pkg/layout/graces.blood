@@ -127,9 +127,14 @@ priv fn Engraver.place_grace_groups(en: Engraver, s: ms_score.Score, mut bar: Ba
     row.sort()
     let from: u64 = 0
     while from < row.len() {
-        let to = from + 1
-        while to < row.len() && row[to].place == row[from].place && row[to].track == row[from].track { to += 1 }
-        en.place_grace_group(s, mut bar, [g.cr for g in row[from..to]])
+        let to = grace_run_end(row, from)
+        let columns = to - from
+        while to < row.len() && row[to].place == row[from].place && bar.crs[row[to].cr].home() == bar.crs[row[from].cr].home() {
+            let end = grace_run_end(row, to)
+            if end - to != columns || !bar.shares_grace_columns(row[from..to], row[to..end]) { break }
+            to = end
+        }
+        en.place_grace_group(s, mut bar, [g.cr for g in row[from..to]], columns)
         from = to
     }
 }
@@ -137,6 +142,38 @@ priv fn Engraver.place_grace_groups(en: Engraver, s: ms_score.Score, mut bar: Ba
 /// Where a grace chord stands, for sorting.
 @derive(Copy, Eq, Ord)
 priv struct GraceAt { place: u32, track: u16, before: bool, cr: u32 }
+
+priv fn grace_run_end(row: [GraceAt], from: u64) -> u64 {
+    let to = from + 1
+    while to < row.len() && row[to].place == row[from].place && row[to].track == row[from].track { to += 1 }
+    to
+}
+
+/// Equal rhythms on the same attack can occupy a single row. Test the ink
+/// within each column here. Spacing between columns uses all voices together.
+priv fn Bar.shares_grace_columns(b: Bar, placed: [GraceAt], next: [GraceAt]) -> bool {
+    let first = b.crs[placed[0].cr]
+    let face = b.faces[first.home()]
+    if face.group is .Tab { return false }
+    let gap = 0.1 * face.spatium
+    for i in 0..placed.len() {
+        let a = b.crs[placed[i].cr]
+        let c = b.crs[next[i % next.len()].cr]
+        if a.staff != first.home() || c.staff != first.home() || a.grace_after != first.grace_after || c.grace_after != first.grace_after
+            || a.ty != c.ty || a.dots != c.dots || a.ticks != c.ticks { return false }
+        let parent = b.crs[a.main]
+        let other = b.crs[c.main]
+        if parent.seg != other.seg || parent.staff != first.home() || other.staff != first.home() { return false }
+        // Accidentals can move left to clear a neighboring stem or ledger line.
+        let own = b.grace_shape(placed[i].cr)
+        for part in b.grace_shape(next[i % next.len()].cr) {
+            if b.els[part.item].kind is .Accidental { continue }
+            let box = part.rect.padded(gap)
+            if own.any({ r => !(b.els[r.item].kind is .Accidental) && box.intersects(r.rect) }) { return false }
+        }
+    }
+    true
+}
 
 fn Bar.waits_for_end(b: Bar, c: Cr) -> bool { c.grace_after && c.seg == b.crs[c.main].seg }
 
@@ -235,24 +272,41 @@ priv fn Engraver.room_at_ghost_line(en: Engraver, s: ms_score.Score, bar: Bar, r
 }
 
 /// `TLayout::layoutGraceNotesGroup`.
-fn Engraver.place_grace_group(en: Engraver, s: ms_score.Score, mut bar: Bar, group: Vec<u32>) {
+priv fn Engraver.place_grace_group(en: Engraver, s: ms_score.Score, mut bar: Bar, group: Vec<u32>, columns: u64) {
     if en.align_grace_group(mut bar, s, group) { return }
     let st = en.space
     let face = bar.faces[bar.crs[group[0]].track.to_u64() / ms_score.VOICES]
     let row: Vec<ms_geom.ShapeElement> = []
-    let at: Vec<f64> = [0.0 for _ in 0..group.len()]
-    let k = group.len()
+    let at: Vec<f64> = [0.0 for _ in 0..columns]
+    let column: Vec<u32> = []
+    let k = columns
     while k > 0 {
         k -= 1
         let c = bar.crs[group[k]]
-        let own = bar.grace_shape(group[k])
+        let own: Vec<ms_geom.ShapeElement> = []
+        if columns == group.len() {
+            own = bar.grace_shape(group[k])
+        } else {
+            // On a repeat layout each chord is still at its previous x.
+            // Stack the signs at the common origin before measuring the ink.
+            column.clear()
+            let voice = k
+            while voice < group.len() {
+                let cr = group[voice]
+                bar.move_cr(cr, .{ x: -bar.crs[cr].pos.x, y: 0.0 })
+                column.push(cr)
+                voice += columns
+            }
+            en.restack_column(s, mut bar, column, [])
+            for cr in column { for part in bar.grace_shape(cr) { own.push(part) } }
+        }
         let others: Vec<ms_geom.ShapeElement> = []
         for r in row {
             let e = bar.els[r.item]
             if !(e.kind is .Stem) || e.staff == c.staff { others.push(r) }
         }
         let x = -st.shape_distance(bar, own, bar, others, face.spatium, 1.0).max(0.0)
-        if k + 1 < group.len() && c.stem != NONE {
+        if k + 1 < columns && c.stem != NONE && columns == group.len() {
             let next = bar.crs[group[k + 1]]
             let by = en.head_width(bar.els[c.notes]) - en.stem_width(s, bar, c, face)
             if next.up != c.up { x += if next.up { by } else { -by } }
@@ -302,8 +356,9 @@ fn Engraver.place_grace_group(en: Engraver, s: ms_score.Score, mut bar: Bar, gro
         let c = group[k]
         // On a line that isn't there they are in nobody's way.
         bar.crs[c].roomless = ghost
-        let aside = bar.crs[bar.crs[c].main].pos.x - bar.crs[parent].pos.x
-        bar.move_cr(c, .{ x: at[k] + x + aside + user_offset(s, bar.crs[c].item).x - bar.crs[c].pos.x, y: 0.0 })
+        let origin = bar.crs[group[k - k % columns]].main
+        let aside = bar.crs[bar.crs[c].main].pos.x - bar.crs[origin].pos.x
+        bar.move_cr(c, .{ x: at[k % columns] + x + aside + user_offset(s, bar.crs[c].item).x - bar.crs[c].pos.x, y: 0.0 })
     }
     if !last.grace_after && s.staff_type(home.to_u64(), bar.tick).is_tab() { en.shift_bent_stem(s, mut bar, last.main) }
 }
