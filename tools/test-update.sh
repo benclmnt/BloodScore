@@ -35,4 +35,5 @@ build_probe() {
 }
 build_probe old 9
 build_probe new 10
+build_probe launcher 0
 blood test --frozen update

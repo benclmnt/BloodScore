@@ -66,6 +66,14 @@ Run `tools/test-update.sh` in a disposable directory. The transfer tests use loc
 
 The Linux x86-64 rehearsal cancels a partial file, resumes a second attempt with twelve bytes missing and pauses before verification. A fresh offer for the same release rechecks the inventory and entire local archive before staging. Check that no transaction folder exists while paused and that the partial disappears after cancellation or successful verification. A changed prefix must fail verification and be discarded. Unexpected files and links must remain untouched. Studio still has no live download controls.
 
+## Rehearse the Windows launchers
+
+Run `tools/test-update.sh` from Git Bash in a Windows developer shell. The test builds a separate launcher with a disposable key and copies it to both `studio.exe` and `bscore.exe` in a private installation. It runs both entry points from another working directory before a trial, after an interrupted switch with a missing selector, and after commit. It checks a relative Unicode score path, spaces, quotes, a trailing backslash, an empty argument, standard output and the child exit code. The old program returns 12 and the new one returns 13. The expected sequence is 12, 12, 13 for each entry point.
+
+The selector contains an inventory digest. Each version has a directory named by that digest and a separate signed inventory in `.update/<digest>.install`. The launcher authenticates the version and compares the files before running a program. Recovery checks the journal, backup selector and both signed installations. A changed resource, missing proof or wrong key stops launch.
+
+On macOS and Linux this rehearsal uses local executables under the same filenames. A native Windows run still needs to check file locks, shell registration, Open With, streams and paths on the release filesystem. The published ZIP layout and the release signer have not switched to this format.
+
 ## Rehearse Linux eligibility
 
 Run `tools/test-update.sh` as a regular user on Linux x86-64. It builds two tiny local programs and uses an in-memory release source. It records the requests to verify that an extra score, insufficient write access, shared write access or an existing staging directory stops both transfers. A successful trial requests the inventory first, then the archive. The test adds a score again after staging and requires the second check to stop before the journal is written. It then moves that score to safety, switches the test programs and verifies the new installation with its own signed inventory. Other architectures exercise the unsupported-target path.
