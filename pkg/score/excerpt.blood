@@ -124,8 +124,8 @@ pub fn Links.remove(mut l: Links, link: u32, id: ItemId) {
 pub struct Copying {
     from: u64
     to: u64
-    /// Source track -> track in the copy.
-    tracks: Vec<u16>
+    /// Destination staves sharing one set of item and endpoint identities.
+    rows: Vec<PartStaff>
     /// Copies by source item.
     made: Vec<ItemId>
     /// Lines from note to note or chord to chord, whose copies wait for both ends.
@@ -136,8 +136,6 @@ pub struct Copying {
     crossing: Set<ItemId>
     /// The whole score is new, rather than one staff of it: objects of the whole system come along.
     fresh: bool
-    /// Every voice of the staves is copied.
-    whole: bool
     /// The copy stands in the same score, so what players read once isn't repeated.
     pub beside: bool
     /// Beside or not, lines of the system on the first staff come along.
@@ -147,7 +145,10 @@ pub struct Copying {
 }
 
 fn Copying.track(c: Copying, track: u64) -> u64 {
-    if track < c.tracks.len() { c.tracks[track].to_u64() } else { NO_TRACK.to_u64() }
+    for row in c.rows {
+        if row.display(track) is .Some(to) { return to }
+    }
+    NOWHERE
 }
 
 pub fn Copying.twin(c: Copying, id: ItemId) -> ItemId { c.made[id.index()] }
@@ -295,9 +296,8 @@ fn Doc.copy_segments(mut d: Doc, mut c: Copying, m: ItemId, to: ItemId) {
         seg = d.scores[c.from].segment(seg).next
     }
     // Track by track, for a clef and a bar line at the same place stand as they do when the later of them comes.
-    for from in 0..c.tracks.len() {
-        let track = c.tracks[from].to_u64()
-        if track == NOWHERE { continue }
+    for i in 0..c.rows.len() * VOICES {
+        let .Some((from, track)) = c.rows[i / VOICES].tracks(i % VOICES) else { continue }
         // Keys and meters stand in the first voice, even if that voice isn't shown.
         let first = from - from % VOICES
         seg = d.scores[c.from].measure(m).first_seg
@@ -307,7 +307,7 @@ fn Doc.copy_segments(mut d: Doc, mut c: Copying, m: ItemId, to: ItemId) {
             let ty = d.scores[c.from].segment(here).ty
             let rtick = d.scores[c.from].segment(here).rtick
             if ty.within(announced) { continue }
-            if !c.whole {
+            if from != first && track % VOICES == 0 {
                 let e = d.scores[c.from].el(here, first)
                 if e.ok() && !d.scores[c.from].is_generated(e) && d.scores[c.from].kind(e) is .Keysig | .Timesig && !c.twin(e).ok() {
                     let new = d.copy_tree(mut c, e, track - track % VOICES, true)
@@ -457,16 +457,19 @@ fn Doc.copy_spanners(mut d: Doc, mut c: Copying) {
     }
 }
 
-pub fn Doc.copying(d: Doc, from: u64, to: u64, move tracks: Vec<u16>, fresh: bool) -> Copying {
-    let made: Vec<ItemId> = Vec.with_capacity<ItemId>(d.scores[from].items.len())
-    for _ in 0..d.scores[from].items.len() { made.push(NO_ITEM) }
-    let whole = true
-    for i in 0..tracks.len() / VOICES {
-        let n: u64 = 0
-        for v in 0..VOICES { if tracks[i * VOICES + v] != NO_TRACK { n += 1 } }
-        if n != 0 && n != VOICES { whole = false }
-    }
-    Copying { from, to, tracks, made, lines: [], crossing: Set.new(), fresh, whole, beside: from == to }
+/// Copies of individual items whose owners supply the destination tracks.
+pub fn Doc.copying(d: Doc, from: u64, to: u64) -> Copying {
+    let made = Vec.filled(d.scores[from].items.len(), NO_ITEM)
+    Copying { from, to, rows: [], made, lines: [], crossing: Set.new(), fresh: false, beside: from == to }
+}
+
+priv fn Doc.copy_rows(d: Doc, from: u64, to: u64, move rows: Vec<PartStaff>, fresh: bool) -> Copying {
+    // Master order determines the order in which item links are allocated.
+    rows.sort_by { a, b => a.from.cmp(b.from) }
+    let c = d.copying(from, to)
+    c.rows = move rows
+    c.fresh = fresh
+    move c
 }
 
 // ---------------------------------------------------------------- making part scores
@@ -519,9 +522,7 @@ pub fn Doc.add_styled_excerpt(mut d: Doc, name: str, parts: [u64], move style: S
     s.page_offset = d.scores[0].page_offset
     s.synthesizer = d.scores[0].synthesizer.clone()
     s.version = d.scores[0].version
-    let tracks: Vec<u16> = []
-    for _ in 0..d.scores[0].ntracks() { tracks.push(NO_TRACK) }
-    let sources: Vec<u64> = []
+    let sources: Vec<(u64, u64)> = []
     for p in parts {
         let at = s.parts.len()
         let old = d.scores[0].parts[p].clone()
@@ -529,12 +530,11 @@ pub fn Doc.add_styled_excerpt(mut d: Doc, name: str, parts: [u64], move style: S
         for k in 0..old.staves {
             let new = s.parts[at].staff + k
             s.staves[new] = d.part_staff(old.staff + k, at)
-            for v in 0..VOICES { tracks[(old.staff + k) * VOICES + v] = (new * VOICES + v).to_u16() }
-            sources.push(old.staff + k)
+            sources.push((old.staff + k, new))
         }
     }
     d.scores.push(s)
-    let c = d.copying(0, to, tracks, true)
+    let c = d.copy_rows(0, to, [d.scores[to].staves[b].occurrence(a, b) for (a, b) in sources], true)
     for i in 0..d.scores[0].measures.len() { d.copy_measure(mut c, d.scores[0].measures[i], sources) }
     d.scores[to].retime()
     // What belongs to the system comes along with the first instrument.
@@ -588,8 +588,8 @@ fn Doc.part_staff(mut d: Doc, from: u64, part: u64) -> Staff {
     }
 }
 
-/// Adds the copy of a measure or frame at the end. `sources` has the master staff of every staff.
-fn Doc.copy_measure(mut d: Doc, mut c: Copying, m: ItemId, sources: [u64]) {
+/// Adds the copy of a measure or frame at the end. `sources` pairs each master staff with its destination.
+fn Doc.copy_measure(mut d: Doc, mut c: Copying, m: ItemId, sources: [(u64, u64)]) {
     let kind = d.scores[c.from].kind(m)
     if !(kind is .Measure) && d.scores[c.from].get_bool(m, .ExcludeFromOtherParts) {
         // The section still ends here, with the measure before.
@@ -619,11 +619,11 @@ fn Doc.copy_measure(mut d: Doc, mut c: Copying, m: ItemId, sources: [u64]) {
         d.scores[c.to].bars[row].repeat_count = old.repeat_count
         d.copy_settings(c.from, m, c.to, new, [.BreakMmr])
         if !sources.is_empty() {
-            for i in 0..sources.len() { d.copy_measure_staff(m, c.to, new, sources[i], i) }
+            for (from, staff) in sources { d.copy_measure_staff(m, c.to, new, from, staff) }
             d.copy_segments(mut c, m, new)
             // A part has its own signs, but its exact length (including
             // the fraction written for measure rests) comes from the master.
-            let top = d.scores[c.from].staff_meter(sources[0], old.tick)
+            let top = d.scores[c.from].staff_meter(sources[0].0, old.tick)
             d.scores[c.to].bars[row].timesig = d.scores[c.to].bar_meter(new, top)
         }
         // MuseScore's new measure has none before it yet. Laying out the part looks at that.
@@ -813,20 +813,6 @@ pub fn Score.unshared_copy(s: Score) -> Score {
     c
 }
 
-/// The source voice of each displayed slot. The file track list uses
-/// staff numbers, while a musical line follows a staff link. Both use
-/// this same packing of the voices the reader or user selected.
-fn Staff.voice_sources(staff: Staff) -> [Option<u64>; 4] {
-    let slots: [Option<u64>; 4] = [.None, .None, .None, .None]
-    let shown: u64 = 0
-    for voice in 0..VOICES {
-        if !staff.visible_voices[voice] { continue }
-        slots[shown] = .Some(voice)
-        shown += 1
-    }
-    slots
-}
-
 /// A second view can have a local number belonging to another instrument
 /// or no master number at all. Its music still comes from the linked staff.
 pub fn Score.voice_staff(master: Score, staff: Staff) -> Option<u64> {
@@ -849,10 +835,10 @@ pub fn Doc.map_tracks(mut d: Doc, excerpt: u64) {
         let numbered = d.scores[0].staff_numbered(staff.id)
         let source = if numbered.is_some() && staff.visible_voices == [true, true, true, true] { numbered } else { d.scores[0].voice_staff(staff) }
         let from = source ?? continue
-        let voices = staff.voice_sources()
+        let row = staff.occurrence(from, i)
         for slot in 0..VOICES {
-            let .Some(v) = voices[slot] else { break }
-            list.push(((from * VOICES + v).to_u16(), (i * VOICES + slot).to_u16()))
+            let .Some((a, b)) = row.tracks(slot) else { break }
+            list.push((a.to_u16(), b.to_u16()))
         }
     }
     d.excerpts[excerpt].tracks = list
@@ -991,10 +977,24 @@ pub fn Doc.append_staff(mut d: Doc, excerpt: u64, from: u64) -> Option<(StaffSta
 /// to the system.
 pub fn Doc.fill_from_master(mut d: Doc, excerpt: u64, staves: [(u64, u64)], fresh: bool) {
     let to = d.excerpts[excerpt].score
-    let tracks: Vec<u16> = []
-    for _ in 0..d.scores[0].ntracks() { tracks.push(NO_TRACK) }
-    for (a, b) in d.excerpts[excerpt].tracks { if staves.any({ x => x.0 == a.to_u64() / VOICES }) { tracks[a.to_u64()] = b } }
-    let c = d.copying(0, to, tracks, fresh)
+    // Each further occurrence needs its own copies of children and
+    // line endpoints. Keep distinct sources together for cross-staff lines.
+    let passes: Vec<Vec<PartStaff>> = []
+    let next = Vec.filled(d.scores[0].staves.len(), 0u64)
+    for (from, staff) in staves {
+        let pass = next[from]
+        if pass == passes.len() { passes.push([]) }
+        passes[pass].push(d.scores[to].staves[staff].occurrence(from, staff))
+        next[from] += 1
+    }
+    for pass in 0..passes.len() {
+        let c = d.copy_rows(0, to, std.mem.take(mut passes[pass]), fresh && pass == 0)
+        d.fill_part(mut c)
+    }
+}
+
+priv fn Doc.fill_part(mut d: Doc, mut c: Copying) {
+    let to = c.to
     let unnamed = d.scores[to].harmonies.is_empty()
     let count = d.scores[to].items.len()
     let m = d.scores[0].first_measure()
@@ -1003,19 +1003,20 @@ pub fn Doc.fill_from_master(mut d: Doc, excerpt: u64, staves: [(u64, u64)], fres
         d.copy_segments(mut c, m, new)
         d.copy_attached(mut c, m, new)
         d.scores[to].drop_empty_segments(new)
-        for (_, staff) in staves { d.scores[to].show_gaps(new, staff) }
+        for row in c.rows { d.scores[to].show_gaps(new, row.staff) }
         m = d.scores[0].next_measure(m)
         new = d.scores[to].next_measure(new)
     }
-    if !fresh { d.find_crossing(mut c, count) }
+    if !c.fresh { d.find_crossing(mut c, count) }
     d.copy_lines(mut c)
     d.copy_spanners(mut c)
     d.copy_chord_source(to, unnamed)
     if d.scores[0].concert_pitch != d.scores[to].concert_pitch { d.scores[to].write_transposed(count) }
     d.scores[to].rebuild_timeline()
-    for (a, b) in staves { d.copy_repeat_places(to, a, b) }
+    for row in c.rows { d.copy_repeat_places(to, row.from, row.staff) }
     // Without the first voice another is the first, which has rests wherever it has nothing, as when the file is read.
-    for (_, staff) in staves {
+    for row in c.rows {
+        let staff = row.staff
         if d.scores[to].staves[staff].visible_voices[0] { continue }
         for m in d.scores[to].measures.clone() { if d.scores[to].kind(m) is .Measure { d.scores[to].fill_gaps(m, staff) } }
     }
@@ -1228,11 +1229,9 @@ pub fn Doc.add_linked_tabs(mut d: Doc, voltas: bool) {
 /// Copies the music of a staff to another of the same score, linked (Excerpt::cloneStaff). What stands on
 /// the first voice there makes room. `voltas`: also the lines of the system that stand on the staff.
 pub fn Doc.copy_staff(mut d: Doc, score: u64, from: u64, to: u64, voltas: bool) {
-    let tracks: Vec<u16> = []
-    for i in 0..d.scores[score].ntracks() {
-        tracks.push(if i / VOICES == from { (to * VOICES + i % VOICES).to_u16() } else { NO_TRACK })
-    }
-    let c = d.copying(score, score, tracks, false)
+    // The two staves already have the same packing, including on a part.
+    let row = PartStaff { from, staff: to, slots: [.Some(0), .Some(1), .Some(2), .Some(3)] }
+    let c = d.copy_rows(score, score, [row], false)
     let last_clef: Option<ClefPair> = .None
     let m = d.scores[score].first_measure()
     while m.ok() {
