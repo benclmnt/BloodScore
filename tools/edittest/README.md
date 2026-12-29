@@ -208,6 +208,11 @@ neither or both. The generated bar is saved with each failure.
 The check reads the actual pitches, strings, frets and tie after the
 move, undo, redo and each MSCZ reopen.
 
+With `--about tab-columns 0 2` the same two quarter notes appear on
+standard notation and linked Common TAB. Exchange voices and flip stems
+from each staff. Check that both stems and both frets keep a common
+horizontal center live and on reopening.
+
 With `--about cross-staff`, both staves play triplets under one slur.
 The low six bits choose staff order, starting staff, bracket, number,
 tuplet placement and slur direction. Compare with the explicit MusicXML
