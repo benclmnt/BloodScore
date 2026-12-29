@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+namespace ms_draw
+
+/// The pixels per metre of a PNG file across and down, 2835 (72 to the inch) if it doesn't say, for a file that is only
+/// its pixels: none for one with a colour profile, words or 16 bits a channel, or cut short.
+priv fn plain_density(file: [u8]) -> Option<(u32, u32)> {
+    if !file.starts_with(b"\x89PNG\r\n\x1a\n") || file.len() < 33 || file[24] > 8 { return .None }
+    let density: (u32, u32) = (2835, 2835)
+    let at: u64 = 8
+    while at + 12 <= file.len() {
+        let size = std.bytes.load_u32_be(file, at).to_u64()
+        if size > file.len() - at - 12 { return .None }
+        let tag = file[at + 4..at + 8]
+        if tag == b"IEND" { return .Some(density) }
+        if tag == b"pHYs" {
+            if size != 9 { return .None }
+            if file[at + 16] == 1 { density = (std.bytes.load_u32_be(file, at + 8), std.bytes.load_u32_be(file, at + 12)) }
+        } else if !(tag == b"IHDR" || tag == b"PLTE" || tag == b"tRNS" || tag == b"bKGD" || tag == b"tIME" || tag == b"IDAT") { return .None }
+        at += 12 + size
+    }
+    .None
+}
+
+/// 255 / `a` as Qt has it on Apple's processors, which start from an estimate of 8 bits (`vrecpe`) and refine it once.
+priv fn rough_factor(a: u8) -> f32 {
+    // `a` = m / 512 * 2^e, with m from 256 to 511.
+    let m = a.to_u32()
+    let scale: f32 = 1.0
+    while m < 256 { m *= 2; scale *= 2.0 }
+    let estimate = (((1 << 19) / (2 * m + 1) + 1) / 2).to_f32() / 256.0 * scale / 512.0
+    let refined = estimate * (2.0 - a.to_f32() * estimate)
+    refined * 255.0
+}
+
+/// A colour as `QPixmap` keeps it: multiplied by its alpha `a`, and divided again to be written. Qt divides the last pixels
+/// of a row, up to three, in whole numbers.
+priv fn through_alpha(c: u8, a: u8, factor: f32, last: bool) -> u8 {
+    if a == 0 { return 0 }
+    let t = c.to_u32() * a.to_u32()
+    let kept = (t + (t >> 8) + 128) >> 8
+    if last { return std.num.min((kept * ((0xff00ff + a.to_u32() / 2) / a.to_u32()) + 0x8000) >> 16, 255).to_u8() }
+    std.num.min((kept.to_f32() * factor + 0.5).to_u32(), 255).to_u8()
+}
+
+/// The PNG `file` with these pixels as `QImage::save` writes it, if that's no larger than it.
+priv fn rewritten_png(file: [u8], width: u32, height: u32, rgba: [u8]) -> Option<Vec<u8>> {
+    let density = plain_density(file) ?? return .None
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0 || rgba.len() % 4 != 0 || rgba.len() / 4 != pixels { return .None }
+    let depth: u64 = 3
+    for i in 0..pixels { if rgba[4 * i + 3] != 255 { depth = 4; break } }
+    let factors = [if a == 0 { 0.0 } else { rough_factor(a.to_u8()) } for a in 0..256]
+    let whole = width.to_u64() / 4 * 4
+    let rows = std.bytes.Bytes.with_capacity(pixels * depth + height.to_u64())
+    for i in 0..pixels {
+        let x = i % width.to_u64()
+        if x == 0 { rows.push_byte(0) }
+        let a = rgba[4 * i + 3]
+        for k in 0..3 { rows.push_byte(if a == 255 { rgba[4 * i + k] } else { through_alpha(rgba[4 * i + k], a, factors[a.to_u64()], x >= whole) }) }
+        if depth == 4 { rows.push_byte(a) }
+    }
+    let enc = new_encoder(rows.len())
+    write_png(mut enc, mut rows, width, height, density, .Zlib, depth)
+    if rows.len() > file.len() { return .None }
+    .Some(std.bytes.Bytes.into_vec(move rows))
+}
+
+/// The colours of the pictures below, whose rewritten files are MuseScore 4.7.8's.
+priv fn sample(alpha: (u64, u64) -> u64) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.with_capacity(90 * 60 * 4)
+    for y in 0..60 { for x in 0..90 {
+        for c in [x * 3 % 256, y * 4 % 256, x * y % 251, alpha(x, y)] { rgba.push(c.to_u8()) }
+    } }
+    rgba
+}
+
+priv fn put_chunk(mut out: std.bytes.Bytes, tag: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(tag)
+    out.push_bytes(data)
+    out.push_u32_be(0)
+}
+
+/// A PNG file of nothing but its header, `more` and enough data to be larger than the picture written anew.
+priv fn large_file(more: [(str, Vec<u8>)], depth: u8 = 8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(0x89504e470d0a1a0a)
+    put_chunk(mut out, "IHDR", [0, 0, 0, 90, 0, 0, 0, 60, depth, 6, 0, 0, 0])
+    for (tag, data) in more { put_chunk(mut out, tag, data) }
+    put_chunk(mut out, "IDAT", Vec.filled<u8>(20000, 0))
+    put_chunk(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a picture at its own size is written anew as MuseScore writes it" {
+    let opaque = sample({ _, _ => 255 })
+    let clear = sample({ x, y => 255 - (x + y) % 200 })
+    let steps: [u64; 8] = [255, 128, 64, 1, 0, 200, 127, 254]
+    let edges = sample({ x, y => steps[(x + y) % 8] })
+    let phys: Vec<u8> = [0, 0, 11, 184, 0, 0, 7, 208, 1]
+    let cases: [(Vec<u8>, Vec<(str, Vec<u8>)>, u32); 4] = [(opaque.clone(), [], 0x6e902ac7), (clear, [], 0xedd2a115), (edges, [], 0x863798e1),
+        (opaque, [("pHYs", phys)], 0x3f58a279)]
+    for (rgba, more, crc) in cases {
+        let made = rewritten_png(large_file(more), 90, 60, rgba) ?? []
+        assert std.hash.crc32(made) == crc
+    }
+}
+
+test "a picture file stays as it is if it says more than its pixels, or is the smaller one" {
+    let rgba = sample({ _, _ => 255 })
+    for tag in ["sRGB", "gAMA", "iCCP", "tEXt", "eXIf", "acTL"] { assert rewritten_png(large_file([(tag.clone(), [0])]), 90, 60, rgba) is .None }
+    for tag in ["PLTE", "tRNS", "bKGD", "tIME"] { assert rewritten_png(large_file([(tag.clone(), [0])]), 90, 60, rgba) is .Some(_) }
+    assert rewritten_png(large_file([], 16), 90, 60, rgba) is .None
+    let made = rewritten_png(large_file([]), 90, 60, rgba) ?? []
+    // Itself, once more, is no larger. One a byte shorter stays: it has no end.
+    assert (rewritten_png(made, 90, 60, rgba) ?? []) == made
+    assert rewritten_png(made[..made.len() - 1], 90, 60, rgba) is .None
+    assert rewritten_png(b"\xff\xd8\xff", 90, 60, rgba) is .None && rewritten_png([], 90, 60, rgba) is .None
+    assert rewritten_png(large_file([]), 91, 60, rgba) is .None && rewritten_png(large_file([]), 0, 0, []) is .None
+}
+
+test "SVG takes the new file only for a picture drawn at its own size" {
+    let rgba = sample({ _, _ => 255 })
+    let file = large_file([])
+    let sizes: [(f64, f64, bool); 5] = [(90.0, 60.0, false), (90.9, 60.9, false), (89.0, 60.0, true), (90.0, 61.0, true), (45.0, 30.0, true)]
+    for (w, h, kept) in sizes {
+        let p = Painter.new("svgwriter")
+        p.draw_picture(ms_geom.Rect.new(0.0, 0.0, w, h), 90, 60, rgba, file)
+        assert (p.pixmaps[0].file == file) == kept
+    }
+}
