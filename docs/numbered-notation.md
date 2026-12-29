@@ -191,6 +191,8 @@ A bare question mark could hide a rest or several notes. The checker skips that 
 
 If the next bar is `| 4 5 [6~6] 7 |`, it has three sung notes if the 4 continues a tie and four otherwise. The checker flags any row outside those two counts. It also flags a three-slot verse alongside a four-slot verse because both must follow the same melody.
 
+A final `*` still rules out a hold in the next bar. For example, after a gap, `w1: *` under `| (2 3) |` skips the slurred pair or just the 3 if the 2 continues a tie. Neither reading leaves a syllable for `_` to sustain. If the skip itself is uncertain, flag its row with `w1?:`.
+
 If the start of a slur is hidden, copy its visible end even several bars later. For example, in `| 1 2 ? |` followed by `| 4 5 6 |` and `| 5) 4 3 |`, the entire middle bar continues the slur. Its lyric row can be `w1: |` while another verse sings all three digits. A new slur start without a closing mark rules out that reading.
 
 With a slur, different slot counts can agree. In `| 1 (2 3) 4 |` after a gap, `w1: Pa-gi ku` and `w2: Pa-gi da-tang` both fit a fresh 1. Verse 1 sings *gi* across 2 and 3 while verse 2 sings them separately. The three slots alone could also fit a tied 1 and separate syllables on 2, 3 and 4. Fill the gap and check again to verify the first attack and any holds before using the note chart.
