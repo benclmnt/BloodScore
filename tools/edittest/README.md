@@ -318,7 +318,13 @@ Run `tools/edittest.sh --marks --seed 33 --count 20` to replay the nightly
 MusicXML check. Fixed cases include changes after bar lines, repeated
 headers and final clefs on up to three staves. They also cover figures
 on time anchors in 4.50 and 4.70 files and a grace before a single
-figure or either end of a split line. The seeded cases move either
+figure or either end of a split line. Three stacks mix styled text,
+struck digits and combining strokes. Explicit native rows specify the
+expected order, digits and modifiers independently of the rich text.
+The destination checks insert an unreadable row between two digits
+and require both MusicXML and MXL to refuse without replacing the file.
+
+The seeded cases move either
 voice under held notes and add graces at random attacks. The first
 figure starts before the bar line and must end exactly where the
 next figure begins. The filename

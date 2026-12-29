@@ -122,7 +122,12 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertEqual(jobs[-53:], [{"in": str(p), "out": str(ref)} for p, _, ref in imports])
         self.assertEqual(first[:2], ["driver", "--check-marks"])
         self.assertEqual(first[2::2], second[2::2])
-        self.assertEqual(len(first[2::2]), 43)
+        self.assertEqual(len(first[2::2]), 46)
+        for name in ("bold", "lower", "mixed"):
+            expected = batch.OUT / f"stack-{name}-rows.mscx"
+            i = first.index(expected)
+            self.assertEqual(first[i + 1], batch.OUT / f"stack-{name}.musicxml")
+            self.assertIn({"in": str(first[i + 1]), "out": str(second[i + 1])}, jobs)
         for version in ("4.50", "4.70"):
             self.assertIn(batch.OUT / f"anchored-{version}.mscx", first[2::2])
         for case in ("single", "start", "stop"):

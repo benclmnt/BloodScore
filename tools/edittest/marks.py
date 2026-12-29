@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 import import_marks
+from destinations import bass_score
 from mix import render
 
 CASES = Path(__file__).with_name("regress")
@@ -71,6 +72,29 @@ def clefs(count, offset):
             f'{"".join(staves)}</Score></museScore>')
 
 
+def styled_figures(root):
+    # Read the expected stack from explicit MSCX items. Rich text
+    # and its MusicXML translation must not define their own answers.
+    six = '<sym>figbass6Raised</sym>'
+    five = '<sym>figbass5</sym>'
+    lower = five + '<sym>figbassCombiningLowering</sym>'
+    raise_five = five + '<sym>figbassCombiningRaising</sym>'
+    sharp, backslash, slash = 4, 7, 8  # MSCX FiguredBassModifier values
+    cases = [
+        ("bold", [six, "<b>5</b>"], [(0, 6, backslash), (0, 5, 0)]),
+        ("lower", [six, lower], [(0, 6, backslash), (0, 5, backslash)]),
+        ("mixed", [raise_five, "<i>#</i>4", lower], [(0, 5, slash), (sharp, 4, 0), (0, 5, backslash)]),
+    ]
+    for name, lines, expected in cases:
+        source = root / f"stack-{name}.mscx"
+        source.write_text(bass_score("<text>" + "<br/>".join(lines) + "</text>"))
+        control = root / f"stack-{name}-rows.mscx"
+        rows = "".join(f"<FiguredBassItem><prefix>{prefix}</prefix><digit>{digit}</digit>"
+                       f"<suffix>{suffix}</suffix></FiguredBassItem>" for prefix, digit, suffix in expected)
+        control.write_text(bass_score(rows))
+        yield source, control
+
+
 def sources(root, seed=0, count=20):
     # Exercise every position under a held note that coincides with an
     # attack on the other voice, and offsets with no attack at all.
@@ -129,11 +153,14 @@ def sources(root, seed=0, count=20):
 
 def run(root, seed=0, count=20):
     inputs = list(sources(root, seed, count))
-    exported = [root / f"{p.stem}.musicxml" for p in inputs]
+    stacks = list(styled_figures(root))
+    sources_to_export = inputs + [source for source, _ in stacks]
+    inputs.extend(control for _, control in stacks)
+    exported = [root / f"{p.stem}.musicxml" for p in sources_to_export]
     reopened = [root / f"{p.stem}-studio.mscx" for p in inputs]
     probes = [(p, root / f"{p.stem}-ours.mscx", root / f"{p.stem}-studio.mscx")
               for p in import_marks.sources(root, seed)]
-    render(os.environ["BSCORE"], [*zip(inputs, exported), *((p, ours) for p, ours, _ in probes)], root)
+    render(os.environ["BSCORE"], [*zip(sources_to_export, exported), *((p, ours) for p, ours, _ in probes)], root)
     # Studio's typing test checks both outputs against the live score.
     # Reopen both in MuseScore in the same job as the other marks.
     jobs = [*zip(exported, reopened), *((p, studio) for p, _, studio in probes)]

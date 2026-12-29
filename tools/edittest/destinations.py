@@ -285,8 +285,27 @@ def linked_voices(binary, root, fixture):
             raise ValueError(f"selection {selection} expected {expected}, got {actual}")
 
 
+def bass_score(figures):
+    return ('<museScore version="4.70"><Score><Part><Staff/><Instrument/></Part>'
+            '<Staff id="1"><Measure><voice><FiguredBass><ticks>1/1</ticks>'
+            f'{figures}</FiguredBass><Chord><durationType>whole</durationType>'
+            '<Note><pitch>60</pitch><tpc>14</tpc></Note></Chord></voice></Measure></Staff></Score></museScore>')
+
+
+def figure_refusal(binary, root, extension):
+    song = root / "figures.mscx"
+    output = song.with_suffix(extension)
+    args = ["-o", output, song]
+    song.write_text(bass_score("<text>6<br/>5</text>"))
+    check(binary, root, args, 0, root, output)
+    song.write_text(bass_score("<text>6<br/>?<br/>5</text>"))
+    check(binary, root, args, EXPORT_REFUSED, root)
+
+
 def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
+    if case.startswith("figures."):
+        return figure_refusal(binary, root, Path(case).suffix)
     if case == "linked-voices":
         return linked_voices(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/tablature-2.mscz")
     if case == "mnx-slash":
@@ -349,7 +368,8 @@ def main():
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", "linked-voices", *cuts, *mei, "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
+                 "in-place", "in-place-test", "archive", "linked-voices", "figures.musicxml", "figures.mxl",
+                 *cuts, *mei, "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
