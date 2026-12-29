@@ -56,6 +56,10 @@ any score, Beethoven 9/IV included, open in well under half a second.
   more case. A growing chain of `if`/`else` or `match` arms over element kinds, staff kinds or commands is the smell: push
   the decisions up into one place near the edge, and keep the lower layers functional and branch-free (data and tables in,
   data out, no special cases). Say in the commit which issues the redesign covers.
+  Always fix the general case. The usual root causes (user): impossible states that the types can represent; the same fact
+  decided in two places (DRY); too few domain types (data-oriented design: a duration, a staff relation, a mark's anchor as
+  types and tables, not loose ints, flags and strings); and imperative `if`/`else` code where a table or a type would decide.
+  Look for these first.
 - **Parse, don't validate; parse once, at the edges (user: very important).** Every input is turned into typed values that can
   only hold valid states, exactly once, where it enters: file readers (`.mscx`, MusicXML, MIDI, ...), the CLI, the clipboard,
   MIDI in, UI events, edit scripts. Past that edge, code takes the parsed types and never re-checks, re-parses strings or carries
