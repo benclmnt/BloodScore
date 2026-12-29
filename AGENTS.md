@@ -50,6 +50,12 @@ any score, Beethoven 9/IV included, open in well under half a second.
   (files, output, documented formats), not by translating its C++, is ours (`SPDX-License-Identifier: MIT`). Translated
   logic and ported MuseScore tests stay GPL-3.0-only. When you replace translated code with your own design, change the
   header, and say in the commit that the new code wasn't translated from MuseScore.
+- **Fix the class, not the case (user).** For every bug, above all a fuzz-found one, first search the fixed and open issues
+  and `git log` for the same kind of failure (the same mark lost by another command, the same property dropped on another
+  save path, the same staff relation). Fix them together by redesigning the code that lets them happen, not by adding one
+  more case. A growing chain of `if`/`else` or `match` arms over element kinds, staff kinds or commands is the smell: push
+  the decisions up into one place near the edge, and keep the lower layers functional and branch-free (data and tables in,
+  data out, no special cases). Say in the commit which issues the redesign covers.
 - **Parse, don't validate; parse once, at the edges (user: very important).** Every input is turned into typed values that can
   only hold valid states, exactly once, where it enters: file readers (`.mscx`, MusicXML, MIDI, ...), the CLI, the clipboard,
   MIDI in, UI events, edit scripts. Past that edge, code takes the parsed types and never re-checks, re-parses strings or carries
