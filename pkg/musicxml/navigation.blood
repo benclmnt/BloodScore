@@ -1,15 +1,67 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace ms_musicxml
 
-// MusicXmlParserDirection::handleRepeats. A sound selects the playback
-// operation even when the displayed words describe a different one. Known
-// difference: words that say more of the same one, such as "D.C. al Fine"
-// beside a plain dacapo, say where it ends and goes on.
-priv struct Navigation {
-    marker: ms_score.MarkerType = .User
-    jump: ms_score.JumpType = .User
-    segno: str = ""
-    coda: str = ""
+// A sound names the return point. Only the continuation ("al Fine",
+// "al Coda") may need to come from the words beside it.
+priv enum ReturnPoint { Start, Segno(str) }
+priv enum Finish { End, Fine, Coda(str) }
+priv enum Navigation {
+    Text
+    Fine
+    Segno(str)
+    Coda(str)
+    ToCoda(str)
+    Jump(ReturnPoint, Finish)
+}
+
+// MusicXML has separate namespaces for segnos and codas. Native labels
+// share one namespace, including the section boundaries and Fine.
+@derive(Eq, Hash)
+priv enum Destination { Segno(str), Coda(str), Turn(str) }
+
+priv struct Routes {
+    labels: Map<Destination, str> = Map.new()
+    used: Set<str> = Set.new()
+    turns: Vec<(ms_score.ItemId, str, str)> = []
+    jumps: Vec<(ms_score.ItemId, str)> = []
+}
+
+priv fn Routes.label(mut r: Routes, move key: Destination, preferred: str) -> str {
+    if r.labels.get_view(key) is .Some(old) { return old.to_owned() }
+    let label = preferred.clone()
+    let index = r.used.len()
+    while label is "start" | "end" | "fine" || !r.used.insert(label.clone()) {
+        index += 1
+        label = "$preferred-$index"
+    }
+    r.labels.insert(move key, label.clone())
+    label
+}
+
+priv fn Routes.coda(mut r: Routes, name: str) -> str {
+    r.label(.Coda(name.clone()), if name == "coda" { "codab" } else { name.clone() })
+}
+
+// A D.S. or D.C. al Coda returns to the passage containing the To Coda
+// sign. Its sound, not the jump's words, names the eventual destination.
+// Resolve after every part, since either sign can be on a different staff.
+priv fn finish_routes(mut s: ms_score.Score, mut routes: Routes) {
+    let jumps = std.mem.take(mut routes.jumps)
+    for (jump, number) in jumps {
+        let best = ms_score.NO_ITEM
+        let target = ""
+        for (turn, suffix, name) in routes.turns {
+            if suffix != number || s.tick(turn) > s.tick(jump) { continue }
+            if best.ok() && s.tick(best) >= s.tick(turn) { continue }
+            best = turn
+            target = name.clone()
+        }
+        if !best.ok() { continue }
+        // Older Studio exports use 1 for an unqualified To Coda.
+        if target == "1" && !routes.labels.contains(.Coda(target.clone())) { target = "codab$number" }
+        s.put(jump, .PlayUntil, .Str(s.get_str(best, .Label)))
+        s.put(jump, .ContinueAt, .Str(routes.coda(target)))
+    }
 }
 
 priv fn sign_words(text: str) -> str {
@@ -35,56 +87,55 @@ priv fn numbered_sign(words: str) -> (str, str) {
     (words[0..end].trim(), if end + 1 < words.len() { words[end..].clone() } else { "" })
 }
 
-/// Whether a sound of a direction makes a jump or a marker of it.
-priv fn sound_navigates(d: Document, sound: u64) -> bool {
-    if sound == 0 { return false }
-    for name in ["coda", "dacapo", "dalsegno", "fine", "segno", "tocoda"] { if !d.attr(sound, name).is_empty() { return true } }
-    false
-}
-
-priv fn match_navigation(d: Document, sound: u64, words: str) -> Navigation {
-    let (stem, number) = numbered_sign(words)
+priv fn navigation(d: Document, sound: u64, text: str) -> Navigation {
     if sound != 0 {
-        if !d.attr(sound, "coda").is_empty() { return Navigation { marker: .Coda, coda: number } }
-        if !d.attr(sound, "dacapo").is_empty() {
-            let said = match_words(words)
-            return if said.jump is .DcAlFine | .DcAlCoda { said } else { Navigation { jump: .Dc } }
+        let coda = d.attr(sound, "coda")
+        if !coda.is_empty() { return .Coda(move coda) }
+        let dc = d.attr(sound, "dacapo")
+        let ds = d.attr(sound, "dalsegno")
+        if dc == "yes" || !ds.is_empty() {
+            let origin: ReturnPoint = if dc == "yes" { .Start } else { .Segno(move ds) }
+            let finish = match match_words(sign_words(text)) {
+                .Jump(.Start, end) if origin is .Start => end
+                .Jump(.Segno(_), end) if origin is .Segno(_) => end
+                _ => Finish.End
+            }
+            return .Jump(move origin, move finish)
         }
-        if !d.attr(sound, "dalsegno").is_empty() {
-            let said = match_words(words)
-            return if said.jump is .DsAlFine | .DsAlCoda { said } else { Navigation { jump: .Ds, segno: number } }
-        }
-        if !d.attr(sound, "fine").is_empty() { return Navigation { marker: .Fine } }
-        if !d.attr(sound, "segno").is_empty() { return Navigation { marker: .Segno, segno: number } }
-        if !d.attr(sound, "tocoda").is_empty() { return Navigation { marker: .Tocoda, coda: number } }
+        let fine = d.attr(sound, "fine")
+        if !fine.is_empty() && fine != "no" { return .Fine }
+        let segno = d.attr(sound, "segno")
+        if !segno.is_empty() { return .Segno(move segno) }
+        let to = d.attr(sound, "tocoda")
+        if !to.is_empty() { return .ToCoda(move to) }
+        if !dc.is_empty() || !fine.is_empty() { return .Text }
     }
-    match_words(words)
+    if d.options.infer_text_type { match_words(sign_words(text)) } else { .Text }
 }
 
 priv fn match_words(words: str) -> Navigation {
     let (stem, number) = numbered_sign(words)
-    if words == "fine" { return Navigation { marker: .Fine } }
-    if stem is "segno" | "segno segno" { return Navigation { marker: .Segno, segno: number } }
-    if stem is "coda" | "coda coda" { return Navigation { marker: .Coda, coda: number } }
-    if stem is "to coda" | "to coda coda" { return Navigation { marker: .Tocoda, coda: number } }
-    if !stem.starts_with("d") { return Navigation {} }
+    if words == "fine" { return .Fine }
+    if stem is "segno" | "segno segno" { return .Segno("segno$number") }
+    if stem is "coda" | "coda coda" { return .Coda("codab$number") }
+    if stem is "to coda" | "to coda coda" { return .ToCoda("codab$number") }
+    if !stem.starts_with("d") { return .Text }
     let fine = words.ends_with(" al fine")
     let coda = stem.ends_with(" al coda")
     let command = if coda || fine { stem[0..stem.len() - 8].trim() } else { stem.clone() }
     if command.ends_with(")") && (fine || coda) {
-        let i = command.find("(") ?? return Navigation {}
+        let i = command.find("(") ?? return .Text
         command = command[0..i].trim()
     }
     let (head, index) = numbered_sign(command)
     let short = head.replace(".", "").replace(" ", "")
-    if short is "dc" | "dacapo" | "dcapo" | "dac" {
-        return Navigation { jump: if fine { .DcAlFine } else if coda { .DcAlCoda } else { .Dc }, coda: number }
-    }
+    let finish: Finish = if fine { .Fine } else if coda { .Coda(number.clone()) } else { .End }
+    if short is "dc" | "dacapo" | "dcapo" | "dac" { return .Jump(.Start, move finish) }
     if short is "ds" | "dss" | "dsegno" | "dalsegno" | "delsegno" | "dals" | "dels" {
         let segno = if !fine && !coda { number.clone() } else if coda && index.is_empty() && short == "dss" { "ii" } else { index }
-        return Navigation { jump: if fine { .DsAlFine } else if coda { .DsAlCoda } else { .Ds }, segno, coda: number }
+        return .Jump(.Segno("segno$segno"), move finish)
     }
-    Navigation {}
+    .Text
 }
 
 priv fn detached_number(mut s: ms_score.Score, m: ms_score.ItemId, at: ms_score.Fraction, track: u64, above: bool) -> str {
@@ -107,45 +158,50 @@ priv fn append_label(mut s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.P
     s.put(id, pid, .Str("$base$number"))
 }
 
-priv fn create_sign(mut s: ms_score.Score, nav: Navigation, track: u64) -> ms_score.ItemId {
-    let id = s.create(if nav.jump is .User { .Marker } else { .Jump }, track)
-    if nav.jump is .User {
-        s.set_marker(id, nav.marker)
-        append_label(mut s, id, .Label, if nav.marker is .Segno { nav.segno } else { nav.coda })
-    } else {
-        s.set_jump(id, nav.jump)
-        append_label(mut s, id, .JumpTo, nav.segno)
-        if nav.jump is .DsAlCoda | .DcAlCoda {
-            append_label(mut s, id, .PlayUntil, nav.coda)
-            append_label(mut s, id, .ContinueAt, nav.coda)
+priv fn create_sign(mut s: ms_score.Score, nav: Navigation, track: u64, number: str, mut routes: Routes) -> ms_score.ItemId {
+    let id = s.create(if nav is .Jump(_, _) { .Jump } else { .Marker }, track)
+    match nav {
+        .Text => ()
+        .Fine => s.set_marker(id, .Fine)
+        .Segno(name) => {
+            s.set_marker(id, .Segno)
+            s.put(id, .Label, .Str(routes.label(.Segno(name.clone()), name)))
+        }
+        .Coda(name) => {
+            s.set_marker(id, .Coda)
+            s.put(id, .Label, .Str(routes.coda(name)))
+        }
+        .ToCoda(name) => {
+            s.set_marker(id, .Tocoda)
+            s.put(id, .Label, .Str(routes.label(.Turn(name.clone()), "coda$number")))
+        }
+        .Jump(origin, finish) => {
+            let dc = origin is .Start
+            s.set_jump(id, match finish {
+                .End => if dc { .Dc } else { .Ds }
+                .Fine => if dc { .DcAlFine } else { .DsAlFine }
+                .Coda(_) => if dc { .DcAlCoda } else { .DsAlCoda }
+            })
+            if origin is .Segno(name) { s.put(id, .JumpTo, .Str(routes.label(.Segno(name.clone()), name))) }
+            if finish is .Coda(suffix) {
+                append_label(mut s, id, .PlayUntil, suffix)
+                append_label(mut s, id, .ContinueAt, suffix)
+            }
         }
     }
     id
 }
 
-/// Known difference: without text inference MuseScore makes staff text of a direction whose sound is a jump or a marker,
-/// and plays on. The sign stands on the first staff, where playback and exports look for it, with the direction's own
-/// words. The same sign again in the bar, as in files that repeat it in each part, stays a text.
-priv fn sounding_sign(mut s: ms_score.Score, d: Document, target: ms_score.ItemId, tag: TimedTag, last: u64, words: str, nav: Navigation) -> bool {
-    let id = create_sign(mut s, nav, 0)
-    let c = s.first_child(target)
-    while c.ok() {
-        if s.track(c) == 0 && s.same_sign(c, id) { s.items[id.index()].flags |= ms_score.REMOVED; return false }
-        c = s.next(c)
-    }
-    if words.is_empty() { s.put(id, .Visible, .Bool(false)) } else { s.put(id, .Text, .Str(words.clone())) }
-    if d.attr(last, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
-    read_color(mut s, id, d.attr(last, "color"))
-    set_direction_placement(mut s, id, direction_placement(d, tag.node, 0))
-    s.add(target, id)
-    read_offset(mut s, d, id, last)
-    true
+priv fn same_route(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> bool {
+    if !s.same_sign(a, b) { return false }
+    if s.kind(a) is .Marker { return s.get_str(a, .Label) == s.get_str(b, .Label) }
+    s.get_str(a, .JumpTo) == s.get_str(b, .JumpTo) && s.get_str(a, .PlayUntil) == s.get_str(b, .PlayUntil)
+        && s.get_str(a, .ContinueAt) == s.get_str(b, .ContinueAt)
 }
 
-priv fn import_navigation(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, staff: u64, sound: u64, last: u64, words: str, mut signs: MeasureDirections, mut codas: Vec<u64>) -> bool {
-    let nav = match_navigation(d, sound, sign_words(words))
-    if nav.marker is .User && nav.jump is .User { return false }
-    let left = nav.marker is .Segno | .Coda
+priv fn import_navigation(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, staff: u64, nav: Navigation, last: u64, words: str, mut signs: MeasureDirections, mut pending: DeferredItems) -> bool {
+    if nav is .Text { return false }
+    let left = nav is .Segno(_) | .Coda(_)
     // A right-aligned sign at beat one belongs to the preceding bar;
     // conversely a segno or coda at the end belongs to the next bar.
     let near_start = tag.at.to_real() < 0.5 * s.measure(m).ticks.to_real()
@@ -154,19 +210,19 @@ priv fn import_navigation(mut s: ms_score.Score, d: Document, m: ms_score.ItemId
         let other = if left { s.next_measure(m) } else { s.prev_measure(m) }
         if other.ok() { target = other }
     }
-    if !d.options.infer_text_type { return sounding_sign(mut s, d, target, tag, last, words, nav) }
-    let track = staff * ms_score.VOICES
+    let infer = d.options.infer_text_type && !d.named(tag.node, "sound")
+    let track = if infer { staff * ms_score.VOICES } else { 0 }
     let text = words.clone()
-    if left { text.push(detached_number(mut s, m, tag.at, track, d.attr(tag.node, "placement") == "above")) }
-    if nav.marker is .Coda | .Tocoda {
-        if signs.coda { return true }
-        signs.coda = true
-        if !text.contains("<sym>coda</sym>") {
-            text.push("\n")
-            for _ in 0..std.num.max(nav.coda.len(), 1) { text.push("<sym>coda</sym>") }
-        }
+    let number = if nav is .Coda(_) | .ToCoda(_) { numbered_sign(sign_words(words)).1 } else { "" }
+    if infer && left { text.push(detached_number(mut s, m, tag.at, track, d.attr(tag.node, "placement") == "above")) }
+    if infer && nav is .Coda(_) | .ToCoda(_) && !text.contains("<sym>coda</sym>") {
+        text.push("\n")
+        for _ in 0..std.num.max(number.len(), 1) { text.push("<sym>coda</sym>") }
     }
-    if nav.marker is .Segno && text.contains("<sym>segno</sym>") {
+    // Only inferred adjacent symbols form one numbered sign. Named
+    // destinations at the same position have independent identities.
+    let inferred_segno = infer && nav is .Segno(_) && d.child(tag.node, "sound") == 0
+    if inferred_segno && text.contains("<sym>segno</sym>") {
         for (at, prev) in signs.segnos {
             if at != tag.at { continue }
             let old = s.get_str(prev, .Text)
@@ -174,17 +230,32 @@ priv fn import_navigation(mut s: ms_score.Score, d: Document, m: ms_score.ItemId
             let joined = "$old $text"
             let suffix = ""
             for _ in 1..joined.split("<sym>segno</sym>").len() { suffix.push("i") }
-            append_label(mut s, prev, .Label, suffix)
+            s.put(prev, .Label, .Str(pending.routes.label(.Segno("segno$suffix"), "segno$suffix")))
             s.put(prev, .Text, .Str(move joined))
             return true
         }
     }
-    let id = create_sign(mut s, nav, track)
-    if nav.marker is .Segno { signs.segnos.push((tag.at, id)) }
+    let id = create_sign(mut s, nav, track, number, mut pending.routes)
+    if !infer || nav is .Coda(_) | .ToCoda(_) {
+        let c = s.first_child(target)
+        while c.ok() {
+            if s.track(c) == track && same_route(s, c, id) { s.items[id.index()].flags |= ms_score.REMOVED; return infer }
+            c = s.next(c)
+        }
+    }
+    if inferred_segno { signs.segnos.push((tag.at, id)) }
+    if nav is .ToCoda(name) { pending.routes.turns.push((id, number, name.clone())) }
+    if nav is .Jump(_, .Coda(suffix)) { pending.routes.jumps.push((id, suffix.clone())) }
     if !text.is_empty() { s.put(id, .Text, .Str(move text)) }
+    else if !infer { s.put(id, .Visible, .Bool(false)) }
     if d.attr(last, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
-    if nav.marker is .Coda { codas.push(s.measure(target).index.to_u64()) }
+    if infer && nav is .Coda(_) { pending.codas.push(s.measure(target).index.to_u64()) }
+    if !infer {
+        read_color(mut s, id, d.attr(last, "color"))
+        set_direction_placement(mut s, id, direction_placement(d, tag.node, 0))
+    }
     s.add(target, id)
+    if !infer { read_offset(mut s, d, id, last) }
     true
 }
 
@@ -288,7 +359,7 @@ test "barline markers keep explicit labels and colors without text inference" {
 
 // Unlike direction-type, barline signs are explicit markers even with
 // text inference off. Right-barline signs cannot follow the last measure.
-priv fn barline_markers(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, node: u64, staff: u64) {
+priv fn barline_markers(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, node: u64, staff: u64, mut routes: Routes) {
     let it = d.children(node)
     while it.next(d) is .Some(i) {
         let segno = d.named(i, "segno")
@@ -299,10 +370,73 @@ priv fn barline_markers(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, 
         let id = s.create(.Marker, staff * ms_score.VOICES)
         s.set_marker(id, if segno { .Segno } else { .Coda })
         let label = d.attr(node, if segno { "segno" } else { "coda" })
-        if !label.is_empty() { s.put(id, .Label, .Str(move label)) }
+        if !label.is_empty() { s.put(id, .Label, .Str(if segno { routes.label(.Segno(label.clone()), label) } else { routes.coda(label) })) }
         let sym = d.attr(i, "smufl")
         if !sym.is_empty() { s.put(id, .Text, .Str("<sym>${ms_score.plain_markup(sym)}</sym>")) }
         read_color(mut s, id, d.attr(i, "color"))
         s.add(target, id)
+    }
+}
+
+priv fn played_bars(s: ms_score.Score) -> Vec<i32> {
+    let list = s.repeat_list(true)
+    let bar = 4 * ms_score.DIVISION
+    [list.written(i * bar) / bar + 1 for i in 0..list.ticks() / bar]
+}
+
+test "named navigation: identical segnos return to the named bar even after native reopen" {
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    let a = sound_direction("<segno/>", "segno='A'")
+    let b = sound_direction("<segno/>", "segno='B'")
+    for infer in [false, true] {
+        for name in ["A", "B"] {
+            let back = sound_direction("<words>D.S.</words>", "dalsegno='$name'")
+            let s = ImportOptions { infer_text_type: infer }.decode(sound_score(["$a$rest", rest.clone(), "$b$rest", "$rest$back"], 1))?
+            let order: Vec<i32> = if name == "A" { [1,2,3,4,1,2,3,4] } else { [1,2,3,4,3,4] }
+            assert played_bars(s) == order
+            assert s.get_str(s.child(s.last_measure(), .Jump), .JumpTo) == name
+            assert played_bars(ms_mscx.read_mscx(ms_mscx.write_mscx(s))?) == order
+        }
+    }
+}
+
+test "named navigation: an explicit no overrides even inferred Da Capo words" {
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    for infer in [false, true] {
+        for words in ["D.C.", "rit."] {
+            let off = sound_direction("<words>$words</words>", "dacapo='no'")
+            let s = ImportOptions { infer_text_type: infer }.decode(sound_score([rest.clone(), "$rest$off"], 1))?
+            assert !s.child(s.last_measure(), .Jump).ok()
+            assert played_bars(s) == [1,2]
+            assert std.text.from_utf8(ms_mscx.write_mscx(s))?.contains(">$words<")
+        }
+    }
+}
+
+test "named navigation: To Coda selects the named coda even when both look alike" {
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    let a = sound_direction("<coda/>", "coda='A'")
+    let b = sound_direction("<coda/>", "coda='B'")
+    let back = sound_direction("<words>D.C. al Coda</words>", "dacapo='yes'")
+    for name in ["A", "B"] {
+        let to = sound_direction("<words>To Coda</words>", "tocoda='$name'")
+        let s = decode(sound_score(["$rest$to", "$rest$back", "$a$rest", "$b$rest"], 1))?
+        let order: Vec<i32> = if name == "A" { [1,2,1,3,4] } else { [1,2,1,4] }
+        assert played_bars(s) == order
+        assert played_bars(ms_mscx.read_mscx(ms_mscx.write_mscx(s))?) == order
+        assert played_bars(decode(encode(s, ExportOptions { debug: true })?)?) == order
+    }
+}
+
+test "named navigation: section names and shared segno and coda names cannot collide" {
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    for name in ["start", "end", "fine", "1"] {
+        let sign = "<barline location='left' segno='$name'><segno/></barline>"
+        let to = sound_direction("<words>To Coda</words>", "tocoda='$name'")
+        let back = sound_direction("<words>D.S. II al Coda</words>", "dalsegno='$name'")
+        let coda = sound_direction("<coda/>", "coda='$name'")
+        let s = decode(sound_score([rest.clone(), "$sign$rest$to", "$rest$back", rest.clone(), "$coda$rest"], 1))?
+        assert played_bars(s) == [1,2,3,2,5]
+        assert played_bars(ms_mscx.read_mscx(ms_mscx.write_mscx(s))?) == [1,2,3,2,5]
     }
 }
