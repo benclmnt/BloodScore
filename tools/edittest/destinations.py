@@ -25,8 +25,9 @@ def tree(root):
     return result
 
 
-# Failure.NotSupported, InFileLoad, OutFileOpen and format export refusals as process exit statuses.
-PARTS_REFUSED = 4
+# Failure.NotSupported, ConvertFailed, InFileLoad, OutFileOpen and format export refusals as process exit statuses.
+NOT_SUPPORTED = 4
+CONVERT_FAILED = 1303 % 256
 INPUT_REFUSED = 1320 % 256
 OUTPUT_REFUSED = 1330 % 256
 EXPORT_REFUSED = 1333 % 256
@@ -98,7 +99,7 @@ def inline_parts(binary, source, root, case):
                     raise ValueError(f"notes or ties changed in {name}")
         return
     flags = ["-t"] if case == "in-place-test" else []
-    check(binary, root, [*flags, "-o", song, song], OUTPUT_REFUSED if flags else PARTS_REFUSED, root)
+    check(binary, root, [*flags, "-o", song, song], OUTPUT_REFUSED if flags else NOT_SUPPORTED, root)
 
 
 # The same written D belongs to timpani or to a named snare in a kit.
@@ -391,6 +392,26 @@ def mnx_missing(binary, root):
     check(binary, root, ["-o", output, song], INPUT_REFUSED, root)
 
 
+def voice_bounds(binary, root):
+    # An out-of-range voice can still resolve to a real track on the next staff.
+    song, script, output = root / "two.mscx", root / "exchange.edit", root / "result.mscx"
+    shutil.copyfile(Path(__file__).with_name("regress") / "late-entry.mscx", song)
+    args = ["--edit-script", script, "-o", output, song]
+    for pair in ("12", "15", "51", "11"):
+        script.write_text(f"case range-action 1 1 0 0 voice-x{pair}\n")
+        if pair == "12":
+            check(binary, root, args, 0, root, output)
+            upper, lower = ET.parse(output).findall("./Score/Staff")
+            pitches = [v.findtext("Chord/Note/pitch") for v in upper.find("Measure").findall("voice")]
+            if pitches != [None, "72"] or lower.findtext("Measure/voice/Chord/Note/pitch") != "48":
+                raise ValueError("voice-x12 must exchange the upper voices and leave the bass alone")
+        else:
+            try:
+                check(binary, root, args, CONVERT_FAILED, root)
+            except ValueError as error:
+                raise ValueError(f"voice-x{pair} {error}") from error
+
+
 def linked_voices(binary, root, fixture):
     # Derive the expected tracks from the file itself. If the editor
     # and its contract both swap twice, comparing them cannot detect it.
@@ -444,6 +465,8 @@ def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
     if case.startswith("figures."):
         return figure_refusal(binary, root, Path(case).suffix)
+    if case == "voice-bounds":
+        return voice_bounds(binary, root)
     if case == "linked-voices":
         return linked_voices(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/tablature-2.mscz")
     if case == "mnx-intervals":
@@ -482,7 +505,7 @@ def exercise(binary, fixtures, root, case):
     if case == "link":
         link = root / "link.mscx"
         link.symlink_to(main.relative_to(root))
-        return check(binary, root, [*edit, "-o", link, link], PARTS_REFUSED, root)
+        return check(binary, root, [*edit, "-o", link, link], NOT_SUPPORTED, root)
     if case == "destination":
         return check(binary, root, [*edit, "-o", main, song], OUTPUT_REFUSED, root)
 
@@ -493,7 +516,7 @@ def exercise(binary, fixtures, root, case):
         other = "./E\u0301tude.mscx"
         if not (folder / other).exists() or not renamed.samefile(folder / other):
             return "distinct names on this filesystem"
-        return check(binary, folder, [*edit, "-o", other, other], PARTS_REFUSED, root)
+        return check(binary, folder, [*edit, "-o", other, other], NOT_SUPPORTED, root)
 
     # A refusal must not be the only way to pass. A bare input name
     # with a stale manifest must still repack all four excerpts.
@@ -512,7 +535,7 @@ def main():
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", "linked-voices", "figures.musicxml", "figures.mxl",
+                 "in-place", "in-place-test", "archive", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
                  *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:

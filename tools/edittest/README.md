@@ -1028,6 +1028,11 @@ or both. Each edit must make the same single exchange in both views
 and leave the following bar alone. The expected pitches come directly
 from the original MSCZ.
 
+On two independent staves, `voice-x12` on the upper one must leave
+the bass untouched. The destination check sends invalid pairs directly
+to the CLI. A fifth voice in either position and two copies of the same
+voice must all leave the valid edition intact.
+
 The MNX transposition probe writes C through B in fourteen parts,
 using major and perfect intervals in both directions. It checks all
 98 concert pitches and both spellings on import and native reopen.
