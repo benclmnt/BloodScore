@@ -2,11 +2,6 @@
 /// Copied into a disposable workspace by tools/test-update.sh.
 namespace update
 
-priv fn program(home: str, studio: bool) -> str {
-    if std.os.target() is .Windows { return std.path.join(home, if studio { "studio.exe" } else { "bscore.exe" }) }
-    std.path.join(std.path.join(home, "bin"), if studio { "bloodscore" } else { "bscore" })
-}
-
 priv fn launch(home: str, studio: bool, reject: bool) -> i32 needs { std.sys.Process } {
     let cmd = std.sys.command(program(home, studio))
     std.sys.in_dir(mut cmd, home)
@@ -18,68 +13,6 @@ priv fn launch(home: str, studio: bool, reject: bool) -> i32 needs { std.sys.Pro
 
 priv fn probe_programs(path: str) -> bool needs { std.sys.Process } {
     launch(path, false, false) == 13 && launch(path, true, false) == 13
-}
-
-priv fn put_program(path: str, binary: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let f = std.sys.AtomicFile.create(path, 0o700)?
-    f.write_all(binary) catch { e => {
-        f.abort()
-        fail e
-    } }
-    f.commit_durable(.Stable)?
-}
-
-priv fn probe_file(mut list: std.bytes.Bytes, name: str, mode: u16, data: [u8]) {
-    list.push_u64_le(name.len())
-    list.push_str(name)
-    list.push_u16_le(mode)
-    list.push_byte(2)
-    list.push_u64_le(data.len())
-    list.push_bytes(std.crypto.sha256(data))
-}
-
-/// Build the native release shape from the local test executable. Both
-/// programs must observe their own matching resource on either side of a trial.
-priv fn packaged_probe(binary: [u8]) -> CheckedDownload fails { zip.Error, Rejection } {
-    let list = std.bytes.Bytes.new()
-    let expanded = 2 * binary.len() + 3
-    if std.os.target() is .Windows {
-        let archive = zip.Archive.new()
-        archive.put("BloodScore/studio.exe", binary, .Deflated)?
-        archive.put("BloodScore/bscore.exe", binary, .Deflated)?
-        archive.put("BloodScore/font", b"new", .Deflated)?
-        list.push_u64_le(3)
-        probe_file(mut list, "bscore.exe", 0, binary)
-        probe_file(mut list, "font", 0, b"new")
-        probe_file(mut list, "studio.exe", 0, binary)
-        return trial_download(.Windows, archive.to_bytes(), move list, expanded)?
-    }
-    let tar = std.bytes.Bytes.new()
-    let v = example().version
-    let root = linux_root(v.text())
-    record(mut tar, "$root/", 53, 0o755, b"")
-    record(mut tar, "$root/bin/", 53, 0o755, b"")
-    record(mut tar, "$root/bin/bscore", 48, 0o755, binary)
-    record(mut tar, "$root/bin/bloodscore", 48, 0o755, binary)
-    record(mut tar, "$root/font", 48, 0o644, b"new")
-    tar.push_bytes([0u8; 1024])
-    list.push_u64_le(2)
-    list.push_u64_le(3)
-    list.push_str("bin")
-    list.push_u16_le(0o40755)
-    list.push_byte(1)
-    list.push_u64_le(2)
-    probe_file(mut list, "bloodscore", 0o100755, binary)
-    probe_file(mut list, "bscore", 0o100755, binary)
-    probe_file(mut list, "font", 0o100644, b"new")
-    trial_download(.Linux(v), std.compress.gzip.compress(tar), move list, expanded)?
-}
-
-priv fn install_probe(home: str, binary: [u8], resource: str) -> Tree needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
-    std.sys.Fs.make_dir_all(std.path.join(home, "bin"))?
-    for studio in [false, true] { put_program(program(home, studio), binary)? }
-    std.sys.write_text(std.path.join(home, "font"), resource)?
-    identify(home)?
 }
 
 priv fn probe_switch(root: str, layout: Storage) -> Switch
@@ -212,31 +145,18 @@ layer LocalPackages(package: CheckedDownload, log: std.sync.Channel<str>): Relea
     }
 }
 
-priv fn signed_probe(binary: [u8]) -> CheckedDownload fails { zip.Error, Rejection } {
-    let plain = packaged_probe(binary)?
-    let v = example().version
-    let proof = test_certificate(v, plain.inventory)
-    let tar = insert_certificate(v, plain.unpack()?.bytes, proof)?
-    trial_download(.Linux(v), move tar, with_certificate(plain.inventory, proof)?, plain.expanded + proof.len())?
+priv fn certified_probe(live: str, v: Version) needs { std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError, Problem } {
+    install_signed_probe(live, v, std.sys.Fs.read("old.exe")?)?
 }
 
 priv fn probe_offer(package: CheckedDownload, root: str, serial: u64 = 10) -> Found
     needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
-    let m = example()
-    m.serial = serial
-    m.linux_x64.size = package.archive.len()
-    m.linux_x64.expanded = package.expanded
-    m.linux_x64.sha256 = std.enc.hex_32(std.crypto.sha256(package.archive))
-    m.linux_x64.inventory = package.tree.name()
-    let bytes = std.bytes.of_str(std.json.encode(m))
+    let bytes = probe_manifest(package, serial)
     let seed = [17u8; 32]
     let key = std.crypto.ed25519_public(seed)
     let signature = std.crypto.ed25519_sign_bytes(seed, bytes)
-    let .Some(index) = lookup(listing(bytes.len()))? else { fail .Content }
-    for item in mut index.assets {
-        if item.id == 47 { item.size = package.archive.len() }
-        if item.id == 48 { item.size = package.inventory.len() }
-    }
+    let .Some(index) = lookup(listing(bytes.len(), package.archive.len(), package.inventory.len()))? else { fail .Content }
     let feed = Feed { directory: root.clone(), key }
     let release = index.accept(feed, bytes, signature)?
     Found { feed, listing: index, release }
@@ -246,19 +166,6 @@ priv fn mode(path: str, bits: u32) needs { std.os.Libc } fails { std.os.Errno } 
     let dir = std.os.DirFd.open_dir_nofollow(path)?
     defer dir.close_quiet()
     std.os.fchmod(dir.raw_fd(), bits)?
-}
-
-priv fn certified_probe(live: str, v: Version) needs { std.os.Libc, std.sys.Fs }
-    fails { std.os.Errno, std.sys.IoError, Problem } {
-    let _ = install_probe(live, std.sys.Fs.read("old.exe")?, "old")?
-    let proof = test_certificate(v, tree_inventory(live)?)
-    let dir = std.os.DirFd.open_dir_nofollow(live)?
-    defer dir.close_quiet()
-    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
-    let file = dir.open_at_bytes(std.bytes.of_str(INSTALL_FILE), flags, 0o600)?
-    defer std.os.close_quiet(move file)
-    std.os.write_all(file, proof)?
-    std.os.fchmod(file.borrow().raw_fd(), 0o644)?
 }
 
 test "a changed Linux home refuses the transfer and a changed staged home refuses handoff" {

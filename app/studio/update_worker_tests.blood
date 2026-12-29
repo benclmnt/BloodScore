@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+namespace studio
+
+priv fn await_wakes(wakes: std.sync.Channel<bool>, count: u64) {
+    for _ in 0..count { assert (wakes.recv() ?? false) }
+}
+
+test "Studio update worker handles playback and dismissal before recording a signed reply" {
+    provide { std.sys.Host, std.os.Libc, WakeHost, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("check-worker")?
+        defer dir.close_quiet()
+        let client = update.Client.new(dir.path(), std.crypto.ed25519_public([51u8; 32]), VERSION)?
+        let s = App {}
+        let pipe = UpdatePipe.new()
+        defer pipe.release()
+        let pump = UpdatePump {}
+        let wakes: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move wakes)
+        let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move log)
+        scope {
+            let worker = fork {
+                provide { update.Recorded(log) } {
+                    pipe.serve(client.clone(), .None) { let _ = wakes.send(true) }
+                }
+            }
+            let _ = pump.step(mut s, pipe, 1)
+            await_wakes(wakes, 1)
+            assert pump.step(mut s, pipe, 1)
+            assert s.updates is .Some(u) && u.sheet is .First(true)
+            s.on(.Updates { msg: .Toggle })
+            s.on(.Updates { msg: .Confirm })
+            s.on(.Updates { msg: .Manual })
+            let _ = pump.step(mut s, pipe, 2)
+            await_wakes(wakes, 2)
+            s.play.playing = true
+            let _ = pump.step(mut s, pipe, 3)
+            await_wakes(wakes, 1)
+            assert pump.step(mut s, pipe, 3)
+            assert s.updates is .Some(u) && u.state is .News(.Waiting)
+            s.play.playing = false
+            let _ = pump.step(mut s, pipe, 4)
+            await_wakes(wakes, 2)
+            s.on(.Updates { msg: .Later })
+            let _ = pump.step(mut s, pipe, 5)
+            await_wakes(wakes, 1)
+            assert pump.step(mut s, pipe, 5)
+            assert s.updates is .Some(u) && !u.open() && u.state is .News(.Quiet)
+            pipe.stop()
+            worker.join_ok()
+        }
+        assert client.settings()?.daily == .Some(false) && client.settings()?.last.is_none()
+        let requests = 0u64
+        while Result.ok(log.try_recv()).is_some() { requests += 1 }
+        assert requests == 8
+    }
+}
+
+test "Studio update worker stages a signed Linux download and reopens the offer offline" {
+    if !(std.os.target() is .Linux) || std.os.host_arch_raw() != .Some(.X86_64) || std.os.current_euid() == .Some(0) { return }
+    provide { std.sys.Host, std.os.Libc, WakeHost, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("studio-stage")?
+        defer dir.close_quiet()
+        let probe = update.StudioProbe.new(dir.path())?
+        let s = App {}
+        let pipe = UpdatePipe.new()
+        defer pipe.release()
+        let pump = UpdatePump {}
+        let wakes: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move wakes)
+        let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move log)
+        scope {
+            let worker = fork {
+                provide { update.ProbeRelease(probe, log) } {
+                    pipe.serve(probe.client(), .Some(probe.destination())) { let _ = wakes.send(true) }
+                }
+            }
+            let _ = pump.step(mut s, pipe, 1)
+            await_wakes(wakes, 1)
+            assert pump.step(mut s, pipe, 1)
+            s.on(.Updates { msg: .Confirm })
+            let _ = pump.step(mut s, pipe, 2)
+            await_wakes(wakes, 2)
+            let _ = pump.step(mut s, pipe, 3)
+            await_wakes(wakes, 1)
+            assert pump.step(mut s, pipe, 4)
+            assert s.updates is .Some(u) && u.state is .News(.Available(n)) && n.size().is_some()
+            for suffix in ["/latest", "/42", "/41"] {
+                assert Result.ok(log.try_recv()) is .Some(url) && url.ends_with(suffix)
+            }
+            assert Result.ok(log.try_recv()).is_none()
+            s.on(.Updates { msg: .Details })
+            s.on(.Updates { msg: .Install(1) })
+            let _ = pump.step(mut s, pipe, 5)
+            await_wakes(wakes, 2)
+            assert pump.step(mut s, pipe, 6)
+            pipe.stop()
+            worker.join_ok()
+        }
+        assert s.updates is .Some(u) && !u.open() && u.state is .Ready(r) && r.number() == "0.1.10"
+        assert !s.quit && s.restart.is_none() && s.jobs.is_empty()
+        for suffix in ["/48", "/47"] {
+            assert Result.ok(log.try_recv()) is .Some(url) && url.ends_with(suffix)
+        }
+        assert Result.ok(log.try_recv()).is_none()
+        let again = App {}
+        let .Some(staged) = probe.offline()? else { assert false; return }
+        again.offer_restart(move staged)
+        again.on(.Updates { msg: .Manual })
+        assert again.updates is .Some(u) && u.open() && u.state is .Ready(r) && r.number() == "0.1.10"
+        assert again.restart.is_none() && !again.quit
+        again.on(.Updates { msg: .Restart })
+        assert again.restart.is_some() && !again.quit
+        assert std.sys.Fs.read_text(std.path.join(dir.path(), "Piano Études/font"))? == "old"
+    }
+}
+
+test "Studio update worker keeps the first choice on shutdown without starting a queued request" {
+    provide { std.sys.Host, std.os.Libc, WakeHost } {
+        let dir = std.r#test.TempDir.with_prefix("quit-worker")?
+        defer dir.close_quiet()
+        let client = update.Client.new(dir.path(), std.crypto.ed25519_public([51u8; 32]), VERSION)?
+        let s = App {}
+        s.update_reply(client.settings()?, .Quiet)
+        s.on(.Updates { msg: .Confirm })
+        let pipe = UpdatePipe.new()
+        defer pipe.release()
+        let pump = UpdatePump {}
+        let _ = pump.step(mut s, pipe, 7)
+        let _ = pump.step(mut s, pipe, 8)
+        pipe.stop()
+        let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move log)
+        let wakes = 0u64
+        provide { update.Recorded(log) } {
+            pipe.serve(client.clone(), .None) { wakes += 1 }
+        }
+        assert wakes == 1 && Result.ok(log.try_recv()).is_none()
+        assert client.settings()?.daily == .Some(true)
+        assert client.poll(.Idle, 9)?.0 is .Start(_)
+    }
+}

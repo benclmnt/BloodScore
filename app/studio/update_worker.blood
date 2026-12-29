@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+/// One serial worker owns the schedule and transport. The window returns
+/// each report with the latest activity and commands before the worker
+/// can record success. A transfer has its own cancellation checkpoints.
+namespace studio
+
+struct CheckTurn {
+    revision: u64
+    work: update.Work
+    now: u64
+    commands: Vec<update.Command>
+    reports: Vec<update.Report>
+}
+
+enum UpdateOrder { Check(CheckTurn), Download(DownloadJob), Stop }
+
+enum UpdateEvent {
+    Display { revision: u64, settings: update.Settings, news: update.News }
+    Report(update.Report)
+    Download(DownloadReply)
+    Failed(u64)
+}
+
+struct UpdatePipe {
+    orders: std.sync.Channel<UpdateOrder>
+    events: std.sync.Channel<UpdateEvent>
+    gauge: DownloadGauge
+    blocked: std.sync.Atomic<bool>
+}
+
+fn UpdatePipe.new() -> UpdatePipe {
+    UpdatePipe {
+        orders: std.sync.Channel.new(0), events: std.sync.Channel.new(0)
+        , gauge: DownloadGauge.new(), blocked: std.sync.Atomic.new(false)
+    }
+}
+
+fn UpdatePipe.stop(p: UpdatePipe) {
+    p.blocked.store(true, .Relaxed)
+    p.gauge.pause.store(true, .Relaxed)
+    let _ = p.orders.send(.Stop)
+}
+
+fn UpdatePipe.release(move p: UpdatePipe) {
+    std.sync.Channel.release(move p.orders)
+    std.sync.Channel.release(move p.events)
+}
+
+priv fn CheckTurn.resolve(move turn: CheckTurn, mut client: update.Client) -> (UpdateEvent, update.Action)
+    needs { std.sys.Fs } fails { std.sys.IoError, update.Problem } {
+    for cmd in move turn.commands { let _ = client.send(move cmd)? }
+    let (action, news) = client.poll(turn.work, turn.now)?
+    for report in move turn.reports {
+        let result = client.finish(move report, turn.now)?
+        if !(result is .Quiet) { news = move result }
+    }
+    (.Display { revision: turn.revision, settings: client.settings()?, news: move news }, move action)
+}
+
+fn UpdatePipe.serve(p: UpdatePipe, move client: update.Client, destination: Option<update.Destination>, wake: () -> ())
+    needs { std.sys.Fs, std.os.Libc, update.ReleaseTransport, WakeHost } {
+    loop {
+        let order = p.orders.recv() catch { std.sync.ChannelClosed { .. } => return }
+        match move order {
+            .Stop => return
+            .Download(job) => {
+                let _ = p.events.send(.Download(job.run(p.gauge)))
+                wake()
+            }
+            .Check(turn) => {
+                // A newer activity wake may already be queued behind
+                // this turn. Persist choices, but defer its request.
+                if p.blocked.load(.Relaxed) { turn.work = .Busy }
+                let revision = turn.revision
+                let reply: Option<(UpdateEvent, update.Action)> = try turn.resolve(mut client)
+                let (display, action) = move reply ?? (UpdateEvent.Failed(revision), update.Action.Wait)
+                let _ = p.events.send(move display)
+                wake()
+                if move action is .Start(check) {
+                    let report = check.run()
+                    if destination is .Some(d) { report = report.for_editor(d) }
+                    let _ = p.events.send(.Report(move report))
+                    wake()
+                }
+            }
+        }
+    }
+}
+
+/// Pumped on window wakes. Unrelated frames do not touch the filesystem.
+@derive(Copy)
+struct UpdatePump {
+    revision: u64 = 0
+    work: Option<update.Work> = .None
+    minute: Option<u64> = .None
+    received: u64 = 0
+}
+
+fn App.update_commands(mut s: App) -> Vec<update.Command> {
+    let .Some(u) = std.mem.replace(mut s.updates, .None) else { return [] }
+    let commands = std.mem.take(mut u.commands)
+    s.updates = .Some(move u)
+    move commands
+}
+
+fn UpdatePump.step(mut pump: UpdatePump, mut s: App, p: UpdatePipe, now: u64) -> bool needs { std.sys.Clock } {
+    let work = s.check_work()
+    let commands = s.update_commands()
+    let changed = pump.work != .Some(work) || !commands.is_empty()
+    if changed {
+        p.blocked.store(work is .Busy, .Relaxed)
+        pump.revision += 1
+        // A manual sheet can outlive a just-finished result still in
+        // transit when playback starts. Join or requeue it in either case.
+        if pump.work == .Some(.Idle) && work is .Busy && s.updates is .Some(u) && u.open() && u.state is .News(.Checking) {
+            commands.push(.Manual)
+        }
+    }
+    let draw = false
+    let reports: Vec<update.Report> = []
+    while move Result.ok(p.events.try_recv()) is .Some(event) {
+        match move event {
+            .Report(r) => reports.push(move r)
+            .Download(reply) => { s.download_reply(move reply); draw = true }
+            .Display { revision, settings, news } => if revision == pump.revision {
+                s.update_reply(settings, move news)
+                draw = true
+            }
+            .Failed(revision) => if revision == pump.revision && s.updates is .Some(u) {
+                let settings = update.Settings { daily: .Some(u.daily), last: .None }
+                s.update_reply(settings, .Offline)
+                draw = true
+            }
+        }
+    }
+    let minute = now / 60
+    if changed || pump.minute != .Some(minute) && work is .Idle || !reports.is_empty() {
+        pump.work = .Some(work)
+        pump.minute = .Some(minute)
+        let turn = CheckTurn { revision: pump.revision, work, now, commands, reports }
+        let _ = p.orders.send(.Check(move turn))
+    }
+    if move s.download_job(p.gauge) is .Some(job) { let _ = p.orders.send(.Download(move job)) }
+    if s.updates is .Some(u) && u.state is .Download(d) && d.received != pump.received {
+        pump.received = d.received
+        draw = true
+    }
+    draw
+}
