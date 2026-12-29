@@ -6,6 +6,8 @@ namespace ms_mscx
 // consumes exactly one subtree (child loop, text, rich_text or skip).
 pub struct Reader {
     priv scan: ScoreInput
+    /// The rest of the file, if it is still packed.
+    priv more: Supply = Supply.nothing()
     priv stack: Vec<xml.Token>
     priv connectors: Vec<Connector> = []
     priv old_spans: Vec<OldSpan> = []
@@ -49,12 +51,17 @@ pub fn Reader.owned(move input: Vec<u8>) -> Reader {
 }
 
 /// Reads a file of an archive while it is unpacked: only the piece in work is there, and the tags open around it.
-fn Reader.unpacking(file: zip.Entry) -> Reader {
+fn Reader.unpacking(file: zip.Entry) -> Reader { Reader.supplied(Supply.here(file)) }
+
+/// Reads a file of which the pieces come from `unpack_ahead`.
+fn Reader.receiving(file: zip.Entry, pieces: std.sync.Channel<Piece>) -> Reader { Reader.supplied(Supply.received(file, pieces)) }
+
+priv fn Reader.supplied(move more: Supply) -> Reader {
     // An unfinished token can straddle two pieces. Keep both and the
     // deflate history without growing; larger tokens and pinned text vary.
-    let room = std.num.min(file.uncompressed_size, 2 * (PIECE + UNPACK_SLACK) + UNPACK_HISTORY + 4096) + 1 + UNPACK_SLACK
-    let r = Reader { scan: ScoreInput { data: Vec.with_capacity(room), bom: 0, end: 0, more: Unpacker.new(file) }, stack: Vec.with_capacity(16) }
-    r.scan.extend()
+    let room = std.num.min(more.left(), 2 * (PIECE + UNPACK_SLACK) + UNPACK_HISTORY + 4096) + 1 + UNPACK_SLACK
+    let r = Reader { scan: ScoreInput { data: Vec.with_capacity(room), bom: 0, end: 0 }, more: move more, stack: Vec.with_capacity(16) }
+    r.scan.extend(mut r.more)
     if r.scan.end >= 3 && r.scan.data[0] == 239 && r.scan.data[1] == 187 && r.scan.data[2] == 191 {
         r.scan.fed = 3
         r.scan.base = 3
@@ -71,8 +78,7 @@ pub struct ScoreInput {
     priv base: u64 = 0
     /// Where the text in `data` ends.
     priv end: u64
-    /// The rest of the file, if it is still packed, and whether that turned out to be spoilt.
-    priv more: Unpacker = Unpacker.nothing()
+    /// Whether what was still packed turned out to be spoilt.
     priv spoilt: bool = false
     /// Whether what was read has to stay, and how many bytes of it are gone.
     priv pinned: bool = false
@@ -82,7 +88,7 @@ pub struct ScoreInput {
 }
 
 /// Text unpacked at once.
-priv const PIECE: u64 = 131072
+const PIECE: u64 = 131072
 /// Text that has to be ahead for the shortcuts of `Reader.child` and `Reader.scalar`, if the file has as much.
 priv const AHEAD: u64 = 256
 
@@ -91,21 +97,21 @@ pub fn ScoreInput.buffer(s: ScoreInput) -> [u8] { s.data.view_of()[s.bom..s.end]
 pub fn ScoreInput.offset(s: ScoreInput) -> u64 { s.fed - s.scanner.buffered_bytes() }
 
 /// How much of the text is still to be read.
-fn ScoreInput.left(s: ScoreInput) -> u64 { s.end - s.bom - s.offset() + s.more.left() }
+fn Reader.left(r: Reader) -> u64 { r.scan.end - r.scan.bom - r.scan.offset() + r.more.left() }
 
 /// Unpacks another piece, after what is there.
-priv fn ScoreInput.extend(mut s: ScoreInput) {
-    let limit = s.end + std.num.min(PIECE, s.more.left() + 1)
+priv fn ScoreInput.extend(mut s: ScoreInput, mut more: Supply) {
+    let limit = s.end + std.num.min(PIECE, more.left() + 1)
     let room = limit + UNPACK_SLACK
     if s.data.len() < room { s.data.resize_u8(room, 0) }
-    if (try s.more.fill(mut s.data, s.end, limit)) is .Ok(end) { s.end = end } else {
+    if (try more.fill(mut s.data, s.end, limit)) is .Ok(end) { s.end = end } else {
         // `Reader.invalid` tells.
         s.spoilt = true
-        s.more = Unpacker.nothing()
+        more.stop()
     }
 }
 
-priv fn ScoreInput.next(mut s: ScoreInput) -> xml.Step fails { xml.Error } {
+priv fn ScoreInput.next(mut s: ScoreInput, mut more: Supply) -> xml.Step fails { xml.Error } {
     loop {
         match s.scanner.next()? {
             .Eof => return .Eof,
@@ -113,8 +119,8 @@ priv fn ScoreInput.next(mut s: ScoreInput) -> xml.Step fails { xml.Error } {
                 // push compacts up to the unfinished token. Open tags,
                 // rich text and inline styles can span multiple windows.
                 s.base = s.offset()
-                while s.fed == s.end - s.bom && !s.more.is_done() {
-                    s.extend()
+                while s.fed == s.end - s.bom && !more.is_done() {
+                    s.extend(mut more)
                     s.pending_cut = true
                 }
                 if s.spoilt { fail .Truncated { at: s.fed } }
@@ -126,7 +132,7 @@ priv fn ScoreInput.next(mut s: ScoreInput) -> xml.Step fails { xml.Error } {
                 let end = std.num.min(close + 1, limit)
                 s.scanner.push(s.data.view_of()[s.bom + s.fed..s.bom + end])
                 s.fed = end
-                if end == len && s.more.is_done() { s.scanner.finish() }
+                if end == len && more.is_done() { s.scanner.finish() }
             },
             .Token { token } => {
                 let t = token
@@ -161,7 +167,8 @@ priv fn Reader.compact(mut r: Reader) {
         // In nesting order each destination ends before the next source
         // and the retained history. No separate copy of the tags is needed.
         let to: u64 = 0
-        for t in mut r.stack {
+        for i in 0..r.stack.len() {
+            let t = r.stack[i]
             let from = t.start
             r.scan.data.copy_within(to, from, t.end - from)
             t.start = to
@@ -173,6 +180,7 @@ priv fn Reader.compact(mut r: Reader) {
             t.body_start = t.body_start - from + to
             t.body_end = t.body_end - from + to
             to = t.end
+            r.stack[i] = t
         }
         r.scan.data.copy_within(open, cut, r.scan.end - cut)
         r.scan.gone += (cut - open).to_i64()
@@ -208,7 +216,7 @@ priv fn Reader.next(mut r: Reader) -> Option<xml.Token> fails { Error } {
         t.kind = .EndTag
         return .Some(t)
     }
-    let step = r.scan.next() catch { _ => fail r.invalid() }
+    let step = r.scan.next(mut r.more) catch { _ => fail r.invalid() }
     let .Token { token } = step else {
         if !r.stack.is_empty() { fail r.invalid() }
         return .None
@@ -236,9 +244,9 @@ pub fn Reader.child(mut r: Reader) -> bool fails { Error } {
     // MuseScore writes indentation and bare tags for the common case.
     // Consume them together, but never bypass a pending scanner token.
     if r.plain() {
-        if r.scan.end - r.scan.fed < AHEAD && !r.scan.more.is_done() {
+        if r.scan.end - r.scan.fed < AHEAD && !r.more.is_done() {
             r.compact()
-            r.scan.extend()
+            r.scan.extend(mut r.more)
         } else if r.scan.pending_cut && !r.scan.pinned { r.compact() }
         let buf = r.scan.buffer()
         let start = r.scan.fed
@@ -439,7 +447,14 @@ pub fn Reader.int(mut r: Reader) -> i64 fails { Error } {
 
 /// 0 for none, and in files before MuseScore 4 for one that can't be read or needs more than 32 bits.
 pub fn Reader.number(mut r: Reader) -> i32 fails { Error } {
-    let s = r.text()?
+    let start = r.scan.fed
+    let short = r.scalar()
+    if short is .Some(end) {
+        // Digits alone need no text made of them.
+        let digits: Option<i64> = try std.num.parse_i64_bytes(r.scan.buffer()[start..end])
+        if digits is .Some(v) && v >= std.i32.MIN.to_i64() && v <= std.i32.MAX.to_i64() { return v.to_i32() }
+    }
+    let s = if short is .Some(end) { std.text.from_utf8_lossy(r.scan.buffer()[start..end]) } else { r.scan_text()? }
     std.num.parse_i32(s.trim()) ?? r.instead(s, 0)?
 }
 

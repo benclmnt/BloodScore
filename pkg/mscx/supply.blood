@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: MIT
+namespace ms_mscx
+
+// Where the text of a packed file comes from while it is read: unpacked by the reader itself, or by another thread ahead of it.
+// Unpacking is about a fifth of the work of opening a large score, and needs nothing of the rest.
+
+/// Pieces that may wait for the reader. It takes longer than unpacking, so without a limit most of the text would be there at once.
+priv const PIECES_AHEAD: u64 = 8
+/// Shorter files are read before another thread gets going.
+priv const WORTH_A_THREAD: u64 = 4 * PIECE
+
+/// What `unpack_ahead` hands over.
+enum Piece {
+    Text(Vec<u8>)
+    /// The rest, after which everything was found to be as the archive says.
+    Last(Vec<u8>)
+    Spoilt
+}
+
+struct Supply {
+    /// Has nothing if the pieces are received.
+    priv own: Unpacker
+    priv pieces: Option<view std.sync.Channel<Piece>> = .None
+    /// Of what is received: bytes still to come, by what the archive says.
+    priv due: u64 = 0
+}
+
+fn Supply.nothing() -> Supply { Supply { own: Unpacker.nothing() } }
+fn Supply.here(e: zip.Entry) -> Supply { Supply { own: Unpacker.new(e) } }
+fn Supply.received(e: zip.Entry, pieces: std.sync.Channel<Piece>) -> Supply {
+    Supply { own: Unpacker.nothing(), pieces: .Some(pieces), due: e.uncompressed_size }
+}
+
+fn Supply.left(s: Supply) -> u64 { s.own.left() + s.due }
+fn Supply.is_done(s: Supply) -> bool { s.pieces.is_none() && s.own.is_done() }
+
+/// Nothing more is to come.
+fn Supply.stop(mut s: Supply) {
+    s.own = Unpacker.nothing()
+    s.pieces = .None
+    s.due = 0
+}
+
+/// Adds to the first `from` bytes of `out`, as `Unpacker.fill` does. A piece that is received can be of any length.
+fn Supply.fill(mut s: Supply, mut out: Vec<u8>, from: u64, limit: u64) -> u64 fails { zip.Error } {
+    let .Some(pieces) = s.pieces else { return s.own.fill(mut out, from, limit)? }
+    // Closed without a last piece, it is as cut off as a file that ends too early.
+    let piece = pieces.recv() catch { _ => fail .Malformed }
+    let last = piece is .Last(_)
+    let (.Text(text) | .Last(text)) = move piece else { fail .Malformed }
+    let end = from + text.len()
+    if out.len() < end + UNPACK_SLACK { out.resize_u8(end + UNPACK_SLACK, 0) }
+    out.copy_from_slice(from, text, 0, text.len())
+    s.due -= std.num.min(s.due, text.len())
+    if last { s.stop() }
+    end
+}
+
+/// Whether another thread should unpack `e` for its reader.
+fn worth_a_thread(e: zip.Entry) -> bool needs { std.tasks.Tasks } { e.uncompressed_size >= WORTH_A_THREAD && std.tasks.Tasks.width() > 1 }
+
+fn piece_channel() -> std.sync.Channel<Piece> { std.sync.Channel.new(PIECES_AHEAD) }
+
+/// Unpacks `e` for `Reader.receiving`, up to its end, what is wrong with it, or the reader's closing the channel.
+fn unpack_ahead(e: zip.Entry, to: std.sync.Channel<Piece>) {
+    let u = Unpacker.new(e)
+    let out = Vec.zeroed_u8(UNPACK_HISTORY + PIECE + 2 * UNPACK_SLACK)
+    let kept: u64 = 0
+    loop {
+        // One more than there should be, so that a file that is too long is noticed.
+        let limit = kept + std.num.min(PIECE, u.left() + 1)
+        let .Ok(end) = try u.fill(mut out, kept, limit) else {
+            // The reader refuses the file.
+            let _ = to.send(.Spoilt)
+            return
+        }
+        let text = out.view_range(kept, end).to_vec()
+        let last = u.is_done()
+        if to.send(if last { .Last(move text) } else { .Text(move text) }) is .Err(_) || last { return }
+        kept = std.num.min(end, UNPACK_HISTORY)
+        out.copy_within(0, end - kept, kept)
+    }
+}
+
+/// A score of so many bars, packed.
+priv fn long_project(bars: u64) -> Container fails { Error } {
+    let xml = std.bytes.Bytes.new()
+    xml.push_str("<museScore version='4.70'><Score><Part><Staff/></Part><Staff>")
+    for i in 0..bars {
+        xml.push_str("<Measure><voice>\n")
+        for k in 0..4 { xml.push_str("<Chord><durationType>quarter</durationType><Note><pitch>${40 + (i * 7 + k) % 50}</pitch></Note></Chord>\n") }
+        xml.push_str("</voice></Measure>\n")
+    }
+    xml.push_str("</Staff></Score></museScore>")
+    let c = Container { archive: zip.Archive.new(), main_file: "long.mscx" }
+    c.put_score(xml.view_of())?
+    c
+}
+
+test "a score unpacked on another thread is the same" {
+    provide { std.tasks.PoolTasks } {
+        for bars in [1u64, 1500, 9000] {
+            let c = long_project(bars)?
+            let options = LoadOptions { test_mode: true }
+            let (one, two) = (load_from(c, options)?, load_from_wide(c, options)?)
+            assert one.measures.len() == bars && write_mscx(one, SaveMode.seeded(8)) == write_mscx(two, SaveMode.seeded(8))
+        }
+    }
+}
+
+test "a spoilt or broken score is refused in the same way when it is unpacked on another thread" {
+    provide { std.tasks.PoolTasks } {
+        let good = long_project(9000)?
+        let at = good.score_index()?
+        let size = good.archive.entries()[at].raw_compressed.len()
+        for spot in [0u64, size / 3, size / 2, size - 9] {
+            let raw = good.archive.entries()[at].raw_compressed.clone()
+            raw[spot] = raw[spot] ^ 64
+            let e = good.archive.entries()[at].clone()
+            e.raw_compressed = move raw
+            let pieces = piece_channel()
+            defer { std.sync.Channel.release(move pieces) }
+            let one = try read_through(Reader.unpacking(e))
+            let two = scope {
+                let ahead = fork { unpack_ahead(e, pieces) }
+                let read = try read_through(Reader.receiving(e, pieces))
+                std.sync.Channel.close(pieces)
+                std.tasks.Task.join_ok(move ahead)
+                read
+            }
+            // Some damage makes the text wrong before the checksum is due.
+            assert one.is_err() && two == one
+        }
+        // The XML ends early, long before the unpacker has handed over all pieces.
+        let c = Container { archive: zip.Archive.new(), main_file: "long.mscx" }
+        let xml = good.score()?
+        let cut = std.bytes.Bytes.new()
+        cut.push_bytes(xml[..5000])
+        cut.push_str("</wrong>")
+        cut.push_bytes(xml[5000..])
+        c.put_score(cut.view_of())?
+        let one = (try load_from(c, LoadOptions {})).err()
+        assert one is .Some(.InvalidXml { .. }) && (try load_from_wide(c, LoadOptions {})).err() == one
+    }
+}
+
+/// Reads all tags, and tells how many there are.
+priv fn read_through(move r: Reader) -> u64 fails { Error } {
+    let tags: u64 = 0
+    while r.child()? {
+        tags += 1
+        r.skip()?
+    }
+    tags
+}
