@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT
+/// A settled switch can leave the active namespace only after a later
+/// ordinary Studio launch has preserved any outstanding session.
+namespace update
+
+priv fn at(dir: std.os.DirFd) -> str { "/proc/self/fd/${dir.raw_fd()}/." }
+
+/// Only names observed in the verified inventory are eligible. Never
+/// enumerate again to decide what to unlink. A new child keeps its parent
+/// nonempty and a replaced file or redirected directory stops the walk.
+fn remove_verified(parent: std.os.DirFd, entries: [Observed], first: u64, end: u64)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem } {
+    let i = first
+    while i < end {
+        let e = entries[i]
+        let path = std.path.join(at(parent), e.name)
+        if std.sys.Fs.lstat(path)? != e.info { fail .UnexpectedTree }
+        if e.info.kind == .Dir {
+            let dir = parent.open_dir_at_nofollow(e.name)?
+            defer dir.close_quiet()
+            if std.sys.Fs.stat(at(dir))? != e.info { fail .UnexpectedTree }
+            remove_verified(dir, entries, i + 1, e.next)?
+            if std.sys.Fs.lstat(path)?.file_id() != e.info.file_id() { fail .UnexpectedTree }
+            parent.unlink_at(e.name, std.os.AT_REMOVEDIR)?
+        } else {
+            parent.unlink_at(e.name, 0)?
+        }
+        i = e.next
+    }
+}
+
+priv struct Retirement {
+    backup: std.sys.Stat
+    entries: Vec<Observed>
+    split: u64
+}
+
+priv fn Restart.removals(r: Restart, dir: std.os.DirFd) -> Retirement
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, Problem, Rejection } {
+    let t = r.transaction
+    let base = at(dir)
+    let listing = std.sys.Fs.list_lossless(base)?
+    let names = [e.name.clone() for e in listing.entries]
+    names.sort()
+    if !listing.invalid.is_empty() || names != [".use.lock", "journal", EXCHANGE_SLOT, "ready", HELPER_FILE] { fail .UnexpectedTree }
+    let backup = std.path.join(base, EXCHANGE_SLOT)
+    let root = std.sys.Fs.lstat(backup)?
+    let list = inventory(backup, .Posix, "", true)?
+    let expected = if r.phase == .Committed { t.previous } else { t.candidate }
+    if std.crypto.sha256(list.bytes) != expected.digest || std.sys.Fs.lstat(backup)? != root { fail .UnexpectedTree }
+    let files = list.entries
+    let split = files.len()
+    let previous = if r.phase == .Committed { move backup } else { t.location(.Previous) }
+    for name in [HELPER_FILE, "ready", "journal", ".use.lock"] {
+        let path = std.path.join(base, name)
+        let info = std.sys.Fs.lstat(path)?
+        if info.kind != .File || info.nlink != 1 { fail .UnexpectedTree }
+        if name == HELPER_FILE {
+            let binary = std.sys.Fs.read_regular_bounded_nofollow(Program.Studio.path(previous), MAX_FILE)?
+            verify_helper(path, binary)?
+        } else if name == "ready" {
+            let marker = read_record(path)?
+            let fields = marker.split(" ")
+            if fields.len() != 5 || marker != ready(t.previous, digest(fields[4].trim())?) { fail .BadJournal }
+        } else if name == "journal" {
+            if read_record(path)? != t.record(r.phase) { fail .BadJournal }
+        } else if info.len != 0 { fail .UnexpectedTree }
+        if std.sys.Fs.lstat(path)? != info { fail .UnexpectedTree }
+        let next = files.len() + 1
+        files.push(Observed { name: name.clone(), info, next })
+    }
+    Retirement { backup: root, entries: move files, split }
+}
+
+/// Detach the complete transaction and flush both parents first. After
+/// this point a power cut can strand files in the private retirement
+/// folder, but startup will never try to reconcile a partial backup.
+priv fn Retirement.discard(plan: Retirement, root: std.os.DirFd, state: std.os.DirFd, name: str, target: str)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem } {
+    root.mkdir_at_bytes(std.bytes.of_str(target), 0o700)?
+    defer { let _ = try root.unlink_at(target, std.os.AT_REMOVEDIR) }
+    let retired = root.open_dir_at_nofollow(target)?
+    defer retired.close_quiet()
+    let id = std.sys.Fs.stat(at(state))?.file_id()
+    if std.sys.Fs.lstat(std.path.join(at(root), name))?.file_id() != id { fail .UnexpectedTree }
+    root.rename_at_bytes(std.bytes.of_str(name), retired, b"files")?
+    retired.sync()?
+    root.sync()?
+    let path = std.path.join(at(retired), "files")
+    if std.sys.Fs.lstat(path)?.file_id() != id { fail .UnexpectedTree }
+    let other = state.open_dir_at_nofollow(EXCHANGE_SLOT)?
+    defer other.close_quiet()
+    if std.sys.Fs.stat(at(other))? != plan.backup { fail .UnexpectedTree }
+    remove_verified(other, plan.entries, 0, plan.split)?
+    if std.sys.Fs.lstat(std.path.join(at(state), EXCHANGE_SLOT))?.file_id() != plan.backup.file_id() { fail .UnexpectedTree }
+    state.unlink_at(EXCHANGE_SLOT, std.os.AT_REMOVEDIR)?
+    remove_verified(state, plan.entries, plan.split, plan.entries.len())?
+    if std.sys.Fs.lstat(path)?.file_id() != id { fail .UnexpectedTree }
+    retired.unlink_at("files", std.os.AT_REMOVEDIR)?
+}
+
+pub fn Running.retire(app: Running) needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let .Some(ordinary) = app.studio else { fail .BadSelection }
+    let .Some(binding) = ordinary.binding else { fail .BadSelection }
+    let h = ordinary.home
+    let .Some(fd) = app.directory else { fail .BadSelection }
+    let live = std.path.join(h.parent, h.folder.name)
+    let gate = lock_directory(std.path.join(live, "bin"), .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move gate)
+    if std.sys.Fs.stat_fd(fd)?.file_id() != std.sys.Fs.lstat(live)?.file_id() { fail .BadSelection }
+    std.sys.Fs.lock(fd, .RangeTestExclusive { start: 0, len: 1 }) catch { _ => fail Problem.InUse }
+    let root = std.os.DirFd.open_dir_nofollow(h.parent)?
+    defer root.close_quiet()
+    let state = root.open_dir_at_nofollow(h.folder.state)?
+    defer state.close_quiet()
+    let other = lock_directory(std.path.join(at(state), EXCHANGE_SLOT), .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move other)
+    let r = h.restart()?
+    if !r.settled() || r.live.version != h.version || r.transaction.session_binding() != binding { fail .BadSelection }
+    let lock = r.transaction.reserve_state()?
+    defer lock.release()
+    let plan = r.removals(state)?
+    if plan.backup.file_id() != std.sys.Fs.stat_fd(other)?.file_id() { fail .UnexpectedTree }
+    plan.discard(root, state, h.folder.state, ".retired-${std.enc.hex_32(binding)}")?
+}

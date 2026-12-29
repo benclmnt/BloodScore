@@ -123,3 +123,11 @@ The Linux process test uses a marker in place of the private session. Both versi
 A Studio build with no update identity ignores the private protocol and rejects its switches as unknown options. Both programs use the same compiled version and public key in `update.distribution`. Only a disposable Linux rehearsal build supplies this identity. Studio reads the running kernel version for the Linux minimum system check. There is no runtime override. A staged release must match the signed record again after the save prompts. Studio publishes the session after helper preflight and sends shutdown permission only after joining the sound, export and reader workers. During the first window turn only resize events reach the editor. Settings reads, prompts for missing files and parts, and editing wait for confirmation.
 
 The synthetic process tests and the headless score tests do not qualify a platform for release. Rehearse the complete packaged desktop with a disposable home and installation, including the real window, helper exit, changed files and rollback, before enabling installation.
+
+## Retire a completed Linux switch
+
+Ordinary Studio keeps a private list of pending session IDs for this installation and signing key. Each entry comes from a settled journal verified at startup. The list contains no paths and survives later switches. A launch without file arguments offers the newest session first. Choose Later and check that the next session is offered, then reopen the app and check that only acknowledged projects have disappeared. A busy or damaged list must leave the journal available.
+
+The backup stays in place through trial confirmation and the next ordinary Studio launch. After a window has opened and Studio has shut down cleanly, the last editor can retire the transaction. The CLI never retires it. The Linux process rehearsal checks that another running CLI, an extra score or a changed helper prevents cleanup. After either a commit or a rollback, verify that both programs still start and staging is available again.
+
+Retirement moves the entire checked staging directory into a fresh private folder and flushes the move before removing any verified entries. A crash during removal can leave a partial folder named `.retired-…` beside the installation. Startup ignores that folder. No later update sweeps its contents.
