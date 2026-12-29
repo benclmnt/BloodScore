@@ -1020,6 +1020,10 @@ or both. Each edit must make the same single exchange in both views
 and leave the following bar alone. The expected pitches come directly
 from the original MSCZ.
 
+The MNX transposition probe writes C through B in fourteen parts,
+using major and perfect intervals in both directions. It checks all
+98 concert pitches and both spellings on import and native reopen.
+
 The MNX probes save four sequences and then try a fifth over that
 edition, with and without a silent second voice. They also remove one
 of two kit definitions used by a chord. Either invalid import must

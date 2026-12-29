@@ -180,6 +180,49 @@ def mnx_bar(events, **part):
             "parts": [{"id": "P1", "measures": [{"sequences": sequences}], **part}]}
 
 
+def mnx_intervals(binary, root):
+    # Sound the same seven natural notes in every part, written above
+    # or below concert pitch by each simple major or perfect interval.
+    song = root / "concert.mnx"
+    steps = "CDEFGAB"
+    pitches = [60, 62, 64, 65, 67, 69, 71]
+    spellings = [14, 16, 18, 13, 15, 17, 19]
+    measures = [{"sequences": [{"content": [{"duration": {"base": "whole"},
+                 "notes": [{"pitch": {"step": step, "octave": 4}}]}]}]} for step in steps]
+    doc = mnx_bar([])
+    doc["global"]["measures"].extend({} for _ in steps[1:])
+    doc["parts"] = []
+    expected = []
+    for direction in (-1, 1):
+        for distance, half_steps in enumerate((2, 4, 5, 7, 9, 11, 12), 1):
+            interval = {"halfSteps": direction * half_steps, "staffDistance": direction * distance}
+            doc["parts"].append({"id": f"P{len(expected) + 1}", "transposition": {"interval": interval},
+                                 "measures": measures})
+            # Move by letter first. Each semitone still needed to reach
+            # the requested pitch adds seven steps around the fifths.
+            staff = []
+            for i, pitch in enumerate(pitches):
+                octave, step = divmod(i + direction * distance, len(steps))
+                alter = pitch + direction * half_steps - (pitches[step] + 12 * octave)
+                staff.append((pitch, spellings[i], spellings[step] + 7 * alter))
+            expected.append(staff)
+    song.write_text(json.dumps(doc))
+    output, back = root / "written.mscx", root / "again.mscx"
+    for source, target in [(song, output), (output, back)]:
+        check(binary, root, ["-o", target, source], 0, root, target)
+        staves = ET.parse(target).findall("./Score/Staff")
+        if len(staves) != len(expected):
+            raise ValueError(f"{len(staves)} transposed staves")
+        for i, (staff, wanted) in enumerate(zip(staves, expected), 1):
+            actual = []
+            for bar in staff.findall("Measure"):
+                note, = bar.findall("voice/Chord/Note")
+                tpc = int(note.findtext("tpc"))
+                actual.append((int(note.findtext("pitch")), tpc, int(note.findtext("tpc2", str(tpc)))))
+            if actual != wanted:
+                raise ValueError(f"staff {i} expected {wanted}, got {actual}")
+
+
 def mnx_overflow(binary, root, silent):
     events = [{"duration": {"base": "whole"}, "notes": [{"pitch": {"step": step, "octave": 4}}]}
               for step in "CDEFG"]
@@ -308,6 +351,8 @@ def exercise(binary, fixtures, root, case):
         return figure_refusal(binary, root, Path(case).suffix)
     if case == "linked-voices":
         return linked_voices(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/tablature-2.mscz")
+    if case == "mnx-intervals":
+        return mnx_intervals(binary, root)
     if case == "mnx-slash":
         return mnx_drums(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/slash-2.mscx")
     if case == "mnx-kit":
@@ -369,7 +414,7 @@ def main():
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "figures.musicxml", "figures.mxl",
-                 *cuts, *mei, "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
+                 *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
