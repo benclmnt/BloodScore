@@ -117,8 +117,8 @@ fn Cutout.has_line(c: Cutout, s: ms_score.Score, id: ms_score.ItemId) -> bool {
     // turn absence into zero, which means an incoming partial line.
     if s.get(id, .PartialSpannerDirection) is .Int(direction) && direction != ms_score.PartialSpannerDirection.None.to_int() { return false }
     let line = line_of(s, id)
-    let end = s.spanner(id).end
-    if line.on.ok() { return c.has(s, line.on) && (!end.ok() || c.has(s, end)) }
+    let ends = line.ends
+    if ends.start.ok() { return c.has(s, ends.start) && (!ends.end.ok() || c.has(s, ends.end)) }
     let track2 = s.spanner(id).track2
     if track2 != ms_score.NO_TRACK && !c.has_track(track2.to_u64()) { return false }
     let (start, stop): (Option<ms_score.Fraction>, ms_score.Fraction) = (.None, ms_score.FRACTION_ZERO)
@@ -131,6 +131,31 @@ fn Cutout.has_line(c: Cutout, s: ms_score.Score, id: ms_score.ItemId) -> bool {
     start is .Some(from) && line.at >= from && line.at.add(line.len) <= stop
 }
 
+/// Several notes can share a beat and a voice. Use the edit inventory's
+/// grace positions and the pitches of the actual notes at both ends.
+@derive(Copy, Eq)
+priv enum LineAnchor { None, Chord(u64), Note(u64, i32) }
+
+priv fn line_anchor(s: ms_score.Score, id: ms_score.ItemId) -> LineAnchor {
+    if !id.ok() { return .None }
+    let slot = ms_edit.grace_slot(s, id)
+    if s.kind(id) is .Note { .Note(slot, s.note(id).pitch) } else { .Chord(slot) }
+}
+
+/// Resolve the two local ids only when comparing lines at the same beat.
+/// Relative tracks survive the renumbering of staves in a selection.
+@derive(Copy)
+struct LineEnds {
+    start: ms_score.ItemId = ms_score.NO_ITEM
+    end: ms_score.ItemId = ms_score.NO_ITEM
+}
+
+fn LineEnds.same(a: LineEnds, s: ms_score.Score, b: LineEnds, t: ms_score.Score) -> bool {
+    if !a.start.ok() && !b.start.ok() { return true }
+    if line_anchor(s, a.start) != line_anchor(t, b.start) || line_anchor(s, a.end) != line_anchor(t, b.end) { return false }
+    !a.end.ok() || s.track(a.end).to_i32() - s.track(a.start).to_i32() == t.track(b.end).to_i32() - t.track(b.start).to_i32()
+}
+
 /// Where a line is. One between notes or chords is where those are: that is what files say, and what it says itself may be out
 /// of date.
 @derive(Copy)
@@ -138,27 +163,28 @@ struct Line {
     at: ms_score.Fraction
     len: ms_score.Fraction
     track: u64
-    /// The note, chord or rest it starts at, if it hangs on one.
-    on: ms_score.ItemId
+    ends: LineEnds = LineEnds {}
 }
 
 fn line_of(s: ms_score.Score, id: ms_score.ItemId) -> Line {
     let x = s.spanner(id)
     // Half a tie names no note, but hangs on the one it has.
-    let half = s.kind(id) is .PartialTie | .LaissezVib
+    let half = s.kind(id).is_loose_tie()
     // The dashes or the line behind a syllable go by it, and have no time of their own in a file.
     if s.kind(id) is .Lyricsline && s.kind(s.parent(id)) is .Lyrics {
         let on = s.parent(s.parent(id))
-        return Line { at: s.tick(on), len: ms_score.FRACTION_ZERO, track: s.track(on), on }
+        return Line { at: s.tick(on), len: ms_score.FRACTION_ZERO, track: s.track(on), ends: LineEnds { start: on } }
     }
     // A segment line can cache a chord for layout (a legacy trill, for
     // instance). Only note and chord anchors take their time from it.
     let on = if half { s.parent(id) } else if x.anchor is .Chord | .Note { x.start } else { ms_score.NO_ITEM }
     if !on.ok() || !(s.kind(on) is .Note || s.kind(on).is_chord_rest()) {
-        return Line { at: s.tick(id), len: if half { ms_score.FRACTION_ZERO } else { x.ticks }, track: s.track(id), on: ms_score.NO_ITEM }
+        return Line { at: s.tick(id), len: if half { ms_score.FRACTION_ZERO } else { x.ticks }, track: s.track(id) }
     }
     let at = s.tick(on)
-    Line { at, len: if !half && x.end.ok() { s.tick(x.end).sub(at) } else { ms_score.FRACTION_ZERO }, track: s.track(on), on }
+    let end = if half { ms_score.NO_ITEM } else { x.end }
+    let ends = LineEnds { start: on, end }
+    Line { at, len: if end.ok() { s.tick(end).sub(at) } else { ms_score.FRACTION_ZERO }, track: s.track(on), ends }
 }
 
 /// The first chord or rest in a tuplet, which has no other place, or the item itself.
@@ -545,6 +571,7 @@ priv fn changed_from(before: ms_score.Score, bars: [ms_score.ItemId], notes: [So
 /// An element, by where it is; for a line that is the time and voice it starts at, and `len` how long it is.
 @derive(Copy)
 priv struct Spotted {
+    ends: LineEnds = LineEnds {}
     bar: u64
     at: ms_score.Fraction
     len: ms_score.Fraction
@@ -568,7 +595,7 @@ priv fn spots_of(s: ms_score.Score, cut: Option<Cutout>) -> Vec<Spotted> {
         if kind is .BarLine && s.bar_lines[s.at(id)].ty is .Normal { continue }
         if kind.is_spanner() {
             let line = line_of(s, id)
-            out.push(Spotted { bar: 0, at: line.at.sub(start), len: line.len, track: line.track - top, kind })
+            out.push(Spotted { bar: 0, at: line.at.sub(start), len: line.len, track: line.track - top, kind, ends: line.ends })
             continue
         }
         let (bar, at, up) = (0u64, ms_score.FRACTION_ZERO, id)
@@ -590,8 +617,10 @@ priv fn spots_of(s: ms_score.Score, cut: Option<Cutout>) -> Vec<Spotted> {
     out
 }
 
-/// The first element that isn't in its place `there`, in a score with so many `measures`.
-priv fn moved_elements(here: [Spotted], there: [Spotted], measures: u64, slack: i32) -> str {
+/// The first element missing from its original place in the saved score.
+priv fn moved_elements(s: ms_score.Score, t: ms_score.Score, cut: Option<Cutout> = .None, all: Option<Cutout> = .None) -> str {
+    let (here, there) = (spots_of(s, cut), spots_of(t, all))
+    let (measures, slack) = (t.measures.len(), slack(s))
     let by_bar: Vec<Vec<u64>> = std.Vec.filled(measures + 1, [])
     for i in 0..there.len() { by_bar[there[i].bar].push(i) }
     // Those that are just where they were come first, as short notes are nearer to each other than what an old file may be off by; then
@@ -600,7 +629,12 @@ priv fn moved_elements(here: [Spotted], there: [Spotted], measures: u64, slack: 
     for (adrift, off) in [(false, 0i32), (false, slack), (true, slack)] { for n in 0..here.len() {
         let x = here[n]
         if done[n] || x.adrift != adrift { continue }
-        let found: Option<u64> = if x.bar < by_bar.len() { by_bar[x.bar].find_index({ i => there[i].kind == x.kind && there[i].track == x.track && (x.adrift || is_time(there[i].at, x.at, off)) && is_time(there[i].len, x.len, off) }) } else { .None }
+        let found: Option<u64> = if x.bar < by_bar.len() {
+            by_bar[x.bar].find_index { i =>
+                there[i].kind == x.kind && there[i].track == x.track && (x.adrift || is_time(there[i].at, x.at, off)) &&
+                    is_time(there[i].len, x.len, off) && x.ends.same(s, there[i].ends, t)
+            }
+        } else { .None }
         if found is .Some(k) {
             let _ = by_bar[x.bar].try_remove(k)
             done[n] = true
@@ -621,7 +655,7 @@ priv fn lost_in_score(before: ms_score.Score, after: ms_score.Score, mut links: 
     let words = if gone.is_empty() && music.is_empty() { changed_words(texts_of(before, .None), texts_of(after, .None), after.measures.len(), slack(before)) } else { "" }
     if !music.is_empty() || !words.is_empty() { return "$music$words" }
     if gone.is_empty() {
-        gone = moved_elements(spots_of(before, .None), spots_of(after, .None), after.measures.len(), slack(before))
+        gone = moved_elements(before, after)
         if gone.is_empty() { return links.changed(before.staves, after.staves) }
     }
     // Ties and slurs that go on after a repeat or jump that is no longer there: both programs keep them while the score
@@ -712,7 +746,7 @@ pub fn lost_in_cut(x: Extract, path: str, data: [u8]) -> Loss {
     let text = changed_from(s, bars, notes, b, .Some(cut))
     if text.is_empty() { text = changed_timing(s, c, b) }
     if text.is_empty() { text = changed_words(texts_of(s, .Some(c)), texts_of(b, .Some(all)), b.measures.len(), slack(s)) }
-    if text.is_empty() { text = moved_elements(spots_of(s, .Some(c)), spots_of(b, .Some(all)), b.measures.len(), slack(s)) }
+    if text.is_empty() { text = moved_elements(s, b, .Some(c), .Some(all)) }
     if text.is_empty() { text = changed_setting(s, b, .Some(c)) }
     Loss { text, sure: true, bad: bad_measures(back), places: places_in_cut(x, back) }
 }
