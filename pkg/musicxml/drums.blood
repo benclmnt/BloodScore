@@ -1,16 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-only
 namespace ms_musicxml
 
-/// An unpitched note, with where it is written. Its line depends on the clef, which is known only once all parts are read.
+/// A hit either names a drum, follows the one held at its onset, or takes its sound from the kit line.
+@derive(Copy)
+priv enum DrumSource {
+    Named
+    Held
+    Kit
+}
+
 @derive(Copy)
 priv struct DrumHit {
     note: ms_score.ItemId
-    step: i32
+    source: DrumSource
+    step: Option<i32>
     stem: ms_score.DirectionV
-    /// The note names a drum with a MIDI number, so it says how the kit writes that drum.
-    names: bool
-    /// The note names no instrument: in the part of a single drum it is the one held at that time.
-    untagged: bool
+}
+
+// An empty unpitched element means the middle of the staff, even on a one-line staff.
+// Only an explicit position depends on the clef, which may change as later parts are read.
+priv fn DrumHit.line(hit: DrumHit, clef: ms_score.ClefType, lines: i32) -> i32 {
+    let .Some(step) = hit.step else { return lines - 1 }
+    clef.step_at(0) - 7 - step - drum_offset(lines)
 }
 
 // Each midi-unpitched definition is one pitch of the same instrument.
@@ -134,13 +145,23 @@ priv fn sole_drum(mut drums: DrumImport, id: str, number: i32) {
     drums.pitches.insert("", pitch)
 }
 
-priv fn assign_drum(mut drums: DrumImport, d: Document, node: u64, id: ms_score.ItemId, dir: ms_score.DirectionV, mut note: ms_score.Head) {
+priv fn assign_drum(mut drums: DrumImport, mut s: ms_score.Score, d: Document, node: u64, id: ms_score.ItemId, chord: ms_score.ItemId, tick: ms_score.Fraction, mut dir: ms_score.DirectionV) {
     let unpitched = d.child(node, "unpitched")
     if unpitched == 0 { return }
     let name = d.attr(d.child(node, "instrument"), "id")
-    let drum = drums.pitches.lookup(name)
-    if drum is .Some(pitch) { set_drum_pitch(mut note, pitch) }
-    if display_step(d, unpitched) is .Some(step) { drums.hits.push(DrumHit { note: id, step, stem: dir, names: drum.is_some(), untagged: name.is_empty() }) }
+    let source: DrumSource = if drums.pitches.lookup(name) is .Some(pitch) {
+        let row = s.at(id)
+        set_drum_pitch(mut s.notes[row], pitch)
+        if name.is_empty() { .Held } else { .Named }
+    } else { .Kit }
+    let hit = DrumHit { note: id, source, step: display_step(d, unpitched), stem: dir }
+    if source is .Kit && name.is_empty() && !drums.template.drums.is_empty() {
+        let staff = s.staff_of(chord)
+        let line = hit.line(s.clef(staff, tick).transposing, s.staff_type(staff, tick).lines)
+        infer_drum(mut drums, mut s, line, id, chord, tick, mut dir)
+        hit.stem = dir
+    }
+    drums.hits.push(hit)
 }
 
 priv fn set_drum_pitch(mut note: ms_score.Head, pitch: i32) {
@@ -153,12 +174,7 @@ priv fn drum_stem(line: i32) -> ms_score.DirectionV { if line > 4 { .Down } else
 
 // xmlSetDrumsetPitch: an untagged note in a single kit is identified by
 // its staff line and head, not by the MIDI pitch of the display spelling.
-priv fn infer_drum(mut drums: DrumImport, mut s: ms_score.Score, d: Document, node: u64, id: ms_score.ItemId, chord: ms_score.ItemId, tick: ms_score.Fraction, mut dir: ms_score.DirectionV) {
-    let display = d.child(node, "unpitched")
-    if display == 0 || !d.attr(d.child(node, "instrument"), "id").is_empty() || drums.pitches.contains("") { return }
-    let step = display_step(d, display) ?? return
-    let staff = s.staff_of(chord)
-    let line = s.clef(staff, tick).transposing.step_at(0) - 7 - step - drum_offset(s.staff_type(staff, tick).lines)
+priv fn infer_drum(mut drums: DrumImport, mut s: ms_score.Score, line: i32, id: ms_score.ItemId, chord: ms_score.ItemId, tick: ms_score.Fraction, mut dir: ms_score.DirectionV) {
     let head = s.note(id).head
     let voice = s.voice(chord).to_i32()
     let pitch = s.note(id).pitch
@@ -191,14 +207,14 @@ priv fn infer_drum(mut drums: DrumImport, mut s: ms_score.Score, d: Document, no
 }
 
 priv fn written_line(s: ms_score.Score, hit: DrumHit) -> i32 {
-    display_clef(s, hit.note).step_at(0) - 7 - hit.step - drum_offset(s.staff_type(s.staff_of(hit.note), ms_score.FRACTION_ZERO).lines)
+    hit.line(display_clef(s, hit.note), s.staff_type(s.staff_of(hit.note), ms_score.FRACTION_ZERO).lines)
 }
 
 /// Words like "To Claves" in the part of a single drum: untagged notes from there on are the new drum.
 priv fn change_sole_drum(mut drums: DrumImport, mut s: ms_score.Score) {
-    if !drums.pitches.contains("") { return }
+    if drums.changes.is_empty() { return }
     for hit in drums.hits {
-        if !hit.untagged { continue }
+        if !(hit.source is .Held) { continue }
         let tick = s.tick(hit.note)
         let held: Option<u64> = .None
         for i in 0..drums.changes.len() {
@@ -223,7 +239,7 @@ priv fn finish_drums(mut drums: DrumImport, mut s: ms_score.Score, part: u64) {
     let lines: Vec<i32> = [written_line(s, hit) for hit in drums.hits]
     for i in 0..lines.len() {
         let hit = drums.hits[i]
-        if !hit.names { continue }
+        if hit.source is .Kit { continue }
         let pitch = s.note(hit.note).pitch.to_u64()
         drums.kit.drums[pitch].head = s.note(hit.note).head
         drums.kit.drums[pitch].line = lines[i]
@@ -379,23 +395,30 @@ test "text inference leaves a single drum as it is until words change it" {
     let cases: Vec<(str, str, Vec<i32>)> = [("", "", [54, 54, 54, 54]), (words.clone(), "", [54, 75, 75, 75]), (words, back, [54, 75, 75, 54])]
     for info in [named.clone(), "$named$midi"] {
         for infer in [false, true] {
-            for (first, last, pitches) in cases {
-                let notes = ""
-                for i in 0..4 {
-                    notes.push(if i == 1 { first } else if i == 3 { last } else { "" })
-                    notes.push("<note><unpitched><display-step>${if i % 2 == 0 { "C" } else { "F" }}</display-step><display-octave>${5 - i % 2}</display-octave></unpitched><duration>1</duration><type>quarter</type></note>")
+            // Omit no positions, the third position or all four.
+            for positions in [[true, true, true, true], [true, true, false, true], [false, false, false, false]] {
+                for (first, last, pitches) in cases {
+                    let notes = ""
+                    let lines: Vec<i32> = []
+                    for i in 0..4 {
+                        notes.push(if i == 1 { first } else if i == 3 { last } else { "" })
+                        let shown = positions[i]
+                        lines.push(if !shown { 4 } else if i % 2 == 0 { 3 } else { 7 })
+                        let position = if shown { "<display-step>${if i % 2 == 0 { "C" } else { "F" }}</display-step><display-octave>${5 - i % 2}</display-octave>" } else { "" }
+                        notes.push("<note><unpitched>$position</unpitched><duration>1</duration><type>quarter</type></note>")
+                    }
+                    let attributes = "<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>"
+                    let s = ImportOptions { infer_text_type: infer }.decode("<score-partwise><part-list><score-part id='p'><part-name>Tambourine</part-name>$info</score-part></part-list><part id='p'><measure>$attributes$notes</measure></part></score-partwise>")?
+                    let inst = s.instrument(0, ms_score.FRACTION_ZERO)
+                    let hits: Vec<(i32, i32)> = []
+                    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+                    while seg.ok() {
+                        let note = s.first_child(s.el(seg, 0))
+                        hits.push((s.note(note).pitch, s.percussion_line(note, inst)))
+                        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+                    }
+                    assert hits == [(if infer { pitches[i] } else { 54 }, lines[i]) for i in 0..4]
                 }
-                let attributes = "<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>"
-                let s = ImportOptions { infer_text_type: infer }.decode("<score-partwise><part-list><score-part id='p'><part-name>Tambourine</part-name>$info</score-part></part-list><part id='p'><measure>$attributes$notes</measure></part></score-partwise>")?
-                let inst = s.instrument(0, ms_score.FRACTION_ZERO)
-                let hits: Vec<(i32, i32)> = []
-                let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
-                while seg.ok() {
-                    let note = s.first_child(s.el(seg, 0))
-                    hits.push((s.note(note).pitch, s.percussion_line(note, inst)))
-                    seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
-                }
-                assert hits == [(if infer { pitches[i] } else { 54 }, if i % 2 == 0 { 3 } else { 7 }) for i in 0..4]
             }
         }
     }
