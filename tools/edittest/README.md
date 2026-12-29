@@ -23,7 +23,8 @@ tools/edittest-compare.sh tools/edittest/regress/trim.edit path/to/score.mscx
 
 `--from-part SEED COUNT SCORE...` makes the same random edit once in a part of the first instrument and once in the
 whole score, and reports where the two don't leave the same music. With a script in place of the seed and count it
-replays one edit; a path after the score writes both results to `PATH-part.mscz` and `PATH-score.mscz`.
+replays one edit. A path after the score writes the two complete projects to `PATH-part.mscz` and `PATH-score.mscz`.
+Each archive is verified before publication. Exit 2 reports an output error, including either path naming the seed.
 
 The shell runner samples up to 128 files per corpus from vtest, import and
 export test data, and the edited MuseScore saves. Pass explicit score paths

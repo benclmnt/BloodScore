@@ -57,10 +57,13 @@ priv fn music(d: ms_score.Doc) -> Vec<ms_edit.Content> {
     rows
 }
 
-/// What differs after `script` in the part and in the score, each on its own copy; empty if nothing does.
-/// None if either refuses it.
-/// `keep` writes both documents, if given.
-fn from_part(d: ms_score.Doc, script: [str], keep: str = "") -> Option<Vec<str>> needs { bscore.Machine, std.tasks.Tasks } {
+// Keep the actual edits separate from the diagnostic inventory and XML snapshots.
+priv struct Pair {
+    part: ms_score.Doc
+    score: ms_score.Doc
+}
+
+priv fn from_part(d: ms_score.Doc, script: [str]) -> Option<Pair> needs { std.tasks.Tasks } {
     let e = ms_edit.Editor.new(d.clone())
     // Empty bars drawn as one rest count as a bar of the script, and a selection of that is another than one of the bars.
     plain_rests(mut e, 0)
@@ -69,12 +72,20 @@ fn from_part(d: ms_score.Doc, script: [str], keep: str = "") -> Option<Vec<str>>
     if bars(e.doc.scores[0]).len() != bars(e.doc.scores[cur]).len() { return .None }
     let there = edited(e.doc, cur, script) ?? return .None
     let here = edited(e.doc, 0, script) ?? return .None
-    if !keep.is_empty() {
-        for (name, doc) in [("part", there.doc.clone()), ("score", here.doc.clone())] {
-            if (try std.sys.Fs.write_atomic("$keep-$name.mscz", saved(doc))).is_err() { say("could not write $keep-$name.mscz") }
-        }
-    }
-    let (a, b) = (music(there.doc), music(here.doc))
+    .Some(Pair { part: move there.doc, score: move here.doc })
+}
+
+priv fn Pair.keep(pair: Pair, prefix: str, source: str) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let (part, score) = ("$prefix-part.mscz", "$prefix-score.mscz")
+    if bscore.is_same_file(source, part) || bscore.is_same_file(source, score) { return "would replace the input score" }
+    let problem = save_native(pair.part, part)
+    if !problem.is_empty() { return "$part $problem" }
+    let other = save_native(pair.score, score)
+    if other.is_empty() { "" } else { "$score $other" }
+}
+
+priv fn Pair.differences(pair: Pair) -> Vec<str> {
+    let (a, b) = (music(pair.part), music(pair.score))
     let out: Vec<str> = []
     let (i, j) = (0u64, 0u64)
     while i < a.len() || j < b.len() {
@@ -84,7 +95,7 @@ fn from_part(d: ms_score.Doc, script: [str], keep: str = "") -> Option<Vec<str>>
         out.push("${if mine { "part" } else { "score" }} only ${r.kind.name()} in score ${r.score} track ${r.track} at ${r.at.num}/${r.at.den} len ${r.length.num}/${r.length.den} pitch ${r.pitch}")
         if mine { i += 1 } else { j += 1 }
     }
-    .Some(out)
+    out
 }
 
 /// `--from-part SEED COUNT SCORE...` tries random edits; `--from-part SCRIPT SCORE` replays one, and with
@@ -95,8 +106,13 @@ fn check_from_part(args: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } 
     if replay {
         let text = std.sys.Fs.read_text(args[0]) ?? return 2
         let d = open_score(args[1]) ?? return 2
-        let .Some(bad) = from_part(d, text.lines(), if args.len() == 3 { args[2] } else { "" }) else { say("REFUSED"); return 0 }
+        let .Some(pair) = from_part(d, text.lines()) else { say("REFUSED"); return 0 }
+        let bad = pair.differences()
         for line in bad { say("DIFF $line") }
+        if args.len() == 3 {
+            let problem = pair.keep(args[2], args[1])
+            if !problem.is_empty() { say("FAIL $problem"); return 2 }
+        }
         return if bad.is_empty() { 0 } else { 1 }
     }
     let seed = std.num.parse_u64(args[0]) ?? return 2
@@ -111,7 +127,8 @@ fn check_from_part(args: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } 
         if step.is_empty() { continue }
         say("RUN $seed-$i $path")
         say("STEP $step")
-        let .Some(bad) = from_part(d, [step]) else { refused += 1; continue }
+        let .Some(pair) = from_part(d, [step]) else { refused += 1; continue }
+        let bad = pair.differences()
         tested += 1
         if bad.is_empty() { continue }
         failed += 1
@@ -119,4 +136,37 @@ fn check_from_part(args: [str]) -> u8 needs { bscore.Machine, std.tasks.Tasks } 
     }
     say("RESULT $tested tested $refused refused $failed failed")
     if failed == 0 { 0 } else { 1 }
+}
+
+test "from-part keeps both voice swaps as projects with the edited linked lyrics" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let dir = std.r#test.TempDir.with_prefix("edittest-pair")?
+            defer dir.close_quiet()
+            let script = std.path.join(dir.path(), "swap.edit")
+            std.sys.write_text(script, "case range-action 1 1 0 0 voice-x12\n")?
+            let seed = "tools/edittest/regress/linked-lyrics.mscx"
+            let prefix = std.path.join(dir.path(), "pair")
+            assert check_from_part([script.clone(), seed, prefix.clone()]) == 0
+            for name in ["part", "score"] {
+                let path = "$prefix-$name.mscz"
+                let doc = bscore.read_document(path, bscore.read_file(path)?, bscore.OpenParams {})?
+                assert doc.scores.len() == 2
+                let rows = ms_edit.inventory(doc)
+                for score in 0u32..2 {
+                    let s = doc.scores[score.to_u64()]
+                    for track in [1u16, 5u16] {
+                        assert rows.any({ r => r.score == score && r.track == track && r.kind is .Note && r.pitch == 60 })
+                        assert s.lyrics.any({ id => s.track(id) == track.to_u64() && s.plain_text(id) == "la" })
+                    }
+                }
+            }
+            let source = "$prefix-score.mscz"
+            let before = bscore.read_file(source)?
+            let part = "$prefix-part.mscz"
+            std.sys.Fs.remove(part)?
+            assert check_from_part([script, source.clone(), prefix]) == 2
+            assert bscore.read_file(source)? == before && !std.sys.Fs.exists(part)?
+        }
+    }
 }
