@@ -273,7 +273,7 @@ def mnx_identity(doc):
     return mnx_hits(doc, identity)
 
 
-def native_identity(path):
+def native_hits(path, project):
     score = ET.parse(path).find("Score")
     staff, = score.findall("Staff")
     drums = {d.get("pitch"): d for d in score.findall("Part/Instrument/Drum")}
@@ -286,29 +286,55 @@ def native_identity(path):
         line = note.findtext("fixedLine") if note.findtext("fixed") == "1" else drum.findtext("line")
         if line is None:
             raise ValueError(f"missing line for drum {pitch}")
-        return int(pitch), drum.findtext("name"), int(line)
+        head = note.findtext("head", drum.findtext("head", "normal"))
+        return project(int(pitch), drum.findtext("name"), int(line), head)
 
     return [[[identity(n) for n in bar.findall(".//Chord/Note")] for bar in staff.findall("Measure")]]
+
+
+def native_identity(path):
+    return native_hits(path, lambda pitch, name, line, head: (pitch, name, line))
+
+
+def musicxml_drums(part, kit, hits):
+    definitions = "".join(
+        f'<score-instrument id="{key}"><instrument-name>{name}</instrument-name></score-instrument>'
+        f'<midi-instrument id="{key}"><midi-unpitched>{pitch + 1}</midi-unpitched></midi-instrument>'
+        for key, name, pitch in kit)
+    notes = ""
+    for key, step, head in hits:
+        octave = 5 if step == "C" else 4
+        shape = f"<notehead>{head}</notehead>" if head else ""
+        notes += (f'<note><unpitched><display-step>{step}</display-step><display-octave>{octave}</display-octave>'
+                  f'</unpitched><duration>1</duration><instrument id="{key}"/><type>quarter</type>{shape}</note>')
+    return (f'<score-partwise><part-list><score-part id="P1"><part-name>{part}</part-name>'
+            f'{definitions}</score-part></part-list><part id="P1"><measure number="1">'
+            '<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>'
+            f'{notes}</measure></part></score-partwise>')
+
+
+def tagged_heads(binary, root):
+    song, first, back = root / "hits.musicxml", root / "first.mscx", root / "back.mscx"
+    hits = [("a", "C", "x"), ("a", "F", "normal")] * 2
+    for part, pitch in (("Snare", 38), ("Tambourine", 54)):
+        song.write_text(musicxml_drums(part, [("a", part, pitch)], hits))
+        check(binary, root, ["-o", first, song], 0, root, first)
+        check(binary, root, ["-o", back, first], 0, root, back)
+        expected = [(pitch, 3, "cross"), (pitch, 7, "normal")] * 2
+        for path in (first, back):
+            ((actual,),) = native_hits(path, lambda number, name, line, head: (number, line, head))
+            if actual != expected:
+                raise ValueError(f"{part} {path.name} expected {expected}, got {actual}")
 
 
 def drum_lines(binary, root):
     # MusicXML can write several hits of the same MIDI number on
     # different staff lines. The kit alone cannot describe this.
     song, first, back = root / "kit.musicxml", root / "first.mscx", root / "back.mscx"
-    definitions = "".join(
-        f'<score-instrument id="{key}"><instrument-name>Snare {key}</instrument-name></score-instrument>'
-        f'<midi-instrument id="{key}"><midi-unpitched>39</midi-unpitched></midi-instrument>' for key in "AB")
+    kit = [(key, f"Snare {key}", 38) for key in "AB"]
     for keys in ("AAAA", "ABBA"):
         for steps in ("CFFC", "FCCF"):
-            notes = ""
-            for key, step in zip(keys, steps):
-                octave = 5 if step == "C" else 4
-                notes += (f'<note><unpitched><display-step>{step}</display-step><display-octave>{octave}</display-octave>'
-                          f'</unpitched><duration>1</duration><instrument id="{key}"/><type>quarter</type></note>')
-            song.write_text('<score-partwise><part-list><score-part id="P1"><part-name>Drumset</part-name>'
-                            f'{definitions}</score-part></part-list><part id="P1"><measure number="1">'
-                            '<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>'
-                            f'{notes}</measure></part></score-partwise>')
+            song.write_text(musicxml_drums("Drumset", kit, [(k, s, None) for k, s in zip(keys, steps)]))
             check(binary, root, ["-o", first, song], 0, root, first)
             check(binary, root, ["-o", back, first], 0, root, back)
             expected = [(38, 3 if step == "C" else 7) for step in steps]
@@ -497,6 +523,8 @@ def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
     if case.startswith("parts."):
         return part_files(binary, root, Path(case).suffix)
+    if case == "tagged-heads":
+        return tagged_heads(binary, root)
     if case.startswith("figures."):
         return figure_refusal(binary, root, Path(case).suffix)
     if case == "voice-bounds":
@@ -571,7 +599,7 @@ def main():
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
                  "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
-                 "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines"):
+                 "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", "tagged-heads"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()

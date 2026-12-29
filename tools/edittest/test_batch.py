@@ -343,11 +343,13 @@ fn next() { pick(ix.to_u16()) }
 
     def test_fixed_drum_lines_belong_to_individual_hits(self):
         song = self.case / "drums.mscx"
-        drum = '<Drum pitch="38"><name>Snare</name><line>3</line></Drum>'
-        note = '<Chord><Note><pitch>38</pitch><fixedLine>7</fixedLine><fixed>{}</fixed></Note></Chord>'
+        drum = '<Drum pitch="38"><name>Snare</name><line>3</line><head>cross</head></Drum>'
+        note = '<Chord><Note><pitch>38</pitch><fixedLine>7</fixedLine><fixed>{}</fixed>{}</Note></Chord>'
+        hits = note.format(0, "") + note.format(1, "<head>normal</head>")
         song.write_text(f'<museScore><Score><Part><Instrument>{drum}</Instrument></Part><Staff><Measure><voice>'
-                        f'{note.format(0)}{note.format(1)}</voice></Measure></Staff></Score></museScore>')
+                        f'{hits}</voice></Measure></Staff></Score></museScore>')
         self.assertEqual(destinations.native_identity(song), [[[(38, "Snare", 3), (38, "Snare", 7)]]])
+        self.assertEqual(destinations.native_hits(song, lambda pitch, name, line, head: head), [[["cross", "normal"]]])
 
     def test_mei_checks_the_active_kit_and_the_head_of_each_chord_and_grace(self):
         cases = {name: source for name, source, _ in destinations.mei_cases()}

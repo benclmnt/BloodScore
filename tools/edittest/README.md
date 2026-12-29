@@ -1065,6 +1065,8 @@ On MusicXML import, the same drum may be written on several lines.
 Check the sounding pitch and written line of every hit after import
 and native reopen, with one instrument ID and with two sharing a pitch.
 Export that score as MNX and resolve each hit against its kit again.
+For a single snare or tambourine, alternate a cross on C5 with a
+normal head on F4. Check both head and line against each written hit.
 
 For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot
