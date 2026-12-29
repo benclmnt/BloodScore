@@ -583,7 +583,32 @@ if "$proof" --photo "$tmp/before.angka" "$tmp/after.angka" > "$tmp/report"; then
 grep -Fxq 'bar 1 differs in notation lyrics' "$tmp/report"
 grep -Fxq '  syllables by digit  <w1: 2:Ku> vs <w1: 1:Ku>' "$tmp/report"
 grep -Fq 'syllables by digit match in 0/1 bars with words' "$tmp/report"
+grep -Fxq '  w1 lyric cells: 0 of 1 exact, 0 changed, 1 missing, 1 extra' "$tmp/report"
 grep -Fxq 'by bar ×✓' "$tmp/report"
+# Every verse has its own digit coordinates. A missed join affects
+# one cell, not both halves of the word or the row above it. Preserve
+# elisions, numeric text, literal controls and nonconsecutive verses.
+cat > "$tmp/cells.angka" <<'EOF'
+do = c
+4 ketuk
+| 1 2 3 4 |
+w1: Di~sini 01 \* w2:
+w2: T'lah ku-li-hat,
+w4: Pa-gi ti-ba
+EOF
+cat > "$tmp/rows.angka" <<'EOF'
+do = c
+4 ketuk
+| 1 2 3 4 |
+w1: Di~sini 1 \* w2:
+w2: T'lah ku li-hat,
+w3: Pa-gi ti-ba
+EOF
+if "$proof" --photo "$tmp/cells.angka" "$tmp/rows.angka" > "$tmp/report"; then exit 1; fi
+grep -Fxq '  w1 lyric cells: 3 of 4 exact, 1 changed, 0 missing, 0 extra' "$tmp/report"
+grep -Fxq '  w2 lyric cells: 3 of 4 exact, 1 changed, 0 missing, 0 extra' "$tmp/report"
+grep -Fxq '  w3 lyric cells: 0 of 0 exact, 0 changed, 0 missing, 4 extra' "$tmp/report"
+grep -Fxq '  w4 lyric cells: 0 of 4 exact, 0 changed, 4 missing, 0 extra' "$tmp/report"
 # The scans use the draft, not the key. An extra uncertain bar is
 # counted only once, and a failed scan must not produce a score.
 grep -v '^w[13]: [*]' "$tmp/lead.angka" > "$tmp/sung.angka"
@@ -591,7 +616,7 @@ if "$proof" --photo "$tmp/sung.angka" "$tmp/lead.angka" 3 4 > "$tmp/report"; the
 grep -Fxq 'by bar ????' "$tmp/report"
 if "$proof" --photo "$tmp/before.angka" "$tmp/lead.angka" > "$tmp/report"; then exit 1; fi
 grep -Fxq '2 extra bars' "$tmp/report"
-if grep -Eq 'syllables by digit|digits and marks' "$tmp/report"; then exit 1; fi
+if grep -Eq 'syllables by digit|digits and marks|lyric cells:' "$tmp/report"; then exit 1; fi
 # Keep gaps in a frozen draft. Even without a chart for the draft,
 # an exact guess on a different bar still needs confirmation. A tie
 # into the gap costs both bars. Keep showing errors in the clear beats.

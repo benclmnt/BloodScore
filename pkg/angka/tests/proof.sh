@@ -329,6 +329,26 @@ side {
 }
 chart {
     if (NF > 1) sung[chart,$1] = substr($0, length($1)+2)
+    # --syllables quotes each sung cell as one digit:text field. Keep
+    # the digit in the comparison too: 2:01 and 2:1 are different words.
+    # Read the key first. A displaced cell is missing at its original
+    # position and extra at the new one, not a match by reading order.
+    for (i = 2; i <= NF; i++) {
+        if ($i ~ /^w[0-9]+:$/) {
+            v = substr($i,2)+0
+            if (v > last_sung) last_sung = v
+            continue
+        }
+        pos = $i+0
+        if (chart == 1) {
+            expected[$1,v,pos] = $i
+            occupied[v]++
+            absent[v]++
+        } else if (($1,v,pos) in expected) {
+            absent[v]--
+            if (expected[$1,v,pos] == $i) correct[v]++
+        } else added[v]++
+    }
     next
 }
 margin {
@@ -527,7 +547,13 @@ END {
     }
     if (ends) printf "copied line ends %d/%d, %d extra (including unverified bars)\n", correct_ends, ends, extra_ends
     if (scanned) printf "digits and marks %d/%d, written rhythm %d/%d (including unverified bars)\n", pitches, scanned, lengths, scanned
-    if (with_words) printf "syllables by digit match in %d/%d bars with words (including unverified bars)\n", placed, with_words
+    if (with_words) {
+        printf "syllables by digit match in %d/%d bars with words (including unverified bars)\n", placed, with_words
+        for (v = 1; v <= last_sung; v++) if (occupied[v] || added[v]) {
+            changed = occupied[v] - correct[v] - absent[v]
+            printf "  w%d lyric cells: %d of %d exact, %d changed, %d missing, %d extra\n", v, correct[v], occupied[v], changed, absent[v], added[v]
+        }
+    }
     printf "by bar "
     for (i = 1; i <= total; i++) printf "%s", result[i]
     print ""
