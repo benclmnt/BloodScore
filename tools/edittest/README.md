@@ -212,6 +212,14 @@ and MA after a single or double sharp or flat. The gap starts at the
 end of the sign's advance. Even cases use Standard, odd cases Jazz.
 Check both pairs again after MSCZ reopen.
 
+Run `--about sign-font 0 8` to check the sharp in C#7, both flats in
+Ebm7/Bb and the diminished and half-diminished signs in Go7 and C07.
+Each pair uses Standard and Jazz with the same musical text setting.
+Check the laid-out font against both character codes in the requested
+face before and after MSCZ reopen. Jazz specifies MuseJazz Text in its
+chord list. Standard uses the score's musical text setting and should
+fall back only if neither code has a glyph there.
+
 Run `--about heads 0 12` to set each pitch-name and solfège scheme
 on a staff and then on individual notes in a separate run. Respell
 two notes with double signs and inspect the foreground glyph and
