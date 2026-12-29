@@ -270,9 +270,13 @@ def gen_user_names():
 
 
 PIDS = []
-# Ours, after MuseScore's and never written: `BeamFragment` has the heights the user gave a beam that goes up and one that
-# doesn't, and the ones not in use wait here.
-OWN_PROPS = [("BEAM_POS_ASIDE", "POINT", "APPEARANCE", "false", "")]
+# Internal properties have no generic XML tag.
+OWN_PROPS = [
+    # The manual heights for the other beam direction.
+    ("BEAM_POS_ASIDE", "POINT", "APPEARANCE", "false", ""),
+    # A pre-3 articulation's position in its original layout, independent of a modern offset.
+    ("LEGACY_MARK_POSITION", "POINT", "POSITION", "false", ""),
+]
 
 
 def gen_props():
