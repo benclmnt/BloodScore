@@ -101,7 +101,7 @@ priv fn probe_switch(root: str, layout: Storage) -> Switch
 
 test "both programs see the matching resource after a successful trial or a failed launch" {
     provide { std.sys.Host, std.os.Libc } {
-        for layout in layouts() {
+        for layout in layouts()? {
             for reject in [false, true] {
                 let d = std.r#test.TempDir.with_prefix("launch")?
                 defer d.close_quiet()
@@ -123,7 +123,7 @@ test "both programs see the matching resource after a successful trial or a fail
 
 test "a staged resource changed before handoff prevents launch and preserves the old app" {
     provide { std.sys.Host, std.os.Libc } {
-        for layout in layouts() {
+        for layout in layouts()? {
             let d = std.r#test.TempDir.with_prefix("handoff")?
             defer d.close_quiet()
             let t = probe_switch(d.path(), layout)?
@@ -185,5 +185,150 @@ test "tar staging refuses a redirected parent or target and restores executable 
         std.sys.Fs.rename(target, std.path.join(root, "second"))?
         assert files.stage(parent)? == package.tree
         assert identify(target)? == package.tree
+    }
+}
+
+/// The feed fixture records both transfers. An ineligible installation
+/// must reach neither request, even if it changed after the offer.
+layer LocalPackages(package: CheckedDownload, log: std.sync.Channel<str>): ReleaseTransport {
+    fn get(url: str, accept: str, agent: str, limit: u64) -> Response fails { Unavailable } {
+        let _ = log.send(url.clone())
+        if url.ends_with("/47") && limit == package.archive.len() { return .Body(package.archive.clone()) }
+        if url.ends_with("/48") && limit == package.inventory.len() { return .Body(package.inventory.clone()) }
+        fail .InvalidResponse
+    }
+}
+
+priv fn signed_probe(binary: [u8]) -> CheckedDownload fails { zip.Error, Rejection } {
+    let plain = packaged_probe(binary)?
+    let v = example().version
+    let proof = test_certificate(v, plain.inventory)
+    let tar = insert_certificate(v, plain.unpack()?.bytes, proof)?
+    trial_download(.Linux(v), move tar, with_certificate(plain.inventory, proof)?, plain.expanded + proof.len())?
+}
+
+priv fn probe_offer(package: CheckedDownload) -> Found fails { Rejection } {
+    let m = example()
+    m.linux_x64.size = package.archive.len()
+    m.linux_x64.expanded = package.expanded
+    m.linux_x64.sha256 = std.enc.hex_32(std.crypto.sha256(package.archive))
+    m.linux_x64.inventory = package.tree.name()
+    let bytes = std.bytes.of_str(std.json.encode(m))
+    let seed = [17u8; 32]
+    let key = std.crypto.ed25519_public(seed)
+    let signature = std.crypto.ed25519_sign_bytes(seed, bytes)
+    let .Some(index) = lookup(listing(bytes.len()))? else { fail .Content }
+    for item in mut index.assets {
+        if item.id == 47 { item.size = package.archive.len() }
+        if item.id == 48 { item.size = package.inventory.len() }
+    }
+    let release = verify_manifest(key, bytes, signature, index.tag, index.installed, .None)?
+    Found { key, listing: index, release }
+}
+
+priv fn mode(path: str, bits: u32) needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_nofollow(path)?
+    defer dir.close_quiet()
+    std.os.fchmod(dir.raw_fd(), bits)?
+}
+
+priv fn certified_probe(live: str, v: Version) needs { std.os.Libc, std.sys.Fs }
+    fails { std.os.Errno, std.sys.IoError, Problem } {
+    let _ = install_probe(live, std.sys.Fs.read("old.exe")?, "old")?
+    let proof = test_certificate(v, tree_inventory(live)?)
+    let dir = std.os.DirFd.open_dir_nofollow(live)?
+    defer dir.close_quiet()
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL
+    let file = dir.open_at_bytes(std.bytes.of_str(INSTALL_FILE), flags, 0o600)?
+    defer std.os.close_quiet(move file)
+    std.os.write_all(file, proof)?
+    std.os.fchmod(file.borrow().raw_fd(), 0o644)?
+}
+
+test "a changed Linux home refuses the transfer and a changed staged home refuses handoff" {
+    if !(std.os.target() is .Linux) || std.os.current_euid() == .Some(0) { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let package = signed_probe(std.sys.Fs.read("new.exe")?)?
+        let found = probe_offer(package)?
+        let name = "Piano Études"
+        let version = found.listing.installed
+        let os = found.release.linux.minimum
+        let nonce = [7u8; 32]
+        let d = std.r#test.TempDir.with_prefix("eligibility")?
+        defer d.close_quiet()
+        let root = d.path()
+        let live = std.path.join(root, name)
+        let score = std.path.join(live, "study.mscz")
+        certified_probe(live, version)?
+        let home = LinuxHome { parent: root.clone(), folder: folder(name)?, version, key: found.key }
+        let current = std.os.current_euid() ?? fail Problem.Unsupported
+        let parent = std.os.DirFd.open_dir_nofollow(root)?
+        defer parent.close_quiet()
+        let device = std.sys.stat_dev(parent.fstatat(".", 0)?)
+        require_owner(parent, current, device)?
+        let foreign: Option<()> = try require_owner(parent, current ^ 1, device)
+        assert foreign.is_none()
+        let mounted: Option<()> = try require_owner(parent, current, device ^ 1)
+        assert mounted.is_none()
+        let id = home.installed()?
+        assert id == identify(live)?
+        let alias = std.path.join(root, "alias")
+        std.sys.Fs.symlink(live, alias)?
+        let redirected = LinuxHome { folder: folder("alias")?, ..home.clone() }
+        let bad: Option<Tree> = try redirected.installed()
+        assert bad.is_none()
+        if std.os.host_arch_raw() != .Some(.X86_64) {
+            let wrong: Option<LinuxUpgrade> = try found.linux_upgrade(root, name, os, nonce)
+            assert wrong.is_none()
+            return
+        }
+        let offer = found.linux_upgrade(root, name, os, nonce)?
+        let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move log)
+        provide { LocalPackages(package, log) } {
+            std.sys.write_text(score, "untouched")?
+            let changed: Option<LinuxUpgrade> = try found.linux_upgrade(root, name, os, nonce)
+            assert changed.is_none()
+            let extra: Option<StagedLinux> = try offer.clone().stage()
+            assert extra.is_none() && std.sys.Fs.read_text(score)? == "untouched"
+            std.sys.Fs.rename(score, std.path.join(root, "elsewhere.mscz"))?
+            for folder in [root.clone(), live.clone()] {
+                for bits in [0o500u32, 0o770] {
+                    mode(folder, bits)?
+                    let denied: Option<StagedLinux> = try offer.clone().stage()
+                    mode(folder, 0o700)?
+                    assert denied.is_none()
+                }
+            }
+            let side = std.path.join(root, offer.switch.state)
+            std.sys.Fs.create_dir(side)?
+            let occupied: Option<StagedLinux> = try offer.clone().stage()
+            assert occupied.is_none() && std.sys.Fs.list(side)?.is_empty()
+            std.sys.Fs.rename(side, std.path.join(root, "old-state"))?
+            assert Result.ok(log.try_recv()).is_none()
+            let staged = offer.stage()?
+            assert Result.ok(log.try_recv()) is .Some(url) && url.ends_with("/48")
+            assert Result.ok(log.try_recv()) is .Some(url) && url.ends_with("/47")
+            assert Result.ok(log.try_recv()).is_none()
+            mode(root, 0o500)?
+            let denied: Option<Switch> = try staged.handoff()
+            mode(root, 0o700)?
+            assert denied.is_none()
+            std.sys.write_text(score, "after staging")?
+            let late: Option<Switch> = try staged.handoff()
+            assert late.is_none() && !std.sys.Fs.exists(staged.switch.private_path("journal"))?
+            assert std.sys.Fs.read_text(score)? == "after staging"
+            std.sys.Fs.rename(score, std.path.join(root, "late.mscz"))?
+            let t = staged.handoff()?
+            assert t.previous == id && t.candidate == package.tree
+            let result = t.run() { path =>
+                assert launch(path, true, false) == 13
+                .Some(Receipt { nonce, tree: t.candidate })
+            }?
+            assert result == .Candidate
+            let next = LinuxHome { version: found.release.version, ..home }
+            assert next.installed()? == t.candidate
+            assert launch(live, false, false) == 13
+        }
     }
 }

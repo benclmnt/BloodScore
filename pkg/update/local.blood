@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+/// The extraction folder may have been renamed. Its name identifies
+/// the location only. The signed inventory identifies the installed app.
+namespace update
+
+struct LinuxHome {
+    parent: str
+    folder: Folder
+    version: Version
+    key: [u8; 32]
+}
+
+fn require_owner(dir: std.os.DirFd, user: u32, device: u64) needs { std.os.Libc } fails { std.os.Errno, Problem } {
+    let st = dir.fstatat(".", 0)?
+    let mode = std.sys.stat_mode(st)
+    // Reject shared write access even if the current user owns the folder.
+    if std.sys.stat_uid(st) != user || std.sys.stat_dev(st) != device || mode & 0o722 != 0o700 { fail .Unsupported }
+    let write = 2i32
+    if !dir.access_bytes(b".", write | std.os.X_OK) { fail .Unsupported }
+}
+
+fn LinuxHome.installed(h: LinuxHome) -> Tree needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    let user = std.os.current_euid() ?? fail .Unsupported
+    if user == 0 || !h.parent.starts_with("/") { fail .Unsupported }
+    let path = ""
+    for part in h.parent[1..].clone().split("/") {
+        if part is "" | "." | ".." { fail .Unsupported }
+        path = "$path/$part"
+        if std.sys.Fs.lstat(path)?.kind != .Dir { fail .Unsupported }
+    }
+    let root = std.os.DirFd.open_dir_nofollow(h.parent)?
+    defer root.close_quiet()
+    let device = std.sys.stat_dev(root.fstatat(".", 0)?)
+    require_owner(root, user, device)?
+    let dir = root.open_dir_at_nofollow(h.folder.name)?
+    defer dir.close_quiet()
+    require_owner(dir, user, device)?
+    let live = std.path.join(h.parent, h.folder.name)
+    let pinned = "/proc/self/fd/${dir.raw_fd()}/."
+    let info = std.sys.Fs.stat(pinned)?
+    if std.sys.Fs.lstat(live)? != info { fail .UnexpectedTree }
+    let proof = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(pinned, INSTALL_FILE), MAX_PROOF)?
+    let expected = certified_inventory(h.key, h.version, proof)?
+    if tree_inventory(pinned)?.view_of() != expected.view_of() || std.sys.Fs.lstat(live)? != info { fail .UnexpectedTree }
+    Tree { digest: std.crypto.sha256(expected) }
+}
+
+/// Probe the destination filesystem with empty directories only. Never
+/// reuse an existing state directory, even after an interrupted trial.
+priv fn probe(state: std.os.DirFd) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    state.mkdir_at_bytes(b"a", 0o700)?
+    defer { let _ = try state.unlink_at("a", std.os.AT_REMOVEDIR) }
+    state.mkdir_at_bytes(b"b", 0o700)?
+    defer { let _ = try state.unlink_at("b", std.os.AT_REMOVEDIR) }
+    let base = "/proc/self/fd/${state.raw_fd()}"
+    std.sys.Fs.exchange("$base/a", "$base/b")?
+    state.sync()?
+}
+
+struct LinuxUpgrade {
+    home: LinuxHome
+    switch: Switch
+    package: Archive
+    requests: Transfer
+}
+
+/// Failure leaves the verified notice available. Never derive an expected
+/// identity from the observed contents of either installation.
+fn Found.linux_upgrade(f: Found, parent: str, name: str, os: Version, nonce: [u8; 32]) -> LinuxUpgrade
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let package = f.release.linux
+    if std.os.host_arch_raw() != .Some(.X86_64) || !package.supports(os) { fail .Unsupported }
+    let home = LinuxHome { parent: parent.clone(), folder: folder(name)?, version: f.listing.installed, key: f.key }
+    let previous = home.installed()?
+    let switch = plan(parent, .Tarball(home.folder.clone()), previous, package.tree, nonce)?
+    let requests = f.listing.transfer(package)?
+    LinuxUpgrade { home, switch, package: package.clone(), requests }
+}
+
+struct StagedLinux {
+    home: LinuxHome
+    switch: Switch
+}
+
+/// Called only on explicit download. Recheck after the offer and after
+/// the transfer. Never merge with a previous attempt or delete a backup.
+fn LinuxUpgrade.stage(move u: LinuxUpgrade) -> StagedLinux
+    needs { ReleaseTransport, std.sys.Fs, std.os.Libc } fails { Unavailable, std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    if u.home.installed()? != u.switch.previous { fail .UnexpectedTree }
+    let root = std.os.DirFd.open_dir_nofollow(u.switch.root)?
+    defer root.close_quiet()
+    let name = u.switch.state.clone()
+    root.mkdir_at_bytes(std.bytes.of_str(name), 0o700)?
+    // Empty only. Never remove a partially written tree or a backup.
+    defer { let _ = try root.unlink_at(name, std.os.AT_REMOVEDIR) }
+    let state = root.open_dir_at_nofollow(name)?
+    defer state.close_quiet()
+    probe(state)?
+    root.sync()?
+    let base = "/proc/self/fd/${state.raw_fd()}/."
+    let listing = std.sys.Fs.list_lossless(base)?
+    if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail .UnexpectedTree }
+    let list = u.requests.inventory.fetch()?
+    if std.crypto.sha256(list) != u.package.tree.digest { fail .Content }
+    let data = u.requests.archive.fetch()?
+    let download = u.package.verify(move data, move list)?
+    let files = download.certified_linux(u.home.key)?
+    if u.home.installed()? != u.switch.previous { fail .UnexpectedTree }
+    if files.stage(base)? != u.switch.candidate { fail .UnexpectedTree }
+    if std.sys.Fs.lstat(std.path.join(u.switch.root, name))? != std.sys.Fs.stat(base)? { fail .UnexpectedTree }
+    StagedLinux { home: u.home, switch: u.switch }
+}
+
+/// Recheck ownership and rights at the second confirmation. The switch
+/// independently compares both complete inventories under its lock.
+fn StagedLinux.handoff(s: StagedLinux) -> Switch needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    if s.home.installed()? != s.switch.previous { fail .UnexpectedTree }
+    let dir = std.os.DirFd.open_dir_nofollow(s.switch.root)?
+    defer dir.close_quiet()
+    let state = dir.open_dir_at_nofollow(s.switch.state)?
+    defer state.close_quiet()
+    let other = state.open_dir_at_nofollow(EXCHANGE_SLOT)?
+    defer other.close_quiet()
+    let device = std.sys.stat_dev(dir.fstatat(".", 0)?)
+    let user = std.os.current_euid() ?? fail .Unsupported
+    require_owner(state, user, device)?
+    require_owner(other, user, device)?
+    s.switch.clone()
+}

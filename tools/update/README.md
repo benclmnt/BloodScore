@@ -59,3 +59,9 @@ If a check fails, keep the draft unpublished. Investigate and prepare a fresh se
 Run `(cd tools/update/https && blood pkg fetch)` to cache the locked Blood test dependencies. With external networking disabled and loopback available, run `tools/test-update-https.sh`. It runs one local TLS server and maps all requests to its ephemeral port on 127.0.0.1. A test-only certificate authority and signing key exercise two independent checks. An untrusted server and a mismatched release key must leave the cache empty. A trusted response must survive an asset redirect and read back with the expected notes.
 
 The test workspace keeps Blood 0.0.25’s experimental HTTP and TLS packages out of the application. Their documentation warns against production use. The live update transport remains disabled.
+
+## Rehearse Linux eligibility
+
+Run `tools/test-update.sh` as a regular user on Linux x86-64. It builds two tiny local programs and uses an in-memory release source. It records the requests to verify that an extra score, insufficient write access, shared write access or an existing staging directory stops both transfers. A successful trial requests the inventory first, then the archive. The test adds a score again after staging and requires the second check to stop before the journal is written. It then moves that score to safety, switches the test programs and verifies the new installation with its own signed inventory. Other architectures exercise the unsupported-target path.
+
+The installation can be renamed. Keep the hidden inventory, paths and file modes intact. A restrictive extraction mask can change those modes. For a verified package extracted as a regular user in a new private folder, GNU tar’s `--same-permissions` preserves them. Both the app directory and its parent must be owned and writable by the current user and closed to other writers. A previous trial directory is left alone for recovery. The rehearsal does not enable downloads in Studio.
