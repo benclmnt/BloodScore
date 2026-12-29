@@ -17,18 +17,26 @@ priv fn chord_field(mut r: Reader, tag: str, mut chord: ms_score.Chordal) fails 
     }
 }
 
-// TRead: 4.6 introduced a harmonyInfo for each member of a polychord.
-// Older files put one chord's fields directly inside Harmony.
-priv fn read_harmony_field(mut r: Reader, tag: str, version: i32, mut h: ms_score.Harmony) fails { Error } {
+// Early 4.6 files can use either representation. Keep the direct fields
+// separate until all the harmonyInfo members have been read. An outer
+// name beside those members is a lookup label in the diagram database.
+priv struct HarmonyRead {
+    direct: ms_score.Chordal = ms_score.Chordal { root_case: 0, bass_case: 0 }
+    bass_case: i32 = 0
+    left: bool = false
+    right: bool = false
+}
+
+priv fn read_harmony_field(mut fields: HarmonyRead, mut r: Reader, tag: str, version: i32, mut h: ms_score.Harmony) fails { Error } {
     match tag {
         "degree" => {
-            let fields = ms_score.DegreeFields.new()
+            let parts = ms_score.DegreeFields.new()
             while r.child()? {
                 let name = r.name()
                 let text = r.text()?
-                fields.field(name, text) catch { why => fail Error.BadDegree(why) }
+                parts.field(name, text) catch { why => fail Error.BadDegree(why) }
             }
-            let degree = fields.finish() catch { why => fail Error.BadDegree(why) }
+            let degree = parts.finish() catch { why => fail Error.BadDegree(why) }
             h.degrees.push(degree)
         },
         "harmonyInfo" if version >= 460 => {
@@ -39,15 +47,42 @@ priv fn read_harmony_field(mut r: Reader, tag: str, version: i32, mut h: ms_scor
             }
             h.chords.push(move chord)
         },
-        "leftParen" | "rightParen" if version < 460 => {
-            if tag == "leftParen" { h.left_paren = true } else { h.right_paren = true }
+        "leftParen" | "rightParen" => {
+            if tag == "leftParen" { fields.left = true } else { fields.right = true }
             r.skip()?
         },
-        "root" | "name" | "extension" | "base" if version < 460 => {
-            if h.chords.is_empty() { h.chords.push(ms_score.Chordal {}) }
-            chord_field(mut r, if tag == "base" { "bass" } else { tag }, mut h.chords[0])?
-        },
-        _ => r.skip()?,
+        "rootCase" => fields.direct.root_case = r.number()?,
+        "baseCase" => fields.direct.bass_case = r.number()?,
+        "bassCase" => fields.bass_case = r.number()?,
+        "base" => chord_field(mut r, "bass", mut fields.direct)?,
+        _ => chord_field(mut r, tag, mut fields.direct)?,
+    }
+}
+
+priv fn finish_harmony(move fields: HarmonyRead, mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) fails { Error } {
+    let direct = move fields.direct
+    let at = s.at(id)
+    let has_text = s.is_set(id, .Text)
+    if s.harmonies[at].chords.is_empty() {
+        // A text-only symbol needs a member before a diagram can accept
+        // it. Older readers also supplied one for an unnamed chord.
+        let implicit = s.version < 460 && (s.version > 114 || !s.harmonies[at].degrees.is_empty())
+        if has_text || implicit || !empty_chord(direct) || direct.id > 0 {
+            if fields.left { s.harmonies[at].left_paren = true }
+            if fields.right { s.harmonies[at].right_paren = true }
+            s.harmonies[at].chords.push(move direct)
+        } else if !s.harmonies[at].degrees.is_empty() { fail r.invalid() }
+    } else {
+        // Two competing pitch descriptions cannot be combined safely.
+        if direct.root != ms_score.TPC_INVALID || direct.bass != ms_score.TPC_INVALID || direct.id > 0 { fail r.invalid() }
+        for chord in mut s.harmonies[at].chords {
+            chord.root_case = direct.root_case
+            chord.bass_case = fields.bass_case
+        }
+    }
+    // A slash bass or a second chord carries independent notation.
+    if has_text && s.harmonies[at].chords.len() == 1 && empty_chord(s.harmonies[at].chords[0]) {
+        r.chord_texts.push(id)
     }
 }
 
@@ -264,6 +299,49 @@ test "a bare harmony mode supplies default signs with their chord symbol's visib
         assert xml.split("<Parenthesis>").len() == 3 && xml.split("<visible>0</visible>").len() == 4
         let bytes = save_score(mut s, SaveMode { seed: .Some(1) })
         assert save_score(mut s, SaveMode { seed: .Some(2) }) == bytes
+    }
+}
+
+test "diagram lookup names never replace members or create a third chord" {
+    let poly = "<harmonyInfo><root>17</root></harmonyInfo><harmonyInfo><root>14</root></harmonyInfo>"
+    let label = "<name>A</name>"
+    for fields in ["$label$poly", "$poly$label"] {
+        let mark = "<FretDiagram><Harmony>$fields</Harmony><fretDiagram/></FretDiagram>"
+        let s = read_mscx("<museScore version='4.70'><Score><Part><Staff/></Part><Staff><Measure><voice>$mark<Rest/></voice></Measure></Staff></Score></museScore>")?
+        let copy = read_mscx(write_mscx(s))?
+        assert [c.root for c in copy.harmonies[0].chords] == [17, 14]
+    }
+}
+
+test "competing direct and nested roots cannot silently replace each other" {
+    let nested = "<harmonyInfo><root>17</root></harmonyInfo>"
+    for fields in ["<root>16</root>$nested", "$nested<root>16</root>"] {
+        let mark = "<Harmony>$fields</Harmony>"
+        let xml = "<museScore version='4.60'><Score><Part><Staff/></Part><Staff><Measure><voice>$mark<Rest/></voice></Measure></Staff></Score></museScore>"
+        assert (try read_mscx(xml)).is_err()
+    }
+}
+
+test "4.6 files can still store a chord directly under Harmony" {
+    let seventh = "<leftParen/><root>16</root><name>7</name><base>18</base><baseCase>2</baseCase><rightParen/>"
+    let degree = "<degree><degree-value>9</degree-value><degree-type>add</degree-type></degree>"
+    for version in ["4.50", "4.60", "4.70"] {
+        for fields in ["<root>16</root>", seventh.clone(), "$degree$seventh"] {
+            let chord = "<Harmony>$fields</Harmony>"
+            for mark in [chord.clone(), "<FretDiagram>$chord<fretDiagram/></FretDiagram>"] {
+                let s = read_mscx("<museScore version='$version'><Score><Part><Staff/></Part><Staff><Measure><voice>$mark<Rest/></voice></Measure></Staff></Score></museScore>")?
+                assert s.harmonies.len() == 1 && s.harmonies[0].chords.len() == 1
+                let bytes = write_mscx(s, SaveMode { seed: .Some(1) })
+                let copy = read_mscx(bytes)?
+                let h = copy.harmonies[0]
+                assert h.chords.len() == 1 && h.chords[0].root == 16
+                assert h.degrees.len() == (if fields.starts_with("<degree>") { 1 } else { 0 })
+                let slash = fields.contains("<base>")
+                assert h.left_paren == slash && h.right_paren == slash
+                assert h.chords[0].bass == (if slash { 18 } else { ms_score.TPC_INVALID })
+                assert h.chords[0].bass_case == (if slash { 2 } else { 0 })
+            }
+        }
     }
 }
 
