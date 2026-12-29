@@ -200,6 +200,14 @@ and MSCZ saves. `case proof-onset 0` adds G4 to the second half note.
 Add 1 to 3 to change voice, 4 for the first half note or 8 for an
 explicit chord.
 
+Run `tools/edittest.sh --about strings 0 16 tools/edittest/regress/linear.mscx`
+to move a TAB note down a string. Each group of 16 cases covers both
+beats, tied and untied, with the destination occupied at either beat,
+neither or both. The generated bar is saved with each failure.
+`case proof-strings 10` selects the start of a tie blocked at its end.
+The check reads the actual pitches, strings, frets and tie after the
+move, undo, redo and each MSCZ reopen.
+
 With `--about cross-staff`, both staves play triplets under one slur.
 The low six bits choose staff order, starting staff, bracket, number,
 tuplet placement and slur direction. Compare with the explicit MusicXML

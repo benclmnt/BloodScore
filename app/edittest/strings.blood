@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// The low two bits place a B on the destination string independently
+// at each beat. Otherwise that voice plays a D on the next string.
+@derive(Copy)
+priv struct StringMove {
+    occupied: u64
+    selected: u64
+    tied: bool
+}
+
+priv fn string_move(seed: u64) -> StringMove {
+    StringMove { occupied: seed % 4, selected: seed / 4 % 2, tied: seed / 8 % 2 == 1 }
+}
+
+priv fn StringMove.busy(m: StringMove, beat: u64) -> bool { m.occupied & (1u64 << beat) != 0 }
+
+priv fn StringMove.moves(m: StringMove, beat: u64) -> bool {
+    if m.tied { m.occupied == 0 } else { m.selected == beat && !m.busy(beat) }
+}
+
+priv fn tab_quarter(pitch: i32, tpc: i32, string: i32, fret: i32, tie: str = "") -> str {
+    "<Chord><durationType>quarter</durationType><Note>$tie<pitch>$pitch</pitch><tpc>$tpc</tpc><string>$string</string><fret>$fret</fret></Note></Chord>"
+}
+
+priv fn guitar_tab(voices: str, preset: str) -> str {
+    let staff = "<Staff><StaffType group='tablature'><name>$preset</name><lines>6</lines></StaffType></Staff>"
+    let data = "<StringData><frets>19</frets><string>40</string><string>45</string><string>50</string><string>55</string><string>59</string><string>64</string></StringData>"
+    "<museScore version='4.70'><Score><Part>$staff<Instrument>$data</Instrument></Part><Staff><Measure>$voices</Measure></Staff></Score></museScore>"
+}
+
+fn string_source(seed: u64) -> str {
+    let m = string_move(seed)
+    let start = "<Spanner type='Tie'><Tie/><next><location><fractions>1/4</fractions></location></next></Spanner>"
+    let end = "<Spanner type='Tie'><prev><location><fractions>-1/4</fractions></location></prev></Spanner>"
+    let first = ""
+    let second = ""
+    for i in 0u64..2 {
+        first.push(tab_quarter(60, 14, 1, 1, if !m.tied { "" } else if i == 0 { start } else { end }))
+        second.push(if m.busy(i) { tab_quarter(59, 19, 2, 4) } else { tab_quarter(50, 16, 3, 0) })
+    }
+    let rest = "<Rest><durationType>half</durationType></Rest>"
+    guitar_tab("<voice>$first$rest</voice><voice>$second$rest</voice>", "tab6StrSimple")
+}
+
+// Inspect the actual notes. A hypothetical fresh fingering of just
+// this segment can be playable even when the stored pair collides.
+priv fn StringMove.difference(m: StringMove, s: ms_score.Score, edited: bool) -> str {
+    let tie = ms_score.NO_ITEM
+    let position = ""
+    for beat in 0u64..2 {
+        let tick = ms_score.Fraction.new(beat.to_i32(), 4)
+        let shifted = edited && m.moves(beat)
+        let primary = if shifted { (60i32, 2i32, 5i32) } else { (60i32, 1i32, 1i32) }
+        let other = if m.busy(beat) { (59i32, 2i32, 4i32) } else { (50i32, 3i32, 0i32) }
+        let column = -1i32
+        for voice in 0u64..2 {
+            let cr = ms_edit.cr_at(s, tick, voice)
+            if !cr.ok() || s.kind(cr) != .Chord || s.chord_rest(cr).notes != 1 { return "missing single note at beat $beat voice $voice" }
+            let n = s.note(s.top_note(cr))
+            if n.string == column { return "string collision at beat $beat string ${n.string}" }
+            column = n.string
+            let want = if voice == 0 { primary } else { other }
+            let got = (n.pitch, n.string, n.fret)
+            if got != want { position = "wrong TAB position at beat $beat voice $voice got $got expected $want" }
+            if voice == 0 && beat == 0 { tie = n.tie_for }
+            if n.tie_for.ok() != (m.tied && voice == 0 && beat == 0) ||
+                n.tie_back != (if voice == 0 && beat == 1 { tie } else { ms_score.NO_ITEM }) { return "changed tie at beat $beat voice $voice" }
+        }
+    }
+    position
+}
+
+fn proof_strings(seed: u64) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let m = string_move(seed)
+    let score = ms_mscx.read_mscx(string_source(seed)) ?? return "TAB import failed"
+    let e = ms_edit.Editor.new(ms_score.Doc.new(move score))
+    let error = ""
+    for phase in ["source", "move", "undo", "redo"] {
+        if phase == "move" {
+            let cr = ms_edit.cr_at(e.s(), ms_score.Fraction.new(m.selected.to_i32(), 4), 0)
+            e.select(e.s().top_note(cr))
+            let _ = ms_edit.run_edit(mut e, "pitch-down-octave")
+        }
+        if phase == "undo" && e.can_undo() { e.undo() }
+        if phase == "redo" && e.can_redo() { e.redo() }
+        let edited = phase == "move" || phase == "redo"
+        let live = m.difference(e.s(), edited)
+        if phase == "source" && !live.is_empty() { return "source $live" }
+        if !live.is_empty() { error.push("$phase $live ") }
+        let bytes = bscore.saved_project("strings.mscz", e.doc) ?? return "$phase TAB save failed $error"
+        let back = match reopen_native("strings.mscz", move bytes) { .Ok(doc) => doc, .Err(reason) => return "$phase $reason $error" }
+        let saved = m.difference(back.scores[0], edited)
+        if !saved.is_empty() { error.push("$phase reopen $saved ") }
+    }
+    error
+}
+
+test "a string move respects both voices and moves only the chosen untied note" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            // Cases blocked only at the continuation exercise the
+            // collision diagnostic below and the full strings sweep.
+            let controls = [seed for seed in 0u64..16 if !string_move(seed).tied || !string_move(seed).busy(1) || string_move(seed).busy(0)]
+            assert controls.len() == 14
+            for seed in controls {
+                std.test.assert_eq("string move $seed", proof_strings(seed), "")
+            }
+        }
+    }
+}
+
+test "checking both beats rejects a collision that local refretting could hide" {
+    for seed in [10u64, 14] {
+        let m = string_move(seed)
+        let s = ms_mscx.read_mscx(string_source(seed))?
+        assert m.difference(s, true).is_empty()
+        for beat in 0i32..2 {
+            let id = s.top_note(ms_edit.cr_at(s, ms_score.Fraction.new(beat, 4), 0))
+            let row = s.at(id)
+            s.notes[row].string = 2
+            s.notes[row].fret = 5
+            let failure = m.difference(s, true)
+            if beat == 0 { assert failure.contains("wrong TAB position") }
+            else { assert failure.contains("string collision") }
+        }
+    }
+}
