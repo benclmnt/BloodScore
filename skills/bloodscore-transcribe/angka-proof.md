@@ -189,6 +189,8 @@ If an arc disappears into glare, follow its other end even across a whole bar. I
 
 When the checker gives two possible attack counts, the smaller one assumes a tie and the larger one assumes a new attack. Look at the first column in every verse. A blank can mean a skip, a hold or a tied note. Compare the rows vertically. In `| 1 (2 3) 4 |`, three syllables under 1, 2 and 4 fit a fresh 1 and a slur. The same words under 2, 3 and 4 fit a tied 1 and separate attacks. Another verse can sing all four digits in the first reading. Even unanimous counts cannot prove a tie. Verify the arc in a clearer photo and check the entire draft again.
 
+If the only note after glare is `| 2 . |` and verse 2 sings *Ku* on it, that 2 has to start a new note in every verse. Leaving verse 1 out skips the note, so `w1: _ Ti` in the next bar has nothing to hold. Check the blank under 2 with the singer. If verse 1 sustains through it, write `w1: _` there too. If *Ku* itself is uncertain, use `w2?: Ku` until you can check it.
+
 ## Matching a close-up
 
 Ask for a new photo from a different angle, not an enlargement of the washed-out area. Name the passage by its visible words. Ask for the digits, the lyrics below them and at least one clear barline and neighboring word already visible in the first shot. For a missing heading include the pickup. For a line ending include the page margin above the last digit.
