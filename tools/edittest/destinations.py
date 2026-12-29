@@ -401,6 +401,29 @@ def mnx_missing(binary, root):
     check(binary, root, ["-o", output, song], INPUT_REFUSED, root)
 
 
+def part_files(binary, root, extension):
+    # Count actual files. The host volume decides which spellings alias.
+    source = root / "source"
+    source.mkdir()
+    song = source / "duo.mscx"
+    staves = "".join(
+        f'<Staff id="{i}"><Measure><voice><Chord><durationType>whole</durationType>'
+        f'<Note><pitch>{pitch}</pitch><tpc>14</tpc></Note></Chord></voice></Measure></Staff>'
+        for i, pitch in enumerate((60, 72), 1))
+    for label, names in (("slash", ("Flute/Piccolo", "Flute-Piccolo")), ("accent", ("Flûte", "Flu\u0302te"))):
+        parts = "".join(f'<Part><Staff/><trackName>{name}</trackName><Instrument id="flute">'
+                        f'<trackName>{name}</trackName></Instrument></Part>' for name in names)
+        song.write_text(f'<museScore version="4.70"><Score>{parts}{staves}</Score></museScore>')
+        folder = root / label
+        folder.mkdir()
+        check(binary, folder, ["-P", "-o", folder / f"part-*{extension}", song], 0, source)
+        files = tree(folder)
+        identities = {info[1] for path, info in files.items()
+                      if path.suffix == extension and info[0] == "file" and info[2]}
+        if len(files) != len(names) or len(identities) != len(names):
+            raise ValueError(f"{label} expected two distinct {extension} parts, got {list(files)}")
+
+
 def voice_bounds(binary, root):
     # An out-of-range voice can still resolve to a real track on the next staff.
     song, script, output = root / "two.mscx", root / "exchange.edit", root / "result.mscx"
@@ -472,6 +495,8 @@ def figure_refusal(binary, root, extension):
 
 def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
+    if case.startswith("parts."):
+        return part_files(binary, root, Path(case).suffix)
     if case.startswith("figures."):
         return figure_refusal(binary, root, Path(case).suffix)
     if case == "voice-bounds":
@@ -545,7 +570,8 @@ def main():
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
-                 *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines"):
+                 "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
+                 "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
