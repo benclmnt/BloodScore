@@ -1038,6 +1038,10 @@ re-exported MNX. Two component IDs can refer to the same drum. Giving
 one a different name or position on the same MIDI number must refuse
 the import and leave the previous score and its neighbours untouched.
 
+On MusicXML import, the same drum may be written on several lines.
+Check the sounding pitch and written line of every hit after import
+and native reopen, with one instrument ID and with two sharing a pitch.
+
 For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot
 replace the project's main XML or add a sibling. Repacking a renamed

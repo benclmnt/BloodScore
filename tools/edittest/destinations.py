@@ -290,6 +290,35 @@ def native_identity(path):
     return [[[identity(n) for n in bar.findall(".//Chord/Note")] for bar in staff.findall("Measure")]]
 
 
+def drum_lines(binary, root):
+    # MusicXML can write several hits of the same MIDI number on
+    # different staff lines. The kit alone cannot describe this.
+    song, first, back = root / "kit.musicxml", root / "first.mscx", root / "back.mscx"
+    definitions = "".join(
+        f'<score-instrument id="{key}"><instrument-name>Snare {key}</instrument-name></score-instrument>'
+        f'<midi-instrument id="{key}"><midi-unpitched>39</midi-unpitched></midi-instrument>' for key in "AB")
+    for keys in ("AAAA", "ABBA"):
+        for steps in ("CFFC", "FCCF"):
+            notes = ""
+            for key, step in zip(keys, steps):
+                octave = 5 if step == "C" else 4
+                notes += (f'<note><unpitched><display-step>{step}</display-step><display-octave>{octave}</display-octave>'
+                          f'</unpitched><duration>1</duration><instrument id="{key}"/><type>quarter</type></note>')
+            song.write_text('<score-partwise><part-list><score-part id="P1"><part-name>Drumset</part-name>'
+                            f'{definitions}</score-part></part-list><part id="P1"><measure number="1">'
+                            '<attributes><divisions>1</divisions><clef><sign>percussion</sign></clef></attributes>'
+                            f'{notes}</measure></part></score-partwise>')
+            check(binary, root, ["-o", first, song], 0, root, first)
+            check(binary, root, ["-o", back, first], 0, root, back)
+            expected = [(38, 3 if step == "C" else 7) for step in steps]
+            for path in (first, back):
+                (bars,) = native_identity(path)
+                (hits,) = bars
+                actual = [(pitch, line) for pitch, _, line in hits]
+                if actual != expected:
+                    raise ValueError(f"{path.name} {keys} {steps} expected {expected}, got {actual}")
+
+
 def shared_drums(binary, root):
     song, saved, exported = root / "song.mnx", root / "saved.mscx", root / "back.mnx"
     kit = {"a": {"staffPosition": 1, "name": "Snare A", "sound": "first"},
@@ -421,6 +450,8 @@ def exercise(binary, fixtures, root, case):
         return mnx_intervals(binary, root)
     if case == "mnx-slash":
         return mnx_drums(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/slash-2.mscx")
+    if case == "drum-lines":
+        return drum_lines(binary, root)
     if case == "mnx-shared":
         return shared_drums(binary, root)
     if case == "mnx-kit":
@@ -482,7 +513,7 @@ def main():
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "figures.musicxml", "figures.mxl",
-                 *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit", "mnx-shared"):
+                 *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
