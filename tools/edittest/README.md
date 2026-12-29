@@ -40,6 +40,13 @@ one per process. Only a fresh replay reaching the same step and exit code
 can replace the reported score with `reduced.mscx`. Timeouts keep the trace
 and are replayed only within the remaining batch budget.
 
+`parts` also links a standard staff, creates its part, gives the pair a bass
+clef and switches one staff to tablature across a treble-clef edit. Staff
+presets are local even where notes are shared. The driver checks the type
+timeline, default clef and both written and concert clefs in the master and
+every part, including those hidden while a staff shows frets. A treble or
+bass clef can follow the link only onto another standard staff.
+
 Use the differential script on a sequence of headless actions with cached
 unedited MSCX baselines. It reuses `compare-edits.sh` and its extension and
 allows at most one batched MuseScore launch. Undo, redo, clipboard, slur
