@@ -9,7 +9,6 @@ struct RepeatWindow {
     from: ms_score.Fraction
     until: ms_score.Fraction
     end: ms_score.Fraction
-    tail: ms_score.Fraction
     top: ProjectedPitch
 }
 
@@ -22,9 +21,10 @@ struct Repetitions {
 struct RepeatVoice {
     windows: Vec<RepeatWindow> = []
     attacks: Vec<Content> = []
+    tails: Map<u64, ChordTail> = Map.new()
 }
 
-priv fn Repetitions.voice(p: Repetitions, score: u32, track: u16) -> Option<u64> {
+fn Repetitions.voice(p: Repetitions, score: u32, track: u16) -> Option<u64> {
     let i = score.to_u64()
     let t = track.to_u64()
     if i >= p.tracks.len() || t >= p.tracks[i].len() { return .None }
@@ -49,13 +49,6 @@ fn Repetitions.replaces(p: Repetitions, score: u32, track: u16, tick: ms_score.F
     p.voices[i].at(tick) is .Some(span) && tick < span.until
 }
 
-// A mark attached to the principal attack is copied onto its surviving
-// fragments or leaves with it. The grace group at that beat is separate.
-fn Content.follows_attack(r: Content) -> bool {
-    r.grace == 0 && (r.kind is .Chordline || r.kind is .Fingering && r.pitch >= 0 ||
-        r.kind is .LaissezVib && r.note_side || jumps_on(r))
-}
-
 fn Repetitions.permits(p: Repetitions, r: Content, added: bool) -> bool {
     if !added && r.note_line() &&
         (p.replaces(r.score, r.track, r.at) || p.replaces(r.score, r.track2, r.at.add(r.length))) { return true }
@@ -64,11 +57,13 @@ fn Repetitions.permits(p: Repetitions, r: Content, added: bool) -> bool {
     let voice: view RepeatVoice = p.voices[i]
     if r.auto_sign && !voice.windows.is_empty() && r.at >= voice.windows[0].from { return true }
     let .Some(span) = voice.at(r.at) else { return false }
-    r.kind.is_chord_rest() || r.kind is .Note | .Accidental | .Tie | .Tuplet | .Parenthesis |
-        .Articulation | .Ornament | .TremoloSinglechord || !added && r.at < span.until && r.kind is .Lyrics | .Slur ||
+    r.kind.is_chord_rest() || r.kind is .Accidental | .Tie | .Tuplet | .Ornament | .TremoloSinglechord ||
+        r.at < span.until && r.kind is .Note | .Parenthesis | .Articulation ||
+        !added && r.at < span.until && r.kind is .Lyrics | .Slur ||
         // An entirely replaced attack takes its own marks with it. A
         // shared roll has already moved to the first surviving chord.
-        !added && r.at < std.num.min(span.tail, span.until) && (r.kind is .Arpeggio || r.follows_attack()) ||
+        !added && r.at < span.until && !voice.tails.contains(meter_word(r.at.reduced())) &&
+            (r.kind is .Arpeggio || r.fragment_owner() is .NoteMark | .Release) ||
         // The attack is gone in both cases, and with it the tie that came in.
         !added && r.at < span.until && r.kind is .PartialTie && r.value == partial_way(.Incoming)
 }
@@ -226,44 +221,19 @@ priv fn Contract.repeat_voice(c: Contract, s: ms_score.Score, track: u64, notes:
         // A shorter replacement does not erase the rest of the chord it
         // landed on. The remaining notes are written in the local meter.
         let end = at
-        let tail = at
-        if c.input_tail(s, track, section, at) is .Some(t) {
-            let cut = cr_at(s, t.attack, track)
-            if cut.ok() {
-                tail = t.attack
-                for length in t.lengths {
-                    plan.keep(s, cut, end, length)
-                    end = end.add(length)
-                }
-            }
+        if chord_tail(s, track, section, at, .Replace) is .Some(t) {
+            end = t.end
+            plan.tails.insert(meter_word(t.attack.reduced()), t)
         } else if at < s.end_tick() {
             let cut = last_cr_by(s, at, track)
             if cut.ok() && s.kind(cut) is .Rest && s.tick(cut) < at { end = std.num.max(end, end_tick(s, cut)) }
         }
         let top = pitch_at(s, n, [])
         for id in notes[first..i] { if s.note(id).pitch > top.pitch { top = pitch_at(s, id, []) } }
-        plan.windows.push(RepeatWindow { from: start, until: at, end, tail, top })
+        plan.windows.push(RepeatWindow { from: start, until: at, end, top })
         stop = at
     }
     plan
-}
-
-// A shortened destination chord carries its fingerings and the ties that
-// ring or lead on, on each written fragment of the tail. Count chords, not the number of pitches in them.
-fn Repetitions.tail_mark(p: Repetitions, r: Content, mut expected: Vec<Content>) -> bool {
-    let .Some(i) = p.voice(r.score, r.track) else { return false }
-    let voice: view RepeatVoice = p.voices[i]
-    let .Some(span) = voice.at(r.at) else { return false }
-    if r.at != span.tail || span.tail >= span.until { return false }
-    let next = span.until
-    for note in voice.attacks {
-        if note.at >= span.end { break }
-        if note.at == next && note.kind is .Note {
-            expected.push(Content { at: next, ..r })
-            next = next.add(note.length)
-        }
-    }
-    true
 }
 
 // Check the selected notes independently of the surrounding rests and
@@ -283,10 +253,11 @@ fn check_repetitions(after: [Content], c: Contract) -> Vec<Violation> {
         if !(r.kind is .Note | .Tie) || r.cue { continue }
         let .Some(v) = plan.voice(r.score, r.track) else { continue }
         let .Some(span) = plan.voices[v].at(r.at) else { continue }
+        if r.at >= span.until { continue }
         let item = if r.kind is .Note { attack(r.at, r.length, r.pitch, r.spelling >> 32) }
             // Ties between two graces have no duration. Only a tie
             // between distinct attacks can join parts of a repeated note.
-            else if r.at < span.until && r.length.num > 0 { joined(r.at, r.length, if r.track == r.track2 { r.pitch } else { -1 }) }
+            else if r.length.num > 0 { joined(r.at, r.length, if r.track == r.track2 { r.pitch } else { -1 }) }
             else { continue }
         actual.push(Content { score: r.score, track: r.track, ..item })
     }

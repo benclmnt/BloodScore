@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// A tuplet shortens its first chord in place. A stroke can open
+// inside a tuplet member. Other replacements start on an attack.
+@derive(Copy)
+enum Cut {
+    Tuplet
+    Stroke
+    Replace
+}
+
+struct ChordTail {
+    attack: ms_score.Fraction
+    from: ms_score.Fraction
+    end: ms_score.Fraction
+    lengths: Vec<ms_score.Fraction>
+}
+
+fn chord_tail(s: ms_score.Score, track: u64, start: ms_score.Fraction, until: ms_score.Fraction, cut: Cut) -> Option<ChordTail> {
+    // Score::makeGap divides the remaining chord like a rest at its new
+    // beat. Even when entry starts on a rest in the preceding tuplet,
+    // the uncovered end of this chord must still sound.
+    if track >= s.ntracks() || start >= until || until >= s.end_tick() { return .None }
+    let cr = last_cr_by(s, until, track)
+    if !cr.ok() || !(s.kind(cr) is .Chord) { return .None }
+    let (attack, end) = (s.tick(cr), end_tick(s, cr))
+    if attack >= until || end <= until { return .None }
+    // Shortening the first chord for a tuplet pads with rests. Only
+    // a later chord cut by extending it returns as shorter copies.
+    if cut is .Tuplet && attack <= start { return .None }
+    let staff = s.staff_of(cr)
+    let outer = s.chord_rest(cr).tuplet
+    let stretch = s.time_stretch(staff, attack)
+    let pieces = if outer.ok() {
+        let first = if cut is .Stroke { last_cr_by(s, start, track) } else { cr_at(s, start, track) }
+        if !first.ok() || s.chord_rest(first).tuplet != outer { return .None }
+        stretch = ONE.div(actual(s, ONE, outer, stretch))
+        reversed(ms_score.split_duration(end.sub(until).mul(stretch), 0))
+    } else {
+        let m = s.measure_of(cr)
+        let sign = s.time_sig(staff, attack)
+        let sig = if sign.ok() { s.time_sigs[s.at(sign)].sig } else { s.measure(m).timesig }
+        let offset = until.sub(s.tick(m)).mul(stretch)
+        s.rhythmic_durations(m, end.sub(until).mul(stretch), true, offset, sig, 0, stretch)
+    }
+    let written = end.sub(until).mul(stretch)
+    let total = ms_score.FRACTION_ZERO
+    for piece in pieces { total = total.add(piece.fraction()) }
+    if total != written { return .None }
+    .Some(ChordTail { attack, from: until, end, lengths: [p.fraction().div(stretch) for p in pieces] })
+}
+
+// Cutting off the start of a chord produces one or more copies.
+// A source link identifies the same members across scores, but each
+// written fragment gets its own group, including any copied words.
+struct TailCopies {
+    fragments: Vec<Vec<(Content, u32)>> = []
+    chords: Set<(u32, u16, u64)> = Set.new()
+}
+
+fn TailCopies.add(mut tails: TailCopies, index: u64, r: Content) {
+    if r.kind is .Note { tails.chords.insert((r.score, r.track, meter_word(r.at.reduced()))) }
+    if tails.fragments.len() == index { tails.fragments.push([]) }
+    tails.fragments[index].push((Content { link: 0, ..r }, r.link))
+}
+
+// The owner decides what can follow a shortened chord. Neither the
+// grace group nor an ornament's cue belongs to its principal notes.
+@derive(Copy)
+enum FragmentOwner {
+    Attack
+    Word
+    NoteMark
+    Release
+    Articulation
+    Grace
+    Separate
+}
+
+fn Content.fragment_owner(r: Content) -> FragmentOwner {
+    if r.cue { return .Separate }
+    if r.grace != 0 {
+        return if r.kind is .Note | .Parenthesis | .LaissezVib | .Fingering | .Chordline | .Image { .Grace } else { .Separate }
+    }
+    if r.kind is .Note { return .Attack }
+    if r.kind is .Lyrics { return .Word }
+    if r.kind is .Articulation { return .Articulation }
+    if r.note_side || jumps_on(r) { return .Release }
+    if r.kind is .Chordline || r.kind is .Image | .Fingering && r.pitch >= 0 { return .NoteMark }
+    .Separate
+}
+
+fn Contract.resolve_paste_tails(mut c: Contract, d: ms_score.Doc) {
+    c.paste_tails.clear()
+    for i in 0..c.tracks.len() {
+        let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+        for track in 0..c.tracks[i].len() {
+            if !c.tracks[i][track] { continue }
+            if chord_tail(s, track, c.from, c.to, .Replace) is .Some(t) {
+                c.paste_tails.insert((i.to_u32(), track.to_u16()), t)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Fragment {
+    at: ms_score.Fraction
+    length: ms_score.Fraction
+}
+
+@derive(Copy)
+priv enum Survivor {
+    Removed
+    Pieces(u64, u64)
+}
+
+struct Overwrites {
+    owners: Map<(u32, u16, u64), Survivor> = Map.new()
+    pieces: Vec<Fragment> = []
+}
+
+priv fn Content.attack_key(r: Content) -> (u32, u16, u64) {
+    (r.score, r.track, meter_word(r.at.reduced()))
+}
+
+priv fn Overwrites.record(mut cuts: Overwrites, n: Content, at: ms_score.Fraction, lengths: [ms_score.Fraction]) {
+    let first = cuts.pieces.len()
+    let tick = at
+    for length in lengths {
+        cuts.pieces.push(Fragment { at: tick, length })
+        tick = tick.add(length)
+    }
+    cuts.owners.insert(n.attack_key(), .Pieces(first, cuts.pieces.len()))
+}
+
+// One entry per displaced chord, independent of its pitch and verse
+// counts. Only a voice actually present on the clipboard can cut it.
+fn Contract.overwrites_in(c: Contract, before: [Content], after: [Content],
+        starts: Map<(u32, u16), ms_score.Fraction>) -> Overwrites {
+    let cuts = Overwrites {}
+    if !(c.effect is .Paste | .RepeatNotes | .NoteInput | .Rhythm) { return cuts }
+    for n in before {
+        let owner = n.fragment_owner()
+        if owner is .Grace | .Separate || cuts.owners.contains(n.attack_key()) { continue }
+        let end = n.at.add(n.length)
+        let key = (n.score, n.track)
+        if c.effect is .RepeatNotes {
+            let .Some(v) = c.repeated.voice(n.score, n.track) else { continue }
+            if c.repeated.voices[v].tails.get_view(meter_word(n.at.reduced())) is .Some(t) {
+                cuts.record(n, t.from, t.lengths)
+            }
+        } else if c.effect is .Paste {
+            if n.at < (starts.lookup(key) ?? c.to) || n.at >= c.to { continue }
+            if c.paste_tails.get_view(key) is .Some(t) && t.attack == n.at {
+                cuts.record(n, t.from, t.lengths)
+            } else if owner is .Attack && end > c.to { cuts.record(n, c.to, [end.sub(c.to)]) }
+        } else if c.effect is .NoteInput(entered, until) && c.includes(n) && n.at >= entered && n.at < until {
+            if c.tail is .Some(t) && t.attack == n.at {
+                cuts.record(n, t.from, t.lengths)
+            } else if owner is .Attack && end > until && c.action == "realtime" && n.at > entered { cuts.record(n, until, [end.sub(until)]) }
+        } else if c.effect is .Rhythm && owner is .Attack && n.at >= c.from && n.at < c.to && c.includes(n) {
+            cuts.rhythm(before, after, n, c.from)
+        }
+    }
+    cuts
+}
+
+fn Overwrites.carry(cuts: Overwrites, r: Content, mut tails: TailCopies) -> bool {
+    if cuts.pieces.is_empty() { return false }
+    let owner = r.fragment_owner()
+    if owner is .Grace | .Separate { return false }
+    let .Some(.Pieces(first, stop)) = cuts.owners.lookup(r.attack_key()) else { return false }
+    for i in first..stop {
+        let piece = cuts.pieces[i]
+        let item = Content { at: piece.at, ..r }
+        if owner is .Attack { item.length = piece.length }
+        if owner is .Word && r.length.num > 0 && r.length != ms_score.OWN_CHORD {
+            item.length = r.at.add(r.length).sub(piece.at).max(ms_score.FRACTION_ZERO)
+        }
+        tails.add(i - first, item)
+    }
+    true
+}
+
+// Duration edits name no fixed right edge. Require an earlier note
+// of this voice to have grown across the attack, and a continuous
+// remainder of the original pitch up to its old release.
+priv fn Overwrites.rhythm(mut cuts: Overwrites, before: [Content], after: [Content], note: Content, from: ms_score.Fraction) {
+    let at = note.at
+    if principal_note(after, note.score, note.track, at).is_some() { return }
+    let end = at.add(note.length)
+    let i = at_position(after, note.score, at)
+    while i > 0 {
+        i -= 1
+        let prev = after[i]
+        if prev.score != note.score || prev.at < from { break }
+        if prev.track != note.track || prev.grace != 0 || prev.cue { continue }
+        if prev.kind is .Rest { break }
+        if !(prev.kind is .Note) { continue }
+        let until = prev.at.add(prev.length)
+        if until <= at { break }
+        let .Some(old) = principal_note(before, note.score, note.track, prev.at, prev.pitch) else { break }
+        if prev.at.add(old.length) > at { break }
+        if until >= end {
+            cuts.owners.insert(note.attack_key(), .Removed)
+            return
+        }
+        // The shortened chord keeps its pitches and release. Follow
+        // its first fragment even if the meter splits the remainder.
+        let first = cuts.pieces.len()
+        let next = until
+        while next < end {
+            let .Some(tail) = principal_note(after, note.score, note.track, next, note.pitch) else { break }
+            if tail.length.num <= 0 { break }
+            cuts.pieces.push(Fragment { at: next, length: tail.length })
+            next = next.add(tail.length)
+        }
+        if next == end { cuts.owners.insert(note.attack_key(), .Pieces(first, cuts.pieces.len())) }
+        else { cuts.pieces.truncate(first) }
+        break
+    }
+}
+
+fn Overwrites.anchor(cuts: Overwrites, row: Content, at: ms_score.Fraction) -> Option<ms_score.Fraction> {
+    let key = (row.score, row.track, meter_word(at.reduced()))
+    match cuts.owners.lookup(key) {
+        .Some(.Removed) => .None
+        .Some(.Pieces(first, _)) => .Some(cuts.pieces[first].at)
+        .None => .Some(at)
+    }
+}
