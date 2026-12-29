@@ -57,6 +57,7 @@ any score, Beethoven 9/IV included, open in well under half a second.
   and pitches as their own types). Anything an edge can't parse into the model faithfully is refused there with a plain
   message, never half-read or "fixed" later (see the data rule). Writers serialize from the model, so we never write a file we
   couldn't parse back.
+- **File versions: 4 first (user).** Files from MuseScore 4.x (`.mscx` version 4) come first in fixes, tests and triage. Older versions (3, 2 and before) keep being read as today but are lower priority: a bug that only an old file shows waits behind 4.x work and doesn't block a release.
 - **DRY.** Keep one definition per fact. Model types live in `ms_score`; move shared helpers to the lowest package that
   needs them. Generate tables (style defaults, SMuFL names, instruments) from reference data rather than typing them.
 - **Fix forward.** Do not add compatibility shims, deprecated aliases or deprecated flags; update callers. Reading old
