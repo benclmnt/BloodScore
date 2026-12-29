@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+@derive(Copy, Show)
+priv enum PairPlacement { Free, Level, Beamed }
+
+priv fn alternating_pair(a: i32, b: i32, count: u64, placement: PairPlacement) -> ms_score.Score fails { ms_mscx.Error } {
+    let (face, length) = if placement is .Beamed { ("eighth", "1/16") } else { ("half", "1/4") }
+    let manual = if placement is .Level { "<Fragment><y1>1</y1><y2>1</y2></Fragment>" } else { "" }
+    let ty = ["c8", "c16", "c32", "c64"][count - 1]
+    let mark = "<TremoloTwoChord><subtype>$ty</subtype>$manual</TremoloTwoChord>"
+    let voice = ""
+    for pitch in [a, b] {
+        let tpc = ms_score.pitch_to_tpc(pitch, 0, ms_score.SPELL_SHARPS)
+        voice.push("<Chord><durationType>$face</durationType><duration>$length</duration><Note><pitch>$pitch</pitch><tpc>$tpc</tpc></Note>$mark</Chord>")
+        mark = ""
+    }
+    if placement is .Beamed { voice.push("<Rest><durationType>eighth</durationType></Rest><Rest><durationType>quarter</durationType></Rest>") }
+    voice.push("<Rest><durationType>half</durationType></Rest>")
+    ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$voice</voice></Measure></Staff></Score></museScore>")?
+}
+
+// Only the strokes and the enclosing beam paint quadrilaterals here.
+// Read both long edges in page coordinates. A shared beam spans the
+// stems, so the shorter strokes must follow its slope, even if level.
+priv fn stroke_error(s: ms_score.Score, a: i32, b: i32, count: u64, placement: PairPlacement, strict: bool) -> str {
+    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+    for pitch in [a, b] {
+        if !seg.ok() { return "missing attack" }
+        let cr = s.el(seg, 0)
+        if !cr.ok() || !(s.kind(cr) is .Chord) { return "missing chord" }
+        let note = s.top_note(cr)
+        if !note.ok() || s.note(note).pitch != pitch { return "expected pitch $pitch" }
+        seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+    }
+    let l = ms_layout.lay_out(s)
+    if l.pages.len() != 1 { return "missing page" }
+    let p = ms_draw.Painter.new("page")
+    let page = ms_layout.PagePainter.of(s, l)
+    let _ = page.draw_page(s, l, 0, mut p)
+    let strokes: Vec<(f64, f64)> = []
+    let widest: u64 = 0
+    for cmd in p.commands {
+        let .Polygon { first, count: n, .. } = cmd.op else { continue }
+        if n != 4 { continue }
+        let tr = p.states[cmd.state].transform
+        let left = tr.map(p.points[first])
+        let right = tr.map(p.points[first + 1])
+        let bottom = tr.map(p.points[first + 2])
+        let start = tr.map(p.points[first + 3])
+        let width = right.x - left.x
+        let dy = right.y - left.y
+        if width <= 0.0 || (bottom.y - start.y - dy).abs() > 0.001 { return "distorted stroke" }
+        if strokes.is_empty() || width > strokes[widest].0 { widest = strokes.len() }
+        strokes.push((width, dy))
+    }
+    let want = count + if placement is .Beamed { 1 } else { 0 }
+    if strokes.len() != want { return "painted ${strokes.len()} of $want" }
+    let (span, rise) = strokes[widest]
+    for i in 0..strokes.len() {
+        let (width, dy) = strokes[i]
+        let flat = dy.abs() < 0.001
+        if placement is .Beamed {
+            if i != widest && (width >= span || (dy - width * rise / span).abs() > 0.001) { return "stroke $i left the beam slope" }
+        } else if placement is .Level || a == b {
+            if !flat { return "tilted stroke $i" }
+        } else if (flat && strict) || (!flat && (dy < 0.0) != (a < b)) {
+            return "stroke $i drops $dy"
+        }
+    }
+    ""
+}
+
+test "painted alternating tremolos follow the notes after moving either end" {
+    provide { std.sys.Host } {
+        let all_slopes = std.sys.Env.var("EDITTEST_TREMOLO_SLOPE") == .Some("1")
+        let faults: Vec<str> = []
+        let pitches = [60i32, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81]
+        for count in 1u64..=4 {
+            let strict = all_slopes || count < 3
+            let cases: Vec<(i32, i32, PairPlacement)> = [(67i32, 67i32, PairPlacement.Free), (60, 64, .Level), (67, 71, .Beamed)]
+            for i in 2..pitches.len() {
+                cases.push((pitches[i - 2], pitches[i], .Free))
+                cases.push((pitches[i], pitches[i - 2], .Free))
+            }
+            for (a, b, placement) in cases {
+                let s = alternating_pair(a, b, count, placement)?
+                let why = stroke_error(s, a, b, count, placement, strict)
+                if !why.is_empty() { faults.push("$placement $count $a to $b $why") }
+                if !(placement is .Free) || a == b { continue }
+                let e = ms_edit.Editor.new(ms_score.Doc.new(move s))
+                e.doc.scores[0].rebuild_timeline()
+                for first in [true, false] {
+                    let at = ms_score.Fraction.new(if first { 0 } else { 1 }, 4)
+                    let cr = ms_edit.cr_at(e.s(), at, 0)
+                    assert cr.ok()
+                    let id = e.s().top_note(cr)
+                    e.select(id)
+                    let up = first == (a < b)
+                    assert ms_edit.run_edit(mut e, if up { "pitch-up-octave" } else { "pitch-down-octave" })
+                    let delta = if up { 12i32 } else { -12i32 }
+                    let (x, y) = if first { (a + delta, b) } else { (a, b + delta) }
+                    let after = stroke_error(e.s(), x, y, count, placement, strict)
+                    if !after.is_empty() { faults.push("$count $a to $b moved to $x to $y $after") }
+                    e.undo()
+                }
+            }
+        }
+        let detail = std.text.join(faults, "\n")
+        std.test.assert_eq("tremolos $detail", detail, "")
+    }
+}
