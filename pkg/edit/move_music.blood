@@ -5,43 +5,117 @@ namespace ms_edit
 /// stayed; otherwise the score is as before and `Editor.refusal` is set. What should have become of it is worked out from the
 /// score by itself, so a mistake in the edit doesn't hide here, too.
 fn Editor.move_music(mut e: Editor, name: str, effect: Effect, edit: (mut Editor) -> bool) -> bool {
-    let c = Contract { action: name.clone(), effect }
+    if !e.view.sel.is_range() { return false }
     // Contracts are for edits of the whole score. In a part it is counted, there and in the score.
-    let (checked, whole) = (e.view.sel.is_range(), e.view.cur == 0)
-    let before: Vec<Content> = []
-    let sources: Vec<u64> = []
-    if checked {
-        let (from, to) = whole_bars(e.s(), e.view.sel.from, e.view.sel.to)
-        c.from = from
-        c.to = to
-        c.first_track = e.view.sel.first_track()
-        c.end_track = e.view.sel.end_track()
-        sources = [i for i in e.view.sel.staff..if effect is .Explode { e.view.sel.staff + 1 } else { e.view.sel.staff_end }]
-        if whole { c.resolve_tracks(e.doc) }
-        before = inventory(e.doc)
+    let whole = e.view.cur == 0
+    let (from, to) = whole_bars(e.s(), e.view.sel.from, e.view.sel.to)
+    let c = Contract { action: name.clone(), effect, from, to, first_track: e.view.sel.first_track(), end_track: e.view.sel.end_track() }
+    let sources = [i for i in e.view.sel.staff..if effect is .Explode { e.view.sel.staff + 1 } else { e.view.sel.staff_end }]
+    if whole { c.resolve_tracks(e.doc) }
+    let before = inventory(e.doc)
+    let done = e.keep_if(name, edit) { e =>
+        let after = inventory(e.doc)
+        let targets = [i for i in e.view.sel.staff..e.view.sel.staff_end]
+        if !has_all(before, after, e.shown_as(), sources, targets) || c.changes_levels(before, after, e.shown_as(), targets) { return false }
+        if whole {
+            c.resolve_leaps(e.doc)
+            let bad = check(before, after, c)
+            return !bad.any { v => is_loss(v, bad) }
+        }
+        let (from, to) = (e.master_staves(sources), e.master_staves(targets))
+        has_all(before, after, 0, from, to) && others_stay(before, after, e.with_linked(to))
     }
+    // There is no place for it.
+    if !done && e.refusal.is_none() { e.refusal = .Some(.MoveMusic) }
+    done
+}
+
+/// Runs an edit that gives music other voices on the staves where it is. All of it has to be there after, whatever its voice; if
+/// voices are `merged`, a note or mark that several of them have can stand for each.
+fn Editor.revoice(mut e: Editor, name: str, merged: bool, edit: (mut Editor) -> bool) -> bool {
+    let (from, to) = e.bars_around()
+    let before = e.on_staves(from, to)
+    e.keep_if(name, edit) { e => all_stay(before, e.on_staves(from, to), merged) }
+}
+
+/// The measures of what is selected, with one more on either side.
+priv fn Editor.bars_around(e: Editor) -> (ms_score.Fraction, ms_score.Fraction) {
+    let s = e.s()
+    let (from, to) = (e.view.sel.from, e.view.sel.to)
+    if !e.view.sel.is_range() {
+        from = ms_score.FRACTION_MAX
+        to = ms_score.FRACTION_ZERO
+        for id in e.view.sel.items {
+            from = from.min(s.tick(id))
+            to = to.max(s.tick(id))
+        }
+        if from > to { return (to, to) }
+    }
+    let (first, last) = (s.prev_measure(s.measure_at(from)), s.next_measure(s.measure_at(to)))
+    (if first.ok() { s.measure(first).tick } else { ms_score.FRACTION_ZERO }, if last.ok() { s.measure(last).tick.add(s.measure(last).ticks) } else { ms_score.FRACTION_MAX })
+}
+
+/// Runs an edit as one action. It stands only if `holds` says so of the score after it; otherwise the score and what could be redone
+/// are as before, and `Editor.refusal` is set.
+priv fn Editor.keep_if(mut e: Editor, name: str, edit: (mut Editor) -> bool, holds: (Editor) -> bool) -> bool {
     let depth = e.history.depth()
     let undone = e.history.take_undone()
     e.begin(name)
     let done = edit(mut e)
     if done { e.end(); done = e.refusal.is_none() } else { e.rollback() }
-    if done && checked && e.history.depth() > depth {
-        let after = inventory(e.doc)
-        let targets = [i for i in e.view.sel.staff..e.view.sel.staff_end]
-        done = has_all(before, after, e.shown_as(), sources, targets) && !c.changes_levels(before, after, e.shown_as(), targets)
-        if done && whole {
-            c.resolve_leaps(e.doc)
-            let bad = check(before, after, c)
-            done = !bad.any { v => is_loss(v, bad) }
-        } else if done {
-            let (from, to) = (e.master_staves(sources), e.master_staves(targets))
-            done = has_all(before, after, 0, from, to) && others_stay(before, after, e.with_linked(to))
-        }
-        if !done { while e.history.depth() > depth { e.undo() } }
+    if done && e.history.depth() > depth && !holds(e) {
+        done = false
+        e.refusal = .Some(.MoveMusic)
+        while e.history.depth() > depth { e.undo() }
     }
     if done && e.history.depth() > depth { e.history.drop_undone(move undone, depth) } else { e.history.return_undone(move undone) }
-    if !done && e.refusal.is_none() { e.refusal = .Some(.MoveMusic) }
     done
+}
+
+/// What the staves have in the measures over `[from, to)`, in the score and in the parts that show all of their voices: another voice may be hidden in others.
+priv fn Editor.on_staves(e: Editor, from: ms_score.Fraction, to: ms_score.Fraction) -> Vec<Content> {
+    let out: Vec<Content> = []
+    for r in inventory_in(e.doc, from, to) {
+        if !is_content(r) || r.track == ms_score.NO_TRACK { continue }
+        let s: view ms_score.Score = e.doc.scores[if r.score == 0 { 0 } else { e.doc.excerpts[r.score.to_u64() - 1].score }]
+        if r.staff() < s.staves.len() && s.staves[r.staff()].visible_voices != [true, true, true, true] { continue }
+        out.push(r)
+    }
+    out
+}
+
+/// Whether everything is on the staff and beat where it was. Two chords that become one have a mark that both had once.
+priv fn all_stay(before: [Content], after: [Content], merged: bool) -> bool {
+    let there = without_voices(after)
+    if merged {
+        for v in 0..ms_score.VOICES {
+            if !includes_all(there, without_voices([r for r in before if r.track.to_u64() % ms_score.VOICES == v])) { return false }
+        }
+        return true
+    }
+    let had: Vec<Content> = []
+    for r in without_voices(before) {
+        if r.kind is .Articulation | .Ornament | .Tapping && !had.is_empty() && had[had.len() - 1] == r { continue }
+        had.push(r)
+    }
+    includes_all(there, had) && there.filter({ r => r.kind is .Note }).len() == had.filter({ r => r.kind is .Note }).len()
+}
+
+/// What there is on each beat of each staff, whatever its voice, in order. A sign for two marks counts as both.
+priv fn without_voices(rows: [Content]) -> Vec<Content> {
+    let out: Vec<Content> = []
+    for row in rows {
+        let r = Content { score: row.score, track: (row.staff() * ms_score.VOICES).to_u16(), ..row.anywhere() }
+        if r.kind is .Articulation && r.value < ms_score.SYM_NAMES.len() {
+            let sym: ms_score.SymId = std.arena.Ordinal.of(r.value)
+            let (a, b) = sym.split_mark()
+            r.value = a.index()
+            if b != a { out.push(Content { value: b.index(), ..r }) }
+        }
+        out.push(r)
+    }
+    out.sort()
+    out
 }
 
 /// The number that the edited score has in an inventory.
@@ -88,15 +162,23 @@ priv fn is_loss(v: Violation, all: [Violation]) -> bool {
 }
 
 /// Whether whatever the staves `sources` had is on its beat in `targets`, each thing by itself: one that was there anyway, or
-/// elsewhere, doesn't stand for another. Rests make way, signs come and go with the notes, and slurs and ties can end where their
-/// notes are parted.
+/// elsewhere, doesn't stand for another.
 priv fn has_all(before: [Content], after: [Content], score: u32, sources: Vec<u64>, targets: Vec<u64>) -> bool {
     let there = [r.anywhere() for r in after if r.score == score && targets.contains(r.staff())]
     there.sort()
-    let had = [r.anywhere() for r in before if r.score == score && sources.contains(r.staff())
-        && !(r.cue || r.gap || r.auto_sign || r.ornament_sign)
-        && !(r.kind is .Rest | .Chord | .Tie | .Slur | .Accidental | .Parenthesis | .Arpeggio | .ChordBracket)]
+    let had = [r.anywhere() for r in before if r.score == score && sources.contains(r.staff()) && is_content(r)]
     had.sort()
+    includes_all(there, had)
+}
+
+/// Whether something has to be there after. Rests make way, signs come and go with the notes, and slurs and ties can end where their
+/// notes are parted.
+priv fn is_content(r: Content) -> bool {
+    !(r.cue || r.gap || r.auto_sign || r.ornament_sign) && !(r.kind is .Rest | .Chord | .Tie | .Slur | .Accidental | .Parenthesis | .Arpeggio | .ChordBracket)
+}
+
+/// Whether each of `had` is one of `there`, both in order.
+priv fn includes_all(there: [Content], had: [Content]) -> bool {
     let j: u64 = 0
     for r in had {
         while j < there.len() && there[j] < r { j += 1 }
