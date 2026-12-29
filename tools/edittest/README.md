@@ -836,6 +836,11 @@ For intact chords, the checker follows each view's chord and stem
 settings and the playback events of each note through the edit and
 native reopen. The destination rest can carry its own lyrics.
 
+If a voice has its own dynamic, expression or hairpin, an exchange
+must preserve the velocity of each MIDI attack. Compare staff, tick,
+pitch and velocity before editing, immediately after and on native
+reopen. Simultaneous notes at the same pitch count separately.
+
 For `case copy-paste FIRST LAST TARGET`, the destination spans the copied
 duration. The tester compares notes, ties and words with the source
 snapshot, including overlapping copies. A voice absent from the source
