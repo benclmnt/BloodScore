@@ -19,7 +19,20 @@ fn require_owner(dir: std.os.DirFd, user: u32, device: u64) needs { std.os.Libc 
     if !dir.access_bytes(b".", write | std.os.X_OK) { fail .Unsupported }
 }
 
+@derive(Copy, Eq)
+struct Installed {
+    version: Version
+    tree: Tree
+}
+
 fn LinuxHome.installed(h: LinuxHome) -> Tree needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let app = h.inspect()?
+    if app.version != h.version { fail .WrongRelease }
+    app.tree
+}
+
+fn LinuxHome.inspect(h: LinuxHome) -> Installed needs { std.sys.Fs, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
     if !(std.os.target() is .Linux) { fail .Unsupported }
     let user = std.os.current_euid() ?? fail .Unsupported
@@ -42,9 +55,9 @@ fn LinuxHome.installed(h: LinuxHome) -> Tree needs { std.sys.Fs, std.os.Libc }
     let info = std.sys.Fs.stat(pinned)?
     if std.sys.Fs.lstat(live)? != info { fail .UnexpectedTree }
     let proof = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(pinned, INSTALL_FILE), MAX_PROOF)?
-    let expected = certified_inventory(h.feed.key, h.version, proof)?
-    if tree_inventory(pinned)?.view_of() != expected.view_of() || std.sys.Fs.lstat(live)? != info { fail .UnexpectedTree }
-    Tree { digest: std.crypto.sha256(expected) }
+    let cert = read_certificate(h.feed.key, proof)?
+    if tree_inventory(pinned)?.view_of() != cert.inventory.view_of() || std.sys.Fs.lstat(live)? != info { fail .UnexpectedTree }
+    Installed { version: cert.version, tree: Tree { digest: std.crypto.sha256(cert.inventory) } }
 }
 
 /// Probe the destination filesystem with empty directories only. Never
@@ -138,6 +151,28 @@ fn LinuxHome.handoff(h: LinuxHome, os: Version, nonce: [u8; 32]) -> Switch needs
     fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
     let .Some(feed_lock) = std.sys.Fs.try_lock_path(h.feed.path())? else { fail .InUse }
     defer feed_lock.release()
+    let t = h.checked_switch(os, nonce)?
+    let lock = t.reserve()?
+    defer lock.release()
+    t
+}
+
+/// The helper repeats preflight in its own process. Hold the feed lock
+/// until the decision so a superseding check cannot replace this release
+/// between its verification and the exchange. Switch.run holds the use lock.
+fn LinuxHome.cutover(h: LinuxHome, os: Version, nonce: [u8; 32], startup: str -> bool, trial: str -> Option<str>) -> Choice
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let .Some(feed_lock) = std.sys.Fs.try_lock_path(h.feed.path())? else { fail .InUse }
+    defer feed_lock.release()
+    let t = h.checked_switch(os, nonce)?
+    let expected = Receipt { nonce, tree: t.candidate }
+    t.run(startup) { live =>
+        if trial(live) == .Some(expected.message()) { .Some(expected) } else { .None }
+    }?
+}
+
+priv fn LinuxHome.checked_switch(h: LinuxHome, os: Version, nonce: [u8; 32]) -> Switch needs { std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
     let .Some(latest) = h.feed.cached()? else { fail .Replay }
     let previous = h.eligible(latest, os)?
     let t = plan(h.parent, .Tarball(h.folder.clone()), previous, latest.linux.tree, nonce)?
@@ -151,8 +186,6 @@ fn LinuxHome.handoff(h: LinuxHome, os: Version, nonce: [u8; 32]) -> Switch needs
     let user = std.os.current_euid() ?? fail .Unsupported
     require_owner(state, user, device)?
     require_owner(other, user, device)?
-    let lock = t.reserve()?
-    defer lock.release()
     if std.sys.Fs.exists(t.private_path("journal"))? { fail .BadJournal }
     if read_record(t.private_path("ready"))? != ready(previous, latest.accepted) { fail .Replay }
     if identify(t.location(.Candidate))? != t.candidate { fail .UnexpectedTree }

@@ -7,7 +7,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/probe" "$work/update"
+mkdir "$work/update"
 cp "$root"/pkg/update/*.blood "$work/update/"
 # Staging tests exercise Blood's native directory handles.
 sed '/^    version:/a\
@@ -21,29 +21,18 @@ printf '  ]\n}\n' >>"$work/package.lock"
 cd "$work"
 cat >workspace.blood <<'BLOOD'
 Workspace {
-    members: ["probe", "update"]
+    members: ["update"]
     toolchain: "0.0.25"
 }
 BLOOD
-cat >probe/package.blood <<'BLOOD'
-Package {
-    name: "probe"
-    version: "0.1.0"
-    entry: "probe.main"
-}
-BLOOD
+# Only the test workspace gets this entry point and fixture key. The
+# external helper comes from the old build. The candidate has its own
+# compiled version and must load the matching resource from its new home.
+cp "$root/tools/update/helper.blood" update/main.blood
 build_probe() {
-    cat >probe/main.blood <<BLOOD
-namespace probe
-
-pub fn main() -> u8 needs { std.sys.Host } {
-    if (std.sys.Fs.read_text("font") ?? "") != "$1" { return 98 }
-    if std.os.args() == ["fail"] { return 99 }
-    $2
+    printf 'namespace update\nconst BUILD_PATCH: u32 = %s\n' "$2" >update/version.blood
+    blood build --dev --frozen update.main -o "$1.exe"
 }
-BLOOD
-    blood build --dev --frozen probe.main -o "$1.exe"
-}
-build_probe old 12
-build_probe new 13
+build_probe old 9
+build_probe new 10
 blood test --frozen update
