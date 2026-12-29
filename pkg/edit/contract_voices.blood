@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// A linked staff or part may have local engraving overrides already.
+// Keep only differences, by attack and property: changing voice can
+// replace both the chord and its link number, but not the note it plays.
+@derive(Copy, Eq, Ord)
+priv struct VoiceAttack {
+    at: ms_score.Fraction
+    pitch: i32
+    grace: u64
+    source: (u32, u32)
+    target: (u32, u32)
+}
+
+@derive(Eq, Ord)
+struct VoiceLook {
+    attack: VoiceAttack
+    kind: ms_score.ElementType
+    pid: ms_score.Pid
+    left: (u64, u64)
+    right: (u64, u64)
+}
+
+priv fn look_value(v: ms_score.PropVal) -> (u64, u64) {
+    match v {
+        .Int(n) => (signed_word(n), 0)
+        .Bool(b) => (if b { 1 } else { 0 }, 0)
+        .Color(c) => (c.rgba.to_u64(), 0)
+        .Real(x) => (x.to_bits(), 0)
+        .Point(p) => (p.x.to_bits(), p.y.to_bits())
+        _ => (0, 0)
+    }
+}
+
+priv fn check_look(mut out: Vec<VoiceLook>, attack: VoiceAttack, a: ms_score.Score, x: ms_score.ItemId, b: ms_score.Score, y: ms_score.ItemId, pids: [ms_score.Pid]) {
+    if !x.ok() && !y.ok() { return }
+    let kind = if x.ok() { a.kind(x) } else { b.kind(y) }
+    for pid in pids {
+        if !x.ok() && !b.is_set(y, pid) || !y.ok() && !a.is_set(x, pid) { continue }
+        // Unmodified stems and beams need not have stored items.
+        let left = if x.ok() { a.get(x, pid) } else { b.default(y, pid) }
+        let right = if y.ok() { b.get(y, pid) } else { a.default(x, pid) }
+        if left != right { out.push(VoiceLook { attack, kind, pid, left: look_value(left), right: look_value(right) }) }
+    }
+}
+
+// Notes, rather than chords, identify the two copies even if only one
+// note was moved out of a chord or into a pre-existing destination.
+fn Contract.voice_looks(c: Contract, d: ms_score.Doc) -> Vec<VoiceLook> {
+    let out: Vec<VoiceLook> = []
+    if !(c.effect is .Voice | .Exchange) { return out }
+    let notes: Vec<(u32, u32, u32, u32)> = []
+    for i in 0..=d.excerpts.len() {
+        let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+        for j in 1..s.items.len() {
+            let item = s.items[j]
+            if !(item.kind is .Note) || item.link == 0 || item.track.to_u64() >= s.ntracks() || !item.parent.ok() || !(s.kind(item.parent) is .Chord) { continue }
+            let id = ms_score.ItemId.of(j)
+            if !s.alive(id) { continue }
+            let tick = s.tick(id)
+            if tick < c.from || tick >= c.to { continue }
+            notes.push((item.link, i.to_u32(), s.staff_of(id).to_u32(), id.raw))
+        }
+    }
+    notes.sort()
+    let first = 0u64
+    for k in 1..notes.len() {
+        let (link, i, staff, note) = notes[first]
+        let (other, j, target, copy) = notes[k]
+        if link != other { first = k; continue }
+        let a: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i.to_u64() - 1].score }]
+        let b: view ms_score.Score = d.scores[if j == 0 { 0 } else { d.excerpts[j.to_u64() - 1].score }]
+        let (x, y) = (ms_score.ItemId { raw: note }, ms_score.ItemId { raw: copy })
+        let (p, q) = (a.parent(x), b.parent(y))
+        let row = VoiceAttack { at: a.tick(x), pitch: a.note(x).pitch, grace: grace_slot(a, x), source: (i, staff), target: (j, target) }
+        check_look(mut out, row, a, p, b, q, [.StemDirection, .BeamMode, .StaffMove, .NoStem, .Small, .Visible, .Color, .Offset])
+        check_look(mut out, row, a, x, b, y, [.HeadGroup, .HeadType, .MirrorHead, .DotPosition, .Small, .Visible, .Color, .Offset])
+        check_look(mut out, row, a, a.child(p, .Stem), b, b.child(q, .Stem), [.UserLen, .Visible, .Color])
+        check_look(mut out, row, a, a.chord_rest(p).beam, b, b.chord_rest(q).beam,
+            [.StemDirection, .BeamNoSlope, .BeamCrossStaffMove, .BeamPos, .GrowLeft, .GrowRight, .Visible, .Color])
+    }
+    out.sort()
+    out
+}
+
+/// A voice edit must not introduce a disagreement that was not there
+/// beforehand. Compare multisets so even unisons keep their own looks.
+pub fn Contract.voice_difference(c: Contract, d: ms_score.Doc) -> str {
+    let i = 0u64
+    for r in c.voice_looks(d) {
+        while i < c.looks.len() && c.looks[i] < r { i += 1 }
+        if i == c.looks.len() || c.looks[i] != r {
+            let n = r.attack
+            return "linked ${r.kind.name()}.${r.pid.name()} differs in score ${n.target.0} staff ${n.target.1} from score ${n.source.0} staff ${n.source.1} at ${n.at.num}/${n.at.den} pitch ${n.pitch}"
+        }
+        i += 1
+    }
+    ""
+}
+
+test "linked voices must agree on explicit stems, beams and note looks except for existing local settings" {
+    let chord = "<Chord><durationType>whole</durationType><Note><pitch>76</pitch><tpc>18</tpc></Note></Chord>"
+    let bar = "<Measure><voice>$chord</voice></Measure>"
+    let e = Editor.new(ms_score.Doc.new(ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff/></Part><Staff>$bar</Staff></Score></museScore>")?))
+    let _ = e.doc.add_linked_staff(0, 0, ms_score.StaffType {})
+    e.doc.scores[0].rebuild_timeline()
+    e.doc.add_missing_excerpts()
+    let part = e.doc.excerpts[0].score
+    let red = ms_score.Color { rgba: 0xff0000ff }
+    let chord = cr_at(e.s(), ms_score.FRACTION_ZERO, ms_score.VOICES)
+    let note = e.s().top_note(chord)
+    e.doc.scores[0].set(note, .Color, .Color(red))
+    for effect in [Effect.Voice(1), .Exchange(0, 1)] {
+        let c = Contract { action: "voice", effect, end_track: ms_score.VOICES }
+        c.resolve_tracks(e.doc)
+        assert c.voice_difference(e.doc).is_empty()
+        for (score, track) in [(0u64, ms_score.VOICES), (part, 0)] {
+            let s: view ms_score.Score = e.doc.scores[score]
+            let cr = cr_at(s, ms_score.FRACTION_ZERO, track)
+            let n = s.top_note(cr)
+            for (id, pid, value) in [(cr, ms_score.Pid.StemDirection, ms_score.PropVal.Int(ms_score.DirectionV.Up.to_int())),
+                (cr, .BeamMode, .Int(ms_score.BeamMode.None.to_int())), (cr, .NoStem, .Bool(true)), (cr, .Small, .Bool(true)),
+                (n, .HeadType, .Int(ms_score.NoteHeadType.HeadHalf.to_int())), (n, .Visible, .Bool(false)),
+                (n, .Color, .Color(ms_score.Color { rgba: 0x0000ffff }))] {
+                let d = e.doc.clone()
+                d.scores[score].set(id, pid, value.clone())
+                assert c.voice_difference(d).contains(".${pid.name()} differs")
+            }
+            let d = e.doc.clone()
+            let beam = d.scores[score].create(.Beam, track)
+            d.scores[score].set(beam, .BeamNoSlope, .Bool(true))
+            let at = d.scores[score].at(cr)
+            d.scores[score].chord_rests[at].beam = beam
+            assert c.voice_difference(d).contains("linked Beam.")
+        }
+    }
+}
