@@ -17,6 +17,18 @@ struct Inserted {
     first: ms_score.ItemId
 }
 
+/// Only one kind of payload can have been recorded for an item.
+/// Keep the first value even if several steps touch the same row.
+@derive(Copy)
+enum OriginalRow {
+    Unchanged
+    Pitch(i32)
+    Duration(ms_score.Fraction, ms_score.ItemId)
+    Ratio(ms_score.Fraction, ms_score.ItemId)
+    Beat(ms_score.ItemId, ms_score.Fraction)
+    Ends(ms_score.ItemId, ms_score.ItemId)
+}
+
 /// An item the action touched, with what it was like before.
 struct Touched {
     id: ms_score.ItemId
@@ -24,16 +36,12 @@ struct Touched {
     was: bool
     old_track: u16
     old_sub: u16
+    old_parent: ms_score.ItemId
     /// Its place in the score may have changed.
     placed: bool = false
     /// Its payload changed, other than through a property.
     row: bool = false
-    /// Sounding pitch before any of the linked staves were edited.
-    old_pitch: Option<i32> = .None
-    /// How long a chord or rest was before that.
-    old_ticks: Option<ms_score.Fraction> = .None
-    /// What a line started and ended at before that.
-    old_ends: Option<(ms_score.ItemId, ms_score.ItemId)> = .None
+    original: OriginalRow = .Unchanged
     pids: Vec<ms_score.Pid> = []
     /// For each of `pids`, when it changed last.
     last: Vec<u64> = []
@@ -99,7 +107,7 @@ fn is_derived(k: ms_score.ElementType) -> bool { k.is_embedded_line() || k is .A
 
 fn Journal.touch(mut j: Journal, id: ms_score.ItemId, item: ms_score.Item, was: bool) -> u64 {
     if j.index.lookup(id.raw) is .Some(at) { return at }
-    j.items.push(Touched { id, was, old_track: item.track, old_sub: item.sub })
+    j.items.push(Touched { id, was, old_track: item.track, old_sub: item.sub, old_parent: item.parent })
     j.index.insert(id.raw, j.items.len() - 1)
     j.items.len() - 1
 }
@@ -149,15 +157,29 @@ fn Editor.journal(e: Editor) -> Option<Journal> {
         match m.ops[i].what {
             .Item { id, item } => {
                 let at = j.touch(id, item, (item.flags & ms_score.REMOVED) == 0)
+                // A payload may have been recorded before the first move.
+                // In that case touch() only saw the final item's location.
+                if !j.items[at].placed {
+                    j.items[at].old_parent = item.parent
+                    j.items[at].old_track = item.track
+                    j.items[at].old_sub = item.sub
+                }
                 // The record that goes with a property.
                 if i + 1 < n && m.ops[i + 1].what is .Prop { id: other, .. } && other == id { continue }
                 j.items[at].placed = true
             }
             .Row { id, row } => {
                 let at = j.touch(id, e.s().item(id), true)
-                if row is .Note(h) && j.items[at].old_pitch.is_none() { j.items[at].old_pitch = .Some(h.pitch) }
-                if row is .ChordRest(c) && j.items[at].old_ticks.is_none() { j.items[at].old_ticks = .Some(c.ticks) }
-                if row is .Spanner(x) && j.items[at].old_ends.is_none() { j.items[at].old_ends = .Some((x.start, x.end)) }
+                if j.items[at].original is .Unchanged {
+                    j.items[at].original = match row {
+                        .Note(h) => .Pitch(h.pitch)
+                        .ChordRest(c) => .Duration(c.ticks, c.tuplet)
+                        .Tuplet(t) => .Ratio(t.ratio, t.tuplet)
+                        .Segment(g) => .Beat(g.measure, g.rtick)
+                        .Spanner(x) => .Ends(x.start, x.end)
+                        _ => .Unchanged
+                    }
+                }
                 if i + 2 < n && m.ops[i + 2].what is .Prop { id: other, .. } && other == id && m.ops[i + 1].what is .Item { .. } { continue }
                 j.items[at].row = true
             }
@@ -283,7 +305,7 @@ fn Editor.follow_links(mut e: Editor) {
         if to == from && twins.is_empty() && e.s().system_object_staves.is_empty() { continue }
         let f = Follow { from, to, twins, bars: Map.new<u32, ms_score.ItemId>(), mates: Map.new<u32, Vec<ms_score.ItemId>>(), signs: signs.clone(), unshared: unshared.clone(), renewed: renewed.clone(), remade: remade.clone() }
         f.find_mates(e.doc, j)
-        if f.pitch_conflict(e.doc, j) is .Some(why) {
+        if f.conflict(e.doc, j) is .Some(why) {
             e.refusal = .Some(why)
             return
         }
@@ -310,29 +332,74 @@ fn Editor.follow_links(mut e: Editor) {
     }
 }
 
-/// An explicit link names a candidate, but two different sounding
-/// pitches are separate readings. Use the first row in the journal for
-/// either end already touched, even if their pitches now coincide.
-priv fn Follow.pitch_conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRefusal> {
+/// A written division has to occupy the same place in both voices
+/// before it can be replaced, moved or shortened in both. Compare the
+/// duration as written and the time it occupies inside nested tuplets.
+@derive(Copy, Eq)
+priv struct Division {
+    measure: ms_score.ItemId
+    beat: ms_score.Fraction
+    written: ms_score.Fraction
+    length: ms_score.Fraction
+}
+
+priv fn Journal.original(j: Journal, id: ms_score.ItemId) -> OriginalRow {
+    if j.index.lookup(id.raw) is .Some(at) { j.items[at].original } else { .Unchanged }
+}
+
+priv fn Journal.division(j: Journal, s: ms_score.Score, id: ms_score.ItemId) -> Option<Division> {
+    let seg = s.parent(id)
+    if j.index.lookup(id.raw) is .Some(at) {
+        if !j.items[at].was { return .None }
+        seg = j.items[at].old_parent
+    }
+    if !seg.ok() || !(s.kind(seg) is .Segment) { return .None }
+    let (measure, beat) = if j.original(seg) is .Beat(m, b) { (m, b) } else { (s.segment(seg).measure, s.segment(seg).rtick) }
+    let (written, group) = if j.original(id) is .Duration(d, g) { (d, g) } else { (s.chord_rest(id).ticks, s.chord_rest(id).tuplet) }
+    let length = written
+    while group.ok() {
+        let (ratio, outer) = if j.original(group) is .Ratio(r, g) { (r, g) } else { (s.tuplet(group).ratio, s.tuplet(group).tuplet) }
+        length = length.div(ratio)
+        group = outer
+    }
+    .Some(Division { measure, beat, written, length })
+}
+
+/// A link identifies candidates. Only matching original readings can
+/// share the change, even if the action has already made them alike.
+priv fn Follow.conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRefusal> {
     let src: view ms_score.Score = d.scores[f.from]
     let dst: view ms_score.Score = d.scores[f.to]
+    let unchanged = Journal { index: Map.new<u32, u64>() }
+    let prior: view Journal = if f.from == f.to { j } else { unchanged }
     for t in j.items {
-        let .Some(pitch) = t.old_pitch else { continue }
+        if t.was && (t.row || t.placed) && src.kind(t.id).is_chord_rest() {
+            let .Some(own) = j.division(src, t.id) else { continue }
+            let .Some(bar) = f.bars.lookup(own.measure.raw) else { continue }
+            for x in f.of(d, t.id) {
+                if !dst.kind(x).is_chord_rest() || !alive_in(dst, x) { continue }
+                let .Some(there) = prior.division(dst, x) else { continue }
+                if there != (Division { measure: bar, ..own }) {
+                    return .Some(.LinkedRhythm { measure: src.measure(own.measure).no + 1, staff: t.old_track.to_u64() / ms_score.VOICES + 1 })
+                }
+            }
+        }
+        let .Pitch(pitch) = t.original else { continue }
         if !t.was || !t.row || !alive_in(src, t.id) { continue }
         for x in f.of(d, t.id) {
             if !(dst.kind(x) is .Note) || !alive_in(dst, x) { continue }
-            let other = dst.note(x).pitch
-            if f.from == f.to && j.index.lookup(x.raw) is .Some(at) {
-                if !j.items[at].was { continue }
-                other = j.items[at].old_pitch ?? other
-            }
-            if other != pitch {
+            if prior.is_new(x) { continue }
+            if prior.pitch(dst, x) != pitch {
                 let bar = src.measure_of(t.id)
                 if bar.ok() { return .Some(.LinkedPitch { measure: src.measure(bar).no + 1, staff: src.staff_of(t.id) + 1 }) }
             }
         }
     }
     .None
+}
+
+priv fn Journal.pitch(j: Journal, s: ms_score.Score, head: ms_score.ItemId) -> i32 {
+    if j.original(head) is .Pitch(before) { before } else { s.note(head).pitch }
 }
 
 /// Appearance and place of what a part shows are its own once they change there.
@@ -1091,7 +1158,7 @@ priv fn Editor.share_rests(mut e: Editor, mut f: Follow, j: Journal) {
         let kind = e.doc.scores[f.from].kind(t.id)
         if is_derived(kind) || e.doc.scores[f.from].is_generated(t.id) { continue }
         if joins(kind) {
-            if t.was && t.old_ends.is_none() { continue }
+            if t.was && !(t.original is .Ends(_, _)) { continue }
             let x = e.doc.scores[f.from].spanner(t.id).to_owned()
             e.share_rest(mut f, j, x.start)
             e.share_rest(mut f, j, x.end)
@@ -1251,7 +1318,7 @@ fn pitches_of(s: ms_score.Score, chord: ms_score.ItemId) -> Vec<i32> { [s.note(n
 /// as in files of 2.x: the rests that fill the time after them come here too, and need the same room.
 priv fn Editor.join_shortened(mut e: Editor, mut f: Follow, j: Journal) {
     for t in j.items {
-        let .Some(was) = t.old_ticks else { continue }
+        let .Duration(was, _) = t.original else { continue }
         let from: view ms_score.Score = e.doc.scores[f.from]
         if !t.was || !alive_in(from, t.id) || is_grace(from, t.id) || from.chord_rest(t.id).tuplet.ok() || from.chord_rest(t.id).ticks >= was { continue }
         for p in f.places(e.doc, t.id) {
@@ -1305,6 +1372,21 @@ priv fn Editor.drop_lone_tremolos(mut e: Editor, f: Follow, j: Journal) {
     }
 }
 
+/// Once the counterparts that the command removes or moves are out
+/// of the way, a chord still occupying the destination is independent.
+/// This includes a chord later in a tuplet that starts with a rest.
+/// Older scores can have entire parts without item links.
+priv fn Editor.protect_displaced(mut e: Editor, id: ms_score.ItemId) {
+    if e.refusal.is_some() || e.s().version < 400 { return }
+    if e.s().kind(id) is .Tuplet {
+        for member in tuplet_elements(e.s(), id) { e.protect_displaced(member) }
+        return
+    }
+    if !(e.s().kind(id) is .Chord) { return }
+    let bar = e.s().measure_of(id)
+    if bar.ok() { e.refusal = .Some(.LinkedRhythm { measure: e.s().measure(bar).no + 1, staff: e.s().staff_of(id) + 1 }) }
+}
+
 /// Takes out of a part what isn't linked to anything in its score and is in the time of what came from there or got longer, as in
 /// parts from 2.x, whose links aren't read, and the rests that stand for gaps in a voice, which files don't link: two in one voice
 /// can't be saved. Rests take what is left of its time. On linked staves of one score it is the rests that were there and aren't
@@ -1317,7 +1399,7 @@ priv fn Editor.drop_unlinked(mut e: Editor, f: Follow, j: Journal) {
     let linked: Option<Set<u32>> = .None
     for t in j.items {
         if !e.doc.scores[f.from].kind(t.id).is_chord_rest() || !alive_in(e.doc.scores[f.from], t.id) { continue }
-        let longer = if t.old_ticks is .Some(was) { e.doc.scores[f.from].chord_rest(t.id).ticks > was } else { false }
+        let longer = if t.original is .Duration(was, _) { e.doc.scores[f.from].chord_rest(t.id).ticks > was } else { false }
         // One from another voice is new in this one.
         if t.was && !longer && t.old_track == e.doc.scores[f.from].item(t.id).track { continue }
         let own: Vec<ms_score.ItemId> = []
@@ -1344,6 +1426,7 @@ priv fn Editor.drop_unlinked(mut e: Editor, f: Follow, j: Journal) {
                 let whole = cr
                 // Of a tuplet that has its counterpart, only this one goes.
                 while tuplet_of(e.s(), whole).ok() && !own.contains(tuplet_of(e.s(), whole)) { whole = tuplet_of(e.s(), whole) }
+                e.protect_displaced(whole)
                 holes.push((start_tick(e.s(), whole), end_tick(e.s(), whole), track))
                 if whole == cr { e.remove_cr(cr) } else { e.delete_tuplet(whole, false) }
             }
@@ -1449,6 +1532,7 @@ fn Editor.put_at(mut e: Editor, x: ms_score.ItemId, p: Place) {
     if e.s().kind(x).has_slot() {
         let old = e.s().el(seg, p.track)
         if old.ok() && old != x {
+            e.protect_displaced(old)
             e.remove(old)
             seg = e.get_segment(p.measure, p.ty, p.rtick)
         }
@@ -2084,7 +2168,7 @@ priv fn Editor.fit_counterpart(mut e: Editor, f: Follow, line: ms_score.ItemId, 
 /// slur stays when its chords go to another voice. Any other that isn't there is missing on purpose.
 priv fn Follow.came_from_hidden(f: Follow, s: ms_score.Score, j: Journal, t: Touched, staff: u64) -> bool {
     let line = s.spanner(t.id)
-    let (start, end) = t.old_ends ?? (line.start, line.end)
+    let (start, end) = if t.original is .Ends(a, b) { (a, b) } else { (line.start, line.end) }
     let hidden = false
     for x in [start, end] {
         if !x.ok() { continue }
