@@ -114,7 +114,40 @@ priv fn same_copy(s: ms_score.Score, id: ms_score.ItemId, mut fields: ms_score.F
     other != id && s.kind(other) == s.kind(id) && fields.differing(s, id, s, other).is_none()
 }
 
-priv fn Sites.of(s: ms_score.Score) -> Sites {
+/// A segment's leading space has a place in a selection only if one
+/// of its staff slots survives. An annotation alone has no such slot.
+priv fn Cutout.keeps_segment(c: Cutout, s: ms_score.Score, seg: ms_score.ItemId) -> bool {
+    let end = std.num.min(c.cut.staff_end, s.staves.len()) * ms_score.VOICES
+    for track in c.cut.staff * ms_score.VOICES..end {
+        if !c.has_track(track) { continue }
+        let id = s.el(seg, track)
+        if id.ok() && !s.is_generated(id) && !(s.kind(id) is .Rest && s.get_bool(id, .Gap)) { return true }
+    }
+    false
+}
+
+/// Only whole lines keep their settings. A clipped line can become
+/// playback marks. Frames and spacing belong to the entire measure.
+priv fn Cutout.selected(c: Cutout, s: ms_score.Score, id: ms_score.ItemId, a: Site, start: ms_score.Fraction) -> Option<Site> {
+    let top = c.cut.staff * ms_score.VOICES
+    let track = a.track
+    if a.bar == 0 {
+        let line = line_above(s, id)
+        if !line.ok() || !c.has_line(s, line) || !c.has_track(track) { return .None }
+        return .Some(Site { at: a.at.sub(start), track: track - top, ..a })
+    }
+    if a.bar <= c.first || a.bar > c.until { return .None }
+    if a.kind is .Segment && !c.keeps_segment(s, id) { return .None }
+    let m = s.measures[a.bar - 1]
+    if !(a.kind is .Measure | .Segment) && !s.kind(m).is_box() && track != ms_score.NO_TRACK.to_u64() {
+        if !c.has_track(track) { return .None }
+        track -= top
+    }
+    .Some(Site { bar: a.bar - c.first, track, ..a })
+}
+
+priv fn Sites.of(s: ms_score.Score, cut: Option<Cutout> = .None) -> Sites {
+    let start = if cut is .Some(c) { c.start(s) } else { ms_score.FRACTION_ZERO }
     let (bars, _) = numbered_bars(s, .None)
     if s.style.bool(.CreateMultiMeasureRests) {
         for m in s.measures {
@@ -133,6 +166,10 @@ priv fn Sites.of(s: ms_score.Score) -> Sites {
         // The rests that fill a voice up are neither drawn nor in files.
         if s.kind(id) is .Rest && s.get_bool(id, .Gap) { continue }
         let site = site_of(s, id, bars)
+        if cut is .Some(c) {
+            let .Some(place) = c.selected(s, id, site, start) else { continue }
+            site = place
+        }
         // Its meter and copies of the original signs are checked in
         // the underlying bars. Keep settings specific to the display.
         if site.display > 0 && (s.kind(id) is .Measure || same_copy(s, id, mut fields)) { continue }
@@ -142,15 +179,17 @@ priv fn Sites.of(s: ms_score.Score) -> Sites {
         let beam = s.chord_rest(id).beam
         if beam.ok() && s.alive(beam) && beams.insert(beam) { out.put(beam, Site { kind: .Beam, ..site }) }
     }
-    for i in 0..s.staves.len() {
+    let top = if cut is .Some(c) { c.cut.staff } else { 0u64 }
+    let end = if cut is .Some(c) { std.num.min(s.staves.len(), c.cut.staff_end) } else { s.staves.len() }
+    for i in top..end {
         for n in 0..s.staves[i].brackets.len() {
             let id = s.staves[i].brackets[n]
             // Empty columns reserve space in the table but have no bracket in a file.
-            if id.ok() && s.brackets[s.at(id)].span > 0 && !(s.brackets[s.at(id)].ty is .NoBracket) { out.put(id, Site { bar: 0, at: ms_score.FRACTION_ZERO, track: i * ms_score.VOICES, kind: .BracketItem, on: n }) }
+            if id.ok() && s.brackets[s.at(id)].span > 0 && !(s.brackets[s.at(id)].ty is .NoBracket) { out.put(id, Site { bar: 0, at: ms_score.FRACTION_ZERO, track: (i - top) * ms_score.VOICES, kind: .BracketItem, on: n }) }
         }
     }
     for d in s.dividers {
-        if s.is_generated(d.item) { continue }
+        if cut.is_some() || s.is_generated(d.item) { continue }
         out.put(d.item, Site { bar: 0, at: ms_score.FRACTION_ZERO, track: d.system.to_u64(), kind: .SystemDivider, on: s.item(d.item).sub.to_u64() })
     }
     out.by_place.sort()
@@ -195,8 +234,9 @@ priv fn first_equal(x: Sites, at: u64, s: ms_score.Score, mut fields: ms_score.F
 }
 
 /// What `after` has set otherwise than `before`, at most so many. Those found again are added to `found`.
-priv fn changed_settings(before: ms_score.Score, after: ms_score.Score, most: u64, mut found: LinkRows) -> Vec<str> {
-    let (here, there) = (Sites.of(before), Sites.of(after))
+priv fn changed_settings(before: ms_score.Score, after: ms_score.Score, most: u64, mut found: LinkRows, cut: Option<Cutout> = .None) -> Vec<str> {
+    let (here, there) = (Sites.of(before, cut), Sites.of(after))
+    let first: Option<u64> = if cut is .Some(c) { .Some(c.cut.staff) } else { .None }
     let fields = ms_score.Fields.new()
     // Match persistent identities first. New items have none, and old files can reuse a number.
     let ids: Map<ms_score.Eid, u64> = Map.new()
@@ -213,7 +253,8 @@ priv fn changed_settings(before: ms_score.Score, after: ms_score.Score, most: u6
     let off = slack(before)
     let used: Vec<bool> = std.Vec.filled(there.rows.len(), false)
     let out: Vec<str> = []
-    if before.differing_frame(after) is .Some(what) { out.push(move what) }
+    let header = if cut is .Some(c) { selected_header(before, c, after) } else { before.differing_frame(after) }
+    if header is .Some(what) { out.push(move what) }
     let base = found.base
     found.base += there.rows.len()
     for (unnamed, index, known) in ordered {
@@ -226,7 +267,7 @@ priv fn changed_settings(before: ms_score.Score, after: ms_score.Score, most: u6
             if track != a.track || bar != a.bar { break }
             let (y, b) = there.rows[i]
             if !unnamed && known != i || used[i] || b.kind != a.kind || b.display != a.display || b.on != a.on || !is_time(a.at, b.at, off) || !is_time(a.len, b.len, off) { continue }
-            let what = fields.differing(before, x, after, y)
+            let what = fields.differing(before, x, after, y, first)
             if what.is_none() {
                 used[i] = true
                 same = true
@@ -257,17 +298,26 @@ priv fn changed_settings(before: ms_score.Score, after: ms_score.Score, most: u6
 }
 
 /// The first thing that a score has set otherwise `after` it was read back by itself, or nothing.
-fn changed_setting(before: ms_score.Score, after: ms_score.Score) -> str {
-    let out = changed_alone(before, after)
+fn changed_setting(before: ms_score.Score, after: ms_score.Score, cut: Option<Cutout> = .None) -> str {
+    let out = changed_alone(before, after, cut)
     if out.is_empty() { return "" }
     let opened: ms_score.Score = before.clone()
     ms_mscx.reset_stale_lines(mut opened)
-    changed_alone(opened, after)
+    if cut is .Some(c) {
+        // A second ending taken out of its repeat may otherwise skip
+        // the selected music. Expect only the writer's precise changes.
+        let printed = c.cut.printed_only(opened)
+        for i in 0..opened.spanners.len() {
+            let id = opened.spanners[i]
+            if printed.contains(id) { opened.put(id, .Play, .Bool(false)) }
+        }
+    }
+    changed_alone(opened, after, cut)
 }
 
-priv fn changed_alone(before: ms_score.Score, after: ms_score.Score) -> str {
+priv fn changed_alone(before: ms_score.Score, after: ms_score.Score, cut: Option<Cutout>) -> str {
     let found = LinkRows {}
-    let out = changed_settings(before, after, 1, mut found)
+    let out = changed_settings(before, after, 1, mut found, cut)
     if out.is_empty() { out = changed_links(mut found, 1) }
     if out.is_empty() { "" } else { out[0].clone() }
 }
