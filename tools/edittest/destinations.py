@@ -509,25 +509,35 @@ def bass_score(figures):
             '<Note><pitch>60</pitch><tpc>14</tpc></Note></Chord></voice></Measure></Staff></Score></museScore>')
 
 
-def figure_numbers(binary, root):
-    # Construct MusicXML directly. A restriction on writing a compound
-    # figure for another reader must not hide a loss in our own reader.
+def figure_numbers(binary, root, rest):
+    # Build the source independently of both MusicXML writers. A rest
+    # before divisions may be supplied only when the bar is filled.
     song, first, back = root / "stack.musicxml", root / "first.mscx", root / "back.mscx"
-    for top in ("9", "10"):
+    divisions = "<attributes><divisions>1</divisions></attributes>"
+    body = "<rest/>" if rest else "<pitch><step>C</step><octave>4</octave></pitch>"
+    written = "" if rest else "<type>whole</type>"
+    cases = [("9", divisions), ("9", "")] if rest else [("9", divisions), ("10", divisions)]
+    for top, attributes in cases:
         expected = [top, "8", "5"]
         rows = "".join(f"<figure><figure-number>{n}</figure-number></figure>" for n in expected)
         song.write_text('<score-partwise><part-list><score-part id="p"><part-name>Bass</part-name>'
                         '</score-part></part-list><part id="p"><measure number="1">'
-                        '<attributes><divisions>1</divisions></attributes>'
-                        f'<figured-bass>{rows}</figured-bass><note><pitch><step>C</step><octave>4</octave>'
-                        '</pitch><duration>4</duration><type>whole</type></note></measure></part></score-partwise>')
-        check(binary, root, ["-o", first, song], 0, root, first)
+                        f'{attributes}<figured-bass>{rows}</figured-bass><note>{body}<duration>4</duration>'
+                        f'{written}</note></measure></part></score-partwise>')
+        # If the clock cannot be inferred, refusal must preserve the
+        # complete score produced by the explicit-divisions control.
+        result = check(binary, root, ["-o", first, song], 0 if attributes else INPUT_REFUSED, root, first)
+        if result.returncode:
+            continue
         check(binary, root, ["-o", back, first], 0, root, back)
         for path in (first, back):
+            bar, = ET.parse(path).findall("./Score/Staff/Measure")
             stacks = [[row.findtext("digit") for row in stack.findall("FiguredBassItem")]
-                      for stack in ET.parse(path).findall("./Score/Staff/Measure/voice/FiguredBass")]
+                      for stack in bar.findall("voice/FiguredBass")]
             if stacks != [expected]:
                 raise ValueError(f"{path.name} expected one stack {expected}, got {stacks}")
+            if rest and bar.find("voice/Rest") is None:
+                raise ValueError(f"{path.name} missing rest under the figures")
 
 
 def figure_refusal(binary, root, extension):
@@ -546,8 +556,8 @@ def exercise(binary, fixtures, root, case):
         return part_files(binary, root, Path(case).suffix)
     if case == "tagged-heads":
         return tagged_heads(binary, root)
-    if case == "figure-numbers":
-        return figure_numbers(binary, root)
+    if case in ("figure-numbers", "figure-rest"):
+        return figure_numbers(binary, root, case == "figure-rest")
     if case.startswith("figures."):
         return figure_refusal(binary, root, Path(case).suffix)
     if case == "voice-bounds":
@@ -621,7 +631,7 @@ def main():
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
-                 "figure-numbers", "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
+                 "figure-numbers", "figure-rest", "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
                  "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", "tagged-heads"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:

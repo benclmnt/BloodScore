@@ -1038,6 +1038,9 @@ Unicode spellings of the circumflex in Flûte.
 
 Import a MusicXML figured-bass stack with 9 or 10 above 8 and 5.
 All three numbers must stay in one stack in order on native reopen.
+Repeat the single-digit case on a bar of rest with and without an
+explicit divisions value. If the importer cannot place the figures
+without divisions, it must refuse and preserve the prior output.
 
 For linked notation and TAB, the runner swaps the first two voices of
 bar one in `tablature-2`. It selects the upper staff, the lower staff
