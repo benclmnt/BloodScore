@@ -22,6 +22,7 @@ os.environ.setdefault("REFERENCE", ".")
 os.environ.setdefault("EDITTEST_DRIVER", "")
 import batch
 import beams
+import manual_beams
 import nightly
 import narrow
 import destinations
@@ -633,6 +634,35 @@ fn next() { pick(ix.to_u16()) }
             item = self.finding(f"{stage} lost GuitarBend in score 1", action=action)
             self.assertEqual(item.kind(), "linked-guitarbend-lost")
             self.assertRegex(item.regression_key(), r"^edittest-[a-f0-9]{24}-[a-f0-9]{16}$")
+
+    def test_a_detached_stem_is_not_excused_by_the_other_end_of_a_sloped_beam(self):
+        page = ET.fromstring('''<svg>
+          <path class="Beam" d="M0,6 L10,1 L10,3 L0,8 L0,6 "/>
+          <polyline class="Stem" stroke="#ff0000" points="1,12 1,6" stroke-width="1"/>
+          <polyline class="Stem" stroke="#ff0000" points="9,12 9,6" stroke-width="1"/>
+          <polyline class="Stem" stroke="#000000" points="12,12 12,6" stroke-width="1"/>
+        </svg>''')
+        self.assertEqual(manual_beams.contacts(page, "Stem"), (2, [(8.5, 6)]))
+
+    def test_accidental_ink_excludes_the_hole_and_includes_the_curved_edge(self):
+        page = ET.fromstring('''<svg>
+          <path class="Accidental" fill="#ff0000" d="M0,0 L8,0 C12,0 12,8 8,8 L0,8 L0,0 M2,2 L2,6 L6,6 L6,2 L2,2"/>
+          <path class="Beam" d="M3,3 L5,3 L5,5 L3,5 L3,3"/>
+        </svg>''')
+        self.assertEqual(manual_beams.contacts(page, "Accidental"), (1, []))
+        ET.SubElement(page, "polyline", {"class": "Stem", "points": "10,0 10,8", "stroke-width": "0.5"})
+        self.assertEqual(manual_beams.contacts(page, "Accidental"), (1, [(0, 0)]))
+
+    def test_bar_positions_keep_duplicate_lines_but_ignore_drawing_order(self):
+        page = ET.fromstring('''<svg>
+          <polyline class="BarLine" points="1,1 1,8"/>
+          <polyline class="BarLine" points="2,1 2,8"/>
+        </svg>''')
+        bars = manual_beams.bar_lines(page)
+        page[:] = reversed(page[:])
+        self.assertEqual(manual_beams.bar_lines(page), bars)
+        page.append(page[0])
+        self.assertNotEqual(manual_beams.bar_lines(page), bars)
 
     def test_beam_sample_moves_one_member_of_each_tremolo_pair(self):
         seen = set()

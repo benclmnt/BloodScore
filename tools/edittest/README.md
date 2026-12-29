@@ -607,6 +607,18 @@ strokes or draws them at their previous positions. Only the paths named
 `TremoloTwoChord` are excluded. The beam, stems, staff positions and every
 other byte must match. `--layout-replay` recognizes these generated scores.
 
+Run `tools/edittest.sh --manual-beams flipped.mscz test.mscz` on the two
+marked examples from MuseScore issue 33708. The first marks stems in
+red, the second marks the flats that follow rising beams. Supply the
+original archives. The runner makes temporary copies with the locks
+intact, released, replaced by line breaks or replaced by no-breaks.
+For each it also resets beam heights in a control. One reference batch
+renders all variants. The checker compares bar lines on every page
+both before and after a native save and reopen. It separately checks
+that marked stems meet a beam and marked flats clear beams and stems,
+even when the reference drawing has the same problem. It approximates
+each cubic in a flat with 32 straight segments.
+
 ## Targeting a cue note
 
 The grace theme also selects individual trill cues. `case delete-cue 0 required`

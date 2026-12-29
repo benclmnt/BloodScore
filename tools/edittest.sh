@@ -9,8 +9,9 @@ mkdir -p "$ROOT/out/edittest"
 export MSCORE BSCORE
 export EDITTEST_ISSUE="${EDITTEST_ISSUE:-${OPS:-$MAIN-ops}/tools/issue.sh}"
 case "${1:-}" in
-  --plain|--nightly|--mix)
+  --plain|--nightly|--mix|--manual-beams)
     if [ -z "$binary" ] || [ ! -x "$BSCORE" ]; then (cd "$ROOT" && blood build --frozen bscore.main -o "$BSCORE"); fi
+    if [ "$1" = --manual-beams ]; then exec "$PYTHON" -IB "$ROOT/tools/edittest/manual_beams.py" "${@:2}"; fi
     if [ "$1" = --mix ]; then exec "$PYTHON" -IB "$ROOT/tools/edittest/mix.py"; fi
     exec "$PYTHON" -IB "$ROOT/tools/edittest/nightly.py" "$@"
     ;;
