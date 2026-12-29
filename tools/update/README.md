@@ -35,3 +35,9 @@ updatesign verify packages records "$public"
 4. Only after both commands succeed, take the five public files from `records` back to the draft. These are `update-v1.json`, the raw 64-byte `update-v1.sig` and each package's filename followed by `.inventory`. Keep the three original packages unchanged. On each platform download all eight files to a fresh directory and run `updatesign verify downloaded downloaded "$public"`. Check the tag and reviewed manifest digest again. Complete the platform launch and rollback rehearsals before enabling installation.
 
 If a check fails, keep the draft unpublished. Investigate and prepare a fresh set of records. Never reuse a serial for different signed bytes.
+
+## Check the feed without external requests
+
+Run `(cd tools/update/https && blood pkg fetch)` to cache the locked Blood test dependencies. With external networking disabled and loopback available, run `tools/test-update-https.sh`. It runs one local TLS server and maps all requests to its ephemeral port on 127.0.0.1. A test-only certificate authority and signing key exercise two independent checks. An untrusted server and a mismatched release key must leave the cache empty. A trusted response must survive an asset redirect and read back with the expected notes.
+
+The test workspace keeps Blood 0.0.25’s experimental HTTP and TLS packages out of the application. Their documentation warns against production use. The live update transport remains disabled.

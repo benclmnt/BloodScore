@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+/// Disposable loopback test only. The test server and the client trust store
+/// exist for one run. No external DNS or production network adapter.
+namespace update
+
+priv const PATH: str = "/repos/benclmnt/BloodScore/releases"
+priv const HOP: str = "https://release-assets.githubusercontent.com/item?test=1"
+
+priv layer Server: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "$PATH/latest", 1)?
+        b.add(.Get, "$PATH/assets/42", 2)?
+        b.add(.Get, "$PATH/assets/41", 3)?
+        b.add(.Get, "/item", 4)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let accept = if req.route_id() == 1 { "application/vnd.github+json" } else { "application/octet-stream" }
+        if req.header("accept") != .Some(accept) || req.header("user-agent") != .Some("BloodScore") ||
+            req.header("cookie").is_some() || req.header("authorization").is_some() {
+            return .Reply(http.Response.text(400, "Unexpected request headers."))
+        }
+        let data = std.json.encode(example())
+        let response = match req.route_id() {
+            1 => http.Response.text(200, listing(data.len()))
+            2 => http.Response.text(302, "").with_header("Location", HOP).with_header("Set-Cookie", "test=1")
+            3 => {
+                let signature = std.crypto.ed25519_sign_bytes([91u8; 32], std.bytes.of_str(data))
+                http.Response.bytes(200, [b for b in signature])
+            }
+            4 => http.Response.text(200, data)
+            _ => http.Response.text(404, "")
+        }
+        .Reply(response)
+    }
+}
+
+priv layer Loopback(port: u16): ReleaseTransport needs { http.Client } {
+    fn get(url: str, accept: str, agent: str, limit: u64) -> Response fails { Unavailable } {
+        let path = if url == HOP { "/item?test=1" } else {
+            let prefix = "https://api.github.com"
+            if !url.starts_with("$prefix/") { fail .InvalidResponse }
+            url[prefix.len()..].clone()
+        }
+        let req = http.ClientRequest.get("https://127.0.0.1:$port$path")
+            .with_timeout(http.ClientTimeout { total_ms: 5000 })
+            .with_max_response_bytes(limit)
+        let headers = req.with_header("Accept", accept) ?? fail .InvalidResponse
+        let ready = headers.with_header("User-Agent", agent) ?? fail .InvalidResponse
+        let reply = http.Client.execute(ready) ?? fail .Offline
+        match reply.status {
+            200 => .Body(reply.body)
+            302 => .Redirect(reply.headers.get("location") ?? fail .InvalidResponse)
+            _ => fail .InvalidResponse
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Outcome { ConnectionFailed, WrongKey, Verified, Unexpected }
+
+priv fn exercise(port: u16, feed: Feed) -> Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }), Loopback(port) } {
+        let result = feed.check(Version { major: 0, minor: 1, patch: 9 }) catch {
+            Unavailable.Offline => return .ConnectionFailed
+            Rejection.Signature => return .WrongKey
+            _ => {
+                std.sys.Stdio.eprintln("Unexpected failure checking the local update feed.")
+                return .Unexpected
+            }
+        }
+        if result is .Some(found) && found.release.version == example().version { .Verified } else { .Unexpected }
+    }
+}
+
+test "a loopback HTTPS release serves the same signed offer across a redirect" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
+        std.sys.TlsRoots.Test, std.tasks.PoolTasks, http.WorkerLane.None, http.PipeLane.None } {
+        let dir = std.r#test.TempDir.with_prefix("loopback")?
+        defer dir.close_quiet()
+        let feed = Feed { directory: dir.path().clone(), key: std.crypto.ed25519_public([91u8; 32]) }
+        let validity = tls.CertValidity {
+            not_before: std.time.Timestamp { ns: 1577836800000000000 }
+            not_after: std.time.Timestamp { ns: 2493072000000000000 }
+        }
+        let issuer = [37u8; 32]
+        let host = [57u8; 32]
+        let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "Update test", key: issuer, serial: [3u8; 16], validity })?
+        let cert = tls.cert_leaf_p256("127.0.0.1", validity, ca, issuer, host, [4u8; 16])?
+        let pem = tls.cert_pem(cert)
+        pem.push_bytes(tls.cert_pem(ca))
+        let key = tls.p256_pkcs8_pem(host)?
+        let identity = tls.ServerIdentity.from_pem(pem, key, ["localhost"])?
+        let config = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })?
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200 }) catch { err => { config.close(); fail err } }
+        defer handle.release()
+        let port = handle.port()
+        std.sys.TlsRoots.Test.set_der([ca])
+        let ok = scope {
+            let client = fork {
+                let untrusted = provide { std.sys.TlsRoots.Empty } { exercise(port, feed) }
+                let wrong = Feed { directory: feed.directory.clone(), key: std.crypto.ed25519_public([92u8; 32]) }
+                let mismatch = exercise(port, wrong)
+                let untouched = !(std.sys.Fs.exists(feed.path()) ?? true)
+                let valid = exercise(port, feed)
+                handle.shutdown()
+                untrusted == .ConnectionFailed && mismatch == .WrongKey && untouched && valid == .Verified
+            }
+            let served: Option<()> = provide { Server, http.Ticker.None, http.SseHub.None } { try srv.run_tls(move config) }
+            let result = std.tasks.Task.join<bool, std.tasks.NoError>(move client)
+            served.is_some() && result is .Ok(true)
+        }
+        assert ok
+        assert feed.cached()? is .Some(r) && r.changes == example().changes
+    }
+}
