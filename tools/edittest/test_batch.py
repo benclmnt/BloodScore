@@ -325,10 +325,21 @@ fn next() { pick(ix.to_u16()) }
         grace = {"type": "grace", "content": [chord]}
         score = destinations.mnx_bar([{"type": "tuplet", "content": [grace, chord]}],
                                      kit={"snare": {}, "kick": {}})
-        self.assertEqual(destinations.mnx_hits(score), [[4]])
+        self.assertEqual(destinations.mnx_counts(score), [[4]])
         score["parts"].append({"id": "P2", "kit": {"snare": {}}, "measures": score["parts"][0]["measures"]})
         with self.assertRaisesRegex(ValueError, "kick.*P2"):
-            destinations.mnx_hits(score)
+            destinations.mnx_counts(score)
+
+    def test_drum_identity_preserves_order_and_resolves_each_hit_independently(self):
+        kit = {"a": {"sound": "one", "name": "High", "staffPosition": 1},
+               "b": {"sound": "two", "name": "Low", "staffPosition": -3}}
+        doc = destinations.mnx_bar([{"kitNotes": [{"kitComponent": key} for key in "aba"]}], kit=kit)
+        doc["global"]["sounds"] = {"one": {"midiNumber": 38}, "two": {"midiNumber": 40}}
+        high, low = (38, "High", 3), (40, "Low", 7)
+        self.assertEqual(destinations.mnx_identity(doc), [[[high, low, high]]])
+        kit["a"] = kit["b"]
+        self.assertEqual(destinations.mnx_counts(doc), [[3]])
+        self.assertEqual(destinations.mnx_identity(doc), [[[low, low, low]]])
 
     def test_mei_checks_the_active_kit_and_the_head_of_each_chord_and_grace(self):
         cases = {name: source for name, source, _ in destinations.mei_cases()}

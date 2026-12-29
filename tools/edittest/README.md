@@ -1032,6 +1032,12 @@ drum declared, each hit must resolve in its own part's kit. Counts per
 bar must match on export and reimport. Exporting the original without
 that drum must leave the good export intact.
 
+A second kit plays four hits in a known order. Compare each hit's
+MIDI number, drum name and staff position in MNX, native XML and the
+re-exported MNX. Two component IDs can refer to the same drum. Giving
+one a different name or position on the same MIDI number must refuse
+the import and leave the previous score and its neighbours untouched.
+
 For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot
 replace the project's main XML or add a sibling. Repacking a renamed

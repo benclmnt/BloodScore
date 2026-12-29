@@ -239,19 +239,85 @@ def mnx_overflow(binary, root, silent):
     check(binary, root, ["-o", output, song], INPUT_REFUSED, root)
 
 
-def mnx_hits(doc):
-    """Count drum notes at each bar, including nested grace groups and tuplets."""
-    def count(group, kit, part_id):
-        hits = 0
+def mnx_hits(doc, resolve=lambda piece: piece):
+    """Resolve each kit hit in its own part, including grace groups and tuplets."""
+    def hits(group, kit, part_id):
         for note in group.get("kitNotes", []):
             key = note.get("kitComponent")
             if key not in kit:
                 raise ValueError(f"undeclared kitComponent {key!r} in part {part_id}")
-            hits += 1
-        return hits + sum(count(child, kit, part_id) for child in group.get("content", []))
+            yield resolve(kit[key])
+        for child in group.get("content", []):
+            yield from hits(child, kit, part_id)
 
-    return [[sum(count(seq, part.get("kit", {}), part.get("id")) for seq in bar.get("sequences", []))
+    return [[[hit for seq in bar.get("sequences", [])
+              for hit in hits(seq, part.get("kit", {}), part.get("id"))]
              for bar in part["measures"]] for part in doc["parts"]]
+
+
+def mnx_counts(doc):
+    return [[len(bar) for bar in part] for part in mnx_hits(doc)]
+
+
+def mnx_identity(doc):
+    # The test kit has five lines. MNX positions go up from the middle,
+    # whereas native lines go down from the top.
+    def identity(piece):
+        try:
+            pitch = doc["global"]["sounds"][piece["sound"]]["midiNumber"]
+            return pitch, piece["name"], 4 - piece["staffPosition"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"incomplete kit entry {piece}") from exc
+
+    return mnx_hits(doc, identity)
+
+
+def native_identity(path):
+    score = ET.parse(path).find("Score")
+    staff, = score.findall("Staff")
+    drums = {d.get("pitch"): d for d in score.findall("Part/Instrument/Drum")}
+
+    def identity(note):
+        pitch = note.findtext("pitch")
+        if pitch not in drums:
+            raise ValueError(f"missing drum {pitch}")
+        drum = drums[pitch]
+        line = note.findtext("fixedLine") if note.findtext("fixed") == "1" else drum.findtext("line")
+        if line is None:
+            raise ValueError(f"missing line for drum {pitch}")
+        return int(pitch), drum.findtext("name"), int(line)
+
+    return [[[identity(n) for n in bar.findall(".//Chord/Note")] for bar in staff.findall("Measure")]]
+
+
+def shared_drums(binary, root):
+    song, saved, exported = root / "song.mnx", root / "saved.mscx", root / "back.mnx"
+    kit = {"a": {"staffPosition": 1, "name": "Snare A", "sound": "first"},
+           "b": {"staffPosition": -3, "name": "Snare B", "sound": "second"}}
+    doc = mnx_bar([], kit=kit)
+    doc["parts"][0]["measures"][0]["sequences"] = [{"content": [
+        {"duration": {"base": "quarter"}, "kitNotes": [{"kitComponent": key}]} for key in "abba"]}]
+    sounds = {"first": {"midiNumber": 38}, "second": {"midiNumber": 40}}
+    doc["global"]["sounds"] = sounds
+    for alias in (False, True):
+        if alias:
+            kit["b"] = dict(kit["a"], sound="second")
+            sounds["second"]["midiNumber"] = 38
+        song.write_text(json.dumps(doc))
+        expected = mnx_identity(doc)
+        check(binary, root, ["-o", saved, song], 0, root, saved)
+        actual = native_identity(saved)
+        check(binary, root, ["-o", exported, saved], 0, root, exported)
+        back = mnx_identity(json.loads(exported.read_bytes()))
+        if actual != expected or back != expected:
+            raise ValueError(f"drums by hit {expected} -> {actual} -> {back}")
+
+    # Change just the name or just the position of the alias. Neither
+    # collision may replace the valid two-component edition.
+    for change in ({"name": "Snare B"}, {"staffPosition": -3}):
+        kit["b"] = dict(kit["a"], sound="second", **change)
+        song.write_text(json.dumps(doc))
+        check(binary, root, ["-o", saved, song], INPUT_REFUSED, root)
 
 
 def mnx_drums(binary, root, source):
@@ -274,7 +340,7 @@ def mnx_drums(binary, root, source):
     if not expected or not sum(expected[0]):
         raise ValueError("missing drum staff")
     check(binary, root, ["-o", output, song], 0, root, output)
-    exported = mnx_hits(json.loads(output.read_bytes()))
+    exported = mnx_counts(json.loads(output.read_bytes()))
     check(binary, root, ["-o", back, output], 0, root, back)
     actual = hits(back)
     if expected != exported or exported != actual:
@@ -355,6 +421,8 @@ def exercise(binary, fixtures, root, case):
         return mnx_intervals(binary, root)
     if case == "mnx-slash":
         return mnx_drums(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/slash-2.mscx")
+    if case == "mnx-shared":
+        return shared_drums(binary, root)
     if case == "mnx-kit":
         return mnx_missing(binary, root)
     if case in ("mnx-five", "mnx-silent"):
@@ -414,7 +482,7 @@ def main():
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "figures.musicxml", "figures.mxl",
-                 *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
+                 *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit", "mnx-shared"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
