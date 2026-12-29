@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+/// Messages between the desktop, the coordinator and a cancellable fetch.
+/// Only the coordinator touches the schedule. A fetch cannot publish a
+/// notice directly, even if the transport completes after cancellation.
+namespace update
+
+pub struct Notice {
+    version: Version
+    pub changes: Vec<str>
+}
+
+pub fn Notice.number(n: Notice) -> str { n.version.text() }
+pub fn Notice.link(n: Notice) -> str { n.version.link() }
+
+pub enum Command { Manual, Dismiss, Preference(bool), Skip(Notice) }
+
+pub enum News {
+    Quiet
+    Checking
+    Waiting
+    Current
+    Available(Notice)
+    Offline
+    Unverified
+    Limited
+}
+
+pub struct Check {
+    token: u64
+    feed: Feed
+    installed: Version
+}
+
+pub enum Action { Wait, Start(Check), Cancel(u64) }
+
+pub fn Check.id(c: Check) -> u64 { c.token }
+
+pub struct Report {
+    token: u64
+    result: Result<Option<Notice>, Unavailable>
+}
+
+pub fn Check.run(c: Check) -> Report needs { ReleaseTransport, std.sys.Fs } {
+    let result: Result<Option<Notice>, Unavailable> = try {
+        let found = c.feed.check(c.installed) catch {
+            Unavailable.RetryAt(time) => fail Unavailable.RetryAt(time)
+            Unavailable.Offline => fail Unavailable.Offline
+            _ => fail Unavailable.InvalidResponse
+        }
+        if found is .Some(item) { .Some(Notice { version: item.release.version, changes: item.release.changes }) } else { .None }
+    }
+    Report { token: c.token, result }
+}
+
+pub struct Client {
+    checks: Checks
+    key: [u8; 32]
+    installed: Version
+}
+
+pub fn Client.new(directory: str, key: [u8; 32], installed: str) -> Client fails { Rejection } {
+    Client { checks: Checks { schedule: Schedule { directory: directory.clone() } }, key, installed: tag_version("v$installed")? }
+}
+
+@derive(Copy)
+pub struct Settings {
+    pub daily: Option<bool>
+    pub last: Option<u64>
+}
+
+pub fn Client.settings(c: Client) -> Settings needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let h = c.checks.schedule.read()?
+    Settings { daily: h.daily, last: h.succeeded }
+}
+
+pub fn Client.send(mut c: Client, move command: Command) -> Action needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    match move command {
+        .Manual => c.checks.manual()
+        .Dismiss => {
+            match c.checks.pending {
+                .Running { serial, intent: .Manual } => {
+                    c.checks.pending = .Idle
+                    return .Cancel(serial)
+                }
+                .Requested => c.checks.pending = .Idle
+                _ => {}
+            }
+        }
+        .Preference(enabled) => if c.checks.preference(enabled)? is .Cancel(id) { return .Cancel(id) }
+        .Skip(n) => { let _ = c.checks.schedule.apply(.Skip(n.version))? }
+    }
+    .Wait
+}
+
+/// Drive on activity transitions and timer wakes, never per frame.
+pub fn Client.poll(mut c: Client, work: Work, now: u64) -> (Action, News) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let action: Action = match c.checks.poll(work, now)? {
+        .Start(token) => .Start(Check { token, installed: c.installed, feed: Feed { directory: c.checks.schedule.directory.clone(), key: c.key } })
+        .Cancel(token) => .Cancel(token)
+        .Wait => .Wait
+    }
+    let status: News = match c.checks.pending {
+        .Requested => if work is .Busy { .Waiting } else { .Limited }
+        .Running { intent: .Manual, .. } => .Checking
+        _ => .Quiet
+    }
+    (move action, status)
+}
+
+/// Deliver activity changes before replies. No results from a stale worker
+/// reach the display or advance the successful-check time.
+pub fn Client.finish(mut c: Client, move report: Report, now: u64) -> News needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let outcome: Completion = match report.result {
+        .Ok(.Some(n)) => .Success(.Some(n.version))
+        .Ok(.None) => .Success(.None)
+        .Err(.RetryAt(time)) => .RetryAt(time)
+        .Err(_) => .Failed
+    }
+    let manual = c.checks.pending is .Running { serial, intent: .Manual } && serial == report.token
+    if c.checks.finish(report.token, now, outcome)?.is_none() {
+        // A second process may have superseded this reservation. Never
+        // leave its manual sheet waiting for a result that cannot arrive.
+        return if manual { .Offline } else { .Quiet }
+    }
+    match move report.result {
+        .Ok(.Some(n)) => .Available(move n)
+        .Ok(.None) => .Current
+        .Err(.RetryAt(_)) => .Limited
+        .Err(.InvalidResponse) => .Unverified
+        .Err(.Offline) => .Offline
+    }
+}
