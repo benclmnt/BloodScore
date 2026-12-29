@@ -628,8 +628,7 @@ must refuse the file and leave a valid MSCZ and all neighbours intact.
 The original BWW files and a copy with explicit eighths must save with
 a thumbnail and reopen with the same notes and ties. Each process has a
 five-second deadline and is stopped if sampled RSS exceeds 192 MiB.
-This check uses POSIX `ps`. It stays separate from nightly tests while
-the forced save can still exhaust memory.
+The nightly run includes this check and needs the same cache and POSIX `ps`.
 
 Run `tools/edittest.sh --print-checks` for 138 generated scores. Two
 batches render the input and its MSCZ save. This is an opt-in diagnostic

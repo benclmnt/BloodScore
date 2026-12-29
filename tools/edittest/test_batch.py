@@ -230,9 +230,9 @@ fn next() { pick(ix.to_u16()) }
     def test_nightly_keeps_plain_refusals_even_when_later_stages_pass(self):
         with patch.dict(os.environ, MSCORE="reference"), patch.object(sys, "argv", ["nightly", "--nightly", "--seed", "14"]), \
                 patch.object(nightly.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()):
-            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in [1] + [0] * 14]
+            run.side_effect = [nightly.subprocess.CompletedProcess([], code) for code in [1] + [0] * 15]
             self.assertEqual(nightly.main(), 1)
-        plain, paths, directions, audio, filters, writes, narrowing, desktop, marks, hymns, archives, properties, regress, edit, layout = [call.args[0] for call in run.call_args_list]
+        plain, paths, directions, audio, filters, writes, narrowing, desktop, marks, pipes, hymns, archives, properties, regress, edit, layout = [call.args[0] for call in run.call_args_list]
         self.assertIn("mscz,mscx", plain)
         self.assertNotIn("-t", plain)
         self.assertTrue(set(nightly.plain.DEFAULT) <= set(plain))
@@ -258,6 +258,7 @@ fn next() { pick(ix.to_u16()) }
         self.assertEqual(narrowing[-1].name, "narrow.py")
         self.assertEqual(desktop[-1].name, "studio.py")
         self.assertEqual(marks[1:], ["--marks", "--seed", "14", "--count", "20"])
+        self.assertEqual(pipes[-1].name, "bagpipes.py")
         self.assertEqual(hymns[1:], ["--check-hymns"])
         self.assertEqual(archives[1:], ["--imports", "--seconds", "120"])
         self.assertEqual(properties[1:], ["--properties", "--seconds", "120"])

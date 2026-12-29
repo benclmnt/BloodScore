@@ -148,6 +148,7 @@ def stages(args):
     yield "narrow", [sys.executable, "-IB", Path(__file__).with_name("narrow.py")]
     yield "studio", [sys.executable, "-IB", Path(__file__).with_name("studio.py")]
     yield "marks", [ROOT / "tools/edittest.sh", "--marks", "--seed", str(args.seed), "--count", str(args.count)]
+    yield "bagpipes", [sys.executable, "-IB", Path(__file__).with_name("bagpipes.py")]
     yield "hymns", [ROOT / "tools/edittest.sh", "--check-hymns"]
     yield "imports", [ROOT / "tools/edittest.sh", "--imports", "--seconds", str(args.seconds)]
     yield "properties", [ROOT / "tools/edittest.sh", "--properties", "--seconds", str(args.seconds)]
