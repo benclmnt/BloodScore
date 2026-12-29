@@ -1,6 +1,6 @@
 # Preparing a signed BloodScore update
 
-The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds a signed inventory to the Linux tarball and signs the final manifest offline. No key, signing operation or publication belongs in the build job. Studio does not yet check for updates.
+The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. No key, signing operation or publication belongs in the build job. Studio does not yet check for updates.
 
 ## Rehearsal
 
@@ -11,7 +11,7 @@ blood build --frozen updatesign.main -o out/updatesign
 tools/test-update-release.sh out/updatesign packages SHA256SUMS "$tag"
 ```
 
-The rehearsal creates a temporary key, checks that signing refuses the original tarball, embeds a signed Linux inventory, verifies the final release and stages both the Windows ZIP and the Linux tarball. It then changes one inventory and requires verification to fail. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+The rehearsal creates a temporary key and builds a host launcher with its public half. On a Mac this produces a **Mac test executable** under each Windows entry point. Never distribute this ZIP. The test checks that the original packages cannot be signed, seals both installation inventories, verifies the final release and stages both archives. It requires the wrong launcher digest to fail at sealing and signing, compares both launcher copies through a second ZIP extractor and checks that a changed inventory fails verification. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
 
 To repeat the staging check with a signed draft, use a new directory in a private test area.
 
@@ -19,9 +19,9 @@ To repeat the staging check with a signed draft, use a new directory in a privat
 updatesign rehearse final final "$public" "$new_directory"
 ```
 
-The command checks the detached signature before opening either archive. It compares every file with its signed inventory in memory, writes a fresh tree and checks the files again on disk. Windows stages only its ZIP. A POSIX host can stage both packages. The ZIP uses the inventory digest as its folder name. The Linux folder is named `other`, as in the exchange rehearsal. An existing destination stops the check. On a failed write, inspect the disposable directory before removing it. This command never switches versions.
+The command checks the detached signature before opening either archive. It compares every file with its signed inventory in memory, writes a fresh tree and checks the files again on disk. Windows stages only its ZIP. A POSIX host can stage both packages. The ZIP stages under its full inventory digest. Inside that folder the launcher resolves both programs using a separate digest for the selected application. The rehearsal takes the normal launcher lock, which can leave a lock file in the staging area. The Linux folder is named `other`, as in the exchange rehearsal. An existing destination stops the check. On a failed write, inspect the disposable directory before removing it. This command never switches versions.
 
-The readers accept the current release formats. The Windows ZIP contains DOS regular files with implicit directories. The GNU tarball has one versioned root, explicit directories, and regular files with modes 0644 or 0755. GNU long names are supported. Keep paths portable ASCII, with no Windows device names, short-name aliases or case collisions. The limits are 512 MiB each for the download and total file contents, 256 MiB per file, 16,384 entries and 32 nested directories. The Mac disk image remains a manual download.
+The readers accept the current release formats. The Windows ZIP contains DOS regular files with implicit directories. The draft starts with the flat layout from `tools/app-windows.ps1`. The GNU tarball has one versioned root, explicit directories, and regular files with modes 0644 or 0755. GNU long names are supported. Keep paths portable ASCII, with no Windows device names, short-name aliases or case collisions. The limits are 512 MiB each for the download and total file contents, 256 MiB per file, 16,384 entries and 32 nested directories. The Mac disk image remains a manual download.
 
 ## Release owner
 
@@ -35,22 +35,24 @@ tools/prepare-update.sh out/updatesign packages SHA256SUMS records "$tag" "$seri
   "$mac_min" "$windows_min" "$linux_min" "$first_change" "$second_change"
 ```
 
-3. Review `records/update-v1.json` including all package and inventory hashes, version, serial, platform requirements and changes. Keep the preparation step’s manifest SHA-256 separately as `reviewed`. Copy the packages and records to the offline signing machine. Use its trusted copy of the tool. It checks the reviewed digest, all six files and the Linux archive contents before opening the key.
+3. Build and independently review the stable Windows x64 launcher with the pinned public key. In a disposable Windows developer shell with Git Bash, run `tools/test-update.sh --launcher "$public" launcher.exe`. Verify the binary and record its SHA-256 as `launcher_hash` separately from the three package hashes. The same binary serves both entry points. Keep this digest fixed for subsequent releases of the same launcher. Copy the reviewed launcher to the signing machine. Keep the private key off the build machine.
+
+4. Review `records/update-v1.json` including all package and inventory hashes, version, serial, platform requirements and changes. Keep the preparation step’s manifest SHA-256 separately as `reviewed`. Copy the packages and records to the offline signing machine. Use its trusted copy of the tool. It checks the reviewed digest, all six files, both archives against their inventories and the independent launcher digest before opening the key.
 
 ```sh
-final_digest=$(updatesign seal-linux packages records "$reviewed" "$public" "$keydir/seed" final)
+final_digest=$(updatesign seal packages records "$reviewed" "$public" "$keydir/seed" launcher.exe "$launcher_hash" final)
 ```
 
-The new directory contains copies of the Mac and Windows downloads, the repacked Linux tarball, three inventories and the final manifest. The tarball now includes `.bloodscore-install` at its root. Its signature covers a Linux x64 stable release identifier, the version and the original file list. This lets a manual installation verify itself offline, even in a renamed folder. The final inventory covers that file too. The release owner should expect a different Linux package checksum.
+The new directory contains the unchanged Mac download, the repacked ZIP and tarball, three inventories and the final manifest. The tarball now includes `.bloodscore-install` at its root. Its signature covers a Linux x64 stable release identifier, the version and the original file list. This lets a manual installation verify itself offline, even in a renamed folder. The final inventory covers that file too. The ZIP keeps `register-windows.ps1` and `test-windows.ps1` next to the stable launchers. The two original executables and all resources move into the directory named by the signed application inventory digest. The selector `current` contains that digest, and `.update/<digest>.install` carries the version and signed inventory. The final manifest covers the entire ZIP, including the launchers, selector, scripts and proof.
 
-4. Review `final/update-v1.json` against the original. Only the Linux package size, expanded size, checksum and inventory digest should change. Confirm the final digest independently. Sign and verify the exact final files.
+5. Review `final/update-v1.json` against the original. Only the Windows and Linux package sizes, expanded sizes, checksums and inventory digests should change. Confirm the final digest independently. Sign and verify the exact final files.
 
 ```sh
-updatesign sign final final "$final_digest" "$public" "$keydir/seed"
+updatesign sign final final "$final_digest" "$public" "$keydir/seed" "$launcher_hash"
 updatesign verify final final "$public"
 ```
 
-5. Only after both commands succeed, take the eight public files in `final` back to the draft. Replace the draft Linux tarball with the certified copy. Leave the original Mac and Windows packages unchanged. Add `update-v1.json`, the raw 64-byte `update-v1.sig` and each package's filename followed by `.inventory`. On each platform download all eight files to a fresh directory and run `updatesign verify downloaded downloaded "$public"`. Check the tag and final manifest digest again. Complete the platform launch and rollback rehearsals before enabling installation.
+6. Only after both commands succeed, take the eight public files in `final` back to the draft. Replace the draft Windows ZIP and Linux tarball with the certified copies. Leave the Mac package unchanged. Add `update-v1.json`, the raw 64-byte `update-v1.sig` and each package's filename followed by `.inventory`. On each platform download all eight files to a fresh directory and run `updatesign verify downloaded downloaded "$public"`. Check the tag and final manifest digest again. Complete the platform launch and rollback rehearsals before enabling installation.
 
 If a check fails, keep the draft unpublished. Investigate and prepare a fresh set of records. Never reuse a serial for different signed bytes.
 
@@ -72,7 +74,7 @@ Run `tools/test-update.sh` from Git Bash in a Windows developer shell. The test 
 
 The selector contains an inventory digest. Each version has a directory named by that digest and a separate signed inventory in `.update/<digest>.install`. The launcher authenticates the version and compares the files before running a program. Recovery checks the journal, backup selector and both signed installations. A changed resource, missing proof or wrong key stops launch.
 
-On macOS and Linux this rehearsal uses local executables under the same filenames. A native Windows run still needs to check file locks, shell registration, Open With, streams and paths on the release filesystem. The published ZIP layout and the release signer have not switched to this format.
+On macOS and Linux this rehearsal uses local executables under the same filenames. A native Windows run still needs to check file locks, shell registration, Open With, streams and paths on the release filesystem. The offline signer prepares this format. The normal Windows build and published ZIP still use the flat layout.
 
 ## Rehearse Linux eligibility
 

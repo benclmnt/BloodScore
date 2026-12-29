@@ -7,13 +7,19 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+if [[ $# != 0 ]]; then
+    if [[ $# != 3 || $1 != --launcher || ! $2 =~ ^[0-9a-f]{64}$ || -e $3 || -L $3 ]]; then
+        echo 'usage: tools/test-update.sh [--launcher PUBLIC_KEY NEW_OUTPUT]' >&2
+        exit 2
+    fi
+    output=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+fi
 mkdir "$work/update"
 cp "$root"/pkg/update/*.blood "$work/update/"
 # Staging tests exercise Blood's native directory handles.
 sed '/^    version:/a\
     ffi: Ffi { symbols: [] }
 ' "$root/pkg/update/package.blood" >"$work/update/package.blood"
-cp "$root/tools/update/launch.blood" "$work/update/launch_tests.blood"
 # Pin the same first-party ZIP reader as the desktop workspace.
 printf 'Lock {\n  deps: [\n    LockedDep {\n' >"$work/package.lock"
 sed -n '/^      name: "zip"$/,/^    }$/p' "$root/package.lock" >>"$work/package.lock"
@@ -25,6 +31,25 @@ Workspace {
     toolchain: "0.0.25"
 }
 BLOOD
+# Build a standalone launcher for an offline ZIP rehearsal on this host.
+# The public key is fixed at build time. No signing seed enters this tree.
+if [[ $# != 0 ]]; then
+    printf 'namespace update\nconst LAUNCH_KEY: str = "%s"\n' "$2" >update/key.blood
+    cat >update/main.blood <<'BLOOD'
+namespace update
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let key = digest(LAUNCH_KEY) ?? return 1
+    launch_selected(key) catch { _ => {
+        std.sys.Stdio.eprintln("BloodScore could not verify or open this installation.")
+        return 1
+    } }
+}
+BLOOD
+    blood build --frozen update.main -o launcher.exe
+    cp -n launcher.exe "$output"
+    exit
+fi
+cp "$root/tools/update/launch.blood" update/launch_tests.blood
 # Only the test workspace gets this entry point and fixture key. The
 # external helper comes from the old build. The candidate has its own
 # compiled version and must load the matching resource from its new home.

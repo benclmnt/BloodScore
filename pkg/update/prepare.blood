@@ -69,6 +69,7 @@ enum Evidence { Reviewed(str), Signed([u8; 32]) }
 struct ReviewedFiles {
     data: std.bytes.Bytes
     manifest: Manifest
+    windows: CheckedDownload
     linux: CheckedDownload
 }
 
@@ -81,13 +82,13 @@ fn Files.checked(f: Files, evidence: Evidence) -> ReviewedFiles needs { std.sys.
     let manifest = std.json.decode_bytes<Manifest>(data) ?? fail .Format
     let release = manifest.release(data)?
     let _ = release.mac.download(f)?
-    let _ = release.windows.download(f)?
+    let windows = release.windows.download(f)?
     let linux = release.linux.download(f)?
-    ReviewedFiles { data, manifest, linux }
+    ReviewedFiles { data, manifest, windows, linux }
 }
 
 pub fn Files.verify(f: Files, key: [u8; 32]) needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
-    let _ = f.checked(.Signed(key))?.linux.certified_linux(key)?
+    f.checked(.Signed(key))?.certified(key, .None)?
 }
 
 /// Offline rehearsal in a new disposable directory. No code from either
@@ -97,58 +98,76 @@ pub fn Files.rehearse(f: Files, key: [u8; 32], parent: str)
     let data = read_asset(f.records, "update-v1.json", MAX_MANIFEST)?
     let release = authenticated(key, data, read_asset(f.records, "update-v1.sig", SIGNATURE_SIZE)?)?
     std.sys.Fs.create_dir_mode(parent, 0o700)?
-    let _ = release.windows.download(f)?.unpack()?.stage(parent)?
+    let tree = release.windows.download(f)?.certified_windows(key, release.version, .None)?.stage(parent)?
+    let launcher = Launcher { root: std.path.join(parent, tree.name()), key }
+    for program in [Program.Studio, .Cli] { let _ = launcher.resolve(program)? }
     if !(std.os.target() is .Windows) { let _ = release.linux.download(f)?.certified_linux(key)?.stage(parent)? }
 }
 
-/// The signing machine needs no extractor or mount. Validate the original
-/// GNU archive against the reviewed inventory before opening the key.
-pub struct LinuxDraft {
+fn ReviewedFiles.certified(files: ReviewedFiles, key: [u8; 32], pin: Option<[u8; 32]>) fails { Rejection } {
+    let _ = files.windows.certified_windows(key, files.manifest.version, pin)?
+    let _ = files.linux.certified_linux(key)?
+}
+
+/// Check the reviewed archives and independent launcher before opening
+/// the signing key. Each platform gets its own installation signature.
+pub struct Draft {
     source: Files
     manifest: Manifest
     raw: Vec<u8>
-    pub message: Vec<u8>
+    windows: WindowsDraft
+    pin: [u8; 32]
+    pub linux_message: Vec<u8>
 }
 
-pub fn Files.linux_draft(f: Files, reviewed: str) -> LinuxDraft needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+pub fn Draft.windows_message(d: Draft) -> [u8] { d.windows.message.view_of() }
+
+pub fn Files.draft(f: Files, reviewed: str, path: str, launcher_hash: str) -> Draft needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
     let reviewed_files = f.checked(.Reviewed(reviewed.clone()))?
     let manifest = reviewed_files.manifest
+    let pin = digest(launcher_hash)?
+    let launcher = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_FILE)?
+    let windows = reviewed_files.windows.windows_draft(manifest.version, move launcher, pin)?
     let package = reviewed_files.linux
     let files = package.unpack()?
     if files.items.is_empty() || files.items[0].name <= INSTALL_FILE { fail .Content }
-    let message = Platform.Linux.installation_message(manifest.version, package.inventory)
-    LinuxDraft { source: f.clone(), manifest, raw: files.bytes, message }
+    let linux_message = Platform.Linux.installation_message(manifest.version, package.inventory)
+    Draft { source: f.clone(), manifest, raw: files.bytes, windows, pin, linux_message }
 }
 
-pub fn Files.signable(f: Files, reviewed: str, key: [u8; 32]) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+pub fn Files.signable(f: Files, reviewed: str, key: [u8; 32], launcher_hash: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
     let files = f.checked(.Reviewed(reviewed.clone()))?
-    let _ = files.linux.certified_linux(key)?
+    files.certified(key, .Some(digest(launcher_hash)?))?
     files.data
+}
+
+priv fn AssetRecord.save(mut a: AssetRecord, dir: str, bytes: [u8], list: [u8], expanded: u64) needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    if bytes.len() > MAX_PACKAGE || expanded > MAX_EXPANDED || list.len() > MAX_INVENTORY { fail .Content }
+    a.inventory = std.enc.hex_32(std.crypto.sha256(list))
+    a.sha256 = std.enc.hex_32(std.crypto.sha256(bytes))
+    a.size = bytes.len()
+    a.expanded = expanded
+    write_private(std.path.join(dir, a.name), bytes)?
+    write_private(std.path.join(dir, "${a.name}.inventory"), list)?
 }
 
 /// Write the seven unsigned release assets into a new private directory.
 /// Review the final digest separately before authorizing the release.
-pub fn LinuxDraft.finish(move d: LinuxDraft, key: [u8; 32], signature: [u8; 64], dir: str) -> str
+pub fn Draft.finish(move d: Draft, key: [u8; 32], linux_signature: [u8; 64], windows_signature: [u8; 64], dir: str) -> str
     needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
     let m = d.manifest
-    let proof = certificate(signature, d.message)
+    let proof = certificate(linux_signature, d.linux_message)
     let list = certified_inventory(key, m.version, proof)?
     let tar = insert_certificate(m.version, d.raw, proof)?
-    m.linux_x64.inventory = std.enc.hex_32(std.crypto.sha256(list))
-    m.linux_x64.sha256 = std.enc.hex_32(std.crypto.sha256(tar))
-    m.linux_x64.size = tar.len()
-    m.linux_x64.expanded += proof.len()
-    let linux = archive(m.linux_x64, .Linux(m.version))?
+    let windows = d.windows.seal(key, m.version, windows_signature)?
     std.sys.Fs.create_dir_mode(dir, 0o700)?
-    for asset in [archive(m.mac_arm64, .Mac)?, archive(m.windows_x64, .Windows)?] {
-        let files = asset.download(d.source)?
-        write_private(std.path.join(dir, asset.name), files.archive)?
-        write_private(std.path.join(dir, "${asset.name}.inventory"), files.inventory)?
-    }
-    write_private(std.path.join(dir, linux.name), tar)?
-    write_private(std.path.join(dir, "${linux.name}.inventory"), list)?
+    let mac = archive(m.mac_arm64, .Mac)?.download(d.source)?
+    m.mac_arm64.save(dir, mac.archive, mac.inventory, mac.expanded)?
+    m.windows_x64.save(dir, windows.archive, windows.inventory, windows.expanded)?
+    let expanded = m.linux_x64.expanded + proof.len()
+    m.linux_x64.save(dir, tar, list, expanded)?
     let hash = save_manifest(dir, m)?
     let result = Files { packages: dir.clone(), records: dir.clone() }
-    let _ = result.signable(hash, key)?
+    let _ = result.signable(hash, key, std.enc.hex_32(d.pin))?
     hash
 }

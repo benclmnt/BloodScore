@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+/// A manual ZIP carries two stable entry points and one signed version.
+/// A future switch selects only the version, never a replacement launcher.
+namespace update
+
+priv const REGISTER: str = "register-windows.ps1"
+priv const SMOKE: str = "test-windows.ps1"
+
+priv fn stable_script(name: str) -> bool { name == REGISTER || name == SMOKE }
+
+priv fn Unpacked.required_file(u: Unpacked, dir: u64, end: u64, name: str) -> [u8] fails { Rejection } {
+    let i = dir
+    while i < end {
+        let item = u.items[i]
+        if item.name == name {
+            let .File { start, size, .. } = item.member else { fail .Content }
+            if size == 0 { fail .Content }
+            return u.bytes[start..start + size]
+        }
+        i = item.next
+    }
+    fail .Content
+}
+
+struct WindowsDraft {
+    archive: zip.Archive
+    launcher: std.bytes.Bytes
+    register: Vec<u8>
+    smoke: Vec<u8>
+    message: Vec<u8>
+    expanded: u64
+}
+
+fn CheckedDownload.windows_draft(d: CheckedDownload, v: Version, move launcher: std.bytes.Bytes, expected: [u8; 32])
+    -> WindowsDraft fails { Rejection } {
+    if launcher.is_empty() || launcher.len() > MAX_FILE || std.crypto.sha256(launcher) != expected { fail .Content }
+    let (files, archive) = d.windows_zip()?
+    let end = files.items.len()
+    for p in [Program.Studio, .Cli] { let _ = files.required_file(0, end, p.windows_name())? }
+    let register = files.required_file(0, end, REGISTER)?
+    let smoke = files.required_file(0, end, SMOKE)?
+    // Keep both scripts beside the launchers. Reuse the exact reviewed
+    // inventory records for everything that travels with the version.
+    let payload = std.bytes.Bytes.new()
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < end {
+        if !stable_script(files.items[i].name) { count += 1 }
+        i = files.items[i].next
+    }
+    payload.push_u64_le(count)
+    i = 0
+    while i < end {
+        let item = files.items[i]
+        if !stable_script(item.name) {
+            let stop = if item.next == end { d.inventory.len() } else { files.items[item.next].offset }
+            payload.push_bytes(d.inventory[item.offset..stop])
+        }
+        i = item.next
+    }
+    let message = Platform.Windows.installation_message(v, payload)
+    WindowsDraft { archive, launcher, register: register.to_vec(), smoke: smoke.to_vec(), message, expanded: d.expanded }
+}
+
+priv fn windows_file(data: [u8]) -> std.bytes.Bytes {
+    let record = std.bytes.Bytes.new()
+    record.push_byte(2)
+    record.push_u64_le(data.len())
+    record.push_bytes(std.crypto.sha256(data))
+    record
+}
+
+priv fn windows_dir(list: [u8]) -> std.bytes.Bytes {
+    let record = std.bytes.Bytes.new()
+    record.push_byte(1)
+    record.push_bytes(list)
+    record
+}
+
+priv fn windows_list(entries: Map<str, std.bytes.Bytes>) -> std.bytes.Bytes {
+    let names = [name.clone() for name in entries.keys_view()]
+    names.sort()
+    let list = std.bytes.Bytes.new()
+    list.push_u64_le(names.len())
+    for name in names {
+        list.push_u64_le(name.len())
+        list.push_str(name)
+        list.push_u16_le(0)
+        if entries.get_view(name) is .Some(record) { list.push_bytes(record.view_of()) }
+    }
+    list
+}
+
+/// Rebuild the whole inventory from the certified subtree and stable
+/// files. This also binds the selector, proof name and both launchers.
+priv fn windows_inventory(payload: [u8], proof: [u8], launcher: [u8], register: [u8], smoke: [u8]) -> std.bytes.Bytes {
+    let id = std.enc.hex_32(std.crypto.sha256(payload))
+    let state: Map<str, std.bytes.Bytes> = Map.new()
+    state.insert("$id.install", windows_file(proof))
+    let root: Map<str, std.bytes.Bytes> = Map.new()
+    root.insert(LAUNCH_STATE.clone(), windows_dir(windows_list(state)))
+    root.insert(id.clone(), windows_dir(payload))
+    root.insert("current", windows_file(std.bytes.of_str(id)))
+    for p in [Program.Studio, .Cli] { root.insert(p.windows_name(), windows_file(launcher)) }
+    root.insert(REGISTER.clone(), windows_file(register))
+    root.insert(SMOKE.clone(), windows_file(smoke))
+    windows_list(root)
+}
+
+fn WindowsDraft.seal(move w: WindowsDraft, key: [u8; 32], v: Version, signature: [u8; 64]) -> CheckedDownload fails { Rejection } {
+    let proof = certificate(signature, w.message)
+    let cert = Platform.Windows.read_certificate(key, proof)?
+    if cert.version != v { fail .WrongRelease }
+    let id = std.enc.hex_32(std.crypto.sha256(cert.inventory))
+    let list = windows_inventory(cert.inventory, proof, w.launcher, w.register, w.smoke)
+    let expanded = w.expanded + 2 * w.launcher.len() + proof.len() + id.len()
+    if list.len() > MAX_INVENTORY || expanded > MAX_EXPANDED { fail .Content }
+    let archive = zip.Archive.new()
+    let root = "BloodScore/"
+    for entry in move w.archive.into_entries() {
+        let name = entry.path[root.len()..]
+        if !stable_script(name) { entry.path = "$root$id/$name" }
+        archive.put_entry(move entry) ?? fail .Content
+    }
+    for p in [Program.Studio, .Cli] { archive.put("$root${p.windows_name()}", w.launcher, .Deflated) ?? fail .Content }
+    archive.put("${root}current", std.bytes.of_str(id), .Stored) ?? fail .Content
+    archive.put("$root$LAUNCH_STATE/$id.install", proof, .Stored) ?? fail .Content
+    let tree = Tree { digest: std.crypto.sha256(list) }
+    CheckedDownload { packaging: .Windows, archive: archive.to_bytes(), inventory: std.bytes.Bytes.into_vec(move list), tree, expanded }
+}
+
+fn CheckedDownload.certified_windows(d: CheckedDownload, key: [u8; 32], v: Version, pinned: Option<[u8; 32]>) -> Unpacked fails { Rejection } {
+    if !(d.packaging is .Windows) { fail .Content }
+    let files = d.unpack()?
+    let end = files.items.len()
+    let id = std.text.from_utf8_slice(files.required_file(0, end, "current")?) ?? fail .Content
+    let _ = digest(id)?
+    let launcher = files.required_file(0, end, Program.Studio.windows_name())?
+    if pinned is .Some(expected) && std.crypto.sha256(launcher) != expected { fail .Content }
+    if files.items[0].name != LAUNCH_STATE { fail .Content }
+    let proof = files.required_file(1, files.items[0].next, "$id.install")?
+    let cert = Platform.Windows.read_certificate(key, proof)?
+    if cert.version != v { fail .WrongRelease }
+    let list = windows_inventory(cert.inventory, proof, launcher, files.required_file(0, end, REGISTER)?, files.required_file(0, end, SMOKE)?)
+    if list.view_of() != d.inventory { fail .Content }
+    files
+}

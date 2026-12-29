@@ -14,18 +14,45 @@ records="$work/records"
 digest=$("$(dirname "$0")/prepare-update.sh" "$signer" "$packages" "$hashes" "$records" "$tag" 1 15.0.0 10.0.0 6.0.0 "Offline signing rehearsal.")
 echo "Original manifest SHA-256 $digest"
 key=$("$signer" keygen "$work/key")
-if "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed" 2>"$work/rejection"; then
-  echo 'Signed an uncertified tarball' >&2
+launcher="$work/launcher.exe"
+"$(dirname "$0")/test-update.sh" --launcher "$key" "$launcher"
+pin=$(shasum -a 256 "$launcher" | cut -d' ' -f1)
+wrong=$(printf '%064d' 0)
+if "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed" "$pin" 2>"$work/rejection"; then
+  echo 'Signed uncertified packages' >&2
   exit 1
 fi
 final="$work/final"
-digest=$("$signer" seal-linux "$packages" "$records" "$digest" "$key" "$work/key/seed" "$final")
+seal=("$signer" seal "$packages" "$records" "$digest" "$key" "$work/key/seed" "$launcher")
+if "${seal[@]}" "$wrong" "$final" 2>"$work/rejection" || [[ -e $final ]]; then
+  echo 'Accepted an unreviewed launcher' >&2
+  exit 1
+fi
+digest=$("${seal[@]}" "$pin" "$final")
 echo "Final manifest SHA-256 $digest"
 packages=$final
 records=$final
-"$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed"
+sign=("$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed")
+if "${sign[@]}" "$wrong" 2>"$work/rejection" || [[ -e $records/update-v1.sig ]]; then
+  echo 'Signed a ZIP for the wrong launcher' >&2
+  exit 1
+fi
+"${sign[@]}" "$pin"
 "$signer" verify "$packages" "$records" "$key"
 "$signer" rehearse "$packages" "$records" "$key" "$work/rehearsal"
+# Check the same ZIP through a second extractor. Never execute the apps.
+mkdir "$work/manual"
+tar -xf "$packages/BloodScore-windows-x64.zip" -C "$work/manual"
+root="$work/manual/BloodScore"
+id=$(cat "$root/current")
+[[ $id =~ ^[0-9a-f]{64}$ && -s $root/.update/$id.install ]]
+for name in studio.exe bscore.exe; do
+  cmp "$launcher" "$root/$name"
+  [[ -s $root/$id/$name ]]
+done
+for name in test-windows.ps1 register-windows.ps1; do
+  [[ -s $root/$name && ! -e $root/$id/$name ]]
+done
 printf 'x' >> "$records/BloodScore.dmg.inventory"
 if "$signer" verify "$packages" "$records" "$key" 2>"$work/rejection"; then
   echo 'Accepted a changed inventory' >&2
