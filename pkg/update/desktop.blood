@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MIT
+/// Studio supplies the compiled release identity and its private directory.
+/// No command line can choose an installation root, key or executable.
+namespace update
+
+pub const PROBE: str = "--update-probe"
+pub const INSTALL: str = "--update-install"
+pub const TRIAL: str = "--update-trial"
+pub const RESTORE: str = "--update-restore"
+
+fn Client.feed(c: Client) -> Feed { Feed { directory: c.checks.schedule.directory.clone(), key: c.key } }
+
+priv fn executable() -> str needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !(std.os.target() is .Linux) { fail .Unsupported }
+    std.sys.Fs.read_link("/proc/self/exe")?
+}
+
+priv fn parent(path: str) -> str fails { Problem } { std.path.parent(path) ?? fail .BadSelection }
+
+fn Client.desktop(c: Client, path: str) -> LinuxHome fails { Problem } {
+    let root = parent(parent(path)?)?
+    if path != Program.Studio.path(root) { fail .BadSelection }
+    LinuxHome { parent: parent(root)?, folder: folder(std.path.file_name(root) ?? fail Problem.BadSelection)?, version: c.installed, feed: c.feed() }
+}
+
+priv fn Client.helper_home(c: Client, path: str, name: str) -> LinuxHome fails { Problem } {
+    let dir = folder(name)?
+    let root = parent(parent(path)?)?
+    if path != std.path.join(std.path.join(root, dir.state), HELPER_FILE) { fail .BadSelection }
+    LinuxHome { parent: root, folder: dir, version: c.installed, feed: c.feed() }
+}
+
+/// A ready offer pins the signed release and the installed tree across
+/// the save prompts. A later acceptance cannot authorize a different swap.
+pub struct Ready {
+    home: LinuxHome
+    os: Version
+    release: Accepted
+    previous: Tree
+}
+
+pub fn Ready.number(r: Ready) -> str { r.release.version.text() }
+
+pub fn Client.staged(c: Client, system: str) -> Option<Ready>
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let h = c.desktop(executable()?)?
+    let state = std.path.join(h.parent, h.folder.state)
+    if !std.sys.Fs.exists(std.path.join(state, "ready"))? || std.sys.Fs.exists(std.path.join(state, "journal"))? { return .None }
+    let os = tag_version("v$system")?
+    let .Some(release) = h.feed.cached()? else { fail .Replay }
+    let previous = h.eligible(release, os)?
+    if read_record(std.path.join(state, "ready"))? != ready(previous, release.accepted) { fail .Replay }
+    .Some(Ready { home: h, os, release: release.accepted, previous })
+}
+
+pub fn Ready.prepare(r: Ready, editor: Running, scores: u64) -> Waiting
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let bytes = std.sys.Random.bytes(32)?
+    let nonce = [0u8; 32]
+    for i in 0..32 { nonce[i] = bytes[i] }
+    let request = r.home.handoff(r.os, nonce, .Some(r.release))?
+    if request.transaction.previous != r.previous { fail .BadSelection }
+    request.start(editor, scores, [INSTALL, r.home.folder.name.clone()])?
+}
+
+priv fn probes(staged: str) -> bool needs { std.sys.Process } {
+    for p in [Program.Cli, .Studio] {
+        let cmd = std.sys.command(p.path(staged))
+        std.sys.in_dir(mut cmd, staged)
+        cmd.args = [if p is .Cli { "--version" } else { PROBE }]
+        cmd.timeout_ns = 30000000000
+        let result = std.sys.Process.run_status(cmd) ?? return false
+        if !(result.status is .Code { code: 0 }) { return false }
+    }
+    true
+}
+
+pub fn Client.install(c: Client, name: str, system: str) -> std.sys.IoChild
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let h = c.helper_home(executable()?, name)?
+    let child = h.cutover(tag_version("v$system")?, 30000000000, probes) { choice =>
+        [if choice is .Candidate { TRIAL } else { RESTORE }]
+    }?
+    let .Some(app) = move child else { fail .BadSelection }
+    move app
+}
+
+pub struct Launch {
+    home: LinuxHome
+    trial: Trial
+    choice: Choice
+}
+
+pub fn Launch.binding(l: Launch) -> [u8; 32] { l.trial.binding }
+pub fn Launch.rolled_back(l: Launch) -> bool { l.choice == .Previous }
+
+pub fn Client.launch(c: Client, mode: str) -> Launch
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let choice: Choice = if mode == TRIAL { .Candidate } else if mode == RESTORE { .Previous } else { fail .BadSelection }
+    let h = c.desktop(executable()?)?
+    let trial = h.trial(trial_nonce()?, choice)?
+    Milestone.Installed.report()?
+    Launch { home: h, trial, choice }
+}
+
+pub fn Launch.confirm(l: Launch) -> Running
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    Milestone.Window.report()?
+    l.home.await_commit(l.trial.receipt)?
+}
+
+test "a Linux helper can address only its own sibling installation" {
+    let c = Client.new("/settings", [1u8; 32], "0.1.9")?
+    let name = "Piano Études"
+    let h = c.desktop("/apps/$name/bin/bloodscore")?
+    let path = "/apps/${h.folder.state}/recover"
+    let peer = c.helper_home(path, name)?
+    assert peer.parent == h.parent && peer.folder.name == h.folder.name
+    for wrong in ["other", ".", "..", "../$name", ""] {
+        assert (try c.helper_home(path, wrong)).is_err()
+    }
+    assert (try c.helper_home("/apps/$name/bin/bloodscore", name)).is_err()
+    assert (try c.desktop(path)).is_err()
+    assert (try c.desktop("/apps/$name/bin/bscore")).is_err()
+}
