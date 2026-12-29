@@ -213,6 +213,14 @@ of eight successive attacks instead, including attacks during the ramp.
 `control drift` means the control itself changed on save, so the probe
 cannot attribute the output difference to the override alone.
 
+`HEADS` in `--properties --extra` gives two flute players independent
+notehead types on different notes of the same chord. Run an octave shift
+and two spelling commands from each part and from the master. Check each
+note's pitch, spelling, head type, appearance setting and link to the
+master after the edit, undo and redo, both live and after MSCZ reopen.
+Random pitch and transpose edits also compare surviving noteheads in
+every view by their live item IDs.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose

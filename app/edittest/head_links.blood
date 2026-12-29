@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// A pitch edit can reorder a chord. Compare each surviving head with
+// its own appearance in this view, even when another head is identical.
+@derive(Copy, Eq)
+priv struct HeadLook {
+    ty: ms_score.NoteHeadType
+    linked: bool
+}
+
+priv fn head_look(s: ms_score.Score, id: ms_score.ItemId) -> HeadLook {
+    HeadLook { ty: s.note(id).head_type, linked: s.get_bool(id, .AppearanceLinkedToMaster) }
+}
+
+struct HeadLooks {
+    priv rows: Vec<(u64, ms_score.ItemId, HeadLook)> = []
+}
+
+fn head_looks(d: ms_score.Doc, effect: ms_edit.Effect) -> HeadLooks {
+    let out = HeadLooks {}
+    if !(effect is .Pitch | .Transpose) { return out }
+    for cur in 0..d.scores.len() {
+        let s: view ms_score.Score = d.scores[cur]
+        out.rows.reserve(s.notes.len())
+        for i in 1..s.items.len() {
+            let id = ms_score.ItemId.of(i)
+            if s.kind(id) is .Note && authored(s, id) { out.rows.push((cur, id, head_look(s, id))) }
+        }
+    }
+    move out
+}
+
+fn HeadLooks.difference(old: HeadLooks, d: ms_score.Doc) -> str {
+    for (cur, id, want) in old.rows {
+        if cur >= d.scores.len() { return "lost score $cur" }
+        let s: view ms_score.Score = d.scores[cur]
+        if id.index() >= s.items.len() || !s.alive(id) || !(s.kind(id) is .Note) { continue }
+        let got = head_look(s, id)
+        if want == got { continue }
+        let where = "score $cur track ${s.track(id)} at ${s.tick(id).ticks()} pitch ${s.note(id).pitch}"
+        if got.ty != want.ty { return "changed note HeadType $where ${want.ty} -> ${got.ty}" }
+        return "changed note AppearanceLinkedToMaster $where ${want.linked} -> ${got.linked}"
+    }
+    ""
+}
+
+// Two copies of the same flute. Each player changes just one member of
+// the chord. The other member is a linked control in the same part.
+@derive(Copy)
+priv struct FluteHead {
+    pitch: i32
+    sharp: i32
+    flat: i32
+    local_type: ms_score.NoteHeadType
+}
+
+priv const FLUTE_HEADS: [FluteHead; 2] = [
+    FluteHead { pitch: 61, sharp: 21, flat: 9, local_type: .HeadHalf },
+    FluteHead { pitch: 66, sharp: 20, flat: 8, local_type: .HeadQuarter }
+]
+
+priv fn flute_views() -> str {
+    let xml = "<museScore version='4.70'><Score>"
+    for cur in 0u64..3 {
+        let tag = if cur == 0 { "eid" } else { "linkedTo" }
+        if cur != 0 { xml.push("<Score><name>Flute $cur</name><Tracklist sTrack='0' dstTrack='0'/>") }
+        xml.push("<Part id='1'><Staff><$tag>B_B</$tag></Staff><Instrument id='flute'/></Part><Staff id='1'><Measure><voice><Chord><$tag>C_C</$tag><durationType>whole</durationType>")
+        for i in 0..FLUTE_HEADS.len() {
+            let h = FLUTE_HEADS[i]
+            let key = if i == 0 { "D_D" } else { "E_E" }
+            xml.push("<Note><$tag>$key</$tag><pitch>${h.pitch}</pitch><tpc>${h.sharp}</tpc>")
+            if cur == i + 1 { xml.push("<appearanceLinkedToMaster>0</appearanceLinkedToMaster><headType>${h.local_type.name()}</headType>") }
+            xml.push("</Note>")
+        }
+        xml.push("</Chord></voice></Measure></Staff>")
+        if cur != 0 { xml.push("</Score>") }
+    }
+    xml.push("</Score></museScore>")
+    xml
+}
+
+@derive(Copy)
+priv enum FluteEdit { Original, Octave, Flats }
+
+// The archive can assign new item IDs and link numbers. Identify the
+// two members by the pitches and spellings requested by the script.
+priv fn flute_difference(d: ms_score.Doc, edit: FluteEdit) -> str {
+    if d.excerpts.len() != 2 { return "expected two parts" }
+    let links = [0u32, 0u32]
+    for cur in 0u64..3 {
+        let s: view ms_score.Score = d.scores[if cur == 0 { 0 } else { d.excerpts[cur - 1].score }]
+        let chord = ms_edit.cr_at(s, ms_score.FRACTION_ZERO, 0)
+        if !chord.ok() || !(s.kind(chord) is .Chord) { return "score $cur missing chord" }
+        let notes = ms_edit.notes_of(s, chord)
+        if notes.len() != 2 { return "score $cur expected two heads" }
+        for i in 0..FLUTE_HEADS.len() {
+            let h = FLUTE_HEADS[i]
+            let pitch = h.pitch + if edit is .Octave { 12 } else { 0 }
+            let tpc = if edit is .Flats { h.flat } else { h.sharp }
+            let id = for n in notes { if s.note(n).pitch == pitch { break n } } else { return "score $cur missing pitch $pitch" }
+            if s.note(id).tpc1 != tpc { return "score $cur pitch $pitch expected spelling $tpc" }
+            let link = s.item(id).link
+            if cur == 0 { links[i] = link }
+            if link == 0 || link != links[i] { return "score $cur pitch $pitch lost note link" }
+            let linked = cur != i + 1
+            let ty = if linked { ms_score.NoteHeadType.HeadAuto } else { h.local_type }
+            let got = head_look(s, id)
+            if got.ty != ty { return "score $cur pitch $pitch HeadType ${got.ty} expected $ty" }
+            if got.linked != linked { return "score $cur pitch $pitch AppearanceLinkedToMaster expected $linked" }
+        }
+    }
+    if links[0] == links[1] { return "merged note links" }
+    ""
+}
+
+priv fn check_flutes(d: ms_score.Doc, edit: FluteEdit) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let live = flute_difference(d, edit)
+    if !live.is_empty() { return live }
+    let bytes = bscore.saved_project("heads.mscz", d) ?? return "save failed"
+    let back = match reopen_native("heads.mscz", move bytes) { .Ok(doc) => doc, .Err(reason) => return reason }
+    let problem = flute_difference(back, edit)
+    if problem.is_empty() { "" } else { "reopen $problem" }
+}
+
+priv fn edit_flutes(d: ms_score.Doc, cur: u64, action: str, edit: FluteEdit) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let s = bscore.Session.open(d.clone(), cur)
+    let looks = head_looks(s.e.doc, .Pitch)
+    if (try s.run(bscore.words("case select-all-action $action"))).is_err() || s.e.history_at() != 1 { return "expected one edit" }
+    let loss = looks.difference(s.e.doc)
+    if !loss.is_empty() { return loss }
+    let live = check_flutes(s.e.doc, edit)
+    if !live.is_empty() { return "edit $live" }
+    s.e.undo()
+    s.relayout()
+    let undone = check_flutes(s.e.doc, .Original)
+    if !undone.is_empty() { return "undo $undone" }
+    s.e.redo()
+    s.relayout()
+    let redone = check_flutes(s.e.doc, edit)
+    if redone.is_empty() { "" } else { "redo $redone" }
+}
+
+fn independent_heads() -> u8 needs { bscore.Machine, std.tasks.Tasks } {
+    let d = bscore.read_document("heads.mscx", std.bytes.of_str(flute_views()), bscore.OpenParams {}) ?? { say("FAIL heads open"); return 1 }
+    let original = check_flutes(d, .Original)
+    if !original.is_empty() { say("FAIL heads original $original"); return 1 }
+    let (count, failed) = (0u64, 0u64)
+    for cur in [0u64, d.excerpts[0].score, d.excerpts[1].score] {
+        for (action, edit) in [("pitch-up-octave", FluteEdit.Octave), ("enh-both", .Flats), ("pitch-spell-flats", .Flats)] {
+            count += 1
+            let problem = edit_flutes(d, cur, action, edit)
+            if problem.is_empty() { continue }
+            failed += 1
+            say("FAIL heads from $cur $action $problem")
+        }
+    }
+    say("HEADS ${count - failed} passed, $failed failed of $count")
+    if failed == 0 { 0 } else { 1 }
+}
+
+test "pitch and spelling edits keep each player's own heads through undo, redo and native reopen" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            assert independent_heads() == 0
+        }
+    }
+}
+
+test "a lost appearance link alone fails even if the two heads still look alike" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let d = bscore.read_document("heads.mscx", std.bytes.of_str(flute_views()), bscore.OpenParams {})?
+            let old = head_looks(d, .Transpose(1, false))
+            assert old.difference(d).is_empty()
+            let cur = d.excerpts[0].score
+            let chord = ms_edit.cr_at(d.scores[cur], ms_score.FRACTION_ZERO, 0)
+            let id = d.scores[cur].top_note(chord)
+            assert d.scores[cur].get_bool(id, .AppearanceLinkedToMaster)
+            d.scores[cur].set(id, .AppearanceLinkedToMaster, .Bool(false))
+            assert old.difference(d).contains("AppearanceLinkedToMaster")
+            assert flute_difference(d, .Original).contains("AppearanceLinkedToMaster")
+        }
+    }
+}
