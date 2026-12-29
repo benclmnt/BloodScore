@@ -916,3 +916,40 @@ save audits in a single dry session. Rehearsal marks, bold sticking and
 slur segments on a linked staff must appear in the edited XML. Any
 `audit:` line on stderr fails the stage even on a successful exit.
 Set `REFERENCE` and run `python3 -IB tools/edittest/studio.py` to repeat it.
+
+### Fixed edit comparisons
+
+Build the edit tester in the base and candidate checkouts with
+`blood build --frozen --dev edittest.main -o out/edittest-driver`.
+From the candidate, run
+
+```sh
+REFERENCE=/path/to/reference python3 -IB tools/edittest/matrix.py /path/to/base/out/edittest-driver out/edittest-driver
+```
+
+Each driver reads the same plan and score. Each line starts from a fresh
+copy of that score. A vertical bar separates setup steps from the edit
+in that line. Each step runs the live, save, reopen and history checks.
+A BLAKE3 digest covers the entire saved document, including parts.
+The runner compares every step and prints a standalone replay for each
+failure. Plans, replay scripts and both logs are in `out/edittest/matrix`.
+
+### Coverage
+
+The fixed set writes `out/edittest/matrix/coverage.tsv`. A seeded run of
+`tools/edittest.sh` writes `out/edittest/coverage-SEED.tsv`. Each column
+is an action. Fuzz runs include all fixed commands even if the run
+never reached them. Each row pairs an element kind with a location. The primary
+staff of a linked group counts as a score staff, secondary staves count
+as linked standard or linked TAB, and all excerpt staves count as part.
+A one means the action changed at least one inventory row at that
+location. Zero includes refused or ineffective commands, unchanged
+marks checked for preservation, and kinds without their own inventory
+row. A run lists its empty cells grouped by location and action set.
+
+Default voice batches reserve every eighth sample for linked lyrics,
+fingerings, chord symbols, dynamics or ties, alternating passes with and
+without a part. Each sample favours the destination voice with the most
+uncovered move and exchange cells among those elements. Ties are broken
+by seed. Previous runs do not affect the choice. Passing explicit score
+paths keeps the sample confined to those scores.

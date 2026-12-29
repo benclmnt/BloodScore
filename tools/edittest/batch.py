@@ -21,6 +21,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from findings import Finding, Reports, checked_regression, edit_finding
+from grid import Grid
 
 ROOT = HERE.parents[1]
 REF = Path(os.environ["REFERENCE"])
@@ -184,6 +185,10 @@ def watch(args, deadline, timeout, reports, case=None, score=None, midi=None):
     steps, pending = [], b""
     env = os.environ.copy()
     env.pop("EDITTEST_MIDI_PREFIX", None)
+    grid = Grid()
+    if case is None:
+        grid.include_fixed_actions()
+        env["EDITTEST_COVERAGE"] = "1"
     if midi:
         env["EDITTEST_MIDI_PREFIX"] = str(midi)
     with subprocess.Popen([DRIVER, *args], cwd=ROOT, stdout=subprocess.PIPE, env=env) as child, selectors.DefaultSelector() as sel:
@@ -206,6 +211,8 @@ def watch(args, deadline, timeout, reports, case=None, score=None, midi=None):
                 *lines, pending = (pending + data).split(b"\n")
                 for raw in lines:
                     line = raw.decode(errors="replace")
+                    if grid.read(line):
+                        continue
                     print(line, flush=True)
                     if line.startswith("RUN "):
                         _, case, score = line.split(" ", 2)
@@ -224,6 +231,7 @@ def watch(args, deadline, timeout, reports, case=None, score=None, midi=None):
             if child.poll() is None:
                 child.kill()
                 child.wait()
+            grid.report(OUT / f"coverage-{args[0]}.tsv")
 
 
 def compare_midi(root):
