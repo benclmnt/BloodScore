@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+/// A checkpoint is untrusted data on the destination volume. Only the
+/// authenticated archive determines its identity, size and final digest.
+namespace update
+
+@derive(Copy)
+enum Direction { Continue, Pause, Cancel }
+
+@derive(Copy)
+enum Interrupted { Paused, Cancelled }
+
+service DownloadControl {
+    fn checkpoint(received: u64, total: u64) -> Direction
+}
+
+const BLOCK_SIZE: u64 = 1024 * 1024
+
+struct Partial {
+    path: str
+    header: Vec<u8>
+    transfer: Transfer
+}
+
+fn Transfer.partial(t: Transfer, parent: str, state: str) -> Partial {
+    let a = t.package
+    let id = "${std.enc.hex_32(a.digest)}-${a.size}"
+    Partial {
+        path: std.path.join(parent, "$state-$id.part")
+        , header: std.bytes.of_str("BloodScore download 1 $id\n"), transfer: t.clone()
+    }
+}
+
+/// The caller holds the destination lock. Refuse any pre-existing object
+/// that is not our private, single-link checkpoint, even for cancellation.
+fn Partial.open(p: Partial) -> std.os.Fd needs { std.sys.Fs }
+    fails { std.sys.IoError, Problem } {
+    if !std.sys.Fs.exists(p.path)? { create_private(p.path, p.header)? }
+    let info = std.sys.Fs.lstat(p.path)?
+    if info.kind != .File || info.nlink != 1 || !(std.os.target() is .Windows) && info.mode & 0o077 != 0 { fail .UnexpectedTree }
+    let fd = std.sys.Fs.open(p.path, .ReadWriteNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)? != info { fail .UnexpectedTree }
+    move fd
+}
+
+fn Partial.offset(p: Partial, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.nlink != 1 || info.len < p.header.len() || info.len > p.header.len() + p.transfer.package.size ||
+        std.sys.Fs.lstat(p.path)? != info || std.sys.Fs.read_exact_at(fd, 0, p.header.len())? != p.header {
+        fail .UnexpectedTree
+    }
+    info.len - p.header.len()
+}
+
+fn Partial.discard(p: Partial, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let _ = p.offset(fd)?
+    std.sys.Fs.remove(p.path)?
+}
+
+fn Partial.poll(p: Partial, fd: std.os.Fd, received: u64) needs { DownloadControl, std.sys.Fs }
+    fails { Interrupted, std.sys.IoError, Problem } {
+    match DownloadControl.checkpoint(received, p.transfer.package.size) {
+        .Continue => {}
+        .Pause => fail .Paused
+        .Cancel => {
+            p.discard(fd)?
+            fail .Cancelled
+        }
+    }
+}
+
+/// An ignored range supplies a complete replacement at offset zero. A
+/// broken connection leaves only the blocks already written. Never give
+/// the unpacker bytes from an earlier read of the partial file.
+priv fn Partial.receive(p: Partial, fd: std.os.Fd) -> Vec<u8>
+    needs { DownloadControl, ReleaseTransport, std.sys.Fs }
+    fails { Interrupted, Unavailable, std.sys.IoError, Problem } {
+    let source = p.transfer.archive.source()
+    let total = p.transfer.package.size
+    let received = p.offset(fd)?
+    while received < total {
+        p.poll(fd, received)?
+        let count = std.num.min(BLOCK_SIZE, total - received)
+        let span: Option<ByteRange> = if count == total { .None } else {
+            .Some(ByteRange { first: received, last: received + count - 1 })
+        }
+        let block = source.read(span) catch { e => {
+            p.poll(fd, received)?
+            fail e
+        } }
+        if p.offset(fd)? != received { fail .UnexpectedTree }
+        let _ = std.sys.Fs.write_at(fd, p.header.len() + block.offset, block.bytes)?
+        std.sys.Fs.sync(fd, .Stable)?
+        received = block.offset + block.bytes.len()
+    }
+    p.poll(fd, received)?
+    if p.offset(fd)? != total { fail .UnexpectedTree }
+    std.sys.Fs.read_exact_at(fd, p.header.len(), total)?
+}
+
+fn Partial.download(p: Partial, fd: std.os.Fd) -> CheckedDownload
+    needs { DownloadControl, ReleaseTransport, std.sys.Fs }
+    fails { Interrupted, Unavailable, std.sys.IoError, Problem, Rejection } {
+    let package = p.transfer.package
+    p.poll(fd, p.offset(fd)?)?
+    let list = p.transfer.inventory.fetch() catch { e => {
+        p.poll(fd, p.offset(fd)?)?
+        fail e
+    } }
+    if std.crypto.sha256(list) != package.tree.digest { fail .Content }
+    let data = p.receive(fd)?
+    package.verify(move data, move list) catch { e => {
+        // A damaged prefix must not cause an endless sequence of failed retries.
+        p.discard(fd)?
+        fail e
+    } }
+}

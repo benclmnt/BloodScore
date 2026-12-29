@@ -76,8 +76,7 @@ struct LinuxUpgrade {
     home: LinuxHome
     previous: Tree
     accepted: Accepted
-    package: Archive
-    requests: Transfer
+    transfer: Transfer
 }
 
 fn LinuxHome.eligible(h: LinuxHome, r: Release, os: Version) -> Tree
@@ -95,8 +94,8 @@ fn Found.linux_upgrade(f: Found, parent: str, name: str, os: Version) -> LinuxUp
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
     let home = LinuxHome { parent: parent.clone(), folder: folder(name)?, version: f.listing.installed, feed: f.feed.clone() }
     let previous = home.eligible(f.release, os)?
-    let requests = f.listing.transfer(f.release.linux)?
-    LinuxUpgrade { home, previous, accepted: f.release.accepted, package: f.release.linux.clone(), requests }
+    let transfer = f.listing.transfer(f.release.linux)?
+    LinuxUpgrade { home, previous, accepted: f.release.accepted, transfer }
 }
 
 priv fn LinuxUpgrade.recheck(u: LinuxUpgrade) needs { std.sys.Fs, std.os.Libc }
@@ -119,7 +118,7 @@ fn LinuxUpgrade.space(u: LinuxUpgrade) -> u64 needs { std.sys.Fs } fails { std.s
     let live = std.path.join(u.home.parent, u.home.folder.name)
     let app = std.sys.Fs.lstat(Program.Studio.path(live))?
     if app.kind != .File || app.len == 0 || app.len > MAX_FILE { fail .UnexpectedTree }
-    u.package.size + u.requests.inventory.size + u.package.expanded + app.len
+    u.transfer.package.size + u.transfer.inventory.size + u.transfer.package.expanded + app.len
 }
 
 /// Ask the destination filesystem itself. An unlinked probe accounts for
@@ -136,32 +135,55 @@ fn check_space(dir: std.os.DirFd, required: u64) needs { std.os.Libc } fails { s
     } }
 }
 
-/// Called only on explicit download. Recheck after the offer and after
-/// the transfer. Never merge with a previous attempt or delete a backup.
+/// Release the empty probe before starting any network work. A kill
+/// during transfer must not leave a transaction blocking the next resume.
+priv fn LinuxUpgrade.preflight(u: LinuxUpgrade, root: std.os.DirFd, received: u64)
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem } {
+    let name = u.home.folder.state
+    root.mkdir_at_bytes(std.bytes.of_str(name), 0o700)?
+    defer { let _ = try root.unlink_at(name, std.os.AT_REMOVEDIR) }
+    let state = root.open_dir_at_nofollow(name)?
+    defer state.close_quiet()
+    probe(state)?
+    check_space(state, u.space()? - received)?
+}
+
+/// Called only on explicit download. The partial file is separate from
+/// all transaction data, including any previous installation or backup.
 fn LinuxUpgrade.stage(move u: LinuxUpgrade)
-    needs { ReleaseTransport, std.sys.Fs, std.os.Libc } fails { Unavailable, std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    needs { DownloadControl, ReleaseTransport, std.sys.Fs, std.os.Libc }
+    fails { Interrupted, Unavailable, std.sys.IoError, std.os.Errno, Problem, Rejection } {
     u.recheck()?
     let root = std.os.DirFd.open_dir_nofollow(u.home.parent)?
     defer root.close_quiet()
+    let parent = "/proc/self/fd/${root.raw_fd()}/."
+    let lock = lock_directory(parent, .ExclusiveNonBlocking)?
+    defer std.sys.Fs.close_quiet(move lock)
     let name = u.home.folder.state.clone()
+    let part = u.transfer.partial(parent, name)
+    let fd = part.open()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let received = part.offset(fd)?
+    part.poll(fd, received)?
+    u.preflight(root, received) catch { e => {
+        if received == 0 { part.discard(fd)? }
+        fail e
+    } }
+    let download = part.download(fd)?
+    let files = download.certified_linux(u.home.feed.key)?
+    u.recheck()?
+    part.poll(fd, u.transfer.package.size)?
+    part.discard(fd)?
     root.mkdir_at_bytes(std.bytes.of_str(name), 0o700)?
     // Empty only. Never remove a partially written tree or a backup.
     defer { let _ = try root.unlink_at(name, std.os.AT_REMOVEDIR) }
     let state = root.open_dir_at_nofollow(name)?
     defer state.close_quiet()
-    probe(state)?
     root.sync()?
     let base = "/proc/self/fd/${state.raw_fd()}/."
     let listing = std.sys.Fs.list_lossless(base)?
     if !listing.entries.is_empty() || !listing.invalid.is_empty() { fail .UnexpectedTree }
-    check_space(state, u.space()?)?
-    let list = u.requests.inventory.fetch()?
-    if std.crypto.sha256(list) != u.package.tree.digest { fail .Content }
-    let data = u.requests.archive.fetch()?
-    let download = u.package.verify(move data, move list)?
-    let files = download.certified_linux(u.home.feed.key)?
-    u.recheck()?
-    if files.stage(base)? != u.package.tree { fail .UnexpectedTree }
+    if files.stage(base)? != u.transfer.package.tree { fail .UnexpectedTree }
     if std.sys.Fs.lstat(std.path.join(u.home.parent, name))? != std.sys.Fs.stat(base)? { fail .UnexpectedTree }
     let marker = state.open_at_bytes(b"ready", std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600)?
     defer std.os.close_quiet(move marker)

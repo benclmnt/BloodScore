@@ -192,10 +192,18 @@ test "tar staging refuses a redirected parent or target and restores executable 
     }
 }
 
+layer Uninterrupted: DownloadControl {
+    fn checkpoint(received: u64, total: u64) -> Direction { .Continue }
+}
+
 /// The feed fixture records both transfers. An ineligible installation
 /// must reach neither request, even if it changed after the offer.
 layer LocalPackages(package: CheckedDownload, log: std.sync.Channel<str>): ReleaseTransport {
-    fn get(url: str, accept: str, agent: str, limit: u64) -> Response fails { Unavailable } {
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<ByteRange>) -> Response fails { Unavailable } {
+        if span is .Some(r) && url.ends_with("/47") && limit == package.archive.len() {
+            let _ = log.send("${r.header()} $url")
+            return .Partial { content_range: "bytes ${r.first}-${r.last}/$limit", bytes: package.archive.slice(r.first, r.last + 1) }
+        }
         let _ = log.send(url.clone())
         if url.ends_with("/47") && limit == package.archive.len() { return .Body(package.archive.clone()) }
         if url.ends_with("/48") && limit == package.inventory.len() { return .Body(package.inventory.clone()) }
@@ -294,7 +302,7 @@ test "a changed Linux home refuses the transfer and a changed staged home refuse
         assert offer.space()? == expected
         let log: std.sync.Channel<str> = std.sync.Channel.new(0)
         defer std.sync.Channel.release(move log)
-        provide { LocalPackages(package, log) } {
+        provide { LocalPackages(package, log), Uninterrupted } {
             std.sys.write_text(score, "untouched")?
             let changed: Option<LinuxUpgrade> = try found.linux_upgrade(root, name, os)
             assert changed.is_none()
@@ -315,9 +323,32 @@ test "a changed Linux home refuses the transfer and a changed staged home refuse
             assert occupied.is_none() && std.sys.Fs.list(side)?.is_empty()
             std.sys.Fs.rename(side, std.path.join(root, "old-state"))?
             assert Result.ok(log.try_recv()).is_none()
-            offer.stage()?
+            let partial = offer.transfer.partial(root, home.folder.state)
+            assert !std.sys.Fs.exists(partial.path)?
+            let size = package.archive.len()
+            let start = size - 12
+            prefix(partial, package.archive[0..start])?
+            provide { Control(0, .Cancel) } {
+                let cancelled = try { offer.clone().stage()?; false } catch {
+                    Interrupted.Cancelled => true
+                    e => fail e
+                }
+                assert cancelled && !std.sys.Fs.exists(partial.path)? && Result.ok(log.try_recv()).is_none()
+            }
+            prefix(partial, package.archive[0..start])?
+            provide { Control(size, .Pause) } {
+                let paused = try { offer.clone().stage()?; false } catch {
+                    Interrupted.Paused => true
+                    e => fail e
+                }
+                assert paused && !std.sys.Fs.exists(side)? && std.sys.Fs.exists(partial.path)?
+                assert Result.ok(log.try_recv()) is .Some(url) && url.ends_with("/48")
+                assert Result.ok(log.try_recv()) == .Some("bytes=$start-${size - 1} ${offer.transfer.archive.url()}")
+            }
+            let resumed = found.linux_upgrade(root, name, os)?
+            resumed.stage()?
+            assert !std.sys.Fs.exists(partial.path)?
             assert Result.ok(log.try_recv()) is .Some(url) && url.ends_with("/48")
-            assert Result.ok(log.try_recv()) is .Some(url) && url.ends_with("/47")
             assert Result.ok(log.try_recv()).is_none()
             mode(root, 0o500)?
             let denied: Option<Handoff> = try home.handoff(os, nonce)
@@ -409,7 +440,7 @@ test "a stalled trial or repeated startup step restores the previous Linux versi
 }
 
 priv fn check_restarts(modes: [str]) needs { std.sys.Host, std.os.Libc }
-    fails { std.sys.IoError, std.os.Errno, Problem, Rejection, zip.Error, Unavailable, std.Malformed } {
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection, zip.Error, Unavailable, Interrupted, std.Malformed } {
     if !(std.os.target() is .Linux) || std.os.current_euid() == .Some(0) || std.os.host_arch_raw() != .Some(.X86_64) { return }
     let package = signed_probe(std.sys.Fs.read("new.exe")?)?
     for mode in modes {
@@ -425,7 +456,7 @@ priv fn check_restarts(modes: [str]) needs { std.sys.Host, std.os.Libc }
         let home = upgrade.home.clone()
         let log: std.sync.Channel<str> = std.sync.Channel.new(0)
         defer std.sync.Channel.release(move log)
-        provide { LocalPackages(package, log) } { upgrade.stage()? }
+        provide { LocalPackages(package, log), Uninterrupted } { upgrade.stage()? }
         let nonce = [7u8; 32]
         let request = home.handoff(os, nonce)?
         let t = request.transaction
@@ -516,7 +547,7 @@ priv fn check_restarts(modes: [str]) needs { std.sys.Host, std.os.Libc }
         if mode == "reject" {
             let again = probe_offer(package, root)?
             let retry = again.linux_upgrade(root, name, os)?
-            provide { LocalPackages(package, log) } { retry.stage()? }
+            provide { LocalPackages(package, log), Uninterrupted } { retry.stage()? }
             assert home.handoff(os, [31u8; 32])?.transaction.selected()? == .Some(.Previous)
         }
     }
@@ -610,7 +641,7 @@ test "insufficient space on the target volume prevents both requests and leaves 
         let was = offer.previous
         let log: std.sync.Channel<str> = std.sync.Channel.new(0)
         defer std.sync.Channel.release(move log)
-        provide { LocalPackages(package, log) } {
+        provide { LocalPackages(package, log), Uninterrupted } {
             let refused = try { offer.stage()?; false } catch {
                 Problem.NoSpace(bytes) => bytes == expected
                 e => fail e

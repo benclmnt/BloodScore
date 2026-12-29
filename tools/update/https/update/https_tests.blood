@@ -12,6 +12,8 @@ priv layer Server: http.Exchange {
         b.add(.Get, "$PATH/assets/42", 2)?
         b.add(.Get, "$PATH/assets/41", 3)?
         b.add(.Get, "/item", 4)?
+        b.add(.Get, "$PATH/assets/47", 5)?
+        b.add(.Get, "$PATH/assets/48", 6)?
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let accept = if req.route_id() == 1 { "application/vnd.github+json" } else { "application/octet-stream" }
@@ -27,7 +29,11 @@ priv layer Server: http.Exchange {
                 let signature = std.crypto.ed25519_sign_bytes([91u8; 32], std.bytes.of_str(data))
                 http.Response.bytes(200, [b for b in signature])
             }
-            4 => http.Response.text(200, data)
+            4 if req.header("range") == .Some("bytes=2-3") =>
+                http.Response.text(206, "ta").with_header("Content-Range", "bytes 2-3/4")
+            4 if req.header("range").is_none() => http.Response.text(200, data)
+            5 if req.header("range") == .Some("bytes=2-3") => http.Response.text(302, "").with_header("Location", HOP)
+            6 if req.header("range").is_none() => http.Response.text(200, "list")
             _ => http.Response.text(404, "")
         }
         .Reply(response)
@@ -35,7 +41,7 @@ priv layer Server: http.Exchange {
 }
 
 priv layer Loopback(port: u16): ReleaseTransport needs { http.Client } {
-    fn get(url: str, accept: str, agent: str, limit: u64) -> Response fails { Unavailable } {
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<ByteRange>) -> Response fails { Unavailable } {
         let path = if url == HOP { "/item?test=1" } else {
             let prefix = "https://api.github.com"
             if !url.starts_with("$prefix/") { fail .InvalidResponse }
@@ -46,9 +52,16 @@ priv layer Loopback(port: u16): ReleaseTransport needs { http.Client } {
             .with_max_response_bytes(limit)
         let headers = req.with_header("Accept", accept) ?? fail .InvalidResponse
         let ready = headers.with_header("User-Agent", agent) ?? fail .InvalidResponse
+        if span is .Some(r) { ready = ready.with_header("Range", r.header()) ?? fail .InvalidResponse }
         let reply = http.Client.execute(ready) ?? fail .Offline
         match reply.status {
             200 => .Body(reply.body)
+            206 => {
+                let ranges = reply.headers.get_all("content-range")
+                if ranges.len() != 1 || span.is_none() { fail .InvalidResponse }
+                .Partial { content_range: ranges[0].clone(), bytes: reply.body }
+            }
+            416 => .Unsatisfied
             302 => .Redirect(reply.headers.get("location") ?? fail .InvalidResponse)
             _ => fail .InvalidResponse
         }
@@ -57,6 +70,23 @@ priv layer Loopback(port: u16): ReleaseTransport needs { http.Client } {
 
 @derive(Copy, Eq)
 priv enum Outcome { ConnectionFailed, WrongKey, Verified, Unexpected }
+
+priv layer Active: DownloadControl {
+    fn checkpoint(received: u64, total: u64) -> Direction { .Continue }
+}
+
+priv fn resume(found: Found) -> bool needs { std.sys.Fs, ReleaseTransport }
+    fails { std.sys.IoError, Unavailable, Interrupted, Problem, Rejection } {
+    let package = found.release.linux
+    let part = found.listing.transfer(package)?.partial(found.feed.directory, "test")
+    let fd = part.open()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, part.header.len(), b"da")?
+    provide { Active } {
+        let result = part.download(fd)?
+        result.archive == b"data"
+    }
+}
 
 priv fn exercise(port: u16, feed: Feed) -> Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
     provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }), Loopback(port) } {
@@ -68,7 +98,7 @@ priv fn exercise(port: u16, feed: Feed) -> Outcome needs { std.sys.Net, std.sys.
                 return .Unexpected
             }
         }
-        if result is .Some(found) && found.release.version == example().version { .Verified } else { .Unexpected }
+        if result is .Some(found) && found.release.version == example().version && (resume(found) ?? false) { .Verified } else { .Unexpected }
     }
 }
 

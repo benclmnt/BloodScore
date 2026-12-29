@@ -56,9 +56,15 @@ If a check fails, keep the draft unpublished. Investigate and prepare a fresh se
 
 ## Check the feed without external requests
 
-Run `(cd tools/update/https && blood pkg fetch)` to cache the locked Blood test dependencies. With external networking disabled and loopback available, run `tools/test-update-https.sh`. It runs one local TLS server and maps all requests to its ephemeral port on 127.0.0.1. A test-only certificate authority and signing key exercise two independent checks. An untrusted server and a mismatched release key must leave the cache empty. A trusted response must survive an asset redirect and read back with the expected notes.
+Run `(cd tools/update/https && blood pkg fetch)` to cache the locked Blood test dependencies. With external networking disabled and loopback available, run `tools/test-update-https.sh`. It runs one local TLS server and maps all requests to its ephemeral port on 127.0.0.1. A test-only certificate authority and signing key exercise two independent checks. An untrusted server and a mismatched release key must leave the cache empty. A trusted response must survive an asset redirect and read back with the expected notes. The test also resumes a four-byte archive over HTTPS. Both the original asset request and the redirect must ask for bytes 2 and 3. The final hash covers all four bytes.
 
 The test workspace keeps Blood 0.0.25’s experimental HTTP and TLS packages out of the application. Their documentation warns against production use. The live update transport remains disabled.
+
+## Rehearse interrupted transfers
+
+Run `tools/test-update.sh` in a disposable directory. The transfer tests use local fixtures. Each checkpoint belongs to a single installation and signed archive digest and size. No delivery URL is persisted. On a new attempt, the worker starts at the asset ID, requests at most 1 MiB per range and checks the returned start, end, total and body length. A full response replaces the prefix from byte zero. An unusable partial response gets one ordinary request. A lost connection preserves the last completed block.
+
+The Linux x86-64 rehearsal cancels a partial file, resumes a second attempt with twelve bytes missing and pauses before verification. A fresh offer for the same release rechecks the inventory and entire local archive before staging. Check that no transaction folder exists while paused and that the partial disappears after cancellation or successful verification. A changed prefix must fail verification and be discarded. Unexpected files and links must remain untouched. Studio still has no live download controls.
 
 ## Rehearse Linux eligibility
 

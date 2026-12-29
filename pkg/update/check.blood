@@ -6,7 +6,17 @@ namespace update
 const LATEST: str = "https://api.github.com/repos/benclmnt/BloodScore/releases/latest"
 const AGENT: str = "BloodScore"
 
+@derive(Copy, Eq)
+pub struct ByteRange {
+    first: u64
+    last: u64
+}
+
+pub fn ByteRange.header(r: ByteRange) -> str { "bytes=${r.first}-${r.last}" }
+
 pub enum Response {
+    Partial { content_range: str, bytes: Vec<u8> }
+    Unsatisfied
     Body(Vec<u8>)
     Redirect(str)
 }
@@ -16,9 +26,10 @@ pub enum Unavailable { Offline, InvalidResponse, RetryAt(u64) }
 
 /// One GET, without cookies, credentials, automatic redirects or retries.
 /// A transport must enforce limit while reading and return Body only for
-/// status 200. It owns cancellation, timeouts and rate-limit header parsing.
+/// status 200, Partial for 206 with a single Content-Range and Unsatisfied
+/// for 416. It owns cancellation, timeouts and rate-limit header parsing.
 pub service ReleaseTransport {
-    fn get(url: str, accept: str, agent: str, limit: u64) -> Response fails { Unavailable }
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<ByteRange>) -> Response fails { Unavailable }
 }
 
 /// Require an exact authority terminated by a slash. Keep the signed query
@@ -32,21 +43,52 @@ priv fn delivery(url: str) -> bool {
     true
 }
 
-fn Request.fetch(r: Request) -> Vec<u8> needs { ReleaseTransport } fails { Unavailable } {
-    let url = r.url()
+/// A delivery URL belongs to one attempt only. Reuse it for successive
+/// ranges, and go back to the asset ID on a later resume.
+struct Source {
+    url: str
+    size: u64
+}
+
+fn Request.source(r: Request) -> Source { Source { url: r.url(), size: r.size } }
+
+struct Block {
+    offset: u64
+    bytes: Vec<u8>
+}
+
+fn Source.read(mut s: Source, span: Option<ByteRange>) -> Block needs { ReleaseTransport } fails { Unavailable } {
+    let wanted = span
     for hop in 0..4 {
-        match ReleaseTransport.get(url, "application/octet-stream", AGENT, r.size)? {
+        match move ReleaseTransport.get(s.url, "application/octet-stream", AGENT, s.size, wanted)? {
             .Redirect(location) => {
                 if !delivery(location) { fail .InvalidResponse }
-                url = location
+                s.url = move location
             }
             .Body(bytes) => {
-                if bytes.len() != r.size { fail .InvalidResponse }
-                return bytes
+                if bytes.len() != s.size { fail .InvalidResponse }
+                return Block { offset: 0, bytes: move bytes }
+            }
+            .Partial { content_range, bytes } => {
+                let .Some(r) = wanted else { fail .InvalidResponse }
+                if content_range == "bytes ${r.first}-${r.last}/${s.size}" && bytes.len() == r.last - r.first + 1 {
+                    return Block { offset: r.first, bytes: move bytes }
+                }
+                // Discard a mismatched range. Allow one ordinary full GET.
+                wanted = .None
+            }
+            .Unsatisfied => {
+                if wanted.is_none() { fail .InvalidResponse }
+                wanted = .None
             }
         }
     }
     fail .InvalidResponse
+}
+
+fn Request.fetch(r: Request) -> Vec<u8> needs { ReleaseTransport } fails { Unavailable } {
+    let source = r.source()
+    source.read(.None)?.bytes
 }
 
 struct Found {
@@ -57,7 +99,7 @@ struct Found {
 
 fn Feed.check(f: Feed, installed: Version) -> Option<Found> needs { ReleaseTransport, std.sys.Fs }
     fails { Unavailable, std.sys.IoError, Rejection, Problem } {
-    let .Body(bytes) = ReleaseTransport.get(LATEST, "application/vnd.github+json", AGENT, MAX_INDEX)? else { fail .InvalidResponse }
+    let .Body(bytes) = ReleaseTransport.get(LATEST, "application/vnd.github+json", AGENT, MAX_INDEX, .None)? else { fail .InvalidResponse }
     let .Some(listing) = discover(bytes, installed)? else { return .None }
     let data = listing.manifest.fetch()?
     let signature = listing.signature.fetch()?
