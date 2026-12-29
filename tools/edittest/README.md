@@ -213,6 +213,10 @@ standard notation and linked Common TAB. Exchange voices and flip stems
 from each staff. Check that both stems and both frets keep a common
 horizontal center live and on reopening.
 
+Run `--about sticking 0 6` to compare R and L on ordinary snare,
+rim shot and ping shot heads. Each case measures the letter from its
+own notehead center before and after flipping stems and reopening.
+
 With `--about cross-staff`, both staves play triplets under one slur.
 The low six bits choose staff order, starting staff, bracket, number,
 tuplet placement and slur direction. Compare with the explicit MusicXML
