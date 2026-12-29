@@ -869,6 +869,13 @@ Dynamics checkboxes. The one from `mmrest-10.mscx` must omit chord
 symbols even while multimeasure rests are displayed. Run this stage alone
 with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood app/studio/writing_tests.blood`.
 
+The headless Studio checks use real note entry, the page painter and
+the display list. To check broken TAB strings alongside the continuous
+string control in all three views, run
+`EDITTEST_FRET_GAPS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --dev app/studio/edittest_tests.blood -k "tablature strings"`.
+A string must be present on both sides of every fret. The line may
+cross its center only when continuous strings are selected.
+
 The nightly writes stage runs the CLI verification, Studio backup and
 document state tests. These interleave tab close and quit with save,
 discard, cancel and stale prompt answers across four dirty documents.
