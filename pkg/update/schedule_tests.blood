@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+namespace update
+
+priv fn window(path: str) -> Checks {
+    Checks { schedule: Schedule { directory: path.clone() } }
+}
+
+test "the first-launch choice precedes every automatic request and one reservation survives an offline restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("daily")?
+        defer dir.close_quiet()
+        let c = window(dir.path())
+        let d = window(dir.path())
+        assert c.poll(.Idle, 86399)? == .Wait
+        assert c.preference(false)? == .Wait
+        assert d.poll(.Idle, 86399)? == .Wait
+        assert c.preference(true)? == .Wait
+        assert c.poll(.Busy, 86398)? == .Wait
+        assert c.schedule.read()?.attempted.is_none()
+        assert c.poll(.Idle, 86399)? == .Start(1)
+        assert d.schedule.read()?.attempted == .Some(86399)
+        assert d.poll(.Idle, 86400)? == .Wait
+        assert c.finish(1, 86400, .Failed)?.is_none()
+        let restarted = window(dir.path())
+        assert restarted.schedule.read()?.succeeded.is_none()
+        for now in [100u64, 86401, 86399 + DAY - 1] { assert restarted.poll(.Idle, now)? == .Wait }
+        assert restarted.poll(.Idle, 86399 + DAY)? == .Start(2)
+        assert restarted.finish(2, 86400 + DAY, .Success(.None))?.is_none()
+        assert d.schedule.read()?.succeeded == .Some(86400 + DAY)
+    }
+}
+
+test "manual checks join, wait through activity and ignore only the skipped automatic version" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("manual")?
+        defer dir.close_quiet()
+        let c = window(dir.path())
+        let version = example().version
+        let _ = c.preference(true)?
+        let _ = c.schedule.apply(.Skip(version))?
+        assert c.poll(.Idle, 10)? == .Start(1)
+        assert c.finish(1, 11, .Success(.Some(version)))?.is_none()
+        assert c.poll(.Idle, 10 + DAY)? == .Start(2)
+        c.manual()
+        c.manual()
+        assert c.poll(.Idle, 11 + DAY)? == .Wait
+        assert c.poll(.Busy, DAY + 12)? == .Cancel(2)
+        assert c.poll(.Busy, DAY + 13)? == .Wait
+        assert c.pending == .Requested
+        assert c.poll(.Idle, 15 + DAY)? == .Start(3)
+        assert c.finish(2, 16 + DAY, .Success(.Some(version)))?.is_none()
+        assert c.finish(3, 17 + DAY, .Success(.Some(version)))? == .Some(.Manual)
+        let fresh = window(dir.path())
+        assert fresh.poll(.Idle, 10 + 2 * DAY)? == .Wait
+        assert fresh.poll(.Idle, 15 + 2 * DAY)? == .Start(4)
+        let next = Version { patch: version.patch + 1, ..version }
+        assert fresh.finish(4, 16 + 2 * DAY, .Success(.Some(next)))? == .Some(.Daily)
+    }
+}
+
+test "opting out and interrupting suppress daily callbacks while manual requests respect the server deadline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("optout")?
+        defer dir.close_quiet()
+        let c = window(dir.path())
+        let _ = c.preference(true)?
+        assert c.poll(.Idle, 0)? == .Start(1)
+        assert c.poll(.Busy, 1)? == .Cancel(1)
+        assert c.poll(.Idle, 1)? == .Wait
+        assert c.poll(.Idle, DAY)? == .Start(2)
+        assert c.preference(false)? == .Cancel(2)
+        assert c.finish(2, DAY + 1, .Success(.Some(example().version)))?.is_none()
+        assert c.schedule.read()?.succeeded.is_none()
+        c.manual()
+        assert c.poll(.Idle, DAY + 2)? == .Start(3)
+        assert c.preference(false)? == .Wait
+        assert c.finish(3, DAY + 3, .RetryAt(3 * DAY))? == .Some(.Manual)
+        let fresh = window(dir.path())
+        fresh.manual()
+        assert fresh.poll(.Idle, 2 * DAY)? == .Wait
+        assert fresh.poll(.Idle, 3 * DAY)? == .Start(4)
+        assert fresh.finish(4, 3 * DAY + 1, .Success(.None))? == .Some(.Manual)
+        assert fresh.poll(.Idle, 5 * DAY)? == .Wait
+    }
+}
+
+test "an unreadable schedule or competing writer cannot silently reset the daily limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("check-lock")?
+        defer dir.close_quiet()
+        let c = window(dir.path())
+        let _ = c.preference(true)?
+        let lock = std.sys.Fs.lock_path(c.schedule.path())?
+        let busy: Option<Decision> = try c.poll(.Idle, 1)
+        lock.release()
+        assert busy.is_none() && c.pending == .Idle
+        assert c.poll(.Idle, 1)? == .Start(1)
+        let again = std.sys.Fs.lock_path(c.schedule.path())?
+        let failed: Option<Option<Intent>> = try c.finish(1, 2, .Success(.None))
+        again.release()
+        assert failed.is_none() && c.pending == .Idle
+        c.manual()
+        assert c.poll(.Idle, 2)? == .Start(2)
+        assert c.finish(2, 3, .Failed)? == .Some(.Manual)
+        std.sys.Fs.write(c.schedule.path(), b"truncated")?
+        let damaged: Option<Decision> = try c.poll(.Idle, 2)
+        assert damaged.is_none() && c.pending == .Idle
+        assert std.sys.Fs.read(c.schedule.path())? == b"truncated"
+    }
+}
