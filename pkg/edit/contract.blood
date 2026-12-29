@@ -46,6 +46,9 @@ pub struct Content {
     pub track2: u16 = ms_score.NO_TRACK
     pub start_anchor: u16 = ms_score.NO_TRACK
     pub end_anchor: u16 = ms_score.NO_TRACK
+    // The way a slur goes on over a repeat or jump. An edit elsewhere
+    // can take the jump away, so it is not part of the value.
+    pub way: ms_score.PartialSpannerDirection = .None
 }
 
 @overflow(wrap)
@@ -328,6 +331,7 @@ fn content_of(s: ms_score.Score, id: ms_score.ItemId, score: u32, stage: Invento
         // the next save. Keep both anchors in the comparison.
         let last = connector_tail(s, id, for_save).to_u64()
         if r.kind is .Slur {
+            r.way = ms_score.PartialSpannerDirection.from_int(s.get_int(id, .PartialSpannerDirection)) ?? .None
             if sp.start.ok() { r.track = s.track(sp.start).to_u16() }
             if sp.end.ok() { last = s.track(sp.end) }
         }
@@ -602,6 +606,82 @@ pub struct Contract {
     // Sides of pairs that are drawn, but no items yet. Linked copies
     // of a moved chord need them as items.
     bare_sides: Vec<Content> = []
+    leaps: Option<Vec<Leap>> = .None
+}
+
+/// A jump of the edited score: from the measure `[from, until)` to the one that starts at `to`.
+@derive(Copy)
+priv struct Leap {
+    score: u32
+    from: ms_score.Fraction
+    until: ms_score.Fraction
+    to: ms_score.Fraction
+}
+
+/// Where the music jumps after the edit. A mark over a jump that is no longer there may go with the edit, as opening the
+/// file would drop it; all others have to stay. Without this, every one has to stay.
+pub fn Contract.resolve_leaps(mut c: Contract, d: ms_score.Doc) {
+    let leaps: Vec<Leap> = []
+    for i in 0..=d.excerpts.len() {
+        let s: view ms_score.Score = d.scores[if i == 0 { 0 } else { d.excerpts[i - 1].score }]
+        for j in ms_score.Playing.of(s).jumps {
+            let m = s.measure(j.from)
+            leaps.push(Leap { score: i.to_u32(), from: m.tick, until: m.tick.add(m.ticks), to: s.measure(j.to).tick })
+        }
+    }
+    c.leaps = .Some(move leaps)
+}
+
+/// What is left of a slur or partial tie at its place after the edit, if anything.
+priv fn led_on(leaps: [Leap], after: [Content], r: Content) -> Option<Content> {
+    if r.kind is .PartialTie {
+        let leads = leaps.any { x => x.score == r.score && if r.pitch < 0 || r.value == partial_way(.Incoming) {
+            x.to == r.at && (r.pitch < 0 || ties_from(after, r, x.from, x.until))
+        } else { r.at >= x.from && r.at < x.until && sounds_at(after, r, x.to) } }
+        return if leads { .Some(r) } else { .None }
+    }
+    if !(r.kind is .Slur) || r.way is .None { return .Some(r) }
+    let end = r.at.add(r.length)
+    let comes = r.way is .Incoming | .Both && leaps.any { x => x.score == r.score && x.to == r.at }
+    let goes = r.way is .Outgoing | .Both && leaps.any { x => x.score == r.score && end >= x.from && end < x.until && ends_bar(after, r, end, x.until) }
+    if !comes && !goes && r.length.is_zero() && r.track == r.track2 { return .None }
+    .Some(Content { way: if comes && goes { .Both } else if comes { .Incoming } else if goes { .Outgoing } else { .None }, ..r })
+}
+
+priv fn has_row(rows: [Content], r: Content) -> bool {
+    for i in at_position(rows, r.score, r.at)..rows.len() {
+        if rows[i].score != r.score || rows[i].at != r.at { break }
+        if rows[i] == r { return true }
+    }
+    false
+}
+
+/// Whether a tie of the same pitch starts in `[from, until)`, in any voice. One to the next note leads over a jump, too.
+priv fn ties_from(rows: [Content], tie: Content, from: ms_score.Fraction, until: ms_score.Fraction) -> bool {
+    for i in at_position(rows, tie.score, from)..rows.len() {
+        let x = rows[i]
+        if x.score != tie.score || x.at >= until { break }
+        if x.pitch == tie.pitch && (x.kind is .Tie || jumps_on(x)) { return true }
+    }
+    false
+}
+
+/// Whether the pitch of a tie is there at `at`, in any voice.
+priv fn sounds_at(rows: [Content], tie: Content, at: ms_score.Fraction) -> bool {
+    for i in at_position(rows, tie.score, at)..rows.len() {
+        if rows[i].score != tie.score || rows[i].at != at { break }
+        if rows[i].kind is .Note && rows[i].pitch == tie.pitch { return true }
+    }
+    false
+}
+
+/// Whether nothing follows the chord or rest that a slur ends on before the end of the measure.
+priv fn ends_bar(rows: [Content], slur: Content, at: ms_score.Fraction, until: ms_score.Fraction) -> bool {
+    for i in at_position(rows, slur.score, at)..rows.len() {
+        if rows[i].score != slur.score || rows[i].at >= until { break }
+        if rows[i].at > at && rows[i].track == slur.track2 && rows[i].kind is .Chord | .Rest { return false }
+    }
+    true
 }
 
 /// A verse alone grants no permission. Record the exact attacks whose
@@ -1739,6 +1819,15 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     let extended = c.pedal == .Some(old_end) && c.to > old_end
     if extended || c.effect is .Paste && c.to > old_end {
         if appended_bars(before, after, c, mut expected) is .Some(v) { return [v] }
+    }
+    if c.leaps is .Some(leaps) {
+        let left = Vec.with_capacity<Content>(expected.len())
+        for r in expected {
+            if !(r.kind is .Slur | .PartialTie) || has_row(after, r) { left.push(r) }
+            else if led_on(leaps, after, r) is .Some(x) { left.push(x) }
+        }
+        expected = move left
+        expected.sort()
     }
     if expected.len() > before.len() || !heads.is_empty() || c.effect is .Insert | .Delete | .Clear | .Paste | .RepeatNotes | .Explode | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation { expected.sort() }
     if c.effect is .Trim {
