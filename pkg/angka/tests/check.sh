@@ -603,9 +603,36 @@ grep -Fq 'expected music at beat 1' "$tmp/diagnostic"
 grep -Fxq 'key blanks in bar 2 w1:2_' "$tmp/report"
 grep -Fxq 'key arc tie 2:2 3:1' "$tmp/report"
 grep -Fxq 'key arc slur 4:1 4:2' "$tmp/report"
-if grep -Eq 'syllables by digit|digits and marks' "$tmp/report"; then exit 1; fi
+if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
+grep -Fq 'digits and marks 4/5, written rhythm 4/5' "$tmp/report"
 grep -Fxq '  beat 2  <4> vs <5>' "$tmp/report"
 grep -Fxq 'by bar ✓???✓' "$tmp/report"
+# Count a tentative beat on both diagnostic scans but never award
+# full credit. A gap cannot match just because the remaining digits
+# or slots would match after deleting the question mark.
+cat > "$tmp/partial.angka" <<'EOF'
+do = f
+2/4
+| [[6_2^].] 7_'? |
+w1: Di si-ni
+| 1^ ? 2 |
+| 2 3'? |
+EOF
+status=0
+"$proof" --photo "$tmp/scans.angka" "$tmp/partial.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+test "$status" = 40
+grep -Fq 'digits and marks 2/3, written rhythm 1/3' "$tmp/report"
+grep -Fxq 'by bar ???' "$tmp/report"
+if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
+# A verse flag cannot obscure a written rhythm. Keep a leading zero
+# in the digit scan even if the numeric value is unchanged.
+printf 'do = g\n2 ketuk\n| 0 1 |\nw1: Ku\n| 2 3 |\n' > "$tmp/zero.angka"
+printf 'do = g\n2 ketuk\n| 1 . |\nw1?: Ku\n| 2 3 |\n' > "$tmp/plain.angka"
+status=0
+"$proof" --photo "$tmp/zero.angka" "$tmp/plain.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+test "$status" = 40
+grep -Fq 'digits and marks 1/2, written rhythm 1/2' "$tmp/report"
+grep -Fxq 'by bar ?✓' "$tmp/report"
 # The mask needs a valid original and matching bar inventory.
 if "$proof" --photo "$tmp/glare.angka" "$tmp/photo.angka" > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi
 test ! -s "$tmp/report"

@@ -149,6 +149,17 @@ out/low/angkacamera --pair out/low/wide/jianpu-curved.jpg out/low/close/jianpu-c
 
 The right column shows a sharp 4 with an underline, a sharp 4 without one and a low 4 with both an underline and a dot. On the left, check whether a [line reaches the preceding 7](angka-proof.md#duration-lines-and-continuations). The low dot alone doesn't tell you the length. With a fresh seed, record the third digit's length in every bar before enlarging, then freeze the review before opening `close/`. Compare with `proof.sh --rhythm jianpu` on the key. In angka look for a continuation dot sharing the overline with that 4. Grade the 64 rhythm decisions separately from complete bars.
 
+### Low dots and short underlines
+
+Repeat the `low-one` half-size procedure with `6492785 syncopation`. Compare the low 7 in each of bars 5 through 8 of the jianpu glare print. Here *glare* names the print, not the lighting.
+
+```sh
+out/low/angkacamera --pair out/low/wide/jianpu-glare.jpg out/low/close/jianpu-glare.jpg \
+    446,694 165,863 576,692 514,881 701,688 819,898 788,688 1028,904 > out/sevens.png
+```
+
+The four 7s have **zero, one, two and zero** underlines. In bar 5 look for two isolated underlines, one under the high 1 and one under 2. In bar 7 check the dot to the right of the sharp 4 as well as the short second line under 7. With a fresh seed, record all four jianpu sheets before enlarging, then freeze the second scan before checking the close-ups. Grade the 32 bar rhythms against `proof.sh --rhythm jianpu` separately from whole bars.
+
 ### Repeated fours
 
 To test both the diagonal on 4 and the dot over it, repeat the `low-one` half-size procedure with `5594816 high-fours` and `shake` instead of `small` in both shots. Each bar has four 4s. The stroke and octave vary independently, including at either end of the shared line. Record both for each digit, then check the line endpoints. Compare with `proof.sh --marks` and `proof.sh --rhythm` on your draft. The trial also checks the spelled pitches, durations and syllables through MusicXML.
@@ -316,9 +327,11 @@ pkg/angka/tests/proof.sh --photo --print out/control/print/angka-curved.systems 
 
 This compares the [ends copied into the draft](angka-proof.md#system-ends) with the actual print, including its automatic wraps and last bar. A missing or extra line end counts against the preceding bar. Return signs, labels and words are still checked separately. For example, on the angka curved page of `7259684 varied`, the print wraps after bar 2 without a `Break` in the key. Copying that wrap is correct. Don't use the default `--systems` layout as a substitute: changing the lyric font can move the wrap. Report the line-end count separately from exact written bars, even when grading an inventory with unreadable notes.
 
-For complete readings with the same bar count, `--photo` also counts exact bars on two separate scans. [Digits and marks](angka-proof.md#digits-and-octave-dots) includes zeros, octave dots, accidentals, fermatas and breaths. [Written rhythm](angka-proof.md#duration-lines-and-continuations) compares rests, bracket depths and continuation dots in the text, even for a jianpu source. Neither scan checks arcs or words. Both include unverified bars. For example, in `7138246 varied` the jianpu clean print has separate underlines on the low 6 and low 7 in bar 4. Copying `[[6_2^].] 7_'` instead of `[6_2^] [.7_']` matches the marks but misses the rhythm.
+For readings with the same bar count, `--photo` also counts exact bars on two separate scans. [Digits and marks](angka-proof.md#digits-and-octave-dots) includes zeros, octave dots, accidentals, fermatas and breaths. [Written rhythm](angka-proof.md#duration-lines-and-continuations) compares rests, bracket depths and continuation dots in the text, even for a jianpu source. Neither scan checks arcs or words. Both include unverified bars. For example, in `7138246 varied` the jianpu clean print has separate underlines on the low 6 and low 7 in bar 4. Copying `[[6_2^].] 7_'` instead of `[6_2^] [.7_']` matches the marks but misses the rhythm.
 
-The [syllables by written digit](angka-proof.md#matching-a-close-up) check compares the lyric text at each position. This counts bars with at least one new syllable in either reading. For example, moving the zero in `0 2` to make `2 0` shifts *Ku* from digit 2 to digit 1 despite an identical lyric row. Conversely, a hold and a skip can put all the words in the same places. Report this count separately. It includes unverified bars and doesn't settle the music or blanks.
+These two scans work even if glare blocks import. A gap (`?` or `[1?]`) counts against both scans for that bar only. A complete proposal (`[17]?`) is compared as written but the bar stays unverified. For example, on the jianpu glare page of `9624173 syncopation`, reading `2^ [71] 5^? .` in bar 3 matches the written rhythm but not the last pitch. The retake shows `2^ [71] 2^ .`. Don't count an exact proposal as a verified bar before checking it.
+
+For complete readings, the [syllables by written digit](angka-proof.md#matching-a-close-up) check compares the lyric text at each position. This counts bars with at least one new syllable in either reading. For example, moving the zero in `0 2` to make `2 0` shifts *Ku* from digit 2 to digit 1 despite an identical lyric row. Conversely, a hold and a skip can put all the words in the same places. Report this count separately. It includes unverified bars and doesn't settle the music or blanks.
 
 Keep flags and gaps in incomplete drafts. They have no lyric chart, so `--photo` scans the **key** instead to exclude ambiguous bars. `key arc` and `key blanks` describe the original, not a reconstruction of your reading. For instance, a hidden first digit in bar 3 can leave an unconfirmed tie at the end of bar 2 even when you copied bar 2 exactly. The report compares written rows, retains exit status 40 and refuses to grade if the bar counts differ. Keep one music row per bar, using `| ? |` for a completely obscured bar. Never fill a gap from the key.
 

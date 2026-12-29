@@ -47,6 +47,7 @@ esac
 [[ -n $scan || ( $# -ge 2 && $1 != --* ) ]] || usage
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 bin="${BSCORE:-$root/app/bscore/bscore}"
+notation="$root/pkg/angka/tests/notation.awk"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 if [[ -n $scan ]]; then
@@ -55,7 +56,11 @@ if [[ -n $scan ]]; then
     # Count every written digit so repeated digits stay distinguishable.
     cp "$1" "$tmp/draft.angka"
     "$bin" --lyrics-check "$tmp/draft.angka" > "$tmp/chart"
-    if [[ $scan =~ ^(positions|syllables|punctuation|blanks|cues|marks|arcs|unison)$ ]]; then
+    if [[ $scan =~ ^(marks|angka|jianpu)$ ]]; then
+        awk -v scan="$scan" -f "$notation" "$tmp/draft.angka"
+        exit
+    fi
+    if [[ $scan =~ ^(positions|syllables|punctuation|blanks|cues|arcs|unison)$ ]]; then
         # Map attacks in the expanded chart back to written columns.
         # Only the importer decides which verses sing through a slur.
         awk -F '\t' -v scan="$scan" '
@@ -96,22 +101,15 @@ if [[ -n $scan ]]; then
             }
             if (!/^[|]/) next
             bars++
-            digits = marks = ""
+            digit = 0
             for (i = 1; i <= length($0); i++) {
                 c = substr($0,i,1)
                 if (c == "~") tied = 1
                 if (c == "(") opening = 1
                 if (c == ")") arc("slur", starts[++closed])
-                if (index("/\\^_@\047",c)) {
-                    if (!marked) marks = marks " " digit ":"
-                    marks = marks c
-                    marked = 1
-                    if (index("/\\^_",c)) pitch = pitch c
-                }
+                if (index("/\\^_",c)) pitch = pitch c
                 if (c !~ /[0-7]/) continue
-                digits = digits c
-                digit = length(digits)
-                marked = 0
+                digit++
                 prev = at
                 at = bars ":" digit
                 previous_pitch = pitch
@@ -125,12 +123,11 @@ if [[ -n $scan ]]; then
                 if (c != "0" && !tied) column[bars,++attacks[bars]] = digit
                 tied = 0
             }
-            if (scan == "marks") print bars, digits marks
             next
         }
         /^bar / { bar = substr($1,5) + 0; next }
         /^  / {
-            if (scan == "marks" || scan == "arcs") next
+            if (scan == "arcs") next
             pos = column[bar,++seen[bar]]
             # Until a verse has its first syllable the chart has no
             # column for it. An explicit row can only skip those attacks.
@@ -186,7 +183,7 @@ if [[ -n $scan ]]; then
             }
         }
         END {
-            if (scan == "marks" || scan == "arcs") exit !bars
+            if (scan == "arcs") exit !bars
             for (b = 1; b <= bars; b++) if (seen[b]+0 != attacks[b]+0) bad = 1
             if (!bars || bad) {
                 print "cannot match lyric chart to written digits" > "/dev/stderr"
@@ -215,48 +212,6 @@ if [[ -n $scan ]]; then
     if [[ $scan == route || $scan == systems ]]; then
         "$bin" -o "$tmp/play.mpos" "$tmp/draft.angka"
         awk -v scan="$scan" -f "$root/pkg/angka/tests/mpos.awk" "$tmp/draft.angka" "$tmp/play.mpos"
-        exit
-    fi
-    if [[ $scan == angka || $scan == jianpu ]]; then
-        # Read written slots directly, including redundant dots. For
-        # jianpu the lines belong to the duration of each note:
-        # [17] [.4] has two single underlines and no printed dot.
-        awk -v style="$scan" '
-        function put(symbol, lines) {
-            row = row " " symbol (lines ? lines : "")
-        }
-        function underline(symbol, beats,    lines) {
-            if (!beats) return
-            while (beats < 1) { beats *= 2; lines++ }
-            put(symbol, lines)
-            while (beats >= 2) { put(symbol == "r" ? "r" : "-", 0); beats-- }
-            # Validated durations have only augmentation dots left.
-            while (beats > 1) { row = row "."; beats = (beats - 1) * 2 }
-        }
-        /^[|]/ {
-            row = ++bar
-            depth = beats = 0
-            for (i = 1; i <= length($0); i++) {
-                c = substr($0,i,1)
-                if (c == "[") depth++
-                if (c == "]") depth--
-                if (c !~ /[0-7.]/) continue
-                if (c ~ /[1-7]/) c = "x"
-                if (c == "0") c = "r"
-                if (style == "angka") put(c, depth)
-                else {
-                    if (c != ".") {
-                        underline(symbol, beats)
-                        symbol = c
-                        beats = 0
-                    }
-                    beats += 1 / (2 ^ depth)
-                }
-            }
-            if (style == "jianpu") underline(symbol, beats)
-            print row
-        }
-        END { if (!bar) exit 2 }' "$tmp/draft.angka"
         exit
     fi
     usage
@@ -305,6 +260,11 @@ if (( photo )); then
     fi
     "$0" --blanks "$scan_input"
     "$0" --unison "$scan_input"
+    # A gap blocks the chart, not a comparison of the other written
+    # rows. Always use bracket depths, never infer the print style.
+    awk -v scan=photo -f "$notation" "$tmp/first.angka" > "$tmp/original.notes"
+    awk -v scan=photo -f "$notation" "$tmp/second.angka" > "$tmp/draft.notes"
+    reports+=(side=1 "$tmp/original.notes" side=2 "$tmp/draft.notes" side=0)
     # The same lyric row can land on different digits after a rest
     # moves. Conversely a hold and a skip can look exactly alike.
     # Compare the printed syllables only when both charts exist.
@@ -313,15 +273,9 @@ if (( photo )); then
         # a tie is written only on its first note but affects both bars.
         "$0" --unison "$tmp/first.angka" > "$tmp/original.arcs"
         reports+=(key_arcs=1 "$tmp/original.arcs" key_arcs=0)
-        # Compare the written beats separately from the arc reading.
-        # Use the bracket depths in both texts, not a guessed print style.
-        for part in marks rhythm syllables; do
-            args=("--$part")
-            if [[ $part == rhythm ]]; then args+=(angka); fi
-            "$0" "${args[@]}" "$tmp/first.angka" > "$tmp/original.$part"
-            "$0" "${args[@]}" "$tmp/second.angka" > "$tmp/draft.$part"
-            reports+=(part="$part" side=1 "$tmp/original.$part" side=2 "$tmp/draft.$part" side=0)
-        done
+        "$0" --syllables "$tmp/first.angka" > "$tmp/original.syllables"
+        "$0" --syllables "$tmp/second.angka" > "$tmp/draft.syllables"
+        reports+=(chart=1 "$tmp/original.syllables" chart=2 "$tmp/draft.syllables" chart=0)
     fi
 fi > "$tmp/confirm"
 shift 2
@@ -368,9 +322,13 @@ BEGIN {
     for (i = 1; i <= n; i++) unsure[list[i]] = 1
 }
 side {
-    if (part == "marks") digits[side,$1] = $0
-    if (part == "rhythm") rhythm[side,$1] = $0
-    if (part == "syllables" && NF > 1) sung[side,$1] = substr($0, length($1)+2)
+    split($0, fields, "\t")
+    digits[side,$1] = fields[2] ""
+    rhythm[side,$1] = fields[3]
+    next
+}
+chart {
+    if (NF > 1) sung[chart,$1] = substr($0, length($1)+2)
     next
 }
 margin {
@@ -421,6 +379,9 @@ original {
                 sub(/[?]$/, "", $j)
             }
         }
+        # Remaining question marks stand for missing music, not flags.
+        # A hidden digit must not disappear from either diagnostic.
+        if (index($0, "?")) missing[b] = 1
         notes[file,b] = $0
     }
     next
@@ -514,8 +475,8 @@ END {
         # No alignment across a missing bar.
         if ((1,i) in digits && bars[1] == bars[2]) {
             scanned++
-            if (digits[1,i] == digits[2,i]) pitches++
-            if (rhythm[1,i] == rhythm[2,i]) lengths++
+            if (!missing[i] && digits[1,i] == digits[2,i]) pitches++
+            if (!missing[i] && rhythm[1,i] == rhythm[2,i]) lengths++
         }
         # Never count silence or a bar with only held syllables as
         # a successful word check.
