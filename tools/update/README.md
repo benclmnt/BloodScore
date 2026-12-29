@@ -64,6 +64,10 @@ The test workspace keeps Blood 0.0.25’s experimental HTTP and TLS packages out
 
 Run `tools/test-update.sh` as a regular user on Linux x86-64. It builds two tiny local programs and uses an in-memory release source. It records the requests to verify that an extra score, insufficient write access, shared write access or an existing staging directory stops both transfers. A successful trial requests the inventory first, then the archive. The test adds a score again after staging and requires the second check to stop before the journal is written. It then moves that score to safety, switches the test programs and verifies the new installation with its own signed inventory. Other architectures exercise the unsupported-target path.
 
+Before either request, the updater tries to allocate space on the destination volume for the archive, inventory, expanded files and a copy of the current Studio executable. The previous installation already occupies its space and remains available for rollback. The probe releases its allocation before transfer, so later writes can still fail.
+
+For the low-space case, mount an empty 32 MiB tmpfs owned by the test user with mode 0700 inside the disposable Linux x86-64 container. Set `BLOODSCORE_TEST_SMALL_VOLUME` to its absolute path and run the same script. The fixture requests 64 MiB of expanded space. Expect zero requests, no staging directory and the original inventory intact. Discard the volume with the container. Without the variable this case returns early.
+
 The installation can be renamed. Keep the hidden inventory, paths and file modes intact. A restrictive extraction mask can change those modes. For a verified package extracted as a regular user in a new private folder, GNU tar’s `--same-permissions` preserves them. Both the app directory and its parent must be owned and writable by the current user and closed to other writers. A previous trial directory is left alone for recovery. The rehearsal does not enable downloads in Studio.
 
 Staging writes a completion record only after read-back. The rehearsal rebuilds the switch plan from the installed certificate and the cached signed release, with no further requests. A busy cache, a higher release serial even for the same archive, an incomplete record or a changed staged resource must leave the old version launchable. The helper repeats those checks in a separate process before allowing a switch.
@@ -76,7 +80,7 @@ The trial waits for the helper’s answer. A missing or incorrect receipt stops 
 
 The script tests a successful trial, a failed startup, a stale reply and an abrupt helper exit immediately after exchange. It removes the discovery cache before starting a fresh recovery process. Recovery checks both signed inventories and reconstructs their order by version. It refuses a changed journal identity or an extra score in the backup. Running recovery twice must keep the same choice. Both desktop and CLI probes must still load their own resource.
 
-The successful probe exits after verifying the helper’s confirmation. The desktop host still needs to connect the read-only session restore and keep the window open after confirmation. The test entry point, signing fixture and interruption controls are confined to the disposable workspace. No release ships the helper yet.
+The successful probe exits after verifying the helper’s confirmation. The Studio host continues in the same window after confirmation. That path still needs a full packaged rehearsal. The test entry point, signing fixture and interruption controls are confined to the disposable workspace. No release ships the helper yet.
 
 ## Check concurrent launches
 
