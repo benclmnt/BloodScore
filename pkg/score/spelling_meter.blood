@@ -1,26 +1,32 @@
 // SPDX-License-Identifier: MIT
 namespace ms_score
 
-/// Time in this table is written time. The same length can have quite
-/// different divisions in 3/4, 6/8 and 2+2+2/8.
+/// How the written time inside a bar or tuplet divides.
 @derive(Copy, Eq)
-enum Grouping { Simple, Compound, Additive, Tuplet, Unspecified }
+enum Grouping { Simple, Compound, Additive, Tuplet }
 
-struct BeatPattern {
+/// Known divisions in written time. The same length can have quite
+/// different ones in 3/4, 6/8 and 2+2+2/8. Edges include both ends.
+struct Beats {
     grouping: Grouping
     unit: Fraction
     edges: Vec<Fraction>
 }
 
+/// Both ends of a bar are always known. A signature such as 11/8
+/// without beat groups says nothing about the time between them.
+struct BarPattern {
+    length: Fraction
+    beats: Option<Beats>
+}
+
 /// Group sizes in denominator units. A grouping supplied by the musician
 /// takes precedence over the default for an irregular signature.
-fn BeatPattern.meter(sig: Fraction, groups: [i32] = []) -> Option<BeatPattern> {
+fn BarPattern.meter(sig: Fraction, groups: [i32] = []) -> Option<BarPattern> {
     if sig.num <= 0 || sig.num > 1024 || sig.den <= 0 || sig.den > 1024 || (sig.den & (sig.den - 1)) != 0 { return .None }
     let unit = Fraction.new(1, sig.den)
     let edges: Vec<Fraction> = [FRACTION_ZERO]
-    let grouping = Grouping.Simple
     if !groups.is_empty() {
-        grouping = .Additive
         let total: i32 = 0
         for size in groups {
             if size <= 0 || size > sig.num - total { return .None }
@@ -28,21 +34,22 @@ fn BeatPattern.meter(sig: Fraction, groups: [i32] = []) -> Option<BeatPattern> {
             edges.push(Fraction.new(total, sig.den))
         }
         if total != sig.num { return .None }
-    } else {
-        let step: i32 = if Meter.new(sig).compound { 3 } else { 1 }
-        if step == 3 { grouping = .Compound }
-        // Even without beat groups the bar still has two known ends.
-        if step == 1 && sig.num > 4 {
-            edges.push(sig)
-            return .Some(BeatPattern { grouping: .Unspecified, unit, edges })
-        }
-        let n = step
-        while n <= sig.num {
-            edges.push(Fraction.new(n, sig.den))
-            n += step
-        }
+        return .Some(BarPattern { length: sig, beats: .Some(Beats { grouping: .Additive, unit, edges }) })
     }
-    .Some(BeatPattern { grouping, unit, edges })
+    let compound = Meter.new(sig).compound
+    if !compound && sig.num > 4 { return .Some(BarPattern { length: sig, beats: .None }) }
+    let step: i32 = if compound { 3 } else { 1 }
+    let n = step
+    while n <= sig.num {
+        edges.push(Fraction.new(n, sig.den))
+        n += step
+    }
+    .Some(BarPattern { length: sig, beats: .Some(Beats { grouping: if compound { .Compound } else { .Simple }, unit, edges }) })
+}
+
+/// A tuplet counts in its own written time, whatever the bar around it.
+fn Beats.tuplet(unit: Fraction, written: Fraction) -> Beats {
+    Beats { grouping: .Tuplet, unit, edges: [FRACTION_ZERO, written] }
 }
 
 @derive(Copy, Eq)
@@ -85,7 +92,8 @@ struct Spelling {
 /// Find the first beat exposed by a new division. A tie that already
 /// lands on the beat, a subdivision within one beat and a tuplet in
 /// its own clock must never be reported as hiding that beat.
-fn Spelling.hidden_beat(plan: Spelling, pattern: BeatPattern, written: [Duration]) -> Option<u64> {
+fn Spelling.hidden_beat(plan: Spelling, pattern: BarPattern, written: [Duration]) -> Option<u64> {
+    let .Some(beats) = pattern.beats else { return .None }
     if plan.rule is .Tuplet | .BarRest { return .None }
     let old = plan.start
     let next = plan.start
@@ -98,25 +106,63 @@ fn Spelling.hidden_beat(plan: Spelling, pattern: BeatPattern, written: [Duration
             i += 1
         }
         if old == next { continue }
-        while pattern.edges[edge] < next { edge += 1 }
-        if pattern.edges[edge] == next { return .Some(edge + 1) }
+        while beats.edges[edge] < next { edge += 1 }
+        if beats.edges[edge] == next { return .Some(edge + 1) }
     }
     .None
 }
 
-priv fn BeatPattern.rule(b: BeatPattern, kind: Passage) -> Option<RhythmRule> {
-    match b.grouping {
-        .Simple => .Some(if kind is .Rest { .SimpleRest } else { .SimpleNote })
-        .Compound => .Some(if kind is .Rest { .CompoundRest } else { .CompoundNote })
-        .Additive => .Some(.Additive)
-        .Tuplet => .Some(.Tuplet)
-        .Unspecified => .None
+/// Where a rest that starts inside a beat stops first.
+@derive(Copy, Eq)
+enum RestStep {
+    /// At the end of the beat.
+    None
+    /// At the next multiple of the smallest subdivision needed.
+    Always
+    /// The same, except among whole units of a group.
+    BelowUnit
+}
+
+/// How far one value can go past the end of its beat.
+@derive(Copy, Eq)
+enum JoinReach {
+    Beat
+    /// Half a bar of four beats, from its start.
+    HalfBar
+    /// Any number of complete beats.
+    WholeBeats
+    /// Also part of the last beat, short of the middle of a bar of four,
+    /// and the middle of eighth-quarter-eighth.
+    Syncopated
+    /// Everything up to the end of the group.
+    Group
+}
+
+/// What one grouping allows a note or a rest.
+@derive(Copy)
+struct Allowed {
+    rule: RhythmRule
+    dots: i32
+    step: RestStep
+    reach: JoinReach
+}
+
+fn Grouping.allows(g: Grouping, kind: Passage) -> Allowed {
+    match (g, kind) {
+        (.Simple, .Rest) => Allowed { rule: .SimpleRest, dots: 1, step: .Always, reach: .HalfBar }
+        (.Simple, .Chord) => Allowed { rule: .SimpleNote, dots: 2, step: .None, reach: .Syncopated }
+        (.Compound, .Rest) => Allowed { rule: .CompoundRest, dots: 1, step: .Always, reach: .Beat }
+        (.Compound, .Chord) => Allowed { rule: .CompoundNote, dots: 2, step: .None, reach: .WholeBeats }
+        (.Additive, .Rest) => Allowed { rule: .Additive, dots: 1, step: .BelowUnit, reach: .Beat }
+        (.Additive, .Chord) => Allowed { rule: .Additive, dots: 2, step: .None, reach: .Beat }
+        (.Tuplet, .Rest) => Allowed { rule: .Tuplet, dots: 1, step: .None, reach: .Group }
+        (.Tuplet, .Chord) => Allowed { rule: .Tuplet, dots: 2, step: .None, reach: .Group }
     }
 }
 
 /// Across beats, one dot is enough for a simple or compound grouping.
 /// Inside a beat a second dot can save a tie. Rests need no ties.
-priv fn automatic_value(length: Fraction, dots: i32 = 1) -> Option<Duration> {
+priv fn automatic_value(length: Fraction, dots: i32) -> Option<Duration> {
     let d = Duration.exact(length) ?? return .None
     if d.dots <= dots { .Some(d) } else { .None }
 }
@@ -124,8 +170,7 @@ priv fn automatic_value(length: Fraction, dots: i32 = 1) -> Option<Duration> {
 /// Combine adjacent binary values from the short end. For seven units
 /// of silence this leaves 4 + 3, exposing the midpoint with two rests.
 /// Count backwards for a pickup into a stronger subdivision.
-priv fn Passage.values(kind: Passage, length: Fraction, pickup: bool) -> Vec<Duration> {
-    let dots: i32 = if kind is .Chord { 2 } else { 1 }
+priv fn split_values(length: Fraction, dots: i32, pickup: bool) -> Vec<Duration> {
     if automatic_value(length, dots) is .Some(d) { return [d] }
     let parts = split_duration(length, 0)
     let values: Vec<Duration> = []
@@ -147,94 +192,104 @@ priv fn Passage.values(kind: Passage, length: Fraction, pickup: bool) -> Vec<Dur
 /// The caller ends a passage at each attack, release, bar line, forced
 /// division and change of tuplet. Offset a shortened first bar from the
 /// right edge of its nominal meter before calling this function.
-fn BeatPattern.spell(b: BeatPattern, kind: Passage, start: Fraction, length: Fraction, forced: Option<ForcedValue> = .None) -> Option<Spelling> {
+fn BarPattern.spell(b: BarPattern, kind: Passage, start: Fraction, length: Fraction, forced: Option<ForcedValue> = .None) -> Option<Spelling> {
+    // Neither a measure rest nor a single sustain filling the bar
+    // depends on the positions of the beats inside it.
+    if forced.is_none() && start.is_zero() && length == b.length {
+        if kind is .Rest { return .Some(Spelling { start, rule: .BarRest, values: [Duration.new(.VMeasure, 0)] }) }
+        if automatic_value(length, 1) is .Some(value) {
+            let rule = if b.beats is .Some(beats) { beats.grouping.allows(kind).rule } else { RhythmRule.BarNote }
+            return .Some(Spelling { start, rule, values: [value] })
+        }
+    }
+    let .Some(beats) = b.beats else { return .None }
+    beats.spell(kind, start, length, forced)
+}
+
+/// The same inside one tuplet, or in a bar whose beats are known.
+fn Beats.spell(b: Beats, kind: Passage, start: Fraction, length: Fraction, forced: Option<ForcedValue> = .None) -> Option<Spelling> {
     let end = start.checked_add(length) ?? return .None
-    let bar = b.edges[b.edges.len() - 1]
-    if start < FRACTION_ZERO || length <= FRACTION_ZERO || end > bar { return .None }
+    if start < FRACTION_ZERO || length <= FRACTION_ZERO || end > b.edges[b.edges.len() - 1] { return .None }
+    let allowed = b.grouping.allows(kind)
     if forced is .Some(f) {
         if f.value.fraction() != length { return .None }
-        return .Some(Spelling { start, rule: b.rule(kind) ?? return .None, values: [f.value] })
+        return .Some(Spelling { start, rule: allowed.rule, values: [f.value] })
     }
     // Positions are already in the local written time of the tuplet
     // or meter. An onset between the smallest writable subdivisions
     // never reaches a stronger division by stepping in 1024ths.
     let grid = DurationType.V1024th.fraction().den
-    let onset = start.reduced()
-    if grid % onset.den != 0 || grid % end.reduced().den != 0 { return .None }
-    let full = onset.is_zero() && end == bar
-    // Neither a measure rest nor a single sustain filling the bar
-    // depends on the positions of the beats inside it.
-    if full && !(b.grouping is .Tuplet) {
-        if kind is .Rest {
-            return .Some(Spelling { start, rule: .BarRest, values: [Duration.new(.VMeasure, 0)] })
-        }
-        if automatic_value(bar) is .Some(value) {
-            return .Some(Spelling { start, rule: b.rule(kind) ?? .BarNote, values: [value] })
-        }
-    }
-    let rule = b.rule(kind) ?? return .None
+    let at = start.reduced()
+    if grid % at.den != 0 || grid % end.reduced().den != 0 { return .None }
     let values: Vec<Duration> = []
-    let at = onset
     while at < end {
-        let stop = rule.next_division(b, kind, at, end)
-        let part = stop.sub(at)
+        let stop = b.next_division(allowed, at, end)
         let pickup = kind is .Chord && b.subdivision(at) > b.subdivision(stop)
-        let list = kind.values(part, pickup)
-        for d in list { values.push(d); at = at.add(d.fraction()) }
+        for d in split_values(stop.sub(at), allowed.dots, pickup) {
+            values.push(d)
+            at = at.add(d.fraction())
+        }
         // Don't present a rounded value as an exact replacement.
         if at != stop { return .None }
     }
-    .Some(Spelling { start, rule, values })
+    .Some(Spelling { start, rule: allowed.rule, values })
 }
 
 /// Denominator of the coarsest subdivision containing this position.
 /// In 6/8 both interior eighths count alike, even at a quarter boundary.
-priv fn BeatPattern.subdivision(b: BeatPattern, at: Fraction) -> i32 {
+priv fn Beats.subdivision(b: Beats, at: Fraction) -> i32 {
     std.num.max(at.reduced().den, b.unit.den)
 }
 
-/// The longest permitted single group from here. The simple-meter
-/// exceptions preserve eighth-quarter-eighth and quarter-half-quarter.
-priv fn RhythmRule.next_division(rule: RhythmRule, b: BeatPattern, kind: Passage, at: Fraction, end: Fraction) -> Fraction {
+/// The end of the longest single group from here.
+priv fn Beats.next_division(b: Beats, allowed: Allowed, at: Fraction, end: Fraction) -> Fraction {
     let edge = b.edges.find { x => x > at } ?? end
+    let on_beat = b.edges.contains(at)
     // A silence ending a beat starts with the smallest subdivision
     // needed to reach the next stronger division. In compound time this
     // keeps the last two units apart but permits the first two together.
-    if kind is .Rest && !(rule is .Tuplet) && !b.edges.contains(at) {
-        // At an odd multiple of 1/n, the next 1/n advances to an
-        // even multiple. This also applies inside an additive group.
-        let den = b.subdivision(at)
-        if den > b.unit.den || !(rule is .Additive) {
-            let step = Fraction.new(1, den)
-            return at.add(step).min(edge).min(end)
-        }
+    let den = b.subdivision(at)
+    let steps = match allowed.step {
+        .None => false
+        .Always => true
+        .BelowUnit => den > b.unit.den
     }
+    // At an odd multiple of 1/n, the next 1/n advances to an
+    // even multiple. This also applies inside an additive group.
+    if steps && !on_beat { return at.add(Fraction.new(1, den)).min(edge).min(end) }
     if edge >= end { return end }
-    let bar = b.edges[b.edges.len() - 1]
-    let half = bar.div_int(2)
-    let len = end.sub(at)
-    match rule {
-        .SimpleRest => {
-            if b.edges.len() == 5 && (at.is_zero() || at == half) && at.add(half) <= end { return at.add(half) }
+    match allowed.reach {
+        .Beat => edge
+        .Group => end
+        .HalfBar => {
+            let half = b.middle() ?? return edge
+            let stop = at.add(half)
+            if (at.is_zero() || at == half) && stop <= end { stop } else { edge }
         }
-        .SimpleNote | .CompoundNote => {
-            if rule is .SimpleNote && len == b.unit && edge.sub(at) == b.unit.div_int(2) { return end }
-            if !b.edges.contains(at) { return edge }
-            if rule is .SimpleNote {
-                let crosses_middle = b.edges.len() == 5 && at < half && end > half
-                if automatic_value(len).is_some() && (!crosses_middle || b.edges.contains(end)) { return end }
-                if crosses_middle { return half }
+        .WholeBeats => if on_beat { b.whole_beats(at, end) } else { edge }
+        .Syncopated => {
+            if !on_beat {
+                let half_beat = b.unit.div_int(2)
+                return if end.sub(at) == b.unit && edge.sub(at) == half_beat { end } else { edge }
             }
-            // When a tie is needed, keep the longest group of whole
-            // beats first. A partial last beat then starts at the tie.
-            for back in 0..b.edges.len() {
-                let stop = b.edges[b.edges.len() - 1 - back]
-                if stop <= edge { break }
-                if stop <= end && automatic_value(stop.sub(at)).is_some() { return stop }
+            let one_value = automatic_value(end.sub(at), 1).is_some()
+            if b.middle() is .Some(half) && at < half && end > half {
+                return if one_value && b.edges.contains(end) { end } else { half }
             }
+            if one_value { end } else { b.whole_beats(at, end) }
         }
-        .Additive | .CompoundRest => {}
-        .Tuplet | .BarRest | .BarNote => return end
     }
-    edge
+}
+
+/// The middle of a bar of four beats, the only one that outranks a beat.
+priv fn Beats.middle(b: Beats) -> Option<Fraction> {
+    if b.edges.len() == 5 { .Some(b.edges[2]) } else { .None }
+}
+
+/// When a tie is needed, keep the longest group of whole beats first.
+/// A partial last beat then starts at the tie.
+priv fn Beats.whole_beats(b: Beats, at: Fraction, end: Fraction) -> Fraction {
+    let i = b.edges.len() - 1
+    while b.edges[i] > end || automatic_value(b.edges[i].sub(at), 1).is_none() { i -= 1 }
+    b.edges[i]
 }
