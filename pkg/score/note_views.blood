@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// One sounding note across all its printed occurrences. A NoteId from
+/// the spelling scan is meaningful only inside a single score.
+@derive(Copy, Eq)
+pub struct SourceNote { priv row: u64 }
+
+@derive(Copy, Eq)
+pub struct PrintedAttack {
+    pub score: u64
+    pub track: u64
+    pub onset: Fraction
+}
+
+@derive(Copy, Eq)
+pub enum NoteDifference {
+    /// An explicit link conflicts with the music or identifies two
+    /// different attacks on the same staff.
+    Link(PrintedAttack, PrintedAttack)
+    /// The two voices sound different even without explicit links.
+    Passage(PrintedAttack, PrintedAttack)
+}
+
+@derive(Copy)
+priv enum HeadSource {
+    Sounding(SourceNote, Fraction)
+    /// Grace notes, detached items and other heads outside bar time.
+    Local(i32)
+}
+
+/// The fields of a Head that belong to its written occurrence. Keep the
+/// two spellings, including an unset spelling, exactly as they were read.
+@derive(Copy)
+priv struct PrintedHead {
+    source: HeadSource
+    tpc1: i32
+    tpc2: i32
+    fret: i32
+    string: i32
+    head: NoteHeadGroup
+    head_type: NoteHeadType
+    harmonic: i8
+    override_bend_visibility: bool
+    accidental: ItemId
+    tie_for: ItemId
+    tie_back: ItemId
+    spanners_back: ItemId
+}
+
+priv fn printed(h: Head, source: HeadSource) -> PrintedHead {
+    PrintedHead { source, tpc1: h.tpc1, tpc2: h.tpc2, fret: h.fret, string: h.string, head: h.head,
+        head_type: h.head_type, harmonic: h.harmonic, override_bend_visibility: h.override_bend_visibility,
+        accidental: h.accidental, tie_for: h.tie_for, tie_back: h.tie_back, spanners_back: h.spanners_back }
+}
+
+/// Read-only conversion of the note arenas. The other arenas (including
+/// written rhythms, item order, property lists, playback and file IDs)
+/// stay in their original coordinates. No editor or writer uses this yet.
+pub struct NoteViews {
+    priv notes: Vec<Attack> = []
+    priv heads: Vec<Vec<PrintedHead>> = []
+    pub differences: Vec<NoteDifference> = []
+}
+
+pub fn NoteViews.count(v: NoteViews) -> u64 { v.notes.len() }
+
+pub fn NoteViews.anchor(v: NoteViews, score: u64, head_row: u64) -> Option<(SourceNote, Fraction)> {
+    if v.heads[score][head_row].source is .Sounding(id, offset) { .Some((id, offset)) } else { .None }
+}
+
+pub fn NoteViews.expand(v: NoteViews, score: u64) -> Vec<Head> {
+    let out: Vec<Head> = std.Vec.with_capacity(v.heads[score].len())
+    for h in v.heads[score] {
+        let pitch = match h.source {
+            .Sounding(id, _) => v.notes[id.row].note.pitch
+            .Local(p) => p
+        }
+        out.push(Head { pitch, tpc1: h.tpc1, tpc2: h.tpc2, fret: h.fret, string: h.string, head: h.head,
+            head_type: h.head_type, harmonic: h.harmonic, override_bend_visibility: h.override_bend_visibility,
+            accidental: h.accidental, tie_for: h.tie_for, tie_back: h.tie_back, spanners_back: h.spanners_back })
+    }
+    move out
+}
+
+// Resolve each displayed track once. Standard and tab can be two
+// occurrences in the same score. An unmapped voice has no fallback.
+priv fn Doc.source_tracks(d: Doc) -> Vec<Vec<Option<u64>>> {
+    let tracks: Vec<Vec<Option<u64>>> = [std.Vec.filled(s.ntracks(), .None) for s in d.scores]
+    if tracks.is_empty() { return move tracks }
+    let first: Map<u32, u64> = Map.new()
+    for i in 0..d.scores[0].staves.len() {
+        let link = d.scores[0].staves[i].link
+        if link != 0 && !first.contains(link) { first.insert(link, i) }
+        let staff = first.lookup(link) ?? i
+        for voice in 0..VOICES { tracks[0][i * VOICES + voice] = .Some(staff * VOICES + voice) }
+    }
+    for e in d.excerpts {
+        // A second occurrence can keep a local staff number that
+        // names an unrelated instrument in the master (e.g. linked tab).
+        let part: view Score = d.scores[e.score]
+        for i in 0..part.staves.len() {
+            let .Some(staff) = first.lookup(part.staves[i].link) else { continue }
+            let voices = part.staves[i].voice_sources()
+            for slot in 0..VOICES {
+                let .Some(voice) = voices[slot] else { break }
+                tracks[e.score][i * VOICES + slot] = .Some(staff * VOICES + voice)
+            }
+        }
+    }
+    move tracks
+}
+
+@derive(Copy)
+priv struct Attack {
+    score: u64
+    line: Option<u64>
+    note: Note
+}
+
+priv fn Attack.place(a: Attack) -> PrintedAttack {
+    PrintedAttack { score: a.score, track: a.note.voice, onset: a.note.onset }
+}
+
+// A tie chain may be linked at its attack in one part and at a later
+// head in another. Join the whole component before assigning source IDs.
+priv struct Joining {
+    attacks: Vec<Attack> = []
+    parent: Vec<u64> = []
+    links: Map<u32, (u64, Fraction)> = Map.new()
+    differences: Vec<NoteDifference> = []
+}
+
+priv fn Joining.root(mut j: Joining, row: u64) -> u64 {
+    let i = row
+    while j.parent[i] != i {
+        let next = j.parent[j.parent[i]]
+        j.parent[i] = next
+        i = next
+    }
+    i
+}
+
+priv fn Joining.connect(mut j: Joining, link: u32, row: u64, offset: Fraction) {
+    let .Some((other, at)) = j.links.lookup(link) else {
+        j.links.insert(link, (row, offset))
+        return
+    }
+    let a = j.attacks[other]
+    let b = j.attacks[row]
+    if at != offset || a.line.is_none() || a.line != b.line || a.note.pitch != b.note.pitch
+        || a.note.onset != b.note.onset || a.note.length != b.note.length {
+        j.differences.push(.Link(a.place(), b.place()))
+        return
+    }
+    let x = j.root(other)
+    let y = j.root(row)
+    j.parent[std.num.max(x, y)] = std.num.min(x, y)
+}
+
+priv fn Joining.sources(mut j: Joining, mut notes: Vec<Attack>) -> Vec<SourceNote> {
+    // A bad group can connect two unisons indirectly. Keep every
+    // occurrence independent in that case, regardless of encounter order.
+    let seen: Map<(u64, u64, u64), u64> = Map.new()
+    let ambiguous: Set<u64> = Set.new()
+    for i in 0..j.attacks.len() {
+        let root = j.root(i)
+        let p = j.attacks[i].place()
+        let key = (root, p.score, p.track)
+        if seen.lookup(key) is .Some(other) {
+            let _ = ambiguous.insert(root)
+            j.differences.push(.Link(j.attacks[other].place(), p))
+        } else { seen.insert(key, i) }
+    }
+    let ids: Vec<SourceNote> = std.Vec.with_capacity(j.attacks.len())
+    for i in 0..j.attacks.len() {
+        let root = j.parent[i]
+        if root != i && !ambiguous.contains(root) {
+            let id = ids[root]
+            ids.push(id)
+        } else {
+            ids.push(SourceNote { row: notes.len() })
+            notes.push(j.attacks[i])
+        }
+    }
+    move ids
+}
+
+// Compare the multiset of attacks at each onset, including unisons.
+// This may flag a passage for review. It can never establish a link.
+priv struct SoundingVoice {
+    sounds: Vec<(Fraction, i32, Fraction)> = []
+}
+
+priv fn NoteTable.voices(t: NoteTable, count: u64) -> Vec<SoundingVoice> {
+    let voices = [SoundingVoice {} for _ in 0..count]
+    for n in t.notes { voices[n.voice].sounds.push((n.onset, n.pitch, n.length)) }
+    for voice in mut voices { voice.sounds.sort() }
+    move voices
+}
+
+priv fn SoundingVoice.until(v: SoundingVoice, start: u64, at: Fraction) -> u64 {
+    let end = start
+    while end < v.sounds.len() && v.sounds[end].0 == at { end += 1 }
+    end
+}
+
+priv fn NoteViews.compare(mut v: NoteViews, master: SoundingVoice, part: SoundingVoice, line: u64, score: u64, track: u64) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < master.sounds.len() || j < part.sounds.len() {
+        let at = if j == part.sounds.len() || i < master.sounds.len() && master.sounds[i].0 < part.sounds[j].0 {
+            master.sounds[i].0
+        } else { part.sounds[j].0 }
+        let end = master.until(i, at)
+        let next = part.until(j, at)
+        if master.sounds[i..end] != part.sounds[j..next] {
+            v.differences.push(.Passage(PrintedAttack { score: 0, track: line, onset: at }, PrintedAttack { score, track, onset: at }))
+        }
+        i = end
+        j = next
+    }
+}
+
+pub fn Doc.note_views(d: Doc) -> NoteViews {
+    let tracks = d.source_tracks()
+    let j = Joining {}
+    let scans: Vec<NoteTable> = []
+    for score in 0..d.scores.len() {
+        let s: view Score = d.scores[score]
+        let t = NoteTable.read(s)
+        let base = j.attacks.len()
+        for n in t.notes {
+            j.parent.push(j.attacks.len())
+            j.attacks.push(Attack { score, line: tracks[score][n.voice], note: n })
+        }
+        for item in s.items {
+            if item.kind != .Note || item.link == 0 || item.flags & REMOVED != 0 { continue }
+            let .Some(a) = t.anchors[item.data.to_u64()] else { continue }
+            j.connect(item.link, base + a.id.row, a.offset)
+        }
+        scans.push(move t)
+    }
+    let v = NoteViews {}
+    let ids = j.sources(mut v.notes)
+    v.differences = std.mem.take(mut j.differences)
+    let voices = [scans[i].voices(tracks[i].len()) for i in 0..scans.len()]
+    let base: u64 = 0
+    for score in 0..scans.len() {
+        for track in 0..tracks[score].len() {
+            let .Some(line) = tracks[score][track] else { continue }
+            if score != 0 || line != track { v.compare(voices[0][line], voices[score][track], line, score, track) }
+        }
+        let t: view NoteTable = scans[score]
+        let heads: Vec<PrintedHead> = std.Vec.with_capacity(t.anchors.len())
+        for row in 0..t.anchors.len() {
+            let h = d.scores[score].notes[row]
+            let source: HeadSource = match t.anchors[row] {
+                .Some(a) => .Sounding(ids[base + a.id.row], a.offset)
+                .None => .Local(h.pitch)
+            }
+            heads.push(printed(h, source))
+        }
+        v.heads.push(move heads)
+        base += t.notes.len()
+    }
+    move v
+}
