@@ -77,3 +77,9 @@ The trial waits for the helper’s answer. A missing or incorrect receipt stops 
 The script tests a successful trial, a failed startup, a stale reply and an abrupt helper exit immediately after exchange. It removes the discovery cache before starting a fresh recovery process. Recovery checks both signed inventories and reconstructs their order by version. It refuses a changed journal identity or an extra score in the backup. Running recovery twice must keep the same choice. Both desktop and CLI probes must still load their own resource.
 
 The successful probe exits after verifying the helper’s confirmation. Studio will need to restore scores read-only before replying and keep the window open after confirmation. The test entry point, signing fixture and interruption controls are confined to the disposable workspace. No release ships the helper yet.
+
+## Check concurrent launches
+
+For a Linux tarball with an installation certificate, Studio and the CLI take shared locks on the app directory before using its resources. The locks need no new files and follow the directory if the installation is renamed. After locking, each process checks the running executable against its path in that folder. The helper needs exclusive locks on both directories before it can switch or recover. Studio can prepare the handoff while it is running. The helper must wait for Studio to exit before taking over. A second active process defers the switch.
+
+The isolated test keeps a desktop probe and a CLI probe running together before staging. It also checks that a switch cannot proceed with a user of either directory and that neither directory admits an ordinary launch during exchange. After confirmation, the trial takes its own shared lock and checks the durable decision again before continuing. The shipped apps have no live installation path yet.

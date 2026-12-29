@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: MIT
+/// The tarball has no fixed installation name. Lock the directories
+/// themselves so a renamed installation and all its aliases still agree.
+namespace update
+
+fn lock_directory(path: str, how: std.os.FlockMode) -> std.os.Fd
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.lock(fd, how) catch { e => {
+        if e.kind == .WouldBlock { fail Problem.InUse }
+        fail e
+    } }
+    let pinned = std.sys.Fs.stat_fd(fd)?
+    if pinned.kind != .Dir || std.sys.Fs.lstat(path)?.file_id() != pinned.file_id() { fail .UnexpectedTree }
+    move fd
+}
+
+linear struct Reservation {
+    state: std.sys.Fs.Lock
+    trees: Vec<std.os.Fd>
+}
+
+fn Reservation.release(move r: Reservation) needs { std.sys.Fs } {
+    let Reservation { state, trees } = move r
+    trees.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+    state.release()
+}
+
+/// Keep both locks through the decision. They follow the trees across
+/// the exchange, even if a second launch starts from the rollback copy.
+fn Switch.reserve(t: Switch) -> Reservation needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let state = t.reserve_state()?
+    let r = Reservation { state: move state, trees: Vec.new_linear<std.os.Fd>() }
+    errdefer r.release()
+    if t.storage is .Tarball {
+        for slot in [Choice.Previous, .Candidate] {
+            let fd = lock_directory(t.location(slot), .ExclusiveNonBlocking)?
+            r.trees.push_linear(move fd)
+        }
+    }
+    move r
+}
+
+/// Unpackaged programs and notice-only installations have no transaction
+/// to exclude. A certified Linux installation needs no writable sentinel.
+pub linear struct Running {
+    priv directory: Option<std.os.Fd>
+}
+
+pub fn Running.release(move r: Running) needs { std.sys.Fs } {
+    let Running { directory } = move r
+    if move directory is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+fn program_lock(home: str, program: str, how: std.os.FlockMode) -> Running
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let fd = lock_directory(home, how)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    // The helper may have exchanged the directories between exec and open.
+    let file = std.path.join(std.path.join(home, "bin"), program)
+    let image = std.sys.Fs.open("/proc/self/exe", .Read)?
+    defer std.sys.Fs.close_quiet(move image)
+    if std.sys.Fs.lstat(file)?.file_id() != std.sys.Fs.stat_fd(image)?.file_id() { fail .BadSelection }
+    Running { directory: .Some(move fd) }
+}
+
+pub fn running() -> Running needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    acquire_installation() catch {
+        Problem.InUse => {
+            std.sys.Stdio.eprintln("BloodScore is updating. Please try again in a moment.")
+            fail .InUse
+        }
+        _ => {
+            std.sys.Stdio.eprintln("BloodScore could not open this installation. Please reopen it from its original folder.")
+            fail .BadSelection
+        }
+    }
+}
+
+priv fn acquire_installation() -> Running needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    if !(std.os.target() is .Linux) { return Running { directory: .None } }
+    let path = std.sys.Fs.read_link("/proc/self/exe")?
+    if !path.ends_with("/bin/bscore") && !path.ends_with("/bin/bloodscore") { return Running { directory: .None } }
+    let bin = std.path.parent(path) ?? fail Problem.BadSelection
+    let home = std.path.parent(bin) ?? fail Problem.BadSelection
+    if !std.sys.Fs.exists(std.path.join(home, INSTALL_FILE))? { return Running { directory: .None } }
+    let program = std.path.file_name(path) ?? fail Problem.BadSelection
+    program_lock(home, program, .SharedNonBlocking)?
+}
