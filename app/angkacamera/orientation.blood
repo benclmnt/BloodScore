@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+namespace angkacamera
+
+// The image decoder returns stored pixels. Keep the display transform
+// with the raster, so two shots can have different phone orientations.
+// Only map the selected pixels, not another copy of the full photograph.
+@derive(Copy)
+priv struct Orientation {
+    transpose: bool = false
+    reverse_x: bool = false
+    reverse_y: bool = false
+}
+
+priv struct Photo {
+    raster: image.Image
+    pose: Orientation = Orientation {}
+}
+
+priv fn display_size(p: Photo) -> (u64, u64) {
+    let w = p.raster.w.to_u64()
+    let h = p.raster.h.to_u64()
+    if p.pose.transpose { (h, w) } else { (w, h) }
+}
+
+priv fn source_index(p: Photo, x: u64, y: u64) -> u64 {
+    let (w, h) = display_size(p)
+    let col = if p.pose.reverse_x { w - 1 - x } else { x }
+    let row = if p.pose.reverse_y { h - 1 - y } else { y }
+    if p.pose.transpose { col * p.raster.w.to_u64() + row } else { row * p.raster.w.to_u64() + col }
+}
+
+// Read only the primary TIFF directory in the Exif APP1 segment. Do not
+// use thumbnail orientation or search for tag bytes in compressed data.
+priv fn exif_orientation(data: [u8]) -> Orientation {
+    if data.len() < 8 { return Orientation {} }
+    let little = data[0..4] == b"II\x2a\x00"
+    if !little && data[0..4] != b"MM\x00\x2a" { return Orientation {} }
+    let offset = if little { std.bytes.load_u32_le(data, 4) } else { std.bytes.load_u32_be(data, 4) }
+    let at = offset.to_u64()
+    if at < 8 || at + 2 > data.len() { return Orientation {} }
+    let n = if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) }
+    if at + 2 + n.to_u64() * 12 > data.len() { return Orientation {} }
+    for i in 0..n.to_u64() {
+        let entry = at + 2 + i * 12
+        let header = data[entry..entry + 8]
+        // Orientation (0112), SHORT, count 1: value stored inline.
+        if little && header != b"\x12\x01\x03\x00\x01\x00\x00\x00" { continue }
+        if !little && header != b"\x01\x12\x00\x03\x00\x00\x00\x01" { continue }
+        let tag = if little { std.bytes.load_u16_le(data, entry + 8) } else { std.bytes.load_u16_be(data, entry + 8) }
+        return Orientation {
+            transpose: tag >= 5 && tag <= 8
+            reverse_x: tag == 2 || tag == 3 || tag == 6 || tag == 7
+            reverse_y: tag == 3 || tag == 4 || tag == 7 || tag == 8
+        }
+    }
+    Orientation {}
+}
+
+priv fn jpeg_orientation(file: [u8]) -> Orientation {
+    let r = std.bytes.Reader.new(file)
+    if r.u16_be() != .Some(0xffd8) { return Orientation {} }
+    while r.u8() == .Some(0xff) {
+        while r.peek_u8() == .Some(0xff) { let _ = r.u8() }
+        let marker = r.u8() ?? break
+        if marker == 0xda || marker == 0xd9 { break }
+        if marker == 1 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        let size = r.u16_be() ?? break
+        if size < 2 { break }
+        let segment = r.take(size.to_u64() - 2) ?? break
+        if marker == 0xe1 && segment.len() >= 6 && segment[0..6] == b"Exif\x00\x00" {
+            return exif_orientation(segment[6..segment.len()])
+        }
+    }
+    Orientation {}
+}
+
+test "phone orientation maps all four displayed corners to the stored pixels" {
+    // Raster: 0 1 2 / 3 4 5. Read corners TL, TR, BL, BR. Include an
+    // unrelated APP1 before Exif, and a fill byte before its marker.
+    let corners: [[u64; 4]; 8] = [
+        [0, 2, 3, 5], [2, 0, 5, 3], [5, 3, 2, 0], [3, 5, 0, 2],
+        [0, 3, 2, 5], [3, 0, 5, 2], [5, 2, 3, 0], [2, 5, 0, 3]
+    ]
+    for i in 0..8 {
+        let file = std.bytes.Bytes.new()
+        file.push_bytes(b"\xff\xd8\xff\xe1\x00\x05xmp\xff\xff\xe1\x00\x22Exif\x00\x00II\x2a\x00")
+        file.push_u32_le(8)
+        file.push_u16_le(1)
+        file.push_u16_le(0x112)
+        file.push_u16_le(3)
+        file.push_u32_le(1)
+        file.push_u32_le(i.to_u32() + 1)
+        file.push_u32_le(0)
+        let photo = Photo { raster: image.Image { w: 3, h: 2, pixels: Vec.filled(24, 0) }, pose: jpeg_orientation(file.view_of()) }
+        let (w, h) = display_size(photo)
+        assert w == (if i < 4 { 3 } else { 2 }) && w * h == 6
+        for j in 0..4 {
+            assert source_index(photo, (j % 2) * (w - 1), (j / 2) * (h - 1)) == corners[i][j]
+        }
+    }
+}
+
+test "phone retake uses its own orientation for the crop and its bounds" {
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"\xff\xd8\xff\xe0\x00\x04ab\xff\xe1\x00\x30Exif\x00\x00MM\x00\x2a")
+    file.push_u32_be(10)
+    file.push_u16_be(0)
+    file.push_u16_be(2)
+    file.push_bytes(b"\x01\x00\x00\x03\x00\x00\x00\x01\x00\x28\x00\x00")
+    file.push_u16_be(0x112)
+    file.push_u16_be(3)
+    file.push_u32_be(1)
+    file.push_u16_be(6)
+    file.push_u16_be(0)
+    file.push_u32_be(0)
+    let original = image.Image { w: 56, h: 40, pixels: Vec.filled(56 * 40 * 4, 255) }
+    let retake = image.Image { w: 40, h: 56, pixels: Vec.filled(56 * 40 * 4, 255) }
+    original.pixels[0] = 11
+    retake.pixels[4 * 55 * 40] = 22
+    retake.pixels[4 * 39] = 33
+    let photos: Vec<Photo> = [Photo { raster: move original }, Photo { raster: move retake, pose: jpeg_orientation(file.view_of()) }]
+    let .Some(sheet) = compare_marks(photos, ["28,20", "28,20"]) else { assert false; return }
+    assert sheet.pixels[0] == 11 && sheet.pixels[4 * 344] == 22
+    assert sheet.pixels[4 * (680 * 240 - 1)] == 33
+    assert compare_marks(photos, ["28,20", "29,20"]).is_none()
+    let bytes = file.view_of()
+    for end in 0..bytes.len() { assert !jpeg_orientation(bytes[0..end]).transpose }
+    file.put_u32_be(22, 0xffffffff)
+    assert !jpeg_orientation(file.view_of()).transpose
+}

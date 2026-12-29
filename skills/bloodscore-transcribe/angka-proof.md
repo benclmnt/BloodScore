@@ -23,7 +23,7 @@ Check the alteration on **each** copy of a digit. In `.angka` a stroke changes o
 
 ### Comparing small marks
 
-To see several marks from **one photo** at the same scale, choose their centers in pixels from the top left of the original image. From the repository root, for example:
+To see several marks from **one photo** at the same scale, choose their centers in pixels from the top left of the full-resolution image. For a phone JPEG, use the page as displayed with its EXIF orientation, not the sideways stored pixels. If you rotate or straighten the page yourself, save that view as a separate PNG and take the coordinates from that file. From the repository root, for example:
 
 ```sh
 blood build --frozen angkacamera.main -o out/angkacamera
