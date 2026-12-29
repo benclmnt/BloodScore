@@ -335,7 +335,7 @@ priv fn read_bar(text: str, line: u64, scale: Option<ms_score.NumberedScale>, be
 
 // A hold can follow a syllable across rests and tied continuations, but
 // never across a skipped attack or a missing row with attacks.
-priv fn can_hold(previous: [Bar], verse: u64, resumed: bool) -> bool {
+priv fn can_hold(previous: [Bar], verse: u64, at_start: bool) -> bool {
     let i = previous.len()
     while i > 0 {
         i -= 1
@@ -346,7 +346,9 @@ priv fn can_hold(previous: [Bar], verse: u64, resumed: bool) -> bool {
             // Only a tie over the sole attack could leave no skipped
             // notes. Consult the evidence from all the written verses.
             if b.slurred.len() == 1 && b.attacks is .PossibleTie(evidence) {
-                return if evidence is .Some(e) { e.tied } else { true }
+                // The tie could carry a syllable across the bar, but
+                // it cannot supply one after a confirmed skip.
+                return at_start && (if evidence is .Some(e) { e.tied } else { true })
             }
             return false
         }
@@ -355,8 +357,7 @@ priv fn can_hold(previous: [Bar], verse: u64, resumed: bool) -> bool {
         if row.is_empty() { return true }
         return !(row[row.len() - 1].slot is .Skip)
     }
-    // A syllable may have started before the first legible row.
-    resumed
+    at_start
 }
 
 // Check each endpoint as it is read. A marked gap stands for just one
@@ -403,8 +404,8 @@ priv fn BeatReader.check_arcs(mut r: BeatReader, point: Endpoint, mut t: Tone, m
 
 // Check the written words even when we can't count attacks. Never
 // infer a hold across a gap or use this reading to build a score.
-priv fn draft_words(row: str, line: u64, first: u64, bar: u64, verse: u64) -> Vec<ms_text.Syllable> fails { Problem } {
-    ms_text.draft_lyrics(row[first..], line, first) catch { e =>
+priv fn draft_words(row: str, line: u64, first: u64, bar: u64, verse: u64, hold: bool) -> Vec<ms_text.Syllable> fails { Problem } {
+    ms_text.draft_lyrics(row[first..], line, first, hold) catch { e =>
         fail problem(line, e.column, "bar $bar, verse $verse: ${e.message}")
     }
 }
@@ -413,9 +414,9 @@ priv fn draft_words(row: str, line: u64, first: u64, bar: u64, verse: u64) -> Ve
 // For each reading accept the same two row lengths as slots(), without
 // expanding any words or inferring a hold across the gap.
 priv fn check_after_gap(row: str, line: u64, first: u64, bar: u64, verse: u64, slurred: [bool],
-                        previous: Option<TieEvidence>) -> (Attacks, Vec<ms_text.Syllable>) fails { Problem } {
+                        previous: Option<TieEvidence>, hold: bool) -> (Attacks, Vec<ms_text.Syllable>) fails { Problem } {
     let label = "bar $bar, verse $verse"
-    let words = draft_words(row, line, first, bar, verse)?
+    let words = draft_words(row, line, first, bar, verse, hold)?
     let n = words.len()
     let count = slurred.len()
     let tied_groups = group_count(slurred[1..])
@@ -446,6 +447,7 @@ priv struct VerseLine {
     verse: u64
     first: u64
     uncertain: bool
+    hold_at_start: bool
 }
 
 priv fn VerseLine.check(v: VerseLine, mut bars: Vec<Bar>, mut issues: Vec<Problem>) {
@@ -453,16 +455,19 @@ priv fn VerseLine.check(v: VerseLine, mut bars: Vec<Bar>, mut issues: Vec<Proble
     let verse = v.verse
     let count = bars[i].slurred.len()
     let words: Vec<ms_text.Syllable> = []
+    let hold = can_hold(bars[0..i], verse - 1, v.hold_at_start)
     if bars[i].attacks is .PossibleTie(previous) {
-        match try check_after_gap(v.row, v.line, v.first, v.number, verse, bars[i].slurred, previous) {
+        match try check_after_gap(v.row, v.line, v.first, v.number, verse, bars[i].slurred, previous, hold) {
             .Ok((next, row)) => if !v.uncertain {
                 bars[i].attacks = next
+                // With no syllable to carry, a confirmed empty row is
+                // silent just like an omitted one, not an invalid row.
+                if !hold && row.is_empty() { return }
                 words = move row
             }
             .Err(e) => issues.push(move e)
         }
     } else {
-        let hold = can_hold(bars[0..i], verse - 1, v.number > i + 1)
         words = slots(v.row, v.line, v.first, v.number, verse, [count], bars[i].slurred, hold) catch { e => {
             issues.push(move e)
             []
@@ -522,6 +527,9 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
     let fine_line: u64 = 0
     let returned = false
     let pending = Pending {}
+    // A missing beat obscures the alignment but not a written final
+    // skip. Keep that evidence per verse until the next damaged bar.
+    let gap_skips: Set<u64> = Set.new()
     let waiting: Vec<VerseLine> = []
     errdefer { check_waiting(mut waiting, mut h.bars, mut issues) }
     let number: u64 = 0
@@ -601,6 +609,7 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
                 check_waiting(mut waiting, mut h.bars, mut issues)
             }
             let .Some(bar) = read else {
+                gap_skips = Set.new()
                 h.bars.clear()
                 continue
             }
@@ -629,11 +638,17 @@ priv fn read_rows(text: str, mut issues: Vec<Problem>) -> Hymn fails { Problem }
             }
             last_verse = verse
             if h.bars.is_empty() || h.bars[h.bars.len() - 1].attacks is .Disputed {
-                if (try draft_words(row, line, at + 2, number, verse)) is .Err(e) { issues.push(move e) }
+                match try draft_words(row, line, at + 2, number, verse, true) {
+                    .Err(e) => issues.push(move e)
+                    .Ok(words) => if h.bars.is_empty() && !uncertain && !words.is_empty() && words[words.len()-1].slot is .Skip {
+                        let _ = gap_skips.insert(verse)
+                    }
+                }
                 continue
             }
             let i = h.bars.len() - 1
-            let v = VerseLine { row: std.mem.take(mut row), line, number, index: i, verse, first: at + 2, uncertain }
+            let hold_at_start = number > i + 1 && !gap_skips.contains(verse)
+            let v = VerseLine { row: std.mem.take(mut row), line, number, index: i, verse, first: at + 2, uncertain, hold_at_start }
             if pending.slur is .Unknown { waiting.push(move v) }
             else { v.check(mut h.bars, mut issues) }
         } else if row.starts_with("V ") && number > 0 && !refrain {
@@ -832,6 +847,25 @@ test "angka checks both possible counts after a gap and keeps the final skip" {
                                      (5, 11, 5, "bar 3, verse 3: 4 sung notes, 3 slots")] {
         let e = errors.issues[i]
         assert e.line == line && e.column == column && e.message.starts_with(reason)
+    }
+}
+
+test "angka an unreadable beat preserves each confirmed final skip on its lyric rows" {
+    for (bar, bridge) in [("? 2 3", "| 0 0 0 |\n"), ("1 2 ?", ""), ("1 2 ?", "| 3 . . |\nw1: |\n"), ("1 2 ?", "| 3 . . |\n")] {
+        let start = "do = c\n3/4\n| $bar |\nw1: Pa-gi * |\nw2: * Pa-gi\nw3?: Pa-gi *\nw4: Pa-gi \\*\n"
+        let end = "| 4 5 6 |\nw1: _ Ha-lo\nw2: _ Ha-lo\nw3: _ Ha-lo\nw4: _ Ha-lo\n"
+        let .Err(errors) = try parse("$start$bridge$end") else { return assert false }
+        assert errors.issues.len() == 3
+        assert errors.issues[0].line == 3 && errors.issues[1].line == 6
+        assert errors.issues[2].column == 5 && errors.issues[2].message.contains("verse 1: put _ after")
+    }
+}
+
+test "angka a new syllable or a second gap supersedes an earlier final skip" {
+    let start = "do = c\n2/4\n| ? 2 |\nw1: La *\n"
+    for (bridge, count) in [("| 3 4 |\nw1: Pa-gi\n", 1u64), ("| ? |\n", 2), ("| ? |\nw1?: La *\n", 3)] {
+        let .Err(errors) = try parse("$start$bridge| 4 5 |\nw1: _ Ti\n") else { return assert false }
+        assert errors.issues.len() == count
     }
 }
 
