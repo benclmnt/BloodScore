@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 """Exercise real CLI destinations in disposable copies of scores and projects."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -24,8 +25,9 @@ def tree(root):
     return result
 
 
-# Failure.NotSupported, OutFileOpen and MeiExport as process exit statuses.
+# Failure.NotSupported, InFileLoad, OutFileOpen and MeiExport as process exit statuses.
 PARTS_REFUSED = 4
+INPUT_REFUSED = 1320 % 256
 OUTPUT_REFUSED = 1330 % 256
 MEI_REFUSED = 1333 % 256
 
@@ -172,8 +174,32 @@ def mei_export(binary, root, source, reason):
         raise ValueError(f"MEI changed percussion or noteheads {expected} -> {actual}")
 
 
+def mnx_bar(events, **part):
+    sequences = [{"content": [event]} for event in events]
+    return {"mnx": {"version": 4}, "global": {"measures": [{"time": {"count": 4, "unit": 4}}]},
+            "parts": [{"id": "P1", "measures": [{"sequences": sequences}], **part}]}
+
+
+def mnx_overflow(binary, root, silent):
+    events = [{"duration": {"base": "whole"}, "notes": [{"pitch": {"step": step, "octave": 4}}]}
+              for step in "CDEFG"]
+    if silent:
+        events[1] = {"type": "space", "duration": [1, 1]}
+    song, output = root / "voices.mnx", root / "out.mscx"
+    # Protect the four-voice edition against a refused fifth voice.
+    song.write_text(json.dumps(mnx_bar(events[:4])))
+    check(binary, root, ["-o", output, song], 0, root, output)
+    last = ET.parse(output).findall("./Score/Staff/Measure/voice")
+    if len(last) != 4 or last[3].findtext("Chord/Note/pitch") != "65":
+        raise ValueError("expected F in voice four")
+    song.write_text(json.dumps(mnx_bar(events)))
+    check(binary, root, ["-o", output, song], INPUT_REFUSED, root)
+
+
 def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
+    if case in ("mnx-five", "mnx-silent"):
+        return mnx_overflow(binary, root, case == "mnx-silent")
     if case in ("in-place", "in-place-test", "archive"):
         return inline_parts(binary, fixtures / "linked-ties-parts.mscx", root, case)
     name = case.removesuffix("-test")
@@ -228,7 +254,7 @@ def main():
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", *cuts, *mei):
+                 "in-place", "in-place-test", "archive", *cuts, *mei, "mnx-five", "mnx-silent"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
