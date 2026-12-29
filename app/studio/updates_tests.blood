@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT
+/// A headless Studio host. Deliberately separate scheduling from running
+/// requests so playback and late replies can be interleaved deterministically.
+namespace studio
+
+priv fn update_cycle(mut s: App, mut c: update.Client, now: u64) -> update.Action needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, update.Problem } {
+    if std.mem.replace(mut s.updates, .None) is .Some(u) {
+        let commands = std.mem.take(mut u.commands)
+        s.updates = .Some(move u)
+        for cmd in move commands {
+            let effect = c.send(move cmd)?
+            if effect is .Cancel(_) {
+                s.update_reply(c.settings()?, .Quiet)
+                return effect
+            }
+        }
+    }
+    let (action, news) = c.poll(s.update_work(), now)?
+    s.update_reply(c.settings()?, move news)
+    action
+}
+
+priv fn update_draw(s: App, mut v: ui.View<Msg>) { draw(s, Sheets {}, mut v) }
+
+priv fn update_input(mut s: App, move m: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.on(move m)
+    cmds
+}
+
+test "Studio updates are absent without a host including from Help and shortcuts" {
+    let s = App {}
+    let action = studio.tables.action_ix(UPDATE_ACTION)
+    assert action != studio.tables.NO_ACTION && !s.enabled(action)
+    assert !menu_rows(s.bindings, false).contains("Check for updates")
+    assert !PrefsForm {}.listed(false).contains(action)
+    s.act(action)
+    assert s.updates.is_none() && s.jobs.is_empty()
+}
+
+test "Studio updates ask first, wait for playback, then show only signed notes and a browser action" {
+    let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, update.Recorded(log) } {
+        let dir = std.r#test.TempDir.with_prefix("notices")?
+        defer dir.close_quiet()
+        let key = std.crypto.ed25519_public([51u8; 32])
+        let c = update.Client.new(dir.path(), key, VERSION)?
+        let s = App {}
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<Msg>(WINDOW_NODES, 860.0, 640.0)
+        scene.prefer(.Instant)
+        let glyphs = ui.OutlineText {}
+        assert update_cycle(mut s, mut c, 1)? is .Wait
+        assert s.updates is .Some(u) && u.sheet is .First(true)
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, glyphs, update_draw)
+        s.on(.Updates { msg: .Toggle })
+        s.on(.Updates { msg: .Confirm })
+        assert update_cycle(mut s, mut c, 2)? is .Wait
+        assert c.settings()?.daily == .Some(false)
+        let action = studio.tables.action_ix(UPDATE_ACTION)
+        assert s.enabled(action) && menu_rows(s.bindings, true).contains("Check for updates…")
+        assert PrefsForm {}.listed(true).contains(action)
+        s.play.playing = true
+        s.act(action)
+        assert update_cycle(mut s, mut c, 3)? is .Wait
+        assert s.updates is .Some(u) && u.news is .Waiting
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, glyphs, update_draw)
+        assert Result.ok(log.try_recv()).is_none()
+        s.play.playing = false
+        let .Start(check) = update_cycle(mut s, mut c, 4)? else { assert false; return }
+        let reply = c.finish(check.run(), 5)?
+        s.update_reply(c.settings()?, move reply)
+        assert s.updates is .Some(u) && u.sheet is .Details && u.news is .Available(n) && n.changes == ["Parts open faster."]
+        scene.invalidate()
+        let _ = scene.step_with(s, mut sh, glyphs, update_draw)
+        scene.input_with(mut s, .Key { key: .Escape, mods: ui.Mods {} }, update_draw, update_input)
+        assert s.updates is .Some(u) && !u.open() && u.news is .Quiet
+        assert s.jobs.is_empty()
+        s.act(action)
+        let .Start(again) = update_cycle(mut s, mut c, 6)? else { assert false; return }
+        let second = c.finish(again.run(), 7)?
+        s.update_reply(c.settings()?, move second)
+        s.on(.Updates { msg: .Downloads })
+        assert s.jobs.len() == 1 && s.jobs[0] is .Url { url } && url == "https://github.com/benclmnt/BloodScore/releases/tag/v0.1.10"
+        assert !s.quit && !s.quitting
+    }
+}
+
+test "Studio updates stay quiet while saving, during recovery and on quit" {
+    let s = App {}
+    assert s.update_work() is .Idle
+    s.show_welcome = true
+    assert s.update_work() is .Busy
+    s.show_welcome = false
+    s.recovering.push(1)
+    assert s.update_work() is .Busy
+    s.recovering.clear()
+    s.asked = .Some(1)
+    assert s.update_work() is .Busy
+    s.asked = .None
+    s.sending = "Part"
+    assert s.update_work() is .Busy
+    s.sending = ""
+    s.jobs.push(.ReadHouse { tell: false })
+    assert s.update_work() is .Busy
+    s.jobs.clear()
+    s.quitting = true
+    assert s.update_work() is .Busy
+    s.quitting = false
+    s.quit = true
+    assert s.update_work() is .Busy
+}
+
+test "Studio updates keep the daily preference separate until OK" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("daily-choice")?
+        defer dir.close_quiet()
+        let c = update.Client.new(dir.path(), [1u8; 32], VERSION)?
+        let s = App {}
+        assert update_cycle(mut s, mut c, 0)? is .Wait
+        s.on(.Updates { msg: .Confirm })
+        let .Start(check) = update_cycle(mut s, mut c, 1)? else { assert false; return }
+        let prefs = studio.tables.action_ix("preference-dialog")
+        for save in [false, true] {
+            s.act(prefs)
+            s.on_prefs(.Page { ix: PREF_PAGES.len() })
+            s.on_prefs(.Daily)
+            assert s.settings is .Some(f) && f.daily == .Some(false)
+            assert c.settings()?.daily == .Some(true)
+            s.on_prefs(if save { .Done } else { .Cancel })
+            let action = update_cycle(mut s, mut c, 2)?
+            if save { assert action is .Cancel(id) && id == check.id() }
+            else { assert action is .Wait }
+            assert c.settings()?.daily == .Some(!save)
+        }
+    }
+}
+
+test "Studio updates leave the score cursor and chords alone until the sheet closes" {
+    provide { std.sys.Clock.Fixed } {
+        let s = ready("flute")
+        let tab = s.notation_tab()
+        let rev = s.docs[0].editor.revision()
+        let tick = s.docs[0].editor.view.input.tick
+        s.update_reply(update.Settings { daily: .Some(false), last: .None }, .Quiet)
+        s.act(studio.tables.action_ix(UPDATE_ACTION))
+        assert s.updates_open() && s.notation_tab().is_none()
+        strike(mut s, 60, 90)
+        strike(mut s, 60, 0)
+        s.on(.Updates { msg: .Later })
+        assert tab.is_some() && s.notation_tab() == tab
+        assert s.docs[0].editor.revision() == rev && s.docs[0].editor.view.input.tick == tick
+    }
+}
+
+test "Studio updates keep a daily notice on Home until it is opened and skipped" {
+    let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move log)
+    provide { std.sys.Host, update.Recorded(log) } {
+        let dir = std.r#test.TempDir.with_prefix("home-notice")?
+        defer dir.close_quiet()
+        let c = update.Client.new(dir.path(), std.crypto.ed25519_public([51u8; 32]), VERSION)?
+        let s = App { show_welcome: true }
+        assert update_cycle(mut s, mut c, 1)? is .Wait && s.updates.is_none()
+        s.show_welcome = false
+        assert update_cycle(mut s, mut c, 2)? is .Wait
+        s.on(.Updates { msg: .Confirm })
+        let .Start(daily) = update_cycle(mut s, mut c, 3)? else { assert false; return }
+        let reply = c.finish(daily.run(), 4)?
+        s.update_reply(c.settings()?, move reply)
+        assert s.updates is .Some(u) && !u.open() && u.news is .Available(_) && !u.last.is_empty()
+        assert s.page is .Home && s.jobs.is_empty()
+        let sh = ui.Window.headless(.Light)
+        let scene = ui.Scene.open<Msg>(WINDOW_NODES, 960.0, 640.0)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, update_draw)
+        assert scene.eph.focus.is_none()
+        s.on(.Updates { msg: .Details })
+        assert s.updates_open()
+        s.on(.Updates { msg: .Skip })
+        assert update_cycle(mut s, mut c, 5)? is .Wait
+        let .Start(tomorrow) = update_cycle(mut s, mut c, 86405)? else { assert false; return }
+        assert c.finish(tomorrow.run(), 86406)? is .Quiet
+        assert !s.updates_open() && s.jobs.is_empty()
+    }
+}
