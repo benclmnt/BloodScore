@@ -136,6 +136,8 @@ out/low/angkacamera --pair out/low/wide/angka-clean.jpg out/low/close/angka-clea
 
 The first gap has a hyphen in the lower row only, the second in the upper row only and the third in both. That gives `1 w1:1,2-3-4 w2:1-2,3-4`. The lower hyphen in the last gap is easy to miss even though it's darker than the upper one. For grading, use a fresh seed. Freeze the wide, enlarged and close-up scans separately before comparing with `proof.sh --positions` on the keys. Report exact rows out of 96 and gaps out of 288, not whole bars. The trial checks that the position scan recovers the original joins and that the lyric lines survive MusicXML export and import.
 
+For a [curved system](angka-proof.md#following-a-curved-system), use `out/low/photos/angka-curved.jpg` from the same `6485132 joins` run. The first verse rises about two lyric rows across the page. With the example coordinates, check bar 2: the first gap has a hyphen only in verse 2 and the last gap has one in both verses.
+
 ### Isolated lines
 
 To distinguish a single short line from the foot of a 4 just before a beamed pair, repeat the `low-one` half-size procedure above with `3951784 short-lines` and `shake` instead of `small` in both shots. Each bar trades an eighth between the second and third digits without changing the pitches, meter or lyric slots. The trial checks onsets, spelling, durations and syllables through the same exports as `syncopation`.

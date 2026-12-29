@@ -238,6 +238,16 @@ When the first two syllables of a row look shifted after a slur, check the next 
 
 When only one of two verses sings new syllables for a whole bar, trace its baseline from a nearby column where **both** verses have words. On a tilted page, the lower row on the left can look level with the upper row on the right. For example, in a full bar under a long slur, swapping `w1: |` and `w2: Da-un ma-in` still passes the slot check. Compare the height of *Da* relative to the nearest syllables on both sides in the proof.
 
+### Following a curved system
+
+To follow both verses across a bend, [build `angkacamera`](#comparing-small-marks) and mark the middle height of the **digits** from left to right on the displayed photo. Start just before the first digit, end beyond the last barline and add a point at each bend. Two points suffice for a straight tilt.
+
+```sh
+out/angkacamera --system photo.jpg 22,62 275,461 400,465 570,459 790,440 1030,416 > row.png
+```
+
+Replace `22,62` with the pixels to keep above and below the digit centers, then give your `x,y` points. The strip shifts whole columns without resizing or smoothing. Check that it includes the breaths above and the last verse below. Use it to follow a row, not to judge the shape of a tiny mark: a one-pixel step can look like a comma tail. Recheck doubtful marks on the original.
+
 On a page with several aligned verses, read the final column of each bar vertically as well. If two rows end in the same syllable, verify that they still match in the proof. Check the first letter against other examples on the page, especially small `la` and `na`. At a system break look for the breath beside the last digit, even when the proof fits another bar on that line.
 
 When two rows end with the same word, cover the first row and read the second from its beginning again. For instance, `Da-un se-juk` and `Pa-gi se-juk` have identical slot counts and endings. Check the letters under the first two attacks separately. A tie from the preceding bar can shift both starts one column to the right.
