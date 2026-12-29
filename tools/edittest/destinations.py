@@ -253,8 +253,42 @@ def mnx_missing(binary, root):
     check(binary, root, ["-o", output, song], INPUT_REFUSED, root)
 
 
+def linked_voices(binary, root, fixture):
+    # Derive the expected tracks from the file itself. If the editor
+    # and its contract both swap twice, comparing them cannot detect it.
+    song = root / "linked.mscz"
+    shutil.copyfile(fixture, song)
+
+    def voices(score):
+        def pitches(bar):
+            return [[n.text for n in voice.findall("Chord/Note/pitch")] for voice in bar.findall("voice")]
+        return [[pitches(bar) for bar in staff.findall("Measure")] for staff in score.findall("Staff")]
+
+    with zipfile.ZipFile(song) as archive:
+        master, = (p for p in archive.namelist() if p.endswith(".mscx") and "/" not in p)
+        expected = voices(ET.fromstring(archive.read(master)).find("Score"))
+    if len(expected) != 2 or expected[0] != expected[1] or len(expected[0]) < 2:
+        raise ValueError("expected linked notation and TAB with a following bar")
+    for staff in expected:
+        a, b = staff[0]
+        if not a or not b or a == b:
+            raise ValueError("expected distinct voices on both staves")
+        staff[0] = [b, a]
+
+    for selection in ("upper", "lower", "both"):
+        script = root / f"swap-{selection}.edit"
+        shutil.copyfile(Path(__file__).with_name("regress") / script.name, script)
+        output = script.with_suffix(".mscx")
+        check(binary, root, ["--edit-script", script, "-o", output, song], 0, root, output)
+        actual = voices(ET.parse(output).find("Score"))
+        if actual != expected:
+            raise ValueError(f"selection {selection} expected {expected}, got {actual}")
+
+
 def exercise(binary, fixtures, root, case):
     # No operand or link in the command may refer to the reference tree.
+    if case == "linked-voices":
+        return linked_voices(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/tablature-2.mscz")
     if case == "mnx-slash":
         return mnx_drums(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/slash-2.mscx")
     if case == "mnx-kit":
@@ -315,7 +349,7 @@ def main():
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", *cuts, *mei, "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
+                 "in-place", "in-place-test", "archive", "linked-voices", *cuts, *mei, "mnx-five", "mnx-silent", "mnx-slash", "mnx-kit"):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()

@@ -1004,6 +1004,12 @@ new file and leave a link to the original untouched, including with
 `-t`. Every refusal checks the exit code, file and link identities,
 contents and any extra files left behind.
 
+For linked notation and TAB, the runner swaps the first two voices of
+bar one in `tablature-2`. It selects the upper staff, the lower staff
+or both. Each edit must make the same single exchange in both views
+and leave the following bar alone. The expected pitches come directly
+from the original MSCZ.
+
 The MNX probes save four sequences and then try a fifth over that
 edition, with and without a silent second voice. They also remove one
 of two kit definitions used by a chord. Either invalid import must
