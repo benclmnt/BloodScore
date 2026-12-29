@@ -200,6 +200,12 @@ and MSCZ saves. `case proof-onset 0` adds G4 to the second half note.
 Add 1 to 3 to change voice, 4 for the first half note or 8 for an
 explicit chord.
 
+Run `tools/edittest.sh --about chord-pair 0 8 tools/edittest/regress/linear.mscx`
+to compare an early 4.60 chord with the same symbol in `harmonyInfo`.
+Vary the diagram, slash bass and added degree. Check both beats against
+the intended chord on import and after MSCX and MSCZ reopen. Compare the
+two MusicXML harmony elements at each step.
+
 Run `--about heads 0 12` to set each pitch-name and solfège scheme
 on a staff and then on individual notes in a separate run. Respell
 two notes with double signs and inspect the foreground glyph and
