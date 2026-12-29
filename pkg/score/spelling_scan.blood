@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// A difference between the written passage and an automatic spelling.
+/// The offset is local to the printed bar, including in a pickup.
+pub struct RhythmFinding {
+    pub bar: i32
+    pub track: u64
+    pub offset: Fraction
+    pub rule: RhythmRule
+    pub written: Vec<Duration>
+    pub suggested: Vec<Duration>
+}
+
+pub struct RhythmReport {
+    pub findings: Vec<RhythmFinding> = []
+    pub skipped: u64 = 0
+}
+
+/// A file may spell out its ordinary beam breaks, e.g. every half
+/// note in 3/2. Only a different division changes the beat pattern.
+/// GroupNode positions count 32nd notes.
+priv fn pattern_at(s: Score, m: ItemId, staff: u64) -> Option<BeatPattern> {
+    let bar = s.measure(m)
+    let sign = s.time_sig(staff, bar.tick)
+    let sig = if sign.ok() { s.time_sigs[s.at(sign)].sig } else { bar.timesig }
+    let custom = sign.ok() && !s.time_sigs[s.at(sign)].groups.is_empty()
+    let ordinary = BeatPattern.meter(sig)
+    if sig.num <= 4 || !custom && ordinary.is_some() { return move ordinary }
+    let groups: Vec<i32> = []
+    let at: i32 = 0
+    let ty = Duration.fit(Fraction.new(1, sig.den), 0, .VEighth).ty
+    let shift = group_shift(ty) ?? return .None
+    for edge in s.groups(staff, bar.tick) {
+        if ((edge.action >> shift) & 15) != 1 { continue }
+        let pos = edge.pos.to_i64() * sig.den.to_i64()
+        if pos % 32 != 0 || pos <= at.to_i64() * 32 || pos >= sig.num.to_i64() * 32 { return .None }
+        let next = (pos / 32).to_i32()
+        groups.push(next - at)
+        at = next
+    }
+    if groups.is_empty() { return move ordinary }
+    groups.push(sig.num - at)
+    let pattern = BeatPattern.meter(sig, groups) ?? return .None
+    if ordinary is .Some(b) && b.edges == pattern.edges { return move ordinary }
+    .Some(move pattern)
+}
+
+/// A tuplet is a separate written-time group. Dividing by its actual
+/// length includes every enclosing ratio and the local staff stretch.
+priv fn spell_run(s: Score, m: ItemId, pattern: BeatPattern, first: ItemId, kind: Passage, length: Fraction) -> Option<Spelling> {
+    let tick = s.tick(first)
+    if kind is .Rest && tick == s.measure(m).tick && !s.chord_rest(first).tuplet.ok()
+        && length == s.measure(m).ticks.mul(s.time_stretch(s.staff_of(first), tick)) {
+        return .Some(Spelling { rule: .BarRest, values: [Duration.new(.VMeasure, 0)] })
+    }
+    let tuplet = s.chord_rest(first).tuplet
+    if tuplet.ok() {
+        let group = s.tuplet(tuplet)
+        let actual = s.actual_ticks(tuplet)
+        let written = group.ticks.mul(group.ratio)
+        let scale = written.checked_div(actual) ?? return .None
+        let inside = BeatPattern { grouping: .Tuplet, unit: group.base.fraction(), edges: [FRACTION_ZERO, written] }
+        return inside.spell(kind, tick.sub(group.tick).mul(scale), length)
+    }
+    let stretch = s.time_stretch(s.staff_of(first), tick)
+    let pos = tick.sub(s.measure(m).tick).add(s.anacrusis_offset(m)).mul(stretch)
+    pattern.spell(kind, pos, length)
+}
+
+priv fn passage(s: Score, id: ItemId) -> Option<Passage> {
+    if !s.is_visible(id) { return .None }
+    match s.kind(id) {
+        .Rest if !s.get_bool(id, .Gap) => .Some(.Rest)
+        .Chord => .Some(.Chord)
+        _ => .None
+    }
+}
+
+/// Keep a place for marks on an intermediate chord, rest or head.
+/// An onward tie links the same held pitch and needs no separate place.
+priv fn requires_anchor(s: Score, id: ItemId) -> bool {
+    let child = s.first_child(id)
+    while child.ok() {
+        if !(s.kind(child) is .Note) { return true }
+        let mark = s.first_child(child)
+        while mark.ok() {
+            if !(s.kind(mark) is .Tie) { return true }
+            mark = s.next(mark)
+        }
+        child = s.next(child)
+    }
+    false
+}
+
+priv fn RhythmReport.voice(mut report: RhythmReport, s: Score, t: NoteTable, m: ItemId, pattern: BeatPattern, items: [ItemId]) {
+    let i: u64 = 0
+    while i < items.len() {
+        let first = items[i]
+        i += 1
+        let .Some(kind) = passage(s, first) else { continue }
+        let from = i - 1
+        let length = s.chord_rest(first).ticks
+        while i < items.len() {
+            let a = items[i - 1]
+            let b = items[i]
+            if passage(s, b) != .Some(kind) || s.chord_rest(b).tuplet != s.chord_rest(first).tuplet { break }
+            if s.tick(a).add(s.actual_ticks(a)) != s.tick(b) || requires_anchor(s, b) { break }
+            if kind is .Chord && !t.continues(s, a, b) { break }
+            length = length.add(s.chord_rest(b).ticks)
+            i += 1
+        }
+        // Two-chord tremolos write the duration of the pair on each
+        // chord. Such values cannot be checked as ordinary sustains.
+        let written = [s.duration(id) for id in items[from..i]]
+        let sum = FRACTION_ZERO
+        for d in written { sum = sum.add(d.fraction()) }
+        if written.len() == 1 && written[0].ty is .VMeasure { continue }
+        if sum != length {
+            report.skipped += 1
+            continue
+        }
+        let .Some(plan) = spell_run(s, m, pattern, first, kind, length) else {
+            report.skipped += 1
+            continue
+        }
+        if written == plan.values { continue }
+        let bar = s.measure(m)
+        report.findings.push(RhythmFinding { bar: bar.no + 1, track: s.track(first), offset: s.tick(first).sub(bar.tick),
+            rule: plan.rule, written, suggested: plan.values.clone() })
+    }
+}
+
+/// Read only the real measures, never a multimeasure rest's display copy.
+pub fn Score.check_rhythm(s: Score) -> RhythmReport {
+    let notes = NoteTable.read(s)
+    let report = RhythmReport {}
+    let items: Vec<ItemId> = []
+    for m in s.measures {
+        if !(s.kind(m) is .Measure) { continue }
+        for staff in 0..s.staves.len() {
+            let pattern = pattern_at(s, m, staff)
+            for voice in 0..VOICES {
+                items.clear()
+                let seg = s.first_segment(m, SEG_CHORD_REST)
+                while seg.ok() {
+                    let id = s.el(seg, staff * VOICES + voice)
+                    if id.ok() { items.push(id) }
+                    seg = s.next_segment(seg, SEG_CHORD_REST)
+                }
+                if items.is_empty() { continue }
+                if pattern is .Some(b) { report.voice(s, notes, m, b, items) }
+                else { report.skipped += 1 }
+            }
+        }
+    }
+    move report
+}
