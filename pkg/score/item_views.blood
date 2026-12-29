@@ -23,6 +23,11 @@ enum Attachment {
     Child(Occurrence)
     Start(u64)
     End(u64)
+    /// A tuplet owns both types of rhythmic member. A manual beam can
+    /// own the same chord or rest without replacing its tuplet.
+    Nested(u64)
+    InTuplet(u64)
+    Beamed(u64)
 }
 
 @derive(Copy)
@@ -88,6 +93,15 @@ fn Doc.item_index(d: Doc) -> ItemIndex {
             let owner = s.items[i].parent
             if owner.ok() { index.attach(order[owner.index()], .Child(order[i])) }
         }
+        for i in 0..s.chord_rests.len() {
+            let c: view ChordRest = s.chord_rests[i]
+            if c.tuplet.ok() { index.attach(order[c.tuplet.index()], .InTuplet(i)) }
+            if c.beam.ok() { index.attach(order[c.beam.index()], .Beamed(i)) }
+        }
+        for i in 0..s.tuplets.len() {
+            let parent = s.tuplets[i].tuplet
+            if parent.ok() { index.attach(order[parent.index()], .Nested(i)) }
+        }
         for i in 0..s.spans.len() {
             let line = s.spans[i]
             if line.start.ok() { index.attach(order[line.start.index()], .Start(i)) }
@@ -130,6 +144,7 @@ enum VoicePlace {
     Local
 }
 
+@derive(Copy)
 struct WrittenRhythm {
     place: VoicePlace
     ticks: Fraction
@@ -141,12 +156,24 @@ struct WrittenRhythm {
     staff_move: i32
     notes: u16
     measures: u16
-    tuplet: Occurrence
     tuplet_next: Occurrence
-    beam: Occurrence
     initial_beam_dir: DirectionV
     ended_beam: bool
     initial_move_blocked: bool
+}
+
+// Membership comes from the owners above. Retain the written order
+// independently of arena allocation and the order of the owner index.
+@derive(Copy)
+struct PrintedTuplet {
+    ratio: Fraction
+    base: DurationType
+    base_dots: u8
+    tick: Fraction
+    ticks: Fraction
+    tuplet_next: Occurrence
+    first: Occurrence
+    last: Occurrence
 }
 
 @derive(Copy)
@@ -163,19 +190,42 @@ struct ItemView {
     rhythms: Vec<WrittenRhythm>
     lines: Vec<PrintedLine>
     eids: Vec<(Occurrence, Eid)>
-    events: Vec<(Occurrence, Vec<NoteEvent>)> = []
+    tuplets: Vec<PrintedTuplet>
+    events: Vec<(Occurrence, Vec<NoteEvent>)>
+    continuations: Vec<(Occurrence, Vec<BeamFragment>)>
+    centers: Vec<(Occurrence, Occurrence, f64)>
+}
+
+priv fn by_occurrence<T: std.Clone>(order: [Occurrence], source: Map<ItemId, T>) -> Vec<(Occurrence, T)> {
+    let out: Vec<(Occurrence, T)> = std.Vec.with_capacity(source.len())
+    for id in source.keys_view() {
+        if source.get_cloned(id) is .Some(value) { out.push((order[id.index()], move value)) }
+    }
+    move out
+}
+
+priv fn ItemIndex.by_item<T: std.Clone>(index: ItemIndex, score: u64, source: [(Occurrence, T)]) -> Map<ItemId, T> {
+    let out: Map<ItemId, T> = Map.new()
+    for (x, value) in source { out.insert(index.local(score, x), value.clone()) }
+    move out
 }
 
 fn Score.item_view(s: Score, order: [Occurrence], tracks: [Option<u64>]) -> ItemView {
     let view_items = ItemView {
         items: std.Vec.with_capacity(s.items.len()),
         rhythms: std.Vec.with_capacity(s.chord_rests.len()), lines: std.Vec.with_capacity(s.spans.len()),
-        eids: std.Vec.with_capacity(s.eids.len())
+        eids: std.Vec.with_capacity(s.eids.len()), tuplets: std.Vec.with_capacity(s.tuplets.len()),
+        events: by_occurrence(order, s.note_events), continuations: by_occurrence(order, s.beam_continuations),
+        centers: [(order[a.index()], order[b.index()], height) for (a, b, height) in s.beam_centers]
+    }
+    for t in s.tuplets {
+        view_items.tuplets.push(PrintedTuplet { ratio: t.ratio, base: t.base, base_dots: t.base_dots, tick: t.tick, ticks: t.ticks,
+            tuplet_next: order[t.tuplet_next.index()], first: order[t.first_el.index()], last: order[t.last_el.index()] })
     }
     for c in s.chord_rests {
         view_items.rhythms.push(WrittenRhythm { place: .Local, ticks: c.ticks, ty: c.ty, dots: c.dots, grace: c.grace,
             beam_mode: c.beam_mode, stem_dir: c.stem_dir, staff_move: c.staff_move, notes: c.notes, measures: c.measures,
-            tuplet: order[c.tuplet.index()], tuplet_next: order[c.tuplet_next.index()], beam: order[c.beam.index()],
+            tuplet_next: order[c.tuplet_next.index()],
             initial_beam_dir: c.initial_beam_dir, ended_beam: c.ended_beam, initial_move_blocked: c.initial_move_blocked })
     }
     for line in s.spans {
@@ -189,9 +239,6 @@ fn Score.item_view(s: Score, order: [Occurrence], tracks: [Option<u64>]) -> Item
         view_items.items.push(PrintedItem { flags: x.flags, track: x.track, sub: x.sub, data: x.data,
             first: order[x.first.index()], last: order[x.last.index()],
             next: order[x.next.index()], props: x.props })
-        if !s.note_events.is_empty() && s.note_events.get_cloned(id) is .Some(events) {
-            view_items.events.push((order[i], move events))
-        }
         if !x.kind.is_chord_rest() || x.data == NO_DATA || !s.alive(id) { continue }
         let track = s.track(id)
         if s.kind(x.parent) is .Chord {
@@ -211,7 +258,10 @@ pub struct ExpandedMusic {
     pub spans: Vec<Spanner>
     pub notes: Vec<Head>
     pub eids: Vec<Eid>
-    pub note_events: Map<ItemId, Vec<NoteEvent>> = Map.new()
+    pub tuplets: Vec<Tuplet>
+    pub note_events: Map<ItemId, Vec<NoteEvent>>
+    pub beam_continuations: Map<ItemId, Vec<BeamFragment>>
+    pub beam_centers: Vec<(ItemId, ItemId, f64)>
 }
 
 pub fn MusicViews.expand(v: MusicViews, score: u64) -> ExpandedMusic {
@@ -220,7 +270,14 @@ pub fn MusicViews.expand(v: MusicViews, score: u64) -> ExpandedMusic {
     let out = ExpandedMusic {
         items: std.Vec.with_capacity(part.items.len()), props: v.properties.expand(score),
         chord_rests: std.Vec.with_capacity(part.rhythms.len()), spans: std.Vec.with_capacity(part.lines.len()),
-        notes: v.expand_heads(score), eids: std.Vec.filled(part.eids.len(), NO_EID)
+        notes: v.expand_heads(score), eids: std.Vec.filled(part.eids.len(), NO_EID),
+        tuplets: std.Vec.with_capacity(part.tuplets.len()), note_events: index.by_item(score, part.events),
+        beam_continuations: index.by_item(score, part.continuations),
+        beam_centers: [(index.local(score, a), index.local(score, b), height) for (a, b, height) in part.centers]
+    }
+    for t in part.tuplets {
+        out.tuplets.push(Tuplet { ratio: t.ratio, base: t.base, base_dots: t.base_dots, tick: t.tick, ticks: t.ticks,
+            tuplet_next: index.local(score, t.tuplet_next), first_el: index.local(score, t.first), last_el: index.local(score, t.last) })
     }
     for i in 0..part.items.len() {
         let x = part.items[i]
@@ -233,7 +290,7 @@ pub fn MusicViews.expand(v: MusicViews, score: u64) -> ExpandedMusic {
     for c in part.rhythms {
         out.chord_rests.push(ChordRest { ticks: c.ticks, ty: c.ty, dots: c.dots, grace: c.grace,
             beam_mode: c.beam_mode, stem_dir: c.stem_dir, staff_move: c.staff_move, notes: c.notes, measures: c.measures,
-            tuplet: index.local(score, c.tuplet), tuplet_next: index.local(score, c.tuplet_next), beam: index.local(score, c.beam),
+            tuplet_next: index.local(score, c.tuplet_next),
             initial_beam_dir: c.initial_beam_dir, ended_beam: c.ended_beam, initial_move_blocked: c.initial_move_blocked })
     }
     for line in part.lines {
@@ -251,11 +308,13 @@ pub fn MusicViews.expand(v: MusicViews, score: u64) -> ExpandedMusic {
                 .Child(x) => out.items[index.local(score, x).index()].parent = member.id
                 .Start(row) => out.spans[row].start = member.id
                 .End(row) => out.spans[row].end = member.id
+                .Nested(row) => out.tuplets[row].tuplet = member.id
+                .InTuplet(row) => out.chord_rests[row].tuplet = member.id
+                .Beamed(row) => out.chord_rests[row].beam = member.id
             }
             at = edge.next
         }
     }
     for (x, eid) in part.eids { out.eids[index.local(score, x).index()] = eid }
-    for (x, events) in part.events { out.note_events.insert(index.local(score, x), events.clone()) }
     move out
 }
