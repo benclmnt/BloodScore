@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+@derive(Copy, Eq)
+pub enum VoiceChange { Changed, Unchanged, PartOnly }
+
+/// A hidden slot has no place in a native part file. Try the actual
+/// round trip in isolation, including links allocated on the master.
+/// This also covers a missing mark that showing the voice would add.
+fn Doc.can_restore_voice(d: Doc, to: u64, from: u64, staff: u64, voice: u64) -> bool {
+    let part: view Score = d.scores[to]
+    let .Some(track) = part.staves[staff].occurrence(from, staff).display(from * VOICES + voice) else { return false }
+    let trial = Doc { scores: [d.scores[0].clone(), part.to_owned()], last_link: d.last_link }
+    trial.repack_voice(1, from, staff, voice, false)
+    trial.repack_voice(1, from, staff, voice, true)
+    part.recovers(trial.scores[1], track)
+}
+
+/// Number the written items by position in the voice, independent of
+/// arena order. A beam or tuplet may be reached from several chords.
+priv struct VoiceItems {
+    ids: Vec<ItemId> = []
+    index: Map<ItemId, u64> = Map.new()
+}
+
+priv fn VoiceItems.include(mut v: VoiceItems, s: Score, id: ItemId) {
+    if !id.ok() || s.is_generated(id) || v.index.contains(id) { return }
+    v.index.insert(id, v.ids.len())
+    v.ids.push(id)
+    let child = s.first_child(id)
+    while child.ok() {
+        v.include(s, child)
+        child = s.next(child)
+    }
+    if s.kind(id).is_chord_rest() {
+        v.include(s, s.written_beam(id))
+        v.include(s, s.chord_rest(id).tuplet)
+    }
+    if s.kind(id) == .Tuplet { v.include(s, s.tuplet(id).tuplet) }
+}
+
+priv fn Score.voice_items(s: Score, track: u64) -> VoiceItems {
+    let v = VoiceItems {}
+    for m in s.measures {
+        if s.kind(m) != .Measure { continue }
+        let seg = s.measure(m).first_seg
+        while seg.ok() {
+            v.include(s, s.el(seg, track))
+            let id = s.first_child(seg)
+            while id.ok() {
+                if s.track(id) == track && !s.is_system_object(id) { v.include(s, id) }
+                id = s.next(id)
+            }
+            seg = s.segment(seg).next
+        }
+    }
+    // Include lines owned by the other endpoint as well as free lines.
+    let lines: Vec<ItemId> = []
+    for i in 1..s.items.len() {
+        let id = ItemId.of(i)
+        if !s.kind(id).is_spanner() || !s.alive(id) || v.index.contains(id) { continue }
+        let (a, b) = s.line_tracks(id)
+        if a == track || b == track { lines.push(id) }
+    }
+    lines.sort_by { a, b => s.item(a).link.cmp(s.item(b).link) }
+    for line in lines { v.include(s, line) }
+    move v
+}
+
+/// Anchors outside the discarded voice keep their actual identities.
+/// Empty segments, in contrast, can be recreated in the same measure.
+@derive(Copy, Eq)
+priv enum VoiceAnchor {
+    Inside(u64)
+    Outside(ItemId)
+    Beat(ItemId, SegType, Fraction)
+}
+
+priv fn VoiceItems.anchor(v: VoiceItems, s: Score, id: ItemId) -> VoiceAnchor {
+    if v.index.lookup(id) is .Some(i) { return .Inside(i) }
+    if s.kind(id) == .Segment {
+        let seg = s.segment(id)
+        return .Beat(seg.measure, seg.ty, seg.rtick)
+    }
+    .Outside(id)
+}
+
+priv fn Score.recovers(s: Score, t: Score, track: u64) -> bool {
+    let a = s.voice_items(track)
+    let b = t.voice_items(track)
+    if a.ids.len() != b.ids.len() { return false }
+    for i in 0..a.ids.len() {
+        let (x, y) = (a.ids[i], b.ids[i])
+        if s.kind(x) != t.kind(y) { return false }
+        // A gap in a secondary voice is a location jump in the file.
+        // After reopening, its printed rest cannot link to that jump.
+        let gap = s.kind(x) == .Rest && s.item(x).link == 0 && t.chord_rest(y).origin == .Gap
+        if !gap && s.item(x).link != t.item(y).link { return false }
+        if a.anchor(s, s.parent(x)) != b.anchor(t, t.parent(y)) { return false }
+        if s.kind(x).is_spanner() {
+            if a.anchor(s, s.spanner(x).start) != b.anchor(t, t.spanner(y).start)
+                || a.anchor(s, s.spanner(x).end) != b.anchor(t, t.spanner(y).end) { return false }
+        }
+        if s.kind(x).is_chord_rest() {
+            if a.anchor(s, s.chord_rest(x).tuplet) != b.anchor(t, t.chord_rest(y).tuplet)
+                || a.anchor(s, s.written_beam(x)) != b.anchor(t, t.written_beam(y)) { return false }
+        }
+        if !s.lift(x).same_writing(t.lift(y)) { return false }
+    }
+    true
+}
+
+/// Explicit settings are unordered. The origin of a rest and the last
+/// layout's beam directions are transient, including after a file read.
+priv fn Loose.same_writing(a: Loose, b: Loose) -> bool {
+    if a.item != b.item || a.events != b.events || a.props.len() != b.props.len() { return false }
+    for (pid, own) in a.props {
+        if !b.props.any({ entry => entry.0 == pid && entry.1.styled == own.styled && identical_value(own.value, entry.1.value) }) { return false }
+    }
+    if a.row is .ChordRest(x) && b.row is .ChordRest(y) {
+        return ChordRest { origin: y.origin, initial_beam_dir: y.initial_beam_dir, ended_beam: y.ended_beam, ..x } == y
+    }
+    a.row == b.row
+}
