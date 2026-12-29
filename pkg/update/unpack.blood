@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+/// Archive paths are lookup keys only. Only the signed inventory supplies
+/// names to the filesystem, after every member has matched exactly once.
+namespace update
+
+@derive(Copy)
+enum Member {
+    Directory
+    File { start: u64, size: u64, mode: u16 }
+}
+
+struct Contents {
+    bytes: Vec<u8>
+    items: Vec<Item> = []
+    pending: Map<str, Member> = Map.new()
+}
+
+fn Contents.add(mut c: Contents, move path: str, member: Member) fails { Rejection } {
+    if path.len() > 1024 || c.pending.len() > MAX_ENTRIES || c.pending.contains(path) { fail .Content }
+    c.pending.insert(move path, member)
+}
+
+/// The release ZIP is made on Windows. It has DOS regular files and
+/// implicit directories. Refuse foreign attributes, including link types.
+priv fn windows_zip(data: [u8], expanded: u64) -> Contents fails { Rejection } {
+    let opts = zip.Options {
+        max_archive_bytes: MAX_PACKAGE, max_entries: MAX_ENTRIES, max_entry_bytes: MAX_FILE
+        , max_inflated_bytes: expanded, max_inflate_bytes: MAX_FILE
+    }
+    let zipfile = zip.Archive.from_bytes_with(data, opts) ?? fail .Content
+    let out = Contents { bytes: [] }
+    let scratch = zip.DecodeScratch.new()
+    let buffer: Vec<u8> = Vec.with_capacity(expanded)
+    for i in 0..zipfile.entries().len() {
+        let e = zipfile.entries()[i]
+        if e.version_made_by >> 8 != 0 || e.external_attrs & ~0x20u32 != 0 { fail .Content }
+        if e.uncompressed_size > expanded - buffer.len() { fail .Content }
+        let start = buffer.len()
+        let limit = zip.Options { max_inflate_bytes: e.uncompressed_size, ..opts }
+        let size = zipfile.bytes_at_into(i, limit, mut scratch, mut buffer) ?? fail .Content
+        out.add(e.path.clone(), .File { start, size, mode: 0 })?
+    }
+    if buffer.len() != expanded { fail .Content }
+    out.bytes = move buffer
+    out
+}
+
+/// Portable release names deliberately exclude aliases such as Windows
+/// devices, short names, alternate streams and trailing dots or spaces.
+priv fn leaf(bytes: [u8]) -> str fails { Rejection } {
+    for b in bytes {
+        if b < 32 || b > 126 { fail .Content }
+    }
+    let name = std.text.from_utf8_slice(bytes) ?? fail .Content
+    if name.is_empty() || name.ends_with(".") || name.ends_with(" ") { fail .Content }
+    for bad in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|", "~"] {
+        if name.contains(bad) { fail .Content }
+    }
+    let stem = std.text.ascii_lower_str(name[..name.find(".") ?? name.len()].trim())
+    if stem is "con" | "prn" | "aux" | "nul" | "conin$" | "conout$" { fail .Content }
+    if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem[3..] >= "0" && stem[3..] <= "9" { fail .Content }
+    name
+}
+
+struct Item {
+    name: str
+    member: Member
+    // First item following this subtree in the signed depth-first order.
+    next: u64
+}
+
+struct Unpacked {
+    permissions: Permissions
+    items: Vec<Item>
+    bytes: Vec<u8>
+    tree: Tree
+}
+
+priv fn Contents.directory(mut c: Contents, list: [u8], prefix: str, depth: u64, permissions: Permissions)
+    -> u64 fails { Rejection } {
+    let r = std.bytes.Reader.new(list)
+    let count = r.u64_le() ?? fail .Content
+    if depth > MAX_DEPTH || count > MAX_ENTRIES - c.items.len() { fail .Content }
+    if permissions is .Posix {
+        let .Some(.Directory) = c.pending.remove(prefix) else { fail .Content }
+    } else if count == 0 { fail .Content }
+    let siblings: Set<str> = Set.new()
+    let previous = ""
+    for _ in 0..count {
+        let len = r.u64_le() ?? fail .Content
+        if len > 255 || c.items.len() >= MAX_ENTRIES { fail .Content }
+        let text = r.take(len) ?? fail .Content
+        let name = leaf(text)?
+        let folded = std.text.ascii_lower_str(name)
+        if name <= previous || siblings.contains(folded) { fail .Content }
+        siblings.insert(move folded)
+        previous = name.clone()
+        let mode = r.u16_le() ?? fail .Content
+        let kind = r.u8() ?? fail .Content
+        let path = "$prefix$name"
+        match kind {
+            1 => {
+                if mode != (if permissions is .Posix { 0o40755u16 } else { 0u16 }) { fail .Content }
+                let index = c.items.len()
+                c.items.push(Item { name: move name, member: .Directory, next: index + 1 })
+                let used = c.directory(list[r.pos()..], "$path/", depth + 1, permissions)?
+                let _ = r.skip(used) ?? fail .Content
+                let end = c.items.len()
+                c.items[index].next = end
+            }
+            2 => {
+                let member = c.pending.remove(path) ?? fail .Content
+                let .File { start, size, mode: actual } = member else { fail .Content }
+                if mode != actual || r.u64_le() != .Some(size) { fail .Content }
+                let digest = r.take(32) ?? fail .Content
+                if digest != std.crypto.sha256(c.bytes[start..start + size]) { fail .Content }
+                let next = c.items.len() + 1
+                c.items.push(Item { name: move name, member, next })
+            }
+            _ => fail .Content
+        }
+    }
+    r.pos()
+}
+
+fn CheckedDownload.unpack(d: CheckedDownload) -> Unpacked fails { Rejection } {
+    let (contents, root, permissions) = match d.packaging {
+        .Mac => fail .Content
+        .Windows => (windows_zip(d.archive, d.expanded)?, "BloodScore/", Permissions.Windows)
+        .Linux(v) => (linux_tar(d.archive, d.expanded)?, "${linux_root(v.text())}/", Permissions.Posix)
+    }
+    let used = contents.directory(d.inventory, root, 0, permissions)?
+    if used != d.inventory.len() || !contents.pending.is_empty() { fail .Content }
+    Unpacked { permissions, items: contents.items, bytes: contents.bytes, tree: d.tree }
+}

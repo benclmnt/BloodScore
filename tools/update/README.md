@@ -11,7 +11,17 @@ blood build --frozen updatesign.main -o out/updatesign
 tools/test-update-release.sh out/updatesign packages SHA256SUMS "$tag"
 ```
 
-The rehearsal creates a temporary key and records, verifies them, changes one inventory and requires verification to fail. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+The rehearsal creates a temporary key and records, verifies them, and stages both the Windows ZIP and the Linux tarball. It then changes one inventory and requires verification to fail. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+
+To repeat the staging check with a signed draft, use a new directory in a private test area.
+
+```sh
+updatesign rehearse packages records "$public" "$new_directory"
+```
+
+The command checks the detached signature before opening either archive. It compares every file with its signed inventory in memory, writes a fresh tree and checks the files again on disk. Windows stages only its ZIP. A POSIX host can stage both packages. The ZIP uses the inventory digest as its folder name. The Linux folder is named `other`, as in the exchange rehearsal. An existing destination stops the check. On a failed write, inspect the disposable directory before removing it. This command never switches versions.
+
+The readers accept the current release formats. The Windows ZIP contains DOS regular files with implicit directories. The GNU tarball has one versioned root, explicit directories, and regular files with modes 0644 or 0755. GNU long names are supported. Keep paths portable ASCII, with no Windows device names, short-name aliases or case collisions. The limits are 512 MiB each for the download and total file contents, 256 MiB per file, 16,384 entries and 32 nested directories. The Mac disk image remains a manual download.
 
 ## Release owner
 

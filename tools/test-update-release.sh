@@ -16,6 +16,7 @@ echo "Manifest SHA-256 $digest"
 key=$("$signer" keygen "$work/key")
 "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed"
 "$signer" verify "$packages" "$records" "$key"
+"$signer" rehearse "$packages" "$records" "$key" "$work/rehearsal"
 printf 'x' >> "$records/BloodScore.dmg.inventory"
 if "$signer" verify "$packages" "$records" "$key" 2>"$work/rejection"; then
   echo 'Accepted a changed inventory' >&2

@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: MIT
+/// The Linux release is a gzip stream containing GNU tar. Accept only its
+/// regular files, directories and long names. Never interpret link targets,
+/// extension attributes, owners or sparse maps.
+namespace update
+
+priv fn zeroes(bytes: [u8]) -> bool {
+    for b in bytes { if b != 0 { return false } }
+    true
+}
+
+priv fn octal(field: [u8]) -> u64 fails { Rejection } {
+    let value = 0u64
+    for b in field {
+        if b < 48 || b > 55 { fail .Content }
+        value = value * 8 + b.to_u64() - 48
+    }
+    value
+}
+
+priv fn tar_header(h: [u8]) -> u64 fails { Rejection } {
+    if h[257..265] != b"ustar  \0" || !zeroes(h[157..257]) || !zeroes(h[345..]) { fail .Content }
+    if h[154] != 0 || h[155] != 32 || h[135] != 0 || h[107] != 0 { fail .Content }
+    let sum = 0u64
+    for i in 0..512 { sum += if i >= 148 && i < 156 { 32u64 } else { h[i].to_u64() } }
+    if sum != octal(h[148..154])? { fail .Content }
+    octal(h[124..135])?
+}
+
+priv fn tar_name(field: [u8], long: str) -> str fails { Rejection } {
+    if !long.is_empty() {
+        if std.bytes.of_str(long)[..100] != field { fail .Content }
+        return long.clone()
+    }
+    let n = 0u64
+    while n < field.len() && field[n] != 0 { n += 1 }
+    if n == 0 || !zeroes(field[n..]) { fail .Content }
+    std.text.from_utf8_slice(field[..n]) ?? fail .Content
+}
+
+fn linux_tar(data: [u8], expanded: u64) -> Contents fails { Rejection } {
+    // At most one header, one long-name record and one partial block per
+    // inventory member, plus the root and tar's final blocking record.
+    let limit = expanded + (MAX_ENTRIES + 1) * 2560 + 10240
+    let bytes = std.compress.gzip.decompress(data, limit) ?? fail .Content
+    if bytes.len() % 512 != 0 { fail .Content }
+    let out = Contents { bytes: [] }
+    let r = std.bytes.Reader.new(bytes)
+    let long = ""
+    let remaining = expanded
+    loop {
+        let h = r.take(512) ?? fail .Content
+        if h[0] == 0 {
+            if !zeroes(h) || r.remaining() < 512 || !zeroes(bytes[r.pos()..]) { fail .Content }
+            if !long.is_empty() || remaining != 0 { fail .Content }
+            break
+        }
+        let size = tar_header(h)?
+        if size > MAX_FILE { fail .Content }
+        let start = r.pos()
+        let body = r.take(size) ?? fail .Content
+        if !zeroes(r.take((512 - size % 512) % 512) ?? fail .Content) { fail .Content }
+        if h[156] == 76 {
+            if !long.is_empty() || size < 101 || size > 1024 || body[size - 1] != 0 { fail .Content }
+            if tar_name(h[..100], "")? != "././@LongLink" { fail .Content }
+            long = std.text.from_utf8_slice(body[..size - 1]) ?? fail .Content
+            continue
+        }
+        let path = tar_name(h[..100], long)?
+        long = ""
+        let mode = octal(h[100..107])?
+        match h[156] {
+            53 if size == 0 && mode == 0o755 && path.ends_with("/") => out.add(move path, .Directory)?
+            48 if size <= remaining && (mode == 0o644 || mode == 0o755) => {
+                remaining -= size
+                out.add(move path, .File { start, size, mode: 0o100000u16 | mode.to_u16() })?
+            }
+            _ => fail .Content
+        }
+    }
+    out.bytes = move bytes
+    out
+}

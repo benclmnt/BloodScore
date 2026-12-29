@@ -9,7 +9,15 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 mkdir "$work/probe" "$work/update"
 cp "$root"/pkg/update/*.blood "$work/update/"
+# Staging tests exercise Blood's native directory handles.
+sed '/^    version:/a\
+    ffi: Ffi { symbols: [] }
+' "$root/pkg/update/package.blood" >"$work/update/package.blood"
 cp "$root/tools/update/launch.blood" "$work/update/launch_tests.blood"
+# Pin the same first-party ZIP reader as the desktop workspace.
+printf 'Lock {\n  deps: [\n    LockedDep {\n' >"$work/package.lock"
+sed -n '/^      name: "zip"$/,/^    }$/p' "$root/package.lock" >>"$work/package.lock"
+printf '  ]\n}\n' >>"$work/package.lock"
 cd "$work"
 cat >workspace.blood <<'BLOOD'
 Workspace {
