@@ -45,7 +45,7 @@ export const platforms = [
     command: '$env:Path = "$PWD;$env:Path"'
   },
   {
-    name: 'Linux', preview: true, files: [['Linux x86-64', archive('x86_64')], ['Linux ARM64', archive('aarch64')]],
+    name: 'Linux', preview: true, files: [['Linux x86-64', archive('x86_64')]],
     requirements: 'Wayland or X11, Vulkan and wgpu-native 29.',
     install: 'Extract the archive and run bin/bloodscore. Keep bin and Resources together.',
     shell: 'Open a terminal in the extracted folder that contains bin and Resources:',
