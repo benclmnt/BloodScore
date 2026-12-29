@@ -11,6 +11,7 @@
 enum { RING = 4096, NOTES = 4096, BATCH = 64 };
 static float g_ring[RING * 2];
 static _Atomic uint64_t g_read, g_written, g_cut, g_turn;
+static _Atomic bool g_failed;
 static AudioUnit g_unit;
 static struct { uint64_t frame; uint32_t words[2]; } g_notes[NOTES];
 static _Atomic uint64_t g_notes_read, g_notes_written, g_notes_cut;  // those before the cut don't go out any more
@@ -56,11 +57,24 @@ static OSStatus feed(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
     return noErr;
 }
 
-uint32_t studio_sound_open(void) {
+// Keep the feeder alive even without an output. Retry on the next play.
+enum { MIX_RATE = 48000 };
+uint32_t studio_sound_open(void) { return MIX_RATE; }
+
+void studio_sound_close(void) {
+    if (!g_unit) return;
+    AudioOutputUnitStop(g_unit);
+    AudioUnitUninitialize(g_unit);
+    AudioComponentInstanceDispose(g_unit);
+    g_unit = NULL;
+    g_running = false;
+}
+
+static bool open_output(void) {
     AudioComponentDescription want = { kAudioUnitType_Output, kAudioUnitSubType_DefaultOutput, kAudioUnitManufacturer_Apple };
     AudioComponent found = AudioComponentFindNext(NULL, &want);
-    if (!found || AudioComponentInstanceNew(found, &g_unit)) return 0;
-    double rate = 48000;
+    if (!found || AudioComponentInstanceNew(found, &g_unit)) return false;
+    double rate = MIX_RATE;
     g_ticks = AudioGetHostClockFrequency() / rate;
     AudioStreamBasicDescription format = {
         .mSampleRate = rate, .mFormatID = kAudioFormatLinearPCM, .mFormatFlags = kAudioFormatFlagsNativeFloatPacked,
@@ -69,16 +83,31 @@ uint32_t studio_sound_open(void) {
     AURenderCallbackStruct callback = { feed, NULL };
     if (AudioUnitSetProperty(g_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &format, sizeof format)
         || AudioUnitSetProperty(g_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &callback, sizeof callback)
-        || AudioUnitInitialize(g_unit)) return 0;
-    return (uint32_t)rate;
+        || AudioUnitInitialize(g_unit)) {
+        studio_sound_close();
+        return false;
+    }
+    return true;
 }
 
 void studio_sound_cut(uint64_t turn, uint64_t playing) {
     atomic_store_explicit(&g_notes_cut, atomic_load(&g_notes_written), memory_order_release);
     atomic_store_explicit(&g_cut, atomic_load(&g_written), memory_order_release);
+    // The feeder stops immediately after a failed write. Preserve that
+    // failure for the window until another turn or a retry.
+    if (playing || turn != atomic_load(&g_turn)) atomic_store(&g_failed, false);
     atomic_store_explicit(&g_turn, turn, memory_order_release);
-    if (playing) AudioOutputUnitStart(g_unit); else AudioOutputUnitStop(g_unit);
-    g_running = playing != 0;
+    if (!playing) {
+        if (g_running) AudioOutputUnitStop(g_unit);
+        g_running = false;
+        return;
+    }
+    if ((!g_unit && !open_output()) || AudioOutputUnitStart(g_unit)) {
+        atomic_store(&g_failed, true);
+        studio_sound_close();
+        return;
+    }
+    g_running = true;
 }
 
 // Queues messages that go with the frames written next: for each how many frames later it is due, and its two words.
@@ -106,6 +135,7 @@ uint32_t studio_sound_tell(const uint32_t *rows, uint64_t len) {
 
 // Queues frames once no more than `most` would wait with them.
 uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
+    if (!g_running) return 0;
     uint64_t n = len / 2, written = atomic_load_explicit(&g_written, memory_order_relaxed);
     for (int tries = 0;; tries++) {
         uint64_t read = atomic_load_explicit(&g_read, memory_order_acquire), cut = atomic_load(&g_cut);
@@ -113,7 +143,11 @@ uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
         // Just after a cut the device may still be copying dropped frames; writing over them is
         // no worse than the cut itself.
         if (written + n - read <= (most < RING ? most : RING)) break;
-        if (tries == 1000) return 0;
+        if (tries == 1000) {
+            atomic_store(&g_failed, true);
+            studio_sound_close();
+            return 0;
+        }
         usleep(2000);
     }
     for (uint64_t i = 0; i < n; i++) {
@@ -127,12 +161,7 @@ uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
 
 uint64_t studio_sound_played(uint64_t turn) {
     if (atomic_load_explicit(&g_turn, memory_order_acquire) != turn) return 0;
+    if (atomic_load(&g_failed)) return UINT64_MAX;
     uint64_t read = atomic_load(&g_read), cut = atomic_load(&g_cut);
     return read > cut ? read - cut : 0;
-}
-
-void studio_sound_close(void) {
-    AudioOutputUnitStop(g_unit);
-    AudioUnitUninitialize(g_unit);
-    AudioComponentInstanceDispose(g_unit);
 }
