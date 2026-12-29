@@ -200,6 +200,12 @@ and MSCZ saves. `case proof-onset 0` adds G4 to the second half note.
 Add 1 to 3 to change voice, 4 for the first half note or 8 for an
 explicit chord.
 
+Run `tools/edittest.sh --about desks 0 6 tools/edittest/regress/linear.mscx`
+to change the words, font or both in the first of three parts for the
+same instrument. The second has its own marking. Close either the
+second or third part and check the score and all three parts before
+and after the edit, undo, redo and each MSCZ reopen.
+
 Run `tools/edittest.sh --about strings 0 16 tools/edittest/regress/linear.mscx`
 to move a TAB note down a string. Each group of 16 cases covers both
 beats, tied and untied, with the destination occupied at either beat,
