@@ -157,7 +157,13 @@ two identical codas share the names A and B. Change only the named
 destinations, or toggle Da Capo under the same printed words. Compare
 the expanded bars and every exported MIDI attack with the intended
 route on import and after MSCZ reopen. Test both directions and barline
-signs with text inference on and off. Run all three probes with
+signs with text inference on and off. For hidden D.C. and D.S. returns,
+export MusicXML and reread it with both inference settings. Check that
+each return stays hidden and plays the plain repeat, stops at Fine or
+continues at the named coda. Repeat the checks after MSCZ reopen.
+
+`PROGRAMS` checks the first program on the channel that plays the note
+on import and after native and MusicXML saves. Run the import probes with
 `blood run --frozen edittest.main -- --check-imports --extra`.
 
 `KINDS` lists live, non-generated elements before the first save. Normal

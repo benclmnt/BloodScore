@@ -31,7 +31,7 @@ priv fn journey(bars: [(str, str)]) -> str {
 
 // Both observations use the route chosen by the generator. Deriving
 // the MIDI expectation from the score would accept a misread jump.
-priv fn route_difference(s: ms_score.Score, expected: [u64]) -> str {
+priv fn route_difference(s: ms_score.Score, expected: [u64], hidden: Option<ms_score.Fraction> = .None) -> str {
     let list = s.repeat_list(true)
     let whole = ms_score.DIVISION * 4
     let played: Vec<u64> = []
@@ -39,6 +39,13 @@ priv fn route_difference(s: ms_score.Score, expected: [u64]) -> str {
         for i in segment.first..segment.limit { played.push(i + 1) }
     }
     let problems: Vec<str> = []
+    if hidden is .Some(at) {
+        let bar = s.measure_at(at)
+        if !bar.ok() { return "missing jump bar" }
+        let jump = s.child(bar, .Jump)
+        if !jump.ok() { problems.push("lost playback-only jump") }
+        else if s.is_visible(jump) { problems.push("playback-only jump became visible") }
+    }
     if played.view_of() != expected || list.ticks() != whole * expected.len().to_i32() {
         problems.push("bars $played expected ${expected.to_vec()}")
     }
@@ -51,24 +58,71 @@ priv fn route_difference(s: ms_score.Score, expected: [u64]) -> str {
     std.text.join(problems, ", ")
 }
 
-priv fn route_case(xml: str, order: [u64], infer: bool) -> str needs { bscore.Machine, std.tasks.Tasks } {
+priv struct Route {
+    xml: str
+    order: Vec<u64>
+    hidden: Option<ms_score.Fraction> = .None
+}
+
+priv fn Route.check(route: Route, infer: bool) -> str needs { bscore.Machine, std.tasks.Tasks } {
     let opts = bscore.OpenParams {}
     opts.music_xml.infer_text_type = infer
-    let d = bscore.read_document("route.musicxml", std.bytes.of_str(xml), opts) ?? return "MusicXML import failed"
-    let live = route_difference(d.scores[0], order)
+    let d = bscore.read_document("route.musicxml", std.bytes.of_str(route.xml), opts) ?? return "MusicXML import failed"
+    check_route(d, route.order, route.hidden)
+}
+
+priv fn check_route(d: ms_score.Doc, order: [u64], hidden: Option<ms_score.Fraction>) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let live = route_difference(d.scores[0], order, hidden)
     let archive = bscore.saved_project("route.mscz", d) ?? return "archive save failed"
     let back = match reopen_native("route.mscz", move archive) { .Ok(doc) => doc, .Err(reason) => return reason }
-    let saved = route_difference(back.scores[0], order)
+    let saved = route_difference(back.scores[0], order, hidden)
     if live.is_empty() && saved.is_empty() { return "" }
     "import [$live] reopen [$saved]"
 }
 
+// A plain hidden return can travel as a standalone sound. Fine and
+// Coda also need to carry the ending without printing an instruction.
+@derive(Copy)
+priv enum Ending { Plain, Fine, Coda }
+
+priv fn hidden_route(dc: bool, ending: Ending) -> Result<Route, str> needs { bscore.Machine, std.tasks.Tasks } {
+    let prefix = if dc { "D.C." } else { "D.S." }
+    let sign = MarkerPlace.Direction.sign("segno", "S")
+    let (suffix, turn) = match ending {
+        .Plain => ("", "")
+        .Fine => (" al Fine", instruction("Fine", "fine='yes'"))
+        .Coda => (" al Coda", instruction("To Coda", "tocoda='B'"))
+    }
+    let back = instruction("$prefix$suffix", if dc { "dacapo='yes'" } else { "dalsegno='S'" })
+    let bars: Vec<(str, str)> = [("", ""), (move sign, move turn), ("", move back)]
+    let order: Vec<u64> = if dc { [1,2,3,1,2] } else { [1,2,3,2] }
+    if ending is .Plain { order.push(3) }
+    if ending is .Coda {
+        bars.push((MarkerPlace.Direction.sign("coda", "A"), ""))
+        bars.push((MarkerPlace.Direction.sign("coda", "B"), ""))
+        order.push(5)
+    }
+    let xml = journey(bars)
+    let d = bscore.read_document("jump.musicxml", std.bytes.of_str(xml), bscore.OpenParams {}) ?? return .Err("source import failed")
+    let at = ms_score.Fraction.new(2, 1)
+    let bar = d.scores[0].measure_at(at)
+    if !bar.ok() { return .Err("missing third bar") }
+    let jump = d.scores[0].child(bar, .Jump)
+    if !jump.ok() { return .Err("missing source jump") }
+    d.scores[0].set(jump, .Visible, .Bool(false))
+    let source = check_route(d, order, .Some(at))
+    if !source.is_empty() { return .Err("source $source") }
+    let bytes = bscore.encode_score("back.musicxml", "back", d.scores[0], .MusicXml) ?? return .Err("MusicXML export failed")
+    let exported = std.text.from_utf8(bytes) ?? return .Err("invalid MusicXML text")
+    .Ok(Route { xml: move exported, order: move order, hidden: .Some(at) })
+}
+
 fn navigation_imports() -> u8 needs { bscore.Machine, std.tasks.Tasks } {
-    let cases: Vec<(str, str, Vec<u64>)> = []
+    let cases: Vec<(str, Result<Route, str>)> = []
     for setting in ["yes", "no"] {
         let order: Vec<u64> = if setting == "yes" { [1, 2, 3, 1, 2, 3] } else { [1, 2, 3] }
         let xml = journey([("", ""), ("", ""), ("", instruction("D.C.", "dacapo='$setting'"))])
-        cases.push(("Da Capo $setting", move xml, move order))
+        cases.push(("Da Capo $setting", .Ok(Route { xml: move xml, order: move order })))
     }
     // Reuse A and B for both roles. To Coda ends bar 3 on the second
     // visit. Bar 4 sends playback back before it can reach either coda.
@@ -85,14 +139,20 @@ fn navigation_imports() -> u8 needs { bscore.Machine, std.tasks.Tasks } {
                 order.push(3)
                 if finish == "A" { order.push(5) }
                 order.push(6)
-                cases.push(("$label segno $start coda $finish", move xml, move order))
+                cases.push(("$label segno $start coda $finish", .Ok(Route { xml: move xml, order: move order })))
             }
         }
     }
+    for dc in [false, true] {
+        let prefix = if dc { "D.C." } else { "D.S." }
+        for (label, ending) in [("plain", Ending.Plain), ("Fine", .Fine), ("Coda", .Coda)] {
+            cases.push(("hidden $prefix $label", hidden_route(dc, ending)))
+        }
+    }
     let failures = 0u64
-    for (label, xml, order) in cases {
+    for (label, result) in cases {
         for infer in [false, true] {
-            let detail = route_case(xml, order, infer)
+            let detail = match result { .Ok(route) => route.check(infer), .Err(reason) => reason.clone() }
             if detail.is_empty() { continue }
             failures += 1
             say("FAIL navigation $label infer=$infer $detail")
@@ -114,42 +174,10 @@ test "a wrong return changes both the expanded bars and the timed MIDI attacks" 
     }
 }
 
-test "MusicXML returns follow the named signs and Da Capo switch through MSCZ reopen" {
+test "visible and hidden MusicXML returns follow their signs and endings through native reopen" {
     provide { std.sys.Host } {
         provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
             assert navigation_imports() == 0
-        }
-    }
-}
-
-test "hidden Fine and Coda returns keep their MIDI attacks after MusicXML export" {
-    provide { std.sys.Host } {
-        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
-            let fine = instruction("Fine", "fine='yes'")
-            let turn = instruction("To Coda", "tocoda='B'")
-            let sign = MarkerPlace.Direction.sign("segno", "S")
-            let a = MarkerPlace.Direction.sign("coda", "A")
-            let b = MarkerPlace.Direction.sign("coda", "B")
-            let dc = instruction("D.C. al Fine", "dacapo='yes'")
-            let ds = instruction("D.S. al Coda", "dalsegno='S'")
-            let cases: Vec<(str, Vec<u64>)> = [
-                (journey([("", ""), ("", fine), ("", dc)]), [1,2,3,1,2]),
-                (journey([("", ""), (sign, turn), ("", ds), (a, ""), (b, "")]), [1,2,3,2,5])
-            ]
-            for (xml, order) in cases {
-                let d = bscore.read_document("jump.musicxml", std.bytes.of_str(xml), bscore.OpenParams {})?
-                let bar = d.scores[0].measure_at(ms_score.Fraction.new(2, 1))
-                let jump = d.scores[0].child(bar, .Jump)
-                assert jump.ok()
-                d.scores[0].set(jump, .Visible, .Bool(false))
-                assert route_difference(d.scores[0], order).is_empty()
-                let bytes = bscore.encode_score("back.musicxml", "back", d.scores[0], .MusicXml)?
-                let exported = std.text.from_utf8(bytes)?
-                for infer in [false, true] {
-                    let problem = route_case(exported, order, infer)
-                    std.test.assert_eq("hidden jump $problem", problem, "")
-                }
-            }
         }
     }
 }
