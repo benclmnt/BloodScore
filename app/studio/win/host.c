@@ -6,6 +6,7 @@
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <dbt.h>
+#include <dlgs.h>
 
 HWND studio_window;
 // Blood UI owns this handle and can wake a blocked poll from any thread.
@@ -114,6 +115,19 @@ static void changed_theme(void) {
 static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     (void)data;
     switch (msg) {
+    case WM_ENTERIDLE:
+        if (wp == MSGF_DIALOGBOX && GetWindow((HWND)lp, GW_OWNER) == w) {
+            // Open and Save As limit the File name edit to MAX_PATH - 1.
+            // A pasted path can otherwise become a different, valid destination.
+            HWND combo = GetDlgItem((HWND)lp, cmb13);
+            WCHAR name[32];
+            if (combo && GetClassNameW(combo, name, ARRAYSIZE(name)) && !wcscmp(name, WC_COMBOBOXEXW)) {
+                HWND edit = (HWND)SendMessageW(combo, CBEM_GETEDITCONTROL, 0, 0);
+                if (edit && SendMessageW(edit, EM_GETLIMITTEXT, 0, 0) == MAX_PATH - 1)
+                    SendMessageW(edit, EM_SETLIMITTEXT, 32767, 0);
+            }
+        }
+        break;
     case WM_COMMAND:
         if (HIWORD(wp) || lp) break;
         {
