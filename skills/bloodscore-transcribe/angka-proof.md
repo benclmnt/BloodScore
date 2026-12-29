@@ -179,7 +179,7 @@ With the arcs clear, keep any legible accidental stroke and octave dots on the h
 
 Run `bscore --lyrics-check draft.angka`. Each gap prevents export. If only pitches are hidden and every `?` carries a mark, check the lyric counts in that bar too. Each marked gap counts as one note, so `[2?~]` takes two syllables and `[2~?']` takes one when the 2 is a fresh attack. A fermata on a hidden note (`?@`) also counts as one note. If the fermata or breath might belong to a rest, use a bare `?` and record the mark separately.
 
-A bare `?` defers that bar's lyrics. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
+A bare `?` defers the syllable count, not the spelling of lyric controls. Keep the visible words on their own verse rows. For example, if the checker flags `w1: Pa-gi | Ku`, check which side of the barline *Ku* belongs on before moving it. Keep every visible note and rest after the gap so the checker can verify ties and lyrics in the next bar. If only continuation dots follow the gap, a hidden tie could still enter a note at the next bar line.
 
 If an arc disappears into glare, follow its other end even across a whole bar. In `| 1 2 ? |` followed by `| 4 5 6 |` and `| 5) 4 3 |`, a verse with no new syllable in the middle bar can have `w1: |` there. Check the other verses separately. If a retake shows the arc did not cover the whole bar, recheck the slur endpoints and the blank columns before changing the lyrics.
 

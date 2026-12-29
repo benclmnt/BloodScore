@@ -187,7 +187,7 @@ If the digit is hidden but you can see an octave dot or accidental stroke, keep 
 
 A marked question mark stands for one pitched note. The checker can still count the syllables in that bar. For example, `| 1 [2(?] 3 |` has four attacks and `| 1 [2~?'] 3 |` has three because the unreadable note continues the 2. Use `?@` for a fermata or `?'` for a breath only when you can tell the hidden digit is a note. If it might be a rest, use a bare `?` and record the mark separately.
 
-A bare question mark could hide a rest or several notes. The checker skips that bar's lyric count but still checks ties between visible notes. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. A rest at the start of that bar rules out the tie.
+A bare question mark could hide a rest or several notes. The checker skips that bar's lyric count but still checks ties between visible notes. Even when a gap or a broken tie prevents counting attacks, it checks verse numbers, their order and the syntax of each lyric row. For example, `w1: Pa-gi | Ku` still puts text after a bar checkpoint. In `| 1 ? [23] 4~ |` the next bar must start on a tied 4. In `| 1 2 ? . |` the dot continues a hidden event, so a tie might change the next bar's count. A rest at the start of that bar rules out the tie.
 
 If the next bar is `| 4 5 [6~6] 7 |`, it has three sung notes if the 4 continues a tie and four otherwise. The checker flags any row outside those two counts. It also flags a three-slot verse alongside a four-slot verse because both must follow the same melody.
 
