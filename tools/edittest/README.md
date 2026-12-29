@@ -55,6 +55,11 @@ timeline, default clef and both written and concert clefs in the master and
 every part, including those hidden while a staff shows frets. A treble or
 bass clef can follow the link only onto another standard staff.
 
+On a score with existing parts, `parts` also looks for local notes and
+marks such as a player's own fingering. It hides another voice on the
+same staff and checks the surviving music on its new tracks. The script
+includes undo and redo, with an MSCZ save and reopen at every step.
+
 Use the differential script on a sequence of headless actions with cached
 unedited MSCX baselines. It reuses `compare-edits.sh` and its extension and
 allows at most one batched MuseScore launch. Undo, redo, clipboard, slur
