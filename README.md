@@ -11,22 +11,21 @@ command-line flags.
 
 | Score | Open (BloodScore) | Open (MuseScore 4.7.8) | Memory (BloodScore) | Memory (MuseScore 4.7.8) |
 |---|---|---|---|---|
-| Beethoven 9 / IV | 0.14 s | 7.25 s | 183 MiB | 865 MiB |
-| Beethoven 9 / I | 0.15 s | 4.94 s | 107 MiB | 555 MiB |
-| Bruckner 5 / IV | 0.12 s | 4.49 s | 123 MiB | 660 MiB |
-| Bach, Goldberg Variations | 0.10 s | 4.50 s | 85 MiB | 405 MiB |
+| Beethoven 9 / IV | 0.10 s | 4.89 s | 175 MiB | 874 MiB |
+| Beethoven 9 / I | 0.07 s | 8.58 s | 104 MiB | 563 MiB |
+| Bruckner 5 / IV | 0.09 s | 9.91 s | 121 MiB | 665 MiB |
 
-Measured on a MacBook Pro (M5 Pro) on 25 December 2026 (`tools/bench.sh load`): best of several runs on an idle machine, peak
-resident memory, with each application's output verified against the other's.
+Measured on a MacBook Pro (M5 Pro) with BloodScore 0.1.1 on 29 December 2026 (`tools/bench.sh load`): best of three runs
+with other build jobs paused, peak resident memory, with each application's output verified against the other's.
 
 Website: [bloodscore.org](https://bloodscore.org)
 
 ## Download
 
-BloodScore 0.1.0 requires macOS 15 or later on Apple silicon. Download `BloodScore.dmg` from
+**macOS** (15 or later, Apple silicon): download `BloodScore.dmg` from
 [Releases](https://github.com/benclmnt/BloodScore/releases/latest) and drag BloodScore to Applications.
 
-This first release is ad-hoc signed rather than notarised by Apple, so macOS blocks it on first launch. To open it:
+The app is ad-hoc signed rather than notarised by Apple, so macOS blocks it on first launch. To open it:
 
 1. Open BloodScore once; when macOS states it cannot verify the developer, click **Done**.
 2. Open **System Settings → Privacy & Security**, scroll to *BloodScore was blocked*, and click **Open Anyway**.
@@ -37,7 +36,12 @@ Alternatively, run in Terminal:
 xattr -dr com.apple.quarantine /Applications/BloodScore.app
 ```
 
-Linux and Windows builds are planned; [bloodscore.org](https://bloodscore.org) can email you when they ship.
+**Windows** (x64, preview): download `BloodScore-windows-x64.zip`, extract it and open `studio.exe`. The app is unsigned,
+so SmartScreen may warn on first launch: choose *More info*, then *Run anyway*. Checked by automated tests on Windows
+Server; not yet on Windows 11 or with real audio and MIDI hardware.
+
+**Linux** (x86-64, preview): download `BloodScore-studio-0.1.1-x86_64-linux-gnu.tar.gz`, extract it and run
+`bin/bloodscore`. Checked on Ubuntu 22.04 and 24.04 under X11 and Wayland. No Flatpak yet.
 
 ## Features
 
