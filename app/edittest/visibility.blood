@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// A voice number here is the source slot on one occurrence. It stays
+// fixed while the visible tracks close up and expand again.
+@derive(Copy)
+struct PartVoice {
+    part: u64
+    staff: u64
+    voice: u64
+}
+
+fn PartVoice.parse(w: [str]) -> Option<PartVoice> {
+    if w.len() != 5 { return .None }
+    let part = std.num.parse_u64(w[2]) ?? return .None
+    let staff = std.num.parse_u64(w[3]) ?? return .None
+    let voice = std.num.parse_u64(w[4]) ?? return .None
+    if part >= std.u32.MAX.to_u64() || staff >= ms_score.NO_TRACK.to_u64() / ms_score.VOICES || voice >= ms_score.VOICES { return .None }
+    .Some(PartVoice { part, staff, voice })
+}
+
+fn PartVoice.hide(v: PartVoice) -> ms_edit.Contract {
+    let first = v.staff * ms_score.VOICES
+    ms_edit.Contract { action: "hide-voice", effect: .HideVoice(v.part + 1, v.voice),
+        first_track: first, end_track: first + ms_score.VOICES }
+}
+
+fn PartVoice.change(v: PartVoice, mut s: bscore.Session, visible: bool) -> Option<ms_score.VoiceChange> needs { std.tasks.Tasks } {
+    if v.part >= s.e.doc.excerpts.len() { return .None }
+    let cur = s.e.doc.excerpts[v.part].score
+    if v.staff >= s.e.doc.scores[cur].staves.len() { return .None }
+    let expected = s.e.doc.scores[cur].staves[v.staff].visible_voices
+    let old = expected
+    if s.e.doc.master_staff(cur, v.staff).is_some() && (visible || [x for x in expected if x].len() >= 2) {
+        expected[v.voice] = visible
+    }
+    // Keep the session layout and both history views on the master.
+    let result = ms_score.VoiceChange.Unchanged
+    s.e.run(if visible { "show" } else { "hide" }) { mut e =>
+        let master = e.view.clone()
+        e.show(ms_edit.View { cur })
+        result = e.show_voice(v.staff, v.voice, visible)
+        e.show(move master)
+    }
+    s.relayout()
+    let actual = s.e.doc.scores[cur].staves[v.staff].visible_voices
+    if result == .PartOnly {
+        if visible || actual != old || expected == old { return .None }
+    } else if actual != expected || (result == .Changed) != (old != expected) { return .None }
+    .Some(result)
+}
+
+priv fn mappings(d: ms_score.Doc) -> Vec<Vec<(u16, u16)>> {
+    [ex.tracks.clone() for ex in d.excerpts]
+}
+
+// The hidden state may legitimately omit an entire track. Compare the
+// restored state to the original, including private attachments and the
+// membership of each link group, even if its number was reallocated.
+fn proof_voice(d: ms_score.Doc, w: [str]) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let .Some(v) = PartVoice.parse(w) else { return "expected part, staff and voice" }
+    let s = bscore.Session.open(d.clone())
+    let c = v.hide()
+    c.resolve_tracks(s.e.doc)
+    let first = saved(s.e.doc)
+    let before = ms_edit.inventory(s.e.doc)
+    let tracks = mappings(s.e.doc)
+    let baseline = Issues {}
+    let initial = inspect(s.e.doc, mut baseline, [], ms_edit.Contract { action: "open" }, "", s.layout.bars)
+    if !initial.is_empty() { return initial }
+    let snapshots: Vec<Vec<u8>> = [first.clone()]
+    for visible in [false, true] {
+        let change = v.change(mut s, visible) ?? return "incorrect part voice visibility"
+        let bytes = saved(s.e.doc)
+        let rows = ms_edit.inventory(s.e.doc)
+        if change == .PartOnly && w[1] == "proof-local-voice" {
+            if s.e.history_at() != 0 || bytes != first || rows != before || mappings(s.e.doc) != tracks || s.e.can_redo() { return "refusal changed score or history" }
+            return "refused"
+        }
+        if change != .Changed { return "incorrect part voice visibility" }
+        if s.e.history_at() != snapshots.len() { return "expected one history entry per visibility change" }
+        if visible {
+            if mappings(s.e.doc) != tracks { return "show changed part voice mapping" }
+            let restored = ms_edit.check(canonical(before.clone()), canonical(rows.clone()), ms_edit.Contract { action: "show" })
+            if !restored.is_empty() { return restored[0].message() }
+        } else {
+            let hidden = ms_edit.check(before, rows, c)
+            if !hidden.is_empty() { return hidden[0].message() }
+        }
+        let staff = c.staff_difference(s.e.doc)
+        if !staff.is_empty() { return staff }
+        let issues = Issues {}
+        let problem = inspect(s.e.doc, mut issues, [], ms_edit.Contract { action: "open" }, "", s.layout.bars)
+        if !problem.is_empty() { return problem }
+        let loss = issues.new_loss(baseline)
+        if !loss.is_empty() { return loss }
+        snapshots.push(bytes.clone())
+        let journal = history(mut s, first, bytes, mut snapshots, true)
+        if !journal.is_empty() { return journal }
+    }
+    ""
+}
+
+test "a part voice address requires exactly three unsigned indices in range" {
+    for w in ["0 0", "0 0 0 0", "-1 0 0", "0 x 0", "0 0 4", "0 65535 1", "4294967295 0 1"] {
+        assert PartVoice.parse(bscore.words("case hide-voice $w")).is_none()
+    }
+    let .Some(v) = PartVoice.parse(bscore.words("case hide-voice 3 2 1")) else { return assert false }
+    let c = v.hide()
+    assert c.first_track == 8 && c.end_track == 12
+    let .HideVoice(part, voice) = c.effect else { return assert false }
+    assert part == 4 && voice == 1
+}
+
+test "hiding a shared voice and showing it again keeps the other voice's private fingering" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let path = "tools/edittest/regress/local-fingering.mscx"
+            let d = bscore.read_document(path, std.sys.Fs.read(path)?, bscore.OpenParams {})?
+            let detail = proof_voice(d, bscore.words("case proof-voice 0 0 0"))
+            std.test.assert_eq("shared voice $detail", detail, "")
+            let refusal = proof_voice(d, bscore.words("case proof-local-voice 0 0 1"))
+            std.test.assert_eq("local voice $refusal", refusal, "refused")
+        }
+    }
+}
