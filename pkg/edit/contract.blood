@@ -566,6 +566,13 @@ pub fn strip_single_links(mut rows: Vec<Content>, display: Set<u32> = Set.new())
     }
 }
 
+/// Only ranges include the marks that apply to a voice.
+@derive(Copy)
+pub enum VoiceSelection {
+    Range
+    Notes
+}
+
 /// A time interval is half open. Insertion and deletion move the
 /// unselected suffix, including the far ends of crossing lines.
 @derive(Copy)
@@ -582,7 +589,7 @@ pub enum Effect {
     Assign(ms_score.VoiceAssignment)
     ConcertPitch
     Transpose(i32, bool)
-    Voice(u64)
+    Voice(u64, VoiceSelection)
     RepeatNotes
     Paste(ms_score.Fraction)
     Exchange(u64, u64)
@@ -620,6 +627,7 @@ pub struct Contract {
     hide_source: Option<u16> = .None
     hidden: Option<HiddenTrack> = .None
     looks: Vec<VoiceLook> = []
+    mark_parts: Vec<MarkPart> = []
     spans: Vec<Content> = []
     plans: Vec<StaffPlan> = []
     swapped: Vec<Content> = []
@@ -873,7 +881,10 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
         c.resolve_replaced_rolls(d)
     }
     if c.effect is .NoteInput { c.resolve_repeat_entry(d) }
-    if c.effect is .Voice { c.resolve_bare_sides(s) }
+    if c.effect is .Voice(voice, selection) {
+        c.resolve_bare_sides(s)
+        if selection is .Range { c.resolve_mark_parts(d, voice) }
+    }
     if c.effect is .Voice | .Exchange {
         c.looks = c.voice_looks(d)
         c.resolve_voice_spans(d)
@@ -1035,7 +1046,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         .HideVoice(score, _) => r.score.to_u64() == score && !(r.kind is .Measure) && !r.kind.is_box()
         // A voice move can merge chords and split rests. Individual
         // attacks, words and markings are checked separately below.
-        .Voice(_) => r.kind is .Chord | .Rest | .Accidental | .Tuplet || r.kind.has_voice_assignment() ||
+        .Voice(_, _) => r.kind is .Chord | .Rest | .Accidental | .Tuplet ||
             r.score != 0 && voice_item(r)
         .Explode => !r.frame && !r.system && !(r.kind is .Measure | .Jump | .Marker | .Volta | .Keysig | .Timesig | .BarLine | .LayoutBreak | .Breath) && !r.kind.is_box()
         .Paste(_) => !r.frame && !(r.kind is .Measure | .Jump | .Marker | .Volta | .Keysig | .Timesig | .BarLine | .LayoutBreak) && !r.kind.is_box()
@@ -1321,7 +1332,7 @@ priv fn voice_track(track: u16, effect: Effect) -> u16 {
     if track == ms_score.NO_TRACK { return track }
     let v = track.to_u64() % ms_score.VOICES
     if effect is .Exchange(a, b) { return on_voice(track, if v == a { b } else { a }) }
-    if effect is .Voice(voice) { return on_voice(track, voice) }
+    if effect is .Voice(voice, _) { return on_voice(track, voice) }
     track
 }
 
@@ -1404,27 +1415,6 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
         return compare_rows(before, paired_members(before, after), c)
     }
     if c.effect is .Swap && !c.swapped.is_empty() { return compare_rows(c.swapped, after, c) }
-    if c.effect is .Assign(scope) {
-        // A range takes every hairpin it crosses, even when the start
-        // is in a previous measure. Only actual linked copies follow.
-        let links: Set<u32> = Set.new()
-        let expected = before.to_vec()
-        for r in mut expected {
-            if r.score != 0 || !r.kind.has_voice_assignment() || r.at >= c.to { continue }
-            if r.at < c.from && (!(r.kind is .Hairpin) || r.at.add(r.length) <= c.from) { continue }
-            let t = r.track.to_u64()
-            if !c.direct_track(t) { continue }
-            if r.link != 0 { links.insert(r.link) }
-            assign_mark(mut r, scope)
-        }
-        if !links.is_empty() {
-            for r in mut expected {
-                if r.kind.has_voice_assignment() && links.contains(r.link) { assign_mark(mut r, scope) }
-            }
-        }
-        expected.sort()
-        return compare_rows(expected, after, Contract { action: c.action.clone() })
-    }
     if c.effect is .Instrument {
         // A new transposition can respell notes, but cannot take away
         // a sounding pitch, change its properties or break a link.
@@ -1446,11 +1436,38 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
     compare_rows(before, after, c)
 }
 
-// A dynamic or expression shared between voices belongs on the
-// staff's first track. A hairpin keeps both of its original tracks.
-priv fn assign_mark(mut r: Content, scope: ms_score.VoiceAssignment) {
-    r.assignment = scope
-    if !(r.kind is .Hairpin) && !(scope is .CurrentVoiceOnly) { r.track = on_voice(r.track, 0) }
+// A range takes the whole hairpin even when it begins in a previous
+// measure. Point marks belong only to the beat where they are written.
+priv fn Contract.selects_mark(c: Contract, r: Content) -> bool {
+    r.score == 0 && r.kind.has_voice_assignment() && c.direct_track(r.track.to_u64()) &&
+        r.at < c.to && (r.at >= c.from || r.kind is .Hairpin && r.at.add(r.length) > c.from)
+}
+
+priv fn Content.on_track(r: Content, track: u16) -> Content {
+    Content { track, track2: if r.kind is .Hairpin { track } else { r.track2 }, assignment: .CurrentVoiceOnly, ..r }
+}
+
+priv fn Contract.assign_mark(c: Contract, r: Content, mut expected: Vec<Content>) {
+    if c.effect is .Assign(scope) {
+        // Sharing a mark puts it on the first voice, except for lines.
+        let track = if r.kind is .Hairpin || scope is .CurrentVoiceOnly { r.track } else { on_voice(r.track, 0) }
+        expected.push(Content { track, assignment: scope, ..r })
+        return
+    }
+    let staff = r.track.to_u64() / ms_score.VOICES
+    for part in c.mark_parts {
+        if r.score == part.score && staff == part.staff {
+            if part.target is .Some(t) { expected.push(r.on_track(t)) }
+            return
+        }
+        // Moving out of a hidden voice creates a new copy in the
+        // visible destination. A local mark there is independent.
+        if r.score == 0 && r.link != 0 && staff == part.master && !part.shown[r.track.to_u64() % ms_score.VOICES] &&
+            part.target is .Some(t) {
+            expected.push(Content { score: part.score, ..r.on_track(t) })
+        }
+    }
+    expected.push(r.on_track(voice_track(r.track, c.effect)))
 }
 
 /// First inventory row at or after a specific position. Inventories are sorted by score and time.
@@ -1768,10 +1785,21 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if r.kind is .Timesig && r.track == 0 && r.at <= c.from { inherited.insert(r.score, r.meter) }
         }
     }
+    // A part or another staff follows the selected item only through
+    // its link. A mark merely at the same beat stays where it was.
+    let marks = c.effect is .Assign || c.effect is .Voice(_, selection) && selection is .Range
+    let links: Set<u32> = Set.new()
+    if marks {
+        for r in before { if r.link != 0 && c.selects_mark(r) { links.insert(r.link) } }
+    }
     let heads: Set<(u32, u16, u64)> = Set.new()
     for row in before {
         let r = row
         if inserting && r.opens_meter(c.from) { continue }
+        if marks && r.kind.has_voice_assignment() && (c.selects_mark(r) || links.contains(r.link)) {
+            c.assign_mark(r, mut expected)
+            continue
+        }
         if r.frame && r.legend_name != 0 && gone.contains((r.score, r.legend_name)) { continue }
         if c.effect is .Trim && r.frame && r.at > end { r.at = end }
         if !c.released.is_empty() && c.releases(r) {
@@ -2101,7 +2129,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         expected = move left
         expected.sort()
     }
-    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Trim | .Insert | .Delete | .Clear | .Paste | .RepeatNotes | .Explode | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation | .HideVoice { expected.sort() }
+    if expected.len() > before.len() || !heads.is_empty() || c.effect is .Assign | .Trim | .Insert | .Delete | .Clear | .Paste | .RepeatNotes | .Explode | .Voice | .Exchange | .Rhythm | .NoteInput | .LinkedArticulation | .HideVoice { expected.sort() }
     if c.effect is .Trim {
         for r in after {
             if r.kind is .Measure && r.at >= end { bad.push(Violation { action: c.action.clone(), row: r, added: true }) }
