@@ -128,3 +128,212 @@ test "restart session acknowledgement cannot consume a replaced record" {
         assert accepted.is_none() && std.sys.Fs.read(path)? == b"unrecognized"
     }
 }
+
+priv fn restart_question(s: App) -> u64 fails { RestartError } {
+    if s.restart is .Some(p) && p.step is .Ask(serial) { return serial }
+    fail .NotReady
+}
+
+priv fn save_at_restart(mut s: App) needs { bscore.Machine, std.tasks.Tasks } fails { std.NotFound } {
+    let .RestartWrite { serial, path } = s.jobs.pop()? else { assert false; return }
+    s.restart_write(serial, path)
+}
+
+priv fn restart_choose(mut s: App, move path: str) fails { std.NotFound } {
+    let .RestartPicker { serial, .. } = s.jobs.pop()? else { assert false; return }
+    s.restart_picker = .Some(serial)
+    s.host(.Save { tag: RESTART_PICKER, path })
+}
+
+priv fn add_bar(mut d: Doc) {
+    d.editor.begin("Measures")
+    d.editor.append_measures(1)
+    d.editor.end()
+}
+
+test "restart saves in place without closing and can cancel on the second document" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-save")?
+        defer dir.close_quiet()
+        let s = App { bindings: default_bindings() }
+        session_project(mut s, dir.path(), "One.mscz")?
+        session_project(mut s, dir.path(), "Two.mscz", true)?
+        let front = s.tab_ix()
+        let was = std.sys.Fs.read(s.docs[1].path)?
+        add_bar(mut s.docs[0])
+        s.docs[1].touched = true
+        s.begin_restart()?
+        assert s.tab_ix() == front && s.update_work() is .Busy
+        let first = restart_question(s)?
+        s.on(.Do { action: studio.tables.action_ix("quit") })
+        s.on(.Autosave)
+        assert !s.quitting && s.jobs.is_empty() && s.notation_tab().is_none()
+        s.on(.RestartAnswer { serial: first, save: true })
+        save_at_restart(mut s)?
+        assert !s.docs[0].dirty() && s.docs[1].dirty() && s.tab_ix() == front
+        assert bscore.open_project(s.docs[0].path, bscore.OpenParams {})?.score.measures.len() == 5
+        s.on(.RestartAnswer { serial: first, save: true })
+        assert s.jobs.is_empty()
+        let next = restart_question(s)?
+        assert next != first
+        s.on(.RestartAnswer { serial: next, save: false })
+        assert s.restart.is_none() && s.docs.len() == 2 && s.tab_ix() == front && !s.quit
+        assert s.docs[1].dirty() && std.sys.Fs.read(s.docs[1].path)? == was
+        assert (try s.snapshot_session()).is_err()
+    }
+}
+
+test "restart uses final Save As paths and part names and leaves the imported source intact" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-save")?
+        defer dir.close_quiet()
+        let s = App { bindings: default_bindings() }
+        let source = std.path.join(dir.path(), "Other.musicxml")
+        std.sys.Fs.write(source, b"unchanged")?
+        for path in ["", source.clone()] {
+            let _ = s.add_doc(path, "Other", NewScore { instruments: ["flute", "violoncello"], measures: 4 }.build())
+            do_it(mut s, "parts")
+            s.on(.Parts { msg: .Open { all: true } })
+            s.docs[s.active].touched = true
+        }
+        s.show_tab(1)
+        let a = std.path.join(dir.path(), "First.mscz")
+        let b = std.path.join(dir.path(), "Second.mscz")
+        s.begin_restart()?
+        for path in [a.clone(), b.clone()] {
+            let serial = restart_question(s)?
+            s.on(.RestartAnswer { serial, save: true })
+            restart_choose(mut s, path.clone())?
+            save_at_restart(mut s)?
+        }
+        let saved = s.snapshot_session()?
+        assert saved.active == 0 && saved.projects.len() == 2 && s.tab_ix() == 1
+        assert saved.projects[0].path == a && saved.projects[1].path == b
+        assert saved.projects[0].views.front.is_some() && saved.projects[1].views.parts.len() == 2
+        assert std.sys.Fs.read(source)? == b"unchanged"
+        let file = SessionFile { directory: dir.path().clone(), binding: [35u8; 32] }
+        file.store(saved)?
+        let t = App {}
+        let restored = t.restore_session(file)?
+        assert restored.missing.is_empty() && restored.pending.projects.is_empty()
+        assert t.tab_count() == s.tab_count() && t.tab_ix() == 1
+    }
+}
+
+test "restart refuses stale revisions before writing or consuming a cancelled picker" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-save")?
+        defer dir.close_quiet()
+        let s = App {}
+        session_project(mut s, dir.path(), "Original.mscz")?
+        let was = std.sys.Fs.read(s.docs[0].path)?
+        let _ = s.add_doc("", "New", NewScore { instruments: ["flute"], measures: 4 }.build())
+        for attempt in 0..4 {
+            s.begin_restart()?
+            let serial = restart_question(s)?
+            s.on(.RestartAnswer { serial, save: true })
+            if attempt == 0 { restart_choose(mut s, "")? }
+            else {
+                let chosen = if attempt == 1 { s.docs[0].path.clone() } else { std.path.join(dir.path(), "Saved.mscz") }
+                restart_choose(mut s, chosen)?
+                if attempt == 2 { add_bar(mut s.docs[1]) }
+                if attempt == 3 { add_bar(mut s.docs[0]) }
+                save_at_restart(mut s)?
+                if attempt == 1 { assert s.jobs.pop()? is .Error { .. } }
+            }
+            assert s.restart.is_none() && s.docs.len() == 2 && s.docs[1].dirty() && s.jobs.is_empty()
+            assert !std.sys.Fs.exists(std.path.join(dir.path(), "Saved.mscz"))?
+            assert std.sys.Fs.read(s.docs[0].path)? == was
+        }
+    }
+}
+
+test "restart waits for recovery and an explicit verified save before forgetting an autosave" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-save")?
+        defer dir.close_quiet()
+        let s = App {}
+        session_project(mut s, dir.path(), "Recovered.mscz")?
+        let path = s.docs[0].path.clone()
+        let was = std.sys.Fs.read(path)?
+        add_bar(mut s.docs[0])
+        assert autosave(mut s.docs[0])?.is_none()
+        let recovery = std.sys.Fs.read(autosave_path(path))?
+        s.docs[0].automatic = .Pending
+        assert (try s.begin_restart()).is_err() && s.restart.is_none()
+        let (book, bytes) = recover(path)?
+        s.put_recovered(0, move book, move bytes)
+        s.begin_restart()?
+        let first = restart_question(s)?
+        s.on(.RestartAnswer { serial: first, save: false })
+        assert s.docs[0].automatic is .Restored && s.jobs.is_empty()
+        assert std.sys.Fs.read(autosave_path(path))? == recovery && std.sys.Fs.read(path)? == was
+        s.begin_restart()?
+        let serial = restart_question(s)?
+        s.on(.RestartAnswer { serial, save: true })
+        save_at_restart(mut s)?
+        assert (try s.snapshot_session()).is_err()
+        assert s.jobs.pop()? is .Forget { path: old } && old == path
+        assert s.snapshot_session()?.projects.len() == 1
+        assert bscore.open_project(path, bscore.OpenParams {})?.score.measures.len() == 5
+    }
+}
+
+test "restart cannot publish after cancellation or publish twice and a failed record leaves the tabs usable" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-save")?
+        defer dir.close_quiet()
+        let s = App {}
+        session_project(mut s, dir.path(), "Original.mscz")?
+        let file = SessionFile { directory: dir.path().clone(), binding: [11u8; 32] }
+        s.begin_restart()?
+        let .Some(plan) = s.restart else { assert false; return }
+        let .Ready(serial) = plan.step else { assert false; return }
+        s.on(.RestartAnswer { serial, save: false })
+        let cancelled: Option<u64> = try s.publish_restart(file)
+        assert cancelled.is_none()
+        s.begin_restart()?
+        assert s.publish_restart(file)? == 1
+        let twice: Option<u64> = try s.publish_restart(file)
+        assert twice.is_none()
+        let data = file.read_record(false)?
+        let other = App {}
+        session_project(mut other, dir.path(), "Other.mscz")?
+        other.begin_restart()?
+        let occupied: Option<u64> = try other.publish_restart(file)
+        assert occupied.is_none()
+        assert file.read_record(false)?.view_of() == data.view_of()
+        assert other.restart.is_none() && !other.quit && other.notation_tab().is_some()
+    }
+}
+
+test "restart save refusal and a late picker after an external open never close or overwrite a score" {
+    provide { bscore.Machine, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("restart-save")?
+        defer dir.close_quiet()
+        let s = App {}
+        session_project(mut s, dir.path(), "Open.mscz")?
+        let path = s.docs[0].path.clone()
+        add_bar(mut s.docs[0])
+        s.begin_restart()?
+        let serial = restart_question(s)?
+        s.on(.RestartAnswer { serial, save: true })
+        std.sys.Fs.write(path, b"unexpected")?
+        save_at_restart(mut s)?
+        assert s.restart.is_none() && !s.quit && s.docs[0].dirty()
+        assert s.jobs.pop()? is .Error { .. } && std.sys.Fs.read(path)? == b"unexpected"
+        let t = App {}
+        let _ = t.add_doc("", "New", NewScore { instruments: ["flute"], measures: 4 }.build())
+        t.begin_restart()?
+        let ticket = restart_question(t)?
+        t.on(.RestartAnswer { serial: ticket, save: true })
+        let .RestartPicker { serial: pending, .. } = t.jobs.pop()? else { assert false; return }
+        t.restart_picker = .Some(pending)
+        t.host(.Open { path: path.clone() })
+        assert t.restart.is_none() && t.jobs.pop()? is .Load { .. }
+        assert (try t.begin_restart()).is_err()
+        t.host(.Save { tag: RESTART_PICKER, path: path.clone() })
+        assert t.jobs.is_empty() && t.docs[0].dirty() && t.restart_picker.is_none()
+        assert std.sys.Fs.read(path)? == b"unexpected"
+    }
+}

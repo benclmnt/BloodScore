@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: MIT
+/// A restart never runs the close loop. Save one revision at a time
+/// without selecting, closing or discarding any of the open documents.
+namespace studio
+
+struct RestartDoc {
+    id: u64
+    revision: u64
+    front: u64
+    tabs: Vec<(u64, Option<ReadingPosition>)>
+}
+
+priv fn Doc.before_restart(d: Doc) -> RestartDoc {
+    RestartDoc { id: d.id, revision: d.editor.revision(), front: d.tab,
+        tabs: [(d.tabs[i].id, d.position_of(i)) for i in 0..d.tabs.len()] }
+}
+
+@derive(Copy, Eq)
+enum RestartStep {
+    Ask(u64)
+    Pick(u64)
+    Write(u64)
+    Ready(u64)
+    Published
+}
+
+struct RestartPlan {
+    docs: Vec<RestartDoc>
+    active: u64
+    step: RestartStep
+    index: u64
+}
+
+/// A resize while a picker is open must not change the reading positions.
+/// The names of new part folders, on the other hand, come from Save As.
+fn RestartPlan.matches(p: RestartPlan, s: App) -> bool {
+    if p.active != s.active || p.docs.len() != s.docs.len() { return false }
+    for i in 0..p.docs.len() {
+        let d: view Doc = s.docs[i]
+        let old: view RestartDoc = p.docs[i]
+        if d.id != old.id || d.editor.revision() != old.revision || d.tab != old.front ||
+            d.tabs.len() != old.tabs.len() || d.automatic is .Pending { return false }
+        for j in 0..d.tabs.len() { if d.tabs[j].id != old.tabs[j].0 { return false } }
+    }
+    true
+}
+
+fn App.begin_restart(mut s: App) fails { RestartError } {
+    if s.update_work() is .Busy || s.dialog.is_some() || s.settings.is_some() ||
+        s.pressed.down || !s.keys_down.is_empty() || s.pace.clicked { fail .NotReady }
+    s.take_stored(true)
+    s.finish_typing(true)
+    s.finish_writing()
+    s.drop_loose_tie()
+    if s.update_work() is .Busy || s.docs.any({ d => d.automatic is .Pending || d.parts_lost }) { fail .NotReady }
+    s.next_restart_save([d.before_restart() for d in s.docs], 0)
+    s.settle_pace()
+}
+
+priv fn App.next_restart_save(mut s: App, move docs: Vec<RestartDoc>, from: u64) {
+    let serial = s.next_id
+    s.next_id += 1
+    let index = from
+    while index < s.docs.len() {
+        let d: view Doc = s.docs[index]
+        if d.dirty() || !is_project(d.path) || d.automatic != .Absent { break }
+        index += 1
+    }
+    let step: RestartStep = if index == s.docs.len() { .Ready(serial) } else { .Ask(serial) }
+    s.restart = .Some(RestartPlan { docs, active: s.active, step, index })
+}
+
+/// Ignore a late reply to an older prompt. For the current prompt,
+/// any intervening work cancels the whole pass before another write.
+priv fn App.take_restart(mut s: App, expected: RestartStep) -> Option<RestartPlan> {
+    if !(s.restart is .Some(plan) && plan.step == expected) { return .None }
+    let p = std.mem.replace(mut s.restart, .None)?
+    if !p.matches(s) || s.update_work() is .Busy { return .None }
+    .Some(move p)
+}
+
+fn App.answer_restart(mut s: App, serial: u64, save: bool) {
+    if !save && s.restart is .Some(plan) && plan.step == .Ready(serial) {
+        s.restart = .None
+        return
+    }
+    let .Some(p) = s.take_restart(.Ask(serial)) else { return }
+    if !save { return }
+    let d: view Doc = s.docs[p.index]
+    if d.save_in_place() {
+        p.step = .Write(serial)
+        s.jobs.push(.RestartWrite { serial, path: d.path.clone() })
+    } else {
+        p.step = .Pick(serial)
+        s.jobs.push(.RestartPicker { serial, name: d.save_name() })
+    }
+    s.restart = .Some(move p)
+}
+
+/// Native panels return a tag, not a document. Keep their ticket until
+/// the answer arrives, including after an intervening external open.
+const RESTART_PICKER: u8 = 7
+
+fn App.restart_path(mut s: App, move path: str) {
+    let .Some(serial) = std.mem.replace(mut s.restart_picker, .None) else { return }
+    let .Some(p) = s.take_restart(.Pick(serial)) else { return }
+    if path.is_empty() { return }
+    p.step = .Write(serial)
+    s.restart = .Some(move p)
+    s.jobs.push(.RestartWrite { serial, path })
+}
+
+fn App.restart_write(mut s: App, serial: u64, path: str) needs { bscore.Machine, std.tasks.Tasks } {
+    let .Some(p) = s.take_restart(.Write(serial)) else { return }
+    let ix = p.index
+    if s.docs.any({ d => (d.id != p.docs[ix].id || !is_project(d.path)) && bscore.is_same_file(path, d.path) }) {
+        s.jobs.push(.Error { title: "The score was not saved", text: "“${file_name(path)}” is open. Save the score under another name." })
+        return
+    }
+    if !s.write_project(ix, path, .SaveAs) { return }
+    if p.matches(s) { s.next_restart_save(move p.docs, ix + 1) }
+}
+
+fn draw_restart(s: App, p: RestartPlan, k: Look, mut v: ui.View<Msg>) {
+    let bg = v.style(k.bar())
+    let words = v.style(k.words(20.0, ui.FACE_SEMIBOLD))
+    let plain = v.style(k.push_button(false))
+    let accent = v.style(k.push_button(true))
+    let pad = ui.Insets { left: 32.0, top: 28.0, right: 32.0, bottom: 24.0 }
+    v.col("restart", ui.Box { style: bg, gap: 16.0, pad, ..ui.Box.fill() }) { mut v =>
+        if p.step is .Ask(serial) {
+            v.key(.Escape, ui.Mods {}, .RestartAnswer { serial, save: false })
+            v.text_box("title", "Save changes to “${s.docs[p.index].title}” before restarting?", .Fill, .Hug, words)
+            v.row("buttons", ui.Box { gap: 8.0, h: .Fixed { pt: 34.0 } }) { mut v =>
+                v.space()
+                v.button_box("cancel", "Cancel restart", .Fixed { pt: 144.0 }, .Fill, plain, .RestartAnswer { serial, save: false })
+                v.button_box("save", "Save", .Fixed { pt: 88.0 }, .Fill, accent, .RestartAnswer { serial, save: true })
+            }
+        } else {
+            if p.step is .Ready(serial) { v.key(.Escape, ui.Mods {}, .RestartAnswer { serial, save: false }) }
+            v.text("title", "Preparing to restart…", words)
+        }
+    }
+}
