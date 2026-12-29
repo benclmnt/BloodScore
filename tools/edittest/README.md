@@ -113,7 +113,13 @@ quarters, with late divisions like Logic and tiny durations like Noteflight.
 Every pitch must sound once for at least 20 ms. Compare neighbouring
 quarters with quarters and graces with graces: velocity gain squared times
 duration must agree within a factor of two (about 3 dB), independently of
-the installed sound bank. Run just the sound check with
+the installed sound bank.
+
+`ALTERATIONS` compares the signs on 64 engraved noteheads with MuseScore
+4.7.8's SVG. Alternate each quarter-tone alteration of C with sharp,
+flat, explicit zero or omitted alter. No note specifies an accidental.
+Both quarter tones in each bar must show their signs, even when the
+intervening ordinary sign exists only in layout. Run these two probes with
 `blood run --frozen edittest.main -- --check-imports --extra`.
 
 `KINDS` lists live, non-generated elements before the first save. Normal
