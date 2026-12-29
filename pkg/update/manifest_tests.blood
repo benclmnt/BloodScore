@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+namespace update
+
+priv const CURRENT: Version = Version { major: 0, minor: 1, patch: 9 }
+priv const NEXT: Version = Version { major: 0, minor: 1, patch: 10 }
+priv const OS: Version = Version { major: 10, minor: 0, patch: 0 }
+
+priv fn asset(name: str) -> AssetRecord {
+    AssetRecord {
+        name: name.clone(), size: 4, expanded: 123, sha256: std.enc.hex_32(std.crypto.sha256(b"data"))
+        , inventory: std.enc.hex_32(std.crypto.sha256(b"list")), minimum: OS, protocol: 1
+    }
+}
+
+priv fn example() -> Manifest {
+    Manifest {
+        schema: 1, product: "BloodScore", channel: "stable", version: NEXT, tag: "v0.1.10", serial: 10
+        , changes: ["Parts open faster."], mac_arm64: asset("BloodScore.dmg"), windows_x64: asset("BloodScore-windows-x64.zip")
+        , linux_x64: asset("BloodScore-studio-0.1.10-x86_64-linux-gnu.tar.gz")
+    }
+}
+
+priv fn signed_example(text: str, highest: Option<Accepted> = .None) -> Release fails { Rejection } {
+    let seed = [17u8; 32]
+    let data = std.bytes.of_str(text)
+    let signature = std.crypto.ed25519_sign_bytes(seed, data)
+    verify_manifest(std.crypto.ed25519_public(seed), data, signature, "v0.1.10", CURRENT, highest)?
+}
+
+test "a signature covers exact bytes including release notes before parsing" {
+    let text = std.json.encode(example())
+    let data = std.bytes.of_str(text)
+    let seed = [17u8; 32]
+    let key = std.crypto.ed25519_public(seed)
+    let signature = std.crypto.ed25519_sign_bytes(seed, data)
+    for edit in [text.replace("faster", "slower"), "$text ", "{"] {
+        assert (try verify_manifest(key, std.bytes.of_str(edit), signature, "v0.1.10", CURRENT, .None)) is .Err(.Signature)
+    }
+    assert (try verify_manifest(key, data, b"", "v0.1.10", CURRENT, .None)) is .Err(.Signature)
+    assert (try verify_manifest(key, data, signature, "v0.1.11", CURRENT, .None)) is .Err(.WrongRelease)
+    assert (try verify_manifest(key, data, signature, "v0.1.10", NEXT, .None)) is .Err(.WrongRelease)
+    assert (try verify_manifest(std.crypto.ed25519_public([18u8; 32]), data, signature, "v0.1.10", CURRENT, .None)) is .Err(.Signature)
+}
+
+test "signed but ambiguous, malformed and unsupported records fail closed" {
+    let text = std.json.encode(example())
+    for invalid in [
+        text.replace("\"schema\":1", "\"schema\":1,\"schema\":1"), text.replace("\"schema\":1", "\"schema\":2")
+        , text.replace("\"schema\":1", "\"schema\":1,\"source\":0"), text.replace("stable", "nightly")
+        , text.replace("BloodScore.dmg", "../BloodScore.dmg"), text.replace("windows-x64", "windows-arm64")
+        , text.replace("v0.1.10", "v0.01.10"), text.replace("linux-gnu", "windows"), text.replace("Parts open faster.", "<b>Now</b>")
+        , text.replace("Parts open faster.", "One\\nTwo"), text.replace("Parts open faster.", ""), text.replace(example().linux_x64.sha256, "ff")
+    ] { assert (try signed_example(invalid)).is_err() }
+}
+
+test "the high water mark permits an offline retry of the same release only" {
+    let m = example()
+    let text = std.json.encode(m)
+    let first = signed_example(text)?
+    assert signed_example(text, .Some(first.accepted))?.accepted == first.accepted
+    let newer = Accepted { version: Version { major: 1, minor: 0, patch: 0 }, serial: 8, ..first.accepted }
+    assert (try signed_example(text, .Some(newer))) is .Err(.Replay)
+    m.changes = ["Different."]
+    assert (try signed_example(std.json.encode(m), .Some(first.accepted))) is .Err(.Replay)
+    m.serial = 9
+    assert (try signed_example(std.json.encode(m), .Some(first.accepted))) is .Err(.Replay)
+}
+
+test "manual and incompatible installations receive only a release link" {
+    let m = example()
+    let text = std.json.encode(m)
+    let offer = signed_example(text)?.offer(.Manual, OS)
+    let .Notice { version, changes, link } = offer else {
+        assert false
+        return
+    }
+    assert version == NEXT && changes == m.changes
+    assert link == "https://github.com/benclmnt/BloodScore/releases/tag/v0.1.10"
+    assert signed_example(text)?.offer(.WindowsX64, CURRENT) is .Notice { .. }
+    m.linux_x64.protocol = 2
+    assert signed_example(std.json.encode(m))?.offer(.LinuxX64, OS) is .Notice { .. }
+}
+
+test "the chosen package and its inventory both need their signed digest" {
+    let m = example()
+    for destination in [Destination.WindowsX64, .LinuxX64] {
+        let offer = signed_example(std.json.encode(m))?.offer(destination, OS)
+        let .Install { version, changes, package } = offer else {
+            assert false
+            return
+        }
+        assert package.name == (if destination is .WindowsX64 { m.windows_x64.name } else { m.linux_x64.name })
+        let checked = package.verify(std.bytes.of_str("data"), std.bytes.of_str("list"))?
+        assert checked.expanded == 123
+        for data in ["", "dat", "date", "data!"] {
+            assert (try package.verify(std.bytes.of_str(data), std.bytes.of_str("list"))) is .Err(.Content)
+        }
+        assert (try package.verify(std.bytes.of_str("data"), std.bytes.of_str("lost"))) is .Err(.Content)
+    }
+}
+
+test "the signed inventory identifies the staged files independently of the journal" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("inventory")?
+        defer d.close_quiet()
+        let font = std.path.join(d.path(), "font")
+        std.sys.write_text(font, "original")?
+        let list = tree_inventory(d.path())?
+        let m = example()
+        m.windows_x64.inventory = std.enc.hex_32(std.crypto.sha256(list))
+        let release = signed_example(std.json.encode(m))?
+        let checked = release.windows.verify(std.bytes.of_str("data"), std.bytes.Bytes.into_vec(move list))?
+        assert identify(d.path())? == checked.tree
+        std.sys.write_text(font, "replaced")?
+        assert identify(d.path())? != checked.tree
+    }
+}

@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: MIT
+/// Version 1 uses the compact JSON emitted by the release tool. Check the
+/// detached signature on the wire bytes before decoding even the release notes.
+namespace update
+
+@derive(std.Json, Copy, Eq)
+struct Version {
+    major: u32
+    minor: u32
+    patch: u32
+}
+
+fn Version.text(v: Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+
+fn Version.newer(v: Version, older: Version) -> bool {
+    if v.major != older.major { return v.major > older.major }
+    if v.minor != older.minor { return v.minor > older.minor }
+    v.patch > older.patch
+}
+
+@derive(std.Json)
+struct AssetRecord {
+    name: str
+    size: u64
+    expanded: u64
+    sha256: str
+    inventory: str
+    minimum: Version
+    protocol: u32
+}
+
+/// Exactly one of each supported package. The platform and architecture are
+/// part of the field names so there is no "first matching asset" policy.
+@derive(std.Json)
+struct Manifest {
+    schema: u32
+    product: str
+    channel: str
+    tag: str
+    version: Version
+    serial: u64
+    changes: Vec<str>
+    mac_arm64: AssetRecord
+    windows_x64: AssetRecord
+    linux_x64: AssetRecord
+}
+
+@derive(Copy, Eq)
+struct Accepted {
+    version: Version
+    serial: u64
+    digest: [u8; 32]
+}
+
+struct Archive {
+    name: str
+    size: u64
+    expanded: u64
+    digest: [u8; 32]
+    tree: Tree
+    minimum: Version
+    protocol: u32
+}
+
+struct Release {
+    accepted: Accepted
+    version: Version
+    changes: Vec<str>
+    windows: Archive
+    linux: Archive
+}
+
+@derive(Copy, Eq)
+enum Rejection { Signature, Format, WrongRelease, Replay, Content }
+
+priv fn digest(text: str) -> [u8; 32] fails { Rejection } {
+    let bytes = [0u8; 32]
+    if text.len() != 64 || !std.enc.is_lower_hex(text) { fail .Format }
+    std.enc.hex_decode(text, mut bytes) ?? fail .Format
+    bytes
+}
+
+priv fn archive(record: AssetRecord, expected: str) -> Archive fails { Rejection } {
+    if record.name != expected || record.protocol == 0 || record.size == 0 || record.expanded == 0 { fail .Format }
+    Archive {
+        name: expected.clone(), size: record.size, expanded: record.expanded, minimum: record.minimum
+        , protocol: record.protocol, digest: digest(record.sha256)?, tree: Tree { digest: digest(record.inventory)? }
+    }
+}
+
+fn verify_manifest(key: [u8; 32], data: [u8], signature: [u8], tag: str, installed: Version, highest: Option<Accepted>) -> Release fails { Rejection } {
+    if data.len() > 16384 || signature.len() != 64 || std.crypto.ed25519_verify_bytes(key, data, signature) != .Valid { fail .Signature }
+    let m = std.json.decode_bytes<Manifest>(data) ?? fail .Format
+    // Reject duplicates, unknown keys and alternate encodings even when
+    // signed. Both signer and reader must agree on every field.
+    if std.bytes.of_str(std.json.encode(m)) != data { fail .Format }
+    if m.schema != 1 || m.product != "BloodScore" || m.channel != "stable" || m.serial == 0 { fail .Format }
+    let version = m.version.text()
+    if m.tag != "v$version" || tag != m.tag || !m.version.newer(installed) { fail .WrongRelease }
+    let accepted = Accepted { version: m.version, serial: m.serial, digest: std.crypto.sha256(data) }
+    if highest is .Some(old) && (old.version.newer(m.version) || old.serial > m.serial || old.serial == m.serial && old != accepted) { fail .Replay }
+    if m.changes.is_empty() || m.changes.len() > 3 { fail .Format }
+    for line in m.changes {
+        if line.len() > 320 || line.is_empty() || line.trim() != line { fail .Format }
+        for c in line.chars() {
+            if c < 32 || c >= 127 && c <= 159 || c == '<' || c == '>' || c >= 0x2028 && c <= 0x202e || c >= 0x2066 && c <= 0x2069 { fail .Format }
+        }
+    }
+    archive(m.mac_arm64, "BloodScore.dmg")?
+    let windows = archive(m.windows_x64, "BloodScore-windows-x64.zip")?
+    let linux = archive(m.linux_x64, "BloodScore-studio-$version-x86_64-linux-gnu.tar.gz")?
+    Release { accepted, version: m.version, changes: m.changes, windows, linux }
+}
+
+fn Release.link(r: Release) -> str { "https://github.com/benclmnt/BloodScore/releases/tag/v${r.version.text()}" }
+
+/// Only local eligibility can produce these alternatives. No Mac install path exists.
+@derive(Copy)
+enum Destination { Manual, WindowsX64, LinuxX64 }
+
+enum Offer {
+    Notice { version: Version, changes: Vec<str>, link: str }
+    Install { version: Version, changes: Vec<str>, package: Archive }
+}
+
+fn Release.offer(move r: Release, where_to: Destination, os: Version) -> Offer {
+    let link = r.link()
+    let file = match where_to {
+        .Manual => return .Notice { version: r.version, changes: r.changes, link }
+        .WindowsX64 => r.windows
+        .LinuxX64 => r.linux
+    }
+    if file.protocol != 1 || file.minimum.newer(os) { return .Notice { version: r.version, changes: r.changes, link } }
+    .Install { version: r.version, changes: r.changes, package: file }
+}
+
+/// Keep the verified bytes, so an unpacker never needs to reopen the download.
+struct CheckedDownload {
+    archive: Vec<u8>
+    inventory: Vec<u8>
+    tree: Tree
+    expanded: u64
+}
+
+fn Archive.verify(a: Archive, move data: Vec<u8>, move inventory: Vec<u8>) -> CheckedDownload fails { Rejection } {
+    if data.len() != a.size || std.crypto.sha256(data) != a.digest || std.crypto.sha256(inventory) != a.tree.digest { fail .Content }
+    CheckedDownload { archive: move data, inventory: move inventory, tree: a.tree, expanded: a.expanded }
+}
