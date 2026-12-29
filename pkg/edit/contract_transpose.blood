@@ -48,6 +48,9 @@ struct TransposePlan {
     until: Vec<Vec<ms_score.Fraction>> = []
     unnamed: Map<(u32, u16, u64), u64> = Map.new()
     keys: bool = false
+    // Notes tied to the range move with it. Their bars, by score and
+    // staff, can need other accidentals from there on.
+    carried: Vec<(u64, u64, ms_score.Fraction, ms_score.Fraction)> = []
 }
 
 priv fn Contract.inherited_signs(c: Contract, s: ms_score.Score, staff: u64) -> ms_score.Fraction {
@@ -94,33 +97,49 @@ pub fn Contract.resolve_transpose(mut c: Contract, d: ms_score.Doc, list: Option
     c.opening.clear()
     if c.from >= c.to { c.effect = .Preserve; return }
     let source: view ms_score.Score = d.scores[0]
-    let selected: Set<ms_score.ItemId> = Set.new()
-    // Tied notes are one sound, so a chosen note takes the others along.
-    if list is .Some(notes) { for id in notes { for x in tied_notes(source, id) { selected.insert(x) } } }
-    let targets: Map<ms_score.ItemId, ProjectedPitch> = Map.new()
-    let linked: Map<u32, ProjectedPitch> = Map.new()
-    for i in 1..source.items.len() {
-        let id = ms_score.ItemId.of(i)
-        if !(source.kind(id) is .Note) || !source.alive(id) || source.track(id) >= source.ntracks() { continue }
-        let at = source.tick(id)
-        let staff = source.staff_of(id)
-        if list.is_some() {
-            if !selected.contains(id) { continue }
-        } else {
-            let t = source.track(id)
+    let chosen: Vec<ms_score.ItemId> = []
+    if list is .Some(notes) {
+        for id in notes { chosen.push(id) }
+    } else {
+        for i in 1..source.items.len() {
+            let id = ms_score.ItemId.of(i)
+            if !(source.kind(id) is .Note) || !source.alive(id) || source.track(id) >= source.ntracks() { continue }
+            let (at, t) = (source.tick(id), source.track(id))
             if at < c.from || at >= c.to || t < c.first_track || t >= c.end_track { continue }
             let chord = source.parent(id)
             if !chord.ok() || !(source.kind(chord) is .Chord) || is_cue(source, chord) { continue }
+            chosen.push(id)
         }
-        if is_drums(source, staff, ms_score.FRACTION_ZERO) || is_drums(source, staff, if list.is_some() { at } else { c.from }) || is_drum_note(source, id) { continue }
-        let .Some(p) = projected_pitch(source, id, step, diatonic) else {
+    }
+    // Tied notes are one sound: all of a chain moves, also beyond the
+    // range, and to one pitch. Its first note says which.
+    let targets: Map<ms_score.ItemId, ProjectedPitch> = Map.new()
+    let linked: Map<u32, ProjectedPitch> = Map.new()
+    let chains = Chains {}
+    let done: Set<ms_score.ItemId> = Set.new()
+    for id in chosen {
+        if done.contains(id) { continue }
+        let at = if list.is_some() { source.tick(id) } else { c.from }
+        let staff = source.staff_of(id)
+        if is_drums(source, staff, ms_score.FRACTION_ZERO) || is_drums(source, staff, at) { continue }
+        let tied: Vec<ms_score.ItemId> = [id]
+        if is_tied(source, id) { tied = chains.all(source, id) }
+        for x in tied { done.insert(x) }
+        if tied.any({ x => is_drum_note(source, x) }) { continue }
+        let .Some(first) = projected_pitch(source, tied[0], step, diatonic) else {
             if list.is_some() { continue }
             // One impossible pitch rolls back the entire range.
             c.effect = .Preserve
             return
         }
-        let link = source.item(id).link
-        if link == 0 { targets.insert(id, p) } else { linked.insert(link, p) }
+        for x in tied {
+            let same = source.note(x).pitch == source.note(tied[0]).pitch
+            let own = projected_pitch(source, x, step, diatonic)
+            let p = first
+            if own is .Some(q) { if !same || q.pitch == first.pitch { p = q } } else if !same { continue }
+            let link = source.item(x).link
+            if link == 0 { targets.insert(x, p) } else { linked.insert(link, p) }
+        }
     }
     let display: Set<u32> = Set.new()
     for score in 0..=d.excerpts.len() {
@@ -158,7 +177,13 @@ pub fn Contract.resolve_transpose(mut c: Contract, d: ms_score.Doc, list: Option
             if !(s.kind(id) is .Note) { continue }
             let link = s.item(id).link
             let target: Option<ProjectedPitch> = if link != 0 { linked.lookup(link) } else if score == 0 { targets.lookup(id) } else { .None }
-            if target is .Some(p) { pitches[s.at(id)] = p }
+            let .Some(p) = target else { continue }
+            pitches[s.at(id)] = p
+            let (at, staff) = (s.tick(id), s.staff_of(id))
+            if list.is_none() && (at < c.from || at >= c.to) && s.alive(id) {
+                let bar = s.measure(s.measure_of(id))
+                c.transposed.carried.push((score, staff, bar.tick, bar.tick.add(bar.ticks)))
+            }
         }
         for id in ornaments {
             let owner = s.parent(id)
@@ -167,21 +192,8 @@ pub fn Contract.resolve_transpose(mut c: Contract, d: ms_score.Doc, list: Option
             let top = s.top_note(chord)
             if top.ok() && fixed_cue(s, id, top, pitches[s.at(top)]) is .Some((small, p)) { pitches[s.at(small)] = p }
         }
-        let cut = project_ties(s, mut pitches)
         // Use the same projected pitches at both ends of every line.
-        let rows: Vec<Content> = []
-        inventory_score(mut rows, mut display, s, score.to_u32(), .Edit, true, pitches)
-        for tie in cut {
-            let .Some(gone) = content_of(s, tie, score.to_u32(), .Edit, pitches) else { continue }
-            let found = false
-            rows.retain { r =>
-                let this = !found && r == gone
-                if this { found = true }
-                !this
-            }
-        }
-        for r in rows { c.transposed.rows.push(r) }
-        c.keep_jumps(s, score.to_u32(), cut, pitches)
+        inventory_score(mut c.transposed.rows, mut display, s, score.to_u32(), .Edit, true, pitches)
     }
     if !display.is_empty() { strip_single_links(mut c.transposed.rows, display) }
     if c.transposed.keys {
@@ -205,47 +217,6 @@ pub fn Contract.resolve_transpose(mut c: Contract, d: ms_score.Doc, list: Option
         }
     }
     c.transposed.rows.sort()
-}
-
-// A tie joins one pitch. If both notes moved, also over a change of key,
-// the second takes the pitch of the first. If only one did, the tie goes:
-// returns those. A tie that joined two pitches before is left alone.
-priv fn project_ties(s: ms_score.Score, mut pitches: Vec<ProjectedPitch>) -> Vec<ms_score.ItemId> {
-    let cut: Vec<ms_score.ItemId> = []
-    let ties: Vec<ms_score.ItemId> = []
-    for i in 1..s.items.len() {
-        let id = ms_score.ItemId.of(i)
-        if s.kind(id) is .Tie && s.alive(id) && s.spanner(id).start.ok() && s.spanner(id).end.ok() { ties.push(id) }
-    }
-    ties.sort_by { a, b => s.tick(s.spanner(a).start).cmp(s.tick(s.spanner(b).start)) }
-    for id in ties {
-        let (start, end) = (s.spanner(id).start, s.spanner(id).end)
-        let old = s.note(start).pitch
-        let (a, b) = (s.at(start), s.at(end))
-        if old != s.note(end).pitch || pitches[a].pitch == pitches[b].pitch { continue }
-        if pitches[a].pitch == old || pitches[b].pitch == old { cut.push(id) } else { pitches[b] = pitches[a] }
-    }
-    cut
-}
-
-// The other places that a cut tie goes on to over a repeat, or comes
-// from, are still tied if the pitches there are the same.
-priv fn Contract.keep_jumps(mut c: Contract, s: ms_score.Score, score: u32, cut: [ms_score.ItemId], pitches: [ProjectedPitch]) {
-    if cut.is_empty() { return }
-    let playing = ms_score.Playing.of(s)
-    for tie in cut {
-        let (start, end) = (s.spanner(tie).start, s.spanner(tie).end)
-        let (from, to) = (pitches[s.at(start)].pitch, pitches[s.at(end)].pitch)
-        let row = Content { score, kind: .PartialTie }
-        if playing.points(s, start).any({ x => !x.follows && is_partial(s, s.note(x.note).tie_back) && pitches[s.at(x.note)].pitch == from }) {
-            let value = partial_way(.Outgoing)
-            c.opening.push((Content { at: s.tick(start), track: s.track(start).to_u16(), pitch: from, value, ..row }, s.item(tie).link))
-        }
-        if origins(playing, s, end).any({ n => pitches[s.at(n)].pitch == to }) {
-            let value = partial_way(.Incoming)
-            c.opening.push((Content { at: s.tick(end), track: s.track(end).to_u16(), pitch: to, value, ..row }, s.item(end).link))
-        }
-    }
 }
 
 fn check_transpose(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
