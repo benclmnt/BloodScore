@@ -119,7 +119,7 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         imports = compare.call_args.args[0]
         self.assertEqual(len(imports), 53)
         jobs = json.loads((batch.OUT / "jobs.json").read_text())
-        self.assertEqual(jobs[-53:], [{"in": str(p), "out": str(ref)} for p, _, ref in imports])
+        self.assertEqual(jobs[-53:], [{"in": str(p.source), "out": str(p.studio)} for p in imports])
         self.assertEqual(first[:2], ["driver", "--check-marks"])
         self.assertEqual(first[2::2], second[2::2])
         self.assertEqual(len(first[2::2]), 46)
@@ -139,7 +139,8 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
 
     def test_import_marks_cover_each_percussion_patch_and_credit_role(self):
         programs, credits = set(), set()
-        for path in import_marks.sources(batch.OUT, 151):
+        for probe in import_marks.sources(batch.OUT, 151):
+            path = probe.source
             if path.name.startswith('program-'):
                 data = path.read_bytes()
                 program, ch = path.stem.split('-')[1:3]
@@ -149,6 +150,7 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
                 for pitch in (60, 61):
                     self.assertIn(bytes((0x90 + channel - 1, pitch, 80)), data)
                 programs.add((int(program), b'\xff\x59' in data))
+                self.assertEqual(probe.inferred_keys is None, b'\xff\x59' in data)
             elif path.suffix == '.musicxml':
                 xml = ET.parse(path)
                 words = xml.find('.//credit-words')
@@ -159,17 +161,34 @@ with pathlib.Path(__file__).with_suffix(".log").open("a") as log:
         self.assertEqual({x[0] for x in credits}, {'composer', 'arranger', None})
 
     def test_import_marks_detect_the_second_staff_and_inline_formatting(self):
-        ours, studio = batch.OUT / 'ours.mscx', batch.OUT / 'studio.mscx'
         for ext, template, extra in [
             ('mid', '<Staff/><Staff><Measure><voice>{}</voice></Measure></Staff>', '<KeySig><concertKey>3</concertKey></KeySig>'),
             ('musicxml', '<Staff><VBox><Text><style>composer</style><text>{}Ada Lake</text></Text></VBox></Staff>', '<font size="20"/>')
         ]:
-            source = batch.OUT / f'probe.{ext}'
-            for path, change in [(ours, extra), (studio, '')]:
+            probe = import_marks.Probe(batch.OUT / f'probe.{ext}')
+            for path, change in [(probe.ours, extra), (probe.studio, '')]:
                 path.write_text('<museScore><Score>' + template.format(change) + '</Score></museScore>')
             with contextlib.redirect_stdout(io.StringIO()):
-                self.assertEqual(import_marks.compare([(source, ours, studio)]), 1)
-                self.assertEqual(import_marks.compare([(source, studio, studio)]), 0)
+                self.assertEqual(import_marks.compare([probe]), 1)
+                probe.ours.write_bytes(probe.studio.read_bytes())
+                self.assertEqual(import_marks.compare([probe]), 0)
+
+    def test_only_the_two_expected_keys_pass_for_program_drums_without_a_key(self):
+        probe = next(import_marks.sources(batch.OUT, 151))
+
+        def write(path, *keys):
+            staves = ''.join(f'<Staff><Measure><KeySig><concertKey>{key}</concertKey></KeySig></Measure></Staff>'
+                             for key in keys)
+            path.write_text(f'<museScore><Score>{staves}</Score></museScore>')
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            write(probe.studio, -4, -4)
+            for pair in [(2, 2), (-4, -4), (2, -4), (-4, 2)]:
+                write(probe.ours, *pair)
+                self.assertEqual(import_marks.compare([probe]), int(pair != (2, 2)))
+            write(probe.ours, 2, 2)
+            write(probe.studio, 2, 2)
+            self.assertEqual(import_marks.compare([probe]), 1)
 
     def test_menu_offsets_are_checked_even_when_the_old_limit_drops_rows(self):
         source = """priv fn push_sound() {

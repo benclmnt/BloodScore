@@ -158,12 +158,11 @@ def run(root, seed=0, count=20):
     inputs.extend(control for _, control in stacks)
     exported = [root / f"{p.stem}.musicxml" for p in sources_to_export]
     reopened = [root / f"{p.stem}-studio.mscx" for p in inputs]
-    probes = [(p, root / f"{p.stem}-ours.mscx", root / f"{p.stem}-studio.mscx")
-              for p in import_marks.sources(root, seed)]
-    render(os.environ["BSCORE"], [*zip(sources_to_export, exported), *((p, ours) for p, ours, _ in probes)], root)
+    probes = list(import_marks.sources(root, seed))
+    render(os.environ["BSCORE"], [*zip(sources_to_export, exported), *((p.source, p.ours) for p in probes)], root)
     # Studio's typing test checks both outputs against the live score.
     # Reopen both in MuseScore in the same job as the other marks.
-    jobs = [*zip(exported, reopened), *((p, studio) for p, _, studio in probes)]
+    jobs = [*zip(exported, reopened), *((p.source, p.studio) for p in probes)]
     if os.environ.get("EDITTEST_CHORDS"):
         chords = Path(os.environ["EDITTEST_CHORDS"])
         projects = sorted(chords.glob("*-alias.mscz"))

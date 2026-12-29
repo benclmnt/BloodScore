@@ -1,5 +1,8 @@
 # SPDX-License-Identifier: MIT
 """Small import probes for the same Studio batch as the exported marks."""
+from __future__ import annotations
+from dataclasses import dataclass
+from pathlib import Path
 import random
 from struct import pack
 from xml.etree import ElementTree as ET
@@ -37,6 +40,22 @@ def credit(kind, words, size, bold, italic):
     </score-partwise>'''
 
 
+@dataclass(frozen=True)
+class Probe:
+    source: Path
+    # With no signature in the file, the piano alone sets the key.
+    # Studio counts the drum steps in that case. Check each answer.
+    inferred_keys: tuple[int, int] | None = None
+
+    @property
+    def ours(self):
+        return self.source.with_name(self.source.stem + "-ours.mscx")
+
+    @property
+    def studio(self):
+        return self.source.with_name(self.source.stem + "-studio.mscx")
+
+
 def sources(root, seed):
     rng = random.Random(seed)
     for program in (116, 117, 119, *range(120, 129)):
@@ -44,11 +63,11 @@ def sources(root, seed):
         for fifths in (None, rng.choice((-3, -1, 1, 3))):
             path = root / f'program-{program}-ch{channel}-{fifths}.mid'
             path.write_bytes(percussion(program, channel, fifths))
-            yield path
+            yield Probe(path, (2, -4) if fifths is None else None)
     for own in (False, True):
         path = root / f'channel-10-own-{int(own)}.mid'
         path.write_bytes(percussion(117, 10, 3, own))
-        yield path
+        yield Probe(path)
     for name, words in (('music', 'Music by Ada Lake'), ('arranged', 'Arranged by Ada Lake'),
                         ('initial', 'Music by A. Lake')):
         sizes = rng.sample(range(14, 23), 3)
@@ -56,7 +75,7 @@ def sources(root, seed):
             for bold, italic in ((True, False), (False, True), (True, True)):
                 path = root / f'credit-{name}-{kind or "untyped"}-{sizes[i]}-{int(bold)}{int(italic)}.musicxml'
                 path.write_text(credit(kind, words, sizes[i], bold, italic))
-                yield path
+                yield Probe(path)
 
 
 def marks(path, midi):
@@ -82,16 +101,26 @@ def marks(path, midi):
     return rows
 
 
+def opening_key(fifths):
+    return [[(0, (('concertKey', str(fifths)),))] for _ in range(2)]
+
+
 def compare(probes):
     failures = 0
-    for source, actual, reference in probes:
+    for probe in probes:
         try:
-            ours, studio = (marks(path, source.suffix == '.mid') for path in (actual, reference))
-            if ours == studio:
+            ours, studio = (marks(path, probe.source.suffix == '.mid') for path in (probe.ours, probe.studio))
+            if probe.inferred_keys:
+                expected = tuple(map(opening_key, probe.inferred_keys))
+                if (ours, studio) == expected:
+                    continue
+                print(f'FAIL {probe.source.name}: expected {expected}, got {(ours, studio)}')
+            elif ours == studio:
                 continue
-            print(f'FAIL {source.name}: {ours} != Studio {studio}')
+            else:
+                print(f'FAIL {probe.source.name}: {ours} != Studio {studio}')
         except (ET.ParseError, OSError, ValueError) as error:
-            print(f'FAIL {source.name}: {error}')
+            print(f'FAIL {probe.source.name}: {error}')
         failures += 1
-    print(f'Import marks: {len(probes) - failures}/{len(probes)} matched Studio', flush=True)
+    print(f'Import marks: {len(probes) - failures}/{len(probes)} passed', flush=True)
     return int(failures != 0)

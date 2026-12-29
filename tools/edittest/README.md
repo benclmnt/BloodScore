@@ -342,7 +342,10 @@ The same batch imports 53 files directly in both programs. MIDI programs
 116, 117, 119 and 120–128 on a channel other than 10 alternate semitones
 against a piano scale, with and without a key event. Two channel 10 controls
 vary the drum track's own key. The check compares written key signatures
-on both staves, including absent signs. MusicXML credits vary the role,
+on both staves, including absent signs. For percussion programs with
+no supplied key, BloodScore must give both staves the piano's D major.
+Studio 4.7.8 counts the drum steps and gives both A-flat major.
+MusicXML credits vary the role,
 size, bold and italic settings for “Music by” and “Arranged by”, with an
 initial instead of a first name as a control. Compare the text style and
 inline formatting in MSCX. The seed determines channels, keys and sizes.
