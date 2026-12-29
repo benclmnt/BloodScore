@@ -17,8 +17,13 @@ tools/edittest.sh --seconds 120 42 100
 tools/edittest.sh --about selection 7 8 path/to/score.mscz
 blood run edittest.main -- 42 3 --about trim path/to/score.mscx
 blood run edittest.main -- --replay tools/edittest/regress/trim.edit path/to/score.mscx
+blood run edittest.main -- --from-part 42 100 path/to/score.mscx
 tools/edittest-compare.sh tools/edittest/regress/trim.edit path/to/score.mscx
 ```
+
+`--from-part SEED COUNT SCORE...` makes the same random edit once in a part of the first instrument and once in the
+whole score, and reports where the two don't leave the same music. With a script in place of the seed and count it
+replays one edit; a path after the score writes both results to `PATH-part.mscz` and `PATH-score.mscz`.
 
 The shell runner samples up to 128 files per corpus from vtest, import and
 export test data, and the edited MuseScore saves. Pass explicit score paths
