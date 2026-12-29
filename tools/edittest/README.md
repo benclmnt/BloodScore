@@ -90,8 +90,9 @@ pedal hi-hat between chords with a tied snare and floor tom, so pitch
 order and staff order disagree on just one side. The staff swing map must also match,
 including every change of unit, ratio and return to straight time. Nightly
 builds a Guitar Pro archive with all six feels even when none of the input
-fixtures uses one. Only unwritten gap rests in secondary
-voices are ignored. Input diagnostics go to stderr. Nightly also checks
+fixtures uses one. Each rest keeps its printed or hidden state at its
+original time and length on the same staff and voice. Only unwritten
+gap rests in secondary voices are ignored. Input diagnostics go to stderr. Nightly also checks
 that unsupported MEI accidentals which became naturals report the source
 position and changed value and cannot enter a silent agent edit.
 
