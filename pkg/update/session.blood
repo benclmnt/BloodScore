@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+/// The candidate speaks only over the pipes inherited from the helper.
+/// A read-only trial cannot enable editing from a journal entry alone.
+namespace update
+
+fn trial_nonce() -> [u8; 32] needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    let token = std.bytes.Bytes.with_capacity(32)
+    while token.len() < 32 {
+        let remaining = 32 - token.len()
+        if std.sys.Stdio.read_in_max(mut token, remaining)? == 0 { fail .BadJournal }
+    }
+    let nonce = [0u8; 32]
+    for i in 0..32 { nonce[i] = token.byte(i) }
+    nonce
+}
+
+fn Receipt.permission(r: Receipt) -> str {
+    "BloodScore commit 1 ${std.enc.hex_32(r.nonce)} ${r.tree.name()}\n"
+}
+
+fn Receipt.exchange(r: Receipt) needs { std.sys.Stdio } fails { std.sys.IoError, Problem } {
+    std.sys.Stdio.write_out(r.message())?
+    let permission = r.permission()
+    let data = std.sys.Stdio.read_all_bytes(permission.len())?
+    if data.view_of() != std.bytes.of_str(permission) { fail .BadJournal }
+}
+
+/// Call after loading resources and restoring the session without writes.
+/// EOF without an exact acknowledgement leaves the candidate read-only.
+fn LinuxHome.await_commit(h: LinuxHome, r: Receipt)
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    r.exchange()?
+    let final = h.restart()?
+    if final.phase != .Committed || final.transaction.nonce != r.nonce { fail .BadJournal }
+    if final.live.version != h.version || final.live.tree != r.tree || final.transaction.candidate != r.tree { fail .BadSelection }
+}
+
+priv fn request_receipt(mut child: std.sys.IoChild, expected: Receipt) -> bool fails { std.sys.IoError } {
+    child.write_all(expected.nonce)?
+    let reply = expected.message()
+    let bytes = std.bytes.Bytes.with_capacity(reply.len())
+    while bytes.len() < reply.len() {
+        if child.read_stdout_within(mut bytes, 30000000000)? == 0 { return false }
+    }
+    bytes.view_of() == std.bytes.of_str(reply) && child.try_wait()?.is_none()
+}
+
+/// The caller holds the installation lock. The only process we can
+/// abort is this unreleased child. Reap it before restoring the old tree.
+/// On success transfer ownership of the running app back to the host.
+fn Switch.start_child(t: Switch, cmd: std.sys.Command) -> Option<std.sys.IoChild>
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let options = std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(cmd, options) catch { _ => {
+        let _ = t.reconcile()?
+        return .None
+    } }
+    let receipt = Receipt { nonce: t.nonce, tree: t.candidate }
+    if !(request_receipt(mut child, receipt) ?? false) {
+        child.abort()
+        let _ = t.reconcile()?
+        return .None
+    }
+    t.commit_trial() catch { e => {
+        child.abort()
+        fail e
+    } }
+    // The durable decision now stands even if the child has gone away.
+    child.write_all(std.bytes.of_str(receipt.permission())) catch { e => {
+        child.abort()
+        fail e
+    } }
+    child.close_stdin()
+    .Some(move child)
+}
