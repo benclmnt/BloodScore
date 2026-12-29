@@ -2,7 +2,9 @@
 namespace ms_musicxml
 
 // MusicXmlParserDirection::handleRepeats. A sound selects the playback
-// operation even when the displayed words describe a different one.
+// operation even when the displayed words describe a different one. Known
+// difference: words that say more of the same one, such as "D.C. al Fine"
+// beside a plain dacapo, say where it ends and goes on.
 priv struct Navigation {
     marker: ms_score.MarkerType = .User
     jump: ms_score.JumpType = .User
@@ -33,16 +35,34 @@ priv fn numbered_sign(words: str) -> (str, str) {
     (words[0..end].trim(), if end + 1 < words.len() { words[end..].clone() } else { "" })
 }
 
+/// Whether a sound of a direction makes a jump or a marker of it.
+priv fn sound_navigates(d: Document, sound: u64) -> bool {
+    if sound == 0 { return false }
+    for name in ["coda", "dacapo", "dalsegno", "fine", "segno", "tocoda"] { if !d.attr(sound, name).is_empty() { return true } }
+    false
+}
+
 priv fn match_navigation(d: Document, sound: u64, words: str) -> Navigation {
     let (stem, number) = numbered_sign(words)
     if sound != 0 {
         if !d.attr(sound, "coda").is_empty() { return Navigation { marker: .Coda, coda: number } }
-        if !d.attr(sound, "dacapo").is_empty() { return Navigation { jump: .Dc } }
-        if !d.attr(sound, "dalsegno").is_empty() { return Navigation { jump: .Ds, segno: number } }
+        if !d.attr(sound, "dacapo").is_empty() {
+            let said = match_words(words)
+            return if said.jump is .DcAlFine | .DcAlCoda { said } else { Navigation { jump: .Dc } }
+        }
+        if !d.attr(sound, "dalsegno").is_empty() {
+            let said = match_words(words)
+            return if said.jump is .DsAlFine | .DsAlCoda { said } else { Navigation { jump: .Ds, segno: number } }
+        }
         if !d.attr(sound, "fine").is_empty() { return Navigation { marker: .Fine } }
         if !d.attr(sound, "segno").is_empty() { return Navigation { marker: .Segno, segno: number } }
         if !d.attr(sound, "tocoda").is_empty() { return Navigation { marker: .Tocoda, coda: number } }
     }
+    match_words(words)
+}
+
+priv fn match_words(words: str) -> Navigation {
+    let (stem, number) = numbered_sign(words)
     if words == "fine" { return Navigation { marker: .Fine } }
     if stem is "segno" | "segno segno" { return Navigation { marker: .Segno, segno: number } }
     if stem is "coda" | "coda coda" { return Navigation { marker: .Coda, coda: number } }
@@ -87,12 +107,55 @@ priv fn append_label(mut s: ms_score.Score, id: ms_score.ItemId, pid: ms_score.P
     s.put(id, pid, .Str("$base$number"))
 }
 
+priv fn create_sign(mut s: ms_score.Score, nav: Navigation, track: u64) -> ms_score.ItemId {
+    let id = s.create(if nav.jump is .User { .Marker } else { .Jump }, track)
+    if nav.jump is .User {
+        s.set_marker(id, nav.marker)
+        append_label(mut s, id, .Label, if nav.marker is .Segno { nav.segno } else { nav.coda })
+    } else {
+        s.set_jump(id, nav.jump)
+        append_label(mut s, id, .JumpTo, nav.segno)
+        if nav.jump is .DsAlCoda | .DcAlCoda {
+            append_label(mut s, id, .PlayUntil, nav.coda)
+            append_label(mut s, id, .ContinueAt, nav.coda)
+        }
+    }
+    id
+}
+
+/// Known difference: without text inference MuseScore makes staff text of a direction whose sound is a jump or a marker,
+/// and plays on. The sign stands on the first staff, where playback and exports look for it, with the direction's own
+/// words. The same sign again in the bar, as in files that repeat it in each part, stays a text.
+priv fn sounding_sign(mut s: ms_score.Score, d: Document, target: ms_score.ItemId, tag: TimedTag, last: u64, words: str, nav: Navigation) -> bool {
+    let id = create_sign(mut s, nav, 0)
+    let c = s.first_child(target)
+    while c.ok() {
+        if s.track(c) == 0 && s.same_sign(c, id) { s.items[id.index()].flags |= ms_score.REMOVED; return false }
+        c = s.next(c)
+    }
+    if words.is_empty() { s.put(id, .Visible, .Bool(false)) } else { s.put(id, .Text, .Str(words.clone())) }
+    if d.attr(last, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
+    read_color(mut s, id, d.attr(last, "color"))
+    set_direction_placement(mut s, id, direction_placement(d, tag.node, 0))
+    s.add(target, id)
+    true
+}
+
 priv fn import_navigation(mut s: ms_score.Score, d: Document, m: ms_score.ItemId, tag: TimedTag, staff: u64, sound: u64, last: u64, words: str, mut signs: MeasureDirections, mut codas: Vec<u64>) -> bool {
     let nav = match_navigation(d, sound, sign_words(words))
     if nav.marker is .User && nav.jump is .User { return false }
+    let left = nav.marker is .Segno | .Coda
+    // A right-aligned sign at beat one belongs to the preceding bar;
+    // conversely a segno or coda at the end belongs to the next bar.
+    let near_start = tag.at.to_real() < 0.5 * s.measure(m).ticks.to_real()
+    let target = m
+    if left != near_start {
+        let other = if left { s.next_measure(m) } else { s.prev_measure(m) }
+        if other.ok() { target = other }
+    }
+    if !d.options.infer_text_type { return sounding_sign(mut s, d, target, tag, last, words, nav) }
     let track = staff * ms_score.VOICES
     let text = words.clone()
-    let left = nav.marker is .Segno | .Coda
     if left { text.push(detached_number(mut s, m, tag.at, track, d.attr(tag.node, "placement") == "above")) }
     if nav.marker is .Coda | .Tocoda {
         if signs.coda { return true }
@@ -115,29 +178,10 @@ priv fn import_navigation(mut s: ms_score.Score, d: Document, m: ms_score.ItemId
             return true
         }
     }
-    let id = s.create(if nav.jump is .User { .Marker } else { .Jump }, track)
-    if nav.jump is .User {
-        s.set_marker(id, nav.marker)
-        if nav.marker is .Segno { signs.segnos.push((tag.at, id)) }
-        append_label(mut s, id, .Label, if nav.marker is .Segno { nav.segno } else { nav.coda })
-    } else {
-        s.set_jump(id, nav.jump)
-        append_label(mut s, id, .JumpTo, nav.segno)
-        if nav.jump is .DsAlCoda | .DcAlCoda {
-            append_label(mut s, id, .PlayUntil, nav.coda)
-            append_label(mut s, id, .ContinueAt, nav.coda)
-        }
-    }
+    let id = create_sign(mut s, nav, track)
+    if nav.marker is .Segno { signs.segnos.push((tag.at, id)) }
     if !text.is_empty() { s.put(id, .Text, .Str(move text)) }
     if d.attr(last, "print-object") == "no" { s.put(id, .Visible, .Bool(false)) }
-    // A right-aligned sign at beat one belongs to the preceding bar;
-    // conversely a segno or coda at the end belongs to the next bar.
-    let near_start = tag.at.to_real() < 0.5 * s.measure(m).ticks.to_real()
-    let target = m
-    if left != near_start {
-        let other = if left { s.next_measure(m) } else { s.prev_measure(m) }
-        if other.ok() { target = other }
-    }
     if nav.marker is .Coda { codas.push(s.measure(target).index.to_u64()) }
     s.add(target, id)
     true
@@ -168,6 +212,54 @@ test "testDCalFine: a misplaced Fine and an inferred Da Capo stop playback on th
     s.put(id, .Visible, .Bool(false))
     let text = std.text.from_utf8(encode(s, ExportOptions { debug: true })?)?
     assert text.contains("<sound dacapo=\"yes\"/>") && !text.contains("Da Capo")
+}
+
+priv fn sound_direction(words: str, sound: str) -> str { "<direction><direction-type>$words</direction-type><sound $sound/></direction>" }
+
+priv fn sound_score(bars: [str], parts: u64) -> str {
+    let list = ""
+    let body = ""
+    for p in 0..parts {
+        list.push("<score-part id='p$p'/>")
+        body.push("<part id='p$p'>")
+        for i in 0..bars.len() {
+            let start = if i == 0 { "<attributes><divisions>1</divisions></attributes>" } else { "" }
+            body.push("<measure>$start${bars[i]}</measure>")
+        }
+        body.push("</part>")
+    }
+    "<score-partwise><part-list>$list</part-list>$body</score-partwise>"
+}
+
+test "a sound makes a marker or a jump of its direction, also without text inference" {
+    let rest = "<note><rest measure='yes'/><duration>4</duration></note>"
+    let fine = sound_direction("<words>Fine</words>", "fine='yes'")
+    let whole = 4 * ms_score.DIVISION
+    for parts in [1u64, 2] {
+        for infer in [false, true] {
+            let jump = sound_direction("<words font-weight='bold'>D.C. al Fine</words>", "dacapo='yes'")
+            let s = ImportOptions { infer_text_type: infer }.decode(sound_score([rest.clone(), "$rest$fine", "$rest$jump"], parts))?
+            assert s.repeat_list(true).ticks() == 5 * whole
+            assert s.plain_text(s.child(s.last_measure(), .Jump)) == "D.C. al Fine"
+            assert s.get_str(s.child(s.prev_measure(s.last_measure()), .Marker), .Label) == "fine"
+        }
+    }
+    // Bars 1 2 3 4, 2 to the coda sign at the end of 2, 5.
+    let segno = sound_direction("<segno/>", "segno='1'")
+    let to = sound_direction("<words>To Coda</words>", "tocoda='1'")
+    let coda = sound_direction("<coda/>", "coda='1'")
+    let back = sound_direction("<words>D.S. al Coda</words>", "dalsegno='1'")
+    let s = decode(sound_score([rest.clone(), "$segno$rest$to", rest.clone(), "$rest$back", "$coda$rest"], 1))?
+    assert s.repeat_list(true).ticks() == 6 * whole && s.measures.len() == 6
+    assert s.plain_text(s.child(s.next_measure(s.first_measure()), .Marker)) != "To Coda"
+    // Words alone stay what they are, and a sound without words shows nothing.
+    let plain = decode(sound_score([rest.clone(), "$rest${sound_direction("<words>D.C.</words>", "dynamics='80'")}"], 1))?
+    assert !plain.child(plain.last_measure(), .Jump).ok()
+    let mute = decode(sound_score([rest.clone(), "$rest${sound_direction("<words/>", "dacapo='yes' tempo='90'")}"], 1))?
+    let id = mute.child(mute.last_measure(), .Jump)
+    assert id.ok() && !mute.is_visible(id) && mute.repeat_list(true).ticks() == 4 * whole
+    let end = mute.find_segment(mute.last_measure(), ms_score.SEG_CHORD_REST, mute.measure(mute.last_measure()).ticks)
+    assert mute.child(end, .TempoText).ok()
 }
 
 test "testInferSegnoII: double segno symbols share a target; To Coda uses the jump's continuation" {
