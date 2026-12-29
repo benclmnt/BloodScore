@@ -112,21 +112,31 @@ static void changed_theme(void) {
     studio_post(MSG_NIGHT, &night, 1);
 }
 
+// Open uses ComboBoxEx. Save As can put a plain ComboBox under FloatNotifySink.
+// Both default to MAX_PATH - 1, silently changing pasted destinations.
+static BOOL CALLBACK allow_long_name(HWND control, LPARAM unused) {
+    (void)unused;
+    WCHAR name[32];
+    if (!GetClassNameW(control, name, ARRAYSIZE(name))) return TRUE;
+    HWND edit = NULL;
+    if (GetDlgCtrlID(control) == cmb13 && !wcscmp(name, WC_COMBOBOXEXW)) {
+        edit = (HWND)SendMessageW(control, CBEM_GETEDITCONTROL, 0, 0);
+    } else if (GetDlgCtrlID(control) == 0 && !wcscmp(name, WC_COMBOBOXW)
+               && GetClassNameW(GetParent(control), name, ARRAYSIZE(name)) && !wcscmp(name, L"FloatNotifySink")) {
+        COMBOBOXINFO info = { sizeof info };
+        if (GetComboBoxInfo(control, &info)) edit = info.hwndItem;
+    }
+    if (edit && SendMessageW(edit, EM_GETLIMITTEXT, 0, 0) == MAX_PATH - 1)
+        SendMessageW(edit, EM_SETLIMITTEXT, 32767, 0);
+    return TRUE;
+}
+
 static LRESULT CALLBACK events(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
     (void)data;
     switch (msg) {
     case WM_ENTERIDLE:
-        if (wp == MSGF_DIALOGBOX && GetWindow((HWND)lp, GW_OWNER) == w) {
-            // Open and Save As limit the File name edit to MAX_PATH - 1.
-            // A pasted path can otherwise become a different, valid destination.
-            HWND combo = GetDlgItem((HWND)lp, cmb13);
-            WCHAR name[32];
-            if (combo && GetClassNameW(combo, name, ARRAYSIZE(name)) && !wcscmp(name, WC_COMBOBOXEXW)) {
-                HWND edit = (HWND)SendMessageW(combo, CBEM_GETEDITCONTROL, 0, 0);
-                if (edit && SendMessageW(edit, EM_GETLIMITTEXT, 0, 0) == MAX_PATH - 1)
-                    SendMessageW(edit, EM_SETLIMITTEXT, 32767, 0);
-            }
-        }
+        if (wp == MSGF_DIALOGBOX && GetWindow((HWND)lp, GW_OWNER) == w)
+            EnumChildWindows((HWND)lp, allow_long_name, 0);
         break;
     case WM_COMMAND:
         if (HIWORD(wp) || lp) break;
