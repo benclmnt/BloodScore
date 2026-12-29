@@ -3,8 +3,9 @@ namespace ms_mscx
 
 // Resolve only referenced Pictures/ entries, once per document. Never follow
 // an old linkPath to a file on the host. Missing images still have geometry.
-priv fn load_pictures(c: Container, mut images: Vec<ms_score.Image>, mut pictures: Vec<(str, Vec<u8>)>) fails { Error } {
-    for image in mut images {
+priv fn load_pictures(c: Container, mut s: ms_score.Score, mut pictures: Vec<(str, Vec<u8>)>, unsized: [(ms_score.ItemId, f64)]) fails { Error } {
+    if s.images.is_empty() { return }
+    for image in mut s.images {
         if image.path.is_empty() || image.path.contains("/") || image.path.contains("\\") { continue }
         let row: u64 = 0
         while row < pictures.len() && pictures[row].0 != image.path { row += 1 }
@@ -14,6 +15,21 @@ priv fn load_pictures(c: Container, mut images: Vec<ms_score.Image>, mut picture
             pictures.push((image.path.clone(), move bytes))
         }
         image.image = row.to_u32()
+    }
+    // CompatUtils::convertPre470ImageSize. The old pixel size belongs
+    // to the imported picture, not to a layout of the old file. Store
+    // it in the picture's own units before any style change or save.
+    if unsized.is_empty() || pictures.is_empty() { return }
+    let sizes = Vec.filled<Option<ms_geom.Size>>(pictures.len(), .None)
+    for (id, unit) in unsized {
+        let row = s.images[s.at(id)].image.to_u64()
+        if row >= pictures.len() { continue }
+        let own = sizes[row] ?? ms_layout.picture_size(pictures[row].0, pictures[row].1)
+        sizes[row] = .Some(own)
+        if own.w == 0.0 && own.h == 0.0 { continue }
+        let size = ms_geom.Point { x: own.w / unit, y: own.h / unit }.mul(ms_score.DPI / 360.0)
+        if !(size.x.abs() <= MAX_COORD && size.y.abs() <= MAX_COORD) { fail .Archive }
+        s.put(id, .Size, .Point(size))
     }
 }
 
@@ -61,8 +77,12 @@ priv fn read_symbol(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) f
                 let at = s.at(id)
                 s.images[at].path = r.text()?
             },
-            "autoScale" | "size" | "lockAspectRatio" | "sizeIsSpatium" if kind == .Image => {
-                let pid = if tag == "size" { ms_score.Pid.Size } else { ms_score.Pid.from_name(tag) ?? fail r.invalid() }
+            "size" if kind == .Image => {
+                let size = r.point("w", "h")?
+                if size.is_null() { s.reset(id, .Size) } else { s.put(id, .Size, .Point(size)) }
+            },
+            "autoScale" | "lockAspectRatio" | "sizeIsSpatium" if kind == .Image => {
+                let pid = ms_score.Pid.from_name(tag) ?? fail r.invalid()
                 s.put(id, pid, read_prop(mut r, pid.ty())?)
             },
             "systemFlag" => s.put(id, .SystemFlag, .Bool(r.int()? != 0)),
@@ -86,6 +106,11 @@ priv fn read_symbol(mut r: Reader, mut s: ms_score.Score, id: ms_score.ItemId) f
             },
             _ => read_base_item(mut r, mut s, id, tag)?,
         }
+    }
+    // A nested picture has no staff yet: BSymbol::add assigns the
+    // parent's track only after the size conversion.
+    if kind == .Image && s.version < 470 && !s.is_set(id, .Size) {
+        r.links.unsized.push((id, s.image_unit(id)))
     }
 }
 
@@ -255,6 +280,42 @@ test "Note::add resets only the outer symbol's track after its attachments" {
         let seg = score.first_segment(score.first_measure(), ms_score.SEG_CHORD_REST)
         let id = score.child(score.child(score.el(seg, 0), .Note), .Symbol)
         assert score.track(id) == 0 && score.track(score.child(id, .Symbol)) == 1
+    }
+}
+
+test "CompatUtils::convertPre470ImageSize fixes the physical size before upgrading the archive" {
+    let image = "<Image><path>pic.svg</path></Image>"
+    let mm = "<Image><size w='0' h='0'/><sizeIsSpatium>0</sizeIsSpatium><path>pic.svg</path></Image>"
+    let staff = "<Staff id='1'><StaffType group='pitched'><small>1</small></StaffType></Staff>"
+    let measure = "<Measure><voice>$image$mm<Symbol><name>segno</name>$image</Symbol><Rest><durationType>whole</durationType></Rest></voice></Measure>"
+    for version in ["4.60", "4.70"] {
+        let c = Container.new("old.mscz")
+        let xml = "<museScore version='$version'><Score><Part>$staff<Instrument/></Part><Staff id='1'>$measure</Staff></Score></museScore>"
+        c.put_score(xml)?
+        c.put(excerpt_path("One"), xml)?
+        c.put(image_path("pic.svg"), b"<svg xmlns='http://www.w3.org/2000/svg' width='90' height='60'/>")?
+        let input = Container.finish(move c)?
+        let d = ms_score.Doc.new(load("old.mscz", input, false)?)
+        load_excerpts("old.mscz", input, LoadOptions {}, mut d)?
+        let bytes = write_doc(Container.open("old.mscz", input)?, d, SaveMode { seed: .Some(1) })?
+        let copy = ms_score.Doc.new(load("old.mscz", bytes, false)?)
+        load_excerpts("old.mscz", bytes, LoadOptions {}, mut copy)?
+        for doc in [move d, move copy] {
+            assert doc.scores.len() == 2
+            for score in doc.scores {
+                let seg = score.first_segment(score.first_measure(), ms_score.SEG_CHORD_REST)
+                let first = score.child(seg, .Image)
+                let nested = score.child(score.child(seg, .Symbol), .Image)
+                assert score.spatium(first) < score.style.spatium()
+                for id in [first, score.next(first), nested] {
+                    assert score.is_set(id, .Size) == (version == "4.60")
+                    if version == "4.60" {
+                        let unit = if id == first { score.spatium(id) } else if id == nested { score.style.spatium() } else { ms_score.DPMM }
+                        assert score.get_point(id, .Size).mul(unit).same(ms_geom.Point { x: 300.0, y: 200.0 })
+                    }
+                }
+            }
+        }
     }
 }
 
