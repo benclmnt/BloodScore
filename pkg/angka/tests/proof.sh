@@ -482,7 +482,9 @@ original {
         if (match($0, /\\*[|]$/) && RLENGTH % 2 == 1) sub(/ *[|]$/, "")
     }
     if (verse > verses[b]) verses[b] = verse
-    row[file,b,verse] = substr($0, length($1) + 2)
+    # An explicit row with no new syllables can hold a verse through
+    # the slur. Keep it distinct from silence after stripping the checkpoint.
+    row[file,b,verse] = NF == 1 ? "|" : substr($0, length($1) + 2)
     next
 }
 /^V[?]? / {

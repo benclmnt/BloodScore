@@ -360,7 +360,9 @@ Keep the visible lyrics in a draft with gaps. Use one row per known bar and stop
 pkg/angka/tests/proof.sh pkg/angka/tests/ritme.angka draft.angka
 ```
 
-Leave off `--readings` when grading against a key. The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For existing drafts without verse flags, list the uncertain bar numbers on the command line. Keep the original header order and lyric spelling in this mode. Spaces after a word join are optional, so `Pa- _ gi` matches `Pa-_ gi`. A printed hyphen in `Pa\- gi` keeps the following word boundary. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
+Leave off `--readings` when grading against a key. The first file must be valid. If the second fails to import, the script keeps the diagnostic and exit status 40 and compares the written rows directly. It marks bars containing a question mark in the music as unverified. For existing drafts without verse flags, list the uncertain bar numbers on the command line. Report written matches and the failed import separately. Recover the missing marks from a clearer source before rendering.
+
+Preserve the header order and lyric spelling in this mode. Keep `w1: |` if verse 1 holds through the entire bar under a slur. Omitting the row leaves that verse silent, even though neither reading prints a new syllable. Spaces after a word join are optional, so `Pa- _ gi` matches `Pa-_ gi`. A printed hyphen in `Pa\- gi` keeps the following word boundary.
 
 Read the differences under each `unverified` bar too. For example, glare over one eighth may leave a wrong octave dot on another beat and a misspelled syllable plainly visible. Record those mistakes separately from the gap. A whole-bar `| ? |` gets a single music comparison because the beat positions are unknown. Count each unverified bar once, even if it contains several errors or the guess matched exactly.
 

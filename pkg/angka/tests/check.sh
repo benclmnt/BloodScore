@@ -561,6 +561,21 @@ grep -Fxq 'by bar ××✓' "$tmp/report"
 if "$proof" --photo "$tmp/extra.angka" "$tmp/bridge.angka" > "$tmp/report"; then exit 1; fi
 grep -Fxq '  incoming tie  <no> vs <yes>' "$tmp/report"
 grep -Fxq 'by bar ××✓' "$tmp/report"
+# A gap in the header must not turn the hold in bar 2 into silence.
+# Its checkpoint is optional, but the verse row itself is not.
+for row in 'w1: |' 'w1: ' ''; do
+    awk -v row="$row" 'NR == 1 { print "do = ?"; next }
+        $0 == "w1: |" { if (row) print row; next } 1' "$tmp/bridge.angka" > "$tmp/masked.angka"
+    status=0
+    "$proof" --photo "$tmp/bridge.angka" "$tmp/masked.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
+    test "$status" = 40
+    if [[ -n $row ]]; then
+        grep -Fxq 'by bar ✓✓✓' "$tmp/report"
+    else
+        grep -Fxq 'by bar ✓×✓' "$tmp/report"
+        grep -Fxq '  verse 1  <|> vs <>' "$tmp/report"
+    fi
+done
 # A continuation carries the tie; a later digit in the group ends it.
 # A gap elsewhere blocks the draft chart, not the written comparison.
 printf "do = c\n2 ketuk\n| [(12~'] . |\n| 2 3) |\n| 4 5 |\n" > "$tmp/bridge.angka"
