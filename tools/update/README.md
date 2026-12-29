@@ -162,4 +162,13 @@ Run `tools/test-update-desktop.sh` as a regular user in a disposable x86-64 Linu
 
 The temporary build uses the public test seed and two compiled identities. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
 
-The first run should report `installed 0.1.10`. A second run starts with a fresh home and exits the candidate after opening its window, before confirmation. Expect `restored 0.1.9`. Both runs check the selected installation against the complete reference directory and compare both projects with the original files. Each trial checks the reopened tabs before reporting success. These test builds must never be published.
+The four runs each use a fresh home. Check the results in order.
+
+| Result | What the rehearsal checks |
+|---|---|
+| `quit 0.1.9` | The listing arrives after Quit. Studio keeps the daily choice and records the attempt. It requests no other release files and records no success. |
+| `installed 0.1.10` | Both projects reopen in order, with the second active. |
+| `restored 0.1.9` | The candidate exits after opening its window, before confirmation. The previous version restores both projects. |
+| `changed 0.1.10` | The active file changes in place between shutdown and restoration. Only the unchanged project opens. Locate appears after confirmation. Choosing Later keeps just the changed file pending through two ordinary launches. |
+
+Each run compares the selected installation with its complete reference directory and checks the bytes of both projects, including the external edit. These test builds must never be published.
