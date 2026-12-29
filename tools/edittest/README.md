@@ -56,7 +56,7 @@ every part, including those hidden while a staff shows frets. A treble or
 bass clef can follow the link only onto another standard staff.
 
 On a score with existing parts, `parts` also looks for local notes and
-marks such as a player's own fingering. It can hide a neighbouring voice
+marks such as a player's own fingering or a written rest. It can hide a neighbouring voice
 and check the surviving music on its new tracks, or hide and show the
 marked voice itself. Each step checks undo, redo and MSCZ reopen.
 
@@ -65,6 +65,10 @@ first staff of the first part. A refusal must leave the score, track map
 and history intact. If the hide succeeds, showing the voice must restore
 the original notes, marks and link groups. Use `case proof-voice 0 0 0`
 on a fully shared first voice to require both changes to succeed.
+Both probes compare the live reveal with showing the same voice from
+a hidden MSCZ after one and two saves. Each reveal has its own undo and
+redo checks. In `voice-padding.mscx`, the lower voice starts empty, has
+a half-bar gap in bar two and a part-only written rest in bar three.
 
 Use the differential script on a sequence of headless actions with cached
 unedited MSCX baselines. It reuses `compare-edits.sh` and its extension and
