@@ -46,24 +46,16 @@ build_launcher() {
     if [[ -n ${1:-} ]]; then
         sed "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$1\"/" "$root/pkg/update/identity.blood" >update/identity.blood
     fi
-    cat >update/main.blood <<'BLOOD'
-namespace update
-fn start_launcher() -> u8 needs { std.sys.Host, std.os.Libc } {
-    let key = (identity() ?? return 1).key
-    launch_selected(key) catch { _ => {
-        std.sys.Stdio.eprintln("BloodScore could not verify or open this installation.")
-        return 1
-    } }
-}
-BLOOD
+    cp "$root/tools/update/console.blood" update/main.blood
     if [[ $(uname -s) == MINGW* ]]; then
-        cp "$root/tools/update/console.blood" update/
         # Blood derives the FileDescription shown by Explorer from the build name.
         blood build --frozen update.main -o "BloodScore Studio.exe"
         mv "BloodScore Studio.exe" launcher.exe
         pwsh -NoProfile -ExecutionPolicy RemoteSigned -File "$root/tools/icon-windows.ps1" "$work/launcher.exe"
     else
-        echo 'pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { start_launcher() }' >>update/main.blood
+        # Compile the Explorer path too, even when this host can run
+        # only the portable launcher and selector tests.
+        blood build --dev --frozen update.main --target x86_64-pc-windows-msvc --emit ir -o launcher.ll
         blood build --frozen update.main -o launcher.exe
     fi
 }
