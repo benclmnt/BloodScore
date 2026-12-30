@@ -169,36 +169,62 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> Ti
     move plan
 }
 
-/// Adjacent rests with the same time scale can give up their time.
-/// Each bar line divides the added time even when two voices print
-/// the original note differently.
+/// A continuous stretch of written time on one side of a bar line
+/// or tuplet boundary. Equal ratios need not mean the same group.
+@derive(Copy)
+priv struct RestRun {
+    group: ItemId
+    ticks: Fraction
+}
+
 pub struct RestSpace {
     pub rests: Vec<ItemId> = []
     pub tail: Fraction = FRACTION_ZERO
-    /// Written time used before each bar line, from the old release.
-    priv breaks: Vec<Fraction> = []
+    priv runs: Vec<RestRun> = []
 }
 
-pub fn Score.rest_space(s: Score, chord: ItemId, extra: Fraction) -> Option<RestSpace> {
+/// The last rest can be in a different tuplet from the note.
+pub fn RestSpace.tail_group(space: RestSpace) -> ItemId { space.runs[space.runs.len() - 1].group }
+
+priv fn Score.written_unit(s: Score, cr: ItemId) -> Option<Fraction> {
+    let ticks = s.chord_rest(cr).ticks
+    let length = s.actual_ticks(cr)
+    if ticks <= FRACTION_ZERO || length <= FRACTION_ZERO { return .None }
+    length.checked_div(ticks)
+}
+
+/// Measure in score time. Each view spends exactly the same interval,
+/// even if only one prints a tuplet or a different division of the beat.
+pub fn Score.rest_space(s: Score, chord: ItemId, by: Fraction) -> Option<RestSpace> {
     let space = RestSpace {}
+    let run = RestRun { group: s.chord_rest(chord).tuplet, ticks: FRACTION_ZERO }
     let last = chord
-    let left = extra
+    let left = by
     while left > FRACTION_ZERO {
         let r = s.next_chord_rest(last)
-        if !r.ok() || s.kind(r) != .Rest
-            || s.chord_rest(r).tuplet != s.chord_rest(chord).tuplet || s.tick(r) != s.tick(last).add(s.actual_ticks(last)) { return .None }
-        if s.measure_of(last) != s.measure_of(r) {
+        if !r.ok() || s.kind(r) != .Rest || s.tick(r) != s.tick(last).checked_add(s.actual_ticks(last))? { return .None }
+        let group = s.chord_rest(r).tuplet
+        let bar = s.measure_of(last) != s.measure_of(r)
+        if bar {
             let staff = s.staff_of(r)
             if !s.contiguous(last, r) || s.time_stretch(staff, s.tick(last)) != s.time_stretch(staff, s.tick(r)) { return .None }
-            space.breaks.push(extra.sub(left))
         }
+        if bar || group != run.group {
+            space.runs.push(run)
+            run = RestRun { group, ticks: FRACTION_ZERO }
+        }
+        let length = s.actual_ticks(r)
+        if length <= FRACTION_ZERO { return .None }
         let ticks = s.chord_rest(r).ticks
-        if ticks <= FRACTION_ZERO { return .None }
+        let take = if left >= length { ticks } else { left.checked_div(s.written_unit(r)?)? }
+        if take <= FRACTION_ZERO { return .None }
+        run.ticks = run.ticks.checked_add(take)?
         space.rests.push(r)
-        left = left.sub(ticks)
+        space.tail = ticks.checked_add(take.neg())?
+        left = left.checked_add(length.neg())?
         last = r
     }
-    space.tail = left.neg()
+    space.runs.push(run)
     .Some(move space)
 }
 
@@ -209,7 +235,7 @@ pub enum ReleaseRequest {
     Resize(ItemId, Duration)
     Rest(ItemId, Duration)
     Continue(ItemId, Duration)
-    /// Written time up to the next attack need not fit one duration.
+    /// Score time up to the next attack, across all intervening groups.
     HoldStem(ItemId, Fraction)
     HoldHead(ItemId, Fraction)
 }
@@ -221,12 +247,25 @@ pub fn ReleaseRequest.chord(x: ReleaseRequest, s: Score) -> ItemId {
     }
 }
 
-pub fn ReleaseRequest.extra(x: ReleaseRequest, s: Score) -> Fraction {
-    match x {
-        .Resize(chord, value) | .Rest(chord, value) => value.fraction().sub(s.chord_rest(chord).ticks)
-        .Continue(_, value) => value.fraction()
-        .HoldStem(_, extra) | .HoldHead(_, extra) => extra
+/// A duration button uses the original stem's scale. A new tied
+/// division starts in the rhythm of the following rest.
+pub fn ReleaseRequest.shift(x: ReleaseRequest, s: Score) -> Option<Fraction> {
+    let (cr, written) = match x {
+        .Resize(chord, value) | .Rest(chord, value) => (chord, value.fraction().sub(s.chord_rest(chord).ticks))
+        .Continue(head, value) => {
+            let next = s.next_chord_rest(s.parent(head))
+            if !next.ok() || s.kind(next) != .Rest { return .None }
+            (next, value.fraction())
+        }
+        .HoldStem(_, by) | .HoldHead(_, by) => return .Some(by)
     }
+    let by = written.checked_div(s.written_unit(cr)?.inverse())?
+    let group = s.chord_rest(cr).tuplet
+    if group.ok() && by > FRACTION_ZERO {
+        let at = if x is .Continue(_, _) { s.tick(cr) } else { s.tick(cr).checked_add(s.actual_ticks(cr))? }
+        if at.checked_add(by)? > s.tick(group).checked_add(s.actual_ticks(group))? { return .None }
+    }
+    .Some(by)
 }
 
 @derive(Copy, Eq)
@@ -241,7 +280,14 @@ priv fn ReleaseMode.holds(mode: ReleaseMode) -> bool { mode is .HoldStem | .Hold
 pub enum ReleaseRoom {
     InPlace
     Take(RestSpace)
-    Respelled(Fraction)
+    Respelled
+}
+
+/// The membership of a new division comes from the rests it replaced.
+@derive(Copy)
+pub struct ReleaseValue {
+    pub duration: Duration
+    pub group: ItemId
 }
 
 /// A resize includes the existing division in the new length. A tie
@@ -249,8 +295,8 @@ pub enum ReleaseRoom {
 pub struct WrittenRelease {
     pub chord: ItemId
     pub mode: ReleaseMode
-    pub first: Duration
-    pub more: Vec<Duration>
+    pub first: ReleaseValue
+    pub more: Vec<ReleaseValue>
     pub owner: ItemId
     pub room: ReleaseRoom
     /// Each pair identifies the selected head and its local division.
@@ -265,39 +311,42 @@ priv struct ReleaseShift {
     mode: ReleaseMode
 }
 
-/// Keep every bar full. A written fragment may need more than one
-/// value. Never leave an unrepresentable remainder behind.
-priv fn RestSpace.values(space: RestSpace, original: Fraction, time: Fraction, offset: Fraction) -> Option<Vec<Duration>> {
-    let values: Vec<Duration> = []
-    let start = FRACTION_ZERO
-    for i in 0..=space.breaks.len() {
-        let end = if i == space.breaks.len() { time } else { original.checked_add(space.breaks[i])? }
-        if end == start { continue }
-        let length = end.sub(start)
-        let list = split_stem(length, if i == 0 { offset } else { FRACTION_ZERO })
-        for d in list {
-            values.push(d)
-            start = start.checked_add(d.fraction())?
+/// Never silently round the cut in the last rest, or a run inside
+/// a nested tuplet that cannot be filled by written values.
+priv fn RestSpace.values(space: RestSpace, original: Fraction, offset: Fraction) -> Option<Vec<ReleaseValue>> {
+    let values: Vec<ReleaseValue> = []
+    for i in 0..space.runs.len() {
+        let run = space.runs[i]
+        let length = if i == 0 { run.ticks.checked_add(original)? } else { run.ticks }
+        if length.is_zero() { continue }
+        let left = length
+        for d in split_stem(length, if i == 0 { offset } else { FRACTION_ZERO }) {
+            values.push(ReleaseValue { duration: d, group: run.group })
+            left = left.sub(d.fraction())
         }
-        if start != end { return .None }
+        if !left.is_zero() { return .None }
     }
     if values.is_empty() { return .None }
     .Some(move values)
 }
 
 priv fn ReleaseShift.write(edit: ReleaseShift, s: Score, chord: ItemId) -> Option<WrittenRelease> {
-    let length = s.actual_ticks(chord)
-    if length <= FRACTION_ZERO { return .None }
+    let unit = s.written_unit(chord)?
     let written = s.chord_rest(chord).ticks
-    let extra = edit.by.checked_div(length.checked_div(written)?)?
     let original = if edit.mode is .Continue | .HoldHead { FRACTION_ZERO } else { written }
-    let time = original.checked_add(extra)?
-    if time <= FRACTION_ZERO { return .None }
-    let space = if extra > FRACTION_ZERO { s.rest_space(chord, extra)? } else { RestSpace {} }
-    let more: Vec<Duration> = []
-    let first = if space.breaks.is_empty() && !edit.mode.holds() { Duration.exact(time)? } else {
+    let space = if edit.by > FRACTION_ZERO { s.rest_space(chord, edit.by)? } else { RestSpace {} }
+    if !space.tail.is_zero() {
+        let tail = space.tail
+        for d in split_duration(space.tail, 0) { tail = tail.sub(d.fraction()) }
+        if !tail.is_zero() { return .None }
+    }
+    let more: Vec<ReleaseValue> = []
+    let first = if space.runs.len() <= 1 && !edit.mode.holds() {
+        let time = original.checked_add(edit.by.checked_div(unit)?)?
+        ReleaseValue { duration: Duration.exact(time)?, group: s.chord_rest(chord).tuplet }
+    } else {
         let offset = if edit.mode.whole_stem() { s.tick(chord).sub(s.measure(s.measure_of(chord)).tick) } else { FRACTION_ZERO }
-        let values = space.values(original, time, offset)?
+        let values = space.values(original, offset)?
         more = values.slice(1, values.len())
         values[0]
     }
@@ -322,10 +371,7 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
     for request in requested {
         let chord = request.chord(src)
         let why = ReleaseConflict { chord }
-        let length = src.actual_ticks(chord)
-        let written = src.chord_rest(chord).ticks
-        if written <= FRACTION_ZERO || length <= FRACTION_ZERO { fail why }
-        let by = request.extra(src).checked_div(written.checked_div(length) ?? fail why) ?? fail why
+        let by = request.shift(src) ?? fail why
         match request {
             .Resize(_, _) | .HoldStem(_, _) => {
                 let mode: ReleaseMode = if request is .Resize(_, _) { .Resize } else { .HoldStem }
@@ -382,24 +428,25 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
         for x in plan.views[i].releases { if x.mode is .Rest { let _ = changed.insert(x.chord) } }
         if !changed.is_empty() { plan.views[i].releases.sort_by { a, b => s.tick(b.chord).cmp(s.tick(a.chord)) } }
         for change in mut plan.views[i].releases {
-            if change.overlap(s, anchors, changed)? is .Some(taken) { change.room = .Respelled(taken) }
+            if change.overlap(s, anchors, changed)? { change.room = .Respelled }
         }
     }
     move plan
 }
 
 priv fn WrittenRelease.overlap(change: WrittenRelease, s: Score, anchors: RhythmAnchors,
-        changed: Set<ItemId>) -> Option<Fraction> fails { ReleaseConflict } {
-    let .Take(space) = change.room else { return .None }
+        changed: Set<ItemId>) -> bool fails { ReleaseConflict } {
+    let .Take(space) = change.room else { return false }
     let overlap = false
     for r in space.rests {
         if anchors.keeps_rest(s, r) { fail ReleaseConflict { chord: change.owner } }
         if changed.contains(r) { overlap = true }
     }
-    if !overlap { return .None }
-    let taken = space.tail.neg()
-    for r in space.rests { taken = taken.add(s.chord_rest(r).ticks) }
-    .Some(taken)
+    overlap
+}
+
+pub fn WrittenRelease.respelled(change: WrittenRelease, s: Score) -> Option<RestSpace> {
+    s.rest_space(change.chord, change.by)
 }
 
 priv fn TieRevision.shift_notes(mut plan: TieRevision, d: Doc, from: u64, tracks: VoiceMap,
