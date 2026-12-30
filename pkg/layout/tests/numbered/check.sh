@@ -26,7 +26,7 @@ for score in "$scores"/*.mscx; do
 done
 # Include the transcription exercises in the same MuseScore batch.
 exercises="$ROOT/pkg/angka/tests"
-for name in melisma pulang ayun danau; do
+for name in melisma pulang ayun danau ombak; do
     for ext in mscx musicxml; do
         "$BSCORE" -F -t -o "$name.$ext" "$exercises/$name.angka"
         mkdir "$name-$ext"
@@ -79,6 +79,19 @@ for name in ayun danau; do
     done
     echo "$name pickup passed"
 done
+
+# Keep 6/8 distinct from 3/4 even though the two bars last equally long.
+"$BSCORE" --lyrics "$exercises/ombak.angka" > expected
+timing "$exercises/ombak.angka" > expected-times
+for src in ombak-{mscx,musicxml}/score.mscx; do
+    grep -Fq '<sigN>6</sigN>' "$src"
+    grep -Fq '<sigD>8</sigD>' "$src"
+    "$BSCORE" --lyrics "$src" > actual
+    cmp expected actual
+    timing "$src" > actual-times
+    cmp expected-times actual-times
+done
+echo "ombak 6/8 passed"
 
 # The native return retains its playback route. The MusicXML reader
 # may import translated words as plain text. Check both printed signs.

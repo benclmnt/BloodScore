@@ -9,7 +9,7 @@ Use this workflow for a supplied page of movable-do digits. You read the image. 
 
 If two hymns share a page, find the requested number and title **before cropping**. Keep the heading, credits and numbered stanzas together. For the lower hymn, look above its title for the end of the previous hymn's last verse. For the upper one, stop before the next title even if the words repeat. If the number is hidden and both titles fit, ask which hymn to use.
 
-The [text format](../../docs/numbered-notation.md) takes a single melody in a quarter-note meter. For a page with other units such as 6/8, or several independent parts, keep the source meter and voices. Use the [staff transcription workflow](SKILL.md) for an editable score only if the durations are clear. Don't silently change the meter or drop parts.
+The [text format](../../docs/numbered-notation.md) takes a single melody in a quarter-note or eighth-note meter. For a page with other units such as 2/2, or several independent parts, keep the source meter and voices. Use the [staff transcription workflow](SKILL.md) for an editable score only if the durations are clear. Don't silently change the meter or drop parts.
 
 Here is the opening of [Cahaya Pagi](../../pkg/angka/tests/pagi.angka), an original example:
 
@@ -29,9 +29,9 @@ w1: di si-ni
 ```
 
 - Copy Dutch note names (`bes` = B♭). Write a separate `Kredit` line for each credit. Keep punctuation, case and indentation. Use `V 2. ...` for a later verse printed as a paragraph and `V    ...` for its continuation. Don't guess its alignment.
-- One digit or bracket group fills a quarter. Copy each rest as `0`. Brackets split the slot in half: `[56]` shares one line, `[[12][34]]` shares two. In `3 [.2]` the dot to the right continues 3 for half a beat. A dot directly above or below changes the octave: `1^` or `1_`. A high dot sits **under** a shared duration line in angka. A diagonal across the digit alters pitch: `4/` or `7\`.
+- One digit or bracket group fills a quarter in /4 or *ketuk* and an eighth in /8. Copy the denominator. In [6/8](../../docs/numbered-notation.md#eighth-note-meters) count six slots, even when grouped three plus three. One line means sixteenths and two mean thirty-seconds. Copy each rest as `0`. Brackets split the slot in half: `[56]` shares one line, `[[12][34]]` shares two. In `3 [.2]` the dot to the right continues 3 for half a beat. A dot directly above or below changes the octave: `1^` or `1_`. A high dot sits **under** a shared duration line in angka. A diagonal across the digit alters pitch: `4/` or `7\`.
 - At `Refrein`, or at `Fine` when the refrain comes first, check the last bar above and the pickup below together. If they divide one measure, copy them as two short bars with their own lyric rows. Don't join them or add rests. If the check says `5 + 2 eighths, expected 6`, look for a missed short line on either side. Never change the pickup just to make the sum work. A line wrap alone doesn't split a bar.
-- If a pickup or closing bar ends on half a beat, use `:` for the absent second half: `[5:]` is a single eighth, `[[05]:]` a sixteenth rest followed by a sixteenth note. `1 [.:]` is a dotted quarter. Check for a rest on **either side** of the barline before choosing. Don't infer a short bar from a hidden digit.
+- If a pickup or closing bar ends on half a beat, use `:` for the absent second half. In /4, `[5:]` is a single eighth, `[[05]:]` a sixteenth rest followed by a sixteenth note. `1 [.:]` is a dotted quarter. In /8, `[5:]` is a single sixteenth and `1 [.:]` is a dotted eighth. Check for a rest on **either side** of the barline before choosing. Don't infer a short bar from a hidden digit.
 - Write a breath as `'` on its digit or rest, even if printed after a continuation. Put it **inside** duration brackets and after a closing slur: `[(15)']`, not `[(15)]'`. A fermata (arc over a dot) is `@` after strokes and octave dots, as in `1^@)` or `0@`. Scan above every barline for a breath, including at repeats and system ends.
 - Trace arcs below the digits in angka. `~` ties the same pitch across two digits. Parentheses mark slurs. `| [(17_)] [(13)] 3 |` takes `w1: Se-mes-ta` without extra holds. A verse singing through both slurs can use `w2: Pa-gi di si-ni`. If it holds just one of the two pairs, [write all five slots](angka-proof.md#syllables-and-word-joins) with `_` on the held attack. Trace every arc across a line break before deciding where the next syllable starts.
 - Hyphenate divided words, even across bars. Use `_` for another held attack outside a slur, `*` to skip an attack, and `~` between words on one note. Rests, ties **into** a digit and continuation dots take no lyric slot. Escape literal symbols, e.g. `la\*` for a printed star on *la*.
@@ -44,7 +44,7 @@ For **jianpu**, write `1 = E♭` as `do = es` followed by the printed fraction. 
 
 Run `bscore --lyrics-check hymn.angka` even on incomplete drafts. Never guess to make a check pass. Keep readable text, note alternatives by bar and beat, and ask for a clearer crop. These flags block export:
 
-- `do = ?`, `? ketuk` or `?/4` for unreadable heading fields. `Judul?`, `Nomor?`, `Kredit?` and `V?` flag individual text lines.
+- `do = ?`, `? ketuk`, `?/4` or `?/8` for unreadable heading fields. `Judul?`, `Nomor?`, `Kredit?` and `V?` flag individual text lines.
 - `?` for a hidden digit or beat, `[3[?2~]]` if only one sixteenth is hidden, `| ? |` for a whole unreadable bar. Append `?` to a **complete beat** to retain a tentative reading, e.g. `[26_]?`.
 - `w2?: Pa-gi _` for a doubtful aligned row. A question mark in the words alone is punctuation.
 - `|:?`, `:|?` or `|?` for uncertain repeat dots. Prefix a doubtful sign with `? `, as in `? Segno` or `? D.S. al Coda: Kembali`.

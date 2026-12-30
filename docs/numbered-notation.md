@@ -41,11 +41,12 @@ V    Burung kecil terbang
 | Input | Reading |
 | --- | --- |
 | `do = bes` | B flat. Use lower-case Dutch names from ces through cis in circle-of-fifths order, including es, bes and fis. |
-| `4 ketuk` or `3/4` | Four or three quarter beats respectively. The initial format accepts quarter meters, one melody and one key per file. |
+| `4 ketuk` or `3/4` | Four or three quarter notes per bar respectively. Use one melody, key and meter per file. |
+| `6/8`, `3/8`, `9/8`, `12/8` | In any /8 meter a plain digit lasts an eighth. Write the fraction even if you count the larger pulses in threes. |
 | `\| 1 2 3 4 \|` | An ordinary bar. Leave spaces around each beat. The first and last bars may be shorter, as may [two parts of a bar at a section boundary](#eighth-note-pickups-and-endings). Use `\|:` at a repeat start and `:\|` at its end. |
 | `0`, `1` through `7` | A rest or a scale degree. Append `/` to raise or `\` to lower, then `^` for each dot above or `_` for each below. |
-| `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. The second example is an eighth and two sixteenths. |
-| `[5:]`, `[[56]:]` | End a pickup or closing bar after half a beat. The colon replaces the absent second half. These examples last one eighth, as one note or two sixteenths. |
+| `[12]`, `[1[23]]` | One beat split equally into two slots. Brackets nest. In 4/4 the second example is an eighth and two sixteenths. |
+| `[5:]`, `[[56]:]` | End a pickup or closing bar after half a beat. The colon replaces the absent second half. These examples last an eighth in 3/4 and a sixteenth in 3/8. |
 | `3 .`, `3 [.2]` | Continue the preceding event for one slot. The first 3 lasts two beats, the second lasts one and a half. Use a tie to split an unspellable value or continue across a bar. |
 | `(1 2 3)`, `5~ 5`, `4'` | Slur, tie to the next identical pitch, breath after the note. Write the closing parenthesis before the tie and the breath last on the digit, inside any brackets: `[(12)']`. |
 | `5@`, `0@` | Fermata above a note or rest. Write it after the strokes and octave dots and before a closing parenthesis, tie or breath, as in `1^@)~'`. |
@@ -53,6 +54,12 @@ V    Burung kecil terbang
 | `Refrein`, `V 2. ...` | Put the label before the first refrain bar. Put each unaligned stanza line after the music, with its printed verse number and indentation. |
 | `Kredit ...` | One line per credit before the music. The first appears to the right of the opening key and meter, with further lines underneath. A section label such as *Refrein* follows the heading. |
 | `Break` | Start a new system after the preceding bar. Write it on a separate line after the lyrics and any closing sign. A break before a later `Refrein` or after `Fine` is automatic. |
+
+### Eighth-note meters
+
+In [Ombak](../pkg/angka/tests/ombak.angka), six plain digits fill the first 6/8 bar. In the second, `[34]` puts one line over two sixteenths. The third has two lines over the thirty-seconds `[43]` inside `[5[43]]`. In the last bar, `1 . .` lasts a dotted quarter and three zeros fill the rest of the bar.
+
+![Ombak in 6/8 with single and double lines](../pkg/angka/tests/ombak.svg)
 
 ### Eighth-note pickups and endings
 
@@ -171,7 +178,7 @@ For a doubtful number, title, credit or plain stanza line, put the flag on its l
 
 For an uncertain marker or jump, put `? ` **before** the instruction. For example, `? D.S. al Coda: Kembali` keeps the printed word while you verify whether to return to the sign or to the beginning. `? Segno` flags the following bar. `? To Coda` flags the preceding bar. The checker still checks lyric slots, but you cannot export the draft. Confirm the printed words and the whole return path before removing the prefix. A question mark inside a label or its printed text is literal.
 
-If the key or beat count is unreadable, write `do = ?` or `? ketuk` (or `?/4` for a fraction). The checker can still compare written tie ends and count lyric slots. Without a key it defers pitch resolution. Without a beat count it allows bars of 1 to 32 beats and defers length checks against the meter. Supply both values from the page and run the check again before exporting.
+If the key or beat count is unreadable, write `do = ?` or `? ketuk` (or `?/4` or `?/8` when the denominator is visible). The checker can still compare written tie ends and count lyric slots. Without a key it defers pitch resolution. Without a beat count it allows bars of 1 to 32 beats and defers length checks against the meter. Supply both values from the page and run the check again before exporting.
 
 Slurs can cross bars or share a note. In `(1 (2) 3)` the first slur ends on 2 and the next starts there. Overlapping slurs are unsupported. The checker reports unmatched ends, overlapping starts and unfinished slurs alongside lyric errors. A chain of slurs sharing a note can take one syllable. Tied continuations take no slot in either reading.
 
@@ -249,7 +256,7 @@ As an editorial option, add `bloodscoreMinor="do"` to put 1 on the minor tonic. 
 
 ### Rhythm
 
-A plain digit lasts a quarter. One line halves it, two quarter it, and successive levels keep halving. Chords and simultaneous parts share the score's onset columns. See [Note length](https://en.wikipedia.org/wiki/Numbered_musical_notation#Note_length) and the Indonesian and French examples above.
+A plain digit lasts an eighth in notasi angka with an /8 meter and a quarter otherwise. One line halves it, two quarter it, and successive levels keep halving. Chords and simultaneous parts share the score's onset columns. See [Note length](https://en.wikipedia.org/wiki/Numbered_musical_notation#Note_length) and the Indonesian and French examples above.
 
 ![Whole to thirty-second notes](../pkg/layout/tests/numbered/duration.svg)
 
@@ -261,7 +268,7 @@ In the [rhythm exercise](../pkg/angka/tests/ritme.angka), `[12] [.3]` places 2 o
 
 ![Off-beat continuations and rest beats](../pkg/angka/tests/ritme.svg)
 
-Zero means silence. We repeat zero for each complete quarter of rest and shorten it with the same lines as a note. See [Seni Budaya XI, §6 Tanda Diam](https://repository.bbg.ac.id/bitstream/1876/1/Senbud_Sm1_Kelas_XI_BS_press.pdf#page=58) for four zeros in succession, [Jianpu rests](https://en.wikipedia.org/wiki/Numbered_musical_notation#Musical_rest) and the isolated zero in the French description. A single symbol for a measure of silence is another convention.
+Zero means silence. We repeat zero for each full digit of rest and shorten it with the same lines as a note. See [Seni Budaya XI, §6 Tanda Diam](https://repository.bbg.ac.id/bitstream/1876/1/Senbud_Sm1_Kelas_XI_BS_press.pdf#page=58) for four zeros in succession, [Jianpu rests](https://en.wikipedia.org/wiki/Numbered_musical_notation#Musical_rest) and the isolated zero in the French description. A single symbol for a measure of silence is another convention.
 
 ![Long and short rests](../pkg/layout/tests/numbered/rests.svg)
 

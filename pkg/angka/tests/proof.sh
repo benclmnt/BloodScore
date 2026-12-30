@@ -495,7 +495,7 @@ original {
 }
 NF {
     i = ++headings[file]
-    if ($0 == "do = ?" || $0 == "? ketuk" || $0 == "?/4") pending_header[i] = 1
+    if ($0 == "do = ?" || $0 == "? ketuk" || $0 == "?/4" || $0 == "?/8") pending_header[i] = 1
     if (/^(Nomor|Judul|Kredit)[?] /) {
         pending_header[i] = 1
         sub(/[?] /, " ")

@@ -167,7 +167,7 @@ For a separate breath check, hide the draft and list the bars where you see the 
 
 ## Unreadable notes and text
 
-When glare covers the start of the first system, use `do = ?` for a hidden key and `? ketuk` or `?/4` for a hidden beat count. Keep the readable field if only one is missing. Check the lyric slots and written ties now. A run of four-beat bars cannot establish what was printed. Read the heading from a clearer shot and check the draft again for pitch limits and bar lengths. Either gap blocks export and leaves the header unverified in the report.
+When glare covers the start of the first system, use `do = ?` for a hidden key and `? ketuk`, `?/4` or `?/8` for a hidden beat count. Keep the readable field if only one is missing. Check the lyric slots and written ties now. A run of four-beat bars cannot establish what was printed. Read the heading from a clearer shot and check the draft again for pitch limits and bar lengths. Either gap blocks export and leaves the header unverified in the report.
 
 For an uncertain aligned lyric row, mark the **verse number** in the draft, e.g. `w2?: Pa-gi _`. Keep the readable text and flag each affected row on both sides of a barline. The checker reports the row and still checks its slots wherever the music allows. The flag blocks export. A question mark in the words alone will print as punctuation. Recheck the entire row against a clear shot before removing the flag.
 
