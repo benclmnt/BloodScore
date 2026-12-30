@@ -1018,7 +1018,7 @@ def fallback_metrics(pack, western_faces, paths, outlines):
         assert len(rows) in (0, 48), (c, rows)
         groups[rows].append(c)
     # 0: not a control; 1: always use the primary engine; 2+: metric rows.
-    lines = ['priv fn control_index(code: u32) -> u8 {', '    match code {']
+    lines = ['priv fn control_index(code: u32) -> u16 {', '    match code {']
     data = ''
     control_rows = {}
     for row, codes in groups.items():
@@ -1059,8 +1059,8 @@ def fallback_metrics(pack, western_faces, paths, outlines):
         supported, = {raw.supportsCharacter(c) for raw in helvetica for c in codes}
         if supported:
             shared.append(key)
-    lines += ['priv fn western_fallback(index: u8) -> bool { index is ' + ' | '.join(map(str, western_faces)) + ' }',
-              'priv fn western_control(index: u8, control: u8, code: u32) -> bool {']
+    lines += ['priv fn western_fallback(index: u16) -> bool { index is ' + ' | '.join(map(str, western_faces)) + ' }',
+              'priv fn western_control(index: u16, control: u16, code: u32) -> bool {']
     # CGJ, ZWSP and word joiner can share a fallback with adjacent
     # accents. ZWJ/ZWNJ are retried there even if the primary maps them.
     # Probe the runs: .Times Fallback doesn't expose the full TNR cmap.
@@ -1086,8 +1086,8 @@ def fallback_metrics(pack, western_faces, paths, outlines):
     for code in [*range(0x2000, 0x200b), 0x202f, 0x205f]:
         groups[blank(helvetica, code)].append(code)
     first = 2 + len(data) // 48
-    lines += [f'priv const FIRST_SPACE: u8 = {first}',
-              'priv fn spacing_index(code: u32, face: FaceIndex) -> u8 {', '    match code {']
+    lines += [f'priv const FIRST_SPACE: u16 = {first}',
+              'priv fn spacing_index(code: u32, face: FaceIndex) -> u16 {', '    match code {']
     # In Petaluma Script the en and em spaces resolve to Hiragino before
     # Helvetica, while the en/em quads still use Helvetica.
     hiragino = list(family('Hiragino Mincho ProN'))
@@ -1148,8 +1148,8 @@ def fallback_metrics(pack, western_faces, paths, outlines):
         widths.append(pack(width - int(display * ppem * 64), 1))
     deltas = ''.join(widths).rstrip(pack(0, 1))
     assert len(deltas) < 128
-    lines += ['        _ => 0', '    }', '}', f'priv const IDEOGRAPHIC_SPACE: u8 = {key}',
-              f'priv const UI_IDEOGRAPHIC_SPACE: u8 = {2 + len(data + extra) // 48}',
+    lines += ['        _ => 0', '    }', '}', f'priv const IDEOGRAPHIC_SPACE: u16 = {key}',
+              f'priv const UI_IDEOGRAPHIC_SPACE: u16 = {2 + len(data + extra) // 48}',
               f'priv const UI_BLANK_DELTAS: str = r"{deltas}"',
               f'priv const FALLBACK_METRICS: str = r"{data}{extra}{ui}"',
               'priv fn ui_space_tracking(points: f64) -> f64 {']
@@ -1467,7 +1467,7 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
             row.append(pack(0 if index is None else index + 1, 2))
         tables[''.join(row)].extend(keys)
     codes = ''.join(pack(c, 3) for c in sorted(outlines))
-    yield 'priv fn emoji_text_face(primary: u8, code: u32) -> u8 {'
+    yield 'priv fn emoji_text_face(primary: u8, code: u32) -> u16 {'
     yield f'    let keys = r"{codes}"'
     yield '    let at = record_at(keys, 0, keys.len() / 3, 3, 3, code.to_u64())'
     yield '    if at == keys.len() { return 0 }'
@@ -1476,7 +1476,7 @@ def emoji_glyphs(font, pack, paths, members, presentations, emoji):
         yield '        ' + ' | '.join(map(str, keys)) + f' => r"{table}",'
     yield '        _ => return 0'
     yield '    }'
-    yield '    unpack(row, at / 3 * 2, 2).to_u8()'
+    yield '    unpack(row, at / 3 * 2, 2).to_u16()'
     yield '}'
 
 
@@ -1608,7 +1608,7 @@ def alias_coverage(paths, alias_sources, aliases, engraved):
     """A CoreText alias can hide parts of the same physical cmap.
     Probe the raw face, without Qt's fallback or shaping, once at build time.
     """
-    lines = ['priv fn cascade_base(index: u8, family: str) -> u8 {']
+    lines = ['priv fn cascade_base(index: u16, family: str) -> u8 {']
     masks = ['priv fn excluded(cascade: u8, code: u32) -> bool {']
     for key, alias in zip(alias_sources, aliases, strict=True):
         base = alias_sources[key]
@@ -1635,7 +1635,7 @@ def alias_coverage(paths, alias_sources, aliases, engraved):
     for key, names in ((ENGRAVED_SANS, ('Leland',)), (ENGRAVED_UI, engraved - {'Leland'})):
         ids = ' | '.join(str(i) for i, (name, *_) in enumerate(paths) if name in names)
         lines.append(f'    if index is {ids} {{ return {key} }}')
-    return lines + ['    instance_base(index)', '}'] + masks + ['    false', '}']
+    return lines + ['    instance_base(index).to_u8()', '}'] + masks + ['    false', '}']
 
 
 def generate(module, fonts, pack, signed, forte):
@@ -1734,7 +1734,7 @@ def generate(module, fonts, pack, signed, forte):
     weights = {}
     instance_rows = {}
     lines = [*HEADER,
-             f'priv const COLOR_EMOJI: u8 = {emoji}', f'priv const UI_FALLBACK: u8 = {optical}',
+             f'priv const COLOR_EMOJI: u16 = {emoji}', f'priv const UI_FALLBACK: u16 = {optical}',
              f'priv const FIRST_ENGRAVED: u8 = {4 * ENGRAVED_UI}']
     # A headless session can see downloaded collections without the
     # faces being active. Qt needs them for VS15 and blank metrics.
@@ -2223,72 +2223,72 @@ def generate(module, fonts, pack, signed, forte):
             instance_rows[ident] = ''.join(rows)
         if ident not in instances:
             lines.append(f'priv const FACE_{ident}: str = r"{blob}"')
-    lines += [f'priv const BUNDLED_FACES: u8 = {bundled}',
-              'priv const FIRST_OUTLINE: u8 = 16',
-              'priv fn system_font_path(index: u8) -> str {', *beyond('script_path(index)'), '    match index {']
+    lines += [f'priv const BUNDLED_FACES: u16 = {bundled}',
+              'priv const FIRST_OUTLINE: u16 = 16',
+              'priv fn system_font_path(index: u16) -> str {', *beyond('script_path(index)'), '    match index {']
     for i in range(bundled, len(paths)):
         file = paths[i][3]
         if not file.is_relative_to(ASSETS):
             lines.append(f'        {i} => "{file}",')
     lines += ['        _ => ""', '    }', '}']
     lines.append(f'priv const FONT_ASSETS: str = "{ASSETS}"')
-    lines += ['priv fn collection_member(index: u8) -> u32 {', *beyond('script_member(index)'), '    match index {']
+    lines += ['priv fn collection_member(index: u16) -> u32 {', *beyond('script_member(index)'), '    match index {']
     for i, (member, _) in members.items():
         if member:
             lines.append(f'        {i} => {member},')
     lines += ['        _ => 0', '    }', '}']
-    lines += ['priv fn instance_base(index: u8) -> u8 {', '    match index {']
+    lines += ['priv fn instance_base(index: u16) -> u16 {', '    match index {']
     for i, base in instances.items():
         lines.append(f'        {i} => {base},')
     lines += ['        _ => index', '    }', '}',
-              'priv fn instance_matches(index: u8, checksum: u64, size: u64) -> bool {', '    match index {']
+              'priv fn instance_matches(index: u16, checksum: u64, size: u64) -> bool {', '    match index {']
     for i, (checksum, size) in signatures.items():
         lines.append(f'        {i} => checksum == {checksum} && size == {size},')
-    lines += ['        _ => false', '    }', '}', 'priv fn tuple_weight(index: u8, peak: u64) -> f64 {']
+    lines += ['        _ => false', '    }', '}', 'priv fn tuple_weight(index: u16, peak: u64) -> f64 {']
     for i, peaks in weights.items():
         for peak, weight in peaks.items():
             lines.append(f'    if index == {i} && peak == {peak} {{ return {weight} }}')
-    lines += ['    0.0', '}', 'priv fn instance_data(index: u8) -> str {', '    match index {']
+    lines += ['    0.0', '}', 'priv fn instance_data(index: u16) -> str {', '    match index {']
     for i, rows in instance_rows.items():
         lines.append(f'        {i} => r"{rows}",')
     lines += ['        _ => ""', '    }', '}']
     lines += cascade_lines
-    lines += ['priv fn dense_data(index: u8) -> str {', '    match index {']
+    lines += ['priv fn dense_data(index: u16) -> str {', '    match index {']
     for data, ids in dense.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{data}",')
     lines += ['        _ => ""', '    }', '}']
     lines.append(f'priv const FALLBACK_PAIRS: str = r"{"".join(fallback_pairs)}"')
     for key, table in [('arabic_forms', arabic_forms), ('arabic_kern', arabic_kern)]:
-        lines += [f'priv fn {key}(index: u8) -> str {{', '    match index {']
+        lines += [f'priv fn {key}(index: u16) -> str {{', '    match index {']
         for ident, data in table.items():
             lines.append(f'        {ident} => r"{data}",')
         lines += ['        _ => ""', '    }', '}']
-    lines += ['priv fn fraction_rules(index: u8) -> str {', '    match index {']
+    lines += ['priv fn fraction_rules(index: u16) -> str {', '    match index {']
     for rules, ids in fractions.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')
     lines += ['        _ => ""', '    }', '}']
-    lines += ['priv fn hebrew_context(index: u8) -> str {', '    match index {']
+    lines += ['priv fn hebrew_context(index: u16) -> str {', '    match index {']
     for rules, ids in hebrew_context.items():
         lines.append('        ' + ' | '.join(map(str, ids)) + f' => r"{rules}",')
     lines += ['        _ => ""', '    }', '}']
     for feature, offsets in [('marks', fallback_marks), ('dotless', fallback_dotless)]:
-        lines += [f'priv fn fallback_{feature}(index: u8) -> u64 {{', '    match index {']
+        lines += [f'priv fn fallback_{feature}(index: u16) -> u64 {{', '    match index {']
         for ident, value in offsets.items():
             lines.append(f'        {ident} => {value},')
         lines += ['        _ => 0', '    }', '}']
-    lines += ['priv fn fallback_kern(index: u8) -> (u64, bool) {', '    match index {']
+    lines += ['priv fn fallback_kern(index: u16) -> (u64, bool) {', '    match index {']
     for ident, (glyphs, skip_marks) in fallback_kern.items():
         lines.append(f'        {ident} => ({glyphs}, {str(skip_marks).lower()}),')
     lines += ['        _ => (0, false)', '    }', '}']
     for feature, indices in [('fallback_stacking', fallback_stacking), ('late_marks', late_marks)]:
         ids = ' | '.join(map(str, indices))
-        lines.append(f'priv fn {feature}(index: u8) -> bool {{ index is {ids} }}')
+        lines.append(f'priv fn {feature}(index: u16) -> bool {{ index is {ids} }}')
     slant = ' || '.join(f'index == {i}' for i in slanted) or 'false'
-    lines.append(f'priv fn slanted_fallback(index: u8) -> bool {{ {slant} }}')
+    lines.append(f'priv fn slanted_fallback(index: u16) -> bool {{ {slant} }}')
     allowed = ' || '.join(f'index == {i}' for i, f in enumerate(faces) if 'rtl:' in f[7])
     sans, = (i for i, (name, bold, italic, _) in enumerate(paths[:first_fallback]) if name == 'Helvetica' and not bold and not italic)
-    lines += [f'priv fn allows_fallback(index: u8) -> bool {{ {allowed} }}',
-              'priv fn outline_fallback(primary: u8, code: u32) -> (u8, u16) {',
+    lines += [f'priv fn allows_fallback(index: u16) -> bool {{ {allowed} }}',
+              'priv fn outline_fallback(primary: u8, code: u32) -> (u16, u16) {',
               '    if primary >= FIRST_ENGRAVED {',
               f'        let sans = primary >= {4 * ENGRAVED_SANS}',
               f'        let row = outline_row(if sans {{ {sans} }} else {{ {display} }}, code)',
@@ -2299,7 +2299,7 @@ def generate(module, fonts, pack, signed, forte):
               '    let alias = coretext_alias(code)',
               '    if alias != 0 && music_ascii(primary / 4) { return ascii_fallback(primary, alias) }',
               '    if (code >= 0x300 && code < 0x370) || (code >= 0xe000 && code < 0xff00) || (code >= 0x1d100 && code < 0x1d200) {',
-              '        let substitute: u8 = match primary / 4 {']
+              '        let substitute: u16 = match primary / 4 {']
     for i, target in substitutions.items():
         lines.append(f'            {i} => {target},')
     lines += ['            _ => 0', '        }', '        if substitute != 0 {',
@@ -2317,17 +2317,17 @@ def generate(module, fonts, pack, signed, forte):
                   '        if row.0 != 0 { return row }', '    }']
     lines += ['    let engine = symbol_engine(primary, code)',
               '    if engine == 0 && emoji_candidate(code) { engine = emoji_text_face(primary, code) }',
-              '    if engine == 0 { return script_fallback(code) }',
+              '    if engine == 0 { return script_fallback(code, primary & 1 != 0) }',
               '    outline_row(engine - 1, code)', '}',
-              'priv fn outline_row(index: u8, code: u32) -> (u8, u16) {', *beyond('script_row(index, code)'), '    match index {']
+              'priv fn outline_row(index: u16, code: u32) -> (u16, u16) {', *beyond('script_row(index, code)'), '    match index {']
     for i in outlines:
         lines.append(f'        {i} => fallback_row(code, index, FACE_{instances.get(i, i)}, {faces[i][3]}),')
     # The last row is glyph zero even when the script face has no kern
     # table. It follows any unencoded alternates, not just cmap entries.
-    lines += ['        _ => (0, 0)', '    }', '}', 'priv fn script_notdef(index: u8) -> (u8, u16) {', '    match index {']
+    lines += ['        _ => (0, 0)', '    }', '}', 'priv fn script_notdef(index: u16) -> (u16, u16) {', '    match index {']
     for i in primaries:
         lines.append(f'        {i} => (FIRST_OUTLINE + index, {faces[i][4] - 1}),')
-    lines += ['        _ => (0, 0)', '    }', '}', 'priv fn outline_data(index: u8) -> str {', *beyond('script_data(index)'), '    match index {']
+    lines += ['        _ => (0, 0)', '    }', '}', 'priv fn outline_data(index: u16) -> str {', *beyond('script_data(index)'), '    match index {']
     for i in outlines:
         lines.append(f'        {i} => FACE_{instances.get(i, i)},')
     lines += ['        _ => ""', '    }', '}']
@@ -2371,7 +2371,7 @@ def generate(module, fonts, pack, signed, forte):
     compose = [(a, b, c) for c, a, b in decompose if b and unicodedata.normalize('NFC', chr(a) + chr(b)) == chr(c)]
     pairs = ''.join(pack(a, 3) + pack(b, 3) + pack(c, 3) for a, b, c in sorted(compose))
     lines.append(f'priv const COMPOSITIONS: str = r"{pairs}"')
-    lines += ['', 'priv fn named_face(font: Font, family: str) -> u8 {', '    match family {']
+    lines += ['', 'priv fn named_face(font: Font, family: str) -> u16 {', '    match family {']
     for alias, family in regular_aliases.items():
         by_family[alias] = {(False, False): by_family[family][False, False]}
     for name, styles in by_family.items():
@@ -2387,14 +2387,16 @@ def generate(module, fonts, pack, signed, forte):
         if name == system:
             default = expr
         lines.append(f'        "{name.lower()}" => {expr},')
-    lines += ['        _ => std.u8.MAX', '    }', '}', '',
-              'priv fn system_face(font: Font) -> u8 { ' + default + ' }', '']
+    lines += ['        _ => std.u16.MAX', '    }', '}', '',
+              'priv fn system_face(font: Font) -> u16 { ' + default + ' }', '']
     for column, style in [(1, 'bold'), (2, 'italic')]:
         test = ' || '.join(f'index == {i}' for i, face in enumerate(paths) if face[column] == 'true')
-        lines += [f'priv fn {style}_face(index: u8) -> bool {{ {test} }}', '']
+        if style == 'bold':
+            test += ' || index >= FIRST_BOLD_SCRIPT'
+        lines += [f'priv fn {style}_face(index: u16) -> bool {{ {test} }}', '']
     # HarfBuzz AAT tracking: interpolate the normal horizontal track
     # at the requested point size, then scale by the rounded ppem.
-    lines += ['priv fn tracking(index: u8, points: f64) -> f64 {']
+    lines += ['priv fn tracking(index: u16, points: f64) -> f64 {']
     for track, ids in tracks.items():
         condition = ' || '.join(f'index == {i}' for i in ids)
         lines.append(f'    if {condition} {{')
@@ -2408,10 +2410,10 @@ def generate(module, fonts, pack, signed, forte):
     lines += ['    let (pos, width) = decoration_units(fm.index)',
               '    (fixed(pos * fm.scale), fixed(width * fm.scale))', '}', '']
     for decl, switch, fmt, later in [
-        ('priv fn face_file(index: u8) -> str', 'index', '"{path}"', 'script_file(index)'),
-        ('priv fn postscript_name(index: u8) -> str', 'index', '"{ps_name}"', 'script_name(index)'),
-        ('priv fn decoration_units(index: u8) -> (f64, f64)', 'index', '{decoration}', 'script_decoration(index)'),
-        ('priv fn font_metrics(index: u8, pixels: f64) -> FontMetrics', 'index',
+        ('priv fn face_file(index: u16) -> str', 'index', '"{path}"', 'script_file(index)'),
+        ('priv fn postscript_name(index: u16) -> str', 'index', '"{ps_name}"', 'script_name(index)'),
+        ('priv fn decoration_units(index: u16) -> (f64, f64)', 'index', '{decoration}', 'script_decoration(index)'),
+        ('priv fn font_metrics(index: u16, pixels: f64) -> FontMetrics', 'index',
          'scaled_metrics(index, pixels, {units}.0, {args})', 'script_metrics(index, pixels)'),
         ('priv fn measure_text(fm: FontMetrics, text: str, code: u32, emit: bool, mut run: Vec<PositionedGlyph>, mut spans: ShapeScratch) -> TextMeasure', 'fm.index',
          'measure_face(fm, text, code, emit, mut run, mut spans, FACE_{base}, FaceIndex {{ chars: {chars}, glyphs: {glyphs}, pairs: {pairs}, prefixes: {prefixes}{context} }})', '')]:

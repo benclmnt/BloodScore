@@ -821,11 +821,11 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         # coverage or an engine whose outlines we don't support yet.
         row = ''.join(slots.get(choices_for_face.get(c), chr(bias)) for block in symbol_blocks for c in block)
         rows[row].append(i)
-    lines = [f'priv const UI_KOREAN: u8 = {index[KOREAN_UI]}',
-             f'priv const UI_HEBREW: u8 = {index[HEBREW_UI]}',
-             f'priv const UI_ARABIC: u8 = {index[ARABIC_UI]}',
-             f'priv const UI_ARMENIAN: u8 = {index[ARMENIAN_UI]}',
-             'priv fn script_face(script: u8, primary: u8) -> (u8, u8) {', '    match script {']
+    lines = [f'priv const UI_KOREAN: u16 = {index[KOREAN_UI]}',
+             f'priv const UI_HEBREW: u16 = {index[HEBREW_UI]}',
+             f'priv const UI_ARABIC: u16 = {index[ARABIC_UI]}',
+             f'priv const UI_ARMENIAN: u16 = {index[ARMENIAN_UI]}',
+             'priv fn script_face(script: u8, primary: u8) -> (u16, u8) {', '    match script {']
     for script, groups in script_keys.items():
         lines.append(f'        SCRIPT_{script} => match primary {{')
         for (name, start), keys in groups.items():
@@ -833,9 +833,9 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
         lines += ['            _ => (0, 0)', '        },']
     lines += ['        _ => (0, 0)', '    }', '}',
              f'priv const FIRST_SYMBOL: u32 = {hex(BLOCKS[0].start)}',
-             'priv fn cascade_engine(slot: u8) -> u8 {',
-             f'    unpack(r"{engines}", (slot - {bias}).to_u64() * 2, 2).to_u8()', '}',
-             'priv fn symbol_engine(primary: u8, code: u32) -> u8 {']
+             'priv fn cascade_engine(slot: u8) -> u16 {',
+             f'    unpack(r"{engines}", (slot - {bias}).to_u64() * 2, 2).to_u16()', '}',
+             'priv fn symbol_engine(primary: u8, code: u32) -> u16 {']
     offset = 0
     for block in symbol_blocks:
         prefix = 'let pos = ' if offset == 0 else 'else '
@@ -864,7 +864,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     for c in SPACES[len(SPACE_WIDTHS):]:
         lines.append(f'        {hex(c)} => {ITEM_SYMBOLS.index(c)},')
     lines += ['        _ => std.u64.MAX', '    }', '}',
-              'priv fn item_engine(script: u8, primary: u8, slot: u64) -> u8 {',
+              'priv fn item_engine(script: u8, primary: u8, slot: u64) -> u16 {',
               '    let row = match script {']
     cascades = defaultdict(list)
     for script, items in script_items.items():
@@ -889,7 +889,7 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
     keys += f' | {ENGRAVED_UI} | {ENGRAVED_SANS}'
     assert max(i // 4 for i in {*choices, *ascii_choices}) < ENGRAVED_UI
     lines += [f'priv fn music_ascii(index: u8) -> bool {{ match index {{ {keys} => true, _ => false }} }}',
-              'priv fn ascii_fallback(primary: u8, code: u32) -> (u8, u16) {',
+              'priv fn ascii_fallback(primary: u8, code: u32) -> (u16, u16) {',
               f'    if code < {ASCII.start} || code >= {ASCII.stop} {{ return (0, 0) }}',
               '    let row = match primary {']
     for row, keys in ascii_rows.items():
@@ -898,14 +898,14 @@ def cascade(mscore, paths, fallbacks, members, regular_aliases, substitutions, p
               f'    let engine = cascade_engine(row.byte((code - {ASCII.start}).to_u64()))',
               '    if engine == 0 { return (0, 0) }', '    outline_row(engine - 1, code)', '}']
     for script, families in {**dense, 'legacy_cjk': legacy}.items():
-        lines += [f'priv fn {script}_engine(primary: u8) -> u8 {{', '    match primary {']
+        lines += [f'priv fn {script}_engine(primary: u8) -> u16 {{', '    match primary {']
         for name, keys in families.items():
             if name in index:
                 lines.append('        ' + ' | '.join(map(str, keys)) + f' => {index[name]},')
         lines += ['        _ => 0', '    }', '}']
     sparse = ' || '.join(f'(code >= {hex(r.start)} && code < {hex(r.stop)})' for r in SPARSE_HAN)
     lines += [f'priv fn sparse_han(code: u32) -> bool {{ {sparse} }}',
-              'priv fn han_fallback(primary: u8, code: u32) -> (u8, u16) {', '    match primary {']
+              'priv fn han_fallback(primary: u8, code: u32) -> (u16, u16) {', '    match primary {']
     for chain, keys in han_rows.items():
         lines.append('        ' + ' | '.join(map(str, keys)) + ' => {')
         for name in chain[:-1]:
