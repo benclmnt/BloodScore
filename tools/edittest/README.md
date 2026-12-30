@@ -35,7 +35,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `swaps`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `swaps`, `bends`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 Prefix it with `EDITTEST_DETAILS=1` to see each new difference at the
 failing step, including duplicate counts, link numbers and both ends of lines.
@@ -74,6 +74,13 @@ Use the differential script on a sequence of headless actions with cached
 unedited MSCX baselines. It reuses `compare-edits.sh` and its extension and
 allows at most one batched MuseScore launch. Undo, redo, clipboard, slur
 actions and driver-only commands need the in-process runner.
+
+With `--about bends`, the runner adds bends, dives, dips and scoops to
+one head, successive notes or a selected bar, sometimes after creating
+a part. The checker follows both ends on linked staves and in parts.
+A new grace note or a note in place of a rest must belong to a new line.
+Use `case chord-action 4 1/4 pre-bend` to target the top note on track
+four a quarter into the score.
 
 With `--about tuplets`, the runner can divide the destination of a tie,
 then divide it again across linked staves. The source keeps its outgoing

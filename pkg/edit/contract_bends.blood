@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// An action can be refused on individual notes of a range. Each line
+// that does appear must belong to a selected head and have the same
+// owner in every copy. A new head is allowed only as its other end.
+struct BendSite {
+    owner: u32
+    line: Content
+    made: Option<BendHead> = .None
+}
+
+struct BendHead {
+    note: Content
+    sign: ms_score.AccidentalType
+    rest: Option<Content> = .None
+}
+
+priv fn endpoint(s: ms_score.Score, score: u32, note: ms_score.ItemId) -> Content {
+    Content { score, kind: .Note, track: s.item(note).track, at: s.tick(note),
+        pitch: s.note(note).pitch, grace: grace_slot(s, note) }
+}
+
+priv fn bend_sites(mut sites: Vec<BendSite>, ty: ms_score.GuitarBendType, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
+    let head = endpoint(s, score, n)
+    let owner = s.item(n).link
+    if ty is .Dip | .Scoop | .SlightBend {
+        sites.push(BendSite { owner, line: bend_line(ty, head, head) })
+        return
+    }
+    let before = ty.is_before() || ty is .GraceNoteBend
+    let steps: i32 = if before == ty.is_dive() { 1 } else { -1 }
+    let shifted = projected_pitch(s, n, steps, true) ?? pitch_at(s, n, [])
+    let pitch = shifted.pitch
+    let alter = ms_score.tpc_alter(if s.concert_pitch { shifted.tpc1 } else { shifted.tpc2 })
+    let sign = if alter == 0 { ms_score.AccidentalType.Natural } else { ms_score.AccidentalType.from_semitones(alter) }
+    if before {
+        if head.grace != 0 { return }
+        // The last grace before the attack can take another head.
+        let made = Content { grace: 1, pitch, ..head }
+        sites.push(BendSite { owner, line: bend_line(ty, made, head), made: .Some(BendHead { note: made, sign }) })
+        return
+    }
+    let kind = if head.grace != 0 && ty is .Bend { ms_score.GuitarBendType.GraceNoteBend } else { ty }
+    let tail = note_after(s, n)
+    if tail.ok() {
+        sites.push(BendSite { owner, line: bend_line(kind, head, endpoint(s, score, tail)) })
+    }
+    // A missing or occupied destination can require a fresh head in
+    // the next chord or in place of the beginning of the following rest.
+    let next = s.next_chord_rest(main_cr(s, s.parent(n)))
+    if !next.ok() || !(s.kind(next) is .Rest | .Chord) { return }
+    let made = Content { at: s.tick(next), grace: 0, pitch, ..head }
+    let rest: Option<Content> = if s.kind(next) is .Rest { content_of(s, next, score) } else { .None }
+    sites.push(BendSite { owner, line: bend_line(kind, head, made), made: .Some(BendHead { note: made, sign, rest }) })
+}
+
+pub fn Contract.resolve_bends(mut c: Contract, d: ms_score.Doc, single: ms_score.ItemId = ms_score.NO_ITEM) {
+    c.collect_bends(d, single)
+    c.bends.sort_by { a, b => a.line.cmp(b.line) }
+}
+
+priv fn Contract.collect_bends(mut c: Contract, d: ms_score.Doc, single: ms_score.ItemId) {
+    let .Bend(ty) = c.effect else { return }
+    c.bends.clear()
+    let links: Set<u32> = Set.new()
+    let master: view ms_score.Score = d.scores[0]
+    let first = if single.ok() { single.index() } else { 1 }
+    let end = if single.ok() { first + 1 } else { master.items.len() }
+    for i in first..end {
+        let n = ms_score.ItemId.of(i)
+        if !(master.kind(n) is .Note) || !master.alive(n) || master.track(n) >= master.ntracks() { continue }
+        if !single.ok() && (!c.direct_track(master.track(n)) || master.tick(n) < c.from || master.tick(n) >= c.to) { continue }
+        if is_cue(master, master.parent(n)) { continue }
+        let link = master.item(n).link
+        if link == 0 { bend_sites(mut c.bends, ty, master, 0, n) }
+        else { links.insert(link) }
+    }
+    if links.is_empty() { return }
+    for j in 0..=d.excerpts.len() {
+        let s: view ms_score.Score = d.scores[if j == 0 { 0 } else { d.excerpts[j - 1].score }]
+        for i in 1..s.items.len() {
+            let n = ms_score.ItemId.of(i)
+            if s.kind(n) is .Note && links.contains(s.item(n).link) && s.alive(n) && s.track(n) < s.ntracks() {
+                bend_sites(mut c.bends, ty, s, j.to_u32(), n)
+            }
+        }
+    }
+}
+
+priv fn same_beat(a: Content, b: Content) -> bool {
+    a.score == b.score && a.track == b.track && a.at == b.at
+}
+
+priv fn first_change(delta: [Violation], head: Content) -> u64 {
+    std.slice.partition_point(delta) { v => v.row.score < head.score || v.row.score == head.score && v.row.at < head.at }
+}
+
+priv fn fresh_head(delta: [Violation], used: [bool], n: Content) -> Option<u64> {
+    for i in first_change(delta, n)..delta.len() {
+        let r = delta[i].row
+        if r.score != n.score || r.at != n.at { break }
+        if !used[i] && delta[i].added && r.kind is .Note && !r.cue && same_beat(r, n) &&
+            r.grace == n.grace && r.pitch == n.pitch { return .Some(i) }
+    }
+    .None
+}
+
+// Consume only the new chord and any rest fragments owned by this
+// additional head. Existing chords, heads and attachments stay exact.
+priv fn account_head(delta: [Violation], mut used: Vec<bool>, index: u64, made: BendHead) {
+    let head = delta[index].row
+    used[index] = true
+    let chord = false
+    let sign = false
+    for i in first_change(delta, head)..delta.len() {
+        let r = delta[i].row
+        if r.score != head.score || r.at != head.at { break }
+        if used[i] || !delta[i].added || !same_beat(r, head) { continue }
+        if !chord && r.kind is .Chord && (head.grace != 0 || made.rest.is_some()) {
+            used[i] = true
+            chord = true
+        }
+        // One new automatic sign can spell this head. A user sign,
+        // a duplicate and an accidental on another track still count.
+        if !sign && r.auto_sign && r.link == 0 && r.value == made.sign.index() {
+            used[i] = true
+            sign = true
+        }
+    }
+    let .Some(rest) = made.rest else { return }
+    let at = rest.at.add(head.length)
+    let end = rest.at.add(rest.length)
+    let pieces: Vec<u64> = []
+    for i in first_change(delta, rest)..delta.len() {
+        let r = delta[i].row
+        if r.score != rest.score || r.at >= end { break }
+        if used[i] || !(r.kind is .Rest) || rest.track != r.track { continue }
+        if !delta[i].added && r == rest { pieces.push(i) }
+        if delta[i].added && r.at == at && at < end {
+            pieces.push(i)
+            at = at.add(r.length)
+        }
+    }
+    if at == end { for i in pieces { used[i] = true } }
+}
+
+fn check_bends(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    let delta = compare_rows(before, after, c)
+    let used = Vec.filled(delta.len(), false)
+    let matched = Vec.filled(c.bends.len(), false)
+    let copies: Map<u32, (u32, bool)> = Map.new()
+    for i in 0..delta.len() {
+        let r = delta[i].row
+        if !delta[i].added || !(r.kind is .GuitarBend) { continue }
+        let line = Content { link: 0, ..r }
+        let first = std.slice.partition_point(c.bends) { site => site.line < line }
+        for j in first..c.bends.len() {
+            let site: view BendSite = c.bends[j]
+            if site.line != line { break }
+            if matched[j] { continue }
+            let group = (r.link, site.made.is_some())
+            if site.owner != 0 && copies.lookup(site.owner) is .Some(other) && other != group { continue }
+            if site.made is .Some(n) {
+                let k = fresh_head(delta, used, n.note) ?? continue
+                account_head(delta, mut used, k, n)
+            }
+            if site.owner != 0 { copies.insert(site.owner, group) }
+            matched[j] = true
+            used[i] = true
+            break
+        }
+    }
+    let bad = [delta[i].clone() for i in 0..delta.len() if !used[i]]
+    for j in 0..c.bends.len() {
+        let site: view BendSite = c.bends[j]
+        if matched[j] || site.owner == 0 { continue }
+        let .Some((_, made)) = copies.lookup(site.owner) else { continue }
+        if made == site.made.is_some() {
+            bad.push(Violation { action: c.action.clone(), row: site.line, added: false })
+        }
+    }
+    bad
+}
