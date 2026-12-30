@@ -1051,6 +1051,11 @@ def gen_defaults():
                         to[pid] = v
                         if v is None:
                             special.setdefault((c, "default" if table is own else "style"), set()).add(camel(pid))
+        # Only some kinds of bends have these, though `propertyDefault` has a value for all.
+        for pid in ("GUITAR_DIVE_TAB_POS", "VIBRATO_LINE_TYPE", "GUITAR_DIVE_IS_SLACK"):
+            if k == "GUITAR_BEND":
+                assert pid in flat
+                flat[pid] = None
         # Elements start with what the style says, whatever `propertyDefault` calls their default.
         table = camel(k).lower()
         for pid, sid in ELEMENT_STYLES.get(STYLE_TABLES.get(table, table), {}).items():
