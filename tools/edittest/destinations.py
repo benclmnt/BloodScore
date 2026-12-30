@@ -504,14 +504,25 @@ def part_files(binary, root, extension):
         parts = "".join(f'<Part><Staff/><trackName>{name}</trackName><Instrument id="flute">'
                         f'<trackName>{name}</trackName></Instrument></Part>' for name in names)
         song.write_text(f'<museScore version="4.70"><Score>{parts}{staves}</Score></museScore>')
-        folder = root / label
-        folder.mkdir()
-        check(binary, folder, ["-P", "-o", folder / f"part-*{extension}", song], 0, source)
-        files = tree(folder)
-        identities = {info[1] for path, info in files.items()
-                      if path.suffix == extension and info[0] == "file" and info[2]}
-        if len(files) != len(names) or len(identities) != len(names):
-            raise ValueError(f"{label} expected two distinct {extension} parts, got {list(files)}")
+        patterns = ["part-*"] if extension == ".pdf" else ["duo", "part-*"]
+        automatic = []
+        for pattern in patterns:
+            folder = root / f"{label}-{pattern.rstrip('-*')}"
+            folder.mkdir()
+            check(binary, folder, ["-P", "-r", "36", "-o", folder / f"{pattern}{extension}", song], 0, source)
+            files = tree(folder)
+            # Without a wildcard the full score must be there too.
+            count = len(names) + ("*" not in pattern)
+            identities = {info[1] for path, info in files.items()
+                          if path.suffix == extension and info[0] == "file" and info[2]}
+            if len(files) != count or len(identities) != count:
+                raise ValueError(f"{label} expected {count} distinct {extension} files, got {list(files)}")
+            if pattern == "duo":
+                if Path("duo-1.png") not in files:
+                    raise ValueError("missing full score")
+                automatic = sorted(info[2] for path, info in files.items() if path.name != "duo-1.png")
+            elif automatic and sorted(info[2] for info in files.values()) != automatic:
+                raise ValueError("automatic and wildcard exports gave different part pages")
 
 
 def voice_bounds(binary, root):
