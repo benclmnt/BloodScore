@@ -18,6 +18,7 @@ pub struct MarkEdits {
     priv limit: u64
     priv edges: Map<ItemId, MarkEdit> = Map.new()
     priv beats: Vec<ItemId> = []
+    priv names: Map<ItemId, Harmony> = Map.new()
     priv slots: Map<ItemId, PropVal> = Map.new()
     priv moved: Set<ItemId> = Set.new()
 }
@@ -110,6 +111,7 @@ pub fn MarkEdits.owns(edits: MarkEdits, id: ItemId) -> bool {
 
 fn MarkEdits.include_targets(edits: MarkEdits, s: Score, mut targets: EditTargets) {
     for id in edits.slots.keys_view() { targets.include(s, id) }
+    for id in edits.names.keys_view() { targets.include(s, id) }
     for id in edits.edges.keys_view() {
         if !edits.owns(id) { continue }
         let edge = edits.edges.lookup(id) ?? continue
@@ -121,8 +123,8 @@ fn MarkEdits.include_targets(edits: MarkEdits, s: Score, mut targets: EditTarget
     }
 }
 
-/// One mark, projected only onto the occurrences that display it.
-pub struct NewMark {
+/// One source mark and the owners that receive its edit.
+pub struct MarkTargets {
     pub source: ItemId
     pub owners: Vec<PropertyOwner> = []
 }
@@ -145,7 +147,8 @@ pub struct MarkRevision {
     pub settings: Vec<MarkSetting> = []
     pub beats: Vec<BeatPlace> = []
     pub erase: Vec<PropertyOwner> = []
-    pub attach: Vec<NewMark> = []
+    pub names: Vec<MarkTargets> = []
+    pub attach: Vec<MarkTargets> = []
     pub diagrams: Vec<DiagramPlacement> = []
 }
 
@@ -187,14 +190,26 @@ pub fn Score.displays_attachment(s: Score, owner: ItemId, kind: ElementType, bes
     true
 }
 
+/// A newly entered symbol travels with its new owner. For an existing
+/// one keep the first reading, even across several writes in one edit.
+pub fn MarkEdits.rename(mut edits: MarkEdits, s: Score, id: ItemId) {
+    if id.index() >= edits.limit || s.item(id).link == 0 || edits.names.contains(id) { return }
+    edits.names.insert(id, s.harmonies[s.at(id)].clone())
+}
+
+priv fn MarkEdits.reading(edits: MarkEdits, s: Score, id: ItemId) -> Harmony {
+    if edits.names.get_view(s.original(id)) is .Some(h) { return h.to_owned() }
+    s.harmonies[s.at(id)].clone()
+}
+
 /// A file link identifies the symbol, but the two readings can still
 /// disagree. Compare in the receiving pitch and chord vocabulary.
-priv fn Doc.same_symbol(d: Doc, from: u64, id: ItemId, to: u64, there: ItemId) -> bool {
+priv fn Doc.same_symbol(d: Doc, edits: MarkEdits, from: u64, id: ItemId, to: u64, there: ItemId) -> bool {
     let src: view Score = d.scores[from]
     let dst: view Score = d.scores[to]
     if !id.ok() || src.item(id).link == 0 || src.item(id).link != dst.item(there).link { return false }
-    let a = src.harmonies[src.at(id)].clone()
-    let b: view Harmony = dst.harmonies[dst.at(there)]
+    let a = edits.reading(src, id)
+    let b = if from == to { edits.reading(dst, there) } else { dst.harmonies[dst.at(there)].clone() }
     if a.chords.len() != b.chords.len() { return false }
     a.shift_names(d.name_shift(from, to, id))
     for i in 0..a.chords.len() {
@@ -227,7 +242,7 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
                 let there = if target.score == from { edits.original(dst, target.item, pid) } else { dst.slot_value(target.item, pid) }
                 if edits.original(src, id, pid) != there { fail MarkConflict { owner: target } }
             }
-            if src.kind(id) is .Harmony && !d.same_symbol(from, id, target.score, target.item) { fail MarkConflict { owner: target } }
+            if src.kind(id) is .Harmony && !d.same_symbol(edits, from, id, target.score, target.item) { fail MarkConflict { owner: target } }
             revision.erase.push(target)
         }
     }
@@ -240,8 +255,27 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
         for owner in row {
             let there = d.scores[owner.score].child(owner.item, kind)
             if !there.ok() || removed.contains((owner.score, there)) { continue }
-            if !d.same_symbol(from, src.child(id, kind), owner.score, there) { fail MarkConflict { owner } }
+            if !d.same_symbol(edits, from, src.child(id, kind), owner.score, there) { fail MarkConflict { owner } }
         }
+    }
+    // A selection can contain the same symbol on two linked staves.
+    // Compare both the old and the requested readings before publishing.
+    let named: Set<u32> = Set.new()
+    for id in edits.names.keys_view() {
+        if !src.alive(id) || !named.insert(src.item(id).link) { continue }
+        let .Some(row) = targets.of(src, id) else { continue }
+        let name = MarkTargets { source: id }
+        for owner in row {
+            if owner.score == from && owner.item == id { continue }
+            if !d.shares_property(from, id, owner.score, owner.item, .Text) { continue }
+            if !d.same_symbol(edits, from, id, owner.score, owner.item) { fail MarkConflict { owner } }
+            if owner.score == from && edits.names.contains(src.original(owner.item)) {
+                if src.harmonies[src.at(id)] != src.harmonies[src.at(owner.item)] { fail MarkConflict { owner } }
+                continue
+            }
+            name.owners.push(owner)
+        }
+        if !name.owners.is_empty() { revision.names.push(move name) }
     }
     revision.beats = d.beat_marks(from, alone, edits.beats, local)
     for id in edits.slots.keys_view() {
@@ -277,7 +311,7 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
         let .Attach(parent) = edge else { continue }
         let .Some(row) = targets.of(src, parent) else { continue }
         let kind = src.kind(id)
-        let mark = NewMark { source: id }
+        let mark = MarkTargets { source: id }
         for owner in row {
             if owner.score == from && owner.item == parent { continue }
             if owner.score != from && src.get_bool(id, .ExcludeFromOtherParts) { continue }
