@@ -25,4 +25,25 @@ out = ['// SPDX-License-Identifier: GPL-3.0-only', 'namespace ms_layout', '', '/
 for r in rows:
     out.append('    [' + ', '.join('.' + s[0].upper() + s[1:] for s in r) + '],')
 out += [']', '']
+
+# Pitch names and solfege are the SMuFL note<Name> triples in the table.
+# Generate the reverse mapping so even a custom drum head or an ornament
+# gets its blank from the displayed glyph, after all fallbacks.
+sizes = ('Whole', 'Half', 'Black')
+names = set()
+for whole, half, black, breve in rows:
+    stem = whole.removesuffix('Whole')
+    if re.fullmatch(r'note[A-Z][a-zA-Z]*', stem) and breve == 'noSym':
+        assert [whole, half, black] == [stem + size for size in sizes]
+        names.add(stem[0].upper() + stem[1:])
+assert names
+out += ['/// White backing for a displayed pitch name or solfège syllable.',
+        'pub fn head_underlay(sym: ms_score.SymId) -> Option<ms_score.SymId> {',
+        '    match sym {']
+for size in sizes:
+    cases = ['.' + name + size for name in sorted(names)]
+    for i in range(0, len(cases), 5):
+        out.append(('        ' if i == 0 else '            | ') + ' | '.join(cases[i:i + 5]))
+    out[-1] += f' => .Some(.NoteEmpty{size})'
+out += ['        _ => .None', '    }', '}', '']
 (Path(__file__).parent.parent / 'pkg/layout/gen_noteheads.blood').write_text('\n'.join(out))
