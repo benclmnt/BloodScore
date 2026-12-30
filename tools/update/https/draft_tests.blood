@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: MIT
+/// Only copied into the loopback workspace for a pair of sealed test drafts.
+namespace update
+
+priv fn draft_listing(key: [u8; 32]) -> Listing needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let next = authenticated(key, std.sys.Fs.read("candidate/update-v1.json")?, std.sys.Fs.read("candidate/update-v1.sig")?)?
+    let assets: Vec<ListedAsset> = []
+    for name in ["update-v1.json", "update-v1.sig", next.mac.name.clone(), "${next.mac.name}.inventory",
+        next.windows.name.clone(), "${next.windows.name}.inventory", next.linux.name.clone(), "${next.linux.name}.inventory"] {
+        let size = std.sys.Fs.lstat("candidate/$name")?.len
+        assets.push(ListedAsset { id: 1 + assets.len(), name: name.clone(), size, state: "uploaded" })
+    }
+    Listing { draft: false, prerelease: false, tag_name: "v${next.version.text()}", assets }
+}
+
+/// Transfers are serial. Keep the expected offset across the pause, so a
+/// client that restarts at byte zero cannot pass by sending the same hash.
+priv fn block(asset: ListedAsset, range: Option<str>, offset: std.sync.Atomic<u64>) -> http.Response
+    needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let fd = std.sys.Fs.open("candidate/${asset.name}", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Some(header) = range else {
+        if asset.size > MAX_INVENTORY { fail .Content }
+        return http.Response.bytes(200, std.sys.Fs.read_exact_at(fd, 0, asset.size)?)
+    }
+    let first = offset.load(.Acquire)
+    if first >= asset.size { fail .Content }
+    let count = std.num.min(BLOCK_SIZE, asset.size - first)
+    let span = ByteRange { first, last: first + count - 1 }
+    if header != span.header() { fail .Content }
+    let data = std.sys.Fs.read_exact_at(fd, first, count)?
+    offset.store(if first + count == asset.size { 0 } else { first + count }, .Release)
+    http.Response.bytes(206, move data).with_header("Content-Range", "bytes $first-${span.last}/${asset.size}")
+}
+
+priv layer Mirror(index: Listing, offset: std.sync.Atomic<u64>): http.Exchange needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "$PATH/latest", 1)?
+        for a in index.assets {
+            // Each asset has an even API route and the following delivery route.
+            let route = 2 * a.id.to_u32()
+            b.add(.Get, "$PATH/assets/${a.id}", route)?
+            b.add(.Get, "/download/${a.id}", route + 1)?
+        }
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let route = req.route_id()
+        if route == 1 { return .Reply(http.Response.text(200, std.json.encode(index))) }
+        let id = route.to_u64() / 2
+        if route % 2 == 0 { return .Reply(http.Response.text(302, "").with_header("Location", "$ASSET_HOST/download/$id")) }
+        .Reply(block(index.assets[id - 1], req.header("range"), offset) ?? http.Response.text(400, "Unexpected range."))
+    }
+}
+
+priv layer PauseAfterBlock: DownloadControl {
+    fn checkpoint(received: u64, total: u64) -> Direction {
+        if received >= BLOCK_SIZE { .Pause } else { .Continue }
+    }
+}
+
+priv fn fetch_draft(feed: Feed, installed: Version) -> bool needs { std.sys.Fs, ReleaseTransport }
+    fails { std.sys.IoError, Rejection, Problem, Unavailable, Interrupted } {
+    let .Some(found) = feed.check(installed)? else { return false }
+    for archive in [found.release.windows.clone(), found.release.linux.clone()] {
+        let part = found.listing.transfer(archive)?.partial(feed.directory, "draft")
+        {
+            let fd = part.open()?
+            defer std.sys.Fs.close_quiet(move fd)
+            let paused = provide { PauseAfterBlock } {
+                try { let _ = part.download(fd)?; false } catch {
+                    Interrupted.Paused => true
+                    e => fail e
+                }
+            }
+            if !paused || part.offset(fd)? != BLOCK_SIZE { return false }
+        }
+        let fd = part.open()?
+        defer std.sys.Fs.close_quiet(move fd)
+        let checked = provide { Active } { part.download(fd)? }
+        if checked.archive.len() != archive.size { return false }
+        part.discard(fd)?
+    }
+    feed.cached()? is .Some(saved) && saved.accepted == found.release.accepted
+}
+
+priv fn transfer_draft(port: u16, requests: Requests, cancelled: std.sync.WaitFlag, feed: Feed, installed: Version) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }), Loopback(port, cancelled),
+        Interruptible(requests, 1) } {
+        fetch_draft(feed, installed) ?? false
+    }
+}
+
+test "loopback HTTPS draft downloads both signed archives across a pause and resume" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
+        std.sys.TlsRoots.Test, std.tasks.PoolTasks, http.WorkerLane.None, http.PipeLane.None } {
+        let dir = std.r#test.TempDir.with_prefix("draft")?
+        defer dir.close_quiet()
+        let feed = Feed { directory: dir.path().clone(), key: std.crypto.ed25519_public([17u8; 32]) }
+        let prior = std.sys.Fs.read("previous/update-v1.sig")?
+        for b in std.sys.Fs.read("previous/update-v1.json")? { prior.push(b) }
+        write_private(feed.path(), prior)?
+        let .Some(old) = feed.cached()? else { assert false; return }
+        let index = draft_listing(feed.key)?
+        let (config, ca) = loopback_config()?
+        std.sys.TlsRoots.Test.set_der([ca])
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { drain_ms: 200 }) catch { err => { config.close(); fail err } }
+        defer handle.release()
+        let port = handle.port()
+        let requests = Requests.new()
+        defer requests.release()
+        let cancelled = std.sync.WaitFlag.new()
+        defer cancelled.close()
+        let ok = scope {
+            let client = fork {
+                let valid = transfer_draft(port, requests, cancelled, feed, old.version)
+                handle.shutdown()
+                valid
+            }
+            let served: Option<()> = provide { Mirror(index, std.sync.Atomic.new(0u64)), http.Ticker.None, http.SseHub.None } { try srv.run_tls(move config) }
+            let result = std.tasks.Task.join<bool, std.tasks.NoError>(move client)
+            served.is_some() && result is .Ok(true)
+        }
+        assert ok
+    }
+}

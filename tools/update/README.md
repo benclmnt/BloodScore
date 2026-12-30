@@ -44,7 +44,7 @@ blood build --frozen updatesign.main -o out/updatesign
 tools/test-update-release.sh out/updatesign packages SHA256SUMS "$tag"
 ```
 
-For a release pair, put each draft’s three packages and checksum file in its own directory. Test them together before publishing the second draft.
+For a release pair, put each draft’s three packages and checksum file in its own directory. Cache the pinned test dependencies with `(cd tools/update/https && blood pkg fetch)` before going offline. Leave loopback available. Test the two packages for each platform together before publishing the second draft.
 
 ```sh
 tools/test-update-release.sh out/updatesign \
@@ -52,7 +52,9 @@ tools/test-update-release.sh out/updatesign \
   draft-4 draft-4/SHA256SUMS v0.1.4
 ```
 
-The rehearsal uses the public test fixture from the desktop builds and creates one temporary host launcher. Both drafts use those same launcher bytes. The second gets a higher test serial. The test rejects the reverse order before writing any installation. It stages the second Windows payload beside the first, interrupts the switch and verifies that both launchers select the previous version again. On macOS it verifies both Linux trees in the positions used for exchange. The separate desktop rehearsal runs the programs in a disposable installation.
+The rehearsal uses the public test fixture from the desktop builds and creates one temporary host launcher. Both drafts use those same launcher bytes. The second gets a higher test serial. The test rejects the reverse order before writing any installation. It starts a temporary HTTPS server on 127.0.0.1 and seeds the update cache with the first signed record. The client discovers the second release, follows local redirects and checks the signature and both installation inventories. For each of the Windows and Linux archives, it pauses after the first MiB, closes the file, resumes at the next byte and checks the final hash. The server rejects skipped or repeated ranges. The Mac disk image stays out of the download test.
+
+The rehearsal then stages the second Windows payload beside the first, interrupts the switch and verifies that both launchers select the previous version again. On macOS it verifies both Linux trees in the positions used for exchange. The separate desktop rehearsal runs the programs in a disposable installation.
 
 On a Mac this produces a **Mac test executable** under each Windows entry point. Never distribute this ZIP. The test checks that the original packages cannot be signed, seals both installation inventories, verifies the final release with the fixture key, checks that the production key rejects it and stages both archives. It requires the wrong launcher digest to fail at sealing and signing, compares both launcher copies through a second ZIP extractor and checks that a changed inventory fails verification. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
 

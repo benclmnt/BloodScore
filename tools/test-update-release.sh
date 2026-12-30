@@ -79,6 +79,7 @@ if [[ $serial == 2 ]]; then
     echo 'Accepted a downgrade or wrote files before checking release order' >&2
     exit 1
   fi
+  "$(dirname "$0")/test-update-https.sh" "$work/1/final" "$work/2/final"
   "$signer" upgrade "$work/1/final" "$work/2/final" "$key" "$work/rehearsal"
 else
   "$signer" rehearse "$packages" "$records" "$key" "$work/rehearsal"
