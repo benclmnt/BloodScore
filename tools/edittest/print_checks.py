@@ -161,6 +161,13 @@ def cases():
         voice = tags(Dynamic=tags(subtype="fff")) + expr + note("half", start*slur) + note("half", end*slur, 53)
         yield Case("height", (slur, state), single(voice, lastSystemFillLimit=1))
 
+    for state, setting in (("alone", None), ("fixed", tags(autoplace=0)),
+                           ("automatic", ""), ("manual", tags(autoplace=0)),
+                           ("hidden", tags(visible=0)), ("away", tags(autoplace=0) + '<offset x="0" y="12"/>')):
+        dynamic = "" if setting is None else tags(Dynamic=tags(subtype="ff") + setting)
+        marks = dynamic if state == "fixed" else dynamic + tags(Expression=tags(text="dolce"))
+        yield Case("dolce", (state,), single(marks + note(pitch=60, tpc=14)))
+
 
 def draw(root):
     live, back = root / "live", root / "reopen"
@@ -315,6 +322,25 @@ def check_height(case, page, drawings):
     require(state == "visible" or abs(delta) < .1, f"dynamic moved {delta:.2f}")
 
 
+def check_dolce(case, page, drawings):
+    state, = case.args
+    dynamics = items(page, "Dynamic")
+    require(len(dynamics) == int(state not in ("hidden", "alone")), "wrong dynamic visibility")
+    if state == "fixed":
+        return
+    word, = items(page, "Expression")
+    if dynamics:
+        require(not Ink(dynamics[0]).meets(Ink(word)), "ff touches dolce")
+    if state == "manual":
+        fixed, = items(drawings["dolce", "fixed"], "Dynamic")
+        require(bounds(dynamics[0]) == bounds(fixed), "dolce moved the fixed dynamic")
+    if state in ("alone", "automatic"):
+        return
+    control = "automatic" if state == "manual" else "alone"
+    reference, = items(drawings["dolce", control], "Expression")
+    require(abs(bounds(word)[0] - bounds(reference)[0]) < .1, f"dolce should start as in {control}")
+
+
 def check_crossbar(case, page, drawings):
     face, mark = case.args
     # A single f is wider here than any stroke of the s or z.
@@ -442,6 +468,7 @@ CHECKS = {
     "dash": check_dash,
     "crossbar": check_crossbar,
     "height": check_height,
+    "dolce": check_dolce,
 }
 
 
