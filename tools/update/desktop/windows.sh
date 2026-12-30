@@ -5,7 +5,7 @@ set -euo pipefail
 [[ -f .desktop-rehearsal && $(uname -s) == MINGW* ]] || exit 1
 fixture=$(cd "$(dirname "$0")" && pwd)
 cp "$1" launcher.exe
-for patch in 9 10; do
+for patch in 3 4; do
     bash "$fixture/instrument.sh" "$patch"
     version=0.1.$patch
     pwsh -NoProfile -File tools/app-windows.ps1 -Reference "$REFERENCE" -Out "$version.zip"
@@ -16,7 +16,7 @@ blood test --frozen pkg/update/desktop_tests.blood --timeout 300
 base=packages/BloodScore
 old=$(cat "$base/current")
 new=$(cat candidate)
-rm 0.1.10/BloodScore/{register,test}-windows.ps1
+rm 0.1.4/BloodScore/{register,test}-windows.ps1
 [[ $old =~ ^[0-9a-f]{64}$ && $new =~ ^[0-9a-f]{64}$ && $old != "$new" ]] || exit 1
 # Only Studio and its children see the disposable settings directory.
 run_studio() (
@@ -38,7 +38,7 @@ for mode in tabs saved restored deferred changed; do
     if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
         pwsh -NoProfile -File "$fixture/../open-with.ps1" "$live" before
     fi
-    "$live/bscore.exe" --version | grep -E '^BloodScore 0\.1\.9( |$)'
+    "$live/bscore.exe" --version | grep -E '^BloodScore 0\.1\.3( |$)'
     run_studio "$mode" "${projects[@]}"
     if [[ $mode == deferred ]]; then
         [[ -s $live/.update/transaction/ready && ! -e $live/.update/transaction/journal && ! -e $profile/result ]] || exit 1
@@ -53,10 +53,10 @@ for mode in tabs saved restored deferred changed; do
     # The editor exits before the helper starts the trial. A result is
     # written only after the second editor sees the durable decision.
     timeout 180 bash -c 'until [[ -s $1/result ]]; do sleep 0.25; done' _ "$profile"
-    expected=0.1.10 selected=$new phase=committed
+    expected=0.1.4 selected=$new phase=committed
     if [[ $mode == restored ]]; then
-        expected=0.1.9 selected=$old phase=restored
-        [[ $(cat "$profile/trial") == "saved 0.1.10" ]] || exit 1
+        expected=0.1.3 selected=$old phase=restored
+        [[ $(cat "$profile/trial") == "saved 0.1.4" ]] || exit 1
     fi
     [[ $(cat "$profile/result") == "$mode $expected" && $(cat "$live/current") == "$selected" ]] || exit 1
     grep -q "^BloodScore 1 $phase " "$live/.update/transaction/journal"
@@ -76,7 +76,7 @@ for mode in tabs saved restored deferred changed; do
     fi
     check_projects "$mode" "$profile"
     diff -qr "$base/$old" "$live/$old"
-    diff -qr 0.1.10/BloodScore "$live/$new"
+    diff -qr 0.1.4/BloodScore "$live/$new"
     for file in bscore.exe studio.exe register-windows.ps1; do cmp "$base/$file" "$live/$file"; done
     "$live/bscore.exe" --version | grep -F "BloodScore $expected "
     if [[ $mode == saved || $mode == restored ]]; then

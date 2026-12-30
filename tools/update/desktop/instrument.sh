@@ -4,15 +4,24 @@
 set -euo pipefail
 src=$(cd "$(dirname "$0")/../../.." && pwd)
 # A failed standalone [[ ... ]] does not trigger errexit in Bash 3.2.
-if [[ "$PWD" -ef "$src" || ! -f .desktop-rehearsal || $# != 1 || ($1 != 9 && $1 != 10) ]]; then
-    echo 'Run instrumentation only in a marked disposable copy for patch 9 or 10.' >&2
+if [[ "$PWD" -ef "$src" || ! -f .desktop-rehearsal || $# != 1 || ($1 != 3 && $1 != 4) ]]; then
+    echo 'Run instrumentation only in a marked disposable copy for patch 3 or 4.' >&2
     exit 2
 fi
 fixture=$src/tools/update/desktop
 cp "$fixture/drive.blood" app/studio/
 cp "$fixture/release.blood" pkg/update/
 tools/version.sh "0.1.$1"
-sed "s/^pub fn distribution().*/pub fn distribution() -> Option<Distribution> { .Some(Distribution { installed: Version { major: 0, minor: 1, patch: $1 }, key: std.crypto.ed25519_public([17u8; 32]) }) }/" "$src/pkg/update/use.blood" >pkg/update/use.blood
+# Keep the distribution and version parser identical to release builds.
+# Substitute only the test identity and platform permissions.
+key=$(cat "$src/tools/update/fixture-public")
+[[ $key =~ ^[0-9a-f]{64}$ ]] || exit 1
+sed -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
+    -e 's/^const LINUX: .*/const LINUX: Delivery = .Install/' \
+    -e 's/^const WINDOWS: .*/const WINDOWS: Delivery = .Install/' \
+    -e 's/^const MAC: .*/const MAC: Delivery = .Notice/' \
+    pkg/update/identity.blood >identity.tmp
+mv identity.tmp pkg/update/identity.blood
 sed -e 's/provide { Disconnected }/provide { update.Fixture }/' \
     -e 's/serve(h: UpdateHost, pipe: UpdatePipe) needs { /serve(h: UpdateHost, pipe: UpdatePipe) needs { std.sys.Env, /' \
     "$src/app/studio/update_worker.blood" >app/studio/update_worker.blood

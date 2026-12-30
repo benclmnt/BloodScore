@@ -26,7 +26,7 @@ umask 022
 cp "$REFERENCE/src/vtest/scores/accidental-11.mscz" First.mscz
 cp "$REFERENCE/src/vtest/scores/accidental-12.mscz" Second.mscz
 if [[ $(uname -s) == Darwin ]]; then
-    bash "$fixture/instrument.sh" 9
+    bash "$fixture/instrument.sh" 3
     cp "$fixture/package_tests.blood" pkg/update/desktop_tests.blood
     cp "$fixture/mac_tests.blood" app/studio/desktop_tests.blood
     blood test --frozen pkg/update/desktop_tests.blood -k 'sign the notice rehearsal feed'
@@ -39,7 +39,7 @@ if [[ $# == 1 ]]; then
     bash "$fixture/windows.sh" "$1"
     exit
 fi
-for patch in 9 10; do
+for patch in 3 4; do
     bash "$fixture/instrument.sh" "$patch"
     app="BloodScore-studio-0.1.$patch-x86_64-linux-gnu"
     tools/app-linux.sh --studio

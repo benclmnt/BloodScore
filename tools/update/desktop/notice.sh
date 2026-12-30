@@ -12,13 +12,13 @@ case $(uname -s) in
     Linux)
         [[ $(id -u) != 0 && -n ${DISPLAY:-} ]] || exit 1
         unset WAYLAND_DISPLAY XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
-        baseline=BloodScore-studio-0.1.9-x86_64-linux-gnu
+        baseline=BloodScore-studio-0.1.3-x86_64-linux-gnu
         studio=bin/bloodscore
         export HOME="$profile" XDG_RUNTIME_DIR="$profile"
         settings="$profile/.config/bloodscore" ;;
     MINGW*)
         # The original flat ZIP has no selector or signed installation.
-        baseline=0.1.9/BloodScore
+        baseline=0.1.3/BloodScore
         studio=studio.exe
         export HOME="$(cygpath -m "$profile")" APPDATA="$(cygpath -w "$profile")"
         export USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
@@ -47,9 +47,9 @@ fi
 # One daily notice dismissed with Later, then Skip and View downloads
 # on two manual checks. No inventory, package or range requests.
 for check in 1 2 3; do printf 'latest\n42\n41\n'; done | cmp - "$profile/requests"
-printf '%s' 'https://github.com/benclmnt/BloodScore/releases/tag/v0.1.10' | cmp - "$profile/browser"
-grep -Fq '"skipped":{"major":0,"minor":1,"patch":10}' "$settings/updates/checks-v1"
+printf '%s' 'https://github.com/benclmnt/BloodScore/releases/tag/v0.1.4' | cmp - "$profile/browser"
+grep -Fq '"skipped":{"major":0,"minor":1,"patch":4}' "$settings/updates/checks-v1"
 [[ ! -e $settings/sessions && ! -e $profile/result ]] || exit 1
 cmp First.mscz "$profile/First.mscz"
 cmp Second.mscz "$profile/Second.mscz"
-echo 'notice 0.1.9'
+echo 'notice 0.1.3'

@@ -13,9 +13,14 @@ records="$work/records"
 # These versions and the serial are test inputs only.
 digest=$("$(dirname "$0")/prepare-update.sh" "$signer" "$packages" "$hashes" "$records" "$tag" 1 15.0.0 10.0.0 6.0.0 "Offline signing rehearsal.")
 echo "Original manifest SHA-256 $digest"
-key=$("$signer" keygen "$work/key")
+# Use the public [17; 32] fixture already used by both desktop builds.
+key=$(cat "$(dirname "$0")/update/fixture-public")
+public=$("$(dirname "$0")/version.sh" --public-key)
+[[ $key =~ ^[0-9a-f]{64}$ && $key != "$public" ]] || exit 1
+mkdir -m 700 "$work/key"
+(umask 077; for ((i = 0; i < 32; i++)); do printf '\021'; done >"$work/key/seed")
 launcher="$work/launcher.exe"
-"$(dirname "$0")/test-update.sh" --launcher "$key" "$launcher"
+"$(dirname "$0")/test-update.sh" --test-launcher "$launcher"
 pin=$(shasum -a 256 "$launcher" | cut -d' ' -f1)
 wrong=$(printf '%064d' 0)
 if "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed" "$pin" 2>"$work/rejection"; then
@@ -39,6 +44,11 @@ if "${sign[@]}" "$wrong" 2>"$work/rejection" || [[ -e $records/update-v1.sig ]];
 fi
 "${sign[@]}" "$pin"
 "$signer" verify "$packages" "$records" "$key"
+if "$signer" verify "$packages" "$records" "$public" 2>"$work/rejection"; then
+  echo 'The release key accepted the public fixture signature' >&2
+  exit 1
+fi
+echo 'The pinned release key rejected the disposable signature.'
 "$signer" rehearse "$packages" "$records" "$key" "$work/rehearsal"
 # Check the same ZIP through a second extractor. Never execute the apps.
 mkdir "$work/manual"

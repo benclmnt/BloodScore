@@ -1,6 +1,19 @@
 # Preparing a signed BloodScore update
 
-The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. No key, signing operation or publication belongs in the build job. Studio does not yet check for updates.
+The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. The build job has only the public key. Keep all signing and publication outside that job. Live checks remain off pending a supported HTTPS transport and platform qualification.
+
+## Build identity
+
+Set the release number once with `tools/version.sh 0.1.3` in the release checkout before building any packages. Commit the version and both package files together. For the next release use `0.1.4`. The CLI, Studio, launcher and draft workflow read the release identity from `pkg/update/identity.blood`. Confirm that the tag and public key in the draft summary match the release owner's records.
+
+```sh
+set -eu
+tag=v$(tools/version.sh)
+public=$(tools/version.sh --public-key)
+printf '%s\n' "$tag" "$public"
+```
+
+A release using `.Off` has no update worker. A `.Notice` build has no installation destination and accepts no restart protocol. Only use `.Install` on Linux or Windows after the native restart and rollback tests pass. Keep macOS on notices when checks are enabled. If a release ships with checks off, its users must download the next version manually.
 
 ## Moving from 0.1.2 to 0.1.3
 
@@ -31,7 +44,7 @@ blood build --frozen updatesign.main -o out/updatesign
 tools/test-update-release.sh out/updatesign packages SHA256SUMS "$tag"
 ```
 
-The rehearsal creates a temporary key and builds a host launcher with its public half. On a Mac this produces a **Mac test executable** under each Windows entry point. Never distribute this ZIP. The test checks that the original packages cannot be signed, seals both installation inventories, verifies the final release and stages both archives. It requires the wrong launcher digest to fail at sealing and signing, compares both launcher copies through a second ZIP extractor and checks that a changed inventory fails verification. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+The rehearsal uses the same public test fixture as the desktop builds and creates a temporary host launcher. Run it separately on the reviewed packages and corresponding checksums from each draft. The desktop rehearsal exercises the 0.1.3 to 0.1.4 switch in a disposable installation. On a Mac this produces a **Mac test executable** under each Windows entry point. Never distribute this ZIP. The test checks that the original packages cannot be signed, seals both installation inventories, verifies the final release with the fixture key, checks that the production key rejects it and stages both archives. It requires the wrong launcher digest to fail at sealing and signing, compares both launcher copies through a second ZIP extractor and checks that a changed inventory fails verification. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
 
 To repeat the staging check with a signed draft, use a new directory in a private test area.
 
@@ -45,22 +58,37 @@ The readers accept the current release formats. The Windows ZIP contains DOS reg
 
 ## Release owner
 
-Keep the private key on an offline signing machine, separate from the packages, every repository and CI. When first provisioning a release identity, `updatesign keygen "$keydir"` creates a **new** absolute directory with a private file named `seed` and prints only the public key as lowercase hex. Protect the backup separately. Pin the public key in the application before shipping an update-capable build. Use that same public key for verification on each platform. Never generate a replacement key as part of an ordinary release.
+Keep the existing private key on an offline signing machine outside all repositories and CI. The owner supplies the absolute path to the seed file as `"$seed_file"` on that machine only. The file must be readable only by the owner. Never put the seed itself on a command line. Use the same pinned public key throughout.
 
 1. After final packaging and any platform signing, test the exact binaries and confirm the version, architecture and supported operating systems. Choose a positive serial higher than every previous signed release. Record it in the release log. Choose one to three plain-text changes, each up to 320 UTF-8 bytes. Use a tag like `v0.1.3` and three-component minimum OS versions in Mac, Windows, Linux order.
 2. On a Mac without the key, prepare the records in a new directory. This step accepts only trusted release products. It checks all three hashes before opening any package, mounts the DMG read-only and extracts the ZIP and tarball into private temporary directories. The Mac inventory covers the app bundle only. POSIX inventories include modes. Windows inventories use zero in the mode field. The expanded size is the sum of regular file lengths.
 
 ```sh
-tools/prepare-update.sh out/updatesign packages SHA256SUMS records "$tag" "$serial" \
-  "$mac_min" "$windows_min" "$linux_min" "$first_change" "$second_change"
+reviewed=$(tools/prepare-update.sh out/updatesign packages SHA256SUMS records "$tag" "$serial" \
+  "$mac_min" "$windows_min" "$linux_min" "$first_change" "$second_change")
+printf '%s\n' "$reviewed"
 ```
 
-3. Build and independently review the stable Windows x64 launcher with the pinned public key. In a disposable Windows developer shell with Git Bash, run `tools/test-update.sh --launcher "$public" launcher.exe`. Verify the binary and record its SHA-256 as `launcher_hash` separately from the three package hashes. The same binary serves both entry points. Keep this digest fixed for subsequent releases of the same launcher. Copy the reviewed launcher to the signing machine. Keep the private key off the build machine.
+3. On the first release build the stable launcher in a Windows x64 developer shell with Git Bash and the workflow's toolchain. Use the reviewed release checkout. The launcher reads the pinned public key at build time.
+
+```sh
+set -euo pipefail
+blood pkg fetch
+tools/test-update.sh --launcher launcher.exe
+sha256sum launcher.exe
+```
+
+Review the native executable and record that digest separately as `launcher_hash`. Both entry points use this file. Keep and reuse the **exact launcher bytes** on subsequent releases. A fresh build can have a different digest and prevent in-place updates. On the offline Mac compare the copied file with the recorded hash.
+
+```sh
+printf '%s  launcher.exe\n' "$launcher_hash" | shasum -a 256 -c -
+```
 
 4. Review `records/update-v1.json` including all package and inventory hashes, version, serial, platform requirements and changes. Keep the preparation step’s manifest SHA-256 separately as `reviewed`. Copy the packages and records to the offline signing machine. Use its trusted copy of the tool. It checks the reviewed digest, all six files, both archives against their inventories and the independent launcher digest before opening the key.
 
 ```sh
-final_digest=$(updatesign seal packages records "$reviewed" "$public" "$keydir/seed" launcher.exe "$launcher_hash" final)
+final_digest=$(updatesign seal packages records "$reviewed" "$public" "$seed_file" launcher.exe "$launcher_hash" final)
+printf '%s  final/update-v1.json\n' "$final_digest" | shasum -a 256 -c -
 ```
 
 The new directory contains the unchanged Mac download, the repacked ZIP and tarball, three inventories and the final manifest. The tarball now includes `.bloodscore-install` at its root. Its signature covers a Linux x64 stable release identifier, the version and the original file list. This lets a manual installation verify itself offline, even in a renamed folder. The final inventory covers that file too. The ZIP keeps `register-windows.ps1` and `test-windows.ps1` next to the stable launchers. The two original executables and all resources move into the directory named by the signed application inventory digest. The selector `current` contains that digest, and `.update/<digest>.install` carries the version and signed inventory. The final manifest covers the entire ZIP, including the launchers, selector, scripts and proof.
@@ -68,7 +96,7 @@ The new directory contains the unchanged Mac download, the repacked ZIP and tarb
 5. Review `final/update-v1.json` against the original. Only the Windows and Linux package sizes, expanded sizes, checksums and inventory digests should change. Confirm the final digest independently. Sign and verify the exact final files.
 
 ```sh
-updatesign sign final final "$final_digest" "$public" "$keydir/seed" "$launcher_hash"
+updatesign sign final final "$final_digest" "$public" "$seed_file" "$launcher_hash"
 updatesign verify final final "$public"
 ```
 
@@ -112,7 +140,7 @@ In a disposable x64 Windows developer shell with Git Bash, the pinned packages a
 
 The process suite tests cancellation after preflight, success, rejection by the candidate and failure of both editors. A helper running from the previous version holds the selector lock, checks both signed installations and probes the candidate programs. It needs the original editor’s explicit shutdown message to proceed. The candidate must verify its own selected version and open the saved session before it can confirm. A failed candidate is reaped before the helper restores the selector and starts the previous editor once. If that fails too, the session record remains.
 
-The desktop test packages 0.1.9 and 0.1.10 in a private workspace with a disposable identity. Only 0.1.9 is installed. Studio checks a local signed release, downloads the ZIP and inventory after Install now, and stages the version behind the original launchers. Windows releases requiring a version above the supported Windows 10 baseline get a browser notice only. The helper checks the release again offline before switching. It can reconstruct the signed ZIP inventory from the new installation proof, both stable launchers and the inventory entries for the two scripts that stay in place.
+The desktop test packages 0.1.3 and 0.1.4 in a private workspace with a disposable identity. Only 0.1.3 is installed. Studio checks a local signed release, downloads the ZIP and inventory after Install now, and stages the version behind the original launchers. Windows releases requiring a version above the supported Windows 10 baseline get a browser notice only. The helper checks the release again offline before switching. It can reconstruct the signed ZIP inventory from the new installation proof, both stable launchers and the inventory entries for the two scripts that stay in place.
 
 In two runs Studio opens two projects, appends a measure in the second, cancels the restart, retries and saves. In one run the candidate confirms. In the other it deliberately exits after opening both tabs and before confirmation. The old editor must reopen the same tabs with the edit. A third run chooses Later, quits, removes the local feed and restarts from Help while offline. In the fourth run another writer replaces the contents of the second project during restart. Only the first project may reopen. Choose Later for the changed file. Two ordinary launches must offer it again, even after the first archives the transaction. Compare the archived records with the originals.
 
@@ -186,7 +214,7 @@ If an unchanged project fails to open, the previous version can retry the entire
 
 The Linux process test uses a marker in place of the private session. Both versions derive its identity from the installation location, both signed trees and the private transaction token. The helper gets only the token and project count. Interrupted or unsuccessful restarts leave the marker for recovery. The selected desktop removes it only after it can continue under its own lock.
 
-A Studio build with no update identity ignores the private protocol and rejects its switches as unknown options. Both programs use the same compiled version and public key in `update.distribution`. Only disposable rehearsal builds supply this identity. Studio reads the running kernel version for the Linux minimum system check. There is no runtime override. A staged release must match the signed record again after the save prompts. Studio publishes the session after helper preflight and sends shutdown permission only after joining the sound, export and reader workers. During the first window turn only resize events reach the editor. Settings reads, prompts for missing files and parts, and editing wait for confirmation.
+A Studio build without installation permission ignores the private protocol and rejects its switches as unknown options. Both programs use the same compiled version and public key in `update.distribution`. Disposable rehearsal builds substitute a public test identity. Studio reads the running kernel version for the Linux minimum system check. There is no runtime override. A staged release must match the signed record again after the save prompts. Studio publishes the session after helper preflight and sends shutdown permission only after joining the sound, export and reader workers. During the first window turn only resize events reach the editor. Settings reads, prompts for missing files and parts, and editing wait for confirmation.
 
 The synthetic process tests and the headless score tests do not qualify a platform for release. Rehearse the complete packaged desktop with a disposable home and installation, including the real window, helper exit, changed files and rollback, before enabling installation.
 
@@ -208,13 +236,13 @@ The seven restart and shutdown runs and the notice check each use a fresh home. 
 
 | Result | What the rehearsal checks |
 |---|---|
-| `tabs 0.1.10` | Open a native score and a MusicXML file. Append a measure to the import, create a flute and cello duet and open both parts. Save the edited import, then cancel the duet’s Save As. Retry and save just the duet. All five tabs must reopen with the flute part in front. |
-| `saved 0.1.10` | Append a measure in the second project and cancel at the save question. Both projects stay open and the edit stays unsaved. Restart again and choose Save. The new version reopens the edited project in front with its third measure. |
-| `restored 0.1.9` | Repeat the edit, cancellation and save. The candidate reopens the saved edit and exits before confirmation. The previous version restores both projects with the same edit. |
-| `quit 0.1.9` | Quit interrupts the listing request while the server is silent. Studio keeps the daily choice and records the attempt. It requests no other release files and records no success. |
-| `installed 0.1.10` | Both projects reopen in order, with the second active. |
-| `changed 0.1.10` | The active file changes in place between shutdown and restoration. Only the unchanged project opens. Locate appears after confirmation. Choosing Later keeps just the changed file pending through two ordinary launches. |
-| `deferred 0.1.10` | After Later and Quit, 0.1.9 is still installed, 0.1.10 is staged and there is no switch journal. With the feed removed and the daily check overdue, Help opens the staged offer without a request. Restart and install reopens both projects in 0.1.10. |
+| `tabs 0.1.4` | Open a native score and a MusicXML file. Append a measure to the import, create a flute and cello duet and open both parts. Save the edited import, then cancel the duet’s Save As. Retry and save just the duet. All five tabs must reopen with the flute part in front. |
+| `saved 0.1.4` | Append a measure in the second project and cancel at the save question. Both projects stay open and the edit stays unsaved. Restart again and choose Save. The new version reopens the edited project in front with its third measure. |
+| `restored 0.1.3` | Repeat the edit, cancellation and save. The candidate reopens the saved edit and exits before confirmation. The previous version restores both projects with the same edit. |
+| `quit 0.1.3` | Quit interrupts the listing request while the server is silent. Studio keeps the daily choice and records the attempt. It requests no other release files and records no success. |
+| `installed 0.1.4` | Both projects reopen in order, with the second active. |
+| `changed 0.1.4` | The active file changes in place between shutdown and restoration. Only the unchanged project opens. Locate appears after confirmation. Choosing Later keeps just the changed file pending through two ordinary launches. |
+| `deferred 0.1.4` | After Later and Quit, 0.1.3 is still installed, 0.1.4 is staged and there is no switch journal. With the feed removed and the daily check overdue, Help opens the staged offer without a request. Restart and install reopens both projects in 0.1.4. |
 
 Each run compares the selected installation with its complete reference directory and checks the original files. The driver supplies the Save As picker replies. Studio performs the writes. The test captures the saved bytes before handoff and compares them again after restart, including the import saved before cancellation. The MusicXML source must stay unchanged. These test builds must never be published.
 
@@ -222,4 +250,4 @@ Each run compares the selected installation with its complete reference director
 
 On macOS, run `tools/test-update-desktop.sh` with the pinned packages and reference scores. The headless test uses the Mac settings path under a temporary home, opens two projects and checks that the host has no installation destination. It starts no window. On Linux the desktop rehearsal runs the same sequence with the certified installation under a read-only parent. On Windows the last run uses the flat ZIP before the launchers are added.
 
-Expect `notice 0.1.9`. The driver chooses Later on the first signed offer, checks again from Help, skips 0.1.10 and uses Help to view that release anyway. It captures the browser job before the operating system sees it. The test checks the exact GitHub release link, the saved skip choice and three requests each for the listing, manifest and signature. It rejects any package or inventory request, session record or change to the scores or application files.
+Expect `notice 0.1.3`. The driver chooses Later on the first signed offer, checks again from Help, skips 0.1.4 and uses Help to view that release anyway. It captures the browser job before the operating system sees it. The test checks the exact GitHub release link, the saved skip choice and three requests each for the listing, manifest and signature. It rejects any package or inventory request, session record or change to the scores or application files.

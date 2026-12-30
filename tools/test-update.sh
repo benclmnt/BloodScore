@@ -14,17 +14,18 @@ if [[ $# == 1 && $1 == --desktop ]]; then
     desktop=true
     shift
 fi
+version=$("$root/tools/version.sh")
 if [[ $# != 0 ]]; then
-    if [[ $# != 3 || $1 != --launcher || ! $2 =~ ^[0-9a-f]{64}$ || -e $3 || -L $3 ]]; then
-        echo 'usage: tools/test-update.sh [--desktop | --launcher PUBLIC_KEY NEW_OUTPUT]' >&2
+    if [[ $# != 2 || ($1 != --launcher && $1 != --test-launcher) || -e $2 || -L $2 ]]; then
+        echo 'usage: tools/test-update.sh [--desktop | --launcher NEW_OUTPUT | --test-launcher NEW_OUTPUT]' >&2
         exit 2
     fi
-    output=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+    output=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 fi
 mkdir "$work/update"
 cp "$root"/pkg/update/*.blood "$work/update/"
 # Staging tests exercise Blood's native directory handles.
-sed '/^    version:/a\
+sed -e "s/^    version: .*/    version: \"$version\"/" -e '/^    version:/a\
     ffi: Ffi { symbols: ["GetConsoleProcessList", "FreeConsole", "GetStartupInfoW", "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "CloseHandle"] }
 ' "$root/pkg/update/package.blood" >"$work/update/package.blood"
 # Pin the same first-party ZIP reader as the desktop workspace.
@@ -41,11 +42,14 @@ BLOOD
 # Build a standalone launcher for an offline ZIP rehearsal on this host.
 # The public key is fixed at build time. No signing seed enters this tree.
 build_launcher() {
-    printf 'namespace update\nconst LAUNCH_KEY: str = "%s"\n' "$1" >update/key.blood
+    # Only the disposable launcher substitutes a test public key.
+    if [[ -n ${1:-} ]]; then
+        sed "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$1\"/" "$root/pkg/update/identity.blood" >update/identity.blood
+    fi
     cat >update/main.blood <<'BLOOD'
 namespace update
 fn start_launcher() -> u8 needs { std.sys.Host, std.os.Libc } {
-    let key = digest(LAUNCH_KEY) ?? return 1
+    let key = (identity() ?? return 1).key
     launch_selected(key) catch { _ => {
         std.sys.Stdio.eprintln("BloodScore could not verify or open this installation.")
         return 1
@@ -64,7 +68,13 @@ BLOOD
     fi
 }
 if [[ $# != 0 ]]; then
-    build_launcher "$2"
+    if [[ $1 == --launcher ]]; then
+        build_launcher
+    else
+        fixture=$(cat "$root/tools/update/fixture-public")
+        [[ $fixture =~ ^[0-9a-f]{64}$ ]] || exit 1
+        build_launcher "$fixture"
+    fi
     cp -n launcher.exe "$output"
     exit
 fi
@@ -72,7 +82,7 @@ fi
 # copy, including on the system Bash used for the Mac release rehearsal.
 mkdir -p app/studio pkg/update
 status=0
-bash "$root/tools/update/desktop/instrument.sh" 9 2>guard.log || status=$?
+bash "$root/tools/update/desktop/instrument.sh" 3 2>guard.log || status=$?
 if [[ $status != 2 || -e app/studio/drive.blood || -e pkg/update/release.blood ]]; then
     echo 'The desktop fixture did not stop at the workspace guard' >&2
     exit 1
@@ -89,8 +99,9 @@ build_probe() {
 build_probe old 9
 build_probe new 10
 key=$(./old.exe fixture-key)
-[[ $key =~ ^[0-9a-f]{64}$ ]] || exit 1
+[[ $key == "$(cat "$root/tools/update/fixture-public")" ]] || exit 1
 build_launcher "$key"
+cp "$root/pkg/update/identity.blood" update/
 if [[ $(uname -s) == MINGW* ]]; then
     pwsh -NoProfile -Command '
         $description = (Get-Item ./launcher.exe).VersionInfo.FileDescription
