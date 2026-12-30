@@ -19,11 +19,25 @@ priv struct Ramp {
 @derive(Copy)
 priv struct Wedge { tick: i64, end: i64, length: i64, change: i64, rising: bool, curve: ms_score.ChangeMethod, preceding: u64 }
 
+/// Studio's SMF projection interpolates the *projected* endpoints
+/// in written time. A custom velocity or accent is already specified
+/// in that domain. Never feed those overrides back into the music.
 @derive(Copy)
-priv struct Marking { tick: i64, value: i64, order: u64, muted: ms_score.DynamicType }
+enum WrittenLevel { Mark(MusicalLevel), Velocity(i64) }
+
+priv fn WrittenLevel.velocity(level: WrittenLevel) -> i64 {
+    match level {
+        .Velocity(v) => v
+        .Mark(m) => ms_score.DYNAMICS[(m.mark() ?? .Other).index()].velocity.to_i64()
+    }
+}
+
+@derive(Copy)
+priv struct Marking { tick: i64, value: WrittenLevel, order: u64, muted: ms_score.DynamicType }
 
 priv fn Marking.point(m: Marking) -> Ramp {
-    Ramp { tick: m.tick, end: m.tick, start_value: m.value, end_value: m.value, muted: m.muted }
+    let velocity = m.value.velocity()
+    Ramp { tick: m.tick, end: m.tick, start_value: velocity, end_value: velocity, muted: m.muted }
 }
 
 pub struct Expression {
@@ -42,12 +56,16 @@ pub struct VelocityMap {
     priv initial: u8 = SMF_INITIAL_VELOCITY
     // SoundFont playback has discrete, unrolled MPE levels instead of
     // compatibility SMF ramps. The first point is always at tick zero.
-    priv levels: Vec<Change<i32>> = []
+    priv curve: VoiceCurve = VoiceCurve {}
 }
 
 pub fn Expression.new() -> Expression { Expression {} }
 
 pub fn Expression.dynamic(mut x: Expression, tick: i64, value: i64, muted: ms_score.DynamicType = .Other) {
+    x.written(tick, .Velocity(value), muted)
+}
+
+fn Expression.written(mut x: Expression, tick: i64, value: WrittenLevel, muted: ms_score.DynamicType) {
     let order = x.dynamics.len()
     x.dynamics.push(Marking { tick, value, order, muted })
 }
@@ -87,7 +105,7 @@ pub fn Expression.resolve(mut x: Expression, initial: u8 = SMF_INITIAL_VELOCITY)
         let marked = false
         while d < x.dynamics.len() && x.dynamics[d].tick <= tick {
             let point = x.dynamics[d]
-            if !marked { value = point.value; anchor = .Some(value) }
+            if !marked { value = point.value.velocity(); anchor = .Some(value) }
             if point.tick < tick { points.push(point.point()) } else {
                 // A second staff can supply another dynamic *after* the
                 // first staff's decay at the same tick. That shortens the
@@ -115,7 +133,7 @@ pub fn Expression.resolve(mut x: Expression, initial: u8 = SMF_INITIAL_VELOCITY)
                 target = value
             }
             if next || ((anchor.is_none() || end == tick) && d < x.dynamics.len() && (i == x.wedges.len() || x.dynamics[d].tick <= std.num.max(w.end, x.wedges[i].tick))) {
-                target = x.dynamics[d].value
+                target = x.dynamics[d].value.velocity()
             }
             if end > tick {
                 // dynamicEventForTick returns an invalid event with value
@@ -180,7 +198,7 @@ priv fn VelocityMap.upper(map: VelocityMap, tick: i64) -> u64 {
 }
 
 pub fn VelocityMap.at(map: VelocityMap, tick: i64) -> i64 {
-    if !map.levels.is_empty() { return expression_level(level_at(map.levels, tick)) }
+    if !map.curve.samples.is_empty() { return expression_level(map.curve.at(tick).nominal()) }
     let next = map.upper(tick)
     map.value_before(next, tick)
 }
@@ -239,7 +257,7 @@ pub fn PlaybackDynamics.same_sound(before: PlaybackDynamics, after: PlaybackDyna
     for run in before.route.segments {
         if start < run.tick || start >= run.end_tick { continue }
         let at = start.to_i64() + played_offset(run)
-        if level_at(before.audio[source].levels, at) != level_at(after.audio[target].levels, at) { return false }
+        if before.level_at(source, at) != after.level_at(target, at) { return false }
         let until = std.num.min(end.ticks(), run.end_tick).to_i64() + played_offset(run)
         if shared && !same_expression(before.expression[a], after.expression[b], at, until) { return false }
     }
@@ -272,7 +290,7 @@ priv fn same_expression(a: [Change<u8>], b: [Change<u8>], at: i64, until: i64) -
 pub fn PlaybackDynamics.mark(d: PlaybackDynamics, track: u64, tick: i32) -> Option<(ms_score.DynamicType, i32)> {
     if d.midi.is_empty() { return .None }
     let played = first_visit(d.route, tick) ?? return .None
-    let ty = d.audio[track].mark_at(played) ?? return .None
+    let ty = d.audio[track].curve.at(played).mark() ?? return .None
     if ty is .Other { return .None }
     .Some((ty, std.num.clamp(d.midi[track].at(tick.to_i64()), 1, 127).to_i32()))
 }
@@ -335,7 +353,7 @@ priv fn entering_levels(s: ms_score.Score, bar: ms_score.ItemId, played: i64, mi
         if replaced[tr] { continue }
         // A single-note accent restores the incoming dynamic on the next
         // segment. Its own attack velocity still comes from written time.
-        let ty = audio[tr].mark_at(if accent[tr] { played - 1 } else { played })
+        let ty = audio[tr].curve.at(if accent[tr] { played - 1 } else { played }).mark()
         let prev = midi[tr].upper(tick - 1)
         let play = ty != .Some(.Other)
         if !play {
@@ -371,7 +389,7 @@ pub fn selection_dynamics(s: ms_score.Score, bar: ms_score.ItemId, limit: ms_sco
         if !inherit && (sp.tick2() < limit || sp.tick2() == limit && limit == s.end_tick()) { continue }
         let map: view VelocityMap = result.midi[s.track(id)]
         if sp.tick2() >= limit && enabled(s, id) && last is .Some(played) {
-            if audio[s.track(id)].mark_at(played + 1) is .Some(ty) && ty != .Other {
+            if audio[s.track(id)].curve.at(played + 1).mark() is .Some(ty) && ty != .Other {
                 let velocity = std.num.clamp(map.at(limit.ticks().to_i64()), 1, 127).to_i32()
                 result.targets.insert(id, (ty, velocity))
             } else if sp.tick2() > limit {
