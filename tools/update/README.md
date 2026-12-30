@@ -2,6 +2,26 @@
 
 The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. No key, signing operation or publication belongs in the build job. Studio does not yet check for updates.
 
+## Moving from 0.1.2 to 0.1.3
+
+The published 0.1.2 has no update identity. Its Linux tarball has no installation certificate and its Windows ZIP contains the original programs at the root. **Install 0.1.3 manually.** Close Studio and the CLI, keep the entire old folder as a backup and unpack the new release into a fresh folder. Use the old path for the new folder to keep existing shortcuts and Open With registration. Check the backup for scores before removing it. On macOS use the disk image. Only a release shipped with update checks enabled can offer a subsequent release.
+
+For a 0.1.3 candidate, select `rehearse-upgrade` when dispatching the Windows and Linux workflows. If the checkout still says 0.1.2 the runner sets 0.1.3 for this test build only. These runs never upload a package. Each checks the published archive against its pinned hash, then opens a score saved by 0.1.2 in both programs before the switch, after the manual install and after rollback. The test compares the score bytes, metadata and entire old folder, including an extra project inside it. On the disposable hosted Windows runner the original Open With registration must still point to the same Studio path for all three file types. The separate process test holds the installation lock while launching both entry points during an interrupted switch.
+
+Repeat with the exact reviewed candidate after any signing or repackaging. Put the original 0.1.2 archive in `published` and the candidate in `final`. Pass the reviewed candidate SHA-256 in lowercase. Use a disposable account with the reference checkout. On Linux run under Xvfb.
+
+```sh
+xvfb-run -a tools/test-update-manual.sh published final "$digest"
+```
+
+On Windows use Git Bash. Local runs leave the registry alone.
+
+```sh
+tools/test-update-manual.sh published final "$digest"
+```
+
+The manual upgrade exercises the packaged applications. The signed restart tests below use disposable builds. Neither proves an automatic update from the published 0.1.2.
+
 ## Rehearsal
 
 Use a disposable macOS machine. Build the tool from a reviewed checkout with Blood 0.0.25. Copy the three reviewed packages to a directory named `packages` and the three checksum lines from the draft summary to `SHA256SUMS`. The file uses the output format of `shasum -a 256` with bare filenames. Review the build and release contents independently before trusting these hashes.
@@ -160,7 +180,7 @@ Retirement moves the entire checked staging directory into a fresh private folde
 
 Run `tools/test-update-desktop.sh` as a regular user in a disposable x86-64 Linux environment with the desktop CI dependencies, the pinned packages and the local reference checkout. Use an offline machine or container. The script makes its own workspace and starts Xvfb. It never uses the running desktop. It needs room for a Blood build store, two installations, two copies of the archive and the restart trials.
 
-The temporary build uses the public test seed and two compiled identities. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
+The temporary build uses the public test seed and two compiled identities. Each installation comes from a complete `tools/app-linux.sh --studio` archive. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
 
 The six runs each use a fresh home. Check the results in order.
 

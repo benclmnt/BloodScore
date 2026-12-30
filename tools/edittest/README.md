@@ -233,68 +233,31 @@ each side. The command must refuse without changing the readings,
 selection or history. An edit on the neighbouring note must still work
 and remain available to redo after the refusal.
 
-Run `EDITTEST_GLISS_CAPS=1 blood test --frozen --dev app/edittest/gliss_caps_tests.blood`
-to compare the two ends of each straight glissando with the painted
-staff strokes. The sweep varies direction, staff size, line distance,
-printable width and a system break. Slant, continuity across the break
-and the effect of dragging the end are checked even without the flag.
+Run `blood test --frozen --dev app/edittest` to include the engraving
+checks. They compare painted glissando caps with the staff strokes
+and measure every stroke of a tremolo after moving either end. The
+credit tests compare last baselines after editing a name, then resize
+frames across their natural height. The frame tests compare rectangular
+and circular outlines around two and three rows of text or chords.
+The verse tests measure both number and word columns in painted text,
+including quotes, nonbreaking spaces and hidden verses.
 
-Run `EDITTEST_TREMOLO_SLOPE=1 blood test --frozen --dev app/edittest/tremolo_slope_tests.blood`
-to check every painted stroke of an alternating tremolo. Each third
-rises or falls across the staff. Move either note an octave past the
-other and check the new direction. The ordinary run permits level
-strokes on three- and four-stroke pairs while checking unisons, manual
-placement and the slope inside a beam.
+The linked guitar tests in `app/edittest/open_strings_tests.blood`
+compare the sounding open strings with standard tuning and playable
+range. Raise the B string to C and check both staves against the
+requested fret, displayed pitch and playback key, including when
+the notation keeps the original pitch. Repeat after MSCZ reopen.
 
-Run `EDITTEST_CREDIT_ROW=1 blood test --frozen --dev app/edittest/credit_tests.blood`
-to replace the last name on either side of a title frame with one
-containing a descender. Compare the last baselines after subtracting
-the two offsets, live and after MSCZ reopen. The ordinary run checks
-names without descenders, including a hidden or nested neighbour.
+In `app/edittest/fret_rest_tests.blood`, select a rest or a range
+while the inactive cursor points elsewhere. Check that a fret
+replaces a whole-bar rest with a quarter note and keeps the length
+of an ordinary or dotted rest. Check undo, redo and MSCZ reopen.
 
-Set `EDITTEST_FRAME_HEIGHT=1` on the same command to sweep across
-the measured text height and include automatic sizing. Check the last baseline
-against the lower margin and the centre of the text against the centre
-between margins, also inside a horizontal frame. The ordinary run
-checks both alignments in a frame with room to spare.
-
-Run `EDITTEST_STACK_WIDTH=1 blood test --frozen --dev app/edittest/stacked_frame_tests.blood`
-to check rectangular frames around plain text, styled text and stacked
-chords. Compare two and three rows against their unframed sizes with
-two padding settings, live and after MSCZ reopen. Only the height should
-grow when the new row is narrower. The ordinary run checks the circular
-frames, which need room for the taller stack in both directions.
-
-Run `EDITTEST_VERSE_COLUMNS=1 blood test --frozen --dev app/edittest/verse_columns_tests.blood`
-to measure verse numbers and words in the painted text runs before
-and after MSCZ reopen. The second verse starts with an opening quote.
-The ordinary run covers unquoted words, styled two-digit numbers,
-nonbreaking spaces and a hidden verse above and below the staff.
-
-Run `EDITTEST_OPEN_STRINGS=1 blood test --frozen --dev app/edittest/open_strings_tests.blood`
-to compare the sounding open strings of linked guitars with the
-standard tuning and playable range. Raise the B string to C and
-check both staves against the requested fret, displayed pitch and
-playback key, including when the notation keeps the original pitch.
-Repeat each comparison after MSCZ reopen.
-
-Run `EDITTEST_FRET_REST=1 blood test --frozen --dev app/edittest/fret_rest_tests.blood`
-to include full-measure rests in the TAB entry test. Select a rest or a
-range while the inactive cursor points elsewhere. Check that a fret
-replaces a whole-bar rest with a quarter note and keeps the length of
-an ordinary or dotted rest. Check undo, redo and MSCZ reopen.
-
-Run `EDITTEST_GRACE_COLUMNS=1 blood test --frozen --dev app/edittest/grace_columns_tests.blood`
-to compare simultaneous grace noteheads across voices after changing
-a sharp’s automatic placement and moving one grace chord. Check both
-clefs and the reopened score. The ordinary run checks the order of
-each run and clearance from the other voice’s ledger lines.
-
-Run `EDITTEST_STAFF_GAP=1 blood test --frozen --dev app/edittest/staff_gap_tests.blood`
-to compare the positions of eight staves before and after lowering a
-note into a gap already at its maximum, with and without a brace.
-The ordinary run checks note clearance and positions with spread
-disabled or a fixed spacer. Repeat the measurements after MSCZ reopen.
+The grace tests compare simultaneous noteheads after changing a
+sharp’s automatic placement and moving one chord. The staff spacing
+tests compare eight rows after lowering a note into a gap already at
+its maximum, with and without a brace. Check clearance for deeper notes
+and repeat the measurements after MSCZ reopen.
 
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
@@ -832,6 +795,11 @@ cannot also change the expected result.
 
 * `case proof-braille >/l%%#d4` checks that the treble clef, two sharps and
   common meter survive a line break in Braille export.
+  The cases in `app/edittest/braille_tests.blood` compare the BRF music
+  lines and individual panel cells with the expected signs, live and
+  after MSCZ reopen. Vary one finger, picking letter, string number,
+  ornament interval, harmonic, syllable or chord symbol. Move the end
+  of a trill or pedal into the next bar and read each bar separately.
 * `case proof-lyrics Day by day now` sets verse one on a single bar of
   numbered notes. Each word in the lyric chart must match the input and
   its digit, accidental and octave marks must match the engraved note.
@@ -842,8 +810,10 @@ cannot also change the expected result.
 
 ## Entering a note from a linked part
 
-In `part-slots.mscx` the last triplet member is a note in the score
-and a rest in the part. `case triplet-entry 1 0` enters B from the
+In `part-slots.mscx` the first triplet chord and its note are linked across
+the two scores. Without those links, 4.x treats the matching chord as
+independent and refuses to overwrite it. The last triplet member is a
+note in the score and a rest in the part. `case triplet-entry 1 0` enters B from the
 part at the first slot. `case triplet-entry 0 1` edits the second slot
 from the master. After either edit, both reopened scores must contain
 the new pitch in a complete triplet and retain the original last member.
@@ -1065,12 +1035,10 @@ Dynamics checkboxes. The one from `mmrest-10.mscx` must omit chord
 symbols even while multimeasure rests are displayed. Run this stage alone
 with `STUDIO_SCORES="$REFERENCE/src/vtest/scores" blood test app/studio/save_selection_tests.blood app/studio/writing_tests.blood`.
 
-Run `EDITTEST_LYRIC_PASTE=1 blood test --frozen --dev app/studio/edittest_tests.blood -k "repeated lyric separators"`
-to paste two or three hyphens or underscores between syllables. The
-default test starts with an empty verse. The flag adds cases that replace
-selected words, checking empty clipboard input first. Each beat has an
-expected syllable, connection and extension length, including unchanged
-words before and after the paste.
+Run `blood test --frozen --dev app/studio/edittest_tests.blood -k "repeated lyric separators"`
+to paste two or three hyphens or underscores into an empty verse or
+over selected words. Check the syllable, connection and extension at
+each beat, including unchanged words before and after the paste.
 
 The headless Studio checks use real note entry, the page painter and
 the display list. To check broken TAB strings alongside the continuous
