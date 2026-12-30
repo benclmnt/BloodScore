@@ -242,18 +242,16 @@ and circular outlines around two and three rows of text or chords.
 The verse tests measure both number and word columns in painted text,
 including quotes, nonbreaking spaces and hidden verses.
 
-Run `EDITTEST_OPEN_STRINGS=1 blood test --frozen --dev app/edittest/open_strings_tests.blood`
-to compare the sounding open strings of linked guitars with the
-standard tuning and playable range. Raise the B string to C and
-check both staves against the requested fret, displayed pitch and
-playback key, including when the notation keeps the original pitch.
-Repeat each comparison after MSCZ reopen.
+The linked guitar tests in `app/edittest/open_strings_tests.blood`
+compare the sounding open strings with standard tuning and playable
+range. Raise the B string to C and check both staves against the
+requested fret, displayed pitch and playback key, including when
+the notation keeps the original pitch. Repeat after MSCZ reopen.
 
-Run `EDITTEST_FRET_REST=1 blood test --frozen --dev app/edittest/fret_rest_tests.blood`
-to include full-measure rests in the TAB entry test. Select a rest or a
-range while the inactive cursor points elsewhere. Check that a fret
-replaces a whole-bar rest with a quarter note and keeps the length of
-an ordinary or dotted rest. Check undo, redo and MSCZ reopen.
+In `app/edittest/fret_rest_tests.blood`, select a rest or a range
+while the inactive cursor points elsewhere. Check that a fret
+replaces a whole-bar rest with a quarter note and keeps the length
+of an ordinary or dotted rest. Check undo, redo and MSCZ reopen.
 
 The grace tests compare simultaneous noteheads after changing a
 sharp’s automatic placement and moving one chord. The staff spacing
