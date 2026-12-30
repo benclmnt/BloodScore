@@ -49,7 +49,7 @@ This checks the packaging process. Repeat the offline rehearsal below with the a
 
 ## Rehearsal
 
-Use a disposable macOS machine. Build the tool from a reviewed checkout with Blood 0.0.25. Copy the three reviewed packages to a directory named `packages` and the three checksum lines from the draft summary to `SHA256SUMS`. The file uses the output format of `shasum -a 256` with bare filenames. Review the build and release contents independently before trusting these hashes.
+Use a disposable macOS machine. Build the tool from a reviewed checkout with Blood 0.0.25. Copy the three reviewed packages to a directory named `packages` and the three checksum lines from the draft summary to `SHA256SUMS`. Use bare filenames. The verifier accepts both the space before a filename from `shasum -a 256` and the binary marker `*` from Git Bash. Each package must appear exactly once. Review the build and release contents independently before trusting these hashes.
 
 ```sh
 blood build --frozen updatesign.main -o out/updatesign

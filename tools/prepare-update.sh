@@ -26,8 +26,8 @@ for name in "${files[@]}"; do
   fi
   cp "$packages/$name" "$work/$name"
 done
-(cd "$work"; shasum -a 256 "${files[@]}") | sort >"$work/actual"
-sort <"$hashes" | diff -u - "$work/actual" >&2 || { echo "Package checksums differ" >&2; exit 1; }
+bash "$(dirname "$0")/update/checksums.sh" "$hashes" "$work" "${files[@]}" >&2 ||
+  { echo "Package checksums differ" >&2; exit 1; }
 
 # Reject unexpected roots, links and ambiguous names before asking the host
 # tools to unpack these known build products. Never used by the app updater.

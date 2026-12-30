@@ -84,6 +84,23 @@ if [[ $# != 0 ]]; then
     cp -n launcher.exe "$output"
     exit
 fi
+if [[ $(uname -s) == Darwin ]]; then
+    # The release host combines Git Bash's binary record with plain records.
+    printf 'zip' >windows.zip
+    printf 'tar' >linux.tar.gz
+    shasum -a 256 -b windows.zip >mixed
+    shasum -a 256 linux.tar.gz >>mixed
+    check=(bash "$root/tools/update/checksums.sh" mixed . linux.tar.gz windows.zip)
+    "${check[@]}"
+    cp mixed original
+    for edit in '1d' '1p' 's/windows.zip/other.zip/' 's/ \*/ ?/'; do
+        sed "$edit" original >mixed
+        if "${check[@]}" >difference; then echo "Accepted a changed checksum record: $edit" >&2; exit 1; fi
+    done
+    cp original mixed
+    printf 'changed' >>windows.zip
+    if "${check[@]}" >difference; then echo 'Accepted a changed package' >&2; exit 1; fi
+fi
 # Instrumentation must reject an unmarked directory before the first
 # copy, including on the system Bash used for the Mac release rehearsal.
 mkdir -p app/studio pkg/update

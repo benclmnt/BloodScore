@@ -69,8 +69,8 @@ while [[ $# != 0 ]]; do
   digest=$("${seal[@]}" "$pin" "$final")
   echo "Final manifest SHA-256 $digest"
   if [[ $serial == 1 && -n $installed ]]; then
-    (cd "$final" && shasum -a 256 BloodScore-windows-x64.zip "BloodScore-studio-${tag#v}-x86_64-linux-gnu.tar.gz") |
-      diff -u "$installed" - || { echo 'The sealed archives differ from the native installations' >&2; exit 1; }
+    bash "$(dirname "$0")/update/checksums.sh" "$installed" "$final" BloodScore-windows-x64.zip "BloodScore-studio-${tag#v}-x86_64-linux-gnu.tar.gz" ||
+      { echo 'The sealed archives differ from the native installations' >&2; exit 1; }
     echo "$tag matches both native installation and rollback tests."
   fi
   packages=$final
