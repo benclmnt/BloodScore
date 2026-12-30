@@ -534,6 +534,65 @@ def voice_bounds(binary, root):
                 raise ValueError(f"voice-x{pair} {error}") from error
 
 
+def lower_part(binary, root):
+    # A lower-only part plays the second voice (E), never the first (C).
+    # Studio can rewrite its voice list on resave without changing the
+    # links of the E. Exercise both the original and that conflicting list.
+    song, saved = root / "lower.mscx", root / "lower.mscz"
+    def chord(pitch, tpc, group, note, tag):
+        return (f"<voice><Chord><{tag}>{group}</{tag}><durationType>whole</durationType>"
+                f"<Note><{tag}>{note}</{tag}><pitch>{pitch}</pitch><tpc>{tpc}</tpc></Note></Chord></voice>")
+
+    def staff(index, tag):
+        c = chord(60, 14, "B_B", "C_C", tag)
+        e = chord(64, 18, "D_D", "E_E", tag)
+        return f'<Staff id="{index}"><Measure>{c}{e}</Measure></Staff>'
+
+    linked = "<Staff><linkedTo>A_A</linkedTo></Staff>"
+    flute = '<Instrument id="flute"><trackName>Flute</trackName></Instrument>'
+    master = (f'<Part id="1"><Staff><eid>A_A</eid></Staff>{linked}{flute}</Part>'
+              + staff(1, "eid") + staff(2, "linkedTo"))
+    e = chord(64, 18, "D_D", "E_E", "linkedTo")
+    part = (f'<Score><name>Lower</name><Tracklist sTrack="5" dstTrack="0"/><Part id="1">{linked}{flute}</Part>'
+            f'<Staff id="1"><Measure>{e}</Measure></Staff></Score>')
+    song.write_text(f'<museScore version="4.70"><Score>{master}{part}</Score></museScore>')
+    check(binary, root, ["-o", saved, song], 0, root, saved)
+
+    # Reproduce the list written by Studio 4.7.8, retaining its note and
+    # chord links. Keep the last good edit as the protected destination.
+    ambiguous = root / "resaved.mscz"
+    with zipfile.ZipFile(saved) as source, zipfile.ZipFile(ambiguous, "w") as target:
+        lower, = [n for n in source.namelist() if n.startswith("Excerpts/") and n.endswith(".mscx")]
+        for name in source.namelist():
+            data = source.read(name)
+            if name == lower:
+                xml = ET.fromstring(data)
+                score = xml.find("Score")
+                row, = score.findall("Tracklist")
+                if row.get("sTrack") != "5" or score.find(".//Note/linkedTo") is None:
+                    raise ValueError("missing lower-staff voice or note link")
+                at = list(score).index(row)
+                score.remove(row)
+                for i in range(4):
+                    score.insert(at + i, ET.Element("Tracklist", sTrack=str(i), dstTrack=str(i)))
+                data = ET.tostring(xml)
+            target.writestr(name, data)
+    script = root / "hidden.edit"
+    for pitch in ("69", "71"):
+        script.write_text(f"case type-action 0 0 1 1/1 {pitch}\n")
+        output = root / f"edited-{pitch}.mscz"
+        edit = ["--edit-script", script, "-o", output]
+        check(binary, root, [*edit, saved], 0, root, output)
+        with zipfile.ZipFile(output) as archive:
+            title, = [n for n in archive.namelist() if "/" not in n and n.endswith(".mscx")]
+            pitches = [[p.text for p in ET.fromstring(archive.read(n)).findall("./Score/Staff/Measure/voice/Chord/Note/pitch")]
+                       for n in (title, lower)]
+            if pitches != [[pitch, "64", pitch, "64"], ["64"]]:
+                raise ValueError(f"hidden edit to {pitch} gave {pitches}")
+        saved = output
+    check(binary, root, [*edit, ambiguous], INPUT_REFUSED, root)
+
+
 def linked_voices(binary, root, fixture):
     # Derive the expected tracks from the file itself. If the editor
     # and its contract both swap twice, comparing them cannot detect it.
@@ -626,6 +685,8 @@ def exercise(binary, fixtures, root, case):
         return figure_refusal(binary, root, Path(case).suffix)
     if case == "voice-bounds":
         return voice_bounds(binary, root)
+    if case == "lower-part":
+        return lower_part(binary, root)
     if case == "linked-voices":
         return linked_voices(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/tablature-2.mscz")
     if case.startswith("capella-"):
@@ -696,7 +757,7 @@ def main():
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
+                 "in-place", "in-place-test", "archive", "lower-part", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
                  "figure-numbers", "figure-rest", "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
                  "capella-4", "capella-5", "capella-6", "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", *HEAD_CASES):
         with TemporaryDirectory(prefix="edittest-") as tmp:
