@@ -131,6 +131,8 @@ def role(c):
             return 5
         if c in (0x93f, 0x9bf, 0x9c7, 0x9c8, 0xa3f, 0xabf, 0xb47, 0xbc6, 0xbc7, 0xbc8, 0x1031, 0x103c):
             return 4
+        if tag in ('Deva', 'Gujr') and 'VOWEL SIGN' in name:
+            return 7
         if cat.startswith('L'):
             return 6 if name.endswith(' LETTER RA') else 3
     return 0
