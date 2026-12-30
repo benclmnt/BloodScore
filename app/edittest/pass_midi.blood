@@ -121,56 +121,88 @@ fn expression_levels(file: ms_midi.File, scope: ExpressionScope, from: i64 = 0, 
     out
 }
 
-struct ExchangeLevels {
+@derive(Copy)
+struct SpreadWindow {
+    first: u64
+    limit: u64
+    from: i32
+    to: i32
+    keep_attacks: bool
+}
+
+struct VoiceLevels {
+    spread: Option<SpreadWindow>
     midi: Vec<AttackLevel>
     soundfont: Vec<AttackLevel>
     expression: Vec<ExpressionLevel>
 }
 
-priv fn attack_levels(file: ms_midi.File) -> Vec<AttackLevel> {
+priv fn attack_levels(file: ms_midi.File, route: ms_score.RepeatList, spread: Option<SpreadWindow>, synth: bool) -> Vec<AttackLevel> {
     let out: Vec<AttackLevel> = []
     for i in 0..file.tracks.len() {
         for e in file.tracks[i].events {
-            if e.note_on() { out.push(AttackLevel { staff: i, tick: e.tick, pitch: e.a, velocity: e.b }) }
+            if !e.note_on() { continue }
+            let staff = i
+            if spread is .Some(w) && i >= w.first && i < w.limit {
+                // Use written time to identify every visit to the selection,
+                // but compare attacks at their performed ticks. A grace can
+                // sound ahead of the chord it belongs to.
+                let at = route.written(if synth { e.origin.to_i32() } else { e.tick.to_i32() })
+                if at >= w.from && at < w.to {
+                    if !w.keep_attacks { continue }
+                    staff = w.first
+                }
+            }
+            out.push(AttackLevel { staff, tick: e.tick, pitch: e.a, velocity: e.b })
         }
     }
     out.sort()
     out
 }
 
-priv fn rendered_levels(s: ms_score.Score) -> ExchangeLevels fails { ms_midi.Error } {
-    let midi = attack_levels(ms_midi.render(s, ms_midi.Options {})?)
-    let (file, _) = ms_midi.render_timed(s, ms_midi.Options { soundfont: true })?
-    ExchangeLevels { midi, soundfont: attack_levels(file), expression: expression_levels(file, .Instrument) }
+priv fn rendered_levels(s: ms_score.Score, spread: Option<SpreadWindow> = .None) -> VoiceLevels fails { ms_midi.Error } {
+    let (standard, route) = ms_midi.render_timed(s, ms_midi.Options {})?
+    let midi = attack_levels(standard, route, spread, false)
+    let (file, timeline) = ms_midi.render_timed(s, ms_midi.Options { soundfont: true })?
+    let soundfont = attack_levels(file, timeline, spread, true)
+    // An exchange keeps the same instruments. Explode may give the
+    // moved notes a different instrument with its own controllers.
+    let expression = if spread.is_none() { expression_levels(file, .Instrument) } else { [] }
+    VoiceLevels { spread, midi, soundfont, expression }
 }
 
-fn exchange_levels(s: ms_score.Score, rows: [ms_edit.Content], effect: ms_edit.Effect) -> Option<ExchangeLevels> fails { ms_midi.Error } {
-    if !(effect is .Exchange) { return .None }
+fn voice_levels(s: ms_score.Score, rows: [ms_edit.Content], c: ms_edit.Contract) -> Option<VoiceLevels> fails { ms_midi.Error } {
+    if !(c.effect is .Exchange | .Explode) { return .None }
     for r in rows {
-        if r.score == 0 && r.assignment is .CurrentVoiceOnly && r.kind is .Dynamic | .Expression | .Hairpin {
-            return .Some(rendered_levels(s)?)
+        if r.score != 0 || !(r.kind is .Dynamic | .Expression | .Hairpin) { continue }
+        if c.effect is .Explode {
+            let w = SpreadWindow { first: c.first_track / ms_score.VOICES, limit: c.end_track / ms_score.VOICES,
+                from: c.from.ticks(), to: c.to.min(s.end_tick()).ticks(), keep_attacks: c.keeps_spread_attacks(rows) }
+            return .Some(rendered_levels(s, .Some(w))?)
         }
+        if r.assignment is .CurrentVoiceOnly { return .Some(rendered_levels(s)?) }
     }
     .None
 }
 
 priv fn attack_difference(stream: str, before: [AttackLevel], after: [AttackLevel]) -> str {
-    if after.len() != before.len() { return "exchange $stream attacks ${before.len()} to ${after.len()}" }
+    if after.len() != before.len() { return "$stream attacks ${before.len()} to ${after.len()}" }
     for i in 0..before.len() {
         let a = before[i]
         let b = after[i]
         if a == b { continue }
-        return "exchange $stream staff ${a.staff} tick ${a.tick} pitch ${a.pitch} velocity ${a.velocity} became staff ${b.staff} tick ${b.tick} pitch ${b.pitch} velocity ${b.velocity}"
+        return "$stream staff ${a.staff} tick ${a.tick} pitch ${a.pitch} velocity ${a.velocity} became staff ${b.staff} tick ${b.tick} pitch ${b.pitch} velocity ${b.velocity}"
     }
     ""
 }
 
-fn check_levels(expected: Option<ExchangeLevels>, s: ms_score.Score) -> str {
+fn check_levels(expected: Option<VoiceLevels>, s: ms_score.Score) -> str {
     let .Some(before) = expected else { return "" }
-    let after = rendered_levels(s) ?? return "exchange playback render failed"
-    let midi = attack_difference("MIDI", before.midi, after.midi)
+    let action = if before.spread.is_some() { "explode" } else { "exchange" }
+    let after = rendered_levels(s, before.spread) ?? return "$action playback render failed"
+    let midi = attack_difference("$action MIDI", before.midi, after.midi)
     if !midi.is_empty() { return midi }
-    let synth = attack_difference("SoundFont", before.soundfont, after.soundfont)
+    let synth = attack_difference("$action SoundFont", before.soundfont, after.soundfont)
     if !synth.is_empty() { return synth }
     let a = before.expression
     let b = after.expression

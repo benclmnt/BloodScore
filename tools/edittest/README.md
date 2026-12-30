@@ -929,6 +929,15 @@ measure of each destination track instead. It checks lyrics, shared and
 voice-specific dynamics, copied breaths and the surviving owner of a
 shared arpeggio. Unrelated voices stay outside the edit.
 
+A split needs room for the widest chord in the active score or part.
+An equal pitch on an unselected staff cannot stand in for a missing
+chord tone. When the score has dynamics, expressions or hairpins, check
+the MIDI and SoundFont attacks on every visit outside the split, including
+later notes on automatically reached staves. Inside the split compare
+complete voices by tick, pitch and velocity across the affected staves.
+A chord split can double notes and a cut incoming tie adds a new attack.
+In those two cases use the written note and tie projection inside the split.
+
 The voices theme moves single notes and whole chords, exchanges voices
 and raises pitches across ties. A blocked move may keep a note in place.
 A moved note must reach the requested voice with the same pitch, spelling,
