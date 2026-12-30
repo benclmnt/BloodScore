@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: MIT
+namespace ms_synth
+
+// Two consumers of the same instrument description: the disk reader
+// publishes PCM, while the render thread owns every voice and its clock.
+const PAGE: u64 = 4096
+const ATTACK_FRAMES: u64 = 2 * PAGE
+
+struct Recording {
+    path: str
+    offset: u64
+    frames: u64
+    rate: u32
+    stride: u64
+    attack: Vec<u32> = []
+}
+
+struct SampleWord { bits: std.sync.Atomic<u32> }
+
+struct StreamPage {
+    request: std.sync.Atomic<u64>
+    ready: std.sync.Atomic<u64>
+    pcm: Vec<SampleWord>
+}
+
+pub struct Stream {
+    recordings: Vec<Recording> = []
+    pages: Vec<StreamPage> = []
+}
+
+pub fn Stream.buffer_bytes(s: Stream) -> u64 {
+    let n = s.pages.len() * (PAGE + 1)
+    for rec in s.recordings { n += rec.attack.len() }
+    4 * n
+}
+
+fn Stream.reserve(mut s: Stream, voices: u64) {
+    for _ in 0..(voices * 2) {
+        let pcm: Vec<SampleWord> = Vec.with_capacity(PAGE + 1)
+        for _ in 0..=PAGE { pcm.push(SampleWord { bits: std.sync.Atomic.new(0u32) }) }
+        s.pages.push(StreamPage { request: std.sync.Atomic.new(0u64), ready: std.sync.Atomic.new(0u64), pcm: move pcm })
+    }
+}
+
+// Each page changes hands twice. Only publish a new request when the
+// reader has relinquished the slot, even after stealing its previous voice.
+// Page numbers start at 2, so zero always denotes an unused slot.
+priv fn StreamPage.want(p: StreamPage, wave: u64, number: u64) -> bool {
+    let id = (wave << 32) | number
+    let asked = p.request.load(.Relaxed)
+    if p.ready.load(.Acquire) != asked { return false }
+    if asked == id { return true }
+    p.request.store(id, .Release)
+    false
+}
+
+@derive(Copy)
+pub enum NoteEvent { On { key: u8, velocity: u8 }, Off { key: u8 } }
+
+/// The host splits a block at each event. Instruments add to stereo.
+pub trait Instrument<S> {
+    fn note(mut instrument: Self, event: NoteEvent)
+    fn add_audio(mut instrument: Self, source: S, mut stereo: [f32])
+}
+
+@derive(Copy)
+struct StreamZone {
+    wave: u64
+    low: u8
+    high: u8
+    velocity_low: u8
+    velocity_high: u8
+    increment: f64
+    gain: f32
+    release: u64
+}
+
+@derive(Copy)
+priv struct Playing {
+    zone: u64
+    key: u8
+    order: u64
+    phase: f64 = 0.0
+    step: f64
+    gain: f32
+    release: u64 = std.u64.MAX
+}
+
+pub struct Sampler {
+    zones: Vec<StreamZone> = []
+    priv voices: Vec<Option<Playing>> = []
+    priv missed: u64 = 0
+    priv peak: u64 = 0
+    priv serial: u64 = 0
+}
+
+fn Sampler.new(limit: u64) -> Sampler { Sampler { voices: Vec.filled(limit, .None) } }
+pub fn Sampler.missed_frames(p: Sampler) -> u64 { p.missed }
+pub fn Sampler.peak_voices(p: Sampler) -> u64 { p.peak }
+
+priv fn Sampler.slot(p: Sampler) -> u64 {
+    let best: u64 = 0
+    let age = std.u64.MAX
+    let releasing = false
+    for i in 0..p.voices.len() {
+        let .Some(v) = p.voices[i] else { return i }
+        let off = v.release != std.u64.MAX
+        if (off && !releasing) || (off == releasing && v.order < age) {
+            best = i
+            age = v.order
+            releasing = off
+        }
+    }
+    best
+}
+
+priv fn pcm(x: u32) -> f32 {
+    ((x & 65535).to_i32() - ((x & 32768) << 1).to_i32()).to_f32() / 32768.0
+}
+
+priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut stereo: [f32], mut missed: u64) -> bool {
+    let .Some(rec) = s.recordings.get_view(z.wave) else { assert false; return false }
+    let at: u64 = 0
+    while at < stereo.len() {
+        if v.phase >= rec.frames.to_f64() || v.release == 0 { return false }
+        let number = std.num.max(2u64, v.phase.to_u64() / PAGE)
+        let page = slot * 2 + number % 2
+        let head = v.phase < ATTACK_FRAMES.to_f64()
+        let .Some(current) = s.pages.get_view(page) else { assert false; return false }
+        let .Some(next) = s.pages.get_view(page ^ 1) else { assert false; return false }
+        let ready = number * PAGE < rec.frames && current.want(z.wave, number)
+        if (number + 1) * PAGE < rec.frames { let _ = next.want(z.wave, number + 1) }
+        let end = std.num.min(rec.frames, if head { ATTACK_FRAMES } else { (number + 1) * PAGE }).to_f64()
+        while at < stereo.len() && v.phase < end && v.release > 0 {
+            let i = v.phase.to_u64()
+            let gain = if v.release == std.u64.MAX { v.gain } else {
+                let g = v.gain * (v.release.to_f32() / z.release.to_f32())
+                v.release -= 1
+                g
+            }
+            if head || ready {
+                let j = i % PAGE
+                let a = if head { rec.attack[i] } else { current.load(j) }
+                let b = if head { rec.attack[i+1] } else { current.load(j+1) }
+                let t = (v.phase - i.to_f64()).to_f32()
+                let left = pcm(a)
+                let right = pcm(a >> 16)
+                stereo[at] += gain * (left + (pcm(b) - left) * t)
+                stereo[at + 1] += gain * (right + (pcm(b >> 16) - right) * t)
+            } else { missed += 1 }
+            v.phase += v.step
+            at += 2
+        }
+    }
+    v.phase < rec.frames.to_f64() && v.release > 0
+}
+
+impl Instrument<Stream> for Sampler {
+    fn note(mut p: Sampler, event: NoteEvent) {
+        match event {
+            .Off { key } => for voice in mut p.voices {
+                if voice is .Some(v) && v.key == key && v.release == std.u64.MAX {
+                    let next = v
+                    next.release = p.zones[v.zone].release
+                    voice = .Some(next)
+                }
+            }
+            .On { key, velocity } => {
+                for i in 0..p.zones.len() {
+                    let z = p.zones[i]
+                    if key < z.low || key > z.high || velocity < z.velocity_low || velocity > z.velocity_high { continue }
+                    let slot = p.slot()
+                    p.serial += 1
+                    p.voices[slot] = .Some(Playing {
+                        zone: i, key, order: p.serial, gain: z.gain * velocity.to_f32() / 127.0
+                        step: z.increment * std.f64.pow(2.0, key.to_f64() / 12.0)
+                    })
+                }
+            }
+        }
+    }
+
+    fn add_audio(mut p: Sampler, s: Stream, mut stereo: [f32]) {
+        let active: u64 = 0
+        for i in 0..p.voices.len() {
+            let .Some(voice) = p.voices[i] else { continue }
+            active += 1
+            let v = voice
+            let zone = v.zone
+            let live = v.render(p.zones[zone], s, i, mut stereo, mut p.missed)
+            p.voices[i] = if live { .Some(v) } else { .None }
+        }
+        p.peak = std.num.max(p.peak, active)
+    }
+}
+
+priv fn StreamPage.load(p: StreamPage, index: u64) -> u32 {
+    let .Some(cell) = p.pcm.get_view(index) else { assert false; return 0 }
+    word_load(cell)
+}
+
+priv fn word_load(cell: SampleWord) -> u32 { cell.bits.load(.Relaxed) }
+fn word_store(cell: SampleWord, value: u32) { cell.bits.store(value, .Relaxed) }
+
+/// A single installed SoundFont patch on the live input. This adapter
+/// needs no disk pages. The score scheduler still owns multichannel playback.
+impl Instrument<()> for Player {
+    fn note(mut p: Player, event: NoteEvent) {
+        match event {
+            .On { key, velocity } => p.attack(0, .Live, key, velocity)
+            .Off { key } => p.release(.Live, key)
+        }
+    }
+
+    fn add_audio(mut p: Player, _source: (), mut stereo: [f32]) { p.mix(mut stereo) }
+}

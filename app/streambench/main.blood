@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: MIT
+namespace streambench
+
+pub const RATE: u32 = 48000
+pub const BLOCK_SIZE: u64 = 256
+pub const FRAMES: u64 = 192000
+const DEADLINE: u64 = BLOCK_SIZE * 1000000000 / RATE.to_u64()
+
+// All keys at once is deliberate. The reader must handle the whole wave
+// of page requests before the shortest attack has finished.
+@budget(max_heap_allocs: 0)
+pub fn callback<S, I: ms_synth.Instrument<S>>(mut p: I, pages: S, count: u64, start: u64, mut stereo: [f32]) {
+    for i in 0..stereo.len() { stereo[i] = 0.0 }
+    if start == 0 {
+        for i in 0..count { p.note(.On { key: (60 + i).to_u8(), velocity: 127 }) }
+    }
+    p.add_audio(pages, mut stereo)
+}
+
+fn offline(mut p: ms_synth.Sampler, pages: ms_synth.Stream, count: u64, frames: u64, block: u64) -> Vec<f32>
+    needs { std.sys.Fs } fails { std.sys.IoError, ms_synth.Error } {
+    let out = Vec.filled<f32>(frames * 2, 0.0)
+    let scratch = ms_synth.read_buffer()
+    let at: u64 = 0
+    while at < frames {
+        let end = std.num.min(frames, at + block)
+        let _ = pages.fill(mut scratch)?
+        callback(mut p, pages, count, at, mut out.items.slice_mut(2 * at, 2 * end))
+        at = end
+    }
+    if p.missed_frames() != 0 { fail ms_synth.Error.Sample }
+    out
+}
+
+pub fn serve(pages: ms_synth.Stream, done: std.sync.Atomic<bool>) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, ms_synth.Error, std.tasks.Cancelled } {
+    let scratch = ms_synth.read_buffer()
+    let total: u64 = 0
+    while !done.load(.Acquire) {
+        let n = pages.fill(mut scratch)?
+        total += n
+        if n == 0 { std.tasks.sleep(std.time.nanos(500000))? }
+    }
+    total
+}
+
+// Model the 4096-frame output ring. Prime it before the first device
+// pull. Then one block can be queued per device period. Report both
+// unbuffered lateness and blocks that would miss the buffered pull.
+pub const QUEUE_FRAMES: u64 = 4096
+
+priv fn pace(mut p: ms_synth.Sampler, pages: ms_synth.Stream, count: u64, mut output: Vec<f32>, mut times: Vec<u64>) -> (u64, u64)
+    needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let zero = std.sys.Clock.now()
+    let late: u64 = 0
+    let dry: u64 = 0
+    let lead = QUEUE_FRAMES / BLOCK_SIZE
+    for i in 0..times.len() {
+        let at = i * BLOCK_SIZE
+        if i == lead { zero = std.sys.Clock.now() }
+        let due = zero + (std.num.max(i, lead) - lead) * BLOCK_SIZE * 1000000000 / RATE.to_u64()
+        let now = std.sys.Clock.now()
+        if due > now { std.tasks.sleep(std.time.nanos(due - now))? }
+        let start = std.sys.Clock.now()
+        callback(mut p, pages, count, at, mut output.items.slice_mut(at * 2, (at + BLOCK_SIZE) * 2))
+        let end = std.sys.Clock.now()
+        times[i] = end - start
+        if i >= lead {
+            if end > due + DEADLINE { late += 1 }
+            if end > due + lead * DEADLINE { dry += 1 }
+        }
+    }
+    (late, dry)
+}
+
+priv fn stress(bank: ms_sfz.Instrument, dir: str, count: u64, reference: [f32]) -> bool
+    needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, ms_synth.Error } {
+    let (p, pages) = ms_synth.prepare_stream(bank, dir, RATE, count)?
+    let done = std.sync.Atomic.new(false)
+    let out = Vec.filled<f32>(FRAMES * 2, 0.0)
+    let times = Vec.filled<u64>(FRAMES / BLOCK_SIZE, 0)
+    let late: u64 = 0
+    let dry: u64 = 0
+    let bytes: u64 = 0
+    scope {
+        let worker = fork { serve(pages, done) ?? 0u64 }
+        let result = try pace(mut p, pages, count, mut out, mut times)
+        done.store(true, .Release)
+        let n = worker.join_ok()
+        bytes = n
+        let .Ok(l) = result else { fail ms_synth.Error.Stopped }
+        late = l.0
+        dry = l.1
+    }
+    times.sort()
+    let over = times.filter { t => t > DEADLINE }.len()
+    let peak = times[times.len() - 1]
+    let p99 = times[times.len() * 99 / 100]
+    let matches = ms_synth.float_wave(out, RATE)? == ms_synth.float_wave(reference, RATE)?
+    let valid = matches && bytes > 0 && p.missed_frames() == 0 && p.peak_voices() == count && out.any { s => s != 0.0 }
+    std.sys.Stdio.eprintln("voices=${p.peak_voices()} streamed_bytes=$bytes sample_buffers=${pages.buffer_bytes()} missed_voice_frames=${p.missed_frames()} wav_equal=$matches")
+    std.sys.Stdio.eprintln("blocks=${times.len()} deadline_ns=$DEADLINE render_p99_ns=$p99 render_max_ns=$peak over_budget=$over late_blocks=$late queue_frames=$QUEUE_FRAMES queue_misses=$dry valid=$valid")
+    valid && over == 0 && dry == 0
+}
+
+// VSCO CE distributes the raw organ recordings. Map each to one test key
+// at its recorded pitch. This is a load test, not a performance mapping.
+pub fn organ(dir: str) -> ms_sfz.Instrument needs { std.sys.Fs } fails { std.sys.IoError, ms_sfz.Error } {
+    let text = "<global> volume=-38\n"
+    let key: u64 = 60
+    for layer in ["Loud", "Quiet"] {
+        let names: Vec<str> = []
+        for entry in std.sys.Fs.list(std.path.join(dir, layer))? {
+            if entry.name.ends_with(".wav") { names.push(entry.name.clone()) }
+        }
+        names.sort()
+        for name in names {
+            text.push("<region> key=$key sample=$layer/$name\n")
+            key += 1
+        }
+    }
+    let files: Map<str,str> = Map.new()
+    files.insert("organ.sfz", move text)
+    ms_sfz.read("organ.sfz", files)?
+}
+
+fn reference(bank: ms_sfz.Instrument, dir: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError, ms_synth.Error } {
+    let (p, pages) = ms_synth.prepare_stream(bank, dir, RATE, 64)?
+    offline(mut p, pages, 64, FRAMES, 127)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 2 || (args[0] != "wav" && args[0] != "stress") {
+            std.sys.Stdio.eprintln("usage: streambench wav|stress VSCO-2-CE/Keys/Organ")
+            return 2
+        }
+        let bank = organ(args[1]) ?? { std.sys.Stdio.eprintln("Cannot read the organ sample map."); return 1 }
+        if bank.regions.len() != 64 || !bank.unsupported.is_empty() { std.sys.Stdio.eprintln("Expected 64 organ samples."); return 1 }
+        let samples = reference(bank, args[1]) ?? { std.sys.Stdio.eprintln("Could not read all PCM samples."); return 1 }
+        if args[0] == "wav" {
+            let .Ok(bytes) = try ms_synth.float_wave(samples, RATE) else { return 1 }
+            if (try std.sys.Stdio.write_out(bytes)).is_err() { return 1 }
+        } else {
+            let ok = stress(bank, args[1], 64, samples) ?? { std.sys.Stdio.eprintln("Streaming failed."); return 1 }
+            if !ok { return 1 }
+        }
+        0
+    }
+}
