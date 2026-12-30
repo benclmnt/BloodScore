@@ -16,7 +16,7 @@ tools/version.sh "0.1.$1"
 # Check the fixture identity before any executable can start.
 key=$(cat "$src/tools/update/fixture-public")
 [[ $key =~ ^[0-9a-f]{64}$ ]] || exit 1
-sed -e '/^fn delivery_mode()/d' -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
+sed -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
     pkg/update/identity.blood >identity.tmp
 mv identity.tmp pkg/update/identity.blood
 [[ $(tools/version.sh --public-key) == "$key" ]] || exit 1
