@@ -290,6 +290,12 @@ a sharp’s automatic placement and moving one grace chord. Check both
 clefs and the reopened score. The ordinary run checks the order of
 each run and clearance from the other voice’s ledger lines.
 
+Run `EDITTEST_STAFF_GAP=1 blood test --frozen --dev app/edittest/staff_gap_tests.blood`
+to compare the positions of eight staves before and after lowering a
+note into a gap already at its maximum, with and without a brace.
+The ordinary run checks note clearance and positions with spread
+disabled or a fixed spacer. Repeat the measurements after MSCZ reopen.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose

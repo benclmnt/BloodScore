@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// Four short systems on one page. Only the first upper staff has music.
+// The lower rest sits halfway across the bar, clear of the first beat.
+@derive(Copy, std.Show)
+priv struct SparsePage {
+    spread: bool
+    brace: bool
+    fixed: bool
+}
+
+priv fn SparsePage.open(page: SparsePage) -> bscore.Session needs { std.tasks.Tasks } fails { ms_mscx.Error } {
+    let rest = "<Rest><durationType>whole</durationType></Rest>"
+    let first = "<Chord><durationType>quarter</durationType><Note><pitch>67</pitch><tpc>15</tpc></Note></Chord><Rest><durationType>quarter</durationType></Rest><Rest><durationType>half</durationType></Rest>"
+    let rows = ""
+    for staff in 1..=2 {
+        rows.push("<Staff id='$staff'>")
+        for i in 0..16 {
+            let voice = if i == 0 && staff == 1 { first } else { rest }
+            let line = if staff == 1 && i % 4 == 3 && i < 15 { "<LayoutBreak><subtype>line</subtype></LayoutBreak>" } else { "" }
+            rows.push("<Measure><voice>$voice</voice>$line</Measure>")
+        }
+        rows.push("</Staff>")
+    }
+    let s = ms_mscx.read_mscx("<museScore version='4.70'><Score><Part><Staff id='1'/><Staff id='2'><defaultClef>F</defaultClef></Staff><Instrument/></Part>$rows</Score></museScore>")?
+    s.style.set(.EnableVerticalSpread, .Bool(page.spread))
+    // Limit the unbraced gap too, so both kinds reach their full size.
+    let limit = s.style.sp(.MaxAkkoladeDistance)
+    s.style.set(.MaxStaffSpread, .Sp(limit))
+    if page.brace { s.add_bracket(0, 0, .Brace, 2) }
+    if page.fixed {
+        let id = s.create(.Spacer, 0)
+        s.items[id.index()].sub = ms_score.SpacerType.Fixed.index().to_u16()
+        s.put(id, .Space, .Sp(8.0))
+        s.add(s.measures[0], id)
+    }
+    s.rebuild_timeline()
+    bscore.Session.open(ms_score.Doc.new(move s))
+}
+
+priv fn staff_rows(l: ms_layout.Layout) -> Vec<f64> {
+    let rows: Vec<f64> = []
+    if l.pages.len() != 1 || l.systems.len() != 4 { return [] }
+    for sys in l.systems {
+        for staff in sys.staves {
+            if staff.show { rows.push(sys.y + staff.y) }
+        }
+    }
+    move rows
+}
+
+priv fn gap_error(s: ms_score.Score, l: ms_layout.Layout, original: [f64], pitch: i32, strict: bool) -> str {
+    let rows = staff_rows(l)
+    if rows.len() != 8 { return "expected all eight staves on one page" }
+    let heads = [e for e in l.bars[0].els if e.kind is .Note]
+    if heads.len() != 1 { return "missing upper note" }
+    let tpc = ms_score.pitch_to_tpc(pitch, 0, ms_score.SPELL_SHARPS)
+    let y = 0.5 * ms_score.ClefType.G.line_of(pitch, tpc).to_f64() * s.style.spatium()
+    if !ms_geom.real_eq(heads[0].pos.y, y) { return "head at ${heads[0].pos.y} expected $y" }
+    let bottom = heads[0].pos.y + heads[0].bbox.bottom()
+    let need = bottom + s.style.mm(.MinVerticalDistance) + 0.5 * s.style.mm(.StaffLineWidth)
+    let gap = rows[1] - rows[0]
+    if gap + 0.01 < need { return "only $gap available for $need" }
+    let fits = need <= original[1] - original[0]
+    if fits == (pitch == 24) { return "unexpected initial gap ${original[1] - original[0]} for $need" }
+    if strict && fits {
+        for i in 0..8 {
+            if !ms_geom.real_eq(rows[i], original[i]) { return "staff $i moved by ${rows[i] - original[i]} despite room for $need" }
+        }
+    }
+    ""
+}
+
+test "a note fitting between staves keeps every sparse page row through relayout and reopen" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let strict = std.sys.Env.var("EDITTEST_STAFF_GAP") == .Some("1")
+            let faults: Vec<str> = []
+            for spread in [false, true] {
+                for brace in [false, true] {
+                    for fixed in [false, true] {
+                        let page = SparsePage { spread, brace, fixed }
+                        let session = page.open()?
+                        let original = staff_rows(session.layout)
+                        assert original.len() == 8
+                        if spread && !fixed {
+                            let style: view ms_score.Style = session.e.s().style
+                            let limit = style.mm(.MaxAkkoladeDistance) + 4.0 * style.spatium()
+                            std.test.assert_eq("original gap at its limit $page", ms_geom.real_eq(original[1] - original[0], limit), true)
+                        }
+                        let tick = ms_score.FRACTION_ZERO
+                        let note = session.e.s().top_note(ms_edit.cr_at(session.e.s(), tick, 0))
+                        for pitch in [57i32, 53, 48, 24] {
+                            if fixed && pitch == 24 { continue }
+                            let tpc = ms_score.pitch_to_tpc(pitch, 0, ms_score.SPELL_SHARPS)
+                            session.e.begin("Lower first note")
+                            session.e.set_pitch(note, ms_edit.note_val(session.e.s(), 0, tick, pitch, tpc))
+                            session.e.end()
+                            session.relayout()
+                            let live = gap_error(session.e.s(), session.layout, original, pitch, strict || fixed || !spread)
+                            if !live.is_empty() { faults.push("$page pitch=$pitch live $live") }
+                            let bytes = bscore.saved_project("gap.mscz", session.e.doc)?
+                            let back = bscore.read_document("gap.mscz", move bytes, bscore.OpenParams {})?
+                            let reopened = gap_error(back.scores[0], ms_layout.lay_out(back.scores[0]), original, pitch, strict || fixed || !spread)
+                            if !reopened.is_empty() { faults.push("$page pitch=$pitch reopened $reopened") }
+                        }
+                    }
+                }
+            }
+            let detail = std.text.join(faults, "\n")
+            std.test.assert_eq("staff spacing $detail", detail, "")
+        }
+    }
+}
