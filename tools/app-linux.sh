@@ -14,8 +14,7 @@ case "$target" in
   aarch64-linux-gnu|arm64-linux-gnu) target=aarch64-linux-gnu; machine=b700 ;;
   *) usage ;;
 esac
-version=$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/studio/state.blood)
-[[ -n $version ]]
+version=$(tools/version.sh)
 name=BloodScore-$kind-$version-$target
 mkdir -p out
 work=$(mktemp -d "$ROOT/out/.linux.XXXXXX")
