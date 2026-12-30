@@ -207,6 +207,16 @@ def latin_ligature_blocks(font, cmap, accents):
             earlier[seq[0]].append(seq)
 
 
+def keep_crossbars(rules, forte, unjoined):
+    # Where the next f would break a continuous crossbar, leave the
+    # prefix on its own and let the font draw the whole group of f's.
+    # A complete sign in this face (e.g. Leland's sff) still wins, as
+    # do longer matches such as sffz.
+    for seq in list(rules):
+        if seq[0] != forte and seq[1:] == (forte,) * (len(seq) - 1) and (forte,) * len(seq) in rules:
+            rules.setdefault(seq + (forte,), unjoined)
+
+
 def ligatures(font, cmap, feature='liga'):
     codes = {name: code for code, name in cmap.items()}
     result = {}
@@ -1628,7 +1638,7 @@ def alias_coverage(paths, alias_sources, aliases, engraved):
     return lines + ['    instance_base(index)', '}'] + masks + ['    false', '}']
 
 
-def generate(module, fonts, pack, signed):
+def generate(module, fonts, pack, signed, forte):
     faces = []
     fallback_pairs = []
     fallback_marks = {}
@@ -2052,6 +2062,7 @@ def generate(module, fonts, pack, signed):
                 # 15 selects a two-input ligature despite longer lookahead
                 # (FreeSerif ffi + accent leaves ff before accented i).
                 rules[seq] = len(data) if len(prefix) == 1 else 0x8000 | rules[prefix]
+            keep_crossbars(rules, forte, len(data))
         for seq, row in sorted(rules.items(), key=lambda kv: -len(kv[0])):
             groups[seq[:2]].append((seq[2:], row))
         # Binary search two-codepoint prefixes; try longer continuations first.

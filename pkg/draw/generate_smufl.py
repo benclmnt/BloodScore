@@ -179,4 +179,4 @@ for family, props in defaults.items():
 lines += ['    }', '}', '']
 Path(__file__).with_name('smufl_data.blood').write_text('\n'.join(lines))
 
-text_tables.generate(module, fonts, pack, signed)
+text_tables.generate(module, fonts, pack, signed, next(codepoints(glyphs['dynamicForte'])))
