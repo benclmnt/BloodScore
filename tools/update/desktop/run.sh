@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ $(id -u) != 0 && -f .desktop-rehearsal && -n ${DISPLAY:-} ]]
 unset WAYLAND_DISPLAY XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
-for mode in quit installed restored changed; do
+for mode in quit installed restored changed deferred; do
     home=$(mktemp -d "$PWD/window.XXXXXXXX")
     export HOME="$home" XDG_RUNTIME_DIR="$home" SCENARIO="$mode"
     mkdir -m 700 "$home/apps"
@@ -14,6 +14,24 @@ for mode in quit installed restored changed; do
     settings="$home/.config/bloodscore/updates"
     second=Second.mscz
     timeout 300 "$live/bin/bloodscore" "$home/First.mscz" "$home/Second.mscz"
+    if [[ $mode == deferred ]]; then
+        folders=("$home/apps"/.update-*/)
+        state=${folders[0]%/}
+        [[ ${#folders[@]} == 1 && -s $state/ready && ! -e $state/journal && ! -e $home/result ]]
+        diff -qr BloodScore-studio-0.1.9-x86_64-linux-gnu "$live"
+        diff -qr BloodScore-studio-0.1.10-x86_64-linux-gnu "$state/other"
+        cmp First.mscz "$home/First.mscz"
+        cmp Second.mscz "$home/Second.mscz"
+        mv "$home/feed" "$home/unavailable"
+        # Make the daily check overdue. The staged offer must still take priority.
+        grep -Eq '"daily":true,.*"succeeded":[0-9]+' "$settings/checks-v1"
+        sed -Ei 's/"(attempted|succeeded)":[0-9]+/"\1":1/g' "$settings/checks-v1"
+        grep -Eq '"attempted":1,"succeeded":1,' "$settings/checks-v1"
+        cp "$settings/checks-v1" "$home/before"
+        SCENARIO=offline timeout 300 "$live/bin/bloodscore" "$home/First.mscz" "$home/Second.mscz"
+        cmp "$home/before" "$settings/checks-v1"
+        [[ ! -e $home/extra ]]
+    fi
     if [[ $mode == quit ]]; then
         expected=0.1.9
         [[ $(cat "$home/returned") == latest && ! -e $home/extra && ! -e $settings/accepted-v1 ]]
