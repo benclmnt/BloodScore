@@ -9,15 +9,20 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 desktop=false
-if [[ $# == 1 && $1 == --desktop ]]; then
-    [[ $(uname -s) == MINGW* ]] || exit 1
+tested=
+if [[ ${1:-} == --desktop ]]; then
+    [[ $(uname -s) == MINGW* && $# -le 2 ]] || exit 2
     desktop=true
-    shift
+    if [[ $# == 2 ]]; then
+        [[ -n $2 && ! -e $2 && ! -L $2 ]] || exit 2
+        tested=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+    fi
+    shift "$#"
 fi
 version=$("$root/tools/version.sh")
 if [[ $# != 0 ]]; then
     if [[ $# != 2 || ($1 != --launcher && $1 != --test-launcher) || -e $2 || -L $2 ]]; then
-        echo 'usage: tools/test-update.sh [--desktop | --launcher NEW_OUTPUT | --test-launcher NEW_OUTPUT]' >&2
+        echo 'usage: tools/test-update.sh [--desktop [NEW_DIRECTORY] | --launcher NEW_OUTPUT | --test-launcher NEW_OUTPUT]' >&2
         exit 2
     fi
     output=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
@@ -95,6 +100,8 @@ key=$(./old.exe fixture-key)
 build_launcher "$key"
 cp "$root/pkg/update/identity.blood" update/
 if [[ $(uname -s) == MINGW* ]]; then
+    # PowerShell expands its own variables.
+    # shellcheck disable=SC2016
     pwsh -NoProfile -Command '
         $description = (Get-Item ./launcher.exe).VersionInfo.FileDescription
         if ($description -ne "BloodScore Studio") { throw "Unexpected Open with name: $description" }
@@ -105,4 +112,10 @@ fi
 blood test --frozen update
 if $desktop; then
     bash "$root/tools/test-update-desktop.sh" "$PWD/launcher.exe"
+    # Carry the exact tested bytes across hosts. A second build can differ.
+    if [[ -n $tested ]]; then
+        mkdir "$tested"
+        cp launcher.exe "$tested/"
+        sha256sum launcher.exe | cut -d' ' -f1 >"$tested/launcher.sha256"
+    fi
 fi

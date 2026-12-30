@@ -2,8 +2,14 @@
 # SPDX-License-Identifier: MIT
 # Rehearse offline on macOS with local packages and a throwaway key.
 set -euo pipefail
+tested=
+if [[ ${1:-} == --tested-launcher ]]; then
+  [[ $# -ge 2 && -d $2 ]] || exit 2
+  tested=$2
+  shift 2
+fi
 if [[ $# != 4 && $# != 7 ]]; then
-  echo 'usage: tools/test-update-release.sh UPDATESIGN PACKAGES SHA256SUMS TAG [NEXT_PACKAGES NEXT_SHA256SUMS NEXT_TAG]' >&2
+  echo 'usage: tools/test-update-release.sh [--tested-launcher DIRECTORY] UPDATESIGN PACKAGES SHA256SUMS TAG [NEXT_PACKAGES NEXT_SHA256SUMS NEXT_TAG]' >&2
   exit 2
 fi
 signer=$1
@@ -17,8 +23,19 @@ public=$("$(dirname "$0")/version.sh" --public-key)
 mkdir -m 700 "$work/key"
 (umask 077; for ((i = 0; i < 32; i++)); do printf '\021'; done >"$work/key/seed")
 launcher="$work/launcher.exe"
-"$(dirname "$0")/test-update.sh" --test-launcher "$launcher"
-pin=$(shasum -a 256 "$launcher" | cut -d' ' -f1)
+if [[ -n $tested ]]; then
+  # Never execute an artifact from the build runner on the signing host.
+  for file in launcher.exe launcher.sha256; do
+    [[ -f $tested/$file && ! -L $tested/$file && -s $tested/$file ]] || exit 1
+  done
+  pin=$(cat "$tested/launcher.sha256")
+  [[ $pin =~ ^[0-9a-f]{64}$ ]] || exit 1
+  cp "$tested/launcher.exe" "$launcher"
+  (cd "$work" && echo "$pin  launcher.exe" | shasum -a 256 -c -)
+else
+  "$(dirname "$0")/test-update.sh" --test-launcher "$launcher"
+  pin=$(shasum -a 256 "$launcher" | cut -d' ' -f1)
+fi
 wrong=$(printf '%064d' 0)
 serial=0
 while [[ $# != 0 ]]; do
