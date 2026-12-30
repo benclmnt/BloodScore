@@ -45,8 +45,17 @@ def literal(s: str) -> str:
 
 def signs(preset: str) -> dict[str, int]:
     root = expanded((DATA / f"chords_{preset}.xml").read_text())
-    return {s.attrib["name"]: int(s.attrib["code"], 16) for s in root.findall("font/sym")
-            if "class" not in s.attrib and s.get("code", "").startswith("0x")}
+    result = {}
+    for sym in root.findall("font/sym"):
+        if "class" in sym.attrib:
+            continue
+        code = sym.get("code", "")
+        value = sym.get("value", "")
+        if code.startswith("0x"):
+            result[sym.attrib["name"]] = int(code, 16)
+        elif len(value) == 1:
+            result[sym.attrib["name"]] = ord(value)
+    return result
 
 
 names = sorted(re.findall(r'alias="engraving/styles/([\w.]*chords[\w.]*)"', (SRC / "src/engraving/engraving.qrc").read_text()))
@@ -63,6 +72,16 @@ out += ["        _ => CHORDS_STD", "    }", "}", ""]
 jazz = signs("jazz")
 marks = [literal(chr(jazz[name])) for name in ("b", "natural", "#", "##", "bb")]
 out += [f"pub const JAZZ_CHORD_ACCIDENTALS: [str; {len(marks)}] = [{', '.join(marks)}]", ""]
+# Match both the name and the requested character. In Standard a sharp is
+# the same character on a root and in a modifier, but Jazz distinguishes them.
+out += ["/// The same sign in the Jazz list, if the two lists use different characters.",
+        "fn chord_alternative(name: str, requested: str) -> ChordAlternative {", "    match name {"]
+for name, code in signs("std").items():
+    if name in jazz and jazz[name] != code:
+        # Private codes and the Jazz hyphen are specific to that face.
+        kind = "MuseJazz" if 0xe000 <= jazz[name] <= 0xf8ff or jazz[name] == ord("-") else "Unicode"
+        out.append(f'        {literal(name)} if requested == "\\u{{{code:X}}}" => .{kind}({jazz[name]:#x})')
+out += ["        _ => .None", "    }", "}", ""]
 for n in names:
     out += [f"const {n[:-4].upper()}: str = {literal(compact(DATA / n))}", ""]
 (ROOT / "pkg/score/gen_chord_lists.blood").write_text("\n".join(out[:-1]) + "\n")
