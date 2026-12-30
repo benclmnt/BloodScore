@@ -1,12 +1,29 @@
+# shellcheck shell=bash
 # SPDX-License-Identifier: MIT
 # Both desktop runners start from the same inputs and check the original
 # files and the bytes captured after each explicit save before handoff.
+prepare_windows_profile() {
+    # Registering the stable launcher can make it look like a different
+    # default app to the versioned editor. Nobody can answer that native
+    # dialog on CI. Only the unrelated file association question is settled.
+    mkdir "$1/BloodScore"
+    printf '%s\n' '{"asked_default":true}' >"$1/BloodScore/studio.json"
+}
+
+use_windows_profile() {
+    HOME=$(cygpath -m "$1")
+    APPDATA=$(cygpath -w "$1")
+    export HOME APPDATA USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
+}
+
 prepare_projects() {
     local mode=$1 dir=$2
     local second=Second.mscz
     if [[ $mode == tabs ]]; then second="$(dirname "${BASH_SOURCE[0]}")/Import.musicxml"; fi
     cp First.mscz "$second" "$dir/"
     if [[ $mode == saved || $mode == restored ]]; then cp Second.mscz "$dir/original"; fi
+    # The two runners pass these arguments to Studio.
+    # shellcheck disable=SC2034
     projects=("$dir/First.mscz" "$dir/${second##*/}")
 }
 

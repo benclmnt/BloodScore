@@ -18,10 +18,11 @@ case $(uname -s) in
         settings="$profile/.config/bloodscore" ;;
     MINGW*)
         # The original flat ZIP has no selector or signed installation.
+        . "$(dirname "$0")/projects.sh"
+        prepare_windows_profile "$profile"
         baseline=0.1.3/BloodScore
         studio=studio.exe
-        export HOME="$(cygpath -m "$profile")" APPDATA="$(cygpath -w "$profile")"
-        export USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
+        use_windows_profile "$profile"
         settings="$profile/BloodScore" ;;
     *) exit 2 ;;
 esac
@@ -46,7 +47,7 @@ else
 fi
 # One daily notice dismissed with Later, then Skip and View downloads
 # on two manual checks. No inventory, package or range requests.
-for check in 1 2 3; do printf 'latest\n42\n41\n'; done | cmp - "$profile/requests"
+for _ in 1 2 3; do printf 'latest\n42\n41\n'; done | cmp - "$profile/requests"
 printf '%s' 'https://github.com/benclmnt/BloodScore/releases/tag/v0.1.4' | cmp - "$profile/browser"
 grep -Fq '"skipped":{"major":0,"minor":1,"patch":4}' "$settings/updates/checks-v1"
 [[ ! -e $settings/sessions && ! -e $profile/result ]] || exit 1

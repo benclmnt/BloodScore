@@ -4,6 +4,9 @@
 set -euo pipefail
 [[ -f .desktop-rehearsal && $(uname -s) == MINGW* ]] || exit 1
 fixture=$(cd "$(dirname "$0")" && pwd)
+# Hosted Windows desktops use the software Direct3D adapter for the
+# real window. Leave discovery, the native event loop and restart intact.
+export BLOOD_UI_PREFER_WARP=1
 cp "$1" launcher.exe
 for patch in 3 4; do
     bash "$fixture/instrument.sh" "$patch"
@@ -24,12 +27,18 @@ rm 0.1.4/BloodScore/{register,test}-windows.ps1
 for file in bscore.exe studio.exe; do cmp launcher.exe "$base/$file"; done
 # Only Studio and its children see the disposable settings directory.
 run_studio() (
-    HOME=$(cygpath -m "$profile")
-    APPDATA=$(cygpath -w "$profile")
-    export HOME APPDATA SCENARIO="$1"
-    export USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
+    use_windows_profile "$profile"
+    export SCENARIO="$1"
     shift
-    timeout 300 "$live/studio.exe" "$@"
+    echo "Starting desktop $SCENARIO ($# arguments)"
+    timeout 300 "$live/studio.exe" "$@" || {
+        status=$?
+        echo "Desktop $SCENARIO exited with $status" >&2
+        if [[ -f $profile/BloodScore/updates/checks-v1 ]]; then
+            cat "$profile/BloodScore/updates/checks-v1" >&2
+        fi
+        exit "$status"
+    }
 )
 
 # shellcheck source=tools/update/desktop/projects.sh
@@ -41,7 +50,7 @@ for mode in tabs saved restored deferred changed; do
     [[ ! -e $live/$new && ! -e $live/.update/transaction/ready ]] || exit 1
     cp -R feed "$profile/"
     prepare_projects "$mode" "$profile"
-    mkdir -p "$profile/BloodScore"
+    prepare_windows_profile "$profile"
     if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
         pwsh -NoProfile -File "$fixture/../open-with.ps1" "$live" before
     fi

@@ -20,9 +20,23 @@ sed -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
     pkg/update/identity.blood >identity.tmp
 mv identity.tmp pkg/update/identity.blood
 [[ $(tools/version.sh --public-key) == "$key" ]] || exit 1
+# Interpolations in the generated entry point belong to Blood.
+# shellcheck disable=SC2016
 sed -e '/^pub fn main() -> u8 {/a\
     let fixture = provide { std.sys.SystemEnv } { update.desktop_fixture() ?? return 1 }
 '   -e 's/update.DesktopNetwork }/update.DesktopNetwork(fixture) }/' \
+    -e '/let argv = std.os.args()/a\
+        std.sys.Stdio.eprintln("desktop entry ${update.VERSION} (${argv.len()} arguments)")
+'   -e '/let host = update_host(args, life)/a\
+    std.sys.Stdio.eprintln("desktop worker ${host.is_some()}")
+'   -e '/mark(args.trace, began, "fonts registered")/a\
+    std.sys.Stdio.eprintln("desktop fonts registered")
+'   -e '/r.with_window(.Main) { mut w => up = g.keep_up/i\
+        if !r.is_open(.Main) { std.sys.Stdio.eprintln("desktop window did not open"); return 1 }\
+        if !g.started { std.sys.Stdio.eprintln("desktop window opened") }
+'   -e '/r.with_window(.Main) { mut w => up = g.keep_up/a\
+        if up.fitted { std.sys.Stdio.eprintln("desktop fitted ${g.app.docs.len()} documents") }
+' \
     -e '/let restored = g.app.restore_startup/i\
         if !launch.rolled_back() \&\& std.sys.Env.var("SCENARIO") == .Some("changed") \&\& !change_project() { return 1 }
 '   -e '/if !life.accept(launch)/i\
