@@ -30,7 +30,7 @@ fn Editor.move_music(mut e: Editor, name: str, effect: Effect, edit: (mut Editor
     }) { e =>
         let after = inventory(e.doc)
         let targets = [i for i in e.view.sel.staff..e.view.sel.staff_end]
-        if !has_all(before, after, e.shown_as(), sources, targets) || shown.changes_levels(e.s(), had, targets, levels, ms_midi.playback_dynamics(e.s())) { return false }
+        if !has_all(before, after, e.shown_as(), sources, targets) || shown.changes_levels(e.s(), had, levels, ms_midi.playback_dynamics(e.s())) { return false }
         // What the edit chose by itself has to be free, and stays as it was but for the music that comes.
         if !c.others_keep(before, after, e.shown_as(), followed) || !whole && !c.others_keep(before, after, 0, in_score) { return false }
         if whole {
@@ -59,7 +59,61 @@ fn Editor.finish_revoice(mut e: Editor, move trial: MoveTrial, merged: bool, edi
     let (from, to) = e.bars_around()
     let fold = merged && e.view.sel.staff_end == e.view.sel.staff + 1
     let before = e.on_staves(from, to, fold)
-    e.keep_move(move trial, edit) { e => all_stay(before, e.on_staves(from, to, fold), merged) }
+    // Assigning a marking by itself deliberately changes its scope.
+    let moving = merged || e.view.sel.items.any { id => e.s().kind(id) is .Note }
+    let levels = ms_midi.playback_dynamics(e.s())
+    let notes = if moving && levels.has_marks() { e.voice_levels(merged && !fold) } else { [] }
+    e.keep_move(move trial, edit) { e =>
+        all_stay(before, e.on_staves(from, to, fold), merged) && (notes.is_empty() || kept_levels(e.s(), notes, merged, levels, ms_midi.playback_dynamics(e.s())))
+    }
+}
+
+/// A single head may move without the rest of its chord. A shared
+/// unison after a merge must sound like both voices that supplied it.
+@derive(Copy)
+priv struct VoiceLevel {
+    chord: Attack
+    head: ms_score.ItemId
+    pitch: i32
+    copy: Option<u64> = .None
+}
+
+priv fn Editor.voice_levels(e: Editor, copying: bool) -> Vec<VoiceLevel> {
+    let r = e.view.sel
+    let sources = if copying { e.implode_sources() } else { [] }
+    let out: Vec<VoiceLevel> = []
+    for a in attacks(e.s()) {
+        let copy: Option<u64> = .None
+        if a.tick >= r.from && a.tick < r.to {
+            for i in 0..sources.len() { if sources[i] == a.track { copy = .Some(r.first_track() + i) } }
+        }
+        for n in notes_of(e.s(), cr_at(e.s(), a.tick, a.track)) {
+            out.push(VoiceLevel { chord: a, head: n, pitch: e.s().note(n).pitch, copy })
+        }
+    }
+    out
+}
+
+priv fn kept_levels(s: ms_score.Score, notes: [VoiceLevel], merged: bool, before: ms_midi.PlaybackDynamics, after: ms_midi.PlaybackDynamics) -> bool {
+    for note in notes {
+        let a = note.chord
+        // A voice change keeps the head, even when a part displays
+        // the source voice in a different slot. Implode may instead
+        // consolidate several unisons into the first voice.
+        let target = a.track
+        if merged {
+            let cr = cr_at(s, a.tick, a.track)
+            let stayed = cr.ok() && s.kind(cr) is .Chord && notes_of(s, cr).any({ n => s.note(n).pitch == note.pitch })
+            if !stayed { target -= target % ms_score.VOICES }
+        } else {
+            let owner = s.parent(note.head)
+            if !owner.ok() { return false }
+            target = s.track(owner)
+        }
+        if !before.same_sound(after, s, a.track, target, a.tick, a.end) { return false }
+        if note.copy is .Some(t) && t != target && !before.same_sound(after, s, a.track, t, a.tick, a.end) { return false }
+    }
+    true
 }
 
 /// The measures of what is selected, with one more on either side.
@@ -259,14 +313,14 @@ priv fn Content.anywhere(r: Content) -> Content { Content { score: 0, at: r.at, 
 
 /// A chord on a track, or where one was.
 @derive(Copy, Eq)
-struct Attack { track: u64, tick: ms_score.Fraction }
+struct Attack { track: u64, tick: ms_score.Fraction, end: ms_score.Fraction }
 
 /// The chords of all voices, in time.
 priv fn attacks(s: ms_score.Score) -> Vec<Attack> {
     let out: Vec<Attack> = []
     let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
     while seg.ok() {
-        for t in 0..s.ntracks() { if s.el(seg, t).ok() && s.kind(s.el(seg, t)) is .Chord { out.push(Attack { track: t, tick: s.tick(seg) }) } }
+        for t in 0..s.ntracks() { if s.el(seg, t).ok() && s.kind(s.el(seg, t)) is .Chord { out.push(Attack { track: t, tick: s.tick(seg), end: end_tick(s, s.el(seg, t)) }) } }
         seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
     }
     out
@@ -275,7 +329,7 @@ priv fn attacks(s: ms_score.Score) -> Vec<Attack> {
 /// The track that a chord comes from, if `had` are the chords before the edit. An exchange takes each voice to the other; Explode
 /// has a route for each voice, and leaves what a staff had before the music comes there.
 priv fn Contract.origin(c: Contract, a: Attack, had: Set<(u64, i32)>) -> u64 {
-    if a.tick < c.from || a.tick >= c.to { return a.track }
+    if a.tick < c.from || a.tick >= c.to || !(c.effect is .Explode) && (a.track < c.first_track || a.track >= c.end_track) { return a.track }
     if c.effect is .Explode {
         for (src, dst) in c.spread.routes {
             if dst.to_u64() == a.track && had.contains((src.to_u64(), a.tick.ticks())) { return src.to_u64() }
@@ -286,13 +340,10 @@ priv fn Contract.origin(c: Contract, a: Attack, had: Set<(u64, i32)>) -> u64 {
     voice_track(a.track.to_u16(), c.effect).to_u64()
 }
 
-/// Whether a chord plays at another level than where it comes from. A later dynamic can set the level of a crescendo before the
-/// edit, just as an earlier one can still be sounding afterwards, so all chords of these staves are compared.
-priv fn Contract.changes_levels(c: Contract, s: ms_score.Score, had: Set<(u64, i32)>, staves: Vec<u64>, before: ms_midi.PlaybackDynamics, after: ms_midi.PlaybackDynamics) -> bool {
-    // An exchange keeps the instruments. Their expression controllers
-    // can change even if every individual voice keeps its own curve.
-    if c.effect is .Exchange && before.expression != after.expression { return true }
-    attacks(s).any { a => staves.contains(a.track / ms_score.VOICES) && !before.same_at(after, c.origin(a, had), a.track, a.tick.ticks()) }
+/// A later mark can set the target of an earlier hairpin. An unselected
+/// staff can share a controller with the destination. Check every chord.
+priv fn Contract.changes_levels(c: Contract, s: ms_score.Score, had: Set<(u64, i32)>, before: ms_midi.PlaybackDynamics, after: ms_midi.PlaybackDynamics) -> bool {
+    attacks(s).any { a => !before.same_sound(after, s, c.origin(a, had), a.track, a.tick, a.end) }
 }
 
 /// Explode takes music away from the dynamics before it. Where it would play at another level on its new staff, the one that was in
@@ -308,7 +359,7 @@ priv fn Editor.restate_levels(mut e: Editor, c: Contract, had: Set<(u64, i32)>, 
         for a in now {
             if a.track != track || a.tick < c.from || a.tick >= c.to { continue }
             let from = c.origin(a, had)
-            if before.same_at(moved, from, track, a.tick.ticks()) { continue }
+            if before.same_sound(moved, e.s(), from, track, a.tick, a.end) { continue }
             if before.mark(from, a.tick.ticks()) is .Some(mark) {
                 e.restate(a, mark, now)
                 marked.push(track / ms_score.VOICES)
@@ -322,7 +373,7 @@ priv fn Editor.restate_levels(mut e: Editor, c: Contract, had: Set<(u64, i32)>, 
     for a in now {
         if a.tick < c.to || !staves.contains(a.track / ms_score.VOICES) || done.contains(a.track) { continue }
         // Only what the marks above changed; anything else is a reason to refuse.
-        if !before.same_at(moved, a.track, a.track, a.tick.ticks()) || before.same_at(after, a.track, a.track, a.tick.ticks()) { continue }
+        if !before.same_sound(moved, e.s(), a.track, a.track, a.tick, a.end) || before.same_sound(after, e.s(), a.track, a.track, a.tick, a.end) { continue }
         done.push(a.track)
         if before.mark(a.track, a.tick.ticks()) is .Some(mark) { e.restate(a, mark, now) }
     }
