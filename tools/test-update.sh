@@ -53,13 +53,19 @@ if [[ ${1:-} == --manual ]]; then
     bash "$root/tools/update/desktop/manual.sh" "$version"
     exit
 fi
+# All roles in a disposable program read the same compiled identity.
+fixture_identity() {
+    local key
+    key=$(cat "$root/tools/update/fixture-public")
+    [[ $key =~ ^[0-9a-f]{64}$ ]] || exit 1
+    sed -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
+        -e "s/^pub const VERSION: .*/pub const VERSION: str = \"$1\"/" \
+        "$root/pkg/update/identity.blood" >update/identity.blood
+}
 # Build a standalone launcher for an offline ZIP rehearsal on this host.
 # The public key is fixed at build time. No signing seed enters this tree.
 build_launcher() {
-    # Only the disposable launcher substitutes a test public key.
-    if [[ -n ${1:-} ]]; then
-        sed "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$1\"/" "$root/pkg/update/identity.blood" >update/identity.blood
-    fi
+    if [[ ${1:-} == fixture ]]; then fixture_identity "$version"; fi
     cp "$root/tools/update/console.blood" update/main.blood
     if [[ $(uname -s) == MINGW* ]]; then
         # Blood derives the FileDescription shown by Explorer from the build name.
@@ -77,9 +83,7 @@ if [[ $# != 0 ]]; then
     if [[ $1 == --launcher ]]; then
         build_launcher
     else
-        fixture=$(cat "$root/tools/update/fixture-public")
-        [[ $fixture =~ ^[0-9a-f]{64}$ ]] || exit 1
-        build_launcher "$fixture"
+        build_launcher fixture
     fi
     cp -n launcher.exe "$output"
     exit
@@ -117,14 +121,13 @@ cp "$root/tools/update/launch.blood" update/launch_tests.blood
 cp "$root/tools/update/probe.blood" update/
 cp "$root/tools/update/helper.blood" update/main.blood
 build_probe() {
-    printf 'namespace update\nconst BUILD_PATCH: u32 = %s\n' "$2" >update/version.blood
+    fixture_identity "$2"
     blood build --dev --frozen update.main -o "$1.exe"
+    [[ $(./"$1.exe" fixture-identity) == "$2 $(cat "$root/tools/update/fixture-public")" ]] || exit 1
 }
-build_probe old 9
-build_probe new 10
-key=$(./old.exe fixture-key)
-[[ $key == "$(cat "$root/tools/update/fixture-public")" ]] || exit 1
-build_launcher "$key"
+build_probe old 0.1.9
+build_probe new 0.1.10
+build_launcher fixture
 cp "$root/pkg/update/identity.blood" update/
 if [[ $(uname -s) == MINGW* ]]; then
     # PowerShell expands its own variables.
