@@ -23,8 +23,15 @@ pub enum WrittenTie {
     Share(ItemId, u64)
 }
 
+/// Ties and lengths refer to the same original divisions. Resolve both
+/// before cutting a tie can turn one source into two.
+pub struct WrittenTieChanges {
+    pub ties: Vec<WrittenTie> = []
+    pub releases: Vec<WrittenRelease> = []
+}
+
 pub struct TieRevision {
-    pub views: Vec<Vec<WrittenTie>>
+    pub views: Vec<WrittenTieChanges>
     pub groups: Vec<Option<u32>> = []
 }
 
@@ -83,7 +90,7 @@ priv fn TieRevision.keep_attack(mut plan: TieRevision, d: Doc, index: DivisionIn
         let head = index.starts.lookup((i, track, at)) ?? fail why
         let id = d.scores[i].item(head).link
         if id == 0 {
-            plan.views[i].push(.Share(head, group))
+            plan.views[i].ties.push(.Share(head, group))
             missing = true
         } else {
             if link is .Some(other) && other != id { fail why }
@@ -91,6 +98,25 @@ priv fn TieRevision.keep_attack(mut plan: TieRevision, d: Doc, index: DivisionIn
         }
     }
     if missing { plan.groups.push(link) }
+}
+
+priv fn TieRevision.cut(mut plan: TieRevision, d: Doc, index: DivisionIndex, row: u64, at: Boundary,
+        mut split: Set<SourceNote>, why: TieConflict) fails { TieConflict } {
+    if index.occurrences[row].len() > 1 {
+        if split.insert(at.sound) { plan.keep_attack(d, index, row, boundary(at.sound, FRACTION_ZERO), why)? }
+        plan.keep_attack(d, index, row, at, why)?
+    }
+    for (i, track) in index.occurrences[row] {
+        let s: view Score = d.scores[i]
+        let a = index.ends.lookup((i, track, at)) ?? fail why
+        let b = index.starts.lookup((i, track, at)) ?? fail why
+        if s.sustained_from(b) != .Some(a) { fail why }
+        plan.views[i].ties.push(.Cut(s.note(a).tie_for))
+    }
+}
+
+priv fn TieRevision.new(d: Doc) -> TieRevision {
+    TieRevision { views: [WrittenTieChanges {} for _ in d.scores] }
 }
 
 /// The caller has chosen neighbouring notes of the same pitch and
@@ -117,7 +143,7 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> Ti
         index.include(right)
     }
     index.collect(d, scans, sources)?
-    let plan = TieRevision { views: [[] for _ in d.scores] }
+    let plan = TieRevision.new(d)
     let split: Set<SourceNote> = Set.new()
     for release in changes.keys_view() {
         let (attack, head) = changes.lookup(release) ?? continue
@@ -126,29 +152,18 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> Ti
         let right = index.voices.lookup(attack.sound) ?? fail why
         let count = index.occurrences[left].len()
         if count == 0 || count != index.occurrences[right].len() { fail why }
-        let group = plan.groups.len()
-        if count > 1 {
-            if release != attack { plan.groups.push(.None) }
-            else {
-                if split.insert(attack.sound) {
-                    plan.keep_attack(d, index, left, boundary(attack.sound, FRACTION_ZERO), why)?
-                }
-                plan.keep_attack(d, index, right, attack, why)?
-            }
+        if release == attack {
+            plan.cut(d, index, left, attack, mut split, why)?
+            continue
         }
+        let group = plan.groups.len()
+        if count > 1 { plan.groups.push(.None) }
         for (i, track) in index.occurrences[left] {
             let s: view Score = d.scores[i]
             let a = index.ends.lookup((i, track, release)) ?? fail why
             let b = index.starts.lookup((i, track, attack)) ?? fail why
-            let old = s.note(a).tie_for
-            let back = s.note(b).tie_back
-            if release == attack {
-                if !old.ok() || old != back || s.sustained_from(b) != .Some(a) { fail why }
-                plan.views[i].push(.Cut(old))
-            } else {
-                if old.ok() || back.ok() || !s.consecutive_heads(a, b) { fail why }
-                plan.views[i].push(.Join(a, b, if count > 1 { .Some(group) } else { .None }))
-            }
+            if s.note(a).tie_for.ok() || s.note(b).tie_back.ok() || !s.consecutive_heads(a, b) { fail why }
+            plan.views[i].ties.push(.Join(a, b, if count > 1 { .Some(group) } else { .None }))
         }
     }
     move plan
@@ -227,8 +242,9 @@ pub struct ReleaseConflict { pub chord: ItemId }
 
 /// Resolve the end of a sound in every voice, even a voice linked only
 /// at its attack. A chord cannot move the release of an extra note.
-pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> Vec<Vec<WrittenRelease>> fails { ReleaseConflict } {
-    if requested.is_empty() { return [] }
+pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieRevision fails { ReleaseConflict } {
+    let plan = TieRevision.new(d)
+    if requested.is_empty() { return move plan }
     let scans: Vec<NoteTable> = []
     let sources = d.note_sources(d.voice_map(), mut scans)
     let index = DivisionIndex {}
@@ -264,16 +280,22 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> Vec<
     index.collect(d, scans, sources) catch {
         _ => fail ReleaseConflict { chord: requested[0].chord(src) }
     }
-    let views: Vec<Vec<WrittenRelease>> = [[] for _ in d.scores]
+    let split: Set<SourceNote> = Set.new()
     let rows: Map<(u64, ItemId), u64> = Map.new()
     for end in changes.keys_view() {
         let edit = changes.lookup(end) ?? continue
         let why = ReleaseConflict { chord: edit.owner }
         let row = index.voices.lookup(end.sound) ?? fail why
+        let cut = edit.by < FRACTION_ZERO && index.starts.contains((from, src.track(edit.owner), end))
+        if cut {
+            plan.cut(d, index, row, end, mut split, TieConflict { score: from, head: src.first_child(edit.owner) }) catch {
+                _ => fail why
+            }
+        }
         for (i, track) in index.occurrences[row] {
             let s: view Score = d.scores[i]
             let head = index.ends.lookup((i, track, end)) ?? fail why
-            if s.note(head).tie_for.ok() { fail why }
+            if !cut && s.note(head).tie_for.ok() { fail why }
             let chord = s.parent(head)
             let length = s.actual_ticks(chord)
             let changed = if edit.carry.is_some() { edit.by } else { length.checked_add(edit.by) ?? fail why }
@@ -282,33 +304,33 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> Vec<
             let value = Duration.exact(time) ?? fail why
             let key = (i, chord)
             let at = rows.lookup(key) ?? {
-                let row = views[i].len()
+                let row = plan.views[i].releases.len()
                 rows.insert(key, row)
                 let extra = if edit.carry.is_some() { time } else { time.sub(s.chord_rest(chord).ticks) }
                 let space = if extra > FRACTION_ZERO { s.rest_space(chord, extra) ?? fail why } else { RestSpace {} }
-                views[i].push(WrittenRelease { chord, value, owner: edit.owner, space: move space })
+                plan.views[i].releases.push(WrittenRelease { chord, value, owner: edit.owner, space: move space })
                 row
             }
-            if views[i][at].value.fraction() != time || views[i][at].owner != edit.owner { fail why }
-            if edit.carry is .Some(source) { views[i][at].continuations.push((source, head)) }
-            else { views[i][at].heads += 1 }
+            if plan.views[i].releases[at].value.fraction() != time || plan.views[i].releases[at].owner != edit.owner { fail why }
+            if edit.carry is .Some(source) { plan.views[i].releases[at].continuations.push((source, head)) }
+            else { plan.views[i].releases[at].heads += 1 }
         }
     }
-    for i in 0..views.len() {
+    for i in 0..plan.views.len() {
         if !d.is_used(i) { continue }
         let s: view Score = d.scores[i]
-        for change in views[i] {
+        for change in plan.views[i].releases {
             if change.heads != 0 && (!change.continuations.is_empty() || change.heads != s.chord_rest(change.chord).notes.to_u64()) {
                 fail ReleaseConflict { chord: change.owner }
             }
         }
-        if !views[i].any({ x => !x.space.rests.is_empty() }) { continue }
+        if !plan.views[i].releases.any({ x => !x.space.rests.is_empty() }) { continue }
         let anchors = s.rhythm_anchors()
-        for change in views[i] {
+        for change in plan.views[i].releases {
             for r in change.space.rests {
                 if anchors.keeps_rest(s, r) { fail ReleaseConflict { chord: change.owner } }
             }
         }
     }
-    move views
+    move plan
 }
