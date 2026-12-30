@@ -478,17 +478,73 @@ fn Engraver.right_of(en: Engraver, s: ms_score.Score, l: Layout, sys: System, id
     .None
 }
 
-/// Left edge of a syllable's box, from the left of the system.
-fn left_of(s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> Option<f64> {
+/// One end of a hyphen, in system coordinates.
+@derive(Copy)
+priv struct WordEnd { bar: u64, at: u64, x: f64 }
+
+priv fn word_end(l: Layout, n: u64, at: u64) -> WordEnd {
+    let b = l.bars[n]
+    let e = b.els[b.syllables[at].el]
+    WordEnd { bar: n, at, x: b.x + b.segs[e.seg].x + e.pos.x }
+}
+
+priv fn next_word(s: ms_score.Score, l: Layout, sys: System, id: ms_score.ItemId) -> Option<WordEnd> {
     let (first, last) = sys.bars_with(s, l, id)
     for n in first..last {
-        let bar = l.bars[n]
-        for y in bar.syllables {
-            let e = bar.els[y.el]
-            if e.item == id { return .Some(bar.x + bar.segs[e.seg].x + e.pos.x + e.bbox.x) }
+        let b = l.bars[n]
+        for i in 0..b.syllables.len() {
+            if b.els[b.syllables[i].el].item == id { return .Some(word_end(l, n, i)) }
         }
     }
     .None
+}
+
+priv fn WordEnd.box(w: WordEnd, l: Layout) -> ms_geom.Rect {
+    let b = l.bars[w.bar]
+    b.els[b.syllables[w.at].el].bbox.translated(ms_geom.Point.new(w.x, 0.0))
+}
+
+priv fn WordEnd.ink(w: WordEnd, l: Layout, y: f64, width: f64, mut run: Vec<ms_draw.PositionedGlyph>) -> Option<(f64, f64)> {
+    let b = l.bars[w.bar]
+    let syllable = b.syllables[w.at]
+    let e = b.els[syllable.el]
+    let .Text(k) = e.ink else { return .None }
+    let text = b.texts[k]
+    if !e.is(EL_VISIBLE) || text.lines.len() != 1 || !text.frame.is_empty() { return .None }
+    let line = text.lines[0]
+    let left = std.f64.MAX
+    let right = -std.f64.MAX
+    for part in line.parts {
+        let height = y - syllable.offset_y - line.y - part.pos.y
+        let (a, z) = part.font.metrics().middle_ink(part.text, height, width, mut run) ?? return .None
+        left = left.min(part.pos.x + a)
+        right = right.max(part.pos.x + z)
+    }
+    if left < right { .Some((w.x + left, w.x + right)) } else { .None }
+}
+
+@derive(Copy)
+struct LyricStroke {
+    offset: ms_geom.Point = ms_geom.Point {}
+    more: f64 = 0.0
+    width: f64
+}
+
+/// Only a tight, automatic, single dash has two nearby faces to balance.
+/// Leave the endpoints, note spacing and count to the normal dash layout.
+priv fn LyricsLine.balance(mut line: LyricsLine, l: Layout, a: WordEnd, b: WordEnd, y: f64, stroke: LyricStroke, mut run: Vec<ms_draw.PositionedGlyph>) {
+    if stroke.width <= 0.0 || !stroke.offset.is_null() || stroke.more != 0.0 || line.strokes.len() != 1 { return }
+    let (x, z) = line.strokes[0]
+    if b.box(l).left() - a.box(l).right() - (z - x) > 2.0 * stroke.width { return }
+    let before = a.ink(l, y, stroke.width, mut run) ?? return
+    let after = b.ink(l, y, stroke.width, mut run) ?? return
+    let left = line.x + x - before.1
+    let right = after.0 - line.x - z
+    // A forced dash may have no gap at all. An unfinished word even
+    // points back to itself. Neither supplies two edges to centre between.
+    if left + right < stroke.width || left.max(right) <= 2.0 * left.min(right) { return }
+    let shift = ((right - left) * 0.5).clamp(-stroke.width, stroke.width)
+    line.x += shift
 }
 
 /// Where lines end that go on beyond a measure (`Measure::endingXForOpenEndedLines`).
@@ -503,9 +559,10 @@ fn open_end_x(s: ms_score.Score, sys: System, bar: Bar) -> f64 {
     sys.width - margin
 }
 
-/// Lays out the part of a line that is in this system, at its verse's baseline. None if it has no part in it. The user
-/// moved it by `off` and its end by `more`.
-fn LyricsSpan.line_in(span: LyricsSpan, en: Engraver, s: ms_score.Score, l: Layout, sys: System, off: f64, more: f64) -> Option<LyricsLine> {
+/// Lays out the part of a line in this system at its verse’s baseline.
+fn LyricsSpan.line_in(span: LyricsSpan, en: Engraver, s: ms_score.Score, l: Layout, sys: System, stroke: LyricStroke, mut run: Vec<ms_draw.PositionedGlyph>) -> Option<LyricsLine> {
+    let off = stroke.offset.x
+    let more = stroke.more
     let style = s.style
     let first = sys.first
     while first < sys.last && l.bars[first].frame { first += 1 }
@@ -524,9 +581,10 @@ fn LyricsSpan.line_in(span: LyricsSpan, en: Engraver, s: ms_score.Score, l: Layo
     let open = open_end_x(s, sys, l.bars[last])
     let start_at = ms_score.LyricsDashSystemStart.from_int(style.int(.LyricsDashPosAtStartOfSystem)) ?? .Standard
     let bar = l.bars[span.bar]
-    let from = if begins && span.at != NONE {
-        let e = bar.els[bar.syllables[span.at].el]
-        bar.x + bar.segs[e.seg].x + e.pos.x + e.bbox.right() + style.mm(if span.melisma { .LyricsMelismaPad } else { .LyricsDashPad })
+    let prev: Option<WordEnd> = if begins && span.at != NONE { .Some(word_end(l, span.bar.to_u64(), span.at.to_u64())) } else { .None }
+    let next: Option<WordEnd> = .None
+    let from = if prev is .Some(a) {
+        a.box(l).right() + style.mm(if span.melisma { .LyricsMelismaPad } else { .LyricsDashPad })
     } else {
         let n = if begins { span.bar.to_u64() } else { first }
         if span.melisma || !(start_at is .UnderFirstNote) { first_note_x(s, l, sys, n) } else { l.bars[n].first_music_x() }
@@ -534,7 +592,8 @@ fn LyricsSpan.line_in(span: LyricsSpan, en: Engraver, s: ms_score.Score, l: Layo
     let to = open
     if span.to <= right && !(span.to == right && !span.melisma) {
         if span.next.ok() {
-            to = (left_of(s, l, sys, span.next) ?? open) - style.mm(.LyricsDashPad)
+            next = next_word(s, l, sys, span.next)
+            to = (if next is .Some(b) { b.box(l).left() } else { open }) - style.mm(.LyricsDashPad)
         } else if span.to_jump {
             to = open_end_x(s, sys, if span.end.ok() { l.bars[l.bar_of(s.tick(span.end))] } else { bar })
         } else {
@@ -563,6 +622,9 @@ fn LyricsSpan.line_in(span: LyricsSpan, en: Engraver, s: ms_score.Score, l: Layo
     }
     let line = LyricsLine.dashes(dashes, DashSpan { from, to, nudge_from: off, nudge_to: more, at_system_start: on_first })
     line.x += off
+    if prev is .Some(a) && next is .Some(b) {
+        line.balance(l, a, b, s.offset(span.item).y + span.dash_y, stroke, mut run)
+    }
     // Its outline ends where the user put its end, the dashes know that already.
     line.length += more
     .Some(line)
@@ -605,6 +667,7 @@ struct Seat {
 /// Places the lyrics of a system, with their lines.
 fn Engraver.place_lyrics(en: Engraver, s: ms_score.Score, l: Layout, mut sys: System) {
     let lines: Vec<VerseLine> = []
+    let run: Vec<ms_draw.PositionedGlyph> = []
     for span in l.lyrics {
         let staff = span.track.to_u64() / ms_score.VOICES
         if !sys.staves[staff].show { continue }
@@ -615,7 +678,12 @@ fn Engraver.place_lyrics(en: Engraver, s: ms_score.Score, l: Layout, mut sys: Sy
         let part = if own.ok() { part_from(s, l, own, kind, span.from, sys) } else { ms_score.NO_ITEM }
         let off = if part.ok() { s.get_point(part, .Offset).mul(s.own_offset_unit(own)) } else { ms_geom.Point {} }
         let more = if part.ok() { s.get_point(part, .Offset2).x * s.style.spatium() } else { 0.0 }
-        let line = span.line_in(en, s, l, sys, off.x, more) ?? continue
+        // A partial line gets its width before it is known to be a melisma.
+        let width = s.style.sp(if span.melisma && !partial { .LyricsLineThickness } else { .LyricsDashLineThickness })
+        if own.ok() && s.is_set(own, .LineWidth) { width = s.get_real(own, .LineWidth) }
+        width *= s.spatium(span.item)
+        let stroke = LyricStroke { offset: off, more, width }
+        let line = span.line_in(en, s, l, sys, stroke, mut run) ?? continue
         // LyricsLayout::layoutMelismaLine can collapse a segment at a
         // system break, and dashes may lead nowhere. They still sort with the system's other lines.
         let look = if own.ok() { own } else { span.item }
@@ -640,10 +708,6 @@ fn Engraver.place_lyrics(en: Engraver, s: ms_score.Score, l: Layout, mut sys: Sy
             // One on the other side of the staff has the offset for that side.
             if s.is_above(like) != span.above { like = span.item }
         }
-        // A partial line gets its width before it is known to be a melisma.
-        let width = s.style.sp(if span.melisma && !partial { .LyricsLineThickness } else { .LyricsDashLineThickness })
-        if own.ok() && s.is_set(own, .LineWidth) { width = s.get_real(own, .LineWidth) }
-        width *= s.spatium(span.item)
         let y = off.y + if partial { span.partial_y(s, line.after) } else { s.offset(like).y }
         mark.pos = .{ x: line.x, y: y + if span.melisma { -0.5 * width } else { span.dash_y } }
         mark.ink = .Line(sys.marks.lines.len().to_u32())
