@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// A join removes an attack. A cut introduces one at an existing
+/// division. Both name the boundary, never the length of the head
+/// preceding it, which can be different in each part.
+@derive(Copy, Eq, Hash)
+priv struct Boundary {
+    sound: SourceNote
+    num: i32
+    den: i32
+}
+
+priv fn boundary(sound: SourceNote, offset: Fraction) -> Boundary {
+    let t = offset.reduced()
+    Boundary { sound, num: t.num, den: t.den }
+}
+
+@derive(Copy)
+pub enum WrittenTie {
+    Join(ItemId, ItemId, Option<u64>)
+    Cut(ItemId)
+    Share(ItemId, u64)
+}
+
+pub struct TieRevision {
+    pub views: Vec<Vec<WrittenTie>>
+    pub groups: Vec<Option<u32>> = []
+}
+
+@derive(Copy)
+pub struct TieConflict { pub score: u64, pub head: ItemId }
+
+/// Only index the sounds touched by this command. A written voice
+/// contributes exactly one attack, and may print several divisions.
+priv struct TieIndex {
+    voices: Map<SourceNote, u64> = Map.new()
+    starts: Map<(u64, u64, Boundary), ItemId> = Map.new()
+    ends: Map<(u64, u64, Boundary), ItemId> = Map.new()
+    occurrences: Vec<Vec<(u64, u64)>> = []
+}
+
+priv fn TieIndex.include(mut t: TieIndex, id: SourceNote) {
+    if t.voices.contains(id) { return }
+    t.voices.insert(id, t.occurrences.len())
+    t.occurrences.push([])
+}
+
+priv fn TieIndex.collect(mut t: TieIndex, d: Doc, scans: [NoteTable], sources: NoteSources) fails { TieConflict } {
+    for i in 0..scans.len() {
+        if !d.is_used(i) { continue }
+        let s: view Score = d.scores[i]
+        for k in 1..s.items.len() {
+            let item = s.items[k]
+            if item.kind != .Note || item.flags & REMOVED != 0 { continue }
+            let .Some((id, offset)) = sources.anchor(i, scans[i].anchors[item.data.to_u64()]) else { continue }
+            let .Some(row) = t.voices.lookup(id) else { continue }
+            let head = ItemId.of(k)
+            if item.link != 0 && !sources.consistent(item.link, id) { fail TieConflict { score: i, head } }
+            let track = s.track(head)
+            if offset.is_zero() { t.occurrences[row].push((i, track)) }
+            t.starts.insert((i, track, boundary(id, offset)), head)
+            t.ends.insert((i, track, boundary(id, offset.add(s.actual_ticks(s.parent(head))))), head)
+        }
+    }
+}
+
+/// Cutting a sound removes the evidence that its two halves shared.
+/// A part linked only at the old attack would lose the new one, and
+/// vice versa. Preserve a proven identity at each resulting attack.
+/// Independent file groups must never be combined to do so.
+priv fn TieRevision.keep_attack(mut plan: TieRevision, d: Doc, index: TieIndex, row: u64, at: Boundary, why: TieConflict) fails { TieConflict } {
+    let link: Option<u32> = .None
+    let group = plan.groups.len()
+    let missing = false
+    for (i, track) in index.occurrences[row] {
+        let head = index.starts.lookup((i, track, at)) ?? fail why
+        let id = d.scores[i].item(head).link
+        if id == 0 {
+            plan.views[i].push(.Share(head, group))
+            missing = true
+        } else {
+            if link is .Some(other) && other != id { fail why }
+            link = .Some(id)
+        }
+    }
+    if missing { plan.groups.push(link) }
+}
+
+/// The caller has chosen neighbouring notes of the same pitch and
+/// voice. Other ties (grace notes, jumps and ties across voices) are
+/// lines between independent attacks, outside the duration model.
+pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> TieRevision fails { TieConflict } {
+    let scans: Vec<NoteTable> = []
+    let sources = d.note_sources(d.voice_map(), mut scans)
+    let src: view Score = d.scores[from]
+    let index = TieIndex {}
+    let changes: Map<Boundary, (Boundary, ItemId)> = Map.new()
+    let targets: Map<Boundary, Boundary> = Map.new()
+    for (a, b) in pairs {
+        let why = TieConflict { score: from, head: a }
+        let (left, start) = sources.anchor(from, scans[from].anchors[src.at(a)]) ?? fail why
+        let (right, end) = sources.anchor(from, scans[from].anchors[src.at(b)]) ?? fail why
+        let release = boundary(left, start.add(src.actual_ticks(src.parent(a))))
+        let attack = boundary(right, end)
+        if changes.lookup(release) is .Some(previous) && previous.0 != attack { fail why }
+        if targets.lookup(attack) is .Some(previous) && previous != release { fail why }
+        changes.insert(release, (attack, a))
+        targets.insert(attack, release)
+        index.include(left)
+        index.include(right)
+    }
+    index.collect(d, scans, sources)?
+    let plan = TieRevision { views: [[] for _ in d.scores] }
+    let split: Set<SourceNote> = Set.new()
+    for release in changes.keys_view() {
+        let (attack, head) = changes.lookup(release) ?? continue
+        let why = TieConflict { score: from, head }
+        let left = index.voices.lookup(release.sound) ?? fail why
+        let right = index.voices.lookup(attack.sound) ?? fail why
+        let count = index.occurrences[left].len()
+        if count == 0 || count != index.occurrences[right].len() { fail why }
+        let group = plan.groups.len()
+        if count > 1 {
+            if release != attack { plan.groups.push(.None) }
+            else {
+                if split.insert(attack.sound) {
+                    plan.keep_attack(d, index, left, boundary(attack.sound, FRACTION_ZERO), why)?
+                }
+                plan.keep_attack(d, index, right, attack, why)?
+            }
+        }
+        for (i, track) in index.occurrences[left] {
+            let s: view Score = d.scores[i]
+            let a = index.ends.lookup((i, track, release)) ?? fail why
+            let b = index.starts.lookup((i, track, attack)) ?? fail why
+            let old = s.note(a).tie_for
+            let back = s.note(b).tie_back
+            if release == attack {
+                if !old.ok() || old != back || s.sustained_from(b) != .Some(a) { fail why }
+                plan.views[i].push(.Cut(old))
+            } else {
+                if old.ok() || back.ok() || !s.consecutive_heads(a, b) { fail why }
+                plan.views[i].push(.Join(a, b, if count > 1 { .Some(group) } else { .None }))
+            }
+        }
+    }
+    move plan
+}
