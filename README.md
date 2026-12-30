@@ -28,7 +28,7 @@ Get the latest build from [Releases](https://github.com/benclmnt/BloodScore/rele
 
 **Windows** (x64, preview) — Extract `BloodScore-windows-x64.zip` and open `studio.exe`. If SmartScreen warns that the app is unsigned, click **More info** → **Run anyway**.
 
-**Linux** (x86-64, preview) — Extract `BloodScore-studio-0.1.1-x86_64-linux-gnu.tar.gz` and run `bin/bloodscore`.
+**Linux** (x86-64, preview) — Extract `BloodScore-studio-0.1.2-x86_64-linux-gnu.tar.gz` and run `bin/bloodscore`.
 
 ## Features
 
