@@ -7,7 +7,7 @@ src=$(cd "$(dirname "$0")/../../.." && pwd)
 fixture=$src/tools/update/desktop
 cp "$fixture/drive.blood" app/studio/
 cp "$fixture/release.blood" pkg/update/
-sed "s/^pub const VERSION: str = .*/pub const VERSION: str = \"0.1.$1\"/" "$src/app/bscore/version.blood" >app/bscore/version.blood
+tools/version.sh "0.1.$1"
 sed "s/^pub fn distribution().*/pub fn distribution() -> Option<Distribution> { .Some(Distribution { installed: Version { major: 0, minor: 1, patch: $1 }, key: std.crypto.ed25519_public([17u8; 32]) }) }/" "$src/pkg/update/use.blood" >pkg/update/use.blood
 sed -e 's/provide { Disconnected }/provide { update.Fixture(closed) }/' \
     -e 's/serve(h: UpdateHost, pipe: UpdatePipe) needs { /serve(h: UpdateHost, pipe: UpdatePipe, closed: std.sync.Channel<bool>) needs { std.sys.Env, /' \
