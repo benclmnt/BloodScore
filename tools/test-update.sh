@@ -45,7 +45,14 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
     } }
 }
 BLOOD
-    blood build --frozen update.main -o launcher.exe
+    if [[ $(uname -s) == MINGW* ]]; then
+        # Blood derives the FileDescription shown by Explorer from the build name.
+        blood build --frozen update.main -o "BloodScore Studio.exe"
+        mv "BloodScore Studio.exe" launcher.exe
+        pwsh -NoProfile -File "$root/tools/icon-windows.ps1" "$work/launcher.exe"
+    else
+        blood build --frozen update.main -o launcher.exe
+    fi
 }
 if [[ $# != 0 ]]; then
     build_launcher "$2"
@@ -66,4 +73,12 @@ build_probe new 10
 key=$(./old.exe fixture-key)
 [[ $key =~ ^[0-9a-f]{64}$ ]]
 build_launcher "$key"
+if [[ $(uname -s) == MINGW* ]]; then
+    pwsh -NoProfile -Command '
+        $description = (Get-Item ./launcher.exe).VersionInfo.FileDescription
+        if ($description -ne "BloodScore Studio") { throw "Unexpected Open with name: $description" }
+        $resources = llvm-readobj --coff-resources launcher.exe
+        if (!($resources -match "Type: GROUP_ICON")) { throw "Missing launcher icon" }
+    '
+fi
 blood test --frozen update
