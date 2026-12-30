@@ -197,9 +197,7 @@ fn Editor.read_voice(mut e: Editor, from: u64, to: u64, track: u64, through: boo
         let len = e.s().actual_ticks(cr)
         at = tick.add(len)
         if !(e.s().kind(cr) is .Chord) {
-            // A repeat of a measure becomes a plain rest (`TrackList::read`).
-            let id = if e.s().kind(cr) is .MeasureRepeat { ms_score.NO_ITEM } else { cr }
-            if out.len() > 0 && !apart.contains(cr) { push_rest(mut out, id, len) } else { out.push(Piece { id, len, rest: true }) }
+            if out.len() > 0 && !apart.contains(cr) { push_rest(mut out, cr, len) } else { out.push(Piece { id: cr, len, rest: true }) }
             continue
         }
         if out.len() > 0 && goes_on(e.s(), cr) {
@@ -894,48 +892,54 @@ fn has_meter(s: ms_score.Score, m: ms_score.ItemId) -> bool {
     seg.ok() && !is_empty(s, seg)
 }
 
-/// Rewrites the music from measure `m` on in bars of `sig`, up to the next time signature or section
-/// break, where the meter there was goes on.
-fn Editor.rewrite_from(mut e: Editor, m: ms_score.ItemId, sig: ms_score.Fraction) -> bool {
-    e.settle()
-    let staves = e.s().staves.len()
-    let before = e.meters_at(m)
-    let was = e.s().measure(m).timesig
-    let from = e.s().measure(m).index.to_u64()
-    let section = false
-    let stop = ms_score.NO_ITEM
-    loop {
-        let to = from
-        while to < e.s().measures.len() && e.s().kind(e.s().measures[to]) is .Measure {
-            let x = e.s().measures[to]
-            if x != m && has_meter(e.s(), x) { break }
-            to += 1
-            if e.s().ends_section(x) {
-                section = true
-                break
-            }
+/// Each stretch between frames gets its own closing bar. Hold on to
+/// measure IDs because earlier stretches can change the indices.
+priv struct MeterRewrite {
+    runs: Vec<(ms_score.ItemId, ms_score.ItemId)> = []
+    stop: ms_score.ItemId = ms_score.NO_ITEM
+    section: bool = false
+}
+
+/// Find the whole change before linking or removing signatures. A repeat
+/// after a frame must also protect the music before it.
+priv fn Editor.plan_meter(mut e: Editor, m: ms_score.ItemId) -> Option<MeterRewrite> {
+    let plan = MeterRewrite {}
+    if !m.ok() { return .Some(move plan) }
+    let i = e.s().measure(m).index.to_u64()
+    while i < e.s().measures.len() {
+        let first = e.s().measures[i]
+        let last = first
+        while i < e.s().measures.len() {
+            let x = e.s().measures[i]
+            if !(e.s().kind(x) is .Measure) || x != m && has_meter(e.s(), x) { break }
+            last = x
+            i += 1
+            if e.s().ends_section(x) { plan.section = true; break }
         }
-        stop = if to < e.s().measures.len() { e.s().measures[to] } else { ms_score.NO_ITEM }
-        // A group of repeated measures that only partly gets new lengths is none any more. MuseScore can't open what is left.
-        for x in [e.s().measures[from], stop] {
-            if !x.ok() || !(e.s().kind(x) is .Measure) { continue }
-            let tick = e.s().measure(x).tick
-            for i in 0..staves { if e.repeat_place(x, i) > 1 { e.delete_measure_repeat(tick, i) } }
-        }
-        if !e.rewrite_range(from, to, sig) { return false }
-        if section || !stop.ok() || e.s().kind(stop) is .Measure { break }
-        // Past the frames the next measures follow, unless one ends the section.
-        let i = e.s().measure(stop).index.to_u64()
+        plan.runs.push((first, last))
+        plan.stop = if i < e.s().measures.len() { e.s().measures[i] } else { ms_score.NO_ITEM }
+        if plan.section || !plan.stop.ok() || e.s().kind(plan.stop) is .Measure { break }
         while i < e.s().measures.len() && !(e.s().kind(e.s().measures[i]) is .Measure) {
-            stop = e.s().measures[i]
-            if e.s().ends_section(stop) { section = true }
+            plan.stop = e.s().measures[i]
+            if e.s().ends_section(plan.stop) { plan.section = true }
             i += 1
         }
-        if section || i == e.s().measures.len() || has_meter(e.s(), e.s().measures[i]) { break }
-        from = i
+        if plan.section || i == e.s().measures.len() || has_meter(e.s(), e.s().measures[i]) { break }
     }
-    let next = if stop.ok() { e.s().near_measure(e.s().measure(stop).index.to_i64(), 1) } else { ms_score.NO_ITEM }
-    if next.ok() { e.keep_meters(next, before, was, sig, section) }
+    if !e.can_change_bars(m, plan.runs[plan.runs.len() - 1].1) { return .None }
+    .Some(move plan)
+}
+
+priv fn Editor.rewrite_meter(mut e: Editor, plan: MeterRewrite, sig: ms_score.Fraction) -> bool {
+    if plan.runs.is_empty() { return true }
+    let m = plan.runs[0].0
+    let before = e.meters_at(m)
+    let was = e.s().measure(m).timesig
+    for (first, last) in plan.runs {
+        if !e.rewrite_range(e.s().measure(first).index.to_u64(), e.s().measure(last).index.to_u64() + 1, sig) { return false }
+    }
+    let next = if plan.stop.ok() { e.s().near_measure(e.s().measure(plan.stop).index.to_i64(), 1) } else { ms_score.NO_ITEM }
+    if next.ok() { e.keep_meters(next, before, was, sig, plan.section) }
     true
 }
 
@@ -1010,7 +1014,6 @@ pub fn Editor.add_time_sig(mut e: Editor, m: ms_score.ItemId, staff: u64, ts: ms
         return e.in_score() { mut e => e.add_time_sig(e.s().measure_at(tick), i, ts, local) }
     }
     let tick = e.s().measure(m).tick
-    e.link_meters(tick)
     // The signs changed below may be the last that say so.
     let had_local = e.has_local_meter()
     let sig = ts.clone()
@@ -1021,6 +1024,17 @@ pub fn Editor.add_time_sig(mut e: Editor, m: ms_score.ItemId, staff: u64, ts: ms
     let named = old.ok() && e.s().time_sigs[e.s().at(old)].sig.identical(sig.sig)
     if named && e.s().time_sigs[e.s().at(old)] == sig { return true }
     let same = old.ok() && e.s().time_sigs[e.s().at(old)].sig == sig.sig && e.s().time_sigs[e.s().at(old)].stretch == sig.stretch
+    let bar = e.s().measure(m).to_owned()
+    let pickup = m == e.s().first_measure() && e.s().next_measure(m).ok() && bar.ticks != bar.timesig
+    let from = ms_score.NO_ITEM
+    if !same && !local {
+        if pickup {
+            let next = e.s().next_measure(m)
+            if !has_meter(e.s(), next) { from = next }
+        } else if !bar.timesig.identical(sig.sig) { from = m }
+    }
+    let plan = e.plan_meter(from) ?? return false
+    e.link_meters(tick)
     // Where no measures are written anew, the notes stay but may be grouped otherwise.
     if same || e.s().measure(m).timesig.identical(sig.sig) { for i in on { e.note_meter_beams(m, i) } }
     if same {
@@ -1037,26 +1051,22 @@ pub fn Editor.add_time_sig(mut e: Editor, m: ms_score.ItemId, staff: u64, ts: ms
         }
     } else {
         if local { for i in on { if !e.stretch_rests(m, i, sig.sig) { return false } } } else {
-            let bar = e.s().measure(m).to_owned()
-            let from = m
-            if m == e.s().first_measure() && e.s().next_measure(m).ok() && bar.ticks != bar.timesig {
+            if pickup {
                 // An upbeat keeps its length, and its notes: those in a meter of their staff's own would no longer fill it.
                 for i in 0..e.s().staves.len() { if e.s().time_stretch(i, tick) != ONE && !only_bar_rests(e.s(), m, i) { return false } }
                 let nominal = sig.sig
                 e.edit_bar(m) { mut b => b.timesig = nominal }
-                from = e.s().next_measure(m)
-                if has_meter(e.s(), from) {
+                if !from.ok() {
+                    let next = e.s().next_measure(m)
                     // It may be that of one staff only, while the others went on in the old one.
-                    e.keep_meters(from, e.meters_at(m), bar.timesig, sig.sig, false)
-                    from = ms_score.NO_ITEM
+                    e.keep_meters(next, e.meters_at(m), bar.timesig, sig.sig, false)
                 }
-            } else if bar.timesig.identical(sig.sig) {
-                from = ms_score.NO_ITEM
+            } else if !from.ok() {
                 for i in 0..e.s().staves.len() {
                     if e.s().time_stretch(i, tick) != ONE && !e.stretch_rests(m, i, sig.sig) { return false }
                 }
             }
-            if from.ok() && !e.rewrite_from(from, sig.sig) { return false }
+            if !e.rewrite_meter(plan, sig.sig) { return false }
         }
     }
     let now = e.s().measure_at(tick)
@@ -1173,6 +1183,7 @@ pub fn Editor.remove_time_sig(mut e: Editor, id: ms_score.ItemId) -> bool {
             !x.ok() || e.remove_time_sig(x)
         }
     }
+    let plan = e.plan_meter(m) ?? return false
     e.link_meters(tick)
     for i in 0..e.s().staves.len() {
         let x = start_item(e.s(), m, ms_score.SEG_TIME_SIG, i)
@@ -1182,7 +1193,7 @@ pub fn Editor.remove_time_sig(mut e: Editor, id: ms_score.ItemId) -> bool {
     e.settle()
     let prev = e.s().prev_measure(m)
     let sig = if prev.ok() { e.s().measure(prev).timesig } else { ms_score.Fraction { num: 4, den: 4 } }
-    if !e.rewrite_from(m, sig) { return false }
+    if !e.rewrite_meter(plan, sig) { return false }
     e.settle()
     // Staves whose own meter shows again.
     for i in 0..e.s().staves.len() {
@@ -1223,7 +1234,7 @@ pub fn Editor.split_measure(mut e: Editor, tick: ms_score.Fraction) -> bool {
     let bar = e.s().measure(m).to_owned()
     let first = tick.sub(bar.tick)
     if first.num <= 0 || first >= bar.ticks { return false }
-    for i in 0..e.s().staves.len() { if e.repeat_place(m, i) > 0 { return false } }
+    if !e.can_change_bars(m, m) { return false }
     for t in 0..e.s().ntracks() {
         for cr in voice_crs(e.s(), m, t) {
             let tuplet = e.s().chord_rest(cr).tuplet
@@ -1281,12 +1292,9 @@ priv fn Editor.write_joined(mut e: Editor, first: ms_score.ItemId, last: ms_scor
     }
     let from = e.s().measure(first).index.to_u64()
     let to = e.s().measure(last).index.to_u64() + 1
-    if to <= from { return false }
+    if to <= from || !e.can_change_bars(first, last) { return false }
     let start = e.s().measure(first).tick
-    // Not a frame that follows, which is in no group.
-    let after = e.s().next_measure(last)
     for i in 0..e.s().staves.len() {
-        if e.repeat_place(first, i) > 1 || (e.repeat_place(last, i) > 0 && after.ok() && e.repeat_place(after, i) > 1) { return false }
         for x in e.s().staves[i].types { if x.tick > start && x.tick <= e.s().measure(last).tick { return false } }
     }
     for k in 0..to - from {
