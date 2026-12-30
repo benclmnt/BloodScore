@@ -209,12 +209,15 @@ pub enum ReleaseRequest {
     Resize(ItemId, Duration)
     Rest(ItemId, Duration)
     Continue(ItemId, Duration)
+    /// Written time up to the next attack need not fit one duration.
+    HoldStem(ItemId, Fraction)
+    HoldHead(ItemId, Fraction)
 }
 
 pub fn ReleaseRequest.chord(x: ReleaseRequest, s: Score) -> ItemId {
     match x {
-        .Resize(chord, _) | .Rest(chord, _) => chord
-        .Continue(head, _) => s.parent(head)
+        .Resize(chord, _) | .Rest(chord, _) | .HoldStem(chord, _) => chord
+        .Continue(head, _) | .HoldHead(head, _) => s.parent(head)
     }
 }
 
@@ -222,11 +225,16 @@ pub fn ReleaseRequest.extra(x: ReleaseRequest, s: Score) -> Fraction {
     match x {
         .Resize(chord, value) | .Rest(chord, value) => value.fraction().sub(s.chord_rest(chord).ticks)
         .Continue(_, value) => value.fraction()
+        .HoldStem(_, extra) | .HoldHead(_, extra) => extra
     }
 }
 
 @derive(Copy, Eq)
-pub enum ReleaseMode { Resize, Rest, Continue }
+pub enum ReleaseMode { Resize, Rest, Continue, HoldStem, HoldHead }
+
+pub fn ReleaseMode.whole_stem(mode: ReleaseMode) -> bool { mode is .Resize | .HoldStem }
+
+priv fn ReleaseMode.holds(mode: ReleaseMode) -> bool { mode is .HoldStem | .HoldHead }
 
 /// When two selections overlap, the later one replaces the rests in
 /// the earlier one's path. Keep the approved length instead of stale IDs.
@@ -259,14 +267,14 @@ priv struct ReleaseShift {
 
 /// Keep every bar full. A written fragment may need more than one
 /// value. Never leave an unrepresentable remainder behind.
-priv fn RestSpace.values(space: RestSpace, original: Fraction, time: Fraction) -> Option<Vec<Duration>> {
+priv fn RestSpace.values(space: RestSpace, original: Fraction, time: Fraction, offset: Fraction) -> Option<Vec<Duration>> {
     let values: Vec<Duration> = []
     let start = FRACTION_ZERO
     for i in 0..=space.breaks.len() {
         let end = if i == space.breaks.len() { time } else { original.checked_add(space.breaks[i])? }
         if end == start { continue }
         let length = end.sub(start)
-        let list = split_duration(length, MAX_DOTS)
+        let list = split_stem(length, if i == 0 { offset } else { FRACTION_ZERO })
         for d in list {
             values.push(d)
             start = start.checked_add(d.fraction())?
@@ -282,13 +290,14 @@ priv fn ReleaseShift.write(edit: ReleaseShift, s: Score, chord: ItemId) -> Optio
     if length <= FRACTION_ZERO { return .None }
     let written = s.chord_rest(chord).ticks
     let extra = edit.by.checked_div(length.checked_div(written)?)?
-    let original = if edit.mode is .Continue { FRACTION_ZERO } else { written }
+    let original = if edit.mode is .Continue | .HoldHead { FRACTION_ZERO } else { written }
     let time = original.checked_add(extra)?
     if time <= FRACTION_ZERO { return .None }
     let space = if extra > FRACTION_ZERO { s.rest_space(chord, extra)? } else { RestSpace {} }
     let more: Vec<Duration> = []
-    let first = if space.breaks.is_empty() { Duration.exact(time)? } else {
-        let values = space.values(original, time)?
+    let first = if space.breaks.is_empty() && !edit.mode.holds() { Duration.exact(time)? } else {
+        let offset = if edit.mode.whole_stem() { s.tick(chord).sub(s.measure(s.measure_of(chord)).tick) } else { FRACTION_ZERO }
+        let values = space.values(original, time, offset)?
         more = values.slice(1, values.len())
         values[0]
     }
@@ -318,7 +327,11 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
         if written <= FRACTION_ZERO || length <= FRACTION_ZERO { fail why }
         let by = request.extra(src).checked_div(written.checked_div(length) ?? fail why) ?? fail why
         match request {
-            .Resize(_, _) => notes.push((ReleaseShift { owner: chord, by, mode: .Resize }, src.first_child(chord), src.chord_rest(chord).notes))
+            .Resize(_, _) | .HoldStem(_, _) => {
+                let mode: ReleaseMode = if request is .Resize(_, _) { .Resize } else { .HoldStem }
+                notes.push((ReleaseShift { owner: chord, by, mode }, src.first_child(chord), src.chord_rest(chord).notes))
+            }
+            .HoldHead(n, _) => notes.push((ReleaseShift { owner: chord, by, mode: .HoldHead }, n, 1))
             .Continue(n, _) => notes.push((ReleaseShift { owner: chord, by, mode: .Continue }, n, 1))
             .Rest(_, _) => {
                 let edit = ReleaseShift { owner: chord, by, mode: .Rest }
@@ -356,7 +369,7 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
         if !d.is_used(i) { continue }
         let s: view Score = d.scores[i]
         for change in plan.views[i].releases {
-            if change.mode is .Resize && change.heads.len() != s.chord_rest(change.chord).notes.to_u64() {
+            if change.mode.whole_stem() && change.heads.len() != s.chord_rest(change.chord).notes.to_u64() {
                 fail ReleaseConflict { chord: change.owner }
             }
         }
@@ -400,7 +413,7 @@ priv fn TieRevision.shift_notes(mut plan: TieRevision, d: Doc, from: u64, tracks
         let chord = edit.owner
         let why = ReleaseConflict { chord }
         let link = src.item(chord).link
-        if link != 0 && edit.mode is .Resize { let _ = index.stems.insert(link) }
+        if link != 0 && edit.mode.whole_stem() { let _ = index.stems.insert(link) }
         let length = src.actual_ticks(chord)
         let head = first
         for _ in 0..count {
@@ -433,7 +446,18 @@ priv fn TieRevision.shift_notes(mut plan: TieRevision, d: Doc, from: u64, tracks
         for (i, track) in index.occurrences[row] {
             let s: view Score = d.scores[i]
             let head = index.ends.lookup((i, track, end)) ?? fail why
-            if !cut && s.note(head).tie_for.ok() { fail why }
+            let outgoing = s.note(head).tie_for
+            if !cut && outgoing.ok() {
+                // Extending replaces a selected let-ring sign. A private
+                // sign on another copy is not permission to remove it.
+                let ring = src.note(source).tie_for
+                if !edit.mode.holds() || s.kind(outgoing) != .LaissezVib || !ring.ok() { fail why }
+                if i != from || head != source {
+                    let link = src.item(ring).link
+                    if link == 0 || link != s.item(outgoing).link { fail why }
+                }
+                plan.views[i].ties.push(.Cut(outgoing))
+            }
             let chord = s.parent(head)
             let key = (i, chord)
             let at = rows.lookup(key) ?? {
