@@ -19,7 +19,8 @@ pub struct MarkEdits {
     priv edges: Map<ItemId, MarkEdit> = Map.new()
     priv beats: Vec<ItemId> = []
     priv names: Map<ItemId, Harmony> = Map.new()
-    priv drawings: Map<u32, DiagramChange> = Map.new()
+    priv shapes: Map<ItemId, FretDrawing> = Map.new()
+    priv redraws: Map<u32, DiagramChange> = Map.new()
     priv slots: Map<ItemId, PropVal> = Map.new()
     priv moved: Set<ItemId> = Set.new()
 }
@@ -82,7 +83,10 @@ pub fn MarkEdits.edge(mut edits: MarkEdits, s: Score, parent: ItemId, child: Ite
         if parent.index() >= edits.limit || s.item(parent).link == 0 || s.original(parent) != parent { return false }
         if adding { edits.edges.insert(child, .Attach(parent)) }
     }
-    if existing { edits.edges.insert(child, .Erase(parent)) }
+    if existing {
+        if k is .FretDiagram { edits.reshape(s, child) }
+        edits.edges.insert(child, .Erase(parent))
+    }
     edits.edges.contains(child)
 }
 
@@ -112,6 +116,7 @@ pub fn MarkEdits.owns(edits: MarkEdits, id: ItemId) -> bool {
 
 fn MarkEdits.include_targets(edits: MarkEdits, s: Score, mut targets: EditTargets) {
     for id in edits.slots.keys_view() { targets.include(s, id) }
+    for id in edits.shapes.keys_view() { targets.include(s, id) }
     for id in edits.names.keys_view() { targets.include(s, id) }
     for id in edits.edges.keys_view() {
         if !edits.owns(id) { continue }
@@ -148,6 +153,40 @@ pub struct SymbolTargets {
     pub drawing: Option<DiagramChange>
 }
 
+/// The marks on the strings are one value. Grid style, explicit sizes
+/// and finger numbers belong to each written occurrence.
+pub struct FretDrawing {
+    priv offset: i32
+    priv dots: Vec<FretDot>
+    priv markers: Vec<FretMarker>
+    priv barres: Vec<FretBarre>
+}
+
+priv fn FretDiagram.drawing(f: FretDiagram) -> FretDrawing {
+    FretDrawing { offset: f.fret_offset, dots: f.dots.clone(), markers: f.markers.clone(), barres: f.barres.clone() }
+}
+
+pub fn FretDrawing.place(d: FretDrawing, mut f: FretDiagram) {
+    f.fret_offset = d.offset
+    f.dots = d.dots.clone()
+    f.markers = d.markers.clone()
+    f.barres = d.barres.clone()
+}
+
+priv fn FretDrawing.matches(d: FretDrawing, f: FretDiagram) -> bool {
+    d.offset == f.fret_offset && d.dots == f.dots && d.markers == f.markers && d.barres == f.barres
+}
+
+pub struct DrawingTargets {
+    pub drawing: FretDrawing
+    pub owners: Vec<PropertyOwner> = []
+}
+
+pub fn MarkEdits.reshape(mut edits: MarkEdits, s: Score, id: ItemId) {
+    if id.index() >= edits.limit || s.item(id).link == 0 || edits.shapes.contains(id) { return }
+    edits.shapes.insert(id, s.fret_diagrams[s.at(id)].drawing())
+}
+
 pub struct MarkSetting {
     pub owner: PropertyOwner
     pub pid: Pid
@@ -160,6 +199,7 @@ pub struct MarkRevision {
     pub erase: Vec<PropertyOwner> = []
     pub names: Vec<SymbolTargets> = []
     pub attach: Vec<MarkTargets> = []
+    pub shapes: Vec<DrawingTargets> = []
     pub diagrams: Vec<DiagramPlacement> = []
 }
 
@@ -210,10 +250,8 @@ pub fn MarkEdits.rename(mut edits: MarkEdits, s: Score, id: ItemId) {
 
 /// A redraw belongs to the same recipients as the name. It is not a
 /// second edit to the diagram that can spread independently of the text.
-pub fn MarkEdits.draw(mut edits: MarkEdits, s: Score, id: ItemId, how: DiagramChange) -> bool {
-    if !edits.names.contains(id) { return false }
-    edits.drawings.insert(s.item(id).link, how)
-    true
+pub fn MarkEdits.draw(mut edits: MarkEdits, s: Score, id: ItemId, how: DiagramChange) {
+    if edits.names.contains(id) { edits.redraws.insert(s.item(id).link, how) }
 }
 
 priv fn MarkEdits.reading(edits: MarkEdits, s: Score, id: ItemId) -> Harmony {
@@ -277,6 +315,29 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
             if !d.same_symbol(edits, from, src.child(id, kind), owner.score, there) { fail MarkConflict { owner } }
         }
     }
+    // Inspect the original drawing even on erasure. A click leaves the
+    // player's fingers alone, while removing the diagram would lose them.
+    for id in edits.shapes.keys_view() {
+        let .Some(row) = targets.of(src, id) else { continue }
+        let .Some(before) = edits.shapes.get_view(id) else { continue }
+        let here: view FretDiagram = src.fret_diagrams[src.at(id)]
+        let erase = edits.edges.lookup(id) is .Some(.Erase(_))
+        if !erase && (!src.alive(id) || before.matches(here)) { continue }
+        let change = DrawingTargets { drawing: here.drawing() }
+        for owner in row {
+            if owner.score == from && owner.item == id { continue }
+            let dst: view Score = d.scores[owner.score]
+            let there: view FretDiagram = dst.fret_diagrams[dst.at(owner.item)]
+            if here.strings != there.strings || !before.matches(there) { fail MarkConflict { owner } }
+            if erase {
+                if here.fingering != there.fingering { fail MarkConflict { owner } }
+                continue
+            }
+            if here.is_cut_by(there.strings, there.frets) { fail MarkConflict { owner } }
+            change.owners.push(owner)
+        }
+        if !change.owners.is_empty() { revision.shapes.push(move change) }
+    }
     // A selection can contain the same symbol on two linked staves.
     // Compare both the old and the requested readings before publishing.
     let named: Set<u32> = Set.new()
@@ -294,7 +355,7 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
             }
             name.owners.push(owner)
         }
-        if !name.owners.is_empty() { revision.names.push(SymbolTargets { mark: move name, drawing: edits.drawings.lookup(src.item(id).link) }) }
+        if !name.owners.is_empty() { revision.names.push(SymbolTargets { mark: move name, drawing: edits.redraws.lookup(src.item(id).link) }) }
     }
     revision.beats = d.beat_marks(from, alone, edits.beats, local)
     for id in edits.slots.keys_view() {
