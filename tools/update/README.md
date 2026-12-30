@@ -44,9 +44,25 @@ blood build --frozen updatesign.main -o out/updatesign
 tools/test-update-release.sh out/updatesign packages SHA256SUMS "$tag"
 ```
 
-The rehearsal uses the same public test fixture as the desktop builds and creates a temporary host launcher. Run it separately on the reviewed packages and corresponding checksums from each draft. The desktop rehearsal exercises the 0.1.3 to 0.1.4 switch in a disposable installation. On a Mac this produces a **Mac test executable** under each Windows entry point. Never distribute this ZIP. The test checks that the original packages cannot be signed, seals both installation inventories, verifies the final release with the fixture key, checks that the production key rejects it and stages both archives. It requires the wrong launcher digest to fail at sealing and signing, compares both launcher copies through a second ZIP extractor and checks that a changed inventory fails verification. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+For a release pair, put each draft’s three packages and checksum file in its own directory. Test them together before publishing the second draft.
 
-To repeat the staging check with a signed draft, use a new directory in a private test area.
+```sh
+tools/test-update-release.sh out/updatesign \
+  draft-3 draft-3/SHA256SUMS v0.1.3 \
+  draft-4 draft-4/SHA256SUMS v0.1.4
+```
+
+The rehearsal uses the public test fixture from the desktop builds and creates one temporary host launcher. Both drafts use those same launcher bytes. The second gets a higher test serial. The test rejects the reverse order before writing any installation. It stages the second Windows payload beside the first, interrupts the switch and verifies that both launchers select the previous version again. On macOS it verifies both Linux trees in the positions used for exchange. The separate desktop rehearsal runs the programs in a disposable installation.
+
+On a Mac this produces a **Mac test executable** under each Windows entry point. Never distribute this ZIP. The test checks that the original packages cannot be signed, seals both installation inventories, verifies the final release with the fixture key, checks that the production key rejects it and stages both archives. It requires the wrong launcher digest to fail at sealing and signing, compares both launcher copies through a second ZIP extractor and checks that a changed inventory fails verification. It removes its temporary directory. It never runs the packaged programs, contacts GitHub or publishes anything.
+
+To check the actual signed drafts together, put each complete set of eight files in a separate directory. Use the reviewed public key and a new destination in a private test area. The command reads no signing key. On Linux it also exchanges the staged Linux folders and recovers the previous tree. On Windows it checks only the Windows switch.
+
+```sh
+updatesign upgrade previous final "$public" "$new_directory"
+```
+
+To repeat the staging check with a single signed draft, use a new directory.
 
 ```sh
 updatesign rehearse final final "$public" "$new_directory"

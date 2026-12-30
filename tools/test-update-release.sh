@@ -2,17 +2,14 @@
 # SPDX-License-Identifier: MIT
 # Rehearse offline on macOS with local packages and a throwaway key.
 set -euo pipefail
-if [[ $# != 4 ]]; then
-  echo 'usage: tools/test-update-release.sh UPDATESIGN PACKAGES SHA256SUMS TAG' >&2
+if [[ $# != 4 && $# != 7 ]]; then
+  echo 'usage: tools/test-update-release.sh UPDATESIGN PACKAGES SHA256SUMS TAG [NEXT_PACKAGES NEXT_SHA256SUMS NEXT_TAG]' >&2
   exit 2
 fi
-signer=$1 packages=$2 hashes=$3 tag=$4
+signer=$1
+shift
 work=$(mktemp -d /tmp/update-sign.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
-records="$work/records"
-# These versions and the serial are test inputs only.
-digest=$("$(dirname "$0")/prepare-update.sh" "$signer" "$packages" "$hashes" "$records" "$tag" 1 15.0.0 10.0.0 6.0.0 "Offline signing rehearsal.")
-echo "Original manifest SHA-256 $digest"
 # Use the public [17; 32] fixture already used by both desktop builds.
 key=$(cat "$(dirname "$0")/update/fixture-public")
 public=$("$(dirname "$0")/version.sh" --public-key)
@@ -23,46 +20,69 @@ launcher="$work/launcher.exe"
 "$(dirname "$0")/test-update.sh" --test-launcher "$launcher"
 pin=$(shasum -a 256 "$launcher" | cut -d' ' -f1)
 wrong=$(printf '%064d' 0)
-if "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed" "$pin" 2>"$work/rejection"; then
-  echo 'Signed uncertified packages' >&2
-  exit 1
-fi
-final="$work/final"
-seal=("$signer" seal "$packages" "$records" "$digest" "$key" "$work/key/seed" "$launcher")
-if "${seal[@]}" "$wrong" "$final" 2>"$work/rejection" || [[ -e $final ]]; then
-  echo 'Accepted an unreviewed launcher' >&2
-  exit 1
-fi
-digest=$("${seal[@]}" "$pin" "$final")
-echo "Final manifest SHA-256 $digest"
-packages=$final
-records=$final
-sign=("$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed")
-if "${sign[@]}" "$wrong" 2>"$work/rejection" || [[ -e $records/update-v1.sig ]]; then
-  echo 'Signed a ZIP for the wrong launcher' >&2
-  exit 1
-fi
-"${sign[@]}" "$pin"
-"$signer" verify "$packages" "$records" "$key"
-if "$signer" verify "$packages" "$records" "$public" 2>"$work/rejection"; then
-  echo 'The release key accepted the public fixture signature' >&2
-  exit 1
-fi
-echo 'The pinned release key rejected the disposable signature.'
-"$signer" rehearse "$packages" "$records" "$key" "$work/rehearsal"
-# Check the same ZIP through a second extractor. Never execute the apps.
-mkdir "$work/manual"
-tar -xf "$packages/BloodScore-windows-x64.zip" -C "$work/manual"
-root="$work/manual/BloodScore"
-id=$(cat "$root/current")
-[[ $id =~ ^[0-9a-f]{64}$ && -s $root/.update/$id.install ]] || exit 1
-for name in studio.exe bscore.exe; do
-  cmp "$launcher" "$root/$name"
-  [[ -s $root/$id/$name ]] || exit 1
+serial=0
+while [[ $# != 0 ]]; do
+  packages=$1 hashes=$2 tag=$3
+  shift 3
+  serial=$((serial + 1))
+  dir="$work/$serial"
+  mkdir "$dir"
+  records="$dir/records"
+  # These versions and the serial are test inputs only.
+  digest=$("$(dirname "$0")/prepare-update.sh" "$signer" "$packages" "$hashes" "$records" "$tag" "$serial" 15.0.0 10.0.0 6.0.0 "Offline signing rehearsal.")
+  echo "$tag original manifest SHA-256 $digest"
+  if "$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed" "$pin" 2>"$work/rejection"; then
+    echo 'Signed uncertified packages' >&2
+    exit 1
+  fi
+  final="$dir/final"
+  seal=("$signer" seal "$packages" "$records" "$digest" "$key" "$work/key/seed" "$launcher")
+  if "${seal[@]}" "$wrong" "$final" 2>"$work/rejection" || [[ -e $final ]]; then
+    echo 'Accepted an unreviewed launcher' >&2
+    exit 1
+  fi
+  digest=$("${seal[@]}" "$pin" "$final")
+  echo "Final manifest SHA-256 $digest"
+  packages=$final
+  records=$final
+  sign=("$signer" sign "$packages" "$records" "$digest" "$key" "$work/key/seed")
+  if "${sign[@]}" "$wrong" 2>"$work/rejection" || [[ -e $records/update-v1.sig ]]; then
+    echo 'Signed a ZIP for the wrong launcher' >&2
+    exit 1
+  fi
+  "${sign[@]}" "$pin"
+  "$signer" verify "$packages" "$records" "$key"
+  if "$signer" verify "$packages" "$records" "$public" 2>"$work/rejection"; then
+    echo 'The release key accepted the public fixture signature' >&2
+    exit 1
+  fi
+  echo 'The pinned release key rejected the disposable signature.'
+
+  # Check the same ZIP through a second extractor. Never execute the apps.
+  mkdir "$dir/manual"
+  tar -xf "$packages/BloodScore-windows-x64.zip" -C "$dir/manual"
+  root="$dir/manual/BloodScore"
+  id=$(cat "$root/current")
+  [[ $id =~ ^[0-9a-f]{64}$ && -s $root/.update/$id.install ]] || exit 1
+  for name in studio.exe bscore.exe; do
+    cmp "$launcher" "$root/$name"
+    [[ -s $root/$id/$name ]] || exit 1
+  done
+  for name in test-windows.ps1 register-windows.ps1; do
+    [[ -s $root/$name && ! -e $root/$id/$name ]] || exit 1
+  done
 done
-for name in test-windows.ps1 register-windows.ps1; do
-  [[ -s $root/$name && ! -e $root/$id/$name ]] || exit 1
-done
+
+if [[ $serial == 2 ]]; then
+  # Standalone checks cannot detect an incompatible launcher or serial.
+  if "$signer" upgrade "$work/2/final" "$work/1/final" "$key" "$work/reverse" 2>"$work/rejection" || [[ -e $work/reverse ]]; then
+    echo 'Accepted a downgrade or wrote files before checking release order' >&2
+    exit 1
+  fi
+  "$signer" upgrade "$work/1/final" "$work/2/final" "$key" "$work/rehearsal"
+else
+  "$signer" rehearse "$packages" "$records" "$key" "$work/rehearsal"
+fi
 printf 'x' >> "$records/BloodScore.dmg.inventory"
 if "$signer" verify "$packages" "$records" "$key" 2>"$work/rejection"; then
   echo 'Accepted a changed inventory' >&2
