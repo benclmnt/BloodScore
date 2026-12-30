@@ -69,8 +69,65 @@ struct AttackLevel {
     velocity: u8
 }
 
-priv fn attack_levels(s: ms_score.Score) -> Vec<AttackLevel> fails { ms_midi.Error } {
-    let file = ms_midi.render(s, ms_midi.Options {})?
+// Controllers are sent to every patch of the instrument. An exchange
+// renumbers its voice layers. A cut, in contrast, keeps voice numbers
+// but can drop instruments, so it needs each layer of the retained part.
+@derive(Copy)
+enum ExpressionScope { Instrument, Layer }
+
+@derive(Copy, Eq)
+struct ExpressionLevel {
+    staff: u64
+    slot: u16
+    layer: u16
+    tick: i64
+    value: u8
+}
+
+fn ExpressionLevel.describe(e: ExpressionLevel) -> str {
+    "staff ${e.staff} lane ${e.slot} tick ${e.tick} value ${e.value}"
+}
+
+// A silent voice can send the last change at a tick. Preserve send
+// order until that winner is known, then discard redundant writes.
+// This includes changes under a held note between two attacks.
+fn expression_levels(file: ms_midi.File, scope: ExpressionScope, from: i64 = 0, to: i64 = std.i64.MAX) -> Vec<ExpressionLevel> {
+    let playing: Set<u16> = Set.new()
+    for track in file.tracks {
+        for e in track.events {
+            if e.note_on() && e.origin.to_i64() >= from && e.origin.to_i64() < to { let _ = playing.insert(e.lane) }
+        }
+    }
+    let points: Vec<ExpressionLevel> = []
+    for staff in 0..file.tracks.len() {
+        for e in file.tracks[staff].events {
+            if e.tick >= to { break }
+            if e.kind() != 0xb0 || e.a != 11 || !playing.contains(e.lane) { continue }
+            let slot = file.patches[e.lane.to_u64()].source ?? e.lane
+            let layer = if scope is .Layer { ms_midi.without_staff(file.layers[e.lane.to_u64()]) } else { 0u16 }
+            points.push(ExpressionLevel { staff, slot, layer, tick: std.num.max(from, e.tick), value: e.b })
+        }
+    }
+    points.sort_by { a, b => a.slot.cmp(b.slot).then(a.layer.cmp(b.layer)).then(a.tick.cmp(b.tick)) }
+    let out: Vec<ExpressionLevel> = []
+    let value = ms_synth.NATURAL_EXPRESSION
+    for i in 0..points.len() {
+        let e = points[i]
+        let more = i + 1 < points.len() && e.slot == points[i + 1].slot && e.layer == points[i + 1].layer
+        if more && e.tick == points[i + 1].tick { continue }
+        if e.value != value { out.push(e) }
+        value = if more { e.value } else { ms_synth.NATURAL_EXPRESSION }
+    }
+    out
+}
+
+struct ExchangeLevels {
+    midi: Vec<AttackLevel>
+    soundfont: Vec<AttackLevel>
+    expression: Vec<ExpressionLevel>
+}
+
+priv fn attack_levels(file: ms_midi.File) -> Vec<AttackLevel> {
     let out: Vec<AttackLevel> = []
     for i in 0..file.tracks.len() {
         for e in file.tracks[i].events {
@@ -81,25 +138,47 @@ priv fn attack_levels(s: ms_score.Score) -> Vec<AttackLevel> fails { ms_midi.Err
     out
 }
 
-fn exchange_levels(s: ms_score.Score, rows: [ms_edit.Content], effect: ms_edit.Effect) -> Option<Vec<AttackLevel>> fails { ms_midi.Error } {
+priv fn rendered_levels(s: ms_score.Score) -> ExchangeLevels fails { ms_midi.Error } {
+    let midi = attack_levels(ms_midi.render(s, ms_midi.Options {})?)
+    let (file, _) = ms_midi.render_timed(s, ms_midi.Options { soundfont: true })?
+    ExchangeLevels { midi, soundfont: attack_levels(file), expression: expression_levels(file, .Instrument) }
+}
+
+fn exchange_levels(s: ms_score.Score, rows: [ms_edit.Content], effect: ms_edit.Effect) -> Option<ExchangeLevels> fails { ms_midi.Error } {
     if !(effect is .Exchange) { return .None }
     for r in rows {
         if r.score == 0 && r.assignment is .CurrentVoiceOnly && r.kind is .Dynamic | .Expression | .Hairpin {
-            return .Some(attack_levels(s)?)
+            return .Some(rendered_levels(s)?)
         }
     }
     .None
 }
 
-fn check_levels(expected: Option<Vec<AttackLevel>>, s: ms_score.Score) -> str {
-    let .Some(before) = expected else { return "" }
-    let after = attack_levels(s) ?? return "exchange MIDI render failed"
-    if after.len() != before.len() { return "exchange MIDI attacks ${before.len()} to ${after.len()}" }
+priv fn attack_difference(stream: str, before: [AttackLevel], after: [AttackLevel]) -> str {
+    if after.len() != before.len() { return "exchange $stream attacks ${before.len()} to ${after.len()}" }
     for i in 0..before.len() {
         let a = before[i]
         let b = after[i]
         if a == b { continue }
-        return "exchange MIDI staff ${a.staff} tick ${a.tick} pitch ${a.pitch} velocity ${a.velocity} became staff ${b.staff} tick ${b.tick} pitch ${b.pitch} velocity ${b.velocity}"
+        return "exchange $stream staff ${a.staff} tick ${a.tick} pitch ${a.pitch} velocity ${a.velocity} became staff ${b.staff} tick ${b.tick} pitch ${b.pitch} velocity ${b.velocity}"
+    }
+    ""
+}
+
+fn check_levels(expected: Option<ExchangeLevels>, s: ms_score.Score) -> str {
+    let .Some(before) = expected else { return "" }
+    let after = rendered_levels(s) ?? return "exchange playback render failed"
+    let midi = attack_difference("MIDI", before.midi, after.midi)
+    if !midi.is_empty() { return midi }
+    let synth = attack_difference("SoundFont", before.soundfont, after.soundfont)
+    if !synth.is_empty() { return synth }
+    let a = before.expression
+    let b = after.expression
+    for i in 0..std.num.max(a.len(), b.len()) {
+        if i < a.len() && i < b.len() && a[i] == b[i] { continue }
+        let old = if i < a.len() { a[i].describe() } else { "none" }
+        let new = if i < b.len() { b[i].describe() } else { "none" }
+        return "exchange SoundFont CC11 $old became $new"
     }
     ""
 }
