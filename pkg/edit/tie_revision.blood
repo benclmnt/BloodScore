@@ -59,11 +59,38 @@ fn Editor.toggle_sustains(mut e: Editor, p: ms_score.Playing, changes: [TieActio
 /// Changing later attacks or cutting an outgoing tie needs its own plan.
 fn Editor.resize_values(mut e: Editor, requests: [(ms_score.ItemId, ms_score.Duration)]) -> bool {
     if requests.is_empty() || !e.has_links() || e.alone { return false }
+    let edits: Vec<ms_score.ReleaseRequest> = []
     for (chord, value) in requests {
         if e.s().kind(chord) != .Chord || is_grace(e.s(), chord) { return false }
-        let extra = value.fraction().sub(e.s().chord_rest(chord).ticks)
-        if extra > ms_score.FRACTION_ZERO && (tremolo_of(e.s(), chord).ok() || e.s().rest_space(chord, extra).is_none()) { return false }
         for head in notes_of(e.s(), chord) { if e.s().note(head).tie_for.ok() { return false } }
+        edits.push(.Resize(chord, value))
+    }
+    e.apply_releases(edits)
+}
+
+/// A tie into a rest adds a division at the shared release. Its length
+/// comes from the initiating view, even if another view has only one
+/// head for the whole sound. A later attack is a separate entry edit.
+fn Editor.continue_into_rests(mut e: Editor, notes: [ms_score.ItemId]) -> bool {
+    if !e.has_links() || e.alone { return false }
+    let edits: Vec<ms_score.ReleaseRequest> = []
+    let p = ms_score.Playing.of(e.s())
+    for n in notes {
+        let chord = e.s().parent(n)
+        if is_grace(e.s(), chord) || e.s().note(n).tie_for.ok() || p.leaves(e.s(), chord) { return false }
+        let own = e.s().chord_rest(chord)
+        let value = if e.view.input.active { e.view.input.duration } else { ms_score.Duration.new(own.ty, own.dots.to_i32()) }
+        if !value.is_valid() || value.fraction() <= ms_score.FRACTION_ZERO { return false }
+        edits.push(.Continue(n, value))
+    }
+    e.apply_releases(edits)
+}
+
+priv fn Editor.apply_releases(mut e: Editor, requests: [ms_score.ReleaseRequest]) -> bool {
+    for request in requests {
+        let chord = request.chord(e.s())
+        let extra = request.extra(e.s())
+        if extra > ms_score.FRACTION_ZERO && (tremolo_of(e.s(), chord).ok() || e.s().rest_space(chord, extra).is_none()) { return false }
     }
     let from = e.view.cur
     let views = e.doc.move_releases(from, requests) catch {
@@ -71,7 +98,8 @@ fn Editor.resize_values(mut e: Editor, requests: [(ms_score.ItemId, ms_score.Dur
     }
     e.projected = true
     for s in e.doc.scores { e.doc.last_link = std.num.max(e.doc.last_link, s.last_link()) }
-    let rests = NewStems {}
+    let stems = NewStems {}
+    let made: Vec<ms_score.ItemId> = []
     for i in 0..views.len() {
         if views[i].is_empty() { continue }
         let _ = e.turn_to(i)
@@ -81,8 +109,12 @@ fn Editor.resize_values(mut e: Editor, requests: [(ms_score.ItemId, ms_score.Dur
                 e.change_length(change.chord, change.value.fraction(), true)
             } else {
                 for r in change.space.rests { e.remove(r) }
-                e.set_length(change.chord, change.value)
-                let at = end_tick(e.s(), change.chord)
+                let last = if change.continuations.is_empty() {
+                    e.set_length(change.chord, change.value)
+                    change.chord
+                } else { e.continue_stem(change, from, mut stems, mut made) }
+                if !last.ok() { break }
+                let at = end_tick(e.s(), last)
                 if !change.space.tail.is_zero() {
                     let track = e.s().track(change.chord)
                     let group = e.s().chord_rest(change.chord).tuplet
@@ -92,13 +124,58 @@ fn Editor.resize_values(mut e: Editor, requests: [(ms_score.ItemId, ms_score.Dur
             for k in start..e.s().items.len() {
                 let id = ms_score.ItemId.of(k)
                 if e.s().kind(id) == .Rest && e.alive(id) && !is_gap(e.s(), id) {
-                    e.new_division(mut rests, change.owner.raw, id)
+                    e.new_division(mut stems, change.owner.raw, id)
                 }
             }
         }
+        if e.refusal.is_some() { break }
         e.settle()
         e.settle_strings()
     }
     let _ = e.turn_to(from)
+    if e.refusal.is_none() && !made.is_empty() {
+        made.sort_by { a, b => e.s().track(a).cmp(e.s().track(b)) }
+        let first = e.s().parent(made[0])
+        e.select_tied(first, move made)
+    }
     true
+}
+
+priv fn Editor.continue_stem(mut e: Editor, change: ms_score.WrittenRelease, from: u64, mut stems: NewStems,
+        mut made: Vec<ms_score.ItemId>) -> ms_score.ItemId {
+    let old = change.chord
+    let at = end_tick(e.s(), old)
+    let track = e.s().track(old)
+    let group = e.s().chord_rest(old).tuplet
+    let moved = e.s().chord_rest(old).staff_move
+    let chord = e.new_cr(.Chord, track, change.value, change.value.fraction())
+    e.place(chord, at, group)
+    if moved != 0 { e.edit_cr(chord) { mut c => c.staff_move = moved } }
+    e.new_division(mut stems, change.owner.raw, chord)
+    let first = true
+    for (source, local) in change.continuations {
+        let struck = e.struck_again(track, at, val_of(e.s(), local)) ?? {
+            e.refusal = .Some(.MoveMusic)
+            return ms_score.NO_ITEM
+        }
+        let head = e.new_note(chord, struck.val)
+        if first {
+            first = false
+            e.point_stems([head], struck.stem)
+        }
+        let tie = e.tie(local, head)
+        e.new_member(mut stems, source.raw, head, chord)
+        e.new_member(mut stems, source.raw, tie, chord)
+        if e.view.cur == from && local == source { made.push(head) }
+    }
+    let marks = if e.view.input.active { e.view.input.articulations.clone() } else { marks_to_go_on(e.doc.scores[from], change.owner) }
+    e.articulate(chord, marks)
+    let mark = e.s().after_notes(chord)
+    while mark.ok() {
+        if e.s().kind(mark) == .Articulation {
+            e.new_member(mut stems, change.owner.raw, mark, chord, .Some(e.s().sym(mark)))
+        }
+        mark = e.s().next(mark)
+    }
+    chord
 }

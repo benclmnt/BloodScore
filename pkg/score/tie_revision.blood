@@ -180,6 +180,28 @@ pub fn Score.rest_space(s: Score, chord: ItemId, extra: Fraction) -> Option<Rest
     .Some(move space)
 }
 
+/// A duration button acts on a stem. A tie continues only its chosen
+/// head, leaving other notes on the original stem free to end there.
+@derive(Copy)
+pub enum ReleaseRequest {
+    Resize(ItemId, Duration)
+    Continue(ItemId, Duration)
+}
+
+pub fn ReleaseRequest.chord(x: ReleaseRequest, s: Score) -> ItemId {
+    match x {
+        .Resize(chord, _) => chord
+        .Continue(head, _) => s.parent(head)
+    }
+}
+
+pub fn ReleaseRequest.extra(x: ReleaseRequest, s: Score) -> Fraction {
+    match x {
+        .Resize(chord, value) => value.fraction().sub(s.chord_rest(chord).ticks)
+        .Continue(_, value) => value.fraction()
+    }
+}
+
 /// A new final value changes the release of every sound on that
 /// stem. Each view can keep its own written onset and preceding ties.
 pub struct WrittenRelease {
@@ -188,13 +210,16 @@ pub struct WrittenRelease {
     /// A rest fills the time released by the same source chord.
     pub owner: ItemId
     pub space: RestSpace = RestSpace {}
-    priv heads: u64 = 1
+    /// Each pair identifies the selected head and its local division.
+    pub continuations: Vec<(ItemId, ItemId)> = []
+    priv heads: u64 = 0
 }
 
 @derive(Copy)
 priv struct ReleaseShift {
     owner: ItemId
     by: Fraction
+    carry: Option<ItemId>
 }
 
 @derive(Copy)
@@ -202,38 +227,42 @@ pub struct ReleaseConflict { pub chord: ItemId }
 
 /// Resolve the end of a sound in every voice, even a voice linked only
 /// at its attack. A chord cannot move the release of an extra note.
-pub fn Doc.move_releases(d: Doc, from: u64, requested: [(ItemId, Duration)]) -> Vec<Vec<WrittenRelease>> fails { ReleaseConflict } {
+pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> Vec<Vec<WrittenRelease>> fails { ReleaseConflict } {
     if requested.is_empty() { return [] }
     let scans: Vec<NoteTable> = []
     let sources = d.note_sources(d.voice_map(), mut scans)
     let index = DivisionIndex {}
     let changes: Map<Boundary, ReleaseShift> = Map.new()
     let src: view Score = d.scores[from]
-    for (chord, value) in requested {
+    for request in requested {
+        let chord = request.chord(src)
         let why = ReleaseConflict { chord }
         let link = src.item(chord).link
-        if link != 0 { let _ = index.stems.insert(link) }
+        if link != 0 && request is .Resize(_, _) { let _ = index.stems.insert(link) }
         let length = src.actual_ticks(chord)
         let written = src.chord_rest(chord).ticks
-        let wanted = value.fraction()
-        if wanted <= FRACTION_ZERO || written <= FRACTION_ZERO || length <= FRACTION_ZERO { fail why }
-        let new_length = wanted.checked_div(written.checked_div(length) ?? fail why) ?? fail why
-        let by = new_length.checked_add(length.neg()) ?? fail why
-        let head = src.first_child(chord)
-        for _ in 0..src.chord_rest(chord).notes {
+        if written <= FRACTION_ZERO || length <= FRACTION_ZERO { fail why }
+        let by = request.extra(src).checked_div(written.checked_div(length) ?? fail why) ?? fail why
+        let carry: Option<ItemId> = match request {
+            .Resize(_, _) => .None
+            .Continue(n, _) => .Some(n)
+        }
+        let head = carry ?? src.first_child(chord)
+        let count = if carry.is_some() { 1 } else { src.chord_rest(chord).notes }
+        for _ in 0..count {
             let (id, offset) = sources.anchor(from, scans[from].anchors[src.at(head)]) ?? fail why
             let end = boundary(id, offset.add(length))
             if changes.lookup(end) is .Some(old) {
-                if old.by != by { fail why }
+                if old.by != by || old.carry.is_some() != carry.is_some() { fail why }
             } else {
-                changes.insert(end, ReleaseShift { owner: chord, by })
+                changes.insert(end, ReleaseShift { owner: chord, by, carry })
                 index.include(id)
             }
             head = src.next(head)
         }
     }
     index.collect(d, scans, sources) catch {
-        _ => fail ReleaseConflict { chord: requested[0].0 }
+        _ => fail ReleaseConflict { chord: requested[0].chord(src) }
     }
     let views: Vec<Vec<WrittenRelease>> = [[] for _ in d.scores]
     let rows: Map<(u64, ItemId), u64> = Map.new()
@@ -247,27 +276,29 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [(ItemId, Duration)]) -> 
             if s.note(head).tie_for.ok() { fail why }
             let chord = s.parent(head)
             let length = s.actual_ticks(chord)
-            let changed = length.checked_add(edit.by) ?? fail why
+            let changed = if edit.carry.is_some() { edit.by } else { length.checked_add(edit.by) ?? fail why }
             if changed <= FRACTION_ZERO || length <= FRACTION_ZERO { fail why }
             let time = s.chord_rest(chord).ticks.checked_div(length.checked_div(changed) ?? fail why) ?? fail why
             let value = Duration.exact(time) ?? fail why
             let key = (i, chord)
-            if rows.lookup(key) is .Some(at) {
-                if views[i][at].value.fraction() != time || views[i][at].owner != edit.owner { fail why }
-                views[i][at].heads += 1
-            } else {
-                rows.insert(key, views[i].len())
-                let extra = time.sub(s.chord_rest(chord).ticks)
+            let at = rows.lookup(key) ?? {
+                let row = views[i].len()
+                rows.insert(key, row)
+                let extra = if edit.carry.is_some() { time } else { time.sub(s.chord_rest(chord).ticks) }
                 let space = if extra > FRACTION_ZERO { s.rest_space(chord, extra) ?? fail why } else { RestSpace {} }
                 views[i].push(WrittenRelease { chord, value, owner: edit.owner, space: move space })
+                row
             }
+            if views[i][at].value.fraction() != time || views[i][at].owner != edit.owner { fail why }
+            if edit.carry is .Some(source) { views[i][at].continuations.push((source, head)) }
+            else { views[i][at].heads += 1 }
         }
     }
     for i in 0..views.len() {
         if !d.is_used(i) { continue }
         let s: view Score = d.scores[i]
         for change in views[i] {
-            if change.heads != s.chord_rest(change.chord).notes.to_u64() {
+            if change.heads != 0 && (!change.continuations.is_empty() || change.heads != s.chord_rest(change.chord).notes.to_u64()) {
                 fail ReleaseConflict { chord: change.owner }
             }
         }
