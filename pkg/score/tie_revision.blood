@@ -207,25 +207,34 @@ pub fn Score.rest_space(s: Score, chord: ItemId, extra: Fraction) -> Option<Rest
 @derive(Copy)
 pub enum ReleaseRequest {
     Resize(ItemId, Duration)
+    Rest(ItemId, Duration)
     Continue(ItemId, Duration)
 }
 
 pub fn ReleaseRequest.chord(x: ReleaseRequest, s: Score) -> ItemId {
     match x {
-        .Resize(chord, _) => chord
+        .Resize(chord, _) | .Rest(chord, _) => chord
         .Continue(head, _) => s.parent(head)
     }
 }
 
 pub fn ReleaseRequest.extra(x: ReleaseRequest, s: Score) -> Fraction {
     match x {
-        .Resize(chord, value) => value.fraction().sub(s.chord_rest(chord).ticks)
+        .Resize(chord, value) | .Rest(chord, value) => value.fraction().sub(s.chord_rest(chord).ticks)
         .Continue(_, value) => value.fraction()
     }
 }
 
 @derive(Copy, Eq)
-pub enum ReleaseMode { Resize, Continue }
+pub enum ReleaseMode { Resize, Rest, Continue }
+
+/// When two selections overlap, the later one replaces the rests in
+/// the earlier one's path. Keep the approved length instead of stale IDs.
+pub enum ReleaseRoom {
+    InPlace
+    Take(RestSpace)
+    Respelled(Fraction)
+}
 
 /// A resize includes the existing division in the new length. A tie
 /// adds only new divisions, and may continue a subset of the heads.
@@ -235,7 +244,7 @@ pub struct WrittenRelease {
     pub first: Duration
     pub more: Vec<Duration>
     pub owner: ItemId
-    pub space: RestSpace
+    pub room: ReleaseRoom
     /// Each pair identifies the selected head and its local division.
     pub heads: Vec<(ItemId, ItemId)> = []
     priv by: Fraction
@@ -244,7 +253,6 @@ pub struct WrittenRelease {
 @derive(Copy)
 priv struct ReleaseShift {
     owner: ItemId
-    source: ItemId
     by: Fraction
     mode: ReleaseMode
 }
@@ -274,7 +282,7 @@ priv fn ReleaseShift.write(edit: ReleaseShift, s: Score, chord: ItemId) -> Optio
     if length <= FRACTION_ZERO { return .None }
     let written = s.chord_rest(chord).ticks
     let extra = edit.by.checked_div(length.checked_div(written)?)?
-    let original = if edit.mode is .Resize { written } else { FRACTION_ZERO }
+    let original = if edit.mode is .Continue { FRACTION_ZERO } else { written }
     let time = original.checked_add(extra)?
     if time <= FRACTION_ZERO { return .None }
     let space = if extra > FRACTION_ZERO { s.rest_space(chord, extra)? } else { RestSpace {} }
@@ -284,8 +292,9 @@ priv fn ReleaseShift.write(edit: ReleaseShift, s: Score, chord: ItemId) -> Optio
         more = values.slice(1, values.len())
         values[0]
     }
+    let room: ReleaseRoom = if space.rests.is_empty() { .InPlace } else { .Take(move space) }
     .Some(WrittenRelease { chord, mode: edit.mode, first, more: move more,
-        owner: edit.owner, space: move space, by: edit.by })
+        owner: edit.owner, room: move room, by: edit.by })
 }
 
 @derive(Copy)
@@ -296,48 +305,128 @@ pub struct ReleaseConflict { pub chord: ItemId }
 pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieRevision fails { ReleaseConflict } {
     let plan = TieRevision.new(d)
     if requested.is_empty() { return move plan }
-    let scans: Vec<NoteTable> = []
-    let sources = d.note_sources(d.voice_map(), mut scans)
-    let index = DivisionIndex {}
-    let changes: Map<Boundary, ReleaseShift> = Map.new()
+    let tracks = d.voice_map()
     let src: view Score = d.scores[from]
+    let rests = EditTargets {}
+    let selected: Map<u32, ReleaseShift> = Map.new()
+    let notes: Vec<(ReleaseShift, ItemId, u16)> = []
     for request in requested {
         let chord = request.chord(src)
         let why = ReleaseConflict { chord }
-        let link = src.item(chord).link
-        if link != 0 && request is .Resize(_, _) { let _ = index.stems.insert(link) }
         let length = src.actual_ticks(chord)
         let written = src.chord_rest(chord).ticks
         if written <= FRACTION_ZERO || length <= FRACTION_ZERO { fail why }
         let by = request.extra(src).checked_div(written.checked_div(length) ?? fail why) ?? fail why
-        let (mode, head, count) = match request {
-            .Resize(_, _) => (ReleaseMode.Resize, src.first_child(chord), src.chord_rest(chord).notes)
-            .Continue(n, _) => (ReleaseMode.Continue, n, 1u16)
+        match request {
+            .Resize(_, _) => notes.push((ReleaseShift { owner: chord, by, mode: .Resize }, src.first_child(chord), src.chord_rest(chord).notes))
+            .Continue(n, _) => notes.push((ReleaseShift { owner: chord, by, mode: .Continue }, n, 1))
+            .Rest(_, _) => {
+                let edit = ReleaseShift { owner: chord, by, mode: .Rest }
+                let link = src.item(chord).link
+                if link == 0 {
+                    plan.views[from].releases.push(edit.write(src, chord) ?? fail why)
+                } else if selected.lookup(link) is .Some(old) {
+                    if old.by != by { fail why }
+                } else {
+                    selected.insert(link, edit)
+                    rests.include(src, chord)
+                }
+            }
         }
+    }
+    // Only a file link identifies a shared rest. Its position and span
+    // establish agreement, never membership. An unlinked filler stays local.
+    rests.resolve(d, from, false)
+    for link in selected.keys_view() {
+        let edit = selected.lookup(link) ?? continue
+        let id = edit.owner
+        let why = ReleaseConflict { chord: id }
+        let line = tracks.source(from, src.track(id)) ?? fail why
+        let owners = rests.of(src, id) ?? fail why
+        for owner in owners {
+            let s: view Score = d.scores[owner.score]
+            let r = owner.item
+            let voice = tracks.source(owner.score, s.track(r)) ?? fail why
+            if line.line_track() != voice.line_track() || src.tick(id) != s.tick(r) || src.actual_ticks(id) != s.actual_ticks(r) { fail why }
+            plan.views[owner.score].releases.push(edit.write(s, r) ?? fail why)
+        }
+    }
+    if !notes.is_empty() { plan.shift_notes(d, from, tracks, notes)? }
+    for i in 0..plan.views.len() {
+        if !d.is_used(i) { continue }
+        let s: view Score = d.scores[i]
+        for change in plan.views[i].releases {
+            if change.mode is .Resize && change.heads.len() != s.chord_rest(change.chord).notes.to_u64() {
+                fail ReleaseConflict { chord: change.owner }
+            }
+        }
+        if !plan.views[i].releases.any({ x => x.room is .Take(_) }) { continue }
+        let anchors = s.rhythm_anchors()
+        // A duration button can select a rest and the note that grows
+        // into it. Check the original space, then spell from right to
+        // left so the earlier release takes only the new rest fragments.
+        let changed: Set<ItemId> = Set.new()
+        for x in plan.views[i].releases { if x.mode is .Rest { let _ = changed.insert(x.chord) } }
+        if !changed.is_empty() { plan.views[i].releases.sort_by { a, b => s.tick(b.chord).cmp(s.tick(a.chord)) } }
+        for change in mut plan.views[i].releases {
+            if change.overlap(s, anchors, changed)? is .Some(taken) { change.room = .Respelled(taken) }
+        }
+    }
+    move plan
+}
+
+priv fn WrittenRelease.overlap(change: WrittenRelease, s: Score, anchors: RhythmAnchors,
+        changed: Set<ItemId>) -> Option<Fraction> fails { ReleaseConflict } {
+    let .Take(space) = change.room else { return .None }
+    let overlap = false
+    for r in space.rests {
+        if anchors.keeps_rest(s, r) { fail ReleaseConflict { chord: change.owner } }
+        if changed.contains(r) { overlap = true }
+    }
+    if !overlap { return .None }
+    let taken = space.tail.neg()
+    for r in space.rests { taken = taken.add(s.chord_rest(r).ticks) }
+    .Some(taken)
+}
+
+priv fn TieRevision.shift_notes(mut plan: TieRevision, d: Doc, from: u64, tracks: VoiceMap,
+        notes: [(ReleaseShift, ItemId, u16)]) fails { ReleaseConflict } {
+    let scans: Vec<NoteTable> = []
+    let sources = d.note_sources(tracks, mut scans)
+    let index = DivisionIndex {}
+    let changes: Map<Boundary, (ReleaseShift, ItemId)> = Map.new()
+    let src: view Score = d.scores[from]
+    for (edit, first, count) in notes {
+        let chord = edit.owner
+        let why = ReleaseConflict { chord }
+        let link = src.item(chord).link
+        if link != 0 && edit.mode is .Resize { let _ = index.stems.insert(link) }
+        let length = src.actual_ticks(chord)
+        let head = first
         for _ in 0..count {
             let (id, offset) = sources.anchor(from, scans[from].anchors[src.at(head)]) ?? fail why
             let end = boundary(id, offset.add(length))
-            if changes.lookup(end) is .Some(old) {
-                if old.by != by || old.mode != mode { fail why }
+            if changes.lookup(end) is .Some((old, _)) {
+                if old.by != edit.by || old.mode != edit.mode { fail why }
             } else {
-                changes.insert(end, ReleaseShift { owner: chord, source: head, by, mode })
+                changes.insert(end, (edit, head))
                 index.include(id)
             }
             head = src.next(head)
         }
     }
     index.collect(d, scans, sources) catch {
-        _ => fail ReleaseConflict { chord: requested[0].chord(src) }
+        _ => fail ReleaseConflict { chord: notes[0].0.owner }
     }
     let split: Set<SourceNote> = Set.new()
     let rows: Map<(u64, ItemId), u64> = Map.new()
     for end in changes.keys_view() {
-        let edit = changes.lookup(end) ?? continue
+        let (edit, source) = changes.lookup(end) ?? continue
         let why = ReleaseConflict { chord: edit.owner }
         let row = index.voices.lookup(end.sound) ?? fail why
         let cut = edit.by < FRACTION_ZERO && index.starts.contains((from, src.track(edit.owner), end))
         if cut {
-            plan.cut(d, index, row, end, mut split, TieConflict { score: from, head: edit.source }) catch {
+            plan.cut(d, index, row, end, mut split, TieConflict { score: from, head: source }) catch {
                 _ => fail why
             }
         }
@@ -355,24 +444,7 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
             }
             let change: view WrittenRelease = plan.views[i].releases[at]
             if change.by != edit.by || change.owner != edit.owner || change.mode != edit.mode { fail why }
-            plan.views[i].releases[at].heads.push((edit.source, head))
+            plan.views[i].releases[at].heads.push((source, head))
         }
     }
-    for i in 0..plan.views.len() {
-        if !d.is_used(i) { continue }
-        let s: view Score = d.scores[i]
-        for change in plan.views[i].releases {
-            if change.mode is .Resize && change.heads.len() != s.chord_rest(change.chord).notes.to_u64() {
-                fail ReleaseConflict { chord: change.owner }
-            }
-        }
-        if !plan.views[i].releases.any({ x => !x.space.rests.is_empty() }) { continue }
-        let anchors = s.rhythm_anchors()
-        for change in plan.views[i].releases {
-            for r in change.space.rests {
-                if anchors.keeps_rest(s, r) { fail ReleaseConflict { chord: change.owner } }
-            }
-        }
-    }
-    move plan
 }
