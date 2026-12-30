@@ -6,7 +6,7 @@ set -euo pipefail
 fixture=$(cd "$(dirname "$0")" && pwd)
 cp "$1" launcher.exe
 for patch in 9 10; do
-    bash "$fixture/instrument.sh" "$patch" windows
+    bash "$fixture/instrument.sh" "$patch"
     version=0.1.$patch
     pwsh -NoProfile -File tools/app-windows.ps1 -Reference "$REFERENCE" -Out "$version.zip"
     unzip -q "$version.zip" -d "$version"
@@ -15,12 +15,15 @@ cp "$fixture/windows_tests.blood" pkg/update/desktop_tests.blood
 blood test --frozen pkg/update/desktop_tests.blood --timeout 300
 base=packages/BloodScore
 old=$(cat "$base/current")
-new=$(cat "$base/rehearsal")
+new=$(cat candidate)
+rm 0.1.10/BloodScore/{register,test}-windows.ps1
 [[ $old =~ ^[0-9a-f]{64}$ && $new =~ ^[0-9a-f]{64}$ && $old != "$new" ]]
-for mode in saved restored; do
+for mode in saved restored deferred; do
     profile=$(mktemp -d "$PWD/window.XXXXXXXX")
     live="$profile/Piano Études"
     cp -R "$base" "$live"
+    [[ ! -e $live/$new && ! -e $live/.update/ready ]]
+    cp -R feed "$profile/"
     cp First.mscz Second.mscz "$profile/"
     cp Second.mscz "$profile/original"
     mkdir -p "$profile/BloodScore"
@@ -32,7 +35,17 @@ for mode in saved restored; do
         export HOME="$(cygpath -m "$profile")" APPDATA="$(cygpath -w "$profile")" SCENARIO="$mode"
         export USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
         timeout 300 "$live/studio.exe" "$profile/First.mscz" "$profile/Second.mscz"
+        if [[ $mode == deferred ]]; then
+            [[ -s $live/.update/ready && ! -e $live/.update/journal && ! -e $profile/result ]]
+            [[ $(cat "$live/current") == "$old" ]]
+            cmp Second.mscz "$profile/Second.mscz"
+            mv "$profile/feed" "$profile/unavailable"
+            sleep 2
+            SCENARIO=offline timeout 300 "$live/studio.exe" "$profile/First.mscz" "$profile/Second.mscz"
+            [[ ! -e $profile/extra ]]
+        fi
     )
+    grep -Eq '"daily":true,.*"succeeded":[0-9]+' "$profile/BloodScore/updates/checks-v1"
     # The editor exits before the helper starts the trial. A result is
     # written only after the second editor sees the durable decision.
     timeout 180 bash -c 'until [[ -s $1/result ]]; do sleep 0.25; done' _ "$profile"
@@ -44,9 +57,14 @@ for mode in saved restored; do
     [[ $(cat "$profile/result") == "$mode $expected" && $(cat "$live/current") == "$selected" ]]
     grep -q "^BloodScore 1 $phase " "$live/.update/journal"
     cmp First.mscz "$profile/First.mscz"
-    cmp "$profile/saved" "$profile/Second.mscz"
-    if cmp -s Second.mscz "$profile/saved"; then exit 1; fi
-    for tree in "$old" "$new"; do diff -qr "$base/$tree" "$live/$tree"; done
+    if [[ $mode == deferred ]]; then
+        cmp Second.mscz "$profile/Second.mscz"
+    else
+        cmp "$profile/saved" "$profile/Second.mscz"
+        if cmp -s Second.mscz "$profile/saved"; then exit 1; fi
+    fi
+    diff -qr "$base/$old" "$live/$old"
+    diff -qr 0.1.10/BloodScore "$live/$new"
     for file in bscore.exe studio.exe register-windows.ps1; do cmp "$base/$file" "$live/$file"; done
     "$live/bscore.exe" --version | grep -F "BloodScore $expected "
     if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then

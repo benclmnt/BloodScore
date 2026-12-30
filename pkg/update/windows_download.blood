@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: MIT
+/// A versioned ZIP travels through the same signed offer and download
+/// checkpoints as the tarball. Stage only its certified application.
+namespace update
+
+// Every supported Windows desktop meets this floor. A release requiring
+// a later build gets a browser notice until we can identify that build.
+const WINDOWS_FLOOR: Version = Version { major: 10, minor: 0, patch: 0 }
+
+struct WindowsTarget {
+    home: WindowsHome
+    feed: Feed
+}
+
+struct WindowsUpgrade {
+    target: WindowsTarget
+    accepted: Accepted
+    transfer: Transfer
+}
+
+fn Client.windows_target(c: Client) -> WindowsTarget needs { std.os.Libc } fails { std.os.Errno, Problem } {
+    WindowsTarget { home: c.windows_home()?, feed: c.feed() }
+}
+
+pub fn Client.windows_destination(c: Client) -> Option<Destination> needs { std.os.Libc } {
+    if !(std.os.target() is .Windows) || std.os.host_arch_raw() != .Some(.X86_64) { return .None }
+    .Some(Destination { home: .Launchers(c.windows_home() ?? return .None), os: WINDOWS_FLOOR })
+}
+
+fn Launcher.state(l: Launcher, file: str) -> str { std.path.join(std.path.join(l.root, LAUNCH_STATE), file) }
+
+priv fn WindowsHome.eligible(h: WindowsHome) needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    let l = h.launcher
+    let lock = state_lock(l.root, std.path.join(l.root, LAUNCH_STATE))?
+    defer lock.release()
+    if std.sys.Fs.exists(l.state("journal"))? || std.sys.Fs.exists(l.state("ready"))? { fail .BadSelection }
+    let (tree, version) = l.current()?
+    if h.image != (Installed { tree, version }) { fail .BadSelection }
+}
+
+fn Found.windows_upgrade(f: Found, h: WindowsHome, os: Version) -> WindowsUpgrade
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    if f.feed.key != h.launcher.key || h.image.version != f.listing.installed || !f.release.windows.supports(os) { fail .Unsupported }
+    h.eligible()?
+    let target = WindowsTarget { home: h.clone(), feed: f.feed.clone() }
+    WindowsUpgrade { target, accepted: f.release.accepted, transfer: f.listing.transfer(f.release.windows)? }
+}
+
+priv fn WindowsTarget.accepted(t: WindowsTarget) -> Release needs { std.sys.Fs } fails { std.sys.IoError, Rejection } {
+    let .Some(r) = t.feed.cached()? else { fail .Replay }
+    if !r.version.newer(t.home.image.version) || !r.windows.supports(WINDOWS_FLOOR) { fail .WrongRelease }
+    r
+}
+
+/// Only the two scripts from the new ZIP are absent on disk. Their
+/// inventory entries let the helper reproduce the signed ZIP inventory
+/// without retaining the download or replacing the user's scripts.
+priv fn WindowsPackage.marker(p: WindowsPackage, previous: Tree, release: Accepted) -> std.bytes.Bytes {
+    let record = std.bytes.Bytes.new()
+    record.push_str(ready(previous, release.digest))
+    record.push_str(p.version_tree.name())
+    record.push_bytes(p.register)
+    record.push_bytes(p.smoke)
+    record
+}
+
+priv fn script_record(data: [u8]) -> std.bytes.Bytes {
+    let result = std.bytes.Bytes.new()
+    result.push_bytes(data)
+    result
+}
+
+fn WindowsTarget.read_ready(t: WindowsTarget) -> (Accepted, Installed)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    let r = t.accepted()?
+    let l = t.home.launcher
+    let prefix = std.bytes.of_str(ready(t.home.image.tree, r.accepted.digest))
+    let record = std.sys.Fs.read_regular_bounded_nofollow(l.state("ready"), 1024)?
+    let reader = std.bytes.Reader.new(record)
+    if (reader.take(prefix.len()) ?? fail Rejection.Content) != prefix.view_of() { fail .Replay }
+    let id = std.text.from_utf8_slice(reader.take(64) ?? fail Rejection.Content) ?? fail .Content
+    let tree = Tree { digest: digest(id)? }
+    // File tag, 64-bit length, SHA-256.
+    let register = script_record(reader.take(41) ?? fail Rejection.Content)
+    let smoke = script_record(reader.take(41) ?? fail Rejection.Content)
+    if reader.pos() != record.len() { fail .Content }
+    let proof = std.sys.Fs.read_regular_bounded_nofollow(l.proof(tree), MAX_PROOF)?
+    let cert = Platform.Windows.read_certificate(l.key, proof)?
+    if cert.version != r.version || std.crypto.sha256(cert.inventory) != tree.digest { fail .Content }
+    let launcher = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(l.root, Program.Studio.windows_name()), MAX_FILE)?
+    if std.sys.Fs.read_regular_bounded_nofollow(std.path.join(l.root, Program.Cli.windows_name()), MAX_FILE)?.view_of() != launcher.view_of() { fail .Unsupported }
+    let list = windows_inventory(cert.inventory, proof, launcher, register, smoke)
+    if std.crypto.sha256(list) != r.windows.tree.digest { fail .Content }
+    (r.accepted, Installed { version: r.version, tree })
+}
+
+fn WindowsTarget.staged(t: WindowsTarget) -> Option<Ready>
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    let l = t.home.launcher
+    if !std.sys.Fs.exists(l.state("ready"))? || std.sys.Fs.exists(l.state("journal"))? { return .None }
+    let (release, candidate) = t.read_ready()?
+    let _ = t.home.handoff(candidate, [0u8; 32])?
+    .Some(Ready { target: .Launchers { target: t.clone(), release, candidate }, previous: t.home.image.tree })
+}
+
+fn WindowsTarget.checked_handoff(t: WindowsTarget, expected: Accepted, candidate: Installed, nonce: [u8; 32]) -> Handoff
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    let (release, installed) = t.read_ready()?
+    if release != expected || installed != candidate { fail .Replay }
+    t.home.handoff(candidate, nonce)?
+}
+
+fn WindowsUpgrade.stage(u: WindowsUpgrade) -> Ready
+    needs { DownloadControl, ReleaseTransport, std.sys.Fs, std.os.Libc }
+    fails { Interrupted, Unavailable, std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let t = u.target
+    let l = t.home.launcher
+    t.home.eligible()?
+    // A slow or paused transfer must never keep the launchers out.
+    let .Some(lock) = std.sys.Fs.try_lock_path(l.state("download"))? else { fail .InUse }
+    defer lock.release()
+    if t.accepted()?.accepted != u.accepted { fail .Replay }
+    let part = u.transfer.partial(l.root, LAUNCH_STATE)
+    let fd = part.open()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let download = part.download(fd)?
+    let package = download.certified_windows(l.key, u.accepted.version, .None)?
+    part.poll(fd, u.transfer.package.size)?
+    let .Some(feed_lock) = std.sys.Fs.try_lock_path(t.feed.path())? else { fail .InUse }
+    defer feed_lock.release()
+    if t.accepted()?.accepted != u.accepted { fail .Replay }
+    t.home.eligible()?
+    part.discard(fd)?
+    let pending = l.stage_package(package, u.accepted.version, [0u8; 32])?
+    if pending.previous != t.home.image.tree { fail .BadSelection }
+    create_private(l.state("ready"), package.marker(pending.previous, u.accepted))?
+    t.staged()? ?? fail Problem.BadSelection
+}
