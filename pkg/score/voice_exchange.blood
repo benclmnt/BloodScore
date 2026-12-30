@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// The two source voices are chosen once per musical line. An occurrence
+/// can omit both, show them in different slots, or need one brought back
+/// for the duration of the exchange.
+@derive(Copy, Eq)
+priv struct SourceExchange {
+    first: u64
+    second: u64
+}
+
+pub struct VoiceExchange {
+    pub views: Vec<Vec<Option<WrittenExchange>>>
+    pub hidden: Vec<(u64, u64, u64)> = []
+}
+
+@derive(Copy)
+pub struct WrittenExchange {
+    pub source: u64
+    pub a: u64
+    pub b: u64
+}
+
+pub fn WrittenExchange.other(x: WrittenExchange, track: u64) -> u64 {
+    if track == x.a { x.b } else if track == x.b { x.a } else { track }
+}
+
+priv fn Staff.exchange(s: Staff, a: u64, b: u64) -> SourceExchange fails { VoiceConflict } {
+    let first = s.source_voice(a) ?? fail .Missing
+    let second = s.source_voice(b) ?? fail .Missing
+    SourceExchange { first, second }
+}
+
+pub fn Doc.voice_exchange(d: Doc, from: u64, selected: [u64], a: u64, b: u64, local: bool) -> VoiceExchange fails { VoiceConflict } {
+    let s: view Score = d.scores[from]
+    let owners = s.selected_sources(selected)
+    let lines: Vec<Option<SourceExchange>> = Vec.filled(owners.len(), .None)
+    for staff in selected {
+        let owner = owners[staff] ?? fail .Missing
+        let pair = s.staves[staff].exchange(a, b)?
+        if lines[owner] is .Some(prior) && prior != pair { fail .Missing }
+        lines[owner] = .Some(pair)
+    }
+    let plan = VoiceExchange { views: [[] for _ in d.scores] }
+    let voices = d.voice_map()
+    for to in 0..d.scores.len() {
+        if !d.is_used(to) || local && to != from { continue }
+        let dst: view Score = d.scores[to]
+        let sources: Vec<Option<u64>> = Vec.filled(dst.staves.len(), .None)
+        if from == to {
+            for staff in selected { if owners[staff] == .Some(staff) { sources[staff] = .Some(staff) } }
+        }
+        if !local {
+            for link in voices.links(from, to) {
+                if lines[link.from].is_some() { sources[link.staff] = .Some(link.from) }
+            }
+        }
+        if !sources.any({ x => x.is_some() }) { continue }
+        plan.views[to] = Vec.filled(sources.len(), .None)
+        for staff in 0..sources.len() {
+            let .Some(source) = sources[staff] else { continue }
+            let .Some(pair) = lines[source] else { fail .Missing }
+            let row: view Staff = dst.staves[staff]
+            let shown = row.visible_voices
+            if !shown[pair.first] && !shown[pair.second] { continue }
+            for v in [pair.first, pair.second] {
+                if !shown[v] {
+                    plan.hidden.push((to, staff, v))
+                    shown[v] = true
+                }
+            }
+            let base = staff * VOICES
+            let slots = packed_voices(shown)
+            let left = voice_slot(slots, pair.first) ?? fail .Missing
+            let right = voice_slot(slots, pair.second) ?? fail .Missing
+            plan.views[to][staff] = .Some(WrittenExchange { source, a: base + left.to_u64(), b: base + right.to_u64() })
+        }
+    }
+    move plan
+}
+
+/// A bar of a source voice can have several different written divisions
+/// of its silences. Only the shared attacks constrain those divisions.
+/// Keep the first reading once and compare the others before moving
+/// anything, so a private chord never becomes part of an exchange.
+@derive(Copy, Eq)
+priv struct ExchangeChord {
+    link: u32
+    at: Fraction
+    ticks: Fraction
+    length: Fraction
+}
+
+priv fn Score.exchange_chords(s: Score, m: ItemId, track: u64, mut out: Vec<ExchangeChord>) {
+    out.clear()
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() {
+        let id = s.el(seg, track)
+        if id.ok() && s.kind(id) == .Chord {
+            out.push(ExchangeChord { link: s.item(id).link, at: s.segment(seg).rtick, ticks: s.chord_rest(id).ticks, length: s.actual_ticks(id) })
+        }
+        seg = s.next_segment(seg, SEG_CHORD_REST)
+    }
+}
+
+pub fn Doc.exchange_conflict(d: Doc, plan: VoiceExchange, from: u64, start: Fraction, end: Fraction) -> Option<(i32, u64)> {
+    let src: view Score = d.scores[from]
+    let occurrences = [i for i in 0..plan.views.len() if !plan.views[i].is_empty()]
+    if occurrences.len() == 1 && !plan.views[from].any({ row => row is .Some(x) && x.source != x.a / VOICES }) { return .None }
+    let readings: Vec<Vec<ExchangeChord>> = [[] for _ in 0..src.ntracks()]
+    let other: Vec<ExchangeChord> = []
+    let read_in = Vec.filled(src.ntracks(), NO_ITEM)
+    let m = src.measure_at(start)
+    while m.ok() && src.measure(m).tick < end {
+        let bar = src.measure(m)
+        for i in occurrences {
+            let dst: view Score = d.scores[i]
+            let there = dst.measure_at(bar.tick)
+            for staff in 0..plan.views[i].len() {
+                let .Some(x) = plan.views[i][staff] else { continue }
+                if i == from && x.source == staff { continue }
+                let conflict = (bar.no + 1, x.source + 1)
+                if !there.ok() || dst.measure(there).tick != bar.tick || dst.measure(there).ticks != bar.ticks { return .Some(conflict) }
+                let .Some(own) = plan.views[from][x.source] else { return .Some(conflict) }
+                for (a, b) in [(own.a, x.a), (own.b, x.b)] {
+                    if read_in[a] != m {
+                        src.exchange_chords(m, a, mut readings[a])
+                        read_in[a] = m
+                        if readings[a].any({ chord => chord.link == 0 }) { return .Some(conflict) }
+                    }
+                    dst.exchange_chords(there, b, mut other)
+                    if readings[a] != other { return .Some(conflict) }
+                }
+            }
+        }
+        m = src.next_measure(m)
+    }
+    .None
+}

@@ -61,39 +61,63 @@ pub fn Editor.exchange_voices(mut e: Editor, pair: VoicePair) -> bool {
     let (a, b) = pair.voices()
     let r = e.view.sel.clone()
     if !r.is_range() { return false }
+    let from = e.view.cur
     let selected = [i for i in r.staff..r.staff_end]
-    let source = e.s().selected_sources(selected)
-    for staff in selected {
-        let .Some(first) = source[staff] else { return false }
-        // The same displayed pair can mean different source voices in a part.
-        if e.s().staves[staff].visible_voices != e.s().staves[first].visible_voices { return false }
+    // Before version 4 a whole part can lack chord identities. It
+    // still needs the old replacement of its unlinked passages.
+    let legacy = e.s().version < 400 && e.has_links()
+    let plan = e.doc.voice_exchange(from, selected, a, b, legacy || e.alone) catch {
+        why => { e.refusal = .Some(voice_refusal(e.s(), why)); return false }
     }
-    let m = e.s().measure_at(r.from)
-    while m.ok() && e.s().measure(m).tick < r.to {
-        e.exchange_bar(m, source, a, b)
-        m = e.s().next_measure(m)
+    if !legacy { e.projected = true }
+    let stems = NewStems {}
+    for s in e.doc.scores { e.doc.last_link = std.num.max(e.doc.last_link, s.last_link()) }
+    if e.expose_voices(plan.hidden, true) {
+        let _ = e.turn_to(from)
+        if e.doc.exchange_conflict(plan, from, r.from, r.to) is .Some((measure, staff)) {
+            e.refusal = .Some(.LinkedRhythm { measure, staff })
+        }
+        for i in 0..plan.views.len() {
+            if e.refusal.is_some() { break }
+            let rows: view Vec<Option<ms_score.WrittenExchange>> = plan.views[i]
+            if rows.is_empty() { continue }
+            let _ = e.turn_to(i)
+            let m = e.s().measure_at(r.from)
+            while m.ok() && e.s().measure(m).tick < r.to {
+                e.exchange_bar(m, rows.view_of(), mut stems)
+                m = e.s().next_measure(m)
+            }
+            e.settle()
+            e.settle_arpeggios()
+            e.settle_strings()
+        }
+        if e.refusal.is_none() { let _ = e.expose_voices(plan.hidden, false) }
     }
+    let _ = e.turn_to(from)
+    e.view.sel = move r
+    if e.refusal.is_some() { return false }
     e.update_range()
     true
 }
 
-/// Swaps two voices of some staves in a measure. Every arpeggio and bracket goes on reaching over the same chords.
-priv fn Editor.exchange_bar(mut e: Editor, m: ms_score.ItemId, source: [Option<u64>], a: u64, b: u64) {
+/// Rehang a shared arpeggio only after all its chords have moved.
+priv fn Editor.exchange_bar(mut e: Editor, m: ms_score.ItemId, rows: [Option<ms_score.WrittenExchange>], mut stems: NewStems) {
     let spots: Vec<(ms_score.ItemId, u64)> = []
     let seg = e.s().first_segment(m, ms_score.SEG_CHORD_REST)
     while seg.ok() {
-        for staff in 0..source.len() { if source[staff].is_some() { spots.push((seg, e.s().staves[staff].part)) } }
+        for staff in 0..rows.len() { if rows[staff].is_some() { spots.push((seg, e.s().staves[staff].part)) } }
         seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
     }
     let rolls = shared_rolls(e.s(), spots)
-    for staff in 0..source.len() {
-        if source[staff] == .Some(staff) { e.exchange_in(m, staff * ms_score.VOICES + a, staff * ms_score.VOICES + b) }
+    for row in rows {
+        if row is .Some(x) {
+            e.exchange_in(m, x, mut stems)
+        }
     }
     for x in rolls {
         let now: Vec<u64> = []
         for t in x.tracks {
-            let voice = t % ms_score.VOICES
-            now.push(if source[t / ms_score.VOICES].is_some() && (voice == a || voice == b) { t - voice + (a + b - voice) } else { t })
+            now.push(if rows[t / ms_score.VOICES] is .Some(row) { row.other(t) } else { t })
         }
         e.span_roll(x, mut now)
     }
@@ -199,7 +223,9 @@ priv fn Editor.rehang_tie(mut e: Editor, tie: ms_score.ItemId, from: ms_score.It
     e.hook_line(tie, from, to)
 }
 
-priv fn Editor.exchange_in(mut e: Editor, m: ms_score.ItemId, a: u64, b: u64) {
+priv fn Editor.exchange_in(mut e: Editor, m: ms_score.ItemId, row: ms_score.WrittenExchange, mut stems: NewStems) {
+    let (a, b) = (row.a, row.b)
+    let promoted = a % ms_score.VOICES == 0 && !e.s().staves[a / ms_score.VOICES].visible_voices[0]
     let bar = e.s().measure(m).to_owned()
     let end = bar.tick.add(bar.ticks)
     // Taken out first, so that neither is in the way of the other.
@@ -207,6 +233,18 @@ priv fn Editor.exchange_in(mut e: Editor, m: ms_score.ItemId, a: u64, b: u64) {
     let tuplets: Vec<(ms_score.ItemId, u64)> = []
     for (from, to) in [(a, b), (b, a)] {
         for cr in voice_crs(e.s(), m, from) {
+            // A rest added solely to fill a promoted slot belongs to
+            // the display. A written rest travels with the music.
+            if promoted && e.s().kind(cr) == .Rest {
+                if from == a {
+                    let origin = e.s().rest_origin(cr)
+                    if origin == .Filler { e.remove(cr); continue }
+                    if origin == .Gap { e.set(cr, .Gap, .Bool(true)) }
+                    e.edit_cr(cr) { mut x => x.origin = .Written }
+                } else if e.s().get_bool(cr, .Gap) {
+                    e.edit_cr(cr) { mut x => x.origin = .Gap }
+                }
+            }
             moves.push((cr, e.s().parent(cr), to))
             let t = e.s().chord_rest(cr).tuplet
             while t.ok() {
@@ -235,7 +273,16 @@ priv fn Editor.exchange_in(mut e: Editor, m: ms_score.ItemId, a: u64, b: u64) {
             e.edit_span(id) { mut y => y.track2 = (a + b - track2).to_u16() }
         }
     }
-    if a % ms_score.VOICES == 0 { e.complete_voice(m, a) } else if b % ms_score.VOICES == 0 { e.complete_voice(m, b) }
+    if a % ms_score.VOICES == 0 {
+        let first = e.s().items.len()
+        e.complete_voice(m, a)
+        for i in first..e.s().items.len() {
+            let id = ms_score.ItemId.of(i)
+            if e.s().kind(id) != .Rest { continue }
+            if promoted { e.edit_cr(id) { mut x => x.origin = .Filler } }
+            else { e.new_division(mut stems, row.source.to_u32(), id) }
+        }
+    }
     // Fermatas stay in their voice, as in MuseScore, but not over nothing, where it loses them on saving.
     let gone: Vec<(ms_score.ItemId, u64)> = []
     let seg = e.s().first_segment(m, ms_score.SEG_CHORD_REST)
@@ -1006,11 +1053,13 @@ priv fn Editor.explode_voices(mut e: Editor, first: u64, last: u64, from: ms_sco
 /// ties from before the range or to after it stay on them.
 priv fn Editor.raise_voice(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, src: u64, dst: u64) {
     let staff = src / ms_score.VOICES
-    let source = e.s().selected_sources([staff])
+    let rows: Vec<Option<ms_score.WrittenExchange>> = Vec.filled(e.s().staves.len(), .None)
+    rows[staff] = .Some(ms_score.WrittenExchange { source: staff, a: std.num.min(src, dst), b: std.num.max(src, dst) })
+    let stems = NewStems {}
     let m = e.s().measure_at(from)
     while m.ok() && e.s().measure(m).tick < to {
         for cr in voice_crs(e.s(), m, dst) { e.remove(cr) }
-        e.exchange_bar(m, source, src % ms_score.VOICES, dst % ms_score.VOICES)
+        e.exchange_bar(m, rows.view_of(), mut stems)
         m = e.s().next_measure(m)
     }
 }
