@@ -1200,8 +1200,9 @@ unpitched display step, octave and notehead.
 
 For an unpacked four-part project, metadata and track reports must leave
 their source untouched, even through a link. A loose XML export cannot
-replace the project's main XML or add a sibling. Repacking a renamed
-XML by its bare filename must retain all four parts. To run these checks
+replace the project's main XML or add a sibling. Repacking by a renamed XML file or by a case
+alias of the listed file beside an unrelated score must keep the name,
+notes and tie ends of all four parts. To run these checks
 alone, set `REFERENCE` and `BSCORE` and run `python3 -IB tools/edittest/destinations.py`.
 
 For conversions over 20,000 lines, the plain report shows the first

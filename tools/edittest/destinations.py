@@ -801,23 +801,41 @@ def exercise(binary, fixtures, root, case):
     if case == "destination":
         return check(binary, root, [*edit, "-o", main, song], OUTPUT_REFUSED, root)
 
-    renamed = main.rename(folder / "Étude.mscx")
+    # Exercise both a listed main file beside an unrelated score and a
+    # renamed one with a stale manifest. Use the filesystem's own aliases.
+    if case in ("capitals", "accented-capitals"):
+        if case == "accented-capitals":
+            manifest = folder / "META-INF/container.xml"
+            manifest.write_bytes(manifest.read_bytes().replace(main.name.encode(), "Étude.mscx".encode()))
+            main = main.rename(folder / "Étude.mscx")
+        source = main.with_name(main.stem.swapcase() + main.suffix)
+        if not source.exists() or not main.samefile(source):
+            return "distinct names on this filesystem"
+        shutil.copyfile(fixtures / "linked-ties-parts.mscx", folder / "other.mscx")
+    else:
+        source = main.rename(folder / "Étude.mscx")
     if case == "sibling":
-        return check(binary, folder, ["-o", "./B.mscx", "./" + renamed.name], OUTPUT_REFUSED, root)
+        return check(binary, folder, ["-o", "./B.mscx", "./" + source.name], OUTPUT_REFUSED, root)
     if case == "accents":
         other = "./E\u0301tude.mscx"
-        if not (folder / other).exists() or not renamed.samefile(folder / other):
+        if not (folder / other).exists() or not source.samefile(folder / other):
             return "distinct names on this filesystem"
         return check(binary, folder, [*edit, "-o", other, other], NOT_SUPPORTED, root)
 
-    # A refusal must not be the only way to pass. A bare input name
-    # with a stale manifest must still repack all four excerpts.
+    # Repacking must keep the music in each excerpt. Give the renamed
+    # file by bare name to exercise lookup in the working directory.
+    def excerpt(doc):
+        return doc.findtext("Score/name", ""), music(doc.find("Score"))
+
     copy = root / "copy.mscz"
-    check(binary, folder, ["-o", copy, renamed.name], 0, folder)
+    expected = sorted(excerpt(ET.parse(p)) for p in (folder / "Excerpts").rglob("*.mscx"))
+    check(binary, folder, ["-o", copy, source.name if case == "repack" else source], 0, folder)
     with zipfile.ZipFile(copy) as archive:
         parts = [p for p in archive.namelist() if p.startswith("Excerpts/") and p.endswith(".mscx")]
-        if len(parts) != 4:
-            raise ValueError(f"repacked {len(parts)} of 4 excerpts")
+        if len(parts) != len(expected) or not expected:
+            raise ValueError(f"repacked {len(parts)} of {len(expected)} excerpts")
+        if sorted(excerpt(ET.fromstring(archive.read(p))) for p in parts) != expected:
+            raise ValueError("notes or ties changed in repacked excerpts")
 
 
 def main():
@@ -826,7 +844,7 @@ def main():
     status = 0
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
-    for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
+    for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "capitals", "accented-capitals", "repack",
                  "in-place", "in-place-test", "archive", "lower-part", "linked-voices", "voice-bounds", "fret-bounds", "tied-frets",
                  "figures.musicxml", "figures.mxl", "figure-numbers", "figure-rest", "parts.pdf", "parts.png", *cuts, *mei,
                  "mnx-intervals", "mnx-five", "mnx-silent",
