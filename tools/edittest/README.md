@@ -278,6 +278,12 @@ check both staves against the requested fret, displayed pitch and
 playback key, including when the notation keeps the original pitch.
 Repeat each comparison after MSCZ reopen.
 
+Run `EDITTEST_GRACE_COLUMNS=1 blood test --frozen --dev app/edittest/grace_columns_tests.blood`
+to compare simultaneous grace noteheads across voices after changing
+a sharp’s automatic placement and moving one grace chord. Check both
+clefs and the reopened score. The ordinary run checks the order of
+each run and clearance from the other voice’s ledger lines.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose
