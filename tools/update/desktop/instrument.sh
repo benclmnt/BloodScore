@@ -20,7 +20,10 @@ sed -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
     pkg/update/identity.blood >identity.tmp
 mv identity.tmp pkg/update/identity.blood
 [[ $(tools/version.sh --public-key) == "$key" ]] || exit 1
-sed -e '/let restored = g.app.restore_startup/i\
+sed -e '/^pub fn main() -> u8 {/a\
+    let fixture = provide { std.sys.SystemEnv } { update.desktop_fixture() ?? return 1 }
+'   -e 's/update.DesktopNetwork }/update.DesktopNetwork(fixture) }/' \
+    -e '/let restored = g.app.restore_startup/i\
         if !launch.rolled_back() \&\& std.sys.Env.var("SCENARIO") == .Some("changed") \&\& !change_project() { return 1 }
 '   -e '/if !life.accept(launch)/i\
         if !g.app.prompts.is_empty() { return 1 }\

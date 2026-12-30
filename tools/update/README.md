@@ -280,6 +280,10 @@ The seven restart and shutdown runs and the notice check each use a fresh home. 
 
 Each run compares the selected installation with its complete reference directory and checks the original files. The driver supplies the Save As picker replies. Studio performs the writes. The test captures the saved bytes before handoff and compares them again after restart, including the import saved before cancellation. The MusicXML source must stay unchanged. These test builds must never be published.
 
+## Check the desktop builds from another platform
+
+With the locked packages available, run `tools/test-update-desktop.sh --check x86_64-pc-windows-msvc` or supply another Blood target such as `x86_64-linux-gnu`. This compiles Studio’s entry point with the release transport, then with the local transport for 0.1.3 and 0.1.4. It checks worker service bindings without linking or opening a window. Run the native rehearsals separately to test the packaged executables.
+
 ## Rehearse a notice without installing
 
 All three desktop rehearsals use Studio’s normal update worker. In the temporary checkout the test replaces the transport with `tools/update/desktop/release.blood` and checks that the build uses the public fixture key. A passing rehearsal exercises the local feed only.
