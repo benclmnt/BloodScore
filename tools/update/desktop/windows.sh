@@ -14,11 +14,14 @@ done
 cp "$fixture/zip.blood" pkg/update/desktop_zip.blood
 cp "$fixture/windows_tests.blood" pkg/update/desktop_tests.blood
 blood test --frozen pkg/update/desktop_tests.blood --timeout 300
+unzip -q installed.zip -d packages
 base=packages/BloodScore
 old=$(cat "$base/current")
 new=$(cat candidate)
 rm 0.1.4/BloodScore/{register,test}-windows.ps1
 [[ $old =~ ^[0-9a-f]{64}$ && $new =~ ^[0-9a-f]{64}$ && $old != "$new" ]] || exit 1
+[[ -d $base/$old && -s $base/.update/$old.install && ! -e $base/$new ]] || exit 1
+for file in bscore.exe studio.exe; do cmp launcher.exe "$base/$file"; done
 # Only Studio and its children see the disposable settings directory.
 run_studio() (
     HOME=$(cygpath -m "$profile")
