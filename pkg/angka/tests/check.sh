@@ -656,6 +656,32 @@ grep -Fxq 'marks  ✓××' "$tmp/report"
 grep -Fxq 'rhythm ×✓✓' "$tmp/report"
 grep -Fxq 'words  ✓--' "$tmp/report"
 grep -Fxq 'by bar ×××' "$tmp/report"
+grep -Fxq "  digit 2 breath  <'> vs <>" "$tmp/report"
+# One digit can carry several independent marks. Count from the rest,
+# include the tied continuation and distinguish both copies of the 4.
+sed -e 's/| 0 /| 0@ /' "$tmp/marks.angka" > "$tmp/marked.angka"
+cat > "$tmp/misread.angka" <<'EOF'
+do = c
+4 ketuk
+Nomor 37
+| 0 [4\4/] 6/^ 1^~ |
+w1: Pa-gi di _ |
+| 1^ . [6[6_(6]] 2^)' |
+w1: Da-un bi-ru |
+EOF
+if "$proof" --photo "$tmp/marked.angka" "$tmp/misread.angka" > "$tmp/report"; then exit 1; fi
+grep '^  digit ' "$tmp/report" > "$tmp/actual"
+cat > "$tmp/expected" <<'EOF'
+  digit 1 fermata  <@> vs <>
+  digit 2 accidental  </> vs <\>
+  digit 3 accidental  <> vs </>
+  digit 4 value  <7> vs <6>
+  digit 4 accidental  <\> vs </>
+  digit 4 octave  <_> vs <^>
+  digit 5 octave  <^^> vs <^>
+  digit 1 octave  <^^> vs <^>
+EOF
+diff -u "$tmp/expected" "$tmp/actual"
 # A skip looks like a hold. Moving a rest shifts a syllable even
 # though the lyric row stays the same. Do not credit the silent bar.
 sed 's/gi _/gi */' "$tmp/photo.angka" > "$tmp/skip.angka"
@@ -718,6 +744,7 @@ grep -Fxq 'key arc slur 4:1 4:2' "$tmp/report"
 if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
 grep -Fq 'digits and marks 4/5, written rhythm 4/5' "$tmp/report"
 grep -Fxq '  beat 2  <4> vs <5>' "$tmp/report"
+if grep -q '^  digit ' "$tmp/report"; then exit 1; fi
 grep -Fxq 'by bar ✓???✓' "$tmp/report"
 # Count a tentative beat on both diagnostic scans but never award
 # full credit. A gap cannot match just because the remaining digits
@@ -747,6 +774,8 @@ status=0
 "$proof" --photo "$tmp/zero.angka" "$tmp/plain.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
 test "$status" = 40
 grep -Fq 'digits and marks 1/2, written rhythm 1/2' "$tmp/report"
+grep -Fxq '  digit count  <2> vs <1>' "$tmp/report"
+if grep -Eq '^  digit [0-9]' "$tmp/report"; then exit 1; fi
 grep -Fxq 'by bar ?✓' "$tmp/report"
 # The mask needs a valid original and matching bar inventory.
 if "$proof" --photo "$tmp/glare.angka" "$tmp/photo.angka" > "$tmp/report" 2> "$tmp/diagnostic"; then exit 1; fi

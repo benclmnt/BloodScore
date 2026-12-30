@@ -288,6 +288,24 @@ awk -v uncertain="$*" -v status="$status" -v readings="$readings" -v photo="$pho
 function compare(label, a, b) {
     if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
 }
+# Compare by written position, even for zeros and the far end of a
+# tie. A gap or a different digit count leaves the alignment unknown.
+function mark(cell, pattern) {
+    return match(cell, pattern) ? substr(cell,RSTART,RLENGTH) : ""
+}
+function differences(bar,    a,b,n,m,j,k) {
+    if (missing[bar] || digits[1,bar] == digits[2,bar]) return
+    n = split(digits[1,bar],a," ")
+    m = split(digits[2,bar],b," ")
+    if (n != m) {
+        compare("digit count", n, m)
+        return
+    }
+    for (j = 1; j <= n; j++) if (a[j] != b[j]) {
+        for (k = 1; k <= types; k++)
+            compare("digit " j " " kind[k], mark(a[j],pattern[k]), mark(b[j],pattern[k]))
+    }
+}
 # One position per written bar, including silent bars. A gap counts
 # against the scan but cannot tell us which mark was wrong.
 function record(scan, grade) {
@@ -350,6 +368,8 @@ function notation(bar,    a,b,n,m,j) {
     compare("end", a[n], b[m])
 }
 BEGIN {
+    types = split("value accidental octave fermata breath", kind, " ")
+    split("[0-7] [/\\\\]+ [_^]+ @ \047", pattern, " ")
     leaving[1] = leaving[2] = "no"
     if (readings) print "agreement between readings"
     if (status) print "draft failed to import, comparing written rows only"
@@ -568,6 +588,7 @@ END {
             else if (span) compare("slur through bar", through[1,i], through[2,i])
             if (wrap) compare("line end", printed[i], copied[i])
             notation(i)
+            if (photo && bars[1] == bars[2]) differences(i)
         }
         if (shifted) compare("syllables by digit", sung[1,i], sung[2,i])
         for (j = 1; j <= verses[i]; j++) {

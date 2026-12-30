@@ -15,21 +15,17 @@ function underline(symbol, beats,    lines) {
 }
 /^[|]/ {
     bar++
-    digits = marks = rhythm = ""
-    marked = depth = beats = 0
+    digits = rhythm = ""
+    depth = beats = 0
     for (i = 1; i <= length($0); i++) {
         c = substr($0,i,1)
         if (c == "[") depth++
         if (c == "]") depth--
-        if (index("/\\^_@\047",c)) {
-            if (!marked) marks = marks " " length(digits) ":"
-            marks = marks c
-            marked = 1
-        }
+        if (index("/\\^_@\047",c)) suffix[length(digits)] = suffix[length(digits)] c
         if (c !~ /[0-7.]/) continue
         if (c != ".") {
             digits = digits c
-            marked = 0
+            suffix[length(digits)] = ""
             c = (c == "0" ? "r" : "x")
         }
         if (scan == "jianpu") {
@@ -42,8 +38,14 @@ function underline(symbol, beats,    lines) {
         } else put(c, depth)
     }
     if (scan == "jianpu") underline(symbol, beats)
-    if (scan == "marks") print bar, digits marks
-    else if (scan == "photo") printf "%d\t%s\t%s\n", bar, digits marks, rhythm
-    else print bar rhythm
+    if (scan == "marks") {
+        printf "%d %s", bar, digits
+        for (i = 1; i <= length(digits); i++) if (suffix[i]) printf " %d:%s", i, suffix[i]
+        print ""
+    } else if (scan == "photo") {
+        printf "%d\t", bar
+        for (i = 1; i <= length(digits); i++) printf " %s%s", substr(digits,i,1), suffix[i]
+        printf "\t%s\n", rhythm
+    } else print bar rhythm
 }
 END { if (!bar) exit 2 }
