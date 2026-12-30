@@ -11,21 +11,28 @@ for patch in 3 4; do
     pwsh -NoProfile -File tools/app-windows.ps1 -Reference "$REFERENCE" -Out "$version.zip"
     unzip -q "$version.zip" -d "$version"
 done
+cp "$fixture/zip.blood" pkg/update/desktop_zip.blood
 cp "$fixture/windows_tests.blood" pkg/update/desktop_tests.blood
 blood test --frozen pkg/update/desktop_tests.blood --timeout 300
+unzip -q installed.zip -d packages
 base=packages/BloodScore
 old=$(cat "$base/current")
 new=$(cat candidate)
 rm 0.1.4/BloodScore/{register,test}-windows.ps1
 [[ $old =~ ^[0-9a-f]{64}$ && $new =~ ^[0-9a-f]{64}$ && $old != "$new" ]] || exit 1
+[[ -d $base/$old && -s $base/.update/$old.install && ! -e $base/$new ]] || exit 1
+for file in bscore.exe studio.exe; do cmp launcher.exe "$base/$file"; done
 # Only Studio and its children see the disposable settings directory.
 run_studio() (
-    export HOME="$(cygpath -m "$profile")" APPDATA="$(cygpath -w "$profile")" SCENARIO="$1"
+    HOME=$(cygpath -m "$profile")
+    APPDATA=$(cygpath -w "$profile")
+    export HOME APPDATA SCENARIO="$1"
     export USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
     shift
     timeout 300 "$live/studio.exe" "$@"
 )
 
+# shellcheck source=tools/update/desktop/projects.sh
 . "$fixture/projects.sh"
 for mode in tabs saved restored deferred changed; do
     profile=$(mktemp -d "$PWD/window.XXXXXXXX")
@@ -52,6 +59,7 @@ for mode in tabs saved restored deferred changed; do
     grep -Eq '"daily":true,.*"succeeded":[0-9]+' "$profile/BloodScore/updates/checks-v1"
     # The editor exits before the helper starts the trial. A result is
     # written only after the second editor sees the durable decision.
+    # shellcheck disable=SC2016
     timeout 180 bash -c 'until [[ -s $1/result ]]; do sleep 0.25; done' _ "$profile"
     expected=0.1.4 selected=$new phase=committed
     if [[ $mode == restored ]]; then

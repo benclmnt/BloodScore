@@ -11,12 +11,14 @@ pub struct Wiring {
     pub full: bool = true
 }
 
-/// A note that is on at the device.
+/// A strike owns its release, even if the output mode changes before it ends.
 @derive(Copy)
 struct Sent {
     lane: u8
     key: u8
     channel: u8
+    full: bool
+    tuning: u16
 }
 
 /// What goes out with the frames being mixed.
@@ -50,8 +52,11 @@ fn Wire.doubt(mut w: Wire) { w.used = w.ever }
 /// There was no room for what is due. It is given up, and all notes end as soon as there is.
 fn Wire.give_up(mut w: Wire) {
     w.rows.clear()
+    // The rejected batch can itself contain more strikes than the queue holds.
+    // Keep recovery bounded to four messages per channel.
+    w.held.clear()
     w.doubt()
-    w.hush(0)
+    w.reset_channels(0)
 }
 
 /// Status `op` on a channel with its two bytes, in MIDI 1.0.
@@ -68,37 +73,50 @@ priv fn Wire.uses(mut w: Wire, channel: u8) {
 }
 
 /// A note in MIDI 2.0 says how far above its key it is, in 512ths of a semitone.
-priv fn Wire.note(mut w: Wire, after: u64, op: u32, channel: u8, key: u8, velocity: u8, cents: f32) {
-    if !w.full { return w.put(after, op, channel, key, velocity) }
-    let tuning = std.num.min((cents * 5.12).round().to_u32(), 511)
+priv fn pitch_fraction(cents: f32) -> u16 { std.num.min((cents * 5.12).round().to_u32(), 511).to_u16() }
+
+priv fn Wire.note(mut w: Wire, after: u64, x: Sent, velocity: u8) {
+    let op: u32 = if velocity == 0 { 8 } else { 9 }
+    if !x.full { return w.put(after, op, x.channel, x.key, velocity) }
     w.rows.push(after.to_u32())
-    w.rows.push((4 << 28) | (op << 20) | (channel.to_u32() << 16) | (key.to_u32() << 8) | 3)
-    w.rows.push((velocity.to_u32() << 25) | (key.to_u32() << 9) | tuning)
-    w.uses(channel)
+    w.rows.push((4 << 28) | (op << 20) | (x.channel.to_u32() << 16) | (x.key.to_u32() << 8) | 3)
+    w.rows.push((velocity.to_u32() << 25) | (x.key.to_u32() << 9) | x.tuning.to_u32())
+    w.uses(x.channel)
 }
 
 fn Wire.strike(mut w: Wire, after: u64, lane: u8, channel: u8, key: u8, velocity: u8, cents: f32 = 0.0) {
     if !w.on { return }
     // In MIDI 1.0 a note struck without force would end.
-    w.note(after, 9, channel, key, std.num.max(velocity, 1), cents)
-    w.held.push(Sent { lane, key, channel })
+    let x = Sent { lane, key, channel, full: w.full, tuning: pitch_fraction(cents) }
+    w.note(after, x, std.num.max(velocity, 1))
+    w.held.push(x)
 }
 
 /// Ends a note, if it went out: its strip may have been silent then.
 fn Wire.release(mut w: Wire, after: u64, lane: u8, key: u8, cents: f32 = 0.0) {
+    let tuning = pitch_fraction(cents)
     for i in 0..w.held.len() {
         let x = w.held[i]
-        if x.lane != lane || x.key != key { continue }
+        if x.lane != lane || x.key != key || x.tuning != tuning { continue }
         w.held[i] = w.held[w.held.len() - 1]
         w.held.truncate(w.held.len() - 1)
-        w.note(after, 8, x.channel, key, 0, cents)
+        w.note(after, x, 0)
         return
     }
 }
 
-/// Ends all notes, lets go of the pedals and centers the wheels (`FluidSynth::doFlushSound`).
+/// Release each outstanding strike before the channel resets. Some receivers ignore CC123.
 fn Wire.hush(mut w: Wire, after: u64) {
+    for i in 0..w.held.len() {
+        let x = w.held[i]
+        w.note(after, x, 0)
+    }
     w.held.clear()
+    w.reset_channels(after)
+}
+
+/// Also covers releases discarded by a cut in the native queue.
+priv fn Wire.reset_channels(mut w: Wire, after: u64) {
     let used = w.used
     for channel in 0..16u8 {
         if used >> channel.to_u32() & 1 == 0 { continue }

@@ -403,7 +403,7 @@ priv fn read_measure(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, m
                 if voice >= ms_score.VOICES { fail r.invalid() }
                 begin_voice(mut ctx, voice)
                 voice += 1
-                while r.child()? { read_voice_item(mut r, mut s, m, mut ctx, explicit_len)? }
+                read_voice(mut r, mut s, m, mut ctx, explicit_len)?
                 finish_voice(mut s, m, mut ctx)
             },
             "noOffset" => {
@@ -507,6 +507,30 @@ priv fn finish_voice(mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRe
     place_fermatas(mut s, m, mut ctx, ty)
 }
 
+test "fermatas over beats of a full measure rest stay on them, also before other signs, through two saves" {
+    let rest = "<Rest><durationType>measure</durationType><duration>4/4</duration></Rest>"
+    let sign = "<Fermata><subtype>fermataAbove</subtype></Fermata>"
+    let (back, on) = ("<location><fractions>-1/2</fractions></location>", "<location><fractions>1/4</fractions></location>")
+    let text = "<StaffText><text>later</text></StaffText>"
+    let half = ms_score.Fraction.new(1, 2)
+    let quarter = ms_score.Fraction.new(3, 4)
+    let cases: Vec<(str, Vec<ms_score.Fraction>)> = [
+        ("$sign$rest$back$sign$on$sign", [ms_score.FRACTION_ZERO, half, quarter])
+        ("$rest$back$sign$on$text", [half])
+    ]
+    for (music, ticks) in cases {
+        let s = read_mscx("<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure><voice>$music</voice></Measure></Staff></Score></museScore>")?
+        let mode = SaveMode.seeded(3)
+        let once = load("rest.mscz", write_mscz("rest.mscz", s, mode)?, false)?
+        let twice = load("rest.mscz", write_mscz("rest.mscz", once, mode)?, false)?
+        for x in [s.clone(), once, twice] {
+            let at = [x.tick(ms_score.ItemId { raw: i.to_u32() }) for i in 0..x.items.len() if x.items[i].kind == .Fermata && x.items[i].flags & ms_score.REMOVED == 0]
+            at.sort()
+            assert at == ticks
+        }
+    }
+}
+
 priv fn place_fermatas(mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead, ty: ms_score.SegType) {
     for f in std.mem.replace(mut ctx.fermatas, []) { put_on_track(mut s, m, mut ctx, ty, f) }
 }
@@ -516,6 +540,9 @@ priv fn read_location(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, 
     while r.child()? {
         if r.name() == "fractions" {
             let by = r.any_fraction()?
+            // MeasureRead lets a fermata wait for the next note at any later time, and forgets it if another comes first.
+            // It stays at its own, where nothing may start in this voice.
+            if !by.is_zero() { finish_voice(mut s, m, mut ctx) }
             ctx.advance(r, by, true)?
         }
         else if r.name() == "timeTick" { time_tick = r.int()? != 0 }
@@ -661,12 +688,57 @@ priv fn place_old_clef(mut s: ms_score.Score, m: ms_score.ItemId, ctx: StaffRead
     if !prev.ok() || !s.measure(prev).repeat_end { s.put(id, .ClefToBarlinePos, .Int(ms_score.ClefToBarlinePosition.After.to_int())) }
 }
 
+// Some 4.x files omit endTuplet before the last rest. In an editable
+// project resolve its membership before advancing either cursor. Otherwise
+// even the next measure's links count from a misplaced closing bar line.
+priv fn read_voice(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead, explicit_len: bool) fails { Error } {
+    let project = s.version >= 400 && !r.test_mode && !r.optimized
+    let more = r.child()?
+    while more {
+        if project && ctx.tuplet.ok() && r.name() == "Rest" {
+            let (id, group) = read_chord_rest(mut r, mut s, m, mut ctx, "Rest")?
+            more = r.child()?
+            // An explicit end or another member takes precedence.
+            if (!more || r.name() == "BarLine") && group == ctx.tuplet && closes_measure(s, m, ctx, id) {
+                ctx.tuplet = ms_score.NO_ITEM
+                group = ms_score.NO_ITEM
+            }
+            finish_chord_rest(r, mut s, m, mut ctx, id, group)?
+        } else {
+            read_voice_item(mut r, mut s, m, mut ctx, explicit_len)?
+            more = r.child()?
+        }
+    }
+}
+
+// The outer group must already be full and the written rest alone
+// must account for exactly the rest of the bar, including local meter.
+priv fn closes_measure(s: ms_score.Score, m: ms_score.ItemId, ctx: StaffRead, rest: ms_score.ItemId) -> bool {
+    let t = s.tuplet(ctx.tuplet)
+    if t.tuplet.ok() || !t.last_el.ok() || s.kind(rest) != .Rest { return false }
+    let at = ctx.tick.add(ctx.rtick)
+    if t.tick.checked_add(s.actual_ticks(ctx.tuplet)) != .Some(at) { return false }
+    let len = s.chord_rest(rest).ticks.checked_div(s.time_stretch(s.staff_of(rest), at)) ?? return false
+    if ctx.rtick.checked_add(len) != .Some(s.measure(m).ticks) { return false }
+    let next = t.tick
+    let el = t.first_el
+    while el.ok() {
+        if s.tick(el) != next { return false }
+        next = next.checked_add(s.actual_ticks(el)) ?? return false
+        el = s.tuplet_next(el)
+    }
+    next == at
+}
+
 priv fn read_voice_item(mut r: Reader, mut s: ms_score.Score, m: ms_score.ItemId, mut ctx: StaffRead, explicit_len: bool) fails { Error } {
     let tag = r.name()
     let track = ctx.track
     let row = s.at(m)
     match tag {
-        "Chord" | "Rest" | "MeasureRepeat" | "RepeatMeasure" => read_chord_rest(mut r, mut s, m, mut ctx, tag)?,
+        "Chord" | "Rest" | "MeasureRepeat" | "RepeatMeasure" => {
+            let (id, tuplet) = read_chord_rest(mut r, mut s, m, mut ctx, tag)?
+            finish_chord_rest(r, mut s, m, mut ctx, id, tuplet)?
+        },
         "Ambitus" => {
             let id = s.create(.Ambitus, ctx.staff * ms_score.VOICES)
             put_on_track(mut s, m, mut ctx, ms_score.SEG_AMBITUS, id)
