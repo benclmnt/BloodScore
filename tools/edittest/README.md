@@ -1078,7 +1078,7 @@ each beat, including unchanged words before and after the paste.
 The headless Studio checks use real note entry, the page painter and
 the display list. To check broken TAB strings alongside the continuous
 string control in all three views, run
-`EDITTEST_FRET_GAPS=1 BLOOD_NO_VERDICT_CACHE=1 blood test --frozen --dev app/studio/edittest_tests.blood -k "tablature strings"`.
+`blood test --frozen --dev app/studio/edittest_tests.blood -k "tablature strings"`.
 A string must be present on both sides of every fret. The line may
 cross its center only when continuous strings are selected.
 

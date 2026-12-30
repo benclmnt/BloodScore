@@ -200,6 +200,7 @@ pub struct Ink {
     priv outline: Outline = Outline {}
     priv pts: Vec<ms_geom.Point> = []
     priv edges: Vec<Edge> = []
+    priv crossings: Vec<f64> = []
 }
 
 /// Qt colour (0xAARRGGBB) as the shader unpacks it (RGBA bytes).
@@ -220,7 +221,7 @@ pub fn Ink.record(mut ink: Ink, mut g: Glyphs, p: ms_draw.Painter, first: u64, e
         }
         match c.op {
             .Text { index } => ink.text(mut g, p.states[state], p.texts[index], t, dpi)
-            .Polygon { first, count, mode } => ink.polygon(p.states[state], p.points.view_of()[first..first + count], mode, t, scale)
+            .Polygon { first, count, mode } => ink.polygon(p.states[state], p.clips, p.points.view_of()[first..first + count], mode, t, scale)
             .Path { first, count, winding } => ink.path(p.states[state], p.elements.view_of()[first..first + count], winding, t, scale)
             .Pixmap(index) => ink.picture(p.pixmaps[index], t)
         }
@@ -305,11 +306,59 @@ priv fn Ink.line(mut ink: Ink, a: ms_geom.Point, b: ms_geom.Point, width: f64, k
     ink.marks.push(Mark { x: a.x.to_f32(), y: a.y.to_f32(), u: b.x.to_f32(), v: b.y.to_f32(), b: width.to_f32(), kind, shape: 0, color })
 }
 
-priv fn Ink.polygon(mut ink: Ink, st: view ms_draw.State, pts: [ms_geom.Point], mode: u8, t: ms_geom.Transform, scale: f64) {
+@derive(Copy)
+priv enum RuleClip { Whole, Horizontal, Vertical }
+
+// Staff and bar lines have flat ends. The painter has already combined
+// overlapping holes into one even-odd path in page coordinates. Intersect
+// it once along the rule, then reuse those intervals for every dash.
+priv fn Ink.rule_clip(mut ink: Ink, st: view ms_draw.State, clips: [ms_draw.Path]) -> RuleClip {
+    if !st.clip_enabled || st.pen.cap != 0 || ink.pts.len() != 2 { return .Whole }
+    let a = ink.pts[0]
+    let b = ink.pts[1]
+    let horizontal = a.y == b.y
+    if !horizontal && a.x != b.x { return .Whole }
+    let path: view ms_draw.Path = clips[st.clip - 1]
+    if path.winding { return .Whole }
+    ink.crossings.clear()
+    let last = a
+    for el in path.elements {
+        let next = el.pt
+        if el.kind != 0 {
+            if el.kind != 1 || (last.x != next.x && last.y != next.y) { return .Whole }
+            // Count either end of an edge, never both at a shared vertex.
+            if horizontal {
+                if (last.y > a.y) != (next.y > a.y) { ink.crossings.push(next.x) }
+            } else if (last.x > a.x) != (next.x > a.x) { ink.crossings.push(next.y) }
+        }
+        last = next
+    }
+    if ink.crossings.len() % 2 != 0 { return .Whole }
+    ink.crossings.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    if horizontal { .Horizontal } else { .Vertical }
+}
+
+priv fn Ink.rule(mut ink: Ink, a: ms_geom.Point, b: ms_geom.Point, width: f64, kind: u32, color: u32, clip: RuleClip) {
+    if clip is .Whole { return ink.line(a, b, width, kind, color) }
+    let (start, end) = if clip is .Horizontal { (a.x, b.x) } else { (a.y, b.y) }
+    for i in 0..ink.crossings.len() / 2 {
+        let lo = ink.crossings[i * 2].max(start.min(end))
+        let hi = ink.crossings[i * 2 + 1].min(start.max(end))
+        if hi <= lo { continue }
+        if clip is .Horizontal {
+            ink.line(.{ x: lo, y: a.y }, .{ x: hi, y: a.y }, width, kind, color)
+        } else {
+            ink.line(.{ x: a.x, y: lo }, .{ x: a.x, y: hi }, width, kind, color)
+        }
+    }
+}
+
+priv fn Ink.polygon(mut ink: Ink, st: view ms_draw.State, clips: [ms_draw.Path], pts: [ms_geom.Point], mode: u8, t: ms_geom.Transform, scale: f64) {
     ink.pts.clear()
     for p in pts { ink.pts.push(t.map(p)) }
     if mode == 3 {
-        ink.stroke_line(st.pen, scale)
+        let clip = ink.rule_clip(st, clips)
+        ink.stroke_line(st.pen, scale, clip)
         return
     }
     if pts.len() < 3 { return }
@@ -321,16 +370,16 @@ priv fn Ink.polygon(mut ink: Ink, st: view ms_draw.State, pts: [ms_geom.Point], 
 }
 
 /// The open polyline in `pts`: one mark per straight piece where that looks the same.
-priv fn Ink.stroke_line(mut ink: Ink, pen: view ms_draw.Pen, scale: f64) {
+priv fn Ink.stroke_line(mut ink: Ink, pen: view ms_draw.Pen, scale: f64, clip: RuleClip = .Whole) {
     if pen.style == 0 { return }
     let width = pen.width * scale
     let color = rgba(pen.color)
     let pattern = pen.pattern()
     if !pattern.is_empty() {
-        ink.dashes(pattern, width, line_kind(pen.cap), color)
+        ink.dashes(pattern, width, line_kind(pen.cap), color, clip)
     } else if ink.pts.len() == 2 {
         let (a, b) = (ink.pts[0], ink.pts[1])
-        ink.line(a, b, width, line_kind(pen.cap), color)
+        ink.rule(a, b, width, line_kind(pen.cap), color, clip)
     } else {
         ink.outline.clear()
         ink.outline.stroke(ink.pts, false, Stroke { half: width / 2.0, cap: pen.cap, join: pen.join })
@@ -339,7 +388,7 @@ priv fn Ink.stroke_line(mut ink: Ink, pen: view ms_draw.Pen, scale: f64) {
 }
 
 /// Dash lengths are in pen widths, as in Qt.
-priv fn Ink.dashes(mut ink: Ink, pattern: [f64], width: f64, kind: u32, color: u32) {
+priv fn Ink.dashes(mut ink: Ink, pattern: [f64], width: f64, kind: u32, color: u32, clip: RuleClip = .Whole) {
     let unit = if width > 0.0 { width } else { 1.0 }
     let total: f64 = 0.0
     for d in pattern { total += d * unit }
@@ -355,7 +404,7 @@ priv fn Ink.dashes(mut ink: Ink, pattern: [f64], width: f64, kind: u32, color: u
         while at < len {
             let done = at + left <= len
             let to = if done { at + left } else { len }
-            if ix % 2 == 0 && to > at { ink.line(a.add(d.mul(at / len)), a.add(d.mul(to / len)), width, kind, color) }
+            if ix % 2 == 0 && to > at { ink.rule(a.add(d.mul(at / len)), a.add(d.mul(to / len)), width, kind, color, clip) }
             // What is left of a dash can be too little to change `at`, so its end is not found by subtracting.
             left = if done { 0.0 } else { left - (to - at) }
             at = to
