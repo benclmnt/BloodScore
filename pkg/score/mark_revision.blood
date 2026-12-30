@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// A new attachment belongs to its musical owner. An erasure names the
+/// mark itself, never a position among the owner's other children.
+@derive(Copy)
+priv enum MarkEdit {
+    Attach(ItemId)
+    Erase(ItemId)
+}
+
+/// Capture just the two edges that can change membership. A move or
+/// replacement of the owner itself supplies its own tree of attachments.
+pub struct MarkEdits {
+    priv limit: u64
+    priv edges: Map<ItemId, MarkEdit> = Map.new()
+    priv moved: Set<ItemId> = Set.new()
+}
+
+pub fn MarkEdits.new() -> MarkEdits { MarkEdits { limit: 0 } }
+
+pub fn Score.mark_edits(s: Score) -> MarkEdits { MarkEdits { limit: s.items.len() } }
+
+priv fn ElementType.mark_owner(k: ElementType) -> bool { k is .Chord | .Rest | .Note }
+
+pub fn MarkEdits.edge(mut edits: MarkEdits, s: Score, parent: ItemId, child: ItemId, adding: bool) -> bool {
+    if edits.limit == 0 { return false }
+    let k = s.kind(child)
+    if k.mark_owner() {
+        if child.index() < edits.limit && s.item(child).link != 0 { let _ = edits.moved.insert(child) }
+        return false
+    }
+    if !parent.ok() || parent.index() >= edits.limit || !s.kind(parent).mark_owner() { return false }
+    if k.is_unlinked_in(s.kind(parent)) || k.is_chord_part() || k.is_spanner() ||
+        k is .TremoloTwochord | .Parenthesis || s.is_generated(child) { return false }
+    if s.item(parent).link == 0 || s.original(parent) != parent { return false }
+    if adding && child.index() < edits.limit {
+        // Reattaching an existing mark is an owner change.
+        let _ = edits.edges.remove(child)
+        return false
+    }
+    if adding { edits.edges.insert(child, .Attach(parent)) }
+    else if child.index() < edits.limit { edits.edges.insert(child, .Erase(parent)) }
+    edits.edges.contains(child)
+}
+
+pub fn MarkEdits.owns(edits: MarkEdits, id: ItemId) -> bool {
+    let .Some(edge) = edits.edges.lookup(id) else { return false }
+    match edge { .Attach(owner) | .Erase(owner) => !edits.moved.contains(owner) }
+}
+
+fn MarkEdits.include_targets(edits: MarkEdits, s: Score, mut targets: EditTargets) {
+    for id in edits.edges.keys_view() {
+        if !edits.owns(id) { continue }
+        let edge = edits.edges.lookup(id) ?? continue
+        match edge {
+            .Attach(owner) => if s.alive(id) { targets.include(s, owner) }
+            .Erase(_) => targets.include(s, id)
+        }
+    }
+}
+
+/// One mark, projected only onto the occurrences that display it.
+pub struct NewMark {
+    pub source: ItemId
+    pub owners: Vec<PropertyOwner> = []
+}
+
+pub struct MarkRevision {
+    pub erase: Vec<PropertyOwner> = []
+    pub attach: Vec<NewMark> = []
+}
+
+@derive(Copy)
+pub struct MarkConflict { pub owner: PropertyOwner }
+
+/// A chord has only one roll and one single-chord tremolo. A link
+/// between the chords says nothing about who owns that slot.
+priv fn ElementType.mark_slot(k: ElementType) -> Option<Pid> {
+    match k {
+        .Arpeggio => .Some(.ArpeggioType)
+        .TremoloSinglechord => .Some(.TremoloType)
+        _ => .None
+    }
+}
+
+pub fn Score.displays_attachment(s: Score, owner: ItemId, kind: ElementType, beside: bool) -> bool {
+    if kind is .Lyrics { return !beside }
+    if kind is .Fingering { return !s.hides_fingering(owner) }
+    true
+}
+
+pub fn Doc.mark_revision(d: Doc, from: u64, edits: MarkEdits, targets: EditTargets, local: Vec<ItemId>) -> MarkRevision fails { MarkConflict } {
+    let src: view Score = d.scores[from]
+    let revision = MarkRevision {}
+    let removed: Set<(u64, ItemId)> = Set.new()
+    for id in edits.edges.keys_view() {
+        if !edits.owns(id) || !(edits.edges.lookup(id) is .Some(.Erase(_))) { continue }
+        let .Some(row) = targets.of(src, id) else { continue }
+        for target in row {
+            if !removed.insert((target.score, target.item)) { continue }
+            let dst: view Score = d.scores[target.score]
+            if src.kind(id).mark_slot() is .Some(pid) && src.get_int(id, pid) != dst.get_int(target.item, pid) {
+                fail MarkConflict { owner: PropertyOwner { score: target.score, item: dst.parent(target.item) } }
+            }
+            revision.erase.push(target)
+        }
+    }
+    for id in edits.edges.keys_view() {
+        let .Some(.Attach(parent)) = edits.edges.lookup(id) else { continue }
+        if !edits.owns(id) || !src.alive(id) || local.contains(id) { continue }
+        let .Some(row) = targets.of(src, parent) else { continue }
+        let kind = src.kind(id)
+        let mark = NewMark { source: id }
+        for owner in row {
+            if owner.score == from && owner.item == parent { continue }
+            if owner.score != from && src.get_bool(id, .ExcludeFromOtherParts) { continue }
+            let dst: view Score = d.scores[owner.score]
+            let there = owner.item
+            let beside = src.staves[src.staff_of(parent)].id != dst.staves[dst.staff_of(there)].id
+            if !dst.displays_attachment(there, kind, beside) { continue }
+            if kind.mark_slot().is_some() {
+                let old = dst.child(there, kind)
+                if old.ok() && !removed.contains((owner.score, old)) { fail MarkConflict { owner } }
+            }
+            mark.owners.push(owner)
+        }
+        if !mark.owners.is_empty() { revision.attach.push(move mark) }
+    }
+    move revision
+}

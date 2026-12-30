@@ -169,14 +169,14 @@ fn Journal.changed_after(j: Journal, id: ms_score.ItemId, pid: ms_score.Pid, whe
 
 /// The changes of the open action to the edited score. None if there are none to follow: an action that edits
 /// several scores, or arranges the staves of one, sees to all of them itself.
-fn Editor.journal(e: Editor, rest: bool = false) -> Option<Journal> {
+fn Editor.journal(e: Editor, marks: ms_score.MarkEdits, rest: bool = false) -> Option<Journal> {
     let .Some(m) = e.history.pending() else { return .None }
     let j = Journal { index: Map.new<u32, u64>() }
     let n = m.ops.len()
     if n == 0 { return .None }
     for i in 0..n {
         if m.ops[i].score.to_u64() != e.view.cur { return .None }
-        if !rest && m.ops[i].owner is .Shared { continue }
+        if !rest && m.ops[i].projected(marks) { continue }
         match m.ops[i].what {
             .Item { id, item } => {
                 let at = j.touch(id, item, (item.flags & ms_score.REMOVED) == 0)
@@ -269,7 +269,7 @@ priv fn Editor.drop_shown(mut e: Editor, j: Journal) {
 /// ever goes that way: nothing edits a copy. Rests that aren't shown now follow too, as they come back with what they had. What can't be changed in place is dropped, for `shape_rests` to copy anew.
 pub fn Editor.show_in_rests(mut e: Editor) {
     if !e.s().measures.any({ m => e.s().kind(m) is .Measure && e.s().measure(m).mmrest.ok() }) { return }
-    let .Some(j) = e.journal(true) else { return }
+    let .Some(j) = e.journal(e.attachments, true) else { return }
     e.drop_shown(j)
     let cur = e.view.cur
     let f = Follow { from: cur, to: cur, twins: [], bars: Map.new<u32, ms_score.ItemId>(), mates: Map.new<u32, Vec<ms_score.ItemId>>() }
@@ -311,6 +311,7 @@ fn Editor.follow_links(mut e: Editor) {
     let renewed = std.mem.take(mut e.renewed)
     let remade = std.mem.take(mut e.remade)
     let owed = std.mem.take(mut e.owed)
+    let marks = std.mem.replace(mut e.attachments, ms_score.MarkEdits.new())
     let anchors = std.mem.replace(mut e.anchors, ms_score.AnchorEdits.new())
     let labels = std.mem.replace(mut e.labels, ms_score.WordEdits.new())
     let players = std.mem.replace(mut e.players, ms_score.InstrumentEdits.new())
@@ -318,10 +319,10 @@ fn Editor.follow_links(mut e: Editor) {
     if !e.has_links() { return }
     let .Some(pending) = e.history.pending() else { return }
     let from = e.view.cur
-    let only_shared = !pending.ops.is_empty() && pending.ops.all({ op => op.owner is .Shared && op.score.to_u64() == from })
-    let other: Option<Journal> = if only_shared { .None } else { e.journal() }
+    let only_shared = !pending.ops.is_empty() && pending.ops.all({ op => op.projected(marks) && op.score.to_u64() == from })
+    let other: Option<Journal> = if only_shared { .None } else { e.journal(marks) }
     if !only_shared && other.is_none() { return }
-    let targets = e.doc.edit_targets(from, alone, labels, anchors)
+    let targets = e.doc.edit_targets(from, alone, labels, anchors, marks)
     let wording = e.doc.word_revision(from, labels, targets) catch {
         ms_score.WordConflict { source } => {
             e.refusal = .Some(e.word_conflict(source))
@@ -335,13 +336,23 @@ fn Editor.follow_links(mut e: Editor) {
             return
         }
     }
+    let membership = e.doc.mark_revision(from, marks, targets, unshared) catch {
+        ms_score.MarkConflict { owner } => {
+            e.refusal = .Some(independent_music(e.doc.scores[owner.score], owner.item))
+            return
+        }
+    }
+    if !membership.attach.is_empty() || !only_shared {
+        for s in e.doc.scores { e.doc.last_link = std.num.max(e.doc.last_link, s.last_link()) }
+    }
     let .Some(j) = other else {
         for to in 0..e.doc.scores.len() {
             e.view.cur = to
             e.write_labels(wording)
+            e.write_attachments(from, membership)
             e.write_anchors(timing)
             e.settle()
-            e.refresh_marked_notes()
+            if membership.attach.is_empty() && membership.erase.is_empty() { e.refresh_marked_notes() } else { e.finish_marks() }
             e.anchors = ms_score.AnchorEdits.new()
             e.labels = ms_score.WordEdits.new()
         }
@@ -349,9 +360,6 @@ fn Editor.follow_links(mut e: Editor) {
         return
     }
     if from != 0 && !alone { e.part_goes_alone(j) }
-    let top: u32 = e.doc.last_link
-    for s in e.doc.scores { top = std.num.max(top, s.last_link()) }
-    e.doc.last_link = top
     // Its own linked staves first: once another score has copied the rests of new measures these have links, and are no
     // longer known as what makes room for the notes (`drop_first_rests`).
     let order: Vec<u64> = [from]
@@ -380,6 +388,7 @@ fn Editor.follow_links(mut e: Editor) {
         }
         e.view.cur = to
         e.write_labels(wording)
+        e.write_attachments(from, membership)
         e.follow_into(mut f, j, inserted, changed_bars, instruments)
         if e.refusal.is_some() { e.view.cur = from; return }
         e.write_anchors(timing)
@@ -387,7 +396,7 @@ fn Editor.follow_links(mut e: Editor) {
         let words = std.mem.take(mut e.loose_words)
         e.loose_words = words.filter { x => !e.has_counterpart(f, x.word) }
         // The parts get these, too.
-        if to == from && e.hang_owed(f, owed) && e.journal() is .Some(more) { j = more }
+        if to == from && e.hang_owed(f, owed) && e.journal(marks) is .Some(more) { j = more }
         e.settle()
         // Which chords an arpeggio finds is for each staff to say: a linked one may have no other hand beside it.
         e.settle_arpeggios()
@@ -673,11 +682,7 @@ fn Follow.places(f: Follow, d: ms_score.Doc, id: ms_score.ItemId) -> Vec<Place> 
             let track = d.scores[f.to].track(p)
             // One that is gone, as of an edit that was undone, only counts if there is no other on its staff.
             if !alive_in(d.scores[f.to], p) && hosts.any({ x => x != p && d.scores[f.to].staff_of(x) == track / ms_score.VOICES && alive_in(d.scores[f.to], x) }) { continue }
-            if kind is .Lyrics && f.is_other(from, track / ms_score.VOICES) { continue }
-            if kind is .Fingering {
-                let ty = d.scores[f.to].staff_type(track / ms_score.VOICES, d.scores[f.to].tick(p))
-                if ty.is_tab() && !ty.fingering { continue }
-            }
+            if !d.scores[f.to].displays_attachment(p, kind, f.is_other(from, track / ms_score.VOICES)) { continue }
             out.push(Place { parent: p, track })
         }
         return out
