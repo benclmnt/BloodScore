@@ -21,7 +21,7 @@ static int skip_sleep(useconds_t us) { assert(us == 2000); return 0; }
 static int device_close(int fd) { assert(fd == 42); return 0; }
 #include "sound.c"
 
-static int drops, prepares, attempts, stalled;
+static int drops, prepares, attempts, stalled, partial;
 static int device_ioctl(int fd, unsigned long request, ...) {
     assert(fd == 42);
     if (request == SNDRV_PCM_IOCTL_DELAY) {
@@ -43,13 +43,17 @@ static ssize_t device_write(int fd, const void *data, size_t len) {
     attempts++;
     if (attempts == 1) {
         stalled = 1;
+        partial = 1;
         return 4;
     }
     if (stalled) {
         errno = EAGAIN;
         return -1;
     }
-    assert(len == 1020 && *(const int16_t *)data == 32767);
+    if (partial) {
+        assert(len == 1020 && *(const int16_t *)data == 32767);
+        partial = 0;
+    }
     return len;
 }
 int main(void) {
@@ -58,10 +62,16 @@ int main(void) {
     turn = 1;
     assert(studio_sound_write(samples, 512, 4096));
     assert(drops == 1 && prepares == 1 && studio_sound_played(1) == 256);
+    // Once more than a hardware buffer has been accepted, the PCM
+    // must have drained. A second independent stall can recover too.
+    for (int i = 0; i < 8; i++) assert(studio_sound_write(samples, 512, 4096));
+    stalled = 1;
+    assert(studio_sound_write(samples, 512, 4096));
+    assert(drops == 2 && prepares == 2 && studio_sound_played(1) == 2560);
     // A device that immediately fills again must still signal failure.
     stalled = 1;
     assert(!studio_sound_write(samples, 512, 4096));
-    assert(drops == 1 && pcm == -1 && studio_sound_played(1) == UINT64_MAX);
+    assert(drops == 2 && pcm == -1 && studio_sound_played(1) == UINT64_MAX);
     assert(studio_sound_played(2) == 0);
 }
 C
