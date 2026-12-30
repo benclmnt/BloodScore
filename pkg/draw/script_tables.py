@@ -129,8 +129,12 @@ def role(c):
     if tag in SYSTEMS or tag in ('Bhks', 'Modi', 'Newa', 'Sidd', 'Tirh'):
         if name.endswith(' VIRAMA'):
             return 5
-        if c in (0x93f, 0x9bf, 0x9c7, 0x9c8, 0xa3f, 0xabf, 0xb47, 0xbc6, 0xbc7, 0xbc8, 0x1031, 0x103c):
+        if c in (0x93f, 0x9bf, 0x9c7, 0x9c8, 0xa3f, 0xabf, 0xb47, 0xbc6, 0xbc7, 0xbc8, 0x1031):
             return 4
+        if c == 0x103c:  # Myanmar medial ra
+            return 8
+        if name.endswith(' NUKTA') or 'CONSONANT SIGN MEDIAL' in name:
+            return 9
         if tag in ('Deva', 'Gujr') and 'VOWEL SIGN' in name:
             return 7
         if cat.startswith('L'):
