@@ -1,6 +1,6 @@
 # Preparing a signed BloodScore update
 
-The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. The build job has only the public key. Keep all signing and publication outside that job. Live checks remain off pending a supported HTTPS transport and platform qualification.
+The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. The build job has only the public key. Keep all signing and publication outside that job. Studio asks about daily checks before contacting the release feed. Manual checks are available from Help.
 
 ## Build identity
 
@@ -13,7 +13,7 @@ public=$(tools/version.sh --public-key)
 printf '%s\n' "$tag" "$public"
 ```
 
-The desktop transport and delivery mode are defined together in `pkg/update/transport.blood`. A release using `.Off` has no update worker. A `.Notice` build has no installation destination and accepts no restart protocol. Only use `.Install` on Linux or Windows after the native restart and rollback tests pass. Keep macOS on notices when checks are enabled. If a release ships with checks off, its users must download the next version manually.
+The delivery policy in `pkg/update/identity.blood` applies to both production and rehearsal builds. Windows and Linux can install in place from a certified installation. An unpackaged build can only show the release page. macOS always uses that notice and accepts no installation or restart commands. Verify each native restart and rollback before publication.
 
 ## Moving from 0.1.2 to 0.1.3
 
@@ -140,7 +140,7 @@ If a check fails, keep the draft unpublished. Investigate and prepare a fresh se
 
 Run `(cd tools/update/https && blood pkg fetch)` to cache the locked Blood test dependencies. With external networking disabled and loopback available, run `tools/test-update-https.sh`. It runs one local TLS server and maps all requests to its ephemeral port on 127.0.0.1. The server first withholds an asset response until the HTTP client reports cancellation of the request. The next request runs on the same worker. A test-only certificate authority and signing key exercise two independent checks. An untrusted server and a mismatched release key must leave the cache empty. A trusted response must survive an asset redirect and read back with the expected notes. The test also resumes a four-byte archive over HTTPS. Both the original asset request and the redirect must ask for bytes 2 and 3. The final hash covers all four bytes. The last request receives HTTP 429 with a two-minute delay. The transport must return a retry time at least two minutes after the request began.
 
-The test workspace keeps Blood 0.0.25’s experimental HTTP and TLS packages out of the application. Their documentation warns against production use. The live update transport remains disabled.
+The production client in `pkg/update/transport.blood` uses the system trust store, public addresses and HTTPS only. Only the loopback test supplies a test CA and permits private addresses. Both paths share the same GET, response limits and header parsing. Blood 0.0.25 labels its HTTP, TLS and cryptography experimental and unaudited and warns against production use. Record that risk in the release decision. The pinned release key authenticates the manifest independently of TLS. Never publish a fixture-signed package.
 
 ## Rehearse interrupted transfers
 
