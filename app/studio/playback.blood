@@ -282,7 +282,7 @@ pub enum Sound {
     /// Something to hear by itself, `level` being the gain of each side; it cuts the one before short. It also goes out on
     /// MIDI channel `out`.
     Strike { strike: ms_midi.Strike, voice: Option<ms_synth.SoundChoice>, level: (f32, f32), ms: u64, out: Option<u8> }
-    /// The same for keys that are held until each is let go; more of them can join.
+    /// A held key joins any others, including while the score plays.
     Hold { strike: ms_midi.Strike, voice: Option<ms_synth.SoundChoice>, level: (f32, f32), out: Option<u8> }
     LetGo { key: u8 }
     /// One beat of the metronome, along with whatever is held.
@@ -343,7 +343,7 @@ struct Band {
     /// The lane of the last single strike. The next takes another, so what still dies away on this one keeps its gain;
     /// the score, which has the lanes too, is silent then.
     lane: u8 = 0
-    /// Keys held on `lane`, and the frames until they are let go.
+    /// Keys held on the preview input, and the frames until they are let go.
     held: Vec<u8> = []
     hold: u64 = 0
     /// They are let go one by one instead.
@@ -370,10 +370,10 @@ fn Band.new(rate: u32) -> Band { Band { player: ms_synth.Player.new(rate, POLYPH
 priv fn Band.apply_level(mut b: Band, lane: u64) {
     let strip = b.plan.lanes[lane].strip
     let (l, r) = if strip < b.levels.len() { b.levels[strip] } else { (1.0f32, 1.0f32) }
-    b.express(lane.to_u8(), (l, r), b.expression[lane])
+    b.express(.Lane(lane.to_u8()), (l, r), b.expression[lane])
 }
 
-priv fn Band.express(mut b: Band, lane: u8, gain: (f32, f32), expression: u8) {
+priv fn Band.express(mut b: Band, lane: ms_synth.Input, gain: (f32, f32), expression: u8) {
     let g = ms_synth.attenuation_gain(CHANNEL_VOLUME) * ms_synth.attenuation_gain(expression)
     b.player.set_level(lane, gain.0 * g, gain.1 * g)
 }
@@ -399,10 +399,8 @@ priv fn Band.bend(mut b: Band, c: Cue) {
 
 /// Moves to `from` seconds, `after` frames into what is being mixed; expression and pitch wheels set before it hold.
 fn Band.seek(mut b: Band, from: f64, after: u64 = 0) {
-    b.player.silence()
-    b.wire.hush(after)
-    b.held.clear()
-    b.by_hand = false
+    b.player.rewind()
+    b.wire.rewind(after)
     b.frame = micros(from) * b.rate / 1000000
     b.next = 0
     for e in mut b.expression { e = ms_synth.NATURAL_EXPRESSION }
@@ -449,8 +447,8 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
             b.tell(c, done)
             let lane = c.lane.to_u64()
             match c.kind {
-                .Attack => if lane < b.patches.len() { b.player.attack_zone(b.patches[lane], c.lane, c.key, c.velocity, c.cents.to_f64(), c.zone ?? c.key) }
-                .Release => b.player.release(c.lane, c.key)
+                .Attack => if lane < b.patches.len() { b.player.attack_zone(b.patches[lane], .Lane(c.lane), c.key, c.velocity, c.cents.to_f64(), c.zone ?? c.key) }
+                .Release => b.player.release(.Lane(c.lane), c.key)
                 .Pedal => b.player.pedal(c.lane, c.velocity >= PRESSED)
                 .Sostenuto => b.player.sostenuto(c.lane, c.velocity >= PRESSED)
                 .Bend => b.bend(c)
@@ -482,8 +480,8 @@ priv fn Band.count_in(mut b: Band, mut stereo: [f32]) -> u64 {
             // What is still held at the end is let go there.
             if b.frame_of(c) > b.counted && b.counted < end { break }
             if c.kind is .Release || b.counted < end { b.tell(Cue { lane: lane.to_u8(), ..c }, done) }
-            if c.kind is .Attack && b.counted < end { b.player.attack(b.patches[lane], lane.to_u8(), c.key, c.velocity) }
-            else if c.kind is .Release { b.player.release(lane.to_u8(), c.key) }
+            if c.kind is .Attack && b.counted < end { b.player.attack(b.patches[lane], .Lane(lane.to_u8()), c.key, c.velocity) }
+            else if c.kind is .Release { b.player.release(.Lane(lane.to_u8()), c.key) }
             b.clicked += 1
         }
         if done == frames || b.counted >= end { return done }
@@ -510,8 +508,8 @@ priv fn Band.mix_strike(mut b: Band, mut stereo: [f32]) {
 
 priv fn Band.let_go(mut b: Band, after: u64 = 0) {
     for key in b.held {
-        b.player.release(b.lane, key)
-        b.wire.release(after, b.lane, key)
+        b.player.release(b.preview_input(), key)
+        b.wire.release(after, b.preview_input(), key)
     }
     b.held.clear()
     b.by_hand = false
@@ -533,8 +531,8 @@ fn Band.press(mut b: Band, patch: u64, strike: ms_midi.Strike, level: (f32, f32)
 
 fn Band.lift(mut b: Band, key: u8) {
     if !b.by_hand || !b.held.contains(key) { return }
-    b.player.release(b.lane, key)
-    b.wire.release(0, b.lane, key)
+    b.player.release(b.preview_input(), key)
+    b.wire.release(0, b.preview_input(), key)
     b.held.retain { k => k != key }
     b.by_hand = !b.held.is_empty()
 }
@@ -543,29 +541,35 @@ fn Band.lift(mut b: Band, key: u8) {
 fn Band.click(mut b: Band, patch: u64, strong: bool, level: (f32, f32), out: Option<u8> = .None) {
     b.end_click()
     b.settle(CLICK_LANE)
-    b.express(CLICK_LANE, level, ms_synth.NATURAL_EXPRESSION)
+    b.express(.Lane(CLICK_LANE), level, ms_synth.NATURAL_EXPRESSION)
     let key = if strong { HIGH_BLOCK } else { LOW_BLOCK }
-    b.player.attack(patch, CLICK_LANE, key, CLICK_VELOCITY)
-    if out is .Some(channel) { b.wire.strike(0, CLICK_LANE, channel, key, CLICK_VELOCITY) }
+    b.player.attack(patch, .Lane(CLICK_LANE), key, CLICK_VELOCITY)
+    if out is .Some(channel) { b.wire.strike(0, .Lane(CLICK_LANE), channel, key, CLICK_VELOCITY) }
     b.ticking = CLICK_US * b.rate / 1000000
 }
 
 priv fn Band.end_click(mut b: Band) { for key in [HIGH_BLOCK, LOW_BLOCK] {
-    b.player.release(CLICK_LANE, key)
-    b.wire.release(0, CLICK_LANE, key)
+    b.player.release(.Lane(CLICK_LANE), key)
+    b.wire.release(0, .Lane(CLICK_LANE), key)
 } }
+
+/// The score owns all numbered lanes while rolling. When stopped,
+/// rotate through them so that a fading preview keeps its own level.
+priv fn Band.preview_input(b: Band) -> ms_synth.Input { if b.rolling { .Live } else { .Lane(b.lane) } }
 
 priv fn Band.next_lane(mut b: Band, strike: ms_midi.Strike, level: (f32, f32)) {
     b.let_go()
-    b.lane = if b.lane + 1 == CLICK_LANE { 0 } else { b.lane + 1 }
-    b.settle(b.lane)
-    b.express(b.lane, level, strike.expression ?? ms_synth.NATURAL_EXPRESSION)
+    if !b.rolling {
+        b.lane = if b.lane + 1 == CLICK_LANE { 0 } else { b.lane + 1 }
+        b.settle(b.lane)
+    }
+    b.express(b.preview_input(), level, strike.expression ?? ms_synth.NATURAL_EXPRESSION)
 }
 
 priv fn Band.attack(mut b: Band, patch: u64, strike: ms_midi.Strike, out: Option<u8>) {
     for t in strike.tones {
-        b.player.attack(patch, b.lane, t.key, t.velocity)
-        if out is .Some(channel) { b.wire.strike(0, b.lane, channel, t.key, t.velocity) }
+        b.player.attack(patch, b.preview_input(), t.key, t.velocity)
+        if out is .Some(channel) { b.wire.strike(0, b.preview_input(), channel, t.key, t.velocity) }
         b.held.push(t.key)
     }
 }
@@ -692,7 +696,7 @@ priv fn Band.cut(mut b: Band, turn: u64, playing: bool) needs { Speaker } {
 /// Rests the device at once, which ends the notes that are out.
 fn Band.stop(mut b: Band, turn: u64) needs { Speaker } {
     b.cut(turn, false)
-    b.wire.hush(0)
+    b.rest()
     b.send_out()
 }
 
@@ -718,7 +722,6 @@ fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool
         .Stop { turn: t } => {
             turn = t
             b.stop(turn)
-            b.rest()
             playing = false
         }
         .Strike { strike, voice, level, ms, out } => {
@@ -730,8 +733,6 @@ fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool
             playing = true
         }
         .Hold { strike, voice, level, out } => {
-            if b.rolling && playing { return }
-            b.rolling = false
             let patch = b.patch(mut fonts, (strike.patch.bank, strike.patch.program), voice)
             b.press(patch, strike, level, out)
             if !playing { b.cut(turn, true) }
@@ -760,7 +761,6 @@ fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool
         .Fonts { dir } => b.move_fonts(mut fonts, move dir)
         .Quit => {
             b.stop(turn)
-            b.rest()
             b.quit = true
         }
     }

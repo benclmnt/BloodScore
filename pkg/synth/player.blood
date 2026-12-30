@@ -118,7 +118,7 @@ priv struct Voice {
     patch: u64
     slot: u64
     bus: u64 = 0
-    channel: u8
+    channel: Input
     key: u8
     velocity: u8
     order: u64
@@ -180,7 +180,7 @@ priv fn cb_gain(cb: f64) -> f64 {
     if cb <= 0.0 { 1.0 } else if cb >= CB2AMP.len().to_f64() { 0.0 } else { CB2AMP[cb.to_u64()] }
 }
 
-priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: u8, key: u8, velocity: u8, rate: u32, order: u64, cents: f64) -> Voice {
+priv fn voice(r: Region, routes: [Modulator], patch: u64, slot: u64, channel: Input, key: u8, velocity: u8, rate: u32, order: u64, cents: f64) -> Voice {
     let mods = note_mods(routes[r.mod_start..r.mod_end], key, velocity)
     // fluid_voice_calculate_pitch scales around the sample's corrected
     // root. The rate conversion belongs to the denominator, not to pitch.
@@ -385,6 +385,17 @@ priv struct InstrumentBus {
     tail: u64 = 0
 }
 
+/// The keyboard can sound alongside all 256 scheduled channels. Its keys
+/// have their own gain, retriggers and releases, even at the same pitch.
+@derive(Copy, Eq)
+pub enum Input { Lane(u8), Live }
+
+priv const LANES: u64 = 256
+
+priv fn Input.index(input: Input) -> u64 {
+    match input { .Lane(n) => n.to_u64(), .Live => LANES }
+}
+
 pub struct Player {
     priv rate: u32
     priv buses: Vec<i32>
@@ -403,7 +414,7 @@ pub struct Player {
 
 pub fn Player.new(rate: u32, polyphony: u64) -> Player {
     assert rate > 0 && polyphony > 0
-    Player { rate, limit: polyphony, voices: Vec.with_capacity(polyphony), buses: Vec.filled(polyphony, NEW_PAN), levels: Vec.filled(256, ChannelMix {}) }
+    Player { rate, limit: polyphony, voices: Vec.with_capacity(polyphony), buses: Vec.filled(polyphony, NEW_PAN), levels: Vec.filled(LANES + 1, ChannelMix {}) }
 }
 
 // Each score instrument has its own FluidSynth, shared by its articulation
@@ -431,7 +442,7 @@ fn Player.set_pool(mut player: Player, channel: u8, sequence: u8, strip: TrackMi
 // fluid_voice_get_overflow_prio, with FluidSynth's default weights.
 // Prefer older and quieter layers, especially those already released.
 priv fn Player.priority(player: Player, v: Voice) -> f32 {
-    let level = player.levels[v.channel.to_u64()]
+    let level = player.levels[v.channel.index()]
     let score: f32 = if level.percussion { 4000.0 } else if v.has_noteoff { -2000.0 }
         else if v.gate is .Key { 0.0 } else { -1000.0 }
     let age = std.num.max(1, player.elapsed - v.started)
@@ -469,7 +480,7 @@ priv fn Player.steal(mut player: Player, first: u64, end: u64) -> Option<u64> {
 // fluid_synth_alloc_voice_LOCAL takes the first available synthesis slot.
 priv fn Player.start_voice(mut player: Player, move v: Voice) {
     if v.done { return }
-    let first = player.levels[v.channel.to_u64()].instrument * player.limit
+    let first = player.levels[v.channel.index()].instrument * player.limit
     let end = first + player.limit
     let bus = first
     while bus < end && player.buses[bus] == IN_USE { bus += 1 }
@@ -505,9 +516,9 @@ priv fn Player.start_voice(mut player: Player, move v: Voice) {
 }
 
 /// Sets a channel's gain (1 is unity) on each side, for sounding voices too.
-pub fn Player.set_level(mut player: Player, channel: u8, left: f32, right: f32) {
-    player.levels[channel.to_u64()].left = left
-    player.levels[channel.to_u64()].right = right
+pub fn Player.set_level(mut player: Player, channel: Input, left: f32, right: f32) {
+    player.levels[channel.index()].left = left
+    player.levels[channel.index()].right = right
 }
 
 /// Pitch wheel affects ongoing and future notes without changing sample position.
@@ -525,7 +536,7 @@ pub fn Player.pedal(mut player: Player, channel: u8, down: bool) {
     player.levels[channel.to_u64()].pedal = down
     if !down {
         for v in mut player.voices {
-            if v.channel == channel && v.gate is .Sustain { v.has_noteoff = true }
+            if v.channel == .Lane(channel) && v.gate is .Sustain { v.has_noteoff = true }
         }
     }
 }
@@ -542,7 +553,7 @@ pub fn Player.sostenuto(mut player: Player, channel: u8, down: bool) {
     player.levels[channel.to_u64()].sostenuto = if down { player.next_order } else { 0 }
     if !down {
         for v in mut player.voices {
-            if v.channel == channel && v.gate is .Sostenuto { v.has_noteoff = true }
+            if v.channel == .Lane(channel) && v.gate is .Sostenuto { v.has_noteoff = true }
         }
     }
 }
@@ -557,13 +568,13 @@ priv fn Voice.note_off(mut v: Voice, level: ChannelMix) {
 /// CC120 kills sound immediately, CC123 releases keys through the pedal.
 pub fn Player.stop_channel(mut player: Player, channel: u8, immediate: bool) {
     if immediate {
-        for v in player.voices { if v.channel == channel { player.buses[v.bus] = v.last_pan } }
-        player.voices.retain { v => v.channel != channel }
+        for v in player.voices { if v.channel == .Lane(channel) { player.buses[v.bus] = v.last_pan } }
+        player.voices.retain { v => v.channel != .Lane(channel) }
         return
     }
     let level = player.levels[channel.to_u64()]
     for v in mut player.voices {
-        if v.channel == channel { v.note_off(level) }
+        if v.channel == .Lane(channel) { v.note_off(level) }
     }
 }
 
@@ -592,6 +603,14 @@ pub fn Player.silence(mut player: Player) {
     for bus in mut player.buses { bus = NEW_PAN }
 }
 
+/// At a loop boundary only the score restarts. Keep live voices and
+/// their synthesis slots, including any release tails.
+pub fn Player.rewind(mut player: Player) {
+    player.voices.retain { v => v.channel is .Live }
+    for bus in mut player.buses { bus = NEW_PAN }
+    for v in player.voices { player.buses[v.bus] = IN_USE }
+}
+
 pub fn Player.install(mut player: Player, move patch: Patch) -> u64 {
     let index = player.patches.len()
     player.patches.push(move patch)
@@ -606,19 +625,19 @@ pub fn Player.uninstall(mut player: Player) {
 
 pub fn Player.active(player: Player) -> u64 { player.voices.len() }
 
-pub fn Player.release(mut player: Player, channel: u8, key: u8) {
+pub fn Player.release(mut player: Player, channel: Input, key: u8) {
     for v in mut player.voices {
-        if v.channel == channel && v.key == key && v.gate is .Key && !v.has_noteoff { v.note_off(player.levels[channel.to_u64()]) }
+        if v.channel == channel && v.key == key && v.gate is .Key && !v.has_noteoff { v.note_off(player.levels[channel.index()]) }
     }
 }
 
-pub fn Player.attack(mut player: Player, patch: u64, channel: u8, key: u8, velocity: u8, cents: f64 = 0.0) {
+pub fn Player.attack(mut player: Player, patch: u64, channel: Input, key: u8, velocity: u8, cents: f64 = 0.0) {
     player.attack_zone(patch, channel, key, velocity, cents, key)
 }
 
 /// The tuned key `zone_key` selects the sample only. Pitch, modulators and note-off
 /// identity all use the actual key passed to fluid_synth_alloc_voice.
-pub fn Player.attack_zone(mut player: Player, patch: u64, channel: u8, key: u8, velocity: u8, cents: f64, zone_key: u8) {
+pub fn Player.attack_zone(mut player: Player, patch: u64, channel: Input, key: u8, velocity: u8, cents: f64, zone_key: u8) {
     if velocity == 0 { player.release(channel, key); return }
     if patch >= player.patches.len() { return }
     // fluid_synth_release_voice_on_same_note_LOCAL: a restrike of a
@@ -628,7 +647,7 @@ pub fn Player.attack_zone(mut player: Player, patch: u64, channel: u8, key: u8, 
     for v in mut player.voices {
         if v.channel != channel || v.key != key { continue }
         if v.gate is .Sostenuto { order = v.order }
-        v.note_off(player.levels[channel.to_u64()])
+        v.note_off(player.levels[channel.index()])
     }
     for i in 0..player.patches[patch].regions.len() {
         let r: view Region = player.patches[patch].regions[i]
@@ -692,7 +711,7 @@ fn Player.render(mut player: Player, mut stereo: [f32], offset: u64) {
         let n = std.num.min(stereo.len() - at, 2 * BLOCK)
         for v in mut player.voices {
             if v.done { continue }
-            let channel = player.levels[v.channel.to_u64()]
+            let channel = player.levels[v.channel.index()]
             player.instruments[channel.instrument].active = true
             v.mix(player.patches[v.patch], channel, player.filter_enabled, mut player.instruments[channel.instrument].samples[0..n])
             if v.done { player.buses[v.bus] = v.last_pan; finished = true }
