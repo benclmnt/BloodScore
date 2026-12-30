@@ -355,16 +355,19 @@ HEAD_CASES = {
     "untagged-heads": (None, True, "CFCF"),
     "unassigned-heads": ("a", False, "CFCF"),
     "implicit-heads": (None, False, "CFCF"),
+    "inferred-untagged-heads": (None, True, "CFCF", True),
+    "inferred-implicit-heads": (None, False, "CFCF", True),
 }
 
 
-def drum_heads(binary, root, key, numbered, steps):
+def drum_heads(binary, root, key, numbered, steps, infer=False):
     song, first, back = root / "hits.musicxml", root / "first.mscx", root / "back.mscx"
+    options = ["--musicxml-infer-text-type"] if infer else []
     hits = [(key, step, head) for step, head in zip(steps, ["x", "normal"] * 2, strict=True)]
     for part, pitch in (("Tambourine", 54), ("Snare", 38)):
         kit = [("a", part, pitch if numbered else None)]
         song.write_text(musicxml_drums(part, kit, hits))
-        check(binary, root, ["-o", first, song], 0, root, first)
+        check(binary, root, [*options, "-o", first, song], 0, root, first)
         check(binary, root, ["-o", back, first], 0, root, back)
         # A pitched substitute can keep the MIDI number and notehead.
         # Check the unpitched spelling on a real export as well.
