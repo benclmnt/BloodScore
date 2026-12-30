@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Linux x86-64, Git Bash or headless macOS. Use the desktop CI dependencies and an unprivileged
-# disposable environment. The only release source is a local fixture.
+# disposable environment. The scripted editor uses a local feed. The
+# manual migration uses the normal editor with the fixture identity.
 set -euo pipefail
 target=
-if [[ ${1:-} == --check ]]; then
+package=false
+if [[ ${1:-} == --windows-package ]]; then
+    [[ $# == 1 && $(uname -s) == MINGW* ]] || exit 2
+    package=true
+elif [[ ${1:-} == --check ]]; then
     [[ $# == 2 && -n $2 ]] || exit 2
     target=$2
 else
@@ -30,6 +35,11 @@ export REFERENCE
 touch .desktop-rehearsal
 umask 022
 if [[ $(uname -s) == MINGW* && -z $cache ]]; then unset BLOOD_PKG_CACHE; fi
+if [[ $package == true ]]; then
+    bash "$fixture/instrument.sh" package
+    pwsh -NoProfile -File tools/app-windows.ps1 -Reference "$REFERENCE" -Out "$ROOT/out/BloodScore-windows-x64.zip"
+    exit
+fi
 if [[ -n $target ]]; then
     # Check the real entry point and both disposable versions with the
     # requested platform's services, without linking or starting a GUI.

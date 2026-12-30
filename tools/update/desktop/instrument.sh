@@ -4,14 +4,11 @@
 set -euo pipefail
 src=$(cd "$(dirname "$0")/../../.." && pwd)
 # A failed standalone [[ ... ]] does not trigger errexit in Bash 3.2.
-if [[ "$PWD" -ef "$src" || ! -f .desktop-rehearsal || $# != 1 || ($1 != 3 && $1 != 4) ]]; then
-    echo 'Run instrumentation only in a marked disposable copy for patch 3 or 4.' >&2
+if [[ "$PWD" -ef "$src" || ! -f .desktop-rehearsal || $# != 1 || ($1 != 3 && $1 != 4 && $1 != package) ]]; then
+    echo 'Run instrumentation only in a marked disposable copy for a test package or patch 3 or 4.' >&2
     exit 2
 fi
 fixture=$src/tools/update/desktop
-cp "$fixture/drive.blood" app/studio/
-cp "$fixture/release.blood" pkg/update/transport.blood
-tools/version.sh "0.1.$1"
 # Keep the distribution and version parser identical to release builds.
 # Check the fixture identity before any executable can start.
 key=$(cat "$src/tools/update/fixture-public")
@@ -20,6 +17,12 @@ sed -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
     pkg/update/identity.blood >identity.tmp
 mv identity.tmp pkg/update/identity.blood
 [[ $(tools/version.sh --public-key) == "$key" ]] || exit 1
+# The manual migration opens the real editor with --shot. Only the
+# identity changes. It has no scripted driver or local feed.
+if [[ $1 == package ]]; then exit 0; fi
+tools/version.sh "0.1.$1"
+cp "$fixture/drive.blood" app/studio/
+cp "$fixture/release.blood" pkg/update/transport.blood
 # Interpolations in the generated entry point belong to Blood.
 # shellcheck disable=SC2016
 sed -e '/^pub fn main() -> u8 {/a\
