@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Only this disposable test workspace links the experimental HTTP and TLS packages.
+# The disposable workspace supplies the test CA, server and loopback address.
 # Prefetch its pinned test dependencies with blood pkg fetch before going offline.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)

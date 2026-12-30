@@ -32,8 +32,10 @@ elif [[ $# != 0 ]]; then
 fi
 mkdir "$work/update"
 cp "$root"/pkg/update/*.blood "$work/update/"
+# The standalone launcher and process probes never open a connection.
+rm "$work/update/transport.blood"
 # Staging tests exercise Blood's native directory handles.
-sed -e "s/^    version: .*/    version: \"$version\"/" -e '/^    version:/a\
+sed -e '/Dep { name: "http",/d' -e "s/^    version: .*/    version: \"$version\"/" -e '/^    version:/a\
     ffi: Ffi { symbols: ["GetConsoleProcessList", "FreeConsole", "GetStartupInfoW", "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "CloseHandle"] }
 ' "$root/pkg/update/package.blood" >"$work/update/package.blood"
 # Pin the same first-party ZIP reader as the desktop workspace.
