@@ -95,6 +95,7 @@ cp "$root/tools/update/launch.blood" update/launch_tests.blood
 # Only the test workspace gets this entry point and fixture key. The
 # external helper comes from the old build. The candidate has its own
 # compiled version and must load the matching resource from its new home.
+cp "$root/tools/update/probe.blood" update/
 cp "$root/tools/update/helper.blood" update/main.blood
 build_probe() {
     printf 'namespace update\nconst BUILD_PATCH: u32 = %s\n' "$2" >update/version.blood
