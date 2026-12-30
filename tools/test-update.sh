@@ -25,7 +25,7 @@ mkdir "$work/update"
 cp "$root"/pkg/update/*.blood "$work/update/"
 # Staging tests exercise Blood's native directory handles.
 sed '/^    version:/a\
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi { symbols: ["GetConsoleProcessList", "FreeConsole", "GetStartupInfoW", "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "CloseHandle"] }
 ' "$root/pkg/update/package.blood" >"$work/update/package.blood"
 # Pin the same first-party ZIP reader as the desktop workspace.
 printf 'Lock {\n  deps: [\n    LockedDep {\n' >"$work/package.lock"
@@ -44,7 +44,7 @@ build_launcher() {
     printf 'namespace update\nconst LAUNCH_KEY: str = "%s"\n' "$1" >update/key.blood
     cat >update/main.blood <<'BLOOD'
 namespace update
-pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+fn start_launcher() -> u8 needs { std.sys.Host, std.os.Libc } {
     let key = digest(LAUNCH_KEY) ?? return 1
     launch_selected(key) catch { _ => {
         std.sys.Stdio.eprintln("BloodScore could not verify or open this installation.")
@@ -53,11 +53,13 @@ pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
 }
 BLOOD
     if [[ $(uname -s) == MINGW* ]]; then
+        cp "$root/tools/update/console.blood" update/
         # Blood derives the FileDescription shown by Explorer from the build name.
         blood build --frozen update.main -o "BloodScore Studio.exe"
         mv "BloodScore Studio.exe" launcher.exe
         pwsh -NoProfile -ExecutionPolicy RemoteSigned -File "$root/tools/icon-windows.ps1" "$work/launcher.exe"
     else
+        echo 'pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } { start_launcher() }' >>update/main.blood
         blood build --frozen update.main -o launcher.exe
     fi
 }
