@@ -33,20 +33,23 @@ pub struct TieConflict { pub score: u64, pub head: ItemId }
 
 /// Only index the sounds touched by this command. A written voice
 /// contributes exactly one attack, and may print several divisions.
-priv struct TieIndex {
+priv struct DivisionIndex {
     voices: Map<SourceNote, u64> = Map.new()
     starts: Map<(u64, u64, Boundary), ItemId> = Map.new()
     ends: Map<(u64, u64, Boundary), ItemId> = Map.new()
     occurrences: Vec<Vec<(u64, u64)>> = []
+    /// When the edit changes a whole stem, even a head without a
+    /// link in another reading must be accounted for.
+    stems: Set<u32> = Set.new()
 }
 
-priv fn TieIndex.include(mut t: TieIndex, id: SourceNote) {
+priv fn DivisionIndex.include(mut t: DivisionIndex, id: SourceNote) {
     if t.voices.contains(id) { return }
     t.voices.insert(id, t.occurrences.len())
     t.occurrences.push([])
 }
 
-priv fn TieIndex.collect(mut t: TieIndex, d: Doc, scans: [NoteTable], sources: NoteSources) fails { TieConflict } {
+priv fn DivisionIndex.collect(mut t: DivisionIndex, d: Doc, scans: [NoteTable], sources: NoteSources) fails { TieConflict } {
     for i in 0..scans.len() {
         if !d.is_used(i) { continue }
         let s: view Score = d.scores[i]
@@ -54,8 +57,11 @@ priv fn TieIndex.collect(mut t: TieIndex, d: Doc, scans: [NoteTable], sources: N
             let item = s.items[k]
             if item.kind != .Note || item.flags & REMOVED != 0 { continue }
             let .Some((id, offset)) = sources.anchor(i, scans[i].anchors[item.data.to_u64()]) else { continue }
-            let .Some(row) = t.voices.lookup(id) else { continue }
             let head = ItemId.of(k)
+            let .Some(row) = t.voices.lookup(id) else {
+                if !t.stems.is_empty() && t.stems.contains(s.item(s.parent(head)).link) { fail TieConflict { score: i, head } }
+                continue
+            }
             if item.link != 0 && !sources.consistent(item.link, id) { fail TieConflict { score: i, head } }
             let track = s.track(head)
             if offset.is_zero() { t.occurrences[row].push((i, track)) }
@@ -69,7 +75,7 @@ priv fn TieIndex.collect(mut t: TieIndex, d: Doc, scans: [NoteTable], sources: N
 /// A part linked only at the old attack would lose the new one, and
 /// vice versa. Preserve a proven identity at each resulting attack.
 /// Independent file groups must never be combined to do so.
-priv fn TieRevision.keep_attack(mut plan: TieRevision, d: Doc, index: TieIndex, row: u64, at: Boundary, why: TieConflict) fails { TieConflict } {
+priv fn TieRevision.keep_attack(mut plan: TieRevision, d: Doc, index: DivisionIndex, row: u64, at: Boundary, why: TieConflict) fails { TieConflict } {
     let link: Option<u32> = .None
     let group = plan.groups.len()
     let missing = false
@@ -94,7 +100,7 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> Ti
     let scans: Vec<NoteTable> = []
     let sources = d.note_sources(d.voice_map(), mut scans)
     let src: view Score = d.scores[from]
-    let index = TieIndex {}
+    let index = DivisionIndex {}
     let changes: Map<Boundary, (Boundary, ItemId)> = Map.new()
     let targets: Map<Boundary, Boundary> = Map.new()
     for (a, b) in pairs {
@@ -146,4 +152,97 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> Ti
         }
     }
     move plan
+}
+
+/// A shorter final value changes the release of every sound on that
+/// stem. Each view can keep its own written onset and preceding ties.
+@derive(Copy)
+pub struct WrittenRelease {
+    pub chord: ItemId
+    pub value: Duration
+    /// A rest fills the time released by the same source chord.
+    pub owner: ItemId
+    priv heads: u64 = 1
+}
+
+@derive(Copy)
+priv struct EarlierEnd {
+    owner: ItemId
+    by: Fraction
+}
+
+@derive(Copy)
+pub struct ReleaseConflict { pub chord: ItemId }
+
+/// Resolve the end of a sound in every voice, even a voice linked only
+/// at its attack. A chord cannot move the release of an extra note.
+pub fn Doc.shorten(d: Doc, from: u64, requested: [(ItemId, Duration)]) -> Vec<Vec<WrittenRelease>> fails { ReleaseConflict } {
+    if requested.is_empty() { return [] }
+    let scans: Vec<NoteTable> = []
+    let sources = d.note_sources(d.voice_map(), mut scans)
+    let index = DivisionIndex {}
+    let changes: Map<Boundary, EarlierEnd> = Map.new()
+    let src: view Score = d.scores[from]
+    for (chord, value) in requested {
+        let why = ReleaseConflict { chord }
+        let link = src.item(chord).link
+        if link != 0 { let _ = index.stems.insert(link) }
+        let length = src.actual_ticks(chord)
+        let written = src.chord_rest(chord).ticks
+        let kept = value.fraction()
+        if kept <= FRACTION_ZERO || kept >= written || length <= FRACTION_ZERO { fail why }
+        let by = length.checked_div(written.checked_div(written.sub(kept)) ?? fail why) ?? fail why
+        let head = src.first_child(chord)
+        for _ in 0..src.chord_rest(chord).notes {
+            let (id, offset) = sources.anchor(from, scans[from].anchors[src.at(head)]) ?? fail why
+            let end = boundary(id, offset.add(length))
+            if changes.lookup(end) is .Some(old) {
+                if old.by != by { fail why }
+            } else {
+                changes.insert(end, EarlierEnd { owner: chord, by })
+                index.include(id)
+            }
+            head = src.next(head)
+        }
+    }
+    index.collect(d, scans, sources) catch {
+        _ => fail ReleaseConflict { chord: requested[0].0 }
+    }
+    let views: Vec<Vec<WrittenRelease>> = [[] for _ in d.scores]
+    let rows: Map<(u64, ItemId), u64> = Map.new()
+    for end in changes.keys_view() {
+        let edit = changes.lookup(end) ?? continue
+        let why = ReleaseConflict { chord: edit.owner }
+        let row = index.voices.lookup(end.sound) ?? fail why
+        for (i, track) in index.occurrences[row] {
+            let s: view Score = d.scores[i]
+            let head = index.ends.lookup((i, track, end)) ?? fail why
+            if s.note(head).tie_for.ok() { fail why }
+            let chord = s.parent(head)
+            let length = s.actual_ticks(chord)
+            if length <= edit.by { fail why }
+            let left = length.checked_add(edit.by.neg()) ?? fail why
+            let time = s.chord_rest(chord).ticks.checked_div(length.checked_div(left) ?? fail why) ?? fail why
+            let value = Duration.exact(time) ?? fail why
+            let key = (i, chord)
+            if rows.lookup(key) is .Some(at) {
+                let earlier = views[i][at]
+                views[i][at].heads += 1
+                if earlier.value.fraction() != time || earlier.owner != edit.owner { fail why }
+            } else {
+                rows.insert(key, views[i].len())
+                views[i].push(WrittenRelease { chord, value, owner: edit.owner })
+            }
+        }
+    }
+    for i in 0..views.len() {
+        if !d.is_used(i) { continue }
+        let s: view Score = d.scores[i]
+        for change in views[i] {
+            if change.heads != s.chord_rest(change.chord).notes.to_u64() {
+                fail ReleaseConflict { chord: change.owner }
+            }
+        }
+    }
+    move views
 }
