@@ -214,29 +214,117 @@ priv fn link_local_pair(mut s: ms_score.Score, note: ms_score.ItemId, main: ms_s
     }
 }
 
-// A linked view can point at another view in this part. Follow the
-// same kind of object all the way to its source before assigning groups
-// or reading voices. Most parts refer straight to the master.
+// EIDs in 4.6 and later name objects in the whole project. A chain
+// may pass through another part before it reaches the master, or end
+// at an object that exists only in a part.
 priv struct PartTargets {
-    priv path: Vec<ms_score.Eid> = []
-    priv next: Map<(ms_score.ElementType, ms_score.Eid), ms_score.Eid> = Map.new()
+    path: Vec<ms_score.Eid> = []
+    next: Map<(ms_score.ElementType, ms_score.Eid), ms_score.Eid> = Map.new()
+    groups: Map<(ms_score.ElementType, ms_score.Eid), PartGroup> = Map.new()
 }
 
-priv fn part_targets(part: ms_score.Score, refs: LinkRequests, ids: LinkRegister) -> PartTargets {
+@derive(Copy)
+priv enum Member {
+    Staff(u64)
+    Item(ms_score.ItemId)
+}
+
+@derive(Copy)
+priv struct InPart {
+    score: u64
+    member: Member
+}
+
+priv fn InPart.group(at: InPart, mut parts: Vec<ReadPart>, mut last: u32) -> u32 {
+    match at.member {
+        .Staff(i) => link_number(mut parts[at.score].score.staves[i].link, mut last)
+        .Item(x) => link_number(mut parts[at.score].score.items[x.index()].link, mut last)
+    }
+}
+
+priv fn InPart.join(at: InPart, mut parts: Vec<ReadPart>, link: u32) {
+    match at.member {
+        .Staff(i) => parts[at.score].score.staves[i].link = link
+        .Item(x) => parts[at.score].score.items[x.index()].link = link
+    }
+}
+
+priv struct PartGroup {
+    members: Vec<InPart> = []
+    owner: Option<InPart> = .None
+}
+
+priv fn PartTargets.request(mut t: PartTargets, kind: ms_score.ElementType, eid: ms_score.Eid, at: InPart) {
+    let key = (kind, eid)
+    let g = t.groups.remove(key) ?? PartGroup {}
+    g.members.push(at)
+    t.groups.insert(key, move g)
+}
+
+priv fn PartTargets.register(mut t: PartTargets, kind: ms_score.ElementType, eid: ms_score.Eid, at: InPart) fails { Error } {
+    if eid == ms_score.NO_EID { return }
+    let key = (kind, eid)
+    let .Some(g) = t.groups.remove(key) else { return }
+    if g.owner.is_some() { fail .Archive }
+    g.owner = .Some(at)
+    t.groups.insert(key, move g)
+}
+
+priv fn join_part_targets(mut parts: Vec<ReadPart>, ids: LinkRegister, mut last: u32) fails { Error } {
+    // Ordinary projects link straight to the master. Only index the
+    // other files when the master alone cannot answer a request.
+    if !parts.any({ p => p.refs.staves.any({ r => !ids.staves.contains(r.1) })
+        || p.refs.items.any({ r => !ids.items.contains(r.1) }) }) { return }
     let targets = PartTargets {}
-    if refs.staves.any({ x => !ids.staves.contains(x.1) }) {
-        for (staff, to) in refs.staves {
-            let eid = part.staves[staff].eid
+    for p in parts {
+        for (staff, to) in p.refs.staves {
+            let eid = p.score.staves[staff].eid
             if eid != ms_score.NO_EID && !ids.staves.contains(eid) { targets.next.insert((.Staff, eid), to) }
         }
-    }
-    if refs.items.any({ x => !ids.items.contains(x.1) }) {
-        for (id, to) in refs.items {
-            let eid = eid_of(part, id)
-            if eid != ms_score.NO_EID && !ids.items.contains(eid) { targets.next.insert((part.kind(id), eid), to) }
+        for (id, to) in p.refs.items {
+            let eid = eid_of(p.score, id)
+            if eid != ms_score.NO_EID && !ids.items.contains(eid) { targets.next.insert((p.score.kind(id), eid), to) }
         }
     }
-    move targets
+    // Replace indirect master links before the voice map is inferred.
+    // Only roots outside the master need a group of their own.
+    for i in 0..parts.len() {
+        for k in 0..parts[i].refs.staves.len() {
+            let (staff, to) = parts[i].refs.staves[k]
+            let eid = targets.source(.Staff, to)
+            parts[i].refs.staves[k] = (staff, eid)
+            if !ids.staves.contains(eid) {
+                targets.request(.Staff, eid, InPart { score: i, member: .Staff(staff) })
+            }
+        }
+        for k in 0..parts[i].refs.items.len() {
+            let (x, to) = parts[i].refs.items[k]
+            let kind = parts[i].score.kind(x)
+            let eid = targets.source(kind, to)
+            parts[i].refs.items[k] = (x, eid)
+            if !ids.items.contains(eid) {
+                targets.request(kind, eid, InPart { score: i, member: .Item(x) })
+            }
+        }
+    }
+    if targets.groups.is_empty() || parts.len() < 2 { return }
+    for i in 0..parts.len() {
+        let s: view ms_score.Score = parts[i].score
+        for staff in 0..s.staves.len() {
+            targets.register(.Staff, s.staves[staff].eid, InPart { score: i, member: .Staff(staff) })?
+        }
+        for k in 1..s.eids.len() {
+            let x = ms_score.ItemId.of(k)
+            targets.register(s.kind(x), s.eids[k], InPart { score: i, member: .Item(x) })?
+        }
+    }
+    for key in targets.groups.keys_view() {
+        let g = targets.groups.get_view(key) ?? continue
+        let .Some(root) = g.owner else { continue }
+        if !g.members.any({ at => at.score != root.score }) { continue }
+        let link = root.group(mut parts, mut last)
+        for at in g.members { at.join(mut parts, link) }
+    }
 }
 
 priv fn PartTargets.source(mut targets: PartTargets, kind: ms_score.ElementType, eid: ms_score.Eid) -> ms_score.Eid {
@@ -255,20 +343,17 @@ priv fn PartTargets.source(mut targets: PartTargets, kind: ms_score.ElementType,
 
 priv fn excerpt_links(mut part: ms_score.Score, mut master: ms_score.Score, mut ids: LinkRegister, refs: LinkRequests, mut last: u32, diagnostic: bool, mut voices: VoiceSources) {
     let local = LinkRequests {}
-    let targets = part_targets(part, refs, ids)
     for (staff, main) in refs.legacy {
         if main >= master.staves.len() { continue }
         part.staves[staff].link = link_number(mut master.staves[main].link, mut last)
     }
-    for (staff, target) in refs.staves {
-        let eid = targets.source(.Staff, target)
+    for (staff, eid) in refs.staves {
         if ids.staves.lookup(eid) is .Some(main) {
             part.staves[staff].link = link_number(mut master.staves[main].link, mut last)
         } else { local.staves.push((staff, eid)) }
     }
     let pairs: Vec<(ms_score.ItemId, ms_score.ItemId)> = []
-    for (id, target) in refs.items {
-        let eid = targets.source(part.kind(id), target)
+    for (id, eid) in refs.items {
         if ids.items.lookup(eid) is .Some(main) && master.kind(main) == part.kind(id) {
             part.items[id.index()].link = link_number(mut master.items[main.index()].link, mut last)
             record_voice(mut voices, part, id, master.staves, master.track(main))
