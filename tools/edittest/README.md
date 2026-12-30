@@ -795,6 +795,11 @@ cannot also change the expected result.
 
 * `case proof-braille >/l%%#d4` checks that the treble clef, two sharps and
   common meter survive a line break in Braille export.
+  The cases in `app/edittest/braille_tests.blood` compare the BRF music
+  lines and individual panel cells with the expected signs, live and
+  after MSCZ reopen. Vary one finger, picking letter, string number,
+  ornament interval, harmonic, syllable or chord symbol. Move the end
+  of a trill or pedal into the next bar and read each bar separately.
 * `case proof-lyrics Day by day now` sets verse one on a single bar of
   numbered notes. Each word in the lyric chart must match the input and
   its digit, accidental and octave marks must match the engraved note.
