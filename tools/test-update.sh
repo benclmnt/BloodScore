@@ -18,7 +18,7 @@ mkdir "$work/update"
 cp "$root"/pkg/update/*.blood "$work/update/"
 # Staging tests exercise Blood's native directory handles.
 sed '/^    version:/a\
-    ffi: Ffi { symbols: ["GetConsoleProcessList", "GetConsoleWindow", "ShowWindow"], windows: Link { libs: ["user32"] } }
+    ffi: Ffi { symbols: ["GetConsoleProcessList", "FreeConsole", "GetStartupInfoW", "CreateProcessW", "WaitForSingleObject", "GetExitCodeProcess", "CloseHandle"] }
 ' "$root/pkg/update/package.blood" >"$work/update/package.blood"
 # Pin the same first-party ZIP reader as the desktop workspace.
 printf 'Lock {\n  deps: [\n    LockedDep {\n' >"$work/package.lock"
