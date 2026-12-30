@@ -3,7 +3,7 @@ namespace ms_score
 
 /// One sounding note across all its printed occurrences. A NoteId from
 /// the spelling scan is meaningful only inside a single score.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub struct SourceNote { priv row: u64 }
 
 @derive(Copy, Eq)
@@ -100,7 +100,7 @@ priv fn Attack.place(a: Attack) -> PrintedAttack {
 /// A linked head identifies a sound only at the same offset in the
 /// same source voice and over the same uninterrupted interval.
 @derive(Copy, Eq)
-pub struct LinkedSound {
+priv struct LinkedSound {
     priv line: u64
     priv pitch: i32
     priv onset: Fraction
@@ -113,29 +113,14 @@ priv fn Attack.sound(a: Attack, offset: Fraction) -> Option<LinkedSound> {
     .Some(LinkedSound { line, pitch: a.note.pitch, onset: a.note.onset, length: a.note.length, offset })
 }
 
-/// Resolve just one chain during a pitch edit. The caller supplies the
-/// common pitch before the edit. Jumps and cross-voice ties can belong
-/// to the same playback chain without representing a single attack.
-pub fn VoiceMap.linked_sound(v: VoiceMap, score: u64, s: Score, head: ItemId, chain: [ItemId], pitch: i32) -> Option<LinkedSound> {
-    let .Some(line) = v.source(score, s.track(head)) else { return .None }
-    let n = Note { voice: s.track(head), pitch, onset: FRACTION_ZERO, length: FRACTION_ZERO }
-    let offset: Option<Fraction> = .None
-    let prev = NO_ITEM
-    for x in chain {
-        let chord = s.parent(x)
-        if !chord.ok() || !(s.kind(chord) is .Chord) || !(s.kind(s.parent(chord)) is .Segment) { return .None }
-        let at = s.tick(chord)
-        if !prev.ok() { n.onset = at }
-        if !n.reaches(s, x, at) || prev.ok() && s.sustained_from(x) != .Some(prev) { return .None }
-        if x == head { offset = .Some(n.length) }
-        let length = s.actual_ticks(chord)
-        if length <= FRACTION_ZERO { return .None }
-        n.length = n.length.add(length)
-        prev = x
-    }
-    let .Some(at) = offset else { return .None }
-    let a = Attack { score, line: .Some(line.line_track()), note: n }
-    a.sound(at)
+@derive(Copy)
+priv enum Agreement { Single, Shared(u64), Conflict }
+
+@derive(Copy)
+priv struct HeadLink {
+    row: u64
+    offset: Fraction
+    agreement: Agreement = .Single
 }
 
 // A tie chain may be linked at its attack in one part and at a later
@@ -143,7 +128,7 @@ pub fn VoiceMap.linked_sound(v: VoiceMap, score: u64, s: Score, head: ItemId, ch
 priv struct Joining {
     attacks: Vec<Attack> = []
     parent: Vec<u64> = []
-    links: Map<u32, (u64, Fraction)> = Map.new()
+    links: Map<u32, HeadLink> = Map.new()
     differences: Vec<NoteDifference> = []
 }
 
@@ -158,17 +143,19 @@ priv fn Joining.root(mut j: Joining, row: u64) -> u64 {
 }
 
 priv fn Joining.connect(mut j: Joining, link: u32, row: u64, offset: Fraction) {
-    let .Some((other, at)) = j.links.lookup(link) else {
-        j.links.insert(link, (row, offset))
+    let .Some(group) = j.links.lookup(link) else {
+        j.links.insert(link, HeadLink { row, offset })
         return
     }
-    let a = j.attacks[other]
+    let a = j.attacks[group.row]
     let b = j.attacks[row]
-    if a.line.is_none() || a.sound(at) != b.sound(offset) {
+    if a.line.is_none() || a.sound(group.offset) != b.sound(offset) {
+        j.links.insert(link, HeadLink { agreement: .Conflict, ..group })
         j.differences.push(.Link(a.place(), b.place()))
         return
     }
-    let x = j.root(other)
+    if group.agreement is .Single { j.links.insert(link, HeadLink { agreement: .Shared(row), ..group }) }
+    let x = j.root(group.row)
     let y = j.root(row)
     j.parent[std.num.max(x, y)] = std.num.min(x, y)
 }
@@ -237,19 +224,44 @@ priv fn MusicViews.compare(mut v: MusicViews, master: SoundingVoice, part: Sound
     }
 }
 
-pub fn Doc.music_views(d: Doc) -> MusicViews {
-    let tracks = d.voice_map()
+/// A head belongs to one attack even when its link is different from
+/// the link at the start of the tie. Resolve all views before editing
+/// any copy. The edited view supplies its pitches before the command.
+pub struct NoteSources {
+    priv scans: Vec<NoteTable> = []
+    priv bases: Vec<u64> = []
+    priv ids: Vec<SourceNote> = []
+    priv links: Map<u32, HeadLink> = Map.new()
+    priv notes: Vec<Attack> = []
+    priv differences: Vec<NoteDifference> = []
+}
+
+pub fn NoteSources.source(v: NoteSources, score: u64, row: u64) -> Option<SourceNote> {
+    let .Some(a) = v.scans[score].anchors[row] else { return .None }
+    .Some(v.ids[v.bases[score] + a.id.row])
+}
+
+/// A link to a continuation is evidence only if it has a counterpart,
+/// agrees at every occurrence and did not collapse ambiguous unisons.
+pub fn NoteSources.confirms(v: NoteSources, link: u32, note: SourceNote) -> bool {
+    let .Some(group) = v.links.lookup(link) else { return false }
+    let .Shared(peer) = group.agreement else { return false }
+    v.ids[group.row] == note && v.ids[peer] == note
+}
+
+pub fn Doc.note_sources(d: Doc, tracks: VoiceMap, edited: u64 = 0, original: Map<ItemId, i32> = Map.new()) -> NoteSources {
     let j = Joining {}
-    let scans: Vec<NoteTable> = []
+    let v = NoteSources {}
     for score in 0..d.scores.len() {
         let s: view Score = d.scores[score]
+        v.bases.push(j.attacks.len())
         // Keep the heads needed by undo in their original slots. They
         // have no sounding attacks and cannot join an active tie chain.
         if !d.is_used(score) {
-            scans.push(NoteTable { anchors: std.Vec.filled(s.notes.len(), .None) })
+            v.scans.push(NoteTable { anchors: std.Vec.filled(s.notes.len(), .None) })
             continue
         }
-        let t = NoteTable.read(s)
+        let t = if score == edited { NoteTable.read(s, original) } else { NoteTable.read(s) }
         let base = j.attacks.len()
         for n in t.notes {
             j.parent.push(j.attacks.len())
@@ -260,15 +272,24 @@ pub fn Doc.music_views(d: Doc) -> MusicViews {
             let .Some(a) = t.anchors[item.data.to_u64()] else { continue }
             j.connect(item.link, base + a.id.row, a.offset)
         }
-        scans.push(move t)
+        v.scans.push(move t)
     }
+    v.ids = j.sources(mut v.notes)
+    v.links = std.mem.take(mut j.links)
+    v.differences = std.mem.take(mut j.differences)
+    move v
+}
+
+pub fn Doc.music_views(d: Doc) -> MusicViews {
+    let tracks = d.voice_map()
+    let sources = d.note_sources(tracks)
+    let scans = std.mem.take(mut sources.scans)
     let index = d.item_index()
     let properties = d.view_properties(index)
     let v = MusicViews { index, properties: move properties }
-    let ids = j.sources(mut v.notes)
-    v.differences = std.mem.take(mut j.differences)
+    v.notes = std.mem.take(mut sources.notes)
+    v.differences = std.mem.take(mut sources.differences)
     let voices = [scans[i].voices(d.scores[i].ntracks()) for i in 0..scans.len()]
-    let base: u64 = 0
     for score in 0..scans.len() {
         for track in 0..d.scores[score].ntracks() {
             let .Some(source) = tracks.source(score, track) else { continue }
@@ -280,14 +301,13 @@ pub fn Doc.music_views(d: Doc) -> MusicViews {
         for row in 0..t.anchors.len() {
             let h = d.scores[score].notes[row]
             let source: HeadSource = match t.anchors[row] {
-                .Some(a) => .Sounding(ids[base + a.id.row], a.offset)
+                .Some(a) => .Sounding(sources.ids[sources.bases[score] + a.id.row], a.offset)
                 .None => .Local(h.pitch)
             }
             heads.push(printed(h, source, v.index.order[score]))
         }
         v.heads.push(move heads)
         v.parts.push(d.scores[score].item_view(v.index.order[score], tracks, score))
-        base += t.notes.len()
     }
     move v
 }
