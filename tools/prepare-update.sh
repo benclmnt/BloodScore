@@ -10,12 +10,10 @@ if [[ $# -lt 10 || $# -gt 12 || $5 != v* || ! $5 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
 fi
 signer=$1 packages=$2 hashes=$3 output=$4 tag=$5
 shift 4
+. "$(dirname "$0")/update/macos-image.sh"
 work=$(mktemp -d "${TMPDIR:-/tmp}/prepare-update.XXXXXXXX")
-mounted=no
 cleanup() {
-  if [[ $mounted == yes ]]; then
-    hdiutil detach "$work/mac" >&2 || { echo "Could not detach $work/mac" >&2; return 1; }
-  fi
+  detach_update_image || return 1
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -45,14 +43,5 @@ unpack() {
 }
 unpack "$work/BloodScore-windows-x64.zip" BloodScore "$work/windows"
 unpack "$work/$linux.tar.gz" "$linux" "$work/linux"
-hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$work/mac" "$work/BloodScore.dmg" >&2
-mounted=yes
-plist="$work/mac/BloodScore.app/Contents/Info.plist"
-id=$(plutil -extract CFBundleIdentifier raw "$plist")
-version=$(plutil -extract CFBundleShortVersionString raw "$plist")
-if [[ $id != org.bloodscore.studio || $version != "${tag#v}" ]]; then
-  echo "Expected org.bloodscore.studio ${tag#v}, found $id $version" >&2
-  exit 1
-fi
-codesign --verify --deep --strict "$work/mac/BloodScore.app"
+mount_update_image "$work/BloodScore.dmg" "$work/mac" "${tag#v}"
 "$signer" prepare "$work" "$output" "$@"

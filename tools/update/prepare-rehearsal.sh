@@ -9,10 +9,10 @@ case $(tools/version.sh) in
     0.1.2|0.1.3) tools/version.sh "$1" ;;
     *) echo 'Expected the 0.1.3 candidate branch' >&2; exit 1 ;;
 esac
-# Only the first Windows and Linux packages exercise the manual upgrade.
+# Only the first packages exercise the manual upgrade.
 if [[ $1 == 0.1.4 ]]; then exit 0; fi
 case $(uname -s) in
-    Darwin) exit 0 ;;
+    Darwin) archive=BloodScore.dmg ;;
     Linux) archive=BloodScore-studio-0.1.2-x86_64-linux-gnu.tar.gz ;;
     MINGW*|MSYS*) archive=BloodScore-windows-x64.zip ;;
     *) exit 2 ;;

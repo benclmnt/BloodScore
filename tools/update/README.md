@@ -27,7 +27,7 @@ Repeat with the exact reviewed candidate after any signing or repackaging. Put t
 xvfb-run -a tools/test-update-manual.sh published final "$digest"
 ```
 
-On Windows use Git Bash. Local runs leave the registry alone.
+On Windows use Git Bash. Local runs leave the registry alone. On Apple Silicon put both disk images in their respective directories. The script mounts each image read-only, checks the bundle version and signature and copies the app into the temporary installation. It leaves Applications alone.
 
 ```sh
 tools/test-update-manual.sh published final "$digest"
@@ -41,7 +41,7 @@ Run **Rehearse desktop updates** on the reviewed 0.1.2 or 0.1.3 checkout. The wo
 
 The Windows and Linux jobs test each extracted package, check the CLI version and record the archive digest on the build host. Only the original ZIPs, tarballs and checksum files go into the one-day rehearsal artifacts. The 0.1.3 jobs also check the manual upgrade from published 0.1.2 and run the separate disposable desktop tests, including restart and rollback.
 
-The Mac job runs the isolated process, notice and loopback HTTPS tests. It then builds both disk images and supplies the native packages and recorded digests to `tools/test-update-release.sh`. Look for verification of both releases, a restored selection and rejection of the changed inventory. The signed copies use the public test fixture and stay in temporary storage. Never publish any rehearsal artifact.
+The Mac job runs the isolated process, notice and loopback HTTPS tests. It also opens a saved project before the manual upgrade from the published 0.1.2 disk image, in the 0.1.3 candidate and after rollback. It builds both disk images and supplies the native packages and recorded digests to `tools/test-update-release.sh`. Look for verification of both releases, a restored selection and rejection of the changed inventory. The signed copies use the public test fixture and stay in temporary storage. Never publish any rehearsal artifact.
 
 This checks the packaging process. Repeat the offline rehearsal below with the actual reviewed release files before publication.
 

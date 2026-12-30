@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Offline migration from the last release without an update identity.
-# Use a disposable Linux user under Xvfb or a Windows runner with Git Bash.
+# Use a disposable profile on Mac, Linux under Xvfb or Windows with Git Bash.
 set -euo pipefail
 if [[ $# != 3 || ! $3 =~ ^[0-9a-f]{64}$ ]]; then
     echo 'usage: tools/test-update-manual.sh PUBLISHED_DIRECTORY CANDIDATE_DIRECTORY CANDIDATE_SHA256' >&2
     exit 2
 fi
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-case $(uname -s) in
+. "$ROOT/tools/update/macos-image.sh"
+host=$(uname -s)
+case $host in
+    Darwin)
+        [[ $(uname -m) == arm64 && $(id -u) != 0 ]] || exit 1
+        published=687c1d9e06326488ded4be77db3974076d041d7e470a5c84614f03e3727ac043
+        cli=BloodScore.app/Contents/MacOS/bscore studio=BloodScore.app/Contents/MacOS/studio ;;
     Linux)
         [[ $(uname -m) == x86_64 && $(id -u) != 0 && -n ${DISPLAY:-} ]] || exit 1
         published=df9a860c78f4fdc94d95c4bbe4115318cd9e08ce1af6f4d09f93c6036761e515
@@ -16,30 +22,43 @@ case $(uname -s) in
     MINGW*|MSYS*)
         published=a91efc753ed6e61a428917d8c7750a9d2588933ad822fb02768f22912f39711c
         cli=bscore.exe studio=studio.exe ;;
-    *) echo 'Requires Linux x86-64 or Windows x64' >&2; exit 2 ;;
+    *) echo 'Requires Apple Silicon, Linux x86-64 or Windows x64' >&2; exit 2 ;;
 esac
 [[ $published != "$3" ]] || exit 1
 work=$(mktemp -d "${TMPDIR:-/tmp}/upgrade.XXXXXXXX")
 work=$(cd "$work" && pwd)
-trap 'rm -rf "$work"' EXIT
+cleanup() {
+    detach_update_image || return 1
+    rm -rf "$work"
+}
+trap cleanup EXIT
 # Copy before checking. Never unpack into an existing installation.
 unpack() {
-    local version=$1 source=$2 expected=$3 dest=$4 root=BloodScore
+    local version=$1 source=$2 expected=$3 dest=$4 folder=BloodScore archive
     mkdir "$work/unpack"
-    if [[ $cli == bin/* ]]; then
-        root="BloodScore-studio-$version-x86_64-linux-gnu"
-        cp "$source/$root.tar.gz" "$work/package"
+    case $host in
+        Darwin) archive=BloodScore.dmg ;;
+        Linux) folder="BloodScore-studio-$version-x86_64-linux-gnu"; archive=$folder.tar.gz ;;
+        *) archive=BloodScore-windows-x64.zip ;;
+    esac
+    cp "$source/$archive" "$work/$archive"
+    if [[ $host == Darwin ]]; then
+        (cd "$work" && echo "$expected  $archive" | shasum -a 256 -c -)
+        mount_update_image "$work/$archive" "$work/mac" "$version"
+        mkdir "$work/unpack/$folder"
+        ditto "$work/mac/BloodScore.app" "$work/unpack/$folder/BloodScore.app"
+        detach_update_image
+        codesign --verify --strict --deep "$work/unpack/$folder/BloodScore.app"
     else
-        cp "$source/BloodScore-windows-x64.zip" "$work/package"
+        (cd "$work" && echo "$expected  $archive" | sha256sum -c -)
+        if [[ $host == Linux ]]; then
+            tar xzf "$work/$archive" -C "$work/unpack"
+        else
+            unzip -q "$work/$archive" -d "$work/unpack"
+        fi
     fi
-    (cd "$work" && echo "$expected  package" | sha256sum -c -)
-    if [[ $cli == bin/* ]]; then
-        tar xzf "$work/package" -C "$work/unpack"
-    else
-        unzip -q "$work/package" -d "$work/unpack"
-    fi
-    rm "$work/package"
-    mv "$work/unpack/$root" "$dest"
+    rm "$work/$archive"
+    mv "$work/unpack/$folder" "$dest"
     rmdir "$work/unpack"
     [[ -s $dest/$cli && -s $dest/$studio ]] || exit 1
 }
@@ -50,7 +69,8 @@ mkdir -m 700 "$work/profile"
 export HOME="$work/profile" XDG_RUNTIME_DIR="$work/profile"
 unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME WAYLAND_DISPLAY
 if [[ $cli == *.exe ]]; then
-    export APPDATA="$(cygpath -w "$HOME")"
+    APPDATA=$(cygpath -w "$HOME")
+    export APPDATA
 fi
 cd "$work"
 cp "$REFERENCE/src/vtest/scores/accidental-12.mscz" original.mscz
