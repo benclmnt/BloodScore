@@ -60,8 +60,6 @@ struct Journal {
     /// The measures and frames as they were, if some were added or removed.
     measures: Option<Vec<ms_score.ItemId>> = .None
     measure_staves: Vec<(ms_score.ItemId, u64)> = []
-    /// Parts whose instruments changed.
-    parts: Vec<u64> = []
     /// Keys and chord names changed for the score is now shown at another pitch, which is its own affair.
     renamed: bool = false
 }
@@ -90,8 +88,8 @@ struct Follow {
     /// Additional written divisions of the same source note. They
     /// share its pitch, never its head settings or file links.
     divisions: Vec<(ms_score.ItemId, PitchEdit)> = []
-    /// Parts (`Part.id`) whose instrument another one has replaced.
-    replaced: Vec<u64> = []
+    /// Destinations of the shared instrument timeline in this view.
+    players: Vec<ms_score.PlayerPlace> = []
 }
 
 /// Where a counterpart belongs.
@@ -225,7 +223,6 @@ fn Editor.journal(e: Editor) -> Option<Journal> {
             }
             .MeasureStaff { measure, staff, .. } => if !j.measure_staves.contains((measure, staff)) { j.measure_staves.push((measure, staff)) }
             .Measures(list) => if j.measures.is_none() { j.measures = .Some(list.clone()) }
-            .Part { at, .. } => if !j.parts.contains(at) { j.parts.push(at) }
             .Staves(_) | .Excerpts(_) => return .None
             .ConcertPitch(_) => j.renamed = true
             _ => {}
@@ -323,6 +320,7 @@ fn Editor.follow_links(mut e: Editor) {
     let renewed = std.mem.take(mut e.renewed)
     let remade = std.mem.take(mut e.remade)
     let owed = std.mem.take(mut e.owed)
+    let players = std.mem.replace(mut e.players, ms_score.InstrumentEdits.new())
     let alone = std.mem.replace(mut e.alone, false)
     if !e.has_links() { return }
     let .Some(j) = e.journal() else { return }
@@ -341,6 +339,10 @@ fn Editor.follow_links(mut e: Editor) {
         e.refusal = .Some(why)
         return
     }
+    let .Some(instruments) = e.doc.instrument_revision(from, players) else {
+        e.refusal = .Some(.LinkedInstrument)
+        return
+    }
     for to in order {
         if !e.doc.is_used(to) || alone && to != from { continue }
         let twins = voices.links(from, to)
@@ -348,12 +350,13 @@ fn Editor.follow_links(mut e: Editor) {
         let f = Follow { from, to, twins, bars: Map.new<u32, ms_score.ItemId>(), mates: Map.new<u32, Vec<ms_score.ItemId>>(), signs: signs.clone(), unshared: unshared.clone(), renewed: renewed.clone(), remade: remade.clone() }
         f.find_mates(e.doc, j)
         f.divisions = pitches.by_score.remove(to) ?? []
+        f.players = instruments.take(to)
         if f.conflict(e.doc, j) is .Some(why) {
             e.refusal = .Some(why)
             return
         }
         e.view.cur = to
-        e.follow_into(mut f, j, inserted, changed_bars)
+        e.follow_into(mut f, j, inserted, changed_bars, instruments)
         if e.refusal.is_some() { e.view.cur = from; return }
         // Whether a word ends with a syllable that went is settled where that was edited, and taken over with the rest.
         let words = std.mem.take(mut e.loose_words)
@@ -368,6 +371,7 @@ fn Editor.follow_links(mut e: Editor) {
         e.finish_marks()
         // What this inserted here is no news for the next one.
         e.inserted.clear()
+        e.players = ms_score.InstrumentEdits.new()
         e.signs.clear()
         e.unshared.clear()
         e.renewed.clear()
@@ -811,7 +815,7 @@ priv fn Follow.removals(f: Follow, d: ms_score.Doc, j: Journal) -> Vec<ms_score.
 }
 
 /// Brings the current score, `f.to`, up to date with the changes in the journal of `f.from`.
-fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inserted], changed_bars: [ChangedBars]) {
+fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inserted], changed_bars: [ChangedBars], instruments: ms_score.InstrumentRevision) {
     let held: Vec<HeldSigns> = []
     if f.to != f.from {
         for x in changed_bars {
@@ -819,7 +823,7 @@ fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inser
             if f.bars.lookup(first.raw) is .Some(a) && f.bars.lookup(last.raw) is .Some(b) { held.push(held_signs(e.s(), a, b)) }
         }
     }
-    if f.to != f.from { e.follow_measures(mut f, j, inserted, changed_bars) }
+    if f.to != f.from { e.follow_measures(mut f, j, inserted, changed_bars, instruments) }
     e.join_tuplets(mut f, j)
     if inserted.is_empty() { e.join_shortened(mut f, j) }
     // What stays, but goes from one chord to another: its counterparts may go with those of the old chord, and be made anew.
@@ -996,20 +1000,9 @@ fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inser
         for t in f.twins { if t.from == staff && !t.complete() && e.repeat_place(bar, t.staff) > 0 && !e.s().repeat_sign(bar, t.staff).ok() { e.set_repeat_place(bar, t.staff, 0) } }
     }
     e.fill_first_voices(f, j)
-    if f.to == f.from || j.parts.is_empty() || !e.s().first_measure().ok() { return }
-    // Notes that nothing in the score takes along are written for the new instrument as well, now that the keys are there.
-    e.settle()
-    let linked = links_there(e.doc.scores[f.from])
-    for at in j.parts {
-        let id = e.doc.scores[f.from].parts[at].id
-        for i in 0..e.s().parts.len() { if e.s().parts[i].id == id { e.respell_part(i, ms_score.FRACTION_ZERO, e.s().end_tick(), linked) } }
-    }
-    // The part made for an instrument is called after the one that replaces it (`MasterNotationParts::replaceInstrument`).
-    for x in e.doc.excerpts.clone() {
-        if x.initial_part == 0 || !f.replaced.contains(x.initial_part) || f.to != (if x.score == f.from { 0 } else { x.score }) { continue }
-        for p in e.doc.scores[f.from].parts.clone() {
-            if p.id == x.initial_part && std.text.lower(p.name) != std.text.lower(x.name) { e.rename_excerpt(x.score, e.doc.unique_name(p.name)) }
-        }
+    if !f.players.is_empty() && e.s().first_measure().ok() {
+        e.settle()
+        e.finish_players(f, instruments, links_there(e.doc.scores[f.from]))
     }
 }
 
@@ -1107,7 +1100,7 @@ fn alive_in(s: ms_score.Score, id: ms_score.ItemId) -> bool {
 }
 
 /// Adds and removes measures where the edited score has, and gives those that stay their lengths and repeats.
-fn Editor.follow_measures(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inserted], changed_bars: [ChangedBars]) {
+fn Editor.follow_measures(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inserted], changed_bars: [ChangedBars], instruments: ms_score.InstrumentRevision) {
     if j.measures is .Some(old) {
         let now = e.doc.scores[f.from].measures.clone()
         let doomed: Set<ms_score.ItemId> = Set.new()
@@ -1188,23 +1181,7 @@ fn Editor.follow_measures(mut e: Editor, mut f: Follow, j: Journal, inserted: [I
         }
         e.stale = true
     }
-    // After the time, as these are where they belong already.
-    for at in j.parts {
-        let part = e.doc.scores[f.from].parts[at].clone()
-        for i in 0..e.s().parts.len() {
-            if e.s().parts[i].id != part.id { continue }
-            let new = e.s().parts[i].clone()
-            if new.instrument_at(ms_score.FRACTION_ZERO).id != part.instrument_at(ms_score.FRACTION_ZERO).id {
-                new.name = part.name.clone()
-                f.replaced.push(part.id)
-            }
-            new.instruments = part.instruments.clone()
-            // Known difference: in MuseScore, parts that were there keep the old one.
-            new.prefer_sharp_flat = part.prefer_sharp_flat
-            e.flip(.Part { at: i, part: Box.new(move new) })
-            e.stale = true
-        }
-    }
+    e.place_players(f, instruments)
     for t in j.items {
         if !t.was || !t.row || !(e.doc.scores[f.from].kind(t.id) is .Measure) || gone(e.doc.scores[f.from], t.id) { continue }
         if f.bars.lookup(t.id.raw) is .Some(bar) {
