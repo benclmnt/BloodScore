@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// A change of speed has one origin and ratio for every selected
+/// source voice. A player's divisions within a sound stay their own.
+@derive(Copy)
+pub struct RangeScale {
+    pub start: Fraction
+    pub stop: Fraction
+    pub by: Fraction
+}
+
+pub fn RangeScale.at(r: RangeScale, tick: Fraction) -> Option<Fraction> {
+    r.start.checked_add(tick.checked_add(r.start.neg())?.checked_div(r.by.inverse())?)
+}
+
+@derive(Copy)
+pub struct ScaledValue {
+    pub id: ItemId
+    pub at: Fraction
+    pub duration: Duration
+}
+
+@derive(Copy)
+pub struct ScaledTuplet {
+    pub id: ItemId
+    pub at: Fraction
+    pub ticks: Fraction
+    pub base: Duration
+}
+
+pub struct ScaledVoice {
+    pub groups: Vec<ScaledTuplet> = []
+    pub track: u64
+    pub values: Vec<ScaledValue> = []
+    pub consumed: Vec<ItemId> = []
+    pub fill_until: Fraction
+}
+
+/// Compare complete sounds, including unisons, independently of the
+/// number of written stems or the order of the heads on each stem.
+priv struct ScaledPassage {
+    attacks: Set<SourceNote> = Set.new()
+    voice: ScaledVoice
+}
+
+priv fn ScaledPassage.read(mut p: ScaledPassage, i: u64, s: Score, scan: NoteTable, sources: NoteSources, chord: ItemId, range: RangeScale) -> bool {
+    let head = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        let .Some((id, offset)) = sources.anchor(i, scan.anchors[s.at(head)]) else { return false }
+        let link = s.item(head).link
+        if link != 0 && !sources.consistent(link, id) { return false }
+        if offset.is_zero() {
+            if !p.attacks.insert(id) { return false }
+        } else if !p.attacks.contains(id) { return false }
+        let tie = s.note(head).tie_for
+        if tie.ok() && s.kind(tie) == .Tie {
+            let end = s.spanner(tie).end
+            if !end.ok() || s.tick(end) >= range.stop { return false }
+        }
+        head = s.next(head)
+    }
+    true
+}
+
+/// A group keeps its ratio and ordered children. Each enclosing
+/// group must still fit in a single bar, including in a closed part.
+priv fn RangeScale.group(r: RangeScale, s: Score, id: ItemId) -> Option<ScaledTuplet> {
+    let t = s.tuplet(id)
+    let last = t.tick.checked_add(s.actual_ticks(id))?
+    if t.tick < r.start || last > r.stop { return .None }
+    let at = r.at(t.tick)?
+    let m = s.measure_at(at)
+    if !m.ok() || r.at(last)? > s.measure(m).tick.checked_add(s.measure(m).ticks)? { return .None }
+    let unit = Duration.new(t.base, t.base_dots.to_i32()).fraction()
+    let base = Duration.exact(unit.checked_div(r.by.inverse())?)?
+    .Some(ScaledTuplet { id, at, base, ticks: t.ticks.checked_div(r.by.inverse())? })
+}
+
+priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, scan: NoteTable, sources: NoteSources,
+        anchors: RhythmAnchors) -> Option<ScaledPassage> {
+    let end = r.at(r.stop)?
+    let limit = r.stop.max(end)
+    if limit > s.end_tick() { return .None }
+    let p = ScaledPassage { voice: ScaledVoice { track, fill_until: limit } }
+    let staff = track / VOICES
+    let stretch = s.time_stretch(staff, r.start)
+    let groups: Set<ItemId> = Set.new()
+    // Additional voices can start late or be empty for whole bars.
+    // Missing time there is silence, never a division of a sounding note.
+    let sparse = track % VOICES != 0
+    let next = r.start
+    let seg = s.first_segment(s.measure_at(r.start), SEG_CHORD_REST)
+    while seg.ok() && s.tick(seg) < limit {
+        let cr = s.el(seg, track)
+        let tick = s.tick(seg)
+        seg = s.next_segment_across(seg, SEG_CHORD_REST)
+        if !cr.ok() { continue }
+        if tick < r.start {
+            if tick.checked_add(s.actual_ticks(cr))? > r.start { return .None }
+            continue
+        }
+        if tick < next || !sparse && tick != next || !(s.kind(cr) is .Chord | .Rest) || s.time_stretch(staff, tick) != stretch { return .None }
+        let value = s.chord_rest(cr)
+        if s.child(cr, .TremoloTwochord).ok() { return .None }
+        let t = value.tuplet
+        while t.ok() && groups.insert(t) {
+            p.voice.groups.push(r.group(s, t)?)
+            t = s.tuplet(t).tuplet
+        }
+        next = tick.checked_add(s.actual_ticks(cr))?
+        if tick >= r.stop {
+            // The longer passage can spend silence after the selection,
+            // never an attack, a line endpoint or a player's adjustment.
+            if s.kind(cr) != .Rest || anchors.keeps_rest(s, cr) { return .None }
+            p.voice.consumed.push(cr)
+            p.voice.fill_until = limit.max(next)
+            continue
+        }
+        if next > r.stop || !p.read(i, s, scan, sources, cr, r) { return .None }
+        let at = r.at(tick)?
+        let duration = Duration.exact(value.ticks.checked_div(r.by.inverse())?)?
+        let m = s.measure_at(at)
+        if !m.ok() || s.time_stretch(staff, at) != stretch { return .None }
+        let bar: view Measure = s.measure(m)
+        if r.at(next)? > bar.tick.checked_add(bar.ticks)? {
+            if s.kind(cr) != .Rest || anchors.keeps_rest(s, cr) { return .None }
+            p.voice.consumed.push(cr)
+        } else {
+            p.voice.values.push(ScaledValue { id: cr, at, duration })
+        }
+    }
+    if !sparse && next < limit { return .None }
+    .Some(move p)
+}
+
+/// Pick each musical voice once, then resolve all its written slots
+/// before touching any of them. Hidden slots do not supply music.
+pub fn Doc.scale_range(d: Doc, from: u64, selected: [ItemId], range: RangeScale) -> Vec<Vec<ScaledVoice>> fails { VoiceConflict } {
+    let tracks = d.voice_map()
+    let lines: Map<u64, ItemId> = Map.new()
+    for id in selected {
+        let source = tracks.source(from, d.scores[from].track(id)) ?? fail VoiceConflict.Missing
+        lines.insert(source.line_track(), id)
+    }
+    let scans: Vec<NoteTable> = []
+    let sources = d.note_sources(tracks, mut scans)
+    let plan: Vec<Vec<ScaledVoice>> = [[] for _ in d.scores]
+    let originals: Map<u64, Set<SourceNote>> = Map.new()
+    for i in 0..d.scores.len() {
+        if !d.is_used(i) { continue }
+        let s: view Score = d.scores[i]
+        let anchors = s.rhythm_anchors()
+        for track in 0..s.ntracks() {
+            let source = tracks.source(i, track) ?? continue
+            let line = source.line_track()
+            let id = lines.lookup(line) ?? continue
+            let why = VoiceConflict.Reading(id)
+            let p = range.passage(i, s, track, scans[i], sources, anchors) ?? fail why
+            if originals.get_view(line) is .Some(before) {
+                if before.len() != p.attacks.len() || !before.is_subset(p.attacks) { fail why }
+            } else { originals.insert(line, std.mem.take(mut p.attacks)) }
+            plan[i].push(move p.voice)
+        }
+    }
+    move plan
+}

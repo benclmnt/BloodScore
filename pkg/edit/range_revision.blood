@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+/// A range changes the spacing of existing attacks. Moving each
+/// written owner preserves its children, identity and local settings.
+fn Editor.scale_voices(mut e: Editor, selected: [ms_score.ItemId], range: ms_score.RangeScale) -> bool {
+    let from = e.view.cur
+    let end = range.at(range.stop) ?? return false
+    // A time change needs every head of each stem in the source voice.
+    if !e.filter.single_notes || e.filter.notes != EVERYTHING.notes { return false }
+    let plan = e.doc.scale_range(from, selected, range) catch {
+        why => { e.refusal = .Some(voice_refusal(e.s(), why)); return false }
+    }
+    e.projected = true
+    let stems = NewStems {}
+    for s in e.doc.scores { e.doc.last_link = std.num.max(e.doc.last_link, s.last_link()) }
+    for i in 0..plan.len() {
+        if plan[i].is_empty() { continue }
+        let _ = e.turn_to(i)
+        let lines: Vec<ms_score.ItemId> = []
+        let tracks: Set<u64> = Set.new()
+        let moved: Set<ms_score.ItemId> = Set.new()
+        for voice in plan[i] {
+            let _ = tracks.insert(voice.track)
+            for x in voice.values {
+                let _ = moved.insert(x.id)
+                if e.s().kind(x.id) == .Chord {
+                    chord_lines(e.s(), x.id, mut lines)
+                    for grace in graces_of(e.s(), x.id) { let _ = moved.insert(grace) }
+                }
+            }
+            if !e.write_scaled(voice, range, mut stems) {
+                e.refusal = .Some(.MoveMusic)
+                break
+            }
+        }
+        if e.refusal.is_some() { break }
+        if !e.scale_anchors(range, tracks, moved) {
+            e.refusal = .Some(.MoveMusic)
+            break
+        }
+        e.retime_lines(lines)
+        e.settle()
+        e.settle_strings()
+    }
+    let _ = e.turn_to(from)
+    if e.refusal.is_some() { return false }
+    e.select_range(range.start, end, e.view.sel.staff, e.view.sel.staff_end)
+    true
+}
+
+/// Vacate the old slots first. A new attack can occupy exactly the
+/// old position of the next or the previous one in the same voice.
+priv fn Editor.write_scaled(mut e: Editor, voice: ms_score.ScaledVoice, range: ms_score.RangeScale, mut stems: NewStems) -> bool {
+    for id in voice.consumed { e.remove(id) }
+    let empty: Vec<ms_score.ItemId> = []
+    for x in voice.values {
+        let old = e.s().tick(x.id)
+        let mark = e.s().after_notes(x.id)
+        while mark.ok() {
+            if e.s().kind(mark) == .Lyrics && e.s().get(mark, .LyricTicks) is .Fraction(ticks) && ticks > ms_score.OWN_CHORD {
+                let last = old.checked_add(ticks) ?? return false
+                let until = if last < range.stop { range.at(last) ?? return false } else { last }
+                if until <= x.at { return false }
+                e.set(mark, .LyricTicks, .Fraction(until.sub(x.at).reduced()))
+            }
+            mark = e.s().next(mark)
+        }
+        empty.push(e.s().parent(x.id))
+        e.take_out(x.id)
+    }
+    for group in voice.groups {
+        let m = e.s().measure_at(group.at)
+        if e.s().parent(group.id) != m {
+            e.take_out(group.id)
+            e.add(m, group.id)
+        }
+        e.edit_tuplet(group.id) { mut t =>
+            t.tick = group.at
+            t.ticks = group.ticks
+            t.base = group.base.ty
+            t.base_dots = group.base.dots.to_u8()
+        }
+    }
+    let tick = range.start
+    let owner = ms_score.NO_ITEM
+    for x in voice.values {
+        if tick < x.at && !e.scale_silence(voice.track, tick, x.at, owner, mut stems) { return false }
+        e.place(x.id, x.at, ms_score.NO_ITEM)
+        e.set_length(x.id, x.duration)
+        tick = end_tick(e.s(), x.id)
+        owner = x.id
+    }
+    if tick < voice.fill_until && !e.scale_silence(voice.track, tick, voice.fill_until, owner, mut stems) { return false }
+    for seg in empty { e.drop_if_empty(seg) }
+    true
+}
+
+priv fn Editor.scale_silence(mut e: Editor, track: u64, at: ms_score.Fraction, until: ms_score.Fraction, owner: ms_score.ItemId,
+        mut stems: NewStems) -> bool {
+    let length = until.sub(at).mul(e.stretch(track, at))
+    if !can_write(length) { return false }
+    let rests = e.set_rests(at, track, length, false, ms_score.NO_ITEM, true)
+    if owner.ok() {
+        for rest in rests { e.new_stem(mut stems, owner, rest) }
+    }
+    track % ms_score.VOICES != 0 || !rests.is_empty() && end_tick(e.s(), rests[rests.len() - 1]) == until
+}
+
+/// Keep segment marks in the same view and maintain the start order
+/// of listed lines. A slur can cross the range at either end.
+priv fn Editor.scale_anchors(mut e: Editor, range: ms_score.RangeScale, tracks: Set<u64>, moved: Set<ms_score.ItemId>) -> bool {
+    let writes: Vec<(ms_score.ItemId, ms_score.TimedAnchor)> = []
+    let types = ms_score.SegType { bits: ms_score.SEG_CHORD_REST.bits | ms_score.SEG_TIME_TICK.bits }
+    let seg = e.s().first_segment(e.s().measure_at(range.start), types)
+    let limit = range.at(range.stop) ?? return false
+    while seg.ok() && e.s().tick(seg) < limit.max(range.stop) {
+        let tick = e.s().tick(seg)
+        let mark = e.s().first_child(seg)
+        while tick > range.start && mark.ok() {
+            if tracks.contains(e.s().track(mark)) && !e.s().is_generated(mark) && pasteable(e.s().kind(mark)) && e.filter.takes(e.s(), mark) {
+                // No moving sign may land on a later, unselected sign.
+                if tick >= range.stop { return false }
+                writes.push((mark, .Mark(range.at(tick) ?? return false)))
+            }
+            mark = e.s().next(mark)
+        }
+        seg = e.s().next_segment_across(seg, types)
+    }
+    for id in e.s().spanners {
+        let line = e.s().spanner(id)
+        let start = line.tick
+        let end = line.tick2()
+        if line.anchor is .Chord | .Note {
+            if moved.contains(line.start) { start = e.s().tick(line.start) }
+            if moved.contains(line.end) { end = e.s().tick(line.end) }
+        } else if line.anchor is .Segment && tracks.contains(e.s().track(id)) && e.filter.takes(e.s(), id) {
+            if start >= range.start && start < range.stop { start = range.at(start) ?? return false }
+            if end > range.start && end <= range.stop { end = range.at(end) ?? return false }
+        }
+        if start == line.tick && end == line.tick2() { continue }
+        if end < start || end == start && !line.ticks.is_zero() { return false }
+        writes.push((id, .Line(start, end)))
+    }
+    for (id, anchor) in writes { e.place_anchor(id, anchor) }
+    true
+}
