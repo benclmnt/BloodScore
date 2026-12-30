@@ -83,9 +83,7 @@ struct Follow {
     local_heads: Map<(u32, u64), ms_score.ItemId> = Map.new()
     /// Chords that were there before the action, but get their first counterpart in it.
     late: Set<u32> = Set.new()
-    /// Additional written divisions of the same source note. They
-    /// share its pitch, never its head settings or file links.
-    divisions: Vec<(ms_score.ItemId, PitchEdit)> = []
+    pitches: Vec<WrittenPitch> = []
     /// Destinations of the shared instrument timeline in this view.
     players: Vec<ms_score.PlayerPlace> = []
 }
@@ -377,10 +375,10 @@ fn Editor.follow_links(mut e: Editor) {
     for to in order {
         if !e.doc.is_used(to) || alone && to != from { continue }
         let twins = voices.links(from, to)
-        if to == from && twins.is_empty() && e.s().system_object_staves.is_empty() { continue }
+        if to == from && twins.is_empty() && e.s().system_object_staves.is_empty() && !pitches.by_score.contains(to) { continue }
         let f = Follow { from, to, twins, bars: Map.new<u32, ms_score.ItemId>(), mates: Map.new<u32, Vec<ms_score.ItemId>>(), signs: signs.clone(), unshared: unshared.clone(), renewed: renewed.clone(), remade: remade.clone() }
         f.find_mates(e.doc, j)
-        f.divisions = pitches.by_score.remove(to) ?? []
+        f.pitches = pitches.by_score.remove(to) ?? []
         f.players = instruments.take(to)
         if f.conflict(e.doc, j) is .Some(why) {
             e.refusal = .Some(why)
@@ -459,7 +457,6 @@ priv fn Follow.conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRe
     let dst: view ms_score.Score = d.scores[f.to]
     let unchanged = Journal { index: Map.new<u32, u64>() }
     let prior: view Journal = if f.from == f.to { j } else { unchanged }
-    let tied: Map<ms_score.ItemId, i32> = Map.new()
     for t in j.items {
         if t.was && (t.row || t.placed) && src.kind(t.id).is_chord_rest() {
             let .Some(own) = j.division(src, t.id) else { continue }
@@ -472,39 +469,11 @@ priv fn Follow.conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRe
                 }
             }
         }
-        let .Pitch(before) = t.original else { continue }
-        let pitch = before.pitch
-        if !t.was || !t.row || !alive_in(src, t.id) { continue }
-        for x in f.of(d, t.id) {
-            if !(dst.kind(x) is .Note) || !alive_in(dst, x) { continue }
-            if prior.is_new(x) { continue }
-            if prior.pitch(dst, x) != pitch {
-                if src.measure_of(t.id).ok() { return .Some(conflicting_pitch(src, t.id)) }
-            }
-            let next = src.note(t.id).pitch
-            if next != pitch && is_tied(dst, x) { tied.insert(x, next) }
-        }
     }
-    for (head, edit) in f.divisions { tied.insert(head, edit.pitch) }
-    // Playback can join attacks over jumps or across voices. Never
-    // leave part of such a chain behind when applying the plan.
-    let chains = Chains {}
-    let seen: Set<ms_score.ItemId> = Set.new()
-    for head in tied.keys_view() {
-        if seen.contains(head) { continue }
-        let before = prior.pitch(dst, head)
-        let next = tied.lookup(head) ?? continue
-        for x in chains.all(dst, head) {
-            if prior.pitch(dst, x) != before { continue }
-            let _ = seen.insert(x)
-            if (tied.lookup(x) ?? dst.note(x).pitch) == next { continue }
-            if dst.measure_of(head).ok() { return .Some(incomplete_tie(dst, head)) }
-        }
-    }
-    .None
+    check_chains(dst, prior, f.pitches)
 }
 
-priv fn Journal.pitch(j: Journal, s: ms_score.Score, head: ms_score.ItemId) -> i32 {
+fn Journal.pitch(j: Journal, s: ms_score.Score, head: ms_score.ItemId) -> i32 {
     if j.original(head) is .Pitch(before) { before.pitch } else { s.note(head).pitch }
 }
 
@@ -913,8 +882,6 @@ fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inser
         for h in held { e.keep_signs(h) }
         e.settle()
     }
-    // Chords with a note that has another pitch now, which may belong before or after others there.
-    let turned: Set<ms_score.ItemId> = Set.new()
     for t in j.items {
         if !t.was || !alive_in(e.doc.scores[f.from], t.id) { continue }
         if t.row { e.add_missing_keys(f, t.id) }
@@ -923,11 +890,7 @@ fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inser
             let sub = e.doc.scores[f.from].item(t.id).sub
             let own = ms_score.sub_pid(e.s().kind(x)) ?? ms_score.Pid.Subtype
             if sub != t.old.sub && !t.changed(own) && e.s().item(x).sub != sub { e.edit_item(x) { mut i => i.sub = sub } }
-            if t.row {
-                let pitch = if e.s().kind(x) is .Note { e.s().note(x).pitch } else { 0 }
-                e.follow_row(f, t, x)
-                if e.s().kind(x) is .Note && e.s().note(x).pitch != pitch { let _ = turned.insert(e.s().parent(x)) }
-            }
+            if t.row { e.follow_row(f, t, x) }
             for p in t.properties {
                 // Of two on linked staves that both changed, the later one counts.
                 if f.to == f.from && j.changed_after(x, p.pid, p.when) { continue }
@@ -943,8 +906,7 @@ fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inser
         }
     }
     e.settle_copied_signs(mut f, j)
-    for c in turned.items_view() { e.sort_notes(c) }
-    for (x, pitch) in f.divisions { e.put_one_pitch(x, pitch) }
+    e.project_pitches(f.pitches)
     e.follow_frets(f, j)
     e.follow_looks(f, j)
     e.follow_tuplets(mut f, j)
@@ -2037,7 +1999,7 @@ fn Follow.between(f: Follow, d: ms_score.Doc, id: ms_score.ItemId, x: ms_score.I
 
 fn Editor.follow_row(mut e: Editor, f: Follow, change: Touched, x: ms_score.ItemId) {
     let id = change.id
-    if e.s().kind(x) != e.doc.scores[f.from].kind(id) { return }
+    if e.s().kind(x) is .Note || e.s().kind(x) != e.doc.scores[f.from].kind(id) { return }
     let .Some(row) = copy_row(e.doc.scores[f.from], id) else { return }
     match move row {
         .ChordRest(c) => {
@@ -2049,13 +2011,6 @@ fn Editor.follow_row(mut e: Editor, f: Follow, change: Touched, x: ms_score.Item
                 y.measures = c.measures
                 y.staff_move = c.staff_move
             }
-        }
-        .Note(n) => {
-            let here = PitchEdit.of(e.s().note(x))
-            let .Pitch(before) = change.original else { return }
-            let next = PitchEdit.of(n).applied_to(before, here, e.tab_like(f, id, x))
-            // Another touch would have a tablature look for strings again.
-            if here != next { e.write_pitch(x, next) }
         }
         .Tuplet(t) => e.edit_tuplet(x) { mut y =>
             y.ratio = t.ratio
