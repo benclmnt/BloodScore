@@ -22,7 +22,10 @@ trap cleanup EXIT
 linux="BloodScore-studio-${tag#v}-x86_64-linux-gnu"
 files=(BloodScore.dmg BloodScore-windows-x64.zip "$linux.tar.gz")
 for name in "${files[@]}"; do
-  [[ -f "$packages/$name" && ! -L "$packages/$name" ]]
+  if [[ ! -f "$packages/$name" || -L "$packages/$name" ]]; then
+    echo "$name must be a regular package file" >&2
+    exit 1
+  fi
   cp "$packages/$name" "$work/$name"
 done
 (cd "$work"; shasum -a 256 "${files[@]}") | sort >"$work/actual"
@@ -45,7 +48,11 @@ unpack "$work/$linux.tar.gz" "$linux" "$work/linux"
 hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$work/mac" "$work/BloodScore.dmg" >&2
 mounted=yes
 plist="$work/mac/BloodScore.app/Contents/Info.plist"
-[[ $(plutil -extract CFBundleIdentifier raw "$plist") == org.bloodscore.studio ]]
-[[ $(plutil -extract CFBundleShortVersionString raw "$plist") == "${tag#v}" ]]
+id=$(plutil -extract CFBundleIdentifier raw "$plist")
+version=$(plutil -extract CFBundleShortVersionString raw "$plist")
+if [[ $id != org.bloodscore.studio || $version != "${tag#v}" ]]; then
+  echo "Expected org.bloodscore.studio ${tag#v}, found $id $version" >&2
+  exit 1
+fi
 codesign --verify --deep --strict "$work/mac/BloodScore.app"
 "$signer" prepare "$work" "$output" "$@"

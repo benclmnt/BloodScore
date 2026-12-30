@@ -10,7 +10,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 desktop=false
 if [[ $# == 1 && $1 == --desktop ]]; then
-    [[ $(uname -s) == MINGW* ]]
+    [[ $(uname -s) == MINGW* ]] || exit 1
     desktop=true
     shift
 fi
@@ -68,6 +68,15 @@ if [[ $# != 0 ]]; then
     cp -n launcher.exe "$output"
     exit
 fi
+# Instrumentation must reject an unmarked directory before the first
+# copy, including on the system Bash used for the Mac release rehearsal.
+mkdir -p app/studio pkg/update
+status=0
+bash "$root/tools/update/desktop/instrument.sh" 9 2>guard.log || status=$?
+if [[ $status != 2 || -e app/studio/drive.blood || -e pkg/update/release.blood ]]; then
+    echo 'The desktop fixture did not stop at the workspace guard' >&2
+    exit 1
+fi
 cp "$root/tools/update/launch.blood" update/launch_tests.blood
 # Only the test workspace gets this entry point and fixture key. The
 # external helper comes from the old build. The candidate has its own
@@ -80,7 +89,7 @@ build_probe() {
 build_probe old 9
 build_probe new 10
 key=$(./old.exe fixture-key)
-[[ $key =~ ^[0-9a-f]{64}$ ]]
+[[ $key =~ ^[0-9a-f]{64}$ ]] || exit 1
 build_launcher "$key"
 if [[ $(uname -s) == MINGW* ]]; then
     pwsh -NoProfile -Command '

@@ -3,7 +3,11 @@
 # Generate just the rehearsal files in a private copy of the workspace.
 set -euo pipefail
 src=$(cd "$(dirname "$0")/../../.." && pwd)
-[[ "$PWD" != "$src" && -f .desktop-rehearsal && ($1 = 9 || $1 = 10) ]]
+# A failed standalone [[ ... ]] does not trigger errexit in Bash 3.2.
+if [[ "$PWD" -ef "$src" || ! -f .desktop-rehearsal || $# != 1 || ($1 != 9 && $1 != 10) ]]; then
+    echo 'Run instrumentation only in a marked disposable copy for patch 9 or 10.' >&2
+    exit 2
+fi
 fixture=$src/tools/update/desktop
 cp "$fixture/drive.blood" app/studio/
 cp "$fixture/release.blood" pkg/update/

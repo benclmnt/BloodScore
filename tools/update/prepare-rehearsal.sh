@@ -3,7 +3,7 @@
 # Only the manually dispatched jobs on disposable GitHub runners build a
 # numbered candidate before the version bump. Never used for publication.
 set -euo pipefail
-[[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]]
+[[ ${RUNNER_ENVIRONMENT:-} == github-hosted && ${GITHUB_EVENT_NAME:-} == workflow_dispatch ]] || exit 1
 case $(tools/version.sh) in
     0.1.2) tools/version.sh 0.1.3 ;;
     0.1.3) ;;

@@ -4,8 +4,8 @@
 # disposable environment. The only release source is a local fixture.
 set -euo pipefail
 case $(uname -s) in
-    Linux) [[ $# == 0 && $(uname -m) == x86_64 && $(id -u) != 0 ]] ;;
-    MINGW*) [[ $# == 1 && -s $1 ]] ;;
+    Linux) [[ $# == 0 && $(uname -m) == x86_64 && $(id -u) != 0 ]] || exit 1 ;;
+    MINGW*) [[ $# == 1 && -s $1 ]] || exit 1 ;;
     *) exit 2 ;;
 esac
 cache=${BLOOD_PKG_CACHE:-}

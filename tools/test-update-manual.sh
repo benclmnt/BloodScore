@@ -10,7 +10,7 @@ fi
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 case $(uname -s) in
     Linux)
-        [[ $(uname -m) == x86_64 && $(id -u) != 0 && -n ${DISPLAY:-} ]]
+        [[ $(uname -m) == x86_64 && $(id -u) != 0 && -n ${DISPLAY:-} ]] || exit 1
         published=df9a860c78f4fdc94d95c4bbe4115318cd9e08ce1af6f4d09f93c6036761e515
         cli=bin/bscore studio=bin/bloodscore ;;
     MINGW*|MSYS*)
@@ -18,7 +18,7 @@ case $(uname -s) in
         cli=bscore.exe studio=studio.exe ;;
     *) echo 'Requires Linux x86-64 or Windows x64' >&2; exit 2 ;;
 esac
-[[ $published != "$3" ]]
+[[ $published != "$3" ]] || exit 1
 work=$(mktemp -d "${TMPDIR:-/tmp}/upgrade.XXXXXXXX")
 work=$(cd "$work" && pwd)
 trap 'rm -rf "$work"' EXIT
@@ -41,7 +41,7 @@ unpack() {
     rm "$work/package"
     mv "$work/unpack/$root" "$dest"
     rmdir "$work/unpack"
-    [[ -s $dest/$cli && -s $dest/$studio ]]
+    [[ -s $dest/$cli && -s $dest/$studio ]] || exit 1
 }
 live="$work/Piano Études"
 unpack 0.1.2 "$1" "$published" "$live"
@@ -67,10 +67,10 @@ exercise() {
         pwsh -NoProfile -File "$ROOT/tools/update/open-with.ps1" "$live" "$step"
     fi
     "$live/$cli" -F -t --score-meta "$score" > "$step.json"
-    [[ -s $step.json ]]
+    [[ -s $step.json ]] || exit 1
     if [[ $step != before ]]; then cmp before.json "$step.json"; fi
     "$live/$studio" --shot "$work/$step.png" "$score"
-    [[ $(od -An -tx1 -N8 "$step.png" | tr -d ' \n') == 89504e470d0a1a0a ]]
+    [[ $(od -An -tx1 -N8 "$step.png" | tr -d ' \n') == 89504e470d0a1a0a ]] || exit 1
     cmp saved.mscz "$score"
     echo "$step opened the saved score"
     sleep 2

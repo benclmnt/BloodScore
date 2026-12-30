@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Called by test-update-desktop.sh with the disposable launcher.
 set -euo pipefail
-[[ -f .desktop-rehearsal && $(uname -s) == MINGW* ]]
+[[ -f .desktop-rehearsal && $(uname -s) == MINGW* ]] || exit 1
 fixture=$(cd "$(dirname "$0")" && pwd)
 cp "$1" launcher.exe
 for patch in 9 10; do
@@ -17,12 +17,12 @@ base=packages/BloodScore
 old=$(cat "$base/current")
 new=$(cat candidate)
 rm 0.1.10/BloodScore/{register,test}-windows.ps1
-[[ $old =~ ^[0-9a-f]{64}$ && $new =~ ^[0-9a-f]{64}$ && $old != "$new" ]]
+[[ $old =~ ^[0-9a-f]{64}$ && $new =~ ^[0-9a-f]{64}$ && $old != "$new" ]] || exit 1
 for mode in saved restored deferred; do
     profile=$(mktemp -d "$PWD/window.XXXXXXXX")
     live="$profile/Piano Études"
     cp -R "$base" "$live"
-    [[ ! -e $live/$new && ! -e $live/.update/transaction/ready ]]
+    [[ ! -e $live/$new && ! -e $live/.update/transaction/ready ]] || exit 1
     cp -R feed "$profile/"
     cp First.mscz Second.mscz "$profile/"
     cp Second.mscz "$profile/original"
@@ -36,13 +36,13 @@ for mode in saved restored deferred; do
         export USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
         timeout 300 "$live/studio.exe" "$profile/First.mscz" "$profile/Second.mscz"
         if [[ $mode == deferred ]]; then
-            [[ -s $live/.update/transaction/ready && ! -e $live/.update/transaction/journal && ! -e $profile/result ]]
-            [[ $(cat "$live/current") == "$old" ]]
+            [[ -s $live/.update/transaction/ready && ! -e $live/.update/transaction/journal && ! -e $profile/result ]] || exit 1
+            [[ $(cat "$live/current") == "$old" ]] || exit 1
             cmp Second.mscz "$profile/Second.mscz"
             mv "$profile/feed" "$profile/unavailable"
             sleep 2
             SCENARIO=offline timeout 300 "$live/studio.exe" "$profile/First.mscz" "$profile/Second.mscz"
-            [[ ! -e $profile/extra ]]
+            [[ ! -e $profile/extra ]] || exit 1
         fi
     )
     grep -Eq '"daily":true,.*"succeeded":[0-9]+' "$profile/BloodScore/updates/checks-v1"
@@ -52,9 +52,9 @@ for mode in saved restored deferred; do
     expected=0.1.10 selected=$new phase=committed
     if [[ $mode == restored ]]; then
         expected=0.1.9 selected=$old phase=restored
-        [[ $(cat "$profile/trial") == "saved 0.1.10" ]]
+        [[ $(cat "$profile/trial") == "saved 0.1.10" ]] || exit 1
     fi
-    [[ $(cat "$profile/result") == "$mode $expected" && $(cat "$live/current") == "$selected" ]]
+    [[ $(cat "$profile/result") == "$mode $expected" && $(cat "$live/current") == "$selected" ]] || exit 1
     grep -q "^BloodScore 1 $phase " "$live/.update/transaction/journal"
     cmp First.mscz "$profile/First.mscz"
     if [[ $mode == deferred ]]; then

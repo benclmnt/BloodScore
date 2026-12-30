@@ -45,13 +45,13 @@ mkdir "$work/manual"
 tar -xf "$packages/BloodScore-windows-x64.zip" -C "$work/manual"
 root="$work/manual/BloodScore"
 id=$(cat "$root/current")
-[[ $id =~ ^[0-9a-f]{64}$ && -s $root/.update/$id.install ]]
+[[ $id =~ ^[0-9a-f]{64}$ && -s $root/.update/$id.install ]] || exit 1
 for name in studio.exe bscore.exe; do
   cmp "$launcher" "$root/$name"
-  [[ -s $root/$id/$name ]]
+  [[ -s $root/$id/$name ]] || exit 1
 done
 for name in test-windows.ps1 register-windows.ps1; do
-  [[ -s $root/$name && ! -e $root/$id/$name ]]
+  [[ -s $root/$name && ! -e $root/$id/$name ]] || exit 1
 done
 printf 'x' >> "$records/BloodScore.dmg.inventory"
 if "$signer" verify "$packages" "$records" "$key" 2>"$work/rejection"; then
