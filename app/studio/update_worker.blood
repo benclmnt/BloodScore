@@ -25,14 +25,14 @@ struct UpdatePipe {
     orders: std.sync.Channel<UpdateOrder>
     events: std.sync.Channel<UpdateEvent>
     gauge: DownloadGauge
-    blocked: std.sync.Atomic<bool>
+    interrupted: std.sync.Atomic<u64>
     closed: std.sync.Atomic<bool>
 }
 
 fn UpdatePipe.new() -> UpdatePipe {
     UpdatePipe {
         orders: std.sync.Channel.new(0), events: std.sync.Channel.new(0)
-        , gauge: DownloadGauge.new(), blocked: std.sync.Atomic.new(false), closed: std.sync.Atomic.new(false)
+        , gauge: DownloadGauge.new(), interrupted: std.sync.Atomic.new(0u64), closed: std.sync.Atomic.new(false)
     }
 }
 
@@ -58,23 +58,28 @@ priv fn CheckTurn.resolve(move turn: CheckTurn, mut client: update.Client) -> (U
     (.Display { revision: turn.revision, settings: client.settings()?, news: move news }, move action)
 }
 
-/// A check may span an index, redirects and signed assets. Close the
-/// window's transport for every request, including retries within a
-/// transfer. A late response cannot authorize another GET or acceptance.
-/// A live transport must also interrupt its own in-flight I/O.
-priv layer WindowRequests(closed: std.sync.Atomic<bool>): update.ReleaseTransport needs { update.ReleaseTransport } {
-    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<update.ByteRange>) -> update.Response fails { update.Unavailable } {
-        if closed.load(.Relaxed) { fail .Offline }
-        let reply = update.ReleaseTransport.get(url, accept, agent, limit, span)?
-        if closed.load(.Relaxed) { fail .Offline }
-        move reply
+/// A busy interval invalidates the whole check, even when playback
+/// ends before the response returns. Transfers have separate controls
+/// because an accepted download itself makes discovery busy.
+@derive(Copy)
+priv enum RequestOwner { Discovery(u64), Transfer }
+
+priv fn RequestOwner.stopped(owner: RequestOwner, p: UpdatePipe) -> bool {
+    if p.closed.load(.Relaxed) { return true }
+    match owner {
+        .Discovery(revision) => revision < p.interrupted.load(.Relaxed)
+        .Transfer => !(p.gauge.direction() is .Continue)
     }
 }
 
-fn UpdatePipe.serve(p: UpdatePipe, move client: update.Client, destination: Option<update.Destination>, wake: () -> ())
-    needs { std.sys.Fs, std.os.Libc, update.ReleaseTransport, WakeHost } {
-    provide { WindowRequests(p.closed) } {
-        p.work(move client, destination, wake)
+/// Guard both sides of every GET, including redirects and retries.
+/// A live transport must also interrupt its own in-flight I/O.
+priv layer WindowRequests(pipe: UpdatePipe, owner: RequestOwner): update.ReleaseTransport needs { update.ReleaseTransport } {
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<update.ByteRange>) -> update.Response fails { update.Unavailable } {
+        if owner.stopped(pipe) { fail .Offline }
+        let reply = update.ReleaseTransport.get(url, accept, agent, limit, span)?
+        if owner.stopped(pipe) { fail .Offline }
+        move reply
     }
 }
 
@@ -84,25 +89,30 @@ priv fn UpdatePipe.post(p: UpdatePipe, move event: UpdateEvent, wake: () -> ()) 
     wake()
 }
 
-priv fn UpdatePipe.work(p: UpdatePipe, move client: update.Client, destination: Option<update.Destination>, wake: () -> ())
+fn UpdatePipe.serve(p: UpdatePipe, move client: update.Client, destination: Option<update.Destination>, wake: () -> ())
     needs { std.sys.Fs, std.os.Libc, update.ReleaseTransport, WakeHost } {
     loop {
         let order = p.orders.recv() catch { std.sync.ChannelClosed { .. } => return }
         match move order {
             .Stop => return
-            .Download(job) => p.post(.Download(job.run(p.gauge)), wake)
+            .Download(job) => {
+                provide { WindowRequests(p, RequestOwner.Transfer) } {
+                    p.post(.Download(job.run(p.gauge)), wake)
+                }
+            }
             .Check(turn) => {
                 // A newer activity wake may already be queued behind
                 // this turn. Persist choices, but defer its request.
-                if p.closed.load(.Relaxed) || p.blocked.load(.Relaxed) { turn.work = .Busy }
+                let owner = RequestOwner.Discovery(turn.revision)
+                if owner.stopped(p) { turn.work = .Busy }
                 let revision = turn.revision
                 let reply: Option<(UpdateEvent, update.Action)> = try turn.resolve(mut client)
                 let (display, action) = move reply ?? (UpdateEvent.Failed(revision), update.Action.Wait)
                 p.post(move display, wake)
                 if move action is .Start(check) {
-                    let report = check.run()
+                    let report = provide { WindowRequests(p, owner) } { check.run() }
                     if p.closed.load(.Relaxed) { continue }
-                    if destination is .Some(d) { report = report.for_editor(d) }
+                    if !owner.stopped(p) && destination is .Some(d) { report = report.for_editor(d) }
                     p.post(.Report(move report), wake)
                 }
             }
@@ -131,8 +141,13 @@ fn UpdatePump.step(mut pump: UpdatePump, mut s: App, p: UpdatePipe, now: u64) ->
     let commands = s.update_commands()
     let changed = pump.work != .Some(work) || !commands.is_empty()
     if changed {
-        p.blocked.store(work is .Busy, .Relaxed)
         pump.revision += 1
+        // A manual request can join a daily check. Turning off future
+        // checks leaves that explicit request in progress.
+        let manual = s.updates is .Some(u) && u.open() && u.state is .News(.Checking | .Waiting | .Limited)
+        if work is .Busy || (commands.any { cmd => cmd is .Dismiss || !manual && cmd is .Preference(false) }) {
+            p.interrupted.store(pump.revision, .Relaxed)
+        }
         // A manual sheet can outlive a just-finished result still in
         // transit when playback starts. Join or requeue it in either case.
         if pump.work == .Some(.Idle) && work is .Busy && s.updates is .Some(u) && u.open() && u.state is .News(.Checking) {

@@ -203,3 +203,74 @@ test "Studio stops discovery at the response in flight when the window quits" {
         }
     }
 }
+
+/// Hold one response until the window has queued an interruption. A
+/// fast playback start and stop can both arrive before that response.
+priv layer HoldResponse(suffix: str, arrived: std.sync.Channel<bool>, resume: std.sync.Channel<bool>): update.ReleaseTransport
+    needs { update.ReleaseTransport } {
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<update.ByteRange>) -> update.Response fails { update.Unavailable } {
+        let reply = update.ReleaseTransport.get(url, accept, agent, limit, span)?
+        if url.ends_with(suffix) {
+            let _ = arrived.send(true)
+            if !(resume.recv() ?? false) { fail .Offline }
+        }
+        move reply
+    }
+}
+
+@derive(Copy)
+priv enum InterruptCheck { Play, Dismiss, Disable }
+
+test "Studio stops discovery on playback, dismissal and daily opt-out before a delayed response returns" {
+    provide { std.sys.Host, std.os.Libc, WakeHost, std.tasks.PoolTasks } {
+        let suffixes = ["/latest", "/42", "?signature=test", "/41"]
+        for reason in [InterruptCheck.Play, .Dismiss, .Disable] {
+            for i in 0..suffixes.len() {
+                let dir = std.r#test.TempDir.with_prefix("interrupt-check")?
+                defer dir.close_quiet()
+                let client = update.Client.new(dir.path(), std.crypto.ed25519_public([51u8; 32]), "0.1.9")?
+                let _ = client.send(.Preference(reason is .Disable))?
+                let s = App {}
+                s.update_reply(client.settings()?, .Quiet)
+                if !(reason is .Disable) { s.on(.Updates { msg: .Manual }) }
+                let pipe = UpdatePipe.new()
+                defer pipe.release()
+                let pump = UpdatePump {}
+                let arrived: std.sync.Channel<bool> = std.sync.Channel.new(0)
+                defer std.sync.Channel.release(move arrived)
+                let resume: std.sync.Channel<bool> = std.sync.Channel.new(0)
+                defer std.sync.Channel.release(move resume)
+                let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+                defer std.sync.Channel.release(move log)
+                let suffix = suffixes[i].clone()
+                scope {
+                    let worker = fork {
+                        provide { update.Recorded(log), HoldResponse(suffix, arrived, resume) } {
+                            pipe.serve(client.clone(), .None) {}
+                        }
+                    }
+                    let _ = pump.step(mut s, pipe, 7)
+                    await_wakes(arrived, 1)
+                    match reason {
+                        .Play => s.play.playing = true
+                        .Dismiss => s.on(.Updates { msg: .Later })
+                        .Disable => if std.mem.replace(mut s.updates, .None) is .Some(u) {
+                            u.commands.push(.Preference(false))
+                            s.updates = .Some(move u)
+                        }
+                    }
+                    let _ = pump.step(mut s, pipe, 8)
+                    // End the worker after the interruption without closing
+                    // the window, which would independently cancel the GET.
+                    let _ = pipe.orders.send(.Stop)
+                    let _ = resume.send(true)
+                    worker.join_ok()
+                }
+                for n in 0..(i + 1) { assert Result.ok(log.try_recv()) is .Some(r) && r.ends_with(suffixes[n]) }
+                assert Result.ok(log.try_recv()).is_none()
+                assert !std.sys.Fs.exists(std.path.join(dir.path(), "accepted-v1"))?
+                assert client.settings()?.daily == .Some(false) && client.settings()?.last.is_none()
+            }
+        }
+    }
+}
