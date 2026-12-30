@@ -20,11 +20,13 @@ case $(uname -s) in
         ;;
     Linux)
         archive="BloodScore-studio-$version-x86_64-linux-gnu.tar.gz"
-        cp "$root/out/$archive" .
-        tar xzf "$archive"
+        mkdir out
+        cp "$root/out/$archive" out/
+        tar xzf "out/$archive" -C out
         ;;
     *) exit 2 ;;
 esac
+cp "$root/tools/update/desktop/tar.blood" update/desktop_tar.blood
 cp "$root/tools/update/desktop/zip.blood" update/desktop_zip.blood
 cp "$root/tools/update/desktop/manual_tests.blood" update/
 blood test --frozen update/manual_tests.blood --timeout 300

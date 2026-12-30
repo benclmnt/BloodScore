@@ -262,7 +262,9 @@ Retirement moves the entire checked staging directory into a fresh private folde
 
 Run `tools/test-update-desktop.sh` as a regular user in a disposable x86-64 Linux environment with the desktop CI dependencies, the pinned packages and the local reference checkout. Use an offline machine or container. The script makes its own workspace and starts Xvfb. It never uses the running desktop. It needs room for a Blood build store, two installations, two copies of the archive and the restart trials.
 
-The temporary build uses the public test seed and two compiled identities. Each installation comes from a complete `tools/app-linux.sh --studio` archive. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
+The temporary build uses the public test seed and two compiled identities. The test seals both original `tools/app-linux.sh --studio` archives with the same code as the release signer and the manual upgrade test. The test extracts the sealed 0.1.3 tarball to start Studio and serves the sealed 0.1.4 tarball through the local feed. A separate extraction of that download supplies the reference files for comparison after restart.
+
+Studio reads the local listing and signed manifest, then downloads the inventory and archive in ranges. It discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
 
 The seven restart and shutdown runs and the notice check each use a fresh home. Check the results in order.
 

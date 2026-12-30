@@ -25,9 +25,13 @@ touch .desktop-rehearsal
 umask 022
 cp "$REFERENCE/src/vtest/scores/accidental-11.mscz" First.mscz
 cp "$REFERENCE/src/vtest/scores/accidental-12.mscz" Second.mscz
+install_feed_tests() {
+    cp "$fixture/tar.blood" pkg/update/desktop_tar.blood
+    cp "$fixture/package_tests.blood" pkg/update/desktop_tests.blood
+}
 if [[ $(uname -s) == Darwin ]]; then
     bash "$fixture/instrument.sh" 3
-    cp "$fixture/package_tests.blood" pkg/update/desktop_tests.blood
+    install_feed_tests
     cp "$fixture/mac_tests.blood" app/studio/desktop_tests.blood
     blood test --frozen pkg/update/desktop_tests.blood -k 'sign the notice rehearsal feed'
     bash "$fixture/notice.sh"
@@ -43,11 +47,11 @@ for patch in 3 4; do
     bash "$fixture/instrument.sh" "$patch"
     app="BloodScore-studio-0.1.$patch-x86_64-linux-gnu"
     tools/app-linux.sh --studio
-    tar -xzf "out/$app.tar.gz"
-    rm "out/$app.tar.gz"
+    tar -xzf "out/$app.tar.gz" -C out
 done
-cp "$fixture/package_tests.blood" pkg/update/desktop_tests.blood
-blood test --frozen pkg/update/desktop_tests.blood -k 'certify both desktop rehearsal installations'
-tar -czf "$app.tar.gz" "$app"
-blood test --frozen pkg/update/desktop_tests.blood -k 'sign the desktop rehearsal feed'
+install_feed_tests
+blood test --frozen pkg/update/desktop_tests.blood -k 'seal both tarballs' --timeout 300
+# Compare each installation against a fresh extraction of the sealed bytes.
+tar -xzf installed.tar.gz
+tar -xzf feed/47
 xvfb-run -a bash "$fixture/run.sh"
