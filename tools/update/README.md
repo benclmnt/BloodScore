@@ -108,7 +108,7 @@ On macOS and Linux this rehearsal uses local executables under the same filename
 
 ## Rehearse a Windows Studio restart
 
-In a disposable x64 Windows developer shell with Git Bash, the pinned packages and the reference files from the Windows workflow, run `tools/test-update.sh --desktop`. The opt-in `rehearse-upgrade` workflow runs this in addition to the manual upgrade from 0.1.2. Only the disposable hosted runner registers Open With. Keep the desktop available for the four restart runs and the notice check.
+In a disposable x64 Windows developer shell with Git Bash, the pinned packages and the reference files from the Windows workflow, run `tools/test-update.sh --desktop`. The opt-in `rehearse-upgrade` workflow runs this in addition to the manual upgrade from 0.1.2. Only the disposable hosted runner registers Open With. Keep the desktop available for the five restart runs and the notice check.
 
 The process suite tests cancellation after preflight, success, rejection by the candidate and failure of both editors. A helper running from the previous version holds the selector lock, checks both signed installations and probes the candidate programs. It needs the original editor’s explicit shutdown message to proceed. The candidate must verify its own selected version and open the saved session before it can confirm. A failed candidate is reaped before the helper restores the selector and starts the previous editor once. If that fails too, the session record remains.
 
@@ -116,7 +116,9 @@ The desktop test packages 0.1.9 and 0.1.10 in a private workspace with a disposa
 
 In two runs Studio opens two projects, appends a measure in the second, cancels the restart, retries and saves. In one run the candidate confirms. In the other it deliberately exits after opening both tabs and before confirmation. The old editor must reopen the same tabs with the edit. A third run chooses Later, quits, removes the local feed and restarts from Help while offline. In the fourth run another writer replaces the contents of the second project during restart. Only the first project may reopen. Choose Later for the changed file. Two ordinary launches must offer it again, even after the first archives the transaction. Compare the archived records with the originals.
 
-All four check the daily preference, journal, selected CLI version, complete version folders, launcher files and saved projects. After both a successful save and a rollback, the driver also runs the Open With command with one filename at a time. For both MSCZ and MSCX the selected Studio must open the named two-measure project and leave its bytes unchanged. The hosted runner checks the registration separately. Never publish these test builds.
+The fifth run checks Save As for an edited MusicXML import and an untitled duet. It follows the same steps as the Linux `tabs` run below.
+
+All five check the daily preference, journal, selected CLI version, complete version folders, launcher files and saved projects. After both a successful save and a rollback, the driver also runs the Open With command with one filename at a time. For both MSCZ and MSCX the selected Studio must open the named two-measure project and leave its bytes unchanged. The hosted runner checks the registration separately. Never publish these test builds.
 
 ### Reopening Windows Studio after an interruption
 
@@ -202,10 +204,11 @@ Run `tools/test-update-desktop.sh` as a regular user in a disposable x86-64 Linu
 
 The temporary build uses the public test seed and two compiled identities. Each installation comes from a complete `tools/app-linux.sh --studio` archive. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
 
-The six restart and shutdown runs and the notice check each use a fresh home. Check the results in order.
+The seven restart and shutdown runs and the notice check each use a fresh home. Check the results in order.
 
 | Result | What the rehearsal checks |
 |---|---|
+| `tabs 0.1.10` | Open a native score and a MusicXML file. Append a measure to the import, create a flute and cello duet and open both parts. Save the edited import, then cancel the duet’s Save As. Retry and save just the duet. All five tabs must reopen with the flute part in front. |
 | `saved 0.1.10` | Append a measure in the second project and cancel at the save question. Both projects stay open and the edit stays unsaved. Restart again and choose Save. The new version reopens the edited project in front with its third measure. |
 | `restored 0.1.9` | Repeat the edit, cancellation and save. The candidate reopens the saved edit and exits before confirmation. The previous version restores both projects with the same edit. |
 | `quit 0.1.9` | Quit interrupts the listing request while the server is silent. Studio keeps the daily choice and records the attempt. It requests no other release files and records no success. |
@@ -213,7 +216,7 @@ The six restart and shutdown runs and the notice check each use a fresh home. Ch
 | `changed 0.1.10` | The active file changes in place between shutdown and restoration. Only the unchanged project opens. Locate appears after confirmation. Choosing Later keeps just the changed file pending through two ordinary launches. |
 | `deferred 0.1.10` | After Later and Quit, 0.1.9 is still installed, 0.1.10 is staged and there is no switch journal. With the feed removed and the daily check overdue, Help opens the staged offer without a request. Restart and install reopens both projects in 0.1.10. |
 
-Each run compares the selected installation with its complete reference directory and checks the bytes of both projects. For the two saves it captures the edited file before handoff and compares it again after restart. These test builds must never be published.
+Each run compares the selected installation with its complete reference directory and checks the original files. The driver supplies the Save As picker replies. Studio performs the writes. The test captures the saved bytes before handoff and compares them again after restart, including the import saved before cancellation. The MusicXML source must stay unchanged. These test builds must never be published.
 
 ## Rehearse a notice without installing
 

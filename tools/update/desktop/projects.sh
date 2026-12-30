@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT
+# Both desktop runners start from the same inputs and check the original
+# files and the bytes captured after each explicit save before handoff.
+prepare_projects() {
+    local mode=$1 dir=$2
+    local second=Second.mscz
+    if [[ $mode == tabs ]]; then second="$(dirname "${BASH_SOURCE[0]}")/Import.musicxml"; fi
+    cp First.mscz "$second" "$dir/"
+    if [[ $mode == saved || $mode == restored ]]; then cp Second.mscz "$dir/original"; fi
+    projects=("$dir/First.mscz" "$dir/${second##*/}")
+}
+
+check_projects() {
+    local mode=$1 dir=$2
+    cmp First.mscz "$dir/First.mscz"
+    case $mode in
+        tabs)
+            cmp "$(dirname "${BASH_SOURCE[0]}")/Import.musicxml" "$dir/Import.musicxml"
+            cmp "$dir/import-saved" "$dir/Edited.mscz"
+            cmp "$dir/duet-saved" "$dir/Duet.mscz"
+            ;;
+        saved|restored)
+            [[ -s $dir/saved ]] || exit 1
+            if cmp -s Second.mscz "$dir/saved"; then echo "Save left the original project unchanged" >&2; exit 1; fi
+            cmp "$dir/saved" "$dir/Second.mscz"
+            ;;
+        changed) cmp First.mscz "$dir/Second.mscz" ;;
+        *) cmp Second.mscz "$dir/Second.mscz" ;;
+    esac
+}

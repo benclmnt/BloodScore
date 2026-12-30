@@ -26,27 +26,27 @@ run_studio() (
     timeout 300 "$live/studio.exe" "$@"
 )
 
-for mode in saved restored deferred changed; do
+. "$fixture/projects.sh"
+for mode in tabs saved restored deferred changed; do
     profile=$(mktemp -d "$PWD/window.XXXXXXXX")
     live="$profile/Piano Études"
     cp -R "$base" "$live"
     [[ ! -e $live/$new && ! -e $live/.update/transaction/ready ]] || exit 1
     cp -R feed "$profile/"
-    cp First.mscz Second.mscz "$profile/"
-    cp Second.mscz "$profile/original"
+    prepare_projects "$mode" "$profile"
     mkdir -p "$profile/BloodScore"
     if [[ ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
         pwsh -NoProfile -File "$fixture/../open-with.ps1" "$live" before
     fi
     "$live/bscore.exe" --version | grep -E '^BloodScore 0\.1\.9( |$)'
-    run_studio "$mode" "$profile/First.mscz" "$profile/Second.mscz"
+    run_studio "$mode" "${projects[@]}"
     if [[ $mode == deferred ]]; then
         [[ -s $live/.update/transaction/ready && ! -e $live/.update/transaction/journal && ! -e $profile/result ]] || exit 1
         [[ $(cat "$live/current") == "$old" ]] || exit 1
-        cmp Second.mscz "$profile/Second.mscz"
+        check_projects "$mode" "$profile"
         mv "$profile/feed" "$profile/unavailable"
         sleep 2
-        run_studio offline "$profile/First.mscz" "$profile/Second.mscz"
+        run_studio offline "${projects[@]}"
         [[ ! -e $profile/extra ]] || exit 1
     fi
     grep -Eq '"daily":true,.*"succeeded":[0-9]+' "$profile/BloodScore/updates/checks-v1"
@@ -73,14 +73,8 @@ for mode in saved restored deferred changed; do
         sleep 2
         run_studio retry
         [[ ! -e $live/.update/transaction && $(cat "$live/current") == "$selected" ]] || exit 1
-        cmp First.mscz "$profile/Second.mscz"
-    elif [[ $mode == deferred ]]; then
-        cmp Second.mscz "$profile/Second.mscz"
-    else
-        cmp "$profile/saved" "$profile/Second.mscz"
-        if cmp -s Second.mscz "$profile/saved"; then exit 1; fi
     fi
-    cmp First.mscz "$profile/First.mscz"
+    check_projects "$mode" "$profile"
     diff -qr "$base/$old" "$live/$old"
     diff -qr 0.1.10/BloodScore "$live/$new"
     for file in bscore.exe studio.exe register-windows.ps1; do cmp "$base/$file" "$live/$file"; done
