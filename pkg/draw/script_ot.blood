@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT
+namespace ms_draw
+
+// Offsets in the compiled OpenType plan are relative to the pool after
+// the feature schedule and GDEF rows. All matches work in glyph space.
+priv struct ScriptPlan { data: str, props: u64, pool: u64 }
+
+priv fn ScriptPlan.property(t: ScriptPlan, id: u16) -> u64 {
+    unpack(t.data, t.props + 2 * id.to_u64(), 2)
+}
+
+priv fn ScriptPlan.skip(t: ScriptPlan, id: u16, flags: u64) -> bool {
+    if id == DELETED_GLYPH { return true }
+    if flags == 0 { return false }
+    let prop = t.property(id)
+    let kind = prop >> 6
+    (kind != 0 && flags & (1 << kind) != 0) || (kind == 3 && flags >= 256 && prop & 63 != flags >> 8)
+}
+
+priv fn ScriptPlan.contains(t: ScriptPlan, at: u64, id: u16) -> bool {
+    let key = unpack(t.data, at, 4)
+    if key < 4096 { return id.to_u64() == key }
+    let list = t.pool + key - 4096
+    record_at(t.data, list + 2, unpack(t.data, list, 2), 2, 2, id.to_u64()) != t.data.len()
+}
+
+priv fn ScriptPlan.matches(t: ScriptPlan, row: u64, glyphs: [ScriptGlyph], pos: u64, flags: u64) -> bool {
+    let back = unpack(t.data, row + 2, 1)
+    let inputs = unpack(t.data, row + 3, 1)
+    let ahead = unpack(t.data, row + 4, 1)
+    let first = row + 5 + back * 4
+    if !t.contains(first, glyphs[pos].id) { return false }
+    let i = pos
+    for n in 0..back {
+        while i > 0 && t.skip(glyphs[i - 1].id, flags) { i -= 1 }
+        if i == 0 { return false }
+        i -= 1
+        if !t.contains(row + 5 + n * 4, glyphs[i].id) { return false }
+    }
+    i = pos + 1
+    for n in 1..(inputs + ahead) {
+        while i < glyphs.len() && t.skip(glyphs[i].id, flags) { i += 1 }
+        if i == glyphs.len() || !t.contains(first + n * 4, glyphs[i].id) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn ScriptPlan.after(t: ScriptPlan, glyphs: [ScriptGlyph], pos: u64, flags: u64) -> u64 {
+    let i = pos + 1
+    while i < glyphs.len() && t.skip(glyphs[i].id, flags) { i += 1 }
+    i
+}
+
+priv fn ScriptPlan.apply(t: ScriptPlan, lookup: u64, pos: u64, mut glyphs: Vec<ScriptGlyph>) -> u64 {
+    let kind = unpack(t.data, lookup, 1)
+    let flags = unpack(t.data, lookup + 1, 3)
+    if t.skip(glyphs[pos].id, flags) { return pos + 1 }
+    let row = lookup + 6
+    for _ in 0..unpack(t.data, lookup + 4, 2) {
+        if !t.matches(row, glyphs, pos, flags) { row += unpack(t.data, row, 2); continue }
+        let inputs = unpack(t.data, row + 3, 1)
+        let action = row + 5 + 4 * (unpack(t.data, row + 2, 1) + inputs + unpack(t.data, row + 4, 1))
+        let count = unpack(t.data, action, 1)
+        if kind == 5 || kind == 6 {
+            let end = pos + 1
+            for n in 0..count {
+                let at = action + 1 + n * 5
+                let target = pos
+                for _ in 0..unpack(t.data, at, 1) {
+                    target = t.after(glyphs, target, flags)
+                    if target >= glyphs.len() { break }
+                }
+                if target < glyphs.len() {
+                    end = std.num.max(end, t.apply(t.pool + unpack(t.data, at + 1, 4), target, mut glyphs))
+                }
+            }
+            return end
+        }
+        let last = pos
+        for _ in 1..inputs {
+            last = t.after(glyphs, last, flags)
+            glyphs[last].id = DELETED_GLYPH
+        }
+        if last > pos { merge_sources(mut glyphs, pos, last) }
+        glyphs[pos].id = if count == 0 { DELETED_GLYPH } else { unpack(t.data, action + 1, 2).to_u16() }
+        for n in 1..count {
+            let g = glyphs[pos]
+            g.id = unpack(t.data, action + 1 + n * 2, 2).to_u16()
+            insert_script_glyph(mut glyphs, pos + n, g)
+        }
+        return last + std.num.max(count, 1)
+    }
+    pos + 1
+}
+
+priv fn substitute_script(t: ScriptPlan, count: u64, mut glyphs: Vec<ScriptGlyph>) {
+    for entry in 0..count {
+        let feature = script_form(unpack(t.data, 2 + 5 * entry, 1))
+        let lookup = t.pool + unpack(t.data, 3 + 5 * entry, 4)
+        let reverse = unpack(t.data, lookup, 1) == 8
+        let i: u64 = 0
+        while i < glyphs.len() {
+            let pos = if reverse { glyphs.len() - 1 - i } else { i }
+            let g = glyphs[pos]
+            if feature != .All && g.form != feature { i += 1; continue }
+            let next = t.apply(lookup, pos, mut glyphs)
+            i = if reverse { i + 1 } else { next }
+        }
+    }
+}
+
+// The packed values are local to the generated tables. The shaper
+// deals in syllable roles and the forms requested by GSUB.
+@derive(Copy, Eq)
+priv enum ScriptRole { Other, Joining, Transparent, Base, Before, Linker, Ra }
+
+priv fn script_role(code: u32) -> ScriptRole {
+    match code_run(SCRIPT_ROLES, code) ?? 0 {
+        1 => .Joining, 2 => .Transparent, 3 => .Base, 4 => .Before, 5 => .Linker, 6 => .Ra, _ => .Other
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ScriptForm { All, Isolated, Initial, Medial, Final, Half, Reph }
+
+priv fn script_form(value: u64) -> ScriptForm {
+    match value {
+        1 => .Isolated, 2 => .Initial, 3 => .Medial, 4 => .Final, 5 => .Half, 6 => .Reph, _ => .All
+    }
+}
+
+// A pre-base vowel precedes the entire consonant group, including the
+// half forms. Joining forms ignore transparent marks and stop at signs.
+priv fn script_order(chars: [Scalar], mut glyphs: Vec<ScriptGlyph>) {
+    let base = std.u64.MAX
+    let previous = std.u64.MAX
+    let linker = false
+    let reph = false
+    for i in 0..chars.len() {
+        let role = script_role(chars[i].code)
+        if role == .Joining {
+            glyphs[i].form = if previous == std.u64.MAX { .Isolated } else { .Final }
+            if previous != std.u64.MAX {
+                glyphs[previous].form = if glyphs[previous].form == .Isolated { .Initial } else { .Medial }
+            }
+            previous = i
+        } else if role != .Transparent { previous = std.u64.MAX }
+        if role is .Base | .Ra {
+            if !linker || base == std.u64.MAX {
+                base = i
+                reph = role == .Ra
+            } else if i >= 2 {
+                glyphs[i - 2].form = if reph && base == i - 2 { .Reph } else { .Half }
+            }
+        }
+        if role == .Before && i > base {
+            merge_sources(mut glyphs, base, i)
+            for j in 0..(i - base) { glyphs.swap(i - j, i - j - 1) }
+        }
+        linker = role == .Linker
+    }
+}
+
+priv fn script_anchor(data: str, at: u64, id: u16) -> u64 {
+    record_at(data, at + 2, unpack(data, at, 2), 8, 2, id.to_u64())
+}
+
+priv fn position_script(t: ScriptPlan, data: str, scale: f64, mut glyphs: Vec<ScriptGlyph>) {
+    let block: u64 = 0
+    while block < data.len() {
+        let kind = unpack(data, block + 4, 1)
+        let at = block + 5
+        block += unpack(data, block, 4)
+        for i in 1..glyphs.len() {
+            if kind == 2 {
+                let pair = glyphs[i - 1].id.to_u64() * 4096 + glyphs[i].id.to_u64()
+                let row = record_at(data, at + 3, unpack(data, at, 3), 7, 4, pair)
+                if row < data.len() { glyphs[i - 1].kern += signed_metric(data, row + 4) }
+                continue
+            }
+            let mark = script_anchor(data, at, glyphs[i].id)
+            if mark == data.len() { continue }
+            let j = i - 1
+            if kind == 4 {
+                while j > 0 && t.property(glyphs[j].id) >> 6 == 3 { j -= 1 }
+            }
+            let base = script_anchor(data, at + 2 + 8 * unpack(data, at, 2), glyphs[j].id)
+            if base == data.len() { continue }
+            glyphs[i].parent = j
+            glyphs[i].x = anchor_delta(data, base + 2, mark + 2, scale)
+            glyphs[i].y = -anchor_delta(data, base + 5, mark + 5, scale)
+        }
+    }
+}

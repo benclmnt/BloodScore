@@ -682,7 +682,7 @@ def script_runs(codes, pack):
     for c in sorted(codes.union(Scripts.RANGES)):
         name = script(c)
         ident = scripts.setdefault(name, len(scripts) + 1) if name in known else 0
-        assert ident < 127  # 127 is Qt's synthetic Script_Emoji
+        assert ident < 126  # 126 is script fallback, 127 is Qt's synthetic Script_Emoji
         if ident and script_horizontal_direction(name) == 'RTL':
             ident |= 128
         if ident and unicodedata.category(chr(c)).startswith('M'):

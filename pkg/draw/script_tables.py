@@ -9,10 +9,10 @@ Metrics of the macOS fonts for scripts that no face in text_data.blood covers
 (Thai, Devanagari, Cherokee, Old Hungarian, ...). A script can have both regular
 and bold members in the same font collection. SCRIPTS names the faces that
 MuseScore 4.7.8 embeds in a PDF of each script's letters set in Edwin.
-Letters keep their nominal glyphs: joining, reordering and mark placement
-aren't applied. Run on macOS.
+Run on macOS. Script layout uses font glyph numbers after cmap selection.
 """
 import os
+from script_layout import SYSTEMS, apple, features, layout_system, positioning, substitutions, STAGES
 from io import BytesIO
 from itertools import groupby
 from pathlib import Path
@@ -116,6 +116,26 @@ def ranges(keyed):
         yield run[0][0], run[-1][0], run[0][1]
 
 
+def role(c):
+    ch = chr(c)
+    tag = script(ch)
+    cat = unicodedata.category(ch)
+    name = unicodedata.name(ch, '')
+    if tag in ('Mong', 'Adlm', 'Nkoo', 'Mand', 'Phag', 'Rohg', 'Mani', 'Phlp'):
+        if cat.startswith('L'):
+            return 1
+        if cat.startswith('M'):
+            return 2
+    if tag in SYSTEMS or tag in ('Bhks', 'Modi', 'Newa', 'Sidd', 'Tirh'):
+        if name.endswith(' VIRAMA'):
+            return 5
+        if c in (0x93f, 0x9bf, 0x9c7, 0x9c8, 0xa3f, 0xabf, 0xb47, 0xbc6, 0xbc7, 0xbc8, 0x1031, 0x103c):
+            return 4
+        if cat.startswith('L'):
+            return 6 if name.endswith(' LETTER RA') else 3
+    return 0
+
+
 def main():
     app = QGuiApplication([])
     names = sorted(set(SCRIPTS.values()))
@@ -134,6 +154,11 @@ def main():
     assert FIRST + len(names) - 1 <= LAST
     owner = {}
     faces = []
+    programs = {}
+    shapes = []
+    metrics_by_id = []
+    opentype = {}
+    plans = []
     for index, name in enumerate(names, FIRST):
         file, member, font = found[name]
         tags = {tag for tag, face in SCRIPTS.items() if face == regular.get(name, name)}
@@ -147,8 +172,33 @@ def main():
         else:
             assert cmap and not any(c in owner for c in cmap), name
             owner.update(dict.fromkeys(cmap, index))
+        # Qt requires an engine for the entire writing system here. A
+        # space or digit in that item is measured in the same face. These
+        # extra cmap rows do not give the script ownership of Latin text.
+        if tags & {'Deva', 'Beng', 'Guru', 'Gujr', 'Telu', 'Orya', 'Knda', 'Taml',
+                   'Mlym', 'Sinh', 'Khmr', 'Mymr', 'Nkoo'}:
+            cmap.update((c, g) for c, g in font.getBestCmap().items()
+                        if 32 <= c <= 0x7e and script(chr(c)) == 'Zyyy')
         raw = raw_font(file, font)
         rows = ''.join(face_row(font, raw, c, g) for c, g in sorted(cmap.items()))
+        system = layout_system(font, tags)
+        shaped = False
+        if tags & {'Thai', 'Laoo', 'Khmr', 'Mlym', 'Sinh', 'Tibt'}:
+            program = apple(font, pack, signed)
+            shapes.append((index, programs.setdefault(program, index)))
+            shaped = True
+        elif system != 'DFLT' or tags & SYSTEMS.keys() or name.startswith('Noto'):
+            anchors = positioning(font, system, pack, signed)
+            if anchors or features(font, system, 'GSUB', STAGES):
+                pair = (substitutions(font, system, pack), anchors)
+                plans.append((index, opentype.setdefault(pair, index)))
+                shaped = True
+        if shaped:
+            assert len(font.getGlyphOrder()) < 4095
+            # The cmap prefix is sorted by code. The suffix is addressed by
+            # glyph number, including ligatures and positional alternates.
+            metrics_by_id.append((index, len(cmap)))
+            rows += ''.join(face_row(font, raw, 0x3ffff, g) for g in font.getGlyphOrder())
         os2 = font.get('OS/2')
         heights = (os2.sTypoAscender, -os2.sTypoDescender, os2.sTypoLineGap) if os2 else ()
         if not any(heights[:2]):
@@ -169,6 +219,8 @@ def main():
              f'priv const SCRIPT_FACES: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(i - FIRST, 2) for a, b, i in ranges(owner))}"',
              '// Runs of codes: first, last, BIDI_* class.',
              f'priv const SCRIPT_BIDI: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(k, 2) for a, b, k in ranges(kinds))}"']
+    roles = {c: role(c) for c in owner if role(c)}
+    lines.append(f'priv const SCRIPT_ROLES: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(i, 2) for a, b, i in ranges(roles))}"')
     lines += [f'priv const FACE_{index}: str = r"{rows}"' for index, *_, rows, _, _ in faces]
 
     def switch(decl, values, default):
@@ -176,6 +228,12 @@ def main():
         lines.extend(f'        {i} => {value},' for i, value in values)
         lines.extend([f'        _ => {default}', '    }', '}'])
 
+    for (gsub, gpos), i in opentype.items():
+        lines.extend([f'priv const GSUB_{i}: str = r"{gsub}"', f'priv const GPOS_{i}: str = r"{gpos}"'])
+    switch('priv fn script_ot(index: u16) -> (str, str)', [(i, f'(GSUB_{key}, GPOS_{key})') for i, key in plans], '("", "")')
+    lines.extend(f'priv const MORX_{i}: str = r"{table}"' for table, i in programs.items())
+    switch('priv fn script_morx(index: u16) -> str', [(i, f'MORX_{key}') for i, key in shapes], '""')
+    switch('priv fn script_glyphs(index: u16) -> u16', metrics_by_id, '0')
     lines.append(f'priv const FIRST_BOLD_SCRIPT: u16 = {FIRST + len(names) - len(regular)}')
     switch('priv fn bold_script(index: u16) -> u16',
            [(FIRST + names.index(base), FIRST + names.index(bold)) for bold, base in regular.items()], 'index')

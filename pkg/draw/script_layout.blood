@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: MIT
+namespace ms_draw
+
+// The font's state tables operate on glyph numbers. Keep the logical
+// source range through insertion, rearrangement and many-to-one mappings.
+@derive(Copy)
+priv struct ScriptGlyph {
+    id: u16, start: u64, end: u64, form: ScriptForm = .All, parent: u64 = std.u64.MAX,
+    x: f64 = 0.0, y: f64 = 0.0, kern: f64 = 0.0
+}
+
+priv const DELETED_GLYPH: u16 = 4095
+
+priv fn script_lookup(data: str, at: u64, id: u16, missing: u16) -> u16 {
+    let row = record_at(data, at + 2, unpack(data, at, 2), 4, 2, id.to_u64())
+    if row == data.len() { missing } else { unpack(data, row + 2, 2).to_u16() }
+}
+
+priv fn merge_sources(mut glyphs: Vec<ScriptGlyph>, first: u64, last: u64) {
+    let start = glyphs[first].start
+    let end = glyphs[last].end
+    for i in first..=last {
+        start = std.num.min(start, glyphs[i].start)
+        end = std.num.max(end, glyphs[i].end)
+    }
+    for i in first..=last { glyphs[i].start = start; glyphs[i].end = end }
+}
+
+priv fn morx_ligature(data: str, actions: u64, aux: u64, mut stack: Vec<u64>, mut glyphs: Vec<ScriptGlyph>) {
+    let count = unpack(data, actions, 2)
+    if count == 0 || count > stack.len() { return }
+    let components = unpack(data, aux, 3)
+    let ligatures = aux + 3 + 3 * components
+    let last = stack[stack.len() - 1]
+    let result: u64 = 0
+    for n in 0..count {
+        let i = stack.pop() ?? return
+        let action = actions + 2 + n * 4
+        let offset = glyphs[i].id.to_u64() + unpack(data, action, 3)
+        if offset < 131072 || offset - 131072 >= components { return }
+        result += unpack(data, aux + 3 + 3 * (offset - 131072), 3)
+        if n + 1 == count || unpack(data, action + 3, 1) != 0 {
+            if result >= unpack(data, ligatures, 3) { return }
+            merge_sources(mut glyphs, i, last)
+            glyphs[i].id = unpack(data, ligatures + 3 + result * 2, 2).to_u16()
+            stack.push(i)
+        } else { glyphs[i].id = DELETED_GLYPH }
+    }
+}
+
+priv fn morx_map(data: str, aux: u64, index: u64, pos: u64, mut glyphs: Vec<ScriptGlyph>) {
+    if index != 0 && pos < glyphs.len() {
+        let id = glyphs[pos].id
+        glyphs[pos].id = script_lookup(data, aux + index - 1, id, id)
+    }
+}
+
+// The six Apple script families use forward state machines. Their only
+// rearrangement moves the final sign before its base (verb 2), and all
+// insertions follow the current glyph. The generator checks both facts.
+priv fn morx_machine(data: str, at: u64, kind: u64, mut glyphs: Vec<ScriptGlyph>, mut stack: Vec<u64>) {
+    if kind == 4 {
+        for g in mut glyphs { g.id = script_lookup(data, at, g.id, g.id) }
+        return
+    }
+    let header = at + 2 + 4 * unpack(data, at, 2)
+    let classes = unpack(data, header, 2)
+    let cells = header + 9
+    let actions = cells + unpack(data, header + 2, 4)
+    let aux = actions + unpack(data, header + 6, 3)
+    let state: u64 = 0
+    let mark: u64 = 0
+    let last: u64 = 0
+    let pos: u64 = 0
+    stack.clear()
+    while pos <= glyphs.len() {
+        let done = pos == glyphs.len()
+        let slot = if done { 0 } else if glyphs[pos].id == DELETED_GLYPH { 2 }
+            else { script_lookup(data, at, glyphs[pos].id, 1).to_u64() }
+        let action = actions + unpack(data, cells + 3 * (state * classes + slot), 3)
+        let next = unpack(data, action, 2)
+        let flags = unpack(data, action + 2, 1)
+        let step = flags & 1 == 0 || next == state
+        if kind == 2 {
+            if !done && flags & 2 != 0 {
+                if stack.is_empty() || stack[stack.len() - 1] != pos { stack.push(pos) }
+            }
+            morx_ligature(data, action + 3, aux, mut stack, mut glyphs)
+        } else if kind == 1 {
+            morx_map(data, aux, unpack(data, action + 3, 3), mark, mut glyphs)
+            morx_map(data, aux, unpack(data, action + 6, 3), pos, mut glyphs)
+            if flags & 2 != 0 { mark = pos }
+        } else if kind == 0 {
+            if flags & 2 != 0 { mark = pos }
+            if flags & 4 != 0 { last = pos }
+            if flags & 8 != 0 && last > mark && last < glyphs.len() {
+                merge_sources(mut glyphs, mark, last)
+                for j in 0..(last - mark) { glyphs.swap(last - j, last - j - 1) }
+            }
+        } else if !done {
+            for j in 0..unpack(data, action + 3, 2) {
+                let g = glyphs[pos]
+                g.id = unpack(data, action + 5 + 2 * j, 2).to_u16()
+                pos += 1
+                insert_script_glyph(mut glyphs, pos, g)
+            }
+        }
+        if done { break }
+        state = next
+        if step { pos += 1 }
+    }
+}
+
+priv fn shape_script(chars: [Scalar], fm: FontMetrics, base: u16, mut run: Vec<PositionedGlyph>) {
+    let index = fm.index
+    let rows = script_data(index)
+    let glyphs = Vec.with_capacity<ScriptGlyph>(chars.len())
+    for c in chars {
+        let id = unpack(rows, c.fallback_row.to_u64() * GLYPH_BYTES + 3, 3).to_u16()
+        glyphs.push(ScriptGlyph { id, start: c.start, end: c.end })
+    }
+    let data = script_morx(index)
+    let stack: Vec<u64> = []
+    let at: u64 = 0
+    while at < data.len() {
+        morx_machine(data, at + 5, unpack(data, at + 4, 1), mut glyphs, mut stack)
+        at += unpack(data, at, 4)
+    }
+    let (sub, anchors) = script_ot(index)
+    if !sub.is_empty() {
+        let count = unpack(sub, 0, 2)
+        let props = 4 + 5 * count
+        let plan = ScriptPlan { data: sub, props, pool: props + unpack(sub, props - 2, 2) }
+        script_order(chars, mut glyphs)
+        substitute_script(plan, count, mut glyphs)
+        let used: u64 = 0
+        for i in 0..glyphs.len() {
+            if glyphs[i].id == DELETED_GLYPH { continue }
+            glyphs[used] = glyphs[i]
+            used += 1
+        }
+        glyphs.truncate(used)
+        position_script(plan, anchors, fm.scale, mut glyphs)
+    }
+    let first = chars[0]
+    let pen = 0.0
+    for i in 0..glyphs.len() {
+        let g = glyphs[i]
+        if g.id == DELETED_GLYPH { continue }
+        let row = base + g.id
+        let kern = adjustment(g.kern, fm.scale)
+        let units = signed_metric(rows, row.to_u64() * GLYPH_BYTES + 6)
+        let width = (if units < 0.0 { 0.0 } else { nominal_width(units, fm.scale) }) + kern
+        let x = if first.level & 1 != 0 { -pen - width } else { pen }
+        let origin = if g.parent < i { glyphs[g.parent].x + g.x } else { x }
+        let y = if g.parent < i { glyphs[g.parent].y + g.y } else { 0.0 }
+        glyphs[i].x = origin
+        glyphs[i].y = y
+        run.push(PositionedGlyph { id: row, x: origin - x, y, kern: g.kern.to_i16(), level: first.level,
+            fallback: first.fallback, script: first.script, start: g.start, end: g.end })
+        pen += width
+    }
+}
+
+priv fn insert_script_glyph(mut glyphs: Vec<ScriptGlyph>, at: u64, g: ScriptGlyph) {
+    let end = glyphs.len()
+    glyphs.push(g)
+    for j in 0..(end - at) { glyphs.swap(end - j, end - j - 1) }
+}
