@@ -221,6 +221,11 @@ def main():
              f'priv const SCRIPT_FACES: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(i - FIRST, 2) for a, b, i in ranges(owner))}"',
              '// Runs of codes: first, last, BIDI_* class.',
              f'priv const SCRIPT_BIDI: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(k, 2) for a, b, k in ranges(kinds))}"']
+    # More than one script can share a face. Common and inherited
+    # characters keep the preceding script's item.
+    tags = {tag: i for i, tag in enumerate(sorted(SCRIPTS), 1)}
+    items = {c: tags[script(chr(c))] for c in owner if script(chr(c)) in tags}
+    lines.append(f'priv const SCRIPT_ITEMS: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(i, 2) for a, b, i in ranges(items))}"')
     roles = {c: role(c) for c in owner if role(c)}
     lines.append(f'priv const SCRIPT_ROLES: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(i, 2) for a, b, i in ranges(roles))}"')
     # Split only vowels whose canonical left component moves before
