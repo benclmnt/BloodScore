@@ -2,6 +2,7 @@
 """Compare printed marks with the music they belong to before and after native save."""
 from dataclasses import dataclass
 from itertools import pairwise, product
+import math
 import os
 from pathlib import Path
 import sys
@@ -215,12 +216,22 @@ def crossbars(page):
 
 
 def same_shape(a, b):
-    # Ignore translation and the SVG writer's rounding of page coordinates.
-    return len(a.paths) == len(b.paths) and all(
-        len(p) == len(q) and all(abs((x-a.box[0])-(u-b.box[0])) < .1 and
-                                  abs((y-a.box[1])-(v-b.box[1])) < .1
-                                  for (x, y), (u, v) in zip(p, q))
-        for p, q in zip(a.paths, b.paths))
+    if list(map(len, a.paths)) != list(map(len, b.paths)):
+        return False
+
+    # SVG coordinates have six significant digits. Each endpoint can round
+    # by half a step, so translations can span one step from each drawing.
+    def step(ink, axis):
+        extent = max(abs(ink.box[axis]), abs(ink.box[axis+2]))
+        return 10 ** (math.floor(math.log10(extent)) - 5) if extent else 0
+
+    for axis in (0, 1):
+        shifts = [u[axis]-v[axis] for p, q in zip(a.paths, b.paths) for u, v in zip(p, q)]
+        spread = max(shifts)-min(shifts)
+        limit = step(a, axis) + step(b, axis)
+        if spread > limit and not math.isclose(spread, limit):
+            return False
+    return True
 
 
 def require(condition, message):
