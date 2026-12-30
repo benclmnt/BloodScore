@@ -41,7 +41,9 @@ The manual upgrade exercises the packaged applications. The signed restart tests
 
 Run **Rehearse desktop updates** on the reviewed 0.1.2 or 0.1.3 checkout. The workflow has read access to repository contents. It creates no release or tag and needs no signing secrets. It builds 0.1.3 and 0.1.4 from the same commit using the release packaging scripts. The two version numbers exist only on the runners.
 
-The Windows and Linux jobs test each extracted package, check the CLI version and record the archive digest on the build host. The one-day rehearsal artifacts include the original ZIPs, tarballs and checksum files. The 0.1.3 jobs also check the manual upgrade from published 0.1.2 and run the separate disposable desktop tests, including restart and rollback. After a successful rollback, each 0.1.3 runner records the SHA-256 of the sealed archive it installed in `installed.sha256`. The sealed copies stay in the temporary workspaces. The Windows job also saves the launcher it exercised and its SHA-256. The Mac job checks those bytes and uses that same Windows launcher for both ZIPs.
+The independent `published-windows` job downloads the public 0.1.2 and 0.1.3 ZIPs and checks their pinned SHA-256 values before extraction. It runs the manual upgrade and rollback with the published launcher. This job can finish even if a disposable build fails.
+
+The Windows and Linux build jobs test each extracted package, check the CLI version and record the archive digest on the build host. The one-day rehearsal artifacts include the original ZIPs, tarballs and checksum files. The 0.1.3 jobs also check the manual upgrade from published 0.1.2 and run the separate disposable desktop tests, including restart and rollback. After a successful rollback, each 0.1.3 runner records the SHA-256 of the sealed archive it installed in `installed.sha256`. The sealed copies stay in the temporary workspaces. The Windows job also saves the launcher it exercised and its SHA-256. The Mac job checks those bytes and uses that same Windows launcher for both ZIPs.
 
 The Mac job runs the isolated process, notice and loopback HTTPS tests. It also opens a saved project before the manual upgrade from the published 0.1.2 disk image, in the 0.1.3 candidate and after rollback. It builds both disk images and supplies the native packages and recorded digests to `tools/test-update-release.sh`. The `--installed` check requires both sealed 0.1.3 archives to match the bytes exercised on the native runners. Look for confirmation of both native installations, verification of both releases, a restored selection and rejection of the changed inventory. The signed copies use the public test fixture and stay in temporary storage. Never publish any rehearsal artifact.
 
@@ -164,7 +166,9 @@ Two more processes start through the original launchers before staging. Both sta
 
 The selector contains an inventory digest. Each version has a directory named by that digest and a separate signed inventory in `.update/<digest>.install`. The launcher authenticates the version and compares the files before running a program. Recovery checks the journal, backup selector and both signed installations. A changed resource, missing proof or wrong key stops launch. A changed launcher, a pre-existing proof or an occupied version directory stops staging. The test checks that an unrelated file in each destination survives and that the previous installation still resolves.
 
-On macOS and Linux this rehearsal uses local executables under the same filenames. A native Windows run still needs to check file locks, shell registration, Open With, streams and paths on the release filesystem. The offline signer prepares this format. The normal Windows build and published ZIP still use the flat layout.
+The Windows build produces a flat ZIP. The offline signer adds the launchers, version directory, selector and installation proof for publication. In the published 0.1.3 ZIP, check that `current` names a directory containing both applications and that `.update` contains its proof. Keep the entire extracted folder together.
+
+On macOS and Linux this rehearsal uses local executables under the same filenames. Use a native Windows run to check file locks, shell registration, Open With, streams and paths on the release filesystem.
 
 ## Rehearse a Windows Studio restart
 
@@ -210,13 +214,13 @@ The trial waits for the helper’s answer. A missing or incorrect receipt stops 
 
 The script tests a successful trial, a failed startup, a stale reply and an abrupt helper exit immediately after exchange. It removes the discovery cache before starting a fresh recovery process. Recovery checks both signed inventories and reconstructs their order by version. It refuses a changed journal identity or an extra score in the backup. Running recovery twice must keep the same choice. Both desktop and CLI probes must still load their own resource.
 
-The successful probe exits after verifying the helper’s confirmation. The Studio host continues in the same window after confirmation. That path still needs a full packaged rehearsal. The test entry point, signing fixture and interruption controls are confined to the disposable workspace. No release ships the helper yet.
+The successful probe exits after verifying the helper’s confirmation. The Studio host continues in the same window after confirmation. Run the packaged desktop rehearsal below to check that window and the reopened tabs. The helper runs from a copy of Studio. Only the disposable workspace includes the test entry point, signing fixture and interruption controls.
 
 ## Check concurrent launches
 
 For a Linux tarball with an installation certificate, Studio and the CLI take shared locks on the app directory before using its resources. The locks need no new files and follow the directory if the installation is renamed. After locking, each process checks the running executable against its path in that folder. The helper needs exclusive locks on both directories before it can switch or recover. Studio can prepare the handoff while it is running. The helper must wait for Studio to exit before taking over. A second active process defers the switch.
 
-The isolated test keeps a desktop probe and a CLI probe running together before staging. It also checks that a switch cannot proceed with a user of either directory and that neither directory admits an ordinary launch during exchange. After confirmation, the trial takes its own shared lock and checks the durable decision again before continuing. The shipped apps have no live installation path yet.
+The isolated test keeps a desktop probe and a CLI probe running together before staging. It also checks that a switch cannot proceed with a user of either directory and that neither directory admits an ordinary launch during exchange. After confirmation, the trial takes its own shared lock and checks the durable decision again before continuing.
 
 ## Rehearse the recovery copy
 
