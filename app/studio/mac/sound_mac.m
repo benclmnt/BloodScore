@@ -14,23 +14,20 @@ static _Atomic uint64_t g_read, g_written, g_cut, g_turn;
 static _Atomic bool g_failed;
 static AudioUnit g_unit;
 static struct { uint64_t frame; uint32_t words[2]; } g_notes[NOTES];
-static _Atomic uint64_t g_notes_read, g_notes_written, g_notes_cut;  // those before the cut don't go out any more
+static _Atomic uint64_t g_notes_read, g_notes_written;
 static _Atomic uint64_t g_last;  // when the last message was due
 static bool g_running;           // the feeder's own
 static double g_ticks;           // of the host's clock, in a frame
 
-// Sends the messages of the frames from `read` to before `end`, the first of which is heard at `start`. Those before were cut.
+// Sends the messages of the frames from `read` to before `end`, the first of which is heard at `start`.
 static void tell(uint64_t read, uint64_t end, uint64_t start) {
     struct due all[BATCH];
     size_t n = 0;
     uint64_t at = atomic_load_explicit(&g_notes_read, memory_order_relaxed);
     uint64_t written = atomic_load_explicit(&g_notes_written, memory_order_acquire);
-    // The frame doesn't tell what was cut: what goes with the first one not written yet has the number of the first one after.
-    uint64_t cut = atomic_load_explicit(&g_notes_cut, memory_order_acquire);
-    for (; at < written && (at < cut || g_notes[at % NOTES].frame < end); at++) {
+    for (; at < written && g_notes[at % NOTES].frame < end; at++) {
         uint64_t frame = g_notes[at % NOTES].frame;
-        if (at < cut || frame < read) continue;
-        uint64_t time = start + (uint64_t)((double)(frame - read) * g_ticks);
+        uint64_t time = start + (uint64_t)((double)(frame > read ? frame - read : 0) * g_ticks);
         all[n++] = (struct due){ time, { g_notes[at % NOTES].words[0], g_notes[at % NOTES].words[1] } };
         atomic_store_explicit(&g_last, time, memory_order_relaxed);
         if (n == BATCH) { studio_midi_send(all, n); n = 0; }
@@ -90,24 +87,26 @@ static bool open_output(void) {
     return true;
 }
 
-void studio_sound_cut(uint64_t turn, uint64_t playing) {
-    atomic_store_explicit(&g_notes_cut, atomic_load(&g_notes_written), memory_order_release);
+uint32_t studio_sound_cut(uint64_t turn, uint64_t playing) {
+    // Stop the callback before taking its cursor, also on a seek. No
+    // packet can then both reach the device and count as discarded.
+    if (g_running) AudioOutputUnitStop(g_unit);
+    g_running = false;
+    uint64_t tail = atomic_load(&g_notes_written);
+    uint32_t dropped = (uint32_t)(tail - atomic_exchange(&g_notes_read, tail));
     atomic_store_explicit(&g_cut, atomic_load(&g_written), memory_order_release);
     // The feeder stops immediately after a failed write. Preserve that
     // failure for the window until another turn or a retry.
     if (playing || turn != atomic_load(&g_turn)) atomic_store(&g_failed, false);
     atomic_store_explicit(&g_turn, turn, memory_order_release);
-    if (!playing) {
-        if (g_running) AudioOutputUnitStop(g_unit);
-        g_running = false;
-        return;
-    }
+    if (!playing) return dropped;
     if ((!g_unit && !open_output()) || AudioOutputUnitStart(g_unit)) {
         atomic_store(&g_failed, true);
         studio_sound_close();
-        return;
+        return dropped;
     }
     g_running = true;
+    return dropped;
 }
 
 // Queues messages that go with the frames written next: for each how many frames later it is due, and its two words.
@@ -130,7 +129,7 @@ uint32_t studio_sound_tell(const uint32_t *rows, uint64_t len) {
         at++;
     }
     atomic_store_explicit(&g_notes_written, at, memory_order_release);
-    return 1;
+    return 1 + (uint32_t)(at - atomic_load_explicit(&g_notes_read, memory_order_acquire));
 }
 
 // Queues frames once no more than `most` would wait with them.

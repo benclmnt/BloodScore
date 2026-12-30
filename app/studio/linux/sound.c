@@ -61,7 +61,7 @@ static int open_pcm(void) {
     return -1;
 }
 
-void studio_sound_cut(uint64_t next, uint64_t playing) {
+uint32_t studio_sound_cut(uint64_t next, uint64_t playing) {
     pthread_mutex_lock(&lock);
     if (pcm >= 0 && (ioctl(pcm, SNDRV_PCM_IOCTL_DROP) < 0 ||
                      (playing && ioctl(pcm, SNDRV_PCM_IOCTL_PREPARE) < 0))) {
@@ -81,6 +81,7 @@ void studio_sound_cut(uint64_t next, uint64_t playing) {
     retry_after = 0;
     written = 0;
     pthread_mutex_unlock(&lock);
+    return 0;
 }
 
 static uint64_t queued(void) {

@@ -85,6 +85,7 @@ export function makeSound({ wasm, files, page, lend, guard, awake, tell }) {
         written = read = 0
         node?.port.postMessage({ cut: turn })
         awake()
+        return 0
       },
       studio_sound_write(p, n) {
         const chunk = new Float32Array(wasm.memory.buffer, p >>> 0, n).slice()

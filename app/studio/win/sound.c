@@ -58,7 +58,8 @@ static int open_endpoint(void) {
     return 1;
 }
 
-void studio_sound_cut(uint64_t next, uint64_t play) {
+uint32_t studio_sound_cut(uint64_t next, uint64_t play) {
+    uint32_t dropped = (uint32_t)count;
     running = 0;
     written = count = 0;
     if (client && (FAILED(IAudioClient_Stop(client)) || FAILED(IAudioClient_Reset(client))))
@@ -74,6 +75,7 @@ void studio_sound_cut(uint64_t next, uint64_t play) {
     turn = next;
     played = 0;
     ReleaseSRWLockExclusive(&cursor);
+    return dropped;
 }
 
 uint64_t studio_sound_played(uint64_t which) {
@@ -88,7 +90,7 @@ uint32_t studio_sound_tell(const uint32_t *rows, uint64_t len) {
     for (uint64_t i = 0; i < len; i += 3)
         notes[count++] = (struct due){ written + rows[i], { rows[i + 1], rows[i + 2] } };
     if (!running) { studio_midi_send(notes, count); count = 0; }
-    return 1;
+    return 1 + (uint32_t)count;
 }
 
 static uint32_t write_frames(const float *stereo, uint64_t len, uint64_t most) {
