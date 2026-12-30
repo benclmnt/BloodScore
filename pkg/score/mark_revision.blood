@@ -5,6 +5,7 @@ namespace ms_score
 /// mark itself, never a position among the owner's other children.
 @derive(Copy)
 priv enum MarkEdit {
+    Beat
     Attach(ItemId)
     Erase(ItemId)
 }
@@ -14,6 +15,7 @@ priv enum MarkEdit {
 pub struct MarkEdits {
     priv limit: u64
     priv edges: Map<ItemId, MarkEdit> = Map.new()
+    priv beats: Vec<ItemId> = []
     priv moved: Set<ItemId> = Set.new()
 }
 
@@ -23,6 +25,16 @@ pub fn Score.mark_edits(s: Score) -> MarkEdits { MarkEdits { limit: s.items.len(
 
 priv fn ElementType.mark_owner(k: ElementType) -> bool { k is .Chord | .Rest | .Note }
 
+/// Only the final root on a beat can supply a new tree. Wrapping a
+/// previously written child also moves an existing owner, so leave
+/// that whole operation together with other changes of parent.
+priv fn MarkEdits.leave_beat(mut edits: MarkEdits, id: ItemId) -> bool {
+    if !(edits.edges.lookup(id) is .Some(.Beat)) { return false }
+    let _ = edits.edges.remove(id)
+    edits.beats.retain { x => x != id }
+    true
+}
+
 pub fn MarkEdits.edge(mut edits: MarkEdits, s: Score, parent: ItemId, child: ItemId, adding: bool) -> bool {
     if edits.limit == 0 { return false }
     let k = s.kind(child)
@@ -30,23 +42,45 @@ pub fn MarkEdits.edge(mut edits: MarkEdits, s: Score, parent: ItemId, child: Ite
         if child.index() < edits.limit && s.item(child).link != 0 { let _ = edits.moved.insert(child) }
         return false
     }
-    if !parent.ok() || parent.index() >= edits.limit || !s.kind(parent).mark_owner() { return false }
-    if k.is_unlinked_in(s.kind(parent)) || k.is_chord_part() || k.is_spanner() ||
-        k is .TremoloTwochord | .Parenthesis || s.is_generated(child) { return false }
-    if s.item(parent).link == 0 || s.original(parent) != parent { return false }
-    if adding && child.index() < edits.limit {
-        // Reattaching an existing mark is an owner change.
+    if !parent.ok() || s.is_generated(child) { return false }
+    let host = s.kind(parent)
+    if k.is_unlinked_in(host) || k.is_chord_part() || k.is_spanner() || k is .TremoloTwochord | .Parenthesis { return false }
+    let existing = child.index() < edits.limit
+    if !adding && !existing && edits.leave_beat(child) { return true }
+    if adding && existing {
+        // Moving an existing mark changes its anchor, not its membership.
+        let _ = edits.leave_beat(parent)
         let _ = edits.edges.remove(child)
         return false
     }
-    if adding { edits.edges.insert(child, .Attach(parent)) }
-    else if child.index() < edits.limit { edits.edges.insert(child, .Erase(parent)) }
+    if host is .Segment {
+        // A fermata has an exclusive slot per voice. A stored rest
+        // display or a linked copy is never the source of a new mark.
+        if k.has_slot() || k is .Fermata || s.measure(s.segment(parent).measure).mmrest_count > 0 { return false }
+        if adding && s.item(child).link == 0 && !edits.edges.contains(child) {
+            edits.edges.insert(child, .Beat)
+            edits.beats.push(child)
+        }
+    } else {
+        if !host.mark_owner() || parent.index() >= edits.limit || s.item(parent).link == 0 || s.original(parent) != parent { return false }
+        if adding { edits.edges.insert(child, .Attach(parent)) }
+    }
+    if existing { edits.edges.insert(child, .Erase(parent)) }
     edits.edges.contains(child)
+}
+
+pub fn MarkEdits.has_beats(edits: MarkEdits) -> bool { !edits.beats.is_empty() }
+
+/// A bar rewrite supplies the new measures and their contents together.
+/// Its new beat owners do not yet exist in the other views.
+pub fn MarkEdits.rewriting_bars(mut edits: MarkEdits) {
+    for id in edits.beats { let _ = edits.edges.remove(id) }
+    edits.beats.clear()
 }
 
 pub fn MarkEdits.owns(edits: MarkEdits, id: ItemId) -> bool {
     let .Some(edge) = edits.edges.lookup(id) else { return false }
-    match edge { .Attach(owner) | .Erase(owner) => !edits.moved.contains(owner) }
+    match edge { .Beat => true, .Attach(owner) | .Erase(owner) => !edits.moved.contains(owner) }
 }
 
 fn MarkEdits.include_targets(edits: MarkEdits, s: Score, mut targets: EditTargets) {
@@ -54,6 +88,7 @@ fn MarkEdits.include_targets(edits: MarkEdits, s: Score, mut targets: EditTarget
         if !edits.owns(id) { continue }
         let edge = edits.edges.lookup(id) ?? continue
         match edge {
+            .Beat => {}
             .Attach(owner) => if s.alive(id) { targets.include(s, owner) }
             .Erase(_) => targets.include(s, id)
         }
@@ -67,6 +102,7 @@ pub struct NewMark {
 }
 
 pub struct MarkRevision {
+    pub beats: Vec<BeatMark> = []
     pub erase: Vec<PropertyOwner> = []
     pub attach: Vec<NewMark> = []
 }
@@ -90,9 +126,9 @@ pub fn Score.displays_attachment(s: Score, owner: ItemId, kind: ElementType, bes
     true
 }
 
-pub fn Doc.mark_revision(d: Doc, from: u64, edits: MarkEdits, targets: EditTargets, local: Vec<ItemId>) -> MarkRevision fails { MarkConflict } {
+pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targets: EditTargets, local: Vec<ItemId>) -> MarkRevision fails { MarkConflict } {
     let src: view Score = d.scores[from]
-    let revision = MarkRevision {}
+    let revision = MarkRevision { beats: d.beat_marks(from, alone, edits.beats, local)? }
     let removed: Set<(u64, ItemId)> = Set.new()
     for id in edits.edges.keys_view() {
         if !edits.owns(id) || !(edits.edges.lookup(id) is .Some(.Erase(_))) { continue }
@@ -129,3 +165,5 @@ pub fn Doc.mark_revision(d: Doc, from: u64, edits: MarkEdits, targets: EditTarge
     }
     move revision
 }
+
+pub fn MarkRevision.creates(r: MarkRevision) -> bool { !r.beats.is_empty() || !r.attach.is_empty() }

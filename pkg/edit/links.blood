@@ -311,6 +311,9 @@ fn Editor.follow_links(mut e: Editor) {
     if !e.has_links() { return }
     let .Some(pending) = e.history.pending() else { return }
     let from = e.view.cur
+    if marks.has_beats() && (!inserted.is_empty() || !changed_bars.is_empty() || pending.ops.any({ op => op.what is .Measures(_) })) {
+        marks.rewriting_bars()
+    }
     let only_shared = !pending.ops.is_empty() && pending.ops.all({ op => op.projected(marks) && op.score.to_u64() == from })
     let other: Option<Journal> = if only_shared { .None } else { e.journal(marks) }
     if !only_shared && other.is_none() { return }
@@ -328,13 +331,13 @@ fn Editor.follow_links(mut e: Editor) {
             return
         }
     }
-    let membership = e.doc.mark_revision(from, marks, targets, unshared) catch {
+    let membership = e.doc.mark_revision(from, alone, marks, targets, unshared) catch {
         ms_score.MarkConflict { owner } => {
             e.refusal = .Some(independent_music(e.doc.scores[owner.score], owner.item))
             return
         }
     }
-    if !membership.attach.is_empty() || !only_shared {
+    if membership.creates() || !only_shared {
         for s in e.doc.scores { e.doc.last_link = std.num.max(e.doc.last_link, s.last_link()) }
     }
     let .Some(j) = other else {
@@ -344,7 +347,10 @@ fn Editor.follow_links(mut e: Editor) {
             e.write_attachments(from, membership)
             e.write_anchors(timing)
             e.settle()
-            if membership.attach.is_empty() && membership.erase.is_empty() { e.refresh_marked_notes() } else { e.finish_marks() }
+            if !membership.creates() && membership.erase.is_empty() { e.refresh_marked_notes() } else {
+                e.settle_strings()
+                e.finish_marks()
+            }
             e.anchors = ms_score.AnchorEdits.new()
             e.labels = ms_score.WordEdits.new()
         }
@@ -659,7 +665,7 @@ fn Follow.places(f: Follow, d: ms_score.Doc, id: ms_score.ItemId) -> Vec<Place> 
             if !same && s.track(id) == 0 && s.item(id).sub == ms_score.LayoutBreakType.Section.index().to_u16() { out.push(place) }
             return out
         }
-        for staff in f.system_staves(d, s.staff_of(id)) {
+        for staff in d.system_staves(f.from, f.to, s.staff_of(id)) {
             place.track = staff * ms_score.VOICES
             out.push(place)
         }
@@ -669,15 +675,7 @@ fn Follow.places(f: Follow, d: ms_score.Doc, id: ms_score.ItemId) -> Vec<Place> 
     // Known difference: parts that are there get it from the score, as parts made later do. In MuseScore they keep the old staff.
     if kind is .StafftypeChange && (same || f.from != 0) { return out }
     for t in f.twins {
-        if t.from != s.staff_of(id) || (t.other && is_once(kind)) { continue }
-        // An instrument has only one at a time.
-        if kind is .HarpDiagram && same && s.staves[t.staff].part == s.staves[t.from].part { continue }
-        let v = s.track(id) % ms_score.VOICES
-        let track = if t.track(v) is .Some(target) { target } else {
-            // Most marks of a first voice that isn't shown go to the first one that is, but not these (`VOICE1_COPY_TYPES`).
-            if v != 0 || kind.is_chord_rest() || kind is .Tuplet | .Fermata | .Breath | .FiguredBass | .HarpDiagram | .PlayCountText { continue }
-            t.staff * ms_score.VOICES
-        }
+        let .Some(track) = t.mark_track(s, id, same) else { continue }
         if kind is .Clef && !f.takes_clef(d, t.staff, id, s.clefs[s.at(id)].concert) { continue }
         place.track = track
         out.push(place)
@@ -692,17 +690,6 @@ priv fn Follow.takes_clef(f: Follow, d: ms_score.Doc, staff: u64, clef: ms_score
     let group = d.scores[f.to].staff_type(staff, s.tick(clef)).group
     group == ms_score.CLEFS[ty.index()].group || group == s.staff_type(s.staff_of(clef), s.tick(clef)).group
 }
-
-/// The staves of the score that follows on which what holds for the system, on a staff of this one, has counterparts.
-priv fn Follow.system_staves(f: Follow, d: ms_score.Doc, staff: u64) -> Vec<u64> {
-    let same = f.from == f.to
-    if staff != 0 && !d.scores[f.from].system_object_staves.contains(staff) { return [] }
-    let out: Vec<u64> = if same && staff == 0 { [] } else { [0] }
-    for x in d.scores[f.to].system_object_staves { if !(same && x == staff) { out.push(x) } }
-    out
-}
-
-fn is_once(k: ms_score.ElementType) -> bool { k.is_read_once() || k is .Expression | .PartialLyricsline | .WhammyBar }
 
 /// Whether `staff` of the score that follows shows a track of this one.
 priv fn Follow.shows(f: Follow, track: u64, staff: u64) -> bool {
@@ -1802,7 +1789,7 @@ fn Editor.copy_over(mut e: Editor, mut f: Follow, j: Journal, id: ms_score.ItemI
             e.move_head_marks(old, made)
         }
     }
-    e.show_names(f, id, x)
+    e.show_names(f.from, id, x)
     if kind is .Rest && p.track % ms_score.VOICES == 0 { e.doc.scores[f.to].unset(x, .Gap) }
     if kind is .Chord && p.measure.ok() {
         // A stem set by hand has no place in a tablature without stems.
@@ -1943,7 +1930,7 @@ priv fn same_group(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) ->
 }
 
 /// Chord symbols that were just copied show the names their score has them under, at concert pitch or as written.
-fn Editor.show_names(mut e: Editor, f: Follow, id: ms_score.ItemId, x: ms_score.ItemId) {
+fn Editor.show_names(mut e: Editor, from: u64, id: ms_score.ItemId, x: ms_score.ItemId) {
     let list: Vec<ms_score.ItemId> = if e.s().kind(x) is .Harmony { [x] } else { [] }
     let c = e.s().first_child(x)
     while c.ok() {
@@ -1951,23 +1938,23 @@ fn Editor.show_names(mut e: Editor, f: Follow, id: ms_score.ItemId, x: ms_score.
         c = e.s().next(c)
     }
     if list.is_empty() { return }
-    let by = f.between(e.doc, id, x)
+    let by = name_shift(e.doc, from, e.view.cur, id)
     for h in list {
         let at = e.s().at(h)
         let row = e.s().harmonies[at].clone()
         row.shift_names(by)
-        e.know_chords(f, mut row)
-        e.doc.scores[f.to].harmonies[at] = move row
+        e.know_chords(from, mut row)
+        e.doc.scores[e.view.cur].harmonies[at] = move row
     }
 }
 
 /// Each score numbers its chords by itself, and a part without chord symbols had no list of them so far.
-priv fn Editor.know_chords(mut e: Editor, f: Follow, mut h: ms_score.Harmony) {
-    if f.to == f.from { return }
+priv fn Editor.know_chords(mut e: Editor, from: u64, mut h: ms_score.Harmony) {
+    if e.view.cur == from { return }
     // Lent for as long as it takes: it is large, and this is asked for each chord symbol.
-    let list = std.mem.replace(mut e.doc.scores[f.from].chord_list, ms_score.ChordList.new(.{}))
-    e.doc.scores[f.to].number_chords(mut h, list)
-    e.doc.scores[f.from].chord_list = move list
+    let list = std.mem.replace(mut e.doc.scores[from].chord_list, ms_score.ChordList.new(.{}))
+    e.doc.scores[e.view.cur].number_chords(mut h, list)
+    e.doc.scores[from].chord_list = move list
 }
 
 /// The same for a key signature.
@@ -1977,13 +1964,13 @@ fn Editor.show_key(mut e: Editor, f: Follow, x: ms_score.ItemId) {
 }
 
 /// From the chord names one score shows to those of the other.
-fn Follow.between(f: Follow, d: ms_score.Doc, id: ms_score.ItemId, x: ms_score.ItemId) -> ms_score.Interval {
+fn name_shift(d: ms_score.Doc, from: u64, to: u64, id: ms_score.ItemId) -> ms_score.Interval {
     let none = ms_score.Interval.new(0, 0)
-    if d.scores[f.from].concert_pitch == d.scores[f.to].concert_pitch { return none }
-    let staff = d.scores[f.from].staff_of(id)
-    if staff >= d.scores[f.from].staves.len() { return none }
-    let by = d.scores[f.from].transposition(staff, d.scores[f.from].tick(id))
-    if d.scores[f.from].concert_pitch { by.flipped() } else { by }
+    if d.scores[from].concert_pitch == d.scores[to].concert_pitch { return none }
+    let staff = d.scores[from].staff_of(id)
+    if staff >= d.scores[from].staves.len() { return none }
+    let by = d.scores[from].transposition(staff, d.scores[from].tick(id))
+    if d.scores[from].concert_pitch { by.flipped() } else { by }
 }
 
 // ---------------------------------------------------------------- settings
@@ -2019,8 +2006,8 @@ fn Editor.follow_row(mut e: Editor, f: Follow, change: Touched, x: ms_score.Item
         }
         .Clef(c) => if e.tab_like(f, id, x) { e.put_row(x, .Clef(c)) }
         .Harmony(h) => {
-            h.shift_names(f.between(e.doc, id, x))
-            e.know_chords(f, mut h)
+            h.shift_names(name_shift(e.doc, f.from, f.to, id))
+            e.know_chords(f.from, mut h)
             e.put_row(x, .Harmony(move h))
         }
         .Spanner(_) | .Bar(_) | .Segment(_) | .Bracket(_) | .StaffType(_) => {}
@@ -2403,10 +2390,10 @@ fn Follow.line_staves(f: Follow, d: ms_score.Doc, line: ms_score.ItemId) -> Vec<
     let s = d.scores[f.from]
     let out: Vec<u64> = []
     if f.from != f.to && s.get_bool(line, .ExcludeFromOtherParts) { return out }
-    if s.is_system_object(line) { return f.system_staves(d, s.staff_of(line)) }
+    if s.is_system_object(line) { return d.system_staves(f.from, f.to, s.staff_of(line)) }
     let kind = s.kind(line)
     for t in f.twins {
-        if t.from == s.staff_of(line) && !(t.other && is_once(kind)) && f.line_track(d, line, t.staff).is_some() { out.push(t.staff) }
+        if t.from == s.staff_of(line) && !(t.other && kind.once_per_line()) && f.line_track(d, line, t.staff).is_some() { out.push(t.staff) }
     }
     out
 }
