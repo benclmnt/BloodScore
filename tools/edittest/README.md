@@ -278,6 +278,12 @@ check both staves against the requested fret, displayed pitch and
 playback key, including when the notation keeps the original pitch.
 Repeat each comparison after MSCZ reopen.
 
+Run `EDITTEST_FRET_REST=1 blood test --frozen --dev app/edittest/fret_rest_tests.blood`
+to include full-measure rests in the TAB entry test. Select a rest or a
+range while the inactive cursor points elsewhere. Check that a fret
+replaces a whole-bar rest with a quarter note and keeps the length of
+an ordinary or dotted rest. Check undo, redo and MSCZ reopen.
+
 Run `EDITTEST_GRACE_COLUMNS=1 blood test --frozen --dev app/edittest/grace_columns_tests.blood`
 to compare simultaneous grace noteheads across voices after changing
 a sharp’s automatic placement and moving one grace chord. Check both
