@@ -1179,7 +1179,7 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
             if r.kind is .Chord | .Note | .Tie | .Accidental | .Tuplet { return true }
             if added { return false }
             if r.kind is .Articulation && c.pedal.is_some() && (r.at == entered || c.pedal == .Some(r.at)) { return false }
-            if r.kind is .GuitarBend | .Glissando | .Lyrics | .Arpeggio | .Articulation { return true }
+            if r.kind is .Lyrics | .Arpeggio | .Articulation { return true }
             // Each real-time stroke leaves its own segment in place.
             // Brackets belong to chords, fermatas to segments.
             if c.pedal is .Some(pedal) {
@@ -1551,22 +1551,6 @@ fn at_position(rows: [Content], score: u32, at: ms_score.Fraction) -> u64 {
     lo
 }
 
-// Dividing a chord adds rests between it and the next attack. Only
-// that chord loses its outgoing ties. The selection can include both
-// ends even when only the destination was divided.
-priv fn divided_source(rows: [Content], tie: Content) -> bool {
-    let group = false
-    let shorter = false
-    for i in at_position(rows, tie.score, tie.at)..rows.len() {
-        let r = rows[i]
-        if r.score != tie.score || r.at != tie.at { break }
-        if r.track != tie.track { continue }
-        if r.kind is .Tuplet { group = true }
-        if r.kind is .Note && r.pitch == tie.pitch && r.length < tie.length { shorter = true }
-    }
-    group && shorter
-}
-
 // The earlier note must actually take this time in the same voice.
 // A missing destination alone never releases its slur or lyrics.
 // Note lengths are sounding time, even under a tremolo or in a tuplet.
@@ -1585,14 +1569,19 @@ fn principal_note(rows: [Content], score: u32, track: u16, at: ms_score.Fraction
 priv fn Contract.rhythm_mark(c: Contract, cuts: Overwrites, before: [Content], after: [Content], row: Content) -> Option<Content> {
     let r = row
     let pair = r.kind is .TremoloTwochord
-    let line = pair || voice_line(r.kind) && !(r.kind is .Tie)
-    if !line && !(r.kind is .Lyrics | .PartialTie) { return .Some(r) }
+    let line = pair || voice_line(r.kind) && (!(r.kind is .Tie) || c.effect is .Divide)
+    if !line && !(r.kind is .Lyrics | .PartialTie | .LaissezVib) { return .Some(r) }
     let end = r.at.add(r.length)
-    let .Some(start) = cuts.anchor(r, r.at) else { return .None }
+    let source = cuts.anchor(r, r.at)
+    let tail = Content { track: if pair { r.track } else { r.track2 }, grace: r.grace2, ..r }
+    let target = if line { cuts.anchor(tail, end) } else { LineAnchor.Kept }
+    let incoming = r.kind is .PartialTie && !jumps_on(r)
+    if incoming && source is .Shortened { return .Some(r) }
+    if !keeps_connection(r.kind, source, target) { return .None }
+    let start = if source is .Moved(at) { at } else { r.at }
     r.at = start
     if line {
-        let tail = Content { track: if pair { r.track } else { r.track2 }, ..r }
-        let .Some(last) = cuts.anchor(tail, end) else { return .None }
+        let last = if target is .Moved(at) { at } else { end }
         r.length = last.sub(start)
     } else if r.kind is .PartialTie && c.selected(row, false) {
         // Only an outgoing tie stays with the shortened note.
@@ -1623,7 +1612,7 @@ priv fn has_attack(rows: [Content], mark: Content) -> bool {
     false
 }
 
-priv fn has_at(rows: [Content], mark: Content, at: ms_score.Fraction, kind: ms_score.ElementType) -> bool {
+fn has_at(rows: [Content], mark: Content, at: ms_score.Fraction, kind: ms_score.ElementType) -> bool {
     for i in at_position(rows, mark.score, at)..rows.len() {
         let row = rows[i]
         if row.score != mark.score || row.at != at { break }
@@ -1712,9 +1701,22 @@ fn extender_on(after: [Content], word: Content) -> ms_score.Fraction {
 // A two-chord tremolo is written at double the value of each attack.
 // When entry cuts the pair, keep the surviving chord at exactly its
 // sounding duration, not the longer value shown under the tremolo.
-fn Contract.overwrites(c: Contract, r: Content, tick: ms_score.Fraction) -> bool {
-    if c.effect is .RepeatNotes { return c.repeated.replaces(r.score, r.track, tick) }
-    c.effect is .NoteInput(start, stop) && tick >= start && tick < stop && c.includes(r)
+fn Contract.overwrites(c: Contract, r: Content, tick: ms_score.Fraction, grace: u64 = 0) -> bool {
+    // A stroke retains the grace group at its first attack, including
+    // incoming ties. Groups inside the overwritten time disappear.
+    if c.effect is .RepeatNotes { return c.repeated.replaces(r.score, r.track, tick, grace) }
+    c.effect is .NoteInput(start, stop) && tick >= start && tick < stop && c.includes(r) &&
+        (grace == 0 || tick != start && c.pedal != .Some(tick))
+}
+
+// A new attack at the same tick is a replacement, unlike the
+// shortened principal note of a duration edit. A tremolo always ends
+// in its own voice, even when it has no second track in the file.
+priv fn Contract.keeps_entry_line(c: Contract, r: Content) -> bool {
+    let tail = if r.kind is .TremoloTwochord { r.track } else { r.track2 }
+    let first: LineAnchor = if c.overwrites(r, r.at, r.grace) { .Replaced } else { .Kept }
+    let last: LineAnchor = if c.overwrites(Content { track: tail, ..r }, r.at.add(r.length), r.grace2) { .Replaced } else { .Kept }
+    keeps_connection(r.kind, first, last)
 }
 
 // At a bar line the closing and opening clefs have the same time.
@@ -2013,12 +2015,13 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         // A hold goes with the overwritten bend at its own attack.
         // Remove it from the expectation so a leftover hold fails too.
         if entry && r.kind is .GuitarBendHold && c.overwrites(r, r.at) && has_at(before, r, r.at, .GuitarBend) { continue }
-        if c.effect is .RepeatNotes && r.kind is .Tie && c.repeated.replaces(r.score, r.track2, r.at.add(r.length)) &&
+        if c.effect is .RepeatNotes && r.kind is .Tie && c.repeated.replaces(r.score, r.track2, r.at.add(r.length), r.grace2) &&
             jumping_on(after, r) is .Some(tie) { expected.push(tie) }
         if r.cue && c.effect is .RepeatNotes {
             for (old, next) in c.repeated.cues { if old == r { r = next; break } }
         }
-        if entry && r.kind is .TremoloTwochord && (c.overwrites(r, r.at) || c.overwrites(r, r.at.add(r.length))) { continue }
+        if (entry && r.kind is .TremoloTwochord || c.effect is .NoteInput && r.kind is .GuitarBend | .Glissando ||
+            c.effect is .RepeatNotes && r.note_line()) && !c.keeps_entry_line(r) { continue }
         if !plain.is_empty() && r.kind is .Chord && plain.contains((r.score, r.track, meter_word(r.at.reduced()))) &&
             ms_score.Duration.exact(r.length) is .Some(d) && r.value == duration_word(0, d.shifted(-1).ty) {
             r.value = duration_word(0, d.ty)
@@ -2035,11 +2038,10 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         // is overwritten. Protect ties which end before entry, and ones
         // leading to another voice or beyond the held interval.
         if c.effect is .NoteInput(entered, _) && (r.at < entered || !c.includes(r)) &&
-            (r.kind is .Tie && r.pitch >= 0 || r.kind is .GuitarBend | .Glissando) &&
-            c.overwrites(Content { track: r.track2, ..r }, r.at.add(r.length)) {
+            r.kind is .Tie && r.pitch >= 0 && !c.keeps_entry_line(r) {
             // At a repeat the same source note can still tie into a
             // different ending. Match only its outgoing partial tie.
-            if r.kind is .Tie && c.action == "type-action" {
+            if c.action == "type-action" {
                 for x in after {
                     if x.kind is .PartialTie && x.score == r.score && x.track == r.track && x.at == r.at && x.pitch == r.pitch {
                         expected.push(x)
@@ -2071,8 +2073,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             }
             if r.at == pedal && r.kind is .Articulation { continue }
         }
-        if c.effect is .Divide && r.kind is .Tie && c.selected(r, false) && divided_source(after, r) { continue }
-        if c.effect is .Rhythm {
+        if c.effect is .Rhythm | .Divide {
             let .Some(mark) = c.rhythm_mark(cuts, before, after, r) else { continue }
             r = mark
         }
