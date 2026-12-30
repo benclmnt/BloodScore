@@ -101,7 +101,7 @@ reviewed=$(tools/prepare-update.sh out/updatesign packages SHA256SUMS records "$
 printf '%s\n' "$reviewed"
 ```
 
-3. On the first release build the stable launcher in a Windows x64 developer shell with Git Bash and the workflow's toolchain. Use the reviewed release checkout. The launcher reads the pinned public key at build time.
+3. For the first release, download the `windows-launcher` artifact from the same Draft release run and extract `launcher.exe`. Record the Windows job summary's SHA-256 for the executable. The artifact stays separate from the three draft downloads. The launcher reads the pinned public key at build time. To build it locally instead, use the reviewed checkout in a Windows x64 developer shell with Git Bash and the workflow's toolchain.
 
 ```sh
 set -euo pipefail
