@@ -223,6 +223,16 @@ def main():
              f'priv const SCRIPT_BIDI: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(k, 2) for a, b, k in ranges(kinds))}"']
     roles = {c: role(c) for c in owner if role(c)}
     lines.append(f'priv const SCRIPT_ROLES: str = r"{"".join(pack(a, 3) + pack(b, 3) + pack(i, 2) for a, b, i in ranges(roles))}"')
+    # Split only vowels whose canonical left component moves before
+    # the consonant group. Other decompositions stay with their shaper.
+    lines += ['priv fn split_vowel(code: u32) -> Option<(u32, u32)> {', '    match code {']
+    for c in sorted(owner):
+        parts = unicodedata.decomposition(chr(c)).split()
+        if len(parts) == 2 and 'VOWEL SIGN' in unicodedata.name(chr(c), ''):
+            left, right = (int(v, 16) for v in parts)
+            if roles.get(left) == 4:
+                lines.append(f'        {hex(c)} => .Some(({hex(left)}, {hex(right)})),')
+    lines += ['        _ => .None', '    }', '}']
     lines += [f'priv const FACE_{index}: str = r"{rows}"' for index, *_, rows, _, _ in faces]
 
     def switch(decl, values, default):
