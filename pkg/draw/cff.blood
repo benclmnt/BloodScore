@@ -7,7 +7,7 @@ namespace ms_draw
 priv struct CffIndex { offsets: u64 = 0, width: u64 = 0, count: u64 = 0, base: u64 = 0, end: u64 = 0 }
 priv struct Cff {
     chars: CffIndex = CffIndex {}, global: CffIndex = CffIndex {}, local: CffIndex = CffIndex {}, winding: u8 = 0,
-    select: u64 = 0, fonts: Vec<CffIndex> = []
+    matrix: ms_geom.Transform = ms_geom.Transform {}, select: u64 = 0, fonts: Vec<CffIndex> = []
 }
 
 priv fn index_offset(data: [u8], idx: CffIndex, which: u64) -> u64 {
@@ -49,8 +49,8 @@ priv fn operand(mut r: std.bytes.Reader, b: u8) -> f64 fails { FontError } {
     if b <= 250 { (b.to_f64() - 247.0) * 256.0 + tail } else { -(b.to_f64() - 251.0) * 256.0 - tail }
 }
 
-@derive(Copy)
 priv struct DictOffsets {
+    matrix: ms_geom.Transform = ms_geom.Transform {},
     chars: u64 = 0, local: u64 = 0, size: u64 = 0, subrs: u64 = 0,
     cid: bool = false, array: u64 = 0, select: u64 = 0
 }
@@ -60,9 +60,33 @@ priv fn offset_value(n: f64) -> u64 fails { FontError } {
     n.to_u64()
 }
 
-priv fn cff_dict(data: [u8]) -> DictOffsets fails { FontError } {
+// A CFF real is decimal, packed two nibbles to a byte, terminated
+// by F. Keep the precision supplied by the font, including exponents.
+priv fn cff_real(mut r: std.bytes.Reader) -> f64 fails { FontError } {
+    let number = std.bytes.Bytes.new()
+    while r.u8() is .Some(pair) {
+        for digit in [pair >> 4, pair & 15] {
+            match digit {
+                10 => number.push_str("."),
+                11 => number.push_str("e"),
+                12 => number.push_str("e-"),
+                13 => fail .Invalid,
+                14 => number.push_str("-"),
+                15 => {
+                    let text = number.to_str() ?? fail .Invalid
+                    return std.num.parse_f64(text) ?? fail .Invalid
+                },
+                _ => number.push_byte(48 + digit)
+            }
+        }
+    }
+    fail .Invalid
+}
+
+priv fn cff_dict(data: [u8], units: f64 = 1000.0) -> DictOffsets fails { FontError } {
     let d = DictOffsets {}
     let r = std.bytes.Reader.new(data)
+    let values: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     let prev: f64 = 0.0
     let last: f64 = 0.0
     let n: u64 = 0
@@ -71,19 +95,31 @@ priv fn cff_dict(data: [u8]) -> DictOffsets fails { FontError } {
             prev = last
             n += 1
             if b == 29 { last = (r.i32_be() ?? fail .Invalid).to_f64() }
-            else if b == 30 {
-                // Real operands occur in e.g. FontMatrix, never in offsets.
-                loop {
-                    let v = r.u8() ?? fail .Invalid
-                    if v & 15 == 15 || v >> 4 == 15 { break }
-                }
-                last = -1.0
-            } else { last = operand(mut r, b)? }
+            else if b == 30 { last = cff_real(mut r)? }
+            else { last = operand(mut r, b)? }
+            if n <= 6 { values[n - 1] = last }
+            // An offset needs an integer operand, even if a real
+            // happens to represent a whole number.
+            if b == 30 { last = -1.0 }
             continue
         }
         match b {
             12 => {
                 let op = r.u8() ?? fail .Invalid
+                // FontMatrix maps a charstring to ems. Our paths are
+                // in head units with y down. The two scales need not
+                // cancel exactly, even in a font with a square em.
+                if op == 7 {
+                    if n != 6 { fail .Invalid }
+                    // CoreText rounds explicit matrix entries to 30
+                    // fractional bits before scaling the outline.
+                    for i in 0..6 {
+                        if !(values[i].abs() <= 1.0e6) { fail .Invalid }
+                        values[i] = (values[i] * 1073741824.0).round() / 1073741824.0
+                    }
+                    d.matrix = ms_geom.Transform { m11: units * values[0], m12: -units * values[1],
+                        m21: -units * values[2], m22: units * values[3], dx: units * values[4], dy: -units * values[5] }
+                }
                 if op == 30 { d.cid = true } // ROS
                 if op == 36 && n == 1 { d.array = offset_value(last)? }
                 if op == 37 && n == 1 { d.select = offset_value(last)? }
@@ -138,25 +174,25 @@ priv fn font_dict(data: [u8], at: u64, id: u64) -> u64 {
     data[at + 5 + lo * 3].to_u64()
 }
 
-priv fn read_cff(data: [u8], count: u64) -> Cff fails { FontError } {
+priv fn read_cff(data: [u8], count: u64, units: f64 = 1000.0) -> Cff fails { FontError } {
     if data.len() < 4 || data[0] != 1 || data[2] < 4 { fail .Invalid }
     let names = cff_index(data, data[2].to_u64())?
     let top = cff_index(data, names.end)?
     let strings = cff_index(data, top.end)?
     let global = cff_index(data, strings.end)?
-    let dict = cff_dict(cff_item(data, top, 0)?)?
+    let dict = cff_dict(cff_item(data, top, 0)?, units)?
     if dict.chars == 0 { fail .Invalid }
     let chars = cff_index(data, dict.chars)?
     if chars.count != count { fail .Invalid }
     let winding: u8 = if names.count == 1 { winding_table(cff_item(data, names, 0)?, data.len()) } else { 0 }
-    if !dict.cid { return Cff { chars, local: local_subrs(data, dict)?, global, winding } }
+    if !dict.cid { return Cff { matrix: dict.matrix, chars, local: local_subrs(data, dict)?, global, winding } }
     validate_select(data, dict.select, count)?
     if dict.array == 0 { fail .Invalid }
     let array = cff_index(data, dict.array)?
     if array.count == 0 || array.count > 256 { fail .Invalid }
     let fonts = Vec.with_capacity<CffIndex>(array.count)
     for i in 0..array.count { fonts.push(local_subrs(data, cff_dict(cff_item(data, array, i)?)?)?) }
-    Cff { chars, global, winding, select: dict.select, fonts: move fonts }
+    Cff { matrix: dict.matrix, chars, global, winding, select: dict.select, fonts: move fonts }
 }
 
 priv fn contour_mask(rows: str, gid: u64) -> u64 {
