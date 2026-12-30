@@ -1,6 +1,6 @@
 # Preparing a signed BloodScore update
 
-The draft workflow builds three packages and prints their SHA-256 digests. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. The build job has only the public key. Keep all signing and publication outside that job. Studio asks about daily checks before contacting the release feed. Manual checks are available from Help.
+The draft workflow builds three native packages and a standalone Linux Flatpak. It prints the Flatpak digest separately. Keep the bundle and its digest out of the three-package signing and rehearsal directories. The release owner adds signed installation inventories to the Windows ZIP and Linux tarball and signs the final manifest offline. The build job has only the public key. Keep all signing and publication outside that job. Studio asks about daily checks before contacting the release feed. Manual checks are available from Help.
 
 ## Build identity
 
@@ -13,7 +13,7 @@ public=$(tools/version.sh --public-key)
 printf '%s\n' "$tag" "$public"
 ```
 
-The delivery policy in `pkg/update/identity.blood` applies to both production and rehearsal builds. Windows and Linux can install in place from a certified installation. An unpackaged build can only show the release page. macOS always uses that notice and accepts no installation or restart commands. Verify each native restart and rollback before publication.
+The delivery policy in `pkg/update/identity.blood` applies to both production and rehearsal builds. Windows and Linux can install in place from a certified installation. An unpackaged build can only show the release page. macOS and Flatpak always use that notice and accept no installation or restart commands. Update a standalone Flatpak by installing the newer bundle with Flatpak. Verify each native restart and rollback before publication.
 
 ## Moving from 0.1.2 to 0.1.3
 
@@ -101,7 +101,7 @@ reviewed=$(tools/prepare-update.sh out/updatesign packages SHA256SUMS records "$
 printf '%s\n' "$reviewed"
 ```
 
-3. For the first release, download the `windows-launcher` artifact from the same Draft release run and extract `launcher.exe`. Record the Windows job summary's SHA-256 for the executable. The artifact stays separate from the three draft downloads. The launcher reads the pinned public key at build time. To build it locally instead, use the reviewed checkout in a Windows x64 developer shell with Git Bash and the workflow's toolchain.
+3. For the first release, download the `windows-launcher` artifact from the same Draft release run and extract `launcher.exe`. Record the Windows job summary's SHA-256 for the executable. The artifact stays separate from the four draft downloads. The launcher reads the pinned public key at build time. To build it locally instead, use the reviewed checkout in a Windows x64 developer shell with Git Bash and the workflow's toolchain.
 
 ```sh
 set -euo pipefail
