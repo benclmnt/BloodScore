@@ -49,7 +49,7 @@ BLOOD
         # Blood derives the FileDescription shown by Explorer from the build name.
         blood build --frozen update.main -o "BloodScore Studio.exe"
         mv "BloodScore Studio.exe" launcher.exe
-        pwsh -NoProfile -File "$root/tools/icon-windows.ps1" "$work/launcher.exe"
+        pwsh -NoProfile -ExecutionPolicy RemoteSigned -File "$root/tools/icon-windows.ps1" "$work/launcher.exe"
     else
         blood build --frozen update.main -o launcher.exe
     fi
