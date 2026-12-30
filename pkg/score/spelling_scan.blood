@@ -41,7 +41,7 @@ pub struct RhythmReport {
 /// A file may spell out its ordinary beam breaks, e.g. every half
 /// note in 3/2. Only a different division changes the beat pattern.
 /// GroupNode positions count 32nd notes.
-priv fn pattern_at(s: Score, m: ItemId, staff: u64) -> Option<BarPattern> {
+fn pattern_at(s: Score, m: ItemId, staff: u64) -> Option<BarPattern> {
     let bar = s.measure(m)
     let sign = s.time_sig(staff, bar.tick)
     let sig = if sign.ok() { s.time_sigs[s.at(sign)].sig } else { bar.timesig }
@@ -67,23 +67,50 @@ priv fn pattern_at(s: Score, m: ItemId, staff: u64) -> Option<BarPattern> {
     .Some(move pattern)
 }
 
+/// The time that a run is counted in.
+@derive(Copy)
+enum RunClock {
+    Bar
+    /// The unit and the whole written length of a tuplet.
+    Tuplet(Fraction, Fraction)
+}
+
+/// Where a run starts in the written time of its bar or tuplet.
+@derive(Copy)
+struct RunPlace {
+    clock: RunClock
+    start: Fraction
+}
+
 /// A tuplet is a separate written-time group. Dividing by its actual
 /// length includes every enclosing ratio and the local staff stretch.
-priv fn spell_run(s: Score, m: ItemId, pattern: BarPattern, first: ItemId, kind: Passage, length: Fraction) -> Option<Spelling> {
+fn run_place(s: Score, m: ItemId, first: ItemId) -> Option<RunPlace> {
     let tick = s.tick(first)
     let tuplet = s.chord_rest(first).tuplet
     if tuplet.ok() {
         let group = s.tuplet(tuplet)
         let start = s.written_in(tuplet, tick) ?? return .None
-        return Beats.tuplet(group.base.fraction(), group.ticks.mul(group.ratio)).spell(kind, start, length)
+        return .Some(RunPlace { clock: .Tuplet(group.base.fraction(), group.ticks.mul(group.ratio)), start })
     }
     let stretch = s.time_stretch(s.staff_of(first), tick)
-    let pos = tick.sub(s.measure(m).tick).add(s.anacrusis_offset(m)).mul(stretch)
+    .Some(RunPlace { clock: .Bar, start: tick.sub(s.measure(m).tick).add(s.anacrusis_offset(m)).mul(stretch) })
+}
+
+fn RunPlace.spell(p: RunPlace, pattern: BarPattern, kind: Passage, length: Fraction) -> Option<Spelling> {
+    match p.clock {
+        .Tuplet(unit, written) => Beats.tuplet(unit, written).spell(kind, p.start, length)
+        .Bar => pattern.spell(kind, p.start, length)
+    }
+}
+
+/// How the meter writes a run. None where only the file can say.
+fn spell_run(s: Score, m: ItemId, pattern: BarPattern, first: ItemId, kind: Passage, length: Fraction) -> Option<Spelling> {
+    let place = run_place(s, m, first) ?? return .None
+    let plan = place.spell(pattern, kind, length) ?? return .None
     // Only the meter can identify a full bar. A pickup or short ending
     // must still show its length, and a nominal bar in an extended
     // measure is only part of the silence.
-    let plan = pattern.spell(kind, pos, length) ?? return .None
-    if plan.rule is .BarRest | .BarNote && length != s.measure(m).ticks.mul(stretch) { return .None }
+    if plan.rule is .BarRest | .BarNote && length != s.measure(m).ticks.mul(s.time_stretch(s.staff_of(first), s.tick(first))) { return .None }
     .Some(move plan)
 }
 
@@ -162,7 +189,7 @@ enum Division { Free, Start, WholeValue }
 
 /// Keep a place for marks on an intermediate chord, rest or head.
 /// An onward tie links the same held pitch and needs no separate place.
-priv fn division(s: Score, id: ItemId, anchors: RhythmAnchors) -> Division {
+fn division(s: Score, id: ItemId, anchors: RhythmAnchors) -> Division {
     if s.kind(id) is .Rest {
         return if anchors.keeps_rest(s, id) { .WholeValue } else { .Free }
     }
@@ -263,8 +290,23 @@ priv fn clear_in_context(s: Score, t: NoteTable, items: [ItemId], from: u64, to:
     }
 }
 
-priv fn RhythmReport.voice(mut report: RhythmReport, s: Score, t: NoteTable, anchors: RhythmAnchors, m: ItemId, pattern: BarPattern, items: [ItemId], alone: bool) {
-    let missing_groups = false
+/// Chords that hold the same notes, or rests that follow each other. It
+/// goes on until an attack, a release, the end of the bar or tuplet, or
+/// something that needs its own chord or rest.
+@derive(Copy)
+struct RhythmRun {
+    kind: Passage
+    /// Part of the chords and rests of the voice in this bar.
+    from: u64
+    to: u64
+    length: Fraction
+    /// Something here depends on the written value.
+    fixed: bool
+}
+
+/// The checker and the values of a view divide a voice in the same way.
+fn rhythm_runs(s: Score, t: NoteTable, anchors: RhythmAnchors, items: [ItemId]) -> Vec<RhythmRun> {
+    let runs: Vec<RhythmRun> = []
     let i: u64 = 0
     while i < items.len() {
         let first = items[i]
@@ -274,20 +316,30 @@ priv fn RhythmReport.voice(mut report: RhythmReport, s: Score, t: NoteTable, anc
             i += 1
             continue
         }
-        if division(s, first, anchors) is .WholeValue { continue }
-        let from = i - 1
-        let length = s.chord_rest(first).ticks
-        while i < items.len() {
+        let run = RhythmRun { kind, from: i - 1, to: i, length: s.chord_rest(first).ticks, fixed: division(s, first, anchors) is .WholeValue }
+        while !run.fixed && i < items.len() {
             let a = items[i - 1]
             let b = items[i]
             if passage(s, b) != .Some(kind) || s.chord_rest(b).tuplet != s.chord_rest(first).tuplet { break }
             if s.tick(a).add(s.actual_ticks(a)) != s.tick(b) || !(division(s, b, anchors) is .Free) { break }
             if kind is .Chord && !t.continues(s, a, b) { break }
-            length = length.add(s.chord_rest(b).ticks)
+            run.length = run.length.add(s.chord_rest(b).ticks)
             i += 1
         }
+        run.to = i
+        runs.push(run)
+    }
+    move runs
+}
+
+priv fn RhythmReport.voice(mut report: RhythmReport, s: Score, t: NoteTable, anchors: RhythmAnchors, m: ItemId, pattern: BarPattern, items: [ItemId], alone: bool) {
+    let missing_groups = false
+    for run in rhythm_runs(s, t, anchors, items) {
+        if run.fixed { continue }
+        let (kind, from, to, length) = (run.kind, run.from, run.to, run.length)
+        let first = items[from]
         // Never infer a tremolo from a mismatch in length alone.
-        let written = [s.duration(id) for id in items[from..i]]
+        let written = [s.duration(id) for id in items[from..to]]
         let sum = FRACTION_ZERO
         for d in written { sum = sum.add(d.fraction()) }
         if written.len() == 1 && written[0].ty is .VMeasure { continue }
@@ -305,9 +357,20 @@ priv fn RhythmReport.voice(mut report: RhythmReport, s: Score, t: NoteTable, anc
             report.skipped.push(UncheckedRhythm { place: location(s, m, first), reason })
             continue
         }
-        if written == plan.values || clear_in_context(s, t, items, from, i, kind, pattern, plan, alone) { continue }
+        if written == plan.values || clear_in_context(s, t, items, from, to, kind, pattern, plan, alone) { continue }
         report.findings.push(RhythmFinding { place: location(s, m, first),
             rule: plan.rule, hidden_beat: plan.hidden_beat(pattern, written), written, suggested: plan.values.clone() })
+    }
+}
+
+/// The chords and rests of a voice in one bar, in order.
+fn Score.bar_items(s: Score, m: ItemId, track: u64, mut items: Vec<ItemId>) {
+    items.clear()
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() {
+        let id = s.el(seg, track)
+        if id.ok() { items.push(id) }
+        seg = s.next_segment(seg, SEG_CHORD_REST)
     }
 }
 
@@ -339,13 +402,7 @@ pub fn Score.check_rhythm(s: Score) -> RhythmReport {
             let pattern = pattern_at(s, m, staff)
             let alone = one_voice(s, m, staff)
             for voice in 0..VOICES {
-                items.clear()
-                let seg = s.first_segment(m, SEG_CHORD_REST)
-                while seg.ok() {
-                    let id = s.el(seg, staff * VOICES + voice)
-                    if id.ok() { items.push(id) }
-                    seg = s.next_segment(seg, SEG_CHORD_REST)
-                }
+                s.bar_items(m, staff * VOICES + voice, mut items)
                 if items.is_empty() { continue }
                 if pattern is .Some(b) { report.voice(s, notes, anchors, m, b, items, alone) }
                 else if items.find({ id => passage(s, id).is_some() }) is .Some(first) {

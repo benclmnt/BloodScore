@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// No row of the values. Rows are first given this.
+priv const NO_VALUE: u64 = 0xffff_ffff_ffff_ffff
+
+/// A value as the file has it. The length is separate, as a rest for
+/// the whole bar has the length of its bar and each chord of a measured
+/// tremolo lasts half of its value.
+@derive(Copy, Eq)
+struct WrittenValue {
+    ticks: Fraction
+    value: Duration
+}
+
+/// `==` on fractions can't tell 4/4 from 1/1, which a file can.
+priv fn WrittenValue.identical(a: WrittenValue, b: WrittenValue) -> bool {
+    a.value == b.value && a.ticks.identical(b.ticks)
+}
+
+/// Where the values of a run come from.
+@derive(Copy, Eq)
+enum RunSpelling {
+    /// The beats of its bar or tuplet give them.
+    Meter
+    /// One rest for the bar, as the meter has it, with the file's digits for its length: 1/1 in a bar of 4/4.
+    BarRest(Fraction)
+    /// The file divides the run in its own way: this many values from here.
+    Imported(u64, u64)
+    /// The file has no chords or rests that fit this run. Those there are keep their values.
+    Unmatched
+}
+
+@derive(Copy, Eq)
+enum ValueSource {
+    /// A chord or rest of a run, counted from its start.
+    Piece(u64, u64)
+    /// Grace notes, gaps, repeats of a measure, hidden rests and tremolos between two chords have a value of their own.
+    Own(u64)
+}
+
+/// The values of all chords and rests of a score. Those that follow from
+/// the notes and the meter aren't stored, only that they do.
+struct ValueView {
+    patterns: Vec<BarPattern> = []
+    /// The bars of each staff.
+    bars: Vec<Vec<StaffBar>> = []
+    /// The notes of each voice, by their start, and what else divides its time.
+    notes: Vec<Vec<SourceNote>> = []
+    voices: Vec<VoiceTime> = []
+    /// The runs of the first voice, then those of the next.
+    spellings: Vec<RunSpelling> = []
+    values: Vec<WrittenValue> = []
+    /// Indexed by the ChordRest row.
+    rows: Vec<ValueSource> = []
+}
+
+/// How many runs follow the meter, how many the file divides otherwise,
+/// how many don't fit the notes, and the chords and rests outside runs.
+@derive(Copy, Eq)
+pub struct ValueCount {
+    pub metric: u64 = 0
+    pub imported: u64 = 0
+    pub unmatched: u64 = 0
+    pub own: u64 = 0
+}
+
+fn ValueView.count(v: ValueView) -> ValueCount {
+    let c = ValueCount {}
+    for x in v.spellings {
+        match x {
+            .Meter | .BarRest(_) => c.metric += 1
+            .Imported(_, _) => c.imported += 1
+            .Unmatched => c.unmatched += 1
+        }
+    }
+    for r in v.rows { if r is .Own(_) { c.own += 1 } }
+    c
+}
+
+priv fn Score.written_value(s: Score, id: ItemId) -> WrittenValue {
+    WrittenValue { ticks: s.chord_rest(id).ticks, value: s.duration(id) }
+}
+
+priv fn same_values(a: [WrittenValue], b: [WrittenValue]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !a[i].identical(b[i]) { return false } }
+    true
+}
+
+/// The row of a pattern, which is mostly that of the bar before.
+priv fn ValueView.pattern_row(mut v: ValueView, b: BarPattern, latest: u64) -> u64 {
+    if latest < v.patterns.len() && v.patterns[latest] == b { return latest }
+    for i in 0..v.patterns.len() { if v.patterns[i] == b { return i } }
+    v.patterns.push(b.clone())
+    v.patterns.len() - 1
+}
+
+/// The chords or rests of one run in the file.
+priv struct FoundRun {
+    kind: Passage
+    span: TimeSpan
+    items: Vec<ItemId>
+}
+
+priv fn Score.time_of(s: Score, id: ItemId) -> TimeSpan {
+    let start = s.tick(id)
+    TimeSpan { start, end: start.add(s.actual_ticks(id)) }
+}
+
+/// Rests that follow each other are one silence, across bar lines too.
+priv fn VoiceTime.add_silence(mut v: VoiceTime, span: TimeSpan) {
+    let n = v.silences.len()
+    if n > 0 && v.silences[n - 1].end == span.start { v.silences[n - 1].end = span.end }
+    else { v.silences.push(span) }
+}
+
+/// Read what a voice has in one bar: its runs, and what divides its time.
+priv fn VoiceTime.read_bar(mut v: VoiceTime, s: Score, t: NoteTable, anchors: RhythmAnchors, items: [ItemId], mut found: Vec<FoundRun>) {
+    let at: u64 = 0
+    for run in rhythm_runs(s, t, anchors, items) {
+        for id in items[at..run.from] { v.kept.push(s.time_of(id)) }
+        at = run.to
+        let span = TimeSpan { start: s.tick(items[run.from]), end: s.time_of(items[run.to - 1]).end }
+        if run.kind is .Rest { v.add_silence(span) }
+        match division(s, items[run.from], anchors) {
+            .Free => ()
+            .Start => v.cuts.push(span.start)
+            .WholeValue => {
+                v.cuts.push(span.start)
+                v.cuts.push(span.end)
+            }
+        }
+        found.push(FoundRun { kind: run.kind, span, items: items[run.from..run.to].to_vec() })
+    }
+    for id in items[at..] { v.kept.push(s.time_of(id)) }
+}
+
+priv fn Score.tuplet_spans(s: Score, mut voices: Vec<VoiceTime>) {
+    for i in 1..s.items.len() {
+        let id = ItemId { raw: i.to_u32() }
+        if s.items[i].kind != .Tuplet || !s.alive(id) || s.track(id) >= voices.len() { continue }
+        let group = s.tuplet(id)
+        let written = group.ticks.mul(group.ratio)
+        let actual = s.actual_ticks(id)
+        let scale = written.checked_div(actual) ?? continue
+        if actual <= FRACTION_ZERO || !group.last_el.ok() { continue }
+        // Some files have less in a tuplet than its number says, and go on right after its last note.
+        let last = group.last_el
+        let end = if s.kind(last) is .Tuplet { s.tuplet(last).tick.add(s.actual_ticks(last)) } else { s.time_of(last).end }
+        voices[s.track(id)].tuplets.push(TupletSpan { span: TimeSpan { start: group.tick, end }, unit: group.base.fraction(), written, scale })
+    }
+    for v in mut voices { v.tuplets.sort_by_key({ x => (x.span.start, x.span.end.neg()) }) }
+}
+
+/// Match the runs that follow from the notes with those in the file, and
+/// store only the values that the meter wouldn't give.
+priv fn ValueView.match_runs(mut v: ValueView, s: Score, staff: u64, runs: [NoteRun], found: [FoundRun]) {
+    let next: u64 = 0
+    for r in runs {
+        while next < found.len() && found[next].span.start < r.span.start { next += 1 }
+        if next == found.len() || found[next].span != r.span || found[next].kind != r.kind {
+            v.spellings.push(.Unmatched)
+            continue
+        }
+        let items: view Vec<ItemId> = found[next].items
+        for i in 0..items.len() { v.rows[s.at(items[i])] = .Piece(v.spellings.len(), i) }
+        let written = [s.written_value(id) for id in items]
+        let bar = v.bars[staff][r.bar]
+        let plan: Option<Vec<WrittenValue>> = if bar.pattern is .Some(row) { r.spell(bar, v.patterns[row]) } else { .None }
+        let same = if plan is .Some(values) { same_values(values, written) } else { false }
+        let bar_rest = if plan is .Some(values) { written.len() == 1 && written[0].value.ty is .VMeasure && values == written } else { false }
+        if same || bar_rest {
+            v.spellings.push(if same { .Meter } else { .BarRest(written[0].ticks) })
+            continue
+        }
+        v.spellings.push(.Imported(v.values.len(), written.len()))
+        for x in written { v.values.push(x) }
+    }
+}
+
+/// Separate what follows from the notes and the meter from the choices
+/// that only the file has. `sources` has the shared note of each row of `t`.
+fn Score.value_view(s: Score, t: NoteTable, sources: [SourceNote]) -> ValueView {
+    // Every row starts with a place outside the values.
+    let v = ValueView { rows: std.Vec.filled(s.chord_rests.len(), .Own(NO_VALUE)) }
+    let anchors = s.rhythm_anchors()
+    let spans: Vec<Vec<TimeSpan>> = [[] for _ in 0..s.ntracks()]
+    v.notes = [[] for _ in 0..s.ntracks()]
+    v.voices = [VoiceTime {} for _ in 0..s.ntracks()]
+    for i in 0..t.notes.len() {
+        let n = t.notes[i]
+        spans[n.voice].push(TimeSpan { start: n.onset, end: n.onset.add(n.length) })
+        v.notes[n.voice].push(sources[i])
+    }
+    s.tuplet_spans(mut v.voices)
+    let items: Vec<ItemId> = []
+    for staff in 0..s.staves.len() {
+        let bars: Vec<StaffBar> = []
+        let found: Vec<Vec<FoundRun>> = [[] for _ in 0..VOICES]
+        // Bars of one meter share a pattern.
+        let latest: u64 = 0
+        for m in s.measures {
+            if !(s.kind(m) is .Measure) { continue }
+            let bar = s.measure(m)
+            let pattern: Option<u64> = if pattern_at(s, m, staff) is .Some(b) { .Some(v.pattern_row(b, latest)) } else { .None }
+            latest = pattern ?? latest
+            bars.push(StaffBar { span: TimeSpan { start: bar.tick, end: bar.tick.add(bar.ticks) }, ticks: bar.ticks,
+                offset: s.anacrusis_offset(m), stretch: s.time_stretch(staff, bar.tick), pattern })
+            for voice in 0..VOICES {
+                let track = staff * VOICES + voice
+                s.bar_items(m, track, mut items)
+                v.voices[track].read_bar(s, t, anchors, items, mut found[voice])
+            }
+        }
+        v.bars.push(move bars)
+        for voice in 0..VOICES {
+            let track = staff * VOICES + voice
+            let runs = v.voices[track].runs(spans[track], v.bars[staff])
+            v.match_runs(s, staff, runs, found[voice])
+        }
+    }
+    for i in 0..v.rows.len() {
+        if v.rows[i] != .Own(NO_VALUE) { continue }
+        let c: view ChordRest = s.chord_rests[i]
+        v.rows[i] = .Own(v.values.len())
+        v.values.push(WrittenValue { ticks: c.ticks, value: Duration { ty: c.ty, dots: c.dots.to_i32() } })
+    }
+    move v
+}
+
+/// Work out the values again from the times of each voice's notes, one
+/// for each ChordRest row.
+fn ValueView.expand(v: ValueView, notes: [Vec<TimeSpan>]) -> Vec<WrittenValue> {
+    let pieces: Vec<WrittenValue> = []
+    let starts: Vec<u64> = std.Vec.with_capacity(v.spellings.len())
+    for track in 0..v.voices.len() {
+        let bars: view Vec<StaffBar> = v.bars[track / VOICES]
+        for r in v.voices[track].runs(notes[track], bars[..]) {
+            let spelling = v.spellings[starts.len()]
+            starts.push(pieces.len())
+            match spelling {
+                .Unmatched => ()
+                .BarRest(ticks) => pieces.push(WrittenValue { ticks, value: Duration.new(.VMeasure, 0) })
+                .Imported(first, count) => for x in v.values[first..first + count] { pieces.push(x) }
+                .Meter => {
+                    let bar = bars[r.bar]
+                    let plan: Option<Vec<WrittenValue>> = if bar.pattern is .Some(row) { r.spell(bar, v.patterns[row]) } else { .None }
+                    assert plan.is_some()
+                    if plan is .Some(values) { for x in values { pieces.push(x) } }
+                }
+            }
+        }
+    }
+    assert starts.len() == v.spellings.len()
+    [match row {
+        .Piece(run, i) => pieces[starts[run] + i]
+        .Own(i) => v.values[i]
+    } for row in v.rows]
+}
