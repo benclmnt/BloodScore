@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// A timed direction owns one beat. A line owns two, independently.
+/// Its length is derived only when materializing a written occurrence.
+@derive(Copy, Eq)
+pub enum TimedAnchor {
+    Mark(Fraction)
+    Line(Fraction, Fraction)
+}
+
+pub fn Score.timed_line(s: Score, id: ItemId) -> bool {
+    s.kind(id).is_line() && !s.parent(id).ok() && s.spanner(id).anchor is .Segment | .Measure
+}
+
+priv fn Score.timed_anchor(s: Score, id: ItemId) -> Option<TimedAnchor> {
+    if s.timed_line(id) {
+        let x = s.spanner(id)
+        return .Some(.Line(x.tick, x.tick2()))
+    }
+    if !s.kind(id).has_slot() && s.parent(id).ok() && s.kind(s.parent(id)) is .Segment { return .Some(.Mark(s.tick(id))) }
+    .None
+}
+
+@derive(Copy)
+priv struct BeatEdit {
+    before: Fraction
+    after: Fraction
+}
+
+@derive(Copy)
+priv struct AnchorChange {
+    source: ItemId
+    first: Option<BeatEdit> = .None
+    last: Option<BeatEdit> = .None
+}
+
+pub struct AnchorEdits {
+    priv before: Map<ItemId, TimedAnchor> = Map.new()
+    priv changes: Map<(u32, ElementType), AnchorChange> = Map.new()
+}
+
+pub fn AnchorEdits.new() -> AnchorEdits { AnchorEdits {} }
+
+/// Remember the first reading of each selected occurrence, even if
+/// the action takes several steps or selects two linked staves.
+pub fn AnchorEdits.write(mut edits: AnchorEdits, s: Score, id: ItemId, next: TimedAnchor) -> bool {
+    let link = s.item(id).link
+    if link == 0 || s.is_generated(id) || s.original(id) != id { return false }
+    let .Some(now) = s.timed_anchor(id) else { return false }
+    let old = edits.before.lookup(id) ?? now
+    edits.before.insert(id, old)
+    let key = (link, s.kind(id))
+    let change = edits.changes.lookup(key) ?? AnchorChange { source: id }
+    match (old, now, next) {
+        (.Mark(a), .Mark(b), .Mark(c)) => if b != c { change.first = .Some(BeatEdit { before: a, after: c }) }
+        (.Line(a, x), .Line(b, y), .Line(c, z)) => {
+            if b != c { change.first = .Some(BeatEdit { before: a, after: c }) }
+            if y != z { change.last = .Some(BeatEdit { before: x, after: z }) }
+        }
+        _ => return false
+    }
+    edits.changes.insert(key, change)
+    true
+}
+
+/// Removing a mark consumes every anchor, even if this command
+/// moved it first. Compare the original beats before removing it.
+pub fn AnchorEdits.erase(mut edits: AnchorEdits, s: Score, id: ItemId) {
+    let link = s.item(id).link
+    if link == 0 || s.is_generated(id) || s.original(id) != id { return }
+    let .Some(now) = s.timed_anchor(id) else { return }
+    let old = edits.before.lookup(id) ?? now
+    edits.before.insert(id, old)
+    let change = AnchorChange { source: id }
+    match old {
+        .Mark(t) => change.first = .Some(BeatEdit { before: t, after: t })
+        .Line(a, b) => {
+            change.first = .Some(BeatEdit { before: a, after: a })
+            change.last = .Some(BeatEdit { before: b, after: b })
+        }
+    }
+    edits.changes.insert((link, s.kind(id)), change)
+}
+
+fn AnchorEdits.include_targets(edits: AnchorEdits, s: Score, mut targets: EditTargets) {
+    for id in edits.before.keys_view() { targets.include(s, id) }
+}
+
+@derive(Copy)
+pub struct AnchorConflict { pub source: ItemId, pub tick: Fraction }
+
+priv fn revised_beat(beat: Fraction, change: Option<BeatEdit>, conflict: AnchorConflict) -> Fraction fails { AnchorConflict } {
+    let .Some(edit) = change else { return beat }
+    if edit.before != beat { fail conflict }
+    edit.after
+}
+
+pub struct AnchorRevision {
+    pub writes: Vec<(PropertyOwner, TimedAnchor)> = []
+}
+
+/// Resolve the complete set before writing any view. No projection
+/// searches again for snapped neighbours in a part's own layout.
+pub fn Doc.anchor_revision(d: Doc, from: u64, edits: AnchorEdits, targets: EditTargets) -> AnchorRevision fails { AnchorConflict } {
+    let revision = AnchorRevision {}
+    let src: view Score = d.scores[from]
+    for key in edits.changes.keys_view() {
+        let .Some(change) = edits.changes.lookup(key) else { continue }
+        let id = change.source
+        let .Some(row) = targets.of(src, id) else { continue }
+        let .Some(original) = edits.before.lookup(id) else { continue }
+        let tick = match original { .Mark(t) | .Line(t, _) => t }
+        let conflict = AnchorConflict { source: id, tick }
+        for target in row {
+            let s: view Score = d.scores[target.score]
+            let .Some(now) = s.timed_anchor(target.item) else { fail conflict }
+            let old = if target.score == from { edits.before.lookup(target.item) ?? now } else { now }
+            if old is .Mark(_) && original is .Line(_, _) || old is .Line(_, _) && original is .Mark(_) { fail conflict }
+            let next: TimedAnchor = match old {
+                .Mark(t) => .Mark(revised_beat(t, change.first, conflict)?)
+                .Line(a, b) => {
+                    let start = revised_beat(a, change.first, conflict)?
+                    let end = revised_beat(b, change.last, conflict)?
+                    if start >= end && a < b { fail conflict }
+                    .Line(start, end)
+                }
+            }
+            if src.alive(id) && next != now { revision.writes.push((target, next)) }
+        }
+    }
+    move revision
+}
