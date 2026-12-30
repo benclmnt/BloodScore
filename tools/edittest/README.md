@@ -1095,10 +1095,13 @@ deletion against the displayed question. A separate test queues an alias
 at startup, reopens it through the OS and checks recovery after a second
 edit, autosave and close without saving. The mixer test varies controller
 10 and checks project overrides after moving a different fader.
-These include a cut over an unrelated faulty destination, a symlinked
-backup directory, links at backup and autosave filenames and a score
-linked to its own backup. Run them with
-`blood test app/bscore/verify_tests.blood app/studio/keep_tests.blood app/studio/state_tests.blood app/studio/edittest_tests.blood`.
+The file tests cover aliases of unpacked projects, a cut over a faulty
+destination, links at backup and autosave paths, and changes to a file
+during a save. They also overfill a bar in the master or a closed part
+and check that the original archive stays intact. In both native formats
+a rejected save takes the last free recovery name. Another rejection
+must leave the score and all 999 recovery files intact. Run these checks
+with `blood test --frozen app/bscore/{verify,place,folder}_tests.blood app/edittest/save.blood app/studio/{keep,state,edittest}_tests.blood`.
 
 The Properties sweep in this stage takes the smallest vtest score by
 item count for each element kind, plus a tremolo bar and a capo with
