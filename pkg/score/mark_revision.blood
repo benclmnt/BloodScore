@@ -16,6 +16,7 @@ pub struct MarkEdits {
     priv limit: u64
     priv edges: Map<ItemId, MarkEdit> = Map.new()
     priv beats: Vec<ItemId> = []
+    priv slots: Map<ItemId, PropVal> = Map.new()
     priv moved: Set<ItemId> = Set.new()
 }
 
@@ -54,9 +55,8 @@ pub fn MarkEdits.edge(mut edits: MarkEdits, s: Score, parent: ItemId, child: Ite
         return false
     }
     if host is .Segment {
-        // A fermata has an exclusive slot per voice. A stored rest
-        // display or a linked copy is never the source of a new mark.
-        if k.has_slot() || k is .Fermata || s.measure(s.segment(parent).measure).mmrest_count > 0 { return false }
+        // A rest display or linked copy never supplies a new mark.
+        if k.has_slot() || s.measure(s.segment(parent).measure).mmrest_count > 0 { return false }
         if adding && s.item(child).link == 0 && !edits.edges.contains(child) {
             edits.edges.insert(child, .Beat)
             edits.beats.push(child)
@@ -84,6 +84,7 @@ pub fn MarkEdits.owns(edits: MarkEdits, id: ItemId) -> bool {
 }
 
 fn MarkEdits.include_targets(edits: MarkEdits, s: Score, mut targets: EditTargets) {
+    for id in edits.slots.keys_view() { targets.include(s, id) }
     for id in edits.edges.keys_view() {
         if !edits.owns(id) { continue }
         let edge = edits.edges.lookup(id) ?? continue
@@ -101,7 +102,14 @@ pub struct NewMark {
     pub owners: Vec<PropertyOwner> = []
 }
 
+pub struct MarkSetting {
+    pub owner: PropertyOwner
+    pub pid: Pid
+    pub value: PropVal
+}
+
 pub struct MarkRevision {
+    pub settings: Vec<MarkSetting> = []
     pub beats: Vec<BeatMark> = []
     pub erase: Vec<PropertyOwner> = []
     pub attach: Vec<NewMark> = []
@@ -110,14 +118,33 @@ pub struct MarkRevision {
 @derive(Copy)
 pub struct MarkConflict { pub owner: PropertyOwner }
 
-/// A chord has only one roll and one single-chord tremolo. A link
-/// between the chords says nothing about who owns that slot.
+/// One roll or stroke per chord, one fermata per voice on a beat.
+/// The musical value of a slot is independent of its display.
 priv fn ElementType.mark_slot(k: ElementType) -> Option<Pid> {
     match k {
+        .Fermata => .Some(.Symbol)
         .Arpeggio => .Some(.ArpeggioType)
         .TremoloSinglechord => .Some(.TremoloType)
         _ => .None
     }
+}
+
+priv fn Score.slot_value(s: Score, id: ItemId, pid: Pid) -> PropVal {
+    if pid is .Symbol { return .Sym(s.sym(id).above_mark()) }
+    s.get(id, pid)
+}
+
+/// Retain the original value even when the same command edits several
+/// occurrences or replaces the mark after changing its shape.
+pub fn MarkEdits.write(mut edits: MarkEdits, s: Score, id: ItemId, pid: Pid) -> bool {
+    if id.index() >= edits.limit || s.kind(id).mark_slot() != .Some(pid) || s.item(id).link == 0 || s.original(id) != id { return false }
+    if !edits.slots.contains(id) { edits.slots.insert(id, s.slot_value(id, pid)) }
+    true
+}
+
+priv fn MarkEdits.original(edits: MarkEdits, s: Score, id: ItemId, pid: Pid) -> PropVal {
+    if edits.slots.get_view(id) is .Some(old) { return old.to_owned() }
+    s.slot_value(id, pid)
 }
 
 pub fn Score.displays_attachment(s: Score, owner: ItemId, kind: ElementType, beside: bool) -> bool {
@@ -128,7 +155,7 @@ pub fn Score.displays_attachment(s: Score, owner: ItemId, kind: ElementType, bes
 
 pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targets: EditTargets, local: Vec<ItemId>) -> MarkRevision fails { MarkConflict } {
     let src: view Score = d.scores[from]
-    let revision = MarkRevision { beats: d.beat_marks(from, alone, edits.beats, local)? }
+    let revision = MarkRevision {}
     let removed: Set<(u64, ItemId)> = Set.new()
     for id in edits.edges.keys_view() {
         if !edits.owns(id) || !(edits.edges.lookup(id) is .Some(.Erase(_))) { continue }
@@ -136,10 +163,28 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
         for target in row {
             if !removed.insert((target.score, target.item)) { continue }
             let dst: view Score = d.scores[target.score]
-            if src.kind(id).mark_slot() is .Some(pid) && src.get_int(id, pid) != dst.get_int(target.item, pid) {
-                fail MarkConflict { owner: PropertyOwner { score: target.score, item: dst.parent(target.item) } }
+            if src.kind(id).mark_slot() is .Some(pid) {
+                let there = if target.score == from { edits.original(dst, target.item, pid) } else { dst.slot_value(target.item, pid) }
+                if edits.original(src, id, pid) != there { fail MarkConflict { owner: target } }
             }
             revision.erase.push(target)
+        }
+    }
+    revision.beats = d.beat_marks(from, alone, edits.beats, local, removed)?
+    for id in edits.slots.keys_view() {
+        if !src.alive(id) { continue }
+        let .Some(row) = targets.of(src, id) else { continue }
+        let .Some(pid) = src.kind(id).mark_slot() else { continue }
+        let before = edits.original(src, id, pid)
+        let value = src.slot_value(id, pid)
+        for owner in row {
+            if owner.score == from && owner.item == id { continue }
+            let dst: view Score = d.scores[owner.score]
+            let here = dst.slot_value(owner.item, pid)
+            let changed = owner.score == from && edits.slots.contains(owner.item)
+            let old = if changed { edits.original(dst, owner.item, pid) } else { here.clone() }
+            if old != before || changed && here != value { fail MarkConflict { owner } }
+            if here != value { revision.settings.push(MarkSetting { owner, pid, value: value.clone() }) }
         }
     }
     for id in edits.edges.keys_view() {
