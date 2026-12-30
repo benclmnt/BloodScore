@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 export const repo = 'https://github.com/benclmnt/BloodScore';
 // Pin every download to the release these instructions describe, not the latest tag.
-export const version = '0.1.2';
+export const version = '0.1.3';
 export const release = `${repo}/releases/tag/v${version}`;
 export const lineage = 'Based on MuseScore Studio (GPL-3.0). Not affiliated with MuseScore.';
 const skillsZip = `${repo}/archive/refs/tags/v${version}.zip`;

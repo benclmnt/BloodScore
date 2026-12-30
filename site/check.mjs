@@ -57,7 +57,7 @@ for (const url of visited) {
     assert.equal(app.downloadUrl, root + '/#download');
     assert(html.includes(lineage) && html.includes('href="#download"'));
     const downloads = [...html.matchAll(/<a href="([^"]+\/releases\/download\/[^"/]+\/([^"/]+))">(.*?)<\/a>/g)];
-    assert.equal(new Set(downloads.map(m => m[2])).size, 4);
+    assert.equal(new Set(downloads.map(m => m[2])).size, 3);
     for (const [,link,file,label] of downloads) {
       assert.equal(link, `${repo}/releases/download/v${version}/${file}`);
       assert.equal(label.includes('preview'), /^(Windows|Linux)/.test(label));
