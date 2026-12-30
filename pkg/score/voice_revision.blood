@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// One target for a source item, with a written slot in each occurrence.
+/// The input selection can contain several occurrences of the same group.
+pub struct VoiceRevision {
+    pub views: Vec<Vec<VoicePlacement>>
+}
+
+pub struct VoicePlacement {
+    pub slot: u64
+    pub items: Vec<ItemId> = []
+    pub pairs: Vec<VoicePairGroup> = []
+}
+
+/// A pair number is meaningful only on its stem. Preserve membership
+/// across a split, including an implicit side on a linked note.
+pub struct VoicePairGroup {
+    priv source: (ItemId, i32)
+    pub stem: ItemId
+    pub heads: Vec<ItemId> = []
+}
+
+priv fn VoicePlacement.group(mut row: VoicePlacement, owner: (ItemId, i32), stem: ItemId, head: ItemId) {
+    let at = row.pairs.find_index({ g => g.source == owner && g.stem == stem }) ?? row.pairs.len()
+    if at == row.pairs.len() { row.pairs.push(VoicePairGroup { source: owner, stem }) }
+    row.pairs[at].heads.push(head)
+}
+
+@derive(Copy)
+pub enum VoiceConflict {
+    Reading(ItemId)
+    Occupied
+    Missing
+}
+
+/// Resolve the requested voice before writing any additional divisions.
+/// A filtered part needs both sides of a move only where one side is
+/// visible. A hidden destination in the initiating staff needs consent.
+pub struct VoiceRequest {
+    priv from: u64
+    priv slot: u64
+    priv targets: Vec<(ItemId, Option<VoiceSource>)> = []
+    pub hidden: Vec<(u64, u64, u64)> = []
+}
+
+pub fn Doc.request_voice(d: Doc, from: u64, selected: [ItemId], slot: u64) -> VoiceRequest fails { VoiceConflict } {
+    let request = VoiceRequest { from, slot }
+    let tracks = d.voice_map()
+    let s: view Score = d.scores[from]
+    let visited: Set<u64> = Set.new()
+    for id in selected {
+        if !(s.kind(id) is .Note || s.kind(id).has_voice_assignment()) || !s.alive(id) { continue }
+        let staff = s.staff_of(id)
+        let target = tracks.source(from, staff * VOICES + slot)
+        if from != 0 && s.staves[staff].voice_sources()[slot].is_none() { fail .Missing }
+        request.targets.push((id, target))
+        let track = s.track(id)
+        if !visited.insert(track) || track % VOICES == slot { continue }
+        let .Some(a) = tracks.source(from, track) else { continue }
+        let .Some(b) = target else { continue }
+        for part in d.excerpts {
+            for pair in tracks.links(from, part.score) {
+                if pair.from != staff { continue }
+                let old = pair.track(track % VOICES)
+                let next = pair.track(slot)
+                if old.is_none() == next.is_none() { continue }
+                let voice = if old.is_none() { a } else { b }
+                let key = (part.score, pair.staff, voice.line_track() % VOICES)
+                if !request.hidden.contains(key) { request.hidden.push(key) }
+            }
+        }
+    }
+    move request
+}
+
+/// Decide the moved owners before removing a head, rest or chord. A
+/// destination belongs to the underlying voice, even when another part
+/// packs that voice into a different printed slot.
+pub fn Doc.move_to_voice(d: Doc, request: VoiceRequest) -> VoiceRevision fails { VoiceConflict } {
+    let index = d.item_index()
+    let plan = VoiceRevision { views: [[] for _ in d.scores] }
+    let tracks = d.voice_map()
+    let from = request.from
+    let src: view Score = d.scores[from]
+    let seen: Set<u64> = Set.new()
+    let scans: Vec<NoteTable> = []
+    let notes = d.note_sources(tracks, mut scans)
+    for (id, target) in request.targets {
+        let kind = src.kind(id)
+        let group = index.members[index.order[from][id.index()].row].group
+        if !seen.insert(group) { continue }
+        let g = index.groups[group]
+        let anchor: Option<(SourceNote, Fraction)> = if kind is .Note { notes.anchor(from, scans[from].anchors[src.at(id)]) } else { .None }
+        for m in index.members[g.first..g.first + g.count] {
+            let s: view Score = d.scores[m.score]
+            if !s.alive(m.id) { continue }
+            let staff = s.staff_of(m.id)
+            let to = if target is .Some(voice) {
+                let .Some(track) = tracks.displayed(m.score, staff, voice) else { fail .Missing }
+                track % VOICES
+            } else if m.score == from && m.id == id { request.slot } else { fail .Missing }
+            if kind is .Note {
+                let chord = s.parent(m.id)
+                if notes.anchor(m.score, scans[m.score].anchors[s.at(m.id)]) != anchor
+                    || s.actual_ticks(chord) != src.actual_ticks(src.parent(id)) { fail .Reading(id) }
+            }
+            let rows: view Vec<VoicePlacement> = plan.views[m.score]
+            let at = rows.find_index({ r => r.slot == to }) ?? rows.len()
+            if at == rows.len() { plan.views[m.score].push(VoicePlacement { slot: to }) }
+            plan.views[m.score][at].items.push(m.id)
+            if kind is .Note && src.pair_of(id) is .Some(pair) {
+                plan.views[m.score][at].group((src.parent(id), pair), s.parent(m.id), m.id)
+            }
+        }
+    }
+    for score in 0..plan.views.len() {
+        for row in plan.views[score] { row.reserve_marks(d.scores[score])? }
+    }
+    move plan
+}
+
+/// A roll belongs to the stem. Moving a single pitch off a surviving
+/// stem leaves it there. Two disappearing stems may compete for the same
+/// destination even when it was initially empty.
+priv fn VoicePlacement.reserve_marks(row: VoicePlacement, s: Score) fails { VoiceConflict } {
+    let counts: Map<ItemId, u64> = Map.new()
+    let rolls: Set<(ItemId, u64)> = Set.new()
+    for id in row.items {
+        if !(s.kind(id) is .Note) { continue }
+        let chord = s.parent(id)
+        let track = s.staff_of(id) * VOICES + row.slot
+        if track == s.track(chord) || !s.arpeggio_of(chord).ok() { continue }
+        let n = (counts.lookup(chord) ?? 0) + 1
+        counts.insert(chord, n)
+        if n < s.chord_rest(chord).notes.to_u64() { continue }
+        let seg = s.segment_of(chord)
+        let dest = s.el(seg, track)
+        if !rolls.insert((seg, track)) || dest.ok() && s.arpeggio_of(dest).ok() { fail .Occupied }
+    }
+}
+
+/// A written voice may have no space for a particular note. That is
+/// a no-op only when every occurrence stays put. Heads retain their
+/// identities even when the receiving chord was just created.
+pub fn VoiceRevision.agrees(plan: VoiceRevision, d: Doc) -> bool {
+    let results: Map<u32, bool> = Map.new()
+    for i in 0..plan.views.len() {
+        let s: view Score = d.scores[i]
+        for row in plan.views[i] {
+            for id in row.items {
+                let link = s.item(id).link
+                if link == 0 || s.kind(id) != .Note { continue }
+                if !s.alive(id) { return false }
+                let moved = s.voice(id) == row.slot
+                if results.lookup(link) is .Some(other) {
+                    if moved != other { return false }
+                } else { results.insert(link, moved) }
+            }
+        }
+    }
+    true
+}
