@@ -146,7 +146,7 @@ fn goes_on(s: ms_score.Score, chord: ms_score.ItemId) -> bool {
 
 /// What a voice plays in the measures at positions `[from, to)`. Chords that an earlier rewrite had cut are
 /// joined again. `through` says to read the closing bar line of the last measure too.
-fn Editor.read_voice(mut e: Editor, from: u64, to: u64, track: u64, through: bool, mut moved: Vec<ms_score.ItemId>) -> Vec<Piece> {
+fn Editor.read_voice(mut e: Editor, from: u64, to: u64, track: u64, through: bool, mut moved: Vec<ms_score.ItemId>, anchors: Set<u32>) -> Vec<Piece> {
     let out: Vec<Piece> = []
     let crs: Vec<ms_score.ItemId> = []
     // Rests become one, but for those with something before them, at them, or a line that starts or ends there.
@@ -158,7 +158,8 @@ fn Editor.read_voice(mut e: Editor, from: u64, to: u64, track: u64, through: boo
             let x = e.s().el(seg, track)
             if x.ok() && e.s().kind(x).is_chord_rest() {
                 crs.push(x)
-                if sign || e.s().first_child(seg).ok() { apart.insert(x) }
+                if sign || e.s().first_child(seg).ok() || anchors.contains(e.s().item(x).link)
+                    || e.s().kind(x) is .Rest && e.s().first_child(x).ok() { apart.insert(x) }
                 sign = false
             }
             let next = e.s().next_segment(seg, ms_score.SEGS_ALL)
@@ -437,7 +438,15 @@ fn Editor.write_voice(mut e: Editor, pieces: [Piece], track: u64, first: ms_scor
             if p.room.is_zero() { break }
             let whole = e.s().measure(p.m).ticks
             if p.room == whole && (left >= whole || i + 1 == pieces.len()) {
-                if track % ms_score.VOICES == 0 { let _ = e.add_rest(p.at, track, ms_score.Duration.new(.VMeasure, 0), ms_score.NO_ITEM) }
+                if track % ms_score.VOICES == 0 {
+                    let d = ms_score.Duration.new(.VMeasure, 0)
+                    // A run of silence can use its original rest. Its
+                    // file link, local marks and line ends stay with it.
+                    if left == x.len && left == whole && x.id.ok() && e.s().kind(x.id) is .Rest {
+                        e.place(x.id, p.at, ms_score.NO_ITEM)
+                        e.set_length(x.id, d)
+                    } else { let _ = e.add_rest(p.at, track, d, ms_score.NO_ITEM) }
+                }
                 p.at = p.at.add(whole)
                 p.room = ms_score.FRACTION_ZERO
                 left = left.sub(whole)
@@ -530,7 +539,7 @@ fn Editor.settle_ties(mut e: Editor, measures: [ms_score.ItemId], track: u64) {
 /// Replaces the measures at positions `[from, to)` by ones as long as `lens`, which hold no less, with the nominal
 /// meter `sig` and the same music. Returns whether it could; the score is
 /// half done if not.
-fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], sig: ms_score.Fraction, through: bool) -> bool {
+fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], sig: ms_score.Fraction, through: bool, anchors: Set<u32> = Set.new()) -> bool {
     let old = e.s().measures.slice(from, to)
     // Notes in a meter of their staff's own stay where they are; a new meter for all takes such staves only in its last
     // measure (`Score::rewriteMeasures`).
@@ -558,10 +567,10 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     let voices: Vec<Vec<Piece>> = []
     let moved: Vec<ms_score.ItemId> = []
     // Use the same staff pairs to cut the rests and to link the rewritten music.
-    let copies = e.doc.voice_map().master_copies()
+    let copies = e.doc.voice_map().staff_copies(e.view.cur)
     for t in 0..e.s().ntracks() {
-        let voice = e.read_voice(from, to, t, through, mut moved)
-        // Rebar always runs on the master, where all four voices are shown.
+        let voice = e.read_voice(from, to, t, through, mut moved, anchors)
+        // Only staves with the same displayed slots share rest divisions.
         if copies[t / ms_score.VOICES] is .Some(pair) {
             cut_rests_like(e.s(), voices[pair.from * ms_score.VOICES + t % ms_score.VOICES], start, t, mut voice)
         }
@@ -1261,12 +1270,12 @@ pub fn Editor.split_measure(mut e: Editor, tick: ms_score.Fraction) -> bool {
 
 /// Makes one measure of those from `first` to `last`; frames between them go (SplitJoinMeasure::joinMeasures). False if
 /// repeated measures are in the way. Take the action back then.
-pub fn Editor.join_measures(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) -> bool {
+fn Editor.place_join(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId, plan: ms_score.BarJoin) -> bool {
     e.settle()
     let from = e.s().measure(first).index.to_u64()
     let local = e.has_local_meter()
     let bad = if local { e.s().faults().len() } else { 0 }
-    if !e.write_joined(first, last) { return false }
+    if !e.write_joined(first, last, plan) { return false }
     if !local { return true }
     // Rests for the measure were written before it had the meters that staves have for themselves.
     let m = e.s().measures[from]
@@ -1284,16 +1293,13 @@ pub fn Editor.join_measures(mut e: Editor, first: ms_score.ItemId, last: ms_scor
 /// Whether a staff has a meter of its own anywhere.
 fn Editor.has_local_meter(e: Editor) -> bool { e.s().time_sigs.any { x => x.stretch != ONE } }
 
-priv fn Editor.write_joined(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) -> bool {
+priv fn Editor.write_joined(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId, plan: ms_score.BarJoin) -> bool {
     e.settle()
-    if e.shows_part() {
-        let (a, b) = (e.s().measure(first).tick, e.s().measure(last).tick)
-        return e.in_score() { mut e => e.join_measures(e.s().measure_at(a), e.s().measure_at(b)) }
-    }
     let from = e.s().measure(first).index.to_u64()
     let to = e.s().measure(last).index.to_u64() + 1
-    if to <= from || !e.can_change_bars(first, last) { return false }
-    let start = e.s().measure(first).tick
+    if to <= from { return false }
+    let start = plan.start
+    let len = plan.length
     for i in 0..e.s().staves.len() {
         for x in e.s().staves[i].types { if x.tick > start && x.tick <= e.s().measure(last).tick { return false } }
     }
@@ -1354,9 +1360,7 @@ priv fn Editor.write_joined(mut e: Editor, first: ms_score.ItemId, last: ms_scor
         }
     }
     let sig = e.s().measure(first).timesig
-    let len = e.s().measure(first).ticks
-    for k in from + 1..to { len = len.add(e.s().measure(e.s().measures[k]).ticks) }
-    if !e.rebar(from, to, [if len == sig { sig } else { len }], sig, false) { return false }
+    if !e.rebar(from, to, [if len == sig { sig } else { len }], sig, false, plan.anchors) { return false }
     let m = e.s().measures[from]
     // The last meter told within them goes on after them.
     for seg in segments_back(e.s(), m) {
