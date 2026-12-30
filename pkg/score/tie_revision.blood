@@ -172,19 +172,25 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> Ti
 /// A continuous stretch of written time on one side of a bar line
 /// or tuplet boundary. Equal ratios need not mean the same group.
 @derive(Copy)
-priv struct RestRun {
+priv struct ReleaseRun {
     group: ItemId
     ticks: Fraction
 }
 
-pub struct RestSpace {
-    pub rests: Vec<ItemId> = []
-    pub tail: Fraction = FRACTION_ZERO
-    priv runs: Vec<RestRun> = []
+/// A partly covered note keeps its written identity and moves to the
+/// new release. Only silence needs to be written again from scratch.
+@derive(Copy)
+pub enum ReleaseTail {
+    None
+    Rest(Fraction, ItemId)
+    Attack(ItemId, Fraction, Duration)
 }
 
-/// The last rest can be in a different tuplet from the note.
-pub fn RestSpace.tail_group(space: RestSpace) -> ItemId { space.runs[space.runs.len() - 1].group }
+pub struct ReleaseSpace {
+    pub covered: Vec<ItemId> = []
+    pub tail: ReleaseTail = .None
+    priv runs: Vec<ReleaseRun> = []
+}
 
 priv fn Score.written_unit(s: Score, cr: ItemId) -> Option<Fraction> {
     let ticks = s.chord_rest(cr).ticks
@@ -195,14 +201,14 @@ priv fn Score.written_unit(s: Score, cr: ItemId) -> Option<Fraction> {
 
 /// Measure in score time. Each view spends exactly the same interval,
 /// even if only one prints a tuplet or a different division of the beat.
-pub fn Score.rest_space(s: Score, chord: ItemId, by: Fraction) -> Option<RestSpace> {
-    let space = RestSpace {}
-    let run = RestRun { group: s.chord_rest(chord).tuplet, ticks: FRACTION_ZERO }
+priv fn Score.release_space(s: Score, chord: ItemId, by: Fraction, attacks: bool) -> Option<ReleaseSpace> {
+    let space = ReleaseSpace {}
+    let run = ReleaseRun { group: s.chord_rest(chord).tuplet, ticks: FRACTION_ZERO }
     let last = chord
     let left = by
     while left > FRACTION_ZERO {
         let r = s.next_chord_rest(last)
-        if !r.ok() || s.kind(r) != .Rest || s.tick(r) != s.tick(last).checked_add(s.actual_ticks(last))? { return .None }
+        if !r.ok() || !(s.kind(r) == .Rest || attacks && s.kind(r) == .Chord) || s.tick(r) != s.tick(last).checked_add(s.actual_ticks(last))? { return .None }
         let group = s.chord_rest(r).tuplet
         let bar = s.measure_of(last) != s.measure_of(r)
         if bar {
@@ -211,7 +217,7 @@ pub fn Score.rest_space(s: Score, chord: ItemId, by: Fraction) -> Option<RestSpa
         }
         if bar || group != run.group {
             space.runs.push(run)
-            run = RestRun { group, ticks: FRACTION_ZERO }
+            run = ReleaseRun { group, ticks: FRACTION_ZERO }
         }
         let length = s.actual_ticks(r)
         if length <= FRACTION_ZERO { return .None }
@@ -219,8 +225,18 @@ pub fn Score.rest_space(s: Score, chord: ItemId, by: Fraction) -> Option<RestSpa
         let take = if left >= length { ticks } else { left.checked_div(s.written_unit(r)?)? }
         if take <= FRACTION_ZERO { return .None }
         run.ticks = run.ticks.checked_add(take)?
-        space.rests.push(r)
-        space.tail = ticks.checked_add(take.neg())?
+        space.covered.push(r)
+        if take < ticks {
+            let left_over = ticks.checked_add(take.neg())?
+            if s.kind(r) == .Chord {
+                space.tail = .Attack(r, s.tick(r).checked_add(left)?, Duration.exact(left_over)?)
+            } else {
+                let tail = left_over
+                for d in split_duration(left_over, 0) { tail = tail.sub(d.fraction()) }
+                if !tail.is_zero() { return .None }
+                space.tail = .Rest(left_over, group)
+            }
+        }
         left = left.checked_add(length.neg())?
         last = r
     }
@@ -272,6 +288,15 @@ pub fn ReleaseRequest.chord(x: ReleaseRequest, s: Score) -> ItemId {
     }
 }
 
+/// Only duration buttons can displace an attack. Ties and holds
+/// stop at the first sounding note.
+pub fn ReleaseRequest.needs_entry(x: ReleaseRequest, s: Score, by: Fraction) -> bool {
+    match x {
+        .Resize(_, _) | .Rest(_, _) => false
+        _ => s.release_space(x.chord(s), by, false).is_none()
+    }
+}
+
 /// A duration button uses the original stem's scale. A new tied
 /// division starts in the rhythm of the following rest.
 pub fn ReleaseRequest.shift(x: ReleaseRequest, s: Score) -> Option<Fraction> {
@@ -286,6 +311,8 @@ pub fn ReleaseRequest.shift(x: ReleaseRequest, s: Score) -> Option<Fraction> {
         let at = s.tick(cr).checked_add(s.actual_ticks(cr))?
         if at.checked_add(by)? > s.tick(group).checked_add(s.actual_ticks(group))? { return .None }
     }
+    // The last bar bounds the available span, even for a longa.
+    if by > FRACTION_ZERO { return .Some(by.min(s.end_tick().sub(s.tick(cr)).sub(s.actual_ticks(cr)))) }
     .Some(by)
 }
 
@@ -294,17 +321,19 @@ pub enum ReleaseMode { Resize, Rest, Continue, HoldStem, HoldHead }
 
 pub fn ReleaseMode.whole_stem(mode: ReleaseMode) -> bool { mode is .Resize | .HoldStem }
 
+priv fn ReleaseMode.displaces(mode: ReleaseMode) -> bool { mode is .Resize | .Rest }
+
 priv fn ReleaseMode.holds(mode: ReleaseMode) -> bool { mode is .HoldStem | .HoldHead }
 
-/// When two selections overlap, the later one replaces the rests in
+/// When two selections overlap, the later one changes the values in
 /// the earlier one's path. Keep the approved length instead of stale IDs.
 pub enum ReleaseRoom {
     InPlace
-    Take(RestSpace)
+    Take(ReleaseSpace)
     Respelled
 }
 
-/// The membership of a new division comes from the rests it replaced.
+/// The membership of a new division comes from the values it replaced.
 @derive(Copy)
 pub struct ReleaseValue {
     pub duration: Duration
@@ -334,7 +363,7 @@ priv struct ReleaseShift {
 
 /// Never silently round the cut in the last rest, or a run inside
 /// a nested tuplet that cannot be filled by written values.
-priv fn RestSpace.values(space: RestSpace, original: Fraction, offset: Fraction) -> Option<Vec<ReleaseValue>> {
+priv fn ReleaseSpace.values(space: ReleaseSpace, original: Fraction, offset: Fraction) -> Option<Vec<ReleaseValue>> {
     let values: Vec<ReleaseValue> = []
     for i in 0..space.runs.len() {
         let run = space.runs[i]
@@ -355,12 +384,9 @@ priv fn ReleaseShift.write(edit: ReleaseShift, s: Score, chord: ItemId) -> Optio
     let unit = s.written_unit(chord)?
     let written = s.chord_rest(chord).ticks
     let original = if edit.mode is .Continue | .HoldHead { FRACTION_ZERO } else { written }
-    let space = if edit.by > FRACTION_ZERO { s.rest_space(chord, edit.by)? } else { RestSpace {} }
-    if !space.tail.is_zero() {
-        let tail = space.tail
-        for d in split_duration(space.tail, 0) { tail = tail.sub(d.fraction()) }
-        if !tail.is_zero() { return .None }
-    }
+    let space = if edit.by > FRACTION_ZERO {
+        s.release_space(chord, edit.by, edit.mode.displaces())?
+    } else { ReleaseSpace {} }
     let more: Vec<ReleaseValue> = []
     let first = if space.runs.len() <= 1 && !edit.mode.holds() {
         let time = original.checked_add(edit.by.checked_div(unit)?)?
@@ -371,7 +397,7 @@ priv fn ReleaseShift.write(edit: ReleaseShift, s: Score, chord: ItemId) -> Optio
         more = values.slice(1, values.len())
         values[0]
     }
-    let room: ReleaseRoom = if space.rests.is_empty() { .InPlace } else { .Take(move space) }
+    let room: ReleaseRoom = if space.covered.is_empty() { .InPlace } else { .Take(move space) }
     .Some(WrittenRelease { chord, mode: edit.mode, first, more: move more,
         owner: edit.owner, room: move room, by: edit.by })
 }
@@ -431,7 +457,12 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
             plan.views[owner.score].releases.push(edit.write(s, r) ?? fail why)
         }
     }
-    if !notes.is_empty() { plan.shift_notes(d, from, tracks, notes)? }
+    let scans: Vec<NoteTable> = []
+    let sources = if !notes.is_empty() || plan.views.any({ v => v.releases.any({ x => x.room is .Take(_) }) }) {
+        d.note_sources(tracks, mut scans)
+    } else { return move plan }
+    if !notes.is_empty() { plan.shift_notes(d, from, scans, sources, notes)? }
+    let displaced = Displaced {}
     for i in 0..plan.views.len() {
         if !d.is_used(i) { continue }
         let s: view Score = d.scores[i]
@@ -442,38 +473,97 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
         }
         if !plan.views[i].releases.any({ x => x.room is .Take(_) }) { continue }
         let anchors = s.rhythm_anchors()
-        // A duration button can select a rest and the note that grows
-        // into it. Check the original space, then spell from right to
-        // left so the earlier release takes only the new rest fragments.
+        // Check the original music before respelling overlapping
+        // selections from right to left.
         let changed: Set<ItemId> = Set.new()
-        for x in plan.views[i].releases { if x.mode is .Rest { let _ = changed.insert(x.chord) } }
-        if !changed.is_empty() { plan.views[i].releases.sort_by { a, b => s.tick(b.chord).cmp(s.tick(a.chord)) } }
+        for x in plan.views[i].releases { let _ = changed.insert(x.chord) }
+        if changed.len() > 1 { plan.views[i].releases.sort_by { a, b => s.tick(b.chord).cmp(s.tick(a.chord)) } }
         for change in mut plan.views[i].releases {
-            if change.overlap(s, anchors, changed)? { change.room = .Respelled }
+            if displaced.include(i, s, scans[i], sources, change, anchors, changed)? { change.room = .Respelled }
         }
     }
+    displaced.check(sources)?
     move plan
 }
 
-priv fn WrittenRelease.overlap(change: WrittenRelease, s: Score, anchors: RhythmAnchors,
-        changed: Set<ItemId>) -> bool fails { ReleaseConflict } {
+/// Each displaced sound must occur in exactly the voices resizing
+/// this stem. Count attacks, not printed divisions or pitches. This
+/// also protects a shared note following an unlinked, local rest.
+priv struct Displaced {
+    views: Map<ItemId, u64> = Map.new()
+    taken: Map<SourceNote, (ItemId, u64)> = Map.new()
+}
+
+priv fn Displaced.check(t: Displaced, sources: NoteSources) fails { ReleaseConflict } {
+    if t.taken.is_empty() { return }
+    let total: Map<SourceNote, u64> = Map.new()
+    for id in sources.occurrences() {
+        if t.taken.contains(id) { total.insert(id, (total.lookup(id) ?? 0) + 1) }
+    }
+    for id in t.taken.keys_view() {
+        let (owner, n) = t.taken.lookup(id) ?? continue
+        if total.lookup(id) != .Some(n) || t.views.lookup(owner) != .Some(n) { fail ReleaseConflict { chord: owner } }
+    }
+}
+
+priv fn Displaced.include(mut t: Displaced, i: u64, s: Score, scan: NoteTable, sources: NoteSources, change: WrittenRelease,
+        anchors: RhythmAnchors, changed: Set<ItemId>) -> bool fails { ReleaseConflict } {
     let .Take(space) = change.room else { return false }
+    let owner = change.owner
+    let why = ReleaseConflict { chord: owner }
+    t.views.insert(owner, (t.views.lookup(owner) ?? 0) + 1)
     let overlap = false
-    for r in space.rests {
-        if anchors.keeps_rest(s, r) { fail ReleaseConflict { chord: change.owner } }
+    for r in space.covered {
         if changed.contains(r) { overlap = true }
+        if s.kind(r) == .Rest {
+            if anchors.keeps_rest(s, r) { fail why }
+            continue
+        }
+        let stays = space.tail is .Attack(last, _, _) && last == r
+        // A surviving chord takes its marks and lines with it. A
+        // fermata belongs to the beat and cannot follow a moved head.
+        let cr = s.chord_rest(r)
+        if cr.beam.ok() || s.child(r, .TremoloTwochord).ok() { fail why }
+        if stays {
+            if holds_value(s, r) { fail why }
+        } else {
+            if division(s, r, anchors) != .Free || !s.is_untouched(r) { fail why }
+            if cr.staff_move != 0 || cr.beam_mode != .Auto || cr.stem_dir != .Auto { fail why }
+            let child = s.after_notes(r)
+            while child.ok() {
+                if !s.is_generated(child) { fail why }
+                child = s.next(child)
+            }
+        }
+        let head = s.first_child(r)
+        for _ in 0..cr.notes.to_u64() {
+            let (id, at) = sources.anchor(i, scan.anchors[s.at(head)]) ?? fail why
+            let link = s.item(head).link
+            if link != 0 && !sources.consistent(link, id) { fail why }
+            let note = s.note(head)
+            if !stays && (!s.is_untouched(head) || s.note_events.contains(head) || note.head != .HeadNormal || note.head_type != .HeadAuto) { fail why }
+            if at.is_zero() {
+                if note.tie_back.ok() { fail why }
+                let (other, count) = t.taken.lookup(id) ?? (owner, 0)
+                if other != owner { fail why }
+                t.taken.insert(id, (owner, count + 1))
+            } else if stays || !t.taken.contains(id) { fail why }
+            if !stays && note.tie_for.ok() {
+                let end = s.spanner(note.tie_for).end
+                if !end.ok() || !space.covered.contains(s.parent(end)) || !s.consecutive_heads(head, end) { fail why }
+            }
+            head = s.next(head)
+        }
     }
     overlap
 }
 
-pub fn WrittenRelease.respelled(change: WrittenRelease, s: Score) -> Option<RestSpace> {
-    s.rest_space(change.chord, change.by)
+pub fn WrittenRelease.respelled(change: WrittenRelease, s: Score) -> Option<ReleaseSpace> {
+    s.release_space(change.chord, change.by, change.mode.displaces())
 }
 
-priv fn TieRevision.shift_notes(mut plan: TieRevision, d: Doc, from: u64, tracks: VoiceMap,
+priv fn TieRevision.shift_notes(mut plan: TieRevision, d: Doc, from: u64, scans: [NoteTable], sources: NoteSources,
         notes: [(ReleaseShift, ItemId, u16)]) fails { ReleaseConflict } {
-    let scans: Vec<NoteTable> = []
-    let sources = d.note_sources(tracks, mut scans)
     let index = DivisionIndex {}
     let changes: Map<Boundary, (ReleaseShift, ItemId)> = Map.new()
     let src: view Score = d.scores[from]
