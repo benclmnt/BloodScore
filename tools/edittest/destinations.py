@@ -28,6 +28,7 @@ def tree(root):
 # Failure.NotSupported, ConvertFailed, InFileLoad, OutFileOpen and format export refusals as process exit statuses.
 NOT_SUPPORTED = 4
 CONVERT_FAILED = 1303 % 256
+EDIT_REFUSED = 1305 % 256
 INPUT_REFUSED = 1320 % 256
 OUTPUT_REFUSED = 1330 % 256
 EXPORT_REFUSED = 1333 % 256
@@ -525,6 +526,59 @@ def part_files(binary, root, extension):
                 raise ValueError("automatic and wildcard exports gave different part pages")
 
 
+def tab_edit(binary, root, tied):
+    name = "tablature-3.mscz" if tied else "tablature-7.mscz"
+    song, script = root / name, root / "notes.edit"
+    output = root / "first.mscx"
+    shutil.copyfile(Path(os.environ["REFERENCE"]) / "src/vtest/scores" / name, song)
+    args = ["--edit-script", script, "-o", output, song]
+    if tied:
+        return tied_frets(binary, root, script, output, args)
+    # Every request starts on the original score. A refusal must leave the
+    # previous successful edition intact, down to the destination inode.
+    with zipfile.ZipFile(song) as archive:
+        master, = (p for p in archive.namelist() if p.endswith(".mscx") and "/" not in p)
+        strings = ET.fromstring(archive.read(master)).find("./Score/Part/Instrument/StringData")
+    limit = int(strings.findtext("frets"))
+    high = int(strings.findall("string")[-1].text)
+    for fret in (5, limit, limit + 1, 99):
+        script.write_text(f"case each-note-action 100 fret-{fret}\n")
+        if fret > limit:
+            check(binary, root, args, EDIT_REFUSED, root)
+            continue
+        check(binary, root, args, 0, root, output)
+        note, = [n for n in ET.parse(output).find("./Score/Staff/Measure/voice/Chord").findall("Note")
+                 if n.findtext("string") == "0"]
+        got = (int(note.findtext("fret")), int(note.findtext("pitch")))
+        if got != (fret, high + fret):
+            raise ValueError(f"fret {fret} on open {high} gave {got}")
+
+
+def tied_frets(binary, root, script, output, args):
+    back = root / "back.mscx"
+    script.write_text("case each-note-action 2 pitch-up-octave pitch-up-octave\n")
+    check(binary, root, args, 0, root, output)
+    check(binary, root, ["-o", back, output], 0, root, back)
+    # The raised E needs the open E's string. Both ends of all four
+    # ties must agree in notation and TAB, including the displaced E.
+    expected = [(55, 2, 0), (59, 1, 0), (64, 3, 14), (76, 0, 12)]
+    for path in (output, back):
+        staves = ET.parse(path).findall("./Score/Staff")
+        if len(staves) != 2:
+            raise ValueError("expected notation and TAB")
+        for staff in staves:
+            chords = staff.findall("Measure/voice/Chord")
+            if len(chords) != 2:
+                raise ValueError("expected two tied chords")
+            for chord, end in zip(chords, ("next", "prev"), strict=True):
+                notes = chord.findall("Note")
+                if any(n.find(f"Spanner[@type='Tie']/{end}") is None for n in notes):
+                    raise ValueError(f"{path.name} missing {end} tie")
+                found = sorted(tuple(int(n.findtext(t, "-1")) for t in ("pitch", "string", "fret")) for n in notes)
+                if found != expected:
+                    raise ValueError(f"{path.name} {end} expected {expected}, got {found}")
+
+
 def voice_bounds(binary, root):
     # An out-of-range voice can still resolve to a real track on the next staff.
     song, script, output = root / "two.mscx", root / "exchange.edit", root / "result.mscx"
@@ -694,6 +748,8 @@ def exercise(binary, fixtures, root, case):
         return figure_numbers(binary, root, case == "figure-rest")
     if case.startswith("figures."):
         return figure_refusal(binary, root, Path(case).suffix)
+    if case in ("fret-bounds", "tied-frets"):
+        return tab_edit(binary, root, case == "tied-frets")
     if case == "voice-bounds":
         return voice_bounds(binary, root)
     if case == "lower-part":
@@ -768,8 +824,9 @@ def main():
     cuts = [name + suffix for name in CUTS for suffix in ("", "-test")]
     mei = {name: (source, reason) for name, source, reason in mei_cases()}
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
-                 "in-place", "in-place-test", "archive", "lower-part", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
-                 "figure-numbers", "figure-rest", "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
+                 "in-place", "in-place-test", "archive", "lower-part", "linked-voices", "voice-bounds", "fret-bounds", "tied-frets",
+                 "figures.musicxml", "figures.mxl", "figure-numbers", "figure-rest", "parts.pdf", "parts.png", *cuts, *mei,
+                 "mnx-intervals", "mnx-five", "mnx-silent",
                  "capella-4", "capella-5", "capella-6", "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", *HEAD_CASES):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
