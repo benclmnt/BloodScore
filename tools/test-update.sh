@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # The default run uses only disposable local probes. --desktop also
 # packages two Windows Studio builds and runs them on temporary scores.
+# --manual seals a native 0.1.3 package for the migration from 0.1.2.
 # Only the hosted Windows runner tests registration.
 # Use Git Bash in a Windows developer shell. Use Blood 0.0.25.
 set -euo pipefail
@@ -20,9 +21,11 @@ if [[ ${1:-} == --desktop ]]; then
     shift "$#"
 fi
 version=$("$root/tools/version.sh")
-if [[ $# != 0 ]]; then
+if [[ ${1:-} == --manual ]]; then
+    [[ $# == 1 && $version == 0.1.3 ]] || exit 2
+elif [[ $# != 0 ]]; then
     if [[ $# != 2 || ($1 != --launcher && $1 != --test-launcher) || -e $2 || -L $2 ]]; then
-        echo 'usage: tools/test-update.sh [--desktop [NEW_DIRECTORY] | --launcher NEW_OUTPUT | --test-launcher NEW_OUTPUT]' >&2
+        echo 'usage: tools/test-update.sh [--manual | --desktop [NEW_DIRECTORY] | --launcher NEW_OUTPUT | --test-launcher NEW_OUTPUT]' >&2
         exit 2
     fi
     output=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
@@ -44,6 +47,10 @@ Workspace {
     toolchain: "0.0.25"
 }
 BLOOD
+if [[ ${1:-} == --manual ]]; then
+    bash "$root/tools/update/desktop/manual.sh" "$version"
+    exit
+fi
 # Build a standalone launcher for an offline ZIP rehearsal on this host.
 # The public key is fixed at build time. No signing seed enters this tree.
 build_launcher() {
