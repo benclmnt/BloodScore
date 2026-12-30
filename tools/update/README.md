@@ -13,7 +13,7 @@ public=$(tools/version.sh --public-key)
 printf '%s\n' "$tag" "$public"
 ```
 
-A release using `.Off` has no update worker. A `.Notice` build has no installation destination and accepts no restart protocol. Only use `.Install` on Linux or Windows after the native restart and rollback tests pass. Keep macOS on notices when checks are enabled. If a release ships with checks off, its users must download the next version manually.
+The desktop transport and delivery mode are defined together in `pkg/update/transport.blood`. A release using `.Off` has no update worker. A `.Notice` build has no installation destination and accepts no restart protocol. Only use `.Install` on Linux or Windows after the native restart and rollback tests pass. Keep macOS on notices when checks are enabled. If a release ships with checks off, its users must download the next version manually.
 
 ## Moving from 0.1.2 to 0.1.3
 
@@ -281,6 +281,8 @@ The seven restart and shutdown runs and the notice check each use a fresh home. 
 Each run compares the selected installation with its complete reference directory and checks the original files. The driver supplies the Save As picker replies. Studio performs the writes. The test captures the saved bytes before handoff and compares them again after restart, including the import saved before cancellation. The MusicXML source must stay unchanged. These test builds must never be published.
 
 ## Rehearse a notice without installing
+
+All three desktop rehearsals use Studio’s normal update worker. In the temporary checkout the test replaces the transport with `tools/update/desktop/release.blood` and checks that the build uses the public fixture key. A passing rehearsal exercises the local feed only.
 
 On macOS, run `tools/test-update-desktop.sh` with the pinned packages and reference scores. The headless test uses the Mac settings path under a temporary home, opens two projects and checks that the host has no installation destination. It starts no window. On Linux the desktop rehearsal runs the same sequence with the certified installation under a read-only parent. On Windows the last run uses the flat ZIP before the launchers are added.
 

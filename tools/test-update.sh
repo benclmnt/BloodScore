@@ -87,7 +87,7 @@ fi
 mkdir -p app/studio pkg/update
 status=0
 bash "$root/tools/update/desktop/instrument.sh" 3 2>guard.log || status=$?
-if [[ $status != 2 || -e app/studio/drive.blood || -e pkg/update/release.blood ]]; then
+if [[ $status != 2 || -e app/studio/drive.blood || -e pkg/update/transport.blood ]]; then
     echo 'The desktop fixture did not stop at the workspace guard' >&2
     exit 1
 fi

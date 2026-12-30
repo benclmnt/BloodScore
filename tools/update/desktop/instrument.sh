@@ -10,23 +10,17 @@ if [[ "$PWD" -ef "$src" || ! -f .desktop-rehearsal || $# != 1 || ($1 != 3 && $1 
 fi
 fixture=$src/tools/update/desktop
 cp "$fixture/drive.blood" app/studio/
-cp "$fixture/release.blood" pkg/update/
+cp "$fixture/release.blood" pkg/update/transport.blood
 tools/version.sh "0.1.$1"
 # Keep the distribution and version parser identical to release builds.
-# Substitute only the test identity and platform permissions.
+# Check the fixture identity before any executable can start.
 key=$(cat "$src/tools/update/fixture-public")
 [[ $key =~ ^[0-9a-f]{64}$ ]] || exit 1
 sed -e "s/^const RELEASE_KEY: .*/const RELEASE_KEY: str = \"$key\"/" \
-    -e 's/^const LINUX: .*/const LINUX: Delivery = .Install/' \
-    -e 's/^const WINDOWS: .*/const WINDOWS: Delivery = .Install/' \
-    -e 's/^const MAC: .*/const MAC: Delivery = .Notice/' \
     pkg/update/identity.blood >identity.tmp
 mv identity.tmp pkg/update/identity.blood
-sed -e 's/provide { Disconnected }/provide { update.Fixture }/' \
-    -e 's/serve(h: UpdateHost, pipe: UpdatePipe) needs { /serve(h: UpdateHost, pipe: UpdatePipe) needs { std.sys.Env, /' \
-    "$src/app/studio/update_worker.blood" >app/studio/update_worker.blood
-sed -e 's/{ h.serve(pipe) }/{ provide { std.sys.Env.Snapshot } { h.serve(pipe) } }/' \
-    -e '/let restored = g.app.restore_startup/i\
+[[ $(tools/version.sh --public-key) == "$key" ]] || exit 1
+sed -e '/let restored = g.app.restore_startup/i\
         if !launch.rolled_back() \&\& std.sys.Env.var("SCENARIO") == .Some("changed") \&\& !change_project() { return 1 }
 '   -e '/if !life.accept(launch)/i\
         if !g.app.prompts.is_empty() { return 1 }\
