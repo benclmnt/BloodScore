@@ -114,6 +114,12 @@ The desktop test packages 0.1.9 and 0.1.10 in a private workspace with a disposa
 
 In two runs Studio opens two projects, appends a measure in the second, cancels the restart, retries and saves. In one run the candidate confirms. In the other it deliberately exits after opening both tabs and before confirmation. The old editor must reopen the same tabs with the edit. A third run chooses Later, quits, removes the local feed and restarts from Help while offline. All three check the daily preference, journal, selected CLI version, complete version folders, launcher files and saved projects. Never publish these test builds.
 
+### Reopening Windows Studio after an interruption
+
+The stable launcher settles a pending choice before it starts Studio. On ordinary startup Studio verifies that the selector still points to the running version. It checks both signed installations and the settled decision before looking up a session. The session index belongs to the installation path and signing key, so a postponed session remains available through later upgrades.
+
+After the next ordinary window has opened, recorded its outstanding sessions and closed cleanly, Studio takes the selector lock again. It checks the transaction identity, the selected program and the contents of `.update/transaction`. A single rename moves the journal, previous selection and ready record into a fresh archive under `.update`. Both signed versions, their proofs, the launchers and every session stay in place. An unexpected file, missing record or stale window prevents retirement. Keep the retired records and versions for inspection.
+
 ## Rehearse Linux eligibility
 
 Run `tools/test-update.sh` as a regular user on Linux x86-64. It builds two tiny local programs and uses an in-memory release source. It records the requests to verify that an extra score, insufficient write access, shared write access or an existing staging directory stops both transfers. A successful trial requests the inventory first, then the archive. The test adds a score again after staging and requires the second check to stop before the journal is written. It then moves that score to safety, switches the test programs and verifies the new installation with its own signed inventory. Other architectures exercise the unsupported-target path.

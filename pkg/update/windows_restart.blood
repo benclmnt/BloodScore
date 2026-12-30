@@ -63,7 +63,8 @@ pub fn Client.install_windows(c: Client) -> std.sys.IoChild
 fn WindowsHome.restart(h: WindowsHome) -> Restart needs { std.sys.Fs }
     fails { std.sys.IoError, Problem, Rejection } {
     let l = h.launcher
-    let journal = std.path.join(std.path.join(l.root, LAUNCH_STATE), "journal")
+    if !l.has_transaction()? { fail .BadJournal }
+    let journal = l.record("journal")
     let record = l.selection_record(read_record(journal)?)?
     let t = record.transaction
     let .Some(choice) = t.selected()? else { fail .BadSelection }
@@ -78,4 +79,46 @@ fn WindowsHome.await_commit(h: WindowsHome, receipt: Receipt) -> Running
     let final = h.restart()?
     if !final.settled() || final.transaction.nonce != receipt.nonce || final.live.tree != receipt.tree { fail .BadJournal }
     Running { directory: .None }
+}
+
+/// The launcher has released the selector by the time the child starts.
+/// Recheck it under the lock before taking a session identity. A previous
+/// editor that stayed open across another switch cannot retire that switch.
+fn WindowsHome.enter(h: WindowsHome) -> Running needs { std.sys.Fs }
+    fails { std.sys.IoError, Problem, Rejection } {
+    let l = h.launcher
+    let lock = state_lock(l.root, std.path.join(l.root, LAUNCH_STATE))?
+    defer lock.release()
+    let binding: Option<[u8; 32]> = .None
+    if l.has_transaction()? && std.sys.Fs.exists(l.record("journal"))? {
+        let r = h.restart()?
+        if !r.settled() { fail .BadJournal }
+        binding = .Some(r.transaction.session_binding())
+    } else if read_record(std.path.join(l.root, "current"))? != h.image.tree.name() || l.version(h.image.tree)? != h.image.version {
+        fail .BadSelection
+    }
+    let ordinary = Ordinary { home: .Launchers(h.clone()), binding }
+    Running { directory: .None, studio: .Some(move ordinary) }
+}
+
+/// The editor has indexed unresolved sessions and closed successfully.
+/// Move only the finished transaction into a fresh directory. Neither
+/// application, its proof nor the lock moves. A crash leaves the entire
+/// decision either active or archived, never a partial rollback record.
+fn WindowsHome.retire(h: WindowsHome, binding: [u8; 32]) needs { std.sys.Fs }
+    fails { std.sys.IoError, Problem, Rejection } {
+    let l = h.launcher
+    let lock = state_lock(l.root, std.path.join(l.root, LAUNCH_STATE))?
+    defer lock.release()
+    let r = h.restart()?
+    if !r.settled() || r.transaction.session_binding() != binding { fail .BadSelection }
+    let dir = transaction_dir(l.root)
+    let listing = std.sys.Fs.list_lossless(dir)?
+    let names = [e.name.clone() for e in listing.entries]
+    names.sort()
+    if !listing.invalid.is_empty() || names != ["journal", "previous", "ready"] { fail .UnexpectedTree }
+    if l.marker(r.transaction.previous)?.tree != r.transaction.candidate { fail .BadSelection }
+    let retired = l.state("retired-${std.enc.hex_32(binding)}")
+    std.sys.Fs.create_dir_mode(retired, 0o700)?
+    std.sys.Fs.rename(dir, std.path.join(retired, "records"))?
 }

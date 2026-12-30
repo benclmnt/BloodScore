@@ -22,7 +22,7 @@ for mode in saved restored deferred; do
     profile=$(mktemp -d "$PWD/window.XXXXXXXX")
     live="$profile/Piano Études"
     cp -R "$base" "$live"
-    [[ ! -e $live/$new && ! -e $live/.update/ready ]]
+    [[ ! -e $live/$new && ! -e $live/.update/transaction/ready ]]
     cp -R feed "$profile/"
     cp First.mscz Second.mscz "$profile/"
     cp Second.mscz "$profile/original"
@@ -36,7 +36,7 @@ for mode in saved restored deferred; do
         export USERPROFILE="$APPDATA" LOCALAPPDATA="$APPDATA"
         timeout 300 "$live/studio.exe" "$profile/First.mscz" "$profile/Second.mscz"
         if [[ $mode == deferred ]]; then
-            [[ -s $live/.update/ready && ! -e $live/.update/journal && ! -e $profile/result ]]
+            [[ -s $live/.update/transaction/ready && ! -e $live/.update/transaction/journal && ! -e $profile/result ]]
             [[ $(cat "$live/current") == "$old" ]]
             cmp Second.mscz "$profile/Second.mscz"
             mv "$profile/feed" "$profile/unavailable"
@@ -55,7 +55,7 @@ for mode in saved restored deferred; do
         [[ $(cat "$profile/trial") == "saved 0.1.10" ]]
     fi
     [[ $(cat "$profile/result") == "$mode $expected" && $(cat "$live/current") == "$selected" ]]
-    grep -q "^BloodScore 1 $phase " "$live/.update/journal"
+    grep -q "^BloodScore 1 $phase " "$live/.update/transaction/journal"
     cmp First.mscz "$profile/First.mscz"
     if [[ $mode == deferred ]]; then
         cmp Second.mscz "$profile/Second.mscz"
