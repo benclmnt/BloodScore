@@ -652,6 +652,9 @@ EOF
 if "$proof" --photo "$tmp/scans.angka" "$tmp/changed.angka" > "$tmp/report"; then exit 1; fi
 grep -Fq 'digits and marks 1/3, written rhythm 2/3' "$tmp/report"
 grep -Fq 'syllables by digit match in 1/1 bars' "$tmp/report"
+grep -Fxq 'marks  ✓××' "$tmp/report"
+grep -Fxq 'rhythm ×✓✓' "$tmp/report"
+grep -Fxq 'words  ✓--' "$tmp/report"
 grep -Fxq 'by bar ×××' "$tmp/report"
 # A skip looks like a hold. Moving a rest shifts a syllable even
 # though the lyric row stays the same. Do not credit the silent bar.
@@ -666,6 +669,7 @@ grep -Fxq 'bar 1 differs in notation lyrics' "$tmp/report"
 grep -Fxq '  syllables by digit  <w1: 2:Ku> vs <w1: 1:Ku>' "$tmp/report"
 grep -Fq 'syllables by digit match in 0/1 bars with words' "$tmp/report"
 grep -Fxq '  w1 lyric cells: 0 of 1 exact, 0 changed, 1 missing, 1 extra' "$tmp/report"
+grep -Fxq 'words  ×-' "$tmp/report"
 grep -Fxq 'by bar ×✓' "$tmp/report"
 # Every verse has its own digit coordinates. A missed join affects
 # one cell, not both halves of the word or the row above it. Preserve
@@ -699,6 +703,7 @@ grep -Fxq 'by bar ????' "$tmp/report"
 if "$proof" --photo "$tmp/before.angka" "$tmp/lead.angka" > "$tmp/report"; then exit 1; fi
 grep -Fxq '2 extra bars' "$tmp/report"
 if grep -Eq 'syllables by digit|digits and marks|lyric cells:' "$tmp/report"; then exit 1; fi
+if grep -Eq '^(marks|rhythm|words) ' "$tmp/report"; then exit 1; fi
 # Keep gaps in a frozen draft. Even without a chart for the draft,
 # an exact guess on a different bar still needs confirmation. A tie
 # into the gap costs both bars. Keep showing errors in the clear beats.
@@ -729,6 +734,9 @@ status=0
 "$proof" --photo "$tmp/scans.angka" "$tmp/partial.angka" > "$tmp/report" 2> "$tmp/diagnostic" || status=$?
 test "$status" = 40
 grep -Fq 'digits and marks 2/3, written rhythm 1/3' "$tmp/report"
+grep -Fxq 'marks  ✓?✓' "$tmp/report"
+grep -Fxq 'rhythm ×?✓' "$tmp/report"
+if grep -q '^words ' "$tmp/report"; then exit 1; fi
 grep -Fxq 'by bar ???' "$tmp/report"
 if grep -q 'syllables by digit' "$tmp/report"; then exit 1; fi
 # A verse flag cannot obscure a written rhythm. Keep a leading zero

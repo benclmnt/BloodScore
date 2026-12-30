@@ -343,6 +343,17 @@ These two scans work even if glare blocks import. A gap (`?` or `[1?]`) counts a
 
 For complete readings, the [syllables by written digit](angka-proof.md#matching-a-close-up) check compares the lyric text at each position. This counts bars with at least one new syllable in either reading. For example, moving the zero in `0 2` to make `2 0` shifts *Ku* from digit 2 to digit 1 despite an identical lyric row. Conversely, a hold and a skip can put all the words in the same places. Report this count separately. It includes unverified bars and doesn't settle the music or blanks.
 
+Read down each column for one written bar, starting with the pickup. For example, a changed rhythm in bar 1, a missed octave dot in bar 2 and a missed breath in bar 3 give
+
+```text
+marks  ✓××
+rhythm ×✓✓
+words  ✓--
+by bar ×××
+```
+
+`✓` means a match and `×` means a difference. In the first two rows, `?` marks a gap and counts against both totals. In `words`, `-` means neither reading has a new syllable there, so the bar stays out of the word count. The row appears only when both charts exist and at least one bar has words. Only `by bar` awards full credit. A `?` there withholds credit even when every visible mark matches.
+
 Read the `lyric cells` counts separately for each aligned verse. A cell is everything sung at one written digit, including any joined words (`Di~sini`), punctuation and trailing hyphen. For example, copying `ku-li-hat,` as `ku li-hat,` changes only the cell on *ku*. A cell moved to an empty position counts as missing at the old digit and extra at the new one. The denominator counts the key's occupied cells, not blanks or extra words. Report how many sheets had complete charts before comparing passes.
 
 Keep flags and gaps in incomplete drafts. They have no lyric chart, so `--photo` scans the **key** instead to exclude ambiguous bars. `key arc` and `key blanks` describe the original, not a reconstruction of your reading. For instance, a hidden first digit in bar 3 can leave an unconfirmed tie at the end of bar 2 even when you copied bar 2 exactly. The report compares written rows, retains exit status 40 and refuses to grade if the bar counts differ. Keep one music row per bar, using `| ? |` for a completely obscured bar. Never fill a gap from the key.

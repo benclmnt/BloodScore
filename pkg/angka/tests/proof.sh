@@ -288,6 +288,13 @@ awk -v uncertain="$*" -v status="$status" -v readings="$readings" -v photo="$pho
 function compare(label, a, b) {
     if (a "" != b "") printf "  %s  <%s> vs <%s>\n", label, a, b
 }
+# One position per written bar, including silent bars. A gap counts
+# against the scan but cannot tell us which mark was wrong.
+function record(scan, grade) {
+    strip[scan] = strip[scan] grade
+    if (grade != "-") counted[scan]++
+    if (grade == "✓") hits[scan]++
+}
 # With a gap elsewhere on the page, the writer cannot canonicalize
 # Pa- _ gi to Pa-_ gi. Ignore spaces after a join here too, but keep
 # the word boundary after a printed hyphen (Pa\- gi).
@@ -532,18 +539,15 @@ END {
         tie = (1,i) in incoming && (2,i) in incoming && incoming[1,i] != incoming[2,i]
         music = tie || span || wrap || notes[1,i] != notes[2,i] || section[1,i] != section[2,i] || sign[1,i] != sign[2,i]
         # No alignment across a missing bar.
-        if ((1,i) in digits && bars[1] == bars[2]) {
-            scanned++
-            if (!missing[i] && digits[1,i] == digits[2,i]) pitches++
-            if (!missing[i] && rhythm[1,i] == rhythm[2,i]) lengths++
-        }
-        # Never count silence or a bar with only held syllables as
-        # a successful word check.
         shifted = 0
-        if (bars[1] == bars[2] && ((1,i) in sung || (2,i) in sung)) {
-            with_words++
-            shifted = sung[1,i] != sung[2,i]
-            if (!shifted) placed++
+        if ((1,i) in digits && bars[1] == bars[2]) {
+            record("marks", missing[i] ? "?" : digits[1,i] == digits[2,i] ? "✓" : "×")
+            record("rhythm", missing[i] ? "?" : rhythm[1,i] == rhythm[2,i] ? "✓" : "×")
+            if (!status) {
+                words = (1,i) in sung || (2,i) in sung
+                shifted = words && sung[1,i] != sung[2,i]
+                record("words", !words ? "-" : shifted ? "×" : "✓")
+            }
         }
         lyrics = shifted
         for (j = 1; j <= verses[i]; j++) if (row[1,i,j] "" != row[2,i,j] "") lyrics = 1
@@ -589,13 +593,18 @@ END {
         compare("header line " i, header[1,i], header[2,i])
     }
     if (ends) printf "copied line ends %d/%d, %d extra (including unverified bars)\n", correct_ends, ends, extra_ends
-    if (scanned) printf "digits and marks %d/%d, written rhythm %d/%d (including unverified bars)\n", pitches, scanned, lengths, scanned
-    if (with_words) {
-        printf "syllables by digit match in %d/%d bars with words (including unverified bars)\n", placed, with_words
+    if (counted["marks"]) printf "digits and marks %d/%d, written rhythm %d/%d (including unverified bars)\n", hits["marks"], counted["marks"], hits["rhythm"], counted["rhythm"]
+    if (counted["words"]) {
+        printf "syllables by digit match in %d/%d bars with words (including unverified bars)\n", hits["words"], counted["words"]
         for (v = 1; v <= last_sung; v++) if (occupied[v] || added[v]) {
             changed = occupied[v] - correct[v] - absent[v]
             printf "  w%d lyric cells: %d of %d exact, %d changed, %d missing, %d extra\n", v, correct[v], occupied[v], changed, absent[v], added[v]
         }
+    }
+    if (counted["marks"]) {
+        print "marks ", strip["marks"]
+        print "rhythm", strip["rhythm"]
+        if (counted["words"]) print "words ", strip["words"]
     }
     printf "by bar "
     for (i = 1; i <= total; i++) printf "%s", result[i]
