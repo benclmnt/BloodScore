@@ -140,6 +140,10 @@ def stages(args):
                      "app/bscore/folder_tests.blood", "app/edittest/save.blood", "app/studio/keep_tests.blood", "app/studio/state_tests.blood",
                      "app/studio/edittest_tests.blood", "app/studio/edittest_properties_tests.blood",
                      "--timeout", "studio.every offered setting fits the element and saves on single and mixed selections of each kind=300",
+                     "pkg/score/pitch.blood", "pkg/edit/voices_tests.blood", "pkg/edit/links_tests.blood",
+                     "pkg/edit/timing_tests.blood", "pkg/edit/shown_rests_tests.blood", "app/edittest/rest_marks.blood",
+                     "pkg/mscx/links_tests.blood", "pkg/mscx/marks.blood", "pkg/mscx/playback.blood",
+                     "pkg/mscx/save_tests.blood", "app/bscore/cut_dynamics_tests.blood",
                      "pkg/edit/inserting_tests.blood", "pkg/musicxml/slurs.blood", "pkg/musicxml/tuplets.blood", "pkg/musicxml/pedals.blood",
                      "pkg/musicxml/glissandi.blood", "pkg/mscx/connector_tests.blood", "pkg/mscx/chords.blood",
                      "app/edittest/barlines.blood", "app/edittest/change.blood", "app/edittest/heading_tests.blood", "app/edittest/labels.blood",
@@ -191,6 +195,8 @@ def run(args, chords):
             env["EDITTEST_CHORDS"] = chords
         if name == "writes":
             env["BLOOD_NO_VERDICT_CACHE"] = "1"
+            engraving = Path(env["REFERENCE"]).resolve() / "src/src/engraving/tests"
+            env["EDIT_TEST_DATA"] = env["MSCX_ENGRAVING_TESTS"] = str(engraving)
         if name == "plain":
             # plain.py can retry a failed batch on smaller groups.
             env["EDITTEST_MSCORE"] = env["MSCORE"]

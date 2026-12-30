@@ -1107,6 +1107,14 @@ a rejected save takes the last free recovery name. Another rejection
 must leave the score and all 999 recovery files intact. Run these checks
 with `blood test --frozen app/bscore/{verify,place,folder}_tests.blood app/edittest/save.blood app/studio/{keep,state,edittest}_tests.blood`.
 
+The same stage runs the editor tests for empty chords and trill cues,
+Unicode chord names, signs on linked staves, joins next to frames and
+marks on collapsed rests. The native save and selection tests cover
+articulation channels, relative velocity, part voice maps, staff links,
+repeat navigation, section frames, system text, swing and the sound
+of retained instruments. Both the editor and native reader tests use
+the engraving fixtures under `$REFERENCE/src/src/engraving/tests`.
+
 The Properties sweep in this stage takes the smallest vtest score by
 item count for each element kind, plus a tremolo bar and a capo with
 manual text. It selects each kind alone and with another kind, checks
