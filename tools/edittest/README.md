@@ -247,6 +247,9 @@ compare the sounding open strings with standard tuning and playable
 range. Raise the B string to C and check both staves against the
 requested fret, displayed pitch and playback key, including when
 the notation keeps the original pitch. Repeat after MSCZ reopen.
+When the part has the only TAB, transpose chords whose notes compete
+for one string. Check playable frets through undo and redo, both with
+the part open and closed. Reopening must keep the same assignments.
 
 In `app/edittest/fret_rest_tests.blood`, select a rest or a range
 while the inactive cursor points elsewhere. Check that a fret
@@ -374,7 +377,13 @@ two to four voices with one to three grace chords before or after the beat.
 The script checks the pitches in playing order on the merged staff after
 save and again after undo and redo. The single-staff Implode contract also
 checks each note by tick and grace position and compares both ends of ties
-and slurs. The `proof-attack PITCH COUNT` command counts MIDI attacks of one
+and slurs. Two voices can share a lyric only when its text, verse, side,
+syllabic state and extension match. The tests in `app/edittest/implode_tests.blood`
+try both voice orders and select either half of the bar or the entire bar.
+They check the final chord of each extension, ties and effective note lengths
+again after MSCZ reopen.
+
+The `proof-attack PITCH COUNT` command counts MIDI attacks of one
 pitch after reopening. Use it on an isolated tied pair to catch a second
 attack. If one staff repeats a measure where another has notes, Implode
 must leave the entire inventory unchanged.

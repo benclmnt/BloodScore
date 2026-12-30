@@ -34,3 +34,9 @@ sed -e '/let updater = fork/i\
         if std.sys.Env.var("SCENARIO") == .Some("retry") { return if g.app.docs.is_empty() \&\& g.app.defer_changed() { 0 } else { 1 } }\
         if g.app.rehearse(mut rehearsal) ?? return 1 { up.again = true; up.draw = true }
 ' "$src/app/studio/main.blood" >app/studio/main.blood
+if [[ ${2:-} == windows ]]; then
+    cp "$fixture/windows.blood" pkg/update/rehearsal.blood
+    sed -i.old 's/a.ready = build.client.staged(build.system) ?? .None/a.ready = .Some(build.client.rehearsal_offer() ?? return 1)/' app/studio/main.blood
+    rm app/studio/main.blood.old
+    grep -q 'build.client.rehearsal_offer()' app/studio/main.blood
+fi

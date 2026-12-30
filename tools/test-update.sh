@@ -1,15 +1,22 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# In a disposable environment, run both sides of an update without Studio,
-# network, registration, score discovery or any access to an installation.
+# The default run uses only disposable local probes. --desktop also
+# packages two Windows Studio builds and runs them on temporary scores.
+# Only the hosted Windows runner tests registration.
 # Use Git Bash in a Windows developer shell. Use Blood 0.0.25.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/update.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+desktop=false
+if [[ $# == 1 && $1 == --desktop ]]; then
+    [[ $(uname -s) == MINGW* ]]
+    desktop=true
+    shift
+fi
 if [[ $# != 0 ]]; then
     if [[ $# != 3 || $1 != --launcher || ! $2 =~ ^[0-9a-f]{64}$ || -e $3 || -L $3 ]]; then
-        echo 'usage: tools/test-update.sh [--launcher PUBLIC_KEY NEW_OUTPUT]' >&2
+        echo 'usage: tools/test-update.sh [--desktop | --launcher PUBLIC_KEY NEW_OUTPUT]' >&2
         exit 2
     fi
     output=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
@@ -63,6 +70,7 @@ cp "$root/tools/update/launch.blood" update/launch_tests.blood
 # Only the test workspace gets this entry point and fixture key. The
 # external helper comes from the old build. The candidate has its own
 # compiled version and must load the matching resource from its new home.
+cp "$root/tools/update/desktop/windows.blood" update/rehearsal.blood
 cp "$root/tools/update/helper.blood" update/main.blood
 build_probe() {
     printf 'namespace update\nconst BUILD_PATCH: u32 = %s\n' "$2" >update/version.blood
@@ -82,3 +90,6 @@ if [[ $(uname -s) == MINGW* ]]; then
     '
 fi
 blood test --frozen update
+if $desktop; then
+    bash "$root/tools/test-update-desktop.sh" "$PWD/launcher.exe"
+fi
