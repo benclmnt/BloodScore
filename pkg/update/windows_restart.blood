@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: MIT
+/// A versioned executable never moves during a Windows switch. The old
+/// Studio can therefore be its own helper. Both sides derive the root
+/// from the running image, never from arguments or a saved pathname.
+namespace update
+
+struct WindowsHome {
+    launcher: Launcher
+    image: Installed
+}
+
+fn Client.windows_home(c: Client) -> WindowsHome needs { std.os.Libc } fails { std.os.Errno, Problem } {
+    let path = std.os.self_path()?
+    let flavor = std.path.host_flavor()
+    if (std.path.file_name_in(flavor, path) ?? "") != Program.Studio.windows_name() { fail .BadSelection }
+    let dir = std.path.parent_in(flavor, path) ?? fail Problem.BadSelection
+    let id = std.path.file_name_in(flavor, dir) ?? fail Problem.BadSelection
+    let root = std.path.parent_in(flavor, dir) ?? fail Problem.BadSelection
+    let image = Installed { tree: Tree { digest: digest(id) ?? fail Problem.BadSelection }, version: c.installed }
+    WindowsHome { launcher: Launcher { root, key: c.key }, image }
+}
+
+fn WindowsHome.handoff(h: WindowsHome, candidate: Installed, nonce: [u8; 32]) -> Handoff
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem, Rejection } {
+    let l = h.launcher
+    let (tree, version) = l.current()?
+    if tree != h.image.tree || version != h.image.version || !candidate.version.newer(version) { fail .BadSelection }
+    if l.version(candidate.tree)? != candidate.version { fail .BadSelection }
+    let t = plan(l.root, .Launchers, tree, candidate.tree, nonce)?
+    t.before_trial()?
+    let helper = t.storage.entry(t.location(.Previous), .Studio)
+    Handoff { transaction: move t, helper }
+}
+
+/// Hold the selector lock from preflight through acknowledgement. No
+/// launcher can interpret an in-flight trial as an interrupted update.
+pub fn Client.install_windows(c: Client) -> std.sys.IoChild
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let h = c.windows_home()?
+    let nonce = read_token()?
+    let window = TrialWindow { scores: score_count()? }
+    let tree = Tree { digest: read_token()? }
+    let l = h.launcher
+    let lock = state_lock(l.root, std.path.join(l.root, LAUNCH_STATE))?
+    defer lock.release()
+    let request = h.handoff(Installed { tree, version: l.version(tree)? }, nonce)?
+    let t = request.transaction
+    t.probe_programs({ path => t.storage.probes(path) })?
+    t.await_exit(window.scores)?
+    let child = t.restart_editor(window, launch_args)?
+    let .Some(app) = move child else { fail .BadSelection }
+    move app
+}
+
+/// Unlike ordinary startup, a trial must never repair a missing selector
+/// or roll back a prepared transaction while its helper is still alive.
+fn WindowsHome.restart(h: WindowsHome) -> Restart needs { std.sys.Fs }
+    fails { std.sys.IoError, Problem, Rejection } {
+    let l = h.launcher
+    let journal = std.path.join(std.path.join(l.root, LAUNCH_STATE), "journal")
+    let record = l.selection_record(read_record(journal)?)?
+    let t = record.transaction
+    let .Some(choice) = t.selected()? else { fail .BadSelection }
+    let version = if choice == .Candidate { record.candidate } else { record.previous }
+    if t.identity(choice) != h.image.tree || version != h.image.version { fail .BadSelection }
+    Restart { transaction: t, live: h.image, phase: record.phase }
+}
+
+fn WindowsHome.await_commit(h: WindowsHome, receipt: Receipt) -> Running
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Problem, Rejection } {
+    receipt.exchange()?
+    let final = h.restart()?
+    if !final.settled() || final.transaction.nonce != receipt.nonce || final.live.tree != receipt.tree { fail .BadJournal }
+    Running { directory: .None }
+}

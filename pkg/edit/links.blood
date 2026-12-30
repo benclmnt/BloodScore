@@ -78,6 +78,9 @@ struct Follow {
     remade: Vec<(ms_score.ItemId, ms_score.ItemId)> = []
     /// Chords that were there before the action, but get their first counterpart in it.
     late: Set<u32> = Set.new()
+    /// Additional written divisions of the same source note. They
+    /// share its pitch, never its head settings or file links.
+    divisions: Vec<(ms_score.ItemId, PitchEdit)> = []
     /// Parts (`Part.id`) whose instrument another one has replaced.
     replaced: Vec<u64> = []
 }
@@ -98,7 +101,7 @@ fn gone(s: ms_score.Score, id: ms_score.ItemId) -> bool { (s.item(id).flags & ms
 /// Lines and two-chord tremolos, which join items that must be there first.
 fn joins(k: ms_score.ElementType) -> bool { (k.is_spanner() && !k.is_loose_tie() && !k.is_embedded_line()) || k is .TremoloTwochord }
 
-/// Made anew by layout, or by `refresh_accidentals`, or a part of a line, which has its own systems in every score, or goes with it.
+/// Made anew by layout, or by `refresh_marked_notes`, or a part of a line, which has its own systems in every score, or goes with it.
 fn is_derived(k: ms_score.ElementType) -> bool { k.is_embedded_line() || k is .Accidental | .Stem | .Hook | .StemSlash | .Notedot | .Beam | .Segment || k.is_line_part() }
 
 // ---------------------------------------------------------------- what happened
@@ -274,7 +277,7 @@ pub fn Editor.show_in_rests(mut e: Editor) {
     for x in anew { if e.alive(x) { e.remove(x) } }
     e.settle()
     // A key on a rest marks measures, and those are of this score, not of the next one that follows.
-    e.refresh_accidentals()
+    e.refresh_marked_notes()
 }
 
 /// Takes what the open action changed over to everything linked to it.
@@ -305,7 +308,7 @@ fn Editor.follow_links(mut e: Editor) {
         if to == from && twins.is_empty() && e.s().system_object_staves.is_empty() { continue }
         let f = Follow { from, to, twins, bars: Map.new<u32, ms_score.ItemId>(), mates: Map.new<u32, Vec<ms_score.ItemId>>(), signs: signs.clone(), unshared: unshared.clone(), renewed: renewed.clone(), remade: remade.clone() }
         f.find_mates(e.doc, j)
-        if f.conflict(e.doc, j) is .Some(why) {
+        if f.conflict(e.doc, j, voices) is .Some(why) {
             e.refusal = .Some(why)
             return
         }
@@ -368,12 +371,12 @@ priv fn Journal.division(j: Journal, s: ms_score.Score, id: ms_score.ItemId) -> 
 
 /// A link identifies candidates. Only matching original readings can
 /// share the change, even if the action has already made them alike.
-priv fn Follow.conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRefusal> {
+priv fn Follow.conflict(mut f: Follow, d: ms_score.Doc, j: Journal, voices: ms_score.VoiceMap) -> Option<EditRefusal> {
     let src: view ms_score.Score = d.scores[f.from]
     let dst: view ms_score.Score = d.scores[f.to]
     let unchanged = Journal { index: Map.new<u32, u64>() }
     let prior: view Journal = if f.from == f.to { j } else { unchanged }
-    let tied: Map<ms_score.ItemId, i32> = Map.new()
+    let tied: Map<ms_score.ItemId, ms_score.ItemId> = Map.new()
     for t in j.items {
         if t.was && (t.row || t.placed) && src.kind(t.id).is_chord_rest() {
             let .Some(own) = j.division(src, t.id) else { continue }
@@ -397,32 +400,52 @@ priv fn Follow.conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRe
                 if bar.ok() { return .Some(.LinkedPitch { measure: src.measure(bar).no + 1, staff: src.staff_of(t.id) + 1 }) }
             }
             let next = src.note(t.id).pitch
-            if next != pitch && is_tied(dst, x) { tied.insert(x, next) }
+            if next != pitch && is_tied(dst, x) { tied.insert(x, t.id) }
         }
     }
-    prior.incomplete_tie(dst, tied)
+    f.complete_ties(d, voices, j, prior, tied)
 }
 
 priv fn Journal.pitch(j: Journal, s: ms_score.Score, head: ms_score.ItemId) -> i32 {
     if j.original(head) is .Pitch(before) { before.pitch } else { s.note(head).pitch }
 }
 
-/// Only one head of a sustain may have a counterpart. Compare the
-/// proposed pitches of the entire chain, including its unlinked heads.
-/// Leave pre-existing ties between different pitches alone.
-priv fn Journal.incomplete_tie(j: Journal, s: ms_score.Score, changes: Map<ms_score.ItemId, i32>) -> Option<EditRefusal> {
+/// The printed divisions can differ between views. Only extend an edit
+/// to a head without a link when both complete attacks agree. A jump,
+/// a different duration or a second independent link needs a decision.
+priv fn Follow.complete_ties(mut f: Follow, d: ms_score.Doc, voices: ms_score.VoiceMap, j: Journal, prior: Journal,
+                            changes: Map<ms_score.ItemId, ms_score.ItemId>) -> Option<EditRefusal> {
+    let src: view ms_score.Score = d.scores[f.from]
+    let dst: view ms_score.Score = d.scores[f.to]
     let chains = Chains {}
     let seen: Set<ms_score.ItemId> = Set.new()
     for head in changes.keys_view() {
         if seen.contains(head) { continue }
-        let old = j.pitch(s, head)
-        let next = changes.lookup(head) ?? continue
-        for x in chains.all(s, head) {
-            if j.pitch(s, x) != old { continue }
+        let id = changes.lookup(head) ?? continue
+        let .Pitch(before) = j.original(id) else { continue }
+        let next = PitchEdit.of(src.note(id))
+        let chain = chains.all(dst, head)
+        let missing: Vec<ms_score.ItemId> = []
+        for x in chain {
+            if prior.pitch(dst, x) != before.pitch { continue }
             let _ = seen.insert(x)
-            if (changes.lookup(x) ?? s.note(x).pitch) == next { continue }
-            let bar = s.measure_of(head)
-            if bar.ok() { return .Some(.LinkedTie { measure: s.measure(bar).no + 1, staff: s.staff_of(head) + 1 }) }
+            let proposed = if changes.lookup(x) is .Some(other) { src.note(other).pitch } else { dst.note(x).pitch }
+            if proposed != next.pitch { missing.push(x) }
+        }
+        if missing.is_empty() { continue }
+        let own = tied_notes(src, id)
+        let sound = voices.linked_sound(f.from, src, id, own, before.pitch)
+        if sound.is_none() || sound != voices.linked_sound(f.to, dst, head, chain, before.pitch)
+            || own.any({ n => j.pitch(src, n) != before.pitch || src.note(n).pitch != next.pitch })
+            || chain.any({ n => prior.pitch(dst, n) != before.pitch })
+            || missing.any({ n => dst.item(n).link != 0 || dst.note(n).pitch != before.pitch }) {
+            let bar = dst.measure_of(head)
+            if bar.ok() { return .Some(.LinkedTie { measure: dst.measure(bar).no + 1, staff: dst.staff_of(head) + 1 }) }
+            continue
+        }
+        for x in missing {
+            let here = PitchEdit.of(dst.note(x))
+            f.divisions.push((x, next.applied_to(before, here, false)))
         }
     }
     .None
@@ -860,6 +883,7 @@ fn Editor.follow_into(mut e: Editor, mut f: Follow, j: Journal, inserted: [Inser
         }
     }
     for c in turned.items_view() { e.sort_notes(c) }
+    for (x, pitch) in f.divisions { e.put_one_pitch(x, pitch) }
     e.follow_frets(f, j)
     e.follow_looks(f, j)
     e.follow_tuplets(mut f, j)
@@ -1959,8 +1983,9 @@ fn Editor.follow_row(mut e: Editor, f: Follow, change: Touched, x: ms_score.Item
 
 fn Editor.put_row(mut e: Editor, x: ms_score.ItemId, move row: Row) { e.flip(.Row { id: x, row: move row }) }
 
-/// Plays the chords of other scores on the strings and frets that the edited one has for them now. Its tablatures got these from what
-/// changed on a staff linked to them, so they aren't among what the action touched, and parts that aren't open look for none themselves.
+/// Share the chosen fingerings between like staves, including notes
+/// moved aside by a linked tablature after the journal was taken.
+/// Each destination then fits its own tablatures in refresh_marked_notes.
 priv fn Editor.follow_frets(mut e: Editor, f: Follow, j: Journal) {
     if f.to == f.from { return }
     let done: Set<ms_score.ItemId> = Set.new()
