@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: MIT
+namespace ms_sfz
+
+/// The caller supplies all source texts by normalized path relative to
+/// the instrument directory. Includes share definitions and header state.
+pub struct Instrument {
+    pub regions: Vec<Region> = []
+    pub unsupported: Vec<Opcode> = []
+}
+
+pub struct Opcode { pub file: str, pub line: u64, pub header: str, pub name: str, pub value: str }
+pub struct Error { pub file: str, pub line: u64, pub message: str }
+pub struct Region {
+    pub sample: str = ""
+    pub low: u8 = 0
+    pub high: u8 = 127
+    pub root: u8 = 60
+    pub velocity_low: u8 = 0
+    pub velocity_high: u8 = 127
+    pub volume: f64 = 0.0
+    pub release: f64 = 0.001
+}
+
+priv struct Reader {
+    bank: Instrument = Instrument {}
+    defines: Map<str,str> = Map.new()
+    prefix: str = ""
+    header: str = ""
+    defaults: Vec<Region> = []
+    remaining: u64 = 8388608
+    file: str = ""
+    line: u64 = 0
+}
+
+priv fn Reader.problem(r: Reader, message: str) -> Error {
+    Error { file: r.file.clone(), line: r.line, message: message.clone() }
+}
+
+priv fn Reader.finish(mut r: Reader) fails { Error } {
+    if r.header != "region" { return }
+    let zone = r.defaults.pop() ?? fail r.problem("missing region")
+    if zone.sample.is_empty() || zone.low > zone.high || zone.velocity_low > zone.velocity_high {
+        fail r.problem("region needs a sample and ordered key and velocity ranges")
+    }
+    r.bank.regions.push(move zone)
+}
+
+priv fn Reader.begin(mut r: Reader, name: str) fails { Error } {
+    r.finish()?
+    r.header = name.clone()
+    let depth: u64 = match name {
+        "control" => { r.prefix = ""; return }
+        "global" => 0
+        "master" => 1
+        "group" => 2
+        "region" => 3
+        _ => fail r.problem("unsupported header <$name>")
+    }
+    while r.defaults.len() > depth { let _ = r.defaults.pop() ?? fail r.problem("invalid header") }
+    while r.defaults.len() <= depth {
+        let inherited = if r.defaults.is_empty() { Region {} } else { r.defaults[r.defaults.len() - 1].clone() }
+        r.defaults.push(move inherited)
+    }
+}
+
+priv fn midi(value: str, named: bool) -> u8 fails { std.Malformed } {
+    let n = std.num.parse_i64(value) ?? {
+        if !named || value.len() < 2 { fail std.Malformed { at: 0 } }
+        let step: i64 = match value.byte(0) {
+            'C' | 'c' => 0, 'D' | 'd' => 2, 'E' | 'e' => 4, 'F' | 'f' => 5
+            'G' | 'g' => 7, 'A' | 'a' => 9, 'B' | 'b' => 11
+            _ => fail std.Malformed { at: 0 }
+        }
+        let alter: i64 = match value.byte(1) { '#' => 1, 'b' => -1, _ => 0 }
+        let start: u64 = if alter == 0 { 1 } else { 2 }
+        let octave = std.num.parse_i64(value[start..value.len()]) ?? fail std.Malformed { at: 0 }
+        if octave < -1 || octave > 9 { fail std.Malformed { at: 0 } }
+        (octave + 1) * 12 + step + alter
+    }
+    if n < 0 || n > 127 { fail std.Malformed { at: 0 } }
+    n.to_u8()
+}
+
+priv fn relative(path: str) -> str fails { std.Malformed } {
+    let s = std.path.normalize(path.replace("\\", "/"))
+    if s == "." || s.is_empty() || s.starts_with("/") || s == ".." || s.starts_with("../") || s.contains(":") || s.contains("\0") {
+        fail std.Malformed { at: 0 }
+    }
+    s
+}
+
+priv fn set_region(mut zone: Region, name: str, v: str, prefix: str) -> bool fails { std.Malformed } {
+    match name {
+        "sample" => zone.sample = relative("$prefix$v")?
+        "key" => {
+            zone.root = midi(v, true)?
+            zone.low = zone.root
+            zone.high = zone.root
+        }
+        "lokey" => zone.low = midi(v, true)?
+        "hikey" => zone.high = midi(v, true)?
+        "pitch_keycenter" => zone.root = midi(v, true)?
+        "lovel" => zone.velocity_low = midi(v, false)?
+        "hivel" => zone.velocity_high = midi(v, false)?
+        "volume" => {
+            let x = std.num.parse_f64(v) ?? fail std.Malformed { at: 0 }
+            if !(x >= -144.0 && x <= 24.0) { fail std.Malformed { at: 0 } }
+            zone.volume = x
+        }
+        "ampeg_release" => {
+            let x = std.num.parse_f64(v) ?? fail std.Malformed { at: 0 }
+            if !(x >= 0.0 && x <= 100.0) { fail std.Malformed { at: 0 } }
+            zone.release = x
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Reader.op(mut r: Reader, name: str, v: str) fails { Error } {
+    if r.header.is_empty() || v.is_empty() { fail r.problem("missing header or value for $name") }
+    if r.header == "control" {
+        if name == "default_path" {
+            r.prefix = v.replace("\\", "/")
+            if !r.prefix.ends_with("/") { r.prefix.push("/") }
+            return
+        }
+    } else {
+        let i = r.defaults.len() - 1
+        let known = set_region(mut r.defaults[i], name, v, r.prefix) ?? fail r.problem("bad $name value '$v'")
+        if known { return }
+    }
+    r.bank.unsupported.push(Opcode { file: r.file.clone(), line: r.line, header: r.header.clone(), name: name.clone(), value: v.clone() })
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+priv fn ident(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (c >= '0' && c <= '9') }
+priv fn skip(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && space(s.byte(i)) { i += 1 }
+    i
+}
+priv fn word(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && ident(s.byte(i)) { i += 1 }
+    i
+}
+
+// A value, particularly a file name, may contain spaces. Stop only at
+// another assignment or header. Scan bytes, slicing at ASCII boundaries.
+priv fn Reader.assignments(mut r: Reader, s: str) fails { Error } {
+    let i: u64 = 0
+    while i < s.len() {
+        if space(s.byte(i)) { i += 1; continue }
+        if s.byte(i) == '<' {
+            let end = s.find_from(">", i) ?? fail r.problem("unclosed header")
+            r.begin(s[i + 1..end].clone())?
+            i = end + 1
+            continue
+        }
+        let end = word(s, i)
+        let eq = skip(s, end)
+        if end == i || eq == s.len() || s.byte(eq) != '=' { fail r.problem("expected opcode=value") }
+        let start = eq + 1
+        let j = start
+        while j < s.len() && s.byte(j) != '<' {
+            if space(s.byte(j)) {
+                j = skip(s, j)
+                let k = skip(s, word(s, j))
+                if k < s.len() && s.byte(k) == '=' { break }
+            } else { j += 1 }
+        }
+        r.op(s[i..end].clone(), s[start..j].trim())?
+        i = j
+    }
+}
+
+priv fn Reader.expand(mut r: Reader, s: str) -> str fails { Error } {
+    let text = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let at = s.find_from("$$", i) ?? s.len()
+        text.push(s[i..at])
+        if at == s.len() { break }
+        i = word(s, at + 1)
+        let .Some(v) = r.defines.get_view(s[at..i]) else { fail r.problem("undefined variable") }
+        if v.len() > r.remaining { fail r.problem("expanded text too long") }
+        r.remaining -= v.len()
+        text.push(v)
+    }
+    text
+}
+
+priv fn Reader.source(mut r: Reader, file: str, files: Map<str,str>, depth: u64) fails { Error } {
+    if depth > 16 { fail r.problem("too many nested includes") }
+    let .Some(text) = files.get_view(file) else { fail r.problem("missing source $file") }
+    if text.len() >= r.remaining { fail r.problem("expanded text too long") }
+    r.remaining -= text.len() + 1
+    r.file = file.clone()
+    r.line = 0
+    for raw in text.lines() {
+        r.line += 1
+        let line = raw[0..(raw.find("//") ?? raw.len())].trim()
+        if line.starts_with("#define ") || line.starts_with("#define\t") {
+            let at = skip(line, 7)
+            if at >= line.len() || line.byte(at) != '$' { fail r.problem("expected variable name") }
+            let end = word(line, at + 1)
+            if end == at + 1 || end == line.len() || !space(line.byte(end)) { fail r.problem("bad definition") }
+            let value = r.expand(line[end..line.len()].trim())?
+            r.defines.insert(line[at..end].clone(), move value)
+        } else if line.starts_with("#include ") || line.starts_with("#include\t") {
+            let arg = r.expand(line[8..line.len()].trim())?
+            if arg.len() < 3 || !arg.starts_with("\"") || !arg.ends_with("\"") { fail r.problem("expected quoted include") }
+            let name = relative(std.path.join(std.path.parent(file) ?? ".", arg[1..arg.len() - 1].clone())) ?? fail r.problem("bad include path")
+            let saved = r.line
+            r.source(name, files, depth + 1)?
+            r.file = file.clone()
+            r.line = saved
+        } else {
+            let expanded = r.expand(line)?
+            r.assignments(expanded)?
+        }
+    }
+}
+
+pub fn read(file: str, files: Map<str,str>) -> Instrument fails { Error } {
+    let r = Reader {}
+    r.source(file, files, 0)?
+    r.finish()?
+    if r.bank.regions.is_empty() { fail r.problem("no regions") }
+    r.bank
+}
