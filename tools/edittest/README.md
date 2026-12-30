@@ -374,7 +374,13 @@ two to four voices with one to three grace chords before or after the beat.
 The script checks the pitches in playing order on the merged staff after
 save and again after undo and redo. The single-staff Implode contract also
 checks each note by tick and grace position and compares both ends of ties
-and slurs. The `proof-attack PITCH COUNT` command counts MIDI attacks of one
+and slurs. Two voices can share a lyric only when its text, verse, side,
+syllabic state and extension match. The tests in `app/edittest/implode_tests.blood`
+try both voice orders and select either half of the bar or the entire bar.
+They check the final chord of each extension, ties and effective note lengths
+again after MSCZ reopen.
+
+The `proof-attack PITCH COUNT` command counts MIDI attacks of one
 pitch after reopening. Use it on an isolated tied pair to catch a second
 attack. If one staff repeats a measure where another has notes, Implode
 must leave the entire inventory unchanged.
