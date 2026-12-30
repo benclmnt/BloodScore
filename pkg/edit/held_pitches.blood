@@ -8,6 +8,19 @@ struct WrittenPitch {
     origin: ms_score.PitchOrigin
 }
 
+@derive(Copy)
+struct HeadChange {
+    before: PitchEdit
+    after: PitchEdit
+}
+
+/// Written inputs for one source revision. Only existing heads can
+/// supply an original pitch, even in an action that also inserts notes.
+struct PitchChanges {
+    heads: Map<ms_score.ItemId, HeadChange> = Map.new()
+    added: Set<ms_score.ItemId> = Set.new()
+}
+
 struct HeldPitches {
     by_score: Map<u64, Vec<WrittenPitch>> = Map.new()
 }
@@ -32,13 +45,24 @@ priv fn pitch_refusal(d: ms_score.Doc, from: u64, why: ms_score.PitchConflict) -
 /// including the one on a directly linked head, comes from one revision.
 fn HeldPitches.plan(mut p: HeldPitches, j: Journal, d: ms_score.Doc, voices: ms_score.VoiceMap, from: u64, alone: bool) -> Option<EditRefusal> {
     let src: view ms_score.Score = d.scores[from]
-    let original: Map<ms_score.ItemId, i32> = Map.new()
+    let changes = PitchChanges {}
     for t in j.items {
+        if !t.was { let _ = changes.added.insert(t.id); continue }
         let .Pitch(before) = t.original else { continue }
-        if t.was && t.row && src.alive(t.id) { original.insert(t.id, before.pitch) }
+        if t.row && src.alive(t.id) { changes.heads.insert(t.id, HeadChange { before, after: PitchEdit.of(src.note(t.id)) }) }
     }
-    if original.is_empty() { return .None }
-    let revision = d.repitch(voices, from, move original) catch {
+    p.resolve(changes, d, voices, from, alone)
+}
+
+fn HeldPitches.resolve(mut p: HeldPitches, changes: PitchChanges, d: ms_score.Doc, voices: ms_score.VoiceMap, from: u64, alone: bool) -> Option<EditRefusal> {
+    if changes.heads.is_empty() { return .None }
+    let src: view ms_score.Score = d.scores[from]
+    let input: Map<ms_score.ItemId, ms_score.PitchChange> = Map.new()
+    for id in changes.heads.keys_view() {
+        let x = changes.heads.lookup(id) ?? continue
+        input.insert(id, ms_score.PitchChange { before: x.before.pitch, after: x.after.pitch })
+    }
+    let revision = d.repitch(voices, from, move input) catch {
         why => { return .Some(pitch_refusal(d, from, why)) }
     }
     let conflict: Option<EditRefusal> = .None
@@ -49,7 +73,11 @@ fn HeldPitches.plan(mut p: HeldPitches, j: Journal, d: ms_score.Doc, voices: ms_
         for k in 1..s.items.len() {
             if s.items[k].kind != .Note { continue }
             let x = ms_score.ItemId.of(k)
-            if !s.alive(x) || i == from && j.is_new(x) { continue }
+            if !s.alive(x) || i == from && changes.added.contains(x) { continue }
+            if i == from && changes.heads.lookup(x) is .Some(direct) && direct.after != PitchEdit.of(s.note(x)) {
+                written.push(WrittenPitch { head: x, value: direct.after, origin: .Counterpart(x) })
+                continue
+            }
             let change = revision.project(d, i, x) catch {
                 why => {
                     // Prefer a specific pitch or tie error over a general rhythm conflict.
@@ -61,20 +89,26 @@ fn HeldPitches.plan(mut p: HeldPitches, j: Journal, d: ms_score.Doc, voices: ms_
             let (origin, pitch) = change ?? continue
             let id = match origin { .Counterpart(h) | .Division(h) => h }
             if i == from && x == id { continue }
-            let .Pitch(before) = j.original(id) else { continue }
-            let next = PitchEdit { pitch, ..PitchEdit.of(src.note(id)) }
+            let edit = changes.heads.lookup(id) ?? continue
+            let before = edit.before
+            let next = PitchEdit { pitch, ..edit.after }
             let here = PitchEdit.of(s.note(x))
             let like = origin is .Counterpart(_) && src.staff_type(src.staff_of(id), src.tick(id)).group == s.staff_type(s.staff_of(x), s.tick(x)).group
             let value = next.applied_to(before, here, like)
             if value != here { written.push(WrittenPitch { head: x, value, origin }) }
         }
-        if !written.is_empty() { p.by_score.insert(i, move written) }
+        if !written.is_empty() {
+            let unchanged: Map<ms_score.ItemId, HeadChange> = Map.new()
+            let prior: view Map<ms_score.ItemId, HeadChange> = if i == from { changes.heads } else { unchanged }
+            if check_chains(s, prior, written) is .Some(why) { return .Some(why) }
+            p.by_score.insert(i, move written)
+        }
     }
     conflict
 }
 
 /// Jump ties and ties across voices can connect several source notes.
-fn check_chains(s: ms_score.Score, prior: Journal, written: [WrittenPitch]) -> Option<EditRefusal> {
+fn check_chains(s: ms_score.Score, prior: Map<ms_score.ItemId, HeadChange>, written: [WrittenPitch]) -> Option<EditRefusal> {
     let tied: Map<ms_score.ItemId, i32> = Map.new()
     for w in written {
         if w.value.pitch != s.note(w.head).pitch && is_tied(s, w.head) { tied.insert(w.head, w.value.pitch) }
@@ -83,10 +117,11 @@ fn check_chains(s: ms_score.Score, prior: Journal, written: [WrittenPitch]) -> O
     let seen: Set<ms_score.ItemId> = Set.new()
     for head in tied.keys_view() {
         if seen.contains(head) { continue }
-        let before = prior.pitch(s, head)
+        let before = if prior.lookup(head) is .Some(change) { change.before.pitch } else { s.note(head).pitch }
         let next = tied.lookup(head) ?? continue
         for x in chains.all(s, head) {
-            if prior.pitch(s, x) != before { continue }
+            let old = if prior.lookup(x) is .Some(change) { change.before.pitch } else { s.note(x).pitch }
+            if old != before { continue }
             let _ = seen.insert(x)
             if (tied.lookup(x) ?? s.note(x).pitch) == next { continue }
             if s.measure_of(head).ok() { return .Some(incomplete_tie(s, head)) }
@@ -95,7 +130,7 @@ fn check_chains(s: ms_score.Score, prior: Journal, written: [WrittenPitch]) -> O
     .None
 }
 
-fn Editor.project_pitches(mut e: Editor, written: [WrittenPitch]) {
+fn Editor.project_pitches(mut e: Editor, written: Vec<WrittenPitch>) {
     let turned: Set<ms_score.ItemId> = Set.new()
     for w in written {
         let x = w.head
@@ -106,6 +141,64 @@ fn Editor.project_pitches(mut e: Editor, written: [WrittenPitch]) {
             if e.s().note(x).pitch != w.value.pitch { let _ = turned.insert(e.s().parent(x)) }
             e.write_pitch(x, w.value)
         }
+        if !e.doc.is_open(e.view.cur) { e.refresh_kit_head(x) }
     }
     for c in turned.items_view() { e.sort_notes(c) }
+}
+
+/// Apply pitch proposals only after every part and linked staff has
+/// resolved them against the same unchanged music. Undo records the
+/// projected result and is never consulted to discover a proposal.
+fn Editor.apply_steps(mut e: Editor, changes: PitchChanges, by: Step) {
+    if changes.heads.is_empty() { return }
+    let from = e.view.cur
+    let pitches = HeldPitches {}
+    if pitches.resolve(changes, e.doc, e.doc.voice_map(), from, e.alone) is .Some(why) {
+        e.refusal = .Some(why)
+        return
+    }
+    e.projected = true
+    for i in 0..e.doc.scores.len() {
+        let .Some(written) = pitches.by_score.get_view(i) else { continue }
+        let _ = e.turn_to(i)
+        for w in written {
+            if !(by is .Octave) { e.drop_accidental(w.head) }
+        }
+        e.project_pitches(written)
+        if i == from {
+            for w in written { if changes.heads.contains(w.head) { e.spell_for_instrument(w.head) } }
+        }
+        e.settle()
+        e.settle_strings()
+        e.finish_marks()
+    }
+    let _ = e.turn_to(from)
+    e.place_fingers(pitches)
+}
+
+/// Choose the played fret once, after all the strings of simultaneous
+/// notes have been assigned and the tablature has its bend signs.
+priv fn Editor.place_fingers(mut e: Editor, pitches: HeldPitches) {
+    let places = ms_score.PlayedPositions.new()
+    for i in 0..e.doc.scores.len() {
+        let .Some(written) = pitches.by_score.get_view(i) else { continue }
+        let s: view ms_score.Score = e.doc.scores[i]
+        if !s.has_tab() { continue }
+        for w in written {
+            if !places.obtain(s, w.origin, w.head) {
+                e.refusal = .Some(conflicting_pitch(s, w.head))
+                return
+            }
+        }
+    }
+    let from = e.view.cur
+    for i in 0..e.doc.scores.len() {
+        let .Some(written) = pitches.by_score.get_view(i) else { continue }
+        for w in written {
+            let at = places.written(e.doc.scores[i], w.origin, w.head) ?? continue
+            let _ = e.turn_to(i)
+            e.set_finger(w.head, at)
+        }
+    }
+    let _ = e.turn_to(from)
 }

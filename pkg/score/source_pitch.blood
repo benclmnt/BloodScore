@@ -5,7 +5,7 @@ namespace ms_score
 /// supplies the spelling for divisions without their own counterpart.
 pub struct PitchRevision {
     priv from: u64
-    priv original: Map<ItemId, i32>
+    priv changes: Map<ItemId, PitchChange>
     priv sources: NoteSources
     priv anchors: Vec<Vec<Option<HeadAnchor>>>
     priv changed: Map<SourceNote, ItemId> = Map.new()
@@ -27,30 +27,42 @@ pub enum PitchConflict {
     Independent(ItemId)
 }
 
-/// The map contains the original sounding pitches of the heads edited
-/// in this action, including changes of spelling or string alone.
-pub fn Doc.repitch(d: Doc, tracks: VoiceMap, from: u64, move original: Map<ItemId, i32>) -> PitchRevision fails { PitchConflict } {
+/// One proposed pitch per selected division. The input can describe
+/// an edit to a written score or a command planned on the unedited music.
+@derive(Copy)
+pub struct PitchChange {
+    pub before: i32
+    pub after: i32
+}
+
+pub fn Doc.repitch(d: Doc, tracks: VoiceMap, from: u64, move changes: Map<ItemId, PitchChange>) -> PitchRevision fails { PitchConflict } {
+    let original: Map<ItemId, i32> = Map.new()
+    for head in changes.keys_view() {
+        let change = changes.lookup(head) ?? continue
+        original.insert(head, change.before)
+    }
     let scans: Vec<NoteTable> = []
     let sources = d.note_sources(tracks, mut scans, from, original)
     let anchors: Vec<Vec<Option<HeadAnchor>>> = []
     for scan in mut scans { anchors.push(std.mem.take(mut scan.anchors)) }
     // The single source table now owns every attack.
     scans.clear()
-    let r = PitchRevision { from, anchors: move anchors, original: move original, sources: move sources }
+    let r = PitchRevision { from, anchors: move anchors, changes: move changes, sources: move sources }
     let s: view Score = d.scores[from]
-    for head in r.original.keys_view() {
+    for head in r.changes.keys_view() {
         let link = s.item(head).link
-        let pitch = s.note(head).pitch
+        let change = r.changes.lookup(head) ?? continue
+        let pitch = change.after
         // Fitting the old tablature can touch a string while the
         // notation already has the new pitch. Only a change of sound
         // can supply or contradict the pitch for this link.
-        let moved = r.original.lookup(head) != .Some(pitch)
+        let moved = change.before != pitch
         if link != 0 {
             if r.direct.lookup(link) is .Some(first) {
                 if moved {
-                    let other = s.note(first).pitch
-                    if r.original.lookup(first) == .Some(other) { r.direct.insert(link, head) }
-                    else if other != pitch { fail .Disagreement(first) }
+                    let other = r.changes.lookup(first) ?? continue
+                    if other.before == other.after { r.direct.insert(link, head) }
+                    else if other.after != pitch { fail .Disagreement(first) }
                 }
             } else { r.direct.insert(link, head) }
         }
@@ -76,18 +88,20 @@ pub fn PitchRevision.project(r: PitchRevision, d: Doc, score: u64, head: ItemId)
     let link = s.item(head).link
     let here = r.sources.anchor(score, r.anchors[score][s.at(head)])
     if r.direct.lookup(link) is .Some(other) {
-        let before = if score == from { r.original.lookup(head) ?? s.note(head).pitch } else { s.note(head).pitch }
-        if r.original.lookup(other) != .Some(before) { fail .Disagreement(other) }
+        let before = if score == from && r.changes.lookup(head) is .Some(own) { own.before } else { s.note(head).pitch }
+        let change = r.changes.lookup(other) ?? return .None
+        if change.before != before { fail .Disagreement(other) }
         let there = r.sources.anchor(from, r.anchors[from][src.at(other)])
-        if here != there && src.note(other).pitch != before {
+        let wanted = change.after
+        if here != there && wanted != before {
             if s.note(head).tie_back.ok() || s.note(head).tie_for.ok() { fail .Incomplete(score, head) }
             if src.note(other).tie_back.ok() || src.note(other).tie_for.ok() { fail .Incomplete(from, other) }
             fail .Independent(other)
         }
         // Grace heads have no interval in bar time.
-        let pitch = if here is .Some(a) { r.sources.pitch(a.0) } else { src.note(other).pitch }
+        let pitch = if here is .Some(a) { r.sources.pitch(a.0) } else { wanted }
         // An occurrence edited directly has already chosen its spelling.
-        if score == from && r.original.contains(head) && s.note(head).pitch == pitch { return .None }
+        if score == from && r.changes.contains(head) && s.note(head).pitch == pitch { return .None }
         return .Some((.Counterpart(other), pitch))
     }
     let (note, _) = here ?? return .None
@@ -96,4 +110,31 @@ pub fn PitchRevision.project(r: PitchRevision, d: Doc, score: u64, head: ItemId)
     let pitch = r.sources.pitch(note)
     if s.note(head).pitch == pitch { return .None }
     .Some((.Division(other), pitch))
+}
+
+/// A tablature can print the fret where the bend began on a later
+/// note. Its sounding place is the one the instrument fits at that
+/// attack. A different written division has its own choice.
+pub struct PlayedPositions {
+    priv at: Map<ItemId, Finger> = Map.new()
+}
+
+pub fn PlayedPositions.new() -> PlayedPositions { PlayedPositions {} }
+
+pub fn PlayedPositions.obtain(mut places: PlayedPositions, s: Score, origin: PitchOrigin, head: ItemId) -> bool {
+    let .Counterpart(source) = origin else { return true }
+    if !s.held_from(head).ok() || !s.staff_type(s.staff_of(head), s.tick(head)).is_tab() { return true }
+    for f in s.fret_chord(s.parent(head)) {
+        if f.note != head || s.finger(head) == f.at { continue }
+        if places.at.lookup(source) is .Some(earlier) { return earlier == f.at }
+        places.at.insert(source, f.at)
+    }
+    true
+}
+
+pub fn PlayedPositions.written(places: PlayedPositions, s: Score, origin: PitchOrigin, head: ItemId) -> Option<Finger> {
+    let .Counterpart(source) = origin else { return .None }
+    let .Some(at) = places.at.lookup(source) else { return .None }
+    if s.staff_type(s.staff_of(head), s.tick(head)).is_tab() || s.finger(head) == at { return .None }
+    .Some(at)
 }
