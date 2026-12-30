@@ -80,3 +80,145 @@ test "implode preserves each voice's syllables, held notes and tuplet lengths in
         }
     }
 }
+
+priv fn voice_attacks(s: ms_score.Score) -> Vec<(i64, u8)> {
+    let bytes = ms_midi.export_midi(s) ?? return []
+    playback_onsets(ms_midi.decode(bytes) ?? return [])
+}
+
+// Measure the input performance before each operation. On a shared
+// stem explicit events can already suppress a sibling's automatic
+// strokes. Splitting that chord must not silently enable those strokes.
+@derive(Copy)
+priv enum StemEdit { Merge, Separate, Split(i32), RefuseSplit(i32) }
+
+priv fn voice_playback(a: str, b: str, edit: StemEdit) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let split = edit is .Split(_) | .RefuseSplit(_)
+    let plain = merge_half(60)
+    let hi = merge_half(72)
+    let voices = if split {
+        let at = b.find("<Note>") ?? return "missing head"
+        let pair = a.replace("</Chord>", b[at..])
+        "<voice>$pair$plain</voice>"
+    } else { "<voice>$a$plain</voice><voice>$b$hi</voice>" }
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure>$voices</Measure></Staff></Score></museScore>"
+    let e = ms_edit.Editor.new(ms_score.Doc.new(ms_mscx.read_mscx(xml) ?? return "source"))
+    let want = voice_attacks(e.s())
+    if want.len() < (if split { 3 } else { 4 }) { return "missing source attacks $want" }
+    let zero = ms_score.FRACTION_ZERO
+    if split {
+        let chord = ms_edit.cr_at(e.s(), zero, 0)
+        let pitch = match edit { .Split(p) => p, .RefuseSplit(p) => p, _ => return "split target" }
+        let head = for h in ms_edit.notes_of(e.s(), chord) { if e.s().note(h).pitch == pitch { break h } } else { return "missing split pitch" }
+        e.select(head)
+    } else { e.select_all() }
+    let original = saved(e.doc)
+    if !ms_edit.run_edit(mut e, if split { "voice-2" } else { "implode" }) { return "unknown edit" }
+    if e.history_at() == 0 {
+        if !(edit is .RefuseSplit(_)) || e.refusal.is_none() || original.is_empty() || saved(e.doc) != original { return "no edit" }
+        return check_native(e.doc) { d => if voice_attacks(d.scores[0]) == want { "" } else { "changed on refusal" } }
+    }
+    check_history(mut e) { d, edited =>
+        let s: view ms_score.Score = d.scores[0]
+        let got = voice_attacks(s)
+        if got != want {
+            for i in 0..std.num.min(got.len(), want.len()) {
+                if got[i] != want[i] { return "attack $i at tick and pitch ${got[i]} expected ${want[i]}" }
+            }
+            return "MIDI attacks ${got.len()} expected ${want.len()}"
+        }
+        let together = if edited { edit is .Merge } else { split }
+        let first = ms_edit.cr_at(s, zero, 0)
+        if !first.ok() || ms_edit.notes_of(s, first).len() != (if together { 2 } else { 1 }) { return "wrong stem" }
+        ""
+    }
+}
+
+test "implode and voice split preserve each pitch's MIDI attacks independently" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let custom = "<Events><Event><ontime>125</ontime><len>500</len></Event></Events>"
+            let trill = "<Ornament><subtype>ornamentTrill</subtype></Ornament>"
+            let roll = "<Tremolo><subtype>r8</subtype></Tremolo>"
+            let faults: Vec<str> = []
+            for (name, low, high, events) in [("roll", roll.clone(), roll.clone(), custom.clone()),
+                ("ornament", trill.clone(), trill.clone(), custom.clone()), ("held", "", trill.clone(), ""),
+                ("shared", trill.clone(), trill.clone(), ""), ("plain", "", "", custom.clone())] {
+                let c = "<Chord><durationType>half</durationType>"
+                let a = "$c$low<Note>$events<pitch>60</pitch><tpc>14</tpc></Note></Chord>"
+                let b = "$c$high<Note><pitch>72</pitch><tpc>14</tpc></Note></Chord>"
+                for reverse in [false, true] {
+                    for split in [false, true] {
+                        if split && low != high { continue }
+                        let control = high.is_empty() || !split && low == high && events.is_empty()
+                        if !control && std.sys.Env.var("EDITTEST_IMPLODE") != .Some("1") { continue }
+                        let pitch: i32 = if reverse { 72 } else { 60 }
+                        let mixed = !events.is_empty() && !high.is_empty()
+                        let edit: StemEdit = if split { if mixed { .RefuseSplit(pitch) } else { .Split(pitch) } }
+                            else if mixed || low != high { .Separate } else { .Merge }
+                        let why = if reverse { voice_playback(b, a, edit) } else { voice_playback(a, b, edit) }
+                        if !why.is_empty() { faults.push("$name reverse=$reverse split=$split $why") }
+                    }
+                }
+            }
+            let detail = std.text.join(faults, "\n")
+            std.test.assert_eq("voice attacks $detail", detail, "")
+        }
+    }
+}
+
+// Automatic accidentals may disappear on save. Only a written courtesy
+// sign belongs in this inventory. Keep its voice until both signs agree.
+priv fn courtesy_unison(a: ms_score.AccidentalBracket, b: ms_score.AccidentalBracket, automatic: bool) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let voices = ""
+    let plain = merge_half(60)
+    for bracket in [a, b] {
+        let role: i32 = if bracket is .None { 0 } else { 1 }
+        let sign = if role == 0 && !automatic { "" } else {
+            "<Accidental><role>$role</role><subtype>accidentalNatural</subtype><bracket>${bracket.to_int()}</bracket></Accidental>"
+        }
+        voices.push("<voice>${plain.replace("<Note>", "<Note>$sign")}$plain</voice>")
+    }
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff><Measure>$voices</Measure></Staff></Score></museScore>"
+    let e = ms_edit.Editor.new(ms_score.Doc.new(ms_mscx.read_mscx(xml) ?? return "source"))
+    e.select_all()
+    if !ms_edit.run_edit(mut e, "implode") || e.history_at() != 1 { return "no edit" }
+    check_history(mut e) { d, edited =>
+        let s: view ms_score.Score = d.scores[0]
+        for (voice, expected) in [(0u64, a), (1, b)] {
+            let cr = ms_edit.cr_at(s, ms_score.FRACTION_ZERO, voice)
+            let present = cr.ok() && s.kind(cr) is .Chord
+            if voice == 1 && edited && a == b {
+                if present { return "identical signs did not merge" }
+                continue
+            }
+            if !present { return "missing voice $voice" }
+            let sign = s.note(s.top_note(cr)).accidental
+            let user = sign.ok() && s.get_int(sign, .AccidentalRole) == ms_score.AccidentalRole.User.to_int()
+            if expected is .None {
+                if user { return "added courtesy sign in voice $voice" }
+            } else if !user || !(s.accidental_type(sign) is .Natural) || s.get_int(sign, .AccidentalBracket) != expected.to_int() {
+                return "voice $voice lost user natural $expected"
+            }
+        }
+        ""
+    }
+}
+
+test "implode keeps the role and enclosure of a courtesy sign on a unison" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let faults: Vec<str> = []
+            let p = ms_score.AccidentalBracket.Parenthesis
+            for (other, automatic) in [(ms_score.AccidentalBracket.None, false), (.None, true), (.Bracket, false), (.Parenthesis, false)] {
+                if other != p && std.sys.Env.var("EDITTEST_IMPLODE") != .Some("1") { continue }
+                for reverse in [false, true] {
+                    let why = if reverse { courtesy_unison(other, p, automatic) } else { courtesy_unison(p, other, automatic) }
+                    if !why.is_empty() { faults.push("$other auto=$automatic reverse=$reverse $why") }
+                }
+            }
+            let detail = std.text.join(faults, "\n")
+            std.test.assert_eq("unison $detail", detail, "")
+        }
+    }
+}
