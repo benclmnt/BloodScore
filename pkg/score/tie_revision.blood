@@ -83,21 +83,33 @@ priv fn DivisionIndex.collect(mut t: DivisionIndex, d: Doc, scans: [NoteTable], 
 /// vice versa. Preserve a proven identity at each resulting attack.
 /// Independent file groups must never be combined to do so.
 priv fn TieRevision.keep_attack(mut plan: TieRevision, d: Doc, index: DivisionIndex, row: u64, at: Boundary, why: TieConflict) fails { TieConflict } {
+    let heads: Vec<PropertyOwner> = []
+    for (score, track) in index.occurrences[row] {
+        let item = index.starts.lookup((score, track, at)) ?? fail why
+        heads.push(PropertyOwner { score, item })
+    }
+    if !plan.share_attack(d, heads) { fail why }
+}
+
+priv fn TieRevision.share_attack(mut plan: TieRevision, d: Doc, heads: [PropertyOwner]) -> bool {
+    if heads.len() < 2 { return true }
     let link: Option<u32> = .None
     let group = plan.groups.len()
     let missing = false
-    for (i, track) in index.occurrences[row] {
-        let head = index.starts.lookup((i, track, at)) ?? fail why
+    for owner in heads {
+        let i = owner.score
+        let head = owner.item
         let id = d.scores[i].item(head).link
         if id == 0 {
             plan.views[i].ties.push(.Share(head, group))
             missing = true
         } else {
-            if link is .Some(other) && other != id { fail why }
+            if link is .Some(other) && other != id { return false }
             link = .Some(id)
         }
     }
     if missing { plan.groups.push(link) }
+    true
 }
 
 priv fn TieRevision.cut(mut plan: TieRevision, d: Doc, index: DivisionIndex, row: u64, at: Boundary,
@@ -482,7 +494,7 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
             if displaced.include(i, s, scans[i], sources, change, anchors, changed)? { change.room = .Respelled }
         }
     }
-    displaced.check(sources)?
+    displaced.finish(d, sources, mut plan)?
     move plan
 }
 
@@ -491,18 +503,31 @@ pub fn Doc.move_releases(d: Doc, from: u64, requested: [ReleaseRequest]) -> TieR
 /// also protects a shared note following an unlinked, local rest.
 priv struct Displaced {
     views: Map<ItemId, u64> = Map.new()
-    taken: Map<SourceNote, (ItemId, u64)> = Map.new()
+    taken: Map<SourceNote, u64> = Map.new()
+    sounds: Vec<DisplacedSound> = []
 }
 
-priv fn Displaced.check(t: Displaced, sources: NoteSources) fails { ReleaseConflict } {
-    if t.taken.is_empty() { return }
-    let total: Map<SourceNote, u64> = Map.new()
+priv struct DisplacedSound {
+    owner: ItemId
+    attacks: u64 = 0
+    remaining: Vec<PropertyOwner> = []
+    cut: bool = false
+}
+
+priv fn Displaced.finish(t: Displaced, d: Doc, sources: NoteSources, mut plan: TieRevision) fails { ReleaseConflict } {
+    if t.sounds.is_empty() { return }
+    let total = std.Vec.filled(t.sounds.len(), 0u64)
     for id in sources.occurrences() {
-        if t.taken.contains(id) { total.insert(id, (total.lookup(id) ?? 0) + 1) }
+        if t.taken.lookup(id) is .Some(row) { total[row] += 1 }
     }
-    for id in t.taken.keys_view() {
-        let (owner, n) = t.taken.lookup(id) ?? continue
-        if total.lookup(id) != .Some(n) || t.views.lookup(owner) != .Some(n) { fail ReleaseConflict { chord: owner } }
+    for row in 0..t.sounds.len() {
+        let x: view DisplacedSound = t.sounds[row]
+        let why = ReleaseConflict { chord: x.owner }
+        if total[row] != x.attacks || t.views.lookup(x.owner) != .Some(x.attacks) { fail why }
+        if !x.remaining.is_empty() && x.remaining.len() != x.attacks { fail why }
+        // A tie may be the only evidence that the new onset belongs to
+        // the same sound as a single undivided head in another view.
+        if x.cut && !plan.share_attack(d, x.remaining) { fail why }
     }
 }
 
@@ -542,15 +567,34 @@ priv fn Displaced.include(mut t: Displaced, i: u64, s: Score, scan: NoteTable, s
             if link != 0 && !sources.consistent(link, id) { fail why }
             let note = s.note(head)
             if !stays && (!s.is_untouched(head) || s.note_events.contains(head) || note.head != .HeadNormal || note.head_type != .HeadAuto) { fail why }
+            let row = t.taken.lookup(id) ?? {
+                let k = t.sounds.len()
+                t.taken.insert(id, k)
+                t.sounds.push(DisplacedSound { owner })
+                k
+            }
+            if t.sounds[row].owner != owner { fail why }
             if at.is_zero() {
                 if note.tie_back.ok() { fail why }
-                let (other, count) = t.taken.lookup(id) ?? (owner, 0)
-                if other != owner { fail why }
-                t.taken.insert(id, (owner, count + 1))
-            } else if stays || !t.taken.contains(id) { fail why }
-            if !stays && note.tie_for.ok() {
+                t.sounds[row].attacks += 1
+            } else {
+                let previous = s.sustained_from(head) ?? fail why
+                if !space.covered.contains(s.parent(previous)) { fail why }
+            }
+            if stays {
+                t.sounds[row].remaining.push(PropertyOwner { score: i, item: head })
+                if !at.is_zero() { t.sounds[row].cut = true }
+            } else if note.tie_for.ok() {
                 let end = s.spanner(note.tie_for).end
-                if !end.ok() || !space.covered.contains(s.parent(end)) || !s.consecutive_heads(head, end) { fail why }
+                if !end.ok() || !s.consecutive_heads(head, end) || s.adjusted_tie(note.tie_for) { fail why }
+                if !space.covered.contains(s.parent(end)) {
+                    let (next, offset) = sources.anchor(i, scan.anchors[s.at(end)]) ?? fail why
+                    if next != id || offset.is_zero() || changed.contains(s.parent(end)) { fail why }
+                    let group = s.item(end).link
+                    if group != 0 && !sources.consistent(group, id) { fail why }
+                    t.sounds[row].remaining.push(PropertyOwner { score: i, item: end })
+                    t.sounds[row].cut = true
+                }
             }
             head = s.next(head)
         }
