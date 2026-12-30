@@ -4,7 +4,11 @@ namespace ms_midi
 priv fn clip_previous(s: ms_score.Score, mut lines: Vec<Line>, prev: u64, at: u64) {
     if prev == 0 || lines[prev - 1].end < lines[at].start { return }
     let link = s.item(lines[at].id).link
-    if link == 0 || link != s.item(lines[prev - 1].id).link { lines[prev - 1].end = lines[at].start - 1 }
+    if link != 0 && link == s.item(lines[prev - 1].id).link { return }
+    // Pedal spans are half-open. Keep their common boundary until we
+    // know which presses actually sound on each channel and repeat.
+    let gap: i64 = if s.kind(lines[at].id) is .Pedal { 0 } else { 1 }
+    lines[prev - 1].end = lines[at].start - gap
 }
 
 /// Where lines of a kind get in each other's way: a pedal is for the whole instrument, all else is of one voice.
@@ -100,11 +104,13 @@ priv fn mpe_spanners(s: ms_score.Score) -> Vec<TrackPlayback> {
 }
 
 @derive(Copy)
+priv enum PedalSource { Sustain, LetRing, Technique }
+
+@derive(Copy)
 priv struct PedalSpan {
     start: i64 = -1
     end: i64 = -1
-    /// A line, not a playing technique.
-    line: bool = false
+    source: PedalSource = .Technique
 }
 
 priv fn played_lv(s: ms_score.Score, note: ms_score.ItemId) -> bool {
@@ -175,18 +181,63 @@ fn Lane.sostenuto_events(mut lane: Lane, s: ms_score.Score, timeline: ms_score.R
     lane.holds.clear()
 }
 
-/// Where a pedal is let go in `Lane.played`: its start as played and its end as written.
+/// Each release retains its nominal boundary until all staves and
+/// repeat visits have supplied the presses on this channel.
 @derive(Copy)
-priv struct Lift { index: u64, start: i64, end: i64 }
+priv struct Lift { index: u64, start: i64, end: i64, written_end: Option<i64> = .None }
 
-// SpannersMetaParser takes durationFromStartAndTicks for a line, which
-// leaves out the pause at its end, as for a note. Handbells that ring
-// until a damp mark (parsePlayingTechnique) go to the time of the mark.
-fn Lane.lift_before_pauses(mut lane: Lane, s: ms_score.Score, timeline: ms_score.RepeatList) {
+/// A change of pedal has a duration in real time. A single tick often
+/// leaves physical piano models ringing through the next harmony.
+@derive(Copy)
+priv struct Repedal { press: i64, lift_us: i64 = 50000 }
+
+/// Latest whole tick that gives the dampers time to close. Search the
+/// played clock because a tempo step or a jump can fall inside the lift.
+/// Leave at least one tick of the preceding press, even in a short line.
+fn Repedal.release(change: Repedal, tempo: ms_score.TempoMap, timeline: ms_score.RepeatList, first: i64, last: i64) -> i64 {
+    let down = timeline.seconds(tempo, change.press.to_i32())
+    let low = std.num.min(first + 1, last)
+    let high = std.num.min(last, change.press - 1)
+    while low < high {
+        let mid = low + (high - low + 1) / 2
+        let elapsed = down - timeline.seconds(tempo, mid.to_i32())
+        if (elapsed * 1000000.0).round().to_i64() >= change.lift_us { low = mid } else { high = mid - 1 }
+    }
+    low
+}
+
+fn Lane.finish_pedals(mut lane: Lane, s: ms_score.Score, timeline: ms_score.RepeatList) {
     for l in lane.lifts {
-        lane.played[l.index].pause_lead_us = pause_us(s, timeline, l.end.to_i32(), l.start.to_i32()).to_u32()
+        let up = lane.played[l.index]
+        // SoundFont lines end before a pause. A handbell damp mark
+        // instead takes effect at the mark and needs no adjustment.
+        if l.written_end is .Some(end) {
+            up.pause_lead_us = pause_us(s, timeline, end.to_i32(), l.start.to_i32()).to_u32()
+        }
+        if lane.presses.lookup((l.end, up.variant)) is .Some(press) {
+            let change = Repedal { press }
+            if up.pause_lead_us.to_i64() < change.lift_us {
+                let at = change.release(s.tempo, timeline, l.start, up.tick)
+                if at < up.tick { up.tick = at; up.pause_lead_us = 0 }
+            }
+        }
+        lane.played[l.index] = up
     }
     lane.lifts.clear()
+}
+
+// ExportMidi offsets presses and releases separately. Keep those offsets
+// out of the boundary used to find changes of pedal. A zero-length sign
+// only lifts the pedal (#178).
+fn Lane.export_pedal(mut lane: Lane, staff: u64, start: i64, end: i64, limit: i64) {
+    let up = std.num.min(end + 1, limit)
+    if start < end {
+        let down = std.num.min(start + 2, up - 1)
+        lane.presses.insert((start, 0), down)
+        lane.control(staff, down, 64, 127)
+        lane.lifts.push(Lift { index: lane.played.len(), start: down, end })
+    }
+    lane.control(staff, up, 64, 0)
 }
 
 @derive(Copy, Eq, Hash)
@@ -202,7 +253,10 @@ fn Lane.add_pedal(mut lane: Lane, g: Gesture, variant: u8) {
         if tick < 0 { continue }
         let value: u8 = if down { 127 } else { 0 }
         if lane.pedals.insert(PedalChange { tick, variant, value }) {
-            if !down && g.pedal.line { lane.lifts.push(Lift { index: lane.played.len(), start: g.pedal.start, end: tick - g.offset }) }
+            if down && g.pedal.source is .Sustain { lane.presses.insert((tick, variant), tick) }
+            if !down && !(g.pedal.source is .Technique) {
+                lane.lifts.push(Lift { index: lane.played.len(), start: g.pedal.start, end: tick, written_end: .Some(tick - g.offset) })
+            }
             lane.played.push(Played { tick, staff: g.staff, kind: 0xb0, a: 64, b: value, variant })
         }
     }
