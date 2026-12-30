@@ -21,6 +21,11 @@ struct ReceiverKey { channel: u8, key: u8, tuning: u16 }
 @derive(Copy)
 struct KeyOwner { lane: ms_synth.Input, tuning: u16, target: ReceiverKey }
 
+/// The score clock can resolve two attacks in one output frame, and
+/// looping can visit the same score time twice in one audio buffer.
+@derive(Copy, Eq)
+struct Onset { frame: u64, micros: u64 }
+
 /// Packet positions delimit one sounding interval, regardless of how
 /// many inputs share it. A queued end stays here until delivery.
 @derive(Copy)
@@ -28,6 +33,7 @@ struct SoundingKey {
     target: ReceiverKey
     full: bool
     attack: u64
+    onset: Onset
     release: Option<u64> = .None
 }
 
@@ -125,13 +131,24 @@ priv fn Wire.note(mut w: Wire, after: u64, note: SoundingKey, velocity: u8) {
     w.uses(x.channel)
 }
 
-fn Wire.strike(mut w: Wire, after: u64, lane: ms_synth.Input, channel: u8, key: u8, velocity: u8, cents: f32 = 0.0) {
+fn Wire.strike(mut w: Wire, after: u64, lane: ms_synth.Input, channel: u8, key: u8, velocity: u8, cents: f32 = 0.0, micros: u64 = 0) {
     if !w.on { return }
     let tuning = pitch_fraction(cents)
     let target = ReceiverKey { channel, key, tuning: if w.full { tuning } else { 0 } }
+    let onset = Onset { frame: after, micros }
     w.held.push(KeyOwner { lane, tuning, target })
-    for k in w.keys { if k.target == target && k.release.is_none() { return } }
-    let note = SoundingKey { target, full: w.full, attack: w.position() }
+    for i in 0..w.keys.len() {
+        let k = w.keys[i]
+        if k.target != target || k.release.is_some() { continue }
+        // Live input joins a held key. Score unisons share a strike only
+        // on the same frame of this batch: frame offsets restart at zero.
+        if lane is .Live || k.attack >= w.submitted && k.onset == onset { return }
+        // Balance the old Note On before retriggering at the new velocity.
+        // Owners span both intervals, even if the queue is cut between them.
+        w.finish(after, i)
+        break
+    }
+    let note = SoundingKey { target, full: w.full, attack: w.position(), onset }
     w.keys.push(note)
     w.note(after, note, std.num.max(velocity, 1))
 }
@@ -140,6 +157,11 @@ priv fn Wire.end_key(mut w: Wire, after: u64, i: u64) {
     let note = w.keys[i]
     if note.release.is_some() { return }
     for owner in w.held { if owner.target == note.target { return } }
+    w.finish(after, i)
+}
+
+priv fn Wire.finish(mut w: Wire, after: u64, i: u64) {
+    let note = w.keys[i]
     let at = w.position()
     w.keys[i].release = .Some(at)
     w.note(after, note, 0)
@@ -196,7 +218,7 @@ fn Band.tell(mut b: Band, c: Cue, after: u64) {
     if lane.strip < b.sends.len() && !b.sends[lane.strip] && !ends { return }
     let channel = lane.channel()
     match c.kind {
-        .Attack => b.wire.strike(after, .Lane(c.lane), channel, c.key, c.velocity, c.cents)
+        .Attack => b.wire.strike(after, .Lane(c.lane), channel, c.key, c.velocity, c.cents, c.at)
         .Release => {}
         .Pedal => b.wire.put(after, 0xb, channel, 64, c.velocity)
         .Sostenuto => b.wire.put(after, 0xb, channel, 66, c.velocity)
