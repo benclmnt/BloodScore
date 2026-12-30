@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# Linux x86-64 or Git Bash. Use the desktop CI dependencies and an unprivileged
+# Linux x86-64, Git Bash or headless macOS. Use the desktop CI dependencies and an unprivileged
 # disposable environment. The only release source is a local fixture.
 set -euo pipefail
 case $(uname -s) in
+    Darwin) [[ $# == 0 && $(id -u) != 0 ]] || exit 1 ;;
     Linux) [[ $# == 0 && $(uname -m) == x86_64 && $(id -u) != 0 ]] || exit 1 ;;
     MINGW*) [[ $# == 1 && -s $1 ]] || exit 1 ;;
     *) exit 2 ;;
@@ -24,6 +25,14 @@ touch .desktop-rehearsal
 umask 022
 cp "$REFERENCE/src/vtest/scores/accidental-11.mscz" First.mscz
 cp "$REFERENCE/src/vtest/scores/accidental-12.mscz" Second.mscz
+if [[ $(uname -s) == Darwin ]]; then
+    bash "$fixture/instrument.sh" 9
+    cp "$fixture/package_tests.blood" pkg/update/desktop_tests.blood
+    cp "$fixture/mac_tests.blood" app/studio/desktop_tests.blood
+    blood test --frozen pkg/update/desktop_tests.blood -k 'sign the notice rehearsal feed'
+    bash "$fixture/notice.sh"
+    exit
+fi
 if [[ $# == 1 ]]; then
     # Use the same package cache as the Windows developer shell.
     if [[ -z $cache ]]; then unset BLOOD_PKG_CACHE; fi

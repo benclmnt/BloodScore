@@ -105,3 +105,5 @@ for mode in saved restored deferred changed; do
     echo "$mode $expected"
     sleep 2
 done
+
+bash "$fixture/notice.sh"

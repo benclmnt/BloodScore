@@ -108,7 +108,7 @@ On macOS and Linux this rehearsal uses local executables under the same filename
 
 ## Rehearse a Windows Studio restart
 
-In a disposable x64 Windows developer shell with Git Bash, the pinned packages and the reference files from the Windows workflow, run `tools/test-update.sh --desktop`. The opt-in `rehearse-upgrade` workflow runs this in addition to the manual upgrade from 0.1.2. Only the disposable hosted runner registers Open With. Keep the desktop available for all four runs.
+In a disposable x64 Windows developer shell with Git Bash, the pinned packages and the reference files from the Windows workflow, run `tools/test-update.sh --desktop`. The opt-in `rehearse-upgrade` workflow runs this in addition to the manual upgrade from 0.1.2. Only the disposable hosted runner registers Open With. Keep the desktop available for the four restart runs and the notice check.
 
 The process suite tests cancellation after preflight, success, rejection by the candidate and failure of both editors. A helper running from the previous version holds the selector lock, checks both signed installations and probes the candidate programs. It needs the original editor’s explicit shutdown message to proceed. The candidate must verify its own selected version and open the saved session before it can confirm. A failed candidate is reaped before the helper restores the selector and starts the previous editor once. If that fails too, the session record remains.
 
@@ -202,7 +202,7 @@ Run `tools/test-update-desktop.sh` as a regular user in a disposable x86-64 Linu
 
 The temporary build uses the public test seed and two compiled identities. Each installation comes from a complete `tools/app-linux.sh --studio` archive. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
 
-The six runs each use a fresh home. Check the results in order.
+The six restart and shutdown runs and the notice check each use a fresh home. Check the results in order.
 
 | Result | What the rehearsal checks |
 |---|---|
@@ -214,3 +214,9 @@ The six runs each use a fresh home. Check the results in order.
 | `deferred 0.1.10` | After Later and Quit, 0.1.9 is still installed, 0.1.10 is staged and there is no switch journal. With the feed removed and the daily check overdue, Help opens the staged offer without a request. Restart and install reopens both projects in 0.1.10. |
 
 Each run compares the selected installation with its complete reference directory and checks the bytes of both projects. For the two saves it captures the edited file before handoff and compares it again after restart. These test builds must never be published.
+
+## Rehearse a notice without installing
+
+On macOS, run `tools/test-update-desktop.sh` with the pinned packages and reference scores. The headless test uses the Mac settings path under a temporary home, opens two projects and checks that the host has no installation destination. It starts no window. On Linux the desktop rehearsal runs the same sequence with the certified installation under a read-only parent. On Windows the last run uses the flat ZIP before the launchers are added.
+
+Expect `notice 0.1.9`. The driver chooses Later on the first signed offer, checks again from Help, skips 0.1.10 and uses Help to view that release anyway. It captures the browser job before the operating system sees it. The test checks the exact GitHub release link, the saved skip choice and three requests each for the listing, manifest and signature. It rejects any package or inventory request, session record or change to the scores or application files.

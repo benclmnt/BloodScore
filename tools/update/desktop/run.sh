@@ -67,3 +67,5 @@ for mode in saved restored quit installed changed deferred; do
     diff -qr "BloodScore-studio-$expected-x86_64-linux-gnu" "$live"
     "$live/bin/bscore" --version
 done
+
+bash "$(dirname "$0")/notice.sh"
