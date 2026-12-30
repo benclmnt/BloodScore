@@ -15,6 +15,7 @@ case $(uname -s) in
         pin=$(cat "$root/out/tested-launcher/launcher.sha256")
         [[ $pin =~ ^[0-9a-f]{64}$ ]] || exit 1
         echo "$pin  launcher.exe" | sha256sum -c -
+        cp "$root/out/$archive.fixture" "$version.zip.fixture"
         cp "$root/out/$archive" "$version.zip"
         pwsh -NoProfile -File "$root/tools/update/expand-windows.ps1" "$version.zip" "$version"
         ;;
@@ -27,7 +28,7 @@ case $(uname -s) in
     *) exit 2 ;;
 esac
 cp "$root/tools/update/desktop/tar.blood" update/desktop_tar.blood
-cp "$root/tools/update/desktop/zip.blood" update/desktop_zip.blood
+cp "$root/tools/update/desktop/zip.blood" update/desktop_zip_tests.blood
 cp "$root/tools/update/desktop/manual_tests.blood" update/
 blood test --frozen update/manual_tests.blood --timeout 300
 digest=$(sha256sum "sealed/$archive" | cut -d' ' -f1)

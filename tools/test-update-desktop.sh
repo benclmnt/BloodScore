@@ -36,8 +36,7 @@ touch .desktop-rehearsal
 umask 022
 if [[ $(uname -s) == MINGW* && -z $cache ]]; then unset BLOOD_PKG_CACHE; fi
 if [[ $package == true ]]; then
-    bash "$fixture/instrument.sh" package
-    pwsh -NoProfile -File tools/app-windows.ps1 -Reference "$REFERENCE" -Out "$ROOT/out/BloodScore-windows-x64.zip"
+    bash "$fixture/build-windows.sh" package "$ROOT/out/BloodScore-windows-x64.zip"
     exit
 fi
 if [[ -n $target ]]; then

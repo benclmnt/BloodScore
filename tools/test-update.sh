@@ -115,6 +115,7 @@ if [[ $status != 2 || -e app/studio/drive.blood || -e pkg/update/transport.blood
     exit 1
 fi
 cp "$root/tools/update/launch.blood" update/launch_tests.blood
+cp "$root/tools/update/desktop/zip.blood" update/desktop_zip_tests.blood
 # Only the test workspace gets this entry point and fixture key. The
 # external helper comes from the old build. The candidate has its own
 # compiled version and must load the matching resource from its new home.
