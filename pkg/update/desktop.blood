@@ -32,14 +32,22 @@ priv fn Client.helper_home(c: Client, path: str, name: str) -> LinuxHome fails {
 
 /// A ready offer pins the signed release and the installed tree across
 /// the save prompts. A later acceptance cannot authorize a different swap.
+enum Staged {
+    Tarball { home: LinuxHome, os: Version, release: Accepted }
+    Launchers { home: WindowsHome, candidate: Installed }
+}
+
 pub struct Ready {
-    home: LinuxHome
-    os: Version
-    release: Accepted
+    target: Staged
     previous: Tree
 }
 
-pub fn Ready.number(r: Ready) -> str { r.release.version.text() }
+pub fn Ready.number(r: Ready) -> str {
+    match r.target {
+        .Tarball { release, .. } => release.version.text()
+        .Launchers { candidate, .. } => candidate.version.text()
+    }
+}
 
 pub fn Client.staged(c: Client, system: str) -> Option<Ready>
     needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
@@ -54,7 +62,7 @@ fn LinuxHome.staged(h: LinuxHome, system: str) -> Option<Ready>
     let .Some(release) = h.feed.cached()? else { fail .Replay }
     let previous = h.eligible(release, os)?
     if read_record(std.path.join(state, "ready"))? != ready(previous, release.accepted.digest) { fail .Replay }
-    .Some(Ready { home: h.clone(), os, release: release.accepted, previous })
+    .Some(Ready { target: .Tarball { home: h.clone(), os, release: release.accepted }, previous })
 }
 
 pub fn Ready.prepare(r: Ready, editor: Running, scores: u64) -> Waiting
@@ -63,14 +71,28 @@ pub fn Ready.prepare(r: Ready, editor: Running, scores: u64) -> Waiting
     let bytes = std.sys.Random.bytes(32)?
     let nonce = [0u8; 32]
     for i in 0..32 { nonce[i] = bytes[i] }
-    let request = r.home.handoff(r.os, nonce, .Some(r.release))?
+    let args: Vec<str> = [INSTALL]
+    let request = match r.target {
+        .Tarball { home, os, release } => {
+            args.push(home.folder.name.clone())
+            home.handoff(os, nonce, .Some(release))?
+        }
+        .Launchers { home, candidate } => home.handoff(candidate, nonce)?
+    }
     if request.transaction.previous != r.previous { fail .BadSelection }
-    request.start(editor, scores, [INSTALL, r.home.folder.name.clone()])?
+    request.start(editor, scores, move args)?
 }
 
-priv fn probes(staged: str) -> bool needs { std.sys.Process } {
+fn Storage.entry(storage: Storage, live: str, p: Program) -> str {
+    match storage {
+        .Tarball(_) => p.path(live)
+        .Launchers => std.path.join(live, p.windows_name())
+    }
+}
+
+fn Storage.probes(storage: Storage, staged: str) -> bool needs { std.sys.Process } {
     for p in [Program.Cli, .Studio] {
-        let cmd = std.sys.command(p.path(staged))
+        let cmd = std.sys.command(storage.entry(staged, p))
         std.sys.in_dir(mut cmd, staged)
         cmd.args = [if p is .Cli { "--version" } else { PROBE }]
         cmd.timeout_ns = 30000000000
@@ -84,15 +106,18 @@ pub fn Client.install(c: Client, name: str, system: str) -> std.sys.IoChild
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc }
     fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
     let h = c.helper_home(executable()?, name)?
-    let child = h.cutover(tag_version("v$system")?, 30000000000, probes) { choice =>
-        [if choice is .Candidate { TRIAL } else { RESTORE }]
-    }?
+    let storage = Storage.Tarball(h.folder.clone())
+    let child = h.cutover(tag_version("v$system")?, 30000000000, { path => storage.probes(path) }, launch_args)?
     let .Some(app) = move child else { fail .BadSelection }
     move app
 }
 
+fn launch_args(choice: Choice) -> Vec<str> { [if choice is .Candidate { TRIAL } else { RESTORE }] }
+
+enum LaunchHome { Tarball(LinuxHome), Launchers(WindowsHome) }
+
 pub struct Launch {
-    home: LinuxHome
+    home: LaunchHome
     trial: Trial
     choice: Choice
 }
@@ -102,17 +127,30 @@ pub fn Launch.rolled_back(l: Launch) -> bool { l.choice == .Previous }
 
 pub fn Client.launch(c: Client, mode: str) -> Launch
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
+    let home: LaunchHome = if std.os.target() is .Windows { .Launchers(c.windows_home()?) }
+        else { .Tarball(c.installation(executable()?, .Studio)?) }
+    home.launch(mode)?
+}
+
+fn LaunchHome.launch(home: LaunchHome, mode: str) -> Launch
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
     let choice: Choice = if mode == TRIAL { .Candidate } else if mode == RESTORE { .Previous } else { fail .BadSelection }
-    let h = c.installation(executable()?, .Studio)?
-    let trial = h.trial(trial_nonce()?, choice)?
+    let nonce = read_token()?
+    let trial = match home {
+        .Tarball(h) => h.trial(nonce, choice)?
+        .Launchers(h) => h.restart()?.trial(h.image.version, nonce, choice)?
+    }
     Milestone.Installed.report()?
-    Launch { home: h, trial, choice }
+    Launch { home: home.clone(), trial, choice }
 }
 
 pub fn Launch.confirm(l: Launch) -> Running
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, std.os.Errno, Problem, Rejection } {
     Milestone.Window.report()?
-    l.home.await_commit(l.trial.receipt)?
+    match l.home {
+        .Tarball(h) => h.await_commit(l.trial.receipt)?
+        .Launchers(h) => h.await_commit(l.trial.receipt)?
+    }
 }
 
 test "a Linux helper can address only its own sibling installation" {
