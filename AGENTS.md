@@ -76,6 +76,7 @@ any score, Beethoven 9/IV included, open in well under half a second.
   data-oriented layout: flat `Vec`s indexed by small IDs, struct-of-arrays for hot fields, no per-element heap allocations
   on hot paths, reused buffers and upfront capacity allocation. Do less work: relayout only what an edit touches and paint
   visible pages first.
+- **Derive, don't cache (user).** Compute derived data fresh from its one source when it is needed (a voice's dynamics curve from the marks, at playback or export). Don't keep a cache that edits must invalidate: stale derived state is the same bug as a second copy. Add one only when a profile shows the fresh derivation is too slow, and say so in the commit.
 - **Portable vectors.** Use SIMD only through `std.simd`'s portable types; no platform intrinsics.
 - **Blood only.** Use only Blood's std and first-party packages; no third-party packages or C libraries.
 - **Deterministic.** Identical input must produce identical bytes on every run and thread count. Pass time and randomness
