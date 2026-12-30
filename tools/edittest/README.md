@@ -271,6 +271,13 @@ and after MSCZ reopen. The second verse starts with an opening quote.
 The ordinary run covers unquoted words, styled two-digit numbers,
 nonbreaking spaces and a hidden verse above and below the staff.
 
+Run `EDITTEST_OPEN_STRINGS=1 blood test --frozen --dev app/edittest/open_strings_tests.blood`
+to compare the sounding open strings of linked guitars with the
+standard tuning and playable range. Raise the B string to C and
+check both staves against the requested fret, displayed pitch and
+playback key, including when the notation keeps the original pitch.
+Repeat each comparison after MSCZ reopen.
+
 With `--about hairpin`, compare both MEI endpoints with the input beats
 before and after export. `case proof-hairpin 31` uses a text line with
 XML IDs from beat 1.5 of 4/4 to beat 4.5 of 6/8. The low five bits choose
