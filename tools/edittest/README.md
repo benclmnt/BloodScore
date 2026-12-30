@@ -639,6 +639,11 @@ bars, the final bar of a group and the voice carrying the sign. Even
 when all the repeated bars are silent, each saved bar must still belong
 to the same group and refer to the same source.
 
+For capos the driver also selects one linked staff at a time, starting
+in the bar of a change and in the following bar. It checks the fret,
+transposition mode and set of free strings at entry and at every change
+in either score, even through rests.
+
 Before reopening a cut, the driver counts forward and backward
 connectors for each line type in the score XML. BloodScore can recover
 a missing end that makes MuseScore drop the entire line.
