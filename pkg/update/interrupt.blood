@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MIT
+namespace update
+
+/// One serial stream of requests. Only the window advances the lower
+/// bound. The channel coalesces wakes, never decisions, so an old wake
+/// cannot interrupt a later attempt or be mistaken for a new one.
+pub struct Requests {
+    first: std.sync.Atomic<u64>
+    changed: std.sync.Channel<bool>
+}
+
+pub fn Requests.new() -> Requests {
+    Requests { first: std.sync.Atomic.new(0u64), changed: std.sync.Channel.new(1) }
+}
+
+pub fn Requests.release(move r: Requests) { std.sync.Channel.release(move r.changed) }
+
+pub fn Requests.stopped(r: Requests, id: u64) -> bool { id < r.first.load(.Acquire) }
+
+pub fn Requests.interrupt_before(r: Requests, id: u64) {
+    if id <= r.first.load(.Relaxed) { return }
+    r.first.store(id, .Release)
+    let _ = r.changed.try_send(true)
+}
+
+/// Give each GET its own cancellation scope. Cancelling a socket wait
+/// must leave the caller able to close files, report and run the next
+/// request. Check both edges for transports that finish concurrently.
+pub layer Interruptible(requests: Requests, id: u64): ReleaseTransport needs { ReleaseTransport, std.tasks.Tasks } {
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<ByteRange>) -> Response fails { Unavailable } {
+        if requests.stopped(id) { fail .Offline }
+        let result: Result<Response, Unavailable> = scope {
+            let token = std.tasks.scope_token()
+            let watcher = fork {
+                while !requests.stopped(id) && (requests.changed.recv() ?? false) {}
+                if requests.stopped(id) { token.cancel() }
+            }
+            let reply: Result<Response, Unavailable> = try ReleaseTransport.get(url, accept, agent, limit, span)
+            token.cancel()
+            watcher.join_ok()
+            move reply
+        }
+        if requests.stopped(id) { fail .Offline }
+        match move result {
+            .Ok(reply) => move reply
+            .Err(e) => fail e
+        }
+    }
+}

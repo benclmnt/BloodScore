@@ -6,7 +6,7 @@ namespace update
 priv const PATH: str = "/repos/benclmnt/BloodScore/releases"
 priv const HOP: str = "https://release-assets.githubusercontent.com/item?test=1"
 
-priv layer Server: http.Exchange {
+priv layer Server(requests: Requests, cancelled: std.sync.WaitFlag): http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "$PATH/latest", 1)?
         b.add(.Get, "$PATH/assets/42", 2)?
@@ -14,6 +14,7 @@ priv layer Server: http.Exchange {
         b.add(.Get, "/item", 4)?
         b.add(.Get, "$PATH/assets/47", 5)?
         b.add(.Get, "$PATH/assets/48", 6)?
+        b.add(.Get, "$PATH/assets/49", 7)?
     }
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let accept = if req.route_id() == 1 { "application/vnd.github+json" } else { "application/octet-stream" }
@@ -34,13 +35,20 @@ priv layer Server: http.Exchange {
             4 if req.header("range").is_none() => http.Response.text(200, data)
             5 if req.header("range") == .Some("bytes=2-3") => http.Response.text(302, "").with_header("Location", HOP)
             6 if req.header("range").is_none() => http.Response.text(200, "list")
+            7 => {
+                // Interrupt only after receiving a complete HTTPS request.
+                // No response until the client reports native cancellation.
+                requests.interrupt_before(2)
+                assert cancelled.wait_timeout(3000000000)
+                http.Response.text(200, "late")
+            }
             _ => http.Response.text(404, "")
         }
         .Reply(response)
     }
 }
 
-priv layer Loopback(port: u16): ReleaseTransport needs { http.Client } {
+priv layer Loopback(port: u16, cancelled: std.sync.WaitFlag): ReleaseTransport needs { http.Client } {
     fn get(url: str, accept: str, agent: str, limit: u64, span: Option<ByteRange>) -> Response fails { Unavailable } {
         let path = if url == HOP { "/item?test=1" } else {
             let prefix = "https://api.github.com"
@@ -53,7 +61,10 @@ priv layer Loopback(port: u16): ReleaseTransport needs { http.Client } {
         let headers = req.with_header("Accept", accept) ?? fail .InvalidResponse
         let ready = headers.with_header("User-Agent", agent) ?? fail .InvalidResponse
         if span is .Some(r) { ready = ready.with_header("Range", r.header()) ?? fail .InvalidResponse }
-        let reply = http.Client.execute(ready) ?? fail .Offline
+        let reply = http.Client.execute(ready) catch { err => {
+            if err is http.ClientError.Request { kind: http.RequestError.Cancelled, .. } { cancelled.notify_all() }
+            fail .Offline
+        } }
         match reply.status {
             200 => .Body(reply.body)
             206 => {
@@ -88,8 +99,14 @@ priv fn resume(found: Found) -> bool needs { std.sys.Fs, ReleaseTransport }
     }
 }
 
-priv fn exercise(port: u16, feed: Feed) -> Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio } {
-    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }), Loopback(port) } {
+priv fn exercise(port: u16, feed: Feed, requests: Requests, cancelled: std.sync.WaitFlag, stall: bool = false) -> Outcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_private_ips: true }), Loopback(port, cancelled),
+        Interruptible(requests, if stall { 1 } else { 2 }) } {
+        if stall {
+            let archive = Request { id: 49, size: 4 }
+            let result: Result<Vec<u8>, Unavailable> = try archive.fetch()
+            return if result is .Err(.Offline) && cancelled.is_set() { .ConnectionFailed } else { .Unexpected }
+        }
         let result = feed.check(Version { major: 0, minor: 1, patch: 9 }) catch {
             Unavailable.Offline => return .ConnectionFailed
             Rejection.Signature => return .WrongKey
@@ -102,7 +119,7 @@ priv fn exercise(port: u16, feed: Feed) -> Outcome needs { std.sys.Net, std.sys.
     }
 }
 
-test "a loopback HTTPS release serves the same signed offer across a redirect" {
+test "a loopback HTTPS release interrupts a stalled GET then serves a signed offer across a redirect" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio,
         std.sys.TlsRoots.Test, std.tasks.PoolTasks, http.WorkerLane.None, http.PipeLane.None } {
         let dir = std.r#test.TempDir.with_prefix("loopback")?
@@ -125,21 +142,34 @@ test "a loopback HTTPS release serves the same signed offer across a redirect" {
         defer handle.release()
         let port = handle.port()
         std.sys.TlsRoots.Test.set_der([ca])
+        let requests = Requests.new()
+        defer requests.release()
+        let cancelled = std.sync.WaitFlag.new()
+        defer cancelled.close()
         let ok = scope {
             let client = fork {
-                let untrusted = provide { std.sys.TlsRoots.Empty } { exercise(port, feed) }
+                let stalled = exercise(port, feed, requests, cancelled, true)
+                let untrusted = provide { std.sys.TlsRoots.Empty } { exercise(port, feed, requests, cancelled) }
                 let wrong = Feed { directory: feed.directory.clone(), key: std.crypto.ed25519_public([92u8; 32]) }
-                let mismatch = exercise(port, wrong)
+                let mismatch = exercise(port, wrong, requests, cancelled)
                 let untouched = !(std.sys.Fs.exists(feed.path()) ?? true)
-                let valid = exercise(port, feed)
+                let valid = exercise(port, feed, requests, cancelled)
                 handle.shutdown()
-                untrusted == .ConnectionFailed && mismatch == .WrongKey && untouched && valid == .Verified
+                stalled == .ConnectionFailed && untrusted == .ConnectionFailed && mismatch == .WrongKey && untouched && valid == .Verified
             }
-            let served: Option<()> = provide { Server, http.Ticker.None, http.SseHub.None } { try srv.run_tls(move config) }
+            let served = serve(move srv, move config, requests, cancelled)
             let result = std.tasks.Task.join<bool, std.tasks.NoError>(move client)
-            served.is_some() && result is .Ok(true)
+            served && result is .Ok(true)
         }
         assert ok
         assert feed.cached()? is .Some(r) && r.changes == example().changes
+    }
+}
+
+priv fn serve(move srv: http.BoundServer, move config: tls.TlsServer, requests: Requests, cancelled: std.sync.WaitFlag) -> bool
+    needs { http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    provide { Server(requests, cancelled), http.Ticker.None, http.SseHub.None } {
+        let served: Option<()> = try srv.run_tls(move config)
+        served.is_some()
     }
 }

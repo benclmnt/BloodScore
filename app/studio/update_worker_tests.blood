@@ -122,7 +122,7 @@ test "Studio stages the signed Windows or Linux package and reopens the offer of
 }
 
 test "Studio update worker keeps the first choice on shutdown without starting a queued request" {
-    provide { std.sys.Host, std.os.Libc, WakeHost } {
+    provide { std.sys.Host, std.os.Libc, WakeHost, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("quit-worker")?
         defer dir.close_quiet()
         let client = update.Client.new(dir.path(), std.crypto.ed25519_public([51u8; 32]), bscore.VERSION)?
@@ -168,7 +168,7 @@ priv layer QuitDuring(pipe: UpdatePipe, suffix: str): update.ReleaseTransport ne
 }
 
 priv fn UpdatePipe.quit_during(p: UpdatePipe, client: update.Client, suffix: str, log: std.sync.Channel<str>) -> u64
-    needs { std.sys.Fs, std.os.Libc, WakeHost } {
+    needs { std.sys.Fs, std.os.Libc, WakeHost, std.tasks.Tasks } {
     let wakes = 0u64
     provide { update.Recorded(log), QuitDuring(p, suffix) } {
         p.serve(client.clone(), .None) { wakes += 1 }
@@ -177,7 +177,7 @@ priv fn UpdatePipe.quit_during(p: UpdatePipe, client: update.Client, suffix: str
 }
 
 test "Studio stops discovery at the response in flight when the window quits" {
-    provide { std.sys.Host, std.os.Libc, WakeHost } {
+    provide { std.sys.Host, std.os.Libc, WakeHost, std.tasks.PoolTasks } {
         let suffixes = ["/latest", "/42", "?signature=test", "/41"]
         for i in 0..suffixes.len() {
             let dir = std.r#test.TempDir.with_prefix("quit-reply")?
@@ -270,6 +270,99 @@ test "Studio stops discovery on playback, dismissal and daily opt-out before a d
                 assert Result.ok(log.try_recv()).is_none()
                 assert !std.sys.Fs.exists(std.path.join(dir.path(), "accepted-v1"))?
                 assert client.settings()?.daily == .Some(false) && client.settings()?.last.is_none()
+            }
+        }
+    }
+}
+
+/// A stalled socket can only return when its task scope is cancelled.
+/// Bound the wait so a missed interruption fails the test without hanging.
+priv layer Stalled(arrived: std.sync.WaitFlag, interrupted: std.sync.Atomic<bool>): update.ReleaseTransport {
+    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<update.ByteRange>) -> update.Response fails { update.Unavailable } {
+        let flag = std.sync.WaitFlag.new()
+        defer flag.close()
+        arrived.notify_all()
+        let _ = flag.wait_cancel(.Some(2000000000))
+        interrupted.store(std.tasks.scope_cancelled(), .Relaxed)
+        fail .Offline
+    }
+}
+
+priv fn UpdatePipe.stall(p: UpdatePipe, client: update.Client, arrived: std.sync.WaitFlag, interrupted: std.sync.Atomic<bool>)
+    needs { std.sys.Fs, std.os.Libc, WakeHost, std.tasks.Tasks } {
+    provide { Stalled(arrived, interrupted) } { p.serve(client.clone(), .None) {} }
+}
+
+test "Studio interrupts a stalled GET before joining the worker" {
+    provide { std.sys.Host, std.os.Libc, WakeHost, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("stalled-check")?
+        defer dir.close_quiet()
+        let client = update.Client.new(dir.path(), std.crypto.ed25519_public([51u8; 32]), "0.1.9")?
+        let s = App {}
+        s.update_reply(client.settings()?, .Quiet)
+        s.on(.Updates { msg: .Confirm })
+        let pipe = UpdatePipe.new()
+        defer pipe.release()
+        let pump = UpdatePump {}
+        let arrived = std.sync.WaitFlag.new()
+        defer arrived.close()
+        let interrupted = std.sync.Atomic.new(false)
+        scope {
+            let worker = fork { pipe.stall(client, arrived, interrupted) }
+            let _ = pump.step(mut s, pipe, 7)
+            assert arrived.wait_timeout(5000000000)
+            pipe.stop()
+            worker.join_ok()
+        }
+        assert interrupted.load(.Relaxed)
+        assert client.settings()?.daily == .Some(true) && client.settings()?.last.is_none()
+    }
+}
+
+test "Studio interrupts a stalled download and distinguishes a pause from Cancel" {
+    provide { std.sys.Host, std.os.Libc, WakeHost, std.tasks.PoolTasks } {
+        for cancel in [true, false] {
+            let dir = std.r#test.TempDir.with_prefix("stalled-package")?
+            defer dir.close_quiet()
+            let probe = update.StudioProbe.windows(dir.path())?
+            let client = probe.client()
+            let _ = client.send(.Preference(true))?
+            let (.Start(check), _) = client.poll(.Idle, 1)? else { assert false; return }
+            let log: std.sync.Channel<str> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move log)
+            let report = provide { update.ProbeRelease(probe, log) } { check.run() }
+            let news = client.finish(report.for_editor(probe.destination()), 2)?
+            let s = App {}
+            s.update_reply(client.settings()?, move news)
+            s.on(.Updates { msg: .Details })
+            s.on(.Updates { msg: .Install(1) })
+            let pipe = UpdatePipe.new()
+            defer pipe.release()
+            let pump = UpdatePump {}
+            let arrived = std.sync.WaitFlag.new()
+            defer arrived.close()
+            let interrupted = std.sync.Atomic.new(false)
+            scope {
+                let worker = fork { pipe.stall(client, arrived, interrupted) }
+                let _ = pump.step(mut s, pipe, 7)
+                assert arrived.wait_timeout(5000000000)
+                if cancel {
+                    s.on(.Updates { msg: .Details })
+                    s.on(.Updates { msg: .CancelDownload })
+                } else { s.play.playing = true }
+                let _ = pump.step(mut s, pipe, 8)
+                // Stop after the request, without also cancelling it via quit.
+                let _ = pipe.orders.send(.Stop)
+                worker.join_ok()
+            }
+            assert interrupted.load(.Relaxed) && probe.offline()?.is_none()
+            s.play.playing = false
+            let _ = pump.step(mut s, pipe, 9)
+            if cancel {
+                assert s.updates is .Some(u) && u.state is .News(.Quiet) && !u.open()
+            } else {
+                assert s.updates is .Some(u) && u.state is .Download(d) && d.step is .Running(2)
+                assert pipe.gauge.direction() is .Continue && !pipe.transfers.stopped(2)
             }
         }
     }

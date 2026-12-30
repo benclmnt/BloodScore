@@ -13,16 +13,11 @@ cp "$fixture/drive.blood" app/studio/
 cp "$fixture/release.blood" pkg/update/
 tools/version.sh "0.1.$1"
 sed "s/^pub fn distribution().*/pub fn distribution() -> Option<Distribution> { .Some(Distribution { installed: Version { major: 0, minor: 1, patch: $1 }, key: std.crypto.ed25519_public([17u8; 32]) }) }/" "$src/pkg/update/use.blood" >pkg/update/use.blood
-sed -e 's/provide { Disconnected }/provide { update.Fixture(closed) }/' \
-    -e 's/serve(h: UpdateHost, pipe: UpdatePipe) needs { /serve(h: UpdateHost, pipe: UpdatePipe, closed: std.sync.Channel<bool>) needs { std.sys.Env, /' \
+sed -e 's/provide { Disconnected }/provide { update.Fixture }/' \
+    -e 's/serve(h: UpdateHost, pipe: UpdatePipe) needs { /serve(h: UpdateHost, pipe: UpdatePipe) needs { std.sys.Env, /' \
     "$src/app/studio/update_worker.blood" >app/studio/update_worker.blood
-sed -e '/let updater = fork/i\
-            let closed: std.sync.Channel<bool> = std.sync.Channel.new(0)\
-            defer std.sync.Channel.release(move closed)
-'   -e 's/{ h.serve(pipe) }/{ provide { std.sys.Env.Snapshot } { h.serve(pipe, closed) } }/' \
-    -e '/pipe.stop()/a\
-            let _ = closed.send(true)
-'   -e '/let restored = g.app.restore_startup/i\
+sed -e 's/{ h.serve(pipe) }/{ provide { std.sys.Env.Snapshot } { h.serve(pipe) } }/' \
+    -e '/let restored = g.app.restore_startup/i\
         if !launch.rolled_back() \&\& std.sys.Env.var("SCENARIO") == .Some("changed") \&\& !change_project() { return 1 }
 '   -e '/if !life.accept(launch)/i\
         if !g.app.prompts.is_empty() { return 1 }\

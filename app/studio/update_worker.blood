@@ -25,24 +25,29 @@ struct UpdatePipe {
     orders: std.sync.Channel<UpdateOrder>
     events: std.sync.Channel<UpdateEvent>
     gauge: DownloadGauge
-    interrupted: std.sync.Atomic<u64>
+    discovery: update.Requests
+    transfers: update.Requests
     closed: std.sync.Atomic<bool>
 }
 
 fn UpdatePipe.new() -> UpdatePipe {
     UpdatePipe {
         orders: std.sync.Channel.new(0), events: std.sync.Channel.new(0)
-        , gauge: DownloadGauge.new(), interrupted: std.sync.Atomic.new(0u64), closed: std.sync.Atomic.new(false)
+        , gauge: DownloadGauge.new(), discovery: update.Requests.new(), transfers: update.Requests.new(), closed: std.sync.Atomic.new(false)
     }
 }
 
 fn UpdatePipe.stop(p: UpdatePipe) {
     p.closed.store(true, .Relaxed)
     p.gauge.pause.store(true, .Relaxed)
+    p.discovery.interrupt_before(std.u64.MAX)
+    p.transfers.interrupt_before(std.u64.MAX)
     let _ = p.orders.send(.Stop)
 }
 
 fn UpdatePipe.release(move p: UpdatePipe) {
+    p.discovery.release()
+    p.transfers.release()
     std.sync.Channel.release(move p.orders)
     std.sync.Channel.release(move p.events)
 }
@@ -58,31 +63,6 @@ priv fn CheckTurn.resolve(move turn: CheckTurn, mut client: update.Client) -> (U
     (.Display { revision: turn.revision, settings: client.settings()?, news: move news }, move action)
 }
 
-/// A busy interval invalidates the whole check, even when playback
-/// ends before the response returns. Transfers have separate controls
-/// because an accepted download itself makes discovery busy.
-@derive(Copy)
-priv enum RequestOwner { Discovery(u64), Transfer }
-
-priv fn RequestOwner.stopped(owner: RequestOwner, p: UpdatePipe) -> bool {
-    if p.closed.load(.Relaxed) { return true }
-    match owner {
-        .Discovery(revision) => revision < p.interrupted.load(.Relaxed)
-        .Transfer => !(p.gauge.direction() is .Continue)
-    }
-}
-
-/// Guard both sides of every GET, including redirects and retries.
-/// A live transport must also interrupt its own in-flight I/O.
-priv layer WindowRequests(pipe: UpdatePipe, owner: RequestOwner): update.ReleaseTransport needs { update.ReleaseTransport } {
-    fn get(url: str, accept: str, agent: str, limit: u64, span: Option<update.ByteRange>) -> update.Response fails { update.Unavailable } {
-        if owner.stopped(pipe) { fail .Offline }
-        let reply = update.ReleaseTransport.get(url, accept, agent, limit, span)?
-        if owner.stopped(pipe) { fail .Offline }
-        move reply
-    }
-}
-
 priv fn UpdatePipe.post(p: UpdatePipe, move event: UpdateEvent, wake: () -> ()) {
     if p.closed.load(.Relaxed) { return }
     let _ = p.events.send(move event)
@@ -90,29 +70,28 @@ priv fn UpdatePipe.post(p: UpdatePipe, move event: UpdateEvent, wake: () -> ()) 
 }
 
 fn UpdatePipe.serve(p: UpdatePipe, move client: update.Client, destination: Option<update.Destination>, wake: () -> ())
-    needs { std.sys.Fs, std.os.Libc, update.ReleaseTransport, WakeHost } {
+    needs { std.sys.Fs, std.os.Libc, update.ReleaseTransport, WakeHost, std.tasks.Tasks } {
     loop {
         let order = p.orders.recv() catch { std.sync.ChannelClosed { .. } => return }
         match move order {
             .Stop => return
             .Download(job) => {
-                provide { WindowRequests(p, RequestOwner.Transfer) } {
+                provide { update.Interruptible(p.transfers, job.id) } {
                     p.post(.Download(job.run(p.gauge)), wake)
                 }
             }
             .Check(turn) => {
                 // A newer activity wake may already be queued behind
                 // this turn. Persist choices, but defer its request.
-                let owner = RequestOwner.Discovery(turn.revision)
-                if owner.stopped(p) { turn.work = .Busy }
+                if p.discovery.stopped(turn.revision) { turn.work = .Busy }
                 let revision = turn.revision
                 let reply: Option<(UpdateEvent, update.Action)> = try turn.resolve(mut client)
                 let (display, action) = move reply ?? (UpdateEvent.Failed(revision), update.Action.Wait)
                 p.post(move display, wake)
                 if move action is .Start(check) {
-                    let report = provide { WindowRequests(p, owner) } { check.run() }
+                    let report = provide { update.Interruptible(p.discovery, revision) } { check.run() }
                     if p.closed.load(.Relaxed) { continue }
-                    if !owner.stopped(p) && destination is .Some(d) { report = report.for_editor(d) }
+                    if !p.discovery.stopped(revision) && destination is .Some(d) { report = report.for_editor(d) }
                     p.post(.Report(move report), wake)
                 }
             }
@@ -146,7 +125,7 @@ fn UpdatePump.step(mut pump: UpdatePump, mut s: App, p: UpdatePipe, now: u64) ->
         // checks leaves that explicit request in progress.
         let manual = s.updates is .Some(u) && u.open() && u.state is .News(.Checking | .Waiting | .Limited)
         if work is .Busy || (commands.any { cmd => cmd is .Dismiss || !manual && cmd is .Preference(false) }) {
-            p.interrupted.store(pump.revision, .Relaxed)
+            p.discovery.interrupt_before(pump.revision)
         }
         // A manual sheet can outlive a just-finished result still in
         // transit when playback starts. Join or requeue it in either case.
@@ -179,9 +158,12 @@ fn UpdatePump.step(mut pump: UpdatePump, mut s: App, p: UpdatePipe, now: u64) ->
         let _ = p.orders.send(.Check(move turn))
     }
     if move s.download_job(p.gauge) is .Some(job) { let _ = p.orders.send(.Download(move job)) }
-    if s.updates is .Some(u) && u.state is .Download(d) && d.received != pump.received {
-        pump.received = d.received
-        draw = true
+    if s.updates is .Some(u) && u.state is .Download(d) {
+        if !(p.gauge.direction() is .Continue) { p.transfers.interrupt_before(u.attempt + 1) }
+        if d.received != pump.received {
+            pump.received = d.received
+            draw = true
+        }
     }
     draw
 }
@@ -210,7 +192,7 @@ layer Disconnected: update.ReleaseTransport {
     }
 }
 
-fn UpdateHost.serve(h: UpdateHost, pipe: UpdatePipe) needs { std.sys.Fs, std.os.Libc, WakeHost } {
+fn UpdateHost.serve(h: UpdateHost, pipe: UpdatePipe) needs { std.sys.Fs, std.os.Libc, WakeHost, std.tasks.Tasks } {
     provide { Disconnected } {
         pipe.serve(h.client.clone(), h.destination) { WakeHost.wake() }
     }

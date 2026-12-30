@@ -78,7 +78,7 @@ If a check fails, keep the draft unpublished. Investigate and prepare a fresh se
 
 ## Check the feed without external requests
 
-Run `(cd tools/update/https && blood pkg fetch)` to cache the locked Blood test dependencies. With external networking disabled and loopback available, run `tools/test-update-https.sh`. It runs one local TLS server and maps all requests to its ephemeral port on 127.0.0.1. A test-only certificate authority and signing key exercise two independent checks. An untrusted server and a mismatched release key must leave the cache empty. A trusted response must survive an asset redirect and read back with the expected notes. The test also resumes a four-byte archive over HTTPS. Both the original asset request and the redirect must ask for bytes 2 and 3. The final hash covers all four bytes.
+Run `(cd tools/update/https && blood pkg fetch)` to cache the locked Blood test dependencies. With external networking disabled and loopback available, run `tools/test-update-https.sh`. It runs one local TLS server and maps all requests to its ephemeral port on 127.0.0.1. The server first withholds an asset response until the HTTP client reports cancellation of the request. The next request runs on the same worker. A test-only certificate authority and signing key exercise two independent checks. An untrusted server and a mismatched release key must leave the cache empty. A trusted response must survive an asset redirect and read back with the expected notes. The test also resumes a four-byte archive over HTTPS. Both the original asset request and the redirect must ask for bytes 2 and 3. The final hash covers all four bytes.
 
 The test workspace keeps Blood 0.0.25’s experimental HTTP and TLS packages out of the application. Their documentation warns against production use. The live update transport remains disabled.
 
@@ -208,7 +208,7 @@ The six runs each use a fresh home. Check the results in order.
 |---|---|
 | `saved 0.1.10` | Append a measure in the second project and cancel at the save question. Both projects stay open and the edit stays unsaved. Restart again and choose Save. The new version reopens the edited project in front with its third measure. |
 | `restored 0.1.9` | Repeat the edit, cancellation and save. The candidate reopens the saved edit and exits before confirmation. The previous version restores both projects with the same edit. |
-| `quit 0.1.9` | The listing arrives after Quit. Studio keeps the daily choice and records the attempt. It requests no other release files and records no success. |
+| `quit 0.1.9` | Quit interrupts the listing request while the server is silent. Studio keeps the daily choice and records the attempt. It requests no other release files and records no success. |
 | `installed 0.1.10` | Both projects reopen in order, with the second active. |
 | `changed 0.1.10` | The active file changes in place between shutdown and restoration. Only the unchanged project opens. Locate appears after confirmation. Choosing Later keeps just the changed file pending through two ordinary launches. |
 | `deferred 0.1.10` | After Later and Quit, 0.1.9 is still installed, 0.1.10 is staged and there is no switch journal. With the feed removed and the daily check overdue, Help opens the staged offer without a request. Restart and install reopens both projects in 0.1.10. |
