@@ -1,64 +1,94 @@
 // SPDX-License-Identifier: MIT
 namespace ms_edit
 
-/// A repeat depends on both the bars under the sign and the preceding
-/// group it quotes. Changing a source bar can change playback even if
-/// the sign and all its counters survive. Check every affected view
-/// before moving any bar lines, including in a part with its own sign.
-fn Editor.can_change_bars(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) -> bool {
-    let from = e.s().measure(first).tick
-    let until = e.s().measure(last).tick.add(e.s().measure(last).ticks)
+fn bar_refusal(why: ms_score.BarChangeConflict) -> EditRefusal {
+    match why {
+        .Repeat { measure, staff } => .MeasureRepeat { measure, staff }
+        .Break { measure } => .RepeatBreak { measure }
+        .Boundary { measure } => .BarBoundary { measure }
+    }
+}
+
+/// Check the same written interval in every view before changing the
+/// first note, including parts which have a repeat only of their own.
+fn Editor.plan_bars(mut e: Editor, range: ms_score.BarRange, change: ms_score.BarChange) -> bool {
+    if e.bar_refusal_for(range, change) is .Some(why) {
+        e.refusal = .Some(why)
+        return false
+    }
+    true
+}
+
+fn Editor.bar_refusal_for(e: Editor, range: ms_score.BarRange, change: ms_score.BarChange) -> Option<EditRefusal> {
     for i in 0..e.doc.scores.len() {
         if i != e.view.cur && (e.alone || !e.doc.is_used(i)) { continue }
-        if repeat_in_change(e.doc.scores[i], from, until) is .Some(why) {
-            e.refusal = .Some(why)
+        if e.doc.scores[i].bar_conflict(range, change) is .Some(why) { return .Some(bar_refusal(why)) }
+    }
+    .None
+}
+
+fn Editor.can_change_bars(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) -> bool {
+    e.plan_bars(e.s().bar_range(first, last), .Reshape)
+}
+
+/// Positions of bar lines in the replacement. Only the final bar can
+/// gain padding. An old closing mark stays at that new outer edge.
+struct BarGrid {
+    ticks: Vec<ms_score.Fraction>
+    end: ms_score.Fraction
+}
+
+fn bar_grid(start: ms_score.Fraction, end: ms_score.Fraction, lengths: [ms_score.Fraction]) -> BarGrid {
+    let ticks: Vec<ms_score.Fraction> = [start]
+    let at = start
+    for length in lengths { at = at.add(length); ticks.push(at) }
+    BarGrid { ticks, end }
+}
+
+priv fn BarGrid.keeps(g: BarGrid, tick: ms_score.Fraction) -> bool {
+    if tick <= g.ticks[0] || tick >= g.end { return true }
+    let (lo, hi) = (0u64, g.ticks.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if g.ticks[mid] < tick { lo = mid + 1 } else { hi = mid }
+    }
+    lo < g.ticks.len() && g.ticks[lo] == tick
+}
+
+/// No command may silently move a navigation instruction to a different
+/// beat, lose an ending or merge two user breaks into one.
+fn Editor.keeps_edges(mut e: Editor, grid: BarGrid) -> bool {
+    for i in 0..e.doc.scores.len() {
+        if i != e.view.cur && (e.alone || !e.doc.is_used(i)) { continue }
+        if grid.lost_edge(e.doc.scores[i]) is .Some(measure) {
+            e.refusal = .Some(.BarBoundary { measure })
             return false
         }
     }
     true
 }
 
-/// Count real measures after the changed interval. MIDI export counts
-/// back from the last written bar in a chain of repeats. Its distance
-/// also covers playback counting back directly from the group's start.
-priv fn repeat_in_change(s: ms_score.Score, from: ms_score.Fraction, until: ms_score.Fraction) -> Option<EditRefusal> {
-    let first = s.measure_at(from)
-    if !first.ok() { return .None }
-    let m = first
-    while m.ok() && s.measure(m).tick < until {
-        for staff in 0..s.staves.len() {
-            if s.repeat_position(m, staff) > 0 { return .Some(.MeasureRepeat { measure: s.measure(m).no + 1, staff: staff + 1 }) }
-        }
-        // A written sign can have playback explicitly switched off.
-        let seg = s.first_segment(m, ms_score.SEG_CHORD_REST)
-        while seg.ok() {
-            for t in 0..s.ntracks() {
-                let cr = s.el(seg, t)
-                if cr.ok() && s.kind(cr) is .MeasureRepeat {
-                    return .Some(.MeasureRepeat { measure: s.measure(m).no + 1, staff: s.staff_of(cr) + 1 })
-                }
-            }
-            seg = s.next_segment(seg, ms_score.SEG_CHORD_REST)
+priv fn BarGrid.lost_edge(g: BarGrid, s: ms_score.Score) -> Option<i32> {
+    let m = s.measure_at(g.ticks[0])
+    while m.ok() && s.measure(m).tick < g.end {
+        let bar = s.measure(m)
+        let first = g.keeps(bar.tick)
+        let last = g.keeps(bar.tick.add(bar.ticks))
+        if !first && bar.repeat_start || !last && (bar.repeat_end || bar.repeat_jump) { return .Some(bar.no + 1) }
+        if !last && s.marked_end(m) { return .Some(bar.no + 1) }
+        let id = s.first_child(m)
+        while id.ok() {
+            if s.kind(id) is .LayoutBreak && !last { return .Some(bar.no + 1) }
+            if s.kind(id) is .Jump | .Marker && !g.keeps(sign_tick(s, id)) { return .Some(bar.no + 1) }
+            id = s.next(id)
         }
         m = s.next_measure(m)
     }
-    if !m.ok() { return .None }
-    for staff in 0..s.staves.len() {
-        let distance = 0u64
-        let written = 0u64
-        let bar = m
-        while bar.ok() {
-            distance += 1
-            let place = s.repeat_position(bar, staff)
-            if place == 0 {
-                written = distance
-            } else if place == 1 {
-                let sign = s.repeat_sign(bar, staff)
-                if sign.ok() && written < s.chord_rest(sign).measures.to_u64() {
-                    return .Some(.MeasureRepeat { measure: s.measure(bar).no + 1, staff: staff + 1 })
-                }
-            }
-            bar = s.next_measure(bar)
+    for id in s.spanners {
+        if !(s.kind(id) is .Volta) { continue }
+        let line = s.spanner(id)
+        for tick in [line.tick, line.tick2()] {
+            if !g.keeps(tick) { return .Some(s.measure(s.measure_at(tick)).no + 1) }
         }
     }
     .None

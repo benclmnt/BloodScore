@@ -126,14 +126,79 @@ fn Editor.unlist_measures(mut e: Editor, from: u64, to: u64) {
     e.flip(.Measures(move left))
 }
 
-/// Moves what is tied to time when `len` is added where `held` was taken, or taken out from there if negative. The
-/// measures from position `at` on are those that moved. `whole` says that measures went with the time, `inside` that
-/// it is within a measure or at its start. `held` must be from before the music there changed.
-fn Editor.insert_time(mut e: Editor, held: HeldOver, len: ms_score.Fraction, at: u64, whole: bool = false, inside: bool = false) {
+/// A linked view can have its own notes inside a surviving bar.
+@derive(Copy)
+enum TimePlace { Boundary, Inside, Removed, Padding }
+
+/// The replacement is expressed in the old list. The music and signs
+/// have already been lifted from any measures that will disappear.
+enum BarSplice {
+    Add(u64, ms_score.Fraction, NewBar)
+    Remove(u64, u64, ms_score.Fraction)
+    Replace(u64, u64, Vec<ms_score.Fraction>, ms_score.Fraction, ms_score.Fraction)
+    Resize(ms_score.ItemId, ms_score.Fraction, TimePlace)
+}
+
+/// Commit the new list and its time shift together. Every path records
+/// the first surviving neighbour after the splice, so parts replay the
+/// same change, including their own ties, voltas and held syllables.
+fn Editor.splice_bars(mut e: Editor, held: HeldOver, move edit: BarSplice) -> Vec<ms_score.ItemId> {
+    let made: Vec<ms_score.ItemId> = []
+    let (at, len, place) = match move edit {
+        .Add(index, sig, new) => {
+            let m = e.new_measure(.Measure, index, sig, sig)
+            made.push(m)
+            e.settle()
+            e.inherit_edges(NewBar { bar: m, ..new })
+            e.view.input.shift(held.tick, sig)
+            (index + 1, sig, TimePlace.Boundary)
+        }
+        .Remove(first, limit, diff) => {
+            e.unlist_measures(first, limit)
+            e.view.input.shift(held.tick, diff)
+            (first, diff, TimePlace.Removed)
+        }
+        .Replace(first, limit, lengths, sig, fill) => {
+            e.unlist_measures(first, limit)
+            for i in 0..lengths.len() { made.push(e.new_measure(.Measure, first + i, lengths[i], sig)) }
+            (first + made.len(), fill, TimePlace.Padding)
+        }
+        .Resize(m, ticks, site) => {
+            let index = e.s().measure(m).index.to_u64()
+            let diff = ticks.sub(e.s().measure(m).ticks)
+            e.shift_time(held, diff, index + 1, site)
+            e.edit_bar(m) { mut b => b.ticks = ticks }
+            return made
+        }
+    }
+    e.shift_time(held, len, at, place)
+    made
+}
+
+priv fn Editor.inherit_edges(mut e: Editor, new: NewBar) {
+    let (m, next, prev) = (new.bar, new.next, new.prev)
+    e.changed_bars.push(.Added(new))
+    e.take_signs(new)
+    if new.start && e.s().measure(next).repeat_start {
+        e.edit_bar(m) { mut b => b.repeat_start = true }
+        e.edit_bar(next) { mut b => b.repeat_start = false }
+    }
+    if new.end && e.s().measure(prev).repeat_end {
+        let count = e.s().measure(prev).repeat_count
+        e.edit_bar(m) { mut b =>
+            b.repeat_end = true
+            b.repeat_count = count
+        }
+        e.edit_bar(prev) { mut b => b.repeat_end = false }
+    }
+}
+
+/// Apply the time change to this view after the list changes.
+fn Editor.shift_time(mut e: Editor, held: HeldOver, len: ms_score.Fraction, at: u64, place: TimePlace) {
     if len.is_zero() { return }
     let tick = held.tick
-    e.inserted.push(Inserted { tick, len, whole, inside, first: if at < e.s().measures.len() { e.s().measures[at] } else { ms_score.NO_ITEM } })
-    e.stretch_melismas(held, len, whole)
+    e.inserted.push(Inserted { tick, len, place, first: if at < e.s().measures.len() { e.s().measures[at] } else { ms_score.NO_ITEM } })
+    e.stretch_melismas(held, len, place is .Removed)
     e.flip(.Shift { at, by: len })
     let end = tick.sub(len)
     let list = e.s().spanners.clone()
@@ -143,7 +208,8 @@ fn Editor.insert_time(mut e: Editor, held: HeldOver, len: ms_score.Fraction, at:
         let ticks = e.s().spanner(id).ticks
         let to = from.add(ticks)
         if len.num > 0 {
-            if (tick == from && e.s().kind(id) is .Volta) || (tick > from && tick < to) { e.set_span(id, from, ticks.add(len)) }
+            let grows = e.s().kind(id) is .Volta && (if place is .Padding { tick == to } else { tick == from })
+            if grows || (tick > from && tick < to) { e.set_span(id, from, ticks.add(len)) }
             else if tick <= from { e.set_span(id, from.add(len), ticks) }
         } else if from >= end { e.set_span(id, from.add(len), ticks) }
         else if from >= tick && to <= end { e.remove_span(id) }
@@ -320,53 +386,21 @@ fn Editor.settle_meter(mut e: Editor, m: ms_score.ItemId) {
     }
 }
 
-/// Whether something new before a measure would stand in the middle of a measure repeat, on any staff, including those absent
-/// from the part being edited. Frames before the measure share its place.
-priv fn Editor.splits_repeat(e: Editor, next: ms_score.ItemId) -> bool {
-    if !next.ok() { return false }
-    let tick = e.s().measure(next).tick
-    for x in 0..e.doc.scores.len() {
-        if x != e.view.cur && (e.alone || !e.doc.is_used(x)) { continue }
-        let s: view ms_score.Score = e.doc.scores[x]
-        let m = if x == e.view.cur { next } else { s.measure_at(tick) }
-        if !m.ok() || s.measure(m).tick != tick { continue }
-        for i in 0..s.staves.len() { if s.repeat_position(m, i) > 1 { return true } }
-    }
-    false
-}
-
 /// Inserts a measure before the measure or frame `before`, or at the end of the score for none.
 pub fn Editor.insert_measure(mut e: Editor, before: ms_score.ItemId, o: InsertOptions) -> ms_score.ItemId {
     e.settle()
     let at = if before.ok() { e.s().measure(before).index.to_u64() } else { e.s().measures.len() }
     let next = e.s().near_measure(at.to_i64(), 1)
     let tick = if next.ok() { e.s().measure(next).tick } else { e.s().end_tick() }
-    if e.splits_repeat(next) { return ms_score.NO_ITEM }
+    if next.ok() && !e.plan_bars(ms_score.BarRange { from: tick, until: tick }, .Insert) { return ms_score.NO_ITEM }
     let beginning = tick.is_zero()
     let prev = e.s().near_measure(at.to_i64() - 1, -1)
     // The meter is that of the measure whose signature the new one ends up under.
     let like = if (o.move_signatures || beginning || !prev.ok()) && next.ok() { next } else { prev }
     let sig = if like.ok() { e.s().measure(like).timesig } else { ms_score.Fraction { num: 4, den: 4 } }
     let sung = e.held_over(tick)
-    let m = e.new_measure(.Measure, at, sig, sig)
-    e.settle()
-    let new = NewBar { bar: m, next, prev, start: next.ok() && (o.move_signatures || beginning), end: prev.ok() && !o.move_signatures && !beginning, closing: o.closing && prev.ok() && !next.ok(), beginning }
-    e.changed_bars.push(.Added(new))
-    e.take_signs(new)
-    if new.start && e.s().measure(next).repeat_start {
-        e.edit_bar(m) { mut b => b.repeat_start = true }
-        e.edit_bar(next) { mut b => b.repeat_start = false }
-    }
-    if new.end && e.s().measure(prev).repeat_end {
-        let count = e.s().measure(prev).repeat_count
-        e.edit_bar(m) { mut b =>
-            b.repeat_end = true
-            b.repeat_count = count
-        }
-        e.edit_bar(prev) { mut b => b.repeat_end = false }
-    }
-    e.insert_time(sung, sig, at + 1)
-    e.view.input.shift(tick, sig)
+    let new = NewBar { bar: ms_score.NO_ITEM, next, prev, start: next.ok() && (o.move_signatures || beginning), end: prev.ok() && !o.move_signatures && !beginning, closing: o.closing && prev.ok() && !next.ok(), beginning }
+    let m = e.splice_bars(sung, .Add(at, sig, new))[0]
     e.settle()
     e.settle_meter(m)
     if new.start { e.settle_meter(next) }
@@ -396,7 +430,10 @@ pub fn Editor.set_locks(mut e: Editor, move to: Vec<ms_score.SystemLock>) {
 
 /// Inserts a frame before a measure or frame, or at the end of the score.
 pub fn Editor.insert_box(mut e: Editor, kind: ms_score.ElementType, before: ms_score.ItemId) -> ms_score.ItemId {
-    if before.ok() && e.splits_repeat(e.s().near_measure(e.s().measure(before).index.to_i64(), 1)) { return ms_score.NO_ITEM }
+    if before.ok() {
+        let tick = e.s().measure(before).tick
+        if !e.plan_bars(ms_score.BarRange { from: tick, until: tick }, .Frame) { return ms_score.NO_ITEM }
+    }
     let m = e.place_box(kind, before)
     if kind is .Tbox {
         let text = e.doc.scores[e.view.cur].new_frame_text()
@@ -468,11 +505,15 @@ fn Editor.no_key(mut e: Editor, staff: u64, tick: ms_score.Fraction) -> ms_score
 /// at the end of them apply after them still.
 pub fn Editor.remove_measures(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) {
     e.settle()
+    if !e.plan_bars(e.s().bar_range(first, last), .Remove) { return }
+    e.remove_planned(first, last)
+}
+
+fn Editor.remove_planned(mut e: Editor, first: ms_score.ItemId, last: ms_score.ItemId) {
     let from = e.s().measure(first).index.to_u64()
     let to = e.s().measure(last).index.to_u64() + 1
     let tick = e.s().measure(first).tick
     let end = e.s().measure(last).tick.add(e.s().measure(last).ticks)
-    let staves = e.s().staves.len()
     let sung = e.held_over(tick)
     // Slurs that end or start here go on to what is left of them.
     let slurs = e.s().spanners.clone()
@@ -497,9 +538,7 @@ pub fn Editor.remove_measures(mut e: Editor, first: ms_score.ItemId, last: ms_sc
             seg = e.s().next_segment(seg, ms_score.SEG_CHORD_REST)
         }
     }
-    e.unlist_measures(from, to)
-    e.insert_time(sung, tick.sub(end), from, true)
-    e.view.input.shift(tick, tick.sub(end))
+    let _ = e.splice_bars(sung, .Remove(from, to, tick.sub(end)))
     e.settle()
     e.keep_signs(held)
     e.settle()

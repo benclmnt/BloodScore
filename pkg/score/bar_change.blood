@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// A half-open interval in the old score. A frame or a measure is
+/// inserted at a point. A clipboard sign refers to its new neighbours,
+/// whereas a standalone score has to bring its sources along.
+@derive(Copy)
+pub enum BarChange {
+    Reshape
+    Remove
+    Insert
+    Frame
+    Copy
+    Extract([bool; 4])
+    Bind
+}
+
+@derive(Copy)
+pub struct BarRange {
+    pub from: Fraction
+    pub until: Fraction
+    pub staff: u64 = 0
+    pub staff_end: u64 = std.u64.MAX
+}
+
+pub fn Score.bar_range(s: Score, first: ItemId, last: ItemId) -> BarRange {
+    let b = s.measure(last)
+    BarRange { from: s.measure(first).tick, until: b.tick.add(b.ticks) }
+}
+
+/// Ordinals count music only. The source may be negative when a score
+/// begins partway through the material a sign would normally quote.
+/// Preserve that absence when inserting at the start of the score.
+@derive(Copy)
+priv struct Quotation {
+    source: i64
+    first: i64
+    end: i64
+    voice: u64
+}
+
+@derive(Copy)
+pub enum BarChangeConflict {
+    Repeat { measure: i32, staff: u64 }
+    Break { measure: i32 }
+    Boundary { measure: i32 }
+}
+
+/// Process each group once. SoundFont counts back from the group and
+/// follows repeats recursively. MIDI counts back from the last written
+/// bar, even across a chain of groups of different widths. The earlier
+/// of those two limits protects both, including across frames.
+pub fn Score.bar_conflict(s: Score, r: BarRange, change: BarChange) -> Option<BarChangeConflict> {
+    let first = s.measure_at(r.from)
+    if !first.ok() || r.from >= s.end_tick() { return .None }
+    if change is .Bind { return s.binding_conflict(first, r.until) }
+    let last = s.measure_at(r.until)
+    let from = s.measure(first).ordinal.to_i64()
+    let to = s.measure(last).ordinal.to_i64()
+    if r.until >= s.end_tick() { to += 1 }
+    let partial = r.until < s.end_tick() && s.measure(last).tick < r.until
+    let limit = to + if partial { 1 } else { 0 }
+    let start = from + if s.measure(first).tick < r.from { 1 } else { 0 }
+    let point = change is .Frame | .Insert
+    let copy = change is .Copy | .Extract(_)
+    if !point && r.from >= r.until { return .None }
+    for staff in r.staff..std.num.min(r.staff_end, s.staves.len()) {
+        let written = 0i64
+        let bar = s.first_measure()
+        while bar.ok() {
+            let ordinal = s.measure(bar).ordinal.to_i64()
+            if copy && ordinal >= limit || change is .Frame && ordinal > from { break }
+            let pos = s.repeat_position(bar, staff)
+            let why = BarChangeConflict.Repeat { measure: s.measure(bar).no + 1, staff: staff + 1 }
+            if pos == 0 {
+                written = ordinal + 1
+            } else if pos == 1 || ordinal == 0 {
+                let sign = s.repeat_sign(bar, staff)
+                let width = if sign.ok() { s.chord_rest(sign).measures.to_i64() } else { 0 }
+                let group = ordinal + 1 - pos.to_i64()
+                if pos.to_i64() > width {
+                    if ordinal >= from && ordinal < limit || point && ordinal == from { return .Some(why) }
+                } else {
+                    let q = Quotation { source: written - width, first: group, end: group + width, voice: s.track(sign) % VOICES }
+                    if q.end > from {
+                        let whole = start <= q.first && q.end <= to
+                        let touches = q.first < limit
+                        let conflict = match change {
+                            .Frame => from > q.first
+                            .Insert => from > q.source
+                            .Reshape => q.source < limit
+                            .Remove => q.source < limit && !whole
+                            .Copy => touches && !whole
+                            .Extract(voices) => touches && (!whole || !voices[q.voice] || start > std.num.max(0i64, q.source))
+                            .Bind => false
+                        }
+                        if conflict { return .Some(why) }
+                    }
+                }
+            }
+            bar = s.next_measure(bar)
+        }
+    }
+    // A written sign can have playback explicitly switched off.
+    if change is .Reshape {
+        let bar = first
+        while bar.ok() && s.measure(bar).tick < r.until {
+            let seg = s.first_segment(bar, SEG_CHORD_REST)
+            while seg.ok() {
+                for t in 0..s.ntracks() {
+                    let cr = s.el(seg, t)
+                    if cr.ok() && s.kind(cr) is .MeasureRepeat {
+                        return .Some(.Repeat { measure: s.measure(bar).no + 1, staff: s.staff_of(cr) + 1 })
+                    }
+                }
+                seg = s.next_segment(seg, SEG_CHORD_REST)
+            }
+            bar = s.next_measure(bar)
+        }
+    }
+    .None
+}
+
+/// A plain division may be stored explicitly just to link two staves.
+/// A local override or an attachment gives that division musical content.
+pub fn Score.marked_end(s: Score, m: ItemId) -> bool {
+    let seg = s.find_segment(m, SEG_END_BAR_LINE, s.measure(m).ticks)
+    if !seg.ok() { return false }
+    if s.first_child(seg).ok() { return true }
+    for t in 0..s.ntracks() {
+        let line = s.el(seg, t)
+        if !line.ok() || s.is_generated(line) { continue }
+        if !(s.kind(line) is .BarLine) || s.first_child(line).ok() || s.item(line).props != 0 { return true }
+        let staff = s.staves[t / VOICES]
+        let plain = BarLine { span: staff.bar_line_span, span_from: staff.bar_line_from, span_to: staff.bar_line_to }
+        if s.bar_lines[s.at(line)] != plain { return true }
+    }
+    false
+}
+
+/// A multi-measure sign needs every interior division to remain plain
+/// and on one system. The boundary after the group belongs to the user.
+priv fn Score.binding_conflict(s: Score, first: ItemId, until: Fraction) -> Option<BarChangeConflict> {
+    let m = first
+    while m.ok() {
+        let next = s.next_measure(m)
+        if !next.ok() || s.measure(next).tick >= until { break }
+        let id = s.first_child(m)
+        while id.ok() {
+            if s.kind(id) is .LayoutBreak && s.get_int(id, .LayoutBreak) != LayoutBreakType.Nobreak.to_int() {
+                return .Some(.Break { measure: s.measure(m).no + 1 })
+            }
+            id = s.next(id)
+        }
+        if s.measure(m).repeat_end || s.measure(m).repeat_jump || s.measure(next).repeat_start || s.marked_end(m) {
+            return .Some(.Boundary { measure: s.measure(m).no + 1 })
+        }
+        m = next
+    }
+    .None
+}
