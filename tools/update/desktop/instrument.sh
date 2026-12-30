@@ -22,12 +22,15 @@ sed -e '/let updater = fork/i\
         if !launch.rolled_back() \&\& std.sys.Env.var("SCENARIO") == .Some("changed") \&\& !change_project() { return 1 }
 '   -e '/if !life.accept(launch)/i\
         if !g.app.prompts.is_empty() { return 1 }\
-        if !launch.rolled_back() \&\& std.sys.Env.var("SCENARIO") == .Some("restored") { return 1 }
+        if !launch.rolled_back() \&\& std.sys.Env.var("SCENARIO") == .Some("restored") {\
+            if g.app.check_reopen(false, "trial") { std.sys.Stdio.eprintln("desktop action force rollback") }\
+            return 1\
+        }
 '   -e '/g.app.after_confirmation(restored/a\
         if args.launch.is_some() { return if g.app.check_reopen(launch.rolled_back()) { 0 } else { 1 } }
 '   -e '/let g = Stage.new(hidden, args.trace)/a\
-    let deferred = false
+    let rehearsal: Rehearsal = .Start
 '   -e '/if g.app.ready_for_handoff()/i\
         if std.sys.Env.var("SCENARIO") == .Some("retry") { return if g.app.docs.is_empty() \&\& g.app.defer_changed() { 0 } else { 1 } }\
-        if g.app.rehearse(mut deferred) { up.again = true; up.draw = true }
+        if g.app.rehearse(mut rehearsal) ?? return 1 { up.again = true; up.draw = true }
 ' "$src/app/studio/main.blood" >app/studio/main.blood

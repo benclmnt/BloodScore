@@ -162,14 +162,15 @@ Run `tools/test-update-desktop.sh` as a regular user in a disposable x86-64 Linu
 
 The temporary build uses the public test seed and two compiled identities. Its release transport reads a local listing, signed manifest, inventory and archive in ranges. Studio discovers the installation through its own running executable. The window driver accepts the first-launch choice, opens the offer and asks to install and restart in separate frames. Replies and download progress come through the normal window wake descriptor.
 
-The five runs each use a fresh home. Check the results in order.
+The six runs each use a fresh home. Check the results in order.
 
 | Result | What the rehearsal checks |
 |---|---|
+| `saved 0.1.10` | Append a measure in the second project and cancel at the save question. Both projects stay open and the edit stays unsaved. Restart again and choose Save. The new version reopens the edited project in front with its third measure. |
+| `restored 0.1.9` | Repeat the edit, cancellation and save. The candidate reopens the saved edit and exits before confirmation. The previous version restores both projects with the same edit. |
 | `quit 0.1.9` | The listing arrives after Quit. Studio keeps the daily choice and records the attempt. It requests no other release files and records no success. |
 | `installed 0.1.10` | Both projects reopen in order, with the second active. |
-| `restored 0.1.9` | The candidate exits after opening its window, before confirmation. The previous version restores both projects. |
 | `changed 0.1.10` | The active file changes in place between shutdown and restoration. Only the unchanged project opens. Locate appears after confirmation. Choosing Later keeps just the changed file pending through two ordinary launches. |
 | `deferred 0.1.10` | After Later and Quit, 0.1.9 is still installed, 0.1.10 is staged and there is no switch journal. With the feed removed and the daily check overdue, Help opens the staged offer without a request. Restart and install reopens both projects in 0.1.10. |
 
-Each run compares the selected installation with its complete reference directory and checks the bytes of both projects, including the external edit. These test builds must never be published.
+Each run compares the selected installation with its complete reference directory and checks the bytes of both projects. For the two saves it captures the edited file before handoff and compares it again after restart. These test builds must never be published.

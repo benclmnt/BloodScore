@@ -4,7 +4,7 @@
 set -euo pipefail
 [[ $(id -u) != 0 && -f .desktop-rehearsal && -n ${DISPLAY:-} ]]
 unset WAYLAND_DISPLAY XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
-for mode in quit installed restored changed deferred; do
+for mode in saved restored quit installed changed deferred; do
     home=$(mktemp -d "$PWD/window.XXXXXXXX")
     export HOME="$home" XDG_RUNTIME_DIR="$home" SCENARIO="$mode"
     mkdir -m 700 "$home/apps"
@@ -13,6 +13,10 @@ for mode in quit installed restored changed deferred; do
     live="$home/apps/Piano Études"
     settings="$home/.config/bloodscore/updates"
     second=Second.mscz
+    if [[ $mode == saved || $mode == restored ]]; then
+        cp Second.mscz "$home/original"
+        second="$home/saved"
+    fi
     timeout 300 "$live/bin/bloodscore" "$home/First.mscz" "$home/Second.mscz"
     if [[ $mode == deferred ]]; then
         folders=("$home/apps"/.update-*/)
@@ -45,6 +49,7 @@ for mode in quit installed restored changed deferred; do
         result=$(cat "$home/result")
         echo "$result"
         [[ $result == "$mode $expected" ]]
+        if [[ $mode == restored ]]; then [[ $(cat "$home/trial") == "saved 0.1.10" ]]; fi
         grep -Eq '"daily":true,.*"succeeded":[0-9]+' "$settings/checks-v1"
         if [[ $mode == changed ]]; then
             second=First.mscz
@@ -54,6 +59,10 @@ for mode in quit installed restored changed deferred; do
         fi
     fi
     cmp First.mscz "$home/First.mscz"
+    if [[ $second == "$home/saved" ]]; then
+        [[ -s $second ]]
+        if cmp -s Second.mscz "$second"; then echo "Save left the original project unchanged" >&2; exit 1; fi
+    fi
     cmp "$second" "$home/Second.mscz"
     diff -qr "BloodScore-studio-$expected-x86_64-linux-gnu" "$live"
     "$live/bin/bscore" --version
