@@ -145,6 +145,18 @@ class Metrics(unittest.TestCase):
             for array in comp.prepare(ref, dec, dec):
                 self.assertEqual(array.shape, (48002, 2))
 
+    def test_mp3_only_studio_needs_trimming(self):
+        mix = np.random.default_rng(572).uniform(-.1, .1, (220500, 2))
+        ref = (44100, mix)
+        studio = (44100, np.pad(mix, ((2257, 731), (0, 0))))
+        with contextlib.redirect_stdout(io.StringIO()):
+            original, a, b = comp.prepare(ref, studio, ref, mp3=True)
+        np.testing.assert_array_equal(original, a)
+        np.testing.assert_array_equal(original, b)
+        for bad in (studio, (44100, mix[:-1]), (44100, mix[:, :1])):
+            with self.assertRaises(ValueError):
+                comp.prepare(ref, studio, bad, mp3=True)
+
     def test_no_tradeoffs(self):
         a = comp.Scores(21, 20, -.8, 4.2, -21)
         b = comp.Scores(22, 19, -.5, 4., -20.9)

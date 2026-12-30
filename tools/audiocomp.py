@@ -74,14 +74,18 @@ def prepare(original, first, second, mp3=False):
     rate, ref = original
     hz, a = first
     other, b = second
-    if hz != other or a.shape != b.shape or a.shape[1] != ref.shape[1]:
+    if hz != other or a.shape[1] != b.shape[1] or a.shape[1] != ref.shape[1]:
         raise ValueError(f'incompatible decodes: A {a.shape} at {hz}, B {b.shape} at {other}, '
                          f'original has {ref.shape[1]} channel(s)')
     head, tail = _padding(len(ref), rate, hz, len(a), mp3)
+    # bscore writes gapless metadata. Require the decoder to return the
+    # exact input interval, even when Studio's output still has padding.
+    _padding(len(ref), rate, hz, len(b), False)
     n = _ceil(len(ref)*RATE, rate)
     end = len(a)-tail
-    print(f'decode: {len(a)} frames at {hz} Hz; delay {head}, padding {tail}; compare {n} at {RATE} Hz')
-    return (_resample(ref, rate, n), _resample(a[head:end], hz, n), _resample(b[head:end], hz, n))
+    print(f'decode at {hz} Hz: A {len(a)} frames (delay {head}, padding {tail}), '
+          f'B {len(b)} frames; compare {n} at {RATE} Hz')
+    return (_resample(ref, rate, n), _resample(a[head:end], hz, n), _resample(b, hz, n))
 
 
 def snr(ref, deg):
@@ -157,7 +161,7 @@ def main():
     parser.add_argument('original')
     parser.add_argument('a')
     parser.add_argument('b')
-    parser.add_argument('--mp3', action='store_true', help='remove common LAME frame padding and delay')
+    parser.add_argument('--mp3', action='store_true', help="remove Studio's MP3 frame padding and delay from A")
     for key in Scores.__annotations__:
         parser.add_argument(f'--{key}-margin', dest=key, type=float, default=0.,
                             help='nonnegative tolerance in the displayed units (default: strict)')

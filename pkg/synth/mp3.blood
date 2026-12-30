@@ -15,6 +15,9 @@ priv struct LayerFormat {
     fraction: u64
     cutoff: u64
     header: u64
+    kbps: u64
+    tag_header: u64
+    tag_size: u64
 }
 
 // nearestBitrateFullIndex rounds up at the midpoint when choosing the
@@ -41,13 +44,21 @@ priv fn layer_format(input: u64, requested: u64) -> LayerFormat fails { Error } 
     let bitrate = nearest_rate(rates, requested, false) + 1
     let kbps = rates[bitrate-1]
     let header: u64 = match version { 1 => 0xfffb0000, 0 => 0xfff30000, _ => 0xffe30000 }
-    let numerator = if mpeg1 { 144000 * kbps } else { 72000 * kbps }
+    let base = header | (frequency << 10) | 0x44
+    let frame: u64 = if mpeg1 { 1152 } else { 576 }
+    let side: u64 = if mpeg1 { 36 } else { 21 }
+    let numerator = frame * 125 * kbps
+    // Keep the coded rate and stereo mode. Choose the first bitrate
+    // at or above the audio bitrate that fits the full Info record.
+    let tag = bitrate
+    while frame * 125 * rates[tag-1] / rate < side + 156 { tag += 1 }
     // presets.c abr_switch_map leaves headroom for quantization peaks.
     let scale: f32 = match kbps { 192 => 0.97, 224 => 0.98, 256 | 320 => 1.0, _ => 0.95 }
     LayerFormat {
-        rate, scale, mpeg1, index: 3 * version + frequency, frame: if mpeg1 { 1152 } else { 576 }, side: if mpeg1 { 36 } else { 21 }
+        rate, scale, mpeg1, index: 3 * version + frequency, frame, side, kbps
         size: numerator / rate, fraction: numerator % rate, cutoff: std.num.min(576, hz * 1152 / rate)
-        header: header | (bitrate << 12) | (frequency << 10) | 0x44
+        header: base | (bitrate << 12)
+        tag_header: base | (tag << 12), tag_size: frame * 125 * rates[tag-1] / rate
     }
 }
 
@@ -311,6 +322,8 @@ priv fn LayerEncoder.write_payload(mut e: LayerEncoder, mut out: LayerBits, star
     while out.bytes.len() < start + size { out.bytes.push_byte(0) }
 }
 
+const MP3_DELAY: u64 = 576
+
 // fill_buffer_resample stops when floor(k*input/rate) + 16 reaches the
 // input length. lame_encode_flush adds the truncated filter delay back
 // separately, then 576 encoder delay and at least 576 end padding.
@@ -319,18 +332,83 @@ priv fn LayerFormat.frames(f: LayerFormat, samples: u64, input: u64) -> u64 {
         let usable = samples - std.num.min(16, samples)
         (usable * f.rate + input - 1) / input + 16 * f.rate / input
     }
-    (coded + 1152 + f.frame - 1) / f.frame
+    (coded + 2 * MP3_DELAY + f.frame - 1) / f.frame
 }
 
-// Mp3Encoder::closeDestination never seeks back to write the Xing tag.
-// Its placeholder is a silent, unpadded frame if there was room for it.
-priv fn LayerFormat.begin(f: LayerFormat, count: u64) -> LayerBits {
-    let out = LayerBits { bytes: std.bytes.Bytes.with_capacity((count + 1) * (f.size + 1)) }
-    if f.size >= f.side + 156 {
-        out.put(f.header, 32)
-        while out.bytes.len() < f.size { out.bytes.push_byte(0) }
+// The first frame carries Xing's constant-rate Info record and its gapless
+// extension. It is outside the audio clock and the bit reservoir. At low
+// bitrates only this frame needs a larger legal bitrate to fit the record.
+@derive(Copy)
+priv struct LayerStream {
+    count: u64
+    padding: u64
+    capacity: u64
+}
+
+priv fn LayerFormat.stream(f: LayerFormat, samples: u64, input: u64) -> LayerStream fails { Error } {
+    if samples > (std.u64.MAX - input) / f.rate { fail Error.TooLarge }
+    let length = (samples * f.rate + input - 1) / input
+    let count = f.frames(samples, input)
+    // The first audio frame has no pad byte. Every subsequent frame
+    // accumulates the fractional part of its byte budget.
+    let pads = ((count - 1) * f.fraction + f.rate - 1) / f.rate
+    let capacity = f.tag_size + count * f.size + pads
+    if capacity > std.u32.MAX.to_u64() { fail Error.TooLarge }
+    LayerStream {
+        count, padding: count * f.frame - MP3_DELAY - length
+        capacity
     }
+}
+
+// Reflected CRC-16/ARC, initially zero, for the audio and the tag itself.
+priv fn layer_crc(bytes: [u8]) -> u16 {
+    let table: [u16; 256] = [0; 256]
+    for i in 0..256 {
+        let v = i.to_u16()
+        for _ in 0..8 {
+            v = (v >> 1) ^ (if (v & 1) != 0 { 0xa001 } else { 0 })
+        }
+        table[i] = v
+    }
+    let value: u16 = 0
+    for b in bytes { value = (value >> 8) ^ table[((value ^ b.to_u16()) & 255).to_u64()] }
+    value
+}
+
+priv fn LayerStream.begin(s: LayerStream, f: LayerFormat) -> LayerBits {
+    let out = LayerBits { bytes: std.bytes.Bytes.with_capacity(s.capacity) }
+    out.put(f.tag_header, 32)
+    while out.bytes.len() < f.side { out.bytes.push_byte(0) }
+    out.bytes.push_str("Info")
+    out.put(15, 32) // frames, bytes, seek table, quality
+    out.put(s.count, 32)
+    out.put(s.capacity, 32)
+    for i in 0..100 { out.put(i * 256 / 100, 8) }
+    out.put(0, 32)
+    // Decoders recognize the LAME prefix. Identify our own encoder in
+    // the remaining five bytes of the identifier.
+    out.bytes.push_str("LAMEBlood")
+    out.put(1, 8) // revision 0, constant bit rate
+    out.put(0, 8) // unspecified low pass
+    out.put(0, 32) // peak
+    out.put(0, 32) // replay gain
+    out.put(0, 8)
+    out.put(std.num.min(255, f.kbps), 8)
+    out.put(MP3_DELAY, 12)
+    out.put(s.padding, 12)
+    out.put(0, 32) // misc, gain and preset
+    out.put(s.capacity, 32)
+    while out.bytes.len() < f.tag_size { out.bytes.push_byte(0) }
     move out
+}
+
+priv fn LayerStream.finish(s: LayerStream, f: LayerFormat, move out: LayerBits) -> Vec<u8> fails { Error } {
+    if out.bytes.len() != s.capacity { fail Error.Container }
+    let audio = layer_crc(out.bytes.view_of()[f.tag_size..])
+    out.bytes.put_u16_be(f.side + 152, audio)
+    let tag = layer_crc(out.bytes.view_of()[..f.side + 154])
+    out.bytes.put_u16_be(f.side + 154, tag)
+    std.bytes.Bytes.into_vec(move out.bytes)
 }
 
 /// Stereo constant-bitrate MPEG Layer III with the same project mix as WAV.
@@ -338,17 +416,17 @@ priv fn LayerFormat.begin(f: LayerFormat, count: u64) -> LayerBits {
 pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions, kbps: u64, go: (u64, u64) -> bool) -> Vec<u8> fails { Error, ms_midi.Error } {
     let f = layer_format(options.rate.to_u64(), kbps)?
     let (playback, frames) = bank.play_score(score, options)?
-    // The hybrid bank contributes 481+576 samples of delay including the
-    // decoder. Pad by 48 for LAME's ENCDELAY + 529 = 1105 sample alignment.
-    let converter = RateConverter.new(options.rate.to_u64(), f.rate, 48)
+    // The hybrid bank contributes 1057 samples including 529 at the
+    // decoder. Bring the encoder's 528 up to the delay in the tag.
+    let converter = RateConverter.new(options.rate.to_u64(), f.rate, MP3_DELAY - 528)
     let encoder = LayerEncoder.new(f)
-    let count = f.frames(frames, converter.input)
-    let out = f.begin(count)
+    let stream = f.stream(frames, converter.input)?
+    let out = stream.begin(f)
     // Carry the detector's 192-sample lookahead between frames. Keep
     // progress on the encoded input clock, excluding those samples.
     let ahead: [f32; 384] = [0.0; 384]
     converter.fill(mut playback, frames, 0, mut ahead)
-    for i in 0..count {
+    for i in 0..stream.count {
         let pcm: [f32; 2688] = [0.0; 2688]
         for j in 0..384 { pcm[j] = ahead[j] }
         converter.fill(mut playback, frames, i * f.frame + 192, mut pcm[384..2*f.frame+384])
@@ -357,7 +435,7 @@ pub fn Bank.export_mp3(bank: Bank, score: ms_score.Score, options: AudioOptions,
         encoder.frame(f, pcm, mut out)
         if !go(converter.progress(frames, (i+1) * f.frame), frames) { fail Error.Stopped }
     }
-    std.bytes.Bytes.into_vec(move out.bytes)
+    stream.finish(f, move out)?
 }
 
 test "Mp3Encoder counts spectral breadth only with usable treble and enough bits" {
@@ -446,7 +524,7 @@ test "Mp3Encoder main_data_begin spends a silent frame's spare slots on an attac
     for kbps in [8u64, 48, 128, 320] {
         let f = layer_format(44100, kbps)?
         let encoder = LayerEncoder.new(f)
-        let out = f.begin(4)
+        let out = LayerBits {}
         let pcm: [f32; 2688] = [0.0; 2688]
         let available: u64 = 0
         for frame in 0..4 {
@@ -488,7 +566,7 @@ test "Mp3Encoder favours the stronger mid or side signal even after polarity rev
     let f = layer_format(44100, 80)?
     for sign in [1.0f32, -1.0f32] {
         let encoder = LayerEncoder.new(f)
-        let out = f.begin(1)
+        let out = LayerBits {}
         let pcm: [f32; 2688] = [0.0; 2688]
         for i in 0..f.frame {
             let x = ((i * 73) % 541).to_f32() / 541.0 - 0.5
@@ -527,17 +605,16 @@ test "Mp3Encoder resampler flush crosses a 576-sample boundary" {
 }
 
 test "Mp3Encoder stereo frame budgets, rates and padding cadence" {
-    // Studio exports of a single 4/4 measure plus its three second tail.
+    // A single 4/4 measure plus its three second tail, including Info.
     let cases: [(u64,u64,u64); 9] = [
-        (8,8000,5184),(16,8000,10368),(24,8000,15768),(32,16000,20304),(48,22050,30406),
+        (8,8000,5400),(16,8000,10584),(24,8000,15768),(32,16000,20484),(48,22050,30588),
         (64,24000,40704),(96,32000,60912),(128,44100,81083),(192,44100,121625)
     ]
     for (kbps,rate,size) in cases {
         let f = layer_format(44100, kbps)?
-        let count = f.frames(220500, 44100)
-        let out = f.begin(count)
-        let pads = ((count - 1) * f.fraction + rate - 1) / rate
-        assert out.bytes.len() + count * f.size + pads == size
+        let stream = f.stream(220500, 44100)?
+        assert stream.capacity == size
+        let out = LayerBits {}
         let encoder = LayerEncoder.new(f)
         let pcm: [f32; 2688] = [0.0; 2688]
         for i in 0..f.frame {
@@ -562,4 +639,24 @@ test "Mp3Encoder stereo frame budgets, rates and padding cadence" {
         }
         assert pos == bytes.len() && sounding
     }
+}
+
+test "Mp3Encoder gapless tag fits every coded rate and counts fractional samples once" {
+    assert layer_crc(b"123456789") == 0xbb3d
+    for input in [32000u64, 44100, 48000] {
+        for kbps in MP3_RATES {
+            let f = layer_format(input, kbps)?
+            let stream = f.stream(5 * input + 1, input)?
+            assert stream.count * f.frame - MP3_DELAY - stream.padding == 5 * f.rate + 1
+            assert stream.padding >= 529 && stream.padding < 4096
+            let bytes = stream.begin(f)
+            assert bytes.bytes.len() == f.tag_size && f.tag_size >= f.side + 156
+            let code = (f.tag_header >> 12) & 15
+            let rate = MP3_BITRATE[16 * (f.index / 3) + code]
+            assert rate >= f.kbps && f.tag_size == f.frame * 125 * rate / f.rate
+        }
+    }
+    let f = layer_format(44100, 320)?
+    let huge = try f.stream(44100 * 60 * 60 * 32, 44100)
+    assert huge.is_err()
 }
