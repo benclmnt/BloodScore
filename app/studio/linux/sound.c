@@ -15,6 +15,7 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int pcm = -1;
 static int failed;
+static int reset_stall;
 static uint64_t turn, written;
 enum { MIX_RATE = 48000 };
 
@@ -77,6 +78,7 @@ void studio_sound_cut(uint64_t next, uint64_t playing) {
     // turn's error until the window observes it or starts a new turn.
     if (playing || next != turn) failed = playing && pcm < 0;
     turn = next;
+    reset_stall = 0;
     written = 0;
     pthread_mutex_unlock(&lock);
 }
@@ -107,6 +109,7 @@ static int write_frames(const float *samples, uint64_t len, uint64_t most) {
         data[i] = x >= 1 ? 32767 : x <= -1 ? -32768 : x == x ? (int16_t)(x * 32767) : 0;
     }
     uint64_t at = 0;
+    int blocked = 0;
     for (int tries = 0; at < len && tries < 1000; tries++) {
         pthread_mutex_lock(&lock);
         ssize_t n = 0;
@@ -119,6 +122,15 @@ static int write_frames(const float *samples, uint64_t len, uint64_t most) {
                 int err = errno;
                 if (err == EAGAIN || err == EINTR || (err == EPIPE && ioctl(pcm, SNDRV_PCM_IOCTL_PREPARE) == 0)) n = 0;
             }
+        }
+        // The 2048-frame buffer normally drains in 43 ms. If the PCM stays
+        // full for half a second, restart it once per play. Keep the write
+        // cursor and retry budget so neither a prefix nor a reset repeats.
+        if (n > 0) blocked = 0;
+        if (!n && ++blocked == 250 && !reset_stall) {
+            reset_stall = 1;
+            if (ioctl(pcm, SNDRV_PCM_IOCTL_DROP) < 0 ||
+                ioctl(pcm, SNDRV_PCM_IOCTL_PREPARE) < 0) n = -1;
         }
         pthread_mutex_unlock(&lock);
         if (n < 0) return 0;
