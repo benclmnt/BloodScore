@@ -639,6 +639,9 @@ bars, the final bar of a group and the voice carrying the sign. Even
 when all the repeated bars are silent, each saved bar must still belong
 to the same group and refer to the same source.
 
+The written notes must keep their voice, beat, duration, grace position
+and both spellings. A voice swap can leave the playback unchanged.
+
 The comparison follows the playing member of each selected link group.
 It compares sustain intervals by part, instrument lane and sound layer.
 A held pedal starts again at the left edge of a cut and lifts at the
