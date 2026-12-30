@@ -472,6 +472,10 @@ relative to the seed. The `mmrest` theme sometimes expands the rests,
 edits a measure and collapses the rests again. Each toggle must actually
 change the setting. `case mmrest-text 4` edits a rehearsal mark in bar 4.
 Without the bar number, it edits the first mark shown on a multimeasure rest.
+`case mmrest-action 0 toggle-visible` selects the displayed copy of the
+first written mark with a copy. The theme varies the index, checks the
+visibility of both marks and compares the written marks after MSCZ
+reopen. The sequence then undoes, redoes and expands the rests.
 
 ## Lyric corrections and numbered input
 
