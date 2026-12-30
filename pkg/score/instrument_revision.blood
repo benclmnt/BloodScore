@@ -42,27 +42,40 @@ priv fn PlayerInstruments.read(p: Part) -> PlayerInstruments {
 
 // The master pins automatic ports and channels before a list changes.
 // An unassigned slot in a part is consistent with a pinned master slot.
-// Two explicit settings must agree, as must every other field.
-priv fn same_instrument(a: Instrument, b: Instrument) -> bool {
-    if a == b { return true }
-    if a.channels.len() != b.channels.len() { return false }
+// Two explicit routes must agree. Names and programs belong to the view.
+priv fn written_settings(a: Instrument, b: Instrument) -> Option<InstrumentSettings> {
+    if a == b { return .Some(InstrumentSettings {}) }
+    if a.channels.len() != b.channels.len() { return .None }
     let trial = a.clone()
     for i in 0..trial.channels.len() {
         let other: view Channel = b.channels[i]
         if trial.channels[i].midi_port < 0 || other.midi_port < 0 { trial.channels[i].midi_port = other.midi_port }
         if trial.channels[i].midi_channel < 0 || other.midi_channel < 0 { trial.channels[i].midi_channel = other.midi_channel }
     }
-    trial == b
+    instrument_settings(trial, b)
 }
 
-priv fn PlayerInstruments.agrees(p: PlayerInstruments, other: Part) -> bool {
-    if p.instruments.len() != other.instruments.len() { return false }
-    for i in 0..p.instruments.len() {
-        let a: view At<Instrument> = p.instruments[i]
-        let b: view At<Instrument> = other.instruments[i]
-        if a.tick != b.tick || !same_instrument(a.value, b.value) { return false }
+priv struct WrittenChange {
+    prior: u64
+    at: u64
+    settings: InstrumentSettings
+}
+
+/// A reading belongs to one instrument change. If the edit removes
+/// that change, its choices must never land on the next one in the list.
+priv fn PlayerInstruments.choices(base: PlayerInstruments, prior: [At<Instrument>], after: PlayerInstruments) -> Option<Vec<WrittenChange>> {
+    if base.instruments.len() != prior.len() { return .None }
+    let out: Vec<WrittenChange> = []
+    for k in 0..prior.len() {
+        let x: view At<Instrument> = base.instruments[k]
+        if x.tick != prior[k].tick { return .None }
+        let settings = written_settings(x.value, prior[k].value) ?? return .None
+        if settings.empty() { continue }
+        let at = at_index(after.instruments, x.tick) ?? return .None
+        if after.instruments[at].tick != x.tick || !settings.fits(x.value, after.instruments[at].value) { return .None }
+        out.push(WrittenChange { prior: k, at, settings: move settings })
     }
-    true
+    .Some(move out)
 }
 
 /// One row per changed player. A view can present these players in any
@@ -73,11 +86,11 @@ pub struct InstrumentRevision {
     priv replacements: Vec<u64> = []
 }
 
-@derive(Copy)
 pub struct PlayerPlace {
     priv row: u64
     pub part: u64
-    priv replacement: bool
+    priv name: Option<str> = .None
+    priv settings: Vec<WrittenChange> = []
     priv timeline: bool
     priv spelling: bool
 }
@@ -99,19 +112,51 @@ pub fn Doc.instrument_revision(d: Doc, from: u64, changed: InstrumentEdits) -> O
         if !timeline && !spelling { continue }
         let replacement = timeline && before.instruments[0].value.id != p.instrument_at(FRACTION_ZERO).id
         if replacement { r.replacements.push(row) }
-        r.players.push(PlayerInstruments.read(p))
+        // Even an edit submitted by a desk starts from the score's
+        // player. An unchanged later instrument must not export the
+        // submitting desk's program to the rest of the ensemble.
+        let master: Option<u64> = if from == 0 { .None } else { d.scores[0].parts.find_index({ x => x.id == p.id }) }
+        let base = if master is .Some(i) { PlayerInstruments.read(d.scores[0].parts[i]) } else { before.to_owned() }
+        let after = PlayerInstruments.read(p)
+        let own: Vec<WrittenChange> = []
+        if timeline && master.is_some() {
+            own = base.choices(before.instruments, after) ?? return .None
+            for change in own {
+                let original: view Instrument = base.instruments[change.prior].value
+                change.settings.lift(original, mut after.instruments[change.at].value)
+            }
+        }
         for score in 0..d.scores.len() {
-            if score == from || !d.is_used(score) { continue }
+            if !d.is_used(score) { continue }
             let s: view Score = d.scores[score]
             for i in 0..s.parts.len() {
                 let target: view Part = s.parts[i]
                 if target.id != p.id { continue }
-                if timeline && !before.agrees(target) && !r.players[row].agrees(target) { return .None }
-                if replacement && target.name != before.name && target.name != p.name { return .None }
+                let source = score == from && i == edit.at
                 if spelling && target.prefer_sharp_flat != before.spelling && target.prefer_sharp_flat != p.prefer_sharp_flat { return .None }
-                r.views[score].push(PlayerPlace { row, part: i, replacement, timeline, spelling })
+                let place = PlayerPlace { row, part: i, timeline, spelling }
+                if replacement {
+                    let old = if source { before.name.clone() } else { target.name.clone() }
+                    place.name = .Some(if old == base.name { p.name.clone() } else { move old })
+                }
+                if timeline {
+                    if source {
+                        place.settings = std.mem.take(mut own)
+                    } else {
+                        let settings = base.choices(target.instruments, after) ?? {
+                            // Some commands have already installed this change.
+                            let same = after.choices(target.instruments, after) ?? return .None
+                            if !same.is_empty() { return .None }
+                            move same
+                        }
+                        place.settings = move settings
+                    }
+                }
+                if source && place.settings.is_empty() && !(place.name is .Some(n) && n != p.name) { continue }
+                r.views[score].push(move place)
             }
         }
+        r.players.push(move after)
     }
     .Some(move r)
 }
@@ -126,8 +171,9 @@ pub fn InstrumentRevision.take(mut r: InstrumentRevision, score: u64) -> Vec<Pla
 pub fn InstrumentRevision.project(r: InstrumentRevision, at: PlayerPlace, s: Score) -> Part {
     let p: view PlayerInstruments = r.players[at.row]
     let local = s.parts[at.part].clone()
-    if at.replacement { local.name = p.name.clone() }
+    if at.name is .Some(name) { local.name = name.clone() }
     if at.timeline { local.instruments = p.instruments.clone() }
+    for change in at.settings { change.settings.apply(mut local.instruments[change.at].value) }
     if at.spelling { local.prefer_sharp_flat = p.spelling }
     move local
 }
