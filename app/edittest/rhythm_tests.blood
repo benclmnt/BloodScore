@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: MIT
+namespace edittest
+
+// An unchanged number of attacks can hide a shifted subdivision. Compare
+// every key down and key up at its performed tick, including repeated bars.
+fn key_edges(s: ms_score.Score, options: ms_midi.Options) -> Vec<(i64, u8, bool)> {
+    let file = ms_midi.render(s, options) ?? return []
+    let edges: Vec<(i64, u8, bool)> = []
+    for track in file.tracks {
+        for e in track.events {
+            if e.note_on() || e.note_off() { edges.push((e.tick, e.a, e.note_on())) }
+        }
+    }
+    edges.sort()
+    edges
+}
+
+priv fn tied_beat(first: bool, roll: str, mark: str, head: str) -> str {
+    let tie = if first { "<Tie/><next><location><fractions>1/4</fractions></location></next>" }
+        else { "<prev><location><fractions>-1/4</fractions></location></prev>" }
+    let stroke = if roll.is_empty() { "" } else { "<TremoloSingleChord><subtype>$roll</subtype></TremoloSingleChord>" }
+    let note = "<Note><Spanner type='Tie'>$tie</Spanner>$head<pitch>60</pitch><tpc>14</tpc></Note>"
+    "$mark<Chord><durationType>quarter</durationType>$stroke$note</Chord>"
+}
+
+// Only equal adjacent readings can be represented by one longer head.
+// A fermata holds the written value, even if playback joins a tie.
+@derive(Eq)
+priv struct HeldBeat {
+    head: WrittenHead
+    roll: Option<i32>
+}
+
+priv fn held_beat(s: ms_score.Score, cr: ms_score.ItemId) -> HeldBeat {
+    let roll = s.child(cr, .TremoloSinglechord)
+    HeldBeat { head: written_head(s, s.top_note(cr)),
+        roll: if roll.ok() { .Some(s.get_int(roll, .TremoloType)) } else { .None } }
+}
+
+priv fn holds(s: ms_score.Score) -> Vec<(i32, i32)> {
+    let spans: Vec<(i32, i32)> = []
+    for id in s.annotations(.Fermata) {
+        let at = s.tick(id)
+        let cr = ms_edit.cr_at(s, at, s.track(id))
+        spans.push((at.ticks(), if cr.ok() { at.add(s.actual_ticks(cr)).ticks() } else { -1 }))
+    }
+    spans
+}
+
+// The plain second pair gives even a protected first pair a real edit
+// to undo. Check the two original beats against the head covering each.
+priv fn regroup_difference(a: str, b: str, joins: bool) -> str needs { bscore.Machine, std.tasks.Tasks } {
+    let control = "${tied_beat(true, "", "", "")}${tied_beat(false, "", "", "")}"
+    let bar = "<Measure><voice>$a$b$control</voice></Measure>"
+    let xml = "<museScore version='4.70'><Score><Part><Staff/><Instrument/></Part><Staff>$bar</Staff></Score></museScore>"
+    let e = ms_edit.Editor.new(ms_score.Doc.new(ms_mscx.read_mscx(xml) ?? return "source"))
+    let beats: Vec<HeldBeat> = []
+    for i in 0i32..4 {
+        let cr = ms_edit.cr_at(e.s(), ms_score.Fraction.new(i, 4), 0)
+        if !cr.ok() || !(e.s().kind(cr) is .Chord) { return "source beat $i" }
+        beats.push(held_beat(e.s(), cr))
+    }
+    let fermatas = holds(e.s())
+    // SoundFont divides the roll in score ticks. SMF divides each
+    // written value into thousandths and extends its last tied stroke,
+    // so equivalent written divisions can have different MIDI gates.
+    let options = ms_midi.Options { soundfont: true }
+    let played = key_edges(e.s(), options)
+    if played.is_empty() || joins != (beats[0] == beats[1] && fermatas.is_empty()) { return "source readings" }
+    e.select_all()
+    if !ms_edit.run_edit(mut e, "reset-groupings") { return "unknown edit" }
+    check_history(mut e) { d, edited =>
+        let s: view ms_score.Score = d.scores[0]
+        let now = holds(s)
+        if now != fermatas { return "fermata spans $now expected $fermatas" }
+        let edges = key_edges(s, options)
+        if edges != played {
+            for k in 0..std.num.min(edges.len(), played.len()) {
+                if edges[k] != played[k] { return "SoundFont edge $k ${edges[k]} expected ${played[k]}" }
+            }
+            return "SoundFont edges ${edges.len()} expected ${played.len()}"
+        }
+        for i in 0i32..4 {
+            let together = edited && (i >= 2 || joins)
+            let start = if together { i - i % 2 } else { i }
+            let cr = ms_edit.cr_at(s, ms_score.Fraction.new(start, 4), 0)
+            if !cr.ok() || !(s.kind(cr) is .Chord) { return "missing beat $i" }
+            if held_beat(s, cr) != beats[i.to_u64()] { return "head or roll changed at beat $i" }
+            if s.actual_ticks(cr).ticks() != (if together { 960 } else { 480 }) { return "wrong span at beat $i" }
+            let n = s.note(s.top_note(cr))
+            if n.tie_for.ok() != (!together && i % 2 == 0) || n.tie_back.ok() != (!together && i % 2 == 1) { return "wrong tie at beat $i" }
+        }
+        ""
+    }
+}
+
+test "regroup preserves each tremolo subdivision and the release of a held value" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let faults: Vec<str> = []
+            let hold = "<Fermata><subtype>fermataAbove</subtype></Fermata>"
+            for x in ["", "r16", "r32"] {
+                for y in ["", "r16", "r32"] {
+                    let why = regroup_difference(tied_beat(true, x, "", ""), tied_beat(false, y, "", ""), x == y)
+                    if !why.is_empty() { faults.push("roll $x/$y $why") }
+                }
+            }
+            for (x, y) in [(hold.clone(), ""), ("", hold.clone()), (hold.clone(), hold)] {
+                let why = regroup_difference(tied_beat(true, "", x, ""), tied_beat(false, "", y, ""), false)
+                if !why.is_empty() { faults.push("hold $x/$y $why") }
+            }
+            let detail = std.text.join(faults, "\n")
+            std.test.assert_eq("regroup $detail", detail, "")
+        }
+    }
+}
+
+test "regroup preserves a tied continuation's own head, sign and events" {
+    provide { std.sys.Host } {
+        provide { bscore.Machine, std.tasks.Tasks.Deterministic } {
+            let faults: Vec<str> = []
+            for mark in ["<head>cross</head>", "<ghost>1</ghost>", "<visible>0</visible>", "<color r='255' g='0' b='0' a='255'/>",
+                "<Events><Event><len>500</len></Event></Events>",
+                "<Accidental><role>1</role><subtype>accidentalNatural</subtype><bracket>1</bracket></Accidental>"] {
+                let why = regroup_difference(tied_beat(true, "", "", ""), tied_beat(false, "", "", mark), false)
+                if !why.is_empty() { faults.push("$mark $why") }
+            }
+            let detail = std.text.join(faults, "\n")
+            std.test.assert_eq("continuation $detail", detail, "")
+        }
+    }
+}
