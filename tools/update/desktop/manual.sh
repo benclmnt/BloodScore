@@ -16,7 +16,7 @@ case $(uname -s) in
         [[ $pin =~ ^[0-9a-f]{64}$ ]] || exit 1
         echo "$pin  launcher.exe" | sha256sum -c -
         cp "$root/out/$archive" "$version.zip"
-        unzip -q "$version.zip" -d "$version"
+        pwsh -NoProfile -File "$root/tools/update/expand-windows.ps1" "$version.zip" "$version"
         ;;
     Linux)
         archive="BloodScore-studio-$version-x86_64-linux-gnu.tar.gz"

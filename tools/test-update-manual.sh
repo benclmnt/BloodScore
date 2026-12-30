@@ -35,7 +35,6 @@ trap cleanup EXIT
 # Copy before checking. Never unpack into an existing installation.
 unpack() {
     local version=$1 source=$2 expected=$3 dest=$4 folder=BloodScore archive
-    mkdir "$work/unpack"
     case $host in
         Darwin) archive=BloodScore.dmg ;;
         Linux) folder="BloodScore-studio-$version-x86_64-linux-gnu"; archive=$folder.tar.gz ;;
@@ -45,16 +44,17 @@ unpack() {
     if [[ $host == Darwin ]]; then
         (cd "$work" && echo "$expected  $archive" | shasum -a 256 -c -)
         mount_update_image "$work/$archive" "$work/mac" "$version"
-        mkdir "$work/unpack/$folder"
+        mkdir "$work/unpack" "$work/unpack/$folder"
         ditto "$work/mac/BloodScore.app" "$work/unpack/$folder/BloodScore.app"
         detach_update_image
         codesign --verify --strict --deep "$work/unpack/$folder/BloodScore.app"
     else
         (cd "$work" && echo "$expected  $archive" | sha256sum -c -)
         if [[ $host == Linux ]]; then
+            mkdir "$work/unpack"
             tar xzf "$work/$archive" -C "$work/unpack"
         else
-            unzip -q "$work/$archive" -d "$work/unpack"
+            pwsh -NoProfile -File "$ROOT/tools/update/expand-windows.ps1" "$work/$archive" "$work/unpack"
         fi
     fi
     rm "$work/$archive"

@@ -9,12 +9,12 @@ for patch in 3 4; do
     bash "$fixture/instrument.sh" "$patch"
     version=0.1.$patch
     pwsh -NoProfile -File tools/app-windows.ps1 -Reference "$REFERENCE" -Out "$version.zip"
-    unzip -q "$version.zip" -d "$version"
+    pwsh -NoProfile -File "$fixture/../expand-windows.ps1" "$version.zip" "$version"
 done
 cp "$fixture/zip.blood" pkg/update/desktop_zip.blood
 cp "$fixture/windows_tests.blood" pkg/update/desktop_tests.blood
 blood test --frozen pkg/update/desktop_tests.blood --timeout 300
-unzip -q installed.zip -d packages
+pwsh -NoProfile -File "$fixture/../expand-windows.ps1" installed.zip packages
 base=packages/BloodScore
 old=$(cat "$base/current")
 new=$(cat candidate)
