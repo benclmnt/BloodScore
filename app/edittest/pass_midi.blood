@@ -136,11 +136,83 @@ struct SpreadWindow {
     attacks: ms_edit.SpreadAttacks
 }
 
+// A controller belongs to the sounding channel, even when written on
+// another voice. Take the union of the original notes that stay on the
+// same instrument. An arriving note alone may use its new channel freely.
+@derive(Copy)
+struct ExpressionSpan {
+    slot: u16
+    from: i64
+    to: i64
+}
+
+priv fn stationary_notes(file: ms_midi.File, route: ms_score.RepeatList, w: SpreadWindow) -> Vec<ExpressionSpan> {
+    let edges: Vec<(u16, i64, i32)> = []
+    for staff in 0..file.tracks.len() {
+        for e in file.tracks[staff].events {
+            if !e.note_on() && !e.note_off() { continue }
+            // The release carries its attack's origin even across the
+            // boundary. A voice transfer keeps the destination's music.
+            let at = route.written(e.origin.to_i32())
+            if at >= w.from && at < w.to && staff >= w.first && staff < w.limit &&
+                (staff == w.first || w.attacks is .Chords) { continue }
+            let slot = file.patches[e.lane.to_u64()].source ?? e.lane
+            edges.push((slot, e.tick, if e.note_on() { 1 } else { -1 }))
+        }
+    }
+    edges.sort()
+    let spans: Vec<ExpressionSpan> = []
+    let (i, count, start) = (0u64, 0i32, 0i64)
+    while i < edges.len() {
+        let (slot, tick, _) = edges[i]
+        if i == 0 || edges[i - 1].0 != slot { count = 0 }
+        if count == 0 { start = tick }
+        while i < edges.len() && edges[i].0 == slot && edges[i].1 == tick {
+            count += edges[i].2
+            i += 1
+        }
+        if count == 0 && start < tick { spans.push(ExpressionSpan { slot, from: start, to: tick }) }
+    }
+    spans
+}
+
+@derive(Copy, Eq)
+struct ChannelLevel {
+    slot: u16
+    tick: i64
+    value: u8
+}
+
+// Evaluate both timelines over exactly the same half-open spans. A
+// change in silence matters only if still in force at the next attack.
+fn heard_expression(points: [ExpressionLevel], spans: [ExpressionSpan]) -> Vec<ChannelLevel> {
+    let heard: Vec<ChannelLevel> = []
+    let i = 0u64
+    let value = ms_synth.NATURAL_EXPRESSION
+    for j in 0..spans.len() {
+        let span = spans[j]
+        if j == 0 || spans[j - 1].slot != span.slot { value = ms_synth.NATURAL_EXPRESSION }
+        while i < points.len() && points[i].slot < span.slot { i += 1 }
+        while i < points.len() && points[i].slot == span.slot && points[i].tick <= span.from {
+            value = points[i].value
+            i += 1
+        }
+        heard.push(ChannelLevel { slot: span.slot, tick: span.from, value })
+        while i < points.len() && points[i].slot == span.slot && points[i].tick < span.to {
+            value = points[i].value
+            heard.push(ChannelLevel { slot: span.slot, tick: points[i].tick, value })
+            i += 1
+        }
+    }
+    heard
+}
+
 struct VoiceLevels {
     spread: Option<SpreadWindow>
     midi: Vec<AttackLevel>
     soundfont: Vec<AttackLevel>
     expression: Vec<ExpressionLevel>
+    spans: Vec<ExpressionSpan>
 }
 
 @derive(Copy)
@@ -177,10 +249,10 @@ priv fn rendered_levels(s: ms_score.Score, spread: Option<SpreadWindow> = .None,
     let midi = attack_levels(standard, route, spread, false, performance)
     let (file, timeline) = ms_midi.render_timed(s, ms_midi.Options { soundfont: true })?
     let soundfont = attack_levels(file, timeline, spread, true, performance)
-    // An exchange keeps the same instruments. Explode may give the
-    // moved notes a different instrument with its own controllers.
-    let expression = if spread.is_none() { expression_levels(file, .Instrument) } else { [] }
-    VoiceLevels { spread, midi, soundfont, expression }
+    let expression = expression_levels(file, .Instrument)
+    let spans: Vec<ExpressionSpan> = []
+    if performance is .Before && spread is .Some(w) { spans = stationary_notes(file, timeline, w) }
+    VoiceLevels { spread, midi, soundfont, expression, spans }
 }
 
 fn voice_levels(s: ms_score.Score, rows: [ms_edit.Content], c: ms_edit.Contract) -> Option<VoiceLevels> fails { ms_midi.Error } {
@@ -232,6 +304,17 @@ fn check_levels(expected: Option<VoiceLevels>, s: ms_score.Score) -> str {
     if !midi.is_empty() { return midi }
     let synth = attack_difference("$action SoundFont", before.soundfont, after.soundfont)
     if !synth.is_empty() { return synth }
+    if before.spread.is_some() {
+        let a = heard_expression(before.expression, before.spans)
+        let b = heard_expression(after.expression, before.spans)
+        for i in 0..std.num.max(a.len(), b.len()) {
+            if i < a.len() && i < b.len() && a[i] == b[i] { continue }
+            let old = if i < a.len() { "lane ${a[i].slot} tick ${a[i].tick} value ${a[i].value}" } else { "none" }
+            let new = if i < b.len() { "lane ${b[i].slot} tick ${b[i].tick} value ${b[i].value}" } else { "none" }
+            return "explode SoundFont CC11 $old became $new"
+        }
+        return ""
+    }
     let a = before.expression
     let b = after.expression
     for i in 0..std.num.max(a.len(), b.len()) {
