@@ -842,8 +842,10 @@ cannot also change the expected result.
 
 ## Entering a note from a linked part
 
-In `part-slots.mscx` the last triplet member is a note in the score
-and a rest in the part. `case triplet-entry 1 0` enters B from the
+In `part-slots.mscx` the first triplet chord and its note are linked across
+the two scores. Without those links, 4.x treats the matching chord as
+independent and refuses to overwrite it. The last triplet member is a
+note in the score and a rest in the part. `case triplet-entry 1 0` enters B from the
 part at the first slot. `case triplet-entry 0 1` edits the second slot
 from the master. After either edit, both reopened scores must contain
 the new pitch in a complete triplet and retain the original last member.
