@@ -17,10 +17,19 @@ fn Editor.move_music(mut e: Editor, name: str, effect: Effect, edit: (mut Editor
     if whole { c.resolve_tracks(e.doc) }
     let before = inventory(e.doc)
     let levels = ms_midi.playback_dynamics(e.s())
-    let done = e.keep_if(name, edit) { e =>
+    // Where Explode takes each voice, in the score that is shown.
+    let shown = c.clone()
+    if effect is .Explode { shown.resolve_spread(e.s()) }
+    let had: Set<(u64, i32)> = Set.new()
+    for a in attacks(e.s()) { had.insert((a.track, a.tick.ticks())) }
+    let done = e.keep_if(name, { mut e =>
+        if !edit(mut e) { return false }
+        if effect is .Explode { e.restate_levels(shown, had, levels) }
+        true
+    }) { e =>
         let after = inventory(e.doc)
         let targets = [i for i in e.view.sel.staff..e.view.sel.staff_end]
-        if !has_all(before, after, e.shown_as(), sources, targets) || c.changes_levels(before, e.shown_as(), targets, levels, ms_midi.playback_dynamics(e.s())) { return false }
+        if !has_all(before, after, e.shown_as(), sources, targets) || shown.changes_levels(e.s(), had, targets, levels, ms_midi.playback_dynamics(e.s())) { return false }
         // What the edit chose by itself has to be free, and stays as it was but for the music that comes.
         if !c.others_keep(before, after, e.shown_as(), followed) || !whole && !c.others_keep(before, after, 0, in_score) { return false }
         if whole {
@@ -231,20 +240,84 @@ priv fn Content.staff(r: Content) -> u64 { r.track.to_u64() / ms_score.VOICES }
 /// What it is and on which beat, whatever its staff and voice.
 priv fn Content.anywhere(r: Content) -> Content { Content { score: 0, at: r.at, kind: r.kind, value: r.value, pitch: r.pitch, verse: r.verse, transition: r.transition } }
 
-/// A later dynamic can set the level of a crescendo before the edit, just
-/// as an earlier one can still be sounding afterwards. Compare each chord
-/// on its own track outside the edit. Inside an exchange follow the notes
-/// to their new track. Explode can spread a single chord over many staves.
-priv fn Contract.changes_levels(c: Contract, rows: [Content], score: u32, staves: Vec<u64>, before: ms_midi.PlaybackDynamics, after: ms_midi.PlaybackDynamics) -> bool {
+/// A chord on a track, or where one was.
+@derive(Copy, Eq)
+struct Attack { track: u64, tick: ms_score.Fraction }
+
+/// The chords of all voices, in time.
+priv fn attacks(s: ms_score.Score) -> Vec<Attack> {
+    let out: Vec<Attack> = []
+    let seg = s.first_segment(s.first_measure(), ms_score.SEG_CHORD_REST)
+    while seg.ok() {
+        for t in 0..s.ntracks() { if s.el(seg, t).ok() && s.kind(s.el(seg, t)) is .Chord { out.push(Attack { track: t, tick: s.tick(seg) }) } }
+        seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    out
+}
+
+/// The track that a chord comes from, if `had` are the chords before the edit. An exchange takes each voice to the other; Explode
+/// has a route for each voice, and leaves what a staff had before the music comes there.
+priv fn Contract.origin(c: Contract, a: Attack, had: Set<(u64, i32)>) -> u64 {
+    if a.tick < c.from || a.tick >= c.to { return a.track }
+    if c.effect is .Explode {
+        for (src, dst) in c.spread.routes {
+            if dst.to_u64() == a.track && had.contains((src.to_u64(), a.tick.ticks())) { return src.to_u64() }
+        }
+        return a.track
+    }
+    // Changing places works the same both ways.
+    voice_track(a.track.to_u16(), c.effect).to_u64()
+}
+
+/// Whether a chord plays at another level than where it comes from. A later dynamic can set the level of a crescendo before the
+/// edit, just as an earlier one can still be sounding afterwards, so all chords of these staves are compared.
+priv fn Contract.changes_levels(c: Contract, s: ms_score.Score, had: Set<(u64, i32)>, staves: Vec<u64>, before: ms_midi.PlaybackDynamics, after: ms_midi.PlaybackDynamics) -> bool {
     // An exchange keeps the instruments. Their expression controllers
     // can change even if every individual voice keeps its own curve.
     if c.effect is .Exchange && before.expression != after.expression { return true }
-    for r in rows {
-        if r.score != score || !(r.kind is .Chord) || r.cue || !staves.contains(r.staff()) { continue }
-        let inside = r.at >= c.from && r.at < c.to
-        if inside && c.effect is .Explode { continue }
-        let target = if inside { voice_track(r.track, c.effect) } else { r.track }
-        if !before.same_at(after, r.track.to_u64(), target.to_u64(), r.at.ticks()) { return true }
+    attacks(s).any { a => staves.contains(a.track / ms_score.VOICES) && !before.same_at(after, c.origin(a, had), a.track, a.tick.ticks()) }
+}
+
+/// Explode takes music away from the dynamics before it. Where it would play at another level on its new staff, the one that was in
+/// force stands again at its first note, and what comes later on that staff gets its own back.
+priv fn Editor.restate_levels(mut e: Editor, c: Contract, had: Set<(u64, i32)>, before: ms_midi.PlaybackDynamics) {
+    let moved = ms_midi.playback_dynamics(e.s())
+    let now = attacks(e.s())
+    let staves: Vec<u64> = []
+    for (_, dst) in c.spread.routes { if !staves.contains(dst.to_u64() / ms_score.VOICES) { staves.push(dst.to_u64() / ms_score.VOICES) } }
+    let marked: Vec<u64> = []
+    for (_, dst) in c.spread.routes {
+        let track = dst.to_u64()
+        for a in now {
+            if a.track != track || a.tick < c.from || a.tick >= c.to { continue }
+            let from = c.origin(a, had)
+            if before.same_at(moved, from, track, a.tick.ticks()) { continue }
+            if before.mark(from, a.tick.ticks()) is .Some(mark) {
+                e.restate(a, mark, now)
+                marked.push(track / ms_score.VOICES)
+            }
+            break
+        }
     }
-    false
+    if marked.is_empty() { return }
+    let after = ms_midi.playback_dynamics(e.s())
+    let done: Vec<u64> = []
+    for a in now {
+        if a.tick < c.to || !staves.contains(a.track / ms_score.VOICES) || done.contains(a.track) { continue }
+        // Only what the marks above changed; anything else is a reason to refuse.
+        if !before.same_at(moved, a.track, a.track, a.tick.ticks()) || before.same_at(after, a.track, a.track, a.tick.ticks()) { continue }
+        done.push(a.track)
+        if before.mark(a.track, a.tick.ticks()) is .Some(mark) { e.restate(a, mark, now) }
+    }
+}
+
+/// Puts a dynamic at a chord, for its staff, or for its voice if others play there, too.
+priv fn Editor.restate(mut e: Editor, a: Attack, mark: (ms_score.DynamicType, i32), all: [Attack]) {
+    let staff = a.track / ms_score.VOICES
+    let shared = all.any { x => x.track != a.track && x.track / ms_score.VOICES == staff }
+    let id = annotate(mut e, .Dynamic, TextPlace { tick: a.tick, track: a.track, cr: cr_at(e.s(), a.tick, a.track) }, "")
+    e.set_dynamic(id, mark.0)
+    let voices: ms_score.VoiceAssignment = if shared { .CurrentVoiceOnly } else { .AllVoiceInStaff }
+    e.set(id, .VoiceAssignment, .Int(voices.to_int()))
+    if e.s().dynamic_velocity(id) != mark.1 { e.set(id, .Velocity, .Int(mark.1)) }
 }
