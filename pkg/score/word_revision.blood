@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: MIT
+namespace ms_score
+
+/// Wording belongs to a particular field. The start of a line can
+/// agree with the score while the continuation has its own reading.
+priv fn ElementType.labels(kind: ElementType) -> Vec<Pid> {
+    if kind.is_text() { return [Pid.Text] }
+    if kind.is_text_line() { return [Pid.BeginText, .ContinueText, .EndText] }
+    if kind is .Glissando { return [Pid.GlissText] }
+    []
+}
+
+pub fn ElementType.owns_words(kind: ElementType, pid: Pid) -> bool {
+    if kind.is_text() { return pid.property_link() is .Words }
+    // A glissando caption follows appearance. Its part can detach
+    // the caption locally, but removal still erases the entire line.
+    pid.property_link() is .Common && kind.labels().contains(pid)
+}
+
+priv struct Reading {
+    fields: Vec<(Pid, Wording)>
+}
+
+priv fn Score.reading(s: Score, id: ItemId, fields: [Pid]) -> Reading {
+    Reading { fields: [(pid, read_words(s.get_str(id, pid)).0) for pid in fields] }
+}
+
+@derive(Copy)
+pub enum WordAction {
+    Set
+    Reset(bool)
+}
+
+@derive(Copy)
+priv struct Write {
+    id: ItemId
+    pid: Pid
+    action: WordAction
+}
+
+/// Sparse input to one revision. A font edit can rewrite the markup,
+/// and a subtype edit can change an implicit dynamic before text entry.
+pub struct WordEdits {
+    priv before: Map<ItemId, Reading> = Map.new()
+    priv writes: Vec<Write> = []
+}
+
+pub fn WordEdits.new() -> WordEdits { WordEdits {} }
+
+pub fn WordEdits.remember(mut edits: WordEdits, s: Score, id: ItemId) {
+    if s.item(id).link == 0 || edits.before.contains(id) { return }
+    let fields = s.kind(id).labels()
+    if !fields.is_empty() { edits.before.insert(id, s.reading(id, fields)) }
+}
+
+pub fn WordEdits.write(mut edits: WordEdits, s: Score, id: ItemId, pid: Pid, action: WordAction) -> bool {
+    if !s.kind(id).owns_words(pid) { return false }
+    if s.item(id).link != 0 && s.original(id) == id { edits.writes.push(Write { id, pid, action }) }
+    true
+}
+
+pub enum WordSetting {
+    Set(PropVal)
+    Reset(bool)
+}
+
+pub struct WordChange {
+    pub pid: Pid
+    pub setting: WordSetting
+    pub targets: Vec<PropertyOwner> = []
+}
+
+pub struct WordRevision {
+    pub changes: Vec<WordChange> = []
+}
+
+priv fn Reading.agrees(a: Reading, b: Reading, field: Option<Pid>) -> bool {
+    for i in 0..a.fields.len() {
+        let (pid, words) = a.fields[i]
+        if field is .Some(p) && p != pid { continue }
+        if words != b.fields[i].1 { return false }
+    }
+    true
+}
+
+/// A link proves membership, not agreement. Resolve against the
+/// original readings of *all* participants before publishing any
+/// settings. No target can become the source of a later projection.
+pub fn Doc.word_revision(d: Doc, from: u64, edits: WordEdits, alone: bool) -> WordRevision fails { WordConflict } {
+    if edits.before.is_empty() { return WordRevision {} }
+    let src: view Score = d.scores[from]
+    let groups: Map<(u32, ElementType), u64> = Map.new()
+    let removed: Vec<ItemId> = []
+    for id in edits.before.keys_view() {
+        if src.item(id).flags & REMOVED != 0 { removed.push(id) }
+    }
+    for id in removed { groups.insert((src.item(id).link, src.kind(id)), 0) }
+    // Last write wins for a shared field, even when the selection
+    // contained two linked staves. Keep the order of different fields.
+    let last: Map<(u32, ElementType, Pid), u64> = Map.new()
+    for i in 0..edits.writes.len() {
+        let w = edits.writes[i]
+        let link = src.item(w.id).link
+        if link == 0 || !src.alive(w.id) { continue }
+        groups.insert((link, src.kind(w.id)), 0)
+        last.insert((link, src.kind(w.id), w.pid), i)
+    }
+    let revision = WordRevision {}
+    if groups.is_empty() { return revision }
+    let targets: Vec<Vec<PropertyOwner>> = []
+    for key in groups.keys_view().to_vec() {
+        groups.insert(key, targets.len())
+        targets.push([])
+    }
+    for score in 0..d.scores.len() {
+        if !d.is_used(score) || alone && score != from { continue }
+        let s: view Score = d.scores[score]
+        for i in 1..s.items.len() {
+            let item: view Item = s.items[i]
+            if item.link == 0 { continue }
+            let key = (item.link, item.kind)
+            let .Some(row) = groups.lookup(key) else { continue }
+            let id = ItemId.of(i)
+            if s.alive(id) { targets[row].push(PropertyOwner { score, item: id }) }
+        }
+    }
+    // Erasing the whole mark would also erase explicitly unlinked text.
+    for id in removed {
+        let .Some(row) = groups.lookup((src.item(id).link, src.kind(id))) else { continue }
+        for target in targets[row] { d.check_words(from, edits, id, target, .None)? }
+    }
+    for i in 0..edits.writes.len() {
+        let w = edits.writes[i]
+        let link = src.item(w.id).link
+        let kind = src.kind(w.id)
+        if last.lookup((link, kind, w.pid)) != .Some(i) { continue }
+        let .Some(row) = groups.lookup((link, kind)) else { continue }
+        let setting: WordSetting = if w.action is .Reset(whole) { .Reset(whole) } else { .Set(src.get(w.id, w.pid)) }
+        let change = WordChange { pid: w.pid, setting: move setting }
+        for target in targets[row] {
+            if target.score == from && target.item == w.id { continue }
+            if !d.shares_property(from, w.id, target.score, target.item, w.pid) { continue }
+            if kind.labels().contains(w.pid) { d.check_words(from, edits, w.id, target, .Some(w.pid))? }
+            change.targets.push(target)
+        }
+        if !change.targets.is_empty() { revision.changes.push(move change) }
+    }
+    move revision
+}
+
+@derive(Copy)
+pub struct WordConflict { pub source: ItemId }
+
+priv fn Doc.check_words(d: Doc, from: u64, edits: WordEdits, id: ItemId, target: PropertyOwner, field: Option<Pid>) fails { WordConflict } {
+    let .Some(before) = edits.before.get_view(id) else { fail WordConflict { source: id } }
+    if from == target.score && edits.before.get_view(target.item) is .Some(old) {
+        if !before.agrees(old, field) { fail WordConflict { source: id } }
+    } else if !before.agrees(d.scores[target.score].reading(target.item, d.scores[from].kind(id).labels()), field) {
+        fail WordConflict { source: id }
+    }
+}

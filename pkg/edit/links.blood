@@ -33,7 +33,7 @@ enum OriginalRow {
 struct PropertyEdit {
     pid: ms_score.Pid
     when: u64
-    font: Option<FontEdit> = .None
+    font: Option<ms_score.WordAction> = .None
 }
 
 /// An item the action touched, with what it was like before.
@@ -55,8 +55,6 @@ struct Journal {
     items: Vec<Touched> = []
     /// Item -> position in `items`.
     index: Map<u32, u64>
-    /// The first reading, before any change to the markup or the words.
-    words: Map<ms_score.ItemId, ms_score.Wording> = Map.new()
     /// The measures and frames as they were, if some were added or removed.
     measures: Option<Vec<ms_score.ItemId>> = .None
     measure_staves: Vec<(ms_score.ItemId, u64)> = []
@@ -156,12 +154,6 @@ priv fn Touched.record(mut t: Touched, change: PropertyEdit) {
     } else { t.properties.push(change) }
 }
 
-priv fn Journal.remember_words(mut j: Journal, at: u64, value: Option<ms_score.OwnValue>) {
-    let t: view Touched = j.items[at]
-    if !t.was || t.old.link == 0 || j.words.contains(t.id) { return }
-    j.words.insert(t.id, t.old.wording(value))
-}
-
 priv fn Change.property_of(c: Change, id: ms_score.ItemId) -> bool {
     match c.what {
         .Prop { id: x, .. } | .Font { id: x, .. } => x == id
@@ -177,13 +169,14 @@ fn Journal.changed_after(j: Journal, id: ms_score.ItemId, pid: ms_score.Pid, whe
 
 /// The changes of the open action to the edited score. None if there are none to follow: an action that edits
 /// several scores, or arranges the staves of one, sees to all of them itself.
-fn Editor.journal(e: Editor) -> Option<Journal> {
+fn Editor.journal(e: Editor, rest: bool = false) -> Option<Journal> {
     let .Some(m) = e.history.pending() else { return .None }
     let j = Journal { index: Map.new<u32, u64>() }
     let n = m.ops.len()
     if n == 0 { return .None }
     for i in 0..n {
         if m.ops[i].score.to_u64() != e.view.cur { return .None }
+        if !rest && m.ops[i].owner is .Label { continue }
         match m.ops[i].what {
             .Item { id, item } => {
                 let at = j.touch(id, item, (item.flags & ms_score.REMOVED) == 0)
@@ -211,14 +204,12 @@ fn Editor.journal(e: Editor) -> Option<Journal> {
                 if i + 2 < n && m.ops[i + 2].property_of(id) && m.ops[i + 1].what is .Item { .. } { continue }
                 j.items[at].row = true
             }
-            .Prop { id, pid, value } => {
+            .Prop { id, pid, .. } => {
                 let at = j.touch(id, e.s().item(id), true)
-                if pid is .Text { j.remember_words(at, value) }
                 j.items[at].record(PropertyEdit { pid, when: i })
             }
-            .Font { id, pid, edit, before } => {
+            .Font { id, pid, edit, .. } => {
                 let at = j.touch(id, e.s().item(id), true)
-                j.remember_words(at, before.view().text)
                 j.items[at].record(PropertyEdit { pid, when: i, font: .Some(edit) })
             }
             .MeasureStaff { measure, staff, .. } => if !j.measure_staves.contains((measure, staff)) { j.measure_staves.push((measure, staff)) }
@@ -278,7 +269,7 @@ priv fn Editor.drop_shown(mut e: Editor, j: Journal) {
 /// ever goes that way: nothing edits a copy. Rests that aren't shown now follow too, as they come back with what they had. What can't be changed in place is dropped, for `shape_rests` to copy anew.
 pub fn Editor.show_in_rests(mut e: Editor) {
     if !e.s().measures.any({ m => e.s().kind(m) is .Measure && e.s().measure(m).mmrest.ok() }) { return }
-    let .Some(j) = e.journal() else { return }
+    let .Some(j) = e.journal(true) else { return }
     e.drop_shown(j)
     let cur = e.view.cur
     let f = Follow { from: cur, to: cur, twins: [], bars: Map.new<u32, ms_score.ItemId>(), mates: Map.new<u32, Vec<ms_score.ItemId>>() }
@@ -320,11 +311,31 @@ fn Editor.follow_links(mut e: Editor) {
     let renewed = std.mem.take(mut e.renewed)
     let remade = std.mem.take(mut e.remade)
     let owed = std.mem.take(mut e.owed)
+    let labels = std.mem.replace(mut e.labels, ms_score.WordEdits.new())
     let players = std.mem.replace(mut e.players, ms_score.InstrumentEdits.new())
     let alone = std.mem.replace(mut e.alone, false)
     if !e.has_links() { return }
-    let .Some(j) = e.journal() else { return }
+    let .Some(pending) = e.history.pending() else { return }
     let from = e.view.cur
+    let only_labels = !pending.ops.is_empty() && pending.ops.all({ op => op.owner is .Label && op.score.to_u64() == from })
+    let other: Option<Journal> = if only_labels { .None } else { e.journal() }
+    if !only_labels && other.is_none() { return }
+    let wording = e.doc.word_revision(from, labels, alone) catch {
+        ms_score.WordConflict { source } => {
+            e.refusal = .Some(e.word_conflict(source))
+            return
+        }
+    }
+    let .Some(j) = other else {
+        for to in 0..e.doc.scores.len() {
+            e.view.cur = to
+            e.write_labels(wording)
+            e.settle()
+            e.labels = ms_score.WordEdits.new()
+        }
+        e.view.cur = from
+        return
+    }
     if from != 0 && !alone { e.part_goes_alone(j) }
     let top: u32 = e.doc.last_link
     for s in e.doc.scores { top = std.num.max(top, s.last_link()) }
@@ -356,6 +367,7 @@ fn Editor.follow_links(mut e: Editor) {
             return
         }
         e.view.cur = to
+        e.write_labels(wording)
         e.follow_into(mut f, j, inserted, changed_bars, instruments)
         if e.refusal.is_some() { e.view.cur = from; return }
         // Whether a word ends with a syllable that went is settled where that was edited, and taken over with the rest.
@@ -371,6 +383,7 @@ fn Editor.follow_links(mut e: Editor) {
         e.finish_marks()
         // What this inserted here is no news for the next one.
         e.inserted.clear()
+        e.labels = ms_score.WordEdits.new()
         e.players = ms_score.InstrumentEdits.new()
         e.signs.clear()
         e.unshared.clear()
@@ -416,29 +429,6 @@ priv fn Journal.division(j: Journal, s: ms_score.Score, id: ms_score.ItemId) -> 
     .Some(Division { measure, beat, written, length })
 }
 
-priv fn Journal.words_before(j: Journal, s: ms_score.Score, id: ms_score.ItemId) -> ms_score.Wording {
-    j.words.lookup(id) ?? s.item(id).wording(s.stored(id, .Text))
-}
-
-/// Ending text entry with an empty field removes the direction. That
-/// also removes the counterpart, even if its text was made independent.
-priv fn Follow.word_conflict(f: Follow, d: ms_score.Doc, j: Journal, prior: Journal, t: Touched) -> Option<EditRefusal> {
-    let src: view ms_score.Score = d.scores[f.from]
-    let dst: view ms_score.Score = d.scores[f.to]
-    let removing = gone(src, t.id)
-    if !removing && (!t.changed(.Text) || !alive_in(src, t.id)) { return .None }
-    let before = j.words_before(src, t.id)
-    for x in f.of(d, t.id) {
-        if !alive_in(dst, x) || prior.is_new(x) { continue }
-        if !removing && !d.shares_property(f.from, t.id, f.to, x, .Text) { continue }
-        if before == prior.words_before(dst, x) { continue }
-        let bar = src.measure_of(t.id)
-        if !bar.ok() { return .Some(.MoveMusic) }
-        return .Some(.LinkedWords { measure: src.measure(bar).no + 1, staff: src.staff_of(t.id) + 1 })
-    }
-    .None
-}
-
 /// A link identifies candidates. Only matching original readings can
 /// share the change, even if the action has already made them alike.
 priv fn Follow.conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRefusal> {
@@ -448,9 +438,6 @@ priv fn Follow.conflict(f: Follow, d: ms_score.Doc, j: Journal) -> Option<EditRe
     let prior: view Journal = if f.from == f.to { j } else { unchanged }
     let tied: Map<ms_score.ItemId, i32> = Map.new()
     for t in j.items {
-        if t.was && t.old.link != 0 && t.old.kind.is_text() {
-            if f.word_conflict(d, j, prior, t) is .Some(why) { return .Some(why) }
-        }
         if t.was && (t.row || t.placed) && src.kind(t.id).is_chord_rest() {
             let .Some(own) = j.division(src, t.id) else { continue }
             let .Some(bar) = f.bars.lookup(own.measure.raw) else { continue }
