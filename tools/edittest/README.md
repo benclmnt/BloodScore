@@ -247,6 +247,9 @@ compare the sounding open strings with standard tuning and playable
 range. Raise the B string to C and check both staves against the
 requested fret, displayed pitch and playback key, including when
 the notation keeps the original pitch. Repeat after MSCZ reopen.
+When the part has the only TAB, transpose chords whose notes compete
+for one string. Check playable frets through undo and redo, both with
+the part open and closed. Reopening must keep the same assignments.
 
 In `app/edittest/fret_rest_tests.blood`, select a rest or a range
 while the inactive cursor points elsewhere. Check that a fret
