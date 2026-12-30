@@ -224,6 +224,36 @@ def mnx_intervals(binary, root):
                 raise ValueError(f"staff {i} expected {wanted}, got {actual}")
 
 
+def capella_voices(binary, root, count):
+    # The file can describe six voices. Distinct pitches expose a
+    # truncated import even when every remaining voice fills the bar.
+    source, output = root / "voices.capx", root / "voices.mscx"
+    output.write_bytes(b"previous edition")
+    voices = [("C6", 72), ("A5", 69), ("F5", 65), ("D5", 62), ("B4", 59), ("G4", 55)][:count]
+    for sparse in ([False] if count == 4 else [False, True]):
+        rows, expected = [], []
+        for i, (name, pitch) in enumerate(voices):
+            objects = ""
+            if not sparse or not 1 <= i <= count - 4:
+                objects = (f'<chord><duration base="1/4"/><heads><head pitch="{name}"/></heads></chord>') * 3
+                expected.append([pitch] * 3)
+            rows.append(f"<voice><noteObjects>{objects}</noteObjects></voice>")
+        xml = ('<score><layout><staves><staffLayout description="a"/></staves></layout>'
+               '<systems><system><staves><staff layout="a" defaultTime="3/4"><voices>'
+               + "".join(rows) + '</voices></staff></staves></system></systems></score>')
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("score.xml", xml)
+        args = ["-o", output, source]
+        if count > 4 and not sparse:
+            check(binary, root, args, INPUT_REFUSED, root)
+            continue
+        check(binary, root, args, 0, root, output)
+        chords = ET.parse(output).findall("./Score/Staff/Measure/voice")
+        got = [[int(n.text) for n in v.findall("Chord/Note/pitch")] for v in chords]
+        if sorted(got) != sorted(expected):
+            raise ValueError(f"expected {expected}, got {got}")
+
+
 def mnx_overflow(binary, root, silent):
     events = [{"duration": {"base": "whole"}, "notes": [{"pitch": {"step": step, "octave": 4}}]}
               for step in "CDEFG"]
@@ -598,6 +628,8 @@ def exercise(binary, fixtures, root, case):
         return voice_bounds(binary, root)
     if case == "linked-voices":
         return linked_voices(binary, root, Path(os.environ["REFERENCE"]) / "src/vtest/scores/tablature-2.mscz")
+    if case.startswith("capella-"):
+        return capella_voices(binary, root, int(case.split("-")[1]))
     if case == "mnx-intervals":
         return mnx_intervals(binary, root)
     if case == "mnx-slash":
@@ -666,7 +698,7 @@ def main():
     for case in ("metadata", "tracks", "link", "destination", "sibling", "accents", "repack",
                  "in-place", "in-place-test", "archive", "linked-voices", "voice-bounds", "figures.musicxml", "figures.mxl",
                  "figure-numbers", "figure-rest", "parts.pdf", "parts.png", *cuts, *mei, "mnx-intervals", "mnx-five", "mnx-silent",
-                 "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", *HEAD_CASES):
+                 "capella-4", "capella-5", "capella-6", "mnx-slash", "mnx-kit", "mnx-shared", "drum-lines", *HEAD_CASES):
         with TemporaryDirectory(prefix="edittest-") as tmp:
             try:
                 root = Path(tmp).resolve()
