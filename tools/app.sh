@@ -33,8 +33,7 @@ cp "$share/sound/MS Basic.sf3" "$share/sound/MS Basic_License.md" "$res/sound/"
 cp design/logo/downbeat/AppIcon.icns "$res/AppIcon.icns"
 # Made of `document.svg` with `sips -s format png -z N N` for each size and `iconutil -c icns`; the former can't draw while nobody is logged in.
 cp app/studio/document.icns "$res/Document.icns"
-version="$(sed -n 's/^const VERSION: str = "\(.*\)"$/\1/p' app/studio/state.blood)"
-[ -n "$version" ] || { echo "app.sh: no VERSION in app/studio/state.blood" >&2; exit 1; }
+version="$(tools/version.sh)"
 
 # The formats come from the studio's own list.
 exts="$(sed -n 's/^const OPEN_TYPES: str = "\(.*\)"$/\1/p' app/studio/main.blood)"

@@ -9,18 +9,20 @@ fixture="$ROOT/tools/update/desktop"
 work=$(mktemp -d /tmp/desktop.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 cd "$ROOT"
-git ls-files -z app pkg workspace.blood package.lock | tar -cf - --null -T - | tar -C "$work" -xf -
+git ls-files -z app pkg workspace.blood package.lock LICENSE LICENSE-MIT NOTICE design/logo/downbeat tools |
+    tar -cf - --null -T - | tar -C "$work" -xf -
 cd "$work"
+# Give tools/env.sh a local root and keep the reference checkout outside it.
+git init -q
+export REFERENCE
 touch .desktop-rehearsal
 umask 022
 for patch in 9 10; do
     bash "$fixture/instrument.sh" "$patch"
     app="BloodScore-studio-0.1.$patch-x86_64-linux-gnu"
-    mkdir -p "$app/bin" "$app/Resources/sound"
-    cp -R pkg/draw/fonts app/studio/assets "$app/Resources/"
-    cp "$REFERENCE/src/share/sound/MS Basic.sf3" "$app/Resources/sound/"
-    blood build --frozen bscore.main -o "$app/bin/bscore"
-    blood build --frozen studio.main -o "$app/bin/bloodscore"
+    tools/app-linux.sh --studio
+    tar -xzf "out/$app.tar.gz"
+    rm "out/$app.tar.gz"
 done
 cp "$fixture/package_tests.blood" pkg/update/desktop_tests.blood
 blood test --frozen pkg/update/desktop_tests.blood -k 'certify both desktop rehearsal installations'

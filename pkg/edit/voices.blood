@@ -1130,29 +1130,13 @@ priv fn Editor.merge_voices(mut e: Editor, from: ms_score.Fraction, to: ms_score
         seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
     }
     let gone: Vec<ms_score.ItemId> = []
-    for seg in segs {
-        let main = e.s().el(seg, top)
-        if !main.ok() { continue }
-        let sounds = e.s().kind(main) is .Chord
-        // The chord tied to this one.
-        let tied = ms_score.NO_ITEM
-        for n in notes_of(e.s(), main) {
-            let tie = e.s().note(n).tie_back
-            if tie.ok() && e.s().spanner(tie).start.ok() {
-                tied = e.s().parent(e.s().spanner(tie).start)
-                break
-            }
-        }
-        for t in top + 1..top + ms_score.VOICES {
-            let x = e.s().el(seg, t)
-            if !x.ok() { continue }
-            let notes = e.s().kind(x) is .Chord
-            // What doesn't fit stays in its voice: a chord of another length, or marks that the first voice has others of.
-            if notes && !sounds || !(e.s().kind(x) is .Chord | .Rest) || !e.marks_fit(x, main) { continue }
-            if notes {
-                if e.s().chord_rest(x).ticks != e.s().chord_rest(main).ticks || !e.merge_graces(x, main) { continue }
+    for t in top + 1..top + ms_score.VOICES {
+        for plan in e.plan_merges(segs, t, top, from, to) {
+            let (x, main) = (plan.source, plan.target)
+            if e.s().kind(x) is .Chord {
+                e.merge_graces(plan.graces, main)
                 let there = notes_of(e.s(), main)
-                for n in notes_of(e.s(), x) { e.merge_note(n, main, tied, take_unison(e.s(), mut there, n)) }
+                for n in notes_of(e.s(), x) { e.merge_note(n, main, take_unison(e.s(), mut there, n)) }
             }
             for action in e.s().attachment_moves(x, main) {
                 match action {
@@ -1181,6 +1165,122 @@ priv fn Editor.merge_voices(mut e: Editor, from: ms_score.Fraction, to: ms_score
     }
 }
 
+/// A chord or rest can move only with all its grace notes.
+priv struct VoiceMerge {
+    source: ms_score.ItemId
+    target: ms_score.ItemId
+    graces: Vec<(ms_score.ItemId, ms_score.ItemId)>
+}
+
+/// Plan one voice against the first voice as it stands after the previous
+/// merges. Within a connected passage either all the beats fit or none move.
+priv fn Editor.plan_merges(e: Editor, segs: [ms_score.ItemId], track: u64, top: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> Vec<VoiceMerge> {
+    let s = e.s()
+    let spans = merge_spans(s, segs, track, top, from, to)
+    let moves: Vec<VoiceMerge> = []
+    let i: u64 = 0
+    for seg in segs {
+        let tick = s.tick(seg)
+        while i < spans.len() && tick > spans[i].last { i += 1 }
+        let linked = i < spans.len() && tick >= spans[i].first
+        if linked && spans[i].conflict { continue }
+        let x = s.el(seg, track)
+        if !x.ok() { continue }
+        let main = s.el(seg, top)
+        let plan = e.plan_merge(x, main)
+        if plan is .Some(move_here) { moves.push(move_here) }
+        else if linked {
+            spans[i].conflict = true
+            let keep = moves.len()
+            while keep > 0 && s.tick(moves[keep - 1].source) >= spans[i].first { keep -= 1 }
+            moves.truncate(keep)
+        }
+    }
+    moves
+}
+
+priv fn Editor.plan_merge(e: Editor, x: ms_score.ItemId, main: ms_score.ItemId) -> Option<VoiceMerge> {
+    let s = e.s()
+    if !main.ok() || !(s.kind(x) is .Chord | .Rest) || !e.marks_fit(x, main) { return .None }
+    let graces: Vec<(ms_score.ItemId, ms_score.ItemId)> = []
+    if s.kind(x) is .Chord {
+        if !(s.kind(main) is .Chord) || !can_share_heads(s, x, main) { return .None }
+        graces = e.grace_pairs(x, main) ?? return .None
+    }
+    .Some(VoiceMerge { source: x, target: main, graces })
+}
+
+/// The ends of a shared tie, hyphen or extension must move together.
+@derive(Copy, Eq, Ord)
+priv struct MergeSpan {
+    first: ms_score.Fraction
+    last: ms_score.Fraction
+    conflict: bool
+}
+
+priv fn merge_spans(s: ms_score.Score, segs: [ms_score.ItemId], track: u64, top: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> Vec<MergeSpan> {
+    let spans: Vec<MergeSpan> = []
+    // A shared tie can disappear only with both heads it used to join.
+    // Check both directions so a selection starting inside a chain counts.
+    for seg in segs {
+        let (a, b) = (s.el(seg, track), s.el(seg, top))
+        if !a.ok() || !b.ok() || !(s.kind(a) is .Chord && s.kind(b) is .Chord) { continue }
+        let n = s.first_child(a)
+        while n.ok() && s.kind(n) is .Note {
+            let head = s.note(n)
+            for tie in [head.tie_for, head.tie_back] {
+                if !tie.ok() || !(s.kind(tie) is .Tie) || !notes_of(s, b).any({ y => s.note(y).pitch == head.pitch }) { continue }
+                let line = s.spanner(tie)
+                if line.tick >= from && line.tick < s.tick(seg) { continue }
+                spans.push(MergeSpan { first: line.tick, last: line.tick2(), conflict: line.tick < from || line.tick2() >= to })
+            }
+            n = s.next(n)
+        }
+    }
+    // An intervening syllable in the same verse would stop a line early,
+    // whether the line belongs to the upper or the lower voice.
+    for x in s.lyrics {
+        let own = s.track(x)
+        if own != track && own != top || !s.alive(x) { continue }
+        let first = s.tick(x)
+        if first >= to { continue }
+        let last = first
+        if s.get(x, .LyricTicks) is .Fraction(ticks) && ticks != ms_score.OWN_CHORD && ticks.num > 0 { last = first.add(ticks) }
+        let dash = (ms_score.LyricsSyllabic.from_int(s.get_int(x, .Syllabic)) ?? .Single) is .Begin | .Middle
+        if !dash && last == first { continue }
+        let other = if own == track { top } else { track }
+        let verse = s.get_int(x, .Verse)
+        let side: Option<bool> = .Some(s.is_above(x))
+        let start = s.segment_of(s.parent(x))
+        if !start.ok() { continue }
+        let seg = s.next_segment_across(start, ms_score.SEG_CHORD_REST)
+        let conflict = false
+        while seg.ok() && (dash || s.tick(seg) <= last) {
+            let here = s.el(seg, own)
+            let there = s.el(seg, other)
+            if dash && here.ok() && s.syllable_at(here, verse, side).ok() {
+                last = last.max(s.tick(seg))
+                dash = false
+                if s.tick(seg) == last { break }
+            }
+            if there.ok() && s.syllable_at(there, verse, side).ok() { conflict = true }
+            seg = s.next_segment_across(seg, ms_score.SEG_CHORD_REST)
+        }
+        if dash { last = ms_score.FRACTION_MAX }
+        if last < from { continue }
+        spans.push(MergeSpan { first, last, conflict: conflict || first < from || last >= to })
+    }
+    spans.sort()
+    let runs: Vec<MergeSpan> = []
+    for span in spans {
+        if runs.is_empty() || runs[runs.len() - 1].last < span.first { runs.push(span); continue }
+        let i = runs.len() - 1
+        runs[i].last = runs[i].last.max(span.last)
+        runs[i].conflict = runs[i].conflict || span.conflict
+    }
+    runs
+}
+
 /// Whether all that a chord or rest has, but for its notes, can go to another one, or is there already.
 priv fn Editor.marks_fit(e: Editor, from: ms_score.ItemId, to: ms_score.ItemId) -> bool {
     let s = e.s()
@@ -1201,14 +1301,17 @@ priv fn Editor.marks_fit(e: Editor, from: ms_score.ItemId, to: ms_score.ItemId) 
 
 /// Whether two marks say the same.
 priv fn is_same_mark(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> bool {
-    s.kind(a) == s.kind(b) && s.item(a).sub == s.item(b).sub && s.get_str(a, .Text) == s.get_str(b, .Text)
+    if s.kind(a) != s.kind(b) || s.item(a).sub != s.item(b).sub { return false }
+    let own = s.own_pids(a)
+    if own.len() != s.own_pids(b).len() { return false }
+    own.all { pid => s.stored(a, pid) == s.stored(b, pid) }
 }
 
 /// Match grace chords in playing order. As with principal chords of different
 /// lengths, leave incompatible rhythms in their own voice.
-priv fn Editor.merge_graces(mut e: Editor, from: ms_score.ItemId, to: ms_score.ItemId) -> bool {
+priv fn Editor.grace_pairs(e: Editor, from: ms_score.ItemId, to: ms_score.ItemId) -> Option<Vec<(ms_score.ItemId, ms_score.ItemId)>> {
     let first = e.s().after_notes(from)
-    if !first.ok() || !(e.s().kind(first) is .Chord) { return true }
+    if !first.ok() || !(e.s().kind(first) is .Chord) { return .Some([]) }
     let pairs: Vec<(ms_score.ItemId, ms_score.ItemId)> = []
     for after in [false, true] {
         let src = e.s().graces(from, after)
@@ -1220,13 +1323,16 @@ priv fn Editor.merge_graces(mut e: Editor, from: ms_score.ItemId, to: ms_score.I
             for x in src { pairs.push((x, ms_score.NO_ITEM)) }
             continue
         }
-        if src.len() != dst.len() { return false }
+        if src.len() != dst.len() { return .None }
         for i in 0..src.len() {
-            let (a, b) = (e.s().chord_rest(src[i]), e.s().chord_rest(dst[i]))
-            if a.grace != b.grace || a.ticks != b.ticks { return false }
+            if !can_share_heads(e.s(), src[i], dst[i]) { return .None }
             pairs.push((src[i], dst[i]))
         }
     }
+    .Some(pairs)
+}
+
+priv fn Editor.merge_graces(mut e: Editor, pairs: [(ms_score.ItemId, ms_score.ItemId)], to: ms_score.ItemId) {
     for (x, y) in pairs {
         // Another grace note of the same pitch stands for both, as with principal chords.
         let there = if y.ok() { notes_of(e.s(), y) } else { [] }
@@ -1242,6 +1348,39 @@ priv fn Editor.merge_graces(mut e: Editor, from: ms_score.ItemId, to: ms_score.I
             e.settle_slurs(copy)
         }
     }
+}
+
+/// Two voices can share a head only if both attack or sustain together.
+/// Shared ties must stay within their respective voices and join the same beats.
+priv fn same_tie(s: ms_score.Score, a: ms_score.ItemId, b: ms_score.ItemId) -> bool {
+    if !a.ok() || !b.ok() { return a == b }
+    if !(s.kind(a) is .Tie && s.kind(b) is .Tie) || !is_same_mark(s, a, b) { return false }
+    for id in [a, b] {
+        let x = s.spanner(id)
+        if !x.start.ok() || !x.end.ok() || s.track(x.start) != s.track(x.end) || x.ticks.num <= 0 { return false }
+        if is_grace(s, s.parent(x.start)) || is_grace(s, s.parent(x.end)) { return false }
+    }
+    s.spanner(a).tick == s.spanner(b).tick && s.spanner(a).ticks == s.spanner(b).ticks
+}
+
+priv fn can_share_heads(s: ms_score.Score, from: ms_score.ItemId, to: ms_score.ItemId) -> bool {
+    let (a, b) = (s.chord_rest(from), s.chord_rest(to))
+    if a.grace != b.grace || a.ticks != b.ticks || s.actual_ticks(from) != s.actual_ticks(to) { return false }
+    for (chord, other) in [(from, to), (to, from)] {
+        let n = s.first_child(chord)
+        while n.ok() && s.kind(n) is .Note {
+            let head = s.note(n)
+            if head.tie_for.ok() || head.tie_back.ok() {
+                let matching = [x for x in notes_of(s, other) if s.note(x).pitch == head.pitch]
+                if matching.len() > 1 { return false }
+                for x in matching {
+                    let same = s.note(x)
+                    if !same_tie(s, head.tie_for, same.tie_for) || !same_tie(s, head.tie_back, same.tie_back) { return false }
+                }
+            }
+            n = s.next(n)
+        }
+    }
     true
 }
 
@@ -1252,16 +1391,14 @@ priv fn take_unison(s: ms_score.Score, mut there: Vec<ms_score.ItemId>, note: ms
     .None
 }
 
-/// Gives the ties and lines of a note to another one of the same pitch, and what hangs on it. One that is there already stays: a
-/// note has one tie on each side.
+/// Share marks and lines. Matching ties already join the surviving heads.
 priv fn Editor.join_unison(mut e: Editor, from: ms_score.ItemId, to: ms_score.ItemId) {
     let lines: Vec<ms_score.ItemId> = []
     let c = e.s().first_child(from)
     while c.ok() {
-        if e.s().kind(c).is_spanner() { lines.push(c) }
+        if e.s().kind(c).is_spanner() && !(e.s().kind(c) is .Tie) { lines.push(c) }
         c = e.s().next(c)
     }
-    if e.s().note(from).tie_back.ok() { lines.push(e.s().note(from).tie_back) }
     let b = e.s().note(from).spanners_back
     while b.ok() {
         lines.push(b)
@@ -1271,10 +1408,7 @@ priv fn Editor.join_unison(mut e: Editor, from: ms_score.ItemId, to: ms_score.It
         let x = e.s().spanner(line).to_owned()
         if !x.start.ok() || !x.end.ok() { continue }
         let (start, end) = (if x.start == from { to } else { x.start }, if x.end == from { to } else { x.end })
-        if e.s().kind(line) is .Tie {
-            let (next, before) = (e.s().note(start).tie_for, e.s().note(end).tie_back)
-            if next.ok() && next != line || before.ok() && before != line { continue }
-        } else if e.joined_alike(line, start, end) { continue }
+        if e.joined_alike(line, start, end) { continue }
         e.rehook(line, start, end)
     }
     let marks: Vec<ms_score.ItemId> = []
@@ -1335,16 +1469,10 @@ priv fn Editor.all_go(e: Editor, cr: ms_score.ItemId, gone: Set<u32>) -> bool {
 }
 
 /// Puts a note of another voice into a chord, with its looks, marks and lines, unless one there stands for it.
-priv fn Editor.merge_note(mut e: Editor, note: ms_score.ItemId, to: ms_score.ItemId, tied: ms_score.ItemId, unison: Option<ms_score.ItemId>) {
+priv fn Editor.merge_note(mut e: Editor, note: ms_score.ItemId, to: ms_score.ItemId, unison: Option<ms_score.ItemId>) {
     if unison is .Some(same) { return e.join_unison(note, same) }
-    let old = e.s().note(note).to_owned()
     let n = e.copy_item(note, e.s().track(to))
     e.remade_as(note, n)
     e.add(to, n)
     e.move_lines(note, n)
-    if !tied.ok() || e.s().note(n).tie_back.ok() { return }
-    for x in notes_of(e.s(), tied) {
-        let y = e.s().note(x)
-        if y.pitch == old.pitch && shown_tpc(e.s(), x) == shown_tpc(e.s(), n) && !y.tie_for.ok() { let _ = e.tie(x, n) }
-    }
 }
