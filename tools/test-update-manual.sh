@@ -65,7 +65,8 @@ unpack() {
 live="$work/Piano Études"
 unpack 0.1.2 "$1" "$published" "$live"
 unpack 0.1.3 "$2" "$3" "$work/candidate"
-mkdir -m 700 "$work/profile"
+# Set private POSIX permissions at creation without a chmod on Windows.
+(umask 077; mkdir "$work/profile")
 export HOME="$work/profile" XDG_RUNTIME_DIR="$work/profile"
 unset XDG_CONFIG_HOME XDG_CACHE_HOME XDG_DATA_HOME WAYLAND_DISPLAY
 if [[ $cli == *.exe ]]; then

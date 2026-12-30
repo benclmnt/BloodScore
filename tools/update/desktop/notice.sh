@@ -31,7 +31,8 @@ cp -R feed First.mscz Second.mscz "$profile/"
 if [[ $studio == headless ]]; then
     NOTICE_HOME="$profile" blood test --frozen app/studio/desktop_tests.blood --timeout 60
 else
-    mkdir -m 700 "$profile/apps"
+    # Git Bash cannot always chmod a new directory on NTFS.
+    (umask 077; mkdir "$profile/apps")
     live="$profile/apps/Piano Études"
     cp -R "$baseline" "$live"
     if [[ $studio == bin/* ]]; then
