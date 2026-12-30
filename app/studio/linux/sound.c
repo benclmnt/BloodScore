@@ -15,9 +15,9 @@
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int pcm = -1;
 static int failed;
-static int reset_stall;
+static uint64_t retry_after;
 static uint64_t turn, written;
-enum { MIX_RATE = 48000 };
+enum { MIX_RATE = 48000, PERIOD = 256, PERIODS = 8, BUFFER_FRAMES = PERIOD * PERIODS };
 
 static void exact(struct snd_pcm_hw_params *hw, int field, unsigned value) {
     hw->intervals[field - SNDRV_PCM_HW_PARAM_FIRST_INTERVAL] =
@@ -33,14 +33,14 @@ static int configure(int fd) {
         hw.intervals[i].max = UINT_MAX;
     exact(&hw, SNDRV_PCM_HW_PARAM_CHANNELS, 2);
     exact(&hw, SNDRV_PCM_HW_PARAM_RATE, MIX_RATE);
-    exact(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 256);
-    exact(&hw, SNDRV_PCM_HW_PARAM_PERIODS, 8);
+    exact(&hw, SNDRV_PCM_HW_PARAM_PERIOD_SIZE, PERIOD);
+    exact(&hw, SNDRV_PCM_HW_PARAM_PERIODS, PERIODS);
     if (ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &hw) < 0) return -1;
     struct snd_pcm_sw_params sw = {
-        .period_step = 1, .avail_min = 256, .xfer_align = 1,
-        .start_threshold = 1, .stop_threshold = 2048, .boundary = 2048
+        .period_step = 1, .avail_min = PERIOD, .xfer_align = 1,
+        .start_threshold = 1, .stop_threshold = BUFFER_FRAMES, .boundary = BUFFER_FRAMES
     };
-    while (sw.boundary <= (LONG_MAX - 2048) / 2) sw.boundary *= 2;
+    while (sw.boundary <= (LONG_MAX - BUFFER_FRAMES) / 2) sw.boundary *= 2;
     return ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &sw);
 }
 
@@ -78,7 +78,7 @@ void studio_sound_cut(uint64_t next, uint64_t playing) {
     // turn's error until the window observes it or starts a new turn.
     if (playing || next != turn) failed = playing && pcm < 0;
     turn = next;
-    reset_stall = 0;
+    retry_after = 0;
     written = 0;
     pthread_mutex_unlock(&lock);
 }
@@ -123,12 +123,12 @@ static int write_frames(const float *samples, uint64_t len, uint64_t most) {
                 if (err == EAGAIN || err == EINTR || (err == EPIPE && ioctl(pcm, SNDRV_PCM_IOCTL_PREPARE) == 0)) n = 0;
             }
         }
-        // The 2048-frame buffer normally drains in 43 ms. If the PCM stays
-        // full for half a second, restart it once per play. Keep the write
-        // cursor and retry budget so neither a prefix nor a reset repeats.
+        // The buffer normally drains in 43 ms. After half a second without
+        // progress, reset the PCM. Accepting more than a full buffer after
+        // the reset shows it drained again, so a later stall can retry.
         if (n > 0) blocked = 0;
-        if (!n && ++blocked == 250 && !reset_stall) {
-            reset_stall = 1;
+        if (!n && ++blocked == 250 && written >= retry_after) {
+            retry_after = written + BUFFER_FRAMES + 1;
             if (ioctl(pcm, SNDRV_PCM_IOCTL_DROP) < 0 ||
                 ioctl(pcm, SNDRV_PCM_IOCTL_PREPARE) < 0) n = -1;
         }
