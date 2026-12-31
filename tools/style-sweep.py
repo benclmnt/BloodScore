@@ -37,7 +37,7 @@ def change(n):
     if d.startswith('int(FontStyle') : return ('','3' if cur and cur[1]!='3' else '1')
     if 'FrameType' in d: return ('','1' if 'NO_FRAME' in d else '2')
     if 'String' in d or d.startswith('"'): return ('','xyz')
-    man={'AlignH::':['right','left','center'],'LineType::':['dashed','dotted'],'TimeSigVSMargin':['rightAlignToBarline','createSpace'],'TimeSigStyle':['narrow','large'],'NoteSpellingType':['german','solfeggio'],'TextStyleType':['tempo','staff'],'RepeatPlayCountPreset':['xn','playNTimes'],'RHTappingSymbol':['P','Plus']}
+    man={'AlignH::':['right','left','center'],'LineType::':['dashed','dotted'],'TimeSigVSMargin':['rightAlignToBarline','createSpace'],'TimeSigStyle':['narrow','large'],'NoteSpellingType':['german','solfeggio'],'TextStyleType':['tempo','staff'],'RepeatPlayCountPreset':['xn','playNTimes'],'RHTappingSymbol':['T','plus']}
     for a,b in man.items():
         if a in d: return ('',[x for x in b if x!=(cur or ('',''))[1]][EX%2 if EX%2<len([x for x in b if x!=(cur or ('',''))[1]]) else 0])
     g=re.fullmatch(r'PropertyValue\((?:double\()?([\d.]+)\)*',d)
