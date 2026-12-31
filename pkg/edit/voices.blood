@@ -905,10 +905,40 @@ fn spreads_voices(s: ms_score.Score, m: ms_score.ItemId, staff: u64) -> bool {
     false
 }
 
-/// Spreads the notes of the top selected staff over the staves below it, a note or voice to each. False if it can't.
+/// Where a voice goes, and since when.
+@derive(Copy)
+priv struct VoiceRoute { src: u64, dst: u64, start: ms_score.Fraction }
+
+/// What Explode is going to do, known before anything changes. A plan exists only if every note has a staff.
+priv enum ExplodeWay {
+    /// A note of each chord to each staff.
+    Chords
+    Voices(Vec<VoiceRoute>)
+}
+
+priv struct ExplodePlan {
+    from: ms_score.Fraction
+    to: ms_score.Fraction
+    first: u64
+    end: u64
+    way: ExplodeWay
+}
+
+/// Spreads the notes of the top selected staff over the staves below it, a note or voice to each. False if it can't, with the
+/// reason in `Editor.refusal`.
 pub fn Editor.explode(mut e: Editor) -> bool {
+    if !e.view.sel.is_range() { return false }
+    let plan = e.plan_explode() catch { why => { e.refusal = .Some(why); return false } }
+    let done = match plan.way {
+        .Chords => e.explode_chords(plan.from, plan.to, plan.first, plan.end)
+        .Voices(routes) => e.explode_voices(plan.from, plan.to, routes)
+    }
+    if done { e.select_range(plan.from, plan.to, plan.first, plan.end) }
+    done
+}
+
+priv fn Editor.plan_explode(e: Editor) -> ExplodePlan fails { EditRefusal } {
     let r = e.view.sel.clone()
-    if !r.is_range() { return false }
     let first = r.staff
     let end = r.staff_end
     // Whole measures.
@@ -921,17 +951,14 @@ pub fn Editor.explode(mut e: Editor) -> bool {
         to = e.s().measure(m).tick.add(e.s().measure(m).ticks)
         m = e.s().next_measure(m)
     }
-    let staves = e.s().staves.len()
     if voices {
-        if end == first + 1 { end = std.num.min(staves, first + ms_score.VOICES) }
-        end = e.explode_voices(first, end, from, to) ?? return false
-    } else { end = e.explode_chords(first, end, from, to) ?? return false }
-    e.select_range(from, to, first, end)
-    true
+        if end == first + 1 { end = std.num.min(e.s().staves.len(), first + ms_score.VOICES) }
+        e.plan_voices(first, end, from, to)?
+    } else { e.plan_chords(first, end, from, to)? }
 }
 
 /// The chords and grace chords of a voice in a range.
-priv fn chords_in(s: ms_score.Score, from: ms_score.Fraction, to: ms_score.Fraction, track: u64) -> Vec<ms_score.ItemId> {
+fn chords_in(s: ms_score.Score, from: ms_score.Fraction, to: ms_score.Fraction, track: u64) -> Vec<ms_score.ItemId> {
     let out: Vec<ms_score.ItemId> = []
     let m = s.measure_at(from)
     while m.ok() && s.measure(m).tick < to {
@@ -953,53 +980,37 @@ priv fn Editor.shows_twice(e: Editor, first: u64, staves: [u64]) -> bool {
     all.any { i => e.s().staves[i].link != 0 && all.any({ k => k != i && e.s().staves[k].link == e.s().staves[i].link }) }
 }
 
-/// Where the staves end that the chords of one go over: those selected, or as many as the largest chord has notes.
-priv fn Editor.chords_end(e: Editor, first: u64, last: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> u64 {
-    if last != first + 1 { return last }
-    std.num.min(e.s().staves.len(), first + std.num.max(e.most_notes(first, from, to), 1))
-}
-
-priv fn Editor.most_notes(e: Editor, staff: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> u64 {
-    let most: u64 = 0
-    for c in chords_in(e.s(), from, to, staff * ms_score.VOICES) { most = std.num.max(most, e.s().chord_rest(c).notes.to_u64()) }
-    most
-}
-
-/// Whether Explode has a staff for every note of the chords, in the score or part that is edited. `Editor.explode` drops the others, as
-/// MuseScore does.
-fn Editor.explodes_whole(e: Editor) -> bool {
-    let r = e.view.sel.clone()
-    if !r.is_range() { return false }
-    let m = e.s().measure_at(r.from)
-    let from = e.s().measure(m).tick
-    let to = from
-    while m.ok() && e.s().measure(m).tick < r.to {
-        // Whole voices go, with their chords as they are.
-        if spreads_voices(e.s(), m, r.staff) { return true }
-        to = e.s().measure(m).tick.add(e.s().measure(m).ticks)
-        m = e.s().next_measure(m)
+priv fn Editor.plan_chords(e: Editor, first: u64, last: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> ExplodePlan fails { EditRefusal } {
+    let s = e.s()
+    let chords = chords_in(s, from, to, first * ms_score.VOICES)
+    let widest = ms_score.NO_ITEM
+    let most: u64 = 1
+    for c in chords {
+        let n = s.chord_rest(c).notes.to_u64()
+        if n > most { most = n; widest = c }
     }
-    e.most_notes(r.staff, from, to) <= e.chords_end(r.staff, r.staff_end, from, to) - r.staff
-}
-
-priv fn Editor.explode_chords(mut e: Editor, first: u64, last: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> Option<u64> {
-    let end = e.chords_end(first, last, from, to)
+    // One staff goes over as many as its largest chord has notes.
+    let end = if last == first + 1 { std.num.min(s.staves.len(), first + most) } else { last }
+    if most > end - first { fail .FewStaves { measure: s.measure(s.measure_at(s.tick(widest))).no + 1, notes: most } }
     // Staves that weren't selected have to be free.
     if last == first + 1 {
         for t in (first + 1) * ms_score.VOICES..end * ms_score.VOICES {
-            if is_taken(e.s(), from, to, t) || has_marks(e.s(), from, to, t, true) || has_line(e.s(), from, to, t) { return .None }
+            if is_taken(s, from, to, t) || has_marks(s, from, to, t, true) || has_line(s, from, to, t) { fail .TakenStaff { staff: t / ms_score.VOICES + 1 } }
         }
     }
-    if !same_stretch(e.s(), first, end, from, to) { return .None }
+    if !same_stretch(s, first, end, from, to) { fail .UnlikeMeters }
     // Single notes stay as they are on both, but of a chord both staves would lose notes, and tuplets wouldn't add up.
-    let safe = true
-    for c in chords_in(e.s(), from, to, first * ms_score.VOICES) { if e.s().chord_rest(c).notes > 1 || tuplet_of(e.s(), c).ok() { safe = false } }
-    if !safe && e.shows_twice(first, [i for i in first..end]) { return .None }
+    let parted = chords.any { c => s.chord_rest(c).notes > 1 || tuplet_of(s, c).ok() }
+    if parted && e.shows_twice(first, [i for i in first..end]) { fail .LinkedStaves }
+    ExplodePlan { from, to, first, end, way: .Chords }
+}
+
+priv fn Editor.explode_chords(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, first: u64, end: u64) -> bool {
     e.select_range(from, to, first, first + 1)
-    let .Some(clip) = e.lift_range() else { return .None }
+    let .Some(clip) = e.lift_range() else { return false }
     // Unlike a paste, it leaves the breaths that are there.
     clip.breaths = false
-    for i in first + 1..end { if !e.paste_clip(clip, from, i) { return .None } }
+    for i in first + 1..end { if !e.paste_clip(clip, from, i) { return false } }
     for i in first..end {
         for c in chords_in(e.s(), from, to, i * ms_score.VOICES) {
             let notes = notes_of(e.s(), c)
@@ -1011,55 +1022,55 @@ priv fn Editor.explode_chords(mut e: Editor, first: u64, last: u64, from: ms_sco
             for n in notes { if n != keep { e.remove(n) } }
         }
     }
-    .Some(end)
+    true
 }
 
-priv fn Editor.explode_voices(mut e: Editor, first: u64, last: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> Option<u64> {
-    // From where to where, and since when.
-    let moves: Vec<(u64, u64, ms_score.Fraction)> = []
+priv fn Editor.plan_voices(e: Editor, first: u64, last: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> ExplodePlan fails { EditRefusal } {
+    let s = e.s()
+    let routes: Vec<VoiceRoute> = []
     let top = first * ms_score.VOICES
     // Voices in the order they come in, each to the first place that is free and not above its own staff.
-    let order: Vec<u64> = []
-    let homeless = false
-    let m = e.s().measure_at(from)
-    while m.ok() && e.s().measure(m).tick < to {
-        let entry = e.s().measure(m).tick
-        let end = entry.add(e.s().measure(m).ticks)
+    let m = s.measure_at(from)
+    while m.ok() && s.measure(m).tick < to {
+        let entry = s.measure(m).tick
+        let end = entry.add(s.measure(m).ticks)
         for t in top..top + ms_score.VOICES {
-            if !order.contains(t) && has_music(e.s(), entry, end, t) {
-                // Rests before its music go along only if nothing is in the way, but words on them and marks by them can't stay behind.
-                let waits = is_taken(e.s(), from, entry, t) || has_marks(e.s(), from, entry, t)
-                let free: Option<u64> = .None
-                for j in top + order.len() * ms_score.VOICES..last * ms_score.VOICES {
-                    if moves.any({ x => x.1 == j }) { continue }
-                    if j == t || !is_taken(e.s(), if waits { from } else { entry }, to, j) {
-                        free = .Some(j)
-                        break
-                    }
+            if routes.any({ x => x.src == t }) || !has_music(s, entry, end, t) { continue }
+            // Rests before its music go along only if nothing is in the way, but words on them and marks by them can't stay behind.
+            let waits = is_taken(s, from, entry, t) || has_marks(s, from, entry, t)
+            let free: Option<u64> = .None
+            for j in top + routes.len() * ms_score.VOICES..last * ms_score.VOICES {
+                if routes.any({ x => x.dst == j }) { continue }
+                if j == t || !is_taken(s, if waits { from } else { entry }, to, j) {
+                    free = .Some(j)
+                    break
                 }
-                order.push(t)
-                homeless = free.is_none()
-                if free is .Some(j) { moves.push((t, j, if is_taken(e.s(), from, entry, j) { entry } else { from })) }
             }
+            // As in MuseScore nothing moves if there is no room for the last voice.
+            let dst = free ?? fail .NoStaffForVoice { voice: t - top + 1 }
+            routes.push(VoiceRoute { src: t, dst, start: if is_taken(s, from, entry, dst) { entry } else { from } })
         }
-        m = e.s().next_measure(m)
+        m = s.next_measure(m)
     }
-    // As in MuseScore nothing moves if there is no room for the last voice.
-    if moves.is_empty() || homeless { return .None }
-    let end = moves[moves.len() - 1].1 / ms_score.VOICES + 1
-    if !same_stretch(e.s(), first, end, from, to) { return .None }
-    if e.shows_twice(first, [dst / ms_score.VOICES for (_, dst, _) in moves]) { return .None }
-    for (src, dst, start) in moves {
-        if src == dst { continue }
-        if src / ms_score.VOICES == dst / ms_score.VOICES {
-            e.raise_voice(start, to, src, dst)
+    if routes.is_empty() { fail .NoNotes }
+    let end = routes[routes.len() - 1].dst / ms_score.VOICES + 1
+    if !same_stretch(s, first, end, from, to) { fail .UnlikeMeters }
+    if e.shows_twice(first, [x.dst / ms_score.VOICES for x in routes]) { fail .LinkedStaves }
+    ExplodePlan { from, to, first, end, way: .Voices(move routes) }
+}
+
+priv fn Editor.explode_voices(mut e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, routes: [VoiceRoute]) -> bool {
+    for x in routes {
+        if x.src == x.dst { continue }
+        if x.src / ms_score.VOICES == x.dst / ms_score.VOICES {
+            e.raise_voice(x.start, to, x.src, x.dst)
             continue
         }
-        if !e.clone_voice(start, to, src, dst) { return .None }
-        e.take_along(from, to, src, dst)
-        e.clear_voice(from, to, src)
+        if !e.clone_voice(x.start, to, x.src, x.dst) { return false }
+        e.take_along(from, to, x.src, x.dst)
+        e.clear_voice(from, to, x.src)
     }
-    .Some(end)
+    true
 }
 
 /// Puts a voice on another one of its staff that has only rests there. Its chords are the same ones after, so that slurs and
@@ -1146,8 +1157,9 @@ fn Editor.implode_sources(e: Editor) -> Vec<u64> {
 /// False if it can't.
 pub fn Editor.implode(mut e: Editor) -> bool {
     let r = e.view.sel.clone()
-    if !r.is_range() || !same_stretch(e.s(), r.staff, r.staff_end, r.from, r.to) { return false }
-    if e.repeats_beside_notes(r.from, r.to, r.staff, r.staff_end) { return false }
+    if !r.is_range() { return false }
+    if !same_stretch(e.s(), r.staff, r.staff_end, r.from, r.to) { e.refusal = .Some(.UnlikeMeters); return false }
+    if e.repeat_beside_notes(r.from, r.to, r.staff, r.staff_end) is .Some(why) { e.refusal = .Some(why); return false }
     if r.staff_end == r.staff + 1 { e.merge_voices(r.from, r.to, r.staff) } else {
         let sources = e.implode_sources()
         for i in 0..sources.len() {
@@ -1164,19 +1176,20 @@ pub fn Editor.implode(mut e: Editor) -> bool {
     true
 }
 
-/// Whether a voice of the staves repeats a measure where another has notes: a staff that got both would play neither.
-priv fn Editor.repeats_beside_notes(e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, staff: u64, end: u64) -> bool {
+/// Where a voice of the staves repeats a measure and another has notes: a staff that got both would play neither.
+priv fn Editor.repeat_beside_notes(e: Editor, from: ms_score.Fraction, to: ms_score.Fraction, staff: u64, end: u64) -> Option<EditRefusal> {
     let m = e.s().measure_at(from)
     while m.ok() && e.s().measure(m).tick < to {
-        let (repeats, notes) = (false, false)
+        let repeats: Option<u64> = .None
+        let notes = false
         for i in staff..end {
-            if e.s().repeat_position(m, i) > 0 { repeats = true }
+            if repeats.is_none() && e.s().repeat_position(m, i) > 0 { repeats = .Some(i) }
             for v in 0..ms_score.VOICES { for cr in voice_crs(e.s(), m, i * ms_score.VOICES + v) { if e.s().kind(cr) is .Chord { notes = true } } }
         }
-        if repeats && notes { return true }
+        if notes && repeats is .Some(i) { return .Some(.MeasureRepeat { measure: e.s().measure(m).no + 1, staff: i + 1 }) }
         m = e.s().next_measure(m)
     }
-    false
+    .None
 }
 
 /// Signs of repeated measures stand in the first voice: a staff has one of them at a time, so of those of several staves
