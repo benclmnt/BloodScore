@@ -19,6 +19,8 @@ priv fn boundary(sound: SourceNote, offset: Fraction) -> Boundary {
 @derive(Copy)
 pub enum WrittenTie {
     Join(ItemId, ItemId, Option<u64>)
+    Incoming(ItemId, Option<u64>)
+    Outgoing(ItemId, Option<u64>)
     Cut(ItemId)
     Share(ItemId, u64)
 }
@@ -131,52 +133,276 @@ priv fn TieRevision.new(d: Doc) -> TieRevision {
     TieRevision { views: [WrittenTieChanges {} for _ in d.scores] }
 }
 
-/// The caller has chosen neighbouring notes of the same pitch and
-/// voice. Other ties (grace notes, jumps and ties across voices) are
-/// lines between independent attacks, outside the duration model.
-pub fn Doc.toggle_boundaries(d: Doc, from: u64, pairs: [(ItemId, ItemId)]) -> TieRevision fails { TieConflict } {
-    let scans: Vec<NoteTable> = []
-    let sources = d.note_sources(d.voice_map(), mut scans)
+/// The selected note determines the other end once. A jump may have
+/// no following written note. Its destinations are the repeat exits.
+@derive(Copy)
+pub enum TieAction {
+    Join(ItemId, ItemId)
+    Cut(ItemId)
+    Jump(ItemId)
+}
+
+@derive(Copy, Eq, Hash)
+priv enum TieTip {
+    Beat(Boundary)
+    Grace(u32)
+    Local(ItemId)
+}
+
+/// A written tie starts at a release and ends at an attack. Grace
+/// notes take no bar time, so only their own links can identify them.
+priv struct TieHeads {
+    tracks: VoiceMap
+    divisions: DivisionIndex = DivisionIndex {}
+    graces: EditTargets = EditTargets {}
+}
+
+@derive(Copy)
+priv enum TieSide { Release, Attack }
+
+@derive(Copy)
+priv struct TieEnd {
+    tip: TieTip
+    head: ItemId
+    side: TieSide
+}
+
+priv fn TieHeads.include(mut heads: TieHeads, s: Score, scans: [NoteTable], sources: NoteSources,
+        from: u64, head: ItemId, side: TieSide) -> TieEnd fails { TieConflict } {
+    let why = TieConflict { score: from, head }
+    let chord = s.parent(head)
+    let tip: TieTip = if s.chord_rest(chord).grace is .Normal {
+        let (sound, offset) = sources.anchor(from, scans[from].anchors[s.at(head)]) ?? fail why
+        heads.divisions.include(sound)
+        .Beat(boundary(sound, if side is .Release { offset.add(s.actual_ticks(chord)) } else { offset }))
+    } else if s.item(head).link != 0 {
+        heads.graces.include(s, head)
+        .Grace(s.item(head).link)
+    } else { .Local(head) }
+    TieEnd { tip, head, side }
+}
+
+/// Within a staff the line appears on every copy showing both
+/// voices. Across staves the selected pair owns the line. A duplicate
+/// of one staff cannot also claim the tie on the other staff.
+priv fn TieHeads.shown(heads: TieHeads, d: Doc, from: u64, head: ItemId, other: ItemId, score: u64, track: u64) -> bool {
     let src: view Score = d.scores[from]
-    let index = DivisionIndex {}
-    let changes: Map<Boundary, (Boundary, ItemId)> = Map.new()
-    let targets: Map<Boundary, Boundary> = Map.new()
-    for (a, b) in pairs {
-        let why = TieConflict { score: from, head: a }
-        let (left, start) = sources.anchor(from, scans[from].anchors[src.at(a)]) ?? fail why
-        let (right, end) = sources.anchor(from, scans[from].anchors[src.at(b)]) ?? fail why
-        let release = boundary(left, start.add(src.actual_ticks(src.parent(a))))
-        let attack = boundary(right, end)
-        if changes.lookup(release) is .Some(previous) && previous.0 != attack { fail why }
-        if targets.lookup(attack) is .Some(previous) && previous != release { fail why }
-        changes.insert(release, (attack, a))
-        targets.insert(attack, release)
-        index.include(left)
-        index.include(right)
+    if !other.ok() || src.track(head) == src.track(other) { return true }
+    let staff = track / VOICES
+    let here = src.staff_of(head)
+    let there = src.staff_of(other)
+    let target = staff
+    if here != there {
+        let s: view Score = d.scores[score]
+        if s.staves[staff].id != src.staves[here].id { return false }
+        target = s.staff_numbered(src.staves[there].id) ?? return false
     }
-    index.collect(d, scans, sources)?
-    let plan = TieRevision.new(d)
-    let split: Set<SourceNote> = Set.new()
-    for release in changes.keys_view() {
-        let (attack, head) = changes.lookup(release) ?? continue
-        let why = TieConflict { score: from, head }
-        let left = index.voices.lookup(release.sound) ?? fail why
-        let right = index.voices.lookup(attack.sound) ?? fail why
-        let count = index.occurrences[left].len()
-        if count == 0 || count != index.occurrences[right].len() { fail why }
-        if release == attack {
-            plan.cut(d, index, left, attack, mut split, why)?
+    let voice = heads.tracks.source(from, src.track(other)) ?? return true
+    heads.tracks.displayed(score, target, voice).is_some()
+}
+
+priv fn TieHeads.copies(heads: TieHeads, d: Doc, from: u64, end: TieEnd, peer: ItemId) -> Vec<PropertyOwner> fails { TieConflict } {
+    let s: view Score = d.scores[from]
+    let why = TieConflict { score: from, head: end.head }
+    let out: Vec<PropertyOwner> = []
+    match end.tip {
+        .Local(id) => out.push(PropertyOwner { score: from, item: id })
+        .Grace(_) => {
+            let row = heads.graces.of(s, end.head) ?? fail why
+            for owner in row {
+                let other: view Score = d.scores[owner.score]
+                if !heads.shown(d, from, end.head, peer, owner.score, other.track(owner.item)) { continue }
+                if other.note(owner.item).pitch != s.note(end.head).pitch || other.tick(owner.item) != s.tick(end.head)
+                    || other.chord_rest(other.parent(owner.item)).grace != s.chord_rest(s.parent(end.head)).grace { fail why }
+                out.push(owner)
+            }
+        }
+        .Beat(at) => {
+            let index: view DivisionIndex = heads.divisions
+            let row = index.voices.lookup(at.sound) ?? fail why
+            for (score, track) in index.occurrences[row] {
+                if !heads.shown(d, from, end.head, peer, score, track) { continue }
+                let key = (score, track, at)
+                let head = if end.side is .Release { index.ends.lookup(key) } else { index.starts.lookup(key) }
+                out.push(PropertyOwner { score, item: head ?? fail why })
+            }
+        }
+    }
+    if !out.contains(PropertyOwner { score: from, item: end.head }) { fail why }
+    move out
+}
+
+/// Pair by staff occurrence, not voice number or the order of linked
+/// notes. A line between staves needs an unambiguous pair in each view.
+priv fn TieHeads.destinations(heads: TieHeads, d: Doc, from: u64, a: ItemId, b: TieEnd,
+        starts: [PropertyOwner]) -> Vec<ItemId> fails { TieConflict } {
+    let ends = heads.copies(d, from, b, a)?
+    let why = TieConflict { score: from, head: a }
+    if ends.len() != starts.len() { fail why }
+    let same = d.scores[from].staff_of(a) == d.scores[from].staff_of(b.head)
+    let out: Vec<ItemId> = []
+    let used = std.Vec.filled(ends.len(), false)
+    for start in starts {
+        let s: view Score = d.scores[start.score]
+        let to = NO_ITEM
+        for k in 0..ends.len() {
+            let end = ends[k]
+            if start.score != end.score || same && s.staff_of(start.item) != s.staff_of(end.item) { continue }
+            if used[k] || to.ok() { fail why }
+            used[k] = true
+            to = end.item
+        }
+        if !to.ok() || s.note(to).pitch != s.note(start.item).pitch { fail why }
+        if d.scores[from].consecutive_heads(a, b.head) != s.consecutive_heads(start.item, to) { fail why }
+        out.push(to)
+    }
+    move out
+}
+
+priv struct TieRoute {
+    start: TieEnd
+    next: Option<TieEnd>
+    jumps: Vec<TieEnd> = []
+    cut: bool
+}
+
+priv fn TieRevision.group(mut plan: TieRevision, count: u64) -> Option<u64> {
+    if count < 2 { return .None }
+    let id = plan.groups.len()
+    plan.groups.push(.None)
+    .Some(id)
+}
+
+/// Repeat order can differ between written views. Every projected
+/// destination must be reachable, with no extra incoming tie elsewhere.
+priv fn check_exits(d: Doc, why: TieConflict, playing: Playing, mut repeats: Map<u64, Playing>,
+        starts: [PropertyOwner], ends: [ItemId], jumps: [Vec<ItemId>]) fails { TieConflict } {
+    for k in 0..starts.len() {
+        let owner = starts[k]
+        let i = owner.score
+        if i == why.score && owner.item == why.head { continue }
+        let s: view Score = d.scores[i]
+        let to = if ends.is_empty() { NO_ITEM } else { ends[k] }
+        if i != why.score && !repeats.contains(i) { repeats.insert(i, Playing.of(s)) }
+        let points = if repeats.get_view(i) is .Some(p) { p.points_to(s, owner.item, to) } else { playing.points_to(s, owner.item, to) }
+        for x in points { if !x.follows && !jumps.any({ row => row[k] == x.note }) { fail why } }
+        for row in jumps { if !points.any({ x => !x.follows && x.note == row[k] }) { fail why } }
+    }
+}
+
+priv fn TieRevision.line(mut plan: TieRevision, d: Doc, why: TieConflict, route: TieRoute, heads: TieHeads,
+        starts: [PropertyOwner], ends: [ItemId], mut split: Set<SourceNote>) fails { TieConflict } {
+    let count = starts.len()
+    let src: view Score = d.scores[why.score]
+    if route.start.tip is .Beat(at) && route.next is .Some(end) && end.tip == route.start.tip {
+        if !route.cut { fail why }
+        let row = heads.divisions.voices.lookup(at.sound) ?? fail why
+        plan.cut(d, heads.divisions, row, at, mut split, why)?
+    } else if !ends.is_empty() || !route.jumps.is_empty() || route.cut {
+        let group: Option<u64> = if route.cut { .None } else { plan.group(count) }
+        for k in 0..count {
+            let owner = starts[k]
+            let i = owner.score
+            let s: view Score = d.scores[i]
+            let n = owner.item
+            let old = s.note(n).tie_for
+            if route.cut {
+                if !old.ok() { fail why }
+                if ends.is_empty() {
+                    if s.kind(old) != src.kind(src.note(why.head).tie_for) { fail why }
+                } else if s.kind(old) != .Tie || s.spanner(old).start != n || s.spanner(old).end != ends[k] || s.note(ends[k]).tie_back != old { fail why }
+                plan.views[i].ties.push(.Cut(old))
+            } else {
+                if old.ok() { fail why }
+                if ends.is_empty() { plan.views[i].ties.push(.Outgoing(n, group)) }
+                else {
+                    let b = ends[k]
+                    if s.note(b).tie_back.ok() { fail why }
+                    plan.views[i].ties.push(.Join(n, b, group))
+                }
+            }
+        }
+    }
+}
+
+/// A jump may share an incoming tie with another exit, or a whole
+/// written tie may already reach that note. Give it only one owner.
+priv fn TieRevision.exits(mut plan: TieRevision, d: Doc, why: TieConflict, route: TieRoute, starts: [PropertyOwner],
+        jumps: [Vec<ItemId>], targets: Set<TieTip>, mut incoming: Map<TieTip, bool>) fails { TieConflict } {
+    let count = starts.len()
+    let src: view Score = d.scores[why.score]
+    for j in 0..jumps.len() {
+        let point = route.jumps[j]
+        if targets.contains(point.tip) { continue }
+        if incoming.lookup(point.tip) is .Some(cut) {
+            if cut != route.cut { fail why }
             continue
         }
-        let group = plan.groups.len()
-        if count > 1 { plan.groups.push(.None) }
-        for (i, track) in index.occurrences[left] {
+        incoming.insert(point.tip, route.cut)
+        let back = src.note(point.head).tie_back
+        let group: Option<u64> = if route.cut || back.ok() { .None } else { plan.group(count) }
+        for k in 0..count {
+            let i = starts[k].score
             let s: view Score = d.scores[i]
-            let a = index.ends.lookup((i, track, release)) ?? fail why
-            let b = index.starts.lookup((i, track, attack)) ?? fail why
-            if s.note(a).tie_for.ok() || s.note(b).tie_back.ok() || !s.consecutive_heads(a, b) { fail why }
-            plan.views[i].ties.push(.Join(a, b, if count > 1 { .Some(group) } else { .None }))
+            let n = jumps[j][k]
+            let old = s.note(n).tie_back
+            if old.ok() != back.ok() || old.ok() && s.kind(old) != src.kind(back) { fail why }
+            if route.cut && old.ok() && s.kind(old) == .PartialTie { plan.views[i].ties.push(.Cut(old)) }
+            if !route.cut && !old.ok() { plan.views[i].ties.push(.Incoming(n, group)) }
         }
+    }
+}
+
+pub fn Doc.toggle_boundaries(d: Doc, from: u64, playing: Playing, actions: [TieAction]) -> TieRevision fails { TieConflict } {
+    let scans: Vec<NoteTable> = []
+    let heads = TieHeads { tracks: d.voice_map() }
+    let sources = d.note_sources(heads.tracks, mut scans)
+    let src: view Score = d.scores[from]
+    let routes: Vec<TieRoute> = []
+    let changes: Map<TieTip, u64> = Map.new()
+    let targets: Set<TieTip> = Set.new()
+    for action in actions {
+        let (a, b) = match action {
+            .Join(x, y) => (x, y)
+            .Cut(tie) => (src.parent(tie), if src.kind(tie) == .Tie { src.spanner(tie).end } else { NO_ITEM })
+            .Jump(x) => (x, NO_ITEM)
+        }
+        let why = TieConflict { score: from, head: a }
+        let start = heads.include(src, scans, sources, from, a, .Release)?
+        let next: Option<TieEnd> = if b.ok() {
+            .Some(heads.include(src, scans, sources, from, b, .Attack)?)
+        } else { .None }
+        let cut = action is .Cut(_)
+        if changes.lookup(start.tip) is .Some(k) {
+            if routes[k].cut != cut || routes[k].next.map({ move x => x.tip }) != next.map({ move x => x.tip }) { fail why }
+            continue
+        }
+        if next is .Some(end) && !targets.insert(end.tip) { fail why }
+        let route = TieRoute { start, next, cut }
+        for point in playing.points_to(src, a, b) {
+            if point.follows { continue }
+            let end = heads.include(src, scans, sources, from, point.note, .Attack)?
+            if !route.jumps.any({ x => x.tip == end.tip }) { route.jumps.push(end) }
+        }
+        changes.insert(start.tip, routes.len())
+        routes.push(move route)
+    }
+    heads.divisions.collect(d, scans, sources)?
+    heads.graces.resolve(d, from, false)
+    let plan = TieRevision.new(d)
+    let split: Set<SourceNote> = Set.new()
+    let incoming: Map<TieTip, bool> = Map.new()
+    let repeats: Map<u64, Playing> = Map.new()
+    for route in routes {
+        let a = route.start.head
+        let why = TieConflict { score: from, head: a }
+        let peer = if route.next is .Some(end) { end.head } else { NO_ITEM }
+        let starts = heads.copies(d, from, route.start, peer)?
+        let ends = if route.next is .Some(end) { heads.destinations(d, from, a, end, starts)? } else { [] }
+        let jumps = [heads.destinations(d, from, a, point, starts)? for point in route.jumps]
+        check_exits(d, why, playing, mut repeats, starts, ends, jumps)?
+        plan.line(d, why, route, heads, starts, ends, mut split)?
+        plan.exits(d, why, route, starts, jumps, targets, mut incoming)?
     }
     move plan
 }
