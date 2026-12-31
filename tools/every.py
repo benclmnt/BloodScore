@@ -4,7 +4,8 @@
 
 usage: tools/every.py SECONDS START ACTIONS SCORES-FILE
 
-ACTIONS are separated by commas; those joined by + are done together to each thing. SCORES-FILE lists the scores, one a line. Each action with each score
+ACTIONS are separated by commas; those joined by + are done together to each thing, and
+cmd-also/K or shift-also/K before them selects the thing K further on as well, or the range up to it. SCORES-FILE lists the scores, one a line. Each action with each score
 is a job; it begins with job START and stops after SECONDS, telling where, so that a long round can be done in pieces. FROM and COUNT (0 and
 250) say which things of a page, STUDIO names another binary than app/studio/studio. Opens no window.
 """
