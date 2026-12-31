@@ -84,7 +84,7 @@ Pages include seven previous frames and eight following frames. The kernel follo
 
 ## Studio
 
-In Preferences, open Folders and choose an **SFZ library (experimental)** folder. It starts off. Reset the folder to return to SoundFonts. The next score playback loads matching maps on the playback task. If a map is missing, unreadable or lacks an attack sample for a note, the affected playback lane keeps its SoundFont and Studio prints a diagnostic on stderr. The score and its saved mixer settings remain unchanged. The metronome, individual key previews and external MIDI keep their existing paths.
+In Preferences, open Folders and choose an **SFZ library (experimental)** folder. It starts off. Reset the folder to return to SoundFonts. A loader task prepares matching maps in first-use order. Playback waits for instruments due in the next half second. A seek that outruns the loader holds the producer at the affected note. The device callback never waits. If a map is missing, unreadable or lacks an attack sample for a note, the affected playback lane keeps its SoundFont and Studio prints a diagnostic on stderr. The score and its saved mixer settings remain unchanged. The metronome, individual key previews and external MIDI keep their existing paths.
 
 On macOS a sampled plan requests a 128-frame device period at 48 kHz. One block passes through Studio's stereo ring at a time. The producer sleeps until a callback has consumed that block. The audio device must accept this period. The disk reader has its own task and hands over pages in the same way as the standalone test.
 
@@ -97,4 +97,20 @@ BLOODSCORE_SFZ_STATS=1 app/bscore/bscore "$score" -o out/test.wav --sfz "$REFERE
 tools/studio-stream.sh --score "$score" 0 "$REFERENCE/samples"
 ```
 
-The second command plays eight seconds starting at the supplied millisecond with the device muted. Use a start a few seconds before `peak_ms` to exercise the busiest passage. The probe reports score read time, plan, sample and SoundFont preparation, and time through consumption of the first nonzero block. The last figure includes opening the device and excludes conversion to analog. Voice counts in the Studio probe sample the end of each block and include a separate combined count with the SoundFont.
+The second command plays eight seconds starting at the supplied millisecond with the device muted. Use a start a few seconds before `peak_ms` to exercise the busiest passage. The probe reports score read time, plan, sample and SoundFont preparation, and time through consumption of the first nonzero block. The timer starts after opening the device and includes reading the score. It excludes conversion to analog. Voice counts in the Studio probe sample the end of each block and include a separate combined count with the SoundFont.
+
+
+## Instrument coverage and levels
+
+The CLI and Studio select recordings from the score's attacks, including their keys, velocities and articulations. Each mapped instrument retains all possible takes and release layers for those attacks. The disk reader and mixer share 256 sample voices across instruments. Each slot carries the instrument number as well as its local recording number.
+
+The mapping generator pairs the ordinary filename with alternate recordings from the same family. It recognizes pizzicato, staccato (including string spiccato), single-note tremolo or rolls, and mutes. A missing alternate is reported and uses the ordinary map. If an installed map cannot play an attack, the entire affected instrument uses its SoundFont. Set `BLOODSCORE_SFZ_LIBRARY` to the directory of installed maps when running the streambench tests to check every installed alternate.
+
+Run `streambench calibrate LIBRARY` to measure unscaled attacks at velocity 96, one per recorded key. Each measurement is the stereo RMS of the first 250 ms at 48 kHz. Use the median key of each map and the median map of each library. The VSCO reference measured 0.04404 across 21 ordinary maps and Salamander measured 0.08576. Their multipliers are 1 and 0.5135. Mapped mixes have a fixed master gain of 1/8, including their SoundFont voices. A directly selected SFZ file retains its own gain.
+
+```sh
+blood build --frozen bscore.main -o app/bscore/bscore
+tools/orchestra.sh "$score" out/performance.wav "$REFERENCE/samples"
+```
+
+This check fails if the mix uses no sample maps or if any channel sample exceeds full scale. The meter runs before PCM conversion. The same master level applies to every score. There is no normalization or limiter.
