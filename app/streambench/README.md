@@ -30,3 +30,16 @@ The macOS probe requests 128 and then 256 frames at 48 kHz. It restores the prev
 The callback counts dry pulls and sample-clock jumps from the first delivered block to the last. Reported lead runs from the producer accepting events to the first frame's scheduled host time. This excludes input polling and acoustic delay. Compare the producer's capture against the offline render before using these timings. Neither mode starts Studio.
 
 Run `out/streammac cold "$organ"` to measure 20 bursts of two stereo pages per file with F_NOCACHE. Each burst uses a different offset and checks every byte against normal reads. This requests uncached I/O without flushing the system cache. Existing cached pages and device caches can still affect the results.
+
+## Piano and offline export
+
+Use the 44.1 kHz 16-bit WAV distribution of [Salamander Grand Piano v3](https://sfzinstruments.github.io/pianos/salamander/) by Alexander Holm (CC BY 3.0). Extract it outside the repository. The optional test loads all 641 regions. It plays two different velocities with the pedal, releases both keys, then lifts the pedal while streaming. The retuned map also specifies pitch correction in cents.
+
+```sh
+export SALAMANDER_SFZ="/path/to/SalamanderGrandPianoV3_44.1khz16bit/SalamanderGrandPianoV3.sfz"
+blood test --frozen app/streambench
+blood build --frozen bscore.main -o app/bscore/bscore
+app/bscore/bscore score.mscz -o piano.wav --sfz "$SALAMANDER_SFZ"
+```
+
+This experimental WAV export uses the score's timed MIDI note velocities, gates and CC64 for one instrument shared by all parts. It bypasses the project mixer, SoundFonts and effects. It has 256 voice slots and the usual three-second export tail. Pitch bends, continuous expression and separate instruments per staff are outside this experiment. Unknown opcodes stop the export with their source locations. Without `--sfz`, playback and export use the normal sound settings.
