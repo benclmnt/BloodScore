@@ -425,15 +425,17 @@ fn Editor.write_nested(mut e: Editor, tuplet: ms_score.ItemId, mut p: Pen) {
     }
 }
 
-fn Editor.write_voice(mut e: Editor, pieces: [Piece], track: u64, first: ms_score.ItemId, mut moved: Vec<ms_score.ItemId>) -> bool {
-    if track % ms_score.VOICES != 0 && pieces.len() == 1 && pieces[0].rest { return true }
+/// Writes a voice into the measures from `first` on. Returns the piece that new bar lines can't divide, if any:
+/// a tuplet, or what is left of one.
+fn Editor.write_voice(mut e: Editor, pieces: [Piece], track: u64, first: ms_score.ItemId, mut moved: Vec<ms_score.ItemId>) -> Option<u64> {
+    if track % ms_score.VOICES != 0 && pieces.len() == 1 && pieces[0].rest { return .None }
     let bar = e.s().measure(first).to_owned()
     let p = Pen { track, at: bar.tick, m: first, room: bar.ticks }
     for i in 0..pieces.len() {
         let x = pieces[i]
         if !x.rest {
-            if e.s().kind(x.id) is .Tuplet { if !e.write_tuplet(x.id, x.len, mut p) { return false } }
-            else if !e.write_cr(x.id, x.len, mut p) { return false }
+            if e.s().kind(x.id) is .Tuplet { if !e.write_tuplet(x.id, x.len, mut p) { return .Some(i) } }
+            else if !e.write_cr(x.id, x.len, mut p) { return .Some(i) }
             continue
         }
         let left = x.len
@@ -460,13 +462,13 @@ fn Editor.write_voice(mut e: Editor, pieces: [Piece], track: u64, first: ms_scor
             let l = left.min(p.room)
             // What is left of one that was cut is just like it.
             let r = if last.ok() { e.rest_of(last, ms_score.Duration.new(.VQuarter, 0)) } else if x.id.ok() { x.id } else { e.create(.Rest, track) }
-            if !e.write_cr(r, l, mut p) { return false }
+            if !e.write_cr(r, l, mut p) { return .Some(i) }
             left = left.sub(l)
             last = r
         }
     }
     moved.append_move(move p.moved)
-    true
+    .None
 }
 
 priv fn section_break(s: ms_score.Score, id: ms_score.ItemId) -> bool {
@@ -541,6 +543,18 @@ fn Editor.settle_ties(mut e: Editor, measures: [ms_score.ItemId], track: u64) {
     for (tie, from, to) in moved { e.rehook(tie, from, to) }
 }
 
+/// Says that a staff's own meter is in the way.
+priv fn Editor.refuse_local(mut e: Editor, m: ms_score.ItemId, staff: u64) -> bool {
+    e.refusal = .Some(.LocalMeter { measure: e.s().measure(m).no + 1, staff: staff + 1 })
+    false
+}
+
+/// Says that a tuplet on `track` can't be divided between two measures.
+priv fn Editor.refuse_cut(mut e: Editor, measure: i32, track: u64) -> bool {
+    e.refusal = .Some(.CutTuplet { measure, staff: track / ms_score.VOICES + 1 })
+    false
+}
+
 /// Replaces the measures at positions `[from, to)` by ones as long as `lens`, which hold no less, with the nominal
 /// meter `sig` and the same music. Returns whether it could; the score is
 /// half done if not.
@@ -553,14 +567,14 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     for m in old {
         for i in 0..e.s().staves.len() {
             let empty = if whole && m != old[old.len() - 1] { blank } else { no_notes(e.s(), m, i * ms_score.VOICES, (i + 1) * ms_score.VOICES) }
-            if !empty && e.s().time_stretch(i, e.s().measure(m).tick) != ONE { return false }
+            if !empty && e.s().time_stretch(i, e.s().measure(m).tick) != ONE { return e.refuse_local(m, i) }
         }
     }
     if whole && !blank {
         // The check for such staves goes on to the end of the score.
         for m in e.s().measures.slice(to, e.s().measures.len()) {
             if !(e.s().kind(m) is .Measure) { continue }
-            for i in 0..e.s().staves.len() { if e.s().time_stretch(i, e.s().measure(m).tick) != ONE { return false } }
+            for i in 0..e.s().staves.len() { if e.s().time_stretch(i, e.s().measure(m).tick) != ONE { return e.refuse_local(m, i) } }
         }
     }
     let start = e.s().measure(old[0]).tick
@@ -570,6 +584,7 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     if !e.keeps_edges(grid) { return false }
     let finish = grid.ticks[lens.len()]
     let fill = finish.sub(end)
+    let numbers: Vec<(ms_score.Fraction, i32)> = [(e.s().measure(m).tick, e.s().measure(m).no + 1) for m in old]
     let sung = e.held_over(end)
     let voices: Vec<Vec<Piece>> = []
     let moved: Vec<ms_score.ItemId> = []
@@ -664,7 +679,13 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     e.settle()
     for t in 0..voices.len() {
         if fill.num > 0 { push_rest(mut voices[t], ms_score.NO_ITEM, fill) }
-        if !e.write_voice(voices[t], t, new[0], mut moved) { return false }
+        if e.write_voice(voices[t], t, new[0], mut moved) is .Some(stuck) {
+            let at = start
+            for i in 0..stuck { at = at.add(voices[t][i].len) }
+            let measure = numbers[0].1
+            for (tick, no) in numbers { if tick <= at { measure = no } }
+            return e.refuse_cut(measure, t)
+        }
         e.settle_ties(new, t)
     }
     e.retime_lines(moved)
@@ -991,7 +1012,7 @@ pub fn Editor.add_time_sig(mut e: Editor, m: ms_score.ItemId, staff: u64, ts: ms
         if local { for i in on { if !e.stretch_rests(m, i, sig.sig) { return false } } } else {
             if pickup {
                 // An upbeat keeps its length, and its notes: those in a meter of their staff's own would no longer fill it.
-                for i in 0..e.s().staves.len() { if e.s().time_stretch(i, tick) != ONE && !only_bar_rests(e.s(), m, i) { return false } }
+                for i in 0..e.s().staves.len() { if e.s().time_stretch(i, tick) != ONE && !only_bar_rests(e.s(), m, i) { return e.refuse_local(m, i) } }
                 let nominal = sig.sig
                 e.edit_bar(m) { mut b => b.timesig = nominal }
                 if !from.ok() {
@@ -1001,7 +1022,7 @@ pub fn Editor.add_time_sig(mut e: Editor, m: ms_score.ItemId, staff: u64, ts: ms
                 }
             } else if !from.ok() {
                 for i in 0..e.s().staves.len() {
-                    if e.s().time_stretch(i, tick) != ONE && !e.stretch_rests(m, i, sig.sig) { return false }
+                    if e.s().time_stretch(i, tick) != ONE && !e.stretch_rests(m, i, sig.sig) { return e.refuse_local(m, i) }
                 }
             }
             if !e.rewrite_meter(plan, sig.sig) { return false }
@@ -1169,7 +1190,7 @@ pub fn Editor.split_measure(mut e: Editor, tick: ms_score.Fraction) -> bool {
             if !tuplet.ok() { continue }
             let o = outermost(e.s(), tuplet)
             let from = e.s().tuplet(o).tick
-            if from < tick && from.add(e.s().tuplet(o).ticks) > tick { return false }
+            if from < tick && from.add(e.s().tuplet(o).ticks) > tick { return e.refuse_cut(bar.no + 1, t) }
         }
     }
     let a = as_part_of(first, bar.ticks, bar.timesig)
