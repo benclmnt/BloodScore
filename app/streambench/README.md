@@ -68,11 +68,17 @@ On one arm64 Mac the median over eleven runs was as follows.
 
 | Method | 44.1 to 48 kHz, dB | ns/frame | Step 1.125, dB | ns/frame |
 |---|---:|---:|---:|---:|
-| Linear | -15.12 | 1.23 | -14.87 | 1.44 |
-| Cubic Hermite | -16.15 | 2.27 | -16.15 | 2.45 |
-| Four-point Lagrange | -17.96 | 2.47 | -17.80 | 3.03 |
+| Linear | -15.12 | 1.83 | -14.87 | 1.87 |
+| Cubic Hermite | -16.15 | 2.79 | -16.15 | 2.97 |
+| Four-point Lagrange | -17.96 | 3.28 | -17.80 | 3.47 |
+| Hann sinc, 8 taps | -21.82 | 9.87 | -30.56 | 12.16 |
+| Hann sinc, 16 taps | -34.16 | 15.51 | -55.16 | 34.34 |
 
-The sampler uses Lagrange. An integral phase still reads one sample. Each page includes the previous frame and two following frames. On a loop, the four taps follow the played order across the seam. Full callback cost includes stereo, envelopes, page management and the rest of the mix.
+The sampler uses the 16-tap filter. It reduced image power by 12 and 25 dB relative to the eight-tap version. Timings varied with machine load. Use the device tests below to measure the whole stereo mixer under a deadline.
+
+Each instrument prepares only the needed tables. They hold 257 normalized phases including both endpoints. On upward transposition the cutoff follows the reciprocal of the phase step rounded down to a multiple of 1/144, with a minimum of 1/144. This bounds memory to 144 tables, each 16,448 bytes. A short filter has a finite transition band, so extreme transpositions can still alias.
+
+Pages include seven previous frames and eight following frames. The kernel follows the order of playback across loop seams, including loops shorter than the filter. Integral phases use one read when no bandwidth reduction is needed.
 
 ## Studio
 
@@ -80,4 +86,4 @@ In Preferences, open Folders and choose an **SFZ library (experimental)** folder
 
 On macOS a sampled plan requests a 128-frame device period at 48 kHz. One block passes through Studio's stereo ring at a time. The producer sleeps until a callback has consumed that block. The audio device must accept this period. The disk reader has its own task and hands over pages in the same way as the standalone test.
 
-Use `tools/studio-stream.sh "/path/to/VSCO-2-CE/Keys/Organ"` for a muted hardware check. The script sets up a temporary map so all 64 distinct organ samples can play through a single mapped lane. It exercises the Studio mixer and macOS callback at 128 and 256 frames without opening a window. It compares each four-second capture against the same mix rendered offline and checks the callback counters. A sample-clock jump fails this check even if every submitted frame reached the device.
+Use `tools/studio-stream.sh "/path/to/VSCO-2-CE/Keys/Organ"` for a muted, uncached release build hardware check. The script sets up a temporary map so all 64 distinct organ samples can play through a single mapped lane. It exercises the Studio mixer and macOS callback at 128 and 256 frames without opening a window. It compares each four-second capture against the same mix rendered offline and checks the callback counters. A sample-clock jump fails this check even if every submitted frame reached the device.
