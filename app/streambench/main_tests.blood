@@ -415,3 +415,117 @@ test "an octave rise filters out alternating samples even at integral phases" {
         for i in 16384u64..16400 { assert out[2*i].abs() < 0.01 && out[2*i+1] < -0.99 }
     }
 }
+
+test "an installed articulation with no reachable layer still reports its gap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("styles")?
+        defer dir.close_quiet()
+        ramp(dir.path(), 64)?
+        let file = std.path.join(dir.path(), "FluteSusVib.sfz")
+        std.sys.write_text(file, "<region> key=60 sample=ramp.wav\n<region> key=61 sample=unused.wav")?
+        std.sys.write_text(std.path.join(dir.path(), "FluteStac.sfz"), "<region> key=60 lovel=65 sample=unused.wav")?
+        let lib = ms_synth.Library.open(dir.path())?
+        let events: Vec<ms_synth.NoteEvent> = [
+            .On { pitch: ms_synth.Pitch.new(60), velocity: 64, articulation: .Mute }, .Off(ms_synth.Pitch.new(60))
+            .On { pitch: ms_synth.Pitch.new(60), velocity: 64, articulation: .Staccato }
+        ]
+        let choice = lib.maps(file, events)
+        assert choice.maps.len() == 2 && choice.missing.len() == 1 && choice.missing[0] is .Mute
+        let program = ms_synth.Program {}
+        for (style, path) in choice.maps { program.add(choice, ms_synth.read_instrument(path)?, dir.path(), style) }
+        let (player, recordings) = program.prepare(RATE, 1)?
+        assert player.prepare_notes(mut recordings, events[0..2]).is_none()
+        assert player.prepare_notes(mut recordings, events).is_some()
+    }
+}
+
+test "a shared slot follows its new desk across disk reads at the same local wave number" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("pool")?
+        defer dir.close_quiet()
+        let (first, a) = fixture(dir.path())?
+        let (second, b) = fixture(dir.path())?
+        first.join_pool(0)
+        second.join_pool(1)
+        let pool = ms_synth.VoicePool.new(1)
+        let ring = ms_synth.Pages.new(1)
+        let scratch = ms_synth.read_buffer()
+        for desk in 0u64..2 {
+            let down = ms_synth.NoteEvent.On { pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Ordinary }
+            if desk == 0 { first.play(mut pool, down) } else { second.play(mut pool, down) }
+            let reads: u64 = 0
+            for step in 0u64..100 {
+                let block = [0.0f32; 512]
+                first.mix_pool(mut pool, a, ring, mut block)
+                second.mix_pool(mut pool, b, ring, mut block)
+                if step > 0 { assert block[0] == (step * 256 + 1).to_f32() / 32768.0 }
+                let cursor: u64 = 0
+                while ring.pending(mut cursor) is .Some((slot, owner)) {
+                    assert owner == desk
+                    reads += if owner == 0 { a.serve(ring, slot, owner, mut scratch)? } else { b.serve(ring, slot, owner, mut scratch)? }
+                }
+            }
+            assert reads > 0
+        }
+        assert second.steals() == 1 && first.missed_frames() + second.missed_frames() == 0
+    }
+}
+
+test "the selected attack plays its own recording and missing styles use the ordinary sound" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("technique")?
+        defer dir.close_quiet()
+        ramp(dir.path(), 128)?
+        let file = std.path.join(dir.path(), "FluteSusVib.sfz")
+        std.sys.write_text(file, "<region> key=60 sample=ramp.wav")?
+        std.sys.write_text(std.path.join(dir.path(), "FluteStac.sfz"), "<region> key=60 volume=-12 sample=ramp.wav")?
+        let lib = ms_synth.Library.open(dir.path())?
+        let events: Vec<ms_synth.NoteEvent> = [
+            .On { pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Mute }
+            .On { pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Staccato }
+        ]
+        let choice = lib.maps(file, events)
+        let program = ms_synth.Program {}
+        for (style, path) in choice.maps { program.add(choice, ms_synth.read_instrument(path)?, dir.path(), style) }
+        let (player, recordings) = program.prepare(RATE, 2)?
+        let ring = ms_synth.Pages.new(2)
+        let pool = ms_synth.VoicePool.new(2)
+        assert player.prepare_notes(mut recordings, events).is_none()
+        player.join_pool(0)
+        for i in 0..events.len() {
+            pool.reset()
+            player.reset()
+            player.play(mut pool, events[i])
+            let out = [0.0f32; 2]
+            player.mix_pool(mut pool, recordings, ring, mut out)
+            let sample = out[0]*32768.0
+            if i == 0 { assert sample == 1.0 } else { assert sample > 0.25 && sample < 0.26 }
+        }
+    }
+}
+
+test "every installed alternate map is playable" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("BLOODSCORE_SFZ_LIBRARY") else { return }
+        let lib = ms_synth.Library.open(root)?
+        let checked: Vec<str> = []
+        for id in ms_synth.library_ids() {
+            let .Some(file) = lib.find(id) else { continue }
+            let choices = lib.maps(file, [
+                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Pizzicato }
+                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Staccato }
+                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Tremolo }
+                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Mute }
+            ])
+            for (style, path) in choices.maps {
+                if style is .Ordinary { continue }
+                if checked.contains(path) { continue }
+                let map = ms_synth.read_instrument(path)?
+                assert map.regions.any({ r => r.trigger is .Attack })
+                let _ = ms_synth.prepare_stream(map, std.path.parent(path)?, RATE, 1)?
+                checked.push(path.clone())
+            }
+        }
+        assert !checked.is_empty()
+    }
+}

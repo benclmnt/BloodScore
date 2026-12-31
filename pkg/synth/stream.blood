@@ -35,24 +35,38 @@ struct StreamPage {
     pcm: Vec<SampleWord>
 }
 
+// The page index identifies a physical voice. The high 16 bits of each
+// request identify its instrument, even if a slot changes owner while
+// the reader is still fetching the previous note.
+pub const ENSEMBLE_VOICES: u64 = 256
+pub struct Pages { rows: Vec<StreamPage> = [] }
+
+pub fn Pages.new(count: u64) -> Pages {
+    let p = Pages {}
+    p.reserve(count)
+    move p
+}
+
+pub fn Pages.buffer_bytes(p: Pages) -> u64 { p.rows.len() * (PAGE + GUARD) * 8 }
+
 pub struct Stream {
     kernels: Vec<Vec<f32>> = []
     history: Vec<u64> = []
     recordings: Vec<Recording> = []
-    pages: Vec<StreamPage> = []
+    pages: Pages = Pages {}
 }
 
 pub fn Stream.buffer_bytes(s: Stream) -> u64 {
-    let n = s.history.len() + s.pages.len() * (PAGE + GUARD)
+    let n = s.history.len()
     for rec in s.recordings { for w in rec.windows { n += w.pcm.len() } }
-    8 * n
+    8 * n + s.pages.buffer_bytes()
 }
 
-fn Stream.reserve(mut s: Stream, voices: u64) {
+fn Pages.reserve(mut s: Pages, voices: u64) {
     for _ in 0..(voices * 2) {
         let pcm: Vec<SampleWord> = Vec.with_capacity(PAGE + GUARD)
         for _ in 0..(PAGE + GUARD) { pcm.push(SampleWord { bits: std.sync.Atomic.new(0u64) }) }
-        s.pages.push(StreamPage { request: std.sync.Atomic.new(0u64), ready: std.sync.Atomic.new(0u64), pcm: move pcm })
+        s.rows.push(StreamPage { request: std.sync.Atomic.new(0u64), ready: std.sync.Atomic.new(0u64), pcm: move pcm })
     }
 }
 
@@ -104,6 +118,7 @@ struct StreamZone {
 
 @derive(Copy)
 priv struct Playing {
+    desk: u64
     zone: u64
     order: u64
     last: PairOfSamples = PairOfSamples {}
@@ -126,6 +141,7 @@ priv struct PairOfSamples { left: f32 = 0.0, right: f32 = 0.0 }
 /// current ramp, so a burst of steals never needs another voice.
 @derive(Copy)
 priv struct Fade {
+    desk: u64 = 0
     value: PairOfSamples = PairOfSamples {}
     remaining: u64 = 0
 }
@@ -133,6 +149,7 @@ priv struct Fade {
 priv fn Fade.cut(mut f: Fade, voice: Playing, length: u64) {
     if voice.last.left == 0.0 && voice.last.right == 0.0 { return }
     let keep = f.remaining.to_f32() / length.to_f32()
+    f.desk = voice.desk
     f.value.left = voice.last.left + keep * f.value.left
     f.value.right = voice.last.right + keep * f.value.right
     f.remaining = length
@@ -147,12 +164,22 @@ priv fn Fade.add(mut f: Fade, length: u64, mut stereo: [f32]) {
     }
 }
 
+pub struct VoicePool {
+    priv voices: Vec<Option<Playing>> = []
+    priv fades: Vec<Fade> = []
+    priv serial: u64 = 0
+}
+
+pub fn VoicePool.new(limit: u64) -> VoicePool {
+    VoicePool { voices: Vec.filled(limit, .None), fades: Vec.filled(limit, Fade {}) }
+}
+
 pub struct Sampler {
-    priv fades: Vec<Fade>
+    priv pool: VoicePool
+    priv desk: u64 = 0
     priv fade_length: u64
     available: Vec<ms_score.SampleArticulation> = []
     zones: Vec<StreamZone> = []
-    priv voices: Vec<Option<Playing>> = []
     priv missed: u64 = 0
     priv peak: u64 = 0
     priv last_count: u64 = 0
@@ -162,13 +189,12 @@ pub struct Sampler {
     priv strikes: [u64; 128] = [0; 128]
     priv pedal: u8 = 0
     priv draw: u64 = 0
-    priv serial: u64 = 0
 }
 
 fn Sampler.new(limit: u64, rate: u32) -> Sampler {
     Sampler {
         keys: [SampleKey { pitch: Pitch.new(k) } for k in 0u8..128]
-        voices: Vec.filled(limit, .None), fades: Vec.filled(limit, Fade {}), fade_length: rate.to_u64()/500
+        pool: VoicePool.new(limit), fade_length: rate.to_u64()/500
     }
 }
 
@@ -183,8 +209,8 @@ priv fn Sampler.slot(p: Sampler) -> u64 {
     let best: u64 = 0
     let age = std.u64.MAX
     let releasing = false
-    for i in 0..p.voices.len() {
-        let .Some(v) = p.voices[i] else { return i }
+    for i in 0..p.pool.voices.len() {
+        let .Some(v) = p.pool.voices[i] else { return i }
         let off = v.release != std.u64.MAX
         if (off && !releasing) || (off == releasing && v.order < age) {
             best = i
@@ -202,7 +228,7 @@ fn StreamZone.step(z: StreamZone, pitch: Pitch) -> f64 {
     z.increment * std.f64.pow(2.0, distance / 1200.0)
 }
 
-priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut stereo: [f32], mut missed: u64) -> bool {
+priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, pages: Pages, slot: u64, mut stereo: [f32], mut missed: u64) -> bool {
     let .Some(rec) = s.recordings.get_view(z.wave) else { assert false; return false }
     let at: u64 = 0
     let wrap = false
@@ -230,10 +256,10 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
         let head = pos < until
         let number = if head { (until + PAGE - 1) / PAGE } else { pos / PAGE }
         let page = slot * 2 + number % 2
-        let .Some(current) = s.pages.get_view(page) else { assert false; return false }
-        let .Some(next) = s.pages.get_view(page ^ 1) else { assert false; return false }
-        let ready = number * PAGE < rec.frames && current.want(z.wave, number)
-        if (number + 1) * PAGE < rec.frames { let _ = next.want(z.wave, number + 1) }
+        let .Some(current) = pages.rows.get_view(page) else { assert false; return false }
+        let .Some(next) = pages.rows.get_view(page ^ 1) else { assert false; return false }
+        let ready = number * PAGE < rec.frames && current.want((v.desk << 16) | z.wave, number)
+        if (number + 1) * PAGE < rec.frames { let _ = next.want((v.desk << 16) | z.wave, number + 1) }
         let end = std.num.min(stop, if head { until } else { (number + 1) * PAGE }).to_f64()
         while at < stereo.len() && v.phase < end && v.release > 0 {
             let i = v.phase.to_u64()
@@ -330,29 +356,29 @@ priv fn Sampler.fire(mut p: Sampler, cause: Cause, pitch: Pitch, velocity: u8, e
     // the same draw even if there are multiple matching layers.
     p.draw = (p.draw * 1664525 + 1013904223) & 0xffffffff
     let draw = p.draw.to_f64() / 4294967296.0
-    let before = p.serial
+    let before = p.pool.serial
     for i in 0..p.zones.len() {
         let .Some(z) = p.zones.get_view(i) else { assert false; return }
         if z.articulation != articulation || !z.accepts(cause, key, velocity, draw) { continue }
         if z.sequence > 1 && p.strikes[key.to_u64()] % z.sequence + 1 != z.position { continue }
         if z.group != 0 {
-            for j in 0..p.voices.len() {
-                if p.voices[j] is .Some(v) && v.order <= before && p.zones[v.zone].off_by == z.group {
-                    p.fades[j].cut(v, p.fade_length)
-                    p.voices[j] = .None
+            for j in 0..p.pool.voices.len() {
+                if p.pool.voices[j] is .Some(v) && v.desk == p.desk && v.order <= before && p.zones[v.zone].off_by == z.group {
+                    p.pool.fades[j].cut(v, p.fade_length)
+                    p.pool.voices[j] = .None
                 }
             }
         }
         let slot = p.slot()
-        if p.voices[slot] is .Some(old) { p.stolen += 1; p.fades[slot].cut(old, p.fade_length) }
+        if p.pool.voices[slot] is .Some(old) { p.stolen += 1; p.pool.fades[slot].cut(old, p.fade_length) }
         let played = if cause is .Controller(_) { Pitch.new(z.root) } else { pitch }
         let level = if z.velocity_track < 0.0 { 127 - velocity } else { velocity }
         let scale = if z.velocity_track == 0.0 { 1.0 } else { std.f64.pow(level.to_f64() / 127.0, z.velocity_track.abs() / 50.0) }
         let decay = if cause is .Lift { std.f64.pow(10.0, -z.decay * elapsed.to_f64()) } else { 1.0 }
-        p.serial += 1
-        p.voices[slot] = .Some(Playing {
-            attack: std.num.max(z.attack, p.fades[slot].remaining).to_u32()
-            zone: i, pitch, order: p.serial, gain: z.gain * (scale * decay).to_f32()
+        p.pool.serial += 1
+        p.pool.voices[slot] = .Some(Playing {
+            attack: std.num.max(z.attack, p.pool.fades[slot].remaining).to_u32()
+            desk: p.desk, zone: i, pitch, order: p.pool.serial, gain: z.gain * (scale * decay).to_f32()
             step: z.step(played)
         })
     }
@@ -361,8 +387,8 @@ priv fn Sampler.fire(mut p: Sampler, cause: Cause, pitch: Pitch, velocity: u8, e
 
 // A restrike fades the previous attack without lifting the key.
 priv fn Sampler.fade_attacks(mut p: Sampler, pitch: Pitch) {
-    for voice in mut p.voices {
-        if voice is .Some(v) && v.pitch == pitch && v.release == std.u64.MAX && p.zones[v.zone].trigger is .Attack {
+    for voice in mut p.pool.voices {
+        if voice is .Some(v) && v.desk == p.desk && v.pitch == pitch && v.release == std.u64.MAX && p.zones[v.zone].trigger is .Attack {
             let next = v
             next.release = p.zones[v.zone].release
             voice = if next.release == 0 { .None } else { .Some(next) }
@@ -410,21 +436,24 @@ impl Instrument<Stream> for Sampler {
         }
     }
 
-    fn add_audio(mut p: Sampler, s: Stream, mut stereo: [f32]) {
-        p.frame += stereo.len() / 2
-        let active: u64 = 0
-        for i in 0..p.voices.len() {
-            if p.fades[i].remaining > 0 { p.fades[i].add(p.fade_length, mut stereo) }
-            let .Some(voice) = p.voices[i] else { continue }
-            active += 1
-            let v = voice
-            let zone = v.zone
-            let live = v.render(p.zones[zone], s, i, mut stereo, mut p.missed)
-            p.voices[i] = if live { .Some(v) } else { .None }
-        }
-        p.last_count = active
-        p.peak = std.num.max(p.peak, active)
+    fn add_audio(mut p: Sampler, s: Stream, mut stereo: [f32]) { p.render_slots(s, s.pages, mut stereo) }
+}
+
+priv fn Sampler.render_slots(mut p: Sampler, s: Stream, pages: Pages, mut stereo: [f32]) {
+    p.frame += stereo.len() / 2
+    let active: u64 = 0
+    for i in 0..p.pool.voices.len() {
+        if p.pool.fades[i].desk == p.desk && p.pool.fades[i].remaining > 0 { p.pool.fades[i].add(p.fade_length, mut stereo) }
+        let .Some(voice) = p.pool.voices[i] else { continue }
+        if voice.desk != p.desk { continue }
+        active += 1
+        let v = voice
+        let zone = v.zone
+        let live = v.render(p.zones[zone], s, pages, i, mut stereo, mut p.missed)
+        p.pool.voices[i] = if live { .Some(v) } else { .None }
     }
+    p.last_count = active
+    p.peak = std.num.max(p.peak, active)
 }
 
 priv fn StreamPage.load(p: StreamPage, index: u64) -> u64 {
@@ -478,9 +507,9 @@ pub fn Sampler.prepare_notes(mut p: Sampler, mut stream: Stream, events: [NoteEv
     let stolen = p.stolen
     defer { p.reset(); p.stolen = stolen }
     for event in events {
-        let before = p.serial
+        let before = p.pool.serial
         p.note(event)
-        if event is .On { pitch, velocity, .. } && p.serial == before {
+        if event is .On { pitch, velocity, .. } && p.pool.serial == before {
             return .Some(MissingAttack { key: pitch.key(), velocity })
         }
     }
@@ -489,17 +518,43 @@ pub fn Sampler.prepare_notes(mut p: Sampler, mut stream: Stream, events: [NoteEv
 
 /// Seek to the start of a fresh performance, retaining the prepared
 /// recordings and the cumulative missed-frame count for diagnostics.
+pub fn VoicePool.reset(mut pool: VoicePool) {
+    for voice in mut pool.voices { voice = .None }
+    for f in mut pool.fades { f = Fade {} }
+    pool.serial = 0
+}
+
 pub fn Sampler.reset(mut p: Sampler) {
-    for voice in mut p.voices { voice = .None }
-    for f in mut p.fades { f = Fade {} }
+    p.pool.reset()
     for k in mut p.keys { k.strike = .None }
     p.strikes = [0; 128]
     p.pedal = 0
     p.draw = 0
     p.frame = 0
-    p.serial = 0
 }
 
 pub fn Sampler.sounding(p: Sampler) -> bool {
-    p.voices.any({ voice => voice.is_some() }) || p.fades.any({ f => f.remaining > 0 })
+    p.pool.sounding()
+}
+
+pub fn VoicePool.sounding(pool: VoicePool) -> bool {
+    pool.voices.any({ voice => voice.is_some() }) || pool.fades.any({ f => f.remaining > 0 })
+}
+
+/// After the coverage pass a desk uses the ensemble slots exclusively.
+pub fn Sampler.join_pool(mut p: Sampler, desk: u64) {
+    p.desk = desk
+    p.pool = VoicePool {}
+}
+
+pub fn Sampler.play(mut p: Sampler, mut pool: VoicePool, event: NoteEvent) {
+    std.mem.swap(mut p.pool, mut pool)
+    p.note(event)
+    std.mem.swap(mut p.pool, mut pool)
+}
+
+pub fn Sampler.mix_pool(mut p: Sampler, mut pool: VoicePool, s: Stream, pages: Pages, mut stereo: [f32]) {
+    std.mem.swap(mut p.pool, mut pool)
+    p.render_slots(s, pages, mut stereo)
+    std.mem.swap(mut p.pool, mut pool)
 }
