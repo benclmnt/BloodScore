@@ -351,9 +351,10 @@ generated layout items and display copies of multimeasure rests. The driver
 compares undo and redo with deterministic project snapshots and separately
 checks archive readback. It compares linked notes in concert pitch and
 checks both anchors of ties, slurs, glissandos, bends and note lines,
-including each anchor's grace position and, on reopen, its head within
-the chord. Each TAB head keeps its string and fret on reopen, even if it
-has no other TAB copy. A tie with both
+including each anchor's grace position and, on reopen, its position
+among heads of the same pitch. Drum lines and fixed positions can change
+the order of different pitches in a chord. Each TAB head keeps its string
+and fret on reopen, even if it has no other TAB copy. A tie with both
 notes mapped into a part must connect them in both directions, live and
 on reopen. Note lines must also keep their endpoint placement.
 Track permissions follow linked staves and the voice mapping of
