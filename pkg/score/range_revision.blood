@@ -28,6 +28,15 @@ pub enum Yielding {
     Music
 }
 
+/// What becomes of a note or rest of the passage that goes on after its end.
+@derive(Copy, Eq)
+pub enum HeldOver {
+    /// It can't be planned.
+    Refused
+    /// It ends with the passage, and what it held after that falls silent, as in a copy of the passage.
+    Cut
+}
+
 pub struct ScaledValue {
     pub id: ItemId
     pub at: Fraction
@@ -57,6 +66,10 @@ pub struct ScaledVoice {
     /// Ties to notes after the passage that its last notes don't reach any more, or that make way.
     pub released: Vec<ItemId> = []
     pub fill_until: Fraction
+    /// Where its last note or rest ended, if that was after the passage. The time up to there is its own.
+    pub held_until: Fraction
+    /// Whether what is left after the passage was a rest, so that it stays written in a further voice too.
+    pub rest_after: bool = true
 }
 
 /// Compare complete sounds, including unisons, independently of the
@@ -67,7 +80,7 @@ priv struct ScaledPassage {
 }
 
 priv fn ScaledPassage.read(mut p: ScaledPassage, i: u64, s: Score, scan: NoteTable, sources: NoteSources, mut value: ScaledValue, range: RangeScale,
-        over: Yielding) -> bool {
+        over: Yielding, until: Fraction) -> bool {
     let chord = value.id
     let head = s.first_child(chord)
     for _ in 0..s.chord_rest(chord).notes {
@@ -88,8 +101,11 @@ priv fn ScaledPassage.read(mut p: ScaledPassage, i: u64, s: Score, scan: NoteTab
             if !end.ok() { return false }
             if s.tick(end) >= range.stop {
                 let stop = range.at(range.stop) ?? return false
-                if stop >= range.stop && !(over is .Music && s.tick(end) < stop) { return false }
-                p.voice.released.push(tie)
+                // One that was held over the end up to just where it ends now still reaches the next.
+                if until <= range.stop || s.tick(end) != stop {
+                    if until <= range.stop && stop >= range.stop && !(over is .Music && s.tick(end) < stop) { return false }
+                    p.voice.released.push(tie)
+                }
             } else if !value.more.is_empty() && s.tick(end) <= s.tick(chord) { return false }
         }
         head = s.next(head)
@@ -155,11 +171,11 @@ priv fn RangeScale.rests_through(r: RangeScale, s: Score, track: u64, limit: Fra
 }
 
 priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, line: u64, scan: NoteTable, sources: NoteSources,
-        anchors: RhythmAnchors, over: Yielding) -> Option<ScaledPassage> {
+        anchors: RhythmAnchors, over: Yielding, held: HeldOver) -> Option<ScaledPassage> {
     let end = r.at(r.stop)?
     let limit = r.stop.max(end)
     if limit > s.end_tick() { return .None }
-    let p = ScaledPassage { voice: ScaledVoice { line, track, fill_until: limit } }
+    let p = ScaledPassage { voice: ScaledVoice { line, track, fill_until: limit, held_until: r.stop } }
     if r.rests_through(s, track, limit, anchors) {
         p.voice.silent = true
         return .Some(move p)
@@ -207,9 +223,14 @@ priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, line: u6
             p.voice.fill_until = limit.max(next)
             continue
         }
-        if next > r.stop { return .None }
+        if next > r.stop {
+            if held is .Refused { return .None }
+            p.voice.held_until = next
+            p.voice.fill_until = limit.max(next)
+            p.voice.rest_after = s.kind(cr) == .Rest
+        }
         let at = r.at(tick)?
-        let until = r.at(next)?
+        let until = r.at(next.min(r.stop))?
         let m = s.measure_at(at)
         if !m.ok() || s.time_stretch(staff, at) != stretch { return .None }
         let bar: view Measure = s.measure(m)
@@ -217,10 +238,17 @@ priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, line: u6
             if holds_value(s, cr) { return .None }
             s.divided_value(cr, at, until, stretch)?
         } else {
-            let duration = Duration.exact(value.ticks.checked_div(r.by.inverse())?)?
-            ScaledValue { id: cr, at, duration }
+            let written = if next > r.stop { r.stop.sub(tick).checked_div(stretch.inverse())? } else { value.ticks }
+            match Duration.exact(written.checked_div(r.by.inverse())?) {
+                .Some(duration) => ScaledValue { id: cr, at, duration }
+                // What is left of a longer one may take several notes, tied.
+                .None => {
+                    if next <= r.stop || holds_value(s, cr) { return .None }
+                    s.divided_value(cr, at, until, stretch)?
+                }
+            }
         }
-        if !p.read(i, s, scan, sources, mut scaled, r, over) { return .None }
+        if !p.read(i, s, scan, sources, mut scaled, r, over, next) { return .None }
         p.voice.values.push(move scaled)
     }
     if !sparse && next < limit { return .None }
@@ -229,7 +257,8 @@ priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, line: u6
 
 /// Pick each musical voice once, then resolve all its written slots
 /// before touching any of them. Hidden slots do not supply music.
-pub fn Doc.scale_range(d: Doc, from: u64, selected: [ItemId], range: RangeScale, over: Yielding) -> Vec<Vec<ScaledVoice>> fails { VoiceConflict } {
+pub fn Doc.scale_range(d: Doc, from: u64, selected: [ItemId], range: RangeScale, over: Yielding, held: HeldOver)
+        -> Vec<Vec<ScaledVoice>> fails { VoiceConflict } {
     let tracks = d.voice_map()
     let lines: Map<u64, ItemId> = Map.new()
     for id in selected {
@@ -249,7 +278,7 @@ pub fn Doc.scale_range(d: Doc, from: u64, selected: [ItemId], range: RangeScale,
             let line = source.line_track()
             let id = lines.lookup(line) ?? continue
             let why = VoiceConflict.Reading(id)
-            let p = range.passage(i, s, track, line, scans[i], sources, anchors, over) ?? fail why
+            let p = range.passage(i, s, track, line, scans[i], sources, anchors, over, held) ?? fail why
             if originals.get_view(line) is .Some(before) {
                 if before.len() != p.attacks.len() || !before.is_subset(p.attacks) { fail why }
             } else { originals.insert(line, std.mem.take(mut p.attacks)) }
