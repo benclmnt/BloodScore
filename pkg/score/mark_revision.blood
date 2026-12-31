@@ -12,6 +12,13 @@ priv enum MarkEdit {
     EraseLine
 }
 
+/// An explicit return to the score discards the local overrides of
+/// that group. A subsequent edit can start a fresh set of overrides.
+priv enum DisplayEdit {
+    Fields(Vec<Pid>)
+    Relink
+}
+
 /// Capture just the two edges that can change membership. A move or
 /// replacement of the owner itself supplies its own tree of attachments.
 pub struct MarkEdits {
@@ -23,7 +30,7 @@ pub struct MarkEdits {
     priv grids: Map<ItemId, GridFields> = Map.new()
     priv shapes: Map<ItemId, FretDrawing> = Map.new()
     priv redraws: Map<u32, DiagramChange> = Map.new()
-    priv display: Map<(ItemId, DisplayGroup), Vec<Pid>> = Map.new()
+    priv display: Map<(ItemId, DisplayGroup), DisplayEdit> = Map.new()
     priv slots: Map<ItemId, MarkValue> = Map.new()
     priv moved: Set<ItemId> = Set.new()
 }
@@ -273,15 +280,20 @@ pub fn MarkEdits.write(mut edits: MarkEdits, s: Score, id: ItemId, slot: MarkSlo
     if id.index() >= edits.limit || s.item(id).link == 0 { return false }
     let kind = s.kind(id)
     let owned = kind.mark_slot()
-    if slot is .Property(pid) && pid.property_link() is .Display(group)
-        && (owned.is_some() || kind.is_text() || s.timed_line(id)) && !s.keeps(id, pid) {
+    if slot is .Property(pid) && (owned.is_some() || kind.is_text() || s.timed_line(id)) && !s.keeps(id, pid) {
         // A rest display is written from its original, never a second source.
-        if s.original(id) == id {
-            let fields = edits.display.remove((id, group)) ?? []
-            if !fields.contains(pid) { fields.push(pid) }
-            edits.display.insert((id, group), move fields)
+        if pid.property_link() is .Display(group) {
+            if s.original(id) == id {
+                let fields: Vec<Pid> = if edits.display.remove((id, group)) is .Some(.Fields(old)) { move old } else { [] }
+                if !fields.contains(pid) { fields.push(pid) }
+                edits.display.insert((id, group), .Fields(move fields))
+            }
+            return true
         }
-        return true
+        if pid.display_switch() is .Some(group) {
+            if s.original(id) == id && !s.get_bool(id, pid) { edits.display.insert((id, group), .Relink) }
+            return true
+        }
     }
     if owned != .Some(slot) || s.original(id) != id { return false }
     if !edits.slots.contains(id) { edits.slots.insert(id, s.slot_value(id, slot)) }
@@ -420,26 +432,7 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
         if !name.owners.is_empty() { revision.names.push(SymbolTargets { mark: move name, drawing: edits.redraws.lookup(src.item(id).link) }) }
     }
     revision.beats = d.beat_marks(from, alone, edits.beats, local)
-    for (id, group) in edits.display.keys_view() {
-        if !src.alive(id) { continue }
-        let .Some(row) = targets.of(src, id) else { continue }
-        let .Some(fields) = edits.display.get_view((id, group)) else { continue }
-        if from != 0 && !alone {
-            let owner = PropertyOwner { score: from, item: id }
-            revision.display.push(MarkDisplay { owner, pid: group.flag(), value: .Some(.Bool(false)) })
-        }
-        for owner in row {
-            if owner.score == from && owner.item == id { continue }
-            // A new rest display has fresh switches. It cannot restore
-            // a link that the part's actual direction has broken.
-            if owner.score != from && !d.scores[owner.score].origin_follows(owner.item, .Display(group)) { continue }
-            for pid in fields {
-                if !d.shares_property(from, id, owner.score, owner.item, pid) { continue }
-                let value: Option<PropVal> = if src.is_set(id, pid) { .Some(src.get(id, pid)) } else { .None }
-                revision.display.push(MarkDisplay { owner, pid, value: move value })
-            }
-        }
-    }
+    d.plan_display(from, alone, edits, targets, mut revision)?
     for id in edits.slots.keys_view() {
         if !src.alive(id) { continue }
         let .Some(row) = targets.of(src, id) else { continue }
@@ -493,3 +486,70 @@ pub fn Doc.mark_revision(d: Doc, from: u64, alone: bool, edits: MarkEdits, targe
 }
 
 pub fn MarkRevision.creates(r: MarkRevision) -> bool { !r.beats.is_empty() || !r.attach.is_empty() || !r.diagrams.is_empty() }
+
+priv fn Doc.plan_display(d: Doc, from: u64, alone: bool, edits: MarkEdits, targets: EditTargets, mut revision: MarkRevision) fails { MarkConflict } {
+    let src: view Score = d.scores[from]
+    for (id, group) in edits.display.keys_view() {
+        if !src.alive(id) { continue }
+        let .Some(row) = targets.of(src, id) else { continue }
+        let .Some(edit) = edits.display.get_view((id, group)) else { continue }
+        let .Fields(fields) = edit else {
+            if from != 0 && src.get_bool(id, group.flag()) {
+                d.relink_display(PropertyOwner { score: from, item: id }, row, group, mut revision.display)?
+            }
+            continue
+        }
+        if from != 0 && !alone {
+            let owner = PropertyOwner { score: from, item: id }
+            revision.display.push(MarkDisplay { owner, pid: group.flag(), value: .Some(.Bool(false)) })
+        }
+        for owner in row {
+            if owner.score == from && owner.item == id { continue }
+            // A new rest display has fresh switches. It cannot restore
+            // a link that the part's actual direction has broken.
+            if owner.score != from && !d.scores[owner.score].origin_follows(owner.item, .Display(group)) { continue }
+            for pid in fields {
+                if !d.shares_property(from, id, owner.score, owner.item, pid) { continue }
+                let value: Option<PropVal> = if src.is_set(id, pid) { .Some(src.get(id, pid)) } else { .None }
+                revision.display.push(MarkDisplay { owner, pid, value: move value })
+            }
+        }
+    }
+}
+
+/// Rejoin the corresponding staff, or the top copy of a system mark.
+/// Never choose between conflicting sources by their order in the file.
+priv fn Doc.relink_display(d: Doc, owner: PropertyOwner, row: Vec<PropertyOwner>, group: DisplayGroup, mut changes: Vec<MarkDisplay>) fails { MarkConflict } {
+    let part: view Score = d.scores[owner.score]
+    let master: view Score = d.scores[0]
+    let id = owner.item
+    let system = part.is_system_object(id)
+    let staff = part.staff_of(id)
+    let source = NO_ITEM
+    for x in row {
+        if x.score != 0 || master.original(x.item) != x.item { continue }
+        if system {
+            if master.track(x.item) != 0 { continue }
+        } else if staff < part.staves.len() && d.master_staff(owner.score, staff) != .Some(master.staff_of(x.item)) { continue }
+        if source.ok() { fail MarkConflict { owner } }
+        source = x.item
+    }
+    if !source.ok() { return }
+    // Only explicit fields can differ. A field absent from the score
+    // goes back to this part's style, even on an existing rest display.
+    let shown = part.stored_copy(id)
+    let fields = master.own_pids(source)
+    for target in [id, shown] {
+        for pid in part.own_pids(target) { if !fields.contains(pid) { fields.push(pid) } }
+        if id == shown { break }
+    }
+    for pid in fields {
+        if pid.display_link() != .Some(group.flag()) || master.keeps(source, pid) { continue }
+        let value: Option<PropVal> = if master.is_set(source, pid) { .Some(master.get(source, pid)) } else { .None }
+        if shown != id {
+            let copy = PropertyOwner { score: owner.score, item: shown }
+            changes.push(MarkDisplay { owner: copy, pid, value: value.clone() })
+        }
+        changes.push(MarkDisplay { owner, pid, value: move value })
+    }
+}
