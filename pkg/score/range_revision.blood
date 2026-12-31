@@ -14,11 +14,14 @@ pub fn RangeScale.at(r: RangeScale, tick: Fraction) -> Option<Fraction> {
     r.start.checked_add(tick.checked_add(r.start.neg())?.checked_div(r.by.inverse())?)
 }
 
-@derive(Copy)
 pub struct ScaledValue {
     pub id: ItemId
     pub at: Fraction
     pub duration: Duration
+    pub more: Vec<Duration> = []
+    /// Only split stems need new heads. Keep the identities from before
+    /// the edit, independent of the order in which the staff sorts them.
+    pub heads: Vec<(SourceNote, ItemId)> = []
 }
 
 @derive(Copy)
@@ -30,6 +33,7 @@ pub struct ScaledTuplet {
 }
 
 pub struct ScaledVoice {
+    pub line: u64
     pub groups: Vec<ScaledTuplet> = []
     pub track: u64
     pub values: Vec<ScaledValue> = []
@@ -44,7 +48,8 @@ priv struct ScaledPassage {
     voice: ScaledVoice
 }
 
-priv fn ScaledPassage.read(mut p: ScaledPassage, i: u64, s: Score, scan: NoteTable, sources: NoteSources, chord: ItemId, range: RangeScale) -> bool {
+priv fn ScaledPassage.read(mut p: ScaledPassage, i: u64, s: Score, scan: NoteTable, sources: NoteSources, mut value: ScaledValue, range: RangeScale) -> bool {
+    let chord = value.id
     let head = s.first_child(chord)
     for _ in 0..s.chord_rest(chord).notes {
         let .Some((id, offset)) = sources.anchor(i, scan.anchors[s.at(head)]) else { return false }
@@ -53,10 +58,11 @@ priv fn ScaledPassage.read(mut p: ScaledPassage, i: u64, s: Score, scan: NoteTab
         if offset.is_zero() {
             if !p.attacks.insert(id) { return false }
         } else if !p.attacks.contains(id) { return false }
+        if !value.more.is_empty() { value.heads.push((id, head)) }
         let tie = s.note(head).tie_for
         if tie.ok() && s.kind(tie) == .Tie {
             let end = s.spanner(tie).end
-            if !end.ok() || s.tick(end) >= range.stop { return false }
+            if !end.ok() || s.tick(end) >= range.stop || !value.more.is_empty() && s.tick(end) <= s.tick(chord) { return false }
         }
         head = s.next(head)
     }
@@ -77,12 +83,38 @@ priv fn RangeScale.group(r: RangeScale, s: Score, id: ItemId) -> Option<ScaledTu
     .Some(ScaledTuplet { id, at, base, ticks: t.ticks.checked_div(r.by.inverse())? })
 }
 
-priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, scan: NoteTable, sources: NoteSources,
+/// A written value may now span several bars. Spell each piece exactly
+/// in the receiving meter. Never round the last head to a shorter value.
+priv fn Score.divided_value(s: Score, cr: ItemId, start: Fraction, end: Fraction, stretch: Fraction) -> Option<ScaledValue> {
+    let at = start
+    let staff = s.staff_of(cr)
+    let values: Vec<Duration> = []
+    while at < end {
+        let m = s.measure_at(at)
+        if !m.ok() || s.time_stretch(staff, at) != stretch { return .None }
+        let bar: view Measure = s.measure(m)
+        let stop = end.min(bar.tick.checked_add(bar.ticks)?)
+        if stop <= at { return .None }
+        let left = stop.sub(at).checked_div(stretch.inverse())?
+        let offset = at.sub(bar.tick).checked_div(stretch.inverse())?
+        let parts = s.rhythmic_durations(m, left, s.kind(cr) == .Rest, offset, bar.timesig, MAX_DOTS, stretch)
+        for d in parts {
+            values.push(d)
+            left = left.sub(if d.ty is .VMeasure { bar.ticks.mul(stretch) } else { d.fraction() })
+        }
+        if !left.is_zero() { return .None }
+        at = stop
+    }
+    let first = values.get_cloned(0)?
+    .Some(ScaledValue { id: cr, at: start, duration: first, more: values.slice(1, values.len()) })
+}
+
+priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, line: u64, scan: NoteTable, sources: NoteSources,
         anchors: RhythmAnchors) -> Option<ScaledPassage> {
     let end = r.at(r.stop)?
     let limit = r.stop.max(end)
     if limit > s.end_tick() { return .None }
-    let p = ScaledPassage { voice: ScaledVoice { track, fill_until: limit } }
+    let p = ScaledPassage { voice: ScaledVoice { line, track, fill_until: limit } }
     let staff = track / VOICES
     let stretch = s.time_stretch(staff, r.start)
     let groups: Set<ItemId> = Set.new()
@@ -117,18 +149,21 @@ priv fn RangeScale.passage(r: RangeScale, i: u64, s: Score, track: u64, scan: No
             p.voice.fill_until = limit.max(next)
             continue
         }
-        if next > r.stop || !p.read(i, s, scan, sources, cr, r) { return .None }
+        if next > r.stop { return .None }
         let at = r.at(tick)?
-        let duration = Duration.exact(value.ticks.checked_div(r.by.inverse())?)?
+        let until = r.at(next)?
         let m = s.measure_at(at)
         if !m.ok() || s.time_stretch(staff, at) != stretch { return .None }
         let bar: view Measure = s.measure(m)
-        if r.at(next)? > bar.tick.checked_add(bar.ticks)? {
-            if s.kind(cr) != .Rest || anchors.keeps_rest(s, cr) { return .None }
-            p.voice.consumed.push(cr)
+        let scaled = if until > bar.tick.checked_add(bar.ticks)? {
+            if holds_value(s, cr) { return .None }
+            s.divided_value(cr, at, until, stretch)?
         } else {
-            p.voice.values.push(ScaledValue { id: cr, at, duration })
+            let duration = Duration.exact(value.ticks.checked_div(r.by.inverse())?)?
+            ScaledValue { id: cr, at, duration }
         }
+        if !p.read(i, s, scan, sources, mut scaled, r) { return .None }
+        p.voice.values.push(move scaled)
     }
     if !sparse && next < limit { return .None }
     .Some(move p)
@@ -156,7 +191,7 @@ pub fn Doc.scale_range(d: Doc, from: u64, selected: [ItemId], range: RangeScale)
             let line = source.line_track()
             let id = lines.lookup(line) ?? continue
             let why = VoiceConflict.Reading(id)
-            let p = range.passage(i, s, track, scans[i], sources, anchors) ?? fail why
+            let p = range.passage(i, s, track, line, scans[i], sources, anchors) ?? fail why
             if originals.get_view(line) is .Some(before) {
                 if before.len() != p.attacks.len() || !before.is_subset(p.attacks) { fail why }
             } else { originals.insert(line, std.mem.take(mut p.attacks)) }
