@@ -3,7 +3,8 @@ namespace ms_edit
 
 /// Where every written note of a passage goes at another speed, in each view. None if its own notes can't move there, with the
 /// reason in `Editor.refusal`. Nothing but the bars that a longer passage needs has changed by then.
-fn Editor.plan_scale(mut e: Editor, selected: [ms_score.ItemId], range: ms_score.RangeScale) -> Option<Vec<Vec<ms_score.ScaledVoice>>> {
+fn Editor.plan_scale(mut e: Editor, selected: [ms_score.ItemId], range: ms_score.RangeScale, over: ms_score.Yielding)
+        -> Option<Vec<Vec<ms_score.ScaledVoice>>> {
     let end = range.at(range.stop)?
     // A time change needs every head of each stem in the source voice.
     if !e.can_copy() || !e.filter.single_notes || e.filter.notes != EVERYTHING.notes { return .None }
@@ -21,12 +22,12 @@ fn Editor.plan_scale(mut e: Editor, selected: [ms_score.ItemId], range: ms_score
         }) { return .None }
         if e.view.cur == 0 { e.split_action() }
     }
-    let plan = e.doc.scale_range(e.view.cur, selected, range) catch {
+    let plan = e.doc.scale_range(e.view.cur, selected, range, over) catch {
         why => { e.refusal = .Some(voice_refusal(e.s(), why)); return .None }
     }
     for i in 0..plan.len() {
         let tracks = tracks_of(plan[i])
-        if !tracks.is_empty() && e.signs_after(e.doc.scores[i], range, tracks)? {
+        if !tracks.is_empty() && e.signs_after(e.doc.scores[i], range, tracks, over)? {
             e.refusal = .Some(.MoveMusic)
             return .None
         }
@@ -40,8 +41,59 @@ priv fn tracks_of(voices: [ms_score.ScaledVoice]) -> Set<u64> {
     out
 }
 
-/// Whether signs that aren't selected stand where a longer passage would go. None of its own may land on or pass them.
-priv fn Editor.signs_after(e: Editor, s: ms_score.Score, range: ms_score.RangeScale, tracks: Set<u64>) -> Option<bool> {
+/// Clears the time that a longer passage takes from the notes after it, as a paste over them does. What is held over that time
+/// stays, and slurs from or to one of those notes end at the nearest one that is left.
+fn Editor.make_way(mut e: Editor, voices: [ms_score.ScaledVoice], range: ms_score.RangeScale) -> bool {
+    let limit = range.at(range.stop) ?? return false
+    let tracks = tracks_of(voices)
+    for id in e.s().spanners.clone() {
+        if !e.s().kind(id).is_slur() || !tracks.contains(e.s().track(id)) || !e.filter.takes(e.s(), id) { continue }
+        let x = e.s().spanner(id).to_owned()
+        if x.tick < limit && x.tick2() >= range.stop { e.reconnect_slur(id, range.stop, limit) }
+    }
+    // Chord symbols can stand alone, so they stay where none of the passage comes to stand.
+    let gone = EVERYTHING.with(.ChordSymbol, false)
+    let named = e.symbols_landing(range, tracks) ?? return false
+    for id in named { if e.alive(id) { e.remove(id) } }
+    for v in voices {
+        let t = v.track
+        e.delete_annotations(range.stop, limit, t, t + 1, gone, .PastedOver { breaths: e.filter.has(.Breath) })
+        e.delete_spanners(range.stop, limit, t, t + 1, gone)
+        if e.sounds_within(t, range.stop, limit) { e.make_room(range.stop, t, limit.sub(range.stop)) }
+    }
+    true
+}
+
+/// Chord symbols after a passage that one of its own takes the place of.
+priv fn Editor.symbols_landing(e: Editor, range: ms_score.RangeScale, tracks: Set<u64>) -> Option<Vec<ms_score.ItemId>> {
+    let s: view ms_score.Score = e.s()
+    let limit = range.at(range.stop)?
+    let landing: Vec<(u64, ms_score.Fraction)> = []
+    let there: Vec<ms_score.ItemId> = []
+    for i in 0..s.items.len() {
+        let id = ms_score.ItemId.of(i)
+        if !(s.kind(id) is .Harmony) || !e.alive(id) || !tracks.contains(s.track(id)) || !e.filter.takes(s, id) { continue }
+        let tick = s.tick(id)
+        if tick >= range.start && tick < range.stop { landing.push((s.track(id), range.at(tick)?.reduced())) }
+        else if tick >= range.stop && tick < limit { there.push(id) }
+    }
+    .Some(there.filter { id => landing.contains((s.track(id), s.tick(id).reduced())) })
+}
+
+/// Whether a voice has a chord or rest that starts or goes on in `[from, to)`.
+priv fn Editor.sounds_within(e: Editor, track: u64, from: ms_score.Fraction, to: ms_score.Fraction) -> bool {
+    if e.sounding(from, track).ok() { return true }
+    let seg = e.s().first_segment(e.s().measure_at(from), ms_score.SEG_CHORD_REST)
+    while seg.ok() && e.s().tick(seg) < to {
+        if e.s().tick(seg) >= from && e.s().el(seg, track).ok() { return true }
+        seg = e.s().next_segment_across(seg, ms_score.SEG_CHORD_REST)
+    }
+    false
+}
+
+/// Whether signs that aren't selected stand where a longer passage would go. None of its own may land on or pass them. Where
+/// music makes way, that takes all of them along but changes of clef.
+priv fn Editor.signs_after(e: Editor, s: ms_score.Score, range: ms_score.RangeScale, tracks: Set<u64>, over: ms_score.Yielding) -> Option<bool> {
     let limit = range.at(range.stop)?
     let types = ms_score.SegType { bits: ms_score.SEG_BREATH.bits | ms_score.SEG_CLEF.bits | ms_score.SEG_CHORD_REST.bits | ms_score.SEG_TIME_TICK.bits }
     let seg = s.first_segment(s.measure_at(range.stop), types)
@@ -53,9 +105,10 @@ priv fn Editor.signs_after(e: Editor, s: ms_score.Score, range: ms_score.RangeSc
             if tick <= range.stop { continue }
             for t in 0..s.ntracks() {
                 let sign = s.el(here, t)
+                if over is .Music && s.segment(here).ty == ms_score.SEG_BREATH { continue }
                 if sign.ok() && tracks.contains(t) && !s.is_generated(sign) && e.filter.takes(s, sign) { return .Some(true) }
             }
-        } else if tick >= range.stop && !(s.segment(here).ty == ms_score.SEG_CLEF) {
+        } else if over is .Silence && tick >= range.stop && !(s.segment(here).ty == ms_score.SEG_CLEF) {
             let mark = s.first_child(here)
             while mark.ok() {
                 if tracks.contains(s.track(mark)) && !s.is_generated(mark) && pasteable(s.kind(mark)) && e.filter.takes(s, mark) { return .Some(true) }
