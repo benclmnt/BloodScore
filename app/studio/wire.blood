@@ -11,29 +11,13 @@ pub struct Wiring {
     pub full: bool = true
 }
 
-/// A receiver has one key per channel and transmitted pitch. A MIDI 1
-/// strike has no pitch attribute even when the source was microtonal.
-@derive(Copy, Eq)
-struct ReceiverKey { channel: u8, key: u8, tuning: u16 }
-
-/// Keep the original pitch to pair a release with its lane, including
-/// when two different source pitches share one transmitted key.
-@derive(Copy)
-struct KeyOwner { lane: ms_synth.Input, tuning: u16, target: ReceiverKey }
-
-/// The score clock can resolve two attacks in one output frame, and
-/// looping can visit the same score time twice in one audio buffer.
-@derive(Copy, Eq)
-struct Onset { frame: u64, micros: u64 }
-
 /// Packet positions delimit one sounding interval, regardless of how
 /// many inputs share it. A queued end stays here until delivery.
 @derive(Copy)
 struct SoundingKey {
-    target: ReceiverKey
+    target: ms_synth.OutputKey
     full: bool
     attack: u64
-    onset: Onset
     release: Option<u64> = .None
 }
 
@@ -43,7 +27,7 @@ struct Wire {
     full: bool = true
     /// Three to a message: how many frames later it is due, and its universal MIDI packet of one or two words.
     rows: Vec<u32> = []
-    held: Vec<KeyOwner> = []
+    held: ms_synth.HeldKeys = ms_synth.HeldKeys.new()
     keys: Vec<SoundingKey> = []
     submitted: u64 = 0
     /// Channels that sent anything since the last `hush`, a bit each, and since it was switched on.
@@ -134,30 +118,23 @@ priv fn Wire.note(mut w: Wire, after: u64, note: SoundingKey, velocity: u8) {
 fn Wire.strike(mut w: Wire, after: u64, lane: ms_synth.Input, channel: u8, key: u8, velocity: u8, cents: f32 = 0.0, micros: u64 = 0) {
     if !w.on { return }
     let tuning = pitch_fraction(cents)
-    let target = ReceiverKey { channel, key, tuning: if w.full { tuning } else { 0 } }
-    let onset = Onset { frame: after, micros }
-    w.held.push(KeyOwner { lane, tuning, target })
-    for i in 0..w.keys.len() {
-        let k = w.keys[i]
-        if k.target != target || k.release.is_some() { continue }
-        // Live input joins a held key. Score unisons share a strike only
-        // on the same frame of this batch: frame offsets restart at zero.
-        if lane is .Live || k.attack >= w.submitted && k.onset == onset { return }
-        // Balance the old Note On before retriggering at the new velocity.
-        // Owners span both intervals, even if the queue is cut between them.
-        w.finish(after, i)
-        break
+    let target = ms_synth.OutputKey { channel, key, tuning: if w.full { tuning } else { 0 } }
+    let onset = ms_synth.KeyOnset { frame: after, micros, batch: w.submitted }
+    match w.held.press(target, lane, onset, tuning) {
+        .Join => return
+        .Restrike => w.finish_key(after, target)
+        .Attack => {}
     }
-    let note = SoundingKey { target, full: w.full, attack: w.position(), onset }
+    let note = SoundingKey { target, full: w.full, attack: w.position() }
     w.keys.push(note)
     w.note(after, note, std.num.max(velocity, 1))
 }
 
-priv fn Wire.end_key(mut w: Wire, after: u64, i: u64) {
-    let note = w.keys[i]
-    if note.release.is_some() { return }
-    for owner in w.held { if owner.target == note.target { return } }
-    w.finish(after, i)
+// Balance the previous MIDI packet pair even for a restrike while held.
+priv fn Wire.finish_key(mut w: Wire, after: u64, target: ms_synth.OutputKey) {
+    for i in 0..w.keys.len() {
+        if w.keys[i].target == target && w.keys[i].release.is_none() { return w.finish(after, i) }
+    }
 }
 
 priv fn Wire.finish(mut w: Wire, after: u64, i: u64) {
@@ -168,33 +145,27 @@ priv fn Wire.finish(mut w: Wire, after: u64, i: u64) {
 }
 
 fn Wire.release(mut w: Wire, after: u64, lane: ms_synth.Input, key: u8, cents: f32 = 0.0) {
-    let tuning = pitch_fraction(cents)
-    for i in 0..w.held.len() {
-        let x = w.held[i]
-        if x.lane != lane || x.target.key != key || x.tuning != tuning { continue }
-        w.held[i] = w.held[w.held.len() - 1]
-        w.held.truncate(w.held.len() - 1)
-        for j in 0..w.keys.len() {
-            if w.keys[j].target == x.target && w.keys[j].release.is_none() { return w.end_key(after, j) }
-        }
-        return
-    }
+    if w.held.lift(lane, key, pitch_fraction(cents)) is .Some(target) { w.finish_key(after, target) }
 }
 
 /// Release outstanding strikes before channel resets. Some receivers ignore CC123.
 fn Wire.hush(mut w: Wire, after: u64) {
     w.held.clear()
-    for i in 0..w.keys.len() { w.end_key(after, i) }
+    for i in 0..w.keys.len() { if w.keys[i].release.is_none() { w.finish(after, i) } }
     w.reset_channels(after)
 }
 
 /// A loop leaves live owners on their keys and protects their channels
 /// from All Notes Off, even if the score was holding a unison.
 fn Wire.rewind(mut w: Wire, after: u64) {
-    w.held.retain { x => x.lane is .Live }
+    w.held.rewind()
     let live: u32 = 0
-    for owner in w.held { live |= 1 << owner.target.channel.to_u32() }
-    for i in 0..w.keys.len() { w.end_key(after, i) }
+    for i in 0..w.keys.len() {
+        if w.keys[i].release.is_some() { continue }
+        let target = w.keys[i].target
+        if w.held.down(target) { live |= 1 << target.channel.to_u32() }
+        else { w.finish(after, i) }
+    }
     w.reset_channels(after, live)
 }
 
