@@ -73,21 +73,7 @@ test "Studio leaves only the uncovered SFZ lane on its SoundFont" {
         let dir = std.r#test.TempDir.with_prefix("range")?
         defer dir.close_quiet()
         std.sys.write_text(std.path.join(dir.path(), "FluteSusVib.sfz"), "<region> key=60 lovel=32 sample=tone.wav")?
-        let wav = std.bytes.Bytes.new()
-        wav.push_str("RIFF")
-        wav.push_u32_le(36 + 128)
-        wav.push_str("WAVEfmt ")
-        wav.push_u32_le(16)
-        wav.push_u16_le(1)
-        wav.push_u16_le(1)
-        wav.push_u32_le(44100)
-        wav.push_u32_le(88200)
-        wav.push_u16_le(2)
-        wav.push_u16_le(16)
-        wav.push_str("data")
-        wav.push_u32_le(128)
-        for _ in 0..64 { wav.push_u16_le(12345) }
-        std.sys.Fs.write(std.path.join(dir.path(), "tone.wav"), std.bytes.Bytes.into_vec(move wav))?
+        short_tone(dir.path())?
         let good = Cue { at: 0, kind: .Attack, lane: 1, key: 60, velocity: 32 }
         let low = Cue { at: 0, kind: .Attack, lane: 0, key: 59, velocity: 64 }
         let soft = Cue { at: 0, kind: .Attack, lane: 2, key: 60, velocity: 31 }
@@ -96,17 +82,9 @@ test "Studio leaves only the uncovered SFZ lane on its SoundFont" {
             lanes: [Lane { strip, bank: 0, program: 73 } for strip in 0u64..3]
             cues: [low, good, soft]
         }
-        let attacks: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
-        defer attacks.close_drain { move a => a.discard() }
-        let tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>> = std.sync.Channel.new(0)
-        defer tails.close_drain { move p => p.release() }
-        let ready = std.sync.Atomic.new(false)
-        let done = std.sync.Atomic.new(false)
         let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
         defer pages.drain_with { move p => p.release() }
-        let sampled = Sampled.new(plan.templates.len())
-        load_sections(plan.library, plan.sample_jobs(0), 0, 44100, attacks, tails, ready, done)
-        sampled.collect(attacks, mut pages)
+        let sampled = load_fixture(plan, mut pages)
         assert !sampled.send(low) && sampled.send(good) && !sampled.send(soft)
         assert sampled.strips == [1u64] && pages.len() == 1
     }
@@ -194,5 +172,74 @@ test "Studio plays a mapped score and its fallback voices on the device" {
             std.sys.Stdio.eprintln("maps=${pages.len()} sample_buffers=$buffers late=${b.sampled.late}")
             assert b.sampled.late == 0
         }
+    }
+}
+
+priv fn load_fixture(plan: Plan, mut pages: Vec<std.sync.Shared<ms_synth.Stream>>) -> Sampled
+    needs { std.sys.Fs, std.sys.Stdio } {
+    let attacks: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
+    defer attacks.close_drain { move a => a.discard() }
+    let tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>> = std.sync.Channel.new(0)
+    defer tails.close_drain { move p => p.release() }
+    let ready = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let sampled = Sampled.new(plan.templates.len())
+    load_sections(plan.library, plan.sample_jobs(0), 0, 44100, attacks, tails, ready, done)
+    sampled.collect(attacks, mut pages)
+    move sampled
+}
+
+priv fn short_tone(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(36 + 128)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(44100)
+    wav.push_u32_le(88200)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(128)
+    for _ in 0..64 { wav.push_u16_le(12345) }
+    std.sys.Fs.write(std.path.join(dir, "tone.wav"), std.bytes.Bytes.into_vec(move wav))?
+}
+
+test "Studio SFZ damps a quarter tone independently of the natural under the pedal" {
+    provide { bscore.Machine } {
+        let dir = std.r#test.TempDir.with_prefix("tuning")?
+        defer dir.close_quiet()
+        short_tone(dir.path())?
+        std.sys.write_text(std.path.join(dir.path(), "FluteSusVib.sfz"), "<region> key=60 ampeg_release=0 sample=tone.wav")?
+        let plain = Cue { at: 0, kind: .Attack, lane: 0, key: 60, velocity: 127 }
+        let up = Cue { cents: 50.0, ..plain }
+        let down = Cue { kind: .Pedal, ..plain }
+        let lift = Cue { kind: .Release, velocity: 0, ..up }
+        let raised = Cue { velocity: 0, ..down }
+        let plan = Plan {
+            library: dir.path().clone(), templates: ["flute"]
+            lanes: [Lane { strip: 0, bank: 0, program: 73 }]
+            cues: [plain, up, down, lift, raised]
+        }
+        let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
+        defer pages.drain_with { move p => p.release() }
+        let sampled = load_fixture(plan, mut pages)
+        for c in [plain, up, down, lift] { assert sampled.send(c) }
+        let stereo = [0.0f32; 32]
+        sampled.mix(pages, [], mut stereo)
+        let one = 12345.0f32 / 32768.0
+        assert (stereo[24] - 2.0*one).abs() < 0.00001
+        assert sampled.send(raised)
+        let remaining = [0.0f32; 96]
+        sampled.mix(pages, [], mut remaining)
+        assert remaining[0] == one && remaining[94] == one
+        sampled.reset()
+        assert sampled.send(up)
+        let tuned = [0.0f32; 128]
+        sampled.mix(pages, [], mut tuned)
+        // The raised attack runs through all 64 source frames in 63 frames.
+        assert tuned[124] != 0.0 && tuned[126] == 0.0
     }
 }

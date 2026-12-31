@@ -69,7 +69,7 @@ priv fn StreamPage.want(p: StreamPage, wave: u64, number: u64) -> bool {
 }
 
 @derive(Copy)
-pub enum NoteEvent { On { key: u8, velocity: u8 }, Off { key: u8 }, Pedal(u8) }
+pub enum NoteEvent { On { pitch: Pitch, velocity: u8 }, Off(Pitch), Pedal(u8) }
 
 /// The host splits a block at each event. Instruments add to stereo.
 pub trait Instrument<S> {
@@ -113,7 +113,7 @@ priv struct Playing {
     attack: u32
     age: u32 = 0
     gain: f32
-    key: u8
+    pitch: Pitch
     wrapped: bool = false
 }
 
@@ -156,7 +156,7 @@ pub struct Sampler {
     priv last_count: u64 = 0
     priv stolen: u64 = 0
     priv frame: u64 = 0
-    priv keys: [Option<Strike>; 128] = [.None; 128]
+    priv keys: Vec<SampleKey>
     priv strikes: [u64; 128] = [0; 128]
     priv pedal: u8 = 0
     priv draw: u64 = 0
@@ -164,7 +164,10 @@ pub struct Sampler {
 }
 
 fn Sampler.new(limit: u64, rate: u32) -> Sampler {
-    Sampler { voices: Vec.filled(limit, .None), fades: Vec.filled(limit, Fade {}), fade_length: rate.to_u64()/500 }
+    Sampler {
+        keys: [SampleKey { pitch: Pitch.new(k) } for k in 0u8..128]
+        voices: Vec.filled(limit, .None), fades: Vec.filled(limit, Fade {}), fade_length: rate.to_u64()/500
+    }
 }
 
 pub fn Sampler.missed_frames(p: Sampler) -> u64 { p.missed }
@@ -192,8 +195,9 @@ priv fn Sampler.slot(p: Sampler) -> u64 {
 
 priv fn pcm(x: u64) -> f32 { std.f32.from_bits((x & 0xffffffff).to_u32()) }
 
-fn StreamZone.step(z: StreamZone, pitch: u8) -> f64 {
-    z.increment * std.f64.pow(2.0, (pitch.to_f64() - z.root.to_f64()) * z.key_track / 1200.0)
+fn StreamZone.step(z: StreamZone, pitch: Pitch) -> f64 {
+    let distance = (pitch.key().to_f64() - z.root.to_f64()) * z.key_track + pitch.cents()
+    z.increment * std.f64.pow(2.0, distance / 1200.0)
 }
 
 priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut stereo: [f32], mut missed: u64) -> bool {
@@ -284,6 +288,19 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
     v.phase < rec.frames.to_f64() && v.release > 0
 }
 
+// All 128 integral keys are playable live. Preparation adds just the
+// fractional keys in the score, in pitch order for deterministic damping.
+@derive(Copy)
+priv struct SampleKey { pitch: Pitch, strike: Option<Strike> = .None }
+
+priv fn Sampler.index_of(p: Sampler, pitch: Pitch) -> u64 {
+    let i = if p.keys.len() == 128 { pitch.key().to_u64() } else {
+        std.slice.partition_point(p.keys) { k => k.pitch.attribute() < pitch.attribute() }
+    }
+    assert i < p.keys.len() && p.keys[i].pitch == pitch
+    i
+}
+
 @derive(Copy)
 priv struct Strike {
     velocity: u8
@@ -304,7 +321,8 @@ priv fn StreamZone.accepts(z: StreamZone, cause: Cause, key: u8, velocity: u8, d
         && ((cause is .Down && z.trigger is .Attack) || (cause is .Lift && z.trigger is .Release))
 }
 
-priv fn Sampler.fire(mut p: Sampler, cause: Cause, key: u8, velocity: u8, elapsed: u64) {
+priv fn Sampler.fire(mut p: Sampler, cause: Cause, pitch: Pitch, velocity: u8, elapsed: u64) {
+    let key = pitch.key()
     // One repeatable draw per event. Adjacent random ranges partition
     // the same draw even if there are multiple matching layers.
     p.draw = (p.draw * 1664525 + 1013904223) & 0xffffffff
@@ -324,24 +342,24 @@ priv fn Sampler.fire(mut p: Sampler, cause: Cause, key: u8, velocity: u8, elapse
         }
         let slot = p.slot()
         if p.voices[slot] is .Some(old) { p.stolen += 1; p.fades[slot].cut(old, p.fade_length) }
-        let pitch = if cause is .Controller(_) { z.root } else { key }
+        let played = if cause is .Controller(_) { Pitch.new(z.root) } else { pitch }
         let level = if z.velocity_track < 0.0 { 127 - velocity } else { velocity }
         let scale = if z.velocity_track == 0.0 { 1.0 } else { std.f64.pow(level.to_f64() / 127.0, z.velocity_track.abs() / 50.0) }
         let decay = if cause is .Lift { std.f64.pow(10.0, -z.decay * elapsed.to_f64()) } else { 1.0 }
         p.serial += 1
         p.voices[slot] = .Some(Playing {
             attack: std.num.max(z.attack, p.fades[slot].remaining).to_u32()
-            zone: i, key, order: p.serial, gain: z.gain * (scale * decay).to_f32()
-            step: z.step(pitch)
+            zone: i, pitch, order: p.serial, gain: z.gain * (scale * decay).to_f32()
+            step: z.step(played)
         })
     }
     if cause is .Down { p.strikes[key.to_u64()] += 1 }
 }
 
 // A restrike fades the previous attack without lifting the key.
-priv fn Sampler.fade_attacks(mut p: Sampler, key: u8) {
+priv fn Sampler.fade_attacks(mut p: Sampler, pitch: Pitch) {
     for voice in mut p.voices {
-        if voice is .Some(v) && v.key == key && v.release == std.u64.MAX && p.zones[v.zone].trigger is .Attack {
+        if voice is .Some(v) && v.pitch == pitch && v.release == std.u64.MAX && p.zones[v.zone].trigger is .Attack {
             let next = v
             next.release = p.zones[v.zone].release
             voice = if next.release == 0 { .None } else { .Some(next) }
@@ -349,27 +367,30 @@ priv fn Sampler.fade_attacks(mut p: Sampler, key: u8) {
     }
 }
 
-priv fn Sampler.damp(mut p: Sampler, key: u8, strike: Strike) {
-    p.keys[key.to_u64()] = .None
-    p.fade_attacks(key)
-    p.fire(.Lift, key, strike.velocity, p.frame - strike.start)
+priv fn Sampler.damp(mut p: Sampler, i: u64, strike: Strike) {
+    let pitch = p.keys[i].pitch
+    p.keys[i].strike = .None
+    p.fade_attacks(pitch)
+    p.fire(.Lift, pitch, strike.velocity, p.frame - strike.start)
 }
 
 impl Instrument<Stream> for Sampler {
     fn note(mut p: Sampler, event: NoteEvent) {
         match event {
-            .Off { key } => {
-                let .Some(strike) = p.keys[key.to_u64()] else { return }
+            .Off(pitch) => {
+                let i = p.index_of(pitch)
+                let .Some(strike) = p.keys[i].strike else { return }
                 if p.pedal >= 64 {
                     let held = strike
                     held.lifted = true
-                    p.keys[key.to_u64()] = .Some(held)
-                } else { p.damp(key, strike) }
+                    p.keys[i].strike = .Some(held)
+                } else { p.damp(i, strike) }
             }
-            .On { key, velocity } => {
-                if p.pedal < 64 && p.keys[key.to_u64()].is_some() { p.fade_attacks(key) }
-                p.keys[key.to_u64()] = .Some(Strike { velocity, start: p.frame })
-                p.fire(.Down, key, velocity, 0)
+            .On { pitch, velocity } => {
+                let i = p.index_of(pitch)
+                if p.pedal < 64 && p.keys[i].strike.is_some() { p.fade_attacks(pitch) }
+                p.keys[i].strike = .Some(Strike { velocity, start: p.frame })
+                p.fire(.Down, pitch, velocity, 0)
             }
             .Pedal(value) => {
                 if p.pedal == value { return }
@@ -377,10 +398,10 @@ impl Instrument<Stream> for Sampler {
                 p.pedal = value
                 if raised {
                     for key in 0..p.keys.len() {
-                        if p.keys[key] is .Some(s) && s.lifted { p.damp(key.to_u8(), s) }
+                        if p.keys[key].strike is .Some(s) && s.lifted { p.damp(key, s) }
                     }
                 }
-                p.fire(.Controller(value), 0, 127, 0)
+                p.fire(.Controller(value), Pitch.new(0), 127, 0)
             }
         }
     }
@@ -415,8 +436,8 @@ fn word_store(cell: SampleWord, value: u64) { cell.bits.store(value, .Relaxed) }
 impl Instrument<()> for Player {
     fn note(mut p: Player, event: NoteEvent) {
         match event {
-            .On { key, velocity } => p.attack(0, .Live, key, velocity)
-            .Off { key } => p.release(.Live, key)
+            .On { pitch, velocity } => p.attack(0, .Live, pitch.key(), velocity, pitch.cents())
+            .Off(pitch) => p.release(.Live, pitch.key())
             .Pedal(value) => p.damper(.Live, value >= 64)
         }
     }
@@ -428,17 +449,35 @@ impl Instrument<()> for Player {
 @derive(Copy)
 pub struct MissingAttack { pub key: u8, pub velocity: u8 }
 
+/// Prepare every pitch, including those after a gap in a sparse keyboard.
 /// Run the actual trigger selection without reading or mixing audio. Include
 /// releases and pedals because they advance the same random sequence. Reset
 /// before playback so this pass never changes which take the player hears.
-pub fn Sampler.uncovered(mut p: Sampler, events: [NoteEvent]) -> Option<MissingAttack> {
+pub fn Sampler.prepare_notes(mut p: Sampler, mut stream: Stream, events: [NoteEvent]) -> Option<MissingAttack> {
+    p.keys.retain { k => k.pitch.cents() == 0.0 }
+    let seen: Set<u16> = Set.new()
+    for event in events {
+        let pitch = match event {
+            .On { pitch, .. } => pitch
+            .Off(pitch) => pitch
+            .Pedal(_) => continue
+        }
+        if pitch.cents() == 0.0 || !seen.insert(pitch.attribute()) { continue }
+        p.keys.push(SampleKey { pitch })
+        for z in p.zones {
+            if pitch.key() >= z.low && pitch.key() <= z.high && !(z.trigger is .Pedal { .. }) {
+                stream.prepare_band(z.step(pitch))
+            }
+        }
+    }
+    if !seen.is_empty() { p.keys.sort_by { a, b => a.pitch.attribute().cmp(b.pitch.attribute()) } }
     let stolen = p.stolen
     defer { p.reset(); p.stolen = stolen }
     for event in events {
         let before = p.serial
         p.note(event)
-        if event is .On { key, velocity } && p.serial == before {
-            return .Some(MissingAttack { key, velocity })
+        if event is .On { pitch, velocity } && p.serial == before {
+            return .Some(MissingAttack { key: pitch.key(), velocity })
         }
     }
     .None
@@ -449,7 +488,7 @@ pub fn Sampler.uncovered(mut p: Sampler, events: [NoteEvent]) -> Option<MissingA
 pub fn Sampler.reset(mut p: Sampler) {
     for voice in mut p.voices { voice = .None }
     for f in mut p.fades { f = Fade {} }
-    p.keys = [.None; 128]
+    for k in mut p.keys { k.strike = .None }
     p.strikes = [0; 128]
     p.pedal = 0
     p.draw = 0
