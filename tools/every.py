@@ -46,6 +46,8 @@ def main():
                 found.setdefault((action, x.split(': ', 1)[1][:60]), []).append(f'{name}: {x[:260]}')
             elif x.startswith('tried '):
                 tried += int(x[6:])
+            elif x.startswith('no such step now: '):
+                found.setdefault((action, x), [f'{name}: {x}'])
         if bad:
             found.setdefault((action, 'stops'), []).append(f"{name}: {' | '.join(lines[-6:])[:500]}")
     print(f'jobs {start} to {n} of {len(jobs)}, {tried} things, {time.monotonic() - begun:.0f} s')
