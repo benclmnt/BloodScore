@@ -2,7 +2,10 @@
 namespace ms_edit
 
 @derive(Copy)
-pub enum Connection { Tie, Toggle, Bend(ms_score.GuitarBendType) }
+pub enum Connection { Tie(TieMode), Bend(ms_score.GuitarBendType) }
+
+@derive(Copy)
+pub enum TieMode { Toggle, Add }
 
 // An action can be refused on individual notes of a range. Each line
 // that does appear must belong to a selected head and have the same
@@ -11,6 +14,7 @@ struct ConnectionSite {
     owner: u32
     line: Content
     remove: bool = false
+    required: bool = false
     made: Option<NewHead> = .None
 }
 
@@ -30,8 +34,6 @@ priv fn endpoint(s: ms_score.Score, score: u32, note: ms_score.ItemId) -> Conten
         pitch: s.note(note).pitch, grace: grace_slot(s, note) }
 }
 
-// A toggle operates on one selected note. The written continuation
-// and every return on the playback route belong to the same edit.
 // Removals keep the exact old row, including the original link.
 priv fn cut_line(mut sites: Vec<ConnectionSite>, s: ms_score.Score, score: u32, id: ms_score.ItemId) {
     let line = content_of(s, id, score) ?? return
@@ -44,28 +46,70 @@ priv fn half_line(s: ms_score.Score, score: u32, n: ms_score.ItemId, way: ms_sco
     ConnectionSite { owner: s.item(n).link, line }
 }
 
-priv fn toggle_sites(mut sites: Vec<ConnectionSite>, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
-    let p = ms_score.Playing.of(s)
+// Resolve the written end before the edit. A repeat can have both
+// a written continuation and one or more returns on the playback route.
+@derive(Copy)
+enum TieDestination {
+    Cut(ms_score.ItemId)
+    Follow(ms_score.ItemId)
+    JoinChord(ms_score.ItemId)
+    FillRest(ms_score.ItemId)
+    Jump
+}
+
+priv fn tie_destination(mode: TieMode, p: ms_score.Playing, s: ms_score.Score, n: ms_score.ItemId) -> Option<TieDestination> {
     let old = s.note(n).tie_for
-    let to = p.next_note(s, n)
+    if old.ok() { return if mode is .Toggle { .Some(.Cut(old)) } else { .None } }
+    let chord = s.parent(n)
+    if mode is .Toggle {
+        let to = p.next_note(s, n)
+        if to.ok() { return .Some(.Follow(to)) }
+        if p.leaves(s, chord) { return .Some(.Jump) }
+    }
+    let slot = grace_slot(s, n)
+    if slot != 0 {
+        let grace = s.grace_tie_target(n)
+        if grace.ok() { return .Some(.Follow(grace)) }
+    }
+    let main = main_cr(s, chord)
+    let next = if slot % 2 == 1 { main } else { s.next_chord_rest(main) }
+    if !next.ok() { return .None }
+    if s.kind(next) is .Rest { return .Some(.FillRest(next)) }
+    if !(s.kind(next) is .Chord) { return .None }
+    let dest = s.nth_of_pitch(next, s.note(n).pitch, 0)
+    if dest.ok() && shown_tpc(s, dest) == shown_tpc(s, n) { .Some(.Follow(dest)) }
+    else { .Some(.JoinChord(next)) }
+}
+
+priv fn tie_sites(mut sites: Vec<ConnectionSite>, mode: TieMode, p: ms_score.Playing, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
+    let dest = tie_destination(mode, p, s, n) ?? return
     let points = p.points(s, n)
-    if old.ok() {
-        cut_line(mut sites, s, score, old)
-    } else if to.ok() {
-        let back = s.note(to).tie_back
-        if back.ok() { cut_line(mut sites, s, score, back) }
-        let line = tie_line(s, n, endpoint(s, score, n), endpoint(s, score, to))
-        sites.push(ConnectionSite { owner: s.item(n).link, line })
-    } else if p.leaves(s, s.parent(n)) {
-        if points.is_empty() { return }
-        sites.push(half_line(s, score, n, .Outgoing))
-    } else {
-        return tie_site(mut sites, s, score, n)
+    let head = endpoint(s, score, n)
+    let owner = s.item(n).link
+    match dest {
+        .Cut(old) => cut_line(mut sites, s, score, old)
+        .Follow(to) => {
+            let back = s.note(to).tie_back
+            if back.ok() { cut_line(mut sites, s, score, back) }
+            sites.push(ConnectionSite { owner, line: tie_line(s, n, head, endpoint(s, score, to)) })
+        }
+        .Jump => {
+            if points.is_empty() { return }
+            sites.push(half_line(s, score, n, .Outgoing))
+        }
+        .JoinChord(next) | .FillRest(next) => {
+            let tail = Content { at: s.tick(next), track: s.item(next).track, grace: grace_slot(s, next), ..head }
+            let rest: Option<Content> = if dest is .FillRest { content_of(s, next, score) } else { .None }
+            let note = Content { spelling: pair_word(s.note(n).tpc1, s.note(n).tpc2),
+                length: if rest.is_some() { s.actual_ticks(s.parent(n)) } else { s.actual_ticks(next) }, ..tail }
+            let made = NewHead { note, sign: sign_for_head(shown_tpc(s, n)), rest }
+            sites.push(ConnectionSite { owner, line: tie_line(s, n, head, tail), made: .Some(made) })
+        }
     }
     for point in points {
         if point.follows { continue }
         let back = s.note(point.note).tie_back
-        if old.ok() {
+        if dest is .Cut {
             if is_partial(s, back) { cut_line(mut sites, s, score, back) }
         } else if !back.ok() {
             sites.push(half_line(s, score, point.note, .Incoming))
@@ -77,33 +121,6 @@ priv fn tie_line(s: ms_score.Score, n: ms_score.ItemId, head: Content, tail: Con
     let line = connection_line(.Tie, 0, head, tail)
     if line.length.num > 0 && s.actual_ticks(s.parent(n)) == line.length { line.pitch = head.pitch }
     line
-}
-
-// Joining a chord keeps all its previous pitches. Only a missing
-// destination at the same spelling can justify an extra note.
-priv fn tie_site(mut sites: Vec<ConnectionSite>, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
-    let chord = s.parent(n)
-    if s.note(n).tie_for.ok() { return }
-    let head = endpoint(s, score, n)
-    let grace = if head.grace == 0 { ms_score.NO_ITEM } else { s.grace_tie_target(n) }
-    let next = if grace.ok() { s.parent(grace) }
-        else if head.grace % 2 == 1 { main_cr(s, chord) }
-        else { s.next_chord_rest(main_cr(s, chord)) }
-    if !next.ok() || !(s.kind(next) is .Chord | .Rest) { return }
-    let at = s.tick(next)
-    let tail = Content { at, track: s.item(next).track, grace: grace_slot(s, next), ..head }
-    let line = tie_line(s, n, head, tail)
-    let site = ConnectionSite { owner: s.item(n).link, line }
-    if s.kind(next) is .Chord {
-        let dest = s.nth_of_pitch(next, head.pitch, 0)
-        if dest.ok() && shown_tpc(s, dest) == shown_tpc(s, n) { sites.push(site); return }
-    }
-    let rest: Option<Content> = if s.kind(next) is .Rest { content_of(s, next, score) } else { .None }
-    let note = Content { spelling: pair_word(s.note(n).tpc1, s.note(n).tpc2),
-        length: if rest.is_some() { s.actual_ticks(chord) } else { s.actual_ticks(next) }, ..tail }
-    let sign = sign_for_head(shown_tpc(s, n))
-    site.made = .Some(NewHead { note, sign, rest })
-    sites.push(site)
 }
 
 priv fn bend_sites(mut sites: Vec<ConnectionSite>, ty: ms_score.GuitarBendType, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
@@ -145,13 +162,19 @@ pub fn Contract.resolve_connections(mut c: Contract, d: ms_score.Doc, single: ms
     let chosen = c.chosen_heads(d, single)
     for j in 0..chosen.views.len() {
         let s: view ms_score.Score = d.scores[if j == 0 { 0 } else { d.excerpts[j - 1].score }]
-        for n in chosen.views[j] {
-            match kind {
-                .Bend(ty) => bend_sites(mut c.connections, ty, s, j.to_u32(), n)
-                .Tie => tie_site(mut c.connections, s, j.to_u32(), n)
-                .Toggle => toggle_sites(mut c.connections, s, j.to_u32(), n)
+        if chosen.views[j].is_empty() { continue }
+        match kind {
+            .Bend(ty) => { for n in chosen.views[j] { bend_sites(mut c.connections, ty, s, j.to_u32(), n) } }
+            .Tie(mode) => {
+                let playing = ms_score.Playing.of(s)
+                for n in chosen.views[j] { tie_sites(mut c.connections, mode, playing, s, j.to_u32(), n) }
             }
         }
+    }
+    // One shortcut targets one sound. A range can decline individual
+    // notes without declining the rest of the selection.
+    if single.ok() && kind is .Tie {
+        for site in mut c.connections { site.required = true }
     }
     c.connections.sort_by { a, b => a.line.cmp(b.line) }
 }
@@ -309,7 +332,7 @@ fn check_connections(before: [Content], after: [Content], c: Contract) -> Vec<Vi
     for j in 0..c.connections.len() {
         let site: view ConnectionSite = c.connections[j]
         if matched[j] { continue }
-        if c.effect is .Connect(.Toggle) {
+        if site.required {
             bad.push(Violation { action: c.action.clone(), row: site.line, added: site.remove })
             continue
         }
