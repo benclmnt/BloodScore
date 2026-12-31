@@ -6,6 +6,11 @@
 #import <CoreAudio/HostTime.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include <mach/mach.h>
+#include <mach/semaphore.h>
+#include <mach/sync_policy.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "wire.h"
 
 enum { RING = 4096, NOTES = 4096, BATCH = 64 };
@@ -18,6 +23,72 @@ static _Atomic uint64_t g_notes_read, g_notes_written;
 static _Atomic uint64_t g_last;  // when the last message was due
 static bool g_running;           // the feeder's own
 static double g_ticks;           // of the host's clock, in a frame
+
+// In the opt-in sampler, signal the feeder as soon as its one block
+// leaves the ring. A timer can otherwise oversleep the entire period.
+static semaphore_t available;
+static thread_t feeder;
+static UInt32 size_before, period;
+static uint64_t accepted, submitted;
+static bool probe;
+enum { HISTORY = 4096 };
+static struct {
+    uint64_t pulls, dry, missing, jumps, count, time[HISTORY], lead[HISTORY], render[HISTORY];
+    double next;
+    bool started, clock;
+} timing;
+
+static int earlier(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static uint64_t percentile(uint64_t *values, uint64_t n) {
+    if (n > HISTORY) n = HISTORY;
+    qsort(values, n, sizeof *values, earlier);
+    return AudioConvertHostTimeToNanos(values[n * 99 / 100]);
+}
+
+static void release_feeder(void) {
+    if (feeder) {
+        thread_standard_policy_data_t normal = {0};
+        thread_policy_set(feeder, THREAD_STANDARD_POLICY, (thread_policy_t)&normal, THREAD_STANDARD_POLICY_COUNT);
+        mach_port_deallocate(mach_task_self(), feeder);
+        feeder = MACH_PORT_NULL;
+    }
+    if (available) semaphore_destroy(mach_task_self(), available);
+    available = MACH_PORT_NULL;
+    if (period && probe && timing.pulls)
+        fprintf(stderr, "Studio frames=%u pulls=%llu dry=%llu missing=%llu jumps=%llu callback_p99_ns=%llu render_p99_ns=%llu lead_p99_ns=%llu\n",
+            period, timing.pulls, timing.dry, timing.missing, timing.jumps,
+            percentile(timing.time, timing.pulls), percentile(timing.render, timing.count), percentile(timing.lead, timing.count));
+    if (period && !probe && (timing.dry || timing.jumps))
+        fprintf(stderr, "Studio audio missed %llu frames in %llu pulls with %llu sample clock jumps.\n",
+            timing.missing, timing.dry, timing.jumps);
+    if (size_before && size_before != period)
+        AudioUnitSetProperty(g_unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &size_before, sizeof size_before);
+    size_before = period = 0;
+    probe = false;
+}
+
+static bool reserve_feeder(UInt32 frames) {
+    UInt32 bytes = sizeof size_before;
+    if (AudioUnitGetProperty(g_unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &size_before, &bytes)
+        || AudioUnitSetProperty(g_unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &frames, sizeof frames)
+        || semaphore_create(mach_task_self(), &available, SYNC_POLICY_FIFO, 0)) return false;
+    period = frames;
+    probe = getenv("BLOODSCORE_SFZ_PROBE") != NULL;
+    memset(&timing, 0, sizeof timing);
+    uint32_t ms = AudioGetHostClockFrequency() / 1000;
+    thread_time_constraint_policy_data_t policy = {
+        .period = (uint32_t)(AudioGetHostClockFrequency() * period / 48000),
+        .computation = ms, .constraint = 2 * ms, .preemptible = true
+    };
+    feeder = mach_thread_self();
+    accepted = AudioGetCurrentHostTime();
+    return thread_policy_set(feeder, THREAD_TIME_CONSTRAINT_POLICY,
+        (thread_policy_t)&policy, THREAD_TIME_CONSTRAINT_POLICY_COUNT) == KERN_SUCCESS;
+}
 
 // Sends the messages of the frames from `read` to before `end`, the first of which is heard at `start`.
 static void tell(uint64_t read, uint64_t end, uint64_t start) {
@@ -37,6 +108,7 @@ static void tell(uint64_t read, uint64_t end, uint64_t start) {
 }
 
 static OSStatus feed(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *when, UInt32 bus, UInt32 n, AudioBufferList *out) {
+    uint64_t begin = probe ? AudioGetCurrentHostTime() : 0;
     float *to = out->mBuffers[0].mData;
     uint64_t read = atomic_load_explicit(&g_read, memory_order_relaxed);
     uint64_t cut = atomic_load_explicit(&g_cut, memory_order_acquire);
@@ -50,7 +122,25 @@ static OSStatus feed(void *ctx, AudioUnitRenderActionFlags *flags, const AudioTi
     }
     memset(to + take * 2, 0, (n - take) * 2 * sizeof(float));
     tell(read, read + take, when->mFlags & kAudioTimeStampHostTimeValid ? when->mHostTime : AudioGetCurrentHostTime());
-    atomic_store_explicit(&g_read, read + take, memory_order_release);
+    if (probe) memset(to, 0, n * 2 * sizeof(float));
+    if (period && n != period) atomic_store(&g_failed, true);
+    if (period && (take || timing.started)) {
+        timing.started = true;
+        if (take != n) { timing.dry++; timing.missing += n - take; }
+        if (when->mFlags & kAudioTimeStampSampleTimeValid) {
+            if (timing.clock && timing.next != when->mSampleTime) timing.jumps++;
+            timing.next = when->mSampleTime + n;
+            timing.clock = true;
+        }
+        if (take && probe && (when->mFlags & kAudioTimeStampHostTimeValid) && when->mHostTime >= accepted) {
+            uint64_t i = timing.count++ % HISTORY;
+            timing.lead[i] = when->mHostTime - accepted;
+            timing.render[i] = submitted - accepted;
+        }
+        atomic_store_explicit(&g_read, read + take, memory_order_release);
+        if (take) semaphore_signal(available);
+        if (probe) timing.time[timing.pulls++ % HISTORY] = AudioGetCurrentHostTime() - begin;
+    } else atomic_store_explicit(&g_read, read + take, memory_order_release);
     return noErr;
 }
 
@@ -61,6 +151,7 @@ uint32_t studio_sound_open(void) { return MIX_RATE; }
 void studio_sound_close(void) {
     if (!g_unit) return;
     AudioOutputUnitStop(g_unit);
+    release_feeder();
     AudioUnitUninitialize(g_unit);
     AudioComponentInstanceDispose(g_unit);
     g_unit = NULL;
@@ -91,6 +182,7 @@ uint32_t studio_sound_cut(uint64_t turn, uint64_t playing) {
     // Stop the callback before taking its cursor, also on a seek. No
     // packet can then both reach the device and count as discarded.
     if (g_running) AudioOutputUnitStop(g_unit);
+    if (period) release_feeder();
     g_running = false;
     uint64_t tail = atomic_load(&g_notes_written);
     uint32_t dropped = (uint32_t)(tail - atomic_exchange(&g_notes_read, tail));
@@ -100,7 +192,9 @@ uint32_t studio_sound_cut(uint64_t turn, uint64_t playing) {
     if (playing || turn != atomic_load(&g_turn)) atomic_store(&g_failed, false);
     atomic_store_explicit(&g_turn, turn, memory_order_release);
     if (!playing) return dropped;
-    if ((!g_unit && !open_output()) || AudioOutputUnitStart(g_unit)) {
+    if ((!g_unit && !open_output())
+        || ((playing == 128 || playing == 256) && !reserve_feeder((UInt32)playing))
+        || AudioOutputUnitStart(g_unit)) {
         atomic_store(&g_failed, true);
         studio_sound_close();
         return dropped;
@@ -154,7 +248,17 @@ uint32_t studio_sound_write(const float *stereo, uint64_t len, uint64_t most) {
         g_ring[at * 2] = stereo[i * 2];
         g_ring[at * 2 + 1] = stereo[i * 2 + 1];
     }
+    if (probe) submitted = AudioGetCurrentHostTime();
     atomic_store_explicit(&g_written, written + n, memory_order_release);
+    if (period) {
+        mach_timespec_t limit = {2, 0};
+        if (semaphore_timedwait(available, limit) != KERN_SUCCESS || atomic_load(&g_failed)) {
+            atomic_store(&g_failed, true);
+            studio_sound_close();
+            return 0;
+        }
+        if (probe) accepted = AudioGetCurrentHostTime();
+    }
     return 1;
 }
 

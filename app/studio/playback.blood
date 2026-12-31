@@ -53,6 +53,8 @@ pub struct Timeline {
 
 /// What the background task plays.
 pub struct Plan {
+    pub library: str = ""
+    pub templates: Vec<str> = []
     pub cues: Vec<Cue> = []
     pub lanes: Vec<Lane> = []
 }
@@ -124,6 +126,7 @@ pub fn plan_of(score: ms_score.Score, expand: bool, voices: [Option<ms_synth.Sou
                     let (part, inst) = owners[(patch.source ?? e.lane).to_u64()]
                     let id = if inst < score.parts[part].instruments.len() { score.parts[part].instruments[inst].value.id.clone() } else { "" }
                     let strip = strip_for(strips, score.parts[part].id, id, patch.harmony) ?? std.u64.MAX
+                    plan.templates.push(if patch.harmony { "" } else { id.clone() })
                     plan.lanes.push(Lane { strip, bank: patch.bank, program: patch.program })
                 }
                 known.insert(e.lane, l)
@@ -278,8 +281,8 @@ service Speaker {
     fn tell(rows: [u32]) -> Option<u64>
 }
 
-layer Speaker.Native: Speaker needs { SoundHost } {
-    fn cut(turn: u64, playing: bool) -> u64 { SoundHost.cut(turn, if playing { 1 } else { 0 }).to_u64() }
+layer Speaker.Native(period: u64): Speaker needs { SoundHost } {
+    fn cut(turn: u64, playing: bool) -> u64 { SoundHost.cut(turn, if playing { period } else { 0 }).to_u64() }
     fn write(stereo: [f32], most: u64) -> bool { SoundHost.write(stereo, most) != 0 }
     fn tell(rows: [u32]) -> Option<u64> {
         let result = SoundHost.tell(rows)
@@ -329,6 +332,7 @@ priv const QUEUE: u64 = 4096
 priv const SHORT_QUEUE: u64 = 1024
 
 struct Band {
+    sampled: Sampled = Sampled {}
     player: ms_synth.Player
     plan: Plan = Plan {}
     /// Patch of each lane.
@@ -369,6 +373,7 @@ struct Band {
 
 /// Silences everything, the score standing still.
 fn Band.rest(mut b: Band) {
+    b.sampled.reset()
     b.player.silence()
     b.wire.hush(0)
     b.held.clear()
@@ -413,6 +418,7 @@ priv fn Band.bend(mut b: Band, c: Cue) {
 
 /// Moves to `from` seconds, `after` frames into what is being mixed; expression and pitch wheels set before it hold.
 fn Band.seek(mut b: Band, from: f64, after: u64 = 0) {
+    b.sampled.reset()
     b.player.rewind()
     b.wire.rewind(after)
     b.frame = micros(from) * b.rate / 1000000
@@ -430,20 +436,20 @@ fn Band.seek(mut b: Band, from: f64, after: u64 = 0) {
 fn Band.frame_of(b: Band, c: Cue) -> u64 { c.at * b.rate / 1000000 }
 
 /// Whether anything is left to hear.
-fn Band.over(b: Band) -> bool { !b.ringing && b.held.is_empty() && b.player.active() == 0 && (!b.rolling || b.span.is_none() && b.next >= b.plan.cues.len()) }
+fn Band.over(b: Band) -> bool { !b.ringing && b.held.is_empty() && b.player.active() == 0 && !b.sampled.active() && (!b.rolling || b.span.is_none() && b.next >= b.plan.cues.len()) }
 
 /// Softer than this is silence, in `mix`.
 priv const FAINT: f32 = 3.0e-5
 
-fn Band.mix(mut b: Band, mut stereo: [f32]) {
-    b.mix_dry(mut stereo)
+fn Band.mix(mut b: Band, mut stereo: [f32], pages: [ms_synth.Stream] = []) {
+    b.mix_dry(mut stereo, pages)
     ms_synth.reverberate(mut b.room, mut stereo)
     b.ringing = false
     for x in stereo { if x.abs() > FAINT { b.ringing = true; break } }
 }
 
 /// Mixes the next frames, striking each cue on its frame.
-fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
+fn Band.mix_dry(mut b: Band, mut stereo: [f32], pages: [ms_synth.Stream] = []) {
     for x in mut stereo { x = 0.0 }
     if !b.rolling { return b.mix_strike(mut stereo) }
     let frames = stereo.len() / 2
@@ -460,6 +466,7 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
             if b.frame_of(c) > b.frame { break }
             b.tell(c, done)
             let lane = c.lane.to_u64()
+            if b.sampled.send(c) { b.next += 1; continue }
             match c.kind {
                 .Attack => if lane < b.patches.len() { b.player.attack_zone(b.patches[lane], .Lane(c.lane), c.key, c.velocity, c.cents.to_f64(), c.zone ?? c.key) }
                 .Release => b.player.release(.Lane(c.lane), c.key)
@@ -476,6 +483,7 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
         let until = if b.next < b.plan.cues.len() { b.frame_of(b.plan.cues[b.next]) - b.frame } else { left }
         let n = std.num.min(until, left)
         b.player.mix(mut stereo[done * 2..(done + n) * 2])
+        b.sampled.mix(pages, b.levels, mut stereo[done * 2..(done + n) * 2])
         done += n
         b.frame += n
     }
@@ -637,7 +645,7 @@ priv fn Band.voice_lanes(mut b: Band, mut fonts: Fonts) needs { std.sys.Fs } {
 }
 
 /// Runs until told to quit. The sound bank is read when the first score is played.
-pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: str) needs { SoundHost, std.sys.Fs } {
+pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: str) needs { SoundHost, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
     let dir: str = ""
     let wire = Wire {}
     let .Some(first) = first_sound(inbox, mut dir, mut wire) else { return }
@@ -646,7 +654,30 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
     if rate == 0 { return }
     defer SoundHost.close()
     let b = Band { wire: move wire, ..Band.new(rate) }
-    provide { Speaker.Native } { b.play_all(inbox, move first, mut fonts) }
+    let pending: Option<Sound> = .Some(move first)
+    loop {
+        let .Some(sound) = std.mem.replace(mut pending, .None) else { break }
+        let pages: Vec<ms_synth.Stream> = []
+        let command = match move sound {
+            .Load { plan } => {
+                b.sampled = Sampled.prepare(plan, rate, mut pages)
+                Sound.Load { plan }
+            }
+            other => other
+        }
+        if pages.is_empty() {
+            provide { Speaker.Native(1) } { pending = b.play_all(inbox, move command, mut fonts, pages, CHUNK, QUEUE) }
+        } else {
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let task = fork { read_samples(pages, done) }
+                provide { Speaker.Native(128) } { pending = b.play_all(inbox, move command, mut fonts, pages, 128, 128) }
+                done.store(true, .Release)
+                if !task.join_ok() { std.sys.Stdio.eprintln("Could not read the remaining SFZ samples.") }
+            }
+            b.sampled.report()
+        }
+    }
 }
 
 /// Waits for the first thing to play, and takes the settings that come before it. None if the app quits first.
@@ -661,34 +692,37 @@ fn first_sound(inbox: std.sync.Channel<Sound>, mut dir: str, mut wire: Wire) -> 
     }
 }
 
-priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: Sound, mut fonts: Fonts) needs { Speaker, std.sys.Fs } {
+priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: Sound, mut fonts: Fonts, pages: [ms_synth.Stream], block: u64, queue: u64) -> Option<Sound> needs { Speaker, std.sys.Fs } {
     let playing = false
     let turn: u64 = 0
     b.take(move first, mut fonts, mut playing, mut turn)
-    let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)
+    if b.quit { return .None }
+    let chunk: Vec<f32> = Vec.filled(block * 2, 0.0)
     loop {
         if playing && b.over() {
             // Let the queue play out before resting the device.
             for x in mut chunk { x = 0.0 }
-            for _ in 0..QUEUE / CHUNK { let _ = Speaker.write(chunk, QUEUE) }
+            for _ in 0..queue / block { let _ = Speaker.write(chunk, queue) }
             b.stop(turn)
             playing = false
         }
         if !playing {
-            let sound = inbox.recv() catch { std.sync.ChannelClosed { .. } => return }
+            let sound = inbox.recv() catch { std.sync.ChannelClosed { .. } => return .None }
+            if sound is .Load { .. } { b.stop(turn); return .Some(move sound) }
             b.take(move sound, mut fonts, mut playing, mut turn)
-            if b.quit { return }
+            if b.quit { return .None }
             continue
         }
         let got: Option<Sound> = Result.ok(inbox.try_recv())
         if move got is .Some(sound) {
+            if sound is .Load { .. } { b.stop(turn); return .Some(move sound) }
             b.take(move sound, mut fonts, mut playing, mut turn)
-            if b.quit { return }
+            if b.quit { return .None }
             continue
         }
-        b.mix(mut chunk)
+        b.mix(mut chunk, pages)
         b.send_out()
-        if !Speaker.write(chunk, if b.rolling { QUEUE } else { SHORT_QUEUE }) {
+        if !Speaker.write(chunk, if b.rolling { queue } else { std.num.min(queue, SHORT_QUEUE) }) {
             b.stop(turn)
             playing = false
         }

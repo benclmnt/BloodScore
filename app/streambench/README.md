@@ -73,3 +73,11 @@ On one arm64 Mac the median over eleven runs was as follows.
 | Four-point Lagrange | -17.96 | 2.47 | -17.80 | 3.03 |
 
 The sampler uses Lagrange. An integral phase still reads one sample. Each page includes the previous frame and two following frames. On a loop, the four taps follow the played order across the seam. Full callback cost includes stereo, envelopes, page management and the rest of the mix.
+
+## Studio
+
+In Preferences, open Folders and choose an **SFZ library (experimental)** folder. It starts off. Reset the folder to return to SoundFonts. The next score playback loads matching maps on the playback task. Missing or unreadable instruments keep the SoundFont, with a diagnostic on stderr. The score and its saved mixer settings remain unchanged. The metronome, individual key previews and external MIDI keep their existing paths.
+
+On macOS a sampled plan requests a 128-frame device period at 48 kHz. One block passes through Studio's stereo ring at a time. The producer sleeps until a callback has consumed that block. The audio device must accept this period. The disk reader has its own task and hands over pages in the same way as the standalone test.
+
+Use `tools/studio-stream.sh "/path/to/VSCO-2-CE/Keys/Organ"` for a muted hardware check. The script sets up a temporary map so all 64 distinct organ samples can play through a single mapped lane. It exercises the Studio mixer and macOS callback at 128 and 256 frames without opening a window. It compares each four-second capture against the same mix rendered offline and checks the callback counters. A sample-clock jump fails this check even if every submitted frame reached the device.
