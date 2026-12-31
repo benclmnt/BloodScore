@@ -588,6 +588,7 @@ def same_value(a, b):
 # ---------------------------------------------------------------- styled properties per element
 
 ELEMENT_STYLES = {}  # variant in lower case -> {pid: sid}
+TEXT_STYLES = {}  # table of textstyle.cpp -> [(sid, pid)]
 # Elements whose table has another name (`Score.element_style`).
 STYLE_TABLES = {"gradualtempochange": "gradualtempo", "partiallyricsline": "lyricsline", "fretdiagram": "fret", "harmony": "chordsymbol",
                 "tremolosinglechord": "tremolo", "playcounttext": "playcount", "playtechannotation": "annotation"}
@@ -625,7 +626,7 @@ def gen_element_styles():
     out.append("]\n\n")
 
     text = src("style/textstyle.cpp")
-    styles = {}
+    styles = TEXT_STYLES
     for m in re.finditer(r"const TextStyle (\w+)\s*\{\s*\{(.*?)\}\s*\};", text, re.S):
         styles[m.group(1)] = re.findall(r"Sid::(\w+),\s*Pid::(\w+)", m.group(2))
     switch = dict(re.findall(r"case TextStyleType::(\w+)\s*:\s*return &(\w+);", text))
@@ -1043,6 +1044,7 @@ def gen_defaults():
         while c and c not in ("EngravingItem", "TextBase", "EngravingObject"):
             chain.append(c)
             c = base.get(c)
+        is_text = c == "TextBase"
         flat, flat_sid = {}, {}
         for c in chain:
             for table, to in ((own, flat), (sids, flat_sid)):
@@ -1061,6 +1063,11 @@ def gen_defaults():
         for pid, sid in ELEMENT_STYLES.get(STYLE_TABLES.get(table, table), {}).items():
             if flat.get(pid):
                 flat[pid] = f".Style(.{camel(sid)})"
+        # So do texts: what every text style sets is never a constant.
+        if is_text:
+            for pid in set.intersection(*({p for _, p in t} for t in TEXT_STYLES.values())):
+                if flat.get(pid):
+                    del flat[pid]
         kinds.append((len(rows), len(rows) + len(flat), len(sid_rows), len(sid_rows) + len(flat_sid)))
         rows += flat.items()
         sid_rows += flat_sid.items()
