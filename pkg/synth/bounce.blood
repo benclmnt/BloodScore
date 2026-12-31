@@ -4,34 +4,19 @@ namespace ms_synth
 @derive(Copy)
 priv struct Cue { frame: u64, event: NoteEvent }
 
-/// One instrument across the score. Use the velocity-producing performance
-/// map so accents and dynamics select the recorded layers before mixing.
-pub struct Bounce {
-    priv player: Sampler
-    priv source: Stream
-    priv cues: Vec<Cue> = []
-    priv cursor: u64 = 0
-    priv scratch: std.bytes.Bytes
-    priv stereo: Vec<f32> = Vec.filled(512, 0.0)
-    priv rate: u32
-    priv format: SampleFormat
-    priv frame: u64 = 0
-    priv length: u64
-    priv size: u64
+priv struct Section {
+    player: Sampler
+    source: Stream
+    cues: Vec<Cue> = []
+    cursor: u64 = 0
 }
 
-pub fn bounce(score: ms_score.Score, instrument: ms_sfz.Instrument, dir: str, rate: u32, format: SampleFormat) -> Bounce
-    needs { std.sys.Fs } fails { Error, ms_midi.Error, std.sys.IoError } {
-    let (file, timeline) = ms_midi.render_timed(score, ms_midi.Options { soundfont: false })?
-    let length = score_frames(score, timeline, rate)?
-    let size = wave_size(rate, length, format)?
-    let (player, source) = prepare_stream(instrument, dir, rate, 256)?
-    let b = Bounce { player: move player, source: move source, scratch: read_buffer(), rate, format, length, size }
+priv fn Section.schedule(mut b: Section, events: [Point], rate: u32) fails { Error } {
     // A shared piano key is damped when the last part lets go of it.
     let held = [0u64; 128]
     let pedals = [false; 256]
     let down: u64 = 0
-    for e in points(file, .Score, timeline, score.tempo, mixer_ranks(score))? {
+    for e in events {
         let key = e.a.to_u64()
         let event: NoteEvent = if e.kind == 0x90 && e.b != 0 {
             held[key] += 1
@@ -52,7 +37,62 @@ pub fn bounce(score: ms_score.Score, instrument: ms_sfz.Instrument, dir: str, ra
         if e.time < 0 || e.time.to_u64() > std.u64.MAX / rate.to_u64() { fail Error.InvalidTime }
         b.cues.push(Cue { frame: e.time.to_u64() * rate.to_u64() / 1000000, event })
     }
-    move b
+}
+
+pub struct Bounce {
+    priv sections: Vec<Section> = []
+    priv fallback: Vec<Playback> = []
+    priv scratch: std.bytes.Bytes
+    priv stereo: Vec<f32> = Vec.filled(512, 0.0)
+    priv rate: u32
+    priv format: SampleFormat
+    priv frame: u64 = 0
+    priv length: u64
+    priv size: u64
+}
+
+/// A file selects one shared keyboard. A directory selects a separate
+/// instrument for each part, including its instrument changes.
+@derive(Copy)
+pub struct Desk { priv index: u64 }
+
+pub struct Orchestra {
+    priv rate: u32
+    priv sections: Vec<Section> = []
+    priv routes: Vec<Option<Desk>> = []
+}
+
+pub fn Orchestra.new(rate: u32) -> Orchestra { Orchestra { rate } }
+
+pub fn Orchestra.install(mut o: Orchestra, instrument: ms_sfz.Instrument, dir: str, voices: u64) -> Desk
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let (player, source) = prepare_stream(instrument, dir, o.rate, voices)?
+    o.sections.push(Section { player: move player, source: move source })
+    Desk { index: o.sections.len() - 1 }
+}
+
+pub fn Orchestra.lane(mut o: Orchestra, section: Option<Desk>) { o.routes.push(section) }
+
+pub fn Orchestra.bounce(move o: Orchestra, score: ms_score.Score, format: SampleFormat, move bank: Option<Bank>) -> Bounce
+    fails { Error, ms_midi.Error } {
+    let rate = o.rate
+    let (file, timeline) = ms_midi.render_timed(score, ms_midi.Options { soundfont: false })?
+    let length = score_frames(score, timeline, rate)?
+    let size = wave_size(rate, length, format)?
+    let fallback: Vec<Playback> = []
+    if o.routes.any({ x => x.is_none() }) {
+        let .Some(font) = move bank else { fail .Sample }
+        let (player, _) = font.play_score(score, AudioOptions { rate }, [x.is_some() for x in o.routes])?
+        fallback.push(move player)
+    }
+    let events: Vec<Vec<Point>> = [[] for _ in o.sections]
+    for e in points(file, .Score, timeline, score.tempo, mixer_ranks(score))? {
+        let lane = e.mixer.to_u64()
+        if lane >= o.routes.len() { fail Error.InvalidTime }
+        if o.routes[lane] is .Some(i) { events[i.index].push(e) }
+    }
+    for i in 0..o.sections.len() { o.sections[i].schedule(events[i], rate)? }
+    Bounce { sections: o.sections, fallback: move fallback, scratch: read_buffer(), rate, format, length, size }
 }
 
 /// Split at exact event frames. The offline reader services requests
@@ -63,17 +103,26 @@ pub fn Bounce.append(mut b: Bounce, mut bytes: std.bytes.Bytes) -> bool needs { 
     let start = b.frame
     let end = std.num.min(b.length, start + b.stereo.len()/2)
     for x in mut b.stereo { x = 0.0 }
-    while b.frame < end {
-        while b.cursor < b.cues.len() && b.cues[b.cursor].frame <= b.frame {
+    let count = (end-start)*2
+    for p in mut b.fallback { p.mix(mut b.stereo.items.slice_mut(0, count)) }
+    for part in mut b.sections { part.mix(start, end, mut b.scratch, mut b.stereo.items.slice_mut(0, count))? }
+    b.frame = end
+    wave_samples(mut bytes, b.stereo[0..((end-start)*2)], b.format)
+    true
+}
+
+priv fn Section.mix(mut b: Section, start: u64, end: u64, mut scratch: std.bytes.Bytes, mut stereo: [f32])
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let frame = start
+    while frame < end {
+        while b.cursor < b.cues.len() && b.cues[b.cursor].frame <= frame {
             b.player.note(b.cues[b.cursor].event)
             b.cursor += 1
         }
         let next = if b.cursor < b.cues.len() { std.num.min(end, b.cues[b.cursor].frame) } else { end }
-        let _ = b.source.fill(mut b.scratch)?
-        b.player.add_audio(b.source, mut b.stereo.items.slice_mut((b.frame-start)*2, (next-start)*2))
+        let _ = b.source.fill(mut scratch)?
+        b.player.add_audio(b.source, mut stereo[(frame-start)*2..(next-start)*2])
         if b.player.missed_frames() != 0 { fail .Sample }
-        b.frame = next
+        frame = next
     }
-    wave_samples(mut bytes, b.stereo[0..((end-start)*2)], b.format)
-    true
 }

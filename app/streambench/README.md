@@ -49,3 +49,13 @@ This experimental WAV export uses the score's timed MIDI note velocities, gates 
 The reader supports `loop_mode=loop_continuous`, `loop_mode=loop_sustain` and `loop_mode=no_loop`. Forward WAV `smpl` points or explicit `loop_start` and `loop_end` set the bounds. Both endpoints are included. Sustain loops leave the cycle when the key is released and the damper closes. Continuous loops wrap through the release envelope.
 
 Set `VSCO_ORGAN` to the same directory used for the disk test to exercise a 16-second hold with repeated sample comparisons. The test assigns explicit loop points to an unlooped recording to check frame delivery. These points are arbitrary and unsuitable for judging the musical quality of a seam.
+
+## Instrument libraries
+
+Use `bscore score.mscz -o mix.wav --sfz /path/to/samples` to select sounds by score instrument. Put extracted SFZ maps and their recordings in this folder or one directory below it. For example, keep the original Salamander directory and the [VSCO CE SFZ edition](https://github.com/sgossner/VSCO-2-CE/tree/SFZ) side by side. Preserve the sample paths relative to each map. A file argument still plays the whole score on one keyboard.
+
+Each part gets independent keys and pedals. An absent map selects MS Basic and prints the part and instrument. An installed map with an unsupported opcode or an unreadable recording stops the export. Keep the original library names. Regenerate the table with the following command.
+
+```sh
+python3 pkg/synth/gen_library.py "$REFERENCE/src/share/instruments/instruments.xml" "$vsco" "$salamander"
+```
