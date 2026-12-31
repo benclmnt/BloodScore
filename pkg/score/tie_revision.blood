@@ -31,7 +31,18 @@ pub enum WrittenTie {
 /// before cutting a tie can turn one source into two.
 pub struct WrittenTieChanges {
     pub ties: Vec<WrittenTie> = []
+    pub additions: Vec<ChordContinuation> = []
     pub releases: Vec<WrittenRelease> = []
+}
+
+/// Continue one pitch through the receiving chord's own divisions.
+/// Only the attack of the continuation must exist in every view.
+pub struct ChordContinuation {
+    pub source: ItemId
+    pub start: ItemId
+    pub chords: Vec<ItemId>
+    pub note_group: Option<u64>
+    pub tie_group: Option<u64>
 }
 
 pub struct TieRevision {
@@ -236,7 +247,7 @@ priv fn TieHeads.copies(heads: TieHeads, d: Doc, from: u64, end: TieEnd, peer: I
 
 /// Pair by staff occurrence, not voice number or the order of linked
 /// notes. A line between staves needs an unambiguous pair in each view.
-priv fn TieHeads.destinations(heads: TieHeads, d: Doc, from: u64, a: ItemId, b: TieEnd,
+priv fn TieHeads.pairs(heads: TieHeads, d: Doc, from: u64, a: ItemId, b: TieEnd,
         starts: [PropertyOwner]) -> Vec<ItemId> fails { TieConflict } {
     let ends = heads.copies(d, from, b, a)?
     let why = TieConflict { score: from, head: a }
@@ -254,16 +265,48 @@ priv fn TieHeads.destinations(heads: TieHeads, d: Doc, from: u64, a: ItemId, b: 
             used[k] = true
             to = end.item
         }
-        if !to.ok() || s.note(to).pitch != s.note(start.item).pitch { fail why }
-        if d.scores[from].consecutive_heads(a, b.head) != s.consecutive_heads(start.item, to) { fail why }
+        if !to.ok() { fail why }
         out.push(to)
     }
     move out
 }
 
+priv fn TieHeads.destinations(heads: TieHeads, d: Doc, from: u64, a: ItemId, b: TieEnd,
+        starts: [PropertyOwner]) -> Vec<ItemId> fails { TieConflict } {
+    let out = heads.pairs(d, from, a, b, starts)?
+    for k in 0..starts.len() {
+        let start = starts[k]
+        let to = out[k]
+        let s: view Score = d.scores[start.score]
+        let why = TieConflict { score: start.score, head: start.item }
+        if s.note(to).pitch != s.note(start.item).pitch { fail why }
+        if d.scores[from].consecutive_heads(a, b.head) != s.consecutive_heads(start.item, to) { fail why }
+    }
+    move out
+}
+
+/// Join or cut an existing boundary, or add a pitch alongside
+/// a receiving sound. A chord can request both kinds of join.
+@derive(Copy)
+pub enum TieRequest {
+    Boundary(TieAction)
+    Alongside(ItemId, ItemId)
+}
+
+@derive(Copy)
+priv enum TieArrival {
+    Written(TieEnd)
+    Alongside(TieEnd)
+    Jump
+}
+
+priv fn TieArrival.tip(end: TieArrival) -> Option<TieTip> {
+    match end { .Written(t) | .Alongside(t) => .Some(t.tip), .Jump => .None }
+}
+
 priv struct TieRoute {
     start: TieEnd
-    next: Option<TieEnd>
+    next: TieArrival
     jumps: Vec<TieEnd> = []
     cut: bool
 }
@@ -397,7 +440,7 @@ priv fn TieRevision.line(mut plan: TieRevision, d: Doc, why: TieConflict, route:
         starts: [PropertyOwner], ends: [ItemId], mut split: Set<SourceNote>, freed: Set<(u64, ItemId)>) fails { TieConflict } {
     let count = starts.len()
     let src: view Score = d.scores[why.score]
-    if route.start.tip is .Beat(at) && route.next is .Some(end) && end.tip == route.start.tip {
+    if route.start.tip is .Beat(at) && route.next is .Written(end) && end.tip == route.start.tip {
         if !route.cut { fail why }
         let row = heads.divisions.voices.lookup(at.sound) ?? fail why
         plan.cut(d, heads.divisions, row, at, mut split, why)?
@@ -457,7 +500,46 @@ priv fn TieRevision.exits(mut plan: TieRevision, d: Doc, why: TieConflict, route
     }
 }
 
-pub fn Doc.toggle_boundaries(d: Doc, from: u64, playing: Playing, actions: [TieAction]) -> TieRevision fails { TieConflict } {
+/// Follow the receiving sound in this view, even if another view
+/// divides it differently. A private unison cannot be co-opted as
+/// the new end, and a voice cannot extend into an unrelated attack.
+priv fn TieRevision.add_pitch(mut plan: TieRevision, d: Doc, from: u64, heads: TieHeads, start: TieEnd, alongside: TieEnd,
+        starts: [PropertyOwner]) fails { TieConflict } {
+    let .Beat(at) = alongside.tip else { fail TieConflict { score: from, head: start.head } }
+    let ends = heads.pairs(d, from, start.head, alongside, starts)?
+    let note_group = plan.group(starts.len())
+    let tie_group = plan.group(starts.len())
+    for k in 0..starts.len() {
+        let owner = starts[k]
+        let i = owner.score
+        let s: view Score = d.scores[i]
+        let a = owner.item
+        let why = TieConflict { score: i, head: a }
+        let b = ends[k]
+        let chord = s.parent(b)
+        let previous = s.parent(a)
+        if s.note(a).tie_for.ok() || s.track(a) != s.track(b) || s.drawn_staff(previous) != s.drawn_staff(chord)
+            || s.tick(previous).add(s.actual_ticks(previous)) != s.tick(chord) { fail why }
+        let chords: Vec<ItemId> = []
+        let offset = Fraction.new(at.num, at.den)
+        let head = b
+        loop {
+            let cr = s.parent(head)
+            let pitch = s.note(a).pitch
+            let existing = s.nth_of_pitch(cr, pitch, 0)
+            if existing.ok() && (existing != head || s.nth_of_pitch(cr, pitch, 1).ok()) { fail why }
+            chords.push(cr)
+            let length = s.actual_ticks(cr)
+            if length <= FRACTION_ZERO { fail why }
+            offset = offset.checked_add(length) ?? fail why
+            let key = (i, s.track(head), boundary(at.sound, offset))
+            head = heads.divisions.starts.lookup(key) ?? break
+        }
+        plan.views[i].additions.push(ChordContinuation { source: start.head, start: a, chords: move chords, note_group, tie_group })
+    }
+}
+
+pub fn Doc.toggle_boundaries(d: Doc, from: u64, playing: Playing, requests: [TieRequest]) -> TieRevision fails { TieConflict } {
     let scans: Vec<NoteTable> = []
     let heads = TieHeads { tracks: d.voice_map() }
     let sources = d.note_sources(heads.tracks, mut scans)
@@ -465,23 +547,26 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, playing: Playing, actions: [TieA
     let routes: Vec<TieRoute> = []
     let changes: Map<TieTip, u64> = Map.new()
     let targets: Set<TieTip> = Set.new()
-    for action in actions {
-        let (a, b) = match action {
-            .Join(x, y) => (x, y)
-            .Cut(tie) => (src.parent(tie), if src.kind(tie) == .Tie { src.spanner(tie).end } else { NO_ITEM })
-            .Jump(x) => (x, NO_ITEM)
+    for request in requests {
+        let (a, b) = match request {
+            .Boundary(.Join(x, y)) => (x, y)
+            .Boundary(.Cut(tie)) => (src.parent(tie), if src.kind(tie) == .Tie { src.spanner(tie).end } else { NO_ITEM })
+            .Boundary(.Jump(x)) | .Alongside(x, _) => (x, NO_ITEM)
         }
+        let cut = request is .Boundary(.Cut(_))
         let why = TieConflict { score: from, head: a }
         let start = heads.include(src, scans, sources, from, a, .Release)?
-        let next: Option<TieEnd> = if b.ok() {
-            .Some(heads.include(src, scans, sources, from, b, .Attack)?)
-        } else { .None }
-        let cut = action is .Cut(_)
-        if changes.lookup(start.tip) is .Some(k) {
-            if routes[k].cut != cut || routes[k].next.map({ move x => x.tip }) != next.map({ move x => x.tip }) { fail why }
+        let next: TieArrival = if request is .Alongside(_, low) {
+            .Alongside(heads.include(src, scans, sources, from, low, .Attack)?)
+        } else if b.ok() {
+            .Written(heads.include(src, scans, sources, from, b, .Attack)?)
+        } else { .Jump }
+        if changes.lookup(start.tip) is .Some(row) {
+            let prior = routes[row].next
+            if routes[row].cut != cut || prior.tip() != next.tip() || (prior is .Alongside(_)) != (next is .Alongside(_)) { fail why }
             continue
         }
-        if next is .Some(end) && !targets.insert(end.tip) { fail why }
+        if next is .Written(end) && !targets.insert(end.tip) { fail why }
         let route = TieRoute { start, next, cut }
         for point in playing.points_to(src, a, b) {
             if point.follows { continue }
@@ -506,12 +591,14 @@ pub fn Doc.toggle_boundaries(d: Doc, from: u64, playing: Playing, actions: [TieA
             if route.cut != cutting { continue }
             let a = route.start.head
             let why = TieConflict { score: from, head: a }
-            let peer = if route.next is .Some(end) { end.head } else { NO_ITEM }
+            let peer = if route.next is .Written(end) { end.head } else { NO_ITEM }
             let starts = heads.copies(d, from, route.start, peer)?
-            let ends = if route.next is .Some(end) { heads.destinations(d, from, a, end, starts)? } else { [] }
+            let ends = if route.next is .Written(end) { heads.destinations(d, from, a, end, starts)? } else { [] }
             let jumps = [heads.destinations(d, from, a, point, starts)? for point in route.jumps]
             check_exits(d, why, playing, mut repeats, starts, ends, jumps)?
-            plan.line(d, why, route, heads, starts, ends, mut split, freed)?
+            if route.next is .Alongside(low) {
+                plan.add_pitch(d, from, heads, route.start, low, starts)?
+            } else { plan.line(d, why, route, heads, starts, ends, mut split, freed)? }
             plan.exits(d, why, route, starts, jumps, targets, mut incoming)?
         }
         if cutting {
