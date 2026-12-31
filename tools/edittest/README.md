@@ -35,7 +35,7 @@ a bad invocation or no usable inputs, and 124 means the batch ran out of time.
 The watchdog is in the shell runner. A direct Blood invocation has no watchdog.
 
 Themes are `trim`, `measures`, `parts`, `paste`, `tuplets`, `grace`, `repeats`,
-`selection`, `mmrest`, `voices`, `swaps`, `bends`, `delete-notes`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
+`selection`, `mmrest`, `voices`, `swaps`, `bends`, `ties`, `delete-notes`, `explode`, `realtime`, `tempo`, `transpose`, `pitch`, `drums`, `save`, `lyrics`, `corrections`, `legacy`, `hairpin`, `onset`, `cross-staff` and `degrees`. The first step and every other
 step use the requested theme. Use the report's command to replay a finding.
 Prefix it with `EDITTEST_DETAILS=1` to see each new difference at the
 failing step, including duplicate counts, link numbers and both ends of lines.
@@ -47,6 +47,13 @@ same command. It then requests up to 24 block cuts from the same reducer,
 one per process. Only a fresh replay reaching the same step and exit code
 can replace the reported score with `reduced.mscx`. Timeouts keep the trace
 and are replayed only within the remaining batch budget.
+
+`ties` toggles the same note twice. It samples repeat and jump boundaries,
+rests long enough for a continuation, and existing ties or matching notes.
+It also tries the edit with a part or a linked staff. Each toggle checks
+the written connection and the incoming ties at playback destinations.
+A continuation into a rest must account for all the remaining silence.
+Removing that tie leaves the new note in place.
 
 `delete-notes` visits the first head of every first, second, third, fourth
 or fifth chord on track zero. It also tries a linked staff and a part.

@@ -2,7 +2,7 @@
 namespace ms_edit
 
 @derive(Copy)
-pub enum Connection { Tie, Bend(ms_score.GuitarBendType) }
+pub enum Connection { Tie, Toggle, Bend(ms_score.GuitarBendType) }
 
 // An action can be refused on individual notes of a range. Each line
 // that does appear must belong to a selected head and have the same
@@ -10,6 +10,7 @@ pub enum Connection { Tie, Bend(ms_score.GuitarBendType) }
 struct ConnectionSite {
     owner: u32
     line: Content
+    remove: bool = false
     made: Option<NewHead> = .None
 }
 
@@ -29,11 +30,53 @@ priv fn endpoint(s: ms_score.Score, score: u32, note: ms_score.ItemId) -> Conten
         pitch: s.note(note).pitch, grace: grace_slot(s, note) }
 }
 
-priv fn Connection.sites(kind: Connection, mut sites: Vec<ConnectionSite>, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
-    match kind {
-        .Bend(ty) => bend_sites(mut sites, ty, s, score, n)
-        .Tie => tie_site(mut sites, s, score, n)
+// A toggle operates on one selected note. The written continuation
+// and every return on the playback route belong to the same edit.
+// Removals keep the exact old row, including the original link.
+priv fn cut_line(mut sites: Vec<ConnectionSite>, s: ms_score.Score, score: u32, id: ms_score.ItemId) {
+    let line = content_of(s, id, score) ?? return
+    sites.push(ConnectionSite { owner: 0, line, remove: true })
+}
+
+priv fn half_line(s: ms_score.Score, score: u32, n: ms_score.ItemId, way: ms_score.PartialSpannerDirection) -> ConnectionSite {
+    let line = Content { score, kind: .PartialTie, at: s.tick(n), track: s.item(n).track,
+        pitch: s.note(n).pitch, value: partial_way(way) }
+    ConnectionSite { owner: s.item(n).link, line }
+}
+
+priv fn toggle_sites(mut sites: Vec<ConnectionSite>, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
+    let p = ms_score.Playing.of(s)
+    let old = s.note(n).tie_for
+    let to = p.next_note(s, n)
+    let points = p.points(s, n)
+    if old.ok() {
+        cut_line(mut sites, s, score, old)
+    } else if to.ok() {
+        let back = s.note(to).tie_back
+        if back.ok() { cut_line(mut sites, s, score, back) }
+        let line = tie_line(s, n, endpoint(s, score, n), endpoint(s, score, to))
+        sites.push(ConnectionSite { owner: s.item(n).link, line })
+    } else if p.leaves(s, s.parent(n)) {
+        if points.is_empty() { return }
+        sites.push(half_line(s, score, n, .Outgoing))
+    } else {
+        return tie_site(mut sites, s, score, n)
     }
+    for point in points {
+        if point.follows { continue }
+        let back = s.note(point.note).tie_back
+        if old.ok() {
+            if is_partial(s, back) { cut_line(mut sites, s, score, back) }
+        } else if !back.ok() {
+            sites.push(half_line(s, score, point.note, .Incoming))
+        }
+    }
+}
+
+priv fn tie_line(s: ms_score.Score, n: ms_score.ItemId, head: Content, tail: Content) -> Content {
+    let line = connection_line(.Tie, 0, head, tail)
+    if line.length.num > 0 && s.actual_ticks(s.parent(n)) == line.length { line.pitch = head.pitch }
+    line
 }
 
 // Joining a chord keeps all its previous pitches. Only a missing
@@ -48,10 +91,8 @@ priv fn tie_site(mut sites: Vec<ConnectionSite>, s: ms_score.Score, score: u32, 
         else { s.next_chord_rest(main_cr(s, chord)) }
     if !next.ok() || !(s.kind(next) is .Chord | .Rest) { return }
     let at = s.tick(next)
-    let length = at.sub(head.at)
     let tail = Content { at, track: s.item(next).track, grace: grace_slot(s, next), ..head }
-    let line = connection_line(.Tie, 0, head, tail)
-    if length.num > 0 && s.actual_ticks(chord) == length { line.pitch = head.pitch }
+    let line = tie_line(s, n, head, tail)
     let site = ConnectionSite { owner: s.item(n).link, line }
     if s.kind(next) is .Chord {
         let dest = s.nth_of_pitch(next, head.pitch, 0)
@@ -104,7 +145,13 @@ pub fn Contract.resolve_connections(mut c: Contract, d: ms_score.Doc, single: ms
     let chosen = c.chosen_heads(d, single)
     for j in 0..chosen.views.len() {
         let s: view ms_score.Score = d.scores[if j == 0 { 0 } else { d.excerpts[j - 1].score }]
-        for n in chosen.views[j] { kind.sites(mut c.connections, s, j.to_u32(), n) }
+        for n in chosen.views[j] {
+            match kind {
+                .Bend(ty) => bend_sites(mut c.connections, ty, s, j.to_u32(), n)
+                .Tie => tie_site(mut c.connections, s, j.to_u32(), n)
+                .Toggle => toggle_sites(mut c.connections, s, j.to_u32(), n)
+            }
+        }
     }
     c.connections.sort_by { a, b => a.line.cmp(b.line) }
 }
@@ -165,65 +212,94 @@ priv fn fresh_head(delta: [Violation], used: [bool], n: Content) -> Option<u64> 
     .None
 }
 
-// Consume only the new chord and any rest fragments owned by this
-// additional head. Existing chords, heads and attachments stay exact.
-priv fn account_head(delta: [Violation], mut used: Vec<bool>, index: u64, made: NewHead) {
-    let head = delta[index].row
-    used[index] = true
-    let chord = false
-    let sign = false
-    for i in first_change(delta, head)..delta.len() {
-        let r = delta[i].row
-        if r.score != head.score || r.at != head.at { break }
-        if used[i] || !delta[i].added || !same_beat(r, head) { continue }
-        if !chord && r.kind is .Chord && (head.grace != 0 || made.rest.is_some()) {
-            used[i] = true
-            chord = true
-        }
-        // One new automatic sign can spell this head. A user sign,
-        // a duplicate and an accidental on another track still count.
-        if !sign && r.auto_sign && r.link == 0 && r.value == made.sign.index() {
-            used[i] = true
-            sign = true
-        }
-    }
-    let .Some(rest) = made.rest else { return }
-    let at = rest.at.add(head.length)
-    let end = rest.at.add(rest.length)
+// When several rests make up the continuation, the consumed interval
+// must be tiled exactly twice: by the old rests, then by the new head
+// and the remaining silence. Never borrow time from another attack.
+priv fn rest_change(delta: [Violation], used: [bool], head: Content, rest: Content) -> Option<Vec<u64>> {
+    let end = rest.at
+    let release = head.at.add(head.length)
+    let at = release
     let pieces: Vec<u64> = []
     for i in first_change(delta, rest)..delta.len() {
         let r = delta[i].row
-        if r.score != rest.score || r.at >= end { break }
+        if r.score != rest.score || r.at > end { break }
         if used[i] || !(r.kind is .Rest) || rest.track != r.track { continue }
-        if !delta[i].added && r == rest { pieces.push(i) }
-        if delta[i].added && r.at == at && at < end {
+        if !delta[i].added && r.at == end && end < release && (end != rest.at || r == rest) {
+            pieces.push(i)
+            end = end.add(r.length)
+        } else if delta[i].added && r.at == at && at < end {
             pieces.push(i)
             at = at.add(r.length)
         }
     }
-    if at == end { for i in pieces { used[i] = true } }
+    if at == end && !pieces.is_empty() { .Some(move pieces) } else { .None }
+}
+
+// Consume only the new chord and any rest fragments owned by this
+// additional head. Existing chords, heads and attachments stay exact.
+priv fn account_head(delta: [Violation], mut used: Vec<bool>, index: u64, made: NewHead) -> bool {
+    let head = delta[index].row
+    let chord: Option<u64> = .None
+    let shared = false
+    let sign: Option<u64> = .None
+    for i in first_change(delta, head)..delta.len() {
+        let r = delta[i].row
+        if r.score != head.score || r.at != head.at { break }
+        if !delta[i].added || !same_beat(r, head) { continue }
+        // Several tied heads can enter the same new chord. Charge
+        // the rest once, with the first head of that duration.
+        if used[i] {
+            if r.kind is .Chord && made.rest.is_some() && r.length == head.length { shared = true }
+            continue
+        }
+        if chord.is_none() && r.kind is .Chord && (head.grace != 0 || made.rest.is_some() && r.length == head.length) {
+            chord = .Some(i)
+        }
+        // One new automatic sign can spell this head. A user sign,
+        // a duplicate and an accidental on another track still count.
+        if sign.is_none() && r.auto_sign && r.link == 0 && r.value == made.sign.index() {
+            sign = .Some(i)
+        }
+    }
+    if !shared && made.rest is .Some(rest) {
+        if chord.is_none() { return false }
+        let pieces = rest_change(delta, used, head, rest) ?? return false
+        for i in pieces { used[i] = true }
+    }
+    if chord is .Some(i) { used[i] = true }
+    if sign is .Some(i) { used[i] = true }
+    used[index] = true
+    true
+}
+
+priv fn ConnectionSite.group(site: ConnectionSite) -> (u32, u64) {
+    (site.owner, if site.line.kind is .PartialTie { site.line.value } else { 0 })
 }
 
 fn check_connections(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
-    let delta = compare_rows(before, after, c)
+    // A cut already names every half tie it removes. The general
+    // cleanup of unreachable lines must not consume those rows first.
+    let delta = compare_rows(before, after, Contract { action: c.action.clone() })
     let used = Vec.filled(delta.len(), false)
     let matched = Vec.filled(c.connections.len(), false)
-    let copies: Map<u32, (u32, Option<u32>)> = Map.new()
+    // A written tie and the two half ties can each have their own
+    // group, even when a one-note repeat returns to the same head.
+    let copies: Map<(u32, u64), (u32, Option<u32>)> = Map.new()
     for i in 0..delta.len() {
         let r = delta[i].row
-        if !delta[i].added || !(r.kind is .GuitarBend | .Tie) { continue }
-        let line = Content { link: 0, ..r }
+        if delta[i].added && !(r.kind is .GuitarBend | .Tie | .PartialTie) { continue }
+        let line = if delta[i].added { Content { link: 0, ..r } } else { r }
         let first = std.slice.partition_point(c.connections) { site => site.line < line }
         for j in first..c.connections.len() {
             let site: view ConnectionSite = c.connections[j]
             if site.line != line { break }
-            if matched[j] { continue }
+            if matched[j] || site.remove == delta[i].added { continue }
             let index: Option<u64> = if site.made is .Some(n) { fresh_head(delta, used, n.note) } else { .None }
             if site.made.is_some() && index.is_none() { continue }
             let group: (u32, Option<u32>) = (r.link, if index is .Some(k) { .Some(delta[k].row.link) } else { .None })
-            if site.owner != 0 && copies.lookup(site.owner) is .Some(other) && other != group { continue }
-            if site.made is .Some(n) && index is .Some(k) { account_head(delta, mut used, k, n) }
-            if site.owner != 0 { copies.insert(site.owner, group) }
+            if site.owner != 0 && copies.lookup(site.group()) is .Some(other) && other != group { continue }
+            if site.made is .Some(n) && index is .Some(k) && !account_head(delta, mut used, k, n) { continue }
+            if site.owner != 0 { copies.insert(site.group(), group) }
             matched[j] = true
             used[i] = true
             break
@@ -232,8 +308,13 @@ fn check_connections(before: [Content], after: [Content], c: Contract) -> Vec<Vi
     let bad = [delta[i].clone() for i in 0..delta.len() if !used[i]]
     for j in 0..c.connections.len() {
         let site: view ConnectionSite = c.connections[j]
-        if matched[j] || site.owner == 0 { continue }
-        let .Some((_, made)) = copies.lookup(site.owner) else { continue }
+        if matched[j] { continue }
+        if c.effect is .Connect(.Toggle) {
+            bad.push(Violation { action: c.action.clone(), row: site.line, added: site.remove })
+            continue
+        }
+        if site.owner == 0 { continue }
+        let .Some((_, made)) = copies.lookup(site.group()) else { continue }
         if made.is_some() == site.made.is_some() {
             bad.push(Violation { action: c.action.clone(), row: site.line, added: false })
         }
