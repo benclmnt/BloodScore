@@ -559,9 +559,10 @@ keeps the original note IDs and checks each shortcut in sequence, so
 visiting two notes in one chain moves that chain twice.
 
 A different voice or a cross-staff note can need a new automatic sign
-when an edit changes the key or an earlier note. The tester compares
-the accidental drawn on each unchanged notehead before and after the
-edit. Both drawings must agree with the stored signs, with one exception.
+when an edit changes the key or an earlier note. For every action, the
+tester records the effective sign on each visible head before the edit.
+It checks any unexpected automatic signs against the same heads afterwards.
+Both drawings must agree with the stored signs, with one exception.
 A linked standard staff can already show a flat its TAB source never
 stored. The edit can store that sign once if the same head still shows
 it. Losing a stored sign still fails, even when layout supplies it.
