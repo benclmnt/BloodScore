@@ -89,3 +89,12 @@ In Preferences, open Folders and choose an **SFZ library (experimental)** folder
 On macOS a sampled plan requests a 128-frame device period at 48 kHz. One block passes through Studio's stereo ring at a time. The producer sleeps until a callback has consumed that block. The audio device must accept this period. The disk reader has its own task and hands over pages in the same way as the standalone test.
 
 Use `tools/studio-stream.sh "/path/to/VSCO-2-CE/Keys/Organ"` for a muted, uncached release build hardware check. The script sets up a temporary map so all 64 distinct organ samples can play through a single mapped lane. It exercises the Studio mixer and macOS callback at 128 and 256 frames without opening a window. It compares each four-second capture against the same mix rendered offline and checks the callback counters. A sample-clock jump fails this check even if every submitted frame reached the device.
+
+For a full score, set `BLOODSCORE_SFZ_STATS=1` on the directory export. It prints load time (including opening MS Basic if needed), peak simultaneous SFZ voices and the first time of that peak, stolen voices and sample buffer bytes. A choke requested by the map does not count as stealing.
+
+```sh
+BLOODSCORE_SFZ_STATS=1 app/bscore/bscore "$score" -o out/test.wav --sfz "$REFERENCE/samples"
+tools/studio-stream.sh --score "$score" 0 "$REFERENCE/samples"
+```
+
+The second command plays eight seconds starting at the supplied millisecond with the device muted. Use a start a few seconds before `peak_ms` to exercise the busiest passage. The probe reports score read time, plan, sample and SoundFont preparation, and time through consumption of the first nonzero block. The last figure includes opening the device and excludes conversion to analog. Voice counts in the Studio probe sample the end of each block and include a separate combined count with the SoundFont.

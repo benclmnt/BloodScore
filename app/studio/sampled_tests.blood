@@ -14,6 +14,7 @@ test "the Studio sampler delivers the offline mix through a one-block output que
 
         if std.os.target() is .Linux | .Windows { return }
         let .Some(root) = std.sys.Env.var("BLOODSCORE_SFZ_PROBE") else { return }
+        if std.sys.Env.var("BLOODSCORE_SFZ_SCORE").is_some() { return }
         let rate = SoundHost.open()
         defer SoundHost.close()
         assert rate == 48000
@@ -92,5 +93,77 @@ test "Studio leaves only the uncovered SFZ lane on its SoundFont" {
         let sampled = Sampled.prepare(plan, 44100, mut pages)
         assert !sampled.send(low) && sampled.send(good) && !sampled.send(soft)
         assert sampled.strips == [1u64] && pages.len() == 1
+    }
+}
+
+// Use the actual score plan, default mixer strips and SoundFont for
+// unmapped parts. Only the final device output is muted.
+test "Studio plays a mapped score and its fallback voices on the device" {
+    provide { SoundHost, bscore.Machine, std.tasks.PoolTasks } {
+        if std.os.target() is .Linux | .Windows { return }
+        let .Some(root) = std.sys.Env.var("BLOODSCORE_SFZ_PROBE") else { return }
+        let .Some(path) = std.sys.Env.var("BLOODSCORE_SFZ_SCORE") else { return }
+        let .Some(basic) = std.sys.Env.var("MS_BASIC_SF3") else { return }
+        let start = std.num.parse_u64(std.sys.Env.var("BLOODSCORE_SFZ_START_MS") ?? "0")?
+        let rate = SoundHost.open()
+        defer SoundHost.close()
+        assert rate == 48000
+        let zero = std.sys.Clock.now()
+        let score = ms_mscx.load(path, std.sys.Fs.read(path)?, false)?
+        let opened = std.sys.Clock.now()
+        let (plan, _) = plan_of(score, true)?
+        plan.library = root.clone()
+        let b = Band.new(rate)
+        b.levels = levels_of(strips_of(score), false, true)
+        let planned = std.sys.Clock.now()
+        let pages: Vec<ms_synth.Stream> = []
+        b.sampled = Sampled.prepare(plan, rate, mut pages)
+        let loaded = std.sys.Clock.now()
+        let fonts = Fonts { basic: ms_synth.load(std.sys.Fs.read(basic)?)? }
+        b.load(mut fonts, move plan)
+        let ready = std.sys.Clock.now()
+        let buffers: u64 = 0
+        for p in pages { buffers += p.buffer_bytes() }
+        assert !pages.is_empty()
+        std.sys.Stdio.eprintln("open_ns=${opened-zero} plan_ns=${planned-opened} load_ns=${loaded-planned} font_ns=${ready-loaded} maps=${pages.len()} sample_buffers=$buffers")
+        for frames in [128u64, 256] {
+            b.rest()
+            b.seek(start.to_f64()/1000.0)
+            b.rolling = true
+            let done = std.sync.Atomic.new(false)
+            let samples = Vec.filled<f32>(768000, 0.0)
+            let peak: u64 = 0
+            let combined: u64 = 0
+            let first: u64 = 0
+            let ok = true
+            scope {
+                let task = fork { read_samples(pages, done) }
+                provide { Speaker.Native(frames) } {
+                    let _ = Speaker.cut(1, true)
+                    for at in 0..(384000/frames) {
+                        let i = at*frames*2
+                        let end = i + frames*2
+                        b.mix(mut samples.items.slice_mut(i, end), pages)
+                        if !Speaker.write(samples[i..end], frames) { ok = false; break }
+                        if first == 0 && samples[i..end].any({ v => v != 0.0 }) { first = std.sys.Clock.now() - zero }
+                        let n: u64 = 0
+                        for p in b.sampled.players { n += p.rendered() }
+                        peak = std.num.max(peak, n)
+                        combined = std.num.max(combined, n + b.player.active())
+                    }
+                    let _ = Speaker.cut(1, false)
+                }
+                done.store(true, .Release)
+                assert task.join_ok()
+            }
+            let stolen: u64 = 0
+            for p in b.sampled.players { stolen += p.steals(); assert p.missed_frames() == 0 }
+            let level: f32 = 0.0
+            let clips: u64 = 0
+            for x in samples { level = std.num.max(level, x.abs()); if x.abs() > 1.0 { clips += 1 } }
+            if frames == 128 { std.sys.Stdio.eprintln("first_pull_ns=$first start_ms=$start") }
+            std.sys.Stdio.eprintln("voices=$peak combined=$combined steals=$stolen peak=$level clips=$clips")
+            assert ok && first > 0 && peak > 0
+        }
     }
 }
