@@ -25,4 +25,8 @@ blood build --frozen streammac.main -o out/streammac
 out/streammac silent "$organ"
 ```
 
-This exercises the same sampler through Studio’s CoreAudio output ring and waits for the last frame. Silent mode zeroes each block after rendering. Use `play` for audible output at low speaker volume. This plays the entire load test chord. Neither mode changes Studio’s default playback.
+The macOS probe requests 128 and then 256 frames at 48 kHz. It restores the previous period when closing the device. An unsupported period or a different callback size fails the run. One block can wait for the device. The producer sleeps until a pull signals room and runs with a 1 ms computation budget. Silent mode mutes the device while retaining the rendered samples for comparison. Use `play` only at low volume, as the test sounds all 64 organ notes together.
+
+The callback counts dry pulls and sample-clock jumps from the first delivered block to the last. Reported lead runs from the producer accepting events to the first frame's scheduled host time. This excludes input polling and acoustic delay. Compare the producer's capture against the offline render before using these timings. Neither mode starts Studio.
+
+Run `out/streammac cold "$organ"` to measure 20 bursts of two stereo pages per file with F_NOCACHE. Each burst uses a different offset and checks every byte against normal reads. This requests uncached I/O without flushing the system cache. Existing cached pages and device caches can still affect the results.

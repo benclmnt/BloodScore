@@ -1,57 +1,119 @@
 // SPDX-License-Identifier: MIT
 namespace streammac
 
-// Studio owns the CoreAudio callback and its ring. This is the producer.
-// The only blocking write is here, outside both render and device callbacks.
-priv fn feed(mut p: ms_synth.Sampler, stream: ms_synth.Stream, mute: bool) -> bool
-    needs { studio.SoundHost, std.tasks.Tasks, std.sys.Clock } {
-    let frames = streambench.BLOCK_SIZE
-    let queue = streambench.QUEUE_FRAMES
-    let block = Vec.filled<f32>(queue * 2, 0.0)
-    if studio.SoundHost.open() != streambench.RATE { return false }
-    defer studio.SoundHost.close()
-    let at: u64 = 0
-    while at < streambench.FRAMES {
-        let n = if at == 0 { queue } else { frames }
-        for i in 0..(n / frames) {
-            let first = i * frames
-            streambench.callback(mut p, stream, 64, at + first, mut block.items.slice_mut(first * 2, (first + frames) * 2))
-        }
-        if mute { for i in 0..(n * 2) { block[i] = 0.0 } }
-        if at == 0 { let _ = studio.SoundHost.cut(1, 1) }
-        if studio.SoundHost.write(block[0..(n * 2)], queue) == 0 { return false }
-        at += n
+priv extern service Device {
+    fn cold(path: [u8], at: u64, mut data: [u8]) -> u32 = "probe_cold"
+    fn open(size: u32, mute: u32, count: u64) -> u32 = "probe_open"
+    fn wait() -> u64 = "probe_wait"
+    fn submit(start: u64, data: [f32]) = "probe_submit"
+    fn close() = "probe_close"
+    fn result(mut values: [u64], mut costs: [u64], mut lead: [u64]) -> u64 = "probe_result"
+}
+
+priv fn feed(mut p: ms_synth.Sampler, stream: ms_synth.Stream, mute: bool, frames: u64, mut out: Vec<f32>, mut times: Vec<u64>) -> bool
+    needs { Device, std.sys.Clock } {
+    if Device.open(frames.to_u32(), if mute { 1 } else { 0 }, times.len()) == 0 { return false }
+    defer Device.close()
+    for i in 0..times.len() {
+        let at = i * frames
+        let stamp = Device.wait()
+        if stamp == 0 { return false }
+        let now = std.sys.Clock.now()
+        streambench.callback(mut p, stream, 64, at, mut out.items.slice_mut(at * 2, (at + frames) * 2))
+        times[i] = std.sys.Clock.now() - now
+        Device.submit(stamp, out[at * 2..(at + frames) * 2])
     }
-    let stop = std.sys.Clock.now() + 2000000000
-    while std.sys.Clock.now() < stop {
-        let heard = studio.SoundHost.played(1)
-        if heard == std.u64.MAX { return false }
-        if heard >= at { return true }
-        std.tasks.sleep(std.time.millis(2)) ?? return false
+    Device.wait() != 0
+}
+
+priv fn report(name: str, move times: Vec<u64>) needs { std.sys.Stdio } {
+    if times.is_empty() { return }
+    times.sort()
+    let n = times.len()
+    std.sys.Stdio.eprintln("$name samples=$n median_ns=${times[n/2]} p99_ns=${times[n*99/100]} max_ns=${times[n-1]}")
+}
+
+priv fn run(dir: str, mute: bool, frames: u64) -> bool needs { Device, std.sys.Host, std.tasks.Tasks } {
+    let bank = streambench.organ(dir) ?? return false
+    if bank.regions.len() != 64 { return false }
+    let (p, stream) = ms_synth.prepare_stream(bank, dir, streambench.RATE, 64) ?? return false
+    let done = std.sync.Atomic.new(false)
+    let out = Vec.filled<f32>(streambench.FRAMES * 2, 0.0)
+    let times = Vec.filled<u64>(streambench.FRAMES / frames, 0)
+    let bytes: u64 = 0
+    let ok = false
+    scope {
+        let reader = fork { streambench.serve(stream, done) ?? 0u64 }
+        let played = feed(mut p, stream, mute, frames, mut out, mut times)
+        done.store(true, .Release)
+        let n = reader.join_ok()
+        bytes = n
+        ok = played
     }
-    false
+    let stats = [0u64; 4]
+    let costs = Vec.filled<u64>(4096, 0)
+    let leads = Vec.filled<u64>(4096, 0)
+    let calls = Device.result(mut stats, mut costs, mut leads)
+    let expected = streambench.reference(bank, dir) ?? return false
+    let exact = out == expected && out.any { x => x != 0.0 }
+    std.sys.Stdio.eprintln("frames=$frames callbacks=$calls dry=${stats[0]} missing=${stats[1]} discontinuities=${stats[2]} bytes=$bytes missed_voice_frames=${p.missed_frames()} exact=$exact")
+    if !ok || bytes == 0 || !exact || calls != times.len() + stats[0] || stats[3] != times.len() { return false }
+    report("render", move times)
+    report("callback", costs.slice(0, calls))
+    report("accept_to_output", leads.slice(0, stats[3]))
+    stats[0] == 0 && stats[2] == 0 && p.missed_frames() == 0
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, studio.SoundHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Device } {
         let args = std.os.args()
+        if args.len() == 2 && args[0] == "cold" { return if cold(args[1]) { 0u8 } else { 1u8 } }
         if args.len() != 2 || (args[0] != "play" && args[0] != "silent") {
-            std.sys.Stdio.eprintln("usage: streammac silent|play VSCO-2-CE/Keys/Organ")
+            std.sys.Stdio.eprintln("usage: streammac cold|silent|play VSCO-2-CE/Keys/Organ")
             return 2
         }
-        let bank = streambench.organ(args[1]) ?? return 1
-        if bank.regions.len() != 64 { return 1 }
-        let (p, stream) = ms_synth.prepare_stream(bank, args[1], streambench.RATE, 64) ?? return 1
-        let done = std.sync.Atomic.new(false)
-        let ok = false
-        scope {
-            let reader = fork { streambench.serve(stream, done) ?? 0u64 }
-            let played = feed(mut p, stream, args[0] == "silent")
-            done.store(true, .Release)
-            let n = reader.join_ok()
-            std.sys.Stdio.eprintln("device_drained=$played streamed_bytes=$n missed_voice_frames=${p.missed_frames()}")
-            ok = played && n > 0 && p.missed_frames() == 0
-        }
-        if ok { 0u8 } else { 1u8 }
+        let small = run(args[1], args[0] == "silent", 128)
+        let large = run(args[1], args[0] == "silent", 256)
+        if small && large { 0u8 } else { 1u8 }
     }
+}
+
+// Reproduce a burst of two unaligned stereo pages per newly struck
+// voice. Verify all the bytes with regular reads after each burst.
+priv fn cold(dir: str) -> bool needs { Device, std.sys.Host } {
+    let bank = streambench.organ(dir) ?? return false
+    if bank.regions.len() != 64 { return false }
+    let paths: Vec<Vec<u8>> = []
+    for z in bank.regions {
+        let path = std.path.join(dir, z.sample)
+        paths.push(std.bytes.of_str("$path\0"))
+    }
+    let size: u64 = 4097 * 4
+    let block = Vec.filled<u8>(128 * size, 0)
+    let scratch = std.bytes.Bytes.with_capacity(2 * size)
+    let reads: Vec<u64> = Vec.with_capacity(2560)
+    let bursts: Vec<u64> = Vec.with_capacity(20)
+    for n in 0u64..20 {
+        let base = 44 + (n + 1) * 32768
+        let start = std.sys.Clock.now()
+        for i in 0u64..128 {
+            let now = std.sys.Clock.now()
+            if Device.cold(paths[i/2], base + i%2 * 16384, mut block.items.slice_mut(i*size, (i+1)*size)) == 0 { return false }
+            reads.push(std.sys.Clock.now() - now)
+        }
+        bursts.push(std.sys.Clock.now() - start)
+        for i in 0u64..64 {
+            let fd = std.sys.Fs.open(std.path.join(dir, bank.regions[i].sample), .Read) ?? return false
+            defer std.sys.Fs.close_quiet(move fd)
+            for j in 0u64..2 {
+                scratch.clear()
+                let at = (i*2 + j) * size
+                if (std.sys.Fs.read_at(fd, base + j*16384, size, mut scratch) ?? 0) != size
+                    || !std.bytes.eq(scratch.view_of(), block[at..(at+size)]) { return false }
+            }
+        }
+    }
+    report("uncached_page", move reads)
+    report("uncached_64_voice_burst", move bursts)
+    true
 }
