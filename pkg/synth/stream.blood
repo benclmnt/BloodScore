@@ -104,6 +104,7 @@ priv struct Playing {
     zone: u64
     key: u8
     order: u64
+    last: PairOfSamples = PairOfSamples {}
     age: u64 = 0
     phase: f64 = 0.0
     step: f64
@@ -111,7 +112,38 @@ priv struct Playing {
     release: u64 = std.u64.MAX
 }
 
+@derive(Copy)
+priv struct PairOfSamples { left: f32 = 0.0, right: f32 = 0.0 }
+
+/// Keep the outgoing slot's contribution continuous even after handing
+/// its two disk pages to a new attack. A repeated cut folds into the
+/// current ramp, so a burst of steals never needs another voice.
+@derive(Copy)
+priv struct Fade {
+    value: PairOfSamples = PairOfSamples {}
+    remaining: u64 = 0
+}
+
+priv fn Fade.cut(mut f: Fade, voice: Playing, length: u64) {
+    if voice.last.left == 0.0 && voice.last.right == 0.0 { return }
+    let keep = f.remaining.to_f32() / length.to_f32()
+    f.value.left = voice.last.left + keep * f.value.left
+    f.value.right = voice.last.right + keep * f.value.right
+    f.remaining = length
+}
+
+priv fn Fade.add(mut f: Fade, length: u64, mut stereo: [f32]) {
+    for i in 0..std.num.min(f.remaining, stereo.len()/2) {
+        let level = f.remaining.to_f32() / length.to_f32()
+        stereo[2*i] += f.value.left * level
+        stereo[2*i+1] += f.value.right * level
+        f.remaining -= 1
+    }
+}
+
 pub struct Sampler {
+    priv fades: Vec<Fade>
+    priv fade_length: u64
     zones: Vec<StreamZone> = []
     priv voices: Vec<Option<Playing>> = []
     priv missed: u64 = 0
@@ -124,7 +156,11 @@ pub struct Sampler {
     priv serial: u64 = 0
 }
 
-fn Sampler.new(limit: u64) -> Sampler { Sampler { voices: Vec.filled(limit, .None) } }
+fn Sampler.new(limit: u64, rate: u32) -> Sampler {
+    Sampler { voices: Vec.filled(limit, .None), fades: Vec.filled(limit, Fade {}), fade_length: rate.to_u64()/500 }
+}
+
+
 pub fn Sampler.missed_frames(p: Sampler) -> u64 { p.missed }
 pub fn Sampler.peak_voices(p: Sampler) -> u64 { p.peak }
 
@@ -195,9 +231,11 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
                 let t = (v.phase - i.to_f64()).to_f32()
                 let left = pcm(a)
                 let right = pcm(a >> 32)
-                stereo[at] += gain * (left + (pcm(b) - left) * t)
-                stereo[at + 1] += gain * (right + (pcm(b >> 32) - right) * t)
-            } else { missed += 1 }
+                v.last.left = gain * (left + (pcm(b) - left) * t)
+                v.last.right = gain * (right + (pcm(b >> 32) - right) * t)
+                stereo[at] += v.last.left
+                stereo[at+1] += v.last.right
+            } else { v.last = PairOfSamples {}; missed += 1 }
             v.phase += v.step
             at += 2
         }
@@ -241,11 +279,15 @@ priv fn Sampler.fire(mut p: Sampler, cause: Cause, key: u8, velocity: u8, elapse
         if !z.accepts(cause, key, velocity, draw) { continue }
         if z.sequence > 1 && p.strikes[key.to_u64()] % z.sequence + 1 != z.position { continue }
         if z.group != 0 {
-            for voice in mut p.voices {
-                if voice is .Some(v) && v.order <= before && p.zones[v.zone].off_by == z.group { voice = .None }
+            for j in 0..p.voices.len() {
+                if p.voices[j] is .Some(v) && v.order <= before && p.zones[v.zone].off_by == z.group {
+                    p.fades[j].cut(v, p.fade_length)
+                    p.voices[j] = .None
+                }
             }
         }
         let slot = p.slot()
+        if p.voices[slot] is .Some(old) { p.fades[slot].cut(old, p.fade_length) }
         let pitch = if cause is .Controller(_) { z.root } else { key }
         let level = if z.velocity_track < 0.0 { 127 - velocity } else { velocity }
         let scale = if z.velocity_track == 0.0 { 1.0 } else { std.f64.pow(level.to_f64() / 127.0, z.velocity_track.abs() / 50.0) }
@@ -265,7 +307,7 @@ priv fn Sampler.damp(mut p: Sampler, key: u8, strike: Strike) {
         if voice is .Some(v) && v.key == key && v.release == std.u64.MAX && p.zones[v.zone].trigger is .Attack {
             let next = v
             next.release = p.zones[v.zone].release
-            voice = .Some(next)
+            voice = if next.release == 0 { .None } else { .Some(next) }
         }
     }
     p.fire(.Lift, key, strike.velocity, p.frame - strike.start)
@@ -305,6 +347,7 @@ impl Instrument<Stream> for Sampler {
         p.frame += stereo.len() / 2
         let active: u64 = 0
         for i in 0..p.voices.len() {
+            if p.fades[i].remaining > 0 { p.fades[i].add(p.fade_length, mut stereo) }
             let .Some(voice) = p.voices[i] else { continue }
             active += 1
             let v = voice
