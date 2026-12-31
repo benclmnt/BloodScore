@@ -244,6 +244,7 @@ def run(score, steps, audit, seconds=SECONDS):
         found = [x for x in found if not x.startswith('audit: save: score')]
     # A cut that a measure repeat doesn't survive is refused on purpose.
     found = [x for x in found if 'a measure repeat needs its entire group' not in x]
+    found += sorted(set(re.findall(r'^no such step now: .*', p.stderr, re.M)))
     return '\n'.join(found) or None
 
 

@@ -27,7 +27,7 @@ def run(scores, home):
                             timeout=120, capture_output=True, text=True)
     if result.returncode:
         raise ValueError(f"exit {result.returncode}: {result.stderr[:500]}")
-    faults = [line for line in result.stderr.splitlines() if line.startswith("audit:")]
+    faults = [line for line in result.stderr.splitlines() if line.startswith(("audit:", "no such step now:"))]
     if faults:
         raise ValueError("\n".join(faults))
     # Missing tabs or ineffective steps must not count as a clean audit.
