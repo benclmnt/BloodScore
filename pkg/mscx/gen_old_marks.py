@@ -42,6 +42,8 @@ out += ['        _ => .Undefined,', '    }', '}']
 html = (Path(sys.argv[1]) / 'infrastructure/htmlparser.cpp').read_text()
 symbols = re.findall(r'replaceSym\(text, 0x\w+ /\*(0x\w+)\*/,\s*"([^"]+)"\)', html)
 assert len(symbols) == 14
+# The signs of markers, which MuseScore 4 leaves out.
+symbols += [('0xe177', '<sym>segno</sym>'), ('0xe178', '<sym>coda</sym>'), ('0xe179', '<sym>codaSquare</sym>')]
 out += ['', f'priv const OLD_HTML_SYMBOLS: [(str, str); {len(symbols)}] = [']
 out += [f'    ("{chr(int(code, 16))}", "{text}"), // {code}' for code, text in symbols]
 out += [']']
