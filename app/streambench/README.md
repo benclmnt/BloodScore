@@ -59,3 +59,17 @@ Each part gets independent keys and pedals. An absent map selects MS Basic and p
 ```sh
 python3 pkg/synth/gen_library.py "$REFERENCE/src/share/instruments/instruments.xml" "$vsco" "$salamander"
 ```
+
+## Interpolation
+
+Run `out/streambench sweep` on a release build. Each rate uses 44 tones from 0.01 to 0.44 cycles per input frame, each lasting 16000 output frames. Project away the fundamental and measure the remaining power relative to the fundamental. This measures interpolation images within the tested band. It does not test rejection of input above the output Nyquist frequency. Time the mono array loop separately from generating and checking the sinusoids.
+
+On one arm64 Mac the median over eleven runs was as follows.
+
+| Method | 44.1 to 48 kHz, dB | ns/frame | Step 1.125, dB | ns/frame |
+|---|---:|---:|---:|---:|
+| Linear | -15.12 | 1.23 | -14.87 | 1.44 |
+| Cubic Hermite | -16.15 | 2.27 | -16.15 | 2.45 |
+| Four-point Lagrange | -17.96 | 2.47 | -17.80 | 3.03 |
+
+The sampler uses Lagrange. An integral phase still reads one sample. Each page includes the previous frame and two following frames. On a loop, the four taps follow the played order across the seam. Full callback cost includes stereo, envelopes, page management and the rest of the mix.

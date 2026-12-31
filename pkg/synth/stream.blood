@@ -4,6 +4,8 @@ namespace ms_synth
 // Two consumers of the same instrument description: the disk reader
 // publishes PCM, while the render thread owns every voice and its clock.
 const PAGE: u64 = 4096
+// One frame of history and two of lookahead for a four-point kernel.
+const GUARD: u64 = 3
 // A burst of both pages for 64 organ voices took up to 263 ms
 // with F_NOCACHE. Four pages cover 341 ms at 48 kHz at native pitch.
 pub const ATTACK_FRAMES: u64 = 4 * PAGE
@@ -12,7 +14,7 @@ pub const ATTACK_FRAMES: u64 = 4 * PAGE
 // resident window at the return point so even a jump across many disk
 // pages can start immediately, with time to request its next two pages.
 @derive(Copy)
-struct Cycle { start: u64, end: u64, sustain: bool, window: u64 }
+struct Cycle { previous: u64, start: u64, end: u64, sustain: bool, window: u64 }
 
 struct ResidentPcm { base: u64, pcm: Vec<u64> }
 
@@ -41,15 +43,15 @@ pub struct Stream {
 }
 
 pub fn Stream.buffer_bytes(s: Stream) -> u64 {
-    let n = s.pages.len() * (PAGE + 1)
+    let n = s.pages.len() * (PAGE + GUARD)
     for rec in s.recordings { for w in rec.windows { n += w.pcm.len() } }
     8 * n
 }
 
 fn Stream.reserve(mut s: Stream, voices: u64) {
     for _ in 0..(voices * 2) {
-        let pcm: Vec<SampleWord> = Vec.with_capacity(PAGE + 1)
-        for _ in 0..=PAGE { pcm.push(SampleWord { bits: std.sync.Atomic.new(0u64) }) }
+        let pcm: Vec<SampleWord> = Vec.with_capacity(PAGE + GUARD)
+        for _ in 0..(PAGE + GUARD) { pcm.push(SampleWord { bits: std.sync.Atomic.new(0u64) }) }
         s.pages.push(StreamPage { request: std.sync.Atomic.new(0u64), ready: std.sync.Atomic.new(0u64), pcm: move pcm })
     }
 }
@@ -106,6 +108,7 @@ priv struct Playing {
     order: u64
     last: PairOfSamples = PairOfSamples {}
     age: u64 = 0
+    wrapped: bool = false
     phase: f64 = 0.0
     step: f64
     gain: f32
@@ -182,18 +185,25 @@ priv fn Sampler.slot(p: Sampler) -> u64 {
 
 priv fn pcm(x: u64) -> f32 { std.f32.from_bits((x & 0xffffffff).to_u32()) }
 
+priv fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let v = b + (c-b)*t
+    v - t*(1.0-t)*((a-2.0*b+c)*(2.0-t)+(b-2.0*c+d)*(1.0+t))/6.0
+}
+
 priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut stereo: [f32], mut missed: u64) -> bool {
     let .Some(rec) = s.recordings.get_view(z.wave) else { assert false; return false }
     let at: u64 = 0
     let wrap = false
     let stop = rec.frames
+    let previous: u64 = 0
     let start: u64 = 0
     let index: u64 = 0
     if z.cycle is .Some(c) {
         index = c.window
+        previous = c.previous
+        start = c.start
         if !c.sustain || v.release == std.u64.MAX {
             wrap = true
-            start = c.start
             stop = c.end
         }
     }
@@ -203,7 +213,7 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
         let pos = v.phase.to_u64()
         let selected = if pos >= restart.base { index } else { 0u64 }
         let .Some(w) = rec.windows.get_view(selected) else { assert false; return false }
-        let until = w.base + w.pcm.len() - 1
+        let until = w.base + w.pcm.len() - GUARD
         let head = pos < until
         let number = if head { (until + PAGE - 1) / PAGE } else { pos / PAGE }
         let page = slot * 2 + number % 2
@@ -224,15 +234,23 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
                 if v.release == std.u64.MAX { v.age += 1 }
             }
             if head || ready {
-                let j = i % PAGE
-                let a = if head { w.pcm[i - w.base] } else { current.load(j) }
-                let b = if wrap && i + 1 == stop { restart.pcm[start - restart.base] }
-                    else if head { w.pcm[i - w.base + 1] } else { current.load(j+1) }
+                let j = if head { i - w.base } else { i % PAGE }
                 let t = (v.phase - i.to_f64()).to_f32()
-                let left = pcm(a)
-                let right = pcm(a >> 32)
-                v.last.left = gain * (left + (pcm(b) - left) * t)
-                v.last.right = gain * (right + (pcm(b >> 32) - right) * t)
+                let b = if head { w.pcm[j+1] } else { current.load(j+1) }
+                let left = pcm(b)
+                let right = pcm(b >> 32)
+                if t != 0.0 {
+                    let a = if v.wrapped && i == start { previous }
+                        else if head { w.pcm[j] } else { current.load(j) }
+                    let c = if wrap && i+1 == stop { restart.pcm[start-restart.base+1] }
+                        else if head { w.pcm[j+2] } else { current.load(j+2) }
+                    let d = if wrap && i+2 >= stop { restart.pcm[start-restart.base+1+(i+2-stop)%(stop-start)] }
+                        else if head { w.pcm[j+3] } else { current.load(j+3) }
+                    left = curve(pcm(a), left, pcm(c), pcm(d), t)
+                    right = curve(pcm(a >> 32), right, pcm(c >> 32), pcm(d >> 32), t)
+                }
+                v.last.left = gain * left
+                v.last.right = gain * right
                 stereo[at] += v.last.left
                 stereo[at+1] += v.last.right
             } else { v.last = PairOfSamples {}; missed += 1 }
@@ -240,6 +258,7 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
             at += 2
         }
         if wrap && v.phase >= stop.to_f64() {
+            v.wrapped = true
             let span = (stop - start).to_f64()
             let extra = v.phase - stop.to_f64()
             v.phase = start.to_f64() + (extra - (extra / span).floor() * span)
