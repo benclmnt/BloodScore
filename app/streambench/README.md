@@ -54,7 +54,9 @@ Set `VSCO_ORGAN` to the same directory used for the disk test to exercise a 16-s
 
 Use `bscore score.mscz -o mix.wav --sfz /path/to/samples` to select sounds by score instrument. Put extracted SFZ maps and their recordings in this folder or one directory below it. For example, keep the original Salamander directory and the [VSCO CE SFZ edition](https://github.com/sgossner/VSCO-2-CE/tree/SFZ) side by side. Preserve the sample paths relative to each map. A file argument still plays the whole score on one keyboard.
 
-Each part gets independent keys and pedals. An absent map selects MS Basic and prints the part and instrument. An installed map with an unsupported opcode or an unreadable recording stops the export. Keep the original library names. Regenerate the table with the following command.
+Each part gets independent keys and pedals. If a library map is missing or has no attack sample for a note, the export uses MS Basic for that instrument throughout the part. The warning names the part and instrument and gives the first uncovered key and velocity when available. If MS Basic is unavailable, export stops before replacing the WAV. An explicit SFZ file stays selected even when the exporter warns about an uncovered note, so you can render a sparse map such as a release layer on its own.
+
+An installed map with an unsupported opcode or an unreadable recording stops the export. Keep the original library names. Regenerate the table with the following command.
 
 ```sh
 python3 pkg/synth/gen_library.py "$REFERENCE/src/share/instruments/instruments.xml" "$vsco" "$salamander"
@@ -82,7 +84,7 @@ Pages include seven previous frames and eight following frames. The kernel follo
 
 ## Studio
 
-In Preferences, open Folders and choose an **SFZ library (experimental)** folder. It starts off. Reset the folder to return to SoundFonts. The next score playback loads matching maps on the playback task. Missing or unreadable instruments keep the SoundFont, with a diagnostic on stderr. The score and its saved mixer settings remain unchanged. The metronome, individual key previews and external MIDI keep their existing paths.
+In Preferences, open Folders and choose an **SFZ library (experimental)** folder. It starts off. Reset the folder to return to SoundFonts. The next score playback loads matching maps on the playback task. If a map is missing, unreadable or lacks an attack sample for a note, the affected playback lane keeps its SoundFont and Studio prints a diagnostic on stderr. The score and its saved mixer settings remain unchanged. The metronome, individual key previews and external MIDI keep their existing paths.
 
 On macOS a sampled plan requests a 128-frame device period at 48 kHz. One block passes through Studio's stereo ring at a time. The producer sleeps until a callback has consumed that block. The audio device must accept this period. The disk reader has its own task and hands over pages in the same way as the standalone test.
 
