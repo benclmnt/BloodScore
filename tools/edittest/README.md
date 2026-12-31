@@ -560,8 +560,11 @@ visiting two notes in one chain moves that chain twice.
 A different voice or a cross-staff note can need a new automatic sign
 when an edit changes the key or an earlier note. The tester compares
 the accidental drawn on each unchanged notehead before and after the
-edit. Both drawings must agree with the stored signs. A linked, custom
-or microtonal sign cannot explain a difference this way.
+edit. Both drawings must agree with the stored signs, with one exception.
+A linked standard staff can already show a flat its TAB source never
+stored. The edit can store that sign once if the same head still shows
+it. Losing a stored sign still fails, even when layout supplies it.
+Linked, custom and microtonal signs stay protected.
 
 `case proof-transpose FORMAT WIND FIFTHS` builds a one-bar import. Use
 `mid` or `musicxml` with `trumpet`, `clarinet`, `horn` or `sax`. The
