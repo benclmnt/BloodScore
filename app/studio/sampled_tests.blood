@@ -24,6 +24,8 @@ test "the Studio sampler delivers the offline mix through a one-block output que
             for key in 60u8..124 {
                 b.plan.cues.push(Cue { at: 0, kind: .Attack, lane: 0, key, velocity: 127 })
             }
+            let patches: std.sync.Channel<Fallback> = std.sync.Channel.new(0)
+            defer std.sync.Channel.release(move patches)
             let attacks: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
             defer attacks.close_drain { move a => a.discard() }
             let tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>> = std.sync.Channel.new(0)
@@ -33,7 +35,8 @@ test "the Studio sampler delivers the offline mix through a one-block output que
             let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
             defer pages.drain_with { move p => p.release() }
             b.sampled = Sampled.new(b.plan.templates.len())
-            load_sections(root, b.plan.sample_jobs(0), 0, rate, attacks, tails, ready, done)
+            let default_bank = ms_synth.load(ms_synth.fixture(false, 0, [], 73))?
+            load_sections(default_bank, patches, root, b.plan.sample_jobs(0), 0, rate, attacks, tails, ready, done)
             b.sampled.collect(attacks, mut pages)
             assert pages.len() == 1
             let ring = ms_synth.Pages.new(ms_synth.ENSEMBLE_VOICES)
@@ -91,9 +94,11 @@ test "Studio leaves only the uncovered SFZ lane on its SoundFont" {
         }
         let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
         defer pages.drain_with { move p => p.release() }
-        let sampled = load_fixture(plan, mut pages)
-        assert !sampled.send(low) && sampled.send(good) && !sampled.send(soft)
-        assert sampled.strips == [1u64] && pages.len() == 1
+        let b = load_fixture(move plan, mut pages)?
+        assert !b.waiting(128) && b.installed.len() == 1
+        assert b.patches == [0u64, std.u64.MAX, 0]
+        assert !b.sampled.send(low) && b.sampled.send(good) && !b.sampled.send(soft)
+        assert b.sampled.strips == [1u64] && pages.len() == 1
     }
 }
 
@@ -119,6 +124,8 @@ test "Studio plays a mapped score and its fallback voices on the device" {
         let planned = std.sys.Clock.now()
         let jobs = plan.sample_jobs(start * 1000)
         b.sampled = Sampled.new(plan.templates.len())
+        let patches: std.sync.Channel<Fallback> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move patches)
         let attacks: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
         defer attacks.close_drain { move a => a.discard() }
         let tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>> = std.sync.Channel.new(0)
@@ -128,14 +135,16 @@ test "Studio plays a mapped score and its fallback voices on the device" {
         let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
         defer pages.drain_with { move p => p.release() }
         let ring = ms_synth.Pages.new(ms_synth.ENSEMBLE_VOICES)
-        let fonts = Fonts { basic: ms_synth.load(std.sys.Fs.read(basic)?)? }
+        let default_bank = ms_synth.load(std.sys.Fs.read(basic)?)?
+        let fonts = Fonts {}
         scope {
-            let loader = fork { load_sections(root, jobs, start * 1000, rate, attacks, tails, ready, done) }
+            let loader = fork { load_sections(default_bank, patches, root, jobs, start * 1000, rate, attacks, tails, ready, done) }
             let task = fork { stream_tails(ring, tails, done) }
             while !ready.load(.Acquire) { std.tasks.sleep(std.time.nanos(250000)) ?? break }
             b.sampled.collect(attacks, mut pages)
             let loaded = std.sys.Clock.now()
-            b.load(mut fonts, move plan)
+            b.load(default_bank, mut fonts, move plan)
+            b.collect_fallbacks(default_bank, mut fonts, patches)
             let prepared = std.sys.Clock.now()
             std.sys.Stdio.eprintln("open_ns=${opened-zero} plan_ns=${planned-opened} samples_and_bank_ns=${loaded-planned} font_ns=${prepared-loaded} jobs=${jobs.len()} initial_maps=${pages.len()}")
             for frames in [128u64, 256] {
@@ -153,6 +162,8 @@ test "Studio plays a mapped score and its fallback voices on the device" {
                         let i = at*frames*2
                         let end = i + frames*2
                         b.sampled.collect(attacks, mut pages)
+                        b.collect_fallbacks(default_bank, mut fonts, patches)
+                        assert !b.waiting(frames)
                         b.mix_stream(mut samples.items.slice_mut(i, end), pages, ring)
                         if !Speaker.write(samples[i..end], frames) { ok = false; break }
                         if first == 0 && samples[i..end].any({ v => v != 0.0 }) { first = std.sys.Clock.now() - zero }
@@ -183,18 +194,27 @@ test "Studio plays a mapped score and its fallback voices on the device" {
     }
 }
 
-priv fn load_fixture(plan: Plan, mut pages: Vec<std.sync.Shared<ms_synth.Stream>>) -> Sampled
-    needs { std.sys.Fs, std.sys.Stdio } {
+priv fn load_fixture(move plan: Plan, mut pages: Vec<std.sync.Shared<ms_synth.Stream>>) -> Band
+    needs { std.sys.Fs, std.sys.Stdio } fails { ms_synth.Error } {
+    let patches: std.sync.Channel<Fallback> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move patches)
     let attacks: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
     defer attacks.close_drain { move a => a.discard() }
     let tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>> = std.sync.Channel.new(0)
     defer tails.close_drain { move p => p.release() }
     let ready = std.sync.Atomic.new(false)
     let done = std.sync.Atomic.new(false)
-    let sampled = Sampled.new(plan.templates.len())
-    load_sections(plan.library, plan.sample_jobs(0), 0, 44100, attacks, tails, ready, done)
-    sampled.collect(attacks, mut pages)
-    move sampled
+    let b = Band.new(44100)
+    b.sampled = Sampled.new(plan.templates.len())
+    let default_bank = ms_synth.load(ms_synth.fixture(false, 0, [], 73))?
+    load_sections(default_bank, patches, plan.library, plan.sample_jobs(0), 0, 44100, attacks, tails, ready, done)
+    let fonts = Fonts {}
+    b.load(default_bank, mut fonts, move plan)
+    b.rolling = true
+    assert b.waiting(128) && b.installed.len() == 0
+    b.sampled.collect(attacks, mut pages)
+    b.collect_fallbacks(default_bank, mut fonts, patches)
+    move b
 }
 
 priv fn short_tone(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -233,7 +253,8 @@ test "Studio SFZ damps a quarter tone independently of the natural under the ped
         }
         let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
         defer pages.drain_with { move p => p.release() }
-        let sampled = load_fixture(plan, mut pages)
+        let b = load_fixture(move plan, mut pages)?
+        let sampled = move b.sampled
         let ring = ms_synth.Pages.new(ms_synth.ENSEMBLE_VOICES)
         for c in [plain, up, down, lift] { assert sampled.send(c) }
         let stereo = [0.0f32; 32]

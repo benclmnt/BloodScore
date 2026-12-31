@@ -458,7 +458,7 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
 fn Band.mix_stream(mut b: Band, mut stereo: [f32], pages: [std.sync.Shared<ms_synth.Stream>], ring: ms_synth.Pages) {
     b.mix_dry_stream(mut stereo, pages, ring)
     ms_synth.reverberate(mut b.room, mut stereo)
-    if b.rolling && !b.sampled.players.is_empty() {
+    if b.rolling && !b.plan.library.is_empty() {
         for x in mut stereo { x *= ms_synth.ORCHESTRA_GAIN }
     }
     b.ringing = false
@@ -615,16 +615,16 @@ priv fn Band.attack(mut b: Band, patch: u64, strike: ms_midi.Strike, out: Option
 
 /// The patch of an instrument, decoded the first time: the sound chosen for it, or its own bank and program if there is
 /// none, or its SoundFont is gone.
-fn Band.patch(mut b: Band, mut fonts: Fonts, own: (u16, u16), voice: Option<ms_synth.SoundChoice>) -> u64 needs { std.sys.Fs } {
+fn Band.patch(mut b: Band, default_bank: ms_synth.Bank, mut fonts: Fonts, own: (u16, u16), voice: Option<ms_synth.SoundChoice>) -> u64 needs { std.sys.Fs } {
     let slot = ms_synth.SoundSlot {}
     if voice is .Some(v) {
         slot = v.install(fonts.folder(), mut fonts.index, mut fonts.others)
     }
     let font = slot.font
     let sound = slot.preset ?? own
-    let key = (font << 32) | (sound.0.to_u64() << 16) | sound.1.to_u64()
+    let key = patch_key(font, sound)
     if b.installed.lookup(key) is .Some(p) { return p }
-    let bank: view ms_synth.Bank = fonts.bank(font)
+    let bank: view ms_synth.Bank = if font == 0 { default_bank } else { fonts.others[font-1].1 }
     // Silent if even what stands in for it isn't there.
     let at = try { b.player.install(bank.prepare(bank.nearest(sound.0, sound.1)?)?) } catch { _ => std.u64.MAX }
     b.installed.insert(key, at)
@@ -632,41 +632,50 @@ fn Band.patch(mut b: Band, mut fonts: Fonts, own: (u16, u16), voice: Option<ms_s
 }
 
 /// Looks for the sounds that are chosen in another folder. What was found in the last one is forgotten.
-fn Band.move_fonts(mut b: Band, mut fonts: Fonts, move dir: str) needs { std.sys.Fs } {
+fn Band.move_fonts(mut b: Band, default_bank: ms_synth.Bank, mut fonts: Fonts, move dir: str) needs { std.sys.Fs } {
     b.rest()
     fonts.dir = dir
     fonts.index = ms_synth.FontIndex.new()
     fonts.others.clear()
     b.installed.clear()
     b.player.uninstall()
-    b.voice_lanes(mut fonts)
+    b.voice_lanes(default_bank, mut fonts)
+    b.prepare_clicks(default_bank, mut fonts, b.count.wait > 0)
 }
 
 /// Takes a new score's plan and decodes the instruments it adds.
-fn Band.load(mut b: Band, mut fonts: Fonts, move plan: Plan) needs { std.sys.Fs } {
+fn Band.load(mut b: Band, default_bank: ms_synth.Bank, mut fonts: Fonts, move plan: Plan) needs { std.sys.Fs } {
     b.rest()
     b.plan = plan
-    b.voice_lanes(mut fonts)
+    b.voice_lanes(default_bank, mut fonts)
     b.seek(0.0)
 }
 
 /// Gives each lane the sound of its strip.
-priv fn Band.voice_lanes(mut b: Band, mut fonts: Fonts) needs { std.sys.Fs } {
+priv fn Band.voice_lanes(mut b: Band, default_bank: ms_synth.Bank, mut fonts: Fonts) needs { std.sys.Fs } {
     b.patches.clear()
-    let wanted = Vec.filled(b.plan.templates.len(), false)
-    for c in b.plan.cues {
-        if c.kind is .Attack && c.lane.to_u64() < wanted.len() { wanted[c.lane.to_u64()] = true }
-    }
     for i in 0..b.plan.lanes.len() {
-        if i < b.sampled.lanes.len() && (!wanted[i] || b.sampled.lanes[i].is_some()) {
+        // Pending lanes and silent setup-only lanes need no preset.
+        // Prepare clicks separately when the mixer or count-in asks.
+        if !b.sampled.lanes.is_empty() && (i >= b.sampled.lanes.len() || !(b.sampled.lanes[i] is .SoundFont)) {
             b.patches.push(std.u64.MAX)
             continue
         }
         let lane = b.plan.lanes[i]
         let voice: Option<ms_synth.SoundChoice> = if lane.strip < b.voices.len() { b.voices[lane.strip].clone() } else { .None }
-        let at = b.patch(mut fonts, (lane.bank, lane.program), voice)
+        let at = b.patch(default_bank, mut fonts, (lane.bank, lane.program), voice)
         b.patches.push(at)
     }
+}
+
+priv fn Band.prepare_clicks(mut b: Band, default_bank: ms_synth.Bank, mut fonts: Fonts, count: bool) needs { std.sys.Fs } {
+    if b.sampled.lanes.is_empty() || b.plan.lanes.len() != b.sampled.lanes.len()+2 { return }
+    let click = b.sampled.lanes.len()
+    let strip = b.plan.lanes[click].strip
+    if !count && (strip >= b.levels.len() || b.levels[strip] == (0.0, 0.0)) { return }
+    let kit = b.patch(default_bank, mut fonts, (DRUM_BANK, 0), .None)
+    b.patches[click] = kit
+    b.patches[click+1] = kit
 }
 
 /// Runs until told to quit. The sound bank is read when the first score is played.
@@ -674,7 +683,8 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
     let dir: str = ""
     let wire = Wire {}
     let .Some(first) = first_sound(inbox, mut dir, mut wire) else { return }
-    let fonts = Fonts { basic: try { ms_synth.load(std.sys.Fs.read(bank_path)?)? } catch { _ => return }, dir: move dir, usual: fonts_dir.clone() }
+    let default_bank = try { ms_synth.load(std.sys.Fs.read(bank_path)?)? } catch { _ => return }
+    let fonts = Fonts { dir: move dir, usual: fonts_dir.clone() }
     let rate = SoundHost.open()
     if rate == 0 { return }
     defer SoundHost.close()
@@ -692,6 +702,8 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
             jobs = plan.sample_jobs(start)
             b.sampled = Sampled.new(plan.templates.len())
         }
+        let patches: std.sync.Channel<Fallback> = std.sync.Channel.new(0)
+        defer std.sync.Channel.release(move patches)
         let attacks: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
         defer attacks.close_drain { move a => a.discard() }
         let tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>> = std.sync.Channel.new(0)
@@ -700,12 +712,12 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
         let done = std.sync.Atomic.new(false)
         let ring = ms_synth.Pages.new(if jobs.is_empty() { 0 } else { ms_synth.ENSEMBLE_VOICES })
         if jobs.is_empty() {
-            provide { Speaker.Native(1) } { pending = b.play_all(inbox, move sound, mut fonts, attacks, ready, ring, CHUNK, QUEUE) }
+            provide { Speaker.Native(1) } { pending = b.play_all(inbox, move sound, default_bank, mut fonts, patches, attacks, ready, ring, CHUNK, QUEUE) }
         } else {
             scope {
-                let loader = fork { load_sections(root, jobs, start, rate, attacks, tails, ready, done) }
+                let loader = fork { load_sections(default_bank, patches, root, jobs, start, rate, attacks, tails, ready, done) }
                 let reader = fork { stream_tails(ring, tails, done) }
-                provide { Speaker.Native(128) } { pending = b.play_all(inbox, move sound, mut fonts, attacks, ready, ring, 128, 128) }
+                provide { Speaker.Native(128) } { pending = b.play_all(inbox, move sound, default_bank, mut fonts, patches, attacks, ready, ring, 128, 128) }
                 done.store(true, .Release)
                 loader.join_ok()
                 if !reader.join_ok() { std.sys.Stdio.eprintln("Could not read the remaining SFZ samples.") }
@@ -727,15 +739,16 @@ fn first_sound(inbox: std.sync.Channel<Sound>, mut dir: str, mut wire: Wire) -> 
     }
 }
 
-priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: Sound, mut fonts: Fonts, attacks: std.sync.Channel<Arrival>, ready: std.sync.Atomic<bool>, ring: ms_synth.Pages, block: u64, queue: u64) -> Option<Sound> needs { Speaker, std.sys.Fs, std.tasks.Tasks } {
+priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: Sound, default_bank: ms_synth.Bank, mut fonts: Fonts, patches: std.sync.Channel<Fallback>, attacks: std.sync.Channel<Arrival>, ready: std.sync.Atomic<bool>, ring: ms_synth.Pages, block: u64, queue: u64) -> Option<Sound> needs { Speaker, std.sys.Fs, std.tasks.Tasks } {
     let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
     defer pages.drain_with { move p => p.release() }
     let playing = false
     let turn: u64 = 0
     while !ready.load(.Acquire) { std.tasks.sleep(std.time.nanos(250000)) ?? return .None }
     b.sampled.collect(attacks, mut pages)
-    b.take(move first, mut fonts, mut playing, mut turn)
+    b.take(move first, default_bank, mut fonts, mut playing, mut turn)
     if b.quit { return .None }
+    b.collect_fallbacks(default_bank, mut fonts, patches)
     let chunk: Vec<f32> = Vec.filled(block * 2, 0.0)
     loop {
         if playing && b.over() {
@@ -748,18 +761,22 @@ priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: S
         if !playing {
             let sound = inbox.recv() catch { std.sync.ChannelClosed { .. } => return .None }
             if sound is .Load { .. } { b.stop(turn); return .Some(move sound) }
-            b.take(move sound, mut fonts, mut playing, mut turn)
+            b.take(move sound, default_bank, mut fonts, mut playing, mut turn)
             if b.quit { return .None }
             continue
         }
         let got: Option<Sound> = Result.ok(inbox.try_recv())
         if move got is .Some(sound) {
             if sound is .Load { .. } { b.stop(turn); return .Some(move sound) }
-            b.take(move sound, mut fonts, mut playing, mut turn)
+            b.take(move sound, default_bank, mut fonts, mut playing, mut turn)
             if b.quit { return .None }
             continue
         }
-        if !b.sampled.lanes.is_empty() { b.sampled.collect(attacks, mut pages) }
+        if !b.sampled.lanes.is_empty() {
+            b.sampled.collect(attacks, mut pages)
+            b.collect_fallbacks(default_bank, mut fonts, patches)
+            if b.waiting(block) { b.sampled.late += 1; std.tasks.sleep(std.time.nanos(250000)) ?? return .None; continue }
+        }
         b.mix_stream(mut chunk, pages, ring)
         b.send_out()
         if !Speaker.write(chunk, if b.rolling { queue } else { std.num.min(queue, SHORT_QUEUE) }) {
@@ -787,16 +804,17 @@ fn Band.stop(mut b: Band, turn: u64) needs { Speaker } {
     b.send_out()
 }
 
-fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool, mut turn: u64) needs { Speaker, std.sys.Fs } {
+fn Band.take(mut b: Band, move sound: Sound, default_bank: ms_synth.Bank, mut fonts: Fonts, mut playing: bool, mut turn: u64) needs { Speaker, std.sys.Fs } {
     match move sound {
         .Load { plan } => {
             b.stop(turn)
-            b.load(mut fonts, move plan)
+            b.load(default_bank, mut fonts, move plan)
             playing = false
         }
         .Play { from, turn: t, span, count } => {
             turn = t
             b.span = span
+            b.prepare_clicks(default_bank, mut fonts, count.wait > 0)
             b.count = count
             b.clicked = 0
             b.counted = 0
@@ -814,13 +832,13 @@ fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool
         .Strike { strike, voice, level, ms, out } => {
             if b.rolling && playing { return }
             b.rolling = false
-            let patch = b.patch(mut fonts, (strike.patch.bank, strike.patch.program), voice)
+            let patch = b.patch(default_bank, mut fonts, (strike.patch.bank, strike.patch.program), voice)
             if !playing { b.cut(turn, true) }
             b.strike(patch, strike, level, ms, out)
             playing = true
         }
         .Hold { strike, voice, level, out } => {
-            let patch = b.patch(mut fonts, (strike.patch.bank, strike.patch.program), voice)
+            let patch = b.patch(default_bank, mut fonts, (strike.patch.bank, strike.patch.program), voice)
             if !playing { b.cut(turn, true) }
             b.press(patch, strike, level, out)
             playing = true
@@ -829,7 +847,7 @@ fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool
         .Click(beat) => {
             if b.rolling && playing { return }
             b.rolling = false
-            let patch = b.patch(mut fonts, (DRUM_BANK, 0), .None)
+            let patch = b.patch(default_bank, mut fonts, (DRUM_BANK, 0), .None)
             if !playing { b.cut(turn, true) }
             b.click(patch, beat)
             playing = true
@@ -837,15 +855,17 @@ fn Band.take(mut b: Band, move sound: Sound, mut fonts: Fonts, mut playing: bool
         .Levels { levels, sends } => {
             b.sends = sends
             b.set_levels(move levels)
+            if b.rolling { b.prepare_clicks(default_bank, mut fonts, false) }
         }
         .Wire { on, full } => b.wire.set(on, full)
         .Voices { voices } => {
             // Refresh discovery with the mixer choices, not on each strike.
             fonts.index = ms_synth.FontIndex.new()
             b.voices = voices
-            b.voice_lanes(mut fonts)
+            b.voice_lanes(default_bank, mut fonts)
+            b.prepare_clicks(default_bank, mut fonts, b.count.wait > 0)
         }
-        .Fonts { dir } => b.move_fonts(mut fonts, move dir)
+        .Fonts { dir } => b.move_fonts(default_bank, mut fonts, move dir)
         .Quit => {
             b.stop(turn)
             b.quit = true
@@ -1005,8 +1025,9 @@ test "a score sounds as loud as its export" {
                 let (file, _) = bank.play_score(score, ms_synth.AudioOptions { rate: 48000 })?
                 let (plan, _) = plan_of(score, true)?
                 let b = Band.new(48000)
-                let fonts = Fonts { basic: move bank }
-                b.load(mut fonts, move plan)
+                let default_bank = move bank
+                let fonts = Fonts {}
+                b.load(default_bank, mut fonts, move plan)
                 b.rolling = true
                 let strips = strips_of(score)
                 b.levels = [if x.kind is .Instrument | .Symbols { (1.0f32, 1.0f32) } else { (0.0f32, 0.0f32) } for x in strips]
@@ -1041,8 +1062,9 @@ test "a score mixes faster than it plays" {
                 let bank = ms_synth.load(std.sys.Fs.read(bank_path)?)?
                 let t3 = std.perf.now_ns()
                 let b = Band.new(48000)
-                let fonts = Fonts { basic: move bank }
-                b.load(mut fonts, move plan)
+                let default_bank = move bank
+                let fonts = Fonts {}
+                b.load(default_bank, mut fonts, move plan)
                 b.rolling = true
                 let t4 = std.perf.now_ns()
                 let chunk: Vec<f32> = Vec.filled(CHUNK * 2, 0.0)

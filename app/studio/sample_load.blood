@@ -7,6 +7,8 @@ struct SampleJob {
     lane: u64
     at: u64
     id: str
+    bank: u16
+    program: u16
     events: Vec<ms_synth.NoteEvent> = []
     strip: u64
 }
@@ -18,9 +20,8 @@ fn Plan.sample_jobs(p: Plan, start: u64) -> Vec<SampleJob> {
         for c in p.cues {
             let i = c.lane.to_u64()
             if !(c.kind is .Attack) || i >= seen.len() || seen[i].is_some() || (c.at + EARLY < start) != before { continue }
-            if p.templates[i].is_empty() { continue }
             seen[i] = .Some(jobs.len())
-            jobs.push(SampleJob { lane: i, at: if before { std.u64.MAX } else { c.at }, id: p.templates[i].clone(), strip: p.lanes[i].strip })
+            jobs.push(SampleJob { lane: i, at: if before { std.u64.MAX } else { c.at }, id: p.templates[i].clone(), bank: p.lanes[i].bank, program: p.lanes[i].program, strip: p.lanes[i].strip })
         }
     }
     for c in p.cues {
@@ -55,18 +56,19 @@ fn Arrival.discard(move a: Arrival) {
 
 // A single loader owns the filesystem work. It publishes a recording to
 // the disk reader before making its player available to the producer.
-fn load_sections(root: str, jobs: [SampleJob], start: u64, rate: u32,
+fn load_sections(default_bank: ms_synth.Bank, patches: std.sync.Channel<Fallback>, root: str, jobs: [SampleJob], start: u64, rate: u32,
     attacks: std.sync.Channel<Arrival>, tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>>,
     ready: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Stdio } {
     defer ready.store(true, .Release)
-    let lib = ms_synth.Library.open(root) ?? {
+    let lib: Option<ms_synth.Library> = try { ms_synth.Library.open(root)? }
+    if lib.is_none() {
         std.sys.Stdio.eprintln("Cannot open $root. Playing the score with SoundFonts.")
-        return
     }
+    let decoded: Vec<u64> = []
     for j in jobs {
         if done.load(.Acquire) { break }
         if j.at > start + 500000 { ready.store(true, .Release) }
-        let pair = open_samples(lib, j.id, rate, j.events)
+        let pair: Option<(ms_synth.Sampler, ms_synth.Stream)> = if !j.id.is_empty() && lib is .Some(folder) { open_samples(folder, j.id, rate, j.events) } else { .None }
         if move pair is .Some((player, source)) {
             let shared = std.sync.Shared.new(move source)
             let read = shared.share()
@@ -87,7 +89,14 @@ fn load_sections(root: str, jobs: [SampleJob], start: u64, rate: u32,
                 break
             }
         } else {
-            std.sys.Stdio.eprintln("No playable SFZ for ${j.id}. Using the SoundFont.")
+            if !j.id.is_empty() { std.sys.Stdio.eprintln("No playable SFZ for ${j.id}. Using the SoundFont.") }
+            let key = patch_key(0, (j.bank, j.program))
+            let patch: Option<ms_synth.Patch> = .None
+            if !decoded.contains(key) {
+                patch = try { default_bank.prepare(default_bank.nearest(j.bank, j.program)?)? }
+                decoded.push(key)
+            }
+            let _ = patches.send(Fallback { lane: j.lane, key, patch: move patch })
         }
     }
 }
@@ -121,13 +130,57 @@ fn Sampled.collect(mut s: Sampled, attacks: std.sync.Channel<Arrival>, mut pages
         let next = attacks.try_recv()
         let .Ok(a) = move next else { break }
         let Arrival { lane, strip, player, source } = move a
-        // Never switch an instrument between a note-on and its release.
-        if s.started[lane] {
-            s.late += 1
-        } else { s.lanes[lane] = .Some(s.players.len()) }
+        s.lanes[lane] = .Recorded(s.players.len())
         player.join_pool(s.players.len())
         s.strips.push(strip)
         s.players.push(move player)
         pages.push_linear(move source)
     }
+}
+
+// One decode per preset. The producer installs the first copy, then
+// assigns the same patch index to any other lanes with that sound.
+struct Fallback {
+    lane: u64
+    key: u64
+    patch: Option<ms_synth.Patch>
+}
+
+fn patch_key(font: u64, sound: (u16, u16)) -> u64 {
+    (font << 32) | (sound.0.to_u64() << 16) | sound.1.to_u64()
+}
+
+fn Band.collect_fallbacks(mut b: Band, default_bank: ms_synth.Bank, mut fonts: Fonts, patches: std.sync.Channel<Fallback>) needs { std.sys.Fs } {
+    loop {
+        let next = patches.try_recv()
+        let .Ok(entry) = move next else { break }
+        let Fallback { lane, key, patch } = move entry
+        b.sampled.lanes[lane] = .SoundFont
+        if b.installed.lookup(key) is .Some(index) {
+            b.patches[lane] = index
+        } else if move patch is .Some(sound) {
+            let index = b.player.install(move sound)
+            b.installed.insert(key, index)
+            b.patches[lane] = index
+        }
+        let own = b.plan.lanes[lane]
+        if own.strip < b.voices.len() && b.voices[own.strip].is_some() {
+            let voice = b.voices[own.strip].clone()
+            let index = b.patch(default_bank, mut fonts, (own.bank, own.program), voice)
+            b.patches[lane] = index
+        }
+    }
+}
+
+// A seek can overtake a background job. Hold the producer before
+// advancing the transport past an attack whose instrument hasn't arrived.
+fn Band.waiting(b: Band, frames: u64) -> bool {
+    if !b.rolling { return false }
+    for i in b.next..b.plan.cues.len() {
+        let c = b.plan.cues[i]
+        if b.frame_of(c) >= b.frame + frames { break }
+        let lane = c.lane.to_u64()
+        if c.kind is .Attack && lane < b.sampled.lanes.len() && b.sampled.lanes[lane] is .Pending { return true }
+    }
+    false
 }
