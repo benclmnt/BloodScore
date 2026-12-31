@@ -43,3 +43,9 @@ app/bscore/bscore score.mscz -o piano.wav --sfz "$SALAMANDER_SFZ"
 ```
 
 This experimental WAV export uses the score's timed MIDI note velocities, gates and CC64 for one instrument shared by all parts. It bypasses the project mixer, SoundFonts and effects. It has 256 voice slots and the usual three-second export tail. Pitch bends, continuous expression and separate instruments per staff are outside this experiment. Unknown opcodes stop the export with their source locations. Without `--sfz`, playback and export use the normal sound settings.
+
+## Sustained samples
+
+The reader supports `loop_mode=loop_continuous`, `loop_mode=loop_sustain` and `loop_mode=no_loop`. Forward WAV `smpl` points or explicit `loop_start` and `loop_end` set the bounds. Both endpoints are included. Sustain loops leave the cycle when the key is released and the damper closes. Continuous loops wrap through the release envelope.
+
+Set `VSCO_ORGAN` to the same directory used for the disk test to exercise a 16-second hold with repeated sample comparisons. The test assigns explicit loop points to an unlooped recording to check frame delivery. These points are arbitrary and unsuitable for judging the musical quality of a seam.

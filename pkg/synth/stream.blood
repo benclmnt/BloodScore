@@ -8,13 +8,22 @@ const PAGE: u64 = 4096
 // with F_NOCACHE. Four pages cover 341 ms at 48 kHz at native pitch.
 pub const ATTACK_FRAMES: u64 = 4 * PAGE
 
+// Forward loops end just past the final frame internally. Keep a small
+// resident window at the return point so even a jump across many disk
+// pages can start immediately, with time to request its next two pages.
+@derive(Copy)
+struct Cycle { start: u64, end: u64, sustain: bool, window: u64 }
+
+struct ResidentPcm { base: u64, pcm: Vec<u32> }
+
 struct Recording {
     path: str
     offset: u64
     frames: u64
     rate: u32
     stride: u64
-    attack: Vec<u32> = []
+    embedded: Option<(u64,u64)> = .None
+    windows: Vec<ResidentPcm> = []
 }
 
 struct SampleWord { bits: std.sync.Atomic<u32> }
@@ -32,7 +41,7 @@ pub struct Stream {
 
 pub fn Stream.buffer_bytes(s: Stream) -> u64 {
     let n = s.pages.len() * (PAGE + 1)
-    for rec in s.recordings { n += rec.attack.len() }
+    for rec in s.recordings { for w in rec.windows { n += w.pcm.len() } }
     4 * n
 }
 
@@ -67,6 +76,7 @@ pub trait Instrument<S> {
 
 @derive(Copy)
 struct StreamZone {
+    cycle: Option<Cycle> = .None
     root: u8
     trigger: ms_sfz.Trigger
     velocity_track: f64
@@ -136,16 +146,33 @@ priv fn pcm(x: u32) -> f32 {
 priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut stereo: [f32], mut missed: u64) -> bool {
     let .Some(rec) = s.recordings.get_view(z.wave) else { assert false; return false }
     let at: u64 = 0
+    let wrap = false
+    let stop = rec.frames
+    let start: u64 = 0
+    let index: u64 = 0
+    if z.cycle is .Some(c) {
+        index = c.window
+        if !c.sustain || v.release == std.u64.MAX {
+            wrap = true
+            start = c.start
+            stop = c.end
+        }
+    }
+    let .Some(restart) = rec.windows.get_view(index) else { assert false; return false }
     while at < stereo.len() {
         if v.phase >= rec.frames.to_f64() || v.release == 0 { return false }
-        let number = std.num.max(ATTACK_FRAMES / PAGE, v.phase.to_u64() / PAGE)
+        let pos = v.phase.to_u64()
+        let selected = if pos >= restart.base { index } else { 0u64 }
+        let .Some(w) = rec.windows.get_view(selected) else { assert false; return false }
+        let until = w.base + w.pcm.len() - 1
+        let head = pos < until
+        let number = if head { (until + PAGE - 1) / PAGE } else { pos / PAGE }
         let page = slot * 2 + number % 2
-        let head = v.phase < ATTACK_FRAMES.to_f64()
         let .Some(current) = s.pages.get_view(page) else { assert false; return false }
         let .Some(next) = s.pages.get_view(page ^ 1) else { assert false; return false }
         let ready = number * PAGE < rec.frames && current.want(z.wave, number)
         if (number + 1) * PAGE < rec.frames { let _ = next.want(z.wave, number + 1) }
-        let end = std.num.min(rec.frames, if head { ATTACK_FRAMES } else { (number + 1) * PAGE }).to_f64()
+        let end = std.num.min(stop, if head { until } else { (number + 1) * PAGE }).to_f64()
         while at < stereo.len() && v.phase < end && v.release > 0 {
             let i = v.phase.to_u64()
             let gain = if v.release == std.u64.MAX { v.gain } else {
@@ -155,8 +182,9 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
             }
             if head || ready {
                 let j = i % PAGE
-                let a = if head { rec.attack[i] } else { current.load(j) }
-                let b = if head { rec.attack[i+1] } else { current.load(j+1) }
+                let a = if head { w.pcm[i - w.base] } else { current.load(j) }
+                let b = if wrap && i + 1 == stop { restart.pcm[start - restart.base] }
+                    else if head { w.pcm[i - w.base + 1] } else { current.load(j+1) }
                 let t = (v.phase - i.to_f64()).to_f32()
                 let left = pcm(a)
                 let right = pcm(a >> 16)
@@ -165,6 +193,11 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
             } else { missed += 1 }
             v.phase += v.step
             at += 2
+        }
+        if wrap && v.phase >= stop.to_f64() {
+            let span = (stop - start).to_f64()
+            let extra = v.phase - stop.to_f64()
+            v.phase = start.to_f64() + (extra - (extra / span).floor() * span)
         }
     }
     v.phase < rec.frames.to_f64() && v.release > 0

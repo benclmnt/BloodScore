@@ -31,6 +31,9 @@ priv fn recording(path: str, mut b: std.bytes.Bytes) -> Recording needs { std.sy
     if end > length { fail .Sample }
     let rate: u32 = 0
     let stride: u64 = 0
+    let offset: u64 = 0
+    let frames: u64 = 0
+    let embedded: Option<(u64,u64)> = .None
     let at: u64 = 12
     while at + 8 <= end {
         fetch(fd, at, 8, mut b)?
@@ -47,20 +50,57 @@ priv fn recording(path: str, mut b: std.bytes.Bytes) -> Recording needs { std.sy
                 || stride != channels.to_u64() * 2 || std.bytes.load_u16_le(b, 14) != 16 { fail .Sample }
         } else if std.bytes.eq(b.view_of()[0..4], "data") {
             if stride == 0 || n == 0 || n % stride != 0 { fail .Sample }
-            let frames = n / stride
-            let take = std.num.min(frames, ATTACK_FRAMES + 1)
-            fetch(fd, at, take * stride, mut b)?
-            let rec = Recording { path: path.clone(), offset: at, frames, rate, stride, attack: Vec.with_capacity(take + 1) }
-            for i in 0..take {
-                let sample = packed(rec, b, i)
-                rec.attack.push(sample)
+            if offset != 0 { fail .Sample }
+            offset = at
+            frames = n / stride
+        } else if std.bytes.eq(b.view_of()[0..4], "smpl") {
+            if n < 36 { fail .Sample }
+            fetch(fd, at, std.num.min(n, 60), mut b)?
+            let count = std.bytes.load_u32_le(b, 28)
+            if count > 0 {
+                if n < 60 || count != 1 || std.bytes.load_u32_le(b, 40) != 0
+                    || std.bytes.load_u32_le(b, 52) != 0 || std.bytes.load_u32_le(b, 56) != 0 { fail .Sample }
+                embedded = .Some((std.bytes.load_u32_le(b, 44).to_u64(), std.bytes.load_u32_le(b, 48).to_u64()))
             }
-            if frames <= ATTACK_FRAMES { rec.attack.push(0) }
-            return rec
         }
         at += n + n % 2
     }
-    fail .Sample
+    if offset == 0 { fail .Sample }
+    let rec = Recording { path: path.clone(), offset, frames, rate, stride, embedded }
+    rec.preload(fd, 0, mut b)?
+    move rec
+}
+
+priv fn Recording.preload(mut rec: Recording, fd: std.os.Fd, base: u64, mut b: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let take = std.num.min(rec.frames - base, ATTACK_FRAMES)
+    let count = std.num.min(rec.frames - base, take + 1)
+    fetch(fd, rec.offset + base * rec.stride, count * rec.stride, mut b)?
+    let pcm: Vec<u32> = Vec.with_capacity(take + 1)
+    for i in 0..=take { pcm.push(packed(rec, b, i)) }
+    rec.windows.push(ResidentPcm { base, pcm: move pcm })
+}
+
+priv fn Recording.cycle(mut rec: Recording, z: ms_sfz.Region, mut b: std.bytes.Bytes, mut windows: u64) -> Option<Cycle>
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if z.loop_mode is .NoLoop { return .None }
+    if z.loop_mode is .FromSample && rec.embedded.is_none() && z.loop_start.is_none() && z.loop_end.is_none() { return .None }
+    if !(z.trigger is .Attack) { fail .Sample }
+    let (lo, hi) = rec.embedded ?? (0u64, rec.frames - 1)
+    let start = z.loop_start ?? lo
+    let last = z.loop_end ?? hi
+    if start > last || last >= rec.frames { fail .Sample }
+    let base = if start < ATTACK_FRAMES - PAGE { 0u64 } else { start / PAGE * PAGE }
+    let window: u64 = 0
+    while window < rec.windows.len() && rec.windows[window].base != base { window += 1 }
+    if window == rec.windows.len() {
+        if windows >= 8192 { fail .TooLarge }
+        windows += 1
+        let fd = std.sys.Fs.open(rec.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        rec.preload(fd, base, mut b)?
+    }
+    .Some(Cycle { start, end: last + 1, sustain: z.loop_mode is .Sustain, window })
 }
 
 pub fn prepare_stream(bank: ms_sfz.Instrument, dir: str, rate: u32, limit: u64) -> (Sampler, Stream)
@@ -70,15 +110,19 @@ pub fn prepare_stream(bank: ms_sfz.Instrument, dir: str, rate: u32, limit: u64) 
     let p = Sampler.new(limit)
     let s = Stream {}
     let scratch = read_buffer()
+    let windows: u64 = 0
     for z in bank.regions {
         let wave = if ids.lookup(z.sample) is .Some(id) { id } else {
             let id = s.recordings.len()
-            if id >= 8192 { fail .TooLarge }
+            if windows >= 8192 { fail .TooLarge }
+            windows += 1
             s.recordings.push(recording(std.path.join(dir, z.sample), mut scratch)?)
             ids.insert(z.sample.clone(), id)
             id
         }
+        let cycle = s.recordings[wave].cycle(z, mut scratch, mut windows)?
         p.zones.push(StreamZone {
+            cycle
             wave, low: z.low, high: z.high, velocity_low: z.velocity_low, velocity_high: z.velocity_high
             root: z.root, trigger: z.trigger, velocity_track: z.velocity_track, key_track: z.key_track
             decay: z.decay / (20.0 * rate.to_f64()), group: z.group, off_by: z.off_by
