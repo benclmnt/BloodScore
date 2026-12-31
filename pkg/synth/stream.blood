@@ -57,7 +57,7 @@ priv fn StreamPage.want(p: StreamPage, wave: u64, number: u64) -> bool {
 }
 
 @derive(Copy)
-pub enum NoteEvent { On { key: u8, velocity: u8 }, Off { key: u8 } }
+pub enum NoteEvent { On { key: u8, velocity: u8 }, Off { key: u8 }, Pedal(u8) }
 
 /// The host splits a block at each event. Instruments add to stereo.
 pub trait Instrument<S> {
@@ -67,6 +67,15 @@ pub trait Instrument<S> {
 
 @derive(Copy)
 struct StreamZone {
+    root: u8
+    trigger: ms_sfz.Trigger
+    velocity_track: f64
+    key_track: f64
+    decay: f64
+    group: u64
+    off_by: u64
+    random_low: f64
+    random_high: f64
     wave: u64
     low: u8
     high: u8
@@ -93,6 +102,10 @@ pub struct Sampler {
     priv voices: Vec<Option<Playing>> = []
     priv missed: u64 = 0
     priv peak: u64 = 0
+    priv frame: u64 = 0
+    priv keys: [Option<Strike>; 128] = [.None; 128]
+    priv pedal: u8 = 0
+    priv draw: u64 = 0
     priv serial: u64 = 0
 }
 
@@ -157,32 +170,97 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, slot: u64, mut 
     v.phase < rec.frames.to_f64() && v.release > 0
 }
 
+@derive(Copy)
+priv struct Strike {
+    velocity: u8
+    start: u64
+    lifted: bool = false
+}
+
+@derive(Copy)
+priv enum Cause { Down, Lift, Controller(u8) }
+
+priv fn StreamZone.accepts(z: StreamZone, cause: Cause, key: u8, velocity: u8, draw: f64) -> bool {
+    if draw < z.random_low || draw >= z.random_high { return false }
+    if cause is .Controller(value) {
+        if z.trigger is .Pedal { low, high } { return value >= low && value <= high }
+        return false
+    }
+    key >= z.low && key <= z.high && velocity >= z.velocity_low && velocity <= z.velocity_high
+        && ((cause is .Down && z.trigger is .Attack) || (cause is .Lift && z.trigger is .Release))
+}
+
+priv fn Sampler.fire(mut p: Sampler, cause: Cause, key: u8, velocity: u8, elapsed: u64) {
+    // One repeatable draw per event. Adjacent random ranges partition
+    // the same draw even if there are multiple matching layers.
+    p.draw = (p.draw * 1664525 + 1013904223) & 0xffffffff
+    let draw = p.draw.to_f64() / 4294967296.0
+    let before = p.serial
+    for i in 0..p.zones.len() {
+        let z = p.zones[i]
+        if !z.accepts(cause, key, velocity, draw) { continue }
+        if z.group != 0 {
+            for voice in mut p.voices {
+                if voice is .Some(v) && v.order <= before && p.zones[v.zone].off_by == z.group { voice = .None }
+            }
+        }
+        let slot = p.slot()
+        let pitch = if cause is .Controller(_) { z.root } else { key }
+        let level = if z.velocity_track < 0.0 { 127 - velocity } else { velocity }
+        let scale = if z.velocity_track == 0.0 { 1.0 } else { std.f64.pow(level.to_f64() / 127.0, z.velocity_track.abs() / 50.0) }
+        let decay = if cause is .Lift { std.f64.pow(10.0, -z.decay * elapsed.to_f64()) } else { 1.0 }
+        p.serial += 1
+        p.voices[slot] = .Some(Playing {
+            zone: i, key, order: p.serial, gain: z.gain * (scale * decay).to_f32()
+            step: z.increment * std.f64.pow(2.0, (pitch.to_f64() - z.root.to_f64()) * z.key_track / 1200.0)
+        })
+    }
+}
+
+priv fn Sampler.damp(mut p: Sampler, key: u8, strike: Strike) {
+    p.keys[key.to_u64()] = .None
+    for voice in mut p.voices {
+        if voice is .Some(v) && v.key == key && v.release == std.u64.MAX && p.zones[v.zone].trigger is .Attack {
+            let next = v
+            next.release = p.zones[v.zone].release
+            voice = .Some(next)
+        }
+    }
+    p.fire(.Lift, key, strike.velocity, p.frame - strike.start)
+}
+
 impl Instrument<Stream> for Sampler {
     fn note(mut p: Sampler, event: NoteEvent) {
         match event {
-            .Off { key } => for voice in mut p.voices {
-                if voice is .Some(v) && v.key == key && v.release == std.u64.MAX {
-                    let next = v
-                    next.release = p.zones[v.zone].release
-                    voice = .Some(next)
-                }
+            .Off { key } => {
+                let .Some(strike) = p.keys[key.to_u64()] else { return }
+                if p.pedal >= 64 {
+                    let held = strike
+                    held.lifted = true
+                    p.keys[key.to_u64()] = .Some(held)
+                } else { p.damp(key, strike) }
             }
             .On { key, velocity } => {
-                for i in 0..p.zones.len() {
-                    let z = p.zones[i]
-                    if key < z.low || key > z.high || velocity < z.velocity_low || velocity > z.velocity_high { continue }
-                    let slot = p.slot()
-                    p.serial += 1
-                    p.voices[slot] = .Some(Playing {
-                        zone: i, key, order: p.serial, gain: z.gain * velocity.to_f32() / 127.0
-                        step: z.increment * std.f64.pow(2.0, key.to_f64() / 12.0)
-                    })
+                if p.keys[key.to_u64()] is .Some(old) { p.damp(key, old) }
+                p.keys[key.to_u64()] = .Some(Strike { velocity, start: p.frame })
+                p.fire(.Down, key, velocity, 0)
+            }
+            .Pedal(value) => {
+                if p.pedal == value { return }
+                let raised = value < 64 && p.pedal >= 64
+                p.pedal = value
+                if raised {
+                    for key in 0..p.keys.len() {
+                        if p.keys[key] is .Some(s) && s.lifted { p.damp(key.to_u8(), s) }
+                    }
                 }
+                p.fire(.Controller(value), 0, 127, 0)
             }
         }
     }
 
     fn add_audio(mut p: Sampler, s: Stream, mut stereo: [f32]) {
+        p.frame += stereo.len() / 2
         let active: u64 = 0
         for i in 0..p.voices.len() {
             let .Some(voice) = p.voices[i] else { continue }
@@ -211,6 +289,7 @@ impl Instrument<()> for Player {
         match event {
             .On { key, velocity } => p.attack(0, .Live, key, velocity)
             .Off { key } => p.release(.Live, key)
+            .Pedal(value) => p.damper(.Live, value >= 64)
         }
     }
 
