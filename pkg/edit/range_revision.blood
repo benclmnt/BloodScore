@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 namespace ms_edit
 
-/// A range changes the spacing of existing attacks. Moving each
-/// written owner preserves its children, identity and local settings.
-fn Editor.scale_voices(mut e: Editor, selected: [ms_score.ItemId], range: ms_score.RangeScale) -> bool {
-    let from = e.view.cur
-    let end = range.at(range.stop) ?? return false
+/// Where every written note of a passage goes at another speed, in each view. None if its own notes can't move there, with the
+/// reason in `Editor.refusal`. Nothing but the bars that a longer passage needs has changed by then.
+fn Editor.plan_scale(mut e: Editor, selected: [ms_score.ItemId], range: ms_score.RangeScale) -> Option<Vec<Vec<ms_score.ScaledVoice>>> {
+    let end = range.at(range.stop)?
     // A time change needs every head of each stem in the source voice.
-    if !e.filter.single_notes || e.filter.notes != EVERYTHING.notes { return false }
+    if !e.can_copy() || !e.filter.single_notes || e.filter.notes != EVERYTHING.notes { return .None }
     // Time belongs to the document. Finish appending empty bars in
     // every part before resolving the voices that will use them.
     if end > e.s().end_tick() {
@@ -19,12 +18,59 @@ fn Editor.scale_voices(mut e: Editor, selected: [ms_score.ItemId], range: ms_sco
                 if e.s().end_tick() <= before { return false }
             }
             true
-        }) { return false }
-        if from == 0 { e.split_action() }
+        }) { return .None }
+        if e.view.cur == 0 { e.split_action() }
     }
-    let plan = e.doc.scale_range(from, selected, range) catch {
-        why => { e.refusal = .Some(voice_refusal(e.s(), why)); return false }
+    let plan = e.doc.scale_range(e.view.cur, selected, range) catch {
+        why => { e.refusal = .Some(voice_refusal(e.s(), why)); return .None }
     }
+    for i in 0..plan.len() {
+        let tracks = tracks_of(plan[i])
+        if !tracks.is_empty() && e.signs_after(e.doc.scores[i], range, tracks)? {
+            e.refusal = .Some(.MoveMusic)
+            return .None
+        }
+    }
+    .Some(move plan)
+}
+
+priv fn tracks_of(voices: [ms_score.ScaledVoice]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for v in voices { let _ = out.insert(v.track) }
+    out
+}
+
+/// Whether signs that aren't selected stand where a longer passage would go. None of its own may land on or pass them.
+priv fn Editor.signs_after(e: Editor, s: ms_score.Score, range: ms_score.RangeScale, tracks: Set<u64>) -> Option<bool> {
+    let limit = range.at(range.stop)?
+    let types = ms_score.SegType { bits: ms_score.SEG_BREATH.bits | ms_score.SEG_CLEF.bits | ms_score.SEG_CHORD_REST.bits | ms_score.SEG_TIME_TICK.bits }
+    let seg = s.first_segment(s.measure_at(range.stop), types)
+    while seg.ok() && s.tick(seg) < limit {
+        let here = seg
+        let tick = s.tick(here)
+        seg = s.next_segment_across(seg, types)
+        if closes(s, here) {
+            if tick <= range.stop { continue }
+            for t in 0..s.ntracks() {
+                let sign = s.el(here, t)
+                if sign.ok() && tracks.contains(t) && !s.is_generated(sign) && e.filter.takes(s, sign) { return .Some(true) }
+            }
+        } else if tick >= range.stop && !(s.segment(here).ty == ms_score.SEG_CLEF) {
+            let mark = s.first_child(here)
+            while mark.ok() {
+                if tracks.contains(s.track(mark)) && !s.is_generated(mark) && pasteable(s.kind(mark)) && e.filter.takes(s, mark) { return .Some(true) }
+                mark = s.next(mark)
+            }
+        }
+    }
+    .Some(false)
+}
+
+/// A range changes the spacing of existing attacks. Moving each
+/// written owner preserves its children, identity and local settings.
+fn Editor.scale_voices(mut e: Editor, plan: [Vec<ms_score.ScaledVoice>], range: ms_score.RangeScale) -> bool {
+    let from = e.view.cur
+    let end = range.at(range.stop) ?? return false
     e.projected = true
     let stems = NewStems {}
     for s in e.doc.scores { e.doc.last_link = std.num.max(e.doc.last_link, s.last_link()) }
@@ -32,9 +78,8 @@ fn Editor.scale_voices(mut e: Editor, selected: [ms_score.ItemId], range: ms_sco
         if plan[i].is_empty() { continue }
         let _ = e.turn_to(i)
         let lines: Vec<ms_score.ItemId> = []
-        let tracks: Set<u64> = Set.new()
+        let tracks = tracks_of(plan[i])
         let moved: Set<ms_score.ItemId> = Set.new()
-        for voice in plan[i] { let _ = tracks.insert(voice.track) }
         let sung = e.sung_ends(tracks)
         for voice in plan[i] {
             for x in voice.values {
@@ -50,7 +95,7 @@ fn Editor.scale_voices(mut e: Editor, selected: [ms_score.ItemId], range: ms_sco
             }
         }
         if e.refusal.is_some() { break }
-        let followed = e.follow_sung(sung) { tick => if tick > range.start && tick < range.stop { range.at(tick) } else { .Some(tick) } }
+        let followed = e.follow_sung(sung) { tick => range.within(tick) }
         if !followed || !e.scale_anchors(range, tracks, moved) || !e.scale_closings(range, tracks) {
             e.refusal = .Some(.MoveMusic)
             break
@@ -163,14 +208,11 @@ priv fn Editor.scale_anchors(mut e: Editor, range: ms_score.RangeScale, tracks: 
     let writes: Vec<(ms_score.ItemId, ms_score.TimedAnchor)> = []
     let types = ms_score.SegType { bits: ms_score.SEG_CHORD_REST.bits | ms_score.SEG_TIME_TICK.bits }
     let seg = e.s().first_segment(e.s().measure_at(range.start), types)
-    let limit = range.at(range.stop) ?? return false
-    while seg.ok() && e.s().tick(seg) < limit.max(range.stop) {
+    while seg.ok() && e.s().tick(seg) < range.stop {
         let tick = e.s().tick(seg)
         let mark = e.s().first_child(seg)
         while tick > range.start && mark.ok() {
             if tracks.contains(e.s().track(mark)) && !e.s().is_generated(mark) && pasteable(e.s().kind(mark)) && e.filter.takes(e.s(), mark) {
-                // No moving sign may land on a later, unselected sign.
-                if tick >= range.stop { return false }
                 // Figured bass has an end too, and follows below.
                 if !(e.s().kind(mark) is .FiguredBass) { writes.push((mark, .Mark(range.at(tick) ?? return false))) }
             }
@@ -230,14 +272,13 @@ fn Editor.scaled_figures(e: Editor, range: ms_score.RangeScale, tracks: Set<u64>
     .Some(out)
 }
 
-/// Breaths and changes of clef go on standing behind the same notes. None may land on or pass a sign that isn't selected.
+/// Breaths and changes of clef go on standing behind the same notes.
 priv fn Editor.scale_closings(mut e: Editor, range: ms_score.RangeScale, tracks: Set<u64>) -> bool {
-    let limit = range.at(range.stop) ?? return false
     // Chords and rests are in every measure, so the way from one to the next never ends at one without signs.
     let types = ms_score.SegType { bits: ms_score.SEG_BREATH.bits | ms_score.SEG_CLEF.bits | ms_score.SEG_CHORD_REST.bits }
     let moves: Vec<(ms_score.ItemId, ms_score.SegType, ms_score.Fraction)> = []
     let seg = e.s().first_segment(e.s().measure_at(range.start), types)
-    while seg.ok() && e.s().tick(seg) <= range.stop.max(limit) {
+    while seg.ok() && e.s().tick(seg) <= range.stop {
         let here = seg
         let tick = e.s().tick(here)
         seg = e.s().next_segment_across(seg, types)
@@ -247,8 +288,7 @@ priv fn Editor.scale_closings(mut e: Editor, range: ms_score.RangeScale, tracks:
             if !sign.ok() || !tracks.contains(track) || e.s().is_generated(sign) || !e.filter.takes(e.s(), sign) { continue }
             // One for a change of instrument right after the passage stays with that.
             if e.s().kind(sign) is .Clef && e.s().clefs[e.s().at(sign)].for_instrument_change { continue }
-            if tick <= range.stop { moves.push((sign, e.s().segment(here).ty, range.at(tick) ?? return false)) }
-            else if tick < limit { return false }
+            moves.push((sign, e.s().segment(here).ty, range.at(tick) ?? return false))
         }
     }
     // All leave first: one can come to stand where the next one was.
