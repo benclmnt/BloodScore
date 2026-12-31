@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+// Pair numbers are local to a chord. Use the enclosed heads themselves
+// to compare groups through a live edit, including overlapping unisons.
+priv fn member_word(notes: [ms_score.ItemId]) -> u64 {
+    let word: u64 = 0
+    for n in notes { word = mix(word, n.index()) }
+    word
+}
+
+priv fn enclosed_note(row: Content, n: ms_score.ItemId, group: u64, mode: ms_score.ParenthesesMode) -> Content {
+    Content { value: mix(mix(mix(row.value, n.index()), group), mode.index()), ..row }
+}
+
+priv fn enclosed_side(row: Content, group: u64, right: bool) -> Content {
+    Content { value: mix(mix(row.value, group), if right { 1 } else { 0 }), ..row }
+}
+
+// A pre-existing side keeps its own position and appearance. Compare
+// explicit overrides independently of the order of the property list.
+priv fn stored_side(s: ms_score.Score, id: ms_score.ItemId, row: Content, group: u64) -> Content {
+    let side = enclosed_side(row, group, s.get_int(id, .HorizontalDirection) == ms_score.DirectionH.Right.to_int())
+    let p = s.item(id).props.to_u64()
+    while p != 0 {
+        let prop = s.props[p]
+        if !prop.styled && !(prop.pid is .HasParentheses | .HorizontalDirection) {
+            let v: u64 = match prop.value {
+                .Bool(x) => if x { 1 } else { 0 }
+                .Int(x) => signed_word(x)
+                .Real(x) | .Sp(x) => x.to_bits()
+                .Point(x) => mix(x.x.to_bits(), x.y.to_bits())
+                .Color(x) => x.rgba.to_u64()
+                _ => 0
+            }
+            side.value ^= mix(prop.pid.index(), v)
+        }
+        p = prop.next.to_u64()
+    }
+    side
+}
+
+fn enclosure_row(s: ms_score.Score, id: ms_score.ItemId, row: Content) -> Content {
+    let group: u64 = 0
+    if s.pair_of(id) is .Some(pair) {
+        for n in notes_of(s, s.parent(id)) {
+            if s.pair_of(n) == .Some(pair) { group = mix(group, n.index()) }
+        }
+    }
+    if row.kind is .Note { return enclosed_note(row, id, group, s.paren_mode(id)) }
+    stored_side(s, id, row, group)
+}
+
+struct Enclosures {
+    old: Vec<Content> = []
+    keep: Vec<Content> = []
+    left: Vec<(Content, u32)> = []
+    right: Vec<(Content, u32)> = []
+}
+
+priv fn Enclosures.pair(mut plan: Enclosures, s: ms_score.Score, score: u32, chord: ms_score.ItemId,
+        g: ms_score.NoteParens, materialize: bool) {
+    let group = member_word(g.notes)
+    let owner = s.item(g.notes[0]).link
+    for right in [false, true] {
+        let id = if right { g.right } else { g.left }
+        if id.ok() {
+            if content_of(s, id, score) is .Some(row) { plan.keep.push(stored_side(s, id, row, group)) }
+        } else if materialize {
+            let row = enclosed_side(Content { score, ..bare_side(s, chord) }, group, right)
+            if right { plan.right.push((row, owner)) } else { plan.left.push((row, owner)) }
+        }
+    }
+}
+
+// The old sides stay with the first surviving part of a group. Taking
+// out its middle can leave a second independent group above the cut.
+priv fn Enclosures.chord(mut plan: Enclosures, s: ms_score.Score, score: u32, chord: ms_score.ItemId,
+        selected: Vec<ms_score.ItemId>, on: bool) {
+    let explicit = on && s.item(chord).link != 0
+    let groups: Vec<ms_score.NoteParens> = []
+    for g in s.stored_note_parens(chord) {
+        for id in [g.left, g.right] {
+            if id.ok() && content_of(s, id, score, .Enclosing) is .Some(r) { plan.old.push(r) }
+        }
+        let part = ms_score.NoteParens { notes: [], left: g.left, right: g.right }
+        for n in g.notes {
+            if !selected.contains(n) { part.notes.push(n); continue }
+            if part.notes.is_empty() { continue }
+            groups.push(move part)
+            part = ms_score.NoteParens { notes: [] }
+        }
+        if !part.notes.is_empty() { groups.push(move part) }
+    }
+    if on { groups.push(ms_score.NoteParens { notes: selected.clone() }) }
+    for g in groups { plan.pair(s, score, chord, g, explicit) }
+    for n in notes_of(s, chord) {
+        let row = content_of(s, n, score) ?? continue
+        plan.old.push(enclosure_row(s, n, row))
+        let group = for g in groups { if g.notes.contains(n) { break member_word(g.notes) } } else { 0u64 }
+        let mode = s.paren_mode(n)
+        if selected.contains(n) { mode = if on { .Both } else { .None } }
+        plan.keep.push(enclosed_note(row, n, group, mode))
+    }
+}
+
+pub fn Contract.resolve_enclosures(mut c: Contract, d: ms_score.Doc, single: ms_score.ItemId = ms_score.NO_ITEM) {
+    let chosen = c.chosen_heads(d, single)
+    let on = chosen.source.any { n => d.scores[0].paren_mode(n) is .None }
+    let plan = Enclosures {}
+    for j in 0..chosen.views.len() {
+        let s: view ms_score.Score = d.scores[if j == 0 { 0 } else { d.excerpts[j - 1].score }]
+        let heads: Set<ms_score.ItemId> = Set.new()
+        let seen: Set<ms_score.ItemId> = Set.new()
+        for n in chosen.views[j] { heads.insert(n) }
+        for n in chosen.views[j] {
+            let chord = s.parent(n)
+            if !seen.insert(chord) { continue }
+            let selected = [x for x in notes_of(s, chord) if heads.contains(x)]
+            plan.chord(s, j.to_u32(), chord, selected, on)
+        }
+    }
+    c.enclosures = move plan
+}
+
+fn check_enclosures(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    let used: Set<u32> = Set.new()
+    for r in before { if r.link != 0 { used.insert(r.link) } }
+    let expected = before.to_vec()
+    let actual = after.to_vec()
+    for row in c.enclosures.old { actual.push(row) }
+    for row in c.enclosures.keep { expected.push(row) }
+    // A fresh left and right have distinct links, shared in every view.
+    if project_groups(after, c.action, c.enclosures.left, ms_score.FRACTION_ZERO, mut used, mut expected) is .Some(v) { return [v] }
+    if project_groups(after, c.action, c.enclosures.right, ms_score.FRACTION_ZERO, mut used, mut expected) is .Some(v) { return [v] }
+    expected.sort()
+    actual.sort()
+    compare_rows(expected, actual, c)
+}
