@@ -54,6 +54,7 @@ pub struct Timeline {
 /// What the background task plays.
 pub struct Plan {
     pub library: str = ""
+    pub start_us: u64 = 0
     pub templates: Vec<str> = []
     pub cues: Vec<Cue> = []
     pub lanes: Vec<Lane> = []
@@ -95,7 +96,7 @@ const MAX_LANES: u64 = 254
 /// 32-bit floats.
 const EARLY: u64 = 1000
 
-priv fn micros(seconds: f64) -> u64 { (seconds * 1.0e6).round().to_u64() }
+fn micros(seconds: f64) -> u64 { (seconds * 1.0e6).round().to_u64() }
 
 priv fn has_preset(score: ms_score.Score, strips: [Strip], voices: [Option<ms_synth.SoundChoice>], part: u64, inst: u64) -> bool {
     if inst >= score.parts[part].instruments.len() { return false }
@@ -441,15 +442,27 @@ fn Band.over(b: Band) -> bool { !b.ringing && b.held.is_empty() && b.player.acti
 /// Softer than this is silence, in `mix`.
 priv const FAINT: f32 = 3.0e-5
 
-fn Band.mix(mut b: Band, mut stereo: [f32], pages: [ms_synth.Stream] = []) {
-    b.mix_dry(mut stereo, pages)
+fn Band.mix(mut b: Band, mut stereo: [f32]) {
+    let empty = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
+    defer empty.drain_with { move p => p.release() }
+    b.mix_stream(mut stereo, empty)
+}
+
+fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
+    let empty = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
+    defer empty.drain_with { move p => p.release() }
+    b.mix_dry_stream(mut stereo, empty)
+}
+
+fn Band.mix_stream(mut b: Band, mut stereo: [f32], pages: [std.sync.Shared<ms_synth.Stream>]) {
+    b.mix_dry_stream(mut stereo, pages)
     ms_synth.reverberate(mut b.room, mut stereo)
     b.ringing = false
     for x in stereo { if x.abs() > FAINT { b.ringing = true; break } }
 }
 
 /// Mixes the next frames, striking each cue on its frame.
-fn Band.mix_dry(mut b: Band, mut stereo: [f32], pages: [ms_synth.Stream] = []) {
+fn Band.mix_dry_stream(mut b: Band, mut stereo: [f32], pages: [std.sync.Shared<ms_synth.Stream>]) {
     for x in mut stereo { x = 0.0 }
     if !b.rolling { return b.mix_strike(mut stereo) }
     let frames = stereo.len() / 2
@@ -636,7 +649,15 @@ fn Band.load(mut b: Band, mut fonts: Fonts, move plan: Plan) needs { std.sys.Fs 
 /// Gives each lane the sound of its strip.
 priv fn Band.voice_lanes(mut b: Band, mut fonts: Fonts) needs { std.sys.Fs } {
     b.patches.clear()
+    let wanted = Vec.filled(b.plan.templates.len(), false)
+    for c in b.plan.cues {
+        if c.kind is .Attack && c.lane.to_u64() < wanted.len() { wanted[c.lane.to_u64()] = true }
+    }
     for i in 0..b.plan.lanes.len() {
+        if i < b.sampled.lanes.len() && (!wanted[i] || b.sampled.lanes[i].is_some()) {
+            b.patches.push(std.u64.MAX)
+            continue
+        }
         let lane = b.plan.lanes[i]
         let voice: Option<ms_synth.SoundChoice> = if lane.strip < b.voices.len() { b.voices[lane.strip].clone() } else { .None }
         let at = b.patch(mut fonts, (lane.bank, lane.program), voice)
@@ -657,23 +678,32 @@ pub fn play_sounds(inbox: std.sync.Channel<Sound>, bank_path: str, fonts_dir: st
     let pending: Option<Sound> = .Some(move first)
     loop {
         let .Some(sound) = std.mem.replace(mut pending, .None) else { break }
-        let pages: Vec<ms_synth.Stream> = []
-        let command = match move sound {
-            .Load { plan } => {
-                b.sampled = Sampled.prepare(plan, rate, mut pages)
-                Sound.Load { plan }
-            }
-            other => other
+        let root = ""
+        let start: u64 = 0
+        let jobs: Vec<SampleJob> = []
+        b.sampled = Sampled {}
+        if sound is .Load { plan } && !plan.library.is_empty() {
+            root = plan.library.clone()
+            start = plan.start_us
+            jobs = plan.sample_jobs(start)
+            b.sampled = Sampled.new(plan.templates.len())
         }
-        if pages.is_empty() {
-            provide { Speaker.Native(1) } { pending = b.play_all(inbox, move command, mut fonts, pages, CHUNK, QUEUE) }
+        let attacks: std.sync.Channel<Arrival> = std.sync.Channel.new(0)
+        defer attacks.close_drain { move a => a.discard() }
+        let tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>> = std.sync.Channel.new(0)
+        defer tails.close_drain { move p => p.release() }
+        let ready = std.sync.Atomic.new(jobs.is_empty())
+        let done = std.sync.Atomic.new(false)
+        if jobs.is_empty() {
+            provide { Speaker.Native(1) } { pending = b.play_all(inbox, move sound, mut fonts, attacks, ready, CHUNK, QUEUE) }
         } else {
-            let done = std.sync.Atomic.new(false)
             scope {
-                let task = fork { read_samples(pages, done) }
-                provide { Speaker.Native(128) } { pending = b.play_all(inbox, move command, mut fonts, pages, 128, 128) }
+                let loader = fork { load_sections(root, jobs, start, rate, attacks, tails, ready, done) }
+                let reader = fork { stream_tails(tails, done) }
+                provide { Speaker.Native(128) } { pending = b.play_all(inbox, move sound, mut fonts, attacks, ready, 128, 128) }
                 done.store(true, .Release)
-                if !task.join_ok() { std.sys.Stdio.eprintln("Could not read the remaining SFZ samples.") }
+                loader.join_ok()
+                if !reader.join_ok() { std.sys.Stdio.eprintln("Could not read the remaining SFZ samples.") }
             }
             b.sampled.report()
         }
@@ -692,9 +722,13 @@ fn first_sound(inbox: std.sync.Channel<Sound>, mut dir: str, mut wire: Wire) -> 
     }
 }
 
-priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: Sound, mut fonts: Fonts, pages: [ms_synth.Stream], block: u64, queue: u64) -> Option<Sound> needs { Speaker, std.sys.Fs } {
+priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: Sound, mut fonts: Fonts, attacks: std.sync.Channel<Arrival>, ready: std.sync.Atomic<bool>, block: u64, queue: u64) -> Option<Sound> needs { Speaker, std.sys.Fs, std.tasks.Tasks } {
+    let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
+    defer pages.drain_with { move p => p.release() }
     let playing = false
     let turn: u64 = 0
+    while !ready.load(.Acquire) { std.tasks.sleep(std.time.nanos(250000)) ?? return .None }
+    b.sampled.collect(attacks, mut pages)
     b.take(move first, mut fonts, mut playing, mut turn)
     if b.quit { return .None }
     let chunk: Vec<f32> = Vec.filled(block * 2, 0.0)
@@ -720,7 +754,8 @@ priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: S
             if b.quit { return .None }
             continue
         }
-        b.mix(mut chunk, pages)
+        if !b.sampled.lanes.is_empty() { b.sampled.collect(attacks, mut pages) }
+        b.mix_stream(mut chunk, pages)
         b.send_out()
         if !Speaker.write(chunk, if b.rolling { queue } else { std.num.min(queue, SHORT_QUEUE) }) {
             b.stop(turn)

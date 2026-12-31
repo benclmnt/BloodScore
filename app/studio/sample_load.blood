@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+namespace studio
+
+// Load jobs are in first-use order. A program or controller by itself
+// doesn't justify parsing a map or allocating voice buffers.
+struct SampleJob {
+    lane: u64
+    at: u64
+    id: str
+    events: Vec<ms_synth.NoteEvent> = []
+    strip: u64
+}
+
+fn Plan.sample_jobs(p: Plan, start: u64) -> Vec<SampleJob> {
+    let seen: Vec<Option<u64>> = Vec.filled(p.templates.len(), .None)
+    let jobs: Vec<SampleJob> = []
+    for before in [false, true] {
+        for c in p.cues {
+            let i = c.lane.to_u64()
+            if !(c.kind is .Attack) || i >= seen.len() || seen[i].is_some() || (c.at + EARLY < start) != before { continue }
+            if p.templates[i].is_empty() { continue }
+            seen[i] = .Some(jobs.len())
+            jobs.push(SampleJob { lane: i, at: if before { std.u64.MAX } else { c.at }, id: p.templates[i].clone(), strip: p.lanes[i].strip })
+        }
+    }
+    for c in p.cues {
+        let i = c.lane.to_u64()
+        if i < seen.len() && seen[i] is .Some(j) && c.sample_event() is .Some(e) { jobs[j].events.push(e) }
+    }
+    move jobs
+}
+
+test "start with the instruments about to play and skip lanes with only setup" {
+    let p = Plan { templates: ["violin", "flute", "oboe", "horn"] }
+    for i in 0..4 { p.lanes.push(Lane { strip: i, bank: 0, program: 0 }) }
+    p.cues.push(Cue { at: 0, kind: .Expression, lane: 3, key: 0, velocity: 80 })
+    for (lane, at) in [(0u8, 0u64), (1, 500000), (2, 2000000), (1, 3000000), (4, 3000000)] {
+        p.cues.push(Cue { lane, at, kind: .Attack, key: 60, velocity: 80 })
+    }
+    assert [j.lane for j in p.sample_jobs(0)] == [0u64, 1, 2]
+    assert [j.lane for j in p.sample_jobs(1000000)] == [2u64, 1, 0]
+}
+
+linear struct Arrival {
+    lane: u64
+    strip: u64
+    player: ms_synth.Sampler
+    source: std.sync.Shared<ms_synth.Stream>
+}
+
+fn Arrival.discard(move a: Arrival) {
+    let Arrival { source, .. } = move a
+    source.release()
+}
+
+// A single loader owns the filesystem work. It publishes a recording to
+// the disk reader before making its player available to the producer.
+fn load_sections(root: str, jobs: [SampleJob], start: u64, rate: u32,
+    attacks: std.sync.Channel<Arrival>, tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>>,
+    ready: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Stdio } {
+    defer ready.store(true, .Release)
+    let lib = ms_synth.Library.open(root) ?? {
+        std.sys.Stdio.eprintln("Cannot open $root. Playing the score with SoundFonts.")
+        return
+    }
+    for j in jobs {
+        if done.load(.Acquire) { break }
+        if j.at > start + 500000 { ready.store(true, .Release) }
+        let pair = open_samples(lib, j.id, rate, j.events)
+        if move pair is .Some((player, source)) {
+            let shared = std.sync.Shared.new(move source)
+            let read = shared.share()
+            let result = tails.try_send(move read)
+            if move result is .Err(problem) {
+                match move problem {
+                    .Full { item } | .Closed { item } => item.release()
+                }
+                shared.release()
+                break
+            }
+            let a = Arrival { lane: j.lane, strip: j.strip, player: move player, source: move shared }
+            let sent = attacks.try_send(move a)
+            if move sent is .Err(problem) {
+                match move problem {
+                    .Full { item } | .Closed { item } => item.discard()
+                }
+                break
+            }
+        } else {
+            std.sys.Stdio.eprintln("No playable SFZ for ${j.id}. Using the SoundFont.")
+        }
+    }
+}
+
+fn stream_tails(tails: std.sync.Channel<std.sync.Shared<ms_synth.Stream>>, done: std.sync.Atomic<bool>)
+    -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let scratch = ms_synth.read_buffer()
+    let pages = Vec.new_linear<std.sync.Shared<ms_synth.Stream>>()
+    defer pages.drain_with { move p => p.release() }
+    while !done.load(.Acquire) {
+        loop {
+            let next = tails.try_recv()
+            let .Ok(page) = move next else { break }
+            pages.push_linear(move page)
+        }
+        let bytes: u64 = 0
+        for p in pages {
+            let n = p.with { source => source.fill(mut scratch) ?? std.u64.MAX }
+            if n == std.u64.MAX { return false }
+            bytes += n
+        }
+        if bytes == 0 { std.tasks.sleep(std.time.nanos(500000)) ?? return false }
+    }
+    true
+}
+
+fn Sampled.collect(mut s: Sampled, attacks: std.sync.Channel<Arrival>, mut pages: Vec<std.sync.Shared<ms_synth.Stream>>) {
+    loop {
+        let next = attacks.try_recv()
+        let .Ok(a) = move next else { break }
+        let Arrival { lane, strip, player, source } = move a
+        // Never switch an instrument between a note-on and its release.
+        if s.started[lane] {
+            s.late += 1
+            source.release()
+            continue
+        }
+        s.lanes[lane] = .Some(s.players.len())
+        s.strips.push(strip)
+        s.players.push(move player)
+        pages.push_linear(move source)
+    }
+}
