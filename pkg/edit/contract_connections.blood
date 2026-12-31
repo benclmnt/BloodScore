@@ -57,15 +57,21 @@ enum TieDestination {
     Jump
 }
 
-priv fn tie_destination(mode: TieMode, p: ms_score.Playing, s: ms_score.Score, n: ms_score.ItemId) -> Option<TieDestination> {
+// Only a single attack can create a receiving head. In a longer
+// selection a missing neighbour leaves the note available for pairing.
+priv fn toggle_target(p: ms_score.Playing, s: ms_score.Score, n: ms_score.ItemId) -> Option<TieDestination> {
     let old = s.note(n).tie_for
-    if old.ok() { return if mode is .Toggle { .Some(.Cut(old)) } else { .None } }
-    let chord = s.parent(n)
+    if old.ok() { return .Some(.Cut(old)) }
+    let to = p.next_note(s, n)
+    if to.ok() { return .Some(.Follow(to)) }
+    if p.leaves(s, s.parent(n)) { .Some(.Jump) } else { .None }
+}
+
+priv fn tie_destination(mode: TieMode, p: ms_score.Playing, s: ms_score.Score, n: ms_score.ItemId) -> Option<TieDestination> {
     if mode is .Toggle {
-        let to = p.next_note(s, n)
-        if to.ok() { return .Some(.Follow(to)) }
-        if p.leaves(s, chord) { return .Some(.Jump) }
-    }
+        if toggle_target(p, s, n) is .Some(dest) { return .Some(dest) }
+    } else if s.note(n).tie_for.ok() { return .None }
+    let chord = s.parent(n)
     let slot = grace_slot(s, n)
     if slot != 0 {
         let grace = s.grace_tie_target(n)
@@ -81,8 +87,7 @@ priv fn tie_destination(mode: TieMode, p: ms_score.Playing, s: ms_score.Score, n
     else { .Some(.JoinChord(next)) }
 }
 
-priv fn tie_sites(mut sites: Vec<ConnectionSite>, mode: TieMode, p: ms_score.Playing, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
-    let dest = tie_destination(mode, p, s, n) ?? return
+priv fn tie_sites(mut sites: Vec<ConnectionSite>, dest: TieDestination, p: ms_score.Playing, s: ms_score.Score, score: u32, n: ms_score.ItemId) {
     let points = p.points(s, n)
     let head = endpoint(s, score, n)
     let owner = s.item(n).link
@@ -156,10 +161,71 @@ priv fn bend_sites(mut sites: Vec<ConnectionSite>, ty: ms_score.GuitarBendType, 
     sites.push(ConnectionSite { owner, line: bend_line(kind, head, made), made: .Some(NewHead { note: made, sign, rest }) })
 }
 
+// A range toggles existing ties and joins adjacent notes first. A
+// remaining attack can claim the next selected occurrence of its
+// pitch, even across a rest. That destination cannot start another
+// pair. Keep simultaneous unisons and separate instruments apart.
+@derive(Copy, Eq, Ord)
+struct RangeHead {
+    part: u64
+    pitch: i32
+    rank: u64
+    staff: u64
+    at: ms_score.Fraction
+    track: u64
+    grace: u64
+    note: ms_score.ItemId
+}
+
+priv fn range_ties(mut sites: Vec<ConnectionSite>, p: ms_score.Playing, s: ms_score.Score, score: u32, notes: [ms_score.ItemId]) {
+    let order: Vec<RangeHead> = []
+    for n in notes {
+        let staff = s.staff_of(n)
+        order.push(RangeHead { part: s.staves[staff].part, pitch: s.note(n).pitch, rank: s.unison_index(n),
+            staff, at: s.tick(n), track: s.track(n), grace: grace_slot(s, n), note: n })
+    }
+    order.sort()
+    let taken = Vec.filled(order.len(), false)
+    for i in 0..order.len() {
+        if taken[i] { continue }
+        let a = order[i]
+        let n = a.note
+        if toggle_target(p, s, n) is .Some(dest) {
+            tie_sites(mut sites, dest, p, s, score, n)
+            continue
+        }
+        for j in i + 1..order.len() {
+            let b = order[j]
+            if a.part != b.part || a.pitch != b.pitch || a.rank != b.rank { break }
+            if taken[j] || a.at == b.at { continue }
+            let link = s.staves[a.staff].link
+            if a.staff != b.staff && link != 0 && link == s.staves[b.staff].link { continue }
+            let (start, end) = if a.at < b.at { (n, b.note) } else { (b.note, n) }
+            tie_sites(mut sites, .Follow(end), p, s, score, start)
+            taken[j] = true
+            break
+        }
+    }
+}
+
 pub fn Contract.resolve_connections(mut c: Contract, d: ms_score.Doc, single: ms_score.ItemId = ms_score.NO_ITEM) {
+    if !(c.effect is .Connect) { return }
+    let chosen = c.chosen_heads(d, single)
+    c.connections_for(d, chosen)
+}
+
+// A movement can select a different note, extend the selection or
+// land on a rest. Resolve the actual selection just before the shortcut.
+pub fn Contract.resolve_selected_ties(mut c: Contract, e: Editor) {
+    c.connections_for(e.doc, linked_heads(e.doc, e.selected_notes()))
+}
+
+priv fn Contract.connections_for(mut c: Contract, d: ms_score.Doc, chosen: ChosenHeads) {
     let .Connect(kind) = c.effect else { return }
     c.connections.clear()
-    let chosen = c.chosen_heads(d, single)
+    let master: view ms_score.Score = d.scores[0]
+    let range = kind is .Tie(.Toggle) && !chosen.source.is_empty() &&
+        chosen.source.any { n => master.tick(n) != master.tick(chosen.source[0]) }
     for j in 0..chosen.views.len() {
         let s: view ms_score.Score = d.scores[if j == 0 { 0 } else { d.excerpts[j - 1].score }]
         if chosen.views[j].is_empty() { continue }
@@ -167,13 +233,17 @@ pub fn Contract.resolve_connections(mut c: Contract, d: ms_score.Doc, single: ms
             .Bend(ty) => { for n in chosen.views[j] { bend_sites(mut c.connections, ty, s, j.to_u32(), n) } }
             .Tie(mode) => {
                 let playing = ms_score.Playing.of(s)
-                for n in chosen.views[j] { tie_sites(mut c.connections, mode, playing, s, j.to_u32(), n) }
+                if range { range_ties(mut c.connections, playing, s, j.to_u32(), chosen.views[j]); continue }
+                for n in chosen.views[j] {
+                    let dest = tie_destination(mode, playing, s, n) ?? continue
+                    tie_sites(mut c.connections, dest, playing, s, j.to_u32(), n)
+                }
             }
         }
     }
-    // One shortcut targets one sound. A range can decline individual
-    // notes without declining the rest of the selection.
-    if single.ok() && kind is .Tie {
+    // The toggle is one transaction. An Add can skip individual
+    // heads which already have ties.
+    if kind is .Tie(.Toggle) || kind is .Tie && chosen.source.len() == 1 {
         for site in mut c.connections { site.required = true }
     }
     c.connections.sort_by { a, b => a.line.cmp(b.line) }
@@ -187,8 +257,7 @@ struct ChosenHeads {
 }
 
 fn Contract.chosen_heads(c: Contract, d: ms_score.Doc, single: ms_score.ItemId) -> ChosenHeads {
-    let chosen = ChosenHeads {}
-    let links: Set<u32> = Set.new()
+    let source: Vec<ms_score.ItemId> = []
     let master: view ms_score.Score = d.scores[0]
     let first = if single.ok() { single.index() } else { 1 }
     let end = if single.ok() { first + 1 } else { master.items.len() }
@@ -197,8 +266,16 @@ fn Contract.chosen_heads(c: Contract, d: ms_score.Doc, single: ms_score.ItemId) 
         if !(master.kind(n) is .Note) || !master.alive(n) || master.track(n) >= master.ntracks() { continue }
         if !single.ok() && (!c.direct_track(master.track(n)) || master.tick(n) < c.from || master.tick(n) >= c.to) { continue }
         if is_cue(master, master.parent(n)) { continue }
-        chosen.source.push(n)
-        let link = master.item(n).link
+        source.push(n)
+    }
+    linked_heads(d, move source)
+}
+
+priv fn linked_heads(d: ms_score.Doc, move source: Vec<ms_score.ItemId>) -> ChosenHeads {
+    let chosen = ChosenHeads { source }
+    let links: Set<u32> = Set.new()
+    for n in chosen.source {
+        let link = d.scores[0].item(n).link
         if link == 0 { chosen.views[0].push(n) }
         else { links.insert(link) }
     }
