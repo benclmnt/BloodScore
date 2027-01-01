@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_score
+
+// Which chords and rests share a beam: the one place that decides it, for layout, edits and whatever asks if a beam shows
+// (`BeamLayout::createBeams`).
+
+/// Whether a beam goes on here whatever came before.
+@inline
+pub fn BeamMode.goes_on(m: BeamMode) -> bool { m is .Mid | .Begin16 | .Begin32 }
+
+/// Where the grouping of one voice stands.
+@derive(Copy)
+pub enum BeamRun {
+    Nothing
+    /// A chord or rest that may start a beam, by its number, and the time at which it ends.
+    Waiting(u32, Fraction)
+    /// The beam that the next one may join.
+    Open(u32)
+}
+
+/// What a chord or rest does in the grouping.
+@derive(Copy)
+pub enum BeamStep {
+    /// It is in no beam so far.
+    Alone
+    /// It makes a new beam with the chord or rest of this number.
+    Starts(u32)
+    Joins(u32)
+}
+
+/// One step of grouping: `mode` says how chord or rest `k`, from `tick` to `end`, joins what came before. `next` is the
+/// number that a new beam gets.
+pub fn BeamRun.step(mut r: BeamRun, k: u32, tick: Fraction, end: Fraction, mode: BeamMode, next: u32) -> BeamStep {
+    if mode is .None {
+        r = .Nothing
+        return .Alone
+    }
+    if r is .Open(beam) && !(mode is .Begin) {
+        if mode is .End { r = .Nothing }
+        return .Joins(beam)
+    }
+    if r is .Waiting(first, until) && (mode.goes_on() || !(mode is .Begin) && until >= tick) {
+        r = .Open(next)
+        return .Starts(first)
+    }
+    r = .Waiting(k, end)
+    .Alone
+}
+
+/// Chords and rests with the number of the beam that each is in, if any.
+struct BeamList {
+    of: Vec<(ItemId, Option<u32>)> = []
+    run: BeamRun = .Nothing
+    beams: u32 = 0
+}
+
+fn BeamList.add(mut b: BeamList, id: ItemId, tick: Fraction, end: Fraction, mode: BeamMode) {
+    let k = b.of.len().to_u32()
+    let run = b.run
+    let beam: Option<u32> = match run.step(k, tick, end, mode, b.beams) {
+        .Alone => .None
+        .Starts(first) => {
+            b.of[first.to_u64()].1 = .Some(b.beams)
+            b.beams += 1
+            .Some(b.beams - 1)
+        }
+        .Joins(beam) => .Some(beam)
+    }
+    b.run = run
+    b.of.push((id, beam))
+}
+
+/// Which beam each of the grace notes before or after a chord is in.
+pub fn Score.grace_beams(s: Score, run: [ItemId]) -> Vec<(ItemId, Option<u32>)> {
+    let out = BeamList {}
+    for id in run {
+        let c = s.chord_rest(id)
+        out.add(id, FRACTION_ZERO, FRACTION_ZERO, if c.ty.hooks() > 0 { c.beam_mode } else { .None })
+    }
+    out.of
+}
+
+/// The chords and rests of a track in a measure, and which beam each is in as far as the measure tells. `over` is
+/// `s.over_bars()`.
+pub fn Score.track_beams(s: Score, over: OverBars, m: ItemId, track: u64) -> Vec<(ItemId, Option<u32>)> {
+    let staff = track / VOICES
+    if s.stemless(m, staff) { return [] }
+    let groups = s.groups(staff, s.tick(m))
+    let minimums = s.beat_minimums(over, m, track)
+    let out = BeamList {}
+    let prev = NO_ITEM
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() {
+        let id = s.el(seg, track)
+        if id.ok() {
+            let tick = s.segment(seg).rtick
+            out.add(id, tick, tick.add(s.chord_rest(id).ticks), s.beam_mode(over, id, prev, groups, minimums))
+            prev = id
+        }
+        seg = s.next_segment(seg, SEG_CHORD_REST)
+    }
+    out.of
+}
+
+/// Whether the first chord or rest of a track in a measure goes on with a beam of the measure before.
+pub fn Score.beam_comes_over(s: Score, m: ItemId, track: u64) -> bool {
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() && !s.el(seg, track).ok() { seg = s.next_segment(seg, SEG_CHORD_REST) }
+    if !seg.ok() || !(s.chord_rest(s.el(seg, track)).beam_mode is .Mid | .End | .Begin16 | .Begin32) { return false }
+    let before = s.prev_measure(m)
+    if !before.ok() { return false }
+    let c = s.first_child(before)
+    while c.ok() {
+        if s.kind(c) is .LayoutBreak && s.item(c).sub != LayoutBreakType.Nobreak.index().to_u16() { return false }
+        c = s.next(c)
+    }
+    let last = s.last_cr(before, track)
+    last.ok() && !(s.chord_rest(last).beam_mode is .End | .None) && (s.kind(last) is .Rest || s.chord_rest(last).ty.hooks() > 0)
+}
+
+/// Whether it is a chord with flags, or beams in their place, that sounds between `from` and `end`.
+priv fn Score.flags_within(s: Score, id: ItemId, from: Fraction, end: Fraction) -> bool {
+    s.kind(id) is .Chord && s.chord_rest(id).ty.hooks() > 0 && s.tick(id) < end && s.tick(id).add(s.actual_ticks(id)) > from
+}
+
+/// Whether a beam shows over a chord of a voice that sounds between `from` and `end` in a measure. Files and edits keep a
+/// beam only if something is set on it, with the chord or rest that it starts with. All others are as the grouping has
+/// them, and visible.
+fn Score.shows_beam(s: Score, m: ItemId, track: u64, from: Fraction, end: Fraction) -> bool {
+    let seg = s.first_segment(m, SEG_CHORD_REST)
+    while seg.ok() && !(s.el(seg, track).ok() && s.flags_within(s.el(seg, track), from, end)) { seg = s.next_segment(seg, SEG_CHORD_REST) }
+    if !seg.ok() { return false }
+    let all = s.track_beams(s.over_bars(), m, track)
+    let last: Option<u32> = .None
+    let visible = false
+    for i in 0..all.len() {
+        let (id, beam) = all[i]
+        let own = s.chord_rest(id).beam
+        if beam.is_none() {
+            visible = if own.ok() { s.is_visible(own) } else {
+                let after = s.next_measure(m)
+                i == 0 && s.beam_comes_over(m, track) || i + 1 == all.len() && after.ok() && s.beam_comes_over(after, track)
+            }
+        } else if beam != last {
+            visible = !own.ok() || s.is_visible(own)
+        }
+        last = beam
+        if visible && s.flags_within(id, from, end) { return true }
+    }
+    false
+}
