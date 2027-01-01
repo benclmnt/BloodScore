@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: GPL-3.0-only
+namespace ms_score
+
+// Which string and fret each note of a tablature has. Opening a file and editing ask the same rule (`StringData::fretChords`,
+// `Chord::cmdUpdateNotes`, `Note::updateFrettingForTiesAndBends`), so a score shows what its file will.
+
+/// Turns of the reader's rule after an edit. Notes only move to empty strings, so it settles at once or in a few; the limit is
+/// for safety.
+priv const MOST_TURNS: u64 = 8
+
+/// The strings of a staff for the chords from one tick to another, or to the end.
+priv struct Stretch {
+    board: Fretboard
+    from: Fraction
+    until: Option<Fraction>
+}
+
+/// Places that are worked out but not written yet, by the rows of `Score.notes`.
+priv struct Fitting {
+    places: Vec<Place>
+    /// Notes that got another place, some of them more than once.
+    moved: Vec<ItemId> = []
+    /// The measures with a chord that isn't at rest, one that a rule moves or has to look at closely. A turn can go through them
+    /// alone and nothing else moves, as long as it moves nothing itself.
+    restless: Vec<bool>
+    /// The measure in hand, and whether the strings of a tablature can change within it.
+    measure: u64 = 0
+    changing: bool = false
+    /// By staff, the strings looked up last.
+    stretches: Vec<Option<Stretch>>
+    /// The notes that sound with the chord in hand.
+    notes: Vec<ItemId> = []
+}
+
+priv fn Fitting.put(mut f: Fitting, s: Score, note: ItemId, at: Place) {
+    let row = s.at(note)
+    if f.places[row] == at { return }
+    f.places[row] = at
+    f.restless[f.measure] = true
+    f.moved.push(note)
+}
+
+/// Says where a note is played. If it moves, so it does on all staves that show it. If not, only a place that they have for it
+/// themselves is put right: a staff that says nothing of the strings goes on saying nothing.
+priv fn Fitting.share(mut f: Fitting, s: Score, note: ItemId, at: Place) {
+    let moves = f.places[s.at(note)] != at
+    f.put(s, note, at)
+    for twin in s.twin_notes(note) { if moves || f.places[s.at(twin)] is .At { .. } { f.put(s, twin, at) } }
+}
+
+/// The notes of the score whose place isn't the one that they are to have, with that. Nothing is written. As a file is opened
+/// the highest note of a string makes way first. With `.Untied`, for an edit, notes that are held keep their string as far as they
+/// can, and then the reader's rule is asked until nothing moves: what comes out is always what opening the file again shows.
+pub fn Score.misplaced(s: Score, first_to_go: MakeWay) -> Vec<(ItemId, Place)> {
+    // All tablatures of a part are fitted, not just those shown. A part that is hidden as a whole keeps its strings.
+    let staves = [i for i in 0..s.staves.len() if s.staves[i].types.any({ t => t.value.is_tab() }) && s.part_shown(s.staves[i].part)]
+    if staves.is_empty() { return [] }
+    let f = Fitting {
+        places: [n.place for n in s.notes], restless: [false for _ in s.measures], stretches: [.None for _ in s.staves],
+    }
+    f.turn(s, staves, first_to_go, true)
+    if first_to_go is .Untied && f.restless.contains(true) {
+        let every = false
+        for _ in 0..MOST_TURNS {
+            let before = f.places.clone()
+            f.turn(s, staves, .Highest, every)
+            if f.places == before { break }
+            every = true
+        }
+    }
+    [(n, f.places[s.at(n)]) for n in f.moved if f.places[s.at(n)] != s.note(n).place]
+}
+
+/// Goes once through every measure, or those with a chord that isn't at rest, in the order they are played.
+priv fn Fitting.turn(mut f: Fitting, s: Score, staves: [u64], first_to_go: MakeWay, every: bool) {
+    let tabs: Vec<u64> = []
+    let held: Vec<ItemId> = []
+    for i in 0..s.measures.len() {
+        if !every && !f.restless[i] { continue }
+        f.measure = i
+        let m = s.measures[i]
+        // A staff may be tablature for some measures only.
+        tabs.clear()
+        for staff in staves { if s.staff_type(staff, s.measure(m).tick).is_tab() { tabs.push(staff) } }
+        if tabs.is_empty() { continue }
+        let end = s.measure(m).tick.add(s.measure(m).ticks)
+        f.changing = false
+        for staff in tabs {
+            f.reach(s, staff, s.measure(m).tick)
+            if f.stretches[staff] is .Some(x) && x.until is .Some(t) && t < end { f.changing = true }
+        }
+        let seg = s.first_segment(m, SEG_CHORD_REST)
+        while seg.ok() {
+            held.clear()
+            for staff in tabs {
+                let first = staff * VOICES
+                for after in [false, true] {
+                    // The voices of a staff are placed together.
+                    if after { for t in first..first + VOICES { if s.is_chord(s.el(seg, t)) { f.fit(s, s.el(seg, t), first_to_go, mut held); break } } }
+                    for t in first..first + VOICES { if s.is_chord(s.el(seg, t)) { for g in s.graces(s.el(seg, t), after) { f.fit(s, g, first_to_go, mut held) } } }
+                }
+            }
+            // A tablature shows a held note where the one is that it goes on from. Other staves say where its own pitch is played.
+            for n in held { if s.staff_shown(s.staff_of(n)) { f.put(s, n, f.places[s.at(s.held_from(n))]) } }
+            seg = s.next_segment(seg, SEG_CHORD_REST)
+        }
+    }
+}
+
+/// Places the notes that sound with a chord on its staff.
+priv fn Fitting.fit(mut f: Fitting, s: Score, chord: ItemId, first_to_go: MakeWay, mut held: Vec<ItemId>) {
+    f.notes.clear()
+    s.strung_together(chord, mut f.notes)
+    for i in 0..f.notes.len() {
+        let n = f.notes[i]
+        let from = s.held_from(n)
+        if !from.ok() { continue }
+        held.push(n)
+        if first_to_go is .Untied && s.note(n).tie_back.ok() { f.share(s, n, f.places[s.at(from)]) }
+    }
+    let staff = s.staff_of(chord)
+    if f.changing { f.reach(s, staff, s.tick(chord)) }
+    let .Some(here) = f.stretches[staff] else { return }
+    if f.rests(s, here.board, first_to_go) { return }
+    let fitted = s.fret_notes(f.notes, here.board, first_to_go) { n => f.places[s.at(n)] }
+    f.restless[f.measure] = true
+    // Other staves can have a place of their own that no longer suits a pitch after an edit. One in a file stays as it is unless
+    // the tablature has to change.
+    for x in fitted { if first_to_go is .Untied || f.places[s.at(x.note)] != x.at { f.share(s, x.note, x.at) } }
+}
+
+/// Looks up the strings of a staff, unless those in hand still hold.
+priv fn Fitting.reach(mut f: Fitting, s: Score, staff: u64, tick: Fraction) {
+    if f.stretches[staff] is .Some(x) && x.from <= tick && (x.until is .None || x.until is .Some(t) && tick < t) { return }
+    f.stretches[staff] = .Some(Stretch { board: s.fretboard(staff, tick), from: tick, until: s.fretboard_until(staff, tick) })
+}
+
+/// Whether the notes in hand each have a string to themselves that has their pitch, and are in the same place on the other
+/// staves: then both rules leave them there. Most chords are like this, so it is asked first.
+priv fn Fitting.rests(f: Fitting, s: Score, board: Fretboard, first_to_go: MakeWay) -> bool {
+    let used: u64 = 0
+    for n in f.notes {
+        let at = f.places[s.at(n)]
+        let .At { string, .. } = at else { return false }
+        if string.to_u64() >= std.num.min(board.data.strings.len(), 64) { return false }
+        let bit = 1u64 << string.to_u64()
+        if (used & bit) != 0 { return false }
+        used |= bit
+        let .Some(pitch) = board.pitch(at) else { return false }
+        if pitch.key != s.note(n).pitch { return false }
+        if first_to_go is .Untied && s.twin_notes(n).any({ x => f.places[s.at(x)] is .At { .. } && f.places[s.at(x)] != at }) { return false }
+    }
+    true
+}
+
+priv fn Score.is_chord(s: Score, id: ItemId) -> bool { id.ok() && s.kind(id) is .Chord }
+
+/// Puts the notes of all tablatures on strings that have them, as they are drawn.
+pub fn Score.fit_frets(mut s: Score) { for (n, at) in s.misplaced(.Highest) { let row = s.at(n); s.notes[row].place = at } }
