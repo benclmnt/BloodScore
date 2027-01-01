@@ -567,7 +567,8 @@ fn inventory_score(mut out: Vec<Content>, mut display: Set<u32>, s: ms_score.Sco
             if !for_save && s.item(id).link != 0 { display.insert(s.item(id).link) }
             continue
         }
-        if s.is_generated(id) { continue }
+        // The ties between the pieces of a divided note are music, and saved.
+        if s.is_generated(id) && !(k is .Tie) { continue }
         if k is .Measure {
             // A repeat sign can cover neighbouring measures with only
             // rests in them. Their membership belongs to one staff.
@@ -1263,9 +1264,8 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
         .Pitch => r.kind is .Note | .Accidental | .Tie
         .TransposeBy => r.kind is .Note | .Accidental | .Tie | .Harmony | .Keysig
         .Grace => added && r.kind is .Note | .Chord | .Accidental
-        // Only ties between adjacent fragments are made and unmade
-        // by the bar lines. A written tie over other notes must survive.
-        .Rebar => !r.repeat && (r.kind is .Measure | .BarLine | .Rest | .Chord || r.kind is .Tie && r.pitch >= 0 ||
+        // Notes and their ties are compared as they sound (`sounding_rows`).
+        .Rebar => !r.repeat && (r.kind is .Measure | .BarLine | .Rest | .Chord ||
             r.kind is .Timesig && c.action == "time-signature")
         // Splitting a rest can leave fragments on either side. A bend
         // or glissando goes with the replaced attack, never with the
@@ -1286,9 +1286,9 @@ priv fn permits(c: Contract, r: Content, added: bool, end: ms_score.Fraction) ->
             }
             // The first attack keeps its slur and fermata. Only the
             // following attacks disappear as the new tuplet takes shape.
-            c.action == "type-action" && (r.kind is .ChordBracket | .Ornament | .TremoloSinglechord | .PartialTie | .LaissezVib ||
+            c.action == "type-action" && (r.kind is .ChordBracket | .Bend | .Ornament | .TremoloSinglechord | .PartialTie | .LaissezVib ||
                 // Those around notes go with them, and those around a grace note stay.
-                r.kind is .Parenthesis && r.note_side || r.kind is .Fermata && r.at > entered || r.kind is .MeasureRepeat && r.at == entered)
+                r.kind is .Parenthesis && r.note_side && !r.cue || r.kind is .Fermata && r.at > entered || r.kind is .MeasureRepeat && r.at == entered)
         }
         .Rhythm | .Divide => r.kind.is_chord_rest() || r.kind is .Tuplet | .Note | .Accidental || c.effect is .Rhythm && r.kind is .Tie
         _ => false
@@ -1661,6 +1661,7 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
         return compare_rows(before, paired_members(before, after), c)
     }
     if c.effect is .Swap && !c.swapped.is_empty() { return compare_rows(c.swapped, after, c) }
+    if c.effect is .Rebar { return compare_rows(sounding_rows(before), sounding_rows(after), c) }
     if c.effect is .Instrument {
         // A new transposition can respell notes, but cannot take away
         // a sounding pitch, change its properties or break a link.
@@ -1675,6 +1676,37 @@ pub fn check(before: [Content], after: [Content], c: Contract) -> Vec<Violation>
     if c.effect is .Staves(edit) { return check_staves(before, after, c, edit) }
     if c.effect is .AddPart { return c.check_part(before, after) }
     compare_rows(before, after, c)
+}
+
+// Bar lines divide notes and join them again, with ties between the
+// pieces. One row stands for the pieces of a note and has its whole
+// length. A tie to another voice, or to a note of another kind, stays.
+priv fn sounding_rows(rows: [Content]) -> Vec<Content> {
+    let ties: Set<(u32, u16, i32, u64)> = Set.new()
+    for r in rows {
+        if r.kind is .Tie && r.pitch >= 0 && r.track == r.track2 && r.grace == 0 { ties.insert((r.score, r.track, r.pitch, meter_word(r.at.reduced()))) }
+    }
+    let whole = Vec.with_capacity<Content>(rows.len())
+    // The note that each tie leads on from, by where its piece ends.
+    let held: Map<(u32, u16, i32, u64), (u64, ms_score.Fraction)> = Map.new()
+    let joined: Set<(u32, u16, i32, u64)> = Set.new()
+    for r in rows {
+        if !(r.kind is .Note) || r.grace != 0 || r.cue { whole.push(r); continue }
+        let key = (r.score, r.track, r.pitch, meter_word(r.at.reduced()))
+        let end = (r.score, r.track, r.pitch, meter_word(r.at.add(r.length).reduced()))
+        let i = whole.len()
+        if held.lookup(key) is .Some((first, from)) && !joined.contains((r.score, r.track, r.pitch, meter_word(from.reduced()))) &&
+            r == (Content { at: r.at, length: r.length, link: r.link, ..whole[first] }) {
+            joined.insert((r.score, r.track, r.pitch, meter_word(from.reduced())))
+            whole[first].length = whole[first].length.add(r.length)
+            i = first
+        } else { whole.push(r) }
+        if ties.contains(key) { held.insert(end, (i, r.at)) }
+    }
+    whole = whole.filter { r => !(r.kind is .Tie && r.pitch >= 0 && r.track == r.track2 && r.grace == 0 &&
+        joined.contains((r.score, r.track, r.pitch, meter_word(r.at.reduced())))) }
+    whole.sort()
+    whole
 }
 
 // A range takes the whole hairpin even when it begins in a previous
@@ -1741,9 +1773,14 @@ priv fn Contract.rhythm_mark(c: Contract, cuts: Overwrites, before: [Content], a
     let r = row
     let pair = r.kind is .TremoloTwochord
     let line = pair || voice_line(r.kind) && (!(r.kind is .Tie) || c.effect is .Divide)
-    if !line && !(r.kind is .Lyrics | .PartialTie | .LaissezVib) { return .Some(r) }
     let end = r.at.add(r.length)
     let source = cuts.anchor(r, r.at)
+    // An ornament and its signs start later with their shortened chord.
+    if r.kind is .Ornament || r.ornament_sign {
+        if source is .Moved(at) { r.at = at }
+        return .Some(r)
+    }
+    if !line && !(r.kind is .Lyrics | .PartialTie | .LaissezVib) { return .Some(r) }
     let tail = Content { track: if pair { r.track } else { r.track2 }, grace: r.grace2, ..r }
     let target = if line { cuts.anchor(tail, end) } else { LineAnchor.Kept }
     let incoming = r.kind is .PartialTie && !jumps_on(r)
@@ -2045,11 +2082,12 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     }
     // A syllable belongs to its chord, even when a single head moves.
     // Reserve the destination's own verses before merging other voices.
-    let verses: Set<(u16, u64, i32, bool)> = Set.new()
+    // All the words of one chord go together, even two of one verse.
+    let verses: Map<(u16, u64, i32, bool), u16> = Map.new()
     if c.effect is .Voice {
         for r in before {
             if r.score == 0 && r.kind is .Lyrics && voice_track(r.track, c.effect) == r.track {
-                verses.insert((r.track, meter_word(r.at.reduced()), r.verse, r.lyric_above))
+                verses.insert((r.track, meter_word(r.at.reduced()), r.verse, r.lyric_above), r.track)
             }
         }
     }
@@ -2224,6 +2262,8 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if before.any({ n => n.kind is .Note && n.score == r.score && n.track == r.track &&
                 n.at == r.at && n.pitch == r.pitch && n.length == r.length }) { continue }
         }
+        // A tie over other bars or beats ends with the typed-over note too.
+        if c.action == "type-action" && c.effect is .NoteInput && r.kind is .Tie && r.pitch < 0 && !c.keeps_entry_line(r) { continue }
         // Opening a chord breaks its outgoing tie or line when the second note
         // is overwritten. Protect ties which end before entry, and ones
         // leading to another voice or beyond the held interval.
@@ -2282,8 +2322,10 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
         }
         if c.effect is .Voice && r.kind is .Lyrics && r.score == 0 && c.selected(r, false) {
             let target = Content { track: voice_track(r.track, c.effect), ..r }
+            let verse = (target.track, meter_word(r.at.reduced()), r.verse, r.lyric_above)
             if r.track != target.track && has_at(before, r, r.at, .Chord) && !has_at(after, r, r.at, .Chord) &&
-                has_at(after, target, r.at, .Chord) && verses.insert((target.track, meter_word(r.at.reduced()), r.verse, r.lyric_above)) {
+                has_at(after, target, r.at, .Chord) && (verses.lookup(verse) ?? r.track) == r.track {
+                verses.insert(verse, r.track)
                 r = target
                 r.length = voice_extender(before, after, row, r)
             }
