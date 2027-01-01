@@ -55,31 +55,41 @@ priv fn BarGrid.keeps(g: BarGrid, tick: ms_score.Fraction) -> bool {
     lo < g.ticks.len() && g.ticks[lo] == tick
 }
 
-/// No command may silently move a navigation instruction to a different
-/// beat, lose an ending or merge two user breaks into one.
-fn Editor.keeps_edges(mut e: Editor, grid: BarGrid) -> bool {
-    for i in 0..e.doc.scores.len() {
-        if i != e.view.cur && (e.alone || !e.doc.is_used(i)) { continue }
-        if grid.lost_edge(e.doc.scores[i]) is .Some(measure) {
-            e.refusal = .Some(.BarBoundary { measure })
-            return false
-        }
-    }
-    true
+/// How a place in the music holds on to the bar line there.
+@derive(Copy)
+priv enum Grip {
+    /// A repeat, an ending, a jump or a marker: playback goes by the exact beat.
+    Exact
+    /// A bar line with a look of its own or the end of a section. It can
+    /// stand after the rests that fill up the last bar.
+    Closing
+    /// A line or page break. A new meter takes it to the end of its bar.
+    Layout
 }
 
-priv fn BarGrid.lost_edge(g: BarGrid, s: ms_score.Score) -> Option<i32> {
-    let m = s.measure_at(g.ticks[0])
-    while m.ok() && s.measure(m).tick < g.end {
+@derive(Copy)
+priv struct Edge {
+    tick: ms_score.Fraction
+    hold: Grip
+    measure: i32
+}
+
+/// Everything that stands on a bar line after `start` and up to `end`.
+/// Both the check for lost marks and the bars of a new meter go by it.
+priv fn edges_of(s: ms_score.Score, start: ms_score.Fraction, end: ms_score.Fraction) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let m = s.measure_at(start)
+    while m.ok() && s.measure(m).tick < end {
         let bar = s.measure(m)
-        let first = g.keeps(bar.tick)
-        let last = g.keeps(bar.tick.add(bar.ticks))
-        if !first && bar.repeat_start || !last && (bar.repeat_end || bar.repeat_jump) { return .Some(bar.no + 1) }
-        if !last && s.marked_end(m) { return .Some(bar.no + 1) }
+        let measure = bar.no + 1
+        let close = bar.tick.add(bar.ticks)
+        if bar.repeat_start { out.push(Edge { tick: bar.tick, hold: .Exact, measure }) }
+        if bar.repeat_end || bar.repeat_jump { out.push(Edge { tick: close, hold: .Exact, measure }) }
+        if s.marked_end(m) { out.push(Edge { tick: close, hold: .Closing, measure }) }
         let id = s.first_child(m)
         while id.ok() {
-            if s.kind(id) is .LayoutBreak && !last { return .Some(bar.no + 1) }
-            if s.kind(id) is .Jump | .Marker && !g.keeps(sign_tick(s, id)) { return .Some(bar.no + 1) }
+            if s.kind(id) is .LayoutBreak { out.push(Edge { tick: close, hold: if section_break(s, id) { .Closing } else { .Layout }, measure }) }
+            if s.kind(id) is .Jump | .Marker { out.push(Edge { tick: sign_tick(s, id), hold: .Exact, measure }) }
             id = s.next(id)
         }
         m = s.next_measure(m)
@@ -88,8 +98,64 @@ priv fn BarGrid.lost_edge(g: BarGrid, s: ms_score.Score) -> Option<i32> {
         if !(s.kind(id) is .Volta) { continue }
         let line = s.spanner(id)
         for tick in [line.tick, line.tick2()] {
-            if !g.keeps(tick) { return .Some(s.measure(s.measure_at(tick)).no + 1) }
+            if tick > start && tick <= end { out.push(Edge { tick, hold: .Exact, measure: s.measure(s.measure_at(tick)).no + 1 }) }
         }
     }
-    .None
+    [x for x in out if x.tick > start && x.tick <= end]
+}
+
+/// The same places in every view that shares these bars.
+priv fn Editor.shared_edges(e: Editor, start: ms_score.Fraction, end: ms_score.Fraction) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for i in 0..e.doc.scores.len() {
+        if i != e.view.cur && (e.alone || !e.doc.is_used(i)) { continue }
+        out.append_move(edges_of(e.doc.scores[i], start, end))
+    }
+    out
+}
+
+/// No command may silently move a navigation instruction to a different
+/// beat or lose an ending. Only a new `meter` may move breaks.
+fn Editor.keeps_edges(mut e: Editor, grid: BarGrid, meter: bool) -> bool {
+    for x in e.shared_edges(grid.ticks[0], grid.end) {
+        if grid.keeps(x.tick) || meter && x.hold is .Layout { continue }
+        e.refusal = .Some(.BarBoundary { measure: x.measure })
+        return false
+    }
+    true
+}
+
+/// A break on its way to the bar that `tick` falls in.
+@derive(Copy)
+struct MovedBreak {
+    id: ms_score.ItemId
+    tick: ms_score.Fraction
+}
+
+/// Of breaks that came from different bars to the same one, those that
+/// another makes needless: a new page is a new line too, and either
+/// outweighs keeping bars together. Sections stay whatever else is there.
+fn needless_breaks(s: ms_score.Score, breaks: [MovedBreak], bars: [ms_score.ItemId]) -> Set<ms_score.ItemId> {
+    let best: Map<ms_score.ItemId, (i32, ms_score.Fraction)> = Map.new()
+    for x in breaks {
+        let bar = ending_at(s, bars, x.tick)
+        let weight = break_weight(s, x.id)
+        if best.lookup(bar) is .Some(other) { if other.0 > weight { continue } }
+        best.insert(bar, (weight, x.tick))
+    }
+    let out: Set<ms_score.ItemId> = Set.new()
+    for x in breaks {
+        if section_break(s, x.id) { continue }
+        if best.lookup(ending_at(s, bars, x.tick)) is .Some(other) { if other.1 != x.tick { let _ = out.insert(x.id) } }
+    }
+    out
+}
+
+priv fn break_weight(s: ms_score.Score, id: ms_score.ItemId) -> i32 {
+    match ms_score.LayoutBreakType.from_int(s.get_int(id, .LayoutBreak)) ?? .Line {
+        .Nobreak => 0
+        .Line => 1
+        .Section => 2
+        .Page => 3
+    }
 }

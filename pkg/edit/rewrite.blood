@@ -486,7 +486,7 @@ fn Editor.write_voice(mut e: Editor, pieces: [Piece], track: u64, first: ms_scor
     .None
 }
 
-priv fn section_break(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+fn section_break(s: ms_score.Score, id: ms_score.ItemId) -> bool {
     s.kind(id) is .LayoutBreak && s.item(id).sub == ms_score.LayoutBreakType.Section.index().to_u16()
 }
 
@@ -510,11 +510,13 @@ fn ending_at(s: ms_score.Score, list: [ms_score.ItemId], tick: ms_score.Fraction
 /// Replaces the measures at positions `[from, to)` by ones of `sig` with the same music. Returns whether it
 /// could; the score is half done if not.
 fn Editor.rewrite_range(mut e: Editor, from: u64, to: u64, sig: ms_score.Fraction) -> bool {
-    let last = e.s().measure(e.s().measures[to - 1])
-    let k = last.tick.add(last.ticks).sub(e.s().measure(e.s().measures[from]).tick).div(sig).reduced()
+    let last = e.s().measure(e.s().measures[to - 1]).to_owned()
+    let start = e.s().measure(e.s().measures[from]).tick
+    let through = e.s().next_measure(e.s().measures[to - 1]).ok()
+    let k = last.tick.add(last.ticks).sub(start).div(sig).reduced()
     let lens: Vec<ms_score.Fraction> = []
     for _ in 0..(k.num + k.den - 1) / k.den { lens.push(sig) }
-    e.rebar(from, to, lens, sig, e.s().next_measure(e.s().measures[to - 1]).ok())
+    e.rebar(from, to, lens, sig, .Meter { through })
 }
 
 /// A written tie can skip intervening chords, as in a held arpeggio.
@@ -570,14 +572,23 @@ priv fn Editor.refuse_cut(mut e: Editor, measure: i32, track: u64) -> bool {
     false
 }
 
+/// What measures are divided anew for.
+enum Rebar {
+    /// A new meter, for the music up to the next one. `through`: more music follows.
+    Meter { through: bool }
+    /// A split or a join. Rests with one of these links stay apart.
+    Bars { anchors: Set<u32> }
+}
+
 /// Replaces the measures at positions `[from, to)` by ones as long as `lens`, which hold no less, with the nominal
 /// meter `sig` and the same music. Returns whether it could; the score is
 /// half done if not.
-fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], sig: ms_score.Fraction, through: bool, anchors: Set<u32> = Set.new()) -> bool {
+fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], sig: ms_score.Fraction, why: Rebar) -> bool {
+    let meter = why is .Meter { .. }
     let old = e.s().measures.slice(from, to)
     // Notes in a meter of their staff's own stay where they are; a new meter for all takes such staves only in its last
     // measure (`Score::rewriteMeasures`).
-    let whole = through || lens.all { l => l == sig }
+    let whole = meter || lens.all { l => l == sig }
     let blank = !(for m in old { if !is_empty_measure(e.s(), m) { break true } } else { false })
     for m in old {
         for i in 0..e.s().staves.len() {
@@ -596,7 +607,7 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     let last_bar = e.s().measure(old[old.len() - 1]).to_owned()
     let end = last_bar.tick.add(last_bar.ticks)
     let grid = bar_grid(start, end, lens)
-    if !e.keeps_edges(grid) { return false }
+    if !e.keeps_edges(grid, meter) { return false }
     let finish = grid.ticks[lens.len()]
     let fill = finish.sub(end)
     let numbers: Vec<(ms_score.Fraction, i32)> = [(e.s().measure(m).tick, e.s().measure(m).no + 1) for m in old]
@@ -606,7 +617,10 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
     // Use the same staff pairs to cut the rests and to link the rewritten music.
     let copies = e.doc.voice_map().staff_copies(e.view.cur)
     for t in 0..e.s().ntracks() {
-        let voice = e.read_voice(from, to, t, through, mut moved, anchors)
+        let voice = match why {
+            .Meter { through } => e.read_voice(from, to, t, through, mut moved, Set.new())
+            .Bars { anchors } => e.read_voice(from, to, t, false, mut moved, anchors)
+        }
         // Only staves with the same displayed slots share rest divisions.
         if copies[t / ms_score.VOICES] is .Some(pair) {
             cut_rests_like(e.s(), voices[pair.from * ms_score.VOICES + t % ms_score.VOICES], start, t, mut voice)
@@ -741,6 +755,8 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
         e.add(seg, x.id)
         if e.s().kind(x.id) is .BarLine { e.span_like_bars(seg, x.id) }
     }
+    let breaks = [MovedBreak { id: x.id, tick: if x.tick == end { finish } else { x.tick } } for x in marks if e.s().kind(x.id) is .LayoutBreak]
+    let needless = needless_breaks(e.s(), breaks, new)
     for x in marks {
         if e.s().kind(x.id) is .StafftypeChange {
             let m = e.s().measure_at(x.tick)
@@ -750,7 +766,7 @@ fn Editor.rebar(mut e: Editor, from: u64, to: u64, lens: [ms_score.Fraction], si
             e.add(m, x.id)
             continue
         }
-        if section_break(e.s(), x.id) { continue }
+        if section_break(e.s(), x.id) || needless.contains(x.id) { continue }
         let m = ending_at(e.s(), new, if x.tick == end { end.add(fill) } else { x.tick })
         e.add(m, x.id)
     }
@@ -1215,7 +1231,7 @@ pub fn Editor.split_measure(mut e: Editor, tick: ms_score.Fraction) -> bool {
     // Systems locked together from this measure on begin with its first part, but ones that end with it lose both.
     let last = ms_score.NO_ITEM
     for l in e.s().locks { if l.first == m && l.last != m { last = l.last } }
-    if !e.rebar(at, at + 1, [a, b], bar.timesig, false) { return false }
+    if !e.rebar(at, at + 1, [a, b], bar.timesig, .Bars { anchors: Set.new() }) { return false }
     if last.ok() {
         let first = e.s().measures[at]
         e.set_locks([if l.last == last { ms_score.SystemLock { first, last } } else { l } for l in e.s().locks])
@@ -1312,7 +1328,7 @@ priv fn Editor.write_joined(mut e: Editor, first: ms_score.ItemId, last: ms_scor
         }
     }
     let sig = e.s().measure(first).timesig
-    if !e.rebar(from, to, [if len == sig { sig } else { len }], sig, false, plan.anchors) { return false }
+    if !e.rebar(from, to, [if len == sig { sig } else { len }], sig, .Bars { anchors: plan.anchors.clone() }) { return false }
     let m = e.s().measures[from]
     // The last meter told within them goes on after them.
     for seg in segments_back(e.s(), m) {
