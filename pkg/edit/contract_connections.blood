@@ -16,6 +16,8 @@ struct ConnectionSite {
     remove: bool = false
     required: bool = false
     made: Option<NewHead> = .None
+    /// The articulations that a new chord takes over, each above and below the notes.
+    marks: Vec<(u64, u64)> = []
 }
 
 struct NewHead {
@@ -48,7 +50,8 @@ priv fn endpoint(s: ms_score.Score, score: u32, note: ms_score.ItemId) -> Conten
 // occupies its destination even when a later cut frees that attack.
 priv struct TieEnds {
     cuts: Set<ms_score.ItemId> = Set.new()
-    written: Set<ms_score.ItemId> = Set.new()
+    /// The site of the line to each destination.
+    written: Map<ms_score.ItemId, u64> = Map.new()
     returns: Set<ms_score.ItemId> = Set.new()
 }
 
@@ -75,6 +78,8 @@ enum TieDestination {
     Cut(ms_score.ItemId)
     Follow(ms_score.ItemId)
     JoinChord(ms_score.ItemId)
+    /// A new chord of the tied notes takes the place of the one there, as if they were repeated.
+    ReplaceChord(ms_score.ItemId)
     FillRest(ms_score.ItemId)
     Jump
 }
@@ -89,9 +94,9 @@ priv fn toggle_target(p: ms_score.Playing, s: ms_score.Score, n: ms_score.ItemId
     if p.leaves(s, s.parent(n)) { .Some(.Jump) } else { .None }
 }
 
-priv fn tie_destination(mode: TieMode, p: ms_score.Playing, s: ms_score.Score, n: ms_score.ItemId) -> Option<TieDestination> {
+priv fn tie_destination(mode: TieMode, p: ms_score.Playing, s: ms_score.Score, n: ms_score.ItemId, all: bool) -> Option<TieDestination> {
     if mode is .Toggle {
-        if toggle_target(p, s, n) is .Some(dest) { return .Some(dest) }
+        if all && toggle_target(p, s, n) is .Some(dest) { return .Some(dest) }
     } else if s.note(n).tie_for.ok() { return .None }
     let chord = s.parent(n)
     let slot = grace_slot(s, n)
@@ -104,6 +109,7 @@ priv fn tie_destination(mode: TieMode, p: ms_score.Playing, s: ms_score.Score, n
     if !next.ok() { return .None }
     if s.kind(next) is .Rest { return .Some(.FillRest(next)) }
     if !(s.kind(next) is .Chord) { return .None }
+    if mode is .Toggle && slot == 0 { return .Some(.ReplaceChord(next)) }
     let dest = s.nth_of_pitch(next, s.note(n).pitch, 0)
     if dest.ok() && shown_tpc(s, dest) == shown_tpc(s, n) { .Some(.Follow(dest)) }
     else { .Some(.JoinChord(next)) }
@@ -176,10 +182,15 @@ priv fn tie_sites(mut ends: TieEnds, mut sites: Vec<ConnectionSite>, dest: TieDe
     match dest {
         .Cut(old) => { let _ = ends.cuts.insert(old) }
         .Follow(to) => {
-            let _ = ends.written.insert(to)
             let back = s.note(to).tie_back
             if back.ok() { let _ = ends.cuts.insert(back) }
-            sites.push(ConnectionSite { owner, line: tie_line(head, endpoint(s, score, to)) })
+            let site = ConnectionSite { owner, line: tie_line(head, endpoint(s, score, to)) }
+            // A note has one tie that comes in: of a main note and its grace note that both go to it, the last.
+            if ends.written.lookup(to) is .Some(i) { sites[i] = move site }
+            else {
+                ends.written.insert(to, sites.len())
+                sites.push(move site)
+            }
         }
         .Jump => {
             if points.is_empty() { return }
@@ -190,6 +201,16 @@ priv fn tie_sites(mut ends: TieEnds, mut sites: Vec<ConnectionSite>, dest: TieDe
                 spelling: pair_word(s.note(n).tpc1, s.note(n).tpc2), length: s.actual_ticks(next), ..head }
             let made = NewHead { note, sign: sign_for_head(shown_tpc(s, n)) }
             sites.push(ConnectionSite { owner, line: tie_line(head, note), made: .Some(made) })
+        }
+        .ReplaceChord(next) => {
+            let line = tie_line(head, Content { at: s.tick(next), track: s.item(next).track, grace: 0, ..head })
+            let old = s.note(n).tie_for
+            // A tie that is there already is the same one again.
+            if old.ok() && content_of(s, old, score) is .Some(row) {
+                if (Content { link: 0, ..row }) == line { return }
+                let _ = ends.cuts.insert(old)
+            }
+            sites.push(ConnectionSite { owner, line })
         }
         .FillRest(next) => continue_tie(mut sites, s, source, head, next)
     }
@@ -213,6 +234,7 @@ priv fn continue_tie(mut sites: Vec<ConnectionSite>, s: ms_score.Score, source: 
     let sign = sign_for_head(shown_tpc(s, n))
     let spelling = pair_word(s.note(n).tpc1, s.note(n).tpc2)
     let prev = head
+    let marks = [(m.index(), m.facing(false).index()) for m in marks_to_go_on(s, s.parent(n))]
     let rest = first
     while left > ms_score.FRACTION_ZERO && rest.ok() && s.kind(rest) is .Rest {
         let row = content_of(s, rest, head.score) ?? return
@@ -238,7 +260,7 @@ priv fn continue_tie(mut sites: Vec<ConnectionSite>, s: ms_score.Score, source: 
             let run = RestRun { first: row, unit, release: .Some(release) }
             let made = NewHead { note, sign, rest: .Some(run) }
             let line = tie_line(prev, note)
-            sites.push(ConnectionSite { owner: source.owner, line, made: .Some(made) })
+            sites.push(ConnectionSite { owner: source.owner, line, made: .Some(made), marks: marks.clone() })
             prev = note
             at = at.add(note.length)
         }
@@ -357,6 +379,7 @@ priv fn Contract.resolve_ties(mut c: Contract, d: ms_score.Doc, from: u64, notes
     let src: view ms_score.Score = d.scores[from]
     let range = mode is .Toggle && notes.any { n => src.tick(n) != src.tick(notes[0]) }
     let views = tie_views(d, from, notes)
+    let again: Vec<ms_score.ItemId> = []
     for j in 0..views.len() {
         if views[j].is_empty() { continue }
         let s: view ms_score.Score = d.scores[if j == 0 { 0 } else { d.excerpts[j - 1].score }]
@@ -365,12 +388,21 @@ priv fn Contract.resolve_ties(mut c: Contract, d: ms_score.Doc, from: u64, notes
         if range {
             range_ties(mut ends, mut c.connections, playing, s, j.to_u32(), views[j])
         } else {
+            // Unless every note has one to go to, or a tie to lose, the toggle writes all of them again.
+            let all = views[j].all { head => toggle_target(playing, s, head.note).is_some() }
             for head in views[j] {
-                let dest = tie_destination(mode, playing, s, head.note) ?? continue
+                let dest = tie_destination(mode, playing, s, head.note, all) ?? continue
+                if j == 0 && dest is .ReplaceChord { again.push(head.note) }
                 tie_sites(mut ends, mut c.connections, dest, playing, s, j.to_u32(), head)
             }
         }
         ends.finish(mut c.connections, s, j.to_u32())
+    }
+    c.replacing.clear()
+    if !again.is_empty() {
+        let repeat = Contract { action: c.action.clone(), effect: .RepeatNotes, end_track: d.scores[0].ntracks() }
+        repeat.resolve_repetitions(d, again)
+        c.replacing.push(move repeat)
     }
     // The toggle is one transaction. An Add can skip individual
     // heads which already have ties.
@@ -514,10 +546,33 @@ priv fn ConnectionSite.group(site: ConnectionSite) -> (u32, u64, u64) {
     (site.owner, if site.line.kind is .PartialTie { site.line.value } else { 0 }, meter_word(site.line.at.add(site.line.length).reduced()))
 }
 
+/// What else comes and goes with a tie where it ends: the articulations of a new chord, and the automatic accidental, which a
+/// note doesn't show while it is tied to.
+priv fn ConnectionSite.account_signs(site: ConnectionSite, delta: [Violation], mut used: Vec<bool>) {
+    if !(site.line.kind is .Tie) { return }
+    let end = Content { at: site.line.at.add(site.line.length), track: site.line.track2, ..site.line }
+    let marks = site.marks.clone()
+    let sign = true
+    for i in first_change(delta, end)..delta.len() {
+        let r = delta[i].row
+        if r.score != end.score || r.at != end.at { break }
+        if used[i] || !same_beat(r, end) { continue }
+        if r.kind is .Articulation && delta[i].added {
+            let k = marks.find_index({ m => m.0 == r.value || m.1 == r.value }) ?? continue
+            let _ = try marks.remove(k)
+            used[i] = true
+        } else if sign && r.auto_sign && delta[i].added == site.remove {
+            sign = false
+            used[i] = true
+        }
+    }
+}
+
 fn check_connections(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
     // A cut already names every half tie it removes. The general
     // cleanup of unreachable lines must not consume those rows first.
-    let delta = compare_rows(before, after, Contract { action: c.action.clone() })
+    let delta = if c.replacing.is_empty() { compare_rows(before, after, Contract { action: c.action.clone() }) }
+        else { check(before, after, c.replacing[0]) }
     let used = Vec.filled(delta.len(), false)
     let matched = Vec.filled(c.connections.len(), false)
     // A written tie and the two half ties can each have their own
@@ -540,6 +595,7 @@ fn check_connections(before: [Content], after: [Content], c: Contract) -> Vec<Vi
             if site.owner != 0 { copies.insert(site.group(), group) }
             matched[j] = true
             used[i] = true
+            site.account_signs(delta, mut used)
             break
         }
     }
