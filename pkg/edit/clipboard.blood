@@ -36,6 +36,7 @@ priv struct Spot {
 /// A tie, slur, hairpin or other line, or a two-chord tremolo, with both ends in the clip.
 priv struct Strand {
     snap: Snap
+    scope: ms_score.Scope
     from: Option<Spot>
     to: Option<Spot>
     at: ms_score.Fraction
@@ -45,14 +46,40 @@ priv struct Strand {
     track2: Option<u64>
 }
 
+/// Where a copied range is going.
+@derive(Copy)
+priv enum Goal {
+    Anywhere
+    /// To this staff, at the same time.
+    Staff(u64)
+    /// Its one voice to this track, at the same time, where the marks and lines that are there stay (Score::cloneVoice).
+    Voice(u64)
+}
+
+priv fn Goal.bound(g: Goal, track: u64) -> ms_score.Bound {
+    match g {
+        .Anywhere => .Anywhere
+        .Staff(i) => .Beside(i * ms_score.VOICES + track % ms_score.VOICES)
+        .Voice(t) => .Beside(t)
+    }
+}
+
+fn Clip.is_voice(c: Clip) -> bool { c.goal is .Voice(_) }
+
+/// What a paste to track `t` of the clip takes away there: what a copy from where the clip comes from could bring.
+fn Clip.clears(c: Clip, t: u64) -> Clearing {
+    .PastedOver { breaths: c.breaths, by: if c.goal is .Anywhere { .Anywhere } else { .Beside(c.first + t) } }
+}
+
 /// What was copied from a range: `len` of time on `staves` staves.
 pub struct Clip {
     len: ms_score.Fraction
     staves: u64
     /// Of the staff's own time to score time, the same all over a clip.
     stretch: ms_score.Fraction
-    /// It is one voice for another place, which keeps the marks and lines it has (Score::cloneVoice).
-    one_voice: bool = false
+    goal: Goal
+    /// The first track that it was copied from.
+    first: u64
     /// A filtered copy leaves destination breaths untouched.
     breaths: bool
     /// Where each track starts; none for tracks with nothing in them.
@@ -289,30 +316,35 @@ fn spot_of(s: ms_score.Score, id: ms_score.ItemId, places: Map<ms_score.ItemId, 
     .Some(spot)
 }
 
-/// What a range paste takes over from a segment besides chords and rests, and replaces there. Tempos aren't: Read460::pasteStaff looks for
-/// them under a name that they are never written with.
-fn pasteable(kind: ms_score.ElementType) -> bool {
-    kind is .Dynamic | .Expression | .Symbol | .FretDiagram | .Image | .StaffText | .PlaytechAnnotation | .Capo | .StringTunings
-        | .FiguredBass | .Sticking | .Fermata | .HarpDiagram | .Harmony
+/// The selected range as a clip; none if there is no range or it can't be copied.
+pub fn Editor.copy_range(e: Editor) -> Option<Clip> { e.copy_to(.Anywhere) }
+
+fn Editor.copy_to(e: Editor, goal: Goal) -> Option<Clip> { if e.view.sel.is_range() && e.can_copy() { e.lift_range(goal) } else { .None } }
+
+/// A mark for a clip. Chords, rests, clefs and breaths are the music itself, and are lifted as such.
+priv fn lift_mark(s: ms_score.Score, x: ms_score.Held, f: Filter, chords: bool) -> Snap { lift(s, x.item(), f, chords) }
+
+/// Whether a mark or line is one for the voices that are copied. If one of them goes alone, those on another that say who they are
+/// for can count for it, too.
+priv fn is_for_copied(s: ms_score.Score, id: ms_score.ItemId, f: Filter, goal: Goal) -> bool {
+    f.has_voice(s.track(id)) || goal is .Voice(_) && s.kind(id).has_voice_assignment() && !s.goes_with_voice(id)
 }
 
-/// The selected range as a clip; none if there is no range or it can't be copied.
-pub fn Editor.copy_range(e: Editor) -> Option<Clip> { if e.view.sel.is_range() && e.can_copy() { e.lift_range() } else { .None } }
-
 /// Copies the selected range even if it cuts repeated measures in two.
-fn Editor.lift_range(e: Editor) -> Option<Clip> {
+fn Editor.lift_range(e: Editor, goal: Goal) -> Option<Clip> {
     let s = e.s()
     let r = e.view.sel
     let f = e.filter
     let first = r.first_track()
-    let out = Clip { len: r.to.sub(r.from), staves: r.staff_end - r.staff, stretch: s.time_stretch(r.staff, r.from), one_voice: f.one_voice, breaths: f.has(.Breath) }
+    let out = Clip { len: r.to.sub(r.from), staves: r.staff_end - r.staff, stretch: s.time_stretch(r.staff, r.from), goal, first, breaths: f.has(.Breath) }
     let places: Map<ms_score.ItemId, u64> = Map.new()
     let tuplets: Map<ms_score.ItemId, u64> = Map.new()
     let hanging: Vec<ms_score.ItemId> = []
+    let alone = goal is .Voice(_)
     let start = s.measure_at(r.from)
     for t in first..r.end_track() {
         out.starts.push(.None)
-        if !f.has_voice(t) && !f.one_voice { continue }
+        if !f.has_voice(t) && !alone { continue }
         let seg = s.first_segment(start, ms_score.SEGS_ALL)
         while seg.ok() && s.tick(seg) <= r.to {
             let here = seg
@@ -320,14 +352,13 @@ fn Editor.lift_range(e: Editor) -> Option<Clip> {
             let at = s.tick(here).sub(r.from)
             let ty = s.segment(here).ty
             let timed = ty == ms_score.SEG_CHORD_REST || ty == ms_score.SEG_TIME_TICK
-            let closing = !f.one_voice && closes(s, here)
+            let closing = !alone && closes(s, here)
             if if timed { at.num < 0 || at >= out.len && !hangs_at_bar_end(s, here) } else { !closing || at.num <= 0 || at > out.len } { continue }
             if timed {
                 let a = s.first_child(here)
                 while a.ok() {
-                    // The staff changes its instrument, not the voice.
-                    if s.track(a) == t && !s.is_generated(a) && (f.one_voice && !(s.kind(a) is .InstrumentChange) || pasteable(s.kind(a))) && f.has_voice_of(s, a) && f.takes(s, a) {
-                        let snap = lift(s, a, f, r.chords)
+                    if s.track(a) == t && !s.is_generated(a) && is_for_copied(s, a, f, goal) && f.takes(s, a) && s.held(a, goal.bound(t)) is .Some(x) {
+                        let snap = lift_mark(s, x, f, r.chords)
                         if s.kind(a) is .Harmony | .FretDiagram { snap.shift_chords(to_sounding(s, s.staff_of(a), s.tick(here))) }
                         out.events.push(Event { at, track: t - first, snap: move snap })
                     }
@@ -375,14 +406,13 @@ fn Editor.lift_range(e: Editor) -> Option<Clip> {
         let x = s.spanner(id)
         let t = s.track(id)
         if x.tick >= r.to { break }
-        if x.tick < r.from || t < first || t >= r.end_track() || !f.has_voice_of(s, id) || s.kind(id) is .Volta { continue }
-        if f.one_voice && !(s.kind(id) is .Slur | .HammerOnPullOff | .Hairpin && x.tick2() < r.to) { continue }
+        if x.tick < r.from || t < first || t >= r.end_track() || !is_for_copied(s, id, f, goal) { continue }
         if x.track2.to_u64() >= first && x.track2.to_u64() < r.end_track() { hanging.push(id) }
     }
     for id in hanging {
         let x = s.spanner(id)
         // Lines between notes are found by links, which a voice in another place has none of.
-        if f.one_voice && x.anchor is .Note && !(s.kind(id) is .Tie || s.kind(id).is_loose_tie()) { continue }
+        if alone && x.anchor is .Note && !(s.kind(id) is .Tie || s.kind(id).is_loose_tie()) { continue }
         if s.is_generated(id) && !(s.kind(id) is .Tie) || !f.takes(s, id) { continue }
         let on_notes = x.anchor is .Note | .Chord || s.kind(id) is .TremoloTwochord
         let loose = s.kind(id).is_loose_tie()
@@ -390,8 +420,9 @@ fn Editor.lift_range(e: Editor) -> Option<Clip> {
         let from = spot_of(s, start, places, f, r.chords)
         let to = spot_of(s, x.end, places, f, r.chords)
         if if loose { from.is_none() } else if on_notes { from.is_none() || to.is_none() } else { x.tick2() > r.to } { continue }
+        let .Some(line) = s.held(id, goal.bound(s.track(id))) else { continue }
         let track2: Option<u64> = if x.track2 == ms_score.NO_TRACK { .None } else { .Some(x.track2.to_u64() - std.num.min(first, x.track2.to_u64())) }
-        out.strands.push(Strand { snap: lift(s, id, f, r.chords), from, to, at: x.tick.sub(r.from), ticks: x.ticks,
+        out.strands.push(Strand { snap: lift_mark(s, line, f, r.chords), scope: s.scope(id), from, to, at: x.tick.sub(r.from), ticks: x.ticks,
             track: s.track(id) - first, track2 })
     }
     .Some(move out)
@@ -793,9 +824,9 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
         let .Some(from) = clip.starts[t] else { continue }
         let tick = dst.add(from)
         if voices[t] is .Shared(_) {
-            if !clip.one_voice {
-                e.delete_annotations(tick, end, base + t, base + t + 1, gone, .PastedOver { breaths: clip.breaths })
-                e.delete_spanners(tick, end, base + t, base + t + 1, gone)
+            if !clip.is_voice() {
+                e.delete_annotations(tick, end, base + t, base + t + 1, gone, clip.clears(t))
+                e.delete_spanners(tick, end, base + t, base + t + 1, gone, clip.clears(t))
             }
             continue
         }
@@ -809,23 +840,23 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
         }
         if t % ms_score.VOICES != 0 && !e.has_more_voices(tick, staff + t / ms_score.VOICES) {
             // Lines go also where they lead over several of its measures; MuseScore leaves them.
-            if !clip.one_voice { e.delete_spanners(tick, end, base + t, base + t + 1, gone) }
+            if !clip.is_voice() { e.delete_spanners(tick, end, base + t, base + t + 1, gone, clip.clears(t)) }
             // Only measures that have the voice: MuseScore leaves its notes there, under those pasted over them.
             let m = e.s().next_measure(e.s().measure_at(tick))
             while m.ok() && e.s().measure(m).tick < end {
                 let bar = e.s().measure(m).tick
                 if has_voice(e.s(), m, base + t) {
                     let stop = end.min(bar.add(e.s().measure(m).ticks))
-                    if !clip.one_voice { e.delete_annotations(bar, stop, base + t, base + t + 1, gone, .PastedOver { breaths: clip.breaths }) }
+                    if !clip.is_voice() { e.delete_annotations(bar, stop, base + t, base + t + 1, gone, clip.clears(t)) }
                     e.make_room(bar, base + t, stop.sub(bar))
                 }
                 m = e.s().next_measure(m)
             }
             continue
         }
-        if !clip.one_voice {
-            e.delete_annotations(tick, end, base + t, base + t + 1, gone, .PastedOver { breaths: clip.breaths })
-            e.delete_spanners(tick, end, base + t, base + t + 1, gone)
+        if !clip.is_voice() {
+            e.delete_annotations(tick, end, base + t, base + t + 1, gone, clip.clears(t))
+            e.delete_spanners(tick, end, base + t, base + t + 1, gone, clip.clears(t))
         }
         e.make_room(tick, base + t, end.sub(tick))
     }
@@ -858,7 +889,7 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
             e.put_down(snap, track)
         } else { e.put_heads(clip.events[i].snap, track, true, mut heads) }
         if kind.is_chord_rest() {
-            if clip.events[i].slash && !clip.one_voice {
+            if clip.events[i].slash && !clip.is_voice() {
                 let line = e.s().staff_type(track / ms_score.VOICES, tick).slash_style(track % ms_score.VOICES).line
                 for n in notes_of(e.s(), id) { e.set(n, .FixedLine, .Int(line)) }
             }
@@ -896,6 +927,8 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
     for i in 0..clip.strands.len() {
         let track = base + clip.strands[i].track
         if track >= (staff + staves) * ms_score.VOICES || voices[track - base] is .Shared(_) && !clip.strands[i].snap.own.item.kind.once_per_line() { continue }
+        // A line for everybody is there already if the passage is pasted over itself.
+        if clip.strands[i].scope is .Score && e.has_system_line(clip.strands[i], dst) { continue }
         // One that ends at the chord it starts from, or a grace note there, stays with the first part of it.
         // So does a tie that comes in from a jump: the others are tied to that one.
         let own = clip.strands[i].snap.own.item
@@ -924,6 +957,12 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
     e.settle()
     e.select_range(dst, end, staff, staff + staves)
     true
+}
+
+/// Whether everybody has such a line where the strand would come.
+priv fn Editor.has_system_line(e: Editor, x: Strand, dst: ms_score.Fraction) -> bool {
+    let s: view ms_score.Score = e.s()
+    s.spanners.any { id => s.kind(id) == x.snap.own.item.kind && s.spanner(id).tick == dst.add(x.at) && s.spanner(id).ticks == x.ticks && s.is_system_object(id) }
 }
 
 /// Whether a bar line at `dst` would come between the two chords of a copied tremolo or cut one. They are pasted without
