@@ -10,7 +10,7 @@ priv struct Location {
     priv measure: i32 = 0
     priv fraction: ms_score.Fraction = ms_score.FRACTION_ZERO
     priv grace: i32 = -1
-    priv note: i32 = 0
+    priv note: FileNote = FileNote {}
 }
 
 @derive(Copy)
@@ -43,7 +43,7 @@ priv fn location_delta(mut r: Reader) -> Location fails { Error } {
             "measures" => d.measure = r.number_within(limit)?,
             "fractions" => d.fraction = r.fraction()?,
             "grace" => d.grace = r.number_within(limit)?,
-            "notes" => d.note = r.number_within(limit)?,
+            "notes" => d.note = FileNote { raw: r.number_within(limit)? },
             _ => r.skip()?,
         }
     }
@@ -94,17 +94,13 @@ priv fn place(s: ms_score.Score, m: ms_score.ItemId, track: u64, offset: ms_scor
         measure: s.measure(m).ordinal.to_i32(), fraction: offset }
 }
 
-// Called after the chord has its notes in pitch order and its grace chords
-// attached. Neither is necessarily known when <Spanner> itself is read.
+// But for the number of a note, which only `ChordFile` and the reader know.
+// Called after the chord has its grace chords, which isn't necessarily so when <Spanner> itself is read.
 priv fn item_place(s: ms_score.Score, id: ms_score.ItemId, track: u64) -> Option<Location> {
     let seg = s.segment_of(id)
     if !seg.ok() { return .None }
     let p = place(s, s.segment(seg).measure, track, s.segment(seg).rtick)
-    let cr = id
-    if s.kind(id) == .Note {
-        cr = s.parent(id)
-        p.note = s.index_in_chord(id)
-    }
+    let cr = if s.kind(id) == .Note { s.parent(id) } else { id }
     if s.kind(cr) == .Chord && s.chord_rest(cr).grace != .Normal {
         p.grace = s.grace_index(cr)
     }
@@ -116,7 +112,7 @@ priv fn address(p: Location, d: Location) -> Option<ms_score.LinkPosition> {
     let f = sum.reduced()
     let staff = p.staff.to_i64() + d.staff.to_i64()
     .Some(ms_score.LinkPosition { bar: p.measure.to_i64() + d.measure.to_i64(), track: staff * ms_score.VOICES.to_i64() + p.voice.to_i64() + d.voice.to_i64(),
-        num: f.num, den: f.den, note: p.note.to_i64() + d.note.to_i64(), grace: d.grace })
+        num: f.num, den: f.den, note: p.note.raw.to_i64() + d.note.raw.to_i64(), grace: d.grace })
 }
 
 @derive(Eq, Hash)
@@ -130,7 +126,10 @@ priv struct SpanKey {
 priv fn connector_place(s: ms_score.Score, c: Connector) -> Option<Location> {
     // fillForElement adds note and grace indices, but never replaces the
     // track captured at <Spanner>, even if Chord::add reset the note's.
-    if s.kind(c.receiver) == .Measure { .Some(place(s, c.receiver, c.track, c.offset)) } else { item_place(s, c.receiver, c.track) }
+    if s.kind(c.receiver) == .Measure { return .Some(place(s, c.receiver, c.track, c.offset)) }
+    let p = item_place(s, c.receiver, c.track) ?? return .None
+    if s.kind(c.receiver) == .Note { p.note = number_read(s, c.receiver) }
+    .Some(p)
 }
 
 priv fn endpoint_key(r: Reader, s: ms_score.Score, c: Connector) -> Option<SpanKey> fails { Error } {
@@ -139,9 +138,8 @@ priv fn endpoint_key(r: Reader, s: ms_score.Score, c: Connector) -> Option<SpanK
     let there = address(p, c.delta) ?? fail r.invalid()
     let (start, end) = if c.id.ok() { (here, there) } else { (there, here) }
     let key = SpanKey { ty: c.kind.index().to_u16(), start, end }
-    // Studio numbers drum notes by staff line when saving, but by
-    // pitch on open. Both ends still name the drum and agree on the
-    // relative step. Match those instead of assuming either ordering.
+    // Earlier versions numbered drums by pitch, whatever their place in the file. Both ends of a tie still name the drum and
+    // agree on the relative step, so match those.
     if c.kind == .Tie && s.takes_percussion(s.parent(c.receiver)) {
         key.drum = s.note(c.receiver).pitch()
         key.end.note -= key.start.note
@@ -272,6 +270,7 @@ priv fn complete(mut s: ms_score.Score, c: Connector) -> bool {
     if !end.ok() { return false }
     if s.kind(c.receiver) is .Note {
         if !(s.kind(end) is .Chord) || to.note < 0 || to.note >= s.chord_rest(end).notes.to_i64() { return false }
+        let on = end
         end = s.first_child(end)
         if c.kind == .Tie {
             // The numbers of drum notes differ between saving and opening.
@@ -280,7 +279,7 @@ priv fn complete(mut s: ms_score.Score, c: Connector) -> bool {
             for _ in 1..s.chord_rest(chord).notes { if s.note(end).pitch() != pitch { end = s.next(end) } }
             if s.note(end).pitch() != pitch { return false }
         } else {
-            for _ in 0..to.note { end = s.next(end) }
+            end = note_read(s, on, FileNote { raw: to.note.to_i32() }) ?? return false
         }
     }
     end != c.receiver && bind_span(mut s, c.id, c.receiver, c.offset, end, ms_score.FRACTION_ZERO, track)
@@ -295,7 +294,7 @@ priv struct Pair {
 
 /// Whether the way there is the way back from an end that has this grace index.
 priv fn Location.faces(d: Location, back: Location, grace: i32) -> bool {
-    d.staff == -back.staff && d.voice == -back.voice && d.measure == -back.measure && d.note == -back.note && d.grace == grace
+    d.staff == -back.staff && d.voice == -back.voice && d.measure == -back.measure && d.note.raw == -back.note.raw && d.grace == grace
         && d.fraction == back.fraction.neg()
 }
 
@@ -306,7 +305,7 @@ priv fn miss(p: Location, d: Location, to: Location) -> Option<i64> {
     let ticks = (gap.num.to_i64() * 1000 / gap.den.to_i64()).abs() + 10000 * (p.measure + d.measure - to.measure).to_i64().abs()
     let voices = ms_score.VOICES.to_i64()
     let tracks = ((p.staff + d.staff - to.staff).to_i64() * voices + (p.voice + d.voice - to.voice).to_i64()).abs()
-    .Some(1000 * ticks + 100 * tracks + 10 * (p.note + d.note - to.note).to_i64().abs() + (d.grace - to.grace).to_i64().abs())
+    .Some(1000 * ticks + 100 * tracks + 10 * (p.note.raw + d.note.raw - to.note.raw).to_i64().abs() + (d.grace - to.grace).to_i64().abs())
 }
 
 /// Gives a line its ends. False if it can't have them.

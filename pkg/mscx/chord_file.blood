@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+namespace ms_mscx
+
+/// A note's number among those of its chord in a file, or the step between two such numbers. Only the reader and `ChordFile` make
+/// one: a place among the notes of a score is something else, as edits and staff lines move them.
+@derive(Copy, Eq)
+struct FileNote { priv raw: i32 = 0 }
+
+fn FileNote.step_to(a: FileNote, b: FileNote) -> FileNote { FileNote { raw: b.raw - a.raw } }
+
+priv fn write_file_note(mut w: Writer, tag: str, n: FileNote) { w.number(tag, n.raw) }
+
+/// The notes of a chord as a file has them: in which order they are written, and which number finds each. Both are empty for
+/// the order of now.
+struct ChordFile {
+    priv chord: ms_score.ItemId
+    priv written: Vec<ms_score.ItemId> = []
+    priv found: Vec<ms_score.ItemId> = []
+}
+
+/// The one place that decides it, for the notes, the lines between them and their parentheses.
+fn ChordFile.of(w: Writer, s: ms_score.Score, chord: ms_score.ItemId) -> ChordFile {
+    // Studio writes the order of now, and counts in it.
+    if !w.save.mode.is_native() || s.chord_rest(chord).notes < 2 { return ChordFile { chord } }
+    if s.takes_percussion(chord) {
+        // Drums stand in the order of their staff lines, but Studio looks for the ends of lines by pitch. Written by pitch, the
+        // place in the file is the number that finds them. Before it counts the notes in parentheses it sorts them by line.
+        if has_parens(w, s, chord) { return ChordFile { chord } }
+        let order = s.read_note_order(chord)
+        return ChordFile { chord, written: order.clone(), found: order }
+    }
+    let order = s.read_note_order(chord)
+    // Ties and bends can have moved notes to other strings. Written by string they are found where they are written.
+    if s.staff_type(s.staff_of(chord), s.tick(chord)).is_tab() { return ChordFile { chord, written: order.clone(), found: order } }
+    ChordFile { chord, found: order }
+}
+
+priv fn has_parens(w: Writer, s: ms_score.Score, chord: ms_score.ItemId) -> bool {
+    if !s.note_parens_for(chord, []).is_empty() { return true }
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        if w.parens.notes.contains(n) { return true }
+        n = s.next(n)
+    }
+    false
+}
+
+/// The note that is written as number `i`, after `last`.
+fn ChordFile.nth(c: ChordFile, s: ms_score.Score, i: u64, last: ms_score.ItemId) -> ms_score.ItemId {
+    if !c.written.is_empty() { c.written[i] } else if i == 0 { s.first_child(c.chord) } else { s.next(last) }
+}
+
+/// The number by which a line or a pair of parentheses finds a note of the chord.
+fn ChordFile.number(c: ChordFile, s: ms_score.Score, note: ms_score.ItemId) -> FileNote {
+    if c.found.is_empty() { return FileNote { raw: s.index_in_chord(note) } }
+    FileNote { raw: (std.slice.find_index(c.found) { x => x == note } ?? 0).to_i32() }
+}
+
+/// The number that a note had in the file it was just read from. For drums it is the place in the file, which is what Studio
+/// means when it writes: staff lines have moved them since. Others stand where the numbers of every version so far find them.
+priv fn number_read(s: ms_score.Score, note: ms_score.ItemId) -> FileNote {
+    let chord = s.parent(note)
+    if !s.takes_percussion(chord) { return FileNote { raw: s.index_in_chord(note) } }
+    let (n, k): (ms_score.ItemId, i32) = (s.first_child(chord), 0)
+    for _ in 0..s.chord_rest(chord).notes {
+        // Reading makes them one after the other.
+        if n.raw < note.raw { k += 1 }
+        n = s.next(n)
+    }
+    FileNote { raw: k }
+}
+
+/// The note of a chord just read that has a number, the other way round.
+priv fn note_read(s: ms_score.Score, chord: ms_score.ItemId, number: FileNote) -> Option<ms_score.ItemId> {
+    let n = s.first_child(chord)
+    for _ in 0..s.chord_rest(chord).notes {
+        if number_read(s, n) == number { return .Some(n) }
+        n = s.next(n)
+    }
+    .None
+}
+
+/// A bar with two chords of `notes` (what is in each `<Note>`) and a line from the `i`th of the first to the `j`th of the second.
+priv fn joined_bar(kind: str, a: [str], b: [str], i: u64, j: u64) -> str {
+    let step = j.to_i64() - i.to_i64()
+    let out = ""
+    for (notes, at, end) in [(a, i, "<$kind/><next><location><fractions>1/2</fractions><notes>$step</notes></location></next>"),
+        (b, j, "<prev><location><fractions>-1/2</fractions><notes>${0 - step}</notes></location></prev>")] {
+        let inside = ""
+        for k in 0..notes.len() {
+            let line = if k == at { "<Spanner type='$kind'>$end</Spanner>" } else { "" }
+            inside = "$inside<Note>$line${notes[k]}</Note>"
+        }
+        out = "$out<Chord><durationType>half</durationType>$inside</Chord>"
+    }
+    "<Measure><voice>$out</voice></Measure>"
+}
+
+/// Pitch and tuning of the notes at both ends of a line.
+@derive(Copy, Eq, Ord)
+priv struct Joined {
+    bar: i32
+    from: (i32, i32)
+    to: (i32, i32)
+}
+
+/// All lines, bar by bar.
+priv fn joined_notes(s: ms_score.Score) -> Vec<Joined> {
+    let out: Vec<Joined> = []
+    for i in 0..s.items.len() {
+        let id = ms_score.ItemId { raw: i.to_u32() }
+        if !s.alive(id) || !(s.kind(id) is .Glissando | .Noteline) { continue }
+        let (a, b) = (s.spanner(id).start, s.spanner(id).end)
+        out.push(Joined { bar: s.tick(a).ticks() / 1920, from: (s.note(a).pitch(), s.get_real(a, .Tuning).to_i32()), to: (s.note(b).pitch(), s.get_real(b, .Tuning).to_i32()) })
+    }
+    out.sort()
+    out
+}
+
+test "lines between any drums of two chords, and between unisons, come back to the same notes" {
+    let kit = "<Part><Staff><StaffType group='percussion'><name>perc5Line</name></StaffType></Staff><Instrument id='drumset'><useDrumset>1</useDrumset></Instrument></Part>"
+    // The pedal hi-hat (44) is the lowest by line, and not by pitch. Each chord is there in both directions.
+    let drums: Vec<Vec<i32>> = []
+    let all: Vec<i32> = [36, 38, 44, 49]
+    for set in 1..16u32 {
+        let some: Vec<i32> = []
+        for k in 0..4u64 { if set >> k.to_u32() & 1 == 1 { some.push(all[k]) } }
+        if some.len() > 3 { continue }
+        let back: Vec<i32> = []
+        for k in 0..some.len() { back.push(some[some.len() - 1 - k]) }
+        drums.push(some)
+        if back.len() > 1 { drums.push(back) }
+    }
+    for kind in ["Glissando", "NoteLine"] {
+        for pitched in [false, true] {
+            let chords: Vec<Vec<i32>> = if pitched { [[60], [60, 60], [60, 60, 60], [60, 60, 64], [60, 64, 64], [60, 64]] } else { drums.clone() }
+            let bars = ""
+            let want: Vec<Joined> = []
+            let bar: i32 = 0
+            for a in chords {
+                for b in chords {
+                    let (x, y): (Vec<str>, Vec<str>) = ([], [])
+                    for k in 0..a.len() { x.push("<pitch>${a[k]}</pitch><tuning>${k + 1}</tuning>") }
+                    for k in 0..b.len() { y.push("<pitch>${b[k]}</pitch><tuning>${k + 1}</tuning>") }
+                    for i in 0..a.len() {
+                        for j in 0..b.len() {
+                            bars.push(joined_bar(kind, x, y, i, j))
+                            want.push(Joined { bar, from: (a[i], i.to_i32() + 1), to: (b[j], j.to_i32() + 1) })
+                            bar += 1
+                        }
+                    }
+                }
+            }
+            let part = if pitched { "<Part><Staff/><Instrument/></Part>" } else { kit.clone() }
+            let s = load("lines.mscx", "<museScore version='4.70'><Score>$part<Staff>$bars</Staff></Score></museScore>", false)?
+            // A number means the place in the file for drums. Of unisons it says which is found after all have been read.
+            if pitched { want = joined_notes(s) }
+            assert want.len() == bar.to_u64()
+            for _ in 0..2 {
+                assert joined_notes(s) == want
+                s = load("lines.mscx", std.text.from_utf8(save_score(mut s, SaveMode.seeded(7)))?, false)?
+            }
+            assert joined_notes(s) == want
+        }
+    }
+}
