@@ -187,6 +187,7 @@ pub fn Editor.new(move doc: ms_score.Doc) -> Editor {
         for s in mut doc.scores { for i in 0..s.items.len() { for (old, link) in merged { if s.items[i].link == old { s.items[i].link = link } } } }
     }
     doc.forget_sounds()
+    doc.hold_looks()
     Editor { doc: move doc, history: UndoStack.new() }
 }
 
@@ -203,11 +204,30 @@ pub fn Editor.begin(mut e: Editor, name: str) {
 }
 
 priv fn Editor.start_step(mut e: Editor, name: str) {
+    e.catch_up()
     e.record_changes()
     if !e.doc.knows_sounds() { e.sounding = ms_score.Reach.whole() }
     e.settle_sounds()
     e.symbols = e.doc.symbol_players()
     e.history.begin(name, e.view)
+}
+
+/// What was done to the document without an action is no part of the next one.
+priv fn Editor.catch_up(mut e: Editor) {
+    if !e.doc.knows_looks() || e.doc.scores.any({ s => s.has_look_requests() }) { e.doc.hold_looks() }
+}
+
+/// Changes the document without an action, to something that a file could have: that can't be undone.
+pub fn Editor.rewrite(mut e: Editor, f: (mut ms_score.Doc) -> ()) {
+    e.doc.release_looks()
+    f(mut e.doc)
+    e.doc.hold_looks()
+}
+
+/// The document for who goes on with it without an editor.
+pub fn Editor.take_doc(mut e: Editor) -> ms_score.Doc {
+    e.doc.release_looks()
+    std.mem.replace(mut e.doc, ms_score.Doc {})
 }
 
 /// Records from here on what is changed in the edited score, for the linked staves and scores to follow.
@@ -236,6 +256,7 @@ priv fn Editor.finish_action(mut e: Editor, intermediate: bool) {
     e.pass_on_beams()
     if !e.projected { e.settle_arpeggios() }
     if e.changes_jump_ends() || e.changes_repeats() { e.drop_stale_lines() }
+    e.take_looks()
     e.show_in_rests()
     let timed = !e.inserted.is_empty()
     e.follow_links()
@@ -252,6 +273,7 @@ priv fn Editor.finish_action(mut e: Editor, intermediate: bool) {
     e.finish_left_marks()
     e.drop_removed()
     e.leave_old_rests()
+    e.settle_looks()
     e.thin_changes()
     // Visit the journal once, after the linked destinations have
     // settled and before ending the action would discard redo.
@@ -480,6 +502,7 @@ fn Editor.turn_to(mut e: Editor, score: u64) -> u64 {
     if score == e.view.cur { return score }
     e.settle()
     e.finish_marks()
+    e.take_looks()
     e.signs.clear()
     e.unshared.clear()
     e.renewed.clear()
@@ -495,6 +518,7 @@ fn Editor.turn_to(mut e: Editor, score: u64) -> u64 {
 /// Takes back everything since `begin`.
 pub fn Editor.rollback(mut e: Editor) {
     let before = e.history.before() ?? return
+    for s in mut e.doc.scores { s.forget_look_requests() }
     let doc = std.mem.replace(mut e.doc, ms_score.Doc {})
     let reached = std.mem.take(mut e.reached)
     let heirs = std.mem.take(mut e.heirs)
@@ -1120,11 +1144,12 @@ fn Editor.set_alone(mut e: Editor, id: ms_score.ItemId, pid: ms_score.Pid, value
     // An open key that gets a mode is a key without accidentals; one with signs of its own keeps them. No file can hold signs of
     // its own that it doesn't have, together with a mode.
     if pid is .KeysigMode && value != .Int(ms_score.KeyMode.None.to_int()) && e.s().key_sigs[e.s().at(id)].syms.is_empty() { e.edit_key(id) { mut k => k.custom = false } }
-    e.touch_prop(id, pid)
+    let held = e.s().holds_look(id, pid)
+    if !held { e.touch_prop(id, pid) }
     if e.s().is_generated(id) && (e.s().kind(id).is_chord_part() || e.s().kind(id) is .BarLine | .Lyricsline) { e.doc.scores[e.view.cur].items[id.index()].flags &= ~ms_score.GENERATED }
-    e.doc.scores[e.view.cur].items[id.index()].flags &= ~ms_score.UNCOUNTED_STYLE
+    if !held { e.doc.scores[e.view.cur].items[id.index()].flags &= ~ms_score.UNCOUNTED_STYLE }
     e.doc.scores[e.view.cur].set(id, pid, value.clone())
-    e.doc.scores[e.view.cur].face_mark(id, pid)
+    if held { e.take_looks() } else { e.doc.scores[e.view.cur].face_mark(id, pid) }
     e.share_switch(id, pid)
     if pid is .Symbol | .IntervalAbove | .OrnamentShowCueNote && e.s().kind(id) is .Ornament { e.settle_cue(id) }
     if pid is .BeamMode && e.s().kind(id).is_chord_rest() { e.hide_new_looks(id) }
@@ -1152,8 +1177,8 @@ fn Editor.set_alone(mut e: Editor, id: ms_score.ItemId, pid: ms_score.Pid, value
     }
 }
 
-/// Whether a mark follows the score is one choice for it and its copy on a multimeasure rest. Files have it on both, or what the
-/// copy says would count again when they are opened.
+/// Whether something follows the score is one choice for it and its copy on a multimeasure rest. Files have it on both, or what the
+/// copy says would count again when they are opened. Marks have theirs in the table.
 priv fn Editor.share_switch(mut e: Editor, id: ms_score.ItemId, pid: ms_score.Pid) {
     if !pid.is_link_switch() { return }
     let shown = e.s().stored_copy(id)
@@ -1219,12 +1244,14 @@ fn Editor.reset_alone(mut e: Editor, id: ms_score.ItemId, pid: ms_score.Pid, who
     if pid is .BarlineShowTips { return e.set_alone(id, pid, e.s().default(id, pid)) }
     let moves = pid is .Placement && e.s().get(id, pid) != e.s().reset_value(id, pid)
     if moves { e.loosen_moving(id, pid) }
-    e.touch_prop(id, pid, .Reset(whole))
+    let held = e.s().holds_look(id, pid)
+    if !held { e.touch_prop(id, pid, .Reset(whole)) }
     let words = pedal_words(e.s(), id, pid)
     e.doc.scores[e.view.cur].reset(id, pid)
+    if held { e.take_looks() }
     if pid is .Symbol | .IntervalAbove | .OrnamentShowCueNote && e.s().kind(id) is .Ornament { e.settle_cue(id) }
     e.keep_pedal_words(id, words)
-    e.doc.scores[e.view.cur].face_mark(id, pid)
+    if !held { e.doc.scores[e.view.cur].face_mark(id, pid) }
     e.share_switch(id, pid)
     if e.s().kind(id) is .StafftypeChange && e.s().parent(id).ok() { e.install_staff_type(id) }
 }
@@ -1251,6 +1278,7 @@ pub fn Editor.set_style(mut e: Editor, sid: ms_score.Sid, value: ms_score.PropVa
     let old = e.doc.scores[e.view.cur].change_style(sid, value.clone())
     let texts = if old == value { [] } else { e.doc.scores[e.view.cur].restyle_texts() }
     e.note_change(.Style { sid, value: Box.new(move old), texts: move texts, styled: move styled })
+    e.take_looks()
     if sid is .FretStrings | .FretFrets { e.resize_fretboards() }
 }
 
