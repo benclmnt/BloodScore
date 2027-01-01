@@ -25,12 +25,13 @@ priv struct ClipTuplet {
     outer: Option<u64> = .None
 }
 
-/// The end of a line in a clip: event `event`, or its grace chord `grace`, and there the copy of the note `note` (`Snap.was`).
+/// The end of a line in a clip: event `event`, or the copy of `item` there, one of its notes or grace chords (`Snap.was`).
 @derive(Copy)
 priv struct Spot {
     event: u64
-    grace: Option<u64> = .None
-    note: Option<ms_score.ItemId> = .None
+    /// At or in a grace chord.
+    grace: bool = false
+    item: Option<ms_score.ItemId> = .None
 }
 
 /// A tie, slur, hairpin or other line, or a two-chord tremolo, with both ends in the clip.
@@ -300,17 +301,12 @@ fn spot_of(s: ms_score.Score, id: ms_score.ItemId, places: Map<ms_score.ItemId, 
     let .Some(event) = places.lookup(main) else { return .None }
     let spot = Spot { event }
     if main != cr {
-        let n: u64 = 0
-        let c = s.first_child(main)
-        while c.ok() && c != cr {
-            if s.kind(c) is .Chord { n += 1 }
-            c = s.next(c)
-        }
-        spot.grace = .Some(n)
+        spot.grace = true
+        spot.item = .Some(cr)
     }
     if cr != id {
         if !taken_notes(s, cr, f, chords).contains(id) { return .None }
-        spot.note = .Some(id)
+        spot.item = .Some(id)
     }
     .Some(spot)
 }
@@ -663,11 +659,9 @@ fn Editor.paste_cr(mut e: Editor, cr: ms_score.ItemId, tick: ms_score.Fraction, 
         let d = list[0]
         if last.ok() {
             if kind is .Chord {
-                let next = e.rest_of(last, d)
+                let (next, copies) = e.rest_of(last, d)
                 e.place(next, at, tuplet)
-                let a = notes_of(e.s(), last)
-                let b = same_notes(e.s(), last, next)
-                for i in 0..a.len() { let _ = e.tie(a[i], b[i]) }
+                for n in notes_of(e.s(), last) { if copies.of(n) is .Some(to) { let _ = e.tie(n, to) } }
                 last = next
             } else { last = e.add_rest(at, track, d, tuplet) }
         } else {
@@ -725,31 +719,15 @@ priv fn Editor.fill_voice_gaps(mut e: Editor, m: ms_score.ItemId, t: u64) {
     }
 }
 
-/// The item a line ends at, now that its event is in the score, with the notes of the clip as `heads`.
-fn landed(s: ms_score.Score, spot: Option<Spot>, pasted: [Pasted], heads: Map<ms_score.ItemId, ms_score.ItemId>, end: bool) -> ms_score.ItemId {
+/// The item a line ends at, now that its event is in the score, with the `copies` made of the clip's.
+fn landed(s: ms_score.Score, spot: Option<Spot>, pasted: [Pasted], copies: Copies, end: bool) -> ms_score.ItemId {
     let .Some(p) = spot else { return ms_score.NO_ITEM }
     let id = if end { pasted[p.event].first } else { pasted[p.event].last }
     if !id.ok() { return id }
-    if p.grace is .Some(n) {
-        let k: u64 = 0
-        let c = s.first_child(pasted[p.event].first)
-        id = ms_score.NO_ITEM
-        while c.ok() {
-            if s.kind(c) is .Chord {
-                if k == n { id = c }
-                k += 1
-            }
-            c = s.next(c)
-        }
-    }
-    if p.note is .Some(note) {
-        let head = heads.lookup(note) ?? return ms_score.NO_ITEM
-        if s.parent(head) == id { return head }
-        // The chord was divided, and the line goes on from the last part of it.
-        let i = std.slice.find_index(notes_of(s, s.parent(head))) { n => n == head } ?? return ms_score.NO_ITEM
-        return same_notes(s, s.parent(head), id)[i]
-    }
-    id
+    let .Some(was) = p.item else { return id }
+    let item = copies.of(was) ?? return ms_score.NO_ITEM
+    // A chord can be divided, and a line goes on from the last part of it.
+    if p.grace || end { item } else { held_in(s, item, id) ?? ms_score.NO_ITEM }
 }
 
 /// Pastes a clip at `dst` with its top staff on `staff`, replacing what is there, and selects it. False, with
@@ -868,7 +846,7 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
         if clip.strands[i].to is .Some(p) { let _ = paired.insert(p.event) }
     }
     let pasted: Vec<Pasted> = []
-    let heads: Map<ms_score.ItemId, ms_score.ItemId> = Map.new()
+    let copies = Copies.new()
     let harmonies: Vec<ms_score.ItemId> = []
     for i in 0..clip.events.len() {
         pasted.push(Pasted {})
@@ -886,7 +864,7 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
             let snap = clip.events[i].snap.clone()
             snap.shift_chords(to_sounding(e.s(), track / ms_score.VOICES, tick).flipped())
             e.put_down(snap, track)
-        } else { e.put_heads(clip.events[i].snap, track, true, mut heads) }
+        } else { e.put_copies(clip.events[i].snap, track, true, mut copies) }
         if kind.is_chord_rest() {
             if clip.events[i].slash && !clip.is_voice() {
                 let line = e.s().staff_type(track / ms_score.VOICES, tick).slash_style(track % ms_score.VOICES).line
@@ -931,12 +909,12 @@ pub fn Editor.paste_clip(mut e: Editor, clip: Clip, dst: ms_score.Fraction, staf
         let own = clip.strands[i].snap.own.item
         let comes_in = own.kind is .PartialTie && own.sub == ms_score.PartialSpannerDirection.Incoming.index().to_u16()
         let within = if clip.strands[i].from is .Some(a) && clip.strands[i].to is .Some(b) { a.event == b.event } else { comes_in }
-        if own.kind is .Tie && within && clip.strands[i].to is .Some(b) && b.grace.is_some() && pasted[b.event].first != pasted[b.event].last {
+        if own.kind is .Tie && within && clip.strands[i].to is .Some(b) && b.grace && pasted[b.event].first != pasted[b.event].last {
             e.refuse_division(pasted[b.event].first)
             return false
         }
-        let from = landed(e.s(), clip.strands[i].from, pasted, heads, within)
-        let to = landed(e.s(), clip.strands[i].to, pasted, heads, true)
+        let from = landed(e.s(), clip.strands[i].from, pasted, copies, within)
+        let to = landed(e.s(), clip.strands[i].to, pasted, copies, true)
         if own.kind is .TremoloTwochord && e.parts_tremolo(clip, clip.strands[i], dst) { continue }
         if (clip.strands[i].from.is_some() && !from.ok()) || (clip.strands[i].to.is_some() && !to.ok()) { continue }
         e.paste_strand(clip.strands[i], from, to, dst, base)
