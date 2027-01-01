@@ -165,60 +165,119 @@ pub fn Cut.bars(cut: Cut, s: ms_score.Score) -> (ms_score.ItemId, ms_score.ItemI
     (first, last)
 }
 
-// These lines govern playback on every staff and voice.
-priv fn global_line(kind: ms_score.ElementType) -> bool { kind is .GradualTempoChange | .Volta }
+/// One end of a line: where it is in the score that the selection is taken from.
+@derive(Copy, Eq)
+pub struct LineEnd {
+    pub track: u64
+    pub tick: ms_score.Fraction
+}
 
-// A closing connector on the first omitted beat belongs on the new
-// final barline. Keep octave shifts, sustain and changes in loudness
-// over the retained interval even when neither endpoint is inside.
-// Leave interior staff lines to the usual anchor checks below.
-priv fn cut_line(mut index: SpanIndex, s: ms_score.Score, cut: Cut, id: ms_score.ItemId, sequence: u32, test_mode: bool) -> bool {
-    let system = global_line(s.kind(id))
+/// What a selection has of a line: one between notes or chords whole or not at all, any other as far as its measures go.
+@derive(Copy, Eq)
+pub enum CutLine {
+    Omit
+    Whole { from: LineEnd, to: LineEnd }
+    Clip { from: LineEnd, to: LineEnd }
+}
+
+/// The one place that decides this for both ends of a line, for writing it and for checking the file.
+pub fn Cut.line(cut: Cut, s: ms_score.Score, id: ms_score.ItemId) -> CutLine {
     let sp = s.spanner(id)
-    if !system && (test_mode || !s.kind(id).is_line() || sp.anchor == .Chord || sp.ticks.is_zero()) { return false }
+    if s.hangs_on_chords(id) {
+        if cut.some && !(cut.holds(s, sp.start) && cut.holds(s, sp.end)) { return .Omit }
+        return .Whole { from: LineEnd { track: s.track(sp.start), tick: s.tick(sp.start) }, to: LineEnd { track: s.track(sp.end), tick: s.tick(sp.end) } }
+    }
+    // Slurs, and lines from note to note, aren't written without them.
+    if s.kind(id) == .Slur || sp.anchor == .Note { return .Omit }
+    let track = s.track(id)
+    let track2 = if sp.track2 == ms_score.NO_TRACK { track } else { sp.track2.to_u64() }
+    if !cut.some { return .Whole { from: LineEnd { track, tick: sp.tick }, to: LineEnd { track: track2, tick: sp.tick2() } } }
     let (first, last) = cut.bars(s)
-    if !first.ok() || !last.ok() { return true }
+    let .Some(host) = cut.line_track(s, id) else { return .Omit }
+    if !first.ok() || !last.ok() { return .Omit }
+    if sp.track2 == ms_score.NO_TRACK || !cut.has_track(track2) { track2 = host }
     let start = s.measure(first).tick
     let end = s.measure(last).tick.add(s.measure(last).ticks)
-    if sp.tick >= end || sp.tick2() <= start { return true }
-    let clipped = sp.tick < start || sp.tick2() > end
-    let staff = s.staff_of(id)
-    // SpannerFilter::isMultiStaffSpanner and PlaybackContext::applyDynamic:
-    // a pedal and an instrument-wide wedge follow the part, even when
-    // both original endpoints are well inside the selected measures.
-    let instrument = s.kind(id) == .Pedal || s.kind(id) == .Hairpin && s.voice_assignment(id) == .AllVoiceInInstrument
-    if !system && !instrument {
-        if clipped && !(s.kind(id) is .Ottava | .Hairpin) || !clipped && sp.tick2() != end { return false }
-    }
-    if clipped && s.kind(id) == .GradualTempoChange { index.printed_only.insert(id) }
-    let track = s.track(id)
-    if !cut.has_staff(staff) {
-        if !system && (!instrument || staff >= s.staves.len() || !cut.has_part(s.part_of(staff))) { return true }
-        // Prefer a retained copy, or the first omitted one. Pedal signs
-        // for the same sustain can have different hooks on each staff
-        // without being linked (pedal-3); don't pile them on one staff.
-        let link = s.item(id).link
-        let pedal = s.kind(id) == .Pedal
-        if link != 0 || pedal {
-            let earlier = true
-            for other in s.spanners {
-                if other == id { earlier = false; continue }
-                let dest = s.staff_of(other)
-                if s.is_generated(other) || !earlier && !cut.has_staff(dest) { continue }
-                if !system && (dest >= s.staves.len() || s.staves[dest].part != s.staves[staff].part) { continue }
-                if link != 0 && s.item(other).link == link { return true }
-                if pedal && s.kind(other) == .Pedal && s.spanner(other).tick == sp.tick && s.spanner(other).ticks == sp.ticks
-                    && s.get_bool(other, .Play) == s.get_bool(id, .Play) { return true }
-            }
+    // One without length is in the bar that it starts, or the last.
+    let inside = if sp.ticks.is_zero() { sp.tick >= start && (sp.tick < end || sp.tick == end && end == s.end_tick()) }
+        else { sp.tick < end && sp.tick2() > start }
+    if !inside { return .Omit }
+    let from = LineEnd { track: host, tick: if sp.tick < start { start } else { sp.tick } }
+    let to = LineEnd { track: track2, tick: if sp.tick2() > end { end } else { sp.tick2() } }
+    // To leave out what goes past the selection, as Studio comes to, say .Omit here.
+    if sp.tick < start || sp.tick2() > end { .Clip { from, to } } else { .Whole { from, to } }
+}
+
+/// Whether a line is written with the chords, rests or notes at its ends. The others stand at their beats.
+priv fn ms_score.Score.hangs_on_chords(s: ms_score.Score, id: ms_score.ItemId) -> bool {
+    let sp = s.spanner(id)
+    (s.kind(id) == .Slur || sp.anchor is .Chord | .Note) && sp.start.ok() && sp.end.ok()
+}
+
+/// The track that a selection has a line on, if its staves and voices have it.
+priv fn Cut.line_track(cut: Cut, s: ms_score.Score, id: ms_score.ItemId) -> Option<u64> {
+    let (track, staff, scope) = (s.track(id), s.staff_of(id), s.scope(id))
+    if scope is .Notes | .Voice | .Setup && !cut.voices[s.voice(id)] { return .None }
+    if cut.has_staff(staff) { return .Some(track) }
+    let moves = scope is .Score || scope is .Player && staff < s.staves.len() && cut.has_part(s.part_of(staff))
+    if !moves { return .None }
+    // Prefer a retained copy, or the first omitted one. Pedal signs
+    // for the same sustain can have different hooks on each staff
+    // without being linked (pedal-3); don't pile them on one staff.
+    let link = s.item(id).link
+    let pedal = s.kind(id) == .Pedal
+    if link != 0 || pedal {
+        let sp = s.spanner(id)
+        let earlier = true
+        for other in s.spanners {
+            if other == id { earlier = false; continue }
+            let dest = s.staff_of(other)
+            if s.is_generated(other) || !earlier && !cut.has_staff(dest) { continue }
+            if !(scope is .Score) && (dest >= s.staves.len() || s.staves[dest].part != s.staves[staff].part) { continue }
+            if link != 0 && s.item(other).link == link { return .None }
+            if pedal && s.kind(other) == .Pedal && s.spanner(other).tick == sp.tick && s.spanner(other).ticks == sp.ticks
+                && s.get_bool(other, .Play) == s.get_bool(id, .Play) { return .None }
         }
-        track = (if system { cut.staff } else { std.num.max(cut.staff, s.part_of(staff).staff) }) * ms_score.VOICES
     }
-    let track2 = if sp.track2 == ms_score.NO_TRACK || !cut.has_staff(sp.track2.to_u64() / ms_score.VOICES) { track } else { sp.track2.to_u64() }
-    let a = if sp.tick <= start { place(s, first, track, ms_score.FRACTION_ZERO) } else { item_tick_place(s, track, sp.tick) }
-    let b = if sp.tick2() >= end { place(s, last, track2, s.measure(last).ticks) } else { item_tick_place(s, track2, sp.tick2()) }
-    index.events.push(SpanEvent { id, here: a, there: b, sequence })
-    index.events.push(SpanEvent { id, here: b, there: a, sequence: sequence + 1 })
-    true
+    .Some((if scope is .Score { cut.staff } else { std.num.max(cut.staff, s.part_of(staff).staff) }) * ms_score.VOICES)
+}
+
+/// Both ends of a line between beats. A reopenable file gets its lines only through this, so it can't have half of one.
+priv fn SpanIndex.push_line(mut index: SpanIndex, id: ms_score.ItemId, from: Location, to: Location, sequence: u32) {
+    index.events.push(SpanEvent { id, here: from, there: to, sequence })
+    index.events.push(SpanEvent { id, here: to, there: from, sequence: sequence + 1 })
+}
+
+/// Puts a line between beats into a file as far as the cut has it, and returns where it ends. `hosted` for a file that is
+/// opened again: an end that no segment would take gets one of its own.
+priv fn index_line(mut index: SpanIndex, s: ms_score.Score, cut: Cut, id: ms_score.ItemId, sequence: u32, hosted: bool) -> Option<Location> {
+    let plan = cut.line(s, id)
+    let (from, to) = match plan {
+        .Omit => return .None
+        .Whole { from, to } | .Clip { from, to } => (from, to)
+    }
+    if from.track >= s.ntracks() || to.track >= s.ntracks() || !s.measure_at(from.tick).ok() { return .None }
+    if plan is .Clip && s.kind(id) == .GradualTempoChange { index.printed_only.insert(id) }
+    // What ends on the first beat after a selection ends at its last bar line. A 1.x line can outlast the score: no segment can
+    // receive <prev> past the final bar line.
+    let (_, last) = cut.bars(s)
+    let a = cut_place(s, last, from)
+    let b = cut_place(s, last, to)
+    index.push_line(id, a, b, sequence)
+    if ends_before_music(s, id) { index.missing_ends.insert(id) }
+    if hosted && s.spanner(id).anchor == .Measure && !uses_segments(s, id) && !has_line_host(s, id, s.measure_at(from.tick), from.track, from.tick) {
+        let _ = index.kept_ends.insert(sequence)
+    }
+    if hosted && (s.spanner(id).anchor == .Measure && !uses_segments(s, id) || s.kind(id) == .Ottava)
+        && b.fraction != s.measure(last).ticks && !has_line_host(s, id, s.measure_at(to.tick), to.track, to.tick) {
+        let _ = index.kept_ends.insert(sequence + 1)
+    }
+    .Some(b)
+}
+
+priv fn cut_place(s: ms_score.Score, last: ms_score.ItemId, end: LineEnd) -> Location {
+    let bar = s.measure(last)
+    if end.tick >= bar.tick.add(bar.ticks) { place(s, last, end.track, bar.ticks) } else { item_tick_place(s, end.track, end.tick) }
 }
 
 priv fn item_tick_place(s: ms_score.Score, track: u64, tick: ms_score.Fraction) -> Location {
@@ -267,6 +326,42 @@ pub fn Cut.printed_only(cut: Cut, s: ms_score.Score) -> Set<ms_score.ItemId> {
     index_spans(s, false, false, cut).printed_only
 }
 
+/// Studio cuts these to a selection, and no others: they govern playback on every staff and voice.
+priv fn studio_cuts(kind: ms_score.ElementType) -> bool { kind is .GradualTempoChange | .Volta }
+
+/// As Studio writes a line, for diagnostics: each end by itself, so there can be half a line. Returns where it ends, if it has an end.
+priv fn index_as_studio(mut index: SpanIndex, s: ms_score.Score, id: ms_score.ItemId, sequence: u32, closed: bool) -> Option<Location> {
+    let sp = s.spanner(id)
+    let first = s.measure_at(sp.tick)
+    let last = s.measure_at(sp.tick2())
+    let track = s.track(id)
+    let track2 = if sp.track2 == ms_score.NO_TRACK { track } else { sp.track2.to_u64() }
+    if !first.ok() || !last.ok() || track >= s.ntracks() || track2 >= s.ntracks() { return .None }
+    if sp.anchor == .Chord && !has_chord_ends(s, id, first, last, track2) { index.empty_connectors.insert(id) }
+    let a = item_tick_place(s, track, sp.tick)
+    let b = item_tick_place(s, track2, sp.tick2())
+    // A volta beginning between beats might have only a closing
+    // connector in TWrite. Check the two ends independently.
+    let measure_line = sp.anchor == .Measure && !uses_segments(s, id)
+    if !measure_line || has_line_host(s, id, first, track, sp.tick) { index.events.push(SpanEvent { id, here: a, there: b, sequence }) }
+    let final = last == s.last_measure()
+    if final && b.fraction > s.measure(last).ticks {
+        // TWrite(SLine) writes ticks when computeEndElement fails.
+        // Measure and chord/rest anchors look back one tick first.
+        if needs_end_anchor(s, id) || sp.tick2().ticks().to_i64() > s.end_tick().ticks().to_i64() + 1 { index.missing_ends.insert(id) }
+        return .None
+    }
+    if ends_before_music(s, id) { index.missing_ends.insert(id) }
+    // Studio's missing <prev>: reopening would discard the whole ending (volta-3).
+    if final && b.fraction == s.measure(last).ticks && hidden_final_barline(s, last, closed) { return .None }
+    if (measure_line || s.kind(id) == .Ottava) && !has_line_host(s, id, last, track2, sp.tick2()) { return .None }
+    index.events.push(SpanEvent { id, here: b, there: a, sequence: sequence + 1 })
+    .Some(b)
+}
+
+/// Trill::doComputeEndElement looks for a chord ending before tick2. At score start there is none (unclosed MusicXML trill).
+priv fn ends_before_music(s: ms_score.Score, id: ms_score.ItemId) -> bool { s.kind(id) is .Trill && s.spanner(id).tick2().is_zero() }
+
 priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool, cut: Cut = Cut {}) -> SpanIndex {
     let index = SpanIndex {}
     let final_anchor: Option<(u8, u64, i32)> = .None
@@ -279,54 +374,18 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool, cut: Cut =
         let at = if order.is_empty() { i } else { order[i].to_u64() }
         let id = s.spanners[at]
         let sp = s.spanner(id)
-        if s.is_generated(id) || sp.anchor == .Note { continue }
-        if cut.some && cut_line(mut index, s, cut, id, 2 * i.to_u32(), test_mode) { continue }
         // Only lines actually bound to chords go inside the ChordRest
         // elements. A CHORD anchor on a measure connector still uses ticks.
-        if s.kind(id) == .Slur || sp.anchor == .Chord && sp.start.ok() && sp.end.ok() { continue }
-        let first = s.measure_at(sp.tick)
-        let last = s.measure_at(sp.tick2())
-        let track = s.track(id)
-        let track2 = if sp.track2 == ms_score.NO_TRACK { track } else { sp.track2.to_u64() }
-        if !first.ok() || !last.ok() || track >= s.ntracks() || track2 >= s.ntracks() { continue }
-        if test_mode && sp.anchor == .Chord && !has_chord_ends(s, id, first, last, track2) {
-            let _ = index.empty_connectors.insert(id)
-        }
-        let a = place(s, first, track, sp.tick.sub(s.measure(first).tick).reduced())
-        let b = place(s, last, track2, sp.tick2().sub(s.measure(last).tick).reduced())
-        // A 1.x line can outlast the score. No segment can receive
-        // <prev> past the final bar line. On a real save, preserve the
-        // playable span with a matched pair, not an invalid location.
-        let overrun = last == final_bar && b.fraction > s.measure(last).ticks
-        if overrun && !test_mode { b.fraction = s.measure(last).ticks }
+        if s.is_generated(id) || sp.anchor == .Note || s.kind(id) == .Slur || s.hangs_on_chords(id) { continue }
         let sequence = 2 * i.to_u32()
-        // A volta beginning between beats might have only a closing
-        // connector in TWrite. Check the two ends independently.
-        let measure_line = sp.anchor == .Measure && !uses_segments(s, id)
-        let missing_start = measure_line && !has_line_host(s, id, first, track, sp.tick)
-        if !missing_start || !test_mode {
-            if missing_start { let _ = index.kept_ends.insert(sequence) }
-            index.events.push(SpanEvent { id, here: a, there: b, sequence })
-        }
-        if overrun && test_mode {
-            // TWrite(SLine) writes ticks when computeEndElement fails.
-            // Measure and chord/rest anchors look back one tick first.
-            if needs_end_anchor(s, id) || sp.tick2().ticks().to_i64() > s.end_tick().ticks().to_i64() + 1 { index.missing_ends.insert(id) }
-            continue
-        }
-        // Trill::doComputeEndElement looks for a chord ending before
-        // tick2. At score start there is none (unclosed MusicXML trill).
-        if s.kind(id) is .Trill && sp.tick2().is_zero() { index.missing_ends.insert(id) }
-        // Mirror Studio's missing <prev> only in diagnostics. On a real
-        // save it would discard the whole ending when reopened (volta-3).
-        if test_mode && last == final_bar && b.fraction == s.measure(last).ticks && hidden_final_barline(s, last, closed) { continue }
-        if !overrun && (measure_line || s.kind(id) == .Ottava) && !has_line_host(s, id, last, track2, sp.tick2()) {
-            // As for hidden barlines, reproduce the missing end only in
-            // diagnostics. An unmatched <next> loses the whole line on open.
-            if test_mode { continue }
-            let _ = index.kept_ends.insert(sequence + 1)
-        }
-        index.events.push(SpanEvent { id, here: b, there: a, sequence: sequence + 1 })
+        let whole = !test_mode || cut.some && studio_cuts(s.kind(id))
+        let end = if whole { index_line(mut index, s, cut, id, sequence, !test_mode) }
+            else { index_as_studio(mut index, s, id, sequence, closed) }
+        let .Some(b) = end else { continue }
+        if whole && cut.some { continue }
+        let last = s.measure_at(sp.tick2())
+        let track2 = b.staff.to_u64() * ms_score.VOICES + b.voice.to_u64()
+        let a = item_tick_place(s, s.track(id), sp.tick)
         // TWrite visits both measures sharing the same tick. When the
         // new measure has no suitable chord/rest a TimeTick at the end
         // of its predecessor can also write the closing connector.
@@ -395,13 +454,8 @@ priv fn index_spans(s: ms_score.Score, test_mode: bool, closed: bool, cut: Cut =
         }
     }
     if cut.some {
-        // Decide both ends together for shared lines. A voice-specific
-        // wedge follows its starting track, not its closing connector.
-        index.events.retain { e =>
-            let kind = s.kind(e.id)
-            if !test_mode && kind == .Hairpin { s.voice_assignment(e.id) != .CurrentVoiceOnly || cut.voices[s.voice(e.id)] }
-            else { cut.voices[e.here.voice.to_u64()] || global_line(kind) || !test_mode && kind is .Ottava | .Pedal }
-        }
+        // Studio decides by the voice of each end. A real save has decided for both in `Cut.line`.
+        if test_mode { index.events.retain { e => cut.voices[e.here.voice.to_u64()] || studio_cuts(s.kind(e.id)) } }
         if !index.printed_only.is_empty() { cut_tempo_steps(mut index, s, cut) }
         if !test_mode && (index.events.any { e => s.kind(e.id) == .Volta }) { cut_endings(mut index, s, cut) }
     }
@@ -476,7 +530,7 @@ priv fn write_attached(mut w: Writer, s: ms_score.Score, id: ms_score.ItemId, op
     let sp = s.spanner(id)
     if !sp.start.ok() || !sp.end.ok() { return }
     // Half a line is none: both programs drop it on opening.
-    if w.save.cut.some && w.complete_lines() && !(w.save.cut.holds(s, sp.start) && w.save.cut.holds(s, sp.end)) { return }
+    if w.save.cut.some && w.complete_lines() && w.save.cut.line(s, id) is .Omit { return }
     let a = item_place(s, sp.start, s.track(sp.start)) ?? return
     let b = item_place(s, sp.end, s.track(sp.end)) ?? return
     if s.kind(sp.start) == .Note { a.note = saved_index(w, s, sp.start) }
