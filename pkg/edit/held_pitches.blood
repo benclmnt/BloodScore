@@ -5,6 +5,8 @@ namespace ms_edit
 struct WrittenPitch {
     head: ms_score.ItemId
     value: PitchEdit
+    /// The pitch it had before the action.
+    was: i32
     origin: ms_score.PitchOrigin
 }
 
@@ -12,6 +14,8 @@ struct WrittenPitch {
 struct HeadChange {
     before: PitchEdit
     after: PitchEdit
+    /// Whether the command gave this head its pitch. Otherwise that came from another head of the sound.
+    chosen: bool
 }
 
 /// Written inputs for one source revision. Only existing heads can
@@ -28,11 +32,19 @@ fn Editor.pitch_inputs(e: Editor) -> PitchChanges {
     PitchChanges { limit: e.s().items.len(), score: e.view.cur }
 }
 
-fn PitchChanges.change(mut c: PitchChanges, id: ms_score.ItemId, before: PitchEdit, after: PitchEdit) {
+fn PitchChanges.change(mut c: PitchChanges, id: ms_score.ItemId, before: PitchEdit, after: PitchEdit, chosen: bool) {
     if id.index() >= c.limit || before == after { return }
-    let first = if c.heads.lookup(id) is .Some(x) { x.before } else { before }
+    let known = c.heads.lookup(id)
+    let first = if known is .Some(x) { x.before } else { before }
+    let chosen = chosen || (known is .Some(x) && x.chosen)
     if first == after { let _ = c.heads.remove(id) }
-    else { c.heads.insert(id, HeadChange { before: first, after }) }
+    else { c.heads.insert(id, HeadChange { before: first, after, chosen }) }
+}
+
+/// A note that is down already got the pitch of its sound.
+fn PitchChanges.follow(mut c: PitchChanges, id: ms_score.ItemId, pitch: i32) {
+    let .Some(x) = c.heads.lookup(id) else { return }
+    c.change(id, x.before, PitchEdit { pitch, ..x.after }, x.chosen)
 }
 
 struct HeldPitches {
@@ -60,17 +72,17 @@ priv fn pitch_refusal(d: ms_score.Doc, from: u64, why: ms_score.PitchConflict) -
 
 /// Freeze the written results before visiting any score. Every pitch,
 /// including the one on a directly linked head, comes from one revision.
-fn HeldPitches.resolve(mut p: HeldPitches, changes: PitchChanges, d: ms_score.Doc, voices: ms_score.VoiceMap, from: u64, alone: bool) -> Option<EditRefusal> {
+fn HeldPitches.resolve(mut p: HeldPitches, changes: PitchChanges, before: ms_score.PitchesBefore, d: ms_score.Doc, voices: ms_score.VoiceMap, from: u64, alone: bool) -> Option<EditRefusal> {
     if changes.heads.is_empty() { return .None }
     let src: view ms_score.Score = d.scores[from]
     let input: Map<ms_score.ItemId, ms_score.PitchChange> = Map.new()
     for id in changes.heads.keys_view() {
         if !src.alive(id) { continue }
         let x = changes.heads.lookup(id) ?? continue
-        input.insert(id, ms_score.PitchChange { before: x.before.pitch, after: x.after.pitch })
+        input.insert(id, ms_score.PitchChange { before: x.before.pitch, after: x.after.pitch, chosen: x.chosen })
     }
     if input.is_empty() { return .None }
-    let revision = d.repitch(voices, from, move input) catch {
+    let revision = d.repitch(voices, from, move input, before) catch {
         why => { return .Some(pitch_refusal(d, from, why)) }
     }
     let conflict: Option<EditRefusal> = .None
@@ -84,10 +96,10 @@ fn HeldPitches.resolve(mut p: HeldPitches, changes: PitchChanges, d: ms_score.Do
             let x = ms_score.ItemId.of(k)
             if !s.alive(x) || i == from && k >= changes.limit { continue }
             if i == from && changes.heads.lookup(x) is .Some(direct) && direct.after != PitchEdit.of(s.note(x)) {
-                written.push(WrittenPitch { head: x, value: direct.after, origin: .Counterpart(x) })
+                written.push(WrittenPitch { head: x, value: direct.after, was: direct.before.pitch, origin: .Counterpart(x) })
                 continue
             }
-            let change = revision.project(d, i, x) catch {
+            let change = revision.project(d, i, x, before) catch {
                 why => {
                     // Prefer a specific pitch or tie error over a general rhythm conflict.
                     if !(why is .Independent(_)) { return .Some(pitch_refusal(d, from, why)) }
@@ -99,24 +111,23 @@ fn HeldPitches.resolve(mut p: HeldPitches, changes: PitchChanges, d: ms_score.Do
             let id = match origin { .Counterpart(h) | .Division(h) => h }
             if i == from && x == id { continue }
             let edit = changes.heads.lookup(id) ?? continue
-            let before = edit.before
+            let prior = edit.before
             let next = PitchEdit { pitch, ..edit.after }
-            let here = PitchEdit.of(s.note(x))
+            let was = before.pitch(s, i, x)
+            let here = PitchEdit { pitch: was, ..PitchEdit.of(s.note(x)) }
             let like = origin is .Counterpart(_) && src.staff_type(src.staff_of(id), src.tick(id)).group == s.staff_type(s.staff_of(x), s.tick(x)).group
-            let shares = like && next.moves_finger(before)
+            let shares = like && next.moves_finger(prior)
             if i != from && shares { fingers.push((id, x)) }
             // Staves of the same kind show one choice of string. Any other head goes along the string it is on.
             let finger = if shares { next.finger }
-                else if pitch != here.pitch { kept_finger(s, x, pitch) ?? here.finger }
+                else if pitch != here.pitch { kept_finger(s, x, pitch, was) ?? here.finger }
                 else { here.finger }
-            let value = next.applied_to(before, here, finger)
-            if value != here { written.push(WrittenPitch { head: x, value, origin }) }
+            let value = next.applied_to(prior, here, finger)
+            if value != here { written.push(WrittenPitch { head: x, value, was, origin }) }
         }
         if !fingers.is_empty() { p.fingers.insert(i, move fingers) }
         if !written.is_empty() {
-            let unchanged: Map<ms_score.ItemId, HeadChange> = Map.new()
-            let prior: view Map<ms_score.ItemId, HeadChange> = if i == from { changes.heads } else { unchanged }
-            if check_chains(s, prior, written) is .Some(why) { return .Some(why) }
+            if check_chains(s, i, before, written) is .Some(why) { return .Some(why) }
             p.by_score.insert(i, move written)
         }
     }
@@ -124,19 +135,19 @@ fn HeldPitches.resolve(mut p: HeldPitches, changes: PitchChanges, d: ms_score.Do
 }
 
 /// Jump ties and ties across voices can connect several source notes.
-fn check_chains(s: ms_score.Score, prior: Map<ms_score.ItemId, HeadChange>, written: [WrittenPitch]) -> Option<EditRefusal> {
+fn check_chains(s: ms_score.Score, score: u64, prior: ms_score.PitchesBefore, written: [WrittenPitch]) -> Option<EditRefusal> {
     let tied: Map<ms_score.ItemId, i32> = Map.new()
     for w in written {
-        if w.value.pitch != s.note(w.head).pitch() && is_tied(s, w.head) { tied.insert(w.head, w.value.pitch) }
+        if w.value.pitch != w.was && is_tied(s, w.head) { tied.insert(w.head, w.value.pitch) }
     }
     let chains = Chains {}
     let seen: Set<ms_score.ItemId> = Set.new()
     for head in tied.keys_view() {
         if seen.contains(head) { continue }
-        let before = if prior.lookup(head) is .Some(change) { change.before.pitch } else { s.note(head).pitch() }
+        let before = prior.pitch(s, score, head)
         let next = tied.lookup(head) ?? continue
         for x in chains.all(s, head) {
-            let old = if prior.lookup(x) is .Some(change) { change.before.pitch } else { s.note(x).pitch() }
+            let old = prior.pitch(s, score, x)
             if old != before { continue }
             let _ = seen.insert(x)
             if (tied.lookup(x) ?? s.note(x).pitch()) == next { continue }
@@ -154,7 +165,7 @@ fn Editor.project_pitches(mut e: Editor, written: Vec<WrittenPitch>) {
         if w.origin is .Division(_) {
             e.put_one_pitch(x, w.value)
         } else {
-            if e.s().note(x).pitch() != w.value.pitch { let _ = turned.insert(e.s().parent(x)) }
+            if w.was != w.value.pitch { let _ = turned.insert(e.s().parent(x)) }
             e.write_pitch(x, w.value)
         }
         if !e.doc.is_open(e.view.cur) { e.refresh_kit_head(x) }
@@ -181,7 +192,7 @@ fn Editor.apply_steps(mut e: Editor, changes: PitchChanges, by: Step) {
     if changes.heads.is_empty() { return }
     let from = e.view.cur
     let pitches = HeldPitches {}
-    if pitches.resolve(changes, e.doc, e.doc.voice_map(), from, e.alone) is .Some(why) {
+    if pitches.resolve(changes, e.pitches_before, e.doc, e.doc.voice_map(), from, e.alone) is .Some(why) {
         e.refusal = .Some(why)
         return
     }
