@@ -803,6 +803,7 @@ pub struct Contract {
     lost_sides: Vec<Content> = []
     leaps: Option<Vec<Leap>> = .None
     crossings: Vec<DrawnChord> = []
+    placed: Vec<Content> = []
 }
 
 // A repeat partner may be in another voice, but both ends have to
@@ -1010,6 +1011,7 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
     if c.effect is .Connect { return c.resolve_connections(d) }
     if c.effect is .Enclose { return c.resolve_enclosures(d) }
     if c.effect is .AddExcerpt { return c.resolve_bare_sides(d.scores[0]) }
+    if c.effect is .Insert | .Delete { return c.resolve_places(d) }
     if c.effect is .HideVoice(part, voice) {
         c.hidden = .None
         c.settings = c.protected_settings(d)
@@ -1061,6 +1063,7 @@ pub fn Contract.resolve_tracks(mut c: Contract, d: ms_score.Doc) {
         c.looks = c.voice_looks(d)
         c.resolve_voice_chords(d)
         c.resolve_voice_spans(d)
+        c.resolve_places(d)
     }
     if c.effect is .Clear {
         c.jump_ties.clear()
@@ -1405,21 +1408,21 @@ fn project_groups(after: [Content], action: str, rows: [(Content, u32)], offset:
     .None
 }
 
-priv fn Content.opens_meter(r: Content, at: ms_score.Fraction) -> bool {
-    r.kind is .Timesig && !r.end_bar && r.at == at
+priv fn Content.opens(r: Content, kind: ms_score.ElementType, at: ms_score.Fraction) -> bool {
+    r.kind == kind && !r.end_bar && r.at == at
 }
 
-// A meter moved onto the new measure also fills empty slots on linked
+// A meter or key moved onto the new measure also fills empty slots on linked
 // staves. Existing signs there stay independent. Use the staff links
 // before the edit to predict the members, including any missing copies.
-priv fn opening_meters(rows: [Content], at: ms_score.Fraction, mut expected: Vec<Content>,
+priv fn opening_signs(rows: [Content], kind: ms_score.ElementType, at: ms_score.Fraction, mut expected: Vec<Content>,
         mut signs: Vec<(Content, u32)>) {
-    let meters = [r for r in rows if r.opens_meter(at)]
-    if meters.is_empty() { return }
+    let found = [r for r in rows if r.opens(kind, at)]
+    if found.is_empty() { return }
     let staves = [r for r in rows if r.kind is .Staff && r.link != 0]
     let occupied: Set<(u32, u16)> = Set.new()
-    for r in meters { occupied.insert((r.score, r.track)) }
-    for r in meters {
+    for r in found { occupied.insert((r.score, r.track)) }
+    for r in found {
         let group = for s in staves {
             if r.score == 0 && s.score == r.score && s.track == r.track { break s.link }
         } else { 0u32 }
@@ -1431,7 +1434,7 @@ priv fn opening_meters(rows: [Content], at: ms_score.Fraction, mut expected: Vec
         }
         // A sign already shared with a part keeps that link.
         for member in members {
-            if r.link == 0 && members.len() > 1 { signs.push((member, group)) }
+            if r.link == 0 && members.len() > 1 { signs.push((member, if kind is .Keysig { group | 1u32 << 31 } else { group })) }
             else { expected.push(member) }
         }
     }
@@ -1543,7 +1546,7 @@ priv fn voice_item(r: Content) -> bool {
 // A written repeat travels with the voice. Its separate membership
 // record describes the entire staff and stays on the first track.
 priv fn exchange_item(r: Content) -> bool {
-    r.kind is .Note | .Chord | .Tuplet | .Fingering | .Chordline | .ChordBracket | .Bend | .Tapping | .TremoloSinglechord | .TremoloTwochord ||
+    r.kind is .Note | .Chord | .Tuplet | .Fingering | .Symbol | .Chordline | .ChordBracket | .Bend | .Tapping | .TremoloSinglechord | .TremoloTwochord ||
         r.kind is .Image && r.pitch >= 0 || r.kind is .Parenthesis && r.note_side ||
         r.kind is .MeasureRepeat && !r.repeat
 }
@@ -1638,11 +1641,19 @@ priv fn revealed_accidental(before: [Content], c: Contract, r: Content) -> bool 
         // The tie came out of a deleted bar.
         let old = r.at.add(c.to.sub(c.from))
         return r.auto_sign && r.at >= c.from && before.any { x => x.score == r.score && x.kind is .Tie && x.track2 == r.track &&
-            x.at >= c.from && x.at < c.to && x.at.add(x.length) == old }
+            x.at >= c.from && x.at < c.to && x.at.add(x.length) == old } ||
+            // A transposing staff without a key gets one with the first bar, for which its notes may need signs.
+            r.auto_sign && c.opening.any { x => x.0.score == r.score && x.0.track.to_u64() / ms_score.VOICES == r.track.to_u64() / ms_score.VOICES &&
+                x.0.value != key_word(ms_score.KeySig { concert: 0, key: 0 }) }
     }
     if !(c.effect is .Paste) || r.at < c.to { return false }
     before.any { x => x.score == r.score && x.kind is .Tie && x.at >= c.from && x.at < c.to &&
         x.track2 == r.track && x.at.add(x.length) == r.at && c.includes(x) }
+}
+
+// Note input goes on in an empty bar once every other one is gone.
+priv fn last_bar(c: Contract, r: Content, old_end: ms_score.Fraction, end: ms_score.Fraction) -> bool {
+    c.effect is .Delete && c.from.is_zero() && c.to >= old_end && r.kind is .Measure | .Rest && r.at.is_zero() && r.length == end
 }
 
 /// Compare sorted multisets, so two identical annotations count twice.
@@ -2072,7 +2083,8 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     let inherited: Map<u32, ms_score.Fraction> = Map.new()
     let inserting = c.effect is .Insert && c.action == "insert-measure"
     let joining = c.effect is .Rebar && c.action == "join-measures"
-    if inserting || joining { opening_meters(before, c.from, mut expected, mut signs) }
+    if inserting || joining { opening_signs(before, .Timesig, c.from, mut expected, mut signs) }
+    if inserting { opening_signs(before, .Keysig, c.from, mut expected, mut signs) }
     if inserting {
         for r in before {
             if r.kind is .Timesig && r.track == 0 && r.at <= c.from { inherited.insert(r.score, r.meter) }
@@ -2103,7 +2115,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     for row in before {
         let r = row
         if old_end < new_end && r.kind is .BarLine && r.end_bar && r.at == old_end && r.value == signed_word(ms_score.BarLineType.End.to_int()) { r.at = new_end }
-        if (inserting || joining) && r.opens_meter(c.from) { continue }
+        if (inserting || joining) && r.opens(.Timesig, c.from) || inserting && r.opens(.Keysig, c.from) { continue }
         // Interior meters of joined bars take effect at the first
         // surviving boundary. Its own written meter takes precedence.
         if joining && r.kind is .Timesig && r.at > c.from && r.at < c.to {
@@ -2129,6 +2141,10 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             continue
         }
         if c.effect is .Delete {
+            if c.placed.contains(row) {
+                expected.push(Content { at: c.from, ..r })
+                continue
+            }
             if !partial && r.kind is .Slur {
                 let .Some(line) = cut_slur(before, r, c) else { continue }
                 r = line
@@ -2361,7 +2377,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             } else if for_one_voice(r) {
                 // Also in a part, but for one that shows other voices.
                 if c.selected(r, false) { r = r.on_track(voice_track(r.track, c.effect)) }
-            } else if r.score == 0 && exchange_item(r) && c.selected(r, false) { r.track = voice_track(r.track, c.effect) }
+            } else if r.score == 0 && exchange_item(r) && c.selected(r, false) && !c.placed.contains(row) { r.track = voice_track(r.track, c.effect) }
         }
         if c.effect is .Insert | .Delete && !structural(r) {
             // An inserted bar gets the full nominal meter, even before
@@ -2404,6 +2420,10 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
                 }
             }
             r.at = at
+            if inserting && c.placed.contains(row) {
+                r.at = c.to
+                r.end_bar = c.from.is_zero()
+            }
         }
         expected.push(r)
     }
@@ -2436,6 +2456,14 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
     let extended = c.pedal == .Some(old_end) && c.to > old_end
     if extended || c.effect is .Paste && c.to > old_end {
         if appended_bars(before, after, c, mut expected) is .Some(v) { return [v] }
+    }
+    if c.effect is .Insert | .Delete {
+        // Which side of its bar line a sign stands on follows from the repeats and from what holds where they go.
+        for r in mut expected {
+            if !(r.kind is .Clef | .Keysig | .Timesig) || has_row(after, r) { continue }
+            let across = Content { end_bar: !r.end_bar, ..r }
+            if has_row(after, across) { r = across }
+        }
     }
     if c.leaps is .Some(leaps) {
         let left = Vec.with_capacity<Content>(expected.len())
@@ -2483,7 +2511,7 @@ fn compare_rows(before: [Content], after: [Content], c: Contract) -> Vec<Violati
             if side is .Some(k) { bare = [bare[i] for i in 0..bare.len() if i != k] }
             else if added { arriving.push(moved) } else { leaving.push(moved) }
         } else if c.effect is .Delete || !permits(c, r, added, end) {
-            let allowed = added && (revealed_accidental(before, c, r) || paste_rest(expected, c, r) ||
+            let allowed = added && (revealed_accidental(before, c, r) || last_bar(c, r, original_end, end) || paste_rest(expected, c, r) ||
                 c.stated_signature(expected, after, j))
             if !allowed { bad.push(Violation { action: c.action.clone(), row: r, added }) }
         }
